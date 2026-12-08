@@ -89,8 +89,9 @@ impl Cfg {
     }
     /// Is this exactly what [`Cfg::compute`] returns for `f` now (the same
     /// successor and predecessor lists for every block)? One walk over the
-    /// terminators, without allocating: what an analysis cache asks before
-    /// it hands out a `Cfg` computed earlier.
+    /// terminators, without building a new `Cfg`: what an analysis cache asks before
+    /// it hands out a `Cfg` computed earlier. Large switches use thread-local
+    /// destination-mark scratch, which can grow during this check.
     pub fn is_current(&self, f: &Function) -> bool {
         if self.succ_range.len() != f.blocks.len() {
             return false;
