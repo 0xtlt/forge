@@ -133,7 +133,7 @@
     {
       overlays.default = final: prev:
         let
-          ro = rust-overlay.overlays.default final prev;
+          ro = prev.lib.fix (ro: rust-overlay.overlays.default (final // ro) prev);
           toolchain = ro.rust-bin.fromRustupToolchainFile ./rust-toolchain.toml;
         in
         {
