@@ -646,3 +646,30 @@ fn commute_float_nans_roundtrips_through_text_wire_merge_and_cache() {
     let digest = |m: &crate::Module| crate::body_cache::module_digest(m, "k").unwrap();
     assert_ne!(digest(&m), digest(&strict));
 }
+
+/// A duplicate definition whose earlier copy is only a declaration: the
+/// later module's body is the only one, and must not be dropped (nor be
+/// recorded as shared).
+#[test]
+fn merge_keeps_a_body_when_the_earlier_duplicate_has_none() {
+    use crate::parse::parse_module;
+    for linkage in ["export", "weak", "hidden"] {
+        let decl = parse_module(&format!("decl @f() -> i64 {linkage}\n")).unwrap();
+        let body = parse_module(&format!(
+            "func @f() -> i64 {linkage} {{\nblock0:\n  v0 = iconst.i64 7\n  return v0\n}}\n"
+        ))
+        .unwrap();
+        let m = crate::merge_modules(vec![decl, body]);
+        let id = m.decls.func_by_name("f").unwrap();
+        assert!(m.body(id).is_some(), "{linkage}: the only body was dropped");
+        assert_eq!(m.decls.home[id.index()], 1, "{linkage}: home must name the body's module");
+        crate::verify::verify_module(&m).unwrap();
+    }
+    // Two bodies still merge to the first, recorded as shared.
+    let a = parse_module("func @f() -> i64 weak {\nblock0:\n  v0 = iconst.i64 1\n  return v0\n}\n").unwrap();
+    let b = parse_module("func @f() -> i64 weak {\nblock0:\n  v0 = iconst.i64 2\n  return v0\n}\n").unwrap();
+    let m = crate::merge_modules(vec![a, b]);
+    let id = m.decls.func_by_name("f").unwrap();
+    assert!(m.body(id).is_some());
+    assert_eq!(m.decls.home[id.index()], crate::HOME_SHARED);
+}
