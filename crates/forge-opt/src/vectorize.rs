@@ -383,6 +383,38 @@ enum Kind {
     Mask,
 }
 
+type TupleVals = SmallVec<[Value; 4]>;
+
+#[derive(Clone, Debug)]
+enum GroupExpr {
+    /// Loop-invariant scalar tuple `[v_0, ..., v_{G-1}]`, packed once in `vph`.
+    Inv(TupleVals),
+    /// Contiguous `G`-element load starting at `inst0`, with `MemFlags`
+    /// intersected across all lanes of the group.
+    Load { inst0: Inst, flags: MemFlags },
+    /// Lane-wise binary op on two grouped expressions.
+    Binary { op: BinaryOp, shape: VecShape, lhs: usize, rhs: usize },
+    /// Lane-wise unary op (or bitcast/nonnull passthrough).
+    Unary { op: UnaryOp, shape: VecShape, arg: usize },
+    /// Lane-wise integer compare feeding a select.
+    Icmp { cc: IntCC, shape: VecShape, lhs: usize, rhs: usize },
+    /// Lane-wise float compare feeding a select.
+    Fcmp { cc: FloatCC, shape: VecShape, lhs: usize, rhs: usize },
+    /// Lane-wise select on a grouped compare mask.
+    Select { cond: usize, a: usize, b: usize },
+}
+
+struct GroupStore {
+    inst0: Inst,
+    flags: MemFlags,
+    val: usize,
+}
+
+struct GroupPlan {
+    exprs: Vec<GroupExpr>,
+    stores: Vec<GroupStore>,
+}
+
 struct Plan {
     h: Block,
     /// Outside edges entering the header.
@@ -400,17 +432,23 @@ struct Plan {
     /// Pairs of accesses `(store, other)` needing a runtime disjointness check.
     checks: Vec<(Inst, Inst)>,
     w: u32,
+    /// Elements per scalar iteration (1 = unit stride; power of two > 1 = grouped contiguous stride `group * w/8`).
+    group: u32,
     uf: u32,
     /// Reversed loads (see `Analyzer::rev`).
     rev: Vec<Inst>,
     /// Side exits the vector iterations must not take.
     guards: Vec<SideGuard>,
+    /// Present iff `group > 1`.
+    grouped: Option<GroupPlan>,
 }
 
 impl Plan {
+    /// Scalar iterations per single `v128` vector.
     fn vf(&self) -> u32 {
-        128 / self.w
+        (128 / self.w) / self.group
     }
+    /// Scalar iterations per vector-loop iteration.
     fn vw(&self) -> u32 {
         self.vf() * self.uf
     }
@@ -711,6 +749,17 @@ fn vector_form(f: &Function, d: &InstData, ty: Type) -> Option<InstData> {
 
 /// On wasm32, every vector op the plan would emit lowers to SIMD128.
 fn wasm_plan_ok(f: &Function, plan: &Plan) -> bool {
+    if let Some(gp) = &plan.grouped {
+        let z = Value::INVALID;
+        return gp.exprs.iter().all(|e| match *e {
+            GroupExpr::Inv(_) | GroupExpr::Load { .. } | GroupExpr::Select { .. } => true,
+            GroupExpr::Binary { op, shape, .. } => wasm_simd_ok(&InstData::VBinary { op, shape, args: [z, z] }),
+            GroupExpr::Unary { op: UnaryOp::NonNull | UnaryOp::Bitcast, .. } => true,
+            GroupExpr::Unary { op, shape, .. } => wasm_simd_ok(&InstData::VUnary { op, shape, arg: z }),
+            GroupExpr::Icmp { cc, shape, .. } => wasm_simd_ok(&InstData::VIcmp { cc, shape, args: [z, z] }),
+            GroupExpr::Fcmp { cc, shape, .. } => wasm_simd_ok(&InstData::VFcmp { cc, shape, args: [z, z] }),
+        });
+    }
     let body_ok = plan.kinds.iter().all(|(&v, k)| {
         if !matches!(k, Kind::Vec | Kind::Mask) {
             return true;
@@ -1306,9 +1355,12 @@ fn analyze(f: &Function, cfg: &Cfg, chain: &[Block]) -> Option<Plan> {
         Kind::Uni { stride: 0, hoist: true } => {}
         _ => return None,
     }
-    // Roots: stores, then reductions.
+    // Roots: stores, then reductions. If stores advance by a contiguous
+    // power-of-two multiple `G * B` of the element size (e.g. `[f32; 2]` stereo
+    // or `[f32; 4]` SIMD-struct loops), fall back to grouped vectorization.
     let mut accesses: Vec<(Inst, bool)> = Vec::new();
     let mut nstores = 0;
+    let mut non_unit_store = false;
     for &i in &body {
         match *f.inst(i) {
             InstData::Store { flags, value, addr, .. } => {
@@ -1319,10 +1371,20 @@ fn analyze(f: &Function, cfg: &Cfg, chain: &[Block]) -> Option<Plan> {
                 Analyzer::shape(ty)?;
                 match an.cls(addr, 0)? {
                     Kind::Uni { stride, .. } if stride == ty.bytes() as i64 => {}
+                    Kind::Uni { stride, .. }
+                        if stride > ty.bytes() as i64
+                            && stride % (ty.bytes() as i64) == 0
+                            && ((stride / ty.bytes() as i64) as u64).is_power_of_two()
+                            && (stride / ty.bytes() as i64) <= (128 / ty.bits()) as i64 =>
+                    {
+                        non_unit_store = true;
+                    }
                     _ => return None,
                 }
-                an.set_width(ty)?;
-                an.vec_operand(value, 0)?;
+                if !non_unit_store {
+                    an.set_width(ty)?;
+                    an.vec_operand(value, 0)?;
+                }
                 accesses.push((i, true));
                 nstores += 1;
             }
@@ -1335,6 +1397,10 @@ fn analyze(f: &Function, cfg: &Cfg, chain: &[Block]) -> Option<Plan> {
             ref d if d.reads_memory() || d.writes_memory() => return None,
             _ => {}
         }
+    }
+    if non_unit_store {
+        let in_loop = an.in_loop;
+        return analyze_grouped(f, cfg, h, entries, params, iv, bound, cc, body, in_loop, after_h, sides);
     }
     let mut nred = 0;
     for pk in &params {
@@ -1455,8 +1521,488 @@ fn analyze(f: &Function, cfg: &Cfg, chain: &[Block]) -> Option<Plan> {
             }
         }
     }
-    let plan = Plan { h, entries, params, iv, bound, cc, kinds, body, in_loop, checks, w, uf, rev, guards };
+    let plan = Plan { h, entries, params, iv, bound, cc, kinds, body, in_loop, checks, w, group: 1, uf, rev, guards, grouped: None };
     // wasm32: only what the SIMD128 lowering supports.
+    if f.ptr_32 && !wasm_plan_ok(f, &plan) {
+        return None;
+    }
+    Some(plan)
+}
+
+/// Analyzes a loop whose stores write contiguous `G`-element tuples with
+/// per-iteration stride `G * B` (e.g. `[f32; 2]` stereo accumulation
+/// `a[0] += c[0] * l; a[1] += c[1] * r;`). Contiguous `G`-tuples of loads and
+/// stores collapse to single `v128` memory ops, and distinct loop-invariant
+/// scalars `(l, r)` pack once in the preheader into `[l, r, l, r]`.
+#[allow(clippy::too_many_arguments)]
+fn analyze_grouped(
+    f: &Function,
+    cfg: &Cfg,
+    h: Block,
+    entries: Vec<(Inst, u32)>,
+    params: Vec<ParamKind>,
+    iv: usize,
+    bound: Value,
+    cc: IntCC,
+    body: Vec<Inst>,
+    in_loop: FxHashMap<Inst, ()>,
+    after_h: FxHashMap<Inst, ()>,
+    sides: SmallVec<[(Inst, Block); 8]>,
+) -> Option<Plan> {
+    if params.iter().any(|p| matches!(p, ParamKind::Red { .. } | ParamKind::ZeroRed { .. })) {
+        return None;
+    }
+    let store_count = body
+        .iter()
+        .filter(|&&i| matches!(*f.inst(i), InstData::Store { .. }))
+        .count();
+    if store_count < 2 {
+        return None;
+    }
+    let mut an = Analyzer { f, h, in_loop, params: &params, kinds: FxHashMap::default(), w: None, nvec: 0, rev: Vec::new() };
+    // Re-classify bound (guaranteed invariant by caller).
+    match an.cls(bound, 0)? {
+        Kind::Uni { stride: 0, hoist: true } => {}
+        _ => return None,
+    }
+    type RawStore = (Inst, Type, Value, i32, Value);
+    let mut pos_of: FxHashMap<Inst, usize> = FxHashMap::default();
+    let mut raw_stores: SmallVec<[RawStore; 8]> = SmallVec::new();
+    let mut group_g: Option<u32> = None;
+    let mut elem_w: Option<u32> = None;
+    for (pos, &i) in body.iter().enumerate() {
+        pos_of.insert(i, pos);
+        if let InstData::Store { value, addr, offset, .. } = *f.inst(i) {
+            let ty = f.value_type(value);
+            Analyzer::shape(ty)?;
+            let b = ty.bytes() as i64;
+            let Kind::Uni { stride, .. } = an.cls(addr, 0)? else { return None };
+            if stride <= b || stride % b != 0 {
+                return None;
+            }
+            let g = (stride / b) as u32;
+            if !g.is_power_of_two() || g < 2 || g > 128 / ty.bits() {
+                return None;
+            }
+            match elem_w {
+                None => elem_w = Some(ty.bits()),
+                Some(w) if w == ty.bits() => {}
+                _ => return None,
+            }
+            match group_g {
+                None => group_g = Some(g),
+                Some(prev) if prev == g => {}
+                _ => return None,
+            }
+            raw_stores.push((i, ty, f.resolve(addr), offset, f.resolve(value)));
+        }
+    }
+    let w = elem_w?;
+    let g = group_g?;
+    let b = (w / 8) as i64;
+    let stride = (g as i64) * b;
+    let g_usize = g as usize;
+    if raw_stores.is_empty() || !raw_stores.len().is_multiple_of(g_usize) {
+        return None;
+    }
+
+    // Partition stores into contiguous groups of `g` elements at offsets `0, B, ..., (g-1)*B`.
+    let mut used = vec![false; raw_stores.len()];
+    let mut store_groups: Vec<(SmallVec<[Inst; 4]>, Type, TupleVals)> = Vec::new();
+    for s0 in 0..raw_stores.len() {
+        if used[s0] {
+            continue;
+        }
+        let (_, ty0, a0, o0, _) = raw_stores[s0];
+        let mut members: SmallVec<[(i64, usize); 4]> = SmallVec::new();
+        members.push((0, s0));
+        for s1 in s0 + 1..raw_stores.len() {
+            if used[s1] || raw_stores[s1].1 != ty0 {
+                continue;
+            }
+            if let Some(d) = const_addr_diff(f, a0, o0, raw_stores[s1].2, raw_stores[s1].3, None)
+                && d % b == 0
+                && d.abs() < stride
+            {
+                members.push((d, s1));
+            }
+        }
+        if members.len() != g_usize {
+            return None;
+        }
+        members.sort_by_key(|&(d, _)| d);
+        let base_d = members[0].0;
+        for (lane, &(d, _)) in members.iter().enumerate() {
+            if d - base_d != (lane as i64) * b {
+                return None;
+            }
+        }
+        let mut insts: SmallVec<[Inst; 4]> = SmallVec::new();
+        let mut vals: TupleVals = SmallVec::new();
+        for &(_, idx) in &members {
+            used[idx] = true;
+            insts.push(raw_stores[idx].0);
+            vals.push(raw_stores[idx].4);
+        }
+        store_groups.push((insts, ty0, vals));
+    }
+
+    // Lockstep isomorphic expression matching across each store group.
+    struct Matcher<'a, 'b> {
+        f: &'a Function,
+        an: &'b mut Analyzer<'a>,
+        w: u32,
+        g: usize,
+        b: i64,
+        stride: i64,
+        exprs: Vec<GroupExpr>,
+        memo: FxHashMap<TupleVals, usize>,
+        /// Compare tuples matched as `select` masks are kept separate from
+        /// `memo` so a lane mask (`0xFF`) is never reused as a stored value
+        /// (or a loaded `0x01` value reused as a `VSelect` mask).
+        cond_memo: FxHashMap<TupleVals, usize>,
+        load_groups: Vec<SmallVec<[Inst; 4]>>,
+    }
+
+    impl<'a, 'b> Matcher<'a, 'b> {
+        fn match_val(&mut self, raw: &TupleVals, depth: u32) -> Option<usize> {
+            if depth > 32 || raw.len() != self.g {
+                return None;
+            }
+            let vals: TupleVals = raw.iter().map(|&v| self.f.resolve(v)).collect();
+            if let Some(&id) = self.memo.get(&vals) {
+                return Some(id);
+            }
+            let ty = self.f.value_type(vals[0]);
+            if ty.bits() != self.w || !vals.iter().all(|&v| self.f.value_type(v) == ty) {
+                return None;
+            }
+            let shape = Analyzer::shape(ty)?;
+            // Case 1: every lane is a loop-invariant scalar (hoisted & packed in vph).
+            let mut all_inv = true;
+            for &v in &vals {
+                match self.an.cls(v, 0) {
+                    Some(Kind::Uni { stride: 0, hoist: true }) => {}
+                    _ => {
+                        all_inv = false;
+                        break;
+                    }
+                }
+            }
+            if all_inv {
+                let id = self.exprs.len();
+                self.exprs.push(GroupExpr::Inv(vals.clone()));
+                self.memo.insert(vals, id);
+                return Some(id);
+            }
+            // Case 2: all lanes are single-result instructions defined in the loop.
+            let mut insts: SmallVec<[Inst; 4]> = SmallVec::new();
+            for &v in &vals {
+                let ValueDef::Result(i, 0) = self.f.value_def(v) else { return None };
+                if !self.an.in_loop.contains_key(&i) {
+                    return None;
+                }
+                insts.push(i);
+            }
+            let expr = match *self.f.inst(insts[0]) {
+                InstData::Load { ty: lt, flags, addr: a0, offset: o0 } => {
+                    if lt != ty || flags.contains(MemFlags::VOLATILE) {
+                        return None;
+                    }
+                    let Kind::Uni { stride: s0, .. } = self.an.cls(a0, 0)? else { return None };
+                    if s0 != self.stride {
+                        return None;
+                    }
+                    let a0 = self.f.resolve(a0);
+                    let mut common_flags = flags;
+                    for (lane, &li) in insts.iter().enumerate().skip(1) {
+                        let InstData::Load { ty: lt1, flags: f1, addr: a1, offset: o1 } = *self.f.inst(li) else {
+                            return None;
+                        };
+                        if lt1 != ty || f1.contains(MemFlags::VOLATILE) {
+                            return None;
+                        }
+                        let Kind::Uni { stride: s1, .. } = self.an.cls(a1, 0)? else { return None };
+                        if s1 != self.stride {
+                            return None;
+                        }
+                        if const_addr_diff(self.f, a0, o0, self.f.resolve(a1), o1, None) != Some((lane as i64) * self.b) {
+                            return None;
+                        }
+                        common_flags = common_flags.common(f1);
+                    }
+                    if !self.load_groups.iter().any(|lg| lg[0] == insts[0]) {
+                        self.load_groups.push(insts.clone());
+                    }
+                    GroupExpr::Load { inst0: insts[0], flags: common_flags }
+                }
+                InstData::Binary { op, .. } => {
+                    vbinary_ok(op, shape)?;
+                    let mut lhs_v = TupleVals::new();
+                    let mut rhs_v = TupleVals::new();
+                    for &bi in &insts {
+                        let InstData::Binary { op: op1, args: [x, y] } = *self.f.inst(bi) else { return None };
+                        if op1 != op {
+                            return None;
+                        }
+                        lhs_v.push(x);
+                        rhs_v.push(y);
+                    }
+                    let lhs = self.match_val(&lhs_v, depth + 1)?;
+                    let rhs = self.match_val(&rhs_v, depth + 1)?;
+                    GroupExpr::Binary { op, shape, lhs, rhs }
+                }
+                InstData::Unary { op, ty: rt, arg: a0 } => {
+                    let from = self.f.value_type(a0);
+                    if from.bits() != self.w {
+                        return None;
+                    }
+                    match op {
+                        UnaryOp::NonNull => {}
+                        UnaryOp::Bitcast if from.bits() == rt.bits() => {}
+                        _ => {
+                            vunary_shape(op, from, rt)?;
+                        }
+                    }
+                    let mut args = TupleVals::new();
+                    for &ui in &insts {
+                        let InstData::Unary { op: op1, ty: rt1, arg: a1 } = *self.f.inst(ui) else { return None };
+                        if op1 != op || rt1 != rt || self.f.value_type(a1) != from {
+                            return None;
+                        }
+                        args.push(a1);
+                    }
+                    let arg = self.match_val(&args, depth + 1)?;
+                    GroupExpr::Unary { op, shape, arg }
+                }
+                InstData::Select { .. } => {
+                    let mut c_v = TupleVals::new();
+                    let mut a_v = TupleVals::new();
+                    let mut b_v = TupleVals::new();
+                    for &si in &insts {
+                        let InstData::Select { cond, args: [x, y] } = *self.f.inst(si) else { return None };
+                        c_v.push(cond);
+                        a_v.push(x);
+                        b_v.push(y);
+                    }
+                    let cond = self.match_cond(&c_v, depth + 1)?;
+                    let a = self.match_val(&a_v, depth + 1)?;
+                    let b = self.match_val(&b_v, depth + 1)?;
+                    GroupExpr::Select { cond, a, b }
+                }
+                _ => return None,
+            };
+            let id = self.exprs.len();
+            self.exprs.push(expr);
+            self.memo.insert(vals, id);
+            Some(id)
+        }
+
+        fn match_cond(&mut self, raw: &TupleVals, depth: u32) -> Option<usize> {
+            if depth > 32 || raw.len() != self.g {
+                return None;
+            }
+            let vals: TupleVals = raw.iter().map(|&v| self.f.resolve(v)).collect();
+            if let Some(&id) = self.cond_memo.get(&vals) {
+                return Some(id);
+            }
+            let mut insts: SmallVec<[Inst; 4]> = SmallVec::new();
+            for &v in &vals {
+                let ValueDef::Result(i, 0) = self.f.value_def(v) else { return None };
+                if !self.an.in_loop.contains_key(&i) {
+                    return None;
+                }
+                insts.push(i);
+            }
+            let expr = match *self.f.inst(insts[0]) {
+                InstData::Icmp { cc, args: [x0, _] } => {
+                    let ot = self.f.value_type(x0);
+                    if ot.bits() != self.w {
+                        return None;
+                    }
+                    let shape = Analyzer::shape(ot)?;
+                    let mut lhs_v = TupleVals::new();
+                    let mut rhs_v = TupleVals::new();
+                    for &ci in &insts {
+                        let InstData::Icmp { cc: cc1, args: [x, y] } = *self.f.inst(ci) else { return None };
+                        if cc1 != cc || self.f.value_type(x) != ot {
+                            return None;
+                        }
+                        lhs_v.push(x);
+                        rhs_v.push(y);
+                    }
+                    let lhs = self.match_val(&lhs_v, depth + 1)?;
+                    let rhs = self.match_val(&rhs_v, depth + 1)?;
+                    GroupExpr::Icmp { cc, shape, lhs, rhs }
+                }
+                InstData::Fcmp { cc, args: [x0, _] } => {
+                    let ot = self.f.value_type(x0);
+                    if ot.bits() != self.w {
+                        return None;
+                    }
+                    let shape = Analyzer::shape(ot)?;
+                    let mut lhs_v = TupleVals::new();
+                    let mut rhs_v = TupleVals::new();
+                    for &ci in &insts {
+                        let InstData::Fcmp { cc: cc1, args: [x, y] } = *self.f.inst(ci) else { return None };
+                        if cc1 != cc || self.f.value_type(x) != ot {
+                            return None;
+                        }
+                        lhs_v.push(x);
+                        rhs_v.push(y);
+                    }
+                    let lhs = self.match_val(&lhs_v, depth + 1)?;
+                    let rhs = self.match_val(&rhs_v, depth + 1)?;
+                    GroupExpr::Fcmp { cc, shape, lhs, rhs }
+                }
+                _ => return None,
+            };
+            let id = self.exprs.len();
+            self.exprs.push(expr);
+            self.cond_memo.insert(vals, id);
+            Some(id)
+        }
+    }
+
+    let mut matcher = Matcher {
+        f,
+        an: &mut an,
+        w,
+        g: g_usize,
+        b,
+        stride,
+        exprs: Vec::new(),
+        memo: FxHashMap::default(),
+        cond_memo: FxHashMap::default(),
+        load_groups: Vec::new(),
+    };
+    let mut gstores: Vec<GroupStore> = Vec::with_capacity(store_groups.len());
+    for (sinsts, _, vals) in &store_groups {
+        let val = matcher.match_val(vals, 0)?;
+        let &InstData::Store { flags, .. } = f.inst(sinsts[0]) else { unreachable!() };
+        let flags = sinsts[1..].iter().fold(flags, |common, &i| {
+            let &InstData::Store { flags, .. } = f.inst(i) else { unreachable!() };
+            common.common(flags)
+        });
+        gstores.push(GroupStore { inst0: sinsts[0], flags, val });
+    }
+    let exprs = matcher.exprs;
+    let load_groups = matcher.load_groups;
+
+    // Side guards (same as unit-stride).
+    let mut guards: Vec<SideGuard> = Vec::with_capacity(sides.len());
+    for &(t, next) in &sides {
+        guards.push(side_guard(f, &mut an, t, next)?);
+    }
+    let mut seen = FxHashMap::default();
+    let guard_values = guards.iter().flat_map(|g| match *g {
+        SideGuard::Truth { v, .. } | SideGuard::Cases { v, .. } => [v, v],
+        SideGuard::Range { x, l, .. } => [x, l.unwrap_or(x)],
+    });
+    if !guard_values.into_iter().all(|v| speculatable(f, &after_h, v, &mut seen)) {
+        return None;
+    }
+
+    let uf = if exprs.len() <= MAX_VEC_FOR_UF2 { 2 } else { 1 };
+    let min_len = 16u64 * uf as u64;
+    let entry_args: Option<SmallVec<[Value; 8]>> = match entries[..] {
+        [(t, e)] => Some(f.list(edge(f, t, e as usize).args).iter().map(|&v| f.resolve(v)).collect()),
+        _ => None,
+    };
+
+    // Runtime & static overlap checks across grouped accesses.
+    type GroupAccess = (Inst, bool, SmallVec<[Inst; 4]>, (Value, i32), crate::alias::Loc);
+    let mut group_accesses: SmallVec<[GroupAccess; 8]> = SmallVec::new();
+    for (sinsts, _, _) in &store_groups {
+        let InstData::Store { addr, offset, .. } = *f.inst(sinsts[0]) else { unreachable!() };
+        let addr = f.resolve(addr);
+        group_accesses.push((sinsts[0], true, sinsts.clone(), (addr, offset), loc(f, addr, offset as i64, u64::MAX)));
+    }
+    for linsts in &load_groups {
+        let InstData::Load { addr, offset, .. } = *f.inst(linsts[0]) else { unreachable!() };
+        let addr = f.resolve(addr);
+        group_accesses.push((linsts[0], false, linsts.clone(), (addr, offset), loc(f, addr, offset as i64, u64::MAX)));
+    }
+
+    let mut checks: Vec<(Inst, Inst)> = Vec::new();
+    let mut alias: Option<(AliasInfo, Option<Vec<Root>>)> = None;
+    for (si, (s, st, sinsts, sa, sl)) in group_accesses.iter().enumerate() {
+        if !*st {
+            continue;
+        }
+        for (ai, (a, ast, ainsts, aa, al)) in group_accesses.iter().enumerate() {
+            if ai == si || (*ast && ai < si) {
+                continue;
+            }
+            if let Some(diff) = const_addr_diff(f, sa.0, sa.1, aa.0, aa.1, entry_args.as_deref().map(|e| (h, e))) {
+                if diff == 0 {
+                    // Two store groups writing the same address, or a load reading
+                    // a lane AFTER the store wrote it: reject.
+                    if *ast {
+                        return None;
+                    }
+                    for lane in 0..g_usize {
+                        if pos_of[&ainsts[lane]] >= pos_of[&sinsts[lane]] {
+                            return None;
+                        }
+                    }
+                    continue;
+                }
+                if diff.unsigned_abs() < min_len {
+                    return None;
+                }
+            }
+            let distinct = match (sl.base, al.base) {
+                (Base::Slot(x), Base::Slot(y)) => x != y,
+                (Base::Sym(x), Base::Sym(y)) => x != y,
+                (Base::Slot(_), Base::Sym(_)) | (Base::Sym(_), Base::Slot(_)) => true,
+                _ => false,
+            };
+            let mut apart = || {
+                let (alias, roots) = alias.get_or_insert_with(|| (AliasInfo::compute(f), noalias_roots(f, cfg)));
+                [sl.base, al.base].iter().all(|b| match *b {
+                    Base::Val(v) => roots.as_ref().is_some_and(|r| r[v.index()].proven()),
+                    _ => true,
+                }) && !alias.may_alias(sl, al)
+            };
+            if distinct || (!f.noalias_args.is_empty() && apart()) {
+                continue;
+            }
+            checks.push((*s, *a));
+            if checks.len() > MAX_CHECKS {
+                return None;
+            }
+        }
+    }
+    for &(s, a) in &checks {
+        for i in [s, a] {
+            let (InstData::Load { addr, .. } | InstData::Store { addr, .. }) = *f.inst(i) else { unreachable!() };
+            if !speculatable(f, &after_h, addr, &mut seen) {
+                return None;
+            }
+        }
+    }
+
+    let kinds = an.kinds;
+    let in_loop = an.in_loop;
+    let plan = Plan {
+        h,
+        entries,
+        params,
+        iv,
+        bound,
+        cc,
+        kinds,
+        body,
+        in_loop,
+        checks,
+        w,
+        group: g,
+        uf,
+        rev: Vec::new(),
+        guards,
+        grouped: Some(GroupPlan { exprs, stores: gstores }),
+    };
     if f.ptr_32 && !wasm_plan_ok(f, &plan) {
         return None;
     }
@@ -1902,13 +2448,14 @@ fn transform(f: &mut Function, plan: &Plan) {
         guard = push(f, &mut em.g_insts, InstData::Binary { op: BinaryOp::Band, args: [guard, ok] }, Type::I8);
     }
     if !plan.checks.is_empty() {
-        // Byte length of every accessed range: K * W/8 (as a pointer-sized
-        // integer: i64, or i32 on wasm32).
+        // Byte length of every accessed range: K * group * W/8 (as a
+        // pointer-sized integer: i64, or i32 on wasm32).
         let pt = f.ptr_ty();
+        let bytes_per_iter = (plan.w / 8) * plan.group;
         let k64 = if ivt == pt {
-            if f.ptr_32 && plan.w > 8 {
+            if f.ptr_32 && bytes_per_iter > 1 {
                 // `K << esz` must not wrap the 32-bit pointer type either.
-                let lim = konst(f, &mut em.g_insts, ivt, (u32::MAX >> (plan.w / 8).trailing_zeros()) as u128);
+                let lim = konst(f, &mut em.g_insts, ivt, (u32::MAX >> bytes_per_iter.trailing_zeros()) as u128);
                 let fits = push(f, &mut em.g_insts, InstData::Icmp { cc: IntCC::Ule, args: [kv, lim] }, Type::I8);
                 guard = push(f, &mut em.g_insts, InstData::Binary { op: BinaryOp::Band, args: [guard, fits] }, Type::I8);
             }
@@ -1918,12 +2465,12 @@ fn transform(f: &mut Function, plan: &Plan) {
         } else {
             // A 64-bit count on a 32-bit target: the byte length must fit
             // the pointer type, or the overlap tests below would wrap.
-            let lim = konst(f, &mut em.g_insts, ivt, (u32::MAX >> (plan.w / 8).trailing_zeros()) as u128);
+            let lim = konst(f, &mut em.g_insts, ivt, (u32::MAX >> bytes_per_iter.trailing_zeros()) as u128);
             let fits = push(f, &mut em.g_insts, InstData::Icmp { cc: IntCC::Ule, args: [kv, lim] }, Type::I8);
             guard = push(f, &mut em.g_insts, InstData::Binary { op: BinaryOp::Band, args: [guard, fits] }, Type::I8);
             push(f, &mut em.g_insts, InstData::Unary { op: UnaryOp::Trunc, ty: pt, arg: kv }, pt)
         };
-        let esz = konst(f, &mut em.g_insts, pt, (plan.w / 8).trailing_zeros() as u128);
+        let esz = konst(f, &mut em.g_insts, pt, bytes_per_iter.trailing_zeros() as u128);
         let len = push(f, &mut em.g_insts, InstData::Binary { op: BinaryOp::Ishl, args: [k64, esz] }, pt);
         let mut starts: FxHashMap<Inst, (Value, Value)> = FxHashMap::default();
         let mut range = |f: &mut Function, em: &mut Emitter, i: Inst| -> (Value, Value) {
@@ -1965,22 +2512,163 @@ fn transform(f: &mut Function, plan: &Plan) {
     }
 
     // ---- vector loop body, in program order.
-    for &i in &plan.body {
-        match *f.inst(i) {
-            InstData::Store { flags, value, addr, offset } => {
-                let a = em.uni(f, addr, Ctx::Body);
-                let flags = flags.widened();
-                for u in 0..uf {
-                    let v = em.vec(f, value, u);
-                    let si = f.make_inst(InstData::Store { flags, value: v, addr: a, offset: offset + 16 * u as i32 }, &[]);
-                    em.vb_insts.push(si);
+    if let Some(gp) = &plan.grouped {
+        let mut gvecs: Vec<[Value; 2]> = Vec::with_capacity(gp.exprs.len());
+        let g = plan.group as usize;
+        let wb = (plan.w / 8) as usize;
+        let lanes = (128 / plan.w) as usize;
+        for expr in &gp.exprs {
+            let parts = match expr {
+                GroupExpr::Inv(vals) => {
+                    let ty = f.value_type(vals[0]);
+                    let shape = VecShape::from_lane(ty).unwrap();
+                    let v = if vals.iter().all(|&x| x == vals[0]) {
+                        if let Some((_, bits)) = const_of(f, vals[0]) {
+                            let (i, c) = make_vconst(f, crate::fold::vsplat(shape, bits));
+                            em.vph_insts.push(i);
+                            c
+                        } else {
+                            let x = em.uni(f, vals[0], Ctx::Hoist);
+                            push(f, &mut em.vph_insts, InstData::Splat { shape, arg: x }, Type::V128)
+                        }
+                    } else if vals.iter().all(|&x| const_of(f, x).is_some()) {
+                        let mut bits = 0u128;
+                        for l in 0..lanes {
+                            let (_, c) = const_of(f, vals[l % g]).unwrap();
+                            bits = crate::fold::set_lane(shape, bits, l as u32, c);
+                        }
+                        let (i, c) = make_vconst(f, bits);
+                        em.vph_insts.push(i);
+                        c
+                    } else {
+                        let x0 = em.uni(f, vals[0], Ctx::Hoist);
+                        let mut v = push(f, &mut em.vph_insts, InstData::Splat { shape, arg: x0 }, Type::V128);
+                        for (lane, &val) in vals.iter().enumerate().skip(1) {
+                            let xg = em.uni(f, val, Ctx::Hoist);
+                            v = push(
+                                f,
+                                &mut em.vph_insts,
+                                InstData::InsertLane { shape, lane: lane as u8, args: [v, xg] },
+                                Type::V128,
+                            );
+                        }
+                        if g < lanes {
+                            let mut idx = [0u8; 16];
+                            for (byte_i, slot) in idx.iter_mut().enumerate() {
+                                let lane = byte_i / wb;
+                                let byte = byte_i % wb;
+                                *slot = ((lane % g) * wb + byte) as u8;
+                            }
+                            v = push(f, &mut em.vph_insts, InstData::Shuffle { args: [v, v], idx }, Type::V128);
+                        }
+                        v
+                    };
+                    [v, v]
                 }
+                GroupExpr::Load { inst0, flags } => {
+                    let InstData::Load { addr, offset, .. } = *f.inst(*inst0) else { unreachable!() };
+                    let a = em.uni(f, addr, Ctx::Body);
+                    let flags = flags.widened();
+                    let mut p = [Value::INVALID; 2];
+                    for u in 0..uf {
+                        p[u as usize] = push(
+                            f,
+                            &mut em.vb_insts,
+                            InstData::Load { ty: Type::V128, flags, addr: a, offset: offset + 16 * u as i32 },
+                            Type::V128,
+                        );
+                    }
+                    p
+                }
+                GroupExpr::Binary { op, shape, lhs, rhs } => {
+                    let mut p = [Value::INVALID; 2];
+                    for u in 0..uf {
+                        let (va, vb) = (gvecs[*lhs][u as usize], gvecs[*rhs][u as usize]);
+                        p[u as usize] = push(
+                            f,
+                            &mut em.vb_insts,
+                            InstData::VBinary { op: *op, shape: *shape, args: [va, vb] },
+                            Type::V128,
+                        );
+                    }
+                    p
+                }
+                GroupExpr::Unary { op, shape, arg } => {
+                    let mut p = [Value::INVALID; 2];
+                    for u in 0..uf {
+                        let va = gvecs[*arg][u as usize];
+                        p[u as usize] = match op {
+                            UnaryOp::NonNull | UnaryOp::Bitcast => va,
+                            _ => push(f, &mut em.vb_insts, InstData::VUnary { op: *op, shape: *shape, arg: va }, Type::V128),
+                        };
+                    }
+                    p
+                }
+                GroupExpr::Icmp { cc, shape, lhs, rhs } => {
+                    let mut p = [Value::INVALID; 2];
+                    for u in 0..uf {
+                        let (va, vb) = (gvecs[*lhs][u as usize], gvecs[*rhs][u as usize]);
+                        p[u as usize] = push(
+                            f,
+                            &mut em.vb_insts,
+                            InstData::VIcmp { cc: *cc, shape: *shape, args: [va, vb] },
+                            Type::V128,
+                        );
+                    }
+                    p
+                }
+                GroupExpr::Fcmp { cc, shape, lhs, rhs } => {
+                    let mut p = [Value::INVALID; 2];
+                    for u in 0..uf {
+                        let (va, vb) = (gvecs[*lhs][u as usize], gvecs[*rhs][u as usize]);
+                        p[u as usize] = push(
+                            f,
+                            &mut em.vb_insts,
+                            InstData::VFcmp { cc: *cc, shape: *shape, args: [va, vb] },
+                            Type::V128,
+                        );
+                    }
+                    p
+                }
+                GroupExpr::Select { cond, a, b } => {
+                    let mut p = [Value::INVALID; 2];
+                    for u in 0..uf {
+                        let (m, va, vb) = (gvecs[*cond][u as usize], gvecs[*a][u as usize], gvecs[*b][u as usize]);
+                        p[u as usize] = push(f, &mut em.vb_insts, InstData::VSelect { args: [m, va, vb] }, Type::V128);
+                    }
+                    p
+                }
+            };
+            gvecs.push(parts);
+        }
+        for gs in &gp.stores {
+            let InstData::Store { addr, offset, .. } = *f.inst(gs.inst0) else { unreachable!() };
+            let a = em.uni(f, addr, Ctx::Body);
+            let flags = gs.flags.widened();
+            for u in 0..uf {
+                let v = gvecs[gs.val][u as usize];
+                let si = f.make_inst(InstData::Store { flags, value: v, addr: a, offset: offset + 16 * u as i32 }, &[]);
+                em.vb_insts.push(si);
             }
-            _ => {
-                if f.num_results(i) == 1 {
-                    let r = f.first_result(i);
-                    if matches!(plan.kinds.get(&r), Some(Kind::Vec | Kind::Mask)) {
-                        em.emit_vec_inst(f, i);
+        }
+    } else {
+        for &i in &plan.body {
+            match *f.inst(i) {
+                InstData::Store { flags, value, addr, offset } => {
+                    let a = em.uni(f, addr, Ctx::Body);
+                    let flags = flags.widened();
+                    for u in 0..uf {
+                        let v = em.vec(f, value, u);
+                        let si = f.make_inst(InstData::Store { flags, value: v, addr: a, offset: offset + 16 * u as i32 }, &[]);
+                        em.vb_insts.push(si);
+                    }
+                }
+                _ => {
+                    if f.num_results(i) == 1 {
+                        let r = f.first_result(i);
+                        if matches!(plan.kinds.get(&r), Some(Kind::Vec | Kind::Mask)) {
+                            em.emit_vec_inst(f, i);
+                        }
                     }
                 }
             }
@@ -3364,5 +4052,699 @@ block6:
         let neg_src = u8_src.replace("  store v, p\n", "  store az, p\n");
         let (_, _, neg_changed) = vectorize_kernel(&neg_src);
         assert!(!neg_changed, "reduction param used inside body must not vectorize");
+    }
+
+    #[test]
+    fn grouped_stereo_f32x2_loop_vectorizes_and_refines() {
+        let src = r#"
+data @mem local data align 16 zero 1024
+func @kernel(i64, i64, i64, f32, f32) local {
+block0(dst: i64, src: i64, n: i64, gain_l: f32, gain_r: f32):
+  zero = iconst.i64 0
+  jump block1(zero)
+block1(i: i64):
+  go = icmp ult i, n
+  brif go, block2, block3
+block2:
+  three = iconst.i64 3
+  off = ishl i, three
+  pd = iadd dst, off
+  ps = iadd src, off
+  d0 = load.f32 pd
+  s0 = load.f32 ps
+  m0 = fmul s0, gain_l
+  r0 = fadd d0, m0
+  store r0, pd
+  d1 = load.f32 pd+4
+  s1 = load.f32 ps+4
+  m1 = fmul s1, gain_r
+  r1 = fadd d1, m1
+  store r1, pd+4
+  one = iconst.i64 1
+  next = iadd i, one
+  jump block1(next)
+block3:
+  return
+}
+func @drive(i64, i64, i64) -> f32 export {
+block0(d_off: i64, s_off: i64, n: i64):
+  base = symbol_addr @mem
+  dst = iadd base, d_off
+  src = iadd base, s_off
+  zero = iconst.i64 0
+  lim = iconst.i64 128
+  jump block1(zero)
+block1(k: i64):
+  ok = icmp ult k, lim
+  brif ok, block2, block3
+block2:
+  two = iconst.i64 2
+  off = ishl k, two
+  p = iadd base, off
+  fk = stof.f32 k
+  store fk, p
+  one = iconst.i64 1
+  kn = iadd k, one
+  jump block1(kn)
+block3:
+  gl = fconst.f32 0x3e800000
+  gr = fconst.f32 0x3f400000
+  call @kernel(dst, src, n, gl, gr)
+  z = fconst.f32 0x0
+  jump block4(zero, z)
+block4(j: i64, acc: f32):
+  ok2 = icmp ult j, lim
+  brif ok2, block5, block6
+block5:
+  two2 = iconst.i64 2
+  off2 = ishl j, two2
+  p2 = iadd base, off2
+  v = load.f32 p2
+  acc2 = fadd acc, v
+  one2 = iconst.i64 1
+  jn = iadd j, one2
+  jump block4(jn, acc2)
+block6:
+  return acc
+}
+"#;
+        let (orig, opt, changed) = vectorize_kernel(src);
+        let f = opt.body(opt.decls.func_by_name("kernel").unwrap()).unwrap();
+        assert!(changed, "expected stereo f32x2 loop to vectorize:\n{f}");
+        assert!(
+            f.layout_insts().any(|(_, i)| matches!(f.inst(i), InstData::Load { ty: Type::V128, .. })),
+            "expected v128 load:\n{f}"
+        );
+        let driver = orig.decls.func_by_name("drive").unwrap();
+        // Test disjoint, in-place, and partially overlapping buffers across odd/even lengths.
+        for &(doff, soff) in &[(0i64, 256i64), (0, 0), (0, 8), (8, 0)] {
+            for &n in &[0i64, 1, 2, 3, 4, 5, 8, 9, 16, 17] {
+                let args = [Val::i64(doff), Val::i64(soff), Val::i64(n)];
+                let before = run_outcome(&orig, driver, &args, 100_000);
+                assert!(before.result.is_ok(), "{args:?}: {:?}", before.result);
+                let after = run_outcome(&opt, driver, &args, 100_000);
+                check_refines(&before, &after).unwrap_or_else(|e| panic!("{args:?}: {e}\n{f}"));
+            }
+        }
+    }
+
+    /// Regression test for B1(a): a compare tuple matched as a `select` mask
+    /// produces lane masks (`0xFF`/`0x00`), which must never be reused from
+    /// `memo` as the `0x01`/`0x00` byte value stored to memory.
+    #[test]
+    fn grouped_select_cond_not_reused_as_stored_value() {
+        let src = r#"
+data @mem local data align 16 zero 512
+func @kernel(i64, i64, i64, i64, i8) local {
+block0(dst: i64, cmp_out: i64, src: i64, n: i64, k: i8):
+  zero = iconst.i64 0
+  jump block1(zero)
+block1(i: i64):
+  go = icmp ult i, n
+  brif go, block2, block3
+block2:
+  one = iconst.i64 1
+  off = ishl i, one
+  pa = iadd src, off
+  pd = iadd dst, off
+  pc = iadd cmp_out, off
+  a0 = load.i8 pa
+  c0 = icmp ult a0, k
+  r0 = select c0, a0, k
+  store r0, pd
+  store c0, pc
+  a1 = load.i8 pa+1
+  c1 = icmp ult a1, k
+  r1 = select c1, a1, k
+  store r1, pd+1
+  store c1, pc+1
+  next = iadd i, one
+  jump block1(next)
+block3:
+  return
+}
+func @drive(i64) -> i64, i64 export {
+block0(n: i64):
+  base = symbol_addr @mem
+  c128 = iconst.i64 128
+  c256 = iconst.i64 256
+  dst = iadd base, c128
+  cmp_out = iadd base, c256
+  zero = iconst.i64 0
+  one = iconst.i64 1
+  lim = iconst.i64 64
+  jump block1(zero)
+block1(j: i64):
+  ok = icmp ult j, lim
+  brif ok, block2, block3
+block2:
+  p = iadd base, j
+  jb = trunc.i8 j
+  store jb, p
+  jn = iadd j, one
+  jump block1(jn)
+block3:
+  k = iconst.i8 20
+  call @kernel(dst, cmp_out, base, n, k)
+  total = ishl n, one
+  jump block4(zero, zero, zero)
+block4(m: i64, sum_d: i64, sum_c: i64):
+  ok2 = icmp ult m, total
+  brif ok2, block5, block6
+block5:
+  pd = iadd dst, m
+  pc = iadd cmp_out, m
+  vd = load.i8 pd
+  vc = load.i8 pc
+  vde = uext.i64 vd
+  vce = uext.i64 vc
+  sd2 = iadd sum_d, vde
+  sc2 = iadd sum_c, vce
+  mn = iadd m, one
+  jump block4(mn, sd2, sc2)
+block6:
+  return sum_d, sum_c
+}
+"#;
+        let (orig, opt, changed) = vectorize_kernel(src);
+        let f = opt.body(opt.decls.func_by_name("kernel").unwrap()).unwrap();
+        let driver = orig.decls.func_by_name("drive").unwrap();
+        for &n in &[0i64, 1, 8, 16, 17, 32] {
+            let args = [Val::i64(n)];
+            let before = run_outcome(&orig, driver, &args, 100_000);
+            assert!(before.result.is_ok(), "n={n}: {:?}", before.result);
+            let after = run_outcome(&opt, driver, &args, 100_000);
+            check_refines(&before, &after).unwrap_or_else(|e| panic!("n={n}: {e}\n{f}"));
+        }
+        assert!(!changed, "compare used as both select mask and stored i8 value must not reuse mask:\n{f}");
+    }
+
+    /// Regression test for B1(b): a loaded `0x01`/`0x00` byte tuple cached in
+    /// `memo` must never be reused by `match_cond` as a `VSelect` lane mask.
+    #[test]
+    fn grouped_loaded_bool_not_reused_as_select_mask() {
+        let src = r#"
+data @mem local data align 16 zero 512
+func @kernel(i64, i64, i64, i64, i64, i8) local {
+block0(cond_in: i64, echo_out: i64, src: i64, dst: i64, n: i64, k: i8):
+  zero = iconst.i64 0
+  jump block1(zero)
+block1(i: i64):
+  go = icmp ult i, n
+  brif go, block2, block3
+block2:
+  one = iconst.i64 1
+  off = ishl i, one
+  pc = iadd cond_in, off
+  pe = iadd echo_out, off
+  pa = iadd src, off
+  pd = iadd dst, off
+  c0 = load.i8 pc
+  store c0, pe
+  a0 = load.i8 pa
+  r0 = select c0, a0, k
+  store r0, pd
+  c1 = load.i8 pc+1
+  store c1, pe+1
+  a1 = load.i8 pa+1
+  r1 = select c1, a1, k
+  store r1, pd+1
+  next = iadd i, one
+  jump block1(next)
+block3:
+  return
+}
+func @drive(i64) -> i64, i64 export {
+block0(n: i64):
+  base = symbol_addr @mem
+  c64 = iconst.i64 64
+  c128 = iconst.i64 128
+  c192 = iconst.i64 192
+  echo_out = iadd base, c64
+  src = iadd base, c128
+  dst = iadd base, c192
+  zero = iconst.i64 0
+  one = iconst.i64 1
+  lim = iconst.i64 64
+  jump block1(zero)
+block1(j: i64):
+  ok = icmp ult j, lim
+  brif ok, block2, block3
+block2:
+  pc = iadd base, j
+  pa = iadd src, j
+  b1 = band j, one
+  cb = trunc.i8 b1
+  store cb, pc
+  aa = iconst.i8 -86
+  store aa, pa
+  jn = iadd j, one
+  jump block1(jn)
+block3:
+  k = iconst.i8 85
+  call @kernel(base, echo_out, src, dst, n, k)
+  total = ishl n, one
+  jump block4(zero, zero, zero)
+block4(m: i64, sum_e: i64, sum_d: i64):
+  ok2 = icmp ult m, total
+  brif ok2, block5, block6
+block5:
+  pe = iadd echo_out, m
+  pd = iadd dst, m
+  ve = load.i8 pe
+  vd = load.i8 pd
+  vee = uext.i64 ve
+  vde = uext.i64 vd
+  se2 = iadd sum_e, vee
+  sd2 = iadd sum_d, vde
+  mn = iadd m, one
+  jump block4(mn, se2, sd2)
+block6:
+  return sum_e, sum_d
+}
+"#;
+        let (orig, opt, changed) = vectorize_kernel(src);
+        let f = opt.body(opt.decls.func_by_name("kernel").unwrap()).unwrap();
+        let driver = orig.decls.func_by_name("drive").unwrap();
+        for &n in &[0i64, 1, 8, 16, 17, 32] {
+            let args = [Val::i64(n)];
+            let before = run_outcome(&orig, driver, &args, 100_000);
+            assert!(before.result.is_ok(), "n={n}: {:?}", before.result);
+            let after = run_outcome(&opt, driver, &args, 100_000);
+            check_refines(&before, &after).unwrap_or_else(|e| panic!("n={n}: {e}\n{f}"));
+        }
+        assert!(!changed, "loaded i8 bool must not be reused as VSelect mask:\n{f}");
+    }
+
+    /// Regression test for B2: a grouped stride-`G*B` loop that also carries a
+    /// `ZeroRed` header parameter must be rejected cleanly by `analyze_grouped`
+    /// instead of panicking during vector emission.
+    #[test]
+    fn grouped_loop_with_zero_red_param_does_not_panic() {
+        let src = r#"
+data @mem local data align 16 zero 512
+func @kernel(i64, i64, i64, i32, i32) -> i8 local {
+block0(dst: i64, src: i64, n: i64, k0: i32, k1: i32):
+  zero = iconst.i64 0
+  z8 = iconst.i8 0
+  jump block1(zero, z8)
+block1(i: i64, any: i8):
+  go = icmp ult i, n
+  brif go, block2, block3
+block2:
+  three = iconst.i64 3
+  off = ishl i, three
+  pd = iadd dst, off
+  ps = iadd src, off
+  s0 = load.i32 ps
+  s1 = load.i32 ps+4
+  r0 = iadd s0, k0
+  r1 = iadd s1, k1
+  store r0, pd
+  store r1, pd+4
+  z32 = iconst.i32 0
+  nz = icmp ne s0, z32
+  any1 = bor any, nz
+  one = iconst.i64 1
+  next = iadd i, one
+  jump block1(next, any1)
+block3:
+  return any
+}
+func @drive(i64, i32) -> i8, i64 export {
+block0(n: i64, fill: i32):
+  base = symbol_addr @mem
+  c256 = iconst.i64 256
+  dst = iadd base, c256
+  zero = iconst.i64 0
+  one = iconst.i64 1
+  two = iconst.i64 2
+  lim = iconst.i64 64
+  jump block1(zero)
+block1(j: i64):
+  ok = icmp ult j, lim
+  brif ok, block2, block3
+block2:
+  off = ishl j, two
+  p = iadd base, off
+  store fill, p
+  jn = iadd j, one
+  jump block1(jn)
+block3:
+  k0 = iconst.i32 3
+  k1 = iconst.i32 7
+  any = call @kernel(dst, base, n, k0, k1)
+  total = ishl n, one
+  jump block4(zero, zero)
+block4(m: i64, sum: i64):
+  ok2 = icmp ult m, total
+  brif ok2, block5, block6
+block5:
+  off2 = ishl m, two
+  p2 = iadd dst, off2
+  v = load.i32 p2
+  ve = sext.i64 v
+  sum2 = iadd sum, ve
+  mn = iadd m, one
+  jump block4(mn, sum2)
+block6:
+  return any, sum
+}
+"#;
+        let (orig, opt, changed) = vectorize_kernel(src);
+        let f = opt.body(opt.decls.func_by_name("kernel").unwrap()).unwrap();
+        assert!(!changed, "grouped loop with ZeroRed header param must stay scalar:\n{f}");
+        let driver = orig.decls.func_by_name("drive").unwrap();
+        for &n in &[0i64, 1, 4, 8, 9, 16] {
+            for &fill in &[0i32, 5] {
+                let args = [Val::i64(n), Val::i32(fill)];
+                let before = run_outcome(&orig, driver, &args, 100_000);
+                assert!(before.result.is_ok(), "n={n} fill={fill}: {:?}", before.result);
+                let after = run_outcome(&opt, driver, &args, 100_000);
+                check_refines(&before, &after).unwrap_or_else(|e| panic!("n={n} fill={fill}: {e}\n{f}"));
+            }
+        }
+    }
+
+    /// Differential coverage of grouped vectorization across multiple element
+    /// types and group sizes (`i8`×4, `i16`×2, `i32`×2 with select, `f64`×2),
+    /// plus verification that `MemFlags` are intersected across all lanes.
+    #[test]
+    fn grouped_vectorize_element_types_and_group_sizes_refine() {
+        // 1. i8 x 4 (RGBA stride-4) with per-channel invariant offsets and add.
+        let i8x4_src = r#"
+data @mem local data align 16 zero 512
+func @kernel(i64, i64, i64, i8, i8, i8, i8) local {
+block0(dst: i64, src: i64, n: i64, c0: i8, c1: i8, c2: i8, c3: i8):
+  zero = iconst.i64 0
+  jump block1(zero)
+block1(i: i64):
+  go = icmp ult i, n
+  brif go, block2, block3
+block2:
+  two = iconst.i64 2
+  off = ishl i, two
+  pd = iadd dst, off
+  ps = iadd src, off
+  s0 = load.i8 ps
+  s1 = load.i8 ps+1
+  s2 = load.i8 ps+2
+  s3 = load.i8 ps+3
+  r0 = iadd s0, c0
+  r1 = iadd s1, c1
+  r2 = iadd s2, c2
+  r3 = iadd s3, c3
+  store r0, pd
+  store r1, pd+1
+  store r2, pd+2
+  store r3, pd+3
+  one = iconst.i64 1
+  next = iadd i, one
+  jump block1(next)
+block3:
+  return
+}
+func @drive(i64, i64, i64) -> i64 export {
+block0(doff: i64, soff: i64, n: i64):
+  base = symbol_addr @mem
+  dst = iadd base, doff
+  src = iadd base, soff
+  zero = iconst.i64 0
+  one = iconst.i64 1
+  lim = iconst.i64 256
+  jump block1(zero)
+block1(k: i64):
+  ok = icmp ult k, lim
+  brif ok, block2, block3
+block2:
+  p = iadd base, k
+  kb = trunc.i8 k
+  store kb, p
+  kn = iadd k, one
+  jump block1(kn)
+block3:
+  c0 = iconst.i8 1
+  c1 = iconst.i8 3
+  c2 = iconst.i8 7
+  c3 = iconst.i8 15
+  call @kernel(dst, src, n, c0, c1, c2, c3)
+  jump block4(zero, zero)
+block4(j: i64, acc: i64):
+  ok2 = icmp ult j, lim
+  brif ok2, block5, block6
+block5:
+  p2 = iadd base, j
+  v = load.i8 p2
+  ve = uext.i64 v
+  acc2 = iadd acc, ve
+  jn = iadd j, one
+  jump block4(jn, acc2)
+block6:
+  return acc
+}
+"#;
+        // 2. i16 x 2 (stride-4) with mixed lane MemFlags (`notrap` on lane 0 only).
+        let i16x2_src = r#"
+data @mem local data align 16 zero 512
+func @kernel(i64, i64, i64, i16, i16) local {
+block0(dst: i64, src: i64, n: i64, k0: i16, k1: i16):
+  zero = iconst.i64 0
+  jump block1(zero)
+block1(i: i64):
+  go = icmp ult i, n
+  brif go, block2, block3
+block2:
+  two = iconst.i64 2
+  off = ishl i, two
+  pd = iadd dst, off
+  ps = iadd src, off
+  s0 = load.i16 notrap ps
+  s1 = load.i16 ps+2
+  r0 = imul s0, k0
+  r1 = imul s1, k1
+  store notrap r0, pd
+  store r1, pd+2
+  one = iconst.i64 1
+  next = iadd i, one
+  jump block1(next)
+block3:
+  return
+}
+func @drive(i64, i64, i64) -> i64 export {
+block0(doff: i64, soff: i64, n: i64):
+  base = symbol_addr @mem
+  dst = iadd base, doff
+  src = iadd base, soff
+  zero = iconst.i64 0
+  one = iconst.i64 1
+  lim = iconst.i64 128
+  jump block1(zero)
+block1(k: i64):
+  ok = icmp ult k, lim
+  brif ok, block2, block3
+block2:
+  off = ishl k, one
+  p = iadd base, off
+  kw = trunc.i16 k
+  store kw, p
+  kn = iadd k, one
+  jump block1(kn)
+block3:
+  k0 = iconst.i16 3
+  k1 = iconst.i16 5
+  call @kernel(dst, src, n, k0, k1)
+  jump block4(zero, zero)
+block4(j: i64, acc: i64):
+  ok2 = icmp ult j, lim
+  brif ok2, block5, block6
+block5:
+  off2 = ishl j, one
+  p2 = iadd base, off2
+  v = load.i16 p2
+  ve = uext.i64 v
+  acc2 = iadd acc, ve
+  jn = iadd j, one
+  jump block4(jn, acc2)
+block6:
+  return acc
+}
+"#;
+        // 3. i32 x 2 (stride-8) with grouped icmp + select.
+        let i32x2_src = r#"
+data @mem local data align 16 zero 1024
+func @kernel(i64, i64, i64, i32, i32) local {
+block0(dst: i64, src: i64, n: i64, lo: i32, hi: i32):
+  zero = iconst.i64 0
+  jump block1(zero)
+block1(i: i64):
+  go = icmp ult i, n
+  brif go, block2, block3
+block2:
+  three = iconst.i64 3
+  off = ishl i, three
+  pd = iadd dst, off
+  ps = iadd src, off
+  s0 = load.i32 ps
+  s1 = load.i32 ps+4
+  c0 = icmp slt s0, lo
+  c1 = icmp slt s1, hi
+  r0 = select c0, lo, s0
+  r1 = select c1, hi, s1
+  store r0, pd
+  store r1, pd+4
+  one = iconst.i64 1
+  next = iadd i, one
+  jump block1(next)
+block3:
+  return
+}
+func @drive(i64, i64, i64) -> i64 export {
+block0(doff: i64, soff: i64, n: i64):
+  base = symbol_addr @mem
+  dst = iadd base, doff
+  src = iadd base, soff
+  zero = iconst.i64 0
+  one = iconst.i64 1
+  two = iconst.i64 2
+  lim = iconst.i64 128
+  jump block1(zero)
+block1(k: i64):
+  ok = icmp ult k, lim
+  brif ok, block2, block3
+block2:
+  off = ishl k, two
+  p = iadd base, off
+  kw = trunc.i32 k
+  store kw, p
+  kn = iadd k, one
+  jump block1(kn)
+block3:
+  lo = iconst.i32 10
+  hi = iconst.i32 25
+  call @kernel(dst, src, n, lo, hi)
+  jump block4(zero, zero)
+block4(j: i64, acc: i64):
+  ok2 = icmp ult j, lim
+  brif ok2, block5, block6
+block5:
+  off2 = ishl j, two
+  p2 = iadd base, off2
+  v = load.i32 p2
+  ve = sext.i64 v
+  acc2 = iadd acc, ve
+  jn = iadd j, one
+  jump block4(jn, acc2)
+block6:
+  return acc
+}
+"#;
+        // 4. f64 x 2 (stride-16, G == lanes) complex/2D scale-add.
+        let f64x2_src = r#"
+data @mem local data align 16 zero 1024
+func @kernel(i64, i64, i64, f64, f64) local {
+block0(dst: i64, src: i64, n: i64, a: f64, b: f64):
+  zero = iconst.i64 0
+  jump block1(zero)
+block1(i: i64):
+  go = icmp ult i, n
+  brif go, block2, block3
+block2:
+  four = iconst.i64 4
+  off = ishl i, four
+  pd = iadd dst, off
+  ps = iadd src, off
+  d0 = load.f64 pd
+  s0 = load.f64 ps
+  m0 = fmul s0, a
+  r0 = fadd d0, m0
+  store r0, pd
+  d1 = load.f64 pd+8
+  s1 = load.f64 ps+8
+  m1 = fmul s1, b
+  r1 = fadd d1, m1
+  store r1, pd+8
+  one = iconst.i64 1
+  next = iadd i, one
+  jump block1(next)
+block3:
+  return
+}
+func @drive(i64, i64, i64) -> f64 export {
+block0(doff: i64, soff: i64, n: i64):
+  base = symbol_addr @mem
+  dst = iadd base, doff
+  src = iadd base, soff
+  zero = iconst.i64 0
+  one = iconst.i64 1
+  three = iconst.i64 3
+  lim = iconst.i64 64
+  jump block1(zero)
+block1(k: i64):
+  ok = icmp ult k, lim
+  brif ok, block2, block3
+block2:
+  off = ishl k, three
+  p = iadd base, off
+  fk = stof.f64 k
+  store fk, p
+  kn = iadd k, one
+  jump block1(kn)
+block3:
+  a = fconst.f64 0x3fd0000000000000
+  b = fconst.f64 0x3fe8000000000000
+  call @kernel(dst, src, n, a, b)
+  z = fconst.f64 0x0
+  jump block4(zero, z)
+block4(j: i64, acc: f64):
+  ok2 = icmp ult j, lim
+  brif ok2, block5, block6
+block5:
+  off2 = ishl j, three
+  p2 = iadd base, off2
+  v = load.f64 p2
+  acc2 = fadd acc, v
+  jn = iadd j, one
+  jump block4(jn, acc2)
+block6:
+  return acc
+}
+"#;
+        for (name, src, offsets, lens) in [
+            ("i8x4", i8x4_src, &[(0i64, 128i64), (0, 0), (0, 4), (4, 0)][..], &[0i64, 1, 3, 4, 8, 9, 16, 17][..]),
+            ("i16x2", i16x2_src, &[(0, 128), (0, 0), (0, 4), (4, 0)], &[0, 1, 3, 4, 8, 9, 16, 17]),
+            ("i32x2", i32x2_src, &[(0, 256), (0, 0), (0, 8), (8, 0)], &[0, 1, 2, 4, 5, 8, 9, 16]),
+            ("f64x2", f64x2_src, &[(0, 256), (0, 0), (0, 16), (16, 0)], &[0, 1, 2, 3, 4, 5, 8, 9]),
+        ] {
+            let (orig, opt, changed) = vectorize_kernel(src);
+            let f = opt.body(opt.decls.func_by_name("kernel").unwrap()).unwrap();
+            assert!(changed, "{name}: expected grouped loop to vectorize:\n{f}");
+            assert!(
+                f.layout_insts().any(|(_, i)| matches!(f.inst(i), InstData::Load { ty: Type::V128, .. })),
+                "{name}: expected v128 load:\n{f}"
+            );
+            if name == "i16x2" {
+                for (_, i) in f.layout_insts() {
+                    match *f.inst(i) {
+                        InstData::Load { ty: Type::V128, flags, .. } => {
+                            assert!(!flags.contains(MemFlags::NOTRAP), "v128 load must intersect lane flags:\n{f}");
+                        }
+                        InstData::Store { flags, value, .. } if f.value_type(value) == Type::V128 => {
+                            assert!(!flags.contains(MemFlags::NOTRAP), "v128 store must intersect lane flags:\n{f}");
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            let driver = orig.decls.func_by_name("drive").unwrap();
+            for &(doff, soff) in offsets {
+                for &n in lens {
+                    let args = [Val::i64(doff), Val::i64(soff), Val::i64(n)];
+                    let before = run_outcome(&orig, driver, &args, 100_000);
+                    assert!(before.result.is_ok(), "{name} {args:?}: {:?}", before.result);
+                    let after = run_outcome(&opt, driver, &args, 100_000);
+                    check_refines(&before, &after).unwrap_or_else(|e| panic!("{name} {args:?}: {e}\n{f}"));
+                }
+            }
+        }
     }
 }

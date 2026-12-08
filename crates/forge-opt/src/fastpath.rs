@@ -53,8 +53,10 @@ pub(crate) struct Budget {
     pub shared: usize,
 }
 
-/// Arguments passed in registers, per register file.
+/// Arguments passed in registers, per register file (AArch64; SysV x86-64
+/// FP registers). SysV x86-64 has only six integer argument registers.
 const MAX_REGS: usize = 8;
+const MAX_X86_SYSV_INT_REGS: usize = 6;
 
 /// `FORGE_FASTPATH_COST=<n>` (tuning): [`MAX_COST`].
 fn max_cost() -> usize {
@@ -649,15 +651,24 @@ fn plan_in(f: &Function, decls: &ModuleDecls, entry: Block, budget: Budget, win6
     // parameter no target hands over goes first when there are too many.
     let fn_win64 = f.sig.call_conv == forge_ir::CallConv::Win64 || (win64 && f.sig.call_conv != forge_ir::CallConv::SysV64);
     let fits = |params: &[AbiParam]| {
+        // `ByVal` arguments travel on the caller's stack and cannot be
+        // forwarded as `ByVal` in a register-only tail call. Returning `false`
+        // forces the trim path below, where any kept `ByVal` parameter becomes
+        // an `ArgPurpose::Normal` pointer: the callee-owned stack copy remains
+        // valid across the tail-call `jmp`.
+        if params.iter().any(|p| matches!(p.purpose, ArgPurpose::ByVal { .. })) {
+            return false;
+        }
         if fn_win64 {
             // The optional selector shares one of the four positional slots.
             // Win64 passes vector arguments through temporaries in the caller.
             return params.len() + usize::from(targets.len() > 1) <= 4
                 && params.iter().all(|p| !matches!(p.ty, Type::I128 | Type::V128));
         }
+        let max_ints = if decls.x86_64 { MAX_X86_SYSV_INT_REGS } else { MAX_REGS };
         let fps = params.iter().filter(|p| p.ty.uses_fp_regs()).count();
         let ints = params.len() - fps + usize::from(targets.len() > 1);
-        ints <= MAX_REGS && fps <= MAX_REGS && params.iter().all(|p| p.ty != Type::I128)
+        ints <= max_ints && fps <= MAX_REGS && params.iter().all(|p| p.ty != Type::I128)
     };
     if !fits(&params) {
         let mut renum = vec![usize::MAX; params.len()];
@@ -1084,4 +1095,125 @@ pub(crate) fn run_with(m: &mut Module, level: OptLevel, budget: Budget, win64: b
         m.define_func(slow, g);
     }
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn run_case(src: &str, x86_64: bool, win64: bool) -> (Module, bool) {
+        let mut m = forge_ir::parse::parse_module(src).unwrap_or_else(|e| panic!("{e}\n{src}"));
+        m.decls.x86_64 = x86_64;
+        let changed = run_with(&mut m, OptLevel::O3, Budget { cost: 8, shared: 8 }, win64, true);
+        forge_ir::verify::verify_module(&m).unwrap_or_else(|e| panic!("{e}\n{m}"));
+        (m, changed)
+    }
+
+    #[test]
+    fn fastpath_enforces_x86_sysv_6_int_cap_win64_4_cap_and_byval_trim() {
+        // 6 live int args: splits on SysV x86-64 (cap 6), rejected on Win64 (cap 4).
+        let six_live = r#"
+decl @work(i64, i64, i64, i64, i64, i64) -> i64 import
+func @six(i64, i64, i64, i64, i64, i64) -> i64 export {
+block0(v0: i64, v1: i64, v2: i64, v3: i64, v4: i64, v5: i64):
+  brif v0, block1, block2
+block1:
+  a = iadd v1, v2
+  return a
+block2:
+  r = call @work(v0, v1, v2, v3, v4, v5)
+  return r
+}
+"#;
+        let (m, changed) = run_case(six_live, true, false);
+        assert!(changed, "6 live ints must split on SysV x86-64");
+        assert_eq!(m.decls.func(m.decls.func_by_name("six.slow").unwrap()).sig.params.len(), 6);
+        assert!(!run_case(six_live, true, true).1, "6 live ints must not split on Win64 (cap 4)");
+
+        // 7 live int args: rejected on SysV x86-64 (cap 6), splits on AArch64 (cap 8).
+        let seven_live = r#"
+decl @work(i64, i64, i64, i64, i64, i64, i64) -> i64 import
+func @seven(i64, i64, i64, i64, i64, i64, i64) -> i64 export {
+block0(v0: i64, v1: i64, v2: i64, v3: i64, v4: i64, v5: i64, v6: i64):
+  brif v0, block1, block2
+block1:
+  a = iadd v1, v2
+  return a
+block2:
+  r = call @work(v0, v1, v2, v3, v4, v5, v6)
+  return r
+}
+"#;
+        assert!(!run_case(seven_live, true, false).1, "7 live ints must not split on SysV x86-64");
+        assert!(run_case(seven_live, false, false).1, "7 live ints must still split on AArch64");
+
+        // 7 total int args with 1 dead in slow path: trims down to 6 and splits on SysV x86-64.
+        let seven_trims_to_six = r#"
+decl @work(i64, i64, i64, i64, i64, i64) -> i64 import
+func @trim6(i64, i64, i64, i64, i64, i64, i64) -> i64 export {
+block0(v0: i64, v1: i64, v2: i64, v3: i64, v4: i64, v5: i64, v6: i64):
+  brif v0, block1, block2
+block1:
+  a = iadd v1, v6
+  return a
+block2:
+  r = call @work(v1, v2, v3, v4, v5, v6)
+  return r
+}
+"#;
+        let (m, changed) = run_case(seven_trims_to_six, true, false);
+        assert!(changed, "7 int args with 1 dead in slow path must trim to 6 on SysV x86-64");
+        assert_eq!(m.decls.func(m.decls.func_by_name("trim6.slow").unwrap()).sig.params.len(), 6);
+
+        // 4 live int args on Win64: fits (cap 4); 5 live int args on Win64: rejected.
+        let four_live = r#"
+decl @work(i64, i64, i64, i64) -> i64 import
+func @four(i64, i64, i64, i64) -> i64 export {
+block0(v0: i64, v1: i64, v2: i64, v3: i64):
+  brif v0, block1, block2
+block1:
+  a = iadd v1, v2
+  return a
+block2:
+  r = call @work(v0, v1, v2, v3)
+  return r
+}
+"#;
+        let five_live = r#"
+decl @work(i64, i64, i64, i64, i64) -> i64 import
+func @five(i64, i64, i64, i64, i64) -> i64 export {
+block0(v0: i64, v1: i64, v2: i64, v3: i64, v4: i64):
+  brif v0, block1, block2
+block1:
+  a = iadd v1, v2
+  return a
+block2:
+  r = call @work(v0, v1, v2, v3, v4)
+  return r
+}
+"#;
+        assert!(run_case(four_live, true, true).1, "4 live ints must split on Win64");
+        assert!(!run_case(five_live, true, true).1, "5 live ints must not split on Win64");
+        assert!(run_case(five_live, true, false).1, "5 live ints must split on SysV x86-64");
+
+        // `ByVal` forces the trim path and kept `ByVal` params become `Normal` pointers.
+        let byval_case = r#"
+decl @work(i64, i64) -> i64 import
+func @with_byval(i64, i64 byval 32 8, i64) -> i64 export {
+block0(v0: i64, v1: i64, v2: i64):
+  brif v0, block1, block2
+block1:
+  a = iadd v0, v2
+  return a
+block2:
+  r = call @work(v1, v2)
+  return r
+}
+"#;
+        let (m, changed) = run_case(byval_case, true, false);
+        assert!(changed, "ByVal param should take trim path and split");
+        let slow_sig = &m.decls.func(m.decls.func_by_name("with_byval.slow").unwrap()).sig;
+        assert_eq!(slow_sig.params.len(), 2);
+        assert!(slow_sig.params.iter().all(|p| p.purpose == ArgPurpose::Normal), "{slow_sig:?}");
+    }
 }

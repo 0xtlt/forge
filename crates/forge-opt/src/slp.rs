@@ -542,16 +542,24 @@ fn schedule(g: &mut Graph, alias: &AliasInfo, ext: &[(Value, ExtractAt, SmallVec
             NK::Load { addr, offset, .. } => {
                 let ps: SmallVec<[u32; 4]> = n.lanes.iter().map(|&v| g.pos[&f.value_inst(v).unwrap()]).collect();
                 let lo = *ps.iter().min().unwrap();
-                let hi = *ps.iter().max().unwrap();
                 if let Some(ai) = g.local(*addr)
                     && g.pos[&ai] >= lo
                 {
                     return false;
                 }
-                let loc = crate::alias::loc(f, *addr, *offset as i64, 16);
+                let esz = n.ty.bytes() as i64;
                 let own: SmallVec<[Inst; 4]> = n.lanes.iter().map(|&v| f.value_inst(v).unwrap()).collect();
-                if !no_conflict(&mops, alias, lo, hi, &loc, false, &own) {
-                    return false;
+                // Each lane moves up from `ps[k]` to `lo`; check only the
+                // writes it actually crosses against its own scalar lane range
+                // (so interleaved read-modify-writes `a[0]+=s[0]; a[1]+=s[1]`
+                // pass cleanly).
+                for (k, &pk) in ps.iter().enumerate() {
+                    if pk > lo {
+                        let lk = crate::alias::loc(f, *addr, *offset as i64 + k as i64 * esz, esz as u64);
+                        if !no_conflict(&mops, alias, lo, pk, &lk, false, &own) {
+                            return false;
+                        }
+                    }
                 }
                 (lo, false)
             }
@@ -563,12 +571,18 @@ fn schedule(g: &mut Graph, alias: &AliasInfo, ext: &[(Value, ExtractAt, SmallVec
     for r in &mut g.roots {
         if let Root::Store { stores, node, at } = r {
             let ps: SmallVec<[u32; 4]> = stores.iter().map(|i| g.pos[i]).collect();
-            let lo = *ps.iter().min().unwrap();
             let hi = *ps.iter().max().unwrap();
-            let &InstData::Store { addr, offset, .. } = f.inst(stores[0]) else { unreachable!() };
-            let loc = crate::alias::loc(f, addr, offset as i64, 16);
-            if !no_conflict(&mops, alias, lo, hi, &loc, true, stores) {
-                return false;
+            let &InstData::Store { value, addr, offset, .. } = f.inst(stores[0]) else { unreachable!() };
+            let esz = f.value_type(value).bytes() as i64;
+            // Each scalar store moves down from `ps[k]` to `hi + 1`; check
+            // only accesses strictly in `(ps[k], hi]` against that lane.
+            for (k, &pk) in ps.iter().enumerate() {
+                if pk < hi {
+                    let lk = crate::alias::loc(f, addr, offset as i64 + k as i64 * esz, esz as u64);
+                    if !no_conflict(&mops, alias, pk, hi, &lk, true, stores) {
+                        return false;
+                    }
+                }
             }
             if g.nodes[*node as usize].at > hi {
                 return false;
@@ -1766,4 +1780,106 @@ fn as_type(f: &mut Function, out: &mut Vec<Inst>, v: Value, ty: Type) -> Value {
     let (i, r) = make1(f, InstData::Unary { op: UnaryOp::Bitcast, ty, arg: v }, ty);
     out.push(i);
     r
+}
+
+#[cfg(test)]
+mod tests {
+    use forge_interp::{Val, check_refines, run_outcome};
+    use forge_ir::{InstData, Type, parse::parse_module, verify::verify_module};
+
+    #[test]
+    fn slp_vectorizes_interleaved_rmw_f32x4_on_disjoint_slots() {
+        let src = r#"
+func @f(f32, f32, f32, f32, f32, f32, f32, f32) -> f32 export {
+  ss0 = slot 16 align 16
+  ss1 = slot 16 align 16
+block0(a0: f32, a1: f32, a2: f32, a3: f32, s0: f32, s1: f32, s2: f32, s3: f32):
+  p = stack_addr ss0
+  q = stack_addr ss1
+  store a0, p
+  store a1, p+4
+  store a2, p+8
+  store a3, p+12
+  store s0, q
+  store s1, q+4
+  store s2, q+8
+  store s3, q+12
+  jump block1
+block1:
+  x0 = load.f32 notrap p
+  y0 = load.f32 notrap q
+  z0 = fadd x0, y0
+  store notrap z0, p
+  x1 = load.f32 notrap p+4
+  y1 = load.f32 notrap q+4
+  z1 = fadd x1, y1
+  store notrap z1, p+4
+  x2 = load.f32 notrap p+8
+  y2 = load.f32 notrap q+8
+  z2 = fadd x2, y2
+  store notrap z2, p+8
+  x3 = load.f32 notrap p+12
+  y3 = load.f32 notrap q+12
+  z3 = fadd x3, y3
+  store notrap z3, p+12
+  r0 = load.f32 notrap p
+  r1 = load.f32 notrap p+4
+  r2 = load.f32 notrap p+8
+  r3 = load.f32 notrap p+12
+  t0 = fadd r0, r1
+  t1 = fadd r2, r3
+  res = fadd t0, t1
+  return res
+}
+"#;
+        let orig = parse_module(src).unwrap();
+        verify_module(&orig).unwrap();
+        let mut m = orig.clone();
+        let id = m.decls.func_by_name("f").unwrap();
+        let cx = crate::PassCtx { decls: &m.decls, level: crate::OptLevel::O2, attrs: None };
+        let changed = crate::run_pass("slp", m.bodies[id.index()].as_mut().unwrap(), &cx);
+        verify_module(&m).unwrap();
+        let f = m.body(id).unwrap();
+        assert!(changed, "interleaved RMW on disjoint stack slots should SLP-vectorize:\n{f}");
+        assert!(
+            f.layout_insts().any(|(_, i)| matches!(f.inst(i), InstData::Load { ty: Type::V128, .. })),
+            "expected v128 load:\n{f}"
+        );
+        let args = [1.0f32, 2.0, 3.0, 4.0, 0.5, 1.5, 2.5, 3.5].map(|x| Val::new(Type::F32, x.to_bits() as u128));
+        check_refines(&run_outcome(&orig, id, &args, 500), &run_outcome(&m, id, &args, 500)).unwrap();
+    }
+
+    #[test]
+    fn slp_does_not_reorder_aliasing_interleaved_rmw() {
+        let src = r#"
+func @kernel(i64, i64) local {
+block0(p: i64, q: i64):
+  x0 = load.f32 p
+  y0 = load.f32 q
+  z0 = fadd x0, y0
+  store z0, p
+  x1 = load.f32 p+4
+  y1 = load.f32 q+4
+  z1 = fadd x1, y1
+  store z1, p+4
+  x2 = load.f32 p+8
+  y2 = load.f32 q+8
+  z2 = fadd x2, y2
+  store z2, p+8
+  x3 = load.f32 p+12
+  y3 = load.f32 q+12
+  z3 = fadd x3, y3
+  store z3, p+12
+  return
+}
+"#;
+        let orig = parse_module(src).unwrap();
+        verify_module(&orig).unwrap();
+        let mut m = orig.clone();
+        let id = m.decls.func_by_name("kernel").unwrap();
+        let cx = crate::PassCtx { decls: &m.decls, level: crate::OptLevel::O2, attrs: None };
+        let changed = crate::run_pass("slp", m.bodies[id.index()].as_mut().unwrap(), &cx);
+        verify_module(&m).unwrap();
+        assert!(!changed, "unknown aliasing pointers in interleaved RMW must not SLP-reorder");
+    }
 }
