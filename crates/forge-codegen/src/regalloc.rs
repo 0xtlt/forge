@@ -1725,6 +1725,7 @@ struct Transfer {
 /// anti-affinity (avoid) link between `rd` and `rm` of a non-commuting
 /// two-address instruction, where sharing a register adds a scratch-bounce copy.
 const AVOID_LINK: u32 = 1 << 31;
+const _: () = assert!(2 * MAX_PGO_BLOCK_WEIGHT < AVOID_LINK);
 
 #[derive(Copy, Clone)]
 struct CopyLink {

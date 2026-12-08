@@ -1289,3 +1289,88 @@ block0(x_bits: i64, n: i64):
         )],
     );
 }
+
+#[test]
+fn fp_vec_non_nan_checks_lane_width() {
+    // `splat.f64x2 (fconst.f64 0x3ff000007fc00001)` is non-NaN as f64x2,
+    // but its low 32 bits (`0x7fc00001`) are a quiet f32 NaN when reinterpreted
+    // by `vfadd.f32x4`. Keeping `a` live across `vfadd` while `b` dies would
+    // commute `addps` onto `b` if `is_known_non_nan_vec` ignored the shape,
+    // returning `b`'s NaN (`0x7fc00042`) instead of `a`'s (`0x7fc00001`).
+    let splat_f64_as_f32 = compile(
+        "func @f(i64, i64) -> i64 export {
+block0(b_bits: i64, _unused: i64):
+  c = fconst.f64 0x3ff000007fc00001
+  a = splat.f64x2 c
+  b32 = trunc.i32 b_bits
+  bf = bitcast.f32 b32
+  b = splat.f32x4 bf
+  sum = vfadd.f32x4 a, b
+  lane0 = extractlane.f32x4 sum, 0
+  lane1 = extractlane.f32x4 a, 1
+  r0 = bitcast.i32 lane0
+  r1 = bitcast.i32 lane1
+  lo = uext.i64 r0
+  hi = uext.i64 r1
+  sh = iconst.i64 32
+  hi_sh = ishl hi, sh
+  r = bor lo, hi_sh
+  return r
+}",
+    );
+    // Same shape mismatch for `vstof.f64x2`: `(1 << 52) + 0x7fc00001` converts
+    // exactly to f64 bits `0x433000007fc00001`, whose low f32 lane is qNaN
+    // `0x7fc00001`.
+    let vstof_f64_as_f32 = compile(
+        "func @f(i64, i64) -> i64 export {
+block0(n: i64, b_bits: i64):
+  iv = splat.i64x2 n
+  a = vstof.f64x2 iv
+  b32 = trunc.i32 b_bits
+  bf = bitcast.f32 b32
+  b = splat.f32x4 bf
+  sum = vfadd.f32x4 a, b
+  lane0 = extractlane.f32x4 sum, 0
+  lane1 = extractlane.f32x4 a, 1
+  r0 = bitcast.i32 lane0
+  r1 = bitcast.i32 lane1
+  lo = uext.i64 r0
+  hi = uext.i64 r1
+  sh = iconst.i64 32
+  hi_sh = ishl hi, sh
+  r = bor lo, hi_sh
+  return r
+}",
+    );
+    // Neither function may commute `addps` onto dying `b`: live `a` must be
+    // copied with `movaps` (`0f 28`) so `a` stays the first operand.
+    assert!(
+        count(&splat_f64_as_f32.code, &[0x0f, 0x28]) >= 1,
+        "splat.f64x2 -> vfadd.f32x4 must not commute under strict IR: {:02x?}",
+        splat_f64_as_f32.code
+    );
+    assert!(
+        count(&vstof_f64_as_f32.code, &[0x0f, 0x28]) >= 1,
+        "vstof.f64x2 -> vfadd.f32x4 must not commute under strict IR: {:02x?}",
+        vstof_f64_as_f32.code
+    );
+
+    let nan_a = 0x7fc0_0001u64;
+    let nan_b = 0x7fc0_0042u64;
+    let f64_splat_hi = 0x3ff0_0000u64;
+    let int_for_f64_nan = (1u64 << 52) + nan_a; // f64 bits = 0x4330_0000_7fc0_0001
+    let f64_vstof_hi = 0x4330_0000u64;
+    run(
+        "fp-vec-lane-width",
+        &[
+            (
+                &splat_f64_as_f32,
+                Run::Values(vec![(nan_b, 0, (f64_splat_hi << 32) | nan_a)]),
+            ),
+            (
+                &vstof_f64_as_f32,
+                Run::Values(vec![(int_for_f64_nan, nan_b, (f64_vstof_hi << 32) | nan_a)]),
+            ),
+        ],
+    );
+}

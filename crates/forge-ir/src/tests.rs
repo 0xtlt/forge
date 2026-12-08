@@ -634,11 +634,13 @@ fn commute_float_nans_roundtrips_through_text_wire_merge_and_cache() {
     decl_bytes[flags2_idx] |= 0x02;
     assert!(crate::wire::read_module_decls(&mut crate::wire::Reader::new(&decl_bytes)).is_err());
 
-    // Merge preserves `commute_float_nans`.
-    let other = parse_module("func @g(f64) -> f64 export {\nblock0(a: f64):\n  return a\n}\n").unwrap();
-    assert!(crate::try_merge_modules(vec![m.clone(), other.clone()]).unwrap().decls.commute_float_nans);
-    assert!(crate::try_merge_modules(vec![other.clone(), m.clone()]).unwrap().decls.commute_float_nans);
-    assert!(!crate::try_merge_modules(vec![strict.clone(), other]).unwrap().decls.commute_float_nans);
+    // Merge uses conservative AND for `commute_float_nans`.
+    let other_strict = parse_module("func @g(f64) -> f64 export {\nblock0(a: f64):\n  return a\n}\n").unwrap();
+    let other_comm = parse_module("commute_float_nans\nfunc @g(f64) -> f64 export {\nblock0(a: f64):\n  return a\n}\n").unwrap();
+    assert!(!crate::try_merge_modules(vec![m.clone(), other_strict.clone()]).unwrap().decls.commute_float_nans);
+    assert!(!crate::try_merge_modules(vec![other_strict.clone(), m.clone()]).unwrap().decls.commute_float_nans);
+    assert!(crate::try_merge_modules(vec![m.clone(), other_comm]).unwrap().decls.commute_float_nans);
+    assert!(!crate::try_merge_modules(vec![strict.clone(), other_strict]).unwrap().decls.commute_float_nans);
 
     // Body cache digest distinguishes strict vs RFC 3514 NaN commutativity.
     let digest = |m: &crate::Module| crate::body_cache::module_digest(m, "k").unwrap();

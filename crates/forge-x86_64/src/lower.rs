@@ -762,8 +762,8 @@ impl<'a> Lower<'a> {
                 VecShape::F64x2 => !f64::from_bits(bits[0]).is_nan() && !f64::from_bits(bits[1]).is_nan(),
                 _ => false,
             },
-            InstData::Splat { arg, .. } => self.is_known_non_nan_scalar(arg),
-            InstData::VUnary { op: UnaryOp::SToF | UnaryOp::UToF, .. } => true,
+            InstData::Splat { shape: s, arg } => s == shape && self.is_known_non_nan_scalar(arg),
+            InstData::VUnary { op: UnaryOp::SToF | UnaryOp::UToF, shape: s, .. } => s == shape,
             _ => false,
         }
     }

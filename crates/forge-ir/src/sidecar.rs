@@ -442,7 +442,7 @@ pub fn decode_indexed_module(mut index: BinIndex, bodies: &[u8], keep: Option<&[
     Ok(Module { decls: index.decls, bodies: module_bodies })
 }
 
-// ---- compact fixed-width binary codec (`forge-lto 6`) ----
+// ---- compact fixed-width binary codec (`forge-lto 7`) ----
 
 fn write_wire_index(out: &mut Vec<u8>, decls: &ModuleDecls, entries: &[BinFuncEntry]) {
     write_wire_index_to(
@@ -561,7 +561,7 @@ fn validate_wire_index(index: &BinIndex, bodies_len: usize) -> io::Result<()> {
     Ok(())
 }
 
-/// Encode `module` into the compact `forge-lto 6` payload (`[index_len][wire BinIndex][bodies]`).
+/// Encode `module` into the compact `forge-lto 7` payload (`[index_len][wire BinIndex][bodies]`).
 pub fn encode_wire_module(module: &Module) -> io::Result<Vec<u8>> {
     let work: Vec<(FuncId, &Function)> = module.defined_funcs().collect();
     let n = work.len();
@@ -661,7 +661,7 @@ pub fn encode_wire_module(module: &Module) -> io::Result<Vec<u8>> {
     Ok(out)
 }
 
-/// Decode and validate a `forge-lto 6` index before any bodies are deserialized.
+/// Decode and validate a `forge-lto 7` index before any bodies are deserialized.
 pub fn decode_wire_index(payload: &[u8]) -> io::Result<(BinIndex, &[u8])> {
     let (len_bytes, rest) = payload.split_first_chunk::<4>().ok_or_else(invalid)?;
     let index_len = u32::from_le_bytes(*len_bytes) as usize;
@@ -805,7 +805,7 @@ fn validate_wire_value_ranges(body: &Function, has_alias: bool, aliases: &mut Ve
     Ok(())
 }
 
-/// Build a pruned `forge-lto 6` payload containing only entries where `keep[i]` is true.
+/// Build a pruned `forge-lto 7` payload containing only entries where `keep[i]` is true.
 pub fn encode_pruned_wire(
     decls: &ModuleDecls,
     funcs: &[BinFuncEntry],
@@ -848,13 +848,13 @@ pub fn encode_pruned_wire(
     Ok(out)
 }
 
-/// Reconstruct a full [`Module`] from a `forge-lto 6` payload.
+/// Reconstruct a full [`Module`] from a `forge-lto 7` payload.
 pub fn decode_wire_module(payload: &[u8]) -> io::Result<Module> {
     let (index, bodies) = decode_wire_index(payload)?;
     decode_wire_indexed_module(index, bodies, None, true)
 }
 
-/// Reconstruct a module from its validated `forge-lto 6` index, optionally
+/// Reconstruct a module from its validated `forge-lto 7` index, optionally
 /// skipping dead bodies and optionally skipping symbol-name index rebuilds
 /// (e.g. when the module is passed straight into [`crate::merge_modules`]).
 pub fn decode_wire_indexed_module(
