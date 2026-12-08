@@ -2247,10 +2247,6 @@ fn codegen_inline_asm<'tcx>(
         }
         return;
     }
-    // Any other form of x86 feature detection: the CPU reports
-    // nothing, so only the compile-time (baseline) features are used and
-    // code behind run-time detection is never selected.
-    let no_features = !native_detection && (code.contains("cpuid") || code == "xgetbv");
     let hint = matches!(code.as_str(), "nop" | "pause" | "mfence" | "lfence" | "sfence");
     match code.as_str() {
         "" => {}
@@ -2269,7 +2265,6 @@ fn codegen_inline_asm<'tcx>(
         "isb" | "isbsy" | "dmbish" | "dmbsy" | "dsbish" | "dsbsy" | "mfence" | "lfence" | "sfence" => {
             fx.bcx.fence(forge_ir::AtomicOrdering::SeqCst)
         }
-        _ if no_features => {}
         // Other supported templates: in place on x86-64, else a wrapper for the system assembler.
         _ if crate::asm::codegen_x86(fx, template, operands, options, span, true) || crate::asm::codegen_out_of_line(fx, template, operands) => {
             match targets.first() {
@@ -2288,17 +2283,6 @@ fn codegen_inline_asm<'tcx>(
     }
     for op in operands {
         match op {
-            InlineAsmOperand::InOut { in_value, out_place: Some(place), .. } if no_features => {
-                codegen_operand(fx, in_value);
-                let p = codegen_place(fx, *place);
-                let zero = fx.bcx.iconst(forge_ir::Type::I32, 0);
-                p.write_cvalue(fx, crate::place::CValue::by_val(zero, p.layout()));
-            }
-            InlineAsmOperand::Out { place: Some(place), .. } if no_features => {
-                let p = codegen_place(fx, *place);
-                let zero = fx.bcx.iconst(forge_ir::Type::I32, 0);
-                p.write_cvalue(fx, crate::place::CValue::by_val(zero, p.layout()));
-            }
             InlineAsmOperand::InOut { in_value, out_place: Some(place), .. } => {
                 let v = codegen_operand(fx, in_value);
                 let p = codegen_place(fx, *place);

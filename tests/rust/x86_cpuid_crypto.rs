@@ -3,6 +3,7 @@
 
 #[cfg(target_arch = "x86_64")]
 mod x86 {
+    use std::arch::asm;
     use std::arch::x86_64::*;
     use std::hint::black_box;
     use std::mem::transmute;
@@ -215,6 +216,26 @@ mod x86 {
         let l7_0 = __cpuid_count(7, 0);
         let l7_1 = __cpuid_count(7, 1);
         let ext1 = __cpuid(0x8000_0001);
+
+        // A `cpuid` block that is not the `__cpuid_count` shape (no ecx
+        // input, rbx kept by the template) is ordinary assembly, not
+        // feature detection: it must run, not be dropped.
+        let (raw_eax, raw_ebx): (u32, u32);
+        unsafe {
+            asm!(
+                "push rbx",
+                "cpuid",
+                "mov {ebx:e}, ebx",
+                "pop rbx",
+                ebx = lateout(reg) raw_ebx,
+                inout("eax") 0u32 => raw_eax,
+                out("ecx") _,
+                out("edx") _,
+                options(nomem, preserves_flags),
+            );
+        }
+        let l0 = __cpuid(0);
+        assert_eq!((raw_eax, raw_ebx), (l0.eax, l0.ebx), "raw cpuid asm must run");
 
         let has_aes = is_x86_feature_detected!("aes");
         let has_sha = is_x86_feature_detected!("sha");
