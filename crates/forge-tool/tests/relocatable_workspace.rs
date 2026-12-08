@@ -436,10 +436,29 @@ fn extract_first_object(rlib: &Path) -> PathBuf {
 fn find_rlib(dir: &Path, name: &str) -> Option<PathBuf> {
     fs::read_dir(dir).unwrap().flatten().map(|e| e.path()).find_map(|path| {
         if path.is_dir() {
+            if path.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with('.')) {
+                return None;
+            }
             return find_rlib(&path, name);
         }
         let stem = path.file_stem()?.to_str()?.split('-').next()?;
         (path.extension()? == "rlib" && stem == format!("lib{name}")).then_some(path)
+    })
+}
+
+/// The hashed `.rlib` (`lib<name>-<hash>.rlib`) below `dir`, skipping
+/// dot-directories (`.forge-ids`, `.fingerprint`) and uplifted `lib<name>.rlib`.
+fn find_hashed_rlib(dir: &Path, name: &str) -> Option<PathBuf> {
+    let prefix = format!("lib{name}-");
+    fs::read_dir(dir).unwrap().flatten().map(|e| e.path()).find_map(|path| {
+        if path.is_dir() {
+            if path.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with('.')) {
+                return None;
+            }
+            return find_hashed_rlib(&path, name);
+        }
+        let stem = path.file_stem()?.to_str()?;
+        (path.extension()? == "rlib" && stem.starts_with(&prefix)).then_some(path)
     })
 }
 
@@ -518,7 +537,7 @@ fn fourth_worktree_hardlink_noop_rebuild_is_fresh() {
     let (hits2, misses2) = sandbox.build(&wt2, &["build"], &env);
     assert!(hits2.is_superset(&set(&["mylib", "app"])), "{hits2:?} {misses2:?}");
     assert!(misses2.is_empty(), "{misses2:?}");
-    let rlib2 = find_rlib(&wt2.join("target/debug"), "mylib").unwrap();
+    let rlib2 = find_hashed_rlib(&wt2.join("target/debug"), "mylib").unwrap();
     let rlib2_md = fs::symlink_metadata(&rlib2).unwrap();
     assert_eq!(rlib2_md.permissions().mode() & 0o777, 0o444);
     assert!(rlib2_md.nlink() >= 2, "wt2 rlib should be hardlinked");
@@ -535,7 +554,7 @@ fn fourth_worktree_hardlink_noop_rebuild_is_fresh() {
         assert!(hits.is_superset(&set(&["mylib", "app"])), "wt{idx}: {hits:?} {misses:?}");
         assert!(misses.is_empty(), "wt{idx}: {misses:?}");
 
-        let rlib = find_rlib(&wt.join("target/debug"), "mylib").unwrap();
+        let rlib = find_hashed_rlib(&wt.join("target/debug"), "mylib").unwrap();
         let rlib_md = fs::symlink_metadata(&rlib).unwrap();
         assert_eq!(rlib_md.ino(), rlib2_md.ino(), "wt{idx} rlib should share inode with wt2");
         assert!(rlib_md.nlink() >= idx, "wt{idx} nlink={}", rlib_md.nlink());

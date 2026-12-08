@@ -105,6 +105,7 @@ use std::fs;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::OnceLock;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use crate::hash::{self, Hasher};
@@ -310,6 +311,8 @@ pub struct Invocation<'a> {
     pub rendering: Vec<(&'a str, &'a str)>,
     /// Why this unit must not be stored, if so.
     pub uncacheable: Option<&'static str>,
+    /// Memoized result of [`Invocation::loads_manifest_reader`].
+    loads_manifest_reader: OnceLock<bool>,
 }
 
 /// Matches a `-C` / `-Z` option name against a hyphenated canonical name,
@@ -345,6 +348,7 @@ impl<'a> Invocation<'a> {
             hashed: Vec::with_capacity(args.size_hint().0),
             rendering: Vec::new(),
             uncacheable: None,
+            loads_manifest_reader: OnceLock::new(),
         };
         let mut input = None;
         let mut incremental = false;
@@ -675,6 +679,10 @@ impl<'a> Invocation<'a> {
     ///   `-L crate=` search dirs are present, do we conservatively fall back to
     ///   scanning `-L` directories.
     fn loads_manifest_reader(&self) -> bool {
+        *self.loads_manifest_reader.get_or_init(|| self.compute_loads_manifest_reader())
+    }
+
+    fn compute_loads_manifest_reader(&self) -> bool {
         let mut need_dep_dir_scan = false;
         for e in &self.externs {
             let Some(path) = e.path.map(Path::new) else {
