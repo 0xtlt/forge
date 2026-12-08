@@ -100,6 +100,64 @@ fn cargo_gets_the_jobs_of_the_mode_unless_the_user_chose() {
     assert_eq!(fs::read_dir(f.0.join("home/scheduler/builds")).unwrap().count(), 0);
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn headless_linux_containers_use_full_cores_in_auto_mode() {
+    let say = "echo \"$@\"; echo \"threads=$__FORGE_THREADS llvm=$__FORGE_LLVM_THREADS\"";
+    let f = Fixture::new("linux-headless", say, "");
+    let cores = std::thread::available_parallelism().unwrap().get();
+    let run = |extra: &[(&str, &str)]| {
+        let mut cmd = f.forge(&["build"], &[]);
+        for name in [
+            "CI",
+            "GITHUB_ACTIONS",
+            "GITLAB_CI",
+            "BUILDKITE",
+            "CIRCLECI",
+            "JENKINS_URL",
+            "TF_BUILD",
+            "TRAVIS",
+            "BITBUCKET_BUILD_NUMBER",
+            "DISPLAY",
+            "WAYLAND_DISPLAY",
+            "WSL_DISTRO_NAME",
+            "WSL_INTEROP",
+            "container",
+        ] {
+            cmd.env_remove(name);
+        }
+        cmd.envs(extra.iter().copied());
+        let out = cmd.output().unwrap();
+        (String::from_utf8_lossy(&out.stdout).into_owned(), out)
+    };
+    let headless = run(&[("container", "docker")]);
+    let headless_args = arguments(&headless);
+    // Skip on battery-powered Linux laptops where `auto` enters `eco` mode.
+    if headless.0.contains("threads=1 llvm=1") && cores > 1 {
+        return;
+    }
+    let max_threads = cores.min(4);
+    assert_eq!(headless_args, format!("build -j {cores}"));
+    assert!(headless.0.contains(&format!("threads={max_threads} llvm={max_threads}")), "{}", headless.0);
+
+    let podman = run(&[("container", "podman")]);
+    assert_eq!(arguments(&podman), format!("build -j {cores}"));
+    assert!(podman.0.contains(&format!("threads={max_threads} llvm={max_threads}")), "{}", podman.0);
+
+    let reserved = if cores <= 4 { 0 } else { (cores / 4).min(4) };
+    let desktop_jobs = cores.saturating_sub(reserved).max(1);
+    let desktop_threads = desktop_jobs.min(2);
+    for env in [
+        [("container", "docker"), ("DISPLAY", ":0")],
+        [("container", "docker"), ("WAYLAND_DISPLAY", "wayland-0")],
+        [("container", "docker"), ("WSL_DISTRO_NAME", "Ubuntu")],
+    ] {
+        let out = run(&env);
+        assert_eq!(arguments(&out), format!("build -j {desktop_jobs}"), "{env:?}");
+        assert!(out.0.contains(&format!("threads={desktop_threads} llvm=1")), "{env:?}: {}", out.0);
+    }
+}
+
 #[test]
 fn wrong_settings_are_refused() {
     let f = Fixture::new("refused", SAY, "");

@@ -48,12 +48,12 @@ These flags are taken out of the command line before Cargo sees it.
 
 | Mode | Cargo `-j` | `-Zthreads` | macOS QoS |
 |---|---|---|---|
-| `auto` (default), on AC power (`build`/`test`, desktop, WSL, container) | cores − min(4, cores / 4) (all cores if ≤ 4) | 2 (1 for units LLVM compiles) | default |
-| `auto` (default), on AC power (`check`/`clippy`/`doc`, desktop, WSL, container) | every core | min(4, cores) (1 for units LLVM compiles) | default |
+| `auto` (default), on AC power (`build`/`test`, desktop or WSL) | cores − min(4, cores / 4) (all cores if ≤ 4) | 2 (1 for units LLVM compiles) | default |
+| `auto` (default), on AC power (`check`/`clippy`/`doc`, desktop or WSL) | every core | min(4, cores) (1 for units LLVM compiles) | default |
 | `auto` on battery, or `eco` | half the performance cores, at least 1 | 1 | utility |
-| `max`, or `auto` in CI (`CI=true`, `GITHUB_ACTIONS`, …) / headless Linux on AC | every core | 4 | default |
+| `max`, or `auto` in CI (`CI=true`, `GITHUB_ACTIONS`, …) / headless Linux (incl. containers) on AC | every core | 4 | default |
 
-Headless Linux means Linux without `DISPLAY` or `WAYLAND_DISPLAY`, outside WSL (`WSL_DISTRO_NAME` / `WSL_INTEROP`) and containers (`/.dockerenv` or `container`), while on AC power. The jobs count comes from the first of these that is set: `-j` / `--jobs`, `FORGE_JOBS`, `CARGO_BUILD_JOBS`, then `build.jobs`. `FORGE_THREADS=<n>` sets `-Zthreads` for every unit, and `1` turns the parallel frontend off. All `forge` builds on one machine share a single CPU budget: each rustc holds a slot in `$FORGE_HOME/scheduler/slots`. `FORGE_SCHEDULER=0` turns the shared budget off. `FORGE_VERBOSE=1` prints what was chosen.
+Headless Linux means Linux (including containers) without `DISPLAY` or `WAYLAND_DISPLAY`, outside WSL (`WSL_DISTRO_NAME` / `WSL_INTEROP`), while on AC power. The jobs count comes from the first of these that is set: `-j` / `--jobs`, `FORGE_JOBS`, `CARGO_BUILD_JOBS`, then `build.jobs`. `FORGE_THREADS=<n>` sets `-Zthreads` for every unit, and `1` turns the parallel frontend off. All `forge` builds on one machine share a single CPU budget: each rustc holds a slot in `$FORGE_HOME/scheduler/slots`. `FORGE_SCHEDULER=0` turns the shared budget off. `FORGE_VERBOSE=1` prints what was chosen.
 
 ## Toolchain selection
 

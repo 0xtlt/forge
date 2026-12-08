@@ -3,9 +3,9 @@
 //! | mode               | cargo `-j`     | `-Zthreads`          | macOS QoS |
 //! |--------------------|----------------|----------------------|-----------|
 //! | `eco`, or `auto` on battery | half the P-cores | 1         | utility   |
-//! | `auto` on AC (`build`/`test`, desktop, WSL, container) | cores − min(4, cores/4) (all cores if ≤ 4) | 2 (1 for LLVM units) | default |
-//! | `auto` on AC (`check`/`clippy`/`doc`, desktop, WSL, container) | every core | min(4, cores) (1 for LLVM units) | default |
-//! | `max`, or `auto` in CI / headless Linux on AC | every core | 4 | default |
+//! | `auto` on AC (`build`/`test`, desktop or WSL) | cores − min(4, cores/4) (all cores if ≤ 4) | 2 (1 for LLVM units) | default |
+//! | `auto` on AC (`check`/`clippy`/`doc`, desktop or WSL) | every core | min(4, cores) (1 for LLVM units) | default |
+//! | `max`, or `auto` in CI / headless Linux (incl. containers) on AC | every core | 4 | default |
 //!
 //! `-j` on the command line, `FORGE_JOBS`, `CARGO_BUILD_JOBS` and cargo's
 //! `build.jobs` replace the first, `FORGE_THREADS` the second. The machine's
@@ -51,8 +51,8 @@ pub trait Machine {
     fn in_ci(&self) -> bool {
         false
     }
-    /// Headless server or VM (Linux without a graphical session, outside WSL
-    /// and containers) where reserving cores for desktop responsiveness is
+    /// Headless server, VM, or container (Linux without a graphical session,
+    /// outside WSL) where reserving cores for desktop responsiveness is
     /// unnecessary.
     fn headless(&self) -> bool {
         false
@@ -83,16 +83,16 @@ fn ci_env(var: impl Fn(&str) -> Option<String>) -> bool {
     })
 }
 
-/// On Linux, a host without a graphical session (`DISPLAY` / `WAYLAND_DISPLAY`),
-/// outside WSL (`WSL_DISTRO_NAME` / `WSL_INTEROP`) and containers (`/.dockerenv`
-/// or `container`), is a headless server or VM rather than an interactive desktop
-/// or laptop-hosted dev environment.
+/// On Linux, a host or container without a graphical session (`DISPLAY` /
+/// `WAYLAND_DISPLAY`) and outside WSL (`WSL_DISTRO_NAME` / `WSL_INTEROP`) is
+/// headless rather than an interactive desktop. Containers (`/.dockerenv`,
+/// `container=...`) already have their CPU budget bounded by the container
+/// runtime/cgroups (reflected in `std::thread::available_parallelism`), so
+/// reserving cores again inside a headless container would under-use its
+/// allocation compared to Cargo.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-fn linux_headless(var: impl Fn(&str) -> Option<String>, dockerenv_exists: bool) -> bool {
-    if dockerenv_exists {
-        return false;
-    }
-    !["DISPLAY", "WAYLAND_DISPLAY", "WSL_DISTRO_NAME", "WSL_INTEROP", "container"]
+fn linux_headless(var: impl Fn(&str) -> Option<String>) -> bool {
+    !["DISPLAY", "WAYLAND_DISPLAY", "WSL_DISTRO_NAME", "WSL_INTEROP"]
         .iter()
         .any(|name| var(name).is_some_and(|v| !v.trim().is_empty()))
 }
@@ -107,7 +107,7 @@ impl Machine for Host {
     fn headless(&self) -> bool {
         #[cfg(target_os = "linux")]
         {
-            linux_headless(|name| std::env::var(name).ok(), Path::new("/.dockerenv").exists())
+            linux_headless(|name| std::env::var(name).ok())
         }
         #[cfg(not(target_os = "linux"))]
         {
@@ -400,7 +400,7 @@ impl Budget {
                     Budget { jobs: cores, threads: cores.min(4), llvm_threads: 1, background: false }
                 } else {
                     // Reserve up to RESERVED_CORES proportionally on larger hosts so
-                    // 2-4 core runners/containers/laptops are never throttled to -j 1.
+                    // 2-4 core desktop/WSL hosts are never throttled to -j 1.
                     let reserved = if cores <= 4 { 0 } else { (cores / 4).min(RESERVED_CORES) };
                     let jobs = cores.saturating_sub(reserved).max(1);
                     Budget { jobs, threads: jobs.min(2), llvm_threads: 1, background: false }
@@ -782,22 +782,28 @@ mod tests {
 
     #[test]
     fn linux_headless_detection() {
-        let with = |k: &'static str, v: &'static str| linux_headless(|name| (name == k).then(|| v.to_string()), false);
-        assert!(linux_headless(|_| None, false));
-        assert!(with("DISPLAY", ""));
-        assert!(with("DISPLAY", "   "));
-        assert!(with("WAYLAND_DISPLAY", ""));
-        assert!(with("WSL_DISTRO_NAME", ""));
-        assert!(with("WSL_INTEROP", "  "));
-        assert!(with("container", ""));
-        // Desktop sessions, WSL, and containers are excluded from headless mode.
-        assert!(!with("DISPLAY", ":0"));
-        assert!(!with("WAYLAND_DISPLAY", "wayland-0"));
-        assert!(!with("WSL_DISTRO_NAME", "Ubuntu"));
-        assert!(!with("WSL_INTEROP", "/run/WSL/123_interop"));
-        assert!(!with("container", "docker"));
-        assert!(!with("container", "podman"));
-        assert!(!linux_headless(|_| None, true));
+        let with = |vars: &[(&str, &str)]| linux_headless(|name| vars.iter().find(|&&(k, _)| k == name).map(|&(_, v)| v.to_string()));
+        assert!(with(&[]));
+        assert!(with(&[("DISPLAY", "")]));
+        assert!(with(&[("DISPLAY", "   ")]));
+        assert!(with(&[("WAYLAND_DISPLAY", "")]));
+        assert!(with(&[("WSL_DISTRO_NAME", "")]));
+        assert!(with(&[("WSL_INTEROP", "  ")]));
+        // Headless containers without a display server or WSL are headless.
+        assert!(with(&[("container", "")]));
+        assert!(with(&[("container", "docker")]));
+        assert!(with(&[("container", "podman")]));
+        assert!(with(&[("container", "oci")]));
+        assert!(with(&[("container", "lxc")]));
+        // Desktop sessions and WSL are excluded from headless mode, even in containers.
+        assert!(!with(&[("DISPLAY", ":0")]));
+        assert!(!with(&[("WAYLAND_DISPLAY", "wayland-0")]));
+        assert!(!with(&[("WSL_DISTRO_NAME", "Ubuntu")]));
+        assert!(!with(&[("WSL_INTEROP", "/run/WSL/123_interop")]));
+        assert!(!with(&[("container", "docker"), ("DISPLAY", ":0")]));
+        assert!(!with(&[("container", "podman"), ("WAYLAND_DISPLAY", "wayland-0")]));
+        assert!(!with(&[("container", "docker"), ("WSL_DISTRO_NAME", "Ubuntu")]));
+        assert!(!with(&[("container", "docker"), ("WSL_INTEROP", "/run/WSL/123_interop")]));
     }
 
     #[test]
