@@ -1,4 +1,4 @@
-//! `cargo run --example optfile -- file.fir [O1|O2|O3|pass,pass,...]` : prints the optimized module.
+//! `cargo run --example optfile -- file.fir [O0|O1|O2|O3|pass,pass,...]` : prints the optimized module.
 fn main() {
     let a: Vec<String> = std::env::args().collect();
     let src = std::fs::read_to_string(&a[1]).unwrap();
