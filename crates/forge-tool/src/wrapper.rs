@@ -474,7 +474,8 @@ impl<'a> Invocation<'a> {
     /// stub, and the crate that links compiles the module written next to
     /// the rlib)? Only under the automatic whole-program mode
     /// (`FORGE_LTO=auto`, where executables compile their dependencies'
-    /// modules anyway), and `FORGE_LAZY_LIBS=0` turns it off.
+    /// modules anyway) or profile-driven LTO (`FORGE_LTO=1` with
+    /// `FORGE_LAZY_LIBS=1`), and `FORGE_LAZY_LIBS=0` turns it off.
     ///
     /// A unit LLVM links cannot make that code: proc-macros and build
     /// scripts are LLVM's, and link the libraries cargo shares between the
@@ -491,7 +492,8 @@ impl<'a> Invocation<'a> {
 
     /// [`Invocation::deferred_side`], given `FORGE_LTO` and `FORGE_LAZY_LIBS`.
     fn deferred_side_with(&self, lto: Option<&str>, lazy_libs: Option<&str>) -> bool {
-        (self.target.is_some() || self.panic_abort || self.per_unit_dirs()) && lto == Some("auto") && lazy_libs != Some("0")
+        (self.target.is_some() || self.panic_abort || self.per_unit_dirs())
+            && ((lto == Some("auto") && lazy_libs != Some("0")) || (lto == Some("1") && lazy_libs == Some("1")))
     }
 
     /// Cargo's layout with one output directory per unit
@@ -532,9 +534,20 @@ impl<'a> Invocation<'a> {
     }
 
     /// A library Forge compiles without native code (see
-    /// [`Invocation::deferred_side`]): a plain rlib, not a test.
+    /// [`Invocation::deferred_side`]): a plain rlib, not a test, and not a
+    /// package explicitly pinned eager (e.g. a host-optimized proc-macro dep).
     pub fn deferred_library(&self, uses_forge: bool) -> bool {
-        self.plain_library(uses_forge) && self.deferred_side()
+        self.plain_library(uses_forge) && self.deferred_side() && !self.is_eager_crate()
+    }
+
+    fn is_eager_crate(&self) -> bool {
+        let Ok(list) = std::env::var("__FORGE_EAGER_CRATES") else { return false };
+        let pkg = std::env::var("CARGO_PKG_NAME").ok();
+        list.split(',').filter(|s| !s.is_empty()).any(|entry| {
+            entry == self.crate_name
+                || pkg.as_deref() == Some(entry)
+                || entry.replace('-', "_") == self.crate_name
+        })
     }
 
     fn plain_library(&self, uses_forge: bool) -> bool {
@@ -629,6 +642,12 @@ pub struct Workspace {
     pub manifest_dir: String,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WorkspaceLeak {
+    Hard,
+    Checkout,
+}
+
 impl Workspace {
     /// The workspace of the unit, if it can be shared between checkouts:
     /// the package and the working directory are below the root, and
@@ -678,11 +697,31 @@ impl Workspace {
         self.spellings().find_map(|(root, _)| path.strip_prefix(root).filter(|rest| rest.is_empty() || rest.starts_with(std::path::is_separator)))
     }
 
+    fn contains_root(data: &[u8], root: &str) -> bool {
+        contains(data, root.as_bytes())
+            || (cfg!(windows) && root.contains('\\') && contains(data, root.replace('\\', r"\\").as_bytes()))
+    }
+
     /// Does this output or text still hold the path of the checkout?
     fn leaks_into(&self, data: &[u8]) -> bool {
-        self.spellings().any(|(root, _)| {
-            contains(data, root.as_bytes()) || (cfg!(windows) && root.contains('\\') && contains(data, root.replace('\\', r"\\").as_bytes()))
-        })
+        self.spellings().any(|(root, _)| Self::contains_root(data, root))
+    }
+
+    /// Classifies a workspace path leak into an output, if any.
+    ///
+    /// When the canonical path (`real`) differs from the spelled path
+    /// (`spelled`, e.g. through a symlink) and `real` leaked directly, pinning
+    /// `CARGO_MANIFEST_DIR` (the spelled path) would not detect a retargeted
+    /// symlink, so the leak remains hard (uncacheable).
+    fn classify_leak(&self, data: &[u8]) -> Option<WorkspaceLeak> {
+        if !self.leaks_into(data) {
+            return None;
+        }
+        if self.spelled != self.real && Self::contains_root(data, &self.real) {
+            Some(WorkspaceLeak::Hard)
+        } else {
+            Some(WorkspaceLeak::Checkout)
+        }
     }
 
     fn remap_args(&self) -> impl Iterator<Item = String> {
@@ -1203,6 +1242,175 @@ pub fn memo_dir(session: &Path) -> PathBuf {
     session.with_extension("memo")
 }
 
+/// Standard Unix system library search directories that the linker searches by
+/// default (commonly emitted by `pkg-config`, e.g. `-L native=/usr/lib/x86_64-linux-gnu`).
+fn is_system_lib_path(canon: &Path) -> bool {
+    let Some(s) = canon.to_str() else { return false };
+    matches!(s, "/usr/lib" | "/usr/lib64" | "/lib" | "/lib64")
+        || s.strip_prefix("/usr/lib/").is_some_and(|rest| !rest.contains('/') && rest.contains("-linux-"))
+        || s.strip_prefix("/lib/").is_some_and(|rest| !rest.contains('/') && rest.contains("-linux-"))
+}
+
+fn is_system_lib_dir(dir: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        if !dir.is_absolute() {
+            return false;
+        }
+        let Ok(canon) = fs::canonicalize(dir) else { return false };
+        is_system_lib_path(&canon)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = dir;
+        false
+    }
+}
+
+fn is_valid_dylib_magic(path: &Path, apple: bool) -> bool {
+    let Ok(mut file) = fs::File::open(path) else {
+        return false;
+    };
+    let mut magic = [0u8; 4];
+    if file.read_exact(&mut magic).is_err() {
+        return false;
+    }
+    if apple {
+        matches!(
+            magic,
+            [0xcf, 0xfa, 0xed, 0xfe]
+                | [0xfe, 0xed, 0xfa, 0xcf]
+                | [0xce, 0xfa, 0xed, 0xfe]
+                | [0xfe, 0xed, 0xfa, 0xce]
+                | [0xca, 0xfe, 0xba, 0xbe]
+                | [0xbe, 0xba, 0xfe, 0xca]
+                | [0xca, 0xfe, 0xba, 0xbf]
+                | [0xbf, 0xba, 0xfe, 0xca]
+        )
+    } else {
+        magic == *b"\x7fELF"
+    }
+}
+
+/// Key a standard Unix system library search path without walking the entire
+/// OS library directory. Any explicitly requested `-l` libraries found in `dir`
+/// are hashed individually (rejecting `+verbatim`, thin archives, and linker
+/// scripts such as GNU `ld` `.so` scripts).
+fn system_lib_dir_key(dir: &Path, inv: &Invocation) -> Option<String> {
+    if !is_system_lib_dir(dir) {
+        return None;
+    }
+    let canon = fs::canonicalize(dir).ok()?;
+    system_lib_dir_key_in(&canon, inv)
+}
+
+fn system_lib_dir_key_in(canon: &Path, inv: &Invocation) -> Option<String> {
+    let apple = inv.effective_target().contains("-apple-");
+    let dylib_ext = if apple { "dylib" } else { "so" };
+    let mut h = Sha256::new();
+    h.field("forge-system-lib-dir-v1");
+    h.field(canon.as_os_str().as_encoded_bytes());
+    let hash_static = |h: &mut Sha256, tag: &str, path: &Path| -> Option<()> {
+        let bytes = fs::read(path).ok()?;
+        if !bytes.starts_with(b"!<arch>\n") {
+            return None;
+        }
+        h.field(tag);
+        h.field(sha256::hex_of(&bytes));
+        Some(())
+    };
+    for &(flag, val) in &inv.hashed {
+        if flag != "-l" {
+            continue;
+        }
+        let (kind, rest) = match val.split_once('=') {
+            Some((k, r)) => (k, r),
+            None => ("", val),
+        };
+        let mut kind_parts = kind.split(':');
+        let base_kind = kind_parts.next().unwrap_or("");
+        // `+verbatim` passes the filename directly to the linker without
+        // adding `lib` prefix or `.a`/`.so` suffix; bail out so we never
+        // record a verbatim archive as absent.
+        if kind_parts.any(|mods| mods.split(',').any(|m| m == "+verbatim")) {
+            return None;
+        }
+        if base_kind == "framework" {
+            continue;
+        }
+        let (orig, rename) = match rest.split_once(':') {
+            Some((o, r)) => (o, Some(r)),
+            None => (rest, None),
+        };
+        let lib_name = rename.unwrap_or(orig);
+        if orig.is_empty() || lib_name.is_empty() || lib_name.contains('/') || lib_name.contains('\\') {
+            return None;
+        }
+        h.field(val);
+        let archive = canon.join(format!("lib{lib_name}.a"));
+        if matches!(base_kind, "static" | "static-nobundle" | "raw-dylib") {
+            if archive.symlink_metadata().is_ok() {
+                hash_static(&mut h, "static-archive", &archive)?;
+            } else {
+                h.field("static-absent");
+            }
+        } else {
+            let dylib = canon.join(format!("lib{lib_name}.{dylib_ext}"));
+            if dylib.symlink_metadata().is_ok() {
+                let resolved = fs::canonicalize(&dylib).ok()?;
+                if !is_valid_dylib_magic(&resolved, apple) {
+                    return None;
+                }
+                let md = fs::metadata(&resolved).ok()?;
+                h.field("dylib");
+                h.field(resolved.as_os_str().as_encoded_bytes());
+                h.field(stamp(&md));
+            } else if archive.symlink_metadata().is_ok() {
+                // GNU `ld` / `lld` / `ld64` fall back to `lib{name}.a` when no
+                // shared library exists in the search directory.
+                hash_static(&mut h, "dylib-static-fallback", &archive)?;
+            } else {
+                h.field("dylib-absent");
+            }
+        }
+    }
+    Some(h.hex())
+}
+
+/// Conservative check for `#[link(..., kind = "static" | "raw-dylib")]` (or
+/// `+verbatim`) in Rust source files when a system search directory was keyed
+/// lazily.
+fn source_links_static_native(data: &[u8]) -> bool {
+    let mut i = 0;
+    while let Some(rel) = memchr::memmem::find(&data[i..], b"link") {
+        let start = i + rel;
+        let after_word = start + 4;
+        i = after_word;
+        // Skip identifier suffixes such as `hard_link(...)` or `symlink(...)`.
+        if start > 0 && (data[start - 1].is_ascii_alphanumeric() || data[start - 1] == b'_') {
+            continue;
+        }
+        let mut paren = after_word;
+        while paren < data.len() && data[paren].is_ascii_whitespace() {
+            paren += 1;
+        }
+        if paren >= data.len() || data[paren] != b'(' {
+            continue;
+        }
+        let after = &data[paren + 1..];
+        let window = &after[..after.len().min(512)];
+        let end = memchr::memchr(b')', window).unwrap_or(window.len());
+        let args = &window[..end];
+        if memchr::memmem::find(args, b"static").is_some()
+            || memchr::memmem::find(args, b"raw-dylib").is_some()
+            || memchr::memmem::find(args, b"+verbatim").is_some()
+        {
+            return true;
+        }
+    }
+    false
+}
+
 /// A flat external archive directory can be keyed exactly. Other search
 /// paths can contain linker scripts, thin archives with external members,
 /// or an entire SDK. Let rustc resolve those on each build.
@@ -1527,6 +1735,8 @@ pub fn level1_key(
                 }
                 None => hash_inputs(&mut h, None),
             }
+        } else if let Some(digest) = system_lib_dir_key(&dir, inv) {
+            hash_inputs(&mut h, Some(digest));
         } else {
             hash_inputs(&mut h, external_archive_dir(&dir));
         }
@@ -2959,14 +3169,23 @@ impl Unit<'_> {
             let wide = |s: &str| s.encode_utf16().flat_map(u16::to_le_bytes).collect::<Vec<_>>();
             [wide(&self.paths.target_dir), wide(&slash), slash.into_bytes()]
         };
-        let check_leaks = |data: &[u8]| -> Option<&'static str> {
+        #[derive(Clone, Copy)]
+        enum Leak {
+            Target,
+            WorkspaceHard,
+            WorkspaceCheckout,
+        }
+        let check_leaks = |data: &[u8]| -> Option<Leak> {
             let embeds_target = !self.paths.target_dir.is_empty() && needle.find(data).is_some();
             #[cfg(windows)]
             let embeds_target = embeds_target || other_spellings.iter().any(|n| contains(data, n));
             if embeds_target {
-                Some("output embeds the target directory")
-            } else if self.paths.workspace.as_ref().is_some_and(|ws| ws.leaks_into(data)) {
-                Some("output embeds the workspace path")
+                Some(Leak::Target)
+            } else if let Some(leak) = self.paths.workspace.as_ref().and_then(|ws| ws.classify_leak(data)) {
+                match leak {
+                    WorkspaceLeak::Hard => Some(Leak::WorkspaceHard),
+                    WorkspaceLeak::Checkout => Some(Leak::WorkspaceCheckout),
+                }
             } else {
                 None
             }
@@ -2976,7 +3195,7 @@ impl Unit<'_> {
             size: u64,
             stamp: String,
             read_started: SystemTime,
-            leak: Option<&'static str>,
+            leak: Option<Leak>,
         }
         let pipelined: std::cell::RefCell<HashMap<PathBuf, PipelinedMeta>> = Default::default();
         // With pipelining, cargo starts the dependents as soon as it sees
@@ -3062,6 +3281,13 @@ impl Unit<'_> {
         let mut bytes = 0;
         let mut pipelined = pipelined.into_inner();
         let need_leak_check = why_not.is_none();
+        let mut workspace_leaked = false;
+        let mut record_leak = |leak: Option<Leak>, why_not: &mut Option<&'static str>| match leak {
+            Some(Leak::Target) => *why_not = why_not.or(Some("output embeds the target directory")),
+            Some(Leak::WorkspaceHard) => *why_not = why_not.or(Some("output embeds the workspace path")),
+            Some(Leak::WorkspaceCheckout) => workspace_leaked = true,
+            None => {}
+        };
         let mut pending_outputs = Vec::new();
         for OutputFile { rel, path, exec, .. } in outputs {
             if let Some(meta) = pipelined.remove(&path)
@@ -3069,16 +3295,14 @@ impl Unit<'_> {
                 && store::settled(&md, meta.read_started)
                 && extern_stamp(&md).as_deref() == Some(meta.stamp.as_str())
             {
-                if why_not.is_none() {
-                    why_not = meta.leak;
-                }
+                record_leak(meta.leak, &mut why_not);
                 bytes += meta.size;
                 recorded.push((path, Output { rel, sha: meta.sha, size: meta.size, exec }));
                 continue;
             }
             pending_outputs.push((rel, path, exec));
         }
-        let process_output = |(rel, path, exec): (String, PathBuf, bool)| -> Option<(PathBuf, Output, Option<&'static str>)> {
+        let process_output = |(rel, path, exec): (String, PathBuf, bool)| -> Option<(PathBuf, Output, Option<Leak>)> {
             let (data, stamp) = read_with_stamp(&path).ok()?;
             let sha = sha256::hex_of(&data);
             write_id_with_stamp(&path, &self.k1, &sha, self.complete, stamp.as_deref());
@@ -3099,9 +3323,7 @@ impl Unit<'_> {
         };
         let workers = pending_outputs.len().min(4);
         for (path, out, leak) in parallel_map(pending_outputs, workers, process_output, |_| false).into_iter().flatten().flatten() {
-            if why_not.is_none() {
-                why_not = leak;
-            }
+            record_leak(leak, &mut why_not);
             bytes += out.size;
             recorded.push((path, out));
         }
@@ -3110,7 +3332,7 @@ impl Unit<'_> {
         }
         let stored = match why_not {
             Some(reason) => Err(reason),
-            None => self.put(started, ms, recorded, &stderr_all, &stdout_all, prev_hashes),
+            None => self.put(started, ms, recorded, &stderr_all, &stdout_all, prev_hashes, workspace_leaked),
         };
         match stored {
             Ok((method, shared)) => {
@@ -3124,6 +3346,7 @@ impl Unit<'_> {
 
     /// How the unit was stored, and whether other checkouts of the workspace
     /// can use it.
+    #[allow(clippy::too_many_arguments)]
     fn put(
         &self,
         started: SystemTime,
@@ -3132,10 +3355,16 @@ impl Unit<'_> {
         stderr: &[u8],
         stdout: &[u8],
         prev_hashes: &HashMap<String, Option<HashedInput>>,
+        workspace_leaked: bool,
     ) -> Result<(Method, bool), &'static str> {
         let dep_name = format!("{}.d", self.inv.output_stem());
         let dep_text = fs::read_to_string(self.inv.out_dir.join(&dep_name)).map_err(|_| "no dep-info")?;
         let (files, env_deps) = parse_depinfo(&dep_text);
+        let cwd = std::env::current_dir().unwrap_or_default();
+        let check_static_link = self.inv.search_dirs.iter().any(|(_, path)| {
+            let p = cwd.join(path);
+            !p.starts_with(&self.paths.target_dir) && is_system_lib_dir(&p)
+        });
         let hash_one_source = |file: &Cow<'_, str>| -> Result<(String, String), &'static str> {
             let stored = self.paths.norm_input(file);
             let real = self.paths.resolve_input(&stored).ok_or("unresolvable source path")?;
@@ -3144,7 +3373,8 @@ impl Unit<'_> {
             if md.modified().map_or(true, |t| t >= started) {
                 return Err("source changed during the build");
             }
-            if let Some(Some(cached)) = prev_hashes.get(stored.as_ref())
+            if !check_static_link
+                && let Some(Some(cached)) = prev_hashes.get(stored.as_ref())
                 && let Some(cached_stamp) = cached.stamp.as_deref()
                 && store::settled(&md, cached.read_started)
                 && extern_stamp(&md).as_deref() == Some(cached_stamp)
@@ -3162,6 +3392,9 @@ impl Unit<'_> {
             let data = fs::read(&real).map_err(|_| "unreadable source file")?;
             if self.clippy && names_cargo_lint(&data) {
                 return Err(CARGO_LINTS);
+            }
+            if check_static_link && source_links_static_native(&data) {
+                return Err("untracked build input");
             }
             let sha = sha256::hex_of(&data);
             let stored = match stored {
@@ -3187,10 +3420,16 @@ impl Unit<'_> {
             // one of these only matches where the value is the same.
             const CHECKOUT: [&str; 2] = ["CARGO_MANIFEST_DIR", "CARGO_MANIFEST_PATH"];
             let read = env.iter().any(|(k, v)| CHECKOUT.contains(&k.as_str()) && v.is_some());
-            shared = !read && !self.inv.loads_manifest_reader();
+            let expected_leak = read || self.inv.loads_manifest_reader() || self.inv.is_link();
+            if workspace_leaked && !expected_leak {
+                return Err("output embeds the workspace path");
+            }
+            shared = !read && !self.inv.loads_manifest_reader() && !workspace_leaked;
             if !shared && !env.iter().any(|(k, _)| k == CHECKOUT[0]) {
                 env.push((CHECKOUT[0].to_owned(), Some(ws.manifest_dir.clone())));
             }
+        } else if workspace_leaked {
+            return Err("output embeds the workspace path");
         }
         let k2 = level2_key(&self.k1, &inputs, &env);
         let key = self.stored_under(std::str::from_utf8(stderr).map_err(|_| "non-UTF-8 diagnostics")?);
@@ -4125,9 +4364,14 @@ mod tests {
         let base = format!("--crate-name foo --edition=2021 src/lib.rs --emit=dep-info,metadata,link -C opt-level=3 -C metadata=abc -C extra-filename=-abc --out-dir {out}");
         let lib = format!("{base} --crate-type lib --target aarch64-apple-darwin");
         let lib = parse_invocation(&lib).unwrap();
-        // Under the automatic whole-program mode only, and not when turned off.
+        // Under the automatic whole-program mode, or profile-driven LTO with
+        // explicit `FORGE_LAZY_LIBS=1`, and not when turned off.
         assert!(lib.deferred_side_with(Some("auto"), None) && lib.plain_library(true));
+        assert!(lib.deferred_side_with(Some("1"), Some("1")));
         assert!(!lib.deferred_side_with(Some("1"), None));
+        assert!(!lib.deferred_side_with(Some("1"), Some("0")));
+        assert!(!lib.deferred_side_with(Some("0"), Some("1")));
+        assert!(!lib.deferred_side_with(None, Some("1")));
         assert!(!lib.deferred_side_with(None, None));
         assert!(!lib.deferred_side_with(Some("auto"), Some("0")));
         assert!(!lib.plain_library(false), "a unit LLVM compiles");
@@ -4136,9 +4380,11 @@ mod tests {
         let shared = format!("{base} --crate-type lib");
         let shared = parse_invocation(&shared).unwrap();
         assert!(!shared.deferred_side_with(Some("auto"), None));
+        assert!(!shared.deferred_side_with(Some("1"), Some("1")));
         let aborts = format!("{base} --crate-type lib -C panic=abort");
         let aborts = parse_invocation(&aborts).unwrap();
         assert!(aborts.deferred_side_with(Some("auto"), None) && aborts.plain_library(true));
+        assert!(aborts.deferred_side_with(Some("1"), Some("1")));
         // Every other form of a library keeps its code, and so do tests.
         for types in ["cdylib", "staticlib", "dylib", "proc-macro", "bin", "cdylib --crate-type rlib", "lib,staticlib"] {
             let cmd = format!("{base} --crate-type {types} --target aarch64-apple-darwin");
@@ -4161,6 +4407,7 @@ mod tests {
         let lib = parse_invocation(&lib).unwrap();
         assert!(lib.per_unit_dirs() && !shared.per_unit_dirs());
         assert!(lib.deferred_side_with(Some("auto"), None) && !lib.deferred_side_with(Some("auto"), Some("0")));
+        assert!(lib.deferred_side_with(Some("1"), Some("1")) && !lib.deferred_side_with(Some("1"), None));
         // An actual stub with a missing sidecar must still cause a retry.
         // One symbol in an ar (GNU) symbol index.
         let mut table = vec![0, 0, 0, 1, 0, 0, 0, 0];
@@ -5888,6 +6135,13 @@ mod tests {
         named.f.paths.workspace.as_mut().unwrap().spelled = link.to_str().unwrap().into();
         assert_eq!(named.compile(&format!("<{}/src>", link.display()), ""), "output embeds the workspace path");
 
+        // When the output embeds the canonical real path through a symlinked
+        // checkout, even an expected `CARGO_MANIFEST_DIR` read must stay hard
+        // (uncacheable), while embedding only the spelled path is checkout-scoped.
+        let link_read = format!("'# env-dep:CARGO_MANIFEST_DIR={}'", link.join("crates/foo").display());
+        assert_eq!(named.compile(&format!("<{}/src>", named.root.display()), &link_read), "output embeds the workspace path");
+        assert_eq!(named.compile(&format!("<{}/src>", link.display()), &link_read), "stored for this checkout only");
+
         // The variable read, though the output does not show it.
         let read = format!("'# env-dep:CARGO_MANIFEST_DIR={}'", a.root.join("crates/foo").display());
         assert_eq!(a.compile("code", &read), "stored for this checkout only");
@@ -5923,6 +6177,168 @@ mod tests {
         // Another source is another unit.
         fs::write(b.root.join("crates/foo/src/lib.rs"), "pub fn bar() {}\n").unwrap();
         assert!(found(&b).is_none() && found(&a).is_some());
+    }
+
+    #[test]
+    fn workspace_leak_classification_rejects_canonical_path_through_symlink() {
+        let same = Workspace { real: "/work/repo".into(), spelled: "/work/repo".into(), manifest_dir: "/work/repo/crates/a".into() };
+        assert_eq!(same.classify_leak(b"no path here"), None);
+        assert_eq!(same.classify_leak(b"at /work/repo/crates/a"), Some(WorkspaceLeak::Checkout));
+
+        let linked = Workspace {
+            real: "/private/var/repo".into(),
+            spelled: "/var/repo".into(),
+            manifest_dir: "/var/repo/crates/a".into(),
+        };
+        assert_eq!(linked.classify_leak(b"clean output"), None);
+        assert_eq!(linked.classify_leak(b"spelled /var/repo/crates/a"), Some(WorkspaceLeak::Checkout));
+        assert_eq!(linked.classify_leak(b"canonical /private/var/repo/crates/a"), Some(WorkspaceLeak::Hard));
+        assert_eq!(
+            linked.classify_leak(b"both /var/repo and /private/var/repo"),
+            Some(WorkspaceLeak::Hard)
+        );
+    }
+
+    #[test]
+    fn system_lib_dir_predicate_matches_standard_unix_dirs_only() {
+        for ok in [
+            "/usr/lib",
+            "/usr/lib64",
+            "/lib",
+            "/lib64",
+            "/usr/lib/x86_64-linux-gnu",
+            "/usr/lib/aarch64-linux-gnu",
+            "/lib/x86_64-linux-musl",
+        ] {
+            assert!(is_system_lib_path(Path::new(ok)), "{ok}");
+        }
+        for bad in [
+            "usr/lib",
+            "/usr/local/lib",
+            "/opt/homebrew/lib",
+            "/usr/lib/x86_64-linux-gnu/subdir",
+            "/usr/lib/pkgconfig",
+            "/tmp/lib",
+        ] {
+            assert!(!is_system_lib_path(Path::new(bad)), "{bad}");
+        }
+        #[cfg(unix)]
+        {
+            assert!(is_system_lib_dir(Path::new("/usr/lib")));
+            assert!(!is_system_lib_dir(Path::new("relative/usr/lib")));
+            assert!(!is_system_lib_dir(Path::new("/tmp")));
+        }
+    }
+
+    #[test]
+    fn system_lib_dir_key_handles_static_dylib_fallback_verbatim_and_linker_scripts() {
+        let dir = store::test_dir("sys-lib-dir-key");
+        let canon = fs::canonicalize(&dir).unwrap();
+        let out = if cfg!(windows) { "C:/t/deps" } else { "/t/deps" };
+        let key_for = |target: &str, flags: &str| {
+            let cmd = format!(
+                "--crate-name foo --edition=2021 src/lib.rs --crate-type bin --emit=dep-info,link \
+                 -C opt-level=3 -C metadata=abc -C extra-filename=-abc --out-dir {out} --target {target} {flags}"
+            );
+            let inv = parse_invocation(&cmd).unwrap();
+            system_lib_dir_key_in(&canon, &inv)
+        };
+
+        // Any `+verbatim` modifier must bail out so we never mis-key verbatim archives as absent.
+        for verbatim in [
+            "-l static:+verbatim=libfoo.a",
+            "-l dylib:+verbatim=foo.so",
+            "-l static:+whole-archive,+verbatim=libfoo.a",
+        ] {
+            assert!(key_for("x86_64-unknown-linux-gnu", verbatim).is_none(), "{verbatim}");
+        }
+        // `-verbatim` is explicitly not `+verbatim`.
+        assert!(key_for("x86_64-unknown-linux-gnu", "-l static:-verbatim=missing").is_some());
+
+        // Normal static `.a`: hashed by content; absent vs present differs; thin archives bail out.
+        let absent_key = key_for("x86_64-unknown-linux-gnu", "-l static=alpha").expect("absent static archive");
+        let alpha_a = canon.join("libalpha.a");
+        fs::write(&alpha_a, b"!<arch>\nfirst").unwrap();
+        let present_key1 = key_for("x86_64-unknown-linux-gnu", "-l static=alpha").expect("present static archive");
+        assert_ne!(absent_key, present_key1);
+        fs::write(&alpha_a, b"!<arch>\nsecond").unwrap();
+        let present_key2 = key_for("x86_64-unknown-linux-gnu", "-l static=alpha").expect("updated static archive");
+        assert_ne!(present_key1, present_key2);
+        fs::write(&alpha_a, b"!<thin>\nfoo.o").unwrap();
+        assert!(key_for("x86_64-unknown-linux-gnu", "-l static=alpha").is_none(), "thin archive must bail out");
+        fs::remove_file(&alpha_a).unwrap();
+
+        // Normal ELF `.so` (direct and via symlink) is accepted; GNU ld linker script `.so` is rejected.
+        let dylib_absent = key_for("x86_64-unknown-linux-gnu", "-l beta").expect("absent dylib");
+        let beta_so = canon.join("libbeta.so");
+        fs::write(&beta_so, b"/* GNU ld script */\nGROUP ( /lib/x86_64-linux-gnu/libc.so.6 )\n").unwrap();
+        assert!(key_for("x86_64-unknown-linux-gnu", "-l beta").is_none(), "linker script .so must bail out");
+        let beta_so_1 = canon.join("libbeta.so.1");
+        fs::write(&beta_so_1, b"\x7fELF\x02\x01\x01\x00").unwrap();
+        fs::remove_file(&beta_so).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&beta_so_1, &beta_so).unwrap();
+        #[cfg(not(unix))]
+        fs::write(&beta_so, b"\x7fELF\x02\x01\x01\x00").unwrap();
+        let dylib_elf = key_for("x86_64-unknown-linux-gnu", "-l beta").expect("ELF .so");
+        assert_ne!(dylib_absent, dylib_elf);
+        fs::remove_file(&beta_so).unwrap();
+        fs::remove_file(&beta_so_1).unwrap();
+
+        // Dylib `-l gamma` with no `.so` falls back to hashing `libgamma.a` (like GNU ld).
+        let fallback_absent = key_for("x86_64-unknown-linux-gnu", "-l gamma").expect("no .so or .a");
+        let gamma_a = canon.join("libgamma.a");
+        fs::write(&gamma_a, b"!<arch>\nv1").unwrap();
+        let fallback_k1 = key_for("x86_64-unknown-linux-gnu", "-l gamma").expect("fallback to libgamma.a");
+        assert_ne!(fallback_absent, fallback_k1);
+        fs::write(&gamma_a, b"!<arch>\nv2").unwrap();
+        let fallback_k2 = key_for("x86_64-unknown-linux-gnu", "-l gamma").expect("updated fallback .a");
+        assert_ne!(fallback_k1, fallback_k2);
+        fs::write(&gamma_a, b"INPUT(-lother)\n").unwrap();
+        assert!(key_for("x86_64-unknown-linux-gnu", "-l gamma").is_none(), "non-archive fallback .a must bail out");
+        fs::remove_file(&gamma_a).unwrap();
+
+        // Apple target uses `.dylib` with Mach-O magic and falls back to `.a`.
+        let delta_dylib = canon.join("libdelta.dylib");
+        fs::write(&delta_dylib, b"not a macho").unwrap();
+        assert!(key_for("aarch64-apple-darwin", "-l delta").is_none(), "non-Mach-O .dylib must bail out");
+        fs::write(&delta_dylib, b"\xcf\xfa\xed\xfe\x00\x00\x00\x00").unwrap();
+        let mac_dylib_key = key_for("aarch64-apple-darwin", "-l delta").expect("Mach-O .dylib");
+        fs::remove_file(&delta_dylib).unwrap();
+        let delta_a = canon.join("libdelta.a");
+        fs::write(&delta_a, b"!<arch>\nmac-fallback").unwrap();
+        let mac_fallback_key = key_for("aarch64-apple-darwin", "-l delta").expect("macOS .a fallback");
+        assert_ne!(mac_dylib_key, mac_fallback_key);
+
+        // Library rename `-l orig:renamed` hashes `librenamed.a`.
+        assert!(key_for("x86_64-unknown-linux-gnu", "-l static=orig:delta").is_some());
+        fs::write(&delta_a, b"!<thin>\n").unwrap();
+        assert!(key_for("x86_64-unknown-linux-gnu", "-l static=orig:delta").is_none(), "rename must resolve libdelta.a");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn source_links_static_native_detects_attributes_and_skips_unrelated_calls() {
+        for yes in [
+            r#"#[link(name = "foo", kind = "static")]"#,
+            r#"#[link (name = "foo", kind = "static")]"#,
+            "#[link\n\t(name = \"foo\", kind = \"static\")]",
+            r#"#[cfg_attr(target_os = "linux", link(name = "foo", kind = "static"))]"#,
+            r#"#[link(name = "foo", kind = "raw-dylib")]"#,
+            r#"#[link(name = "libfoo.a", modifiers = "+verbatim")]"#,
+        ] {
+            assert!(source_links_static_native(yes.as_bytes()), "{yes}");
+        }
+        for no in [
+            r#"#[link(name = "z")]"#,
+            r#"std::fs::hard_link(src, static_dst);"#,
+            r#"std::os::unix::fs::symlink(src, static_dst);"#,
+            r#"unsafe { libc::unlink(static_path) };"#,
+            r#"fn link_static_libs(x: &'static str) {}"#,
+        ] {
+            assert!(!source_links_static_native(no.as_bytes()), "{no}");
+        }
     }
 
     #[test]

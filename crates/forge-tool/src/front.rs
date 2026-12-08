@@ -226,12 +226,51 @@ struct Profile<'a> {
     panic: Option<&'a str>,
     lto: Option<&'a str>,
     release: bool,
+    /// Packages given an explicit non-zero `opt-level` in `[profile.<name>.package.<pkg>]`
+    /// (typically host proc-macro/build-script dependencies like `syn` or `proc-macro2`
+    /// that LLVM links and therefore must keep their native code).
+    eager_crates: Vec<String>,
+    /// True if `[profile.<name>.package."*"]` sets a non-zero `opt-level`.
+    eager_all: bool,
+}
+
+fn profile_opt_level_nonzero(table: &toml_edit::Item) -> bool {
+    let Some(opt) = table.get("opt-level") else { return false };
+    if let Some(n) = opt.as_integer() {
+        return n != 0;
+    }
+    opt.as_str().is_some_and(|s| s != "0")
+}
+
+/// Extracts the package name from a Cargo `[profile.<name>.package.<spec>]` key
+/// (e.g. `serde`, `serde@1.0`, `registry+https://...#serde@1.0`, or
+/// `path+file:///.../my-pkg#0.1.0`).
+fn profile_package_name(spec: &str) -> &str {
+    if let Some((before_hash, fragment)) = spec.split_once('#') {
+        let frag_name = fragment.split(['@', ':']).next().unwrap_or("");
+        if !frag_name.is_empty() && !frag_name.as_bytes()[0].is_ascii_digit() {
+            return frag_name;
+        }
+        let stem = before_hash.rsplit('/').next().unwrap_or(before_hash);
+        return stem.split(['@', ':', '?']).next().unwrap_or(stem);
+    }
+    let pkg = spec.rsplit('/').next().unwrap_or(spec);
+    pkg.split(['@', ':']).next().unwrap_or(pkg)
+}
+
+fn is_deferred_target(t: &str) -> bool {
+    t.contains("-apple-")
+        || (t.starts_with("x86_64-") && t.contains("-windows-"))
+        || ((t.starts_with("x86_64-") || t.starts_with("aarch64-"))
+            && (t.ends_with("-linux-gnu") || t.ends_with("-linux-musl")))
 }
 
 fn profile_settings<'a>(manifest: Option<&'a toml_edit::Document<impl AsRef<str>>>, mut name: &'a str) -> Profile<'a> {
     let profiles = manifest.and_then(|doc| doc.get("profile"));
     let mut settings = Profile::default();
     let mut release = None;
+    let mut seen_star = false;
+    let mut seen_pkgs: HashSet<&str> = HashSet::new();
     for _ in 0..8 {
         release = release.or(match name {
             "release" | "bench" => Some(true),
@@ -244,9 +283,30 @@ fn profile_settings<'a>(manifest: Option<&'a toml_edit::Document<impl AsRef<str>
             let lto = profile.get("lto")?;
             lto.as_str().or_else(|| lto.as_bool().map(|b| if b { "true" } else { "false" }))
         });
+        if let Some(pkgs) = profile.get("package").and_then(|p| p.as_table()) {
+            for (spec, item) in pkgs.iter() {
+                if item.get("opt-level").is_none() {
+                    continue;
+                }
+                let nonzero = profile_opt_level_nonzero(item);
+                if spec == "*" {
+                    if !seen_star {
+                        seen_star = true;
+                        settings.eager_all = nonzero;
+                    }
+                } else {
+                    let pkg = profile_package_name(spec);
+                    if !pkg.is_empty() && seen_pkgs.insert(pkg) && nonzero {
+                        settings.eager_crates.push(pkg.to_owned());
+                    }
+                }
+            }
+        }
         let Some(parent) = profile.get("inherits").and_then(|v| v.as_str()) else { break };
         name = parent;
     }
+    settings.eager_crates.sort();
+    settings.eager_crates.dedup();
     settings.release = release.unwrap_or(false);
     settings
 }
@@ -2187,7 +2247,7 @@ fn compilation_config<'a>(
     const SETTINGS: &[&str] = &["__FORGE_BACKEND_ID", "__FORGE_UNWIND", "__FORGE_CROSS"];
     // Only hashed when the option is on: the id of a build without it is
     // what it always was.
-    const OPTIONS: &[&str] = &["__FORGE_HOST_MACROS", "__FORGE_RELOCATE", "__FORGE_FORCE_UNWIND"];
+    const OPTIONS: &[&str] = &["__FORGE_HOST_MACROS", "__FORGE_RELOCATE", "__FORGE_FORCE_UNWIND", "__FORGE_EAGER_CRATES"];
     let codegen = |name: &str| {
         (name.starts_with("FORGE_") || name.ends_with("_DEPLOYMENT_TARGET")) && crate::wrapper::tracks_env(name)
     };
@@ -3972,7 +4032,8 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, install_bins: bool) -> CargoRun
             // warning when a dependency has no IR); one that sets
             // `lto = false` or "off" does not. `FORGE_LTO` set by the user
             // decides either way (`FORGE_LTO=0`: off).
-            if std::env::var_os("FORGE_LTO").is_none() {
+            let user_set_lto = std::env::var_os("FORGE_LTO").is_some();
+            if !user_set_lto {
                 match lto {
                     Some("false" | "off") => {}
                     Some(_) => {
@@ -3994,13 +4055,27 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, install_bins: bool) -> CargoRun
                     cmd.env("CARGO_PROFILE_TEST_LTO", "false").env("CARGO_PROFILE_BENCH_LTO", "false");
                 }
             }
+            cmd.env_remove("__FORGE_EAGER_CRATES");
             let lto_mode = cmd.get_envs().find(|(k, _)| *k == "FORGE_LTO").and_then(|(_, v)| v.map(OsStr::to_owned)).or_else(|| std::env::var_os("FORGE_LTO"));
-            if lto_mode.as_deref() == Some(OsStr::new("auto"))
-                && std::env::var_os("FORGE_LAZY_LIBS").as_deref() != Some(OsStr::new("0"))
-                && (targets.is_empty() || targets.iter().any(|t| t.contains("-apple-")))
-                && !install_bins
-                && publishes_rlib(parsed, &tc, &dir, project.as_ref()) {
-                cmd.env("FORGE_LAZY_LIBS", "0");
+            let has_deferred_target = if targets.is_empty() {
+                is_deferred_target(tc.host())
+            } else {
+                targets.iter().any(|t| is_deferred_target(t))
+            };
+            let user_lazy = std::env::var_os("FORGE_LAZY_LIBS");
+            let auto_lto = lto_mode.as_deref() == Some(OsStr::new("auto"));
+            let profile_lto = !user_set_lto && lto_mode.as_deref() == Some(OsStr::new("1"));
+            if has_deferred_target && user_lazy.as_deref() != Some(OsStr::new("0")) && (auto_lto || profile_lto) {
+                if profile.eager_all || (!install_bins && publishes_rlib(parsed, &tc, &dir, project.as_ref())) {
+                    cmd.env("FORGE_LAZY_LIBS", "0");
+                } else {
+                    if profile_lto && user_lazy.is_none() {
+                        cmd.env("FORGE_LAZY_LIBS", "1");
+                    }
+                    if !profile.eager_crates.is_empty() {
+                        cmd.env("__FORGE_EAGER_CRATES", profile.eager_crates.join(","));
+                    }
+                }
             }
             let msvc_target = targets.iter().map(String::as_str).chain(targets.is_empty().then_some(tc.host()))
                 .any(|t| t == crate::wrapper::WINDOWS_MSVC);
@@ -5970,6 +6045,93 @@ mod tests {
         ] {
             let profile = profile_settings(Some(&manifest), name);
             assert_eq!((profile.panic, profile.lto, profile.release), (panic, lto, release), "{name}");
+        }
+    }
+
+    #[test]
+    fn profile_settings_parses_eager_package_overrides_and_specs() {
+        let manifest = toml_edit::Document::parse(r#"
+            [profile.release]
+            lto = "thin"
+            [profile.release.package.syn]
+            opt-level = 3
+            [profile.release.package."proc-macro2@1.0.86"]
+            opt-level = "s"
+            [profile.release.package."quote:1.0.35"]
+            opt-level = 2
+            [profile.release.package."registry+https://github.com/rust-lang/crates.io-index#serde@1.0"]
+            opt-level = 3
+            [profile.release.package."path+file:///tmp/ws/my-pkg#0.1.0"]
+            opt-level = 1
+            [profile.release.package."git+https://github.com/org/git-dep?rev=abc#0.2.0"]
+            opt-level = 2
+            [profile.release.package.zero_int]
+            opt-level = 0
+            [profile.release.package.zero_str]
+            opt-level = "0"
+            [profile.release.package.debug_only]
+            debug = true
+
+            [profile.child]
+            inherits = "release"
+            [profile.child.package.syn]
+            opt-level = 0
+            [profile.child.package.extra]
+            opt-level = "z"
+
+            [profile.all_opt]
+            inherits = "release"
+            [profile.all_opt.package."*"]
+            opt-level = 3
+
+            [profile.all_reset]
+            inherits = "all_opt"
+            [profile.all_reset.package."*"]
+            opt-level = 0
+        "#).unwrap();
+
+        let rel = profile_settings(Some(&manifest), "release");
+        assert!(!rel.eager_all);
+        assert_eq!(rel.eager_crates, ["git-dep", "my-pkg", "proc-macro2", "quote", "serde", "syn"]);
+
+        let child = profile_settings(Some(&manifest), "child");
+        assert!(!child.eager_all);
+        assert_eq!(child.eager_crates, ["extra", "git-dep", "my-pkg", "proc-macro2", "quote", "serde"]);
+
+        let all_opt = profile_settings(Some(&manifest), "all_opt");
+        assert!(all_opt.eager_all);
+
+        let all_reset = profile_settings(Some(&manifest), "all_reset");
+        assert!(!all_reset.eager_all);
+    }
+
+    #[test]
+    fn deferred_targets_match_backend_support() {
+        for yes in [
+            "aarch64-apple-darwin",
+            "x86_64-apple-darwin",
+            "aarch64-apple-ios",
+            "x86_64-unknown-linux-gnu",
+            "x86_64-unknown-linux-musl",
+            "aarch64-unknown-linux-gnu",
+            "aarch64-unknown-linux-musl",
+            "x86_64-pc-windows-msvc",
+            "x86_64-pc-windows-gnu",
+            "x86_64-pc-windows-gnullvm",
+            "x86_64-uwp-windows-msvc",
+        ] {
+            assert!(is_deferred_target(yes), "{yes}");
+        }
+        for no in [
+            "x86_64-unknown-linux-gnux32",
+            "aarch64_be-unknown-linux-gnu",
+            "aarch64-unknown-linux-gnu_ilp32",
+            "wasm32-unknown-unknown",
+            "wasm32-wasip1",
+            "i686-unknown-linux-gnu",
+            "aarch64-pc-windows-msvc",
+        ] {
+            assert!(!is_deferred_target(no), "{no}");
         }
     }
 

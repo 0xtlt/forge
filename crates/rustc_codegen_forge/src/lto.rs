@@ -992,15 +992,20 @@ pub(crate) fn auto() -> bool {
 
 /// Targets supported by automatic release whole-program compilation.
 fn auto_target(target: &rustc_target::spec::Target) -> bool {
-    use rustc_target::spec::{Arch, Env, Os};
-    deferred_target(target)
-        || (matches!(target.os, Os::Linux) && matches!(target.env, Env::Gnu | Env::Musl) && matches!(target.arch, Arch::AArch64 | Arch::X86_64))
-        || target.arch == Arch::Wasm32
+    deferred_target(target) || target.arch == rustc_target::spec::Arch::Wasm32
 }
 
 /// Targets where the frontend can also defer native rlib code generation.
 fn deferred_target(target: &rustc_target::spec::Target) -> bool {
-    target.is_like_darwin || crate::is_win64(target)
+    use rustc_abi::Endian;
+    use rustc_target::spec::{Arch, Env, Os};
+    target.is_like_darwin
+        || crate::is_win64(target)
+        || (matches!(target.os, Os::Linux)
+            && matches!(target.env, Env::Gnu | Env::Musl)
+            && matches!(target.arch, Arch::AArch64 | Arch::X86_64)
+            && target.pointer_width == 64
+            && target.options.endian == Endian::Little)
 }
 
 fn sidecar(rlib: &Path) -> PathBuf {
@@ -1156,7 +1161,8 @@ pub(crate) fn role(tcx: TyCtxt<'_>) -> Role {
 
 // ---- libraries without native code ----
 //
-// Under `forge` (`FORGE_LTO=auto`) the executable compiles the libraries'
+// Under `forge` (`FORGE_LTO=auto`, or profile-driven `FORGE_LTO=1` with
+// `FORGE_LAZY_LIBS=1`) the executable compiles the libraries'
 // bodies again from their modules, and the objects in the rlibs are never
 // loaded: making them was close to half of a library's backend time. So a
 // plain rlib stops once its module is written, and its object is a stub
@@ -1173,10 +1179,10 @@ pub(crate) fn role(tcx: TyCtxt<'_>) -> Role {
 // it knows that no crate compiled by another backend can link the rlib
 // (proc-macros and build scripts are LLVM's; see its
 // `Invocation::deferred_side`). So not under plain cargo, not when the mode
-// is asked for by name (`FORGE_LTO=1`), not for host code, and
-// `FORGE_LAZY_LIBS=0` turns it off. Nor when the same compilation makes
-// another form of the library, or the object itself is asked for
-// (`--emit=obj`).
+// is asked for by name (`FORGE_LTO=1` without `FORGE_LAZY_LIBS=1`), not for
+// host code, and `FORGE_LAZY_LIBS=0` turns it off. Nor when the same
+// compilation makes another form of the library, or the object itself is
+// asked for (`--emit=obj`).
 
 /// The marker symbol of this library's stub object, when its native code
 /// is deferred.
@@ -1193,14 +1199,21 @@ pub(crate) fn stub() -> Option<String> {
     STUB.lock().unwrap().clone()
 }
 
+fn deferred_mode_allows(lto: Option<&str>, lazy_libs: Option<&str>) -> bool {
+    let is_auto = lto == Some("auto");
+    let is_enabled = lto.is_some_and(|v| !v.is_empty() && v != "0");
+    (is_auto && lazy_libs != Some("0")) || (is_enabled && lazy_libs == Some("1"))
+}
+
 fn deferred_library(tcx: TyCtxt<'_>) -> bool {
     use rustc_session::config::OutputType;
-    auto()
+    let lto_env = std::env::var("FORGE_LTO").ok();
+    let lazy_env = std::env::var("FORGE_LAZY_LIBS").ok();
+    deferred_mode_allows(lto_env.as_deref(), lazy_env.as_deref())
         && deferred_target(&tcx.sess.target)
         && std::env::var_os("__FORGE_LAZY_LIB").is_some()
         && !tcx.sess.opts.cg.save_temps
         && tcx.crate_types() == [CrateType::Rlib]
-        && !std::env::var("FORGE_LAZY_LIBS").is_ok_and(|v| v == "0")
         && !crate::env_flag("FORGE_LTO_RAW")
         && tcx.sess.opts.output_types.keys().all(|t| matches!(t, OutputType::Exe | OutputType::Metadata | OutputType::DepInfo))
 }
@@ -5677,6 +5690,50 @@ fn main() {
     );
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn deferred_library_mode_and_targets_match_frontend() {
+    assert!(deferred_mode_allows(Some("auto"), None));
+    assert!(deferred_mode_allows(Some("auto"), Some("1")));
+    assert!(!deferred_mode_allows(Some("auto"), Some("0")));
+    assert!(deferred_mode_allows(Some("1"), Some("1")));
+    assert!(!deferred_mode_allows(Some("1"), None));
+    assert!(!deferred_mode_allows(Some("1"), Some("0")));
+    assert!(!deferred_mode_allows(Some("0"), Some("1")));
+    assert!(!deferred_mode_allows(Some(""), Some("1")));
+    assert!(!deferred_mode_allows(None, Some("1")));
+    assert!(!deferred_mode_allows(None, None));
+
+    use rustc_target::spec::{Target, TargetTuple};
+    for yes in [
+        "aarch64-apple-darwin",
+        "x86_64-apple-darwin",
+        "aarch64-apple-ios",
+        "x86_64-unknown-linux-gnu",
+        "x86_64-unknown-linux-musl",
+        "aarch64-unknown-linux-gnu",
+        "aarch64-unknown-linux-musl",
+        "x86_64-pc-windows-msvc",
+        "x86_64-pc-windows-gnu",
+        "x86_64-pc-windows-gnullvm",
+        "x86_64-uwp-windows-msvc",
+    ] {
+        let target = Target::expect_builtin(&TargetTuple::from_tuple(yes));
+        assert!(deferred_target(&target), "{yes}");
+    }
+    for no in [
+        "x86_64-unknown-linux-gnux32",
+        "aarch64_be-unknown-linux-gnu",
+        "aarch64-unknown-linux-gnu_ilp32",
+        "wasm32-unknown-unknown",
+        "wasm32-wasip1",
+        "i686-unknown-linux-gnu",
+        "aarch64-pc-windows-msvc",
+    ] {
+        let target = Target::expect_builtin(&TargetTuple::from_tuple(no));
+        assert!(!deferred_target(&target), "{no}");
+    }
 }
 
 fn drops_upstream_objects(sess: &rustc_session::Session) -> bool {
