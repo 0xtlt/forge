@@ -2185,7 +2185,7 @@ impl<'a> Lower<'a> {
                     "xgetbv" => 1,
                     _ => return unsupported("x86 instruction intrinsic"),
                 };
-                self.emit(MInst::RawCall { kind, info });
+                self.emit(MInst::RawCall { kind, win64_args: win64, info });
             }
             (Ok(t), _) => self.emit(MInst::Call { target: t, info }),
             (Err(_), Some(rn)) => self.emit(MInst::CallInd { rn, info }),
@@ -2773,6 +2773,38 @@ mod tests {
             let crcs: Vec<_> = c.insts.iter().filter(|i| matches!(i, MInst::Crc32 { sz, .. } if *sz == expected)).collect();
             assert_eq!(crcs.len(), 1);
             assert!(crcs[0].keeps_flags());
+        }
+    }
+
+    #[test]
+    fn raw_call_records_the_call_abi() {
+        for (target_win64, cc, want_win64) in [
+            (false, forge_ir::CallConv::Default, false),
+            (true, forge_ir::CallConv::Default, true),
+            (false, forge_ir::CallConv::Win64, true),
+            (true, forge_ir::CallConv::SysV64, false),
+        ] {
+            let mut sig = Signature::new(&[Type::I32, Type::I32], &[Type::I64, Type::I64]);
+            sig.call_conv = cc;
+            let mut decls = ModuleDecls::default();
+            let callee = decls.declare_func("__forge_x86_cpuid", sig, forge_ir::Linkage::Import);
+            let mut f = Function::new("test", Signature::new(&[], &[]));
+            let mut ssa = forge_ir::builder::SsaState::default();
+            let mut b = forge_ir::builder::FunctionBuilder::new(&mut f, &mut ssa);
+            let entry = b.create_block();
+            let leaf = b.append_block_param(entry, Type::I32);
+            let subleaf = b.append_block_param(entry, Type::I32);
+            b.switch_to_block(entry);
+            let _ = b.call(callee, &[leaf, subleaf], &[Type::I64, Type::I64]);
+            b.ret(&[]);
+            b.seal_all_blocks();
+            let mut c = super::super::LowerCtx { win64: target_win64, ..Default::default() };
+            Lower { f: &f, decls: &decls, c: &mut c, darwin: !target_win64, cur_block: 0, cur_pos: 0 }.run().unwrap();
+            let raw: Vec<_> = c.insts.iter().filter_map(|i| match *i {
+                MInst::RawCall { kind, win64_args, .. } => Some((kind, win64_args)),
+                _ => None,
+            }).collect();
+            assert_eq!(raw, vec![(0, want_win64)], "{cc:?} on target_win64={target_win64}");
         }
     }
 

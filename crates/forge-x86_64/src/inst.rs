@@ -629,8 +629,9 @@ pub enum MInst {
     // ---------------------------------------------------------- control
     Call { target: RelocTarget, info: u32 },
     /// An instruction with the register interface of a call (see
-    /// `X86_INTRINSIC_PREFIX`): 0 = `cpuid`, 1 = `xgetbv`.
-    RawCall { kind: u8, info: u32 },
+    /// `X86_INTRINSIC_PREFIX`): 0 = `cpuid`, 1 = `xgetbv`. `win64_args`:
+    /// the call arguments use the Win64 ABI registers.
+    RawCall { kind: u8, win64_args: bool, info: u32 },
     /// Inline `asm!` code `LowerCtx::asm[idx]` with the register interface of `info`.
     Asm { idx: u32, info: u32 },
     CallInd { rn: Reg, info: u32 },
