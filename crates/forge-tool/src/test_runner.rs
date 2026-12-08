@@ -366,8 +366,13 @@ pub fn parse_artifacts(stdout: &str) -> Vec<Binary> {
             continue;
         }
         let Some(package_id) = message["package_id"].as_str() else { continue };
-        let profile_dir = message["out_dir"].as_str().map(Path::new).and_then(profile_dir_of_out_dir);
+        let out_dir = message["out_dir"].as_str();
+        let profile_dir = out_dir.map(Path::new).and_then(profile_dir_of_out_dir);
         let vars = script_env.entry((package_id.to_string(), profile_dir)).or_insert_with(Vec::new);
+        // Cargo also sets the script's `OUT_DIR` when it runs the tests.
+        if let Some(out_dir) = out_dir {
+            vars.push((OsString::from("OUT_DIR"), OsString::from(out_dir)));
+        }
         for pair in message["env"].as_array().into_iter().flatten() {
             if let (Some(key), Some(value)) = (pair[0].as_str(), pair[1].as_str()) {
                 vars.push((OsString::from(key), OsString::from(value)));
@@ -1518,6 +1523,8 @@ mod tests {
         assert_eq!(env("CARGO_MANIFEST_PATH"), Some(format!("{root}/Cargo.toml")));
         // A build script's `rustc-env`, for its own package only.
         assert_eq!((env("FROM_SCRIPT").as_deref(), env("EMPTY").as_deref(), env("OTHER")), (Some("yes"), Some(""), None));
+        // And, as cargo does, where that script wrote its files.
+        assert_eq!(env("OUT_DIR").as_deref(), Some("/t/out"));
         // The package's binaries, for its integration tests and benchmarks only, as with cargo.
         let bin_exe = |id: &str| {
             let binary = binaries.iter().find(|b| b.id == id).unwrap();
@@ -1543,6 +1550,7 @@ mod tests {
         let cross_bins = parse_artifacts(&cross);
         let cross_env = |name: &str| cross_bins[0].env.iter().find(|(k, _)| k == name).map(|(_, v)| v.to_str().unwrap().to_string());
         assert_eq!((cross_env("TARGET_ONLY").as_deref(), cross_env("HOST_ONLY")), (Some("1"), None));
+        assert_eq!(cross_env("OUT_DIR").as_deref(), Some("/t/aarch64-unknown-linux-gnu/debug/build/app/t1/out"));
         // A binary of the host build is not the one the target's tests run.
         let host_bin = format!(r#"{{"reason":"compiler-artifact","package_id":"path+file://{root}#app@0.3.0","target":{{"kind":["bin"],"name":"app"}},"profile":{{"test":false}},"executable":"/t/debug/app"}}"#);
         assert!(parse_artifacts(&format!("{host_bin}\n{cross}"))[0].env.iter().all(|(k, _)| k != "CARGO_BIN_EXE_app"));
