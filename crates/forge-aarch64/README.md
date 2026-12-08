@@ -233,8 +233,9 @@ whose baseline lacks them (`-Ctarget-feature` is not plumbed through).
   before instruction selection.
 * Atomic operations on floats and v128; scalar `select` on v128 (the IR
   verifier rejects it); variadic v128 arguments.
-* No `fmla` (the IR has no fused multiply-add), no by-element (`v.s[i]`)
-  operand forms, no `ld1`/`st1` lane loads/stores, no `tbl2`.
+* No `fmla` (the IR has no fused multiply-add). Scalar and vector `fmul`
+  support a `.d[i]` multiplier; other by-element forms, `ld1`/`st1` lane
+  loads/stores, and `tbl2` are unsupported.
 * A 128-bit parallel-move cycle costs a `str q`/`ldr q` pair through the
   stack (no free-register or `eor`-swap cycle breaking).
 * Stack frames above 4 GiB are rejected. Same-width spill slots that do not
