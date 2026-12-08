@@ -105,8 +105,8 @@ SHOPIFY_VENDORS = ["Acme", "Globex", "Initech", "Umbrella", "Hooli", "Stark"]
 SHOPIFY_TAGS = ["summer", "new", "gift-card", "final-sale", "bundle", "eco", "limited"]
 
 LARAVEL_REPO_URL = "https://github.com/laravel/rust.git"
-# Pinned laravel/rust commit.
-DEFAULT_LARAVEL_REF = "886967714092eba5c145cb03e2dc47a7e132d901"
+# Pinned laravel/rust commit (last commit compatible with published laravel-rust 0.2.0 on crates.io).
+DEFAULT_LARAVEL_REF = "bdd8da111d2c869d88f8a69e694fbeaa124cc75c"
 FREYA_REPO_URL = "https://github.com/marc2332/freya.git"
 # Pinned marc2332/freya commit (includes examples/component_button.rs).
 DEFAULT_FREYA_REF = "062d979192a267a8693052f345eebc72e2748749"
