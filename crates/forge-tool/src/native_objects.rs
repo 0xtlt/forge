@@ -559,8 +559,9 @@ fn save(store: &Store, key: &Key, prefixes: &[(String, &str)], output: &Path, st
         find(&object) || find(stderr)
     });
     let key = if local { &key.exact } else { &key.shared };
-    let sha = sha256::hex_of(&object);
-    let method = store.ingest_file(output, &sha).ok()?;
+    let hashed = store::HashedBytes::new(object);
+    let method = store.ingest_hashed_file(output, &hashed).ok()?;
+    let sha = hashed.sha().to_owned();
     let manifest = Manifest {
         crate_name: "native".into(),
         created: store::now_secs(),

@@ -893,10 +893,46 @@ impl Manifest {
     }
 }
 
+/// File bytes paired with their SHA-256 hex digest.
+///
+/// The only constructor hashes `bytes` itself, so the digest and bytes
+/// cannot diverge.
+pub struct HashedBytes {
+    bytes: Vec<u8>,
+    sha: String,
+}
+
+impl HashedBytes {
+    pub fn new(bytes: Vec<u8>) -> Self {
+        let sha = sha256::hex_of(&bytes);
+        Self { bytes, sha }
+    }
+
+    pub fn bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+
+    pub fn sha(&self) -> &str {
+        &self.sha
+    }
+
+    pub fn len(&self) -> usize {
+        self.bytes.len()
+    }
+
+    pub fn into_bytes(self) -> Vec<u8> {
+        self.bytes
+    }
+}
+
 pub struct Store {
     root: PathBuf,
     /// `FORGE_STORE_VERIFY=1`: see [`Store::on_read_failure`].
     verify_reads: bool,
+    /// Set if any read on this `Store` saw `InvalidData`, so a fallback
+    /// recompile re-verifies existing blobs in [`Store::share_existing`] and
+    /// heals same-size corruption even when `verify_reads` is off.
+    saw_invalid_data: AtomicBool,
     /// Whether an `EXDEV` clone failure should record a session note suggesting
     /// `forge store config set --project`. Disabled for the C/C++ native cache.
     note_exdev: bool,
@@ -1643,6 +1679,7 @@ impl Store {
         Store {
             root: root.join("v1"),
             verify_reads: verify_on_read(),
+            saw_invalid_data: AtomicBool::new(false),
             note_exdev: true,
             exdev_logged: AtomicBool::new(false),
             #[cfg(windows)]
@@ -1722,7 +1759,11 @@ impl Store {
     /// Called when reading the blob `sha` failed. With `FORGE_STORE_VERIFY=1`,
     /// a blob whose own bytes do not match its name is quarantined.
     fn on_read_failure(&self, sha: &str, error: &io::Error) {
-        if error.kind() != io::ErrorKind::InvalidData || !self.verify_reads || !valid_blob_id(sha) {
+        if error.kind() != io::ErrorKind::InvalidData {
+            return;
+        }
+        self.saw_invalid_data.store(true, Ordering::Relaxed);
+        if !self.verify_reads || !valid_blob_id(sha) {
             return;
         }
         let blob = self.blob_path(sha);
@@ -1740,26 +1781,68 @@ impl Store {
 
     /// Adds `file`, whose content hash is `sha`, to the store.
     pub fn ingest_file(&self, file: &Path, sha: &str) -> io::Result<Method> {
+        self.ingest_file_inner(file, sha, None)
+    }
+
+    /// Adds `file`, whose already-hashed bytes are in `data`, to the store.
+    ///
+    /// When the filesystem supports copy-on-write clones, the on-disk file is
+    /// still cloned and verified so the output and store share blocks. When
+    /// cloning is unavailable, `data` is written directly to a private staging
+    /// file and published without re-reading or re-hashing `file`.
+    pub fn ingest_hashed_file(&self, file: &Path, data: &HashedBytes) -> io::Result<Method> {
+        self.ingest_file_inner(file, data.sha(), Some(data.bytes()))
+    }
+
+    fn ingest_file_inner(&self, file: &Path, sha: &str, verified_data: Option<&[u8]>) -> io::Result<Method> {
         if !valid_blob_id(sha) {
             return Err(io::Error::other("bad blob name"));
         }
         let blob = self.blob_path(sha);
         self.check_parent(&blob)?;
-        if let Ok(method) = self.share_existing(file, &blob, sha) {
+        let expected_len = verified_data.map(|d| d.len() as u64);
+        if let Ok(method) = self.share_existing(file, &blob, sha, expected_len) {
             return Ok(method);
         }
         let tmp = self.tmp_path();
         // Two worktrees can produce the same bytes at once. Keep the first
         // blob so their outputs can share one set of blocks.
         let result = (|| {
-            let method = self.with_store_parent(&tmp, || {
-                clone_or_copy_with(file, &tmp, || self.clone_into(file, &tmp, file), || self.note_cross_device())
-            })?;
-            // The file may have changed since `sha` was computed: never
-            // publish a blob whose bytes don't match its name.
-            verified_bytes(&tmp, sha)?;
+            let (method, needs_verify) = match verified_data {
+                Some(data) => self.with_store_parent(&tmp, || {
+                    if fs::symlink_metadata(file).is_ok_and(|md| md.is_file()) {
+                        match self.clone_into(file, &tmp, file) {
+                            Ok(()) => return Ok((Method::Clone, true)),
+                            Err(e) if is_exdev(&e) => self.note_cross_device(),
+                            Err(_) => {}
+                        }
+                    }
+                    let mut out = create_private_file(&tmp)?;
+                    if let Err(e) = out.write_all(data) {
+                        drop(out);
+                        let _ = fs::remove_file(&tmp);
+                        return Err(e);
+                    }
+                    Ok((Method::Copy, false))
+                })?,
+                None => {
+                    let method = self.with_store_parent(&tmp, || {
+                        clone_or_copy_with(file, &tmp, || self.clone_into(file, &tmp, file), || self.note_cross_device())
+                    })?;
+                    (method, true)
+                }
+            };
+            // If `tmp` came from the on-disk `file`, `file` may have changed
+            // since `sha` was computed: never publish a blob whose bytes don't
+            // match its name. Bytes written directly from `HashedBytes` were
+            // already hashed from that exact buffer.
+            if needs_verify {
+                verified_bytes(&tmp, sha)?;
+            }
             if let Err(e) = self.with_store_parent(&blob, || fs::hard_link(&tmp, &blob)) {
-                if e.kind() == io::ErrorKind::AlreadyExists && let Ok(existing) = self.share_existing(file, &blob, sha) {
+                if e.kind() == io::ErrorKind::AlreadyExists
+                    && let Ok(existing) = self.share_existing(file, &blob, sha, expected_len)
+                {
                     return Ok(existing);
                 }
                 // Filesystems without hard links, or an existing damaged blob.
@@ -1771,14 +1854,22 @@ impl Store {
         result
     }
 
-    fn share_existing(&self, file: &Path, blob: &Path, sha: &str) -> io::Result<Method> {
+    fn share_existing(&self, file: &Path, blob: &Path, sha: &str, expected_len: Option<u64>) -> io::Result<Method> {
         self.check_parent(blob)?;
         let src = fs::symlink_metadata(blob)?;
         if !src.is_file() {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "not a regular store file"));
         }
+        let expected_len = expected_len.or_else(|| fs::metadata(file).ok().filter(|md| md.is_file()).map(|md| md.len()));
+        if expected_len.is_some_and(|len| src.len() != len) {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "store file truncated or incorrect size"));
+        }
         #[cfg(any(target_os = "macos", target_os = "linux"))]
-        let shared = self.reclone_output(file, blob, sha, &src).is_ok();
+        let shared = match self.reclone_output(file, blob, sha, &src) {
+            Ok(()) => true,
+            Err(e) if e.kind() == io::ErrorKind::InvalidData => return Err(e),
+            Err(_) => false,
+        };
         #[cfg(not(any(target_os = "macos", target_os = "linux")))]
         let shared = {
             let _ = file;
@@ -1786,8 +1877,18 @@ impl Store {
         };
         let (method, file) = if shared {
             (Method::Clone, open_regular(blob).ok())
-        } else {
+        } else if self.verify_reads || self.saw_invalid_data.load(Ordering::Relaxed) {
             let file = read_verified_file(blob, sha, src.len(), &mut Vec::new())?;
+            (Method::Copy, Some(file))
+        } else {
+            // Reads still verify every hit before publishing into `target/`.
+            // Avoid re-reading and re-hashing an already-committed immutable
+            // blob on copy-only filesystems unless strict verification is on
+            // or a prior read failure on this store signaled corruption.
+            let file = open_regular(blob)?;
+            if file.metadata()?.len() != src.len() {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "store file truncated or incorrect size"));
+            }
             (Method::Copy, Some(file))
         };
         // Keep a verified entry out of reach of a concurrent `gc` sweep.
@@ -3452,6 +3553,45 @@ mod tests {
         store.ingest_file(&dir.join("second"), &first.outputs[0].sha).unwrap();
         let age = SystemTime::now().duration_since(fs::metadata(&blob).unwrap().modified().unwrap()).unwrap_or_default();
         assert!(age < Duration::from_secs(86400), "blob still looks {age:?} old");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn ingest_hashed_file_publishes_and_heals_damaged_blobs() {
+        let dir = test_dir("ingest-hashed");
+        let mut store = Store::open(&dir.join("store")).unwrap();
+        store.verify_reads = false;
+        let payload = b"compiled artifact bytes".to_vec();
+        let hashed = HashedBytes::new(payload.clone());
+        let src = dir.join("out.rlib");
+        fs::write(&src, &payload).unwrap();
+
+        // First ingest stores the bytes.
+        store.ingest_hashed_file(&src, &hashed).unwrap();
+        let blob = store.blob_path(hashed.sha());
+        assert_eq!(store.read_blob(hashed.sha()).unwrap(), payload);
+
+        // Truncated blob is always detected by size mismatch and healed.
+        fs::write(&blob, b"short").unwrap();
+        store.ingest_hashed_file(&src, &hashed).unwrap();
+        assert_eq!(store.read_blob(hashed.sha()).unwrap(), payload);
+
+        // Same-size corruption: a failed read sets `saw_invalid_data`, so the
+        // fallback recompile re-verifies and heals the blob even with verify_reads off.
+        fs::write(&blob, b"COMPILED ARTIFACT BYTES").unwrap();
+        assert_eq!(store.read_blob(hashed.sha()).unwrap_err().kind(), io::ErrorKind::InvalidData);
+        assert!(blob.exists(), "verify_reads=false leaves the blob for rebuild to replace");
+        store.ingest_hashed_file(&src, &hashed).unwrap();
+        assert_eq!(store.read_blob(hashed.sha()).unwrap(), payload);
+
+        // With verify_reads=true (FORGE_STORE_VERIFY=1), same-size corruption is
+        // healed on ingest even without a prior read failure on this Store instance.
+        let mut strict = Store::open(&dir.join("store")).unwrap();
+        strict.verify_reads = true;
+        fs::write(&blob, b"COMPILED ARTIFACT BYTES").unwrap();
+        strict.ingest_hashed_file(&src, &hashed).unwrap();
+        assert_eq!(strict.read_blob(hashed.sha()).unwrap(), payload);
+
         fs::remove_dir_all(dir).unwrap();
     }
 

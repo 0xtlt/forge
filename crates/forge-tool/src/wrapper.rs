@@ -1917,6 +1917,15 @@ struct HashedInput {
     stamp: Option<String>,
     read_started: SystemTime,
     cargo_lint: Option<bool>,
+    static_native_link: Option<bool>,
+}
+
+fn needs_static_native_link_check(inv: &Invocation<'_>, paths: &Paths) -> bool {
+    let cwd = std::env::current_dir().unwrap_or_default();
+    inv.search_dirs.iter().any(|(_, path)| {
+        let p = cwd.join(path);
+        !p.starts_with(&paths.target_dir) && is_system_lib_dir(&p)
+    })
 }
 
 /// Did rustc, for the unit recorded in `m`, read exactly what is on disk
@@ -1927,6 +1936,7 @@ fn inputs_match(
     m: &Manifest,
     paths: &Paths,
     clippy: bool,
+    check_static_link: bool,
     var: impl Fn(&str) -> Option<String>,
     hashes: &mut HashMap<String, Option<HashedInput>>,
 ) -> bool {
@@ -1957,7 +1967,8 @@ fn inputs_match(
             let (data, stamp) = read_with_stamp(&p).ok()?;
             let sha = sha256::hex_of(&data);
             let cargo_lint = clippy.then(|| names_cargo_lint(&data));
-            Some(HashedInput { sha, stamp, read_started, cargo_lint })
+            let static_native_link = check_static_link.then(|| source_links_static_native(&data));
+            Some(HashedInput { sha, stamp, read_started, cargo_lint, static_native_link })
         });
         let ok = now.as_ref().map(|h| h.sha.as_str()) == Some(expected.as_str());
         (stored, now, ok)
@@ -3351,12 +3362,13 @@ impl Unit<'_> {
             stamp: String,
             read_started: SystemTime,
             leak: Option<Leak>,
+            data: Option<store::HashedBytes>,
         }
         let pipelined: std::cell::RefCell<HashMap<PathBuf, PipelinedMeta>> = Default::default();
         // With pipelining, cargo starts the dependents as soon as it sees
         // the metadata: write its id BEFORE forwarding the line, then run
         // leak scanning AFTER forwarding so dependents start immediately.
-        let before_line = |line: &[u8]| -> Option<(PathBuf, Vec<u8>, String, String, SystemTime)> {
+        let before_line = |line: &[u8]| -> Option<(PathBuf, store::HashedBytes, String, SystemTime)> {
             if skip_outputs {
                 return None;
             }
@@ -3365,16 +3377,19 @@ impl Unit<'_> {
             {
                 let read_started = SystemTime::now();
                 let Ok((data, stamp)) = read_with_stamp(&path) else { return None };
-                let sha = sha256::hex_of(&data);
-                write_id_with_stamp(&path, &self.k1, &sha, self.complete, stamp.as_deref());
-                return stamp.map(|stamp| (path, data, sha, stamp, read_started));
+                let hashed = store::HashedBytes::new(data);
+                write_id_with_stamp(&path, &self.k1, hashed.sha(), self.complete, stamp.as_deref());
+                return stamp.map(|stamp| (path, hashed, stamp, read_started));
             }
             None
         };
-        let after_line = |pending: Option<(PathBuf, Vec<u8>, String, String, SystemTime)>| {
-            if let Some((path, data, sha, stamp, read_started)) = pending {
-                let leak = if why_not.is_none() { check_leaks(&data) } else { None };
-                pipelined.borrow_mut().insert(path, PipelinedMeta { sha, size: data.len() as u64, stamp, read_started, leak });
+        let after_line = |pending: Option<(PathBuf, store::HashedBytes, String, SystemTime)>| {
+            if let Some((path, hashed, stamp, read_started)) = pending {
+                let leak = if why_not.is_none() { check_leaks(hashed.bytes()) } else { None };
+                let sha = hashed.sha().to_owned();
+                let size = hashed.len() as u64;
+                let data = (why_not.is_none() && !matches!(leak, Some(Leak::Target | Leak::WorkspaceHard))).then_some(hashed);
+                pipelined.borrow_mut().insert(path, PipelinedMeta { sha, size, stamp, read_started, leak, data });
             }
         };
         let bootstrap = self.uses_forge && self.ctx.rustc_bootstrap;
@@ -3452,35 +3467,38 @@ impl Unit<'_> {
             {
                 record_leak(meta.leak, &mut why_not);
                 bytes += meta.size;
-                recorded.push((path, Output { rel, sha: meta.sha, size: meta.size, exec }));
+                recorded.push((path, Output { rel, sha: meta.sha, size: meta.size, exec }, meta.data));
                 continue;
             }
             pending_outputs.push((rel, path, exec));
         }
-        let process_output = |(rel, path, exec): (String, PathBuf, bool)| -> Option<(PathBuf, Output, Option<Leak>)> {
+        let process_output = |(rel, path, exec): (String, PathBuf, bool)| -> Option<(PathBuf, Output, Option<store::HashedBytes>, Option<Leak>)> {
             let (data, stamp) = read_with_stamp(&path).ok()?;
-            let sha = sha256::hex_of(&data);
-            write_id_with_stamp(&path, &self.k1, &sha, self.complete, stamp.as_deref());
-            let size = data.len() as u64;
-            let leak = if need_leak_check {
+            let hashed = store::HashedBytes::new(data);
+            write_id_with_stamp(&path, &self.k1, hashed.sha(), self.complete, stamp.as_deref());
+            let size = hashed.len() as u64;
+            let sha = hashed.sha().to_owned();
+            let (leak, kept) = if need_leak_check {
                 // A compressed IR body can still name the old target directory.
                 // Its content address covers the exact on-disk bytes.
-                let data = if path.extension().is_some_and(|ext| ext == "forge-lto") {
-                    forge::ir::sidecar::decode(data).ok()?
+                if path.extension().is_some_and(|ext| ext == "forge-lto") {
+                    let decoded = forge::ir::sidecar::decode(hashed.into_bytes()).ok()?;
+                    (check_leaks(&decoded), None)
                 } else {
-                    data
-                };
-                check_leaks(&data)
+                    let leak = check_leaks(hashed.bytes());
+                    let kept = (!matches!(leak, Some(Leak::Target | Leak::WorkspaceHard))).then_some(hashed);
+                    (leak, kept)
+                }
             } else {
-                None
+                (None, None)
             };
-            Some((path, Output { rel, sha, size, exec }, leak))
+            Some((path, Output { rel, sha, size, exec }, kept, leak))
         };
         let workers = pending_outputs.len().min(4);
-        for (path, out, leak) in parallel_map(pending_outputs, workers, process_output, |_| false).into_iter().flatten().flatten() {
+        for (path, out, kept, leak) in parallel_map(pending_outputs, workers, process_output, |_| false).into_iter().flatten().flatten() {
             record_leak(leak, &mut why_not);
             bytes += out.size;
-            recorded.push((path, out));
+            recorded.push((path, out, kept));
         }
         if recorded.len() != output_count {
             why_not = why_not.or(Some("unreadable outputs"));
@@ -3506,7 +3524,7 @@ impl Unit<'_> {
         &self,
         started: SystemTime,
         ms: u64,
-        outputs: Vec<(PathBuf, Output)>,
+        mut outputs: Vec<(PathBuf, Output, Option<store::HashedBytes>)>,
         stderr: &[u8],
         stdout: &[u8],
         prev_hashes: &HashMap<String, Option<HashedInput>>,
@@ -3515,11 +3533,7 @@ impl Unit<'_> {
         let dep_name = format!("{}.d", self.inv.output_stem());
         let dep_text = fs::read_to_string(self.inv.out_dir.join(&dep_name)).map_err(|_| "no dep-info")?;
         let (files, env_deps) = parse_depinfo(&dep_text);
-        let cwd = std::env::current_dir().unwrap_or_default();
-        let check_static_link = self.inv.search_dirs.iter().any(|(_, path)| {
-            let p = cwd.join(path);
-            !p.starts_with(&self.paths.target_dir) && is_system_lib_dir(&p)
-        });
+        let check_static_link = needs_static_native_link_check(self.inv, self.paths);
         let hash_one_source = |file: &Cow<'_, str>| -> Result<(String, String), &'static str> {
             let stored = self.paths.norm_input(file);
             let real = self.paths.resolve_input(&stored).ok_or("unresolvable source path")?;
@@ -3528,15 +3542,18 @@ impl Unit<'_> {
             if md.modified().map_or(true, |t| t >= started) {
                 return Err("source changed during the build");
             }
-            if !check_static_link
-                && let Some(Some(cached)) = prev_hashes.get(stored.as_ref())
+            if let Some(Some(cached)) = prev_hashes.get(stored.as_ref())
                 && let Some(cached_stamp) = cached.stamp.as_deref()
                 && store::settled(&md, cached.read_started)
                 && extern_stamp(&md).as_deref() == Some(cached_stamp)
                 && (!self.clippy || cached.cargo_lint.is_some())
+                && (!check_static_link || cached.static_native_link.is_some())
             {
                 if self.clippy && cached.cargo_lint == Some(true) {
                     return Err(CARGO_LINTS);
+                }
+                if check_static_link && cached.static_native_link == Some(true) {
+                    return Err("untracked build input");
                 }
                 let stored = match stored {
                     Cow::Borrowed(_) => file.as_ref().to_owned(),
@@ -3597,8 +3614,12 @@ impl Unit<'_> {
             return Err("messages or dep-info embed the workspace path");
         }
         let mut method = Method::Clone;
-        for (path, o) in &outputs {
-            if self.store.ingest_file(path, &o.sha).map_err(io)? == Method::Copy {
+        for (path, o, data) in &mut outputs {
+            let ingested = match data.take() {
+                Some(hashed) => self.store.ingest_hashed_file(path, &hashed),
+                None => self.store.ingest_file(path, &o.sha),
+            };
+            if ingested.map_err(io)? == Method::Copy {
                 method = Method::Copy;
             }
         }
@@ -3608,7 +3629,7 @@ impl Unit<'_> {
             compile_ms: ms,
             inputs,
             env,
-            outputs: outputs.into_iter().map(|(_, o)| o).collect(),
+            outputs: outputs.into_iter().map(|(_, o, _)| o).collect(),
             depinfo: Some((dep_name, self.store.ingest_replay(dep.as_bytes()).map_err(io)?)),
             stderr: self.store.ingest_replay(stderr.as_bytes()).map_err(io)?,
             stdout: if stdout.is_empty() { String::new() } else { self.store.ingest_replay(stdout).map_err(io)? },
@@ -4236,11 +4257,12 @@ fn run_unit(ctx: &Ctx, inv: &Invocation, compiler: &[String], rargs: &[String], 
         }
     }
     let unit = Unit { llvm_only_marker: marker, uses_forge, ctx, inv, paths: &paths, store: &store, k1, complete, sdkroot, clippy };
+    let check_static_link = needs_static_native_link_check(inv, &paths);
     let mut hashes = HashMap::new();
     if why_not.is_none() {
         let mut try_key = |key: &str| -> bool {
             for (path, m) in store.manifests(key) {
-                if inputs_match(&m, &paths, clippy, |k| std::env::var(k).ok(), &mut hashes) {
+                if inputs_match(&m, &paths, clippy, check_static_link, |k| std::env::var(k).ok(), &mut hashes) {
                     match unit.restore(key, &path, &m) {
                         Ok(()) => return true,
                         // An unsupported destination path or a file locked by
@@ -5753,7 +5775,7 @@ mod tests {
         let sentinel = "f".repeat(64);
         assert_ne!(sentinel, real_sha);
         let mut prev_hashes = HashMap::new();
-        prev_hashes.insert(stored_key.clone(), Some(HashedInput { sha: sentinel.clone(), stamp: stamp.clone(), read_started, cargo_lint: Some(false) }));
+        prev_hashes.insert(stored_key.clone(), Some(HashedInput { sha: sentinel.clone(), stamp: stamp.clone(), read_started, cargo_lint: Some(false), static_native_link: Some(false) }));
 
         let out = &c.f.paths.out_dir;
         let script = format!(
@@ -5794,6 +5816,7 @@ mod tests {
                 stamp: u_stamp,
                 read_started: UNIX_EPOCH,
                 cargo_lint: Some(false),
+                static_native_link: Some(false),
             }),
         );
         let u_out = &unsettled.f.paths.out_dir;
@@ -5819,6 +5842,97 @@ mod tests {
         assert_eq!(u_unit.compile(&["/bin/sh".into()], &["-c".into(), u_script], &[], None, &unsettled_hashes), 0);
         let (_, um) = u_store.manifests(&u_k1).next().unwrap();
         assert_eq!(um.inputs, vec![(u_stored_key, u_real_sha)]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn put_reuses_inputs_match_hashes_with_system_lib_dir() {
+        let c = Checkout::new("reuse-hashes-syslib");
+        let cmd = format!("{} -L native=/usr/lib", c.cmd);
+        let inv = parse_invocation(&cmd).unwrap();
+        assert!(needs_static_native_link_check(&inv, &c.f.paths));
+
+        let src = c.root.join("crates/foo/src/lib.rs");
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        let read_started = SystemTime::now();
+        let (data, stamp) = read_with_stamp(&src).unwrap();
+        assert!(stamp.is_some());
+        let real_sha = sha256::hex_of(&data);
+        let stored_key = c.f.paths.norm_input(src.to_str().unwrap()).into_owned();
+        let sentinel = "d".repeat(64);
+        assert_ne!(sentinel, real_sha);
+
+        let out = &c.f.paths.out_dir;
+        let script = format!(
+            "printf 'rlib' > {out}/libfoo-abc.rlib; printf '%s\\n' '{out}/libfoo-abc.rlib: {src}' '' '{src}:' '' > {out}/foo-abc.d",
+            src = src.display()
+        );
+        let store = Store::new(&c.f.ctx.store_root);
+        let k1 = c.key_in(&cmd, &c.root);
+        let make_unit = |s| Unit {
+            llvm_only_marker: None,
+            uses_forge: false,
+            ctx: &c.f.ctx,
+            inv: &inv,
+            paths: &c.f.paths,
+            store: s,
+            k1: k1.clone(),
+            complete: true,
+            sdkroot: None,
+            clippy: false,
+        };
+        let unit = make_unit(&store);
+
+        // Cached static_native_link = Some(false): Unit::put reuses the sentinel hash without re-reading.
+        let mut prev_hashes = HashMap::new();
+        prev_hashes.insert(
+            stored_key.clone(),
+            Some(HashedInput {
+                sha: sentinel.clone(),
+                stamp: stamp.clone(),
+                read_started,
+                cargo_lint: None,
+                static_native_link: Some(false),
+            }),
+        );
+        assert_eq!(unit.compile(&["/bin/sh".into()], &["-c".into(), script.clone()], &[], None, &prev_hashes), 0);
+        let (_, m) = store.manifests(&k1).next().unwrap();
+        assert_eq!(m.inputs, vec![(stored_key.clone(), sentinel)]);
+
+        // Cached static_native_link = Some(true): Unit::put rejects without storing.
+        let store_reject = Store::new(&c.root.join("store-reject"));
+        let unit_reject = make_unit(&store_reject);
+        let mut reject_hashes = HashMap::new();
+        reject_hashes.insert(
+            stored_key.clone(),
+            Some(HashedInput {
+                sha: "c".repeat(64),
+                stamp: stamp.clone(),
+                read_started,
+                cargo_lint: None,
+                static_native_link: Some(true),
+            }),
+        );
+        assert_eq!(unit_reject.compile(&["/bin/sh".into()], &["-c".into(), script.clone()], &[], None, &reject_hashes), 0);
+        assert!(store_reject.manifests(&k1).next().is_none());
+
+        // Cached static_native_link = None: Unit::put falls back to reading from disk.
+        let store_fallback = Store::new(&c.root.join("store-fallback"));
+        let unit_fallback = make_unit(&store_fallback);
+        let mut fallback_hashes = HashMap::new();
+        fallback_hashes.insert(
+            stored_key.clone(),
+            Some(HashedInput {
+                sha: "b".repeat(64),
+                stamp,
+                read_started,
+                cargo_lint: None,
+                static_native_link: None,
+            }),
+        );
+        assert_eq!(unit_fallback.compile(&["/bin/sh".into()], &["-c".into(), script], &[], None, &fallback_hashes), 0);
+        let (_, mf) = store_fallback.manifests(&k1).next().unwrap();
+        assert_eq!(mf.inputs, vec![(stored_key, real_sha)]);
     }
 
     #[test]
@@ -6286,7 +6400,7 @@ mod tests {
         b.f.ctx.store_root = a.f.ctx.store_root.clone();
         let store = Store::new(&a.f.ctx.store_root);
         let k1 = a.key_in(&a.cmd, &a.root);
-        let found = |c: &Checkout| store.manifests(&k1).find(|(_, m)| inputs_match(m, &c.f.paths, false, |k| c.f.env.get(k).cloned(), &mut HashMap::new()));
+        let found = |c: &Checkout| store.manifests(&k1).find(|(_, m)| inputs_match(m, &c.f.paths, false, false, |k| c.f.env.get(k).cloned(), &mut HashMap::new()));
 
         // The path in an output, by either name: not stored at all.
         assert_eq!(a.compile(&format!("<{}>", a.root.display()), ""), "output embeds the workspace path");
