@@ -16,6 +16,7 @@
         "aarch64-linux"
         "aarch64-darwin"
       ];
+      toolchainToml = nixpkgs.lib.importTOML ./rust-toolchain.toml;
 
       forAllSystems = f:
         nixpkgs.lib.genAttrs systems (system:
@@ -24,7 +25,6 @@
               inherit system;
               overlays = [ rust-overlay.overlays.default ];
             };
-            toolchainToml = pkgs.lib.importTOML ./rust-toolchain.toml;
             toolchain = pkgs.rust-bin.fromRustupToolchainFile ./rust-toolchain.toml;
             devToolchain = toolchain.override {
               extensions = toolchainToml.toolchain.components ++ [
@@ -85,12 +85,10 @@
 
             postInstall = ''
               mkdir -p "$out/backend"
-              plugin=$(find target -path '*/release/${pluginName}' -type f | head -n 1)
-              if [ -z "$plugin" ]; then
-                echo "error: failed to locate built ${pluginName}" >&2
-                exit 1
-              fi
-              install -m 644 "$plugin" "$out/backend/${pluginName}"
+              mv "$out/lib/${pluginName}" "$out/backend/"
+              rmdir --ignore-fail-on-non-empty "$out/lib"
+              ${toolchain}/bin/rustc -vV > "$out/backend/librustc_codegen_forge.rustc-version"
+              printf 'toolchain: %s\n' ${lib.escapeShellArg toolchainToml.toolchain.channel} >> "$out/backend/librustc_codegen_forge.rustc-version"
             '';
 
             # Keep `DT_NEEDED` references (e.g. `librustc_driver-<hash>.so`) intact so
@@ -128,8 +126,7 @@
       overlays.default = final: prev:
         let
           ro = rust-overlay.overlays.default final prev;
-          rustBin = if final ? rust-bin then final.rust-bin else ro.rust-bin;
-          toolchain = rustBin.fromRustupToolchainFile ./rust-toolchain.toml;
+          toolchain = ro.rust-bin.fromRustupToolchainFile ./rust-toolchain.toml;
         in
         {
           forge = mkForge { pkgs = final; inherit toolchain; };
@@ -156,7 +153,8 @@
 
       checks = forAllSystems ({ pkgs, system, ... }:
         let
-          target = pkgs.stdenv.hostPlatform.rust.rustcTargetSpec;
+          inherit (pkgs.stdenv) hostPlatform;
+          target = hostPlatform.rust.rustcTargetSpec;
         in
         {
           workspace = self.packages.${system}.forge-unwrapped.overrideAttrs (_: {
@@ -164,12 +162,13 @@
             checkPhase = ''
               runHook preCheck
               export HOME=$(mktemp -d)
-              cargo test --workspace --exclude forge-tool --locked --offline --release --target ${target}
+              # The x86 assembly test picks up stdenv's host CC, which cannot assemble x86 on ARM.
+              cargo test --workspace --exclude forge-tool --locked --offline --release --target ${target}${pkgs.lib.optionalString (!hostPlatform.isx86_64) " -- --skip=asm::x86::tests::bun_highway_brotli_lengths_wrapper_and_assembly"}
 
               # The CLI integration tests assume that cargo and rustc share a bin directory.
               # The Linux sandbox also maps the owner of / to uid 65534.
               cargo test -p forge-tool --bin forge --locked --offline --release --target ${target} -- \
-                ${pkgs.lib.optionalString pkgs.stdenv.hostPlatform.isLinux ''
+                ${pkgs.lib.optionalString hostPlatform.isLinux ''
                   --skip=front::tests::plugins_other_users_could_replace_are_untrusted \
                   --skip=front::tests::standard_directories_are_trusted
                 ''}

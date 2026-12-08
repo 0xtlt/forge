@@ -108,6 +108,8 @@ nix run github:0xtlt/forge -- build --release
 nix profile add github:0xtlt/forge
 ```
 
+On older Nix versions, use `nix profile install github:0xtlt/forge`.
+
 In another project's `flake.nix`:
 
 ```nix
@@ -125,7 +127,7 @@ In another project's `flake.nix`:
 }
 ```
 
-`packages.<system>.default` (and `pkgs.forge` from `overlays.default`) bundles `forge`, `librustc_codegen_forge`, and the pinned toolchain from `rust-toolchain.toml` (`forge-unwrapped` omits the toolchain wrapper).
+`packages.<system>.default` (and `pkgs.forge` from `overlays.default`) bundles Forge, its backend, and the Rust nightly pinned by Forge's `rust-toolchain.toml`. The wrapper defaults `FORGE_CARGO` and `FORGE_RUSTC` to that nightly, taking precedence over `forge +<toolchain>` and your project's `rust-toolchain.toml`. Use `forge-unwrapped` if you want Forge to select from your own toolchains. You need a matching backend for the selected compiler.
 
 The flake supports x86-64 Linux, ARM64 Linux, and Apple Silicon macOS. Update a profile installation with `nix profile upgrade forge`, or update the Forge input in your project's flake. The Nix build disables `forge self-update`.
 
