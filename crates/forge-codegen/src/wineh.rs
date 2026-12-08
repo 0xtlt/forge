@@ -1,0 +1,754 @@
+//! The MSVC C++ EH (`__CxxFrameHandler3`) shape of a function with unwind
+//! edges in split form ([`forge_ir::unwind::split_unwind_edges`]): which
+//! code runs in which funclet, and the states of the handler's tables.
+//! This follows LLVM (`WinEHPrepare.cpp`: `colorEHFunclets`,
+//! `cloneCommonBlocks`, `calculateCXXStateNumbers`).
+//!
+//! * A *pad* is the destination of an unwind edge. A `catch` pad is a try
+//!   block with a catch funclet: `catch (rust_panic&)` and `catch (...)`
+//!   when its `landingpad` is used (`catch_unwind`), `catch (...)` alone
+//!   otherwise (a terminate pad). Any other pad is a cleanup.
+//! * *Colors*: code reached from the entry without unwind edges runs in the
+//!   parent. Code reached from a catch pad runs in its catch funclet, up to
+//!   the parent code it continues in (a catchret). Code reached from cleanup
+//!   pads runs in cleanup funclets. An exception that escapes a cleanup
+//!   funclet terminates the process (as with MSVC and LLVM, there are no EH
+//!   pads in cleanup funclets): the `invoke`s in cleanup code become plain
+//!   calls and the pads only they reach get no state. That is only right
+//!   for cleanups and terminate pads: a catch handler in cleanup code that
+//!   takes the exception or can continue is refused. A cleanup ends by
+//!   resuming (`call _Unwind_Resume`): to the caller, or to the pad that
+//!   resume is invoked to. [`split_colors`] clones code that runs in
+//!   several funclets.
+//! * *States* ([`analyze`]): each cleanup pad and each try block gets
+//!   states numbered as LLVM numbers them, so `UnwindMap`, `TryBlockMap`
+//!   and the state of every call follow.
+
+use forge_ir::{Block, Function, Inst, InstData, ModuleDecls, Value};
+use rustc_hash::FxHashMap;
+use smallvec::SmallVec;
+
+/// The call that continues unwinding at the end of a cleanup.
+pub const RESUME: &str = "_Unwind_Resume";
+
+/// A funclet, or the parent function.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Debug)]
+pub enum Color {
+    Parent,
+    /// The cleanup funclets: one body shared by every cleanup pad.
+    Cleanup,
+    /// The catch funclet of the catch pad.
+    Catch(Block),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum PadKind {
+    Cleanup,
+    /// `rust`: the handler takes the exception (`catch (rust_panic&)`, then
+    /// `catch (...)` with a null exception); otherwise `catch (...)` alone.
+    Catch { rust: bool },
+}
+
+/// Where unwinding continues.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Dest {
+    Caller,
+    Pad(Block),
+}
+
+/// The funclets each block runs in.
+#[derive(Debug)]
+pub struct Colors {
+    /// Per block (by index): its colors in order; empty for a block that
+    /// does not run.
+    pub of: Vec<SmallVec<[Color; 1]>>,
+    /// The pads that unwinding can reach, in the order found.
+    pub pads: Vec<(Block, PadKind)>,
+    /// Blocks ending in an `invoke` in cleanup code that is not a resume:
+    /// a plain call on MSVC.
+    pub dropped: Vec<Block>,
+}
+
+/// One pad with its place in the tables.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Pad {
+    pub block: Block,
+    pub kind: PadKind,
+    /// The block whose `invoke` unwinds to the pad.
+    pub invoker: Block,
+    /// Where the invoking call runs: the parent or a catch funclet (a pad
+    /// that a cleanup's resume unwinds to takes that cleanup's region).
+    pub region: Color,
+    /// Where an exception continues that the pad's code lets through;
+    /// `None` when that code cannot unwind.
+    pub dest: Option<Dest>,
+    /// The state of the invoking call: the cleanup's state, or the try
+    /// block's `tryLow`.
+    pub state: i32,
+    /// Catch pads: `catchLow`, the state of the catch funclet's calls.
+    pub catch_low: i32,
+}
+
+/// `UnwindMap` entry: leaving the state runs `cleanup` (a cleanup pad)
+/// and continues in `to_state`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct StateEntry {
+    pub to_state: i32,
+    pub cleanup: Option<Block>,
+}
+
+/// `TryBlockMap` entry of a catch pad.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct TryBlock {
+    pub try_low: i32,
+    pub try_high: i32,
+    pub catch_high: i32,
+    pub pad: Block,
+}
+
+/// The EH tables of a function, in terms of its blocks.
+#[derive(Debug)]
+pub struct WinEh {
+    /// Per block (by index): its funclet, `None` for a block that does not run.
+    pub color: Vec<Option<Color>>,
+    /// The pads in state order.
+    pub pads: Vec<Pad>,
+    pub states: Vec<StateEntry>,
+    /// In the order `__CxxFrameHandler3` searches them on x64.
+    pub tries: Vec<TryBlock>,
+    /// See [`Colors::dropped`].
+    pub dropped: Vec<Block>,
+}
+
+impl WinEh {
+    pub fn pad(&self, block: Block) -> Option<&Pad> {
+        self.pads.iter().find(|p| p.block == block)
+    }
+
+    /// The state of the calls in `color` that are not invoking calls.
+    pub fn base_state(&self, color: Color) -> i32 {
+        match color {
+            Color::Catch(c) => self.pad(c).map_or(-1, |p| p.catch_low),
+            _ => -1,
+        }
+    }
+}
+
+/// The `invoke` ending `b` and its invoking call.
+fn invoke(f: &Function, b: Block) -> Option<(Inst, Block, Block, bool)> {
+    let t = f.terminator(b)?;
+    let InstData::Invoke { normal, unwind, catch } = *f.inst(t) else { return None };
+    Some((f.invoking_call(b)?, normal.block, unwind.block, catch))
+}
+
+fn is_resume(f: &Function, decls: &ModuleDecls, call: Inst) -> bool {
+    matches!(
+        *f.inst(call),
+        InstData::Call { callee, .. }
+            if crate::legalize::func_id_libcall(callee).is_none() && decls.func(callee).name == RESUME
+    )
+}
+
+/// Can `inst` unwind out of the code it is in?
+fn may_unwind(f: &Function, decls: &ModuleDecls, inst: Inst) -> bool {
+    match *f.inst(inst) {
+        InstData::Call { callee, .. } => {
+            crate::legalize::func_id_libcall(callee).is_none() && decls.may_unwind(callee)
+        }
+        InstData::CallIndirect { .. } => decls.unwind,
+        _ => false,
+    }
+}
+
+/// Successors of `b` without its unwind edge.
+fn normal_successors(f: &Function, b: Block) -> SmallVec<[Block; 2]> {
+    match f.terminator(b).map(|t| *f.inst(t)) {
+        Some(InstData::Invoke { normal, .. }) => smallvec::smallvec![normal.block],
+        _ => f.successors(b),
+    }
+}
+
+/// The values that an instruction reads, other than by passing them to
+/// block parameters that nothing reads (splitting an unwind edge passes a
+/// pad's exception to the block it jumps to, whether or not that block
+/// uses it).
+fn read_values(f: &Function) -> rustc_hash::FxHashSet<Value> {
+    let mut used = rustc_hash::FxHashSet::default();
+    let mut passed: FxHashMap<Value, Vec<Value>> = FxHashMap::default();
+    let mut work = Vec::new();
+    for &b in &f.layout {
+        for &i in f.block_insts(b) {
+            let mut args: Vec<Value> = Vec::new();
+            f.for_each_arg(i, |a| args.push(f.resolve(a)));
+            f.for_each_dest(i, |d| {
+                for (&p, &a) in f.block_params(d.block).iter().zip(f.list(d.args)) {
+                    let a = f.resolve(a);
+                    passed.entry(p).or_default().push(a);
+                    if let Some(k) = args.iter().position(|&x| x == a) {
+                        args.swap_remove(k);
+                    }
+                }
+            });
+            work.extend(args);
+        }
+    }
+    while let Some(v) = work.pop() {
+        if used.insert(v)
+            && let Some(args) = passed.get(&v)
+        {
+            work.extend(args.iter().copied());
+        }
+    }
+    used
+}
+
+/// Is the `landingpad` of pad `b` among the `used` values?
+fn exception_used(f: &Function, b: Block, used: &rustc_hash::FxHashSet<Value>) -> bool {
+    f.block_insts(b).iter().any(|&i| matches!(*f.inst(i), InstData::LandingPad) && used.contains(&f.first_result(i)))
+}
+
+/// A block that is only a `trap` (after a call that does not return).
+fn lone_trap(f: &Function, b: Block) -> bool {
+    matches!(f.block_insts(b), [t] if matches!(*f.inst(*t), InstData::Trap { .. }))
+}
+
+/// Can the handler of the catch pad `pad` continue: return, resume, or
+/// join code that something else reaches? One that cannot is a terminate
+/// pad.
+fn handler_continues(f: &Function, decls: &ModuleDecls, pad: Block) -> bool {
+    let mut seen = rustc_hash::FxHashSet::default();
+    let mut stack = vec![pad];
+    while let Some(b) = stack.pop() {
+        if !seen.insert(b) {
+            continue;
+        }
+        if f.block_insts(b).iter().any(|&i| is_resume(f, decls, i)) || matches!(f.terminator(b).map(|t| f.inst(t)), Some(InstData::Return { .. })) {
+            return true;
+        }
+        stack.extend(normal_successors(f, b));
+    }
+    f.layout.iter().filter(|b| !seen.contains(b)).any(|&b| f.successors(b).iter().any(|&s| s != pad && seen.contains(&s) && !lone_trap(f, s)))
+}
+
+/// Colors the blocks of `f`; see the [module docs](self).
+pub fn colors(f: &Function, decls: &ModuleDecls) -> Result<Colors, String> {
+    let n = f.blocks.len();
+    let mut of: Vec<SmallVec<[Color; 1]>> = vec![SmallVec::new(); n];
+    let mut in_edges = vec![0u32; n];
+    for &b in &f.layout {
+        for s in f.successors(b) {
+            in_edges[s.index()] += 1;
+        }
+    }
+    for &b in &f.layout {
+        let Some(t) = f.terminator(b) else { continue };
+        if let InstData::Invoke { unwind, .. } = *f.inst(t)
+            && (f.invoking_call(b).is_none() || !unwind.args.is_empty() || in_edges[unwind.block.index()] != 1)
+        {
+            return Err(format!("{b}: unwind edge is not split (forge_ir::unwind::split_unwind_edges)"));
+        }
+    }
+    let used = read_values(f);
+    let mut catch_pad = FxHashMap::default();
+    for &b in &f.layout {
+        if let Some((_, _, pad, catch)) = invoke(f, b) {
+            catch_pad.insert(pad, (catch, b));
+        }
+    }
+    // Paints what `start` reaches without unwind edges, up to the blocks
+    // painted `stop` (where a catch funclet returns to the code it runs in).
+    let paint = |of: &mut Vec<SmallVec<[Color; 1]>>, start: Block, color: Color, stop: Color| -> Result<Vec<Block>, String> {
+        let mut seen = Vec::new();
+        let mut stack = vec![start];
+        while let Some(b) = stack.pop() {
+            let colors = &mut of[b.index()];
+            if colors.contains(&color) {
+                continue;
+            }
+            // A lone `trap` (after a call that does not return) is copied
+            // into every funclet that reaches it.
+            let lone_trap = lone_trap(f, b);
+            if color != Color::Parent && colors.contains(&Color::Parent) && !lone_trap {
+                if color == Color::Cleanup {
+                    return Err(format!("{b}: cleanup code continues in the function's normal code"));
+                }
+                continue;
+            }
+            if b != start && colors.contains(&stop) && !lone_trap {
+                continue;
+            }
+            let at = colors.partition_point(|&c| c < color);
+            colors.insert(at, color);
+            seen.push(b);
+            stack.extend(normal_successors(f, b));
+        }
+        Ok(seen)
+    };
+    let Some(entry) = f.entry_block() else { return Ok(Colors { of, pads: Vec::new(), dropped: Vec::new() }) };
+    let parent = paint(&mut of, entry, Color::Parent, Color::Parent)?;
+    let mut work: Vec<Block> = parent.iter().filter_map(|&b| invoke(f, b).map(|i| i.2)).collect();
+    let mut pads: Vec<(Block, PadKind)> = Vec::new();
+    let mut found = rustc_hash::FxHashSet::default();
+    let mut dropped = Vec::new();
+    while let Some(p) = work.pop() {
+        if !found.insert(p) {
+            continue;
+        }
+        let (catch, invoker) = catch_pad[&p];
+        let kind = if catch { PadKind::Catch { rust: exception_used(f, p, &used) } } else { PadKind::Cleanup };
+        pads.push((p, kind));
+        let color = if catch { Color::Catch(p) } else { Color::Cleanup };
+        // A catch funclet returns to the funclet its try is in (`analyze`
+        // checks it for pads that a cleanup's resume reaches).
+        let stop = match of[invoker.index()].first() {
+            Some(&c @ Color::Catch(_)) => c,
+            _ => Color::Parent,
+        };
+        for b in paint(&mut of, p, color, stop)? {
+            for &i in f.block_insts(b) {
+                if is_resume(f, decls, i) && catch {
+                    return Err(format!("{b}: a catch handler resumes unwinding"));
+                }
+            }
+            if !catch && matches!(f.terminator(b).map(|t| *f.inst(t)), Some(InstData::Return { .. })) {
+                return Err(format!("{b}: cleanup code returns"));
+            }
+            let Some((call, _, target, target_catch)) = invoke(f, b) else { continue };
+            if catch || is_resume(f, decls, call) {
+                work.push(target);
+            } else {
+                // Only a handler that cannot continue (a terminate pad) goes
+                // with the invoke: an exception that leaves cleanup code
+                // terminates anyway.
+                if target_catch && (exception_used(f, target, &used) || handler_continues(f, decls, target)) {
+                    return Err(format!("{b}: a catch handler is reached from cleanup code"));
+                }
+                dropped.push(b);
+            }
+        }
+    }
+    dropped.sort_unstable();
+    dropped.dedup();
+    // Function order, as LLVM numbers its funclets.
+    let pos: FxHashMap<Block, usize> = f.layout.iter().enumerate().map(|(k, &b)| (b, k)).collect();
+    pads.sort_by_key(|p| pos[&p.0]);
+    Ok(Colors { of, pads, dropped })
+}
+
+/// Gives every block one color: code that runs in several funclets is
+/// cloned for each color after the first, and so are the pads the clones
+/// unwind to (each pad keeps a single unwind edge). Returns whether `f`
+/// changed.
+pub fn split_colors(f: &mut Function, decls: &ModuleDecls) -> Result<bool, String> {
+    let mut changed = false;
+    // Each round clones a level of shared code; cloned pads can share code
+    // in turn, so the rounds are bounded by the nesting depth.
+    for _ in 0..64 {
+        let c = colors(f, decls)?;
+        let shared: Vec<Block> = f.layout.iter().copied().filter(|b| c.of[b.index()].len() > 1).collect();
+        if shared.is_empty() {
+            return Ok(changed);
+        }
+        changed = true;
+        // The funclet each catch funclet returns to, as `colors` paints it.
+        let returns_to: FxHashMap<Block, Color> = f
+            .layout
+            .iter()
+            .filter_map(|&b| invoke(f, b).filter(|i| i.3).map(|i| (i.2, c.of[b.index()].first().copied())))
+            .map(|(pad, c)| (pad, if let Some(c @ Color::Catch(_)) = c { c } else { Color::Parent }))
+            .collect();
+        let mut extra: Vec<Color> = shared.iter().flat_map(|b| c.of[b.index()][1..].iter().copied()).collect();
+        extra.sort_unstable();
+        extra.dedup();
+        for color in extra {
+            // The blocks to copy for `color`.
+            let mut set: Vec<Block> = shared.iter().copied().filter(|b| c.of[b.index()][1..].contains(&color)).collect();
+            // The pads their invokes reach go with them, with the code those
+            // reach up to the parent or `color` (where their catch funclets
+            // return): the copies keep dominating their uses and every pad
+            // keeps a single unwind edge.
+            let mut seen: rustc_hash::FxHashSet<Block> = set.iter().copied().collect();
+            let mut stack: Vec<Block> = set.iter().filter_map(|&b| invoke(f, b).map(|i| i.2)).collect();
+            while let Some(b) = stack.pop() {
+                // Copies made for another color this round: the next
+                // round colors them.
+                let Some(cs) = c.of.get(b.index()) else { continue };
+                if cs.contains(&Color::Parent) || cs.contains(&color) || !seen.insert(b) {
+                    continue;
+                }
+                set.push(b);
+                stack.extend(f.successors(b));
+            }
+            let (bmap, vmap) = clone_blocks(f, &set);
+            // The code that runs in `color` from now on goes to the copies,
+            // and so do the catch funclets that return to `color` (their
+            // continuation is the code of `color` they reach).
+            let stays = |b: Block| {
+                let cs = &c.of[b.index()];
+                let returns = matches!(cs.first(), Some(Color::Catch(p)) if returns_to.get(p) == Some(&color));
+                (cs.first() == Some(&color) || returns) && !bmap.contains_key(&b)
+            };
+            let users: Vec<Block> = f.layout.iter().copied().filter(|&b| b.index() < c.of.len() && stays(b)).collect();
+            for b in users {
+                let own = c.of[b.index()].first().copied();
+                let insts = f.block_insts(b).to_vec();
+                for i in insts {
+                    f.map_args(i, |v| vmap.get(&v).copied().unwrap_or(v));
+                    if f.inst(i).is_terminator() {
+                        f.for_each_dest_mut(i, |bc| {
+                            // A block included only because its catch funclet returns to
+                            // `color` keeps edges to blocks that belong to its own color
+                            // (e.g., a shared lone `trap`).
+                            if own != Some(color) && own.is_some_and(|o| c.of.get(bc.block.index()).is_some_and(|cs| cs.contains(&o))) {
+                                return;
+                            }
+                            if let Some(&to) = bmap.get(&bc.block) {
+                                bc.block = to;
+                            }
+                        });
+                    }
+                }
+            }
+        }
+    }
+    Err("funclet code is shared too deeply".into())
+}
+
+/// Copies `blocks`: edges between them go to the copies, other edges keep
+/// their targets. Returns the block and value maps.
+fn clone_blocks(f: &mut Function, blocks: &[Block]) -> (FxHashMap<Block, Block>, FxHashMap<Value, Value>) {
+    let mut bmap = FxHashMap::default();
+    let mut vmap = FxHashMap::default();
+    for &b in blocks {
+        let nb = f.create_block();
+        f.blocks[nb.index()].cold = f.blocks[b.index()].cold;
+        for k in 0..f.block_params(b).len() {
+            let p = f.block_params(b)[k];
+            let np = f.append_block_param(nb, f.value_type(p));
+            vmap.insert(p, np);
+        }
+        bmap.insert(b, nb);
+        f.layout.push(nb);
+        if !f.emit_order.is_empty() {
+            f.emit_order.push(nb);
+        }
+    }
+    let mut copies = Vec::new();
+    for &b in blocks {
+        for k in 0..f.block_insts(b).len() {
+            let i = f.block_insts(b)[k];
+            let tys: SmallVec<[forge_ir::Type; 2]> = f.inst_results(i).map(|v| f.value_type(v)).collect();
+            let ni = f.make_inst(*f.inst(i), &tys);
+            for (old, new) in f.inst_results(i).zip(f.inst_results(ni)).collect::<SmallVec<[_; 2]>>() {
+                vmap.insert(old, new);
+            }
+            f.copy_loc(i, ni);
+            f.append_inst(bmap[&b], ni);
+            copies.push(ni);
+        }
+    }
+    for ni in copies {
+        fresh_lists(f, ni);
+        f.map_args(ni, |v| vmap.get(&v).copied().unwrap_or(v));
+        if f.inst(ni).is_terminator() {
+            f.for_each_dest_mut(ni, |bc| {
+                if let Some(&to) = bmap.get(&bc.block) {
+                    bc.block = to;
+                }
+            });
+        }
+    }
+    (bmap, vmap)
+}
+
+/// Gives a copied instruction value lists (and a switch table) of its own.
+fn fresh_lists(f: &mut Function, i: Inst) {
+    let copy = |f: &mut Function, l: forge_ir::ValueList| {
+        let v: SmallVec<[Value; 8]> = f.list(l).into();
+        f.make_list(&v)
+    };
+    match *f.inst(i) {
+        InstData::Call { callee, args } => {
+            let args = copy(f, args);
+            *f.inst_mut(i) = InstData::Call { callee, args };
+        }
+        InstData::CallIndirect { sig, callee, args } => {
+            let args = copy(f, args);
+            *f.inst_mut(i) = InstData::CallIndirect { sig, callee, args };
+        }
+        InstData::Return { args } => {
+            let args = copy(f, args);
+            *f.inst_mut(i) = InstData::Return { args };
+        }
+        InstData::Switch { arg, table } => {
+            let mut t = f.switches[table.index()].clone();
+            for k in 0..t.cases.len() {
+                t.cases[k].1.args = copy(f, t.cases[k].1.args);
+            }
+            t.default.args = copy(f, t.default.args);
+            let table = f.create_switch(t);
+            *f.inst_mut(i) = InstData::Switch { arg, table };
+        }
+        InstData::Jump { .. } | InstData::Brif { .. } | InstData::Invoke { .. } => {
+            let mut lists = SmallVec::<[forge_ir::ValueList; 2]>::new();
+            f.for_each_dest(i, |bc| lists.push(bc.args));
+            let lists: SmallVec<[forge_ir::ValueList; 2]> = lists.into_iter().map(|l| copy(f, l)).collect();
+            let mut k = 0;
+            f.for_each_dest_mut(i, |bc| {
+                bc.args = lists[k];
+                k += 1;
+            });
+        }
+        _ => {}
+    }
+}
+
+/// Where the code of a cleanup unwinds to, as a lattice.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Exit {
+    None,
+    One(Dest),
+    Many,
+}
+
+impl Exit {
+    fn join(self, o: Exit) -> Exit {
+        match (self, o) {
+            (Exit::None, x) | (x, Exit::None) => x,
+            (Exit::One(a), Exit::One(b)) if a == b => self,
+            _ => Exit::Many,
+        }
+    }
+}
+
+/// Numbers the states of `f`, whose blocks have one color each
+/// ([`split_colors`]). `None` when `f` has no unwind edge.
+pub fn analyze(f: &Function, decls: &ModuleDecls) -> Result<Option<WinEh>, String> {
+    let c = colors(f, decls)?;
+    if c.pads.is_empty() {
+        return Ok(None);
+    }
+    if let Some(b) = f.layout.iter().find(|b| c.of[b.index()].len() > 1) {
+        return Err(format!("{b} runs in several funclets (wineh::split_colors)"));
+    }
+    let color: Vec<Option<Color>> = c.of.iter().map(|cs| cs.first().copied()).collect();
+    let invoker: FxHashMap<Block, Block> =
+        f.layout.iter().filter_map(|&b| invoke(f, b).map(|i| (i.2, b))).collect();
+
+    // Where the code of each cleanup unwinds to.
+    let cleanup_blocks: Vec<Block> = f.layout.iter().copied().filter(|b| color[b.index()] == Some(Color::Cleanup)).collect();
+    let mut exit = vec![Exit::None; f.blocks.len()];
+    let own = |b: Block| {
+        let mut e = Exit::None;
+        let inv = invoke(f, b);
+        for &i in f.block_insts(b) {
+            if is_resume(f, decls, i) {
+                e = e.join(match inv {
+                    Some((call, _, target, _)) if call == i => Exit::One(Dest::Pad(target)),
+                    _ => Exit::One(Dest::Caller),
+                });
+            }
+        }
+        e
+    };
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for &b in cleanup_blocks.iter().rev() {
+            let e = normal_successors(f, b).iter().fold(own(b), |e, s| e.join(exit[s.index()]));
+            if e != exit[b.index()] {
+                exit[b.index()] = e;
+                changed = true;
+            }
+        }
+    }
+
+    let n = c.pads.len();
+    let index: FxHashMap<Block, usize> = c.pads.iter().enumerate().map(|(k, &(b, _))| (b, k)).collect();
+    let mut dest: Vec<Option<Dest>> = vec![None; n];
+    for (k, &(p, kind)) in c.pads.iter().enumerate() {
+        if kind == PadKind::Cleanup {
+            dest[k] = match exit[p.index()] {
+                Exit::None => None,
+                Exit::One(d) => Some(d),
+                Exit::Many => return Err(format!("{p}: cleanup unwinds to several places")),
+            };
+        }
+    }
+    // Regions: the color of the invoking call; through a resume, the
+    // region of the cleanup that resumes.
+    let mut region: Vec<Option<Color>> = c.pads.iter().map(|&(p, _)| color[invoker[&p].index()].filter(|&r| r != Color::Cleanup)).collect();
+    for _ in 0..=n {
+        let mut more = false;
+        for k in 0..n {
+            if let (Some(Dest::Pad(t)), Some(r)) = (dest[k], region[k]) {
+                let t = index[&t];
+                if region[t].is_none() {
+                    region[t] = Some(r);
+                    more = true;
+                }
+            }
+        }
+        if !more {
+            break;
+        }
+    }
+    let region: Vec<Color> = region
+        .iter()
+        .zip(&c.pads)
+        .map(|(r, &(p, _))| r.ok_or_else(|| format!("{p}: no region")))
+        .collect::<Result<_, _>>()?;
+    // Catch pads: where their funclet's code unwinds to (directly, or
+    // through the pads inside it).
+    let dest_of_catch = |k: usize, dest: &[Option<Dest>]| -> Result<Option<Dest>, String> {
+        let (p, _) = c.pads[k];
+        let me = Color::Catch(p);
+        let mut e = Exit::None;
+        for &b in f.layout.iter().filter(|b| color[b.index()] == Some(me)) {
+            let call = invoke(f, b).map(|i| i.0);
+            for &i in f.block_insts(b) {
+                if Some(i) != call && may_unwind(f, decls, i) {
+                    e = e.join(Exit::One(Dest::Caller));
+                }
+            }
+        }
+        for j in (0..n).filter(|&j| region[j] == me) {
+            // Follow the pad's chain out of this funclet.
+            let mut d = dest[j];
+            let mut steps = 0;
+            while let Some(Dest::Pad(t)) = d
+                && region[index[&t]] == me
+            {
+                d = dest[index[&t]];
+                steps += 1;
+                if steps > n {
+                    return Err(format!("{p}: unwind cycle"));
+                }
+            }
+            if let Some(d) = d {
+                e = e.join(Exit::One(d));
+            }
+        }
+        match e {
+            Exit::None => Ok(None),
+            Exit::One(d) => Ok(Some(d)),
+            Exit::Many => Err(format!("{p}: catch handler unwinds to several places")),
+        }
+    };
+    // Inner catch funclets first: their exits feed the outer ones.
+    let catches: Vec<usize> = (0..n).filter(|&k| matches!(c.pads[k].1, PadKind::Catch { .. })).collect();
+    for _ in 0..=catches.len() {
+        let mut more = false;
+        for &k in &catches {
+            let d = dest_of_catch(k, &dest)?;
+            if d != dest[k] {
+                dest[k] = d;
+                more = true;
+            }
+        }
+        if !more {
+            break;
+        }
+    }
+
+    // A catch funclet returns to the funclet its try block is in.
+    for (k, &(p, kind)) in c.pads.iter().enumerate() {
+        if !matches!(kind, PadKind::Catch { .. }) {
+            continue;
+        }
+        for &b in f.layout.iter().filter(|b| color[b.index()] == Some(Color::Catch(p))) {
+            for s in normal_successors(f, b) {
+                if let Some(to) = color[s.index()]
+                    && to != Color::Catch(p)
+                    && to != region[k]
+                {
+                    return Err(format!("{b}: catch handler {p} continues in {to:?}, not in {:?}", region[k]));
+                }
+            }
+        }
+    }
+    // Numbering (LLVM `calculateCXXStateNumbers`, x64 try map order).
+    let mut st = Numbering { pads: &c.pads, region: &region, dest: &dest, index: &index, states: Vec::new(), tries: Vec::new(), state: vec![None; n], catch_low: vec![-1; n] };
+    for k in 0..n {
+        if region[k] == Color::Parent && matches!(dest[k], None | Some(Dest::Caller)) {
+            st.number(k, -1)?;
+        }
+    }
+    let mut pads = Vec::with_capacity(n);
+    for k in 0..n {
+        let (block, kind) = c.pads[k];
+        let Some(state) = st.state[k] else {
+            return Err(format!("{block}: unwinds to {:?} from {:?}, which no state reaches", dest[k], region[k]));
+        };
+        pads.push(Pad { block, kind, invoker: invoker[&block], region: region[k], dest: dest[k], state, catch_low: st.catch_low[k] });
+    }
+    pads.sort_by_key(|p| p.state);
+    Ok(Some(WinEh { color, pads, states: st.states, tries: st.tries, dropped: c.dropped }))
+}
+
+struct Numbering<'a> {
+    pads: &'a [(Block, PadKind)],
+    region: &'a [Color],
+    dest: &'a [Option<Dest>],
+    index: &'a FxHashMap<Block, usize>,
+    states: Vec<StateEntry>,
+    tries: Vec<TryBlock>,
+    state: Vec<Option<i32>>,
+    catch_low: Vec<i32>,
+}
+
+impl Numbering<'_> {
+    fn add(&mut self, to_state: i32, cleanup: Option<Block>) -> i32 {
+        self.states.push(StateEntry { to_state, cleanup });
+        self.states.len() as i32 - 1
+    }
+
+    /// Pads in the same region that unwind to pad `k`.
+    fn unwinding_into(&self, k: usize) -> Vec<usize> {
+        let p = self.pads[k].0;
+        (0..self.pads.len()).filter(|&j| self.dest[j] == Some(Dest::Pad(p)) && self.region[j] == self.region[k]).collect()
+    }
+
+    fn number(&mut self, k: usize, parent: i32) -> Result<(), String> {
+        let (p, kind) = self.pads[k];
+        if self.state[k].is_some() {
+            return Err(format!("{p}: reached twice while numbering states"));
+        }
+        match kind {
+            PadKind::Cleanup => {
+                let s = self.add(parent, Some(p));
+                self.state[k] = Some(s);
+                for j in self.unwinding_into(k) {
+                    self.number(j, s)?;
+                }
+            }
+            PadKind::Catch { .. } => {
+                let try_low = self.add(parent, None);
+                self.state[k] = Some(try_low);
+                for j in self.unwinding_into(k) {
+                    self.number(j, try_low)?;
+                }
+                let catch_low = self.add(parent, None);
+                self.catch_low[k] = catch_low;
+                // Pre-order: after the try blocks inside this one's try
+                // range, before those inside its handler.
+                let t = self.tries.len();
+                self.tries.push(TryBlock { try_low, try_high: catch_low - 1, catch_high: catch_low, pad: p });
+                let me = Color::Catch(p);
+                let leaves = |j: usize| match self.dest[j] {
+                    Some(Dest::Pad(q)) => self.region[self.index[&q]] != me,
+                    _ => true,
+                };
+                let inner: Vec<usize> = (0..self.pads.len()).filter(|&j| self.region[j] == me && leaves(j)).collect();
+                for j in inner {
+                    self.number(j, catch_low)?;
+                }
+                self.tries[t].catch_high = self.states.len() as i32 - 1;
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests;
