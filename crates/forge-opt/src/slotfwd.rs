@@ -165,7 +165,12 @@ fn slot_accesses_inner<const RESOLVED: bool>(f: &Function, decls: &ModuleDecls, 
                     if let Some((s, Some(base))) = der.get(res::<RESOLVED>(f, addr)) {
                         let sl = &mut slots[s as usize];
                         if !sl.bad {
-                            sl.loads.push(access(f.first_result(i), base + offset as i64, ty.bytes()));
+                            match base.checked_add(i64::from(offset)) {
+                                Some(off) => sl.loads.push(access(f.first_result(i), off, ty.bytes())),
+                                // The access offset does not fit: nothing is
+                                // known of the bytes it touches.
+                                None => sl.bad = true,
+                            }
                         }
                     }
                 }
@@ -177,8 +182,8 @@ fn slot_accesses_inner<const RESOLVED: bool>(f: &Function, decls: &ModuleDecls, 
                     if let Some((s, base)) = der.get(res::<RESOLVED>(f, addr)) {
                         let sl = &mut slots[s as usize];
                         if !sl.bad {
-                            match base {
-                                Some(base) => sl.stores.push(access(value, base + offset as i64, f.value_type(value).bytes())),
+                            match base.and_then(|base| base.checked_add(i64::from(offset))) {
+                                Some(off) => sl.stores.push(access(value, off, f.value_type(value).bytes())),
                                 None => sl.bad = true,
                             }
                         }
@@ -262,12 +267,18 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
             continue;
         }
         for load in &sl.loads {
-            let lsize = i64::from(load.size);
-            let mut writers = sl.stores.iter().filter(|s| s.offset < load.offset + lsize && load.offset < s.offset + i64::from(s.size));
+            // Offsets are i64 and sizes at most 16 bytes: the ranges are
+            // compared exactly in i128 so that an offset near i64::MAX
+            // neither overflows nor wraps.
+            let lsize = i128::from(load.size);
+            let lstart = i128::from(load.offset);
+            let lend = lstart + lsize;
+            let mut writers = sl.stores.iter().filter(|s| i128::from(s.offset) < lend && lstart < i128::from(s.offset) + i128::from(s.size));
             let ty = f.value_type(load.value);
             let replacement = match writers.next() {
                 Some(store) => {
-                    if store.offset > load.offset || load.offset + lsize > store.offset + i64::from(store.size) || writers.next().is_some() {
+                    let sstart = i128::from(store.offset);
+                    if sstart > lstart || lend > sstart + i128::from(store.size) || writers.next().is_some() {
                         continue;
                     }
                     let Some((_, bits)) = const_of(f, store.value) else { continue };
@@ -279,7 +290,9 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
                     if !dominates {
                         continue;
                     }
-                    let shift = (load.offset - store.offset) * 8;
+                    // Covered by the range check above: 0 <= shift and
+                    // shift + 8 * size <= 128.
+                    let shift = (lstart - sstart) * 8;
                     let v = (bits >> shift) & (u128::MAX >> (128 - lsize * 8));
                     const_data(ty, v)
                 }
@@ -597,5 +610,65 @@ block0:
         let cx = PassCtx { decls: &module.decls, level: crate::OptLevel::O2, attrs: None };
         assert!(!run(f, &cx));
         forge_ir::verify::verify_function(f, Some(&module.decls)).unwrap();
+    }
+
+    #[test]
+    fn overflowing_load_offsets_mark_the_slot_unknown() {
+        let mut module = forge_ir::parse::parse_module(r#"
+func @f() -> i64 export {
+  ss0 = slot 8 align 8
+block0:
+  p = stack_addr ss0
+  max7 = iconst.i64 9223372036854775800
+  q = iadd p, max7
+  v = load.i64 notrap q+8
+  return v
+}
+"#).unwrap();
+        let f = module.bodies[0].as_mut().unwrap();
+        let cx = PassCtx { decls: &module.decls, level: crate::OptLevel::O2, attrs: None };
+        assert!(!run(f, &cx));
+        forge_ir::verify::verify_function(f, Some(&module.decls)).unwrap();
+    }
+
+    #[test]
+    fn overflowing_store_offsets_mark_the_slot_unknown() {
+        let mut module = forge_ir::parse::parse_module(r#"
+func @f(i64) export {
+  ss0 = slot 8 align 8
+block0(x: i64):
+  p = stack_addr ss0
+  max7 = iconst.i64 9223372036854775800
+  q = iadd p, max7
+  store x, q+8
+  return
+}
+"#).unwrap();
+        let f = module.bodies[0].as_mut().unwrap();
+        let cx = PassCtx { decls: &module.decls, level: crate::OptLevel::O2, attrs: None };
+        assert!(!run(f, &cx));
+        forge_ir::verify::verify_function(f, Some(&module.decls)).unwrap();
+    }
+
+    #[test]
+    fn writer_ranges_near_i64_max_do_not_overflow() {
+        let mut module = forge_ir::parse::parse_module(r#"
+func @f() -> i64 export {
+  ss0 = slot 8 align 8
+block0:
+  p = stack_addr ss0
+  max = iconst.i64 9223372036854775807
+  q = iadd p, max
+  c = iconst.i64 7
+  store c, q
+  v = load.i64 notrap q
+  return v
+}
+"#).unwrap();
+        let f = module.bodies[0].as_mut().unwrap();
+        let cx = PassCtx { decls: &module.decls, level: crate::OptLevel::O2, attrs: None };
+        assert!(run(f, &cx));
+        forge_ir::verify::verify_function(f, Some(&module.decls)).unwrap();
+        assert!(!f.layout_insts().any(|(_, i)| matches!(f.inst(i), InstData::Load { .. })));
     }
 }
