@@ -2864,6 +2864,119 @@ pub(crate) fn codegen_x86_std_detect_call<'tcx>(
     false
 }
 
+/// The bf16 bits (low 16 bits of an i32) of the f32 bits `x`, as
+/// `vcvtneps2bf16` rounds: to nearest even, with zero and subnormal inputs
+/// flushed to a signed zero and NaNs truncated and quieted.
+fn f32_bits_to_bf16_bits(fx: &mut FunctionCx<'_, '_, '_>, x: Value) -> Value {
+    let sixteen = fx.bcx.iconst(Type::I32, 16);
+    let high = fx.bcx.ushr(x, sixteen);
+    let lsb = fx.bcx.band_imm(high, 1);
+    let bias = fx.bcx.iadd_imm(lsb, 0x7fff);
+    let rounded = fx.bcx.iadd(x, bias);
+    let rounded = fx.bcx.ushr(rounded, sixteen);
+    let quiet_bit = fx.bcx.iconst(Type::I32, 0x40);
+    let quiet = fx.bcx.bor(high, quiet_bit);
+    let signed_zero = fx.bcx.band_imm(high, 0x8000);
+    let mag = fx.bcx.band_imm(x, 0x7fff_ffff);
+    let is_nan = fx.bcx.icmp_imm(IntCC::Ugt, mag, 0x7f80_0000);
+    let is_inf = fx.bcx.icmp_imm(IntCC::Eq, mag, 0x7f80_0000);
+    let is_small = fx.bcx.icmp_imm(IntCC::Ult, mag, 0x0080_0000);
+    let r = fx.bcx.select(is_inf, high, rounded);
+    let r = fx.bcx.select(is_nan, quiet, r);
+    fx.bcx.select(is_small, signed_zero, r)
+}
+
+/// The f32 bits `x` with a subnormal value replaced by a zero of the same sign.
+fn f32_bits_flush_denormal(fx: &mut FunctionCx<'_, '_, '_>, x: Value) -> Value {
+    let exp = fx.bcx.band_imm(x, 0x7f80_0000);
+    let is_denormal = fx.bcx.icmp_imm(IntCC::Eq, exp, 0);
+    let signed_zero = fx.bcx.band_imm(x, i32::MIN as i64);
+    fx.bcx.select(is_denormal, signed_zero, x)
+}
+
+/// AVX512-BF16: `cvtne2ps2bf16` (the bf16 of the second operand in the low
+/// half of the result, of the first in the high half), `cvtneps2bf16` (the
+/// 128-bit form is merge-masked and zeroes the upper half) and `dpbf16ps`.
+fn codegen_x86_avx512_bf16<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, form: &str, args: &[Spanned<Operand<'tcx>>], ret: CPlace<'tcx>) {
+    let size = ret.layout().size.bytes() as i64;
+    let operands: Vec<_> = args.iter().map(|a| codegen_operand(fx, &a.node)).collect();
+    let mut out = Vec::new();
+    if form.starts_with("dpbf16ps") {
+        // Per lane: acc += a[2i+1] * b[2i+1], then acc += a[2i] * b[2i], each a
+        // fused multiply-add rounded to nearest even with denormal inputs read
+        // as zero and tiny results flushed to zero. The bf16 product is exact
+        // in f64, and f64 has more than 2 * 24 + 2 bits, so rounding the f64
+        // sum to f32 is the single rounding of the fused operation.
+        let (pacc, pa, pb) = (mem(fx, operands[0]), mem(fx, operands[1]), mem(fx, operands[2]));
+        let widen = |fx: &mut FunctionCx<'_, '_, '_>, bits: Value| {
+            let bits = f32_bits_flush_denormal(fx, bits);
+            let f = fx.bitcast_to(bits, Type::F32);
+            fx.bcx.unary(UnaryOp::FPromote, Type::F64, f)
+        };
+        for i in 0..size / 4 {
+            let mut acc = pacc.offset_i64(fx, 4 * i).load(fx, Type::I32, MemFlags::default());
+            for half in [1, 0] {
+                let off = 4 * i + 2 * half;
+                let mut factors = [pa, pb].map(|p| p.offset_i64(fx, off).load(fx, Type::I16, MemFlags::default()));
+                for f in &mut factors {
+                    let w = fx.bcx.int_cast(*f, Type::I32, false);
+                    let sixteen = fx.bcx.iconst(Type::I32, 16);
+                    let bits = fx.bcx.ishl(w, sixteen);
+                    *f = widen(fx, bits);
+                }
+                let product = fx.bcx.binary(BinaryOp::Fmul, factors[0], factors[1]);
+                let wide_acc = widen(fx, acc);
+                let sum = fx.bcx.binary(BinaryOp::Fadd, wide_acc, product);
+                // x86 detects tininess after rounding: below this bound the sum
+                // rounds (with an unbounded exponent) to less than 2^-126.
+                let sum_bits = fx.bitcast_to(sum, Type::I64);
+                let mag = fx.bcx.band_imm(sum_bits, i64::MAX);
+                let tiny = fx.bcx.icmp_imm(IntCC::Ult, mag, (2f64.powi(-126) - 2f64.powi(-151)).to_bits() as i64);
+                let narrow = fx.bcx.unary(UnaryOp::FDemote, Type::F32, sum);
+                let narrow = fx.bitcast_to(narrow, Type::I32);
+                let signed_zero = fx.bcx.band_imm(narrow, i32::MIN as i64);
+                acc = fx.bcx.select(tiny, signed_zero, narrow);
+            }
+            out.push(acc);
+        }
+    } else {
+        // The f32 sources of the result words, in order.
+        let mut sources = Vec::new();
+        let first: &[usize] = if form.starts_with("cvtne2ps2bf16") { &[1, 0] } else { &[0] };
+        for &k in first {
+            let p = mem(fx, operands[k]);
+            for i in 0..operands[k].layout().size.bytes() as i64 / 4 {
+                sources.push(p.offset_i64(fx, 4 * i));
+            }
+        }
+        // `mask.cvtneps2bf16.128(a, src, k)` keeps `src` words where `k` is clear.
+        let merge = form.starts_with("mask.").then(|| (mem(fx, operands[1]), operands[2].load_scalar(fx)));
+        for (i, p) in sources.into_iter().enumerate() {
+            let x = p.load(fx, Type::I32, MemFlags::default());
+            let h = f32_bits_to_bf16_bits(fx, x);
+            let mut h = fx.bcx.int_cast(h, Type::I16, false);
+            if let Some((src, k)) = merge {
+                let old = src.offset_i64(fx, 2 * i as i64).load(fx, Type::I16, MemFlags::default());
+                let k = fx.bcx.int_cast(k, Type::I32, false);
+                let shift = fx.bcx.iconst(Type::I32, i as i64);
+                let bit = fx.bcx.ushr(k, shift);
+                let bit = fx.bcx.band_imm(bit, 1);
+                let keep = fx.bcx.icmp_imm(IntCC::Eq, bit, 0);
+                h = fx.bcx.select(keep, old, h);
+            }
+            out.push(h);
+        }
+        let zero = fx.bcx.iconst(Type::I16, 0);
+        out.resize((size / 2) as usize, zero);
+    }
+    let d = dest(fx, ret);
+    let step = size / out.len() as i64;
+    for (i, v) in out.into_iter().enumerate() {
+        d.ptr.offset_i64(fx, step * i as i64).store(fx, v, MemFlags::default());
+    }
+    finish_dest(fx, d);
+}
+
 /// The AES S-box (or its inverse): the multiplicative inverse in GF(2^8)
 /// followed by the affine transform.
 fn aes_sbox(inverse: bool) -> [u8; 256] {
@@ -3389,6 +3502,10 @@ fn codegen_x86_intrinsic_call<'tcx>(
         "sha1msg1" | "sha1msg2" | "sha1nexte" | "sha1rnds4" | "sha256msg1" | "sha256msg2" | "sha256rnds2"
     ) {
         codegen_x86_sha(fx, rest, args, ret);
+        return;
+    }
+    if let Some(form) = rest.strip_prefix("avx512bf16.") {
+        codegen_x86_avx512_bf16(fx, form, args, ret);
         return;
     }
     if matches!(rest, "pclmulqdq" | "pclmulqdq.256" | "pclmulqdq.512") {
