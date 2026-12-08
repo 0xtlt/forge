@@ -1,5 +1,6 @@
-//! Debug helper: `cargo run --example fuzzone -- <seed> <passes|O1|O2|O3> [func] [cfgvariant]`
+//! Debug helper: `cargo run --example fuzzone -- <seed> <passes|O1|O2|O3> [func]`
 //! Prints the generated module before and after, plus the outcomes.
+//! `seed % 4` selects one of four generator configurations.
 use forge_interp::progen::{self, GenConfig};
 use forge_interp::{check_refines, run_outcome};
 use forge_ir::verify::verify_function;
