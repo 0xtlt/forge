@@ -3793,5 +3793,450 @@ class LowNoisePrecisionMetricsTests(unittest.TestCase):
             bench.validate_cachegrind_mode("invalid")
 
 
+class PoquelinSuiteTests(unittest.TestCase):
+    def _make_fake_poquelin_repo(self, root: Path) -> Path:
+        repo = root / "fake-poquelin"
+        (repo / "crates" / "poquelin" / "src").mkdir(parents=True, exist_ok=True)
+        (repo / "Cargo.toml").write_text(
+            '[workspace]\nmembers = ["crates/poquelin"]\n',
+            encoding="utf-8",
+        )
+        (repo / "Cargo.lock").write_text("# lock\n", encoding="utf-8")
+        (repo / bench.POQUELIN_BODY_EDIT_REL_PATH).write_text(
+            "fn describe_too_large(what: &str, size: usize, limit: usize) -> String {\n"
+            f"    {bench.POQUELIN_BODY_EDIT_NEEDLE}\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        (repo / bench.POQUELIN_IFACE_EDIT_REL_PATH).write_text(
+            f"{bench.POQUELIN_IFACE_EDIT_NEEDLE} // \"poquelin\"\n",
+            encoding="utf-8",
+        )
+        return repo
+
+    def test_poquelin_config_cli_and_workflow_validation(self) -> None:
+        self.assertIn("poquelin", bench.ALL_SUITES)
+        self.assertEqual(bench.validate_suite_list("poquelin"), ["poquelin"])
+        self.assertIn("poquelin", bench.validate_suite_list("all"))
+        self.assertEqual(bench.validate_suite_list("external"), ["laravel", "freya"])
+        self.assertEqual(bench.POQUELIN_REPO_URL, "https://gitlab.com/akanoa-test/poquelin.git")
+        self.assertRegex(bench.DEFAULT_POQUELIN_REF, r"^[0-9a-f]{40}$")
+        self.assertTrue(bench.DEFAULT_POQUELIN_REF.startswith("f77e110"))
+        self.assertEqual(
+            bench.POQUELIN_SCENARIOS,
+            (
+                "cold-build",
+                "noop",
+                "edit-build-body",
+                "edit-build-iface",
+                "first-test-build",
+                "edit-test-build",
+                "release",
+                "second-checkout",
+            ),
+        )
+
+        ap = bench.build_arg_parser()
+        args = ap.parse_args(
+            [
+                "--only",
+                "poquelin",
+                "--poquelin-ref",
+                bench.DEFAULT_POQUELIN_REF,
+                "--poquelin-noop-runs",
+                "4",
+                "--poquelin-edit-runs",
+                "3",
+                "--poquelin-test-edit-runs",
+                "2",
+            ]
+        )
+        self.assertEqual(bench.validate_suite_list(args.suites), ["poquelin"])
+        self.assertEqual(args.poquelin_ref, bench.DEFAULT_POQUELIN_REF)
+        self.assertEqual(args.poquelin_noop_runs, 4)
+        self.assertEqual(args.poquelin_edit_runs, 3)
+        self.assertEqual(args.poquelin_test_edit_runs, 2)
+
+        wf_path = bench.ROOT / ".github" / "workflows" / "benchmark.yml"
+        wf_text = wf_path.read_text(encoding="utf-8")
+        self.assertIn("bench-poquelin-linux:", wf_text)
+        self.assertIn('"poquelin"', wf_text)
+        self.assertIn("- poquelin", wf_text)
+        self.assertIn("- bench-poquelin-linux", wf_text)
+        self.assertIn("--only poquelin", wf_text)
+
+    def test_summarize_timed_runs_cpu_median_is_median_of_sums(self) -> None:
+        # Counterexample where median(utime) + median(stime) != median(utime_i + stime_i):
+        # utimes = [1.0, 2.0, 10.0] -> median 2.0
+        # stimes = [10.0, 1.0, 2.0] -> median 2.0  (sum of medians = 4.0 -- WRONG)
+        # per-run sums = [11.0, 3.0, 12.0] -> median = 11.0 (RIGHT)
+        runs = [
+            {"returncode": 0, "timed_out": False, "wall_s": 5.0, "utime_s": 1.0, "stime_s": 10.0, "cpu_s": 11.0, "stdout": "", "stderr": ""},
+            {"returncode": 0, "timed_out": False, "wall_s": 2.0, "utime_s": 2.0, "stime_s": 1.0, "cpu_s": 3.0, "stdout": "", "stderr": ""},
+            {"returncode": 0, "timed_out": False, "wall_s": 6.0, "utime_s": 10.0, "stime_s": 2.0, "cpu_s": 12.0, "stdout": "", "stderr": ""},
+        ]
+        summary = bench.summarize_timed_runs(runs, check_fallbacks=False)
+        self.assertEqual(summary["status"], "ok")
+        self.assertEqual(summary["runs_total"], 3)
+        self.assertEqual(summary["runs_ok"], 3)
+        self.assertEqual(summary["runs_failed"], 0)
+        self.assertEqual(summary["wall_median_s"], 5.0)
+        self.assertEqual(summary["cpu_samples_s"], [11.0, 3.0, 12.0])
+        self.assertEqual(summary["cpu_median_s"], 11.0)
+
+    def test_summarize_timed_runs_excludes_failed_runs_and_whole_build_fallback(self) -> None:
+        # 1. Fast crash only: must NOT emit wall/cpu medians.
+        crash_only = [
+            {"returncode": 101, "timed_out": False, "wall_s": 0.02, "utime_s": 0.01, "stime_s": 0.01, "cpu_s": 0.02, "stdout": "", "stderr": "error: internal compiler error"},
+        ]
+        s_crash = bench.summarize_timed_runs(crash_only, check_fallbacks=True)
+        self.assertEqual(s_crash["status"], "failed")
+        self.assertEqual(s_crash["runs_ok"], 0)
+        self.assertEqual(s_crash["runs_failed"], 1)
+        self.assertIsNone(s_crash["wall_median_s"])
+        self.assertIsNone(s_crash["cpu_median_s"])
+        self.assertEqual(s_crash["wall_samples_s"], [])
+        self.assertEqual(s_crash["cpu_samples_s"], [])
+        self.assertIn("internal compiler error", s_crash["error"])
+
+        # 2. Mixed ok + fast crash: crash is strictly excluded from samples/medians and marks scenario failed.
+        mixed = [
+            {"returncode": 0, "timed_out": False, "wall_s": 1.0, "utime_s": 0.8, "stime_s": 0.2, "cpu_s": 1.0, "stdout": "", "stderr": ""},
+            {"returncode": 1, "timed_out": False, "wall_s": 0.01, "utime_s": 0.005, "stime_s": 0.005, "cpu_s": 0.01, "stdout": "", "stderr": "error: link failed"},
+            {"returncode": 0, "timed_out": False, "wall_s": 1.4, "utime_s": 1.1, "stime_s": 0.3, "cpu_s": 1.4, "stdout": "", "stderr": ""},
+        ]
+        s_mixed = bench.summarize_timed_runs(mixed, check_fallbacks=False)
+        self.assertEqual(s_mixed["status"], "failed")
+        self.assertEqual(s_mixed["runs_ok"], 2)
+        self.assertEqual(s_mixed["runs_failed"], 1)
+        self.assertEqual(s_mixed["wall_samples_s"], [1.0, 1.4])
+        self.assertEqual(s_mixed["wall_median_s"], 1.2)
+        self.assertEqual(s_mixed["cpu_samples_s"], [1.0, 1.4])
+        self.assertEqual(s_mixed["cpu_median_s"], 1.2)
+
+        # 3. Whole-build LLVM fallback with rc=0 is treated as failed and excluded.
+        whole_fb = [
+            {
+                "returncode": 0,
+                "timed_out": False,
+                "wall_s": 0.5,
+                "utime_s": 0.4,
+                "stime_s": 0.1,
+                "cpu_s": 0.5,
+                "stdout": "",
+                "stderr": "forge: warning: plugin mismatch: compiling everything with LLVM\n",
+            }
+        ]
+        s_wfb = bench.summarize_timed_runs(whole_fb, check_fallbacks=True)
+        self.assertEqual(s_wfb["status"], "failed")
+        self.assertTrue(s_wfb["whole_build_fallback"])
+        self.assertIsNone(s_wfb["wall_median_s"])
+        self.assertIsNone(s_wfb["cpu_median_s"])
+
+    def test_measure_disk_usage_allocated_blocks_and_hardlink_dedup(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            d1 = root / "c1"
+            d2 = root / "c2"
+            d1.mkdir()
+            d2.mkdir()
+            f1 = d1 / "artifact.rlib"
+            f1.write_bytes(b"x" * 65536)
+            f2 = d2 / "artifact.rlib"
+            os.link(f1, f2)
+            f3 = d2 / "extra.bin"
+            f3.write_bytes(b"y" * 16384)
+
+            u1 = bench.measure_disk_usage(d1)
+            u2 = bench.measure_disk_usage(d2)
+            u_both = bench.measure_disk_usage([d1, d2])
+
+            self.assertEqual(u1["apparent_bytes"], 65536)
+            self.assertEqual(u2["apparent_bytes"], 65536 + 16384)
+            self.assertEqual(u_both["apparent_bytes"], 65536 + 65536 + 16384)
+            self.assertEqual(u_both["unique_inodes"], 2)
+            self.assertEqual(u_both["files"], 3)
+            # Hardlinked inode is counted only once in allocated_bytes across [d1, d2].
+            self.assertEqual(u_both["allocated_bytes"], u2["allocated_bytes"])
+            self.assertLess(u_both["allocated_bytes"], u1["allocated_bytes"] + u2["allocated_bytes"])
+
+            # Verify st_blocks * 512 is used directly even when st_blocks * 512 < st_size (sparse/CoW).
+            fake_stat = type(
+                "FakeStat",
+                (),
+                {"st_mode": stat.S_IFREG | 0o644, "st_size": 1_000_000, "st_dev": 1, "st_ino": 42, "st_blocks": 16},
+            )()
+            with patch.object(Path, "lstat", return_value=fake_stat):
+                u_sparse = bench.measure_disk_usage(f1)
+            self.assertEqual(u_sparse["apparent_bytes"], 1_000_000)
+            self.assertEqual(u_sparse["allocated_bytes"], 16 * 512)
+
+    def test_run_poquelin_suite_end_to_end_isolation_edits_and_second_checkout_fallbacks(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            fake_repo = self._make_fake_poquelin_repo(root)
+            work_dir = root / "work"
+            work_dir.mkdir()
+
+            base_plugin = root / "base-plugin.so"
+            head_plugin = root / "head-plugin.so"
+            base_plugin.write_bytes(b"p")
+            head_plugin.write_bytes(b"p")
+            baseline = {"forge_bin": root / "forge-base", "plugins": {"1.100.1": base_plugin}, "manifest": {}}
+            head = {"forge_bin": root / "forge-head", "plugins": {"1.100.1": head_plugin}, "manifest": {}}
+
+            seen_forge_homes: dict[str, set[str]] = {"cargo": set(), "baseline": set(), "head": set()}
+            seen_body_edits: list[str] = []
+            seen_iface_edits: list[str] = []
+            noop_order: list[str] = []
+
+            def fake_run_timed(cmd, *, cwd=None, env=None, timeout=None, **_kwargs):
+                assert cwd is not None and env is not None
+                exe = Path(cmd[0]).name
+                if exe == "forge-base":
+                    label = "baseline"
+                elif exe == "forge-head":
+                    label = "head"
+                else:
+                    label = "cargo"
+
+                if label == "cargo":
+                    self.assertNotIn("FORGE_HOME", env)
+                    self.assertNotIn("FORGE_STORE", env)
+                else:
+                    self.assertIn("FORGE_HOME", env)
+                    self.assertEqual(env["FORGE_STORE"], str(Path(env["FORGE_HOME"]) / "store"))
+                    seen_forge_homes[label].add(env["FORGE_HOME"])
+                    Path(env["FORGE_STORE"]).mkdir(parents=True, exist_ok=True)
+                    (Path(env["FORGE_STORE"]) / "cached.obj").write_bytes(b"s" * 8192)
+
+                tdir = Path(env["CARGO_TARGET_DIR"])
+                (tdir / "debug").mkdir(parents=True, exist_ok=True)
+                (tdir / "debug" / "libpoquelin.rlib").write_bytes(b"d" * 16384)
+
+                body_text = (cwd / bench.POQUELIN_BODY_EDIT_REL_PATH).read_text(encoding="utf-8")
+                iface_text = (cwd / bench.POQUELIN_IFACE_EDIT_REL_PATH).read_text(encoding="utf-8")
+                stderr = ""
+
+                if cwd.name.endswith("-2"):
+                    # Emit a fallback warning strictly on second-checkout for head to verify full log scanning.
+                    if label == "head":
+                        stderr = "forge: warning: the Forge backend cannot compile `rquickjs-sys` yet (C glue): using LLVM for that crate\n"
+                    return {
+                        "returncode": 0, "timed_out": False,
+                        "wall_s": 2.0 if label == "cargo" else 0.5,
+                        "utime_s": 1.5 if label == "cargo" else 0.3,
+                        "stime_s": 0.5 if label == "cargo" else 0.2,
+                        "cpu_s": 2.0 if label == "cargo" else 0.5,
+                        "stdout": "", "stderr": stderr,
+                    }
+
+                if "--release" in cmd:
+                    rdir = tdir / "release"
+                    rdir.mkdir(parents=True, exist_ok=True)
+                    for idx, bname in enumerate(bench.POQUELIN_RELEASE_BINARIES):
+                        bp = rdir / bname
+                        bp.write_bytes(b"\x7fELF" + b"a" * (40000 + idx * 10000))
+                        os.chmod(bp, 0o755)
+                    return {"returncode": 0, "timed_out": False, "wall_s": 10.0, "utime_s": 20.0, "stime_s": 2.0, "cpu_s": 22.0, "stdout": "", "stderr": ""}
+
+                if "[body-" in body_text:
+                    self.assertIn(bench.POQUELIN_IFACE_EDIT_NEEDLE, iface_text)
+                    seen_body_edits.append(label)
+                elif "+ " in iface_text:
+                    self.assertIn(bench.POQUELIN_BODY_EDIT_NEEDLE, body_text)
+                    seen_iface_edits.append(label)
+                elif "test" not in cmd and (tdir / "debug" / ".cold_done").exists():
+                    noop_order.append(label)
+
+                (tdir / "debug" / ".cold_done").write_text("1", encoding="utf-8")
+                return {
+                    "returncode": 0, "timed_out": False,
+                    "wall_s": 1.2 if label == "cargo" else 0.8,
+                    "utime_s": 0.9 if label == "cargo" else 0.6,
+                    "stime_s": 0.3 if label == "cargo" else 0.2,
+                    "cpu_s": 1.2 if label == "cargo" else 0.8,
+                    "stdout": "", "stderr": stderr,
+                }
+
+            with (
+                patch.object(bench, "ensure_toolchain_installed", return_value=True),
+                patch.object(bench, "run_timed", side_effect=fake_run_timed),
+                patch.object(bench, "stripped_size_bytes", return_value=32000),
+                patch.object(bench.subprocess, "run", return_value=bench.subprocess.CompletedProcess([], 0)),
+            ):
+                res = bench.run_poquelin_suite(
+                    work_dir,
+                    "1.100.1",
+                    baseline,
+                    head,
+                    poquelin_dir=str(fake_repo),
+                    poquelin_ref=bench.DEFAULT_POQUELIN_REF,
+                    noop_runs=3,
+                    edit_runs=2,
+                    test_edit_runs=2,
+                )
+
+            self.assertEqual(res["status"], "ok")
+            # Isolated FORGE_HOME per Forge variant (distinct directories).
+            self.assertEqual(len(seen_forge_homes["baseline"]), 1)
+            self.assertEqual(len(seen_forge_homes["head"]), 1)
+            self.assertNotEqual(seen_forge_homes["baseline"], seen_forge_homes["head"])
+            # Body and iface edits executed separately for all 3 variants x 2 runs.
+            self.assertEqual(len(seen_body_edits), 6)
+            self.assertEqual(len(seen_iface_edits), 6)
+            # Noop rounds interleaved in rotated order across 3 rounds.
+            self.assertEqual(
+                noop_order[:9],
+                ["cargo", "baseline", "head", "baseline", "head", "cargo", "head", "cargo", "baseline"],
+            )
+            # Second-checkout fallback warning for head was detected!
+            self.assertEqual(res["head"]["fallbacks"], 1)
+            self.assertIn("second-checkout", res["head"]["forge_fallback_warnings"]["by_scenario"])
+            self.assertEqual(res["baseline"]["fallbacks"], 0)
+            # Second-checkout disk metrics recorded with allocated_bytes and apparent_bytes.
+            sc2_disk = res["head"]["scenarios"]["second-checkout"]["disk"]
+            self.assertGreater(sc2_disk["checkout2_target"]["allocated_bytes"], 0)
+            self.assertGreater(sc2_disk["checkout2_target"]["apparent_bytes"], 0)
+            self.assertIsNotNone(sc2_disk["forge_home"])
+            self.assertIsNone(res["cargo"]["scenarios"]["second-checkout"]["disk"]["forge_home"])
+            # Checkout 2 directories were cleaned up after second-checkout.
+            for label in ("cargo", "baseline", "head"):
+                self.assertFalse((work_dir / "suite-poquelin" / f"proj-{label}-2").exists())
+                self.assertFalse((work_dir / "suite-poquelin" / f"target-{label}-2").exists())
+            # Release binary sizes measured for both binaries.
+            for bname in bench.POQUELIN_RELEASE_BINARIES:
+                self.assertGreater(res["head"]["release_binaries"][bname]["binary_size_bytes"], 0)
+                self.assertEqual(res["head"]["release_binaries"][bname]["stripped_size_bytes"], 32000)
+
+    def test_poquelin_regressions_merge_and_markdown_rendering(self) -> None:
+        def _ok_sc(wall: float, cpu: float, n: int = 1) -> dict:
+            return {
+                "status": "ok",
+                "runs_total": n,
+                "runs_ok": n,
+                "runs_failed": 0,
+                "wall_median_s": wall,
+                "wall_min_s": wall,
+                "wall_max_s": wall,
+                "wall_samples_s": [wall] * n,
+                "cpu_median_s": cpu,
+                "cpu_min_s": cpu,
+                "cpu_max_s": cpu,
+                "cpu_samples_s": [cpu] * n,
+                "fallbacks": 0,
+                "whole_build_fallback": False,
+                "fallback_details": {"count": 0, "whole_build_fallback": False, "whole_build_reason": None, "crates": []},
+                "error": None,
+            }
+
+        def _make_variant(scale: float, *, fail_body: bool = False, extra_fb: int = 0, web_sz: int = 10_000_000) -> dict:
+            scs = {
+                "cold-build": _ok_sc(30.0 * scale, 90.0 * scale, 1),
+                "noop": _ok_sc(0.5 * scale, 0.5 * scale, 5),
+                "edit-build-body": _ok_sc(2.0 * scale, 4.0 * scale, 3),
+                "edit-build-iface": _ok_sc(6.0 * scale, 15.0 * scale, 3),
+                "first-test-build": _ok_sc(25.0 * scale, 80.0 * scale, 1),
+                "edit-test-build": _ok_sc(5.0 * scale, 12.0 * scale, 3),
+                "release": _ok_sc(60.0 * scale, 180.0 * scale, 1),
+                "second-checkout": {
+                    **_ok_sc(3.0 * scale, 4.0 * scale, 1),
+                    "disk": {
+                        "checkout1_target": {"apparent_bytes": 500_000_000, "allocated_bytes": 500_000_000},
+                        "checkout2_target": {"apparent_bytes": 500_000_000, "allocated_bytes": 50_000_000},
+                        "forge_home": {"apparent_bytes": 450_000_000, "allocated_bytes": 450_000_000},
+                        "combined": {"apparent_bytes": 1_450_000_000, "allocated_bytes": 1_000_000_000},
+                    },
+                },
+            }
+            if fail_body:
+                scs["edit-build-body"] = {
+                    "status": "failed",
+                    "runs_total": 3,
+                    "runs_ok": 0,
+                    "runs_failed": 3,
+                    "wall_median_s": None,
+                    "wall_samples_s": [],
+                    "cpu_median_s": None,
+                    "cpu_samples_s": [],
+                    "fallbacks": 0,
+                    "whole_build_fallback": False,
+                    "fallback_details": {"count": 0, "whole_build_fallback": False, "whole_build_reason": None, "crates": []},
+                    "error": "error: rustc crashed",
+                }
+            return {
+                "status": "failed" if fail_body else "ok",
+                "scenarios": scs,
+                "release_binaries": {
+                    "poquelin-web": {"binary_size_bytes": web_sz, "stripped_size_bytes": web_sz // 2},
+                    "poquelin-demo": {"binary_size_bytes": 8_000_000, "stripped_size_bytes": 4_000_000},
+                },
+                "fallbacks": extra_fb,
+                "whole_build_fallback": False,
+                "fallback_details": {"count": extra_fb, "whole_build_fallback": False, "whole_build_reason": None, "crates": []},
+                "forge_fallback_warnings": {
+                    "total_unique_crates": extra_fb,
+                    "whole_build_fallback": False,
+                    "crates": [],
+                    "by_scenario": {"second-checkout": {"count": extra_fb}} if extra_fb else {},
+                },
+                "error": "edit-build-body: error: rustc crashed" if fail_body else None,
+            }
+
+        # 1. Clean merged report -> 0 regressions, markdown includes all scenarios, binaries, disk, and fallbacks.
+        ok_rep = {
+            "schema_version": 1,
+            "generated_at": "2026-12-08T00:00:00Z",
+            "host": {"target": "x86_64-unknown-linux-gnu"},
+            "refs": {"baseline": {"label": "v0.1.0", "sha": "aaaaaaaaaa"}, "head": {"label": "HEAD", "sha": "bbbbbbbbbb"}},
+            "config": {"max_regression_pct": 5.0},
+            "suites": {
+                "poquelin": {
+                    "status": "ok",
+                    "repo_url": bench.POQUELIN_REPO_URL,
+                    "ref": bench.DEFAULT_POQUELIN_REF,
+                    "toolchain": "1.100.1",
+                    "scenarios": list(bench.POQUELIN_SCENARIOS),
+                    "cargo": _make_variant(1.5),
+                    "baseline": _make_variant(1.0),
+                    "head": _make_variant(1.0),
+                }
+            },
+        }
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "poquelin.json"
+            p.write_text(json.dumps(ok_rep), encoding="utf-8")
+            merged = bench.merge_reports([p], max_regression_pct=5.0)
+        self.assertEqual(merged["regressions"], [])
+        md = bench.render_markdown(merged)
+        self.assertIn("### `poquelin`", md)
+        for sc in bench.POQUELIN_SCENARIOS:
+            self.assertIn(f"`{sc}`", md)
+        self.assertIn("`poquelin-web` size", md)
+        self.assertIn("`poquelin-demo` size", md)
+        self.assertIn("2nd checkout disk (alloc / apparent)", md)
+        self.assertIn("Combined disk c1+c2+store", md)
+        self.assertIn("LLVM fallbacks (all scenarios)", md)
+
+        # 2. Failed scenario + fallback increase + binary size regression are flagged properly.
+        fail_rep = json.loads(json.dumps(ok_rep))
+        fail_rep["suites"]["poquelin"]["head"] = _make_variant(1.0, fail_body=True, extra_fb=1, web_sz=12_000_000)
+        fail_rep["suites"]["poquelin"]["status"] = "failed"
+        regs, _ = bench.analyze_report_findings(fail_rep, 5.0)
+        metrics = {r["metric"] for r in regs}
+        self.assertIn("edit-build-body", metrics)
+        fail_md = bench.render_markdown(fail_rep)
+        self.assertIn("**failed** (0/3 ok)", fail_md)
+        self.assertIn("LLVM fallback warnings", fail_md)
+
+        # 3. Passing build with size & fallback regression flags both metrics.
+        reg_rep = json.loads(json.dumps(ok_rep))
+        reg_rep["suites"]["poquelin"]["head"] = _make_variant(1.0, fail_body=False, extra_fb=2, web_sz=12_000_000)
+        regs2, _ = bench.analyze_report_findings(reg_rep, 5.0)
+        metrics2 = {r["metric"] for r in regs2}
+        self.assertIn("LLVM fallbacks", metrics2)
+        self.assertIn("poquelin-web binary size", metrics2)
+
+
 if __name__ == "__main__":
     unittest.main()

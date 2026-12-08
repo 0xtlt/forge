@@ -10,6 +10,7 @@ Suites:
   - shopify    : benchmarks/shopify-function (wasm32-wasip1, profiles, size/gzip/instrs/exec/build)
   - laravel    : https://github.com/laravel/rust.git (stable toolchain)
   - freya      : https://github.com/marc2332/freya.git (CI=true, Skia tarball caching)
+  - poquelin   : https://gitlab.com/akanoa-test/poquelin.git (multi-crate workflow suite)
   - bun        : https://github.com/oven-sh/bun.git (LLVM no-LTO vs Forge baseline/head)
   - top500     : Top N crates from crates.io (sharded, resumable, rolling cleanup)
 
@@ -53,7 +54,7 @@ from typing import Any
 SCHEMA_VERSION = 1
 ROOT = Path(__file__).resolve().parent.parent
 
-ALL_SUITES = ("programs", "synbench", "realworld", "shopify", "laravel", "freya", "bun", "top500")
+ALL_SUITES = ("programs", "synbench", "realworld", "shopify", "laravel", "freya", "poquelin", "bun", "top500")
 FAST_SUITES = ("programs", "synbench", "realworld")
 ALL_COMPARE_COMPILERS = ("cranelift", "blaze")
 DEFAULT_STABLE_TOOLCHAIN = "1.100.1"
@@ -105,6 +106,27 @@ SHOPIFY_TAGS = ["summer", "new", "gift-card", "final-sale", "bundle", "eco", "li
 
 LARAVEL_REPO_URL = "https://github.com/laravel/rust.git"
 FREYA_REPO_URL = "https://github.com/marc2332/freya.git"
+POQUELIN_REPO_URL = "https://gitlab.com/akanoa-test/poquelin.git"
+# Pinned poquelin commit (branch 001-durable-workflow-engine, rust-toolchain 1.100.1).
+DEFAULT_POQUELIN_REF = "f77e1106c6f43aef44cd3d9749be36a02567660f"
+POQUELIN_SCENARIOS = (
+    "cold-build",
+    "noop",
+    "edit-build-body",
+    "edit-build-iface",
+    "first-test-build",
+    "edit-test-build",
+    "release",
+    "second-checkout",
+)
+POQUELIN_RELEASE_BINARIES = ("poquelin-web", "poquelin-demo")
+POQUELIN_BODY_EDIT_REL_PATH = "crates/poquelin/src/error.rs"
+POQUELIN_BODY_EDIT_NEEDLE = 'format!("{what} is {size} {unit}, above the limit of {limit} {unit}")'
+POQUELIN_IFACE_EDIT_REL_PATH = "crates/poquelin/src/maintenance.rs"
+POQUELIN_IFACE_EDIT_NEEDLE = "pub const MAINTENANCE_LOCK: i64 = 0x706f_7175_656c_696e;"
+DEFAULT_POQUELIN_NOOP_RUNS = 5
+DEFAULT_POQUELIN_EDIT_RUNS = 3
+DEFAULT_POQUELIN_TEST_EDIT_RUNS = 3
 BUN_REPO_URL = "https://github.com/oven-sh/bun.git"
 # Pinned Bun commit matching the benchmark.yml LLVM 23.1.1 & Bun 1.4.4 pins.
 DEFAULT_BUN_REF = "b4928cbc25057180b02c94720de2bb0a50edcdf2"
@@ -410,6 +432,57 @@ def dir_size_bytes(path: Path) -> int:
             except OSError:
                 pass
     return total
+
+
+def measure_disk_usage(paths: Path | list[Path] | tuple[Path, ...]) -> dict[str, int]:
+    """Measure apparent size (``st_size``) and actual allocated disk blocks (``st_blocks * 512``).
+
+    Deduplicates hardlinked inodes by ``(st_dev, st_ino)`` across all supplied
+    paths so multi-directory totals (e.g. checkout1 + checkout2 + FORGE_HOME)
+    measure actual allocated blocks accurately without double-counting shared
+    inodes. Symlinks are measured via ``lstat`` and never followed.
+    """
+    path_list = [paths] if isinstance(paths, Path) else list(paths)
+    apparent = 0
+    allocated = 0
+    unique_inodes: set[tuple[int, int]] = set()
+    file_count = 0
+
+    def _account(p: Path) -> None:
+        nonlocal apparent, allocated, file_count
+        try:
+            st = p.lstat()
+        except OSError:
+            return
+        if stat.S_ISDIR(st.st_mode):
+            return
+        file_count += 1
+        apparent += int(st.st_size)
+        inode_key = (int(st.st_dev), int(st.st_ino))
+        if inode_key not in unique_inodes:
+            unique_inodes.add(inode_key)
+            blocks = getattr(st, "st_blocks", None)
+            if blocks is not None:
+                allocated += int(blocks) * 512
+            else:
+                allocated += int(st.st_size)
+
+    for root_path in path_list:
+        if not root_path.exists() and not root_path.is_symlink():
+            continue
+        if root_path.is_file() or root_path.is_symlink():
+            _account(root_path)
+            continue
+        for dirpath, _dirnames, filenames in os.walk(root_path, followlinks=False):
+            for fname in filenames:
+                _account(Path(dirpath) / fname)
+
+    return {
+        "apparent_bytes": apparent,
+        "allocated_bytes": allocated,
+        "unique_inodes": len(unique_inodes),
+        "files": file_count,
+    }
 
 
 def format_bytes(n: int | float | None) -> str:
@@ -3908,6 +3981,575 @@ def run_bun_suite(
 
 
 # ---------------------------------------------------------------------------
+# Suite 4.5: poquelin (real-world multi-crate workflow suite)
+# ---------------------------------------------------------------------------
+
+
+def merge_fallback_details(details_list: list[dict[str, Any]]) -> dict[str, Any]:
+    """Merge multiple ``parse_forge_fallbacks`` dicts, deduplicating crates by name."""
+    seen: dict[str, dict[str, Any]] = {}
+    whole_build = False
+    whole_reason: str | None = None
+    for det in details_list:
+        if not isinstance(det, dict):
+            continue
+        if det.get("whole_build_fallback"):
+            whole_build = True
+            if not whole_reason and det.get("whole_build_reason"):
+                whole_reason = str(det["whole_build_reason"])
+        for entry in det.get("crates") or []:
+            if not isinstance(entry, dict):
+                continue
+            krate = str(entry.get("crate") or "").strip()
+            if krate and krate not in seen:
+                seen[krate] = dict(entry)
+    crates = list(seen.values())
+    count = len(crates)
+    if whole_build and count == 0:
+        count = 1
+    return {
+        "count": count,
+        "whole_build_fallback": whole_build,
+        "whole_build_reason": whole_reason,
+        "crates": crates,
+    }
+
+
+def summarize_timed_runs(
+    runs: list[dict[str, Any]],
+    *,
+    check_fallbacks: bool = False,
+) -> dict[str, Any]:
+    """Summarize repeated ``run_timed`` results with sound CPU medians and failure exclusion.
+
+    - CPU time per run is computed as ``utime_i + stime_i`` first, and the median is
+      ``median(utime_i + stime_i)`` (never ``median(utime) + median(stime)``).
+    - Failed runs (``returncode != 0``, ``timed_out``, or whole-build LLVM fallback)
+      are strictly excluded from ``wall_samples_s``, ``cpu_samples_s``, and medians,
+      and mark the scenario status as ``"failed"`` so fast crashes never look like
+      speedups.
+    - All run logs (including failed runs) are scanned for Forge LLVM fallback warnings
+      when ``check_fallbacks`` is True.
+    """
+    if not runs:
+        return {
+            "status": "skipped",
+            "runs_total": 0,
+            "runs_ok": 0,
+            "runs_failed": 0,
+            "wall_median_s": None,
+            "wall_min_s": None,
+            "wall_max_s": None,
+            "wall_samples_s": [],
+            "cpu_median_s": None,
+            "cpu_min_s": None,
+            "cpu_max_s": None,
+            "cpu_samples_s": [],
+            "fallbacks": 0,
+            "whole_build_fallback": False,
+            "fallback_details": {
+                "count": 0,
+                "whole_build_fallback": False,
+                "whole_build_reason": None,
+                "crates": [],
+            },
+            "error": None,
+        }
+
+    wall_samples: list[float] = []
+    cpu_samples: list[float] = []
+    fb_list: list[dict[str, Any]] = []
+    runs_ok = 0
+    runs_failed = 0
+    first_error: str | None = None
+
+    for run in runs:
+        combined_out = "\n".join(p for p in (run.get("stderr") or "", run.get("stdout") or "") if p)
+        if check_fallbacks:
+            fb = parse_forge_fallbacks(combined_out)
+            fb_list.append(fb)
+            whole_fb = bool(fb.get("whole_build_fallback"))
+        else:
+            fb = {"count": 0, "whole_build_fallback": False, "whole_build_reason": None, "crates": []}
+            whole_fb = False
+
+        rc = run.get("returncode")
+        timed_out = bool(run.get("timed_out"))
+        ok = (rc == 0) and not timed_out and not whole_fb
+        if ok:
+            runs_ok += 1
+            if run.get("wall_s") is not None:
+                wall_samples.append(max(0.0, float(run["wall_s"])))
+            if run.get("utime_s") is not None and run.get("stime_s") is not None:
+                cpu_i = max(0.0, float(run["utime_s"])) + max(0.0, float(run["stime_s"]))
+                cpu_samples.append(cpu_i)
+            elif run.get("cpu_s") is not None:
+                cpu_samples.append(max(0.0, float(run["cpu_s"])))
+        else:
+            runs_failed += 1
+            if first_error is None:
+                if whole_fb:
+                    first_error = (
+                        f"whole-build LLVM fallback: "
+                        f"{fb.get('whole_build_reason') or 'compiling everything with LLVM'}"
+                    )
+                elif timed_out:
+                    first_error = extract_error_snippet(combined_out) or "timed out"
+                else:
+                    snippet = extract_error_snippet(combined_out)
+                    first_error = snippet or f"exit code {rc}"
+
+    merged_fb = merge_fallback_details(fb_list) if check_fallbacks else {
+        "count": 0,
+        "whole_build_fallback": False,
+        "whole_build_reason": None,
+        "crates": [],
+    }
+    wall_stats = summarize_samples(wall_samples)
+    cpu_stats = summarize_samples(cpu_samples)
+
+    return {
+        "status": "ok" if runs_failed == 0 else "failed",
+        "runs_total": len(runs),
+        "runs_ok": runs_ok,
+        "runs_failed": runs_failed,
+        "wall_median_s": round(wall_stats["median_s"], 4) if wall_stats else None,
+        "wall_min_s": round(wall_stats["min_s"], 4) if wall_stats else None,
+        "wall_max_s": round(wall_stats["max_s"], 4) if wall_stats else None,
+        "wall_samples_s": [round(x, 4) for x in wall_samples],
+        "cpu_median_s": round(cpu_stats["median_s"], 4) if cpu_stats else None,
+        "cpu_min_s": round(cpu_stats["min_s"], 4) if cpu_stats else None,
+        "cpu_max_s": round(cpu_stats["max_s"], 4) if cpu_stats else None,
+        "cpu_samples_s": [round(x, 4) for x in cpu_samples],
+        "fallbacks": merged_fb["count"],
+        "whole_build_fallback": bool(merged_fb["whole_build_fallback"]),
+        "fallback_details": merged_fb,
+        "error": first_error,
+    }
+
+
+def _apply_poquelin_body_edit(proj_dir: Path, original_text: str, tag: str) -> None:
+    """Apply a 1-line body-only edit inside private ``describe_too_large`` (unchanged public interface)."""
+    if original_text.count(POQUELIN_BODY_EDIT_NEEDLE) != 1:
+        raise ValueError(
+            f"expected exactly 1 occurrence of body edit target in {POQUELIN_BODY_EDIT_REL_PATH}"
+        )
+    replacement = f'format!("{{what}} is {{size}} {{unit}}, above the limit of {{limit}} {{unit}} [{tag}]")'
+    updated = original_text.replace(POQUELIN_BODY_EDIT_NEEDLE, replacement, 1)
+    (proj_dir / POQUELIN_BODY_EDIT_REL_PATH).write_text(updated, encoding="utf-8")
+
+
+def _apply_poquelin_iface_edit(proj_dir: Path, original_text: str, delta: int) -> None:
+    """Apply a 1-line public const edit to ``MAINTENANCE_LOCK`` (changes crate rmeta / dependents)."""
+    if original_text.count(POQUELIN_IFACE_EDIT_NEEDLE) != 1:
+        raise ValueError(
+            f"expected exactly 1 occurrence of interface edit target in {POQUELIN_IFACE_EDIT_REL_PATH}"
+        )
+    replacement = f"pub const MAINTENANCE_LOCK: i64 = 0x706f_7175_656c_696e + {delta};"
+    updated = original_text.replace(POQUELIN_IFACE_EDIT_NEEDLE, replacement, 1)
+    (proj_dir / POQUELIN_IFACE_EDIT_REL_PATH).write_text(updated, encoding="utf-8")
+
+
+def _skipped_poquelin_scenario(reason: str) -> dict[str, Any]:
+    out = summarize_timed_runs([], check_fallbacks=False)
+    out["error"] = reason
+    return out
+
+
+def run_poquelin_suite(
+    work_dir: Path,
+    toolchain: str,
+    baseline: dict[str, Any],
+    head: dict[str, Any],
+    *,
+    poquelin_dir: str | None = None,
+    poquelin_ref: str | None = DEFAULT_POQUELIN_REF,
+    noop_runs: int = DEFAULT_POQUELIN_NOOP_RUNS,
+    edit_runs: int = DEFAULT_POQUELIN_EDIT_RUNS,
+    test_edit_runs: int = DEFAULT_POQUELIN_TEST_EDIT_RUNS,
+    timeout: int = 1200,
+) -> dict[str, Any]:
+    """Run the 3-way multi-crate ``poquelin`` workflow benchmark suite.
+
+    Measures 8 distinct developer scenarios across ``cargo`` (LLVM), ``forge baseline``,
+    and ``forge head`` with isolated ``FORGE_HOME`` (isolating both ``store`` and
+    ``native-cache``), interleaved multi-run repetitions, ``median(user_i + sys_i)`` CPU
+    aggregation, strict failed-run exclusion, CoW physical disk block accounting
+    (``st_blocks * 512`` alongside apparent size), and full LLVM fallback scanning across
+    every scenario log including ``second-checkout``.
+    """
+    base_plugin = resolve_plugin_for_tc(baseline, toolchain)
+    head_plugin = resolve_plugin_for_tc(head, toolchain)
+    if not base_plugin or not head_plugin:
+        return {
+            "status": "skipped",
+            "reason": f"missing Forge plugin for toolchain {toolchain}",
+        }
+
+    noop_runs = max(1, int(noop_runs))
+    edit_runs = max(1, int(edit_runs))
+    test_edit_runs = max(1, int(test_edit_runs))
+
+    base_env = clean_base_env()
+    if not ensure_toolchain_installed(toolchain, base_env):
+        return {
+            "status": "skipped",
+            "reason": f"toolchain {toolchain} is not installed and could not be installed",
+        }
+
+    src_dir, clone_err = clone_or_use_repo(
+        POQUELIN_REPO_URL,
+        poquelin_dir,
+        work_dir / "poquelin-origin",
+        ref=poquelin_ref or None,
+    )
+    if not src_dir:
+        return {"status": "skipped", "reason": clone_err or "failed to clone poquelin"}
+
+    body_src = src_dir / POQUELIN_BODY_EDIT_REL_PATH
+    iface_src = src_dir / POQUELIN_IFACE_EDIT_REL_PATH
+    if not body_src.is_file() or not iface_src.is_file():
+        return {
+            "status": "error",
+            "error": (
+                f"poquelin checkout missing expected edit targets: "
+                f"{POQUELIN_BODY_EDIT_REL_PATH}, {POQUELIN_IFACE_EDIT_REL_PATH}"
+            ),
+        }
+    orig_body_text = body_src.read_text(encoding="utf-8", errors="replace")
+    orig_iface_text = iface_src.read_text(encoding="utf-8", errors="replace")
+    if orig_body_text.count(POQUELIN_BODY_EDIT_NEEDLE) != 1:
+        return {
+            "status": "error",
+            "error": f"body edit anchor not found uniquely in {POQUELIN_BODY_EDIT_REL_PATH}",
+        }
+    if orig_iface_text.count(POQUELIN_IFACE_EDIT_NEEDLE) != 1:
+        return {
+            "status": "error",
+            "error": f"interface edit anchor not found uniquely in {POQUELIN_IFACE_EDIT_REL_PATH}",
+        }
+
+    suite_work = work_dir / "suite-poquelin"
+    suite_work.mkdir(parents=True, exist_ok=True)
+    strip_scratch = suite_work / "strip-scratch"
+    strip_scratch.mkdir(parents=True, exist_ok=True)
+
+    cargo_bin = str(Path.home() / ".cargo" / "bin" / "cargo")
+    if not Path(cargo_bin).is_file():
+        cargo_bin = shutil.which("cargo", path=base_env["PATH"]) or "cargo"
+
+    # Pre-fetch crate dependencies once outside all timed measurements.
+    fetch_copy = suite_work / "fetch-copy"
+    copy_project_tree(src_dir, fetch_copy, ignore_names=(".git",), ignore_root_only=("target",))
+    subprocess.run([cargo_bin, f"+{toolchain}", "fetch", "-q"], cwd=fetch_copy, env=base_env, capture_output=True)
+    shared_lock = fetch_copy / "Cargo.lock" if (fetch_copy / "Cargo.lock").is_file() else None
+    cleanup_directory(fetch_copy)
+
+    variants: list[tuple[str, list[str], Path | None]] = [
+        ("cargo", [cargo_bin, f"+{toolchain}"], None),
+        ("baseline", [str(baseline["forge_bin"]), f"+{toolchain}"], base_plugin),
+        ("head", [str(head["forge_bin"]), f"+{toolchain}"], head_plugin),
+    ]
+    variant_meta: dict[str, dict[str, Any]] = {}
+    scenario_runs: dict[str, dict[str, list[dict[str, Any]]]] = {
+        label: {sc: [] for sc in POQUELIN_SCENARIOS} for label, _, _ in variants
+    }
+    extra_fb_details: dict[str, list[dict[str, Any]]] = {label: [] for label, _, _ in variants}
+    second_checkout_disk: dict[str, dict[str, Any] | None] = {label: None for label, _, _ in variants}
+    release_bins: dict[str, dict[str, dict[str, int | None]]] = {label: {} for label, _, _ in variants}
+
+    for label, prefix_cmd, plugin in variants:
+        proj1 = suite_work / f"proj-{label}-1"
+        copy_project_tree(src_dir, proj1, ignore_names=(".git",), ignore_root_only=("target",))
+        if shared_lock and not (proj1 / "Cargo.lock").is_file():
+            shutil.copy2(shared_lock, proj1 / "Cargo.lock")
+
+        tdir1 = suite_work / f"target-{label}-1"
+        tdir2 = suite_work / f"target-{label}-2"
+        fhome: Path | None = None
+
+        env1 = dict(base_env)
+        env1["CARGO_TARGET_DIR"] = str(tdir1)
+        env1["CARGO_BUILD_BUILD_DIR"] = str(tdir1)
+        env2 = dict(base_env)
+        env2["CARGO_TARGET_DIR"] = str(tdir2)
+        env2["CARGO_BUILD_BUILD_DIR"] = str(tdir2)
+
+        if plugin is not None:
+            fhome = (suite_work / f"forge-home-{label}").resolve()
+            fhome.mkdir(parents=True, exist_ok=True)
+            os.chmod(fhome, 0o700)
+            fstore = fhome / "store"
+            for ve in (env1, env2):
+                ve["FORGE_HOME"] = str(fhome)
+                ve["FORGE_STORE"] = str(fstore)
+                ve["FORGE_BACKEND"] = str(plugin)
+
+        variant_meta[label] = {
+            "prefix_cmd": prefix_cmd,
+            "plugin": plugin,
+            "is_forge": plugin is not None,
+            "proj1": proj1,
+            "tdir1": tdir1,
+            "proj2": suite_work / f"proj-{label}-2",
+            "tdir2": tdir2,
+            "fhome": fhome,
+            "env1": env1,
+            "env2": env2,
+        }
+
+    def _order(labels: list[str], round_idx: int) -> list[str]:
+        if not labels:
+            return []
+        shift = round_idx % len(labels)
+        return labels[shift:] + labels[:shift]
+
+    def _run_sync_build(label: str) -> None:
+        meta = variant_meta[label]
+        res = run_timed(
+            meta["prefix_cmd"] + ["build", "--workspace"],
+            cwd=meta["proj1"],
+            env=meta["env1"],
+            timeout=timeout,
+        )
+        if meta["is_forge"]:
+            combined_out = "\n".join(p for p in (res.get("stderr") or "", res.get("stdout") or "") if p)
+            extra_fb_details[label].append(parse_forge_fallbacks(combined_out))
+
+    all_labels = [label for label, _, _ in variants]
+
+    # 1. cold-build: fresh workspace debug build
+    active_labels: list[str] = []
+    for label in all_labels:
+        meta = variant_meta[label]
+        res = run_timed(
+            meta["prefix_cmd"] + ["build", "--workspace"],
+            cwd=meta["proj1"],
+            env=meta["env1"],
+            timeout=timeout,
+        )
+        scenario_runs[label]["cold-build"].append(res)
+        cold_sum = summarize_timed_runs([res], check_fallbacks=meta["is_forge"])
+        if cold_sum["status"] == "ok":
+            active_labels.append(label)
+
+    # 2. noop: repeated no-op workspace builds (interleaved across variants)
+    for r in range(noop_runs):
+        for label in _order(active_labels, r):
+            meta = variant_meta[label]
+            res = run_timed(
+                meta["prefix_cmd"] + ["build", "--workspace"],
+                cwd=meta["proj1"],
+                env=meta["env1"],
+                timeout=timeout,
+            )
+            scenario_runs[label]["noop"].append(res)
+
+    # 3. second-checkout: fresh second clone built against warm FORGE_HOME store.
+    # Run right after cold-build + noop so checkout1_target, checkout2_target, and
+    # forge_home contain pure dev `build --workspace` artifacts for apples-to-apples
+    # CoW allocated-block accounting, then clean up checkout 2 to save runner disk space.
+    for label in active_labels:
+        meta = variant_meta[label]
+        proj2 = meta["proj2"]
+        copy_project_tree(src_dir, proj2, ignore_names=(".git",), ignore_root_only=("target",))
+        if shared_lock and not (proj2 / "Cargo.lock").is_file():
+            shutil.copy2(shared_lock, proj2 / "Cargo.lock")
+        res = run_timed(
+            meta["prefix_cmd"] + ["build", "--workspace"],
+            cwd=proj2,
+            env=meta["env2"],
+            timeout=timeout,
+        )
+        scenario_runs[label]["second-checkout"].append(res)
+        c1_disk = measure_disk_usage(meta["tdir1"])
+        c2_disk = measure_disk_usage(meta["tdir2"])
+        fh_disk = measure_disk_usage(meta["fhome"]) if meta["fhome"] is not None else None
+        combined_paths = [meta["tdir1"], meta["tdir2"]]
+        if meta["fhome"] is not None:
+            combined_paths.append(meta["fhome"])
+        second_checkout_disk[label] = {
+            "checkout1_target": c1_disk,
+            "checkout2_target": c2_disk,
+            "forge_home": fh_disk,
+            "combined": measure_disk_usage(combined_paths),
+        }
+        cleanup_directory(proj2)
+        cleanup_directory(meta["tdir2"])
+
+    # 4. edit-build-body: 1-line body-only edit (public/const interface unchanged), interleaved
+    for r in range(1, edit_runs + 1):
+        for label in active_labels:
+            _apply_poquelin_body_edit(variant_meta[label]["proj1"], orig_body_text, f"body-{r}")
+        for label in _order(active_labels, r - 1):
+            meta = variant_meta[label]
+            res = run_timed(
+                meta["prefix_cmd"] + ["build", "--workspace"],
+                cwd=meta["proj1"],
+                env=meta["env1"],
+                timeout=timeout,
+            )
+            scenario_runs[label]["edit-build-body"].append(res)
+
+    for label in active_labels:
+        (variant_meta[label]["proj1"] / POQUELIN_BODY_EDIT_REL_PATH).write_text(orig_body_text, encoding="utf-8")
+        _run_sync_build(label)
+
+    # 5. edit-build-iface: 1-line public const edit (triggers dependent crate rebuilds), interleaved
+    for r in range(1, edit_runs + 1):
+        for label in active_labels:
+            _apply_poquelin_iface_edit(variant_meta[label]["proj1"], orig_iface_text, r)
+        for label in _order(active_labels, r - 1):
+            meta = variant_meta[label]
+            res = run_timed(
+                meta["prefix_cmd"] + ["build", "--workspace"],
+                cwd=meta["proj1"],
+                env=meta["env1"],
+                timeout=timeout,
+            )
+            scenario_runs[label]["edit-build-iface"].append(res)
+
+    for label in active_labels:
+        (variant_meta[label]["proj1"] / POQUELIN_IFACE_EDIT_REL_PATH).write_text(orig_iface_text, encoding="utf-8")
+        _run_sync_build(label)
+
+    # 6. first-test-build: compile all workspace test binaries (--no-run)
+    for label in active_labels:
+        meta = variant_meta[label]
+        res = run_timed(
+            meta["prefix_cmd"] + ["test", "--workspace", "--no-run"],
+            cwd=meta["proj1"],
+            env=meta["env1"],
+            timeout=timeout,
+        )
+        scenario_runs[label]["first-test-build"].append(res)
+
+    # 7. edit-test-build: 1-line body edit + test --workspace --no-run, interleaved
+    for r in range(1, test_edit_runs + 1):
+        for label in active_labels:
+            _apply_poquelin_body_edit(variant_meta[label]["proj1"], orig_body_text, f"test-body-{r}")
+        for label in _order(active_labels, r - 1):
+            meta = variant_meta[label]
+            res = run_timed(
+                meta["prefix_cmd"] + ["test", "--workspace", "--no-run"],
+                cwd=meta["proj1"],
+                env=meta["env1"],
+                timeout=timeout,
+            )
+            scenario_runs[label]["edit-test-build"].append(res)
+
+    for label in active_labels:
+        (variant_meta[label]["proj1"] / POQUELIN_BODY_EDIT_REL_PATH).write_text(orig_body_text, encoding="utf-8")
+
+    # 8. release: build --release --workspace + release binary sizes
+    for label in active_labels:
+        meta = variant_meta[label]
+        res = run_timed(
+            meta["prefix_cmd"] + ["build", "--release", "--workspace"],
+            cwd=meta["proj1"],
+            env=meta["env1"],
+            timeout=timeout,
+        )
+        scenario_runs[label]["release"].append(res)
+        rel_sum = summarize_timed_runs([res], check_fallbacks=meta["is_forge"])
+        if rel_sum["status"] == "ok":
+            for bin_name in POQUELIN_RELEASE_BINARIES:
+                bpath = find_release_binary(meta["tdir1"], preferred_name=bin_name)
+                if bpath and bpath.is_file() and bpath.stem == bin_name:
+                    release_bins[label][bin_name] = {
+                        "binary_size_bytes": bpath.stat().st_size,
+                        "stripped_size_bytes": stripped_size_bytes(bpath, strip_scratch),
+                    }
+                else:
+                    release_bins[label][bin_name] = {
+                        "binary_size_bytes": None,
+                        "stripped_size_bytes": None,
+                    }
+
+    # Assemble per-variant results in canonical POQUELIN_SCENARIOS order.
+    results: dict[str, Any] = {}
+    for label, _, plugin in variants:
+        is_forge = plugin is not None
+        sc_map: dict[str, Any] = {}
+        all_fb_list: list[dict[str, Any]] = list(extra_fb_details[label])
+        fb_by_scenario: dict[str, dict[str, Any]] = {}
+        first_err: str | None = None
+        any_failed = False
+
+        for sc_name in POQUELIN_SCENARIOS:
+            runs = scenario_runs[label][sc_name]
+            if runs:
+                sc_sum = summarize_timed_runs(runs, check_fallbacks=is_forge)
+            else:
+                sc_sum = _skipped_poquelin_scenario("skipped after cold-build failure")
+            if sc_name == "second-checkout" and second_checkout_disk[label] is not None:
+                sc_sum["disk"] = second_checkout_disk[label]
+            sc_map[sc_name] = sc_sum
+
+            if is_forge:
+                fb_det = sc_sum["fallback_details"]
+                all_fb_list.append(fb_det)
+                if fb_det.get("count", 0) > 0 or fb_det.get("whole_build_fallback"):
+                    fb_by_scenario[sc_name] = fb_det
+            if sc_sum["status"] == "failed":
+                any_failed = True
+                if first_err is None:
+                    first_err = f"{sc_name}: {sc_sum.get('error') or 'failed'}"
+
+        merged_fb = merge_fallback_details(all_fb_list) if is_forge else {
+            "count": 0,
+            "whole_build_fallback": False,
+            "whole_build_reason": None,
+            "crates": [],
+        }
+        if merged_fb.get("whole_build_fallback"):
+            any_failed = True
+            if first_err is None:
+                first_err = (
+                    f"whole-build LLVM fallback: "
+                    f"{merged_fb.get('whole_build_reason') or 'compiling everything with LLVM'}"
+                )
+
+        results[label] = {
+            "status": "failed" if any_failed else "ok",
+            "scenarios": sc_map,
+            "release_binaries": release_bins[label],
+            "fallbacks": merged_fb["count"],
+            "whole_build_fallback": bool(merged_fb["whole_build_fallback"]),
+            "fallback_details": merged_fb,
+            "forge_fallback_warnings": {
+                "total_unique_crates": merged_fb["count"],
+                "whole_build_fallback": bool(merged_fb["whole_build_fallback"]),
+                "crates": merged_fb["crates"],
+                "by_scenario": fb_by_scenario,
+            },
+            "error": first_err,
+        }
+
+    overall_status = "ok"
+    if any(results[k]["status"] != "ok" for k in ("cargo", "baseline", "head")):
+        overall_status = "failed"
+
+    return {
+        "status": overall_status,
+        "repo_url": POQUELIN_REPO_URL,
+        "ref": poquelin_ref or "HEAD",
+        "toolchain": toolchain,
+        "scenarios": list(POQUELIN_SCENARIOS),
+        "config": {
+            "noop_runs": noop_runs,
+            "edit_runs": edit_runs,
+            "test_edit_runs": test_edit_runs,
+            "body_edit_file": POQUELIN_BODY_EDIT_REL_PATH,
+            "iface_edit_file": POQUELIN_IFACE_EDIT_REL_PATH,
+        },
+        "cargo": results["cargo"],
+        "baseline": results["baseline"],
+        "head": results["head"],
+    }
+
+
+# ---------------------------------------------------------------------------
 # Suite 5: top500 (crates.io top N crates, sharded, resumable, rolling cleanup)
 # ---------------------------------------------------------------------------
 
@@ -5023,6 +5665,142 @@ def analyze_report_findings(
                         base_samples=b.get("bun_build_samples_s"),
                         head_samples=h.get("bun_build_samples_s"),
                     )
+
+        # 3.5. poquelin (real-world multi-crate workflow suite)
+        poq = suites.get("poquelin")
+        if poq and poq.get("status") not in ("skipped", "error"):
+            c = poq.get("cargo") or {}
+            b = poq.get("baseline") or {}
+            h = poq.get("head") or {}
+            c_scs = c.get("scenarios") or {}
+            b_scs = b.get("scenarios") or {}
+            h_scs = h.get("scenarios") or {}
+            recorded_sc_failure = False
+
+            for sc_name in POQUELIN_SCENARIOS:
+                c_sc = c_scs.get(sc_name) or {}
+                b_sc = b_scs.get(sc_name) or {}
+                h_sc = h_scs.get(sc_name) or {}
+                if not h_sc and not b_sc and not c_sc:
+                    continue
+                c_sc_ok = _side_build_ok(c_sc)
+                b_sc_ok = _side_build_ok(b_sc)
+                h_sc_ok = _side_build_ok(h_sc)
+                if h_sc and not h_sc_ok:
+                    # Skip cascading skipped scenarios once cold-build failure is already flagged.
+                    if h_sc.get("status") == "skipped" and recorded_sc_failure:
+                        continue
+                    recorded_sc_failure = True
+                    head_st = _side_status_label(h_sc)
+                    base_st = _side_status_label(b_sc)
+                    if b_sc_ok:
+                        regressions.append(
+                            {
+                                "target": target,
+                                "suite": "poquelin",
+                                "metric": sc_name,
+                                "baseline": "ok",
+                                "head": head_st,
+                                "delta_pct": None,
+                                "severity": "failure",
+                                "detail": h_sc.get("error") or f"poquelin {sc_name} failed",
+                            }
+                        )
+                    elif c_sc_ok:
+                        regressions.append(
+                            {
+                                "target": target,
+                                "suite": "poquelin",
+                                "metric": sc_name,
+                                "baseline": base_st,
+                                "head": head_st,
+                                "delta_pct": None,
+                                "severity": "failure",
+                                "detail": f"head {sc_name} failed (cargo succeeded): {h_sc.get('error') or 'failed'}",
+                            }
+                        )
+                    else:
+                        regressions.append(
+                            {
+                                "target": target,
+                                "suite": "poquelin",
+                                "metric": f"{sc_name} (cargo + head failed)",
+                                "baseline": base_st,
+                                "head": head_st,
+                                "delta_pct": None,
+                                "severity": "external_failure",
+                                "detail": f"cargo + head failed: {h_sc.get('error') or c_sc.get('error') or 'failed'}",
+                            }
+                        )
+                if b_sc_ok and h_sc_ok:
+                    _check_timing(
+                        target,
+                        "poquelin",
+                        f"{sc_name} (wall)",
+                        b_sc.get("wall_median_s"),
+                        h_sc.get("wall_median_s"),
+                        base_samples=b_sc.get("wall_samples_s"),
+                        head_samples=h_sc.get("wall_samples_s"),
+                    )
+
+            c_ok, b_ok, h_ok = _side_build_ok(c), _side_build_ok(b), _side_build_ok(h)
+            if not h_ok and not recorded_sc_failure:
+                head_st = _side_status_label(h)
+                base_st = _side_status_label(b)
+                if b_ok or c_ok:
+                    regressions.append(
+                        {
+                            "target": target,
+                            "suite": "poquelin",
+                            "metric": "build",
+                            "baseline": "ok" if b_ok else base_st,
+                            "head": head_st,
+                            "delta_pct": None,
+                            "severity": "failure",
+                            "detail": h.get("error") or "poquelin build failed",
+                        }
+                    )
+                else:
+                    regressions.append(
+                        {
+                            "target": target,
+                            "suite": "poquelin",
+                            "metric": "build (cargo + head failed)",
+                            "baseline": base_st,
+                            "head": head_st,
+                            "delta_pct": None,
+                            "severity": "external_failure",
+                            "detail": f"cargo + head failed: {h.get('error') or c.get('error') or 'failed'}",
+                        }
+                    )
+
+            if b_ok and h_ok:
+                if int(h.get("fallbacks", 0)) > int(b.get("fallbacks", 0)):
+                    regressions.append(
+                        {
+                            "target": target,
+                            "suite": "poquelin",
+                            "metric": "LLVM fallbacks",
+                            "baseline": int(b.get("fallbacks", 0)),
+                            "head": int(h.get("fallbacks", 0)),
+                            "delta_pct": None,
+                            "severity": "regression",
+                            "detail": f"fallbacks increased {b.get('fallbacks', 0)} -> {h.get('fallbacks', 0)}",
+                        }
+                    )
+                b_rel_ok = _side_build_ok(b_scs.get("release"))
+                h_rel_ok = _side_build_ok(h_scs.get("release"))
+                if b_rel_ok and h_rel_ok:
+                    b_bins = b.get("release_binaries") or {}
+                    h_bins = h.get("release_binaries") or {}
+                    for bin_name in POQUELIN_RELEASE_BINARIES:
+                        _check_deterministic(
+                            target,
+                            "poquelin",
+                            f"{bin_name} binary size",
+                            (b_bins.get(bin_name) or {}).get("binary_size_bytes"),
+                            (h_bins.get(bin_name) or {}).get("binary_size_bytes"),
+                        )
 
         # 4. top500
         top = suites.get("top500")
@@ -6233,6 +7011,161 @@ def render_markdown(report: dict[str, Any], *, max_bytes: int = MAX_MARKDOWN_BYT
                             lines.append(f"- **{s_label} failed:** {escape_md_cell(s_obj.get('error'))}")
                     lines.append("")
 
+        # 3.5. poquelin (real-world multi-crate workflow suite)
+        poq = suites.get("poquelin")
+        if poq:
+            poq_tc = fmt_md_code(poq.get("toolchain") or "")
+            poq_ref_short = fmt_md_code(str(poq.get("ref") or "")[:10])
+            lines.append(f"### `poquelin` ({poq_tc}, {poq_ref_short})")
+            lines.append("")
+            if poq.get("status") == "skipped":
+                lines.append(f"_Skipped: {escape_md_cell(poq.get('reason', 'unavailable'))}_")
+                lines.append("")
+            elif poq.get("status") == "error":
+                lines.append(f"_Error: {escape_md_cell(poq.get('error', 'unexpected error'))}_")
+                lines.append("")
+            else:
+                c, b, h = poq["cargo"], poq["baseline"], poq["head"]
+                c_ok, b_ok, h_ok = _side_build_ok(c), _side_build_ok(b), _side_build_ok(h)
+                bh_ok = b_ok and h_ok
+                lines.append(
+                    f"| Scenario / Metric | `cargo` (LLVM) (wall / CPU) | `forge {base_label}` (wall / CPU) | "
+                    f"`forge {head_label}` (wall / CPU) | Head vs Cargo | Δ Head vs `{base_label}` |"
+                )
+                lines.append("|---|---:|---:|---:|---:|---:|")
+                if not (c_ok and b_ok and h_ok):
+                    lines.append(
+                        f"| Status | {_fmt_md_status(c)} | {_fmt_md_status(b)} | {_fmt_md_status(h)} | - | - |"
+                    )
+
+                def _fmt_poq_sc_cell(sc: dict[str, Any] | None) -> str:
+                    if not sc:
+                        return "-"
+                    st = sc.get("status")
+                    if st == "skipped":
+                        return "skipped"
+                    if not _side_build_ok(sc):
+                        if sc.get("whole_build_fallback"):
+                            return "**failed** (whole-build fallback)"
+                        ok_n = int(sc.get("runs_ok") or 0)
+                        tot_n = int(sc.get("runs_total") or 0)
+                        if tot_n > 1:
+                            return f"**failed** ({ok_n}/{tot_n} ok)"
+                        return "**failed**"
+                    w_str = _fmt_sec(sc.get("wall_median_s"))
+                    cpu_str = _fmt_sec(sc.get("cpu_median_s"))
+                    return f"{w_str} / {cpu_str}"
+
+                c_scs = c.get("scenarios") or {}
+                b_scs = b.get("scenarios") or {}
+                h_scs = h.get("scenarios") or {}
+                for sc_name in POQUELIN_SCENARIOS:
+                    c_sc = c_scs.get(sc_name) or {}
+                    b_sc = b_scs.get(sc_name) or {}
+                    h_sc = h_scs.get(sc_name) or {}
+                    c_sc_ok = _side_build_ok(c_sc)
+                    b_sc_ok = _side_build_ok(b_sc)
+                    h_sc_ok = _side_build_ok(h_sc)
+                    runs_n = max(
+                        int(c_sc.get("runs_total") or 0),
+                        int(b_sc.get("runs_total") or 0),
+                        int(h_sc.get("runs_total") or 0),
+                    )
+                    row_label = f"`{sc_name}` ({runs_n}x med)" if runs_n > 1 else f"`{sc_name}`"
+                    vs_cargo = (
+                        _fmt_speedup(c_sc.get("wall_median_s"), h_sc.get("wall_median_s"))
+                        if (c_sc_ok and h_sc_ok)
+                        else "-"
+                    )
+                    vs_base = (
+                        _fmt_timing_delta(
+                            h_sc.get("wall_median_s"),
+                            b_sc.get("wall_median_s"),
+                            max_reg,
+                            base_samples=b_sc.get("wall_samples_s"),
+                            head_samples=h_sc.get("wall_samples_s"),
+                            abs_noise_floor_s=noise_floor_s,
+                        )
+                        if (b_sc_ok and h_sc_ok)
+                        else "-"
+                    )
+                    lines.append(
+                        f"| {row_label} | {_fmt_poq_sc_cell(c_sc)} | {_fmt_poq_sc_cell(b_sc)} | "
+                        f"{_fmt_poq_sc_cell(h_sc)} | {vs_cargo} | {vs_base} |"
+                    )
+
+                def _fmt_poq_bin_cell(side: dict[str, Any], bin_name: str) -> str:
+                    info = (side.get("release_binaries") or {}).get(bin_name) or {}
+                    raw_b = info.get("binary_size_bytes")
+                    strip_b = info.get("stripped_size_bytes")
+                    if raw_b is None and strip_b is None:
+                        return "-"
+                    return f"{format_bytes(raw_b)} / {format_bytes(strip_b)}"
+
+                for bin_name in POQUELIN_RELEASE_BINARIES:
+                    c_sz = ((c.get("release_binaries") or {}).get(bin_name) or {}).get("binary_size_bytes")
+                    b_sz = ((b.get("release_binaries") or {}).get(bin_name) or {}).get("binary_size_bytes")
+                    h_sz = ((h.get("release_binaries") or {}).get(bin_name) or {}).get("binary_size_bytes")
+                    c_rel_ok = _side_build_ok(c_scs.get("release"))
+                    b_rel_ok = _side_build_ok(b_scs.get("release"))
+                    h_rel_ok = _side_build_ok(h_scs.get("release"))
+                    lines.append(
+                        f"| `{bin_name}` size (raw / stripped) | {_fmt_poq_bin_cell(c, bin_name)} | "
+                        f"{_fmt_poq_bin_cell(b, bin_name)} | {_fmt_poq_bin_cell(h, bin_name)} | "
+                        f"{_fmt_delta(h_sz, c_sz, 9999) if (c_rel_ok and h_rel_ok) else '-'} | "
+                        f"{_fmt_delta(h_sz, b_sz, max_reg) if (b_rel_ok and h_rel_ok) else '-'} |"
+                    )
+
+                def _fmt_poq_disk_cell(sc: dict[str, Any] | None, key: str) -> str:
+                    d = ((sc or {}).get("disk") or {}).get(key)
+                    if not isinstance(d, dict):
+                        return "-"
+                    return f"{format_bytes(d.get('allocated_bytes'))} / {format_bytes(d.get('apparent_bytes'))}"
+
+                c_sc2, b_sc2, h_sc2 = c_scs.get("second-checkout"), b_scs.get("second-checkout"), h_scs.get("second-checkout")
+                if any((x or {}).get("disk") for x in (c_sc2, b_sc2, h_sc2)):
+                    c_c2_alloc = (((c_sc2 or {}).get("disk") or {}).get("checkout2_target") or {}).get("allocated_bytes")
+                    b_c2_alloc = (((b_sc2 or {}).get("disk") or {}).get("checkout2_target") or {}).get("allocated_bytes")
+                    h_c2_alloc = (((h_sc2 or {}).get("disk") or {}).get("checkout2_target") or {}).get("allocated_bytes")
+                    lines.append(
+                        f"| 2nd checkout disk (alloc / apparent) | {_fmt_poq_disk_cell(c_sc2, 'checkout2_target')} | "
+                        f"{_fmt_poq_disk_cell(b_sc2, 'checkout2_target')} | {_fmt_poq_disk_cell(h_sc2, 'checkout2_target')} | "
+                        f"{_fmt_delta(h_c2_alloc, c_c2_alloc, 9999)} | {_fmt_delta(h_c2_alloc, b_c2_alloc, 9999)} |"
+                    )
+                    c_comb_alloc = (((c_sc2 or {}).get("disk") or {}).get("combined") or {}).get("allocated_bytes")
+                    b_comb_alloc = (((b_sc2 or {}).get("disk") or {}).get("combined") or {}).get("allocated_bytes")
+                    h_comb_alloc = (((h_sc2 or {}).get("disk") or {}).get("combined") or {}).get("allocated_bytes")
+                    lines.append(
+                        f"| Combined disk c1+c2+store (alloc / app) | {_fmt_poq_disk_cell(c_sc2, 'combined')} | "
+                        f"{_fmt_poq_disk_cell(b_sc2, 'combined')} | {_fmt_poq_disk_cell(h_sc2, 'combined')} | "
+                        f"{_fmt_delta(h_comb_alloc, c_comb_alloc, 9999)} | {_fmt_delta(h_comb_alloc, b_comb_alloc, 9999)} |"
+                    )
+
+                poq_fb_delta = f"{int(h.get('fallbacks', 0)) - int(b.get('fallbacks', 0)):+d}" if bh_ok else "-"
+                lines.append(
+                    f"| LLVM fallbacks (all scenarios) | 0 | {b.get('fallbacks', 0)} | {h.get('fallbacks', 0)} | - | {poq_fb_delta} |"
+                )
+                lines.append("")
+
+                poq_notes: list[str] = []
+                for s_label, s_obj, s_ok in (
+                    ("`cargo`", c, c_ok),
+                    (f"`forge {base_label}`", b, b_ok),
+                    (f"`forge {head_label}`", h, h_ok),
+                ):
+                    if not s_ok and s_obj.get("error"):
+                        poq_notes.append(f"- **{s_label} failed:** {escape_md_cell(s_obj.get('error'))}")
+                    fb_warn = s_obj.get("forge_fallback_warnings") or {}
+                    by_sc = fb_warn.get("by_scenario") or {}
+                    if by_sc:
+                        sc_list = ", ".join(
+                            f"{fmt_md_code(k)} ({v.get('count', 0)})" for k, v in by_sc.items()
+                        )
+                        poq_notes.append(f"- **{s_label} LLVM fallback warnings:** {sc_list}")
+                if poq_notes:
+                    lines.extend(poq_notes)
+                    lines.append("")
+
         # 4. top500
         top = suites.get("top500")
         if top:
@@ -6309,7 +7242,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(
         description="Unified 3-way Forge benchmark runner (cargo vs forge <baseline> vs forge <head>).",
     )
-    ap.add_argument("--only", "--suites", dest="suites", default="all", help="Comma-separated suites: programs,synbench,realworld,shopify,laravel,freya,bun,top500 or all")
+    ap.add_argument("--only", "--suites", dest="suites", default="all", help="Comma-separated suites: programs,synbench,realworld,shopify,laravel,freya,poquelin,bun,top500 or all")
     ap.add_argument("--fast", action="store_true", help="Shorthand for --only programs,synbench,realworld")
     ap.add_argument(
         "--shopify-profiles",
@@ -6327,7 +7260,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--build-only-to", default="", help="Build forge CLI + plugins into directory and write manifest.json, then exit")
     ap.add_argument("--extra-toolchains", default="", help="Comma-separated extra toolchains to build plugins for (e.g. 1.100.1)")
     ap.add_argument("--toolchain", default="", help="Primary toolchain (default: parsed from rust-toolchain.toml)")
-    ap.add_argument("--stable-toolchain", default=DEFAULT_STABLE_TOOLCHAIN, help=f"Stable toolchain for laravel/freya (default: {DEFAULT_STABLE_TOOLCHAIN})")
+    ap.add_argument("--stable-toolchain", default=DEFAULT_STABLE_TOOLCHAIN, help=f"Stable toolchain for laravel/freya/poquelin (default: {DEFAULT_STABLE_TOOLCHAIN})")
     ap.add_argument("--compare", default="", help="Optional comma-separated informational comparison compilers: cranelift,blaze")
     ap.add_argument("--blaze-bin", default="", help="Path to blaze binary when --compare includes blaze (default: PATH lookup)")
     ap.add_argument("--runtime-runs", type=int, default=DEFAULT_RUNTIME_RUNS, help=f"Number of interleaved runtime runs (default: {DEFAULT_RUNTIME_RUNS})")
@@ -6347,6 +7280,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--freya-dir", default="", help="Optional existing checkout of marc2332/freya")
     ap.add_argument("--freya-example", default=DEFAULT_FREYA_EXAMPLE, help=f"Freya example target (default: {DEFAULT_FREYA_EXAMPLE})")
     ap.add_argument("--skia-tarball", default="", help="Optional local Skia binaries tarball for Freya")
+    ap.add_argument("--poquelin-dir", default="", help="Optional existing checkout of poquelin")
+    ap.add_argument("--poquelin-ref", default=DEFAULT_POQUELIN_REF, help=f"Git ref/commit for poquelin (default: {DEFAULT_POQUELIN_REF[:12]}; empty for default branch HEAD)")
+    ap.add_argument("--poquelin-noop-runs", type=int, default=DEFAULT_POQUELIN_NOOP_RUNS, help=f"No-op build repetitions for poquelin (default: {DEFAULT_POQUELIN_NOOP_RUNS})")
+    ap.add_argument("--poquelin-edit-runs", type=int, default=DEFAULT_POQUELIN_EDIT_RUNS, help=f"Body/interface edit repetitions for poquelin (default: {DEFAULT_POQUELIN_EDIT_RUNS})")
+    ap.add_argument("--poquelin-test-edit-runs", type=int, default=DEFAULT_POQUELIN_TEST_EDIT_RUNS, help=f"Test edit-build repetitions for poquelin (default: {DEFAULT_POQUELIN_TEST_EDIT_RUNS})")
     ap.add_argument("--max-regression", type=float, default=DEFAULT_MAX_REGRESSION_PCT, help=f"Regression threshold pct (default: {DEFAULT_MAX_REGRESSION_PCT})")
     ap.add_argument("--fail-on-regression", action="store_true", help="Exit non-zero if any regression exceeds --max-regression")
     ap.add_argument("--json", dest="json_out", default="", help="Write JSON report to path")
@@ -6476,7 +7414,7 @@ def main(argv: list[str] | None = None) -> int:
                         **({"error": blaze_error} if blaze_error else {}),
                     }
 
-        needs_stable = any(s in suites for s in ("laravel", "freya"))
+        needs_stable = any(s in suites for s in ("laravel", "freya", "poquelin"))
         extra_tcs = [t.strip() for t in args.extra_toolchains.split(",") if t.strip()]
         if needs_stable and stable_tc not in extra_tcs and stable_tc != primary_tc:
             extra_tcs.append(stable_tc)
@@ -6672,6 +7610,22 @@ def main(argv: list[str] | None = None) -> int:
                 )
 
             _run_suite_safe("freya", _run_freya)
+
+        if "poquelin" in suites:
+            _run_suite_safe(
+                "poquelin",
+                lambda: run_poquelin_suite(
+                    work_dir,
+                    stable_tc,
+                    baseline_bundle,
+                    head_bundle,
+                    poquelin_dir=args.poquelin_dir or None,
+                    poquelin_ref=args.poquelin_ref or None,
+                    noop_runs=args.poquelin_noop_runs,
+                    edit_runs=args.poquelin_edit_runs,
+                    test_edit_runs=args.poquelin_test_edit_runs,
+                ),
+            )
 
         if "bun" in suites:
             _run_suite_safe(
