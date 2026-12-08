@@ -123,7 +123,7 @@ pub fn float_minmax_bits(ty: Type, a: u128, b: u128, maximum: bool) -> u128 {
         Type::F16 => (0x7c00, 0x200),
         Type::F32 => (f32::INFINITY.to_bits() as u128, 1 << 22),
         Type::F64 => (f64::INFINITY.to_bits() as u128, 1 << 51),
-        _ => unreachable!("floating-point min/max requires f32 or f64"),
+        _ => unreachable!("floating-point min/max requires f16, f32 or f64"),
     };
     let sign = 1 << (ty.bits() - 1);
     let mask = sign * 2 - 1;
