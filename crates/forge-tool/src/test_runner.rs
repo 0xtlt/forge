@@ -451,7 +451,11 @@ fn triple_of<'a>(binary: &Binary, targets: &'a [String], host: &'a str) -> &'a s
 /// build scripts linked from the target directory (`linked`), the
 /// binary's own directory, its profile's (`target/debug`, where `deps` is
 /// in the layout that has one), then the toolchain's for `triple` (a
-/// test may link `std` or the compiler dynamically).
+/// test may link `std` or the compiler dynamically). The inherited value of
+/// the platform's search-path variable (`PATH`, `DYLD_FALLBACK_LIBRARY_PATH`
+/// or `LD_LIBRARY_PATH`) is appended. On macOS without that variable, dyld's
+/// usual `$HOME/lib`, `/usr/local/lib` and `/usr/lib` fallback is appended
+/// instead.
 fn library_path(binary: &Binary, target_dir: Option<&Path>, linked: &[PathBuf], sysroot: Option<&Path>, triple: &str) -> (&'static str, OsString) {
     let var = if cfg!(windows) {
         "PATH"
