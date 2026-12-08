@@ -61,6 +61,13 @@ pub fn cleanup_blocks(f: &Function) -> Vec<bool> {
     pad
 }
 
+/// Does `f` catch: has it a call that unwinds to a catch pad?
+pub fn catches(f: &Function) -> bool {
+    f.layout.iter().any(|&b| {
+        f.blocks[b.index()].insts.last().is_some_and(|&t| matches!(f.insts[t.index()], InstData::Invoke { catch: true, .. }))
+    })
+}
+
 /// Is an instruction left between an invoking call and its `invoke`?
 pub fn has_invoke_tail(f: &Function) -> bool {
     f.layout.iter().any(|&b| {

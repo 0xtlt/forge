@@ -331,7 +331,8 @@ impl FunctionCache {
                 | ((d.personality.is_some() as u8) << 3)
                 | ((d.ptr_32 as u8) << 4)
                 | ((d.wasm_simd as u8) << 5)
-                | ((d.commute_float_nans as u8) << 6);
+                | ((d.commute_float_nans as u8) << 6)
+                | ((d.msvc_eh as u8) << 7);
             w.u8(flags);
             if let Some(p) = d.personality {
                 w.varu32(p.0);

@@ -13592,3 +13592,229 @@ block4:
     let f = m.body(id).unwrap();
     assert!(f.invoking_call(f.entry_block().unwrap()).is_some(), "{t}");
 }
+
+#[test]
+fn msvc_cleanups_resume_into_catch_pads_and_handlers_still_jump() {
+    // block2 is a cleanup that resumes into the catch pad block4; block5
+    // is a handler (an inlined cleanup under a catching call) resuming
+    // into the same pad. With MSVC funclets the cleanup keeps its resume.
+    let src = r#"
+unwind
+decl @__forge_test_throw(i64) import cold
+decl @_Unwind_Resume(ptr) import cold
+decl @sink(i64) import nounwind
+func @f(i64) -> i64 export {
+block0(v0: i64):
+  v10 = iconst.i64 1
+  v11 = band v0, v10
+  call @__forge_test_throw(v11)
+  invoke block1, unwind block2
+block1:
+  v12 = iconst.i64 2
+  v13 = band v0, v12
+  call @__forge_test_throw(v13)
+  invoke block6, catch block5
+block6:
+  return v0
+block2: cold
+  v1 = landingpad
+  call @sink(v0)
+  call @_Unwind_Resume(v1)
+  invoke block3, catch block4
+block5: cold
+  v5 = landingpad
+  call @sink(v13)
+  call @_Unwind_Resume(v5)
+  invoke block3, catch block4
+block3: cold
+  trap 1
+block4: cold
+  v2 = landingpad
+  v3 = iconst.i64 -1
+  return v3
+}
+"#;
+    let runs: Vec<_> = (0..4).map(|x| ("f", vec![Val::i64(x)])).collect();
+    for msvc in [false, true] {
+        let mut m = parse(src);
+        m.decls.msvc_eh = msvc;
+        let decls = m.decls.clone();
+        let cx = PassCtx { decls: &decls, level: OptLevel::O2, attrs: None };
+        let f = m.bodies.iter_mut().flatten().next().unwrap();
+        assert!(crate::cfg_simplify::chain_resumes(f, &cx));
+        forge_ir::verify::verify_function(f, Some(&decls)).unwrap();
+        check_runs(src, &m, &runs);
+        let t = text(&m, "f");
+        assert_eq!(t.matches("call @_Unwind_Resume").count(), usize::from(msvc), "msvc: {msvc}\n{t}");
+    }
+}
+
+#[test]
+fn msvc_catching_bodies_stay_out_of_cleanup_code() {
+    let src = r#"
+unwind
+decl @__forge_test_throw(i64) import cold
+decl @_Unwind_Resume(ptr) import cold
+decl @sink(i64) import nounwind
+func @guard(i64) -> i64 local alwaysinline {
+block0(v0: i64):
+  call @__forge_test_throw(v0)
+  invoke block1, catch block2
+block1:
+  return v0
+block2: cold
+  v1 = landingpad
+  v2 = iconst.i64 -1
+  return v2
+}
+func @f(i64) -> i64 export {
+block0(v0: i64):
+  v10 = iconst.i64 1
+  v11 = band v0, v10
+  call @__forge_test_throw(v11)
+  invoke block1, unwind block2
+block1:
+  v4 = call @guard(v0)
+  return v4
+block2: cold
+  v1 = landingpad
+  v12 = iconst.i64 2
+  v13 = band v0, v12
+  v3 = call @guard(v13)
+  call @sink(v3)
+  call @_Unwind_Resume(v1)
+  trap 1
+}
+"#;
+    let runs: Vec<_> = (0..4).map(|x| ("f", vec![Val::i64(x)])).collect();
+    for (triple, msvc) in [("x86_64-pc-windows-gnu", false), ("x86_64-pc-windows-msvc", true)] {
+        let mut m = parse(src);
+        crate::optimize_module_hooked_for_target(&mut m, OptLevel::O2, None, triple, crate::InlinePolicy::Default);
+        assert_eq!(m.decls.msvc_eh, msvc);
+        forge_ir::verify::verify_module(&m).unwrap();
+        check_runs(src, &m, &runs);
+        let t = text(&m, "f");
+        // The call in normal code is inlined either way.
+        assert_eq!(t.matches("call @guard").count(), usize::from(msvc), "msvc: {msvc}\n{t}");
+    }
+}
+
+#[test]
+fn msvc_cleanup_inside_catch_handler_resumes_into_nested_catch() {
+    // block2 is a catch handler whose invoke unwinds to cleanup block4, which
+    // resumes into a nested catch pad block6. With MSVC funclets the cleanup
+    // keeps its resume through full optimization rather than jumping directly
+    // into block6.
+    let src = r#"
+unwind
+decl @__forge_test_throw(i64) import cold
+decl @_Unwind_Resume(ptr) import cold
+decl @sink(i64) import nounwind
+func @f(i64) -> i64 export {
+block0(v0: i64):
+  v10 = iconst.i64 1
+  v11 = band v0, v10
+  call @__forge_test_throw(v11)
+  invoke block1, catch block2
+block1:
+  return v0
+block2: cold
+  v1 = landingpad
+  v12 = iconst.i64 2
+  v13 = band v0, v12
+  call @__forge_test_throw(v13)
+  invoke block3, unwind block4
+block3: cold
+  v2 = iconst.i64 -1
+  return v2
+block4: cold
+  v3 = landingpad
+  call @sink(v0)
+  call @_Unwind_Resume(v3)
+  invoke block5, catch block6
+block5: cold
+  trap 1
+block6: cold
+  v4 = landingpad
+  v5 = iconst.i64 -2
+  return v5
+}
+"#;
+    let runs: Vec<_> = (0..4).map(|x| ("f", vec![Val::i64(x)])).collect();
+    for (triple, msvc) in [("x86_64-pc-windows-gnu", false), ("x86_64-pc-windows-msvc", true)] {
+        let mut m = parse(src);
+        crate::optimize_module_hooked_for_target(&mut m, OptLevel::O2, None, triple, crate::InlinePolicy::Default);
+        assert_eq!(m.decls.msvc_eh, msvc);
+        forge_ir::verify::verify_module(&m).unwrap();
+        check_runs(src, &m, &runs);
+        let t = text(&m, "f");
+        assert_eq!(t.matches("call @_Unwind_Resume").count(), usize::from(msvc), "msvc: {msvc}\n{t}");
+    }
+}
+
+#[test]
+fn msvc_catching_bodies_stay_out_of_transitive_cleanup_code() {
+    // @outer's cleanup calls @mid, which calls catching @guard. After @guard
+    // inlines into @mid (or if @mid were inlined first), MSVC keeps the
+    // catching call out of @outer's cleanup code.
+    let src = r#"
+unwind
+decl @__forge_test_throw(i64) import cold
+decl @_Unwind_Resume(ptr) import cold
+decl @sink(i64) import nounwind
+func @guard(i64) -> i64 local alwaysinline {
+block0(v0: i64):
+  call @__forge_test_throw(v0)
+  invoke block1, catch block2
+block1:
+  return v0
+block2: cold
+  v1 = landingpad
+  v2 = iconst.i64 -1
+  return v2
+}
+func @mid(i64) -> i64 local alwaysinline {
+block0(v0: i64):
+  v1 = call @guard(v0)
+  v2 = iconst.i64 1
+  v3 = iadd v1, v2
+  return v3
+}
+func @outer(i64) -> i64 export {
+block0(v0: i64):
+  v10 = iconst.i64 1
+  v11 = band v0, v10
+  call @__forge_test_throw(v11)
+  invoke block1, unwind block2
+block1:
+  v4 = call @mid(v0)
+  return v4
+block2: cold
+  v1 = landingpad
+  v12 = iconst.i64 2
+  v13 = band v0, v12
+  v3 = call @mid(v13)
+  call @sink(v3)
+  call @_Unwind_Resume(v1)
+  trap 1
+}
+"#;
+    let runs: Vec<_> = (0..4).map(|x| ("outer", vec![Val::i64(x)])).collect();
+    for (triple, msvc) in [("x86_64-pc-windows-gnu", false), ("x86_64-pc-windows-msvc", true)] {
+        let mut m = parse(src);
+        crate::optimize_module_hooked_for_target(&mut m, OptLevel::O2, None, triple, crate::InlinePolicy::Default);
+        assert_eq!(m.decls.msvc_eh, msvc);
+        forge_ir::verify::verify_module(&m).unwrap();
+        check_runs(src, &m, &runs);
+        let f = m.body(m.decls.func_by_name("outer").unwrap()).unwrap();
+        let pad = forge_ir::unwind::cleanup_blocks(f);
+        let catch_in_cleanup = f.layout.iter().any(|&b| {
+            pad.get(b.index()).copied().unwrap_or(false)
+                && f.terminator(b).is_some_and(|t| matches!(f.inst(t), InstData::Invoke { catch: true, .. }))
+        });
+        let t = text(&m, "outer");
+        assert_eq!(catch_in_cleanup, !msvc, "msvc: {msvc}\n{t}");
+        let kept_calls = t.matches("call @mid").count() + t.matches("call @guard").count();
+        assert_eq!(kept_calls, usize::from(msvc), "msvc: {msvc}\n{t}");
+    }
+}
