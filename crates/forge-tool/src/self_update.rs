@@ -40,7 +40,7 @@ pub struct BuildInfo {
     /// The release tag (`v0.1.0`, `nightly`), or `v<crate version>` for a local build.
     pub version: String,
     pub git_sha: Option<String>,
-    /// `stable`, `nightly`, or `dev` for a local build.
+    /// `stable`, `nightly`, `nix`, or `dev` for a local build.
     pub channel: String,
     /// The rustc nightly the backend is built with (`rust-toolchain.toml`).
     pub toolchain: Option<String>,
@@ -302,6 +302,10 @@ pub fn cmd(args: &[String]) -> i32 {
 }
 
 fn run(opts: &Options) -> Result<(), String> {
+    let current = BuildInfo::current();
+    if current.channel == "nix" {
+        return Err("this Forge build is managed by Nix. Run `nix profile upgrade forge` or update the Forge input in your flake.".into());
+    }
     if crate::front::offline_mode() {
         return Err("disabled because FORGE_OFFLINE is set (network access is blocked)".into());
     }
@@ -313,7 +317,6 @@ fn run(opts: &Options) -> Result<(), String> {
     if !RELEASE_TARGETS.contains(&target) {
         return Err(format!("no prebuilt release for {target}: build Forge from source (see README.md)"));
     }
-    let current = BuildInfo::current();
     let tag = match &opts.request {
         Request::Latest => latest_tag(&repo)?,
         Request::Nightly => NIGHTLY.to_string(),
