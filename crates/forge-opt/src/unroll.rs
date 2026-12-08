@@ -2,9 +2,10 @@
 //!
 //! Handles loops whose only exit is the header's `brif` on
 //! `icmp cc i, N` (either operand order), where `i` is a header param that
-//! starts at a constant and is advanced by `iadd i, step` (constant) on every
-//! back edge, and `N` is a constant. The trip count is found by simulating
-//! the induction variable (bounded). The loop body is cloned once per
+//! starts at a constant and every back edge advances it by the same constant
+//! `iadd`/`isub`, `imul`, `ishl`, `ushr`, or `sshr` step (including the value
+//! result of checked add/sub), and `N` is a constant. The trip count is found
+//! by simulating the induction variable (bounded). The loop body is cloned once per
 //! iteration (back edges go to the next copy's header) followed by a final
 //! header copy that jumps to the exit; constant folding and CFG
 //! simplification then clean up the copies.
