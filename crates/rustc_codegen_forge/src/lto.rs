@@ -997,12 +997,15 @@ fn auto_target(target: &rustc_target::spec::Target) -> bool {
 
 /// Targets where the frontend can also defer native rlib code generation.
 fn deferred_target(target: &rustc_target::spec::Target) -> bool {
+    use rustc_abi::Endian;
     use rustc_target::spec::{Arch, Env, Os};
     target.is_like_darwin
         || crate::is_win64(target)
         || (matches!(target.os, Os::Linux)
             && matches!(target.env, Env::Gnu | Env::Musl)
-            && matches!(target.arch, Arch::AArch64 | Arch::X86_64))
+            && matches!(target.arch, Arch::AArch64 | Arch::X86_64)
+            && target.pointer_width == 64
+            && target.endian == Endian::Little)
 }
 
 fn sidecar(rlib: &Path) -> PathBuf {
@@ -1174,10 +1177,10 @@ pub(crate) fn role(tcx: TyCtxt<'_>) -> Role {
 // Only when `forge`'s wrapper says so for this unit (`__FORGE_LAZY_LIB`):
 // it knows that no crate compiled by another backend can link the rlib
 // (proc-macros and build scripts are LLVM's; see its
-// `Invocation::deferred_side`). So not under plain cargo, not when the mode
-// is asked for by name (`FORGE_LTO=1`), not for host code, and
-// `FORGE_LAZY_LIBS=0` turns it off. Nor when the same compilation makes
-// another form of the library, or the object itself is asked for
+// `Invocation::deferred_side`). Enabled under `FORGE_LTO=auto` (unless
+// `FORGE_LAZY_LIBS=0`) or under `FORGE_LTO=1` when `FORGE_LAZY_LIBS=1`;
+// never under plain cargo or for host code. Nor when the same compilation
+// makes another form of the library, or the object itself is asked for
 // (`--emit=obj`).
 
 /// The marker symbol of this library's stub object, when its native code
@@ -1195,11 +1198,14 @@ pub(crate) fn stub() -> Option<String> {
     STUB.lock().unwrap().clone()
 }
 
+fn deferred_mode_allows(auto_mode: bool, enabled_mode: bool, lazy_env: Option<&str>) -> bool {
+    (auto_mode && lazy_env != Some("0")) || (enabled_mode && lazy_env == Some("1"))
+}
+
 fn deferred_library(tcx: TyCtxt<'_>) -> bool {
     use rustc_session::config::OutputType;
     let lazy_env = std::env::var("FORGE_LAZY_LIBS").ok();
-    let mode_allows = (auto() && lazy_env.as_deref() != Some("0"))
-        || (enabled() && lazy_env.as_deref() == Some("1"));
+    let mode_allows = deferred_mode_allows(auto(), enabled(), lazy_env.as_deref());
     mode_allows
         && deferred_target(&tcx.sess.target)
         && std::env::var_os("__FORGE_LAZY_LIB").is_some()
@@ -2690,6 +2696,20 @@ fn cached_object_requires_the_whole_file() {
             assert!(!complete_object(&bytes[..end]), "{format:?} accepted {end}/{} bytes", bytes.len());
         }
     }
+}
+
+#[test]
+fn deferred_library_mode_allows_auto_and_explicit_lazy_opt_in() {
+    assert!(deferred_mode_allows(true, false, None));
+    assert!(deferred_mode_allows(true, false, Some("1")));
+    assert!(!deferred_mode_allows(true, false, Some("0")));
+
+    assert!(deferred_mode_allows(false, true, Some("1")));
+    assert!(!deferred_mode_allows(false, true, None));
+    assert!(!deferred_mode_allows(false, true, Some("0")));
+
+    assert!(!deferred_mode_allows(false, false, None));
+    assert!(!deferred_mode_allows(false, false, Some("1")));
 }
 
 #[test]

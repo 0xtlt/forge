@@ -86,6 +86,15 @@ jobs:
           cargo test --locked -p rustc_codegen_forge --lib -- lto::
           sh tests/run_forge_lto_cli.sh "${FORGE_BACKEND}"
 
+      - name: Run deferred-library end-to-end tests on Linux
+        if: matrix.target == 'x86_64-unknown-linux-gnu' || matrix.target == 'aarch64-unknown-linux-gnu'
+        run: |
+          set -eu
+          cargo build --release --locked -p forge-tool --target-dir target-plugin
+          sh tests/run_forge_lazy_libs.sh \
+            "$PWD/target-plugin/release/forge" \
+            "$PWD/target-plugin/release/${{ matrix.plugin }}"
+
       - name: Install stable toolchains (1.100.1, 1.99.1)
         run: |
           rustup toolchain install 1.100.1 --profile minimal --component rustc-dev,llvm-tools,rust-src

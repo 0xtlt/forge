@@ -242,10 +242,36 @@ fn profile_opt_level_nonzero(table: &toml_edit::Item) -> bool {
     opt.as_str().is_some_and(|s| s != "0")
 }
 
+/// Extract the package name from a Cargo `[profile.<name>.package.<spec>]` key
+/// (e.g. `serde`, `serde@1.0`, `serde:1.0`, `registry+https://...#serde@1.0`,
+/// or `https://example.com/foo#1.0`).
+fn profile_package_name(spec: &str) -> &str {
+    let spec = match spec.split_once('#') {
+        Some((url, frag)) => {
+            if frag.as_bytes().first().is_some_and(u8::is_ascii_digit) {
+                url.rsplit('/').next().unwrap_or(url)
+            } else {
+                frag
+            }
+        }
+        None => spec.rsplit('/').next().unwrap_or(spec),
+    };
+    spec.split(['@', ':']).next().unwrap_or(spec)
+}
+
+fn is_deferred_target(t: &str) -> bool {
+    t.contains("-apple-")
+        || (t.starts_with("x86_64-") && t.contains("-windows-"))
+        || ((t.starts_with("x86_64-") || t.starts_with("aarch64-"))
+            && (t.ends_with("-linux-gnu") || t.ends_with("-linux-musl")))
+}
+
 fn profile_settings<'a>(manifest: Option<&'a toml_edit::Document<impl AsRef<str>>>, mut name: &'a str) -> Profile<'a> {
     let profiles = manifest.and_then(|doc| doc.get("profile"));
     let mut settings = Profile::default();
     let mut release = None;
+    let mut seen_opt: HashSet<String> = HashSet::new();
+    let mut seen_wildcard = false;
     for _ in 0..8 {
         release = release.or(match name {
             "release" | "bench" => Some(true),
@@ -259,20 +285,28 @@ fn profile_settings<'a>(manifest: Option<&'a toml_edit::Document<impl AsRef<str>
             lto.as_str().or_else(|| lto.as_bool().map(|b| if b { "true" } else { "false" }))
         });
         if let Some(pkgs) = profile.get("package").and_then(|p| p.as_table()) {
+            let mut level_seen: Vec<String> = Vec::new();
             for (spec, item) in pkgs.iter() {
-                if !profile_opt_level_nonzero(item) {
+                if item.get("opt-level").is_none() {
                     continue;
                 }
+                let nonzero = profile_opt_level_nonzero(item);
                 if spec == "*" {
-                    settings.eager_all = true;
+                    if !seen_wildcard {
+                        seen_wildcard = true;
+                        settings.eager_all = nonzero;
+                    }
                 } else {
-                    let pkg = spec.rsplit('/').next().unwrap_or(spec);
-                    let pkg = pkg.split(['@', ':']).next().unwrap_or(pkg);
-                    if !pkg.is_empty() {
-                        settings.eager_crates.push(pkg.to_owned());
+                    let pkg = profile_package_name(spec);
+                    if !pkg.is_empty() && !seen_opt.contains(pkg) {
+                        level_seen.push(pkg.to_owned());
+                        if nonzero {
+                            settings.eager_crates.push(pkg.to_owned());
+                        }
                     }
                 }
             }
+            seen_opt.extend(level_seen);
         }
         let Some(parent) = profile.get("inherits").and_then(|v| v.as_str()) else { break };
         name = parent;
@@ -4029,13 +4063,6 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, install_bins: bool) -> CargoRun
             }
             cmd.env_remove("__FORGE_EAGER_CRATES");
             let lto_mode = cmd.get_envs().find(|(k, _)| *k == "FORGE_LTO").and_then(|(_, v)| v.map(OsStr::to_owned)).or_else(|| std::env::var_os("FORGE_LTO"));
-            let is_deferred_target = |t: &str| {
-                t.contains("-apple-")
-                    || t == crate::wrapper::WINDOWS_MSVC
-                    || t == "x86_64-pc-windows-gnu"
-                    || ((t.starts_with("x86_64-") || t.starts_with("aarch64-"))
-                        && (t.ends_with("-linux-gnu") || t.ends_with("-linux-musl")))
-            };
             let has_deferred_target = if targets.is_empty() {
                 is_deferred_target(tc.host())
             } else {
@@ -6257,5 +6284,83 @@ mod tests {
         assert_eq!(read_rustc_wrapper(dirs(), None, None), Err(()));
 
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn profile_settings_parses_eager_crates_specs_and_inheritance() {
+        let toml = r#"
+[profile.parent]
+lto = "thin"
+[profile.parent.package.syn]
+opt-level = 3
+[profile.parent.package."proc-macro2@1.0"]
+opt-level = "s"
+[profile.parent.package."quote:1.0.35"]
+opt-level = 2
+[profile.parent.package."registry+https://github.com/rust-lang/crates.io-index#serde@1.0"]
+opt-level = 3
+[profile.parent.package."https://example.com/foo#1.2.3"]
+opt-level = 1
+[profile.parent.package.kept_zero]
+opt-level = 0
+[profile.parent.package.reset_by_child]
+opt-level = 3
+
+[profile.child]
+inherits = "parent"
+[profile.child.package.reset_by_child]
+opt-level = 0
+[profile.child.package.syn]
+debug = true
+
+[profile.wild-parent]
+[profile.wild-parent.package."*"]
+opt-level = 3
+
+[profile.wild-child]
+inherits = "wild-parent"
+[profile.wild-child.package."*"]
+opt-level = 0
+"#;
+        let doc: toml_edit::Document<String> = toml.parse().unwrap();
+
+        let parent = profile_settings(Some(&doc), "parent");
+        assert_eq!(parent.lto, Some("thin"));
+        assert!(!parent.eager_all);
+        assert_eq!(parent.eager_crates, vec!["foo", "proc-macro2", "quote", "reset_by_child", "serde", "syn"]);
+
+        let child = profile_settings(Some(&doc), "child");
+        assert_eq!(child.lto, Some("thin"));
+        assert!(!child.eager_all);
+        assert_eq!(child.eager_crates, vec!["foo", "proc-macro2", "quote", "serde", "syn"]);
+
+        let wild_parent = profile_settings(Some(&doc), "wild-parent");
+        assert!(wild_parent.eager_all);
+        let wild_child = profile_settings(Some(&doc), "wild-child");
+        assert!(!wild_child.eager_all);
+
+        for yes in [
+            "aarch64-apple-darwin",
+            "x86_64-apple-darwin",
+            "x86_64-unknown-linux-gnu",
+            "x86_64-unknown-linux-musl",
+            "aarch64-unknown-linux-gnu",
+            "aarch64-unknown-linux-musl",
+            "x86_64-pc-windows-msvc",
+            "x86_64-pc-windows-gnu",
+            "x86_64-pc-windows-gnullvm",
+            "x86_64-uwp-windows-msvc",
+        ] {
+            assert!(is_deferred_target(yes), "expected deferred target: {yes}");
+        }
+        for no in [
+            "x86_64-unknown-linux-gnux32",
+            "aarch64_be-unknown-linux-gnu",
+            "aarch64-unknown-linux-gnu_ilp32",
+            "wasm32-unknown-unknown",
+            "riscv64gc-unknown-linux-gnu",
+        ] {
+            assert!(!is_deferred_target(no), "unexpected deferred target: {no}");
+        }
     }
 }
