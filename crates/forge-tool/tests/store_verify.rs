@@ -99,3 +99,43 @@ fn verify_fails_on_a_shard_it_cannot_read() {
     fs::set_permissions(&shard, fs::Permissions::from_mode(0o755)).unwrap();
     fs::remove_dir_all(home).unwrap();
 }
+
+#[test]
+fn verify_missing_optional_incremental_blob_quarantines_only_incr_record() {
+    let home = fixture_named("missing-incr-blob");
+    let k1 = "a".repeat(64);
+    let k2 = "b".repeat(64);
+    let missing_sha = "9".repeat(64);
+    let incr_record = home.join("store/v2/incr/aa").join(&k1).join(&k2);
+    fs::create_dir_all(incr_record.parent().unwrap()).unwrap();
+    fs::write(
+        &incr_record,
+        format!(
+            "forge-incr\t1\ncrate-dir\tx-1abc\nsession-dir\ts-1000-2000-abcdef\nfile\t{missing_sha}\t42\tdep-graph.bin\nend\n"
+        ),
+    )
+    .unwrap();
+    let unit_manifest = home.join("store/v2/units/aa").join(&k1).join(&k2);
+    assert!(unit_manifest.is_file());
+
+    // Dry-run reports the broken incremental record without modifying anything.
+    let dry = forge(&home, &["verify", "--dry-run"]);
+    assert_eq!(dry.status.code(), Some(1), "{}", text(&dry));
+    assert!(text(&dry).contains("incremental file dep-graph.bin is missing or damaged (found)"), "{}", text(&dry));
+    assert!(text(&dry).contains("1 units verified, 0 damaged"), "{}", text(&dry));
+    assert!(incr_record.is_file() && unit_manifest.is_file());
+
+    // Live verify quarantines ONLY the `v2/incr/` record and keeps `v2/units/` intact!
+    let fix = forge(&home, &["verify"]);
+    assert_eq!(fix.status.code(), Some(1), "{}", text(&fix));
+    assert!(text(&fix).contains("1 units verified, 0 damaged"), "{}", text(&fix));
+    assert!(text(&fix).contains("1 quarantined"), "{}", text(&fix));
+    assert!(!incr_record.exists(), "broken v2/incr record must be quarantined");
+    assert!(unit_manifest.is_file(), "parent compiled unit in v2/units/ must remain intact");
+
+    // Re-verifying is now clean with the compiled unit still valid.
+    let clean = forge(&home, &["verify"]);
+    assert!(clean.status.success(), "{}", text(&clean));
+    assert!(text(&clean).contains("1 files verified, 0 damaged; 1 units verified, 0 damaged"), "{}", text(&clean));
+    fs::remove_dir_all(home).unwrap();
+}

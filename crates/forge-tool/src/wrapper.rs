@@ -222,6 +222,12 @@ pub struct Ctx {
     /// passes `-Zcodegen-backend=...` (when compiling with a stable toolchain
     /// that matches a Forge plugin).
     pub rustc_bootstrap: bool,
+    /// Active toolchain is a nightly / dev `rustc` (`__FORGE_RUSTC_NIGHTLY`),
+    /// which accepts `-Zremap-cwd-prefix` without `RUSTC_BOOTSTRAP=1`.
+    pub rustc_nightly: bool,
+    /// Front-end allows `-Zremap-cwd-prefix` for portable workspace incremental
+    /// sessions (unset when `RUSTC_BOOTSTRAP=-1` or in unit-test fixtures).
+    pub allow_unstable_remap: bool,
     /// Toolchain sysroot (`__FORGE_SYSROOT`), used to locate rustup's bundled
     /// `gcc-ld/ld.lld` on native Linux GNU hosts.
     pub sysroot: Option<PathBuf>,
@@ -249,7 +255,31 @@ pub(crate) fn rustc_bootstrap_disabled() -> bool {
     std::env::var("RUSTC_BOOTSTRAP").as_deref() == Ok("-1")
 }
 
+fn parse_bool_opt_in(v: &str) -> bool {
+    let v = v.trim();
+    v == "1"
+        || v.eq_ignore_ascii_case("true")
+        || v.eq_ignore_ascii_case("yes")
+        || v.eq_ignore_ascii_case("on")
+}
+
+/// Whether portable cross-worktree incremental session caching is enabled
+/// (opt-in, OFF by default; enable with `FORGE_STORE_INCREMENTAL=1|true|yes|on`).
+pub(crate) fn store_incremental_enabled() -> bool {
+    std::env::var("FORGE_STORE_INCREMENTAL").is_ok_and(|v| parse_bool_opt_in(&v))
+}
+
 impl Ctx {
+    /// Only allow `-Zremap-cwd-prefix` when `rustc` is nightly OR when Forge is
+    /// already enabling `RUSTC_BOOTSTRAP=1` for its own codegen backend.
+    /// Ordinary stable `--llvm` builds must never inject `RUSTC_BOOTSTRAP=1`.
+    fn can_use_remap_cwd_prefix(&self, uses_forge: bool) -> bool {
+        if rustc_bootstrap_disabled() || !self.allow_unstable_remap {
+            return false;
+        }
+        self.rustc_nightly || (uses_forge && self.rustc_bootstrap)
+    }
+
     pub fn from_env() -> Option<Ctx> {
         let var = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
         let bootstrap_disabled = rustc_bootstrap_disabled();
@@ -270,6 +300,8 @@ impl Ctx {
             workspace_root: var("__FORGE_WORKSPACE_ROOT").map(PathBuf::from),
             cold: var("__FORGE_COLD_TARGET").is_some(),
             rustc_bootstrap: !bootstrap_disabled && var("__FORGE_RUSTC_BOOTSTRAP").is_some(),
+            rustc_nightly: var("__FORGE_RUSTC_NIGHTLY").is_some(),
+            allow_unstable_remap: !bootstrap_disabled && var("__FORGE_ALLOW_UNSTABLE_REMAP").is_some(),
             sysroot: var("__FORGE_SYSROOT").map(PathBuf::from),
             no_lld: match var("__FORGE_NO_LLD").as_deref() {
                 Some("disable-rustc") => NoLld::DisableRustc,
@@ -481,6 +513,16 @@ impl<'a> Invocation<'a> {
     fn has_explicit_codegen_backend(&self) -> bool {
         self.hashed.iter().any(|(flag, value)| {
             *flag == "-Z" && same_flag_name(value.split_once('=').map_or(*value, |(name, _)| name), "codegen-backend")
+        })
+    }
+
+    fn input_is_relative(&self) -> bool {
+        self.hashed.iter().any(|&(flag, value)| flag == "input" && Path::new(value).is_relative())
+    }
+
+    fn has_explicit_lto(&self) -> bool {
+        codegen_options(self.hashed.iter().copied()).any(|(key, val)| {
+            key == "lto" && !matches!(val, Some("false" | "off" | "no" | "n"))
         })
     }
 
@@ -825,8 +867,18 @@ impl Workspace {
     /// the package and the working directory are below the root, and
     /// nobody else decides how paths are written.
     fn of(ctx: &Ctx, inv: &Invocation, cwd: &Path, manifest_dir: Option<&str>) -> Option<Workspace> {
+        if inv.uncacheable.is_some() {
+            return None;
+        }
+        Self::of_relocatable(ctx, inv, cwd, manifest_dir)
+    }
+
+    /// Like [`Workspace::of`], but also accepts warm incremental edits
+    /// (`inv.uncacheable == Some("incremental")`) so `-Zremap-cwd-prefix` stays
+    /// identical between cold store builds and subsequent local incremental edits.
+    fn of_relocatable(ctx: &Ctx, inv: &Invocation, cwd: &Path, manifest_dir: Option<&str>) -> Option<Workspace> {
         let root = ctx.workspace_root.as_deref()?;
-        if inv.uncacheable.is_some() || root.parent().is_none() {
+        if !matches!(inv.uncacheable, None | Some("incremental")) || root.parent().is_none() {
             return None;
         }
         // The user's (or cargo's) own mapping decides; a coverage report
@@ -889,6 +941,20 @@ impl Workspace {
 
     fn remap_args(&self) -> impl Iterator<Item = String> {
         self.spellings().map(|(root, _)| format!("--remap-path-prefix={root}={WORKSPACE}"))
+    }
+
+    /// `-Zremap-cwd-prefix=<remapped>` for `cwd` below the workspace root.
+    /// Keeps `rustc`'s `dep_tracking_hash()` identical across worktrees so
+    /// incremental sessions can be reused without embedding checkout paths.
+    fn remap_cwd_arg(&self, cwd: &Path) -> Option<String> {
+        let cwd_canon = cwd.canonicalize().ok()?;
+        let rel = cwd_canon.strip_prefix(&self.real).ok()?;
+        if rel.as_os_str().is_empty() {
+            Some(format!("-Zremap-cwd-prefix={WORKSPACE}"))
+        } else {
+            let rel_str = rel.to_str()?;
+            Some(format!("-Zremap-cwd-prefix={WORKSPACE}/{rel_str}"))
+        }
     }
 }
 
@@ -1227,7 +1293,7 @@ pub(super) fn tracks_env(name: &str) -> bool {
     // flag it becomes), and how many threads the plugin uses (what it
     // compiles does not depend on it).
     const NOT: &[&str] =
-        &["FORGE_STORE", "FORGE_STORE_NO_CLONE", "FORGE_STORE_LINK_MODE", "FORGE_HOME", "FORGE_BACKEND", "FORGE_CARGO", "FORGE_RUSTC", "FORGE_THREADS", "FORGE_VERBOSE", "FORGE_KEY_TRACE", "FORGE_NO_PROBE_CACHE", "FORGE_NATIVE_CACHE", "FORGE_HOST_MACROS",
+        &["FORGE_STORE", "FORGE_STORE_NO_CLONE", "FORGE_STORE_LINK_MODE", "FORGE_STORE_INCREMENTAL", "FORGE_HOME", "FORGE_BACKEND", "FORGE_CARGO", "FORGE_RUSTC", "FORGE_THREADS", "FORGE_VERBOSE", "FORGE_KEY_TRACE", "FORGE_NO_PROBE_CACHE", "FORGE_NATIVE_CACHE", "FORGE_HOST_MACROS",
           "FORGE_POWER", "FORGE_JOBS", "FORGE_SCHEDULER", "FORGE_SCHEDULER_MEM", "FORGE_MAX_MEMORY", "FORGE_SINGLE_FLIGHT", "FORGE_CODEGEN_THREADS", "FORGE_RELOCATE_WORKSPACE", "FORGE_NO_LLD",
           "FORGE_STORE_VERIFY", "FORGE_ALLOW_UNTRUSTED_BACKEND", "FORGE_OFFLINE",
           // Where `forge timings` collects events: what is built does not depend on it.
@@ -2938,6 +3004,7 @@ fn run_rustc<T>(
     bootstrap: bool,
     paths: Option<&Paths>,
     job: Option<crate::scheduler::JobProfile>,
+    rel_out_dir: Option<(&str, &str)>,
     mut before_line: impl FnMut(&[u8]) -> T,
     mut after_line: impl FnMut(T),
 ) -> io::Result<(Exit, Vec<u8>, Vec<u8>)> {
@@ -2964,6 +3031,11 @@ fn run_rustc<T>(
         match reader.read_until(b'\n', &mut line) {
             Ok(0) | Err(_) => break,
             Ok(_) => {}
+        }
+        if let Some((rel, abs)) = rel_out_dir
+            && let Some(expanded) = expand_rel_out_dir_in_artifact(&line, rel, abs)
+        {
+            line = expanded;
         }
         if let Some(paths) = paths
             && paths.remapped().any(|(dir, _)| contains(&line, dir.as_bytes()))
@@ -3463,6 +3535,364 @@ fn note_failure(ctx: &Ctx, inv: &Invocation, marker: Option<&Path>, exit: Exit, 
     }
 }
 
+/// Maximum total size of a workspace crate's incremental session cached in the
+/// `v2` store (256 MiB). Larger sessions are skipped without preventing normal
+/// compiled outputs from being stored.
+const MAX_INCREMENTAL_SESSION_BYTES: u64 = 256 << 20;
+
+/// Directory inside `<cargo_incr_dir>` holding tiny lazy-restore pointer files
+/// written on store hits (`wt2-checkout`) and consumed right before the first
+/// warm edit invokes `rustc`.
+const PENDING_INCR_DIR: &str = ".forge-pending";
+const PENDING_INCR_HEADER: &str = "forge-pending-incr\t1";
+
+/// Per-unit configuration for portable incremental session caching and relative
+/// `--out-dir` expansion.
+#[derive(Clone, Copy, Default)]
+struct IncrementalPlan<'a> {
+    /// Cargo's real incremental directory (`target/<profile>/incremental`),
+    /// used to stage `.forge-pending/` pointers on cold hits, install fresh
+    /// sessions on cold misses, or materialize pending pointers on warm edits.
+    cargo_dir: Option<&'a Path>,
+    /// On a cold store hit, stage a tiny `.forge-pending/<stem>.ptr` pointer
+    /// instead of synchronously copying/verifying incremental blobs.
+    stage_pending: bool,
+    /// Run `rustc` with a fresh, isolated temporary `-C incremental=<tmp>` on
+    /// cold store miss and move its finalized session into `cargo_dir`.
+    fresh_on_miss: bool,
+    /// Also capture and store the finalized session in `v2/incr/<ab>/<k1>/<k2>`
+    /// (false when checkout-specific `--remap-path-prefix` flags prevent
+    /// cross-worktree reuse or `--out-dir` is not workspace-relative).
+    store_session: bool,
+    /// On a warm incremental edit, consume `.forge-pending/<stem>.ptr` and
+    /// materialize the cached session right before invoking `rustc`.
+    materialize_pending: bool,
+    /// `(relative, absolute)` `--out-dir` pair when `--out-dir` was rewritten
+    /// relative to `cwd` so `rustc`'s `output_filenames` query matches across worktrees.
+    rel_out_dir: Option<(&'a str, &'a str)>,
+}
+
+struct PendingIncrementalPtr {
+    k1: String,
+    k2: String,
+    crate_dir: String,
+}
+
+fn pending_ptr_path(incr_dir: &Path, stem: &str) -> Option<PathBuf> {
+    let name = format!("{stem}.ptr");
+    store::valid_single_component(&name).then(|| incr_dir.join(PENDING_INCR_DIR).join(name))
+}
+
+fn parse_pending_incremental_ptr(text: &str) -> Option<PendingIncrementalPtr> {
+    let mut lines = text.lines();
+    if lines.next()? != PENDING_INCR_HEADER {
+        return None;
+    }
+    let mut k1 = None;
+    let mut k2 = None;
+    let mut crate_dir = None;
+    for line in lines {
+        let (key, val) = line.split_once('\t')?;
+        match key {
+            "k1" if k1.is_none() && val.len() == 64 && val.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) => {
+                k1 = Some(val.to_string());
+            }
+            "k2" if k2.is_none() && val.len() == 64 && val.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) => {
+                k2 = Some(val.to_string());
+            }
+            "crate-dir" if crate_dir.is_none() && store::valid_single_component(val) => {
+                crate_dir = Some(val.to_string());
+            }
+            _ => return None,
+        }
+    }
+    Some(PendingIncrementalPtr {
+        k1: k1?,
+        k2: k2?,
+        crate_dir: crate_dir?,
+    })
+}
+
+fn write_pending_incremental_ptr(incr_dir: &Path, stem: &str, k1: &str, k2: &str, crate_dir: &str) -> io::Result<()> {
+    static PTR_TMP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let Some(dest) = pending_ptr_path(incr_dir, stem) else {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid pending pointer name"));
+    };
+    let pending_dir = dest.parent().unwrap();
+    fs::create_dir_all(pending_dir)?;
+    let content = format!("{PENDING_INCR_HEADER}\nk1\t{k1}\nk2\t{k2}\ncrate-dir\t{crate_dir}\n");
+    let n = PTR_TMP.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = pending_dir.join(format!(".tmp-{}-{n}", std::process::id()));
+    let write_res = fs::write(&tmp, content.as_bytes()).and_then(|()| fs::rename(&tmp, &dest));
+    if write_res.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    write_res
+}
+
+/// On a cold store hit, write only a tiny pointer file under
+/// `<cargo_incr_dir>/.forge-pending/<stem>.ptr` when a `v2/incr/` record exists
+/// and no finalized local session exists yet.
+fn stage_pending_incremental(store: &Store, incr_dir: &Path, stem: &str, k1: &str, k2: &str) {
+    let Some(crate_dir) = store.peek_incremental_crate_dir(k1, k2) else {
+        return;
+    };
+    if store::has_finalized_incremental_session(&incr_dir.join(&crate_dir)) {
+        return;
+    }
+    let _ = write_pending_incremental_ptr(incr_dir, stem, k1, k2, &crate_dir);
+}
+
+/// On a warm incremental edit, consume `.forge-pending/<stem>.ptr` right before
+/// invoking `rustc` and materialize the cached session from `v2/incr/`.
+/// Never clobbers an existing local finalized session and degrades gracefully
+/// if any optional incremental blob is missing or damaged.
+fn materialize_pending_incremental(store: &Store, incr_dir: &Path, stem: &str) -> bool {
+    let Some(ptr_path) = pending_ptr_path(incr_dir, stem) else {
+        return false;
+    };
+    let mut text = String::new();
+    let read_ok = store::open_regular(&ptr_path)
+        .and_then(|f| f.take(4096).read_to_string(&mut text))
+        .is_ok();
+    if !read_ok {
+        return false;
+    }
+    let _ = fs::remove_file(&ptr_path);
+    let _ = fs::remove_dir(incr_dir.join(PENDING_INCR_DIR));
+    let Some(ptr) = parse_pending_incremental_ptr(&text) else {
+        return false;
+    };
+    if store::has_finalized_incremental_session(&incr_dir.join(&ptr.crate_dir)) {
+        return false;
+    }
+    let Some(session) = store.read_incremental(&ptr.k1, &ptr.k2) else {
+        return false;
+    };
+    if session.crate_dir != ptr.crate_dir {
+        return false;
+    }
+    store.restore_incremental_session(&session, incr_dir).unwrap_or(false)
+}
+
+struct FreshIncrementalDir {
+    tmp: PathBuf,
+    real_incr_dir: PathBuf,
+}
+
+impl FreshIncrementalDir {
+    fn create(real_incr_dir: &Path) -> io::Result<Self> {
+        static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        fs::create_dir_all(real_incr_dir)?;
+        store::cleanup_stale_temp_dirs(real_incr_dir, ".forge-fresh-", std::time::Duration::from_secs(3600));
+        let tmp = loop {
+            let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let candidate = real_incr_dir.join(format!(".forge-fresh-{}-{n}", std::process::id()));
+            match fs::create_dir(&candidate) {
+                Ok(()) => break candidate,
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e),
+            }
+        };
+        Ok(Self { tmp, real_incr_dir: real_incr_dir.to_path_buf() })
+    }
+
+    fn reset(&self) -> io::Result<()> {
+        let _ = fs::remove_dir_all(&self.tmp);
+        fs::create_dir_all(&self.tmp)
+    }
+}
+
+impl Drop for FreshIncrementalDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.tmp);
+    }
+}
+
+struct PendingIncremental {
+    crate_dir: String,
+    session_dir: String,
+    files: Vec<(PathBuf, store::IncrementalFile, Option<store::HashedBytes>)>,
+}
+
+fn locate_finalized_session(fresh_tmp: &Path) -> Option<(String, String, PathBuf)> {
+    let mut crate_dirs = Vec::new();
+    for entry in fs::read_dir(fresh_tmp).ok()? {
+        let entry = entry.ok()?;
+        if entry.file_type().ok()?.is_dir() {
+            crate_dirs.push(entry);
+        }
+    }
+    if crate_dirs.len() != 1 {
+        return None;
+    }
+    let crate_entry = crate_dirs.pop()?;
+    let crate_dir = crate_entry.file_name().into_string().ok()?;
+    let mut sessions = Vec::new();
+    for entry in fs::read_dir(crate_entry.path()).ok()? {
+        let entry = entry.ok()?;
+        let name = entry.file_name().into_string().ok()?;
+        if entry.file_type().ok()?.is_dir() && store::is_finalized_session_name(&name) {
+            sessions.push((name, entry.path()));
+        }
+    }
+    if sessions.len() != 1 {
+        return None;
+    }
+    let (session_dir, session_path) = sessions.pop()?;
+    Some((crate_dir, session_dir, session_path))
+}
+
+fn collect_incremental_session_for_store(
+    crate_dir: &str,
+    session_dir: &str,
+    session_path: &Path,
+    fresh_tmp: &Path,
+    buffer_outputs: bool,
+    has_leak: impl Fn(&[u8]) -> bool,
+) -> Option<PendingIncremental> {
+    fn walk(dir: &Path, prefix: &str, out: &mut Vec<(String, PathBuf, u64)>, total: &mut u64) -> Option<()> {
+        for entry in fs::read_dir(dir).ok()? {
+            let entry = entry.ok()?;
+            let name = entry.file_name().into_string().ok()?;
+            if name.ends_with(".lock") || name.ends_with("-working") {
+                continue;
+            }
+            let path = entry.path();
+            let md = fs::symlink_metadata(&path).ok()?;
+            let rel = if prefix.is_empty() { name } else { format!("{prefix}/{name}") };
+            if md.is_dir() {
+                walk(&path, &rel, out, total)?;
+            } else if md.is_file() {
+                let size = md.len();
+                *total = total.checked_add(size)?;
+                if *total > MAX_INCREMENTAL_SESSION_BYTES {
+                    return None;
+                }
+                out.push((rel, path, size));
+            } else {
+                // Symlinks, sockets, FIFOs, etc. are never stored.
+                return None;
+            }
+        }
+        Some(())
+    }
+
+    let mut raw_files = Vec::new();
+    let mut total_bytes = 0u64;
+    walk(session_path, "", &mut raw_files, &mut total_bytes)?;
+    if raw_files.is_empty() {
+        return None;
+    }
+    raw_files.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+
+    let fresh_needle = fresh_tmp.as_os_str().as_encoded_bytes();
+    let fresh_canon = fs::canonicalize(fresh_tmp).ok();
+    let fresh_canon_needle = fresh_canon.as_deref().map(|p| p.as_os_str().as_encoded_bytes());
+
+    const MAX_PER_FILE_BUFFER: usize = 8 << 20;
+    const MAX_TOTAL_BUFFER: usize = 32 << 20;
+    let mut buffered_bytes = 0usize;
+    let mut files = Vec::with_capacity(raw_files.len());
+    for (rel, path, _) in raw_files {
+        let data = fs::read(&path).ok()?;
+        if contains(&data, fresh_needle)
+            || fresh_canon_needle.is_some_and(|n| contains(&data, n))
+            || has_leak(&data)
+        {
+            return None;
+        }
+        let hashed = store::HashedBytes::new(data);
+        let size = hashed.len() as u64;
+        let sha = hashed.sha().to_owned();
+        let kept = if buffer_outputs
+            && hashed.len() <= MAX_PER_FILE_BUFFER
+            && buffered_bytes.saturating_add(hashed.len()) <= MAX_TOTAL_BUFFER
+        {
+            buffered_bytes = buffered_bytes.saturating_add(hashed.len());
+            Some(hashed)
+        } else {
+            None
+        };
+        files.push((path, store::IncrementalFile { name: rel, sha, size }, kept));
+    }
+    Some(PendingIncremental {
+        crate_dir: crate_dir.to_owned(),
+        session_dir: session_dir.to_owned(),
+        files,
+    })
+}
+
+fn install_fresh_session(real_incr_dir: &Path, crate_dir: &str, session_dir: &str, session_path: &Path) {
+    let dest_crate = real_incr_dir.join(crate_dir);
+    if store::has_finalized_incremental_session(&dest_crate) {
+        return;
+    }
+    if fs::create_dir_all(&dest_crate).is_err() {
+        return;
+    }
+    if store::has_finalized_incremental_session(&dest_crate) {
+        return;
+    }
+    if let Some(lock_name) = store::incremental_session_lock_name(session_dir) {
+        let lock_path = dest_crate.join(lock_name);
+        let mut opts = fs::File::options();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o644);
+        let _ = opts.open(&lock_path);
+    }
+    let _ = fs::rename(session_path, dest_crate.join(session_dir));
+}
+
+fn expand_rel_out_dir_in_artifact(line: &[u8], rel: &str, abs: &str) -> Option<Vec<u8>> {
+    if !contains(line, b"\"$message_type\":\"artifact\"") || !contains(line, rel.as_bytes()) {
+        return None;
+    }
+    let text = std::str::from_utf8(line).ok()?;
+    let abs_json = if cfg!(windows) && abs.contains('\\') {
+        Cow::Owned(abs.replace('\\', r"\\"))
+    } else {
+        Cow::Borrowed(abs)
+    };
+    let from_slash = format!("\"artifact\":\"{rel}/");
+    let to_slash = format!("\"artifact\":\"{abs_json}/");
+    if text.contains(&from_slash) {
+        return Some(text.replace(&from_slash, &to_slash).into_bytes());
+    }
+    let from_exact = format!("\"artifact\":\"{rel}\"");
+    let to_exact = format!("\"artifact\":\"{abs_json}\"");
+    if text.contains(&from_exact) {
+        return Some(text.replace(&from_exact, &to_exact).into_bytes());
+    }
+    None
+}
+
+fn expand_rel_out_dir_in_depinfo<'a>(text: &'a str, rel: &str, abs: &str) -> Cow<'a, str> {
+    let prefix = format!("{rel}/");
+    if !text.contains(&prefix) {
+        return Cow::Borrowed(text);
+    }
+    let mut out = String::with_capacity(text.len() + 128);
+    let mut changed = false;
+    for line in text.split_inclusive('\n') {
+        if !line.starts_with('#')
+            && let Some((lhs, rhs)) = line.split_once(": ")
+            && let Some(rest) = lhs.strip_prefix(&prefix)
+        {
+            out.push_str(abs);
+            out.push('/');
+            out.push_str(rest);
+            out.push_str(": ");
+            out.push_str(rhs);
+            changed = true;
+        } else {
+            out.push_str(line);
+        }
+    }
+    if changed { Cow::Owned(out) } else { Cow::Borrowed(text) }
+}
+
 struct Unit<'a> {
     /// Set when this unit is being compiled by Forge.
     llvm_only_marker: Option<&'a Path>,
@@ -3477,6 +3907,8 @@ struct Unit<'a> {
     sdkroot: Option<&'a str>,
     /// clippy-driver compiles this unit.
     clippy: bool,
+    /// Portable incremental session and relative `--out-dir` configuration.
+    incr: IncrementalPlan<'a>,
 }
 
 impl Unit<'_> {
@@ -3596,6 +4028,16 @@ impl Unit<'_> {
         };
         if let (Some((name, _)), Some(text)) = (&m.depinfo, dep) {
             fs::write(self.inv.out_dir.join(name), text.as_bytes())?;
+        }
+        // Lazy incremental restore: on a store hit when `FORGE_STORE_INCREMENTAL=1`,
+        // write only a tiny pointer file under `<cargo_incr_dir>/.forge-pending/`
+        // rather than copying/verifying blobs synchronously. The session is
+        // materialized only if this crate is later edited.
+        if self.incr.stage_pending
+            && let Some(incr_dir) = self.incr.cargo_dir
+            && let Some(k2) = manifest.file_name().and_then(|s| s.to_str())
+        {
+            stage_pending_incremental(self.store, incr_dir, &self.inv.output_stem(), key, k2);
         }
         self.store.touch(manifest);
         self.store.log_stat("hit", total_size, m.compile_ms, method);
@@ -3719,15 +4161,63 @@ impl Unit<'_> {
                 pipelined.borrow_mut().insert(path, PipelinedMeta { sha, size, stamp, read_started, leak, data });
             }
         };
+        if self.incr.materialize_pending
+            && let Some(real_dir) = self.incr.cargo_dir
+        {
+            materialize_pending_incremental(self.store, real_dir, &self.inv.output_stem());
+        }
+        let fresh_incr = if self.incr.fresh_on_miss
+            && why_not.is_none()
+            && let Some(real_dir) = self.incr.cargo_dir
+        {
+            FreshIncrementalDir::create(real_dir).ok()
+        } else {
+            None
+        };
+        let mut compile_extra_buf;
+        let compile_extra: &[String] = if let Some(fresh) = &fresh_incr {
+            compile_extra_buf = Vec::with_capacity(extra.len() + 2);
+            compile_extra_buf.extend_from_slice(extra);
+            compile_extra_buf.push("-C".to_string());
+            compile_extra_buf.push(format!("incremental={}", fresh.tmp.display()));
+            &compile_extra_buf
+        } else {
+            extra
+        };
         let bootstrap = self.uses_forge && self.ctx.rustc_bootstrap;
         let job = self.inv.job_profile();
-        let mut run = run_rustc(compiler, args, extra, self.sdkroot, bootstrap, Some(self.paths), Some(job.clone()), &before_line, &after_line);
+        let mut run = run_rustc(
+            compiler,
+            args,
+            compile_extra,
+            self.sdkroot,
+            bootstrap,
+            Some(self.paths),
+            Some(job.clone()),
+            self.incr.rel_out_dir,
+            &before_line,
+            &after_line,
+        );
         if let Ok((exit, stderr, _)) = &run
             && crash_to_confirm(self.ctx, self.inv, *exit, stderr, started)
         {
             let first = *exit;
             pipelined.borrow_mut().clear();
-            run = run_rustc(compiler, args, extra, self.sdkroot, bootstrap, Some(self.paths), Some(job), &before_line, &after_line);
+            if let Some(fresh) = &fresh_incr {
+                let _ = fresh.reset();
+            }
+            run = run_rustc(
+                compiler,
+                args,
+                compile_extra,
+                self.sdkroot,
+                bootstrap,
+                Some(self.paths),
+                Some(job),
+                self.incr.rel_out_dir,
+                &before_line,
+                &after_line,
+            );
             if run.as_ref().is_ok_and(|r| r.0.code == Some(0)) {
                 session_log(self.ctx, "hostretry", self.inv, 0, 0, &how_it_died(first));
             }
@@ -3744,17 +4234,31 @@ impl Unit<'_> {
             return (exit.code.unwrap_or(1), store::InflightOutcome::Failed);
         }
         let ms = clock.elapsed().as_millis() as u64;
-        if self.paths.remapped().next().is_some() {
+        if self.paths.remapped().next().is_some() || self.incr.rel_out_dir.is_some() {
             let path = self.inv.out_dir.join(format!("{}.d", self.inv.output_stem()));
-            if let Ok(text) = fs::read_to_string(&path)
-                && self.paths.remapped().any(|(dir, _)| text.contains(dir))
-                && let Err(e) = fs::write(&path, self.paths.unmap_depinfo(&text))
-            {
-                eprintln!("forge: cannot write {}: {e}", path.display());
-                return (1, store::InflightOutcome::Failed);
+            if let Ok(text) = fs::read_to_string(&path) {
+                let mut updated = Cow::Borrowed(text.as_str());
+                if let Some((rel, abs)) = self.incr.rel_out_dir
+                    && let Cow::Owned(expanded) = expand_rel_out_dir_in_depinfo(&updated, rel, abs)
+                {
+                    updated = Cow::Owned(expanded);
+                }
+                if self.paths.remapped().any(|(dir, _)| updated.contains(dir)) {
+                    updated = Cow::Owned(self.paths.unmap_depinfo(&updated));
+                }
+                if matches!(updated, Cow::Owned(_))
+                    && let Err(e) = fs::write(&path, updated.as_bytes())
+                {
+                    eprintln!("forge: cannot write {}: {e}", path.display());
+                    return (1, store::InflightOutcome::Failed);
+                }
             }
         }
+        let located_session = fresh_incr.as_ref().and_then(|fresh| locate_finalized_session(&fresh.tmp));
         if let Some(reason) = why_not && skip_outputs {
+            if let (Some(fresh), Some((crate_dir, session_dir, session_path))) = (&fresh_incr, &located_session) {
+                install_fresh_session(&fresh.real_incr_dir, crate_dir, session_dir, session_path);
+            }
             session_log(self.ctx, "miss", self.inv, 0, ms, reason);
             return (0, store::InflightOutcome::Unshareable);
         }
@@ -3835,10 +4339,28 @@ impl Unit<'_> {
         if recorded.len() != output_count {
             why_not = why_not.or(Some("unreadable outputs"));
         }
+        let pending_incremental = if why_not.is_none()
+            && self.incr.store_session
+            && let (Some(fresh), Some((crate_dir, session_dir, session_path))) = (&fresh_incr, &located_session)
+        {
+            collect_incremental_session_for_store(
+                crate_dir,
+                session_dir,
+                session_path,
+                &fresh.tmp,
+                buffer_outputs,
+                |data| check_leaks(data).is_some(),
+            )
+        } else {
+            None
+        };
         let stored = match why_not {
             Some(reason) => Err(reason),
-            None => self.put(started, ms, recorded, &stderr_all, &stdout_all, prev_hashes, workspace_leaked),
+            None => self.put(started, ms, recorded, &stderr_all, &stdout_all, prev_hashes, workspace_leaked, pending_incremental),
         };
+        if let (Some(fresh), Some((crate_dir, session_dir, session_path))) = (&fresh_incr, &located_session) {
+            install_fresh_session(&fresh.real_incr_dir, crate_dir, session_dir, session_path);
+        }
         let outcome = match stored {
             Ok((method, shared)) => {
                 self.store.log_stat("put", bytes, ms, method);
@@ -3865,6 +4387,7 @@ impl Unit<'_> {
         stdout: &[u8],
         prev_hashes: &HashMap<String, Option<HashedInput>>,
         workspace_leaked: bool,
+        mut pending_incremental: Option<PendingIncremental>,
     ) -> Result<(Method, bool), &'static str> {
         let dep_name = format!("{}.d", self.inv.output_stem());
         let dep_text = fs::read_to_string(self.inv.out_dir.join(&dep_name)).map_err(|_| "no dep-info")?;
@@ -3959,6 +4482,30 @@ impl Unit<'_> {
             };
             if ingested.map_err(io)? == Method::Copy {
                 method = Method::Copy;
+            }
+        }
+        // Optional portable incremental record stored separately in
+        // `v2/incr/<ab>/<key>/<k2>` under the same shared `v2/gc.lock` write
+        // lock BEFORE publishing `v2/units/<ab>/<key>/<k2>`.
+        if let Some(mut inc) = pending_incremental.take() {
+            let mut ok = true;
+            for (path, f, data) in &mut inc.files {
+                let ingested = match data.take() {
+                    Some(hashed) => self.store.ingest_hashed_file(path, &hashed),
+                    None => self.store.ingest_file(path, &f.sha),
+                };
+                if ingested.is_err() {
+                    ok = false;
+                    break;
+                }
+            }
+            if ok {
+                let session = store::IncrementalSession {
+                    crate_dir: inc.crate_dir,
+                    session_dir: inc.session_dir,
+                    files: inc.files.into_iter().map(|(_, f, _)| f).collect(),
+                };
+                let _ = self.store.write_incremental(&key, &k2, &session);
             }
         }
         let m = Manifest {
@@ -4212,16 +4759,30 @@ pub fn run(args: &[String]) -> i32 {
     // Keep `-C incremental` when the unit cannot produce a cross-checkout
     // store entry so `target/debug/incremental/` is populated on cold builds,
     // while shareable crates still populate and hit the store across checkouts.
+    let is_response_file = !std::ptr::eq(expanded, rargs);
+    let user_asks_incremental = std::env::vars_os().any(|(k, v)| asks_for_incremental(&k.to_string_lossy(), &v.to_string_lossy()));
+    let lib_env = std::env::var_os("LIB");
     let whole_args;
-    let rargs = if ctx.cold && !ctx.no_store && inv.uncacheable == Some("incremental") && std::ptr::eq(expanded, rargs)
-        && !std::env::vars_os().any(|(k, v)| asks_for_incremental(&k.to_string_lossy(), &v.to_string_lossy()))
-        && inv.strip_cold_incremental(std::env::var_os("LIB").as_deref())
-        && let Some(args) = without_cargo_incremental(rargs, inv.out_dir)
+    let mut cargo_incr_dir = None;
+    let mut warm_cargo_incr = false;
+    let rargs = if ctx.cold && !ctx.no_store && inv.uncacheable == Some("incremental") && !is_response_file
+        && !user_asks_incremental
+        && inv.strip_cold_incremental(lib_env.as_deref())
+        && let Some((args, incr_dir)) = take_cargo_incremental(rargs, inv.out_dir)
     {
         inv.uncacheable = None;
+        cargo_incr_dir = Some(incr_dir);
         whole_args = args;
         &whole_args[..]
     } else {
+        if !ctx.cold && !ctx.no_store && inv.uncacheable == Some("incremental") && !is_response_file
+            && !user_asks_incremental
+            && inv.strip_cold_incremental(lib_env.as_deref())
+            && let Some(incr_dir) = cargo_incremental_dir(rargs, inv.out_dir)
+        {
+            cargo_incr_dir = Some(incr_dir);
+            warm_cargo_incr = true;
+        }
         rargs
     };
 
@@ -4232,7 +4793,7 @@ pub fn run(args: &[String]) -> i32 {
         let target = inv.target.map_or_else(|| ctx.host.clone(), str::to_string);
         (crate::timings::now_us(), inv.crate_name.to_string(), target, inv.crate_types.join(","))
     });
-    let code = run_invocation(ctx, inv, compiler, rargs, expanded);
+    let code = run_invocation(ctx, inv, compiler, rargs, expanded, is_response_file, cargo_incr_dir.as_deref(), warm_cargo_incr);
     if let Some((start, name, target, types)) = timed {
         crate::timings::record_unit(&name, &target, &types, start);
     }
@@ -4261,12 +4822,12 @@ fn asks_for_incremental(name: &str, value: &str) -> bool {
     name.ends_with("RUSTFLAGS") && value.contains("incremental=")
 }
 
-/// The arguments without cargo's `-C incremental=<dir>`, which names
-/// `incremental` in the profile's directory. `None` if that is not the one
-/// directory they name: the user chose another.
-fn without_cargo_incremental(args: &[String], out_dir: &Path) -> Option<Vec<String>> {
+/// Extracts cargo's `-C incremental=<dir>`, which names `incremental` in the
+/// profile's directory, returning both the arguments without it and `<dir>`.
+/// `None` if that is not the one directory they name: the user chose another.
+fn take_cargo_incremental(args: &[String], out_dir: &Path) -> Option<(Vec<String>, PathBuf)> {
     let mut out = Vec::with_capacity(args.len());
-    let mut found = 0;
+    let mut found: Option<PathBuf> = None;
     let mut args = args.iter().peekable();
     while let Some(arg) = args.next() {
         let inline = arg.strip_prefix("-Cincremental=").or_else(|| arg.strip_prefix("--codegen=incremental="));
@@ -4278,8 +4839,79 @@ fn without_cargo_incremental(args: &[String], out_dir: &Path) -> Option<Vec<Stri
         if inline.is_some() || dir.file_name()? != "incremental" || !out_dir.starts_with(dir.parent()?) {
             return None;
         }
+        if found.replace(dir.to_path_buf()).is_some() {
+            return None;
+        }
         args.next();
-        found += 1;
+    }
+    found.map(|dir| (out, dir))
+}
+
+/// Returns cargo's `-C incremental=<dir>` if it is the sole incremental flag
+/// and points to `<profile>/incremental` above `out_dir`.
+fn cargo_incremental_dir(args: &[String], out_dir: &Path) -> Option<PathBuf> {
+    let mut found: Option<PathBuf> = None;
+    let mut args = args.iter().peekable();
+    while let Some(arg) = args.next() {
+        let inline = arg.strip_prefix("-Cincremental=").or_else(|| arg.strip_prefix("--codegen=incremental="));
+        let separate = (arg == "-C" || arg == "--codegen").then(|| args.peek()?.strip_prefix("incremental=")).flatten();
+        let Some(dir) = inline.or(separate).map(Path::new) else {
+            continue;
+        };
+        if inline.is_some() || dir.file_name()? != "incremental" || !out_dir.starts_with(dir.parent()?) {
+            return None;
+        }
+        if found.replace(dir.to_path_buf()).is_some() {
+            return None;
+        }
+        args.next();
+    }
+    found
+}
+
+#[cfg(test)]
+fn without_cargo_incremental(args: &[String], out_dir: &Path) -> Option<Vec<String>> {
+    take_cargo_incremental(args, out_dir).map(|(args, _)| args)
+}
+
+/// Returns `out_dir` relative to `cwd` when `out_dir` lies strictly inside
+/// `cwd` and resolves to the same directory.
+fn relative_out_dir(cwd: &Path, out_dir: &Path) -> Option<String> {
+    let rel = if let Ok(rel) = out_dir.strip_prefix(cwd) {
+        rel.to_path_buf()
+    } else {
+        let cwd_canon = cwd.canonicalize().ok()?;
+        let out_canon = out_dir.canonicalize().ok()?;
+        out_canon.strip_prefix(&cwd_canon).ok()?.to_path_buf()
+    };
+    if rel.as_os_str().is_empty()
+        || !rel.components().all(|c| matches!(c, std::path::Component::Normal(_)))
+    {
+        return None;
+    }
+    if cwd.join(&rel).canonicalize().ok() != out_dir.canonicalize().ok() {
+        return None;
+    }
+    rel.to_str().map(str::to_owned)
+}
+
+/// Rewrites the single `--out-dir` argument in `args` to `rel_out_dir`.
+fn rewrite_out_dir_arg(args: &[String], rel_out_dir: &str) -> Option<Vec<String>> {
+    let mut out = Vec::with_capacity(args.len());
+    let mut found = 0usize;
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        if arg == "--out-dir" {
+            let _old = iter.next()?;
+            out.push("--out-dir".to_string());
+            out.push(rel_out_dir.to_string());
+            found += 1;
+        } else if arg.starts_with("--out-dir=") {
+            out.push(format!("--out-dir={rel_out_dir}"));
+            found += 1;
+        } else {
+            out.push(arg.clone());
+        }
     }
     (found == 1).then_some(out)
 }
@@ -4317,7 +4949,17 @@ fn record_config_dependencies(path: &Path, deps: &[(&str, Option<String>)]) -> i
     fs::write(path, out)
 }
 
-fn run_invocation(ctx: Ctx, inv: Invocation, compiler: &[String], rargs: &[String], expanded: &[String]) -> i32 {
+#[allow(clippy::too_many_arguments)]
+fn run_invocation(
+    ctx: Ctx,
+    inv: Invocation,
+    compiler: &[String],
+    rargs: &[String],
+    expanded: &[String],
+    is_response_file: bool,
+    cargo_incr_dir: Option<&Path>,
+    warm_cargo_incr: bool,
+) -> i32 {
     let explicit_backend = inv.has_explicit_codegen_backend();
     let marker = inv.uses_forge(&ctx).then(|| llvm_only_marker(&ctx, &inv));
     let uses_forge = marker.as_ref().is_some_and(|m| !m.exists());
@@ -4346,7 +4988,7 @@ fn run_invocation(ctx: Ctx, inv: Invocation, compiler: &[String], rargs: &[Strin
             return 1;
         }
     }
-    let code = run_unit(&ctx, &inv, compiler, rargs, expanded, marker.as_deref());
+    let code = run_unit(&ctx, &inv, compiler, rargs, expanded, marker.as_deref(), is_response_file, cargo_incr_dir, warm_cargo_incr);
     if code == 0 {
         host_unit_done(&ctx, &inv, marker.as_deref());
     }
@@ -4417,7 +5059,18 @@ fn read_small_source(path: &Path, max_bytes: u64) -> Option<Vec<u8>> {
 
 /// Compiles the unit, or takes it from the store. `marker`: Forge compiles
 /// it, and this is where to note that it cannot.
-fn run_unit(ctx: &Ctx, inv: &Invocation, compiler: &[String], rargs: &[String], expanded: &[String], marker: Option<&Path>) -> i32 {
+#[allow(clippy::too_many_arguments)]
+fn run_unit(
+    ctx: &Ctx,
+    inv: &Invocation,
+    compiler: &[String],
+    rargs: &[String],
+    expanded: &[String],
+    marker: Option<&Path>,
+    is_response_file: bool,
+    cargo_incr_dir: Option<&Path>,
+    warm_cargo_incr: bool,
+) -> i32 {
     let uses_forge = marker.is_some();
     let env: BTreeMap<_, _> = if ctx.no_store {
         BTreeMap::new()
@@ -4444,13 +5097,25 @@ fn run_unit(ctx: &Ctx, inv: &Invocation, compiler: &[String], rargs: &[String], 
     if let Some(n) = threads.as_deref().filter(|_| !clippy).and_then(|n| frontend_threads_arg(n, expanded)) {
         extra.push(n);
     }
-    let cwd = std::env::current_dir().unwrap_or_default();
+    let cwd_path = std::env::current_dir().unwrap_or_default();
     let target_dir = find_target_dir(inv.out_dir).map(|p| p.to_string_lossy().into_owned());
+    let manifest_dir = env.get("CARGO_MANIFEST_DIR").map(String::as_str);
+    let filter_ws = |ws: Workspace| {
+        target_dir.as_ref().is_some_and(|t| !ws.spellings().any(|(root, _)| Path::new(root).starts_with(t)))
+    };
     // Clippy's keys name the checkout, and its lints look at the real paths.
-    let workspace = if ctx.no_store || clippy { None } else { Workspace::of(ctx, inv, &cwd, env.get("CARGO_MANIFEST_DIR").map(String::as_str)) };
-    // Inside the target directory, the paths are the target's.
-    let workspace = workspace.filter(|ws| target_dir.as_ref().is_some_and(|t| !ws.spellings().any(|(root, _)| Path::new(root).starts_with(t))));
-    let cwd = cwd.to_string_lossy().into_owned();
+    let workspace = if ctx.no_store || clippy {
+        None
+    } else {
+        Workspace::of(ctx, inv, &cwd_path, manifest_dir).filter(|ws| filter_ws(ws.clone()))
+    };
+    let incr_enabled = store_incremental_enabled();
+    let warm_workspace = if warm_cargo_incr && incr_enabled && !ctx.no_store && !clippy && workspace.is_none() {
+        Workspace::of_relocatable(ctx, inv, &cwd_path, manifest_dir).filter(|ws| filter_ws(ws.clone()))
+    } else {
+        None
+    };
+    let cwd = cwd_path.to_string_lossy().into_owned();
     let workspace_remap: Vec<String> = workspace.iter().flat_map(Workspace::remap_args).collect();
     // Generated sources are included by absolute path. Remapping the build
     // script's OUT_DIR keeps that path out of the outputs of dependencies,
@@ -4460,6 +5125,7 @@ fn run_unit(ctx: &Ctx, inv: &Invocation, compiler: &[String], rargs: &[String], 
     // shared if the path leaks.
     let build_out = env.get("OUT_DIR").map(|real| (real.clone(), format!("/forge-out-dir/{}", inv.crate_name)));
     let remap = !ctx.no_store && (workspace.is_some() || !env.contains_key("CARGO_PRIMARY_PACKAGE"));
+    let mut has_checkout_specific_remap = false;
     // CodeView names each object file by its full path (`S_OBJNAME`), and
     // rustc writes it to the unit's output directory, in the target
     // directory: on MSVC that alone kept the units of a build with debug
@@ -4468,13 +5134,56 @@ fn run_unit(ctx: &Ctx, inv: &Invocation, compiler: &[String], rargs: &[String], 
     // the output directory keeps its own, given after this one.)
     if let Some(remapped) = msvc_object_dir_remap(inv, remap) {
         extra.push(remapped);
+        has_checkout_specific_remap = true;
     }
     // Preserve rustc's existing path mapping for builds under a spaced path.
     if let (Some((real, remapped)), true) = (&build_out, remap)
         && template_safe_path(real) && (workspace.is_some() || !real.contains(' '))
     {
         extra.push(format!("--remap-path-prefix={real}={remapped}"));
+        has_checkout_specific_remap = true;
     }
+    // Crates with a checkout-specific `--remap-path-prefix` (e.g. `OUT_DIR`
+    // generated sources or MSVC `/forge-objects`) embed checkout paths in
+    // `rustc`'s `dep_tracking_hash()`, so keep standard `--remap-path-prefix`
+    // ordering for them rather than `-Zremap-cwd-prefix`.
+    let can_portable_incr = incr_enabled
+        && !has_checkout_specific_remap
+        && !clippy
+        && !inv.is_check()
+        && inv.input_is_relative()
+        && !inv.deferred_library(uses_forge)
+        && !inv.has_explicit_lto()
+        && ctx.can_use_remap_cwd_prefix(uses_forge);
+    let cold_portable_incr = can_portable_incr && !warm_cargo_incr && cargo_incr_dir.is_some() && workspace.is_some();
+    let warm_portable_incr = can_portable_incr && warm_cargo_incr && cargo_incr_dir.is_some() && warm_workspace.is_some();
+    let candidate_cwd_remap = if cold_portable_incr {
+        workspace.as_ref().and_then(|ws| ws.remap_cwd_arg(&cwd_path))
+    } else if warm_portable_incr {
+        warm_workspace.as_ref().and_then(|ws| ws.remap_cwd_arg(&cwd_path))
+    } else {
+        None
+    };
+    let out_dir = inv.out_dir.to_string_lossy().into_owned();
+    let rewritten_args;
+    let mut rel_out_str: Option<String> = None;
+    let mut cwd_remap_arg: Option<String> = None;
+    // Only enable portable incremental (and `-Zremap-cwd-prefix`) when `--out-dir`
+    // is workspace-relative (`rel_out_str.is_some()`); skip when `CARGO_TARGET_DIR`
+    // lies outside the workspace.
+    let rargs = if let Some(cwd_flag) = candidate_cwd_remap
+        && !is_response_file
+        && let Some(rel) = relative_out_dir(&cwd_path, inv.out_dir)
+        && let Some(new_args) = rewrite_out_dir_arg(rargs, &rel)
+    {
+        rel_out_str = Some(rel);
+        cwd_remap_arg = Some(cwd_flag);
+        rewritten_args = new_args;
+        &rewritten_args[..]
+    } else {
+        rargs
+    };
+    let use_cwd_remap = cwd_remap_arg.is_some() && rel_out_str.is_some();
     // The standard library of `-Zbuild-std` names its sources where the
     // toolchain is installed (in panic locations, `file!()`): the prebuilt
     // one says `/rustc/<commit>/library`. Say the same, so that no home
@@ -4527,9 +5236,20 @@ fn run_unit(ctx: &Ctx, inv: &Invocation, compiler: &[String], rargs: &[String], 
         && inv.target.is_none_or(|t| t.contains("-apple-"))
         && let Some(t) = target_dir.as_deref()
     {
-        extra.push(format!("-Clink-arg=-Wl,-oso_prefix,{t}/"));
+        let oso_dir = if rel_out_str.is_some() {
+            fs::canonicalize(t).ok().and_then(|p| p.into_os_string().into_string().ok())
+        } else {
+            None
+        };
+        let prefix = oso_dir.as_deref().unwrap_or(t);
+        extra.push(format!("-Clink-arg=-Wl,-oso_prefix,{prefix}/"));
     }
-    if workspace.is_some() {
+    if let Some(cwd_flag) = cwd_remap_arg {
+        if workspace.is_some() {
+            hashed_extra.push("forge:relocated-workspace".to_string());
+        }
+        extra.push(cwd_flag);
+    } else if workspace.is_some() {
         // How the root is spelled is not part of the key. Before the other
         // mapping: rustc uses the last one that fits, and OUT_DIR's is
         // narrower.
@@ -4559,12 +5279,12 @@ fn run_unit(ctx: &Ctx, inv: &Invocation, compiler: &[String], rargs: &[String], 
             return exec_plain_with_job(compiler, rargs, &extra, sdkroot, bootstrap, Some(job));
         }
         let started = SystemTime::now();
-        let mut run = run_rustc(compiler, rargs, &extra, sdkroot, bootstrap, None, Some(job.clone()), |_| {}, |_| {});
+        let mut run = run_rustc(compiler, rargs, &extra, sdkroot, bootstrap, None, Some(job.clone()), None, |_| {}, |_| {});
         if let Ok((exit, stderr, _)) = &run
             && crash_to_confirm(ctx, inv, *exit, stderr, started)
         {
             let first = *exit;
-            run = run_rustc(compiler, rargs, &extra, sdkroot, bootstrap, None, Some(job.clone()), |_| {}, |_| {});
+            run = run_rustc(compiler, rargs, &extra, sdkroot, bootstrap, None, Some(job.clone()), None, |_| {}, |_| {});
             if run.as_ref().is_ok_and(|r| r.0.code == Some(0)) {
                 session_log(ctx, "hostretry", inv, 0, 0, &how_it_died(first));
             }
@@ -4579,12 +5299,11 @@ fn run_unit(ctx: &Ctx, inv: &Invocation, compiler: &[String], rargs: &[String], 
         };
     }
 
-    let out_dir = inv.out_dir.to_string_lossy().into_owned();
     let mut why_not = inv.uncacheable.or_else(|| inv.link_cache_blocker(std::env::var_os("LIB").as_deref()));
     if target_dir.is_none() {
         why_not = why_not.or(Some("no target directory"));
     }
-    let paths = Paths { target_dir: target_dir.unwrap_or_else(|| out_dir.clone()), out_dir, build_out, workspace };
+    let paths = Paths { target_dir: target_dir.unwrap_or_else(|| out_dir.clone()), out_dir: out_dir.clone(), build_out, workspace };
     if !template_safe_path(&paths.target_dir) || !template_safe_path(&paths.out_dir) || paths.build_out.as_ref().is_some_and(|b| !template_safe_path(&b.0)) {
         why_not = why_not.or(Some("special characters in the target path"));
     }
@@ -4632,7 +5351,15 @@ fn run_unit(ctx: &Ctx, inv: &Invocation, compiler: &[String], rargs: &[String], 
             }
         }
     }
-    let unit = Unit { llvm_only_marker: marker, uses_forge, ctx, inv, paths: &paths, store: &store, k1, complete, sdkroot, clippy };
+    let incr = IncrementalPlan {
+        cargo_dir: cargo_incr_dir,
+        stage_pending: cold_portable_incr && use_cwd_remap,
+        fresh_on_miss: cold_portable_incr && use_cwd_remap,
+        store_session: cold_portable_incr && use_cwd_remap && !has_checkout_specific_remap && rel_out_str.is_some(),
+        materialize_pending: warm_portable_incr && use_cwd_remap,
+        rel_out_dir: rel_out_str.as_deref().map(|rel| (rel, out_dir.as_str())),
+    };
+    let unit = Unit { llvm_only_marker: marker, uses_forge, ctx, inv, paths: &paths, store: &store, k1, complete, sdkroot, clippy, incr };
     let check_static_link = needs_static_native_link_check(inv, &paths);
     let mut hashes = HashMap::new();
     let compiler_cmd = resolved.as_deref().unwrap_or(compiler);
@@ -4846,6 +5573,8 @@ mod tests {
                     workspace_root: None,
                     cold: false,
                     rustc_bootstrap: false,
+                    rustc_nightly: false,
+                    allow_unstable_remap: false,
                     sysroot: None,
                     no_lld: NoLld::Off,
                 },
@@ -5322,7 +6051,7 @@ mod tests {
         let inv = parse_invocation(&line).unwrap();
         let store = Store::new(&f.ctx.store_root);
         let k1 = "a".repeat(64);
-        let unit = Unit { llvm_only_marker: None, uses_forge: false, ctx: &f.ctx, inv: &inv, paths: &f.paths, store: &store, k1: k1.clone(), complete: true, sdkroot: None, clippy: false };
+        let unit = Unit { llvm_only_marker: None, uses_forge: false, ctx: &f.ctx, inv: &inv, paths: &f.paths, store: &store, k1: k1.clone(), complete: true, sdkroot: None, clippy: false, incr: IncrementalPlan::default() };
         let compiler = [rustc.to_str().unwrap().to_string()];
 
         // One that is not there makes the unit incomplete.
@@ -6192,6 +6921,7 @@ mod tests {
             complete: false,
             sdkroot: None,
             clippy: false,
+            incr: IncrementalPlan::default(),
         };
         assert_eq!(unit.compile(&["/bin/sh".into()], &["-c".into(), script], &[], inv.uncacheable, &HashMap::new()), 0);
         assert!(!id_file(Path::new(&format!("{out}/app-abc"))).exists());
@@ -6236,6 +6966,7 @@ mod tests {
             complete: true,
             sdkroot: None,
             clippy: false,
+            incr: IncrementalPlan::default(),
         };
         assert_eq!(unit.compile(&["/bin/sh".into()], &["-c".into(), script.clone()], &[], None, &prev_hashes), 0);
         let (_, m) = store.manifests(&k1).next().unwrap();
@@ -6279,6 +7010,7 @@ mod tests {
             complete: true,
             sdkroot: None,
             clippy: false,
+            incr: IncrementalPlan::default(),
         };
         assert_eq!(u_unit.compile(&["/bin/sh".into()], &["-c".into(), u_script], &[], None, &unsettled_hashes), 0);
         let (_, um) = u_store.manifests(&u_k1).next().unwrap();
@@ -6321,6 +7053,7 @@ mod tests {
             complete: true,
             sdkroot: None,
             clippy: false,
+            incr: IncrementalPlan::default(),
         };
         let unit = make_unit(&store);
 
@@ -6442,7 +7175,7 @@ mod tests {
             fs::File::create_new(&session).unwrap();
             let ctx = Ctx { session: Some(session.clone()), ..self.f.ctx.clone() };
             let store = Store::new(&ctx.store_root);
-            let unit = Unit { llvm_only_marker: None, uses_forge: false, ctx: &ctx, inv: &inv, paths: &self.f.paths, store: &store, k1: self.key_in(&self.cmd, &self.root), complete: true, sdkroot: None, clippy: false };
+            let unit = Unit { llvm_only_marker: None, uses_forge: false, ctx: &ctx, inv: &inv, paths: &self.f.paths, store: &store, k1: self.key_in(&self.cmd, &self.root), complete: true, sdkroot: None, clippy: false, incr: IncrementalPlan::default() };
             assert_eq!(unit.compile(&["/bin/sh".into()], &["-c".into(), script], &[], None, &HashMap::new()), 0);
             fs::read_to_string(session).unwrap().trim().rsplit('\t').next().unwrap().to_owned()
         }
@@ -6634,6 +7367,7 @@ mod tests {
             complete: true,
             sdkroot: None,
             clippy: false,
+            incr: IncrementalPlan::default(),
         };
         #[cfg(unix)]
         let (compiler, args) = {
@@ -6753,6 +7487,7 @@ mod tests {
             complete: true,
             sdkroot: None,
             clippy: false,
+            incr: IncrementalPlan::default(),
         };
         assert_eq!(unit_a.compile(&[rustc.to_str().unwrap().into()], &[], &[], None, &HashMap::new()), 0);
 
@@ -6772,6 +7507,7 @@ mod tests {
             complete: true,
             sdkroot: None,
             clippy: false,
+            incr: IncrementalPlan::default(),
         };
         unit_b.restore(&rkey, &manifest_path, &manifest).unwrap();
         let restored = b.paths.expand_template(&stored_stderr).unwrap();
@@ -6898,7 +7634,7 @@ mod tests {
         assert_eq!(a.compile("code", "'# env-dep:CARGO_PKG_FORGE_UNSET'"), "stored");
         let (path, m) = found(&b).expect("a hit in the other checkout");
         let inv = parse_invocation(&b.cmd).unwrap();
-        let unit = Unit { llvm_only_marker: None, uses_forge: false, ctx: &b.f.ctx, inv: &inv, paths: &b.f.paths, store: &store, k1: k1.clone(), complete: true, sdkroot: None, clippy: false };
+        let unit = Unit { llvm_only_marker: None, uses_forge: false, ctx: &b.f.ctx, inv: &inv, paths: &b.f.paths, store: &store, k1: k1.clone(), complete: true, sdkroot: None, clippy: false, incr: IncrementalPlan::default() };
         unit.restore(&unit.k1, &path, &m).unwrap();
         let dep = fs::read_to_string(Path::new(&b.f.paths.out_dir).join("foo-abc.d")).unwrap();
         assert!(dep.contains(&format!("\n{}:\n", b.root.join("crates/foo/src/lib.rs").display())), "{dep}");
@@ -7657,7 +8393,7 @@ mod tests {
         let cmd = f.cmdline();
         let inv = parse_invocation(&cmd).unwrap();
         let store = Store::new(&f.ctx.store_root);
-        let unit = Unit { llvm_only_marker: None, uses_forge: false, ctx: &f.ctx, inv: &inv, paths: &f.paths, store: &store, k1: "k1".into(), complete: true, sdkroot: None, clippy: false };
+        let unit = Unit { llvm_only_marker: None, uses_forge: false, ctx: &f.ctx, inv: &inv, paths: &f.paths, store: &store, k1: "k1".into(), complete: true, sdkroot: None, clippy: false, incr: IncrementalPlan::default() };
         let mut m = Manifest { stderr: store.ingest_replay(b"").unwrap(), ..Manifest::default() };
         let name = "libfoo-abc.rlib";
         let old = inv.out_dir.join(name);
@@ -7805,7 +8541,7 @@ mod tests {
             let expanded = args(cmd);
             rargs.extend(expanded.iter().cloned());
             let inv = Invocation::parse(expanded.iter().map(String::as_str)).unwrap();
-            let code = run_unit(&f.ctx, &inv, &compiler, &rargs, &expanded, Some(&marker));
+            let code = run_unit(&f.ctx, &inv, &compiler, &rargs, &expanded, Some(&marker), false, None, false);
             assert_eq!(code, 0, "cmd={cmd}");
             fs::read_to_string(&seen).unwrap()
         };
@@ -8070,5 +8806,226 @@ mod tests {
         // Non-workspace crate (e.g. registry dependency) keeps k1 directly.
         let reg_sf = single_flight_key(&k1, &inv1, &f.paths);
         assert_eq!(reg_sf, k1);
+    }
+
+    #[test]
+    fn forge_store_incremental_opt_in_parsing_and_key_exclusion() {
+        assert!(!tracks_env("FORGE_STORE_INCREMENTAL"));
+        for on in ["1", "true", "TRUE", "True", "yes", "YES", "on", "ON", " 1 ", " true "] {
+            assert!(parse_bool_opt_in(on), "expected opt-in for {on:?}");
+        }
+        for off in ["", "0", "false", "FALSE", "no", "off", "2", "anything"] {
+            assert!(!parse_bool_opt_in(off), "expected opt-out for {off:?}");
+        }
+    }
+
+    #[test]
+    fn stable_llvm_never_enables_remap_cwd_prefix_or_rustc_bootstrap() {
+        let f = Fixture::new("stable-llvm-no-bootstrap");
+        let stable_ctx = Ctx {
+            rustc_bootstrap: true,
+            rustc_nightly: false,
+            allow_unstable_remap: true,
+            ..f.ctx.clone()
+        };
+        let nightly_ctx = Ctx {
+            rustc_bootstrap: false,
+            rustc_nightly: true,
+            allow_unstable_remap: true,
+            ..f.ctx.clone()
+        };
+        // Stable + `--llvm` (`uses_forge == false`): NEVER enables `-Zremap-cwd-prefix`.
+        assert!(!stable_ctx.can_use_remap_cwd_prefix(false));
+        // Stable + Forge plugin (`uses_forge == true` and `rustc_bootstrap == true`): allowed.
+        assert!(stable_ctx.can_use_remap_cwd_prefix(true));
+        // Stable + Forge plugin when bootstrap is off: disallowed.
+        let stable_no_boot = Ctx { rustc_bootstrap: false, ..stable_ctx.clone() };
+        assert!(!stable_no_boot.can_use_remap_cwd_prefix(true));
+        // Nightly: allowed for both Forge and `--llvm` without RUSTC_BOOTSTRAP.
+        assert!(nightly_ctx.can_use_remap_cwd_prefix(false));
+        assert!(nightly_ctx.can_use_remap_cwd_prefix(true));
+        // Disallowed when front-end did not grant unstable remap.
+        let disallowed = Ctx { allow_unstable_remap: false, ..nightly_ctx };
+        assert!(!disallowed.can_use_remap_cwd_prefix(true));
+    }
+
+    #[test]
+    fn relative_out_dir_and_expansion_helpers() {
+        let dir = store::test_dir("rel-out-dir");
+        let ws = dir.join("ws");
+        let out = ws.join("target/debug/deps");
+        fs::create_dir_all(&out).unwrap();
+        assert_eq!(relative_out_dir(&ws, &out), Some("target/debug/deps".into()));
+        let outside = dir.join("other-target/debug/deps");
+        fs::create_dir_all(&outside).unwrap();
+        assert_eq!(relative_out_dir(&ws, &outside), None);
+
+        let orig = args("--crate-name foo --out-dir /abs/ws/target/debug/deps src/lib.rs");
+        assert_eq!(
+            rewrite_out_dir_arg(&orig, "target/debug/deps"),
+            Some(args("--crate-name foo --out-dir target/debug/deps src/lib.rs"))
+        );
+        let eq_orig = args("--crate-name foo --out-dir=/abs/ws/target/debug/deps src/lib.rs");
+        assert_eq!(
+            rewrite_out_dir_arg(&eq_orig, "target/debug/deps"),
+            Some(args("--crate-name foo --out-dir=target/debug/deps src/lib.rs"))
+        );
+
+        let art = br#"{"$message_type":"artifact","artifact":"target/debug/deps/libfoo-1.rmeta","emit":"metadata"}"#;
+        let expanded = expand_rel_out_dir_in_artifact(art, "target/debug/deps", "/abs/ws/target/debug/deps").unwrap();
+        assert_eq!(
+            String::from_utf8(expanded).unwrap(),
+            r#"{"$message_type":"artifact","artifact":"/abs/ws/target/debug/deps/libfoo-1.rmeta","emit":"metadata"}"#
+        );
+
+        let dep = "target/debug/deps/libfoo-1.rlib: crates/foo/src/lib.rs\n\ncrates/foo/src/lib.rs:\n# comment\n";
+        assert_eq!(
+            expand_rel_out_dir_in_depinfo(dep, "target/debug/deps", "/abs/ws/target/debug/deps"),
+            "/abs/ws/target/debug/deps/libfoo-1.rlib: crates/foo/src/lib.rs\n\ncrates/foo/src/lib.rs:\n# comment\n"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn incremental_session_capture_skips_locks_working_and_leaks_and_installs_cleanly() {
+        let dir = store::test_dir("capture-incr");
+        let fresh = dir.join("fresh");
+        let crate_dir = "foo-1r88w697il4xo";
+        let session_dir = "s-1000-2000-abcdef";
+        let session_path = fresh.join(crate_dir).join(session_dir);
+        fs::create_dir_all(&session_path).unwrap();
+        fs::write(session_path.join("dep-graph.bin"), b"clean-dep-graph").unwrap();
+        fs::write(session_path.join("query-cache.bin"), b"clean-query-cache").unwrap();
+        fs::write(session_path.join("stale.lock"), b"ignored-lock").unwrap();
+        fs::create_dir_all(session_path.join("s-1000-2000-working")).unwrap();
+        fs::write(session_path.join("s-1000-2000-working/tmp.bin"), b"ignored-working").unwrap();
+        // Sibling lockfile and working dir in crate_dir must not confuse locate_finalized_session.
+        fs::write(fresh.join(crate_dir).join("s-1000-2000.lock"), b"").unwrap();
+        fs::create_dir_all(fresh.join(crate_dir).join("s-9999-9999-working")).unwrap();
+
+        let (found_crate, found_session, found_path) = locate_finalized_session(&fresh).unwrap();
+        assert_eq!(found_crate, crate_dir);
+        assert_eq!(found_session, session_dir);
+        assert_eq!(found_path, session_path);
+
+        let captured = collect_incremental_session_for_store(
+            &found_crate,
+            &found_session,
+            &found_path,
+            &fresh,
+            false,
+            |_| false,
+        )
+        .unwrap();
+        let names: Vec<&str> = captured.files.iter().map(|(_, f, _)| f.name.as_str()).collect();
+        assert_eq!(names, vec!["dep-graph.bin", "query-cache.bin"]);
+
+        // A path leak in any session file rejects storing the incremental session.
+        assert!(
+            collect_incremental_session_for_store(
+                &found_crate,
+                &found_session,
+                &found_path,
+                &fresh,
+                false,
+                |data| contains(data, b"clean-query"),
+            )
+            .is_none()
+        );
+
+        // Installing moves the session into real_incr_dir with its empty .lock file.
+        let real_incr = dir.join("real-incr");
+        install_fresh_session(&real_incr, &found_crate, &found_session, &found_path);
+        assert!(real_incr.join(crate_dir).join(session_dir).join("dep-graph.bin").is_file());
+        assert!(real_incr.join(crate_dir).join("s-1000-2000.lock").is_file());
+
+        // Installing again does not clobber the existing finalized session.
+        let second_path = dir.join("second-session");
+        fs::create_dir_all(&second_path).unwrap();
+        fs::write(second_path.join("dep-graph.bin"), b"second").unwrap();
+        install_fresh_session(&real_incr, crate_dir, "s-3000-4000-fedcba", &second_path);
+        assert!(!real_incr.join(crate_dir).join("s-3000-4000-fedcba").exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unit_restore_stages_pending_ptr_and_materializes_lazily_with_graceful_degradation() {
+        let f = Fixture::new("restore-lazy-incr");
+        let cmd = f.cmdline();
+        let inv = parse_invocation(&cmd).unwrap();
+        let store = Store::open(&f.ctx.store_root).unwrap();
+        let rlib = inv.out_dir.join("libfoo-abc.rlib");
+        fs::write(&rlib, b"good-rlib").unwrap();
+        let rlib_sha = hash::hex_of(b"good-rlib");
+        store.ingest_file(&rlib, &rlib_sha).unwrap();
+        fs::remove_file(&rlib).unwrap();
+
+        let dep_sha = store.ingest_bytes(b"dep-graph").unwrap();
+        let k1 = "a".repeat(64);
+        let k2 = "b".repeat(64);
+        let m = Manifest {
+            crate_name: "foo".into(),
+            outputs: vec![Output { rel: "libfoo-abc.rlib".into(), sha: rlib_sha, size: 9, exec: false }],
+            stderr: store.ingest_replay(b"").unwrap(),
+            ..Manifest::default()
+        };
+        let session = store::IncrementalSession {
+            crate_dir: "foo-1abc".into(),
+            session_dir: "s-1000-2000-abcdef".into(),
+            files: vec![store::IncrementalFile { name: "dep-graph.bin".into(), sha: dep_sha, size: 9 }],
+        };
+        store.write_manifest(&k1, &k2, &m).unwrap();
+        store.write_incremental(&k1, &k2, &session).unwrap();
+
+        let manifest_path = f.ctx.store_root.join("v2/units/aa").join(&k1).join(&k2);
+        let incr_dir = f.dir.join("proj/target/release/incremental");
+        let unit = Unit {
+            llvm_only_marker: None,
+            uses_forge: false,
+            ctx: &f.ctx,
+            inv: &inv,
+            paths: &f.paths,
+            store: &store,
+            k1: k1.clone(),
+            complete: true,
+            sdkroot: None,
+            clippy: false,
+            incr: IncrementalPlan { cargo_dir: Some(&incr_dir), stage_pending: true, ..IncrementalPlan::default() },
+        };
+        // 1. Cold store hit restores compiled output and stages ONLY a tiny pointer file (lazy).
+        unit.restore(&k1, &manifest_path, &m).unwrap();
+        assert_eq!(fs::read(&rlib).unwrap(), b"good-rlib");
+        assert!(!store::has_finalized_incremental_session(&incr_dir.join("foo-1abc")));
+        let ptr_path = pending_ptr_path(&incr_dir, &inv.output_stem()).unwrap();
+        assert!(ptr_path.is_file(), "expected lazy pending pointer at {}", ptr_path.display());
+
+        // 2. Warm edit consumes pointer and materializes the finalized session + sibling .lock.
+        assert!(materialize_pending_incremental(&store, &incr_dir, &inv.output_stem()));
+        assert!(!ptr_path.exists(), "pointer must be consumed on warm edit");
+        assert!(store::has_finalized_incremental_session(&incr_dir.join("foo-1abc")));
+        assert!(incr_dir.join("foo-1abc/s-1000-2000.lock").is_file());
+
+        // 3. Missing optional incremental blob degrades gracefully without failing unit restore.
+        let missing_sha = "9".repeat(64);
+        let broken_session = store::IncrementalSession {
+            crate_dir: "foo-missing".into(),
+            session_dir: "s-1000-2000-abcdef".into(),
+            files: vec![store::IncrementalFile { name: "dep-graph.bin".into(), sha: missing_sha, size: 10 }],
+        };
+        let k2_bad = "c".repeat(64);
+        store.write_manifest(&k1, &k2_bad, &m).unwrap();
+        store.write_incremental(&k1, &k2_bad, &broken_session).unwrap();
+        let bad_manifest_path = f.ctx.store_root.join("v2/units/aa").join(&k1).join(&k2_bad);
+        let incr_dir2 = f.dir.join("proj2/target/release/incremental");
+        let unit2 = Unit {
+            incr: IncrementalPlan { cargo_dir: Some(&incr_dir2), stage_pending: true, ..IncrementalPlan::default() },
+            ..unit
+        };
+        unit2.restore(&k1, &bad_manifest_path, &m).unwrap();
+        assert_eq!(fs::read(&rlib).unwrap(), b"good-rlib");
+        assert!(!materialize_pending_incremental(&store, &incr_dir2, &inv.output_stem()));
+        assert!(!store::has_finalized_incremental_session(&incr_dir2.join("foo-missing")));
     }
 }

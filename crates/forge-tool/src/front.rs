@@ -588,20 +588,66 @@ pub(crate) fn project_target_dir(cwd: &Path) -> PathBuf {
     workspace_root(cwd).map(|root| root.join("target")).unwrap_or_else(|| cwd.to_path_buf())
 }
 
-/// Is this the first build of its profile in a target directory cargo has
-/// not used yet? Not when a config file names that directory: only cargo
-/// knows where it is.
-fn cold_target(parsed: &CargoArgs, cwd: &Path, root: &Path) -> bool {
+/// Marker left by `forge worktree seed` inside each seeded profile directory
+/// (containing only third-party dependencies, no workspace crates or
+/// incremental sessions yet) so the first `forge build` treats workspace
+/// crates as cold and restores them from the shared store.
+pub(crate) const SEEDED_MARKER: &str = ".forge-seeded";
+
+/// Profile directories under `target` for `profile` and target `triples`.
+fn profile_dirs(target: &Path, profile: &str, triples: &[String]) -> Option<Vec<PathBuf>> {
+    let name = match profile {
+        "dev" | "test" => "debug",
+        "bench" => "release",
+        name => name,
+    };
+    // Cargo prepares the host's directory too when it builds for a target.
+    if triples.is_empty() {
+        return Some(vec![target.join(name)]);
+    }
+    let mut dirs = Vec::with_capacity(triples.len());
+    // A target specification's directory is named after the file.
+    for t in triples {
+        let stem = Path::new(t).file_stem()?;
+        dirs.push(target.join(if t.ends_with(".json") { stem } else { OsStr::new(t) }).join(name));
+    }
+    Some(dirs)
+}
+
+fn dirs_are_cold(dirs: &[PathBuf]) -> bool {
+    dirs.iter().all(|dir| !dir.exists() || dir.join(SEEDED_MARKER).is_file())
+}
+
+/// Profile directories that `parsed` builds into, or `None` when a Cargo
+/// config file selects the target/build directory.
+fn target_profile_dirs(parsed: &CargoArgs, cwd: &Path, root: &Path) -> Option<Vec<PathBuf>> {
     let var = |name: &str| std::env::var_os(name).filter(|v| !v.is_empty());
     if var("CARGO_BUILD_BUILD_DIR").is_some()
         || parsed.config_args.overrides.iter().any(|o| o.contains("-dir") || Path::new(o).is_file())
         || cargo_config_mentions_from(cwd, &["target-dir", "build-dir"])
     {
-        return false;
+        return None;
     }
     let env = var("CARGO_TARGET_DIR").or_else(|| var("CARGO_BUILD_TARGET_DIR")).map(PathBuf::from);
     let target = target_dir_arg(&parsed.cargo).or(env).map_or_else(|| root.join("target"), |dir| cwd.join(dir));
-    cold_profile(&target, &parsed.profile, &parsed.targets)
+    profile_dirs(&target, &parsed.profile, &parsed.targets)
+}
+
+/// Is this the first build of its profile in a target directory cargo has
+/// not used yet (or freshly seeded by `forge worktree seed`)? Not when a
+/// config file names that directory: only cargo knows where it is.
+fn cold_target(parsed: &CargoArgs, cwd: &Path, root: &Path) -> bool {
+    target_profile_dirs(parsed, cwd, root).is_some_and(|dirs| dirs_are_cold(&dirs))
+}
+
+/// Seeded-profile markers to clear once the first build in a seeded target succeeds.
+fn seeded_markers_to_clear(parsed: &CargoArgs, cwd: &Path, root: &Path) -> Vec<PathBuf> {
+    target_profile_dirs(parsed, cwd, root)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|dir| dir.join(SEEDED_MARKER))
+        .filter(|marker| marker.is_file())
+        .collect()
 }
 
 /// The value of cargo's `--target-dir`.
@@ -616,20 +662,6 @@ fn target_dir_arg(args: &[String]) -> Option<PathBuf> {
         }
     }
     found
-}
-
-fn cold_profile(target: &Path, profile: &str, triples: &[String]) -> bool {
-    let name = match profile {
-        "dev" | "test" => "debug",
-        "bench" => "release",
-        name => name,
-    };
-    // Cargo prepares the host's directory too when it builds for a target.
-    if triples.is_empty() {
-        return !target.join(name).exists();
-    }
-    // A target specification's directory is named after the file.
-    triples.iter().all(|t| Path::new(t).file_stem().is_some_and(|stem| !target.join(if t.ends_with(".json") { stem } else { OsStr::new(t) }).join(name).exists()))
 }
 
 /// Why a toolchain was taken.
@@ -4020,6 +4052,11 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, install_bins: bool) -> CargoRun
     rustc_id.field(tc.rustc.as_os_str().as_encoded_bytes());
     let rustc_id = rustc_id.hex();
     cmd.env("__FORGE_RUSTC_ID", &rustc_id);
+    if tc.nightly() {
+        cmd.env("__FORGE_RUSTC_NIGHTLY", "1");
+    } else {
+        cmd.env_remove("__FORGE_RUSTC_NIGHTLY");
+    }
     cmd.env("__FORGE_HOST", tc.host());
     cmd.env("__FORGE_RUSTC_COMMIT", tc.version.lines().find_map(|l| l.strip_prefix("commit-hash: ")).unwrap_or(""));
     if !tc.sysroot().as_os_str().is_empty() {
@@ -4241,13 +4278,17 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, install_bins: bool) -> CargoRun
     // "Workspace crates"). Cargo's dev builds are incremental, and the
     // store takes none of those: the first build of a target directory has
     // no incremental cache to lose, so the wrapper does without one there.
-    cmd.env_remove("__FORGE_WORKSPACE_ROOT").env_remove("__FORGE_COLD_TARGET").env_remove("__FORGE_RELOCATE");
+    cmd.env_remove("__FORGE_WORKSPACE_ROOT")
+        .env_remove("__FORGE_COLD_TARGET")
+        .env_remove("__FORGE_RELOCATE")
+        .env_remove("__FORGE_ALLOW_UNSTABLE_REMAP");
     let relocate = cfg!(unix) && !elsewhere && std::env::var("FORGE_RELOCATE_WORKSPACE").map_or(true, |v| v != "0");
     if relocate {
         // What rustc writes depends on it: cargo must compile again when it
         // changes (see `compilation_config`).
         cmd.env("__FORGE_RELOCATE", "1");
     }
+    let mut seeded_markers = Vec::new();
     if relocate && !parsed.no_store {
         let start = parsed.project.as_ref().map_or_else(|| cwd.clone(), |p| cwd.join(p));
         if let Some(root) = workspace_root(&start) {
@@ -4255,6 +4296,10 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, install_bins: bool) -> CargoRun
             let chosen = ["CARGO_INCREMENTAL", "CARGO_BUILD_INCREMENTAL"].iter().any(|v| std::env::var_os(v).is_some());
             if builds && !chosen && cold_target(parsed, &cwd, &root) {
                 cmd.env("__FORGE_COLD_TARGET", "1");
+                seeded_markers = seeded_markers_to_clear(parsed, &cwd, &root);
+            }
+            if !crate::wrapper::rustc_bootstrap_disabled() {
+                cmd.env("__FORGE_ALLOW_UNSTABLE_REMAP", "1");
             }
             cmd.env("__FORGE_WORKSPACE_ROOT", root);
         }
@@ -4380,6 +4425,11 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, install_bins: bool) -> CargoRun
         }
         status = spawn(&mut cmd);
         log = read_log();
+    }
+    if status.as_ref().is_ok_and(std::process::ExitStatus::success) {
+        for marker in seeded_markers {
+            let _ = fs::remove_file(marker);
+        }
     }
     // The units an earlier build gave up on are compiled with LLVM without
     // another attempt: say it in every build that has them.
@@ -6130,12 +6180,18 @@ mod tests {
 
         let target = root.join("target");
         let triple = ["aarch64-apple-darwin".to_string()];
-        assert!(cold_profile(&target, "dev", &[]) && cold_profile(&target, "release", &[]));
+        let is_cold = |profile: &str, triples: &[String]| {
+            profile_dirs(&target, profile, triples).is_some_and(|dirs| dirs_are_cold(&dirs))
+        };
+        assert!(is_cold("dev", &[]) && is_cold("release", &[]));
         fs::create_dir_all(target.join("debug")).unwrap();
-        assert!(!cold_profile(&target, "dev", &[]) && !cold_profile(&target, "test", &[]) && cold_profile(&target, "release", &[]));
-        assert!(cold_profile(&target, "dev", &triple));
+        assert!(!is_cold("dev", &[]) && !is_cold("test", &[]) && is_cold("release", &[]));
+        fs::write(target.join("debug").join(SEEDED_MARKER), b"").unwrap();
+        assert!(is_cold("dev", &[]));
+        fs::remove_file(target.join("debug").join(SEEDED_MARKER)).unwrap();
+        assert!(is_cold("dev", &triple));
         fs::create_dir_all(target.join("aarch64-apple-darwin/debug")).unwrap();
-        assert!(!cold_profile(&target, "dev", &triple));
+        assert!(!is_cold("dev", &triple));
         let args = |s: &str| s.split_whitespace().map(str::to_string).collect::<Vec<_>>();
         assert_eq!(target_dir_arg(&args("build --target-dir a")), Some("a".into()));
         assert_eq!(target_dir_arg(&args("run --target-dir=b -- --target-dir c")), Some("b".into()));
