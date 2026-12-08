@@ -1022,8 +1022,11 @@ byte-identical to an existing store blob can share its blocks too. Each
 worktree keeps its own Cargo fingerprints and incremental state.
 `forge store gc` drops units not
 used for 30 days (or the least recently used ones above `--max-size`) and
-then the files no unit refers to. A missing or truncated file is a miss,
-never an error.
+then the files no unit refers to, however new. It holds the store's lock
+(`v2/gc.lock`) while it does, and a build holds it shared from the first
+file of a unit to its manifest, so a file no manifest names is never one a
+build is still storing, and `--max-size` bounds the whole store. A missing
+or truncated file is a miss, never an error.
 
 **Security.** Every blob is named by the BLAKE3 digest of its bytes, and every
 manifest records the digest and size of each output, so a hit verifies all

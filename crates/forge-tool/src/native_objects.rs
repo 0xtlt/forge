@@ -562,6 +562,8 @@ fn save(store: &Store, key: &Key, prefixes: &[(String, &str)], output: &Path, st
     });
     let key = if local { &key.exact } else { &key.shared };
     let hashed = store::HashedBytes::new(object);
+    // Until the manifest names it, `gc` must not take the object.
+    let _lock = store.write_lock().ok()?;
     let method = store.ingest_hashed_file(output, &hashed).ok()?;
     let sha = hashed.sha().to_owned();
     let size = hashed.len() as u64;
