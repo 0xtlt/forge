@@ -6,7 +6,7 @@
 //! defined outside the loop and which can execute speculatively:
 //! * pure instructions (constants themselves stay put: they are copied into
 //!   the preheader when a hoisted instruction needs them);
-//! * division/remainder by a constant that is neither 0 nor -1;
+//! * division/remainder by a nonzero constant, except signed division/remainder by -1;
 //! * non-volatile loads marked both `readonly` and `notrap`;
 //! * other non-volatile loads when nothing in the loop may write their
 //!   bytes (no aliasing store or copy, no call that may touch them) and
