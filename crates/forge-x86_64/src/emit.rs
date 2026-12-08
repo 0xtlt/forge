@@ -2764,6 +2764,7 @@ fn is_terminator_inst(mi: MInst) -> bool {
             | MInst::JumpTable { .. }
             | MInst::Ret { .. }
             | MInst::TailCall { .. }
+            | MInst::TailCallInd { .. }
             | MInst::Trap { .. }
     )
 }
@@ -5092,6 +5093,16 @@ impl Emitter<'_> {
                 let at = self.code.len();
                 enc::imm32(self.code, 0);
                 self.reloc(at, RelocKind::X86CallPc32, target, 0);
+                self.dead_end = self.pos();
+            }
+            MInst::TailCallInd { rn, .. } => {
+                let mut r = h(rn);
+                if self.frame.needs_frame && (r == RBPH || self.frame.saved.iter().any(|&p| hw(p) == r)) {
+                    self.mov_rr(Sz::Q, R11H, r);
+                    r = R11H;
+                }
+                self.epilogue();
+                enc::rr(self.code, 0, self.frame.win64, 0xFF, 4, r, 0);
                 self.dead_end = self.pos();
             }
             MInst::Jump { target } => {

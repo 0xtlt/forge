@@ -466,6 +466,295 @@ int main(void) {
     }
 }
 
+/// Indirect sibling tail calls (`call_indirect` right before `return`),
+/// including a `wasmi`-style direct-threaded bytecode interpreter chain
+/// running 300k+ hops on a 256 KB thread stack (guaranteed stack overflow if
+/// indirect TCO regresses), `nonnull` return pass-through, callee pointer
+/// aliasing with argument registers, callee-saved register preservation across
+/// a large frame epilogue, non-escaping vs escaping `stack_addr`, and
+/// self-passing `fp(fp, ...)`.
+#[test]
+fn indirect_tail_calls() {
+    require_cc!();
+    let ir = r#"
+decl @c_bump(i64) -> i64 import
+decl @c_read_ptr(i64) -> i64 import
+decl @c_sret_add(i64 sret, i64, i64) import
+
+func @local_nocap(i64, i64) -> i64 local {
+block0(p: i64, k: i64):
+  v = load.i64 p
+  s = iadd v, k
+  return s
+}
+
+; Direct-threaded interpreter handlers:
+;   (ip, state, acc, steps_left, aux0, aux1, f0) -> i8 zext (nonnull)
+; Bytecode word layout at `ip`: [handler_fn_ptr: i64, imm: i64] (16 bytes/op).
+func @op_add(i64, i64, i64, i64, i64, i64, f64) -> i8 zext export {
+  sig0 = (i64, i64, i64, i64, i64, i64, f64) -> i8 zext
+block0(ip: i64, st: i64, acc: i64, left: i64, a0: i64, a1: i64, f0: f64):
+  imm = load.i64 ip+8
+  acc2 = iadd acc, imm
+  k16 = iconst.i64 16
+  ip2 = iadd ip, k16
+  next = load.i64 ip2
+  r = call_indirect sig0, next(ip2, st, acc2, left, a0, a1, f0)
+  nn = nonnull.i8 r
+  return nn
+}
+
+func @op_xor(i64, i64, i64, i64, i64, i64, f64) -> i8 zext export {
+  sig0 = (i64, i64, i64, i64, i64, i64, f64) -> i8 zext
+block0(ip: i64, st: i64, acc: i64, left: i64, a0: i64, a1: i64, f0: f64):
+  imm = load.i64 ip+8
+  acc2 = bxor acc, imm
+  k16 = iconst.i64 16
+  ip2 = iadd ip, k16
+  next = load.i64 ip2
+  r = call_indirect sig0, next(ip2, st, acc2, left, a0, a1, f0)
+  nn = nonnull.i8 r
+  return nn
+}
+
+; Exercises non-escaping StackAddr (both on an unreachable error path and
+; passed to an `sret` + local `nocapture` call) AND a non-leaf frame where
+; the indirect callee pointer is live across earlier calls (callee-saved).
+func @op_branch_checked(i64, i64, i64, i64, i64, i64, f64) -> i8 zext export {
+  ss0 = slot 4096 align 16
+  ss1 = slot 24 align 8
+  sig0 = (i64, i64, i64, i64, i64, i64, f64) -> i8 zext
+block0(ip: i64, st: i64, acc: i64, left: i64, a0: i64, a1: i64, f0: f64):
+  z = iconst.i64 0
+  bad = icmp slt left, z
+  brif bad, block_err, block_ok
+block_err:
+  ep = stack_addr ss0
+  store left, ep
+  _e = call @c_read_ptr(ep)
+  code_err = iconst.i8 2
+  return code_err
+block_ok:
+  done = icmp eq left, z
+  brif done, block_next, block_loop
+block_next:
+  k16 = iconst.i64 16
+  ip_out = iadd ip, k16
+  next_out = load.i64 ip_out
+  r_out = call_indirect sig0, next_out(ip_out, st, acc, left, a0, a1, f0)
+  nn_out = nonnull.i8 r_out
+  return nn_out
+block_loop:
+  disp = load.i64 ip+8
+  ip_back = iadd ip, disp
+  next_back = load.i64 ip_back
+  k1 = iconst.i64 1
+  left2 = isub left, k1
+  ; Use non-escaping sret + local nocapture call only when `a0 != 0`, keeping
+  ; `next_back` live across calls in a callee-saved register.
+  use_slot = icmp ne a0, z
+  brif use_slot, block_slot, block_go(acc)
+block_slot:
+  sp1 = stack_addr ss1
+  call @c_sret_add(sp1, acc, z)
+  acc_s = call @local_nocap(sp1, z)
+  jump block_go(acc_s)
+block_go(acc_final: i64):
+  r_back = call_indirect sig0, next_back(ip_back, st, acc_final, left2, a0, a1, f0)
+  nn_back = nonnull.i8 r_back
+  return nn_back
+}
+
+func @op_halt(i64, i64, i64, i64, i64, i64, f64) -> i8 zext export {
+block0(ip: i64, st: i64, acc: i64, left: i64, a0: i64, a1: i64, f0: f64):
+  store acc, st
+  store f0, st+8
+  ok = iconst.i8 1
+  return ok
+}
+
+; Self-referential indirect tail call: callee pointer is ALSO arg 0.
+func @self_pass(i64, i64, i64) -> i64 export {
+  sig0 = (i64, i64, i64) -> i64
+block0(fp: i64, n: i64, acc: i64):
+  z = iconst.i64 0
+  done = icmp eq n, z
+  brif done, block1, block2
+block1:
+  return acc
+block2:
+  k1 = iconst.i64 1
+  n2 = isub n, k1
+  acc2 = iadd acc, n
+  r = call_indirect sig0, fp(fp, n2, acc2)
+  return r
+}
+
+; Non-leaf indirect tail call preserving callee-saved target across a large frame.
+func @saved_callee_large_frame(i64, i64, i64) -> i64 export {
+  ss0 = slot 8192 align 16
+  sig0 = (i64, i64, i64) -> i64
+block0(fp: i64, a: i64, b: i64):
+  z = iconst.i64 0
+  bad = icmp slt a, z
+  brif bad, block_err, block_go
+block_err:
+  p = stack_addr ss0
+  store b, p
+  v = call @c_read_ptr(p)
+  return v
+block_go:
+  a2 = call @c_bump(a)
+  b2 = call @c_bump(b)
+  r = call_indirect sig0, fp(fp, a2, b2)
+  return r
+}
+
+; Escaping StackAddr passed to indirect callee MUST NOT tail-call.
+func @escaping_ind(i64, i64) -> i64 export {
+  ss0 = slot 8 align 8
+  sig0 = (i64) -> i64
+block0(fp: i64, x: i64):
+  p = stack_addr ss0
+  store x, p
+  r = call_indirect sig0, fp(p)
+  return r
+}
+"#;
+    let c = r#"
+#include <stdio.h>
+#include <stdint.h>
+#include <stdlib.h>
+#ifndef _WIN32
+#include <pthread.h>
+#endif
+
+typedef uint8_t (*handler_t)(int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, double);
+uint8_t op_add(int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, double);
+uint8_t op_xor(int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, double);
+uint8_t op_branch_checked(int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, double);
+uint8_t op_halt(int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, double);
+int64_t self_pass(int64_t, int64_t, int64_t);
+int64_t saved_callee_large_frame(int64_t, int64_t, int64_t);
+int64_t escaping_ind(int64_t, int64_t);
+
+struct big_ret {
+  int64_t a, b, c;
+};
+int64_t c_bump(int64_t x) { return x + 3; }
+int64_t c_read_ptr(int64_t p) { return *(int64_t *)p + 7; }
+struct big_ret c_sret_add(int64_t a, int64_t b) {
+  struct big_ret r = { a + b, a, b };
+  return r;
+}
+static int64_t target_sum(int64_t fp, int64_t a, int64_t b) { (void)fp; return a * 10 + b; }
+
+struct state_t {
+  int64_t acc;
+  double f0;
+};
+
+struct thread_res {
+  uint8_t status_fast;
+  uint8_t status_slot;
+  int64_t acc_fast;
+  int64_t acc_slot;
+  double f_fast;
+  int64_t self_res;
+};
+
+static void *run_on_small_stack(void *arg) {
+  struct thread_res *out = (struct thread_res *)arg;
+  /* 4-op loop: op_add(+5), op_xor(^3), op_branch_checked(-32 bytes), op_halt.
+     100,000 loop iterations = 300,001 indirect tail-call hops (> 4.8 MB if frames leak). */
+  int64_t code[8] = {
+    (int64_t)(uintptr_t)op_add,            5,
+    (int64_t)(uintptr_t)op_xor,            3,
+    (int64_t)(uintptr_t)op_branch_checked, -32,
+    (int64_t)(uintptr_t)op_halt,           0,
+  };
+  struct state_t st1 = {0, 0.0};
+  out->status_fast = op_add((int64_t)(uintptr_t)code, (int64_t)(uintptr_t)&st1, 0, 100000, 0, 11, 3.5);
+  out->acc_fast = st1.acc;
+  out->f_fast = st1.f0;
+
+  struct state_t st2 = {0, 0.0};
+  out->status_slot = op_add((int64_t)(uintptr_t)code, (int64_t)(uintptr_t)&st2, 0, 100000, 1, 11, 3.5);
+  out->acc_slot = st2.acc;
+
+  out->self_res = self_pass((int64_t)(uintptr_t)self_pass, 300000, 0);
+  return 0;
+}
+
+int main(void) {
+  struct thread_res res = {0};
+#ifndef _WIN32
+  pthread_attr_t attr;
+  pthread_t t;
+  pthread_attr_init(&attr);
+  if (pthread_attr_setstacksize(&attr, 256 * 1024) != 0) abort();
+  if (pthread_create(&t, &attr, run_on_small_stack, &res) != 0) abort();
+  pthread_join(t, 0);
+  pthread_attr_destroy(&attr);
+#else
+  run_on_small_stack(&res);
+#endif
+  int64_t saved = saved_callee_large_frame((int64_t)(uintptr_t)target_sum, 4, 5);
+  int64_t esc = escaping_ind((int64_t)(uintptr_t)c_read_ptr, 35);
+  printf("%u %u %lld %lld %.1f %lld %lld %lld\n",
+         res.status_fast, res.status_slot,
+         (long long)res.acc_fast, (long long)res.acc_slot,
+         res.f_fast, (long long)res.self_res,
+         (long long)saved, (long long)esc);
+  return 0;
+}
+"#;
+    // Expected acc after 100,001 iterations of (acc + 5) ^ 3:
+    let mut expected_acc = 0i64;
+    for _ in 0..=100_000 {
+        expected_acc = (expected_acc + 5) ^ 3;
+    }
+    let expected_self: i64 = 300_000i64 * 300_001i64 / 2;
+    let expected = format!("1 1 {expected_acc} {expected_acc} 3.5 {expected_self} 78 42\n");
+    // O2 runs `fnattr::mark_nocapture` so `op_branch_checked` (calling `local_nocap`
+    // with a local `stack_addr`) also tail-calls; verify both O2 and O3.
+    for opt in [forge::OptLevel::O2, forge::OptLevel::O3] {
+        let out = common::run_opt("indirect_tail", ir, c, opt);
+        assert_eq!(out, expected, "{opt:?}");
+    }
+    // At O0, functions without `local_nocap` (`op_add`, `op_xor`, `self_pass`,
+    // `saved_callee_large_frame`) still tail-call; check disassembly on host.
+    let dis = common::disasm_ir(ir);
+    if dis.is_empty() {
+        return;
+    }
+    let body = |name: &str| {
+        let at = dis.find(&format!("<_{name}>:")).or_else(|| dis.find(&format!("<{name}>:")));
+        let s = &dis[at.unwrap_or_else(|| panic!("{name} in\n{dis}"))..];
+        s[..s[1..].find("\n\n").map_or(s.len(), |e| e + 1)].to_string()
+    };
+    let has_tail_ind = |s: &str| {
+        if common::aarch64() {
+            s.contains("\tbr\t")
+        } else {
+            s.contains("jmpq\t*") || s.contains("jmp\t*")
+        }
+    };
+    let has_call_ind = |s: &str| {
+        if common::aarch64() {
+            s.contains("\tblr\t")
+        } else {
+            s.contains("callq\t*") || s.contains("call\t*")
+        }
+    };
+    for f in ["op_add", "op_xor", "self_pass", "saved_callee_large_frame"] {
+        let b = body(f);
+        assert!(has_tail_ind(&b) && !has_call_ind(&b), "{f} should indirect tail-call:\n{b}");
+    }
+    let esc_body = body("escaping_ind");
+    assert!(has_call_ind(&esc_body) && !has_tail_ind(&esc_body), "escaping_ind must keep indirect call:\n{esc_body}");
+}
+
 /// Values whose register already holds them zero-extended are not
 /// extended again: a 32-bit sum or difference (a `w` instruction clears
 /// the upper half), and a narrow call result or parameter marked `zext`

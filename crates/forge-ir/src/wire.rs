@@ -1169,6 +1169,7 @@ pub(crate) fn read_func_decl(r: &mut Reader<'_>) -> io::Result<FuncDecl> {
         noreturn: (flags & 0x08) != 0,
         nounwind: (flags & 0x10) != 0,
         drop_glue: (flags & 0x20) != 0,
+        nocapture: 0,
         wasm_import,
     })
 }

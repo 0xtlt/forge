@@ -305,6 +305,23 @@ pub(crate) fn mark_local_nounwind(m: &mut Module) {
     }
 }
 
+/// Persists inferred per-parameter `nocapture` masks on [`FuncDecl::nocapture`]
+/// so codegen can prove local stack addresses do not escape across earlier
+/// calls before a tail call.
+pub(crate) fn mark_nocapture(m: &mut Module) {
+    let Some(sums) = solve_module(&m.bodies, &m.decls) else { return };
+    for (i, d) in m.decls.funcs.iter_mut().enumerate() {
+        let abi = abi_nocapture(&d.sig);
+        d.nocapture = if d.linkage == Linkage::Weak {
+            abi
+        } else if let Some(s) = sums.get(FuncId::new(i)) {
+            s.nocapture | abi
+        } else {
+            abi
+        };
+    }
+}
+
 /// The parameters the ABI says are not captured: the return slot and
 /// values passed by reference (`ArgPurpose`). This holds for any callee,
 /// known or not.

@@ -244,6 +244,10 @@ pub struct FuncDecl {
     /// Drop glue (`drop_in_place::<T>`): it destroys the value its
     /// argument points to, and is called wherever such a value dies.
     pub drop_glue: bool,
+    /// Bitmask of parameters (`0..30`) proven not to capture their pointer
+    /// argument (populated by `forge-opt::fnattr` alongside ABI `nocapture`).
+    #[serde(skip)]
+    pub nocapture: u32,
     /// Explicit host import, independent of the linker symbol name.
     #[serde(skip)]
     pub wasm_import: Option<Box<WasmImport>>,
@@ -504,6 +508,7 @@ impl ModuleDecls {
             noreturn: false,
             nounwind: false,
             drop_glue: false,
+            nocapture: 0,
             wasm_import: None,
         });
         self.func_names.insert_unique_with_hash(hash, id.0);

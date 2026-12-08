@@ -149,6 +149,7 @@ fn rewrite_pre_inst(
         | MInst::CallInd { .. }
         | MInst::Invoke { .. }
         | MInst::TailCall { .. }
+        | MInst::TailCallInd { .. }
         | MInst::TlsAddr { .. }
         | MInst::StackAddr { .. }
         | MInst::JumpTable { .. }
@@ -675,6 +676,7 @@ fn block_ret_candidate(lc: &LowerCtx, li: usize, edits: &[Edit], remat_def: &[u3
             | MInst::CallInd { .. }
             | MInst::Invoke { .. }
             | MInst::TailCall { .. }
+            | MInst::TailCallInd { .. }
             | MInst::TlsAddr { .. }
             | MInst::StackAddr { .. }
             | MInst::JumpTable { .. }
@@ -761,6 +763,7 @@ pub(super) fn plan(
                 | MInst::CallInd { .. }
                 | MInst::Invoke { .. }
                 | MInst::TailCall { .. }
+                | MInst::TailCallInd { .. }
                 | MInst::TlsAddr { .. }
                 | MInst::JumpTable { .. }
                 | MInst::Raw { .. }

@@ -2160,9 +2160,12 @@ impl<'a> Lower<'a> {
             defs.insert(p);
         }
         if tail {
-            let Ok(t) = target else { unreachable!("indirect tail call") };
             let info = self.add_info(CallInfo { uses, ..Default::default() });
-            self.emit(MInst::TailCall { target: t, info });
+            match (target, callee) {
+                (Ok(t), _) => self.emit(MInst::TailCall { target: t, info }),
+                (Err(_), Some(rn)) => self.emit(MInst::TailCallInd { rn, info }),
+                _ => unreachable!(),
+            }
             return Ok(());
         }
         let vararg_xmm = sig.variadic_from.filter(|_| !win64).map(|_| abi.num_xmm);

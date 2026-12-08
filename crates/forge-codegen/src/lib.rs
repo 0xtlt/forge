@@ -26,6 +26,7 @@ pub mod reg;
 pub mod regalloc;
 pub mod stack_protect;
 pub mod stack_slots;
+pub mod tail_call;
 pub mod tls;
 pub mod triple;
 pub mod wineh;

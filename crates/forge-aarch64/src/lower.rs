@@ -2318,39 +2318,65 @@ impl<'a> Lower<'a> {
         }
     }
 
-    /// The direct call right before `ret` if it can become a tail call: the
-    /// return passes the call's results through unchanged, both signatures
-    /// return the same way, the callee takes no stack arguments, and no
-    /// stack slot address can outlive the frame.
+    /// The direct or indirect call right before `ret` if it can become a tail
+    /// call: the return passes the call's results through unchanged, both
+    /// signatures return the same way, the callee takes no stack arguments,
+    /// and no stack slot address can outlive the frame.
     fn tail_call_candidate(&self, ret: Inst, ret_args: ValueList) -> Option<Inst> {
         let f = self.f;
-        if self.c.has_stack_addr || crate::no_tail_calls() {
+        if self.c.canary_slot.is_some() || crate::no_tail_calls() {
             return None;
         }
-        let insts = f.block_insts(Block::new(self.cur_block as usize));
+        let block = Block::new(self.cur_block as usize);
+        let insts = f.block_insts(block);
         let k = insts.iter().position(|&i| i == ret)?;
-        let call = *insts.get(k.checked_sub(1)?)?;
+        let mut call_pos = k.checked_sub(1)?;
+        while matches!(*f.inst(insts[call_pos]), InstData::Unary { op: UnaryOp::NonNull, .. }) {
+            call_pos = call_pos.checked_sub(1)?;
+        }
+        let call = insts[call_pos];
         if !self.c.hoisted[self.cur_block as usize].is_empty() {
             return None;
         }
-        let InstData::Call { callee, args } = *f.inst(call) else { return None };
-        // Calls the backend expands in place are not calls.
-        if forge_codegen::legalize::func_id_libcall(callee).is_none() && self.decls.func(callee).name.starts_with("__forge_") {
-            return None;
-        }
         let lib_sig;
-        let sig = match forge_codegen::legalize::func_id_libcall(callee) {
-            Some(lc) => {
-                lib_sig = forge_codegen::legalize::libcall_signature(lc);
-                &lib_sig
+        let (sig, args) = match *f.inst(call) {
+            InstData::Call { callee, args } => {
+                // Calls the backend expands in place are not calls.
+                if forge_codegen::legalize::func_id_libcall(callee).is_none()
+                    && self.decls.func(callee).name.starts_with("__forge_")
+                {
+                    return None;
+                }
+                let sig = match forge_codegen::legalize::func_id_libcall(callee) {
+                    Some(lc) => {
+                        lib_sig = forge_codegen::legalize::libcall_signature(lc);
+                        &lib_sig
+                    }
+                    None => &self.decls.func(callee).sig,
+                };
+                (sig, args)
             }
-            None => &self.decls.func(callee).sig,
+            InstData::CallIndirect { sig, args, .. } => (&f.sigs[sig.index()], args),
+            _ => return None,
         };
         if sig.variadic_from.is_some() || sig.returns != f.sig.returns {
             return None;
         }
+        let strip_nonnull = |mut v: Value| {
+            loop {
+                v = f.resolve(v);
+                if let ValueDef::Result(d, 0) = f.value_def(v)
+                    && let InstData::Unary { op: UnaryOp::NonNull, arg, .. } = *f.inst(d)
+                {
+                    v = arg;
+                    continue;
+                }
+                return v;
+            }
+        };
         let results: SmallVec<[Value; 2]> = f.inst_results(call).collect();
-        if f.list(ret_args) != &results[..] {
+        let ret_vals = f.list(ret_args);
+        if ret_vals.len() != results.len() || !ret_vals.iter().zip(&results).all(|(&a, &r)| strip_nonnull(a) == r) {
             return None;
         }
         let nflat: usize = sig.params.iter().map(|p| if p.ty == Type::I128 { 2 } else { 1 }).sum();
@@ -2359,7 +2385,13 @@ impl<'a> Lower<'a> {
         }
         let abi = classify(sig, &[], self.platform).ok()?;
         let in_regs = |l: &ArgLoc| matches!(l, ArgLoc::Reg(_) | ArgLoc::RegPair(..));
-        (abi.stack_size == 0 && abi.args.iter().all(in_regs) && abi.rets.iter().all(in_regs)).then_some(call)
+        if abi.stack_size != 0 || !abi.args.iter().all(in_regs) || !abi.rets.iter().all(in_regs) {
+            return None;
+        }
+        if self.c.has_stack_addr && forge_codegen::tail_call::stack_addr_escapes_to_tail_call(f, self.decls, block, call) {
+            return None;
+        }
+        Some(call)
     }
 
     fn add_info(&mut self, ci: CallInfo) -> u32 {
@@ -3563,6 +3595,7 @@ pub(crate) fn mem_effect(mi: &MInst) -> u8 {
         | MInst::CallInd { .. }
         | MInst::Ret { .. }
         | MInst::TailCall { .. }
+        | MInst::TailCallInd { .. }
         | MInst::Jump { .. }
         | MInst::Invoke { .. }
         | MInst::CondBr { .. }
