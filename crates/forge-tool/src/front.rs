@@ -5048,7 +5048,15 @@ pub fn setup_cmd(args: &[String]) -> i32 {
 
     let mut resolved = Vec::new();
     let mut skipped: Vec<(PathBuf, String)> = Vec::new();
+    // Installed plugins built for another machine: no rustc here loads them,
+    // and their marker must not be written again (over a new plugin in
+    // their slot, say).
+    let mut foreign: Vec<PathBuf> = Vec::new();
     for (plugin, source) in sources {
+        if !is_explicit && Marker::read(&plugin).is_some_and(|m| m.foreign()) {
+            foreign.push(plugin);
+            continue;
+        }
         // What the plugin links against decides: the marker must not name the
         // toolchain of another rustc, whatever is selected here. When a
         // rustc_driver hash is present, prefer a pinned rustup toolchain over
@@ -5086,7 +5094,11 @@ pub fn setup_cmd(args: &[String]) -> i32 {
         resolved.push((source, tc));
     }
     if resolved.is_empty() {
-        if let Some((plugin, driver)) = skipped.first() {
+        if let Some(plugin) = foreign.first()
+            && skipped.is_empty()
+        {
+            eprintln!("forge: {} was built for another machine. Build the plugin on this one and pass --backend <path>.", plugin.display());
+        } else if let Some((plugin, driver)) = skipped.first() {
             eprintln!("forge: {} was built for a rustc that is not installed ({driver}). Install its toolchain, or build the plugin again.", plugin.display());
         } else {
             eprintln!("forge: no Rust toolchain found (install rustup, or ensure rustc and cargo are on PATH)");
@@ -5095,10 +5107,18 @@ pub fn setup_cmd(args: &[String]) -> i32 {
     }
 
     let bin = bin_dir.join(format!("forge{}", std::env::consts::EXE_SUFFIX));
-    let mut installed = Vec::with_capacity(resolved.len());
+    let mut installed: Vec<(PathBuf, Toolchain, Marker)> = Vec::with_capacity(resolved.len());
+    let same = |a: &Path, b: &Path| a == b || a.canonicalize().is_ok_and(|a| b.canonicalize().is_ok_and(|b| a == b));
     for (source, tc) in resolved {
         let marker = Marker { version: tc.version.clone(), toolchain: tc.pinned_name() };
         let dest = plugin_dest(&backend_dir, &source, &tc);
+        // Each slot is listed, and has its marker written, once: for the
+        // plugin last copied there.
+        let slot = installed.iter().position(|(d, _, _)| same(d, &dest));
+        // An installed plugin whose slot a new one took in this run: gone.
+        if slot.is_some() && same(&source, &dest) {
+            continue;
+        }
         let step = || -> std::io::Result<()> {
             if let Some(parent) = dest.parent() {
                 store::create_private_dir_all(parent)?;
@@ -5118,7 +5138,10 @@ pub fn setup_cmd(args: &[String]) -> i32 {
             eprintln!("forge: setup failed: {e}");
             return 1;
         }
-        installed.push((dest, tc, marker));
+        match slot {
+            Some(i) => installed[i] = (dest, tc, marker),
+            None => installed.push((dest, tc, marker)),
+        }
     }
     let bin_step = || -> std::io::Result<()> {
         store::create_private_dir_all(&bin_dir)?;
@@ -5139,6 +5162,10 @@ pub fn setup_cmd(args: &[String]) -> i32 {
     }
     for (plugin, driver) in &skipped {
         println!("backend    {} (skipped: matching rustc not installed, {driver})", plugin.display());
+    }
+    // Unless a plugin for this machine took its place.
+    for plugin in foreign.iter().filter(|p| !installed.iter().any(|(d, _, _)| same(d, p))) {
+        println!("backend    {} (skipped: built for another machine)", plugin.display());
     }
     println!("forge      {}", bin.display());
     for check in [crate::doctor::forge_on_path(), crate::doctor::ccache()].into_iter().flatten() {

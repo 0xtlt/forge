@@ -1257,3 +1257,54 @@ fn foreign_plugin_next_to_forge_suggests_file_removal_not_rm_r() {
     assert!(line(&slot_out, "warn", "plugin").contains("is for another machine"), "{}", slot_out.stdout);
     assert!(slot_out.stdout.contains(&format!("rm -r {}", slot_dir.display())), "{}", slot_out.stdout);
 }
+
+/// `forge setup` with no `FORGE_HOME`, a new plugin next to `forge`, and in
+/// `~/.forge` a plugin for another machine on top plus an older one of this
+/// machine in a per-toolchain slot (#745): each slot is listed once, and the
+/// top one ends with the new plugin and this machine's marker.
+#[test]
+fn setup_lists_each_slot_once_with_the_marker_of_its_plugin() {
+    let f = Fixture::new("slots");
+    let other = if HOST == "x86_64-apple-darwin" { "aarch64-apple-darwin" } else { "x86_64-apple-darwin" };
+    let foreign_name = format!("{PINNED}-{other}");
+    f.toolchain_for(other, &f.0.join("rustup/toolchains").join(&foreign_name), "8eb778d04", "ffeeddccbbaa9988");
+    let version = |host: &str| format!("rustc 1.102.0-nightly (8eb778d04)\ncommit-hash: 8eb778d04\nhost: {host}\nrelease: 1.102.0-nightly\n");
+    let home = f.0.join("user");
+    let backend = home.join(".forge/backend");
+    let (top, slot) = (backend.join(PLUGIN), backend.join(PINNED).join(PLUGIN));
+    fs::create_dir_all(slot.parent().unwrap()).unwrap();
+    let native = format!("\0@rpath/librustc_driver-0011223344556677.{DLL}\0");
+    fs::write(&slot, &native).unwrap();
+    fs::write(slot.with_extension("rustc-version"), format!("{}toolchain: {PINNED}\n", version(HOST))).unwrap();
+    fs::write(&top, format!("\0@rpath/librustc_driver-ffeeddccbbaa9988.{DLL}\0")).unwrap();
+    fs::write(top.with_extension("rustc-version"), format!("{}toolchain: {foreign_name}\n", version(other))).unwrap();
+    let fresh = format!("{native}new");
+    fs::write(f.exe().with_file_name(PLUGIN), &fresh).unwrap();
+
+    let mut cmd = Command::new(f.exe());
+    for (name, _) in std::env::vars_os() {
+        if ["FORGE_", "__FORGE_", "CARGO", "RUSTUP", "RUSTC"].iter().any(|p| name.to_string_lossy().starts_with(p)) {
+            cmd.env_remove(&name);
+        }
+    }
+    let out = cmd
+        .arg("setup")
+        .current_dir(f.0.join("project"))
+        .env("HOME", &home)
+        .env("RUSTUP_HOME", f.0.join("rustup"))
+        .env("CARGO_HOME", f.0.join("cargo-home"))
+        .env("PATH", format!("{}:/usr/bin:/bin", f.0.join("path").display()))
+        .env("__FORGE_ROSETTA", "0")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "{stdout}{}", String::from_utf8_lossy(&out.stderr));
+    let listed = |plugin: &Path| {
+        let canonical = plugin.canonicalize().unwrap();
+        stdout.lines().filter(|l| l.strip_prefix("backend    ").is_some_and(|p| Path::new(p.split(" (").next().unwrap()) == canonical)).count()
+    };
+    assert_eq!((listed(&top), listed(&slot)), (1, 1), "{stdout}");
+    assert!(!stdout.contains("another machine"), "{stdout}");
+    assert_eq!(fs::read_to_string(&top).unwrap(), fresh);
+    assert!(fs::read_to_string(top.with_extension("rustc-version")).unwrap().contains(&format!("host: {HOST}\n")));
+}
