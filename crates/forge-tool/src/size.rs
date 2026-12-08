@@ -44,8 +44,9 @@ pub struct Report {
 pub struct Entry {
     pub name: String,
     pub size: u64,
-    /// `code`, `data`... for sections; the number of functions for crates.
+    /// `code`, `data`... for sections; empty for crates.
     pub kind: String,
+    /// The number of functions for crates; zero for sections.
     pub count: u64,
 }
 

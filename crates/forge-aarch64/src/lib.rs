@@ -41,8 +41,8 @@ pub struct Aarch64Isa {
     /// (macOS, Catalyst, simulators, visionOS), excluding Armv8.0 iOS/tvOS
     /// device targets that may have 4 KiB pages.
     apple_silicon: bool,
-    /// LSE atomics (ARMv8.1): every Apple arm64 CPU has them; the baseline
-    /// of the other targets is ARMv8.0. `FORGE_AARCH64_LSE=0/1` overrides.
+    /// LSE atomics (ARMv8.1): enabled by default on Apple Silicon targets;
+    /// other targets default to ARMv8.0. `FORGE_AARCH64_LSE=0/1` overrides.
     lse: bool,
     crc: bool,
     fp16: bool,

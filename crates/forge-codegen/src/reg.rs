@@ -8,7 +8,7 @@
 
 use std::fmt;
 
-/// Physical register numbers are below this limit; virtual registers above.
+/// Physical register encodings are below this limit; virtual register encodings start at it.
 pub const PREG_LIMIT: u32 = 128;
 
 /// Register class of a virtual register: which register bank it lives in

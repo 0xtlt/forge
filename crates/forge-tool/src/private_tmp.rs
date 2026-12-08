@@ -7,8 +7,9 @@
 //! readable by its owner only, and removed with its contents when dropped.
 //!
 //! On Unix the parent directory must also be safe to create in: private to
-//! the current user, or sticky like `/tmp`. Otherwise another user could
-//! rename the fresh directory away and put their own in its place.
+//! the current user, or sticky and owned by root or the current user (like
+//! `/tmp`). Otherwise another user could rename the fresh directory away and
+//! put their own in its place.
 
 use std::fs::{self, File};
 use std::collections::hash_map::RandomState;
@@ -24,9 +25,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 ///
 /// On Unix it is created with mode `0700` under a random name, in a parent
 /// that is either owned by the current user and not writable by group or
-/// others, or has the sticky bit set (like `/tmp`): no other user can then
-/// remove or replace the entry. A world- or group-writable parent without
-/// the sticky bit is refused with [`io::ErrorKind::PermissionDenied`].
+/// others, or has the sticky bit set and is owned by root or the current
+/// user (like `/tmp`): no other user can then remove or replace the entry.
+/// A world- or group-writable parent without the sticky bit is refused with
+/// [`io::ErrorKind::PermissionDenied`].
 ///
 /// On Windows no such check is made: [`std::env::temp_dir`] defaults to the
 /// per-user `%LOCALAPPDATA%\Temp`, and the directory relies on that

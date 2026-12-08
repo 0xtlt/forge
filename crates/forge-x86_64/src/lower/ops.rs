@@ -833,7 +833,8 @@ impl<'a> Lower<'a> {
         Ok(())
     }
 
-    /// A unique incoming branch proved the input to this bit scan nonzero.
+    /// A `NonNull` marker or a unique incoming branch proved the input to
+    /// this bit scan nonzero.
     fn nonzero_at(&self, inst: Inst, arg: Value) -> bool {
         let f = self.f;
         let arg = f.resolve(arg);

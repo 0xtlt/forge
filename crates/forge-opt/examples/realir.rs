@@ -1,5 +1,5 @@
 //! Optimizes IR dumped by `FORGE_DUMP_MODULE=1 FORGE_OPT=0 rustc -Zcodegen-backend=...`.
-//! `cargo run --release --example realir -- dump.log [O2] [func-filter]`
+//! `cargo run --release --example realir -- dump.log [O1|O2|O3] [func-filter]`
 use std::time::Instant;
 
 use forge_ir::*;

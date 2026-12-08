@@ -43,8 +43,9 @@ emit.rs                     frame layout, prologue/epilogue, edits (moves),
   function's literal pool (also when rematerialized under pressure). Single-instruction constants are
   rematerialized at each use **in their defining block**; uses in other blocks
   share the definition (so constants hoisted out of loops stay hoisted).
-* Switch: dense (≥4 cases, range ≤ 3·cases) → bounds check + inline relative
-  jump table (`adr/ldrsw/add/br`); otherwise a binary/linear compare tree.
+* Switch: dense (≥4 merged ranges, key span < 3·retained cases and < 65,536)
+  → bounds check + inline relative jump table (`adr/ldrsw/add/br`); otherwise a
+  binary/linear compare tree.
 * Critical edges and edges with block arguments out of multi-successor
   blocks get **edge blocks**; empty ones are threaded away at emission.
 * Loop rotation by placement: a small loop-header test block is placed after
@@ -89,7 +90,7 @@ emit.rs                     frame layout, prologue/epilogue, edits (moves),
     (lane 0), float lane 0 is a register alias (`VecLane0`, free when
     coalesced), other float lanes `mov s|d, v.T[i]`; a single-use vector
     load becomes a scalar load. insertlane: `ins` from a GPR or straight
-    from another vector's lane (`mov v.T[i], w.T[j]`).
+    from another vector's lane (`mov v.T[i], v.T[j]`).
   * shuffles: identity (move), dup lane, zip1/2, uzp1/2, trn1/2 (either
     operand order), ext, rev16/32/64, one-lane `ins`, else `tbl` (single
     source, or a zero-vector operand via out-of-range indices) or

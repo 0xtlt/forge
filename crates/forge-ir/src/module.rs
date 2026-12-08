@@ -361,8 +361,10 @@ pub struct DebugFunc {
 
 /// A source location in 64 bits: file index (28 bits: a whole program has
 /// the files of all its crates), line (24 bits) and column (12 bits, in
-/// bytes; 0: unknown, as is a column too large for the field). Lines and
-/// columns are 1-based; 0 is "no location".
+/// bytes). Lines and columns are 1-based; zero means no location. An
+/// oversized file index makes the whole location unknown, an oversized
+/// line saturates at the largest 24-bit value, and an oversized column
+/// becomes unknown.
 #[inline]
 pub fn pack_loc(file: u32, line: u32, col: u32) -> u64 {
     if file >= 1 << FILE_BITS {

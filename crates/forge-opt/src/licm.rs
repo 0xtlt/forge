@@ -15,8 +15,8 @@
 //!   before the loop with no call in between (e.g. a partition's pivot,
 //!   with the scratch buffer it writes being a different `noalias` slice),
 //!   or they read an argument's dereferenceable bytes
-//!   ([`Function::deref_args`]: `self.table`'s pointer in a loop over
-//!   `&mut self` that only writes the table's elements);
+//!   ([`Function::deref_args`] or [`Function::ro_args`]: `self.table`'s pointer
+//!   in a loop over `&mut self` that only writes the table's elements);
 //! * one in-bounds scalar load from a private stack slot in the header of
 //!   a call-free loop, when the loop cannot write its bytes.
 

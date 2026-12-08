@@ -1389,7 +1389,10 @@ pub fn has_hot_pgo(f: &Function) -> bool {
 /// Interpolates execution counts for newly created blocks (`b.index() >= pgo_block_counts.len()`
 /// or equal to [`PGO_COUNT_UNKNOWN`]) from their CFG neighbors using Kirchhoff's
 /// `min(sum_preds, sum_succs)` bound, without overwriting any existing known count
-/// (including genuine profiled `0` counts).
+/// (including genuine profiled `0` counts). Unknown blocks marked cold are
+/// assigned `0` before propagation. Any blocks still unknown afterwards, such as
+/// unreachable or disconnected newly created loops, fall back to the function entry
+/// count clamped to [`PGO_COUNT_MAX`].
 pub fn repair_block_counts(f: &mut Function) {
     if f.pgo_entry_count.is_none() || f.pgo_block_counts.is_empty() || f.layout.is_empty() {
         return;
@@ -1505,9 +1508,12 @@ pub fn repair_block_counts(f: &mut Function) {
 /// Minimum switch executions required before peeling dominant cases.
 const MIN_SWITCH_PEEL_COUNT: u64 = 64;
 
-/// Per-function optimization pass: peels 1–2 dominant case(s) (>= 60% of executions)
-/// of a hot multi-way `Switch` into direct compare-and-branch checks ahead of the
-/// jump table / binary search.
+/// Per-function optimization pass: peels one or two dominant contiguous case
+/// ranges of a hot multi-way `Switch` into direct compare-and-branch checks
+/// ahead of the jump table / binary search. Selection uses execution-count
+/// lower bounds: a primary range needs 60% of the switch count, then a second
+/// needs 32 executions and 50% of the remainder. Alternatively, two ranges
+/// without a 60% primary need 60% combined and at least 25% / 20% individually.
 pub fn peel_hot_switches(f: &mut Function, _cx: &crate::PassCtx) -> bool {
     peel_hot_switches_func(f)
 }

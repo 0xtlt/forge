@@ -523,7 +523,7 @@ impl<'a> FunctionBuilder<'a> {
     /// block params created by SSA construction.
     pub fn finalize(mut self) {
         self.seal_all_blocks();
-        // Unreachable blocks with no terminator get a trap so the function is well-formed.
+        // Any block still without a terminator gets a trap so the function is well-formed.
         for i in 0..self.func.layout.len() {
             let b = self.func.layout[i];
             if self.func.terminator(b).is_none() {

@@ -9,6 +9,7 @@
 //!   callee-saved pushes        <- rbp - 8, rbp - 16, ... (rbx, r12-r15)
 //!   scratch slots, IR slots
 //!   spill slots                (8-byte units from a 16-byte aligned base)
+//!   nonvolatile XMM saves      (Win64: 16-byte slots for used xmm6-xmm15)
 //!   outgoing stack args        <- rsp
 //! ```
 //!

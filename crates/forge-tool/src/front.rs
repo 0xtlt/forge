@@ -63,7 +63,8 @@ pub enum Kind {
     /// Test and bench harnesses (they catch panics): Forge backend +
     /// store, always unwinding.
     Tests,
-    /// Compiles without (target) code generation: store only.
+    /// Uses the store without selecting the Forge backend. `package` and
+    /// `publish` still generate target code in their verification builds.
     Check,
     /// Does not compile, or is not cargo's own: passed through.
     Plain,

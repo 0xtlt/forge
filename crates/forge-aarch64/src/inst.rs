@@ -165,8 +165,9 @@ pub enum Alu3Op {
     Smaddl,
     /// 64 = ra + 32 x 32 unsigned
     Umaddl,
-    /// 64 = ra - 32 x 32 signed/unsigned
+    /// 64 = ra - 32 x 32 signed
     Smsubl,
+    /// 64 = ra - 32 x 32 unsigned
     Umsubl,
 }
 
@@ -368,8 +369,11 @@ pub enum FpuOp1 {
     RintZ,
     /// frinta (nearest, ties away)
     RintA,
-    /// fcvt to the other size (the `sz` is the source size)
+    /// fcvt between single and double precision, or half to single when
+    /// `sz == FSize::H` (`sz` is the source size).
     Cvt,
+    /// fcvt to the selected destination size (`sz` is the source size),
+    /// including half-precision conversions.
     CvtTo(FSize),
 }
 
@@ -619,9 +623,9 @@ pub enum MInst {
     /// rd (GPR) = high 64 bits of vector rn (`mov x, v.d[1]`).
     VecGetHi { rd: Reg, rn: Reg },
     FpuLoadConst { sz: FSize, rd: Reg, bits: u64 },
-    /// fmov s/d <- w/x
+    /// fmov h/s <- w, or d <- x
     MovToFpu { sz: FSize, rd: Reg, rn: Reg },
-    /// fmov w/x <- s/d
+    /// fmov w <- h/s, or x <- d
     MovFromFpu { sz: FSize, rd: Reg, rn: Reg },
     /// scvtf / ucvtf
     IntToFpu { signed: bool, isz: Size, fsz: FSize, rd: Reg, rn: Reg },
@@ -705,7 +709,8 @@ pub enum MInst {
     CompilerBarrier,
 
     SymbolAddr { rd: Reg, target: RelocTarget, offset: i64, got: bool },
-    /// x0 = address of the thread-local `target` (Mach-O TLV call).
+    /// x0 = address of the thread-local `target`, computed using `model`
+    /// (Mach-O TLV, ELF TLS descriptor, or Windows TEB).
     TlsAddr { target: RelocTarget, info: u32, model: TlsModel },
     /// rd = sp + offset of IR stack slot + off
     StackAddr { rd: Reg, slot: u32, off: i64 },

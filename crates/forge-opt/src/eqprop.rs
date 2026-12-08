@@ -1,5 +1,6 @@
 //! Equality propagation: below a branch that proves `x == C`, uses of `x`
-//! become the constant `C`.
+//! become the constant `C`. Below a branch that proves two non-constant
+//! values equal, selected comparisons and switches can use either value.
 //!
 //! ```text
 //! b:  c = icmp ne len, 8              b:  c = icmp ne len, 8
@@ -9,7 +10,8 @@
 //! ```
 //! This is the shape of slice/str equality (`len` check, then a compare of
 //! `size_of_val(self)` bytes): with a constant length, instcombine expands
-//! the `memcmp`. Facts come from `brif` on `icmp eq/ne x, C` and from
+//! the `memcmp`. Equality facts come from `brif` on `icmp eq/ne x, C`, from
+//! `brif` on equality of two non-constant values, and from
 //! `switch` cases; the proven edge's target must have that branch as its
 //! only predecessor, and only blocks it dominates are rewritten.
 
@@ -565,7 +567,8 @@ fn niche_switch_run(f: &mut Function) -> bool {
     changed
 }
 
-/// Negative facts from a `switch` default edge (`x != c_i` for every case
+/// Negative facts from a `switch` default edge with non-empty cases that
+/// all target blocks other than the default (`x != c_i` for every case
 /// `c_i`) or a `brif` on `icmp eq/ne x, C` prune impossible cases from any
 /// dominated `switch` on `x` (e.g. `serde_json::JsonUnexpected::fmt` handling
 /// `Unexpected::Float` before delegating to `Unexpected::fmt`).

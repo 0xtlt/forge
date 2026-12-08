@@ -45,7 +45,8 @@ fn num(s: &str) -> Option<u64> {
 }
 
 /// The version before its `+build` metadata. The metadata is dropped, but it
-/// must be dot-separated non-empty alphanumeric identifiers, as Cargo requires.
+/// must contain only dot-separated non-empty identifiers of ASCII
+/// alphanumerics or hyphens, as Cargo requires.
 fn strip_build(s: &str) -> Option<&str> {
     let Some((version, build)) = s.split_once('+') else { return Some(s) };
     build.split('.').all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')).then_some(version)
