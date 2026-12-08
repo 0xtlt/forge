@@ -56,9 +56,9 @@ emit.rs                     frame layout, prologue/epilogue, edits (moves),
   sunk to the jump (so `i + 1` and `i` can share a register).
 * Machine DCE removes constant materializations whose uses all folded into
   immediates in later blocks.
-* Load/store pairing (`pair_accesses`, after lowering): 8-byte (x, d) and
-  16-byte (q) loads/stores off one base at adjacent offsets become
-  `ldp`/`stp` (a load moves up past instructions that write no memory, a
+* Load/store pairing (`pair_accesses`, after lowering): 4-byte (w, s),
+  8-byte (x, d) and 16-byte (q) loads/stores off one base at adjacent offsets
+  become `ldp`/`stp` (a load moves up past instructions that write no memory, a
   store down past instructions that touch none, within 12 instructions);
   offsets outside the scaled 7-bit range fall back to two accesses.
 * MemOp: inline `ldp/stp` + overlapping tail for constant lengths ≤ 128
@@ -240,7 +240,7 @@ whose baseline lacks them (`-Ctarget-feature` is not plumbed through).
 * Stack frames above 4 GiB are rejected. Same-width spill slots that do not
   interfere share frame space; coloring is capped at 1,024 in-use cells and
   a bounded liveness matrix, with only unused slots removed on fallback.
-* No `ldp/stp` merging of 4-byte or narrower accesses, no `adrp+ldr`
+* No `ldp/stp` merging of accesses narrower than 4 bytes, no `adrp+ldr`
   folding of global loads.
 * Very large functions with huge liveness (hundreds of values live across
   thousands of blocks) compile at ~0.6-1M IR insts/s instead of ~3M.
