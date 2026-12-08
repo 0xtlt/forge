@@ -1,9 +1,9 @@
 #!/bin/sh
 # Forge installer.
 #
-#   curl -fsSL https://raw.githubusercontent.com/0xtlt/forge/main/install.sh | sh
-#   curl -fsSL .../install.sh | sh -s -- --version v0.1.0
-#   curl -fsSL .../install.sh | sh -s -- --nightly
+#   curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/0xtlt/forge/main/install.sh | sh
+#   curl --proto '=https' --tlsv1.2 -fsSL .../install.sh | sh -s -- --version v0.1.0
+#   curl --proto '=https' --tlsv1.2 -fsSL .../install.sh | sh -s -- --nightly
 #
 # Environment:
 #   FORGE_VERSION  release tag (v0.1.0), `latest` (default) or `nightly`

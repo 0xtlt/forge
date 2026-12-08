@@ -33,14 +33,14 @@ Forge is a code generation backend for `rustc`, written in Rust, plus a `forge` 
 Prebuilt for macOS on Apple Silicon and Linux (glibc) on x86-64 and arm64:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/0xtlt/forge/main/install.sh | sh
+curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/0xtlt/forge/main/install.sh | sh
 ```
 
 The script downloads the release archive and `SHA256SUMS.txt`, checks the archive's SHA-256 (it stops on a mismatch), unpacks `forge` and the prebuilt backends (`1.100.1` and `1.99.1` stable, plus `nightly-2026-11-13`) into `~/.forge`, installs Rust `1.100.1` with rustup, runs `forge setup`, and prints the `PATH` line to add.
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/0xtlt/forge/main/install.sh | sh -s -- --version v0.1.0   # a pinned release
-curl -fsSL https://raw.githubusercontent.com/0xtlt/forge/main/install.sh | sh -s -- --nightly          # built from main every day
+curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/0xtlt/forge/main/install.sh | sh -s -- --version v0.1.0   # a pinned release
+curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/0xtlt/forge/main/install.sh | sh -s -- --nightly          # built from main every day
 ```
 
 `FORGE_VERSION` (`v0.1.0`, `latest`, `nightly`), `FORGE_HOME` (default `~/.forge`) and `FORGE_REPO` do the same from the environment. Later:
@@ -56,7 +56,7 @@ forge self-update --check    # what is installed and what is available
 **Recommended (WSL2):** install the prebuilt Linux binary inside WSL2 from PowerShell:
 
 ```powershell
-wsl -e sh -c "curl -fsSL https://raw.githubusercontent.com/0xtlt/forge/main/install.sh | sh"
+wsl -e sh -c "curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/0xtlt/forge/main/install.sh | sh"
 ```
 
 **Native Windows x64 MSVC (experimental, from source):** with rustup's default `x86_64-pc-windows-msvc` toolchain and the Visual Studio C++ build tools, nothing else to install. From PowerShell:
