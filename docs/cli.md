@@ -230,7 +230,7 @@ Silence a false positive with `# forge-unused: ignore` on the dependency's line,
 
 ## `forge outdated`
 
-For each crates.io dependency, compares the locked version (**Project**) with the newest release its requirement accepts (**Compat**) and the newest stable release (**Latest**).
+For each crates.io dependency, compares the locked version (**Project**) with the newest release its requirement accepts (**Compat**) and the newest stable release, or the newest pre-release if the crate has no stable release (**Latest**).
 
 ```sh
 forge outdated [--manifest-path PATH] [--workspace] [--root-deps-only] [--offline] [--json]

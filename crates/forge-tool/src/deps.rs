@@ -17,7 +17,8 @@
 //!
 //! `outdated` (like cargo-outdated) compares each crates.io dependency's
 //! locked version with the newest release its requirement accepts
-//! (Compat) and the newest stable release (Latest), from the crates.io
+//! (Compat) and the newest stable release, or the newest pre-release
+//! if the crate has no stable release (Latest), from the crates.io
 //! sparse index. Responses are cached in `$FORGE_HOME/index-cache`;
 //! `--offline` reads that cache and Cargo's own index cache instead.
 
@@ -1204,7 +1205,8 @@ struct OutdatedOpts {
 
 const OUTDATED_USAGE: &str = "usage: forge outdated [--manifest-path PATH] [--workspace] [--root-deps-only] [--offline] [--json]\n\n\
 \x20 Compares the locked version of each crates.io dependency (Project) with the newest\n\
-\x20 release its requirement accepts (Compat) and the newest stable release (Latest).\n\
+\x20 release its requirement accepts (Compat) and the newest stable release, or the newest\n\
+\x20 pre-release if the crate has no stable release (Latest).\n\
 \x20 --root-deps-only  leave out the transitive dependencies from Cargo.lock\n\
 \x20 --offline         use the cached index only ($FORGE_HOME/index-cache, Cargo's cache)";
 
