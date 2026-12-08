@@ -556,7 +556,6 @@ impl<'a> P<'a> {
     }
 }
 
-/// Parses a module.
 /// Parses the text of one function, as `print::write_function` prints it,
 /// whose symbols `decls` declares (the function itself among them).
 pub fn parse_function(src: &str, decls: &ModuleDecls) -> Result<Function, ParseError> {
@@ -574,6 +573,7 @@ pub fn parse_function(src: &str, decls: &ModuleDecls) -> Result<Function, ParseE
     parse_body(&mut p, decls, &decls.funcs[id.index()])
 }
 
+/// Parses a module.
 pub fn parse_module(src: &str) -> Result<Module, ParseError> {
     let threads = crate::threads::limit().min(8);
     let chunks = lex_chunks(src, 1 << 20, threads)?;
