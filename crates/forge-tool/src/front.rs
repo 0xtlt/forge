@@ -4307,6 +4307,7 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, install_bins: bool) -> CargoRun
         for (profile_dir, inc_host, host_only) in refresh_after_build {
             refresh_plain_cargo_scan_cache(&profile_dir, inc_host, host_only);
         }
+        auto_gc(&store_root, parsed.quiet);
     }
     let run = matches!(parsed.subcommand.as_deref(), Some("run" | "r"));
     if std::env::var_os("FORGE_VERBOSE").is_some() {
@@ -4361,6 +4362,39 @@ fn parse_size(s: &str) -> Option<u64> {
     }
     let bytes = num.parse::<f64>().ok()? * mult as f64;
     (!bytes.is_sign_negative() && bytes < u64::MAX as f64).then_some(bytes as u64)
+}
+
+/// What `FORGE_STORE_MAX_SIZE` and `FORGE_STORE_MAX_AGE` ask of the store
+/// after each build: `None` when neither is set (or both are empty).
+fn auto_gc_opts(max_size: Option<&str>, max_age: Option<&str>) -> Result<Option<GcOpts>, String> {
+    let (max_size, max_age) = (max_size.filter(|s| !s.trim().is_empty()), max_age.filter(|s| !s.trim().is_empty()));
+    if max_size.is_none() && max_age.is_none() {
+        return Ok(None);
+    }
+    let max_bytes = max_size.map(|s| parse_size(s).ok_or_else(|| format!("FORGE_STORE_MAX_SIZE={s}: expected N[K|M|G]"))).transpose()?;
+    let older_than = max_age.map(|s| parse_age(s).ok_or_else(|| format!("FORGE_STORE_MAX_AGE={s}: expected a number of days"))).transpose()?;
+    Ok(Some(GcOpts { older_than, max_bytes, all: false, blob_grace: Duration::from_secs(3600) }))
+}
+
+/// Prunes the store after a build when `FORGE_STORE_MAX_SIZE` or
+/// `FORGE_STORE_MAX_AGE` is set, at most once an hour.
+fn auto_gc(store_root: &Path, quiet: bool) {
+    let var = |name| std::env::var(name).ok();
+    let opts = match auto_gc_opts(var("FORGE_STORE_MAX_SIZE").as_deref(), var("FORGE_STORE_MAX_AGE").as_deref()) {
+        Ok(Some(opts)) => opts,
+        Ok(None) => return,
+        Err(e) => {
+            eprintln!("forge: warning: {e}; the store is not pruned");
+            return;
+        }
+    };
+    let Ok(store) = Store::open(store_root) else { return };
+    if let Some(r) = store.auto_gc(&opts, Duration::from_secs(3600))
+        && !quiet
+        && r.units_removed + r.blobs_removed > 0
+    {
+        eprintln!("forge: store pruned: {} units and {} files removed ({}), {} left", r.units_removed, r.blobs_removed, human(r.bytes_freed), human(r.bytes_left));
+    }
 }
 
 fn parse_age(s: &str) -> Option<Duration> {
@@ -5420,6 +5454,20 @@ mod tests {
         for invalid in ["-1", "-1e-999", "NaN", "inf", "1e99", "1dd"] {
             assert_eq!(parse_age(invalid), None, "{invalid}");
         }
+    }
+
+    #[test]
+    fn automatic_store_gc_is_opt_in() {
+        assert!(auto_gc_opts(None, None).unwrap().is_none());
+        assert!(auto_gc_opts(Some(""), Some(" ")).unwrap().is_none());
+        let opts = auto_gc_opts(Some("10G"), None).unwrap().unwrap();
+        assert_eq!((opts.max_bytes, opts.older_than, opts.all), (Some(10_000_000_000), None, false));
+        let opts = auto_gc_opts(None, Some("7")).unwrap().unwrap();
+        assert_eq!((opts.max_bytes, opts.older_than), (None, Some(Duration::from_secs(7 * 86400))));
+        assert!(auto_gc_opts(Some("lots"), None).err().unwrap().contains("FORGE_STORE_MAX_SIZE"));
+        assert!(auto_gc_opts(None, Some("-1")).err().unwrap().contains("FORGE_STORE_MAX_AGE"));
+        // Where the store is and how it is kept is not part of what is compiled.
+        assert!(!crate::wrapper::tracks_env("FORGE_STORE_MAX_SIZE") && !crate::wrapper::tracks_env("FORGE_STORE_MAX_AGE"));
     }
 
     fn parse(s: &str) -> CargoArgs {

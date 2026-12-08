@@ -2276,6 +2276,31 @@ impl Store {
         st
     }
 
+    /// [`Store::gc`] after a build (`FORGE_STORE_MAX_SIZE`,
+    /// `FORGE_STORE_MAX_AGE`), unless one ran less than `every` ago. `None`
+    /// when it did not run.
+    pub fn auto_gc(&self, opts: &GcOpts, every: Duration) -> Option<GcReport> {
+        if self.check_dirs(&self.root).is_err() {
+            return None;
+        }
+        let stamp = self.root.join("auto-gc");
+        let now = SystemTime::now();
+        let last = fs::symlink_metadata(&stamp).ok().filter(fs::Metadata::is_file).and_then(|m| m.modified().ok());
+        if last.is_some_and(|t| now.duration_since(t).unwrap_or(Duration::ZERO) < every) {
+            return None;
+        }
+        // Stamped first: builds that finish at the same time do not all sweep.
+        let mut options = fs::File::options();
+        options.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+            std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, libc::O_NOFOLLOW);
+        }
+        options.open(&stamp).and_then(|f| f.set_modified(now)).ok()?;
+        Some(self.gc(opts))
+    }
+
     /// Prunes unit manifests by age / total size, then deletes the blobs no
     /// remaining manifest refers to.
     pub fn gc(&self, opts: &GcOpts) -> GcReport {
@@ -3497,6 +3522,29 @@ mod tests {
         assert_eq!(r.units_kept, 0);
         assert_eq!(r.bytes_left, 0);
         assert_eq!(store.status().blobs, 0);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn auto_gc_runs_at_most_once_per_interval() {
+        let dir = test_dir("auto-gc");
+        let store = Store::open(&dir.join("store")).unwrap();
+        let opts = GcOpts { older_than: None, max_bytes: Some(0), all: false, blob_grace: Duration::ZERO };
+        let hour = Duration::from_secs(3600);
+        put(&store, &dir, &"a".repeat(64), &"1".repeat(64), "first", b"first output");
+        let r = store.auto_gc(&opts, hour).expect("the first build sweeps");
+        assert_eq!((r.units_removed, r.units_kept), (1, 0));
+        // Within the hour: nothing runs, the new unit stays.
+        put(&store, &dir, &"b".repeat(64), &"2".repeat(64), "second", b"second output");
+        assert!(store.auto_gc(&opts, hour).is_none());
+        assert_eq!(store.status().units, 1);
+        // An hour later it sweeps again.
+        let stamp = store.root.join("auto-gc");
+        fs::File::options().write(true).open(&stamp).unwrap().set_modified(SystemTime::now() - hour).unwrap();
+        assert_eq!(store.auto_gc(&opts, hour).unwrap().units_removed, 1);
+        assert_eq!(store.status().units, 0);
+        // The stamp is not taken for a unit or a blob.
+        assert!(store.verify(true).problems.is_empty());
         let _ = fs::remove_dir_all(&dir);
     }
 

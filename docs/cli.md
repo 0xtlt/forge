@@ -310,6 +310,8 @@ Leading `~/` expands against the user's home directory, and relative paths in `$
 | `forge store config set --project [DIR] <PATH>` | Set a per-project store override in `[store.projects]` (`DIR` defaults to `.`) |
 | `forge store config unset [--project [DIR]]` | Remove the global or per-project store override |
 
+To prune the store automatically, set `FORGE_STORE_MAX_SIZE` (for example `20G`) and/or `FORGE_STORE_MAX_AGE` (days). After a successful build, at most once an hour, Forge runs `forge store gc` with those limits. Nothing is pruned when neither is set.
+
 On Unix, when a reflink clone fails with `EXDEV` because the store and `target/` are on different filesystems, Forge falls back to copying and emits a once-per-build note pointing to `forge store config set --project <path>`. `forge doctor` and `forge store status` also check for a cross-filesystem mismatch.
 
 On Unix without `ccache` on `PATH` (or with `FORGE_NATIVE_CACHE=1`), Forge caches C/C++ and assembly objects from build scripts in `$FORGE_HOME/native-cache`. For cached `-c` compiles (when the compiler supports `-ffile-prefix-map` and no prefix-map or coverage/profile flag is passed), Forge passes `-ffile-prefix-map=<target_dir>/=/forge-target/` so generated files under `target/` are shared across worktrees; workspace C/C++ files keep their real paths, and pass-through compiles (links, sanitizers, coverage/profiling) run unchanged. To debug generated files under `target/`, map `/forge-target` back to `<target_dir>` in your debugger (for example `settings set target.source-map /forge-target <target_dir>` in `lldb` or `set substitute-path /forge-target <target_dir>` in `gdb`).
@@ -397,6 +399,7 @@ forge gen     out.fir [NUM_FUNCS] [--big]       # synthetic benchmark module (de
 | `FORGE_LTO` | `0` off, `1` on anywhere, `auto` (default for release executables). See [Architecture](architecture.md#whole-program-lto) |
 | `FORGE_NATIVE_CACHE` | `0`: do not cache C/C++ objects. `1`: use the built-in cache even when `ccache` is installed |
 | `FORGE_STORE_VERIFY=1` | Quarantine and report store entries that fail verification during builds |
+| `FORGE_STORE_MAX_SIZE`, `FORGE_STORE_MAX_AGE` | After a successful build, at most once an hour, run `forge store gc --max-size N[K\|M\|G]` / `--older-than DAYS` on the store. Off when unset |
 | `FORGE_ALLOW_UNTRUSTED_BACKEND=1` | Load a plugin that other users could have replaced (with a warning) |
 | `FORGE_EXPERIMENTAL_WINDOWS=1` | Enable the x64 Windows targets and hosts |
 | `FORGE_RELOCATE_WORKSPACE=0` | Keep workspace crates tied to their checkout (no sharing across worktrees) |
