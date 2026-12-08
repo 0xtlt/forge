@@ -387,7 +387,7 @@ Examples (all `cargo run --release -p forge-opt --example <name> -- ...`):
 * `fuzzone <seed> <O1|O2|O3|pass,pass,...> [func]`: generated program
   before/after plus interpreter outcomes.
 * `optfile <file.fir> [O1|O2|O3]`: optimize an IR text file.
-* `realir <dump.log> [O2] [name-filter]`: optimize modules dumped by
+* `realir <dump.log> [O1|O2|O3] [name-filter]`: optimize modules dumped by
   `FORGE_DUMP_MODULE=1 FORGE_OPT=0 rustc -Zcodegen-backend=...` and print
   statistics / chosen functions (`REPS=n` repeats for profiling).
 * `runir <file.fir> <func> ty:val...`: run a function in the interpreter.
