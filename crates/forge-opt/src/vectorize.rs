@@ -13,12 +13,16 @@
 //! * `p` is an induction (`p + step`, step a power of two) compared with a
 //!   loop-invariant bound (`ult`, `slt` or `ne`). Other header params must be
 //!   inductions too, integer reductions (`iadd isub smin smax umin umax` of
-//!   the param and a value, the param used nowhere else) or unchanged.
+//!   the param and a value, the param used nowhere else), boolean
+//!   all-zero/any-nonzero reductions (a lane value tested for zero, combined
+//!   with `and`/`or` or a select) or unchanged.
 //!   Float reductions are never vectorized (no reassociation without
 //!   fast-math).
 //! * Only what the stores and reductions need is vectorized: unit-stride
 //!   loads and stores (address = loop-invariant base + induction * element
-//!   size), lane-wise arithmetic expressible with the vector instructions,
+//!   size), grouped contiguous tuples of `G` elements when every store
+//!   advances by `G * element size` (each tuple becomes one v128 memory op),
+//!   lane-wise arithmetic expressible with the vector instructions,
 //!   compares feeding selects. Address arithmetic stays scalar (computed for
 //!   lane 0, lanes are lane 0 + k * stride). Loop-invariant scalars are
 //!   splatted before the vector loop. All vector values have lanes of one
