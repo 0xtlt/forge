@@ -18,8 +18,13 @@ const PINNED: &str = "nightly-2026-11-13";
 
 /// The host `forge` accepts (`HOST_TARGET` in `wrapper.rs`), whatever runs
 /// the tests: the toolchains are stand-ins.
-#[cfg(not(all(target_os = "linux", target_env = "gnu", any(target_arch = "aarch64", target_arch = "x86_64"))))]
+#[cfg(not(any(
+    all(target_os = "linux", target_env = "gnu", any(target_arch = "aarch64", target_arch = "x86_64")),
+    all(target_os = "macos", target_arch = "x86_64"),
+)))]
 const HOST: &str = "aarch64-apple-darwin";
+#[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+const HOST: &str = "x86_64-apple-darwin";
 #[cfg(all(target_os = "linux", target_env = "gnu", target_arch = "aarch64"))]
 const HOST: &str = "aarch64-unknown-linux-gnu";
 #[cfg(all(target_os = "linux", target_env = "gnu", target_arch = "x86_64"))]
@@ -161,6 +166,8 @@ impl Fixture {
             .env("CARGO_HOME", self.0.join("cargo-home"))
             .env("PATH", format!("{}:/usr/bin:/bin", self.0.join("path").display()))
             .env("SHELL", "/bin/zsh")
+            // Whatever machine runs the tests: Rosetta has its own test.
+            .env("__FORGE_ROSETTA", "0")
             .envs(env.iter().copied());
         // On Linux, a sibling test thread's fork() can briefly hold a writable
         // fd to a freshly-copied test executable before exec() closes it.
@@ -457,6 +464,11 @@ fn doctor_passes_a_complete_installation() {
     let out = f.doctor(&[]);
     assert!(out.code == 0 && line(&out, "warn", "project").contains(&format!("asks for 1.90; `forge` builds with {PINNED}")));
     assert_eq!(f.forge(&["doctor", "--fix"], &[]).code, 2);
+    // An x64 toolchain on Apple silicon works, translated.
+    let out = f.doctor(&[("__FORGE_ROSETTA", "1")]);
+    assert_eq!(out.code, 0, "{}", out.stdout);
+    assert!(line(&out, "warn", "host").contains(&format!("{HOST} under Rosetta")), "{}", out.stdout);
+    assert!(out.stdout.contains("rustup set default-host aarch64-apple-darwin"), "{}", out.stdout);
 }
 
 #[test]
@@ -1157,4 +1169,41 @@ fn offline_no_rustup_selects_bundled_1_99_1_plugin_from_path() {
     assert!(line(&doc, "pass", "toolchain").contains("PATH / environment"), "{}", doc.stdout);
     assert!(line(&doc, "pass", "project").contains("1.99.1"), "{}", doc.stdout);
     assert!(line(&doc, "pass", "plugin").contains("built for this rustc"), "{}", doc.stdout);
+}
+
+/// A plugin and toolchain for another machine left behind (an x64 rustup on
+/// Apple silicon before moving to Arm64): this machine's plugin is used,
+/// doctor says what to remove, and `forge setup` replaces it.
+#[test]
+fn a_plugin_for_another_machine_does_not_pin_its_toolchain() {
+    let f = Fixture::new("foreign");
+    let other = if HOST == "x86_64-apple-darwin" { "aarch64-apple-darwin" } else { "x86_64-apple-darwin" };
+    let foreign_name = format!("{PINNED}-{other}");
+    f.toolchain_for(other, &f.0.join("rustup/toolchains").join(&foreign_name), "8eb778d04", "ffeeddccbbaa9988");
+    // This machine's plugin in a per-toolchain slot, the other's on top.
+    f.setup();
+    let backend = f.home().join("backend");
+    let (top, slot) = (backend.join(PLUGIN), backend.join(PINNED).join(PLUGIN));
+    fs::create_dir_all(slot.parent().unwrap()).unwrap();
+    fs::rename(&top, &slot).unwrap();
+    fs::rename(f.marker(), slot.with_extension("rustc-version")).unwrap();
+    fs::write(&top, format!("\0@rpath/librustc_driver-ffeeddccbbaa9988.{DLL}\0")).unwrap();
+    let version = format!("rustc 1.102.0-nightly (8eb778d04)\ncommit-hash: 8eb778d04\nhost: {other}\nrelease: 1.102.0-nightly\n");
+    fs::write(f.marker(), format!("{version}toolchain: {foreign_name}\n")).unwrap();
+
+    let out = f.doctor(&[]);
+    assert_eq!(out.code, 0, "{}", out.stdout);
+    assert!(line(&out, "pass", "toolchain").contains(&format!("{PINNED} (pinned by `forge setup`)")), "{}", out.stdout);
+    let plugin = line(&out, "warn", "plugin");
+    assert!(plugin.contains(&slot.display().to_string()) && plugin.contains("is for another machine"), "{}", out.stdout);
+    assert!(out.stdout.contains(&format!("rm {} ", top.display())), "{}", out.stdout);
+    let out = f.forge(&["build", "--no-store"], &[]);
+    assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+    assert!(warnings(&out).is_empty(), "{}", out.stderr);
+    assert!(out.stdout.contains(&format!("backend={}", slot.display())), "{}", out.stdout);
+
+    // `forge setup` puts this machine's plugin where the other's was.
+    f.setup();
+    assert!(fs::read_to_string(f.marker()).unwrap().contains(&format!("host: {HOST}\n")));
+    assert_eq!(f.doctor(&[]).code, 0);
 }

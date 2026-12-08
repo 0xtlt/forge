@@ -113,8 +113,11 @@ use crate::store::{self, Manifest, Method, Output, Store};
 #[cfg(not(any(
     all(windows, target_arch = "x86_64", any(target_env = "gnu", target_env = "msvc")),
     all(target_os = "linux", target_env = "gnu", any(target_arch = "aarch64", target_arch = "x86_64")),
+    all(target_os = "macos", target_arch = "x86_64"),
 )))]
 pub const HOST_TARGET: &str = "aarch64-apple-darwin";
+#[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+pub const HOST_TARGET: &str = "x86_64-apple-darwin";
 #[cfg(all(target_os = "linux", target_env = "gnu", target_arch = "aarch64"))]
 pub const HOST_TARGET: &str = "aarch64-unknown-linux-gnu";
 #[cfg(all(target_os = "linux", target_env = "gnu", target_arch = "x86_64"))]
@@ -162,9 +165,10 @@ pub(super) fn allows_forge_unwind(target: &str, panic_abort: bool, force_unwind:
 }
 
 /// Hosts the Forge plugin runs on: rustc for that machine loads it.
-/// Apple Arm64 and glibc Linux (Arm64, x64) natively; x64 Windows behind
+/// macOS and glibc Linux (Arm64, x64) natively; x64 Windows behind
 /// `FORGE_EXPERIMENTAL_WINDOWS=1`.
-pub const NATIVE_HOSTS: &[&str] = &["aarch64-apple-darwin", "aarch64-unknown-linux-gnu", "x86_64-unknown-linux-gnu"];
+pub const NATIVE_HOSTS: &[&str] =
+    &["aarch64-apple-darwin", "x86_64-apple-darwin", "aarch64-unknown-linux-gnu", "x86_64-unknown-linux-gnu"];
 
 /// Can the plugin be loaded by a rustc whose host is `host`?
 pub fn host_supported(host: &str) -> bool {
