@@ -1,7 +1,8 @@
 //! Local-variable cleanup of a lowered function body.
 //!
-//! The lowering gives every SSA value a local and writes `local.set` after
-//! each instruction. This pass runs once over the finished body and:
+//! The lowering gives SSA values local slots, but `plan_values` may defer,
+//! rematerialize, or omit their definitions instead of writing `local.set`
+//! after each instruction. This pass runs once over the finished body and:
 //!
 //! * removes `local.set $x; local.get $x` when that `get` is the only read
 //!   of `$x` (the value simply stays on the operand stack), and turns it
