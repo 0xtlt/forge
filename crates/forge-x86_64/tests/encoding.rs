@@ -2138,3 +2138,111 @@ fn vector_umax_sub_fuses_to_sse_psubus() {
         );
     }
 }
+
+/// The memory and packed forms no table above encodes: the ALU
+/// memory-immediate and memory-register updates at every size and
+/// immediate boundary, the memory float compare, the stack-protector guard
+/// load, and the AVX2 forms with the YMM packing the emitter puts around
+/// them.
+#[test]
+fn memory_and_packed_forms_match_the_assembler() {
+    let mut t = Table::default();
+    let [rax, rcx, rbx, rbp, rdi, rsp] = [0, 1, 3, 5, 7, 4].map(g);
+    let [r8, r12, r13] = [8, 12, 13].map(g);
+    let [x0, x1, x2, x3, x4, x5] = [0, 1, 2, 3, 4, 5].map(x);
+    let mems = [(mb(r12, 8), "[r12 + 8]"), (mb(rbp, -8), "[rbp - 8]"), (mx(rcx, r8, 2, 4), "[rcx + r8*4 + 4]")];
+    let ptr = |sz: Sz| match sz {
+        Sz::B => "byte ptr",
+        Sz::W => "word ptr",
+        Sz::L => "dword ptr",
+        Sz::Q => "qword ptr",
+    };
+
+    // AluMemImm: every ALU op and size, immediates at the imm8 boundaries,
+    // with and without LOCK. A +-1 is INC/DEC.
+    for (op, name) in [
+        (AluOp::Add, "add"),
+        (AluOp::Or, "or"),
+        (AluOp::Adc, "adc"),
+        (AluOp::Sbb, "sbb"),
+        (AluOp::And, "and"),
+        (AluOp::Sub, "sub"),
+        (AluOp::Xor, "xor"),
+    ] {
+        for sz in [Sz::B, Sz::W, Sz::L, Sz::Q] {
+            let imms: &[i32] = if sz == Sz::B { &[0, 1, -1, 127, -128] } else { &[0, 1, -1, 127, 128, -128, -129, i32::MIN, i32::MAX] };
+            for (k, &imm) in imms.iter().enumerate() {
+                let (mem, mtext) = mems[k % mems.len()];
+                // The prefix groups may come in any order (SDM 2.1.1); the
+                // assembler puts the operand-size prefix first, Forge LOCK.
+                let locks: &[bool] = if sz == Sz::W { &[false] } else { &[false, true] };
+                for locked in locks {
+                    let lock = if *locked { "lock " } else { "" };
+                    let text = if imm == 1 && matches!(op, AluOp::Add | AluOp::Sub) {
+                        let name = if op == AluOp::Add { "inc" } else { "dec" };
+                        format!("{lock}{name} {} {mtext}", ptr(sz))
+                    } else {
+                        format!("{lock}{name} {} {mtext}, {imm}", ptr(sz))
+                    };
+                    t.c(MInst::AluMemImm { sz, op, mem, imm, locked: *locked }, &text);
+                }
+            }
+        }
+    }
+    t.alt(
+        MInst::AluMemImm { sz: Sz::W, op: AluOp::Xor, mem: mb(rbp, 2), imm: -3, locked: true },
+        "lock xor word ptr [rbp + 2], -3",
+        &[0xf0, 0x66, 0x83, 0x75, 0x02, 0xfd],
+    );
+
+    // AluMemReg: every ALU op and size, sources including the byte registers
+    // that need a REX prefix and the extended registers.
+    for (op, name) in [(AluOp::Add, "add"), (AluOp::And, "and"), (AluOp::Sub, "sub"), (AluOp::Or, "or")] {
+        for sz in [Sz::B, Sz::W, Sz::L, Sz::Q] {
+            for rs in [rax, rsp, rdi, r8, r12] {
+                t.c(MInst::AluMemReg { sz, op, mem: mb(r12, 8), rs }, format!("{name} {} [r12 + 8], {}", ptr(sz), rn(rs, sz)));
+            }
+        }
+    }
+
+    // FCmpMem
+    for (sz, mem, mtext, name) in [
+        (FSz::D, mb(r12, 8), "[r12 + 8]", "ucomisd"),
+        (FSz::S, mx(rbx, r13, 3, -4), "[rbx + r13*8 - 4]", "ucomiss"),
+        (FSz::D, mb(rbp, 0), "[rbp]", "ucomisd"),
+    ] {
+        for (rn, rtext) in [(x1, "xmm1"), (x5, "xmm5"), (x0, "xmm0")] {
+            t.c(MInst::FCmpMem { sz, rn, mem }, format!("{name} {rtext}, {mtext}"));
+        }
+    }
+
+    // LoadFs: the stack protector guard, for low and high GPRs.
+    for (rd, rtext) in [(rax, "rax"), (rdi, "rdi"), (r8, "r8"), (r12, "r12"), (r13, "r13")] {
+        for disp in [0, 40, -8, 0x7fff_ffff] {
+            t.c(MInst::LoadFs { rd, disp }, format!("mov {rtext}, qword ptr fs:[{disp:#x}]"));
+        }
+    }
+
+    // Avx2Binary: the YMM packing of both 128-bit halves, the operation, the
+    // high half when it is used, and vzeroupper.
+    for (opcode, name) in [(0x1feu16, "vpaddd"), (0x1ef, "vpxor"), (0x200, "vpshufb")] {
+        for (hi, extract) in [(None, ""), (Some(x4), "vextracti128 xmm4, ymm3, 1; ")] {
+            t.c(
+                MInst::Avx2Binary { opcode, lo: x3, hi, args: [x0, x1, x2, x5] },
+                format!("vinserti128 ymm15, ymm0, xmm1, 1; vinserti128 ymm3, ymm2, xmm5, 1; {name} ymm3, ymm15, ymm3; {extract}vzeroupper"),
+            );
+        }
+    }
+
+    // Avx2Mask
+    for (lo, hi, ltext, htext) in [(x2, x4, "ymm2", "xmm4"), (x0, x1, "ymm0", "xmm1")] {
+        for (rd, rtext) in [(rax, "eax"), (r8, "r8d")] {
+            t.c(
+                MInst::Avx2Mask { rd, lo, hi },
+                format!("vinserti128 ymm15, {ltext}, {htext}, 1; vpmovmskb {rtext}, ymm15; vzeroupper"),
+            );
+        }
+    }
+
+    check("memory-and-packed", &t.0);
+}
