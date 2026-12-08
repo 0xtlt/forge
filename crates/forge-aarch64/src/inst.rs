@@ -368,8 +368,10 @@ pub enum FpuOp1 {
     RintZ,
     /// frinta (nearest, ties away)
     RintA,
-    /// fcvt to the other size (the `sz` is the source size)
+    /// fcvt between single and double precision (`sz` is the source size).
     Cvt,
+    /// fcvt to the selected destination size (`sz` is the source size),
+    /// including half-precision conversions.
     CvtTo(FSize),
 }
 
