@@ -704,7 +704,8 @@ pub enum MInst {
     CompilerBarrier,
 
     SymbolAddr { rd: Reg, target: RelocTarget, offset: i64, got: bool },
-    /// x0 = address of the thread-local `target` (Mach-O TLV call).
+    /// x0 = address of the thread-local `target`, computed using `model`
+    /// (Mach-O TLV, ELF TLS descriptor, or Windows TEB).
     TlsAddr { target: RelocTarget, info: u32, model: TlsModel },
     /// rd = sp + offset of IR stack slot + off
     StackAddr { rd: Reg, slot: u32, off: i64 },
