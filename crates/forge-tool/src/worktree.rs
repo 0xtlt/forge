@@ -11,8 +11,9 @@
 //!   the build by modification time, and a worktree checked out before the
 //!   other one was built would pass for fresh with different sources. Those
 //!   units stay behind, with their fingerprints, and Cargo builds them.
-//! * Units that contain no path of the other checkout (a binary with
-//!   `env!("OUT_DIR")`, a CMake cache). A build script's own `OUT_DIR` in
+//! * Units that contain no path of the other checkout. Artifacts that
+//!   embed one, such as a binary using `env!("OUT_DIR")` or a CMake cache,
+//!   stay behind. A build script's own `OUT_DIR` in
 //!   what it told Cargo is rewritten, as Cargo itself does.
 //!
 //! Incremental state, final binaries and documentation are not copied:
