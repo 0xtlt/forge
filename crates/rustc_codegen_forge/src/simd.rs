@@ -2864,6 +2864,486 @@ pub(crate) fn codegen_x86_std_detect_call<'tcx>(
     false
 }
 
+const GF2P8_LOW_BITS: i64 = 0x0101_0101_0101_0101;
+
+fn gf2p8_shr(fx: &mut FunctionCx<'_, '_, '_>, v: Value, n: i64) -> Value {
+    let n = fx.bcx.iconst(Type::I64, n);
+    fx.bcx.ushr(v, n)
+}
+
+fn gf2p8_shl(fx: &mut FunctionCx<'_, '_, '_>, v: Value, n: i64) -> Value {
+    let n = fx.bcx.iconst(Type::I64, n);
+    fx.bcx.ishl(v, n)
+}
+
+/// The multiplicative inverses in GF(2^8) modulo x^8 + x^4 + x^3 + x + 1,
+/// with 0 mapped to 0.
+fn gf2p8_inverses() -> [u8; 256] {
+    let mul = |mut a: u8, mut b: u8| {
+        let mut r = 0;
+        while b != 0 {
+            if b & 1 != 0 {
+                r ^= a;
+            }
+            a = (a << 1) ^ if a & 0x80 != 0 { 0x1b } else { 0 };
+            b >>= 1;
+        }
+        r
+    };
+    let mut inv = [0u8; 256];
+    for a in 1..=255u8 {
+        inv[a as usize] = (1..=255u8).find(|&b| mul(a, b) == 1).unwrap();
+    }
+    inv
+}
+
+/// GF(2^8) products of the eight bytes of `a` and `b`.
+fn gf2p8_mul(fx: &mut FunctionCx<'_, '_, '_>, mut a: Value, b: Value) -> Value {
+    let mut acc = fx.bcx.iconst(Type::I64, 0);
+    for i in 0..8 {
+        let bits = gf2p8_shr(fx, b, i);
+        let bits = fx.bcx.band_imm(bits, GF2P8_LOW_BITS);
+        let mask = fx.bcx.imul_imm(bits, 0xff);
+        let term = fx.bcx.band(a, mask);
+        acc = fx.bcx.bxor(acc, term);
+        if i < 7 {
+            // a *= x, reducing the bytes that overflow.
+            let high = fx.bcx.band_imm(a, 0x8080_8080_8080_8080u64 as i64);
+            let low = fx.bcx.band_imm(a, 0x7f7f_7f7f_7f7f_7f7f);
+            let low = gf2p8_shl(fx, low, 1);
+            let carry = gf2p8_shr(fx, high, 7);
+            let reduce = fx.bcx.imul_imm(carry, 0x1b);
+            a = fx.bcx.bxor(low, reduce);
+        }
+    }
+    acc
+}
+
+/// The affine transform of the eight bytes of `x` by the bit matrix `m`:
+/// bit `i` of a result byte is the parity of `x & m.byte[7 - i]`, XOR bit
+/// `i` of `imm` (already copied into every byte).
+fn gf2p8_affine(fx: &mut FunctionCx<'_, '_, '_>, x: Value, m: Value, imm: Value) -> Value {
+    let mut acc = imm;
+    for i in 0..8 {
+        let row = gf2p8_shr(fx, m, 8 * (7 - i));
+        let row = fx.bcx.band_imm(row, 0xff);
+        let row = fx.bcx.imul_imm(row, GF2P8_LOW_BITS);
+        let mut t = fx.bcx.band(x, row);
+        for s in [4, 2, 1] {
+            let folded = gf2p8_shr(fx, t, s);
+            t = fx.bcx.bxor(t, folded);
+        }
+        let parity = fx.bcx.band_imm(t, GF2P8_LOW_BITS);
+        let bit = gf2p8_shl(fx, parity, i);
+        acc = fx.bcx.bxor(acc, bit);
+    }
+    acc
+}
+
+/// GFNI (`vgf2p8mulb`, `vgf2p8affineqb` and `vgf2p8affineinvqb` of every
+/// width): each 64-bit lane is computed eight bytes at a time.
+fn codegen_x86_gfni<'tcx>(
+    fx: &mut FunctionCx<'_, '_, 'tcx>,
+    rest: &str,
+    args: &[Spanned<Operand<'tcx>>],
+    ret: CPlace<'tcx>,
+) -> bool {
+    enum GfniOp {
+        Mul,
+        Affine { inverse: bool },
+    }
+    let op = match rest {
+        "vgf2p8mulb.128" | "vgf2p8mulb.256" | "vgf2p8mulb.512" => GfniOp::Mul,
+        "vgf2p8affineqb.128" | "vgf2p8affineqb.256" | "vgf2p8affineqb.512" => GfniOp::Affine { inverse: false },
+        "vgf2p8affineinvqb.128" | "vgf2p8affineinvqb.256" | "vgf2p8affineinvqb.512" => {
+            GfniOp::Affine { inverse: true }
+        }
+        _ => return false,
+    };
+    let (x, y) = (codegen_operand(fx, &args[0].node), codegen_operand(fx, &args[1].node));
+    let (px, py) = (mem(fx, x), mem(fx, y));
+    let imm = match op {
+        GfniOp::Mul => None,
+        GfniOp::Affine { .. } => {
+            let imm = codegen_operand(fx, &args[2].node).load_scalar(fx);
+            let imm = fx.bcx.int_cast(imm, Type::I64, false);
+            let imm = fx.bcx.band_imm(imm, 0xff);
+            Some(fx.bcx.imul_imm(imm, GF2P8_LOW_BITS))
+        }
+    };
+    let inverses = matches!(op, GfniOp::Affine { inverse: true }).then(|| {
+        let name = "__forge_x86_gf2p8_inv";
+        let id = match fx.mcx.module.decls.data_by_name(name) {
+            Some(id) => id,
+            None => {
+                let id = fx.mcx.module.declare_data(name, forge_ir::Linkage::Local, forge_ir::DataKind::ReadOnly);
+                fx.mcx.module.decls.define_data(id, 1, gf2p8_inverses().to_vec(), Vec::new());
+                id
+            }
+        };
+        fx.symbol_addr(forge_ir::Symbol::Data(id))
+    });
+    // The result may share memory with an operand: store after all reads.
+    let mut out = Vec::new();
+    for offset in (0..ret.layout().size.bytes() as i64).step_by(8) {
+        let mut a = px.offset_i64(fx, offset).load(fx, Type::I64, MemFlags::default());
+        let b = py.offset_i64(fx, offset).load(fx, Type::I64, MemFlags::default());
+        let r = match imm {
+            None => gf2p8_mul(fx, a, b),
+            Some(imm) => {
+                if let Some(table) = inverses {
+                    let mut inv = fx.bcx.iconst(Type::I64, 0);
+                    for k in 0..8 {
+                        let byte = gf2p8_shr(fx, a, 8 * k);
+                        let byte = fx.bcx.int_cast(byte, Type::I8, false);
+                        let v = aes_sub_byte(fx, table, byte);
+                        let v = fx.bcx.int_cast(v, Type::I64, false);
+                        let v = gf2p8_shl(fx, v, 8 * k);
+                        inv = fx.bcx.bor(inv, v);
+                    }
+                    a = inv;
+                }
+                gf2p8_affine(fx, a, b, imm)
+            }
+        };
+        out.push(r);
+    }
+    let d = dest(fx, ret);
+    for (i, r) in out.into_iter().enumerate() {
+        d.ptr.offset_i64(fx, 8 * i as i64).store(fx, r, MemFlags::default());
+    }
+    finish_dest(fx, d);
+    true
+}
+
+/// VNNI dot products (`vpdp{b,w}{ss,su,us,uu}d[s]` of every width): dword
+/// `i` of the result is `src[i]` plus the products of the four bytes (or two
+/// words) of dword `i` of `a` and `b`, with the signedness of each operand
+/// given by `form`. The `s` forms saturate the exact sum to a signed dword,
+/// or to an unsigned one when both operands are unsigned.
+fn codegen_x86_vnni<'tcx>(
+    fx: &mut FunctionCx<'_, '_, 'tcx>,
+    form: &str,
+    args: &[Spanned<Operand<'tcx>>],
+    ret: CPlace<'tcx>,
+) -> bool {
+    let Some((op, width)) = form.split_once('.') else {
+        return false;
+    };
+    if !matches!(width, "128" | "256" | "512")
+        || !matches!(
+            op,
+            "busd"
+                | "busds"
+                | "wssd"
+                | "wssds"
+                | "bssd"
+                | "bssds"
+                | "bsud"
+                | "bsuds"
+                | "buud"
+                | "buuds"
+                | "wsud"
+                | "wsuds"
+                | "wusd"
+                | "wusds"
+                | "wuud"
+                | "wuuds"
+        )
+    {
+        return false;
+    }
+    let f = op.as_bytes();
+    let (elem, per) = if f[0] == b'w' { (Type::I16, 2) } else { (Type::I8, 4) };
+    let (a_signed, b_signed) = (f[1] == b's', f[2] == b's');
+    let saturate = op.ends_with("ds");
+    let unsigned = !a_signed && !b_signed;
+    let src = codegen_operand(fx, &args[0].node);
+    let (x, y) = (codegen_operand(fx, &args[1].node), codegen_operand(fx, &args[2].node));
+    let (ps, px, py) = (mem(fx, src), mem(fx, x), mem(fx, y));
+    let width = elem.bytes() as i64;
+    // The result may share memory with an operand: store after all reads.
+    let mut out = Vec::new();
+    for lane in 0..ret.layout().size.bytes() as i64 / 4 {
+        let acc = ps.offset_i64(fx, 4 * lane).load(fx, Type::I32, MemFlags::default());
+        let mut sum = fx.bcx.int_cast(acc, Type::I64, !unsigned);
+        for k in 0..per {
+            let offset = 4 * lane + width * k;
+            let a = px.offset_i64(fx, offset).load(fx, elem, MemFlags::default());
+            let b = py.offset_i64(fx, offset).load(fx, elem, MemFlags::default());
+            let a = fx.bcx.int_cast(a, Type::I64, a_signed);
+            let b = fx.bcx.int_cast(b, Type::I64, b_signed);
+            let p = fx.bcx.imul(a, b);
+            sum = fx.bcx.iadd(sum, p);
+        }
+        if saturate {
+            let (min, max) = if unsigned { (0, u32::MAX as i64) } else { (i32::MIN as i64, i32::MAX as i64) };
+            let (min, max) = (fx.bcx.iconst(Type::I64, min), fx.bcx.iconst(Type::I64, max));
+            sum = fx.bcx.binary(BinaryOp::Smax, sum, min);
+            sum = fx.bcx.binary(BinaryOp::Smin, sum, max);
+        }
+        out.push(fx.bcx.int_cast(sum, Type::I32, false));
+    }
+    let d = dest(fx, ret);
+    for (i, r) in out.into_iter().enumerate() {
+        d.ptr.offset_i64(fx, 4 * i as i64).store(fx, r, MemFlags::default());
+    }
+    finish_dest(fx, d);
+    true
+}
+
+/// The f32 bits of the binary16 value in the low 16 bits of `h` (an i32):
+/// exact, with subnormals normalized and NaN payloads kept.
+fn f16_bits_to_f32_bits(fx: &mut FunctionCx<'_, '_, '_>, h: Value) -> Value {
+    let i32c = |fx: &mut FunctionCx<'_, '_, '_>, v: i64| fx.bcx.iconst(Type::I32, v);
+    let sign = fx.bcx.band_imm(h, 0x8000);
+    let sixteen = i32c(fx, 16);
+    let sign = fx.bcx.ishl(sign, sixteen);
+    let mag = fx.bcx.band_imm(h, 0x7fff);
+    let thirteen = i32c(fx, 13);
+    let shifted = fx.bcx.ishl(mag, thirteen);
+    // Normal: rebias the exponent from 15 to 127.
+    let normal = fx.bcx.iadd_imm(shifted, 112 << 23);
+    // Infinity or NaN: all-ones exponent, payload moved up, and a signaling
+    // NaN quieted as `vcvtph2ps` does.
+    let m = fx.bcx.band_imm(h, 0x3ff);
+    let payload = fx.bcx.ishl(m, thirteen);
+    let inf = i32c(fx, 0x7f80_0000);
+    let special = fx.bcx.bor(payload, inf);
+    let quiet_bit = i32c(fx, 0x0040_0000);
+    let quiet = fx.bcx.bor(special, quiet_bit);
+    let is_nan = fx.bcx.icmp_imm(IntCC::Ugt, mag, 0x7c00);
+    let special = fx.bcx.select(is_nan, quiet, special);
+    // Subnormal (m * 2^-24): with the leading one at bit p, the exponent is
+    // p + 103 and the rest of `m` moves up by 23 - p.
+    let lz = fx.bcx.unary(UnaryOp::Clz, Type::I32, m);
+    let (c31, c23) = (i32c(fx, 31), i32c(fx, 23));
+    let p = fx.bcx.isub(c31, lz);
+    let exp = fx.bcx.iadd_imm(p, 103);
+    let exp = fx.bcx.ishl(exp, c23);
+    let up = fx.bcx.isub(c23, p);
+    let frac = fx.bcx.ishl(m, up);
+    let frac = fx.bcx.band_imm(frac, 0x7f_ffff);
+    let sub = fx.bcx.bor(exp, frac);
+    let is_special = fx.bcx.icmp_imm(IntCC::Uge, mag, 0x7c00);
+    let is_sub = fx.bcx.icmp_imm(IntCC::Ult, mag, 0x400);
+    let is_zero = fx.bcx.icmp_imm(IntCC::Eq, mag, 0);
+    let zero = i32c(fx, 0);
+    let r = fx.bcx.select(is_special, special, normal);
+    let r = fx.bcx.select(is_sub, sub, r);
+    let r = fx.bcx.select(is_zero, zero, r);
+    fx.bcx.bor(r, sign)
+}
+
+/// The bf16 bits (low 16 bits of an i32) of the f32 bits `x`, as
+/// `vcvtneps2bf16` rounds: to nearest even, with zero and subnormal inputs
+/// flushed to a signed zero and NaNs truncated and quieted.
+fn f32_bits_to_bf16_bits(fx: &mut FunctionCx<'_, '_, '_>, x: Value) -> Value {
+    let sixteen = fx.bcx.iconst(Type::I32, 16);
+    let high = fx.bcx.ushr(x, sixteen);
+    let lsb = fx.bcx.band_imm(high, 1);
+    let bias = fx.bcx.iadd_imm(lsb, 0x7fff);
+    let rounded = fx.bcx.iadd(x, bias);
+    let rounded = fx.bcx.ushr(rounded, sixteen);
+    let quiet_bit = fx.bcx.iconst(Type::I32, 0x40);
+    let quiet = fx.bcx.bor(high, quiet_bit);
+    let signed_zero = fx.bcx.band_imm(high, 0x8000);
+    let mag = fx.bcx.band_imm(x, 0x7fff_ffff);
+    let is_nan = fx.bcx.icmp_imm(IntCC::Ugt, mag, 0x7f80_0000);
+    let is_inf = fx.bcx.icmp_imm(IntCC::Eq, mag, 0x7f80_0000);
+    let is_small = fx.bcx.icmp_imm(IntCC::Ult, mag, 0x0080_0000);
+    let r = fx.bcx.select(is_inf, high, rounded);
+    let r = fx.bcx.select(is_nan, quiet, r);
+    fx.bcx.select(is_small, signed_zero, r)
+}
+
+/// The f32 bits `x` with a subnormal value replaced by a zero of the same sign.
+fn f32_bits_flush_denormal(fx: &mut FunctionCx<'_, '_, '_>, x: Value) -> Value {
+    let exp = fx.bcx.band_imm(x, 0x7f80_0000);
+    let is_denormal = fx.bcx.icmp_imm(IntCC::Eq, exp, 0);
+    let signed_zero = fx.bcx.band_imm(x, i32::MIN as i64);
+    fx.bcx.select(is_denormal, signed_zero, x)
+}
+
+/// AVX-NE-CONVERT: `vbcstne{bf16,sh}2ps` and `vcvtne{e,o}{bf16,ph}2ps` read
+/// bf16/f16 elements from memory (one broadcast element, or the even or odd
+/// elements) and widen them to f32; `vcvtneps2bf16` narrows f32 lanes to
+/// bf16 in the low half of the result and zeroes the rest.
+fn codegen_x86_avx_ne_convert<'tcx>(
+    fx: &mut FunctionCx<'_, '_, 'tcx>,
+    rest: &str,
+    args: &[Spanned<Operand<'tcx>>],
+    ret: CPlace<'tcx>,
+) -> bool {
+    enum WidenKind {
+        Broadcast,
+        Even,
+        Odd,
+    }
+    enum AvxNeOp {
+        NarrowBf16,
+        Widen { half: bool, kind: WidenKind },
+    }
+    let op = match rest {
+        "vcvtneps2bf16128" | "vcvtneps2bf16256" => AvxNeOp::NarrowBf16,
+        "vbcstnebf162ps128" | "vbcstnebf162ps256" => AvxNeOp::Widen { half: false, kind: WidenKind::Broadcast },
+        "vbcstnesh2ps128" | "vbcstnesh2ps256" => AvxNeOp::Widen { half: true, kind: WidenKind::Broadcast },
+        "vcvtneebf162ps128" | "vcvtneebf162ps256" => AvxNeOp::Widen { half: false, kind: WidenKind::Even },
+        "vcvtneeph2ps128" | "vcvtneeph2ps256" => AvxNeOp::Widen { half: true, kind: WidenKind::Even },
+        "vcvtneobf162ps128" | "vcvtneobf162ps256" => AvxNeOp::Widen { half: false, kind: WidenKind::Odd },
+        "vcvtneoph2ps128" | "vcvtneoph2ps256" => AvxNeOp::Widen { half: true, kind: WidenKind::Odd },
+        _ => return false,
+    };
+    let size = ret.layout().size.bytes() as i64;
+    let mut out = Vec::new();
+    match op {
+        AvxNeOp::NarrowBf16 => {
+            let x = codegen_operand(fx, &args[0].node);
+            let px = mem(fx, x);
+            let lanes = x.layout().size.bytes() as i64 / 4;
+            for i in 0..lanes {
+                let v = px.offset_i64(fx, 4 * i).load(fx, Type::I32, MemFlags::default());
+                let h = f32_bits_to_bf16_bits(fx, v);
+                out.push(fx.bcx.int_cast(h, Type::I16, false));
+            }
+            let zero = fx.bcx.iconst(Type::I16, 0);
+            out.resize((size / 2) as usize, zero);
+        }
+        AvxNeOp::Widen { half, kind } => {
+            let addr = codegen_operand(fx, &args[0].node).load_scalar(fx);
+            let src = Pointer::new(addr);
+            let offset = |i: i64| match kind {
+                WidenKind::Broadcast => 0,
+                WidenKind::Even => 4 * i,
+                WidenKind::Odd => 4 * i + 2,
+            };
+            for i in 0..size / 4 {
+                let h = src.offset_i64(fx, offset(i)).load(fx, Type::I16, MemFlags::default());
+                let h = fx.bcx.int_cast(h, Type::I32, false);
+                out.push(if half {
+                    f16_bits_to_f32_bits(fx, h)
+                } else {
+                    let sixteen = fx.bcx.iconst(Type::I32, 16);
+                    fx.bcx.ishl(h, sixteen)
+                });
+            }
+        }
+    }
+    let d = dest(fx, ret);
+    let step = size / out.len() as i64;
+    for (i, v) in out.into_iter().enumerate() {
+        d.ptr.offset_i64(fx, step * i as i64).store(fx, v, MemFlags::default());
+    }
+    finish_dest(fx, d);
+    true
+}
+
+/// AVX512-BF16: `cvtne2ps2bf16` (the bf16 of the second operand in the low
+/// half of the result, of the first in the high half), `cvtneps2bf16` (the
+/// 128-bit form is merge-masked and zeroes the upper half) and `dpbf16ps`.
+fn codegen_x86_avx512_bf16<'tcx>(
+    fx: &mut FunctionCx<'_, '_, 'tcx>,
+    form: &str,
+    args: &[Spanned<Operand<'tcx>>],
+    ret: CPlace<'tcx>,
+) -> bool {
+    enum Bf16Op {
+        DotProduct,
+        CvtNe2,
+        CvtNe { masked: bool },
+    }
+    let op = match form {
+        "dpbf16ps.128" | "dpbf16ps.256" | "dpbf16ps.512" => Bf16Op::DotProduct,
+        "cvtne2ps2bf16.128" | "cvtne2ps2bf16.256" | "cvtne2ps2bf16.512" => Bf16Op::CvtNe2,
+        "mask.cvtneps2bf16.128" => Bf16Op::CvtNe { masked: true },
+        "cvtneps2bf16.256" | "cvtneps2bf16.512" => Bf16Op::CvtNe { masked: false },
+        _ => return false,
+    };
+    let size = ret.layout().size.bytes() as i64;
+    let operands: Vec<_> = args.iter().map(|a| codegen_operand(fx, &a.node)).collect();
+    let mut out = Vec::new();
+    match op {
+        Bf16Op::DotProduct => {
+            // Per lane: acc += a[2i+1] * b[2i+1], then acc += a[2i] * b[2i], each a
+            // fused multiply-add rounded to nearest even with denormal inputs read
+            // as zero and tiny results flushed to zero. The bf16 product is exact
+            // in f64, and f64 has more than 2 * 24 + 2 bits, so rounding the f64
+            // sum to f32 is the single rounding of the fused operation.
+            let (pacc, pa, pb) = (mem(fx, operands[0]), mem(fx, operands[1]), mem(fx, operands[2]));
+            let widen = |fx: &mut FunctionCx<'_, '_, '_>, bits: Value| {
+                let bits = f32_bits_flush_denormal(fx, bits);
+                let f = fx.bitcast_to(bits, Type::F32);
+                fx.bcx.unary(UnaryOp::FPromote, Type::F64, f)
+            };
+            for i in 0..size / 4 {
+                let mut acc = pacc.offset_i64(fx, 4 * i).load(fx, Type::I32, MemFlags::default());
+                for half in [1, 0] {
+                    let off = 4 * i + 2 * half;
+                    let mut factors = [pa, pb].map(|p| p.offset_i64(fx, off).load(fx, Type::I16, MemFlags::default()));
+                    for f in &mut factors {
+                        let w = fx.bcx.int_cast(*f, Type::I32, false);
+                        let sixteen = fx.bcx.iconst(Type::I32, 16);
+                        let bits = fx.bcx.ishl(w, sixteen);
+                        *f = widen(fx, bits);
+                    }
+                    let product = fx.bcx.binary(BinaryOp::Fmul, factors[0], factors[1]);
+                    let wide_acc = widen(fx, acc);
+                    // Put `product` first so source NaN precedence matches Intel SDM Table 5-4.
+                    let sum = fx.bcx.binary(BinaryOp::Fadd, product, wide_acc);
+                    // x86 detects tininess after rounding: below this bound the sum
+                    // rounds (with an unbounded exponent) to less than 2^-126.
+                    let sum_bits = fx.bitcast_to(sum, Type::I64);
+                    let mag = fx.bcx.band_imm(sum_bits, i64::MAX);
+                    let tiny = fx.bcx.icmp_imm(IntCC::Ult, mag, (2f64.powi(-126) - 2f64.powi(-151)).to_bits() as i64);
+                    let narrow = fx.bcx.unary(UnaryOp::FDemote, Type::F32, sum);
+                    let narrow = fx.bitcast_to(narrow, Type::I32);
+                    let signed_zero = fx.bcx.band_imm(narrow, i32::MIN as i64);
+                    acc = fx.bcx.select(tiny, signed_zero, narrow);
+                }
+                out.push(acc);
+            }
+        }
+        Bf16Op::CvtNe2 | Bf16Op::CvtNe { .. } => {
+            // The f32 sources of the result words, in order.
+            let mut sources = Vec::new();
+            let first: &[usize] = if matches!(op, Bf16Op::CvtNe2) { &[1, 0] } else { &[0] };
+            for &k in first {
+                let p = mem(fx, operands[k]);
+                for i in 0..operands[k].layout().size.bytes() as i64 / 4 {
+                    sources.push(p.offset_i64(fx, 4 * i));
+                }
+            }
+            // `mask.cvtneps2bf16.128(a, src, k)` keeps `src` words where `k` is clear.
+            let merge = matches!(op, Bf16Op::CvtNe { masked: true })
+                .then(|| (mem(fx, operands[1]), operands[2].load_scalar(fx)));
+            for (i, p) in sources.into_iter().enumerate() {
+                let x = p.load(fx, Type::I32, MemFlags::default());
+                let h = f32_bits_to_bf16_bits(fx, x);
+                let mut h = fx.bcx.int_cast(h, Type::I16, false);
+                if let Some((src, k)) = merge {
+                    let old = src.offset_i64(fx, 2 * i as i64).load(fx, Type::I16, MemFlags::default());
+                    let k = fx.bcx.int_cast(k, Type::I32, false);
+                    let shift = fx.bcx.iconst(Type::I32, i as i64);
+                    let bit = fx.bcx.ushr(k, shift);
+                    let bit = fx.bcx.band_imm(bit, 1);
+                    let keep = fx.bcx.icmp_imm(IntCC::Eq, bit, 0);
+                    h = fx.bcx.select(keep, old, h);
+                }
+                out.push(h);
+            }
+            let zero = fx.bcx.iconst(Type::I16, 0);
+            out.resize((size / 2) as usize, zero);
+        }
+    }
+    let d = dest(fx, ret);
+    let step = size / out.len() as i64;
+    for (i, v) in out.into_iter().enumerate() {
+        d.ptr.offset_i64(fx, step * i as i64).store(fx, v, MemFlags::default());
+    }
+    finish_dest(fx, d);
+    true
+}
+
 /// The AES S-box (or its inverse): the multiplicative inverse in GF(2^8)
 /// followed by the affine transform.
 fn aes_sbox(inverse: bool) -> [u8; 256] {
@@ -3389,6 +3869,24 @@ fn codegen_x86_intrinsic_call<'tcx>(
         "sha1msg1" | "sha1msg2" | "sha1nexte" | "sha1rnds4" | "sha256msg1" | "sha256msg2" | "sha256rnds2"
     ) {
         codegen_x86_sha(fx, rest, args, ret);
+        return;
+    }
+    if rest.starts_with("vgf2p8") && codegen_x86_gfni(fx, rest, args, ret) {
+        return;
+    }
+    if let Some(form) = rest.strip_prefix("avx512.vpdp").or_else(|| rest.strip_prefix("avx2.vpdp"))
+        && codegen_x86_vnni(fx, form, args, ret)
+    {
+        return;
+    }
+    if (rest.starts_with("vbcstne") || rest.starts_with("vcvtne"))
+        && codegen_x86_avx_ne_convert(fx, rest, args, ret)
+    {
+        return;
+    }
+    if let Some(form) = rest.strip_prefix("avx512bf16.")
+        && codegen_x86_avx512_bf16(fx, form, args, ret)
+    {
         return;
     }
     if matches!(rest, "pclmulqdq" | "pclmulqdq.256" | "pclmulqdq.512") {
