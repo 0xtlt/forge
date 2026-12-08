@@ -53,7 +53,7 @@ These flags are taken out of the command line before Cargo sees it.
 | `auto` on battery, or `eco` | half the performance cores, at least 1 | 1 | utility |
 | `max`, or `auto` in CI (`CI=true`, `GITHUB_ACTIONS`, …) / headless Linux (incl. containers) on AC | every core | 4 | default |
 
-Headless Linux means Linux (including containers) without `DISPLAY` or `WAYLAND_DISPLAY`, outside WSL (`WSL_DISTRO_NAME` / `WSL_INTEROP`), while on AC power. The jobs count comes from the first of these that is set: `-j` / `--jobs`, `FORGE_JOBS`, `CARGO_BUILD_JOBS`, then `build.jobs`. `FORGE_THREADS=<n>` sets `-Zthreads` for every unit, and `1` turns the parallel frontend off. All `forge` builds on one machine share a single CPU budget: each rustc holds a slot in `$FORGE_HOME/scheduler/slots`. `FORGE_SCHEDULER=0` turns the shared budget off. `FORGE_VERBOSE=1` prints what was chosen.
+Headless Linux means Linux (including containers) without `DISPLAY` or `WAYLAND_DISPLAY`, outside WSL (`WSL_DISTRO_NAME` / `WSL_INTEROP`), while on AC power. In laptop-hosted containers (such as Docker Desktop or headless devcontainers) where the host desktop and battery are hidden from the VM, pass `FORGE_POWER=eco` (or `--power eco`) to stay quiet. The jobs count comes from the first of these that is set: `-j` / `--jobs`, `FORGE_JOBS`, `CARGO_BUILD_JOBS`, then `build.jobs`. `FORGE_THREADS=<n>` sets `-Zthreads` for every unit, and `1` turns the parallel frontend off. All `forge` builds on one machine share a single CPU budget: each rustc holds a slot in `$FORGE_HOME/scheduler/slots`. `FORGE_SCHEDULER=0` turns the shared budget off. `FORGE_VERBOSE=1` prints what was chosen.
 
 ## Toolchain selection
 

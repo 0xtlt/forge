@@ -478,11 +478,10 @@ Linux, `GetSystemPowerStatus` on Windows, and AC where that cannot be asked
 (other systems, desktops). The performance cores are the first performance
 level on macOS, `/sys/devices/cpu_core/cpus` on Linux, and on Windows the
 logical processors of the cores in the highest efficiency class
-(`GetLogicalProcessorInformationEx`); every core where all are alike. Headless
-Linux means Linux (including containers) without `DISPLAY` or `WAYLAND_DISPLAY`,
-outside WSL (`WSL_DISTRO_NAME` / `WSL_INTEROP`), while on AC power. Utility quality of service is
-`/usr/sbin/taskpolicy -c utility`, when it exists: macOS keeps the compilers
-away from the performance cores' boost clocks. `forge run`, `test` and `bench`
+(`GetLogicalProcessorInformationEx`); every core where all are alike. Headless Linux means Linux (including containers) without `DISPLAY` or
+`WAYLAND_DISPLAY`, outside WSL (`WSL_DISTRO_NAME` / `WSL_INTEROP`), while on AC
+power. Utility quality of service is `/usr/sbin/taskpolicy -c utility`, when it
+exists: macOS keeps the compilers away from the performance cores' boost clocks. `forge run`, `test` and `bench`
 only run the compilers that way, not your programs.
 
 * `-j` / `--jobs` on the command line, `FORGE_JOBS`, `CARGO_BUILD_JOBS` and
