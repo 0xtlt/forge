@@ -730,6 +730,100 @@ fn rust_files(dir: &Path) -> Vec<PathBuf> {
     out
 }
 
+/// The module files a source declares with `mod name;` in `text` (so the
+/// test-only text gives the modules only tests compile). A `#[path]` override
+/// is not followed.
+fn declared_modules(file: &Path, text: &str) -> Vec<PathBuf> {
+    let dir = file.parent().unwrap_or(Path::new("."));
+    let name = file.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+    // A crate root (and `mod.rs`) looks for its modules beside it; any other
+    // file in a directory named after itself.
+    let is_root = matches!(name, "lib.rs" | "main.rs" | "build.rs" | "mod.rs")
+        || dir.file_name().is_some_and(|d| matches!(d.to_str(), Some("tests" | "benches" | "examples" | "bin")));
+    let base = if is_root { dir.to_path_buf() } else { dir.join(file.file_stem().unwrap_or_default()) };
+    let b = text.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while let Some(p) = b[i..].windows(3).position(|w| w == b"mod") {
+        let at = i + p;
+        i = at + 3;
+        // The whole word `mod`, not `model` or `my_mod`.
+        if (at > 0 && is_ident(b[at - 1])) || b.get(at + 3).is_some_and(|&c| is_ident(c)) {
+            continue;
+        }
+        let mut j = at + 3;
+        while b.get(j).is_some_and(u8::is_ascii_whitespace) {
+            j += 1;
+        }
+        let start = j;
+        while b.get(j).is_some_and(|&c| is_ident(c)) {
+            j += 1;
+        }
+        let Some(name) = text.get(start..j) else { continue };
+        while b.get(j).is_some_and(u8::is_ascii_whitespace) {
+            j += 1;
+        }
+        if name.is_empty() || b.get(j) != Some(&b';') {
+            continue;
+        }
+        for path in [base.join(format!("{name}.rs")), base.join(name).join("mod.rs")] {
+            if path.is_file() && !out.contains(&path) {
+                out.push(path);
+            }
+        }
+    }
+    out
+}
+
+/// The source files compiled only for tests: reached from a `mod name;` in
+/// `#[cfg(test)]` code, and what those declare in turn, unless the module
+/// tree also reaches them outside tests. Their names are dev-dependency uses.
+fn test_only_files(files: &[PathBuf]) -> HashSet<PathBuf> {
+    let mut all_edges: HashMap<PathBuf, Vec<PathBuf>> = HashMap::new();
+    let mut normal_edges: HashMap<PathBuf, Vec<PathBuf>> = HashMap::new();
+    let mut test_targets: Vec<PathBuf> = Vec::new();
+    for f in files {
+        let Ok(src) = fs::read_to_string(f) else { continue };
+        let test = declared_modules(f, &test_only_text(&src));
+        let mut normal = declared_modules(f, &strip_comments(&src));
+        for t in &test {
+            if let Some(p) = normal.iter().position(|n| n == t) {
+                normal.remove(p);
+            }
+        }
+        test_targets.extend(test.iter().cloned());
+        let all = all_edges.entry(f.clone()).or_default();
+        all.extend(test.iter().cloned());
+        all.extend(normal.iter().cloned());
+        normal_edges.insert(f.clone(), normal);
+    }
+    let reach = |edges: &HashMap<PathBuf, Vec<PathBuf>>, from: Vec<PathBuf>| {
+        let mut seen: HashSet<PathBuf> = HashSet::new();
+        let mut queue = from;
+        while let Some(f) = queue.pop() {
+            if !seen.insert(f.clone()) {
+                continue;
+            }
+            if let Some(next) = edges.get(&f) {
+                queue.extend(next.iter().filter(|n| !seen.contains(*n)).cloned());
+            }
+        }
+        seen
+    };
+    // Only real crate roots are compiled outside tests.
+    let roots: Vec<PathBuf> = files
+        .iter()
+        .filter(|f| {
+            let name = f.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+            matches!(name, "lib.rs" | "main.rs") || f.parent().and_then(|d| d.file_name()).is_some_and(|d| d == "bin")
+        })
+        .cloned()
+        .collect();
+    let normal = reach(&normal_edges, roots);
+    let tests = reach(&all_edges, test_targets);
+    tests.difference(&normal).cloned().collect()
+}
+
 /// The `[lib] name` of a crate in Cargo's registry sources, when it is not
 /// the package name (`md-5` is `md5`).
 fn registry_lib_names(package: &str, registries: &[PathBuf]) -> HashSet<String> {
@@ -782,9 +876,11 @@ fn file_kind(pkg: &Package, dir: &Path, file: &Path) -> Kind {
 pub fn find_unused(pkg: &Package) -> Vec<&Dep> {
     let dir = pkg.manifest.parent().unwrap_or(Path::new("."));
     let mut used: HashMap<Kind, HashMap<String, usize>> = HashMap::new();
-    for f in rust_files(dir) {
+    let files = rust_files(dir);
+    let test_only = test_only_files(&files);
+    for f in files {
         let Ok(src) = fs::read_to_string(&f) else { continue };
-        let kind = file_kind(pkg, dir, &f);
+        let kind = if test_only.contains(&f) { Kind::Dev } else { file_kind(pkg, dir, &f) };
         referenced_names(&src, used.entry(kind).or_default());
         if kind == Kind::Normal {
             referenced_names(&test_only_text(&src), used.entry(Kind::Dev).or_default());
@@ -1662,6 +1758,39 @@ fx-lib-in-build = "1"
         assert_eq!(pkg.build_script.as_deref(), Some(root.join("build.rs").as_path()));
         let unused: Vec<String> = find_unused(&pkg).iter().map(|d| format!("{} {}", d.key, d.kind.label())).collect();
         assert_eq!(unused, ["fx-only-build normal", "fx-test-only normal", "fx-dev-in-lib dev", "fx-lib-in-build build"]);
+    }
+
+    #[test]
+    fn cfg_test_file_modules_use_dev_dependencies() {
+        let dir = crate::private_tmp::PrivateDir::new("unused-cfg-file-test").unwrap();
+        let root = dir.path();
+        let write = |rel: &str, text: &str| {
+            let p = root.join(rel);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(p, text).unwrap();
+        };
+        write(
+            "Cargo.toml",
+            r#"[package]
+name = "cfg-files"
+version = "0.1.0"
+
+[dev-dependencies]
+fx-unit = "1"
+fx-nested = "1"
+fx-mod-rs = "1"
+"#,
+        );
+        // A `#[cfg(test)] mod tests;` file module, and one it declares itself.
+        write("src/lib.rs", "mod nested;\n\npub fn f() {}\n\n#[cfg(test)]\nmod tests;\n");
+        write("src/tests.rs", "mod helpers;\n\n#[test]\nfn t() { fx_unit::x(); }\n");
+        write("src/tests/helpers.rs", "fn h() { fx_nested::x(); }\n");
+        // `mod.rs` looks for its modules beside it.
+        write("src/nested/mod.rs", "#[cfg(test)]\nmod tests;\n");
+        write("src/nested/tests.rs", "fn t() { fx_mod_rs::x(); }\n");
+        let pkg = load_package(&root.join("Cargo.toml"), None).unwrap();
+        let unused: Vec<&str> = find_unused(&pkg).iter().map(|d| d.key.as_str()).collect();
+        assert!(unused.is_empty(), "reported unused: {unused:?}");
     }
 
     #[test]
