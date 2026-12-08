@@ -1876,6 +1876,24 @@ pub(crate) fn codegen_simd_intrinsic_call<'tcx>(
             }
             finish_dest(fx, d);
         }
+        "simd_fsin" | "simd_fcos" | "simd_fexp" | "simd_fexp2" | "simd_flog" | "simd_flog2" | "simd_flog10" => {
+            let x = op(fx, 0);
+            let l = lanes(fx, x.layout().ty);
+            let base = &n["simd_f".len()..];
+            let name = match l.ty {
+                Type::F32 => format!("{base}f"),
+                Type::F64 => base.to_string(),
+                _ => fx.tcx.dcx().span_fatal(span, format!("{n} on {:?} lanes is not supported", l.ty)),
+            };
+            let px = mem(fx, x);
+            let d = dest(fx, ret);
+            for i in 0..l.count {
+                let a = read_lane(fx, px, &l, i);
+                let v = fx.lib_call(&name, &[l.ty], &[l.ty], &[a])[0];
+                write_lane(fx, d.ptr, &l, i, v);
+            }
+            finish_dest(fx, d);
+        }
         "simd_cast" | "simd_as" => {
             let x = op(fx, 0);
             let l = lanes(fx, x.layout().ty);
