@@ -8,9 +8,9 @@
 //!
 //! A local function the module does not take the address of has all its
 //! calls here, so its convention is free. When its `sret` pointer is only
-//! the address of stores and loads at constant offsets (at most
-//! [`MAX_FIELDS`] scalar fields that do not overlap, [`MAX_BYTES`] in
-//! all), it is rewritten to return those fields as multiple results:
+//! the address of stores and loads at constant offsets (overlapping
+//! accesses grouped into at most [`MAX_FIELDS`] scalar fields,
+//! [`MAX_BYTES`] in all), it is rewritten to return those fields as multiple results:
 //!
 //! * the callee writes and reads a private slot instead of the `sret`
 //!   memory and returns the fields' contents at each `return` (SROA then
