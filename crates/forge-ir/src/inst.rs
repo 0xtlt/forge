@@ -76,7 +76,8 @@ pub enum UnaryOp {
     FToUSat,
     FPromote,
     FDemote,
-    /// Reinterpret bits between same-sized int and float types.
+    /// Reinterpret bits between same-sized int and float types, or between
+    /// `v128` and `i128`.
     Bitcast,
     /// Returns its operand unchanged; the operand is never zero (UB
     /// otherwise). Emitted for references, `NonNull`, `Box`, `NonZero*` so
