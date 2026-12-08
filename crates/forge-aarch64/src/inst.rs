@@ -619,9 +619,9 @@ pub enum MInst {
     /// rd (GPR) = high 64 bits of vector rn (`mov x, v.d[1]`).
     VecGetHi { rd: Reg, rn: Reg },
     FpuLoadConst { sz: FSize, rd: Reg, bits: u64 },
-    /// fmov s/d <- w/x
+    /// fmov h/s <- w, or d <- x
     MovToFpu { sz: FSize, rd: Reg, rn: Reg },
-    /// fmov w/x <- s/d
+    /// fmov w <- h/s, or x <- d
     MovFromFpu { sz: FSize, rd: Reg, rn: Reg },
     /// scvtf / ucvtf
     IntToFpu { signed: bool, isz: Size, fsz: FSize, rd: Reg, rn: Reg },

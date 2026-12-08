@@ -538,7 +538,7 @@ pub fn enc_movi_zero(rd: u32) -> u32 {
     0x2F00_E400 | rd
 }
 
-/// fmov s/d <- w/x
+/// fmov h/s <- w, or d <- x
 pub fn enc_mov_to_fpu(sz: FSize, rd: u32, rn: u32) -> u32 {
     match sz {
         FSize::H => 0x1EE7_0000 | (rn << 5) | rd,
@@ -546,7 +546,7 @@ pub fn enc_mov_to_fpu(sz: FSize, rd: u32, rn: u32) -> u32 {
         FSize::D => 0x9E67_0000 | (rn << 5) | rd,
     }
 }
-/// fmov w/x <- s/d
+/// fmov w <- h/s, or x <- d
 pub fn enc_mov_from_fpu(sz: FSize, rd: u32, rn: u32) -> u32 {
     match sz {
         FSize::H => 0x1EE6_0000 | (rn << 5) | rd,
