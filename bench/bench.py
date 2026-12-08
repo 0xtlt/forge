@@ -4249,13 +4249,12 @@ def run_poquelin_suite(
     fetch_copy = suite_work / "fetch-copy"
     copy_project_tree(src_dir, fetch_copy, ignore_names=(".git",), ignore_root_only=("target",))
     fetch_res = run_timed([cargo_bin, f"+{toolchain}", "fetch", "-q"], cwd=fetch_copy, env=base_env, timeout=timeout)
-    if fetch_res.get("rc") != 0 or fetch_res.get("timed_out"):
+    if fetch_res.get("returncode") != 0 or fetch_res.get("timed_out"):
         cleanup_directory(fetch_copy)
         return {
             "status": "error",
-            "error": f"poquelin cargo fetch failed (rc={fetch_res.get('rc')}, timed_out={fetch_res.get('timed_out')}): "
+            "error": f"poquelin cargo fetch failed (returncode={fetch_res.get('returncode')}, timed_out={fetch_res.get('timed_out')}): "
             + ((fetch_res.get("stderr") or fetch_res.get("stdout") or "").strip()[:300]),
-            "target": target_triple,
         }
     shared_lock = fetch_copy / "Cargo.lock" if (fetch_copy / "Cargo.lock").is_file() else None
     cleanup_directory(fetch_copy)

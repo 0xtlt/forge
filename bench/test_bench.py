@@ -3994,7 +3994,16 @@ class PoquelinSuiteTests(unittest.TestCase):
                 assert cwd is not None and env is not None
                 self.assertNotIn("CARGO_INCREMENTAL", env)
                 if "fetch" in cmd:
-                    return {"rc": 0, "timed_out": False, "wall": 0.1, "user": 0.05, "sys": 0.01, "stdout": "", "stderr": ""}
+                    return {
+                        "returncode": 0,
+                        "timed_out": False,
+                        "wall_s": 0.1,
+                        "utime_s": 0.05,
+                        "stime_s": 0.01,
+                        "cpu_s": 0.06,
+                        "stdout": "",
+                        "stderr": "",
+                    }
                 exe = Path(cmd[0]).name
                 if exe == "forge-base":
                     label = "baseline"
@@ -4113,6 +4122,52 @@ class PoquelinSuiteTests(unittest.TestCase):
             for bname in bench.POQUELIN_RELEASE_BINARIES:
                 self.assertGreater(res["head"]["release_binaries"][bname]["binary_size_bytes"], 0)
                 self.assertEqual(res["head"]["release_binaries"][bname]["stripped_size_bytes"], 32000)
+
+    def test_run_poquelin_suite_reports_error_when_cargo_fetch_fails(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="forge-bench-poquelin-fetch-err-") as tmp:
+            root = Path(tmp)
+            fake_repo = root / "poquelin"
+            (fake_repo / "crates" / "poquelin" / "src").mkdir(parents=True)
+            (fake_repo / "Cargo.toml").write_text("[workspace]\nmembers = []\n", encoding="utf-8")
+            (fake_repo / bench.POQUELIN_BODY_EDIT_REL_PATH).write_text(
+                f"fn f() {{ {bench.POQUELIN_BODY_EDIT_NEEDLE} }}\n", encoding="utf-8"
+            )
+            (fake_repo / bench.POQUELIN_IFACE_EDIT_REL_PATH).write_text(
+                f"{bench.POQUELIN_IFACE_EDIT_NEEDLE}\n", encoding="utf-8"
+            )
+            fake_plugin = root / "librustc_codegen_forge.so"
+            fake_plugin.write_bytes(b"")
+            baseline = {"forge_bin": root / "forge-base", "plugins": {"1.100.1": fake_plugin}}
+            head = {"forge_bin": root / "forge-head", "plugins": {"1.100.1": fake_plugin}}
+
+            def fail_fetch(cmd, **_kwargs):
+                return {
+                    "returncode": 1,
+                    "timed_out": False,
+                    "wall_s": 0.1,
+                    "utime_s": 0.01,
+                    "stime_s": 0.01,
+                    "cpu_s": 0.02,
+                    "stdout": "",
+                    "stderr": "network unreachable",
+                }
+
+            with (
+                patch.object(bench, "ensure_toolchain_installed", return_value=True),
+                patch.object(bench, "run_timed", side_effect=fail_fetch),
+            ):
+                res = bench.run_poquelin_suite(
+                    root / "work",
+                    "1.100.1",
+                    baseline,
+                    head,
+                    poquelin_dir=str(fake_repo),
+                    poquelin_ref=bench.DEFAULT_POQUELIN_REF,
+                )
+
+            self.assertEqual(res["status"], "error")
+            self.assertIn("returncode=1", res["error"])
+            self.assertIn("network unreachable", res["error"])
 
     def test_poquelin_regressions_merge_and_markdown_rendering(self) -> None:
         def _ok_sc(wall: float, cpu: float, n: int = 1) -> dict:
