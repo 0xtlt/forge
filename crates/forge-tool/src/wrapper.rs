@@ -1244,6 +1244,7 @@ pub fn memo_dir(session: &Path) -> PathBuf {
 
 /// Standard Unix system library search directories that the linker searches by
 /// default (commonly emitted by `pkg-config`, e.g. `-L native=/usr/lib/x86_64-linux-gnu`).
+#[cfg_attr(not(unix), allow(dead_code))]
 fn is_system_lib_path(canon: &Path) -> bool {
     let Some(s) = canon.to_str() else { return false };
     matches!(s, "/usr/lib" | "/usr/lib64" | "/lib" | "/lib64")
