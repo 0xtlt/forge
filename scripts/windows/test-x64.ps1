@@ -24,7 +24,7 @@ function Compare-Program([string]$source, [string]$strategy) {
     $name = [IO.Path]::GetFileNameWithoutExtension($source)
     $expected = switch ($name) {
         'harness' { 101 }           # Intentionally failing libtest cases.
-        { $_ -in @('double_panic', 'extern_c_abort') } { -1073740791 } # Windows fail-fast in the panic runtime.
+        { $_ -in @('double_panic', 'extern_c_abort', 'extern_c_abort_bare') } { -1073740791 } # Windows fail-fast in the panic runtime.
         default { 0 }
     }
     foreach ($opt in $OptLevels) {

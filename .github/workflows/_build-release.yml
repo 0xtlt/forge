@@ -137,8 +137,8 @@ jobs:
             exit 1
           fi
           # The plugin's file name, the smoke binary's suffix, and how it panics:
-          # Forge does not unwind on x86_64-pc-windows-msvc yet, so there the
-          # smoke program is built with panic=abort and does not catch.
+          # MSVC unwinding is experimental, so the release smoke program stays
+          # on panic=abort there and does not catch.
           exe=""
           panic=unwind
           case "${{ matrix.target }}" in

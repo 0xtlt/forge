@@ -196,6 +196,13 @@ jobs:
           cargo build --locked -p rustc_codegen_forge
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           ./scripts/windows/test-x64.ps1 -Suite Smoke
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Compare Forge with LLVM unwind suite (scripts/windows/test-x64.ps1 -Suite Unwind)
+        shell: pwsh
+        run: |
+          ./scripts/windows/test-x64.ps1 -Suite Unwind
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
   scripts:
     name: install.sh and workflow syntax
