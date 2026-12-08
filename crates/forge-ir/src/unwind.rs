@@ -284,7 +284,6 @@ mod tests {
             b.invoke(last, last, false);
         }
         b.seal_all_blocks();
-        drop(b);
         assert!(has_invoke_tail(&f), "{f}");
         assert!(split_invoke_tails(&mut f));
         assert!(!has_invoke_tail(&f), "{f}");
