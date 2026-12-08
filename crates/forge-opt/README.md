@@ -340,8 +340,10 @@ the late pipeline:
 * `readonly` per parameter: `nocapture`, and nothing is written through it.
 * `ret_fresh`: the result is a new allocation (`__rust_alloc` and friends).
 
-Calls to `noreturn` functions are ignored (nothing runs after them: revisit
-with unwinding). Imports are unknown except `memcmp`/`bcmp`/`strlen` and the
+Calls to `noreturn` functions that cannot unwind are ignored (nothing runs
+after them). A `noreturn` call that may unwind hands control to the cleanup
+code of the caller, so its writes and captures count like any other call.
+Imports are unknown except `memcmp`/`bcmp`/`strlen` and the
 Rust allocation entry points. During the parallel bottom-up phase a pass
 only sees summaries that are final whatever the thread timing (not those of
 recursion heads and address-taken functions). Users: `cse` (facts survive
