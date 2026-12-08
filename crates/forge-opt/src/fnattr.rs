@@ -129,30 +129,172 @@ fn has_unwind_edge(f: &Function, invoking: Option<Inst>, quiet: &impl Fn(FuncId)
     invoking.is_some_and(|c| !matches!(*f.inst(c), InstData::Call { callee, .. } if quiet(callee)))
 }
 
+/// Evaluate [`body_nounwind`] and collect every non-self, non-declared-nounwind
+/// callee encountered on blocks reachable under `known` (both non-invoking and
+/// invoking calls). Only changes to those callees can ever flip a `true` result
+/// to `false`.
+fn body_nounwind_deps(
+    f: &Function,
+    me: FuncId,
+    decls: &ModuleDecls,
+    known: &dyn Fn(FuncId) -> bool,
+    deps: &mut Vec<u32>,
+) -> bool {
+    let quiet = |callee: FuncId| callee == me || decls.func(callee).nounwind || known(callee);
+    let Some(entry) = f.entry_block() else { return true };
+    let mut seen = vec![false; f.blocks.len()];
+    seen[entry.index()] = true;
+    let mut stack = vec![entry];
+    while let Some(b) = stack.pop() {
+        let invoking = f.invoking_call(b);
+        for &i in f.block_insts(b) {
+            match *f.inst(i) {
+                InstData::Call { callee, .. } => {
+                    if Some(i) != invoking {
+                        if !quiet(callee) {
+                            return false;
+                        }
+                        if callee != me && !decls.func(callee).nounwind {
+                            deps.push(callee.index() as u32);
+                        }
+                    } else if callee != me && !decls.func(callee).nounwind {
+                        deps.push(callee.index() as u32);
+                    }
+                }
+                InstData::CallIndirect { .. } if Some(i) != invoking => return false,
+                _ => {}
+            }
+        }
+        let Some(t) = f.terminator(b) else { continue };
+        let mut reach = |s: Block| {
+            if !std::mem::replace(&mut seen[s.index()], true) {
+                stack.push(s);
+            }
+        };
+        match *f.inst(t) {
+            InstData::Invoke { normal, unwind, .. } => {
+                reach(normal.block);
+                if has_unwind_edge(f, invoking, &quiet) {
+                    reach(unwind.block);
+                }
+            }
+            _ => f.for_each_dest(t, |bc| reach(bc.block)),
+        }
+    }
+    true
+}
+
 /// [`body_nounwind`] for a whole module, cycles included (greatest fixpoint).
 /// `proven` holds any already settled proofs for this set of bodies.
 pub(crate) fn solve_nounwind(bodies: &[Option<Function>], decls: &ModuleDecls, locals_only: bool, proven: &[bool]) -> Vec<bool> {
     let n = decls.funcs.len();
-    let mut nu: Vec<bool> = (0..n).map(|i| bodies.get(i).is_some_and(|b| b.is_some())
-        && (!locals_only || decls.funcs[i].linkage == Linkage::Local)).collect();
     if !decls.unwind {
         return vec![false; n];
     }
-    loop {
-        let mut changed = false;
-        for (i, b) in bodies.iter().enumerate() {
-            let Some(b) = b else { continue };
-            if nu[i] && !proven.get(i).copied().unwrap_or(false)
-                && !body_nounwind(b, FuncId::new(i), decls, &|g| nu[g.index()])
-            {
-                nu[i] = false;
-                changed = true;
+    let mut nu: Vec<bool> = (0..n)
+        .map(|i| bodies.get(i).is_some_and(|b| b.is_some()) && (!locals_only || decls.funcs[i].linkage == Linkage::Local))
+        .collect();
+    let check_ids: Vec<usize> = (0..n)
+        .filter(|&i| nu[i] && !proven.get(i).copied().unwrap_or(false))
+        .collect();
+    let nc = check_ids.len();
+    if nc == 0 {
+        return nu;
+    }
+    // Round 1 in parallel: check every candidate against the initial optimistic
+    // `nu` and record the callees that each surviving candidate depends on.
+    let threads = forge_ir::threads::limit().min(nc / 64 + 1);
+    let mut per_cand_deps: Vec<Option<Vec<u32>>> = vec![None; nc];
+    if threads <= 1 {
+        for (pos, &fi) in check_ids.iter().enumerate() {
+            let b = bodies[fi].as_ref().unwrap();
+            let mut deps = Vec::new();
+            if body_nounwind_deps(b, FuncId::new(fi), decls, &|g| nu[g.index()], &mut deps) {
+                deps.sort_unstable();
+                deps.dedup();
+                per_cand_deps[pos] = Some(deps);
             }
         }
-        if !changed {
-            return nu;
+    } else {
+        type DepSlot = Vec<(usize, Option<Vec<u32>>)>;
+        let chunk = nc.div_ceil(threads);
+        let slots: Vec<std::sync::Mutex<DepSlot>> =
+            (0..threads).map(|_| std::sync::Mutex::new(Vec::new())).collect();
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let nu_ref = &nu;
+        let ids_ref = &check_ids;
+        forge_ir::threads::run(threads, || {
+            loop {
+                let cid = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if cid >= threads {
+                    break;
+                }
+                let start = (cid * chunk).min(nc);
+                let end = (start + chunk).min(nc);
+                let mut local = Vec::with_capacity(end - start);
+                for (off, &fi) in ids_ref[start..end].iter().enumerate() {
+                    let b = bodies[fi].as_ref().unwrap();
+                    let mut deps = Vec::new();
+                    if body_nounwind_deps(b, FuncId::new(fi), decls, &|g| nu_ref[g.index()], &mut deps) {
+                        deps.sort_unstable();
+                        deps.dedup();
+                        local.push((start + off, Some(deps)));
+                    } else {
+                        local.push((start + off, None));
+                    }
+                }
+                *slots[cid].lock().unwrap() = local;
+            }
+        });
+        for slot in slots {
+            for (pos, res) in slot.into_inner().unwrap() {
+                per_cand_deps[pos] = res;
+            }
         }
     }
+    let mut callers: Vec<Vec<u32>> = vec![Vec::new(); n];
+    let mut queue: std::collections::VecDeque<u32> = std::collections::VecDeque::new();
+    for (pos, &fi) in check_ids.iter().enumerate() {
+        match &per_cand_deps[pos] {
+            Some(deps) => {
+                for &g in deps {
+                    callers[g as usize].push(fi as u32);
+                }
+            }
+            None => {
+                nu[fi] = false;
+                queue.push_back(fi as u32);
+            }
+        }
+    }
+    // Propagate `false` backwards along recorded dependency edges. If a caller
+    // remains `true` after an invoking callee flips (opening its unwind pad),
+    // record any newly exposed callees from that pad too.
+    let mut new_deps = Vec::new();
+    while let Some(g) = queue.pop_front() {
+        let list = std::mem::take(&mut callers[g as usize]);
+        for caller in list {
+            let ci = caller as usize;
+            if !nu[ci] {
+                continue;
+            }
+            new_deps.clear();
+            let b = bodies[ci].as_ref().unwrap();
+            if !body_nounwind_deps(b, FuncId::new(ci), decls, &|x| nu[x.index()], &mut new_deps) {
+                nu[ci] = false;
+                queue.push_back(caller);
+            } else {
+                new_deps.sort_unstable();
+                new_deps.dedup();
+                for &dep in &new_deps {
+                    if nu[dep as usize] && !callers[dep as usize].contains(&caller) {
+                        callers[dep as usize].push(caller);
+                    }
+                }
+            }
+        }
+    }
+    nu
 }
 
 /// Publish final local proofs for the machine unwind-table writer.
@@ -1433,5 +1575,169 @@ block0(v0: i64, v1: i64):
         let id2 = m2.decls.func_by_name("cross").unwrap();
         assert!(!table2.get(id2).unwrap().arg_nocapture(0), "cross-param diff must not be nocapture(0): {:?}", table2.get(id2));
         assert!(!table2.get(id2).unwrap().arg_nocapture(1), "cross-param diff must not be nocapture(1): {:?}", table2.get(id2));
+    }
+
+    #[test]
+    fn solve_nounwind_worklist_propagates_chains_cycles_and_invoke_pads() {
+        let src = r#"
+unwind
+decl @ext_unwind(i64) -> i64 import
+decl @ext_quiet(i64) -> i64 import nounwind
+
+func @clean_a(i64) -> i64 local {
+block0(x: i64):
+  r = call @clean_b(x)
+  return r
+}
+func @clean_b(i64) -> i64 local {
+block0(x: i64):
+  z = iconst.i64 0
+  done = icmp eq x, z
+  brif done, block1, block2
+block1:
+  q = call @ext_quiet(x)
+  return q
+block2:
+  r = call @clean_a(x)
+  return r
+}
+
+func @chain1(i64) -> i64 local {
+block0(x: i64):
+  r = call @ext_unwind(x)
+  return r
+}
+func @chain2(i64) -> i64 local {
+block0(x: i64):
+  r = call @chain1(x)
+  return r
+}
+func @chain3(i64) -> i64 local {
+block0(x: i64):
+  r = call @chain2(x)
+  return r
+}
+
+func @bad_cyc_a(i64) -> i64 local {
+block0(x: i64):
+  r = call @bad_cyc_b(x)
+  return r
+}
+func @bad_cyc_b(i64) -> i64 local {
+block0(x: i64):
+  z = iconst.i64 0
+  done = icmp eq x, z
+  brif done, block1, block2
+block1:
+  r = call @chain2(x)
+  return r
+block2:
+  r2 = call @bad_cyc_a(x)
+  return r2
+}
+
+func @inv_catches(i64) -> i64 local {
+block0(x: i64):
+  r = call @chain2(x)
+  invoke block1(r), catch block2
+block1(v: i64):
+  return v
+block2: cold
+  _exc = landingpad
+  q = call @clean_a(x)
+  return q
+}
+
+func @inv_pad_unwinds_delayed(i64) -> i64 local {
+block0(x: i64):
+  r = call @chain1(x)
+  invoke block1(r), catch block2
+block1(v: i64):
+  return v
+block2: cold
+  _exc = landingpad
+  u = call @chain3(x)
+  return u
+}
+"#;
+        let m = parse_module(src).unwrap();
+        verify_module(&m).unwrap();
+        let nu = solve_nounwind(&m.bodies, &m.decls, true, &[]);
+        let is_nu = |name: &str| nu[m.decls.func_by_name(name).unwrap().index()];
+        assert!(is_nu("clean_a"), "clean cycle must stay nounwind");
+        assert!(is_nu("clean_b"), "clean cycle must stay nounwind");
+        assert!(!is_nu("chain1"), "direct unwinding callee");
+        assert!(!is_nu("chain2"), "1-hop chain propagation");
+        assert!(!is_nu("chain3"), "2-hop chain propagation");
+        assert!(!is_nu("bad_cyc_a"), "cycle calling unwinding chain");
+        assert!(!is_nu("bad_cyc_b"), "cycle calling unwinding chain");
+        assert!(is_nu("inv_catches"), "invoke landingpad catches and only calls nounwind");
+        assert!(!is_nu("inv_pad_unwinds_delayed"), "newly exposed pad calling chain3 must flip to unwinding");
+    }
+
+    #[test]
+    fn parallel_solve_nounwind_matches_single_threaded() {
+        use std::fmt::Write;
+        const CHILD: &str = "FORGE_TEST_PARALLEL_NOUNWIND_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let run_child = |threads: &str| {
+                let out = std::process::Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", "fnattr::tests::parallel_solve_nounwind_matches_single_threaded", "--nocapture"])
+                    .env_remove("CARGO_MAKEFLAGS")
+                    .env_remove("MAKEFLAGS")
+                    .env_remove("MFLAGS")
+                    .env("FORGE_CODEGEN_THREADS", threads)
+                    .env(CHILD, threads)
+                    .output()
+                    .unwrap();
+                assert!(out.status.success(), "threads={threads}: {out:?}");
+                String::from_utf8(out.stdout).unwrap()
+            };
+            let single = run_child("1");
+            let multi = run_child("4");
+            fn extract(s: &str) -> &str {
+                let start = s.find("===BEGIN===").expect("missing BEGIN marker");
+                let end = s.find("===END===").expect("missing END marker");
+                &s[start..end]
+            }
+            assert_eq!(extract(&single), extract(&multi));
+            return;
+        }
+
+        let expected_threads: usize = std::env::var(CHILD).unwrap().parse().unwrap();
+        assert_eq!(forge_ir::threads::limit(), expected_threads);
+
+        let mut src = String::from("unwind\ndecl @ext_unwind(i64) -> i64 import\n");
+        // 48 clean 2-cycles (96 functions) + 48 unwinding chain nodes = 144 local candidates (>= 128).
+        for i in 0..48 {
+            writeln!(
+                src,
+                "func @c_a_{i}(i64) -> i64 local {{\nblock0(x: i64):\n  r = call @c_b_{i}(x)\n  return r\n}}"
+            ).unwrap();
+            writeln!(
+                src,
+                "func @c_b_{i}(i64) -> i64 local {{\nblock0(x: i64):\n  z = iconst.i64 0\n  d = icmp eq x, z\n  brif d, block1, block2\nblock1:\n  return x\nblock2:\n  r = call @c_a_{i}(x)\n  return r\n}}"
+            ).unwrap();
+        }
+        writeln!(
+            src,
+            "func @u_0(i64) -> i64 local {{\nblock0(x: i64):\n  r = call @ext_unwind(x)\n  return r\n}}"
+        ).unwrap();
+        for i in 1..48 {
+            writeln!(
+                src,
+                "func @u_{i}(i64) -> i64 local {{\nblock0(x: i64):\n  r = call @u_{}(x)\n  return r\n}}",
+                i - 1
+            ).unwrap();
+        }
+        let m = parse_module(&src).unwrap();
+        verify_module(&m).unwrap();
+        let nu = solve_nounwind(&m.bodies, &m.decls, true, &[]);
+        for i in 0..48 {
+            assert!(nu[m.decls.func_by_name(&format!("c_a_{i}")).unwrap().index()]);
+            assert!(nu[m.decls.func_by_name(&format!("c_b_{i}")).unwrap().index()]);
+            assert!(!nu[m.decls.func_by_name(&format!("u_{i}")).unwrap().index()]);
+        }
+        println!("===BEGIN==={nu:?}===END===");
     }
 }

@@ -86,6 +86,7 @@ impl Index {
 }
 
 fn index(f: &Function) -> Index {
+    let ptr_ty = f.ptr_ty();
     let mut first_use = vec![usize::MAX; f.values.len()];
     let mut uses = Vec::new();
     let mut incoming: Vec<SmallVec<[(Inst, usize); 2]>> = vec![SmallVec::new(); f.blocks.len()];
@@ -93,6 +94,9 @@ fn index(f: &Function) -> Index {
     for &b in f.layout.iter().rev() {
         for &i in f.block_insts(b).iter().rev() {
             f.for_each_arg(i, |v| {
+                if f.values[v.index()].ty != ptr_ty {
+                    return;
+                }
                 let head = &mut first_use[f.resolve(v).index()];
                 if !matches!(uses.get(*head), Some(&(_, prev, _)) if prev == i) {
                     let next = *head;
