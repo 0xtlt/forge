@@ -23,9 +23,11 @@
 //!
 //! Scheduling: a vector operation is placed as early as its operands allow
 //! (a vector store after the last scalar store of its bundle, a vector load
-//! at the first scalar load); memory operations between the scalar lanes
-//! that may alias the 16 moved bytes forbid the packing, as does a scalar
-//! use of a packed value placed before the vector value exists.
+//! at the first scalar load). Each load lane checks crossed writes, and each
+//! store lane checks crossed accesses, against only the scalar byte range of
+//! that lane; disjoint accesses to other lanes need not forbid packing. A
+//! scalar use of a packed value placed before the vector value exists still
+//! forbids packing.
 
 use forge_ir::*;
 use rustc_hash::{FxHashMap, FxHashSet};
