@@ -1374,3 +1374,346 @@ block0(n: i64, b_bits: i64):
         ],
     );
 }
+
+#[test]
+fn u64tof_cold_stub_is_out_of_line_and_ieee754_exact() {
+    let to_f64 = compile(
+        "func @f(i64, i64) -> i64 export {
+block0(x: i64, _unused: i64):
+  f = utof.f64 x
+  r = bitcast.i64 f
+  return r
+}",
+    );
+    let to_f32 = compile(
+        "func @f(i64, i64) -> i64 export {
+block0(x: i64, _unused: i64):
+  f = utof.f32 x
+  r32 = bitcast.i32 f
+  r = uext.i64 r32
+  return r
+}",
+    );
+    // The `>= 2^63` slow path (`shr r11, 1` = `49 d1 eb`) must be emitted
+    // out-of-line AFTER the function's `ret` (`c3`), not inline before it.
+    for (name, f) in [("f64", &to_f64), ("f32", &to_f32)] {
+        let ret_pos = f.code.iter().position(|&b| b == 0xc3).unwrap_or_else(|| panic!("{name}: no ret in {:02x?}", f.code));
+        let stub_pos = f
+            .code
+            .windows(3)
+            .position(|w| w == [0x49, 0xd1, 0xeb])
+            .unwrap_or_else(|| panic!("{name}: no shr r11, 1 stub in {:02x?}", f.code));
+        assert!(
+            stub_pos > ret_pos,
+            "{name}: expected U64ToF slow path after ret (ret={ret_pos}, stub={stub_pos}): {:02x?}",
+            f.code
+        );
+    }
+
+    let inputs: &[u64] = &[
+        0,
+        1,
+        2,
+        42,
+        (1u64 << 53) - 1,
+        1u64 << 53,
+        (1u64 << 53) + 1,
+        (1u64 << 63) - 1,
+        1u64 << 63,
+        (1u64 << 63) + 1,
+        (1u64 << 63) + 2,
+        (1u64 << 63) + 3,
+        // f64 round-to-nearest-even tie boundaries at 2^63 (ULP = 2048, half = 1024).
+        (1u64 << 63) + 1023,
+        (1u64 << 63) + 1024,
+        (1u64 << 63) + 1025,
+        (1u64 << 63) + 2048,
+        (1u64 << 63) + 3071,
+        (1u64 << 63) + 3072,
+        (1u64 << 63) + 3073,
+        // f32 round-to-nearest-even tie boundaries at 2^63 (ULP = 2^40, half = 2^39).
+        (1u64 << 63) + (1u64 << 39) - 1,
+        (1u64 << 63) + (1u64 << 39),
+        (1u64 << 63) + (1u64 << 39) + 1,
+        (1u64 << 63) + (3u64 << 39) - 1,
+        (1u64 << 63) + (3u64 << 39),
+        (1u64 << 63) + (3u64 << 39) + 1,
+        u64::MAX - 1,
+        u64::MAX,
+    ];
+    let f64_cases: Vec<_> = inputs.iter().map(|&x| (x, 0, (x as f64).to_bits())).collect();
+    let f32_cases: Vec<_> = inputs.iter().map(|&x| (x, 0, (x as f32).to_bits() as u64)).collect();
+    run("u64tof-exact", &[(&to_f64, Run::Values(f64_cases)), (&to_f32, Run::Values(f32_cases))]);
+}
+
+#[test]
+fn u64tof_cold_stub_high_regs_and_aligned_loop_relocation() {
+    // High live GPR + XMM pressure forces `rn` into r8..r15 and `rd` into
+    // xmm8..xmm14 across multiple `utof.f64` and `utof.f32` conversions inside
+    // aligned loops, verifying stub fixup relocation across branch relaxation
+    // and loop alignment, plus preservation of `rn`.
+    let high_regs_and_loops = compile(
+        "func @f(i64, i64) -> i64 export {
+block0(base: i64, n: i64):
+  zero_i = iconst.i64 0
+  one_i = iconst.i64 1
+  k1 = iconst.i64 1024
+  k2 = iconst.i64 1025
+  k3 = iconst.i64 3072
+  k4 = iconst.i64 3
+  k5 = iconst.i64 5
+  k6 = iconst.i64 7
+  k7 = iconst.i64 9
+  k8 = iconst.i64 11
+  k9 = iconst.i64 13
+  zf = fconst.f64 0x0
+  jump block1(zero_i, zf, zf, zf, zf, zf, zf, zf, zf, zf)
+
+block1(i: i64, a0: f64, a1: f64, a2: f64, a3: f64, a4: f64, a5: f64, a6: f64, a7: f64, a8: f64):
+  v0 = iadd base, i
+  v1 = iadd v0, k1
+  v2 = iadd v0, k2
+  v3 = iadd v0, k3
+  v4 = iadd v0, k4
+  v5 = iadd v0, k5
+  v6 = iadd v0, k6
+  v7 = iadd v0, k7
+  v8 = iadd v0, k8
+  v9 = iadd v0, k9
+  d0 = utof.f64 v0
+  d1 = utof.f64 v1
+  d2 = utof.f64 v2
+  d3 = utof.f64 v3
+  d4 = utof.f64 v4
+  d5 = utof.f64 v5
+  d6 = utof.f64 v6
+  d7 = utof.f64 v7
+  d8 = utof.f64 v8
+  s9 = utof.f32 v9
+  d9 = fpromote.f64 s9
+  b0 = fadd a0, d0
+  b1 = fadd a1, d1
+  b2 = fadd a2, d2
+  b3 = fadd a3, d3
+  b4 = fadd a4, d4
+  b5 = fadd a5, d5
+  b6 = fadd a6, d6
+  b7 = fadd a7, d7
+  b8 = fadd a8, d8
+  b8b = fadd b8, d9
+  chk = bxor v8, v9
+  chk_z = bxor chk, chk
+  i_next = iadd i, one_i
+  i_next2 = iadd i_next, chk_z
+  done = icmp eq i_next2, n
+  brif done, block2(b0, b1, b2, b3, b4, b5, b6, b7, b8b), block1(i_next2, b0, b1, b2, b3, b4, b5, b6, b7, b8b)
+
+block2(r0: f64, r1: f64, r2: f64, r3: f64, r4: f64, r5: f64, r6: f64, r7: f64, r8: f64):
+  s01 = fadd r0, r1
+  s23 = fadd r2, r3
+  s45 = fadd r4, r5
+  s67 = fadd r6, r7
+  s03 = fadd s01, s23
+  s47 = fadd s45, s67
+  s07 = fadd s03, s47
+  tot = fadd s07, r8
+  out = bitcast.i64 tot
+  return out
+}",
+    );
+    // All 10 slow-path stubs (`shr r11, 1` = `49 d1 eb`) must appear after `ret` (`c3`).
+    let ret_pos = high_regs_and_loops.code.iter().position(|&b| b == 0xc3).unwrap();
+    let stub_positions: Vec<_> = high_regs_and_loops
+        .code
+        .windows(3)
+        .enumerate()
+        .filter_map(|(i, w)| (w == [0x49, 0xd1, 0xeb]).then_some(i))
+        .collect();
+    assert_eq!(stub_positions.len(), 10, "expected 10 U64ToF stubs: {:02x?}", high_regs_and_loops.code);
+    assert!(stub_positions.iter().all(|&p| p > ret_pos), "all stubs must follow ret={ret_pos}: {stub_positions:?}");
+    // Confirm the cold stubs actually exercise high XMM (`xmm8..xmm15`, REX.R in `f2/f3 4d 0f 2a` = cvtsi2sd/ss r11 -> xmm8+)
+    // and high GPR (`r8..r15`, `4d 89 _b` = mov r11, r8..r15).
+    let stubs = &high_regs_and_loops.code[ret_pos..];
+    let has_high_xmm = stubs
+        .windows(5)
+        .any(|w| (w[0] == 0xf2 || w[0] == 0xf3) && w[1] == 0x4d && w[2] == 0x0f && w[3] == 0x2a);
+    let has_high_gpr = stubs.windows(3).any(|w| w[0] == 0x4d && w[1] == 0x89 && (w[2] & 0xc7) == 0xc3);
+    assert!(has_high_xmm, "expected at least one stub targeting xmm8..14: {:02x?}", stubs);
+    assert!(has_high_gpr, "expected at least one stub reading r8..15: {:02x?}", stubs);
+
+    let expected = |base: u64, n: u64| -> u64 {
+        let (mut a0, mut a1, mut a2, mut a3, mut a4, mut a5, mut a6, mut a7, mut a8) = (0.0f64, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+        for i in 0..n {
+            let v0 = base.wrapping_add(i);
+            a0 += v0 as f64;
+            a1 += v0.wrapping_add(1024) as f64;
+            a2 += v0.wrapping_add(1025) as f64;
+            a3 += v0.wrapping_add(3072) as f64;
+            a4 += v0.wrapping_add(3) as f64;
+            a5 += v0.wrapping_add(5) as f64;
+            a6 += v0.wrapping_add(7) as f64;
+            a7 += v0.wrapping_add(9) as f64;
+            a8 += v0.wrapping_add(11) as f64;
+            a8 += (v0.wrapping_add(13) as f32) as f64;
+        }
+        (((a0 + a1) + (a2 + a3)) + ((a4 + a5) + (a6 + a7)) + a8).to_bits()
+    };
+    let cases = vec![
+        (0, 4, expected(0, 4)),
+        ((1u64 << 63) - 10, 16, expected((1u64 << 63) - 10, 16)),
+        (1u64 << 63, 8, expected(1u64 << 63, 8)),
+        ((1u64 << 63) + 1020, 10, expected((1u64 << 63) + 1020, 10)),
+        (u64::MAX - 20, 10, expected(u64::MAX - 20, 10)),
+    ];
+    run("u64tof-high-regs-loops", &[(&high_regs_and_loops, Run::Values(cases))]);
+}
+
+#[test]
+fn cond_br_inverts_to_inner_loop_backedge() {
+    // Nested loop where the inner latch's `brif` has `taken = outer_header`
+    // and `not_taken = inner_header`, while `next` in emit order is `block4`
+    // (the exit block, neither target). `emit_cond_br` must invert the
+    // condition to jump backward directly to `inner_header` (`jne <inner>; jmp <outer>`)
+    // rather than `je <outer>; jmp <inner>`.
+    let nested = compile(
+        "func @f(i64, i64) -> i64 export {
+  ss0 = slot 8 align 8
+  ss1 = slot 8 align 8
+block0(outer_n: i64, inner_n: i64):
+  p_acc = stack_addr ss0
+  p_i = stack_addr ss1
+  z = iconst.i64 0
+  one = iconst.i64 1
+  store z, p_acc
+  store z, p_i
+  jump block1
+
+block1:
+  i = load.i64 p_i
+  outer_done = icmp eq i, outer_n
+  brif outer_done, block4, block2
+
+block2:
+  i_next = iadd i, one
+  store i_next, p_i
+  jump block3(z)
+
+block3(j: i64):
+  old = load.i64 p_acc
+  s1 = iadd old, j
+  s2 = iadd s1, i
+  store s2, p_acc
+  j_next = iadd j, one
+  inner_done = icmp eq j_next, inner_n
+  brif inner_done, block1, block3(j_next)
+
+block4:
+  res = load.i64 p_acc
+  return res
+}",
+    );
+    // Find the inner loop back-edge: a short backward `jne` (`75 <neg>`)
+    // immediately followed by a backward `jmp` (`eb <neg>` or `e9 <neg>`).
+    let has_inverted_pair = nested.code.windows(4).any(|w| {
+        w[0] == 0x75 && (w[1] as i8) < 0 && ((w[2] == 0xeb && (w[3] as i8) < 0) || w[2] == 0xe9)
+    });
+    assert!(
+        has_inverted_pair,
+        "expected inverted `jne <inner_hdr>; jmp <outer_hdr>` pair in {:02x?}",
+        nested.code
+    );
+    // Must not emit `je <outer>; jmp <inner>` (`74 <neg> eb <neg>`).
+    let has_uninverted_short = nested
+        .code
+        .windows(4)
+        .any(|w| w[0] == 0x74 && (w[1] as i8) < 0 && w[2] == 0xeb && (w[3] as i8) < 0);
+    assert!(
+        !has_uninverted_short,
+        "unexpected uninverted `je <outer>; jmp <inner>` pair in {:02x?}",
+        nested.code
+    );
+
+    // Also exercise compound float condition inversion (`Cc::FEq` -> `Cc::FNe`)
+    // on a non-fallthrough inner-loop back-edge, verifying NaN / ordered semantics.
+    let nested_fp = compile(
+        "func @f(i64, i64) -> i64 export {
+  ss0 = slot 8 align 8
+  ss1 = slot 8 align 8
+block0(outer_n: i64, target_bits: i64):
+  p_cnt = stack_addr ss0
+  p_i = stack_addr ss1
+  z = iconst.i64 0
+  one = iconst.i64 1
+  zf = fconst.f64 0x0
+  onef = fconst.f64 0x3ff0000000000000
+  target = bitcast.f64 target_bits
+  store z, p_cnt
+  store z, p_i
+  jump block1
+
+block1:
+  i = load.i64 p_i
+  outer_done = icmp eq i, outer_n
+  brif outer_done, block4, block2
+
+block2:
+  i_next = iadd i, one
+  store i_next, p_i
+  jump block3(zf)
+
+block3(x: f64):
+  cnt = load.i64 p_cnt
+  cnt1 = iadd cnt, one
+  store cnt1, p_cnt
+  x_next = fadd x, onef
+  inner_done = fcmp eq x_next, target
+  brif inner_done, block1, block3(x_next)
+
+block4:
+  res = load.i64 p_cnt
+  return res
+}",
+    );
+    // `Cc::FEq.invert() == Cc::FNe` emits `jne <inner>; jp <inner>; jmp <outer>`
+    // (`75 <neg> 7a <neg> eb/e9 ...`).
+    let has_fne_backedge = nested_fp.code.windows(5).any(|w| {
+        w[0] == 0x75 && (w[1] as i8) < 0 && w[2] == 0x7a && (w[3] as i8) < 0 && (w[4] == 0xeb || w[4] == 0xe9)
+    });
+    assert!(
+        has_fne_backedge,
+        "expected inverted FNe (`jne; jp; jmp`) inner back-edge in {:02x?}",
+        nested_fp.code
+    );
+
+    let expected = |outer_n: u64, inner_n: u64| -> u64 {
+        let mut acc = 0u64;
+        for i in 0..outer_n {
+            for j in 0..inner_n {
+                acc = acc.wrapping_add(j).wrapping_add(i);
+            }
+        }
+        acc
+    };
+    run(
+        "cond-br-inner-backedge",
+        &[
+            (
+                &nested,
+                Run::Values(vec![
+                    (0, 5, expected(0, 5)),
+                    (1, 1, expected(1, 1)),
+                    (4, 7, expected(4, 7)),
+                    (10, 20, expected(10, 20)),
+                ]),
+            ),
+            (
+                &nested_fp,
+                Run::Values(vec![
+                    (0, 3.0f64.to_bits(), 0),
+                    (2, 4.0f64.to_bits(), 8),
+                    (3, 1.0f64.to_bits(), 3),
+                ]),
+            ),
+        ],
+    );
+}

@@ -210,6 +210,21 @@ struct Frame {
     spill_off: Vec<u32>,
 }
 
+/// Out-of-line slow path for `MInst::U64ToF` (`rn >= 2^63`), emitted after
+/// the function's blocks so the hot `< 2^63` path has no taken branch or dead
+/// bytes inline.
+struct U64ToFStub {
+    fsz: FSz,
+    d: u8,
+    n: u8,
+    /// Index in `Emitter::fixups` of the hot `js <stub>` branch.
+    js_fixup: usize,
+    /// Code offset right after `cvtsi2sd`/`cvtsi2ss` where the stub returns.
+    resume_off: u32,
+    /// Source location active at the `MInst::U64ToF` site (for `.debug_line`).
+    loc: u64,
+}
+
 struct Emitter<'a> {
     seh_record: &'a mut Vec<u8>,
     dwarf_cfi: &'a mut Vec<u8>,
@@ -275,6 +290,16 @@ struct Emitter<'a> {
     /// True while emitting shrink-wrapped pre-prologue blocks: `MInst::Ret`
     /// emits a bare `ret` without restoring a frame or setting `epilogue_at`.
     in_pre_prologue: bool,
+    /// Natural loop index for each emitted loop header label (`NONE` otherwise).
+    loop_header_of: &'a mut [u32],
+    /// Innermost natural loop for each IR block (`NONE` outside loops).
+    loop_of: &'a [u32],
+    /// Enclosing parent loop for each natural loop (`NONE` for outermost).
+    loop_parent: &'a [u32],
+    /// Deferred `MInst::U64ToF` `>= 2^63` slow-path stubs emitted after blocks.
+    u64tof_stubs: Vec<U64ToFStub>,
+    /// Whether `MInst::U64ToF` emits its `>= 2^63` slow path out-of-line.
+    allow_cold_stubs: bool,
 }
 
 /// Shortest epilogue (bytes, `ret` included) kept in one copy: the returns
@@ -658,6 +683,11 @@ fn emit_once(
         dead_end: NONE,
         setcc_zeroed: false,
         in_pre_prologue: false,
+        loop_header_of: &mut ec.loop_header_of,
+        loop_of: &lc.loop_of,
+        loop_parent: &lc.loop_parent,
+        u64tof_stubs: Vec::new(),
+        allow_cold_stubs: true,
     };
     emit_body(
         &mut em,
@@ -665,7 +695,6 @@ fn emit_once(
         &ec.ra_out,
         &ec.forward,
         &mut ec.label_off,
-        &mut ec.loop_header_of,
         &mut ec.live_blocks,
         &ec.scratch_bool,
         shrink,
@@ -2595,7 +2624,6 @@ fn emit_body(
     ra: &RaOutput,
     forward: &[u32],
     label_off: &mut [u32],
-    loop_header_of: &mut [u32],
     live: &mut Vec<usize>,
     flags_after: &[bool],
     shrink: Option<&shrink_wrap::ShrinkWrapPlan>,
@@ -2713,7 +2741,7 @@ fn emit_body(
             let mut l = lc.loop_of.get(mb.ir_block as usize).copied().unwrap_or(NONE);
             while l != NONE {
                 if !seen_loop[l as usize] && (!falls_in || (!prev_shared_tail && !block_in_loop(lc, prev_fallthrough_ir_block, l))) {
-                    loop_header_of[mb.id as usize] = l;
+                    em.loop_header_of[mb.id as usize] = l;
                 }
                 l = lc.loop_parent.get(l as usize).copied().unwrap_or(NONE);
             }
@@ -2792,6 +2820,7 @@ fn emit_body(
         }
     }
     em.in_pre_prologue = false;
+    em.emit_u64tof_stubs(dbg);
     Ok(())
 }
 
@@ -3758,6 +3787,38 @@ impl Emitter<'_> {
         }
     }
 
+    /// Nesting depth (1-based) of the enclosing loop whose emitted header is
+    /// `lbl`, or `0` if `lbl` is not an already-emitted header of a loop
+    /// containing `cur_src_block`.
+    fn backedge_loop_depth(&self, lbl: u32) -> u32 {
+        if self.cur_src_block == NONE {
+            return 0;
+        }
+        let hdr_loop = self.loop_header_of.get(lbl as usize).copied().unwrap_or(NONE);
+        if hdr_loop == NONE {
+            return 0;
+        }
+        let mut l = self.loop_of.get(self.cur_src_block as usize).copied().unwrap_or(NONE);
+        let mut in_loop = false;
+        while l != NONE {
+            if l == hdr_loop {
+                in_loop = true;
+                break;
+            }
+            l = self.loop_parent.get(l as usize).copied().unwrap_or(NONE);
+        }
+        if !in_loop {
+            return 0;
+        }
+        let mut depth = 1u32;
+        let mut p = self.loop_parent.get(hdr_loop as usize).copied().unwrap_or(NONE);
+        while p != NONE {
+            depth += 1;
+            p = self.loop_parent.get(p as usize).copied().unwrap_or(NONE);
+        }
+        depth
+    }
+
     fn emit_cond_br(&mut self, cc: Cc, taken: u32, not_taken: u32, next: u32, forward: &[u32]) {
         let (t, e) = (forward[taken as usize], forward[not_taken as usize]);
         if t == e {
@@ -3768,9 +3829,45 @@ impl Emitter<'_> {
             self.jcc_label(cc, taken, forward);
         } else if t == next {
             self.jcc_label(cc.invert(), not_taken, forward);
+        } else if self.backedge_loop_depth(e) > self.backedge_loop_depth(t) {
+            self.jcc_label(cc.invert(), not_taken, forward);
+            self.jmp_label(taken, forward);
         } else {
             self.jcc_label(cc, taken, forward);
             self.jmp_label(not_taken, forward);
+        }
+    }
+
+    fn emit_u64tof_slow_path(&mut self, fsz: FSz, d: u8, n: u8) {
+        self.mov_rr(Sz::Q, R11H, n);
+        self.shift_imm(ShOp::Shr, Sz::Q, R11H, 1);
+        let even = self.jcc8(Cc::Ae);
+        self.grp1_ri(1, Sz::Q, R11H, 1);
+        self.bind8(even);
+        self.cvtsi2f(Sz::Q, fsz, d, R11H);
+        let add = match fsz {
+            FSz::S => sse::ADDSS,
+            FSz::D => sse::ADDSD,
+            FSz::H => unreachable!("f16 int conversions lower through f32"),
+        };
+        self.sse(add, d, d);
+    }
+
+    fn emit_u64tof_stubs(&mut self, dbg: bool) {
+        if self.u64tof_stubs.is_empty() {
+            return;
+        }
+        self.cold = true;
+        self.cur_src_block = NONE;
+        let stubs = std::mem::take(&mut self.u64tof_stubs);
+        for stub in stubs {
+            let stub_off = self.pos();
+            self.fixups[stub.js_fixup].target = stub_off;
+            if dbg {
+                self.row(stub.loc);
+            }
+            self.emit_u64tof_slow_path(stub.fsz, stub.d, stub.n);
+            self.jmp_to(NONE, stub.resume_off, stub.resume_off, NONE, false);
         }
     }
 
@@ -4289,23 +4386,28 @@ impl Emitter<'_> {
                 let (d, n) = (h(rd), h(rn));
                 self.sse(sse::XORPS, d, d);
                 self.test_rr(Sz::Q, n, n);
-                let big = self.jcc8(Cc::S);
-                self.cvtsi2f(Sz::Q, fsz, d, n);
-                let done = self.jmp8();
-                self.bind8(big);
-                self.mov_rr(Sz::Q, R11H, n);
-                self.shift_imm(ShOp::Shr, Sz::Q, R11H, 1);
-                let even = self.jcc8(Cc::Ae);
-                self.grp1_ri(1, Sz::Q, R11H, 1);
-                self.bind8(even);
-                self.cvtsi2f(Sz::Q, fsz, d, R11H);
-                let add = match fsz {
-                    FSz::S => sse::ADDSS,
-                    FSz::D => sse::ADDSD,
-                    FSz::H => unreachable!("f16 int conversions lower through f32"),
-                };
-                self.sse(add, d, d);
-                self.bind8(done);
+                if self.allow_cold_stubs && !self.in_pre_prologue {
+                    let (ord, short) = self.branch_ord(NONE);
+                    let js_fixup = self.fixups.len();
+                    if short {
+                        self.b(0x70 + Cc::S.enc());
+                        self.branch_field(NONE, NONE, ord, FixKind::Rel8);
+                    } else {
+                        self.b(0x0F);
+                        self.b(0x80 + Cc::S.enc());
+                        self.branch_field(NONE, NONE, ord, FixKind::Jcc32);
+                    }
+                    self.cvtsi2f(Sz::Q, fsz, d, n);
+                    let resume_off = self.pos();
+                    self.u64tof_stubs.push(U64ToFStub { fsz, d, n, js_fixup, resume_off, loc: self.cur_row });
+                } else {
+                    let big = self.jcc8(Cc::S);
+                    self.cvtsi2f(Sz::Q, fsz, d, n);
+                    let done = self.jmp8();
+                    self.bind8(big);
+                    self.emit_u64tof_slow_path(fsz, d, n);
+                    self.bind8(done);
+                }
             }
             MInst::FToInt { signed, isz, fsz, rd, rn } => self.f_to_int(signed, isz, fsz, h(rd), h(rn)),
             MInst::CvtFToSi { truncate, isz, fsz, rd, rn } => self.cvtf2si(truncate, isz, fsz, h(rd), h(rn)),
@@ -5237,6 +5339,11 @@ pub fn encode_inst(mi: &MInst, flags_live: bool) -> Result<Vec<u8>, CodegenError
         dead_end: NONE,
         setcc_zeroed: false,
         in_pre_prologue: false,
+        loop_header_of: &mut [],
+        loop_of: &[],
+        loop_parent: &[],
+        u64tof_stubs: Vec::new(),
+        allow_cold_stubs: false,
     };
     em.emit_inst(mi, 0, &[0, 1, 2, 3], &[], flags_live)?;
     Ok(code)
