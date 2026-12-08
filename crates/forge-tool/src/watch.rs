@@ -7,9 +7,10 @@
 //!
 //! What changed is decided by comparing two snapshots of the watched trees
 //! (the modification time and size of every file that is not ignored).
-//! The operating system only says *when* to look: FSEvents on macOS and
-//! inotify on Linux wake the loop, so an idle watch costs nothing, and a
-//! rare timed scan makes up for an event that was lost. Elsewhere, and
+//! The operating system only says *when* to look: FSEvents on macOS,
+//! inotify on Linux, and ReadDirectoryChangesW on Windows wake the loop,
+//! so an idle watch costs nothing, and a rare timed scan makes up for an
+//! event that was lost. Elsewhere, and
 //! with `--poll`, the trees are scanned on a timer that slows down on big
 //! trees to stay under a few percent of one core.
 //!
@@ -43,7 +44,7 @@ usage: forge watch [options] [-- <forge args>]
   -c, --clear            clear the screen before each run
       --postpone         wait for the first change before the first run
       --once             stop after the first complete run, with its exit code
-      --poll             scan on a timer instead of using FSEvents / inotify
+      --poll             scan on a timer instead of FSEvents / inotify / ReadDirectoryChangesW
       --no-vcs-ignores   do not read the .gitignore of the watched directories
   -- <forge args>        one more command, given as is: forge watch -- test -p app -- --nocapture
 
