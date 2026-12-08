@@ -465,10 +465,12 @@ fn doctor_passes_a_complete_installation() {
     assert!(out.code == 0 && line(&out, "warn", "project").contains(&format!("asks for 1.90; `forge` builds with {PINNED}")));
     assert_eq!(f.forge(&["doctor", "--fix"], &[]).code, 2);
     // An x64 toolchain on Apple silicon works, translated.
-    let out = f.doctor(&[("__FORGE_ROSETTA", "1")]);
-    assert_eq!(out.code, 0, "{}", out.stdout);
-    assert!(line(&out, "warn", "host").contains(&format!("{HOST} under Rosetta")), "{}", out.stdout);
-    assert!(out.stdout.contains("rustup set default-host aarch64-apple-darwin"), "{}", out.stdout);
+    if cfg!(target_os = "macos") {
+        let out = f.doctor(&[("__FORGE_ROSETTA", "1")]);
+        assert_eq!(out.code, 0, "{}", out.stdout);
+        assert!(line(&out, "warn", "host").contains(&format!("{HOST} under Rosetta")), "{}", out.stdout);
+        assert!(out.stdout.contains("rustup set default-host aarch64-apple-darwin"), "{}", out.stdout);
+    }
 }
 
 #[test]
