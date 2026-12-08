@@ -2864,6 +2864,139 @@ pub(crate) fn codegen_x86_std_detect_call<'tcx>(
     false
 }
 
+const GF2P8_LOW_BITS: i64 = 0x0101_0101_0101_0101;
+
+fn gf2p8_shr(fx: &mut FunctionCx<'_, '_, '_>, v: Value, n: i64) -> Value {
+    let n = fx.bcx.iconst(Type::I64, n);
+    fx.bcx.ushr(v, n)
+}
+
+fn gf2p8_shl(fx: &mut FunctionCx<'_, '_, '_>, v: Value, n: i64) -> Value {
+    let n = fx.bcx.iconst(Type::I64, n);
+    fx.bcx.ishl(v, n)
+}
+
+/// The multiplicative inverses in GF(2^8) modulo x^8 + x^4 + x^3 + x + 1,
+/// with 0 mapped to 0.
+fn gf2p8_inverses() -> [u8; 256] {
+    let mul = |mut a: u8, mut b: u8| {
+        let mut r = 0;
+        while b != 0 {
+            if b & 1 != 0 {
+                r ^= a;
+            }
+            a = (a << 1) ^ if a & 0x80 != 0 { 0x1b } else { 0 };
+            b >>= 1;
+        }
+        r
+    };
+    let mut inv = [0u8; 256];
+    for a in 1..=255u8 {
+        inv[a as usize] = (1..=255u8).find(|&b| mul(a, b) == 1).unwrap();
+    }
+    inv
+}
+
+/// GF(2^8) products of the eight bytes of `a` and `b`.
+fn gf2p8_mul(fx: &mut FunctionCx<'_, '_, '_>, mut a: Value, b: Value) -> Value {
+    let mut acc = fx.bcx.iconst(Type::I64, 0);
+    for i in 0..8 {
+        let bits = gf2p8_shr(fx, b, i);
+        let bits = fx.bcx.band_imm(bits, GF2P8_LOW_BITS);
+        let mask = fx.bcx.imul_imm(bits, 0xff);
+        let term = fx.bcx.band(a, mask);
+        acc = fx.bcx.bxor(acc, term);
+        if i < 7 {
+            // a *= x, reducing the bytes that overflow.
+            let high = fx.bcx.band_imm(a, 0x8080_8080_8080_8080u64 as i64);
+            let low = fx.bcx.band_imm(a, 0x7f7f_7f7f_7f7f_7f7f);
+            let low = gf2p8_shl(fx, low, 1);
+            let carry = gf2p8_shr(fx, high, 7);
+            let reduce = fx.bcx.imul_imm(carry, 0x1b);
+            a = fx.bcx.bxor(low, reduce);
+        }
+    }
+    acc
+}
+
+/// The affine transform of the eight bytes of `x` by the bit matrix `m`:
+/// bit `i` of a result byte is the parity of `x & m.byte[7 - i]`, XOR bit
+/// `i` of `imm` (already copied into every byte).
+fn gf2p8_affine(fx: &mut FunctionCx<'_, '_, '_>, x: Value, m: Value, imm: Value) -> Value {
+    let mut acc = imm;
+    for i in 0..8 {
+        let row = gf2p8_shr(fx, m, 8 * (7 - i));
+        let row = fx.bcx.band_imm(row, 0xff);
+        let row = fx.bcx.imul_imm(row, GF2P8_LOW_BITS);
+        let mut t = fx.bcx.band(x, row);
+        for s in [4, 2, 1] {
+            let folded = gf2p8_shr(fx, t, s);
+            t = fx.bcx.bxor(t, folded);
+        }
+        let parity = fx.bcx.band_imm(t, GF2P8_LOW_BITS);
+        let bit = gf2p8_shl(fx, parity, i);
+        acc = fx.bcx.bxor(acc, bit);
+    }
+    acc
+}
+
+/// GFNI (`vgf2p8mulb`, `vgf2p8affineqb` and `vgf2p8affineinvqb` of every
+/// width): each 64-bit lane is computed eight bytes at a time.
+fn codegen_x86_gfni<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, rest: &str, args: &[Spanned<Operand<'tcx>>], ret: CPlace<'tcx>) {
+    let (x, y) = (codegen_operand(fx, &args[0].node), codegen_operand(fx, &args[1].node));
+    let (px, py) = (mem(fx, x), mem(fx, y));
+    let imm = if rest.starts_with("vgf2p8mulb") {
+        None
+    } else {
+        let imm = codegen_operand(fx, &args[2].node).load_scalar(fx);
+        let imm = fx.bcx.int_cast(imm, Type::I64, false);
+        let imm = fx.bcx.band_imm(imm, 0xff);
+        Some(fx.bcx.imul_imm(imm, GF2P8_LOW_BITS))
+    };
+    let inverses = rest.starts_with("vgf2p8affineinvqb").then(|| {
+        let name = "__forge_x86_gf2p8_inv";
+        let id = match fx.mcx.module.decls.data_by_name(name) {
+            Some(id) => id,
+            None => {
+                let id = fx.mcx.module.declare_data(name, forge_ir::Linkage::Local, forge_ir::DataKind::ReadOnly);
+                fx.mcx.module.decls.define_data(id, 1, gf2p8_inverses().to_vec(), Vec::new());
+                id
+            }
+        };
+        fx.symbol_addr(forge_ir::Symbol::Data(id))
+    });
+    // The result may share memory with an operand: store after all reads.
+    let mut out = Vec::new();
+    for offset in (0..ret.layout().size.bytes() as i64).step_by(8) {
+        let mut a = px.offset_i64(fx, offset).load(fx, Type::I64, MemFlags::default());
+        let b = py.offset_i64(fx, offset).load(fx, Type::I64, MemFlags::default());
+        let r = match imm {
+            None => gf2p8_mul(fx, a, b),
+            Some(imm) => {
+                if let Some(table) = inverses {
+                    let mut inv = fx.bcx.iconst(Type::I64, 0);
+                    for k in 0..8 {
+                        let byte = gf2p8_shr(fx, a, 8 * k);
+                        let byte = fx.bcx.int_cast(byte, Type::I8, false);
+                        let v = aes_sub_byte(fx, table, byte);
+                        let v = fx.bcx.int_cast(v, Type::I64, false);
+                        let v = gf2p8_shl(fx, v, 8 * k);
+                        inv = fx.bcx.bor(inv, v);
+                    }
+                    a = inv;
+                }
+                gf2p8_affine(fx, a, b, imm)
+            }
+        };
+        out.push(r);
+    }
+    let d = dest(fx, ret);
+    for (i, r) in out.into_iter().enumerate() {
+        d.ptr.offset_i64(fx, 8 * i as i64).store(fx, r, MemFlags::default());
+    }
+    finish_dest(fx, d);
+}
+
 /// The AES S-box (or its inverse): the multiplicative inverse in GF(2^8)
 /// followed by the affine transform.
 fn aes_sbox(inverse: bool) -> [u8; 256] {
@@ -3389,6 +3522,10 @@ fn codegen_x86_intrinsic_call<'tcx>(
         "sha1msg1" | "sha1msg2" | "sha1nexte" | "sha1rnds4" | "sha256msg1" | "sha256msg2" | "sha256rnds2"
     ) {
         codegen_x86_sha(fx, rest, args, ret);
+        return;
+    }
+    if rest.starts_with("vgf2p8") {
+        codegen_x86_gfni(fx, rest, args, ret);
         return;
     }
     if matches!(rest, "pclmulqdq" | "pclmulqdq.256" | "pclmulqdq.512") {
