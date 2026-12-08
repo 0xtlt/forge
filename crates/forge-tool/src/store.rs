@@ -2543,34 +2543,338 @@ impl Store {
             let _ = fs::remove_file(self.root.join("stats.log"));
         }
         // Clean up legacy `v1` (SHA-256) store files when pruning by age or
-        // `--all`, never traversing symbolic links or junctions.
-        if let Some(parent) = self.root.parent() {
-            let legacy = parent.join(LEGACY_STORE_VERSION);
-            if fs::symlink_metadata(&legacy).is_ok_and(|md| md.is_dir()) {
-                gc_legacy_dir(&legacy, now, opts, &mut report);
-            }
+        // `--all`, touching only Forge's known `v1` layout and never following
+        // symbolic links or junctions.
+        if (opts.all || opts.older_than.is_some())
+            && let Some(parent) = self.root.parent()
+        {
+            gc_legacy_v1(&parent.join(LEGACY_STORE_VERSION), now, opts, &mut report);
         }
         report
     }
 }
 
-fn gc_legacy_dir(dir: &Path, now: SystemTime, opts: &GcOpts, report: &mut GcReport) {
-    if !fs::symlink_metadata(dir).is_ok_and(|md| md.is_dir()) {
+const LEGACY_V1_DIRS: &[&str] = &["blobs", "units", "tmp", "lto", "quarantine", "llvm-only", "eager"];
+const LEGACY_V1_MARKERS: &[&str] = &["blobs", "units"];
+const LEGACY_V1_STATS_LOG: &str = "stats.log";
+const MAX_LEGACY_DEPTH: usize = 16;
+
+#[cfg(unix)]
+fn gc_legacy_v1(legacy: &Path, now: SystemTime, opts: &GcOpts, report: &mut GcReport) {
+    use std::ffi::{CStr, CString};
+    use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd};
+    use std::os::unix::ffi::OsStrExt;
+
+    fn open_dir_nofollow(path: &Path) -> Option<OwnedFd> {
+        let cpath = CString::new(path.as_os_str().as_bytes()).ok()?;
+        let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+        // SAFETY: `cpath` is a valid NUL-terminated path.
+        let fd = unsafe { libc::open(cpath.as_ptr(), flags) };
+        if fd < 0 {
+            return None;
+        }
+        // SAFETY: `fd` is a newly opened valid file descriptor.
+        Some(unsafe { OwnedFd::from_raw_fd(fd) })
+    }
+
+    fn openat_dir_nofollow(dirfd: libc::c_int, name: &CStr) -> Option<OwnedFd> {
+        let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+        // SAFETY: `dirfd` is an open directory fd and `name` is NUL-terminated.
+        let fd = unsafe { libc::openat(dirfd, name.as_ptr(), flags) };
+        if fd < 0 {
+            return None;
+        }
+        // SAFETY: `fd` is a newly opened valid file descriptor.
+        Some(unsafe { OwnedFd::from_raw_fd(fd) })
+    }
+
+    fn fstatat_nofollow(dirfd: libc::c_int, name: &CStr) -> Option<libc::stat> {
+        let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
+        // SAFETY: `dirfd` is open, `name` is NUL-terminated, `st` is valid for writes.
+        let rc = unsafe { libc::fstatat(dirfd, name.as_ptr(), st.as_mut_ptr(), libc::AT_SYMLINK_NOFOLLOW) };
+        if rc != 0 {
+            return None;
+        }
+        // SAFETY: `fstatat` initialized `st` on success.
+        Some(unsafe { st.assume_init() })
+    }
+
+    fn stat_mtime(st: &libc::stat) -> Option<SystemTime> {
+        let secs = u64::try_from(st.st_mtime).ok()?;
+        let nanos = u32::try_from(st.st_mtime_nsec).ok()?;
+        Some(UNIX_EPOCH + Duration::new(secs, nanos))
+    }
+
+    fn stat_size(st: &libc::stat) -> u64 {
+        u64::try_from(st.st_size).unwrap_or(0)
+    }
+
+    fn is_expired(st: &libc::stat, now: SystemTime, opts: &GcOpts) -> bool {
+        if opts.all {
+            return true;
+        }
+        let Some(limit) = opts.older_than else { return false };
+        let age = stat_mtime(st)
+            .and_then(|t| now.duration_since(t).ok())
+            .unwrap_or(Duration::ZERO);
+        age >= limit
+    }
+
+    fn sweep_dirfd(fd: OwnedFd, now: SystemTime, opts: &GcOpts, depth: usize, report: &mut GcReport) {
+        if depth > MAX_LEGACY_DEPTH {
+            return;
+        }
+        let raw = fd.into_raw_fd();
+        // SAFETY: `raw` is a valid open directory fd; `fdopendir` takes ownership on success.
+        let dir = unsafe { libc::fdopendir(raw) };
+        if dir.is_null() {
+            // SAFETY: `fdopendir` failed, so we still own `raw` and must close it.
+            unsafe { libc::close(raw) };
+            return;
+        }
+        struct DirGuard(*mut libc::DIR);
+        impl Drop for DirGuard {
+            fn drop(&mut self) {
+                // SAFETY: `self.0` is a valid `DIR*` from `fdopendir`.
+                unsafe { libc::closedir(self.0) };
+            }
+        }
+        let guard = DirGuard(dir);
+        // SAFETY: `guard.0` is a valid `DIR*`.
+        let dfd = unsafe { libc::dirfd(guard.0) };
+        if dfd < 0 {
+            return;
+        }
+
+        // Collect entry names before mutating the directory.
+        let mut names = Vec::new();
+        loop {
+            // SAFETY: `guard.0` is a valid `DIR*` used exclusively on this thread.
+            let ent = unsafe { libc::readdir(guard.0) };
+            if ent.is_null() {
+                break;
+            }
+            // SAFETY: `d_name` is a NUL-terminated C string inside `dirent`.
+            let name = unsafe { CStr::from_ptr((*ent).d_name.as_ptr()) };
+            if matches!(name.to_bytes(), b"." | b"..") {
+                continue;
+            }
+            names.push(name.to_owned());
+        }
+
+        for name in names {
+            let Some(st) = fstatat_nofollow(dfd, &name) else { continue };
+            match st.st_mode & libc::S_IFMT {
+                libc::S_IFDIR => {
+                    if let Some(child_fd) = openat_dir_nofollow(dfd, &name) {
+                        sweep_dirfd(child_fd, now, opts, depth + 1, report);
+                        // Remove child directory only if empty; never follows symlinks.
+                        // SAFETY: `dfd` is open and `name` is NUL-terminated.
+                        unsafe { libc::unlinkat(dfd, name.as_ptr(), libc::AT_REMOVEDIR) };
+                    }
+                }
+                libc::S_IFREG => {
+                    if is_expired(&st, now, opts) {
+                        // SAFETY: `dfd` is open and `name` is NUL-terminated.
+                        if unsafe { libc::unlinkat(dfd, name.as_ptr(), 0) } == 0 {
+                            report.bytes_freed += stat_size(&st);
+                        }
+                    }
+                }
+                libc::S_IFLNK => {
+                    // Never follow symlinks; in `--all` mode unlink only the symlink itself.
+                    if opts.all {
+                        // SAFETY: `dfd` is open and `name` is NUL-terminated.
+                        unsafe { libc::unlinkat(dfd, name.as_ptr(), 0) };
+                    }
+                }
+                _ => {
+                    if opts.all {
+                        // SAFETY: `dfd` is open and `name` is NUL-terminated.
+                        unsafe { libc::unlinkat(dfd, name.as_ptr(), 0) };
+                    }
+                }
+            }
+        }
+    }
+
+    // Open `<root>/v1` without following a symlink; skip if missing, not a dir, or a symlink.
+    let Some(v1_fd) = open_dir_nofollow(legacy) else {
+        return;
+    };
+    let dfd = v1_fd.as_raw_fd();
+
+    // Only touch `<root>/v1` if it actually has Forge's `blobs/` or `units/` as a real directory.
+    let is_forge_v1 = LEGACY_V1_MARKERS.iter().any(|&marker| {
+        CString::new(marker)
+            .ok()
+            .and_then(|c| fstatat_nofollow(dfd, &c))
+            .is_some_and(|st| (st.st_mode & libc::S_IFMT) == libc::S_IFDIR)
+    });
+    if !is_forge_v1 {
         return;
     }
-    for entry in read_dir_entries(dir) {
-        let path = entry.path();
-        let Ok(md) = fs::symlink_metadata(&path) else { continue };
-        if md.is_dir() {
-            gc_legacy_dir(&path, now, opts, report);
-            continue;
-        }
-        let age = md.modified().ok().and_then(|t| now.duration_since(t).ok()).unwrap_or(Duration::ZERO);
-        if (opts.all || opts.older_than.is_some_and(|limit| age >= limit)) && fs::remove_file(&path).is_ok() && md.is_file() {
-            report.bytes_freed += md.len();
+
+    // Only operate on Forge's known `v1` subdirectories.
+    for &sub in LEGACY_V1_DIRS {
+        let Ok(name) = CString::new(sub) else { continue };
+        let Some(st) = fstatat_nofollow(dfd, &name) else { continue };
+        match st.st_mode & libc::S_IFMT {
+            libc::S_IFDIR => {
+                if let Some(child_fd) = openat_dir_nofollow(dfd, &name) {
+                    sweep_dirfd(child_fd, now, opts, 1, report);
+                    // SAFETY: `dfd` is open and `name` is NUL-terminated.
+                    unsafe { libc::unlinkat(dfd, name.as_ptr(), libc::AT_REMOVEDIR) };
+                }
+            }
+            libc::S_IFLNK if opts.all => {
+                // SAFETY: `dfd` is open and `name` is NUL-terminated.
+                unsafe { libc::unlinkat(dfd, name.as_ptr(), 0) };
+            }
+            _ => {}
         }
     }
-    let _ = fs::remove_dir(dir);
+
+    // Clean Forge's `v1/stats.log` if present.
+    if let Ok(name) = CString::new(LEGACY_V1_STATS_LOG)
+        && let Some(st) = fstatat_nofollow(dfd, &name)
+    {
+        match st.st_mode & libc::S_IFMT {
+            libc::S_IFREG if is_expired(&st, now, opts) => {
+                // SAFETY: `dfd` is open and `name` is NUL-terminated.
+                if unsafe { libc::unlinkat(dfd, name.as_ptr(), 0) } == 0 {
+                    report.bytes_freed += stat_size(&st);
+                }
+            }
+            libc::S_IFLNK if opts.all => {
+                // SAFETY: `dfd` is open and `name` is NUL-terminated.
+                unsafe { libc::unlinkat(dfd, name.as_ptr(), 0) };
+            }
+            _ => {}
+        }
+    }
+
+    drop(v1_fd);
+    // Remove `<root>/v1` only if empty.
+    let _ = fs::remove_dir(legacy);
+}
+
+#[cfg(not(unix))]
+fn gc_legacy_v1(legacy: &Path, now: SystemTime, opts: &GcOpts, report: &mut GcReport) {
+    fn is_real_dir(path: &Path) -> bool {
+        fs::symlink_metadata(path).is_ok_and(|md| md.is_dir())
+    }
+
+    fn sum_regular_files(dir: &Path, depth: usize) -> u64 {
+        if depth > MAX_LEGACY_DEPTH || !is_real_dir(dir) {
+            return 0;
+        }
+        let mut total = 0u64;
+        for entry in read_dir_entries(dir) {
+            let Ok(ft) = entry.file_type() else { continue };
+            if ft.is_dir() {
+                total += sum_regular_files(&entry.path(), depth + 1);
+            } else if ft.is_file()
+                && let Ok(md) = fs::symlink_metadata(entry.path())
+                && md.is_file()
+            {
+                total += md.len();
+            }
+        }
+        total
+    }
+
+    fn sweep_aged(dir: &Path, now: SystemTime, limit: Duration, depth: usize, report: &mut GcReport) {
+        if depth > MAX_LEGACY_DEPTH || !is_real_dir(dir) {
+            return;
+        }
+        let entries = read_dir_entries(dir);
+        let mut all_expired_files = !entries.is_empty();
+        let mut shard_bytes = 0u64;
+        for entry in &entries {
+            let Ok(ft) = entry.file_type() else {
+                all_expired_files = false;
+                break;
+            };
+            if !ft.is_file() {
+                all_expired_files = false;
+                break;
+            }
+            let Ok(md) = fs::symlink_metadata(entry.path()) else {
+                all_expired_files = false;
+                break;
+            };
+            let age = md.modified().ok().and_then(|t| now.duration_since(t).ok()).unwrap_or(Duration::ZERO);
+            if !md.is_file() || age < limit {
+                all_expired_files = false;
+                break;
+            }
+            shard_bytes += md.len();
+        }
+        if all_expired_files && fs::remove_dir_all(dir).is_ok() {
+            report.bytes_freed += shard_bytes;
+            return;
+        }
+        for entry in entries {
+            let Ok(ft) = entry.file_type() else { continue };
+            let path = entry.path();
+            if ft.is_dir() {
+                sweep_aged(&path, now, limit, depth + 1, report);
+            } else if ft.is_file()
+                && let Ok(md) = fs::symlink_metadata(&path)
+                && md.is_file()
+            {
+                let age = md.modified().ok().and_then(|t| now.duration_since(t).ok()).unwrap_or(Duration::ZERO);
+                if age >= limit && fs::remove_file(&path).is_ok() {
+                    report.bytes_freed += md.len();
+                }
+            }
+        }
+        let _ = fs::remove_dir(dir);
+    }
+
+    if !is_real_dir(legacy) {
+        return;
+    }
+    if !LEGACY_V1_MARKERS.iter().any(|marker| is_real_dir(&legacy.join(marker))) {
+        return;
+    }
+
+    for &sub in LEGACY_V1_DIRS {
+        let sub_path = legacy.join(sub);
+        let Ok(md) = fs::symlink_metadata(&sub_path) else { continue };
+        if md.file_type().is_symlink() {
+            if opts.all {
+                let _ = fs::remove_file(&sub_path).or_else(|_| fs::remove_dir(&sub_path));
+            }
+            continue;
+        }
+        if !md.is_dir() {
+            continue;
+        }
+        if opts.all {
+            let bytes = sum_regular_files(&sub_path, 1);
+            if fs::remove_dir_all(&sub_path).is_ok() {
+                report.bytes_freed += bytes;
+            }
+        } else if let Some(limit) = opts.older_than {
+            sweep_aged(&sub_path, now, limit, 1, report);
+        }
+    }
+
+    let stats_path = legacy.join(LEGACY_V1_STATS_LOG);
+    if let Ok(md) = fs::symlink_metadata(&stats_path) {
+        if md.is_file() {
+            let age = md.modified().ok().and_then(|t| now.duration_since(t).ok()).unwrap_or(Duration::ZERO);
+            if (opts.all || opts.older_than.is_some_and(|limit| age >= limit)) && fs::remove_file(&stats_path).is_ok() {
+                report.bytes_freed += md.len();
+            }
+        } else if md.file_type().is_symlink() && opts.all {
+            let _ = fs::remove_file(&stats_path);
+        }
+    }
+
+    let _ = fs::remove_dir(legacy);
 }
 
 fn read_dir_entries(dir: &Path) -> Vec<fs::DirEntry> {
@@ -3647,12 +3951,19 @@ mod tests {
         let store = Store::open(&root).unwrap();
         let old_blob = root.join("v1/blobs/ab/old");
         let fresh_blob = root.join("v1/blobs/cd/fresh");
+        let old_unit = root.join("v1/units/ef/key1/key2");
+        let old_stats = root.join("v1/stats.log");
         fs::create_dir_all(old_blob.parent().unwrap()).unwrap();
         fs::create_dir_all(fresh_blob.parent().unwrap()).unwrap();
+        fs::create_dir_all(old_unit.parent().unwrap()).unwrap();
         fs::write(&old_blob, b"ancient legacy bytes").unwrap();
         fs::write(&fresh_blob, b"recent legacy bytes").unwrap();
+        fs::write(&old_unit, b"old manifest").unwrap();
+        fs::write(&old_stats, b"hit 1\n").unwrap();
         let ancient = SystemTime::now() - Duration::from_secs(60 * 86400);
-        fs::File::options().write(true).open(&old_blob).unwrap().set_modified(ancient).unwrap();
+        for p in [&old_blob, &old_unit, &old_stats] {
+            fs::File::options().write(true).open(p).unwrap().set_modified(ancient).unwrap();
+        }
 
         let aged = store.gc(&GcOpts {
             older_than: Some(Duration::from_secs(30 * 86400)),
@@ -3660,9 +3971,12 @@ mod tests {
             all: false,
             blob_grace: Duration::from_secs(3600),
         });
-        assert!(!old_blob.exists(), "expired legacy v1 file should be removed");
+        assert!(!old_blob.exists(), "expired legacy v1 blob should be removed");
+        assert!(!old_unit.exists(), "expired legacy v1 unit should be removed");
+        assert!(!old_stats.exists(), "expired legacy v1 stats.log should be removed");
         assert!(fresh_blob.exists(), "recent legacy v1 file should remain until aged out or --all");
-        assert_eq!(aged.bytes_freed, b"ancient legacy bytes".len() as u64);
+        let expected_aged = (b"ancient legacy bytes".len() + b"old manifest".len() + b"hit 1\n".len()) as u64;
+        assert_eq!(aged.bytes_freed, expected_aged);
 
         let all = store.gc(&GcOpts {
             older_than: None,
@@ -3670,25 +3984,154 @@ mod tests {
             all: true,
             blob_grace: Duration::ZERO,
         });
-        assert!(!root.join("v1").exists(), "legacy v1 directory should be removed on --all");
+        assert!(!root.join("v1").exists(), "empty legacy v1 directory should be removed on --all");
         assert_eq!(all.bytes_freed, b"recent legacy bytes".len() as u64);
 
-        // A symlinked `v1` must never be traversed by gc.
-        #[cfg(unix)]
-        {
-            let outside = dir.join("outside");
-            fs::create_dir_all(&outside).unwrap();
-            let victim = outside.join("keep");
-            fs::write(&victim, b"precious").unwrap();
-            std::os::unix::fs::symlink(&outside, root.join("v1")).unwrap();
-            let _ = store.gc(&GcOpts {
-                older_than: None,
-                max_bytes: None,
-                all: true,
-                blob_grace: Duration::ZERO,
-            });
-            assert!(victim.exists(), "gc must never follow a symlinked v1");
-        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn gc_preserves_unrelated_files_under_v1() {
+        let dir = test_dir("gc-legacy-v1-unrelated");
+        let root = dir.join("store");
+        let store = Store::open(&root).unwrap();
+        let ancient = SystemTime::now() - Duration::from_secs(60 * 86400);
+
+        // 1. A user-owned `<root>/v1/` with no Forge `blobs/` or `units/` is never touched.
+        let note = root.join("v1/notes/deep/important.txt");
+        fs::create_dir_all(note.parent().unwrap()).unwrap();
+        fs::write(&note, b"do not delete").unwrap();
+        fs::File::options().write(true).open(&note).unwrap().set_modified(ancient).unwrap();
+
+        let aged = store.gc(&GcOpts {
+            older_than: Some(Duration::from_secs(30 * 86400)),
+            max_bytes: None,
+            all: false,
+            blob_grace: Duration::from_secs(3600),
+        });
+        assert!(note.exists(), "unrelated v1/ file must survive default 30-day gc");
+        assert_eq!(aged.bytes_freed, 0);
+
+        let all = store.gc(&GcOpts {
+            older_than: None,
+            max_bytes: None,
+            all: true,
+            blob_grace: Duration::ZERO,
+        });
+        assert!(note.exists(), "unrelated v1/ file must survive gc --all");
+        assert_eq!(all.bytes_freed, 0);
+
+        // 2. Even when `<root>/v1/` IS a Forge v1 store (`v1/blobs/` exists),
+        // unknown directories/files under `v1/` are still preserved while Forge's
+        // own `v1/blobs/` is cleaned.
+        let old_blob = root.join("v1/blobs/ab/old");
+        let fresh_blob = root.join("v1/blobs/cd/fresh");
+        fs::create_dir_all(old_blob.parent().unwrap()).unwrap();
+        fs::create_dir_all(fresh_blob.parent().unwrap()).unwrap();
+        fs::write(&old_blob, b"forge old blob").unwrap();
+        fs::write(&fresh_blob, b"forge fresh blob").unwrap();
+        fs::File::options().write(true).open(&old_blob).unwrap().set_modified(ancient).unwrap();
+
+        let aged2 = store.gc(&GcOpts {
+            older_than: Some(Duration::from_secs(30 * 86400)),
+            max_bytes: None,
+            all: false,
+            blob_grace: Duration::from_secs(3600),
+        });
+        assert!(!old_blob.exists(), "expired Forge v1 blob should be removed");
+        assert!(fresh_blob.exists(), "fresh Forge v1 blob should remain");
+        assert!(note.exists(), "unknown v1/notes/deep/important.txt must survive 30-day gc");
+        assert_eq!(aged2.bytes_freed, b"forge old blob".len() as u64);
+
+        let all2 = store.gc(&GcOpts {
+            older_than: None,
+            max_bytes: None,
+            all: true,
+            blob_grace: Duration::ZERO,
+        });
+        assert!(!root.join("v1/blobs").exists(), "Forge v1/blobs should be removed on --all");
+        assert!(note.exists(), "unknown v1/notes/deep/important.txt must survive gc --all");
+        assert_eq!(fs::read(&note).unwrap(), b"do not delete");
+        assert_eq!(all2.bytes_freed, b"forge fresh blob".len() as u64);
+
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn gc_never_follows_symlinks_in_legacy_v1() {
+        let dir = test_dir("gc-legacy-v1-symlinks");
+        let root = dir.join("store");
+        let store = Store::open(&root).unwrap();
+        let ancient = SystemTime::now() - Duration::from_secs(60 * 86400);
+
+        // 1. Symlinked `<root>/v1 -> outside` (even with `outside/blobs/...`).
+        let outside_v1 = dir.join("outside-v1");
+        let victim1 = outside_v1.join("blobs/ab/keep");
+        fs::create_dir_all(victim1.parent().unwrap()).unwrap();
+        fs::write(&victim1, b"precious-v1").unwrap();
+        fs::File::options().write(true).open(&victim1).unwrap().set_modified(ancient).unwrap();
+        std::os::unix::fs::symlink(&outside_v1, root.join("v1")).unwrap();
+
+        let _ = store.gc(&GcOpts {
+            older_than: Some(Duration::from_secs(30 * 86400)),
+            max_bytes: None,
+            all: false,
+            blob_grace: Duration::ZERO,
+        });
+        assert!(victim1.exists(), "30-day gc must never follow a symlinked v1");
+        let _ = store.gc(&GcOpts {
+            older_than: None,
+            max_bytes: None,
+            all: true,
+            blob_grace: Duration::ZERO,
+        });
+        assert!(victim1.exists(), "gc --all must never follow a symlinked v1");
+        fs::remove_file(root.join("v1")).unwrap();
+
+        // 2. Real `<root>/v1` with symlinked `<root>/v1/blobs -> outside` and no `v1/units`.
+        let outside_blobs = dir.join("outside-blobs");
+        let victim2 = outside_blobs.join("ab/keep");
+        fs::create_dir_all(victim2.parent().unwrap()).unwrap();
+        fs::write(&victim2, b"precious-blobs").unwrap();
+        fs::File::options().write(true).open(&victim2).unwrap().set_modified(ancient).unwrap();
+        fs::create_dir_all(root.join("v1")).unwrap();
+        std::os::unix::fs::symlink(&outside_blobs, root.join("v1/blobs")).unwrap();
+
+        let _ = store.gc(&GcOpts {
+            older_than: None,
+            max_bytes: None,
+            all: true,
+            blob_grace: Duration::ZERO,
+        });
+        assert!(victim2.exists(), "gc must never treat symlinked v1/blobs as a Forge store");
+        fs::remove_file(root.join("v1/blobs")).unwrap();
+
+        // 3. Real Forge `<root>/v1/blobs` containing a symlinked shard `v1/blobs/ab -> outside`.
+        let outside_shard = dir.join("outside-shard");
+        let victim3 = outside_shard.join("keep");
+        fs::create_dir_all(&outside_shard).unwrap();
+        fs::write(&victim3, b"precious-shard").unwrap();
+        fs::File::options().write(true).open(&victim3).unwrap().set_modified(ancient).unwrap();
+        fs::create_dir_all(root.join("v1/blobs")).unwrap();
+        std::os::unix::fs::symlink(&outside_shard, root.join("v1/blobs/ab")).unwrap();
+
+        let _ = store.gc(&GcOpts {
+            older_than: Some(Duration::from_secs(30 * 86400)),
+            max_bytes: None,
+            all: false,
+            blob_grace: Duration::ZERO,
+        });
+        assert!(victim3.exists(), "30-day gc must never descend into symlinked v1/blobs/ab");
+        let _ = store.gc(&GcOpts {
+            older_than: None,
+            max_bytes: None,
+            all: true,
+            blob_grace: Duration::ZERO,
+        });
+        assert!(victim3.exists(), "gc --all must never delete files through symlinked v1/blobs/ab");
+        assert_eq!(fs::read(&victim3).unwrap(), b"precious-shard");
+
         fs::remove_dir_all(dir).unwrap();
     }
 

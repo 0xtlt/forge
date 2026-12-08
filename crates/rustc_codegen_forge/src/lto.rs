@@ -1473,45 +1473,14 @@ pub(crate) fn write_as(path: &Path, module: &ir::Module, private: &[String], asm
     write_as_with_digest(path, module, private, asm_syms, level, deferred_target, false).map(|(id, _)| id)
 }
 
-fn sha256_two_slices(a: &[u8], b: &[u8]) -> Option<[u8; 32]> {
-    #[cfg(target_os = "macos")]
-    {
-        unsafe extern "C" {
-            fn CC_SHA256_Init(c: *mut u8) -> i32;
-            fn CC_SHA256_Update(c: *mut u8, data: *const u8, len: u32) -> i32;
-            fn CC_SHA256_Final(md: *mut u8, c: *mut u8) -> i32;
-        }
-        // `CC_SHA256_CTX` is 104 bytes on macOS; use a 256-byte 8-byte-aligned buffer.
-        let mut ctx = [0u64; 32];
-        let mut digest = [0u8; 32];
-        // SAFETY: CommonCrypto SHA-256 context initialized and updated with live slices.
-        unsafe {
-            if CC_SHA256_Init(ctx.as_mut_ptr().cast()) == 0 {
-                return None;
-            }
-            for slice in [a, b] {
-                for chunk in slice.chunks(u32::MAX as usize) {
-                    if CC_SHA256_Update(ctx.as_mut_ptr().cast(), chunk.as_ptr(), chunk.len() as u32) == 0 {
-                        return None;
-                    }
-                }
-            }
-            if CC_SHA256_Final(digest.as_mut_ptr(), ctx.as_mut_ptr().cast()) == 0 {
-                return None;
-            }
-        }
-        Some(digest)
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        use std::io::Read as _;
-        rustc_span::SourceFileHash::new(rustc_span::SourceFileHashAlgorithm::Sha256, a.chain(b))
-            .ok()
-            .and_then(|h| h.hash_bytes().try_into().ok())
-    }
+fn blake3_two_slices(a: &[u8], b: &[u8]) -> [u8; 32] {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(a);
+    hasher.update(b);
+    *hasher.finalize().as_bytes()
 }
 
-/// Like [`write_as`], optionally computing the on-disk SHA-256 digest in memory
+/// Like [`write_as`], optionally computing the on-disk BLAKE3 digest in memory
 /// so the library cache can publish without re-reading the written sidecar.
 pub(crate) fn write_as_with_digest(
     path: &Path,
@@ -1520,7 +1489,7 @@ pub(crate) fn write_as_with_digest(
     asm_syms: &[String],
     level: u8,
     deferred_target: Option<&str>,
-    compute_sha256: bool,
+    compute_digest: bool,
 ) -> Result<(String, Option<[u8; 32]>), String> {
     use std::fmt::Write as _;
     use std::io::Write as _;
@@ -1574,8 +1543,8 @@ pub(crate) fn write_as_with_digest(
         header.push_str(n);
         header.push('\n');
     }
-    let digest = if compute_sha256 && header.len().saturating_add(framed.len()) <= library::MAX_RECORD {
-        sha256_two_slices(header.as_bytes(), &framed)
+    let digest = if compute_digest && header.len().saturating_add(framed.len()) <= library::MAX_RECORD {
+        Some(blake3_two_slices(header.as_bytes(), &framed))
     } else {
         None
     };

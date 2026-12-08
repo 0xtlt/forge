@@ -552,7 +552,7 @@ fn restore(store: &Store, key: &str, output: &Path) -> Option<Vec<u8>> {
 }
 
 fn save(store: &Store, key: &Key, prefixes: &[(String, &str)], output: &Path, stderr: &[u8], ms: u64) -> Option<()> {
-    let _md = fs::symlink_metadata(output).ok().filter(|md| md.is_file())?;
+    fs::symlink_metadata(output).ok().filter(|md| md.is_file())?;
     let object = fs::read(output).ok()?;
     // Debug information can hold a path in two parts, cut anywhere.
     let described = key.moved.iter().any(|name| memchr::memmem::find(&object, name.as_encoded_bytes()).is_some());
