@@ -48,6 +48,33 @@ fn parse_print_roundtrip() {
     assert_eq!(s1, s2);
 }
 
+/// The example at the top of [`crate::print`] is the text format users
+/// copy: it must parse, verify, and be what the printer writes. Read from
+/// the source so it cannot go stale.
+#[test]
+fn the_documented_text_example_is_valid_ir() {
+    let source = include_str!("print.rs");
+    let mut example = String::new();
+    let mut inside = false;
+    for line in source.lines() {
+        let Some(doc) = line.strip_prefix("//!") else { continue };
+        if doc.trim_start().starts_with("```") {
+            if inside {
+                break;
+            }
+            inside = true;
+            continue;
+        }
+        if inside {
+            example.push_str(doc.strip_prefix(' ').unwrap_or(doc));
+            example.push('\n');
+        }
+    }
+    let m = parse_module(&example).unwrap_or_else(|e| panic!("the documented example does not parse: {e}\n{example}"));
+    verify_module(&m).unwrap();
+    assert_eq!(module_to_string(&m), example);
+}
+
 #[test]
 fn ssa_builder_loop() {
     // sum = 0; i = 0; while i < n { sum += i; i += 1 } return sum

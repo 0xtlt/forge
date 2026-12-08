@@ -2,7 +2,8 @@
 //!
 //! ```text
 //! decl @puts(i64) -> i32 import
-//! data @msg rodata align 1 = "hi\00"
+//! data @msg local rodata align 1 = "hi\00"
+//!
 //! func @add(i64, i64) -> i64 export {
 //!   ss0 = slot 16 align 8
 //! block0(v0: i64, v1: i64):
