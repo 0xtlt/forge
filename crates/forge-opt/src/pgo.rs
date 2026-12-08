@@ -1505,9 +1505,12 @@ pub fn repair_block_counts(f: &mut Function) {
 /// Minimum switch executions required before peeling dominant cases.
 const MIN_SWITCH_PEEL_COUNT: u64 = 64;
 
-/// Per-function optimization pass: peels 1–2 dominant case(s) (>= 60% of executions)
-/// of a hot multi-way `Switch` into direct compare-and-branch checks ahead of the
-/// jump table / binary search.
+/// Per-function optimization pass: peels one or two dominant contiguous case
+/// ranges of a hot multi-way `Switch` into direct compare-and-branch checks
+/// ahead of the jump table / binary search. Selection uses execution-count
+/// lower bounds: a primary range needs 60% of the switch count, then a second
+/// needs 32 executions and 50% of the remainder. Alternatively, two ranges
+/// without a 60% primary need 60% combined and at least 25% / 20% individually.
 pub fn peel_hot_switches(f: &mut Function, _cx: &crate::PassCtx) -> bool {
     peel_hot_switches_func(f)
 }
