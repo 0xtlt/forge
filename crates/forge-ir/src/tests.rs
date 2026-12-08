@@ -340,6 +340,24 @@ block0(v0: i64):
     assert_eq!(d.relocs[1].addend, 2);
 }
 
+#[test]
+fn merge_identical_consts_keeps_used_roots() {
+    let mut m = parse_module(
+        r#"
+data @__forge_alloc.0 local rodata align 4 = "abcd"
+data @__forge_alloc.1 local rodata align 4 = "abcd" used
+data @__forge_alloc.2 local rodata align 8 = "\00\00\00\00\00\00\00\00" reloc 0 @__forge_alloc.0
+data @__forge_alloc.3 local rodata align 8 = "\00\00\00\00\00\00\00\00" reloc 0 @__forge_alloc.1 used
+"#,
+    )
+    .unwrap();
+    // The plain copies merge first, making the tables identical in turn.
+    // Both survivors inherit the retention request of their removed copy.
+    assert_eq!(crate::merge_identical_consts(&mut m), 2);
+    assert_eq!(m.decls.datas.len(), 2);
+    assert!(m.decls.datas.iter().all(|d| d.used && d.is_root()), "{m}");
+}
+
 /// Debug info goes through the text (a library's module for the
 /// whole-program mode) and through `merge_modules`: one table of files
 /// (the ones kept functions name), locations renumbered.
