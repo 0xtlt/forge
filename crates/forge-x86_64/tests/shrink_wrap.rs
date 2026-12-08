@@ -127,3 +127,42 @@ block_body:
     assert_eq!(cf.code[prologue_offset as usize], PUSH_RBP);
     assert!(cf.code[..prologue_offset as usize].contains(&RET));
 }
+
+#[test]
+fn tail_merge_shared_return_tail_preserves_post_prologue_epilogue() {
+    // Reproduces the Stage 2 PGO `Storage::get_or_init_slow` SIGTRAP:
+    // `block_fast` (cold early return) and `block_slow` (hot slow path after a
+    // call) both return `p` (kept in a callee-saved register across `@init`).
+    // `tail_merge` splits `block_slow` into a terminatorless prefix falling
+    // through into a shared `mov rax, rbx; ret` tail; `shrink_wrap` must
+    // preserve that implicit fallthrough so the post-prologue path keeps its
+    // epilogue and `ret` instead of falling off the end into `int3` padding.
+    let ir = r#"
+decl @init() -> i64 import
+func @get_or_init_slow(i64) -> i64 export {
+block0(p: i64):
+  flag = load.i8 p+16
+  z = iconst.i8 0
+  alive = icmp ne flag, z
+  brif alive, block_fast, block_slow
+block_fast: cold
+  return p
+block_slow:
+  v = call @init()
+  store v, p
+  one = iconst.i8 1
+  store one, p+16
+  return p
+}
+"#;
+    for triple in ["x86_64-unknown-linux-gnu", "x86_64-apple-darwin"] {
+        let (_, _, cf) = compile(ir, triple);
+        let UnwindInfo::CompactUnwindAt { prologue_offset, .. } = cf.unwind else {
+            panic!("{triple}: expected CompactUnwindAt, got {:?}", cf.unwind);
+        };
+        assert_eq!(cf.code[prologue_offset as usize], PUSH_RBP, "{triple}: expected push rbp at prologue_offset");
+        assert!(cf.code[..prologue_offset as usize].contains(&RET), "{triple}: missing pre-prologue ret: {:02x?}", cf.code);
+        assert!(cf.code[prologue_offset as usize..].contains(&RET), "{triple}: missing post-prologue ret: {:02x?}", cf.code);
+        assert_eq!(cf.code.last().copied(), Some(RET), "{triple}: post-prologue slow path fell off the end: {:02x?}", cf.code);
+    }
+}

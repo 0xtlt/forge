@@ -661,32 +661,51 @@ pub(super) fn plan(
 
     let mut succs: Vec<Vec<u32>> = vec![Vec::new(); num_ids];
     let mut preds: Vec<Vec<u32>> = vec![Vec::new(); num_ids];
-    for &li in live {
+    // Implicit fallthrough target for terminatorless blocks split by `tail_merge`.
+    let mut fallthrough = vec![NONE; num_ids];
+    for (pos, &li) in live.iter().enumerate() {
         let mb = &lc.mblocks[li];
         let id = mb.id;
+        let mut has_term = false;
         for i in mb.start..mb.end {
             match lc.insts[i as usize] {
-                MInst::Jump { target } => push_unique(&mut succs[id as usize], forward[target as usize]),
+                MInst::Jump { target } => {
+                    push_unique(&mut succs[id as usize], forward[target as usize]);
+                    has_term = true;
+                }
                 MInst::Invoke { normal, pad, .. } => {
                     push_unique(&mut succs[id as usize], forward[normal as usize]);
                     push_unique(&mut succs[id as usize], forward[pad as usize]);
+                    has_term = true;
                 }
                 MInst::CondBr { taken, not_taken, .. } => {
                     push_unique(&mut succs[id as usize], forward[taken as usize]);
                     push_unique(&mut succs[id as usize], forward[not_taken as usize]);
+                    has_term = true;
                 }
                 MInst::CmpBr3 { eq, lt, gt } => {
                     push_unique(&mut succs[id as usize], forward[eq as usize]);
                     push_unique(&mut succs[id as usize], forward[lt as usize]);
                     push_unique(&mut succs[id as usize], forward[gt as usize]);
+                    has_term = true;
                 }
                 MInst::JumpTable { start, len, .. } => {
                     for k in start..start + len {
                         push_unique(&mut succs[id as usize], forward[lc.jt_targets[k as usize] as usize]);
                     }
+                    has_term = true;
+                }
+                MInst::Ret { .. } | MInst::TailCall { .. } | MInst::Trap { .. } => {
+                    has_term = true;
                 }
                 _ => {}
             }
+        }
+        if !has_term {
+            let &next_li = live.get(pos + 1)?;
+            let next_id = forward[lc.mblocks[next_li].id as usize];
+            fallthrough[id as usize] = next_id;
+            push_unique(&mut succs[id as usize], next_id);
         }
         for &s in &succs[id as usize] {
             push_unique(&mut preds[s as usize], id);
@@ -783,7 +802,7 @@ pub(super) fn plan(
         // `r10` is never an incoming SysV argument register.
         let mut free_temps: Vec<PReg> = [regs::R10].into_iter().filter(|&p| !busy_temps.contains(p) && !sunk_srcs.contains(p)).collect();
         let saved_def_len = deferred.len();
-        let Some(pb) = analyze_guard_block(
+        let Some(mut pb) = analyze_guard_block(
             lc,
             li as usize,
             cur,
@@ -801,6 +820,10 @@ pub(super) fn plan(
             deferred.truncate(saved_def_len);
             break;
         };
+        if fallthrough[cur as usize] != NONE {
+            let last_i = lc.mblocks[li as usize].end - 1;
+            pb.insts.push((last_i, MInst::Jump { target: fallthrough[cur as usize] }));
+        }
 
         guards.push(cur);
         in_guards[cur as usize] = true;
@@ -935,7 +958,7 @@ pub(super) fn plan(
         let in_al = ret_in_alias[r as usize]?;
         let def_only = ret_in_deferred[r as usize];
         let lbl = if clone_label[r as usize] != NONE { clone_label[r as usize] } else { r };
-        let (pb, out_al) = analyze_ret_block(
+        let (mut pb, out_al) = analyze_ret_block(
             lc,
             index_of[r as usize] as usize,
             lbl,
@@ -945,6 +968,10 @@ pub(super) fn plan(
             in_al,
             def_only,
         )?;
+        if fallthrough[r as usize] != NONE {
+            let last_i = lc.mblocks[index_of[r as usize] as usize].end - 1;
+            pb.insts.push((last_i, MInst::Jump { target: fallthrough[r as usize] }));
+        }
         ret_rewritten[r as usize] = Some(pb);
         for &s in &succs[r as usize] {
             if in_ret[s as usize] {
@@ -984,13 +1011,31 @@ pub(super) fn plan(
     }
 
     let mut post_blocks = Vec::with_capacity(live.len());
-    post_blocks.push(index_of[prologue_block as usize] as usize);
+    let mut placed = vec![false; num_ids];
+    let mut cur = prologue_block;
+    while cur != NONE && !placed[cur as usize] {
+        let li = index_of[cur as usize];
+        if li == NONE || in_guards[cur as usize] || (in_ret[cur as usize] && !body_reachable[cur as usize]) {
+            return None;
+        }
+        post_blocks.push(li as usize);
+        placed[cur as usize] = true;
+        cur = fallthrough[cur as usize];
+    }
     for &li in live {
         let id = lc.mblocks[li].id;
-        if id == prologue_block || in_guards[id as usize] || (in_ret[id as usize] && !body_reachable[id as usize]) {
+        if placed[id as usize] || in_guards[id as usize] || (in_ret[id as usize] && !body_reachable[id as usize]) {
             continue;
         }
         post_blocks.push(li);
+    }
+    // Every terminatorless block in `post_blocks` (split by `tail_merge`) must
+    // remain immediately followed by its implicit fallthrough target.
+    for (pos, &li) in post_blocks.iter().enumerate() {
+        let ft = fallthrough[lc.mblocks[li].id as usize];
+        if ft != NONE && post_blocks.get(pos + 1).is_none_or(|&n| forward[lc.mblocks[n].id as usize] != ft) {
+            return None;
+        }
     }
 
     Some(ShrinkWrapPlan {
@@ -1170,6 +1215,104 @@ mod tests {
         assert!(
             p.pre_blocks.iter().all(|pb| pb.edits.iter().all(|e| !matches!(e.from, Loc::RematBase(_, _)))),
             "pre_blocks must not contain RematBase edits"
+        );
+    }
+
+    #[test]
+    fn tail_merge_fallthrough_from_prologue_to_shared_ret_is_preserved() {
+        let rax = Reg::preg(regs::RAX);
+        let rbx = Reg::preg(regs::RBX);
+        let rdi = Reg::preg(regs::RDI);
+        // Exact `Storage::get_or_init_slow` shape after `tail_merge`:
+        //   0 (guard):     mov rbx, rdi; cmp rdi, 0; je 2 (shared_ret) else 1 (slow)
+        //   1 (slow):      call ext; [no terminator: implicit fallthrough to 2]
+        //   2 (shared_ret): mov rax, rbx; ret
+        let guard = [
+            MInst::Mov { rd: rbx, rm: rdi },
+            MInst::CmpImm { sz: Sz::Q, rn: rdi, imm: 0 },
+            MInst::CondBr { cc: Cc::E, taken: 2, not_taken: 1 },
+        ];
+        let slow_fallthrough = [MInst::Call { target: RelocTarget::Func(FuncId::new(0)), info: 1 }];
+        let shared_ret = [MInst::Mov { rd: rax, rm: rbx }, MInst::Ret { info: 0 }];
+        let (lc, forward, live) = build_lc(&[(0, &guard), (1, &slow_fallthrough), (2, &shared_ret)]);
+        let frame = test_frame();
+
+        let p = plan(&lc, &frame, &forward, &[], &[], &live).expect("must shrink-wrap while keeping shared_ret in post_blocks");
+        assert_eq!(p.post_blocks, vec![1, 2], "terminatorless prologue_block (1) must stay followed by shared_ret (2)");
+        assert_ne!(p.pre_forward[2], 2, "shared_ret (2) must be cloned for pre_blocks since post_blocks still reaches it");
+    }
+
+    #[test]
+    fn tail_merge_fallthrough_hoists_chain_past_intervening_block() {
+        let rax = Reg::preg(regs::RAX);
+        let rbx = Reg::preg(regs::RBX);
+        let rdi = Reg::preg(regs::RDI);
+        // `live` order: [0 (guard), 3 (other), 1 (prologue_block, terminatorless), 2 (shared_ret)].
+        // Hoisting `prologue_block` (1) to post_blocks[0] must also hoist its fallthrough target (2)
+        // right after it, not let `other` (3) slip in between.
+        let guard = [
+            MInst::Mov { rd: rbx, rm: rdi },
+            MInst::CmpImm { sz: Sz::Q, rn: rdi, imm: 0 },
+            MInst::CondBr { cc: Cc::E, taken: 2, not_taken: 1 },
+        ];
+        let other = [MInst::Call { target: RelocTarget::Func(FuncId::new(0)), info: 1 }, MInst::Jump { target: 2 }];
+        let slow_fallthrough = [MInst::Call { target: RelocTarget::Func(FuncId::new(0)), info: 1 }];
+        let shared_ret = [MInst::Mov { rd: rax, rm: rbx }, MInst::Ret { info: 0 }];
+        let (lc, forward, live) = build_lc(&[(0, &guard), (3, &other), (1, &slow_fallthrough), (2, &shared_ret)]);
+        let frame = test_frame();
+
+        let p = plan(&lc, &frame, &forward, &[], &[], &live).expect("must hoist fallthrough chain intact");
+        let post_ids: Vec<u32> = p.post_blocks.iter().map(|&li| lc.mblocks[li].id).collect();
+        assert_eq!(post_ids, vec![1, 2, 3], "fallthrough chain [1, 2] must stay contiguous ahead of 3");
+    }
+
+    #[test]
+    fn tail_merge_fallthrough_into_prologue_block_declines_shrink_wrap() {
+        let rax = Reg::preg(regs::RAX);
+        let rdi = Reg::preg(regs::RDI);
+        // Block 3 falls through implicitly into block 1 (`prologue_block`), which is hoisted to
+        // post_blocks[0]; that would separate 3 from 1, so shrink-wrapping must decline cleanly.
+        let guard = [
+            MInst::CmpImm { sz: Sz::Q, rn: rdi, imm: 0 },
+            MInst::CondBr { cc: Cc::E, taken: 2, not_taken: 1 },
+        ];
+        let other_fallthrough = [MInst::Call { target: RelocTarget::Func(FuncId::new(0)), info: 1 }];
+        let prologue_shared = [
+            MInst::Call { target: RelocTarget::Func(FuncId::new(0)), info: 1 },
+            MInst::CmpImm { sz: Sz::Q, rn: rax, imm: 0 },
+            MInst::CondBr { cc: Cc::E, taken: 3, not_taken: 2 },
+        ];
+        let ret_blk = [MInst::Mov { rd: rax, rm: rdi }, MInst::Ret { info: 0 }];
+        let (lc, forward, live) = build_lc(&[(0, &guard), (3, &other_fallthrough), (1, &prologue_shared), (2, &ret_blk)]);
+        let frame = test_frame();
+
+        assert!(plan(&lc, &frame, &forward, &[], &[], &live).is_none());
+    }
+
+    #[test]
+    fn tail_merge_fallthrough_in_pre_blocks_gets_explicit_jump() {
+        let rax = Reg::preg(regs::RAX);
+        let rdi = Reg::preg(regs::RDI);
+        let rsi = Reg::preg(regs::RSI);
+        // `ret_prefix` (block 1) is terminatorless and falls through into `ret_tail` (block 2).
+        // When `ret_prefix` is emitted in `pre_blocks`, an explicit `Jump { target: 2 }` must be
+        // appended so reordering `pre_blocks` cannot fall into the wrong block.
+        let guard = [
+            MInst::CmpImm { sz: Sz::Q, rn: rdi, imm: 0 },
+            MInst::CondBr { cc: Cc::E, taken: 1, not_taken: 3 },
+        ];
+        let ret_prefix = [MInst::AluImm { op: AluOp::Add, sz: Sz::Q, flags: false, rd: rax, rn: rsi, imm: 1 }];
+        let ret_tail = [MInst::Ret { info: 0 }];
+        let body = [MInst::Call { target: RelocTarget::Func(FuncId::new(0)), info: 1 }, MInst::Ret { info: 0 }];
+        let (lc, forward, live) = build_lc(&[(0, &guard), (1, &ret_prefix), (2, &ret_tail), (3, &body)]);
+        let frame = test_frame();
+
+        let p = plan(&lc, &frame, &forward, &[], &[], &live).expect("must handle terminatorless ret_only block");
+        let ret_pb = p.pre_blocks.iter().find(|pb| pb.emit_label == 1).expect("ret_prefix in pre_blocks");
+        assert!(
+            matches!(ret_pb.insts.last(), Some(&(_, MInst::Jump { target: 2 }))),
+            "expected explicit Jump to fallthrough target 2, got {:?}",
+            ret_pb.insts
         );
     }
 }
