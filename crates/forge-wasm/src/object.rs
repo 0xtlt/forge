@@ -33,6 +33,38 @@ fn raw_symbol_name(name: &str) -> &str {
     name.strip_prefix('\x01').unwrap_or(name)
 }
 
+/// Whether `decl` is a C-style `int main(void)` definition (`main: () -> i32`)
+/// that LLVM's WebAssembly backend (`WebAssemblyFixFunctionBitcasts`) renames
+/// to `__original_main` behind a `main: (i32, i32) -> i32` wrapper so
+/// `wasm-ld` and `wasm-bindgen` observe the standard C `(argc, argv)` signature.
+fn is_void_main(decl: &forge_ir::FuncDecl) -> bool {
+    raw_symbol_name(&decl.name) == "main"
+        && decl.wasm_import.is_none()
+        && decl.sig.variadic_from.is_none()
+        && decl.sig.params.is_empty()
+        && decl.sig.returns.len() == 1
+        && decl.sig.returns[0].ty == forge_ir::Type::I32
+}
+
+/// Choose an unused symbol name for the renamed 0-arg `main`, matching LLVM's
+/// `__original_main` (or `__original_main.1`, ...) when already taken.
+fn original_main_name(decls: &ModuleDecls) -> String {
+    let taken = |cand: &str| {
+        decls.funcs.iter().any(|f| raw_symbol_name(&f.name) == cand)
+            || decls.datas.iter().any(|d| raw_symbol_name(&d.name) == cand)
+    };
+    if !taken("__original_main") {
+        return "__original_main".to_string();
+    }
+    for n in 1u32.. {
+        let cand = format!("__original_main.{n}");
+        if !taken(&cand) {
+            return cand;
+        }
+    }
+    unreachable!()
+}
+
 /// WebAssembly treats `.init_array` / `.init_array.*` as linear-memory
 /// initializer sections rather than custom sections, matching rustc/LLVM.
 #[inline]
@@ -169,6 +201,15 @@ pub fn write(
         all_funcs.iter().zip(&keep).filter(|(_, k)| **k).map(|((fid, cf), _)| (*fid, cf)).collect();
     let cfunc = |fid: FuncId| func_canon[fid.index()];
     let cdata = |did: DataId| data_canon[did.index()];
+    // If this object defines `main() -> i32` (such as rustc's entry wrapper on
+    // `wasm32-unknown-unknown`, where `main_needs_argc_argv` is false), rename
+    // that definition to `__original_main` and synthesize a `main(i32, i32) -> i32`
+    // wrapper calling it, matching LLVM's WebAssembly backend.
+    let void_main: Option<(FuncId, String)> = all_funcs
+        .iter()
+        .map(|&(fid, _)| fid)
+        .find(|&fid| is_void_main(decls.func(fid)))
+        .map(|fid| (fid, original_main_name(decls)));
     // 1. Scan functions & data to determine needed imports, features, and address-taken functions.
     let mut defined_func_pos: FxHashMap<FuncId, usize> = FxHashMap::default();
     for (i, &(fid, _)) in funcs.iter().enumerate() {
@@ -335,8 +376,20 @@ pub fn write(
             params: vec![ValType::I64, ValType::I64],
             results: vec![ValType::I64],
         });
+        let widx = num_imported_funcs + defined_func_types.len() as u32;
         defined_func_types.push(tidx);
-        Some(num_imported_funcs + (funcs.len() + thunks.len()) as u32)
+        Some(widx)
+    } else {
+        None
+    };
+    let main_wrapper_wasm_idx: Option<u32> = if void_main.is_some() {
+        let tidx = intern_type(WasmFuncType {
+            params: vec![ValType::I32, ValType::I32],
+            results: vec![ValType::I32],
+        });
+        let widx = num_imported_funcs + defined_func_types.len() as u32;
+        defined_func_types.push(tidx);
+        Some(widx)
     } else {
         None
     };
@@ -425,10 +478,14 @@ pub fn write(
         let widx = func_wasm_idx[&fid];
         let sidx = syms.len() as u32;
         func_sym_idx.insert(fid, sidx);
+        let sym_name = match &void_main {
+            Some((mfid, orig)) if *mfid == fid => orig.clone(),
+            _ => raw_symbol_name(&fdecl.name).to_string(),
+        };
         syms.push(SymEntry::Func {
             flags: linkage_flags(fdecl.linkage),
             wasm_index: widx,
-            name: Some(raw_symbol_name(&fdecl.name).to_string()),
+            name: Some(sym_name),
         });
     }
     // Folded functions that other objects may name: aliases of the code
@@ -439,10 +496,14 @@ pub fn write(
         if fdecl.linkage == Linkage::Local {
             continue;
         }
+        let sym_name = match &void_main {
+            Some((mfid, orig)) if *mfid == fid => orig.clone(),
+            _ => raw_symbol_name(&fdecl.name).to_string(),
+        };
         syms.push(SymEntry::Func {
             flags: linkage_flags(fdecl.linkage),
             wasm_index: func_wasm_idx[&rep],
-            name: Some(raw_symbol_name(&fdecl.name).to_string()),
+            name: Some(sym_name),
         });
     }
     let mut thunk_sym_idx: Vec<u32> = Vec::with_capacity(thunks.len());
@@ -463,6 +524,14 @@ pub fn write(
         });
         sidx
     });
+    if let (Some((mfid, _)), Some(widx)) = (&void_main, main_wrapper_wasm_idx) {
+        let fdecl = decls.func(*mfid);
+        syms.push(SymEntry::Func {
+            flags: linkage_flags(fdecl.linkage),
+            wasm_index: widx,
+            name: Some("main".to_string()),
+        });
+    }
     // Imported functions (from decls.funcs).
     for &fid in &ref_funcs {
         if func_sym_idx.contains_key(&fid) {
@@ -633,7 +702,13 @@ pub fn write(
     let mut code_payload = Vec::new();
     let mut code_relocs: Vec<WasmReloc> = Vec::new();
     if !funcs.is_empty() {
-        uleb32(&mut code_payload, (funcs.len() + thunks.len() + usize::from(umulhi_wasm_idx.is_some())) as u32);
+        uleb32(
+            &mut code_payload,
+            (funcs.len()
+                + thunks.len()
+                + usize::from(umulhi_wasm_idx.is_some())
+                + usize::from(main_wrapper_wasm_idx.is_some())) as u32,
+        );
         for &(_, cf) in &funcs {
             uleb32(&mut code_payload, cf.code.len() as u32);
             let body_base = code_payload.len();
@@ -765,6 +840,20 @@ pub fn write(
         let body = umulhi64_helper();
         uleb32(&mut code_payload, body.len() as u32);
         code_payload.extend_from_slice(&body);
+    }
+    if let Some((mfid, _)) = &void_main {
+        let target = cfunc(*mfid);
+        let (body, call_at) = main_argc_argv_wrapper();
+        uleb32(&mut code_payload, body.len() as u32);
+        let abs_off = code_payload.len() + call_at;
+        code_payload.extend_from_slice(&body);
+        patch_uleb32_padded5(&mut code_payload, abs_off, func_wasm_idx[&target]);
+        code_relocs.push(WasmReloc {
+            kind: R_WASM_FUNCTION_INDEX_LEB,
+            offset: abs_off as u32,
+            index: func_sym_idx[&target],
+            addend: None,
+        });
     }
     code_relocs.sort_by_key(|r| r.offset);
 
@@ -1078,6 +1167,14 @@ fn umulhi64_helper() -> Vec<u8> {
     b.extend_from_slice(&[op::I64_AND, op::I64_ADD]);
     b.extend_from_slice(&[op::I64_CONST, 32, op::I64_SHR_U, op::I64_ADD, op::END]);
     b
+}
+
+/// Body of the C `int main(int argc, char **argv)` wrapper around a 0-arg
+/// `__original_main() -> i32`: ignores `(argc, argv)` and returns the result
+/// of calling `__original_main()`. Returns `(body, call_immediate_offset)`.
+fn main_argc_argv_wrapper() -> ([u8; 8], usize) {
+    // 0 local runs, `call <5-byte padded func index>`, `end`.
+    ([0x00, op::CALL, 0x80, 0x80, 0x80, 0x80, 0x00, op::END], 2)
 }
 
 fn encode_reloc_section(target_sec_idx: u32, relocs: &[WasmReloc]) -> Vec<u8> {

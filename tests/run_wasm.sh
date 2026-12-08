@@ -73,6 +73,19 @@ for opt in ${OPTS:-0 3}; do
     total=$((total + n))
     [ -z "${SIZES:-}" ] || printf '%s\tO%s\t%s\n' exports "$opt" "$n" >> "$SIZES"
     echo "wasm32-unknown-unknown exports O$opt: LLVM and Forge match ($n bytes)"
+    # wasm32-unknown-unknown bin crate: exported `main` must carry `(i32, i32) -> i32`
+    # matching LLVM (both default LTO and FORGE_LTO=0) so wasm-bindgen invokes it.
+    $RUSTC --target wasm32-unknown-unknown -Copt-level="$opt" \
+        "$ROOT/tests/rust/wasm_bin_main.rs" -o "$OUT/bin-main-llvm-$opt.wasm"
+    $RUSTC --target wasm32-unknown-unknown -Copt-level="$opt" "-Zcodegen-backend=$PLUGIN" \
+        "$ROOT/tests/rust/wasm_bin_main.rs" -o "$OUT/bin-main-forge-$opt.wasm"
+    FORGE_LTO=0 $RUSTC --target wasm32-unknown-unknown -Copt-level="$opt" "-Zcodegen-backend=$PLUGIN" \
+        "$ROOT/tests/rust/wasm_bin_main.rs" -o "$OUT/bin-main-forge-nolto-$opt.wasm"
+    node --no-warnings "$ROOT/tests/wasm/check_bin_main.mjs" \
+        "$OUT/bin-main-llvm-$opt.wasm" \
+        "$OUT/bin-main-forge-$opt.wasm" \
+        "$OUT/bin-main-forge-nolto-$opt.wasm"
+    echo "wasm32-unknown-unknown bin main O$opt: LLVM, Forge LTO, and Forge FORGE_LTO=0 export (i32, i32) -> i32"
     # `-Ctarget-feature=±simd128`: `cfg(target_feature = "simd128")` (printed
     # by wasm_simd.rs) and the vectorizers follow it.
     case $opt in 2 | 3) ;; *) continue ;; esac

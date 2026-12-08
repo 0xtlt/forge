@@ -3587,3 +3587,436 @@ block0(x: i32):
         String::from_utf8_lossy(&out.stderr)
     );
 }
+
+/// Parse `(name, flags, params, results)` for every defined function symbol in
+/// a relocatable WebAssembly object file.
+fn linking_func_symbols_with_types(obj: &[u8]) -> Vec<(String, u32, Vec<u8>, Vec<u8>)> {
+    assert_eq!(&obj[..8], b"\0asm\x01\x00\x00\x00");
+    let mut i = 8usize;
+    let mut types: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+    let mut func_types: Vec<u32> = Vec::new();
+    let mut linking = Vec::new();
+    while i < obj.len() {
+        let id = obj[i];
+        i += 1;
+        let len = read_uleb(obj, &mut i) as usize;
+        let payload = &obj[i..i + len];
+        i += len;
+        let mut p = 0;
+        match id {
+            1 => {
+                let n = read_uleb(payload, &mut p);
+                for _ in 0..n {
+                    assert_eq!(payload[p], 0x60);
+                    p += 1;
+                    let np = read_uleb(payload, &mut p) as usize;
+                    let params = payload[p..p + np].to_vec();
+                    p += np;
+                    let nr = read_uleb(payload, &mut p) as usize;
+                    let results = payload[p..p + nr].to_vec();
+                    p += nr;
+                    types.push((params, results));
+                }
+            }
+            2 => {
+                let n = read_uleb(payload, &mut p);
+                for _ in 0..n {
+                    let mlen = read_uleb(payload, &mut p) as usize;
+                    p += mlen;
+                    let nlen = read_uleb(payload, &mut p) as usize;
+                    p += nlen;
+                    let kind = payload[p];
+                    p += 1;
+                    match kind {
+                        0 => func_types.push(read_uleb(payload, &mut p)),
+                        1 => {
+                            p += 1;
+                            let flags = read_uleb(payload, &mut p);
+                            let _ = read_uleb(payload, &mut p);
+                            if (flags & 1) != 0 {
+                                let _ = read_uleb(payload, &mut p);
+                            }
+                        }
+                        2 => {
+                            let flags = read_uleb(payload, &mut p);
+                            let _ = read_uleb(payload, &mut p);
+                            if (flags & 1) != 0 {
+                                let _ = read_uleb(payload, &mut p);
+                            }
+                        }
+                        3 => p += 2,
+                        other => panic!("unexpected import kind {other}"),
+                    }
+                }
+            }
+            3 => {
+                let n = read_uleb(payload, &mut p);
+                for _ in 0..n {
+                    func_types.push(read_uleb(payload, &mut p));
+                }
+            }
+            0 => {
+                let nlen = read_uleb(payload, &mut p) as usize;
+                if &payload[p..p + nlen] == b"linking" {
+                    linking = payload[p + nlen..].to_vec();
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    let mut j = 0;
+    assert_eq!(read_uleb(&linking, &mut j), 2);
+    while j < linking.len() {
+        let sub = linking[j];
+        j += 1;
+        let sublen = read_uleb(&linking, &mut j) as usize;
+        let subend = j + sublen;
+        if sub == 8 {
+            let count = read_uleb(&linking, &mut j);
+            for _ in 0..count {
+                let kind = linking[j];
+                j += 1;
+                let flags = read_uleb(&linking, &mut j);
+                match kind {
+                    0 => {
+                        let widx = read_uleb(&linking, &mut j) as usize;
+                        let is_undef = (flags & 0x10) != 0;
+                        let explicit = (flags & 0x40) != 0;
+                        if !is_undef || explicit {
+                            let nlen = read_uleb(&linking, &mut j) as usize;
+                            let name = std::str::from_utf8(&linking[j..j + nlen]).unwrap().to_string();
+                            j += nlen;
+                            if !is_undef {
+                                let (params, results) = types[func_types[widx] as usize].clone();
+                                out.push((name, flags, params, results));
+                            }
+                        }
+                    }
+                    2 | 5 => {
+                        let _ = read_uleb(&linking, &mut j);
+                        let is_undef = (flags & 0x10) != 0;
+                        let explicit = (flags & 0x40) != 0;
+                        if !is_undef || explicit {
+                            let nlen = read_uleb(&linking, &mut j) as usize;
+                            j += nlen;
+                        }
+                    }
+                    1 => {
+                        let nlen = read_uleb(&linking, &mut j) as usize;
+                        j += nlen;
+                        if (flags & 0x10) == 0 {
+                            let _ = read_uleb(&linking, &mut j);
+                            let _ = read_uleb(&linking, &mut j);
+                            let _ = read_uleb(&linking, &mut j);
+                        }
+                    }
+                    other => panic!("unexpected symtab kind {other}"),
+                }
+            }
+        }
+        j = subend;
+    }
+    out
+}
+
+/// Look up the `(params, results)` WebAssembly valtype signature of an exported
+/// function in a linked `.wasm` module.
+fn linked_export_func_type(wasm: &[u8], target: &str) -> Option<(Vec<u8>, Vec<u8>)> {
+    assert_eq!(&wasm[..8], b"\0asm\x01\x00\x00\x00");
+    let mut i = 8usize;
+    let mut types: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+    let mut func_types: Vec<u32> = Vec::new();
+    let mut exports: Vec<(String, u8, u32)> = Vec::new();
+    while i < wasm.len() {
+        let id = wasm[i];
+        i += 1;
+        let len = read_uleb(wasm, &mut i) as usize;
+        let payload = &wasm[i..i + len];
+        i += len;
+        let mut p = 0;
+        match id {
+            1 => {
+                let n = read_uleb(payload, &mut p);
+                for _ in 0..n {
+                    assert_eq!(payload[p], 0x60);
+                    p += 1;
+                    let np = read_uleb(payload, &mut p) as usize;
+                    let params = payload[p..p + np].to_vec();
+                    p += np;
+                    let nr = read_uleb(payload, &mut p) as usize;
+                    let results = payload[p..p + nr].to_vec();
+                    p += nr;
+                    types.push((params, results));
+                }
+            }
+            2 => {
+                let n = read_uleb(payload, &mut p);
+                for _ in 0..n {
+                    let mlen = read_uleb(payload, &mut p) as usize;
+                    p += mlen;
+                    let nlen = read_uleb(payload, &mut p) as usize;
+                    p += nlen;
+                    let kind = payload[p];
+                    p += 1;
+                    match kind {
+                        0 => func_types.push(read_uleb(payload, &mut p)),
+                        1 => {
+                            p += 1;
+                            let flags = read_uleb(payload, &mut p);
+                            let _ = read_uleb(payload, &mut p);
+                            if (flags & 1) != 0 {
+                                let _ = read_uleb(payload, &mut p);
+                            }
+                        }
+                        2 => {
+                            let flags = read_uleb(payload, &mut p);
+                            let _ = read_uleb(payload, &mut p);
+                            if (flags & 1) != 0 {
+                                let _ = read_uleb(payload, &mut p);
+                            }
+                        }
+                        3 => p += 2,
+                        other => panic!("unexpected import kind {other}"),
+                    }
+                }
+            }
+            3 => {
+                let n = read_uleb(payload, &mut p);
+                for _ in 0..n {
+                    func_types.push(read_uleb(payload, &mut p));
+                }
+            }
+            7 => {
+                let n = read_uleb(payload, &mut p);
+                for _ in 0..n {
+                    let nlen = read_uleb(payload, &mut p) as usize;
+                    let name = std::str::from_utf8(&payload[p..p + nlen]).unwrap().to_string();
+                    p += nlen;
+                    let kind = payload[p];
+                    p += 1;
+                    let idx = read_uleb(payload, &mut p);
+                    exports.push((name, kind, idx));
+                }
+            }
+            _ => {}
+        }
+    }
+    exports
+        .into_iter()
+        .find(|(n, kind, _)| *kind == 0 && n == target)
+        .map(|(_, _, idx)| types[func_types[idx as usize] as usize].clone())
+}
+
+#[test]
+fn void_main_gets_argc_argv_wrapper_matching_llvm() {
+    const I32: u8 = 0x7F;
+    const I64: u8 = 0x7E;
+
+    // 1. Linkage preservation across export, hidden, local, and weak `main() -> i32`.
+    for (linkage, want_flags) in [("export", 0x00u32), ("hidden", 0x04), ("local", 0x02), ("weak", 0x01)] {
+        let ir = format!(
+            "ptr32\nfunc @main() -> i32 {linkage} {{\nblock0:\n  v = iconst.i32 7\n  return v\n}}\n"
+        );
+        let m = forge_ir::parse::parse_module(&ir).unwrap();
+        let obj = compile_wasm_module(&m);
+        let _ = validate_wasm_object(&obj);
+        let syms = linking_func_symbols_with_types(&obj);
+        let orig = syms.iter().find(|s| s.0 == "__original_main").expect("missing __original_main");
+        let main = syms.iter().find(|s| s.0 == "main").expect("missing main wrapper");
+        assert_eq!(orig.1, want_flags, "{linkage} __original_main flags");
+        assert_eq!((&orig.2[..], &orig.3[..]), (&[][..], &[I32][..]));
+        assert_eq!(main.1, want_flags, "{linkage} main flags");
+        assert_eq!((&main.2[..], &main.3[..]), (&[I32, I32][..], &[I32][..]));
+    }
+
+    // 2. Collision avoidance when `__original_main` already exists.
+    let ir_collision = r#"ptr32
+func @__original_main() -> i32 export {
+block0:
+  v = iconst.i32 1
+  return v
+}
+func @main() -> i32 export {
+block0:
+  v = iconst.i32 2
+  return v
+}
+"#;
+    let m = forge_ir::parse::parse_module(ir_collision).unwrap();
+    let obj = compile_wasm_module(&m);
+    let _ = validate_wasm_object(&obj);
+    let syms = linking_func_symbols_with_types(&obj);
+    assert!(syms.iter().any(|s| s.0 == "__original_main" && s.2.is_empty() && s.3 == [I32]));
+    assert!(syms.iter().any(|s| s.0 == "__original_main.1" && s.2.is_empty() && s.3 == [I32]));
+    assert!(syms.iter().any(|s| s.0 == "main" && s.2 == [I32, I32] && s.3 == [I32]));
+
+    // 3. Non-matching signatures and WASI's `__main_void` are never wrapped.
+    let untouched = [
+        (
+            "ptr32\nfunc @main(i32, i32) -> i32 export {\nblock0(a: i32, b: i32):\n  s = iadd a, b\n  return s\n}\n",
+            "main",
+            vec![I32, I32],
+            vec![I32],
+        ),
+        ("ptr32\nfunc @main() export {\nblock0:\n  return\n}\n", "main", vec![], vec![]),
+        (
+            "ptr32\nfunc @main() -> i64 export {\nblock0:\n  v = iconst.i64 0\n  return v\n}\n",
+            "main",
+            vec![],
+            vec![I64],
+        ),
+        (
+            "ptr32\nfunc @main() -> i8 export {\nblock0:\n  v = iconst.i8 0\n  return v\n}\n",
+            "main",
+            vec![],
+            vec![I32],
+        ),
+        (
+            "ptr32\nfunc @main(i32) -> i32 export {\nblock0(x: i32):\n  return x\n}\n",
+            "main",
+            vec![I32],
+            vec![I32],
+        ),
+        (
+            "ptr32\nfunc @__main_void() -> i32 export {\nblock0:\n  v = iconst.i32 0\n  return v\n}\n",
+            "__main_void",
+            vec![],
+            vec![I32],
+        ),
+    ];
+    for (ir, name, want_params, want_results) in untouched {
+        let m = forge_ir::parse::parse_module(ir).unwrap();
+        let obj = compile_wasm_module(&m);
+        let _ = validate_wasm_object(&obj);
+        let syms = linking_func_symbols_with_types(&obj);
+        assert!(syms.iter().all(|s| s.0 != "__original_main"), "unexpected wrapper for {ir}");
+        let entry = syms.iter().find(|s| s.0 == name).unwrap();
+        assert_eq!((entry.2.clone(), entry.3.clone()), (want_params, want_results));
+    }
+}
+
+#[test]
+fn void_main_links_shrinks_folds_and_runs_with_argc_argv_signature() {
+    const I32: u8 = 0x7F;
+    let Some(rust_lld) = runtime_linker() else { return };
+
+    // Case 1: `main() -> i32` called directly and via function pointer inside the same module.
+    let ir_calls = r#"ptr32
+func @main() -> i32 export {
+block0:
+  v = iconst.i32 42
+  return v
+}
+func @call_direct() -> i32 export {
+block0:
+  r = call @main()
+  return r
+}
+func @call_indirect() -> i32 export {
+  sig0 = () -> i32
+block0:
+  p = symbol_addr @main
+  r = call_indirect sig0, p()
+  return r
+}
+"#;
+    let m_calls = forge_ir::parse::parse_module(ir_calls).unwrap();
+    let obj_calls = compile_wasm_module(&m_calls);
+    let _ = validate_wasm_object(&obj_calls);
+
+    // Case 2: `main() -> i32` folded into an identical `helper() -> i32` via ICF `Folding`.
+    let ir_fold = r#"ptr32
+func @helper() -> i32 export {
+block0:
+  v = iconst.i32 99
+  return v
+}
+func @main() -> i32 export {
+block0:
+  v = iconst.i32 99
+  return v
+}
+"#;
+    let m_fold = forge_ir::parse::parse_module(ir_fold).unwrap();
+    let triple = Triple::parse("wasm32-unknown-unknown").unwrap();
+    let isa = crate::isa(triple.clone());
+    let mut ctx = forge_codegen::CodegenContext::default();
+    let mut compiled = Vec::new();
+    for (idx, body) in m_fold.bodies.iter().enumerate() {
+        if let Some(f) = body {
+            compiled.push((forge_ir::FuncId::new(idx), isa.compile_function(&m_fold.decls, f, &mut ctx).unwrap()));
+        }
+    }
+    let fcanon = [0u32, 0u32];
+    let dcanon: Vec<u32> = Vec::new();
+    let obj_fold = object::write(
+        &triple,
+        &m_fold.decls,
+        &compiled,
+        Some(object::Folding { funcs: &fcanon, datas: &dcanon }),
+    )
+    .unwrap();
+    let _ = validate_wasm_object(&obj_fold);
+    let fold_syms = linking_func_symbols_with_types(&obj_fold);
+    let fold_main = fold_syms.iter().find(|s| s.0 == "main").expect("missing folded main wrapper");
+    assert_eq!((&fold_main.2[..], &fold_main.3[..]), (&[I32, I32][..], &[I32][..]));
+
+    let tmp = std::env::temp_dir().join(format!("forge-wasm-void-main-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+    let o_calls = tmp.join("calls.o");
+    let o_fold = tmp.join("fold.o");
+    let w_calls = tmp.join("calls.wasm");
+    let w_fold = tmp.join("fold.wasm");
+    std::fs::write(&o_calls, &obj_calls).unwrap();
+    std::fs::write(&o_fold, &obj_fold).unwrap();
+
+    for (obj_path, wasm_path, exports) in [
+        (&o_calls, &w_calls, &["--export=main", "--export=call_direct", "--export=call_indirect"][..]),
+        (&o_fold, &w_fold, &["--export=main", "--export=helper"][..]),
+    ] {
+        let mut cmd = std::process::Command::new(&rust_lld);
+        cmd.args(["-flavor", "wasm", "--gc-sections", "--no-entry"]);
+        cmd.args(exports);
+        cmd.arg(obj_path).arg("-o").arg(wasm_path);
+        let res = cmd.output().expect("failed to run rust-lld");
+        assert!(res.status.success(), "rust-lld failed: {}", String::from_utf8_lossy(&res.stderr));
+
+        let linked = std::fs::read(wasm_path).unwrap();
+        assert_eq!(linked_export_func_type(&linked, "main"), Some((vec![I32, I32], vec![I32])));
+        let shrunk = crate::shrink::shrink_wasm(&linked).unwrap();
+        crate::shrink::check_shrunk(&linked, &shrunk).unwrap();
+        assert_eq!(linked_export_func_type(&shrunk, "main"), Some((vec![I32, I32], vec![I32])));
+        std::fs::write(wasm_path, &shrunk).unwrap();
+    }
+
+    let js = format!(
+        r#"
+        const fs = require("fs");
+        const assert = require("assert");
+        {{
+            const mod = new WebAssembly.Module(fs.readFileSync({:?}));
+            const inst = new WebAssembly.Instance(mod, {{}});
+            assert.strictEqual(inst.exports.main(0, 0), 42);
+            assert.strictEqual(inst.exports.call_direct(), 42);
+            assert.strictEqual(inst.exports.call_indirect(), 42);
+        }}
+        {{
+            const mod = new WebAssembly.Module(fs.readFileSync({:?}));
+            const inst = new WebAssembly.Instance(mod, {{}});
+            assert.strictEqual(inst.exports.main(0, 0), 99);
+            assert.strictEqual(inst.exports.helper(), 99);
+        }}
+        "#,
+        w_calls, w_fold
+    );
+    let out = std::process::Command::new("node").args(["-e", &js]).output().expect("failed to run node");
+    let _ = std::fs::remove_dir_all(&tmp);
+    assert!(
+        out.status.success(),
+        "node verification failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
