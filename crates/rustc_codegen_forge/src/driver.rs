@@ -597,8 +597,10 @@ pub(crate) fn lto_assembly_objects(outputs: &rustc_session::config::OutputFilena
     }).collect()
 }
 
+type DeferredDeps = (Vec<(String, PathBuf)>, crate::backend::CompileOptions);
+
 /// What [`deferred_objects`] needs, found while the `TyCtxt` is there.
-static DEFERRED: std::sync::Mutex<Option<(Vec<(String, PathBuf)>, crate::backend::CompileOptions)>> = std::sync::Mutex::new(None);
+static DEFERRED: std::sync::Mutex<Option<DeferredDeps>> = std::sync::Mutex::new(None);
 
 /// Notes the dependencies whose rlibs carry no native code (see
 /// `crate::lto`, "libraries without native code").
@@ -1107,8 +1109,7 @@ fn whole_program_keys_follow_the_export_contract() {
     // PGO mode and profile content hash must distinguish LTO cache keys so plain,
     // instrumented, and profile-optimized objects never collide.
     let pgo_key = |pgo: crate::backend::PgoMode| {
-        let mut opts = crate::backend::CompileOptions::default();
-        opts.pgo = pgo;
+        let opts = crate::backend::CompileOptions { pgo, ..Default::default() };
         let mut fm = ForgeModule::new(m.clone(), opts);
         fm.lto = dylib_role(None);
         whole_program_key(&fm, "cgu", b"compiler", b"1").unwrap()
@@ -1211,11 +1212,11 @@ fn finish_assembly(
     // `ld -r` / `rust-lld -flavor gnu -r` keeps SHT_LLVM_ADDRSIG sections with
     // `sh_link = 0` and stale symbol indices, triggering noisy `lld --icf=safe`
     // warnings on final link. Neutralize them in the joined ELF object.
-    if !triple.contains("-apple-") && !triple.contains("-windows-") {
-        if let Ok(mut joined_bytes) = std::fs::read(&joined) {
-            forge::neutralize_unlinked_elf_addrsig(&mut joined_bytes);
-            let _ = std::fs::write(&joined, &joined_bytes);
-        }
+    if !triple.contains("-apple-") && !triple.contains("-windows-")
+        && let Ok(mut joined_bytes) = std::fs::read(&joined)
+    {
+        forge::neutralize_unlinked_elf_addrsig(&mut joined_bytes);
+        let _ = std::fs::write(&joined, &joined_bytes);
     }
     std::fs::rename(&joined, object).map_err(|e| format!("cannot publish the combined object for {name}: {e}"))?;
     if !save_temps {

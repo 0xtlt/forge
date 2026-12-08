@@ -335,6 +335,8 @@ fn walk(f: &Function, decls: &ModuleDecls, a: Block, b: Block, ext: &[bool], out
 /// `tail_pos[inst.index()] == (gen, m, k)` identifies instruction `inst` at
 /// position `k` of member `m` in O(1) without per-candidate hash maps, using
 /// that candidate blocks (and therefore their instructions) are disjoint.
+type ParamPlan = (Vec<Src>, Vec<SmallVec<[Value; 8]>>);
+
 fn classify_with_params(
     f: &Function,
     all_ops: &[Vec<SmallVec<[Value; 4]>>],
@@ -342,7 +344,7 @@ fn classify_with_params(
     epoch: u32,
     n_members: usize,
     len: usize,
-) -> Option<(Vec<Src>, Vec<SmallVec<[Value; 8]>>)> {
+) -> Option<ParamPlan> {
     let internal = |v: Value, m: usize| -> Option<(u32, u32)> {
         if let ValueDef::Result(di, r) = f.value_def(v)
             && let Some(&(g, dm, dk)) = tail_pos.get(di.index())
@@ -368,8 +370,8 @@ fn classify_with_params(
                 None => Src::Shared(u),
             };
             let mut ku: Option<Option<InstData>> = None;
-            for m in 1..n_members {
-                let v = all_ops[m][k][s];
+            for (m, member_ops) in all_ops[..n_members].iter().enumerate().skip(1) {
+                let v = member_ops[k][s];
                 let pv = internal(v, m);
                 match (pu, pv) {
                     (Some(p), Some(q)) if p == q => {}
@@ -799,7 +801,11 @@ fn merge_const_blocks(f: &mut Function) -> bool {
         let Some((&term, body)) = f.block_insts(b).split_last() else { continue };
         let bucket_key = match *f.inst(term) {
             InstData::Jump { dest } if dest.block != b => {
-                (0u64 << 60) | ((dest.args.len as u64) << 32) | (dest.block.0 as u64)
+                // Keep `0u64 << 60` tag explicit for symmetry with Return (`1u64 << 60`) and Trap (`2u64 << 60`).
+                #[allow(clippy::identity_op)]
+                {
+                    (0u64 << 60) | ((dest.args.len as u64) << 32) | (dest.block.0 as u64)
+                }
             }
             InstData::Return { args } => (1u64 << 60) | ((args.len as u64) << 32),
             InstData::Trap { code } => (2u64 << 60) | (code.0 as u64),

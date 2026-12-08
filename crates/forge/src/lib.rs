@@ -789,14 +789,12 @@ block2:
         // Synthesize MST counters matching 1000 executions of block0 -> block2, 0 of block1.
         let mut counters = vec![0u64; mst.num_counters as usize];
         for e in &mst.edges {
-            if let Some(ci) = e.counter_idx {
-                if e.src == mst.v_root && e.dst == 0 {
-                    counters[ci as usize] = 1000;
-                } else if e.src == 0 && mst.rpo[e.dst] == f.layout[2] {
-                    counters[ci as usize] = 1000;
-                } else if e.dst == mst.v_root && mst.rpo[e.src] == f.layout[2] {
-                    counters[ci as usize] = 1000;
-                }
+            if let Some(ci) = e.counter_idx
+                && ((e.src == mst.v_root && e.dst == 0)
+                    || (e.src == 0 && mst.rpo[e.dst] == f.layout[2])
+                    || (e.dst == mst.v_root && mst.rpo[e.src] == f.layout[2]))
+            {
+                counters[ci as usize] = 1000;
             }
         }
         let profile = std::sync::Arc::new(ir::pgo::PgoProfile::from_entries(vec![ir::pgo::FuncProfile {

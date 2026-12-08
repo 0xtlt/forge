@@ -3625,12 +3625,16 @@ mod tests {
         // `home.join` keeps a rooted path as is on Unix and gives it `home`'s
         // drive on Windows, as the resolver does for the key. A bare rooted
         // project path would take the current directory's drive instead.
-        let r_nonexistent = resolve_root_with_env(&home, &home.join("/nonexistent/a/b/sub"), None);
-        assert_eq!(r_nonexistent.path, dir.join("store-nonexistent"));
-        assert_eq!(r_nonexistent.source, StoreSource::ProjectConfig(home.join("/nonexistent/a/b")));
-        let r_nonexistent_sibling = resolve_root_with_env(&home, &home.join("/nonexistent/a/b2"), None);
-        assert_eq!(r_nonexistent_sibling.path, home.join("custom-global"));
-        assert_eq!(r_nonexistent_sibling.source, StoreSource::GlobalConfig);
+        // Intentional rooted joins: inherit `home`'s drive on Windows while staying rooted on Unix.
+        #[allow(clippy::join_absolute_paths)]
+        {
+            let r_nonexistent = resolve_root_with_env(&home, &home.join("/nonexistent/a/b/sub"), None);
+            assert_eq!(r_nonexistent.path, dir.join("store-nonexistent"));
+            assert_eq!(r_nonexistent.source, StoreSource::ProjectConfig(home.join("/nonexistent/a/b")));
+            let r_nonexistent_sibling = resolve_root_with_env(&home, &home.join("/nonexistent/a/b2"), None);
+            assert_eq!(r_nonexistent_sibling.path, home.join("custom-global"));
+            assert_eq!(r_nonexistent_sibling.source, StoreSource::GlobalConfig);
+        }
 
         // Outside `projects` falls back to global [store] path.
         let r_outside = resolve_root_with_env(&home, &outside, None);

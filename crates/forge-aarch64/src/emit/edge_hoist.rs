@@ -459,6 +459,7 @@ pub(super) fn hoist(
     hoist_with_live(lc, forward, edits, remat_def, arg_only, slot_off, dropped, &mut live_cache)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn hoist_with_live(
     lc: &mut LowerCtx,
     forward: &[u32],

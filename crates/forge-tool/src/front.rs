@@ -13,11 +13,13 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::ffi::{OsStr, OsString};
 use std::fs;
 #[cfg(unix)]
+use std::io::Write;
+#[cfg(unix)]
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 #[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::io::{self, Read, Write};
+use std::io::{self, Read};
 use std::process::{Command, Stdio};
 use std::sync::Mutex;
 use std::time::{Duration, SystemTime};
@@ -2797,18 +2799,21 @@ impl WatchedDirKind {
     }
 }
 
+#[cfg_attr(not(unix), allow(dead_code))]
 struct WatchedDir {
     kind: WatchedDirKind,
     rel_path: OsString,
     stamp: Option<FileStamp>,
 }
 
+#[cfg_attr(not(unix), allow(dead_code))]
 struct WatchedUnit {
     dir_idx: u32,
     dep_name: OsString,
     stamp: FileStamp,
 }
 
+#[cfg_attr(not(unix), allow(dead_code))]
 struct FpScanCache {
     flags: u8,
     non_forge_lib_hashes: Vec<u64>,
@@ -5701,6 +5706,7 @@ mod tests {
             b"main.rs",
             &[("app", b"bin"), ("app.d", b"")],
         );
+        #[cfg_attr(not(unix), allow(unused_variables))]
         let (target_bin_forge, target_bin_forge_dep) = add_fg(
             "other", "8888888888888888", "bin-other", 80,
             r#"{"profile":300,"deps":[]}"#,

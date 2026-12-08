@@ -452,7 +452,11 @@ fn combine_inner(f: &mut Function, decls: &ModuleDecls, run_vecload: bool) -> bo
         }
     }
     if out.capacity() > 1 << 16 {
-        out = Vec::new();
+        // Drop oversized scratch capacity instead of retaining it in TLS.
+        #[allow(clippy::new_instead_of_clear)]
+        {
+            out = Vec::new();
+        }
     }
     if uses.capacity() <= 1 << 16 && memcmp_eq.capacity() <= 1 << 16 && memcmp_calls.capacity() <= 1 << 16 {
         let _ = COMBINE_SCRATCH.try_with(|s| *s.borrow_mut() = CombineScratch { out, uses, memcmp_eq, memcmp_calls });

@@ -354,7 +354,7 @@ fn aligned_blocks_start_at_a_multiple_of_their_alignment() {
                  func @f() -> i64 export {{\nblock0:\n  call @__forge_x86_asm_{before}()\n  v0 = call @__forge_x86_asm_{desc}()\n  return v0\n}}\n"
             ));
             let at = find(&f.code, &hex(&format!("cc{LEA_AFTER_P2ALIGN_5}")));
-            assert!(at % align as usize == 0 && f.align >= align, "align {align}, {k} NOPs: block at {at}, function align {}", f.align);
+            assert!(at.is_multiple_of(align as usize) && f.align >= align, "align {align}, {k} NOPs: block at {at}, function align {}", f.align);
             // Before and after the block, only NOPs fill the room: the code runs through them.
             let ret = f.code.len() - 1;
             assert_eq!(f.code[ret], 0xc3);

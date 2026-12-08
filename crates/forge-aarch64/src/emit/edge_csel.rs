@@ -164,6 +164,7 @@ fn selects_of(lc: &LowerCtx, remat_def: &[u32], m: &EdgeMoves, gap: u32, cond: C
 /// goes to any more are added to `dropped` with their jump's target (see
 /// [`super::edge_hoist::drop_blocks`]). Returns the edges converted.
 #[cfg(test)]
+#[allow(clippy::too_many_arguments)]
 pub(super) fn convert(
     lc: &mut LowerCtx,
     forward: &[u32],
@@ -177,6 +178,7 @@ pub(super) fn convert(
     convert_with_live(lc, forward, edits, remat_def, arg_only, slot_off, dropped, out, None)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn convert_with_live(
     lc: &mut LowerCtx,
     forward: &[u32],
@@ -324,7 +326,8 @@ pub(super) fn convert_with_live(
     // (edge block, branching block, side, its selects)
     // Qualifying sites: (edge block, branching block, side, its selects,
     // whether the branch then goes).
-    let mut sites: Vec<(usize, usize, bool, smallvec::SmallVec<[Select; 4]>, bool)> = Vec::new();
+    type Site = (usize, usize, bool, smallvec::SmallVec<[Select; 4]>, bool);
+    let mut sites: Vec<Site> = Vec::new();
     for &(p, side, e) in &cands {
         let Some(m) = moves_pool[moves_idx[e] as usize].as_ref() else { continue };
         let mb = &lc.mblocks[p];

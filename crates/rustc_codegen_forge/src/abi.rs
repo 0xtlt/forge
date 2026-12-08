@@ -584,13 +584,14 @@ fn cast_scalar_types(tcx: TyCtxt<'_>, layout: TyAndLayout<'_>, parts: &[(Size, T
 fn partial_reg_chunks(bytes: u64) -> impl Iterator<Item = (i64, Type)> {
     debug_assert!(bytes < 16);
     let mut offset = 0;
-    [Type::I64, Type::I32, Type::I16, Type::I8].into_iter().filter_map(move |ty| {
-        (bytes & u64::from(ty.bytes()) != 0).then(|| {
+    [Type::I64, Type::I32, Type::I16, Type::I8]
+        .into_iter()
+        .filter(move |&ty| bytes & u64::from(ty.bytes()) != 0)
+        .map(move |ty| {
             let start = offset;
             offset += i64::from(ty.bytes());
             (start, ty)
         })
-    })
 }
 
 #[test]

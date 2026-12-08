@@ -2722,6 +2722,7 @@ fn clobbers_local_at(f: &Function, alias: &AliasInfo, flags: &mut [u8], q: Block
 /// True if no block on a path from the immediate dominator of `b`
 /// (exclusive) to `b` may write slot `s`, a slot that only this function's
 /// accesses and the calls it is passed to can reach. Small regions only.
+#[allow(clippy::too_many_arguments)]
 fn slot_region_clean(
     f: &Function,
     cx: &PassCtx,

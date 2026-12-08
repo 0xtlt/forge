@@ -240,8 +240,8 @@ mod tests {
             let mut out = Vec::new();
             sequentialize_with_fanout(moves, &mut work, &mut out);
             let mut regs = [0i64; 16];
-            for i in 0..16 {
-                regs[i] = 100 + i as i64;
+            for (i, reg) in regs.iter_mut().enumerate() {
+                *reg = 100 + i as i64;
             }
             let init = regs;
             let mut scratch = -1i64;

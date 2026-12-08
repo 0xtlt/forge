@@ -95,8 +95,7 @@ pub fn color_stack_slots(
     debug_assert_eq!(slot_size.len(), nslots);
     debug_assert_eq!(slot_align.len(), nslots);
     if !slot_color_enabled()
-        || nslots < 2
-        || nslots > MAX_SLOTS
+        || !(2..=MAX_SLOTS).contains(&nslots)
         || f.layout.is_empty()
         || f.layout.len() > MAX_BLOCKS
     {

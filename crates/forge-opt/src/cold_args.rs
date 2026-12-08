@@ -126,10 +126,11 @@ pub fn run(m: &mut Module) {
     };
     let n = funcs.len();
     let threads = forge_ir::threads::limit().min(n / 32 + 1);
-    let per_func: Vec<Vec<(FuncId, FixedArgs, FuncId, Inst)>> = if threads <= 1 {
+    type ColdSite = (FuncId, FixedArgs, FuncId, Inst);
+    let per_func: Vec<Vec<ColdSite>> = if threads <= 1 {
         funcs.iter().map(|&(id, f)| scan_one(id, f)).collect()
     } else {
-        let slots: Vec<std::sync::Mutex<Vec<(FuncId, FixedArgs, FuncId, Inst)>>> =
+        let slots: Vec<std::sync::Mutex<Vec<ColdSite>>> =
             (0..n).map(|_| std::sync::Mutex::new(Vec::new())).collect();
         let next = std::sync::atomic::AtomicUsize::new(0);
         forge_ir::threads::run(threads, || {
@@ -160,7 +161,8 @@ pub fn run(m: &mut Module) {
             e.push((consts, id, i));
         }
     }
-    let mut planned: Vec<(FuncId, FixedArgs, Vec<(FuncId, Inst)>)> = Vec::new();
+    type PlannedGroup = (FuncId, FixedArgs, Vec<(FuncId, Inst)>);
+    let mut planned: Vec<PlannedGroup> = Vec::new();
     for callee in callee_order {
         let sites = by_callee.remove(&callee).unwrap();
         if sites.len() < 2 {

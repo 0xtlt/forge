@@ -117,6 +117,7 @@ fn is_caller_stack_addr(d: &InstData, private_slots: &[StackSlot]) -> bool {
     matches!(d, InstData::StackAddr { slot, .. } if !private_slots.contains(slot))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn candidate(fid: FuncId, f: &Function, b: Block, call_pos: usize, callee: FuncId, decls: &ModuleDecls, outside: &[bool], slot_uses: &[u32], summaries: &crate::fnattr::Summaries) -> Option<Group> {
     let insts = f.block_insts(b);
     let (_, body) = insts.split_last()?;

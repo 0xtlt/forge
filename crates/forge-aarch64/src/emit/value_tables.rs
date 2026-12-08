@@ -349,7 +349,8 @@ fn lookup(ec: &EmitCtx, sites: &Sites, base: u32, width: u32, table: &[Fixup], f
 }
 
 fn load_op(values: &[u64]) -> LoadOp {
-    let widths: [(LoadOp, fn(u64) -> u64); 8] = [
+    type WidthSpec = (LoadOp, fn(u64) -> u64);
+    let widths: [WidthSpec; 8] = [
         (LoadOp::U8, |n| n as u8 as u64),
         (LoadOp::S8W, |n| n as i8 as i32 as u32 as u64),
         (LoadOp::S8X, |n| n as i8 as u64),

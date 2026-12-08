@@ -456,7 +456,7 @@ pub fn cvss3_score(vector: &str) -> Option<f64> {
     }
     let mut metrics = HashMap::new();
     for part in parts {
-        let Some((name, value)) = part.split_once(':') else { return None };
+        let (name, value) = part.split_once(':')?;
         if metrics.insert(name, value).is_some() {
             return None;
         }

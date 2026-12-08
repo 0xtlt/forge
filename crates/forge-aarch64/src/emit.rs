@@ -2942,10 +2942,8 @@ fn align_loops(lc: &LowerCtx, ec: &mut EmitCtx, min_off: u32) -> (u32, u32) {
             }
             _ => None,
         };
-        if let Some((cand, loop_id)) = matched {
-            if pgo_hot_loop(loop_id) {
-                raw_headers.push((cand, fx.at + 4, loop_id));
-            }
+        if let Some((cand, loop_id)) = matched && pgo_hot_loop(loop_id) {
+            raw_headers.push((cand, fx.at + 4, loop_id));
         }
     }
     if raw_headers.is_empty() {
@@ -3247,7 +3245,7 @@ fn align_loops(lc: &LowerCtx, ec: &mut EmitCtx, min_off: u32) -> (u32, u32) {
         write_end -= chunk;
         ec.code.copy_within(pos..read_end, write_end);
         write_end -= pad;
-        for slot in ec.code[write_end..write_end + pad].chunks_exact_mut(4) {
+        for slot in ec.code[write_end..write_end + pad].as_chunks_mut::<4>().0 {
             slot.copy_from_slice(&nop);
         }
         read_end = pos;
@@ -5480,9 +5478,7 @@ fn const_arg_forward(
                 return None;
             }
             reads += 1;
-        } else if e.from.read_reg() == Some(r) {
-            return None;
-        } else if e.to == Loc::Reg(r) && reads < n {
+        } else if e.from.read_reg() == Some(r) || (e.to == Loc::Reg(r) && reads < n) {
             return None;
         }
         k += 1;
@@ -8237,7 +8233,7 @@ mod post_alloc_tests {
         let mov = MInst::Mov { rd: xr(5), rm: xr(6) };
         let ret = MInst::Ret { info: 0 };
         let cmp = MInst::AluRRR { op: AluOp::Subs, sz: Size::X, rd: zr(), rn: xr(1), rm: xr(2) };
-        let (x, f, p, t, n, q, z): (&[MInst], &[MInst], &[MInst], &[MInst], &[MInst], &[MInst], &[MInst]) = (
+        let blocks: [&[MInst]; 7] = [
             &[MInst::CondBr { kind: CondBrKind::Zero(xr(0), Size::X), taken: 4, not_taken: 1 }],
             &[mov, MInst::CondBr { kind: CondBrKind::Zero(xr(7), Size::X), taken: 5, not_taken: 2 }],
             &[MInst::LoadConst { sz: Size::X, rd: xr(2), value: 0 }, jump(5)],
@@ -8245,8 +8241,8 @@ mod post_alloc_tests {
             &[mov, jump(5)],
             &[cmp, MInst::CondBr { kind: CondBrKind::Cond(Cond::Ne), taken: 3, not_taken: 6 }],
             &[cmp, MInst::CSel { op: CselOp::Csel, sz: Size::X, cond: Cond::Eq, rd: xr(0), rn: xr(3), rm: xr(4) }, ret],
-        );
-        let lc = build_blocks(&[x, f, p, t, n, q, z]);
+        ];
+        let lc = build_blocks(&blocks);
         let (code, order) = emit_blocks(&lc);
         assert_eq!(order, [0, 1, 2, 3, 4, 5, 6]);
         // `cbz x1` in P, `cmp x1, x2` in Q and in Z.
@@ -8773,9 +8769,11 @@ mod loop_align_and_large_fn_tests {
         lc.loop_of = vec![0];
         lc.loop_has_call = vec![false];
 
-        let mut ec = EmitCtx::default();
-        ec.forward = vec![0, 1, 2];
-        ec.loop_header_of = vec![0, NONE, NONE];
+        let mut ec = EmitCtx {
+            forward: vec![0, 1, 2],
+            loop_header_of: vec![0, NONE, NONE],
+            ..Default::default()
+        };
         // Words:
         //  0 (0):  add x0, x0, #1    (preheader)
         //  1 (4):  subs x0, x0, #1   (loop header lbl 0)
@@ -8850,10 +8848,12 @@ mod loop_align_and_large_fn_tests {
             lc.loop_parent = vec![NONE];
             lc.loop_of = vec![0];
             lc.loop_has_call = vec![false];
-            let mut ec = EmitCtx::default();
-            ec.forward = vec![0, 1];
-            ec.loop_header_of = vec![0, NONE];
-            ec.code = vec![0u8; dist as usize + 4];
+            let mut ec = EmitCtx {
+                forward: vec![0, 1],
+                loop_header_of: vec![0, NONE],
+                code: vec![0u8; dist as usize + 4],
+                ..Default::default()
+            };
             let put = |code: &mut [u8], at: u32, w: u32| code[at as usize..at as usize + 4].copy_from_slice(&w.to_le_bytes());
             put(&mut ec.code, 0, enc_tbz(false, 0, 0, 0));
             put(&mut ec.code, hdr + 8, enc_bcond(Cond::Ne, 0));
@@ -8886,10 +8886,12 @@ mod loop_align_and_large_fn_tests {
             lc.loop_parent = vec![NONE];
             lc.loop_of = vec![0];
             lc.loop_has_call = vec![false];
-            let mut ec = EmitCtx::default();
-            ec.forward = vec![0, 1];
-            ec.loop_header_of = vec![0, NONE];
-            ec.code = vec![0u8; target as usize + 4];
+            let mut ec = EmitCtx {
+                forward: vec![0, 1],
+                loop_header_of: vec![0, NONE],
+                code: vec![0u8; target as usize + 4],
+                ..Default::default()
+            };
             let put = |code: &mut [u8], at: u32, w: u32| code[at as usize..at as usize + 4].copy_from_slice(&w.to_le_bytes());
             put(&mut ec.code, 52, enc_bcond(Cond::Ne, 0));
             put(&mut ec.code, target, RET);
@@ -8914,11 +8916,13 @@ mod loop_align_and_large_fn_tests {
         lc.loop_parent = vec![NONE];
         lc.loop_of = vec![0];
         lc.loop_has_call = vec![false];
-        let mut ec = EmitCtx::default();
-        ec.forward = vec![0];
-        ec.loop_header_of = vec![0];
-        // Code length 1048572 with 4-byte literal at end -> slack = 0.
-        ec.code = vec![0u8; 1048572];
+        let mut ec = EmitCtx {
+            forward: vec![0],
+            loop_header_of: vec![0],
+            // Code length 1048572 with 4-byte literal at end -> slack = 0.
+            code: vec![0u8; 1048572],
+            ..Default::default()
+        };
         ec.code[20..24].copy_from_slice(&enc_bcond(Cond::Ne, 0).to_le_bytes());
         ec.label_off = vec![12];
         ec.fixups = vec![Fixup { at: 20, label: 0, kind: FixKind::B19, src: NONE, src_block: 0 }];
@@ -8939,10 +8943,12 @@ mod loop_align_and_large_fn_tests {
             if entry_cnt.is_some() {
                 lc.loop_pgo = vec![loop_cnt];
             }
-            let mut ec = EmitCtx::default();
-            ec.forward = vec![0];
-            ec.loop_header_of = vec![0];
-            ec.code = vec![0u8; 32];
+            let mut ec = EmitCtx {
+                forward: vec![0],
+                loop_header_of: vec![0],
+                code: vec![0u8; 32],
+                ..Default::default()
+            };
             ec.code[20..24].copy_from_slice(&enc_bcond(Cond::Ne, 0).to_le_bytes());
             ec.label_off = vec![12];
             ec.fixups = vec![Fixup { at: 20, label: 0, kind: FixKind::B19, src: NONE, src_block: 0 }];
@@ -9020,7 +9026,7 @@ block2(res: i64):
 
         let cold = compile("cold_loop", &mut ctx);
         assert_eq!(cold.align, 4);
-        let cold_words: Vec<u32> = cold.code.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
+        let cold_words: Vec<u32> = cold.code.as_chunks::<4>().0.iter().copied().map(u32::from_le_bytes).collect();
         assert!(!cold_words.contains(&NOP), "cold function should not receive alignment NOPs");
     }
 
@@ -9089,7 +9095,7 @@ block2(res: i64):
             let isa = crate::isa(forge_codegen::Triple::parse(triple).unwrap());
             let (_, f) = m.defined_funcs().next().unwrap();
             let cf = isa.compile_function(&m.decls, f, &mut forge_codegen::CodegenContext::default()).unwrap();
-            cf.code.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect()
+            cf.code.as_chunks::<4>().0.iter().copied().map(u32::from_le_bytes).collect()
         };
         let sub_4k = enc_alu_imm12(AluOp::Sub, Size::X, 31, 31, 1, true);
         let sub_12k = enc_alu_imm12(AluOp::Sub, Size::X, 31, 31, 3, true);
@@ -9203,7 +9209,7 @@ block2(res: i64):
             "expected AddImm Loc::RematBase edit: {:?}",
             ec.ra_out.edits
         );
-        let words: Vec<u32> = compiled.code.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
+        let words: Vec<u32> = compiled.code.as_chunks::<4>().0.iter().copied().map(u32::from_le_bytes).collect();
         // Verify exactly ONE `add x?, x?, #24` was emitted (the rematerialization
         // after the call; the dead original definition before the call is elided).
         assert!(

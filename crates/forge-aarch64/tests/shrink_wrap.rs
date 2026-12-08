@@ -12,7 +12,7 @@ fn compile(ir: &str, triple: &str) -> (forge_ir::Module, forge_ir::FuncId, Compi
 }
 
 fn words(cf: &CompiledFunction) -> Vec<u32> {
-    cf.code.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect()
+    cf.code.as_chunks::<4>().0.iter().copied().map(u32::from_le_bytes).collect()
 }
 
 /// `stp ..., [sp, #-N]!` (64-bit GP or FP pre-index store pair to SP).

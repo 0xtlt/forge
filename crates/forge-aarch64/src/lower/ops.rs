@@ -1692,7 +1692,8 @@ impl<'a> Lower<'a> {
                             }
                         } else if uext_x.is_none() {
                             // `lsb == 0`: `bfxil rd, src, #src_lsb, #width`
-                            let mut matched: Option<(Value, u8, u8, Option<(Inst, Option<Value>)>)> = None;
+                            type BfxilMatch = (Value, u8, u8, Option<(Inst, Option<Value>)>);
+                            let mut matched: Option<BfxilMatch> = None;
                             if let Some(dy) = self.fusable(y, inst) {
                                 match *self.f.inst(dy) {
                                     InstData::Binary { op: BinaryOp::Ushr, args: [raw, k_v] } => {

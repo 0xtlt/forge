@@ -1521,7 +1521,7 @@ pub(crate) fn codegen_simd_intrinsic_call<'tcx>(
             let l = lanes(fx, v.layout().ty);
             let pv = mem(fx, v);
             let idx = idx.load_scalar(fx);
-            let lane = if let Some(c) = const_int_operand(&fx.bcx.func, idx) {
+            let lane = if let Some(c) = const_int_operand(fx.bcx.func, idx) {
                 read_lane(fx, pv, &l, c as u64 & 0xffff_ffff)
             } else {
                 let i = fx.bcx.int_cast(idx, fx.ptr_ty(), false);
@@ -1537,7 +1537,7 @@ pub(crate) fn codegen_simd_intrinsic_call<'tcx>(
             d_copy(fx, &d, v);
             let idx = idx.load_scalar(fx);
             let x = val.load_scalar(fx);
-            if let Some(c) = const_int_operand(&fx.bcx.func, idx) {
+            if let Some(c) = const_int_operand(fx.bcx.func, idx) {
                 write_lane(fx, d.ptr, &l, c as u64 & 0xffff_ffff, x);
             } else {
                 let i = fx.bcx.int_cast(idx, fx.ptr_ty(), false);
@@ -2267,7 +2267,7 @@ fn try_native_shift_insert<'tcx>(
         return false;
     }
     let imm_scalar = imm_val.load_scalar(fx);
-    let Some(amount) = const_int_operand(&fx.bcx.func, imm_scalar) else {
+    let Some(amount) = const_int_operand(fx.bcx.func, imm_scalar) else {
         return false;
     };
     let valid = if left { (0..lane as i64).contains(&amount) } else { (1..=lane as i64).contains(&amount) };
@@ -2827,7 +2827,7 @@ pub(crate) fn codegen_x86_std_detect_call<'tcx>(
     let mask = *fx.mcx.x86_detect_kept_mask.get_or_insert_with(|| x86_std_detect_kept_mask(fx.tcx, detect_mod));
     let Some(mask) = mask else { return false };
     let raw = codegen_operand(fx, &args[0].node).load_scalar(fx);
-    if let Some(k) = const_int_operand(&fx.bcx.func, raw) {
+    if let Some(k) = const_int_operand(fx.bcx.func, raw) {
         let bit = if fx.bcx.ty(raw) == Type::I8 { u64::from(k as u8) } else { u64::from(k as u32) };
         if bit >= 128 || (mask & (1u128 << bit)) == 0 {
             finish_false(fx);
@@ -2977,7 +2977,7 @@ fn codegen_x86_aes<'tcx>(
     if base == "aeskeygenassist" {
         let imm = codegen_operand(fx, &args[1].node).load_scalar(fx);
         if is_x86_64(fx)
-            && let Some(c) = const_int_operand(&fx.bcx.func, imm)
+            && let Some(c) = const_int_operand(fx.bcx.func, imm)
             && let Some(vt) = vec_ty(fx, ret.layout().ty)
             && vt.bytes == 16
         {
@@ -3168,7 +3168,7 @@ fn codegen_x86_sha<'tcx>(
             }
             "sha1rnds4" => {
                 let control = codegen_operand(fx, &args[2].node).load_scalar(fx);
-                if let Some(imm) = const_int_operand(&fx.bcx.func, control) {
+                if let Some(imm) = const_int_operand(fx.bcx.func, control) {
                     let (a, b) = (load_v(fx, x, vt), load_v(fx, y, vt));
                     let name = format!("__forge_x86_sha1rnds4_{}", imm & 3);
                     let r = fx.lib_call(&name, &[Type::V128, Type::V128], &[Type::V128], &[a, b])[0];
@@ -3211,7 +3211,7 @@ fn codegen_x86_sha<'tcx>(
         // and W1..W3 in b[2..0]; imm8[1:0] selects the logic function and K.
         "sha1rnds4" => {
             let control = sha1rnds4_control.unwrap_or_else(|| codegen_operand(fx, &args[2].node).load_scalar(fx));
-            let imm = const_int_operand(&fx.bcx.func, control);
+            let imm = const_int_operand(fx.bcx.func, control);
             let sel = fx.bcx.int_cast(control, Type::I32, false);
             let sel = fx.bcx.band_imm(sel, 3);
             let k = [0x5a827999u32, 0x6ed9eba1, 0x8f1bbcdc, 0xca62c1d6].map(|k| fx.bcx.iconst(Type::I32, k as i64));
@@ -3395,7 +3395,7 @@ fn codegen_x86_intrinsic_call<'tcx>(
         // The wider instructions perform the same carry-less multiply
         // independently in each 128-bit lane.
         let control = op(fx, 2).load_scalar(fx);
-        let imm = const_int_operand(&fx.bcx.func, control);
+        let imm = const_int_operand(fx.bcx.func, control);
         let name = format!("__forge_x86_pclmulqdq_{}", imm.unwrap_or(0) & 0x11);
         let (x, y) = (op(fx, 0), op(fx, 1));
         let (mut px, mut py) = (mem(fx, x), mem(fx, y));
@@ -3433,7 +3433,7 @@ fn codegen_x86_intrinsic_call<'tcx>(
         let x = op(fx, 0);
         let count = x.layout().ty.simd_size_and_type(fx.tcx).0;
         let round = op(fx, 1).load_scalar(fx);
-        let Some(round) = const_int_operand(&fx.bcx.func, round).and_then(|r| u8::try_from(r).ok()) else {
+        let Some(round) = const_int_operand(fx.bcx.func, round).and_then(|r| u8::try_from(r).ok()) else {
             fx.tcx.dcx().span_fatal(span, "F16C rounding mode must be an immediate byte");
         };
         let input = CPlace::new_stack_slot(fx, x.layout());
@@ -3477,7 +3477,7 @@ fn codegen_x86_intrinsic_call<'tcx>(
     }
     if matches!(rest, "sse.cmp.ps" | "sse.cmp.ss" | "sse2.cmp.pd" | "sse2.cmp.sd" | "avx.cmp.ps.256" | "avx.cmp.pd.256") {
         let predicate = op(fx, 2).load_scalar(fx);
-        let predicate = const_int_operand(&fx.bcx.func, predicate);
+        let predicate = const_int_operand(fx.bcx.func, predicate);
         if rest.starts_with("avx.") || predicate.is_some_and(|p| (8..32).contains(&p)) {
             let Some(predicate) = predicate.filter(|p| (0..32).contains(p)) else {
                 fx.tcx.dcx().span_fatal(span, "AVX comparison predicate must be an immediate in 0..32");
@@ -4070,7 +4070,7 @@ fn codegen_x86_intrinsic_call<'tcx>(
         "mpsadbw" => {
             let (x, y) = (op(fx, 0), op(fx, 1));
             let control = op(fx, 2).load_scalar(fx);
-            let imm = const_int_operand(&fx.bcx.func, control);
+            let imm = const_int_operand(fx.bcx.func, control);
             let (px, py) = (mem(fx, x), mem(fx, y));
             let d = dest(fx, ret);
             for half in 0..ret.layout().size.bytes() as i64 / 16 {
@@ -4231,7 +4231,7 @@ fn codegen_x86_intrinsic_call<'tcx>(
             let imm = imm.load_scalar(fx);
             let imm = fx.bcx.int_cast(imm, Type::I32, false);
             // Mode index 0..4 into `modes`; with imm[2] set, 0 (nearest even).
-            let mode = match const_int_operand(&fx.bcx.func, imm) {
+            let mode = match const_int_operand(fx.bcx.func, imm) {
                 Some(i) => Err(if i & 4 != 0 { 0 } else { (i & 3) as usize }),
                 None => {
                     let low = fx.bcx.band_imm(imm, 3);
@@ -4485,7 +4485,7 @@ fn codegen_x86_pcmpstr<'tcx>(
     let arg = |fx: &mut FunctionCx<'_, '_, 'tcx>, i: usize| codegen_operand(fx, &args[i].node);
     let (ia, ib, iimm) = if explicit { (0, 2, 4) } else { (0, 1, 2) };
     let imm = arg(fx, iimm).load_scalar(fx);
-    let Some(imm) = const_int_operand(&fx.bcx.func, imm).map(|v| v as u8) else {
+    let Some(imm) = const_int_operand(fx.bcx.func, imm).map(|v| v as u8) else {
         fx.tcx.dcx().span_fatal(span, "SSE4.2 string compare control must be an immediate byte");
     };
     let (a, b) = (arg(fx, ia).load_scalar(fx), arg(fx, ib).load_scalar(fx));
@@ -4831,6 +4831,7 @@ mod x86_cpuid_tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
 
+        #[cfg_attr(not(any(target_arch = "x86_64", all(target_os = "macos", target_arch = "aarch64"))), allow(unused_mut))]
         let mut run_args = vec!["--assert-forge-mask"];
         #[cfg(target_arch = "x86_64")]
         {

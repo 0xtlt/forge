@@ -698,7 +698,7 @@ fn aarch64_cfi(enc: u32, prologue_offset: u32) -> Option<Vec<u8>> {
         0x0400_0000 => {}
         _ => return None,
     }
-    if prologue_offset % CODE_ALIGN as u32 != 0 {
+    if !prologue_offset.is_multiple_of(CODE_ALIGN as u32) {
         return None;
     }
     cfa_advance_loc(&mut out, prologue_offset / CODE_ALIGN as u32);

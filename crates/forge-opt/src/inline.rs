@@ -960,7 +960,8 @@ pub fn optimize_module_staged(m: &mut Module, level: OptLevel, after_inline: Opt
                 .filter_map(|(id, b)| b.as_mut().map(|f| Mutex::new(Some((id, f)))))
                 .collect();
             let ns = slots.len();
-            let results: Vec<Mutex<Option<(usize, Vec<FuncId>, Vec<FuncId>, Vec<usize>)>>> =
+            type ScanResult = (usize, Vec<FuncId>, Vec<FuncId>, Vec<usize>);
+            let results: Vec<Mutex<Option<ScanResult>>> =
                 (0..ns).map(|_| Mutex::new(None)).collect();
             let next = std::sync::atomic::AtomicUsize::new(0);
             forge_ir::threads::run(scan_threads, || {
@@ -4658,6 +4659,7 @@ fn inline_call_ex(
     // Pass 2: remap operands directly into `f.pool` (specializing on whether
     // `callee` has aliases so compacted callees skip `callee.resolve`).
     #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
     fn remap_cloned_inst<const HAS_ALIASES: bool>(
         f: &mut Function,
         callee: &Function,
@@ -4921,7 +4923,9 @@ fn reachable(m: &Module) -> (BitSet, BitSet) {
     // Parallel pre-extraction of per-function symbol references when the module
     // is large enough; the BFS itself then only touches compact adjacency lists.
     let threads = forge_ir::threads::limit().min(nf / 64 + 1);
-    let body_refs: Option<Vec<(SmallVec<[u32; 8]>, SmallVec<[u32; 4]>)>> = if threads > 1 && nf >= 128 {
+    type BodyRefs = (SmallVec<[u32; 8]>, SmallVec<[u32; 4]>);
+    type BodyRefEntry = (usize, SmallVec<[u32; 8]>, SmallVec<[u32; 4]>);
+    let body_refs: Option<Vec<BodyRefs>> = if threads > 1 && nf >= 128 {
         let mut live_ids: Vec<usize> = Vec::with_capacity(nf);
         for (i, b) in m.bodies.iter().enumerate() {
             if b.is_some() {
@@ -4932,9 +4936,9 @@ fn reachable(m: &Module) -> (BitSet, BitSet) {
         if nl >= 128 {
             let eff_threads = threads.min(nl / 32 + 1);
             if eff_threads > 1 {
-                let mut refs: Vec<(SmallVec<[u32; 8]>, SmallVec<[u32; 4]>)> =
+                let mut refs: Vec<BodyRefs> =
                     vec![(SmallVec::new(), SmallVec::new()); nf];
-                let slots: Vec<Mutex<Vec<(usize, SmallVec<[u32; 8]>, SmallVec<[u32; 4]>)>>> =
+                let slots: Vec<Mutex<Vec<BodyRefEntry>>> =
                     (0..eff_threads).map(|_| Mutex::new(Vec::new())).collect();
                 let next_chunk = std::sync::atomic::AtomicUsize::new(0);
                 let chunk = nl.div_ceil(eff_threads);

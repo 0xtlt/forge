@@ -237,13 +237,14 @@ pub fn encode_binary_module(module: &Module) -> io::Result<Vec<u8>> {
     }
     let work: Vec<(FuncId, &Function)> = module.defined_funcs().collect();
     let n = work.len();
-    let encode_one = |f: &Function| -> io::Result<(Vec<FuncId>, Vec<DataId>, Vec<u8>)> {
+    type EncodedFunc = (Vec<FuncId>, Vec<DataId>, Vec<u8>);
+    let encode_one = |f: &Function| -> io::Result<EncodedFunc> {
         let (frefs, drefs) = collect_body_refs(f);
         let bytes = bincode::DefaultOptions::new().serialize(f).map_err(io::Error::other)?;
         Ok((frefs, drefs, bytes))
     };
-    let encoded: Vec<(Vec<FuncId>, Vec<DataId>, Vec<u8>)> = if n >= 128 && crate::threads::limit() > 1 {
-        let slots: Vec<std::sync::Mutex<Option<io::Result<(Vec<FuncId>, Vec<DataId>, Vec<u8>)>>>> =
+    let encoded: Vec<EncodedFunc> = if n >= 128 && crate::threads::limit() > 1 {
+        let slots: Vec<std::sync::Mutex<Option<io::Result<EncodedFunc>>>> =
             (0..n).map(|_| std::sync::Mutex::new(None)).collect();
         let next = AtomicUsize::new(0);
         crate::threads::run(n / 32 + 1, || {
@@ -586,7 +587,8 @@ pub fn encode_wire_module(module: &Module) -> io::Result<Vec<u8>> {
     let (decls_bytes, entries, blobs, total_bodies) = if n >= 64 && crate::threads::limit() > 1 {
         let chunks: Vec<&[(FuncId, &Function)]> = work.chunks(CHUNK_FUNCS).collect();
         let num_chunks = chunks.len();
-        let slots: Vec<std::sync::Mutex<Option<io::Result<(Vec<BinFuncEntry>, Vec<u8>)>>>> =
+        type EncodedChunk = (Vec<BinFuncEntry>, Vec<u8>);
+        let slots: Vec<std::sync::Mutex<Option<io::Result<EncodedChunk>>>> =
             (0..num_chunks).map(|_| std::sync::Mutex::new(None)).collect();
         let decls_slot: std::sync::Mutex<Option<Vec<u8>>> = std::sync::Mutex::new(None);
         // Task 0 encodes `module.decls` concurrently with the function chunks.
@@ -882,7 +884,8 @@ pub fn decode_wire_indexed_module(
         const CHUNK_FUNCS: usize = 32;
         let chunks: Vec<&[usize]> = live.chunks(CHUNK_FUNCS).collect();
         let num_chunks = chunks.len();
-        let slots: Vec<std::sync::Mutex<Option<io::Result<Vec<(FuncId, Function)>>>>> =
+        type DecodedChunk = Vec<(FuncId, Function)>;
+        let slots: Vec<std::sync::Mutex<Option<io::Result<DecodedChunk>>>> =
             (0..num_chunks).map(|_| std::sync::Mutex::new(None)).collect();
         let next = AtomicUsize::new(0);
         let decls = &index.decls;

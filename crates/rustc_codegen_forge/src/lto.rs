@@ -210,8 +210,8 @@ impl DylibExportFilter {
         self.match_exported_symbol(e, darwin, None)
     }
 
-    fn match_name(&self, canonical_name: &str, mut matched: Option<&mut [bool]>) -> bool {
-        match matched.as_deref_mut() {
+    fn match_name(&self, canonical_name: &str, matched: Option<&mut [bool]>) -> bool {
+        match matched {
             Some(hits) => {
                 let mut any = false;
                 for (p, hit) in self.patterns.iter().zip(hits.iter_mut()) {
@@ -1236,10 +1236,8 @@ fn parse_header(line: &str) -> Option<Header<'_>> {
         (Format::Wire, r)
     } else if let Some(r) = line.strip_prefix(MAGIC_BIN) {
         (Format::Bin, r)
-    } else if let Some(r) = line.strip_prefix(MAGIC) {
-        (Format::Text, r)
     } else {
-        return None;
+        (Format::Text, line.strip_prefix(MAGIC)?)
     };
     let mut fields = rest.strip_prefix(' ')?.split_ascii_whitespace();
     let private = fields.next()?.parse().ok()?;
@@ -4436,10 +4434,11 @@ fn main() {
                         .symbols::<MachHeader64<object::Endianness>, _>(endian, bin_bytes.as_slice())
                         .unwrap();
                     for nlist in table.iter() {
-                        if nlist.n_type() & N_STAB == 0 && (nlist.n_type() & N_TYPE) == N_SECT {
-                            if nlist.name(endian, table.strings()).ok() == Some(target.as_bytes()) {
-                                found_sect = Some(nlist.n_sect() as usize);
-                            }
+                        if nlist.n_type() & N_STAB == 0
+                            && (nlist.n_type() & N_TYPE) == N_SECT
+                            && nlist.name(endian, table.strings()).ok() == Some(target.as_bytes())
+                        {
+                            found_sect = Some(nlist.n_sect() as usize);
                         }
                     }
                 }
@@ -4729,10 +4728,11 @@ fn main() {
                     .symbols::<MachHeader64<object::Endianness>, _>(endian, dylib_bytes.as_slice())
                     .unwrap();
                 for nlist in table.iter() {
-                    if nlist.n_type() & N_STAB == 0 && (nlist.n_type() & N_TYPE) == N_SECT {
-                        if nlist.name(endian, table.strings()).ok() == Some(b"_pgo_plugin_entry") {
-                            entry_sect = Some(nlist.n_sect() as usize);
-                        }
+                    if nlist.n_type() & N_STAB == 0
+                        && (nlist.n_type() & N_TYPE) == N_SECT
+                        && nlist.name(endian, table.strings()).ok() == Some(b"_pgo_plugin_entry")
+                    {
+                        entry_sect = Some(nlist.n_sect() as usize);
                     }
                 }
             }

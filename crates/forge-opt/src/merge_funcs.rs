@@ -30,9 +30,10 @@ pub(crate) fn dedup_anon_data(m: &mut Module) {
     };
     let mut canon: Vec<u32> = (0..nd as u32).collect();
     let mut any = false;
+    type DataKey<'a> = (&'a [u8], u32, SmallVec<[(u32, Symbol, i64); 4]>);
     // Iterate to a fixed point (usually 2 rounds: leaf strings, then Location/slices referencing them).
     for _ in 0..4 {
-        let mut seen: FxHashMap<(&[u8], u32, SmallVec<[(u32, Symbol, i64); 4]>), u32> =
+        let mut seen: FxHashMap<DataKey<'_>, u32> =
             FxHashMap::with_capacity_and_hasher(nd, Default::default());
         let mut round_changed = false;
         for i in 0..nd {
@@ -446,7 +447,8 @@ fn merge_shared_callees_with_uses(m: &mut Module, cached_uses: Option<Uses>, all
             let ncalls = rep_sk.calls.len();
             let nconsts = rep_sk.consts.len();
             let mut group_si = vec![rep_si];
-            let mut best: (isize, usize, Vec<SmallVec<[usize; 2]>>, Vec<SmallVec<[usize; 2]>>) = (0, 0, Vec::new(), Vec::new());
+            type ParamCandidate = (isize, usize, Vec<SmallVec<[usize; 2]>>, Vec<SmallVec<[usize; 2]>>);
+            let mut best: ParamCandidate = (0, 0, Vec::new(), Vec::new());
             for j in k + 1..bucket.len() {
                 if done[j] {
                     continue;
@@ -752,6 +754,8 @@ enum SkelArg {
     Const(Type),
 }
 
+type SwitchSkel = ((u32, u32), Vec<(u64, u32, u32)>);
+
 struct Skeleton {
     hash: u64,
     block_shapes: Vec<(SmallVec<[Type; 4]>, u32)>,
@@ -760,7 +764,7 @@ struct Skeleton {
     /// Extra structural data for `CallIndirect` sigs, blanked `Call` sigs, and `Switch` tables.
     sigs: Vec<Signature>,
     call_meta: Vec<(Signature, bool, bool)>,
-    switches: Vec<((u32, u32), Vec<(u64, u32, u32)>)>,
+    switches: Vec<SwitchSkel>,
     /// Original instruction for each skeleton op.
     insts: Vec<Inst>,
     /// Per `SkelArg::Const` in order: `(skel_op_idx, arg_idx_within_op, data, ty)`.
@@ -975,7 +979,8 @@ impl Uses {
             }
         } else {
             let chunk = nf.div_ceil(threads);
-            let partials: Vec<std::sync::Mutex<Option<(Vec<usize>, Vec<usize>, Vec<usize>, Vec<usize>, Vec<usize>)>>> =
+            type UsagePartial = (Vec<usize>, Vec<usize>, Vec<usize>, Vec<usize>, Vec<usize>);
+            let partials: Vec<std::sync::Mutex<Option<UsagePartial>>> =
                 (0..threads).map(|_| std::sync::Mutex::new(None)).collect();
             let next_chunk = AtomicUsize::new(0);
             let cold_ref = &cold_func;
@@ -1315,6 +1320,10 @@ fn merge_parameterized_with_uses(m: &mut Module, allow_warm: bool) -> (bool, Use
     (changed, uses)
 }
 
+type ParamArgs = SmallVec<[(InstData, Type); MAX_EXTRA]>;
+type DeferredThunk = (FuncId, FuncId, ParamArgs, Vec<Type>, (Option<bool>, forge_ir::StackProtector));
+
+#[allow(clippy::too_many_arguments)]
 fn prepare_parameterized(
     m: &mut Module,
     group: &[FuncId],
@@ -1322,8 +1331,8 @@ fn prepare_parameterized(
     skels: &[(FuncId, Skeleton)],
     param_slots: &[SmallVec<[usize; 2]>],
     referenced: &BitSet,
-    call_rewrites: &mut FxHashMap<FuncId, (FuncId, SmallVec<[(InstData, Type); MAX_EXTRA]>)>,
-    deferred_thunks: &mut Vec<(FuncId, FuncId, SmallVec<[(InstData, Type); MAX_EXTRA]>, Vec<Type>, (Option<bool>, forge_ir::StackProtector))>,
+    call_rewrites: &mut FxHashMap<FuncId, (FuncId, ParamArgs)>,
+    deferred_thunks: &mut Vec<DeferredThunk>,
 ) {
     let rep = group[0];
     let rep_sk = &skels[group_si[0]].1;

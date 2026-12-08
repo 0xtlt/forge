@@ -5773,20 +5773,22 @@ mod tests {
             if entry_cnt.is_some() {
                 lc.loop_pgo = vec![loop_cnt];
             }
-            let mut ec = EmitCtx::default();
-            ec.forward = vec![0, 1];
-            ec.loop_header_of = vec![NONE, 0];
-            ec.label_off = vec![0, 5];
-            ec.code = vec![0x90; 16];
-            ec.fixups = vec![Fixup {
-                at: 10,
-                label: 1,
-                target: NONE,
-                jt_base: NONE,
-                ord: 0,
-                src_block: 0,
-                kind: FixKind::Rel8,
-            }];
+            let mut ec = EmitCtx {
+                forward: vec![0, 1],
+                loop_header_of: vec![NONE, 0],
+                label_off: vec![0, 5],
+                code: vec![0x90; 16],
+                fixups: vec![Fixup {
+                    at: 10,
+                    label: 1,
+                    target: NONE,
+                    jt_base: NONE,
+                    ord: 0,
+                    src_block: 0,
+                    kind: FixKind::Rel8,
+                }],
+                ..Default::default()
+            };
             align_loops(&lc, &mut ec, &mut [], 0)
         };
         assert_eq!(run(Some(0), 0), 0);

@@ -631,11 +631,9 @@ fn try_build_region(
                 if !seen_in.insert(rv) {
                     return;
                 }
-                if let Some(def_data) = f.value_inst_data(rv) {
-                    if is_rematerializable(def_data) {
-                        remats.push(rv);
-                        return;
-                    }
+                if let Some(def_data) = f.value_inst_data(rv) && is_rematerializable(def_data) {
+                    remats.push(rv);
+                    return;
                 }
                 if !is_outline_param_type(f.value_type(rv)) {
                     bad_param = true;
@@ -679,13 +677,15 @@ fn try_build_region(
 
 fn build_cold_function(f: &Function, plan: &RegionPlan, cold_name: &str) -> (Function, Signature, bool) {
     let ptr_ty = f.ptr_ty();
-    let mut sig = Signature::default();
-    sig.params = plan
-        .live_ins
-        .iter()
-        .map(|&v| AbiParam::new(f.value_type(v)))
-        .chain(plan.shared_slots.iter().map(|_| AbiParam::new(ptr_ty)))
-        .collect();
+    let mut sig = Signature {
+        params: plan
+            .live_ins
+            .iter()
+            .map(|&v| AbiParam::new(f.value_type(v)))
+            .chain(plan.shared_slots.iter().map(|_| AbiParam::new(ptr_ty)))
+            .collect(),
+        ..Signature::default()
+    };
     match plan.exit {
         ExitKind::Return => {
             sig.returns = f.sig.returns.clone();

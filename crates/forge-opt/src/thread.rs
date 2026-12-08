@@ -1788,9 +1788,6 @@ fn lift_constants(f: &mut Function, b: Block, entry: Block) -> bool {
     true
 }
 
-/// Returns `Some(true)` if a block was threaded, `Some(false)` if a
-/// candidate was rejected (marked in `skip`), `None` if nothing is left.
-
 fn uext_source(f: &Function, mut v: Value) -> Value {
     for _ in 0..4 {
         let Some(&InstData::Unary { op: UnaryOp::Uext, arg, .. }) = f.value_inst_data(v) else { break };
@@ -1966,6 +1963,8 @@ fn thread_target(f: &Function, b: Block, term: Inst, body: &[Inst], cond: Value,
     }
 }
 
+/// Returns `Some(true)` if a block was threaded, `Some(false)` if a
+/// candidate was rejected (marked in `skip`), `None` if nothing is left.
 fn thread_one(
     f: &mut Function,
     skip: &mut BitSet,

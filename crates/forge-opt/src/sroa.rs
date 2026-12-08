@@ -661,7 +661,8 @@ fn split_wide_const_stores(f: &mut Function, an: &Analysis, regions: &[Option<Bi
             _ => None,
         }
     };
-    let mut plan: Vec<(Inst, u128, Vec<(i64, Type)>)> = Vec::new();
+    type StoreSplit = (Inst, u128, Vec<(i64, Type)>);
+    let mut plan: Vec<StoreSplit> = Vec::new();
     for (si, su) in an.slots.iter().enumerate() {
         if su.bad || regions[si].is_some() || !su.memops.is_empty() || f.slots[si].size > 128 || su.accesses.len() < 2 {
             continue;
@@ -907,7 +908,11 @@ impl Drop for Kept {
         const MAX: usize = 1 << 16;
         fn trim<T>(v: &mut Vec<T>) {
             if v.capacity() > MAX {
-                *v = Vec::new();
+                // Drop oversized scratch buffer instead of retaining its capacity in TLS.
+                #[allow(clippy::new_instead_of_clear)]
+                {
+                    *v = Vec::new();
+                }
             } else {
                 v.clear();
             }

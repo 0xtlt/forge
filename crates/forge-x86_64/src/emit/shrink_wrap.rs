@@ -116,13 +116,15 @@ fn rewrite_amode(mem: &mut AMode, callee_saved: PRegSet, alias: &AliasMap, defer
     }
 }
 
+type GuardTemps<'a> = (&'a mut PRegSet, &'a PRegSet, &'a mut Vec<PReg>, &'a mut AliasMap, &'a mut Vec<DeferredOp>);
+
 fn rewrite_pre_inst(
     mi: &mut MInst,
     infos: &[CallInfo],
     callee_saved: PRegSet,
     alias: &mut AliasMap,
     deferred_only: PRegSet,
-    mut guard_temps: Option<(&mut PRegSet, &PRegSet, &mut Vec<PReg>, &mut AliasMap, &mut Vec<DeferredOp>)>,
+    mut guard_temps: Option<GuardTemps<'_>>,
 ) -> bool {
     match mi {
         MInst::Call { .. }
@@ -161,10 +163,10 @@ fn rewrite_pre_inst(
                 return false;
             }
         }
-        MInst::Ret { info } => {
-            if infos[*info as usize].uses.iter().any(|p| is_forbidden_reg(p, callee_saved) || deferred_only.contains(p)) {
-                return false;
-            }
+        MInst::Ret { info }
+            if infos[*info as usize].uses.iter().any(|p| is_forbidden_reg(p, callee_saved) || deferred_only.contains(p)) =>
+        {
+            return false;
         }
         _ => {}
     }
@@ -276,6 +278,7 @@ fn rewrite_pre_inst(
     true
 }
 
+#[allow(clippy::too_many_arguments)]
 fn analyze_guard_block(
     lc: &LowerCtx,
     li: usize,
@@ -430,6 +433,7 @@ fn analyze_guard_block(
     Some(PreBlock { orig_li: li, emit_label, edits: pre_edits, insts: pre_insts })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn analyze_ret_block(
     lc: &LowerCtx,
     li: usize,
@@ -537,9 +541,9 @@ fn block_ret_candidate(lc: &LowerCtx, li: usize, edits: &[Edit], remat_def: &[u3
         }
         let mut bad = false;
         mi.visit_operands(&lc.call_infos, &mut |r, kind| {
-            if r.is_virtual() {
-                bad = true;
-            } else if matches!(kind, OperandKind::Def | OperandKind::EarlyDef) && is_forbidden_reg(r.to_preg(), callee_saved) {
+            if r.is_virtual()
+                || (matches!(kind, OperandKind::Def | OperandKind::EarlyDef) && is_forbidden_reg(r.to_preg(), callee_saved))
+            {
                 bad = true;
             }
         });

@@ -1032,7 +1032,8 @@ fn solve_module_with_threads(bodies: &[Option<Function>], decls: &ModuleDecls, t
         // lattice, only callers of functions whose summary changed from `top`
         // can change in subsequent rounds.
         let init_cur = &cur;
-        let round1: Vec<std::sync::Mutex<Option<(Option<Summary>, Vec<u32>)>>> =
+        type Round1Result = (Option<Summary>, Vec<u32>);
+        let round1: Vec<std::sync::Mutex<Option<Round1Result>>> =
             (0..nd).map(|_| std::sync::Mutex::new(None)).collect();
         let next = std::sync::atomic::AtomicUsize::new(0);
         forge_ir::threads::run(threads, || {

@@ -134,13 +134,15 @@ fn remat_inst_frame_free(mi: MInst, infos: &[CallInfo], callee_saved: PRegSet) -
 ///
 /// When `guard_temps` is `None` (early-return block), writing a caller-saved
 /// register is allowed and clears any alias reading from it.
+type GuardTemps<'a> = (&'a mut PRegSet, &'a PRegSet, &'a mut Vec<PReg>, &'a mut AliasMap, &'a mut Vec<DeferredOp>);
+
 fn rewrite_pre_inst(
     mi: &mut MInst,
     infos: &[CallInfo],
     callee_saved: PRegSet,
     alias: &mut AliasMap,
     deferred_only: PRegSet,
-    mut guard_temps: Option<(&mut PRegSet, &PRegSet, &mut Vec<PReg>, &mut AliasMap, &mut Vec<DeferredOp>)>,
+    mut guard_temps: Option<GuardTemps<'_>>,
 ) -> bool {
     match mi {
         MInst::Call { .. }
@@ -192,10 +194,10 @@ fn rewrite_pre_inst(
                 }
             }
         }
-        MInst::Ret { info } => {
-            if infos[*info as usize].uses.iter().any(|p| is_forbidden_reg(p, callee_saved) || deferred_only.contains(p)) {
-                return false;
-            }
+        MInst::Ret { info }
+            if infos[*info as usize].uses.iter().any(|p| is_forbidden_reg(p, callee_saved) || deferred_only.contains(p)) =>
+        {
+            return false;
         }
         _ => {}
     }
@@ -312,6 +314,7 @@ fn rewrite_pre_inst(
 /// Try to emit guard block `li` before the prologue, sinking pure callee-save
 /// moves / spills / constants / `StackAddr` into `deferred` and rewriting uses
 /// through `alias`.
+#[allow(clippy::too_many_arguments)]
 fn analyze_guard_block(
     lc: &LowerCtx,
     li: usize,
@@ -566,6 +569,7 @@ fn analyze_guard_block(
 /// Verify and rewrite an early-return block `li` under the incoming `alias` /
 /// `deferred_only` state. Returns the rewritten `PreBlock` and the outgoing
 /// `alias` state (for multi-block early-return paths).
+#[allow(clippy::too_many_arguments)]
 fn analyze_ret_block(
     lc: &LowerCtx,
     li: usize,
@@ -685,9 +689,9 @@ fn block_ret_candidate(lc: &LowerCtx, li: usize, edits: &[Edit], remat_def: &[u3
         }
         let mut bad = false;
         mi.visit_operands_ref(&lc.call_infos, |r, kind| {
-            if r.is_virtual() {
-                bad = true;
-            } else if matches!(kind, OperandKind::Def | OperandKind::EarlyDef) && is_forbidden_reg(r.to_preg(), callee_saved) {
+            if r.is_virtual()
+                || (matches!(kind, OperandKind::Def | OperandKind::EarlyDef) && is_forbidden_reg(r.to_preg(), callee_saved))
+            {
                 bad = true;
             }
         });

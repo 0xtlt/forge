@@ -1064,7 +1064,8 @@ pub(crate) fn run_with(m: &mut Module, level: OptLevel, budget: Budget, win64: b
             clean_pair(item);
         }
     } else {
-        let slots: Vec<std::sync::Mutex<Option<(usize, FuncId, Function, Function, bool)>>> =
+        type CleanWorkItem = (usize, FuncId, Function, Function, bool);
+        let slots: Vec<std::sync::Mutex<Option<CleanWorkItem>>> =
             work.into_iter().map(|w| std::sync::Mutex::new(Some(w))).collect();
         let next = std::sync::atomic::AtomicUsize::new(0);
         forge_ir::threads::run(wthreads, || {

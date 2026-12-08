@@ -1711,7 +1711,7 @@ data @u local rodata align 1 = "de"
         // 2 range pairs (hot, cold) + (0, 0) terminator = 3 * 16 = 48 bytes.
         let rdata = ranges_sec.data().unwrap();
         assert_eq!(rdata.len(), 48);
-        let words: Vec<u64> = rdata.chunks_exact(8).map(|c| u64::from_le_bytes(c.try_into().unwrap())).collect();
+        let words: Vec<u64> = rdata.as_chunks::<8>().0.iter().copied().map(u64::from_le_bytes).collect();
         assert_eq!(
             words,
             vec![

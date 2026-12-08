@@ -663,9 +663,10 @@ fn folded_aliases(crate_info: &CrateInfo, compiled_modules: &CompiledModules) ->
         (aliases, local_hashes)
     };
 
-    let results: Vec<(Vec<Vec<u8>>, Set<u64>)> = if inputs.len() >= 2 && forge_ir::threads::limit() > 1 {
+    type ScanResult = (Vec<Vec<u8>>, Set<u64>);
+    let results: Vec<ScanResult> = if inputs.len() >= 2 && forge_ir::threads::limit() > 1 {
         let n = inputs.len();
-        let slots: Vec<std::sync::Mutex<Option<(Vec<Vec<u8>>, Set<u64>)>>> =
+        let slots: Vec<std::sync::Mutex<Option<ScanResult>>> =
             (0..n).map(|_| std::sync::Mutex::new(None)).collect();
         let next = AtomicUsize::new(0);
         forge_ir::threads::run(n, || loop {

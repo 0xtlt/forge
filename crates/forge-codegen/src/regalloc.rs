@@ -538,6 +538,7 @@ impl BlockPredecessors<'_> {
 /// What the registers mirror at the start of every block: what they mirror
 /// at the end of each of its predecessors (the entry block starts with
 /// nothing). `None` when the facts did not settle in a few rounds.
+#[allow(clippy::too_many_arguments)]
 fn mirrors_at_block_starts(
     f: &RaFunc,
     env: &RegEnv,

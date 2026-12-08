@@ -597,6 +597,7 @@ fn emit_hex8(
 
 /// Emits the self-contained zero-LLVM `.fprof` flush function and process-exit
 /// registration hook directly into `module`.
+#[allow(clippy::too_many_arguments)]
 fn emit_pgo_runtime(
     module: &mut Module,
     target: PgoTarget,
@@ -1531,7 +1532,7 @@ pub fn peel_hot_switches_func(f: &mut Function) -> bool {
         if !ty.is_int() || ty.bits() > 64 {
             continue;
         }
-        let ty_mask = ty.mask() as u64;
+        let ty_mask = ty.mask();
         let sw = f.switches[table.index()].clone();
         // Small switches (< 4 cases) already lower to direct compare chains.
         if sw.cases.len() < 4 {

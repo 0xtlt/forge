@@ -1014,7 +1014,7 @@ impl<'a> TaintWalk<'a> {
         mut taint: Vec<u32>,
         mut seen: Vec<bool>,
         mut entry_cap: Vec<u32>,
-    ) -> Result<TaintWalk<'a>, (Vec<u32>, u32, Vec<(Inst, u32)>, Vec<bool>, Vec<u32>)> {
+    ) -> Result<TaintWalk<'a>, TaintWalkResult> {
         let Some(&entry) = rpo.first() else {
             taint.clear();
             return Err((taint, u32::MAX, Vec::new(), seen, entry_cap));
@@ -1270,7 +1270,7 @@ impl<'a> TaintWalk<'a> {
     }
 
     /// The rounds after the first one (made by the caller), and the result.
-    fn finish<const RESOLVED: bool>(mut self, f: &Function, rpo: &[Block]) -> (Vec<u32>, u32, Vec<(Inst, u32)>, Vec<bool>, Vec<u32>) {
+    fn finish<const RESOLVED: bool>(mut self, f: &Function, rpo: &[Block]) -> TaintWalkResult {
         for round in 0.. {
             if round == 16 {
                 return (Vec::new(), u32::MAX, Vec::new(), self.seen, self.entry_cap);
@@ -1294,10 +1294,23 @@ impl<'a> TaintWalk<'a> {
     }
 }
 
+type TaintWalkResult = (Vec<u32>, u32, Vec<(Inst, u32)>, Vec<bool>, Vec<u32>);
+
+type SlotFlowResult = (
+    Vec<(StackSlot, u32)>,
+    Vec<u32>,
+    u32,
+    Vec<(u32, u32)>,
+    Vec<(Inst, u32)>,
+    Vec<(Inst, u32)>,
+    Vec<u32>,
+);
+
 /// Disqualifies any `root[v] = r` whose dynamic `iadd`/`isub` offset operand
 /// is tainted by `r` (such as `p + (other - p_copy)` after `p` was captured or
 /// laundered) or untracked when `r` may have been captured, and propagates
 /// `ROOT_MIXED` through derived values and block params.
+#[allow(clippy::too_many_arguments)]
 fn sanitize_roots_with_taint<const RESOLVED: bool>(
     f: &Function,
     rpo: &[Block],
@@ -1325,7 +1338,7 @@ fn sanitize_roots_with_taint<const RESOLVED: bool>(
             if bit == 0 {
                 return true;
             }
-            taint.get(off.index()).map_or(true, |&t| t & bit != 0)
+            taint.get(off.index()).is_none_or(|&t| t & bit != 0)
         } else {
             let slot = StackSlot::new((rv & !ROOT_SLOT_BASE) as usize);
             if !captured.contains(slot.index()) {
@@ -1335,7 +1348,7 @@ fn sanitize_roots_with_taint<const RESOLVED: bool>(
             if bit == 0 || slot_leaked & bit != 0 {
                 return true;
             }
-            slot_taint.get(off.index()).map_or(true, |&t| t & bit != 0)
+            slot_taint.get(off.index()).is_none_or(|&t| t & bit != 0)
         }
     };
     let mut mixed_any = false;
@@ -1417,6 +1430,7 @@ fn sanitize_roots_with_taint<const RESOLVED: bool>(
 /// an in-bounds pointer null check, `fcmp`, `brif`, `select` condition, or
 /// `switch`), so a dynamic offset could be reconstructed bit-by-bit without
 /// direct dataflow taint.
+#[allow(clippy::too_many_arguments)]
 fn compute_slot_flow<const RESOLVED: bool>(
     f: &Function,
     rpo: &[Block],
@@ -1426,7 +1440,7 @@ fn compute_slot_flow<const RESOLVED: bool>(
     mut slot_taint: Vec<u32>,
     mut entry_cap: Vec<u32>,
     seen: &mut Vec<bool>,
-) -> (Vec<(StackSlot, u32)>, Vec<u32>, u32, Vec<(u32, u32)>, Vec<(Inst, u32)>, Vec<(Inst, u32)>, Vec<u32>) {
+) -> SlotFlowResult {
     let mut slot_cap_bit: Vec<(StackSlot, u32)> = Vec::new();
     for s in captured.iter().take(32) {
         let k = slot_cap_bit.len();
@@ -1441,7 +1455,7 @@ fn compute_slot_flow<const RESOLVED: bool>(
     };
     let root_slot_bit = |v: Value| -> u32 {
         let rv = root.get(res::<RESOLVED>(f, v).index()).copied().unwrap_or(ROOT_NONE);
-        if rv >= ROOT_SLOT_BASE && rv < ROOT_MIXED {
+        if (ROOT_SLOT_BASE..ROOT_MIXED).contains(&rv) {
             bit_of(StackSlot::new((rv & !ROOT_SLOT_BASE) as usize))
         } else {
             0
@@ -3005,7 +3019,7 @@ impl AliasInfo {
     #[inline]
     fn slot_root_of(&self, v: Value) -> Option<StackSlot> {
         let r = self.root_of(v);
-        (r >= ROOT_SLOT_BASE && r < ROOT_MIXED).then(|| StackSlot::new((r & !ROOT_SLOT_BASE) as usize))
+        (ROOT_SLOT_BASE..ROOT_MIXED).contains(&r).then(|| StackSlot::new((r & !ROOT_SLOT_BASE) as usize))
     }
 
     /// `x` is cleanly based on a `noalias` param, and `y` is neither computed
@@ -3036,12 +3050,11 @@ impl AliasInfo {
                         return false;
                     }
                 }
-                (Base::Val(x), Base::Val(y)) => {
+                (Base::Val(x), Base::Val(y))
                     if self.slot_root_of(x).is_some_and(|s| pre_cap_apart(s, y))
-                        || self.slot_root_of(y).is_some_and(|s| pre_cap_apart(s, x))
-                    {
-                        return false;
-                    }
+                        || self.slot_root_of(y).is_some_and(|s| pre_cap_apart(s, x)) =>
+                {
+                    return false;
                 }
                 _ => {}
             }
@@ -3060,7 +3073,7 @@ impl AliasInfo {
         if ex & bit == 0 {
             return false;
         }
-        self.slot_mid_cap.binary_search_by_key(&at, |x| x.0).ok().map_or(true, |k| self.slot_mid_cap[k].1 & bit != 0)
+        self.slot_mid_cap.binary_search_by_key(&at, |x| x.0).ok().is_none_or(|k| self.slot_mid_cap[k].1 & bit != 0)
     }
 
     /// Bit of a captured stack slot in `slot_taint`, or 0 if not tracked.
@@ -3154,7 +3167,7 @@ impl AliasInfo {
         if bit == 0 || self.slot_call_post_cap(call) & bit != 0 {
             return false;
         }
-        let tainted = |a: Value| self.slot_taint.get(f.resolve(a).index()).map_or(true, |&t| t & bit != 0);
+        let tainted = |a: Value| self.slot_taint.get(f.resolve(a).index()).is_none_or(|&t| t & bit != 0);
         match *f.inst(call) {
             InstData::Call { callee, args } => {
                 let sum = crate::fnattr::summary_of(cx, callee);

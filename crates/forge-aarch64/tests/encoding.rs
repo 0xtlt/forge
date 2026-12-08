@@ -2549,8 +2549,10 @@ fn is_stp_q(w: u32) -> bool {
     w & 0xffc0_0000 == 0xad00_0000
 }
 
+type ZeroFieldCase = (&'static str, Vec<i64>, &'static str, Vec<i64>, bool);
+
 /// The cases of `zero_fields`: (name, first, mid, rest, slot).
-fn zero_field_cases() -> Vec<(&'static str, Vec<i64>, &'static str, Vec<i64>, bool)> {
+fn zero_field_cases() -> Vec<ZeroFieldCase> {
     let span = |lo: i64, hi: i64| (lo..hi).step_by(8).collect::<Vec<i64>>();
     vec![
         // 64 bytes out of order, arithmetic between.

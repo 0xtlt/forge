@@ -54,7 +54,7 @@ jobs:
         run: cargo test --workspace --locked
 
       - name: cargo clippy
-        run: cargo clippy --workspace --all-targets --locked
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
       - name: Build the release backend for the wasm end-to-end tests
         run: cargo build --release --locked -p rustc_codegen_forge --target-dir target-plugin
@@ -169,7 +169,7 @@ jobs:
 
       - name: cargo clippy
         shell: bash
-        run: cargo clippy --workspace --all-targets --locked
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
       - name: Compare Forge with LLVM (scripts/windows/test-x64.ps1)
         shell: pwsh

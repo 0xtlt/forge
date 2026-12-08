@@ -373,8 +373,8 @@ impl PgoProfile {
 
         let counters_raw = &bytes[meta_end..counters_end];
         let mut all_counters = Vec::with_capacity(total_counters);
-        for chunk in counters_raw.chunks_exact(8) {
-            all_counters.push(u64::from_le_bytes(chunk.try_into().unwrap()));
+        for &chunk in counters_raw.as_chunks::<8>().0 {
+            all_counters.push(u64::from_le_bytes(chunk));
         }
 
         let trailer = &bytes[counters_end..expected_len];
