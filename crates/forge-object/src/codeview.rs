@@ -253,8 +253,10 @@ fn full_path(dir: &str, name: &str) -> String {
             "." => {}
             "" if !parts.is_empty() => {}
             ".." if parts.last().is_some_and(|p| !p.is_empty() && *p != "..") => {
-                // Nothing is above the root.
-                if !parts.last().unwrap().ends_with(':') {
+                // Nothing is above a drive or UNC share root.
+                let drive_root = parts.last().unwrap().ends_with(':');
+                let unc_root = !lead.is_empty() && parts.len() <= 2;
+                if !drive_root && !unc_root {
                     parts.pop();
                 }
             }
@@ -360,6 +362,9 @@ mod tests {
         assert_eq!(full_path(dir, r"C:\rust\library\core\src\fmt\mod.rs"), r"C:\rust\library\core\src\fmt\mod.rs");
         assert_eq!(full_path(dir, "C:/rust//core/src/hint.rs"), r"C:\rust\core\src\hint.rs");
         assert_eq!(full_path(dir, r"\\server\share\x.rs"), r"\\server\share\x.rs");
+        assert_eq!(full_path(dir, r"\\server\share\..\x.rs"), r"\\server\share\x.rs");
+        assert_eq!(full_path(dir, r"\\server\share\dir\..\..\x.rs"), r"\\server\share\x.rs");
+        assert_eq!(full_path(dir, r"\\server\..\x.rs"), r"\\server\x.rs");
         assert_eq!(full_path("", r"src\main.rs"), r"src\main.rs");
         assert_eq!(full_path(r"C:\", r"..\x.rs"), r"C:\x.rs");
         // Unix paths (a remapped prefix) are kept.
