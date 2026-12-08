@@ -378,7 +378,7 @@ pub(crate) fn emit(
         obj.add_relocation(info_sec, Relocation { offset: at, symbol: sym, addend, flags: abs(64) }).map_err(err)?;
     }
     if !macho {
-        // Section offsets are relocated on ELF and COFF (the linker
+        // Section offsets are relocated on ELF (the linker
         // concatenates the sections); Mach-O keeps them as written.
         let a = obj.section_symbol(abbrev_sec);
         let l = obj.section_symbol(line_sec);
