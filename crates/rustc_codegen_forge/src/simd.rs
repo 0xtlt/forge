@@ -4083,6 +4083,53 @@ fn codegen_x86_sha512<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, rest: &str, args:
     finish_dest(fx, d);
 }
 
+/// IFMA `vpmadd52{l,h}uq` (AVX512-IFMA and AVX-IFMA): per qword, multiply the
+/// low 52 bits of the second and third operands and add the low (`high` =
+/// false) or high 52 bits of the 104-bit product to the first operand.
+fn codegen_x86_madd52<'tcx>(
+    fx: &mut FunctionCx<'_, '_, 'tcx>,
+    high: bool,
+    width: &str,
+    args: &[Spanned<Operand<'tcx>>],
+    ret: CPlace<'tcx>,
+) {
+    let lanes: i64 = match width {
+        "128" => 2,
+        "256" => 4,
+        "512" => 8,
+        _ => crate::place::bug(format_args!("unknown vpmadd52 width {width}")),
+    };
+    let ptrs: Vec<Pointer> = (0..3)
+        .map(|i| {
+            let v = codegen_operand(fx, &args[i].node);
+            mem(fx, v)
+        })
+        .collect();
+    let mut out = Vec::with_capacity(lanes as usize);
+    for lane in 0..lanes {
+        let [z, x, y] = [0, 1, 2].map(|i| ptrs[i].offset_i64(fx, 8 * lane).load(fx, Type::I64, MemFlags::default()));
+        let mask = fx.bcx.iconst(Type::I64, (1 << 52) - 1);
+        let (x, y) = (fx.bcx.band(x, mask), fx.bcx.band(y, mask));
+        let lo = fx.bcx.imul(x, y);
+        let part = if high {
+            // Bits 103:52 of the product: (hi << 12) | (lo >> 52).
+            let hi = fx.bcx.binary(BinaryOp::Umulhi, x, y);
+            let (n12, n52) = (fx.bcx.iconst(Type::I64, 12), fx.bcx.iconst(Type::I64, 52));
+            let hi = fx.bcx.ishl(hi, n12);
+            let lo = fx.bcx.ushr(lo, n52);
+            fx.bcx.bor(hi, lo)
+        } else {
+            fx.bcx.band(lo, mask)
+        };
+        out.push(fx.bcx.iadd(z, part));
+    }
+    let d = dest(fx, ret);
+    for (i, v) in out.into_iter().enumerate() {
+        d.ptr.offset_i64(fx, 8 * i as i64).store(fx, v, MemFlags::default());
+    }
+    finish_dest(fx, d);
+}
+
 fn sha_not(fx: &mut FunctionCx<'_, '_, '_>, v: Value) -> Value {
     let ones = fx.bcx.iconst(Type::I32, -1);
     fx.bcx.bxor(v, ones)
@@ -4391,6 +4438,14 @@ fn codegen_x86_intrinsic_call<'tcx>(
     }
     if matches!(rest, "vsha512msg1" | "vsha512msg2" | "vsha512rnds2") {
         codegen_x86_sha512(fx, rest, args, ret);
+        return;
+    }
+    if let Some(width) = rest.strip_prefix("avx512.vpmadd52l.uq.") {
+        codegen_x86_madd52(fx, false, width, args, ret);
+        return;
+    }
+    if let Some(width) = rest.strip_prefix("avx512.vpmadd52h.uq.") {
+        codegen_x86_madd52(fx, true, width, args, ret);
         return;
     }
     if matches!(rest, "pclmulqdq" | "pclmulqdq.256" | "pclmulqdq.512") {
