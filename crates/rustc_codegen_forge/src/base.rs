@@ -799,7 +799,8 @@ pub(crate) fn debug_loc(mcx: &mut ModuleCx<'_>, span: Span) -> Option<(u32, u32,
         Ok(loc) => (loc.sf, Some(loc.line)),
         Err(empty_file) => (empty_file, None),
     };
-    let remapped = !mcx.tcx.sess.opts.remap_path_prefix.is_empty();
+    let remapped = !mcx.tcx.sess.opts.remap_path_prefix.is_empty()
+        || mcx.tcx.sess.opts.unstable_opts.remap_cwd_prefix.is_some();
     let file = *mcx.debug_files.entry(source.start_pos).or_insert_with(|| {
         // `--remap-path-prefix` decides, as with the other backends. Without
         // it the standard library's sources keep their local names.

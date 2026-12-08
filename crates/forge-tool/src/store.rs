@@ -3,6 +3,7 @@
 //! ```text
 //! <store>/v2/blobs/ab/<blake3>          one file per distinct output content
 //! <store>/v2/units/ab/<K1>/<K2>         manifest of one compiled unit
+//! <store>/v2/incr/ab/<K1>/<K2>          optional portable incremental session record
 //! <store>/v2/inflight/ab/<K1>.lock      in-flight single-flight compilation lock
 //! <store>/v2/stats.log                  one line per hit / stored unit
 //! <store>/v2/gc.lock                    shared by writers, exclusive for gc
@@ -36,7 +37,7 @@ use std::ffi::CString;
 use std::ffi::OsStr;
 use std::fmt::Write as _;
 use std::fs;
-use std::io::{self, Read, Seek, Write};
+use std::io::{self, BufRead, Read, Seek, Write};
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 use std::os::unix::ffi::OsStrExt;
 #[cfg(unix)]
@@ -103,8 +104,7 @@ pub enum RestorePolicy {
     /// (`nlink == 1`, so its `mtime` can be refreshed safely); fall back to
     /// single-pass copy+verify when `nlink > 1`.
     ExclusiveHardlinkOnly,
-    /// Never hardlink (e.g. C/C++ native object files).
-    #[cfg(unix)]
+    /// Never hardlink (e.g. C/C++ native object files or incremental session files).
     NoHardlink,
 }
 
@@ -977,6 +977,189 @@ pub struct Output {
     pub sha: String,
     pub size: u64,
     pub exec: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IncrementalFile {
+    /// Relative path inside `<crate_dir>/<session_dir>`.
+    pub name: String,
+    pub sha: String,
+    pub size: u64,
+}
+
+/// A portable finalized rustc incremental compilation session stored in
+/// `v2/incr/<ab>/<k1>/<k2>`, referencing blobs in `v2/blobs/`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IncrementalSession {
+    /// Crate-specific directory under `<incremental_dir>` (e.g. `foo-1r88w697il4xo`).
+    pub crate_dir: String,
+    /// Finalized session directory name (e.g. `s-<ts>-<id>-<hash>`).
+    pub session_dir: String,
+    /// Regular files inside `<crate_dir>/<session_dir>`, excluding `*.lock` and `*-working`.
+    pub files: Vec<IncrementalFile>,
+}
+
+const INCR_RECORD_HEADER: &str = "forge-incr\t1";
+
+impl IncrementalSession {
+    pub fn is_valid(&self) -> bool {
+        valid_single_component(&self.crate_dir)
+            && valid_single_component(&self.session_dir)
+            && is_finalized_session_name(&self.session_dir)
+            && !self.files.is_empty()
+            && self.files.iter().all(|f| {
+                valid_blob_id(&f.sha) && valid_rel_subpath(&f.name) && !f.name.ends_with(".lock")
+            })
+    }
+
+    pub fn to_text(&self) -> String {
+        let mut s = String::with_capacity(256 + self.files.len() * 100);
+        writeln!(s, "{INCR_RECORD_HEADER}").unwrap();
+        writeln!(s, "crate-dir\t{}", esc(&self.crate_dir)).unwrap();
+        writeln!(s, "session-dir\t{}", esc(&self.session_dir)).unwrap();
+        for f in &self.files {
+            writeln!(s, "file\t{}\t{}\t{}", f.sha, f.size, esc(&f.name)).unwrap();
+        }
+        writeln!(s, "end").unwrap();
+        s
+    }
+
+    pub fn parse(text: &str) -> Option<Self> {
+        let mut lines = text.lines();
+        if lines.next()? != INCR_RECORD_HEADER {
+            return None;
+        }
+        let mut crate_dir: Option<String> = None;
+        let mut session_dir: Option<String> = None;
+        let mut files: Vec<IncrementalFile> = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        let mut ended = false;
+        for line in lines {
+            let mut fields = line.split('\t');
+            match fields.next()? {
+                "crate-dir" => {
+                    if crate_dir.is_some() {
+                        return None;
+                    }
+                    let dir = unesc(fields.next()?);
+                    if !valid_single_component(&dir) {
+                        return None;
+                    }
+                    crate_dir = Some(dir);
+                }
+                "session-dir" => {
+                    if session_dir.is_some() {
+                        return None;
+                    }
+                    let dir = unesc(fields.next()?);
+                    if !valid_single_component(&dir) || !is_finalized_session_name(&dir) {
+                        return None;
+                    }
+                    session_dir = Some(dir);
+                }
+                "file" => {
+                    let sha = fields.next()?.to_string();
+                    let size = fields.next()?.parse().ok()?;
+                    let name = unesc(fields.next()?);
+                    if !valid_blob_id(&sha)
+                        || !valid_rel_subpath(&name)
+                        || name.ends_with(".lock")
+                        || !seen.insert(name.clone())
+                    {
+                        return None;
+                    }
+                    files.push(IncrementalFile { name, sha, size });
+                }
+                "end" => ended = true,
+                _ => return None,
+            }
+            if fields.next().is_some() {
+                return None;
+            }
+        }
+        if !ended || files.is_empty() {
+            return None;
+        }
+        Some(Self {
+            crate_dir: crate_dir?,
+            session_dir: session_dir?,
+            files,
+        })
+    }
+
+    pub fn into_blob_ids(self) -> Vec<String> {
+        self.files.into_iter().map(|f| f.sha).collect()
+    }
+}
+
+pub(crate) fn is_finalized_session_name(name: &str) -> bool {
+    name.starts_with("s-") && !name.ends_with(".lock") && !name.ends_with("-working")
+}
+
+/// Derives rustc's sibling lockfile name (`s-<ts>-<id>.lock`) for a finalized
+/// session directory (`s-<ts>-<id>-<hash>`).
+pub(crate) fn incremental_session_lock_name(session_dir: &str) -> Option<String> {
+    if !is_finalized_session_name(session_dir) {
+        return None;
+    }
+    let (prefix, hash) = session_dir.rsplit_once('-')?;
+    (!hash.is_empty() && prefix.starts_with("s-") && prefix[2..].contains('-'))
+        .then(|| format!("{prefix}.lock"))
+}
+
+/// Returns true if `crate_dir` already contains at least one finalized rustc
+/// incremental session directory (`s-<ts>-<id>-<hash>/`).
+pub(crate) fn has_finalized_incremental_session(crate_dir: &Path) -> bool {
+    let Ok(rd) = fs::read_dir(crate_dir) else { return false };
+    rd.flatten().any(|entry| {
+        entry.file_type().is_ok_and(|t| t.is_dir())
+            && entry.file_name().to_str().is_some_and(is_finalized_session_name)
+    })
+}
+
+/// Best-effort cleanup of stale Forge temporary directories (e.g.
+/// `.forge-fresh-*` or `.forge-incr-tmp-*` left behind by SIGKILL/Ctrl-C)
+/// strictly older than `max_age`. Never follows symlinks.
+pub(crate) fn cleanup_stale_temp_dirs(parent: &Path, prefix: &str, max_age: Duration) {
+    let Ok(rd) = fs::read_dir(parent) else { return };
+    let now = SystemTime::now();
+    for entry in rd.flatten() {
+        let Some(name) = entry.file_name().into_string().ok() else { continue };
+        if !name.starts_with(prefix) {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(md) = fs::symlink_metadata(&path) else { continue };
+        if !md.is_dir() {
+            continue;
+        }
+        let Ok(mtime) = md.modified() else { continue };
+        if now.duration_since(mtime).is_ok_and(|age| age >= max_age) {
+            let _ = fs::remove_dir_all(&path);
+        }
+    }
+}
+
+pub(crate) fn valid_single_component(s: &str) -> bool {
+    if s.is_empty() || s.contains(['/', '\\']) {
+        return false;
+    }
+    let mut comps = Path::new(s).components();
+    matches!(comps.next(), Some(Component::Normal(_))) && comps.next().is_none()
+}
+
+fn valid_rel_subpath(s: &str) -> bool {
+    if s.is_empty() || s.contains('\\') {
+        return false;
+    }
+    let mut any = false;
+    for c in Path::new(s).components() {
+        if !matches!(c, Component::Normal(_)) {
+            return false;
+        }
+        any = true;
+    }
+    any
 }
 
 /// What one compiled unit read and what it produced.
@@ -2599,6 +2782,134 @@ impl Store {
             .inspect_err(|e| self.on_read_failure(&output.sha, e))
     }
 
+    /// Restores a cached portable incremental session into
+    /// `<incremental_dir>/<crate_dir>/<session_dir>/`, verifying every blob via
+    /// reflink or single-pass copy (`0644`, never hardlinked).
+    ///
+    /// Returns `Ok(false)` without modifying anything if `<crate_dir>` already
+    /// contains a finalized session directory (never clobbers an active local
+    /// incremental session).
+    pub fn restore_incremental_session(
+        &self,
+        session: &IncrementalSession,
+        incremental_dir: &Path,
+    ) -> io::Result<bool> {
+        if !valid_single_component(&session.crate_dir)
+            || !valid_single_component(&session.session_dir)
+            || !is_finalized_session_name(&session.session_dir)
+            || session.files.is_empty()
+        {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid incremental session"));
+        }
+        let crate_path = incremental_dir.join(&session.crate_dir);
+        if has_finalized_incremental_session(&crate_path) {
+            return Ok(false);
+        }
+        fs::create_dir_all(&crate_path)?;
+        if has_finalized_incremental_session(&crate_path) {
+            return Ok(false);
+        }
+        cleanup_stale_temp_dirs(&crate_path, ".forge-incr-tmp-", Duration::from_secs(3600));
+
+        struct StagingDir {
+            path: PathBuf,
+            published: bool,
+        }
+        impl Drop for StagingDir {
+            fn drop(&mut self) {
+                if !self.published {
+                    let _ = fs::remove_dir_all(&self.path);
+                }
+            }
+        }
+
+        let staging_path = loop {
+            let n = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let candidate = crate_path.join(format!(".forge-incr-tmp-{}-{n}", std::process::id()));
+            match fs::create_dir(&candidate) {
+                Ok(()) => break candidate,
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e),
+            }
+        };
+        let mut staging = StagingDir { path: staging_path, published: false };
+
+        let restore_one = |f: &IncrementalFile, scratch: &mut Vec<u8>| -> io::Result<()> {
+            if !valid_rel_subpath(&f.name) || f.name.ends_with(".lock") {
+                return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid incremental file name"));
+            }
+            let out = Output { rel: f.name.clone(), sha: f.sha.clone(), size: f.size, exec: false };
+            let dest = staging.path.join(&f.name);
+            let staged = self.stage_output_with_policy(&out, dest, scratch, RestorePolicy::NoHardlink, None)?;
+            staged.publish_with_metadata()?;
+            Ok(())
+        };
+
+        let total_bytes = session.files.iter().fold(0u64, |acc, f| acc.saturating_add(f.size));
+        if session.files.len() >= 4 && total_bytes >= 256 * 1024 {
+            let next = std::sync::atomic::AtomicUsize::new(0);
+            let err: std::sync::Mutex<Option<io::Error>> = std::sync::Mutex::new(None);
+            let workers = session.files.len().min(4);
+            std::thread::scope(|s| {
+                for _ in 0..workers {
+                    s.spawn(|| {
+                        let mut scratch = Vec::new();
+                        loop {
+                            if err.lock().unwrap_or_else(std::sync::PoisonError::into_inner).is_some() {
+                                break;
+                            }
+                            let k = next.fetch_add(1, Ordering::Relaxed);
+                            let Some(f) = session.files.get(k) else { break };
+                            if let Err(e) = restore_one(f, &mut scratch) {
+                                let mut slot = err.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                                if slot.is_none() {
+                                    *slot = Some(e);
+                                }
+                                break;
+                            }
+                        }
+                    });
+                }
+            });
+            if let Some(e) = err.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner) {
+                return Err(e);
+            }
+        } else {
+            let mut scratch = Vec::new();
+            for f in &session.files {
+                restore_one(f, &mut scratch)?;
+            }
+        }
+
+        // Re-check right before publishing so a concurrent build's session wins.
+        if has_finalized_incremental_session(&crate_path) {
+            return Ok(false);
+        }
+        // Create rustc's sibling lockfile (`s-<ts>-<id>.lock`) before publishing
+        // the session directory so rustc can open and lock it without ENOENT.
+        if let Some(lock_name) = incremental_session_lock_name(&session.session_dir) {
+            let lock_path = crate_path.join(lock_name);
+            let mut opts = fs::File::options();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o644);
+            match opts.open(&lock_path) {
+                Ok(_) => {}
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(e),
+            }
+        }
+        let final_dir = crate_path.join(&session.session_dir);
+        match fs::rename(&staging.path, &final_dir) {
+            Ok(()) => {
+                staging.published = true;
+                Ok(true)
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists || final_dir.exists() => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
     #[cfg(unix)]
     #[allow(clippy::too_many_arguments)]
     fn try_stage_hardlink(
@@ -2907,6 +3218,58 @@ impl Store {
         self.write_file(&self.unit_dir(k1).join(k2), m.to_text().as_bytes())
     }
 
+    fn incr_dir(&self, k1: &str) -> PathBuf {
+        let shard = k1.get(..2).filter(|_| valid_blob_id(k1)).unwrap_or("invalid");
+        self.root.join("incr").join(shard).join(k1)
+    }
+
+    pub fn incr_path(&self, k1: &str, k2: &str) -> PathBuf {
+        self.incr_dir(k1).join(k2)
+    }
+
+    pub fn write_incremental(&self, k1: &str, k2: &str, session: &IncrementalSession) -> io::Result<()> {
+        if !valid_blob_id(k1) || !valid_blob_id(k2) || !session.is_valid() {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "bad incremental store record"));
+        }
+        self.write_file(&self.incr_dir(k1).join(k2), session.to_text().as_bytes())
+    }
+
+    pub fn read_incremental(&self, k1: &str, k2: &str) -> Option<IncrementalSession> {
+        if !valid_blob_id(k1) || !valid_blob_id(k2) {
+            return None;
+        }
+        let dir = self.incr_dir(k1);
+        self.check_dirs(&dir).ok()?;
+        let text = read_manifest_text(&dir.join(k2)).ok()?;
+        IncrementalSession::parse(&text)
+    }
+
+    /// Lightweight peek used on store hits: verifies a `v2/incr/<ab>/<k1>/<k2>`
+    /// record exists safely (`O_NOFOLLOW`) and reads its `crate-dir` name
+    /// without parsing the file list or materializing any blobs.
+    pub fn peek_incremental_crate_dir(&self, k1: &str, k2: &str) -> Option<String> {
+        if !valid_blob_id(k1) || !valid_blob_id(k2) {
+            return None;
+        }
+        let dir = self.incr_dir(k1);
+        self.check_dirs(&dir).ok()?;
+        let file = open_regular(&dir.join(k2)).ok()?;
+        let mut reader = io::BufReader::new(file.take(4096));
+        let mut line1 = String::new();
+        reader.read_line(&mut line1).ok()?;
+        if line1.trim_end_matches(['\r', '\n']) != INCR_RECORD_HEADER {
+            return None;
+        }
+        let mut line2 = String::new();
+        reader.read_line(&mut line2).ok()?;
+        let rest = line2.trim_end_matches(['\r', '\n']).strip_prefix("crate-dir\t")?;
+        if rest.contains('\t') {
+            return None;
+        }
+        let crate_dir = unesc(rest);
+        valid_single_component(&crate_dir).then_some(crate_dir)
+    }
+
     /// Writes `data` to a fresh private temporary file, then renames it over
     /// `dest`: readers see the old file or the whole new one.
     fn write_file(&self, dest: &Path, data: &[u8]) -> io::Result<()> {
@@ -2952,6 +3315,10 @@ impl Store {
 
     fn manifest_entries(&self) -> impl Iterator<Item = fs::DirEntry> {
         shard_entries(&self.root.join("units")).flat_map(child_entries)
+    }
+
+    fn incr_entries(&self) -> impl Iterator<Item = fs::DirEntry> {
+        shard_entries(&self.root.join("incr")).flat_map(child_entries)
     }
 
     fn all_blobs(&self) -> impl Iterator<Item = fs::DirEntry> {
@@ -3033,6 +3400,7 @@ impl Store {
                 }
             }
         }
+        let mut live_units = std::collections::HashSet::new();
         for (shard, entries) in self.shards("units", &mut report, &mut flag, &unreadable) {
             for unit in entries {
                 let dir = unit.path();
@@ -3076,8 +3444,8 @@ impl Store {
                         Some((sha, hex)) => decode_inline(sha, hex).is_ok(),
                         None => blob_ok(r),
                     };
-                    let size_ok = |o: &Output| fs::symlink_metadata(self.blob_path(&o.sha)).is_ok_and(|md| md.len() == o.size);
-                    let broken = m.outputs.iter().find(|o| !blob_ok(&o.sha) || !size_ok(o)).map(|o| format!("output {} is missing or damaged", o.rel))
+                    let size_ok = |sha: &str, size: u64| fs::symlink_metadata(self.blob_path(sha)).is_ok_and(|md| md.len() == size);
+                    let broken = m.outputs.iter().find(|o| !blob_ok(&o.sha) || !size_ok(&o.sha, o.size)).map(|o| format!("output {} is missing or damaged", o.rel))
                         .or_else(|| (!replay_ok(&m.stderr) || !replay_ok(&m.stdout)).then(|| "diagnostics are missing or damaged".into()))
                         .or_else(|| m.depinfo.as_ref().filter(|(_, r)| !replay_ok(r)).map(|_| "dep-info is missing or damaged".into()));
                     match broken {
@@ -3085,7 +3453,60 @@ impl Store {
                             report.units_bad += 1;
                             flag(&mut report, &path, &why);
                         }
-                        None => report.units_ok += 1,
+                        None => {
+                            report.units_ok += 1;
+                            live_units.insert((k1.clone(), k2));
+                        }
+                    }
+                }
+            }
+        }
+        // Audit optional `v2/incr/<ab>/<k1>/<k2>` records independently so a
+        // missing or damaged optional incremental blob quarantines ONLY the
+        // incremental record, leaving the compiled unit in `v2/units/` intact.
+        for (shard, entries) in self.shards("incr", &mut report, &mut flag, &unreadable) {
+            for unit in entries {
+                let dir = unit.path();
+                let k1 = unit.file_name().into_string().unwrap_or_default();
+                if !valid_blob_id(&k1) || !k1.starts_with(&shard) || !unit.file_type().is_ok_and(|t| t.is_dir()) {
+                    flag(&mut report, &dir, "not an incremental unit directory");
+                    continue;
+                }
+                let entries = match list_dir(&dir) {
+                    Ok(entries) => entries,
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                    Err(e) => {
+                        unreadable(&mut report, &dir, &e);
+                        continue;
+                    }
+                };
+                for entry in entries {
+                    let path = entry.path();
+                    let k2 = entry.file_name().into_string().unwrap_or_default();
+                    if !valid_blob_id(&k2) || !entry.file_type().is_ok_and(|t| t.is_file()) {
+                        flag(&mut report, &path, "not an incremental record");
+                        continue;
+                    }
+                    let text = match read_manifest_text(&path) {
+                        Ok(text) => text,
+                        Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                        Err(e) => {
+                            flag(&mut report, &path, &format!("unreadable incremental record: {e}"));
+                            continue;
+                        }
+                    };
+                    let Some(inc) = IncrementalSession::parse(&text) else {
+                        flag(&mut report, &path, "malformed incremental record");
+                        continue;
+                    };
+                    if !live_units.contains(&(k1.clone(), k2)) {
+                        flag(&mut report, &path, "incremental record has no matching unit manifest");
+                        continue;
+                    }
+                    let blob_ok = |sha: &str| good.contains(sha) || (valid_blob_id(sha) && verified_bytes(&self.blob_path(sha), sha).is_ok());
+                    let size_ok = |sha: &str, size: u64| fs::symlink_metadata(self.blob_path(sha)).is_ok_and(|md| md.len() == size);
+                    if let Some(f) = inc.files.iter().find(|f| !blob_ok(&f.sha) || !size_ok(&f.sha, f.size)) {
+                        flag(&mut report, &path, &format!("incremental file {} is missing or damaged", f.name));
                     }
                 }
             }
@@ -3150,6 +3571,9 @@ impl Store {
             st.units += 1;
             st.manifest_bytes += len;
         }
+        for len in self.incr_entries().filter_map(|e| entry_size(&e)) {
+            st.manifest_bytes += len;
+        }
         for len in self.all_blobs().chain(self.lto_objects()).filter_map(|e| entry_size(&e)) {
             st.blobs += 1;
             st.blob_bytes += len;
@@ -3202,7 +3626,28 @@ impl Store {
             return Ok(report);
         }
         let _lock = self.lock(true)?;
-        let mut kept = Vec::new();
+        let unit_incr_path = |unit_path: &Path| -> Option<PathBuf> {
+            let k2 = unit_path.file_name()?.to_str()?;
+            let k1 = unit_path.parent()?.file_name()?.to_str()?;
+            (valid_blob_id(k1) && valid_blob_id(k2)).then(|| self.incr_path(k1, k2))
+        };
+        let remove_unit_incr = |unit_path: &Path, report: &mut GcReport| {
+            if let Some(ip) = unit_incr_path(unit_path)
+                && let Ok(md) = fs::symlink_metadata(&ip)
+                && md.is_file()
+                && fs::remove_file(&ip).is_ok()
+            {
+                report.bytes_freed += md.len();
+            }
+        };
+        struct KeptUnit {
+            path: PathBuf,
+            mtime: SystemTime,
+            len: u64,
+            incr: Option<(PathBuf, u64)>,
+            blobs: Vec<String>,
+        }
+        let mut kept: Vec<KeptUnit> = Vec::new();
         for (path, len, mtime) in self.manifest_entries().filter_map(cache_file) {
             let age = now.duration_since(mtime).unwrap_or(Duration::ZERO);
             let expired = opts.all || opts.older_than.is_some_and(|limit| age >= limit);
@@ -3210,14 +3655,31 @@ impl Store {
             if expired && fs::remove_file(&path).is_ok() {
                 report.units_removed += 1;
                 report.bytes_freed += len;
+                remove_unit_incr(&path, &mut report);
                 continue;
             }
             if let Some(m) = read_manifest_text(&path).ok().and_then(|s| Manifest::parse(&s)) {
-                kept.push((path, mtime, len, m.into_blob_ids()));
+                let mut blobs = m.into_blob_ids();
+                let mut incr = None;
+                if let Some(ip) = unit_incr_path(&path)
+                    && let Ok(md) = fs::symlink_metadata(&ip)
+                    && md.is_file()
+                {
+                    let ilen = md.len();
+                    if let Some(inc) = read_manifest_text(&ip).ok().and_then(|s| IncrementalSession::parse(&s)) {
+                        blobs.extend(inc.into_blob_ids());
+                        report.bytes_left += ilen;
+                        incr = Some((ip, ilen));
+                    } else if fs::remove_file(&ip).is_ok() {
+                        report.bytes_freed += ilen;
+                    }
+                }
+                kept.push(KeptUnit { path, mtime, len, incr, blobs });
                 report.bytes_left += len;
             } else if fs::remove_file(&path).is_ok() {
                 report.units_removed += 1;
                 report.bytes_freed += len;
+                remove_unit_incr(&path, &mut report);
             } else {
                 report.bytes_left += len;
             }
@@ -3238,18 +3700,18 @@ impl Store {
             let mut refs: HashMap<String, (u64, u64)> = HashMap::new();
             let sizes: HashMap<String, u64> =
                 self.all_blobs().filter_map(|e| Some((e.file_name().into_string().ok()?, entry_size(&e)?))).collect();
-            for (_, _, _, blobs) in &kept {
-                for sha in blobs {
+            for unit in &kept {
+                for sha in &unit.blobs {
                     refs.entry(sha.clone()).or_insert((0, sizes.get(sha).copied().unwrap_or(0))).0 += 1;
                 }
             }
             let mut total = refs.values().map(|r| r.1).sum::<u64>() + report.bytes_left;
             lto.sort_by_key(|entry| entry.2);
-            kept.sort_by_key(|entry| entry.1);
+            kept.sort_by_key(|entry| entry.mtime);
             let mut objects = lto.into_iter().peekable();
             let mut units = std::mem::take(&mut kept).into_iter().peekable();
             while total > max {
-                if objects.peek().is_some_and(|object| units.peek().is_none_or(|unit| object.2 <= unit.1)) {
+                if objects.peek().is_some_and(|object| units.peek().is_none_or(|unit| object.2 <= unit.mtime)) {
                     let (path, len, _) = objects.next().unwrap();
                     if fs::remove_file(&path).is_ok() {
                         total -= len;
@@ -3259,15 +3721,22 @@ impl Store {
                     }
                     continue;
                 }
-                let Some((path, mtime, len, blobs)) = units.next() else { break };
-                if fs::remove_file(&path).is_err() {
-                    kept.push((path, mtime, len, blobs));
+                let Some(unit) = units.next() else { break };
+                if fs::remove_file(&unit.path).is_err() {
+                    kept.push(unit);
                     continue;
                 }
-                total -= len;
-                report.bytes_left -= len;
-                report.bytes_freed += len;
-                for sha in blobs {
+                total -= unit.len;
+                report.bytes_left -= unit.len;
+                report.bytes_freed += unit.len;
+                if let Some((ip, ilen)) = unit.incr
+                    && fs::remove_file(&ip).is_ok()
+                {
+                    total -= ilen;
+                    report.bytes_left -= ilen;
+                    report.bytes_freed += ilen;
+                }
+                for sha in unit.blobs {
                     let r = refs.get_mut(&sha).unwrap();
                     r.0 -= 1;
                     if r.0 == 0 {
@@ -3279,7 +3748,17 @@ impl Store {
             kept.extend(units);
         }
         report.units_kept = kept.len() as u64;
-        let live: std::collections::HashSet<&str> = kept.iter().flat_map(|(_, _, _, blobs)| blobs.iter().map(String::as_str)).collect();
+        // Sweep any orphan `v2/incr/` records whose parent unit no longer exists.
+        let live_incr: std::collections::HashSet<&Path> = kept
+            .iter()
+            .filter_map(|u| u.incr.as_ref().map(|(p, _)| p.as_path()))
+            .collect();
+        for (path, len, _) in self.incr_entries().filter_map(cache_file) {
+            if !live_incr.contains(path.as_path()) && fs::remove_file(&path).is_ok() {
+                report.bytes_freed += len;
+            }
+        }
+        let live: std::collections::HashSet<&str> = kept.iter().flat_map(|u| u.blobs.iter().map(String::as_str)).collect();
         for (path, len, _) in self.all_blobs().filter_map(cache_file) {
             let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
             if live.contains(name) {
@@ -3296,6 +3775,12 @@ impl Store {
         // Empty directories and leftovers of interrupted builds.
         for unit in shard_entries(&self.root.join("units")).filter(is_directory) {
             let _ = fs::remove_dir(unit.path());
+        }
+        for unit in shard_entries(&self.root.join("incr")).filter(is_directory) {
+            let _ = fs::remove_dir(unit.path());
+        }
+        for shard in root_entries(&self.root.join("incr")).into_iter().filter(is_directory) {
+            let _ = fs::remove_dir(shard.path());
         }
         for entry in root_entries(&self.root.join("tmp")) {
             let _ = fs::remove_file(entry.path());
@@ -3333,6 +3818,7 @@ impl Store {
         self.sweep_inflight();
         if opts.all {
             let _ = fs::remove_dir(self.quarantine_dir());
+            let _ = fs::remove_dir(self.root.join("incr"));
             let _ = fs::remove_dir_all(self.root.join("llvm-only"));
             let _ = fs::remove_file(self.root.join("stats.log"));
         }
@@ -6031,5 +6517,184 @@ mod tests {
         assert!(!store.root.join("inflight").exists(), "empty v2/inflight dir should be removed");
 
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn incremental_record_round_trips_and_validates_separately_from_manifest() {
+        let dir = test_dir("incr-record");
+        let store = Store::open(&dir.join("store")).unwrap();
+        let k1 = "a".repeat(64);
+        let k2 = "b".repeat(64);
+        let m = put(&store, &dir, &k1, &k2, "libx.rlib", b"hello");
+        // Unit manifests stay 100% clean without any incremental lines.
+        let m_text = m.to_text();
+        assert!(!m_text.contains("incr-dir\t") && !m_text.contains("incr\t"));
+        assert_eq!(Manifest::parse(&m_text), Some(m));
+
+        let sha1 = store.ingest_bytes(b"dep-graph-bytes").unwrap();
+        let sha2 = store.ingest_bytes(b"cgu-object-bytes").unwrap();
+        let session = IncrementalSession {
+            crate_dir: "foo-1r88w697il4xo".into(),
+            session_dir: "s-howcaw3rsk-0zdx1xt-b5how2pned5yt0iaelvcgkj5w".into(),
+            files: vec![
+                IncrementalFile { name: "dep-graph.bin".into(), sha: sha1.clone(), size: 15 },
+                IncrementalFile { name: "cgu0.o".into(), sha: sha2.clone(), size: 16 },
+            ],
+        };
+        let text = session.to_text();
+        assert_eq!(IncrementalSession::parse(&text), Some(session.clone()));
+        store.write_incremental(&k1, &k2, &session).unwrap();
+        assert_eq!(store.read_incremental(&k1, &k2), Some(session.clone()));
+        assert_eq!(store.peek_incremental_crate_dir(&k1, &k2).as_deref(), Some("foo-1r88w697il4xo"));
+        assert!(store.write_incremental("../escape", &k2, &session).is_err());
+
+        // Reject traversal, lockfile, working dir, empty files, bad digest, duplicate entries.
+        assert!(IncrementalSession::parse(&text.replace("crate-dir\tfoo-1r88w697il4xo", "crate-dir\t../escape")).is_none());
+        assert!(IncrementalSession::parse(&text.replace("s-howcaw3rsk-0zdx1xt-b5how2pned5yt0iaelvcgkj5w", "s-howcaw3rsk-0zdx1xt-working")).is_none());
+        assert!(IncrementalSession::parse(&text.replace("s-howcaw3rsk-0zdx1xt-b5how2pned5yt0iaelvcgkj5w", "not-a-session")).is_none());
+        assert!(IncrementalSession::parse(&text.replace("dep-graph.bin", "s-bad.lock")).is_none());
+        assert!(IncrementalSession::parse(&text.replace("dep-graph.bin", "../escape.bin")).is_none());
+        assert!(IncrementalSession::parse(&text.replace(&sha1, "bad-sha")).is_none());
+        let without_files: String = text.lines().filter(|l| !l.starts_with("file\t")).map(|l| format!("{l}\n")).collect();
+        assert!(IncrementalSession::parse(&without_files).is_none());
+        let without_dir: String = text.lines().filter(|l| !l.starts_with("crate-dir\t")).map(|l| format!("{l}\n")).collect();
+        assert!(IncrementalSession::parse(&without_dir).is_none());
+        let dup_dir = text.replacen(
+            "crate-dir\tfoo-1r88w697il4xo\n",
+            "crate-dir\tfoo-1r88w697il4xo\ncrate-dir\tfoo-1r88w697il4xo\n",
+            1,
+        );
+        assert!(IncrementalSession::parse(&dup_dir).is_none());
+
+        assert_eq!(
+            incremental_session_lock_name("s-howcaw3rsk-0zdx1xt-b5how2pned5yt0iaelvcgkj5w"),
+            Some("s-howcaw3rsk-0zdx1xt.lock".into())
+        );
+        assert_eq!(incremental_session_lock_name("s-howcaw3rsk-0zdx1xt-working"), None);
+        assert_eq!(incremental_session_lock_name("s-howcaw3rsk-0zdx1xt.lock"), None);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn incremental_session_restore_verify_preserves_unit_and_gc_reclaims_all() {
+        let dir = test_dir("incr-lifecycle");
+        let store = Store::open(&dir.join("store")).unwrap();
+        let k1 = "a".repeat(64);
+        let k2 = "b".repeat(64);
+        let out_bytes = b"rlib-content";
+        let out_file = dir.join("libfoo.rlib");
+        fs::write(&out_file, out_bytes).unwrap();
+        let out_sha = hash::hex_of(out_bytes);
+        store.ingest_file(&out_file, &out_sha).unwrap();
+
+        let dep_bytes = b"dep-graph-data";
+        let obj_bytes = b"object-work-product";
+        let dep_sha = store.ingest_bytes(dep_bytes).unwrap();
+        let obj_sha = store.ingest_bytes(obj_bytes).unwrap();
+        let session = IncrementalSession {
+            crate_dir: "foo-1abc234".into(),
+            session_dir: "s-1000-2000-abcdef".into(),
+            files: vec![
+                IncrementalFile { name: "dep-graph.bin".into(), sha: dep_sha.clone(), size: dep_bytes.len() as u64 },
+                IncrementalFile { name: "cgu0.o".into(), sha: obj_sha.clone(), size: obj_bytes.len() as u64 },
+            ],
+        };
+        let m = Manifest {
+            crate_name: "foo".into(),
+            created: now_secs(),
+            compile_ms: 50,
+            outputs: vec![Output { rel: "libfoo.rlib".into(), sha: out_sha.clone(), size: out_bytes.len() as u64, exec: false }],
+            stderr: store.ingest_replay(b"").unwrap(),
+            ..Manifest::default()
+        };
+        store.write_manifest(&k1, &k2, &m).unwrap();
+        store.write_incremental(&k1, &k2, &session).unwrap();
+
+        // Store verify passes with zero problems.
+        let v = store.verify(true);
+        assert_eq!(v.units_ok, 1);
+        assert_eq!(v.units_bad, 0);
+        assert_eq!(v.blobs_bad, 0);
+        assert!(v.problems.is_empty(), "{:?}", v.problems);
+
+        // Restore into a fresh incremental directory creates 0644 non-hardlinked files + .lock.
+        let incr_dir = dir.join("wt2/target/debug/incremental");
+        assert!(store.restore_incremental_session(&session, &incr_dir).unwrap());
+        let restored_dir = incr_dir.join(&session.crate_dir).join(&session.session_dir);
+        assert_eq!(fs::read(restored_dir.join("dep-graph.bin")).unwrap(), dep_bytes);
+        assert_eq!(fs::read(restored_dir.join("cgu0.o")).unwrap(), obj_bytes);
+        assert!(incr_dir.join(&session.crate_dir).join("s-1000-2000.lock").is_file());
+        #[cfg(unix)]
+        {
+            let md = fs::symlink_metadata(restored_dir.join("cgu0.o")).unwrap();
+            assert_eq!(md.permissions().mode() & 0o777, 0o644);
+            assert_eq!(md.nlink(), 1, "incremental session files must never be hardlinked");
+        }
+
+        // Restoring again into a directory that already has a finalized session is a no-op (never clobbers).
+        let sentinel_dir = dir.join("wt3/target/debug/incremental").join(&session.crate_dir).join("s-local-1-9999");
+        fs::create_dir_all(&sentinel_dir).unwrap();
+        fs::write(sentinel_dir.join("keep.bin"), b"local-session").unwrap();
+        assert!(!store.restore_incremental_session(&session, &dir.join("wt3/target/debug/incremental")).unwrap());
+        assert_eq!(fs::read(sentinel_dir.join("keep.bin")).unwrap(), b"local-session");
+        assert!(!dir.join("wt3/target/debug/incremental").join(&session.crate_dir).join(&session.session_dir).exists());
+
+        // Missing optional incremental blob: `verify` reports and quarantines ONLY
+        // `v2/incr/<ab>/<k1>/<k2>`, leaving the compiled unit in `v2/units/` intact!
+        let obj_blob = store.blob_path(&obj_sha);
+        fs::remove_file(&obj_blob).unwrap();
+        let bad_target = dir.join("wt4/target/debug/incremental");
+        assert!(store.restore_incremental_session(&session, &bad_target).is_err());
+        assert!(!has_finalized_incremental_session(&bad_target.join(&session.crate_dir)));
+
+        let v_missing = store.verify(false);
+        assert_eq!(v_missing.units_ok, 1, "parent compiled unit must stay valid: {v_missing:?}");
+        assert_eq!(v_missing.units_bad, 0, "missing optional incr blob must not fail parent unit: {v_missing:?}");
+        assert_eq!(v_missing.quarantined, 1, "only v2/incr record should be quarantined: {v_missing:?}");
+        assert!(v_missing.problems.iter().any(|p| p.contains("incremental file cgu0.o")), "{:?}", v_missing.problems);
+        assert!(store.read_incremental(&k1, &k2).is_none(), "broken v2/incr record must be quarantined");
+        assert_eq!(store.manifests(&k1).count(), 1, "compiled unit in v2/units/ must remain intact");
+        assert_eq!(store.read_blob(&out_sha).unwrap(), out_bytes);
+        // Subsequent verify is clean.
+        assert!(store.verify(true).problems.is_empty());
+
+        // Re-create the incremental blob + record, then GC with max_bytes = 0 removes
+        // unit manifest, v2/incr record, AND all blobs (zero orphans).
+        store.ingest_bytes(obj_bytes).unwrap();
+        store.write_incremental(&k1, &k2, &session).unwrap();
+        // Also plant an orphan v2/incr record with no parent unit to verify orphan sweep.
+        let orphan_k1 = "c".repeat(64);
+        let orphan_k2 = "d".repeat(64);
+        store.write_incremental(&orphan_k1, &orphan_k2, &session).unwrap();
+        let gc = store.gc(&GcOpts { older_than: None, max_bytes: Some(0), all: false }).unwrap();
+        assert_eq!(gc.units_removed, 1);
+        assert_eq!(gc.blobs_removed, 3, "output + 2 incremental blobs must all be GC'd");
+        assert!(store.read_incremental(&k1, &k2).is_none());
+        assert!(store.read_incremental(&orphan_k1, &orphan_k2).is_none());
+        assert_eq!(store.status().blobs, 0);
+        assert_eq!(store.status().units, 0);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cleanup_stale_temp_dirs_only_removes_old_matching_dirs() {
+        let dir = test_dir("stale-temp-cleanup");
+        let fresh = dir.join(".forge-fresh-1-0");
+        let stale = dir.join(".forge-fresh-2-0");
+        let keep = dir.join("other-dir");
+        fs::create_dir_all(&fresh).unwrap();
+        fs::create_dir_all(&stale).unwrap();
+        fs::create_dir_all(&keep).unwrap();
+        fs::write(stale.join("data"), b"abc").unwrap();
+
+        // With max_age = ZERO, both matching dirs are removed while non-matching survives.
+        cleanup_stale_temp_dirs(&dir, ".forge-fresh-", Duration::from_secs(3600));
+        assert!(fresh.is_dir() && stale.is_dir() && keep.is_dir());
+        cleanup_stale_temp_dirs(&dir, ".forge-fresh-", Duration::ZERO);
+        assert!(!fresh.exists() && !stale.exists() && keep.is_dir());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

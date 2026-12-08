@@ -988,20 +988,42 @@ A unit that knows where it was compiled is never given to another checkout:
   instrumentation, has the checkout in its key, as before.
 
 Cargo compiles workspace crates of dev builds incrementally, and the store
-takes none of those. So the first `build`, `run` or `test` of a profile in a
-target directory that does not have it yet is compiled without
-`-C incremental`. The wrapper drops the flag; cargo is not told
-(`CARGO_INCREMENTAL=0` is in its fingerprints: the second build would
-compile everything again). The next builds are incremental as usual, and
-the first edit of a crate fills its incremental cache. This does not happen
+takes none of those by default. So the first `build`, `run` or `test` of a
+profile in a target directory that does not have it yet (or one freshly seeded
+by `forge worktree seed`, marked with `.forge-seeded` until the first build
+succeeds) is compiled without `-C incremental`. The wrapper drops the flag;
+cargo is not told (`CARGO_INCREMENTAL=0` is in its fingerprints: the second
+build would compile everything again). The next builds are incremental as usual,
+and the first edit of a crate fills its incremental cache. This does not happen
 when `CARGO_INCREMENTAL` is set, when the rustflags name an incremental
 directory, or when a cargo config file names the target directory.
+
+With opt-in `FORGE_STORE_INCREMENTAL=1` (off by default; also accepts `true`,
+`yes`, `on`), eligible workspace crates whose `--out-dir` is workspace-relative
+are compiled with `-Zremap-cwd-prefix=/forge-workspace` and a relative
+`--out-dir` on nightly toolchains (or when Forge's plugin already sets
+`RUSTC_BOOTSTRAP=1`, respecting `RUSTC_BOOTSTRAP=-1`; ordinary stable `--llvm`
+builds never enable `RUSTC_BOOTSTRAP=1`). On a cold miss, `rustc` runs in an
+isolated temporary incremental directory and stores the finalized session
+separately under `v2/incr/<ab>/<k1>/<k2>` referencing blobs in `v2/blobs/`
+(leaving `v2/units/` manifests unchanged). On a store hit in another worktree,
+restore is lazy: Forge writes only a small pointer under
+`<incremental>/.forge-pending/<crate>-<extra>.ptr` and materializes the cached
+session right before `rustc` runs on the first warm edit of that crate (never
+clobbering an existing local finalized session, and degrading gracefully if any
+optional incremental blob is missing). `forge store verify` checks `v2/incr/`
+independently and quarantines only a broken incremental record while leaving
+the compiled unit in `v2/units/` intact; `forge store gc` evicts `v2/incr/`
+records alongside their parent units so no orphan blobs remain.
 
 `FORGE_RELOCATE_WORKSPACE=0` turns all of this off (the next build compiles
 the workspace's crates again). A debugger needs to be
 told where the sources of a shared crate are (LLDB: `settings set
 target.source-map /forge-workspace $PWD`), until it is compiled
-incrementally, which maps nothing. Not on Windows hosts.
+incrementally without `FORGE_STORE_INCREMENTAL=1`, which maps nothing (when
+`FORGE_STORE_INCREMENTAL=1` is active, warm incremental edits keep
+`-Zremap-cwd-prefix=/forge-workspace` so debug paths remain mapped under
+`/forge-workspace`). Not on Windows hosts.
 
 For a local release library, rustc regenerates checkout-specific metadata.
 If its lowered IR, target, compiler and code-generation options match, the
