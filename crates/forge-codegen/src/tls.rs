@@ -28,7 +28,7 @@ pub struct TlsOptions {
 }
 
 impl Default for TlsOptions {
-    /// Valid in any output: general dynamic everywhere.
+    /// Valid in any output: local dynamic for local/hidden symbols, general dynamic otherwise.
     fn default() -> Self {
         TlsOptions { shared: true, local_definitions: false, model: TlsModel::GeneralDynamic }
     }
