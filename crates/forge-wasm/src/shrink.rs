@@ -893,6 +893,36 @@ fn fold_and_sort_funcs_in(sections: &[(u8, Vec<u8>)], bodies: &mut Vec<Vec<u8>>)
         Some(())
     };
 
+    // A funcref exposes function identity through ref.eq and to the host.
+    // Keep exported and element-referenced functions distinct during ICF.
+    // Every ref.func declaration that reaches this pass is covered here:
+    // Global, Data, and Table forms carrying ref.func disable the pass above.
+    let mut pinned = vec![false; bodies.len()];
+    {
+        let mut pin = |f: u32| {
+            if f >= num_imports {
+                let d = (f - num_imports) as usize;
+                if d < pinned.len() {
+                    pinned[d] = true;
+                }
+            }
+        };
+        if let Some(exps) = &exports {
+            for e in exps {
+                if e.kind == 0x00 {
+                    pin(e.index);
+                }
+            }
+        }
+        if let Some(segs) = &elems {
+            for seg in segs {
+                for &f in &seg.funcs {
+                    pin(f);
+                }
+            }
+        }
+    }
+
     let mut any_changed = false;
 
     // Pass 3: Whole-module ICF (iterate to fixed point, bounded at 4 rounds).
@@ -904,7 +934,12 @@ fn fold_and_sort_funcs_in(sections: &[(u8, Vec<u8>)], bodies: &mut Vec<Vec<u8>>)
         let mut folded = false;
         for d in 0..nd {
             let key = (func_types[d], bodies[d].as_slice());
-            if let Some(&new_d) = seen.get(&key) {
+            if pinned[d] {
+                let new_d = keep_order.len();
+                keep_order.push(d);
+                def_new_idx[d] = num_imports + new_d as u32;
+                seen.entry(key).or_insert(new_d);
+            } else if let Some(&new_d) = seen.get(&key) {
                 def_new_idx[d] = num_imports + new_d as u32;
                 folded = true;
             } else {
@@ -923,6 +958,7 @@ fn fold_and_sort_funcs_in(sections: &[(u8, Vec<u8>)], bodies: &mut Vec<Vec<u8>>)
         }
         func_map.extend_from_slice(&def_new_idx);
         apply_remap(&func_map, &keep_order, &mut func_types, bodies, &mut exports, &mut start_fn, &mut elems)?;
+        pinned = keep_order.iter().map(|&old_d| pinned[old_d]).collect();
         any_changed = true;
     }
 
@@ -1512,14 +1548,14 @@ mod tests {
     #[test]
     fn dedups_types_and_folds_identical_functions() {
         // 2 identical types `() -> i32`, 3 functions: f0 and f1 identical (`i32.const 42; end`),
-        // f2 calls f1 and is exported; elem table holds [f0, f1].
+        // f2 calls f1 and is exported; the element segment declares f0.
         let types = vec![2, 0x60, 0, 1, 0x7F, 0x60, 0, 1, 0x7F];
         let funcs = vec![3, 0, 1, 1];
         let table = vec![1, 0x70, 0x01, 2, 2]; // 2-slot funcref table
         let mut exports = vec![2];
-        // export "a" -> func 1 (folded to 0), export "b" -> func 2 (remapped to 1)
-        exports.extend_from_slice(&[1, b'a', 0, 1, 1, b'b', 0, 2]);
-        let elem = vec![1, 0, 0x41, 0, 0x0B, 2, 0, 1]; // offset 0: [f0, f1]
+        // export "a" -> func 0, export "b" -> func 2 (remapped to 1); direct-only func 1 folds to 0
+        exports.extend_from_slice(&[1, b'a', 0, 0, 1, b'b', 0, 2]);
+        let elem = vec![1, 0, 0x41, 0, 0x0B, 1, 0]; // offset 0: [f0]
         let b0 = vec![0, 0x41, 42, 0x0B];
         let b1 = vec![0, 0x41, 42, 0x0B];
         let b2 = vec![0, 0x10, 1, 0x0B]; // call f1
@@ -1542,6 +1578,67 @@ mod tests {
             .status()
         {
             assert!(st.success(), "compacted module failed validation/execution in Node");
+        }
+    }
+
+    #[test]
+    fn icf_preserves_exported_function_identity() {
+        let types = vec![1, 0x60, 0, 1, 0x7F];
+        let funcs = vec![2, 0, 0];
+        let exports = vec![2, 1, b'a', 0, 0, 1, b'b', 0, 1];
+        let b0 = vec![0, 0x41, 42, 0x0B];
+        let m = module(&[
+            (1, types),
+            (3, funcs),
+            (7, exports),
+            (10, code(&[b0.clone(), b0])),
+        ]);
+        let s = shrink_wasm(&m).unwrap();
+        let out = outline(&s).unwrap();
+        assert_eq!(out.export_funcs, vec![0, 1]);
+        assert_eq!(out.funcs.len(), 2);
+        assert_eq!(shrink_wasm(&s).unwrap(), s, "idempotent");
+        check_shrunk(&m, &s).unwrap();
+        if let Ok(st) = std::process::Command::new("node")
+            .arg("-e")
+            .arg("const b = Buffer.from(process.argv[1], 'hex'); if (!WebAssembly.validate(b)) process.exit(1); const i = new WebAssembly.Instance(new WebAssembly.Module(b)); if (i.exports.a === i.exports.b || i.exports.a() !== 42 || i.exports.b() !== 42) process.exit(2);")
+            .arg(s.iter().map(|b| format!("{b:02x}")).collect::<String>())
+            .status()
+        {
+            assert!(st.success(), "ICF merged two exported function identities");
+        }
+    }
+
+    #[test]
+    fn icf_preserves_element_function_identity() {
+        let types = vec![1, 0x60, 0, 1, 0x7F];
+        let funcs = vec![4, 0, 0, 0, 0];
+        let table = vec![1, 0x70, 0x01, 2, 2];
+        let exports = vec![1, 1, b't', 1, 0];
+        let elem = vec![1, 0, 0x41, 0, 0x0B, 2, 0, 1];
+        let b0 = vec![0, 0x41, 42, 0x0B];
+        let b2 = vec![0, 0x41, 7, 0x0B];
+        let m = module(&[
+            (1, types),
+            (3, funcs),
+            (4, table),
+            (7, exports),
+            (9, elem),
+            (10, code(&[b0.clone(), b0, b2.clone(), b2])),
+        ]);
+        let s = shrink_wasm(&m).unwrap();
+        let out = outline(&s).unwrap();
+        assert_eq!(out.elem_funcs, vec![0, 1]);
+        assert_eq!(out.funcs.len(), 3, "direct-call-only duplicates should still fold");
+        assert_eq!(shrink_wasm(&s).unwrap(), s, "idempotent");
+        check_shrunk(&m, &s).unwrap();
+        if let Ok(st) = std::process::Command::new("node")
+            .arg("-e")
+            .arg("const b = Buffer.from(process.argv[1], 'hex'); if (!WebAssembly.validate(b)) process.exit(1); const i = new WebAssembly.Instance(new WebAssembly.Module(b)); const t = i.exports.t; if (t.get(0) === t.get(1) || t.get(0)() !== 42 || t.get(1)() !== 42) process.exit(2);")
+            .arg(s.iter().map(|b| format!("{b:02x}")).collect::<String>())
+            .status()
+        {
+            assert!(st.success(), "ICF merged two element function identities");
         }
     }
 
@@ -1589,8 +1686,8 @@ mod tests {
         let types = vec![2, 0x60, 0, 1, 0x7F, 0x60, 0, 1, 0x7F];
         let funcs = vec![3, 0, 1, 1];
         let mut exports = vec![2];
-        exports.extend_from_slice(&[1, b'a', 0, 1, 1, b'b', 0, 2]);
-        let elem = vec![1, 0, 0x41, 0, 0x0B, 2, 0, 1];
+        exports.extend_from_slice(&[1, b'a', 0, 0, 1, b'b', 0, 2]);
+        let elem = vec![1, 0, 0x41, 0, 0x0B, 1, 0];
         let b0 = vec![0, 0x41, 42, 0x0B];
         let b2 = vec![0, 0x10, 1, 0x0B];
         let mut secs = vec![(1, types), (3, funcs), (4, table)];
