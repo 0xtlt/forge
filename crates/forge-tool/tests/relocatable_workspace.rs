@@ -433,7 +433,6 @@ fn extract_first_object(rlib: &Path) -> PathBuf {
 }
 
 /// The library of `name` below `dir`, in any of cargo's layouts.
-#[cfg(target_os = "macos")]
 fn find_rlib(dir: &Path, name: &str) -> Option<PathBuf> {
     fs::read_dir(dir).unwrap().flatten().map(|e| e.path()).find_map(|path| {
         if path.is_dir() {
@@ -442,6 +441,200 @@ fn find_rlib(dir: &Path, name: &str) -> Option<PathBuf> {
         let stem = path.file_stem()?.to_str()?.split('-').next()?;
         (path.extension()? == "rlib" && stem == format!("lib{name}")).then_some(path)
     })
+}
+
+fn find_dylib(dir: &Path, name: &str) -> Option<PathBuf> {
+    fs::read_dir(dir).unwrap().flatten().map(|e| e.path()).find_map(|path| {
+        if path.is_dir() {
+            return find_dylib(&path, name);
+        }
+        let ext = path.extension()?.to_str()?;
+        if !matches!(ext, "so" | "dylib" | "dll") {
+            return None;
+        }
+        let stem = path.file_stem()?.to_str()?.split('-').next()?;
+        if stem != format!("lib{name}") {
+            return None;
+        }
+        let sidecar = path
+            .parent()?
+            .join(".forge-ids")
+            .join(format!("{}.manifest-reader", path.file_name()?.to_string_lossy()));
+        sidecar.is_file().then_some(path)
+    })
+}
+
+fn set_tree_mtime(root: &Path, mtime: std::time::SystemTime) {
+    for entry in fs::read_dir(root).unwrap().flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            set_tree_mtime(&path, mtime);
+        } else if let Ok(f) = fs::File::options().write(true).open(&path) {
+            let _ = f.set_modified(mtime);
+        }
+    }
+}
+
+/// Regression test for 3rd/4th worktree freshness under hardlink restore:
+/// only `.rlib`s are hardlinked (`0444`), while `.rmeta` and binaries are
+/// freshly copied (`0644`/`0755`), so Cargo's first no-op rebuild in `wt3` and
+/// `wt4` sees 0 stale units even when source mtimes predate the shared blob.
+#[test]
+fn fourth_worktree_hardlink_noop_rebuild_is_fresh() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    use std::time::{Duration, SystemTime};
+
+    const MINI: &[(&str, &str)] = &[
+        ("Cargo.toml", "[workspace]\nmembers = [\"crates/*\"]\nresolver = \"2\"\n"),
+        ("crates/mylib/Cargo.toml", "[package]\nname = \"mylib\"\nversion = \"0.1.0\"\nedition = \"2021\"\n"),
+        ("crates/mylib/src/lib.rs", "pub fn answer() -> u32 { 42 }\n"),
+        ("crates/app/Cargo.toml", "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\nmylib = { path = \"../mylib\" }\n"),
+        ("crates/app/src/main.rs", "fn main() { println!(\"{}\", mylib::answer()); }\n"),
+    ];
+
+    let sandbox = Sandbox::new("wt4-hardlink-fresh");
+    let old = SystemTime::now() - Duration::from_secs(30);
+    let make_wt = |name: &str| {
+        let root = sandbox.0.join(name);
+        for (file, text) in MINI {
+            let path = root.join(file);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, text).unwrap();
+        }
+        set_tree_mtime(&root, old);
+        root
+    };
+    let wt1 = make_wt("wt1");
+    let wt2 = make_wt("wt2");
+    let wt3 = make_wt("wt3");
+    let wt4 = make_wt("wt4");
+
+    let env = [("FORGE_STORE_LINK_MODE", "hardlink")];
+    let (hits1, misses1) = sandbox.build(&wt1, &["build"], &env);
+    assert!(hits1.is_empty());
+    assert!(names(&misses1).is_superset(&set(&["mylib", "app"])), "{misses1:?}");
+
+    std::thread::sleep(Duration::from_millis(50));
+    let (hits2, misses2) = sandbox.build(&wt2, &["build"], &env);
+    assert!(hits2.is_superset(&set(&["mylib", "app"])), "{hits2:?} {misses2:?}");
+    assert!(misses2.is_empty(), "{misses2:?}");
+    let rlib2 = find_rlib(&wt2.join("target/debug"), "mylib").unwrap();
+    let rlib2_md = fs::symlink_metadata(&rlib2).unwrap();
+    assert_eq!(rlib2_md.permissions().mode() & 0o777, 0o444);
+    assert!(rlib2_md.nlink() >= 2, "wt2 rlib should be hardlinked");
+    let bin2_md = fs::symlink_metadata(wt2.join("target/debug/app")).unwrap();
+    assert_eq!(bin2_md.permissions().mode() & 0o777, 0o755, "binaries must be writable 0755, never hardlinked read-only");
+    let mut seen_bin_inos = BTreeSet::from([bin2_md.ino()]);
+
+    // Advance wall clock past wt2 so wt3/wt4 `.rmeta` and binaries are strictly
+    // newer than the shared `.rlib` blob's mtime.
+    std::thread::sleep(Duration::from_millis(1100));
+
+    for (idx, wt) in [(3u64, &wt3), (4u64, &wt4)] {
+        let (hits, misses) = sandbox.build(wt, &["build"], &env);
+        assert!(hits.is_superset(&set(&["mylib", "app"])), "wt{idx}: {hits:?} {misses:?}");
+        assert!(misses.is_empty(), "wt{idx}: {misses:?}");
+
+        let rlib = find_rlib(&wt.join("target/debug"), "mylib").unwrap();
+        let rlib_md = fs::symlink_metadata(&rlib).unwrap();
+        assert_eq!(rlib_md.ino(), rlib2_md.ino(), "wt{idx} rlib should share inode with wt2");
+        assert!(rlib_md.nlink() >= idx, "wt{idx} nlink={}", rlib_md.nlink());
+        assert_eq!(rlib_md.permissions().mode() & 0o777, 0o444);
+
+        let bin = wt.join("target/debug/app");
+        let bin_md = fs::symlink_metadata(&bin).unwrap();
+        assert!(seen_bin_inos.insert(bin_md.ino()), "wt{idx} binary must have its own inode, never shared via store hardlink");
+        assert_eq!(bin_md.permissions().mode() & 0o777, 0o755);
+
+        // First no-op rebuild must be 100% fresh (0 units compiled or restored).
+        assert_eq!(sandbox.build(wt, &["build"], &env), (set(&[]), vec![]), "wt{idx} triggered spurious rebuild");
+        assert_eq!(run(&bin), "42");
+    }
+}
+
+/// A `crate-type = ["dylib"]` crate that re-exports a manifest-reading
+/// proc-macro has no `CARGO_MANIFEST_` bytes of its own, yet Forge must mark
+/// its `.manifest-reader` sidecar as `1` so downstream crates stay
+/// checkout-scoped and reflect `Cargo.toml` changes.
+#[test]
+fn rust_dylib_reexporting_manifest_reader_is_tracked_and_invalidates() {
+    const WORKSPACE: &[(&str, &str)] = &[
+        ("Cargo.toml", "[workspace]\nmembers = [\"crates/*\"]\nresolver = \"2\"\n"),
+        ("crates/reader/Cargo.toml", "[package]\nname = \"reader\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[lib]\nproc-macro = true\n"),
+        (
+            "crates/reader/src/lib.rs",
+            "#[proc_macro]\npub fn manifest_ver(_: proc_macro::TokenStream) -> proc_macro::TokenStream {\n    let dir = std::env::var(\"CARGO_MANIFEST_DIR\").unwrap();\n    let text = std::fs::read_to_string(format!(\"{dir}/Cargo.toml\")).unwrap();\n    let line = text.lines().find(|l| l.starts_with(\"version\")).unwrap_or(\"unknown\").trim();\n    format!(\"{line:?}\").parse().unwrap()\n}\n",
+        ),
+        (
+            "crates/reexport_dylib/Cargo.toml",
+            "[package]\nname = \"reexport_dylib\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[lib]\ncrate-type = [\"dylib\"]\n[dependencies]\nreader = { path = \"../reader\" }\n",
+        ),
+        ("crates/reexport_dylib/src/lib.rs", "pub use reader::manifest_ver;\n"),
+        (
+            "crates/consumer/Cargo.toml",
+            "[package]\nname = \"consumer\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\nreexport_dylib = { path = \"../reexport_dylib\" }\n",
+        ),
+        ("crates/consumer/src/lib.rs", "pub fn ver() -> &'static str { reexport_dylib::manifest_ver!() }\n"),
+        (
+            "crates/app/Cargo.toml",
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\nconsumer = { path = \"../consumer\" }\n",
+        ),
+        ("crates/app/src/main.rs", "fn main() { println!(\"{}\", consumer::ver()); }\n"),
+    ];
+
+    let sandbox = Sandbox::new("dylib-reexport-mr");
+    let make_co = |name: &str, consumer_ver: &str| {
+        let root = sandbox.0.join(name);
+        for (file, text) in WORKSPACE {
+            let path = root.join(file);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            let content = if *file == "crates/consumer/Cargo.toml" {
+                text.replace("0.1.0", consumer_ver)
+            } else {
+                (*text).to_string()
+            };
+            fs::write(path, content).unwrap();
+        }
+        root
+    };
+    let a = make_co("co-a", "0.1.0");
+    let b = make_co("co-b", "0.2.0");
+
+    let env = [("RUSTFLAGS", "-C prefer-dynamic")];
+    let run_app = |cwd: &Path| {
+        let out = sandbox.forge(cwd, &["run", "--release", "-p", "app"], &env);
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8(out.stdout).unwrap().trim().to_string()
+    };
+
+    let (hits_a, misses_a) = sandbox.build(&a, &["build", "--release"], &env);
+    assert!(hits_a.is_empty());
+    let fate_a = |name: &str| misses_a.iter().find(|(n, _)| n == name).unwrap_or_else(|| panic!("{name}: {misses_a:?}")).1.as_str();
+    assert_eq!(fate_a("reader"), "stored");
+    assert_eq!(fate_a("consumer"), "stored for this checkout only");
+
+    // Verify `reexport_dylib`'s own `.manifest-reader` sidecar recorded `2\t1\t...`.
+    let dylib_a = find_dylib(&a.join("target/release"), "reexport_dylib").unwrap();
+    let sidecar = dylib_a
+        .parent()
+        .unwrap()
+        .join(".forge-ids")
+        .join(format!("{}.manifest-reader", dylib_a.file_name().unwrap().to_string_lossy()));
+    let sidecar_text = fs::read_to_string(&sidecar).unwrap();
+    assert!(sidecar_text.starts_with("2\t1\t"), "expected 2\\t1 sidecar for reexport_dylib, got {sidecar_text:?}");
+    assert_eq!(run_app(&a), "version = \"0.1.0\"");
+
+    // Second checkout B has a different `Cargo.toml` version: `consumer` must
+    // NOT reuse checkout A's cached `.rlib`.
+    let (_hits_b, misses_b) = sandbox.build(&b, &["build", "--release"], &env);
+    assert!(names(&misses_b).contains("consumer"), "consumer must not be shared across checkouts: {misses_b:?}");
+    assert_eq!(run_app(&b), "version = \"0.2.0\"");
+
+    // Editing `Cargo.toml` in checkout B invalidates `consumer` and outputs the new version.
+    let b_manifest = b.join("crates/consumer/Cargo.toml");
+    let updated = fs::read_to_string(&b_manifest).unwrap().replace("0.2.0", "0.3.0");
+    fs::write(&b_manifest, updated).unwrap();
+    assert_eq!(run_app(&b), "version = \"0.3.0\"");
 }
 
 /// The files of dumped line tables, as their whole paths.

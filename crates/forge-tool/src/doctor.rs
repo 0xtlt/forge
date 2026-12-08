@@ -295,7 +295,7 @@ fn store_check(resolved: &ResolvedStore, target: Option<&Path>) -> Check {
                 st.hits
             );
             if let Some(target) = target
-                && std::env::var_os("FORGE_STORE_NO_CLONE").is_none()
+                && store::link_mode() != store::LinkMode::Copy
                 && store::different_filesystems(&resolved.path, target)
             {
                 Check::new(

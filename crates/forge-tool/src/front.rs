@@ -2147,7 +2147,8 @@ fn exdev_note(text: &str) -> Option<String> {
 }
 
 fn summarize(text: &str) -> Option<String> {
-    let (mut hits, mut hit_bytes, mut hit_ms, mut misses, mut stored, mut copied) = (0u64, 0u64, 0u64, 0u64, 0u64, false);
+    let (mut hits, mut hit_bytes, mut hit_ms, mut misses, mut stored) = (0u64, 0u64, 0u64, 0u64, 0u64);
+    let (mut cloned, mut hardlinked, mut copied) = (false, false, false);
     let (mut native_hits, mut native_misses) = (0u64, 0u64);
     for line in text.lines() {
         let mut fields = line.split('\t');
@@ -2159,7 +2160,11 @@ fn summarize(text: &str) -> Option<String> {
                 hits += 1;
                 hit_bytes += bytes.parse::<u64>().unwrap_or(0);
                 hit_ms += ms.parse::<u64>().unwrap_or(0);
-                copied |= detail == "copy";
+                match detail {
+                    "clone" => cloned = true,
+                    "hardlink" => hardlinked = true,
+                    _ => copied = true,
+                }
             }
             "miss" => {
                 misses += 1;
@@ -2173,7 +2178,12 @@ fn summarize(text: &str) -> Option<String> {
     if hits + misses == 0 {
         return None;
     }
-    let how = if copied { "copied" } else { "cloned, no extra disk" };
+    let how = match (cloned, hardlinked, copied) {
+        (_, true, false) => "hardlinked, no extra disk",
+        (_, true, true) => "hardlinked & copied",
+        (_, false, true) => "copied",
+        (_, false, false) => "cloned, no extra disk",
+    };
     let mut s = format!("forge: {hits} unit{} from the store", if hits == 1 { "" } else { "s" });
     if hits > 0 {
         s += &format!(" ({} {how}; {:.1} s of rustc skipped)", human(hit_bytes), hit_ms as f64 / 1000.0);
@@ -4703,6 +4713,9 @@ pub fn store_cmd(args: &[String]) -> i32 {
             println!("files            {} ({})", st.blobs, human(st.blob_bytes));
             println!("reused           {} times, {:.1} s of rustc skipped", st.hits, st.hit_ms as f64 / 1000.0);
             println!("space saved      {} cloned into target dirs instead of rebuilt and stored again", human(st.hit_bytes_cloned));
+            if st.hit_bytes_hardlinked > 0 {
+                println!("                 {} hardlinked (read-only) into target dirs", human(st.hit_bytes_hardlinked));
+            }
             if st.hit_bytes_copied > 0 {
                 println!("                 {} copied (the filesystem cannot clone, or the store is on another volume)", human(st.hit_bytes_copied));
             }
@@ -4716,7 +4729,7 @@ pub fn store_cmd(args: &[String]) -> i32 {
                 );
             }
             let target = project_target_dir(&cwd);
-            if std::env::var_os("FORGE_STORE_NO_CLONE").is_none() && store::different_filesystems(&root, &target) {
+            if store::link_mode() != store::LinkMode::Copy && store::different_filesystems(&root, &target) {
                 println!(
                     "note             store and {} are on different filesystems; reflinks disabled",
                     target.display()

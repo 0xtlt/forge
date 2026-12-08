@@ -54,6 +54,7 @@ const LEGACY_STORE_VERSION: &str = "v1";
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Method {
     Clone,
+    Hardlink,
     Copy,
 }
 
@@ -61,9 +62,144 @@ impl Method {
     pub fn name(self) -> &'static str {
         match self {
             Method::Clone => "clone",
+            Method::Hardlink => "hardlink",
             Method::Copy => "copy",
         }
     }
+}
+
+/// Controls how store outputs are restored into target directories.
+///
+/// Configured via `FORGE_STORE_LINK_MODE=auto|hardlink|copy` (default `auto`).
+/// `FORGE_STORE_NO_CLONE` (set to any value) forces [`LinkMode::Copy`] for
+/// backwards compatibility.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum LinkMode {
+    Auto,
+    Hardlink,
+    Copy,
+}
+
+pub fn link_mode() -> LinkMode {
+    if std::env::var_os("FORGE_STORE_NO_CLONE").is_some() {
+        return LinkMode::Copy;
+    }
+    match std::env::var("FORGE_STORE_LINK_MODE").ok().as_deref() {
+        Some(v) if v.eq_ignore_ascii_case("copy") => LinkMode::Copy,
+        Some(v) if v.eq_ignore_ascii_case("hardlink") => LinkMode::Hardlink,
+        _ => LinkMode::Auto,
+    }
+}
+
+/// Per-output restore policy passed by callers such as the rustc wrapper.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum RestorePolicy {
+    /// Allow read-only (`0444`) hardlinking of non-empty `.rlib` outputs,
+    /// including sharing an already-linked (`nlink > 1`) blob when the unit
+    /// also writes a fresh `.rmeta` for Cargo's freshness check.
+    AllowSharedHardlink,
+    /// Allow read-only (`0444`) hardlinking only when the blob is exclusive
+    /// (`nlink == 1`, so its `mtime` can be refreshed safely); fall back to
+    /// single-pass copy+verify when `nlink > 1`.
+    ExclusiveHardlinkOnly,
+    /// Never hardlink (e.g. C/C++ native object files).
+    #[cfg(unix)]
+    NoHardlink,
+}
+
+/// Strict allowlist of output extensions eligible for read-only (`0444`)
+/// hardlinking on non-reflink filesystems.
+///
+/// Only `.rlib` archives are hardlinked:
+/// - Plain `cargo` always unlinks `.rlib` files before invoking `rustc`, and
+///   post-processing tools (`strip`, `objcopy`, `patchelf`) never mutate them.
+/// - Every Cargo library unit writes a fresh copied `.rmeta` (`0644`) beside
+///   the `.rlib`, keeping downstream freshness checks accurate across worktrees.
+/// - All other outputs (binaries, executables, `.so`/`.dylib`/`.dll`, `.a`,
+///   `.dwo`, `.ll`, `.s`, `.bc`, `.rmeta`, `.d`, `.o`, build scripts, test
+///   binaries) always use reflink or single-pass copy+verify.
+#[cfg(unix)]
+pub(crate) fn hardlink_eligible_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("rlib"))
+}
+
+#[cfg(unix)]
+fn running_as_root() -> bool {
+    // SAFETY: `geteuid` has no preconditions and always succeeds.
+    unsafe { libc::geteuid() == 0 }
+}
+
+/// In-process cache of whether reflink (`FICLONE` / `clonefile`) is supported
+/// for a `(src_dev, dst_dev)` filesystem pair so non-reflink filesystems such
+/// as Linux `ext4` do not pay a failing `FICLONE` ioctl on every artifact.
+#[cfg(unix)]
+mod reflink_cache {
+    use std::collections::HashMap;
+    use std::io;
+    use std::sync::{Mutex, OnceLock};
+
+    static CACHE: OnceLock<Mutex<HashMap<(u64, u64), bool>>> = OnceLock::new();
+
+    fn map() -> &'static Mutex<HashMap<(u64, u64), bool>> {
+        CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+    }
+
+    pub(super) fn get(src_dev: u64, dst_dev: u64) -> Option<bool> {
+        map().lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(&(src_dev, dst_dev)).copied()
+    }
+
+    pub(super) fn set(src_dev: u64, dst_dev: u64, supported: bool) {
+        map().lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert((src_dev, dst_dev), supported);
+    }
+
+    /// Errors that indicate the filesystem pair cannot reflink (safe to cache
+    /// as `false`), rather than per-file or transient failures such as
+    /// `EINVAL` (e.g. btrfs `nodatacow`), `EEXIST`, `ENOENT`, `EACCES`, or
+    /// `ENOSPC`.
+    #[allow(unreachable_patterns)] // On Linux, ENOTSUP == EOPNOTSUPP.
+    pub(super) fn is_unsupported_error(err: &io::Error) -> bool {
+        if err.kind() == io::ErrorKind::Unsupported {
+            return true;
+        }
+        matches!(
+            err.raw_os_error(),
+            Some(libc::EOPNOTSUPP | libc::ENOTSUP | libc::ENOSYS | libc::ENOTTY)
+        )
+    }
+}
+
+/// Sets `file`'s modification time to the filesystem's own current clock.
+///
+/// Using `futimens(fd, NULL)` (`UTIME_NOW`) on Unix avoids stamping files with
+/// high-resolution `CLOCK_REALTIME` ahead of Linux's `CLOCK_REALTIME_COARSE`
+/// filesystem clock (which can otherwise make a restored artifact appear up to
+/// 4 ms newer than Cargo's `.fingerprint` file created immediately afterward).
+fn touch_file_now(file: &fs::File) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd;
+        // SAFETY: `file` holds a valid open descriptor and NULL requests `UTIME_NOW`.
+        if unsafe { libc::futimens(file.as_raw_fd(), std::ptr::null()) } == 0 {
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error())
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        file.set_modified(SystemTime::now())
+    }
+}
+
+#[cfg(unix)]
+fn path_dev(path: &Path) -> Option<u64> {
+    if let Ok(md) = fs::symlink_metadata(path) {
+        return Some(md.dev());
+    }
+    let abs = std::path::absolute(path).ok()?;
+    abs.ancestors().find_map(|p| fs::metadata(p).ok().map(|m| m.dev()))
 }
 
 #[cfg(target_os = "macos")]
@@ -72,7 +208,7 @@ fn clone_file(src: &Path, dst: &Path) -> io::Result<()> {
     unsafe extern "C" {
         fn clonefile(src: *const c_char, dst: *const c_char, flags: u32) -> c_int;
     }
-    if std::env::var_os("FORGE_STORE_NO_CLONE").is_some() {
+    if link_mode() == LinkMode::Copy {
         return Err(io::ErrorKind::Unsupported.into());
     }
     let s = CString::new(src.as_os_str().as_bytes())?;
@@ -87,7 +223,7 @@ fn clone_file(src: &Path, dst: &Path) -> io::Result<()> {
 #[cfg(target_os = "linux")]
 fn clone_file(src: &Path, dst: &Path) -> io::Result<()> {
     use std::os::fd::AsRawFd;
-    if std::env::var_os("FORGE_STORE_NO_CLONE").is_some() {
+    if link_mode() == LinkMode::Copy {
         return Err(io::ErrorKind::Unsupported.into());
     }
     // Never a link, a FIFO or a device: only the regular file at `src`.
@@ -119,7 +255,7 @@ fn clone_file(src: &Path, dst: &Path) -> io::Result<()> {
 /// side writes to them.
 #[cfg(windows)]
 fn clone_file(src: &Path, dst: &Path) -> io::Result<()> {
-    if std::env::var_os("FORGE_STORE_NO_CLONE").is_some() {
+    if link_mode() == LinkMode::Copy {
         return Err(io::ErrorKind::Unsupported.into());
     }
     block_clone::clone(src, dst)
@@ -727,6 +863,59 @@ fn read_verified_file(path: &Path, sha: &str, size: u64, bytes: &mut Vec<u8>) ->
     }
     verify_file_contents(&mut file, sha, size, bytes)?;
     Ok(file)
+}
+
+const STREAM_BUF_SIZE: usize = 64 * 1024;
+
+fn verify_file_stream(file: &mut fs::File, sha: &str, size: u64, buf: &mut Vec<u8>) -> io::Result<()> {
+    buf.resize(STREAM_BUF_SIZE, 0);
+    let mut hasher = blake3::Hasher::new();
+    let mut total: u64 = 0;
+    loop {
+        let n = file.read(buf)?;
+        if n == 0 {
+            break;
+        }
+        total = total.saturating_add(n as u64);
+        if total > size {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "stored blob does not match its hash"));
+        }
+        hasher.update(&buf[..n]);
+    }
+    if total != size || hasher.finalize().to_hex().as_str() != sha {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "stored blob does not match its hash"));
+    }
+    Ok(())
+}
+
+/// Streams `from` into `to` while computing BLAKE3 in a single pass, verifying
+/// both exact length and digest before returning `Ok(())`.
+fn copy_and_verify(
+    from: &mut fs::File,
+    to: &mut fs::File,
+    sha: &str,
+    size: u64,
+    buf: &mut Vec<u8>,
+) -> io::Result<()> {
+    buf.resize(STREAM_BUF_SIZE, 0);
+    let mut hasher = blake3::Hasher::new();
+    let mut total: u64 = 0;
+    loop {
+        let n = from.read(buf)?;
+        if n == 0 {
+            break;
+        }
+        total = total.saturating_add(n as u64);
+        if total > size {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "stored blob does not match its hash"));
+        }
+        hasher.update(&buf[..n]);
+        to.write_all(&buf[..n])?;
+    }
+    if total != size || hasher.finalize().to_hex().as_str() != sha {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "stored blob does not match its hash"));
+    }
+    Ok(())
 }
 
 fn verify_file_contents(file: &mut fs::File, sha: &str, size: u64, bytes: &mut Vec<u8>) -> io::Result<()> {
@@ -1549,7 +1738,40 @@ impl Store {
 
     /// Clones `src` to the new file `dst`, one of them in the store and the
     /// other in the directory of `project`, the build's side.
-    #[cfg(not(windows))]
+    #[cfg(unix)]
+    fn clone_into(&self, src: &Path, dst: &Path, _project: &Path) -> io::Result<()> {
+        if link_mode() == LinkMode::Copy {
+            return Err(io::ErrorKind::Unsupported.into());
+        }
+        let devs = path_dev(src).zip(dst.parent().and_then(path_dev));
+        if let Some((src_dev, dst_dev)) = devs {
+            if src_dev != dst_dev {
+                return Err(io::Error::from_raw_os_error(libc::EXDEV));
+            }
+            if reflink_cache::get(src_dev, dst_dev) == Some(false) {
+                return Err(io::ErrorKind::Unsupported.into());
+            }
+        }
+        match clone_file(src, dst) {
+            Ok(()) => {
+                if let Some((src_dev, dst_dev)) = devs {
+                    reflink_cache::set(src_dev, dst_dev, true);
+                }
+                Ok(())
+            }
+            Err(e) => {
+                if let Some((src_dev, dst_dev)) = devs
+                    && src_dev == dst_dev
+                    && reflink_cache::is_unsupported_error(&e)
+                {
+                    reflink_cache::set(src_dev, dst_dev, false);
+                }
+                Err(e)
+            }
+        }
+    }
+
+    #[cfg(not(any(unix, windows)))]
     fn clone_into(&self, src: &Path, dst: &Path, _project: &Path) -> io::Result<()> {
         clone_file(src, dst)
     }
@@ -1562,7 +1784,7 @@ impl Store {
     /// store; a store that cannot clone says so at most once.
     #[cfg(windows)]
     fn clone_into(&self, src: &Path, dst: &Path, project: &Path) -> io::Result<()> {
-        if std::env::var_os("FORGE_STORE_NO_CLONE").is_some() {
+        if link_mode() == LinkMode::Copy {
             return Err(io::ErrorKind::Unsupported.into());
         }
         let dir = project.parent().unwrap_or(project);
@@ -1704,7 +1926,13 @@ impl Store {
     /// `ingest_hashed_file` clones the on-disk file instead of writing the
     /// buffer, so holding large buffers in memory is unnecessary.
     pub fn prefers_buffered_ingest(&self, out_dir: &Path) -> bool {
-        if std::env::var_os("FORGE_STORE_NO_CLONE").is_some() || different_filesystems(&self.root, out_dir) {
+        if link_mode() == LinkMode::Copy || different_filesystems(&self.root, out_dir) {
+            return true;
+        }
+        #[cfg(unix)]
+        if let Some((sd, td)) = path_dev(&self.root).zip(path_dev(out_dir))
+            && reflink_cache::get(sd, td) == Some(false)
+        {
             return true;
         }
         !cfg!(target_os = "macos")
@@ -1942,6 +2170,9 @@ impl Store {
     fn reclone_output(&self, file: &Path, blob: &Path, sha: &str, src: &fs::Metadata) -> io::Result<()> {
         use std::os::unix::fs::MetadataExt;
 
+        if link_mode() == LinkMode::Copy {
+            return Err(io::ErrorKind::Unsupported.into());
+        }
         let md = fs::symlink_metadata(file)?;
         if !md.is_file() || md.len() != src.len() || md.dev() != src.dev()
             || md.nlink() != 1 || md.uid() != src.uid() || md.gid() != src.gid()
@@ -1950,8 +2181,11 @@ impl Store {
         {
             return Err(io::Error::other("file cannot be safely replaced with a clone"));
         }
+        if reflink_cache::get(src.dev(), md.dev()) == Some(false) {
+            return Err(io::ErrorKind::Unsupported.into());
+        }
         let tmp = self.tmp_path();
-        self.with_store_parent(&tmp, || clone_file(blob, &tmp))?;
+        self.with_store_parent(&tmp, || self.clone_into(blob, &tmp, file))?;
         let result = (|| {
             // A damaged store entry must never replace a successful compiler
             // output. Verify the temporary clone before publishing it.
@@ -2022,26 +2256,269 @@ impl Store {
 
     /// Prepare a fresh, verified file beside its destination. The caller
     /// can validate all the outputs of a unit before publishing any of them.
+    #[cfg(test)]
     pub fn stage_output(&self, output: &Output, dest: PathBuf, bytes: &mut Vec<u8>) -> io::Result<StagedOutput> {
+        self.stage_output_with_policy(output, dest, bytes, RestorePolicy::AllowSharedHardlink, None)
+    }
+
+    /// Like [`Store::stage_output`], with an explicit [`RestorePolicy`] and an
+    /// optional minimum `mtime` required for Cargo freshness when hardlinking
+    /// an already-shared blob (`nlink > 1`).
+    pub fn stage_output_with_policy(
+        &self,
+        output: &Output,
+        dest: PathBuf,
+        bytes: &mut Vec<u8>,
+        policy: RestorePolicy,
+        min_mtime: Option<SystemTime>,
+    ) -> io::Result<StagedOutput> {
         if !valid_blob_id(&output.sha) {
             return Err(io::Error::other("bad blob name"));
         }
-        self.stage_verified(output, dest, bytes).inspect_err(|e| self.on_read_failure(&output.sha, e))
+        self.stage_verified_with_policy(output, dest, bytes, policy, min_mtime)
+            .inspect_err(|e| self.on_read_failure(&output.sha, e))
     }
 
-    fn stage_verified(&self, output: &Output, dest: PathBuf, bytes: &mut Vec<u8>) -> io::Result<StagedOutput> {
+    #[cfg(unix)]
+    #[allow(clippy::too_many_arguments)]
+    fn try_stage_hardlink(
+        &self,
+        blob: &Path,
+        output: &Output,
+        dest: &Path,
+        target_dev: u64,
+        allow_shared_blob: bool,
+        min_mtime: Option<SystemTime>,
+        bytes: &mut Vec<u8>,
+    ) -> io::Result<Option<StagedOutput>> {
+        let blob_file = open_regular(blob)?;
+        let md = blob_file.metadata()?;
+        if !md.is_file() || md.len() != output.size {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "store file truncated or incorrect size"));
+        }
+        if md.dev() != target_dev {
+            return Ok(None);
+        }
+        const DESIRED_MODE: u32 = 0o444;
+        let cur_mode = md.permissions().mode() & 0o777;
+        let cur_exec = (cur_mode & 0o111) != 0;
+        let cur_writable = (cur_mode & 0o222) != 0;
+        if md.nlink() > 1 {
+            // Only reuse an already-shared inode (`nlink > 1`) when the caller
+            // also writes a fresh `.rmeta` for Cargo's freshness check, and
+            // never link to a writable or executable shared inode.
+            if !allow_shared_blob || cur_exec || cur_writable {
+                return Ok(None);
+            }
+            // Never bump `mtime` on an already-shared inode (that would dirty
+            // Cargo fingerprints in other worktrees). If the existing blob is
+            // older than the caller's newest input/dependency, fall back to a
+            // fresh single-pass copy instead.
+            if let Some(min_mtime) = min_mtime
+                && md.modified().map_or(true, |t| t < min_mtime)
+            {
+                return Ok(None);
+            }
+        } else {
+            // Exclusive blob (`nlink == 1`): nobody else shares this inode yet.
+            // Refresh `mtime` and enforce read-only `0444` mode BEFORE
+            // `hard_link` so Cargo sees a fresh output and no non-root consumer
+            // can truncate-in-place.
+            if touch_file_now(&blob_file).is_err() {
+                return Ok(None);
+            }
+            if cur_mode != DESIRED_MODE
+                && blob_file.set_permissions(fs::Permissions::from_mode(DESIRED_MODE)).is_err()
+            {
+                return Ok(None);
+            }
+        }
+        let tmp = loop {
+            let tmp = temp_sibling(dest);
+            if tmp == dest { continue; }
+            match with_parent(&tmp, || fs::hard_link(blob, &tmp)) {
+                Ok(()) => break tmp,
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(_) => return Ok(None),
+            }
+        };
+        let mut staged = StagedOutput {
+            tmp,
+            dest: dest.to_path_buf(),
+            method: Method::Hardlink,
+            published: false,
+            verified_metadata: None,
+        };
+        let mut file = open_regular(&staged.tmp)?;
+        let before = file.metadata()?;
+        let linked_mode = before.permissions().mode() & 0o777;
+        // Guard against a concurrent blob swap or mode race.
+        if before.dev() != md.dev()
+            || before.ino() != md.ino()
+            || (linked_mode & 0o333) != 0
+        {
+            return Ok(None);
+        }
+        verify_file_stream(&mut file, &output.sha, output.size, bytes)?;
+        let after = file.metadata()?;
+        if before.len() != output.size || !same_file_version(&before, &after) {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "staged output changed during verification"));
+        }
+        staged.verified_metadata = Some(before);
+        Ok(Some(staged))
+    }
+
+    #[cfg(unix)]
+    fn stage_verified_with_policy(
+        &self,
+        output: &Output,
+        dest: PathBuf,
+        bytes: &mut Vec<u8>,
+        policy: RestorePolicy,
+        min_mtime: Option<SystemTime>,
+    ) -> io::Result<StagedOutput> {
         let blob = self.blob_path(&output.sha);
         self.check_parent(&blob)?;
-        // Keep the temporary name independent of the artifact: a valid
-        // 255-character filename has no room for a suffix. Reserve a new
-        // sibling even when another restore is running in this process.
-        let direct_write = cfg!(windows) && !dest.extension().and_then(|e| e.to_str())
-            .is_some_and(|e| e.eq_ignore_ascii_case("dll") || e.eq_ignore_ascii_case("exe"));
-        let (tmp, mut new_file) = loop {
+        let blob_md = store_file_metadata(&blob, Some(output.size))?;
+        let blob_dev = blob_md.dev();
+        let mode = link_mode();
+
+        let parent = dest.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+        let target_dev = match fs::metadata(parent) {
+            Ok(md) => md.dev(),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                fs::create_dir_all(parent)?;
+                fs::metadata(parent)?.dev()
+            }
+            Err(e) => return Err(e),
+        };
+        let same_fs = blob_dev == target_dev;
+        if !same_fs && mode != LinkMode::Copy {
+            self.note_cross_device();
+        }
+
+        // 1. In `auto` mode on the same filesystem, try copy-on-write reflink
+        //    first (cached per `(store_dev, target_dev)` so non-reflink mounts
+        //    such as ext4 skip failing `FICLONE` ioctls after the first probe).
+        if mode == LinkMode::Auto && same_fs && reflink_cache::get(blob_dev, target_dev) != Some(false) {
+            let cloned_tmp = loop {
+                let tmp = temp_sibling(&dest);
+                if tmp == dest { continue; }
+                match with_parent(&tmp, || self.clone_into(&blob, &tmp, &dest)) {
+                    Ok(()) => break Some(tmp),
+                    Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                    Err(e) if is_exdev(&e) => {
+                        self.note_cross_device();
+                        break None;
+                    }
+                    Err(_) => break None,
+                }
+            };
+            if let Some(tmp) = cloned_tmp {
+                let mut staged = StagedOutput {
+                    tmp,
+                    dest,
+                    method: Method::Clone,
+                    published: false,
+                    verified_metadata: None,
+                };
+                store_file_metadata(&staged.tmp, Some(output.size))?;
+                let mut file = open_regular(&staged.tmp)?;
+                file.set_permissions(fs::Permissions::from_mode(if output.exec { 0o755 } else { 0o644 }))?;
+                touch_file_now(&file)?;
+                // Snapshot the descriptor before reading so its stamp cannot
+                // pick up timestamps from a later write to the verified bytes.
+                let before = file.metadata().ok();
+                verify_file_stream(&mut file, &output.sha, output.size, bytes)?;
+                if let (Some(before), Ok(after)) = (before, file.metadata()) {
+                    if before.len() != output.size || !same_file_version(&before, &after) {
+                        return Err(io::Error::new(io::ErrorKind::InvalidData, "staged output changed during verification"));
+                    }
+                    staged.verified_metadata = Some(before);
+                }
+                return Ok(staged);
+            }
+        }
+
+        // 2. Safe read-only (`0444`) hardlink on the same filesystem (non-reflink
+        //    `auto` fallback when non-root, or explicit `FORGE_STORE_LINK_MODE=hardlink`).
+        //    Strict allowlist: only non-empty, non-executable `.rlib` files.
+        //    In `auto` mode, skip hardlinking as root (`euid == 0`) because root
+        //    bypasses `0444` read-only permissions and could truncate shared blobs.
+        let allow_hardlink = policy != RestorePolicy::NoHardlink
+            && match mode {
+                LinkMode::Hardlink => true,
+                LinkMode::Auto => !running_as_root(),
+                LinkMode::Copy => false,
+            };
+        let allow_shared_blob = policy == RestorePolicy::AllowSharedHardlink;
+        if allow_hardlink
+            && same_fs
+            && output.size > 0
+            && !output.exec
+            && hardlink_eligible_path(&dest)
+            && let Some(staged) =
+                self.try_stage_hardlink(&blob, output, &dest, target_dev, allow_shared_blob, min_mtime, bytes)?
+        {
+            return Ok(staged);
+        }
+
+        // 3. Single-pass stream copy + BLAKE3 verify fallback.
+        let copy_mode = if output.exec { 0o755 } else { 0o644 };
+        let (tmp, mut to) = loop {
+            let tmp = temp_sibling(&dest);
+            if tmp == dest { continue; }
+            match with_parent(&tmp, || {
+                let mut opts = fs::File::options();
+                opts.write(true).create_new(true);
+                std::os::unix::fs::OpenOptionsExt::mode(&mut opts, copy_mode);
+                opts.open(&tmp)
+            }) {
+                Ok(file) => break (tmp, file),
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e),
+            }
+        };
+        let mut staged = StagedOutput {
+            tmp,
+            dest,
+            method: Method::Copy,
+            published: false,
+            verified_metadata: None,
+        };
+        let mut from = open_regular(&blob)?;
+        if from.metadata()?.len() != output.size {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "store file truncated or incorrect size"));
+        }
+        copy_and_verify(&mut from, &mut to, &output.sha, output.size, bytes)?;
+        to.set_permissions(fs::Permissions::from_mode(copy_mode))?;
+        touch_file_now(&to)?;
+        let md = to.metadata()?;
+        if md.len() != output.size {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "staged output changed during verification"));
+        }
+        staged.verified_metadata = Some(md);
+        Ok(staged)
+    }
+
+    #[cfg(not(unix))]
+    fn stage_verified_with_policy(
+        &self,
+        output: &Output,
+        dest: PathBuf,
+        bytes: &mut Vec<u8>,
+        _policy: RestorePolicy,
+        _min_mtime: Option<SystemTime>,
+    ) -> io::Result<StagedOutput> {
+        let blob = self.blob_path(&output.sha);
+        self.check_parent(&blob)?;
+        store_file_metadata(&blob, Some(output.size))?;
+        let (tmp, new_file) = loop {
             let tmp = temp_sibling(&dest);
             if tmp == dest { continue; }
             match with_parent(&tmp, || self.clone_into(&blob, &tmp, &dest)) {
                 Ok(()) => break (tmp, None),
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
                 Err(e) if is_exdev(&e) => self.note_cross_device(),
                 Err(_) => {}
             }
@@ -2057,55 +2534,28 @@ impl Store {
             dest,
             method,
             published: false,
-            #[cfg(unix)]
-            verified_metadata: None,
         };
-        #[cfg(unix)]
-        let mut staged = staged;
-        // Where it cannot clone, Windows restores ordinary artifacts from
-        // verified bytes. Keep the native copy for executables and DLLs,
-        // and for Unix metadata.
-        if let Some(mut file) = new_file.take_if(|_| direct_write) {
-            read_verified(&blob, &output.sha, Some(output.size), bytes)?;
-            file.write_all(bytes)?;
+        if let Some(mut to) = new_file {
+            // Stream-copy and verify BLAKE3 in a single pass directly into the
+            // newly created temporary file (including `.exe` and `.dll` on
+            // Windows) so non-cloned restores avoid a double read and never
+            // publish unverified bytes.
+            let mut from = open_regular(&blob)?;
+            if from.metadata()?.len() != output.size {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "store file truncated or incorrect size"));
+            }
+            copy_and_verify(&mut from, &mut to, &output.sha, output.size, bytes)?;
+            #[cfg(windows)]
+            touch_file_now(&to)?;
         } else {
-            if let Some(file) = new_file {
-                // Into the file this call created: never through a link
-                // that replaced it in the meantime.
-                #[cfg(unix)]
-                {
-                    let mut file = file;
-                    io::copy(&mut open_regular(&blob)?, &mut file)?;
-                }
-                #[cfg(not(unix))]
-                {
-                    drop(file);
-                    fs::copy(&blob, &staged.tmp)?;
-                }
+            let mut file = open_regular(&staged.tmp)?;
+            if file.metadata()?.len() != output.size {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "store file truncated or incorrect size"));
             }
-            #[cfg(unix)]
-            {
-                store_file_metadata(&staged.tmp, Some(output.size))?;
-                let mut file = open_regular(&staged.tmp)?;
-                file.set_permissions(fs::Permissions::from_mode(if output.exec { 0o755 } else { 0o644 }))?;
-                file.set_modified(SystemTime::now())?;
-                // Snapshot the descriptor before reading so its stamp cannot
-                // pick up timestamps from a later write to the verified bytes.
-                let before = file.metadata().ok();
-                verify_file_contents(&mut file, &output.sha, output.size, bytes)?;
-                if let (Some(before), Ok(after)) = (before, file.metadata()) {
-                    if before.len() != output.size || !same_file_version(&before, &after) {
-                        return Err(io::Error::new(io::ErrorKind::InvalidData, "staged output changed during verification"));
-                    }
-                    staged.verified_metadata = Some(before);
-                }
-            }
-            #[cfg(not(unix))]
-            {
-                let _ = read_verified(&staged.tmp, &output.sha, Some(output.size), bytes)?;
-                #[cfg(windows)]
-                fs::File::options().write(true).open(&staged.tmp)?.set_modified(SystemTime::now())?;
-            }
+            verify_file_stream(&mut file, &output.sha, output.size, bytes)?;
+            drop(file);
+            #[cfg(windows)]
+            touch_file_now(&fs::File::options().write(true).open(&staged.tmp)?)?;
         }
         Ok(staged)
     }
@@ -2395,10 +2845,10 @@ impl Store {
                     "hit" => {
                         st.hits += 1;
                         st.hit_ms += ms;
-                        if f[3] == "clone" {
-                            st.hit_bytes_cloned += bytes;
-                        } else {
-                            st.hit_bytes_copied += bytes;
+                        match f[3] {
+                            "clone" => st.hit_bytes_cloned += bytes,
+                            "hardlink" => st.hit_bytes_hardlinked += bytes,
+                            _ => st.hit_bytes_copied += bytes,
                         }
                     }
                     "put" => {
@@ -2960,6 +3410,7 @@ pub struct Status {
     pub blob_bytes: u64,
     pub hits: u64,
     pub hit_bytes_cloned: u64,
+    pub hit_bytes_hardlinked: u64,
     pub hit_bytes_copied: u64,
     pub hit_ms: u64,
     pub puts: u64,
@@ -3408,7 +3859,8 @@ mod tests {
         fs::create_dir_all(dest.parent().unwrap()).unwrap();
         fs::write(&dest, b"stale").unwrap();
         let before = SystemTime::now() - Duration::from_secs(2);
-        materialize(&store, &m.outputs[0].sha, &dest, true).unwrap();
+        let method = materialize(&store, &m.outputs[0].sha, &dest, true).unwrap();
+        assert_ne!(method, Method::Hardlink, "executable outputs are never hardlinked");
         assert_eq!(fs::read(&dest).unwrap(), b"compiled bytes");
         let md = fs::metadata(&dest).unwrap();
         assert!(md.modified().unwrap() >= before, "materialized files must look freshly built");
@@ -3431,9 +3883,11 @@ mod tests {
     fn restore_stamps_only_the_verified_staged_version() {
         let dir = test_dir("restore-staged-version");
         let store = Store::open(&dir.join("store")).unwrap();
-        let dest = dir.join("artifact");
+        // Use `.rmeta` so the staged file is always writable (copied/cloned) on
+        // every filesystem, allowing in-place tamper simulation.
+        let dest = dir.join("artifact.rmeta");
         let sha = store.ingest_bytes(b"original").unwrap();
-        let output = Output { rel: "artifact".into(), sha, size: 8, exec: false };
+        let output = Output { rel: "artifact.rmeta".into(), sha, size: 8, exec: false };
         let stage = || store.stage_output(&output, dest.clone(), &mut Vec::new()).unwrap();
 
         let staged = stage();
@@ -3691,12 +4145,23 @@ mod tests {
         }
         assert_eq!(private_size(&shm_src), None);
 
-        // The store on tmpfs copies, stages and verifies without stray files.
+        // The store on tmpfs ingests by copy, hardlinks `.rlib` outputs on the
+        // same filesystem (0444 when non-root), and copies `.rmeta` and other
+        // artifacts (0644/0755) without stray files.
         let store = Store::open(&other.join("store")).unwrap();
         let sha = hash::hex_of(&bytes);
         assert_eq!(store.ingest_file(&shm_src, &sha).unwrap(), Method::Copy);
-        assert_eq!(materialize(&store, &sha, &other.join("restored"), false).unwrap(), Method::Copy);
-        assert_eq!(fs::read(other.join("restored")).unwrap(), bytes);
+        let expect_rlib = match link_mode() {
+            LinkMode::Hardlink => Method::Hardlink,
+            LinkMode::Auto if !running_as_root() => Method::Hardlink,
+            _ => Method::Copy,
+        };
+        assert_eq!(materialize(&store, &sha, &other.join("restored.rlib"), false).unwrap(), expect_rlib);
+        assert_eq!(fs::read(other.join("restored.rlib")).unwrap(), bytes);
+        assert_eq!(materialize(&store, &sha, &other.join("restored.rmeta"), false).unwrap(), Method::Copy);
+        assert_eq!(fs::read(other.join("restored.rmeta")).unwrap(), bytes);
+        assert_eq!(materialize(&store, &sha, &other.join("restored_bin"), true).unwrap(), Method::Copy);
+        assert_eq!(fs::read(other.join("restored_bin")).unwrap(), bytes);
         assert!(fs::read_dir(other.join("store/v2/tmp")).unwrap().next().is_none());
         let _ = fs::remove_dir_all(&other);
         let _ = fs::remove_dir_all(&dir);
@@ -3833,24 +4298,201 @@ mod tests {
     fn linux_stage_output_clones_and_sets_permissions() {
         let dir = test_dir("linux-stage");
         let store = Store::open(&dir.join("store")).unwrap();
-        let bytes = noise(256 * 1024, 7);
-        let sha = hash::hex_of(&bytes);
-        let src = dir.join("built");
-        fs::write(&src, &bytes).unwrap();
-        store.ingest_file(&src, &sha).unwrap();
-        for (name, exec, mode) in [("bin", true, 0o755), ("lib.rlib", false, 0o644)] {
+        for (idx, (name, exec)) in [("bin", true), ("lib.rlib", false), ("lib.rmeta", false)].into_iter().enumerate() {
+            let bytes = noise(256 * 1024, 7 + idx as u64);
+            let sha = hash::hex_of(&bytes);
+            let src = dir.join(format!("built-{idx}"));
+            fs::write(&src, &bytes).unwrap();
+            store.ingest_file(&src, &sha).unwrap();
             let dest = dir.join("target").join(name);
             fs::create_dir_all(dest.parent().unwrap()).unwrap();
             let method = materialize(&store, &sha, &dest, exec).unwrap();
+            let is_rlib = name.ends_with(".rlib") && !exec;
+            let expect_hardlink = match link_mode() {
+                LinkMode::Hardlink => is_rlib,
+                LinkMode::Auto => is_rlib && !running_as_root(),
+                LinkMode::Copy => false,
+            };
             if let Some(clone) = expect_clone(&dir) {
-                assert_eq!(method, if clone { Method::Clone } else { Method::Copy });
+                let expected = if clone {
+                    Method::Clone
+                } else if expect_hardlink {
+                    Method::Hardlink
+                } else {
+                    Method::Copy
+                };
+                assert_eq!(method, expected, "{name}");
             }
             assert_eq!(fs::read(&dest).unwrap(), bytes);
-            assert_eq!(fs::metadata(&dest).unwrap().permissions().mode() & 0o777, mode);
+            let expected_mode = match (method, exec) {
+                (Method::Hardlink, _) => 0o444,
+                (_, true) => 0o755,
+                (_, false) => 0o644,
+            };
+            assert_eq!(fs::metadata(&dest).unwrap().permissions().mode() & 0o777, expected_mode, "{name}");
             if method == Method::Clone && fs_type(&dir) == BTRFS {
                 assert_eq!(private_size(&dest), Some(0));
             }
         }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hardlink_restore_allowlists_only_nonempty_rlibs_with_readonly_mode() {
+        const NAME: &str = "store::tests::hardlink_restore_allowlists_only_nonempty_rlibs_with_readonly_mode";
+        if std::env::var("FORGE_STORE_LINK_MODE").ok().as_deref() != Some("hardlink") {
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([NAME, "--exact", "--test-threads=1"])
+                .env("FORGE_STORE_LINK_MODE", "hardlink")
+                .env_remove("FORGE_STORE_NO_CLONE")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            assert!(out.status.success() && stdout.contains("1 passed"), "{stdout}{}", String::from_utf8_lossy(&out.stderr));
+            return;
+        }
+        let dir = test_dir("hardlink-restore");
+        let store = Store::open(&dir.join("store")).unwrap();
+        let target = dir.join("target/debug/deps");
+        fs::create_dir_all(&target).unwrap();
+
+        // 1. Non-exec `.rlib` -> 0444 hardlink sharing blob inode.
+        let rlib_bytes = b"rlib payload bytes for hardlink test";
+        let rlib_sha = store.ingest_bytes(rlib_bytes).unwrap();
+        let rlib_dest = target.join("libfoo.rlib");
+        assert_eq!(materialize(&store, &rlib_sha, &rlib_dest, false).unwrap(), Method::Hardlink);
+        let rlib_md = fs::symlink_metadata(&rlib_dest).unwrap();
+        let blob_md = fs::symlink_metadata(store.blob_path(&rlib_sha)).unwrap();
+        assert_eq!(rlib_md.ino(), blob_md.ino());
+        assert_eq!(rlib_md.nlink(), 2);
+        assert_eq!(rlib_md.permissions().mode() & 0o777, 0o444);
+        assert_eq!(blob_md.permissions().mode() & 0o777, 0o444);
+
+        // 2. Shared-blob guard (`nlink > 1`): `AllowSharedHardlink` shares the
+        //    `0444` inode across worktrees, while `ExclusiveHardlinkOnly` (used
+        //    when a unit does not write a fresh `.rmeta`) falls back to Copy.
+        let rlib_out = Output { rel: "libfoo.rlib".into(), sha: rlib_sha.clone(), size: rlib_bytes.len() as u64, exec: false };
+        let shared_dest = target.join("libfoo_wt3.rlib");
+        let (_, shared_method) = store
+            .stage_output_with_policy(&rlib_out, shared_dest.clone(), &mut Vec::new(), RestorePolicy::AllowSharedHardlink, None)
+            .unwrap()
+            .publish()
+            .unwrap();
+        assert_eq!(shared_method, Method::Hardlink);
+        assert_eq!(fs::symlink_metadata(&shared_dest).unwrap().nlink(), 3);
+
+        let excl_dest = target.join("libfoo_no_rmeta.rlib");
+        let (_, excl_method) = store
+            .stage_output_with_policy(&rlib_out, excl_dest.clone(), &mut Vec::new(), RestorePolicy::ExclusiveHardlinkOnly, None)
+            .unwrap()
+            .publish()
+            .unwrap();
+        assert_eq!(excl_method, Method::Copy);
+        assert_eq!(fs::symlink_metadata(&excl_dest).unwrap().nlink(), 1);
+        assert_eq!(fs::symlink_metadata(&excl_dest).unwrap().permissions().mode() & 0o777, 0o644);
+
+        // 3. Strict `.rlib`-only allowlist: binaries, shared libraries, staticlibs,
+        //    debug/IR/object files, `.rmeta`, `.d`, and exec `.rlib`s are NEVER hardlinked.
+        let non_rlib_cases = [
+            ("my_bin", true, 0o755),
+            ("build_script_build", true, 0o755),
+            ("libproc.so", true, 0o755),
+            ("libproc.dylib", true, 0o755),
+            ("proc.dll", false, 0o644),
+            ("libstatic.a", false, 0o644),
+            ("unit.dwo", false, 0o644),
+            ("unit.ll", false, 0o644),
+            ("unit.s", false, 0o644),
+            ("unit.bc", false, 0o644),
+            ("libfoo.rmeta", false, 0o644),
+            ("foo.d", false, 0o644),
+            ("native.o", false, 0o644),
+            ("exec_not_rlib.rlib", true, 0o755),
+        ];
+        for (name, exec, expected_mode) in non_rlib_cases {
+            let dest = target.join(name);
+            assert_eq!(materialize(&store, &rlib_sha, &dest, exec).unwrap(), Method::Copy, "{name}");
+            let md = fs::symlink_metadata(&dest).unwrap();
+            assert_eq!(md.nlink(), 1, "{name}");
+            assert_eq!(md.permissions().mode() & 0o777, expected_mode, "{name}");
+            assert_ne!(md.ino(), blob_md.ino(), "{name}");
+        }
+        // The shared `.rlib` blob's permissions remain untouched (`0444`).
+        assert_eq!(fs::symlink_metadata(store.blob_path(&rlib_sha)).unwrap().permissions().mode() & 0o777, 0o444);
+
+        // 4. Empty (`size == 0`) `.rlib` artifacts are NEVER hardlinked.
+        let empty_sha = store.ingest_bytes(b"").unwrap();
+        let empty_dest = target.join("empty.rlib");
+        assert_eq!(materialize(&store, &empty_sha, &empty_dest, false).unwrap(), Method::Copy);
+        assert_eq!(fs::symlink_metadata(&empty_dest).unwrap().nlink(), 1);
+        assert_eq!(fs::symlink_metadata(&empty_dest).unwrap().permissions().mode() & 0o777, 0o644);
+
+        // 5. `store.verify`, `store.gc`, and `rm -rf target` all work cleanly on `0444` blobs.
+        let report = store.verify(false);
+        assert!(report.problems.is_empty(), "{:?}", report.problems);
+        assert_eq!(report.blobs_ok, 2);
+        let gc = store.gc(&GcOpts { older_than: None, max_bytes: None, all: true }).unwrap();
+        assert_eq!(gc.blobs_removed, 2);
+        assert!(!store.blob_path(&rlib_sha).exists());
+        // Hardlinked targets remain intact after GC unlinks the store copy.
+        assert_eq!(fs::read(&rlib_dest).unwrap(), rlib_bytes);
+        assert_eq!(fs::read(&shared_dest).unwrap(), rlib_bytes);
+        fs::remove_dir_all(&target).unwrap();
+        assert!(!target.exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reflink_cache_does_not_cache_per_file_einval() {
+        assert!(reflink_cache::is_unsupported_error(&io::Error::from_raw_os_error(libc::EOPNOTSUPP)));
+        assert!(reflink_cache::is_unsupported_error(&io::Error::from_raw_os_error(libc::ENOSYS)));
+        assert!(!reflink_cache::is_unsupported_error(&io::Error::from_raw_os_error(libc::EINVAL)));
+        assert!(!reflink_cache::is_unsupported_error(&io::Error::from_raw_os_error(libc::EEXIST)));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn link_mode_copy_forces_single_pass_copy_and_rejects_corrupted_blob() {
+        const NAME: &str = "store::tests::link_mode_copy_forces_single_pass_copy_and_rejects_corrupted_blob";
+        if std::env::var("FORGE_STORE_LINK_MODE").ok().as_deref() != Some("copy") {
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([NAME, "--exact", "--test-threads=1"])
+                .env("FORGE_STORE_LINK_MODE", "copy")
+                .env_remove("FORGE_STORE_NO_CLONE")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            assert!(out.status.success() && stdout.contains("1 passed"), "{stdout}{}", String::from_utf8_lossy(&out.stderr));
+            return;
+        }
+        let dir = test_dir("link-mode-copy");
+        let store = Store::open(&dir.join("store")).unwrap();
+        let bytes = vec![0x5Au8; 256 * 1024 + 17];
+        let sha = store.ingest_bytes(&bytes).unwrap();
+        let dest = dir.join("target/libbig.rlib");
+        fs::create_dir_all(dest.parent().unwrap()).unwrap();
+        let before = SystemTime::now() - Duration::from_secs(2);
+        assert_eq!(materialize(&store, &sha, &dest, false).unwrap(), Method::Copy);
+        let md = fs::symlink_metadata(&dest).unwrap();
+        assert_eq!(md.nlink(), 1);
+        assert_eq!(md.permissions().mode() & 0o777, 0o644);
+        assert!(md.modified().unwrap() >= before);
+        assert_eq!(fs::read(&dest).unwrap(), bytes);
+
+        // Corrupt one byte in the middle of the multi-chunk blob and verify
+        // single-pass copy rejects it without overwriting `dest` or leaking temps.
+        let mut corrupted = bytes.clone();
+        corrupted[130_000] ^= 0xFF;
+        fs::write(store.blob_path(&sha), &corrupted).unwrap();
+        let output = Output { rel: "libbig.rlib".into(), sha: sha.clone(), size: bytes.len() as u64, exec: false };
+        assert_eq!(
+            store.stage_output(&output, dest.clone(), &mut Vec::new()).err().map(|e| e.kind()),
+            Some(io::ErrorKind::InvalidData)
+        );
+        assert_eq!(fs::read(&dest).unwrap(), bytes);
+        assert_eq!(fs::read_dir(dest.parent().unwrap()).unwrap().count(), 1, "no temp sibling left behind");
         let _ = fs::remove_dir_all(&dir);
     }
 

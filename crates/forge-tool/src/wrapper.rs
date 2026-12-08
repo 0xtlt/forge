@@ -657,12 +657,105 @@ impl<'a> Invocation<'a> {
     /// directory when it runs (`std::env::var("CARGO_MANIFEST_DIR")`: the
     /// name is in its dylib)? It can then read files rustc knows nothing
     /// about, which may be different in another checkout.
+    ///
+    /// `-L dependency=` directories only resolve transitive dependencies of
+    /// `--extern` crates (`rustc` never loads a direct `extern crate` solely
+    /// from `-L dependency=`). To prevent unrelated proc-macros sitting in a
+    /// shared `target/<profile>/deps` directory from poisoning every workspace
+    /// crate:
+    /// - Direct `--extern` libraries (`.rlib`/`.rmeta`) and dylibs
+    ///   (`.so`/`.dylib`/`.dll`) are checked via their verified Forge
+    ///   `.manifest-reader` sidecar, which combines both direct `CARGO_MANIFEST_`
+    ///   references (for dylibs) and transitive dependencies whenever Forge
+    ///   compiles or restores an extern-able artifact.
+    /// - Only when an `--extern` artifact lacks a valid Forge sidecar (e.g.
+    ///   built outside Forge — including a Rust `dylib` that might re-export a
+    ///   manifest-reading proc-macro from `-L dependency=`), or a bare
+    ///   `--extern` is not matched to a verified-clean dylib, or `-L all=` /
+    ///   `-L crate=` search dirs are present, do we conservatively fall back to
+    ///   scanning `-L` directories.
     fn loads_manifest_reader(&self) -> bool {
-        let dylib = |p: &Path| p.extension().is_some_and(|x| x == "dylib" || x == "so" || x == "dll");
-        let mut files: Vec<PathBuf> = self.externs.iter().filter_map(|e| e.path.map(PathBuf::from)).filter(|p| dylib(p)).collect();
-        for dir in &self.dep_dirs {
+        let mut need_dep_dir_scan = false;
+        for e in &self.externs {
+            let Some(path) = e.path.map(Path::new) else {
+                // Bare `--extern name` (no `=path`): sysroot crates such as
+                // `proc_macro`, `std`, `core`, `alloc`, and `test` live in the
+                // sysroot and never re-export user proc-macros.
+                let crate_name = e.spec.rsplit(':').next().unwrap_or(e.spec).replace('-', "_");
+                if matches!(crate_name.as_str(), "proc_macro" | "std" | "core" | "alloc" | "test") {
+                    continue;
+                }
+                // Check matching dylibs in dep_dirs; if none matched or any
+                // lacks a verified Forge sidecar, fall back conservatively.
+                let mut matched_dylib = false;
+                for dir in &self.dep_dirs {
+                    if let Ok(rd) = fs::read_dir(dir) {
+                        for entry in rd.flatten() {
+                            let p = entry.path();
+                            if is_dylib_path(&p) && dylib_matches_crate(&p, &crate_name) {
+                                matched_dylib = true;
+                                match cached_manifest_reader(&p) {
+                                    Some(true) => return true,
+                                    Some(false) => {}
+                                    None => {
+                                        if dylib_reads_manifest(&p) {
+                                            return true;
+                                        }
+                                        need_dep_dir_scan = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if !matched_dylib {
+                    need_dep_dir_scan = true;
+                }
+                continue;
+            };
+            if is_dylib_path(path) {
+                match cached_manifest_reader(path) {
+                    Some(true) => return true,
+                    Some(false) => {}
+                    None => {
+                        if dylib_reads_manifest(path) {
+                            return true;
+                        }
+                        // Without a verified Forge sidecar, this could be a Rust
+                        // `crate-type = ["dylib"]` crate re-exporting a
+                        // manifest-reading proc-macro from `-L dependency=`.
+                        need_dep_dir_scan = true;
+                    }
+                }
+            } else {
+                match cached_manifest_reader(path) {
+                    Some(true) => return true,
+                    Some(false) => {}
+                    None => need_dep_dir_scan = true,
+                }
+            }
+        }
+        let mut fallback_dirs: Vec<&str> = self
+            .search_dirs
+            .iter()
+            .filter(|(kind, _)| matches!(*kind, "all" | "crate"))
+            .map(|(_, dir)| *dir)
+            .collect();
+        if need_dep_dir_scan {
+            fallback_dirs.extend(self.dep_dirs.iter().copied());
+        }
+        if fallback_dirs.is_empty() {
+            return false;
+        }
+        let own_stem = self.output_stem();
+        let mut files = Vec::new();
+        for dir in fallback_dirs {
             if let Ok(rd) = fs::read_dir(dir) {
-                files.extend(rd.flatten().map(|e| e.path()).filter(|p| dylib(p)));
+                files.extend(
+                    rd.flatten()
+                        .map(|e| e.path())
+                        .filter(|p| is_dylib_path(p) && !is_own_output_dylib(p, &own_stem)),
+                );
             }
         }
         files.sort_unstable();
@@ -1109,7 +1202,7 @@ pub(super) fn tracks_env(name: &str) -> bool {
     // flag it becomes), and how many threads the plugin uses (what it
     // compiles does not depend on it).
     const NOT: &[&str] =
-        &["FORGE_STORE", "FORGE_STORE_NO_CLONE", "FORGE_HOME", "FORGE_BACKEND", "FORGE_CARGO", "FORGE_RUSTC", "FORGE_THREADS", "FORGE_VERBOSE", "FORGE_KEY_TRACE", "FORGE_NO_PROBE_CACHE", "FORGE_NATIVE_CACHE", "FORGE_HOST_MACROS",
+        &["FORGE_STORE", "FORGE_STORE_NO_CLONE", "FORGE_STORE_LINK_MODE", "FORGE_HOME", "FORGE_BACKEND", "FORGE_CARGO", "FORGE_RUSTC", "FORGE_THREADS", "FORGE_VERBOSE", "FORGE_KEY_TRACE", "FORGE_NO_PROBE_CACHE", "FORGE_NATIVE_CACHE", "FORGE_HOST_MACROS",
           "FORGE_POWER", "FORGE_JOBS", "FORGE_SCHEDULER", "FORGE_CODEGEN_THREADS", "FORGE_RELOCATE_WORKSPACE", "FORGE_NO_LLD",
           "FORGE_STORE_VERIFY", "FORGE_ALLOW_UNTRUSTED_BACKEND", "FORGE_OFFLINE",
           // Where `forge timings` collects events: what is built does not depend on it.
@@ -1529,24 +1622,160 @@ fn manifest_reader_file(artifact: &Path) -> PathBuf {
     artifact.parent().unwrap_or(Path::new(".")).join(".forge-ids").join(name)
 }
 
-/// Checks whether a proc-macro dylib mentions `CARGO_MANIFEST_`, caching the
-/// boolean result alongside `.forge-ids` keyed on the dylib's Unix identity stamp
-/// so workspace crate edits do not re-read tens of megabytes of proc-macro dylibs.
+fn is_rlib_or_rmeta(path: &Path) -> bool {
+    path.extension()
+        .and_then(|x| x.to_str())
+        .is_some_and(|x| x == "rlib" || x == "rmeta")
+}
+
+fn is_dylib_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|x| x.to_str())
+        .is_some_and(|x| x == "dylib" || x == "so" || x == "dll")
+}
+
+fn file_reads_manifest(path: &Path) -> bool {
+    let Ok(data) = fs::read(path) else {
+        return true;
+    };
+    contains(&data, b"CARGO_MANIFEST_")
+}
+
+fn dylib_matches_crate(path: &Path, crate_name: &str) -> bool {
+    let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+        return false;
+    };
+    let rest = stem.strip_prefix("lib").unwrap_or(stem);
+    rest == crate_name || rest.strip_prefix(crate_name).is_some_and(|tail| tail.starts_with('-'))
+}
+
+fn is_own_output_dylib(path: &Path, own_stem: &str) -> bool {
+    let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+        return false;
+    };
+    let rest = stem.strip_prefix("lib").unwrap_or(stem);
+    rest == own_stem
+}
+
+/// Records whether a compiled or restored extern-able artifact (`.rlib`,
+/// `.rmeta`, or `.so`/`.dylib`/`.dll`) reads `CARGO_MANIFEST_*` directly or
+/// transitively depends on a manifest-reading proc-macro.
+fn write_manifest_reader_with_stamp(
+    artifact: &Path,
+    reads: bool,
+    sha: &str,
+    stamp: Option<&str>,
+    data: Option<&[u8]>,
+) {
+    let dylib = is_dylib_path(artifact);
+    if !is_rlib_or_rmeta(artifact) && !dylib {
+        return;
+    }
+    let combined = reads
+        || (dylib
+            && match data {
+                Some(bytes) => contains(bytes, b"CARGO_MANIFEST_"),
+                None => file_reads_manifest(artifact),
+            });
+    let record = match stamp {
+        Some(st) => format!("2\t{}\t{sha}\t{st}\n", combined as u8),
+        None => format!("2\t{}\t{sha}\n", combined as u8),
+    };
+    let _ = write_artifact_record(&manifest_reader_file(artifact), &record);
+}
+
+/// Reads the verified manifest-reader bit recorded by Forge for an extern-able
+/// artifact (`.rlib`, `.rmeta`, or `.so`/`.dylib`/`.dll`). Returns `None` when
+/// absent or stale so callers fall back conservatively.
+fn cached_manifest_reader(artifact: &Path) -> Option<bool> {
+    let started = SystemTime::now();
+    let text = fs::read_to_string(manifest_reader_file(artifact)).ok()?;
+    let rest = text.trim_end().strip_prefix("2\t")?;
+    let mut parts = rest.split('\t');
+    let flag = match parts.next()? {
+        "0" => false,
+        "1" => true,
+        _ => return None,
+    };
+    let recorded_sha = parts.next()?;
+    let recorded_stamp = parts.next();
+    if parts.next().is_some() {
+        return None;
+    }
+    if let Some(recorded_stamp) = recorded_stamp
+        && let Ok(md) = fs::metadata(artifact)
+        && store::settled(&md, started)
+        && extern_stamp(&md).as_deref() == Some(recorded_stamp)
+    {
+        return Some(flag);
+    }
+    if file_sha(artifact).as_deref() == Some(recorded_sha) {
+        return Some(flag);
+    }
+    None
+}
+
+/// Proactively unlinks any existing output file in `out_dir` matching `stem`
+/// that is read-only (`mode & 0o222 == 0`) or shared via hardlink (`nlink > 1`)
+/// before invoking `rustc`, preventing `EACCES` or in-place truncation.
+fn unlink_readonly_or_shared_outputs(out_dir: &Path, stem: &str) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let Ok(rd) = fs::read_dir(out_dir) else { return };
+        for entry in rd.flatten() {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            let rest = name
+                .strip_prefix("lib")
+                .and_then(|n| n.strip_prefix(stem))
+                .or_else(|| name.strip_prefix(stem));
+            let ours = rest.is_some_and(|r| r.is_empty() || r.starts_with('.'))
+                && !name.contains(".forge-tmp-");
+            if !ours {
+                continue;
+            }
+            let path = entry.path();
+            if let Ok(md) = fs::symlink_metadata(&path)
+                && md.is_file()
+                && (md.nlink() > 1 || (md.permissions().mode() & 0o222) == 0)
+            {
+                let _ = fs::remove_file(&path);
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (out_dir, stem);
+    }
+}
+
+/// Checks whether a proc-macro or Rust dylib mentions `CARGO_MANIFEST_`,
+/// caching the boolean result alongside `.forge-ids` keyed on the dylib's Unix
+/// identity stamp so workspace crate edits do not re-read tens of megabytes of
+/// proc-macro dylibs. Respects valid Forge `2\t` combined sidecars without
+/// overwriting them.
 fn dylib_reads_manifest(path: &Path) -> bool {
     let started = SystemTime::now();
     let cache = manifest_reader_file(path);
-    if let Ok(md) = fs::metadata(path)
-        && store::settled(&md, started)
-        && let Some(cur_stamp) = extern_stamp(&md)
-        && let Ok(text) = fs::read_to_string(&cache)
-        && let Some(rest) = text.trim_end().strip_prefix("1\t")
-        && let Some((flag, recorded_stamp)) = rest.split_once('\t')
-        && recorded_stamp == cur_stamp
-    {
-        match flag {
-            "0" => return false,
-            "1" => return true,
-            _ => {}
+    if let Ok(text) = fs::read_to_string(&cache) {
+        let trimmed = text.trim_end();
+        if let Some(rest) = trimmed.strip_prefix("1\t")
+            && let Ok(md) = fs::metadata(path)
+            && store::settled(&md, started)
+            && let Some(cur_stamp) = extern_stamp(&md)
+            && let Some((flag, recorded_stamp)) = rest.split_once('\t')
+            && recorded_stamp == cur_stamp
+        {
+            match flag {
+                "0" => return false,
+                "1" => return true,
+                _ => {}
+            }
+        } else if trimmed.starts_with("2\t")
+            && let Some(flag) = cached_manifest_reader(path)
+        {
+            return flag;
         }
     }
     let Ok((data, stamp)) = read_with_stamp(path) else {
@@ -3241,6 +3470,37 @@ impl Unit<'_> {
         if reported.iter().any(|rel| m.outputs.iter().all(|o| o.rel != *rel)) {
             return Err(io::Error::other("a reported artifact is missing from the manifest"));
         }
+        // Only allow reusing an already-shared (`nlink > 1`) `.rlib` blob when
+        // this unit also writes a fresh copied `.rmeta` (`0644`) so Cargo's
+        // freshness checks on 3rd/4th+ worktrees always see a fresh output.
+        let writes_fresh_rmeta = m.outputs.iter().any(|o| {
+            Path::new(&o.rel)
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("rmeta"))
+        });
+        let policy = if writes_fresh_rmeta {
+            store::RestorePolicy::AllowSharedHardlink
+        } else {
+            store::RestorePolicy::ExclusiveHardlinkOnly
+        };
+        // Compute the newest source input or non-`.rmeta` extern mtime so
+        // hardlinked `.rlib` outputs on already-shared blobs (`nlink > 1`)
+        // never look older than freshly generated `OUT_DIR`, checked-out
+        // sources, or freshly copied dependency `.rlib`s to Cargo's fingerprint.
+        // Skip `.rmeta` externs: `.rmeta` files are always freshly copied on
+        // restore and would otherwise force every downstream crate in `wt3+`
+        // to fall back to copy.
+        let min_mtime = m
+            .inputs
+            .iter()
+            .filter_map(|(p, _)| self.paths.resolve_input(p))
+            .chain(self.inv.externs.iter().filter_map(|e| {
+                let p = Path::new(e.path?);
+                (!p.extension().is_some_and(|ext| ext == "rmeta")).then_some(Cow::Borrowed(p))
+            }))
+            .filter_map(|p| fs::metadata(p).ok()?.modified().ok())
+            .max();
         // Verify the exact clones or copies before publishing any output.
         let total_size = m.outputs.iter().fold(0u64, |total, o| total.saturating_add(o.size));
         let staged = if m.outputs.len() >= 2 && total_size >= 256 * 1024 {
@@ -3259,7 +3519,7 @@ impl Unit<'_> {
                                 break;
                             }
                             let o = &m.outputs[k];
-                            let res = self.store.stage_output(o, self.inv.out_dir.join(&o.rel), &mut scratch);
+                            let res = self.store.stage_output_with_policy(o, self.inv.out_dir.join(&o.rel), &mut scratch, policy, min_mtime);
                             *slots[k].lock().unwrap() = Some(res);
                         }
                     });
@@ -3270,21 +3530,32 @@ impl Unit<'_> {
             let mut scratch = Vec::new();
             let mut staged = Vec::with_capacity(m.outputs.len());
             for o in &m.outputs {
-                staged.push(self.store.stage_output(o, self.inv.out_dir.join(&o.rel), &mut scratch)?);
+                staged.push(self.store.stage_output_with_policy(o, self.inv.out_dir.join(&o.rel), &mut scratch, policy, min_mtime)?);
             }
             staged
         };
-        let mut method = Method::Clone;
+        let loads_mr = self.inv.loads_manifest_reader();
+        let (mut cloned_bytes, mut hardlinked_bytes, mut copied_bytes) = (0u64, 0u64, 0u64);
         for (o, staged) in m.outputs.iter().zip(staged) {
             let (dest, restored, md) = staged.publish_with_metadata()?;
-            if restored == Method::Copy {
-                method = Method::Copy;
+            match restored {
+                Method::Clone => cloned_bytes = cloned_bytes.saturating_add(o.size),
+                Method::Hardlink => hardlinked_bytes = hardlinked_bytes.saturating_add(o.size),
+                Method::Copy => copied_bytes = copied_bytes.saturating_add(o.size),
             }
             // The stamp describes the verified staging file before rename.
             // If publication changes its ctime, extern_id will hash the file.
             let stamp = md.as_ref().and_then(extern_stamp);
             write_id_with_stamp(&dest, &self.k1, &o.sha, self.complete, stamp.as_deref());
+            write_manifest_reader_with_stamp(&dest, loads_mr, &o.sha, stamp.as_deref(), None);
         }
+        let method = if hardlinked_bytes > 0 && hardlinked_bytes >= cloned_bytes && hardlinked_bytes >= copied_bytes {
+            Method::Hardlink
+        } else if copied_bytes > 0 && copied_bytes > cloned_bytes && copied_bytes > hardlinked_bytes {
+            Method::Copy
+        } else {
+            Method::Clone
+        };
         if let (Some((name, _)), Some(text)) = (&m.depinfo, dep) {
             fs::write(self.inv.out_dir.join(name), text.as_bytes())?;
         }
@@ -3307,6 +3578,8 @@ impl Unit<'_> {
         prev_hashes: &HashMap<String, Option<HashedInput>>,
     ) -> i32 {
         let skip_outputs = why_not.is_some() && !self.inv.can_be_extern();
+        let loads_mr = if skip_outputs { false } else { self.inv.loads_manifest_reader() };
+        unlink_readonly_or_shared_outputs(self.inv.out_dir, &self.inv.output_stem());
         let started = SystemTime::now();
         // NTFS and Linux coarse-clock filesystems (CLOCK_REALTIME_COARSE) can
         // timestamp a new output just before SystemTime::now(). Snapshot this
@@ -3371,6 +3644,7 @@ impl Unit<'_> {
                 let Ok((data, stamp)) = read_with_stamp(&path) else { return None };
                 let hashed = store::HashedBytes::new(data);
                 write_id_with_stamp(&path, &self.k1, hashed.sha(), self.complete, stamp.as_deref());
+                write_manifest_reader_with_stamp(&path, loads_mr, hashed.sha(), stamp.as_deref(), Some(hashed.bytes()));
                 return stamp.map(|stamp| (path, hashed, stamp, read_started));
             }
             None
@@ -3477,6 +3751,7 @@ impl Unit<'_> {
             let (data, stamp) = read_with_stamp(&path).ok()?;
             let hashed = store::HashedBytes::new(data);
             write_id_with_stamp(&path, &self.k1, hashed.sha(), self.complete, stamp.as_deref());
+            write_manifest_reader_with_stamp(&path, loads_mr, hashed.sha(), stamp.as_deref(), Some(hashed.bytes()));
             let size = hashed.len() as u64;
             let sha = hashed.sha().to_owned();
             let (leak, kept) = if need_leak_check {
@@ -3871,7 +4146,9 @@ pub fn run(args: &[String]) -> i32 {
     } else {
         rargs
     };
-    let Some(mut inv) = Invocation::parse(expanded.iter().map(String::as_str)) else { return exec_plain(compiler, rargs, &[], None, false) };
+    let Some(mut inv) = Invocation::parse(expanded.iter().map(String::as_str)) else {
+        return exec_plain(compiler, rargs, &[], None, false);
+    };
     // The flag goes, not cargo's setting (`CARGO_INCREMENTAL=0`): that one is
     // in cargo's fingerprints, and the next build would compile every
     // workspace crate again. (Arguments in a file stay as they are.)
@@ -4182,6 +4459,7 @@ fn run_unit(ctx: &Ctx, inv: &Invocation, compiler: &[String], rargs: &[String], 
     let sdkroot = sdkroot.as_deref();
     let bootstrap = uses_forge && ctx.rustc_bootstrap;
     if ctx.no_store {
+        unlink_readonly_or_shared_outputs(inv.out_dir, &inv.output_stem());
         // Nothing of Forge's is in this rustc: its failures are its own.
         if marker.is_none() && !ctx.host_macros {
             return exec_plain(compiler, rargs, &extra, sdkroot, bootstrap);
@@ -6419,7 +6697,10 @@ mod tests {
         // checkout, even an expected `CARGO_MANIFEST_DIR` read must stay hard
         // (uncacheable), while embedding only the spelled path is checkout-scoped.
         let link_read = format!("'# env-dep:CARGO_MANIFEST_DIR={}'", link.join("crates/foo").display());
+        let named_rlib = Path::new(&named.f.paths.out_dir).join("libfoo-abc.rlib");
+        let _ = fs::remove_file(&named_rlib);
         assert_eq!(named.compile(&format!("<{}/src>", named.root.display()), &link_read), "output embeds the workspace path");
+        let _ = fs::remove_file(&named_rlib);
         assert_eq!(named.compile(&format!("<{}/src>", link.display()), &link_read), "stored for this checkout only");
 
         // The variable read, though the output does not show it.
@@ -6430,15 +6711,21 @@ mod tests {
             fs::remove_file(path).unwrap();
         }
 
-        // A proc-macro in reach that looks for the package: rustc says
-        // nothing of what it read.
+        // An unrelated manifest-reading proc-macro sitting in `-L dependency=`
+        // (with no `--extern` referencing it) must NOT poison this unit.
         let mac = Path::new(&a.f.paths.out_dir).join("libmac-1.dylib");
         fs::write(&mac, "reads CARGO_MANIFEST_DIR").unwrap();
-        let with_macro = format!("{} -L dependency={}", a.cmd, a.f.paths.out_dir);
+        let with_unrelated_dep_dir = format!("{} -L dependency={}", a.cmd, a.f.paths.out_dir);
+        assert!(!parse_invocation(&with_unrelated_dep_dir).unwrap().loads_manifest_reader());
+
+        // A proc-macro directly in `--extern` that looks for the package:
+        // rustc says nothing of what it read, so the unit stays checkout-only.
+        let with_macro = format!("{} --extern mac={} -L dependency={}", a.cmd, mac.display(), a.f.paths.out_dir);
         let alone = std::mem::replace(&mut a.cmd, with_macro);
+        let k1_mac = a.key_in(&a.cmd, &a.root);
         assert_eq!(a.compile("code", ""), "stored for this checkout only");
-        assert!(found(&a).is_some() && found(&b).is_none());
-        for (path, _) in store.manifests(&k1).collect::<Vec<_>>() {
+        assert!(store.manifests(&k1_mac).next().is_some());
+        for (path, _) in store.manifests(&k1_mac).collect::<Vec<_>>() {
             fs::remove_file(path).unwrap();
         }
         fs::write(&mac, "reads nothing of the package").unwrap();
@@ -6684,24 +6971,170 @@ mod tests {
         let deps = Path::new(&f.paths.out_dir);
         let reader_mac = deps.join("libsqlx_macros-1.so");
         let plain_mac = deps.join("libserde_derive-1.so");
+        let clean_lib = deps.join("libserde-1.rmeta");
+        let dirty_lib = deps.join("libsqlx-1.rmeta");
+        let unknown_lib = deps.join("libext-1.rmeta");
         fs::write(&reader_mac, b"reads CARGO_MANIFEST_DIR at macro expansion").unwrap();
         fs::write(&plain_mac, b"pure syntax transform macro").unwrap();
+        fs::write(&clean_lib, b"clean lib metadata").unwrap();
+        fs::write(&dirty_lib, b"sqlx lib metadata").unwrap();
+        fs::write(&unknown_lib, b"built outside forge").unwrap();
+        write_manifest_reader_with_stamp(&plain_mac, false, &hash::hex_of(b"pure syntax transform macro"), None, None);
+        write_manifest_reader_with_stamp(&clean_lib, false, &hash::hex_of(b"clean lib metadata"), None, None);
+        write_manifest_reader_with_stamp(&dirty_lib, true, &hash::hex_of(b"sqlx lib metadata"), None, None);
+
         let base = format!(
             "--crate-name app --crate-type bin --emit=dep-info,link --out-dir {} -C incremental={}/release/incremental src/main.rs",
             f.paths.out_dir, f.paths.target_dir
         );
         // Plain shareable unit without manifest-reading proc-macros strips cold incremental.
-        let with_plain = format!("{base} --extern serde_derive={}", plain_mac.display());
+        let with_plain = format!("{base} --extern serde_derive={} -L dependency={}", plain_mac.display(), deps.display());
         assert!(parse_invocation(&with_plain).unwrap().strip_cold_incremental(None));
+        // Unrelated manifest-reading dylib in `-L dependency=` does NOT poison
+        // a unit with no `--extern` or only known-clean library `--extern`s.
+        let with_dep_dir_only = format!("{base} -L dependency={}", deps.display());
+        assert!(parse_invocation(&with_dep_dir_only).unwrap().strip_cold_incremental(None));
+        let with_clean_lib = format!("{base} --extern serde={} -L dependency={}", clean_lib.display(), deps.display());
+        assert!(parse_invocation(&with_clean_lib).unwrap().strip_cold_incremental(None));
         // Direct `--extern` manifest-reading proc-macro keeps `-C incremental`.
         let with_reader = format!("{base} --extern sqlx_macros={}", reader_mac.display());
         assert!(!parse_invocation(&with_reader).unwrap().strip_cold_incremental(None));
-        // Transitive manifest-reading proc-macro reachable via `-L dependency=` also keeps `-C incremental`.
-        let with_dep_dir = format!("{base} -L dependency={}", deps.display());
-        assert!(!parse_invocation(&with_dep_dir).unwrap().strip_cold_incremental(None));
-        // Removing the manifest-reading dylib restores stripping for normal shareable units.
+        // Transitive manifest-reading proc-macro via library sidecar keeps `-C incremental`.
+        let with_dirty_lib = format!("{base} --extern sqlx={} -L dependency={}", dirty_lib.display(), deps.display());
+        assert!(!parse_invocation(&with_dirty_lib).unwrap().strip_cold_incremental(None));
+        // Unknown library (no Forge sidecar) with manifest-reading dylib in `-L dependency=`
+        // conservatively keeps `-C incremental`.
+        let with_unknown_lib = format!("{base} --extern ext={} -L dependency={}", unknown_lib.display(), deps.display());
+        assert!(!parse_invocation(&with_unknown_lib).unwrap().strip_cold_incremental(None));
+        // Removing the manifest-reading dylib restores stripping for unknown-library units.
         fs::remove_file(&reader_mac).unwrap();
-        assert!(parse_invocation(&with_dep_dir).unwrap().strip_cold_incremental(None));
+        assert!(parse_invocation(&with_unknown_lib).unwrap().strip_cold_incremental(None));
+    }
+
+    #[test]
+    fn loads_manifest_reader_scopes_to_dependency_graph() {
+        let f = Fixture::new("scoped-manifest-reader");
+        let deps = Path::new(&f.paths.out_dir);
+        let reader_mac = deps.join("libsqlx_macros-123.so");
+        let plain_mac = deps.join("libserde_derive-123.so");
+        let unknown_dylib = deps.join("libuntracked_dylib-123.so");
+        let reexporter_dylib = deps.join("libreexport_dylib-123.so");
+        let clean_lib = deps.join("libclean-1.rlib");
+        let reexporter_lib = deps.join("libsqlx-1.rlib");
+        fs::write(&reader_mac, b"uses CARGO_MANIFEST_DIR").unwrap();
+        fs::write(&plain_mac, b"plain proc macro").unwrap();
+        fs::write(&unknown_dylib, b"plain rust dylib built outside forge").unwrap();
+        fs::write(&reexporter_dylib, b"rust dylib re-exporting proc macro without direct ref").unwrap();
+        fs::write(&clean_lib, b"clean bytes").unwrap();
+        fs::write(&reexporter_lib, b"sqlx bytes").unwrap();
+        write_manifest_reader_with_stamp(&plain_mac, false, &hash::hex_of(b"plain proc macro"), None, None);
+        write_manifest_reader_with_stamp(
+            &reexporter_dylib,
+            true,
+            &hash::hex_of(b"rust dylib re-exporting proc macro without direct ref"),
+            None,
+            None,
+        );
+        write_manifest_reader_with_stamp(&clean_lib, false, &hash::hex_of(b"clean bytes"), None, None);
+        write_manifest_reader_with_stamp(&reexporter_lib, true, &hash::hex_of(b"sqlx bytes"), None, None);
+
+        let base = format!("--crate-name leaf --crate-type lib --emit=dep-info,link --out-dir {} src/lib.rs", f.paths.out_dir);
+
+        // Negative: unrelated manifest reader in `-L dependency=` does not poison
+        // when all `--extern`s (libraries and dylibs) have verified clean sidecars.
+        let clean_cmd = format!("{base} --extern clean={} --extern serde_derive={} -L dependency={}", clean_lib.display(), plain_mac.display(), deps.display());
+        assert!(!parse_invocation(&clean_cmd).unwrap().loads_manifest_reader());
+
+        // Negative: bare `--extern serde_derive` resolves only to the verified-clean dylib.
+        let bare_clean = format!("{base} --extern serde_derive -L dependency={}", deps.display());
+        assert!(!parse_invocation(&bare_clean).unwrap().loads_manifest_reader());
+
+        // Positive: bare `--extern sqlx_macros` resolves to the manifest-reading dylib.
+        let bare_reader = format!("{base} --extern sqlx_macros -L dependency={}", deps.display());
+        assert!(parse_invocation(&bare_reader).unwrap().loads_manifest_reader());
+
+        // Positive: Rust `crate-type = ["dylib"]` crate re-exporting a manifest-reading
+        // proc-macro has `.manifest-reader = 1` even though its own bytes lack CARGO_MANIFEST_.
+        let reexport_dylib_cmd = format!("{base} --extern reexport_dylib={} -L dependency={}", reexporter_dylib.display(), deps.display());
+        assert!(parse_invocation(&reexport_dylib_cmd).unwrap().loads_manifest_reader());
+        // Even without `-L dependency=`, the dylib's verified `2\t1` sidecar propagates.
+        let reexport_dylib_no_depdir = format!("{base} --extern reexport_dylib={}", reexporter_dylib.display());
+        assert!(parse_invocation(&reexport_dylib_no_depdir).unwrap().loads_manifest_reader());
+
+        // Positive: unknown dylib (no Forge sidecar) conservatively falls back to `-L dependency=` scan.
+        let unknown_dylib_cmd = format!("{base} --extern untracked_dylib={} -L dependency={}", unknown_dylib.display(), deps.display());
+        assert!(parse_invocation(&unknown_dylib_cmd).unwrap().loads_manifest_reader());
+
+        // Positive: transitive library with `.manifest-reader = 1`.
+        let transitive_cmd = format!("{base} --extern sqlx={} -L dependency={}", reexporter_lib.display(), deps.display());
+        assert!(parse_invocation(&transitive_cmd).unwrap().loads_manifest_reader());
+
+        // Positive: stale sidecar (library modified after recording `0`) falls back conservatively.
+        fs::write(&clean_lib, b"modified clean bytes").unwrap();
+        assert!(parse_invocation(&clean_cmd).unwrap().loads_manifest_reader());
+
+        // Positive: `-L all=` search dir can load direct `extern crate` without `--extern`.
+        let search_all = format!("{base} -L {}", deps.display());
+        assert!(parse_invocation(&search_all).unwrap().loads_manifest_reader());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pre_unlink_allows_rustc_rewrite_of_readonly_and_hardlinked_outputs() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+        let a = Checkout::new("pre-unlink");
+        let out_dir = Path::new(&a.f.paths.out_dir);
+        let store_blob = a.f.dir.join("blob.rlib");
+        fs::write(&store_blob, b"original blob bytes").unwrap();
+        fs::set_permissions(&store_blob, fs::Permissions::from_mode(0o444)).unwrap();
+
+        // Hardlink the unit's own output (`libfoo-abc.rlib`) and an unrelated
+        // crate's output (`libother-xyz.rlib`) from the read-only blob.
+        let own_rlib = out_dir.join("libfoo-abc.rlib");
+        let other_rlib = out_dir.join("libother-xyz.rlib");
+        fs::hard_link(&store_blob, &own_rlib).unwrap();
+        fs::hard_link(&store_blob, &other_rlib).unwrap();
+        assert_eq!(fs::symlink_metadata(&own_rlib).unwrap().nlink(), 3);
+        assert_eq!(fs::symlink_metadata(&own_rlib).unwrap().permissions().mode() & 0o777, 0o444);
+
+        // Compiling `foo` proactively unlinks `libfoo-abc.rlib` before running
+        // the compiler, so overwriting succeeds without EACCES and leaves the
+        // store blob and unrelated crate's `.rlib` untouched.
+        assert_eq!(a.compile("new compiled bytes", ""), "stored");
+        assert_eq!(fs::read(&own_rlib).unwrap(), b"new compiled bytes");
+        assert_eq!(fs::read(&store_blob).unwrap(), b"original blob bytes");
+        assert_eq!(fs::read(&other_rlib).unwrap(), b"original blob bytes");
+        assert_ne!(fs::symlink_metadata(&own_rlib).unwrap().ino(), fs::symlink_metadata(&store_blob).unwrap().ino());
+        assert_eq!(fs::symlink_metadata(&store_blob).unwrap().nlink(), 2);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bypassed_explicit_output_flag_does_not_unlink_user_readonly_file() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = store::test_dir("no-unlink-explicit-o");
+        let user_out = dir.join("user_readonly_output");
+        fs::write(&user_out, b"precious user file").unwrap();
+        fs::set_permissions(&user_out, fs::Permissions::from_mode(0o444)).unwrap();
+
+        // Use `true` as a dummy compiler that exits 0 without touching `-o`;
+        // `Invocation::parse` returns `None` for any `-o`, so `wrapper::run`
+        // must pass through without deleting the caller's read-only `-o` file.
+        let code = run(&[
+            "true".into(),
+            "--crate-name".into(),
+            "demo".into(),
+            "-o".into(),
+            user_out.to_string_lossy().into_owned(),
+            "src/lib.rs".into(),
+        ]);
+        assert_eq!(code, 0);
+        assert!(user_out.exists(), "wrapper::run must not delete a user's read-only -o file");
+        assert_eq!(fs::read(&user_out).unwrap(), b"precious user file");
+        assert_eq!(fs::symlink_metadata(&user_out).unwrap().permissions().mode() & 0o777, 0o444);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

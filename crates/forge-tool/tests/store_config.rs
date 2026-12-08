@@ -36,6 +36,7 @@ fn run_forge(home: &Path, cwd: &Path, args: &[&str], extra_env: &[(&str, &str)])
         .env("FORGE_HOME", home)
         .env_remove("FORGE_STORE")
         .env_remove("FORGE_STORE_NO_CLONE")
+        .env_remove("FORGE_STORE_LINK_MODE")
         .env_remove("CARGO_TARGET_DIR")
         .env_remove("CARGO_BUILD_TARGET_DIR");
     for &(k, v) in extra_env {
@@ -346,15 +347,25 @@ fn cross_filesystem_warning_in_doctor_and_store_status() {
         "{out}"
     );
 
-    // FORGE_STORE_NO_CLONE suppresses the cross-filesystem warning.
-    let suppressed = run_forge(
-        &home,
-        &repo,
-        &["store", "status"],
-        &[("CARGO_TARGET_DIR", fake_target), ("FORGE_STORE_NO_CLONE", "1")],
-    );
-    assert!(suppressed.status.success(), "{}", combined(&suppressed));
-    assert!(!String::from_utf8_lossy(&suppressed.stdout).contains("different filesystems"));
+    // FORGE_STORE_NO_CLONE and FORGE_STORE_LINK_MODE=copy suppress the cross-filesystem warning.
+    for extra in [("FORGE_STORE_NO_CLONE", "1"), ("FORGE_STORE_LINK_MODE", "copy")] {
+        let suppressed = run_forge(
+            &home,
+            &repo,
+            &["store", "status"],
+            &[("CARGO_TARGET_DIR", fake_target), extra],
+        );
+        assert!(suppressed.status.success(), "{}", combined(&suppressed));
+        assert!(!String::from_utf8_lossy(&suppressed.stdout).contains("different filesystems"), "{extra:?}");
+
+        let suppressed_doc = run_forge(
+            &home,
+            &repo,
+            &["doctor"],
+            &[("CARGO_TARGET_DIR", fake_target), extra],
+        );
+        assert!(!String::from_utf8_lossy(&suppressed_doc.stdout).contains("different filesystems"), "{extra:?}");
+    }
 }
 
 #[cfg(unix)]

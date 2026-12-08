@@ -544,7 +544,11 @@ fn restore(store: &Store, key: &str, output: &Path) -> Option<Vec<u8>> {
     store.manifests(key).find_map(|(path, m)| {
         let [object] = m.outputs.as_slice() else { return None };
         let stderr = store.read_replay(&m.stderr).ok()?;
-        let (_, method) = store.stage_output(object, output.to_owned(), &mut Vec::new()).ok()?.publish().ok()?;
+        let (_, method) = store
+            .stage_output_with_policy(object, output.to_owned(), &mut Vec::new(), store::RestorePolicy::NoHardlink, None)
+            .ok()?
+            .publish()
+            .ok()?;
         store.touch(&path);
         store.log_stat("hit", object.size, m.compile_ms, method);
         Some(stderr)

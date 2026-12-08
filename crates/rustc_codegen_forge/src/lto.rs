@@ -2417,8 +2417,21 @@ pub(crate) fn take_or_read(paths: &[PathBuf], own: &mut dyn Iterator<Item = &str
 /// list does not know (a debugging aid, a pass switch) turns the cache off:
 /// what it changes or prints is not in the key.
 pub(crate) fn cache_root() -> Option<PathBuf> {
+    static ROOT: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+    ROOT.get_or_init(|| {
+        let dir = std::env::var_os("__FORGE_LTO_CACHE").filter(|d| !d.is_empty())?;
+        std::env::var_os("__FORGE_LTO_CACHE_ID")?;
+        if std::env::vars_os().any(|(k, _)| k.to_str().is_none_or(|k| k.starts_with("FORGE_") && !is_known_forge_env(k))) {
+            return None;
+        }
+        Some(PathBuf::from(dir))
+    })
+    .clone()
+}
+
+fn is_known_forge_env(name: &str) -> bool {
     const KNOWN: &[&str] = &[
-        "FORGE_LTO", "FORGE_DYLIB_LTO", "FORGE_DYLIB_EXPORTS", "FORGE_LAZY_LIBS", "FORGE_TIME", "FORGE_STORE", "FORGE_STORE_NO_CLONE", "FORGE_STORE_VERIFY", "FORGE_HOME", "FORGE_BACKEND",
+        "FORGE_LTO", "FORGE_DYLIB_LTO", "FORGE_DYLIB_EXPORTS", "FORGE_LAZY_LIBS", "FORGE_TIME", "FORGE_STORE", "FORGE_STORE_NO_CLONE", "FORGE_STORE_LINK_MODE", "FORGE_STORE_VERIFY", "FORGE_HOME", "FORGE_BACKEND",
         "FORGE_ALLOW_UNTRUSTED_BACKEND", "FORGE_CARGO", "FORGE_RUSTC",
         "FORGE_THREADS", "FORGE_VERBOSE", "FORGE_KEY_TRACE", "FORGE_NO_PROBE_CACHE", "FORGE_BUILD_STD", "FORGE_EXPERIMENTAL_WINDOWS",
         // These configure Cargo's native compiler cache or the Docker linker
@@ -2432,16 +2445,7 @@ pub(crate) fn cache_root() -> Option<PathBuf> {
         // Native Forge PGO (hashed explicitly into LTO and library cache keys).
         "FORGE_PGO_GEN", "FORGE_PGO_ATOMIC", "FORGE_PGO_USE",
     ];
-    static ROOT: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
-    ROOT.get_or_init(|| {
-        let dir = std::env::var_os("__FORGE_LTO_CACHE").filter(|d| !d.is_empty())?;
-        std::env::var_os("__FORGE_LTO_CACHE_ID")?;
-        if std::env::vars_os().any(|(k, _)| k.to_str().is_none_or(|k| k.starts_with("FORGE_") && !KNOWN.contains(&k))) {
-            return None;
-        }
-        Some(PathBuf::from(dir))
-    })
-    .clone()
+    KNOWN.contains(&name)
 }
 
 /// A 128-bit hash (two SipHash passes with different prefixes), in hex.
@@ -2627,6 +2631,13 @@ pub(crate) fn cache_put(object: &Path, hint: &Path, bytes: &[u8]) {
     {
         cache_note(object, hint);
     }
+}
+
+#[test]
+fn store_link_mode_env_does_not_disable_lto_cache() {
+    assert!(is_known_forge_env("FORGE_STORE_LINK_MODE"));
+    assert!(is_known_forge_env("FORGE_STORE_NO_CLONE"));
+    assert!(!is_known_forge_env("FORGE_UNKNOWN_DEBUG_SWITCH"));
 }
 
 #[test]
