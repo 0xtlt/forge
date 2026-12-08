@@ -2090,24 +2090,29 @@ impl Emitter<'_> {
         if let Some(&r) = memo.get(&v) {
             return r;
         }
-        let i = f.value_inst(v).unwrap();
+        let ValueDef::Result(i, r) = f.value_def(v) else { unreachable!() };
         let d = *f.inst(i);
         let args = f.inst_args(i);
         let mapped: SmallVec<[Value; 4]> = args.iter().map(|&a| self.uni(f, a, cx)).collect();
-        let ty = f.value_type(v);
-        let (ni, nv) = make1(f, d, ty);
+        // All results: the flag of an overflow check is its second result.
+        let olds: SmallVec<[Value; 2]> = f.inst_results(i).collect();
+        let tys: SmallVec<[Type; 2]> = olds.iter().map(|&o| f.value_type(o)).collect();
+        let ni = f.make_inst(d, &tys);
         let mut k = 0;
         f.map_args(ni, |_| {
             k += 1;
             mapped[k - 1]
         });
         self.out(cx).push(ni);
-        match cx {
-            Ctx::Guard => self.uni_g.insert(v, nv),
-            Ctx::Hoist => self.uni_h.insert(v, nv),
-            Ctx::Body => self.uni_v.insert(v, nv),
-        };
-        nv
+        for (n, &o) in olds.iter().enumerate() {
+            let nv = f.result(ni, n);
+            match cx {
+                Ctx::Guard => self.uni_g.insert(o, nv),
+                Ctx::Hoist => self.uni_h.insert(o, nv),
+                Ctx::Body => self.uni_v.insert(o, nv),
+            };
+        }
+        f.result(ni, r as usize)
     }
 
     /// Vector value of `v` for part `u` (in the vector loop).
