@@ -945,6 +945,69 @@ fn portable_incremental_warm_first_edit_across_worktrees() {
     }
 }
 
+/// A `--no-llvm-fallback` build whose units the wrapper refuses (RUSTFLAGS
+/// select another backend) leaves a seeded target directory as it was: its
+/// `.forge-seeded` marker stays, and nothing is restored from the store, so
+/// no lazy `.forge-pending` incremental pointer is staged. The same build
+/// without the option stages one there.
+#[test]
+fn no_llvm_fallback_refused_build_stages_no_pending_incremental() {
+    let rustc_vv = Command::new("rustc").arg("-vV").output().ok().map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
+    // `-Zcodegen-backend` and the portable sessions' `-Zremap-cwd-prefix`.
+    if !(rustc_vv.contains("nightly") || rustc_vv.contains("dev")) {
+        return;
+    }
+    let sandbox = Sandbox::new("strict-pending");
+    let (wt1, wt2) = (sandbox.0.join("wt1"), sandbox.0.join("wt2"));
+    write_multi_mod(&wt1);
+    write_multi_mod(&wt2);
+    // A plugin rustc never loads: the flags of every unit select LLVM.
+    let plugin = sandbox.0.join("backend/plugin");
+    fs::create_dir_all(plugin.parent().unwrap()).unwrap();
+    fs::write(&plugin, "never loaded").unwrap();
+    let cargo = std::env::var("CARGO").unwrap_or_else(|_| env!("CARGO").into());
+    let env = [
+        ("FORGE_BACKEND", plugin.to_str().unwrap()),
+        ("FORGE_ALLOW_UNTRUSTED_BACKEND", "1"),
+        ("FORGE_CARGO", cargo.as_str()),
+        ("FORGE_STORE_INCREMENTAL", "1"),
+        ("RUSTFLAGS", "-Zcodegen-backend=llvm"),
+        ("FORGE_VERBOSE", "1"),
+        ("FORGE_NATIVE_CACHE", "0"),
+        ("CARGO_NET_OFFLINE", "true"),
+    ];
+    let build = |cwd: &Path, strict: bool| {
+        let args: &[&str] = if strict { &["build", "--no-llvm-fallback"] } else { &["build"] };
+        let out = sandbox.forge_cmd(cwd, args, &env);
+        (out.status.code(), String::from_utf8_lossy(&out.stderr).into_owned())
+    };
+
+    // wt1 fills the store, with the portable incremental sessions.
+    let (code, log) = build(&wt1, false);
+    assert_eq!(code, Some(0), "{log}");
+    assert!(!collect_store_incr_records(&sandbox.0.join("home/store")).is_empty(), "{log}");
+
+    // wt2, seeded (`forge worktree seed`) and so cold.
+    let profile = wt2.join("target/debug");
+    fs::create_dir_all(&profile).unwrap();
+    fs::write(profile.join(".forge-seeded"), "").unwrap();
+    let (code, log) = build(&wt2, true);
+    assert_eq!(code, Some(101), "{log}");
+    let error = "forge: error: `big` would be compiled with the codegen backend its flags select (-Zcodegen-backend=llvm), \
+                 and --no-llvm-fallback forbids that";
+    assert!(log.contains(error) && !log.contains("forge:   hit "), "{log}");
+    assert!(profile.join(".forge-seeded").is_file());
+    assert!(pending_ptrs_under(&profile.join("incremental")).is_empty(), "{log}");
+
+    // Without the option: a store hit that stages the pointer, and the marker goes.
+    let (code, log) = build(&wt2, false);
+    assert_eq!(code, Some(0), "{log}");
+    assert!(log.contains("forge:   hit big "), "{log}");
+    let pointers = pending_ptrs_under(&profile.join("incremental"));
+    assert!(pointers.iter().any(|p| p.starts_with("big")), "{pointers:?}\n{log}");
+    assert!(!profile.join(".forge-seeded").exists());
+}
+
 #[test]
 fn stable_llvm_with_store_incremental_never_enables_rustc_bootstrap() {
     let stable_cargo = Command::new("rustup")
