@@ -4125,7 +4125,7 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, install_bins: bool) -> CargoRun
                 note("wasm32 units without -Cpanic=abort use LLVM");
             }
             if msvc_target && !parsed.unwind && (panic != "abort" || kind == Kind::Tests) {
-                note("x86_64-pc-windows-msvc unwinding is not supported by Forge yet: pass -Cpanic=abort");
+                note("x86_64-pc-windows-msvc units that unwind use LLVM: pass --unwind to compile them with Forge (experimental), or -Cpanic=abort");
             }
             if msvc_target && parsed.unwind {
                 cmd.env("__FORGE_FORCE_UNWIND", "1");
