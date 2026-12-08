@@ -465,9 +465,6 @@ impl<'tcx> FunctionCx<'_, '_, 'tcx> {
         scalar_to_ir(self.tcx, s)
     }
 
-    /// Wraps `v` in a `nonnull` marker if values of scalar `s` can never be
-    /// zero (references, `NonNull`, `Box`, `NonZero*`), so the optimizer can
-    /// fold the null checks of `Option<&T>` and friends.
     /// Load flags implied by a scalar's validity range (`bool`: 0 or 1).
     pub fn scalar_load_flags(&self, s: Scalar) -> MemFlags {
         match s {
@@ -480,6 +477,9 @@ impl<'tcx> FunctionCx<'_, '_, 'tcx> {
         }
     }
 
+    /// Wraps `v` in a `nonnull` marker if values of scalar `s` can never be
+    /// zero (references, `NonNull`, `Box`, `NonZero*`), so the optimizer can
+    /// fold the null checks of `Option<&T>` and friends.
     pub fn mark_nonnull(&mut self, v: Value, s: Scalar) -> Value {
         if !self.emit_nonnull || !matches!(s.primitive(), Primitive::Pointer(_) | Primitive::Int(..)) {
             return v;
