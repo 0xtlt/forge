@@ -1612,6 +1612,20 @@ fn edit_func(blocks: &[EditTestBlock<'_>]) -> (RaFunc, Vec<PReg>) {
 }
 
 #[test]
+fn forwarding_a_register_copy_keeps_the_rematerialized_definition() {
+    let (f, allocs) = edit_func(&[(&[(Some(3), &[]), N, N], &[])]);
+    let p1 = Loc::Reg(PReg(1));
+    let p3 = Loc::Reg(PReg(3));
+    let reload = Edit { gap: 1, from: Loc::Remat(0), to: p1, class: RegClass::Int };
+    let copy = Edit { gap: 2, from: p1, to: p3, class: RegClass::Int };
+    let mut out = RaOutput { allocs, edits: vec![reload, copy], dead_remat_defs: vec![(0, 0)], ..Default::default() };
+    forward_reloads(&f, &env(5), &mut out);
+    // The copy is redundant only while p3 still gets its original definition.
+    assert_eq!(out.edits, vec![reload]);
+    assert!(out.dead_remat_defs.is_empty(), "{:?}", out.dead_remat_defs);
+}
+
+#[test]
 fn reload_at_a_loop_start_moves_to_the_way_in() {
     // B0: v0 = .. (p3); [store p3 -> s0]; v1 = .. (p3); jump B1
     // B1: [reload s0 -> p3]; ..; brif B2, B3       the loop
