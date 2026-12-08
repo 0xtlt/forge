@@ -12,7 +12,7 @@ pub enum ValueDef {
     Param(Block, u16),
     /// Replaced by another value (cheap replace-all-uses). Resolve with
     /// [`Function::resolve`]; [`Function::resolve_all_aliases`] rewrites all
-    /// operands so no aliases remain.
+    /// operands to their resolved values but retains the alias definitions.
     Alias(Value),
 }
 
