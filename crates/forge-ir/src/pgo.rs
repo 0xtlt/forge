@@ -253,8 +253,8 @@ impl PgoProfile {
         }
     }
 
-    /// Merges all entries from `other` into `self` with saturating counter addition
-    /// in O(`other.len()`) without re-sorting or re-hashing; call [`finalize`](Self::finalize)
+    /// Merges all entries from `other` into `self` with saturating counter addition,
+    /// using hash-table lookups and insertions; call [`finalize`](Self::finalize)
     /// once after a batch of merges (or let [`content_hash`](Self::content_hash) compute lazily).
     pub fn merge_from(&mut self, other: PgoProfile) {
         self.files_loaded += other.files_loaded;
