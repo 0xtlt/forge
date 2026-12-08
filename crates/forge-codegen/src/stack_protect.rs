@@ -50,7 +50,7 @@ pub enum FailHandler {
 
 /// Does `f` get a canary? `Basic` looks for a stack slot shaped like a
 /// byte buffer (alignment 1, at least [`BASIC_BUFFER_SIZE`] bytes),
-/// `Strong` for any stack slot, `All` takes every function.
+/// `Strong` for any non-empty stack slot, `All` takes every function.
 pub fn needs_canary(f: &Function) -> bool {
     if f.ptr_32 {
         // No 32-bit target implements a guard load (WebAssembly has no
