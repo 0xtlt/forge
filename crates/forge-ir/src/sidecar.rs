@@ -695,7 +695,9 @@ fn decode_wire_func(
     if body.ptr_32 != decls.ptr_32 {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "Forge sidecar function and module pointer widths differ"));
     }
-    if !r.is_empty() || body.layout.is_empty() || body.insts.len() != body.results.len() {
+    if !r.is_empty() || body.layout.is_empty() || body.insts.len() != body.results.len()
+        || crate::verify::check_indices(&body, Some(decls)).is_err()
+    {
         return Err(invalid());
     }
     validate_wire_value_ranges(&body, has_alias, &mut scratch.aliases)?;
@@ -1289,6 +1291,18 @@ block0:
         assert!(decode(&alias).is_err());
         alias.values[1].def = ValueDef::Alias(crate::Value(2));
         assert!(decode(&alias).is_err());
+
+        // The tables are in range but name values that do not exist: a block
+        // parameter, a pooled operand and a fixed operand.
+        let mut bad = valid.clone();
+        bad.blocks[0].params.push(crate::Value(99));
+        assert!(decode(&bad).is_err());
+        let mut bad = valid.clone();
+        bad.pool[0] = crate::Value(99);
+        assert!(decode(&bad).is_err());
+        let mut bad = valid.clone();
+        bad.insts[0] = InstData::Unary { op: crate::UnaryOp::Ineg, ty: crate::Type::I64, arg: crate::Value(99) };
+        assert!(decode(&bad).is_err());
     }
 
     #[test]
