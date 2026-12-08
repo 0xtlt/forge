@@ -161,8 +161,9 @@ impl CryptoOp {
 pub enum Alu3Op {
     Madd,
     Msub,
-    /// 64 = 32 x 32 signed
+    /// 64 = ra + 32 x 32 signed
     Smaddl,
+    /// 64 = ra + 32 x 32 unsigned
     Umaddl,
     /// 64 = ra - 32 x 32 signed/unsigned
     Smsubl,
