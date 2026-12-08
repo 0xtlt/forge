@@ -433,6 +433,7 @@ fn extract_first_object(rlib: &Path) -> PathBuf {
 }
 
 /// The library of `name` below `dir`, in any of cargo's layouts.
+#[cfg(target_os = "macos")]
 fn find_rlib(dir: &Path, name: &str) -> Option<PathBuf> {
     fs::read_dir(dir).unwrap().flatten().map(|e| e.path()).find_map(|path| {
         if path.is_dir() {
