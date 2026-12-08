@@ -33,6 +33,21 @@ fn raw_symbol_name(name: &str) -> &str {
     name.strip_prefix('\x01').unwrap_or(name)
 }
 
+/// WebAssembly treats `.init_array` / `.init_array.*` as linear-memory
+/// initializer sections rather than custom sections, matching rustc/LLVM.
+#[inline]
+fn is_wasm_init_array(name: &str) -> bool {
+    name == ".init_array" || name.starts_with(".init_array.")
+}
+
+/// Custom section names owned by the relocatable object format itself;
+/// emitting a user custom section with one of these names would corrupt
+/// the `.o` metadata read by `wasm-ld`.
+#[inline]
+fn is_reserved_object_custom_section(name: &str) -> bool {
+    matches!(name, "linking" | "target_features") || name.starts_with("reloc.")
+}
+
 // Relocation types.
 const R_WASM_FUNCTION_INDEX_LEB: u8 = 0;
 const R_WASM_TABLE_INDEX_SLEB: u8 = 1;
@@ -326,25 +341,70 @@ pub fn write(
         None
     };
 
-    // 4. Layout Data segments (virtual offsets inside object) & build segment info.
+    // 4. Layout Data segments (virtual offsets inside object), build segment info,
+    //    and collect WebAssembly custom sections from `#[link_section]` statics.
     let mut segs: Vec<SegInfo> = Vec::with_capacity(defined_datas.len());
     let mut data_seg_idx: FxHashMap<DataId, u32> = FxHashMap::default();
     let mut data_vaddr_map: FxHashMap<DataId, u32> = FxHashMap::default();
+    let mut custom_sections: Vec<(&str, Vec<u8>)> = Vec::new();
+    let mut custom_section_idx: FxHashMap<&str, usize> = FxHashMap::default();
     let mut cur_vaddr = 0u32;
     for &did in &defined_datas {
         let d = decls.data(did);
+        if let Some(sec_name) = d.section.as_deref() {
+            if d.kind == DataKind::ThreadLocal {
+                return Err(format!(
+                    "link_section \"{sec_name}\" on `{}`: not supported on a thread-local static",
+                    d.name
+                ));
+            }
+            if !is_wasm_init_array(sec_name) {
+                if is_reserved_object_custom_section(sec_name) {
+                    return Err(format!(
+                        "link_section \"{sec_name}\" on `{}`: conflicts with WebAssembly relocatable object metadata section",
+                        d.name
+                    ));
+                }
+                if !d.relocs.is_empty() {
+                    return Err(format!(
+                        "link_section \"{sec_name}\" on `{}`: WebAssembly custom sections cannot contain relocations",
+                        d.name
+                    ));
+                }
+                let idx = *custom_section_idx.entry(sec_name).or_insert_with(|| {
+                    let idx = custom_sections.len();
+                    custom_sections.push((sec_name, Vec::new()));
+                    idx
+                });
+                // Concatenate statics in the same custom section tightly with no
+                // alignment padding (matching rustc/LLVM `!wasm.custom_sections`).
+                custom_sections[idx].1.extend_from_slice(&d.bytes);
+                // Unreferenced, non-`#[used]`, module-local custom-section statics
+                // (such as `wasm-bindgen`'s `__wasm_bindgen_unstable` metadata) only
+                // live in the custom section and do not need a linear-memory segment.
+                if d.linkage == Linkage::Local && !d.used && !ref_datas_seen.contains_key(&did) {
+                    continue;
+                }
+            }
+        }
         let align = d.align.max(1).next_power_of_two();
         cur_vaddr = align_up(cur_vaddr, align);
         let seg_index = segs.len() as u32;
         data_seg_idx.insert(did, seg_index);
         data_vaddr_map.insert(did, cur_vaddr);
-        let prefix = match d.kind {
-            DataKind::ReadOnly => ".rodata.",
-            DataKind::Zeroed => ".bss.",
-            DataKind::Writable | DataKind::ThreadLocal | DataKind::MachOInitFuncs | DataKind::MachOConstInitFuncs => ".data.",
+        let seg_name = match &d.section {
+            Some(sec_name) => sec_name.clone(),
+            None => {
+                let prefix = match d.kind {
+                    DataKind::ReadOnly => ".rodata.",
+                    DataKind::Zeroed => ".bss.",
+                    DataKind::Writable | DataKind::ThreadLocal | DataKind::MachOInitFuncs | DataKind::MachOConstInitFuncs => ".data.",
+                };
+                format!("{prefix}{}", raw_symbol_name(&d.name))
+            }
         };
         segs.push(SegInfo {
-            name: format!("{prefix}{}", raw_symbol_name(&d.name)),
+            name: seg_name,
             p2align: align.trailing_zeros(),
             flags: 0,
             vaddr: cur_vaddr,
@@ -437,8 +497,12 @@ pub fn write(
         let d = decls.data(did);
         let sidx = syms.len() as u32;
         data_sym_idx.insert(did, sidx);
+        let mut flags = linkage_flags(d.linkage);
+        if d.used {
+            flags |= WASM_SYM_NO_STRIP;
+        }
         syms.push(SymEntry::DataDefined {
-            flags: linkage_flags(d.linkage),
+            flags,
             name: raw_symbol_name(&d.name).to_string(),
             seg_index: seg_idx as u32,
             offset: 0,
@@ -761,7 +825,8 @@ pub fn write(
     data_relocs.sort_by_key(|r| r.offset);
 
     // 13. Assemble Wasm module binary, tracking 0-based section indices.
-    let mut out = Vec::with_capacity(code_payload.len() + data_payload.len() + 256);
+    let custom_bytes: usize = custom_sections.iter().map(|(n, p)| n.len() + p.len() + 8).sum();
+    let mut out = Vec::with_capacity(code_payload.len() + data_payload.len() + custom_bytes + 256);
     out.extend_from_slice(b"\0asm\x01\x00\x00\x00");
 
     let mut sec_count = 0u32;
@@ -793,6 +858,13 @@ pub fn write(
     let data_sec_idx = sec_count;
     if !data_payload.is_empty() {
         write_section(&mut out, sec::DATA, &data_payload);
+    }
+
+    // 13b. User custom sections from `#[link_section]` statics, emitted after
+    //      DATA and before 'linking' / 'reloc.*' / 'target_features' so
+    //      `code_sec_idx` and `data_sec_idx` are unchanged.
+    for (name, payload) in &custom_sections {
+        write_custom_section(&mut out, name, payload);
     }
 
     // 14. Custom section: 'linking' (v2).

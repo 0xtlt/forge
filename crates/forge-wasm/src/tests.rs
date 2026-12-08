@@ -3306,3 +3306,284 @@ block3(v: i32):
         assert.equal(e.dec_u8(42) & 0xff, 41);
     "#);
 }
+
+fn custom_section_payloads(bytes: &[u8]) -> Vec<(String, Vec<u8>)> {
+    assert_eq!(&bytes[0..8], b"\0asm\x01\x00\x00\x00");
+    let mut i = 8;
+    let mut out = Vec::new();
+    while i < bytes.len() {
+        let sid = bytes[i];
+        i += 1;
+        let slen = read_uleb(bytes, &mut i) as usize;
+        let end = i + slen;
+        if sid == 0 {
+            let mut j = i;
+            let nlen = read_uleb(bytes, &mut j) as usize;
+            let name = std::str::from_utf8(&bytes[j..j + nlen]).unwrap().to_string();
+            j += nlen;
+            out.push((name, bytes[j..end].to_vec()));
+        }
+        i = end;
+    }
+    out
+}
+
+fn linking_data_symbols_and_segments(bytes: &[u8]) -> (Vec<(String, u32)>, Vec<String>) {
+    let mut syms = Vec::new();
+    let mut segs = Vec::new();
+    let (_, linking) = custom_section_payloads(bytes)
+        .into_iter()
+        .find(|(name, _)| name == "linking")
+        .expect("missing linking section");
+    let mut j = 0;
+    assert_eq!(read_uleb(&linking, &mut j), 2);
+    while j < linking.len() {
+        let sub = linking[j];
+        j += 1;
+        let sublen = read_uleb(&linking, &mut j) as usize;
+        let subend = j + sublen;
+        if sub == 8 {
+            let count = read_uleb(&linking, &mut j);
+            for _ in 0..count {
+                let kind = linking[j];
+                j += 1;
+                let flags = read_uleb(&linking, &mut j);
+                match kind {
+                    0 | 2 | 5 => {
+                        let _idx = read_uleb(&linking, &mut j);
+                        let is_undef = (flags & 0x10) != 0;
+                        let explicit = (flags & 0x40) != 0;
+                        if !is_undef || explicit {
+                            let nlen = read_uleb(&linking, &mut j) as usize;
+                            j += nlen;
+                        }
+                    }
+                    1 => {
+                        let nlen = read_uleb(&linking, &mut j) as usize;
+                        let name = std::str::from_utf8(&linking[j..j + nlen]).unwrap().to_string();
+                        j += nlen;
+                        if (flags & 0x10) == 0 {
+                            let _seg = read_uleb(&linking, &mut j);
+                            let _off = read_uleb(&linking, &mut j);
+                            let _size = read_uleb(&linking, &mut j);
+                        }
+                        syms.push((name, flags));
+                    }
+                    other => panic!("unexpected symtab kind {other}"),
+                }
+            }
+        } else if sub == 5 {
+            let count = read_uleb(&linking, &mut j);
+            for _ in 0..count {
+                let nlen = read_uleb(&linking, &mut j) as usize;
+                let name = std::str::from_utf8(&linking[j..j + nlen]).unwrap().to_string();
+                j += nlen;
+                let _p2align = read_uleb(&linking, &mut j);
+                let _flags = read_uleb(&linking, &mut j);
+                segs.push(name);
+            }
+        }
+        j = subend;
+    }
+    (syms, segs)
+}
+
+#[test]
+fn link_section_emits_custom_sections_and_preserves_reloc_indices() {
+    let ir = r#"ptr32
+data @wb1 local rodata align 4 = "HELLO" section "__wasm_bindgen_unstable"
+data @wb2 local rodata align 4 = "XYZ" section "__wasm_bindgen_unstable"
+data @zero_cs local bss align 4 zero 4 section "zero_custom"
+data @empty_cs local rodata align 1 = "" section "empty_custom"
+data @custom_ref local rodata align 1 = "REFD" section "custom_ref"
+data @my_ro local rodata align 1 = "RODA" section ".rodata.my_ro"
+data @custom_used local rodata align 1 = "\01\02\03\04" used section "custom_used"
+data @plain_used local rodata align 1 = "USED" used
+data @init_fn local rodata align 4 = "\00\00\00\00" reloc 0 @init_target used section ".init_array"
+
+func @init_target() local {
+block0:
+  return
+}
+
+func @read_ref() -> i32 export {
+block0:
+  p1 = symbol_addr @custom_ref
+  a = load.i8 p1
+  p2 = symbol_addr @my_ro
+  b = load.i8 p2
+  a32 = uext.i32 a
+  b32 = uext.i32 b
+  s = iadd a32, b32
+  return s
+}
+"#;
+    let m = forge_ir::parse::parse_module(ir).unwrap();
+    let obj = compile_wasm_module(&m);
+    let parsed = validate_wasm_object(&obj);
+
+    // Relocation sections must still reference the exact CODE and DATA section indices.
+    assert!(!parsed.code_relocs.is_empty());
+    assert!(!parsed.data_relocs.is_empty());
+
+    // User custom sections must appear before `linking`.
+    let linking_pos = parsed.custom_names.iter().position(|n| n == "linking").unwrap();
+    let wb_pos = parsed.custom_names.iter().position(|n| n == "__wasm_bindgen_unstable").unwrap();
+    assert!(wb_pos < linking_pos, "user custom sections must precede linking: {:?}", parsed.custom_names);
+    assert!(!parsed.custom_names.iter().any(|n| n == ".init_array"), ".init_array must not be a custom section");
+
+    let sections: std::collections::HashMap<String, Vec<u8>> = custom_section_payloads(&obj).into_iter().collect();
+    // Tightly concatenated with no alignment padding despite align 4 on both statics.
+    assert_eq!(sections["__wasm_bindgen_unstable"], b"HELLOXYZ");
+    assert_eq!(sections["zero_custom"], &[0, 0, 0, 0]);
+    assert_eq!(sections["empty_custom"], &[]);
+    assert_eq!(sections["custom_ref"], b"REFD");
+    assert_eq!(sections[".rodata.my_ro"], b"RODA");
+    assert_eq!(sections["custom_used"], &[1, 2, 3, 4]);
+
+    let (data_syms, segs) = linking_data_symbols_and_segments(&obj);
+    // Unreferenced local custom-section statics are omitted from linear memory DATA segments.
+    assert!(!segs.iter().any(|s| s == "__wasm_bindgen_unstable"));
+    assert!(!segs.iter().any(|s| s == "zero_custom"));
+    assert!(!segs.iter().any(|s| s == "empty_custom"));
+    // Referenced, #[used], and .init_array statics stay in DATA with their section names.
+    assert!(segs.iter().any(|s| s == "custom_ref"));
+    assert!(segs.iter().any(|s| s == ".rodata.my_ro"));
+    assert!(segs.iter().any(|s| s == "custom_used"));
+    assert!(segs.iter().any(|s| s == ".init_array"));
+    assert!(segs.iter().any(|s| s == ".rodata.plain_used"));
+
+    // #[used] statics set WASM_SYM_NO_STRIP (0x80) in WASM_SYMBOL_TABLE.
+    let sym_flags = |name: &str| data_syms.iter().find(|(n, _)| n == name).map(|&(_, f)| f);
+    assert_eq!(sym_flags("custom_used").unwrap() & 0x80, 0x80);
+    assert_eq!(sym_flags("plain_used").unwrap() & 0x80, 0x80);
+    assert_eq!(sym_flags("init_fn").unwrap() & 0x80, 0x80);
+    assert_eq!(sym_flags("custom_ref").unwrap() & 0x80, 0);
+}
+
+#[test]
+fn link_section_rejects_relocs_reserved_names_and_tls() {
+    let triple = Triple::parse("wasm32-unknown-unknown").unwrap();
+
+    // 1. Custom section with relocations is rejected cleanly.
+    let ir_reloc = r#"ptr32
+data @target local rodata align 4 = "\01\00\00\00"
+data @bad local rodata align 4 = "\00\00\00\00" reloc 0 @target section "__wasm_bindgen_unstable"
+"#;
+    let m = forge_ir::parse::parse_module(ir_reloc).unwrap();
+    let err = object::write(&triple, &m.decls, &[], None).unwrap_err();
+    assert!(err.contains("link_section") && err.contains("relocations"), "unexpected error: {err}");
+
+    // 2. Reserved object-format custom section names are rejected cleanly.
+    for reserved in ["linking", "target_features", "reloc.CODE", "reloc.DATA"] {
+        let ir = format!("ptr32\ndata @bad local rodata align 1 = \"x\" section \"{reserved}\"\n");
+        let m = forge_ir::parse::parse_module(&ir).unwrap();
+        let err = object::write(&triple, &m.decls, &[], None).unwrap_err();
+        assert!(err.contains("link_section") && err.contains(reserved), "unexpected error for {reserved}: {err}");
+    }
+
+    // 3. Thread-local static with link_section is rejected cleanly.
+    let ir_tls = "ptr32\ndata @bad local tls align 4 = \"\\00\\00\\00\\00\" section \"custom_tls\"\n";
+    let m = forge_ir::parse::parse_module(ir_tls).unwrap();
+    let err = object::write(&triple, &m.decls, &[], None).unwrap_err();
+    assert!(err.contains("link_section") && err.contains("thread-local"), "unexpected error: {err}");
+}
+
+#[test]
+fn link_section_survives_wire_merge_and_multi_object_gc_link() {
+    let Some(rust_lld) = runtime_linker() else { return };
+
+    let ir_a = r#"ptr32
+data @__wb_meta local rodata align 1 = "PART_A:" section "__wasm_bindgen_unstable"
+data @ro_a local rodata align 1 = "A" section ".rodata.ro_a"
+func @helper(i32) -> i32 export {
+block0(x: i32):
+  p = symbol_addr @ro_a
+  c = load.i8 p
+  c32 = uext.i32 c
+  r = iadd x, c32
+  return r
+}
+"#;
+    let ir_b = r#"ptr32
+data @__wb_meta local rodata align 1 = "PART_B" section "__wasm_bindgen_unstable"
+decl @helper(i32) -> i32 import
+func @entry(i32) -> i32 export {
+block0(x: i32):
+  r = call @helper(x)
+  return r
+}
+"#;
+
+    let ma = forge_ir::parse::parse_module(ir_a).unwrap();
+    let mb = forge_ir::parse::parse_module(ir_b).unwrap();
+
+    // Path 1: separate compilation + `rust-lld -flavor wasm --gc-sections`.
+    let obj_a = compile_wasm_module(&ma);
+    let obj_b = compile_wasm_module(&mb);
+
+    // Path 2: wire sidecar round-trip + `try_merge_modules` (LTO) with colliding local static names.
+    let wire_a = forge_ir::sidecar::encode_wire_module(&ma).unwrap();
+    let wire_b = forge_ir::sidecar::encode_wire_module(&mb).unwrap();
+    let dec_a = forge_ir::sidecar::decode_wire_module(&wire_a).unwrap();
+    let dec_b = forge_ir::sidecar::decode_wire_module(&wire_b).unwrap();
+    let merged = forge_ir::try_merge_modules(vec![dec_a, dec_b]).unwrap();
+    let obj_lto = compile_wasm_module(&merged);
+
+    let tmp = std::env::temp_dir().join(format!("forge-wasm-custom-sec-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+    let oa = tmp.join("a.o");
+    let ob = tmp.join("b.o");
+    let olto = tmp.join("lto.o");
+    let wasm_sep = tmp.join("sep.wasm");
+    let wasm_lto = tmp.join("lto.wasm");
+    std::fs::write(&oa, &obj_a).unwrap();
+    std::fs::write(&ob, &obj_b).unwrap();
+    std::fs::write(&olto, &obj_lto).unwrap();
+
+    for (objs, out_wasm) in [(&[&oa, &ob][..], &wasm_sep), (&[&olto][..], &wasm_lto)] {
+        let mut cmd = std::process::Command::new(&rust_lld);
+        cmd.args(["-flavor", "wasm", "--gc-sections", "--no-entry", "--export=entry"]);
+        for o in objs {
+            cmd.arg(o);
+        }
+        cmd.arg("-o").arg(out_wasm);
+        let res = cmd.output().expect("failed to run rust-lld");
+        assert!(res.status.success(), "rust-lld failed: {}", String::from_utf8_lossy(&res.stderr));
+
+        // Verify post-link `shrink_wasm` + `check_shrunk` preserve custom sections verbatim.
+        let linked = std::fs::read(out_wasm).unwrap();
+        let shrunk = crate::shrink::shrink_wasm(&linked).unwrap();
+        crate::shrink::check_shrunk(&linked, &shrunk).unwrap();
+        std::fs::write(out_wasm, &shrunk).unwrap();
+    }
+
+    let js = format!(
+        r#"
+        const fs = require("fs");
+        const assert = require("assert");
+        for (const path of [{:?}, {:?}]) {{
+            const mod = new WebAssembly.Module(fs.readFileSync(path));
+            const secs = WebAssembly.Module.customSections(mod, "__wasm_bindgen_unstable");
+            assert.strictEqual(secs.length, 1);
+            const text = Buffer.from(secs[0]).toString("utf8");
+            assert.strictEqual(text, "PART_A:PART_B");
+            const roSecs = WebAssembly.Module.customSections(mod, ".rodata.ro_a");
+            assert.strictEqual(roSecs.length, 1);
+            assert.strictEqual(Buffer.from(roSecs[0]).toString("utf8"), "A");
+            const inst = new WebAssembly.Instance(mod, {{}});
+            assert.strictEqual(inst.exports.entry(1), 66);
+        }}
+        "#,
+        wasm_sep, wasm_lto
+    );
+    let out = std::process::Command::new("node").args(["-e", &js]).output().expect("failed to run node");
+    let _ = std::fs::remove_dir_all(&tmp);
+    assert!(
+        out.status.success(),
+        "node verification failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}

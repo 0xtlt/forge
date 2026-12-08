@@ -136,3 +136,21 @@ pub extern "C" fn switchy(x: u32) -> u32 {
     }
     acc
 }
+
+// Custom sections from `#[link_section]` (matching wasm-bindgen metadata,
+// tightly concatenated, plus a `#[used]` static and a referenced static).
+#[link_section = "__wasm_bindgen_unstable"]
+static WB_META_A: [u8; 6] = *b"forge:";
+#[link_section = "__wasm_bindgen_unstable"]
+static WB_META_B: [u8; 4] = *b"meta";
+#[used]
+#[link_section = "custom_used"]
+static CUSTOM_USED: [u8; 4] = [1, 2, 3, 4];
+#[link_section = "custom_ref"]
+static CUSTOM_REF: [u8; 4] = *b"REFD";
+
+#[no_mangle]
+pub extern "C" fn custom_ref_sum() -> u32 {
+    let p = bb(CUSTOM_REF.as_ptr());
+    unsafe { (*p as u32) + (*p.add(1) as u32) + (*p.add(2) as u32) + (*p.add(3) as u32) }
+}
