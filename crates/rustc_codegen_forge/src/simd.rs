@@ -2864,6 +2864,50 @@ pub(crate) fn codegen_x86_std_detect_call<'tcx>(
     false
 }
 
+/// VNNI dot products (`vpdp{b,w}{ss,su,us,uu}d[s]` of every width): dword
+/// `i` of the result is `src[i]` plus the products of the four bytes (or two
+/// words) of dword `i` of `a` and `b`, with the signedness of each operand
+/// given by `form`. The `s` forms saturate the exact sum to a signed dword,
+/// or to an unsigned one when both operands are unsigned.
+fn codegen_x86_vnni<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, form: &str, args: &[Spanned<Operand<'tcx>>], ret: CPlace<'tcx>) {
+    let f = form.as_bytes();
+    let (elem, per) = if f[0] == b'w' { (Type::I16, 2) } else { (Type::I8, 4) };
+    let (a_signed, b_signed) = (f[1] == b's', f[2] == b's');
+    let saturate = form.ends_with("ds");
+    let unsigned = !a_signed && !b_signed;
+    let src = codegen_operand(fx, &args[0].node);
+    let (x, y) = (codegen_operand(fx, &args[1].node), codegen_operand(fx, &args[2].node));
+    let (ps, px, py) = (mem(fx, src), mem(fx, x), mem(fx, y));
+    let width = elem.bytes() as i64;
+    // The result may share memory with an operand: store after all reads.
+    let mut out = Vec::new();
+    for lane in 0..ret.layout().size.bytes() as i64 / 4 {
+        let acc = ps.offset_i64(fx, 4 * lane).load(fx, Type::I32, MemFlags::default());
+        let mut sum = fx.bcx.int_cast(acc, Type::I64, !unsigned);
+        for k in 0..per {
+            let offset = 4 * lane + width * k;
+            let a = px.offset_i64(fx, offset).load(fx, elem, MemFlags::default());
+            let b = py.offset_i64(fx, offset).load(fx, elem, MemFlags::default());
+            let a = fx.bcx.int_cast(a, Type::I64, a_signed);
+            let b = fx.bcx.int_cast(b, Type::I64, b_signed);
+            let p = fx.bcx.imul(a, b);
+            sum = fx.bcx.iadd(sum, p);
+        }
+        if saturate {
+            let (min, max) = if unsigned { (0, u32::MAX as i64) } else { (i32::MIN as i64, i32::MAX as i64) };
+            let (min, max) = (fx.bcx.iconst(Type::I64, min), fx.bcx.iconst(Type::I64, max));
+            sum = fx.bcx.binary(BinaryOp::Smax, sum, min);
+            sum = fx.bcx.binary(BinaryOp::Smin, sum, max);
+        }
+        out.push(fx.bcx.int_cast(sum, Type::I32, false));
+    }
+    let d = dest(fx, ret);
+    for (i, r) in out.into_iter().enumerate() {
+        d.ptr.offset_i64(fx, 4 * i as i64).store(fx, r, MemFlags::default());
+    }
+    finish_dest(fx, d);
+}
+
 /// The AES S-box (or its inverse): the multiplicative inverse in GF(2^8)
 /// followed by the affine transform.
 fn aes_sbox(inverse: bool) -> [u8; 256] {
@@ -3389,6 +3433,10 @@ fn codegen_x86_intrinsic_call<'tcx>(
         "sha1msg1" | "sha1msg2" | "sha1nexte" | "sha1rnds4" | "sha256msg1" | "sha256msg2" | "sha256rnds2"
     ) {
         codegen_x86_sha(fx, rest, args, ret);
+        return;
+    }
+    if let Some(form) = rest.strip_prefix("avx512.vpdp").or_else(|| rest.strip_prefix("avx2.vpdp")) {
+        codegen_x86_vnni(fx, form.split('.').next().unwrap_or(form), args, ret);
         return;
     }
     if matches!(rest, "pclmulqdq" | "pclmulqdq.256" | "pclmulqdq.512") {
