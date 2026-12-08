@@ -1013,9 +1013,14 @@ pub fn try_merge_modules(mods: Vec<Module>) -> Result<Module, String> {
                         keep[i] = defined;
                         e
                     } else {
-                        // Already defined (weak duplicate): keep the first.
+                        // A duplicate definition: one body stays, the first
+                        // one - unless only this module brought a body.
                         if defined && el == d.linkage {
-                            home[e.index()] = HOME_SHARED;
+                            if edef {
+                                home[e.index()] = HOME_SHARED;
+                            } else {
+                                keep[i] = true;
+                            }
                         }
                         e
                     }
