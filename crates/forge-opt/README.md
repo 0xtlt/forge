@@ -393,7 +393,7 @@ Examples (all `cargo run --release -p forge-opt --example <name> -- ...`):
 * `runir <file.fir> <func> ty:val...`: run a function in the interpreter.
 * `bench [funcs] [stmts]`: throughput on a large generated module.
 * `optstats [pass,...]`: instruction mix before/after over 300 programs.
-* `profile [iters] [passes]`: single-thread loop for sampling profilers.
+* `profile [iters] [pass,pass,...]`: single-thread loop for sampling profilers.
 
 ## Testing
 
