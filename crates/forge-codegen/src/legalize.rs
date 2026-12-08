@@ -2,7 +2,7 @@
 //!
 //! [`legalize_i128`] rebuilds a function so that no value has type `i128`:
 //! every `i128` value becomes a `(lo, hi)` pair of `i64` values. The result
-//! is an *internal* form consumed by instruction selection, with two
+//! is an *internal* form consumed by instruction selection, with three
 //! conventions the verifier does not know about:
 //!
 //! * Signatures (the function's own, callees', `call_indirect` sigs) keep
