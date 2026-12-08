@@ -43,8 +43,9 @@ emit.rs                     frame layout, prologue/epilogue, edits (moves),
   function's literal pool (also when rematerialized under pressure). Single-instruction constants are
   rematerialized at each use **in their defining block**; uses in other blocks
   share the definition (so constants hoisted out of loops stay hoisted).
-* Switch: dense (≥4 cases, range ≤ 3·cases) → bounds check + inline relative
-  jump table (`adr/ldrsw/add/br`); otherwise a binary/linear compare tree.
+* Switch: dense (≥4 merged ranges, key span < 3·retained cases and < 65,536)
+  → bounds check + inline relative jump table (`adr/ldrsw/add/br`); otherwise a
+  binary/linear compare tree.
 * Critical edges and edges with block arguments out of multi-successor
   blocks get **edge blocks**; empty ones are threaded away at emission.
 * Loop rotation by placement: a small loop-header test block is placed after
