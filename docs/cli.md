@@ -393,6 +393,9 @@ Without `--big`, `forge gen` writes `N` functions. With `--big`, it instead writ
 | `FORGE_THREADS` | rustc `-Zthreads` for every unit (`1` turns the parallel frontend off) |
 | `FORGE_CODEGEN_THREADS` | Most threads one rustc's optimizer and code generator use |
 | `FORGE_SCHEDULER=0` | Do not share the CPU budget with other builds on the machine |
+| `FORGE_SCHEDULER_MEM=0` | Disable memory-aware concurrency gating and per-crate RSS weight tracking |
+| `FORGE_MAX_MEMORY` | Override the scheduler's memory budget across concurrent builds (e.g. `8G`, `4096M`, `1.5GiB`) |
+| `FORGE_SINGLE_FLIGHT=0` | Disable cross-worktree single-flight deduplication of concurrent identical compiles |
 | `FORGE_NO_JOBSERVER_THREADS=1` | One backend thread per rustc under a pipe jobserver |
 | `FORGE_HOST_MACROS=1` | Same as `--host-macros` |
 | `FORGE_BUILD_STD=1` | `build` and `run`: compile std with Forge too (`-Zbuild-std`, needs `rust-src`; `std,panic_abort` on `wasm32-*`), stored once per toolchain and flags |

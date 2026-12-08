@@ -36,14 +36,14 @@ use std::ffi::CString;
 use std::ffi::OsStr;
 use std::fmt::Write as _;
 use std::fs;
-use std::io::{self, Read, Write};
+use std::io::{self, Read, Seek, Write};
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 use std::os::unix::ffi::OsStrExt;
 #[cfg(unix)]
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::hash;
 
@@ -1121,6 +1121,85 @@ impl HashedBytes {
     }
 }
 
+const INFLIGHT_WAIT_MIN_BACKOFF: Duration = Duration::from_millis(2);
+const INFLIGHT_WAIT_MAX_BACKOFF: Duration = Duration::from_millis(50);
+const INFLIGHT_STOPPED_CHECK_INTERVAL: Duration = Duration::from_millis(250);
+const INFLIGHT_STOPPED_GRACE: Duration = Duration::from_millis(500);
+const INFLIGHT_MAX_WAIT: Duration = Duration::from_secs(120);
+
+/// Terminal outcome recorded in the single-flight lock file by the leader
+/// before releasing its exclusive lock.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InflightOutcome {
+    /// Leader finished and stored a cross-checkout shareable unit.
+    Shared,
+    /// Leader finished, but the unit could not be shared across checkouts
+    /// (e.g. checkout-specific path leak or skipped store write).
+    Unshareable,
+    /// Leader compilation failed.
+    Failed,
+}
+
+impl InflightOutcome {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Shared => "shared",
+            Self::Unshareable => "unshareable",
+            Self::Failed => "failed",
+        }
+    }
+}
+
+/// Result returned by [`InflightWaiter::wait`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WaitResult {
+    /// Leader completed normally with a recorded terminal outcome.
+    Finished(InflightOutcome),
+    /// Leader released the lock without recording a terminal outcome
+    /// (crashed or was killed).
+    LeaderCrashed,
+    /// Leader is stopped (`^Z` / `SIGSTOP`) past the grace window, or the
+    /// safety wait timeout expired; caller should compile locally.
+    TimedOutOrStopped,
+}
+
+fn write_inflight_state(file: &mut fs::File, pid: u32, state: &str) {
+    let text = format!("pid={pid}\nstate={state}\n");
+    let _ = file.rewind();
+    let _ = file.write_all(text.as_bytes());
+    let _ = file.set_len(text.len() as u64);
+    let _ = file.flush();
+}
+
+fn parse_inflight_meta(text: &str) -> (Option<u32>, Option<InflightOutcome>) {
+    let mut pid = None;
+    let mut outcome = None;
+    for line in text.lines() {
+        if let Some(v) = line.strip_prefix("pid=") {
+            pid = v.trim().parse::<u32>().ok().filter(|&p| p > 0);
+        } else if let Some(v) = line.strip_prefix("state=") {
+            outcome = match v.trim() {
+                "shared" => Some(InflightOutcome::Shared),
+                "unshareable" => Some(InflightOutcome::Unshareable),
+                "failed" => Some(InflightOutcome::Failed),
+                _ => None,
+            };
+        }
+    }
+    (pid, outcome)
+}
+
+fn read_inflight_meta(file: &mut fs::File) -> (Option<u32>, Option<InflightOutcome>) {
+    if file.rewind().is_err() {
+        return (None, None);
+    }
+    let mut text = String::new();
+    if Read::by_ref(file).take(256).read_to_string(&mut text).is_err() {
+        return (None, None);
+    }
+    parse_inflight_meta(&text)
+}
+
 /// Exclusive lock held by the single-flight leader compiling a unit (`k1`).
 ///
 /// Dropping this guard releases the lock without unlinking the lock file so
@@ -1129,6 +1208,17 @@ impl HashedBytes {
 #[derive(Debug)]
 pub struct InflightGuard {
     file: fs::File,
+    pid: u32,
+}
+
+impl InflightGuard {
+    /// Records the leader's terminal outcome in the lock file and releases the
+    /// exclusive lock so waiters wake up knowing whether to restore or compile
+    /// concurrently without re-electing a leader.
+    pub fn finish(mut self, outcome: InflightOutcome) {
+        write_inflight_state(&mut self.file, self.pid, outcome.as_str());
+        drop(self);
+    }
 }
 
 impl Drop for InflightGuard {
@@ -1145,12 +1235,64 @@ pub struct InflightWaiter {
 }
 
 impl InflightWaiter {
-    /// Blocks on a shared lock until the leader releases its exclusive lock,
-    /// then immediately unlocks so all concurrent waiters wake up together.
-    pub fn wait(self) -> io::Result<()> {
-        self.file.lock_shared()?;
-        let _ = self.file.unlock();
-        Ok(())
+    /// Polls with non-blocking `try_lock_shared()` and bounded exponential
+    /// backoff until the leader releases its exclusive lock, bailing out
+    /// cleanly if the leader process is stopped (`^Z`) or the safety timeout
+    /// expires.
+    pub fn wait(self) -> io::Result<WaitResult> {
+        self.wait_with_timeouts(
+            INFLIGHT_MAX_WAIT,
+            INFLIGHT_STOPPED_CHECK_INTERVAL,
+            INFLIGHT_STOPPED_GRACE,
+        )
+    }
+
+    pub(crate) fn wait_with_timeouts(
+        mut self,
+        max_wait: Duration,
+        stopped_check_interval: Duration,
+        stopped_grace: Duration,
+    ) -> io::Result<WaitResult> {
+        let started = Instant::now();
+        let mut last_check = started;
+        let mut stopped_since: Option<Instant> = None;
+        let mut pause = INFLIGHT_WAIT_MIN_BACKOFF;
+        loop {
+            match self.file.try_lock_shared() {
+                Ok(()) => {
+                    let (_, outcome) = read_inflight_meta(&mut self.file);
+                    let _ = self.file.unlock();
+                    return Ok(match outcome {
+                        Some(o) => WaitResult::Finished(o),
+                        None => WaitResult::LeaderCrashed,
+                    });
+                }
+                Err(fs::TryLockError::WouldBlock) => {}
+                Err(fs::TryLockError::Error(e)) => return Err(e),
+            }
+            if started.elapsed() >= max_wait {
+                return Ok(WaitResult::TimedOutOrStopped);
+            }
+            if last_check.elapsed() >= stopped_check_interval {
+                last_check = Instant::now();
+                let (pid, _) = read_inflight_meta(&mut self.file);
+                let leader_stopped = pid.is_some_and(|p| crate::scheduler::stopped(&[p]));
+                if leader_stopped {
+                    let since = *stopped_since.get_or_insert_with(Instant::now);
+                    if since.elapsed() >= stopped_grace {
+                        return Ok(WaitResult::TimedOutOrStopped);
+                    }
+                } else {
+                    stopped_since = None;
+                }
+            }
+            let remaining = max_wait.saturating_sub(started.elapsed());
+            if remaining.is_zero() {
+                return Ok(WaitResult::TimedOutOrStopped);
+            }
+            std::thread::sleep(pause.min(remaining));
+            pause = (pause * 2).min(INFLIGHT_WAIT_MAX_BACKOFF);
+        }
     }
 }
 
@@ -2093,7 +2235,10 @@ impl Store {
                             continue;
                         }
                     }
-                    return Ok(InflightLock::Leader(InflightGuard { file }));
+                    let mut file = file;
+                    let pid = std::process::id();
+                    write_inflight_state(&mut file, pid, "running");
+                    return Ok(InflightLock::Leader(InflightGuard { file, pid }));
                 }
                 Err(fs::TryLockError::WouldBlock) => {
                     return Ok(InflightLock::Waiter(InflightWaiter { file }));
@@ -5707,23 +5852,96 @@ mod tests {
                     InflightLock::Leader(_) => panic!("concurrent caller should be waiter"),
                 };
                 ready.wait();
-                waiter.wait().unwrap();
+                let res = waiter.wait().unwrap();
+                assert_eq!(res, WaitResult::Finished(InflightOutcome::Shared));
                 woken.fetch_add(1, AtomicOrd::SeqCst);
             }));
         }
         ready.wait();
         std::thread::sleep(Duration::from_millis(50));
         assert_eq!(woken.load(AtomicOrd::SeqCst), 0, "waiters must block while leader holds lock");
-        drop(leader);
+        leader.finish(InflightOutcome::Shared);
         for h in handles {
             h.join().unwrap();
         }
         assert_eq!(woken.load(AtomicOrd::SeqCst), 3, "all waiters must wake once leader drops guard");
         // Lock file stays on disk (never unlinked by leader) to avoid flock unlink races.
         assert!(store.inflight_lock_path(&k1).is_file());
+        // Dropping without calling `finish` reports `LeaderCrashed`.
+        let crash_leader = match store.try_inflight_lock(&k1).unwrap() {
+            InflightLock::Leader(g) => g,
+            InflightLock::Waiter(_) => panic!("expected leader"),
+        };
+        let crash_waiter = match store.try_inflight_lock(&k1).unwrap() {
+            InflightLock::Waiter(w) => w,
+            InflightLock::Leader(_) => panic!("expected waiter"),
+        };
+        drop(crash_leader);
+        assert_eq!(crash_waiter.wait().unwrap(), WaitResult::LeaderCrashed);
         // Invalid key is rejected cleanly.
         assert!(store.try_inflight_lock("../escape").is_err());
 
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn inflight_waiter_bails_out_on_stalled_or_stopped_leader() {
+        let dir = test_dir("store-inflight-timeout");
+        let store = Store::open(&dir.join("store")).unwrap();
+        let k1 = "f".repeat(64);
+
+        #[cfg_attr(not(unix), allow(unused_mut))]
+        let mut leader = match store.try_inflight_lock(&k1).unwrap() {
+            InflightLock::Leader(g) => g,
+            InflightLock::Waiter(_) => panic!("expected leader"),
+        };
+        let waiter = match store.try_inflight_lock(&k1).unwrap() {
+            InflightLock::Waiter(w) => w,
+            InflightLock::Leader(_) => panic!("expected waiter"),
+        };
+
+        // 1. Bounded max_wait catches a permanently stalled leader.
+        let t = Instant::now();
+        let res = waiter
+            .wait_with_timeouts(Duration::from_millis(80), Duration::from_secs(10), Duration::from_secs(10))
+            .unwrap();
+        assert_eq!(res, WaitResult::TimedOutOrStopped);
+        assert!(t.elapsed() < Duration::from_secs(2), "waiter hung on stalled leader");
+
+        // 2. On Unix, a stopped (`SIGSTOP` / `^Z`) leader triggers fast fallback
+        //    well before `max_wait`.
+        #[cfg(unix)]
+        {
+            use std::process::Command;
+            let mut stopped_child = Command::new("sleep").arg("60").spawn().unwrap();
+            let pid = stopped_child.id();
+            assert!(
+                Command::new("sh")
+                    .args(["-c", &format!("kill -STOP {pid}")])
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+            // Record the stopped child's PID as the lock holder.
+            write_inflight_state(&mut leader.file, pid, "running");
+
+            let waiter2 = match store.try_inflight_lock(&k1).unwrap() {
+                InflightLock::Waiter(w) => w,
+                InflightLock::Leader(_) => panic!("expected waiter"),
+            };
+            let t = Instant::now();
+            let res2 = waiter2
+                .wait_with_timeouts(Duration::from_secs(30), Duration::from_millis(40), Duration::from_millis(120))
+                .unwrap();
+            let _ = Command::new("sh").args(["-c", &format!("kill -CONT {pid}")]).status();
+            let _ = stopped_child.kill();
+            let _ = stopped_child.wait();
+
+            assert_eq!(res2, WaitResult::TimedOutOrStopped);
+            assert!(t.elapsed() < Duration::from_secs(5), "waiter did not bail out promptly on stopped leader");
+        }
+
+        drop(leader);
         fs::remove_dir_all(dir).unwrap();
     }
 

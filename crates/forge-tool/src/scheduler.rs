@@ -306,34 +306,37 @@ impl Scheduler {
         let mut waiting = None;
         let mut pause = WAIT.0;
         loop {
-            if let Some(ref src) = policy {
-                // Check memory admission BEFORE claiming a CPU slot. If blocked
-                // on memory, drop `waiting` so active heavy jobs keep all idle
-                // CPU cores to finish faster and free RAM.
-                match mem::try_reserve(&self.root, src, est_rss)? {
-                    Some(reservation) => {
-                        if let Some(permit) = self.try_acquire()? {
+            if let Some(permit) = self.try_acquire()? {
+                if let Some(ref src) = policy {
+                    // Acquire the cheap CPU slot FIRST, then check memory
+                    // reservation so CPU-contended waiters do not hammer
+                    // `mem.lock`, `/proc`, and `mem-state.tsv`.
+                    match mem::try_reserve(&self.root, src, est_rss) {
+                        Ok(mem::ReserveOutcome::Reserved(reservation)) => {
                             return Ok((permit, Some(reservation)));
                         }
-                        // No CPU slot available right now: release the memory
-                        // reservation immediately before waiting for CPU.
-                        drop(reservation);
-                        if waiting.is_none() {
-                            waiting = Some(Handle::new(open(&self.root.join("waiting"))?).lock_shared()?);
+                        Ok(mem::ReserveOutcome::AdmitBypass) => {
+                            return Ok((permit, None));
+                        }
+                        Ok(mem::ReserveOutcome::Denied) => {
+                            // Memory refused: release the CPU slot immediately
+                            // and drop `waiting` so active heavy jobs keep all
+                            // idle cores to finish faster and free RAM.
+                            drop(permit);
+                            waiting = None;
+                        }
+                        Err(_) => {
+                            // Memory-subsystem I/O error: disable only memory
+                            // gating while keeping CPU scheduling active.
+                            return Ok((permit, None));
                         }
                     }
-                    None => {
-                        waiting = None;
-                    }
-                }
-            } else {
-                if let Some(permit) = self.try_acquire()? {
+                } else {
                     return Ok((permit, None));
                 }
-                if waiting.is_none() {
-                    // Seen by the brokers ([`Scheduler::contended`]).
-                    waiting = Some(Handle::new(open(&self.root.join("waiting"))?).lock_shared()?);
-                }
+            } else if waiting.is_none() {
+                // Seen by the brokers ([`Scheduler::contended`]).
+                waiting = Some(Handle::new(open(&self.root.join("waiting"))?).lock_shared()?);
             }
             std::thread::sleep(pause);
             pause = (pause * 2).min(WAIT.1);
@@ -374,7 +377,7 @@ fn keep(dir: &Path) -> Option<Slot> {
 /// Is one of these processes stopped (`^Z`, SIGSTOP)? On Linux, from
 /// `/proc` (a slim container has no `ps`).
 #[cfg(target_os = "linux")]
-fn stopped(pids: &[u32]) -> bool {
+pub(crate) fn stopped(pids: &[u32]) -> bool {
     pids.iter().any(|pid| fs::read(format!("/proc/{pid}/stat")).is_ok_and(|bytes| proc_stat_stopped(&String::from_utf8_lossy(&bytes))))
 }
 
@@ -386,7 +389,7 @@ fn proc_stat_stopped(stat: &str) -> bool {
 }
 
 #[cfg(all(unix, not(target_os = "linux")))]
-fn stopped(pids: &[u32]) -> bool {
+pub(crate) fn stopped(pids: &[u32]) -> bool {
     let list: Vec<String> = pids.iter().map(u32::to_string).collect();
     !list.is_empty()
         && Command::new("ps")
@@ -396,7 +399,7 @@ fn stopped(pids: &[u32]) -> bool {
 }
 
 #[cfg(not(unix))]
-fn stopped(_: &[u32]) -> bool {
+pub(crate) fn stopped(_: &[u32]) -> bool {
     false
 }
 
@@ -428,6 +431,7 @@ pub struct Lease {
     alive: Option<Slot>,
     scheduler_root: Option<PathBuf>,
     job: Option<JobProfile>,
+    record_rss: bool,
     #[cfg(windows)]
     job_obj: Option<job::Job>,
 }
@@ -440,9 +444,11 @@ impl Lease {
                 let jobserver = std::env::var_os(JOBSERVER).is_some();
                 let mem_enabled = mem::memory_gating_enabled();
                 let explicit_cap = mem::max_memory_from_env();
-                let est_rss = job
-                    .as_ref()
-                    .map_or(mem::DEFAULT_ESTIMATED_RSS, |j| mem::lookup_crate_rss(&scheduler.root, j));
+                let est_rss = if mem_enabled {
+                    job.as_ref().map_or(mem::DEFAULT_ESTIMATED_RSS, |j| mem::lookup_crate_rss(&scheduler.root, j))
+                } else {
+                    mem::DEFAULT_ESTIMATED_RSS
+                };
                 Lease::of_with_memory(&scheduler, alive, jobserver, job, est_rss, explicit_cap, mem_enabled)
             }
             None => Lease::default(),
@@ -481,6 +487,7 @@ impl Lease {
             alive,
             scheduler_root: Some(scheduler.root.clone()),
             job,
+            record_rss: mem_enabled,
             #[cfg(windows)]
             job_obj: None,
         }
@@ -523,13 +530,14 @@ impl Lease {
     /// Waits for `child` to finish, measures its peak RSS, updates the
     /// per-crate RSS estimate on success, and releases the lease.
     pub fn wait_and_record(self, child: Child) -> io::Result<ExitStatus> {
-        let (status, peak_rss) = if self.scheduler_root.is_some() && self.job.is_some() {
+        let (status, peak_rss) = if self.record_rss && self.scheduler_root.is_some() && self.job.is_some() {
             mem::wait_with_rusage(child)?
         } else {
             let mut child = child;
             (child.wait()?, None)
         };
-        if status.success()
+        if self.record_rss
+            && status.success()
             && let Some(rss) = peak_rss
             && let (Some(root), Some(job)) = (&self.scheduler_root, &self.job)
         {
@@ -560,8 +568,50 @@ mod mem {
     const MAX_WEIGHT_ENTRIES: usize = 1024;
     /// Floor for recorded crate RSS to avoid noisy tiny measurements (16 MiB).
     const MIN_RECORDED_RSS: u64 = 16 << 20;
+    /// Max time to spin on `mem.lock` during reservation before admitting
+    /// without blocking forever (e.g. if a holder was suspended with `^Z`).
+    const MEM_LOCK_ACQUIRE_TIMEOUT: Duration = Duration::from_millis(750);
+    /// Max time to spin on `mem.lock` during `Drop` or weight recording.
+    const MEM_LOCK_DROP_TIMEOUT: Duration = Duration::from_millis(250);
 
     static MEM_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    /// Generates a collision-resistant marker name (`{pid}-{seq}-{ns}-{rand}`)
+    /// so containers with overlapping PID namespaces sharing one `FORGE_HOME`
+    /// never collide.
+    fn unique_marker_token() -> String {
+        use std::collections::hash_map::RandomState;
+        use std::hash::{BuildHasher, Hasher};
+
+        let pid = std::process::id();
+        let seq = MEM_SEQ.fetch_add(1, Ordering::Relaxed);
+        let ns = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+        let mut h = RandomState::new().build_hasher();
+        h.write_u32(pid);
+        h.write_u64(seq);
+        h.write_u128(ns);
+        let rand = h.finish();
+        format!("{pid}-{seq}-{ns}-{rand:016x}")
+    }
+
+    /// Acquires an exclusive lock on `file` with non-blocking `try_lock()` and
+    /// exponential backoff (`WAIT.0`..`WAIT.1`) bounded by `timeout`.
+    /// Returns `Ok(true)` if acquired, `Ok(false)` if still contended at timeout.
+    fn try_lock_with_timeout(file: &File, timeout: Duration) -> io::Result<bool> {
+        let started = Instant::now();
+        let mut pause = WAIT.0;
+        loop {
+            if try_lock(file)? {
+                return Ok(true);
+            }
+            let remaining = timeout.saturating_sub(started.elapsed());
+            if remaining.is_zero() {
+                return Ok(false);
+            }
+            std::thread::sleep(pause.min(remaining));
+            pause = (pause * 2).min(WAIT.1);
+        }
+    }
 
     pub(super) fn memory_gating_enabled() -> bool {
         std::env::var("FORGE_SCHEDULER_MEM").ok().as_deref() != Some("0")
@@ -678,6 +728,8 @@ mod mem {
         Live { explicit_cap: Option<u64> },
         #[cfg(test)]
         Fixed { policy: MemoryPolicy, live_available: u64 },
+        #[cfg(test)]
+        Unavailable,
     }
 
     impl PolicySource {
@@ -691,6 +743,8 @@ mod mem {
                 },
                 #[cfg(test)]
                 PolicySource::Fixed { policy, live_available } => Some((policy, live_available)),
+                #[cfg(test)]
+                PolicySource::Unavailable => None,
             }
         }
     }
@@ -1071,7 +1125,7 @@ mod mem {
             return;
         }
         let Ok(lock) = open(&root.join("rss-weights.lock")) else { return };
-        if lock.lock().is_err() {
+        if !try_lock_with_timeout(&lock, MEM_LOCK_DROP_TIMEOUT).unwrap_or(false) {
             return;
         }
         let path = root.join("rss-weights.tsv");
@@ -1103,8 +1157,7 @@ mod mem {
             use std::fmt::Write as _;
             let _ = writeln!(out, "{krate}\t{profile}\t{bytes}\t{ts}");
         }
-        let seq = MEM_SEQ.fetch_add(1, Ordering::Relaxed);
-        let tmp = root.join(format!(".rss-weights-{}-{seq}.tmp", std::process::id()));
+        let tmp = root.join(format!(".rss-weights-{}.tmp", unique_marker_token()));
         if fs::write(&tmp, out).is_ok() {
             if fs::rename(&tmp, &path).is_err() {
                 let _ = fs::remove_file(&tmp);
@@ -1123,6 +1176,7 @@ mod mem {
         token: String,
         marker_path: PathBuf,
         marker: Option<File>,
+        drop_lock_timeout: Duration,
     }
 
     impl MemoryReservation {
@@ -1139,7 +1193,9 @@ mod mem {
                 let _ = file.unlock();
                 drop(file);
             }
-            if let Ok(lock) = open(&self.root.join("mem.lock")) && lock.lock().is_ok() {
+            if let Ok(lock) = open(&self.root.join("mem.lock"))
+                && try_lock_with_timeout(&lock, self.drop_lock_timeout).unwrap_or(false)
+            {
                 let active_dir = self.root.join("mem-active");
                 let mut entries = load_live_reservations(&self.root, &active_dir, Some(&self.token));
                 entries.retain(|e| e.token != self.token);
@@ -1150,6 +1206,18 @@ mod mem {
                 let _ = fs::remove_file(&self.marker_path);
             }
         }
+    }
+
+    /// Outcome of [`try_reserve`].
+    #[derive(Debug)]
+    pub(super) enum ReserveOutcome {
+        /// Admitted with a tracked cross-process memory reservation.
+        Reserved(MemoryReservation),
+        /// Admitted without a reservation (unavailable memory snapshot or
+        /// `mem.lock` contention timeout).
+        AdmitBypass,
+        /// Denied by memory policy; caller should release CPU slot and back off.
+        Denied,
     }
 
     struct ActiveEntry {
@@ -1235,21 +1303,36 @@ mod mem {
     }
 
     /// Atomically checks memory policy against live active jobs and reserves
-    /// `est_rss` if permitted. Returns `Ok(None)` when the caller should wait.
+    /// `est_rss` if permitted. Returns [`ReserveOutcome::Denied`] when the
+    /// caller should release its CPU slot and wait.
     pub(super) fn try_reserve(
         root: &Path,
         source: &PolicySource,
         est_rss: u64,
-    ) -> io::Result<Option<MemoryReservation>> {
+    ) -> io::Result<ReserveOutcome> {
+        try_reserve_with_timeouts(root, source, est_rss, MEM_LOCK_ACQUIRE_TIMEOUT, MEM_LOCK_DROP_TIMEOUT)
+    }
+
+    pub(super) fn try_reserve_with_timeouts(
+        root: &Path,
+        source: &PolicySource,
+        est_rss: u64,
+        acquire_timeout: Duration,
+        drop_timeout: Duration,
+    ) -> io::Result<ReserveOutcome> {
+        // When no memory snapshot is available (and no explicit cap), admit
+        // immediately rather than looping forever.
         let Some((policy, live_available)) = source.evaluate() else {
-            return Ok(None);
+            return Ok(ReserveOutcome::AdmitBypass);
         };
         let active_dir = root.join("mem-active");
         if !active_dir.is_dir() {
             fs::create_dir_all(&active_dir)?;
         }
         let lock = open(&root.join("mem.lock"))?;
-        lock.lock()?;
+        if !try_lock_with_timeout(&lock, acquire_timeout)? {
+            return Ok(ReserveOutcome::AdmitBypass);
+        }
         let result = (|| {
             let mut live = load_live_reservations(root, &active_dir, None);
             let active_jobs = live.len();
@@ -1257,20 +1340,25 @@ mod mem {
             let active_heavy = live.iter().filter(|e| e.heavy).count();
             if !policy.can_admit(active_jobs, reserved_rss, active_heavy, est_rss, live_available) {
                 let _ = save_reservations(root, &live);
-                return Ok(None);
+                return Ok(ReserveOutcome::Denied);
             }
-            let seq = MEM_SEQ.fetch_add(1, Ordering::Relaxed);
             let pid = std::process::id();
-            let token = format!("{pid}-{seq}");
+            let token = unique_marker_token();
             let marker_path = active_dir.join(&token);
             let marker = open(&marker_path)?;
             if !try_lock(&marker)? {
-                return Ok(None);
+                return Ok(ReserveOutcome::Denied);
             }
             let heavy = policy.is_heavy(est_rss);
             live.push(ActiveEntry { token: token.clone(), pid, est_rss, heavy });
             save_reservations(root, &live)?;
-            Ok(Some(MemoryReservation { root: root.to_path_buf(), token, marker_path, marker: Some(marker) }))
+            Ok(ReserveOutcome::Reserved(MemoryReservation {
+                root: root.to_path_buf(),
+                token,
+                marker_path,
+                marker: Some(marker),
+                drop_lock_timeout: drop_timeout,
+            }))
         })();
         let _ = lock.unlock();
         result
@@ -1744,7 +1832,9 @@ impl Build {
         let dir = builds.join(format!("{}-{nanos}", std::process::id()));
         fs::create_dir(&dir)?;
         let owner = Handle::new(open(&dir.join("owner"))?).lock_shared()?;
-        mem::sweep_stale_markers(root);
+        if mem::memory_gating_enabled() {
+            mem::sweep_stale_markers(root);
+        }
         Ok(Build { root: root.into(), dir, slots, jobs, owner: Some(owner), jobserver: false })
     }
 
@@ -2215,9 +2305,162 @@ Cached:          8000000 kB
 
         // Next reservation must prune the dead entry and admit immediately.
         let res = mem::try_reserve(&dir, &src, 600 << 20).unwrap();
-        assert!(res.is_some(), "dead reservation must be pruned automatically");
+        assert!(matches!(res, mem::ReserveOutcome::Reserved(_)), "dead reservation must be pruned automatically");
         assert!(!active_dir.join("999999-0").exists(), "stale marker file should be removed");
         drop((res, build));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn unavailable_memory_snapshot_admits_immediately() {
+        let dir = crate::store::test_dir("scheduler-mem-unavail");
+        let build = Build::start(&dir, 2, 2).unwrap();
+        let src = mem::PolicySource::Unavailable;
+
+        let t = Instant::now();
+        let outcome = mem::try_reserve(&dir, &src, 600 << 20).unwrap();
+        assert!(matches!(outcome, mem::ReserveOutcome::AdmitBypass));
+        assert!(t.elapsed() < Duration::from_secs(2));
+
+        let t = Instant::now();
+        let (permit, mem_res) = build.scheduler().acquire_with_memory_policy(600 << 20, Some(src)).unwrap();
+        assert!(mem_res.is_none());
+        assert!(t.elapsed() < Duration::from_secs(2));
+        drop((permit, build));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn mem_lock_contention_does_not_hang_reserve_or_drop() {
+        let dir = crate::store::test_dir("scheduler-mem-lock-timeout");
+        fs::create_dir_all(&dir).unwrap();
+        let policy = mem::MemoryPolicy { budget_bytes: 2048 << 20, headroom_bytes: 256 << 20 };
+        let src = mem::PolicySource::Fixed { policy, live_available: 4096 << 20 };
+
+        // Acquire a real reservation first with short lock timeouts.
+        let res = match mem::try_reserve_with_timeouts(
+            &dir,
+            &src,
+            256 << 20,
+            Duration::from_millis(80),
+            Duration::from_millis(80),
+        )
+        .unwrap()
+        {
+            mem::ReserveOutcome::Reserved(r) => r,
+            other => panic!("expected Reserved, got {other:?}"),
+        };
+        let active_dir = dir.join("mem-active");
+        let markers: Vec<PathBuf> = fs::read_dir(&active_dir).unwrap().map(|e| e.unwrap().path()).collect();
+        assert_eq!(markers.len(), 1);
+        let marker_name = markers[0].file_name().unwrap().to_string_lossy().into_owned();
+        // Token format: `{pid}-{seq}-{ns}-{rand:016x}`.
+        assert_eq!(marker_name.split('-').count(), 4, "unexpected marker token format: {marker_name}");
+
+        // Hold `mem.lock` externally to simulate a suspended (`^Z`) holder.
+        let external_lock = open(&dir.join("mem.lock")).unwrap();
+        external_lock.lock().unwrap();
+
+        // A concurrent `try_reserve` must NOT hang: it times out and bypasses cleanly.
+        let t = Instant::now();
+        let outcome = mem::try_reserve_with_timeouts(
+            &dir,
+            &src,
+            256 << 20,
+            Duration::from_millis(80),
+            Duration::from_millis(80),
+        )
+        .unwrap();
+        assert!(matches!(outcome, mem::ReserveOutcome::AdmitBypass));
+        assert!(t.elapsed() < Duration::from_secs(2), "try_reserve hung on contended mem.lock");
+
+        // Dropping the existing reservation must NOT hang and must still unlink its marker file.
+        let t = Instant::now();
+        drop(res);
+        assert!(t.elapsed() < Duration::from_secs(2), "MemoryReservation::drop hung on contended mem.lock");
+        assert!(!markers[0].exists(), "marker file must still be unlinked even when mem.lock is contended");
+
+        let _ = external_lock.unlock();
+        drop(external_lock);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn memory_io_error_keeps_cpu_scheduling_active() {
+        let dir = crate::store::test_dir("scheduler-mem-io-err");
+        let build = Build::start(&dir, 2, 2).unwrap();
+        // Place a regular file at `mem-active` so `create_dir_all` fails with I/O error.
+        fs::write(dir.join("mem-active"), b"not a directory").unwrap();
+
+        let sched = build.scheduler();
+        let lease = Lease::of_with_memory(
+            &sched,
+            keep(&build.dir),
+            true,
+            Some(JobProfile::new("demo", "dev")),
+            256 << 20,
+            Some(4 << 30),
+            true,
+        );
+        assert!(lease.permit.is_some(), "CPU scheduling must remain active on memory I/O error");
+        assert!(lease.mem.is_none(), "memory reservation should be disabled on I/O error");
+        drop((lease, build));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn memory_gating_disabled_skips_rss_weight_recording() {
+        let dir = crate::store::test_dir("scheduler-mem-disabled");
+        let build = Build::start(&dir, 2, 2).unwrap();
+        let sched = build.scheduler();
+        let mut lease = Lease::of_with_memory(
+            &sched,
+            keep(&build.dir),
+            true,
+            Some(JobProfile::new("demo", "dev")),
+            256 << 20,
+            None,
+            false,
+        );
+        let child = lease.spawn(&mut Command::new("true")).unwrap();
+        let status = lease.wait_and_record(child).unwrap();
+        assert!(status.success());
+        assert!(!dir.join("rss-weights.tsv").exists(), "FORGE_SCHEDULER_MEM=0 must not write rss-weights.tsv");
+        assert!(!dir.join("rss-weights.lock").exists(), "FORGE_SCHEDULER_MEM=0 must not take rss-weights.lock");
+        drop(build);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn cpu_first_wait_loop_leaves_no_waiting_contention_or_slot_leaks() {
+        let dir = crate::store::test_dir("scheduler-cpu-first");
+        let build = Build::start(&dir, 2, 2).unwrap();
+        let sched = build.scheduler();
+        let policy = mem::MemoryPolicy { budget_bytes: 1024 << 20, headroom_bytes: 256 << 20 };
+        let src = mem::PolicySource::Fixed { policy, live_available: 4096 << 20 };
+
+        // Hold 1 CPU slot + 800 MiB memory reservation so a 2nd job can get a
+        // CPU slot, gets denied by memory, and must release both CPU slot and `waiting`.
+        let (p1, m1) = sched.acquire_with_memory_policy(800 << 20, Some(src)).unwrap();
+        std::thread::scope(|s| {
+            let waiter = s.spawn(|| {
+                let (p2, m2) = sched.acquire_with_memory_policy(800 << 20, Some(src)).unwrap();
+                drop((p2, m2));
+            });
+            std::thread::sleep(Duration::from_millis(60));
+            assert!(!waiter.is_finished(), "second 800 MiB job should wait on memory");
+            // While waiting on memory, the second CPU slot must NOT stay locked,
+            // and `waiting` must NOT stay contended.
+            assert!(!sched.contended(), "memory-blocked waiter must not signal CPU contention");
+            drop((p1, m1));
+            waiter.join().unwrap();
+        });
+        assert!(!sched.contended());
+        // Both CPU slots must be completely free afterwards.
+        let both = [sched.try_acquire().unwrap().unwrap(), sched.try_acquire().unwrap().unwrap()];
+        assert!(sched.try_acquire().unwrap().is_none());
+        drop((both, build));
         fs::remove_dir_all(dir).unwrap();
     }
 

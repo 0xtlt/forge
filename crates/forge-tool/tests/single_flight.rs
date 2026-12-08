@@ -69,6 +69,17 @@ impl Fixture {
     }
 
     fn write_counting_rustc(&self, log_file: &Path, sleep_secs: &str, fail_first_gate: Option<&Path>) -> PathBuf {
+        self.write_instrumented_rustc(log_file, sleep_secs, fail_first_gate, None, None)
+    }
+
+    fn write_instrumented_rustc(
+        &self,
+        log_file: &Path,
+        sleep_secs: &str,
+        fail_first_gate: Option<&Path>,
+        active_dir: Option<&Path>,
+        concurrency_log: Option<&Path>,
+    ) -> PathBuf {
         let script = self.dir.join("bin/rustc");
         let fail_block = match fail_first_gate {
             Some(gate) => format!(
@@ -79,7 +90,21 @@ impl Fixture {
                  \x20 fi\n",
                 gate
             ),
-            None => format!("  sleep {sleep_secs}\n"),
+            None => match (active_dir, concurrency_log) {
+                (Some(adir), Some(clog)) => format!(
+                    "  mkdir -p {adir:?}\n\
+                     \x20 marker={adir:?}/\"running.$$\"\n\
+                     \x20 : > \"$marker\"\n\
+                     \x20 sleep {sleep_secs}\n\
+                     \x20 count=$(ls -1 {adir:?}/running.* 2>/dev/null | wc -l | tr -d ' ')\n\
+                     \x20 printf '%s\\n' \"$count\" >> {clog:?}\n\
+                     \x20 sleep {sleep_secs}\n\
+                     \x20 rm -f \"$marker\"\n",
+                    adir = adir,
+                    clog = clog,
+                ),
+                _ => format!("  sleep {sleep_secs}\n"),
+            },
         };
         let body = format!(
             "#!/bin/sh\n\
@@ -233,4 +258,162 @@ fn single_flight_opt_out_disables_dedup() {
     }
     let runs = fs::read_to_string(&log).unwrap_or_default();
     assert_eq!(runs.lines().count(), 2, "FORGE_SINGLE_FLIGHT=0 should allow both builds to compile:\n{runs}");
+}
+
+fn max_concurrency(path: &Path) -> usize {
+    fs::read_to_string(path)
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|l| l.trim().parse::<usize>().ok())
+        .max()
+        .unwrap_or(0)
+}
+
+#[test]
+fn divergent_root_edits_compile_concurrently_without_serialization() {
+    let f = Fixture::new("div-root");
+    let worktrees = f.create_worktrees(4);
+    for (i, (wt, _)) in worktrees.iter().enumerate() {
+        write_file(
+            &wt.join("src/lib.rs"),
+            &format!("pub fn compute(x: u64) -> u64 {{ x.wrapping_add({}) }}\n", i + 1),
+        );
+    }
+    let log = f.dir.join("rustc-runs.log");
+    let active_dir = f.dir.join("active");
+    let clog = f.dir.join("concurrency.log");
+    let script = f.write_instrumented_rustc(&log, "0.25", None, Some(&active_dir), Some(&clog));
+
+    let barrier = Arc::new(Barrier::new(4));
+    let outputs: Vec<Output> = std::thread::scope(|s| {
+        let mut handles = Vec::new();
+        for (wt, target) in &worktrees {
+            let barrier = barrier.clone();
+            let f = &f;
+            let script = &script;
+            handles.push(s.spawn(move || {
+                barrier.wait();
+                f.forge_build(wt, target, script, &[("FORGE_SCHEDULER", "0")])
+            }));
+        }
+        handles.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+
+    for (i, out) in outputs.iter().enumerate() {
+        assert!(out.status.success(), "wt {} failed: {}", i + 1, String::from_utf8_lossy(&out.stderr));
+    }
+    assert_eq!(fs::read_to_string(&log).unwrap_or_default().lines().count(), 4);
+    let peak = max_concurrency(&clog);
+    assert!(peak >= 3, "divergent root edits should compile concurrently immediately, peak concurrency was {peak}");
+}
+
+#[test]
+fn divergent_submodule_edits_do_not_serialize_remaining_waiters() {
+    let f = Fixture::new("div-sub");
+    let worktrees = f.create_worktrees(4);
+    for (i, (wt, _)) in worktrees.iter().enumerate() {
+        // Identical root src/lib.rs so all 4 share one single-flight key,
+        // but divergent submodule src/sub.rs so waiters miss on store restore.
+        write_file(&wt.join("src/lib.rs"), "mod sub;\npub fn compute(x: u64) -> u64 { sub::val(x) }\n");
+        write_file(&wt.join("src/sub.rs"), &format!("pub fn val(x: u64) -> u64 {{ x.wrapping_add({}) }}\n", i + 10));
+    }
+    let log = f.dir.join("rustc-runs.log");
+    let active_dir = f.dir.join("active");
+    let clog = f.dir.join("concurrency.log");
+    let script = f.write_instrumented_rustc(&log, "0.25", None, Some(&active_dir), Some(&clog));
+
+    let barrier = Arc::new(Barrier::new(4));
+    let outputs: Vec<Output> = std::thread::scope(|s| {
+        let mut handles = Vec::new();
+        for (wt, target) in &worktrees {
+            let barrier = barrier.clone();
+            let f = &f;
+            let script = &script;
+            handles.push(s.spawn(move || {
+                barrier.wait();
+                f.forge_build(wt, target, script, &[("FORGE_SCHEDULER", "0")])
+            }));
+        }
+        handles.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+
+    for (i, out) in outputs.iter().enumerate() {
+        assert!(out.status.success(), "wt {} failed: {}", i + 1, String::from_utf8_lossy(&out.stderr));
+    }
+    assert_eq!(fs::read_to_string(&log).unwrap_or_default().lines().count(), 4);
+    // Leader compiles first (1), then the 3 waiters see `state=shared` + miss
+    // and compile concurrently (peak >= 2, typically 3) instead of serializing 3x.
+    let peak = max_concurrency(&clog);
+    assert!(peak >= 2, "waiters with divergent submodule must compile concurrently, not serialize 3x (peak={peak})");
+}
+
+#[test]
+fn failing_crate_does_not_serialize_remaining_waiters() {
+    let f = Fixture::new("fail-parallel");
+    let worktrees = f.create_worktrees(4);
+    for (wt, _) in &worktrees {
+        write_file(&wt.join("src/lib.rs"), "pub fn broken() -> u64 { \"not_a_u64\" }\n");
+    }
+    let log = f.dir.join("rustc-runs.log");
+    let active_dir = f.dir.join("active");
+    let clog = f.dir.join("concurrency.log");
+    let script = f.write_instrumented_rustc(&log, "0.25", None, Some(&active_dir), Some(&clog));
+
+    let barrier = Arc::new(Barrier::new(4));
+    let outputs: Vec<Output> = std::thread::scope(|s| {
+        let mut handles = Vec::new();
+        for (wt, target) in &worktrees {
+            let barrier = barrier.clone();
+            let f = &f;
+            let script = &script;
+            handles.push(s.spawn(move || {
+                barrier.wait();
+                f.forge_build(wt, target, script, &[("FORGE_SCHEDULER", "0")])
+            }));
+        }
+        handles.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+
+    for (i, out) in outputs.iter().enumerate() {
+        assert!(!out.status.success(), "wt {} should fail compile error", i + 1);
+    }
+    assert_eq!(fs::read_to_string(&log).unwrap_or_default().lines().count(), 4);
+    let peak = max_concurrency(&clog);
+    assert!(peak >= 2, "waiters after state=failed must compile concurrently, not serialize (peak={peak})");
+}
+
+#[test]
+fn unshareable_crate_does_not_serialize_remaining_waiters() {
+    let f = Fixture::new("unshareable");
+    let worktrees = f.create_worktrees(4);
+    for (wt, _) in &worktrees {
+        // Reading CARGO_MANIFEST_DIR marks the unit checkout-only (`state=unshareable`).
+        write_file(&wt.join("src/lib.rs"), "pub const MANIFEST_DIR: &str = env!(\"CARGO_MANIFEST_DIR\");\n");
+    }
+    let log = f.dir.join("rustc-runs.log");
+    let active_dir = f.dir.join("active");
+    let clog = f.dir.join("concurrency.log");
+    let script = f.write_instrumented_rustc(&log, "0.25", None, Some(&active_dir), Some(&clog));
+
+    let barrier = Arc::new(Barrier::new(4));
+    let outputs: Vec<Output> = std::thread::scope(|s| {
+        let mut handles = Vec::new();
+        for (wt, target) in &worktrees {
+            let barrier = barrier.clone();
+            let f = &f;
+            let script = &script;
+            handles.push(s.spawn(move || {
+                barrier.wait();
+                f.forge_build(wt, target, script, &[("FORGE_SCHEDULER", "0")])
+            }));
+        }
+        handles.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+
+    for (i, out) in outputs.iter().enumerate() {
+        assert!(out.status.success(), "wt {} failed: {}", i + 1, String::from_utf8_lossy(&out.stderr));
+    }
+    assert_eq!(fs::read_to_string(&log).unwrap_or_default().lines().count(), 4);
+    let peak = max_concurrency(&clog);
+    assert!(peak >= 2, "waiters after state=unshareable must compile concurrently, not serialize (peak={peak})");
 }

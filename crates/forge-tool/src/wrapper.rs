@@ -3607,14 +3607,28 @@ impl Unit<'_> {
 
     /// Runs rustc, then records ids for the outputs and, unless `why_not`,
     /// stores them.
+    #[cfg_attr(not(test), allow(dead_code))]
     fn compile(
+        &self,
+        compiler: &[String],
+        args: &[String],
+        extra: &[String],
+        why_not: Option<&'static str>,
+        prev_hashes: &HashMap<String, Option<HashedInput>>,
+    ) -> i32 {
+        self.compile_with_outcome(compiler, args, extra, why_not, prev_hashes).0
+    }
+
+    /// Runs rustc, stores outputs when shareable, and reports both exit status
+    /// and single-flight outcome (`Shared`, `Unshareable`, or `Failed`).
+    fn compile_with_outcome(
         &self,
         compiler: &[String],
         args: &[String],
         extra: &[String],
         mut why_not: Option<&'static str>,
         prev_hashes: &HashMap<String, Option<HashedInput>>,
-    ) -> i32 {
+    ) -> (i32, store::InflightOutcome) {
         let skip_outputs = why_not.is_some() && !self.inv.can_be_extern();
         let loads_mr = if skip_outputs { false } else { self.inv.loads_manifest_reader() };
         unlink_readonly_or_shared_outputs(self.inv.out_dir, &self.inv.output_stem());
@@ -3722,12 +3736,12 @@ impl Unit<'_> {
             Ok(r) => r,
             Err(e) => {
                 eprintln!("forge: cannot run {}: {e}", compiler[0]);
-                return 1;
+                return (1, store::InflightOutcome::Failed);
             }
         };
         if exit.code != Some(0) {
             note_failure(self.ctx, self.inv, self.llvm_only_marker, exit, &stderr_all, started);
-            return exit.code.unwrap_or(1);
+            return (exit.code.unwrap_or(1), store::InflightOutcome::Failed);
         }
         let ms = clock.elapsed().as_millis() as u64;
         if self.paths.remapped().next().is_some() {
@@ -3737,12 +3751,12 @@ impl Unit<'_> {
                 && let Err(e) = fs::write(&path, self.paths.unmap_depinfo(&text))
             {
                 eprintln!("forge: cannot write {}: {e}", path.display());
-                return 1;
+                return (1, store::InflightOutcome::Failed);
             }
         }
         if let Some(reason) = why_not && skip_outputs {
             session_log(self.ctx, "miss", self.inv, 0, ms, reason);
-            return 0;
+            return (0, store::InflightOutcome::Unshareable);
         }
         let reported = reported_outputs(self.inv, &String::from_utf8_lossy(&stderr_all));
         if reported.is_none() {
@@ -3753,7 +3767,7 @@ impl Unit<'_> {
             Ok(o) => o,
             Err(_) => {
                 session_log(self.ctx, "miss", self.inv, 0, ms, "unreadable outputs");
-                return 0;
+                return (0, store::InflightOutcome::Unshareable);
             }
         };
         // Hash the outputs: for their ids, and for the store.
@@ -3825,14 +3839,18 @@ impl Unit<'_> {
             Some(reason) => Err(reason),
             None => self.put(started, ms, recorded, &stderr_all, &stdout_all, prev_hashes, workspace_leaked),
         };
-        match stored {
+        let outcome = match stored {
             Ok((method, shared)) => {
                 self.store.log_stat("put", bytes, ms, method);
                 session_log(self.ctx, "miss", self.inv, bytes, ms, if shared { "stored" } else { "stored for this checkout only" });
+                if shared { store::InflightOutcome::Shared } else { store::InflightOutcome::Unshareable }
             }
-            Err(why) => session_log(self.ctx, "miss", self.inv, bytes, ms, why),
-        }
-        0
+            Err(why) => {
+                session_log(self.ctx, "miss", self.inv, bytes, ms, why);
+                store::InflightOutcome::Unshareable
+            }
+        };
+        (0, outcome)
     }
 
     /// How the unit was stored, and whether other checkouts of the workspace
@@ -4365,6 +4383,38 @@ fn single_flight_enabled() -> bool {
     std::env::var("FORGE_SINGLE_FLIGHT").ok().as_deref() != Some("0")
 }
 
+/// Computes the cross-worktree single-flight lock key for a compilation unit.
+///
+/// For workspace crates, hashes the root source file's bytes (if readable and
+/// `<= 4 MiB`) together with `k1` (`blake3("sf-v1\0" || k1 || root_src_bytes)`):
+/// identical cold worktrees share one key, while worktrees with divergent edits
+/// to `src/lib.rs` / `src/main.rs` get distinct keys and compile concurrently.
+fn single_flight_key(k1: &str, inv: &Invocation, paths: &Paths) -> String {
+    const MAX_ROOT_SRC_BYTES: u64 = 4 << 20;
+    if paths.workspace.is_some()
+        && let Some(input) = inv.hashed.iter().find_map(|&(flag, value)| (flag == "input").then_some(value))
+        && let Some(bytes) = read_small_source(Path::new(input), MAX_ROOT_SRC_BYTES)
+    {
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(b"sf-v1\0");
+        hasher.update(k1.as_bytes());
+        hasher.update(&bytes);
+        return hasher.finalize().to_hex().to_string();
+    }
+    k1.to_owned()
+}
+
+fn read_small_source(path: &Path, max_bytes: u64) -> Option<Vec<u8>> {
+    let file = fs::File::open(path).ok()?;
+    let md = file.metadata().ok()?;
+    if !md.is_file() || md.len() > max_bytes {
+        return None;
+    }
+    let mut buf = Vec::with_capacity(md.len() as usize);
+    file.take(max_bytes + 1).read_to_end(&mut buf).ok()?;
+    (buf.len() as u64 <= max_bytes).then_some(buf)
+}
+
 /// Compiles the unit, or takes it from the store. `marker`: Forge compiles
 /// it, and this is where to note that it cannot.
 fn run_unit(ctx: &Ctx, inv: &Invocation, compiler: &[String], rargs: &[String], expanded: &[String], marker: Option<&Path>) -> i32 {
@@ -4615,32 +4665,55 @@ fn run_unit(ctx: &Ctx, inv: &Invocation, compiler: &[String], rargs: &[String], 
         // Cross-worktree single-flight deduplication: acquired BEFORE any
         // scheduler slot so waiting worktrees never hold CPU or memory slots.
         if single_flight_enabled() {
+            let sf_key = single_flight_key(&unit.k1, inv, &paths);
             for attempt in 0..2 {
-                match store.try_inflight_lock(&unit.k1) {
+                match store.try_inflight_lock(&sf_key) {
                     Ok(store::InflightLock::Leader(guard)) => {
                         // Re-check store once after acquiring exclusive lock in
                         // case a previous leader finished right before us.
                         if try_restore(&mut hashes) {
-                            drop(guard);
+                            guard.finish(store::InflightOutcome::Shared);
                             return 0;
                         }
-                        let code = unit.compile(compiler_cmd, rargs, &extra, why_not, &hashes);
-                        drop(guard);
+                        let (code, outcome) = unit.compile_with_outcome(compiler_cmd, rargs, &extra, why_not, &hashes);
+                        guard.finish(outcome);
                         return code;
                     }
                     Ok(store::InflightLock::Waiter(waiter)) => {
-                        if waiter.wait().is_err() {
-                            break;
-                        }
-                        hashes.clear();
-                        if try_restore(&mut hashes) {
-                            return 0;
-                        }
-                        // Still a miss (leader crashed/failed, uncacheable unit,
-                        // or divergent sources under the same K1). Re-attempt
-                        // leadership at most once, then compile normally.
-                        if attempt == 1 {
-                            break;
+                        let wait_res = match waiter.wait() {
+                            Ok(res) => res,
+                            Err(_) => break,
+                        };
+                        match wait_res {
+                            store::WaitResult::Finished(outcome) => {
+                                if outcome != store::InflightOutcome::Failed {
+                                    hashes.clear();
+                                    if try_restore(&mut hashes) {
+                                        return 0;
+                                    }
+                                }
+                                // Leader finished normally (`shared`, `unshareable`,
+                                // or `failed`), so a miss means divergent submodule
+                                // sources, unshareable output, or a compile error:
+                                // compile immediately without re-electing a leader.
+                                break;
+                            }
+                            store::WaitResult::TimedOutOrStopped => {
+                                // Leader is stopped (`^Z`) or timed out: compile
+                                // locally immediately without blocking again.
+                                break;
+                            }
+                            store::WaitResult::LeaderCrashed => {
+                                hashes.clear();
+                                if try_restore(&mut hashes) {
+                                    return 0;
+                                }
+                                // Leader exited without recording a terminal outcome
+                                // (crashed/SIGKILLed). Re-elect a leader at most once.
+                                if attempt == 1 {
+                                    break;
+                                }
+                            }
                         }
                     }
                     // Unsupported filesystem (ENOLCK / EOPNOTSUPP) or lock error:
@@ -4650,7 +4723,7 @@ fn run_unit(ctx: &Ctx, inv: &Invocation, compiler: &[String], rargs: &[String], 
             }
         }
     }
-    unit.compile(compiler_cmd, rargs, &extra, why_not, &hashes)
+    unit.compile_with_outcome(compiler_cmd, rargs, &extra, why_not, &hashes).0
 }
 
 #[cfg(test)]
@@ -7943,5 +8016,59 @@ mod tests {
         assert_ne!(key_for(&x86_lld, &bin), key_for(&x86_disable_rustc, &bin));
         assert_ne!(key_for(&x86_no_sysroot, &bin), key_for(&x86_no_sysroot_disable, &bin));
         assert_eq!(key_for(&x86_lld, &lib), key_for(&x86_disable_rustc, &lib));
+    }
+
+    #[test]
+    fn single_flight_key_differentiates_divergent_workspace_root_sources() {
+        let f = Fixture::new("sf-key");
+        let wt1_src = f.dir.join("wt1/src/lib.rs");
+        let wt2_src = f.dir.join("wt2/src/lib.rs");
+        let wt3_src = f.dir.join("wt3/src/lib.rs");
+        fs::create_dir_all(wt1_src.parent().unwrap()).unwrap();
+        fs::create_dir_all(wt2_src.parent().unwrap()).unwrap();
+        fs::create_dir_all(wt3_src.parent().unwrap()).unwrap();
+        fs::write(&wt1_src, b"pub fn v() -> u32 { 1 }\n").unwrap();
+        fs::write(&wt2_src, b"pub fn v() -> u32 { 1 }\n").unwrap();
+        fs::write(&wt3_src, b"pub fn v() -> u32 { 2 }\n").unwrap();
+
+        let k1 = "a".repeat(64);
+        let ws_paths = Paths {
+            out_dir: f.paths.out_dir.clone(),
+            target_dir: f.paths.target_dir.clone(),
+            build_out: None,
+            workspace: Some(Workspace {
+                real: f.dir.to_string_lossy().into_owned(),
+                spelled: f.dir.to_string_lossy().into_owned(),
+                manifest_dir: f.dir.join("wt1").to_string_lossy().into_owned(),
+            }),
+        };
+
+        let make_cmd = |src: &Path| {
+            format!(
+                "--crate-name demo --edition=2021 {} --crate-type lib --emit=dep-info,metadata,link --out-dir {}",
+                src.display(),
+                f.paths.out_dir
+            )
+        };
+        let c1 = make_cmd(&wt1_src);
+        let c2 = make_cmd(&wt2_src);
+        let c3 = make_cmd(&wt3_src);
+        let inv1 = parse_invocation(&c1).unwrap();
+        let inv2 = parse_invocation(&c2).unwrap();
+        let inv3 = parse_invocation(&c3).unwrap();
+
+        let sf1 = single_flight_key(&k1, &inv1, &ws_paths);
+        let sf2 = single_flight_key(&k1, &inv2, &ws_paths);
+        let sf3 = single_flight_key(&k1, &inv3, &ws_paths);
+
+        assert_eq!(sf1.len(), 64);
+        assert!(sf1.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')));
+        assert_eq!(sf1, sf2, "identical workspace root sources must share single-flight key");
+        assert_ne!(sf1, sf3, "divergent workspace root sources must get distinct single-flight keys");
+        assert_ne!(sf1, k1, "workspace single-flight key must incorporate root source bytes");
+
+        // Non-workspace crate (e.g. registry dependency) keeps k1 directly.
+        let reg_sf = single_flight_key(&k1, &inv1, &f.paths);
+        assert_eq!(reg_sf, k1);
     }
 }
