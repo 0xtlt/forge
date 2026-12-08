@@ -565,7 +565,8 @@ fn niche_switch_run(f: &mut Function) -> bool {
     changed
 }
 
-/// Negative facts from a `switch` default edge (`x != c_i` for every case
+/// Negative facts from a `switch` default edge with non-empty cases that
+/// all target blocks other than the default (`x != c_i` for every case
 /// `c_i`) or a `brif` on `icmp eq/ne x, C` prune impossible cases from any
 /// dominated `switch` on `x` (e.g. `serde_json::JsonUnexpected::fmt` handling
 /// `Unexpected::Float` before delegating to `Unexpected::fmt`).
