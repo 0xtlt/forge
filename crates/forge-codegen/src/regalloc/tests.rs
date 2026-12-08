@@ -2305,3 +2305,112 @@ fn random_programs_with_remat_base() {
     }
     assert!(remat_base_hits > 0, "fuzz test should actually exercise RematBase");
 }
+
+#[test]
+fn non_commuting_reuse_avoids_rm_in_hints_and_recolor() {
+    // `x` stays live across `z = x op y` (non-commuting `INST_REUSE_HINT`),
+    // while `y` dies at the op. `y` was moved from `r_hint` (which stays
+    // allocated in `y`'s register), and `z` is moved into `w` which is
+    // copied back to `r_hint`'s register: both `affinity_hints` and `recolor`
+    // would naively place `z` in `y`'s register (`rd == rm`), turning a
+    // 1-copy op into a 2-copy scratch bounce. With `reuse_avoid` enforced,
+    // `z` picks another free register instead.
+    let v = vregs(6);
+    let (seed, x, y, z, w, k) = (v[0], v[1], v[2], v[3], v[4], v[5]);
+    let prog = |nregs| {
+        build(
+            6,
+            nregs,
+            vec![blk(
+                &[],
+                vec![
+                    (TI::Const(seed, 7), 0),
+                    (TI::Mov(y, seed), INST_IS_MOVE),
+                    (TI::Const(x, 11), 0),
+                    (TI::Op(z, x, y, 1), INST_REUSE_HINT),
+                    (TI::Mov(w, z), INST_IS_MOVE),
+                    // `w` has a reuse affinity to `seed`'s register via `k`.
+                    (TI::Op(k, w, x, 0), INST_REUSE_HINT),
+                    (TI::Out(k), 0),
+                    (TI::Out(x), 0),
+                    (TI::Ret, 0),
+                ],
+                &[],
+                &[],
+            )],
+        )
+    };
+    let reg = |p: &Prog, o: &RaOutput, i: usize, k: usize| o.allocs[p.f.insts[i].op_start as usize + k];
+    // With plenty of registers, `z` must not take `y`'s register (`rd != rm`).
+    let p = prog(6);
+    let o = alloc_checked(&p, &env(6));
+    assert_ne!(reg(&p, &o, 3, 0), reg(&p, &o, 3, 2), "rd == rm scratch bounce: {:?}", o.allocs);
+
+    // Loop back-edge case: `y` dies at `z = x op y`, and `z` is passed on the
+    // back edge into the same block parameter that fed `y` (giving `z` a direct
+    // loop-weighted affinity edge to `y`'s register!). Taking `y`'s register
+    // saves 1 back-edge move only by adding 1 scratch bounce at `op`, so
+    // neither `try_alloc_free` nor `recolor` should put `z` in `y`'s register
+    // when another free register exists.
+    let lv = vregs(8);
+    let (init_x, init_y, px, py, cnt, z2, cnt2, cnt3) = (lv[0], lv[1], lv[2], lv[3], lv[4], lv[5], lv[6], lv[7]);
+    let lp = |nregs| {
+        build(
+            8,
+            nregs,
+            vec![
+                blk(
+                    &[],
+                    vec![(TI::Const(init_x, 5), 0), (TI::Const(init_y, 9), 0), (TI::Const(cnt, 4), 0), (TI::Jump, 0)],
+                    &[1],
+                    &[init_x, init_y, cnt],
+                ),
+                blk(&[px, py, cnt2], vec![(TI::CondBr(cnt2), 0)], &[2, 3], &[]),
+                blk(
+                    &[],
+                    vec![
+                        (TI::Op(z2, px, py, 3), INST_REUSE_HINT),
+                        (TI::AddImm(cnt3, cnt2, u64::MAX), 0),
+                        (TI::Jump, 0),
+                    ],
+                    &[1],
+                    &[px, z2, cnt3],
+                ),
+                blk(&[], vec![(TI::Out(px), 0), (TI::Out(py), 0), (TI::Ret, 0)], &[], &[]),
+            ],
+        )
+    };
+    let p_loop = lp(6);
+    let o_loop = alloc_checked(&p_loop, &env(6));
+    let op_idx = p_loop.f.blocks[2].inst_start as usize;
+    assert_ne!(
+        reg(&p_loop, &o_loop, op_idx, 0),
+        reg(&p_loop, &o_loop, op_idx, 2),
+        "loop recolor/hints introduced rd == rm scratch bounce: {:?}",
+        o_loop.allocs
+    );
+
+    // Fallback: when `y`'s register is the ONLY free register (2 registers total
+    // for live `x` + dying `y`), allocation still succeeds without spilling.
+    let sv = vregs(3);
+    let (sx, sy, sz) = (sv[0], sv[1], sv[2]);
+    let tight = build(
+        3,
+        2,
+        vec![blk(
+            &[],
+            vec![
+                (TI::Const(sx, 10), 0),
+                (TI::Const(sy, 3), 0),
+                (TI::Op(sz, sx, sy, 1), INST_REUSE_HINT),
+                (TI::Out(sz), 0),
+                (TI::Out(sx), 0),
+                (TI::Ret, 0),
+            ],
+            &[],
+            &[],
+        )],
+    );
+    let o_tight = alloc_checked(&tight, &env(2));
+    assert_eq!(o_tight.num_spill_slots, 0, "tight fallback should reuse rm instead of spilling: {:?}", o_tight.edits);
+}

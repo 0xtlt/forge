@@ -1240,6 +1240,53 @@ impl<'a> Lower<'a> {
                     self.binary_rrr(op, ty, rd, rn, rm)?;
                 }
             }
+            BinaryOp::Fadd | BinaryOp::Fsub | BinaryOp::Fmul | BinaryOp::Fdiv => {
+                let comm = matches!(op, BinaryOp::Fadd | BinaryOp::Fmul)
+                    && (self.decls.commute_float_nans
+                        || self.is_known_non_nan_scalar(a)
+                        || self.is_known_non_nan_scalar(b));
+                if ty == Type::F16 {
+                    let rn = self.reg(a);
+                    let rm = self.reg(b);
+                    let pa = self.promote_f16(rn);
+                    let pb = self.promote_f16(rm);
+                    let t = self.new_float();
+                    let o = match op {
+                        BinaryOp::Fadd => sse::ADDSS,
+                        BinaryOp::Fsub => sse::SUBSS,
+                        BinaryOp::Fmul => sse::MULSS,
+                        _ => sse::DIVSS,
+                    };
+                    self.emit(MInst::VAlu { op: o, comm, rd: t, rn: pa, rm: pb });
+                    self.emit(MInst::F16Cvt { kind: F16CvtKind::SToH, rd, rn: t });
+                } else {
+                    let s = ty == Type::F32;
+                    let o = match op {
+                        BinaryOp::Fadd => if s { sse::ADDSS } else { sse::ADDSD },
+                        BinaryOp::Fsub => if s { sse::SUBSS } else { sse::SUBSD },
+                        BinaryOp::Fmul => if s { sse::MULSS } else { sse::MULSD },
+                        _ => if s { sse::DIVSS } else { sse::DIVSD },
+                    };
+                    // Fold nonzero scalar `FConst` directly into a RIP-relative
+                    // literal-pool memory operand (scalar SSE2 ops have no
+                    // alignment requirement).
+                    if let Some((bits, size)) = self.fconst_bits(b).filter(|&(bits, _)| bits != 0) {
+                        self.consume(b);
+                        let rn = self.reg(a);
+                        self.emit(MInst::VAluPool { op: o, rd, rn, bits, size });
+                        return Ok(());
+                    }
+                    if comm && let Some((bits, size)) = self.fconst_bits(a).filter(|&(bits, _)| bits != 0) {
+                        self.consume(a);
+                        let rn = self.reg(b);
+                        self.emit(MInst::VAluPool { op: o, rd, rn, bits, size });
+                        return Ok(());
+                    }
+                    let rn = self.reg(a);
+                    let rm = self.reg(b);
+                    self.emit(MInst::VAlu { op: o, comm, rd, rn, rm });
+                }
+            }
             _ => {
                 let rn = self.reg(a);
                 let rm = self.reg(b);
@@ -1482,6 +1529,7 @@ impl<'a> Lower<'a> {
                 self.emit(MInst::Cmov { sz, cc, rd, rn, rm });
             }
             BinaryOp::Fadd | BinaryOp::Fsub | BinaryOp::Fmul | BinaryOp::Fdiv => {
+                let comm = matches!(op, BinaryOp::Fadd | BinaryOp::Fmul) && self.decls.commute_float_nans;
                 if ty == Type::F16 {
                     let a = self.promote_f16(rn);
                     let b = self.promote_f16(rm);
@@ -1492,7 +1540,7 @@ impl<'a> Lower<'a> {
                         BinaryOp::Fmul => sse::MULSS,
                         _ => sse::DIVSS,
                     };
-                    self.emit(MInst::VAlu { op: o, comm: false, rd: t, rn: a, rm: b });
+                    self.emit(MInst::VAlu { op: o, comm, rd: t, rn: a, rm: b });
                     self.emit(MInst::F16Cvt { kind: F16CvtKind::SToH, rd, rn: t });
                 } else {
                     let s = ty == Type::F32;
@@ -1502,10 +1550,7 @@ impl<'a> Lower<'a> {
                         BinaryOp::Fmul => if s { sse::MULSS } else { sse::MULSD },
                         _ => if s { sse::DIVSS } else { sse::DIVSD },
                     };
-                    // Not commutative, add and multiply included: of two NaN
-                    // operands the result is the first (the destination), and
-                    // its sign and payload are observable.
-                    self.emit(MInst::VAlu { op: o, comm: false, rd, rn, rm });
+                    self.emit(MInst::VAlu { op: o, comm, rd, rn, rm });
                 }
             }
             BinaryOp::Fmin | BinaryOp::Fmax => {

@@ -126,6 +126,7 @@ impl<'tcx> ModuleCx<'tcx> {
         module.decls.unwind = unwind;
         module.decls.no_trap_after_noreturn = true;
         module.decls.unreachable_traps = !crate::env_flag("FORGE_KEEP_UNREACHABLE");
+        module.decls.commute_float_nans = true;
         if tcx.sess.opts.debuginfo != rustc_session::config::DebugInfo::None && !crate::env_flag("FORGE_NO_DEBUGINFO") {
             module.decls.debug = Some(Box::new(forge_ir::DebugInfo {
                 producer: "forge (rustc_codegen_forge)".to_string(),

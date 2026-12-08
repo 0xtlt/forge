@@ -127,9 +127,13 @@ impl<'a> Lower<'a> {
                         return Ok(());
                     }
                 }
+                let fp_comm = matches!(op, BinaryOp::Fadd | BinaryOp::Fmul)
+                    && (self.decls.commute_float_nans
+                        || self.is_known_non_nan_vec(args[0], shape)
+                        || self.is_known_non_nan_vec(args[1], shape));
                 let rn = self.reg(args[0]);
                 let rm = self.reg(args[1]);
-                self.vbinary(op, shape, rd, rn, rm)?;
+                self.vbinary(op, shape, fp_comm, rd, rn, rm)?;
             }
             InstData::VIcmp { cc, shape, args } => {
                 let rn = self.reg(args[0]);
@@ -456,7 +460,7 @@ impl<'a> Lower<'a> {
         Ok(())
     }
 
-    fn vbinary(&mut self, op: BinaryOp, shape: VecShape, rd: Reg, rn: Reg, rm: Reg) -> R<()> {
+    fn vbinary(&mut self, op: BinaryOp, shape: VecShape, fp_comm: bool, rd: Reg, rn: Reg, rm: Reg) -> R<()> {
         let s = size_of(shape) as usize;
         let f32s = shape == VecShape::F32x4;
         let native = match op {
@@ -474,11 +478,11 @@ impl<'a> Lower<'a> {
             BinaryOp::Smax if s < 3 => Some(([sse::PMAXSB, sse::PMAXSW, sse::PMAXSD][s], true)),
             BinaryOp::Umin if s < 3 => Some(([sse::PMINUB, sse::PMINUW, sse::PMINUD][s], true)),
             BinaryOp::Umax if s < 3 => Some(([sse::PMAXUB, sse::PMAXUW, sse::PMAXUD][s], true)),
-            // Float add and multiply do not commute: of two NaN lanes the
-            // result is the first operand's.
-            BinaryOp::Fadd => Some((if f32s { sse::ADDPS } else { sse::ADDPD }, false)),
+            // Float add and multiply commute when either operand is known
+            // non-NaN (bit-exact IEEE-754) or under `commute_float_nans`.
+            BinaryOp::Fadd => Some((if f32s { sse::ADDPS } else { sse::ADDPD }, fp_comm)),
             BinaryOp::Fsub => Some((if f32s { sse::SUBPS } else { sse::SUBPD }, false)),
-            BinaryOp::Fmul => Some((if f32s { sse::MULPS } else { sse::MULPD }, false)),
+            BinaryOp::Fmul => Some((if f32s { sse::MULPS } else { sse::MULPD }, fp_comm)),
             BinaryOp::Fdiv => Some((if f32s { sse::DIVPS } else { sse::DIVPD }, false)),
             _ => None,
         };

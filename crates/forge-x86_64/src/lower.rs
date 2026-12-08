@@ -721,6 +721,53 @@ impl<'a> Lower<'a> {
         }
     }
 
+    /// Scalar `f32`/`f64` constant bit pattern and byte width (4 or 8).
+    fn fconst_bits(&self, v: Value) -> Option<(u64, u8)> {
+        let v = self.f.resolve(v);
+        match *self.f.value_inst_data(v)? {
+            InstData::Fconst { ty: Type::F32, bits } => Some((bits & 0xffff_ffff, 4)),
+            InstData::Fconst { ty: Type::F64, bits } => Some((bits, 8)),
+            _ => None,
+        }
+    }
+
+    /// True when scalar float value `v` is guaranteed not to be NaN (so SSE
+    /// `add`/`mul` with `v` produces bit-for-bit identical results in either
+    /// operand order, including `-0.0`, `±Inf`, subnormals, and quieted
+    /// single-NaN payloads).
+    fn is_known_non_nan_scalar(&self, v: Value) -> bool {
+        let v = self.f.resolve(v);
+        let Some(data) = self.f.value_inst_data(v) else { return false };
+        match *data {
+            InstData::Fconst { ty: Type::F16, bits } => (bits & 0x7fff) <= 0x7c00,
+            InstData::Fconst { ty: Type::F32, bits } => !f32::from_bits(bits as u32).is_nan(),
+            InstData::Fconst { ty: Type::F64, bits } => !f64::from_bits(bits).is_nan(),
+            InstData::Unary { op: UnaryOp::SToF | UnaryOp::UToF, .. } => true,
+            _ => false,
+        }
+    }
+
+    /// True when every lane of float vector `v` is guaranteed not to be NaN.
+    fn is_known_non_nan_vec(&self, v: Value, shape: VecShape) -> bool {
+        let v = self.f.resolve(v);
+        let Some(data) = self.f.value_inst_data(v) else { return false };
+        match *data {
+            InstData::Vconst { bits } => match shape {
+                VecShape::F32x4 => {
+                    !f32::from_bits(bits[0] as u32).is_nan()
+                        && !f32::from_bits((bits[0] >> 32) as u32).is_nan()
+                        && !f32::from_bits(bits[1] as u32).is_nan()
+                        && !f32::from_bits((bits[1] >> 32) as u32).is_nan()
+                }
+                VecShape::F64x2 => !f64::from_bits(bits[0]).is_nan() && !f64::from_bits(bits[1]).is_nan(),
+                _ => false,
+            },
+            InstData::Splat { arg, .. } => self.is_known_non_nan_scalar(arg),
+            InstData::VUnary { op: UnaryOp::SToF | UnaryOp::UToF, .. } => true,
+            _ => false,
+        }
+    }
+
     /// `v` as a 32-bit immediate of an instruction working on `v`'s type:
     /// sign-extended for 64-bit operations, the (zero-extended) bit pattern
     /// for narrower ones.

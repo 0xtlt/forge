@@ -599,6 +599,7 @@ pub fn parse_module(src: &str) -> Result<Module, ParseError> {
                 "unwind" => m.decls.unwind = true,
                 "no_trap_after_noreturn" => m.decls.no_trap_after_noreturn = true,
                 "unreachable_traps" => m.decls.unreachable_traps = true,
+                "commute_float_nans" => m.decls.commute_float_nans = true,
                 "personality" => personality = Some(p.sym()?.to_string()),
                 "debug" => {
                     let (producer, name, comp_dir) = (p.string()?, p.string()?, p.string()?);

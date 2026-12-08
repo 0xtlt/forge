@@ -1239,6 +1239,8 @@ pub(crate) fn write_module_decls<const COUNT: bool>(w: &mut Writer<'_, COUNT>, d
         | ((decls.ptr_32 as u8) << 6)
         | ((decls.wasm_simd as u8) << 7);
     w.u8(flags);
+    let flags2 = decls.commute_float_nans as u8;
+    w.u8(flags2);
     if let Some(p) = decls.personality {
         w.varu32(p.0);
     }
@@ -1273,6 +1275,10 @@ pub(crate) fn read_module_decls(r: &mut Reader<'_>) -> io::Result<ModuleDecls> {
     }
     // Every bit is a flag (0x80: `wasm_simd`).
     let flags = r.u8()?;
+    let flags2 = r.u8()?;
+    if flags2 & !0x01 != 0 {
+        return Err(invalid());
+    }
     let personality = if (flags & 0x10) != 0 { Some(FuncId(r.varu32()?)) } else { None };
     let home = r.u32_vec()?;
     let debug = if (flags & 0x20) != 0 {
@@ -1306,6 +1312,7 @@ pub(crate) fn read_module_decls(r: &mut Reader<'_>) -> io::Result<ModuleDecls> {
     decls.whole_program = (flags & 0x08) != 0;
     decls.ptr_32 = (flags & 0x40) != 0;
     decls.wasm_simd = (flags & 0x80) != 0;
+    decls.commute_float_nans = (flags2 & 0x01) != 0;
     decls.home = home;
     decls.debug = debug;
     Ok(decls)

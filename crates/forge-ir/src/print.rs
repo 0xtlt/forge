@@ -159,6 +159,9 @@ fn write_decls(out: &mut String, d: &ModuleDecls, has_body: impl Fn(FuncId) -> b
     if d.unreachable_traps {
         writeln!(out, "unreachable_traps")?;
     }
+    if d.commute_float_nans {
+        writeln!(out, "commute_float_nans")?;
+    }
     if let Some(p) = d.personality {
         writeln!(out, "personality @{}", d.funcs[p.index()].name)?;
     }

@@ -138,7 +138,7 @@ pub fn decode(data: Vec<u8>) -> io::Result<Vec<u8>> {
 /// Like [`decode`], also returning the byte offset where the decoded body
 /// begins (immediately after the header and symbol name lines).
 pub fn decode_split(data: Vec<u8>) -> io::Result<(Vec<u8>, usize)> {
-    let binary = data.starts_with(b"forge-lto 3 ") || data.starts_with(b"forge-lto 6 ");
+    let binary = data.starts_with(b"forge-lto 3 ") || data.starts_with(b"forge-lto 7 ");
     // 0xff cannot occur in the UTF-8 header or symbol names.
     let Some(i) = data.iter().position(|&b| b == 0xff) else {
         return if binary { Err(invalid()) } else { Ok((data, 0)) };
@@ -1117,10 +1117,10 @@ block0:
 "#;
         let m = crate::parse::parse_module(src).unwrap();
         let payload = encode_wire_module(&m).unwrap();
-        let mut framed = b"forge-lto 6 0 0 2\n".to_vec();
+        let mut framed = b"forge-lto 7 0 0 2\n".to_vec();
         write_binary_body(&mut framed, &payload).unwrap();
         let (decoded, body_start) = decode_split(framed).unwrap();
-        assert_eq!(&decoded[..body_start], b"forge-lto 6 0 0 2\n");
+        assert_eq!(&decoded[..body_start], b"forge-lto 7 0 0 2\n");
         let full = decode_wire_module(&decoded[body_start..]).unwrap();
         assert_eq!(full.to_string(), m.to_string());
 
@@ -1146,8 +1146,8 @@ block0:
         assert!(decode_wire_index(&corrupt(|f| f[1].id = f[0].id)).is_err());
         assert!(decode_wire_index(&corrupt(|f| f[0].data_refs.push(DataId::new(0)))).is_err());
         assert!(decode_wire_module(&corrupt(|f| f[0].data_refs.clear())).is_err());
-        // Unframed forge-lto 6 is rejected.
-        let mut unframed = b"forge-lto 6 0 0 2\n".to_vec();
+        // Unframed forge-lto 7 is rejected.
+        let mut unframed = b"forge-lto 7 0 0 2\n".to_vec();
         unframed.extend_from_slice(&payload);
         assert!(decode_split(unframed).is_err());
     }

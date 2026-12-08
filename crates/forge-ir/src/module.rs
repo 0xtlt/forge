@@ -410,6 +410,13 @@ pub struct ModuleDecls {
     /// `unreachable`): a `switch` whose default only is that trap need not
     /// test for it. When false (the default) the trap is reached.
     pub unreachable_traps: bool,
+    /// Floating-point `fadd` and `fmul` may commute their operands even when
+    /// both could be NaN (Rust RFC 3514 leaves arithmetic NaN sign and
+    /// payload unspecified). When false (the default), strict IEEE-754
+    /// destination-NaN ordering is preserved unless an operand is known
+    /// non-NaN.
+    #[serde(skip)]
+    pub commute_float_nans: bool,
     /// The personality routine of functions with landing pads
     /// (`rust_eh_personality` when not set).
     pub personality: Option<FuncId>,
@@ -811,6 +818,7 @@ pub fn try_merge_modules(mods: Vec<Module>) -> Result<Module, String> {
         out.decls.unwind |= decls.unwind;
         out.decls.no_trap_after_noreturn |= decls.no_trap_after_noreturn;
         out.decls.unreachable_traps |= decls.unreachable_traps;
+        out.decls.commute_float_nans |= decls.commute_float_nans;
         // Function declarations: moved into the result, not copied (a
         // whole program is half a million of them, most seen first here).
         let funcs = std::mem::take(&mut decls.funcs);

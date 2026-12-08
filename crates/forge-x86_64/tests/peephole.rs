@@ -1131,3 +1131,161 @@ block0(a_bits: i64, b_bits: i64):
         ])),
     ]);
 }
+
+#[test]
+fn scalar_fconst_folds_into_rip_relative_sse_mem_op() {
+    // Non-NaN LHS `FConst` on `fmul` commutes and folds into `mulsd [rip+disp], xmm0`
+    // (`f2 0f 59 05 ..`, ModRM = 0x05 for xmm0, rip+disp32), with zero `movsd [rip+disp]`.
+    let mul_lhs = compile(
+        "func @f(i64, i64) -> i64 export {
+block0(a_bits: i64, _unused: i64):
+  x = bitcast.f64 a_bits
+  c = fconst.f64 0x4004000000000000
+  y = fmul c, x
+  r = bitcast.i64 y
+  return r
+}",
+    );
+    // RHS `FConst` on `fsub` and `fdiv` folds directly without commuting.
+    let sub_div_rhs = compile(
+        "func @f(i64, i64) -> i64 export {
+block0(a_bits: i64, _unused: i64):
+  x = bitcast.f64 a_bits
+  c1 = fconst.f64 0x3ff8000000000000
+  c2 = fconst.f64 0x4000000000000000
+  y = fsub x, c1
+  z = fdiv y, c2
+  r = bitcast.i64 z
+  return r
+}",
+    );
+    // f32 LHS `FConst` on `fadd` folds into `addss [rip+disp], xmm` (`f3 0f 58 /r` with rm=5).
+    let add_f32_lhs = compile(
+        "func @f(i64, i64) -> i64 export {
+block0(a_bits: i64, _unused: i64):
+  a32 = trunc.i32 a_bits
+  x = bitcast.f32 a32
+  c = fconst.f32 0x3fc00000
+  y = fadd c, x
+  r32 = bitcast.i32 y
+  r = uext.i64 r32
+  return r
+}",
+    );
+    // Strict IR (no `commute_float_nans`): LHS NaN `FConst` MUST NOT commute or
+    // lose its payload when added to another NaN!
+    let lhs_nan_strict = compile(
+        "func @f(i64, i64) -> i64 export {
+block0(a_bits: i64, _unused: i64):
+  x = bitcast.f64 a_bits
+  nan1 = fconst.f64 0x7ff8000000000011
+  y = fadd nan1, x
+  r = bitcast.i64 y
+  return r
+}",
+    );
+    let has_rip_sse = |code: &[u8], pfx: u8, opc2: u8| {
+        code.windows(4).any(|w| w[0] == pfx && w[1] == 0x0f && w[2] == opc2 && (w[3] & 0xc7) == 0x05)
+            || code.windows(5).any(|w| w[0] == pfx && (w[1] & 0xf0) == 0x40 && w[2] == 0x0f && w[3] == opc2 && (w[4] & 0xc7) == 0x05)
+    };
+    // `mul_lhs`: has `mulsd [rip+disp], xmm` (`f2 0f 59 /r` rm=5), no `movsd [rip+disp]` (`f2 0f 10`).
+    assert!(has_rip_sse(&mul_lhs.code, 0xf2, 0x59), "expected mulsd [rip+disp] in {:02x?}", mul_lhs.code);
+    assert!(!has_rip_sse(&mul_lhs.code, 0xf2, 0x10), "unexpected movsd [rip+disp] in {:02x?}", mul_lhs.code);
+    // `sub_div_rhs`: has `subsd [rip+disp]` (`0x5c`) and `divsd [rip+disp]` (`0x5e`), no `movsd [rip+disp]`.
+    assert!(has_rip_sse(&sub_div_rhs.code, 0xf2, 0x5c), "expected subsd [rip+disp] in {:02x?}", sub_div_rhs.code);
+    assert!(has_rip_sse(&sub_div_rhs.code, 0xf2, 0x5e), "expected divsd [rip+disp] in {:02x?}", sub_div_rhs.code);
+    assert!(!has_rip_sse(&sub_div_rhs.code, 0xf2, 0x10), "unexpected movsd [rip+disp] in {:02x?}", sub_div_rhs.code);
+    // `add_f32_lhs`: has `addss [rip+disp]` (`f3 0f 58 /r` rm=5), no `movss [rip+disp]` (`f3 0f 10`).
+    assert!(has_rip_sse(&add_f32_lhs.code, 0xf3, 0x58), "expected addss [rip+disp] in {:02x?}", add_f32_lhs.code);
+    assert!(!has_rip_sse(&add_f32_lhs.code, 0xf3, 0x10), "unexpected movss [rip+disp] in {:02x?}", add_f32_lhs.code);
+    // `lhs_nan_strict`: MUST NOT fold LHS NaN into `addsd [rip+disp]` (would swap operands!).
+    assert!(!has_rip_sse(&lhs_nan_strict.code, 0xf2, 0x58), "must not commute LHS NaN in strict IR: {:02x?}", lhs_nan_strict.code);
+
+    let nan1 = 0x7ff8_0000_0000_0011u64;
+    let nan2 = 0xfff8_0000_0000_0022u64;
+    run(
+        "fconst-rip-fold",
+        &[
+            (
+                &mul_lhs,
+                Run::Values(vec![
+                    (3.0f64.to_bits(), 0, (2.5f64 * 3.0f64).to_bits()),
+                    ((-0.0f64).to_bits(), 0, (2.5f64 * -0.0f64).to_bits()),
+                    (f64::INFINITY.to_bits(), 0, (2.5f64 * f64::INFINITY).to_bits()),
+                    // Single NaN payload is preserved identically when the other operand is non-NaN.
+                    (nan2, 0, nan2),
+                ]),
+            ),
+            (
+                &sub_div_rhs,
+                Run::Values(vec![
+                    (5.5f64.to_bits(), 0, ((5.5f64 - 1.5f64) / 2.0f64).to_bits()),
+                    (nan2, 0, nan2),
+                ]),
+            ),
+            (
+                &add_f32_lhs,
+                Run::Values(vec![
+                    (2.25f32.to_bits() as u64, 0, (1.5f32 + 2.25f32).to_bits() as u64),
+                    ((-1.5f32).to_bits() as u64, 0, (1.5f32 + -1.5f32).to_bits() as u64),
+                ]),
+            ),
+            (
+                &lhs_nan_strict,
+                Run::Values(vec![
+                    // Two NaNs in strict IR: MUST return the first (LHS) NaN `nan1`, NOT `nan2`!
+                    (nan2, 0, nan1),
+                    (1.0f64.to_bits(), 0, nan1),
+                ]),
+            ),
+        ],
+    );
+}
+
+#[test]
+fn fp_commutativity_respects_strict_nans_and_commute_float_nans() {
+    // `a` stays live after `prod = vfmul a, b`, while `b` dies at `vfmul`.
+    // Without `commute_float_nans`, `vfmul` cannot overwrite `b` (it must copy
+    // `a` with `movaps` first). With `commute_float_nans`, `vfmul` commutes to
+    // `mulpd b, a` with zero `movaps`!
+    let vec_body = "func @f(i64, i64) -> i64 export {
+block0(p: i64, q: i64):
+  a = load.v128 p
+  b = load.v128 q
+  prod = vfmul.f64x2 a, b
+  store prod, q
+  store a, p+16
+  return p
+}";
+    let strict_vec = compile(vec_body);
+    let rfc_vec = compile(&format!("commute_float_nans\n{vec_body}"));
+    // `movaps` is `0f 28` (optionally with REX).
+    assert!(count(&strict_vec.code, &[0x0f, 0x28]) >= 1, "strict IR must copy live LHS: {:02x?}", strict_vec.code);
+    assert_eq!(count(&rfc_vec.code, &[0x0f, 0x28]), 0, "commute_float_nans should commute mulpd without movaps: {:02x?}", rfc_vec.code);
+
+    // Tier 2A (strict IR, NO `commute_float_nans`): `SToF` is guaranteed non-NaN,
+    // so `fadd x, itof(n)` commutes when `x` stays live and `itof(n)` dies!
+    let tier2a_itof = compile(
+        "func @f(i64, i64) -> i64 export {
+block0(x_bits: i64, n: i64):
+  x = bitcast.f64 x_bits
+  nf = stof.f64 n
+  sum = fadd x, nf
+  both = fadd sum, x
+  r = bitcast.i64 both
+  return r
+}",
+    );
+    assert_eq!(count(&tier2a_itof.code, &[0x0f, 0x28]), 0, "Tier 2A SToF operand should commute without movaps: {:02x?}", tier2a_itof.code);
+    let nan = 0xfff8_0000_0000_0042u64;
+    run(
+        "fp-comm-tier2a",
+        &[(
+            &tier2a_itof,
+            Run::Values(vec![
+                (1.5f64.to_bits(), 4, (1.5f64 + 4.0f64 + 1.5f64).to_bits()),
+                (nan, 4, nan),
+            ]),
+        )],
+    );
+}

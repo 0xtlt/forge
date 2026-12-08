@@ -991,6 +991,29 @@ fn cases() -> Vec<Case> {
         "movaps xmm15, xmm2; paddd xmm15, xmm1; movaps xmm1, xmm15",
     );
 
+    // ------------------------------------------------------------- VAluPool
+    let valupool: &[(SseOp, &str, u8, &str)] = &[
+        (ADDSS, "addss", 4, "dword ptr"),
+        (ADDSD, "addsd", 8, "qword ptr"),
+        (SUBSS, "subss", 4, "dword ptr"),
+        (SUBSD, "subsd", 8, "qword ptr"),
+        (MULSS, "mulss", 4, "dword ptr"),
+        (MULSD, "mulsd", 8, "qword ptr"),
+        (DIVSS, "divss", 4, "dword ptr"),
+        (DIVSD, "divsd", 8, "qword ptr"),
+    ];
+    for &(op, m, size, ptr_kw) in valupool {
+        let bits = if size == 4 { 0x3fc0_0000 } else { 0x3ff8_0000_0000_0000 };
+        for (rd, rn) in [(x(4), x(4)), (x(12), x(12)), (x(3), x(9)), (x(11), x(2))] {
+            let want = if rd == rn {
+                format!("{m} {}, {ptr_kw} [rip + 0]", xn(rd))
+            } else {
+                format!("movaps {}, {}; {m} {}, {ptr_kw} [rip + 0]", xn(rd), xn(rn), xn(rd))
+            };
+            t.c(MInst::VAluPool { op, rd, rn, bits, size }, want);
+        }
+    }
+
     // ------------------------------------------- VAluImm / VUn / VUnImm
     let valui: &[(SseOp, &str)] = &[
         (CMPPS, "cmpps"),

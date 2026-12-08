@@ -1389,6 +1389,7 @@ fn is_pure_def(mi: &MInst) -> bool {
         | MInst::VConst { .. }
         | MInst::VAlu { .. }
         | MInst::VAluImm { .. }
+        | MInst::VAluPool { .. }
         | MInst::VUn { .. }
         | MInst::VUnImm { .. }
         | MInst::VShiftImm { .. }
@@ -4161,6 +4162,9 @@ impl Emitter<'_> {
             MInst::VAluMem { op, rd, rn, mem } => {
                 let m = self.amode(mem);
                 self.two_addr_x(h(rd), h(rn), false, |me, d| me.sse_m(op, d, m));
+            }
+            MInst::VAluPool { op, rd, rn, bits, size } => {
+                self.two_addr_x(h(rd), h(rn), false, |me, d| me.sse_pool(op, d, u128::from(bits), u32::from(size)));
             }
             MInst::VUn { op, rd, rn } => self.sse(op, h(rd), h(rn)),
             MInst::VUnImm { op, rd, rn, imm } => {

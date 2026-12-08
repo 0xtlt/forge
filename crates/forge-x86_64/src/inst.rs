@@ -557,6 +557,9 @@ pub enum MInst {
     /// rd = op(rn, [mem]) (the memory operand need not be aligned only for
     /// scalar ops; packed ops are used with 16-byte aligned memory).
     VAluMem { op: SseOp, rd: Reg, rn: Reg, mem: AMode },
+    /// Destructive scalar SSE op with a literal-pool memory operand:
+    /// `rd = op(rn, [rip + disp32])` (`size` is 4 for f32 or 8 for f64).
+    VAluPool { op: SseOp, rd: Reg, rn: Reg, bits: u64, size: u8 },
     /// Non-destructive: rd = op(rn).
     VUn { op: SseOp, rd: Reg, rn: Reg },
     /// Non-destructive with immediate: rd = op(rn, imm) (`pshufd`, `roundsd`).
@@ -714,6 +717,7 @@ impl MInst {
             | MInst::Bit { rd, rn, .. }
             | MInst::FMov { rd, rn }
             | MInst::VMov { rd, rn }
+            | MInst::VAluPool { rd, rn, .. }
             | MInst::VUn { rd, rn, .. }
             | MInst::VUnImm { rd, rn, .. }
             | MInst::VShiftImm { rd, rn, .. }
@@ -891,6 +895,7 @@ impl MInst {
                 | MInst::VAluImm { .. }
                 | MInst::Sha256Rnds2 { .. }
                 | MInst::VAluMem { .. }
+                | MInst::VAluPool { .. }
                 | MInst::VShiftImm { .. }
                 | MInst::VInsr { .. }
                 | MInst::FNegAbs { .. }
