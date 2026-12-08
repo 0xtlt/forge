@@ -5,7 +5,7 @@
 //! provided no pointer derived from any stack slot can outlive the departing
 //! frame when execution reaches `tail_call`.
 
-use forge_ir::{ArgPurpose, Block, BlockCall, Function, Inst, InstData, MemOpKind, ModuleDecls, Type, Value};
+use forge_ir::{ArgPurpose, Block, BlockCall, Function, Inst, InstData, MemOpKind, ModuleDecls, NOCAPTURE_MAX_ARGS, Type, Value};
 
 use crate::isa::LibCall;
 use crate::legalize::func_id_libcall;
@@ -205,7 +205,7 @@ pub fn stack_addr_escapes_to_tail_call(
                                         .any(|j| arg_list.get(j).is_some_and(|&a| is_tainted(&tainted, a)));
                                     if param_tainted {
                                         let nc = matches!(p.purpose, ArgPurpose::StructReturn | ArgPurpose::ByRef)
-                                            || (k < 30 && (d.nocapture >> k) & 1 != 0);
+                                            || (k < NOCAPTURE_MAX_ARGS && (d.nocapture >> k) & 1 != 0);
                                         if !nc {
                                             return true;
                                         }

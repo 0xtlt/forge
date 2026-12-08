@@ -380,7 +380,7 @@ impl<'a> Lower<'a> {
             && f.layout_insts().any(|(_, i)| matches!(f.inst(i), InstData::VariadicStart));
         c.tail_call = None;
         c.invoke_call = None;
-        c.has_stack_addr = false;
+        c.has_stack_addr = f.sig.params.iter().any(|p| matches!(p.purpose, ArgPurpose::ByVal { .. }));
         let check_stack_addr = !f.slots.is_empty() || f.sig.variadic_from.is_some();
         c.aux.clear();
         c.aux_insts.clear();

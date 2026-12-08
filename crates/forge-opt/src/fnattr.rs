@@ -32,7 +32,7 @@ use crate::alias::{Base, decompose};
 use crate::util::{edge, iconst_of, num_edges};
 
 /// Parameters beyond this index are never `nocapture`/`readonly`.
-pub const MAX_ARGS: usize = 30;
+pub const MAX_ARGS: usize = forge_ir::NOCAPTURE_MAX_ARGS;
 
 #[derive(Copy, Clone, PartialEq, Eq, Debug, Default)]
 pub struct Summary {

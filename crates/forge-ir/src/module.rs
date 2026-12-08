@@ -230,6 +230,9 @@ pub enum InlineHint {
     Never,
 }
 
+/// Number of leading parameters tracked by [`FuncDecl::nocapture`] bitmasks.
+pub const NOCAPTURE_MAX_ARGS: usize = 30;
+
 #[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
 pub struct FuncDecl {
     pub name: String,
@@ -244,7 +247,7 @@ pub struct FuncDecl {
     /// Drop glue (`drop_in_place::<T>`): it destroys the value its
     /// argument points to, and is called wherever such a value dies.
     pub drop_glue: bool,
-    /// Bitmask of parameters (`0..30`) proven not to capture their pointer
+    /// Bitmask of parameters (`0..NOCAPTURE_MAX_ARGS`) proven not to capture their pointer
     /// argument (populated by `forge-opt::fnattr` alongside ABI `nocapture`).
     #[serde(skip)]
     pub nocapture: u32,
