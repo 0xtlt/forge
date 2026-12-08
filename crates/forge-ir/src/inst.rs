@@ -660,7 +660,8 @@ pub enum InstData {
     /// Integer constant; the immediate is sign- or zero-agnostic bits,
     /// truncated to `ty`. I128 constants hold the low 64 bits sign-extended.
     Iconst { ty: Type, imm: i64 },
-    /// Float constant (raw IEEE bits; f32 uses the low 32 bits).
+    /// Float constant (raw IEEE bits; f16 uses the low 16 bits and f32 the
+    /// low 32 bits).
     Fconst { ty: Type, bits: u64 },
     Unary { op: UnaryOp, ty: Type, arg: Value },
     Binary { op: BinaryOp, args: [Value; 2] },
