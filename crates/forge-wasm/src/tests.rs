@@ -3894,6 +3894,110 @@ block0:
         let entry = syms.iter().find(|s| s.0 == name).unwrap();
         assert_eq!((entry.2.clone(), entry.3.clone()), (want_params, want_results));
     }
+
+    // 4. Undefined `main() -> i32` with an explicit `wasmimport` keeps its
+    //    explicit import `(module, name)` untouched.
+    let ir_explicit_import = r#"ptr32
+decl @main() -> i32 import wasmimport "host" "main"
+func @call_host_main() -> i32 export {
+block0:
+  r = call @main()
+  return r
+}
+"#;
+    let m = forge_ir::parse::parse_module(ir_explicit_import).unwrap();
+    let obj = compile_wasm_module(&m);
+    let _ = validate_wasm_object(&obj);
+    let host_import = b"\x04host\x04main\x00";
+    assert!(obj.windows(host_import.len()).any(|w| w == host_import));
+    assert!(!obj.windows(b"__original_main".len()).any(|w| w == b"__original_main"));
+}
+
+#[test]
+fn void_main_links_across_objects_without_signature_mismatch() {
+    const I32: u8 = 0x7F;
+    let Some(rust_lld) = runtime_linker() else { return };
+
+    // Object A defines `main() -> i32` (renamed to `__original_main` behind
+    // the synthesized `main(i32, i32) -> i32` wrapper).
+    let ir_a = r#"ptr32
+func @main() -> i32 export {
+block0:
+  v = iconst.i32 42
+  return v
+}
+"#;
+    // Object B declares undefined `main() -> i32` (e.g. another CGU or
+    // `extern "C" { fn main() -> i32; }`) and calls it from `call_main()`.
+    let ir_b = r#"ptr32
+decl @main() -> i32 import
+func @call_main() -> i32 export {
+block0:
+  r = call @main()
+  return r
+}
+"#;
+    let obj_a = compile_wasm_module(&forge_ir::parse::parse_module(ir_a).unwrap());
+    let obj_b = compile_wasm_module(&forge_ir::parse::parse_module(ir_b).unwrap());
+    let _ = validate_wasm_object(&obj_a);
+    let _ = validate_wasm_object(&obj_b);
+    let orig_import = b"\x03env\x0f__original_main\x00";
+    assert!(obj_b.windows(orig_import.len()).any(|w| w == orig_import));
+
+    let tmp = std::env::temp_dir().join(format!("forge-wasm-void-main-two-obj-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+    let path_a = tmp.join("a.o");
+    let path_b = tmp.join("b.o");
+    let wasm_path = tmp.join("linked.wasm");
+    std::fs::write(&path_a, &obj_a).unwrap();
+    std::fs::write(&path_b, &obj_b).unwrap();
+
+    let res = std::process::Command::new(&rust_lld)
+        .args([
+            "-flavor",
+            "wasm",
+            "--gc-sections",
+            "--no-entry",
+            "--export=main",
+            "--export=call_main",
+        ])
+        .arg(&path_a)
+        .arg(&path_b)
+        .arg("-o")
+        .arg(&wasm_path)
+        .output()
+        .expect("failed to run rust-lld");
+    let stderr = String::from_utf8_lossy(&res.stderr);
+    assert!(res.status.success(), "rust-lld failed: {stderr}");
+    assert!(
+        stderr.trim().is_empty(),
+        "expected zero linker warnings (no signature mismatch), got: {stderr}"
+    );
+
+    let linked = std::fs::read(&wasm_path).unwrap();
+    assert_eq!(linked_export_func_type(&linked, "main"), Some((vec![I32, I32], vec![I32])));
+    assert_eq!(linked_export_func_type(&linked, "call_main"), Some((vec![], vec![I32])));
+
+    let js = format!(
+        r#"
+        const fs = require("fs");
+        const assert = require("assert");
+        const mod = new WebAssembly.Module(fs.readFileSync({:?}));
+        const inst = new WebAssembly.Instance(mod, {{}});
+        assert.strictEqual(inst.exports.main(0, 0), 42);
+        assert.strictEqual(inst.exports.call_main(), 42);
+        "#,
+        wasm_path
+    );
+    let out = std::process::Command::new("node").args(["-e", &js]).output().expect("failed to run node");
+    let _ = std::fs::remove_dir_all(&tmp);
+    assert!(
+        out.status.success(),
+        "node verification failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
 }
 
 #[test]

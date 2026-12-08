@@ -33,10 +33,10 @@ fn raw_symbol_name(name: &str) -> &str {
     name.strip_prefix('\x01').unwrap_or(name)
 }
 
-/// Whether `decl` is a C-style `int main(void)` definition (`main: () -> i32`)
+/// Whether `decl` is a C-style `int main(void)` (`main: () -> i32`)
 /// that LLVM's WebAssembly backend (`WebAssemblyFixFunctionBitcasts`) renames
-/// to `__original_main` behind a `main: (i32, i32) -> i32` wrapper so
-/// `wasm-ld` and `wasm-bindgen` observe the standard C `(argc, argv)` signature.
+/// to `__original_main` (with a `main: (i32, i32) -> i32` wrapper when defined)
+/// so `wasm-ld` and `wasm-bindgen` observe the standard C `(argc, argv)` signature.
 fn is_void_main(decl: &forge_ir::FuncDecl) -> bool {
     raw_symbol_name(&decl.name) == "main"
         && decl.wasm_import.is_none()
@@ -327,8 +327,13 @@ pub fn write(
         let tidx = intern_type(lower_decl_sig(fdecl).map_err(|e| e.to_string())?.wasm_type);
         let widx = imported_funcs.len() as u32;
         func_wasm_idx.insert(fid, widx);
+        let import_name = if is_void_main(fdecl) {
+            "__original_main"
+        } else {
+            raw_symbol_name(&fdecl.name)
+        };
         let (module, name) = fdecl.wasm_import.as_ref().map_or(
-            ("env", raw_symbol_name(&fdecl.name)),
+            ("env", import_name),
             |import| (import.module.as_str(), raw_symbol_name(&import.name)),
         );
         imported_funcs.push((module, name, tidx));
