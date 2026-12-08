@@ -140,7 +140,44 @@ pub struct EmitCtx {
     /// `FORGE_RELAX_VERIFY`: per branch ordinal, the forward branch is
     /// short (the function is emitted again that way and compared).
     short_br: Vec<bool>,
+    /// MSVC C++ EH ([`forge_codegen::wineh`]): the function is the parent
+    /// of funclets, or one of them.
+    pub eh: Option<EhFrame>,
+    /// What the funclet assembly needs back (with `eh`).
+    pub eh_out: EhOut,
 }
+
+/// The frame of a function with MSVC funclets ([`EmitCtx::eh`]).
+#[derive(Clone, Debug)]
+pub enum EhFrame {
+    /// The parent: its frame gets an UnwindHelp word, which the prologue
+    /// sets to -2, and the funclets' slots.
+    Parent,
+    /// A funclet. It keeps the parent's establisher frame (rdx at entry)
+    /// in rbp and finds the parent's slots, which are its IR slots, at
+    /// these offsets from it.
+    Funclet { parent_slot_off: Vec<u32> },
+}
+
+/// Code positions of a function compiled with [`EmitCtx::eh`].
+#[derive(Clone, Debug, Default)]
+pub struct EhOut {
+    /// `(offset, length, IR block of the pad)` of each invoking call.
+    pub call_sites: Vec<(u32, u32, u32)>,
+    /// Offset of each IR block's code (by block index; `NONE`: none).
+    pub block_off: Vec<u32>,
+    /// Offset of each stack slot (IR slots first) from the final rsp.
+    pub slot_off: Vec<u32>,
+    /// Bytes of the callee-saved pushes, rbp's included, and of the locals:
+    /// the final rsp plus this is the return address's place.
+    pub frame_size: u32,
+    /// The parent's UnwindHelp slot (an extra slot) and its offset.
+    pub unwind_help_slot: Option<u32>,
+    pub unwind_help: u32,
+}
+
+/// `EhOut::block_off` of a block without code.
+pub const NO_BLOCK: u32 = NONE;
 
 /// Constant arrays after the code, each distinct one once.
 #[derive(Default)]
@@ -212,6 +249,14 @@ struct Frame {
     realign: u32,
     /// Offset of each 8-byte spill unit above the final rsp.
     spill_off: Vec<u32>,
+    /// An MSVC funclet: rbp holds the parent's establisher frame, and the
+    /// function's IR stack slots are the parent's, at these offsets from
+    /// it. Everything else of the funclet is addressed from rsp.
+    funclet: bool,
+    parent_slots: Vec<u32>,
+    /// The parent of MSVC funclets: offset of its UnwindHelp word, which
+    /// the prologue sets to -2.
+    unwind_help: Option<u32>,
 }
 
 /// Out-of-line slow path for `MInst::U64ToF` (`rn >= 2^63`), emitted after
@@ -349,6 +394,11 @@ pub fn finish(lc: &mut LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function, d
             }
         }
     }
+    ec.eh_out = EhOut::default();
+    if matches!(ec.eh, Some(EhFrame::Parent)) {
+        lc.extra_slots.push((8, 8));
+        ec.eh_out.unwind_help_slot = Some((f.slots.len() + lc.extra_slots.len() - 1) as u32);
+    }
     machine_dce(lc, &mut ec.dce_uses, &mut ec.scratch_bool, &mut ec.scratch_u32);
     build_ra_func(lc, ec)?;
     ec.regalloc.run(&ec.ra, env, &mut ec.ra_out).map_err(CodegenError::RegAlloc)?;
@@ -442,7 +492,21 @@ pub fn finish(lc: &mut LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function, d
     // Landing pads: the call-site table (the pool after the code is never
     // a return address; the table covers it all the same).
     let mut lsda = Vec::new();
-    if !call_sites.is_empty() {
+    if ec.eh.is_some() {
+        // The funclet assembly turns these into the C++ EH tables.
+        let out = &mut ec.eh_out;
+        for &(start, len, pad, _) in call_sites.iter() {
+            if start == NONE {
+                return err("landing pad without code");
+            }
+            let block = lc.order_block.get(pad as usize).copied().ok_or_else(|| CodegenError::Invalid("landing pad without a block".into()))?;
+            out.call_sites.push((start, len, block));
+        }
+        out.block_off = lc.mblock_of.iter().map(|&m| if m == NONE { NONE } else { ec.label_off[ec.forward[m as usize] as usize] }).collect();
+        out.slot_off = ec.slot_off.clone();
+        out.frame_size = 8 + 8 * frame.saved.len() as u32 + frame.locals;
+        out.unwind_help = frame.unwind_help.unwrap_or(0);
+    } else if !call_sites.is_empty() {
         let mut sites = Vec::with_capacity(call_sites.len());
         for &(start, len, pad, catch) in call_sites.iter() {
             let pad = ec.label_off[ec.forward[pad as usize] as usize];
@@ -2235,7 +2299,14 @@ fn layout_frame(lc: &LowerCtx, ec: &mut EmitCtx, f: &Function, decls: &forge_ir:
             }
         }
     }
-    let mut slots: Vec<(u32, u32)> = f.slots.iter().map(|s| (s.size, s.align)).chain(lc.extra_slots.iter().copied()).collect();
+    // A funclet's IR slots are the parent's: none of them is in its frame.
+    let funclet = matches!(ec.eh, Some(EhFrame::Funclet { .. }));
+    let mut slots: Vec<(u32, u32)> = f
+        .slots
+        .iter()
+        .map(|s| if funclet { (0, 1) } else { (s.size, s.align) })
+        .chain(lc.extra_slots.iter().copied())
+        .collect();
     if lc.win64 {
         for (size, align) in &mut slots {
             if *align > 16 {
@@ -2275,7 +2346,17 @@ fn layout_frame(lc: &LowerCtx, ec: &mut EmitCtx, f: &Function, decls: &forge_ir:
     let nir = f.slots.len();
     let ir_size: Vec<u32> = slots[..nir].iter().map(|s| s.0).collect();
     let ir_align: Vec<u32> = slots[..nir].iter().map(|s| s.1.max(1)).collect();
-    let coloring = forge_codegen::stack_slots::color_stack_slots(f, decls, lc.canary_slot, &ir_size, &ir_align);
+    // The pieces of a function with funclets share the parent's slots, and
+    // the parent's own code does not show where a funclet reads them: give
+    // each slot its own memory there.
+    let coloring = if ec.eh.is_some() {
+        forge_codegen::stack_slots::SlotColoring {
+            group_of: (0..nir as u32).collect(),
+            groups: ir_size.iter().copied().zip(ir_align.iter().copied()).collect(),
+        }
+    } else {
+        forge_codegen::stack_slots::color_stack_slots(f, decls, lc.canary_slot, &ir_size, &ir_align)
+    };
     let canary_group = canary.filter(|&c| c < nir).map(|c| coloring.group_of[c] as usize);
     let mut gcount = vec![0u32; coloring.groups.len()];
     for i in 0..nir {
@@ -2383,14 +2464,33 @@ fn layout_frame(lc: &LowerCtx, ec: &mut EmitCtx, f: &Function, decls: &forge_ir:
         ec.slot_off[c] = off;
         off = off.checked_add(8).ok_or_else(|| CodegenError::Abi("stack frame too large".into()))?;
     }
-    let needs_frame = lc.has_calls || off > 0 || !saved.is_empty();
+    let needs_frame = lc.has_calls || off > 0 || !saved.is_empty() || funclet;
     // After `push rbp` the stack is 16-byte aligned; keep it so below the
     // callee-saved pushes.
     let mut locals = align_up(off, 16);
     if needs_frame && saved.len() % 2 == 1 {
         locals += 8;
     }
-    Ok(Frame { win64: lc.win64, win64_abi: win64, msvc: lc.msvc, xscratch, needs_frame, saved, saved_xmm, locals, realign, spill_off })
+    let (funclet, parent_slots) = match &ec.eh {
+        Some(EhFrame::Funclet { parent_slot_off }) => (true, parent_slot_off.clone()),
+        _ => (false, Vec::new()),
+    };
+    let unwind_help = ec.eh_out.unwind_help_slot.map(|k| ec.slot_off[k as usize]);
+    Ok(Frame {
+        win64: lc.win64,
+        win64_abi: win64,
+        msvc: lc.msvc,
+        xscratch,
+        needs_frame,
+        saved,
+        saved_xmm,
+        locals,
+        realign,
+        spill_off,
+        funclet,
+        parent_slots,
+        unwind_help,
+    })
 }
 
 /// True when a non-COFF frame cannot be encoded in Apple's x86-64 RBP compact
@@ -3384,13 +3484,20 @@ impl Emitter<'_> {
     /// Memory operand for the frame location `off` bytes above the final rsp.
     fn sp_mem(&self, off: i64) -> Mem {
         let f = self.frame;
-        if f.needs_frame && f.realign == 0 {
+        if f.needs_frame && f.realign == 0 && !f.funclet {
             let d = off - (f.locals as i64 + 8 * f.saved.len() as i64);
             if (-128..=127).contains(&d) || off > 127 {
                 return Mem::base(RBPH, d as i32);
             }
         }
         Mem::base(RSPH, off as i32 + self.rsp_bias)
+    }
+    /// A stack slot: the parent's, from rbp, for an IR slot of a funclet.
+    fn slot_mem(&self, slot: u32, off: i32) -> Mem {
+        match self.frame.parent_slots.get(slot as usize) {
+            Some(&p) => Mem::base(RBPH, (p as i64 + off as i64) as i32),
+            None => self.sp_mem(self.slot_off[slot as usize] as i64 + off as i64),
+        }
     }
     fn spill(&self, s: u32) -> Mem {
         self.sp_mem(self.frame.spill_off[s as usize] as i64)
@@ -3401,9 +3508,9 @@ impl Emitter<'_> {
             AMode::Index { base, index, shift, disp } => {
                 Mem { base: hw(base.to_preg()), index: hw(index.to_preg()), shift, disp }
             }
-            AMode::Slot { slot, off } => self.sp_mem(self.slot_off[slot as usize] as i64 + off as i64),
+            AMode::Slot { slot, off } => self.slot_mem(slot, off),
             AMode::SlotIndex { slot, off, index, shift } => {
-                let base = self.sp_mem(self.slot_off[slot as usize] as i64 + off as i64);
+                let base = self.slot_mem(slot, off);
                 Mem { index: hw(index.to_preg()), shift, ..base }
             }
             AMode::OutArg { off } => Mem::base(RSPH, off + self.rsp_bias),
@@ -3552,9 +3659,17 @@ impl Emitter<'_> {
     fn win64_prologue(&mut self) {
         let fr = self.frame;
         let mut pushes = Vec::new();
+        if fr.funclet {
+            // mov [rsp+16], rdx: the parent's establisher frame, where
+            // `__CxxFrameHandler3` looks for it from a catch funclet's
+            // frame (`HandlerType::dispFrame`).
+            enc::rm(self.code, 0, true, 0x89, hw(RDX), Mem::base(RSPH, 16), false);
+        }
         self.push(RBPH);
         pushes.push([self.pos() as u8, RBPH << 4]); // UWOP_PUSH_NONVOL
-        self.mov_rr(Sz::Q, RBPH, RSPH);
+        if !fr.funclet {
+            self.mov_rr(Sz::Q, RBPH, RSPH);
+        }
         for &reg in &fr.saved {
             self.push(hw(reg));
             pushes.push([self.pos() as u8, hw(reg) << 4]);
@@ -3608,6 +3723,16 @@ impl Emitter<'_> {
         }
         rec[2] = ((rec.len() - 4) / 2) as u8;
         rec.resize(rec.len().next_multiple_of(4), 0);
+        if fr.funclet {
+            // The parent's frame, for its slots.
+            self.mov_rr(Sz::Q, RBPH, hw(RDX));
+        }
+        if let Some(off) = fr.unwind_help {
+            // mov qword [UnwindHelp], -2
+            let m = self.sp_mem(i64::from(off));
+            enc::rm(self.code, 0, true, 0xC7, 0, m, false);
+            enc::imm32(self.code, -2);
+        }
     }
 
     fn epilogue(&mut self) {
@@ -5572,7 +5697,21 @@ impl Emitter<'_> {
 /// literal-pool constants get zero displacements). For encoding tests.
 /// `flags_live`: the condition flags are read after the instruction.
 pub fn encode_inst(mi: &MInst, flags_live: bool) -> Result<Vec<u8>, CodegenError> {
-    let frame = Frame { win64: false, win64_abi: false, msvc: false, xscratch: 15, needs_frame: false, saved: Vec::new(), saved_xmm: Vec::new(), locals: 0, realign: 0, spill_off: Vec::new() };
+    let frame = Frame {
+        win64: false,
+        win64_abi: false,
+        msvc: false,
+        xscratch: 15,
+        needs_frame: false,
+        saved: Vec::new(),
+        saved_xmm: Vec::new(),
+        locals: 0,
+        realign: 0,
+        spill_off: Vec::new(),
+        funclet: false,
+        parent_slots: Vec::new(),
+        unwind_help: None,
+    };
     let infos = [CallInfo::default()];
     let (mut code, mut fixups, mut relocs, mut pool, mut pool_fix) = (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
     let mut lines = Vec::new();

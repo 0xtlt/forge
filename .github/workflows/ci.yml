@@ -176,6 +176,16 @@ jobs:
           gcc --version | head -1
           cargo test --workspace --locked
 
+      - name: cargo test (MSVC e2e unwind)
+        shell: bash
+        env:
+          FORGE_TEST_TRIPLE: x86_64-pc-windows-msvc
+          FORGE_TEST_CC: clang --target=x86_64-pc-windows-msvc
+          FORGE_TEST_CXX: clang++ --target=x86_64-pc-windows-msvc
+        run: |
+          clang++ --target=x86_64-pc-windows-msvc --version | head -1
+          cargo test --locked -p forge --test e2e_unwind
+
       - name: cargo clippy
         shell: bash
         run: cargo clippy --workspace --all-targets --locked -- -D warnings

@@ -38,6 +38,10 @@ use smallvec::SmallVec;
 /// The call that continues unwinding at the end of a cleanup.
 pub const RESUME: &str = "_Unwind_Resume";
 
+/// The data object that a `catch (rust_panic&)` handler names
+/// ([`forge_ir::unwind::MSVC_CATCH_TYPEINFO`]).
+pub const CATCH_TYPEINFO: &str = forge_ir::unwind::MSVC_CATCH_TYPEINFO;
+
 /// A funclet, or the parent function.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Debug)]
 pub enum Color {

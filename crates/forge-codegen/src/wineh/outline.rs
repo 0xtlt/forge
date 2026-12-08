@@ -701,7 +701,7 @@ fn demote_uses(g: &mut Function, color: &mut Vec<Option<Color>>, mut uses: Vec<(
 /// caller.
 fn funclet_function(g: &Function, params: &[Type], keep: impl Fn(Block) -> bool) -> Function {
     let mut h = g.clone();
-    h.sig = Signature { params: params.iter().map(|&t| forge_ir::AbiParam::new(t)).collect(), returns: Vec::new(), call_conv: g.sig.call_conv, variadic_from: None };
+    h.sig = Signature { params: params.iter().map(|&t| forge_ir::AbiParam::new(t)).collect(), returns: Vec::new(), call_conv: forge_ir::CallConv::Default, variadic_from: None };
     h.ro_args.clear();
     h.noalias_args.clear();
     h.deref_args.clear();
