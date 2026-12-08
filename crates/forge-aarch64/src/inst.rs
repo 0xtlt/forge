@@ -90,8 +90,8 @@ pub enum AluOp {
     Crc32cx,
 }
 
-/// Crypto extension instructions (AES, SHA-1, SHA-256, 64-bit polynomial
-/// multiply), reached through `core::arch` intrinsics.
+/// Crypto extension instructions (AES, SHA-1, SHA-256, SHA-512, SHA-3,
+/// and 64-bit polynomial multiply), reached through `core::arch` intrinsics.
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 pub enum CryptoOp {
     Sha1c,
