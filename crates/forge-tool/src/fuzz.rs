@@ -94,7 +94,8 @@ pub fn adversarial(seed: &[u8], count: usize, rng_seed: u64) -> Vec<Vec<u8>> {
     out
 }
 
-/// Runs `f`; a panic fails the test with the input that caused it.
+/// Runs `f`; a panic fails the test with the input's byte length and up to
+/// its first 256 bytes.
 #[track_caller]
 pub fn no_panic<R>(what: &str, input: &[u8], f: impl FnOnce() -> R) -> R {
     match catch_unwind(AssertUnwindSafe(f)) {
