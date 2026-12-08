@@ -24,7 +24,7 @@ use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Instant, SystemTime};
 
-use crate::sha256::{self, Sha256};
+use crate::hash::{self, Hasher};
 use crate::store::{self, Manifest, Output, Store};
 
 /// Set by the front-end: where the objects are.
@@ -364,11 +364,13 @@ fn key(
     if opaque_source(text) {
         return None;
     }
-    let mut keys = [Sha256::new(), Sha256::new()];
+    let mut keys = [
+        Hasher::derive_key("forge store v2 native object"),
+        Hasher::derive_key("forge store v2 native object"),
+    ];
     let mut files = BTreeSet::from([cwd.join(&c.source)]);
     let mut moved = BTreeSet::new();
     let mut both = |bytes: &[u8]| keys.iter_mut().for_each(|h| h.field(bytes));
-    both(b"forge-native-object-v1");
     both(identity.as_bytes());
     both(driver.as_bytes());
     both(&[c.debug as u8, c.plain_asm as u8]);
@@ -437,7 +439,7 @@ fn key(
         // changes without changing the preprocessed text.
         // The order of the paths depends on the worktree, that of the
         // contents does not.
-        let mut contents = files.iter().map(|f| fs::read(f).ok().map(|data| sha256::hex_of(&data))).collect::<Option<Vec<_>>>()?;
+        let mut contents = files.iter().map(|f| fs::read(f).ok().map(|data| hash::hex_of(&data))).collect::<Option<Vec<_>>>()?;
         contents.sort_unstable();
         for sha in contents {
             keys.iter_mut().for_each(|h| h.field(&sha));
@@ -550,7 +552,7 @@ fn restore(store: &Store, key: &str, output: &Path) -> Option<Vec<u8>> {
 }
 
 fn save(store: &Store, key: &Key, prefixes: &[(String, &str)], output: &Path, stderr: &[u8], ms: u64) -> Option<()> {
-    let md = fs::symlink_metadata(output).ok().filter(|md| md.is_file())?;
+    let _md = fs::symlink_metadata(output).ok().filter(|md| md.is_file())?;
     let object = fs::read(output).ok()?;
     // Debug information can hold a path in two parts, cut anywhere.
     let described = key.moved.iter().any(|name| memchr::memmem::find(&object, name.as_encoded_bytes()).is_some());
@@ -562,16 +564,17 @@ fn save(store: &Store, key: &Key, prefixes: &[(String, &str)], output: &Path, st
     let hashed = store::HashedBytes::new(object);
     let method = store.ingest_hashed_file(output, &hashed).ok()?;
     let sha = hashed.sha().to_owned();
+    let size = hashed.len() as u64;
     let manifest = Manifest {
         crate_name: "native".into(),
         created: store::now_secs(),
         compile_ms: ms,
-        outputs: vec![Output { rel: "object".into(), sha: sha.clone(), size: md.len(), exec: false }],
+        outputs: vec![Output { rel: "object".into(), sha: sha.clone(), size, exec: false }],
         stderr: store.ingest_replay(stderr).ok()?,
         ..Manifest::default()
     };
     store.write_manifest(key, &sha, &manifest).ok()?;
-    store.log_stat("put", md.len(), ms, method);
+    store.log_stat("put", size, ms, method);
     Some(())
 }
 
@@ -608,7 +611,7 @@ fn compiler_info(compiler: &Path) -> Option<CompilerInfo> {
     let memo = std::env::var_os("__FORGE_SESSION").map(PathBuf::from).and_then(|session| {
         use std::os::unix::fs::MetadataExt;
         let md = fs::metadata(compiler).ok()?;
-        let mut h = Sha256::new();
+        let mut h = Hasher::derive_key("forge store v2 native compiler memo");
         h.field(compiler.as_os_str().as_encoded_bytes());
         for n in [md.dev(), md.ino(), md.size(), md.ctime() as u64, md.ctime_nsec() as u64] {
             h.field(n.to_le_bytes());
@@ -629,7 +632,7 @@ fn compiler_info(compiler: &Path) -> Option<CompilerInfo> {
     {
         return Some(CompilerInfo { identity: identity.to_string(), file_prefix_map: flag == "1" });
     }
-    let mut h = Sha256::new();
+    let mut h = Hasher::derive_key("forge store v2 native compiler info");
     h.field(crate::native_cache::compiler_identity(compiler)?);
     // The version, the default target, the helper programs' directory and
     // the configuration files the driver reads by itself.

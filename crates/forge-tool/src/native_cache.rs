@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use crate::native_objects;
-use crate::sha256::Sha256;
+use crate::hash::Hasher;
 
 const DRIVERS: &[&str] = &["cc", "c++", "clang", "clang++", "gcc", "g++"];
 const CHECK: &str = "forge-ccache-compiler-check";
@@ -83,7 +83,7 @@ pub(super) fn configure(cmd: &mut Command, path: OsString, no_store: bool) -> Op
     None
 }
 
-fn hash_metadata(hash: &mut Sha256, md: &fs::Metadata) {
+fn hash_metadata(hash: &mut Hasher, md: &fs::Metadata) {
     for value in [
         md.dev(),
         md.ino(),
@@ -100,8 +100,7 @@ fn hash_metadata(hash: &mut Sha256, md: &fs::Metadata) {
 fn respects_path_cache_key(cache: &Path, path: &OsStr) -> Option<String> {
     let canon = cache.canonicalize().ok()?;
     let md = fs::metadata(&canon).ok()?;
-    let mut hash = Sha256::new();
-    hash.field("forge-ccache-respects-path-v1");
+    let mut hash = Hasher::derive_key("forge store v2 ccache respects path");
     hash.field(canon.as_os_str().as_encoded_bytes());
     hash_metadata(&mut hash, &md);
     hash.field(path.as_encoded_bytes());
@@ -232,7 +231,7 @@ fn make_wrappers(path: &[PathBuf], cache: &Path) -> Option<PathBuf> {
     }
     // Stable paths keep PATH lookups reproducible across runs. ccache can
     // recognize its own symlinks and skip them when explicitly invoked.
-    let mut hash = Sha256::new();
+    let mut hash = Hasher::derive_key("forge store v2 native wrapper dir");
     hash.field(executable.as_os_str().as_encoded_bytes());
     hash.field(cache.as_os_str().as_encoded_bytes());
     for driver in &drivers {
@@ -318,7 +317,7 @@ fn session_cc() -> Option<PathBuf> {
 }
 
 #[cfg(target_os = "macos")]
-fn xcode_sdk_identity(root: &Path, hash: &mut Sha256) -> Option<()> {
+fn xcode_sdk_identity(root: &Path, hash: &mut Hasher) -> Option<()> {
     let canonical = root.canonicalize().ok()?;
     hash.field(root.as_os_str().as_encoded_bytes());
     hash.field(canonical.as_os_str().as_encoded_bytes());
@@ -353,8 +352,7 @@ pub(super) fn compiler_identity(compiler: &Path) -> Option<String> {
         compiler.canonicalize().ok()?
     };
     let metadata = compiler_file(&resolved)?.metadata().ok()?;
-    let mut hash = Sha256::new();
-    hash.field("forge-native-compiler-v1");
+    let mut hash = Hasher::derive_key("forge store v2 native compiler");
     #[cfg(target_os = "macos")]
     if compiler.parent() == Some(Path::new("/usr/bin"))
         || resolved.ancestors().any(|p| p.extension() == Some(OsStr::new("xctoolchain")))
@@ -439,7 +437,7 @@ mod tests {
     fn sdk_replacement_at_the_same_path_changes_native_identity() {
         let sdk = crate::store::test_dir("sdk-identity");
         let fingerprint = || {
-            let mut hash = Sha256::new();
+            let mut hash = Hasher::derive_key("forge store v2 xcode sdk identity test");
             xcode_sdk_identity(&sdk, &mut hash)?;
             Some(hash.hex())
         };

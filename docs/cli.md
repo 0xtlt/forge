@@ -290,7 +290,7 @@ Runs that Cargo command with `--target <TRIPLE>`, using the same short names as 
 
 ## `forge store`
 
-The store (`~/.forge/store` by default) holds one file per distinct content (`blobs/<sha256>`) and one manifest per compiled unit. The active store root is resolved in order from:
+The store (`~/.forge/store` by default) holds one file per distinct content (`v2/blobs/<blake3>`) and one manifest per compiled unit. The active store root is resolved in order from:
 
 1. `FORGE_STORE` (when non-empty)
 2. Longest directory prefix match in `[store.projects]` in `$FORGE_HOME/config.toml` (keys are matched lexically as written after `~/` expansion; `forge store config set --project` canonicalizes keys when writing them)
@@ -302,7 +302,7 @@ Leading `~/` expands against the user's home directory, and relative paths in `$
 | Command | Effect |
 |---|---|
 | `forge store status` | Size, units, source, cross-filesystem check, and space saved (the default subcommand) |
-| `forge store gc [--older-than DAYS] [--max-size N[K\|M\|G]] [--all]` | Drop units unused for 30 days (or `DAYS`), or the least recently used ones above `--max-size`, then unreferenced files. Also prunes the C/C++ object cache and empties the quarantine by age |
+| `forge store gc [--older-than DAYS] [--max-size N[K\|M\|G]] [--all]` | Drop units unused for 30 days (or `DAYS`), or the least recently used ones above `--max-size`, then unreferenced files. Also prunes the C/C++ object cache, empties the quarantine by age, and reclaims legacy `v1/` store entries by age (or immediately with `--all`) |
 | `forge store verify [--dry-run]` | Rehash every file and quarantine what is damaged or tampered with. See [Security](security.md#store-integrity) |
 | `forge store path` | Print the active store's location |
 | `forge store config` | Print the active store root, its source, and `$FORGE_HOME/config.toml` |

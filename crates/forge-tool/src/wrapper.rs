@@ -28,8 +28,8 @@
 //! ## Dependency identity
 //!
 //! Next to a Rust dependency artifact `F` the wrapper leaves a small id file holding
-//! `K1` and `sha256(F)`. A dependent verifies the bytes before using
-//! `H(K1, sha256(F))` as the id of its `--extern`. Since
+//! `K1` and `blake3(F)`. A dependent verifies the bytes before using
+//! `H(K1, blake3(F))` as the id of its `--extern`. Since
 //! `K1` contains the ids of the unit's own dependencies, an id covers the
 //! whole dependency graph below it, object code included; that is what
 //! makes caching a link step (a binary, a proc-macro) sound. An extern
@@ -107,7 +107,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-use crate::sha256::{self, Sha256};
+use crate::hash::{self, Hasher};
 use crate::store::{self, Manifest, Method, Output, Store};
 
 #[cfg(not(any(
@@ -1118,7 +1118,7 @@ pub(super) fn tracks_env(name: &str) -> bool {
 }
 
 fn file_sha(path: &Path) -> Option<String> {
-    fs::read(path).ok().map(|d| sha256::hex_of(&d))
+    fs::read(path).ok().map(|d| hash::hex_of(&d))
 }
 
 /// One entry below a hashed directory: a link's spelling, or a file.
@@ -1198,7 +1198,7 @@ fn memoized_tree_state(dir: &Path, memo: Option<&Path>) -> Option<(String, bool)
     {
         return Some((text, true));
     }
-    let mut h = Sha256::new();
+    let mut h = Hasher::derive_key("forge store v2 tree content");
     let mut complete = true;
     for (name, entry) in &entries {
         h.field(name);
@@ -1208,7 +1208,7 @@ fn memoized_tree_state(dir: &Path, memo: Option<&Path>) -> Option<(String, bool)
                 if is_linker_script_or_thin_archive(path, name, &bytes) {
                     complete = false;
                 }
-                h.field(sha256::hex_of(&bytes));
+                h.field(hash::hex_of(&bytes));
             }
             TreeEntry::Link(target) => h.field(target),
         }
@@ -1256,8 +1256,7 @@ fn is_linker_script_or_thin_archive(path: &Path, name: &str, bytes: &[u8]) -> bo
 }
 
 fn tree_stamp(dir: &Path, entries: &[(String, TreeEntry)]) -> String {
-    let mut h = Sha256::new();
-    h.field("forge-tree-v1");
+    let mut h = Hasher::derive_key("forge store v2 tree stamp");
     h.field(dir.as_os_str().as_encoded_bytes());
     for (name, entry) in entries {
         h.field(name);
@@ -1353,16 +1352,15 @@ fn system_lib_dir_key(dir: &Path, inv: &Invocation) -> Option<String> {
 fn system_lib_dir_key_in(canon: &Path, inv: &Invocation) -> Option<String> {
     let apple = inv.effective_target().contains("-apple-");
     let dylib_ext = if apple { "dylib" } else { "so" };
-    let mut h = Sha256::new();
-    h.field("forge-system-lib-dir-v1");
+    let mut h = Hasher::derive_key("forge store v2 system lib dir");
     h.field(canon.as_os_str().as_encoded_bytes());
-    let hash_static = |h: &mut Sha256, tag: &str, path: &Path| -> Option<()> {
+    let hash_static = |h: &mut Hasher, tag: &str, path: &Path| -> Option<()> {
         let bytes = fs::read(path).ok()?;
         if !bytes.starts_with(b"!<arch>\n") {
             return None;
         }
         h.field(tag);
-        h.field(sha256::hex_of(&bytes));
+        h.field(hash::hex_of(&bytes));
         Some(())
     };
     for &(flag, val) in &inv.hashed {
@@ -1468,10 +1466,10 @@ fn external_archive_dir(dir: &Path) -> Option<String> {
         if !path.is_file() { return None; }
         let bytes = fs::read(&path).ok()?;
         if !bytes.starts_with(b"!<arch>\n") { return None; }
-        entries.push((entry.file_name(), sha256::hex_of(&bytes)));
+        entries.push((entry.file_name(), hash::hex_of(&bytes)));
     }
     entries.sort_unstable();
-    let mut h = Sha256::new();
+    let mut h = Hasher::derive_key("forge store v2 archive dir");
     for (name, digest) in entries {
         h.field(name.as_encoded_bytes());
         h.field(digest);
@@ -1678,8 +1676,7 @@ fn extern_id(artifact: &Path) -> (String, bool) {
 }
 
 fn unit_id(k1: &str, content_sha: &str) -> String {
-    let mut h = Sha256::new();
-    h.field("forge-id");
+    let mut h = Hasher::derive_key("forge store v2 unit id");
     h.field(k1);
     h.field(content_sha);
     h.hex()
@@ -1695,10 +1692,10 @@ pub fn level1_key(
     extra: &[String],
     uses_forge: bool,
 ) -> (String, bool, Option<&'static str>) {
-    let mut h = Sha256::new();
+    let mut h = Hasher::derive_key("forge store v2 unit");
     let mut complete = true;
     let mut uncacheable = None;
-    let mut hash_inputs = |h: &mut Sha256, digest: Option<String>| {
+    let mut hash_inputs = |h: &mut Hasher, digest: Option<String>| {
         match digest {
             Some(digest) => h.field(digest),
             None => uncacheable = Some("untracked build input"),
@@ -1708,7 +1705,6 @@ pub fn level1_key(
     // two builds did not share a unit.
     let trace_dir = std::env::var_os("FORGE_KEY_TRACE");
     h.trace = trace_dir.as_ref().map(|_| String::new());
-    h.field("forge-unit-v1");
     h.field(&ctx.rustc_id);
     // The plugin only matters to the units it compiles; the others (host
     // code, checks, tests) are shared with LLVM-only builds.
@@ -1898,7 +1894,7 @@ fn parse_depinfo(text: &str) -> (Vec<Cow<'_, str>>, Vec<EnvDep>) {
 }
 
 fn level2_key(k1: &str, inputs: &[(String, String)], env: &[(String, Option<String>)]) -> String {
-    let mut h = Sha256::new();
+    let mut h = Hasher::derive_key("forge store v2 level2");
     h.field(k1);
     for (path, sha) in inputs {
         h.field(path);
@@ -1965,7 +1961,7 @@ fn inputs_match(
         let now = paths.resolve_input(stored).and_then(|p| {
             let read_started = SystemTime::now();
             let (data, stamp) = read_with_stamp(&p).ok()?;
-            let sha = sha256::hex_of(&data);
+            let sha = hash::hex_of(&data);
             let cargo_lint = clippy.then(|| names_cargo_lint(&data));
             let static_native_link = check_static_link.then(|| source_links_static_native(&data));
             Some(HashedInput { sha, stamp, read_started, cargo_lint, static_native_link })
@@ -1984,8 +1980,7 @@ fn inputs_match(
 /// Where a unit whose stderr holds diagnostics is stored: `K1` and the
 /// flags they were rendered with.
 fn rendered_key(k1: &str, inv: &Invocation) -> String {
-    let mut h = Sha256::new();
-    h.field("forge-rendered-v1");
+    let mut h = Hasher::derive_key("forge store v2 rendered");
     h.field(k1);
     for (flag, value) in &inv.rendering {
         h.field(flag);
@@ -2188,7 +2183,7 @@ fn resolve_program(program: &str, cwd: &Path, path: Option<OsString>) -> Option<
 fn driver_id(path: &Path) -> Option<(PathBuf, String)> {
     let real = path.canonicalize().ok()?;
     let data = fs::read(&real).ok()?;
-    let sha = sha256::hex_of(&data);
+    let sha = hash::hex_of(&data);
     // The proxy is a symbolic link, a hard link or a copy.
     let rustup = real.with_file_name(format!("rustup{}", std::env::consts::EXE_SUFFIX));
     let copy = || fs::metadata(&rustup).is_ok_and(|md| md.len() == data.len() as u64) && file_sha(&rustup).as_ref() == Some(&sha);
@@ -2201,8 +2196,7 @@ fn driver_id(path: &Path) -> Option<(PathBuf, String)> {
 /// cannot be keyed.
 fn clippy_key(driver: Option<&Path>, inv: &Invocation, cwd: &Path, env: impl Fn(&str) -> Option<OsString>) -> Result<String, &'static str> {
     const UNTRACKED: &str = "untracked clippy input";
-    let mut h = Sha256::new();
-    h.field("forge-clippy-v2");
+    let mut h = Hasher::derive_key("forge store v2 clippy");
     // `rustc -vV` says nothing of a driver that was rebuilt or replaced.
     let (driver, sha) = driver.and_then(driver_id).ok_or("unknown clippy-driver")?;
     h.field(driver.as_os_str().as_encoded_bytes());
@@ -2232,7 +2226,7 @@ fn clippy_key(driver: Option<&Path>, inv: &Invocation, cwd: &Path, env: impl Fn(
         h.field(path.as_os_str().as_encoded_bytes());
         match fs::read(&path) {
             Ok(data) => {
-                h.field(sha256::hex_of(&data));
+                h.field(hash::hex_of(&data));
                 Ok(true)
             }
             Err(e)
@@ -2730,15 +2724,14 @@ fn run_rustc<T>(
 /// Where it is recorded that the Forge backend cannot compile this unit.
 /// The key holds the plugin's hash: a newer plugin gets another try.
 fn llvm_only_marker(ctx: &Ctx, inv: &Invocation) -> PathBuf {
-    let mut h = Sha256::new();
-    h.field("forge-llvm-only");
+    let mut h = Hasher::derive_key("forge store v2 llvm only");
     h.field(&ctx.rustc_id);
     h.field(&ctx.backend_id);
     for (flag, value) in &inv.hashed {
         h.field(flag);
         h.field(value);
     }
-    ctx.store_root.join("v1/llvm-only").join(h.hex())
+    ctx.store_root.join(store::STORE_VERSION).join("llvm-only").join(h.hex())
 }
 
 /// How the recorded reason of a fallback starts when the plugin panicked.
@@ -2926,11 +2919,10 @@ fn host_macros_in_reach(inv: &Invocation) -> Vec<HostRecord> {
 /// LLVM, or came back from it: one line per unit, for this compiler and
 /// this plugin.
 fn host_log(store_root: &Path, rustc_id: &str, backend_id: &str) -> PathBuf {
-    let mut h = Sha256::new();
-    h.field("forge-host-log");
+    let mut h = Hasher::derive_key("forge store v2 host log");
     h.field(rustc_id);
     h.field(backend_id);
-    store_root.join("v1/llvm-only").join(format!("host-log-{}", &h.hex()[..32]))
+    store_root.join(store::STORE_VERSION).join("llvm-only").join(format!("host-log-{}", &h.hex()[..32]))
 }
 
 fn host_log_append(ctx: &Ctx, lines: &str) {
@@ -2945,7 +2937,7 @@ fn host_log_append(ctx: &Ctx, lines: &str) {
 /// units it holds for up to date.
 pub fn host_generation(store_root: &Path, rustc_id: &str, backend_id: &str) -> String {
     match fs::read(host_log(store_root, rustc_id, backend_id)) {
-        Ok(log) if !log.is_empty() => format!("1-{}", &sha256::hex_of(&log)[..16]),
+        Ok(log) if !log.is_empty() => format!("1-{}", &hash::hex_of(&log)[..16]),
         _ => "1".to_string(),
     }
 }
@@ -2974,7 +2966,7 @@ struct Demotion {
 /// Gives the proc-macros `macros`, and every host library Forge compiled
 /// for them, back to LLVM.
 fn demote_host_macros(ctx: &Ctx, macros: &[HostRecord], reason: &str) -> Demotion {
-    let dir = ctx.store_root.join("v1/llvm-only");
+    let dir = ctx.store_root.join(store::STORE_VERSION).join("llvm-only");
     let _ = fs::create_dir_all(&dir);
     let mut done = Demotion::default();
     let mut mark = |r: &HostRecord, reason: &str| {
@@ -3383,12 +3375,21 @@ impl Unit<'_> {
             }
             None
         };
+        // Only keep already-hashed output buffers for single-pass copy ingest
+        // when the store is likely to copy (not clone) and the artifact fits
+        // within a bounded memory budget.
+        const MAX_BUFFERED_INGEST_BYTES: usize = 64 << 20;
+        let buffer_outputs = self.store.prefers_buffered_ingest(self.inv.out_dir);
         let after_line = |pending: Option<(PathBuf, store::HashedBytes, String, SystemTime)>| {
             if let Some((path, hashed, stamp, read_started)) = pending {
                 let leak = if why_not.is_none() { check_leaks(hashed.bytes()) } else { None };
                 let sha = hashed.sha().to_owned();
                 let size = hashed.len() as u64;
-                let data = (why_not.is_none() && !matches!(leak, Some(Leak::Target | Leak::WorkspaceHard))).then_some(hashed);
+                let data = (buffer_outputs
+                    && hashed.len() <= MAX_BUFFERED_INGEST_BYTES
+                    && why_not.is_none()
+                    && !matches!(leak, Some(Leak::Target | Leak::WorkspaceHard)))
+                    .then_some(hashed);
                 pipelined.borrow_mut().insert(path, PipelinedMeta { sha, size, stamp, read_started, leak, data });
             }
         };
@@ -3486,7 +3487,10 @@ impl Unit<'_> {
                     (check_leaks(&decoded), None)
                 } else {
                     let leak = check_leaks(hashed.bytes());
-                    let kept = (!matches!(leak, Some(Leak::Target | Leak::WorkspaceHard))).then_some(hashed);
+                    let kept = (buffer_outputs
+                        && hashed.len() <= MAX_BUFFERED_INGEST_BYTES
+                        && !matches!(leak, Some(Leak::Target | Leak::WorkspaceHard)))
+                        .then_some(hashed);
                     (leak, kept)
                 }
             } else {
@@ -3568,7 +3572,7 @@ impl Unit<'_> {
             if check_static_link && source_links_static_native(&data) {
                 return Err("untracked build input");
             }
-            let sha = sha256::hex_of(&data);
+            let sha = hash::hex_of(&data);
             let stored = match stored {
                 Cow::Borrowed(_) => file.as_ref().to_owned(),
                 Cow::Owned(s) => s,
@@ -3756,8 +3760,7 @@ fn probe_key(ctx: &Ctx, rustc: &str, args: &[String], env: impl Iterator<Item = 
     if !(version || (target_info && prints)) || args.iter().any(|a| a.contains("native")) {
         return None;
     }
-    let mut h = Sha256::new();
-    h.field("forge-probe-v1");
+    let mut h = Hasher::derive_key("forge store v2 probe");
     h.field(&ctx.rustc_id);
     h.field(rustc);
     h.field(fs::metadata(rustc).ok().map(|md| stamp(&md)).unwrap_or_default());
@@ -4240,8 +4243,7 @@ fn run_unit(ctx: &Ctx, inv: &Invocation, compiler: &[String], rargs: &[String], 
     let local_library = inv.crate_types.iter().any(|ty| matches!(*ty, "lib" | "rlib"))
         && inv.hashed.iter().any(|&(flag, value)| flag == "input" && Path::new(value).is_relative());
     if uses_forge && (inv.is_link() || local_library) {
-        let mut h = Sha256::new();
-        h.field("forge-lto-cache-v3");
+        let mut h = Hasher::derive_key("forge store v2 lto cache");
         h.field(&ctx.rustc_id);
         h.field(&ctx.backend_id);
         // SAFETY: the wrapper has one thread.
@@ -4939,7 +4941,7 @@ mod tests {
         assert_eq!(inv.externs[0].spec, "priv:dep");
         assert_eq!(inv.dep_dirs, ["/deps"]);
         let (digest, complete, uncacheable) = key(&inv);
-        assert_eq!(digest, "8bd9797188c979d2e8d98237ea75e13f2c77b9fe37926a4e053efae6588b109c");
+        assert_eq!(digest, "45f43425d6eb22aaea5ddb6d5dd682ab4ca8db93e7e6f448d1f1965aa2a6e7b8");
         assert!(!complete && uncacheable.is_none());
         argv[2] = "--crate-type=rlib,lib";
         assert_ne!(key(&Invocation::parse(argv).unwrap()).0, digest);
@@ -5768,7 +5770,7 @@ mod tests {
         let read_started = SystemTime::now();
         let (data, stamp) = read_with_stamp(&src).unwrap();
         assert!(stamp.is_some());
-        let real_sha = sha256::hex_of(&data);
+        let real_sha = hash::hex_of(&data);
         let stored_key = c.f.paths.norm_input(src.to_str().unwrap()).into_owned();
         // Put a sentinel digest with the matching settled stamp into prev_hashes
         // to prove Unit::put reuses it without re-reading the file.
@@ -5806,7 +5808,7 @@ mod tests {
         let unsettled_src = unsettled.root.join("crates/foo/src/lib.rs");
         std::thread::sleep(std::time::Duration::from_millis(30));
         let (u_data, u_stamp) = read_with_stamp(&unsettled_src).unwrap();
-        let u_real_sha = sha256::hex_of(&u_data);
+        let u_real_sha = hash::hex_of(&u_data);
         let u_stored_key = unsettled.f.paths.norm_input(unsettled_src.to_str().unwrap()).into_owned();
         let mut unsettled_hashes = HashMap::new();
         unsettled_hashes.insert(
@@ -5857,7 +5859,7 @@ mod tests {
         let read_started = SystemTime::now();
         let (data, stamp) = read_with_stamp(&src).unwrap();
         assert!(stamp.is_some());
-        let real_sha = sha256::hex_of(&data);
+        let real_sha = hash::hex_of(&data);
         let stored_key = c.f.paths.norm_input(src.to_str().unwrap()).into_owned();
         let sentinel = "d".repeat(64);
         assert_ne!(sentinel, real_sha);

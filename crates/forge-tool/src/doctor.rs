@@ -479,7 +479,7 @@ mod tests {
     fn the_store_probe_leaves_every_other_file_alone() {
         let root = store::test_dir("store-probe");
         let pid = std::process::id();
-        let tmp = root.join("v1/tmp");
+        let tmp = root.join(store::STORE_VERSION).join("tmp");
         fs::create_dir_all(&tmp).unwrap();
         // The names a probe or a build of this process could have had.
         let mine = [root.join(format!("doctor-{pid}")), tmp.join(format!("doctor-{pid}")), tmp.join(format!("{pid}-0"))];

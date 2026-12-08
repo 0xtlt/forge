@@ -4,10 +4,10 @@ Forge shares compiled code between projects and loads a plugin into rustc. This 
 
 ## Store integrity
 
-Every file in the store is named by the SHA-256 of its bytes (`blobs/<sha256>`). Every unit manifest records the digest and size of each output it restores.
+Every file in the store is named by the BLAKE3 digest of its bytes (`v2/blobs/<blake3>`). Every unit manifest records the digest and size of each output it restores.
 
 - **Verified on every hit.** A store hit checks everything it restores before anything reaches `target/`. A damaged or tampered entry counts as a miss, and the unit is compiled again. A missing or truncated file is also a miss, never an error.
-- **`forge store verify`** rehashes the whole store and the C/C++ object cache, and checks every manifest against the files it names. Anything that fails, or does not belong in the layout (a symlink, a stray file), moves to `<store>/v1/quarantine`. The command exits 1 when it finds something. `--dry-run` only reports.
+- **`forge store verify`** rehashes the whole store and the C/C++ object cache, and checks every manifest against the files it names. Anything that fails, or does not belong in the layout (a symlink, a stray file), moves to `<store>/v2/quarantine`. The command exits 1 when it finds something. `--dry-run` only reports.
 - **`FORGE_STORE_VERIFY=1`** does the same during builds: an entry that fails verification is quarantined and reported.
 - Builds never read from the quarantine. `forge store gc` empties it by age.
 
@@ -16,7 +16,7 @@ Every file in the store is named by the SHA-256 of its bytes (`blobs/<sha256>`).
 - Store directories are created private to their owner (`0700`).
 - Manifests and logs are written `0600`, through fresh temporary files that are renamed into place.
 - Store files are opened without following symbolic links (`O_NOFOLLOW`). On macOS, clones are made with `CLONE_NOFOLLOW`.
-- Only lowercase hex SHA-256 keys and blob names are accepted, so no entry can name a path outside the store.
+- Only lowercase hex BLAKE3 keys and blob names are accepted, so no entry can name a path outside the store.
 - Temporary files for IR tools (`forge disasm`) go in a fresh private directory, never in a path in a shared `/tmp` that another user could plant.
 
 ### Store configuration
@@ -28,7 +28,7 @@ Persistent store paths (`[store] path` and `[store.projects]`) live exclusively 
 
 ### What the key covers
 
-A unit's key is a SHA-256 over everything that determines rustc's output: rustc's version and path, the plugin's content hash, every argument and `RUSTFLAGS`, the environment Cargo sets for the crate, the hash of every source file rustc read and every `env!` variable it looked up, the build script's output, and the identity of every `--extern`. Each dependency carries an id derived from its own key and content, so a key covers the whole dependency graph below it. A dependency that was not built through `forge`, or was modified since, has no valid id. Nothing that links against it is stored.
+A unit's key is a domain-separated BLAKE3 digest over everything that determines rustc's output: rustc's version and path, the plugin's content hash, every argument and `RUSTFLAGS`, the environment Cargo sets for the crate, the hash of every source file rustc read and every `env!` variable it looked up, the build script's output, and the identity of every `--extern`. Each dependency carries an id derived from its own key and content, so a key covers the whole dependency graph below it. A dependency that was not built through `forge`, or was modified since, has no valid id. Nothing that links against it is stored.
 
 Known limits (same as Cargo's fingerprints): the key cannot see files, network calls or the clock that a build script or proc-macro reads without declaring them. The system linker, SDK and system libraries are identified by path, not content. Full details: [Engineering notes → Design](engineering-notes.md#design).
 

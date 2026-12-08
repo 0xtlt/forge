@@ -888,7 +888,7 @@ hits and `--no-store` builds record the same dependency.
 After upgrading from a version without this dependency, run `forge clean`
 once in an existing target directory to enable configuration tracking.
 
-**The key** of a unit is a SHA-256 over everything that determines rustc's
+**The key** of a unit is a domain-separated BLAKE3 digest over everything that determines rustc's
 output:
 
 * rustc (`rustc -vV` and its path), the plugin's content hash, and whether
@@ -1011,7 +1011,7 @@ normal compile. These partial hits appear with `FORGE_TIME=1`. The store
 summary counts complete rustc units. This is what is left to a library that
 does not hit as a unit, for example one that depends on a changed crate.
 
-**The store** holds one file per distinct content (`blobs/<sha256>`) and
+**The store** holds one file per distinct content (`v2/blobs/<blake3>`) and
 one manifest per unit. Files enter and leave it with APFS `clonefile`:
 `target/` and the store share disk blocks, copy-on-write, so neither can
 corrupt the other and a hit costs no disk space. Linux reflinks (`FICLONE`)
@@ -1025,20 +1025,21 @@ used for 30 days (or the least recently used ones above `--max-size`) and
 then the files no unit refers to. A missing or truncated file is a miss,
 never an error.
 
-**Security.** Every blob is named by the SHA-256 of its bytes, and every
+**Security.** Every blob is named by the BLAKE3 digest of its bytes, and every
 manifest records the digest and size of each output, so a hit verifies all
 it restores before anything reaches `target/`: a damaged or tampered entry is
 a miss, and the unit is compiled again. `forge store verify` rehashes the
 whole store (and the C/C++ object cache), checks every manifest against the
 files it names, and moves what fails, and anything that does not belong in
-the layout (a symbolic link, a stray file), to `<store>/v1/quarantine`; it
+the layout (a symbolic link, a stray file), to `<store>/v2/quarantine`; it
 exits with 1 when it found something (`--dry-run` only reports).
 `FORGE_STORE_VERIFY=1` does the same during builds for an entry that fails
-verification. `forge store gc` empties the quarantine by age. The store
+verification. `forge store gc` empties the quarantine by age and reclaims
+legacy `v1/` store entries by age (or immediately with `--all`). The store
 creates its directories private to their owner (`0700`), writes manifests
 and logs `0600` through fresh temporary files renamed into place, opens
 store files without following symbolic links, and only accepts lowercase
-SHA-256 keys and blob names, so no entry can name a path outside the store.
+BLAKE3 keys and blob names, so no entry can name a path outside the store.
 Forge loads its plugin into rustc only if no other user could have replaced
 it: the file and the directories above it must belong to you or root and not
 be writable by others (`FORGE_ALLOW_UNTRUSTED_BACKEND=1` overrides with a

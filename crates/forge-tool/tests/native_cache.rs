@@ -367,7 +367,7 @@ fn a_damaged_entry_is_compiled_again() {
         fs::read(f.dir.join("src/a.o")).unwrap()
     };
     let first = build();
-    for shard in fs::read_dir(f.dir.join("native-cache/v1/blobs")).unwrap() {
+    for shard in fs::read_dir(f.dir.join("native-cache/v2/blobs")).unwrap() {
         for blob in fs::read_dir(shard.unwrap().path()).unwrap() {
             fs::write(blob.unwrap().path(), "damaged").unwrap();
         }

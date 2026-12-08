@@ -1,9 +1,9 @@
 //! The shared build store (`~/.forge/store` unless `FORGE_STORE` is set).
 //!
 //! ```text
-//! <store>/v1/blobs/ab/<sha256>          one file per distinct output content
-//! <store>/v1/units/ab/<K1>/<K2>         manifest of one compiled unit
-//! <store>/v1/stats.log                  one line per hit / stored unit
+//! <store>/v2/blobs/ab/<blake3>          one file per distinct output content
+//! <store>/v2/units/ab/<K1>/<K2>         manifest of one compiled unit
+//! <store>/v2/stats.log                  one line per hit / stored unit
 //! ```
 //!
 //! Blobs are content-addressed, so identical outputs are stored once.
@@ -14,18 +14,18 @@
 //! neither can corrupt the other. Where cloning is unsupported (or across
 //! volumes), Forge falls back to a copy.
 //!
-//! Integrity: every blob is named by the SHA-256 of its content and every
+//! Integrity: every blob is named by the BLAKE3 digest of its content and every
 //! manifest records the digest and size of each output, so all reads are
 //! verified before anything reaches a target directory. `forge store verify`
 //! audits a whole store and moves damaged or tampered entries to
-//! `<store>/v1/quarantine`; with `FORGE_STORE_VERIFY=1` a build does the same
+//! `<store>/v2/quarantine`; with `FORGE_STORE_VERIFY=1` a build does the same
 //! for any entry that fails verification on read (and says so on stderr).
 //!
 //! Hardening: the directories the store creates are private to their owner
 //! (`0700` on Unix), the files it writes are created afresh (`O_EXCL`, `0600`
 //! for manifests and logs) and renamed into place, store files are opened
 //! without following symbolic links, and keys and blob names must be
-//! lowercase SHA-256 hex so they can never name a path outside their shard.
+//! lowercase BLAKE3 hex so they can never name a path outside their shard.
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
@@ -43,7 +43,12 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use crate::sha256;
+use crate::hash;
+
+/// Active on-disk store layout version (`v2` = BLAKE3 content addressing).
+pub(crate) const STORE_VERSION: &str = "v2";
+/// Previous SHA-256 store layout, cleaned up by `forge store gc`.
+const LEGACY_STORE_VERSION: &str = "v1";
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Method {
@@ -676,7 +681,7 @@ pub(crate) fn unesc(s: &str) -> String {
     out
 }
 
-/// Blob names and store keys: 64 lowercase hex digits (a SHA-256). Nothing
+/// Blob names and store keys: 64 lowercase hex digits (a BLAKE3 digest). Nothing
 /// else is ever joined to a store path: `..`, `/` or a short name could
 /// escape the shard, or panic when the shard prefix is sliced off.
 pub(crate) fn valid_blob_id(s: &str) -> bool {
@@ -729,7 +734,7 @@ fn verify_file_contents(file: &mut fs::File, sha: &str, size: u64, bytes: &mut V
     bytes.try_reserve_exact(len).map_err(io::Error::other)?;
     // The size is known. Limit the read in case the inode grew in the meantime.
     file.take(size.saturating_add(1)).read_to_end(bytes)?;
-    if bytes.len() != len || !sha256::matches(bytes, sha) {
+    if bytes.len() != len || !hash::matches(bytes, sha) {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "stored blob does not match its hash"));
     }
     Ok(())
@@ -768,7 +773,7 @@ fn decode_inline(sha: &str, hex: &str) -> io::Result<Vec<u8>> {
         return Err(invalid());
     }
     let bytes = lz4_flex::block::decompress(block, size).map_err(|_| invalid())?;
-    if bytes.len() != size || !sha256::matches(&bytes, sha) {
+    if bytes.len() != size || !hash::matches(&bytes, sha) {
         return Err(invalid());
     }
     Ok(bytes)
@@ -803,7 +808,7 @@ pub struct Manifest {
 
 impl Manifest {
     pub fn to_text(&self) -> String {
-        let mut s = String::from("forge-manifest\t1\n");
+        let mut s = String::from("forge-manifest\t2\n");
         writeln!(s, "crate\t{}", esc(&self.crate_name)).unwrap();
         writeln!(s, "created\t{}\nms\t{}", self.created, self.compile_ms).unwrap();
         for (path, sha) in &self.inputs {
@@ -834,7 +839,7 @@ impl Manifest {
     pub fn parse(text: &str) -> Option<Manifest> {
         let mut m = Manifest::default();
         let mut lines = text.lines();
-        if lines.next()? != "forge-manifest\t1" {
+        if lines.next()? != "forge-manifest\t2" {
             return None;
         }
         let mut ended = false;
@@ -893,7 +898,7 @@ impl Manifest {
     }
 }
 
-/// File bytes paired with their SHA-256 hex digest.
+/// File bytes paired with their BLAKE3 hex digest.
 ///
 /// The only constructor hashes `bytes` itself, so the digest and bytes
 /// cannot diverge.
@@ -904,7 +909,7 @@ pub struct HashedBytes {
 
 impl HashedBytes {
     pub fn new(bytes: Vec<u8>) -> Self {
-        let sha = sha256::hex_of(&bytes);
+        let sha = hash::hex_of(&bytes);
         Self { bytes, sha }
     }
 
@@ -1622,9 +1627,9 @@ impl Store {
         Ok(store)
     }
 
-    /// Fails when `dir` or a directory between it and the store's `v1` (that
+    /// Fails when `dir` or a directory between it and the store's `v2` (that
     /// one included) is not a real directory. A symbolic link to a directory
-    /// there (`v1`, `blobs/ab`, `units/ab/<K1>`, `tmp`, `quarantine`...)
+    /// there (`v2`, `blobs/ab`, `units/ab/<K1>`, `tmp`, `quarantine`...)
     /// would lead reads and writes out of the store, so every store path is
     /// checked before it is used. Missing directories are fine: the store
     /// creates them private when it needs them. The configured root itself
@@ -1677,7 +1682,7 @@ impl Store {
     /// create only the directories they need, even on the first build.
     pub fn new(root: &Path) -> Store {
         Store {
-            root: root.join("v1"),
+            root: root.join(STORE_VERSION),
             verify_reads: verify_on_read(),
             saw_invalid_data: AtomicBool::new(false),
             note_exdev: true,
@@ -1689,6 +1694,19 @@ impl Store {
             #[cfg(windows)]
             project_volume_checked: AtomicBool::new(false),
         }
+    }
+
+    /// Whether keeping already-hashed output bytes in memory is likely to avoid
+    /// a second full-file read/hash during [`Store::ingest_hashed_file`].
+    ///
+    /// On clone-capable filesystems such as macOS APFS (same device),
+    /// `ingest_hashed_file` clones the on-disk file instead of writing the
+    /// buffer, so holding large buffers in memory is unnecessary.
+    pub fn prefers_buffered_ingest(&self, out_dir: &Path) -> bool {
+        if std::env::var_os("FORGE_STORE_NO_CLONE").is_some() || different_filesystems(&self.root, out_dir) {
+            return true;
+        }
+        !cfg!(target_os = "macos")
     }
 
     /// Where the Forge plugin keeps the objects of whole programs, by the
@@ -1891,7 +1909,7 @@ impl Store {
             }
             (Method::Copy, Some(file))
         };
-        // Keep a verified entry out of reach of a concurrent `gc` sweep.
+        // Keep the existing entry out of reach of a concurrent `gc` sweep.
         // Windows only sets times through a handle opened for writing.
         #[cfg(windows)]
         let file = file.and_then(|_| fs::File::options().write(true).open(blob).ok());
@@ -1942,7 +1960,7 @@ impl Store {
     }
 
     pub fn ingest_bytes(&self, data: &[u8]) -> io::Result<String> {
-        let sha = sha256::hex_of(data);
+        let sha = hash::hex_of(data);
         let blob = self.blob_path(&sha);
         self.check_parent(&blob)?;
         // We already have the bytes used to compute the address.
@@ -1961,7 +1979,7 @@ impl Store {
         if bytes.len() <= MAX_INLINE {
             let packed = lz4_flex::block::compress_prepend_size(bytes);
             if packed.len() <= MAX_INLINE_HEX / 2 {
-                return Ok(format!("lz4:{}:{}", sha256::hex_of(bytes), sha256::hex(&packed)));
+                return Ok(format!("lz4:{}:{}", hash::hex_of(bytes), hash::hex(&packed)));
             }
         }
         self.ingest_bytes(bytes)
@@ -2221,7 +2239,7 @@ impl Store {
                     Err(e) if e.kind() == io::ErrorKind::NotFound => {}
                     Err(_) => {
                         report.blobs_bad += 1;
-                        flag(&mut report, &path, "content does not match its SHA-256");
+                        flag(&mut report, &path, "content does not match its BLAKE3 digest");
                     }
                 }
             }
@@ -2382,7 +2400,7 @@ impl Store {
     pub fn gc(&self, opts: &GcOpts) -> GcReport {
         let now = SystemTime::now();
         let mut report = GcReport::default();
-        // Never sweep through a `v1` that leads somewhere else.
+        // Never sweep through a `v2` that leads somewhere else.
         if self.check_dirs(&self.root).is_err() {
             return report;
         }
@@ -2524,8 +2542,35 @@ impl Store {
             let _ = fs::remove_dir_all(self.root.join("llvm-only"));
             let _ = fs::remove_file(self.root.join("stats.log"));
         }
+        // Clean up legacy `v1` (SHA-256) store files when pruning by age or
+        // `--all`, never traversing symbolic links or junctions.
+        if let Some(parent) = self.root.parent() {
+            let legacy = parent.join(LEGACY_STORE_VERSION);
+            if fs::symlink_metadata(&legacy).is_ok_and(|md| md.is_dir()) {
+                gc_legacy_dir(&legacy, now, opts, &mut report);
+            }
+        }
         report
     }
+}
+
+fn gc_legacy_dir(dir: &Path, now: SystemTime, opts: &GcOpts, report: &mut GcReport) {
+    if !fs::symlink_metadata(dir).is_ok_and(|md| md.is_dir()) {
+        return;
+    }
+    for entry in read_dir_entries(dir) {
+        let path = entry.path();
+        let Ok(md) = fs::symlink_metadata(&path) else { continue };
+        if md.is_dir() {
+            gc_legacy_dir(&path, now, opts, report);
+            continue;
+        }
+        let age = md.modified().ok().and_then(|t| now.duration_since(t).ok()).unwrap_or(Duration::ZERO);
+        if (opts.all || opts.older_than.is_some_and(|limit| age >= limit)) && fs::remove_file(&path).is_ok() && md.is_file() {
+            report.bytes_freed += md.len();
+        }
+    }
+    let _ = fs::remove_dir(dir);
 }
 
 fn read_dir_entries(dir: &Path) -> Vec<fs::DirEntry> {
@@ -2665,13 +2710,13 @@ mod tests {
     fn put(store: &Store, dir: &Path, k1: &str, k2: &str, name: &str, content: &[u8]) -> Manifest {
         let file = dir.join(name);
         fs::write(&file, content).unwrap();
-        let sha = sha256::hex_of(content);
+        let sha = hash::hex_of(content);
         store.ingest_file(&file, &sha).unwrap();
         let m = Manifest {
             crate_name: name.to_string(),
             created: now_secs(),
             compile_ms: 12,
-            inputs: vec![("src/a b.rs".into(), sha256::hex_of(b"x"))],
+            inputs: vec![("src/a b.rs".into(), hash::hex_of(b"x"))],
             env: vec![("A".into(), Some("tab\there\\n".into())), ("B".into(), None)],
             outputs: vec![Output { rel: name.to_string(), sha, size: content.len() as u64, exec: false }],
             depinfo: None,
@@ -2707,7 +2752,7 @@ mod tests {
     }
 
     #[test]
-    fn store_keys_and_blob_names_must_be_sha256_hex() {
+    fn store_keys_and_blob_names_must_be_blake3_hex() {
         let dir = test_dir("store-keys");
         let store = Store::open(&dir.join("store")).unwrap();
         let m = put(&store, &dir, &"a".repeat(64), &"b".repeat(64), "lib", b"bytes");
@@ -2725,7 +2770,7 @@ mod tests {
 
         // A file that no longer matches the hash it was ingested under (it
         // changed after hashing) is refused, not stored under that name.
-        let stale = sha256::hex_of(b"before");
+        let stale = hash::hex_of(b"before");
         fs::write(dir.join("changed"), b"after").unwrap();
         assert_eq!(store.ingest_file(&dir.join("changed"), &stale).unwrap_err().kind(), io::ErrorKind::InvalidData);
         assert!(!store.blob_path(&stale).exists());
@@ -2742,7 +2787,7 @@ mod tests {
         let root = dir.join("home/store");
         let store = Store::open(&root).unwrap();
         assert_eq!(mode(&dir), 0o755);
-        for d in [dir.join("home"), root.clone(), root.join("v1"), root.join("v1/blobs"), root.join("v1/units"), root.join("v1/tmp")] {
+        for d in [dir.join("home"), root.clone(), root.join("v2"), root.join("v2/blobs"), root.join("v2/units"), root.join("v2/tmp")] {
             assert_eq!(mode(&d), 0o700, "{}", d.display());
         }
         let m = put(&store, &dir, &"a".repeat(64), &"b".repeat(64), "lib", b"bytes");
@@ -2751,7 +2796,7 @@ mod tests {
         assert_eq!(mode(manifest.parent().unwrap()), 0o700);
         assert_eq!(mode(store.blob_path(&m.outputs[0].sha).parent().unwrap()), 0o700);
         store.log_stat("hit", 1, 1, Method::Copy);
-        assert_eq!(mode(&root.join("v1/stats.log")), 0o600);
+        assert_eq!(mode(&root.join("v2/stats.log")), 0o600);
         fs::remove_dir_all(dir).unwrap();
     }
 
@@ -2826,7 +2871,7 @@ mod tests {
         assert!(store.ingest_file(&dir.join("lib"), &sha).is_err());
         let before = fs::read_dir(&moved).unwrap().count();
         // A new blob whose shard is a link is not written through it.
-        let other_shard = store.blob_path(&sha256::hex_of(b"other")).parent().unwrap().to_path_buf();
+        let other_shard = store.blob_path(&hash::hex_of(b"other")).parent().unwrap().to_path_buf();
         if other_shard != shard {
             fs::create_dir(&other_shard).unwrap();
             let moved_other = relink(&other_shard, "other-shard");
@@ -2866,10 +2911,10 @@ mod tests {
         assert!(report.not_moved > 0, "{:?}", report.problems);
         assert!(stray.exists() && empty(&quarantine));
 
-        // `v1` itself.
+        // `v2` itself.
         let other_root = dir.join("store2");
         fs::create_dir(&other_root).unwrap();
-        symlink(&store.root, other_root.join("v1")).unwrap();
+        symlink(&store.root, other_root.join("v2")).unwrap();
         let linked = Store::new(&other_root);
         assert!(linked.read_blob(&sha).is_err());
         assert_eq!(linked.manifests(&k1).count(), 0);
@@ -2959,7 +3004,7 @@ mod tests {
         let blob = store.blob_path(&bad.outputs[0].sha);
         fs::write(&blob, b"BAD OUTPUT").unwrap();
         let garbled = store.unit_dir(&"c".repeat(64)).join("3".repeat(64));
-        fs::write(&garbled, "forge-manifest\t1\nout\tnope\n").unwrap();
+        fs::write(&garbled, "forge-manifest\t2\nout\tnope\n").unwrap();
         let stray = store.root.join("blobs/zz");
         fs::create_dir_all(&stray).unwrap();
         let misplaced = store.blob_path(&good.outputs[0].sha).with_file_name("f".repeat(64));
@@ -3184,7 +3229,7 @@ mod tests {
             assert_eq!(reader.read_replay(&m.stderr).unwrap(), b"warning\n");
         }
         assert_eq!(reader.status().blobs, 2);
-        assert!(fs::read_dir(root.join("v1/tmp")).unwrap().next().is_none());
+        assert!(fs::read_dir(root.join("v2/tmp")).unwrap().next().is_none());
         fs::remove_dir_all(dir).unwrap();
     }
 
@@ -3317,11 +3362,11 @@ mod tests {
 
         // The store on tmpfs copies, stages and verifies without stray files.
         let store = Store::open(&other.join("store")).unwrap();
-        let sha = sha256::hex_of(&bytes);
+        let sha = hash::hex_of(&bytes);
         assert_eq!(store.ingest_file(&shm_src, &sha).unwrap(), Method::Copy);
         assert_eq!(materialize(&store, &sha, &other.join("restored"), false).unwrap(), Method::Copy);
         assert_eq!(fs::read(other.join("restored")).unwrap(), bytes);
-        assert!(fs::read_dir(other.join("store/v1/tmp")).unwrap().next().is_none());
+        assert!(fs::read_dir(other.join("store/v2/tmp")).unwrap().next().is_none());
         let _ = fs::remove_dir_all(&other);
         let _ = fs::remove_dir_all(&dir);
     }
@@ -3349,7 +3394,7 @@ mod tests {
         assert!(fs::symlink_metadata(&dst).is_err());
         assert_eq!(clone_or_copy(&src, &dst).unwrap(), Method::Copy);
         let store = Store::open(&dir.join("store")).unwrap();
-        let sha = sha256::hex_of(&bytes);
+        let sha = hash::hex_of(&bytes);
         assert_eq!(store.ingest_file(&src, &sha).unwrap(), Method::Copy);
         assert_eq!(store.ingest_file(&dst, &sha).unwrap(), Method::Copy);
         assert_eq!(materialize(&store, &sha, &dir.join("restored"), false).unwrap(), Method::Copy);
@@ -3407,7 +3452,7 @@ mod tests {
         let dir = test_dir("linux-reclone");
         let store = Store::open(&dir.join("store")).unwrap();
         let bytes = noise(256 * 1024, 6);
-        let sha = sha256::hex_of(&bytes);
+        let sha = hash::hex_of(&bytes);
         let [first, second, tagged, linked] = ["first", "second", "tagged", "linked"].map(|n| dir.join(n));
         for file in [&first, &second, &tagged, &linked] {
             fs::write(file, &bytes).unwrap();
@@ -3448,7 +3493,7 @@ mod tests {
         let before = ino(&linked);
         assert_eq!(store.ingest_file(&linked, &sha).unwrap(), Method::Copy);
         assert_eq!(ino(&linked), before);
-        assert!(fs::read_dir(dir.join("store/v1/tmp")).unwrap().next().is_none());
+        assert!(fs::read_dir(dir.join("store/v2/tmp")).unwrap().next().is_none());
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -3458,7 +3503,7 @@ mod tests {
         let dir = test_dir("linux-stage");
         let store = Store::open(&dir.join("store")).unwrap();
         let bytes = noise(256 * 1024, 7);
-        let sha = sha256::hex_of(&bytes);
+        let sha = hash::hex_of(&bytes);
         let src = dir.join("built");
         fs::write(&src, &bytes).unwrap();
         store.ingest_file(&src, &sha).unwrap();
@@ -3484,7 +3529,7 @@ mod tests {
         let dir = test_dir("reclone");
         let store = Store::open(&dir.join("store")).unwrap();
         let bytes = vec![b'a'; 64 * 1024];
-        let sha = sha256::hex_of(&bytes);
+        let sha = hash::hex_of(&bytes);
         let first = dir.join("first");
         let second = dir.join("second");
         fs::write(&first, &bytes).unwrap();
@@ -3592,6 +3637,58 @@ mod tests {
         strict.ingest_hashed_file(&src, &hashed).unwrap();
         assert_eq!(strict.read_blob(hashed.sha()).unwrap(), payload);
 
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn gc_reclaims_legacy_v1_directory_safely() {
+        let dir = test_dir("gc-legacy-v1");
+        let root = dir.join("store");
+        let store = Store::open(&root).unwrap();
+        let old_blob = root.join("v1/blobs/ab/old");
+        let fresh_blob = root.join("v1/blobs/cd/fresh");
+        fs::create_dir_all(old_blob.parent().unwrap()).unwrap();
+        fs::create_dir_all(fresh_blob.parent().unwrap()).unwrap();
+        fs::write(&old_blob, b"ancient legacy bytes").unwrap();
+        fs::write(&fresh_blob, b"recent legacy bytes").unwrap();
+        let ancient = SystemTime::now() - Duration::from_secs(60 * 86400);
+        fs::File::options().write(true).open(&old_blob).unwrap().set_modified(ancient).unwrap();
+
+        let aged = store.gc(&GcOpts {
+            older_than: Some(Duration::from_secs(30 * 86400)),
+            max_bytes: None,
+            all: false,
+            blob_grace: Duration::from_secs(3600),
+        });
+        assert!(!old_blob.exists(), "expired legacy v1 file should be removed");
+        assert!(fresh_blob.exists(), "recent legacy v1 file should remain until aged out or --all");
+        assert_eq!(aged.bytes_freed, b"ancient legacy bytes".len() as u64);
+
+        let all = store.gc(&GcOpts {
+            older_than: None,
+            max_bytes: None,
+            all: true,
+            blob_grace: Duration::ZERO,
+        });
+        assert!(!root.join("v1").exists(), "legacy v1 directory should be removed on --all");
+        assert_eq!(all.bytes_freed, b"recent legacy bytes".len() as u64);
+
+        // A symlinked `v1` must never be traversed by gc.
+        #[cfg(unix)]
+        {
+            let outside = dir.join("outside");
+            fs::create_dir_all(&outside).unwrap();
+            let victim = outside.join("keep");
+            fs::write(&victim, b"precious").unwrap();
+            std::os::unix::fs::symlink(&outside, root.join("v1")).unwrap();
+            let _ = store.gc(&GcOpts {
+                older_than: None,
+                max_bytes: None,
+                all: true,
+                blob_grace: Duration::ZERO,
+            });
+            assert!(victim.exists(), "gc must never follow a symlinked v1");
+        }
         fs::remove_dir_all(dir).unwrap();
     }
 
@@ -3978,7 +4075,7 @@ mod tests {
         assert_eq!(fs::read(&dst).unwrap(), bytes);
 
         let store = Store::open(&dir.join("store")).unwrap();
-        let sha = sha256::hex_of(&bytes);
+        let sha = hash::hex_of(&bytes);
         assert_eq!(store.ingest_file(&src, &sha).unwrap(), Method::Copy);
         for name in ["libx.rlib", "x.dll"] {
             assert_eq!(materialize(&store, &sha, &dir.join(name), false).unwrap(), Method::Copy);
@@ -4061,7 +4158,7 @@ mod tests {
         let Some(dir) = block_clone_dir("win-store-clone") else { return };
         let store = Store::open(&dir.join("store")).unwrap();
         let bytes = pattern(256 * 1024 + 9, 11);
-        let sha = sha256::hex_of(&bytes);
+        let sha = hash::hex_of(&bytes);
         let out = dir.join("target/debug/deps/libx.rlib");
         fs::create_dir_all(out.parent().unwrap()).unwrap();
         fs::write(&out, &bytes).unwrap();
@@ -4084,7 +4181,7 @@ mod tests {
         if block_clone::path_volume(&elsewhere).is_some_and(|(_, shares)| !shares) {
             let other = pattern(70_000, 12);
             fs::write(elsewhere.join("liby.rlib"), &other).unwrap();
-            assert_eq!(store.ingest_file(&elsewhere.join("liby.rlib"), &sha256::hex_of(&other)).unwrap(), Method::Copy);
+            assert_eq!(store.ingest_file(&elsewhere.join("liby.rlib"), &hash::hex_of(&other)).unwrap(), Method::Copy);
             assert_eq!(materialize(&store, &sha, &elsewhere.join("x.dll"), false).unwrap(), Method::Copy);
             assert_eq!(fs::read(elsewhere.join("x.dll")).unwrap(), bytes);
         }
@@ -4137,7 +4234,7 @@ mod tests {
         for i in 0..3u8 {
             let file = project.join(format!("out{i}"));
             fs::write(&file, [i; 100]).unwrap();
-            assert_eq!(store.ingest_file(&file, &sha256::hex_of(&[i; 100])).unwrap(), Method::Copy);
+            assert_eq!(store.ingest_file(&file, &hash::hex_of(&[i; 100])).unwrap(), Method::Copy);
         }
         let _ = session;
         let _ = fs::remove_dir_all(&project);

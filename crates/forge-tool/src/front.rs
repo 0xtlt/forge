@@ -27,7 +27,7 @@ use std::time::{Duration, SystemTime};
 use crate::install::Json;
 use crate::power::{self, Budget, Host, JobSettings, Jobs, Machine, Mode};
 use crate::scheduler;
-use crate::sha256::Sha256;
+use crate::hash::{self, Hasher};
 use crate::store::{self, GcOpts, Store, human};
 use crate::wrapper::{FORGE_TARGETS, HOST_TARGET};
 
@@ -859,7 +859,7 @@ fn tool_version(tool: &Path, name: &str, valid: fn(&str) -> bool) -> Option<Stri
     // renamed over this one can have the same length and time (written in
     // the same clock tick): its inode and change time tell them apart.
     let md = fs::metadata(tool).ok()?;
-    let mut h = Sha256::new();
+    let mut h = Hasher::derive_key("forge store v2 tool version");
     h.field(tool.as_os_str().as_encoded_bytes());
     h.field(format!("{} {:?} {:?}", md.len(), md.modified().ok(), md.permissions()));
     #[cfg(unix)]
@@ -1252,12 +1252,7 @@ fn scan_plugin_driver(data: &[u8]) -> Option<String> {
 fn plugin_meta_key(canon: &Path, md: &fs::Metadata) -> Option<String> {
     #[cfg(unix)]
     {
-        let mut h = Sha256::new();
-        h.field("forge-plugin-meta-v2");
-        #[cfg(target_arch = "x86_64")]
-        h.field("blake3");
-        #[cfg(not(target_arch = "x86_64"))]
-        h.field("sha256");
+        let mut h = Hasher::derive_key("forge store v2 plugin meta");
         h.field(canon.as_os_str().as_encoded_bytes());
         h.field(md.dev().to_string());
         h.field(md.ino().to_string());
@@ -1274,25 +1269,11 @@ fn plugin_meta_key(canon: &Path, md: &fs::Metadata) -> Option<String> {
 }
 
 fn valid_plugin_digest(digest: &str) -> bool {
-    #[cfg(target_arch = "x86_64")]
-    {
-        digest.strip_prefix("blake3-").is_some_and(|hex| hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit()))
-    }
-    #[cfg(not(target_arch = "x86_64"))]
-    {
-        digest.len() == 64 && digest.bytes().all(|b| b.is_ascii_hexdigit())
-    }
+    digest.strip_prefix("blake3-").is_some_and(|hex| hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
 fn compute_plugin_digest(data: &[u8]) -> String {
-    #[cfg(target_arch = "x86_64")]
-    {
-        format!("blake3-{}", blake3::hash(data).to_hex())
-    }
-    #[cfg(not(target_arch = "x86_64"))]
-    {
-        crate::sha256::hex_of(data)
-    }
+    format!("blake3-{}", hash::hex_of(data))
 }
 
 type PluginInfoMap = HashMap<String, (Option<String>, String)>;
@@ -2312,8 +2293,7 @@ fn compilation_config<'a>(
             vars.remove(name);
         }
     }
-    let mut h = Sha256::new();
-    h.field("forge-cargo-config-v3");
+    let mut h = Hasher::derive_key("forge store v2 cargo config");
     for &name in SETTINGS {
         h.field(name);
         h.field(vars.get(name).and_then(|v| v.to_str()).unwrap_or_default());
@@ -2716,11 +2696,10 @@ fn publishes_rlib(parsed: &CargoArgs, toolchain: &Toolchain, dir: &Path, manifes
 fn eager_note_path(cmd: &Command, store_root: &Path) -> Option<PathBuf> {
     let backend = cmd.get_envs().find(|(k, _)| *k == "__FORGE_BACKEND_ID")?.1?.to_owned();
     let cwd = std::env::current_dir().ok()?;
-    let mut h = Sha256::new();
-    h.field("forge-eager-libs");
+    let mut h = Hasher::derive_key("forge store v2 eager libs");
     h.field(backend.to_string_lossy().as_bytes());
     h.field(cwd.to_string_lossy().as_bytes());
-    Some(store_root.join("v1/eager").join(h.hex()))
+    Some(store_root.join(store::STORE_VERSION).join("eager").join(h.hex()))
 }
 
 /// The configuration id of the build `cmd` runs: from the effective
@@ -4026,7 +4005,7 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, install_bins: bool) -> CargoRun
         }
     }
 
-    let mut rustc_id = Sha256::new();
+    let mut rustc_id = Hasher::derive_key("forge store v2 rustc id");
     rustc_id.field(&tc.version);
     rustc_id.field(tc.rustc.as_os_str().as_encoded_bytes());
     let rustc_id = rustc_id.hex();
@@ -4793,13 +4772,14 @@ pub fn store_cmd(args: &[String]) -> i32 {
             let stores = [stores, vec![("C/C++ objects", crate::native_objects::default_root())]].concat();
             let (mut problems, mut moved, mut gone, mut left) = (0, 0, 0, 0);
             for (what, root) in stores {
-                // A `v1` that is a link (even a dangling one) is a problem
+                // A version dir that is a link (even a dangling one) is a problem
                 // `verify` reports, not an empty store. Only skip NotFound;
                 // permission or I/O errors must fail the audit.
-                match fs::symlink_metadata(root.join("v1")) {
+                let version_dir = root.join(store::STORE_VERSION);
+                match fs::symlink_metadata(&version_dir) {
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
                     Err(e) => {
-                        eprintln!("forge: cannot inspect {}: {e}", root.join("v1").display());
+                        eprintln!("forge: cannot inspect {}: {e}", version_dir.display());
                         problems += 1;
                         continue;
                     }
@@ -5598,7 +5578,7 @@ mod tests {
         let key = |pairs: &[(&str, &str)]| compilation_config(pairs.iter().map(|(k, v)| (k.into(), v.into())), std::iter::empty());
         let base = [("__FORGE_BACKEND_ID", "forge:old"), ("FORGE_LTO", "auto")];
         assert_eq!(key(&base), key(&[base[1], base[0]]));
-        assert_eq!(key(&base), "a0450b77a71eaa03f8e87cb330b5021d185982be1691c29de563d2cc9f58f296");
+        assert_eq!(key(&base), "ce95a3b88e4b188056a04f4bbbea7238b633b0a5c89090479434e9a0dea4dbe9");
         for extra in [
             ("__FORGE_BACKEND_ID", "forge:new"),
             ("__FORGE_UNWIND", "1"),

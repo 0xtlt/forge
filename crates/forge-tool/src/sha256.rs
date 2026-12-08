@@ -1,5 +1,7 @@
-//! SHA-256, used for every key and content address in the build store.
+//! SHA-256 for external checksums (`dist` `SHA256SUMS`, `self-update`) and
+//! deterministic SBOM UUIDs.
 //!
+//! Forge's internal build store and cache keys use BLAKE3 (see `hash.rs`).
 //! No dependency: a portable implementation plus ARMv8 SHA-2 and x86-64
 //! SHA-NI instructions when the CPU has them. Large one-shot hashes can use the
 //! operating system's CPU-dispatched SHA-256 implementation.
@@ -170,8 +172,6 @@ pub struct Sha256 {
     buf_len: usize,
     total: u64,
     soft: bool,
-    /// The fields hashed so far, when debugging a key (`FORGE_KEY_TRACE`).
-    pub trace: Option<String>,
 }
 
 impl Sha256 {
@@ -182,7 +182,6 @@ impl Sha256 {
             buf_len: 0,
             total: 0,
             soft: false,
-            trace: None,
         }
     }
 
@@ -208,30 +207,6 @@ impl Sha256 {
         self.buf_len = rest.len();
     }
 
-    /// A length-prefixed field: `field("ab") + field("c")` never collides
-    /// with `field("a") + field("bc")`.
-    pub fn field(&mut self, data: impl AsRef<[u8]>) {
-        let data = data.as_ref();
-        if let Some(t) = &mut self.trace {
-            t.push_str(&String::from_utf8_lossy(data));
-            t.push('\n');
-        }
-        let len = (data.len() as u64).to_le_bytes();
-        let start = self.buf_len;
-        // Most fields fit in the pending block. Copy the header and value
-        // together without running the streaming update path twice.
-        if data.len() < 56usize.saturating_sub(start) {
-            let end = start + len.len() + data.len();
-            self.buf[start..start + len.len()].copy_from_slice(&len);
-            self.buf[start + len.len()..end].copy_from_slice(data);
-            self.buf_len = end;
-            self.total += (len.len() + data.len()) as u64;
-            return;
-        }
-        self.update(&len);
-        self.update(data);
-    }
-
     pub fn finish(mut self) -> [u8; 32] {
         let bits = self.total.wrapping_mul(8);
         let mut pad = [0u8; 72];
@@ -245,10 +220,6 @@ impl Sha256 {
             out[4 * i..4 * i + 4].copy_from_slice(&s.to_be_bytes());
         }
         out
-    }
-
-    pub fn hex(self) -> String {
-        hex(&self.finish())
     }
 }
 
@@ -339,7 +310,7 @@ mod tests {
         let million_a = vec![b'a'; 1_000_000];
         let mut streaming = Sha256::new();
         streaming.update(&million_a);
-        assert_eq!(streaming.hex(), "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0");
+        assert_eq!(hex(&streaming.finish()), "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0");
         assert_eq!(hex_of(&million_a), "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0");
     }
 
@@ -356,43 +327,14 @@ mod tests {
             split.update(&data[..len / 3]);
             split.update(&data[len / 3..len]);
             let whole = hex_of(&data[..len]);
-            assert_eq!(soft.hex(), whole, "len {len}");
-            assert_eq!(hw.hex(), whole, "hw, len {len}");
-            assert_eq!(split.hex(), whole, "split, len {len}");
-        }
-    }
-
-    #[test]
-    fn fields_are_length_prefixed() {
-        let mut a = Sha256::new();
-        a.field("ab");
-        a.field("c");
-        let mut b = Sha256::new();
-        b.field("a");
-        b.field("bc");
-        assert_ne!(a.hex(), b.hex());
-    }
-
-    #[test]
-    fn fields_match_the_wire_bytes_across_block_boundaries() {
-        let data = [0xab; 129];
-        for start in 0..64 {
-            for len in [0, 1, 7, 8, 47, 48, 55, 56, 57, 63, 64, 65, 129] {
-                let mut h = Sha256::new();
-                h.update(&data[..start]);
-                h.field(&data[..len]);
-                h.field("tail");
-                let mut wire = data[..start].to_vec();
-                wire.extend_from_slice(&(len as u64).to_le_bytes());
-                wire.extend_from_slice(&data[..len]);
-                wire.extend_from_slice(&4u64.to_le_bytes());
-                wire.extend_from_slice(b"tail");
-                let expected = hex_of(&wire);
-                assert_eq!(h.hex(), expected, "start={start}, len={len}");
-                assert!(matches(&wire, &expected));
-                assert!(!matches(&wire[..wire.len() - 1], &expected));
-                assert!(!matches(&wire, &expected[..63]));
+            assert_eq!(hex(&soft.finish()), whole, "len {len}");
+            assert_eq!(hex(&hw.finish()), whole, "hw, len {len}");
+            assert_eq!(hex(&split.finish()), whole, "split, len {len}");
+            assert!(matches(&data[..len], &whole), "matches, len {len}");
+            if len > 0 {
+                assert!(!matches(&data[..len - 1], &whole));
             }
+            assert!(!matches(&data[..len], &whole[..63]));
         }
     }
 }

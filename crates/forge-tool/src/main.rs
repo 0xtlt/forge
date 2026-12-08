@@ -47,6 +47,7 @@ mod framework;
 mod front;
 #[cfg(test)]
 mod fuzz;
+mod hash;
 mod install;
 #[cfg(unix)]
 mod native_cache;
