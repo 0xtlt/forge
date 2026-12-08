@@ -486,6 +486,26 @@ fn unused_checks_dependencies_inherited_by_implicit_workspace_members() {
 }
 
 #[test]
+fn unused_and_outdated_show_manifests_without_verbatim_prefixes() {
+    let f = Fixture::new("plain-paths");
+    let manifest = f.write("proj/Cargo.toml", "[package]\nname = \"proj\"\nversion = \"0.1.0\"\n[dependencies]\nanyhow = \"1\"\n");
+    f.write("proj/src/lib.rs", "pub fn f() {}\n");
+    // What the user would type: no `\\?\` (Windows `canonicalize` adds it).
+    let plain = manifest.display().to_string().replace(r"\\?\", "");
+    let out = f.forge("proj", &["unused", "--json"], &[]);
+    let j = json(&out);
+    assert_eq!(j["packages"][0]["manifest"], plain.as_str());
+    assert_eq!(j["packages"][0]["unused"][0]["manifest"], plain.as_str());
+
+    f.write("proj/Cargo.toml", "[package\n");
+    for cmd in ["unused", "outdated"] {
+        let out = f.forge("proj", &[cmd], &[]);
+        assert_eq!(out.code, 2, "{}", out.stderr);
+        assert!(out.stderr.contains(&format!("{plain}: TOML parse error")), "{}", out.stderr);
+    }
+}
+
+#[test]
 fn unused_is_quiet_when_everything_is_used() {
     let f = unused_fixture("clean");
     let out = f.forge("ws", &["unused", "--manifest-path", "crates/lib/Cargo.toml"], &[]);
