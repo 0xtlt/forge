@@ -1695,11 +1695,20 @@ impl StoreConfig {
 
 /// Opens and reads `$FORGE_HOME/config.toml` if it exists, verifying on Unix
 /// that its parent directory (`$FORGE_HOME`) is owned by `geteuid()` and not
-/// group- or world-writable (`mode & 0o022 == 0`), and that `config.toml` is a
+/// writable by other users (by everyone, or by a group other than root's or
+/// this user's private group: see `trust.rs`), and that `config.toml` is a
 /// regular file (opened with `O_NOFOLLOW | O_NONBLOCK`), has `nlink() == 1`
-/// (not hardlinked), is owned by `geteuid()`, and is not group- or
-/// world-writable (`mode & 0o022 == 0`).
+/// (not hardlinked), is owned by `geteuid()`, and is not writable by other
+/// users either.
 pub fn read_trusted_config(path: &Path) -> Result<Option<String>, String> {
+    #[cfg(unix)]
+    return read_trusted_config_for(path, crate::trust::Writers::current());
+    #[cfg(not(unix))]
+    read_trusted_config_for(path)
+}
+
+/// [`read_trusted_config`] by the rules of `writers`.
+fn read_trusted_config_for(path: &Path, #[cfg(unix)] writers: &crate::trust::Writers) -> Result<Option<String>, String> {
     let mut options = fs::File::options();
     options.read(true);
     #[cfg(unix)]
@@ -1723,8 +1732,7 @@ pub fn read_trusted_config(path: &Path) -> Result<Option<String>, String> {
     }
     #[cfg(unix)]
     {
-        // SAFETY: `geteuid` has no preconditions and cannot fail.
-        let euid = unsafe { libc::geteuid() };
+        let euid = writers.euid;
         let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
         let dir_md = fs::metadata(parent).map_err(|e| format!("cannot inspect {}: {e}", parent.display()))?;
         if dir_md.uid() != euid {
@@ -1736,7 +1744,7 @@ pub fn read_trusted_config(path: &Path) -> Result<Option<String>, String> {
             ));
         }
         let dir_mode = dir_md.mode() & 0o7777;
-        if dir_mode & 0o022 != 0 {
+        if writers.others_can_write(dir_mode, dir_md.gid()) {
             return Err(format!(
                 "ignoring {}: directory {} is group- or world-writable (mode {:04o}; fix with `chmod 700 {}`)",
                 path.display(),
@@ -1760,7 +1768,7 @@ pub fn read_trusted_config(path: &Path) -> Result<Option<String>, String> {
             ));
         }
         let mode = md.mode() & 0o7777;
-        if mode & 0o022 != 0 {
+        if writers.others_can_write(mode, md.gid()) {
             return Err(format!(
                 "ignoring {}: group- or world-writable (mode {:04o}; fix with `chmod 600 {}`)",
                 path.display(),
@@ -5902,12 +5910,22 @@ mod tests {
         fs::set_permissions(&file, fs::Permissions::from_mode(0o644)).unwrap();
         assert_eq!(resolve_root_with_env(&home, &project, None).source, StoreSource::GlobalConfig);
 
-        // Group- or world-writable modes on config.toml are refused safely.
+        // Group- or world-writable modes on config.toml are refused safely,
+        // unless only the user's private group can write. (No group is
+        // trusted for the refusals: the test's group may be gid 0, as root
+        // or on macOS under `/tmp`, which may write.)
+        let euid = unsafe { libc::geteuid() };
+        let gid = fs::metadata(&file).unwrap().gid();
+        let no_group = crate::trust::Writers { groups: Vec::new(), ..crate::trust::Writers::strict(euid) };
+        let private = crate::trust::Writers { groups: vec![0, gid], ..no_group.clone() };
         for bad_mode in [0o664, 0o666, 0o620, 0o602, 0o622] {
             fs::set_permissions(&file, fs::Permissions::from_mode(bad_mode)).unwrap();
-            assert!(read_trusted_config(&file).is_err(), "mode {:04o} must be rejected", bad_mode);
-            let fallback = resolve_root_with_env(&home, &project, None);
-            assert_eq!(fallback, ResolvedStore { path: home.join("store"), source: StoreSource::Default });
+            assert!(read_trusted_config_for(&file, &no_group).is_err(), "mode {:04o} must be rejected", bad_mode);
+            assert_eq!(read_trusted_config_for(&file, &private).is_ok(), bad_mode & 0o002 == 0, "mode {bad_mode:04o}");
+            if bad_mode & 0o002 != 0 {
+                let fallback = resolve_root_with_env(&home, &project, None);
+                assert_eq!(fallback, ResolvedStore { path: home.join("store"), source: StoreSource::Default });
+            }
         }
         fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
 
@@ -5922,15 +5940,19 @@ mod tests {
         fs::remove_file(&hardlink).unwrap();
         assert_eq!(resolve_root_with_env(&home, &project, None).source, StoreSource::GlobalConfig);
 
-        // Group- or world-writable $FORGE_HOME directory (e.g. 0777, 0775) is refused safely.
+        // Group- or world-writable $FORGE_HOME directory (e.g. 0777, 0775) is
+        // refused safely, unless only the user's private group can write.
         for bad_dir_mode in [0o777, 0o775, 0o720, 0o702] {
             fs::set_permissions(&home, fs::Permissions::from_mode(bad_dir_mode)).unwrap();
-            let err = read_trusted_config(&file).unwrap_err();
+            let err = read_trusted_config_for(&file, &no_group).unwrap_err();
             assert!(err.contains("group- or world-writable"), "dir mode {:04o}: {err}", bad_dir_mode);
-            assert_eq!(
-                resolve_root_with_env(&home, &project, None),
-                ResolvedStore { path: home.join("store"), source: StoreSource::Default }
-            );
+            assert_eq!(read_trusted_config_for(&file, &private).is_ok(), bad_dir_mode & 0o002 == 0, "dir mode {bad_dir_mode:04o}");
+            if bad_dir_mode & 0o002 != 0 {
+                assert_eq!(
+                    resolve_root_with_env(&home, &project, None),
+                    ResolvedStore { path: home.join("store"), source: StoreSource::Default }
+                );
+            }
         }
         fs::set_permissions(&home, fs::Permissions::from_mode(0o700)).unwrap();
         assert_eq!(resolve_root_with_env(&home, &project, None).source, StoreSource::GlobalConfig);

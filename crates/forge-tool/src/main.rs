@@ -63,6 +63,8 @@ mod size;
 mod store;
 mod test_runner;
 mod timings;
+#[cfg(unix)]
+mod trust;
 mod watch;
 #[cfg(unix)]
 mod worktree;

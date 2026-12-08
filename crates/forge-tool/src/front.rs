@@ -1472,14 +1472,14 @@ pub(crate) fn allow_untrusted_plugin() -> bool {
 /// must belong to this user or to root, and must not be writable by others:
 /// by every user (a sticky directory like `/tmp` excepted, where only an
 /// entry's owner can rename it) or by a group other users can be in (only
-/// root's group and this user's private group are trusted). Anything that
-/// cannot be inspected is untrusted. Load the returned path, not `path`: no
-/// one else can change what it leads to.
+/// root's group and this user's private group are trusted). Inside a user
+/// namespace, the directories above the home directory may belong to the
+/// owner unmapped files show as (see `trust.rs`). Anything that cannot be
+/// inspected is untrusted. Load the returned path, not `path`: no one else
+/// can change what it leads to.
 #[cfg(unix)]
 pub(crate) fn trusted_plugin(path: &Path) -> Result<PathBuf, String> {
-    // SAFETY: neither call has preconditions or can fail.
-    let euid = unsafe { libc::geteuid() };
-    resolve_trusted(path, false, euid, &|gid| gid == 0)
+    resolve_trusted(path, false, crate::trust::Writers::current())
         .map_err(|why| format!("the Forge plugin is untrusted: {why}"))
 }
 
@@ -1498,9 +1498,7 @@ pub(crate) fn untrusted_plugin(path: &Path) -> Option<String> {
 /// the resolved trusted path (the rules of [`trusted_plugin`]).
 #[cfg(unix)]
 pub(crate) fn trusted_dir(dir: &Path) -> Result<PathBuf, String> {
-    // SAFETY: as in `trusted_plugin`.
-    let euid = unsafe { libc::geteuid() };
-    resolve_trusted(dir, true, euid, &|gid| gid == 0)
+    resolve_trusted(dir, true, crate::trust::Writers::current())
 }
 
 #[cfg(not(unix))]
@@ -1515,21 +1513,21 @@ pub(crate) fn untrusted_dir(dir: &Path) -> Option<String> {
     trusted_dir(dir).err()
 }
 
-/// [`trusted_plugin`] (`want_dir`: of a directory) for the user `euid`,
-/// `trusted_group` saying which groups may write.
+/// [`trusted_plugin`] (`want_dir`: of a directory) by the rules of `writers`.
 #[cfg(unix)]
-fn resolve_trusted(path: &Path, want_dir: bool, euid: u32, trusted_group: &dyn Fn(u32) -> bool) -> Result<PathBuf, String> {
+fn resolve_trusted(path: &Path, want_dir: bool, writers: &crate::trust::Writers) -> Result<PathBuf, String> {
     use std::path::Component;
     let check = |p: &Path, md: &fs::Metadata| -> Result<(), String> {
         let mode = md.mode();
         let dir = md.is_dir();
         let sticky = dir && mode & 0o1000 != 0;
         let what = if dir { "the directory " } else { "" };
-        if md.uid() != euid && md.uid() != 0 {
-            Err(format!("{what}{} belongs to another user (uid {})", p.display(), md.uid()))
+        if !writers.owner(p, md.uid()) {
+            let outside = if writers.unmapped.as_ref().is_some_and(|u| u.uid == md.uid()) { " outside this user namespace" } else { "" };
+            Err(format!("{what}{} belongs to another user{outside} (uid {})", p.display(), md.uid()))
         } else if mode & 0o002 != 0 && !sticky {
             Err(format!("{what}{} is writable by every user (mode {:o})", p.display(), mode & 0o7777))
-        } else if mode & 0o020 != 0 && !sticky && !trusted_group(md.gid()) {
+        } else if mode & 0o020 != 0 && !sticky && !writers.group(md.gid()) {
             Err(format!("{what}{} is writable by group {}, which other users can be in (mode {:o})", p.display(), md.gid(), mode & 0o7777))
         } else {
             Ok(())
@@ -1577,7 +1575,7 @@ fn resolve_trusted(path: &Path, want_dir: bool, euid: u32, trusted_group: &dyn F
                     // Even in a sticky directory, another user can create a
                     // symlink pointing anywhere; only trust links owned by
                     // this user or root.
-                    if md.uid() != euid && md.uid() != 0 {
+                    if !writers.owner(&next, md.uid()) {
                         return Err(format!("symbolic link {} belongs to another user (uid {})", next.display(), md.uid()));
                     }
                     links += 1;
@@ -5371,16 +5369,17 @@ mod tests {
         let md = fs::metadata(&dir).unwrap();
         let (uid, gid) = (md.uid(), md.gid());
         // The test's group stands for this user's private group.
-        let own_group = |g: u32| g == gid || g == 0;
-        let check = |path: &Path| resolve_trusted(path, false, uid, &own_group).err();
+        let own_group = crate::trust::Writers { euid: uid, groups: vec![0, gid], unmapped: None };
+        let check = |path: &Path| resolve_trusted(path, false, &own_group).err();
         let chmod = |path: &Path, mode| fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
         let plugin = dir.join(PLUGIN);
         fs::write(&plugin, "plugin").unwrap();
         chmod(&plugin, 0o644);
         assert_eq!(check(&plugin), None);
-        assert_eq!(resolve_trusted(&plugin, false, uid, &own_group), Ok(plugin.clone()));
+        assert_eq!(resolve_trusted(&plugin, false, &own_group), Ok(plugin.clone()));
         if uid != 0 {
-            assert!(resolve_trusted(&plugin, false, uid + 1, &own_group).unwrap_err().contains("belongs to another user"));
+            let other = crate::trust::Writers { euid: uid + 1, ..own_group.clone() };
+            assert!(resolve_trusted(&plugin, false, &other).unwrap_err().contains("belongs to another user"));
         }
         chmod(&plugin, 0o666);
         assert!(check(&plugin).unwrap().contains("writable by every user"));
@@ -5388,7 +5387,7 @@ mod tests {
         // `staff`) or another group may not.
         chmod(&plugin, 0o664);
         assert_eq!(check(&plugin), None);
-        assert!(resolve_trusted(&plugin, false, uid, &|g| g == 0).unwrap_err().contains("writable by group"));
+        assert!(resolve_trusted(&plugin, false, &crate::trust::Writers::strict(uid)).unwrap_err().contains("writable by group"));
         chmod(&plugin, 0o644);
         // A directory above it that everyone can write to, unless it is sticky.
         chmod(&dir, 0o777);
@@ -5421,13 +5420,31 @@ mod tests {
         // path, which is what rustc gets.
         chmod(&open, 0o755);
         std::os::unix::fs::symlink(format!("open/../open/sub/{PLUGIN}"), dir.join("relative")).unwrap();
-        assert_eq!(resolve_trusted(&dir.join("relative"), false, uid, &own_group), Ok(sub.join(PLUGIN)));
+        assert_eq!(resolve_trusted(&dir.join("relative"), false, &own_group), Ok(sub.join(PLUGIN)));
         // What cannot be inspected is not trusted.
         assert!(check(&dir.join("missing")).unwrap().contains("cannot inspect"));
         std::os::unix::fs::symlink("loop", dir.join("loop")).unwrap();
         assert!(check(&dir.join("loop")).unwrap().contains("too many symbolic links"));
         assert!(check(&dir).unwrap().contains("not a regular file"));
-        assert_eq!(resolve_trusted(&dir, true, uid, &own_group), Ok(dir.clone()));
+        assert_eq!(resolve_trusted(&dir, true, &own_group), Ok(dir.clone()));
+        // In a user namespace, the directories above home may belong to
+        // the unmapped owner; nothing else may. (This user stands for it.)
+        if uid != 0 {
+            let above_home = dir.ancestors().skip(1).map(Path::to_path_buf).collect();
+            let sandbox = crate::trust::Writers {
+                euid: uid + 1,
+                unmapped: Some(crate::trust::Unmapped { uid, above_home }),
+                ..own_group.clone()
+            };
+            let err = resolve_trusted(&plugin, false, &sandbox).unwrap_err();
+            assert!(err.contains(&format!("the directory {} belongs to another user outside this user namespace", dir.display())), "{err}");
+            let above_dir = crate::trust::Writers {
+                unmapped: Some(crate::trust::Unmapped { uid, above_home: dir.ancestors().map(Path::to_path_buf).collect() }),
+                ..sandbox.clone()
+            };
+            assert!(resolve_trusted(&plugin, false, &above_dir).unwrap_err().contains(&format!("{} belongs to another user", plugin.display())));
+            assert_eq!(resolve_trusted(&dir, true, &above_dir), Ok(dir.clone()));
+        }
         fs::remove_dir_all(dir).unwrap();
     }
 
@@ -5451,7 +5468,8 @@ mod tests {
         fs::remove_dir_all(dir).unwrap();
         if let Some(home) = std::env::home_dir() {
             // CI homes can be anything; only check one that looks private.
-            if fs::metadata(&home).is_ok_and(|md| md.uid() == unsafe { libc::geteuid() } && md.mode() & 0o022 == 0) {
+            let writers = crate::trust::Writers::current();
+            if fs::metadata(&home).is_ok_and(|md| md.uid() == writers.euid && !writers.others_can_write(md.mode(), md.gid())) {
                 assert_eq!(untrusted_dir(&home), None);
             }
         }
