@@ -3592,6 +3592,8 @@ impl Unit<'_> {
         {
             return Err("messages or dep-info embed the workspace path");
         }
+        // Until the manifest names them, `gc` must not take the files.
+        let _lock = self.store.write_lock().map_err(io)?;
         let mut method = Method::Clone;
         for (path, o) in &outputs {
             if self.store.ingest_file(path, &o.sha).map_err(io)? == Method::Copy {

@@ -1660,6 +1660,32 @@ impl Store {
         self.root.join("lto")
     }
 
+    /// Held shared by a writer from the first file it adds for a unit until
+    /// the unit's manifest is in place, and exclusively by [`Store::gc`]:
+    /// while `gc` holds it, a file no manifest names belongs to no build.
+    pub fn write_lock(&self) -> io::Result<fs::File> {
+        self.lock(false)
+    }
+
+    fn lock(&self, exclusive: bool) -> io::Result<fs::File> {
+        let path = self.root.join("gc.lock");
+        let mut options = fs::File::options();
+        options.read(true).write(true).create(true);
+        #[cfg(unix)]
+        {
+            // A FIFO planted here must not hang the open: it fails the check
+            // below. (`flock` blocks or not by its own flag, not this one.)
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        }
+        let file = self.with_store_parent(&path, || options.open(&path))?;
+        if !file.metadata()?.is_file() {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "the store's lock is not a regular file"));
+        }
+        if exclusive { file.lock()? } else { file.lock_shared()? }
+        Ok(file)
+    }
+
     fn tmp_path(&self) -> PathBuf {
         let n = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
         self.root.join("tmp").join(format!("{}-{n}", std::process::id()))
@@ -1784,20 +1810,11 @@ impl Store {
             let _ = file;
             false
         };
-        let (method, file) = if shared {
-            (Method::Clone, open_regular(blob).ok())
-        } else {
-            let file = read_verified_file(blob, sha, src.len(), &mut Vec::new())?;
-            (Method::Copy, Some(file))
-        };
-        // Keep a verified entry out of reach of a concurrent `gc` sweep.
-        // Windows only sets times through a handle opened for writing.
-        #[cfg(windows)]
-        let file = file.and_then(|_| fs::File::options().write(true).open(blob).ok());
-        if let Some(file) = file {
-            let _ = file.set_modified(SystemTime::now());
+        if shared {
+            return Ok(Method::Clone);
         }
-        Ok(method)
+        read_verified_file(blob, sha, src.len(), &mut Vec::new())?;
+        Ok(Method::Copy)
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -2277,14 +2294,17 @@ impl Store {
     }
 
     /// Prunes unit manifests by age / total size, then deletes the blobs no
-    /// remaining manifest refers to.
-    pub fn gc(&self, opts: &GcOpts) -> GcReport {
+    /// remaining manifest refers to, however new: it holds the store's lock
+    /// (see [`Store::write_lock`]), so none is a running build's yet.
+    pub fn gc(&self, opts: &GcOpts) -> io::Result<GcReport> {
         let now = SystemTime::now();
         let mut report = GcReport::default();
         // Never sweep through a `v1` that leads somewhere else.
-        if self.check_dirs(&self.root).is_err() {
-            return report;
+        self.check_dirs(&self.root)?;
+        if fs::symlink_metadata(&self.root).is_err_and(|e| e.kind() == io::ErrorKind::NotFound) {
+            return Ok(report);
         }
+        let _lock = self.lock(true)?;
         let mut kept = Vec::new();
         for (path, len, mtime) in self.manifest_entries().filter_map(cache_file) {
             let age = now.duration_since(mtime).unwrap_or(Duration::ZERO);
@@ -2363,10 +2383,9 @@ impl Store {
         }
         report.units_kept = kept.len() as u64;
         let live: std::collections::HashSet<&str> = kept.iter().flat_map(|(_, _, _, blobs)| blobs.iter().map(String::as_str)).collect();
-        for (path, len, mtime) in self.all_blobs().filter_map(cache_file) {
+        for (path, len, _) in self.all_blobs().filter_map(cache_file) {
             let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-            let young = now.duration_since(mtime).unwrap_or(Duration::ZERO) < opts.blob_grace;
-            if live.contains(name) || (young && !opts.all) {
+            if live.contains(name) {
                 report.bytes_left += len;
                 continue;
             }
@@ -2382,11 +2401,7 @@ impl Store {
             let _ = fs::remove_dir(unit.path());
         }
         for entry in root_entries(&self.root.join("tmp")) {
-            let tmp = entry.path();
-            let old = fs::metadata(&tmp).and_then(|m| m.modified()).is_ok_and(|t| now.duration_since(t).unwrap_or(Duration::ZERO) >= opts.blob_grace);
-            if old || opts.all {
-                let _ = fs::remove_file(&tmp);
-            }
+            let _ = fs::remove_file(entry.path());
         }
         // Clean up LTO hints and temporary files by age.
         for dir in root_entries(&self.lto_dir()).into_iter().filter(is_directory) {
@@ -2423,7 +2438,7 @@ impl Store {
             let _ = fs::remove_dir_all(self.root.join("llvm-only"));
             let _ = fs::remove_file(self.root.join("stats.log"));
         }
-        report
+        Ok(report)
     }
 }
 
@@ -2497,9 +2512,6 @@ pub struct GcOpts {
     pub older_than: Option<Duration>,
     pub max_bytes: Option<u64>,
     pub all: bool,
-    /// Unreferenced blobs younger than this are kept: a running build may
-    /// be about to write the manifest that refers to them.
-    pub blob_grace: Duration,
 }
 
 /// What [`Store::verify`] found.
@@ -2788,9 +2800,12 @@ mod tests {
         let sha = store.ingest_bytes(b"fifo test").unwrap();
         let blob = store.blob_path(&sha);
         fs::remove_file(&blob).unwrap();
-        let c = std::ffi::CString::new(blob.as_os_str().as_bytes()).unwrap();
-        // SAFETY: `c` is a valid NUL-terminated path.
-        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+        let lock = store.root.join("gc.lock");
+        for fifo in [&blob, &lock] {
+            let c = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
+            // SAFETY: `c` is a valid NUL-terminated path.
+            assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+        }
         let (tx, rx) = mpsc::channel();
         let (out, copy) = (dir.join("out"), dir.join("copy"));
         let worker = {
@@ -2801,17 +2816,21 @@ mod tests {
                 let staged = store.stage_output(&output, out, &mut Vec::new()).map(drop);
                 let opened = open_regular(&blob).map(drop);
                 let copied = copy_new(&blob, &copy).map(drop);
-                tx.send((staged.is_err(), opened.unwrap_err().kind(), copied.unwrap_err().kind())).unwrap();
+                let locked = store.write_lock().map(drop);
+                tx.send((staged.is_err(), opened.unwrap_err().kind(), copied.unwrap_err().kind(), locked.unwrap_err().kind())).unwrap();
             })
         };
         let result = rx.recv_timeout(Duration::from_secs(10));
         if result.is_err() {
             // Unblock the stuck open before failing.
-            let _ = std::os::unix::fs::OpenOptionsExt::custom_flags(fs::File::options().write(true), libc::O_NONBLOCK).open(&blob);
+            for fifo in [&blob, &lock] {
+                let _ = std::os::unix::fs::OpenOptionsExt::custom_flags(fs::File::options().write(true), libc::O_NONBLOCK).open(fifo);
+            }
             panic!("reading a FIFO in the store hung");
         }
         worker.join().unwrap();
-        assert_eq!(result.unwrap(), (true, io::ErrorKind::InvalidData, io::ErrorKind::InvalidData));
+        let invalid = io::ErrorKind::InvalidData;
+        assert_eq!(result.unwrap(), (true, invalid, invalid, invalid));
         assert!(!out.exists() && !copy.exists());
         fs::remove_dir_all(dir).unwrap();
     }
@@ -2885,8 +2904,8 @@ mod tests {
         // The next build stores the unit again, and gc empties the quarantine.
         put(&store, &dir, &"b".repeat(64), &"2".repeat(64), "bad", b"bad output");
         assert_eq!(store.read_blob(&bad.outputs[0].sha).unwrap(), b"bad output");
-        let opts = GcOpts { older_than: None, max_bytes: None, all: true, blob_grace: Duration::ZERO };
-        store.gc(&opts);
+        let opts = GcOpts { older_than: None, max_bytes: None, all: true };
+        store.gc(&opts).unwrap();
         assert!(!store.quarantine_dir().exists());
         fs::remove_dir_all(dir).unwrap();
     }
@@ -3439,23 +3458,6 @@ mod tests {
     }
 
     #[test]
-    fn reusing_a_blob_refreshes_its_time() {
-        let dir = test_dir("reuse-touch");
-        let store = Store::open(&dir.join("store")).unwrap();
-        let first = put(&store, &dir, &"a".repeat(64), &"1".repeat(64), "first", b"same output");
-        let blob = store.blob_path(&first.outputs[0].sha);
-        let ancient = SystemTime::now() - Duration::from_secs(90 * 86400);
-        fs::File::options().write(true).open(&blob).unwrap().set_modified(ancient).unwrap();
-        // Another output with the same bytes shares the blob: a concurrent
-        // `gc` must see it as just used, not 90 days old.
-        fs::write(dir.join("second"), b"same output").unwrap();
-        store.ingest_file(&dir.join("second"), &first.outputs[0].sha).unwrap();
-        let age = SystemTime::now().duration_since(fs::metadata(&blob).unwrap().modified().unwrap()).unwrap_or_default();
-        assert!(age < Duration::from_secs(86400), "blob still looks {age:?} old");
-        fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
     fn gc_prunes_old_units_and_only_unreferenced_blobs() {
         let dir = test_dir("gc");
         let store = Store::open(&dir.join("store")).unwrap();
@@ -3467,8 +3469,8 @@ mod tests {
             let path = store.unit_dir(&k.repeat(64)).join((if k == "a" { "1" } else { "3" }).repeat(64));
             fs::File::options().write(true).open(path).unwrap().set_modified(ancient).unwrap();
         }
-        let opts = GcOpts { older_than: Some(Duration::from_secs(30 * 86400)), max_bytes: None, all: false, blob_grace: Duration::ZERO };
-        let r = store.gc(&opts);
+        let opts = GcOpts { older_than: Some(Duration::from_secs(30 * 86400)), max_bytes: None, all: false };
+        let r = store.gc(&opts).unwrap();
         assert_eq!((r.units_removed, r.units_kept), (2, 1));
         assert_eq!(r.blobs_removed, 1, "only the blob no live unit refers to");
         assert!(store.read_blob(&old.outputs[0].sha).is_err());
@@ -3477,23 +3479,23 @@ mod tests {
         assert!(store.manifests(&"a".repeat(64)).next().is_none());
         assert_eq!(store.manifests(&"b".repeat(64)).count(), 1);
         // Nothing to do the second time.
-        let r = store.gc(&opts);
+        let r = store.gc(&opts).unwrap();
         assert_eq!((r.units_removed, r.blobs_removed), (0, 0));
         // A size limit evicts least recently used units first.
         put(&store, &dir, &"d".repeat(64), &"4".repeat(64), "big", &[7u8; 4096]);
         store.touch(&store.unit_dir(&"d".repeat(64)).join("4".repeat(64)));
         let budget = 4096 + 8 + fs::metadata(store.unit_dir(&"d".repeat(64)).join("4".repeat(64))).unwrap().len();
-        let r = store.gc(&GcOpts { older_than: None, max_bytes: Some(budget), all: false, blob_grace: Duration::ZERO });
+        let r = store.gc(&GcOpts { older_than: None, max_bytes: Some(budget), all: false }).unwrap();
         assert_eq!((r.units_removed, r.units_kept), (1, 1));
         assert!(store.read_blob(&new.outputs[0].sha).is_err());
-        // The grace period protects blobs a running build has not linked yet.
+        // A file no unit names goes however new it is.
         let orphan = store.ingest_bytes(b"orphan").unwrap();
-        let r = store.gc(&GcOpts { older_than: None, max_bytes: None, all: false, blob_grace: Duration::from_secs(3600) });
-        assert_eq!(r.blobs_removed, 0);
+        let r = store.gc(&GcOpts { older_than: None, max_bytes: None, all: false }).unwrap();
+        assert_eq!(r.blobs_removed, 1);
         let status = store.status();
         assert_eq!(r.bytes_left, status.manifest_bytes + status.blob_bytes);
-        assert!(store.read_blob(&orphan).is_ok());
-        let r = store.gc(&GcOpts { older_than: None, max_bytes: None, all: true, blob_grace: Duration::ZERO });
+        assert!(store.read_blob(&orphan).is_err());
+        let r = store.gc(&GcOpts { older_than: None, max_bytes: None, all: true }).unwrap();
         assert_eq!(r.units_kept, 0);
         assert_eq!(r.bytes_left, 0);
         assert_eq!(store.status().blobs, 0);
@@ -3523,8 +3525,8 @@ mod tests {
         // Status includes objects and ordinary blobs, including diagnostics.
         assert_eq!(store.status().blob_bytes, 64 + 8 + 150 + 12 + 40);
         let budget = 112 + fs::metadata(&unit_path).unwrap().len();
-        let mut opts = GcOpts { older_than: None, max_bytes: Some(budget), all: false, blob_grace: Duration::ZERO };
-        let report = store.gc(&opts);
+        let mut opts = GcOpts { older_than: None, max_bytes: Some(budget), all: false };
+        let report = store.gc(&opts).unwrap();
         assert_eq!((report.units_removed, report.blobs_removed, report.bytes_freed), (0, 2, 162));
         assert_eq!(report.bytes_left, budget);
         assert!(store.read_blob(&unit.outputs[0].sha).is_ok());
@@ -3533,11 +3535,64 @@ mod tests {
         assert_eq!(store.status().blob_bytes, 112);
 
         opts.max_bytes = Some(40);
-        let report = store.gc(&opts);
+        let report = store.gc(&opts).unwrap();
         assert_eq!((report.units_removed, report.blobs_removed), (1, 2));
         assert_eq!(report.bytes_left, 40);
         assert_eq!(store.status().blob_bytes, 40);
         assert!(recent.exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// `forge store gc --max-size 8G` before each build: each run evicts
+    /// units, and the files only they named, minutes old, used to stay
+    /// outside the size budget (47 GB left over an 8 GB cap).
+    #[test]
+    fn max_size_also_bounds_files_earlier_evictions_left() {
+        let dir = test_dir("gc-max-size-orphans");
+        let store = Store::open(&dir.join("store")).unwrap();
+        let evicted = put(&store, &dir, &"a".repeat(64), &"1".repeat(64), "evicted", &[1; 4096]);
+        put(&store, &dir, &"b".repeat(64), &"2".repeat(64), "kept", &[2; 64]);
+        fs::remove_file(store.unit_dir(&"a".repeat(64)).join("1".repeat(64))).unwrap();
+        let live = store.status();
+        let budget = 64 + 8 + live.manifest_bytes;
+        assert!(live.manifest_bytes + live.blob_bytes > budget);
+
+        let r = store.gc(&GcOpts { older_than: None, max_bytes: Some(budget), all: false }).unwrap();
+        assert_eq!((r.units_removed, r.units_kept, r.blobs_removed, r.bytes_freed), (0, 1, 1, 4096));
+        assert_eq!(r.bytes_left, budget);
+        let after = store.status();
+        assert_eq!(after.manifest_bytes + after.blob_bytes, budget);
+        assert!(store.read_blob(&evicted.outputs[0].sha).is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn gc_waits_for_a_unit_being_stored() {
+        let dir = test_dir("gc-write-lock");
+        let root = dir.join("store");
+        let store = Store::open(&root).unwrap();
+        let lock = store.write_lock().unwrap();
+        let sha = store.ingest_bytes(b"output of a running build").unwrap();
+        let (done, finished) = std::sync::mpsc::channel();
+        let gc = std::thread::spawn(move || {
+            let r = Store::new(&root).gc(&GcOpts { older_than: None, max_bytes: Some(0), all: false }).unwrap();
+            done.send(()).unwrap();
+            r
+        });
+        assert!(finished.recv_timeout(Duration::from_millis(300)).is_err(), "gc ran while a unit was being stored");
+        let m = Manifest {
+            crate_name: "unit".into(),
+            outputs: vec![Output { rel: "lib".into(), sha: sha.clone(), size: 25, exec: false }],
+            stderr: store.ingest_replay(b"").unwrap(),
+            ..Manifest::default()
+        };
+        store.write_manifest(&"a".repeat(64), &"1".repeat(64), &m).unwrap();
+        drop(lock);
+        // The unit is complete when gc looks: a whole unit to evict, never a
+        // manifest whose file is gone.
+        let r = gc.join().unwrap();
+        assert_eq!((r.units_removed, r.blobs_removed), (1, 1));
+        assert!(store.manifests(&"a".repeat(64)).next().is_none());
         let _ = fs::remove_dir_all(&dir);
     }
 

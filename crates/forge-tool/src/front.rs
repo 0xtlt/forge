@@ -4731,7 +4731,7 @@ pub fn store_cmd(args: &[String]) -> i32 {
             }
         }
         Some("gc") => {
-            let mut opts = GcOpts { older_than: Some(Duration::from_secs(30 * 86400)), max_bytes: None, all: false, blob_grace: Duration::from_secs(3600) };
+            let mut opts = GcOpts { older_than: Some(Duration::from_secs(30 * 86400)), max_bytes: None, all: false };
             let mut it = args[1..].iter();
             while let Some(a) = it.next() {
                 let ok = match a.as_str() {
@@ -4749,7 +4749,13 @@ pub fn store_cmd(args: &[String]) -> i32 {
                 }
             }
             let Ok(store) = open() else { return 1 };
-            let r = store.gc(&opts);
+            let r = match store.gc(&opts) {
+                Ok(r) => r,
+                Err(e) => {
+                    eprintln!("forge: cannot collect the store at {}: {e}", root.display());
+                    return 1;
+                }
+            };
             println!(
                 "removed {} units and {} files ({}); {} units left ({})",
                 r.units_removed,
@@ -4760,7 +4766,14 @@ pub fn store_cmd(args: &[String]) -> i32 {
             );
             #[cfg(unix)]
             {
-                let r = Store::new(&crate::native_objects::default_root()).gc(&opts);
+                let native = crate::native_objects::default_root();
+                let r = match Store::new(&native).gc(&opts) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        eprintln!("forge: cannot collect the C/C++ object cache at {}: {e}", native.display());
+                        return 1;
+                    }
+                };
                 println!("removed {} C/C++ objects ({}); {} left ({})", r.units_removed, human(r.bytes_freed), r.units_kept, human(r.bytes_left));
             }
         }

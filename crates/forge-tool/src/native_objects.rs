@@ -560,6 +560,8 @@ fn save(store: &Store, key: &Key, prefixes: &[(String, &str)], output: &Path, st
     });
     let key = if local { &key.exact } else { &key.shared };
     let sha = sha256::hex_of(&object);
+    // Until the manifest names it, `gc` must not take the object.
+    let _lock = store.write_lock().ok()?;
     let method = store.ingest_file(output, &sha).ok()?;
     let manifest = Manifest {
         crate_name: "native".into(),
