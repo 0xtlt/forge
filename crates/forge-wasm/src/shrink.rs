@@ -1312,6 +1312,9 @@ impl<'a> Reader<'a> {
         let mut v: u64 = 0;
         for i in 0..10 {
             let b = self.byte()?;
+            if i == 9 && (b & 0x7F) > 1 {
+                return Err("u64 LEB128 out of range".into());
+            }
             v |= ((b & 0x7F) as u64).checked_shl(7 * i).unwrap_or(0);
             if b & 0x80 == 0 {
                 return Ok(v);
@@ -1422,6 +1425,14 @@ mod tests {
             let mut o = Vec::new();
             uleb(&mut o, v);
             assert_eq!(Reader { b: &o, p: 0 }.u64().unwrap(), v);
+        }
+        for last in [0x02, 0x7F] {
+            let mut overflow = vec![0x80; 9];
+            overflow.push(last);
+            assert_eq!(
+                Reader { b: &overflow, p: 0 }.u64().unwrap_err(),
+                "u64 LEB128 out of range"
+            );
         }
         assert_eq!(
             Reader {
