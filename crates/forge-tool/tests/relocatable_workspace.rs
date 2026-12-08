@@ -205,6 +205,50 @@ fn the_first_dev_build_of_a_checkout_uses_the_store_and_the_next_ones_are_increm
     }
 }
 
+#[test]
+fn cold_dev_builds_keep_incremental_for_checkout_only_units_while_shareable_crates_hit_store() {
+    let sandbox = Sandbox::new("dev-cold-incremental");
+    let (a, b) = (sandbox.checkout("first"), sandbox.checkout("second"));
+
+    // Cold dev build in checkout A: `locate` loads the manifest-reading
+    // proc-macro (`reader`), so it deliberately keeps `-C incremental` to warm
+    // `target/debug/incremental/` instead of writing a checkout-only store entry,
+    // while shareable workspace crates still populate the store.
+    let (hits, misses) = sandbox.build(&a, &["build"], &[]);
+    assert_eq!(hits, set(&[]));
+    assert!(misses.iter().any(|m| m == &("locate".into(), "incremental".into())), "{misses:?}");
+    for name in ["base", "generated", "build_script_build", "tool", "middle"] {
+        assert!(misses.iter().any(|m| m == &(name.into(), "stored".into())), "{name}: {misses:?}");
+    }
+    let incr_a = a.join("target/debug/incremental");
+    assert!(fs::read_dir(&incr_a).ok().and_then(|mut rd| rd.next()).is_some(), "expected warmed incremental dir at {}", incr_a.display());
+
+    // After `rm -rf target` in the same checkout A, shareable crates (and
+    // checkout-scoped units that do not load manifest-reading macros) still hit
+    // the store, while `locate` keeps `-C incremental` and re-warms it.
+    fs::remove_dir_all(a.join("target")).unwrap();
+    let (hits_clean, misses_clean) = sandbox.build(&a, &["build"], &[]);
+    assert!(hits_clean.is_superset(&set(&["base", "generated", "build_script_build", "tool", "place", "middle", "length"])), "{hits_clean:?} {misses_clean:?}");
+    assert!(misses_clean.iter().any(|m| m == &("locate".into(), "incremental".into())), "{misses_clean:?}");
+    assert!(fs::read_dir(&incr_a).ok().and_then(|mut rd| rd.next()).is_some(), "expected warmed incremental dir after clean rebuild at {}", incr_a.display());
+
+    // Second checkout B: shareable crates hit the store across checkouts, while
+    // `locate` keeps `-C incremental` and warms B's incremental dir.
+    let (hits_b, misses_b) = sandbox.build(&b, &["build"], &[]);
+    assert!(hits_b.is_superset(&set(&["base", "generated", "build_script_build", "tool"])), "{hits_b:?} {misses_b:?}");
+    assert!(misses_b.iter().any(|m| m == &("locate".into(), "incremental".into())), "{misses_b:?}");
+    let incr_b = b.join("target/debug/incremental");
+    assert!(fs::read_dir(&incr_b).ok().and_then(|mut rd| rd.next()).is_some(), "expected warmed incremental dir at {}", incr_b.display());
+
+    // Units with flags blocking workspace relocation also keep `-C incremental`
+    // on cold dev builds.
+    let c = sandbox.checkout("reloc-blocked");
+    let (hits_c, misses_c) = sandbox.build(&c, &["build", "-p", "base"], &[("RUSTFLAGS", "--remap-path-prefix=/nonexistent=/mapped")]);
+    assert_eq!((hits_c, misses_c), (set(&[]), vec![("base".into(), "incremental".into())]));
+    let incr_c = c.join("target/debug/incremental");
+    assert!(fs::read_dir(&incr_c).ok().and_then(|mut rd| rd.next()).is_some(), "expected warmed incremental dir at {}", incr_c.display());
+}
+
 /// Makes the workspace say where its generated source is.
 fn name_generated_source(root: &Path) {
     fs::write(root.join("crates/generated/build.rs"), "fn main() { std::fs::write(format!(\"{}/gen.rs\", std::env::var(\"OUT_DIR\").unwrap()), \"pub fn number() -> u32 { 42 }\\npub fn source() -> &'static str { file!() }\").unwrap(); println!(\"cargo:rerun-if-changed=build.rs\"); }\n").unwrap();

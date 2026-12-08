@@ -2233,6 +2233,37 @@ pub struct CargoRun {
     pub rustc_version: String,
 }
 
+fn rustc_version_at_least(version: &str, min_major: u32, min_minor: u32) -> bool {
+    let Some(release) = version.lines().find_map(|l| l.strip_prefix("release: ")) else {
+        return false;
+    };
+    let mut parts = release.split(['.', '-']);
+    let Some(major) = parts.next().and_then(|s| s.parse::<u32>().ok()) else {
+        return false;
+    };
+    let Some(minor) = parts.next().and_then(|s| s.parse::<u32>().ok()) else {
+        return false;
+    };
+    (major, minor) >= (min_major, min_minor)
+}
+
+/// Value of `__FORGE_NO_LLD` forwarded to the wrapper on native Linux GNU hosts.
+/// Returns `None` on non-Linux-GNU hosts so `FORGE_NO_LLD=1` never alters Cargo's
+/// `compilation_config` digest where it has no effect.
+fn linux_gnu_no_lld_env(host: &str, rustc_version: &str, no_lld: bool) -> Option<&'static str> {
+    if !no_lld || !host.ends_with("-unknown-linux-gnu") {
+        return None;
+    }
+    // Rust 1.90 enabled `rust-lld` by default and stabilized `-Clinker-features=-lld`
+    // on `x86_64-unknown-linux-gnu`; the flag remains unstable on other Linux GNU
+    // targets (such as `aarch64-unknown-linux-gnu`) and on Rust < 1.90.
+    if host == "x86_64-unknown-linux-gnu" && rustc_version_at_least(rustc_version, 1, 90) {
+        Some("disable-rustc")
+    } else {
+        Some("1")
+    }
+}
+
 /// Settings added by the wrapper are invisible to Cargo's command-line
 /// fingerprint. The wrapper records this digest as an environment dependency
 /// in every successful compilation's dep-info, including store hits.
@@ -2247,7 +2278,7 @@ fn compilation_config<'a>(
     const SETTINGS: &[&str] = &["__FORGE_BACKEND_ID", "__FORGE_UNWIND", "__FORGE_CROSS"];
     // Only hashed when the option is on: the id of a build without it is
     // what it always was.
-    const OPTIONS: &[&str] = &["__FORGE_HOST_MACROS", "__FORGE_RELOCATE", "__FORGE_FORCE_UNWIND", "__FORGE_EAGER_CRATES"];
+    const OPTIONS: &[&str] = &["__FORGE_HOST_MACROS", "__FORGE_RELOCATE", "__FORGE_FORCE_UNWIND", "__FORGE_EAGER_CRATES", "__FORGE_NO_LLD"];
     let codegen = |name: &str| {
         (name.starts_with("FORGE_") || name.ends_with("_DEPLOYMENT_TARGET")) && crate::wrapper::tracks_env(name)
     };
@@ -3985,6 +4016,16 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, install_bins: bool) -> CargoRun
     cmd.env("__FORGE_RUSTC_ID", &rustc_id);
     cmd.env("__FORGE_HOST", tc.host());
     cmd.env("__FORGE_RUSTC_COMMIT", tc.version.lines().find_map(|l| l.strip_prefix("commit-hash: ")).unwrap_or(""));
+    if !tc.sysroot().as_os_str().is_empty() {
+        cmd.env("__FORGE_SYSROOT", tc.sysroot());
+    } else {
+        cmd.env_remove("__FORGE_SYSROOT");
+    }
+    let no_lld = std::env::var_os("FORGE_NO_LLD").is_some_and(|v| !v.is_empty() && v != "0");
+    cmd.env_remove("FORGE_NO_LLD").env_remove("__FORGE_NO_LLD");
+    if let Some(mode) = linux_gnu_no_lld_env(tc.host(), &tc.version, no_lld) {
+        cmd.env("__FORGE_NO_LLD", mode);
+    }
     cmd.env_remove("__FORGE_CROSS").env_remove("__FORGE_FORCE_UNWIND");
     // `--host-macros` / `FORGE_HOST_MACROS=1`: proc-macros and host
     // libraries through Forge too (see `wrapper.rs`, "Host code"). The
@@ -5542,6 +5583,8 @@ mod tests {
             ("__FORGE_BACKEND_ID", "forge:new"),
             ("__FORGE_UNWIND", "1"),
             ("__FORGE_RELOCATE", "1"),
+            ("__FORGE_NO_LLD", "1"),
+            ("__FORGE_NO_LLD", "disable-rustc"),
             ("FORGE_OPT", "0"),
             ("FORGE_LTO", "0"),
         ] {
@@ -5550,9 +5593,10 @@ mod tests {
         assert_ne!(key(&base), key(&[("FORGE_LTO", "auto")]));
         for extra in [
             ("FORGE_HOME", "/elsewhere"), ("FORGE_STORE", "/store"),
-            ("FORGE_VERBOSE", "1"), ("FORGE_NATIVE_CACHE", "0"), ("FORGE_HOST_MACROS", "1"),
+            ("FORGE_VERBOSE", "1"), ("FORGE_NATIVE_CACHE", "0"), ("FORGE_HOST_MACROS", "1"), ("FORGE_NO_LLD", "1"),
             // A build unplugged half way goes on where it was.
-            ("__FORGE_THREADS", "4"), ("__FORGE_LLVM_THREADS", "4"), ("FORGE_THREADS", "4"),
+            ("__FORGE_THREADS", "4"), ("__FORGE_LLVM_THREADS", "4"), ("__FORGE_SYSROOT", "/sysroot"),
+            ("FORGE_THREADS", "4"),
             ("FORGE_POWER", "eco"), ("FORGE_JOBS", "2"), ("FORGE_SCHEDULER", "0"), ("FORGE_CODEGEN_THREADS", "2"),
         ] {
             assert_eq!(key(&base), key(&[base[0], base[1], extra]), "{extra:?}");
@@ -5562,6 +5606,31 @@ mod tests {
         let host = |generation| key(&[base[0], base[1], ("__FORGE_HOST_MACROS", generation)]);
         assert_ne!(key(&base), host("1"));
         assert_ne!(host("1"), host("1-0123456789abcdef"));
+    }
+
+    #[test]
+    fn linux_gnu_no_lld_env_scopes_to_linux_gnu_hosts_and_x86_64_rustc_1_90() {
+        let v1_89 = "rustc 1.89.0\nrelease: 1.89.0\n";
+        let v1_90 = "rustc 1.90.0\nrelease: 1.90.0\n";
+        let v1_90_beta = "rustc 1.90.0-beta.1\nrelease: 1.90.0-beta.1\n";
+        let v1_100 = "rustc 1.100.1\nrelease: 1.100.1\n";
+        let v2_0 = "rustc 2.0.0\nrelease: 2.0.0\n";
+
+        // Disabled -> None everywhere.
+        for host in ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu", "aarch64-apple-darwin"] {
+            assert_eq!(linux_gnu_no_lld_env(host, v1_100, false), None, "{host}");
+        }
+        // Non-Linux-GNU hosts never set `__FORGE_NO_LLD` (keeps `compilation_config` untouched).
+        for host in ["aarch64-apple-darwin", "x86_64-apple-darwin", "x86_64-pc-windows-msvc", "x86_64-unknown-linux-musl", "aarch64-unknown-linux-musl"] {
+            assert_eq!(linux_gnu_no_lld_env(host, v1_100, true), None, "{host}");
+        }
+        // Linux GNU hosts: only x86_64 on Rust 1.90+ asks wrapper to also pass `-Clinker-features=-lld`.
+        assert_eq!(linux_gnu_no_lld_env("aarch64-unknown-linux-gnu", v1_100, true), Some("1"));
+        assert_eq!(linux_gnu_no_lld_env("x86_64-unknown-linux-gnu", v1_89, true), Some("1"));
+        assert_eq!(linux_gnu_no_lld_env("x86_64-unknown-linux-gnu", "rustc unknown\n", true), Some("1"));
+        for version in [v1_90, v1_90_beta, v1_100, v2_0] {
+            assert_eq!(linux_gnu_no_lld_env("x86_64-unknown-linux-gnu", version, true), Some("disable-rustc"), "{version}");
+        }
     }
 
     #[test]

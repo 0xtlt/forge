@@ -217,6 +217,24 @@ pub struct Ctx {
     /// passes `-Zcodegen-backend=...` (when compiling with a stable toolchain
     /// that matches a Forge plugin).
     pub rustc_bootstrap: bool,
+    /// Toolchain sysroot (`__FORGE_SYSROOT`), used to locate rustup's bundled
+    /// `gcc-ld/ld.lld` on native Linux GNU hosts.
+    pub sysroot: Option<PathBuf>,
+    /// Opt-out of rustup's bundled `rust-lld` default on native Linux GNU
+    /// hosts (`FORGE_NO_LLD=1`).
+    pub no_lld: NoLld,
+}
+
+/// How `FORGE_NO_LLD=1` controls Linux GNU linker selection in the wrapper.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum NoLld {
+    #[default]
+    Off,
+    /// Skip Forge's bundled `rust-lld` injection.
+    SkipForge,
+    /// Skip Forge's injection and also pass `-Clinker-features=-lld` on
+    /// `x86_64-unknown-linux-gnu` (Rust 1.90+, where `rustc` defaults to `lld`).
+    DisableRustc,
 }
 
 /// Whether the caller explicitly disabled unstable `-Z` flags via
@@ -247,6 +265,13 @@ impl Ctx {
             workspace_root: var("__FORGE_WORKSPACE_ROOT").map(PathBuf::from),
             cold: var("__FORGE_COLD_TARGET").is_some(),
             rustc_bootstrap: !bootstrap_disabled && var("__FORGE_RUSTC_BOOTSTRAP").is_some(),
+            sysroot: var("__FORGE_SYSROOT").map(PathBuf::from),
+            no_lld: match var("__FORGE_NO_LLD").as_deref() {
+                Some("disable-rustc") => NoLld::DisableRustc,
+                Some(_) => NoLld::SkipForge,
+                None if std::env::var_os("FORGE_NO_LLD").is_some_and(|v| !v.is_empty() && v != "0") => NoLld::SkipForge,
+                None => NoLld::Off,
+            },
         })
     }
 }
@@ -458,15 +483,40 @@ impl<'a> Invocation<'a> {
             .then_some("MSVC LIB search paths are not tracked")
     }
 
+    /// Does this invocation pass flags that prevent Forge from remapping
+    /// workspace paths across checkouts (so any stored entry is checkout-only)?
+    fn blocks_workspace_relocation(&self) -> bool {
+        self.hashed.iter().any(|(flag, value)| {
+            let key = value.split_once('=').map_or(*value, |(k, _)| k);
+            match *flag {
+                "--remap-path-prefix" | "--remap-path-scope" => true,
+                "-C" | "--codegen" => same_flag_name(key, "instrument-coverage"),
+                "-Z" => same_flag_name(key, "remap-cwd-prefix"),
+                _ => false,
+            }
+        })
+    }
+
     /// Should a cold `dev` build strip Cargo's `-C incremental=<dir>` so this
     /// unit can populate and hit the shared store?
     ///
-    /// Keep `-C incremental` only when the target is already blocked from
-    /// caching (e.g. MSVC links with `LIB` set). Storable units — including
-    /// libraries, proc-macros, tests, build scripts, and binaries — drop cold
-    /// incremental state so another checkout gets a store hit.
+    /// Keep `-C incremental` when the unit cannot produce a cross-checkout
+    /// store entry: links blocked from caching (e.g. MSVC with `LIB` set),
+    /// units with flags that block workspace relocation, or units that load a
+    /// manifest-reading proc-macro (`Unit::put` marks those checkout-only).
+    ///
+    /// Deliberate trade-off with checkout-scoped store reuse: in `dev` builds,
+    /// keeping `-C incremental` for these checkout-only units gives up
+    /// same-checkout `rm -rf target` store hits for them so that the cold build
+    /// immediately warms `target/debug/incremental/` and eliminates the cold
+    /// incremental rebuild spike on the first edit. `--release` builds are
+    /// unaffected (Cargo does not pass `-C incremental`), and all shareable
+    /// workspace crates still strip cold incremental and hit the store across
+    /// both second checkouts and `rm -rf target`.
     fn strip_cold_incremental(&self, lib: Option<&OsStr>) -> bool {
         self.link_cache_blocker(lib).is_none()
+            && !self.blocks_workspace_relocation()
+            && !self.loads_manifest_reader()
     }
 
     /// Can a library of this unit's side of the build be without native
@@ -659,16 +709,7 @@ impl Workspace {
         }
         // The user's (or cargo's) own mapping decides; a coverage report
         // looks for the sources where the binary says they are.
-        let decided = |(flag, value): &(&str, &str)| {
-            let key = value.split_once('=').map_or(*value, |(k, _)| k);
-            match *flag {
-                "--remap-path-prefix" | "--remap-path-scope" => true,
-                "-C" | "--codegen" => same_flag_name(key, "instrument-coverage"),
-                "-Z" => same_flag_name(key, "remap-cwd-prefix"),
-                _ => false,
-            }
-        };
-        if inv.hashed.iter().any(decided) {
+        if inv.blocks_workspace_relocation() {
             return None;
         }
         let manifest = Path::new(manifest_dir?);
@@ -1050,7 +1091,7 @@ pub(super) const APPLE_TOOL_ENV: &[&str] = &[
 
 /// Settings the front-end has already acted on before cargo runs the
 /// wrapper. The plugin does not know them, and they are not in the key.
-const FRONT_END_ONLY_ENV: &[&str] = &["FORGE_RELOCATE_WORKSPACE", "FORGE_HOST_MACROS"];
+const FRONT_END_ONLY_ENV: &[&str] = &["FORGE_RELOCATE_WORKSPACE", "FORGE_HOST_MACROS", "FORGE_NO_LLD"];
 
 /// The environment variables that go into the key: what cargo sets for the
 /// crate, what the linker reads, and the Forge plugin's knobs.
@@ -1065,7 +1106,7 @@ pub(super) fn tracks_env(name: &str) -> bool {
     // compiles does not depend on it).
     const NOT: &[&str] =
         &["FORGE_STORE", "FORGE_STORE_NO_CLONE", "FORGE_HOME", "FORGE_BACKEND", "FORGE_CARGO", "FORGE_RUSTC", "FORGE_THREADS", "FORGE_VERBOSE", "FORGE_KEY_TRACE", "FORGE_NO_PROBE_CACHE", "FORGE_NATIVE_CACHE", "FORGE_HOST_MACROS",
-          "FORGE_POWER", "FORGE_JOBS", "FORGE_SCHEDULER", "FORGE_CODEGEN_THREADS", "FORGE_RELOCATE_WORKSPACE",
+          "FORGE_POWER", "FORGE_JOBS", "FORGE_SCHEDULER", "FORGE_CODEGEN_THREADS", "FORGE_RELOCATE_WORKSPACE", "FORGE_NO_LLD",
           "FORGE_STORE_VERIFY", "FORGE_ALLOW_UNTRUSTED_BACKEND", "FORGE_OFFLINE",
           // Where `forge timings` collects events: what is built does not depend on it.
           crate::timings::ENV];
@@ -2340,6 +2381,114 @@ fn default_cross_linker(ctx: &Ctx, inv: &Invocation, extra: &mut Vec<String>) ->
     }
     extra.extend(MUSL_LINKER_FLAGS.map(str::to_owned));
     true
+}
+
+/// Individual arguments forwarded to the linker via `-C link-arg(s)` or
+/// `-Z pre-link-arg(s)`.
+fn linker_args<'a>(args: impl Iterator<Item = (&'a str, &'a str)> + 'a) -> impl Iterator<Item = &'a str> + 'a {
+    args.flat_map(|(flag, value)| {
+        let (key, val) = value.split_once('=').map_or((value, ""), |(k, v)| (k, v));
+        let single = match flag {
+            "-C" | "--codegen" => same_flag_name(key, "link-arg"),
+            "-Z" => same_flag_name(key, "pre-link-arg"),
+            _ => false,
+        };
+        let multi = match flag {
+            "-C" | "--codegen" => same_flag_name(key, "link-args"),
+            "-Z" => same_flag_name(key, "pre-link-args"),
+            _ => false,
+        };
+        let one = (single && !val.is_empty()).then_some(val);
+        let many = multi.then(|| val.split_whitespace()).into_iter().flatten();
+        one.into_iter().chain(many)
+    })
+}
+
+/// Did the user explicitly select or disable the linker on a Linux GNU link?
+fn has_explicit_linux_gnu_linker(args: &[(&str, &str)]) -> bool {
+    if has_explicit_linker(args.iter().copied()) {
+        return true;
+    }
+    let mut self_contained_linker_off = false;
+    for (flag, value) in args {
+        let (key, val) = value.split_once('=').map_or((*value, None), |(k, v)| (k, Some(v)));
+        if *flag == "-Z" && same_flag_name(key, "gcc-ld") {
+            return true;
+        }
+        if matches!(*flag, "-C" | "--codegen") && same_flag_name(key, "link-self-contained") {
+            for part in val.unwrap_or("yes").split(',') {
+                match part {
+                    "no" | "n" | "off" | "-linker" => self_contained_linker_off = true,
+                    "yes" | "y" | "on" | "+linker" => self_contained_linker_off = false,
+                    _ => {}
+                }
+            }
+        }
+    }
+    if self_contained_linker_off {
+        return true;
+    }
+    args.iter().any(|(flag, _)| *flag == "-fuse-ld" || flag.starts_with("-fuse-ld="))
+        || linker_args(args.iter().copied()).any(|arg| {
+            arg == "-fuse-ld"
+                || arg.starts_with("-fuse-ld=")
+                || arg == "--ld-path"
+                || arg.starts_with("--ld-path=")
+                || arg.starts_with("-B")
+        })
+}
+
+fn has_explicit_linker_features(args: &[(&str, &str)]) -> bool {
+    codegen_options(args.iter().copied()).any(|(key, _)| key == "linker-features")
+}
+
+fn rustc_sysroot<'a>(ctx: &'a Ctx, inv: &'a Invocation, rustc: Option<&'a str>) -> Option<&'a Path> {
+    if let Some((_, dir)) = inv.hashed.iter().rev().find(|(flag, _)| *flag == "--sysroot") {
+        return Some(Path::new(dir));
+    }
+    if let Some(dir) = ctx.sysroot.as_deref() {
+        return Some(dir);
+    }
+    rustc.and_then(|r| Path::new(r).parent().and_then(Path::parent))
+}
+
+/// On native Linux GNU hosts (`target == host`, `*-unknown-linux-gnu`),
+/// default to rustup's bundled `gcc-ld/ld.lld` instead of single-threaded
+/// GNU `ld.bfd`, unless opted out (`FORGE_NO_LLD=1`) or an explicit linker was
+/// configured. When `FORGE_NO_LLD=1` is set on `x86_64-unknown-linux-gnu` with
+/// Rust 1.90+, also pass `-Clinker-features=-lld` so `rustc`'s own default is
+/// disabled too. Returns a store-key tag whenever flags were injected.
+fn default_linux_gnu_linker(ctx: &Ctx, inv: &Invocation, rustc: Option<&str>, extra: &mut Vec<String>) -> Option<&'static str> {
+    if !inv.is_link() {
+        return None;
+    }
+    let target = inv.target.unwrap_or(ctx.host.as_str());
+    if target != ctx.host || !target.ends_with("-unknown-linux-gnu") {
+        return None;
+    }
+    if has_explicit_linux_gnu_linker(&inv.hashed) {
+        return None;
+    }
+    match ctx.no_lld {
+        NoLld::SkipForge => return None,
+        NoLld::DisableRustc => {
+            if target == "x86_64-unknown-linux-gnu" && !has_explicit_linker_features(&inv.hashed) {
+                extra.push("-Clinker-features=-lld".to_string());
+                return Some("forge:linux-no-lld");
+            }
+            return None;
+        }
+        NoLld::Off => {}
+    }
+    let sysroot = rustc_sysroot(ctx, inv, rustc)?;
+    let gcc_ld_dir = sysroot.join("lib").join("rustlib").join(target).join("bin").join("gcc-ld");
+    if !gcc_ld_dir.join("ld.lld").is_file() {
+        return None;
+    }
+    let dir = gcc_ld_dir.to_str()?;
+    extra.push(format!("-Clink-arg=-B{dir}"));
+    extra.push("-Clink-arg=-fuse-ld=lld".to_string());
+    Some("forge:linux-rust-lld")
 }
 
 /// Rustdoc compiles doctests itself and Cargo forwards its resolved linker and
@@ -3695,13 +3844,13 @@ pub fn run(args: &[String]) -> i32 {
     // The flag goes, not cargo's setting (`CARGO_INCREMENTAL=0`): that one is
     // in cargo's fingerprints, and the next build would compile every
     // workspace crate again. (Arguments in a file stay as they are.)
-    // Keep `-C incremental` only when the unit is already blocked from store
-    // caching so storable crates (including binaries) populate and hit the
-    // store across checkouts.
+    // Keep `-C incremental` when the unit cannot produce a cross-checkout
+    // store entry so `target/debug/incremental/` is populated on cold builds,
+    // while shareable crates still populate and hit the store across checkouts.
     let whole_args;
     let rargs = if ctx.cold && !ctx.no_store && inv.uncacheable == Some("incremental") && std::ptr::eq(expanded, rargs)
-        && inv.strip_cold_incremental(std::env::var_os("LIB").as_deref())
         && !std::env::vars_os().any(|(k, v)| asks_for_incremental(&k.to_string_lossy(), &v.to_string_lossy()))
+        && inv.strip_cold_incremental(std::env::var_os("LIB").as_deref())
         && let Some(args) = without_cargo_incremental(rargs, inv.out_dir)
     {
         inv.uncacheable = None;
@@ -3958,6 +4107,11 @@ fn run_unit(ctx: &Ctx, inv: &Invocation, compiler: &[String], rargs: &[String], 
     }
     default_cross_linker(ctx, inv, &mut extra);
     let mut hashed_extra = extra.clone();
+    if let Some(tag) = default_linux_gnu_linker(ctx, inv, compiler.last().map(String::as_str), &mut extra) {
+        // Key the linker choice so `FORGE_NO_LLD=1` and default `rust-lld`
+        // link units never collide in the store.
+        hashed_extra.push(tag.to_string());
+    }
     // Apple's linker embeds the absolute path of every input object in the
     // final binary as an N_OSO stab (the debug map Mach-O uses to point at
     // the `.o` files rustc produced). Those paths are rooted at the target
@@ -4224,6 +4378,8 @@ mod tests {
                     workspace_root: None,
                     cold: false,
                     rustc_bootstrap: false,
+                    sysroot: None,
+                    no_lld: NoLld::Off,
                 },
                 paths: Paths { out_dir: format!("{t}/release/deps"), target_dir: t, build_out: None, workspace: None },
                 env: BTreeMap::from([("CARGO_PKG_VERSION".to_string(), "1.2.3".to_string())]),
@@ -6387,6 +6543,42 @@ mod tests {
         assert!(!strips("--crate-name myapp --crate-type bin --target x86_64-pc-windows-msvc", Some("C:\\sdk")));
         // Non-link MSVC libs are not blocked by LIB and still strip cold incremental.
         assert!(strips("--crate-name mylib --crate-type rlib --target x86_64-pc-windows-msvc", Some("C:\\sdk")));
+        // Units with flags that block workspace relocation are checkout-only and keep incremental.
+        for blocker in [
+            "--remap-path-prefix=/a=/b",
+            "--remap-path-scope=macro",
+            "-C instrument-coverage",
+            "-Cinstrument_coverage",
+            "-Z remap-cwd-prefix=.",
+        ] {
+            assert!(!strips(&format!("--crate-name mylib --crate-type lib {blocker}"), None), "{blocker}");
+        }
+    }
+
+    #[test]
+    fn cold_builds_keep_incremental_for_manifest_reading_proc_macros() {
+        let f = Fixture::new("cold-incr-manifest-reader");
+        let deps = Path::new(&f.paths.out_dir);
+        let reader_mac = deps.join("libsqlx_macros-1.so");
+        let plain_mac = deps.join("libserde_derive-1.so");
+        fs::write(&reader_mac, b"reads CARGO_MANIFEST_DIR at macro expansion").unwrap();
+        fs::write(&plain_mac, b"pure syntax transform macro").unwrap();
+        let base = format!(
+            "--crate-name app --crate-type bin --emit=dep-info,link --out-dir {} -C incremental={}/release/incremental src/main.rs",
+            f.paths.out_dir, f.paths.target_dir
+        );
+        // Plain shareable unit without manifest-reading proc-macros strips cold incremental.
+        let with_plain = format!("{base} --extern serde_derive={}", plain_mac.display());
+        assert!(parse_invocation(&with_plain).unwrap().strip_cold_incremental(None));
+        // Direct `--extern` manifest-reading proc-macro keeps `-C incremental`.
+        let with_reader = format!("{base} --extern sqlx_macros={}", reader_mac.display());
+        assert!(!parse_invocation(&with_reader).unwrap().strip_cold_incremental(None));
+        // Transitive manifest-reading proc-macro reachable via `-L dependency=` also keeps `-C incremental`.
+        let with_dep_dir = format!("{base} -L dependency={}", deps.display());
+        assert!(!parse_invocation(&with_dep_dir).unwrap().strip_cold_incremental(None));
+        // Removing the manifest-reading dylib restores stripping for normal shareable units.
+        fs::remove_file(&reader_mac).unwrap();
+        assert!(parse_invocation(&with_dep_dir).unwrap().strip_cold_incremental(None));
     }
 
     #[test]
@@ -6925,5 +7117,186 @@ mod tests {
         assert!(!run_with(&sysroot_o2).split_whitespace().any(|a| a.trim_matches('"') == "-Copt-level=2"));
         let non_sysroot_o3 = base.replace("-C opt-level=3", "-Copt_level=3");
         assert!(!run_with(&non_sysroot_o3).split_whitespace().any(|a| a.trim_matches('"') == "-Copt-level=2"));
+    }
+
+    #[test]
+    fn native_linux_gnu_defaults_to_bundled_rust_lld() {
+        let f = Fixture::new("linux-gnu-lld");
+        let sysroot = f.dir.join("sysroot");
+        let lib = f.cmdline();
+        let bin = lib.replace("--crate-type lib", "--crate-type bin");
+        let test_bin = format!("{lib} --test");
+        let proc_macro = lib.replace("--crate-type lib", "--crate-type proc-macro");
+        let check_only = bin.replace("--emit=dep-info,metadata,link", "--emit=dep-info,metadata");
+
+        let pick_with = |ctx: &Ctx, rustc: Option<&str>, cmdline: &str, tail: &[&str]| {
+            let mut a = args(cmdline);
+            a.extend(tail.iter().map(|s| (*s).to_string()));
+            let inv = Invocation::parse(a.iter().map(String::as_str)).unwrap();
+            let mut extra = Vec::new();
+            let tag = default_linux_gnu_linker(ctx, &inv, rustc, &mut extra);
+            (tag, extra)
+        };
+        let pick = |ctx: &Ctx, rustc: Option<&str>, cmdline: &str| pick_with(ctx, rustc, cmdline, &[]);
+
+        for host in ["aarch64-unknown-linux-gnu", "x86_64-unknown-linux-gnu"] {
+            let gcc_ld = sysroot.join("lib").join("rustlib").join(host).join("bin").join("gcc-ld");
+            let ld_lld = gcc_ld.join("ld.lld");
+            let base_ctx = Ctx {
+                host: host.into(),
+                sysroot: Some(sysroot.clone()),
+                no_lld: NoLld::Off,
+                ..f.ctx.clone()
+            };
+
+            // Missing `gcc-ld/ld.lld` on disk -> untouched.
+            assert_eq!(pick(&base_ctx, None, &bin), (None, Vec::new()), "{host} missing ld.lld");
+
+            // `DisableRustc` passes `-Clinker-features=-lld` on x86_64 even without `gcc-ld/ld.lld`,
+            // and stays untouched on aarch64 (where the flag is unstable).
+            let disable_rustc = Ctx { no_lld: NoLld::DisableRustc, ..base_ctx.clone() };
+            let want_disable = if host == "x86_64-unknown-linux-gnu" {
+                (Some("forge:linux-no-lld"), vec!["-Clinker-features=-lld".to_string()])
+            } else {
+                (None, Vec::new())
+            };
+            assert_eq!(pick(&disable_rustc, None, &bin), want_disable, "{host} disable_rustc without ld.lld");
+
+            fs::create_dir_all(&gcc_ld).unwrap();
+            fs::write(&ld_lld, b"fake ld.lld").unwrap();
+            let want_b = format!("-Clink-arg=-B{}", gcc_ld.display());
+            let want = (Some("forge:linux-rust-lld"), vec![want_b.clone(), "-Clink-arg=-fuse-ld=lld".to_string()]);
+
+            // Native link units (implicit host and explicit `--target <host>`) get bundled rust-lld
+            // with rust-lld's default parallelism (no unconditional `--threads` cap).
+            assert_eq!(pick(&base_ctx, None, &bin), want, "{host} native bin");
+            assert_eq!(pick(&base_ctx, None, &format!("{bin} --target {host}")), want, "{host} explicit host bin");
+            assert_eq!(pick(&base_ctx, None, &test_bin), want, "{host} test bin");
+            assert_eq!(pick(&base_ctx, None, &proc_macro), want, "{host} proc-macro");
+
+            // Non-link units (rlib, check-only) stay untouched.
+            assert_eq!(pick(&base_ctx, None, &lib), (None, Vec::new()), "{host} rlib");
+            assert_eq!(pick(&base_ctx, None, &check_only), (None, Vec::new()), "{host} check");
+
+            // `FORGE_NO_LLD=1`: `SkipForge` disables injection on all Linux GNU hosts;
+            // `DisableRustc` also passes `-Clinker-features=-lld` on x86_64 link units only.
+            let skip_forge = Ctx { no_lld: NoLld::SkipForge, ..base_ctx.clone() };
+            assert_eq!(pick(&skip_forge, None, &bin), (None, Vec::new()), "{host} skip_forge");
+            assert_eq!(pick(&disable_rustc, None, &bin), want_disable, "{host} disable_rustc bin");
+            assert_eq!(pick(&disable_rustc, None, &lib), (None, Vec::new()), "{host} disable_rustc rlib");
+            assert_eq!(pick(&disable_rustc, None, &check_only), (None, Vec::new()), "{host} disable_rustc check");
+            assert_eq!(pick(&disable_rustc, None, &format!("{bin} -Clinker-features=+lld")), (None, Vec::new()), "{host} disable_rustc explicit +lld");
+            assert_eq!(pick(&disable_rustc, None, &format!("{bin} -Clinker-features=-lld")), (None, Vec::new()), "{host} disable_rustc explicit -lld");
+            assert_eq!(pick(&disable_rustc, None, &format!("{bin} -Clink-arg=-B/usr/libexec/mold")), (None, Vec::new()), "{host} disable_rustc explicit -B");
+
+            // Fallback to deriving sysroot from rustc path when `ctx.sysroot` is None.
+            let no_ctx_sysroot = Ctx { sysroot: None, ..base_ctx.clone() };
+            let fake_rustc = sysroot.join("bin").join("rustc");
+            assert_eq!(pick(&no_ctx_sysroot, fake_rustc.to_str(), &bin), want, "{host} rustc sysroot fallback");
+            assert_eq!(pick(&no_ctx_sysroot, None, &bin), (None, Vec::new()), "{host} no sysroot");
+
+            // Explicit `--sysroot` on command line overrides `ctx.sysroot`.
+            let alt_sysroot = f.dir.join("alt-sysroot");
+            assert_eq!(
+                pick(&base_ctx, None, &format!("{bin} --sysroot {}", alt_sysroot.display())),
+                (None, Vec::new()),
+                "{host} alt sysroot missing ld.lld"
+            );
+
+            // Explicit linker / flavor / `-fuse-ld=` / `-B<dir>` / `-Zgcc-ld=` / `-Clinker-features=-lld` opt-outs.
+            for opt_out in [
+                "-Clinker=clang",
+                "-C linker=/usr/bin/gcc",
+                "--codegen=linker=mold",
+                "-Clinker-flavor=gcc",
+                "--codegen=linker_flavor=gnu-cc",
+                "-Clinker-features=-lld",
+                "-C linker_features=-lld",
+                "-Clink-arg=-fuse-ld=mold",
+                "-C link_arg=-fuse-ld=bfd",
+                "--codegen=link-arg=-fuse-ld=gold",
+                "-Clink-args=-fuse-ld=mold",
+                "-Zpre-link-arg=-fuse-ld=lld",
+                "-Z pre_link_args=-fuse-ld=bfd",
+                "-Clink-arg=--ld-path=/opt/ld",
+                "-Clink-arg=-B/usr/libexec/mold",
+                "-C link_arg=-B/usr/libexec/mold",
+                "-Zpre-link-arg=-B/usr/libexec/mold",
+                "-Clink-arg=-B -Clink-arg=/usr/libexec/mold",
+                "-Zgcc-ld=disabled",
+                "-Z gcc_ld=lld",
+                "-Clink-self-contained=-linker",
+                "-Clink-self-contained=no",
+            ] {
+                assert_eq!(pick(&base_ctx, None, &format!("{bin} {opt_out}")), (None, Vec::new()), "{host} {opt_out}");
+            }
+            // Space-separated `-B <dir>` inside a single `-Clink-args=` / `-Zpre-link-args=` token.
+            for multi_b in [
+                "-Clink-args=-B /usr/libexec/mold",
+                "-Zpre-link-args=-B /usr/libexec/mold",
+            ] {
+                assert_eq!(pick_with(&base_ctx, None, &bin, &[multi_b]), (None, Vec::new()), "{host} {multi_b}");
+            }
+
+            // Unrelated link args (including `-Wl,-Bsymbolic`) and re-enabled features still get rust-lld.
+            for allowed in [
+                "-Clink-arg=-Wl,--as-needed",
+                "-Clink-arg=-Wl,-Bsymbolic",
+                "-Clinker-features=+lld",
+                "-Clink-self-contained=-linker,+linker",
+            ] {
+                assert_eq!(pick(&base_ctx, None, &format!("{bin} {allowed}")), want, "{host} {allowed}");
+            }
+
+            // Cross targets on a Linux GNU host do not trigger native GNU lld injection.
+            let other_gnu = if host.starts_with("aarch64-") { "x86_64-unknown-linux-gnu" } else { "aarch64-unknown-linux-gnu" };
+            for cross_target in [other_gnu, "aarch64-unknown-linux-musl", "x86_64-pc-windows-msvc", "wasm32-unknown-unknown"] {
+                assert_eq!(pick(&base_ctx, None, &format!("{bin} --target {cross_target}")), (None, Vec::new()), "{host} -> {cross_target}");
+                assert_eq!(pick(&disable_rustc, None, &format!("{bin} --target {cross_target}")), (None, Vec::new()), "{host} disable_rustc -> {cross_target}");
+            }
+        }
+
+        // Non-Linux-GNU hosts never trigger native Linux GNU lld injection (even when targeting Linux GNU).
+        for non_linux_host in ["aarch64-apple-darwin", "x86_64-pc-windows-msvc", "aarch64-unknown-linux-musl"] {
+            let ctx = Ctx { host: non_linux_host.into(), sysroot: Some(sysroot.clone()), ..f.ctx.clone() };
+            assert_eq!(pick(&ctx, None, &bin), (None, Vec::new()), "{non_linux_host}");
+            assert_eq!(pick(&ctx, None, &format!("{bin} --target aarch64-unknown-linux-gnu")), (None, Vec::new()), "{non_linux_host} cross");
+        }
+    }
+
+    #[test]
+    fn native_linux_gnu_lld_choice_is_reflected_in_level1_key() {
+        let f = Fixture::new("linux-gnu-lld-key");
+        let sysroot = f.dir.join("sysroot");
+        for host in ["aarch64-unknown-linux-gnu", "x86_64-unknown-linux-gnu"] {
+            let gcc_ld = sysroot.join("lib").join("rustlib").join(host).join("bin").join("gcc-ld");
+            fs::create_dir_all(&gcc_ld).unwrap();
+            fs::write(gcc_ld.join("ld.lld"), b"fake ld.lld").unwrap();
+        }
+
+        let lib = f.cmdline();
+        let bin = lib.replace("--crate-type lib", "--crate-type bin");
+        let key_for = |ctx: &Ctx, cmdline: &str| {
+            let inv = parse_invocation(cmdline).unwrap();
+            let mut extra = Vec::new();
+            let mut hashed_extra = Vec::new();
+            if let Some(tag) = default_linux_gnu_linker(ctx, &inv, None, &mut extra) {
+                hashed_extra.push(tag.to_string());
+            }
+            level1_key(ctx, &inv, "/p", &f.paths, &f.env, &hashed_extra, true).0
+        };
+
+        let aarch64_lld = Ctx { host: "aarch64-unknown-linux-gnu".into(), sysroot: Some(sysroot.clone()), no_lld: NoLld::Off, ..f.ctx.clone() };
+        let aarch64_no_lld = Ctx { no_lld: NoLld::SkipForge, ..aarch64_lld.clone() };
+        assert_ne!(key_for(&aarch64_lld, &bin), key_for(&aarch64_no_lld, &bin));
+        assert_eq!(key_for(&aarch64_lld, &lib), key_for(&aarch64_no_lld, &lib));
+
+        let x86_lld = Ctx { host: "x86_64-unknown-linux-gnu".into(), sysroot: Some(sysroot.clone()), no_lld: NoLld::Off, ..f.ctx.clone() };
+        let x86_disable_rustc = Ctx { no_lld: NoLld::DisableRustc, ..x86_lld.clone() };
+        let x86_no_sysroot = Ctx { sysroot: None, no_lld: NoLld::Off, ..x86_lld.clone() };
+        let x86_no_sysroot_disable = Ctx { sysroot: None, no_lld: NoLld::DisableRustc, ..x86_lld.clone() };
+        assert_ne!(key_for(&x86_lld, &bin), key_for(&x86_disable_rustc, &bin));
+        assert_ne!(key_for(&x86_no_sysroot, &bin), key_for(&x86_no_sysroot_disable, &bin));
+        assert_eq!(key_for(&x86_lld, &lib), key_for(&x86_disable_rustc, &lib));
     }
 }
