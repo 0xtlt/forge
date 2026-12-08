@@ -2226,14 +2226,16 @@ impl Store {
                     // in case a concurrent `Store::gc` unlinked it right between
                     // `open` and `try_lock`.
                     #[cfg(unix)]
-                    {
+                    let still_linked = {
                         let fd_md = file.metadata()?;
-                        let same_inode = fs::symlink_metadata(&path)
-                            .is_ok_and(|p_md| p_md.dev() == fd_md.dev() && p_md.ino() == fd_md.ino());
-                        if !same_inode {
-                            let _ = file.unlock();
-                            continue;
-                        }
+                        fs::symlink_metadata(&path)
+                            .is_ok_and(|p_md| p_md.dev() == fd_md.dev() && p_md.ino() == fd_md.ino())
+                    };
+                    #[cfg(not(unix))]
+                    let still_linked = true;
+                    if !still_linked {
+                        let _ = file.unlock();
+                        continue;
                     }
                     let mut file = file;
                     let pid = std::process::id();
