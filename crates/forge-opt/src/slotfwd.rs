@@ -131,7 +131,9 @@ fn slot_accesses_inner<const RESOLVED: bool>(f: &Function, decls: &ModuleDecls, 
                         }
                         (None, None) => continue,
                     };
-                    let offset = base.and_then(|o| iconst_of(f, other).map(|(_, c)| o + c as i64));
+                    // An offset that does not fit is unknown, not wrapped: the
+                    // signed range checks below would then see the wrong bytes.
+                    let offset = base.and_then(|o| iconst_of(f, other).and_then(|(_, c)| o.checked_add(c as i64)));
                     der.insert(f.first_result(i), (slot, offset));
                 }
                 InstData::Unary { op: UnaryOp::NonNull, arg, .. } => {
@@ -577,5 +579,23 @@ block0:
         };
         check(1, false);
         check(8, true);
+    }
+
+    #[test]
+    fn overflowing_derived_offsets_stay_unknown_instead_of_panicking() {
+        let mut module = forge_ir::parse::parse_module(r#"
+func @f() -> i64 export {
+  ss0 = slot 8 align 8
+block0:
+  p = stack_addr ss0+8
+  max = iconst.i64 9223372036854775807
+  q = iadd p, max
+  return q
+}
+"#).unwrap();
+        let f = module.bodies[0].as_mut().unwrap();
+        let cx = PassCtx { decls: &module.decls, level: crate::OptLevel::O2, attrs: None };
+        assert!(!run(f, &cx));
+        forge_ir::verify::verify_function(f, Some(&module.decls)).unwrap();
     }
 }
