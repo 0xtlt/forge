@@ -460,7 +460,6 @@ pub fn enc_fmov_rr(rd: u32, rn: u32) -> u32 {
     0x1E60_4000 | (rn << 5) | rd
 }
 
-/// mov vd.16b, vn.16b (orr vd.16b, vn.16b, vn.16b)
 /// Crypto extension instructions; two-operand forms ignore `rm`, and only
 /// `eor3`/`bcax` use `ra`.
 pub fn enc_crypto(op: CryptoOp, rd: u32, rn: u32, rm: u32, ra: u32) -> u32 {
@@ -493,6 +492,7 @@ pub fn enc_crypto(op: CryptoOp, rd: u32, rn: u32, rm: u32, ra: u32) -> u32 {
     }
 }
 
+/// mov vd.16b, vn.16b (orr vd.16b, vn.16b, vn.16b)
 pub fn enc_vmov16b(rd: u32, rn: u32) -> u32 {
     0x4EA0_1C00 | (rn << 16) | (rn << 5) | rd
 }
