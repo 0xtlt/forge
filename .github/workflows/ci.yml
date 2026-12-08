@@ -101,6 +101,11 @@ jobs:
           TARGET: ${{ matrix.target }}
         run: tests/run_x86_avx512_bf16.sh
 
+      - name: Test portable SIMD gathers, scatters, and pointer vectors
+        env:
+          PLUGIN: ${{ github.workspace }}/target-plugin/release/${{ matrix.plugin }}
+        run: tests/run_simd_gather_scatter.sh
+
       - name: tests/run_wasm.sh
         env:
           PLUGIN: ${{ github.workspace }}/target-plugin/release/${{ matrix.plugin }}
