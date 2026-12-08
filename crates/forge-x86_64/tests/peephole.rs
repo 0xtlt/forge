@@ -56,11 +56,14 @@ fn buffer(changes: &[(usize, u64)]) -> [u64; 8] {
     b
 }
 
+#[derive(Clone)]
 enum Run {
     /// `f(buffer, buffer)`: the buffer afterwards and, when given, the result.
     Buffer([u64; 8], Option<u64>),
     /// `f(a, b) == want` for each `(a, b, want)`.
     Values(Vec<(u64, u64, u64)>),
+    /// `f(&mem, b) == want` for each `(mem, b, want)`.
+    MemValues(Vec<(u64, u64, u64)>),
 }
 
 /// Runs the functions (System V, two integer arguments, an integer result)
@@ -102,6 +105,20 @@ fn run(name: &str, funcs: &[(&CompiledFunction, Run)]) {
                     main,
                     " for (int k = 0; k < {}; k++) {{ uint64_t y = f{i}(t{i}[k][0], t{i}[k][1]); if (y != t{i}[k][2]) {{ bad = 1;\n\
                      printf(\"f{i}(%llx, %llx) = %llx, not %llx\\n\", (long long)t{i}[k][0], (long long)t{i}[k][1], (long long)y, (long long)t{i}[k][2]); }} }}",
+                    cases.len()
+                )
+                .unwrap();
+            }
+            Run::MemValues(cases) => {
+                writeln!(c, "static const uint64_t t{i}[][3] = {{").unwrap();
+                for (a, b, want) in cases {
+                    writeln!(c, "{{{a}ull, {b}ull, {want}ull}},").unwrap();
+                }
+                writeln!(c, "}};").unwrap();
+                writeln!(
+                    main,
+                    " for (int k = 0; k < {}; k++) {{ uint64_t slot = t{i}[k][0]; uint64_t y = f{i}((uint64_t)&slot, t{i}[k][1]); if (y != t{i}[k][2]) {{ bad = 1;\n\
+                     printf(\"f{i}([%llx], %llx) = %llx, not %llx\\n\", (long long)t{i}[k][0], (long long)t{i}[k][1], (long long)y, (long long)t{i}[k][2]); }} }}",
                     cases.len()
                 )
                 .unwrap();
@@ -384,10 +401,7 @@ fn setcc_zeroes_its_register_before_the_compare() {
         let cases = floats.iter().flat_map(|&a| floats.iter().map(move |&b| (a.to_bits(), b.to_bits(), u64::from(pred(a, b))))).collect();
         funcs.push((f, Run::Values(cases)));
     }
-    let refs: Vec<_> = funcs.iter().map(|(f, r)| (f, match r {
-        Run::Values(v) => Run::Values(v.clone()),
-        Run::Buffer(b, r) => Run::Buffer(*b, *r),
-    })).collect();
+    let refs: Vec<_> = funcs.iter().map(|(f, r)| (f, r.clone())).collect();
     run("setcc", &refs);
 }
 
@@ -418,10 +432,7 @@ fn an_unsigned_three_way_compare_subtracts_the_carry() {
         };
         funcs.push((f, Run::Values(operands().into_iter().map(|(a, b)| (a, b, want(a, b))).collect())));
     }
-    let refs: Vec<_> = funcs.iter().map(|(f, r)| (f, match r {
-        Run::Values(v) => Run::Values(v.clone()),
-        Run::Buffer(b, r) => Run::Buffer(*b, *r),
-    })).collect();
+    let refs: Vec<_> = funcs.iter().map(|(f, r)| (f, r.clone())).collect();
     run("three-way", &refs);
 }
 
@@ -479,10 +490,7 @@ fn a_zero_extension_only_tested_tests_the_narrow_register() {
     assert_eq!(movzx(&f), 1, "{:02x?}", f.code);
     let runs = [0u64, 1, 0x100, 0xff, 0xdead_beef_0000_ff00].iter().map(|&x| (x, 0, if x as u8 == 0 { 11 } else { u64::from(x as u8) })).collect();
     funcs.push((f, Run::Values(runs)));
-    let refs: Vec<_> = funcs.iter().map(|(f, r)| (f, match r {
-        Run::Values(v) => Run::Values(v.clone()),
-        Run::Buffer(b, r) => Run::Buffer(*b, *r),
-    })).collect();
+    let refs: Vec<_> = funcs.iter().map(|(f, r)| (f, r.clone())).collect();
     run("narrow-test", &refs);
 }
 
@@ -1716,4 +1724,328 @@ block4:
             ),
         ],
     );
+}
+
+#[test]
+fn fcmp_self_fused_div_rem_and_safe_fminmax() {
+    // 1. Self-comparisons `x == x` / `x != x` use single parity flag (`setnp` / `setp`).
+    let is_ord = compile(
+        "func @f(i64, i64) -> i64 export {
+block0(bits: i64, _unused: i64):
+  x = bitcast.f64 bits
+  c = fcmp eq x, x
+  r = uext.i64 c
+  return r
+}",
+    );
+    let is_nan = compile(
+        "func @f(i64, i64) -> i64 export {
+block0(bits: i64, _unused: i64):
+  x = bitcast.f64 bits
+  c = fcmp ne x, x
+  r = uext.i64 c
+  return r
+}",
+    );
+    // `setnp` = 0f 9b, `setp` = 0f 9a; no `sete` (0f 94) or `setne` (0f 95).
+    assert_eq!(count(&is_ord.code, &[0x0f, 0x9b]), 1, "expected setnp: {:02x?}", is_ord.code);
+    assert_eq!(count(&is_ord.code, &[0x0f, 0x94]), 0, "unexpected sete: {:02x?}", is_ord.code);
+    assert_eq!(count(&is_nan.code, &[0x0f, 0x9a]), 1, "expected setp: {:02x?}", is_nan.code);
+    assert_eq!(count(&is_nan.code, &[0x0f, 0x95]), 0, "unexpected setne: {:02x?}", is_nan.code);
+
+    // 2. Adjacent udiv+urem and sdiv+srem fuse into a single hardware div/idiv.
+    let udivrem = compile(
+        "func @f(i64, i64) -> i64 export {
+block0(a: i64, b: i64):
+  q = udiv a, b
+  r = urem a, b
+  c = iconst.i64 1000
+  qc = imul q, c
+  res = iadd qc, r
+  return res
+}",
+    );
+    let sdivrem = compile(
+        "func @f(i64, i64) -> i64 export {
+block0(a: i64, b: i64):
+  q = sdiv a, b
+  r = srem a, b
+  c = iconst.i64 1000
+  qc = imul q, c
+  res = iadd qc, r
+  return res
+}",
+    );
+    // Count `div r64` (48 f7 f0..f7 or 49 f7 f0..f7) / `idiv r64` (48/49 f7 f8..ff).
+    let count_div = |code: &[u8]| {
+        code.windows(3)
+            .filter(|w| matches!(w[0], 0x48 | 0x49) && w[1] == 0xf7 && (w[2] & 0xf0) == 0xf0)
+            .count()
+    };
+    assert_eq!(count_div(&udivrem.code), 1, "expected 1 udiv: {:02x?}", udivrem.code);
+    assert_eq!(count_div(&sdivrem.code), 1, "expected 1 idiv: {:02x?}", sdivrem.code);
+
+    // 3. `fmax(x, +0.0)` and `fmin(x, -0.0)` lower to single `maxsd` / `minsd` (no `ucomisd` branch).
+    let max_zero = compile(
+        "func @f(i64, i64) -> i64 export {
+block0(bits: i64, _unused: i64):
+  x = bitcast.f64 bits
+  z = fconst.f64 0x0
+  m = fmax x, z
+  r = bitcast.i64 m
+  return r
+}",
+    );
+    let min_neg_zero = compile(
+        "func @f(i64, i64) -> i64 export {
+block0(bits: i64, _unused: i64):
+  x = bitcast.f64 bits
+  z = fconst.f64 0x8000000000000000
+  m = fmin x, z
+  r = bitcast.i64 m
+  return r
+}",
+    );
+    // `ucomisd` = 66 0f 2e; must not appear in safe single-instruction maxsd/minsd!
+    assert_eq!(count(&max_zero.code, &[0x66, 0x0f, 0x2e]), 0, "unexpected ucomisd in fmax(x, +0.0): {:02x?}", max_zero.code);
+    assert_eq!(count(&min_neg_zero.code, &[0x66, 0x0f, 0x2e]), 0, "unexpected ucomisd in fmin(x, -0.0): {:02x?}", min_neg_zero.code);
+
+    let fvals = [0.0f64, -0.0, 1.5, -2.5, f64::INFINITY, f64::NEG_INFINITY, f64::NAN];
+    run(
+        "wave3_x64",
+        &[
+            (
+                &is_ord,
+                Run::Values(fvals.iter().map(|&v| (v.to_bits(), 0, u64::from(!v.is_nan()))).collect()),
+            ),
+            (
+                &is_nan,
+                Run::Values(fvals.iter().map(|&v| (v.to_bits(), 0, u64::from(v.is_nan()))).collect()),
+            ),
+            (
+                &udivrem,
+                Run::Values(vec![(0, 7, 0), (17, 5, 3002), (1000, 13, 76012), (u64::MAX, 1000, (u64::MAX / 1000) * 1000 + (u64::MAX % 1000))]),
+            ),
+            (
+                &sdivrem,
+                Run::Values(
+                    [(0i64, 7i64), (17, 5), (-17, 5), (17, -5), (-17, -5)]
+                        .into_iter()
+                        .map(|(a, b)| (a as u64, b as u64, ((a / b).wrapping_mul(1000).wrapping_add(a % b)) as u64))
+                        .collect(),
+                ),
+            ),
+            (
+                &max_zero,
+                Run::Values(
+                    fvals
+                        .iter()
+                        .map(|&v| {
+                            let want = if v.is_nan() || v == 0.0 { 0.0 } else { v.max(0.0) };
+                            (v.to_bits(), 0, want.to_bits())
+                        })
+                        .collect(),
+                ),
+            ),
+            (
+                &min_neg_zero,
+                Run::Values(
+                    fvals
+                        .iter()
+                        .map(|&v| {
+                            let want = if v.is_nan() || v == 0.0 { -0.0 } else { v.min(-0.0) };
+                            (v.to_bits(), 0, want.to_bits())
+                        })
+                        .collect(),
+                ),
+            ),
+        ],
+    );
+}
+
+#[test]
+fn value_switch_join_param_fprop() {
+    let value_switch_ir = |trap_default: bool, ybits: u64| {
+        let prefix = if trap_default { "unreachable_traps\n" } else { "" };
+        let default = if trap_default {
+            "block5:\n trap 1\n".to_string()
+        } else {
+            "block5:\n k5 = iconst.i64 50\n jump block6(v, k5)\n".to_string()
+        };
+        format!(
+            "{prefix}func @f(i64, i64) -> i64 export {{
+block0(sel: i64, bits: i64):
+  v = bitcast.f64 bits
+  switch sel, block5 [0: block1, 1: block2, 2: block3, 3: block4]
+block1:
+  k1 = iconst.i64 10
+  jump block6(v, k1)
+block2:
+  k2 = iconst.i64 20
+  jump block6(v, k2)
+block3:
+  k3 = iconst.i64 30
+  jump block6(v, k3)
+block4:
+  k4 = iconst.i64 40
+  jump block6(v, k4)
+{default}block6(p: f64, n: i64):
+  yc = iconst.i64 {ybits}
+  y = bitcast.f64 yc
+  m = fmax y, p
+  r = bitcast.i64 m
+  s = iadd r, n
+  return s
+}}
+"
+        )
+    };
+
+    let nan = f64::NAN.to_bits();
+    let one = 1.0f64.to_bits();
+    let negz = (-0.0f64).to_bits();
+    let mut compiled = Vec::new();
+    for trap in [true, false] {
+        // y = 1.0, p = NaN: max(1.0, NaN) must be 1.0 (not bare `maxsd` returning NaN).
+        let f_nan = compile(&value_switch_ir(trap, one));
+        assert!(
+            count(&f_nan.code, &[0x66, 0x0f, 0x2e]) >= 1,
+            "trap={trap} y=1.0: expected ucomisd for unknown join param p: {:02x?}",
+            f_nan.code
+        );
+        let cases_nan: Vec<_> = (0..4u64).map(|s| (s, nan, one.wrapping_add(10 * (s + 1)))).collect();
+        compiled.push((f_nan, Run::Values(cases_nan)));
+
+        // y = +0.0, p = -0.0: max(+0.0, -0.0) must be +0.0 (not -0.0).
+        let f_negz = compile(&value_switch_ir(trap, 0));
+        assert!(
+            count(&f_negz.code, &[0x66, 0x0f, 0x2e]) >= 1,
+            "trap={trap} y=+0.0: expected ucomisd for unknown join param p: {:02x?}",
+            f_negz.code
+        );
+        let cases_negz: Vec<_> = (0..4u64).map(|s| (s, negz, 10 * (s + 1))).collect();
+        compiled.push((f_negz, Run::Values(cases_negz)));
+    }
+    let refs: Vec<_> = compiled.iter().map(|(f, r)| (f, r.clone())).collect();
+    run("value_switch_join_param_fprop", &refs);
+}
+
+#[test]
+fn fcmp_mem_all_ccs_both_orders() {
+    let fref = |cc: &str, a: f64, b: f64| match cc {
+        "eq" => a == b,
+        "ne" => a != b,
+        "lt" => a < b,
+        "le" => a <= b,
+        "gt" => a > b,
+        _ => a >= b,
+    };
+    let vals = [0.0f64, -0.0, 1.5, -2.5, f64::INFINITY, f64::NEG_INFINITY, f64::NAN];
+    let mut compiled = Vec::new();
+    for cc in ["eq", "ne", "lt", "le", "gt", "ge"] {
+        for mem_left in [false, true] {
+            for branch in [false, true] {
+                let (l, r) = if mem_left { ("m", "x") } else { ("x", "m") };
+                let tail = if branch {
+                    " brif c, block1, block2\nblock1:\n o = iconst.i64 1\n return o\nblock2:\n z = iconst.i64 0\n return z\n"
+                } else {
+                    " r = uext.i64 c\n return r\n"
+                };
+                let ir = format!(
+                    "func @f(i64, i64) -> i64 export {{\nblock0(p: i64, bits: i64):\n x = bitcast.f64 bits\n m = load.f64 p\n c = fcmp {cc} {l}, {r}\n{tail}}}\n"
+                );
+                let f = compile(&ir);
+                assert!(
+                    count(&f.code, &[0x66, 0x0f, 0x2e]) >= 1,
+                    "fcmp {cc} mem_left={mem_left} branch={branch}: expected ucomisd: {:02x?}",
+                    f.code
+                );
+                let mut cases = Vec::with_capacity(vals.len() * vals.len());
+                for &mv in &vals {
+                    for &xv in &vals {
+                        let want = if mem_left { fref(cc, mv, xv) } else { fref(cc, xv, mv) };
+                        cases.push((mv.to_bits(), xv.to_bits(), u64::from(want)));
+                    }
+                }
+                compiled.push((f, cases));
+            }
+        }
+    }
+    let refs: Vec<_> = compiled.iter().map(|(f, cases)| (f, Run::MemValues(cases.clone()))).collect();
+    run("fcmp_mem_all_ccs_both_orders", &refs);
+}
+
+#[test]
+fn self_compare_branch_and_select() {
+    let vals = [0.0f64, -0.0, 1.5, f64::INFINITY, f64::NAN, f64::from_bits(0x7ff0_0000_0000_0001)];
+    let mut compiled = Vec::new();
+    for (cc, nan_true) in [("eq", false), ("ne", true)] {
+        let br = compile(&format!(
+            "func @f(i64, i64) -> i64 export {{\nblock0(a: i64, bits: i64):\n x = bitcast.f64 bits\n c = fcmp {cc} x, x\n brif c, block1, block2\nblock1:\n o = iconst.i64 7\n return o\nblock2:\n z = iconst.i64 9\n return z\n}}\n"
+        ));
+        let sel = compile(&format!(
+            "func @f(i64, i64) -> i64 export {{\nblock0(a: i64, bits: i64):\n x = bitcast.f64 bits\n c = fcmp {cc} x, x\n s = select c, a, bits\n return s\n}}\n"
+        ));
+        let cases_br: Vec<_> = vals.iter().map(|v| (0, v.to_bits(), if v.is_nan() == nan_true { 7 } else { 9 })).collect();
+        let cases_sel: Vec<_> = vals.iter().map(|v| (5, v.to_bits(), if v.is_nan() == nan_true { 5 } else { v.to_bits() })).collect();
+        compiled.push((br, cases_br));
+        compiled.push((sel, cases_sel));
+    }
+    let refs: Vec<_> = compiled.iter().map(|(f, cases)| (f, Run::Values(cases.clone()))).collect();
+    run("self_compare_branch_and_select", &refs);
+}
+
+#[test]
+fn div_rem_fusion_variants() {
+    let mut compiled = Vec::new();
+    for ty in ["i8", "i16", "i32", "i64"] {
+        for (dop, rop, signed) in [("sdiv", "srem", true), ("udiv", "urem", false)] {
+            for rem_first in [false, true] {
+                let (o1, o2) = if rem_first {
+                    (format!("r = {rop} x, y"), format!("q = {dop} x, y"))
+                } else {
+                    (format!("q = {dop} x, y"), format!("r = {rop} x, y"))
+                };
+                let ext = if ty == "i64" {
+                    String::new()
+                } else {
+                    format!(" qe = {}ext.i64 q\n re = {}ext.i64 r\n", if signed { "s" } else { "u" }, if signed { "s" } else { "u" })
+                };
+                let (qv, rv) = if ty == "i64" { ("q", "r") } else { ("qe", "re") };
+                let narrow = if ty == "i64" {
+                    " x = iadd a, z0\n y = iadd b, z0\n".to_string()
+                } else {
+                    format!(" x = trunc.{ty} a\n y = trunc.{ty} b\n")
+                };
+                let ir = format!(
+                    "func @f(i64, i64) -> i64 export {{\nblock0(a: i64, b: i64):\n z0 = iconst.i64 0\n{narrow} {o1}\n {o2}\n{ext} k = iconst.i64 1000\n m = imul {qv}, k\n s = iadd m, {rv}\n return s\n}}\n"
+                );
+                let f = compile(&ir);
+                let bits = match ty {
+                    "i8" => 8,
+                    "i16" => 16,
+                    "i32" => 32,
+                    _ => 64,
+                };
+                let mask = if bits == 64 { u64::MAX } else { (1u64 << bits) - 1 };
+                let mut cases = Vec::new();
+                for &(a, b) in &[(17i64, 5i64), (-17, 5), (17, -5), (-17, -5), (0, 3), (100, 7), (-128, 3), (127, -1)] {
+                    let (a, b) = ((a as u64) & mask, (b as u64) & mask);
+                    let want = if signed {
+                        let sx = |v: u64| ((v << (64 - bits)) as i64) >> (64 - bits);
+                        let (sa, sb) = (sx(a), sx(b));
+                        let q = sx((sa.wrapping_div(sb)) as u64 & mask);
+                        let r = sx((sa.wrapping_rem(sb)) as u64 & mask);
+                        (q.wrapping_mul(1000).wrapping_add(r)) as u64
+                    } else {
+                        (a / b).wrapping_mul(1000).wrapping_add(a % b)
+                    };
+                    cases.push((a, b, want));
+                }
+                compiled.push((f, cases));
+            }
+        }
+    }
+    let refs: Vec<_> = compiled.iter().map(|(f, cases)| (f, Run::Values(cases.clone()))).collect();
+    run("div_rem_fusion_variants", &refs);
 }

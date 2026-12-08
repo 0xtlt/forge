@@ -586,6 +586,8 @@ pub enum MInst {
     FRoundAway { sz: FSz, rd: Reg, rn: Reg },
     /// `ucomiss/ucomisd rn, rm`
     FCmp { sz: FSz, rn: Reg, rm: Reg },
+    /// `ucomiss/ucomisd rn, [mem]`
+    FCmpMem { sz: FSz, rn: Reg, mem: AMode },
     /// Signed int -> float (`isz` L or Q).
     IntToF { isz: Sz, fsz: FSz, rd: Reg, rn: Reg },
     /// Unsigned 64-bit int -> float.
@@ -751,7 +753,7 @@ impl MInst {
                 v(rs, Use);
                 amode(mem, &mut v);
             }
-            MInst::CmpMem { rn, mem, .. } | MInst::TestMem { rn, mem, .. } => {
+            MInst::CmpMem { rn, mem, .. } | MInst::TestMem { rn, mem, .. } | MInst::FCmpMem { rn, mem, .. } => {
                 v(rn, Use);
                 amode(mem, &mut v)
             }
