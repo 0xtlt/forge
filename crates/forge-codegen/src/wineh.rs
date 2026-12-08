@@ -10,7 +10,8 @@
 //!   otherwise (a terminate pad). Any other pad is a cleanup.
 //! * *Colors*: code reached from the entry without unwind edges runs in the
 //!   parent. Code reached from a catch pad runs in its catch funclet, up to
-//!   the parent code it continues in (a catchret). Code reached from cleanup
+//!   the code it continues in (a catchret): of the funclet its try is in,
+//!   or of one that encloses that one. Code reached from cleanup
 //!   pads runs in cleanup funclets. An exception that escapes a cleanup
 //!   funclet terminates the process (as with MSVC and LLVM, there are no EH
 //!   pads in cleanup funclets): the `invoke`s in cleanup code become plain
@@ -23,8 +24,14 @@
 //! * *States* ([`analyze`]): each cleanup pad and each try block gets
 //!   states numbered as LLVM numbers them, so `UnwindMap`, `TryBlockMap`
 //!   and the state of every call follow.
+//! * *Outlining* ([`outline()`]): the parent, each catch funclet and the
+//!   cleanup code become functions of their own, which share the parent's
+//!   frame; see the [`outline`](mod@outline) module.
 
-use forge_ir::{Block, Function, Inst, InstData, ModuleDecls, Value};
+use forge_ir::{Block, BlockCall, Function, Inst, InstData, ModuleDecls, Value};
+
+pub mod outline;
+pub use outline::{Funclet, FuncletKind, OutState, OutTry, Outlined, outline};
 use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
 
@@ -207,15 +214,36 @@ fn exception_used(f: &Function, b: Block, used: &rustc_hash::FxHashSet<Value>) -
     f.block_insts(b).iter().any(|&i| matches!(*f.inst(i), InstData::LandingPad) && used.contains(&f.first_result(i)))
 }
 
-/// A block that is only a `trap` (after a call that does not return).
-fn lone_trap(f: &Function, b: Block) -> bool {
-    matches!(f.block_insts(b), [t] if matches!(*f.inst(*t), InstData::Trap { .. }))
+/// Per block (by index): does all code from it end in a `trap` (after a
+/// call that does not return, such as a panic), without returning,
+/// resuming, catching or invoking? Such code can be copied into every
+/// funclet that reaches it: a call in it unwinds as a plain call does in
+/// each of them.
+fn dead_ends(f: &Function, decls: &ModuleDecls) -> Vec<bool> {
+    let mut dead = vec![false; f.blocks.len()];
+    for &b in &f.layout {
+        dead[b.index()] = f.block_insts(b).iter().all(|&i| {
+            !matches!(*f.inst(i), InstData::Return { .. } | InstData::Invoke { .. } | InstData::LandingPad) && !is_resume(f, decls, i)
+        }) && f.terminator(b).is_some();
+    }
+    // The largest set closed under successors.
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for &b in &f.layout {
+            if dead[b.index()] && f.successors(b).iter().any(|s| !dead[s.index()]) {
+                dead[b.index()] = false;
+                changed = true;
+            }
+        }
+    }
+    dead
 }
 
 /// Can the handler of the catch pad `pad` continue: return, resume, or
 /// join code that something else reaches? One that cannot is a terminate
 /// pad.
-fn handler_continues(f: &Function, decls: &ModuleDecls, pad: Block) -> bool {
+fn handler_continues(f: &Function, decls: &ModuleDecls, dead: &[bool], pad: Block) -> bool {
     let mut seen = rustc_hash::FxHashSet::default();
     let mut stack = vec![pad];
     while let Some(b) = stack.pop() {
@@ -227,7 +255,7 @@ fn handler_continues(f: &Function, decls: &ModuleDecls, pad: Block) -> bool {
         }
         stack.extend(normal_successors(f, b));
     }
-    f.layout.iter().filter(|b| !seen.contains(b)).any(|&b| f.successors(b).iter().any(|&s| s != pad && seen.contains(&s) && !lone_trap(f, s)))
+    f.layout.iter().filter(|b| !seen.contains(b)).any(|&b| f.successors(b).iter().any(|&s| s != pad && seen.contains(&s) && !dead[s.index()]))
 }
 
 /// Colors the blocks of `f`; see the [module docs](self).
@@ -249,6 +277,7 @@ pub fn colors(f: &Function, decls: &ModuleDecls) -> Result<Colors, String> {
         }
     }
     let used = read_values(f);
+    let dead = dead_ends(f, decls);
     let mut catch_pad = FxHashMap::default();
     for &b in &f.layout {
         if let Some((_, _, pad, catch)) = invoke(f, b) {
@@ -256,8 +285,9 @@ pub fn colors(f: &Function, decls: &ModuleDecls) -> Result<Colors, String> {
         }
     }
     // Paints what `start` reaches without unwind edges, up to the blocks
-    // painted `stop` (where a catch funclet returns to the code it runs in).
-    let paint = |of: &mut Vec<SmallVec<[Color; 1]>>, start: Block, color: Color, stop: Color| -> Result<Vec<Block>, String> {
+    // painted one of `stop` (where a catch funclet returns to the code it
+    // runs in, or to code that one encloses).
+    let paint = |of: &mut Vec<SmallVec<[Color; 1]>>, start: Block, color: Color, stop: &[Color]| -> Result<Vec<Block>, String> {
         let mut seen = Vec::new();
         let mut stack = vec![start];
         while let Some(b) = stack.pop() {
@@ -265,16 +295,16 @@ pub fn colors(f: &Function, decls: &ModuleDecls) -> Result<Colors, String> {
             if colors.contains(&color) {
                 continue;
             }
-            // A lone `trap` (after a call that does not return) is copied
-            // into every funclet that reaches it.
-            let lone_trap = lone_trap(f, b);
-            if color != Color::Parent && colors.contains(&Color::Parent) && !lone_trap {
+            // Code that ends in a `trap` is copied into every funclet that
+            // reaches it.
+            let copied = dead[b.index()];
+            if color != Color::Parent && colors.contains(&Color::Parent) && !copied {
                 if color == Color::Cleanup {
                     return Err(format!("{b}: cleanup code continues in the function's normal code"));
                 }
                 continue;
             }
-            if b != start && colors.contains(&stop) && !lone_trap {
+            if b != start && stop.iter().any(|s| colors.contains(s)) && !copied {
                 continue;
             }
             let at = colors.partition_point(|&c| c < color);
@@ -285,11 +315,13 @@ pub fn colors(f: &Function, decls: &ModuleDecls) -> Result<Colors, String> {
         Ok(seen)
     };
     let Some(entry) = f.entry_block() else { return Ok(Colors { of, pads: Vec::new(), dropped: Vec::new() }) };
-    let parent = paint(&mut of, entry, Color::Parent, Color::Parent)?;
+    let parent = paint(&mut of, entry, Color::Parent, &[Color::Parent])?;
     let mut work: Vec<Block> = parent.iter().filter_map(|&b| invoke(f, b).map(|i| i.2)).collect();
     let mut pads: Vec<(Block, PadKind)> = Vec::new();
     let mut found = rustc_hash::FxHashSet::default();
     let mut dropped = Vec::new();
+    // The funclet each catch pad's try is in.
+    let mut region: FxHashMap<Block, Color> = FxHashMap::default();
     while let Some(p) = work.pop() {
         if !found.insert(p) {
             continue;
@@ -299,12 +331,20 @@ pub fn colors(f: &Function, decls: &ModuleDecls) -> Result<Colors, String> {
         pads.push((p, kind));
         let color = if catch { Color::Catch(p) } else { Color::Cleanup };
         // A catch funclet returns to the funclet its try is in (`analyze`
-        // checks it for pads that a cleanup's resume reaches).
-        let stop = match of[invoker.index()].first() {
+        // checks it for pads that a cleanup's resume reaches). Code of an
+        // enclosing catch funclet that it continues in is where that one
+        // returns to in turn.
+        let mut stop: SmallVec<[Color; 2]> = smallvec::smallvec![match of[invoker.index()].first() {
             Some(&c @ Color::Catch(_)) => c,
             _ => Color::Parent,
-        };
-        for b in paint(&mut of, p, color, stop)? {
+        }];
+        if catch {
+            region.insert(p, stop[0]);
+            while let Some(&Color::Catch(q)) = stop.last() {
+                stop.push(region[&q]);
+            }
+        }
+        for b in paint(&mut of, p, color, &stop)? {
             for &i in f.block_insts(b) {
                 if is_resume(f, decls, i) && catch {
                     return Err(format!("{b}: a catch handler resumes unwinding"));
@@ -320,7 +360,7 @@ pub fn colors(f: &Function, decls: &ModuleDecls) -> Result<Colors, String> {
                 // Only a handler that cannot continue (a terminate pad) goes
                 // with the invoke: an exception that leaves cleanup code
                 // terminates anyway.
-                if target_catch && (exception_used(f, target, &used) || handler_continues(f, decls, target)) {
+                if target_catch && (exception_used(f, target, &used) || handler_continues(f, decls, &dead, target)) {
                     return Err(format!("{b}: a catch handler is reached from cleanup code"));
                 }
                 dropped.push(b);
@@ -341,9 +381,14 @@ pub fn colors(f: &Function, decls: &ModuleDecls) -> Result<Colors, String> {
 /// changed.
 pub fn split_colors(f: &mut Function, decls: &ModuleDecls) -> Result<bool, String> {
     let mut changed = false;
-    // Each round clones a level of shared code; cloned pads can share code
-    // in turn, so the rounds are bounded by the nesting depth.
-    for _ in 0..64 {
+    // Each round clones the code shared with one color, then colors again:
+    // a copy set must not skip the copies made for another color in the same
+    // round (their colors are not known yet), or copies of a nested funclet
+    // end up shared by two copies of the funclet around it, reading values
+    // of the other copy. Cloned pads can share code in turn; every round adds
+    // blocks, so a bound on the blocks bounds the rounds.
+    let limit = 16 * f.blocks.len() + 1024;
+    while f.blocks.len() <= limit {
         let c = colors(f, decls)?;
         let shared: Vec<Block> = f.layout.iter().copied().filter(|b| c.of[b.index()].len() > 1).collect();
         if shared.is_empty() {
@@ -360,7 +405,7 @@ pub fn split_colors(f: &mut Function, decls: &ModuleDecls) -> Result<bool, Strin
         let mut extra: Vec<Color> = shared.iter().flat_map(|b| c.of[b.index()][1..].iter().copied()).collect();
         extra.sort_unstable();
         extra.dedup();
-        for color in extra {
+        for color in extra.into_iter().take(1) {
             // The blocks to copy for `color`.
             let mut set: Vec<Block> = shared.iter().copied().filter(|b| c.of[b.index()][1..].contains(&color)).collect();
             // The pads their invokes reach go with them, with the code those
@@ -398,7 +443,7 @@ pub fn split_colors(f: &mut Function, decls: &ModuleDecls) -> Result<bool, Strin
                         f.for_each_dest_mut(i, |bc| {
                             // A block included only because its catch funclet returns to
                             // `color` keeps edges to blocks that belong to its own color
-                            // (e.g., a shared lone `trap`).
+                            // (e.g., shared dead-end code ending in a `trap`).
                             if own != Some(color) && own.is_some_and(|o| c.of.get(bc.block.index()).is_some_and(|cs| cs.contains(&o))) {
                                 return;
                             }
@@ -651,16 +696,29 @@ pub fn analyze(f: &Function, decls: &ModuleDecls) -> Result<Option<WinEh>, Strin
         }
     }
 
-    // A catch funclet returns to the funclet its try block is in.
+    // A catch funclet returns to the funclet its try block is in, which
+    // can return in turn: [`outline()`] continues an inner handler in the
+    // funclet of its try, which returns to code that encloses it.
     for (k, &(p, kind)) in c.pads.iter().enumerate() {
         if !matches!(kind, PadKind::Catch { .. }) {
             continue;
         }
+        let encloses = |to: Color| {
+            let mut r = region[k];
+            for _ in 0..=n {
+                if r == to {
+                    return true;
+                }
+                let Color::Catch(q) = r else { break };
+                r = region[index[&q]];
+            }
+            false
+        };
         for &b in f.layout.iter().filter(|b| color[b.index()] == Some(Color::Catch(p))) {
             for s in normal_successors(f, b) {
                 if let Some(to) = color[s.index()]
                     && to != Color::Catch(p)
-                    && to != region[k]
+                    && !encloses(to)
                 {
                     return Err(format!("{b}: catch handler {p} continues in {to:?}, not in {:?}", region[k]));
                 }

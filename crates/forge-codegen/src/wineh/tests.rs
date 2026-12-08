@@ -1,6 +1,6 @@
 use super::*;
 use forge_interp::{Interpreter, Trap, Val};
-use forge_ir::Module;
+use forge_ir::{MemFlags, Module, SwitchData, TrapCode, Type};
 
 const DECLS: &str = "unwind
 decl @side(i64) import
@@ -500,6 +500,114 @@ block6: cold
 }
 
 #[test]
+fn code_that_ends_in_a_trap_is_copied_into_each_funclet() {
+    // A panic path (`side` does not return here) that the normal code and
+    // the cleanup share, as for a `match` on the same value in both.
+    let m = module(
+        "func @f(i64) export {
+block0(a: i64):
+  call @drop(a)
+  invoke block1, unwind block3
+block1:
+  brif a, block5, block2
+block2:
+  return
+block3: cold
+  e = landingpad
+  brif a, block5, block4
+block4: cold
+  call @_Unwind_Resume(e)
+  trap 1
+block5: cold
+  call @side(a)
+  jump block6
+block6: cold
+  trap 1
+}",
+    );
+    let mut f = func(&m, "f").clone();
+    let c = colors(&f, &m.decls).unwrap();
+    for n in [5, 6] {
+        assert_eq!(c.of[block(&f, n).index()].as_slice(), [Color::Parent, Color::Cleanup], "block{n}");
+    }
+    assert!(split_colors(&mut f, &m.decls).unwrap());
+    forge_ir::verify::verify_function(&f, Some(&m.decls)).unwrap();
+    let eh = analyze(&f, &m.decls).unwrap().unwrap();
+    let copy = f.successors(block(&f, 3))[0];
+    assert_ne!(copy, block(&f, 5));
+    assert_eq!(eh.color[copy.index()], Some(Color::Cleanup));
+    assert_eq!(eh.color[f.successors(copy)[0].index()], Some(Color::Cleanup));
+    assert_eq!(colors_of(&f, &eh)[..7], [Some(Color::Parent), Some(Color::Parent), Some(Color::Parent), Some(Color::Cleanup), Some(Color::Cleanup), Some(Color::Parent), Some(Color::Parent)]);
+    assert_eq!(tables(&f, &eh), (vec![(-1, Some(3))], vec![]));
+    same_behavior(&m, "f", &f, &[0, 1, 2]);
+    outline_alike(&m, "f", &[0, 1, 2]);
+
+    // A catch handler that reaches it runs its own copy, whose call
+    // unwinds to the caller.
+    let m = module(
+        "func @g(i64) export {
+block0(a: i64):
+  k = iconst.i64 98
+  b = isub a, k
+  call @drop(a)
+  invoke block1, catch block3
+block1:
+  brif a, block4, block2
+block2:
+  return
+block3: cold
+  e = landingpad
+  jump block4
+block4: cold
+  call @side(b)
+  trap 1
+}",
+    );
+    let mut f = func(&m, "g").clone();
+    assert!(split_colors(&mut f, &m.decls).unwrap());
+    forge_ir::verify::verify_function(&f, Some(&m.decls)).unwrap();
+    let eh = analyze(&f, &m.decls).unwrap().unwrap();
+    let pad = block(&f, 3);
+    let copy = f.successors(pad)[0];
+    assert_ne!(copy, block(&f, 4));
+    assert_eq!(eh.color[copy.index()], Some(Color::Catch(pad)));
+    assert_eq!(eh.pad(pad).unwrap().dest, Some(Dest::Caller));
+    same_behavior(&m, "g", &f, &[0, 1, 99]);
+    let (_, runs) = outline_alike(&m, "g", &[0, 1, 99]);
+    assert_eq!(runs, ["0: drop 0 -> Ok([])", "1: drop 1, side -97 -> Err(User(1))", "99: drop 99, side 1 -> Err(Unwind(7))"]);
+}
+
+#[test]
+fn code_that_can_return_is_not_copied() {
+    // The shared block reaches a `return` after the trap path's branch: the
+    // cleanup would continue in the function's normal code.
+    let m = module(
+        "func @f(i64) export {
+block0(a: i64):
+  call @drop(a)
+  invoke block1, unwind block3
+block1:
+  jump block5
+block2:
+  return
+block3: cold
+  e = landingpad
+  jump block5
+block4: cold
+  call @_Unwind_Resume(e)
+  trap 1
+block5: cold
+  call @side(a)
+  brif a, block6, block2
+block6: cold
+  trap 1
+}",
+    );
+    let e = colors(func(&m, "f"), &m.decls).unwrap_err();
+    assert!(e.contains("cleanup code continues in the function's normal code"), "{e}");
+}
+
+#[test]
 fn shapes_without_a_funclet_form_are_refused() {
     let cases = [
         // A cleanup that returns.
@@ -620,6 +728,610 @@ fn same_behavior(m: &Module, name: &str, f: &Function, args: &[i64]) -> Vec<Stri
     before
 }
 
+// ---- outline ----
+
+/// Runs the function `name` of `m` for each argument: `side` logs its
+/// argument and unwinds (exception 7) for 1, `drop` for 99; `catch_fn`
+/// logs and unwinds unless it gets exception 7. Returns each run's log
+/// and result.
+fn behavior(m: &Module, name: &str, args: &[i64]) -> Vec<String> {
+    args.iter()
+        .map(|&a| {
+            let log = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+            let mut interp = Interpreter::new(m);
+            for (host, throws) in [("side", 1), ("drop", 99)] {
+                let log = log.clone();
+                interp.register_host(host, move |_, args| {
+                    log.borrow_mut().push(format!("{host} {}", args[0].bits as i64));
+                    if args[0].bits == throws { Err(Trap::Unwind(7)) } else { Ok(vec![]) }
+                });
+            }
+            let l = log.clone();
+            interp.register_host("catch_fn", move |_, args| {
+                l.borrow_mut().push(format!("catch_fn {} {}", args[0].bits, args[1].bits));
+                if args[1].bits == 7 { Ok(vec![]) } else { Err(Trap::Unwind(9)) }
+            });
+            let r = interp.call(name, &[Val::i64(a)]);
+            format!("{a}: {} -> {r:?}", log.borrow().join(", "))
+        })
+        .collect()
+}
+
+/// The outlined functions put back together as one function with landing
+/// pads, which does what the CRT does with the tables: a call's pad runs
+/// the cleanups of the states from the call's down to the first try block
+/// containing it, then its catch funclet, which continues at its landing;
+/// without a try block, the cleanups down to -1 and a resume.
+fn reassemble(o: &Outlined, decls: &ModuleDecls) -> Function {
+    let mut g = o.funclets[0].func.clone();
+    g.emit_order.clear();
+    let ptr = g.ptr_ty();
+    let exc = g.create_stack_slot(8, 8);
+    let cur = g.create_stack_slot(4, 4);
+    let mut owner: FxHashMap<Block, usize> = FxHashMap::default();
+    for (k, fl) in o.funclets.iter().enumerate().skip(1) {
+        for &b in &fl.func.layout[1..] {
+            g.layout.push(b);
+            owner.insert(b, k);
+        }
+    }
+    // Plain calls in funclets unwind from the funclet's base state (catch) or
+    // terminate (cleanup).
+    let mut extra: Vec<(Block, i32)> = Vec::new();
+    let owned: Vec<(Block, usize)> = g.layout.iter().filter_map(|b| owner.get(b).map(|&k| (*b, k))).collect();
+    for (b, k) in owned {
+        let terminate = o.funclets[k].kind == FuncletKind::Cleanup;
+        if !terminate && !matches!(o.funclets[k].kind, FuncletKind::Catch { .. }) {
+            continue;
+        }
+        let base = o.funclets[k].base_state;
+        let mut cur = b;
+        loop {
+            let insts = g.block_insts(cur).to_vec();
+            let inv = g.invoking_call(cur);
+            let pos = insts.iter().position(|&i| Some(i) != inv && may_unwind(&g, decls, i));
+            let Some(p) = pos else { break };
+            let nb = g.create_block();
+            g.layout.push(nb);
+            owner.insert(nb, k);
+            let rest = insts[p + 1..].to_vec();
+            g.blocks[cur.index()].insts.truncate(p + 1);
+            for i in rest {
+                g.append_inst(nb, i);
+            }
+            let pad = g.create_block();
+            let lp = g.make_inst(InstData::LandingPad, &[ptr]);
+            g.append_inst(pad, lp);
+            let t = g.make_inst(InstData::Trap { code: TrapCode(1) }, &[]);
+            g.append_inst(pad, t);
+            let normal = g.block_call(nb, &[]);
+            let unwind = g.block_call(pad, &[]);
+            let iv = g.make_inst(InstData::Invoke { normal, unwind, catch: false }, &[]);
+            g.append_inst(cur, iv);
+            if terminate {
+                g.layout.push(pad);
+            } else {
+                extra.push((pad, base));
+            }
+            cur = nb;
+        }
+    }
+    let cleanup = o.funclets.iter().position(|fl| fl.kind == FuncletKind::Cleanup);
+    let cleanup_pads: Vec<Block> = cleanup.map_or(Vec::new(), |k| {
+        let h = &o.funclets[k].func;
+        match *h.inst(h.terminator(h.layout[0]).unwrap()) {
+            InstData::Jump { dest } => vec![dest.block],
+            InstData::Switch { table, .. } => h.switches[table.index()].cases.iter().map(|c| c.1.block).collect(),
+            _ => unreachable!(),
+        }
+    });
+    let resume = decls.func_by_name(RESUME).unwrap();
+    let add = |g: &mut Function, b: Block, d: InstData, tys: &[Type]| {
+        let i = g.make_inst(d, tys);
+        g.append_inst(b, i);
+        g.inst_results(i).next()
+    };
+    let slot_addr = |g: &mut Function, b: Block, s| add(g, b, InstData::StackAddr { slot: s, offset: 0 }, &[ptr]).unwrap();
+    let new = |g: &mut Function| {
+        let b = g.create_block();
+        g.layout.push(b);
+        b
+    };
+    let after = new(&mut g);
+    let mut after_cases: Vec<(u64, Block)> = Vec::new();
+    let mut chains: FxHashMap<i32, Block> = FxHashMap::default();
+    let pads: Vec<(Block, i32)> = o.funclets.iter().flat_map(|fl| fl.pad_states.iter().copied()).chain(extra).collect();
+    for (pad, s) in pads {
+        let entry = match chains.get(&s) {
+            Some(&b) => b,
+            None => {
+                let t = o.tries.iter().find(|t| t.try_low <= s && s <= t.try_high);
+                let stop = t.map_or(-1, |t| t.try_low);
+                let mut sels = Vec::new();
+                let mut k = s;
+                while k != stop {
+                    assert!(k > stop, "state {s} does not unwind to {stop}");
+                    let st = o.states[k as usize];
+                    sels.extend(st.cleanup);
+                    k = st.to_state;
+                }
+                let last = new(&mut g);
+                let e = slot_addr(&mut g, last, exc);
+                let e = add(&mut g, last, InstData::Load { ty: ptr, flags: MemFlags::NOTRAP, addr: e, offset: 0 }, &[ptr]).unwrap();
+                match t {
+                    Some(t) => {
+                        let FuncletKind::Catch { pad, .. } = o.funclets[t.funclet].kind else { unreachable!() };
+                        if let Some(obj) = o.catch_obj.filter(|_| t.rust) {
+                            let a = slot_addr(&mut g, last, obj);
+                            add(&mut g, last, InstData::Store { flags: MemFlags::NOTRAP, value: e, addr: a, offset: 0 }, &[]);
+                        }
+                        let dest = g.block_call(pad, &[]);
+                        add(&mut g, last, InstData::Jump { dest }, &[]);
+                    }
+                    None => {
+                        let args = g.make_list(&[e]);
+                        add(&mut g, last, InstData::Call { callee: resume, args }, &[]);
+                        add(&mut g, last, InstData::Trap { code: TrapCode(1) }, &[]);
+                    }
+                }
+                let mut next = last;
+                for sel in sels.into_iter().rev() {
+                    let b = new(&mut g);
+                    let id = after_cases.len() as i64;
+                    let v = add(&mut g, b, InstData::Iconst { ty: Type::I32, imm: id }, &[Type::I32]).unwrap();
+                    let a = slot_addr(&mut g, b, cur);
+                    add(&mut g, b, InstData::Store { flags: MemFlags::NOTRAP, value: v, addr: a, offset: 0 }, &[]);
+                    let dest = g.block_call(cleanup_pads[sel as usize], &[]);
+                    add(&mut g, b, InstData::Jump { dest }, &[]);
+                    after_cases.push((id as u64, next));
+                    next = b;
+                }
+                chains.insert(s, next);
+                next
+            }
+        };
+        // The call's pad saves the exception and starts the chain.
+        let m = new(&mut g);
+        let e = add(&mut g, m, InstData::LandingPad, &[ptr]).unwrap();
+        let a = slot_addr(&mut g, m, exc);
+        add(&mut g, m, InstData::Store { flags: MemFlags::NOTRAP, value: e, addr: a, offset: 0 }, &[]);
+        let dest = g.block_call(entry, &[]);
+        add(&mut g, m, InstData::Jump { dest }, &[]);
+        for &b in &g.layout.clone() {
+            if let Some(t) = g.terminator(b)
+                && let InstData::Invoke { unwind, .. } = g.inst_mut(t)
+                && unwind.block == pad
+            {
+                unwind.block = m;
+            }
+        }
+    }
+    // Funclet returns.
+    for (&b, &k) in &owner {
+        let t = g.terminator(b).unwrap();
+        if let InstData::Return { .. } = *g.inst(t) {
+            let to = match o.funclets[k].kind {
+                FuncletKind::Catch { .. } => o.funclets[k].returns_to.unwrap().1,
+                _ => after,
+            };
+            let dest = g.block_call(to, &[]);
+            *g.inst_mut(t) = InstData::Jump { dest };
+        }
+    }
+    let a = slot_addr(&mut g, after, cur);
+    let v = add(&mut g, after, InstData::Load { ty: Type::I32, flags: MemFlags::NOTRAP, addr: a, offset: 0 }, &[Type::I32]).unwrap();
+    let bad = new(&mut g);
+    add(&mut g, bad, InstData::Trap { code: TrapCode(1) }, &[]);
+    let cases = after_cases.iter().map(|&(id, b)| (id, g.block_call(b, &[]))).collect();
+    let default = g.block_call(bad, &[]);
+    let table = g.create_switch(SwitchData { cases, default });
+    add(&mut g, after, InstData::Switch { arg: v, table }, &[]);
+    g
+}
+
+/// Outlines the function `name` of `m`, checks that put back together
+/// ([`reassemble`]) it behaves as before for each argument, and returns
+/// the outlined form with the original behavior.
+fn outline_alike(m: &Module, name: &str, args: &[i64]) -> (Outlined, Vec<String>) {
+    let f = func(m, name);
+    let o = outline(f, &m.decls).unwrap().unwrap();
+    let mut changed = m.clone();
+    *changed.bodies[m.decls.func_by_name(name).unwrap().index()].as_mut().unwrap() = reassemble(&o, &m.decls);
+    let before = behavior(m, name, args);
+    assert_eq!(behavior(&changed, name, args), before);
+    // A landing that is not a call's pad expects nothing in registers.
+    for fl in &o.funclets {
+        let Some((to, l)) = fl.returns_to else { continue };
+        let h = &o.funclets[to];
+        if h.pad_states.iter().any(|p| p.0 == l) {
+            continue;
+        }
+        let g = &h.func;
+        let mut reach = rustc_hash::FxHashSet::default();
+        let mut stack = vec![l];
+        while let Some(b) = stack.pop() {
+            if g.layout.contains(&b) && reach.insert(b) {
+                stack.extend(normal_successors(g, b));
+            }
+        }
+        for &b in &reach {
+            for &i in g.block_insts(b) {
+                g.for_each_arg(i, |v| {
+                    let def = match g.value_def(v) {
+                        forge_ir::ValueDef::Param(d, _) => d,
+                        forge_ir::ValueDef::Result(d, _) => *g.layout.iter().find(|&&x| g.block_insts(x).contains(&d)).unwrap(),
+                        forge_ir::ValueDef::Alias(_) => unreachable!(),
+                    };
+                    assert!(reach.contains(&def), "{v} is live into the landing {l}");
+                });
+            }
+        }
+    }
+    (o, before)
+}
+
+#[test]
+fn the_reassembled_function_follows_the_tables() {
+    // Negative control: without its first cleanup action, the outlined
+    // function does not drop on the first call's unwind edge.
+    let m = module(
+        "func @f(i64) export {
+block0(a: i64):
+  call @side(a)
+  invoke block1, unwind block2
+block1:
+  return
+block2: cold
+  e = landingpad
+  call @drop(a)
+  call @_Unwind_Resume(e)
+  trap 1
+}",
+    );
+    let mut o = outline(func(&m, "f"), &m.decls).unwrap().unwrap();
+    o.states[0].cleanup = None;
+    let mut changed = m.clone();
+    *changed.bodies[m.decls.func_by_name("f").unwrap().index()].as_mut().unwrap() = reassemble(&o, &m.decls);
+    assert_eq!(behavior(&m, "f", &[1]), ["1: side 1, drop 1 -> Err(Unwind(7))"]);
+    assert_eq!(behavior(&changed, "f", &[1]), ["1: side 1 -> Err(Unwind(7))"]);
+}
+
+#[test]
+fn outlined_cleanups_read_parent_values_from_slots() {
+    // Two calls with cleanups sharing code; the cleanups use values of the
+    // parent, which go through slots.
+    let m = module(
+        "func @f(i64) export {
+block0(a: i64):
+  ten = iconst.i64 10
+  b = iadd a, ten
+  call @side(a)
+  invoke block1, unwind block3
+block1:
+  two = iconst.i64 2
+  a2 = isub a, two
+  call @side(a2)
+  invoke block2, unwind block5
+block2:
+  call @drop(b)
+  return
+block3: cold
+  e = landingpad
+  call @drop(b)
+  jump block4(e)
+block4(e1: i64): cold
+  call @drop(ten)
+  call @_Unwind_Resume(e1)
+  trap 1
+block5: cold
+  e2 = landingpad
+  call @drop(a2)
+  jump block4(e2)
+}",
+    );
+    let (o, runs) = outline_alike(&m, "f", &[0, 1, 3]);
+    assert_eq!(runs[1], "1: side 1, drop 11, drop 10 -> Err(Unwind(7))");
+    assert_eq!(runs[2], "3: side 3, side 1, drop 1, drop 10 -> Err(Unwind(7))");
+    let kinds: Vec<FuncletKind> = o.funclets.iter().map(|fl| fl.kind).collect();
+    assert_eq!(kinds, [FuncletKind::Parent, FuncletKind::Cleanup]);
+    assert_eq!(o.states, [OutState { to_state: -1, cleanup: Some(0) }, OutState { to_state: -1, cleanup: Some(1) }]);
+    assert!(o.tries.is_empty() && o.catch_obj.is_none());
+    // The parent's calls keep an invoke, to a pad that only traps.
+    let p = &o.funclets[0];
+    assert_eq!(p.pad_states.iter().map(|x| x.1).collect::<Vec<_>>(), [0, 1]);
+    for &(pad, _) in &p.pad_states {
+        let insts = p.func.block_insts(pad);
+        assert!(matches!(*p.func.inst(insts[1]), InstData::Trap { .. }));
+    }
+    // The cleanup function takes the selector and returns nothing.
+    let c = &o.funclets[1].func;
+    assert_eq!((c.sig.params.len(), c.sig.returns.len()), (1, 0));
+    let text = forge_ir::print::function_to_string(c, Some(&m.decls));
+    assert!(!text.contains("landingpad") && !text.contains("_Unwind_Resume"), "{text}");
+    assert_eq!(text.matches("volatile").count(), 3, "{text}");
+}
+
+#[test]
+fn an_outlined_catch_returns_to_its_landing() {
+    let m = module(
+        "func @catch(i64) -> i8 export {
+block0(a: i64):
+  call @side(a)
+  invoke block1, catch block2
+block1:
+  ok = iconst.i8 1
+  return ok
+block2: cold
+  e = landingpad
+  call @catch_fn(a, e)
+  invoke block3, catch block4
+block3: cold
+  caught = iconst.i8 0
+  return caught
+block4: cold
+  t = landingpad
+  call @cannot_unwind()
+  trap 1
+}",
+    );
+    let (o, runs) = outline_alike(&m, "catch", &[0, 1]);
+    assert_eq!(runs, ["0: side 0 -> Ok([i8:1])", "1: side 1, catch_fn 1 7 -> Ok([i8:0])"]);
+    let kinds: Vec<FuncletKind> = o.funclets.iter().map(|fl| fl.kind).collect();
+    let (outer, inner) = (block(func(&m, "catch"), 2), block(func(&m, "catch"), 4));
+    assert_eq!(
+        kinds,
+        [FuncletKind::Parent, FuncletKind::Catch { pad: outer, rust: true }, FuncletKind::Catch { pad: inner, rust: false }]
+    );
+    assert!(o.catch_obj.is_some());
+    assert_eq!(o.tries.iter().map(|t| (t.try_low, t.try_high, t.catch_high, t.funclet, t.rust)).collect::<Vec<_>>(), [(0, 0, 3, 1, true), (2, 2, 3, 2, false)]);
+    // The outer handler returns to the parent, the inner one to the outer
+    // handler; its calls are in the catch state.
+    let (landing, inner_landing) = (o.funclets[1].returns_to.unwrap(), o.funclets[2].returns_to.unwrap());
+    assert_eq!((landing.0, inner_landing.0), (0, 1));
+    assert_eq!(o.funclets[0].pad_states, [(landing.1, 0)]);
+    assert_eq!(o.funclets[1].pad_states, [(inner_landing.1, 2)]);
+    assert_eq!((o.funclets[1].base_state, o.funclets[2].base_state), (1, 3));
+    // The landing loads what the handler returns.
+    let p = &o.funclets[0].func;
+    assert!(matches!(*p.inst(p.block_insts(landing.1)[0]), InstData::LandingPad));
+    assert!(matches!(*p.inst(p.terminator(landing.1).unwrap()), InstData::Return { .. }));
+}
+
+#[test]
+fn a_catch_reached_through_a_cleanup_has_a_shared_landing() {
+    // The handler continues in two places: a parent block, with an
+    // argument, and code of its own that returns. It is reached from two
+    // calls, directly and through a cleanup, so what its landing's code
+    // uses from before the calls comes from slots.
+    let m = module(
+        "func @f(i64) -> i64 export {
+block0(a: i64):
+  k = iconst.i64 100
+  s = iadd a, k
+  call @side(a)
+  invoke block1, catch block3
+block1:
+  two = iconst.i64 2
+  a2 = isub a, two
+  call @side(a2)
+  invoke block2, unwind block6
+block2:
+  jump block5(s)
+block3: cold
+  e = landingpad
+  jump block4(e)
+block4(x: i64): cold
+  call @catch_fn(a, x)
+  one = iconst.i64 1
+  c = icmp eq a, one
+  brif c, block5(a), block8
+block5(r: i64):
+  t = iadd r, k
+  return t
+block6: cold
+  e2 = landingpad
+  call @drop(s)
+  call @_Unwind_Resume(e2)
+  invoke block7, catch block9
+block7: cold
+  trap 1
+block8: cold
+  m = imul s, s
+  return m
+block9: cold
+  e3 = landingpad
+  jump block4(e3)
+}",
+    );
+    let (o, runs) = outline_alike(&m, "f", &[0, 1, 3]);
+    assert_eq!(runs[0], "0: side 0, side -2 -> Ok([i64:200])");
+    assert_eq!(runs[1], "1: side 1, catch_fn 1 7 -> Ok([i64:101])");
+    assert_eq!(runs[2], "3: side 3, side 1, drop 103, catch_fn 3 7 -> Ok([i64:10609])");
+    // The catch reached through the cleanup: its landing has no pad of its
+    // own; both calls' pads jump to it.
+    let shared = o.funclets.iter().find(|fl| matches!(fl.kind, FuncletKind::Catch { .. }) && fl.returns_to.is_some_and(|(_, l)| !o.funclets[0].pad_states.iter().any(|p| p.0 == l))).unwrap();
+    let l = shared.returns_to.unwrap().1;
+    let p = &o.funclets[0].func;
+    assert!(!matches!(*p.inst(p.block_insts(l)[0]), InstData::LandingPad));
+    assert!(o.funclets[0].pad_states.iter().filter(|&&(d, _)| p.successors(d).as_slice() == [l]).count() >= 1);
+}
+
+#[test]
+fn a_catch_inside_a_handler_is_outlined_from_it() {
+    let m = module(
+        "func @f(i64) -> i8 export {
+block0(a: i64):
+  call @side(a)
+  invoke block1, catch block2
+block1:
+  ok = iconst.i8 1
+  return ok
+block2: cold
+  e = landingpad
+  call @side(a)
+  invoke block3, catch block4
+block3: cold
+  call @catch_fn(a, e)
+  invoke block5, catch block6
+block4: cold
+  e2 = landingpad
+  call @drop(a)
+  jump block3
+block5: cold
+  caught = iconst.i8 0
+  return caught
+block6: cold
+  t = landingpad
+  call @cannot_unwind()
+  trap 1
+}",
+    );
+    let (o, runs) = outline_alike(&m, "f", &[0, 1]);
+    assert_eq!(runs[1], "1: side 1, side 1, drop 1, catch_fn 1 7 -> Ok([i8:0])");
+    // The inner handler returns into the outer one.
+    let inner = o.funclets.iter().position(|fl| fl.kind == FuncletKind::Catch { pad: block(func(&m, "f"), 4), rust: false }).unwrap();
+    let outer = o.funclets.iter().position(|fl| fl.kind == FuncletKind::Catch { pad: block(func(&m, "f"), 2), rust: true }).unwrap();
+    assert_eq!(o.funclets[inner].returns_to.unwrap().0, outer);
+}
+
+#[test]
+fn a_catch_inside_a_handler_may_continue_where_the_handler_does() {
+    // Nested `catch_unwind`s, inlined: the inner handler continues in the
+    // parent code that the outer handler continues in. It returns to the
+    // outer handler, which returns to the parent in turn.
+    let m = module(
+        "func @f(i64) -> i64 export {
+block0(a: i64):
+  call @drop(a)
+  invoke block1(a), catch block2
+block1(r: i64):
+  return r
+block2: cold
+  e = landingpad
+  k = iconst.i64 98
+  b = isub a, k
+  call @side(b)
+  invoke block1(b), catch block3
+block3: cold
+  e2 = landingpad
+  ten = iconst.i64 10
+  call @catch_fn(a, e2)
+  invoke block1(ten), catch block4
+block4: cold
+  t = landingpad
+  call @cannot_unwind()
+  trap 1
+}",
+    );
+    let f = func(&m, "f");
+    let eh = analyze(f, &m.decls).unwrap().unwrap();
+    let (outer, inner) = (block(f, 2), block(f, 3));
+    assert_eq!(colors_of(f, &eh), [Some(Color::Parent), Some(Color::Parent), Some(Color::Catch(Block::new(2))), Some(Color::Catch(Block::new(3))), Some(Color::Catch(Block::new(4)))]);
+    assert_eq!(eh.pad(inner).unwrap().region, Color::Catch(outer));
+    let (o, runs) = outline_alike(&m, "f", &[0, 98, 99]);
+    assert_eq!(runs, ["0: drop 0 -> Ok([i64:0])", "98: drop 98 -> Ok([i64:98])", "99: drop 99, side 1, catch_fn 99 7 -> Ok([i64:10])"]);
+    let at = |pad: Block| o.funclets.iter().position(|fl| matches!(fl.kind, FuncletKind::Catch { pad: p, .. } if p == pad)).unwrap();
+    assert_eq!(o.funclets[at(inner)].returns_to.unwrap().0, at(outer));
+    assert_eq!(o.funclets[at(outer)].returns_to.unwrap().0, 0);
+
+    // Three levels: the innermost handler continues in the outermost one,
+    // whose code it is not copied into.
+    let m = module(
+        "func @h(i64) -> i64 export {
+block0(a: i64):
+  call @drop(a)
+  invoke block1(a), catch block2
+block1(r: i64):
+  return r
+block2: cold
+  e = landingpad
+  k = iconst.i64 98
+  b = isub a, k
+  call @side(b)
+  invoke block5(b), catch block3
+block3: cold
+  e2 = landingpad
+  call @side(b)
+  invoke block5(b), catch block4
+block4: cold
+  e3 = landingpad
+  ten = iconst.i64 10
+  call @catch_fn(a, e3)
+  invoke block5(ten), catch block6
+block5(x: i64): cold
+  y = iadd x, x
+  jump block1(y)
+block6: cold
+  t = landingpad
+  call @cannot_unwind()
+  trap 1
+}",
+    );
+    let mut f = func(&m, "h").clone();
+    assert!(!split_colors(&mut f, &m.decls).unwrap());
+    let eh = analyze(&f, &m.decls).unwrap().unwrap();
+    assert_eq!(colors_of(&f, &eh)[5], Some(Color::Catch(Block::new(2))));
+    let (_, runs) = outline_alike(&m, "h", &[0, 99]);
+    assert_eq!(runs, ["0: drop 0 -> Ok([i64:0])", "99: drop 99, side 1, side 1, catch_fn 99 7 -> Ok([i64:20])"]);
+}
+
+#[test]
+fn outlined_cleanups_drop_their_invokes() {
+    let m = module(
+        "func @f(i64) export {
+block0(a: i64):
+  call @side(a)
+  invoke block1, unwind block2
+block1:
+  return
+block2: cold
+  e = landingpad
+  call @drop(a)
+  invoke block3, unwind block5
+block3: cold
+  call @drop(a)
+  invoke block4, catch block6
+block4: cold
+  call @_Unwind_Resume(e)
+  trap 1
+block5: cold
+  e2 = landingpad
+  call @drop(a)
+  call @_Unwind_Resume(e2)
+  trap 1
+block6: cold
+  t = landingpad
+  call @cannot_unwind()
+  trap 1
+}",
+    );
+    let (o, runs) = outline_alike(&m, "f", &[0, 1]);
+    assert_eq!(runs[1], "1: side 1, drop 1, drop 1 -> Err(Unwind(7))");
+    let c = &o.funclets[1].func;
+    let text = forge_ir::print::function_to_string(c, Some(&m.decls));
+    assert!(!text.contains("invoke") && !text.contains("landingpad"), "{text}");
+}
+
+#[test]
+fn a_cleanup_exception_used_otherwise_is_refused() {
+    let m = module(
+        "func @f(i64) export {
+block0(a: i64):
+  call @side(a)
+  invoke block1, unwind block2
+block1:
+  return
+block2: cold
+  e = landingpad
+  call @drop(e)
+  call @_Unwind_Resume(e)
+  trap 1
+}",
+    );
+    let e = outline(func(&m, "f"), &m.decls).unwrap_err();
+    assert!(e.contains("the exception of a cleanup pad is used other than to resume"), "{e}");
+}
+
 #[test]
 fn an_exception_passed_to_a_block_that_ignores_it_is_unused() {
     // Splitting unwind edges passes each pad's exception to the block the
@@ -663,4 +1375,192 @@ block0(a: i64):
     let libcall = crate::legalize::libcall_func_id(crate::LibCall::StackChkFail);
     let call = f.make_inst(InstData::Call { callee: libcall, args }, &[]);
     assert!(!is_resume(&f, &m.decls, call));
+}
+
+#[test]
+fn a_catch_all_may_pass_its_exception_to_a_block_that_ignores_it() {
+    // Split unwind edges: both pads pass their exception to the handler.
+    let m = module(
+        "func @f(i64) -> i64 export {
+block0(a: i64):
+  call @side(a)
+  invoke block1, catch block3
+block1:
+  b = iadd a, a
+  call @side(b)
+  invoke block2, catch block4
+block2:
+  return a
+block3: cold
+  e = landingpad
+  jump block5(e)
+block4: cold
+  e1 = landingpad
+  jump block5(e1)
+block5(e2: i64): cold
+  call @drop(a)
+  r = iconst.i64 -1
+  return r
+}",
+    );
+    let (o, runs) = outline_alike(&m, "f", &[0, 1]);
+    assert_eq!(runs, ["0: side 0, side 0 -> Ok([i64:0])", "1: side 1, drop 1 -> Ok([i64:-1])"]);
+    assert!(o.tries.iter().all(|t| !t.rust) && o.catch_obj.is_none());
+}
+
+#[test]
+fn copies_of_nested_funclets_keep_their_own_values() {
+    // Three nested catch_unwinds whose handler code is shared by several pads
+    // at each level: copies made for one color in a round must not be shared
+    // by the copies made for another color in the same round.
+    let m = module(
+        "func @f(i64) -> i64 export {
+block0(a: i64):
+  call @side(a)
+  invoke block3, catch block4
+block1(v1: i64): cold
+  call @catch_fn(a, v1)
+  call @side(a)
+  invoke block11, catch block12
+block2(v2: i64):
+  return v2
+block3:
+  v4 = iconst.i64 512
+  v5 = band a, v4
+  brif v5, block5, block6
+block4: cold
+  v3 = landingpad
+  jump block1(v3)
+block5: cold
+  call @cannot_unwind()
+  trap 1
+block6:
+  call @drop(a)
+  invoke block7, catch block8
+block7:
+  jump block2(a)
+block8: cold
+  v6 = landingpad
+  jump block1(v6)
+block9(v7: i64): cold
+  v13 = bxor a, a
+  call @side(v13)
+  invoke block19, catch block20
+block10(v8: i64): cold
+  return v8
+block11: cold
+  v10 = iconst.i64 1024
+  v11 = band a, v10
+  brif v11, block13, block14
+block12: cold
+  v9 = landingpad
+  jump block9(v9)
+block13: cold
+  call @cannot_unwind()
+  trap 1
+block14: cold
+  call @drop(a)
+  invoke block15, catch block16
+block15: cold
+  jump block10(a)
+block16: cold
+  v12 = landingpad
+  jump block9(v12)
+block17(v14: i64): cold
+  call @catch_fn(a, v14)
+  jump block2(v13)
+block18(v15: i64): cold
+  jump block10(a)
+block19: cold
+  call @side(v13)
+  invoke block21, catch block22
+block20: cold
+  v16 = landingpad
+  jump block17(v16)
+block21: cold
+  call @side(a)
+  invoke block23, catch block24
+block22: cold
+  v17 = landingpad
+  jump block17(v17)
+block23: cold
+  jump block18(a)
+block24: cold
+  v18 = landingpad
+  jump block17(v18)
+}
+",
+    );
+    let mut f = func(&m, "f").clone();
+    assert!(split_colors(&mut f, &m.decls).unwrap());
+    forge_ir::verify::verify_function(&f, Some(&m.decls)).unwrap();
+    same_behavior(&m, "f", &f, &[0, 1, 2, 3, 99]);
+}
+
+#[test]
+fn a_cleanup_in_a_handler_may_unwind_into_an_enclosing_try() {
+    // A guard live across a nested catch_unwind, inside an outer one: the inner
+    // handler's call unwinds through the guard's cleanup into the outer try,
+    // whose landing is parent code.
+    let m = module(
+        "func @f(i64) -> i64 export {
+block0(a: i64):
+  call @side(a)
+  invoke block3, catch block4
+block1(v1: i64): cold
+  v16 = iadd a, a
+  call @side(v16)
+  jump block2(a)
+block2(v2: i64):
+  return a
+block3:
+  call @side(a)
+  invoke block8, unwind block9
+block4: cold
+  v3 = landingpad
+  jump block1(v3)
+block5(v4: i64): cold
+  v5 = iadd a, a
+  call @drop(a)
+  call @_Unwind_Resume(v4)
+  invoke block6, catch block7
+block6: cold
+  trap 1
+block7: cold
+  v6 = landingpad
+  jump block1(v6)
+block8:
+  call @side(a)
+  invoke block12, catch block13
+block9: cold
+  v7 = landingpad
+  jump block5(v7)
+block10(v8: i64): cold
+  call @catch_fn(a, v8)
+  invoke block14, unwind block15
+block11(v9: i64):
+  call @drop(a)
+  invoke block16, catch block17
+block12:
+  v11 = imul a, a
+  v12 = iadd v11, v11
+  jump block11(v11)
+block13: cold
+  v10 = landingpad
+  jump block10(v10)
+block14: cold
+  v14 = iadd a, a
+  jump block11(v14)
+block15: cold
+  v13 = landingpad
+  jump block5(v13)
+block16:
+  jump block2(v9)
+block17: cold
+  v15 = landingpad
+  jump block1(v15)
+}
+",
+    );
+    outline_alike(&m, "f", &[0, 1, 3, 99]);
 }
