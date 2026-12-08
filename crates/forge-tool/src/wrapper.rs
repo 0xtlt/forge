@@ -5998,6 +5998,10 @@ mod tests {
                 "printf '%s' '{rlib}' > {out}/libfoo-abc.rlib; printf '%s\\n' '{out}/libfoo-abc.rlib: {src}' '' '{src}:' '' {env} > {out}/foo-abc.d",
                 src = source.display()
             );
+            // A fresh build each time: a coarse clock (tmpfs on Linux) can
+            // give the rewritten rlib the mtime of the last one, which then
+            // looks like a leftover and is not checked at all.
+            let _ = fs::remove_file(Path::new(out).join("libfoo-abc.rlib"));
             let session = self.f.dir.join("session");
             let _ = fs::remove_file(&session);
             fs::File::create_new(&session).unwrap();
