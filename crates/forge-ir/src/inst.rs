@@ -8,7 +8,7 @@
 //! * Control flow uses block parameters instead of phi nodes. Each block ends
 //!   with exactly one terminator.
 //! * Undefined behaviour is "frontend promises it doesn't happen" (e.g. divide
-//!   by zero, out-of-range shifts are masked).
+//!   by zero). Shift and rotate amounts are defined modulo the bit width.
 
 use crate::entity::*;
 use crate::types::Type;
