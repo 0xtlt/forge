@@ -624,7 +624,7 @@ pub const DMB_ISH: u32 = 0xD503_3BBF;
 pub const DMB_ISHLD: u32 = 0xD503_39BF;
 pub const RET: u32 = 0xD65F_03C0;
 pub const NOP: u32 = 0xD503_201F;
-/// `mrs x0, tpidr_el0`; or the destination register in.
+/// `mrs x0, tpidr_el0`; OR the destination register number into bits 4..0.
 pub const MRS_TPIDR_EL0: u32 = 0xD53B_D040;
 
 pub fn enc_brk(imm: u16) -> u32 {
