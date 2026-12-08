@@ -165,8 +165,9 @@ pub enum Alu3Op {
     Smaddl,
     /// 64 = ra + 32 x 32 unsigned
     Umaddl,
-    /// 64 = ra - 32 x 32 signed/unsigned
+    /// 64 = ra - 32 x 32 signed
     Smsubl,
+    /// 64 = ra - 32 x 32 unsigned
     Umsubl,
 }
 
