@@ -8,7 +8,8 @@
 //! per module after every inlining decision, splits such a function in two:
 //!
 //! * the function itself keeps the blocks that reach a `return` through
-//!   blocks that need no frame (no call, no stack slot). Where they leave
+//!   blocks that need no frame (no call, nothing that lowers to one, no
+//!   landing pad, and no stack-slot address use). Where they leave
 //!   for the rest, the block they enter becomes `return call @f.slow(..)`,
 //!   a tail call: this half is a leaf and its values stay in the registers
 //!   a call would clobber;
