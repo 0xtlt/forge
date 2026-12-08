@@ -18,7 +18,8 @@ every layer small and fast.
    │                        i128 legalization, register allocator, parallel moves
    ├─ forge-aarch64         isel, AAPCS64/Darwin ABI, frame layout, encoder
    ├─ forge-x86_64          isel, System V and Win64 ABIs, frames, encoder
-   └─ forge-object          object writers (Mach-O, ELF, COFF)
+   ├─ forge-wasm            wasm32 isel, ABI, encoding
+   └─ forge-object          object writers (Mach-O, ELF, COFF; Wasm through forge-wasm)
    ▼
  .o files → rustc's normal linker invocation
 ```
@@ -34,7 +35,7 @@ every layer small and fast.
 | `forge-aarch64` | AArch64 backend (Apple / AAPCS64 / Windows ABIs). |
 | `forge-x86_64` | x86-64 backend for Darwin, Linux and Windows GNU. |
 | `forge-wasm` | wasm32 backend: relocatable WebAssembly objects for `wasm32-unknown-unknown` and `wasm32-wasip1`. |
-| `forge-object` | Object file emission behind a format-agnostic interface. |
+| `forge-object` | Object file emission behind a format-agnostic interface: native Mach-O, ELF and COFF writers, and Wasm through `forge-wasm`. |
 | `forge` | Facade: verify → optimize → parallel codegen → object bytes. |
 | `forge-tool` | `forge` CLI: the Cargo front-end and shared store ([docs/cli.md](docs/cli.md)), plus compile/disasm/bench of IR text files (like `llc`). |
 | `rustc_codegen_forge` | The rustc plugin. |
@@ -71,10 +72,10 @@ every layer small and fast.
 ## Modularity for more targets
 
 Adding a target = a new `forge-<isa>` crate implementing `TargetIsa` (isel,
-ABI, encoding) and, if the object format is new, an implementation in
-`forge-object` (ELF/COFF). The IR, optimizer, register allocator and the rustc
-frontend are target-independent; the frontend only asks rustc's `FnAbi` how
-values are passed and maps it onto IR signatures.
+ABI, encoding) and, if the object format is new, a writer in `forge-object`
+(Mach-O, ELF and COFF) or in `forge-wasm` for wasm32. The IR, optimizer,
+register allocator and the rustc frontend are target-independent; the frontend
+only asks rustc's `FnAbi` how values are passed and maps it onto IR signatures.
 
 ## Current limitations
 
