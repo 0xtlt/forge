@@ -61,8 +61,9 @@ emit.rs                     frame layout, prologue/epilogue, edits (moves),
   `ldp`/`stp` (a load moves up past instructions that write no memory, a
   store down past instructions that touch none, within 12 instructions);
   offsets outside the scaled 7-bit range fall back to two accesses.
-* MemOp: inline `ldp/stp` + overlapping tail for constant lengths ≤ 128
-  (memcpy/memset) or ≤ 16 (memmove); otherwise calls `memcpy/memmove/memset`.
+* MemOp: inline `ldp/stp` + overlapping tail for constant lengths up to 384
+  bytes (`memcpy`), 192 bytes (`memset`), or 16 bytes (`memmove`); otherwise
+  calls `memcpy/memmove/memset`.
 * Atomics (LSE): `ldadd/ldclr/ldeor/ldset/ldsmax/ldsmin/ldumax/ldumin/swp`
   with `a/l/al` suffixes, `cas` via x16, `nand` via a CAS loop, `ldar/stlr`,
   `dmb ish` / `dmb ishld`.
