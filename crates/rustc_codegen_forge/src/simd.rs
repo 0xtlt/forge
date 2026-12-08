@@ -4083,6 +4083,63 @@ fn codegen_x86_sha512<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, rest: &str, args:
     finish_dest(fx, d);
 }
 
+/// SSE4a `extrq`/`extrqi`/`insertq`/`insertqi` on the low qword; the upper
+/// qword (undefined after the instruction) keeps the first operand's.
+fn codegen_x86_sse4a<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, op: &str, args: &[Spanned<Operand<'tcx>>], ret: CPlace<'tcx>) {
+    let qwords = |fx: &mut FunctionCx<'_, '_, 'tcx>, i: usize| {
+        let v = codegen_operand(fx, &args[i].node);
+        let p = mem(fx, v);
+        [0, 8].map(|off| p.offset_i64(fx, off).load(fx, Type::I64, MemFlags::default()))
+    };
+    let field = |fx: &mut FunctionCx<'_, '_, 'tcx>, v: Value| {
+        let v = fx.bcx.int_cast(v, Type::I64, false);
+        fx.bcx.band_imm(v, 63)
+    };
+    let x = qwords(fx, 0);
+    // Length and index fields: from bits 5:0 and 13:8 of a control qword, or
+    // from the two immediate operands.
+    let (y, len, idx) = match op {
+        "extrq" | "insertq" => {
+            let y = qwords(fx, 1);
+            let ctl = if op == "extrq" { y[0] } else { y[1] };
+            let len = fx.bcx.band_imm(ctl, 63);
+            let eight = fx.bcx.iconst(Type::I64, 8);
+            let idx = fx.bcx.ushr(ctl, eight);
+            let idx = fx.bcx.band_imm(idx, 63);
+            (y, len, idx)
+        }
+        "extrqi" | "insertqi" => {
+            let first = if op == "extrqi" { 1 } else { 2 };
+            let y = if op == "insertqi" { qwords(fx, 1) } else { x };
+            let len = codegen_operand(fx, &args[first].node).load_scalar(fx);
+            let idx = codegen_operand(fx, &args[first + 1].node).load_scalar(fx);
+            (y, field(fx, len), field(fx, idx))
+        }
+        _ => crate::place::bug(format_args!("unknown SSE4a intrinsic {op}")),
+    };
+    // A length of 0 means 64: the mask is all ones shifted right by (-len) & 63.
+    let ones = fx.bcx.iconst(Type::I64, -1);
+    let zero = fx.bcx.iconst(Type::I64, 0);
+    let neg = fx.bcx.isub(zero, len);
+    let neg = fx.bcx.band_imm(neg, 63);
+    let mask = fx.bcx.ushr(ones, neg);
+    let low = if op.starts_with("extrq") {
+        let v = fx.bcx.ushr(x[0], idx);
+        fx.bcx.band(v, mask)
+    } else {
+        let m = fx.bcx.ishl(mask, idx);
+        let keep = fx.bcx.bxor(m, ones);
+        let keep = fx.bcx.band(x[0], keep);
+        let ins = fx.bcx.ishl(y[0], idx);
+        let ins = fx.bcx.band(ins, m);
+        fx.bcx.bor(keep, ins)
+    };
+    let d = dest(fx, ret);
+    d.ptr.store(fx, low, MemFlags::default());
+    d.ptr.offset_i64(fx, 8).store(fx, x[1], MemFlags::default());
+    finish_dest(fx, d);
+}
+
 fn sha_not(fx: &mut FunctionCx<'_, '_, '_>, v: Value) -> Value {
     let ones = fx.bcx.iconst(Type::I32, -1);
     fx.bcx.bxor(v, ones)
@@ -4391,6 +4448,10 @@ fn codegen_x86_intrinsic_call<'tcx>(
     }
     if matches!(rest, "vsha512msg1" | "vsha512msg2" | "vsha512rnds2") {
         codegen_x86_sha512(fx, rest, args, ret);
+        return;
+    }
+    if let Some(op) = rest.strip_prefix("sse4a.") {
+        codegen_x86_sse4a(fx, op, args, ret);
         return;
     }
     if matches!(rest, "pclmulqdq" | "pclmulqdq.256" | "pclmulqdq.512") {
