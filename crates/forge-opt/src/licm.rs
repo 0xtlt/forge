@@ -1,9 +1,10 @@
 //! Loop-invariant code motion.
 //!
-//! Gives every natural loop a preheader (a block outside the loop whose
-//! only successor is the header; created when missing), then hoists, from
-//! the innermost loops outwards, every instruction whose operands are all
-//! defined outside the loop and which can execute speculatively:
+//! Gives every natural loop with an outside predecessor a preheader (a block
+//! outside the loop whose only successor is the header; created when missing),
+//! then hoists, from the innermost loops outwards, every instruction whose
+//! operands are all defined outside the loop and which can execute
+//! speculatively:
 //! * pure instructions (constants themselves stay put: they are copied into
 //!   the preheader when a hoisted instruction needs them);
 //! * division/remainder by a constant that is neither 0 nor -1;
@@ -45,7 +46,8 @@ fn hoistable(f: &Function, d: &InstData) -> bool {
     }
 }
 
-/// Ensures every loop has a preheader. Returns true if blocks were created.
+/// Ensures every loop with an outside predecessor has a preheader.
+/// Returns true if blocks were created.
 fn make_preheaders(f: &mut Function, cfg: &Cfg, li: &LoopInfo) -> bool {
     let mut created = false;
     let mut in_loop = BitSet::new(f.blocks.len());
