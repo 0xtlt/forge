@@ -1389,7 +1389,10 @@ pub fn has_hot_pgo(f: &Function) -> bool {
 /// Interpolates execution counts for newly created blocks (`b.index() >= pgo_block_counts.len()`
 /// or equal to [`PGO_COUNT_UNKNOWN`]) from their CFG neighbors using Kirchhoff's
 /// `min(sum_preds, sum_succs)` bound, without overwriting any existing known count
-/// (including genuine profiled `0` counts).
+/// (including genuine profiled `0` counts). Unknown blocks marked cold are
+/// assigned `0` before propagation. Any blocks still unknown afterwards, such as
+/// unreachable or disconnected newly created loops, fall back to the function entry
+/// count clamped to [`PGO_COUNT_MAX`].
 pub fn repair_block_counts(f: &mut Function) {
     if f.pgo_entry_count.is_none() || f.pgo_block_counts.is_empty() || f.layout.is_empty() {
         return;
