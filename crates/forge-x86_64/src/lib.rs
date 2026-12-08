@@ -2,10 +2,12 @@
 //!
 //! The x86-64 backend of Forge (System V on macOS/Linux, Win64 on Windows GNU/MSVC).
 //!
-//! Pipeline per function, the same as the AArch64 backend: (i128
+//! The usual pipeline per function, shared with the AArch64 backend, is (i128
 //! legalization) -> instruction selection ([`lower`]) -> register
 //! allocation (`forge_codegen::regalloc`) -> frame layout and encoding
-//! ([`emit`]).
+//! ([`emit`]). On MSVC, a function with unwind edges is first outlined into
+//! a parent and funclets. Each piece is legalized and compiled separately,
+//! then assembled into one function for C++ EH (`funclets`).
 //!
 //! * [`inst`]: machine instructions in three-address form; the emitter turns
 //!   them into two-address x86 code (the allocator is asked to put the
@@ -15,6 +17,8 @@
 //!   `cl` for shifts, rax for `cmpxchg`) are physical operands surrounded by
 //!   moves.
 //! * [`abi`]: System V and Win64 argument classification.
+//! * `funclets`: MSVC C++ EH assembly, including call-site states, catch
+//!   handlers, and cleanup actions for `__CxxFrameHandler3`.
 //! * [`lower`]: instruction selection (`lea` address arithmetic, immediate
 //!   and memory operands, compare/test + `jcc`/`setcc`/`cmov` fusion, SSE
 //!   scalar floats, SSE vectors with a lane-wise fallback).
