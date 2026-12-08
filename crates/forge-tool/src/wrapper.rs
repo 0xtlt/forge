@@ -1276,7 +1276,12 @@ pub(super) const APPLE_TOOL_ENV: &[&str] = &[
 
 /// Settings the front-end has already acted on before cargo runs the
 /// wrapper. The plugin does not know them, and they are not in the key.
-const FRONT_END_ONLY_ENV: &[&str] = &["FORGE_RELOCATE_WORKSPACE", "FORGE_HOST_MACROS", "FORGE_NO_LLD"];
+/// The rest only configure `forge` subcommands (watch, docker, self-update,
+/// deps, audit, install) and never reach a compilation.
+const FRONT_END_ONLY_ENV: &[&str] = &[
+    "FORGE_RELOCATE_WORKSPACE", "FORGE_HOST_MACROS", "FORGE_NO_LLD", "FORGE_OFFLINE", "FORGE_WATCH_POLL", "FORGE_DOCKER",
+    "FORGE_REPO", "FORGE_INDEX_URL", "FORGE_ADVISORY_DB_URL", "FORGE_CARGO_INSTALL",
+];
 
 /// The environment variables that go into the key: what cargo sets for the
 /// crate, what the linker reads, and the Forge plugin's knobs.
@@ -1292,10 +1297,12 @@ pub(super) fn tracks_env(name: &str) -> bool {
     const NOT: &[&str] =
         &["FORGE_STORE", "FORGE_STORE_NO_CLONE", "FORGE_STORE_LINK_MODE", "FORGE_STORE_INCREMENTAL", "FORGE_HOME", "FORGE_BACKEND", "FORGE_CARGO", "FORGE_RUSTC", "FORGE_THREADS", "FORGE_VERBOSE", "FORGE_KEY_TRACE", "FORGE_NO_PROBE_CACHE", "FORGE_NATIVE_CACHE", "FORGE_HOST_MACROS",
           "FORGE_POWER", "FORGE_JOBS", "FORGE_SCHEDULER", "FORGE_SCHEDULER_MEM", "FORGE_MAX_MEMORY", "FORGE_SINGLE_FLIGHT", "FORGE_CODEGEN_THREADS", "FORGE_RELOCATE_WORKSPACE", "FORGE_NO_LLD",
-          "FORGE_STORE_VERIFY", "FORGE_ALLOW_UNTRUSTED_BACKEND", "FORGE_OFFLINE",
+          "FORGE_STORE_VERIFY", "FORGE_ALLOW_UNTRUSTED_BACKEND",
           // Where `forge timings` collects events: what is built does not depend on it.
           crate::timings::ENV];
-    (EXACT.contains(&name) || APPLE_TOOL_ENV.contains(&name) || PREFIX.iter().any(|p| name.starts_with(p))) && !NOT.contains(&name)
+    (EXACT.contains(&name) || APPLE_TOOL_ENV.contains(&name) || PREFIX.iter().any(|p| name.starts_with(p)))
+        && !NOT.contains(&name)
+        && !FRONT_END_ONLY_ENV.contains(&name)
 }
 
 fn file_sha(path: &Path) -> Option<String> {
@@ -7204,6 +7211,16 @@ mod tests {
         assert!(!tracks_env(crate::timings::ENV));
         // What rustc no longer sees cannot have been in the key.
         assert!(FRONT_END_ONLY_ENV.iter().all(|name| !tracks_env(name)));
+    }
+
+    #[test]
+    fn subcommand_settings_are_not_in_the_key() {
+        // Read only by `forge watch`, `docker`, `self-update`, `deps`,
+        // `audit` and `install`: setting one must not rebuild anything.
+        for name in ["FORGE_WATCH_POLL", "FORGE_DOCKER", "FORGE_REPO", "FORGE_INDEX_URL", "FORGE_ADVISORY_DB_URL", "FORGE_CARGO_INSTALL"] {
+            assert!(!tracks_env(name), "{name} is in the key");
+        }
+        assert!(tracks_env("FORGE_OPT") && tracks_env("FORGE_LTO"));
     }
 
     #[test]
