@@ -158,6 +158,14 @@ MAX_WORKTREE_STRESS_COUNT = 16
 DEFAULT_WORKTREE_STRESS_CARGO_ARGS = ("build", "--workspace")
 DEFAULT_RSS_SAMPLE_INTERVAL_S = 0.05
 DEFAULT_RESOURCE_REGRESSION_FLOOR_BYTES = 16 * 1024 * 1024
+# Single-sample wall time and 50ms-sampled parallel peak RSS in worktree-stress
+# have higher run-to-run jitter on shared CI runners than multi-run medians.
+# Combined disk remains strict (deterministic), while single-sample wall/RSS
+# require a wider margin and route smaller deltas to informational noisy_deltas.
+WORKTREE_STRESS_WALL_REGRESSION_PCT = 20.0
+WORKTREE_STRESS_WALL_NOISE_FLOOR_S = 0.25
+WORKTREE_STRESS_RSS_REGRESSION_PCT = 20.0
+WORKTREE_STRESS_RSS_FLOOR_BYTES = 64 * 1024 * 1024
 WORKTREE_STRESS_EDIT_REL_PATH = "crates/wt-engine/src/lib.rs"
 WORKTREE_STRESS_EDIT_NEEDLE = 'format!("wt-engine: {}", "wt-engine-body-base")'
 BUN_REPO_URL = "https://github.com/oven-sh/bun.git"
@@ -808,7 +816,12 @@ def parse_forge_fallbacks(output: str) -> dict[str, Any]:
 
 
 def _parse_human_bytes(text: str) -> int:
-    """Parse a human-readable size string like ``1.59 GB`` or ``512 KB`` into bytes."""
+    """Parse a human-readable size string like ``1.59 GB`` or ``512 kB`` into bytes.
+
+    SI units (``kB``/``MB``/``GB``/``TB``) use powers of 1000 to match
+    ``forge-tool::store::human``; IEC units (``KiB``/``MiB``/``GiB``/``TiB``)
+    use powers of 1024.
+    """
     m = HUMAN_BYTES_RE.search(text or "")
     if not m:
         return 0
@@ -816,13 +829,13 @@ def _parse_human_bytes(text: str) -> int:
     unit = m.group(2).lower()
     scale = {
         "b": 1,
-        "kb": 1024,
+        "kb": 10**3,
         "kib": 1024,
-        "mb": 1024**2,
+        "mb": 10**6,
         "mib": 1024**2,
-        "gb": 1024**3,
+        "gb": 10**9,
         "gib": 1024**3,
-        "tb": 1024**4,
+        "tb": 10**12,
         "tib": 1024**4,
     }.get(unit, 1)
     return int(round(val * scale))
@@ -4802,12 +4815,14 @@ def run_poquelin_suite(
         tdir2 = suite_work / f"target-{label}-2"
         fhome: Path | None = None
 
+        # Do NOT set CARGO_BUILD_BUILD_DIR: forge-tool::front::cold_target() treats a
+        # set CARGO_BUILD_BUILD_DIR as non-cold and skips storing workspace crates.
         env1 = dict(base_env)
+        env1.pop("CARGO_BUILD_BUILD_DIR", None)
         env1["CARGO_TARGET_DIR"] = str(tdir1)
-        env1["CARGO_BUILD_BUILD_DIR"] = str(tdir1)
         env2 = dict(base_env)
+        env2.pop("CARGO_BUILD_BUILD_DIR", None)
         env2["CARGO_TARGET_DIR"] = str(tdir2)
-        env2["CARGO_BUILD_BUILD_DIR"] = str(tdir2)
 
         if plugin is not None:
             fhome = (suite_work / f"forge-home-{label}").resolve()
@@ -5362,7 +5377,19 @@ def _init_local_git_repo(repo_dir: Path) -> None:
     git_run(repo_dir, ["config", "user.name", "forge-bench"])
     git_run(repo_dir, ["config", "user.email", "forge-bench@example.invalid"])
     git_run(repo_dir, ["add", "-A"])
-    git_run(repo_dir, ["commit", "-q", "-m", "worktree-stress baseline"])
+    git_run(
+        repo_dir,
+        [
+            "-c",
+            "commit.gpgsign=false",
+            "-c",
+            "core.hooksPath=/dev/null",
+            "commit",
+            "-q",
+            "-m",
+            "worktree-stress baseline",
+        ],
+    )
 
 
 def _add_detached_git_worktree(origin_repo: Path, wt_dir: Path) -> None:
@@ -5652,9 +5679,12 @@ def run_worktree_stress_suite(
             fstore = fhome / "store"
 
         def _make_env(tdir: Path) -> dict[str, str]:
+            # Do NOT set CARGO_BUILD_BUILD_DIR: forge-tool::front::cold_target() treats
+            # a set CARGO_BUILD_BUILD_DIR as non-cold, preventing workspace crates from
+            # being stored and masking the first-edit-after-worktree spike.
             ve = dict(base_env)
+            ve.pop("CARGO_BUILD_BUILD_DIR", None)
             ve["CARGO_TARGET_DIR"] = str(tdir)
-            ve["CARGO_BUILD_BUILD_DIR"] = str(tdir)
             if is_forge and fhome is not None and fstore is not None and plugin is not None:
                 ve["FORGE_HOME"] = str(fhome)
                 ve["FORGE_STORE"] = str(fstore)
@@ -7129,14 +7159,66 @@ def analyze_report_findings(
             h_scs = h.get("scenarios") or {}
             recorded_wts_failure = False
 
-            def _check_resource_bytes(sc_metric: str, b_val: int | None, h_val: int | None) -> None:
+            wts_wall_pct = max(max_regression_pct, WORKTREE_STRESS_WALL_REGRESSION_PCT)
+            wts_wall_floor_s = max(noise_floor_s, WORKTREE_STRESS_WALL_NOISE_FLOOR_S)
+            wts_rss_pct = max(max_regression_pct, WORKTREE_STRESS_RSS_REGRESSION_PCT)
+
+            def _check_wts_wall(sc_metric: str, b_val: float | int | None, h_val: float | int | None) -> None:
+                d = pct_delta(h_val, b_val)
+                if d is None or d <= max_regression_pct:
+                    return
+                abs_delta_s = float(h_val) - float(b_val)
+                if d > wts_wall_pct and abs_delta_s >= wts_wall_floor_s:
+                    regressions.append(
+                        {
+                            "target": target,
+                            "suite": "worktree-stress",
+                            "metric": sc_metric,
+                            "baseline": b_val,
+                            "head": h_val,
+                            "delta_pct": round(d, 2),
+                            "severity": "regression",
+                            "detail": (
+                                f"+{d:.2f}% exceeds {wts_wall_pct:.1f}% single-sample threshold "
+                                f"(+{abs_delta_s:.3f}s)"
+                            ),
+                        }
+                    )
+                else:
+                    noisy_deltas.append(
+                        {
+                            "target": target,
+                            "suite": "worktree-stress",
+                            "metric": sc_metric,
+                            "baseline": b_val,
+                            "head": h_val,
+                            "delta_pct": round(d, 2),
+                            "severity": "noise",
+                            "detail": (
+                                f"single-sample wall jitter (+{d:.2f}%, +{abs_delta_s * 1000:.1f} ms; "
+                                f"threshold >{wts_wall_pct:.1f}% and >={wts_wall_floor_s * 1000:.0f} ms)"
+                            ),
+                        }
+                    )
+
+            def _check_resource_bytes(
+                sc_metric: str,
+                b_val: int | None,
+                h_val: int | None,
+                *,
+                pct_threshold: float = max_regression_pct,
+                floor_bytes: int = DEFAULT_RESOURCE_REGRESSION_FLOOR_BYTES,
+                single_sample_noisy: bool = False,
+            ) -> None:
                 if b_val is None or h_val is None:
                     return
                 diff = int(h_val) - int(b_val)
                 if diff < DEFAULT_RESOURCE_REGRESSION_FLOOR_BYTES:
                     return
                 d = pct_delta(h_val, b_val)
-                if d is not None and d > max_regression_pct:
+                if d is None or d <= max_regression_pct:
+                    return
+                if diff >= floor_bytes and d > pct_threshold:
                     regressions.append(
                         {
                             "target": target,
@@ -7148,7 +7230,23 @@ def analyze_report_findings(
                             "severity": "regression",
                             "detail": (
                                 f"{sc_metric} increased {format_bytes(b_val)} -> {format_bytes(h_val)} "
-                                f"({d:+.1f}% > +{max_regression_pct:.1f}%)"
+                                f"({d:+.1f}% > +{pct_threshold:.1f}%)"
+                            ),
+                        }
+                    )
+                elif single_sample_noisy:
+                    noisy_deltas.append(
+                        {
+                            "target": target,
+                            "suite": "worktree-stress",
+                            "metric": sc_metric,
+                            "baseline": int(b_val),
+                            "head": int(h_val),
+                            "delta_pct": round(d, 2),
+                            "severity": "noise",
+                            "detail": (
+                                f"single-sample {sc_metric} jitter {format_bytes(b_val)} -> {format_bytes(h_val)} "
+                                f"({d:+.1f}%; threshold >+{pct_threshold:.1f}% and >={format_bytes(floor_bytes)})"
                             ),
                         }
                     )
@@ -7208,9 +7306,7 @@ def analyze_report_findings(
                             }
                         )
                 if b_sc_ok and h_sc_ok:
-                    _check_timing(
-                        target,
-                        "worktree-stress",
+                    _check_wts_wall(
                         f"{sc_name} (wall)",
                         b_sc.get("wall_s") if b_sc.get("wall_s") is not None else b_sc.get("wall_median_s"),
                         h_sc.get("wall_s") if h_sc.get("wall_s") is not None else h_sc.get("wall_median_s"),
@@ -7220,6 +7316,9 @@ def analyze_report_findings(
                             f"{sc_name} (peak RSS)",
                             b_sc.get("peak_rss_bytes"),
                             h_sc.get("peak_rss_bytes"),
+                            pct_threshold=wts_rss_pct,
+                            floor_bytes=WORKTREE_STRESS_RSS_FLOOR_BYTES,
+                            single_sample_noisy=True,
                         )
                     if sc_name in ("parallel-4wt-cold", "parallel-4wt-divergent-edits", "second-checkout"):
                         b_alloc = ((b_sc.get("disk") or {}).get("combined") or {}).get("allocated_bytes")

@@ -4006,6 +4006,7 @@ class PoquelinSuiteTests(unittest.TestCase):
             def fake_run_timed(cmd, *, cwd=None, env=None, timeout=None, **_kwargs):
                 assert cwd is not None and env is not None
                 self.assertNotIn("CARGO_INCREMENTAL", env)
+                self.assertNotIn("CARGO_BUILD_BUILD_DIR", env)
                 if "fetch" in cmd:
                     return {
                         "returncode": 0,
@@ -4103,7 +4104,7 @@ class PoquelinSuiteTests(unittest.TestCase):
                 }
 
             with (
-                patch.dict(os.environ, {"CARGO_INCREMENTAL": "0"}),
+                patch.dict(os.environ, {"CARGO_INCREMENTAL": "0", "CARGO_BUILD_BUILD_DIR": "/poisoned/build-dir"}),
                 patch.object(bench, "ensure_toolchain_installed", return_value=True),
                 patch.object(bench, "run_timed", side_effect=fake_run_timed),
                 patch.object(bench, "stripped_size_bytes", return_value=32000),
@@ -4667,8 +4668,16 @@ class WorktreeStressAndRssSamplerTests(unittest.TestCase):
         self.assertEqual(st_sum["misses"], 1)
         self.assertEqual(st_sum["stored"], 1)
         self.assertEqual(st_sum["hits_copy"], 126)
-        self.assertGreater(st_sum["hit_bytes_copy"], 1_500_000_000)
+        self.assertEqual(st_sum["hit_bytes_copy"], 1_590_000_000)
         self.assertEqual(st_sum["hit_rustc_ms_saved"], 240100)
+
+        # SI (1000-based, matching forge-tool::store::human) vs IEC (1024-based) byte parsing.
+        self.assertEqual(bench._parse_human_bytes("512 kB"), 512_000)
+        self.assertEqual(bench._parse_human_bytes("2.5 MB"), 2_500_000)
+        self.assertEqual(bench._parse_human_bytes("1.59 GB"), 1_590_000_000)
+        self.assertEqual(bench._parse_human_bytes("512 KiB"), 512 * 1024)
+        self.assertEqual(bench._parse_human_bytes("2 MiB"), 2 * 1024**2)
+        self.assertEqual(bench._parse_human_bytes("1 GiB"), 1024**3)
 
         merged = bench.merge_forge_store_stats([st, st_sum])
         self.assertEqual(merged["hits"], 130)
@@ -4747,6 +4756,7 @@ class WorktreeStressAndRssSamplerTests(unittest.TestCase):
             def fake_run_timed(cmd, *, cwd=None, env=None, timeout=None, on_spawn=None, **_kwargs):
                 assert cwd is not None and env is not None
                 self.assertNotIn("CARGO_INCREMENTAL", env)
+                self.assertNotIn("CARGO_BUILD_BUILD_DIR", env)
                 if "fetch" in cmd:
                     (cwd / "Cargo.lock").write_text("# lock\n", encoding="utf-8")
                     return {"returncode": 0, "timed_out": False, "wall_s": 0.05, "utime_s": 0.02, "stime_s": 0.01, "cpu_s": 0.03, "stdout": "", "stderr": ""}
@@ -4828,7 +4838,7 @@ class WorktreeStressAndRssSamplerTests(unittest.TestCase):
                 }
 
             with (
-                patch.dict(os.environ, {"CARGO_INCREMENTAL": "0"}),
+                patch.dict(os.environ, {"CARGO_INCREMENTAL": "0", "CARGO_BUILD_BUILD_DIR": "/poisoned/build-dir"}),
                 patch.object(bench, "ensure_toolchain_installed", return_value=True),
                 patch.object(bench, "run_timed", side_effect=fake_run_timed),
             ):
@@ -4863,6 +4873,11 @@ class WorktreeStressAndRssSamplerTests(unittest.TestCase):
             self.assertEqual(head_cold_st["hits"], 4)
             self.assertEqual(head_cold_st["hits_hardlink"], 4)
             self.assertEqual(head_cold_st["misses"], 4)
+            # Warm second-checkout must hit the store with zero misses (no CARGO_BUILD_BUILD_DIR poisoning).
+            for label in ("baseline", "head"):
+                sc2_st = res[label]["scenarios"]["second-checkout"]["store_stats"]
+                self.assertGreater(sc2_st["hits"], 0)
+                self.assertEqual(sc2_st["misses"], 0)
             # Hardlinked head uses strictly less combined allocated disk across 4 worktrees + store than copying baseline.
             head_alloc = res["head"]["scenarios"]["parallel-4wt-cold"]["disk"]["combined"]["allocated_bytes"]
             base_alloc = res["baseline"]["scenarios"]["parallel-4wt-cold"]["disk"]["combined"]["allocated_bytes"]
@@ -5020,6 +5035,17 @@ class WorktreeStressAndRssSamplerTests(unittest.TestCase):
         jitter_rep["suites"]["worktree-stress"]["head"]["scenarios"]["parallel-4wt-divergent-edits"]["peak_rss_bytes"] = 58_000_000
         jitter_regs, _ = bench.analyze_report_findings(jitter_rep, 5.0)
         self.assertEqual(jitter_regs, [])
+
+        # Moderate single-sample wall (+10%) and RSS (+10%) jitter must route to noisy_deltas, not regressions.
+        noisy_rep = json.loads(json.dumps(ok_rep))
+        noisy_rep["suites"]["worktree-stress"]["head"]["scenarios"]["edit-first-after-worktree"]["wall_s"] = 1.65
+        noisy_rep["suites"]["worktree-stress"]["head"]["scenarios"]["edit-first-after-worktree"]["wall_median_s"] = 1.65
+        noisy_rep["suites"]["worktree-stress"]["head"]["scenarios"]["parallel-4wt-divergent-edits"]["peak_rss_bytes"] = 880_000_000
+        noisy_regs, noisy_info = bench.analyze_report_findings(noisy_rep, 5.0)
+        self.assertEqual(noisy_regs, [])
+        noisy_metrics = {n["metric"] for n in noisy_info}
+        self.assertIn("edit-first-after-worktree (wall)", noisy_metrics)
+        self.assertIn("parallel-4wt-divergent-edits (peak RSS)", noisy_metrics)
 
 
 if __name__ == "__main__":

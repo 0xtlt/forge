@@ -9,7 +9,8 @@
 #     and stages a self-contained bench harness artifact.
 #   - Untrusted third-party / sandboxed Stage 2 workloads (bench-shopify: wasm32-wasip1,
 #     bench-external-linux: laravel/freya, bench-poquelin-linux: poquelin,
-#     bench-bun: oven-sh/bun, bench-top500: crates.io top-N) run strictly on Linux
+#     bench-worktree-stress-linux: multi-worktree stress, bench-bun: oven-sh/bun,
+#     bench-top500: crates.io top-N) run strictly on Linux
 #     inside unprivileged Docker containers:
 #       * --rm --user "$(id -u):$(id -g)" --cap-drop ALL --security-opt no-new-privileges:true
 #       * Default isolated PID namespace (host Runner.Worker & ACTIONS_RUNTIME_TOKEN
