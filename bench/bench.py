@@ -435,12 +435,13 @@ def dir_size_bytes(path: Path) -> int:
 
 
 def measure_disk_usage(paths: Path | list[Path] | tuple[Path, ...]) -> dict[str, int]:
-    """Measure apparent size (``st_size``) and actual allocated disk blocks (``st_blocks * 512``).
+    """Measure apparent size (``st_size``) and allocated disk blocks (``st_blocks * 512``).
 
     Deduplicates hardlinked inodes by ``(st_dev, st_ino)`` across all supplied
     paths so multi-directory totals (e.g. checkout1 + checkout2 + FORGE_HOME)
-    measure actual allocated blocks accurately without double-counting shared
-    inodes. Symlinks are measured via ``lstat`` and never followed.
+    avoid double-counting hardlinked files; copy-on-write reflinks / clonefile
+    copies have distinct inodes and their shared extents are counted once per
+    file. Symlinks are measured via ``lstat`` and never followed.
     """
     path_list = [paths] if isinstance(paths, Path) else list(paths)
     apparent = 0
@@ -4174,8 +4175,8 @@ def run_poquelin_suite(
     Measures 8 distinct developer scenarios across ``cargo`` (LLVM), ``forge baseline``,
     and ``forge head`` with isolated ``FORGE_HOME`` (isolating both ``store`` and
     ``native-cache``), interleaved multi-run repetitions, ``median(user_i + sys_i)`` CPU
-    aggregation, strict failed-run exclusion, CoW physical disk block accounting
-    (``st_blocks * 512`` alongside apparent size), and full LLVM fallback scanning across
+    aggregation, strict failed-run exclusion, allocated-block accounting (``st_blocks * 512``;
+    hardlinks deduped, reflinks not detected), and full LLVM fallback scanning across
     every scenario log including ``second-checkout``.
     """
     base_plugin = resolve_plugin_for_tc(baseline, toolchain)
@@ -4191,6 +4192,12 @@ def run_poquelin_suite(
     test_edit_runs = max(1, int(test_edit_runs))
 
     base_env = clean_base_env()
+    # Developer-workflow suite: measure Cargo's real profile defaults (dev = incremental,
+    # release = non-incremental) for all three variants. A CI-wide CARGO_INCREMENTAL=0
+    # would disable Cargo's incremental reuse in the edit-* scenarios and also switch
+    # Forge off its default cold-target path (forge-tool/src/front.rs `chosen`).
+    for var in ("CARGO_INCREMENTAL", "CARGO_BUILD_INCREMENTAL"):
+        base_env.pop(var, None)
     if not ensure_toolchain_installed(toolchain, base_env):
         return {
             "status": "skipped",
@@ -4241,7 +4248,15 @@ def run_poquelin_suite(
     # Pre-fetch crate dependencies once outside all timed measurements.
     fetch_copy = suite_work / "fetch-copy"
     copy_project_tree(src_dir, fetch_copy, ignore_names=(".git",), ignore_root_only=("target",))
-    subprocess.run([cargo_bin, f"+{toolchain}", "fetch", "-q"], cwd=fetch_copy, env=base_env, capture_output=True)
+    fetch_res = run_timed([cargo_bin, f"+{toolchain}", "fetch", "-q"], cwd=fetch_copy, env=base_env, timeout=timeout)
+    if fetch_res.get("rc") != 0 or fetch_res.get("timed_out"):
+        cleanup_directory(fetch_copy)
+        return {
+            "status": "error",
+            "error": f"poquelin cargo fetch failed (rc={fetch_res.get('rc')}, timed_out={fetch_res.get('timed_out')}): "
+            + ((fetch_res.get("stderr") or fetch_res.get("stdout") or "").strip()[:300]),
+            "target": target_triple,
+        }
     shared_lock = fetch_copy / "Cargo.lock" if (fetch_copy / "Cargo.lock").is_file() else None
     cleanup_directory(fetch_copy)
 
@@ -4284,6 +4299,7 @@ def run_poquelin_suite(
                 ve["FORGE_HOME"] = str(fhome)
                 ve["FORGE_STORE"] = str(fstore)
                 ve["FORGE_BACKEND"] = str(plugin)
+                ve["FORGE_NATIVE_CACHE"] = "1"
 
         variant_meta[label] = {
             "prefix_cmd": prefix_cmd,
@@ -4542,6 +4558,7 @@ def run_poquelin_suite(
             "test_edit_runs": test_edit_runs,
             "body_edit_file": POQUELIN_BODY_EDIT_REL_PATH,
             "iface_edit_file": POQUELIN_IFACE_EDIT_REL_PATH,
+            "cargo_incremental": "profile-default",
         },
         "cargo": results["cargo"],
         "baseline": results["baseline"],
@@ -7144,6 +7161,10 @@ def render_markdown(report: dict[str, Any], *, max_bytes: int = MAX_MARKDOWN_BYT
                 poq_fb_delta = f"{int(h.get('fallbacks', 0)) - int(b.get('fallbacks', 0)):+d}" if bh_ok else "-"
                 lines.append(
                     f"| LLVM fallbacks (all scenarios) | 0 | {b.get('fallbacks', 0)} | {h.get('fallbacks', 0)} | - | {poq_fb_delta} |"
+                )
+                lines.append("")
+                lines.append(
+                    "_Disk `alloc` uses `st_blocks * 512` (hardlinks deduplicated; copy-on-write reflinks are counted once per file)._"
                 )
                 lines.append("")
 

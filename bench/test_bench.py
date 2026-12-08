@@ -3960,7 +3960,7 @@ class PoquelinSuiteTests(unittest.TestCase):
             self.assertEqual(u_both["allocated_bytes"], u2["allocated_bytes"])
             self.assertLess(u_both["allocated_bytes"], u1["allocated_bytes"] + u2["allocated_bytes"])
 
-            # Verify st_blocks * 512 is used directly even when st_blocks * 512 < st_size (sparse/CoW).
+            # Verify st_blocks * 512 is used directly even when st_blocks * 512 < st_size (sparse/compressed).
             fake_stat = type(
                 "FakeStat",
                 (),
@@ -3992,6 +3992,9 @@ class PoquelinSuiteTests(unittest.TestCase):
 
             def fake_run_timed(cmd, *, cwd=None, env=None, timeout=None, **_kwargs):
                 assert cwd is not None and env is not None
+                self.assertNotIn("CARGO_INCREMENTAL", env)
+                if "fetch" in cmd:
+                    return {"rc": 0, "timed_out": False, "wall": 0.1, "user": 0.05, "sys": 0.01, "stdout": "", "stderr": ""}
                 exe = Path(cmd[0]).name
                 if exe == "forge-base":
                     label = "baseline"
@@ -4006,6 +4009,7 @@ class PoquelinSuiteTests(unittest.TestCase):
                 else:
                     self.assertIn("FORGE_HOME", env)
                     self.assertEqual(env["FORGE_STORE"], str(Path(env["FORGE_HOME"]) / "store"))
+                    self.assertEqual(env.get("FORGE_NATIVE_CACHE"), "1")
                     seen_forge_homes[label].add(env["FORGE_HOME"])
                     Path(env["FORGE_STORE"]).mkdir(parents=True, exist_ok=True)
                     (Path(env["FORGE_STORE"]) / "cached.obj").write_bytes(b"s" * 8192)
@@ -4060,6 +4064,7 @@ class PoquelinSuiteTests(unittest.TestCase):
                 }
 
             with (
+                patch.dict(os.environ, {"CARGO_INCREMENTAL": "0"}),
                 patch.object(bench, "ensure_toolchain_installed", return_value=True),
                 patch.object(bench, "run_timed", side_effect=fake_run_timed),
                 patch.object(bench, "stripped_size_bytes", return_value=32000),

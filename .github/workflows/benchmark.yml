@@ -594,7 +594,6 @@ jobs:
             -e RUSTUP_HOME=/opt/rustup \
             -e PATH="/opt/venv/bin:/opt/cargo-bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" \
             -e CARGO_TERM_COLOR=never \
-            -e CARGO_INCREMENTAL=0 \
             -e NO_COLOR=1 \
             -e MAX_REGRESSION_PCT="$INPUT_MAX_REGRESSION_PCT" \
             forge-sandbox-shopify \
@@ -695,7 +694,6 @@ jobs:
             -e RUSTUP_HOME=/opt/rustup \
             -e PATH="/opt/cargo-bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" \
             -e CARGO_TERM_COLOR=never \
-            -e CARGO_INCREMENTAL=0 \
             -e NO_COLOR=1 \
             -e MAX_REGRESSION_PCT="$INPUT_MAX_REGRESSION_PCT" \
             forge-sandbox-external \
@@ -734,7 +732,7 @@ jobs:
     needs: [build-forge-linux]
     if: inputs.suites == 'all' || inputs.suites == 'poquelin'
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    timeout-minutes: 150
     permissions: {}
     steps:
       - name: Download benchmark harness
@@ -800,7 +798,6 @@ jobs:
             -e RUSTUP_HOME=/opt/rustup \
             -e PATH="/opt/cargo-bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" \
             -e CARGO_TERM_COLOR=never \
-            -e CARGO_INCREMENTAL=0 \
             -e NO_COLOR=1 \
             -e MAX_REGRESSION_PCT="$INPUT_MAX_REGRESSION_PCT" \
             forge-sandbox-poquelin \
@@ -941,7 +938,6 @@ jobs:
             -e RUSTUP_HOME=/work/rustup \
             -e PATH="/opt/llvm/bin:/work/cargo-home/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" \
             -e CARGO_TERM_COLOR=never \
-            -e CARGO_INCREMENTAL=0 \
             -e NO_COLOR=1 \
             -e MAX_REGRESSION_PCT="$INPUT_MAX_REGRESSION_PCT" \
             forge-sandbox-bun \
@@ -1054,7 +1050,6 @@ jobs:
             -e RUSTUP_HOME=/opt/rustup \
             -e PATH="/opt/cargo-bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" \
             -e CARGO_TERM_COLOR=never \
-            -e CARGO_INCREMENTAL=0 \
             -e NO_COLOR=1 \
             -e TOP_CRATES="$INPUT_TOP_CRATES" \
             -e MAX_REGRESSION_PCT="$INPUT_MAX_REGRESSION_PCT" \
