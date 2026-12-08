@@ -208,6 +208,23 @@ fn plugin_label(path: &Path) -> String {
     path.display().to_string()
 }
 
+/// Safe removal hint for a foreign-host plugin: only suggest `rm -r` on a
+/// per-toolchain slot directory inside `backend/`, never on a shared directory
+/// such as `backend/` itself or the `forge` binary's directory.
+fn foreign_remove_cmd(foreign: &Path) -> String {
+    if let Some(dir) = foreign.parent()
+        && dir.parent().and_then(Path::file_name).is_some_and(|n| n == "backend")
+    {
+        return format!("rm -r {}", dir.display());
+    }
+    let marker = front::version_marker(foreign);
+    if marker.is_file() {
+        format!("rm {} {}", foreign.display(), marker.display())
+    } else {
+        format!("rm {}", foreign.display())
+    }
+}
+
 fn plugin(tc: &Result<Toolchain, String>, plugin: Option<&Path>, marker: Option<&Marker>, others: &[PathBuf]) -> Check {
     const WHAT: &str = "plugin";
     let build = "cargo build --release -p rustc_codegen_forge -p forge-tool && target/release/forge setup   # in Forge's checkout";
@@ -244,7 +261,19 @@ fn plugin(tc: &Result<Toolchain, String>, plugin: Option<&Path>, marker: Option<
         format!(" (+{} other installed: {})", labels.len(), labels.join(", "))
     };
     match (front::plugin_links_to(plugin, tc), marker) {
-        (_, Some(_)) => Check::new(Level::Pass, WHAT, format!("{path}, built for this rustc{extra}")),
+        (_, Some(_)) => {
+            // Left behind by a toolchain for another machine (x64 on Apple silicon).
+            if let Some(foreign) = others.iter().find(|p| Marker::read(p).is_some_and(|m| m.foreign())) {
+                Check::new(
+                    Level::Warn,
+                    WHAT,
+                    format!("{path}, built for this rustc{extra}; {} is for another machine, nothing here loads it", foreign.display()),
+                )
+                .fix(foreign_remove_cmd(foreign))
+            } else {
+                Check::new(Level::Pass, WHAT, format!("{path}, built for this rustc{extra}"))
+            }
+        }
         (Some(_), None) => Check::new(Level::Warn, WHAT, format!("{path}, built for this rustc, has no marker{extra}")).fix("forge setup"),
         (None, None) => Check::new(Level::Warn, WHAT, format!("{path} does not say which rustc it was built for{extra}")).fix("forge setup"),
     }
@@ -284,11 +313,42 @@ fn store_check(resolved: &ResolvedStore, target: Option<&Path>) -> Check {
     }
 }
 
+/// Is this process an x64 one that Rosetta runs on Apple silicon?
+/// `__FORGE_ROSETTA=0|1` decides instead, for the tests.
+fn under_rosetta() -> bool {
+    match std::env::var("__FORGE_ROSETTA").as_deref() {
+        Ok("0") => false,
+        Ok("1") => true,
+        _ => translated(),
+    }
+}
+
+#[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+fn translated() -> bool {
+    let mut translated: libc::c_int = 0;
+    let mut len = std::mem::size_of::<libc::c_int>();
+    // SAFETY: the name is NUL-terminated and `translated` is `len` bytes.
+    let ok = unsafe {
+        libc::sysctlbyname(c"sysctl.proc_translated".as_ptr(), (&raw mut translated).cast(), &mut len, std::ptr::null_mut(), 0)
+    };
+    ok == 0 && translated == 1
+}
+
+#[cfg(not(all(target_os = "macos", target_arch = "x86_64")))]
+fn translated() -> bool {
+    false
+}
+
 /// The machine `forge` runs on, and what loads the plugin there.
-fn host(host: &str, plugin: &str) -> Check {
+fn host(host: &str, plugin: &str, rosetta: bool) -> Check {
     const WHAT: &str = "host";
     if wrapper::is_linux_gnu_host(host) {
         Check::new(Level::Pass, WHAT, format!("{host}: native Linux host, rustc loads {plugin}"))
+    } else if rosetta {
+        // rustup's default host is x64 on Apple silicon: its toolchains, and
+        // the `forge` they build, work but run translated.
+        Check::new(Level::Warn, WHAT, format!("{host} under Rosetta: rustc loads {plugin}, translated and slower than native"))
+            .fix("rustup set default-host aarch64-apple-darwin, reinstall the toolchains, then rebuild Forge and run `forge setup`")
     } else if wrapper::host_supported(host) {
         Check::new(Level::Pass, WHAT, format!("{host}: rustc loads {plugin}"))
     } else {
@@ -335,7 +395,7 @@ pub fn run(args: &[String]) -> i32 {
     let others: Vec<PathBuf> = plugins.into_iter().filter(|p| found.as_ref() != Some(p)).collect();
     let marker = found.as_deref().and_then(Marker::read);
     let mut checks: Vec<Check> = forge_on_path().into_iter().collect();
-    checks.push(host(HOST_TARGET, front::plugin_file_name(std::env::consts::OS)));
+    checks.push(host(HOST_TARGET, front::plugin_file_name(std::env::consts::OS), under_rosetta()));
     checks.push(toolchain(&tc, marker.as_ref()));
     if let (Ok(tc), Ok(dir)) = (&tc, std::env::current_dir()) {
         checks.extend(project(tc, &dir));
@@ -390,7 +450,7 @@ mod tests {
     #[test]
     fn linux_gnu_hosts_are_native_and_need_a_linker() {
         for linux in ["aarch64-unknown-linux-gnu", "x86_64-unknown-linux-gnu"] {
-            let check = host(linux, "librustc_codegen_forge.so");
+            let check = host(linux, "librustc_codegen_forge.so", false);
             assert_eq!(check.level, Level::Pass);
             assert!(check.to_string().contains("native Linux host") && check.to_string().contains(".so"), "{check}");
             assert_eq!(linux_linker(linux, Some(Path::new("/usr/bin/cc"))).unwrap().level, Level::Pass);
@@ -400,10 +460,15 @@ mod tests {
             // Not opt-in, unlike Windows.
             assert!(windows(linux, false).is_none());
         }
-        assert_eq!(host("aarch64-apple-darwin", "librustc_codegen_forge.dylib").level, Level::Pass);
+        for mac in ["aarch64-apple-darwin", "x86_64-apple-darwin"] {
+            assert_eq!(host(mac, "librustc_codegen_forge.dylib", false).level, Level::Pass, "{mac}");
+        }
+        let translated = host("x86_64-apple-darwin", "librustc_codegen_forge.dylib", true);
+        assert_eq!(translated.level, Level::Warn);
+        assert!(translated.to_string().contains("rustup set default-host aarch64-apple-darwin"), "{translated}");
         assert!(linux_linker("aarch64-apple-darwin", None).is_none());
-        for other in ["riscv64gc-unknown-linux-gnu", "aarch64-unknown-linux-musl", "x86_64-apple-darwin"] {
-            let check = host(other, "p");
+        for other in ["riscv64gc-unknown-linux-gnu", "aarch64-unknown-linux-musl"] {
+            let check = host(other, "p", false);
             assert_eq!(check.level, Level::Fail, "{other}");
             assert!(check.to_string().contains("aarch64-unknown-linux-gnu"), "{check}");
             assert!(linux_linker(other, None).is_none());
@@ -443,6 +508,34 @@ mod tests {
         assert_eq!(project_toolchain(&inner), Some((dir.join("rust-toolchain.toml"), "1.90".into())));
         fs::write(dir.join("a/rust-toolchain"), "nightly-2026-11-13\n").unwrap();
         assert_eq!(project_toolchain(&inner), Some((dir.join("a/rust-toolchain"), "nightly-2026-11-13".into())));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn foreign_remove_cmd_only_uses_rm_r_for_backend_slots() {
+        let dir = store::test_dir("foreign-remove");
+        let slot_dir = dir.join("home/backend/nightly-x86_64");
+        let slot_plugin = slot_dir.join(front::PLUGIN);
+        fs::create_dir_all(&slot_dir).unwrap();
+        fs::write(&slot_plugin, "").unwrap();
+        fs::write(front::version_marker(&slot_plugin), "").unwrap();
+        assert_eq!(foreign_remove_cmd(&slot_plugin), format!("rm -r {}", slot_dir.display()));
+
+        let top_plugin = dir.join("home/backend").join(front::PLUGIN);
+        fs::write(&top_plugin, "").unwrap();
+        let top_marker = front::version_marker(&top_plugin);
+        fs::write(&top_marker, "").unwrap();
+        assert_eq!(foreign_remove_cmd(&top_plugin), format!("rm {} {}", top_plugin.display(), top_marker.display()));
+
+        let bin_dir = dir.join("cargo/bin");
+        fs::create_dir_all(&bin_dir).unwrap();
+        let sibling_plugin = bin_dir.join(front::PLUGIN);
+        fs::write(&sibling_plugin, "").unwrap();
+        assert_eq!(foreign_remove_cmd(&sibling_plugin), format!("rm {}", sibling_plugin.display()));
+        let sibling_marker = front::version_marker(&sibling_plugin);
+        fs::write(&sibling_marker, "").unwrap();
+        assert_eq!(foreign_remove_cmd(&sibling_plugin), format!("rm {} {}", sibling_plugin.display(), sibling_marker.display()));
+
         fs::remove_dir_all(dir).unwrap();
     }
 }

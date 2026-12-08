@@ -41,7 +41,7 @@ pub(crate) const PLUGIN: &str = "rustc_codegen_forge.dll";
 /// Can Forge compile the host's proc-macros (`--host-macros`) here: the
 /// shared libraries rustc loads into itself.
 const HOST_MACRO_HOST: bool = cfg!(any(
-    all(target_os = "macos", target_arch = "aarch64"),
+    all(target_os = "macos", any(target_arch = "aarch64", target_arch = "x86_64")),
     all(target_os = "linux", target_env = "gnu", any(target_arch = "aarch64", target_arch = "x86_64")),
 ));
 
@@ -1108,8 +1108,9 @@ fn find_rustup_toolchain(rustup_home: &Path, selected: Option<(&str, Source)>, p
     }
     // Only if it is installed (no rustup, which would install it): the
     // plugin's rustc stays there when `rustup update` replaces `nightly`/`stable`.
+    // Not a plugin for another machine: its toolchain cannot load it either.
     for plugin in plugins {
-        let pinned = Marker::read(plugin).and_then(|m| m.toolchain);
+        let pinned = Marker::read(plugin).filter(|m| !m.foreign()).and_then(|m| m.toolchain);
         if let Some(tc) = pinned.and_then(|name| direct(&name, Source::Marker)) {
             return Ok(tc);
         }
@@ -1356,7 +1357,13 @@ pub(crate) fn plugin_mismatch(plugin: &Path, tc: &Toolchain) -> Option<String> {
     let line = |v: &str| v.lines().next().unwrap_or("?").to_string();
     let marker = Marker::read(plugin);
     if let Some(m) = &marker && !m.built_for(tc) {
-        return Some(format!("the Forge plugin was built for `{}`, not `{}`", line(&m.version), line(&tc.version)));
+        let (built, this) = (line(&m.version), line(&tc.version));
+        // Same release for another machine: an x64 and an Arm64 toolchain.
+        let host = |v: &str| v.lines().find_map(|l| l.strip_prefix("host: ")).map(str::to_owned);
+        if built == this && let (Some(a), Some(b)) = (host(&m.version), host(&tc.version)) && a != b {
+            return Some(format!("the Forge plugin was built for `{built}` on {a}, not on {b}"));
+        }
+        return Some(format!("the Forge plugin was built for `{built}`, not `{this}`"));
     }
     let driver = plugin_driver(plugin).filter(|driver| !tc.has_driver(driver))?;
     Some(match marker {
@@ -1661,6 +1668,13 @@ impl Marker {
 
     pub(crate) fn built_for(&self, tc: &Toolchain) -> bool {
         self.version.trim_end().lines().eq(tc.version.trim_end().lines())
+    }
+
+    /// Built for a rustc of another machine, which no rustc here loads (an
+    /// x64 plugin left behind after moving to an Arm64 toolchain). Markers
+    /// without a host line say nothing.
+    pub(crate) fn foreign(&self) -> bool {
+        self.version.lines().find_map(|l| l.strip_prefix("host: ")).is_some_and(|h| h.trim() != HOST_TARGET)
     }
 }
 
@@ -4889,8 +4903,9 @@ fn plugin_dest(backend_dir: &Path, source: &Path, tc: &Toolchain) -> PathBuf {
         return source.to_path_buf();
     }
     let top = backend_dir.join(PLUGIN);
+    // A plugin for another machine is not kept: nothing here can load it.
     let top_is_other = top.is_file()
-        && !Marker::read(&top).is_some_and(|m| m.built_for(tc))
+        && !Marker::read(&top).is_some_and(|m| m.built_for(tc) || m.foreign())
         && plugin_driver(&top).is_some_and(|d| !tc.has_driver(&d));
     if !top_is_other {
         return top;
@@ -5213,13 +5228,15 @@ mod tests {
         assert_eq!(host_mismatch(HOST_TARGET), None);
         let other = if HOST_TARGET == "x86_64-unknown-linux-gnu" { "aarch64-unknown-linux-gnu" } else { "x86_64-unknown-linux-gnu" };
         assert!(host_mismatch(other).unwrap().contains(&format!("requires a {HOST_TARGET} host (host is {other})")));
-        for host in ["aarch64-unknown-linux-gnu", "x86_64-unknown-linux-gnu", "aarch64-apple-darwin"] {
+        for host in ["aarch64-unknown-linux-gnu", "x86_64-unknown-linux-gnu", "aarch64-apple-darwin", "x86_64-apple-darwin"] {
             assert!(crate::wrapper::host_supported(host), "{host}");
             assert!(crate::wrapper::supported_target(host), "{host}");
         }
-        for host in ["aarch64-unknown-linux-musl", "riscv64gc-unknown-linux-gnu", "x86_64-apple-darwin", "i686-unknown-linux-gnu"] {
+        for host in ["aarch64-unknown-linux-musl", "riscv64gc-unknown-linux-gnu", "i686-unknown-linux-gnu"] {
             assert!(!crate::wrapper::host_supported(host), "{host}");
         }
+        #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+        assert_eq!(HOST_TARGET, "x86_64-apple-darwin");
         #[cfg(all(target_os = "linux", target_env = "gnu", target_arch = "aarch64"))]
         assert_eq!(HOST_TARGET, "aarch64-unknown-linux-gnu");
         #[cfg(all(target_os = "linux", target_env = "gnu", target_arch = "x86_64"))]
@@ -5951,6 +5968,21 @@ mod tests {
         assert!(cl_check.exists(), "classic check-only .rmeta must stay intact");
         assert!(!cl_bin.exists() && !cl_bin_dep.exists(), "classic plain-cargo bin hash+dep must be invalidated");
 
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_plugin_for_the_same_rustc_on_another_host_says_so() {
+        let dir = store::test_dir("plugin-other-host");
+        let plugin = dir.join(PLUGIN);
+        fs::write(&plugin, "plugin").unwrap();
+        let version = |host: &str| format!("rustc 1.102.0-nightly (8eb778d04 2026-11-12)\nhost: {host}\nrelease: 1.102.0-nightly\n");
+        let marker = Marker { version: version("x86_64-apple-darwin"), toolchain: None };
+        fs::write(version_marker(&plugin), marker.to_text()).unwrap();
+        let tc = |host: &str| Toolchain { cargo: "/tc/bin/cargo".into(), rustc: "/tc/bin/rustc".into(), version: version(host), source: Source::Nightly };
+        assert_eq!(plugin_mismatch(&plugin, &tc("x86_64-apple-darwin")), None);
+        let why = plugin_mismatch(&plugin, &tc("aarch64-apple-darwin")).unwrap();
+        assert!(why.ends_with("on x86_64-apple-darwin, not on aarch64-apple-darwin"), "{why}");
         fs::remove_dir_all(dir).unwrap();
     }
 

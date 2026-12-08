@@ -31,7 +31,7 @@ These flags are taken out of the command line before Cargo sees it.
 | `--llvm` | Compile with LLVM instead of the Forge backend (the store and parallel frontend stay on) |
 | `--no-store` | Do not read or write the shared store |
 | `--unwind` | Compile units without `panic=abort` with Forge as well. This is already the default unless the profile sets `panic = "abort"`. On `x86_64-pc-windows-msvc` these units otherwise use LLVM; `--unwind` compiles them with Forge's `__CxxFrameHandler3` funclets (experimental) |
-| `--host-macros` | Also compile proc-macros and host libraries with Forge (Apple Arm64 and Linux glibc hosts). Same as `FORGE_HOST_MACROS=1`. A proc-macro that rustc cannot load goes back to LLVM |
+| `--host-macros` | Also compile proc-macros and host libraries with Forge (macOS and Linux glibc hosts). Same as `FORGE_HOST_MACROS=1`. A proc-macro that rustc cannot load goes back to LLVM |
 | `--power auto\|eco\|max` | How much of the machine a build uses. Same as `FORGE_POWER`, and the flag wins |
 
 ### When LLVM is used instead

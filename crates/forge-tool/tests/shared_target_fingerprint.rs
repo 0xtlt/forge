@@ -275,10 +275,13 @@ fn find_matching_backend() -> Option<PathBuf> {
         return None;
     }
     let current = String::from_utf8_lossy(&out.stdout);
-    fn commit(s: &str) -> Option<&str> {
-        s.lines().find_map(|l| l.strip_prefix("commit-hash: ")).map(str::trim)
+    // The same rustc for the same machine: an x64 and an Arm64 toolchain
+    // share a commit.
+    fn field<'a>(s: &'a str, name: &str) -> Option<&'a str> {
+        s.lines().find_map(|l| l.strip_prefix(name)).map(str::trim)
     }
-    (commit(&recorded).is_some() && commit(&recorded) == commit(&current)).then_some(candidate)
+    let same = |name| field(&recorded, name).is_some() && field(&recorded, name) == field(&current, name);
+    (same("commit-hash: ") && same("host: ")).then_some(candidate)
 }
 
 #[test]
