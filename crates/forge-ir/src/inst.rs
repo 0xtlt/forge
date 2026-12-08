@@ -353,8 +353,9 @@ impl IntCC {
     }
 }
 
-/// Float comparisons. `Ne` is *unordered or not equal* (Rust `!=`); all
-/// others are ordered (false if either operand is NaN).
+/// Float comparisons. `Ne` is *unordered or not equal* (Rust `!=`), and `Uno`
+/// is *unordered* (true if either operand is NaN). All other comparisons are
+/// ordered (false if either operand is NaN).
 #[derive(serde::Serialize, serde::Deserialize, Copy, Clone, PartialEq, Eq, Hash, Debug)]
 pub enum FloatCC {
     Eq,
