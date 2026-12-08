@@ -401,8 +401,10 @@ impl FloatCC {
 ///   `stof utof` (result `f32x4`/`f64x2`), `ftos_sat ftou_sat` (result
 ///   `i32x4`/`i64x2`, Rust `as` semantics: saturating, NaN -> 0).
 /// * `VReduce`: `iadd` (wrapping) `smin smax umin umax` on integer shapes;
-///   `fadd` (strictly in lane order: `((l0 + l1) + l2) + l3`), `fmin fmax` on
-///   float shapes.
+///   `fadd fmin fmax` on float shapes. Every reduction is a sequential left
+///   fold over the shape's lanes: `op(op(l0, l1), l2) ...`. Thus `fadd` is
+///   not reassociated, and `fmin`/`fmax` retain their operand-order NaN
+///   behavior.
 #[derive(serde::Serialize, serde::Deserialize, Copy, Clone, PartialEq, Eq, Hash, Debug)]
 pub enum VecShape {
     I8x16,
