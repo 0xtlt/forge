@@ -372,8 +372,10 @@ forge compile in.fir -o out.o [-O0..-O3] [--verify] [--target TRIPLE] [-j N]
 forge disasm  in.fir [-O..]            # compile, then print llvm-objdump output
 forge opt     in.fir [-O..]            # print the optimized IR
 forge bench   in.fir [-O..] [-n ITERS] [-j N]   # time the optimizer and code generator
-forge gen     out.fir [NUM_FUNCS] [--big]       # synthetic benchmark module (default 1000 functions)
+forge gen     out.fir [N] [--big]              # synthetic benchmark module
 ```
+
+Without `--big`, `forge gen` writes `N` functions. With `--big`, it instead writes one function containing `N` diamond segments. `N` defaults to `1000` in both modes.
 
 `forge bench x.fir` benchmarks the code generator. `forge bench` without a `.fir` file is `cargo bench`. To dump a crate's IR from rustc, set `FORGE_DUMP_IR=1` (see [Architecture](architecture.md#debug-knobs)).
 

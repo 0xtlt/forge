@@ -33,7 +33,7 @@
 //! forge disasm  in.fir [-O..]        # compile and print llvm-objdump output
 //! forge opt     in.fir -O2           # print optimized IR
 //! forge bench   in.fir [-O..] [-n ITERS] [-j N]
-//! forge gen     out.fir [N]          # synthetic benchmark module (N functions)
+//! forge gen     out.fir [N] [--big] # N functions, or N diamond segments in one function with --big
 //! ```
 
 mod audit;
@@ -160,7 +160,7 @@ fn usage() -> ExitCode {
          \x20 FORGE_NATIVE_CACHE=0 (do not cache C/C++ objects; 1: without ccache even if it is installed),\n\
          \x20 FORGE_STORE_VERIFY=1 (quarantine store entries that fail verification, and say so),\n\
          \x20 FORGE_ALLOW_UNTRUSTED_BACKEND=1 (load a plugin that other users could have replaced)\n\n\
-         IR tools:\n  forge compile in.fir -o out.o [-O0..-O3] [--verify] [--target T] [-j N]\n  forge disasm in.fir [-O..]\n  forge opt in.fir [-O..]          (print optimized IR)\n  forge bench in.fir [-O..] [-n ITERS] [-j N]\n  forge gen out.fir [NUM_FUNCS] [--big]"
+         IR tools:\n  forge compile in.fir -o out.o [-O0..-O3] [--verify] [--target T] [-j N]\n  forge disasm in.fir [-O..]\n  forge opt in.fir [-O..]          (print optimized IR)\n  forge bench in.fir [-O..] [-n ITERS] [-j N]\n  forge gen out.fir [N] [--big]  (N functions; --big: N diamond segments in one function)"
     );
     ExitCode::from(2)
 }
