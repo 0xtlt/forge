@@ -1649,7 +1649,7 @@ enum ScanPayload {
         body_start: usize,
         /// Where the concatenated body bytes begin in `bytes` (set when `index` is `Some`).
         bodies_offset: usize,
-        index: Option<forge_ir::sidecar::BinIndex>,
+        index: Option<Box<forge_ir::sidecar::BinIndex>>,
     },
 }
 
@@ -1692,9 +1692,9 @@ impl Scan {
                 if let Some(index) = index {
                     let raw_bodies = bytes.get(bodies_offset..).ok_or_else(|| "truncated binary LTO module".to_string())?;
                     if wire {
-                        forge_ir::sidecar::decode_wire_indexed_module(index, raw_bodies, None, rebuild_indices)
+                        forge_ir::sidecar::decode_wire_indexed_module(*index, raw_bodies, None, rebuild_indices)
                     } else {
-                        forge_ir::sidecar::decode_indexed_module(index, raw_bodies, None)
+                        forge_ir::sidecar::decode_indexed_module(*index, raw_bodies, None)
                     }
                 } else if wire {
                     let (index, raw_bodies) = forge_ir::sidecar::decode_wire_index(&bytes[body_start..])
@@ -1947,7 +1947,7 @@ fn scan_bytes_inner(path: &Path, bytes: Vec<u8>, eager: bool, wire_deferred_veri
         syms[id as usize].root = true;
     }
     Ok(Scan {
-        payload: ScanPayload::Binary { wire, bytes, body_start, bodies_offset, index: Some(index) },
+        payload: ScanPayload::Binary { wire, bytes, body_start, bodies_offset, index: Some(Box::new(index)) },
         private,
         asm_syms,
         level,
@@ -2234,7 +2234,7 @@ impl Scans {
                 }
                 ScanPayload::Binary { wire, bytes, body_start, bodies_offset, index } => {
                     let (idx, raw_bodies) = match index {
-                        Some(idx) => (idx, bytes.get(bodies_offset..).ok_or_else(|| "truncated binary LTO module".to_string())?),
+                        Some(idx) => (*idx, bytes.get(bodies_offset..).ok_or_else(|| "truncated binary LTO module".to_string())?),
                         None if wire => forge_ir::sidecar::decode_wire_index(&bytes[body_start..]).map_err(|e| format!("a Forge LTO module: {e}"))?,
                         None => forge_ir::sidecar::decode_binary_index(&bytes[body_start..]).map_err(|e| format!("a Forge LTO module: {e}"))?,
                     };
