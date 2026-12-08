@@ -953,25 +953,46 @@ mod tests {
         if !can_clamp() {
             return;
         }
-        // A program of the system would lose the variable: a copy does not.
+        // A program of the system would lose the variable: this test binary,
+        // which `clamped_child` turns into the child, does not. (A copy of
+        // /bin/sh is killed by the launch constraints of recent macOS, and
+        // reported with a crash dialog.)
         let dir = crate::store::test_dir("clamped");
-        let sh = dir.join("sh");
-        std::fs::copy("/bin/sh", &sh).unwrap();
-        let run = |script: &str| {
-            let mut cmd = Command::new(&sh);
-            cmd.args(["-c", script, "name", "a b"]).env("DYLD_FALLBACK_LIBRARY_PATH", "/x y").env("OTHER", "o").env_remove("HOME").current_dir(&dir);
-            clamped(&cmd).output().unwrap()
-        };
-        let out = run("echo \"$1|$DYLD_FALLBACK_LIBRARY_PATH|$OTHER|${HOME-unset}|$(/usr/bin/basename \"$PWD\")\"");
+        let mut cmd = Command::new(std::env::current_exe().unwrap());
+        cmd.args(["--exact", "power::tests::clamped_child", "--ignored", "--nocapture", "--test-threads=1", "a b"])
+            .env("__FORGE_CLAMPED_CHILD", "1")
+            .env("DYLD_FALLBACK_LIBRARY_PATH", "/x y")
+            .env("OTHER", "o")
+            .env_remove("HOME")
+            .current_dir(&dir);
+        let out = clamped(&cmd).output().unwrap();
         let dir_name = dir.file_name().unwrap().to_string_lossy();
         let text = String::from_utf8_lossy(&out.stdout);
-        // A hardened copy of the shell may not be allowed to run, or may
-        // itself refuse DYLD variables; its other output still counts.
-        if out.status.success() {
-            assert!(text.starts_with("a b|") && text.trim_end().ends_with(&format!("|o|unset|{dir_name}")), "{text}");
-        }
+        assert!(out.status.success(), "{text}{}", String::from_utf8_lossy(&out.stderr));
+        let line = text.lines().find_map(|l| l.split_once("clamped child: ").map(|(_, rest)| rest)).unwrap_or_else(|| panic!("{text}"));
+        assert_eq!(line, format!("a b|/x y|o|unset|{dir_name}"));
         assert_eq!(clamped(Command::new("/bin/sh").args(["-c", "exit 7"])).status().unwrap().code(), Some(7));
         assert_eq!(clamped(Command::new("/bin/sh").args(["-c", "kill -9 $$"])).status().unwrap().signal(), Some(9));
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// What `a_clamped_command_keeps_its_environment_and_its_end` runs.
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "the child of a_clamped_command_keeps_its_environment_and_its_end"]
+    fn clamped_child() {
+        if std::env::var_os("__FORGE_CLAMPED_CHILD").is_none() {
+            return;
+        }
+        let var = |name| std::env::var(name).unwrap_or_else(|_| "unset".into());
+        let cwd = std::env::current_dir().unwrap();
+        println!(
+            "clamped child: {}|{}|{}|{}|{}",
+            std::env::args().next_back().unwrap(),
+            var("DYLD_FALLBACK_LIBRARY_PATH"),
+            var("OTHER"),
+            var("HOME"),
+            cwd.file_name().unwrap().to_string_lossy()
+        );
     }
 }

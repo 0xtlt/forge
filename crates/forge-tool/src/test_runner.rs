@@ -2069,8 +2069,11 @@ mod tests {
 
         let attempt = run_once(Command::new("/no/such/program"), true, None, Duration::from_secs(60), &mut |_| {});
         assert!(matches!(attempt.outcome, Outcome::Failed(why) if why.starts_with("cannot start")));
-        let mut crash = Command::new("sh");
-        crash.args(["-c", "kill -SEGV $$"]);
-        assert_eq!(run_once(crash, true, None, Duration::from_secs(60), &mut |_| {}).outcome, Outcome::Failed("signal 11 (SIGSEGV)".into()));
+        // Killed, not crashed: macOS reports a crashing process with a dialog.
+        let mut killed = Command::new("sh");
+        killed.args(["-c", "kill -KILL $$"]);
+        assert_eq!(run_once(killed, true, None, Duration::from_secs(60), &mut |_| {}).outcome, Outcome::Failed("signal 9 (SIGKILL)".into()));
+        use std::os::unix::process::ExitStatusExt;
+        assert_eq!(describe(ExitStatus::from_raw(libc::SIGSEGV)), "signal 11 (SIGSEGV)");
     }
 }
