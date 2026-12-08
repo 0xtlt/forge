@@ -69,8 +69,9 @@ fn lsda_align(table: &[u8]) -> u64 {
 }
 
 /// Writes an object file for `triple` containing the compiled `funcs` and
-/// every data object defined in `decls`. Functions declared in `decls` but
-/// not present in `funcs` become undefined (imported) symbols.
+/// every data object defined in `decls`. Function declarations absent from
+/// `funcs` become undefined (imported) symbols only when referenced;
+/// unreferenced imports are not emitted.
 pub fn write_object(
     triple: &Triple,
     decls: &ModuleDecls,
