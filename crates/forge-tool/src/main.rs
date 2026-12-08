@@ -157,7 +157,7 @@ fn usage() -> ExitCode {
          \x20 FORGE_JOBS (cargo's -j), FORGE_CODEGEN_THREADS (per rustc), FORGE_SCHEDULER=0 (do not\n\
          \x20 share the CPU budget with the other builds of the machine),\n\
          \x20 FORGE_BUILD_STD=1 (build and run: compile std with Forge too, once per toolchain and flags)\n\
-         \x20 FORGE_NATIVE_CACHE=0 (do not cache C/C++ objects; 1: without ccache even if it is installed),\n\
+         \x20 FORGE_NATIVE_CACHE=0 (do not cache C/C++ objects; 1: use the built-in cache even when ccache is installed),\n\
          \x20 FORGE_STORE_VERIFY=1 (quarantine store entries that fail verification, and say so),\n\
          \x20 FORGE_ALLOW_UNTRUSTED_BACKEND=1 (load a plugin that other users could have replaced)\n\n\
          IR tools:\n  forge compile in.fir -o out.o [-O0..-O3] [--verify] [--target T] [-j N]\n  forge disasm in.fir [-O..]\n  forge opt in.fir [-O..]          (print optimized IR)\n  forge bench in.fir [-O..] [-n ITERS] [-j N]\n  forge gen out.fir [NUM_FUNCS] [--big]"
