@@ -84,8 +84,8 @@ pub fn scale() -> usize {
     std::env::var("FORGE_FUZZ_SCALE").ok().and_then(|s| s.parse().ok()).unwrap_or(1)
 }
 
-/// Every prefix of `seed` (a stride of them when long), then `count`
-/// mutants.
+/// Proper prefixes of `seed` (a stride of them when long), then
+/// `count * scale()` mutants.
 pub fn adversarial(seed: &[u8], count: usize, rng_seed: u64) -> Vec<Vec<u8>> {
     let step = (seed.len() / 256).max(1);
     let mut out: Vec<Vec<u8>> = (0..seed.len()).step_by(step).map(|n| seed[..n].to_vec()).collect();
