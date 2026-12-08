@@ -498,7 +498,10 @@ fn call_system_allocator(module: &mut ir::Module, sa: &SystemAlloc) {
                 // divisible by its alignment therefore meets glibc's size test.
                 match body.value_inst_data(size) {
                     Some(&InstData::Binary { op: ir::BinaryOp::Ishl, args: [_, bits] }) =>
-                        cst(bits).is_some_and(|b| (b & 63) >= u64::from(al.trailing_zeros())),
+                        cst(bits).is_some_and(|b| {
+                            // A shift is masked by the operand width (31 for i32, not always 63).
+                            (b & u64::from(body.value_type(size).bits() - 1)) >= u64::from(al.trailing_zeros())
+                        }),
                     Some(&InstData::Binary { op: ir::BinaryOp::Imul | ir::BinaryOp::Band, args }) =>
                         args.into_iter().any(|v| cst(v).is_some_and(|k| k.is_multiple_of(al))),
                     _ => false,
@@ -752,6 +755,38 @@ block0:
                 _ => None,
             }).collect();
             assert_eq!(calls, expected);
+        }
+    }
+
+    #[test]
+    fn allocator_fast_path_masks_shifts_by_value_width() {
+        let sa = SystemAlloc { names: ["alloc", "dealloc", "resize"].map(str::to_owned), malloc_align: 1 };
+        for (ptr32, ty, shifts, expected) in [
+            (true, "i32", [4, 32, 64], ["malloc", "alloc", "alloc"]),
+            (false, "i64", [4, 32, 64], ["malloc", "malloc", "alloc"]),
+        ] {
+            let mut source = String::new();
+            if ptr32 {
+                source.push_str("ptr32\n");
+            }
+            source.push_str(&format!(
+                "decl @alloc({ty}, {ty}) -> {ty} import\nfunc @f() export {{\nblock0:\n  a = iconst.{ty} 16\n"
+            ));
+            for (k, shift) in shifts.into_iter().enumerate() {
+                source.push_str(&format!(
+                    "  s{k} = iconst.{ty} {shift}\n  z{k} = ishl a, s{k}\n  c{k} = call @alloc(z{k}, a)\n"
+                ));
+            }
+            source.push_str("  return\n}\n");
+            let mut m = ir::parse::parse_module(&source).unwrap();
+            call_system_allocator(&mut m, &sa);
+            ir::verify::verify_module(&m).unwrap();
+            let f = m.body(m.decls.func_by_name("f").unwrap()).unwrap();
+            let calls: Vec<_> = f.layout_insts().filter_map(|(_, inst)| match *f.inst(inst) {
+                ir::InstData::Call { callee, .. } => Some(m.decls.func(callee).name.as_str()),
+                _ => None,
+            }).collect();
+            assert_eq!(calls, expected, "ptr32={ptr32}");
         }
     }
 
