@@ -89,7 +89,7 @@ emit.rs                     frame layout, prologue/epilogue, edits (moves),
     (lane 0), float lane 0 is a register alias (`VecLane0`, free when
     coalesced), other float lanes `mov s|d, v.T[i]`; a single-use vector
     load becomes a scalar load. insertlane: `ins` from a GPR or straight
-    from another vector's lane (`mov v.T[i], w.T[j]`).
+    from another vector's lane (`mov v.T[i], v.T[j]`).
   * shuffles: identity (move), dup lane, zip1/2, uzp1/2, trn1/2 (either
     operand order), ext, rev16/32/64, one-lane `ins`, else `tbl` (single
     source, or a zero-vector operand via out-of-range indices) or
