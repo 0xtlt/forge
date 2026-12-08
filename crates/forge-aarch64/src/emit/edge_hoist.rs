@@ -30,7 +30,8 @@
 //!   the compare and branch together), that compare (and an ALU operation
 //!   fused with it) neither reads nor writes what the moves touch.
 //!
-//! `FORGE_NO_EDGE_COPY_HOIST=1` turns it off.
+//! Any set `FORGE_NO_EDGE_COPY_HOIST` value, including empty or `0`,
+//! turns it off; leave the variable unset to keep hoisting enabled.
 
 use forge_codegen::{Edit, Loc, OperandKind, PReg, RegClass};
 
@@ -43,7 +44,8 @@ use crate::regs::*;
 /// of its sides).
 pub(super) const MAX_MOVES: usize = 4;
 
-/// `FORGE_NO_EDGE_COPY_HOIST=1`: edge blocks keep their moves.
+/// `FORGE_NO_EDGE_COPY_HOIST`: any set value, including empty or `0`,
+/// keeps edge blocks' moves; only an unset variable enables hoisting.
 pub(super) fn enabled() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *V.get_or_init(|| std::env::var_os("FORGE_NO_EDGE_COPY_HOIST").is_none())
