@@ -780,6 +780,23 @@ impl<'a> Invocation<'a> {
     fn output_stem(&self) -> String {
         format!("{}{}", self.crate_name, self.extra_filename)
     }
+
+    fn job_profile(&self) -> crate::scheduler::JobProfile {
+        let tag = if self.is_check() {
+            "check".to_string()
+        } else {
+            let opt = codegen_options(self.hashed.iter().copied())
+                .filter_map(|(k, v)| (k.as_ref() == "opt-level").then_some(v.unwrap_or("0")))
+                .last()
+                .unwrap_or("0");
+            if self.is_link() {
+                format!("opt{opt}-link")
+            } else {
+                format!("opt{opt}")
+            }
+        };
+        crate::scheduler::JobProfile::new(self.crate_name, &tag)
+    }
 }
 
 /// What the workspace root is called in keys and in rustc's outputs.
@@ -1211,7 +1228,7 @@ pub(super) fn tracks_env(name: &str) -> bool {
     // compiles does not depend on it).
     const NOT: &[&str] =
         &["FORGE_STORE", "FORGE_STORE_NO_CLONE", "FORGE_STORE_LINK_MODE", "FORGE_HOME", "FORGE_BACKEND", "FORGE_CARGO", "FORGE_RUSTC", "FORGE_THREADS", "FORGE_VERBOSE", "FORGE_KEY_TRACE", "FORGE_NO_PROBE_CACHE", "FORGE_NATIVE_CACHE", "FORGE_HOST_MACROS",
-          "FORGE_POWER", "FORGE_JOBS", "FORGE_SCHEDULER", "FORGE_CODEGEN_THREADS", "FORGE_RELOCATE_WORKSPACE", "FORGE_NO_LLD",
+          "FORGE_POWER", "FORGE_JOBS", "FORGE_SCHEDULER", "FORGE_SCHEDULER_MEM", "FORGE_MAX_MEMORY", "FORGE_SINGLE_FLIGHT", "FORGE_CODEGEN_THREADS", "FORGE_RELOCATE_WORKSPACE", "FORGE_NO_LLD",
           "FORGE_STORE_VERIFY", "FORGE_ALLOW_UNTRUSTED_BACKEND", "FORGE_OFFLINE",
           // Where `forge timings` collects events: what is built does not depend on it.
           crate::timings::ENV];
@@ -2877,8 +2894,20 @@ pub fn link_tools_file(session: &Path) -> PathBuf {
 }
 
 fn exec_plain(compiler: &[String], args: &[String], extra: &[String], sdkroot: Option<&str>, bootstrap: bool) -> i32 {
-    let mut lease = crate::scheduler::Lease::acquire();
-    match lease.spawn(&mut command(compiler, args, extra, sdkroot, bootstrap)).and_then(|mut child| child.wait()) {
+    exec_plain_with_job(compiler, args, extra, sdkroot, bootstrap, None)
+}
+
+fn exec_plain_with_job(
+    compiler: &[String],
+    args: &[String],
+    extra: &[String],
+    sdkroot: Option<&str>,
+    bootstrap: bool,
+    job: Option<crate::scheduler::JobProfile>,
+) -> i32 {
+    let mut lease = crate::scheduler::Lease::acquire_for(job);
+    let spawned = lease.spawn(&mut command(compiler, args, extra, sdkroot, bootstrap));
+    match spawned.and_then(|child| lease.wait_and_record(child)) {
         Ok(s) => s.code().unwrap_or(1),
         Err(e) => {
             eprintln!("forge: cannot run {}: {e}", compiler[0]);
@@ -2908,10 +2937,11 @@ fn run_rustc<T>(
     sdkroot: Option<&str>,
     bootstrap: bool,
     paths: Option<&Paths>,
+    job: Option<crate::scheduler::JobProfile>,
     mut before_line: impl FnMut(&[u8]) -> T,
     mut after_line: impl FnMut(T),
 ) -> io::Result<(Exit, Vec<u8>, Vec<u8>)> {
-    let mut lease = crate::scheduler::Lease::acquire();
+    let mut lease = crate::scheduler::Lease::acquire_for(job);
     let mut child = lease.spawn(command(compiler, args, extra, sdkroot, bootstrap).stdout(Stdio::piped()).stderr(Stdio::piped()))?;
     let mut child_out = child.stdout.take().unwrap();
     let out_thread = std::thread::spawn(move || {
@@ -2949,7 +2979,7 @@ fn run_rustc<T>(
         after_line(deferred);
         stderr_all.extend_from_slice(&line);
     }
-    let status = child.wait()?;
+    let status = lease.wait_and_record(child)?;
     #[cfg(unix)]
     let signal = std::os::unix::process::ExitStatusExt::signal(&status);
     #[cfg(windows)]
@@ -3676,13 +3706,14 @@ impl Unit<'_> {
             }
         };
         let bootstrap = self.uses_forge && self.ctx.rustc_bootstrap;
-        let mut run = run_rustc(compiler, args, extra, self.sdkroot, bootstrap, Some(self.paths), &before_line, &after_line);
+        let job = self.inv.job_profile();
+        let mut run = run_rustc(compiler, args, extra, self.sdkroot, bootstrap, Some(self.paths), Some(job.clone()), &before_line, &after_line);
         if let Ok((exit, stderr, _)) = &run
             && crash_to_confirm(self.ctx, self.inv, *exit, stderr, started)
         {
             let first = *exit;
             pipelined.borrow_mut().clear();
-            run = run_rustc(compiler, args, extra, self.sdkroot, bootstrap, Some(self.paths), &before_line, &after_line);
+            run = run_rustc(compiler, args, extra, self.sdkroot, bootstrap, Some(self.paths), Some(job), &before_line, &after_line);
             if run.as_ref().is_ok_and(|r| r.0.code == Some(0)) {
                 session_log(self.ctx, "hostretry", self.inv, 0, 0, &how_it_died(first));
             }
@@ -4330,6 +4361,10 @@ fn frontend_threads_arg(threads: &str, args: &[String]) -> Option<String> {
     (threads > 1).then(|| format!("-Zthreads={threads}"))
 }
 
+fn single_flight_enabled() -> bool {
+    std::env::var("FORGE_SINGLE_FLIGHT").ok().as_deref() != Some("0")
+}
+
 /// Compiles the unit, or takes it from the store. `marker`: Forge compiles
 /// it, and this is where to note that it cannot.
 fn run_unit(ctx: &Ctx, inv: &Invocation, compiler: &[String], rargs: &[String], expanded: &[String], marker: Option<&Path>) -> i32 {
@@ -4468,17 +4503,18 @@ fn run_unit(ctx: &Ctx, inv: &Invocation, compiler: &[String], rargs: &[String], 
     let bootstrap = uses_forge && ctx.rustc_bootstrap;
     if ctx.no_store {
         unlink_readonly_or_shared_outputs(inv.out_dir, &inv.output_stem());
+        let job = inv.job_profile();
         // Nothing of Forge's is in this rustc: its failures are its own.
         if marker.is_none() && !ctx.host_macros {
-            return exec_plain(compiler, rargs, &extra, sdkroot, bootstrap);
+            return exec_plain_with_job(compiler, rargs, &extra, sdkroot, bootstrap, Some(job));
         }
         let started = SystemTime::now();
-        let mut run = run_rustc(compiler, rargs, &extra, sdkroot, bootstrap, None, |_| {}, |_| {});
+        let mut run = run_rustc(compiler, rargs, &extra, sdkroot, bootstrap, None, Some(job.clone()), |_| {}, |_| {});
         if let Ok((exit, stderr, _)) = &run
             && crash_to_confirm(ctx, inv, *exit, stderr, started)
         {
             let first = *exit;
-            run = run_rustc(compiler, rargs, &extra, sdkroot, bootstrap, None, |_| {}, |_| {});
+            run = run_rustc(compiler, rargs, &extra, sdkroot, bootstrap, None, Some(job.clone()), |_| {}, |_| {});
             if run.as_ref().is_ok_and(|r| r.0.code == Some(0)) {
                 session_log(ctx, "hostretry", inv, 0, 0, &how_it_died(first));
             }
@@ -4489,7 +4525,7 @@ fn run_unit(ctx: &Ctx, inv: &Invocation, compiler: &[String], rargs: &[String], 
                 note_failure(ctx, inv, marker, exit, &stderr, started);
                 exit.code.unwrap_or(1)
             }
-            Err(_) => exec_plain(compiler, rargs, &extra, sdkroot, bootstrap),
+            Err(_) => exec_plain_with_job(compiler, rargs, &extra, sdkroot, bootstrap, Some(job)),
         };
     }
 
@@ -4549,30 +4585,72 @@ fn run_unit(ctx: &Ctx, inv: &Invocation, compiler: &[String], rargs: &[String], 
     let unit = Unit { llvm_only_marker: marker, uses_forge, ctx, inv, paths: &paths, store: &store, k1, complete, sdkroot, clippy };
     let check_static_link = needs_static_native_link_check(inv, &paths);
     let mut hashes = HashMap::new();
+    let compiler_cmd = resolved.as_deref().unwrap_or(compiler);
     if why_not.is_none() {
-        let mut try_key = |key: &str| -> bool {
-            for (path, m) in store.manifests(key) {
-                if inputs_match(&m, &paths, clippy, check_static_link, |k| std::env::var(k).ok(), &mut hashes) {
-                    match unit.restore(key, &path, &m) {
-                        Ok(()) => return true,
-                        // An unsupported destination path or a file locked by
-                        // another process does not invalidate a shared entry.
-                        Err(e) if e.kind() == io::ErrorKind::NotFound => drop(fs::remove_file(&path)),
-                        Err(_) => {}
+        let try_restore = |hashes: &mut HashMap<String, Option<HashedInput>>| -> bool {
+            let mut try_key = |key: &str| -> bool {
+                for (path, m) in store.manifests(key) {
+                    if inputs_match(&m, &paths, clippy, check_static_link, |k| std::env::var(k).ok(), hashes) {
+                        match unit.restore(key, &path, &m) {
+                            Ok(()) => return true,
+                            // An unsupported destination path or a file locked by
+                            // another process does not invalidate a shared entry.
+                            Err(e) if e.kind() == io::ErrorKind::NotFound => drop(fs::remove_file(&path)),
+                            Err(_) => {}
+                        }
                     }
                 }
+                false
+            };
+            if try_key(&unit.k1) {
+                return true;
             }
-            false
+            let rkey = rendered_key(&unit.k1, inv);
+            try_key(&rkey)
         };
-        if try_key(&unit.k1) {
+        // Fast path: check store first with zero lock overhead on normal hits.
+        if try_restore(&mut hashes) {
             return 0;
         }
-        let rkey = rendered_key(&unit.k1, inv);
-        if try_key(&rkey) {
-            return 0;
+        // Cross-worktree single-flight deduplication: acquired BEFORE any
+        // scheduler slot so waiting worktrees never hold CPU or memory slots.
+        if single_flight_enabled() {
+            for attempt in 0..2 {
+                match store.try_inflight_lock(&unit.k1) {
+                    Ok(store::InflightLock::Leader(guard)) => {
+                        // Re-check store once after acquiring exclusive lock in
+                        // case a previous leader finished right before us.
+                        if try_restore(&mut hashes) {
+                            drop(guard);
+                            return 0;
+                        }
+                        let code = unit.compile(compiler_cmd, rargs, &extra, why_not, &hashes);
+                        drop(guard);
+                        return code;
+                    }
+                    Ok(store::InflightLock::Waiter(waiter)) => {
+                        if waiter.wait().is_err() {
+                            break;
+                        }
+                        hashes.clear();
+                        if try_restore(&mut hashes) {
+                            return 0;
+                        }
+                        // Still a miss (leader crashed/failed, uncacheable unit,
+                        // or divergent sources under the same K1). Re-attempt
+                        // leadership at most once, then compile normally.
+                        if attempt == 1 {
+                            break;
+                        }
+                    }
+                    // Unsupported filesystem (ENOLCK / EOPNOTSUPP) or lock error:
+                    // degrade gracefully without single-flight.
+                    Err(_) => break,
+                }
+            }
         }
     }
-    unit.compile(resolved.as_deref().unwrap_or(compiler), rargs, &extra, why_not, &hashes)
+    unit.compile(compiler_cmd, rargs, &extra, why_not, &hashes)
 }
 
 #[cfg(test)]
@@ -6320,6 +6398,9 @@ mod tests {
         assert_ne!(a.key_in(&a.cmd, &a.root), b.key_in(&b.cmd, &b.root));
         assert!(!tracks_env("FORGE_RELOCATE_WORKSPACE") && !tracks_env("__FORGE_WORKSPACE_ROOT"));
         assert!(!tracks_env("FORGE_OFFLINE"));
+        assert!(!tracks_env("FORGE_SINGLE_FLIGHT"));
+        assert!(!tracks_env("FORGE_MAX_MEMORY"));
+        assert!(!tracks_env("FORGE_SCHEDULER_MEM"));
         assert!(!tracks_env(crate::timings::ENV));
         // What rustc no longer sees cannot have been in the key.
         assert!(FRONT_END_ONLY_ENV.iter().all(|name| !tracks_env(name)));

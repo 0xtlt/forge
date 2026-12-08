@@ -3,6 +3,7 @@
 //! ```text
 //! <store>/v2/blobs/ab/<blake3>          one file per distinct output content
 //! <store>/v2/units/ab/<K1>/<K2>         manifest of one compiled unit
+//! <store>/v2/inflight/ab/<K1>.lock      in-flight single-flight compilation lock
 //! <store>/v2/stats.log                  one line per hit / stored unit
 //! <store>/v2/gc.lock                    shared by writers, exclusive for gc
 //! ```
@@ -1120,6 +1121,48 @@ impl HashedBytes {
     }
 }
 
+/// Exclusive lock held by the single-flight leader compiling a unit (`k1`).
+///
+/// Dropping this guard releases the lock without unlinking the lock file so
+/// concurrent waiters sharing the inode wake up cleanly without the POSIX
+/// `flock` unlink race. Idle lock files are swept by [`Store::gc`].
+#[derive(Debug)]
+pub struct InflightGuard {
+    file: fs::File,
+}
+
+impl Drop for InflightGuard {
+    fn drop(&mut self) {
+        let _ = self.file.unlock();
+    }
+}
+
+/// Handle held by a single-flight waiter when another process is currently
+/// compiling unit `k1`.
+#[derive(Debug)]
+pub struct InflightWaiter {
+    file: fs::File,
+}
+
+impl InflightWaiter {
+    /// Blocks on a shared lock until the leader releases its exclusive lock,
+    /// then immediately unlocks so all concurrent waiters wake up together.
+    pub fn wait(self) -> io::Result<()> {
+        self.file.lock_shared()?;
+        let _ = self.file.unlock();
+        Ok(())
+    }
+}
+
+/// Outcome of [`Store::try_inflight_lock`].
+#[derive(Debug)]
+pub enum InflightLock {
+    /// This process acquired the exclusive lock and should compile the unit.
+    Leader(InflightGuard),
+    /// Another process holds the exclusive lock; wait and re-check the store.
+    Waiter(InflightWaiter),
+}
+
 pub struct Store {
     root: PathBuf,
     /// `FORGE_STORE_VERIFY=1`: see [`Store::on_read_failure`].
@@ -1968,6 +2011,136 @@ impl Store {
         }
         if exclusive { file.lock()? } else { file.lock_shared()? }
         Ok(file)
+    }
+
+    /// Path to the cross-worktree single-flight lock file for unit `k1`.
+    pub fn inflight_lock_path(&self, k1: &str) -> PathBuf {
+        let shard = k1.get(..2).filter(|_| valid_blob_id(k1)).unwrap_or("invalid");
+        self.root.join("inflight").join(shard).join(format!("{k1}.lock"))
+    }
+
+    fn open_inflight_file(&self, path: &Path, create: bool) -> io::Result<fs::File> {
+        let mut options = fs::File::options();
+        options.read(true).write(true);
+        if create {
+            options.create(true);
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+            options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+        }
+        let file = if create {
+            self.with_store_parent(path, || options.open(path))
+        } else {
+            self.check_parent(path)?;
+            options.open(path)
+        };
+        #[cfg(unix)]
+        let file = file.map_err(|e| {
+            if e.raw_os_error() == Some(libc::ELOOP) {
+                return io::Error::new(io::ErrorKind::InvalidData, "in-flight lock is a symbolic link");
+            }
+            e
+        });
+        let file = file?;
+        let md = file.metadata()?;
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+            if (md.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "in-flight lock is a reparse point"));
+            }
+        }
+        if !md.is_file() {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "in-flight lock is not a regular file"));
+        }
+        Ok(file)
+    }
+
+    /// Attempts to acquire the cross-worktree single-flight lock for unit `k1`.
+    ///
+    /// Returns [`InflightLock::Leader`] if this process acquired the exclusive
+    /// lock, or [`InflightLock::Waiter`] if another worktree is already
+    /// compiling `k1`. Must be called BEFORE acquiring scheduler slots so
+    /// waiters never hold CPU or memory slots while waiting on a leader.
+    pub fn try_inflight_lock(&self, k1: &str) -> io::Result<InflightLock> {
+        if !valid_blob_id(k1) {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "bad store key"));
+        }
+        let path = self.inflight_lock_path(k1);
+        for _ in 0..3 {
+            let file = self.open_inflight_file(&path, true)?;
+            match file.try_lock() {
+                Ok(()) => {
+                    // Verify our locked fd still refers to the live path on disk
+                    // in case a concurrent `Store::gc` unlinked it right between
+                    // `open` and `try_lock`.
+                    #[cfg(unix)]
+                    {
+                        let fd_md = file.metadata()?;
+                        let same_inode = fs::symlink_metadata(&path)
+                            .is_ok_and(|p_md| p_md.dev() == fd_md.dev() && p_md.ino() == fd_md.ino());
+                        if !same_inode {
+                            let _ = file.unlock();
+                            continue;
+                        }
+                    }
+                    return Ok(InflightLock::Leader(InflightGuard { file }));
+                }
+                Err(fs::TryLockError::WouldBlock) => {
+                    return Ok(InflightLock::Waiter(InflightWaiter { file }));
+                }
+                Err(fs::TryLockError::Error(e)) => return Err(e),
+            }
+        }
+        Err(io::Error::new(io::ErrorKind::WouldBlock, "in-flight lock file rotated concurrently"))
+    }
+
+    /// Sweeps idle single-flight lock files in `v2/inflight/` without disturbing
+    /// locks currently held by active compilations.
+    fn sweep_inflight(&self) {
+        let inflight = self.root.join("inflight");
+        if self.check_dirs(&inflight).is_err() || fs::symlink_metadata(&inflight).is_err() {
+            return;
+        }
+        for shard in root_entries(&inflight).into_iter().filter(is_directory) {
+            let shard_path = shard.path();
+            if self.check_dirs(&shard_path).is_err() {
+                continue;
+            }
+            for entry in read_dir_entries(&shard_path) {
+                let path = entry.path();
+                if !entry.file_type().is_ok_and(|t| t.is_file()) {
+                    continue;
+                }
+                let Ok(file) = self.open_inflight_file(&path, false) else {
+                    continue;
+                };
+                if file.try_lock().is_ok() {
+                    #[cfg(unix)]
+                    {
+                        let _ = fs::remove_file(&path);
+                        let _ = file.unlock();
+                    }
+                    #[cfg(not(unix))]
+                    {
+                        let _ = file.unlock();
+                        drop(file);
+                        let _ = fs::remove_file(&path);
+                    }
+                }
+            }
+            let _ = fs::remove_dir(&shard_path);
+        }
+        let _ = fs::remove_dir(&inflight);
     }
 
     fn tmp_path(&self) -> PathBuf {
@@ -3010,6 +3183,7 @@ impl Store {
                 }
             }
         }
+        self.sweep_inflight();
         if opts.all {
             let _ = fs::remove_dir(self.quarantine_dir());
             let _ = fs::remove_dir_all(self.root.join("llvm-only"));
@@ -5502,5 +5676,140 @@ mod tests {
         assert!(stderr.is_empty(), "stderr without session must be empty: {stderr:?}");
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn inflight_lock_leader_and_waiters_coordinate_and_wake_together() {
+        use std::sync::{Arc, Barrier};
+        use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrd};
+
+        let dir = test_dir("store-inflight-coord");
+        let store = Arc::new(Store::open(&dir.join("store")).unwrap());
+        let k1 = "a".repeat(64);
+
+        let leader = match store.try_inflight_lock(&k1).unwrap() {
+            InflightLock::Leader(guard) => guard,
+            InflightLock::Waiter(_) => panic!("first caller should be leader"),
+        };
+        assert!(store.inflight_lock_path(&k1).is_file());
+
+        let ready = Arc::new(Barrier::new(4));
+        let woken = Arc::new(AtomicUsize::new(0));
+        let mut handles = Vec::new();
+        for _ in 0..3 {
+            let store = store.clone();
+            let k1 = k1.clone();
+            let ready = ready.clone();
+            let woken = woken.clone();
+            handles.push(std::thread::spawn(move || {
+                let waiter = match store.try_inflight_lock(&k1).unwrap() {
+                    InflightLock::Waiter(w) => w,
+                    InflightLock::Leader(_) => panic!("concurrent caller should be waiter"),
+                };
+                ready.wait();
+                waiter.wait().unwrap();
+                woken.fetch_add(1, AtomicOrd::SeqCst);
+            }));
+        }
+        ready.wait();
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(woken.load(AtomicOrd::SeqCst), 0, "waiters must block while leader holds lock");
+        drop(leader);
+        for h in handles {
+            h.join().unwrap();
+        }
+        assert_eq!(woken.load(AtomicOrd::SeqCst), 3, "all waiters must wake once leader drops guard");
+        // Lock file stays on disk (never unlinked by leader) to avoid flock unlink races.
+        assert!(store.inflight_lock_path(&k1).is_file());
+        // Invalid key is rejected cleanly.
+        assert!(store.try_inflight_lock("../escape").is_err());
+
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn inflight_lock_rejects_fifo_and_symlink() {
+        use std::os::unix::ffi::OsStrExt as _;
+        use std::os::unix::fs::symlink;
+        use std::sync::mpsc;
+
+        let dir = test_dir("store-inflight-safety");
+        let store = Store::open(&dir.join("store")).unwrap();
+        let k_fifo = "b".repeat(64);
+        let k_link = "c".repeat(64);
+        let fifo_path = store.inflight_lock_path(&k_fifo);
+        let link_path = store.inflight_lock_path(&k_link);
+        fs::create_dir_all(fifo_path.parent().unwrap()).unwrap();
+        fs::create_dir_all(link_path.parent().unwrap()).unwrap();
+
+        let c_fifo = std::ffi::CString::new(fifo_path.as_os_str().as_bytes()).unwrap();
+        // SAFETY: `c_fifo` is a valid NUL-terminated path.
+        assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0);
+
+        let outside = dir.join("outside.txt");
+        fs::write(&outside, b"secret").unwrap();
+        symlink(&outside, &link_path).unwrap();
+
+        let (tx, rx) = mpsc::channel();
+        let root = dir.join("store");
+        let worker = std::thread::spawn(move || {
+            let s = Store::new(&root);
+            let r_fifo = s.try_inflight_lock(&k_fifo).unwrap_err().kind();
+            let r_link = s.try_inflight_lock(&k_link).unwrap_err().kind();
+            tx.send((r_fifo, r_link)).unwrap();
+        });
+        let result = rx.recv_timeout(Duration::from_secs(10));
+        if result.is_err() {
+            let _ = std::os::unix::fs::OpenOptionsExt::custom_flags(
+                fs::File::options().write(true),
+                libc::O_NONBLOCK,
+            )
+            .open(&fifo_path);
+            panic!("opening FIFO in v2/inflight hung");
+        }
+        worker.join().unwrap();
+        assert_eq!(result.unwrap(), (io::ErrorKind::InvalidData, io::ErrorKind::InvalidData));
+
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn gc_sweeps_idle_inflight_locks_without_disturbing_active_ones() {
+        let dir = test_dir("store-inflight-gc");
+        let store = Store::open(&dir.join("store")).unwrap();
+        let k_idle = "d".repeat(64);
+        let k_active = "e".repeat(64);
+
+        let idle_guard = match store.try_inflight_lock(&k_idle).unwrap() {
+            InflightLock::Leader(g) => g,
+            InflightLock::Waiter(_) => panic!("expected leader"),
+        };
+        drop(idle_guard);
+        let active_guard = match store.try_inflight_lock(&k_active).unwrap() {
+            InflightLock::Leader(g) => g,
+            InflightLock::Waiter(_) => panic!("expected leader"),
+        };
+        let idle_path = store.inflight_lock_path(&k_idle);
+        let active_path = store.inflight_lock_path(&k_active);
+        assert!(idle_path.is_file() && active_path.is_file());
+
+        // Normal GC sweeps the idle lock + its empty shard dir, leaving active lock intact.
+        store.gc(&GcOpts { older_than: None, max_bytes: None, all: false }).unwrap();
+        assert!(!idle_path.exists(), "idle lock file must be swept by gc");
+        assert!(!idle_path.parent().unwrap().exists(), "empty shard dir must be removed by gc");
+        assert!(active_path.is_file(), "active lock file must NOT be removed by gc");
+
+        // Even `gc --all` must not disturb an actively held in-flight lock.
+        store.gc(&GcOpts { older_than: None, max_bytes: None, all: true }).unwrap();
+        assert!(active_path.is_file(), "active lock file must survive gc --all");
+
+        // Once the active build finishes, `gc --all` cleans up both lock file and `v2/inflight`.
+        drop(active_guard);
+        store.gc(&GcOpts { older_than: None, max_bytes: None, all: true }).unwrap();
+        assert!(!active_path.exists());
+        assert!(!store.root.join("inflight").exists(), "empty v2/inflight dir should be removed");
+
+        fs::remove_dir_all(dir).unwrap();
     }
 }

@@ -5623,7 +5623,8 @@ mod tests {
             // A build unplugged half way goes on where it was.
             ("__FORGE_THREADS", "4"), ("__FORGE_LLVM_THREADS", "4"), ("__FORGE_SYSROOT", "/sysroot"),
             ("FORGE_THREADS", "4"),
-            ("FORGE_POWER", "eco"), ("FORGE_JOBS", "2"), ("FORGE_SCHEDULER", "0"), ("FORGE_CODEGEN_THREADS", "2"),
+            ("FORGE_POWER", "eco"), ("FORGE_JOBS", "2"), ("FORGE_SCHEDULER", "0"), ("FORGE_SCHEDULER_MEM", "0"),
+            ("FORGE_MAX_MEMORY", "4G"), ("FORGE_SINGLE_FLIGHT", "0"), ("FORGE_CODEGEN_THREADS", "2"),
         ] {
             assert_eq!(key(&base), key(&[base[0], base[1], extra]), "{extra:?}");
         }

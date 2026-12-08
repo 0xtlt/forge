@@ -2439,7 +2439,7 @@ fn is_known_forge_env(name: &str) -> bool {
         "FORGE_NATIVE_CACHE", "FORGE_LINUX_ARCH", "FORGE_LINUX_CC", "FORGE_LINUX_RUN",
         "FORGE_LINUX_CONTAINER", "FORGE_LINUX_IMAGE", "FORGE_LINUX_MOUNTS",
         // How many threads run, not what they compile.
-        "FORGE_POWER", "FORGE_JOBS", "FORGE_SCHEDULER", "FORGE_CODEGEN_THREADS",
+        "FORGE_POWER", "FORGE_JOBS", "FORGE_SCHEDULER", "FORGE_SCHEDULER_MEM", "FORGE_MAX_MEMORY", "FORGE_SINGLE_FLIGHT", "FORGE_CODEGEN_THREADS",
         // Where `forge timings` collects events.
         "FORGE_TIMINGS_LOG",
         // Native Forge PGO (hashed explicitly into LTO and library cache keys).
@@ -2637,6 +2637,9 @@ pub(crate) fn cache_put(object: &Path, hint: &Path, bytes: &[u8]) {
 fn store_link_mode_env_does_not_disable_lto_cache() {
     assert!(is_known_forge_env("FORGE_STORE_LINK_MODE"));
     assert!(is_known_forge_env("FORGE_STORE_NO_CLONE"));
+    assert!(is_known_forge_env("FORGE_SINGLE_FLIGHT"));
+    assert!(is_known_forge_env("FORGE_MAX_MEMORY"));
+    assert!(is_known_forge_env("FORGE_SCHEDULER_MEM"));
     assert!(!is_known_forge_env("FORGE_UNKNOWN_DEBUG_SWITCH"));
 }
 
