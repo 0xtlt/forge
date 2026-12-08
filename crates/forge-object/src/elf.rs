@@ -1,9 +1,11 @@
 //! ELF64 relocatable objects (AArch64 and x86-64 Linux) on top of the
 //! `object` crate.
 //!
-//! * Every function and data object gets its own section (`.text.<name>`,
-//!   `.rodata.<name>`, ...), so `--gc-sections` drops what the link does not
-//!   reach. `Weak` definitions are weak symbols without a COMDAT group (the
+//! * Functions and data objects normally get their own sections
+//!   (`.text.<name>`, `.rodata.<name>`, ...), so `--gc-sections` drops what
+//!   the link does not reach. Data objects with the same `#[link_section]`
+//!   name share that section instead. `Weak` definitions are weak symbols
+//!   without a COMDAT group (the
 //!   `object` crate leaves relocation sections out of groups, which GNU ld
 //!   rejects): the linker binds every reference to one copy and garbage
 //!   collection drops the sections of the others.
