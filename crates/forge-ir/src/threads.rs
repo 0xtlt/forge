@@ -93,10 +93,9 @@ fn open_fifo(_: &std::path::Path) -> Option<File> {
 ///
 /// Its open file description is inherited: making it non-blocking here would
 /// make it non-blocking for cargo and every sibling too, so it stays as it
-/// is, and only a helper thread reads it. A blocking read can always take a
-/// byte, even after `poll` said there was one (a sibling can take that one
-/// first), and a byte it takes is a token this process must give back before
-/// it ends. So:
+/// is, and only a helper thread reads it. A read can still wait for a byte
+/// after `poll` said there was one (a sibling can take that one first), and
+/// a byte it takes is a token this process must give back before it ends. So:
 ///
 /// * the helper reads only while a pool wants a thread ([`Pipe::want`]) and
 ///   the process has room for one more: the tokens of the process (`ready`
