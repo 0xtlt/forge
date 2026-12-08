@@ -2864,6 +2864,121 @@ pub(crate) fn codegen_x86_std_detect_call<'tcx>(
     false
 }
 
+/// The f32 bits of the binary16 value in the low 16 bits of `h` (an i32):
+/// exact, with subnormals normalized and NaN payloads kept.
+fn f16_bits_to_f32_bits(fx: &mut FunctionCx<'_, '_, '_>, h: Value) -> Value {
+    let i32c = |fx: &mut FunctionCx<'_, '_, '_>, v: i64| fx.bcx.iconst(Type::I32, v);
+    let sign = fx.bcx.band_imm(h, 0x8000);
+    let sixteen = i32c(fx, 16);
+    let sign = fx.bcx.ishl(sign, sixteen);
+    let mag = fx.bcx.band_imm(h, 0x7fff);
+    let thirteen = i32c(fx, 13);
+    let shifted = fx.bcx.ishl(mag, thirteen);
+    // Normal: rebias the exponent from 15 to 127.
+    let normal = fx.bcx.iadd_imm(shifted, 112 << 23);
+    // Infinity or NaN: all-ones exponent, payload moved up, and a signaling
+    // NaN quieted as `vcvtph2ps` does.
+    let m = fx.bcx.band_imm(h, 0x3ff);
+    let payload = fx.bcx.ishl(m, thirteen);
+    let inf = i32c(fx, 0x7f80_0000);
+    let special = fx.bcx.bor(payload, inf);
+    let quiet_bit = i32c(fx, 0x0040_0000);
+    let quiet = fx.bcx.bor(special, quiet_bit);
+    let is_nan = fx.bcx.icmp_imm(IntCC::Ugt, mag, 0x7c00);
+    let special = fx.bcx.select(is_nan, quiet, special);
+    // Subnormal (m * 2^-24): with the leading one at bit p, the exponent is
+    // p + 103 and the rest of `m` moves up by 23 - p.
+    let lz = fx.bcx.unary(UnaryOp::Clz, Type::I32, m);
+    let (c31, c23) = (i32c(fx, 31), i32c(fx, 23));
+    let p = fx.bcx.isub(c31, lz);
+    let exp = fx.bcx.iadd_imm(p, 103);
+    let exp = fx.bcx.ishl(exp, c23);
+    let up = fx.bcx.isub(c23, p);
+    let frac = fx.bcx.ishl(m, up);
+    let frac = fx.bcx.band_imm(frac, 0x7f_ffff);
+    let sub = fx.bcx.bor(exp, frac);
+    let is_special = fx.bcx.icmp_imm(IntCC::Uge, mag, 0x7c00);
+    let is_sub = fx.bcx.icmp_imm(IntCC::Ult, mag, 0x400);
+    let is_zero = fx.bcx.icmp_imm(IntCC::Eq, mag, 0);
+    let zero = i32c(fx, 0);
+    let r = fx.bcx.select(is_special, special, normal);
+    let r = fx.bcx.select(is_sub, sub, r);
+    let r = fx.bcx.select(is_zero, zero, r);
+    fx.bcx.bor(r, sign)
+}
+
+/// The bf16 bits (low 16 bits of an i32) of the f32 bits `x`, as
+/// `vcvtneps2bf16` rounds: to nearest even, with zero and subnormal inputs
+/// flushed to a signed zero and NaNs truncated and quieted.
+fn f32_bits_to_bf16_bits(fx: &mut FunctionCx<'_, '_, '_>, x: Value) -> Value {
+    let sixteen = fx.bcx.iconst(Type::I32, 16);
+    let high = fx.bcx.ushr(x, sixteen);
+    let lsb = fx.bcx.band_imm(high, 1);
+    let bias = fx.bcx.iadd_imm(lsb, 0x7fff);
+    let rounded = fx.bcx.iadd(x, bias);
+    let rounded = fx.bcx.ushr(rounded, sixteen);
+    let quiet_bit = fx.bcx.iconst(Type::I32, 0x40);
+    let quiet = fx.bcx.bor(high, quiet_bit);
+    let signed_zero = fx.bcx.band_imm(high, 0x8000);
+    let mag = fx.bcx.band_imm(x, 0x7fff_ffff);
+    let is_nan = fx.bcx.icmp_imm(IntCC::Ugt, mag, 0x7f80_0000);
+    let is_inf = fx.bcx.icmp_imm(IntCC::Eq, mag, 0x7f80_0000);
+    let is_small = fx.bcx.icmp_imm(IntCC::Ult, mag, 0x0080_0000);
+    let r = fx.bcx.select(is_inf, high, rounded);
+    let r = fx.bcx.select(is_nan, quiet, r);
+    fx.bcx.select(is_small, signed_zero, r)
+}
+
+/// AVX-NE-CONVERT: `vbcstne{bf16,sh}2ps` and `vcvtne{e,o}{bf16,ph}2ps` read
+/// bf16/f16 elements from memory (one broadcast element, or the even or odd
+/// elements) and widen them to f32; `vcvtneps2bf16` narrows f32 lanes to
+/// bf16 in the low half of the result and zeroes the rest.
+fn codegen_x86_avx_ne_convert<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, rest: &str, args: &[Spanned<Operand<'tcx>>], ret: CPlace<'tcx>) {
+    let size = ret.layout().size.bytes() as i64;
+    let mut out = Vec::new();
+    if rest.starts_with("vcvtneps2bf16") {
+        let x = codegen_operand(fx, &args[0].node);
+        let px = mem(fx, x);
+        let lanes = x.layout().size.bytes() as i64 / 4;
+        for i in 0..lanes {
+            let v = px.offset_i64(fx, 4 * i).load(fx, Type::I32, MemFlags::default());
+            let h = f32_bits_to_bf16_bits(fx, v);
+            out.push(fx.bcx.int_cast(h, Type::I16, false));
+        }
+        let zero = fx.bcx.iconst(Type::I16, 0);
+        out.resize((size / 2) as usize, zero);
+    } else {
+        let addr = codegen_operand(fx, &args[0].node).load_scalar(fx);
+        let src = Pointer::new(addr);
+        let half = rest.contains("sh2ps") || rest.contains("ph2ps");
+        let offset = |i: i64| {
+            if rest.starts_with("vbcstne") {
+                0
+            } else if rest.starts_with("vcvtneo") {
+                4 * i + 2
+            } else {
+                4 * i
+            }
+        };
+        for i in 0..size / 4 {
+            let h = src.offset_i64(fx, offset(i)).load(fx, Type::I16, MemFlags::default());
+            let h = fx.bcx.int_cast(h, Type::I32, false);
+            out.push(if half {
+                f16_bits_to_f32_bits(fx, h)
+            } else {
+                let sixteen = fx.bcx.iconst(Type::I32, 16);
+                fx.bcx.ishl(h, sixteen)
+            });
+        }
+    }
+    let d = dest(fx, ret);
+    let step = size / out.len() as i64;
+    for (i, v) in out.into_iter().enumerate() {
+        d.ptr.offset_i64(fx, step * i as i64).store(fx, v, MemFlags::default());
+    }
+    finish_dest(fx, d);
+}
+
 /// The AES S-box (or its inverse): the multiplicative inverse in GF(2^8)
 /// followed by the affine transform.
 fn aes_sbox(inverse: bool) -> [u8; 256] {
@@ -3389,6 +3504,10 @@ fn codegen_x86_intrinsic_call<'tcx>(
         "sha1msg1" | "sha1msg2" | "sha1nexte" | "sha1rnds4" | "sha256msg1" | "sha256msg2" | "sha256rnds2"
     ) {
         codegen_x86_sha(fx, rest, args, ret);
+        return;
+    }
+    if rest.starts_with("vbcstne") || rest.starts_with("vcvtne") {
+        codegen_x86_avx_ne_convert(fx, rest, args, ret);
         return;
     }
     if matches!(rest, "pclmulqdq" | "pclmulqdq.256" | "pclmulqdq.512") {
