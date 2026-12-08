@@ -105,7 +105,11 @@ SHOPIFY_VENDORS = ["Acme", "Globex", "Initech", "Umbrella", "Hooli", "Stark"]
 SHOPIFY_TAGS = ["summer", "new", "gift-card", "final-sale", "bundle", "eco", "limited"]
 
 LARAVEL_REPO_URL = "https://github.com/laravel/rust.git"
+# Pinned laravel/rust commit.
+DEFAULT_LARAVEL_REF = "886967714092eba5c145cb03e2dc47a7e132d901"
 FREYA_REPO_URL = "https://github.com/marc2332/freya.git"
+# Pinned marc2332/freya commit (includes examples/component_button.rs).
+DEFAULT_FREYA_REF = "062d979192a267a8693052f345eebc72e2748749"
 POQUELIN_REPO_URL = "https://gitlab.com/akanoa-test/poquelin.git"
 # Pinned poquelin commit (branch 001-durable-workflow-engine, rust-toolchain 1.100.1).
 DEFAULT_POQUELIN_REF = "f77e1106c6f43aef44cd3d9749be36a02567660f"
@@ -133,6 +137,7 @@ DEFAULT_BUN_REF = "b4928cbc25057180b02c94720de2bb0a50edcdf2"
 
 ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
 GIT_REF_ALLOWED_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/+~^-]{0,255}$")
+FULL_GIT_SHA_RE = re.compile(r"^[0-9a-fA-F]{40}$")
 SAFE_MD_CODE_RE = re.compile(r"^[A-Za-z0-9._/@:+-]+$")
 BLAZE_UNSAFE_SCRIPT_RE = re.compile(r"--allow-unsafe-script=([A-Za-z0-9._@-]+)")
 CACHEGRIND_I_REFS_RE = re.compile(r"^==\d+==\s+I\s+refs:\s*([0-9,]+)\b", re.M)
@@ -2889,12 +2894,22 @@ def clone_or_use_repo(
             ["git", "fetch", "--depth", "1", "origin", "--", safe_ref],
             ["git", "checkout", "-q", "FETCH_HEAD"],
         ]
-        if recurse_submodules:
-            cmds.append(["git", "submodule", "update", "--init", "--recursive", "--depth", "1"])
         for cmd in cmds:
             res = run_timed(cmd, cwd=dest_dir, timeout=300)
             if res["returncode"] != 0:
                 return None, f"{' '.join(cmd)} failed: {extract_error_snippet(res['stderr'] or res['stdout'])}"
+        if FULL_GIT_SHA_RE.fullmatch(safe_ref):
+            rev = run_timed(["git", "rev-parse", "HEAD"], cwd=dest_dir, timeout=30)
+            if rev["returncode"] != 0:
+                return None, f"git rev-parse HEAD failed: {extract_error_snippet(rev['stderr'] or rev['stdout'])}"
+            actual_sha = (rev.get("stdout") or "").strip().lower()
+            if actual_sha != safe_ref.lower():
+                return None, f"checked out commit {actual_sha or '<empty>'} does not match pinned ref {safe_ref}"
+        if recurse_submodules:
+            sub_cmd = ["git", "submodule", "update", "--init", "--recursive", "--depth", "1"]
+            res = run_timed(sub_cmd, cwd=dest_dir, timeout=300)
+            if res["returncode"] != 0:
+                return None, f"{' '.join(sub_cmd)} failed: {extract_error_snippet(res['stderr'] or res['stdout'])}"
         return dest_dir, None
     clone_cmd = ["git", "clone", "--depth", "1"]
     if recurse_submodules:
@@ -7297,7 +7312,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--bun-dir", default="", help="Optional existing checkout of oven-sh/bun")
     ap.add_argument("--bun-ref", default=DEFAULT_BUN_REF, help=f"Git ref/commit for oven-sh/bun (default: {DEFAULT_BUN_REF[:12]}; empty for default branch HEAD)")
     ap.add_argument("--laravel-dir", default="", help="Optional existing checkout of laravel/rust")
+    ap.add_argument("--laravel-ref", default=DEFAULT_LARAVEL_REF, help=f"Git ref/commit for laravel/rust (default: {DEFAULT_LARAVEL_REF[:12]}; empty for default branch HEAD)")
     ap.add_argument("--freya-dir", default="", help="Optional existing checkout of marc2332/freya")
+    ap.add_argument("--freya-ref", default=DEFAULT_FREYA_REF, help=f"Git ref/commit for marc2332/freya (default: {DEFAULT_FREYA_REF[:12]}; empty for default branch HEAD)")
     ap.add_argument("--freya-example", default=DEFAULT_FREYA_EXAMPLE, help=f"Freya example target (default: {DEFAULT_FREYA_EXAMPLE})")
     ap.add_argument("--skia-tarball", default="", help="Optional local Skia binaries tarball for Freya")
     ap.add_argument("--poquelin-dir", default="", help="Optional existing checkout of poquelin")
@@ -7579,7 +7596,12 @@ def main(argv: list[str] | None = None) -> int:
 
         if "laravel" in suites:
             def _run_laravel() -> dict[str, Any]:
-                l_dir, l_err = clone_or_use_repo(LARAVEL_REPO_URL, args.laravel_dir or None, work_dir / "laravel-origin")
+                l_dir, l_err = clone_or_use_repo(
+                    LARAVEL_REPO_URL,
+                    args.laravel_dir or None,
+                    work_dir / "laravel-origin",
+                    ref=args.laravel_ref or None,
+                )
                 if not l_dir:
                     return {"status": "skipped", "reason": l_err}
                 return run_cargo_project_suite(
@@ -7605,6 +7627,7 @@ def main(argv: list[str] | None = None) -> int:
                     FREYA_REPO_URL,
                     args.freya_dir or None,
                     work_dir / "freya-origin",
+                    ref=args.freya_ref or None,
                     recurse_submodules=True,
                 )
                 if not f_dir:

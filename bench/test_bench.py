@@ -1487,9 +1487,12 @@ class FailedBuildRegressionBunGitAndFreyaSubmoduleTests(unittest.TestCase):
     def test_freya_clone_recurses_submodules_and_preserves_icons_on_copy(self) -> None:
         seen_cmds: list[list[str]] = []
 
+        pinned_sha = "0123456789abcdef0123456789abcdef01234567"
+
         def fake_run_timed(cmd, **_kwargs):
             seen_cmds.append(list(cmd))
-            return {"returncode": 0, "timed_out": False, "wall_s": 0.01, "cpu_s": 0.01, "stdout": "", "stderr": ""}
+            stdout = f"{pinned_sha}\n" if list(cmd) == ["git", "rev-parse", "HEAD"] else ""
+            return {"returncode": 0, "timed_out": False, "wall_s": 0.01, "cpu_s": 0.01, "stdout": stdout, "stderr": ""}
 
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -1518,14 +1521,19 @@ class FailedBuildRegressionBunGitAndFreyaSubmoduleTests(unittest.TestCase):
                     bench.FREYA_REPO_URL,
                     None,
                     root / "freya-ref",
-                    ref="0123456789abcdef0123456789abcdef01234567",
+                    ref=pinned_sha,
                     recurse_submodules=True,
                 )
                 self.assertIsNone(err2)
                 self.assertEqual(dst2, root / "freya-ref")
+                self.assertIn(["git", "rev-parse", "HEAD"], seen_cmds)
                 self.assertIn(
                     ["git", "submodule", "update", "--init", "--recursive", "--depth", "1"],
                     seen_cmds,
+                )
+                self.assertLess(
+                    seen_cmds.index(["git", "rev-parse", "HEAD"]),
+                    seen_cmds.index(["git", "submodule", "update", "--init", "--recursive", "--depth", "1"]),
                 )
 
             # Verify copy_project_tree preserves submodule SVG assets (for freya-icons/build.rs) while omitting `.git`.
@@ -1589,6 +1597,7 @@ class FailedBuildRegressionBunGitAndFreyaSubmoduleTests(unittest.TestCase):
             self.assertEqual(rc, 0)
             self.assertEqual(len(clone_kwargs), 1)
             self.assertEqual(clone_kwargs[0]["repo_url"], bench.FREYA_REPO_URL)
+            self.assertEqual(clone_kwargs[0].get("ref"), bench.DEFAULT_FREYA_REF)
             self.assertTrue(clone_kwargs[0].get("recurse_submodules"))
 
 
@@ -4296,6 +4305,187 @@ class PoquelinSuiteTests(unittest.TestCase):
         metrics2 = {r["metric"] for r in regs2}
         self.assertIn("LLVM fallbacks", metrics2)
         self.assertIn("poquelin-web binary size", metrics2)
+
+
+class ExternalRepoPinningAndVerificationTests(unittest.TestCase):
+    def test_all_default_external_repo_refs_are_valid_40_char_hex_shas(self) -> None:
+        for attr in (
+            "DEFAULT_LARAVEL_REF",
+            "DEFAULT_FREYA_REF",
+            "DEFAULT_POQUELIN_REF",
+            "DEFAULT_BUN_REF",
+        ):
+            val = getattr(bench, attr)
+            self.assertIsInstance(val, str, msg=f"{attr} must be a string")
+            self.assertRegex(val, r"^[0-9a-f]{40}$", msg=f"{attr} must be a 40-char lowercase hex SHA")
+
+    def test_laravel_and_freya_ref_cli_defaults_and_overrides(self) -> None:
+        ap = bench.build_arg_parser()
+
+        default_args = ap.parse_args([])
+        self.assertEqual(default_args.laravel_ref, bench.DEFAULT_LARAVEL_REF)
+        self.assertEqual(default_args.freya_ref, bench.DEFAULT_FREYA_REF)
+
+        custom_laravel = "1111111111111111111111111111111111111111"
+        custom_freya = "2222222222222222222222222222222222222222"
+        override_args = ap.parse_args(["--laravel-ref", custom_laravel, "--freya-ref", custom_freya])
+        self.assertEqual(override_args.laravel_ref, custom_laravel)
+        self.assertEqual(override_args.freya_ref, custom_freya)
+
+        empty_args = ap.parse_args(["--laravel-ref", "", "--freya-ref", ""])
+        self.assertEqual(empty_args.laravel_ref, "")
+        self.assertEqual(empty_args.freya_ref, "")
+
+        # Verify main() forwards default and overridden refs to clone_or_use_repo for laravel and freya.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fake_bin = root / "forge"
+            fake_bin.write_text("#!/bin/sh\n", encoding="utf-8")
+            fake_bundle = {
+                "dir": root,
+                "manifest": {"ref": "v0.1.3", "label": "v0.1.3", "git_sha": "abc1234567", "toolchains": ["1.100.1"]},
+                "forge_bin": fake_bin,
+                "plugins": {"1.100.1": root / "plugin.so"},
+            }
+            fake_suite_res = {
+                "status": "ok",
+                "toolchain": "1.100.1",
+                "cargo": {"status": "ok", "cold_wall_s": 10.0},
+                "baseline": {"status": "ok", "cold_wall_s": 8.0, "fallbacks": 0},
+                "head": {"status": "ok", "cold_wall_s": 7.5, "fallbacks": 0},
+            }
+
+            def run_main_and_capture(extra_argv: list[str]) -> list[dict]:
+                calls: list[dict] = []
+
+                def spy_clone(repo_url, local_dir, dest_dir, **kwargs):
+                    calls.append({"repo_url": repo_url, "local_dir": local_dir, **kwargs})
+                    return root, None
+
+                with (
+                    patch.object(bench, "load_prebuilt_bundle", return_value=fake_bundle),
+                    patch.object(bench, "clone_or_use_repo", side_effect=spy_clone),
+                    patch.object(bench, "run_cargo_project_suite", return_value=fake_suite_res),
+                    redirect_stdout(io.StringIO()),
+                    redirect_stderr(io.StringIO()),
+                ):
+                    rc = bench.main(
+                        [
+                            "--only",
+                            "laravel,freya",
+                            "--baseline-bin-dir",
+                            str(root),
+                            "--head-bin-dir",
+                            str(root),
+                            *extra_argv,
+                        ]
+                    )
+                self.assertEqual(rc, 0)
+                return calls
+
+            default_calls = run_main_and_capture([])
+            self.assertEqual(len(default_calls), 2)
+            self.assertEqual(default_calls[0]["repo_url"], bench.LARAVEL_REPO_URL)
+            self.assertEqual(default_calls[0].get("ref"), bench.DEFAULT_LARAVEL_REF)
+            self.assertEqual(default_calls[1]["repo_url"], bench.FREYA_REPO_URL)
+            self.assertEqual(default_calls[1].get("ref"), bench.DEFAULT_FREYA_REF)
+            self.assertTrue(default_calls[1].get("recurse_submodules"))
+
+            override_calls = run_main_and_capture(["--laravel-ref", custom_laravel, "--freya-ref", ""])
+            self.assertEqual(len(override_calls), 2)
+            self.assertEqual(override_calls[0].get("ref"), custom_laravel)
+            self.assertIsNone(override_calls[1].get("ref"))
+
+    def test_clone_or_use_repo_verifies_pinned_sha_fail_closed(self) -> None:
+        expected_sha = "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678"
+        wrong_sha = "ffffffffffffffffffffffffffffffffffffffff"
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+
+            # 1. Matching 40-char SHA (case-insensitive) succeeds and runs rev-parse HEAD.
+            seen_ok: list[list[str]] = []
+
+            def fake_ok(cmd, **_kwargs):
+                seen_ok.append(list(cmd))
+                stdout = f"{expected_sha}\n" if list(cmd) == ["git", "rev-parse", "HEAD"] else ""
+                return {"returncode": 0, "timed_out": False, "wall_s": 0.01, "cpu_s": 0.01, "stdout": stdout, "stderr": ""}
+
+            with patch.object(bench, "run_timed", side_effect=fake_ok):
+                dst, err = bench.clone_or_use_repo(
+                    bench.LARAVEL_REPO_URL, None, root / "ok-upper", ref=expected_sha.upper()
+                )
+            self.assertIsNone(err)
+            self.assertEqual(dst, root / "ok-upper")
+            self.assertIn(["git", "fetch", "--depth", "1", "origin", "--", expected_sha.upper()], seen_ok)
+            self.assertIn(["git", "rev-parse", "HEAD"], seen_ok)
+
+            # 2. Mismatched HEAD SHA fails closed before initializing submodules.
+            seen_mismatch: list[list[str]] = []
+
+            def fake_mismatch(cmd, **_kwargs):
+                seen_mismatch.append(list(cmd))
+                stdout = f"{wrong_sha}\n" if list(cmd) == ["git", "rev-parse", "HEAD"] else ""
+                return {"returncode": 0, "timed_out": False, "wall_s": 0.01, "cpu_s": 0.01, "stdout": stdout, "stderr": ""}
+
+            with patch.object(bench, "run_timed", side_effect=fake_mismatch):
+                dst, err = bench.clone_or_use_repo(
+                    bench.FREYA_REPO_URL, None, root / "mismatch", ref=expected_sha, recurse_submodules=True
+                )
+            self.assertIsNone(dst)
+            self.assertIsNotNone(err)
+            assert err is not None
+            self.assertIn(wrong_sha, err)
+            self.assertIn(expected_sha, err)
+            self.assertIn("does not match pinned ref", err)
+            self.assertNotIn(
+                ["git", "submodule", "update", "--init", "--recursive", "--depth", "1"],
+                seen_mismatch,
+            )
+
+            # 3. Failed git rev-parse HEAD fails closed before initializing submodules.
+            seen_rev_err: list[list[str]] = []
+
+            def fake_rev_err(cmd, **_kwargs):
+                seen_rev_err.append(list(cmd))
+                if list(cmd) == ["git", "rev-parse", "HEAD"]:
+                    return {
+                        "returncode": 128,
+                        "timed_out": False,
+                        "wall_s": 0.01,
+                        "cpu_s": 0.01,
+                        "stdout": "",
+                        "stderr": "fatal: ambiguous argument 'HEAD'",
+                    }
+                return {"returncode": 0, "timed_out": False, "wall_s": 0.01, "cpu_s": 0.01, "stdout": "", "stderr": ""}
+
+            with patch.object(bench, "run_timed", side_effect=fake_rev_err):
+                dst, err = bench.clone_or_use_repo(
+                    bench.FREYA_REPO_URL, None, root / "rev-err", ref=expected_sha, recurse_submodules=True
+                )
+            self.assertIsNone(dst)
+            self.assertIsNotNone(err)
+            assert err is not None
+            self.assertIn("git rev-parse HEAD failed", err)
+            self.assertNotIn(
+                ["git", "submodule", "update", "--init", "--recursive", "--depth", "1"],
+                seen_rev_err,
+            )
+
+            # 4. Non-SHA ref (branch/tag) does not require SHA equality verification.
+            seen_branch: list[list[str]] = []
+
+            def fake_branch(cmd, **_kwargs):
+                seen_branch.append(list(cmd))
+                return {"returncode": 0, "timed_out": False, "wall_s": 0.01, "cpu_s": 0.01, "stdout": "", "stderr": ""}
+
+            with patch.object(bench, "run_timed", side_effect=fake_branch):
+                dst, err = bench.clone_or_use_repo(
+                    bench.LARAVEL_REPO_URL, None, root / "branch-ref", ref="main"
+                )
+            self.assertIsNone(err)
+            self.assertEqual(dst, root / "branch-ref")
+            self.assertNotIn(["git", "rev-parse", "HEAD"], seen_branch)
 
 
 if __name__ == "__main__":
