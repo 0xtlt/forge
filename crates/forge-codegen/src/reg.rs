@@ -109,7 +109,7 @@ impl Reg {
     pub fn as_vreg(self) -> Option<VReg> {
         (self.0 >= PREG_LIMIT).then(|| VReg(self.0 - PREG_LIMIT))
     }
-    /// Physical register number; panics on a virtual register.
+    /// Physical register number; debug-asserts that the register is physical.
     #[inline]
     pub fn to_preg(self) -> PReg {
         debug_assert!(!self.is_virtual(), "unallocated virtual register {self:?}");
