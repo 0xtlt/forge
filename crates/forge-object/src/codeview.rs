@@ -13,8 +13,9 @@
 //!   a `.debug$S` of its own, which the caller puts in the function's
 //!   COMDAT (associative): when the linker drops the function, they go
 //!   with it. The other functions' records follow the header.
-//! * `.debug$T` holds the type records the procedures name: one
-//!   `void ()` procedure type and an `LF_FUNC_ID` per name.
+//! * `.debug$T` holds the type records the procedures name: one empty
+//!   `LF_ARGLIST`, one `void ()` procedure type that refers to it, and an
+//!   `LF_FUNC_ID` per name.
 
 use forge_ir::{DebugFunc, DebugInfo};
 use object::pe;
