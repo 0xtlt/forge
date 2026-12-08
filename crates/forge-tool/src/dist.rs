@@ -8,10 +8,11 @@
 //! forge cross linux-x64 test              # forge test --target x86_64-unknown-linux-musl
 //! ```
 //!
-//! Each target is an ordinary `forge build --release --target <TRIPLE>` of
-//! the package (same target directory, same store keys as a build by hand),
-//! so a target that is already built costs a fingerprint check. What the
-//! build left is then copied, stripped and packed:
+//! Each target is an ordinary `forge build --target <TRIPLE>` of the package
+//! with the selected profile (`--release` by default, `--profile <PROF>`
+//! otherwise), with the same target directory and store keys as a build by
+//! hand, so a target that is already built costs a fingerprint check. What
+//! the build left is then copied, stripped and packed:
 //!
 //! * `<name>-<version>-<triple>.tar.gz`, or `.zip` for Windows: the binaries,
 //!   and the package's `README*` and license files, in a directory of the

@@ -264,7 +264,7 @@ forge dist --bin cli -o release --version 1.2.0 --checksums -- --locked --featur
 | `--json` | Plan or result as JSON on stdout |
 | `-- <cargo args>` | Passed to every `forge build` (`--features`, `--locked`, `--llvm`, ...) |
 
-Each target runs a plain `forge build --release --target <TRIPLE>`, so a target that is already built costs only a fingerprint check. A failing target does not stop the others, and the command then exits 1. Archives are reproducible: entries in a fixed order, no owner, one timestamp (`SOURCE_DATE_EPOCH`, otherwise 2006-07-24). `SHA256SUMS` works with `sha256sum -c` and `shasum -a 256 -c`, and keeps the lines from earlier runs whose files are still there.
+Each target runs a plain `forge build --target <TRIPLE>` with the selected profile (`--release` by default, `--profile <PROF>` otherwise), so a target that is already built costs only a fingerprint check. A failing target does not stop the others, and the command then exits 1. Archives are reproducible: entries in a fixed order, no owner, one timestamp (`SOURCE_DATE_EPOCH`, otherwise 2006-07-24). `SHA256SUMS` works with `sha256sum -c` and `shasum -a 256 -c`, and keeps the lines from earlier runs whose files are still there.
 
 Defaults can live in the manifest:
 
