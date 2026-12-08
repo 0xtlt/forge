@@ -4740,7 +4740,20 @@ pub fn du_cmd(args: &[String]) -> i32 {
             }
         }
     }
+    if args.iter().any(|a| a == "-h" || a == "--help") {
+        println!("usage: forge du [DIR]");
+        return 0;
+    }
+    if let Some(opt) = args.iter().find(|a| a.starts_with('-')) {
+        eprintln!("forge du: unknown option {opt}\nusage: forge du [DIR]");
+        return 2;
+    }
     let dirs: Vec<PathBuf> = if args.is_empty() { vec![PathBuf::from("target")] } else { args.iter().map(PathBuf::from).collect() };
+    // A mistyped or missing directory is not an empty one.
+    if let Some(dir) = dirs.iter().find(|d| !d.is_dir()) {
+        eprintln!("forge du: {} is not a directory", dir.display());
+        return 1;
+    }
     for dir in dirs {
         let mut total = (0, 0, false);
         walk(&dir, &mut HashSet::new(), &mut total);
@@ -5403,6 +5416,21 @@ mod tests {
         assert_eq!(selection("build"), None);
         fs::write(dir.join("Cargo.toml"), "[package]\n[workspace]\ndefault-members=['member']\n").unwrap();
         assert_eq!(selection("build"), None);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn du_rejects_missing_directories_and_options() {
+        let dir = std::env::temp_dir().join(format!("forge-du-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("a"), b"bytes").unwrap();
+        let arg = |p: &Path| p.display().to_string();
+        assert_eq!(du_cmd(&[arg(&dir)]), 0);
+        assert_eq!(du_cmd(&[arg(&dir.join("missing"))]), 1);
+        assert_eq!(du_cmd(&[arg(&dir), arg(&dir.join("missing"))]), 1);
+        assert_eq!(du_cmd(&[arg(&dir.join("a"))]), 1);
+        assert_eq!(du_cmd(&["--bogus".into()]), 2);
+        assert_eq!(du_cmd(&["--help".into()]), 0);
         fs::remove_dir_all(dir).unwrap();
     }
 
