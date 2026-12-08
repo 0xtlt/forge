@@ -909,6 +909,59 @@ pub(crate) fn assembler_command(triple: &str, cc: Option<OsString>) -> Command {
     cmd
 }
 
+/// Assembles `source` (AT&T syntax at the start, like `as`) into `object` with
+/// the assembler for `triple`.
+pub(crate) fn run_assembler(triple: &str, source: &Path, object: &Path) -> std::io::Result<std::process::Output> {
+    let cc = target_cc(triple, |v| std::env::var_os(v));
+    if triple == "x86_64-pc-windows-msvc"
+        && cc.is_none()
+        && let Some(mut cmd) = rustc_assembler(triple, false, on_path("clang"), source)?
+    {
+        let out = cmd.arg("-o").arg(object).output();
+        let _ = std::fs::remove_file(source.with_extension("rs"));
+        return out;
+    }
+    run_object_tool(assembler_command(triple, cc).arg("-c"), &[source], object)
+}
+
+/// rustup's MSVC toolchain needs no C compiler. Without one set or `clang` on
+/// `PATH`, the rustc this backend runs in assembles the file: LLVM's
+/// integrated assembler, behind a `global_asm!` that includes it.
+fn rustc_assembler(triple: &str, cc_set: bool, clang: bool, source: &Path) -> std::io::Result<Option<Command>> {
+    if triple != "x86_64-pc-windows-msvc" || cc_set || clang {
+        return Ok(None);
+    }
+    let Ok(rustc) = std::env::current_exe() else { return Ok(None) };
+    rustc_assembler_with(triple, cc_set, clang, &rustc, source)
+}
+
+fn rustc_assembler_with(
+    triple: &str,
+    cc_set: bool,
+    clang: bool,
+    rustc: &Path,
+    source: &Path,
+) -> std::io::Result<Option<Command>> {
+    if triple != "x86_64-pc-windows-msvc" || cc_set || clang {
+        return Ok(None);
+    }
+    if !rustc.file_stem().is_some_and(|s| s.eq_ignore_ascii_case("rustc")) {
+        return Ok(None);
+    }
+    let stub = source.with_extension("rs");
+    std::fs::write(&stub, rustc_assembly_stub(source))?;
+    let mut cmd = Command::new(rustc);
+    cmd.args(["--crate-type=lib", "--emit=obj", "--crate-name=forge_asm", "-Cpanic=abort", "--cap-lints=allow"]);
+    cmd.arg("--target").arg(triple).arg(&stub);
+    Ok(Some(cmd))
+}
+
+fn rustc_assembly_stub(source: &Path) -> String {
+    // The stub sits next to `source`, and include_str! resolves from the stub's directory.
+    let name = source.file_name().map_or_else(|| source.to_string_lossy(), |n| n.to_string_lossy());
+    format!("#![no_std]\ncore::arch::global_asm!(include_str!({:?}), options(att_syntax, raw));\n", name)
+}
+
 /// Whether `triple` names another architecture or OS than the host's, so the
 /// host's own C compiler would assemble for the wrong machine.
 fn is_cross(triple: &str) -> bool {
@@ -1034,6 +1087,56 @@ fn msvc_assembly_uses_a_targeted_clang_driver() {
         assert_eq!(cmd.get_program(), program);
         assert_eq!(cmd.get_args().collect::<Vec<_>>(), ["-target", triple]);
     }
+}
+
+#[test]
+fn msvc_assembly_without_clang_falls_back_to_rustc() {
+    let rel_src = Path::new("dir").join("m.asm.s");
+    let abs_src = std::env::temp_dir().join("dir").join("m.asm.s");
+    let msvc = "x86_64-pc-windows-msvc";
+    let expected_stub = "#![no_std]\ncore::arch::global_asm!(include_str!(\"m.asm.s\"), options(att_syntax, raw));\n";
+    // A C compiler set or clang on PATH keeps the clang driver; other targets never use rustc.
+    assert!(rustc_assembler(msvc, true, false, &rel_src).unwrap().is_none());
+    assert!(rustc_assembler(msvc, false, true, &rel_src).unwrap().is_none());
+    assert!(rustc_assembler("x86_64-pc-windows-gnu", false, false, &rel_src).unwrap().is_none());
+    // Both relative and absolute source paths resolve via the sibling filename.
+    for src in [&rel_src, &abs_src] {
+        let stub = rustc_assembly_stub(src);
+        assert!(!stub.contains("dir"), "{stub}");
+        assert_eq!(stub, expected_stub);
+    }
+    // Only a rustc executable triggers the fallback, writing the stub next to `source`.
+    struct Cleanup(PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let dir = Cleanup(std::env::temp_dir().join(format!("forge-msvc-rustc-asm-{}", std::process::id())));
+    let _ = std::fs::remove_dir_all(&dir.0);
+    std::fs::create_dir_all(&dir.0).unwrap();
+    let src = dir.0.join("m.asm.s");
+    let stub_path = dir.0.join("m.asm.rs");
+    assert!(rustc_assembler_with(msvc, false, false, Path::new("/usr/bin/cargo"), &src).unwrap().is_none());
+    assert!(!stub_path.exists());
+    let rustc = Path::new("/toolchain/bin/rustc");
+    let cmd = rustc_assembler_with(msvc, false, false, rustc, &src).unwrap().expect("expected rustc fallback");
+    assert_eq!(cmd.get_program(), rustc);
+    let args: Vec<_> = cmd.get_args().collect();
+    assert_eq!(
+        args,
+        [
+            std::ffi::OsStr::new("--crate-type=lib"),
+            std::ffi::OsStr::new("--emit=obj"),
+            std::ffi::OsStr::new("--crate-name=forge_asm"),
+            std::ffi::OsStr::new("-Cpanic=abort"),
+            std::ffi::OsStr::new("--cap-lints=allow"),
+            std::ffi::OsStr::new("--target"),
+            std::ffi::OsStr::new(msvc),
+            stub_path.as_os_str(),
+        ]
+    );
+    assert_eq!(std::fs::read_to_string(&stub_path).unwrap(), expected_stub);
 }
 
 #[test]
@@ -1163,11 +1266,10 @@ fn assemble_text(
     let object = output_filenames.temp_path_ext_for_cgu(extension, name);
     let source = output_filenames.temp_path_ext_for_cgu("asm.s", name);
     std::fs::write(&source, text).map_err(|e| format!("error writing assembly file: {e}"))?;
-    let mut cmd = assembler_command(triple, target_cc(triple, |v| std::env::var_os(v)));
     // Both errors start like a failure of Forge's own code generation, so
     // `forge` gives the crate to LLVM, whose integrated assembler takes
     // what the system one may not (#258).
-    let out = run_object_tool(cmd.arg("-c"), &[&source], &object)
+    let out = run_assembler(triple, &source, &object)
         .map_err(|e| format!("forge failed to compile {name}: cannot run the system assembler: {e}"))?;
     if !out.status.success() {
         return Err(format!(
