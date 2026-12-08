@@ -28,7 +28,7 @@ use crate::install::Json;
 use crate::power::{self, Budget, Host, JobSettings, Jobs, Machine, Mode};
 use crate::scheduler;
 use crate::hash::{self, Hasher};
-use crate::store::{self, GcOpts, Store, human};
+use crate::store::{self, GcOpts, Store, human, parse_size};
 use crate::wrapper::{FORGE_TARGETS, HOST_TARGET};
 
 #[cfg(not(any(windows, target_os = "linux")))]
@@ -2239,6 +2239,60 @@ fn summarize(text: &str) -> Option<String> {
         s += &format!("; C/C++: {native_hits} objects reused, {native_misses} compiled");
     }
     Some(s)
+}
+
+/// Whether the build compiled a unit or a C/C++ object, and so may have
+/// added to the stores.
+fn compiled_anything(log: &str) -> bool {
+    log.lines().any(|line| line.starts_with("miss\t") || line.starts_with("cc-miss\t"))
+}
+
+/// The stores `forge store gc --auto` collects: the build's, and (on Unix)
+/// the C/C++ object cache.
+fn auto_gc_roots(store_root: &Path) -> Vec<PathBuf> {
+    vec![
+        store_root.to_path_buf(),
+        #[cfg(unix)]
+        crate::native_objects::default_root(),
+    ]
+}
+
+/// Whether a build starts `forge store gc --auto`: when one of the stores it
+/// collects (`auto_gc_roots`) is due.
+fn auto_gc_due(roots: &[PathBuf]) -> bool {
+    roots.iter().any(|root| Store::new(root).auto_gc_due())
+}
+
+/// With `store.max_size` set, starts `forge store gc --auto` on the store
+/// the build used, and returns without waiting for it. Not while each store
+/// it collects is within [`store::AUTO_GC_INTERVAL`] of its last one:
+/// back-to-back builds start no process.
+fn collect_after_build(store_root: &Path) {
+    let Ok(Some((_, cfg))) = store::load_trusted_config_strict(&store::forge_home()) else { return };
+    if cfg.max_size.is_none() || !auto_gc_due(&auto_gc_roots(store_root)) {
+        return;
+    }
+    let Ok(exe) = std::env::current_exe() else { return };
+    let mut cmd = Command::new(exe);
+    cmd.args(["store", "gc", "--auto"])
+        .env("FORGE_STORE", store_root)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    // Out of the terminal's process group: a Ctrl-C meant for the next
+    // command does not stop a collection halfway.
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
+    #[cfg(windows)]
+    {
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        std::os::windows::process::CommandExt::creation_flags(&mut cmd, CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW);
+    }
+    if let Ok(mut child) = cmd.spawn() {
+        // Reaped here when this process outlives it; adopted by init otherwise.
+        std::thread::spawn(move || child.wait());
+    }
 }
 
 /// Runs cargo for `args` (everything after `forge`). Returns the exit code.
@@ -4510,6 +4564,9 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, install_bins: bool) -> CargoRun
     {
         eprintln!("{note}");
     }
+    if !parsed.no_store && compiled_anything(&log) {
+        collect_after_build(&store_root);
+    }
     if let Some(path) = session {
         let _ = fs::remove_file(path);
         let _ = fs::remove_dir_all(crate::wrapper::memo_dir(path));
@@ -4531,21 +4588,6 @@ fn finish(status: std::io::Result<std::process::ExitStatus>) -> i32 {
     }
 }
 
-fn parse_size(s: &str) -> Option<u64> {
-    let s = s.trim();
-    let (num, mult) = match s.chars().last()?.to_ascii_uppercase() {
-        'K' => (&s[..s.len() - 1], 1_000),
-        'M' => (&s[..s.len() - 1], 1_000_000),
-        'G' => (&s[..s.len() - 1], 1_000_000_000),
-        _ => (s, 1),
-    };
-    if let Ok(n) = num.parse::<u64>() {
-        return n.checked_mul(mult);
-    }
-    let bytes = num.parse::<f64>().ok()? * mult as f64;
-    (!bytes.is_sign_negative() && bytes < u64::MAX as f64).then_some(bytes as u64)
-}
-
 fn parse_age(s: &str) -> Option<Duration> {
     let s = s.trim();
     let days: f64 = s.strip_suffix('d').unwrap_or(s).parse().ok()?;
@@ -4560,12 +4602,45 @@ fn store_config_usage(to_stderr: bool) {
         forge store config                                show active store and config file\n  \
         forge store config set <PATH>                     set global store path\n  \
         forge store config set --project [DIR] <PATH>     set store path for a project directory (default: .)\n  \
-        forge store config unset [--project [DIR]]        remove global or per-project store override";
+        forge store config unset [--project [DIR]]        remove global or per-project store override\n  \
+        forge store config set --max-size <N[K|M|G]>      after a build, collect a store above this size\n  \
+        \x20                                                 in the background to 90% of it (store.max_size)\n  \
+        forge store config unset --max-size               stop collecting the store after builds";
     if to_stderr {
         eprintln!("{text}");
     } else {
         println!("{text}");
     }
+}
+
+/// Sets (`Some`) or removes `store.max_size` in `config.toml`.
+fn update_max_size(home: &Path, cfg_file: &Path, max_size: Option<u64>) -> i32 {
+    if !home.is_absolute() {
+        eprintln!("forge: cannot update {}: FORGE_HOME ({}) must be an absolute path", cfg_file.display(), home.display());
+        return 1;
+    }
+    let mut cfg = match store::load_trusted_config_strict(home) {
+        Ok(Some((_, cfg))) => cfg,
+        Ok(None) => store::StoreConfig::default(),
+        Err(why) => {
+            eprintln!("forge: cannot update {}: {why}", cfg_file.display());
+            return 1;
+        }
+    };
+    if max_size.is_none() && cfg.max_size.is_none() {
+        println!("no store max_size configured");
+        return 0;
+    }
+    cfg.max_size = max_size;
+    if let Err(e) = store::save_store_config(home, &cfg) {
+        eprintln!("forge: cannot write {}: {e}", cfg_file.display());
+        return 1;
+    }
+    match max_size {
+        Some(bytes) => println!("store max_size set to {} ({}): builds collect the store in the background above it", store::format_size(bytes), human(bytes)),
+        None => println!("removed store max_size"),
+    }
+    0
 }
 
 fn store_config_cmd(args: &[String]) -> i32 {
@@ -4614,6 +4689,18 @@ fn store_config_cmd(args: &[String]) -> i32 {
             if rest.iter().any(|a| a == "-h" || a == "--help") {
                 store_config_usage(false);
                 return 0;
+            }
+            let max_size = match rest {
+                [flag, size] if flag == "--max-size" => Some(size.as_str()),
+                [flag] if flag.starts_with("--max-size=") => Some(&flag["--max-size=".len()..]),
+                _ => None,
+            };
+            if let Some(size) = max_size {
+                let Some(bytes) = parse_size(size).filter(|&bytes| bytes > 0) else {
+                    eprintln!("forge: invalid size `{size}`: expected N[K|M|G] above 0, such as 8G");
+                    return 2;
+                };
+                return update_max_size(&home, &cfg_file, Some(bytes));
             }
             let (project_dir, store_arg) = match rest {
                 [path] if !path.starts_with('-') => (None, path.as_str()),
@@ -4690,6 +4777,11 @@ fn store_config_cmd(args: &[String]) -> i32 {
                 store_config_usage(false);
                 return 0;
             }
+            if let [flag] = rest
+                && flag == "--max-size"
+            {
+                return update_max_size(&home, &cfg_file, None);
+            }
             let project_dir = match rest {
                 [] => None,
                 [flag] if flag == "--project" => Some("."),
@@ -4753,7 +4845,7 @@ pub fn store_cmd(args: &[String]) -> i32 {
     match args.first().map(String::as_str) {
         Some("-h" | "--help") => {
             println!(
-                "usage: forge store status | gc [--older-than DAYS] [--max-size N[K|M|G]] [--all] | verify [--dry-run] | path | config [set [--project [DIR]] PATH | unset [--project [DIR]]]"
+                "usage: forge store status | gc [--older-than DAYS] [--max-size N[K|M|G]] [--all] | verify [--dry-run] | path | config [set [--project [DIR]] PATH | unset [--project [DIR]] | set --max-size N[K|M|G] | unset --max-size]"
             );
             return 0;
         }
@@ -4772,6 +4864,14 @@ pub fn store_cmd(args: &[String]) -> i32 {
             println!("store            {} ({})", root.display(), resolved.source.label());
             println!("compiled units   {} ({} of manifests)", st.units, human(st.manifest_bytes));
             println!("files            {} ({})", st.blobs, human(st.blob_bytes));
+            if st.quarantine_bytes > 0 {
+                println!("quarantined      {} (failed verification; collected with units as old)", human(st.quarantine_bytes));
+            }
+            if let Ok(Some((_, cfg))) = store::load_trusted_config_strict(&store::forge_home())
+                && let Some(max) = cfg.max_size
+            {
+                println!("max size         {} (store.max_size: collected in the background after builds)", human(max));
+            }
             println!("reused           {} times, {:.1} s of rustc skipped", st.hits, st.hit_ms as f64 / 1000.0);
             println!("space saved      {} cloned into target dirs instead of rebuilt and stored again", human(st.hit_bytes_cloned));
             if st.hit_bytes_hardlinked > 0 {
@@ -4786,7 +4886,7 @@ pub fn store_cmd(args: &[String]) -> i32 {
                 let native = Store::new(&crate::native_objects::default_root()).status();
                 println!(
                     "C/C++ objects    {} ({}), reused {} times, {:.1} s of compilation skipped",
-                    native.units, human(native.blob_bytes + native.manifest_bytes), native.hits, native.hit_ms as f64 / 1000.0
+                    native.units, human(native.bytes()), native.hits, native.hit_ms as f64 / 1000.0
                 );
             }
             let target = project_target_dir(&cwd);
@@ -4796,6 +4896,19 @@ pub fn store_cmd(args: &[String]) -> i32 {
                     target.display()
                 );
                 println!("                 move the store with `forge store config set --project <path>`");
+            }
+        }
+        // What a build starts in the background when `store.max_size` is
+        // set (see `collect_after_build`). It waits for nothing: a build
+        // storing a unit, or another collection, and it leaves.
+        Some("gc") if args[1..] == ["--auto"] => {
+            let Ok(Some((_, cfg))) = store::load_trusted_config_strict(&store::forge_home()) else { return 0 };
+            let Some(max) = cfg.max_size else { return 0 };
+            for root in auto_gc_roots(&root) {
+                if let Err(e) = Store::new(&root).auto_gc(max) {
+                    eprintln!("forge: cannot collect the store at {}: {e}", root.display());
+                    return 1;
+                }
             }
         }
         Some("gc") => {
@@ -4809,12 +4922,21 @@ pub fn store_cmd(args: &[String]) -> i32 {
                     }
                     "--older-than" => it.next().and_then(|s| parse_age(s)).map(|age| opts.older_than = Some(age)).is_some(),
                     "--max-size" => it.next().and_then(|s| parse_size(s)).map(|b| opts.max_bytes = Some(b)).is_some(),
+                    flag if flag.starts_with("--max-size=") => {
+                        parse_size(&flag["--max-size=".len()..]).map(|b| opts.max_bytes = Some(b)).is_some()
+                    }
                     _ => false,
                 };
                 if !ok {
                     eprintln!("usage: forge store gc [--older-than DAYS] [--max-size N[K|M|G]] [--all]");
                     return 2;
                 }
+            }
+            // Without `--max-size`, the configured `store.max_size` bounds it.
+            if opts.max_bytes.is_none()
+                && let Ok(Some((_, cfg))) = store::load_trusted_config_strict(&store::forge_home())
+            {
+                opts.max_bytes = cfg.max_size;
             }
             let Ok(store) = open() else { return 1 };
             let r = match store.gc(&opts) {
@@ -5238,6 +5360,25 @@ fn install_binary(source: &Path, dest: &Path) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A Rust-only build has no C/C++ object cache: once the store's
+    /// collection has run, the next build starts none, rather than one for
+    /// a cache that never gets a `gc.auto`.
+    #[test]
+    fn a_missing_object_cache_starts_no_collection_on_the_next_build() {
+        let dir = store::test_dir("auto-gc-no-object-cache");
+        let (store_root, cache) = (dir.join("store"), dir.join("native-cache"));
+        Store::open(&store_root).unwrap();
+        let roots = [store_root.clone(), cache.clone()];
+        assert!(auto_gc_due(&roots), "the first build starts none");
+        // What `forge store gc --auto` does with both.
+        for root in &roots {
+            assert_eq!(Store::new(root).auto_gc(u64::MAX).unwrap(), store::AutoGc::WithinBudget);
+        }
+        assert!(!cache.exists());
+        assert!(!auto_gc_due(&roots), "the second build starts one");
+        fs::remove_dir_all(&dir).unwrap();
+    }
 
     /// A minimal 64-bit little-endian ELF shared object whose dynamic
     /// section needs `needed`: the string table is in a segment loaded at

@@ -1047,7 +1047,18 @@ used for 30 days (or the least recently used ones above `--max-size`) and
 then the files no unit refers to, however new. It holds the store's lock
 (`v2/gc.lock`) while it does, and a build holds it shared from the first
 file of a unit to its manifest, so a file no manifest names is never one a
-build is still storing, and `--max-size` bounds the whole store. A missing
+build is still storing, and `--max-size` bounds the whole store. A build
+never waits for that lock: a unit compiled while `gc` runs is not stored.
+With `max_size = "8G"` under `[store]` in
+`$FORGE_HOME/config.toml` (`forge store config set --max-size 8G`), a build
+that compiled anything starts `forge store gc --auto` in the background,
+which, when the store is larger, collects the least recently used units,
+whole-program objects and quarantined files down to 90% of that size, so the
+units of the next builds fit without collecting again; it leaves at once if
+a build is storing a unit or another `gc` runs. A build starts none within
+5 minutes of the last one (by the time of `v2/gc.auto`): back-to-back
+`forge build && forge test` neither walks the store again nor takes its lock
+from the second command, whose units are stored. A missing
 or truncated file is a miss, never an error.
 
 **Security.** Every blob is named by the BLAKE3 digest of its bytes, and every
