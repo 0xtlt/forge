@@ -327,6 +327,8 @@ fn walk(f: &Function, decls: &ModuleDecls, a: Block, b: Block, ext: &[bool], out
     }
 }
 
+type ParamPlan = (Vec<Src>, Vec<SmallVec<[Value; 8]>>);
+
 /// Operand sources and parameter tuples of the first `len` instructions of
 /// the tail shared by `members = 0..n_members` (`0` is the leader), or `None`
 /// if some operand is computed inside one tail and not at the same place in
@@ -335,8 +337,6 @@ fn walk(f: &Function, decls: &ModuleDecls, a: Block, b: Block, ext: &[bool], out
 /// `tail_pos[inst.index()] == (gen, m, k)` identifies instruction `inst` at
 /// position `k` of member `m` in O(1) without per-candidate hash maps, using
 /// that candidate blocks (and therefore their instructions) are disjoint.
-type ParamPlan = (Vec<Src>, Vec<SmallVec<[Value; 8]>>);
-
 fn classify_with_params(
     f: &Function,
     all_ops: &[Vec<SmallVec<[Value; 4]>>],

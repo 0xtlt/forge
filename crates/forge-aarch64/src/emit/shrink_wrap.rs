@@ -121,6 +121,8 @@ fn remat_inst_frame_free(mi: MInst, infos: &[CallInfo], callee_saved: PRegSet) -
     !bad
 }
 
+type GuardTemps<'a> = (&'a mut PRegSet, &'a PRegSet, &'a mut Vec<PReg>, &'a mut AliasMap, &'a mut Vec<DeferredOp>);
+
 /// Rewrites `mi` in place using `alias`, returning `false` if `mi` cannot
 /// legally execute before the prologue.
 ///
@@ -134,8 +136,6 @@ fn remat_inst_frame_free(mi: MInst, infos: &[CallInfo], callee_saved: PRegSet) -
 ///
 /// When `guard_temps` is `None` (early-return block), writing a caller-saved
 /// register is allowed and clears any alias reading from it.
-type GuardTemps<'a> = (&'a mut PRegSet, &'a PRegSet, &'a mut Vec<PReg>, &'a mut AliasMap, &'a mut Vec<DeferredOp>);
-
 fn rewrite_pre_inst(
     mi: &mut MInst,
     infos: &[CallInfo],
