@@ -1343,7 +1343,12 @@ fn outdated(o: &OutdatedOpts) -> Result<i32, String> {
             if let Some(version) = &project {
                 transitive.remove(&(d.package.clone(), version.clone()));
             }
-            rows.push(Row { package: Some(p.name.clone()), kind: Some(d.kind), target: d.target.clone(), result: classify(&d.key, project, &req, releases) });
+            let mut result = classify(&d.key, project, &req, releases);
+            if lock.is_none() {
+                // Without a lock file, the version cargo would lock.
+                result.project.clone_from(&result.compat);
+            }
+            rows.push(Row { package: Some(p.name.clone()), kind: Some(d.kind), target: d.target.clone(), result });
         }
     }
     for (name, v) in &transitive {

@@ -696,6 +696,28 @@ fn outdated_fetches_the_sparse_index() {
 }
 
 #[test]
+fn outdated_without_a_lock_file_uses_what_cargo_would_lock() {
+    let f = outdated_fixture("no-lock");
+    fs::remove_file(f.0.join("proj/Cargo.lock")).unwrap();
+    write_index(&f);
+    let out = f.forge("proj", &["outdated", "--offline", "--json"], &[]);
+    assert_eq!(out.code, 0, "{}", out.stderr);
+    let j = json(&out);
+    let rows: Vec<String> = j["dependencies"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|d| format!("{} {} {} {}", d["name"].as_str().unwrap(), d["project"].as_str().unwrap_or("-"), d["latest"].as_str().unwrap_or("-"), d["outdated"]))
+        .collect();
+    assert_eq!(rows, ["rand 0.8.5 0.9.1 true", "serde 1.0.228 1.0.228 false", "ab 1.0.0 1.1.0 true"]);
+    assert_eq!(j["outdated_count"], 2);
+
+    let out = f.forge("proj", &["outdated", "--offline"], &[]);
+    assert!(out.stdout.contains("ab    1.0.0    ---      1.1.0    dev"), "{}", out.stdout);
+    assert!(out.stdout.contains("2 of 3 dependencies can be updated"), "{}", out.stdout);
+}
+
+#[test]
 fn outdated_reports_up_to_date_and_missing() {
     let f = outdated_fixture("missing");
     let out = f.forge("proj", &["outdated", "--offline"], &[]);
