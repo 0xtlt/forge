@@ -150,7 +150,12 @@ function Install-Forge {
             if ($toolchain -notmatch '^[A-Za-z0-9_][A-Za-z0-9._-]*$') { Fail "manifest.json names an invalid toolchain: $toolchain" }
             if (Get-Command rustup -ErrorAction SilentlyContinue) {
                 Say "installing the $toolchain toolchain the backend needs (rustup)"
-                $components = if ($toolchain -like '*nightly*') { @('--component', 'rustc-dev', '--component', 'llvm-tools', '--component', 'rust-src') } else { @('--component', 'llvm-tools') }
+                # clippy and rustfmt: `forge clippy` and `forge fmt` run them.
+                $components = if ($toolchain -like '*nightly*') {
+                    @('--component', 'rustc-dev', '--component', 'llvm-tools', '--component', 'rust-src', '--component', 'clippy', '--component', 'rustfmt')
+                } else {
+                    @('--component', 'llvm-tools', '--component', 'clippy', '--component', 'rustfmt')
+                }
                 & rustup toolchain install $toolchain --profile minimal @components | Out-Host
                 if ($LASTEXITCODE -ne 0) { Say "warning: rustup could not install $toolchain" }
             } else {

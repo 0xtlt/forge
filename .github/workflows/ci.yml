@@ -247,7 +247,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
   scripts:
-    name: install scripts and workflow syntax
+    name: install.sh and workflow syntax
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
