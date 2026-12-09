@@ -2834,6 +2834,40 @@ fn slp_loop_carried_pairs() {
 }
 
 #[test]
+fn slp_pairs_leaves_the_block_when_no_pair_packs() {
+    // Two similar divisions that hoist, with nothing profitable to pack
+    // around them: the pair is formed, `c` moves above `s`, and the cost
+    // model then rejects the pack. A pass that reports no change must leave
+    // the function as it was: `run_pass_indices` skips it later assuming it.
+    let src = r#"
+func @kern(f64, f64) -> f64 export {
+block0(x: f64, y: f64):
+  a = fdiv x, y
+  s = fmul x, x
+  c = fdiv x, y
+  r = fadd a, s
+  t = fadd r, c
+  return t
+}
+"#;
+    let orig = parse(src);
+    let mut m = orig.clone();
+    let id = m.decls.func_by_name("kern").unwrap();
+    let decls = m.decls.clone();
+    let cx = PassCtx { decls: &decls, level: OptLevel::O3, attrs: None };
+    let changed = run_pass("slp_pairs", m.bodies[id.index()].as_mut().unwrap(), &cx);
+    verify_module(&m).unwrap_or_else(|e| panic!("{e}\n{m}"));
+    let ir_changed = text(&m, "kern") != text(&orig, "kern");
+    assert!(
+        changed || !ir_changed,
+        "slp_pairs hoisted code but reported no change:\nbefore:\n{}after:\n{}",
+        text(&orig, "kern"),
+        text(&m, "kern")
+    );
+    check_runs(src, &m, &[("kern", vec![Val::f64(3.0), Val::f64(2.0)]), ("kern", vec![Val::f64(0.0), Val::f64(0.0)])]);
+}
+
+#[test]
 fn licm_hoists_invariant_splats_and_vector_constants() {
     // for i in 0..n { p[i] = p[i] * splat(k) + vconst } with v128 accesses.
     let src = r#"
