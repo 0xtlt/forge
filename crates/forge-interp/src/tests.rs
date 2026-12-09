@@ -77,6 +77,43 @@ fn oversized_allocation_returns_a_trap() {
 }
 
 #[test]
+fn realloc_of_a_live_block_to_zero_returns_null() {
+    let src = r#"
+decl @malloc(i64) -> i64 import
+decl @realloc(i64, i64) -> i64 import
+func @shrink(i64) -> i64 export {
+block0(v0: i64):
+  p = call @malloc(v0)
+  z = iconst.i64 0
+  q = call @realloc(p, z)
+  return q
+}
+func @from_null() -> i64 export {
+block0:
+  z = iconst.i64 0
+  q = call @realloc(z, z)
+  return q
+}
+func @grow(i64) -> i64 export {
+block0(v0: i64):
+  p = call @malloc(v0)
+  v = iconst.i64 42
+  store v, p
+  n = iconst.i64 64
+  q = call @realloc(p, n)
+  r = load.i64 q
+  return r
+}
+"#;
+    // glibc frees the block and returns NULL for realloc(p, 0) of a live p.
+    assert_eq!(run(src, "shrink", &[Val::i64(8)]).unwrap(), vec![Val::i64(0)]);
+    // realloc(NULL, 0) is malloc(0): a unique non-null pointer.
+    assert_ne!(run(src, "from_null", &[]).unwrap(), vec![Val::i64(0)]);
+    // A nonzero size still keeps the contents.
+    assert_eq!(run(src, "grow", &[Val::i64(8)]).unwrap(), vec![Val::i64(42)]);
+}
+
+#[test]
 fn semantics_edge_cases() {
     use eval::*;
     use forge_ir::{BinaryOp::*, Type::*, UnaryOp::*};

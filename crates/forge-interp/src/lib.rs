@@ -447,9 +447,16 @@ impl<'m> Interpreter<'m> {
             "calloc" => return self.mem.malloc(arg(0).wrapping_mul(arg(1))).map(ret_ptr),
             "realloc" => {
                 let old = arg(0);
-                let new = self.mem.malloc(arg(1))?;
+                let size = arg(1);
+                // glibc frees the block and returns NULL for a zero size;
+                // realloc(NULL, 0) is malloc(0), which returns a pointer.
+                if old != 0 && size == 0 {
+                    self.mem.heap_sizes.remove(&old);
+                    return Ok(ret_ptr(0));
+                }
+                let new = self.mem.malloc(size)?;
                 if old != 0 {
-                    let n = self.mem.heap_sizes.get(&old).copied().unwrap_or(0).min(arg(1));
+                    let n = self.mem.heap_sizes.get(&old).copied().unwrap_or(0).min(size);
                     self.mem.copy(new, old, n)?;
                 }
                 return Ok(ret_ptr(new));
