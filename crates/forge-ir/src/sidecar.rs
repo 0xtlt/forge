@@ -241,6 +241,15 @@ pub fn encode_binary_module(module: &Module) -> io::Result<Vec<u8>> {
     if module.decls.funcs.iter().any(|f| f.target_features.is_some()) {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "forge-lto 3 does not support target_features"));
     }
+    if module.decls.commute_float_nans {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "forge-lto 3 does not support commute_float_nans"));
+    }
+    if module.decls.wasm_simd {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "forge-lto 3 does not support wasm_simd"));
+    }
+    if module.decls.funcs.iter().any(|f| f.wasm_import.is_some()) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "forge-lto 3 does not support wasm imports"));
+    }
     if module.decls.funcs.iter().any(|f| f.align != 0) {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "forge-lto 3 does not support function alignment"));
     }

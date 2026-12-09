@@ -618,6 +618,30 @@ fn used_data_survives_text_wire_and_merge() {
 }
 
 #[test]
+fn legacy_binary_sidecar_rejects_metadata_it_cannot_carry() {
+    // `forge-lto 3` (bincode) predates these fields and its serde layout
+    // skips them: encoding must fail instead of silently dropping them, as
+    // it already does for pointer width, stack protector, opt_size, used
+    // statics, link sections, target features and function alignment.
+    let source = "func @f() export {\nblock0:\n  return\n}\n";
+    let mut m = parse_module(source).unwrap();
+    m.decls.commute_float_nans = true;
+    assert!(crate::sidecar::encode_binary_module(&m).unwrap_err().to_string().contains("commute_float_nans"));
+    let mut m = parse_module(source).unwrap();
+    m.decls.wasm_simd = true;
+    assert!(crate::sidecar::encode_binary_module(&m).unwrap_err().to_string().contains("wasm_simd"));
+    let mut m = parse_module("decl @host() import\nfunc @f() export {\nblock0:\n  return\n}\n").unwrap();
+    m.decls.funcs[0].wasm_import = Some(Box::new(crate::WasmImport { module: "env".into(), name: "host".into() }));
+    assert!(crate::sidecar::encode_binary_module(&m).unwrap_err().to_string().contains("wasm imports"));
+
+    // A module without them still round-trips through the legacy format.
+    let m = parse_module(source).unwrap();
+    let bytes = crate::sidecar::encode_binary_module(&m).unwrap();
+    let decoded = crate::sidecar::decode_binary_module(&bytes).unwrap();
+    assert_eq!(module_to_string(&decoded), module_to_string(&m));
+}
+
+#[test]
 fn wasm_simd_survives_text_wire_merge_and_cache_keys() {
     let source = "ptr32\nwasm_simd\nfunc @f() export {\nblock0:\n  return\n}\n";
     let m = parse_module(source).unwrap();
