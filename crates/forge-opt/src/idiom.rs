@@ -918,7 +918,7 @@ pub fn switch_to_branches(f: &mut Function, cx: &PassCtx) -> bool {
         let mut clusters: Vec<(u64, u64, BlockCall)> = Vec::new();
         for &(v, bc) in &cases {
             match clusters.last_mut() {
-                Some((_, hi, d)) if *hi + 1 == v && same(f, d, &bc) => *hi = v,
+                Some((_, hi, d)) if hi.checked_add(1) == Some(v) && same(f, d, &bc) => *hi = v,
                 _ => clusters.push((v, v, bc)),
             }
         }
@@ -1068,5 +1068,18 @@ block1(result: i8):
         let keys = [1, 7, 17, 38, 63, 64, 82, 128];
         assert!(!classify(Type::I32, &keys, true).1);
         assert!(!classify(Type::I32, &[0, 7, 17, 38, 63, 64, 82, 128], false).1);
+    }
+
+    #[test]
+    fn a_top_case_label_does_not_overflow_the_cluster_range() {
+        // Two cases at u64::MAX: the cluster range ends at the top label,
+        // where extending it by one overflowed (a panic in debug builds).
+        let (m, changed) = classify(Type::I64, &[1, 2, u64::MAX, u64::MAX], false);
+        assert!(changed);
+        let mut vm = Interpreter::new(&m);
+        for x in [0u64, 1, 2, 3, u64::MAX - 1, u64::MAX] {
+            let got = vm.call("class", &[Val::new(Type::I64, x.into())]).unwrap();
+            assert_eq!(got[0].as_u64(), u64::from(matches!(x, 1 | 2 | u64::MAX)), "selector {x}");
+        }
     }
 }
