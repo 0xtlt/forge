@@ -1030,6 +1030,7 @@ pub(crate) fn codegen_out_of_line<'tcx>(
     fx: &mut FunctionCx<'_, '_, 'tcx>,
     template: &[InlineAsmTemplatePiece],
     operands: &[InlineAsmOperand<'tcx>],
+    options: rustc_ast::InlineAsmOptions,
 ) -> bool {
     use std::fmt::Write;
     if fx.tcx.sess.target.arch != rustc_target::spec::Arch::AArch64 {
@@ -1165,9 +1166,14 @@ pub(crate) fn codegen_out_of_line<'tcx>(
         }
         w.push_str("\tmov x29, sp\n\t.seh_set_fp\n\t.seh_endprologue\n\tstr x0, [x29, #16]\n");
     } else {
-        let _ = writeln!(w, "\tstp x29, x30, [sp, #-{frame}]!\n\tmov x29, sp\n\tstr x0, [x29, #16]");
+        let _ = writeln!(
+            w,
+            "\t.cfi_startproc\n\tstp x29, x30, [sp, #-{frame}]!\n\t.cfi_def_cfa_offset {frame}\n\t.cfi_offset x29, -{frame}\n\t.cfi_offset x30, -{}\n\tmov x29, sp\n\t.cfi_def_cfa_register x29\n\tstr x0, [x29, #16]",
+            frame - 8
+        );
         for (k, r) in saves.iter().enumerate() {
-            let _ = writeln!(w, "\tstr {r}, [x29, #{}]", 32 + 8 * k);
+            let off = 32 + 8 * k;
+            let _ = writeln!(w, "\tstr {r}, [x29, #{off}]\n\t.cfi_offset {r}, -{}", frame - off);
         }
     }
     let mut x0_in = None;
@@ -1215,12 +1221,13 @@ pub(crate) fn codegen_out_of_line<'tcx>(
         let _ = writeln!(w, "\tldp x29, x30, [sp], #{frame}\n\t.seh_save_fplr_x {frame}\n\t.seh_endepilogue\n\tret");
     } else {
         for (k, r) in saves.iter().enumerate() {
-            let _ = writeln!(w, "\tldr {r}, [x29, #{}]", 32 + 8 * k);
+            let _ = writeln!(w, "\tldr {r}, [x29, #{}]\n\t.cfi_restore {r}", 32 + 8 * k);
         }
-        let _ = writeln!(w, "\tmov sp, x29\n\tldp x29, x30, [sp], #{frame}\n\tret");
+        let _ = writeln!(w, "\tmov sp, x29\n\tldp x29, x30, [sp], #{frame}\n\t.cfi_def_cfa sp, 0\n\t.cfi_restore x29\n\t.cfi_restore x30\n\tret\n\t.cfi_endproc");
     }
+    let may_unwind = options.contains(rustc_ast::InlineAsmOptions::MAY_UNWIND);
     let name = out_of_line_wrapper_name(
-        "__forge_asm_",
+        if may_unwind { "__forge_asm_unwind_" } else { "__forge_asm_" },
         &w,
         fx.tcx.stable_crate_id(rustc_hir::def_id::LOCAL_CRATE).as_u64(),
     );
@@ -1267,7 +1274,12 @@ pub(crate) fn codegen_out_of_line<'tcx>(
         fx.mcx.asm.push((name.clone(), text));
     }
     let addr = buf.get_addr(fx);
-    fx.lib_call(&name, &[Type::I64], &[], &[addr]);
+    let id = fx.mcx.lib_func(&name, &[Type::I64], &[]);
+    if may_unwind {
+        fx.mcx.module.decls.funcs[id.index()].nounwind = false;
+    }
+    fx.bcx.call(id, &[addr], &[]);
+    crate::base::invoke_after_call(fx, may_unwind);
     for (i, carrier, place) in outs {
         let v = buf.offset_i64(fx, 16 * i as i64).load(fx, carrier, forge_ir::MemFlags::default());
         let v = from_carrier(fx, v, place.layout());

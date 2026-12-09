@@ -463,6 +463,13 @@ fn codegen_cgu(tcx: TyCtxt<'_>, cgu_name: Symbol) -> ForgeModule {
             decls.datas[d.index()].linkage = Linkage::Hidden;
         }
     }
+    if !crate::env_flag("FORGE_NO_CONST_MERGE") {
+        if tcx.sess.opts.optimize != rustc_session::config::OptLevel::No {
+            crate::backend::ir::merge_identical_consts_with_statics(&mut mcx.module);
+        } else {
+            crate::backend::ir::merge_identical_consts(&mut mcx.module);
+        }
+    }
 
     let whole_crate = tcx.collect_and_partition_mono_items(()).codegen_units.len() == 1;
     let mut m = ForgeModule::new(mcx.module, compile_options(tcx));
@@ -807,7 +814,11 @@ fn whole_program(module: &mut ForgeModule, name: &str, cache: &mut Option<(PathB
             let n = parts.len();
             let mut m = crate::backend::ir::try_merge_modules(parts)?;
             if !crate::env_flag("FORGE_NO_CONST_MERGE") {
-                crate::backend::ir::merge_identical_consts(&mut m);
+                if module.opts.opt_level != crate::backend::OptLevel::O0 {
+                    crate::backend::ir::merge_identical_consts_with_statics(&mut m);
+                } else {
+                    crate::backend::ir::merge_identical_consts(&mut m);
+                }
             }
             let mut internalized = 0;
             let mut dropped_linked = Vec::new();
@@ -1076,8 +1087,13 @@ fn link_cgus(dcx: rustc_errors::DiagCtxtHandle<'_>, modules: Vec<(String, ForgeM
     let (mut names, parts): (Vec<_>, Vec<_>) = parts.into_iter().map(|p| (p.0, p.1)).unzip();
     let mut module = crate::backend::ir::try_merge_modules(parts).unwrap_or_else(|err| dcx.fatal(err));
     // Each CGU brought its own copy of the constants it mentions.
+    let mut opts = opts.expect("no modules");
     if !crate::env_flag("FORGE_NO_CONST_MERGE") {
-        crate::backend::ir::merge_identical_consts(&mut module);
+        if opts.opt_level != crate::backend::OptLevel::O0 {
+            crate::backend::ir::merge_identical_consts_with_statics(&mut module);
+        } else {
+            crate::backend::ir::merge_identical_consts(&mut module);
+        }
     }
     // Every CGU of the crate is in the module: what only they could
     // reference is local now (dead once inlined everywhere, and free to
@@ -1093,7 +1109,6 @@ fn link_cgus(dcx: rustc_errors::DiagCtxtHandle<'_>, modules: Vec<(String, ForgeM
             }
         }
     }
-    let mut opts = opts.expect("no modules");
     opts.threads = 0;
     if crate::env_flag("FORGE_TIME") {
         eprintln!("[forge] linked {} CGUs into one module in {:?}", names.len(), t0.elapsed());

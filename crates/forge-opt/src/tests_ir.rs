@@ -13886,3 +13886,36 @@ block0(v0: i64):
     let t = text(&m, "f");
     assert_has(&t, "__rust_alloc");
 }
+
+#[test]
+fn merge_funcs_keeps_distinct_function_alignment() {
+    let src = r#"
+func @a(i64) -> i64 export align 4096 {
+block0(v0: i64):
+  v1 = iconst.i64 11
+  v2 = iadd v0, v1
+  v3 = iconst.i64 3
+  v4 = imul v2, v3
+  v5 = iconst.i64 7
+  v6 = bxor v4, v5
+  return v6
+}
+func @b(i64) -> i64 export {
+block0(v0: i64):
+  v1 = iconst.i64 11
+  v2 = iadd v0, v1
+  v3 = iconst.i64 3
+  v4 = imul v2, v3
+  v5 = iconst.i64 7
+  v6 = bxor v4, v5
+  return v6
+}
+"#;
+    let mut m = parse(src);
+    crate::optimize_module(&mut m, OptLevel::O2);
+    forge_ir::verify::verify_module(&m).unwrap();
+    let a = m.decls.func_by_name("a").unwrap();
+    let b = m.decls.func_by_name("b").unwrap();
+    assert_eq!(m.decls.func(a).align, 4096);
+    assert_eq!(m.decls.func(b).align, 0);
+}

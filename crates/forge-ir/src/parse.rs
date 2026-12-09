@@ -561,6 +561,12 @@ impl<'a> P<'a> {
                     return self.err("invalid target feature name");
                 }
                 d.target_features = crate::TargetFeatures::new(feats);
+            } else if self.eat_ident("align") {
+                let align = self.alignment()?;
+                if align > (1 << 29) {
+                    return self.err("function alignment exceeds 2^29");
+                }
+                d.align = align;
             } else if self.eat_ident("wasmimport") {
                 d.wasm_import = Some(Box::new(crate::WasmImport { module: self.string()?, name: self.string()? }));
             } else {
