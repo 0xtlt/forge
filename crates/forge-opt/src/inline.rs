@@ -1339,18 +1339,20 @@ pub fn optimize_module_staged(m: &mut Module, level: OptLevel, after_inline: Opt
         } else {
             crate::early_clean_mask(level, decls.unwind && body.has_invoke(), false)
         };
-        let t0 = crate::options().time.then(Instant::now);
-        let sum = attrs.and_then(|a| crate::fnattr::summarize(&body, fid, decls, &|g| a.get(g)));
-        if let Some(t0) = t0 {
-            crate::FNATTR_NANOS[0].fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
-        }
-        if decls.unwind && attrs.is_some_and(|a| crate::fnattr::body_nounwind(&body, fid, decls, &|g| a.nounwind(g))) {
-            summaries.set_nounwind(fid);
-        }
-        if let Some(s) = sum {
-            summaries.set(fid, s);
-            if print_attrs {
-                eprintln!("fnattr {} no_write={} nocapture={:b} readonly={:b} null_tested={:b} hidden={}", body.name, s.no_write, s.nocapture, s.readonly, s.null_tested, unordered.contains(fid.index()));
+        if decls.func(fid).linkage != Linkage::Weak {
+            let t0 = crate::options().time.then(Instant::now);
+            let sum = attrs.and_then(|a| crate::fnattr::summarize(&body, fid, decls, &|g| a.get(g)));
+            if let Some(t0) = t0 {
+                crate::FNATTR_NANOS[0].fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            }
+            if decls.unwind && attrs.is_some_and(|a| crate::fnattr::body_nounwind(&body, fid, decls, &|g| a.nounwind(g))) {
+                summaries.set_nounwind(fid);
+            }
+            if let Some(s) = sum {
+                summaries.set(fid, s);
+                if print_attrs {
+                    eprintln!("fnattr {} no_write={} nocapture={:b} readonly={:b} null_tested={:b} hidden={}", body.name, s.no_write, s.nocapture, s.readonly, s.null_tested, unordered.contains(fid.index()));
+                }
             }
         }
         // Each site of a shared callee pays its unrolled copies; few-site limits were tuned on rolled bodies.

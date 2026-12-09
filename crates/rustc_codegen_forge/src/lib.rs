@@ -1791,6 +1791,71 @@ fn main() {
             assert!(run.status.success(), "eii -O{opt} run failed:\n{}", String::from_utf8_lossy(&run.stderr));
         }
 
+        // 1b. Cross-crate EII: empty weak default body in a library crate
+        // overridden by a strong implementation writing `*x = 5` in a binary
+        // crate at `-O2` must not fold the caller's reload to the initial `0`.
+        let eii_lib_rs = dir.0.join("eii_def_lib.rs");
+        let eii_rlib = dir.0.join("libeii_def_lib.rlib");
+        let eii_bin_rs = dir.0.join("eii_ov_bin.rs");
+        let eii_ov_bin = exe_path(&dir.0, "eii_ov");
+        std::fs::write(
+            &eii_lib_rs,
+            r#"
+#![feature(extern_item_impls)]
+
+#[eii(on_event)]
+pub fn on_event(_x: &mut u64) {}
+
+#[inline(never)]
+pub fn run_event() -> u64 {
+    let mut event: u64 = 0;
+    on_event(&mut event);
+    event
+}
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            &eii_bin_rs,
+            r#"
+#![feature(extern_item_impls)]
+
+#[eii_def_lib::on_event]
+fn custom_on_event(x: &mut u64) {
+    *x = 5;
+}
+
+fn main() {
+    assert_eq!(eii_def_lib::run_event(), 5);
+}
+"#,
+        )
+        .unwrap();
+        let out = std::process::Command::new(&rustc)
+            .arg(format!("-Zcodegen-backend={}", plugin.display()))
+            .arg("--crate-type=rlib")
+            .arg("--crate-name=eii_def_lib")
+            .arg("-Copt-level=2")
+            .arg(&eii_lib_rs)
+            .arg("-o")
+            .arg(&eii_rlib)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "eii_def_lib -O2 compile failed:\n{}", String::from_utf8_lossy(&out.stderr));
+        let out = std::process::Command::new(&rustc)
+            .arg(format!("-Zcodegen-backend={}", plugin.display()))
+            .arg("-Copt-level=2")
+            .arg("--extern")
+            .arg(format!("eii_def_lib={}", eii_rlib.display()))
+            .arg(&eii_bin_rs)
+            .arg("-o")
+            .arg(&eii_ov_bin)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "eii_ov_bin -O2 compile failed:\n{}", String::from_utf8_lossy(&out.stderr));
+        let run = std::process::Command::new(&eii_ov_bin).output().unwrap();
+        assert!(run.status.success(), "eii_ov_bin -O2 run failed:\n{}", String::from_utf8_lossy(&run.stderr));
+
         // 2. #[used(compiler)] + unused #[no_mangle] referencing an undefined symbol must GC-strip cleanly.
         let strip_rs = dir.0.join("strip.rs");
         let strip_bin = exe_path(&dir.0, "strip");

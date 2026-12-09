@@ -512,7 +512,7 @@ pub struct ModuleDecls {
     pub funcs: Vec<FuncDecl>,
     pub datas: Vec<DataDecl>,
     /// Alternate symbols aliasing an existing data definition.
-    #[serde(default)]
+    #[serde(skip)]
     pub data_aliases: Vec<DataAlias>,
     /// Panics unwind (`panic=unwind`): a call may leave its caller through
     /// an unwind edge ([`InstData::Invoke`](crate::InstData::Invoke)) or,
