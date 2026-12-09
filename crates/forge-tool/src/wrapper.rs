@@ -4444,9 +4444,16 @@ impl Unit<'_> {
         let cold_restore = fs::symlink_metadata(self.inv.out_dir.join(format!("{}.d", self.inv.output_stem()))).is_err()
             && m.outputs.iter().all(|o| fs::symlink_metadata(self.inv.out_dir.join(&o.rel)).is_err());
         let allow_cold_mtime = self.ctx.fresh_profile && cold_restore;
+        // `0555` hardlinking of build-script executables and proc-macro shared
+        // libraries (and the companion `.rmeta` mtime clamping that keeps
+        // downstream exec units fresh against hardlinked `.rlib`s) is strictly
+        // opt-in via `FORGE_STORE_LINK_MODE=hardlink`. In `auto` mode, only
+        // `.rlib` and `.forge-lto` use `0444` hardlinks so plain `cargo` and
+        // `rust-analyzer` can overwrite build scripts and proc-macros in place.
+        let allow_exec_hardlink = store::link_mode() == store::LinkMode::Hardlink;
         let output_policy = |o: &Output| -> store::RestorePolicy {
             if o.exec {
-                if allow_cold_mtime && self.inv.is_exec_hardlink_eligible_output(o) {
+                if allow_exec_hardlink && allow_cold_mtime && self.inv.is_exec_hardlink_eligible_output(o) {
                     store::RestorePolicy::AllowSharedExecHardlink
                 } else {
                     store::RestorePolicy::NoHardlink
@@ -4464,16 +4471,16 @@ impl Unit<'_> {
         // - If `OUT_DIR` is set, Cargo just executed this unit's build script
         //   (`run-build-script` has `mtime == now`), so this unit's output
         //   mtime must stay `>= now`.
-        // Needed only on Unix fresh-profile cold restores when hardlinks are
-        // enabled:
+        // Needed only on Unix fresh-profile cold restores under explicit
+        // `FORGE_STORE_LINK_MODE=hardlink`:
         // - For build scripts and proc-macros (no `.rmeta`), guards shared
         //   `0555` hardlinks against `dep_mtime > blob_mtime` Cargo dirtying.
         // - For cold library restores whose `.rlib` was hardlinked, clamps the
         //   copied `.rmeta` mtime to `max(rlib_mtime, dep_max_mtime)` so
         //   downstream proc-macros and build scripts can hardlink cleanly too.
         #[cfg(unix)]
-        let dep_max_mtime = if allow_cold_mtime
-            && store::link_mode() != store::LinkMode::Copy
+        let dep_max_mtime = if allow_exec_hardlink
+            && allow_cold_mtime
             && (writes_fresh_rmeta || has_exec_hardlink_output)
         {
             if std::env::var_os("OUT_DIR").is_some() {
@@ -4526,7 +4533,7 @@ impl Unit<'_> {
             staged
         };
         #[cfg(unix)]
-        if allow_cold_mtime && writes_fresh_rmeta {
+        if allow_exec_hardlink && allow_cold_mtime && writes_fresh_rmeta {
             let hardlinked_rlib_mtime = m
                 .outputs
                 .iter()
@@ -5060,14 +5067,16 @@ impl Unit<'_> {
                 .and_then(|e| e.to_str())
                 .is_some_and(|e| e.eq_ignore_ascii_case("rmeta"))
         });
-        // On ingest, Case A creates a new `0555` blob directly from this just-
-        // compiled output (keeping its fresh mtime), while Case B (replacing a
-        // freshly compiled output with an existing store blob) must NEVER swap
-        // in an inode older than `started` (or older than any `--extern` dep),
-        // preventing stale downstream fingerprints after `cargo clean -p X`.
+        let allow_exec_hardlink = store::link_mode() == store::LinkMode::Hardlink;
+        // On ingest under explicit `FORGE_STORE_LINK_MODE=hardlink`, Case A
+        // creates a new `0555` blob directly from this just-compiled output
+        // (keeping its fresh mtime), while Case B (replacing a freshly compiled
+        // output with an existing store blob) must NEVER swap in an inode older
+        // than `started` (or older than any `--extern` dep), preventing stale
+        // downstream fingerprints after `cargo clean -p X`.
         #[cfg(unix)]
-        let exec_min_mtime = if outputs.iter().any(|(_, o, _, _)| self.inv.is_exec_hardlink_eligible_output(o))
-            && store::link_mode() != store::LinkMode::Copy
+        let exec_min_mtime = if allow_exec_hardlink
+            && outputs.iter().any(|(_, o, _, _)| self.inv.is_exec_hardlink_eligible_output(o))
         {
             max_extern_mtime(&self.inv.externs).map_or(started, |dep| dep.max(started))
         } else {
@@ -5079,7 +5088,7 @@ impl Unit<'_> {
         let (mut cloned_bytes, mut hardlinked_bytes, mut copied_bytes) = (0u64, 0u64, 0u64);
         for (path, o, data, expected_md) in &mut outputs {
             let ingest_policy = if o.exec {
-                if self.inv.is_exec_hardlink_eligible_output(o) {
+                if allow_exec_hardlink && self.inv.is_exec_hardlink_eligible_output(o) {
                     store::IngestPolicy::AllowSharedExecHardlink(exec_min_mtime)
                 } else {
                     store::IngestPolicy::NoHardlink

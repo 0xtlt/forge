@@ -705,11 +705,19 @@ fn profile_dir_is_fresh(profile_dir: &Path) -> bool {
 /// always includes the host profile directory (`target_dir/<prof>`, where build
 /// scripts and proc-macros are compiled even during `--target` builds) plus
 /// every explicit target triple's profile directory.
-fn all_profile_dirs(target_dir: &Path, prof: &str, targets: &[String]) -> Option<Vec<PathBuf>> {
+///
+/// Cargo's `"host-tuple"` target alias resolves to `host` (failing closed with
+/// `None` if `host` is unavailable or invalid).
+fn all_profile_dirs(target_dir: &Path, prof: &str, targets: &[String], host: &str) -> Option<Vec<PathBuf>> {
     let mut dirs = Vec::with_capacity(1 + targets.len());
     dirs.push(target_dir.join(prof));
     for t in targets {
-        let triple_dir = if t.ends_with(".json") {
+        let triple_dir = if t == "host-tuple" {
+            if host.is_empty() || host.contains(['/', '\\']) || matches!(host, "." | "..") {
+                return None;
+            }
+            OsStr::new(host)
+        } else if t.ends_with(".json") {
             Path::new(t).file_stem()?
         } else {
             OsStr::new(t)
@@ -785,7 +793,7 @@ fn fresh_profile_target(
     let Ok(targets) = effective_targets(parsed, tc) else {
         return false;
     };
-    let Some(dirs) = all_profile_dirs(&target_dir, prof, &targets) else {
+    let Some(dirs) = all_profile_dirs(&target_dir, prof, &targets, tc.host()) else {
         return false;
     };
     dirs.iter().all(|dir| profile_dir_is_fresh(dir))
@@ -7434,22 +7442,48 @@ mod tests {
 
         // `all_profile_dirs` always includes the host profile dir even when `--target` is set.
         assert_eq!(
-            all_profile_dirs(&target, "release", &[]).unwrap(),
+            all_profile_dirs(&target, "release", &[], "aarch64-apple-darwin").unwrap(),
             vec![target.join("release")]
         );
         assert_eq!(
-            all_profile_dirs(&target, "release", &["x86_64-unknown-linux-gnu".to_string()]).unwrap(),
+            all_profile_dirs(&target, "release", &["x86_64-unknown-linux-gnu".to_string()], "aarch64-apple-darwin").unwrap(),
             vec![
                 target.join("release"),
                 target.join("x86_64-unknown-linux-gnu/release"),
             ]
         );
         assert_eq!(
-            all_profile_dirs(&target, "custom", &["/specs/my-target.json".to_string()]).unwrap(),
+            all_profile_dirs(&target, "custom", &["/specs/my-target.json".to_string()], "aarch64-apple-darwin").unwrap(),
             vec![
                 target.join("custom"),
                 target.join("my-target/custom"),
             ]
+        );
+        // `"host-tuple"` resolves to the host triple and fails closed when unavailable.
+        assert_eq!(
+            all_profile_dirs(&target, "release", &["host-tuple".to_string()], "aarch64-apple-darwin").unwrap(),
+            vec![
+                target.join("release"),
+                target.join("aarch64-apple-darwin/release"),
+            ]
+        );
+        assert_eq!(
+            all_profile_dirs(&target, "release", &["host-tuple".to_string()], ""),
+            None
+        );
+
+        // `read_targets` surfaces `"host-tuple"` from both `CARGO_BUILD_TARGET`
+        // and `.cargo/config.toml` so `all_profile_dirs` resolves/fails closed on all paths.
+        assert_eq!(
+            read_targets(std::iter::empty(), Some(OsStr::new("host-tuple"))).unwrap(),
+            Some(vec!["host-tuple".to_string()])
+        );
+        let cfg_dir = dir.join("host-tuple-cfg/.cargo");
+        fs::create_dir_all(&cfg_dir).unwrap();
+        fs::write(cfg_dir.join("config.toml"), "[build]\ntarget = \"host-tuple\"\n").unwrap();
+        assert_eq!(
+            read_targets(std::iter::once(cfg_dir), None).unwrap(),
+            Some(vec!["host-tuple".to_string()])
         );
 
         let _ = fs::remove_dir_all(dir);

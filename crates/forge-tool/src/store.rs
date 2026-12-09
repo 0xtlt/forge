@@ -104,7 +104,8 @@ pub enum RestorePolicy {
     /// unit also writes a fresh `.rmeta` for Cargo's freshness check.
     AllowSharedHardlink,
     /// Allow read-only executable (`0555`) hardlinking of non-empty executable
-    /// build-script binaries and proc-macro shared libraries (`.so`/`.dylib`),
+    /// build-script binaries and proc-macro shared libraries (`.so`/`.dylib`)
+    /// under explicit `FORGE_STORE_LINK_MODE=hardlink` only (never `auto`),
     /// sharing an already-linked (`nlink > 1`) blob whenever its `mtime` is at
     /// least `min_mtime` (if any).
     AllowSharedExecHardlink,
@@ -127,11 +128,12 @@ pub enum IngestPolicy {
     /// blob when the unit also writes a fresh `.rmeta`.
     AllowSharedHardlink,
     /// Allow read-only executable (`0555`) hard-link-back on non-reflink
-    /// filesystems for non-empty executable build-script binaries and
-    /// proc-macro shared libraries (`.so`/`.dylib`). Case A (creating a new
-    /// blob) preserves the freshly compiled output's `mtime`; Case B
-    /// (replacing the output with an existing blob) succeeds only when the
-    /// existing blob's `mtime` is at least `min_mtime`.
+    /// filesystems under explicit `FORGE_STORE_LINK_MODE=hardlink` only (never
+    /// `auto`) for non-empty executable build-script binaries and proc-macro
+    /// shared libraries (`.so`/`.dylib`). Case A (creating a new blob)
+    /// preserves the freshly compiled output's `mtime`; Case B (replacing the
+    /// output with an existing blob) succeeds only when the existing blob's
+    /// `mtime` is at least `min_mtime`.
     AllowSharedExecHardlink(SystemTime),
     /// Allow hard-link-back when creating a new blob (preserving the worktree
     /// output's `mtime`), and when the blob already exists only replace the
@@ -158,15 +160,17 @@ pub(crate) fn hardlink_eligible_path(path: &Path) -> bool {
         .is_some_and(|ext| ext.eq_ignore_ascii_case("rlib") || ext.eq_ignore_ascii_case("forge-lto"))
 }
 
-/// Defense-in-depth allowlist of output paths eligible for read-only executable
-/// (`0555`) hardlinking on non-reflink filesystems:
+/// Defense-in-depth allowlist of output paths eligible for opt-in read-only
+/// executable (`0555`) hardlinking under `FORGE_STORE_LINK_MODE=hardlink`:
 /// - Build-script executables (`build_script_*`, no extension)
 /// - Proc-macro shared libraries (`.so` on Linux, `.dylib` on macOS)
 ///
-/// Callers must additionally verify the Cargo unit kind (`--crate-type bin`
-/// with `build_script_*` crate name, or `--crate-type proc-macro`, never
-/// `--test`, `cdylib`, `dylib`, or final user binaries) before selecting
-/// `AllowSharedExecHardlink`.
+/// Restricted strictly to explicit `LinkMode::Hardlink` (never `LinkMode::Auto`)
+/// because plain `cargo` / `rust-analyzer` overwrite these outputs in place
+/// rather than unlinking them first. Callers must additionally verify the Cargo
+/// unit kind (`--crate-type bin` with `build_script_*` crate name, or
+/// `--crate-type proc-macro`, never `--test`, `cdylib`, `dylib`, or final user
+/// binaries) before selecting `AllowSharedExecHardlink`.
 #[cfg(unix)]
 pub(crate) fn hardlink_exec_eligible_path(path: &Path) -> bool {
     let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
@@ -3055,6 +3059,10 @@ impl Store {
         policy: IngestPolicy,
         expected_md: Option<&fs::Metadata>,
     ) -> Option<Method> {
+        let mode = link_mode();
+        if mode == LinkMode::Copy {
+            return None;
+        }
         let (desired_mode, want_exec) = match policy {
             IngestPolicy::NoHardlink => return None,
             IngestPolicy::AllowSharedHardlink | IngestPolicy::ExclusiveHardlinkOnly => {
@@ -3064,17 +3072,13 @@ impl Store {
                 (0o444u32, false)
             }
             IngestPolicy::AllowSharedExecHardlink(_) => {
-                if !hardlink_exec_eligible_path(file) {
+                if mode != LinkMode::Hardlink || !hardlink_exec_eligible_path(file) {
                     return None;
                 }
                 (0o555u32, true)
             }
         };
         if running_as_root() {
-            return None;
-        }
-        let mode = link_mode();
-        if mode == LinkMode::Copy {
             return None;
         }
         let mut f = open_regular(file).ok()?;
@@ -3211,6 +3215,10 @@ impl Store {
         policy: IngestPolicy,
         expected_md: Option<&fs::Metadata>,
     ) -> io::Result<bool> {
+        let mode = link_mode();
+        if mode == LinkMode::Copy {
+            return Ok(false);
+        }
         let (desired_mode, want_exec) = match policy {
             IngestPolicy::NoHardlink => return Ok(false),
             IngestPolicy::AllowSharedHardlink | IngestPolicy::ExclusiveHardlinkOnly => {
@@ -3220,17 +3228,13 @@ impl Store {
                 (0o444u32, false)
             }
             IngestPolicy::AllowSharedExecHardlink(_) => {
-                if !hardlink_exec_eligible_path(file) {
+                if mode != LinkMode::Hardlink || !hardlink_exec_eligible_path(file) {
                     return Ok(false);
                 }
                 (0o555u32, true)
             }
         };
         if running_as_root() || src.len() == 0 {
-            return Ok(false);
-        }
-        let mode = link_mode();
-        if mode == LinkMode::Copy {
             return Ok(false);
         }
         let Ok(md) = fs::symlink_metadata(file) else {
@@ -3860,13 +3864,14 @@ impl Store {
             }
         }
 
-        // 2. Safe read-only (`0444` or `0555`) hardlink on the same filesystem
-        //    (non-reflink `auto` fallback when non-root, or explicit
+        // 2. Safe read-only (`0444` or opt-in `0555`) hardlink on the same
+        //    filesystem (non-reflink `auto` fallback when non-root, or explicit
         //    `FORGE_STORE_LINK_MODE=hardlink`).
         //    Strict allowlist:
-        //    - `0444`: non-empty, non-executable `.rlib` and `.forge-lto` files
-        //    - `0555`: non-empty, executable build-script binaries and
-        //      proc-macro shared libraries (`.so`/`.dylib`)
+        //    - `0444` (`auto` and `hardlink`): non-empty, non-executable
+        //      `.rlib` and `.forge-lto` files
+        //    - `0555` (`hardlink` ONLY): non-empty, executable build-script
+        //      binaries and proc-macro shared libraries (`.so`/`.dylib`)
         //    In `auto` mode, skip hardlinking as root (`euid == 0`) because root
         //    bypasses read-only permissions and could truncate shared blobs.
         let hardlink_spec = match policy {
@@ -3877,7 +3882,9 @@ impl Store {
             RestorePolicy::ExclusiveHardlinkOnly if !output.exec && hardlink_eligible_path(&dest) => {
                 Some((0o444u32, false, false))
             }
-            RestorePolicy::AllowSharedExecHardlink if output.exec && hardlink_exec_eligible_path(&dest) => {
+            RestorePolicy::AllowSharedExecHardlink
+                if mode == LinkMode::Hardlink && output.exec && hardlink_exec_eligible_path(&dest) =>
+            {
                 Some((0o555u32, true, true))
             }
             _ => None,
@@ -7023,6 +7030,125 @@ mod tests {
         assert!(report.problems.is_empty(), "{:?}", report.problems);
         assert_eq!(report.blobs_bad, 0);
         assert!(report.blobs_ok >= 6);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn auto_mode_does_not_hardlink_exec_outputs_on_non_reflink_fs() {
+        const NAME: &str = "store::tests::auto_mode_does_not_hardlink_exec_outputs_on_non_reflink_fs";
+        if std::env::var_os("FORGE_TEST_SIMULATE_NON_REFLINK_AUTO_EXEC").is_none() {
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([NAME, "--exact", "--test-threads=1"])
+                .env("FORGE_TEST_SIMULATE_NON_REFLINK_AUTO_EXEC", "1")
+                .env("FORGE_STORE_LINK_MODE", "auto")
+                .env_remove("FORGE_STORE_NO_CLONE")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            assert!(out.status.success() && stdout.contains("1 passed"), "{stdout}{}", String::from_utf8_lossy(&out.stderr));
+            return;
+        }
+        if running_as_root() {
+            return;
+        }
+        let dir = test_dir("auto-no-exec-hardlink");
+        let store = Store::open(&dir.join("store")).unwrap();
+        let dev = fs::metadata(&dir).unwrap().dev();
+        reflink_cache::set(dev, dev, false);
+        let old_mtime = SystemTime::now() - Duration::from_secs(300);
+
+        // `.rlib` still gets 0444-hardlinked in `auto` mode on non-reflink filesystems.
+        let rlib_bytes = b"rlib payload still hardlinks in auto mode".to_vec();
+        let rlib_hashed = HashedBytes::new(rlib_bytes.clone());
+        let rlib_src = dir.join("wt1/libauto.rlib");
+        fs::create_dir_all(rlib_src.parent().unwrap()).unwrap();
+        fs::write(&rlib_src, &rlib_bytes).unwrap();
+        let rlib_pre = fs::symlink_metadata(&rlib_src).unwrap();
+        assert_eq!(
+            store
+                .ingest_hashed_file_with_policy(&rlib_src, &rlib_hashed, IngestPolicy::AllowSharedHardlink, Some(&rlib_pre))
+                .unwrap(),
+            Method::Hardlink
+        );
+        assert_eq!(fs::symlink_metadata(&rlib_src).unwrap().permissions().mode() & 0o777, 0o444);
+
+        // Build-scripts and proc-macro libraries MUST stay copied (`0755`, `nlink == 1`)
+        // in `auto` mode on both Case A ingest, restore, and Case B ingest.
+        for (name, payload) in [
+            ("build_script_build", b"#!/bin/sh\nexit 0\n# auto build script".as_slice()),
+            ("libmy_macro-abcd.so", b"\x7fELFauto-proc-macro-so".as_slice()),
+            ("libmy_macro-abcd.dylib", b"\xcf\xfa\xed\xfeauto-proc-macro-dylib".as_slice()),
+        ] {
+            let wt1_file = dir.join("wt1").join(name);
+            fs::write(&wt1_file, payload).unwrap();
+            fs::set_permissions(&wt1_file, fs::Permissions::from_mode(0o755)).unwrap();
+            fs::File::options().write(true).open(&wt1_file).unwrap().set_modified(old_mtime).unwrap();
+            let wt1_pre = fs::symlink_metadata(&wt1_file).unwrap();
+            let hashed = HashedBytes::new(payload.to_vec());
+
+            assert_eq!(
+                store
+                    .ingest_hashed_file_with_policy(
+                        &wt1_file,
+                        &hashed,
+                        IngestPolicy::AllowSharedExecHardlink(old_mtime),
+                        Some(&wt1_pre),
+                    )
+                    .unwrap(),
+                Method::Copy,
+                "{name} Case A ingest must stay Copy in auto mode"
+            );
+            let wt1_md = fs::symlink_metadata(&wt1_file).unwrap();
+            assert_eq!(wt1_md.nlink(), 1, "{name}");
+            assert_eq!(wt1_md.permissions().mode() & 0o777, 0o755, "{name}");
+
+            let out = Output {
+                rel: name.into(),
+                sha: hashed.sha().to_owned(),
+                size: payload.len() as u64,
+                exec: true,
+            };
+            let wt2_dest = dir.join("wt2").join(name);
+            fs::create_dir_all(wt2_dest.parent().unwrap()).unwrap();
+            let (_, restore_method) = store
+                .stage_output_with_policy(
+                    &out,
+                    wt2_dest.clone(),
+                    &mut Vec::new(),
+                    RestorePolicy::AllowSharedExecHardlink,
+                    Some(old_mtime),
+                )
+                .unwrap()
+                .publish()
+                .unwrap();
+            assert_eq!(restore_method, Method::Copy, "{name} restore must stay Copy in auto mode");
+            let wt2_md = fs::symlink_metadata(&wt2_dest).unwrap();
+            assert_eq!(wt2_md.nlink(), 1, "{name}");
+            assert_eq!(wt2_md.permissions().mode() & 0o777, 0o755, "{name}");
+
+            let wt3_file = dir.join("wt3").join(name);
+            fs::create_dir_all(wt3_file.parent().unwrap()).unwrap();
+            fs::write(&wt3_file, payload).unwrap();
+            fs::set_permissions(&wt3_file, fs::Permissions::from_mode(0o755)).unwrap();
+            let wt3_pre = fs::symlink_metadata(&wt3_file).unwrap();
+            assert_eq!(
+                store
+                    .ingest_hashed_file_with_policy(
+                        &wt3_file,
+                        &hashed,
+                        IngestPolicy::AllowSharedExecHardlink(old_mtime),
+                        Some(&wt3_pre),
+                    )
+                    .unwrap(),
+                Method::Copy,
+                "{name} Case B ingest must stay Copy in auto mode"
+            );
+            let wt3_md = fs::symlink_metadata(&wt3_file).unwrap();
+            assert_eq!(wt3_md.nlink(), 1, "{name}");
+            assert_eq!(wt3_md.permissions().mode() & 0o777, 0o755, "{name}");
+        }
 
         let _ = fs::remove_dir_all(&dir);
     }

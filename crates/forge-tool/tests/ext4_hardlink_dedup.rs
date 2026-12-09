@@ -149,6 +149,15 @@ impl Sandbox {
     }
 
     fn forge(&self, cwd: &Path, args: &[&str], force_hardlink: bool) -> Output {
+        let extra: &[(&str, &str)] = if force_hardlink {
+            &[("FORGE_STORE_LINK_MODE", "hardlink")]
+        } else {
+            &[]
+        };
+        self.forge_with_env(cwd, args, extra)
+    }
+
+    fn forge_with_env(&self, cwd: &Path, args: &[&str], extra_env: &[(&str, &str)]) -> Output {
         let mut cmd = Command::new(FORGE);
         Self::clean_env(&mut cmd);
         let backend = std::env::var_os("FORGE_BACKEND");
@@ -169,20 +178,44 @@ impl Sandbox {
             .env("FORGE_VERBOSE", "1")
             .env("FORGE_NATIVE_CACHE", "0")
             .env("CARGO_NET_OFFLINE", "true");
-        if force_hardlink {
-            cmd.env("FORGE_STORE_LINK_MODE", "hardlink");
+        for &(k, v) in extra_env {
+            cmd.env(k, v);
         }
         cmd.output().unwrap()
     }
 
     fn plain_cargo(&self, cwd: &Path, args: &[&str]) -> Output {
+        self.plain_cargo_with_env(cwd, args, &[])
+    }
+
+    fn plain_cargo_with_env(&self, cwd: &Path, args: &[&str], extra_env: &[(&str, &str)]) -> Output {
         let mut cmd = Command::new(&self.cargo);
         Self::clean_env(&mut cmd);
         cmd.args(args)
             .current_dir(cwd)
-            .env("CARGO_NET_OFFLINE", "true")
-            .output()
-            .unwrap()
+            .env("CARGO_NET_OFFLINE", "true");
+        for &(k, v) in extra_env {
+            cmd.env(k, v);
+        }
+        cmd.output().unwrap()
+    }
+
+    fn host_triple(&self) -> String {
+        let rustc = std::env::var_os("RUSTC")
+            .map(PathBuf::from)
+            .or_else(|| {
+                let sibling = self.cargo.with_file_name("rustc");
+                sibling.exists().then_some(sibling)
+            })
+            .unwrap_or_else(|| PathBuf::from("rustc"));
+        let out = Command::new(rustc).arg("-vV").output().unwrap();
+        assert!(out.status.success(), "rustc -vV failed: {}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .find_map(|l| l.strip_prefix("host: "))
+            .expect("rustc -vV missing host line")
+            .trim()
+            .to_string()
     }
 }
 
@@ -562,7 +595,9 @@ fn build_script_and_proc_macro_hardlink_dedup_across_worktrees() {
         return;
     }
     let sb = Sandbox::new("exec-0555-dedup");
-    let force_hardlink = supports_reflink(&sb.dir);
+    // `0555` hardlinking of build-script executables and proc-macro libraries
+    // is opt-in via `FORGE_STORE_LINK_MODE=hardlink`.
+    let force_hardlink = true;
     let dylib_ext = if cfg!(target_os = "macos") { "dylib" } else { "so" };
 
     let past = SystemTime::now() - Duration::from_secs(120);
@@ -823,7 +858,7 @@ fn cargo_clean_package_split_build_library_does_not_clamp_rmeta_stale() {
         return;
     }
     let sb = Sandbox::new("clean-pkg-rmeta");
-    let force_hardlink = supports_reflink(&sb.dir);
+    let force_hardlink = true;
 
     let past = SystemTime::now() - Duration::from_secs(120);
     let wt2 = create_lib_chain_workspace(&sb, "wt2", 50, Some(past));
@@ -923,7 +958,7 @@ fn cargo_clean_package_split_build_proc_macro_does_not_link_older_blob_stale() {
         return;
     }
     let sb = Sandbox::new("clean-pkg-macro");
-    let force_hardlink = supports_reflink(&sb.dir);
+    let force_hardlink = true;
 
     let past = SystemTime::now() - Duration::from_secs(120);
     let wt2 = create_macro_chain_workspace(&sb, "wt2", 43, None, Some(past));
@@ -1013,7 +1048,7 @@ fn user_bin_named_build_script_tool_stays_copied() {
         return;
     }
     let sb = Sandbox::new("user-bin-build-script-prefix");
-    let force_hardlink = supports_reflink(&sb.dir);
+    let force_hardlink = true;
 
     let make_wt = |name: &str| {
         let root = sb.dir.join(name);
@@ -1080,5 +1115,225 @@ fn user_bin_named_build_script_tool_stays_copied() {
             );
             assert_eq!(md.permissions().mode() & 0o777, 0o755);
         }
+    }
+}
+
+/// Regression test: in `FORGE_STORE_LINK_MODE=auto`, build-script
+/// executables and proc-macro shared libraries stay writable (`0755`, never
+/// `0555`-hardlinked) so plain `cargo check` / `cargo build` / `rust-analyzer`
+/// running in the same workspace after `forge build` never fail with
+/// `output file ... is not writeable`.
+#[test]
+fn auto_mode_keeps_build_scripts_and_proc_macros_writable_for_plain_cargo() {
+    if running_as_root() {
+        return;
+    }
+    let sb = Sandbox::new("auto-mode-plain-cargo");
+    let dylib_ext = if cfg!(target_os = "macos") { "dylib" } else { "so" };
+    let auto_env = [("FORGE_STORE_LINK_MODE", "auto")];
+
+    let wt1 = create_full_workspace(&sb, "wt1", None);
+    let wt2 = create_full_workspace(&sb, "wt2", None);
+
+    // 1. Cold ingest in wt1 and cache-hit restore in wt2 under `auto` mode
+    //    (using `--release` so proc-macro dylibs are stored without debuginfo
+    //    target paths and hit in wt2).
+    let out1 = sb.forge_with_env(&wt1, &["build", "--release"], &auto_env);
+    let err1 = String::from_utf8_lossy(&out1.stderr);
+    assert!(out1.status.success(), "wt1 forge build --release (auto) failed:\n{err1}");
+
+    let out2 = sb.forge_with_env(&wt2, &["build", "--release"], &auto_env);
+    let err2 = String::from_utf8_lossy(&out2.stderr);
+    assert!(out2.status.success(), "wt2 forge build --release (auto) failed:\n{err2}");
+    assert!(err2.contains("forge:   hit mymacro"), "expected mymacro store hit in wt2:\n{err2}");
+    assert!(err2.contains("forge:   hit build_script_build"), "expected build_script_build store hit in wt2:\n{err2}");
+
+    let store_inodes = store_blob_inodes(&sb.store_root);
+    for (label, wt) in [("wt1", &wt1), ("wt2", &wt2)] {
+        let profile = wt.join("target/release");
+        let bscripts = collect_build_scripts(&profile);
+        assert!(bscripts.len() >= 2, "{label}: expected build scripts, got {bscripts:?}");
+        for (rel, path) in bscripts {
+            let md = fs::symlink_metadata(&path).unwrap();
+            assert!(
+                !store_inodes.contains_key(&(md.dev(), md.ino())),
+                "{label} build script {} must not share store inode in auto mode",
+                rel.display()
+            );
+            assert_eq!(
+                md.permissions().mode() & 0o777,
+                0o755,
+                "{label} build script {} must stay writable 0755 in auto mode",
+                rel.display()
+            );
+        }
+        let dylibs: BTreeMap<PathBuf, PathBuf> = collect_ext_files(&profile, dylib_ext)
+            .into_iter()
+            .filter(|(rel, _)| {
+                rel.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with("libmymacro-"))
+            })
+            .collect();
+        assert!(!dylibs.is_empty(), "{label}: expected proc-macro .{dylib_ext}");
+        for (rel, path) in dylibs {
+            let md = fs::symlink_metadata(&path).unwrap();
+            assert!(
+                !store_inodes.contains_key(&(md.dev(), md.ino())),
+                "{label} proc-macro {} must not share store inode in auto mode",
+                rel.display()
+            );
+            assert_eq!(
+                md.permissions().mode() & 0o777,
+                0o755,
+                "{label} proc-macro {} must stay writable 0755 in auto mode",
+                rel.display()
+            );
+        }
+
+        // 2. Plain `cargo check --release` and `cargo build --release` in the
+        //    same workspace with no edits must exit 0 (no `is not writeable`
+        //    failure on build scripts or proc-macros).
+        let check = sb.plain_cargo(wt, &["check", "--release"]);
+        let check_err = String::from_utf8_lossy(&check.stderr);
+        assert!(check.status.success(), "{label} plain cargo check --release failed:\n{check_err}");
+
+        let build = sb.plain_cargo(wt, &["build", "--release"]);
+        let build_err = String::from_utf8_lossy(&build.stderr);
+        assert!(build.status.success(), "{label} plain cargo build --release failed:\n{build_err}");
+    }
+
+    // 3. Also verify default dev profile (`forge build` -> plain `cargo check`
+    //    and `cargo build`) with `FORGE_STORE_LINK_MODE=auto`.
+    let dev_forge = sb.forge_with_env(&wt1, &["build"], &auto_env);
+    assert!(
+        dev_forge.status.success(),
+        "wt1 dev forge build (auto) failed:\n{}",
+        String::from_utf8_lossy(&dev_forge.stderr)
+    );
+    let dev_check = sb.plain_cargo(&wt1, &["check"]);
+    assert!(
+        dev_check.status.success(),
+        "wt1 plain cargo check failed:\n{}",
+        String::from_utf8_lossy(&dev_check.stderr)
+    );
+    let dev_build = sb.plain_cargo(&wt1, &["build"]);
+    assert!(
+        dev_build.status.success(),
+        "wt1 plain cargo build failed:\n{}",
+        String::from_utf8_lossy(&dev_build.stderr)
+    );
+}
+
+/// Regression test for `--target host-tuple` (as well as `CARGO_BUILD_TARGET=host-tuple`
+/// and `.cargo/config.toml` `build.target = "host-tuple"`): `fresh_profile_target`
+/// must resolve `"host-tuple"` to the host triple so a populated
+/// `target/<host>/<profile>` is not treated as fresh after `cargo clean -p helper`,
+/// keeping the restored `.rmeta` fresh and rebuilding `app` to print `50`.
+#[test]
+fn cargo_clean_package_split_build_host_tuple_does_not_clamp_rmeta_stale() {
+    if running_as_root() {
+        return;
+    }
+    let sb = Sandbox::new("clean-pkg-host-tuple");
+    let host = sb.host_triple();
+
+    enum HostTupleMode {
+        CliFlag,
+        EnvVar,
+        CargoConfig,
+    }
+
+    for (label, mode) in [
+        ("cli", HostTupleMode::CliFlag),
+        ("env", HostTupleMode::EnvVar),
+        ("cfg", HostTupleMode::CargoConfig),
+    ] {
+        let extra_target_args: &[&str] = match mode {
+            HostTupleMode::CliFlag => &["--target", "host-tuple"],
+            HostTupleMode::EnvVar | HostTupleMode::CargoConfig => &[],
+        };
+        let forge_env: &[(&str, &str)] = match mode {
+            HostTupleMode::EnvVar => &[
+                ("FORGE_STORE_LINK_MODE", "hardlink"),
+                ("CARGO_BUILD_TARGET", "host-tuple"),
+            ],
+            HostTupleMode::CliFlag | HostTupleMode::CargoConfig => &[
+                ("FORGE_STORE_LINK_MODE", "hardlink"),
+            ],
+        };
+        let cargo_env: &[(&str, &str)] = match mode {
+            HostTupleMode::EnvVar => &[("CARGO_BUILD_TARGET", "host-tuple")],
+            HostTupleMode::CliFlag | HostTupleMode::CargoConfig => &[],
+        };
+        let configure_ws = |ws: &Path| {
+            if matches!(mode, HostTupleMode::CargoConfig) {
+                write_file(&ws.join(".cargo/config.toml"), "[build]\ntarget = \"host-tuple\"\n");
+            }
+        };
+
+        let past = SystemTime::now() - Duration::from_secs(120);
+        let wt2 = create_lib_chain_workspace(&sb, &format!("{label}-wt2"), 50, Some(past));
+        configure_ws(&wt2);
+        let mut build_wt2_args = vec!["build", "--release"];
+        build_wt2_args.extend_from_slice(extra_target_args);
+        let out_wt2 = sb.forge_with_env(&wt2, &build_wt2_args, forge_env);
+        assert!(
+            out_wt2.status.success(),
+            "{label} wt2 build failed:\n{}",
+            String::from_utf8_lossy(&out_wt2.stderr)
+        );
+
+        std::thread::sleep(Duration::from_millis(1100));
+        let wt1 = create_lib_chain_workspace(&sb, &format!("{label}-wt1"), 40, None);
+        configure_ws(&wt1);
+        let out_wt1 = sb.forge_with_env(&wt1, &build_wt2_args, forge_env);
+        assert!(
+            out_wt1.status.success(),
+            "{label} wt1 build failed:\n{}",
+            String::from_utf8_lossy(&out_wt1.stderr)
+        );
+        let wt1_bin = wt1.join("target").join(&host).join("release/app");
+        let run1 = Command::new(&wt1_bin).output().unwrap();
+        assert!(run1.status.success(), "{label} run1 failed");
+        assert_eq!(String::from_utf8_lossy(&run1.stdout).trim(), "40", "{label}");
+
+        std::thread::sleep(Duration::from_millis(1100));
+        write_file(
+            &wt1.join("crates/helper/src/lib.rs"),
+            "#[inline(never)]\npub fn value() -> u64 { 50 }\n",
+        );
+        let mut clean_args = vec!["clean", "--release"];
+        clean_args.extend_from_slice(extra_target_args);
+        clean_args.extend_from_slice(&["-p", "helper"]);
+        let clean = sb.plain_cargo_with_env(&wt1, &clean_args, cargo_env);
+        assert!(
+            clean.status.success(),
+            "{label} cargo clean -p helper failed:\n{}",
+            String::from_utf8_lossy(&clean.stderr)
+        );
+
+        let mut helper_args = vec!["build", "--release"];
+        helper_args.extend_from_slice(extra_target_args);
+        helper_args.extend_from_slice(&["-p", "helper"]);
+        let build_helper = sb.forge_with_env(&wt1, &helper_args, forge_env);
+        let helper_err = String::from_utf8_lossy(&build_helper.stderr);
+        assert!(build_helper.status.success(), "{label} split build -p helper failed:\n{helper_err}");
+        assert!(helper_err.contains("forge:   hit helper"), "{label} expected helper store hit:\n{helper_err}");
+
+        let mut app_args = vec!["build", "--release"];
+        app_args.extend_from_slice(extra_target_args);
+        app_args.extend_from_slice(&["-p", "app"]);
+        let build_app = sb.forge_with_env(&wt1, &app_args, forge_env);
+        let app_err = String::from_utf8_lossy(&build_app.stderr);
+        assert!(build_app.status.success(), "{label} split build -p app failed:\n{app_err}");
+
+        let run2 = Command::new(&wt1_bin).output().unwrap();
+        assert!(run2.status.success(), "{label} run2 failed");
+        assert_eq!(
+            String::from_utf8_lossy(&run2.stdout).trim(),
+            "50",
+            "{label} stale binary after cargo clean -p helper + split build with host-tuple:\nhelper stderr:\n{helper_err}\napp stderr:\n{app_err}"
+        );
     }
 }
