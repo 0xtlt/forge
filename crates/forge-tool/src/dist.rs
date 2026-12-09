@@ -189,10 +189,17 @@ fn target_label(triple: &str) -> String {
 /// order they were first named.
 fn resolve_targets(specs: &[String], resolver: &Resolver) -> Result<Vec<Target>, String> {
     let mut targets: Vec<Target> = Vec::new();
-    for spec in specs.iter().flat_map(|list| list.split(',')).map(str::trim).filter(|s| !s.is_empty()) {
-        for triple in resolve_spec(spec, resolver)? {
-            if !targets.iter().any(|t| t.triple == triple) {
-                targets.push(Target { label: target_label(&triple), triple, requested: spec.to_string() });
+    for spec in specs {
+        // A target specification is a path, and a path can have a comma: a
+        // value that names one is not a list.
+        let whole = spec.trim();
+        let one = whole.contains(',') && (whole.contains('/') || whole.ends_with(".json")) && resolve_spec(whole, resolver).is_ok();
+        let names: Vec<&str> = if one { vec![whole] } else { spec.split(',').map(str::trim).filter(|s| !s.is_empty()).collect() };
+        for name in names {
+            for triple in resolve_spec(name, resolver)? {
+                if !targets.iter().any(|t| t.triple == triple) {
+                    targets.push(Target { label: target_label(&triple), triple, requested: name.to_string() });
+                }
             }
         }
     }
@@ -1868,6 +1875,23 @@ mod tests {
         let err = plan(&format!("{board},{other}")).unwrap_err();
         assert!(err.contains("would both write `demo-1.0.0-board.tar.gz`"), "{err}");
         assert!(plan(&dots).unwrap_err().contains("cannot be the target in a file name"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_target_specification_path_may_have_a_comma() {
+        let dir = crate::store::test_dir("dist-spec-comma");
+        let spec = dir.join("board,rev2.json");
+        fs::write(&spec, "{}").unwrap();
+        let spec = spec.display().to_string();
+        let resolver = Resolver { host: &|| ARM_MAC.to_string(), known: &|triple| known(triple) || Path::new(triple).is_file() };
+        // The whole path is one specification, not a list `.../board` and
+        // `rev2.json`.
+        let targets = resolve_targets(&strings(&[spec.as_str()]), &resolver).unwrap();
+        assert_eq!(targets.len(), 1);
+        assert_eq!((targets[0].label.as_str(), targets[0].triple.as_str()), ("board,rev2", spec.as_str()));
+        // A list without a path is still a list.
+        assert_eq!(on(ARM_MAC, &["wasi,linux-x64"]).unwrap(), [WASI, LINUX_X64_MUSL]);
         let _ = fs::remove_dir_all(&dir);
     }
 
