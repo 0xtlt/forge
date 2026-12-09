@@ -230,7 +230,8 @@ fn find(f: &Function, b: Block, k: usize) -> Option<(Value, i32, MemFlags, usize
 /// w = uext a | uext b << 32
 /// ```
 /// Both halves are loaded in the block of the `or`, and nothing writes
-/// memory between the first of them and the `or`, where the wide load goes.
+/// memory or synchronizes between the first of them and the `or`, where the
+/// wide load goes.
 pub fn join_words(f: &mut Function) -> bool {
     let mut changed = false;
     for bi in 0..f.layout.len() {
@@ -292,7 +293,13 @@ fn find_halves(f: &Function, b: Block, k: usize) -> Option<(Value, i32, MemFlags
         let pos_l = insts[start..k].iter().position(|&i| i == il)?;
         let pos_h = insts[start..k].iter().position(|&i| i == ih)?;
         let first = start + pos_l.min(pos_h);
-        if insts[first..k].iter().any(|&i| f.inst(i).writes_memory()) {
+        // Nothing between the first half and the `or` may write memory or
+        // synchronize: the wide load goes at the `or`, so a half would move
+        // below a synchronizing access, and read what it publishes.
+        if insts[first..k].iter().any(|&i| {
+            let d = f.inst(i);
+            d.writes_memory() || d.is_sync_barrier()
+        }) {
             return None;
         }
         return Some((pl, ol, fl.common(fh).widened()));
@@ -379,6 +386,40 @@ block0:
     fn four_words_through_a_slot_or_lane_inserts_become_one_load() {
         for assembly in [THROUGH_SLOT, THROUGH_LANES] {
             check(&READ.replace("ASSEMBLE", assembly), true);
+        }
+    }
+
+    /// Joining the halves of a word moves the first half down to the `or`:
+    /// an acquire load or a fence between them may publish a write of those
+    /// bytes, which the moved half must not read. A `relaxed` load orders
+    /// nothing and still lets them join.
+    #[test]
+    fn joining_two_halves_stops_at_a_sync_barrier() {
+        for (barrier, joined) in [
+            ("", true),
+            ("ignored = atomic_load.i32 acquire p", false),
+            ("fence acquire", false),
+            ("ignored = atomic_load.i32 relaxed p", true),
+        ] {
+            let src = format!(r#"
+func @f(i64) -> i64 export {{
+block0(p: i64):
+  lo = load.i32 notrap p
+  e = uext.i64 lo
+  {barrier}
+  hi = load.i32 notrap p+4
+  eh = uext.i64 hi
+  s = iconst.i64 32
+  sh = ishl eh, s
+  w = bor e, sh
+  return w
+}}
+"#);
+            let mut m = parse_module(&src).unwrap();
+            verify_module(&m).unwrap();
+            let id = m.decls.func_by_name("f").unwrap();
+            let changed = join_words(m.bodies[id.index()].as_mut().unwrap());
+            assert_eq!(changed, joined, "{barrier}:\n{}", forge_ir::print::function_to_string(m.body(id).unwrap(), None));
         }
     }
 
