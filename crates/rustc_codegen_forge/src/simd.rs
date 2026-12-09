@@ -304,8 +304,21 @@ pub(crate) fn v256_enabled(fx: &FunctionCx<'_, '_, '_>) -> bool {
 }
 
 /// Whether the current function may emit AVX2-only 256-bit integer `VEX.256` ops.
-fn v256_avx2_enabled(fx: &FunctionCx<'_, '_, '_>) -> bool {
+pub(crate) fn v256_avx2_enabled(fx: &FunctionCx<'_, '_, '_>) -> bool {
     v256_allowed() && fn_has_avx2(fx)
+}
+
+/// Maps a primitive scalar lane type onto its 256-bit `VecShape` for AVX2 splats.
+pub(crate) fn v256_splat_shape(ty: Ty<'_>) -> Option<VecShape> {
+    Some(match ty.kind() {
+        ty::Int(ty::IntTy::I8) | ty::Uint(ty::UintTy::U8) => VecShape::I8x32,
+        ty::Int(ty::IntTy::I16) | ty::Uint(ty::UintTy::U16) => VecShape::I16x16,
+        ty::Int(ty::IntTy::I32) | ty::Uint(ty::UintTy::U32) => VecShape::I32x8,
+        ty::Int(ty::IntTy::I64) | ty::Uint(ty::UintTy::U64) => VecShape::I64x4,
+        ty::Float(ty::FloatTy::F32) => VecShape::F32x8,
+        ty::Float(ty::FloatTy::F64) => VecShape::F64x4,
+        _ => return None,
+    })
 }
 
 fn wide_shape_from_lane(lane: Type) -> Option<VecShape> {
@@ -4858,17 +4871,18 @@ enum CpuidReg {
     Edx,
 }
 
-/// Optional extra feature group enabled via the internal test-only
-/// `FORGE_X86_EXPOSE` switch (off by default).
+/// Feature group exposed at run time by `codegen_cpuid` and `std_detect`
+/// masking. AVX, AVX2, FMA, and XSAVE/OSXSAVE are exposed by default; the
+/// internal `FORGE_X86_EXPOSE` override can narrow them for A/B tests.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 enum X86ExposeGroup {
     /// Always exposed (x86-64 baseline + Phase 1).
     Always,
-    /// Exposed when `FORGE_X86_EXPOSE` includes `avx` (alongside XSAVE/OSXSAVE).
+    /// Exposed when AVX (and XSAVE/OSXSAVE) are enabled (on by default).
     Avx,
-    /// Exposed when `FORGE_X86_EXPOSE` includes `avx2`.
+    /// Exposed when AVX2 is enabled (on by default).
     Avx2,
-    /// Exposed when `FORGE_X86_EXPOSE` includes `fma`.
+    /// Exposed when FMA is enabled (on by default).
     Fma,
 }
 
@@ -4880,10 +4894,14 @@ struct X86Expose {
 }
 
 impl X86Expose {
-    const DEFAULT: Self = Self { avx: false, avx2: false, fma: false };
+    /// Phase 1 baseline only (AVX/AVX2/FMA masked).
+    const PHASE1: Self = Self { avx: false, avx2: false, fma: false };
+    /// Default Phase 2 exposure: AVX, AVX2, FMA, and XSAVE/OSXSAVE unmasked
+    /// while F16C and AVX-512*/VAES/VPCLMULQDQ/GFNI/SHA-512/SM3/SM4 stay masked.
+    const DEFAULT: Self = Self { avx: true, avx2: true, fma: true };
 
     fn parse(raw: &str) -> Self {
-        let mut out = Self::DEFAULT;
+        let mut out = Self::PHASE1;
         for token in raw.split(',').map(str::trim) {
             if token.eq_ignore_ascii_case("avx") {
                 out.avx = true;
@@ -4908,8 +4926,9 @@ impl X86Expose {
     }
 }
 
-/// Internal test-only switch (`FORGE_X86_EXPOSE=avx,avx2,fma`, off by default)
-/// allowing Phase 2 tests to exercise AVX/AVX2/FMA codegen before global unmasking.
+/// Runtime CPUID exposure policy: AVX, AVX2, FMA, and XSAVE/OSXSAVE are
+/// unmasked by default. Setting `FORGE_X86_EXPOSE` overrides the Phase 2
+/// subset (e.g. `FORGE_X86_EXPOSE=none` for Phase 1 masking only).
 fn x86_expose() -> X86Expose {
     static EXPOSE: std::sync::OnceLock<X86Expose> = std::sync::OnceLock::new();
     *EXPOSE.get_or_init(|| {
@@ -4967,7 +4986,7 @@ const X86_KEPT: &[X86KeptFeature] = &[
     kept(7, 0, CpuidReg::Ebx, 29, Some("sha"), X86ExposeGroup::Always),
     // Leaf 0x8000_0001 ECX (Phase 1 exposed).
     kept(0x8000_0001, 0, CpuidReg::Ecx, 5, Some("lzcnt"), X86ExposeGroup::Always),
-    // Phase 2 test-only opt-in (`FORGE_X86_EXPOSE=avx,avx2,fma`, off by default).
+    // Phase 2 exposed by default (AVX, AVX2, FMA, XSAVE/OSXSAVE).
     kept(1, 0, CpuidReg::Ecx, 12, Some("fma"), X86ExposeGroup::Fma),
     kept(1, 0, CpuidReg::Ecx, 26, Some("xsave"), X86ExposeGroup::Avx),
     kept(1, 0, CpuidReg::Ecx, 27, None, X86ExposeGroup::Avx), // osxsave
@@ -5001,11 +5020,11 @@ const fn x86_cpuid_keep_mask_for(leaf: u32, subleaf: u32, reg: CpuidReg, expose:
 /// (see `codegen_x86_intrinsic_call`), while hiding wider/unimplemented
 /// features as a hypervisor masks them:
 ///
-/// * leaf 1: `ecx` keeps SSE3, PCLMULQDQ, SSSE3, SSE4.1, SSE4.2, POPCNT, and
-///   AES-NI (FMA, XSAVE/OSXSAVE, AVX, F16C, RDRAND, ... are hidden; `edx`,
+/// * leaf 1: `ecx` keeps SSE3, PCLMULQDQ, SSSE3, FMA, SSE4.1, SSE4.2, POPCNT,
+///   AES-NI, XSAVE, OSXSAVE, and AVX (F16C, RDRAND, ... remain hidden; `edx`,
 ///   the x86-64 baseline, is untouched);
-/// * leaf 7: subleaf 0 `ebx` keeps BMI1, BMI2, and SHA-NI (AVX2, AVX-512*,
-///   VAES, VPCLMULQDQ, GFNI, subleaf 1+ SHA-512/SM3/SM4, ... are hidden);
+/// * leaf 7: subleaf 0 `ebx` keeps BMI1, AVX2, BMI2, and SHA-NI (AVX-512*,
+///   VAES, VPCLMULQDQ, GFNI, subleaf 1+ SHA-512/SM3/SM4, ... remain hidden);
 /// * leaf 0x8000_0001: `ecx` keeps LZCNT only.
 ///
 /// Returns false, having written nothing, for another operand shape.
@@ -5078,6 +5097,97 @@ pub(crate) fn codegen_cpuid<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, operands: &
             let p = crate::base::codegen_place(fx, place);
             p.write_cvalue(fx, CValue::by_val(v, p.layout()));
         }
+    }
+    true
+}
+
+/// Inline `asm!("xgetbv", in("ecx") xcr, lateout("eax") lo, lateout("edx") hi)`:
+/// lowers directly to `__forge_x86_xgetbv` (`RawCall` kind 1). Does not mask
+/// `XCR0` so callers sizing XSAVE areas observe the true OS-enabled state
+/// (CPUID masking already hides AVX-512/AMX/APX).
+///
+/// Returns false, having written nothing, for another operand shape.
+pub(crate) fn codegen_xgetbv<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, operands: &[mir::InlineAsmOperand<'tcx>]) -> bool {
+    use mir::InlineAsmOperand as Op;
+    use rustc_target::asm::{InlineAsmReg, InlineAsmRegOrRegClass, X86InlineAsmReg};
+    let mut in_ecx: Option<&Operand<'tcx>> = None;
+    let mut out_eax: Option<Option<mir::Place<'tcx>>> = None;
+    let mut out_edx: Option<Option<mir::Place<'tcx>>> = None;
+    let mut out_ecx: Option<mir::Place<'tcx>> = None;
+    for op in operands {
+        match op {
+            Op::In { reg: InlineAsmRegOrRegClass::Reg(InlineAsmReg::X86(X86InlineAsmReg::cx)), value } => {
+                if in_ecx.is_some() {
+                    return false;
+                }
+                in_ecx = Some(value);
+            }
+            Op::InOut {
+                reg: InlineAsmRegOrRegClass::Reg(InlineAsmReg::X86(X86InlineAsmReg::cx)),
+                in_value,
+                out_place,
+                ..
+            } => {
+                if in_ecx.is_some() || out_ecx.is_some() {
+                    return false;
+                }
+                in_ecx = Some(in_value);
+                out_ecx = *out_place;
+            }
+            Op::Out { reg: InlineAsmRegOrRegClass::Reg(InlineAsmReg::X86(X86InlineAsmReg::ax)), place, .. } => {
+                if out_eax.is_some() {
+                    return false;
+                }
+                out_eax = Some(*place);
+            }
+            Op::Out { reg: InlineAsmRegOrRegClass::Reg(InlineAsmReg::X86(X86InlineAsmReg::dx)), place, .. } => {
+                if out_edx.is_some() {
+                    return false;
+                }
+                out_edx = Some(*place);
+            }
+            _ => return false,
+        }
+    }
+    let Some(xcr_op) = in_ecx else { return false };
+    let is_u32_or_u64 = |fx: &FunctionCx<'_, '_, 'tcx>, ty: Ty<'tcx>| matches!(fx.layout_of(fx.monomorphize(ty)).size.bytes(), 4 | 8);
+    if !is_u32_or_u64(fx, xcr_op.ty(fx.mir, fx.tcx))
+        || out_eax.flatten().is_some_and(|p| !is_u32_or_u64(fx, p.ty(fx.mir, fx.tcx).ty))
+        || out_edx.flatten().is_some_and(|p| !is_u32_or_u64(fx, p.ty(fx.mir, fx.tcx).ty))
+        || out_ecx.is_some_and(|p| !is_u32_or_u64(fx, p.ty(fx.mir, fx.tcx).ty))
+    {
+        return false;
+    }
+    let xcr_val = codegen_operand(fx, xcr_op);
+    let xcr_raw = xcr_val.load_scalar(fx);
+    let xcr = if fx.bcx.ty(xcr_raw) == Type::I32 {
+        xcr_raw
+    } else {
+        fx.bcx.int_cast(xcr_raw, Type::I32, false)
+    };
+    let r = fx.lib_call("__forge_x86_xgetbv", &[Type::I32], &[Type::I64], &[xcr])[0];
+    let write_u32 = |fx: &mut FunctionCx<'_, '_, 'tcx>, place: mir::Place<'tcx>, v32: Value| {
+        let p = crate::base::codegen_place(fx, place);
+        let v = if p.layout().size.bytes() == 8 {
+            fx.bcx.int_cast(v32, Type::I64, false)
+        } else {
+            v32
+        };
+        p.write_cvalue(fx, CValue::by_val(v, p.layout()));
+    };
+    if let Some(place) = out_eax.flatten() {
+        let lo = fx.bcx.int_cast(r, Type::I32, false);
+        write_u32(fx, place, lo);
+    }
+    if let Some(place) = out_edx.flatten() {
+        let k32 = fx.bcx.iconst(Type::I64, 32);
+        let hi64 = fx.bcx.ushr(r, k32);
+        let hi = fx.bcx.int_cast(hi64, Type::I32, false);
+        write_u32(fx, place, hi);
+    }
+    if let Some(place) = out_ecx {
+        let p = crate::base::codegen_place(fx, place);
+        p.write_cvalue(fx, xcr_val);
     }
     true
 }
@@ -5212,7 +5322,7 @@ pub(crate) fn codegen_x86_std_detect_call<'tcx>(
     ret_place: CPlace<'tcx>,
     target: Option<forge_ir::Block>,
 ) -> bool {
-    if fx.tcx.sess.target.arch != rustc_target::spec::Arch::X86_64 || crate::is_win64(&fx.tcx.sess.target) {
+    if fx.tcx.sess.target.arch != rustc_target::spec::Arch::X86_64 {
         return false;
     }
     let did = instance.def_id();
@@ -6713,14 +6823,14 @@ fn x86_family_exposed_with(rest: &str, expose: X86Expose) -> bool {
 /// Lowers `llvm.x86.*` intrinsics called by `core::arch`.
 ///
 /// Feature families exposed at run time by `codegen_cpuid` and
-/// `codegen_x86_std_detect_call` (baseline SSE/SSE2 plus Phase 1 SSE3, SSSE3,
-/// SSE4.1, SSE4.2, PCLMULQDQ, AES-NI, SHA-NI, and BMI1/BMI2; see `X86_KEPT`
-/// and `x86_family_exposed`) are lowered natively via `__forge_x86_*` backend
-/// pseudo-ops or IR sequences, and any unhandled intrinsic in an exposed family
-/// fails compilation with `span_fatal`.
+/// `codegen_x86_std_detect_call` (baseline SSE/SSE2, Phase 1 SSE3, SSSE3,
+/// SSE4.1, SSE4.2, PCLMULQDQ, AES-NI, SHA-NI, BMI1/BMI2, and Phase 2 AVX,
+/// AVX2, FMA; see `X86_KEPT` and `x86_family_exposed`) are lowered natively via
+/// `__forge_x86_*` backend pseudo-ops or IR sequences, and any unhandled
+/// intrinsic in an exposed family fails compilation with `span_fatal`.
 ///
-/// Wider and unimplemented families hidden behind CPUID masking (AVX, AVX2,
-/// FMA, AVX-512, VAES, VPCLMULQDQ, GFNI, SHA-512, SM3/SM4, etc.) are lowered
+/// Wider and unimplemented families hidden behind CPUID masking (F16C,
+/// AVX-512, VAES, VPCLMULQDQ, GFNI, SHA-512, SM3/SM4, etc.) are lowered
 /// where supported and otherwise fall back to a runtime `abort()`, since
 /// run-time feature detection does not select them.
 fn codegen_x86_intrinsic_call<'tcx>(
@@ -8477,7 +8587,7 @@ mod x86_cpuid_tests {
     }
 
     #[test]
-    fn cpuid_masks_keep_phase1_and_hide_unsupported() {
+    fn cpuid_masks_keep_phase2_and_hide_unsupported() {
         let all = [u32::MAX; 4];
         let def = X86Expose::DEFAULT;
 
@@ -8485,26 +8595,37 @@ mod x86_cpuid_tests {
         assert_eq!(mask_cpuid(0, 0, all, def), all);
         assert_eq!(mask_cpuid(0x8000_0002, 0, all, def), all);
 
-        // Leaf 1: ecx keeps SSE3 (0), PCLMULQDQ (1), SSSE3 (9), SSE4.1 (19),
-        // SSE4.2 (20), POPCNT (23), AES-NI (25); edx untouched.
+        // Leaf 1: ecx keeps SSE3 (0), PCLMULQDQ (1), SSSE3 (9), FMA (12),
+        // SSE4.1 (19), SSE4.2 (20), POPCNT (23), AES-NI (25), XSAVE (26),
+        // OSXSAVE (27), and AVX (28); edx untouched.
         let l1 = mask_cpuid(1, 0, all, def);
-        let expected_l1_ecx = (1 << 0) | (1 << 1) | (1 << 9) | (1 << 19) | (1 << 20) | (1 << 23) | (1 << 25);
+        let expected_l1_ecx = (1 << 0)
+            | (1 << 1)
+            | (1 << 9)
+            | (1 << 12)
+            | (1 << 19)
+            | (1 << 20)
+            | (1 << 23)
+            | (1 << 25)
+            | (1 << 26)
+            | (1 << 27)
+            | (1 << 28);
         assert_eq!(l1[0], u32::MAX);
         assert_eq!(l1[1], u32::MAX);
         assert_eq!(l1[2], expected_l1_ecx);
         assert_eq!(l1[3], u32::MAX);
-        // FMA (12), XSAVE (26), OSXSAVE (27), AVX (28), F16C (29), RDRAND (30) remain masked.
-        for bit in [12u32, 26, 27, 28, 29, 30] {
+        // F16C (29) and RDRAND (30) remain masked.
+        for bit in [29u32, 30] {
             assert_eq!(l1[2] & (1 << bit), 0, "leaf 1 ecx bit {bit} must be masked");
         }
 
-        // Leaf 7 subleaf 0: ebx keeps BMI1 (3), BMI2 (8), SHA-NI (29); eax/ecx/edx zeroed.
+        // Leaf 7 subleaf 0: ebx keeps BMI1 (3), AVX2 (5), BMI2 (8), SHA-NI (29); eax/ecx/edx zeroed.
         let l7_0 = mask_cpuid(7, 0, all, def);
-        let expected_l7_ebx = (1 << 3) | (1 << 8) | (1 << 29);
+        let expected_l7_ebx = (1 << 3) | (1 << 5) | (1 << 8) | (1 << 29);
         assert_eq!(l7_0, [0, expected_l7_ebx, 0, 0]);
-        // AVX2 (5), AVX-512F (16), AVX-512DQ (17), RDSEED (18), ADX (19),
+        // AVX-512F (16), AVX-512DQ (17), RDSEED (18), ADX (19),
         // AVX-512IFMA (21), AVX-512CD (28), AVX-512BW (30), AVX-512VL (31) remain masked.
-        for bit in [5u32, 16, 17, 18, 19, 21, 28, 30, 31] {
+        for bit in [16u32, 17, 18, 19, 21, 28, 30, 31] {
             assert_eq!(l7_0[1] & (1 << bit), 0, "leaf 7 subleaf 0 ebx bit {bit} must be masked");
         }
 
@@ -8522,8 +8643,8 @@ mod x86_cpuid_tests {
         use std::collections::HashSet;
 
         let all = [u32::MAX; 4];
+        let phase1 = X86Expose::PHASE1;
         let def = X86Expose::DEFAULT;
-        let phase2 = X86Expose::parse("avx,avx2,fma");
         let mut seen_bits = HashSet::new();
         let mut seen_names = HashSet::new();
 
@@ -8549,13 +8670,13 @@ mod x86_cpuid_tests {
 
             if let Some(name) = entry.feature {
                 assert_eq!(
-                    x86_cpuid_kept_feature_with(name, def),
+                    x86_cpuid_kept_feature_with(name, phase1),
                     is_always,
-                    "default std_detect disagreement for `{name}`"
+                    "phase1 std_detect disagreement for `{name}`"
                 );
                 assert!(
-                    x86_cpuid_kept_feature_with(name, phase2),
-                    "phase2 std_detect should keep `{name}`"
+                    x86_cpuid_kept_feature_with(name, def),
+                    "default std_detect should keep `{name}`"
                 );
             }
 
@@ -8565,26 +8686,27 @@ mod x86_cpuid_tests {
                 (1, 0, CpuidReg::Ecx) | (7, 0, CpuidReg::Ebx) | (0x8000_0001, 0, CpuidReg::Ecx)
             );
             if is_masked_reg {
-                let def_reg = mask_cpuid(entry.leaf, entry.subleaf, all, def)[reg_idx];
+                let p1_reg = mask_cpuid(entry.leaf, entry.subleaf, all, phase1)[reg_idx];
                 assert_eq!(
-                    def_reg & bit_mask != 0,
+                    p1_reg & bit_mask != 0,
                     is_always,
-                    "default CPUID mask disagreement for {:?}",
+                    "phase1 CPUID mask disagreement for {:?}",
                     entry
                 );
-                let p2_reg = mask_cpuid(entry.leaf, entry.subleaf, all, phase2)[reg_idx];
+                let def_reg = mask_cpuid(entry.leaf, entry.subleaf, all, def)[reg_idx];
                 assert_ne!(
-                    p2_reg & bit_mask,
+                    def_reg & bit_mask,
                     0,
-                    "phase2 CPUID mask should expose {:?}",
+                    "default CPUID mask should expose {:?}",
                     entry
                 );
             }
         }
 
+        for enabled in ["avx", "avx2", "fma", "xsave", "xsaveopt", "xsavec", "xsaves"] {
+            assert!(x86_cpuid_kept_feature_with(enabled, def), "{enabled} should be exposed by default");
+        }
         for masked in [
-            "avx",
-            "avx2",
             "avx512f",
             "avx512bw",
             "avx512dq",
@@ -8595,14 +8717,9 @@ mod x86_cpuid_tests {
             "sha512",
             "sm3",
             "sm4",
-            "fma",
             "f16c",
             "rdrand",
             "rdseed",
-            "xsave",
-            "xsaveopt",
-            "xsavec",
-            "xsaves",
         ] {
             assert!(!x86_cpuid_kept_feature_with(masked, def), "{masked} should stay masked by default");
         }
@@ -8611,74 +8728,56 @@ mod x86_cpuid_tests {
     #[test]
     fn forge_x86_expose_toggles_avx_avx2_fma_cleanly() {
         let all = [u32::MAX; 4];
-        let def = X86Expose::DEFAULT;
-        assert_eq!(X86Expose::parse(""), def);
-        assert_eq!(X86Expose::parse("unknown,bogus"), def);
+        let phase1 = X86Expose::PHASE1;
+        assert_eq!(X86Expose::parse(""), phase1);
+        assert_eq!(X86Expose::parse("none"), phase1);
+        assert_eq!(X86Expose::parse("unknown,bogus"), phase1);
 
         let expose = X86Expose::parse("avx,avx2,fma");
+        assert_eq!(expose, X86Expose::DEFAULT);
         assert_eq!(X86Expose::parse(" AVX , avx2 , Fma "), expose);
 
-        let def_l1 = mask_cpuid(1, 0, all, def)[2];
+        let p1_l1 = mask_cpuid(1, 0, all, phase1)[2];
         let exp_l1 = mask_cpuid(1, 0, all, expose)[2];
-        assert_eq!(exp_l1 ^ def_l1, (1 << 12) | (1 << 26) | (1 << 27) | (1 << 28));
+        assert_eq!(exp_l1 ^ p1_l1, (1 << 12) | (1 << 26) | (1 << 27) | (1 << 28));
         // F16C (29) and RDRAND (30) stay masked.
         assert_eq!(exp_l1 & ((1 << 29) | (1 << 30)), 0);
 
-        let def_l7 = mask_cpuid(7, 0, all, def)[1];
+        let p1_l7 = mask_cpuid(7, 0, all, phase1)[1];
         let exp_l7 = mask_cpuid(7, 0, all, expose)[1];
-        assert_eq!(exp_l7 ^ def_l7, 1 << 5);
+        assert_eq!(exp_l7 ^ p1_l7, 1 << 5);
         // AVX-512 bits stay masked.
         for bit in [16u32, 17, 21, 28, 30, 31] {
             assert_eq!(exp_l7 & (1 << bit), 0, "leaf 7 ebx bit {bit} must stay masked");
         }
 
-        for enabled in ["avx", "avx2", "fma", "xsave", "xsaveopt", "xsavec", "xsaves"] {
-            assert!(x86_cpuid_kept_feature_with(enabled, expose), "{enabled} should be exposed");
-        }
-        for still_masked in [
-            "f16c",
-            "avx512f",
-            "avx512bw",
-            "avx512dq",
-            "avx512vl",
-            "avx512cd",
-            "vaes",
-            "vpclmulqdq",
-            "gfni",
-            "sha512",
-            "sm3",
-            "sm4",
-        ] {
-            assert!(!x86_cpuid_kept_feature_with(still_masked, expose), "{still_masked} must stay masked");
-        }
-
         // Individual opt-ins toggle their own family; avx2 and fma imply avx.
         let avx_only = X86Expose::parse("avx");
-        assert_eq!(mask_cpuid(1, 0, all, avx_only)[2] ^ def_l1, (1 << 26) | (1 << 27) | (1 << 28));
-        assert_eq!(mask_cpuid(7, 0, all, avx_only)[1], def_l7);
+        assert_eq!(mask_cpuid(1, 0, all, avx_only)[2] ^ p1_l1, (1 << 26) | (1 << 27) | (1 << 28));
+        assert_eq!(mask_cpuid(7, 0, all, avx_only)[1], p1_l7);
         assert!(x86_cpuid_kept_feature_with("avx", avx_only));
         assert!(!x86_cpuid_kept_feature_with("avx2", avx_only));
         assert!(!x86_cpuid_kept_feature_with("fma", avx_only));
 
         let avx2_opt = X86Expose::parse("avx2");
         assert!(avx2_opt.avx && avx2_opt.avx2 && !avx2_opt.fma);
-        assert_eq!(mask_cpuid(1, 0, all, avx2_opt)[2] ^ def_l1, (1 << 26) | (1 << 27) | (1 << 28));
-        assert_eq!(mask_cpuid(7, 0, all, avx2_opt)[1] ^ def_l7, 1 << 5);
+        assert_eq!(mask_cpuid(1, 0, all, avx2_opt)[2] ^ p1_l1, (1 << 26) | (1 << 27) | (1 << 28));
+        assert_eq!(mask_cpuid(7, 0, all, avx2_opt)[1] ^ p1_l7, 1 << 5);
         assert!(x86_cpuid_kept_feature_with("avx", avx2_opt));
         assert!(x86_cpuid_kept_feature_with("avx2", avx2_opt));
         assert!(!x86_cpuid_kept_feature_with("fma", avx2_opt));
 
         let fma_opt = X86Expose::parse("fma");
         assert!(fma_opt.avx && fma_opt.fma && !fma_opt.avx2);
-        assert_eq!(mask_cpuid(1, 0, all, fma_opt)[2] ^ def_l1, (1 << 12) | (1 << 26) | (1 << 27) | (1 << 28));
-        assert_eq!(mask_cpuid(7, 0, all, fma_opt)[1], def_l7);
+        assert_eq!(mask_cpuid(1, 0, all, fma_opt)[2] ^ p1_l1, (1 << 12) | (1 << 26) | (1 << 27) | (1 << 28));
+        assert_eq!(mask_cpuid(7, 0, all, fma_opt)[1], p1_l7);
         assert!(x86_cpuid_kept_feature_with("avx", fma_opt));
         assert!(x86_cpuid_kept_feature_with("fma", fma_opt));
         assert!(!x86_cpuid_kept_feature_with("avx2", fma_opt));
     }
 
     #[test]
-    fn x86_family_exposed_guards_phase1_and_allows_hidden_abort() {
+    fn x86_family_exposed_guards_phase2_and_allows_hidden_abort() {
         for exposed in [
             "sse.add.ps",
             "sse2.pause",
@@ -8696,17 +8795,18 @@ mod x86_cpuid_tests {
             "sha256rnds2",
             "bmi.bextr.32",
             "bmi2.pdep.64",
+            "avx.hadd.ps.256",
+            "avx2.pshuf.b",
+            "fma.vfmadd.ps",
+            "fma.vfmadd.ps.256",
         ] {
             assert!(
                 x86_family_exposed_with(exposed, X86Expose::DEFAULT),
-                "`{exposed}` should be treated as exposed"
+                "`{exposed}` should be treated as exposed by default"
             );
         }
         for hidden in [
-            "avx.hadd.ps.256",
-            "avx2.pshuf.b",
             "avx512.mask.add.ps.512",
-            "fma.vfmadd.ps",
             "pclmulqdq.256",
             "pclmulqdq.512",
             "aesni.aesenc.256",
@@ -8719,6 +8819,7 @@ mod x86_cpuid_tests {
             "vaesdec",
             "vgf2p8affineqb.128",
             "vcvtps2ph.128",
+            "vcvtps2ph.256",
             "sse4a.extrq",
         ] {
             assert!(
@@ -8727,8 +8828,11 @@ mod x86_cpuid_tests {
             );
         }
 
-        // FORGE_X86_EXPOSE exposes matching avx/avx2/fma families to span_fatal
-        // while keeping AVX-512, VPCLMULQDQ, VAES, and F16C hidden.
+        // Narrowing via FORGE_X86_EXPOSE restricts avx/avx2/fma exposure cleanly.
+        assert!(!x86_family_exposed_with("avx.hadd.ps.256", X86Expose::PHASE1));
+        assert!(!x86_family_exposed_with("avx2.pshuf.b", X86Expose::PHASE1));
+        assert!(!x86_family_exposed_with("fma.vfmadd.ps", X86Expose::PHASE1));
+
         let avx_only = X86Expose::parse("avx");
         assert!(x86_family_exposed_with("avx.hadd.ps.256", avx_only));
         assert!(!x86_family_exposed_with("avx2.pshuf.b", avx_only));
@@ -8738,23 +8842,6 @@ mod x86_cpuid_tests {
         assert!(x86_family_exposed_with("avx.hadd.ps.256", avx2));
         assert!(x86_family_exposed_with("avx2.pshuf.b", avx2));
         assert!(!x86_family_exposed_with("fma.vfmadd.ps", avx2));
-
-        let all = X86Expose::parse("avx,avx2,fma");
-        assert!(x86_family_exposed_with("avx.hadd.ps.256", all));
-        assert!(x86_family_exposed_with("avx2.pshuf.b", all));
-        assert!(x86_family_exposed_with("fma.vfmadd.ps", all));
-        assert!(x86_family_exposed_with("fma.vfmadd.ps.256", all));
-        for still_hidden in [
-            "avx512.mask.add.ps.512",
-            "pclmulqdq.256",
-            "pclmulqdq.512",
-            "aesni.aesenc.256",
-            "aesni.aesenc.512",
-            "vcvtps2ph.128",
-            "vcvtps2ph.256",
-        ] {
-            assert!(!x86_family_exposed_with(still_hidden, all), "`{still_hidden}` must stay hidden");
-        }
     }
 
     /// Direct end-to-end execution test of x86-64 `codegen_cpuid` masking and
@@ -8862,7 +8949,11 @@ mod x86_cpuid_tests {
                 String::from_utf8_lossy(&out.stdout),
                 String::from_utf8_lossy(&out.stderr)
             );
-            let run = Command::new(&bin).args(&run_args).output().unwrap();
+            let mut run_cmd = Command::new(&bin);
+            run_cmd.args(&run_args);
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            run_cmd.env("ROSETTA_ADVERTISE_AVX", "1");
+            let run = run_cmd.output().unwrap();
             assert!(
                 run.status.success(),
                 "binary -O{opt} failed:\nstdout: {}\nstderr: {}",

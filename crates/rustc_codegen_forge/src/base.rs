@@ -1742,6 +1742,17 @@ fn codegen_rvalue<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, lval: CPlace<'tcx>, r
             if dest_layout.is_zst() {
                 return;
             }
+            if dest_layout.size.bytes() == 32
+                && crate::simd::v256_avx2_enabled(fx)
+                && operand.layout().backend_repr.is_scalar()
+                && let Some(shape) = crate::simd::v256_splat_shape(operand.layout().ty)
+                && times == shape.lanes() as u64
+            {
+                let scalar = operand.load_scalar(fx);
+                let v = fx.bcx.splat(shape, scalar);
+                lval.write_cvalue(fx, crate::place::CValue::by_val(v, dest_layout));
+                return;
+            }
             let elem_size = operand.layout().size.bytes();
             if elem_size == 1 {
                 // A one-byte element need not be a scalar (`MaybeUninit<AtomicU8>`
@@ -1797,6 +1808,20 @@ fn codegen_rvalue<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, lval: CPlace<'tcx>, r
             lval.write_cvalue(fx, v);
         }
         Rvalue::Aggregate(ref kind, ref operands) => {
+            if dest_layout.size.bytes() == 32
+                && crate::simd::v256_avx2_enabled(fx)
+                && (matches!(**kind, mir::AggregateKind::Array(_)) || dest_layout.ty.is_simd())
+                && let Some(first) = operands.raw.first()
+                && let Operand::Copy(p0) | Operand::Move(p0) = first
+                && operands.raw.iter().all(|o| matches!(o, Operand::Copy(p) | Operand::Move(p) if p == p0))
+                && let Some(shape) = crate::simd::v256_splat_shape(fx.monomorphize(first.ty(fx.mir, fx.tcx)))
+                && operands.raw.len() == shape.lanes() as usize
+            {
+                let scalar = codegen_operand(fx, first).load_scalar(fx);
+                let v = fx.bcx.splat(shape, scalar);
+                lval.write_cvalue(fx, crate::place::CValue::by_val(v, dest_layout));
+                return;
+            }
             let (variant_index, variant_dest, active_field_index) = match **kind {
                 mir::AggregateKind::Adt(_, variant_index, _, _, active_field_index) => {
                     (variant_index, lval.downcast_variant(fx, variant_index), active_field_index)
@@ -2299,13 +2324,11 @@ fn codegen_inline_asm<'tcx>(
             return;
         }
     }
-    // Windows x64 uses the same hardware feature detection as its prebuilt std.
-    // Preserve the full instruction template, including CPUID and XGETBV.
-    let native_detection = crate::is_win64(&fx.tcx.sess.target);
     // `__cpuid_count`: the instruction, with the features Forge cannot
-    // compile code for hidden (see `codegen_cpuid`).
+    // compile code for hidden (see `codegen_cpuid`), unified across Linux,
+    // macOS, and Win64.
     if fx.tcx.sess.target.arch == rustc_target::spec::Arch::X86_64
-        && !native_detection && code.contains("cpuid")
+        && code.contains("cpuid")
         && crate::simd::codegen_cpuid(fx, operands)
     {
         match targets.first() {
@@ -2317,10 +2340,24 @@ fn codegen_inline_asm<'tcx>(
         }
         return;
     }
-    // Any other form of x86 feature detection: the CPU reports
-    // nothing, so only the compile-time (baseline) features are used and
-    // code behind run-time detection is never selected.
-    let no_features = !native_detection && (code.contains("cpuid") || code == "xgetbv");
+    // Inline `asm!("xgetbv", ...)`: native `xgetbv` (`RawCall` kind 1),
+    // unmasked so callers see the true OS-enabled XCR0 state.
+    if fx.tcx.sess.target.arch == rustc_target::spec::Arch::X86_64
+        && code == "xgetbv"
+        && crate::simd::codegen_xgetbv(fx, operands)
+    {
+        match targets.first() {
+            Some(&t) => {
+                let b = fx.get_block(t);
+                fx.bcx.jump(b, &[]);
+            }
+            None => fx.bcx.trap(1),
+        }
+        return;
+    }
+    // Any other form of raw `cpuid` detection: report zero so callers cannot
+    // bypass Forge's CPUID mask.
+    let no_features = code.contains("cpuid");
     let hint = matches!(code.as_str(), "nop" | "pause" | "mfence" | "lfence" | "sfence");
     match code.as_str() {
         "" => {}

@@ -2194,11 +2194,15 @@ The DLL checks the installed archive before using its packaged copy. Missing
 tools, unrecognized archive layouts, changed inputs and debug links use the
 original rlibs. Application builds use the installed rustc sysroot.
 
-AVX2-enabled Windows functions can use 256-bit integer arithmetic, bitwise
-operations, equality, byte shuffle, high-half 16-bit multiply and byte masks.
-Forge splits live vector results into 128-bit halves and emits `vzeroupper`
-before ordinary code resumes. Win64 functions save and describe the low 128
-bits of any nonvolatile XMM registers they allocate in the unwind record.
+x86-64 functions with AVX, AVX2, or FMA lower 256-bit vectors directly onto
+YMM registers (`Type::V256`) with VEX encodings across Linux, macOS, and Win64,
+inserting `vzeroupper` at non-AVX call and return boundaries. Win64 functions
+save and describe the low 128 bits of any nonvolatile XMM registers they
+allocate in the unwind record. Runtime feature detection unmasks AVX, AVX2,
+FMA, and XSAVE/OSXSAVE in CPUID and executes native `xgetbv` without masking
+`XCR0`, while keeping F16C and AVX-512*/VAES/VPCLMULQDQ/GFNI/SHA-512/SM3/SM4
+masked identically across Linux, macOS, and Win64 (`FORGE_NO_V256=1` disables
+`Type::V256` inside function bodies while preserving ABI boundaries).
 
 From a native Windows GNU PowerShell, select the same nightly for the DLL and
 its clients. The November 13 nightly was used for these tests.
