@@ -292,11 +292,28 @@ pub(crate) fn system_malloc_fast_path(tcx: TyCtxt<'_>) -> bool {
     t.is_like_darwin && t.pointer_width == 64 && !crate::env_flag("FORGE_NO_ALLOC_FAST_PATH")
 }
 
+/// Does `rustc` emit a local default allocator shim into this crate?
+///
+/// Only executables with the default allocator and no dynamically linked
+/// dependencies get a local shim (`rustc_codegen_ssa::base::allocator_kind_for_codegen`).
+/// When any dependency is linked dynamically (for example `libstd` in a
+/// `proc-macro` crate's `--test` binary or under `-C prefer-dynamic`), the
+/// dylib provides `__rust_alloc` et al. and does not export `__rdl_alloc`.
+fn has_local_default_allocator_shim(tcx: TyCtxt<'_>) -> bool {
+    use rustc_ast::expand::allocator::AllocatorKind;
+    use rustc_middle::middle::dependency_format::Linkage;
+    tcx.crate_types() == [crate::CrateType::Executable]
+        && tcx.allocator_kind(()) == Some(AllocatorKind::Default)
+        && tcx
+            .dependency_formats(())
+            .get(&crate::CrateType::Executable)
+            .is_some_and(|list| !list.iter().any(|&l| l == Linkage::Dynamic))
+}
+
 /// Use the process heap only for the ordinary allocator supplied by std.
 pub(crate) fn windows_heap_shim(tcx: TyCtxt<'_>) -> bool {
     crate::is_win64(&tcx.sess.target)
-        && tcx.crate_types() == [crate::CrateType::Executable]
-        && tcx.allocator_kind(()) == Some(rustc_ast::expand::allocator::AllocatorKind::Default)
+        && has_local_default_allocator_shim(tcx)
         && tcx.crates(()).iter().any(|&c| tcx.crate_name(c) == rustc_span::sym::std)
         && !crate::env_flag("FORGE_NO_ALLOC_FAST_PATH")
 }
@@ -341,13 +358,14 @@ fn system_alloc(tcx: TyCtxt<'_>) -> Option<crate::backend::SystemAlloc> {
 /// `__rust_alloc` and friends as jumps to std's `__rdl_alloc`...: the
 /// crate's own calls go there directly (what LTO makes of the shim), one
 /// taken branch less per allocation and per free. Only known where the
-/// shim is generated (an executable); libraries keep calling the shim.
+/// shim is generated (an executable with statically linked dependencies);
+/// libraries and dynamically linked executables keep calling the shim.
 fn allocator_redirects(tcx: TyCtxt<'_>) -> Vec<(String, String)> {
-    use rustc_ast::expand::allocator::{ALLOCATOR_METHODS, AllocatorKind, default_fn_name, global_fn_name};
+    use rustc_ast::expand::allocator::{ALLOCATOR_METHODS, default_fn_name, global_fn_name};
     use rustc_symbol_mangling::mangle_internal_symbol;
-    if crate::env_flag("FORGE_NO_ALLOC_REDIRECT") || windows_heap_shim(tcx)
-        || tcx.allocator_kind(()) != Some(AllocatorKind::Default)
-        || tcx.crate_types().iter().any(|t| *t != crate::CrateType::Executable)
+    if crate::env_flag("FORGE_NO_ALLOC_REDIRECT")
+        || windows_heap_shim(tcx)
+        || !has_local_default_allocator_shim(tcx)
     {
         return Vec::new();
     }
@@ -1260,6 +1278,136 @@ fn whole_program_keys_follow_the_export_contract() {
     assert_ne!(k_off, k_use1);
     assert_ne!(k_gen, k_use1);
     assert_ne!(k_use1, k_use2);
+}
+
+#[cfg(all(unix, any(target_arch = "aarch64", target_arch = "x86_64")))]
+#[test]
+fn dynamic_std_executables_link_and_run_without_rdl_redirects() {
+    let ext = if cfg!(target_os = "macos") { "dylib" } else { "so" };
+    let lib_name = format!("librustc_codegen_forge.{ext}");
+    let plugin = std::env::var_os("FORGE_BACKEND").map(PathBuf::from).or_else(|| {
+        let exe = std::env::current_exe().ok()?;
+        exe.ancestors().take(6).map(|d| d.join(&lib_name)).find(|p| p.is_file())
+    });
+    let Some(plugin) = plugin.filter(|p| p.is_file()) else {
+        eprintln!("skipped: {lib_name} not built yet");
+        return;
+    };
+
+    struct Cleanup(PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let dir = std::env::temp_dir().join(format!("forge-dynamic-alloc-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let _cleanup = Cleanup(dir.clone());
+
+    let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+    let clean_cmd = || {
+        let mut cmd = Command::new(&rustc);
+        for (k, _) in std::env::vars_os() {
+            if k.to_str().is_none_or(|s| s.starts_with("FORGE_") || s.starts_with("__FORGE_")) {
+                cmd.env_remove(k);
+            }
+        }
+        cmd
+    };
+
+    let target_libdir = clean_cmd().args(["--print", "target-libdir"]).output().unwrap();
+    assert!(target_libdir.status.success(), "rustc --print target-libdir failed");
+    let libdir = String::from_utf8(target_libdir.stdout).unwrap().trim().to_owned();
+    let lib_env = if cfg!(target_os = "macos") { "DYLD_LIBRARY_PATH" } else { "LD_LIBRARY_PATH" };
+
+    // 1. A proc-macro crate's `--test` executable links `libstd` dynamically
+    //    because `proc_macro` depends on it dynamically.
+    let pm_rs = dir.join("pm.rs");
+    let pm_test_bin = dir.join("pm_test");
+    std::fs::write(
+        &pm_rs,
+        r#"
+use proc_macro::TokenStream;
+
+#[proc_macro]
+pub fn same(input: TokenStream) -> TokenStream {
+    input
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn allocates_zeroes_and_reallocates() {
+        let mut v = vec![1i32, 2, 3];
+        v.reserve(256);
+        v.extend(4..=128);
+        let z = vec![0u32; 512];
+        assert_eq!(v.len(), 128);
+        assert_eq!(z.iter().sum::<u32>(), 0);
+    }
+}
+"#,
+    )
+    .unwrap();
+    let pm_out = clean_cmd()
+        .arg(format!("-Zcodegen-backend={}", plugin.display()))
+        .args(["--edition=2024", "--test", "--crate-name=pm", "--extern", "proc_macro"])
+        .arg(&pm_rs)
+        .arg("-o")
+        .arg(&pm_test_bin)
+        .output()
+        .unwrap();
+    assert!(
+        pm_out.status.success(),
+        "proc-macro test binary failed to compile/link:\n{}",
+        String::from_utf8_lossy(&pm_out.stderr)
+    );
+    let pm_run = Command::new(&pm_test_bin).env(lib_env, &libdir).output().unwrap();
+    assert!(
+        pm_run.status.success(),
+        "proc-macro test binary failed at runtime:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&pm_run.stdout),
+        String::from_utf8_lossy(&pm_run.stderr)
+    );
+
+    // 2. An ordinary binary with `-C prefer-dynamic` also links `libstd` dynamically.
+    let dyn_rs = dir.join("dyn_bin.rs");
+    let dyn_bin = dir.join("dyn_bin");
+    std::fs::write(
+        &dyn_rs,
+        r#"
+fn main() {
+    let mut v = vec![1i32, 2, 3];
+    v.reserve(256);
+    v.extend(4..=128);
+    let z = vec![0u32; 512];
+    assert_eq!(v.len(), 128);
+    assert_eq!(z.iter().sum::<u32>(), 0);
+}
+"#,
+    )
+    .unwrap();
+    let dyn_out = clean_cmd()
+        .arg(format!("-Zcodegen-backend={}", plugin.display()))
+        .args(["--edition=2024", "-Cprefer-dynamic", "--crate-name=dyn_bin"])
+        .arg(&dyn_rs)
+        .arg("-o")
+        .arg(&dyn_bin)
+        .output()
+        .unwrap();
+    assert!(
+        dyn_out.status.success(),
+        "-Cprefer-dynamic binary failed to compile/link:\n{}",
+        String::from_utf8_lossy(&dyn_out.stderr)
+    );
+    let dyn_run = Command::new(&dyn_bin).env(lib_env, &libdir).output().unwrap();
+    assert!(
+        dyn_run.status.success(),
+        "-Cprefer-dynamic binary failed at runtime:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&dyn_run.stdout),
+        String::from_utf8_lossy(&dyn_run.stderr)
+    );
 }
 
 /// Assembles the module's assembly text (`global_asm!` and the wrappers of

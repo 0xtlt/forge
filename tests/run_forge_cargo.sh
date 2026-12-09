@@ -121,6 +121,15 @@ use proc_macro::TokenStream;
 pub fn answer(_: TokenStream) -> TokenStream {
     "42".parse().unwrap()
 }
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn proc_macro_unit_test_allocates() {
+        let mut v = vec![1i32, 2, 3];
+        v.reserve(64);
+        assert_eq!(v.len(), 3);
+    }
+}
 EOF
 
 cd $W
@@ -203,6 +212,10 @@ log=$($FORGE test -p util 2>&1); st=$?
 check "forge test passes" 0 $st
 contains "forge test ran the tests" "2 passed" "$log"
 case "$log" in *"compiling with LLVM"*) echo "FAIL  forge test fell back to LLVM: $log"; fails=$((fails + 1)) ;; *) echo "ok    forge test compiles with Forge" ;; esac
+log=$($FORGE test -p mac --lib 2>&1); st=$?
+check "forge test on proc-macro crate passes" 0 $st
+contains "forge test ran the proc-macro unit test" "1 passed" "$log"
+case "$log" in *"compiling with LLVM"*) echo "FAIL  forge test on proc-macro crate fell back to LLVM: $log"; fails=$((fails + 1)) ;; *) echo "ok    forge test on proc-macro crate compiles with Forge" ;; esac
 sed -i '' 's/assert_eq!(super::shout("a"), "a")/assert_eq!(super::shout("a"), "b")/' util/src/lib.rs
 $FORGE test -q -p util >/dev/null 2>&1; st=$?
 [ $st -ne 0 ] && echo "ok    a failing test fails forge test" || { echo "FAIL  failing test not reported"; fails=$((fails + 1)); }
