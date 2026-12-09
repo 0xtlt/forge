@@ -1439,5 +1439,70 @@ fn main() {{
             let run = std::process::Command::new(&run_bin).output().unwrap();
             assert!(run.status.success(), "runtime_fixes -O{opt} run failed:\n{}", String::from_utf8_lossy(&run.stderr));
         }
+
+        // 4. Identical inline-asm template used with and without `may_unwind` across
+        //    16 codegen units must keep distinct wrapper symbols so `nounwind` never
+        //    clobbers `may_unwind` during module merging.
+        let cgu_rs = dir.0.join("asm_may_unwind_cgu.rs");
+        let cgu_bin = exe_path(&dir.0, "asm_may_unwind_cgu");
+        let call_reg = if cfg!(target_arch = "aarch64") { "blr {0}" } else { "call {0}" };
+        std::fs::write(
+            &cgu_rs,
+            format!(
+                r#"
+#![feature(asm_unwind)]
+use std::arch::asm;
+use std::panic::{{catch_unwind, resume_unwind, AssertUnwindSafe}};
+
+struct Guard<'a>(&'a mut bool);
+impl Drop for Guard<'_> {{
+    fn drop(&mut self) {{ *self.0 = true; }}
+}}
+
+extern "C" fn noop() {{}}
+extern "C-unwind" fn do_unwind() {{ resume_unwind(Box::new(())); }}
+
+mod plain_cgu {{
+    use super::asm;
+    #[inline(never)]
+    pub fn call_plain(f: extern "C" fn()) {{
+        unsafe {{ asm!("{call_reg}", in(reg) f, clobber_abi("C")); }}
+    }}
+}}
+
+mod unwind_cgu {{
+    use super::asm;
+    #[inline(never)]
+    pub fn call_unwind(f: extern "C-unwind" fn()) {{
+        unsafe {{ asm!("{call_reg}", in(reg) f, clobber_abi("C"), options(may_unwind)); }}
+    }}
+}}
+
+fn main() {{
+    plain_cgu::call_plain(noop);
+    let mut dropped = false;
+    catch_unwind(AssertUnwindSafe(|| {{
+        let _g = Guard(&mut dropped);
+        unwind_cgu::call_unwind(do_unwind);
+    }})).expect_err("expected unwind across 16 CGUs");
+    assert!(dropped, "Drop guard must run when identical asm template has a plain sibling CGU");
+}}
+"#
+            ),
+        )
+        .unwrap();
+        let out = std::process::Command::new(&rustc)
+            .arg(format!("-Zcodegen-backend={}", plugin.display()))
+            .arg("-Copt-level=2")
+            .arg("-Ccodegen-units=16")
+            .arg("-Cpanic=unwind")
+            .arg(&cgu_rs)
+            .arg("-o")
+            .arg(&cgu_bin)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "asm_may_unwind_cgu compile failed:\n{}", String::from_utf8_lossy(&out.stderr));
+        let run = std::process::Command::new(&cgu_bin).output().unwrap();
+        assert!(run.status.success(), "asm_may_unwind_cgu run failed:\n{}", String::from_utf8_lossy(&run.stderr));
     }
 }

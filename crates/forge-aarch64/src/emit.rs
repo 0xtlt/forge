@@ -844,7 +844,6 @@ pub fn finish(lc: &mut LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function, d
                 lines.dedup_by_key(|l| l.0);
                 lines.reverse();
             }
-            let align = align.max(decls.func_by_name(&f.name).map_or(0, |id| decls.func(id).align));
             return Ok(CompiledFunction {
                 lines,
                 code: std::mem::take(&mut ec.code),

@@ -611,8 +611,9 @@ pub(crate) fn codegen<'tcx>(
         fx.mcx.asm_syms.push(s.name.clone());
     }
     let w = wrapper(&body, &ops, &inputs, &outputs, att, win64);
+    let may_unwind = options.contains(InlineAsmOptions::MAY_UNWIND);
     let name = super::out_of_line_wrapper_name(
-        "__forge_asm_x86_",
+        if may_unwind { "__forge_asm_x86_unwind_" } else { "__forge_asm_x86_" },
         &w,
         fx.tcx.stable_crate_id(rustc_hir::def_id::LOCAL_CRATE).as_u64(),
     );
@@ -738,7 +739,6 @@ pub(crate) fn codegen<'tcx>(
         fx.mcx.asm.push((name.clone(), text));
     }
     let addr = buf.get_addr(fx);
-    let may_unwind = options.contains(InlineAsmOptions::MAY_UNWIND);
     let id = fx.mcx.lib_func(&name, &[Type::I64], &[]);
     if may_unwind {
         fx.mcx.module.decls.funcs[id.index()].nounwind = false;

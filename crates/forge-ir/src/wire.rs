@@ -1133,6 +1133,8 @@ fn dec_inst(r: &mut Reader<'_>) -> io::Result<InstData> {
 pub(crate) fn write_func_decl<const COUNT: bool>(w: &mut Writer<'_, COUNT>, d: &FuncDecl) {
     w.str(&d.name);
     write_signature(w, &d.sig);
+    // Bit 7 of the linkage byte marks an explicit non-zero function alignment
+    // (encoded as a trailing u32 after the flags/metadata fields).
     w.u8(enc_linkage(d.linkage) | (((d.align != 0) as u8) << 7));
     let flags = enc_inline(d.inline)
         | ((d.cold as u8) << 2)

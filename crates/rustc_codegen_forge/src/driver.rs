@@ -810,7 +810,11 @@ fn whole_program(module: &mut ForgeModule, name: &str, cache: &mut Option<(PathB
             let n = parts.len();
             let mut m = crate::backend::ir::try_merge_modules(parts)?;
             if !crate::env_flag("FORGE_NO_CONST_MERGE") {
-                crate::backend::ir::merge_identical_consts_with_statics(&mut m);
+                if module.opts.opt_level != crate::backend::OptLevel::O0 {
+                    crate::backend::ir::merge_identical_consts_with_statics(&mut m);
+                } else {
+                    crate::backend::ir::merge_identical_consts(&mut m);
+                }
             }
             let mut internalized = 0;
             let mut dropped_linked = Vec::new();
