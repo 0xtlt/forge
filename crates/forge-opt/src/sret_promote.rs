@@ -924,7 +924,7 @@ block0(v0: i32):
   return r
 }
 "#;
-        let mut m = parse(&read_first);
+        let mut m = parse(read_first);
         assert!(run(&mut m).is_empty());
         // Writing the field first is the same access set in another order: the
         // load then reads only bytes the store wrote.
