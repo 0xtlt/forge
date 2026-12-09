@@ -1060,3 +1060,43 @@ fn heap_promoted_survives_the_text_format_without_pre_opt() {
         assert_eq!((back.pre_opt, back.heap_promoted), (pre_opt, heap_promoted), "{text}");
     }
 }
+
+/// Copies of one mangled local instance are one symbol. When only one copy
+/// has a body it must stay under the shared name: renaming it apart left the
+/// declaration - and every call to it - without a definition.
+#[test]
+fn merge_keeps_one_symbol_for_a_mangled_local_instance() {
+    use crate::parse::parse_module;
+    let decl = || {
+        parse_module(
+            "decl @_Rfoo() -> i64 local\nfunc @caller() -> i64 export {\nblock0:\n  v0 = call @_Rfoo()\n  return v0\n}\n",
+        )
+        .unwrap()
+    };
+    let body = || {
+        parse_module("func @_Rfoo() -> i64 local {\nblock0:\n  v0 = iconst.i64 7\n  return v0\n}\n").unwrap()
+    };
+    for mods in [vec![decl(), body()], vec![body(), decl()]] {
+        let m = crate::merge_modules(mods);
+        let id = m.decls.func_by_name("_Rfoo").unwrap();
+        assert!(m.body(id).is_some(), "the only body must stay with the symbol");
+        assert!(m.decls.func_by_name("_Rfoo.m1").is_none(), "no copy renamed apart");
+        let caller = m.decls.func_by_name("caller").unwrap();
+        let callee = m
+            .body(caller)
+            .unwrap()
+            .insts
+            .iter()
+            .find_map(|inst| match inst {
+                crate::InstData::Call { callee, .. } => Some(*callee),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(callee, id, "the call must reach the body");
+        crate::verify::verify_module(&m).unwrap();
+    }
+    // Two bodies still keep the first, recorded as shared.
+    let m = crate::merge_modules(vec![body(), body()]);
+    let id = m.decls.func_by_name("_Rfoo").unwrap();
+    assert_eq!(m.decls.home[id.index()], crate::HOME_SHARED);
+}

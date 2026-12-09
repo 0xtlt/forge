@@ -944,8 +944,24 @@ pub fn try_merge_modules(mods: Vec<Module>) -> Result<Module, String> {
                 Some(e) => {
                     let ed = &out.decls.funcs[e.index()];
                     let (el, edef) = (ed.linkage, out.bodies.get(e.index()).is_some_and(|b| b.is_some()));
-                    if d.linkage == Linkage::Local && el == Linkage::Local && is_mangled(&d.name) && defined && edef {
-                        home[e.index()] = HOME_SHARED;
+                    if d.linkage == Linkage::Local && el == Linkage::Local && is_mangled(&d.name) {
+                        // Copies of one instance: one symbol, so every reference
+                        // stays together. The first body stays; a copy that only
+                        // declared the symbol takes the other copy's only body
+                        // instead of being renamed apart from it.
+                        if defined && edef {
+                            home[e.index()] = HOME_SHARED;
+                        } else if defined {
+                            let ed = &mut out.decls.funcs[e.index()];
+                            let mut replacement = d;
+                            replacement.noreturn |= ed.noreturn;
+                            replacement.nounwind |= ed.nounwind;
+                            replacement.cold |= ed.cold;
+                            replacement.drop_glue |= ed.drop_glue;
+                            replacement.align = replacement.align.max(ed.align);
+                            *ed = replacement;
+                            keep[i] = true;
+                        }
                         e
                     } else if d.linkage == Linkage::Local {
                         let name = fresh_name(
