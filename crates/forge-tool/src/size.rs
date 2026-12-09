@@ -601,7 +601,7 @@ pub fn cmd(args: &[String]) -> i32 {
 
 pub fn cmd_with_toolchain(toolchain: Option<&str>, args: &[String]) -> i32 {
     if args.iter().any(|a| a == "-h" || a == "--help") {
-        eprintln!(
+        println!(
             "usage: forge size [PATH] [--release] [--bin NAME] [--target T] [--crates] [--sections]\n\
              \x20                 [-n TOP] [--filter SUBSTR] [--diff BASELINE_OR_BIN] [--save-baseline FILE] [--json]\n\n\
              Without PATH, builds the project's binary with `forge build` and measures it.\n\
