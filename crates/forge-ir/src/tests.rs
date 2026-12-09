@@ -646,3 +646,64 @@ fn commute_float_nans_roundtrips_through_text_wire_merge_and_cache() {
     let digest = |m: &crate::Module| crate::body_cache::module_digest(m, "k").unwrap();
     assert_ne!(digest(&m), digest(&strict));
 }
+
+#[test]
+fn builder_terminates_in_unreachable_cycles_without_a_preheader() {
+    // Two unreachable blocks whose only predecessors are each other, and a
+    // later block that reads the variable: following single-predecessor
+    // blocks used to recurse forever.
+    let mut f = Function::new("cycle", Signature::new(&[], &[Type::I64]));
+    let mut ssa = SsaState::default();
+    let mut b = FunctionBuilder::new(&mut f, &mut ssa);
+    let entry = b.create_block();
+    let a = b.create_block();
+    let c = b.create_block();
+    let read = b.create_block();
+    let exit = b.create_block();
+    let v = b.declare_var(Type::I64);
+    b.switch_to_block(entry);
+    let init = b.iconst(Type::I64, 5);
+    b.def_var(v, init);
+    b.jump(exit, &[]);
+    b.switch_to_block(a);
+    b.jump(c, &[]);
+    b.switch_to_block(c);
+    let cond = b.iconst(Type::I32, 1);
+    b.brif(cond, a, &[], read, &[]);
+    b.switch_to_block(read);
+    let _ = b.use_var(v);
+    b.jump(exit, &[]);
+    b.switch_to_block(exit);
+    let r = b.use_var(v);
+    b.ret(&[r]);
+    b.finalize();
+    crate::verify::verify_function(&f, None).unwrap();
+}
+
+#[test]
+fn builder_keeps_a_parameter_that_guards_its_own_result() {
+    // An unreachable self-loop uses a variable before defining it: the back
+    // edge passes the result around, and replacing the header parameter with
+    // it would make the instruction use its own result.
+    let mut f = Function::new("self_loop", Signature::new(&[], &[Type::I64]));
+    let mut ssa = SsaState::default();
+    let mut b = FunctionBuilder::new(&mut f, &mut ssa);
+    let entry = b.create_block();
+    let loop_block = b.create_block();
+    let exit = b.create_block();
+    let v = b.declare_var(Type::I64);
+    b.switch_to_block(entry);
+    let init = b.iconst(Type::I64, 5);
+    b.def_var(v, init);
+    b.jump(exit, &[]);
+    b.switch_to_block(loop_block);
+    let x = b.use_var(v);
+    let y = b.imul(x, x);
+    b.def_var(v, y);
+    b.jump(loop_block, &[]);
+    b.switch_to_block(exit);
+    let r = b.use_var(v);
+    b.ret(&[r]);
+    b.finalize();
+    crate::verify::verify_function(&f, None).unwrap();
+}

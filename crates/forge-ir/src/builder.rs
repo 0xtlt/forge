@@ -71,6 +71,9 @@ pub struct SsaState {
     defs: FxHashMap<(Variable, Block), Value>,
     blocks: Vec<BlockSsa>,
     num_blocks: usize,
+    /// The `(variable, block)` pairs of the single-predecessor chain the
+    /// current `read_var` follows (a cycle of them has no entry value).
+    reading: Vec<(Variable, Block)>,
 }
 
 impl SsaState {
@@ -86,6 +89,7 @@ impl SsaState {
             b.incomplete.clear();
         }
         self.num_blocks = 0;
+        self.reading.clear();
     }
 
     fn block(&mut self, b: Block) -> &mut BlockSsa {
@@ -216,17 +220,31 @@ impl<'a> FunctionBuilder<'a> {
             return v;
         }
         let ty = self.var_type(var);
-        let sb = self.ssa.block(b);
-        let val = if !sb.sealed {
+        // All incoming edges from one terminator: the value at the sole
+        // predecessor block is the value here.
+        let (sealed, single_pred, no_preds) = {
+            let sb = self.ssa.block(b);
+            let single_pred = match (sb.preds.first(), sb.preds.last()) {
+                (Some(&(pred, edge)), Some(&(_, last))) if edge.branch == last.branch => Some(pred),
+                _ => None,
+            };
+            (sb.sealed, single_pred, sb.preds.is_empty())
+        };
+        let val = if !sealed {
             let p = self.func.append_block_param(b, ty);
-            sb.incomplete.push(var);
+            self.ssa.block(b).incomplete.push(var);
             p
-        } else if let Some(&(pred, edge)) = sb.preds.first()
-            && edge.branch == sb.preds.last().unwrap().1.branch
+        } else if let Some(pred) = single_pred
+            && !self.ssa.reading.contains(&(var, b))
         {
-            // All incoming edges belong to one terminator.
-            self.read_var(var, pred)
-        } else if sb.preds.is_empty() {
+            // A cycle of such blocks (in unreachable code) has no entry
+            // value: stop following it and make a parameter instead of
+            // recursing forever.
+            self.ssa.reading.push((var, b));
+            let val = self.read_var(var, pred);
+            self.ssa.reading.pop();
+            val
+        } else if no_preds {
             // Undefined (or entry block): materialize a zero.
             let inst = self.zero_inst(ty);
             let entry_like = b;
@@ -547,6 +565,21 @@ pub fn remove_trivial_params(func: &mut Function) {
     if !func.layout.iter().skip(1).any(|b| !func.block_params(*b).is_empty()) {
         return;
     }
+    // Unreachable blocks may hold cycles of parameters without a preheader,
+    // where replacing a parameter with the value around the cycle is not
+    // sound. Nothing there runs: leave them alone.
+    let mut reachable = vec![false; func.blocks.len()];
+    let mut work = vec![entry];
+    reachable[entry.index()] = true;
+    while let Some(b) = work.pop() {
+        if let Some(t) = func.terminator(b) {
+            func.for_each_dest(t, |bc| {
+                if !std::mem::replace(&mut reachable[bc.block.index()], true) {
+                    work.push(bc.block);
+                }
+            });
+        }
+    }
     // Only the argument lists change during the fixpoint. Each edge keeps
     // its position in the terminator, even when it shares its destination.
     let mut incoming: Vec<SmallVec<[Edge; 2]>> = vec![SmallVec::new(); func.blocks.len()];
@@ -564,7 +597,7 @@ pub fn remove_trivial_params(func: &mut Function) {
         let mut changed = false;
         for bi in 0..func.layout.len() {
             let b = func.layout[bi];
-            if b == entry || func.blocks[b.index()].params.is_empty() {
+            if b == entry || !reachable[b.index()] || func.blocks[b.index()].params.is_empty() {
                 continue;
             }
             keep.clear();
@@ -586,8 +619,18 @@ pub fn remove_trivial_params(func: &mut Function) {
                     same = Some(a);
                 }
                 if trivial && let Some(s) = same {
-                    func.replace_uses(p, s);
-                    *retain = false;
+                    // A value computed later in `b` does not dominate the
+                    // parameter's uses: a loop without a preheader passes its
+                    // own result around the back edge.
+                    let computed_here = s.index() > p.index()
+                        && match func.values[s.index()].def {
+                            ValueDef::Result(inst, _) => func.blocks[b.index()].insts.contains(&inst),
+                            _ => false,
+                        };
+                    if !computed_here {
+                        func.replace_uses(p, s);
+                        *retain = false;
+                    }
                 }
             }
             if keep.iter().all(|&k| k) {
