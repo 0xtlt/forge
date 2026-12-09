@@ -246,13 +246,45 @@ pub fn load_package(manifest: &Path, ws: Option<&Workspace>) -> Result<Package, 
     Ok(Package { name, version, manifest: manifest.to_path_buf(), deps, build_script, dev_targets, ignored })
 }
 
-/// A `members` pattern: `*` and `?` match within one path component.
+/// A `members` pattern: `*`, `?` and `[...]` match within one path component.
 fn glob(root: &Path, pattern: &str) -> Vec<PathBuf> {
+    /// A `[...]` class at the start of `p`: whether `c` is in it, and the
+    /// pattern after the closing `]`. `None` for a malformed class, which
+    /// then matches a literal `[`.
+    fn class(p: &[u8], c: u8) -> Option<(bool, &[u8])> {
+        let in_set = |set: &[u8]| {
+            let mut hit = false;
+            let mut i = 0;
+            while i < set.len() {
+                if i + 3 <= set.len() && set[i + 1] == b'-' {
+                    hit |= set[i] <= c && c <= set[i + 2];
+                    i += 3;
+                } else {
+                    hit |= set[i] == c;
+                    i += 1;
+                }
+            }
+            hit
+        };
+        // As the glob crate Cargo uses: `[abc]`, `[a-z]`, `[!abc]`; the first
+        // character may be `]` and `^` is not a negation.
+        if let Some(body) = p.strip_prefix(b"!") {
+            let j = body.get(1..)?.iter().position(|&b| b == b']')?;
+            Some((!in_set(&body[..1 + j]), &body[2 + j..]))
+        } else {
+            let j = p.get(1..)?.iter().position(|&b| b == b']')?;
+            Some((in_set(&p[..1 + j]), &p[2 + j..]))
+        }
+    }
     fn matches(p: &[u8], s: &[u8]) -> bool {
         match (p.first(), s.first()) {
             (None, None) => true,
             (Some(b'*'), _) => matches(&p[1..], s) || (!s.is_empty() && matches(p, &s[1..])),
             (Some(b'?'), Some(_)) => matches(&p[1..], &s[1..]),
+            (Some(b'['), Some(c)) => match class(&p[1..], *c) {
+                Some((hit, rest)) => hit && matches(rest, &s[1..]),
+                None => *c == b'[' && matches(&p[1..], &s[1..]),
+            },
             (Some(a), Some(b)) if a == b => matches(&p[1..], &s[1..]),
             _ => false,
         }
@@ -261,7 +293,7 @@ fn glob(root: &Path, pattern: &str) -> Vec<PathBuf> {
     for part in pattern.split('/').filter(|p| !p.is_empty() && *p != ".") {
         let mut next = Vec::new();
         for d in &dirs {
-            if part.contains(['*', '?']) {
+            if part.contains(['*', '?', '[']) {
                 let Ok(entries) = fs::read_dir(d) else { continue };
                 // `is_dir` follows links: Cargo keeps a member behind a symlinked directory.
                 let mut found: Vec<PathBuf> = entries.flatten().filter(|e| e.path().is_dir() && matches(part.as_bytes(), e.file_name().as_encoded_bytes())).map(|e| e.path()).collect();
@@ -273,7 +305,9 @@ fn glob(root: &Path, pattern: &str) -> Vec<PathBuf> {
         }
         dirs = next;
     }
-    dirs
+    // Cargo falls back to the pattern as a literal path when it matches
+    // nothing: a directory may be named like the pattern, brackets and all.
+    if dirs.is_empty() { vec![root.join(pattern)] } else { dirs }
 }
 
 fn load_workspace(manifest: &Path, with_members: bool) -> Result<Workspace, String> {
@@ -1752,5 +1786,22 @@ serde = { workspace = true }
             std::os::unix::fs::symlink(dir.path().join("tools/x"), dir.path().join("crates/linked")).unwrap();
             assert_eq!(rel(glob(dir.path(), "crates/*")), ["crates/a", "crates/b", "crates/bb", "crates/linked"]);
         }
+    }
+
+    #[test]
+    fn globs_members_with_cargo_character_classes() {
+        let dir = crate::private_tmp::PrivateDir::new("glob-class-test").unwrap();
+        for d in ["crates/a", "crates/b", "crates/c", "crates/[x]"] {
+            fs::create_dir_all(dir.path().join(d)).unwrap();
+        }
+        let rel = |v: Vec<PathBuf>| v.iter().map(|p| p.strip_prefix(dir.path()).unwrap().to_string_lossy().replace('\\', "/")).collect::<Vec<_>>();
+        // Cargo expands `[...]` sets, ranges and `[!...]` negation in members.
+        assert_eq!(rel(glob(dir.path(), "crates/[ab]")), ["crates/a", "crates/b"]);
+        assert_eq!(rel(glob(dir.path(), "crates/[a-c]")), ["crates/a", "crates/b", "crates/c"]);
+        assert_eq!(rel(glob(dir.path(), "crates/[!a]")), ["crates/b", "crates/c"]);
+        // `^` is a set character, not a negation: only `a` matches `[^a]`.
+        assert_eq!(rel(glob(dir.path(), "crates/[^a]")), ["crates/a"]);
+        // A pattern that matches nothing is its literal path, as in Cargo.
+        assert_eq!(rel(glob(dir.path(), "crates/[x]")), ["crates/[x]"]);
     }
 }
