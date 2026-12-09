@@ -1166,13 +1166,26 @@ pub fn slp_pairs(f: &mut Function) -> bool {
             continue;
         }
         if divs >= 2 {
-            changed |= slp_pairs_block(f, b, false);
+            changed |= pack_block(f, b, false);
         }
         if roots >= 2 {
-            changed |= slp_pairs_block(f, b, true);
+            changed |= pack_block(f, b, true);
         }
     }
     changed
+}
+
+/// [`slp_pairs_block`] that keeps the block as it was when nothing packs:
+/// pairing hoists the second lane's computation before the cost model
+/// decides, and a pass that reports no change must leave the function as it
+/// was (`run_pass_indices` skips it later assuming exactly that).
+fn pack_block(f: &mut Function, b: Block, roots: bool) -> bool {
+    let before: Vec<Inst> = f.block_insts(b).to_vec();
+    if slp_pairs_block(f, b, roots) {
+        return true;
+    }
+    f.blocks[b.index()].insts = before;
+    false
 }
 
 /// Moves the part of `c`'s computation that follows `a` in the block to
