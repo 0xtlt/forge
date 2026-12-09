@@ -5369,6 +5369,11 @@ fn store_s3_cmd(args: &[String]) -> i32 {
     }
 }
 
+/// `1 hit`, `2 hits`: a count with its noun in the singular or the plural.
+fn counted(n: u64, one: &str, many: &str) -> String {
+    format!("{n} {}", if n == 1 { one } else { many })
+}
+
 /// `forge store status | gc | verify | explain | path | config | s3 check`.
 pub fn store_cmd(args: &[String]) -> i32 {
     match args.first().map(String::as_str) {
@@ -5432,7 +5437,7 @@ pub fn store_cmd(args: &[String]) -> i32 {
             {
                 println!("max size         {} (store.max_size: collected in the background after builds)", human(max));
             }
-            println!("reused           {} times, {:.1} s of rustc skipped", st.hits, st.hit_ms as f64 / 1000.0);
+            println!("reused           {}, {:.1} s of rustc skipped", counted(st.hits, "time", "times"), st.hit_ms as f64 / 1000.0);
             println!("space saved      {} cloned into target dirs instead of rebuilt and stored again", human(st.hit_bytes_cloned));
             if st.hit_bytes_hardlinked > 0 {
                 println!("                 {} hardlinked (read-only) into target dirs", human(st.hit_bytes_hardlinked));
@@ -5445,8 +5450,8 @@ pub fn store_cmd(args: &[String]) -> i32 {
             let native_legacy_bytes = {
                 let native = Store::new(&crate::native_objects::default_root()).status();
                 println!(
-                    "C/C++ objects    {} ({}), reused {} times, {:.1} s of compilation skipped",
-                    native.units, human(native.bytes()), native.hits, native.hit_ms as f64 / 1000.0
+                    "C/C++ objects    {} ({}), reused {}, {:.1} s of compilation skipped",
+                    native.units, human(native.bytes()), counted(native.hits, "time", "times"), native.hit_ms as f64 / 1000.0
                 );
                 native.legacy_bytes
             };
@@ -5477,13 +5482,13 @@ pub fn store_cmd(args: &[String]) -> i32 {
             }
             if st.s3_hits + st.s3_misses + st.s3_puts + st.s3_errors > 0 {
                 println!(
-                    "remote stats     {} hits ({}), {} misses, {} uploaded ({}), {} errors",
-                    st.s3_hits,
+                    "remote stats     {} ({}), {}, {} uploaded ({}), {}",
+                    counted(st.s3_hits, "hit", "hits"),
                     human(st.s3_hit_bytes),
-                    st.s3_misses,
+                    counted(st.s3_misses, "miss", "misses"),
                     st.s3_puts,
                     human(st.s3_put_bytes),
-                    st.s3_errors
+                    counted(st.s3_errors, "error", "errors")
                 );
             }
             let target = project_target_dir(&cwd);
