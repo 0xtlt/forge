@@ -28,9 +28,9 @@
 //! ```
 //!
 //! The header + metadata table is constant at compile time, so an instrumented
-//! module embeds it directly in read-only data and dumps the entire `.fprof`
-//! file at process exit in three `fwrite` calls (header+meta, counters, trailer)
-//! with zero external runtime library dependencies.
+//! module embeds it directly in read-only data and dumps the `.fprof` file at
+//! process exit (header+meta, stack-snapshotted counter chunks, trailer) with
+//! zero external runtime library dependencies.
 
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
