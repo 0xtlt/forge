@@ -51,7 +51,11 @@ impl SlotColoring {
 }
 
 const MAX_SLOTS: usize = 512;
-const MAX_BLOCKS: usize = 2048;
+/// Words of one block-indexed slot bitset (`blocks * ceil(slots / 64)`), at
+/// most. Each of the per-block sets (touched, read, killed, in, out) is this
+/// size, so the cap bounds the memory of a huge function with many slots; a
+/// block count alone would reject a function where the sets stay small.
+const MAX_BLOCK_WORDS: usize = 1 << 17;
 
 const ORIG_UNSEEN: u32 = u32::MAX;
 const ORIG_NON_SLOT: u32 = u32::MAX - 1;
@@ -97,7 +101,7 @@ pub fn color_stack_slots(
     if !slot_color_enabled()
         || !(2..=MAX_SLOTS).contains(&nslots)
         || f.layout.is_empty()
-        || f.layout.len() > MAX_BLOCKS
+        || f.blocks.len() * nslots.div_ceil(64) > MAX_BLOCK_WORDS
     {
         return SlotColoring::identity(slot_size, slot_align);
     }
@@ -851,6 +855,42 @@ mod tests {
         b.ret(&[sum]);
 
         let c = color_stack_slots(&f, &make_decls(), None, &[16, 16], &[8, 8]);
+        assert_eq!(c.groups.len(), 1);
+        assert_eq!(c.group_of[0], c.group_of[1]);
+    }
+
+    #[test]
+    fn disjoint_slots_in_a_function_with_more_blocks_than_the_old_cap_share() {
+        // The per-block slot bitsets are one word per block here: a long
+        // chain of blocks with two slots stays far inside the word budget,
+        // where a flat block-count cap gave every slot its own group.
+        let mut f = Function::new("many_blocks", Signature::new(&[], &[Type::I64]));
+        let s0 = f.create_stack_slot(8, 8);
+        let s1 = f.create_stack_slot(8, 8);
+        let mut ssa = SsaState::default();
+        let mut b = FunctionBuilder::new(&mut f, &mut ssa);
+        let entry = b.create_block();
+        b.switch_to_block(entry);
+        let p0 = b.stack_addr(s0, 0);
+        let c1 = b.iconst(Type::I64, 11);
+        b.store(MemFlags::trusted(), c1, p0, 0);
+        let v0 = b.load(Type::I64, MemFlags::trusted(), p0, 0);
+        let n: usize = 2100;
+        let chain: Vec<Block> = (0..n).map(|_| b.create_block()).collect();
+        b.jump(chain[0], &[]);
+        for i in 0..n - 1 {
+            b.switch_to_block(chain[i]);
+            b.jump(chain[i + 1], &[]);
+        }
+        b.switch_to_block(chain[n - 1]);
+        let p1 = b.stack_addr(s1, 0);
+        let c2 = b.iconst(Type::I64, 22);
+        b.store(MemFlags::trusted(), c2, p1, 0);
+        let v1 = b.load(Type::I64, MemFlags::trusted(), p1, 0);
+        let sum = b.iadd(v0, v1);
+        b.ret(&[sum]);
+
+        let c = color_stack_slots(&f, &make_decls(), None, &[8, 8], &[8, 8]);
         assert_eq!(c.groups.len(), 1);
         assert_eq!(c.group_of[0], c.group_of[1]);
     }
