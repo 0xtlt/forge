@@ -200,10 +200,23 @@ def collect_inputs(in_dir: Path) -> list[Path]:
         return [in_dir]
     if not in_dir.is_dir():
         raise ValueError(f"input path does not exist: {in_dir}")
-    tmp_leftovers = sorted(in_dir.glob(".tmp-*"))
+    found: list[Path] = []
+    tmp_leftovers: list[Path] = []
+
+    def walk(directory: Path) -> None:
+        for entry in sorted(directory.iterdir()):
+            if entry.name.startswith(".tmp-"):
+                tmp_leftovers.append(entry)
+            elif entry.is_dir() and not entry.is_symlink():
+                walk(entry)
+            elif entry.is_file() and entry.suffix == ".fprof":
+                found.append(entry)
+
+    walk(in_dir)
     if tmp_leftovers:
-        raise ValueError(f"found incomplete temporary profile files in {in_dir}: {[p.name for p in tmp_leftovers]}")
-    return sorted(p for p in in_dir.iterdir() if p.is_file() and p.suffix == ".fprof")
+        names = [str(p.relative_to(in_dir)) for p in tmp_leftovers]
+        raise ValueError(f"found incomplete temporary profile files in {in_dir}: {names}")
+    return found
 
 
 def main(argv: list[str]) -> int:
