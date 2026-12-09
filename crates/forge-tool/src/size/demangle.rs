@@ -347,7 +347,14 @@ impl V0<'_> {
                 self.path(top)?;
                 let (name, dis) = self.ident()?;
                 match ns {
-                    b'C' => self.out.push_str(&format!("::{{closure#{dis}}}")),
+                    b'C' => {
+                        self.out.push_str("::{closure");
+                        if !name.is_empty() {
+                            self.out.push(':');
+                            self.out.push_str(&name);
+                        }
+                        self.out.push_str(&format!("#{dis}}}"));
+                    }
                     b'S' => {
                         self.out.push_str("::{shim");
                         if !name.is_empty() {
@@ -722,6 +729,8 @@ mod tests {
         check("__RNvCsdjJBDNaxZG_6my_app4main", "my_app::main", Some("my_app"));
         check("_RNCNvCs1234_7mycrate3foo0", "mycrate::foo::{closure#0}", Some("mycrate"));
         check("_RNCNvCs1234_7mycrate3foos_0", "mycrate::foo::{closure#1}", Some("mycrate"));
+        // A closure's name follows `closure`, when it has one.
+        check("_RNCNvCs1234_7mycrate3foo3bar", "mycrate::foo::{closure:bar#0}", Some("mycrate"));
         // A namespace with an empty identifier has no `:` before `#`.
         check("_RNvNKNvC3foo3bar00", "foo::bar::{K#0}", Some("foo"));
         // An empty identifier is one `0`: the next one may start with a digit.
