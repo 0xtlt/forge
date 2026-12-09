@@ -79,8 +79,9 @@ gh attestation verify manifest.json --repo 0xtlt/forge
 ## Immutable release policy
 
 - **Protected tags:** All `v*` tags on `0xtlt/forge` are protected by a GitHub Tag Ruleset prohibiting deletion and force-pushes.
-- **Immutable releases:** GitHub Immutable Releases are enabled on `0xtlt/forge` (applying to stable releases published from `v0.1.5` onward; earlier `v0.1.0`–`v0.1.4` releases predate this setting). Once a stable `v*` release is published, its assets cannot be overwritten, replaced, or deleted, and the release workflow fails immediately if a release for that tag already exists. Any fix requires a new version tag.
-- **Isolated signing environment:** The `RELEASE_SIGNING_SSH_KEY` secret is scoped to the GitHub `release` environment, which is restricted to `v*` tags only. Rolling `nightly` pre-releases are unsigned development builds and never have access to the release signing key.
+- **Tag-after-build releases:** Stable releases are cut via `workflow_dispatch` on `main` (`gh workflow run release.yml --ref main -f version=vX.Y.Z`, with optional `ref` and `dry_run=true`). All target platforms are built, packaged, and smoke-tested against the resolved commit SHA first, and the immutable `v*` tag is created and pushed only after builds, checksums, OpenSSH signing, and provenance attestation succeed. Release notes diff against the latest published non-prerelease GitHub release.
+- **Immutable releases:** GitHub Immutable Releases are enabled on `0xtlt/forge` (applying to stable releases published from `v0.1.5` onward; earlier `v0.1.0`–`v0.1.4` releases predate this setting). Once a stable `v*` release is published, its assets cannot be overwritten, replaced, or deleted, and the release workflow fails immediately if a release or tag for that version already exists. Any fix requires a new version tag.
+- **Isolated signing environment:** The `RELEASE_SIGNING_SSH_KEY` secret is scoped to the GitHub `release` environment (restricted to `main` and `v*` tags and used only by the `publish` job in `release.yml`). Rolling `nightly` pre-releases are unsigned development builds and never have access to the release signing key.
 
 ## Supported versions
 
