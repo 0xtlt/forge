@@ -263,7 +263,8 @@ fn glob(root: &Path, pattern: &str) -> Vec<PathBuf> {
         for d in &dirs {
             if part.contains(['*', '?']) {
                 let Ok(entries) = fs::read_dir(d) else { continue };
-                let mut found: Vec<PathBuf> = entries.flatten().filter(|e| e.file_type().is_ok_and(|t| t.is_dir()) && matches(part.as_bytes(), e.file_name().as_encoded_bytes())).map(|e| e.path()).collect();
+                // `is_dir` follows links: Cargo keeps a member behind a symlinked directory.
+                let mut found: Vec<PathBuf> = entries.flatten().filter(|e| e.path().is_dir() && matches(part.as_bytes(), e.file_name().as_encoded_bytes())).map(|e| e.path()).collect();
                 found.sort();
                 next.extend(found);
             } else {
@@ -1745,5 +1746,11 @@ serde = { workspace = true }
         assert_eq!(rel(glob(dir.path(), "crates/*")), ["crates/a", "crates/b", "crates/bb"]);
         assert_eq!(rel(glob(dir.path(), "crates/b?")), ["crates/bb"]);
         assert_eq!(rel(glob(dir.path(), "tools/x")), ["tools/x"]);
+        // A directory reached through a link is a member, as Cargo finds it.
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(dir.path().join("tools/x"), dir.path().join("crates/linked")).unwrap();
+            assert_eq!(rel(glob(dir.path(), "crates/*")), ["crates/a", "crates/b", "crates/bb", "crates/linked"]);
+        }
     }
 }
