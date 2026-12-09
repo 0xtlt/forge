@@ -32,6 +32,15 @@ A unit's key is a domain-separated BLAKE3 digest over everything that determines
 
 Known limits (same as Cargo's fingerprints): the key cannot see files, network calls or the clock that a build script or proc-macro reads without declaring them. The system linker, SDK and system libraries are identified by path, not content. Full details: [Engineering notes → Design](engineering-notes.md#design).
 
+### Remote S3 cache trust boundary
+
+A shared S3-compatible cache bucket is a **build-artifact trust boundary** (the same model as `sccache` or Bazel remote caches): any principal with `s3:PutObject` access to the bucket can supply compiled artifacts for matching unit keys.
+
+- **Separate CI permissions.** Grant pull-request or untrusted CI runners read-only IAM permissions (`s3:GetObject`, `s3:ListBucket` / `HeadBucket`) with `read_only = true` (`FORGE_STORE_S3_READ_ONLY=1`), and restrict write permissions (`s3:PutObject`) to trusted `main` or release workflows.
+- **Credential handling.** Credentials are rejected if placed in `$FORGE_HOME/config.toml` and must be supplied via environment variables (`FORGE_STORE_S3_*` or `AWS_*`). Requests use AWS SigV4 (`AWS4-HMAC-SHA256`) passed to `curl -q --config -` over stdin so credentials, `Authorization` headers, and STS session tokens never appear in process `argv`. S3 variables and AWS credentials are excluded from unit cache keys and stripped from child `rustc` / `rustdoc` environments.
+- **Transport and download validation.** HTTPS with TLS 1.2+ (`--proto =https --tlsv1.2`) and no redirects (`--max-redirs 0`) are enforced by default; plain `http://` is permitted only for loopback hosts (`localhost`, `127.0.0.1`, `[::1]`) or when `allow_http = true` is explicitly configured. Downloaded manifests and blobs enforce size-capped LZ4 decompression before allocation, strict v2 manifest schema and relative-path checks, and full BLAKE3 re-hashing of every blob before anything enters local L1. Tampered or corrupt objects are discarded and fall back to local compilation.
+- **Host-specific code excluded.** Units compiled with `-C target-cpu=native` depend on the local CPU model and are never fetched from or uploaded to S3.
+
 ## Backend trust
 
 `forge` loads its plugin into rustc only if no other user could have replaced it. The plugin file and every directory above it must belong to you or to root, and must not be writable by others.

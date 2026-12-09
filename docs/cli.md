@@ -314,6 +314,27 @@ Leading `~/` expands against the user's home directory, and relative paths in `$
 | `forge store config unset [--project [DIR]]` | Remove the global or per-project store override |
 | `forge store config set --max-size N[K\|M\|G]` | Set `[store] max_size`: after a build that compiled anything, a store (or C/C++ object cache) above that size is collected in the background down to 90% of it, in `forge store gc --max-size` order (final links first, then least recently used first), at most once every 5 minutes. The collection never waits for a build, and a build never waits for it: a unit compiled while a collection runs is not stored |
 | `forge store config unset --max-size` | Remove `[store] max_size` |
+| `forge store s3 check` | Verify `[store.s3]` / `FORGE_STORE_S3_*` config, credentials, and bucket connectivity via a signed `HEAD` request |
+
+### Remote S3-compatible cache (L2)
+
+Forge can layer an S3-compatible bucket behind the local L1 store (AWS S3, Cloudflare R2, MinIO, Tigris, Garage, Wasabi, Backblaze B2, DigitalOcean Spaces, Ceph RGW, LocalStack). Local L1 is always checked first with zero network overhead; on an L1 miss, Forge queries S3 for the LZ4-compressed unit manifest (`<prefix>/v2/units/<aa>/<unit_key>.json.lz4`), downloads only missing blobs (`<prefix>/v2/blobs/<aa>/<blob_blake3>.lz4`), verifies every blob's BLAKE3 digest before writing it into local L1, and restores outputs normally. After a local compile, missing blobs are uploaded before the unit manifest so concurrent readers never observe incomplete manifests. Any network, TLS, auth, or remote error fails open to local compilation. Units built with `-C target-cpu=native` skip S3 fetch and upload.
+
+Configure under `[store.s3]` in `$FORGE_HOME/config.toml` (never put credentials in `config.toml`; pass them via environment variables):
+
+```toml
+[store.s3]
+bucket = "my-forge-cache"
+region = "auto"                                        # or AWS region (default: AWS_REGION / us-east-1)
+endpoint = "https://<account>.r2.cloudflarestorage.com" # optional; defaults to AWS S3
+prefix = "ci/forge"                                    # optional key prefix
+path_style = true                                      # default: true when endpoint is set, false for AWS S3
+read_only = false                                      # default: false (always read-only without credentials)
+allow_http = false                                     # default: false (loopback HTTP allowed for local dev)
+timeout_secs = 30                                      # default: 30 (clamped to 1..=600)
+```
+
+Environment variables override `config.toml`: `FORGE_STORE_S3_BUCKET`, `FORGE_STORE_S3_REGION`, `FORGE_STORE_S3_ENDPOINT`, `FORGE_STORE_S3_PREFIX`, `FORGE_STORE_S3_PATH_STYLE`, `FORGE_STORE_S3_READ_ONLY`, `FORGE_STORE_S3_ALLOW_HTTP`, `FORGE_STORE_S3_TIMEOUT_SECS`. Credentials are read from `FORGE_STORE_S3_ACCESS_KEY_ID` / `FORGE_STORE_S3_SECRET_ACCESS_KEY` / `FORGE_STORE_S3_SESSION_TOKEN` (falling back to `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` / `AWS_SESSION_TOKEN`). Run `forge store s3 check` to verify connectivity and permissions. See [Security](security.md#remote-s3-cache-trust-boundary).
 
 On Unix, when a reflink clone fails with `EXDEV` because the store and `target/` are on different filesystems, Forge falls back to copying and emits a once-per-build note pointing to `forge store config set --project <path>`. `forge doctor` and `forge store status` also check for a cross-filesystem mismatch.
 
@@ -408,6 +429,7 @@ Without `--big`, `forge gen` writes `N` functions. With `--big`, it instead writ
 | `FORGE_LTO` | `0` off, `1` on anywhere, `auto` (default for release executables). See [Architecture](architecture.md#whole-program-lto) |
 | `FORGE_NATIVE_CACHE` | `0`: do not cache C/C++ objects. `1`: use the built-in cache even when `ccache` is installed |
 | `FORGE_STORE_VERIFY=1` | Quarantine and report store entries that fail verification during builds |
+| `FORGE_STORE_S3_*` | Configure or override the S3-compatible remote L2 build cache (`BUCKET`, `REGION`, `ENDPOINT`, `PREFIX`, `PATH_STYLE`, `READ_ONLY`, `ALLOW_HTTP`, `TIMEOUT_SECS`, `ACCESS_KEY_ID`, `SECRET_ACCESS_KEY`, `SESSION_TOKEN`); excluded from cache keys and child `rustc` environments |
 | `FORGE_STORE_INCREMENTAL=1` | Opt-in portable cross-worktree incremental session caching (`1`/`true`/`yes`/`on`; off by default). Stores finalized sessions in `v2/incr/` on cold misses and stages lazy `.forge-pending/` pointers on store hits for warm first edits (nightly or Forge plugin builds; respects `RUSTC_BOOTSTRAP=-1`, never enables `RUSTC_BOOTSTRAP=1` on stable `--llvm`) |
 | `FORGE_ALLOW_UNTRUSTED_BACKEND=1` | Load a plugin that other users could have replaced (with a warning) |
 | `FORGE_EXPERIMENTAL_WINDOWS=1` | Enable the x64 Windows targets and hosts |

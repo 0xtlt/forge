@@ -518,6 +518,19 @@ impl<'a> Invocation<'a> {
         allows_forge_unwind(self.effective_target(), self.panic_abort)
     }
 
+    /// Returns `true` when the effective `-C target-cpu` option is `native`.
+    /// Such outputs depend on the host CPU model and must never be fetched from
+    /// or uploaded to a shared remote S3 cache.
+    pub fn is_target_cpu_native(&self) -> bool {
+        let mut last: Option<&str> = None;
+        for (key, value) in codegen_options(self.hashed.iter().copied()) {
+            if key.as_ref() == "target-cpu" {
+                last = value;
+            }
+        }
+        last == Some("native")
+    }
+
     /// Does this unit panic as the build's target code does? Any unit of an
     /// unwinding build does; in a `panic = "abort"` build, a unit with
     /// cargo's `-C panic=abort`, even when a `-C panic=unwind` from RUSTFLAGS
@@ -1363,6 +1376,9 @@ pub(super) fn tracks_env(name: &str) -> bool {
           "FORGE_NO_LLVM_FALLBACK", "FORGE_STORE_VERIFY", "FORGE_ALLOW_UNTRUSTED_BACKEND", "FORGE_OFFLINE",
           // Where `forge timings` collects events: what is built does not depend on it.
           crate::timings::ENV];
+    if crate::s3::is_s3_env(name) {
+        return false;
+    }
     (EXACT.contains(&name) || APPLE_TOOL_ENV.contains(&name) || PREFIX.iter().any(|p| name.starts_with(p))) && !NOT.contains(&name)
 }
 
@@ -2660,6 +2676,9 @@ fn command(compiler: &[String], args: &[String], extra: &[String], sdkroot: Opti
     if crate::timings::enabled() {
         cmd.env(crate::timings::ID_ENV, crate::timings::invocation_id());
     }
+    // Never leak S3 cache settings or AWS credentials to rustc, proc-macros,
+    // or the codegen plugin; the wrapper keeps them in its own process env.
+    crate::s3::strip_child_env(&mut cmd);
     if std::env::var_os("__FORGE_CLAMP").is_some() { crate::power::clamped(&cmd) } else { cmd }
 }
 
@@ -2941,6 +2960,7 @@ pub fn run_rustdoc(rustdoc: &OsStr, mut args: Vec<OsString>) -> i32 {
     if needs_bootstrap {
         cmd.env("RUSTC_BOOTSTRAP", "1");
     }
+    crate::s3::strip_child_env(&mut cmd);
     match cmd.status() {
         Ok(status) => status.code().unwrap_or(1),
         Err(e) => {
@@ -4611,7 +4631,221 @@ impl Unit<'_> {
             stdout: if stdout.is_empty() { String::new() } else { self.store.ingest_replay(stdout).map_err(io)? },
         };
         self.store.write_manifest(&key, &k2, &m).map_err(io)?;
+        drop(_lock);
+        self.upload_s3(&key, &k2, &m);
         Ok((method, shared))
+    }
+
+    fn resolve_s3_client(&self) -> Option<crate::s3::S3Client> {
+        if self.ctx.no_store
+            || self.inv.is_target_cpu_native()
+            || crate::s3::is_breaker_tripped(self.ctx.session.as_deref())
+        {
+            return None;
+        }
+        match crate::s3::resolve_active_config(&store::forge_home()) {
+            Ok(Some(cfg)) => Some(crate::s3::S3Client::new(cfg)),
+            Ok(None) => None,
+            Err(why) => {
+                self.note_s3_error(&crate::s3::S3Error::TransportOrRemote(why));
+                None
+            }
+        }
+    }
+
+    fn note_s3_error(&self, err: &crate::s3::S3Error) {
+        self.store.log_stat("s3-err", 0, 0, Method::Copy);
+        let detail = err.message().replace(['\t', '\r', '\n'], " ");
+        if err.should_trip_breaker() {
+            if crate::s3::trip_breaker(self.ctx.session.as_deref(), &detail) {
+                session_log(self.ctx, "s3-err", self.inv, 0, 0, &detail);
+            }
+        } else {
+            session_log(self.ctx, "s3-err", self.inv, 0, 0, &detail);
+        }
+    }
+
+    /// Queries the S3 remote cache (L2) on a local L1 miss. Downloads only
+    /// missing blobs, verifies every blob's BLAKE3 digest before writing it to
+    /// local L1, installs the unit manifest atomically into L1, and restores
+    /// outputs via the normal L1 path. Always fails open on any error.
+    fn try_fetch_s3(
+        &self,
+        hashes: &mut HashMap<String, Option<HashedInput>>,
+        check_static_link: bool,
+    ) -> bool {
+        let Some(client) = self.resolve_s3_client() else {
+            return false;
+        };
+        let rkey = rendered_key(&self.k1, self.inv);
+        let candidates = [self.k1.as_str(), rkey.as_str()];
+        let remote_id = client.config().remote_id();
+        let mut tripped = false;
+
+        for key in candidates {
+            let (remote_k2, manifest, manifest_wire_bytes) = match client.get_unit_manifest(key) {
+                Ok(Some(found)) => found,
+                Ok(None) => continue,
+                Err(e) => {
+                    self.note_s3_error(&e);
+                    if e.should_trip_breaker() {
+                        tripped = true;
+                        break;
+                    }
+                    continue;
+                }
+            };
+
+            if !inputs_match(
+                &manifest,
+                self.paths,
+                self.clippy,
+                check_static_link,
+                |k| std::env::var(k).ok(),
+                hashes,
+            ) {
+                continue;
+            }
+
+            let expected_k2 = level2_key(&self.k1, &manifest.inputs, &manifest.env);
+            if expected_k2 != remote_k2 {
+                self.note_s3_error(&crate::s3::S3Error::Integrity(
+                    "remote unit manifest k2 digest does not match inputs".into(),
+                ));
+                continue;
+            }
+
+            let referenced = crate::s3::manifest_referenced_blobs(&manifest);
+            let mut total_wire_bytes = manifest_wire_bytes;
+            let mut downloaded: Vec<(String, Vec<u8>)> = Vec::new();
+            let mut fetch_ok = true;
+
+            for (sha, expected_size) in &referenced {
+                if self.store.has_blob(sha, *expected_size) {
+                    continue;
+                }
+                match client.get_blob(sha, *expected_size) {
+                    Ok(Some((bytes, wire_bytes))) => {
+                        total_wire_bytes = total_wire_bytes.saturating_add(wire_bytes);
+                        downloaded.push((sha.clone(), bytes));
+                    }
+                    Ok(None) => {
+                        fetch_ok = false;
+                        break;
+                    }
+                    Err(e) => {
+                        self.note_s3_error(&e);
+                        if e.should_trip_breaker() {
+                            tripped = true;
+                        }
+                        fetch_ok = false;
+                        break;
+                    }
+                }
+            }
+
+            if !fetch_ok {
+                if tripped {
+                    break;
+                }
+                continue;
+            }
+
+            // Hold local write_lock while populating L1 blobs + manifest so GC
+            // cannot sweep newly written blobs before the manifest references them.
+            let Ok(Some(_lock)) = self.store.write_lock() else {
+                return false;
+            };
+            let mut ingest_ok = true;
+            for (sha, bytes) in &downloaded {
+                if self.store.ingest_verified_bytes(sha, bytes).is_err() {
+                    ingest_ok = false;
+                    break;
+                }
+                self.store.mark_s3_uploaded(&remote_id, sha);
+            }
+            if !ingest_ok {
+                return false;
+            }
+            if self.store.write_manifest(key, &remote_k2, &manifest).is_err() {
+                return false;
+            }
+            drop(_lock);
+
+            let manifest_path = self.store.unit_manifest_path(key, &remote_k2);
+            match self.restore(key, &manifest_path, &manifest) {
+                Ok(()) => {
+                    self.store.log_stat("s3-hit", total_wire_bytes, manifest.compile_ms, Method::Copy);
+                    session_log(self.ctx, "s3-hit", self.inv, total_wire_bytes, manifest.compile_ms, "s3");
+                    return true;
+                }
+                Err(_) => {
+                    let _ = fs::remove_file(&manifest_path);
+                }
+            }
+        }
+
+        if !tripped {
+            self.store.log_stat("s3-miss", 0, 0, Method::Copy);
+        }
+        false
+    }
+
+    /// Uploads a newly cached local L1 unit to S3 (blobs FIRST, unit manifest
+    /// LAST). Strictly fail-open: never fails a build.
+    fn upload_s3(&self, key: &str, k2: &str, m: &Manifest) {
+        let Some(client) = self.resolve_s3_client() else {
+            return;
+        };
+        if client.is_read_only() || !client.has_credentials() {
+            return;
+        }
+        let remote_id = client.config().remote_id();
+        let referenced = crate::s3::manifest_referenced_blobs(m);
+        let mut total_wire_bytes = 0u64;
+
+        // Upload every missing blob BEFORE uploading the unit manifest so no
+        // concurrent reader can observe a manifest referencing missing blobs.
+        for (sha, _) in &referenced {
+            if self.store.has_s3_upload_marker(&remote_id, sha) {
+                continue;
+            }
+            match client.head_blob(sha) {
+                Ok(true) => {
+                    self.store.mark_s3_uploaded(&remote_id, sha);
+                    continue;
+                }
+                Ok(false) => {}
+                Err(e) => {
+                    self.note_s3_error(&e);
+                    return;
+                }
+            }
+            let Ok(raw) = self.store.read_blob(sha) else {
+                return;
+            };
+            match client.put_blob(sha, &raw) {
+                Ok(wire_bytes) => {
+                    total_wire_bytes = total_wire_bytes.saturating_add(wire_bytes);
+                    self.store.mark_s3_uploaded(&remote_id, sha);
+                }
+                Err(e) => {
+                    self.note_s3_error(&e);
+                    return;
+                }
+            }
+        }
+
+        match client.put_unit_manifest(key, k2, m) {
+            Ok(wire_bytes) => {
+                total_wire_bytes = total_wire_bytes.saturating_add(wire_bytes);
+                self.store.log_stat("s3-put", total_wire_bytes, 0, Method::Copy);
+                session_log(self.ctx, "s3-put", self.inv, total_wire_bytes, 0, "s3");
+            }
+            Err(e) => {
+                self.note_s3_error(&e);
+            }
+        }
     }
 }
 
@@ -4802,7 +5036,10 @@ fn probe(ctx: &Ctx, rustc: &str, args: &[String]) -> Option<i32> {
         let _ = io::stderr().write_all(stderr);
         return Some(0);
     }
-    let out = Command::new(rustc).args(args).stdin(Stdio::null()).output().ok()?;
+    let mut probe_cmd = Command::new(rustc);
+    probe_cmd.args(args).stdin(Stdio::null());
+    crate::s3::strip_child_env(&mut probe_cmd);
+    let out = probe_cmd.output().ok()?;
     if out.status.success() {
         let mut data = format!("{}\n", out.stdout.len()).into_bytes();
         data.extend_from_slice(&out.stdout);
@@ -5481,7 +5718,7 @@ fn run_unit(
             let rkey = rendered_key(&unit.k1, inv);
             try_key(&rkey)
         };
-        // Fast path: check store first with zero lock overhead on normal hits.
+        // Fast path: check local L1 store first with zero lock or network overhead.
         if try_restore(&mut hashes) {
             return 0;
         }
@@ -5492,9 +5729,14 @@ fn run_unit(
             for attempt in 0..2 {
                 match store.try_inflight_lock(&sf_key) {
                     Ok(store::InflightLock::Leader(guard)) => {
-                        // Re-check store once after acquiring exclusive lock in
+                        // Re-check local L1 once after acquiring exclusive lock in
                         // case a previous leader finished right before us.
                         if try_restore(&mut hashes) {
+                            guard.finish(store::InflightOutcome::Shared);
+                            return 0;
+                        }
+                        // Query L2 S3 remote cache (populates L1 atomically on hit).
+                        if unit.try_fetch_s3(&mut hashes, check_static_link) {
                             guard.finish(store::InflightOutcome::Shared);
                             return 0;
                         }
@@ -5541,9 +5783,16 @@ fn run_unit(
                     }
                     // Unsupported filesystem (ENOLCK / EOPNOTSUPP) or lock error:
                     // degrade gracefully without single-flight.
-                    Err(_) => break,
+                    Err(_) => {
+                        if unit.try_fetch_s3(&mut hashes, check_static_link) {
+                            return 0;
+                        }
+                        break;
+                    }
                 }
             }
+        } else if unit.try_fetch_s3(&mut hashes, check_static_link) {
+            return 0;
         }
     }
     unit.compile_with_outcome(compiler_cmd, rargs, &extra, why_not, &hashes).0
@@ -9442,5 +9691,43 @@ mod tests {
         assert_eq!(fs::read(&rlib).unwrap(), b"good-rlib");
         assert!(!materialize_pending_incremental(&store, &incr_dir2, &inv.output_stem()));
         assert!(!store::has_finalized_incremental_session(&incr_dir2.join("foo-missing")));
+    }
+
+    #[test]
+    fn s3_env_vars_are_not_hashed_and_target_cpu_native_is_detected() {
+        for name in [
+            "FORGE_STORE_S3_BUCKET",
+            "FORGE_STORE_S3_REGION",
+            "FORGE_STORE_S3_ENDPOINT",
+            "FORGE_STORE_S3_PREFIX",
+            "FORGE_STORE_S3_PATH_STYLE",
+            "FORGE_STORE_S3_READ_ONLY",
+            "FORGE_STORE_S3_ALLOW_HTTP",
+            "FORGE_STORE_S3_TIMEOUT_SECS",
+            "FORGE_STORE_S3_ACCESS_KEY_ID",
+            "FORGE_STORE_S3_SECRET_ACCESS_KEY",
+            "FORGE_STORE_S3_SESSION_TOKEN",
+            "AWS_ACCESS_KEY_ID",
+            "AWS_SECRET_ACCESS_KEY",
+            "AWS_SESSION_TOKEN",
+            "AWS_REGION",
+            "AWS_DEFAULT_REGION",
+        ] {
+            assert!(!tracks_env(name), "{name} must never enter cache keys");
+        }
+
+        let is_native = |extra: &[&str]| {
+            let mut args = vec!["--crate-name", "demo", "--emit=dep-info,link", "--out-dir", "/tmp/out", "src/lib.rs"];
+            args.extend_from_slice(extra);
+            Invocation::parse(args).unwrap().is_target_cpu_native()
+        };
+        assert!(!is_native(&[]));
+        assert!(!is_native(&["-C", "target-cpu=x86-64-v3"]));
+        assert!(is_native(&["-C", "target-cpu=native"]));
+        assert!(is_native(&["-C", "target_cpu=native"]));
+        assert!(is_native(&["-Ctarget-cpu=native"]));
+        assert!(is_native(&["--codegen=target-cpu=native"]));
+        assert!(!is_native(&["-C", "target-cpu=native", "-C", "target-cpu=generic"]));
+        assert!(is_native(&["-C", "target-cpu=generic", "-C", "target-cpu=native"]));
     }
 }
