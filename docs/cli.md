@@ -305,13 +305,15 @@ Leading `~/` expands against the user's home directory, and relative paths in `$
 | Command | Effect |
 |---|---|
 | `forge store status` | Size, units, source, cross-filesystem check, and space saved (the default subcommand) |
-| `forge store gc [--older-than DAYS] [--max-size N[K\|M\|G]] [--all]` | Drop units unused for 30 days (or `DAYS`), or the least recently used ones above `--max-size`, then unreferenced files. Also prunes the C/C++ object cache, empties the quarantine by age, and reclaims legacy `v1/` store entries by age (or immediately with `--all`) |
+| `forge store gc [--older-than DAYS] [--max-size N[K\|M\|G]] [--all]` | Drop units unused for 30 days (or `DAYS`), or the least recently used ones above `--max-size` (default: `[store] max_size`, if set), then unreferenced files. Also prunes the C/C++ object cache, empties the quarantine by age (and counts it toward `--max-size`, evicting quarantined files in the same least-recently-used order), and reclaims legacy `v1/` store entries by age (or immediately with `--all`) |
 | `forge store verify [--dry-run]` | Rehash every file and quarantine what is damaged or tampered with. See [Security](security.md#store-integrity) |
 | `forge store path` | Print the active store's location |
 | `forge store config` | Print the active store root, its source, and `$FORGE_HOME/config.toml` |
 | `forge store config set <PATH>` | Set `[store] path` globally in `$FORGE_HOME/config.toml` |
 | `forge store config set --project [DIR] <PATH>` | Set a per-project store override in `[store.projects]` (`DIR` defaults to `.`) |
 | `forge store config unset [--project [DIR]]` | Remove the global or per-project store override |
+| `forge store config set --max-size N[K\|M\|G]` | Set `[store] max_size`: after a build that compiled anything, a store (or C/C++ object cache) above that size is collected in the background down to 90% of it, least recently used first, at most once every 5 minutes. The collection never waits for a build, and a build never waits for it: a unit compiled while a collection runs is not stored |
+| `forge store config unset --max-size` | Remove `[store] max_size` |
 
 On Unix, when a reflink clone fails with `EXDEV` because the store and `target/` are on different filesystems, Forge falls back to copying and emits a once-per-build note pointing to `forge store config set --project <path>`. `forge doctor` and `forge store status` also check for a cross-filesystem mismatch.
 

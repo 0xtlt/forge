@@ -4552,8 +4552,9 @@ impl Unit<'_> {
         {
             return Err("messages or dep-info embed the workspace path");
         }
-        // Until the manifest names them, `gc` must not take the files.
-        let _lock = self.store.write_lock().map_err(io)?;
+        // Until the manifest names them, `gc` must not take the files. A
+        // build never waits for a `gc`: while one runs, the unit is not stored.
+        let Some(_lock) = self.store.write_lock().map_err(io)? else { return Err("the store is being collected") };
         let mut method = Method::Clone;
         for (path, o, data) in &mut outputs {
             let ingested = match data.take() {
@@ -7607,6 +7608,109 @@ mod tests {
             "x: C:\\work\\repo\\a.rs C:\\t\\ d\\build\\x\\out\\gen.rs\n\nC:\\work\\repo\\a.rs:\nC:\\t\\ d\\build\\x\\out\\gen.rs:\n"
         );
         assert_eq!(replace_path(r"C:\proj\ 2\a.rs", r"C:\proj", "X", Text::Inputs), r"C:\proj\ 2\a.rs");
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_unit_compiled_during_a_gc_is_not_stored_and_does_not_wait() {
+        let mut f = Fixture::new("compile-during-gc");
+        f.paths.workspace = None;
+        let session = f.dir.join("session");
+        f.ctx.session = Some(session.clone());
+        let source = f.dir.join("lib.rs");
+        fs::write(&source, "").unwrap();
+        let old = UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000);
+        fs::File::options().write(true).open(&source).unwrap().set_modified(old).unwrap();
+        let inv_line = f.cmdline();
+        let inv = parse_invocation(&inv_line).unwrap();
+        let store = Store::open(&f.ctx.store_root).unwrap();
+        let k1 = "a".repeat(64);
+        let unit = Unit { llvm_only_marker: None, uses_forge: false, ctx: &f.ctx, inv: &inv, paths: &f.paths, store: &store, k1: k1.clone(), complete: true, sdkroot: None, clippy: false, incr: IncrementalPlan::default() };
+        let (out, source) = (inv.out_dir.display(), source.display());
+        let compiler = vec!["/bin/sh".to_string()];
+        let args = vec!["-c".into(), format!("printf 'ok' > '{out}/libfoo-abc.rlib'; printf 'libfoo-abc.rlib: {source}\\n\\n{source}:\\n' > '{out}/foo-abc.d'")];
+        // What `forge store gc` holds while it collects.
+        let gc = fs::File::options().read(true).write(true).create(true).truncate(false).open(f.ctx.store_root.join("v2/gc.lock")).unwrap();
+        gc.lock().unwrap();
+        let started = std::time::Instant::now();
+        assert_eq!(unit.compile(&compiler, &args, &[], None, &HashMap::new()), 0);
+        assert!(started.elapsed() < std::time::Duration::from_secs(10), "waited {:?} for the gc", started.elapsed());
+        assert_eq!(fs::read(inv.out_dir.join("libfoo-abc.rlib")).unwrap(), b"ok");
+        assert_eq!(store.manifests(&k1).count(), 0);
+        assert!(fs::read_to_string(&session).unwrap().ends_with("\tthe store is being collected\n"));
+        gc.unlock().unwrap();
+        assert_eq!(unit.compile(&compiler, &args, &[], None, &HashMap::new()), 0);
+        assert_eq!(store.manifests(&k1).count(), 1, "{}", fs::read_to_string(&session).unwrap());
+    }
+
+    /// Single-flight (#732) while a background `gc` (`store.max_size`) holds
+    /// the store's lock: the leader compiles, cannot store and reports
+    /// `unshareable`; its waiter wakes and compiles for itself. Neither waits
+    /// for the `gc`, and neither waits for the other once the leader is done.
+    #[test]
+    #[cfg(unix)]
+    fn single_flight_during_a_gc_compiles_without_storing_or_deadlocking() {
+        let mut f = Fixture::new("single-flight-during-gc");
+        let session = f.dir.join("session");
+        f.ctx.session = Some(session.clone());
+        let source = f.dir.join("lib.rs");
+        fs::write(&source, "pub fn foo() {}\n").unwrap();
+        // Older than the compilation, on a coarse clock too: an input, not an output.
+        let old = UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000);
+        fs::File::options().write(true).open(&source).unwrap().set_modified(old).unwrap();
+        let cmd = f.cmdline().replace("/reg/foo-1.2.3/src/lib.rs", source.to_str().unwrap());
+        let expanded = args(&cmd);
+        let inv = Invocation::parse(expanded.iter().map(String::as_str)).unwrap();
+        let (calls, go) = (f.dir.join("calls"), f.dir.join("go"));
+        // The first compilation (the leader's) runs until the test says `go`.
+        let (out, src) = (inv.out_dir.display(), source.display());
+        let script = format!(
+            "echo x >> '{calls}'; if [ \"$(wc -l < '{calls}')\" -eq 1 ]; then i=0; while [ ! -e '{go}' ] && [ $i -lt 400 ]; do sleep 0.05; i=$((i+1)); done; fi; \
+             printf ok > '{out}/libfoo-abc.rlib'; printf 'libfoo-abc.rlib: {src}\\n\\n{src}:\\n' > '{out}/foo-abc.d'",
+            calls = calls.display(),
+            go = go.display(),
+        );
+        let compiler = vec!["/bin/sh".to_string()];
+        let rargs: Vec<String> = ["-c".into(), script, "sh".into()].into_iter().chain(expanded.iter().cloned()).collect();
+        let store = Store::open(&f.ctx.store_root).unwrap();
+        let gc = fs::File::options().read(true).write(true).create(true).truncate(false).open(f.ctx.store_root.join("v2/gc.lock")).unwrap();
+        gc.lock().unwrap();
+        let calls_made = || fs::read_to_string(&calls).map_or(0, |text| text.lines().count());
+        let wait_for = |what: &str, done: &dyn Fn() -> bool| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while !done() {
+                assert!(std::time::Instant::now() < deadline, "timed out waiting for {what}");
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        };
+        let started = std::time::Instant::now();
+        std::thread::scope(|s| {
+            let run = || run_unit(&f.ctx, &inv, &compiler, &rargs, &expanded, None, false, None, false);
+            let leader = s.spawn(run);
+            wait_for("the leader to compile", &|| calls_made() == 1);
+            let locks: Vec<PathBuf> = fs::read_dir(f.ctx.store_root.join("v2/inflight"))
+                .unwrap()
+                .flat_map(|shard| fs::read_dir(shard.unwrap().path()).unwrap())
+                .map(|lock| lock.unwrap().path())
+                .collect();
+            let [lock] = &locks[..] else { panic!("one unit in flight: {locks:?}") };
+            assert!(fs::read_to_string(lock).unwrap().contains("state=running"));
+            let waiter = s.spawn(run);
+            // The waiter neither compiles nor finishes while the leader runs.
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            assert_eq!(calls_made(), 1, "the waiter compiled while the leader ran");
+            assert!(!waiter.is_finished());
+            fs::write(&go, "").unwrap();
+            assert_eq!(leader.join().unwrap(), 0);
+            assert!(fs::read_to_string(lock).unwrap().contains("state=unshareable"), "{}", fs::read_to_string(lock).unwrap());
+            assert_eq!(waiter.join().unwrap(), 0);
+        });
+        assert!(started.elapsed() < std::time::Duration::from_secs(30), "took {:?}", started.elapsed());
+        assert_eq!(calls_made(), 2, "the waiter restored instead of compiling");
+        let log = fs::read_to_string(&session).unwrap();
+        assert_eq!(log.lines().filter(|line| line.ends_with("\tthe store is being collected")).count(), 2, "{log}");
+        assert_eq!(store.status().units, 0);
+        assert_eq!(fs::read(inv.out_dir.join("libfoo-abc.rlib")).unwrap(), b"ok");
     }
 
     #[test]
