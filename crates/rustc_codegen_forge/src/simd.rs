@@ -2192,6 +2192,97 @@ pub(crate) fn codegen_simd_intrinsic_call<'tcx>(
                 fx.bcx.switch_to_block(next);
             }
         }
+        "simd_cast_ptr" | "simd_expose_provenance" | "simd_with_exposed_provenance" => {
+            // Thin pointers and `usize` lanes share one representation.
+            let x = op(fx, 0);
+            let l = lanes(fx, x.layout().ty);
+            let rl = lanes(fx, ret.layout().ty);
+            let px = mem(fx, x);
+            let d = dest(fx, ret);
+            for i in 0..l.count {
+                let v = read_lane(fx, px, &l, i);
+                write_lane(fx, d.ptr, &rl, i, v);
+            }
+            finish_dest(fx, d);
+        }
+        "simd_arith_offset" => {
+            let (p, off) = (op(fx, 0), op(fx, 1));
+            let (count, lane_ty) = p.layout().ty.simd_size_and_type(fx.tcx);
+            let pointee = lane_ty.builtin_deref(true).unwrap_or_else(|| fx.tcx.dcx().span_fatal(span, "simd_arith_offset on non-pointer lanes"));
+            let size = fx.layout_of(pointee).size.bytes() as i64;
+            let l = lanes(fx, p.layout().ty);
+            let ol = lanes(fx, off.layout().ty);
+            let (pp, po) = (mem(fx, p), mem(fx, off));
+            let d = dest(fx, ret);
+            for i in 0..count {
+                let base = read_lane(fx, pp, &l, i);
+                let o = read_lane(fx, po, &ol, i);
+                let o = fx.bcx.imul_imm(o, size);
+                let v = fx.bcx.iadd(base, o);
+                write_lane(fx, d.ptr, &l, i, v);
+            }
+            finish_dest(fx, d);
+        }
+        "simd_gather" => {
+            let (default, ptrs, mask) = (op(fx, 0), op(fx, 1), op(fx, 2));
+            let l = lanes(fx, default.layout().ty);
+            let pl = lanes(fx, ptrs.layout().ty);
+            let ml = lanes(fx, mask.layout().ty);
+            let (pd, pp, pm) = (mem(fx, default), mem(fx, ptrs), mem(fx, mask));
+            // Read every input lane before touching `ret` (which may alias them).
+            let mut inputs = Vec::with_capacity(l.count as usize);
+            for i in 0..l.count {
+                let mv = read_lane(fx, pm, &ml, i);
+                let z = fx.bcx.iconst(ml.ty, 0);
+                let active = fx.bcx.icmp(IntCC::Ne, mv, z);
+                inputs.push((active, read_lane(fx, pp, &pl, i), read_lane(fx, pd, &l, i)));
+            }
+            let mut results = Vec::with_capacity(l.count as usize);
+            for (active, addr, def) in inputs {
+                let load_block = fx.bcx.create_block();
+                let next = fx.bcx.create_block();
+                let lane_val = fx.bcx.append_block_param(next, l.ty);
+                fx.bcx.brif(active, load_block, &[], next, &[def]);
+                fx.bcx.seal_block(load_block);
+                fx.bcx.switch_to_block(load_block);
+                let loaded = fx.bcx.load(l.ty, MemFlags::default(), addr, 0);
+                fx.bcx.jump(next, &[loaded]);
+                fx.bcx.seal_block(next);
+                fx.bcx.switch_to_block(next);
+                results.push(lane_val);
+            }
+            let d = dest(fx, ret);
+            for (i, v) in results.into_iter().enumerate() {
+                write_lane(fx, d.ptr, &l, i as u64, v);
+            }
+            finish_dest(fx, d);
+        }
+        "simd_scatter" => {
+            let (vals, ptrs, mask) = (op(fx, 0), op(fx, 1), op(fx, 2));
+            let l = lanes(fx, vals.layout().ty);
+            let pl = lanes(fx, ptrs.layout().ty);
+            let ml = lanes(fx, mask.layout().ty);
+            let (pv, pp, pm) = (mem(fx, vals), mem(fx, ptrs), mem(fx, mask));
+            let mut inputs = Vec::with_capacity(l.count as usize);
+            for i in 0..l.count {
+                let mv = read_lane(fx, pm, &ml, i);
+                let z = fx.bcx.iconst(ml.ty, 0);
+                let active = fx.bcx.icmp(IntCC::Ne, mv, z);
+                inputs.push((active, read_lane(fx, pp, &pl, i), read_lane(fx, pv, &l, i)));
+            }
+            // Lanes are stored in order, so the highest active lane wins when two pointers are equal.
+            for (active, addr, v) in inputs {
+                let store_block = fx.bcx.create_block();
+                let next = fx.bcx.create_block();
+                fx.bcx.brif(active, store_block, &[], next, &[]);
+                fx.bcx.seal_block(store_block);
+                fx.bcx.switch_to_block(store_block);
+                fx.bcx.store(MemFlags::default(), v, addr, 0);
+                fx.bcx.jump(next, &[]);
+                fx.bcx.seal_block(next);
+                fx.bcx.switch_to_block(next);
+            }
+        }
         _ => fx.tcx.dcx().span_fatal(span, format!("SIMD intrinsic `{n}` is not supported by rustc_codegen_forge yet")),
     }
 }
