@@ -161,8 +161,8 @@ pub(super) fn is_wasm32(target: &str) -> bool {
     target.starts_with("wasm32-")
 }
 
-pub(super) fn allows_forge_unwind(target: &str, panic_abort: bool, force_unwind: bool) -> bool {
-    panic_abort || (!is_wasm32(target) && (target != WINDOWS_MSVC || force_unwind))
+pub(super) fn allows_forge_unwind(target: &str, panic_abort: bool) -> bool {
+    panic_abort || !is_wasm32(target)
 }
 
 /// Hosts the Forge plugin runs on: rustc for that machine loads it.
@@ -199,8 +199,6 @@ pub struct Ctx {
     /// When false, such units are host code of a `panic = "abort"` build
     /// (build scripts, proc-macro dependencies) and stay on LLVM.
     pub unwind: bool,
-    /// Explicit opt-in via `--unwind`, including for experimental targets.
-    pub force_unwind: bool,
     pub cross: bool,
     /// Host triple reported by `rustc -vV` (defaults to [`HOST_TARGET`]).
     pub host: String,
@@ -290,7 +288,6 @@ impl Ctx {
             backend: (!bootstrap_disabled).then(|| var("__FORGE_BACKEND")).flatten(),
             backend_id: if bootstrap_disabled { "llvm".into() } else { var("__FORGE_BACKEND_ID").unwrap_or_else(|| "llvm".into()) },
             unwind: var("__FORGE_UNWIND").is_some(),
-            force_unwind: var("__FORGE_FORCE_UNWIND").is_some(),
             cross: var("__FORGE_CROSS").is_some(),
             host: var("__FORGE_HOST").unwrap_or_else(|| HOST_TARGET.to_string()),
             host_macros: var("__FORGE_HOST_MACROS").is_some(),
@@ -502,8 +499,8 @@ impl<'a> Invocation<'a> {
         self.target.unwrap_or(HOST_TARGET)
     }
 
-    fn panic_allows_forge(&self, ctx: &Ctx) -> bool {
-        allows_forge_unwind(self.effective_target(), self.panic_abort, ctx.force_unwind)
+    fn panic_allows_forge(&self) -> bool {
+        allows_forge_unwind(self.effective_target(), self.panic_abort)
     }
 
     fn has_explicit_linker(&self) -> bool {
@@ -669,7 +666,7 @@ impl<'a> Invocation<'a> {
             // rustc lets a later `-Zcodegen-backend` replace an earlier one.
             // Respect the unit's existing choice instead of overriding it.
             && !self.has_explicit_codegen_backend()
-            && self.panic_allows_forge(ctx)
+            && self.panic_allows_forge()
             && (target_code || (ctx.host_macros && self.host_code(ctx)))
             // With `-Zbuild-std`: its build script enables the `f16` and
             // `f128` routines from the cfgs of rustc's default backend;
@@ -2860,8 +2857,7 @@ pub fn run_rustdoc(rustdoc: &OsStr, mut args: Vec<OsString>) -> i32 {
         if bootstrap_disabled {
             args.retain(|arg| arg != &flag);
         } else {
-            let force_unwind = std::env::var_os("__FORGE_FORCE_UNWIND").is_some();
-            crate::front::gate_doctest_backend(&mut args, &flag, &host, force_unwind);
+            crate::front::gate_doctest_backend(&mut args, &flag, &host);
         }
     }
     let extra = rustdoc_linker_flags(&host, args.iter().map(|arg| arg.to_str().unwrap_or_default()));
@@ -5566,7 +5562,6 @@ mod tests {
                     llvm_threads: None,
                     session: None,
                     unwind: false,
-                    force_unwind: false,
                     cross: false,
                     host: HOST_TARGET.into(),
                     host_macros: false,
@@ -6146,7 +6141,7 @@ mod tests {
         assert!(!forge(&base.replace("-C panic=abort", "")), "host code of a panic=abort build stays on LLVM");
         let unwinding = Ctx { unwind: true, ..f.ctx.clone() };
         let uw = |cmd: &str| parse_invocation(cmd).unwrap().uses_forge(&unwinding);
-        assert_eq!(uw(&base.replace("-C panic=abort", "")), HOST_TARGET != WINDOWS_MSVC);
+        assert!(uw(&base.replace("-C panic=abort", "")));
         assert!(!uw(&base.replace("--crate-type lib", "--crate-type proc-macro")));
         assert!(!forge(&base.replace("--crate-type lib", "--crate-type proc-macro")));
         assert!(forge(&format!("{base} --target x86_64-unknown-linux-gnu")));
@@ -6172,7 +6167,7 @@ mod tests {
     #[test]
     fn wasm_unwind_gate_requires_explicit_panic_abort() {
         let f = Fixture::new("wasm-unwind");
-        let ctx = Ctx { cross: true, unwind: true, force_unwind: true, ..f.ctx.clone() };
+        let ctx = Ctx { cross: true, unwind: true, ..f.ctx.clone() };
         for target in ["wasm32-wasip1", "wasm32-unknown-unknown"] {
             let abort = format!("{} --target {target}", f.cmdline());
             let default = abort.replace("-C panic=abort", "");
@@ -6183,20 +6178,20 @@ mod tests {
     }
 
     #[test]
-    fn msvc_unwind_gate_only_applies_to_the_current_target() {
+    fn msvc_unwind_uses_forge_like_other_targets() {
         let f = Fixture::new("msvc-unwind");
-        let ctx = Ctx { cross: true, unwind: true, ..f.ctx.clone() };
-        let forced = Ctx { force_unwind: true, ..ctx.clone() };
         let abort = f.cmdline();
         let unwind = abort.replace("-C panic=abort", "");
-        let allowed = |ctx: &Ctx, cmd: &str, target: &str| {
-            parse_invocation(&format!("{cmd} --target={target}")).unwrap().panic_allows_forge(ctx)
+        let allowed = |cmd: &str, target: &str| {
+            parse_invocation(&format!("{cmd} --target={target}")).unwrap().panic_allows_forge()
         };
-        assert!(allowed(&ctx, &unwind, WINDOWS_GNU));
-        assert!(!allowed(&ctx, &unwind, WINDOWS_MSVC));
-        assert!(allowed(&ctx, &abort, WINDOWS_MSVC));
-        assert!(allowed(&forced, &unwind, WINDOWS_MSVC));
-        assert_eq!(parse_invocation(&unwind).unwrap().panic_allows_forge(&ctx), HOST_TARGET != WINDOWS_MSVC);
+        assert!(allowed(&unwind, WINDOWS_GNU));
+        assert!(allowed(&unwind, WINDOWS_MSVC));
+        assert!(allowed(&abort, WINDOWS_MSVC));
+        // wasm32 is the one target that only unwinds with an explicit abort.
+        assert!(!allowed(&unwind, "wasm32-wasip1"));
+        assert!(allowed(&abort, "wasm32-wasip1"));
+        assert!(parse_invocation(&unwind).unwrap().panic_allows_forge());
     }
 
     #[test]
@@ -6267,7 +6262,7 @@ mod tests {
         let lib = f.cmdline().replace("-C panic=abort ", "");
         let mac = lib.replace("--crate-type lib", "--crate-type proc-macro");
         let script = lib.replace("--crate-type lib", "--crate-type bin").replace("--crate-name foo", "--crate-name build_script_build");
-        let on = |ctx: &Ctx| Ctx { host_macros: true, force_unwind: true, ..ctx.clone() };
+        let on = |ctx: &Ctx| Ctx { host_macros: true, ..ctx.clone() };
         let forge = |ctx: &Ctx, cmd: &str| parse_invocation(cmd).unwrap().uses_forge(ctx);
         let host = |ctx: &Ctx, cmd: &str| parse_invocation(cmd).unwrap().host_code(ctx);
         // A `panic = "abort"` build for this machine: the units without
@@ -6279,7 +6274,7 @@ mod tests {
         assert!(host(&abort, &mac) && host(&abort, &lib) && !host(&abort, &script) && !host(&abort, &f.cmdline()));
         // An unwinding build: the libraries are both sides', and Forge's
         // already; the option adds the proc-macros.
-        let unwind = Ctx { unwind: true, force_unwind: true, ..f.ctx.clone() };
+        let unwind = Ctx { unwind: true, ..f.ctx.clone() };
         assert!(!forge(&unwind, &mac) && forge(&unwind, &lib) && forge(&unwind, &script));
         assert!(forge(&on(&unwind), &mac) && host(&unwind, &mac) && !host(&unwind, &lib));
         // Another target: what has no `--target` is code for this machine.
@@ -6309,7 +6304,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg_attr(target_env = "msvc", ignore = "unwinding host code stays on LLVM on an MSVC host (`allows_forge_unwind`), and the option is for macOS hosts")]
     fn a_suspect_proc_macro_goes_back_to_llvm_with_its_libraries() {
         let mut f = Fixture::new("host-fallback");
         f.ctx.host_macros = true;
