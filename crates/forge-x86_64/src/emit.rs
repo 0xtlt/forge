@@ -4421,8 +4421,12 @@ impl Emitter<'_> {
             }
             MInst::Un { op, sz, rd, rn } => {
                 self.two_addr(sz, h(rd), h(rn), false, |me, d| match op {
-                    UnOp::Neg => enc::rr(me.code, 0, sz == Sz::Q, 0xF7, 3, d, 0),
-                    UnOp::Not => enc::rr(me.code, 0, sz == Sz::Q, 0xF7, 2, d, 0),
+                    UnOp::Neg | UnOp::Not => {
+                        // F6 /n is the 8-bit form; a word needs the 0x66 prefix.
+                        let (opc, byte) = if sz == Sz::B { (0xF6, 2) } else { (0xF7, 0) };
+                        let ext = if op == UnOp::Neg { 3 } else { 2 };
+                        enc::rr(me.code, if sz == Sz::W { 0x66 } else { 0 }, sz == Sz::Q, opc, ext, d, byte);
+                    }
                     UnOp::Bswap => enc::op_plus_reg(me.code, sz == Sz::Q, 0x0FC8, d),
                 });
             }
