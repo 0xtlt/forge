@@ -58,6 +58,10 @@ pub fn cmd(args: &[String]) -> i32 {
                 }
             }
         }
+        Some((help, [])) if help == "-h" || help == "--help" => {
+            println!("{USAGE}");
+            return 0;
+        }
         _ => {
             eprintln!("{USAGE}");
             return 2;
