@@ -827,10 +827,17 @@ fn wasm_linking(
                 1 => {
                     let n = t.name()?;
                     if flags & UNDEFINED == 0 {
-                        let seg = t.uleb()?;
-                        t.uleb()?;
-                        let size = t.uleb()?;
-                        data_syms.push((n, seg, size));
+                        if flags & 0x3 == 0x3 {
+                            // Common (WASM_SYM_BINDING_COMMON): no segment,
+                            // a size and a one-byte alignment.
+                            t.uleb()?;
+                            t.u8()?;
+                        } else {
+                            let seg = t.uleb()?;
+                            t.uleb()?;
+                            let size = t.uleb()?;
+                            data_syms.push((n, seg, size));
+                        }
                     }
                 }
                 3 => {
@@ -887,5 +894,37 @@ mod tests {
         let sizes: Vec<u64> = bin.symbols.iter().map(|s| s.size).collect();
         assert_eq!(sizes, [2, 130]);
         assert_eq!(bin.sections.last().unwrap().kind, SectionKind::Code);
+    }
+
+    #[test]
+    fn wasm_common_data_symbols_keep_the_rest_of_the_symbol_table() {
+        // The linking symbol table: a function, a common data symbol (no
+        // segment: a size and a one-byte alignment), then another function.
+        // Read as segment/offset/size, the common symbol takes the next
+        // symbol kind, and the second function loses its name.
+        let mut w = b"\0asm\x01\0\0\0".to_vec();
+        w.extend_from_slice(&[1, 4, 1, 0x60, 0, 0]); // type: 1 type, () -> ()
+        w.extend_from_slice(&[3, 3, 2, 0, 0]); // function: 2 functions of type 0
+        w.extend_from_slice(&[10, 7, 2, 2, 0, 0x0b, 2, 0, 0x0b]); // code: 2 bodies
+        let mut syms = vec![3]; // 3 symbols
+        syms.extend_from_slice(&[0, 0, 0, 5]); // function 0, defined
+        syms.extend_from_slice(b"first");
+        syms.extend_from_slice(&[1, 3, 6]); // data symbol, common
+        syms.extend_from_slice(b"common");
+        syms.extend_from_slice(&[4, 2]); // size 4, alignment 2
+        syms.extend_from_slice(&[0, 0, 1, 6]); // function 1, defined
+        syms.extend_from_slice(b"second");
+        let mut linking = vec![2, 8]; // version 2, symbol table
+        linking.extend_from_slice(&leb(syms.len()));
+        linking.extend_from_slice(&syms);
+        let mut payload = leb(7);
+        payload.extend_from_slice(b"linking");
+        payload.extend_from_slice(&linking);
+        w.push(0); // custom section
+        w.extend_from_slice(&leb(payload.len()));
+        w.extend_from_slice(&payload);
+        let bin = parse(&w).unwrap();
+        let syms: Vec<(&str, u64)> = bin.symbols.iter().map(|s| (s.name.as_str(), s.size)).collect();
+        assert_eq!(syms, [("first", 2), ("second", 2)]);
     }
 }
