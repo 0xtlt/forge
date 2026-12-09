@@ -4683,7 +4683,10 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, install_bins: bool) -> CargoRun
         .env_remove("__FORGE_FRESH_PROFILE")
         .env_remove("__FORGE_RELOCATE")
         .env_remove("__FORGE_ALLOW_UNSTABLE_REMAP");
-    if cfg!(unix) && fresh_profile_target(parsed, &cwd, &project_dir, &tc, elsewhere, temp_target.is_some()) {
+    if cfg!(unix)
+        && crate::store::link_mode() == crate::store::LinkMode::Hardlink
+        && fresh_profile_target(parsed, &cwd, &project_dir, &tc, elsewhere, temp_target.is_some())
+    {
         cmd.env("__FORGE_FRESH_PROFILE", "1");
     }
     let relocate = cfg!(unix) && !elsewhere && std::env::var("FORGE_RELOCATE_WORKSPACE").map_or(true, |v| v != "0");
