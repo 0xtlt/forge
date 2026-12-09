@@ -2909,6 +2909,34 @@ block3:
     assert!(run.status.success(), "{}", String::from_utf8_lossy(&run.stderr));
 }
 
+/// A value read only by the dropped case of a duplicate switch key is not
+/// deferred into it: `emit_switch` emits the first equal key only, so the
+/// argument of the later case would never be read.
+#[test]
+fn runtime_switch_duplicate_case_args_are_not_deferred() {
+    let ir = r#"
+func @f(i32, i64) -> i64 export {
+block0(a: i32, c: i64):
+  x = ushr c, c
+  switch a, block1(c) [0: block2(c), 0: block3(x)]
+block1(q1: i64):
+  return q1
+block2(q2: i64):
+  return q2
+block3(q3: i64):
+  return q3
+}
+"#;
+    run_in_node(
+        "switch-dup-defer",
+        ir,
+        r#"
+        assert.equal(e.f(0, 7n), 7n);
+        assert.equal(e.f(1, 7n), 7n);
+        "#,
+    );
+}
+
 #[test]
 fn compacts_more_than_128_simultaneously_live_locals() {
     use std::fmt::Write as _;
