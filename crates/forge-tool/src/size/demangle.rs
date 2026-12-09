@@ -374,7 +374,9 @@ impl V0<'_> {
                 }
             }
             b'I' => {
-                self.path(false)?;
+                // A path in a value position is still one with its own
+                // turbofish: `a::f::<u8>::g`.
+                self.path(top)?;
                 // Generic arguments of a value path take a turbofish.
                 if top {
                     self.out.push_str("::");
@@ -731,6 +733,8 @@ mod tests {
         // A generic argument keeps its turbofish inside a closure path:
         // `a::f::<u8>::{closure#0}`.
         check("_RNCINvCs1234_1a1fhE0", "a::f::<u8>::{closure#0}", Some("a"));
+        // And in a value path inside another: `T::<()>::<u8>`.
+        check("_RIIC1TuEhE", "T::<()>::<u8>", Some("T"));
         // Inherent impl: `<mycrate::Foo>::new`, with the impl in mycrate.
         check("_RNvMs_Cs1234_7mycrateNtB4_3Foo3new", "<mycrate::Foo>::new", Some("mycrate"));
         // Trait impl in crate `app`: `<u32 as core::fmt::Debug>::fmt`.
