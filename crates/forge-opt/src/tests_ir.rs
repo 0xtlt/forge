@@ -13818,3 +13818,29 @@ block2: cold
         assert_eq!(kept_calls, usize::from(msvc), "msvc: {msvc}\n{t}");
     }
 }
+
+/// The bounds check of a promoted allocation adds a load/store offset to the
+/// offset derived for its address. A derived offset near `i64::MAX` plus one
+/// must not overflow: the access is outside the allocation, so nothing is
+/// promoted.
+#[test]
+fn heap2stack_huge_derived_offset_does_not_overflow() {
+    let src = r#"
+decl @__rust_alloc(i64, i64) -> i64 import
+decl @__rust_dealloc(i64, i64, i64) import
+func @f(i64) -> i64 export {
+block0(v0: i64):
+  v1 = iconst.i64 8
+  v2 = iconst.i64 8
+  v3 = call @__rust_alloc(v1, v2)
+  v4 = iconst.i64 9223372036854775807
+  v5 = iadd v3, v4
+  v6 = load.i64 v5+1
+  call @__rust_dealloc(v3, v1, v2)
+  return v6
+}
+"#;
+    let m = passes(src, &["heap2stack"]);
+    let t = text(&m, "f");
+    assert_has(&t, "__rust_alloc");
+}
