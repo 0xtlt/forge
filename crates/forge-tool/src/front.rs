@@ -5381,8 +5381,9 @@ pub fn store_cmd(args: &[String]) -> i32 {
     match args.first().map(String::as_str) {
         Some("-h" | "--help") => {
             println!(
-                "usage: forge store status | gc [--older-than DAYS] [--max-size N[K|M|G]] [--all] | verify [--dry-run] | path | config [set [--project [DIR]] PATH | unset [--project [DIR]] | set --max-size N[K|M|G] | unset --max-size] | s3 check"
+                "usage: forge store status | gc [--older-than AGE] [--max-size N[K|M|G]] [--all] | verify [--dry-run] | path | config [set [--project [DIR]] PATH | unset [--project [DIR]] | set --max-size N[K|M|G] | unset --max-size] | s3 check"
             );
+            println!("       AGE: a number of days, or 12h / 2w / 1.5d (default: 30 days)");
             println!("       forge store explain PACKAGE[@VERSION]   {}", crate::explain::STORE_EXPLAIN_HELP);
             return 0;
         }
@@ -5532,7 +5533,8 @@ pub fn store_cmd(args: &[String]) -> i32 {
                     _ => false,
                 };
                 if !ok {
-                    eprintln!("usage: forge store gc [--older-than DAYS] [--max-size N[K|M|G]] [--all]");
+                    eprintln!("usage: forge store gc [--older-than AGE] [--max-size N[K|M|G]] [--all]");
+                    eprintln!("       AGE: a number of days, or 12h / 2w / 1.5d (default: 30 days)");
                     return 2;
                 }
             }
