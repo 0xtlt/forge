@@ -470,8 +470,8 @@ fn s3_check_and_status_cli_verify_connection_and_never_leak_secrets() {
     //    `config.toml` rather than silently deleting the user's `[store.s3]` section.
     let custom_store = tmp.path().join("custom-local-store");
     let invalid_s3_toml = format!(
-        "[store]\npath = \"{}\"\nmax_size = \"4G\"\n\n[store.s3]\nbucket = \"my-cache\"\nendpoint = \"https://minio.example.com\"\ntimeout_secs = 900\n",
-        custom_store.display()
+        "[store]\npath = {:?}\nmax_size = \"4G\"\n\n[store.s3]\nbucket = \"my-cache\"\nendpoint = \"https://minio.example.com\"\ntimeout_secs = 900\n",
+        custom_store.to_string_lossy().as_ref()
     );
     write_trusted_config(&home, &invalid_s3_toml);
     let path_out = forge_cmd(&home, tmp.path()).args(["store", "path"]).output().unwrap();
