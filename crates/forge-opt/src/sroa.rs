@@ -871,13 +871,16 @@ fn coalesce_v256_copies(f: &mut Function, an: &Analysis) -> bool {
                 && lb == entry
                 && b != entry
                 && matches!(src_base, AddrBase::Slot(s) if slot_only_written_in_entry(s))
-                && !f.block_insts(entry)[lp + 1..].iter().any(|&ei| match *f.inst(ei) {
-                    InstData::Store { addr, offset, value, .. } => {
-                        let (eb, eo) = norm_addr(f, addr, offset);
-                        !disjoint_ranges(eb, eo, i64::from(f.value_type(value).bytes()), src_base, src_off, i64::from(ty.bytes()))
-                    }
-                    InstData::Call { .. } | InstData::CallIndirect { .. } => false,
-                    _ => f.inst(ei).writes_memory(),
+                // `entry` may already have been rewritten above, so look up `li`'s live index.
+                && f.block_insts(entry).iter().position(|&x| x == li).is_some_and(|cur_lp| {
+                    !f.block_insts(entry)[cur_lp + 1..].iter().any(|&ei| match *f.inst(ei) {
+                        InstData::Store { addr, offset, value, .. } => {
+                            let (eb, eo) = norm_addr(f, addr, offset);
+                            !disjoint_ranges(eb, eo, i64::from(f.value_type(value).bytes()), src_base, src_off, i64::from(ty.bytes()))
+                        }
+                        InstData::Call { .. } | InstData::CallIndirect { .. } => false,
+                        _ => f.inst(ei).writes_memory(),
+                    })
                 });
             if !same_block && !entry_immutable {
                 continue;
@@ -2781,6 +2784,119 @@ block0(v: v256):
         let v = Val::v256(0x0102_0304_0506_0708_1112_1314_1516_1718, 0x2122_2324_2526_2728_3132_3334_3536_3738);
         let a = run_outcome(&before, id, &[v], 1000);
         let b = run_outcome(&after, id, &[v], 1000);
+        assert_eq!(a.result.unwrap(), b.result.unwrap());
+    }
+
+    #[test]
+    fn v256_coalesce_after_entry_shrink_respects_intervening_store() {
+        // Rewriting a 32-byte copy in `entry` shrinks `entry`; subsequent blocks
+        // must resolve each entry load's live position so intervening stores
+        // after that load are not missed.
+        let src = r#"
+func @f(v256, i64) -> v256 export {
+  ss0 = slot 32 align 32
+  ss1 = slot 32 align 32
+  ss2 = slot 32 align 32
+  ss3 = slot 32 align 32
+block0(v: v256, x: i64):
+  pa = stack_addr ss0
+  pb = stack_addr ss1
+  pc = stack_addr ss2
+  pd = stack_addr ss3
+  store notrap v, pa
+  store notrap v, pc
+  a0 = load.i64 notrap pa
+  a1 = load.i64 notrap pa+8
+  a2 = load.i64 notrap pa+16
+  a3 = load.i64 notrap pa+24
+  store notrap a0, pb
+  store notrap a1, pb+8
+  store notrap a2, pb+16
+  store notrap a3, pb+24
+  k0 = load.i64 notrap pc
+  store notrap x, pc
+  k1 = load.i64 notrap pc+8
+  k2 = load.i64 notrap pc+16
+  k3 = load.i64 notrap pc+24
+  z0 = iconst.i64 0
+  z1 = iconst.i64 1
+  z2 = iconst.i64 2
+  z3 = iconst.i64 3
+  jump block1
+block1:
+  store notrap k0, pd
+  store notrap k1, pd+8
+  store notrap k2, pd+16
+  store notrap k3, pd+24
+  r = load.v256 notrap pd
+  rb = load.v256 notrap pb
+  o = vbxor.i64x4 r, rb
+  return o
+}
+"#;
+        let before = forge_ir::parse::parse_module(src).unwrap();
+        forge_ir::verify::verify_module(&before).unwrap();
+        let mut after = before.clone();
+        let id = before.decls.func_by_name("f").unwrap();
+        let _ = sroa(after.bodies[id.index()].as_mut().unwrap());
+        forge_ir::verify::verify_module(&after).unwrap();
+        let v = Val::v256(0x0102_0304_0506_0708_1112_1314_1516_1718, 0x2122_2324_2526_2728_3132_3334_3536_3738);
+        let a = run_outcome(&before, id, &[v, Val::i64(0x7777_7777_7777_7777)], 1000);
+        let b = run_outcome(&after, id, &[v, Val::i64(0x7777_7777_7777_7777)], 1000);
+        assert_eq!(a.result.unwrap(), b.result.unwrap());
+    }
+
+    #[test]
+    fn v256_coalesce_after_entry_shrink_does_not_panic() {
+        // When `entry` shrinks after an earlier coalesced copy and entry loads
+        // sit right before the terminator, checking immutability must not index
+        // past the end of `entry`.
+        let src = r#"
+func @f(v256, i64) -> v256 export {
+  ss0 = slot 32 align 32
+  ss1 = slot 32 align 32
+  ss2 = slot 32 align 32
+  ss3 = slot 32 align 32
+block0(v: v256, x: i64):
+  pa = stack_addr ss0
+  pb = stack_addr ss1
+  pc = stack_addr ss2
+  pd = stack_addr ss3
+  store notrap v, pa
+  store notrap v, pc
+  a0 = load.i64 notrap pa
+  a1 = load.i64 notrap pa+8
+  a2 = load.i64 notrap pa+16
+  a3 = load.i64 notrap pa+24
+  store notrap a0, pb
+  store notrap a1, pb+8
+  store notrap a2, pb+16
+  store notrap a3, pb+24
+  k0 = load.i64 notrap pc
+  k1 = load.i64 notrap pc+8
+  k2 = load.i64 notrap pc+16
+  k3 = load.i64 notrap pc+24
+  jump block1
+block1:
+  store notrap k0, pd
+  store notrap k1, pd+8
+  store notrap k2, pd+16
+  store notrap k3, pd+24
+  r = load.v256 notrap pd
+  rb = load.v256 notrap pb
+  o = vbxor.i64x4 r, rb
+  return o
+}
+"#;
+        let before = forge_ir::parse::parse_module(src).unwrap();
+        forge_ir::verify::verify_module(&before).unwrap();
+        let mut after = before.clone();
+        let id = before.decls.func_by_name("f").unwrap();
+        let _ = sroa(after.bodies[id.index()].as_mut().unwrap());
+        forge_ir::verify::verify_module(&after).unwrap();
+        let v = Val::v256(0x0102_0304_0506_0708_1112_1314_1516_1718, 0x2122_2324_2526_2728_3132_3334_3536_3738);
+        let a = run_outcome(&before, id, &[v, Val::i64(5)], 1000);
+        let b = run_outcome(&after, id, &[v, Val::i64(5)], 1000);
         assert_eq!(a.result.unwrap(), b.result.unwrap());
     }
 }
