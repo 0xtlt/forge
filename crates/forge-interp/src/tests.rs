@@ -77,6 +77,48 @@ fn oversized_allocation_returns_a_trap() {
 }
 
 #[test]
+fn ptr32_pointers_round_trip_through_i32_arguments() {
+    // In a `ptr32` module a pointer is an `i32`. The callee receives a
+    // caller's stack slot and a global through `i32 sret` parameters and
+    // stores through them; the caller reads both back. With 64-bit-wide
+    // regions every address truncated to 0, so the stores trapped
+    // OutOfBounds at address 0 and differential tests of such programs were
+    // vacuous (the original counted as UB: anything goes).
+    let src = r#"
+ptr32
+data @g local data align 4 = "\00\00\00\00"
+func @fill(i32 sret, i32) local {
+block0(v0: i32, v1: i32):
+  store notrap aligned v1, v0
+  return
+}
+func @main(i32) -> i32 export {
+  ss0 = slot 4 align 4
+block0(v0: i32):
+  v1 = stack_addr ss0
+  call @fill(v1, v0)
+  v2 = symbol_addr @g
+  v3 = iconst.i32 7
+  call @fill(v2, v3)
+  v4 = load.i32 notrap stack v1
+  v5 = load.i32 notrap v2
+  v6 = iadd v4, v5
+  return v6
+}
+"#;
+    assert_eq!(run(src, "main", &[Val::i32(35)]).unwrap(), vec![Val::i32(42)]);
+}
+
+#[test]
+fn ptr32_heap_pointer_fits_in_32_bits() {
+    let mut memory = Memory { ptr32: true, ..Default::default() };
+    let p = memory.malloc(16).unwrap();
+    assert_eq!(p as u32 as u64, p, "heap pointer must survive an i32 round trip");
+    memory.write_uint(p, 8, 0x1234_5678).unwrap();
+    assert_eq!(memory.read_uint(p, 8).unwrap(), 0x1234_5678);
+}
+
+#[test]
 fn semantics_edge_cases() {
     use eval::*;
     use forge_ir::{BinaryOp::*, Type::*, UnaryOp::*};

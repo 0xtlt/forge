@@ -172,10 +172,17 @@ impl fmt::Display for Trap {
 }
 impl std::error::Error for Trap {}
 
+/// Region bases of the 64-bit pointer layout. [`Memory`] derives its bases
+/// from the address width, so a `ptr32` module gets 256 MiB regions below
+/// 2^32 instead (every pointer then fits in an `i32`).
 pub const DATA_BASE: u64 = 0x1_0000_0000;
 pub const STACK_BASE: u64 = 0x2_0000_0000;
 pub const HEAP_BASE: u64 = 0x3_0000_0000;
 pub const FUNC_BASE: u64 = 0x4_0000_0000;
+/// Region width of the 32-bit pointer layout: 256 MiB regions keep every
+/// address in an `i32`, so a pointer survives a round trip through a
+/// 32-bit argument.
+const PTR32_REGION_SHIFT: u32 = 28;
 const FUNC_STRIDE: u64 = 16;
 const MAX_STACK: usize = 64 << 20;
 const MAX_HEAP: usize = 256 << 20;
@@ -188,11 +195,41 @@ pub struct Memory {
     pub heap: Vec<u8>,
     /// Size of each live heap allocation (for `realloc`).
     pub heap_sizes: FxHashMap<u64, u64>,
+    /// Pointers are 32 bits wide (`ptr32` modules): region bases and all
+    /// offsets fit in an `i32`, so pointer values round-trip through
+    /// 32-bit arguments and still reach the region they name.
+    pub ptr32: bool,
 }
 
 impl Memory {
+    fn region_shift(&self) -> u32 {
+        if self.ptr32 { PTR32_REGION_SHIFT } else { 32 }
+    }
+    fn region_mask(&self) -> u64 {
+        (1 << self.region_shift()) - 1
+    }
+    /// Base address of region `index` (1 data, 2 stack, 3 heap, 4 functions).
+    fn region_base(&self, index: u64) -> u64 {
+        index << self.region_shift()
+    }
+    pub fn data_base(&self) -> u64 {
+        self.region_base(1)
+    }
+    pub fn stack_base(&self) -> u64 {
+        self.region_base(2)
+    }
+    pub fn heap_base(&self) -> u64 {
+        self.region_base(3)
+    }
+    pub fn func_base(&self) -> u64 {
+        self.region_base(4)
+    }
+    /// Width of a pointer in this memory's address space.
+    pub fn ptr_bytes(&self) -> u32 {
+        if self.ptr32 { 4 } else { 8 }
+    }
     fn region(&self, addr: u64) -> Option<&Vec<u8>> {
-        match addr >> 32 {
+        match addr >> self.region_shift() {
             1 => Some(&self.data),
             2 => Some(&self.stack),
             3 => Some(&self.heap),
@@ -200,7 +237,7 @@ impl Memory {
         }
     }
     fn region_mut(&mut self, addr: u64) -> Option<&mut Vec<u8>> {
-        match addr >> 32 {
+        match addr >> self.region_shift() {
             1 => Some(&mut self.data),
             2 => Some(&mut self.stack),
             3 => Some(&mut self.heap),
@@ -210,7 +247,7 @@ impl Memory {
     pub fn slice(&self, addr: u64, len: u64) -> Result<&[u8], Trap> {
         let oob = Trap::OutOfBounds { addr, size: len };
         let r = self.region(addr).ok_or_else(|| oob.clone())?;
-        let off = (addr & 0xffff_ffff) as usize;
+        let off = (addr & self.region_mask()) as usize;
         let end = off.checked_add(len as usize).ok_or_else(|| oob.clone())?;
         if end > r.len() || len > u32::MAX as u64 {
             return Err(oob);
@@ -219,8 +256,8 @@ impl Memory {
     }
     pub fn slice_mut(&mut self, addr: u64, len: u64) -> Result<&mut [u8], Trap> {
         let oob = Trap::OutOfBounds { addr, size: len };
+        let off = (addr & self.region_mask()) as usize;
         let r = self.region_mut(addr).ok_or_else(|| oob.clone())?;
-        let off = (addr & 0xffff_ffff) as usize;
         let end = off.checked_add(len as usize).ok_or_else(|| oob.clone())?;
         if end > r.len() || len > u32::MAX as u64 {
             return Err(oob);
@@ -268,7 +305,7 @@ impl Memory {
             .filter(|&end| end <= MAX_HEAP)
             .ok_or_else(|| Trap::Host("out of heap memory".into()))?;
         self.heap.resize(end, 0);
-        let addr = HEAP_BASE + off as u64;
+        let addr = self.heap_base() + off as u64;
         self.heap_sizes.insert(addr, size);
         Ok(addr)
     }
@@ -343,19 +380,20 @@ fn align_up(x: usize, a: usize) -> usize {
 
 impl<'m> Interpreter<'m> {
     pub fn new(module: &'m Module) -> Self {
-        let mut mem = Memory::default();
+        let mut mem = Memory { ptr32: module.decls.ptr_32, ..Default::default() };
+        let data_base = mem.data_base();
         // Lay out data objects.
         let mut data_addr = Vec::with_capacity(module.decls.datas.len());
         let mut top = 16usize;
         for d in &module.decls.datas {
             top = align_up(top, d.align as usize);
-            data_addr.push(DATA_BASE + top as u64);
+            data_addr.push(data_base + top as u64);
             let len = if d.linkage == Linkage::Import && d.bytes.is_empty() { 64 } else { d.bytes.len().max(1) };
             top += len;
         }
         mem.data = vec![0u8; top + 16];
         for (i, d) in module.decls.datas.iter().enumerate() {
-            let off = (data_addr[i] - DATA_BASE) as usize;
+            let off = (data_addr[i] - data_base) as usize;
             if d.kind != DataKind::Zeroed {
                 mem.data[off..off + d.bytes.len()].copy_from_slice(&d.bytes);
             }
@@ -376,7 +414,8 @@ impl<'m> Interpreter<'m> {
         for (i, d) in module.decls.datas.iter().enumerate() {
             for r in &d.relocs {
                 let target = it.symbol_addr(r.target).wrapping_add(r.addend as u64);
-                let _ = it.mem.write_uint(it.data_addr[i] + r.offset as u64, 8, target as u128);
+                let bytes = it.mem.ptr_bytes();
+                let _ = it.mem.write_uint(it.data_addr[i] + r.offset as u64, bytes, target as u128);
             }
         }
         it
@@ -391,13 +430,13 @@ impl<'m> Interpreter<'m> {
         self.hosts.insert(name.to_string(), Box::new(f));
     }
 
-    pub fn func_addr(f: FuncId) -> u64 {
-        FUNC_BASE + f.0 as u64 * FUNC_STRIDE
+    pub fn func_addr(&self, f: FuncId) -> u64 {
+        self.mem.func_base() + f.0 as u64 * FUNC_STRIDE
     }
 
     pub fn symbol_addr(&self, s: Symbol) -> u64 {
         match s {
-            Symbol::Func(f) => Self::func_addr(f),
+            Symbol::Func(f) => self.func_addr(f),
             Symbol::Data(d) => self.data_addr[d.index()],
         }
     }
@@ -405,7 +444,7 @@ impl<'m> Interpreter<'m> {
     /// Contents of a data object (as currently in memory).
     pub fn data_bytes(&self, d: DataId) -> &[u8] {
         let decl = &self.module.decls.datas[d.index()];
-        let off = (self.data_addr[d.index()] - DATA_BASE) as usize;
+        let off = (self.data_addr[d.index()] - self.mem.data_base()) as usize;
         &self.mem.data[off..off + decl.bytes.len()]
     }
 
@@ -517,10 +556,11 @@ impl<'m> Interpreter<'m> {
         }
         let frame_base = self.mem.stack.len();
         let mut top = frame_base;
+        let stack_base = self.mem.stack_base();
         let mut slot_addr = Vec::with_capacity(f.slots.len());
         for s in &f.slots {
             top = align_up(top, s.align as usize);
-            slot_addr.push(STACK_BASE + top as u64);
+            slot_addr.push(stack_base + top as u64);
             top += s.size as usize;
         }
         // Keep frames apart so off-by-one accesses are not silently absorbed.
@@ -547,7 +587,8 @@ impl<'m> Interpreter<'m> {
         // Expose optional scalar arguments in the same naturally aligned
         // eight-byte slots as a pointer-based va_list. Each invocation owns
         // this memory until exec releases the frame.
-        let variadic_start = STACK_BASE + self.mem.stack.len() as u64;
+        let stack_base = self.mem.stack_base();
+        let variadic_start = stack_base + self.mem.stack.len() as u64;
         for &arg in &args[params.len()..] {
             let size = arg.ty.bytes().max(8) as usize;
             let at = align_up(self.mem.stack.len(), size);
@@ -555,7 +596,7 @@ impl<'m> Interpreter<'m> {
                 return Err(Trap::StackOverflow);
             }
             self.mem.stack.resize(at + size, 0);
-            self.mem.store(arg, STACK_BASE + at as u64)?;
+            self.mem.store(arg, stack_base + at as u64)?;
         }
         for ((&p, a), param) in params.iter().zip(args).zip(&f.sig.params) {
             regs[p.index()] = if let ArgPurpose::ByVal { size, align } = param.purpose {
@@ -564,7 +605,7 @@ impl<'m> Interpreter<'m> {
                 let bytes = self.mem.slice(a.bits as u64, u64::from(size))?.to_vec();
                 self.mem.stack.resize(end, 0);
                 self.mem.stack[at..end].copy_from_slice(&bytes);
-                [u128::from(STACK_BASE + at as u64), 0]
+                [u128::from(stack_base + at as u64), 0]
             } else {
                 let v = Val::from_pair(f.value_type(p), [a.bits, a.hi]);
                 [v.bits, v.hi]
@@ -743,8 +784,9 @@ impl<'m> Interpreter<'m> {
                     }
                     InstData::CallIndirect { callee, args, .. } => {
                         let addr = get!(callee) as u64;
-                        let id = if addr >= FUNC_BASE && (addr - FUNC_BASE).is_multiple_of(FUNC_STRIDE) {
-                            let i = (addr - FUNC_BASE) / FUNC_STRIDE;
+                        let func_base = self.mem.func_base();
+                        let id = if addr >= func_base && (addr - func_base).is_multiple_of(FUNC_STRIDE) {
+                            let i = (addr - func_base) / FUNC_STRIDE;
                             if (i as usize) < self.module.decls.funcs.len() { Some(FuncId(i as u32)) } else { None }
                         } else {
                             None
