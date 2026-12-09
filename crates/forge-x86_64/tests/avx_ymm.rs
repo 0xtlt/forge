@@ -57,7 +57,7 @@ fn disasm_x86_64(tag: &str, code: &[u8]) -> Option<String> {
     if !od.status.success() {
         return None;
     }
-    Some(String::from_utf8_lossy(&od.stdout).into_owned())
+    Some(String::from_utf8_lossy(&od.stdout).to_ascii_lowercase())
 }
 
 fn count_vzeroupper(code: &[u8]) -> usize {
