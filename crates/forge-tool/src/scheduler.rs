@@ -183,11 +183,12 @@ impl Pool {
 
     /// Does not wait.
     fn try_acquire(&self) -> io::Result<Option<Slot>> {
-        let count = self.open.as_ref().map_or(self.n, |open| open.len());
-        for i in 0..count {
+        for i in 0..self.n {
             let handle = match &self.open {
-                Some(open) => open[i].clone(),
-                None => self.handle(self.n - 1 - i)?,
+                // The files kept open are the highest slots: a lower slot is
+                // opened only when it is needed.
+                Some(open) if i < open.len() => open[i].clone(),
+                _ => self.handle(self.n - 1 - i)?,
             };
             if let Some(slot) = handle.try_lock()? {
                 // Whatever a dead holder left is overwritten.
@@ -2094,6 +2095,19 @@ mod tests {
         #[cfg(unix)]
         assert_eq!(scheduler.machine.holders(), [std::process::id()]);
         drop((_slot, build));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_pool_kept_open_uses_every_slot() {
+        let dir = crate::store::test_dir("scheduler-open-all");
+        fs::create_dir_all(dir.join("slots")).unwrap();
+        // More slots than files are kept open: the others are opened on demand.
+        let n = KEPT_OPEN + 4;
+        let scheduler = Scheduler::new(&dir, n, None).kept_open().unwrap();
+        let held: Vec<_> = std::iter::from_fn(|| scheduler.try_acquire().unwrap()).collect();
+        assert_eq!(held.len(), n, "a kept-open pool stopped at {} of {n} slots", held.len());
+        drop(held);
         fs::remove_dir_all(dir).unwrap();
     }
 
