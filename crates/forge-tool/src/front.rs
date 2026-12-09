@@ -832,6 +832,43 @@ pub(super) fn proxy(tool: &str) -> PathBuf {
     if p.exists() { p } else { PathBuf::from(tool) }
 }
 
+/// The cargo that commands without compilation receive.
+fn pass_through_cargo() -> PathBuf {
+    std::env::var_os("FORGE_CARGO")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| proxy("cargo"))
+}
+
+/// Whether `a` and `b` are the same program: one file, or copies of it
+/// (rustup's proxies are hard links or copies of `rustup`).
+pub(crate) fn same_program(a: &Path, b: &Path) -> bool {
+    if let (Ok(ca), Ok(cb)) = (a.canonicalize(), b.canonicalize())
+        && ca == cb
+    {
+        return true;
+    }
+    let (Ok(ma), Ok(mb)) = (std::fs::metadata(a), std::fs::metadata(b)) else { return false };
+    ma.len() == mb.len() && std::fs::read(a).ok().is_some_and(|da| std::fs::read(b).ok().is_some_and(|db| da == db))
+}
+
+/// Whether pass-through selected a real file other than rustup's proxy.
+fn non_proxy_cargo(pass_through: &Path) -> bool {
+    pass_through.is_file() && !same_program(pass_through, &proxy("rustup"))
+}
+
+/// Explain the split without changing which cargo either kind of command runs.
+fn cargo_notice(compiling: &Path, pass_through: &Path) -> Option<String> {
+    if !non_proxy_cargo(pass_through) || same_program(pass_through, compiling) {
+        return None;
+    }
+    Some(format!(
+        "compiling commands use {}; pass-through commands use {}",
+        compiling.display(),
+        pass_through.display()
+    ))
+}
+
 /// One line printed by `xcrun <args>`, an existing absolute path.
 pub(super) fn xcrun(args: &[&str]) -> Option<String> {
     let out = Command::new("/usr/bin/xcrun").args(args).stderr(Stdio::null()).output().ok()?;
@@ -2384,10 +2421,15 @@ pub fn cargo_with(args: &[String], timings_log: Option<&Path>) -> i32 {
         // Nothing to accelerate: this is exactly `cargo <args>`.
         // (With every argument as given: `--llvm` may mean something to a
         // third-party subcommand.)
-        let cargo_bin = std::env::var_os("FORGE_CARGO")
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
-            .unwrap_or_else(|| proxy("cargo"));
+        let cargo_bin = pass_through_cargo();
+        if !parsed.quiet && non_proxy_cargo(&cargo_bin) {
+            let dir = invocation_dir(&parsed);
+            if let Ok(tc) = find_toolchain_in(parsed.toolchain.as_deref(), &dir)
+                && let Some(notice) = cargo_notice(tc.cargo(), &cargo_bin)
+            {
+                eprintln!("forge: {notice}");
+            }
+        }
         let mut cmd = Command::new(cargo_bin);
         if offline_mode() && std::env::var_os("CARGO_NET_OFFLINE").is_none() {
             cmd.env("CARGO_NET_OFFLINE", "true");
@@ -4110,6 +4152,11 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, install_bins: bool) -> CargoRun
             return CargoRun { code: 101, stdout: String::new(), rustc_version: String::new() };
         }
     };
+    if !parsed.quiet
+        && let Some(notice) = cargo_notice(tc.cargo(), &pass_through_cargo())
+    {
+        note(&notice);
+    }
     let (budget, jobs) = match power_plan(parsed, &tc) {
         Ok(plan) => plan,
         Err(e) => {
