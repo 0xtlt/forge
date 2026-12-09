@@ -5603,6 +5603,9 @@ pub fn setup_cmd(args: &[String]) -> i32 {
             explicit.push(PathBuf::from(path));
         } else if let Some(path) = arg.strip_prefix("--backend=") {
             explicit.push(PathBuf::from(path));
+        } else if arg == "-h" || arg == "--help" {
+            println!("usage: forge setup [--backend PATH/{PLUGIN}]");
+            return 0;
         } else {
             eprintln!("usage: forge setup [--backend PATH/{PLUGIN}]");
             return 2;
@@ -5834,6 +5837,14 @@ fn install_binary(source: &Path, dest: &Path) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn setup_help_is_not_an_unknown_argument() {
+        for help in ["--help", "-h"] {
+            assert_eq!(setup_cmd(&[help.to_string()]), 0, "{help}");
+        }
+        assert_eq!(setup_cmd(&["--bogus".to_string()]), 2);
+    }
 
     /// A Rust-only build has no C/C++ object cache: once the store's
     /// collection has run, the next build starts none, rather than one for
