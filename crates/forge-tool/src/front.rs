@@ -1125,11 +1125,16 @@ fn find_rustup_toolchain(rustup_home: &Path, selected: Option<(&str, Source)>, p
         if let Some(tc) = plugin_for_release(rustup_home, plugins, &tc) {
             return Ok(tc);
         }
+        // No compatible plugin for the project's toolchain: keep that
+        // toolchain and let `choose_backend` use the documented LLVM
+        // fallback, rather than silently compiling with an older frontend.
+        return Ok(tc);
     }
     // Rustup's default toolchain when one of our plugins matches it. If the
     // default is floating (`stable`/`nightly`) and the matching plugin's
     // pinned toolchain is also installed, prefer the pinned one so a
-    // concurrent `rustup update` cannot shift it.
+    // concurrent `rustup update` cannot shift it. Without a compatible
+    // same-release plugin, keep the default for the LLVM fallback below.
     if let Some(default) = rustup_default_toolchain(rustup_home)
         && let Some(tc) = direct(&default, Source::Default)
     {
@@ -1149,6 +1154,9 @@ fn find_rustup_toolchain(rustup_home: &Path, selected: Option<(&str, Source)>, p
         if let Some(tc) = plugin_for_release(rustup_home, plugins, &tc) {
             return Ok(tc);
         }
+        // As above for a project pin: the selected default is the frontend
+        // the user asked for. An older plugin's toolchain is not a substitute.
+        return Ok(tc);
     }
     // Only if it is installed (no rustup, which would install it): the
     // plugin's rustc stays there when `rustup update` replaces `nightly`/`stable`.
@@ -1181,8 +1189,15 @@ fn find_rustup_toolchain(rustup_home: &Path, selected: Option<(&str, Source)>, p
 fn plugin_for_release(rustup_home: &Path, plugins: &[PathBuf], wanted: &Toolchain) -> Option<Toolchain> {
     let release = wanted.release()?;
     plugins.iter().find_map(|plugin| {
-        let name = Marker::read(plugin).filter(|m| !m.foreign()).and_then(|m| m.toolchain)?;
-        let tc = toolchain_dirs(rustup_home, &name).iter().find_map(|dir| Toolchain::in_dir(dir, Source::Release))?;
+        let tc = Marker::read(plugin)
+            .filter(|m| !m.foreign())
+            .and_then(|m| m.toolchain)
+            .and_then(|name| toolchain_dirs(rustup_home, &name).iter().find_map(|dir| Toolchain::in_dir(dir, Source::Release)))
+            // A marker can be absent or its pinned toolchain removed while
+            // the plugin and a compatible same-release toolchain remain.
+            .or_else(|| plugin_driver(plugin).and_then(|driver| toolchain_with_driver(rustup_home, &driver)))?;
+        let mut tc = tc;
+        tc.source = Source::Release;
         (tc.release() == Some(release) && plugin_mismatch(plugin, &tc).is_none()).then_some(tc)
     })
 }
@@ -5551,16 +5566,28 @@ mod tests {
         };
         let stable = install(None, &stable, "stable");
         let nightly = install(Some("nightly-2026-11-13"), &plugin, "nightly-2026-11-13");
-        // No plugin for the default's release: the marker's toolchain, as before.
+        // No plugin for the default's release: keep the selected nightly;
+        // the stable marker must not move the build to an older frontend.
         let alone = find_rustup_toolchain(&home, None, std::slice::from_ref(&stable), None).unwrap();
-        assert_eq!(alone.name().as_deref(), Some("stable"));
+        assert_eq!((alone.source, alone.name().as_deref()), (Source::Default, Some("nightly")));
         // A plugin for the same release: not the older stable one.
         let closest = find_rustup_toolchain(&home, None, &[stable.clone(), nightly.clone()], None).unwrap();
         assert_eq!((closest.source, closest.name().as_deref()), (Source::Release, Some("nightly-2026-11-13")));
         // A project pin asking for that release gets it too, over rustup's exact match.
         fs::write(home.join("settings.toml"), "default_toolchain = \"stable\"\n").unwrap();
-        let pinned = find_rustup_toolchain(&home, None, &[stable, nightly], Some("nightly")).unwrap();
+        let pinned = find_rustup_toolchain(&home, None, &[stable.clone(), nightly.clone()], Some("nightly")).unwrap();
         assert_eq!((pinned.source, pinned.name().as_deref()), (Source::Release, Some("nightly-2026-11-13")));
+        // A bundled plugin whose pinned toolchain is not installed (or whose
+        // marker is absent) is not usable. Keep the requested nightly and
+        // use the documented LLVM fallback rather than an older frontend.
+        fs::remove_dir_all(home.join("toolchains").join(format!("nightly-2026-11-13-{HOST_TARGET}"))).unwrap();
+        // A real plugin also names its rustc_driver, so it cannot be
+        // mistaken for a compatible unmarked plugin after the marker is gone.
+        fs::write(&nightly, b"rustc_driver-x \0@rpath/librustc_driver-0123456789abcdef.dylib\0").unwrap();
+        fs::remove_file(version_marker(&nightly)).unwrap();
+        fs::write(home.join("settings.toml"), "default_toolchain = \"nightly\"\n").unwrap();
+        let requested = find_rustup_toolchain(&home, None, &[stable, nightly], None).unwrap();
+        assert_eq!((requested.source, requested.name().as_deref()), (Source::Default, Some("nightly")));
         fs::remove_dir_all(home).unwrap();
     }
 
