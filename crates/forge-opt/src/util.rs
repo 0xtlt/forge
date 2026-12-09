@@ -8,11 +8,12 @@ use forge_ir::*;
 use smallvec::SmallVec;
 
 /// Whether `callee` is an in-place x86-64 inline assembly call
-/// (`forge_x86_64::X86_ASM_PREFIX`), which can depend on its frame/`[rip]`
-/// position and requires literal `SymbolAddr` operands for `sym` relocations.
+/// (`forge_ir::x86_intrinsic::X86_ASM_PREFIX`), which can depend on its
+/// frame/`[rip]` position and requires literal `SymbolAddr` operands for `sym`
+/// relocations.
 #[inline]
 pub(crate) fn is_inline_asm_call(decls: &ModuleDecls, callee: FuncId) -> bool {
-    decls.func(callee).name.starts_with("__forge_x86_asm_")
+    decls.func(callee).name.starts_with(forge_ir::x86_intrinsic::X86_ASM_PREFIX)
 }
 
 /// Whether `d` is a pure register-to-register backend instruction intrinsic
@@ -20,95 +21,7 @@ pub(crate) fn is_inline_asm_call(decls: &ModuleDecls, callee: FuncId) -> bool {
 /// control flow, or call-clobber overhead).
 #[inline]
 pub(crate) fn is_pure_backend_intrinsic(d: &FuncDecl) -> bool {
-    if d.linkage != Linkage::Import {
-        return false;
-    }
-    let Some(rest) = d.name.strip_prefix("__forge_x86_") else {
-        return false;
-    };
-    matches!(
-        rest,
-        "pshufb"
-            | "pmulhw"
-            | "pmulhuw"
-            | "pmaddubsw"
-            | "psignb"
-            | "psignw"
-            | "psignd"
-            | "pmulhrsw"
-            | "packusdw"
-            | "phminposuw"
-            | "minps"
-            | "maxps"
-            | "minss"
-            | "maxss"
-            | "minpd"
-            | "maxpd"
-            | "minsd"
-            | "maxsd"
-            | "rcpps"
-            | "rcpss"
-            | "rsqrtps"
-            | "rsqrtss"
-            | "cvtps2dq"
-            | "cvttps2dq"
-            | "cvtpd2dq"
-            | "cvttpd2dq"
-            | "cvtss2si"
-            | "cvttss2si"
-            | "cvtss2si64"
-            | "cvttss2si64"
-            | "cvtsd2si"
-            | "cvttsd2si"
-            | "cvtsd2si64"
-            | "cvttsd2si64"
-            | "psllw"
-            | "pslld"
-            | "psllq"
-            | "psrlw"
-            | "psrld"
-            | "psrlq"
-            | "psraw"
-            | "psrad"
-            | "aesenc"
-            | "aesenclast"
-            | "aesdec"
-            | "aesdeclast"
-            | "aesimc"
-            | "sha1nexte"
-            | "sha1msg1"
-            | "sha1msg2"
-            | "sha256msg1"
-            | "sha256msg2"
-            | "sha256rnds2"
-            | "crc32_8"
-            | "crc32_16"
-            | "crc32_32"
-            | "crc32_64"
-            | "bextr_32"
-            | "bextr_64"
-            | "bzhi_32"
-            | "bzhi_64"
-            | "pdep_32"
-            | "pdep_64"
-            | "pext_32"
-            | "pext_64"
-    ) || rest.starts_with("pclmulqdq_")
-        || rest.starts_with("aeskeygenassist_")
-        || rest.starts_with("sha1rnds4_")
-        || rest.starts_with("roundps_")
-        || rest.starts_with("roundpd_")
-        || rest.starts_with("roundss_")
-        || rest.starts_with("roundsd_")
-        || rest.starts_with("insertps_")
-        || rest.starts_with("dpps_")
-        || rest.starts_with("dppd_")
-        || rest.starts_with("mpsadbw_")
-        || rest.starts_with("cmpps_")
-        || rest.starts_with("cmpss_")
-        || rest.starts_with("cmppd_")
-        || rest.starts_with("cmpsd_")
-        || rest.starts_with("avx2_")
+    d.linkage == Linkage::Import && forge_ir::x86_intrinsic::is_pure_x86_intrinsic(&d.name)
 }
 
 /// Whether every use of a slot address in this block (or outlined suffix)
@@ -1564,6 +1477,39 @@ block2: cold
         assert_eq!(f.list(args), [p]);
         assert_eq!(f.values[c.index()].def, ValueDef::Alias(a));
         assert!(find_aliased_operand(&f).is_none());
+    }
+
+    #[test]
+    fn pure_backend_intrinsic_agrees_with_x86_registry() {
+        use forge_ir::x86_intrinsic::{X86ImmKind, X86_INTRINSICS, X86_INTRINSIC_PREFIX};
+
+        for entry in X86_INTRINSICS {
+            let sym = match entry.imm {
+                X86ImmKind::None => format!("{X86_INTRINSIC_PREFIX}{}", entry.name),
+                X86ImmKind::U8 | X86ImmKind::U8Below(_) => format!("{X86_INTRINSIC_PREFIX}{}_0", entry.name),
+            };
+            let mut decls = ModuleDecls::default();
+            let id = decls.declare_func(&sym, Signature::new(&[], &[]), Linkage::Import);
+            assert_eq!(
+                is_pure_backend_intrinsic(decls.func(id)),
+                entry.pure,
+                "purity mismatch for `{sym}`"
+            );
+
+            let local_id = decls.declare_func(&format!("{sym}_local"), Signature::new(&[], &[]), Linkage::Local);
+            assert!(!is_pure_backend_intrinsic(decls.func(local_id)));
+        }
+
+        // Local/exported definitions with the exact same name are not backend intrinsics.
+        let mut decls = ModuleDecls::default();
+        let exported = decls.declare_func("__forge_x86_pshufb", Signature::new(&[], &[]), Linkage::Export);
+        assert!(!is_pure_backend_intrinsic(decls.func(exported)));
+
+        // Inline asm and out-of-range immediates must never be classified as pure.
+        for sym in ["__forge_x86_asm_90", "__forge_x86_cmpps_8", "__forge_x86_sha1rnds4_4", "__forge_x86_avx2_bogus"] {
+            let id = decls.declare_func(sym, Signature::new(&[], &[]), Linkage::Import);
+            assert!(!is_pure_backend_intrinsic(decls.func(id)), "`{sym}` must not be pure");
+        }
     }
 
     #[test]
