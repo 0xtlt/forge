@@ -29,7 +29,7 @@ struct RecordedRequest {
 enum ServerBehavior {
     Normal,
     /// Tamper with the decompressed bytes of every blob GET (preserving exact
-    /// size & valid LZ4 framing) so only BLAKE3 verification catches it.
+    /// size & valid zstd framing) so only BLAKE3 verification catches it.
     TamperBlobs,
     /// Return a fixed HTTP status (e.g. 503 or 403) for every request.
     ForceStatus(u16),
@@ -187,7 +187,7 @@ fn handle_http_connection(mut stream: TcpStream, state: &Arc<Mutex<MockS3State>>
         body.truncate(content_len);
     }
 
-    let (status, reason, resp_body) = {
+    let (status, reason, resp_body, head_content_len, extra_headers) = {
         let mut st = state.lock().unwrap();
         st.requests.push(RecordedRequest {
             method: method.clone(),
@@ -195,8 +195,13 @@ fn handle_http_connection(mut stream: TcpStream, state: &Arc<Mutex<MockS3State>>
             headers: headers.clone(),
         });
 
+        let (req_path, query) = match path.split_once('?') {
+            Some((p, q)) => (p, q),
+            None => (path.as_str(), ""),
+        };
+
         match st.behavior {
-            ServerBehavior::ForceStatus(code) => (code, status_reason(code), Vec::new()),
+            ServerBehavior::ForceStatus(code) => (code, status_reason(code), Vec::new(), None, String::new()),
             ServerBehavior::Normal | ServerBehavior::TamperBlobs | ServerBehavior::ForbiddenOnMissingKey => {
                 let auth_ok = !st.require_auth
                     || headers.get("authorization").is_some_and(|a| {
@@ -217,28 +222,38 @@ fn handle_http_connection(mut stream: TcpStream, state: &Arc<Mutex<MockS3State>>
                         403,
                         "Forbidden",
                         b"<Error><Code>AccessDenied</Code></Error>".to_vec(),
+                        None,
+                        String::new(),
                     )
                 } else {
                     let bucket_root = format!("/{TEST_BUCKET}");
-                    if path == bucket_root || path == format!("{bucket_root}/") {
+                    if req_path == bucket_root || req_path == format!("{bucket_root}/") {
                         if method == "HEAD" {
-                            (200, "OK", Vec::new())
+                            (200, "OK", Vec::new(), None, String::new())
+                        } else if method == "GET" && query.contains("list-type=2") {
+                            let xml = format!(
+                                "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
+                                 <ListBucketResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">\
+                                 <Name>{TEST_BUCKET}</Name><KeyCount>0</KeyCount><MaxKeys>1000</MaxKeys>\
+                                 <IsTruncated>false</IsTruncated></ListBucketResult>"
+                            );
+                            (200, "OK", xml.into_bytes(), None, "Content-Type: application/xml\r\n".to_string())
                         } else {
-                            (405, "Method Not Allowed", Vec::new())
+                            (405, "Method Not Allowed", Vec::new(), None, String::new())
                         }
-                    } else if let Some(key) = path.strip_prefix(&format!("{bucket_root}/")) {
+                    } else if let Some(key) = req_path.strip_prefix(&format!("{bucket_root}/")) {
                         match method.as_str() {
                             "PUT" => {
                                 st.objects.insert(key.to_string(), body);
-                                (200, "OK", Vec::new())
+                                (200, "OK", Vec::new(), None, "ETag: \"mock-etag\"\r\n".to_string())
                             }
                             "HEAD" => {
-                                if st.objects.contains_key(key) {
-                                    (200, "OK", Vec::new())
+                                if let Some(data) = st.objects.get(key) {
+                                    (200, "OK", Vec::new(), Some(data.len()), "ETag: \"mock-etag\"\r\n".to_string())
                                 } else if st.behavior == ServerBehavior::ForbiddenOnMissingKey {
-                                    (403, "Forbidden", Vec::new())
+                                    (403, "Forbidden", Vec::new(), None, String::new())
                                 } else {
-                                    (404, "Not Found", Vec::new())
+                                    (404, "Not Found", Vec::new(), None, String::new())
                                 }
                             }
                             "GET" => match st.objects.get(key) {
@@ -247,32 +262,37 @@ fn handle_http_connection(mut stream: TcpStream, state: &Arc<Mutex<MockS3State>>
                                         && key.contains("/v2/blobs/")
                                     {
                                         // Decompress, flip 1 bit while keeping identical length, and re-compress.
-                                        let mut plain = lz4_flex::block::decompress_size_prepended(data)
-                                            .expect("valid lz4 blob in mock S3");
+                                        let mut plain = zstd::stream::decode_all(data.as_slice())
+                                            .expect("valid zstd blob in mock S3");
                                         if let Some(first) = plain.first_mut() {
                                             *first ^= 0xff;
                                         } else {
                                             plain.push(0x42);
                                         }
-                                        let tampered = lz4_flex::block::compress_prepend_size(&plain);
-                                        (200, "OK", tampered)
+                                        let tampered = zstd::bulk::compress(&plain, 3)
+                                            .expect("re-compress tampered blob");
+                                        (200, "OK", tampered, None, "ETag: \"mock-etag\"\r\n".to_string())
                                     } else {
-                                        (200, "OK", data.clone())
+                                        (200, "OK", data.clone(), None, "ETag: \"mock-etag\"\r\n".to_string())
                                     }
                                 }
                                 None => (
                                     404,
                                     "Not Found",
                                     b"<Error><Code>NoSuchKey</Code></Error>".to_vec(),
+                                    None,
+                                    String::new(),
                                 ),
                             },
-                            _ => (405, "Method Not Allowed", Vec::new()),
+                            _ => (405, "Method Not Allowed", Vec::new(), None, String::new()),
                         }
                     } else {
                         (
                             404,
                             "Not Found",
                             b"<Error><Code>NoSuchBucket</Code></Error>".to_vec(),
+                            None,
+                            String::new(),
                         )
                     }
                 }
@@ -280,9 +300,9 @@ fn handle_http_connection(mut stream: TcpStream, state: &Arc<Mutex<MockS3State>>
         }
     };
 
-    let wire_len = resp_body.len();
+    let wire_len = head_content_len.unwrap_or(resp_body.len());
     let header_bytes = format!(
-        "HTTP/1.1 {status} {reason}\r\nContent-Length: {wire_len}\r\nConnection: close\r\n\r\n"
+        "HTTP/1.1 {status} {reason}\r\n{extra_headers}Content-Length: {wire_len}\r\nConnection: close\r\n\r\n"
     );
     stream.write_all(header_bytes.as_bytes())?;
     if method != "HEAD" && !resp_body.is_empty() {
@@ -372,6 +392,18 @@ fn forge_cmd(home: &Path, cwd: &Path) -> Command {
         .env_remove("AWS_SESSION_TOKEN")
         .env_remove("AWS_REGION")
         .env_remove("AWS_DEFAULT_REGION")
+        .env_remove("AWS_PROFILE")
+        .env_remove("AWS_DEFAULT_PROFILE")
+        .env_remove("AWS_WEB_IDENTITY_TOKEN_FILE")
+        .env_remove("AWS_ROLE_ARN")
+        .env_remove("AWS_CONTAINER_CREDENTIALS_RELATIVE_URI")
+        .env_remove("AWS_CONTAINER_CREDENTIALS_FULL_URI")
+        .env_remove("AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE")
+        .env_remove("AWS_METADATA_ENDPOINT")
+        .env_remove("AWS_EC2_METADATA_DISABLED")
+        .env_remove("AWS_EXECUTION_ENV")
+        .env_remove("AWS_SKIP_SIGNATURE")
+        .env("AWS_SHARED_CREDENTIALS_FILE", home.join("no-aws-credentials"))
         .env_remove("RUSTFLAGS")
         .env_remove("CARGO_ENCODED_RUSTFLAGS")
         .env_remove("CARGO_TARGET_DIR")
@@ -411,11 +443,15 @@ fn s3_check_and_status_cli_verify_connection_and_never_leak_secrets() {
     assert!(!text.contains(TEST_TOKEN), "session token leaked: {text}");
     assert!(!text.contains(TEST_AKID), "access key id leaked: {text}");
 
-    // Verify server received signed HEAD on bucket root + missing-key probe with x-amz-security-token.
+    // Verify server received signed ListObjectsV2 check + missing-key HEAD probe with x-amz-security-token.
     let reqs = server.requests();
-    assert_eq!(reqs.len(), 2, "expected bucket HEAD + missing-key HEAD, got: {reqs:?}");
-    assert_eq!(reqs[0].method, "HEAD");
-    assert_eq!(reqs[0].path, format!("/{TEST_BUCKET}"));
+    assert_eq!(reqs.len(), 2, "expected bucket LIST + missing-key HEAD, got: {reqs:?}");
+    assert_eq!(reqs[0].method, "GET");
+    assert!(
+        reqs[0].path.starts_with(&format!("/{TEST_BUCKET}?")) && reqs[0].path.contains("list-type=2"),
+        "expected ListObjectsV2 probe, got: {}",
+        reqs[0].path
+    );
     assert_eq!(reqs[0].headers.get("x-amz-security-token").map(String::as_str), Some(TEST_TOKEN));
     assert_eq!(reqs[1].method, "HEAD");
     assert_eq!(reqs[1].path, format!("/{TEST_BUCKET}/{TEST_PREFIX}/v2/.forge-s3-check-missing"));
@@ -656,11 +692,11 @@ mod e2e_builds {
             .collect();
         let first_unit_put = put_paths
             .iter()
-            .position(|p| p.contains("/v2/units/") && p.ends_with(".json.lz4"))
+            .position(|p| p.contains("/v2/units/") && p.ends_with(".json.zst"))
             .unwrap_or_else(|| panic!("expected a unit manifest PUT, got: {put_paths:?}"));
         let last_blob_put = put_paths
             .iter()
-            .rposition(|p| p.contains("/v2/blobs/") && p.ends_with(".lz4"))
+            .rposition(|p| p.contains("/v2/blobs/") && p.ends_with(".zst"))
             .unwrap_or_else(|| panic!("expected at least one blob PUT, got: {put_paths:?}"));
         assert!(
             last_blob_put < first_unit_put,

@@ -5138,11 +5138,7 @@ fn store_s3_cmd(args: &[String]) -> i32 {
     } else {
         "read-only (no credentials)"
     };
-    let creds = match &cfg.credentials {
-        Some(c) if c.session_token.is_some() => format!("yes ({}, with session token)", c.source.label()),
-        Some(c) => format!("yes ({})", c.source.label()),
-        None => "no (unsigned / public-read)".to_string(),
-    };
+    let creds = cfg.auth.describe();
     println!("bucket           {}", cfg.bucket);
     println!("region           {}", cfg.region);
     println!("endpoint         {endpoint_label}");
@@ -5153,7 +5149,7 @@ fn store_s3_cmd(args: &[String]) -> i32 {
     println!("timeout          {}s", cfg.timeout_secs);
 
     let client = crate::s3::S3Client::new(cfg);
-    match client.head_bucket() {
+    match client.check_bucket() {
         Ok(code @ 200..=299) => {
             let readiness = if !client.is_read_only() {
                 "read-write ready"
@@ -5188,24 +5184,28 @@ fn store_s3_cmd(args: &[String]) -> i32 {
                 }
             }
         }
+        Ok(401) => {
+            eprintln!("forge: S3 bucket check returned HTTP 401 Unauthorized (check credentials)");
+            1
+        }
         Ok(403) => {
             eprintln!(
-                "forge: S3 HEAD bucket returned HTTP 403 Forbidden (check credentials, region, or s3:ListBucket permission)"
+                "forge: S3 bucket check returned HTTP 403 Forbidden (check credentials, region, or s3:ListBucket permission)"
             );
             1
         }
         Ok(404) => {
-            eprintln!("forge: S3 HEAD bucket returned HTTP 404 Not Found (bucket does not exist)");
+            eprintln!("forge: S3 bucket check returned HTTP 404 Not Found (bucket does not exist)");
             1
         }
         Ok(code @ (301 | 307)) => {
             eprintln!(
-                "forge: S3 HEAD bucket returned HTTP {code} redirect (check region or custom endpoint)"
+                "forge: S3 bucket check returned HTTP {code} redirect (check region or custom endpoint)"
             );
             1
         }
         Ok(code) => {
-            eprintln!("forge: S3 HEAD bucket returned HTTP {code}");
+            eprintln!("forge: S3 bucket check returned HTTP {code}");
             1
         }
         Err(e) => {
@@ -5274,7 +5274,7 @@ pub fn store_cmd(args: &[String]) -> i32 {
                 Ok(Some(s3)) => {
                     let ep = s3.endpoint_raw.as_deref().unwrap_or("AWS S3");
                     let mode = if s3.is_read_only() { "read-only" } else { "read-write" };
-                    let creds = if s3.credentials.is_some() { "yes" } else { "no" };
+                    let creds = if s3.has_credentials() { "yes" } else { "no" };
                     println!(
                         "remote S3        {} (region {}, {}, {}, credentials: {})",
                         s3.display_uri(),

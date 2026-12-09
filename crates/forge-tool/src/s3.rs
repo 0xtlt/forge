@@ -1,13 +1,13 @@
 //! Native S3-compatible remote build cache (L2 store).
 //!
-//! Uses Forge's own SHA-256 implementation (`crate::sha256`) for HMAC-SHA256
-//! and AWS Signature Version 4 (`AWS4-HMAC-SHA256`), and invokes the system
-//! `curl` (`curl.exe` on Windows) with `--config -` over stdin so credentials,
-//! `Authorization` headers, and session tokens never appear in process `argv`.
+//! Uses Apache Arrow's [`object_store`] (`aws` feature, pure-Rust `rustls` TLS)
+//! over a lazily initialized `tokio` runtime so there is zero startup or
+//! runtime overhead when S3 remote caching is not configured and no external
+//! `curl` binary is required.
 //!
 //! Bucket layout (under optional `<prefix>/`):
-//! - Unit manifests: `<prefix>/v2/units/<aa>/<unit_key>.json.lz4`
-//! - Content-addressed blobs: `<prefix>/v2/blobs/<aa>/<blob_blake3>.lz4`
+//! - Unit manifests: `<prefix>/v2/units/<aa>/<unit_key>.json.zst`
+//! - Content-addressed blobs: `<prefix>/v2/blobs/<aa>/<blob_blake3>.zst`
 
 use std::collections::{BTreeMap, HashSet};
 use std::fmt::{self, Write as _};
@@ -15,21 +15,27 @@ use std::fs;
 use std::io::{Read, Write as _};
 use std::net::Ipv6Addr;
 use std::path::{Component, Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::process::Command;
+use std::sync::OnceLock;
+use std::time::Duration;
 
+use futures_util::StreamExt;
+use object_store::aws::{AmazonS3, AmazonS3Builder, AmazonS3ConfigKey};
+use object_store::path::Path as ObjectPath;
+use object_store::{BackoffConfig, ClientOptions, ObjectStore, ObjectStoreExt, PutPayload, RetryConfig};
 use serde_json::{Value, json};
 
-use crate::private_tmp::PrivateDir;
+use crate::hash;
 use crate::store::{self, Manifest, Output};
-use crate::{hash, sha256};
 
-/// Default request timeout for S3 operations (seconds).
+/// Default request stall timeout for S3 operations (seconds).
 pub const DEFAULT_TIMEOUT_SECS: u64 = 30;
 /// Upper bound for configured S3 request timeout (seconds).
 pub const MAX_TIMEOUT_SECS: u64 = 600;
 /// Default AWS region when neither config nor environment specifies one.
 pub const DEFAULT_REGION: &str = "us-east-1";
+/// Zstandard compression level used for remote unit manifests and blobs.
+pub const ZSTD_LEVEL: i32 = 3;
 
 /// Hard upper bound on decompressed unit manifest JSON size (8 MiB).
 pub const MAX_MANIFEST_DECOMPRESSED: usize = 8 << 20;
@@ -40,13 +46,15 @@ pub const MAX_BLOB_DECOMPRESSED: usize = 512 << 20;
 /// Hard upper bound on compressed blob download size (520 MiB).
 pub const MAX_BLOB_COMPRESSED: u64 = 520 << 20;
 
+/// Compressed payload size above which uploads switch to S3 multipart upload.
+const MULTIPART_THRESHOLD: usize = 16 << 20;
+/// Part size for S3 multipart uploads (8 MiB, above S3's 5 MiB minimum).
+const MULTIPART_CHUNK_SIZE: usize = 8 << 20;
+
 /// Schema identifier embedded in remote v2 unit manifest JSON payloads.
 const REMOTE_MANIFEST_SCHEMA: &str = "forge-unit-manifest";
 /// Version number embedded in remote v2 unit manifest JSON payloads.
 const REMOTE_MANIFEST_VERSION: u64 = 2;
-
-/// SHA-256 hex digest of an empty payload (`""`).
-const EMPTY_PAYLOAD_SHA256: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
 
 /// Keys that must never appear in `$FORGE_HOME/config.toml` under `[store.s3]`.
 const FORBIDDEN_SECRET_KEYS: &[&str] = &[
@@ -65,7 +73,8 @@ const FORBIDDEN_SECRET_KEYS: &[&str] = &[
 /// Persistent `[store.s3]` configuration stored in `$FORGE_HOME/config.toml`.
 ///
 /// Credentials are intentionally excluded from this struct and are rejected if
-/// present in `config.toml`; pass them via environment variables only.
+/// present in `config.toml`; supply them via environment variables or the
+/// standard AWS credential chain.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct S3StoreConfig {
     pub bucket: Option<String>,
@@ -95,7 +104,7 @@ impl S3StoreConfig {
         for (key, item) in table.iter() {
             if FORBIDDEN_SECRET_KEYS.iter().any(|k| key.eq_ignore_ascii_case(k)) {
                 return Err(format!(
-                    "`store.s3.{key}` is not allowed in config.toml; pass credentials via FORGE_STORE_S3_ACCESS_KEY_ID/FORGE_STORE_S3_SECRET_ACCESS_KEY (or AWS_ACCESS_KEY_ID/AWS_SECRET_ACCESS_KEY) environment variables"
+                    "`store.s3.{key}` is not allowed in config.toml; pass credentials via FORGE_STORE_S3_ACCESS_KEY_ID/FORGE_STORE_S3_SECRET_ACCESS_KEY (or the standard AWS credential chain)"
                 ));
             }
             match key {
@@ -201,6 +210,10 @@ impl S3StoreConfig {
 pub enum CredentialSource {
     ForgeEnv,
     AwsEnv,
+    AwsSharedFile,
+    AwsWebIdentity,
+    AwsContainer,
+    AwsImds,
 }
 
 impl CredentialSource {
@@ -208,11 +221,15 @@ impl CredentialSource {
         match self {
             CredentialSource::ForgeEnv => "FORGE_STORE_S3_*",
             CredentialSource::AwsEnv => "AWS_*",
+            CredentialSource::AwsSharedFile => "~/.aws/credentials",
+            CredentialSource::AwsWebIdentity => "AWS WebIdentity OIDC",
+            CredentialSource::AwsContainer => "AWS container credentials",
+            CredentialSource::AwsImds => "AWS EC2 IMDS",
         }
     }
 }
 
-/// Resolved S3 credentials. Custom [`fmt::Debug`] redacts all secret material.
+/// Resolved static S3 credentials. Custom [`fmt::Debug`] redacts all secret material.
 #[derive(Clone, PartialEq, Eq)]
 pub struct S3Credentials {
     pub access_key_id: String,
@@ -232,6 +249,35 @@ impl fmt::Debug for S3Credentials {
     }
 }
 
+/// Authentication strategy resolved for the S3 client.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum S3Auth {
+    /// Static access key / secret key (+ optional STS session token).
+    Static(S3Credentials),
+    /// Ambient AWS credential provider resolved by `object_store` (WebIdentity
+    /// OIDC, ECS/EKS container credentials, or EC2 IMDSv2).
+    Ambient(CredentialSource),
+    /// Unsigned public-read requests (`with_skip_signature(true)`).
+    Anonymous,
+}
+
+impl S3Auth {
+    pub fn has_credentials(&self) -> bool {
+        !matches!(self, S3Auth::Anonymous)
+    }
+
+    pub fn describe(&self) -> String {
+        match self {
+            S3Auth::Static(c) if c.session_token.is_some() => {
+                format!("yes ({}, with session token)", c.source.label())
+            }
+            S3Auth::Static(c) => format!("yes ({})", c.source.label()),
+            S3Auth::Ambient(src) => format!("yes ({})", src.label()),
+            S3Auth::Anonymous => "no (unsigned / public-read)".to_string(),
+        }
+    }
+}
+
 /// Parsed custom endpoint URL.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ParsedEndpoint {
@@ -243,6 +289,10 @@ pub struct ParsedEndpoint {
 }
 
 impl ParsedEndpoint {
+    fn scheme(&self) -> &'static str {
+        if self.is_https { "https" } else { "http" }
+    }
+
     fn authority(&self) -> String {
         match (self.is_https, self.port) {
             (true, Some(443)) | (false, Some(80)) | (_, None) => self.host.clone(),
@@ -261,16 +311,20 @@ pub struct ResolvedS3Config {
     /// Normalized prefix without leading/trailing `/`, or `None`.
     pub prefix: Option<String>,
     pub path_style: bool,
-    /// Explicitly configured `read_only` (note: writes are also disabled when `credentials.is_none()`).
+    /// Explicitly configured `read_only` (writes are also disabled when anonymous).
     pub read_only_configured: bool,
     pub timeout_secs: u64,
-    pub credentials: Option<S3Credentials>,
+    pub auth: S3Auth,
 }
 
 impl ResolvedS3Config {
-    /// Effective read-only mode: `true` if explicitly configured OR if no credentials exist.
+    /// Effective read-only mode: `true` if explicitly configured OR anonymous.
     pub fn is_read_only(&self) -> bool {
-        self.read_only_configured || self.credentials.is_none()
+        self.read_only_configured || !self.auth.has_credentials()
+    }
+
+    pub fn has_credentials(&self) -> bool {
+        self.auth.has_credentials()
     }
 
     pub fn display_uri(&self) -> String {
@@ -282,74 +336,45 @@ impl ResolvedS3Config {
 
     pub fn unit_object_key(&self, unit_key: &str) -> String {
         let shard = unit_key.get(..2).unwrap_or("00");
-        self.prefixed_key(&format!("v2/units/{shard}/{unit_key}.json.lz4"))
+        self.prefixed_key(&format!("v2/units/{shard}/{unit_key}.json.zst"))
     }
 
     pub fn blob_object_key(&self, blob_sha: &str) -> String {
         let shard = blob_sha.get(..2).unwrap_or("00");
-        self.prefixed_key(&format!("v2/blobs/{shard}/{blob_sha}.lz4"))
+        self.prefixed_key(&format!("v2/blobs/{shard}/{blob_sha}.zst"))
     }
 
-    fn prefixed_key(&self, rel: &str) -> String {
+    pub fn prefixed_key(&self, rel: &str) -> String {
         match &self.prefix {
             Some(p) if !p.is_empty() => format!("{p}/{rel}"),
             _ => rel.to_string(),
         }
     }
 
-    /// Builds `(is_https, host_header, canonical_uri, full_url)` for an object
-    /// key, or for the bucket root when `object_key` is empty.
-    pub fn target_for_key(&self, object_key: &str) -> (bool, String, String, String) {
-        match &self.endpoint {
-            None => {
-                // Dotted bucket names cannot match AWS's single-label wildcard TLS
-                // cert (`*.s3.<region>.amazonaws.com`), so auto-switch to path-style.
-                let use_path_style = self.path_style || self.bucket.contains('.');
-                let (host, raw_path) = if use_path_style {
-                    let host = format!("s3.{}.amazonaws.com", self.region);
-                    let path = if object_key.is_empty() {
-                        format!("/{}", self.bucket)
-                    } else {
-                        format!("/{}/{object_key}", self.bucket)
-                    };
-                    (host, path)
-                } else {
-                    let host = format!("{}.s3.{}.amazonaws.com", self.bucket, self.region);
-                    let path = if object_key.is_empty() {
-                        "/".to_string()
-                    } else {
-                        format!("/{object_key}")
-                    };
-                    (host, path)
-                };
-                let canonical_uri = uri_encode_path(&raw_path);
-                let url = format!("https://{host}{canonical_uri}");
-                (true, host, canonical_uri, url)
-            }
-            Some(ep) => {
-                let scheme = if ep.is_https { "https" } else { "http" };
-                let (host, raw_path) = if self.path_style {
-                    let host = ep.authority();
-                    let path = if object_key.is_empty() {
-                        format!("{}/{}", ep.base_path, self.bucket)
-                    } else {
-                        format!("{}/{}/{object_key}", ep.base_path, self.bucket)
-                    };
-                    (host, path)
-                } else {
-                    let host = format!("{}.{}", self.bucket, ep.authority());
-                    let path = if object_key.is_empty() {
-                        if ep.base_path.is_empty() { "/".to_string() } else { ep.base_path.clone() }
-                    } else {
-                        format!("{}/{object_key}", ep.base_path)
-                    };
-                    (host, path)
-                };
-                let canonical_uri = uri_encode_path(&raw_path);
-                let url = format!("{scheme}://{host}{canonical_uri}");
-                (ep.is_https, host, canonical_uri, url)
-            }
+    /// Computes the endpoint URL passed to [`AmazonS3Builder::with_endpoint`],
+    /// if a custom endpoint is configured.
+    ///
+    /// For custom endpoints with `path_style == false`, `object_store` expects
+    /// the bucket subdomain to be part of the endpoint host itself.
+    pub(crate) fn effective_endpoint(&self) -> Option<String> {
+        let ep = self.endpoint.as_ref()?;
+        if self.path_style {
+            Some(format!("{}://{}{}", ep.scheme(), ep.authority(), ep.base_path))
+        } else {
+            Some(format!(
+                "{}://{}.{}{}",
+                ep.scheme(),
+                self.bucket,
+                ep.authority(),
+                ep.base_path
+            ))
         }
+    }
+
+    /// Whether plain HTTP transport is permitted for this resolved endpoint
+    /// (already validated by [`parse_endpoint`] to be loopback or explicit `allow_http`).
+    pub(crate) fn allow_http_transport(&self) -> bool {
+        self.endpoint.as_ref().is_some_and(|ep| !ep.is_https)
     }
 }
 
@@ -529,6 +554,57 @@ pub fn is_offline() -> bool {
     is_offline_with_env(&|k| std::env::var(k).ok())
 }
 
+/// Parses an AWS shared credentials INI file (`~/.aws/credentials`) for `profile`.
+fn load_aws_shared_credentials(path: &Path, profile: &str) -> Option<S3Credentials> {
+    const MAX_CREDS_FILE_BYTES: u64 = 256 << 10;
+    let md = fs::metadata(path).ok()?;
+    if !md.is_file() || md.len() > MAX_CREDS_FILE_BYTES {
+        return None;
+    }
+    let text = fs::read_to_string(path).ok()?;
+    let mut in_section = false;
+    let mut access_key_id: Option<String> = None;
+    let mut secret_access_key: Option<String> = None;
+    let mut session_token: Option<String> = None;
+
+    for raw_line in text.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+            continue;
+        }
+        if let Some(section) = line.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+            in_section = section.trim() == profile;
+            continue;
+        }
+        if !in_section {
+            continue;
+        }
+        let Some((k, v)) = line.split_once('=') else { continue };
+        let key = k.trim();
+        let val = v.trim();
+        if val.is_empty() {
+            continue;
+        }
+        if key.eq_ignore_ascii_case("aws_access_key_id") {
+            access_key_id = Some(val.to_string());
+        } else if key.eq_ignore_ascii_case("aws_secret_access_key") {
+            secret_access_key = Some(val.to_string());
+        } else if key.eq_ignore_ascii_case("aws_session_token") {
+            session_token = Some(val.to_string());
+        }
+    }
+
+    match (access_key_id, secret_access_key) {
+        (Some(ak), Some(sk)) => Some(S3Credentials {
+            access_key_id: ak,
+            secret_access_key: sk,
+            session_token,
+            source: CredentialSource::AwsSharedFile,
+        }),
+        _ => None,
+    }
+}
+
 /// Resolves the active S3 configuration from optional `[store.s3]` config and an
 /// environment lookup function. Returns `Ok(None)` when S3 is not configured
 /// (no bucket in config or env) or when offline mode is active (`FORGE_OFFLINE`,
@@ -613,17 +689,17 @@ pub fn resolve_config_with_env(
         },
     };
 
-    // Resolve credentials without mixing FORGE_STORE_S3_* keys with an unrelated AWS_SESSION_TOKEN.
+    // Resolve credentials with strict isolation: FORGE_STORE_S3_* keys take
+    // precedence and NEVER inherit an unrelated AWS_SESSION_TOKEN.
     let forge_ak = nonempty("FORGE_STORE_S3_ACCESS_KEY_ID");
     let forge_sk = nonempty("FORGE_STORE_S3_SECRET_ACCESS_KEY");
     let forge_st = nonempty("FORGE_STORE_S3_SESSION_TOKEN");
-    let aws_ak = nonempty("AWS_ACCESS_KEY_ID");
-    let aws_sk = nonempty("AWS_SECRET_ACCESS_KEY");
-    let aws_st = nonempty("AWS_SESSION_TOKEN");
+    let skip_sig = nonempty("AWS_SKIP_SIGNATURE")
+        .is_some_and(|v| parse_env_bool("AWS_SKIP_SIGNATURE", &v).unwrap_or(false));
 
-    let credentials = if forge_ak.is_some() || forge_sk.is_some() {
+    let auth = if forge_ak.is_some() || forge_sk.is_some() {
         match (forge_ak, forge_sk) {
-            (Some(ak), Some(sk)) => Some(S3Credentials {
+            (Some(ak), Some(sk)) => S3Auth::Static(S3Credentials {
                 access_key_id: ak,
                 secret_access_key: sk,
                 session_token: forge_st,
@@ -637,24 +713,64 @@ pub fn resolve_config_with_env(
             }
             (None, None) => unreachable!(),
         }
-    } else if aws_ak.is_some() || aws_sk.is_some() {
-        match (aws_ak, aws_sk) {
-            (Some(ak), Some(sk)) => Some(S3Credentials {
-                access_key_id: ak,
-                secret_access_key: sk,
-                session_token: aws_st,
-                source: CredentialSource::AwsEnv,
-            }),
-            (Some(_), None) => {
-                return Err("AWS_ACCESS_KEY_ID is set without AWS_SECRET_ACCESS_KEY".into());
-            }
-            (None, Some(_)) => {
-                return Err("AWS_SECRET_ACCESS_KEY is set without AWS_ACCESS_KEY_ID".into());
-            }
-            (None, None) => unreachable!(),
-        }
+    } else if skip_sig {
+        S3Auth::Anonymous
     } else {
-        None
+        let aws_ak = nonempty("AWS_ACCESS_KEY_ID");
+        let aws_sk = nonempty("AWS_SECRET_ACCESS_KEY");
+        let aws_st = nonempty("AWS_SESSION_TOKEN");
+        if aws_ak.is_some() || aws_sk.is_some() {
+            match (aws_ak, aws_sk) {
+                (Some(ak), Some(sk)) => S3Auth::Static(S3Credentials {
+                    access_key_id: ak,
+                    secret_access_key: sk,
+                    session_token: aws_st,
+                    source: CredentialSource::AwsEnv,
+                }),
+                (Some(_), None) => {
+                    return Err("AWS_ACCESS_KEY_ID is set without AWS_SECRET_ACCESS_KEY".into());
+                }
+                (None, Some(_)) => {
+                    return Err("AWS_SECRET_ACCESS_KEY is set without AWS_ACCESS_KEY_ID".into());
+                }
+                (None, None) => unreachable!(),
+            }
+        } else if nonempty("AWS_WEB_IDENTITY_TOKEN_FILE").is_some() && nonempty("AWS_ROLE_ARN").is_some() {
+            S3Auth::Ambient(CredentialSource::AwsWebIdentity)
+        } else if nonempty("AWS_CONTAINER_CREDENTIALS_RELATIVE_URI").is_some()
+            || (nonempty("AWS_CONTAINER_CREDENTIALS_FULL_URI").is_some()
+                && nonempty("AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE").is_some())
+        {
+            S3Auth::Ambient(CredentialSource::AwsContainer)
+        } else {
+            let shared_path = nonempty("AWS_SHARED_CREDENTIALS_FILE")
+                .map(PathBuf::from)
+                .or_else(|| {
+                    let home = if cfg!(windows) {
+                        nonempty("USERPROFILE").or_else(|| nonempty("HOME"))
+                    } else {
+                        nonempty("HOME")
+                    };
+                    home.map(|h| PathBuf::from(h).join(".aws").join("credentials"))
+                });
+            let profile = nonempty("AWS_PROFILE")
+                .or_else(|| nonempty("AWS_DEFAULT_PROFILE"))
+                .unwrap_or_else(|| "default".to_string());
+            if let Some(creds) = shared_path.as_deref().and_then(|p| load_aws_shared_credentials(p, &profile)) {
+                S3Auth::Static(creds)
+            } else {
+                let imds_disabled = nonempty("AWS_EC2_METADATA_DISABLED")
+                    .and_then(|v| parse_env_bool("AWS_EC2_METADATA_DISABLED", &v).ok());
+                let imds_requested = imds_disabled == Some(false)
+                    || nonempty("AWS_METADATA_ENDPOINT").is_some()
+                    || nonempty("AWS_EXECUTION_ENV").is_some();
+                if imds_requested && imds_disabled != Some(true) {
+                    S3Auth::Ambient(CredentialSource::AwsImds)
+                } else {
+                    S3Auth::Anonymous
+                }
+            }
+        }
     };
 
     Ok(Some(ResolvedS3Config {
@@ -666,7 +782,7 @@ pub fn resolve_config_with_env(
         path_style,
         read_only_configured,
         timeout_secs,
-        credentials,
+        auth,
     }))
 }
 
@@ -687,229 +803,31 @@ pub fn resolve_active_config(home: &Path) -> Result<Option<ResolvedS3Config>, St
 }
 
 // ---------------------------------------------------------------------------
-// HMAC-SHA256 & AWS Signature Version 4 (AWS4-HMAC-SHA256)
+// Size-capped Zstandard (level 3) & Remote Unit Manifest JSON
 // ---------------------------------------------------------------------------
 
-/// Computes HMAC-SHA256 (RFC 2104) using `crate::sha256::Sha256`.
-pub(crate) fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
-    let mut key_block = [0u8; 64];
-    if key.len() > 64 {
-        let mut h = sha256::Sha256::new();
-        h.update(key);
-        key_block[..32].copy_from_slice(&h.finish());
-    } else {
-        key_block[..key.len()].copy_from_slice(key);
-    }
-
-    let mut ipad = [0x36u8; 64];
-    let mut opad = [0x5cu8; 64];
-    for i in 0..64 {
-        ipad[i] ^= key_block[i];
-        opad[i] ^= key_block[i];
-    }
-
-    let mut inner = sha256::Sha256::new();
-    inner.update(&ipad);
-    inner.update(data);
-    let inner_digest = inner.finish();
-
-    let mut outer = sha256::Sha256::new();
-    outer.update(&opad);
-    outer.update(&inner_digest);
-    outer.finish()
+/// Compresses `data` with Zstandard at level [`ZSTD_LEVEL`] (3).
+pub fn compress_zstd(data: &[u8]) -> Result<Vec<u8>, String> {
+    zstd::bulk::compress(data, ZSTD_LEVEL).map_err(|e| format!("failed to zstd-compress payload: {e}"))
 }
 
-const HEX_UPPER: &[u8; 16] = b"0123456789ABCDEF";
-
-/// AWS SigV4 `UriEncode`: preserves `A-Z`, `a-z`, `0-9`, `-`, `_`, `.`, `~`
-/// (and `/` when `encode_slash` is `false`), percent-encoding everything else
-/// with uppercase hex digits.
-pub(crate) fn uri_encode(input: &str, encode_slash: bool) -> String {
-    let mut out = String::with_capacity(input.len());
-    for &b in input.as_bytes() {
-        let unreserved = b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~');
-        if unreserved || (!encode_slash && b == b'/') {
-            out.push(b as char);
-        } else {
-            out.push('%');
-            out.push(HEX_UPPER[(b >> 4) as usize] as char);
-            out.push(HEX_UPPER[(b & 0x0f) as usize] as char);
-        }
+/// Decompresses a Zstandard frame via a streaming decoder while enforcing
+/// `max_uncompressed` bytes (prevents OOM / zip bombs on untrusted remote data).
+pub fn decompress_zstd_capped(compressed: &[u8], max_uncompressed: usize) -> Result<Vec<u8>, String> {
+    if compressed.is_empty() {
+        return Err("empty zstd payload".into());
     }
-    out
-}
-
-/// Encodes a URI path for AWS SigV4 (ensures leading `/`, preserves `/`).
-pub(crate) fn uri_encode_path(path: &str) -> String {
-    let encoded = uri_encode(path, false);
-    if encoded.starts_with('/') { encoded } else { format!("/{encoded}") }
-}
-
-/// Builds the SigV4 canonical query string from `(key, value)` pairs.
-pub(crate) fn canonical_query_string(params: &[(&str, &str)]) -> String {
-    if params.is_empty() {
-        return String::new();
-    }
-    let mut encoded: Vec<(String, String)> = params
-        .iter()
-        .map(|(k, v)| (uri_encode(k, true), uri_encode(v, true)))
-        .collect();
-    encoded.sort();
-    encoded
-        .into_iter()
-        .map(|(k, v)| format!("{k}={v}"))
-        .collect::<Vec<_>>()
-        .join("&")
-}
-
-/// Formats a Unix timestamp (seconds since 1970-01-01T00:00:00Z) as an AWS
-/// ISO-8601 basic UTC timestamp (`YYYYMMDDTHHMMSSZ`).
-pub(crate) fn format_amz_date(unix_secs: u64) -> String {
-    let days = (unix_secs / 86_400) as i64;
-    let rem = unix_secs % 86_400;
-    let hour = rem / 3600;
-    let minute = (rem % 3600) / 60;
-    let second = rem % 60;
-
-    // Howard Hinnant's civil-from-days algorithm (Gregorian proleptic calendar).
-    let z = days + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = (z - era * 146_097) as u64; // [0, 146096]
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365; // [0, 399]
-    let y = yoe as i64 + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100); // [0, 365]
-    let mp = (5 * doy + 2) / 153; // [0, 11]
-    let d = doy - (153 * mp + 2) / 5 + 1; // [1, 31]
-    let m = if mp < 10 { mp + 3 } else { mp - 9 }; // [1, 12]
-    let year = y + i64::from(m <= 2);
-
-    format!("{year:04}{m:02}{d:02}T{hour:02}{minute:02}{second:02}Z")
-}
-
-fn normalize_header_value(v: &str) -> String {
-    let mut out = String::with_capacity(v.len());
-    let mut prev_space = false;
-    for ch in v.trim().chars() {
-        if ch == ' ' || ch == '\t' {
-            if !prev_space {
-                out.push(' ');
-                prev_space = true;
-            }
-        } else {
-            out.push(ch);
-            prev_space = false;
-        }
-    }
-    out
-}
-
-/// Output of AWS SigV4 signing (all parts exposed for verification in tests).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct SigV4Output {
-    pub canonical_request: String,
-    pub string_to_sign: String,
-    pub signed_headers: String,
-    pub signature: String,
-    pub authorization: String,
-}
-
-/// Computes an AWS Signature Version 4 (`AWS4-HMAC-SHA256`) signature for a
-/// request with explicit headers, payload SHA-256 hex digest, and timestamp.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn sign_v4(
-    method: &str,
-    canonical_uri: &str,
-    query_params: &[(&str, &str)],
-    headers: &[(&str, &str)],
-    payload_sha256: &str,
-    amz_date: &str,
-    region: &str,
-    service: &str,
-    access_key_id: &str,
-    secret_access_key: &str,
-) -> SigV4Output {
-    let date_stamp = &amz_date[..8];
-    let canonical_query = canonical_query_string(query_params);
-
-    let mut hdr_map: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    for &(name, val) in headers {
-        hdr_map
-            .entry(name.to_ascii_lowercase())
-            .or_default()
-            .push(normalize_header_value(val));
-    }
-
-    let mut canonical_headers = String::new();
-    let mut signed_names = Vec::with_capacity(hdr_map.len());
-    for (name, vals) in &hdr_map {
-        canonical_headers.push_str(name);
-        canonical_headers.push(':');
-        canonical_headers.push_str(&vals.join(","));
-        canonical_headers.push('\n');
-        signed_names.push(name.as_str());
-    }
-    let signed_headers = signed_names.join(";");
-
-    let canonical_request = format!(
-        "{method}\n{canonical_uri}\n{canonical_query}\n{canonical_headers}\n{signed_headers}\n{payload_sha256}"
-    );
-    let canonical_request_hash = sha256::hex_of(canonical_request.as_bytes());
-    let credential_scope = format!("{date_stamp}/{region}/{service}/aws4_request");
-    let string_to_sign =
-        format!("AWS4-HMAC-SHA256\n{amz_date}\n{credential_scope}\n{canonical_request_hash}");
-
-    let mut secret_prefixed = Vec::with_capacity(4 + secret_access_key.len());
-    secret_prefixed.extend_from_slice(b"AWS4");
-    secret_prefixed.extend_from_slice(secret_access_key.as_bytes());
-    let k_date = hmac_sha256(&secret_prefixed, date_stamp.as_bytes());
-    let k_region = hmac_sha256(&k_date, region.as_bytes());
-    let k_service = hmac_sha256(&k_region, service.as_bytes());
-    let k_signing = hmac_sha256(&k_service, b"aws4_request");
-    let signature = sha256::hex(&hmac_sha256(&k_signing, string_to_sign.as_bytes()));
-
-    let authorization = format!(
-        "AWS4-HMAC-SHA256 Credential={access_key_id}/{credential_scope}, SignedHeaders={signed_headers}, Signature={signature}"
-    );
-
-    SigV4Output {
-        canonical_request,
-        string_to_sign,
-        signed_headers,
-        signature,
-        authorization,
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Size-capped LZ4 & Remote Unit Manifest JSON
-// ---------------------------------------------------------------------------
-
-/// Compresses `data` with a 4-byte little-endian uncompressed length prefix.
-pub fn compress_lz4(data: &[u8]) -> Result<Vec<u8>, String> {
-    if data.len() > u32::MAX as usize {
-        return Err("payload exceeds LZ4 32-bit size prefix limit".into());
-    }
-    Ok(lz4_flex::block::compress_prepend_size(data))
-}
-
-/// Decompresses an LZ4 size-prepended payload while enforcing `max_uncompressed`
-/// BEFORE allocating the output buffer (prevents OOM on malicious size prefixes).
-pub fn decompress_lz4_capped(compressed: &[u8], max_uncompressed: usize) -> Result<Vec<u8>, String> {
-    if compressed.len() < 4 {
-        return Err("truncated LZ4 payload".into());
-    }
-    let declared_len = u32::from_le_bytes(compressed[..4].try_into().unwrap()) as usize;
-    if declared_len > max_uncompressed {
+    let decoder = zstd::stream::read::Decoder::new(compressed)
+        .map_err(|e| format!("corrupt zstd payload: {e}"))?;
+    let limit = (max_uncompressed as u64).saturating_add(1);
+    let mut out = Vec::new();
+    decoder
+        .take(limit)
+        .read_to_end(&mut out)
+        .map_err(|e| format!("corrupt zstd payload: {e}"))?;
+    if out.len() > max_uncompressed {
         return Err(format!(
-            "LZ4 uncompressed size ({declared_len} bytes) exceeds cap ({max_uncompressed} bytes)"
-        ));
-    }
-    let out = lz4_flex::block::decompress(&compressed[4..], declared_len)
-        .map_err(|e| format!("corrupt LZ4 payload: {e}"))?;
-    if out.len() != declared_len {
-        return Err(format!(
-            "LZ4 decompressed length mismatch: expected {declared_len}, got {}",
-            out.len()
+            "zstd uncompressed size exceeds cap ({max_uncompressed} bytes)"
         ));
     }
     Ok(out)
@@ -1124,6 +1042,7 @@ pub fn decode_manifest_json(bytes: &[u8]) -> Result<(String, Manifest), String> 
         depinfo,
         stderr: stderr.to_string(),
         stdout: stdout.to_string(),
+        final_link: false,
     };
     Ok((k2.to_string(), manifest))
 }
@@ -1149,60 +1068,14 @@ pub fn manifest_referenced_blobs(m: &Manifest) -> Vec<(String, Option<u64>)> {
 }
 
 // ---------------------------------------------------------------------------
-// Curl Transport (`--config -` over stdin — zero secrets in argv)
+// ObjectStore Client (lazy Tokio current-thread runtime + AmazonS3)
 // ---------------------------------------------------------------------------
-
-/// Escapes a value for a double-quoted parameter in curl's `--config -` input.
-fn curl_quote(s: &str) -> Result<String, String> {
-    if s.contains(['\r', '\n', '\0']) {
-        return Err("curl config parameter contains forbidden control character".into());
-    }
-    let mut out = String::with_capacity(s.len() + 2);
-    out.push('"');
-    for ch in s.chars() {
-        match ch {
-            '\\' => out.push_str("\\\\"),
-            '"' => out.push_str("\\\""),
-            c => out.push(c),
-        }
-    }
-    out.push('"');
-    Ok(out)
-}
-
-/// Locates `curl` (on Windows prefers `%SystemRoot%\System32\curl.exe`, then `curl.exe` on `PATH`).
-fn curl_binary() -> PathBuf {
-    #[cfg(windows)]
-    {
-        if let Some(root) = std::env::var_os("SystemRoot") {
-            let sys_curl = PathBuf::from(root).join("System32").join("curl.exe");
-            if sys_curl.is_file() {
-                return sys_curl;
-            }
-        }
-        PathBuf::from("curl.exe")
-    }
-    #[cfg(not(windows))]
-    {
-        PathBuf::from("curl")
-    }
-}
-
-/// Builds the non-sensitive `curl` CLI arguments. `-q` is always first so
-/// `~/.curlrc` is ignored; `--proto` enforces HTTPS (+ TLS 1.2+) by default.
-pub(crate) fn curl_cli_args(is_https: bool) -> &'static [&'static str] {
-    if is_https {
-        &["-q", "--proto", "=https", "--tlsv1.2", "--config", "-"]
-    } else {
-        &["-q", "--proto", "=http", "--config", "-"]
-    }
-}
 
 /// Classification of an S3 failure so callers know whether to trip the
 /// per-build circuit breaker.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum S3Error {
-    /// Network, DNS, TLS, timeout, auth (401/403), 5xx, or missing curl.
+    /// Network, DNS, TLS, timeout, auth (401/403), or 5xx error.
     /// Trips the per-build circuit breaker so remaining crates fail open fast.
     TransportOrRemote(String),
     /// Data integrity / schema / size-cap failure on a specific object.
@@ -1228,34 +1101,161 @@ impl fmt::Display for S3Error {
     }
 }
 
-/// Raw HTTP response returned by [`S3Client::request`].
-#[derive(Debug)]
-struct HttpResponse {
-    status: u16,
-    body: Vec<u8>,
+/// Lazily initialized single-threaded Tokio runtime shared across S3 calls in
+/// this process. Never constructed when S3 is not active.
+fn s3_runtime() -> Result<&'static tokio::runtime::Runtime, S3Error> {
+    static RUNTIME: OnceLock<Result<tokio::runtime::Runtime, String>> = OnceLock::new();
+    match RUNTIME.get_or_init(|| {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|e| format!("failed to initialize async runtime for S3: {e}"))
+    }) {
+        Ok(rt) => Ok(rt),
+        Err(e) => Err(S3Error::TransportOrRemote(e.clone())),
+    }
 }
 
 /// Extracts a short `<Code>...</Code>` hint from an S3 XML error body, if any.
-fn extract_s3_error_code(body: &[u8]) -> Option<String> {
-    let text = std::str::from_utf8(&body[..body.len().min(2048)]).ok()?;
+fn extract_s3_error_code(text: &str) -> Option<String> {
     let start = text.find("<Code>")? + "<Code>".len();
     let end = text[start..].find("</Code>")?;
     let code = text[start..start + end].trim();
     (!code.is_empty() && code.len() <= 64 && code.bytes().all(|b| b.is_ascii_graphic())).then(|| code.to_string())
 }
 
-/// Native S3-compatible remote cache client.
-#[derive(Clone, Debug)]
+/// Extracts an HTTP status code from an [`object_store::Error`], if present.
+fn extract_http_status(err: &object_store::Error) -> Option<u16> {
+    match err {
+        object_store::Error::NotFound { .. } => return Some(404),
+        object_store::Error::PermissionDenied { .. } => return Some(403),
+        object_store::Error::Unauthenticated { .. } => return Some(401),
+        object_store::Error::NotModified { .. } => return Some(304),
+        object_store::Error::Precondition { .. } => return Some(412),
+        object_store::Error::AlreadyExists { .. } => return Some(409),
+        _ => {}
+    }
+    let msg = err.to_string();
+    let after = msg.split("status code: ").nth(1)?;
+    after.get(..3)?.parse::<u16>().ok()
+}
+
+fn format_object_store_error(method: &str, err: object_store::Error) -> S3Error {
+    let msg = err.to_string();
+    if let Some(status) = extract_http_status(&err) {
+        let hint = if status == 403 && matches!(method, "HEAD" | "GET" | "LIST") {
+            "; check credentials and ensure s3:ListBucket is granted so missing keys return 404"
+        } else {
+            ""
+        };
+        let detail = match extract_s3_error_code(&msg) {
+            Some(code) => format!("S3 {method} failed with HTTP {status} ({code}{hint})"),
+            None if !hint.is_empty() => format!("S3 {method} failed with HTTP {status} ({})", &hint[2..]),
+            None => format!("S3 {method} failed with HTTP {status}"),
+        };
+        S3Error::TransportOrRemote(detail)
+    } else {
+        S3Error::TransportOrRemote(format!("S3 {method} failed: {msg}"))
+    }
+}
+
+/// Ambient AWS environment keys forwarded to `AmazonS3Builder` when using OIDC,
+/// container credentials, or EC2 IMDS (intentionally excludes endpoint/allow_http
+/// overrides so Forge's validated `[store.s3]` settings stay authoritative).
+const AWS_AMBIENT_CREDENTIAL_KEYS: &[(&str, AmazonS3ConfigKey)] = &[
+    ("AWS_WEB_IDENTITY_TOKEN_FILE", AmazonS3ConfigKey::WebIdentityTokenFile),
+    ("AWS_ROLE_ARN", AmazonS3ConfigKey::RoleArn),
+    ("AWS_ROLE_SESSION_NAME", AmazonS3ConfigKey::RoleSessionName),
+    ("AWS_ENDPOINT_URL_STS", AmazonS3ConfigKey::StsEndpoint),
+    ("AWS_CONTAINER_CREDENTIALS_RELATIVE_URI", AmazonS3ConfigKey::ContainerCredentialsRelativeUri),
+    ("AWS_CONTAINER_CREDENTIALS_FULL_URI", AmazonS3ConfigKey::ContainerCredentialsFullUri),
+    ("AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE", AmazonS3ConfigKey::ContainerAuthorizationTokenFile),
+    ("AWS_METADATA_ENDPOINT", AmazonS3ConfigKey::MetadataEndpoint),
+    ("AWS_IMDSV1_FALLBACK", AmazonS3ConfigKey::ImdsV1Fallback),
+    ("AWS_REQUEST_PAYER", AmazonS3ConfigKey::RequestPayer),
+];
+
+fn build_amazon_s3(cfg: &ResolvedS3Config) -> Result<AmazonS3, String> {
+    let connect_timeout = Duration::from_secs(cfg.timeout_secs.clamp(1, 15));
+    let stall_timeout = Duration::from_secs(cfg.timeout_secs);
+
+    let client_options = ClientOptions::new()
+        .with_allow_http(cfg.allow_http_transport())
+        .with_connect_timeout(connect_timeout)
+        .with_read_timeout(stall_timeout)
+        .with_timeout_disabled()
+        .with_http2_keep_alive_interval(Duration::from_secs(30))
+        .with_http2_keep_alive_timeout(Duration::from_secs(10))
+        .with_default_content_type("application/octet-stream");
+
+    let retry_config = RetryConfig {
+        backoff: BackoffConfig {
+            init_backoff: Duration::from_millis(100),
+            max_backoff: Duration::from_secs(2),
+            base: 2.0,
+        },
+        max_retries: 2,
+        retry_timeout: Duration::from_secs(cfg.timeout_secs.min(10)),
+    };
+
+    let mut builder = AmazonS3Builder::new()
+        .with_bucket_name(&cfg.bucket)
+        .with_region(&cfg.region)
+        .with_virtual_hosted_style_request(!cfg.path_style)
+        .with_client_options(client_options)
+        .with_retry(retry_config);
+
+    if let Some(ep) = cfg.effective_endpoint() {
+        builder = builder.with_endpoint(ep);
+    }
+
+    match &cfg.auth {
+        S3Auth::Static(creds) => {
+            builder = builder
+                .with_access_key_id(&creds.access_key_id)
+                .with_secret_access_key(&creds.secret_access_key);
+            if let Some(tok) = &creds.session_token {
+                builder = builder.with_token(tok);
+            }
+        }
+        S3Auth::Ambient(_) => {
+            for &(env_name, key) in AWS_AMBIENT_CREDENTIAL_KEYS {
+                if let Ok(val) = std::env::var(env_name)
+                    && !val.trim().is_empty()
+                {
+                    builder = builder.with_config(key, val);
+                }
+            }
+        }
+        S3Auth::Anonymous => {
+            builder = builder.with_skip_signature(true);
+        }
+    }
+
+    builder
+        .build()
+        .map_err(|e| format!("failed to construct S3 client: {e}"))
+}
+
+/// Native S3-compatible remote cache client backed by [`object_store::aws::AmazonS3`].
+#[derive(Debug)]
 pub struct S3Client {
     config: ResolvedS3Config,
-    curl_bin: PathBuf,
+    store: OnceLock<Result<AmazonS3, String>>,
 }
 
 impl S3Client {
     pub fn new(config: ResolvedS3Config) -> Self {
         Self {
             config,
-            curl_bin: curl_binary(),
+            store: OnceLock::new(),
+        }
+    }
+
+    fn store(&self) -> Result<&AmazonS3, S3Error> {
+        match self.store.get_or_init(|| build_amazon_s3(&self.config)) {
+            Ok(s) => Ok(s),
+            Err(e) => Err(S3Error::TransportOrRemote(e.clone())),
         }
     }
 
@@ -1264,22 +1264,39 @@ impl S3Client {
     }
 
     pub fn has_credentials(&self) -> bool {
-        self.config.credentials.is_some()
+        self.config.has_credentials()
     }
 
-    /// Executes a signed (or unsigned, when anonymous) `HEAD` against the bucket root.
-    pub fn head_bucket(&self) -> Result<u16, S3Error> {
-        let resp = self.request("HEAD", "", None, 4096)?;
-        Ok(resp.status)
+    /// Probes bucket connectivity and `s3:ListBucket` permission using a
+    /// narrow `ListObjectsV2` call on `<prefix>/v2/.forge-s3-check-missing`.
+    pub fn check_bucket(&self) -> Result<u16, S3Error> {
+        let store = self.store()?;
+        let rt = s3_runtime()?;
+        let probe = ObjectPath::from(self.config.prefixed_key("v2/.forge-s3-check-missing"));
+        match rt.block_on(store.list_with_delimiter(Some(&probe))) {
+            Ok(_) => Ok(200),
+            Err(e) => match extract_http_status(&e) {
+                Some(code) => Ok(code),
+                None => Err(format_object_store_error("LIST", e)),
+            },
+        }
     }
 
     /// Probes a synthetic missing key (`<prefix>/v2/.forge-s3-check-missing`)
     /// via `HEAD` to confirm S3 returns HTTP 404 rather than 403 (which occurs
     /// when `s3:ListBucket` is missing on the IAM policy).
     pub fn head_missing_probe(&self) -> Result<u16, S3Error> {
-        let key = self.config.prefixed_key("v2/.forge-s3-check-missing");
-        let resp = self.request("HEAD", &key, None, 4096)?;
-        Ok(resp.status)
+        let store = self.store()?;
+        let rt = s3_runtime()?;
+        let key = ObjectPath::from(self.config.prefixed_key("v2/.forge-s3-check-missing"));
+        match rt.block_on(store.head(&key)) {
+            Ok(_) => Ok(200),
+            Err(object_store::Error::NotFound { .. }) => Ok(404),
+            Err(e) => match extract_http_status(&e) {
+                Some(code) => Ok(code),
+                None => Err(format_object_store_error("HEAD", e)),
+            },
+        }
     }
 
     /// Checks whether a blob object already exists in S3 (`HEAD`).
@@ -1287,37 +1304,34 @@ impl S3Client {
         if !store::valid_blob_id(blob_sha) {
             return Err(S3Error::Integrity("invalid blob digest".into()));
         }
-        let key = self.config.blob_object_key(blob_sha);
-        let resp = self.request("HEAD", &key, None, 4096)?;
-        match resp.status {
-            200..=299 => Ok(true),
-            404 => Ok(false),
-            code => Err(S3Error::TransportOrRemote(format_http_error("HEAD", code, &resp.body))),
+        let store = self.store()?;
+        let rt = s3_runtime()?;
+        let key = ObjectPath::from(self.config.blob_object_key(blob_sha));
+        match rt.block_on(store.head(&key)) {
+            Ok(_) => Ok(true),
+            Err(object_store::Error::NotFound { .. }) => Ok(false),
+            Err(e) => Err(format_object_store_error("HEAD", e)),
         }
     }
 
-    /// Downloads, LZ4-decompresses (with size cap), and strictly validates a
-    /// unit manifest from S3. Returns `Ok(None)` on HTTP 404.
+    /// Downloads, Zstandard-decompresses (with strict streaming size cap), and
+    /// strictly validates a unit manifest from S3. Returns `Ok(None)` on 404.
     pub fn get_unit_manifest(&self, unit_key: &str) -> Result<Option<(String, Manifest, u64)>, S3Error> {
         if !store::valid_blob_id(unit_key) {
             return Err(S3Error::Integrity("invalid unit key".into()));
         }
         let key = self.config.unit_object_key(unit_key);
-        let resp = self.request("GET", &key, None, MAX_MANIFEST_COMPRESSED)?;
-        match resp.status {
-            200 => {
-                let wire_bytes = resp.body.len() as u64;
-                let json_bytes = decompress_lz4_capped(&resp.body, MAX_MANIFEST_DECOMPRESSED)
-                    .map_err(S3Error::Integrity)?;
-                let (k2, manifest) = decode_manifest_json(&json_bytes).map_err(S3Error::Integrity)?;
-                Ok(Some((k2, manifest, wire_bytes)))
-            }
-            404 => Ok(None),
-            code => Err(S3Error::TransportOrRemote(format_http_error("GET", code, &resp.body))),
-        }
+        let Some(compressed) = self.get_object_capped(&key, MAX_MANIFEST_COMPRESSED)? else {
+            return Ok(None);
+        };
+        let wire_bytes = compressed.len() as u64;
+        let json_bytes = decompress_zstd_capped(&compressed, MAX_MANIFEST_DECOMPRESSED)
+            .map_err(S3Error::Integrity)?;
+        let (k2, manifest) = decode_manifest_json(&json_bytes).map_err(S3Error::Integrity)?;
+        Ok(Some((k2, manifest, wire_bytes)))
     }
 
-    /// Uploads an LZ4-compressed v2 unit manifest JSON to S3 (`PUT`).
+    /// Uploads a Zstandard-compressed v2 unit manifest JSON to S3 (`PUT`).
     pub fn put_unit_manifest(&self, unit_key: &str, k2: &str, manifest: &Manifest) -> Result<u64, S3Error> {
         if self.is_read_only() {
             return Err(S3Error::TransportOrRemote("S3 remote cache is read-only".into()));
@@ -1334,15 +1348,12 @@ impl S3Client {
         )?;
         let wire_bytes = compressed.len() as u64;
         let key = self.config.unit_object_key(unit_key);
-        let resp = self.request("PUT", &key, Some(&compressed), 4096)?;
-        match resp.status {
-            200..=299 => Ok(wire_bytes),
-            code => Err(S3Error::TransportOrRemote(format_http_error("PUT", code, &resp.body))),
-        }
+        self.put_object(&key, compressed)?;
+        Ok(wire_bytes)
     }
 
-    /// Downloads, LZ4-decompresses (with size cap), and verifies the BLAKE3
-    /// digest of a blob from S3. Returns `Ok(None)` on HTTP 404.
+    /// Downloads, Zstandard-decompresses (with strict streaming size cap), and
+    /// verifies the BLAKE3 digest of a blob from S3. Returns `Ok(None)` on 404.
     pub fn get_blob(&self, blob_sha: &str, expected_size: Option<u64>) -> Result<Option<(Vec<u8>, u64)>, S3Error> {
         if !store::valid_blob_id(blob_sha) {
             return Err(S3Error::Integrity("invalid blob digest".into()));
@@ -1357,35 +1368,31 @@ impl S3Client {
             None => MAX_BLOB_DECOMPRESSED,
         };
         let key = self.config.blob_object_key(blob_sha);
-        let resp = self.request("GET", &key, None, MAX_BLOB_COMPRESSED)?;
-        match resp.status {
-            200 => {
-                let wire_bytes = resp.body.len() as u64;
-                let bytes = decompress_lz4_capped(&resp.body, max_decompressed)
-                    .map_err(S3Error::Integrity)?;
-                if let Some(sz) = expected_size
-                    && bytes.len() as u64 != sz
-                {
-                    return Err(S3Error::Integrity(format!(
-                        "blob {blob_sha} size mismatch: expected {sz}, got {}",
-                        bytes.len()
-                    )));
-                }
-                if !hash::matches(&bytes, blob_sha) {
-                    return Err(S3Error::Integrity(format!(
-                        "blob {blob_sha} failed BLAKE3 verification after download"
-                    )));
-                }
-                Ok(Some((bytes, wire_bytes)))
-            }
-            404 => Ok(None),
-            code => Err(S3Error::TransportOrRemote(format_http_error("GET", code, &resp.body))),
+        let Some(compressed) = self.get_object_capped(&key, MAX_BLOB_COMPRESSED)? else {
+            return Ok(None);
+        };
+        let wire_bytes = compressed.len() as u64;
+        let bytes = decompress_zstd_capped(&compressed, max_decompressed)
+            .map_err(S3Error::Integrity)?;
+        if let Some(sz) = expected_size
+            && bytes.len() as u64 != sz
+        {
+            return Err(S3Error::Integrity(format!(
+                "blob {blob_sha} size mismatch: expected {sz}, got {}",
+                bytes.len()
+            )));
         }
+        if !hash::matches(&bytes, blob_sha) {
+            return Err(S3Error::Integrity(format!(
+                "blob {blob_sha} failed BLAKE3 verification after download"
+            )));
+        }
+        Ok(Some((bytes, wire_bytes)))
     }
 
-    /// Compresses `raw_bytes` with LZ4 and uploads them to S3 under `blob_sha`.
-    /// Refuses blobs exceeding [`MAX_BLOB_DECOMPRESSED`] / [`MAX_BLOB_COMPRESSED`]
-    /// so unreadable objects are never uploaded to the bucket.
+    /// Compresses `raw_bytes` with Zstandard (level 3) and uploads them to S3
+    /// under `blob_sha` (using multipart upload for large payloads). Refuses
+    /// blobs exceeding [`MAX_BLOB_DECOMPRESSED`] / [`MAX_BLOB_COMPRESSED`].
     pub fn put_blob(&self, blob_sha: &str, raw_bytes: &[u8]) -> Result<u64, S3Error> {
         if self.is_read_only() {
             return Err(S3Error::TransportOrRemote("S3 remote cache is read-only".into()));
@@ -1401,150 +1408,71 @@ impl S3Client {
         )?;
         let wire_bytes = compressed.len() as u64;
         let key = self.config.blob_object_key(blob_sha);
-        let resp = self.request("PUT", &key, Some(&compressed), 4096)?;
-        match resp.status {
-            200..=299 => Ok(wire_bytes),
-            code => Err(S3Error::TransportOrRemote(format_http_error("PUT", code, &resp.body))),
-        }
+        self.put_object(&key, compressed)?;
+        Ok(wire_bytes)
     }
 
-    fn request(
-        &self,
-        method: &str,
-        object_key: &str,
-        body: Option<&[u8]>,
-        max_response_bytes: u64,
-    ) -> Result<HttpResponse, S3Error> {
-        let (is_https, host_header, canonical_uri, full_url) = self.config.target_for_key(object_key);
-        let payload_sha256 = match body {
-            Some(bytes) if !bytes.is_empty() => sha256::hex_of(bytes),
-            _ => EMPTY_PAYLOAD_SHA256.to_string(),
-        };
-
-        let now_secs = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |d| d.as_secs());
-        let amz_date = format_amz_date(now_secs);
-
-        // Headers sent via curl `--config -` stdin (never in process argv).
-        let mut send_headers: Vec<(String, String)> = Vec::new();
-        send_headers.push(("x-amz-content-sha256".into(), payload_sha256.clone()));
-        send_headers.push(("x-amz-date".into(), amz_date.clone()));
-        if body.is_some() {
-            send_headers.push(("content-type".into(), "application/octet-stream".into()));
-        }
-        if let Some(creds) = &self.config.credentials {
-            if let Some(token) = &creds.session_token {
-                send_headers.push(("x-amz-security-token".into(), token.clone()));
-            }
-            let mut sig_headers: Vec<(&str, &str)> = Vec::with_capacity(send_headers.len() + 1);
-            sig_headers.push(("host", &host_header));
-            for (k, v) in &send_headers {
-                sig_headers.push((k.as_str(), v.as_str()));
-            }
-            let sig = sign_v4(
-                method,
-                &canonical_uri,
-                &[],
-                &sig_headers,
-                &payload_sha256,
-                &amz_date,
-                &self.config.region,
-                "s3",
-                &creds.access_key_id,
-                &creds.secret_access_key,
-            );
-            send_headers.push(("authorization".into(), sig.authorization));
-        }
-
-        let dir = PrivateDir::new("s3")
-            .map_err(|e| S3Error::TransportOrRemote(format!("cannot create private temp dir: {e}")))?;
-        let resp_path = dir.path().join("resp.bin");
-        // Pre-create private 0600 output file so curl writes into our owned file.
-        drop(
-            dir.create_file("resp.bin")
-                .map_err(|e| S3Error::TransportOrRemote(format!("cannot create response file: {e}")))?,
-        );
-
-        let upload_path = if let Some(bytes) = body {
-            let mut f = dir
-                .create_file("req.bin")
-                .map_err(|e| S3Error::TransportOrRemote(format!("cannot create upload file: {e}")))?;
-            f.write_all(bytes)
-                .map_err(|e| S3Error::TransportOrRemote(format!("cannot write upload file: {e}")))?;
-            Some(dir.path().join("req.bin"))
-        } else {
-            None
-        };
-
-        let config_text = build_curl_config(
-            method,
-            &full_url,
-            &send_headers,
-            &resp_path,
-            upload_path.as_deref(),
-            self.config.timeout_secs,
-            max_response_bytes,
-        )
-        .map_err(S3Error::TransportOrRemote)?;
-
-        let mut child = Command::new(&self.curl_bin)
-            .args(curl_cli_args(is_https))
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|e| S3Error::TransportOrRemote(format!("cannot spawn curl: {e}")))?;
-
-        if let Some(mut stdin) = child.stdin.take() {
-            let _ = stdin.write_all(config_text.as_bytes());
-        }
-        let out = child
-            .wait_with_output()
-            .map_err(|e| S3Error::TransportOrRemote(format!("curl failed: {e}")))?;
-
-        if !out.status.success() {
-            // Exit code 63 is CURLE_FILESIZE_EXCEEDED (`max-filesize`).
-            if out.status.code() == Some(63) {
+    /// Streams an object from S3 while strictly enforcing `max_bytes` before
+    /// buffering the full payload in memory.
+    fn get_object_capped(&self, key: &str, max_bytes: u64) -> Result<Option<Vec<u8>>, S3Error> {
+        let store = self.store()?;
+        let rt = s3_runtime()?;
+        let path = ObjectPath::from(key);
+        rt.block_on(async {
+            let res = match store.get(&path).await {
+                Ok(res) => res,
+                Err(object_store::Error::NotFound { .. }) => return Ok(None),
+                Err(e) => return Err(format_object_store_error("GET", e)),
+            };
+            if res.meta.size > max_bytes {
                 return Err(S3Error::Integrity(format!(
-                    "remote object exceeds download size cap ({max_response_bytes} bytes)"
+                    "remote object exceeds download size cap ({max_bytes} bytes)"
                 )));
             }
-            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-            return Err(S3Error::TransportOrRemote(if stderr.is_empty() {
-                format!("curl exited with status {}", out.status)
+            let initial_cap = usize::try_from(res.meta.size.min(max_bytes).min(1 << 20)).unwrap_or(0);
+            let mut buf = Vec::with_capacity(initial_cap);
+            let mut stream = res.into_stream();
+            while let Some(chunk) = stream.next().await {
+                let chunk = chunk.map_err(|e| format_object_store_error("GET", e))?;
+                if (buf.len() as u64).saturating_add(chunk.len() as u64) > max_bytes {
+                    return Err(S3Error::Integrity(format!(
+                        "remote object exceeds download size cap ({max_bytes} bytes)"
+                    )));
+                }
+                buf.extend_from_slice(&chunk);
+            }
+            Ok(Some(buf))
+        })
+    }
+
+    fn put_object(&self, key: &str, compressed: Vec<u8>) -> Result<(), S3Error> {
+        let store = self.store()?;
+        let rt = s3_runtime()?;
+        let path = ObjectPath::from(key);
+        rt.block_on(async {
+            if compressed.len() > MULTIPART_THRESHOLD {
+                let mut upload = store
+                    .put_multipart(&path)
+                    .await
+                    .map_err(|e| format_object_store_error("PUT", e))?;
+                for chunk in compressed.chunks(MULTIPART_CHUNK_SIZE) {
+                    if let Err(e) = upload.put_part(PutPayload::from(chunk.to_vec())).await {
+                        let _ = upload.abort().await;
+                        return Err(format_object_store_error("PUT", e));
+                    }
+                }
+                upload
+                    .complete()
+                    .await
+                    .map_err(|e| format_object_store_error("PUT", e))?;
             } else {
-                format!("curl: {stderr}")
-            }));
-        }
-
-        let status_str = String::from_utf8_lossy(&out.stdout);
-        let status: u16 = status_str
-            .trim()
-            .parse()
-            .map_err(|_| S3Error::TransportOrRemote(format!("unexpected curl HTTP status `{}`", status_str.trim())))?;
-        if status == 0 {
-            return Err(S3Error::TransportOrRemote("no HTTP response received from S3 endpoint".into()));
-        }
-
-        let resp_body = if method == "HEAD" {
-            Vec::new()
-        } else {
-            let f = fs::File::open(&resp_path)
-                .map_err(|e| S3Error::TransportOrRemote(format!("cannot read S3 response: {e}")))?;
-            let mut buf = Vec::new();
-            f.take(max_response_bytes.saturating_add(1))
-                .read_to_end(&mut buf)
-                .map_err(|e| S3Error::TransportOrRemote(format!("cannot read S3 response: {e}")))?;
-            if buf.len() as u64 > max_response_bytes {
-                return Err(S3Error::Integrity(format!(
-                    "remote object exceeds download size cap ({max_response_bytes} bytes)"
-                )));
+                store
+                    .put(&path, PutPayload::from(compressed))
+                    .await
+                    .map_err(|e| format_object_store_error("PUT", e))?;
             }
-            buf
-        };
-
-        Ok(HttpResponse { status, body: resp_body })
+            Ok(())
+        })
     }
 }
 
@@ -1560,7 +1488,7 @@ fn prepare_payload_for_upload(
             raw_bytes.len()
         )));
     }
-    let compressed = compress_lz4(raw_bytes).map_err(S3Error::Integrity)?;
+    let compressed = compress_zstd(raw_bytes).map_err(S3Error::Integrity)?;
     if compressed.len() as u64 > max_compressed {
         return Err(S3Error::Integrity(format!(
             "compressed {label} size ({} bytes) exceeds remote upload cap ({max_compressed} bytes)",
@@ -1568,65 +1496,6 @@ fn prepare_payload_for_upload(
         )));
     }
     Ok(compressed)
-}
-
-fn format_http_error(method: &str, status: u16, body: &[u8]) -> String {
-    let hint = if status == 403 && matches!(method, "HEAD" | "GET") {
-        "; check credentials and ensure s3:ListBucket is granted so missing keys return 404"
-    } else {
-        ""
-    };
-    match extract_s3_error_code(body) {
-        Some(code) => format!("S3 {method} failed with HTTP {status} ({code}{hint})"),
-        None if !hint.is_empty() => format!("S3 {method} failed with HTTP {status} ({})", &hint[2..]),
-        None => format!("S3 {method} failed with HTTP {status}"),
-    }
-}
-
-/// Builds curl `--config -` text delivered over stdin.
-pub(crate) fn build_curl_config(
-    method: &str,
-    url: &str,
-    headers: &[(String, String)],
-    output_path: &Path,
-    upload_path: Option<&Path>,
-    timeout_secs: u64,
-    max_filesize: u64,
-) -> Result<String, String> {
-    let connect_timeout = timeout_secs.clamp(1, 15);
-    let out_str = output_path
-        .to_str()
-        .ok_or("temporary response path is not valid UTF-8")?;
-
-    let mut cfg = String::with_capacity(512);
-    cfg.push_str("silent\n");
-    cfg.push_str("show-error\n");
-    let _ = writeln!(cfg, "connect-timeout = {connect_timeout}");
-    cfg.push_str("speed-limit = 1024\n");
-    let _ = writeln!(cfg, "speed-time = {timeout_secs}");
-    cfg.push_str("max-redirs = 0\n");
-    if method == "HEAD" {
-        cfg.push_str("head\n");
-    } else {
-        let _ = writeln!(cfg, "request = {}", curl_quote(method)?);
-    }
-    if method == "GET" && max_filesize > 0 {
-        let _ = writeln!(cfg, "max-filesize = {max_filesize}");
-    }
-    if let Some(up) = upload_path {
-        let up_str = up.to_str().ok_or("temporary upload path is not valid UTF-8")?;
-        let _ = writeln!(cfg, "upload-file = {}", curl_quote(up_str)?);
-        // Disable `Expect: 100-continue` so PUT never stalls 1s on servers that skip 100.
-        cfg.push_str("header = \"Expect:\"\n");
-    }
-    let _ = writeln!(cfg, "output = {}", curl_quote(out_str)?);
-    cfg.push_str("write-out = \"%{http_code}\"\n");
-    for (k, v) in headers {
-        let line = format!("{k}: {v}");
-        let _ = writeln!(cfg, "header = {}", curl_quote(&line)?);
-    }
-    let _ = writeln!(cfg, "url = {}", curl_quote(url)?);
-    Ok(cfg)
 }
 
 // ---------------------------------------------------------------------------
@@ -1688,181 +1557,11 @@ pub fn strip_child_env(cmd: &mut Command) {
 mod tests {
     use super::*;
     use crate::store::StoreConfig;
+    use std::net::TcpListener;
+    use std::thread;
 
     #[test]
-    fn hmac_sha256_rfc4231_vectors() {
-        // RFC 4231 Test Case 1
-        assert_eq!(
-            sha256::hex(&hmac_sha256(&[0x0b; 20], b"Hi There")),
-            "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7"
-        );
-        // RFC 4231 Test Case 2
-        assert_eq!(
-            sha256::hex(&hmac_sha256(b"Jefe", b"what do ya want for nothing?")),
-            "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
-        );
-        // RFC 4231 Test Case 3
-        assert_eq!(
-            sha256::hex(&hmac_sha256(&[0xaa; 20], &[0xdd; 50])),
-            "773ea91e36800e46854db8ebd09181a72959098b3ef8c122d9635514ced565fe"
-        );
-        // RFC 4231 Test Case 6 (key longer than 64-byte block size)
-        assert_eq!(
-            sha256::hex(&hmac_sha256(&[0xaa; 131], b"Test Using Larger Than Block-Size Key - Hash Key First")),
-            "60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54"
-        );
-        // RFC 4231 Test Case 7 (long key + long message)
-        assert_eq!(
-            sha256::hex(&hmac_sha256(
-                &[0xaa; 131],
-                b"This is a test using a larger than block-size key and a larger than block-size data. The key needs to be hashed before being used by the HMAC algorithm."
-            )),
-            "9b09ffa71b942fcb27635fbcd5b0e944bfdc63644f0713938a7f51535c3a35e2"
-        );
-    }
-
-    #[test]
-    fn aws_sigv4_official_s3_get_object_vector() {
-        // Official AWS S3 SigV4 "Example: GET Object" vector.
-        let out = sign_v4(
-            "GET",
-            "/test.txt",
-            &[],
-            &[
-                ("Host", "examplebucket.s3.amazonaws.com"),
-                ("Range", "bytes=0-9"),
-                ("x-amz-content-sha256", EMPTY_PAYLOAD_SHA256),
-                ("x-amz-date", "20130524T000000Z"),
-            ],
-            EMPTY_PAYLOAD_SHA256,
-            "20130524T000000Z",
-            "us-east-1",
-            "s3",
-            "AKIAIOSFODNN7EXAMPLE",
-            "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
-        );
-        assert_eq!(out.signed_headers, "host;range;x-amz-content-sha256;x-amz-date");
-        assert_eq!(
-            out.signature,
-            "f0e8bdb87c964420e857bd35b5d6ed310bd44f0170aba48dd91039c6036bdb41"
-        );
-        assert_eq!(
-            out.authorization,
-            "AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/20130524/us-east-1/s3/aws4_request, SignedHeaders=host;range;x-amz-content-sha256;x-amz-date, Signature=f0e8bdb87c964420e857bd35b5d6ed310bd44f0170aba48dd91039c6036bdb41"
-        );
-    }
-
-    #[test]
-    fn aws_sigv4_official_s3_put_object_vector() {
-        // Official AWS S3 SigV4 "Example: PUT Object" vector (tests URI encoding of `$` and payload hash).
-        let payload = b"Welcome to Amazon S3.";
-        let payload_hash = sha256::hex_of(payload);
-        assert_eq!(
-            payload_hash,
-            "44ce7dd67c959e0d3524ffac1771dfbba87d2b6b4b4e99e42034a8b803f8b072"
-        );
-        let uri = uri_encode_path("/test$file.text");
-        assert_eq!(uri, "/test%24file.text");
-        let out = sign_v4(
-            "PUT",
-            &uri,
-            &[],
-            &[
-                ("Host", "examplebucket.s3.amazonaws.com"),
-                ("Date", "Fri, 24 May 2013 00:00:00 GMT"),
-                ("x-amz-content-sha256", &payload_hash),
-                ("x-amz-date", "20130524T000000Z"),
-                ("x-amz-storage-class", "REDUCED_REDUNDANCY"),
-            ],
-            &payload_hash,
-            "20130524T000000Z",
-            "us-east-1",
-            "s3",
-            "AKIAIOSFODNN7EXAMPLE",
-            "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
-        );
-        assert_eq!(
-            out.signed_headers,
-            "date;host;x-amz-content-sha256;x-amz-date;x-amz-storage-class"
-        );
-        assert_eq!(
-            out.signature,
-            "98ad721746da40c64f1a55b78f14c238d841ea1380cd77a1b5971af0ece108bd"
-        );
-    }
-
-    #[test]
-    fn aws_sigv4_official_query_and_sts_token_vectors() {
-        // Official AWS SigV4 General Reference example (canonical query string).
-        let out = sign_v4(
-            "GET",
-            "/",
-            &[("Version", "2010-05-08"), ("Action", "ListUsers")],
-            &[
-                ("Content-Type", "application/x-www-form-urlencoded; charset=utf-8"),
-                ("Host", "iam.amazonaws.com"),
-                ("X-Amz-Date", "20150830T123600Z"),
-            ],
-            EMPTY_PAYLOAD_SHA256,
-            "20150830T123600Z",
-            "us-east-1",
-            "iam",
-            "AKIDEXAMPLE",
-            "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY",
-        );
-        assert_eq!(
-            out.signature,
-            "5d672d79c15b13162d9279b0855cfba6789a8edb4c82c400e06b5924a6f2b5d7"
-        );
-
-        // Verify STS session token is included in signed headers and changes signature.
-        let without_tok = sign_v4(
-            "GET",
-            "/v2/blobs/aa/bb",
-            &[],
-            &[
-                ("host", "cache.s3.us-east-1.amazonaws.com"),
-                ("x-amz-content-sha256", EMPTY_PAYLOAD_SHA256),
-                ("x-amz-date", "20260101T000000Z"),
-            ],
-            EMPTY_PAYLOAD_SHA256,
-            "20260101T000000Z",
-            "us-east-1",
-            "s3",
-            "AKIAEXAMPLE",
-            "SECRETEXAMPLE",
-        );
-        let with_tok = sign_v4(
-            "GET",
-            "/v2/blobs/aa/bb",
-            &[],
-            &[
-                ("host", "cache.s3.us-east-1.amazonaws.com"),
-                ("x-amz-content-sha256", EMPTY_PAYLOAD_SHA256),
-                ("x-amz-date", "20260101T000000Z"),
-                ("x-amz-security-token", "FwoGZXIvYXdzEBYaDTestToken"),
-            ],
-            EMPTY_PAYLOAD_SHA256,
-            "20260101T000000Z",
-            "us-east-1",
-            "s3",
-            "AKIAEXAMPLE",
-            "SECRETEXAMPLE",
-        );
-        assert!(with_tok.signed_headers.contains("x-amz-security-token"));
-        assert_ne!(without_tok.signature, with_tok.signature);
-    }
-
-    #[test]
-    fn utc_date_formatting_matches_known_timestamps() {
-        assert_eq!(format_amz_date(0), "19700101T000000Z");
-        assert_eq!(format_amz_date(1_369_353_600), "20130524T000000Z");
-        assert_eq!(format_amz_date(1_440_938_160), "20150830T123600Z");
-        assert_eq!(format_amz_date(1_709_210_096), "20240229T123456Z"); // leap day
-    }
-
-    #[test]
-    fn url_construction_virtual_hosted_path_style_and_custom_endpoints() {
+    fn endpoint_key_layout_and_path_style_resolution() {
         let resolve = |cfg: S3StoreConfig| resolve_config_with_env(Some(&cfg), |_| None).unwrap().unwrap();
 
         // Standard AWS virtual-hosted (default when no custom endpoint).
@@ -1873,13 +1572,13 @@ mod tests {
             ..Default::default()
         });
         assert!(!aws.path_style);
+        assert!(!aws.allow_http_transport());
+        assert_eq!(aws.effective_endpoint(), None);
         let key = aws.unit_object_key(&"a".repeat(64));
-        assert_eq!(key, format!("ci/rust/v2/units/aa/{}.json.lz4", "a".repeat(64)));
-        let (https, host, uri, url) = aws.target_for_key(&key);
-        assert!(https);
-        assert_eq!(host, "my-cache.s3.eu-west-1.amazonaws.com");
-        assert_eq!(uri, format!("/{key}"));
-        assert_eq!(url, format!("https://my-cache.s3.eu-west-1.amazonaws.com/{key}"));
+        assert_eq!(key, format!("ci/rust/v2/units/aa/{}.json.zst", "a".repeat(64)));
+        let blob_key = aws.blob_object_key(&"b".repeat(64));
+        assert_eq!(blob_key, format!("ci/rust/v2/blobs/bb/{}.zst", "b".repeat(64)));
+        assert!(build_amazon_s3(&aws).is_ok());
 
         // Standard AWS explicit path-style.
         let aws_ps = resolve(S3StoreConfig {
@@ -1888,10 +1587,9 @@ mod tests {
             path_style: Some(true),
             ..Default::default()
         });
-        let (_, host, uri, url) = aws_ps.target_for_key("v2/blobs/ab/deadbeef.lz4");
-        assert_eq!(host, "s3.us-east-1.amazonaws.com");
-        assert_eq!(uri, "/my-cache/v2/blobs/ab/deadbeef.lz4");
-        assert_eq!(url, "https://s3.us-east-1.amazonaws.com/my-cache/v2/blobs/ab/deadbeef.lz4");
+        assert!(aws_ps.path_style);
+        assert_eq!(aws_ps.effective_endpoint(), None);
+        assert!(build_amazon_s3(&aws_ps).is_ok());
 
         // AWS S3 bucket with dots auto-switches to path-style to avoid TLS wildcard mismatch.
         let aws_dotted = resolve(S3StoreConfig {
@@ -1900,11 +1598,7 @@ mod tests {
             ..Default::default()
         });
         assert!(aws_dotted.path_style);
-        let (https, host, uri, url) = aws_dotted.target_for_key("v2/blobs/ab/deadbeef.lz4");
-        assert!(https);
-        assert_eq!(host, "s3.us-east-1.amazonaws.com");
-        assert_eq!(uri, "/my.dotted.cache/v2/blobs/ab/deadbeef.lz4");
-        assert_eq!(url, "https://s3.us-east-1.amazonaws.com/my.dotted.cache/v2/blobs/ab/deadbeef.lz4");
+        assert!(build_amazon_s3(&aws_dotted).is_ok());
 
         // Cloudflare R2 custom endpoint defaults to path-style.
         let r2 = resolve(S3StoreConfig {
@@ -1914,11 +1608,12 @@ mod tests {
             ..Default::default()
         });
         assert!(r2.path_style);
-        let (https, host, uri, url) = r2.target_for_key("v2/blobs/00/abc.lz4");
-        assert!(https);
-        assert_eq!(host, "acct123.r2.cloudflarestorage.com");
-        assert_eq!(uri, "/forge-builds/v2/blobs/00/abc.lz4");
-        assert_eq!(url, "https://acct123.r2.cloudflarestorage.com/forge-builds/v2/blobs/00/abc.lz4");
+        assert!(!r2.allow_http_transport());
+        assert_eq!(
+            r2.effective_endpoint().as_deref(),
+            Some("https://acct123.r2.cloudflarestorage.com")
+        );
+        assert!(build_amazon_s3(&r2).is_ok());
 
         // Local MinIO on 127.0.0.1 HTTP allowed without explicit allow_http.
         let minio = resolve(S3StoreConfig {
@@ -1927,11 +1622,9 @@ mod tests {
             ..Default::default()
         });
         assert!(minio.path_style);
-        let (https, host, uri, url) = minio.target_for_key("");
-        assert!(!https);
-        assert_eq!(host, "127.0.0.1:9000");
-        assert_eq!(uri, "/dev-cache");
-        assert_eq!(url, "http://127.0.0.1:9000/dev-cache");
+        assert!(minio.allow_http_transport());
+        assert_eq!(minio.effective_endpoint().as_deref(), Some("http://127.0.0.1:9000"));
+        assert!(build_amazon_s3(&minio).is_ok());
 
         // Custom endpoint with explicit path_style = false (virtual-hosted).
         let vh = resolve(S3StoreConfig {
@@ -1940,11 +1633,95 @@ mod tests {
             path_style: Some(false),
             ..Default::default()
         });
-        let (https, host, uri, url) = vh.target_for_key("v2/units/aa/key.json.lz4");
-        assert!(https);
-        assert_eq!(host, "team-cache.s3.us-west-004.backblazeb2.com");
-        assert_eq!(uri, "/v2/units/aa/key.json.lz4");
-        assert_eq!(url, "https://team-cache.s3.us-west-004.backblazeb2.com/v2/units/aa/key.json.lz4");
+        assert!(!vh.path_style);
+        assert_eq!(
+            vh.effective_endpoint().as_deref(),
+            Some("https://team-cache.s3.us-west-004.backblazeb2.com")
+        );
+        assert!(build_amazon_s3(&vh).is_ok());
+    }
+
+    #[test]
+    fn credential_precedence_isolation_and_chain_resolution() {
+        let base = S3StoreConfig {
+            bucket: Some("my-cache".into()),
+            ..Default::default()
+        };
+
+        // 1. FORGE_STORE_S3_* takes precedence over AWS_* and NEVER inherits AWS_SESSION_TOKEN.
+        let resolved = resolve_config_with_env(Some(&base), |k| match k {
+            "FORGE_STORE_S3_ACCESS_KEY_ID" => Some("FORGE_AK".into()),
+            "FORGE_STORE_S3_SECRET_ACCESS_KEY" => Some("FORGE_SK".into()),
+            "AWS_ACCESS_KEY_ID" => Some("AWS_AK".into()),
+            "AWS_SECRET_ACCESS_KEY" => Some("AWS_SK".into()),
+            "AWS_SESSION_TOKEN" => Some("UNRELATED_AWS_TOK".into()),
+            _ => None,
+        })
+        .unwrap()
+        .unwrap();
+        match &resolved.auth {
+            S3Auth::Static(c) => {
+                assert_eq!(c.source, CredentialSource::ForgeEnv);
+                assert_eq!(c.access_key_id, "FORGE_AK");
+                assert_eq!(c.secret_access_key, "FORGE_SK");
+                assert_eq!(c.session_token, None, "must never inherit unrelated AWS_SESSION_TOKEN");
+            }
+            other => panic!("expected ForgeEnv static credentials, got {other:?}"),
+        }
+        assert!(!resolved.is_read_only());
+
+        // 2. Partial FORGE_STORE_S3_* or AWS_* credentials fail loudly.
+        assert!(
+            resolve_config_with_env(Some(&base), |k| (k == "FORGE_STORE_S3_ACCESS_KEY_ID").then(|| "AK".into()))
+                .is_err()
+        );
+        assert!(
+            resolve_config_with_env(Some(&base), |k| (k == "AWS_SECRET_ACCESS_KEY").then(|| "SK".into())).is_err()
+        );
+
+        // 3. AWS WebIdentity OIDC (GitHub Actions / EKS IRSA).
+        let oidc = resolve_config_with_env(Some(&base), |k| match k {
+            "AWS_WEB_IDENTITY_TOKEN_FILE" => Some("/var/run/secrets/token".into()),
+            "AWS_ROLE_ARN" => Some("arn:aws:iam::123456789012:role/ci".into()),
+            _ => None,
+        })
+        .unwrap()
+        .unwrap();
+        assert_eq!(oidc.auth, S3Auth::Ambient(CredentialSource::AwsWebIdentity));
+        assert!(oidc.has_credentials());
+        assert!(!oidc.is_read_only());
+
+        // 4. Shared ~/.aws/credentials file respecting AWS_PROFILE.
+        let tmp = std::env::temp_dir().join(format!("forge-s3-creds-test-{}", std::process::id()));
+        fs::write(
+            &tmp,
+            "# comment\n[default]\naws_access_key_id = DEF_AK\naws_secret_access_key = DEF_SK\n\n[ci]\naws_access_key_id = CI_AK\naws_secret_access_key = CI_SK\naws_session_token = CI_TOK\n",
+        )
+        .unwrap();
+        let tmp_str = tmp.to_string_lossy().into_owned();
+        let from_file = resolve_config_with_env(Some(&base), |k| match k {
+            "AWS_SHARED_CREDENTIALS_FILE" => Some(tmp_str.clone()),
+            "AWS_PROFILE" => Some("ci".into()),
+            _ => None,
+        })
+        .unwrap()
+        .unwrap();
+        let _ = fs::remove_file(&tmp);
+        match &from_file.auth {
+            S3Auth::Static(c) => {
+                assert_eq!(c.source, CredentialSource::AwsSharedFile);
+                assert_eq!(c.access_key_id, "CI_AK");
+                assert_eq!(c.secret_access_key, "CI_SK");
+                assert_eq!(c.session_token.as_deref(), Some("CI_TOK"));
+            }
+            other => panic!("expected AwsSharedFile credentials, got {other:?}"),
+        }
+
+        // 5. No credentials -> Anonymous (unsigned public-read, effective read-only).
+        let anon = resolve_config_with_env(Some(&base), |_| None).unwrap().unwrap();
+        assert_eq!(anon.auth, S3Auth::Anonymous);
+        assert!(!anon.has_credentials());
+        assert!(anon.is_read_only());
     }
 
     #[test]
@@ -2123,78 +1900,23 @@ timeout_secs = 45
     }
 
     #[test]
-    fn curl_args_and_config_keep_secrets_off_argv() {
-        let https_args = curl_cli_args(true);
-        assert_eq!(https_args[0], "-q");
-        assert!(https_args.contains(&"--proto"));
-        assert!(https_args.contains(&"=https"));
-        assert!(https_args.contains(&"--tlsv1.2"));
-        assert!(https_args.ends_with(&["--config", "-"]));
-
-        let http_args = curl_cli_args(false);
-        assert_eq!(http_args[0], "-q");
-        assert!(http_args.contains(&"=http"));
-        assert!(http_args.ends_with(&["--config", "-"]));
-
-        let cfg = build_curl_config(
-            "PUT",
-            "https://cache.s3.us-east-1.amazonaws.com/v2/blobs/aa/bb.lz4",
-            &[("authorization".into(), "AWS4-HMAC-SHA256 SecretSig".into())],
-            Path::new("/tmp/resp.bin"),
-            Some(Path::new("/tmp/req.bin")),
-            30,
-            4096,
-        )
-        .unwrap();
-        assert!(cfg.contains("connect-timeout = 15"), "{cfg}");
-        assert!(cfg.contains("speed-limit = 1024"), "{cfg}");
-        assert!(cfg.contains("speed-time = 30"), "{cfg}");
-        assert!(!cfg.contains("max-time"), "{cfg}");
-        assert!(cfg.contains("header = \"Expect:\""));
-        assert!(cfg.contains("max-redirs = 0"));
-        assert!(cfg.contains("authorization: AWS4-HMAC-SHA256 SecretSig"));
-        let short_cfg = build_curl_config(
-            "GET",
-            "https://example.com/x",
-            &[],
-            Path::new("/tmp/resp.bin"),
-            None,
-            5,
-            4096,
-        )
-        .unwrap();
-        assert!(short_cfg.contains("connect-timeout = 5"), "{short_cfg}");
-        assert!(short_cfg.contains("speed-time = 5"), "{short_cfg}");
-        // Reject CRLF injection into headers.
-        assert!(
-            build_curl_config(
-                "GET",
-                "https://example.com/x",
-                &[("x-test".into(), "a\r\nb".into())],
-                Path::new("/tmp/resp.bin"),
-                None,
-                30,
-                4096,
-            )
-            .is_err()
-        );
-    }
-
-    #[test]
-    fn lz4_cap_and_manifest_validation_reject_malicious_payloads() {
-        // Oversized size prefix (e.g. 500 MiB claimed in a 10-byte payload) is rejected before allocation.
-        let mut fake = (500u32 << 20).to_le_bytes().to_vec();
-        fake.extend_from_slice(&[0u8; 16]);
-        let err = decompress_lz4_capped(&fake, MAX_MANIFEST_DECOMPRESSED).unwrap_err();
+    fn zstd_cap_zip_bomb_and_manifest_validation_reject_malicious_payloads() {
+        // Real zstd zip bomb: 2 MiB of zeros compresses to < 200 bytes; streaming cap
+        // of 1024 bytes rejects it without allocating 2 MiB.
+        let bomb = compress_zstd(&vec![0u8; 2 << 20]).unwrap();
+        assert!(bomb.len() < 1024, "expected tiny compressed bomb, got {} bytes", bomb.len());
+        let err = decompress_zstd_capped(&bomb, 1024).unwrap_err();
         assert!(err.contains("exceeds cap"), "{err}");
 
-        // Truncated / corrupt LZ4 rejected.
-        assert!(decompress_lz4_capped(&[1, 2], 1024).is_err());
-        let mut corrupt = 100u32.to_le_bytes().to_vec();
-        corrupt.extend_from_slice(&[0xff, 0xff, 0xff]);
-        assert!(decompress_lz4_capped(&corrupt, 1024).is_err());
+        // Empty and corrupt zstd payloads are rejected.
+        assert!(decompress_zstd_capped(&[], 1024).is_err());
+        assert!(decompress_zstd_capped(&[0xff, 0xff, 0xff, 0xff], 1024).is_err());
 
-        // Valid round-trip manifest JSON + LZ4.
+        // Empty slice compresses and round-trips cleanly.
+        let empty_zst = compress_zstd(&[]).unwrap();
+        assert_eq!(decompress_zstd_capped(&empty_zst, 1024).unwrap(), Vec::<u8>::new());
+
+        // Valid round-trip manifest JSON + zstd level 3.
         let blob_sha = hash::hex_of(b"hello world");
         let k2 = "b".repeat(64);
         let m = Manifest {
@@ -2212,10 +1934,11 @@ timeout_secs = 45
             depinfo: Some(("demo.d".into(), blob_sha.clone())),
             stderr: blob_sha.clone(),
             stdout: String::new(),
+            final_link: false,
         };
         let encoded = encode_manifest_json(&k2, &m).unwrap();
-        let packed = compress_lz4(&encoded).unwrap();
-        let unpacked = decompress_lz4_capped(&packed, MAX_MANIFEST_DECOMPRESSED).unwrap();
+        let packed = compress_zstd(&encoded).unwrap();
+        let unpacked = decompress_zstd_capped(&packed, MAX_MANIFEST_DECOMPRESSED).unwrap();
         let (dec_k2, dec_m) = decode_manifest_json(&unpacked).unwrap();
         assert_eq!(dec_k2, k2);
         assert_eq!(dec_m, m);
@@ -2251,5 +1974,43 @@ timeout_secs = 45
         }))
         .unwrap();
         assert!(decode_manifest_json(&wrong_ver).is_err());
+    }
+
+    #[test]
+    fn compressed_download_stream_enforces_byte_cap() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut req = [0u8; 2048];
+                let _ = stream.read(&mut req);
+                let body = vec![b'x'; 2048];
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.write_all(&body);
+                let _ = stream.flush();
+            }
+        });
+
+        let cfg = resolve_config_with_env(
+            Some(&S3StoreConfig {
+                bucket: Some("cap-test".into()),
+                endpoint: Some(format!("http://{addr}")),
+                ..Default::default()
+            }),
+            |_| None,
+        )
+        .unwrap()
+        .unwrap();
+        let client = S3Client::new(cfg);
+        let err = client.get_object_capped("v2/blobs/aa/oversized.zst", 512).unwrap_err();
+        assert!(
+            matches!(err, S3Error::Integrity(ref msg) if msg.contains("download size cap")),
+            "expected Integrity download size cap error, got {err:?}"
+        );
+        let _ = handle.join();
     }
 }
