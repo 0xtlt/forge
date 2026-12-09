@@ -264,6 +264,14 @@ fn join(dir: &str, rel: &str) -> String {
     if dir.is_empty() { rel.to_string() } else { format!("{dir}/{rel}") }
 }
 
+/// `dir` from `root` with symbolic links resolved, when that stays inside
+/// `root`: the recipe writes real directories, never through a link.
+fn real_member(root: &Path, dir: &str) -> Option<String> {
+    let root = fs::canonicalize(root).ok()?;
+    let real = fs::canonicalize(root.join(dir)).ok()?;
+    normalize(real.strip_prefix(&root).ok()?)
+}
+
 /// One path component against one glob component: `*`, `?`, `[abc]`,
 /// `[a-z]`, `[!a-z]` (or `[^a-z]`), the rest literal (as Cargo's `glob`).
 /// Every token but `*` takes exactly one byte, so retrying from the last
@@ -374,7 +382,8 @@ fn subdirs(root: &Path, dir: &str) -> Vec<String> {
     let Ok(entries) = fs::read_dir(root.join(dir)) else { return Vec::new() };
     let mut names: Vec<String> = entries
         .flatten()
-        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+        // `is_dir` follows links: Cargo keeps a member behind a symlinked directory.
+        .filter(|e| e.path().is_dir())
         .filter_map(|e| e.file_name().into_string().ok())
         .collect();
     names.sort();
@@ -389,9 +398,15 @@ fn expand_members(root: &Path, pattern: &str) -> Vec<String> {
         let mut next = Vec::new();
         for dir in &found {
             if part == "**" {
-                // The directory itself and all those below it.
+                // The directory itself and all those below it. A path is
+                // visited once: a symbolic link can lead back up.
                 let mut stack = vec![dir.clone()];
+                let mut seen = BTreeSet::new();
                 while let Some(d) = stack.pop() {
+                    let key = fs::canonicalize(root.join(&d)).unwrap_or_else(|_| root.join(&d));
+                    if !seen.insert(key) {
+                        continue;
+                    }
                     let mut children: Vec<String> = subdirs(root, &d).into_iter().map(|n| join(&d, &n)).collect();
                     children.reverse();
                     next.push(d);
@@ -706,6 +721,11 @@ pub fn prepare(manifest: &Path) -> Result<Recipe, String> {
     // path dependencies inherited from `[workspace.dependencies]`): kept whole.
     let mut real = BTreeSet::new();
     while let Some(dir) = real_queue.pop() {
+        // The same real path as the queue below, so [patch] directories
+        // are recognized there too.
+        let Some(dir) = real_member(root, &dir) else {
+            continue;
+        };
         if !real.insert(dir.clone()) {
             continue;
         }
@@ -737,9 +757,17 @@ pub fn prepare(manifest: &Path) -> Result<Recipe, String> {
     let mut seen = BTreeSet::new();
     let mut packages = BTreeMap::new();
     while let Some(dir) = queue.pop() {
-        if !seen.insert(dir.clone()) {
+        // A member reached through a symbolic link is the package at its
+        // real path: the recipe writes real directories, never through a
+        // link.
+        let Some(canonical) = real_member(root, &dir) else {
+            eprintln!("forge docker: warning: {dir} is outside the workspace; the recipe leaves it out");
+            continue;
+        };
+        if !seen.insert(canonical.clone()) {
             continue;
         }
+        let dir = canonical;
         let manifest_rel = join(&dir, "Cargo.toml");
         let path = root.join(&manifest_rel);
         if !path.is_file() {
@@ -2418,5 +2446,44 @@ mod tests {
         let mut pat: Vec<&str> = std::iter::repeat_n("**", 5_000).collect();
         pat.push("b");
         assert!(!glob_match(&pat, &comps));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_member_behind_a_symlinked_directory_is_found() {
+        let d = Dir::new("symlink-member");
+        d.write(&[
+            ("Cargo.toml", "[workspace]\nmembers = [\"crates/*\"]\n"),
+            ("shared/x/Cargo.toml", "[package]\nname = \"x\"\nversion = \"0.1.0\"\n"),
+            ("shared/x/src/lib.rs", ""),
+        ]);
+        fs::create_dir_all(d.0.join("crates")).unwrap();
+        std::os::unix::fs::symlink(d.0.join("shared/x"), d.0.join("crates/x")).unwrap();
+        let r = prepare(&d.0.join("Cargo.toml")).unwrap();
+        let names: Vec<&str> = r.packages.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(names, ["x"]);
+        // The recipe names the real directory: materialize never writes
+        // through the link.
+        assert!(r.files.contains_key("shared/x/Cargo.toml"));
+        let out = Dir::new("symlink-member-out");
+        fs::create_dir_all(out.0.join("crates")).unwrap();
+        std::os::unix::fs::symlink(out.0.join("shared/x"), out.0.join("crates/x")).unwrap();
+        materialize(&r, &out.0).unwrap();
+        assert!(out.0.join("shared/x/Cargo.toml").is_file());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlink_cycle_ends_member_expansion() {
+        let d = Dir::new("symlink-cycle");
+        d.write(&[
+            ("Cargo.toml", "[workspace]\nmembers = [\"crates/**\"]\n"),
+            ("crates/a/Cargo.toml", "[package]\nname = \"a\"\nversion = \"0.1.0\"\n"),
+        ]);
+        // crates/loop is the workspace root again: ** must not walk it forever.
+        std::os::unix::fs::symlink(&d.0, d.0.join("crates/loop")).unwrap();
+        let found = expand_members(&d.0, "crates/**");
+        assert!(found.contains(&"crates/a".to_string()), "{found:?}");
+        assert!(found.len() < 20, "{found:?}");
     }
 }
