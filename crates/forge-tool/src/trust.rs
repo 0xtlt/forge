@@ -132,7 +132,13 @@ mod linux {
     }
 
     pub(super) fn writers(euid: u32) -> Writers {
+        // The id numbered 0 is root's group only where `gid_map` says so: in a
+        // namespace an unprivileged user made, it is that user's own group,
+        // which may be shared. Every return below, the early ones included,
+        // trusts only what the map says.
+        let gid_map = fs::read_to_string("/proc/self/gid_map").ok();
         let mut writers = Writers::strict(euid);
+        writers.groups = root_group(gid_map.as_deref()).into_iter().collect();
         // Without the file glibc reads the files; a file it cannot read here
         // may name any source.
         let nsswitch = match fs::read_to_string("/etc/nsswitch.conf") {
@@ -156,7 +162,6 @@ mod linux {
             return writers;
         };
         let uid_map = fs::read_to_string("/proc/self/uid_map").ok();
-        let gid_map = fs::read_to_string("/proc/self/gid_map").ok();
         // In a user namespace the account files may be the sandbox's own
         // while the group is shared outside it: no private group there.
         if identity(uid_map.as_deref()) && identity(gid_map.as_deref()) {
@@ -167,17 +172,11 @@ mod linux {
                 Userdb::default()
             };
             writers.groups.extend(private_group(euid, &accounts, &groups, &userdb));
-        } else {
-            // The id numbered 0 is root's group only where `gid_map` says
-            // so: in a namespace an unprivileged user made, it is that
-            // user's own group, which may be shared.
-            writers.groups = root_group(gid_map.as_deref()).into_iter().collect();
-            if let Some(home) = accounts.iter().find(|a| a.uid == euid).map(|a| PathBuf::from(a.home)) {
-                let mut homes = vec![home.clone()];
-                homes.extend(home.canonicalize().ok());
-                let overflow = fs::read_to_string("/proc/sys/kernel/overflowuid").ok();
-                writers.unmapped = unmapped(uid_map.as_deref(), overflow.as_deref(), &homes);
-            }
+        } else if let Some(home) = accounts.iter().find(|a| a.uid == euid).map(|a| PathBuf::from(a.home)) {
+            let mut homes = vec![home.clone()];
+            homes.extend(home.canonicalize().ok());
+            let overflow = fs::read_to_string("/proc/sys/kernel/overflowuid").ok();
+            writers.unmapped = unmapped(uid_map.as_deref(), overflow.as_deref(), &homes);
         }
         writers
     }
@@ -688,21 +687,26 @@ mod tests {
         assert_eq!(root_group(None), None);
     }
 
+    /// In `unshare -Ur` (`FORGE_TRUST_TEST_NAMESPACE`), where gid 0 is the
+    /// caller's group: `Writers` trusts it only if `gid_map` maps root's.
+    fn namespace_trusts_root_group_only_if_mapped() {
+        let gid_map = std::fs::read_to_string("/proc/self/gid_map").ok();
+        let root_mapped = gid_map.as_deref().is_some_and(|map| {
+            map.lines().any(|line| {
+                let f: Vec<u64> = line.split_whitespace().filter_map(|x| x.parse().ok()).collect();
+                f.len() == 3 && f[1] == 0 && f[2] > 0
+            })
+        });
+        assert_eq!(Writers::current().group(0), root_mapped, "{gid_map:?}");
+    }
+
     /// Run in `unshare -Ur` (`FORGE_TRUST_TEST_NAMESPACE`), where gid 0 is
     /// the caller's group: `Writers` trusts it only if `gid_map` maps root's.
     #[test]
     fn a_namespace_trusts_the_group_numbered_zero_only_if_it_maps_root_s() {
         const NAME: &str = "trust::tests::a_namespace_trusts_the_group_numbered_zero_only_if_it_maps_root_s";
         if std::env::var_os("FORGE_TRUST_TEST_NAMESPACE").is_some() {
-            let gid_map = std::fs::read_to_string("/proc/self/gid_map").ok();
-            let root_mapped = gid_map.as_deref().is_some_and(|map| {
-                map.lines().any(|line| {
-                    let f: Vec<u64> = line.split_whitespace().filter_map(|x| x.parse().ok()).collect();
-                    f.len() == 3 && f[1] == 0 && f[2] > 0
-                })
-            });
-            assert_eq!(Writers::current().group(0), root_mapped, "{gid_map:?}");
-            return;
+            return namespace_trusts_root_group_only_if_mapped();
         }
         let unshare = std::process::Command::new("unshare").args(["-Ur", "--", "true"]).status();
         if !unshare.is_ok_and(|s| s.success()) {
@@ -716,6 +720,49 @@ mod tests {
         assert!(
             out.status.success(),
             "in `unshare -Ur`: {}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    /// Run in `unshare -Ur -m` with an `nsswitch.conf` naming another source
+    /// (`FORGE_TRUST_TEST_NAMESPACE`, `FORGE_TRUST_TEST_NSSWITCH`): the early
+    /// return must still trust gid 0 only if `gid_map` maps root's group.
+    #[test]
+    fn a_namespace_with_another_nsswitch_source_trusts_the_group_numbered_zero_only_if_it_maps_root_s() {
+        const NAME: &str =
+            "trust::tests::a_namespace_with_another_nsswitch_source_trusts_the_group_numbered_zero_only_if_it_maps_root_s";
+        if std::env::var_os("FORGE_TRUST_TEST_NAMESPACE").is_some() {
+            let Some(fake) = std::env::var_os("FORGE_TRUST_TEST_NSSWITCH") else {
+                return namespace_trusts_root_group_only_if_mapped();
+            };
+            let source = std::ffi::CString::new(fake.into_encoded_bytes()).unwrap();
+            let target = std::ffi::CString::new("/etc/nsswitch.conf").unwrap();
+            // SAFETY: both are valid C strings, and a bind mount reads no data.
+            let mounted = unsafe { libc::mount(source.as_ptr(), target.as_ptr(), std::ptr::null(), libc::MS_BIND, std::ptr::null()) };
+            if mounted != 0 {
+                return eprintln!("skipped: cannot bind-mount in this namespace");
+            }
+            return namespace_trusts_root_group_only_if_mapped();
+        }
+        let unshare = std::process::Command::new("unshare").args(["-Ur", "-m", "--", "true"]).status();
+        if !unshare.is_ok_and(|s| s.success()) {
+            return eprintln!("skipped: cannot create a user and mount namespace here");
+        }
+        let dir = std::env::temp_dir().join(format!("forge-trust-nsswitch-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let fake = dir.join("nsswitch.conf");
+        std::fs::write(&fake, "passwd: files sss\ngroup: files sss\n").unwrap();
+        let out = std::process::Command::new("unshare")
+            .args(["-Ur", "-m", "--", std::env::current_exe().unwrap().to_str().unwrap(), "--exact", NAME, "--nocapture"])
+            .env("FORGE_TRUST_TEST_NAMESPACE", "1")
+            .env("FORGE_TRUST_TEST_NSSWITCH", &fake)
+            .output()
+            .unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            out.status.success(),
+            "in `unshare -Ur -m`: {}{}",
             String::from_utf8_lossy(&out.stdout),
             String::from_utf8_lossy(&out.stderr)
         );
