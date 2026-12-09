@@ -4179,6 +4179,27 @@ impl Store {
         shard_entries(&self.root.join("units")).flat_map(child_entries)
     }
 
+    /// Every manifest, or the first error listing a directory of `units/`:
+    /// a collection that missed units would take the files they name for
+    /// unreferenced ones and remove them.
+    fn all_manifest_entries(&self) -> io::Result<Vec<fs::DirEntry>> {
+        let list = |dir: &Path| match list_dir(dir) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
+            listed => listed.map_err(|e| io::Error::new(e.kind(), format!("cannot list {}: {e}", dir.display()))),
+        };
+        let units = self.root.join("units");
+        if !fs::symlink_metadata(&units).is_ok_and(|md| md.is_dir()) {
+            return Ok(Vec::new());
+        }
+        let mut manifests = Vec::new();
+        for shard in list(&units)?.into_iter().filter(is_directory) {
+            for unit in list(&shard.path())?.into_iter().filter(is_directory) {
+                manifests.extend(list(&unit.path())?);
+            }
+        }
+        Ok(manifests)
+    }
+
     fn incr_entries(&self) -> impl Iterator<Item = fs::DirEntry> {
         shard_entries(&self.root.join("incr")).flat_map(child_entries)
     }
@@ -4639,7 +4660,7 @@ impl Store {
             blobs: Vec<String>,
         }
         let mut kept: Vec<KeptUnit> = Vec::new();
-        for (path, len, mtime) in self.manifest_entries().filter_map(cache_file) {
+        for (path, len, mtime) in self.all_manifest_entries()?.into_iter().filter_map(cache_file) {
             let age = now.duration_since(mtime).unwrap_or(Duration::ZERO);
             let expired = opts.all || opts.older_than.is_some_and(|limit| age >= limit);
             // A successfully evicted unit has no live references to trace.
@@ -7419,6 +7440,35 @@ mod tests {
         let cached = write_aged(&cache.join("v1/units/ab/k1/k2"), b"old", HOURS_2);
         assert_eq!(Store::new(&cache).auto_gc(u64::MAX).unwrap(), AutoGc::WithinBudget);
         assert!(!cached.exists() && !cache.join("v1").exists() && !cache.join("v2").exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A unit directory `gc` cannot list hides units whose files are still
+    /// in use: the collection fails instead of removing them as unreferenced.
+    #[cfg(unix)]
+    #[test]
+    fn gc_removes_nothing_when_it_cannot_list_every_unit() {
+        use std::os::unix::fs::PermissionsExt;
+        if running_as_root() {
+            return; // Permissions do not stop root.
+        }
+        let dir = test_dir("gc-unlisted-units");
+        let store = Store::open(&dir.join("store")).unwrap();
+        let unit = put(&store, &dir, &"a".repeat(64), &"1".repeat(64), "kept", b"still used");
+        let sha = &unit.outputs[0].sha;
+        let opts = GcOpts { older_than: Some(Duration::from_secs(30 * 86400)), max_bytes: None, all: false };
+        let k1_dir = store.unit_dir(&"a".repeat(64));
+        for unlisted in [store.root.join("units"), k1_dir.parent().unwrap().to_path_buf(), k1_dir.clone()] {
+            fs::set_permissions(&unlisted, fs::Permissions::from_mode(0o000)).unwrap();
+            let gc = store.gc(&opts);
+            fs::set_permissions(&unlisted, fs::Permissions::from_mode(0o700)).unwrap();
+            let err = gc.expect_err("gc must fail when it cannot list every unit");
+            assert!(err.to_string().contains(&unlisted.display().to_string()), "{err}");
+            assert_eq!(store.read_blob(sha).unwrap(), b"still used", "{} unreadable", unlisted.display());
+        }
+        let r = store.gc(&opts).unwrap();
+        assert_eq!((r.units_kept, r.blobs_removed), (1, 0));
+        assert_eq!(store.read_blob(sha).unwrap(), b"still used");
         let _ = fs::remove_dir_all(&dir);
     }
 
