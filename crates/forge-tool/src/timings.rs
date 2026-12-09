@@ -566,12 +566,14 @@ pub fn render_html(t: &Timeline, s: &Summary) -> String {
     let critical: std::collections::HashSet<usize> = s.critical_path.iter().copied().collect();
     let mut svg = String::new();
     let _ = write!(svg, r#"<svg viewBox="0 0 {W} {height}" width="100%" role="img" aria-label="build timeline">"#);
-    // Time axis: about ten ticks.
+    // Time axis: about ten ticks. A saved log can hold any time: adding the
+    // step again can pass `u64::MAX`, and a wrapped tick would draw forever.
     let step = nice_step(t.wall / 10);
     let mut tick = 0;
     while tick <= t.wall && step > 0 {
         let _ = write!(svg, r#"<line class="grid" x1="{0:.1}" x2="{0:.1}" y1="{1}" y2="{height}"/><text class="axis" x="{0:.1}" y="14">{2}</text>"#, x(tick), TOP - 4.0, secs(tick));
-        tick += step;
+        let Some(next) = tick.checked_add(step) else { break };
+        tick = next;
     }
     for (i, u) in t.units.iter().enumerate() {
         let (x0, w) = (x(u.start), (x(u.end) - x(u.start)).max(1.0));
@@ -1098,6 +1100,30 @@ mod tests {
         )
         .unwrap();
         assert_eq!(cmd(&["--from-log".into(), log.display().to_string()]), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The same extreme log with `--html`: the axis must stop at the end of
+    /// `u64` instead of wrapping and drawing ticks forever.
+    #[test]
+    fn extreme_timestamps_do_not_hang_the_html_axis() {
+        let dir = crate::store::test_dir("timings-extreme-html");
+        let (log, html) = (dir.join("log"), dir.join("t.html"));
+        let max = u64::MAX;
+        std::fs::write(
+            &log,
+            format!(
+                "build\t0\t{max}\t0\n\
+                 unit\ta\tt\tlib\t0\t0\tmiss\tforge\t\t1\n\
+                 unit\tb\tt\tlib\t{max}\t{max}\tmiss\tforge\t\t2\n"
+            ),
+        )
+        .unwrap();
+        let s = |p: &std::path::Path| p.display().to_string();
+        assert_eq!(cmd(&["--from-log".into(), s(&log), "--html".into(), s(&html)]), 0);
+        let text = std::fs::read_to_string(&html).unwrap();
+        assert!(text.contains("</svg>"));
+        assert!(text.matches("class=\"axis\"").count() <= 11, "the axis drew a wrapped tick");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
