@@ -1068,7 +1068,7 @@ fn cached_index(name: &str) -> Option<Vec<Release>> {
 fn index_base_url(configured: Option<String>) -> Result<String, String> {
     let base = configured.unwrap_or_else(|| "https://index.crates.io".into());
     let base = base.trim_end_matches('/').to_string();
-    let scheme_ok = ["https://", "http://", "file://"].iter().any(|s| base.len() > s.len() && base[..s.len()].eq_ignore_ascii_case(s));
+    let scheme_ok = ["https://", "http://", "file://"].iter().any(|s| base.len() > s.len() && base.as_bytes()[..s.len()].eq_ignore_ascii_case(s.as_bytes()));
     if !scheme_ok || base.chars().any(|c| c.is_whitespace() || c.is_control() || matches!(c, '"' | '\'' | '\\')) {
         return Err(format!("invalid index URL {base:?} (FORGE_INDEX_URL must be an https, http or file URL)"));
     }
@@ -1523,7 +1523,8 @@ async fn main() {
         assert_eq!(index_base_url(None).unwrap(), "https://index.crates.io");
         assert_eq!(check("https://index.crates.io/").unwrap(), "https://index.crates.io");
         assert!(check("file:///tmp/index").is_ok());
-        for bad in ["ftp://x", "-K/etc/passwd", "https://x\"\nurl = \"y", "https://a b", "index.crates.io"] {
+        assert!(check("https://example.com/caf\u{e9}").is_ok());
+        for bad in ["ftp://x", "-K/etc/passwd", "https://x\"\nurl = \"y", "https://a b", "index.crates.io", "https:/\u{e9}"] {
             assert!(check(bad).is_err(), "{bad:?}");
         }
     }
