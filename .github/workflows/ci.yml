@@ -262,6 +262,12 @@ jobs:
         run: sh -n install.sh && sh -n scripts/release/package.sh && sh -n scripts/release/build-stage2-pgo.sh
       - name: shellcheck
         run: shellcheck -s sh install.sh scripts/release/package.sh scripts/release/build-stage2-pgo.sh
+      - name: install.ps1 parses
+        shell: pwsh
+        run: |
+          $errors = $null
+          [System.Management.Automation.Language.Parser]::ParseFile("$PWD/install.ps1", [ref]$null, [ref]$errors) | Out-Null
+          if ($errors) { $errors | ForEach-Object { Write-Error "$($_.Extent.StartLineNumber): $($_.Message)" }; exit 1 }
       - name: YAML parses
         run: python3 -c 'import sys, yaml; [yaml.safe_load(open(p)) for p in sys.argv[1:]]' .github/workflows/*.yml .github/actions/*/action.yml
       - name: bench.py and release script unit tests

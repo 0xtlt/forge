@@ -59,6 +59,16 @@ forge self-update --check    # what is installed and what is available
 wsl -e sh -c "curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/0xtlt/forge/main/install.sh | sh"
 ```
 
+**Native Windows x64 MSVC (experimental, prebuilt):** with rustup's default `x86_64-pc-windows-msvc` toolchain and the Visual Studio C++ build tools. From PowerShell:
+
+```powershell
+irm https://raw.githubusercontent.com/0xtlt/forge/main/install.ps1 | iex
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/0xtlt/forge/main/install.ps1))) -Version v0.1.10   # or -Nightly when a nightly release publishes a Windows asset
+$env:FORGE_EXPERIMENTAL_WINDOWS = '1'
+```
+
+`install.ps1` does what `install.sh` does, with Windows' own `curl.exe` and `tar.exe`: it checks the archive's SHA-256, unpacks `forge.exe` and the prebuilt backends into `%USERPROFILE%\.forge`, installs Rust `1.100.1` with rustup, runs `forge setup`, and prints the `PATH` command. It replaces a `forge.exe` that is running by renaming it aside first. `forge self-update` on Windows is supported starting with the next release after `v0.1.10` (re-run `install.ps1` to upgrade `v0.1.10`), and `-Nightly` works only when a `nightly` release publishes a Windows asset.
+
 **Native Windows x64 MSVC (experimental, from source):** with rustup's default `x86_64-pc-windows-msvc` toolchain and the Visual Studio C++ build tools, nothing else to install. From PowerShell:
 
 ```powershell
