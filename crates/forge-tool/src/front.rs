@@ -4839,6 +4839,19 @@ fn store_config_usage(to_stderr: bool) {
     }
 }
 
+/// Refuses to rewrite `config.toml` while `[store.s3]` has a parse error so
+/// `config set`/`unset` never silently drops the user's `[store.s3]` section.
+fn check_s3_preservable(cfg: &store::StoreConfig, cfg_file: &Path) -> Result<(), ()> {
+    if let Some(why) = &cfg.s3_error {
+        eprintln!(
+            "forge: cannot update {}: invalid [store.s3] ({why}); fix or remove [store.s3] first",
+            cfg_file.display()
+        );
+        return Err(());
+    }
+    Ok(())
+}
+
 /// Sets (`Some`) or removes `store.max_size` in `config.toml`.
 fn update_max_size(home: &Path, cfg_file: &Path, max_size: Option<u64>) -> i32 {
     if !home.is_absolute() {
@@ -4857,8 +4870,8 @@ fn update_max_size(home: &Path, cfg_file: &Path, max_size: Option<u64>) -> i32 {
         println!("no store max_size configured");
         return 0;
     }
-    if let Some(why) = &cfg.s3_error {
-        eprintln!("forge: warning: ignoring invalid [store.s3] while updating {}: {why}", cfg_file.display());
+    if check_s3_preservable(&cfg, cfg_file).is_err() {
+        return 1;
     }
     cfg.max_size = max_size;
     if let Err(e) = store::save_store_config(home, &cfg) {
@@ -4978,8 +4991,8 @@ fn store_config_cmd(args: &[String]) -> i32 {
                 eprintln!("forge: store path is not valid UTF-8: {}", resolved_store.display());
                 return 1;
             };
-            if let Some(why) = &cfg.s3_error {
-                eprintln!("forge: warning: ignoring invalid [store.s3] while updating {}: {why}", cfg_file.display());
+            if check_s3_preservable(&cfg, &cfg_file).is_err() {
+                return 1;
             }
             if let Some(dir_arg) = project_dir {
                 let resolved_dir = store::resolve_cli_path(dir_arg, &cwd);
@@ -5051,8 +5064,8 @@ fn store_config_cmd(args: &[String]) -> i32 {
                     println!("no project store override configured for {}", resolved_dir.display());
                     return 0;
                 }
-                if let Some(why) = &cfg.s3_error {
-                    eprintln!("forge: warning: ignoring invalid [store.s3] while updating {}: {why}", cfg_file.display());
+                if check_s3_preservable(&cfg, &cfg_file).is_err() {
+                    return 1;
                 }
                 if let Err(e) = store::save_store_config(&home, &cfg) {
                     eprintln!("forge: cannot write {}: {e}", cfg_file.display());
@@ -5064,8 +5077,8 @@ fn store_config_cmd(args: &[String]) -> i32 {
                     println!("no global store override configured");
                     return 0;
                 }
-                if let Some(why) = &cfg.s3_error {
-                    eprintln!("forge: warning: ignoring invalid [store.s3] while updating {}: {why}", cfg_file.display());
+                if check_s3_preservable(&cfg, &cfg_file).is_err() {
+                    return 1;
                 }
                 if let Err(e) = store::save_store_config(&home, &cfg) {
                     eprintln!("forge: cannot write {}: {e}", cfg_file.display());

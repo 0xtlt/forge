@@ -466,33 +466,43 @@ fn s3_check_and_status_cli_verify_connection_and_never_leak_secrets() {
     assert!(!text.contains(TEST_SECRET), "secret leaked: {text}");
 
     // 4. An invalid [store.s3] field must NOT break `[store]` path resolution or
-    //    `forge store config set --max-size`.
+    //    `store status`, AND `forge store config set/unset` must refuse to rewrite
+    //    `config.toml` rather than silently deleting the user's `[store.s3]` section.
     let custom_store = tmp.path().join("custom-local-store");
-    write_trusted_config(
-        &home,
-        &format!(
-            "[store]\npath = \"{}\"\n\n[store.s3]\nbucket = \"INVALID_UPPER\"\n",
-            custom_store.display()
-        ),
+    let invalid_s3_toml = format!(
+        "[store]\npath = \"{}\"\nmax_size = \"4G\"\n\n[store.s3]\nbucket = \"my-cache\"\nendpoint = \"https://minio.example.com\"\ntimeout_secs = 900\n",
+        custom_store.display()
     );
+    write_trusted_config(&home, &invalid_s3_toml);
     let path_out = forge_cmd(&home, tmp.path()).args(["store", "path"]).output().unwrap();
     assert!(path_out.status.success(), "{}", combined(&path_out));
     assert_eq!(
         String::from_utf8_lossy(&path_out.stdout).trim(),
         custom_store.to_string_lossy()
     );
-    let max_out = forge_cmd(&home, tmp.path())
-        .args(["store", "config", "set", "--max-size", "8G"])
-        .output()
-        .unwrap();
-    let max_text = combined(&max_out);
-    assert!(max_out.status.success(), "{max_text}");
-    assert!(max_text.contains("store max_size set to 8G"), "{max_text}");
-    let path_out2 = forge_cmd(&home, tmp.path()).args(["store", "path"]).output().unwrap();
-    assert_eq!(
-        String::from_utf8_lossy(&path_out2.stdout).trim(),
-        custom_store.to_string_lossy()
-    );
+    let status_invalid = forge_cmd(&home, tmp.path()).args(["store", "status"]).output().unwrap();
+    let status_invalid_text = combined(&status_invalid);
+    assert!(status_invalid.status.success(), "{status_invalid_text}");
+    assert!(status_invalid_text.contains("invalid config"), "{status_invalid_text}");
+    let other_store = tmp.path().join("other-store");
+    let other_store_str = other_store.to_str().unwrap();
+    for args in [
+        vec!["store", "config", "set", "--max-size", "8G"],
+        vec!["store", "config", "set", other_store_str],
+        vec!["store", "config", "unset"],
+    ] {
+        let out = forge_cmd(&home, tmp.path()).args(&args).output().unwrap();
+        let text = combined(&out);
+        assert!(
+            !out.status.success(),
+            "`forge {}` must refuse to rewrite config.toml while [store.s3] is invalid:\n{text}",
+            args.join(" ")
+        );
+        assert!(text.contains("invalid [store.s3]"), "{text}");
+    }
+    // Verify config.toml is byte-for-byte untouched (bucket, endpoint, timeout_secs preserved).
+    let after_cfg = fs::read_to_string(home.join("config.toml")).unwrap();
+    assert_eq!(after_cfg, invalid_s3_toml, "config.toml must remain untouched");
 }
 
 #[cfg(unix)]
