@@ -188,9 +188,57 @@ pub struct Memory {
     pub heap: Vec<u8>,
     /// Size of each live heap allocation (for `realloc`).
     pub heap_sizes: FxHashMap<u64, u64>,
+    /// Debug-only provenance of the objects live in the stack region:
+    /// `(base, end)` of every stack slot, variadic argument area and
+    /// by-value parameter copy of the current call frames, sorted by base.
+    #[cfg(debug_assertions)]
+    pub stack_objects: Vec<(u64, u64)>,
 }
 
 impl Memory {
+    /// Debug-only: records the object `[base, base + size)` in the stack
+    /// region. Sizes are rounded up by the frame layout, so objects can
+    /// leave gaps but never overlap.
+    #[cfg(debug_assertions)]
+    pub fn add_stack_object(&mut self, base: u64, size: u64) {
+        if size != 0 {
+            self.stack_objects.push((base, base + size));
+        }
+    }
+
+    /// Debug-only: forgets the objects of the frames above `frame_base`
+    /// (the stack length before the outermost of them was entered).
+    #[cfg(debug_assertions)]
+    pub fn pop_stack_objects(&mut self, frame_base: u64) {
+        let base = STACK_BASE + frame_base;
+        self.stack_objects.retain(|&(b, _)| b < base);
+    }
+
+    /// Debug-only provenance check: an access that starts inside one stack
+    /// object must not extend past its end. The flat model would let it
+    /// silently reach the next object; a real machine has no provenance for
+    /// that, so it is UB.
+    #[cfg(debug_assertions)]
+    fn check_stack_object(&self, addr: u64, len: u64) {
+        if addr >> 32 != 2 {
+            return;
+        }
+        // Objects are pushed in increasing address order (frames grow up).
+        let i = self.stack_objects.partition_point(|&(b, _)| b <= addr);
+        if i == 0 {
+            return;
+        }
+        let (base, end) = self.stack_objects[i - 1];
+        if addr >= end {
+            return;
+        }
+        let access_end = addr.saturating_add(len);
+        debug_assert!(
+            access_end <= end,
+            "stack access {addr:#x}+{len:#x} starts in object {base:#x}..{end:#x} but extends past it"
+        );
+    }
+
     fn region(&self, addr: u64) -> Option<&Vec<u8>> {
         match addr >> 32 {
             1 => Some(&self.data),
@@ -208,6 +256,8 @@ impl Memory {
         }
     }
     pub fn slice(&self, addr: u64, len: u64) -> Result<&[u8], Trap> {
+        #[cfg(debug_assertions)]
+        self.check_stack_object(addr, len);
         let oob = Trap::OutOfBounds { addr, size: len };
         let r = self.region(addr).ok_or_else(|| oob.clone())?;
         let off = (addr & 0xffff_ffff) as usize;
@@ -218,6 +268,8 @@ impl Memory {
         Ok(&r[off..end])
     }
     pub fn slice_mut(&mut self, addr: u64, len: u64) -> Result<&mut [u8], Trap> {
+        #[cfg(debug_assertions)]
+        self.check_stack_object(addr, len);
         let oob = Trap::OutOfBounds { addr, size: len };
         let r = self.region_mut(addr).ok_or_else(|| oob.clone())?;
         let off = (addr & 0xffff_ffff) as usize;
@@ -529,10 +581,16 @@ impl<'m> Interpreter<'m> {
             return Err(Trap::StackOverflow);
         }
         self.mem.stack.resize(top, 0);
+        #[cfg(debug_assertions)]
+        for (s, &addr) in f.slots.iter().zip(&slot_addr) {
+            self.mem.add_stack_object(addr, s.size as u64);
+        }
         self.depth += 1;
         let r = self.run(f, &slot_addr, args);
         self.depth -= 1;
         self.mem.stack.truncate(frame_base);
+        #[cfg(debug_assertions)]
+        self.mem.pop_stack_objects(frame_base as u64);
         r
     }
 
@@ -555,6 +613,8 @@ impl<'m> Interpreter<'m> {
                 return Err(Trap::StackOverflow);
             }
             self.mem.stack.resize(at + size, 0);
+            #[cfg(debug_assertions)]
+            self.mem.add_stack_object(STACK_BASE + at as u64, size as u64);
             self.mem.store(arg, STACK_BASE + at as u64)?;
         }
         for ((&p, a), param) in params.iter().zip(args).zip(&f.sig.params) {
@@ -563,6 +623,8 @@ impl<'m> Interpreter<'m> {
                 let end = at.checked_add(size as usize).filter(|&end| end <= MAX_STACK).ok_or(Trap::StackOverflow)?;
                 let bytes = self.mem.slice(a.bits as u64, u64::from(size))?.to_vec();
                 self.mem.stack.resize(end, 0);
+                #[cfg(debug_assertions)]
+                self.mem.add_stack_object(STACK_BASE + at as u64, u64::from(size));
                 self.mem.stack[at..end].copy_from_slice(&bytes);
                 [u128::from(STACK_BASE + at as u64), 0]
             } else {
