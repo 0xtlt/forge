@@ -574,7 +574,11 @@ impl V0<'_> {
             let name = self.undisambiguated_ident()?;
             self.out.push_str(&name);
             self.out.push_str(" = ");
-            self.ty()?;
+            if self.eat(b'K') {
+                self.konst()?;
+            } else {
+                self.ty()?;
+            }
         }
         if !first {
             self.out.push('>');
@@ -680,6 +684,8 @@ mod tests {
         check("_RINvCs1234_1a1fAhj4_E", "a::f::<[u8; 4]>", Some("a"));
         check("_RINvCs1234_1a1fFlEuE", "a::f::<fn(i32)>", Some("a"));
         check("_RINvCs1234_1a1fFKCEmE", "a::f::<extern \"C\" fn() -> u32>", Some("a"));
+        // A dyn trait's associated const binding: `dyn ab::Trait<N = 0>`.
+        check("_RINvC1a1fDNtC2ab5Traitp1NKj0_EL_E", "a::f::<dyn ab::Trait<N = 0>>", Some("a"));
         // A truncated symbol stays mangled.
         check("_RNvCs1234_7mycra", "_RNvCs1234_7mycra", None);
         // A length that overflows stays mangled.
