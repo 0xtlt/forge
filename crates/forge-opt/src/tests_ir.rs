@@ -12079,6 +12079,59 @@ block0(a0: i64, a1: i64, a2: i64, b0: i64, b1: i64, b2: i64, n: i64, k: i64):
 }
 
 #[test]
+fn slice_compare_keeps_the_call_when_a_use_reads_the_result() {
+    // The short-prefix expansion stands for memcmp's sign only: it may
+    // replace the call (or the select that consumes it) only where every
+    // use reads the result as a sign. An addition reads the value.
+    let src = r#"
+decl @memcmp(i64, i64, i64) -> i32 import nounwind
+func @exact(i64, i64, i64, i64) -> i32 export {
+  ss0 = slot 8 align 8
+  ss1 = slot 8 align 8
+block0(a: i64, b: i64, n: i64, k: i64):
+  left = stack_addr ss0
+  right = stack_addr ss1
+  store a, left
+  store b, right
+  len = umin n, k
+  raw = call @memcmp(left, right, len)
+  one = iconst.i32 1
+  bumped = iadd raw, one
+  return bumped
+}
+func @tie(i64, i64, i64, i64) -> i64 export {
+  ss0 = slot 8 align 8
+  ss1 = slot 8 align 8
+block0(a: i64, b: i64, n: i64, k: i64):
+  left = stack_addr ss0
+  right = stack_addr ss1
+  store a, left
+  store b, right
+  len = umin n, k
+  raw = call @memcmp(left, right, len)
+  wide = sext.i64 raw
+  diff = isub n, k
+  order = select wide, wide, diff
+  one = iconst.i64 1
+  bumped = iadd order, one
+  return bumped
+}
+"#;
+    let m = passes_at(src, &["slice_cmp"], OptLevel::O3);
+    assert_has(&text(&m, "exact"), "call @memcmp");
+    assert_has(&text(&m, "tie"), "call @memcmp");
+    let mut runs = Vec::new();
+    for (a, b) in [(0x0200u64, 0u64), (0u64, 0x0200), (0xff01, 0x01ff), (0x1234, 0x1234)] {
+        for (n, k) in [(8, 8), (2, 8), (0, 0)] {
+            let args = vec![Val::u64(a), Val::u64(b), Val::u64(n), Val::u64(k)];
+            runs.push(("exact", args.clone()));
+            runs.push(("tie", args));
+        }
+    }
+    check_runs(src, &m, &runs);
+}
+
+#[test]
 fn cross_crate_scan_inlines_a_predicate_on_a_borrowed_key() {
     let scan = r#"
 decl @matches(i64, i64) -> i8 import
