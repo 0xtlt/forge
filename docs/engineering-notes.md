@@ -2266,8 +2266,7 @@ Differences from `x86_64-pc-windows-gnu`:
   pads `catch (...)` and gives calls in cleanup code none (an exception
   leaving a cleanup funclet terminates in the CRT), and `catch_unwind`
   catches `rust_panic&` through a copy of std's type descriptor
-  (`__forge_eh_catch_typeinfo`). This is experimental: `forge` keeps
-  unwinding MSVC units on LLVM unless `--unwind` is passed.
+  (`__forge_eh_catch_typeinfo`).
 * When cross-linking `x86_64-pc-windows-msvc` from a non-Windows host without
   an explicit `-Clinker`, `forge` passes `-Clinker=rust-lld` (`lld-link`
   flavor).
@@ -2275,8 +2274,8 @@ Differences from `x86_64-pc-windows-gnu`:
 ## Unwinding
 
 `panic=unwind` works on aarch64-apple-darwin,
-aarch64-unknown-linux-gnu, x86_64-apple-darwin, x86_64-unknown-linux-gnu
-and x86_64-pc-windows-gnu: `Drop` runs while a panic unwinds, `catch_unwind` / `resume_unwind` work, a panic in a destructor
+aarch64-unknown-linux-gnu, x86_64-apple-darwin, x86_64-unknown-linux-gnu,
+x86_64-pc-windows-gnu and x86_64-pc-windows-msvc: `Drop` runs while a panic unwinds, `catch_unwind` / `resume_unwind` work, a panic in a destructor
 during unwinding aborts like with LLVM, and libtest harnesses
 (`#[should_panic]`, failing tests) behave the same. `tests/run_unwind.sh`
 compares six programs with LLVM at `-Copt-level` 0 to 3 (for Linux with
@@ -2284,7 +2283,10 @@ compares six programs with LLVM at `-Copt-level` 0 to 3 (for Linux with
 `FORGE_LINUX_ARCH=amd64 TARGET=x86_64-unknown-linux-gnu` in the emulated
 one; for x86-64 Darwin with `TARGET=x86_64-apple-darwin`, run under
 Rosetta 2); `regex-syntax`'s test suite (147 tests) gives the same output
-with both backends on these targets.
+with both backends on these targets. On MSVC,
+`scripts/windows/test-x64.ps1 -Suite Unwind` compares the same programs
+with LLVM at O0-O3, and CI runs it with
+`cargo test -p forge --test e2e_unwind`.
 
 How it is built:
 

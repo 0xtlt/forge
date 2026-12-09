@@ -504,11 +504,9 @@ fn doctest_flags(encoded: Option<&str>, plain: Option<&str>, in_config: bool, pl
     Some((flags.join("\x1f"), true))
 }
 
-/// Drop the backend flag Forge added if this rustdoc invocation unwinds
-/// for MSVC (unless `forge --unwind` asked for Forge there: `force_unwind`,
-/// as for the rustc units) or wasm32. Cargo's rustdoc flags apply to every
-/// selected target.
-pub(super) fn gate_doctest_backend(args: &mut Vec<OsString>, backend_flag: &OsStr, host: &str, force_unwind: bool) {
+/// Drop the backend flag Forge added if this rustdoc invocation unwinds for
+/// wasm32. Cargo's rustdoc flags apply to every selected target.
+pub(super) fn gate_doctest_backend(args: &mut Vec<OsString>, backend_flag: &OsStr, host: &str) {
     let mut target = host;
     let mut panic_abort = false;
     let mut iter = args.iter();
@@ -530,7 +528,7 @@ pub(super) fn gate_doctest_backend(args: &mut Vec<OsString>, backend_flag: &OsSt
             panic_abort = value == "abort";
         }
     }
-    if !crate::wrapper::allows_forge_unwind(target, panic_abort, force_unwind)
+    if !crate::wrapper::allows_forge_unwind(target, panic_abort)
         && let Some(index) = args.iter().rposition(|arg| arg == backend_flag)
     {
         args.remove(index);
@@ -2318,7 +2316,7 @@ fn compilation_config<'a>(
     const SETTINGS: &[&str] = &["__FORGE_BACKEND_ID", "__FORGE_UNWIND", "__FORGE_CROSS"];
     // Only hashed when the option is on: the id of a build without it is
     // what it always was.
-    const OPTIONS: &[&str] = &["__FORGE_HOST_MACROS", "__FORGE_RELOCATE", "__FORGE_FORCE_UNWIND", "__FORGE_EAGER_CRATES", "__FORGE_NO_LLD"];
+    const OPTIONS: &[&str] = &["__FORGE_HOST_MACROS", "__FORGE_RELOCATE", "__FORGE_EAGER_CRATES", "__FORGE_NO_LLD"];
     let codegen = |name: &str| {
         (name.starts_with("FORGE_") || name.ends_with("_DEPLOYMENT_TARGET")) && crate::wrapper::tracks_env(name)
     };
@@ -4069,7 +4067,7 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, install_bins: bool) -> CargoRun
     if let Some(mode) = linux_gnu_no_lld_env(tc.host(), &tc.version, no_lld) {
         cmd.env("__FORGE_NO_LLD", mode);
     }
-    cmd.env_remove("__FORGE_CROSS").env_remove("__FORGE_FORCE_UNWIND");
+    cmd.env_remove("__FORGE_CROSS");
     // `--host-macros` / `FORGE_HOST_MACROS=1`: proc-macros and host
     // libraries through Forge too (see `wrapper.rs`, "Host code"). The
     // wrapper is told with `__FORGE_HOST_MACROS`; the variable itself is
@@ -4161,17 +4159,9 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, install_bins: bool) -> CargoRun
                     }
                 }
             }
-            let msvc_target = targets.iter().map(String::as_str).chain(targets.is_empty().then_some(tc.host()))
-                .any(|t| t == crate::wrapper::WINDOWS_MSVC);
             let wasm_target = targets.iter().any(|t| crate::wrapper::is_wasm32(t));
             if wasm_target && (panic != "abort" || kind == Kind::Tests) {
                 note("wasm32 units without -Cpanic=abort use LLVM");
-            }
-            if msvc_target && !parsed.unwind && (panic != "abort" || kind == Kind::Tests) {
-                note("x86_64-pc-windows-msvc units that unwind use LLVM: pass --unwind to compile them with Forge (experimental), or -Cpanic=abort");
-            }
-            if msvc_target && parsed.unwind {
-                cmd.env("__FORGE_FORCE_UNWIND", "1");
             }
             if panic != "abort" || kind == Kind::Tests || parsed.unwind {
                 cmd.env("__FORGE_UNWIND", "1");
@@ -4220,7 +4210,7 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, install_bins: bool) -> CargoRun
                         if added_backend && rustdoc.is_file() {
                             cmd.env("__FORGE_RUSTDOC_BACKEND_FLAG", format!("-Zcodegen-backend={}", plugin.display()));
                         }
-                        if added_backend && (wasm_target || (msvc_target && !parsed.unwind)) {
+                        if added_backend && wasm_target {
                             // LLVM doc tests need the native objects even
                             // when some libraries were built with panic=abort.
                             cmd.env("FORGE_LAZY_LIBS", "0");
@@ -5772,31 +5762,25 @@ mod tests {
     #[test]
     fn doctest_backend_gate_uses_each_rustdoc_invocations_target_and_panic_strategy() {
         let backend_flag = "-Zcodegen-backend=/forge/plugin";
-        let keeps_backend_with = |host, flags: &[&str], force_unwind| {
+        let keeps_backend = |host, flags: &[&str]| {
             let mut args: Vec<OsString> = ["--test", "src/lib.rs"].into_iter()
                 .chain(flags.iter().copied()).chain([backend_flag]).map(OsString::from).collect();
-            gate_doctest_backend(&mut args, OsStr::new(backend_flag), host, force_unwind);
+            gate_doctest_backend(&mut args, OsStr::new(backend_flag), host);
             assert_eq!(args[1], "src/lib.rs");
             args.iter().any(|arg| arg == backend_flag)
         };
-        let keeps_backend = |host, flags: &[&str]| keeps_backend_with(host, flags, false);
         let msvc = crate::wrapper::WINDOWS_MSVC;
         let gnu = crate::wrapper::WINDOWS_GNU;
-        assert!(!keeps_backend(gnu, &["--target", msvc]));
-        assert!(keeps_backend(msvc, &["--target", gnu]));
-        assert!(!keeps_backend(msvc, &[]));
+        // MSVC keeps the backend when it unwinds, like every other target.
+        assert!(keeps_backend(gnu, &["--target", msvc]));
+        assert!(keeps_backend(msvc, &[]));
         assert!(keeps_backend(gnu, &["--target=x86_64-pc-windows-msvc", "-Cpanic=abort"]));
         assert!(keeps_backend(msvc, &["-C", "panic=abort"]));
-        assert!(!keeps_backend(msvc, &["-Cpanic=abort", "--codegen=panic=unwind"]));
+        assert!(keeps_backend(msvc, &["-Cpanic=abort", "--codegen=panic=unwind"]));
+        // wasm32 doc tests that unwind are LLVM's.
         assert!(!keeps_backend(gnu, &["--target=wasm32-unknown-unknown"]));
         assert!(keeps_backend(gnu, &["--target=wasm32-wasip1", "-Cpanic=abort"]));
         assert!(!keeps_backend(gnu, &["--target=wasm32-wasip1", "-Cpanic=abort", "--codegen=panic=unwind"]));
-        // `forge --unwind`: MSVC doc tests that unwind are Forge's too, as
-        // the libraries they link (which may have no native code); wasm32's
-        // are not.
-        assert!(keeps_backend_with(msvc, &[], true));
-        assert!(keeps_backend_with(gnu, &["--target", msvc], true));
-        assert!(!keeps_backend_with(gnu, &["--target=wasm32-unknown-unknown"], true));
     }
 
     #[test]
