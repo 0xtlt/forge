@@ -22,6 +22,24 @@ fn f64b(b: u128) -> f64 {
     f64::from_bits(b as u64)
 }
 
+/// True if `bits` is a NaN of the float type `ty`.
+fn is_nan(ty: Type, bits: u128) -> bool {
+    match ty {
+        Type::F32 => f32b(bits).is_nan(),
+        Type::F64 => f64b(bits).is_nan(),
+        _ => false,
+    }
+}
+
+/// The NaN `bits` quieted: the quiet bit set, sign and payload kept.
+fn quiet(ty: Type, bits: u128) -> u128 {
+    match ty {
+        Type::F32 => bits | 1 << 22,
+        Type::F64 => bits | 1 << 51,
+        _ => bits,
+    }
+}
+
 fn mulhi_u128(a: u128, b: u128) -> u128 {
     let (al, ah) = (a & u64::MAX as u128, a >> 64);
     let (bl, bh) = (b & u64::MAX as u128, b >> 64);
@@ -49,6 +67,13 @@ pub fn unary(op: UnaryOp, from: Type, to: Type, x: u128) -> Option<u128> {
             return None;
         }
     }
+    // A rounding operation returns a NaN operand quieted on both targets
+    // (`roundss`/`roundsd`, `frintm/p/z/n/a`). The host library may keep the
+    // signaling encoding, and which lowering it gets is not stable even
+    // between two crates of one binary, so quiet it here (the interpreter
+    // does the same) rather than fold a NaN no target would produce.
+    let rounds = matches!(op, Sqrt | Floor | Ceil | FTrunc | Nearest | Round);
+    let x = if rounds && is_nan(from, x) { quiet(from, x) } else { x };
     let fl = |r32: fn(f32) -> f32, r64: fn(f64) -> f64| -> u128 {
         if from == Type::F32 { r32(f32b(x)).to_bits() as u128 } else { r64(f64b(x)).to_bits() as u128 }
     };

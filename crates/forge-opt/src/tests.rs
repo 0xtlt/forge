@@ -201,6 +201,43 @@ fn fold_leaves_target_nans() {
     assert_eq!(fold::binary(BinaryOp::Fcopysign, Type::F64, inf, nan2), Some(b64(f64::NEG_INFINITY)));
 }
 
+/// A rounding operation returns a NaN operand quieted, on either target
+/// (`roundss`/`roundsd`, `frintm/p/z/n/a`), and the host library may keep
+/// the signaling encoding: the folder must not fold a NaN no target makes.
+/// The interpreter (after #887) and the folder must agree bit for bit.
+#[test]
+fn fold_quiets_a_rounding_nan_operand() {
+    use crate::fold;
+    use forge_ir::{Type, UnaryOp};
+    let cases = [
+        (Type::F32, 0x7f80_0001u128, 0x7fc0_0001u128), // signaling, positive
+        (Type::F32, 0xffa2_800c, 0xffe2_800c),         // signaling, negative
+        (Type::F32, 0x7fc0_0003, 0x7fc0_0003),         // quiet: unchanged
+        (Type::F64, 0x7ff0_0000_0000_0001, 0x7ff8_0000_0000_0001),
+        (Type::F64, 0xfff0_0000_0000_0002, 0xfff8_0000_0000_0002),
+        (Type::F64, 0x7ff8_0000_0000_0003, 0x7ff8_0000_0000_0003),
+    ];
+    for op in [
+        UnaryOp::Sqrt,
+        UnaryOp::Floor,
+        UnaryOp::Ceil,
+        UnaryOp::FTrunc,
+        UnaryOp::Nearest,
+        UnaryOp::Round,
+    ] {
+        for (ty, input, want) in cases {
+            let folded = fold::unary(op, ty, ty, input);
+            assert_eq!(folded, Some(want), "{op:?} {ty} {input:#x}");
+            assert_eq!(folded, Some(forge_interp::eval::unary(op, ty, ty, input)), "interp {op:?} {ty} {input:#x}");
+        }
+    }
+    // An invalid operation still leaves its target-specific default NaN to
+    // run time, and the bit operations keep the encoding as it is.
+    assert_eq!(fold::unary(UnaryOp::Sqrt, Type::F32, Type::F32, (-4.0f32).to_bits() as u128), None);
+    assert_eq!(fold::unary(UnaryOp::Fneg, Type::F32, Type::F32, 0x7f80_0001), Some(0xff80_0001));
+    assert_eq!(fold::unary(UnaryOp::Fabs, Type::F32, Type::F32, 0xff80_0001), Some(0x7f80_0001));
+}
+
 #[test]
 fn size_levels_leave_out_the_code_duplicating_passes() {
     for level in [OptLevel::O2, OptLevel::O3] {
