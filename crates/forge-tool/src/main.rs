@@ -3,12 +3,12 @@
 //! Cargo front-end (see `front.rs`, `wrapper.rs`, `store.rs`):
 //!
 //! ```text
-//! forge build | run | test | check | ... [cargo args] [--llvm] [--unwind] [--no-store] [--host-macros]
+//! forge build | run | test | check | ... [cargo args] [--llvm] [--unwind] [--no-store] [--explain-misses] [--host-macros]
 //!             [--no-llvm-fallback] [--power auto|eco|max]
 //! forge <any other cargo command>    # passed to cargo unchanged
 //! forge watch [-x CMD]... [-w PATH]  # run forge commands again when sources change
 //! forge test --fast [-j N] ...       # every test in its own process, in parallel
-//! forge store status | gc | verify | path | config | s3 check  # the shared build store
+//! forge store status | gc | verify | explain | path | config | s3 check  # the shared build store
 //! forge worktree seed [FROM]         # reuse another worktree's target dir
 //! forge du [DIR]                     # real disk use of a target dir
 //! forge dist [--targets LIST]        # release archives + SHA256SUMS per target
@@ -42,6 +42,7 @@ mod deps;
 mod dist;
 mod docker;
 mod doctor;
+mod explain;
 #[cfg(target_os = "macos")]
 mod framework;
 mod front;
@@ -110,6 +111,9 @@ fn usage() -> ExitCode {
          \x20                  unless the profile says panic = \"abort\"; wasm32 units that unwind\n\
          \x20                  stay on LLVM)\n\
          \x20     --no-store   do not read or write the shared store\n\
+         \x20     --explain-misses  record what went into the key of each unit stored or reused, and end\n\
+         \x20                  with why units were compiled instead of taken from the store (also\n\
+         \x20                  FORGE_EXPLAIN_MISSES=1; off by default, and then free)\n\
          \x20     --host-macros  compile proc-macros and host libraries with Forge too (macOS\n\
          \x20                  and Linux glibc hosts; also FORGE_HOST_MACROS=1; one that rustc cannot\n\
          \x20                  load goes back to LLVM)\n\
@@ -126,6 +130,8 @@ fn usage() -> ExitCode {
          \x20             [--slow SECS] [--build-jobs N]\n\
          \x20                  every test in its own process, in parallel (forge test --fast --help)\n\
          \x20 forge store status | gc [--older-than DAYS] [--max-size N[K|M|G]] [--all] | verify [--dry-run] | path | s3 check\n\
+         \x20 forge store explain PACKAGE[@VERSION]   how the stored variants of a package differ (key records\n\
+         \x20                  of --explain-misses builds)\n\
          \x20 forge store config [set [--project [DIR]] PATH | unset [--project [DIR]]]\n\
          \x20 forge store config set --max-size N[K|M|G] | unset --max-size   collect the store after builds\n\
          \x20 forge du [DIR]                     real disk use of a target dir\n\

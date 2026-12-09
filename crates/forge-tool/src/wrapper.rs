@@ -106,8 +106,10 @@ use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
+use crate::explain;
 use crate::hash::{self, Hasher};
 use crate::store::{self, Manifest, Method, Output, Store};
 
@@ -237,6 +239,9 @@ pub struct Ctx {
     /// fails the build instead of being given to LLVM (no marker is
     /// written). See [`refuses_llvm`].
     pub no_llvm_fallback: bool,
+    /// `--explain-misses`: record what went into each unit's key, and say
+    /// why each unit was compiled (see `explain.rs`).
+    pub explain: bool,
 }
 
 /// How `FORGE_NO_LLD=1` controls Linux GNU linker selection in the wrapper.
@@ -305,6 +310,7 @@ impl Ctx {
             rustc_nightly: var("__FORGE_RUSTC_NIGHTLY").is_some(),
             allow_unstable_remap: !bootstrap_disabled && var("__FORGE_ALLOW_UNSTABLE_REMAP").is_some(),
             sysroot: var("__FORGE_SYSROOT").map(PathBuf::from),
+            explain: var("__FORGE_EXPLAIN").is_some(),
             no_lld: match var("__FORGE_NO_LLD").as_deref() {
                 Some("disable-rustc") => NoLld::DisableRustc,
                 Some(_) => NoLld::SkipForge,
@@ -1357,7 +1363,7 @@ pub(super) const APPLE_TOOL_ENV: &[&str] = &[
 
 /// Settings the front-end has already acted on before cargo runs the
 /// wrapper. The plugin does not know them, and they are not in the key.
-const FRONT_END_ONLY_ENV: &[&str] = &["FORGE_RELOCATE_WORKSPACE", "FORGE_HOST_MACROS", "FORGE_NO_LLD", "FORGE_NO_LLVM_FALLBACK"];
+const FRONT_END_ONLY_ENV: &[&str] = &["FORGE_RELOCATE_WORKSPACE", "FORGE_HOST_MACROS", "FORGE_NO_LLD", "FORGE_NO_LLVM_FALLBACK", "FORGE_EXPLAIN_MISSES"];
 
 /// The environment variables that go into the key: what cargo sets for the
 /// crate, what the linker reads, and the Forge plugin's knobs.
@@ -1373,7 +1379,7 @@ pub(super) fn tracks_env(name: &str) -> bool {
     const NOT: &[&str] =
         &["FORGE_STORE", "FORGE_STORE_NO_CLONE", "FORGE_STORE_LINK_MODE", "FORGE_STORE_INCREMENTAL", "FORGE_HOME", "FORGE_BACKEND", "FORGE_CARGO", "FORGE_RUSTC", "FORGE_THREADS", "FORGE_VERBOSE", "FORGE_KEY_TRACE", "FORGE_NO_PROBE_CACHE", "FORGE_NATIVE_CACHE", "FORGE_HOST_MACROS",
           "FORGE_POWER", "FORGE_JOBS", "FORGE_SCHEDULER", "FORGE_SCHEDULER_MEM", "FORGE_MAX_MEMORY", "FORGE_SINGLE_FLIGHT", "FORGE_CODEGEN_THREADS", "FORGE_RELOCATE_WORKSPACE", "FORGE_NO_LLD",
-          "FORGE_NO_LLVM_FALLBACK", "FORGE_STORE_VERIFY", "FORGE_ALLOW_UNTRUSTED_BACKEND", "FORGE_OFFLINE",
+          "FORGE_NO_LLVM_FALLBACK", "FORGE_STORE_VERIFY", "FORGE_ALLOW_UNTRUSTED_BACKEND", "FORGE_OFFLINE", "FORGE_EXPLAIN_MISSES",
           // Where `forge timings` collects events: what is built does not depend on it.
           crate::timings::ENV];
     if crate::s3::is_s3_env(name) {
@@ -2093,6 +2099,21 @@ pub fn level1_key(
     extra: &[String],
     uses_forge: bool,
 ) -> (String, bool, Option<&'static str>) {
+    key_with_items(ctx, inv, cwd, paths, env, extra, uses_forge, None)
+}
+
+/// [`level1_key`], and what went into it, input by input, in `items`.
+#[allow(clippy::too_many_arguments)]
+fn key_with_items(
+    ctx: &Ctx,
+    inv: &Invocation,
+    cwd: &str,
+    paths: &Paths,
+    env: &BTreeMap<String, String>,
+    extra: &[String],
+    uses_forge: bool,
+    items: Option<&mut Vec<explain::Item>>,
+) -> (String, bool, Option<&'static str>) {
     let mut h = Hasher::derive_key("forge store v2 unit");
     let mut complete = true;
     let mut uncacheable = None;
@@ -2103,20 +2124,39 @@ pub fn level1_key(
         }
     };
     // FORGE_KEY_TRACE=<dir> writes what went into each key, to find out why
-    // two builds did not share a unit.
+    // two builds did not share a unit. `items` gets the same trace, cut at
+    // each input.
     let trace_dir = std::env::var_os("FORGE_KEY_TRACE");
-    h.trace = trace_dir.as_ref().map(|_| String::new());
+    let explain = items.is_some();
+    h.trace = (trace_dir.is_some() || explain).then(String::new);
+    // Each input, and where its fields start in the trace. A section's
+    // name (no dimension) belongs to no input: whatever precedes it is the
+    // same whether or not the section has inputs.
+    let mut starts: Vec<((&'static str, String, String), usize)> = Vec::new();
+    let mut input = |h: &Hasher, what: &dyn Fn() -> (&'static str, String, String)| {
+        if explain {
+            starts.push((what(), h.trace.as_ref().map_or(0, String::len)));
+        }
+    };
+    let named = |dim, key: &str| (dim, key.to_owned(), String::new());
+    let section = || ("", String::new(), String::new());
+    input(&h, &|| named("toolchain", "rustc"));
     h.field(&ctx.rustc_id);
     // The plugin only matters to the units it compiles; the others (host
     // code, checks, tests) are shared with LLVM-only builds.
+    input(&h, &|| ("backend", "backend".into(), if uses_forge { "forge" } else { "llvm" }.into()));
     h.field(if uses_forge { ctx.backend_id.as_str() } else { "llvm" });
     if inv.is_link() && inv.has_explicit_linker() {
         // Older wrappers could inject a linker over an explicit choice.
+        input(&h, &|| named("linker and files", "explicit linker"));
         h.field("explicit-linker");
     }
+    input(&h, &|| named("package directory", "rustc's directory"));
     h.field(paths.norm_workspace(cwd).as_bytes());
+    input(&h, &section);
     h.field("args");
     for (flag, value) in &inv.hashed {
+        input(&h, &|| explain_flag(flag, value));
         h.field(flag);
         // Only the source: a path in any other flag may reach the output.
         h.field(if *flag == "input" { paths.norm_workspace(value) } else { paths.norm(value) }.as_bytes());
@@ -2144,12 +2184,16 @@ pub fn level1_key(
             }
         }
     }
+    input(&h, &section);
     h.field("extra");
     for e in extra {
+        input(&h, &|| explain_extra(e));
         h.field(paths.norm(e).as_bytes());
     }
+    input(&h, &section);
     h.field("externs");
     for e in &inv.externs {
+        input(&h, &|| named("dependencies", e.spec));
         h.field(e.spec);
         match &e.path {
             Some(p) => {
@@ -2163,8 +2207,10 @@ pub fn level1_key(
         }
     }
     let memo = ctx.session.as_deref().map(memo_dir);
+    input(&h, &section);
     h.field("search");
     for (kind, path) in &inv.search_dirs {
+        input(&h, &|| named("native library dirs", &format!("-L {kind}")));
         h.field(kind);
         h.field(paths.norm(path).as_bytes());
         let dir = Path::new(cwd).join(path);
@@ -2184,8 +2230,10 @@ pub fn level1_key(
             hash_inputs(&mut h, external_archive_dir(&dir));
         }
     }
+    input(&h, &section);
     h.field("env");
     for (k, v) in env {
+        input(&h, &|| explain_env(k, v));
         h.field(k);
         if k == "OUT_DIR" {
             // What the build script generated, and what it told cargo
@@ -2214,10 +2262,125 @@ pub fn level1_key(
     }
     let trace = h.trace.take();
     let key = h.hex();
+    if let (Some(items), Some(trace)) = (items, &trace) {
+        let ends = starts.iter().skip(1).map(|(_, start)| *start).chain([trace.len()]).collect::<Vec<_>>();
+        for (((dim, key, shown), start), end) in starts.into_iter().zip(ends).filter(|(((dim, ..), _), _)| !dim.is_empty()) {
+            let digest = hash::hex_of(&trace.as_bytes()[start..end])[..16].to_owned();
+            items.push(explain::Item { dim, key, digest, shown });
+        }
+    }
     if let (Some(dir), Some(trace)) = (trace_dir, trace) {
         let _ = fs::write(Path::new(&dir).join(format!("{}{}-{}", inv.crate_name, inv.extra_filename, &key[..12])), trace);
     }
     (key, complete && uncacheable.is_none(), uncacheable)
+}
+
+/// The dimension, name and shown value (settings only) of an argument of
+/// rustc's in the key (see `explain.rs`).
+fn explain_flag(flag: &str, value: &str) -> (&'static str, String, String) {
+    let named = |dim, key: &str| (dim, key.to_owned(), String::new());
+    // A value that may be a path (a target's JSON file, `-C ar=`,
+    // `-C llvm-args=`) is a digest only.
+    let shown = |dim, key: &str, value: &str| (dim, key.to_owned(), if value.contains(['/', '\\']) { String::new() } else { value.to_owned() });
+    // A cfg's value may be a path too: then only its name names it.
+    let cfg = |dim, value: &str| named(dim, if value.contains(['/', '\\']) { value.split('=').next().unwrap_or("") } else { value });
+    match flag {
+        "input" => named("source path", "root source file"),
+        "--target" => shown("target", flag, value),
+        "--edition" => shown("edition", flag, value),
+        "--crate-type" => shown("crate type", flag, value),
+        "--test" => named("crate type", flag),
+        "--emit" => shown("emit", flag, value),
+        "--crate-name" => shown("crate name", flag, value),
+        // A feature or cfg is its own input: added or removed, never changed.
+        "--cfg" if value.starts_with("feature=") => cfg("features", value),
+        "--cfg" => cfg("cfg", value),
+        "--check-cfg" => named("check-cfg", flag),
+        "-C" | "--codegen" => {
+            let (name, setting) = value.split_once('=').unwrap_or((value, ""));
+            let key = format!("-C {}", name.replace('_', "-"));
+            match key.as_str() {
+                "-C metadata" | "-C extra-filename" => named("metadata", &key),
+                "-C opt-level" | "-C debuginfo" | "-C debug-assertions" | "-C overflow-checks" | "-C lto" | "-C codegen-units"
+                | "-C panic" | "-C strip" | "-C embed-bitcode" | "-C split-debuginfo" | "-C force-frame-pointers" | "-C rpath" => {
+                    shown("profile", &key, setting)
+                }
+                // Paths and arguments: their own business.
+                "-C link-arg" | "-C link-args" | "-C linker" | "-C profile-use" | "-C profile-generate" | "-C remark" => named("linker and files", &key),
+                _ if key.starts_with("-C link") => shown("linker and files", &key, setting),
+                _ => shown("codegen flags", &key, setting),
+            }
+        }
+        "-Z" => {
+            let (name, setting) = value.split_once('=').unwrap_or((value, ""));
+            let key = format!("-Z {}", name.replace('_', "-"));
+            shown("unstable flags", &key, setting)
+        }
+        "-l" => shown("native libraries", flag, value),
+        "-A" | "-W" | "-D" | "-F" | "--allow" | "--warn" | "--deny" | "--forbid" | "--force-warn" | "--cap-lints" => {
+            named("lints", &format!("{flag} {value}"))
+        }
+        "--error-format" | "--json" => shown("message format", flag, value),
+        "--remap-path-prefix" => named("path remapping", flag),
+        "--sysroot" => named("sysroot", flag),
+        "--env-set" => named("env", &format!("--env-set {}", value.split('=').next().unwrap_or(""))),
+        _ => named("other flags", flag),
+    }
+}
+
+/// The root source file of a unit as its key record names it: relative to
+/// its package, or as the key spells it (`$TARGET`, the workspace); any
+/// other absolute path is a digest.
+fn explain_source(path: &str, manifest_dir: &str, paths: &Paths) -> String {
+    let in_package = Path::new(path).strip_prefix(manifest_dir).ok().filter(|_| !manifest_dir.is_empty() && Path::new(path).is_absolute());
+    if let Some(rest) = in_package.and_then(Path::to_str) {
+        return rest.replace('\\', "/");
+    }
+    let spelled = paths.norm_workspace(path);
+    if !Path::new(spelled.as_ref()).is_absolute() || spelled.starts_with(WORKSPACE) {
+        return spelled.into_owned();
+    }
+    format!("external:{}", &hash::hex_of(path.as_bytes())[..16])
+}
+
+/// [`explain_flag`] for what Forge adds to rustc's arguments.
+fn explain_extra(arg: &str) -> (&'static str, String, String) {
+    if let Some(mapping) = arg.strip_prefix("--remap-path-prefix=") {
+        // `OUT_DIR`'s path holds cargo's hash of the unit: it follows from
+        // the other inputs.
+        if mapping.contains("=/forge-out-dir/") {
+            return ("metadata", "OUT_DIR's path".into(), String::new());
+        }
+        return ("path remapping", "--remap-path-prefix (Forge)".into(), String::new());
+    }
+    if arg.starts_with("forge:") {
+        return ("Forge settings", arg.to_owned(), String::new());
+    }
+    if arg.starts_with("clippy:") {
+        return ("clippy", "clippy-driver and its configuration".into(), String::new());
+    }
+    let (key, setting) = arg.split_once('=').unwrap_or((arg, ""));
+    if setting.contains(['/', '\\']) || key.contains("link-arg") {
+        ("Forge settings", key.to_owned(), String::new())
+    } else {
+        ("Forge settings", key.to_owned(), setting.to_owned())
+    }
+}
+
+/// [`explain_flag`] for an environment variable: its value is never shown,
+/// but for Cargo's and Forge's settings.
+fn explain_env(name: &str, value: &str) -> (&'static str, String, String) {
+    let (dim, shown) = match name {
+        "OUT_DIR" => ("build script output", false),
+        "CARGO_MANIFEST_DIR" | "CARGO_MANIFEST_PATH" => ("package directory", false),
+        "CARGO_PKG_VERSION" | "CARGO_PKG_NAME" | "CARGO_PRIMARY_PACKAGE" | "RUSTC_BOOTSTRAP" => ("env", true),
+        _ if name.starts_with("CARGO_PKG_") => ("package metadata", false),
+        _ if name.starts_with("CARGO_FEATURE_") => ("features", false),
+        _ if name.starts_with("CARGO_CFG_") => ("target cfg", false),
+        _ if name.starts_with("FORGE_") => ("Forge settings", !value.contains(['/', '\\'])),
+        _ => ("env", false),
+    };
+    (dim, name.to_owned(), if shown { value.to_owned() } else { String::new() })
 }
 
 /// `f` applied to each of `items` on up to `workers` threads (none of its
@@ -4019,9 +4182,128 @@ struct Unit<'a> {
     clippy: bool,
     /// Portable incremental session and relative `--out-dir` configuration.
     incr: IncrementalPlan<'a>,
+    /// What went into `k1`, with `--explain-misses` only: the unit then
+    /// stores its key record (see `explain.rs`). `None` costs nothing.
+    key_parts: Option<KeyParts<'a>>,
+}
+
+/// The arguments of [`level1_key`] a [`Unit`] does not have.
+struct KeyParts<'a> {
+    cwd: &'a str,
+    env: &'a BTreeMap<String, String>,
+    extra: &'a [String],
+    /// Set by each store lookup of the unit (before and after a
+    /// single-flight wait) that finds manifests under its key: a miss is
+    /// then about the sources.
+    key_known: AtomicBool,
 }
 
 impl Unit<'_> {
+    /// The package of this unit, as its key records are filed.
+    fn package<'s>(&'s self, parts: &'s KeyParts<'_>) -> &'s str {
+        parts.env.get("CARGO_PKG_NAME").map(String::as_str).filter(|p| !p.is_empty()).unwrap_or(self.inv.crate_name)
+    }
+
+    /// The package of this unit, and what went into its key, input by input.
+    fn key_record<'s>(&'s self, parts: &'s KeyParts<'_>) -> (&'s str, explain::KeyRecord) {
+        let mut items = Vec::new();
+        key_with_items(self.ctx, self.inv, parts.cwd, self.paths, parts.env, parts.extra, self.uses_forge, Some(&mut items));
+        let var = |name| parts.env.get(name).map_or("", String::as_str);
+        let package = self.package(parts);
+        let kind = [self.inv.crate_types.join(",").as_str(), if self.inv.is_test { "test" } else { "" }].join(" ");
+        let source = self.inv.hashed.iter().find(|(flag, _)| *flag == "input").map_or(String::new(), |(_, path)| explain_source(path, var("CARGO_MANIFEST_DIR"), self.paths));
+        (package, explain::KeyRecord::new(package, var("CARGO_PKG_VERSION"), self.inv.crate_name, kind.trim(), &source, items))
+    }
+
+    /// With `--explain-misses`: stores what went into the key of this unit,
+    /// just stored under `key` as `k2` with the manifest `m`, and says why
+    /// it was compiled: how it differs from the closest stored unit of its
+    /// package version and target.
+    fn record_key(&self, key: &str, k2: &str, m: &Manifest) {
+        let Some(parts) = &self.key_parts else { return };
+        let (package, record) = self.key_record(parts);
+        let changed = if parts.key_known.load(Ordering::Relaxed) { self.changed_source(k2, m) } else { None };
+        let why = match changed {
+            Some(changed) => explain::sources(&changed),
+            None => {
+                let rkey = rendered_key(&self.k1, self.inv);
+                let stored: Vec<explain::KeyRecord> = self.store.key_records(package, explain::MAX_RECORDS).into_iter()
+                    .filter(|(k, _, _)| *k != key && *k != self.k1 && *k != rkey)
+                    .filter_map(|(_, _, text)| explain::KeyRecord::parse(&text))
+                    .collect();
+                match explain::closest(&record, &stored) {
+                    None => explain::new_unit(package, &record.version),
+                    Some(changes) if changes.is_empty() => explain::sources("same key inputs as a stored unit"),
+                    Some(changes) => explain::encode(&changes),
+                }
+            }
+        };
+        session_log(self.ctx, "explain", self.inv, 0, 0, &why);
+        let _ = self.store.write_key_record(package, key, &record.to_text());
+    }
+
+    /// With `--explain-misses`: records what went into the key of this unit,
+    /// just taken from the store under `key` (its `manifest`), unless it
+    /// already is (a unit stored by a build without the option). Later
+    /// misses of the package then have it to compare with.
+    fn record_hit(&self, key: &str, manifest: &Path) {
+        let Some(parts) = &self.key_parts else { return };
+        if self.store.has_key_record(self.package(parts), key) {
+            return;
+        }
+        let (package, record) = self.key_record(parts);
+        // As for a unit being stored: `gc` must not take the unit between
+        // the check and the write, or the record would outlive it. During a
+        // `gc` the unit is not recorded (a later build with the option will).
+        let Ok(Some(_lock)) = self.store.write_lock() else { return };
+        if fs::symlink_metadata(manifest).is_ok_and(|md| md.is_file()) {
+            let _ = self.store.write_key_record(package, key, &record.to_text());
+        }
+    }
+
+    /// How the sources and `env!` values of this unit (stored as `k2`, with
+    /// the manifest `now`) differ from the closest other unit stored under
+    /// its key: the first difference, and how many more there are. `None`
+    /// when no other unit is stored under its key.
+    fn changed_source(&self, k2: &str, now: &Manifest) -> Option<String> {
+        let short = |path: &str| path.rsplit(['/', '\\']).take(2).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join("/");
+        let differences = |old: &Manifest| {
+            let mut out = Vec::new();
+            let before: HashMap<&str, &str> = old.inputs.iter().map(|(p, sha)| (p.as_str(), sha.as_str())).collect();
+            for (path, sha) in &now.inputs {
+                match before.get(path.as_str()) {
+                    Some(old) if old == sha => {}
+                    Some(_) => out.push(format!("{} changed", short(path))),
+                    None => out.push(format!("{} added", short(path))),
+                }
+            }
+            let removed = old.inputs.iter().filter(|(p, _)| !now.inputs.iter().any(|(q, _)| q == p));
+            out.extend(removed.map(|(p, _)| format!("{} removed", short(p))));
+            let env_before: HashMap<&str, &Option<String>> = old.env.iter().map(|(k, v)| (k.as_str(), v)).collect();
+            for (name, value) in &now.env {
+                if env_before.get(name.as_str()) != Some(&value) {
+                    out.push(format!("env!({name}) changed"));
+                }
+            }
+            let unread = old.env.iter().filter(|(k, _)| !now.env.iter().any(|(n, _)| n == k));
+            out.extend(unread.map(|(name, _)| format!("env!({name}) changed")));
+            out
+        };
+        let keys = [self.k1.clone(), rendered_key(&self.k1, self.inv)];
+        let closest = keys
+            .iter()
+            .flat_map(|k| self.store.manifests(k))
+            // Not the unit just stored.
+            .filter(|(path, _)| path.file_name().is_none_or(|name| name != k2))
+            .map(|(_, old)| (differences(&old), std::cmp::Reverse(old.created)))
+            .min_by_key(|(differences, newest)| (differences.len(), *newest));
+        match closest {
+            Some((differences, _)) if differences.len() > 1 => Some(format!("{} (+{} other)", differences[0], differences.len() - 1)),
+            Some((differences, _)) => Some(differences.into_iter().next().unwrap_or_else(|| "same sources and env!() values as a stored unit".to_owned())),
+            None => None,
+        }
+    }
+
     /// Where a unit that printed `stderr` is stored.
     fn stored_under(&self, stderr: &str) -> Cow<'_, str> {
         if is_quiet(stderr) { Cow::Borrowed(&self.k1) } else { Cow::Owned(rendered_key(&self.k1, self.inv)) }
@@ -4632,6 +4914,7 @@ impl Unit<'_> {
             stdout: if stdout.is_empty() { String::new() } else { self.store.ingest_replay(stdout).map_err(io)? },
         };
         self.store.write_manifest(&key, &k2, &m).map_err(io)?;
+        self.record_key(&key, &k2, &m);
         drop(_lock);
         self.upload_s3(&key, &k2, &m);
         Ok((method, shared))
@@ -4790,6 +5073,8 @@ impl Unit<'_> {
             let manifest_path = self.store.unit_manifest_path(key, &remote_k2);
             match self.restore(key, &manifest_path, &manifest) {
                 Ok(()) => {
+                    // Now in the local store like any unit taken from it.
+                    self.record_hit(key, &manifest_path);
                     self.store.log_stat("s3-hit", total_wire_bytes, manifest.compile_ms, Method::Copy);
                     session_log(self.ctx, "s3-hit", self.inv, total_wire_bytes, manifest.compile_ms, "s3");
                     return true;
@@ -5716,7 +6001,10 @@ fn run_unit(
         materialize_pending: warm_portable_incr && use_cwd_remap,
         rel_out_dir: rel_out_str.as_deref().map(|rel| (rel, out_dir.as_str())),
     };
-    let unit = Unit { llvm_only_marker: marker, uses_forge, ctx, inv, paths: &paths, store: &store, k1, complete, sdkroot, clippy, incr };
+    // Only with `--explain-misses`: without it, no unit hashes its key again
+    // or writes a key record.
+    let key_parts = ctx.explain.then(|| KeyParts { cwd: &cwd, env: &env, extra: &hashed_extra, key_known: AtomicBool::new(false) });
+    let unit = Unit { llvm_only_marker: marker, uses_forge, ctx, inv, paths: &paths, store: &store, k1, complete, sdkroot, clippy, incr, key_parts };
     let check_static_link = needs_static_native_link_check(inv, &paths);
     let mut hashes = HashMap::new();
     let compiler_cmd = resolved.as_deref().unwrap_or(compiler);
@@ -5724,6 +6012,9 @@ fn run_unit(
         let try_restore = |hashes: &mut HashMap<String, Option<HashedInput>>| -> bool {
             let mut try_key = |key: &str| -> bool {
                 for (path, m) in store.manifests(key) {
+                    if let Some(parts) = &unit.key_parts {
+                        parts.key_known.store(true, Ordering::Relaxed);
+                    }
                     if inputs_match(
                         &m,
                         &paths,
@@ -5733,7 +6024,10 @@ fn run_unit(
                         hashes,
                     ) {
                         match unit.restore(key, &path, &m) {
-                            Ok(()) => return true,
+                            Ok(()) => {
+                                unit.record_hit(key, &path);
+                                return true;
+                            }
                             // An unsupported destination path or a file locked by
                             // another process does not invalidate a shared entry.
                             Err(e) if e.kind() == io::ErrorKind::NotFound => drop(fs::remove_file(&path)),
@@ -5953,6 +6247,7 @@ mod tests {
                     sysroot: None,
                     no_lld: NoLld::Off,
                     no_llvm_fallback: false,
+                    explain: false,
                 },
                 paths: Paths { out_dir: format!("{t}/release/deps"), target_dir: t, build_out: None, workspace: None },
                 env: BTreeMap::from([("CARGO_PKG_VERSION".to_string(), "1.2.3".to_string())]),
@@ -6427,7 +6722,7 @@ mod tests {
         let inv = parse_invocation(&line).unwrap();
         let store = Store::new(&f.ctx.store_root);
         let k1 = "a".repeat(64);
-        let unit = Unit { llvm_only_marker: None, uses_forge: false, ctx: &f.ctx, inv: &inv, paths: &f.paths, store: &store, k1: k1.clone(), complete: true, sdkroot: None, clippy: false, incr: IncrementalPlan::default() };
+        let unit = Unit { llvm_only_marker: None, uses_forge: false, ctx: &f.ctx, inv: &inv, paths: &f.paths, store: &store, k1: k1.clone(), complete: true, sdkroot: None, clippy: false, incr: IncrementalPlan::default(), key_parts: None };
         let compiler = [rustc.to_str().unwrap().to_string()];
 
         // One that is not there makes the unit incomplete.
@@ -7053,6 +7348,63 @@ mod tests {
         drop(file);
     }
 
+    /// The inputs `--explain-misses` records come from the hashing of the
+    /// key itself: one setting changed is that input changed, and nothing
+    /// else.
+    #[test]
+    fn key_records_name_the_one_input_that_changed() {
+        let mut f = Fixture::new("key-items");
+        let items_of = |f: &Fixture, cmdline: &str| {
+            let inv = parse_invocation(cmdline).unwrap();
+            let mut items = Vec::new();
+            let key = key_with_items(&f.ctx, &inv, "/reg/foo-1.2.3", &f.paths, &f.env, &[], inv.uses_forge(&f.ctx), Some(&mut items)).0;
+            assert_eq!(key, f.key_of(cmdline));
+            explain::KeyRecord::new("foo", "1.2.3", "foo", "lib", "src/lib.rs", items)
+        };
+        let base = f.cmdline();
+        let before = items_of(&f, &base);
+        let changed = |now: &explain::KeyRecord| explain::diff(now, &before).into_iter().map(|c| (c.dim, c.what)).collect::<Vec<_>>();
+        let one = |dim: &str, what: &str| vec![(dim.to_owned(), vec![what.to_owned()])];
+        assert_eq!(changed(&items_of(&f, &base)), vec![]);
+        assert_eq!(changed(&items_of(&f, &base.replace("opt-level=3", "opt-level=2"))), one("profile", "-C opt-level: 3 → 2"));
+        assert_eq!(changed(&items_of(&f, &format!("{base} -C target-cpu=native"))), one("codegen flags", "added -C target-cpu=native"));
+        assert_eq!(changed(&items_of(&f, &format!("{base} --cfg feature=\"alloc\""))), one("features", "added feature=\"alloc\""));
+        // At the end of the arguments: what follows is the same either way.
+        assert_eq!(changed(&items_of(&f, &format!("{base} --target x86_64-unknown-linux-gnu"))), one("target", "added --target=x86_64-unknown-linux-gnu"));
+        assert_eq!(changed(&items_of(&f, &base.replace("metadata=abc", "metadata=abd"))), one("metadata", "-C metadata changed"));
+        assert_eq!(changed(&items_of(&f, &format!("{base} -C link-arg=/home/me/secret.ld"))), one("linker and files", "added -C link-arg"));
+        f.env.insert("SOURCE_DATE_EPOCH".into(), "1".into());
+        assert_eq!(changed(&items_of(&f, &base)), one("env", "added SOURCE_DATE_EPOCH"));
+        f.env.insert("CARGO_PKG_VERSION".into(), "1.2.4".into());
+        f.env.remove("SOURCE_DATE_EPOCH");
+        assert_eq!(changed(&items_of(&f, &base)), one("env", "CARGO_PKG_VERSION: 1.2.3 → 1.2.4"));
+        f.env.insert("CARGO_PKG_VERSION".into(), "1.2.3".into());
+        f.ctx.rustc_id = "rustc 1.1".into();
+        assert_eq!(changed(&items_of(&f, &base)), one("toolchain", "rustc changed"));
+        // Values are shown for settings, never for what may be a path or a secret.
+        let leaky = [
+            "-C link-arg=/home/me/secret.ld",
+            "-C ar=/home/me/secret/ar",
+            "-C llvm-args=-load=/home/me/secret.so",
+            "-C linker-plugin-lto=/home/me/secret.so",
+            "-Z dump-mir-dir=/home/me/secret",
+            "--cfg data_dir=\"/home/me/secret\"",
+            "--target /home/me/secret.json",
+        ];
+        let shown = items_of(&f, &format!("{base} {}", leaky.join(" "))).to_text();
+        assert!(!shown.contains("secret") && !shown.contains(&f.paths.target_dir), "{shown}");
+        // The root source file: in its package, as the key spells it, or a digest.
+        let paths = &f.paths;
+        let target_dir = &paths.target_dir;
+        // Absolute on this platform: Windows wants a drive.
+        let root = if cfg!(windows) { "C:/home/me" } else { "/home/me" };
+        assert_eq!(explain_source(&format!("{root}/.cargo/registry/src/x/serde-1.0.0/src/lib.rs"), &format!("{root}/.cargo/registry/src/x/serde-1.0.0"), paths), "src/lib.rs");
+        assert_eq!(explain_source("base/src/lib.rs", &format!("{root}/work/base"), paths), "base/src/lib.rs");
+        assert_eq!(explain_source(&format!("{target_dir}/release/build/x-1/out/probe.rs"), &format!("{root}/work/x"), paths), "$TARGET/release/build/x-1/out/probe.rs");
+        let elsewhere = explain_source(&format!("{root}/secret/lib.rs"), &format!("{root}/work/x"), paths);
+        assert!(elsewhere.starts_with("external:") && !elsewhere.contains("secret"), "{elsewhere}");
+    }
+
     #[test]
     fn key_changes_with_everything_that_changes_the_output() {
         let mut f = Fixture::new("key");
@@ -7479,6 +7831,7 @@ mod tests {
             sdkroot: None,
             clippy: false,
             incr: IncrementalPlan::default(),
+            key_parts: None,
         };
         assert_eq!(unit.compile(&["/bin/sh".into()], &["-c".into(), script], &[], inv.uncacheable, &HashMap::new()), 0);
         assert!(!id_file(Path::new(&format!("{out}/app-abc"))).exists());
@@ -7524,6 +7877,7 @@ mod tests {
             sdkroot: None,
             clippy: false,
             incr: IncrementalPlan::default(),
+            key_parts: None,
         };
         assert_eq!(unit.compile(&["/bin/sh".into()], &["-c".into(), script.clone()], &[], None, &prev_hashes), 0);
         let (_, m) = store.manifests(&k1).next().unwrap();
@@ -7568,6 +7922,7 @@ mod tests {
             sdkroot: None,
             clippy: false,
             incr: IncrementalPlan::default(),
+            key_parts: None,
         };
         assert_eq!(u_unit.compile(&["/bin/sh".into()], &["-c".into(), u_script], &[], None, &unsettled_hashes), 0);
         let (_, um) = u_store.manifests(&u_k1).next().unwrap();
@@ -7611,6 +7966,7 @@ mod tests {
             sdkroot: None,
             clippy: false,
             incr: IncrementalPlan::default(),
+            key_parts: None,
         };
         let unit = make_unit(&store);
 
@@ -7736,10 +8092,95 @@ mod tests {
             fs::File::create_new(&session).unwrap();
             let ctx = Ctx { session: Some(session.clone()), ..self.f.ctx.clone() };
             let store = Store::new(&ctx.store_root);
-            let unit = Unit { llvm_only_marker: None, uses_forge: false, ctx: &ctx, inv: &inv, paths: &self.f.paths, store: &store, k1: self.key_in(&self.cmd, &self.root), complete: true, sdkroot: None, clippy: false, incr: IncrementalPlan::default() };
+            let unit = Unit { llvm_only_marker: None, uses_forge: false, ctx: &ctx, inv: &inv, paths: &self.f.paths, store: &store, k1: self.key_in(&self.cmd, &self.root), complete: true, sdkroot: None, clippy: false, incr: IncrementalPlan::default(), key_parts: None };
             assert_eq!(unit.compile(&["/bin/sh".into()], &["-c".into(), script], &[], None, &HashMap::new()), 0);
             fs::read_to_string(session).unwrap().trim().rsplit('\t').next().unwrap().to_owned()
         }
+
+        /// [`Checkout::compile`] of the source `text`, with `--explain-misses`
+        /// when `key_known` is set (whether a store lookup found the key):
+        /// the explanation in the session log, if any.
+        fn compile_explained(&self, text: &str, key_known: Option<bool>) -> Option<String> {
+            let source = self.root.join("crates/foo/src/lib.rs");
+            fs::write(&source, text).unwrap();
+            let past = SystemTime::now() - std::time::Duration::from_secs(5);
+            fs::File::options().write(true).open(&source).unwrap().set_modified(past).unwrap();
+            let inv = parse_invocation(&self.cmd).unwrap();
+            let out = &self.f.paths.out_dir;
+            let script = format!("printf 'rlib' > {out}/libfoo-abc.rlib; printf '%s\\n' '{out}/libfoo-abc.rlib: {src}' '' '{src}:' > {out}/foo-abc.d", src = source.display());
+            let session = self.f.dir.join("session");
+            let _ = fs::remove_file(&session);
+            fs::File::create_new(&session).unwrap();
+            let ctx = Ctx { session: Some(session.clone()), explain: key_known.is_some(), ..self.f.ctx.clone() };
+            let store = Store::new(&ctx.store_root);
+            let cwd = self.root.to_str().unwrap();
+            let key_parts = key_known.map(|known| KeyParts { cwd, env: &self.f.env, extra: &[], key_known: AtomicBool::new(known) });
+            let k1 = self.key_in(&self.cmd, &self.root);
+            let unit = Unit { llvm_only_marker: None, uses_forge: false, ctx: &ctx, inv: &inv, paths: &self.f.paths, store: &store, k1, complete: true, sdkroot: None, clippy: false, incr: IncrementalPlan::default(), key_parts };
+            assert_eq!(unit.compile(&["/bin/sh".into()], &["-c".into(), script], &[], None, &HashMap::new()), 0);
+            let log = fs::read_to_string(session).unwrap();
+            assert!(log.lines().any(|l| l.starts_with("miss\t") && l.ends_with("\tstored")), "{log}");
+            log.lines().find_map(|l| l.strip_prefix("explain\t")).map(|l| explain::readable(l.rsplit('\t').next().unwrap()))
+        }
+    }
+
+    /// A unit records its key only with `--explain-misses`; it explains a
+    /// miss by its sources when the store lookup found its key
+    /// (`key_known`), and by its key records otherwise.
+    #[test]
+    #[cfg(unix)]
+    fn stored_units_record_their_keys_only_when_asked() {
+        let c = Checkout::new("explain-unit");
+        let store_dir = c.f.ctx.store_root.join(store::STORE_VERSION);
+        assert_eq!(c.compile_explained("pub fn one() {}\n", None), None);
+        assert!(store_dir.join("units").is_dir() && !store_dir.join("keys").exists(), "a build without --explain-misses wrote key records");
+
+        // The key is stored, without a record: by the sources.
+        assert_eq!(c.compile_explained("pub fn two() {}\n", Some(true)).as_deref(), Some("sources: src/lib.rs changed"));
+        let store = Store::new(&c.f.ctx.store_root);
+        assert_eq!(store.key_records("foo", 10).len(), 1);
+        // Had the lookup not found it, only records could say, and the unit's
+        // own key is not a unit to compare with.
+        assert_eq!(c.compile_explained("pub fn three() {}\n", Some(false)).as_deref(), Some("new: foo 1.2.3"));
+        // Without the option again: nothing is explained or recorded.
+        let before = store.key_records("foo", 10);
+        assert_eq!(c.compile_explained("pub fn four() {}\n", None), None);
+        assert_eq!(store.key_records("foo", 10), before);
+    }
+
+    /// A unit taken from the store records its key under the store's lock,
+    /// as a unit being stored, and only while the unit is still stored:
+    /// nothing is recorded while a `gc` runs, or once it took the unit.
+    #[test]
+    #[cfg(unix)]
+    fn a_reused_unit_records_its_key_only_while_it_is_stored() {
+        let c = Checkout::new("explain-hit");
+        assert_eq!(c.compile_explained("pub fn one() {}\n", None), None);
+        let store = Store::new(&c.f.ctx.store_root);
+        let k1 = c.key_in(&c.cmd, &c.root);
+        let (manifest, _) = store.manifests(&k1).next().unwrap();
+        let inv = parse_invocation(&c.cmd).unwrap();
+        let ctx = Ctx { explain: true, ..c.f.ctx.clone() };
+        let key_parts = Some(KeyParts { cwd: c.root.to_str().unwrap(), env: &c.f.env, extra: &[], key_known: AtomicBool::new(true) });
+        let unit = Unit { llvm_only_marker: None, uses_forge: false, ctx: &ctx, inv: &inv, paths: &c.f.paths, store: &store, k1: k1.clone(), complete: true, sdkroot: None, clippy: false, incr: IncrementalPlan::default(), key_parts };
+
+        // What `forge store gc` holds while it collects: the unit does not
+        // wait for it, and records nothing.
+        let gc = fs::File::options().read(true).write(true).create(true).truncate(false).open(c.f.ctx.store_root.join(store::STORE_VERSION).join("gc.lock")).unwrap();
+        gc.lock().unwrap();
+        unit.record_hit(&k1, &manifest);
+        assert!(store.key_records("foo", 10).is_empty(), "recorded a key while a gc ran");
+        gc.unlock().unwrap();
+        // The gc took the unit.
+        fs::remove_file(&manifest).unwrap();
+        unit.record_hit(&k1, &manifest);
+        assert!(store.key_records("foo", 10).is_empty(), "recorded the key of a unit no longer stored");
+
+        // Stored again: the unit is recorded.
+        assert_eq!(c.compile_explained("pub fn one() {}\n", None), None);
+        assert!(manifest.is_file());
+        unit.record_hit(&k1, &manifest);
+        assert_eq!(store.key_records("foo", 10).into_iter().map(|(k, _, _)| k).collect::<Vec<_>>(), [k1]);
     }
 
     #[test]
@@ -7919,7 +8360,7 @@ mod tests {
         let inv = parse_invocation(&inv_line).unwrap();
         let store = Store::open(&f.ctx.store_root).unwrap();
         let k1 = "a".repeat(64);
-        let unit = Unit { llvm_only_marker: None, uses_forge: false, ctx: &f.ctx, inv: &inv, paths: &f.paths, store: &store, k1: k1.clone(), complete: true, sdkroot: None, clippy: false, incr: IncrementalPlan::default() };
+        let unit = Unit { llvm_only_marker: None, uses_forge: false, ctx: &f.ctx, inv: &inv, paths: &f.paths, store: &store, k1: k1.clone(), complete: true, sdkroot: None, clippy: false, incr: IncrementalPlan::default(), key_parts: None };
         let (out, source) = (inv.out_dir.display(), source.display());
         let compiler = vec!["/bin/sh".to_string()];
         let args = vec!["-c".into(), format!("printf 'ok' > '{out}/libfoo-abc.rlib'; printf 'libfoo-abc.rlib: {source}\\n\\n{source}:\\n' > '{out}/foo-abc.d'")];
@@ -8032,6 +8473,7 @@ mod tests {
             sdkroot: None,
             clippy: false,
             incr: IncrementalPlan::default(),
+            key_parts: None,
         };
         #[cfg(unix)]
         let (compiler, args) = {
@@ -8152,6 +8594,7 @@ mod tests {
             sdkroot: None,
             clippy: false,
             incr: IncrementalPlan::default(),
+            key_parts: None,
         };
         assert_eq!(unit_a.compile(&[rustc.to_str().unwrap().into()], &[], &[], None, &HashMap::new()), 0);
 
@@ -8172,6 +8615,7 @@ mod tests {
             sdkroot: None,
             clippy: false,
             incr: IncrementalPlan::default(),
+            key_parts: None,
         };
         unit_b.restore(&rkey, &manifest_path, &manifest).unwrap();
         let restored = b.paths.expand_template(&stored_stderr).unwrap();
@@ -8298,7 +8742,7 @@ mod tests {
         assert_eq!(a.compile("code", "'# env-dep:CARGO_PKG_FORGE_UNSET'"), "stored");
         let (path, m) = found(&b).expect("a hit in the other checkout");
         let inv = parse_invocation(&b.cmd).unwrap();
-        let unit = Unit { llvm_only_marker: None, uses_forge: false, ctx: &b.f.ctx, inv: &inv, paths: &b.f.paths, store: &store, k1: k1.clone(), complete: true, sdkroot: None, clippy: false, incr: IncrementalPlan::default() };
+        let unit = Unit { llvm_only_marker: None, uses_forge: false, ctx: &b.f.ctx, inv: &inv, paths: &b.f.paths, store: &store, k1: k1.clone(), complete: true, sdkroot: None, clippy: false, incr: IncrementalPlan::default(), key_parts: None };
         unit.restore(&unit.k1, &path, &m).unwrap();
         let dep = fs::read_to_string(Path::new(&b.f.paths.out_dir).join("foo-abc.d")).unwrap();
         assert!(dep.contains(&format!("\n{}:\n", b.root.join("crates/foo/src/lib.rs").display())), "{dep}");
@@ -9088,7 +9532,7 @@ mod tests {
         let cmd = f.cmdline();
         let inv = parse_invocation(&cmd).unwrap();
         let store = Store::new(&f.ctx.store_root);
-        let unit = Unit { llvm_only_marker: None, uses_forge: false, ctx: &f.ctx, inv: &inv, paths: &f.paths, store: &store, k1: "k1".into(), complete: true, sdkroot: None, clippy: false, incr: IncrementalPlan::default() };
+        let unit = Unit { llvm_only_marker: None, uses_forge: false, ctx: &f.ctx, inv: &inv, paths: &f.paths, store: &store, k1: "k1".into(), complete: true, sdkroot: None, clippy: false, incr: IncrementalPlan::default(), key_parts: None };
         let mut m = Manifest { stderr: store.ingest_replay(b"").unwrap(), ..Manifest::default() };
         let name = "libfoo-abc.rlib";
         let old = inv.out_dir.join(name);
@@ -9688,6 +10132,7 @@ mod tests {
             sdkroot: None,
             clippy: false,
             incr: IncrementalPlan { cargo_dir: Some(&incr_dir), stage_pending: true, ..IncrementalPlan::default() },
+            key_parts: None,
         };
         // 1. Cold store hit restores compiled output and stages ONLY a tiny pointer file (lazy).
         unit.restore(&k1, &manifest_path, &m).unwrap();

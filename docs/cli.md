@@ -30,6 +30,7 @@ These flags are taken out of the command line before Cargo sees it.
 |---|---|
 | `--llvm` | Compile with LLVM instead of the Forge backend (the store and parallel frontend stay on) |
 | `--no-store` | Do not read or write the shared store |
+| `--explain-misses` | Record what went into the key of every unit the build stores or reuses, and end the build with why units were compiled instead of taken from the store. Off by default: without it, a build hashes no key twice and writes no key record. Same as `FORGE_EXPLAIN_MISSES=1`. See [Why units miss the store](#why-units-miss-the-store) |
 | `--unwind` | Compile units without `panic=abort` with Forge as well. This is already the default unless the profile sets `panic = "abort"` (wasm32 units that unwind always use LLVM). On `x86_64-pc-windows-msvc`, these units use Forge's `__CxxFrameHandler3` funclets |
 | `--host-macros` | Also compile proc-macros and host libraries with Forge (macOS and Linux glibc hosts). Same as `FORGE_HOST_MACROS=1`. A proc-macro that rustc cannot load goes back to LLVM |
 | `--no-llvm-fallback` | Fail instead of compiling target code with LLVM (see below). Same as `FORGE_NO_LLVM_FALLBACK=1`. For CI and release gates |
@@ -307,6 +308,7 @@ Leading `~/` expands against the user's home directory, and relative paths in `$
 | `forge store status` | Size, units, source, cross-filesystem check, and space saved (the default subcommand) |
 | `forge store gc [--older-than DAYS] [--max-size N[K\|M\|G]] [--all]` | Drop units unused for 30 days (or `DAYS`), or above `--max-size` (default: `[store] max_size`, if set) the least recently used binaries, test harnesses and other final links first, then the least recently used of the rest, then unreferenced files. Also prunes the C/C++ object cache, empties the quarantine by age (and counts it toward `--max-size`, evicting quarantined files with the other non-final-link entries in least-recently-used order), and reclaims legacy `v1/` store entries by age (or immediately with `--all`) |
 | `forge store verify [--dry-run]` | Rehash every file and quarantine what is damaged or tampered with. See [Security](security.md#store-integrity) |
+| `forge store explain PACKAGE[@VERSION]` | List the stored variants of a package and how each differs from the newest. See [Why units miss the store](#why-units-miss-the-store) |
 | `forge store path` | Print the active store's location |
 | `forge store config` | Print the active store root, its source, and `$FORGE_HOME/config.toml` |
 | `forge store config set <PATH>` | Set `[store] path` globally in `$FORGE_HOME/config.toml` |
@@ -342,6 +344,22 @@ timeout_secs = 30                                      # default: 30 (valid rang
 ```
 
 Environment variables override `config.toml`: `FORGE_STORE_S3_BUCKET`, `FORGE_STORE_S3_REGION`, `FORGE_STORE_S3_ENDPOINT`, `FORGE_STORE_S3_PREFIX`, `FORGE_STORE_S3_PATH_STYLE`, `FORGE_STORE_S3_READ_ONLY`, `FORGE_STORE_S3_ALLOW_HTTP`, `FORGE_STORE_S3_TIMEOUT_SECS`. Explicit `FORGE_STORE_S3_ACCESS_KEY_ID` / `FORGE_STORE_S3_SECRET_ACCESS_KEY` / `FORGE_STORE_S3_SESSION_TOKEN` credentials take precedence; otherwise Forge falls back to `AWS_*` env vars, WebIdentity OIDC (`AWS_WEB_IDENTITY_TOKEN_FILE` + `AWS_ROLE_ARN`), ECS/EKS container credentials, static key profiles in `~/.aws/credentials` (`AWS_PROFILE`; for SSO, assume-role, or `credential_process`, export credentials via `aws configure export-credentials` or `AWS_*` env vars), opt-in EC2 IMDS (probed only when `AWS_EC2_METADATA_DISABLED=false`, `AWS_METADATA_ENDPOINT`, or `AWS_EXECUTION_ENV` is set so developer laptops are not probed by default), or unsigned public-read (`read_only`) when unauthenticated. Run `forge store s3 check` to verify connectivity and permissions. See [Security](security.md#remote-s3-cache-trust-boundary).
+
+### Why units miss the store
+
+Key records are opt-in. A build with `--explain-misses` (or `FORGE_EXPLAIN_MISSES=1`, for every build of a shell or CI job) keeps, with every unit it stores, what went into the unit's key, input by input, and records the units it takes from the store that have no record yet (also those it takes from the S3 remote cache into the local store; records are never uploaded). Without the option a build hashes no key a second time and writes no record. Records live in `v2/keys/`: `forge store status` counts them with the manifests, and `gc` (including `--max-size`) removes a record with the last unit stored under its key. Only settings show their values (`-C opt-level`, `--target`, features, cfgs); paths, linker arguments and environment variables are recorded as digests. The build also compares every unit it compiles with the closest stored unit of the same package version, crate and root source file, and ends with the dimensions they differ in, most common first:
+
+```text
+forge: 0 units from the store, 21 compiled (21 added to the store)
+forge: why 21 units were compiled (--explain-misses):
+forge:     20  codegen flags: added -C target-cpu=native
+forge:      2  build script output: OUT_DIR changed
+forge:      2  target cfg: CARGO_CFG_TARGET_FEATURE changed
+forge:      1  nothing stored to compare with: app-b 0.1.0
+forge: hint: key records are kept only for the units a build with --explain-misses (or FORGE_EXPLAIN_MISSES=1) stores or takes from the store: build once with it where the other units were stored
+```
+
+A unit counts under every dimension it differs in, except the ones that follow from other units: `only dependencies differ` means a crate below it was compiled differently, and `metadata` (Cargo's hash, `OUT_DIR`'s path) is never counted on its own. `nothing stored to compare with` means no unit of that package version and target is stored with a record: the units were stored by builds without `--explain-misses`. Build once with the option in the checkout that stored them (it records the units it reuses), and later misses are explained. `sources or env!() values` means the same key with other sources; `not stored` gives the reason a unit could not be stored. With `FORGE_VERBOSE=1`, each unit's explanation is printed as well. `forge store explain` says the same when a package has no record. A store can be shared with other users, so the explanation and `forge store explain` print control characters, Unicode direction overrides and line separators from records escaped (`\u{1b}`), never as terminal escape sequences or reordered text.
 
 On Unix, when a reflink clone fails with `EXDEV` because the store and `target/` are on different filesystems, Forge falls back to copying and emits a once-per-build note pointing to `forge store config set --project <path>`. `forge doctor` and `forge store status` also check for a cross-filesystem mismatch.
 
@@ -445,5 +463,6 @@ Without `--big`, `forge gen` writes `N` functions. With `--big`, it instead writ
 | `FORGE_NO_PROBE_CACHE=1` | Send Cargo's `rustc -vV` / `--print=cfg` probes to rustc every time instead of `$FORGE_HOME/cache` |
 | `FORGE_VERBOSE=1` | One line per rustc invocation: store hit or miss, and why a unit was not stored |
 | `FORGE_KEY_TRACE=<dir>` | Write what went into each store key |
+| `FORGE_EXPLAIN_MISSES=1` | Same as `--explain-misses`: record key inputs and explain misses (off by default; not part of any key) |
 
 Backend tuning and debug knobs are listed in [Architecture → Environment variables](architecture.md#environment-variables).
