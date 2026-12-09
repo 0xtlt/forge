@@ -354,7 +354,15 @@ impl V0<'_> {
                         }
                         self.out.push_str(&format!("#{dis}}}"));
                     }
-                    b'A'..=b'Z' => self.out.push_str(&format!("::{{{}:{name}#{dis}}}", ns as char)),
+                    b'A'..=b'Z' => {
+                        self.out.push_str("::{");
+                        self.out.push(ns as char);
+                        if !name.is_empty() {
+                            self.out.push(':');
+                            self.out.push_str(&name);
+                        }
+                        self.out.push_str(&format!("#{dis}}}"));
+                    }
                     _ => {
                         if !name.is_empty() {
                             self.out.push_str("::");
@@ -666,6 +674,8 @@ mod tests {
         check("__RNvCsdjJBDNaxZG_6my_app4main", "my_app::main", Some("my_app"));
         check("_RNCNvCs1234_7mycrate3foo0", "mycrate::foo::{closure#0}", Some("mycrate"));
         check("_RNCNvCs1234_7mycrate3foos_0", "mycrate::foo::{closure#1}", Some("mycrate"));
+        // A namespace with an empty identifier has no `:` before `#`.
+        check("_RNvNKNvC3foo3bar00", "foo::bar::{K#0}", Some("foo"));
         // An empty identifier is one `0`: the next one may start with a digit.
         check("_RNCNCNvCs1234_7mycrate3foos_00", "mycrate::foo::{closure#1}::{closure#0}", Some("mycrate"));
         // Generic function: `mycrate::foo::<u8, &str>`.
