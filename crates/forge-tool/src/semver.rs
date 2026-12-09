@@ -264,7 +264,8 @@ impl Comparator {
             Op::GreaterEq => exact() || greater(),
             Op::Less => less(),
             Op::LessEq => exact() || less(),
-            Op::Wildcard => v.major == self.major && self.minor.is_none_or(|m| v.minor == m),
+            // A wildcard names no pre-release: it matches like `=` (Cargo, semver).
+            Op::Wildcard => exact(),
             Op::Tilde => {
                 if v.major != self.major || self.minor.is_some_and(|m| v.minor != m) {
                     return false;
@@ -601,5 +602,18 @@ mod tests {
         assert!(!rs("~1.2.3", "1.3.0"));
         assert!(rs(">= 0.6.14, < 1.0.0", "0.9.0"));
         assert!(!rs(">= 0.6.14, < 1.0.0", "1.0.0"));
+    }
+
+    #[test]
+    fn a_wildcard_compares_the_pre_release_like_an_exact_one() {
+        // Cargo (semver): a wildcard ends in the exact test, which compares
+        // the pre-release too, so `1.*` matches no pre-release version even
+        // beside a comparator that names one.
+        assert!(m("^1.2.3-alpha", "1.2.3-alpha"));
+        assert!(!m("1.*, ^1.2.3-alpha", "1.2.3-alpha"));
+        assert!(!m("1.2.*, >=1.2.3-alpha", "1.2.3-alpha"));
+        assert!(!m("1.*, =1.2.3-rc.1", "1.2.3-rc.1"));
+        // A release is still matched by both.
+        assert!(m("1.*, ^1.2.3-alpha", "1.2.3"));
     }
 }
