@@ -395,7 +395,7 @@ pub fn compile_function(decls: &ModuleDecls, func: &Function) -> Result<Compiled
     final_code.extend_from_slice(&prefix);
     final_code.extend_from_slice(&cx.code);
 
-    #[cfg(test)]
+    #[cfg(any(debug_assertions, test))]
     if let Err(err) = crate::shrink::check_no_branch_to_if(&final_code) {
         panic!("function `{}`: {err} (code: {:02x?})", func.name, final_code);
     }

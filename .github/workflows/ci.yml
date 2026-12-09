@@ -158,6 +158,33 @@ jobs:
           PLUGIN: ${{ github.workspace }}/target-plugin/release/${{ matrix.plugin }}
         run: tests/run_wasm.sh
 
+      - name: Cache Binaryen 129 wasm-opt
+        id: cache-binaryen
+        if: matrix.target == 'x86_64-unknown-linux-gnu'
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/binaryen-version_129
+          key: binaryen-version_129-x86_64-linux-50b9fa62b9ab
+
+      - name: Install Binaryen 129 wasm-opt
+        if: matrix.target == 'x86_64-unknown-linux-gnu' && steps.cache-binaryen.outputs.cache-hit != 'true'
+        run: |
+          set -eu
+          tmp=$(mktemp -d)
+          trap 'rm -rf "$tmp"' EXIT
+          url="https://github.com/WebAssembly/binaryen/releases/download/version_129/binaryen-version_129-x86_64-linux.tar.gz"
+          curl --proto '=https' --tlsv1.2 -fsSL --retry 3 "$url" -o "$tmp/binaryen.tar.gz"
+          echo "50b9fa62b9abea752da92ec57e0c555fee578760cd237c40107957715d2976ba  $tmp/binaryen.tar.gz" | sha256sum -c -
+          mkdir -p "$HOME/.cache/binaryen-version_129"
+          tar -xzf "$tmp/binaryen.tar.gz" -C "$HOME/.cache/binaryen-version_129" --strip-components=2 binaryen-version_129/bin/wasm-opt
+          chmod +x "$HOME/.cache/binaryen-version_129/wasm-opt"
+
+      - name: Test wasm32 wasm-opt --debuginfo smoke (Binaryen 129)
+        if: matrix.target == 'x86_64-unknown-linux-gnu'
+        env:
+          PLUGIN: ${{ github.workspace }}/target-plugin/release/${{ matrix.plugin }}
+        run: WASM_OPT="$HOME/.cache/binaryen-version_129/wasm-opt" tests/run_wasm_opt_debuginfo.sh
+
       - name: Run LTO end-to-end tests with the release backend
         env:
           FORGE_BACKEND: ${{ github.workspace }}/target-plugin/release/${{ matrix.plugin }}

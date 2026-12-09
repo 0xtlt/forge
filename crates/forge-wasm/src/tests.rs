@@ -4191,11 +4191,13 @@ fn no_branches_target_if_labels() {
     assert!(crate::shrink::check_no_branch_to_if(&[0x00, 0x41, 0x01, 0x04, 0x40, 0x03, 0x40, 0x0C, 0x01, 0x0B, 0x0B, 0x0B]).is_err());
     assert!(crate::shrink::check_no_branch_to_if(&[0x00, 0x02, 0x40, 0x41, 0x00, 0x0D, 0x00, 0x03, 0x40, 0x0C, 0x01, 0x0B, 0x0B, 0x0B]).is_ok());
 
-    // 2. End-to-end IR cases that previously emitted branches targeting `if`:
-    //    - rotated loop with 2 latches (`stays = true` and `stays = false`);
-    //    - rotated loop with 1 latch inside an `if` (early return in other arm);
-    //    - nested rotated loops;
-    //    - `if ... else ...` whose arm ends with `cmp; if { <body>; br $merge } end`.
+    // 2. End-to-end IR cases covering the shapes that previously emitted branches targeting `if`:
+    //    - `rot_two_latches_true`: rotated loop (`stays = true`) with 2 latches;
+    //    - `rot_nested_single_latch`: rotated loop (`stays = false`) with 1 latch inside an `if`
+    //      and an early return in the other arm;
+    //    - `nested_rot_loops`: nested rotated loops (outer 1-latch, inner 2-latch);
+    //    - `nested_if_else_guard`: `if ... else ...` whose `else` arm ends with
+    //      `cmp; if { <body>; br $merge } end` right before the enclosing `if`'s `end`.
     let ir = r#"
 func @rot_two_latches_true(i32) -> i32 export {
 block0(n: i32):
