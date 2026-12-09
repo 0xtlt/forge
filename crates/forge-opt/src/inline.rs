@@ -2597,7 +2597,7 @@ fn should_inline(
     // gates are enabled; spare tiny forwarding wrappers (`orig_size < NONHOT_WRAPPER`)
     // and widely shared callers (`call_sites > O3_FEW_SITES`) to avoid shrinking
     // a shared helper below `O3_THRESHOLD` and fanning it out to its callers.
-    let nonwrapper = level >= OptLevel::O3 && info.few_limit && info.benefit && caller_orig_size >= NONHOT_WRAPPER;
+    let nonwrapper = caller_size == 0 && info.few_limit && info.benefit && caller_orig_size >= NONHOT_WRAPPER;
     let nonhot_few_caller = nonwrapper && !hot_caller && info.call_sites[caller.index()] <= O3_FEW_SITES;
     let wasm32 = decls.ptr_32;
     let o1_hint_leaf = level == OptLevel::O1
@@ -3562,7 +3562,7 @@ fn inline_into(
     let hot_fn = info.loop_called.contains(fid.index())
         || info.rec_called.contains(fid.index())
         || info.family_size[info.family[fid.index()] as usize] > 1;
-    let nonhot_few = level >= OptLevel::O3 && info.few_limit && info.benefit && orig_size >= NONHOT_WRAPPER && !hot_fn && info.call_sites[fid.index()] <= O3_FEW_SITES;
+    let nonhot_few = caller_size == 0 && info.few_limit && info.benefit && orig_size >= NONHOT_WRAPPER && !hot_fn && info.call_sites[fid.index()] <= O3_FEW_SITES;
     let mut rare: Vec<u8> = if level >= OptLevel::O3 {
         rare_blocks(f, decls)
     } else {
@@ -3712,7 +3712,7 @@ fn inline_into(
     let cold_caller = cold_wasm_o3 && (decls.func(fid).cold || returns_through_cold_with(f, decls, &is_cold_callee));
     // Error blocks (see `error_blocks`); the blocks inlined there are
     // error blocks too.
-    let mut errs: Vec<bool> = if level >= OptLevel::O3 && info.benefit { error_blocks(f, decls) } else { Vec::new() };
+    let mut errs: Vec<bool> = if caller_size == 0 && info.benefit { error_blocks(f, decls) } else { Vec::new() };
     // Only small callers can take a first dropped-result callee. A larger
     // caller therefore has no nested dropped-result sites to revisit either.
     let mut swept = level < OptLevel::O2 || caller_size > 0 || orig_size > DROPPED_RESULT_CALLER;

@@ -1365,6 +1365,7 @@ pub(crate) fn write_function(w: &mut Writer<'_>, f: &Function, include_header: b
     // the bytes it was.)
     let locs_flag = if f.locs.is_empty() { 0 } else { LOCS_COLUMNS };
     w.u8(fp16 | ((f.pre_opt as u8) << 2) | ((has_tail as u8) << 3) | ((f.ptr_32 as u8) << 4) | (f.stack_protector.bits() << 5) | locs_flag);
+    debug_assert!(f.opt_cap <= 3, "opt_cap {} exceeds 2-bit wire range", f.opt_cap);
     w.u8((f.opt_cap & 0x03) | ((f.opt_size.bits() & 0x03) << 4));
 
     w.len(f.insts.len());

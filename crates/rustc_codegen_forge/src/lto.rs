@@ -1247,8 +1247,14 @@ struct Header<'a> {
 
 fn format_opt_level(level: u8, opt_size: ir::OptSize) -> &'static str {
     match opt_size {
-        ir::OptSize::Size => "s",
-        ir::OptSize::MinSize => "z",
+        ir::OptSize::Size => {
+            debug_assert_eq!(level, 2, "size opt-level expects base level 2, got {level}");
+            "s"
+        }
+        ir::OptSize::MinSize => {
+            debug_assert_eq!(level, 2, "minsize opt-level expects base level 2, got {level}");
+            "z"
+        }
         ir::OptSize::None => match level {
             0 => "0",
             1 => "1",
