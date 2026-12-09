@@ -97,53 +97,85 @@ pub fn link_mode() -> LinkMode {
 
 /// Per-output restore policy passed by callers such as the rustc wrapper.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[cfg_attr(not(unix), allow(dead_code))]
 pub enum RestorePolicy {
     /// Allow read-only (`0444`) hardlinking of non-empty `.rlib` and `.forge-lto`
     /// outputs, including sharing an already-linked (`nlink > 1`) blob when the
     /// unit also writes a fresh `.rmeta` for Cargo's freshness check.
     AllowSharedHardlink,
+    /// Allow read-only executable (`0555`) hardlinking of non-empty executable
+    /// build-script binaries and proc-macro shared libraries (`.so`/`.dylib`),
+    /// sharing an already-linked (`nlink > 1`) blob whenever its `mtime` is at
+    /// least `min_mtime` (if any).
+    AllowSharedExecHardlink,
     /// Allow read-only (`0444`) hardlinking only when the blob is exclusive
     /// (`nlink == 1`, so its `mtime` can be refreshed safely); fall back to
     /// single-pass copy+verify when `nlink > 1`.
     ExclusiveHardlinkOnly,
-    /// Never hardlink (e.g. C/C++ native object files or incremental session files).
+    /// Never hardlink (e.g. final user binaries, test binaries, `cdylib`/`dylib`,
+    /// `.rmeta`, C/C++ native object files, or incremental session files).
     NoHardlink,
 }
 
 /// Per-output ingest policy passed by callers such as the rustc wrapper.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[cfg_attr(not(unix), allow(dead_code))]
 pub enum IngestPolicy {
     /// Allow read-only (`0444`) hard-link-back on non-reflink filesystems for
     /// non-empty, non-executable `.rlib` and `.forge-lto` outputs, including
     /// atomically replacing the worktree output with an existing shared store
     /// blob when the unit also writes a fresh `.rmeta`.
     AllowSharedHardlink,
+    /// Allow read-only executable (`0555`) hard-link-back on non-reflink
+    /// filesystems for non-empty executable build-script binaries and
+    /// proc-macro shared libraries (`.so`/`.dylib`). When the blob already
+    /// exists, replace the worktree output only if the existing blob's `mtime`
+    /// is at least `min_mtime` (or unconditionally if `None`).
+    AllowSharedExecHardlink(Option<SystemTime>),
     /// Allow hard-link-back when creating a new blob (preserving the worktree
     /// output's `mtime`), and when the blob already exists only replace the
     /// worktree output if the existing blob is already at least as new.
     ExclusiveHardlinkOnly,
-    /// Never hard-link-back (e.g. `.rmeta`, executables, proc-macros, C/C++
-    /// native objects, or incremental session files).
+    /// Never hard-link-back (e.g. `.rmeta`, final user binaries, test binaries,
+    /// `cdylib`/`dylib`, C/C++ native objects, or incremental session files).
     NoHardlink,
 }
 
 /// Strict allowlist of output extensions eligible for read-only (`0444`)
 /// hardlinking on non-reflink filesystems.
 ///
-/// Only `.rlib` archives and `.forge-lto` IR sidecars are hardlinked:
+/// Only `.rlib` archives and `.forge-lto` IR sidecars use `0444` hardlinking:
 /// - Plain `cargo` always unlinks `.rlib` files before invoking `rustc`,
 ///   `.forge-lto` sidecars are written via temp-file + atomic rename (and
 ///   proactively unlinked by Forge before recompiling), and post-processing
 ///   tools (`strip`, `objcopy`, `patchelf`) never mutate either format.
-/// - Every Cargo library unit writes a fresh copied `.rmeta` (`0644`) beside
-///   the `.rlib`, keeping downstream freshness checks accurate across worktrees.
-/// - All other outputs (binaries, executables, `.so`/`.dylib`/`.dll`, `.a`,
-///   `.dwo`, `.ll`, `.s`, `.bc`, `.rmeta`, `.d`, `.o`, build scripts, test
-///   binaries) always use reflink or single-pass copy+verify.
+/// - Every Cargo library unit writes a copied `.rmeta` (`0644`) beside the
+///   `.rlib`, keeping downstream freshness checks accurate across worktrees.
 pub(crate) fn hardlink_eligible_path(path: &Path) -> bool {
     path.extension()
         .and_then(|e| e.to_str())
         .is_some_and(|ext| ext.eq_ignore_ascii_case("rlib") || ext.eq_ignore_ascii_case("forge-lto"))
+}
+
+/// Defense-in-depth allowlist of output paths eligible for read-only executable
+/// (`0555`) hardlinking on non-reflink filesystems:
+/// - Build-script executables (`build_script_*`, no extension)
+/// - Proc-macro shared libraries (`.so` on Linux, `.dylib` on macOS)
+///
+/// Callers must additionally verify the Cargo unit kind (`--crate-type bin`
+/// with `build_script_*` crate name, or `--crate-type proc-macro`, never
+/// `--test`, `cdylib`, `dylib`, or final user binaries) before selecting
+/// `AllowSharedExecHardlink`.
+#[cfg(unix)]
+pub(crate) fn hardlink_exec_eligible_path(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+        ext.eq_ignore_ascii_case("so") || ext.eq_ignore_ascii_case("dylib")
+    } else {
+        name.starts_with("build_script_")
+    }
 }
 
 #[cfg(unix)]
@@ -1570,6 +1602,8 @@ fn same_file_version(a: &fs::Metadata, b: &fs::Metadata) -> bool {
 /// store blob legitimately advance `st_ctime` on the shared inode.
 #[cfg(unix)]
 fn same_readonly_hardlink(a: &fs::Metadata, b: &fs::Metadata) -> bool {
+    let a_mode = a.permissions().mode() & 0o7777;
+    let b_mode = b.permissions().mode() & 0o7777;
     a.dev() == b.dev()
         && a.ino() == b.ino()
         && a.len() == b.len()
@@ -1578,7 +1612,8 @@ fn same_readonly_hardlink(a: &fs::Metadata, b: &fs::Metadata) -> bool {
         && a.mtime() == b.mtime()
         && a.mtime_nsec() == b.mtime_nsec()
         && b.is_file()
-        && (b.permissions().mode() & 0o333) == 0
+        && a_mode == b_mode
+        && (b_mode == 0o444 || b_mode == 0o555)
 }
 
 /// Acquires an exclusive `flock` on a store blob with a bounded wait.
@@ -1609,6 +1644,47 @@ fn try_lock_blob_bounded(file: &fs::File, timeout: Duration) -> bool {
 }
 
 impl StagedOutput {
+    #[cfg(unix)]
+    pub(crate) fn method(&self) -> Method {
+        self.method
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn verified_mtime(&self) -> Option<SystemTime> {
+        self.verified_metadata.as_ref()?.modified().ok()
+    }
+
+    /// Sets `mtime` on a freshly copied private staging file before
+    /// publication, refreshing its verified metadata snapshot.
+    #[cfg(unix)]
+    pub(crate) fn set_copied_mtime(&mut self, mtime: SystemTime) -> io::Result<()> {
+        if self.method != Method::Copy {
+            return Ok(());
+        }
+        let mut opts = fs::File::options();
+        opts.write(true);
+        std::os::unix::fs::OpenOptionsExt::custom_flags(&mut opts, libc::O_NOFOLLOW);
+        let file = opts.open(&self.tmp)?;
+        let current = file.metadata()?;
+        if !current.is_file() || current.nlink() != 1 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "staged output changed before setting mtime",
+            ));
+        }
+        if let Some(verified) = &self.verified_metadata
+            && !same_file_version(verified, &current)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "staged output changed before setting mtime",
+            ));
+        }
+        file.set_times(fs::FileTimes::new().set_modified(mtime))?;
+        self.verified_metadata = Some(file.metadata()?);
+        Ok(())
+    }
+
     #[cfg(any(unix, test))]
     pub fn publish(self) -> io::Result<(PathBuf, Method)> {
         let (dest, method, _) = self.publish_with_metadata()?;
@@ -2960,8 +3036,9 @@ impl Store {
 
     /// Case A hard-link-back on ingest: when the store does not yet hold `blob`
     /// and reflinks are unsupported on this filesystem (e.g. Linux `ext4`),
-    /// take `file` directly into the store by enforcing `0444` and hardlinking
-    /// it into `blob` (keeping `file`'s original `mtime` intact).
+    /// take `file` directly into the store by enforcing `0444` (or `0555` for
+    /// eligible build-script executables and proc-macro shared libraries) and
+    /// hardlinking it into `blob` (keeping `file`'s original `mtime` intact).
     ///
     /// Fail-safe: any precondition failure or error restores `file`'s mode and
     /// returns `None` so the caller falls back cleanly to the copy path.
@@ -2977,7 +3054,22 @@ impl Store {
         policy: IngestPolicy,
         expected_md: Option<&fs::Metadata>,
     ) -> Option<Method> {
-        if policy == IngestPolicy::NoHardlink || running_as_root() || !hardlink_eligible_path(file) {
+        let (desired_mode, want_exec) = match policy {
+            IngestPolicy::NoHardlink => return None,
+            IngestPolicy::AllowSharedHardlink | IngestPolicy::ExclusiveHardlinkOnly => {
+                if !hardlink_eligible_path(file) {
+                    return None;
+                }
+                (0o444u32, false)
+            }
+            IngestPolicy::AllowSharedExecHardlink(_) => {
+                if !hardlink_exec_eligible_path(file) {
+                    return None;
+                }
+                (0o555u32, true)
+            }
+        };
+        if running_as_root() {
             return None;
         }
         let mode = link_mode();
@@ -2986,11 +3078,14 @@ impl Store {
         }
         let mut f = open_regular(file).ok()?;
         let md = f.metadata().ok()?;
+        let src_mode = md.permissions().mode() & 0o7777;
+        let src_exec = (src_mode & 0o111) != 0;
         if !md.is_file()
             || md.len() == 0
             || expected_len.is_some_and(|len| md.len() != len)
             || md.nlink() != 1
-            || (md.permissions().mode() & 0o111) != 0
+            || src_exec != want_exec
+            || (src_mode & 0o7000) != 0
             || !no_file_flags(&md)
         {
             return None;
@@ -3012,15 +3107,14 @@ impl Store {
             return None;
         }
 
-        const DESIRED_MODE: u32 = 0o444;
-        let orig_mode = md.permissions().mode() & 0o777;
-        if orig_mode != DESIRED_MODE
-            && f.set_permissions(fs::Permissions::from_mode(DESIRED_MODE)).is_err()
+        let orig_mode = src_mode & 0o777;
+        if orig_mode != desired_mode
+            && f.set_permissions(fs::Permissions::from_mode(desired_mode)).is_err()
         {
             return None;
         }
         let restore_perms = |f: &fs::File| {
-            if orig_mode != DESIRED_MODE {
+            if orig_mode != desired_mode {
                 let _ = f.set_permissions(fs::Permissions::from_mode(orig_mode));
             }
         };
@@ -3038,7 +3132,7 @@ impl Store {
             || after_chmod.mtime() != md.mtime()
             || after_chmod.mtime_nsec() != md.mtime_nsec()
             || after_chmod.nlink() != 1
-            || (after_chmod.permissions().mode() & 0o333) != 0
+            || (after_chmod.permissions().mode() & 0o7777) != desired_mode
         {
             restore_perms(&f);
             return None;
@@ -3073,7 +3167,7 @@ impl Store {
                 && tmd.len() == md.len()
                 && tmd.mtime() == md.mtime()
                 && tmd.mtime_nsec() == md.mtime_nsec()
-                && (tmd.permissions().mode() & 0o333) == 0
+                && (tmd.permissions().mode() & 0o7777) == desired_mode
         });
         if !tmp_ok {
             let _ = fs::remove_file(tmp);
@@ -3103,9 +3197,9 @@ impl Store {
 
     /// Case B hard-link-back on ingest: when `blob` already exists in the store
     /// and reflinks are unsupported on this filesystem (e.g. Linux `ext4`),
-    /// atomically replace `file` with a verified read-only (`0444`) hardlink to
-    /// `blob` via sibling temp hardlink + rename, without ever mutating `blob`'s
-    /// `mtime`.
+    /// atomically replace `file` with a verified read-only (`0444` or `0555`)
+    /// hardlink to `blob` via sibling temp hardlink + rename, without ever
+    /// mutating `blob`'s `mtime`.
     #[cfg(unix)]
     fn relink_output(
         &self,
@@ -3116,11 +3210,22 @@ impl Store {
         policy: IngestPolicy,
         expected_md: Option<&fs::Metadata>,
     ) -> io::Result<bool> {
-        if policy == IngestPolicy::NoHardlink
-            || running_as_root()
-            || !hardlink_eligible_path(file)
-            || src.len() == 0
-        {
+        let (desired_mode, want_exec) = match policy {
+            IngestPolicy::NoHardlink => return Ok(false),
+            IngestPolicy::AllowSharedHardlink | IngestPolicy::ExclusiveHardlinkOnly => {
+                if !hardlink_eligible_path(file) {
+                    return Ok(false);
+                }
+                (0o444u32, false)
+            }
+            IngestPolicy::AllowSharedExecHardlink(_) => {
+                if !hardlink_exec_eligible_path(file) {
+                    return Ok(false);
+                }
+                (0o555u32, true)
+            }
+        };
+        if running_as_root() || src.len() == 0 {
             return Ok(false);
         }
         let mode = link_mode();
@@ -3130,12 +3235,15 @@ impl Store {
         let Ok(md) = fs::symlink_metadata(file) else {
             return Ok(false);
         };
+        let src_mode = md.permissions().mode() & 0o7777;
+        let src_exec = (src_mode & 0o111) != 0;
         if !md.is_file()
             || md.len() != src.len()
             || md.dev() != src.dev()
             || md.uid() != src.uid()
             || md.gid() != src.gid()
-            || (md.permissions().mode() & 0o111) != 0
+            || src_exec != want_exec
+            || (src_mode & 0o7000) != 0
             || !no_file_flags(&md)
             || !no_file_flags(src)
         {
@@ -3151,7 +3259,7 @@ impl Store {
         }
         // Already sharing the exact read-only store inode.
         if md.ino() == src.ino() {
-            if (src.permissions().mode() & 0o333) != 0 {
+            if (src.permissions().mode() & 0o7777) != desired_mode {
                 return Ok(false);
             }
             if self.verify_reads || self.saw_invalid_data.load(Ordering::Relaxed) {
@@ -3182,33 +3290,38 @@ impl Store {
         if blob_path_md.dev() != bmd.dev() || blob_path_md.ino() != bmd.ino() {
             return Ok(false);
         }
-        const DESIRED_MODE: u32 = 0o444;
-        let cur_mode = bmd.permissions().mode() & 0o777;
-        let cur_exec = (cur_mode & 0o111) != 0;
-        let cur_writable = (cur_mode & 0o222) != 0;
-        if cur_exec {
-            return Ok(false);
-        }
+        let cur_mode = bmd.permissions().mode() & 0o7777;
         // Preserve Cargo freshness without ever bumping `mtime` on the existing
         // blob: safe when the unit writes a fresh `.rmeta`
-        // (`AllowSharedHardlink`) or when the existing blob is already at least
-        // as new as `file`.
-        if policy != IngestPolicy::AllowSharedHardlink {
-            let fresh_enough = bmd
-                .modified()
-                .ok()
-                .zip(md.modified().ok())
-                .is_some_and(|(bm, fm)| bm >= fm);
-            if !fresh_enough {
-                return Ok(false);
+        // (`AllowSharedHardlink`), when the existing blob satisfies `min_mtime`
+        // (`AllowSharedExecHardlink`), or when the existing blob is already at
+        // least as new as `file` (`ExclusiveHardlinkOnly`).
+        match policy {
+            IngestPolicy::AllowSharedHardlink => {}
+            IngestPolicy::AllowSharedExecHardlink(min_mtime) => {
+                if min_mtime.is_some_and(|min| bmd.modified().ok().is_none_or(|bm| bm < min)) {
+                    return Ok(false);
+                }
             }
+            IngestPolicy::ExclusiveHardlinkOnly => {
+                let fresh_enough = bmd
+                    .modified()
+                    .ok()
+                    .zip(md.modified().ok())
+                    .is_some_and(|(bm, fm)| bm >= fm);
+                if !fresh_enough {
+                    return Ok(false);
+                }
+            }
+            IngestPolicy::NoHardlink => return Ok(false),
         }
         if bmd.nlink() > 1 {
-            if cur_writable {
+            if cur_mode != desired_mode {
                 return Ok(false);
             }
-        } else if cur_mode != DESIRED_MODE
-            && blob_file.set_permissions(fs::Permissions::from_mode(DESIRED_MODE)).is_err()
+        } else if cur_mode != desired_mode
+            && ((cur_mode & 0o7000) != 0
+                || blob_file.set_permissions(fs::Permissions::from_mode(desired_mode)).is_err())
         {
             return Ok(false);
         }
@@ -3233,7 +3346,7 @@ impl Store {
             if before.dev() != bmd.dev()
                 || before.ino() != bmd.ino()
                 || before.len() != md.len()
-                || (before.permissions().mode() & 0o333) != 0
+                || (before.permissions().mode() & 0o7777) != desired_mode
             {
                 return Ok(false);
             }
@@ -3575,7 +3688,9 @@ impl Store {
         output: &Output,
         dest: &Path,
         target_dev: u64,
+        desired_mode: u32,
         allow_shared_blob: bool,
+        enforce_min_mtime: bool,
         min_mtime: Option<SystemTime>,
         bytes: &mut Vec<u8>,
     ) -> io::Result<Option<StagedOutput>> {
@@ -3584,7 +3699,7 @@ impl Store {
         // and `hard_link` against concurrent restores of the same blob so
         // `touch_file_now` never mutates `mtime` on an already-shared inode,
         // `ExclusiveHardlinkOnly` never shares a concurrently claimed blob,
-        // and no caller links a still-writable blob before `0444` is set.
+        // and no caller links a still-writable blob before `0444`/`0555` is set.
         // Bounded wait ensures a stalled peer or NFS/illumos `EBADF` safely
         // falls back to copy instead of hanging.
         if !try_lock_blob_bounded(&blob_file, Duration::from_secs(2)) {
@@ -3603,34 +3718,34 @@ impl Store {
         if path_md.dev() != md.dev() || path_md.ino() != md.ino() {
             return Ok(None);
         }
-        const DESIRED_MODE: u32 = 0o444;
-        let cur_mode = md.permissions().mode() & 0o777;
-        let cur_exec = (cur_mode & 0o111) != 0;
-        let cur_writable = (cur_mode & 0o222) != 0;
+        let cur_mode = md.permissions().mode() & 0o7777;
         if md.nlink() > 1 {
-            // Only reuse an already-shared inode (`nlink > 1`) when the caller
-            // also writes a fresh `.rmeta` for Cargo's freshness check, and
-            // never link to a writable or executable shared inode.
-            if !allow_shared_blob || cur_exec || cur_writable {
+            // Only reuse an already-shared inode (`nlink > 1`) when allowed by
+            // policy and the inode already carries the exact read-only mode
+            // (`0444` or `0555`). Never mutate permissions or `mtime` on a
+            // shared inode.
+            if !allow_shared_blob || cur_mode != desired_mode {
                 return Ok(None);
             }
-            // When `allow_shared_blob` is true, the unit writes a fresh copied
-            // `.rmeta` (`0644`): Cargo compares library-to-library dependencies
-            // on `.rmeta` and compares sources against `.fingerprint` dep-info,
-            // never against `.rlib` or `.forge-lto` `mtime`. Do not reject an
-            // older shared blob or bump its `mtime` (which would dirty Cargo
-            // fingerprints in other worktrees).
-            let _ = min_mtime;
+            // For units without a `.rmeta` sidecar (build scripts and
+            // proc-macros), Cargo compares `--extern` dependency mtimes against
+            // this output's `mtime`: only reuse the shared blob when its
+            // `mtime` is at least as new as every dependency.
+            if enforce_min_mtime
+                && min_mtime.is_some_and(|min| md.modified().ok().is_none_or(|bm| bm < min))
+            {
+                return Ok(None);
+            }
         } else {
             // Exclusive blob (`nlink == 1`): nobody else shares this inode yet.
-            // Refresh `mtime` and enforce read-only `0444` mode BEFORE
+            // Refresh `mtime` and enforce read-only `0444`/`0555` mode BEFORE
             // `hard_link` so Cargo sees a fresh output and no non-root consumer
             // can truncate-in-place.
-            if touch_file_now(&blob_file).is_err() {
+            if (cur_mode & 0o7000) != 0 || touch_file_now(&blob_file).is_err() {
                 return Ok(None);
             }
-            if cur_mode != DESIRED_MODE
-                && blob_file.set_permissions(fs::Permissions::from_mode(DESIRED_MODE)).is_err()
+            if cur_mode != desired_mode
+                && blob_file.set_permissions(fs::Permissions::from_mode(desired_mode)).is_err()
             {
                 return Ok(None);
             }
@@ -3655,11 +3770,11 @@ impl Store {
         };
         let mut file = open_regular(&staged.tmp)?;
         let before = file.metadata()?;
-        let linked_mode = before.permissions().mode() & 0o777;
+        let linked_mode = before.permissions().mode() & 0o7777;
         // Guard against a concurrent blob swap or mode race.
         if before.dev() != md.dev()
             || before.ino() != md.ino()
-            || (linked_mode & 0o333) != 0
+            || linked_mode != desired_mode
         {
             return Ok(None);
         }
@@ -3744,25 +3859,48 @@ impl Store {
             }
         }
 
-        // 2. Safe read-only (`0444`) hardlink on the same filesystem (non-reflink
-        //    `auto` fallback when non-root, or explicit `FORGE_STORE_LINK_MODE=hardlink`).
-        //    Strict allowlist: only non-empty, non-executable `.rlib` and `.forge-lto` files.
+        // 2. Safe read-only (`0444` or `0555`) hardlink on the same filesystem
+        //    (non-reflink `auto` fallback when non-root, or explicit
+        //    `FORGE_STORE_LINK_MODE=hardlink`).
+        //    Strict allowlist:
+        //    - `0444`: non-empty, non-executable `.rlib` and `.forge-lto` files
+        //    - `0555`: non-empty, executable build-script binaries and
+        //      proc-macro shared libraries (`.so`/`.dylib`)
         //    In `auto` mode, skip hardlinking as root (`euid == 0`) because root
-        //    bypasses `0444` read-only permissions and could truncate shared blobs.
-        let allow_hardlink = policy != RestorePolicy::NoHardlink
-            && match mode {
-                LinkMode::Hardlink => true,
-                LinkMode::Auto => !running_as_root(),
-                LinkMode::Copy => false,
-            };
-        let allow_shared_blob = policy == RestorePolicy::AllowSharedHardlink;
+        //    bypasses read-only permissions and could truncate shared blobs.
+        let hardlink_spec = match policy {
+            RestorePolicy::NoHardlink => None,
+            RestorePolicy::AllowSharedHardlink if !output.exec && hardlink_eligible_path(&dest) => {
+                Some((0o444u32, true, false))
+            }
+            RestorePolicy::ExclusiveHardlinkOnly if !output.exec && hardlink_eligible_path(&dest) => {
+                Some((0o444u32, false, false))
+            }
+            RestorePolicy::AllowSharedExecHardlink if output.exec && hardlink_exec_eligible_path(&dest) => {
+                Some((0o555u32, true, true))
+            }
+            _ => None,
+        };
+        let allow_hardlink = match mode {
+            LinkMode::Hardlink => true,
+            LinkMode::Auto => !running_as_root(),
+            LinkMode::Copy => false,
+        };
         if allow_hardlink
             && same_fs
             && output.size > 0
-            && !output.exec
-            && hardlink_eligible_path(&dest)
-            && let Some(staged) =
-                self.try_stage_hardlink(&blob, output, &dest, target_dev, allow_shared_blob, min_mtime, bytes)?
+            && let Some((desired_mode, allow_shared_blob, enforce_min_mtime)) = hardlink_spec
+            && let Some(staged) = self.try_stage_hardlink(
+                &blob,
+                output,
+                &dest,
+                target_dev,
+                desired_mode,
+                allow_shared_blob,
+                enforce_min_mtime,
+                min_mtime,
+                bytes,
+            )?
         {
             return Ok(staged);
         }
@@ -6649,6 +6787,241 @@ mod tests {
         fs::write(&staged.tmp, b"replaced payload").unwrap();
         assert_eq!(staged.publish_with_metadata().unwrap_err().kind(), io::ErrorKind::InvalidData);
         assert!(!dest.exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn exec_hardlink_ingest_and_restore_shares_0555_blobs_and_enforces_mtime_and_allowlist() {
+        const NAME: &str = "store::tests::exec_hardlink_ingest_and_restore_shares_0555_blobs_and_enforces_mtime_and_allowlist";
+        if std::env::var("FORGE_STORE_LINK_MODE").ok().as_deref() != Some("hardlink") {
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([NAME, "--exact", "--test-threads=1"])
+                .env("FORGE_STORE_LINK_MODE", "hardlink")
+                .env_remove("FORGE_STORE_NO_CLONE")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            assert!(out.status.success() && stdout.contains("1 passed"), "{stdout}{}", String::from_utf8_lossy(&out.stderr));
+            return;
+        }
+        if running_as_root() {
+            return;
+        }
+        let dir = test_dir("exec-hardlink-0555");
+        let store = Store::open(&dir.join("store")).unwrap();
+        let old_mtime = SystemTime::now() - Duration::from_secs(300);
+
+        // 1. Build-script executable and proc-macro shared libraries (`.so` and `.dylib`):
+        //    Case A ingest sets 0555 preserving mtime; restore shares 0555 when
+        //    `min_mtime <= blob_mtime` and falls back to 0755 Copy when `min_mtime > blob_mtime`;
+        //    Case B ingest shares 0555 when `min_mtime <= blob_mtime` and falls back to Copy otherwise.
+        for (name, payload) in [
+            ("build_script_build", b"#!/bin/sh\nexit 0\n# build script payload".as_slice()),
+            ("build_script_custom-1234abcd", b"#!/bin/sh\nexit 0\n# custom build script".as_slice()),
+            ("libmy_macro-abcd.so", b"\x7fELFproc-macro-linux-so-payload".as_slice()),
+            ("libmy_macro-abcd.dylib", b"\xcf\xfa\xed\xfeproc-macro-macos-dylib-payload".as_slice()),
+        ] {
+            let wt1_file = dir.join("wt1").join(name);
+            fs::create_dir_all(wt1_file.parent().unwrap()).unwrap();
+            fs::write(&wt1_file, payload).unwrap();
+            fs::set_permissions(&wt1_file, fs::Permissions::from_mode(0o755)).unwrap();
+            fs::File::options().write(true).open(&wt1_file).unwrap().set_modified(old_mtime).unwrap();
+            let wt1_pre = fs::symlink_metadata(&wt1_file).unwrap();
+            let orig_mtime = wt1_pre.modified().unwrap();
+            let hashed = HashedBytes::new(payload.to_vec());
+
+            assert_eq!(
+                store
+                    .ingest_hashed_file_with_policy(
+                        &wt1_file,
+                        &hashed,
+                        IngestPolicy::AllowSharedExecHardlink(None),
+                        Some(&wt1_pre),
+                    )
+                    .unwrap(),
+                Method::Hardlink,
+                "{name} Case A ingest should hardlink"
+            );
+            let blob_md = fs::symlink_metadata(store.blob_path(hashed.sha())).unwrap();
+            let wt1_md = fs::symlink_metadata(&wt1_file).unwrap();
+            assert_eq!((wt1_md.dev(), wt1_md.ino()), (blob_md.dev(), blob_md.ino()), "{name}");
+            assert_eq!(blob_md.nlink(), 2, "{name}");
+            assert_eq!(blob_md.permissions().mode() & 0o777, 0o555, "{name}");
+            assert_eq!(blob_md.modified().unwrap(), orig_mtime, "{name}");
+
+            let out = Output {
+                rel: name.into(),
+                sha: hashed.sha().to_owned(),
+                size: payload.len() as u64,
+                exec: true,
+            };
+
+            // Restore with min_mtime <= orig_mtime -> Hardlink (0555, nlink=3, mtime preserved).
+            let wt2_dest = dir.join("wt2").join(name);
+            fs::create_dir_all(wt2_dest.parent().unwrap()).unwrap();
+            let (_, m2) = store
+                .stage_output_with_policy(
+                    &out,
+                    wt2_dest.clone(),
+                    &mut Vec::new(),
+                    RestorePolicy::AllowSharedExecHardlink,
+                    Some(orig_mtime),
+                )
+                .unwrap()
+                .publish()
+                .unwrap();
+            assert_eq!(m2, Method::Hardlink, "{name} restore with min_mtime <= blob_mtime");
+            let wt2_md = fs::symlink_metadata(&wt2_dest).unwrap();
+            assert_eq!((wt2_md.dev(), wt2_md.ino()), (blob_md.dev(), blob_md.ino()), "{name}");
+            assert_eq!(wt2_md.nlink(), 3, "{name}");
+            assert_eq!(wt2_md.permissions().mode() & 0o777, 0o555, "{name}");
+            assert_eq!(wt2_md.modified().unwrap(), orig_mtime, "{name}");
+
+            // Restore with min_mtime > orig_mtime -> Copy (0755, nlink=1, shared blob untouched).
+            let wt3_dest = dir.join("wt3_newer_dep").join(name);
+            fs::create_dir_all(wt3_dest.parent().unwrap()).unwrap();
+            let (_, m3) = store
+                .stage_output_with_policy(
+                    &out,
+                    wt3_dest.clone(),
+                    &mut Vec::new(),
+                    RestorePolicy::AllowSharedExecHardlink,
+                    Some(SystemTime::now()),
+                )
+                .unwrap()
+                .publish()
+                .unwrap();
+            assert_eq!(m3, Method::Copy, "{name} restore with min_mtime > blob_mtime must fall back to Copy");
+            let wt3_md = fs::symlink_metadata(&wt3_dest).unwrap();
+            assert_eq!(wt3_md.nlink(), 1, "{name}");
+            assert_eq!(wt3_md.permissions().mode() & 0o777, 0o755, "{name}");
+            assert_eq!(fs::symlink_metadata(store.blob_path(hashed.sha())).unwrap().modified().unwrap(), orig_mtime);
+
+            // Case B ingest with min_mtime = None -> Hardlink (0555, nlink=4, mtime preserved).
+            let wt4_file = dir.join("wt4_case_b").join(name);
+            fs::create_dir_all(wt4_file.parent().unwrap()).unwrap();
+            fs::write(&wt4_file, payload).unwrap();
+            fs::set_permissions(&wt4_file, fs::Permissions::from_mode(0o755)).unwrap();
+            let wt4_pre = fs::symlink_metadata(&wt4_file).unwrap();
+            assert_eq!(
+                store
+                    .ingest_hashed_file_with_policy(
+                        &wt4_file,
+                        &hashed,
+                        IngestPolicy::AllowSharedExecHardlink(None),
+                        Some(&wt4_pre),
+                    )
+                    .unwrap(),
+                Method::Hardlink,
+                "{name} Case B ingest should hardlink"
+            );
+            let wt4_md = fs::symlink_metadata(&wt4_file).unwrap();
+            assert_eq!((wt4_md.dev(), wt4_md.ino()), (blob_md.dev(), blob_md.ino()), "{name}");
+            assert_eq!(wt4_md.nlink(), 4, "{name}");
+            assert_eq!(wt4_md.permissions().mode() & 0o777, 0o555, "{name}");
+            assert_eq!(wt4_md.modified().unwrap(), orig_mtime, "{name}");
+
+            // Case B ingest with min_mtime > orig_mtime -> Copy (nlink=1).
+            let wt5_file = dir.join("wt5_case_b_newer").join(name);
+            fs::create_dir_all(wt5_file.parent().unwrap()).unwrap();
+            fs::write(&wt5_file, payload).unwrap();
+            fs::set_permissions(&wt5_file, fs::Permissions::from_mode(0o755)).unwrap();
+            let wt5_pre = fs::symlink_metadata(&wt5_file).unwrap();
+            assert_eq!(
+                store
+                    .ingest_hashed_file_with_policy(
+                        &wt5_file,
+                        &hashed,
+                        IngestPolicy::AllowSharedExecHardlink(Some(SystemTime::now())),
+                        Some(&wt5_pre),
+                    )
+                    .unwrap(),
+                Method::Copy,
+                "{name} Case B ingest with newer min_mtime must stay copied"
+            );
+            assert_eq!(fs::symlink_metadata(&wt5_file).unwrap().nlink(), 1, "{name}");
+        }
+
+        // 2. Defense-in-depth: final user binaries and non-exec files are never
+        //    hardlinked even if a caller passes `AllowSharedExecHardlink`.
+        let bin_bytes = b"final user binary payload".to_vec();
+        let bin_hashed = HashedBytes::new(bin_bytes.clone());
+        let bin_path = dir.join("wt1/rg");
+        fs::write(&bin_path, &bin_bytes).unwrap();
+        fs::set_permissions(&bin_path, fs::Permissions::from_mode(0o755)).unwrap();
+        let bin_pre = fs::symlink_metadata(&bin_path).unwrap();
+        assert_eq!(
+            store
+                .ingest_hashed_file_with_policy(&bin_path, &bin_hashed, IngestPolicy::AllowSharedExecHardlink(None), Some(&bin_pre))
+                .unwrap(),
+            Method::Copy
+        );
+        assert_eq!(fs::symlink_metadata(&bin_path).unwrap().nlink(), 1);
+        let bin_out = Output { rel: "rg".into(), sha: bin_hashed.sha().to_owned(), size: bin_bytes.len() as u64, exec: true };
+        let bin_dest = dir.join("wt2/rg");
+        let (_, bin_method) = store
+            .stage_output_with_policy(&bin_out, bin_dest.clone(), &mut Vec::new(), RestorePolicy::AllowSharedExecHardlink, None)
+            .unwrap()
+            .publish()
+            .unwrap();
+        assert_eq!(bin_method, Method::Copy);
+        assert_eq!(fs::symlink_metadata(&bin_dest).unwrap().nlink(), 1);
+        assert_eq!(fs::symlink_metadata(&bin_dest).unwrap().permissions().mode() & 0o777, 0o755);
+
+        // 3. Mode isolation: a 0444 shared `.rlib` blob is never hardlinked as a
+        //    0555 `.so`, and a 0555 shared `build_script_build` blob is never
+        //    hardlinked as a 0444 `.rlib`.
+        let shared_rlib_bytes = b"shared rlib payload for mode isolation".to_vec();
+        let shared_rlib_hashed = HashedBytes::new(shared_rlib_bytes.clone());
+        let rlib_src = dir.join("wt1/libiso.rlib");
+        fs::write(&rlib_src, &shared_rlib_bytes).unwrap();
+        let rlib_pre = fs::symlink_metadata(&rlib_src).unwrap();
+        assert_eq!(
+            store
+                .ingest_hashed_file_with_policy(&rlib_src, &shared_rlib_hashed, IngestPolicy::AllowSharedHardlink, Some(&rlib_pre))
+                .unwrap(),
+            Method::Hardlink
+        );
+        let as_so_out = Output {
+            rel: "libiso.so".into(),
+            sha: shared_rlib_hashed.sha().to_owned(),
+            size: shared_rlib_bytes.len() as u64,
+            exec: true,
+        };
+        let as_so_dest = dir.join("wt2/libiso.so");
+        let (_, as_so_method) = store
+            .stage_output_with_policy(&as_so_out, as_so_dest.clone(), &mut Vec::new(), RestorePolicy::AllowSharedExecHardlink, None)
+            .unwrap()
+            .publish()
+            .unwrap();
+        assert_eq!(as_so_method, Method::Copy);
+        assert_eq!(fs::symlink_metadata(&as_so_dest).unwrap().permissions().mode() & 0o777, 0o755);
+        assert_eq!(fs::symlink_metadata(store.blob_path(shared_rlib_hashed.sha())).unwrap().permissions().mode() & 0o777, 0o444);
+
+        let bs_sha = hash::hex_of(b"#!/bin/sh\nexit 0\n# build script payload");
+        let as_rlib_out = Output {
+            rel: "libbs.rlib".into(),
+            sha: bs_sha.clone(),
+            size: b"#!/bin/sh\nexit 0\n# build script payload".len() as u64,
+            exec: false,
+        };
+        let as_rlib_dest = dir.join("wt2/libbs.rlib");
+        let (_, as_rlib_method) = store
+            .stage_output_with_policy(&as_rlib_out, as_rlib_dest.clone(), &mut Vec::new(), RestorePolicy::AllowSharedHardlink, None)
+            .unwrap()
+            .publish()
+            .unwrap();
+        assert_eq!(as_rlib_method, Method::Copy);
+        assert_eq!(fs::symlink_metadata(&as_rlib_dest).unwrap().permissions().mode() & 0o777, 0o644);
+        assert_eq!(fs::symlink_metadata(store.blob_path(&bs_sha)).unwrap().permissions().mode() & 0o777, 0o555);
+
+        // 4. `store.verify` accepts both `0444` and `0555` blobs with zero problems.
+        let report = store.verify(false);
+        assert!(report.problems.is_empty(), "{:?}", report.problems);
+        assert_eq!(report.blobs_bad, 0);
+        assert!(report.blobs_ok >= 6);
 
         let _ = fs::remove_dir_all(&dir);
     }

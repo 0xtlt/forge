@@ -1,5 +1,6 @@
-//! Multi-worktree hardlink deduplication tests (Phase 1: ingest hard-link-back,
-//! `.forge-lto` sidecar eligibility, and late-checkout shared `.rlib` restore).
+//! Multi-worktree hardlink deduplication tests (ingest hard-link-back,
+//! `.rlib` / `.forge-lto` `0444` sharing, build-script executable and
+//! proc-macro `.so`/`.dylib` `0555` sharing, and late-checkout freshness).
 #![cfg(unix)]
 
 use std::collections::BTreeMap;
@@ -197,8 +198,9 @@ fn collect_ext_files_rec(root: &Path, dir: &Path, ext: &str, out: &mut BTreeMap<
         if md.is_dir() {
             if matches!(
                 path.file_name().and_then(|n| n.to_str()),
-                Some("incremental" | ".forge-ids" | ".fingerprint")
-            ) {
+                Some("incremental" | ".forge-ids" | ".fingerprint" | "fingerprint")
+            ) || path.extension().and_then(|e| e.to_str()) == Some("dSYM")
+            {
                 continue;
             }
             collect_ext_files_rec(root, &path, ext, out);
@@ -457,4 +459,314 @@ fn multi_worktree_hardlink_dedup_freshness_and_store_integrity() {
     let warm3 = sb.forge(&wt3, &["build", "-v"], force_hardlink);
     let warm3_err = String::from_utf8_lossy(&warm3.stderr);
     assert!(warm3.status.success() && !warm3_err.contains("Compiling "), "{warm3_err}");
+}
+
+fn collect_build_scripts_rec(root: &Path, dir: &Path, out: &mut BTreeMap<PathBuf, PathBuf>) {
+    let Ok(rd) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in rd.flatten() {
+        let path = entry.path();
+        let Ok(md) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if md.is_dir() {
+            if matches!(
+                path.file_name().and_then(|n| n.to_str()),
+                Some("incremental" | ".forge-ids" | ".fingerprint" | "fingerprint")
+            ) || path.extension().and_then(|e| e.to_str()) == Some("dSYM")
+            {
+                continue;
+            }
+            collect_build_scripts_rec(root, &path, out);
+        } else if md.is_file()
+            && path.extension().is_none()
+            && path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with("build_script_"))
+            && let Ok(rel) = path.strip_prefix(root)
+        {
+            out.insert(rel.to_path_buf(), path);
+        }
+    }
+}
+
+fn collect_build_scripts(root: &Path) -> BTreeMap<PathBuf, PathBuf> {
+    let mut out = BTreeMap::new();
+    collect_build_scripts_rec(root, root, &mut out);
+    out
+}
+
+fn create_full_workspace(sb: &Sandbox, name: &str, mtime: Option<SystemTime>) -> PathBuf {
+    let root = sb.dir.join(name);
+    let files = [
+        (
+            "Cargo.toml",
+            "[workspace]\nmembers = [\"crates/*\"]\nresolver = \"2\"\n".to_string(),
+        ),
+        (
+            "crates/helper/Cargo.toml",
+            "[package]\nname = \"helper\"\nversion = \"0.1.0\"\nedition = \"2021\"\n".to_string(),
+        ),
+        (
+            "crates/helper/src/lib.rs",
+            "pub fn base_value() -> u64 { 40 }\n".to_string(),
+        ),
+        (
+            "crates/mymacro/Cargo.toml",
+            "[package]\nname = \"mymacro\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[lib]\nproc-macro = true\n\n[dependencies]\nhelper = { path = \"../helper\" }\n".to_string(),
+        ),
+        (
+            "crates/mymacro/src/lib.rs",
+            "use proc_macro::TokenStream;\n\n#[proc_macro]\npub fn magic_number(_input: TokenStream) -> TokenStream {\n    format!(\"{}u64\", helper::base_value() + 2).parse().unwrap()\n}\n".to_string(),
+        ),
+        (
+            "crates/corelib/Cargo.toml",
+            "[package]\nname = \"corelib\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\nmymacro = { path = \"../mymacro\" }\n\n[build-dependencies]\nhelper = { path = \"../helper\" }\n".to_string(),
+        ),
+        (
+            "crates/corelib/build.rs",
+            "fn main() {\n    println!(\"cargo:rustc-env=CORELIB_FROM_BUILD={}\", helper::base_value() + 100);\n}\n".to_string(),
+        ),
+        (
+            "crates/corelib/src/lib.rs",
+            "pub fn report() -> String {\n    format!(\"macro={},core_bs={}\", mymacro::magic_number!(), env!(\"CORELIB_FROM_BUILD\"))\n}\n".to_string(),
+        ),
+        (
+            "crates/app/Cargo.toml",
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\ncorelib = { path = \"../corelib\" }\n".to_string(),
+        ),
+        (
+            "crates/app/build.rs",
+            "fn main() {\n    println!(\"cargo:rustc-env=APP_FROM_BUILD=777\");\n}\n".to_string(),
+        ),
+        (
+            "crates/app/src/main.rs",
+            "fn main() {\n    println!(\"{},app_bs={}\", corelib::report(), env!(\"APP_FROM_BUILD\"));\n}\n".to_string(),
+        ),
+    ];
+    for (rel, body) in files {
+        let path = root.join(rel);
+        write_file(&path, &body);
+        if let Some(ts) = mtime {
+            fs::File::options().write(true).open(&path).unwrap().set_modified(ts).unwrap();
+        }
+    }
+    root
+}
+
+#[test]
+fn build_script_and_proc_macro_hardlink_dedup_across_worktrees() {
+    if running_as_root() {
+        return;
+    }
+    let sb = Sandbox::new("exec-0555-dedup");
+    let force_hardlink = supports_reflink(&sb.dir);
+    let dylib_ext = if cfg!(target_os = "macos") { "dylib" } else { "so" };
+
+    let past = SystemTime::now() - Duration::from_secs(120);
+    let wt1 = create_full_workspace(&sb, "wt1", Some(past));
+
+    // 1. Build wt1 (--release) -> populates store via 0444 (.rlib) and 0555 (build scripts & proc-macro).
+    let out1 = sb.forge(&wt1, &["build", "--release"], force_hardlink);
+    let err1 = String::from_utf8_lossy(&out1.stderr);
+    assert!(out1.status.success(), "wt1 build failed:\n{err1}");
+
+    let wt1_profile = wt1.join("target/release");
+    let store_inodes = store_blob_inodes(&sb.store_root);
+
+    let wt1_bscripts = collect_build_scripts(&wt1_profile);
+    assert!(
+        wt1_bscripts.len() >= 2,
+        "expected build scripts for corelib and app, got {wt1_bscripts:?}"
+    );
+    let mut wt1_bs_info = BTreeMap::new();
+    for (rel, path) in &wt1_bscripts {
+        let md = fs::symlink_metadata(path).unwrap();
+        assert!(
+            store_inodes.contains_key(&(md.dev(), md.ino())),
+            "wt1 build script {} must share inode with store (nlink={}, mode={:o})",
+            rel.display(),
+            md.nlink(),
+            md.permissions().mode() & 0o777,
+        );
+        assert!(md.nlink() >= 2, "wt1 {} expected nlink >= 2, got {}", rel.display(), md.nlink());
+        assert_eq!(md.permissions().mode() & 0o777, 0o555, "wt1 {} must be 0555", rel.display());
+        wt1_bs_info.insert(rel.clone(), (md.dev(), md.ino(), md.modified().unwrap()));
+    }
+
+    // Collect hashed proc-macro dylibs (ignore top-level uplifted `libmymacro.dylib` if copied).
+    let wt1_dylibs: BTreeMap<PathBuf, PathBuf> = collect_ext_files(&wt1_profile, dylib_ext)
+        .into_iter()
+        .filter(|(rel, _)| {
+            rel.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with("libmymacro-"))
+        })
+        .collect();
+    assert!(
+        !wt1_dylibs.is_empty(),
+        "expected hashed proc-macro .{dylib_ext} in {}",
+        wt1_profile.display()
+    );
+    let mut wt1_pm_info = BTreeMap::new();
+    for (rel, path) in &wt1_dylibs {
+        let md = fs::symlink_metadata(path).unwrap();
+        assert!(
+            store_inodes.contains_key(&(md.dev(), md.ino())),
+            "wt1 proc-macro {} must share inode with store (nlink={}, mode={:o})",
+            rel.display(),
+            md.nlink(),
+            md.permissions().mode() & 0o777,
+        );
+        assert!(md.nlink() >= 2, "wt1 {} expected nlink >= 2, got {}", rel.display(), md.nlink());
+        assert_eq!(md.permissions().mode() & 0o777, 0o555, "wt1 {} must be 0555", rel.display());
+        wt1_pm_info.insert(rel.clone(), (md.dev(), md.ino(), md.modified().unwrap()));
+    }
+
+    let wt1_bin = wt1_profile.join("app");
+    let wt1_bin_md = fs::symlink_metadata(&wt1_bin).unwrap();
+    assert!(
+        !store_inodes.contains_key(&(wt1_bin_md.dev(), wt1_bin_md.ino())),
+        "wt1 final binary must never share a store blob inode"
+    );
+    assert_eq!(wt1_bin_md.permissions().mode() & 0o777, 0o755);
+    let wt1_run = Command::new(&wt1_bin).output().unwrap();
+    assert!(wt1_run.status.success());
+    assert_eq!(String::from_utf8_lossy(&wt1_run.stdout).trim(), "macro=42,core_bs=140,app_bs=777");
+
+    // 2. Create wt2 strictly AFTER wt1 built so wt2's source files (build.rs,
+    //    mymacro/src/lib.rs, helper/src/lib.rs, corelib/src/lib.rs) are newer
+    //    than the store blobs.
+    std::thread::sleep(Duration::from_millis(1100));
+    let wt2 = create_full_workspace(&sb, "wt2", None);
+    let wt2_bs_src_mtime = fs::metadata(wt2.join("crates/corelib/build.rs")).unwrap().modified().unwrap();
+    let wt2_pm_src_mtime = fs::metadata(wt2.join("crates/mymacro/src/lib.rs")).unwrap().modified().unwrap();
+    for (rel, &(_, _, orig_mtime)) in &wt1_bs_info {
+        assert!(wt2_bs_src_mtime > orig_mtime, "expected wt2 build.rs newer than wt1 {}", rel.display());
+    }
+    for (rel, &(_, _, orig_mtime)) in &wt1_pm_info {
+        assert!(wt2_pm_src_mtime > orig_mtime, "expected wt2 mymacro src newer than wt1 {}", rel.display());
+    }
+
+    let out2 = sb.forge(&wt2, &["build", "--release"], force_hardlink);
+    let err2 = String::from_utf8_lossy(&out2.stderr);
+    assert!(out2.status.success(), "wt2 build failed:\n{err2}");
+    assert!(err2.contains("forge:   hit helper"), "expected helper hit in wt2:\n{err2}");
+    assert!(err2.contains("forge:   hit mymacro"), "expected mymacro hit in wt2:\n{err2}");
+    assert!(err2.contains("forge:   hit build_script_build"), "expected build_script_build hit in wt2:\n{err2}");
+    assert!(err2.contains("forge:   hit corelib"), "expected corelib hit in wt2:\n{err2}");
+
+    let wt2_profile = wt2.join("target/release");
+    // Build-script executables in wt1, store, and wt2 share the same inode (`nlink >= 3`, mode `0555`).
+    for (rel, &(dev, ino, orig_mtime)) in &wt1_bs_info {
+        let p2 = wt2_profile.join(rel);
+        let md2 = fs::symlink_metadata(&p2).unwrap();
+        assert_eq!((md2.dev(), md2.ino()), (dev, ino), "wt2 build script {} must share inode with wt1/store", rel.display());
+        assert!(md2.nlink() >= 3, "wt2 {} expected nlink >= 3, got {}", rel.display(), md2.nlink());
+        assert_eq!(md2.permissions().mode() & 0o777, 0o555, "wt2 {} must be 0555", rel.display());
+        assert_eq!(md2.modified().unwrap(), orig_mtime, "wt2 restore must not mutate shared build script mtime");
+    }
+
+    // Proc-macro shared library in wt1, store, and wt2 share the same inode (`nlink >= 3`, mode `0555`).
+    for (rel, &(dev, ino, orig_mtime)) in &wt1_pm_info {
+        let p2 = wt2_profile.join(rel);
+        let md2 = fs::symlink_metadata(&p2).unwrap();
+        assert_eq!((md2.dev(), md2.ino()), (dev, ino), "wt2 proc-macro {} must share inode with wt1/store", rel.display());
+        assert!(md2.nlink() >= 3, "wt2 {} expected nlink >= 3, got {}", rel.display(), md2.nlink());
+        assert_eq!(md2.permissions().mode() & 0o777, 0o555, "wt2 {} must be 0555", rel.display());
+        assert_eq!(md2.modified().unwrap(), orig_mtime, "wt2 restore must not mutate shared proc-macro mtime");
+    }
+
+    // Final binary in wt2 is COPIED (distinct inode from store & wt1, writable 0755) and runs cleanly.
+    let wt2_bin = wt2_profile.join("app");
+    let wt2_bin_md = fs::symlink_metadata(&wt2_bin).unwrap();
+    let store_inodes_after = store_blob_inodes(&sb.store_root);
+    assert!(
+        !store_inodes_after.contains_key(&(wt2_bin_md.dev(), wt2_bin_md.ino())),
+        "wt2 final binary must not share a store blob inode"
+    );
+    assert_ne!(
+        (wt2_bin_md.dev(), wt2_bin_md.ino()),
+        (wt1_bin_md.dev(), wt1_bin_md.ino()),
+        "wt2 final binary must have a distinct inode from wt1"
+    );
+    assert_eq!(wt2_bin_md.permissions().mode() & 0o777, 0o755);
+    let wt2_run = Command::new(&wt2_bin).output().unwrap();
+    assert!(wt2_run.status.success());
+    assert_eq!(String::from_utf8_lossy(&wt2_run.stdout).trim(), "macro=42,core_bs=140,app_bs=777");
+
+    // 3. Follow-up warm `forge build --release -v` in BOTH wt1 and wt2 must report 0 recompiles (all Fresh).
+    for (label, wt) in [("wt1", &wt1), ("wt2", &wt2)] {
+        let warm = sb.forge(wt, &["build", "--release", "-v"], force_hardlink);
+        let err = String::from_utf8_lossy(&warm.stderr);
+        assert!(warm.status.success(), "{label} warm build failed:\n{err}");
+        assert!(!err.contains("Compiling "), "{label} warm build recompiled unexpectedly:\n{err}");
+        assert!(err.contains("Fresh helper"), "{label} missing Fresh helper:\n{err}");
+        assert!(err.contains("Fresh mymacro"), "{label} missing Fresh mymacro:\n{err}");
+        assert!(err.contains("Fresh corelib"), "{label} missing Fresh corelib:\n{err}");
+        assert!(err.contains("Fresh app"), "{label} missing Fresh app:\n{err}");
+    }
+
+    // 4. `forge store verify` passes 100% on the store containing both `0444` and `0555` blobs.
+    let verify = sb.forge(&wt1, &["store", "verify"], force_hardlink);
+    let verify_out = format!(
+        "{}{}",
+        String::from_utf8_lossy(&verify.stdout),
+        String::from_utf8_lossy(&verify.stderr)
+    );
+    assert!(verify.status.success(), "forge store verify failed:\n{verify_out}");
+    assert!(verify_out.contains("0 damaged"), "unexpected store verify output:\n{verify_out}");
+
+    // 5. Editing build.rs and mymacro in wt2 and rebuilding with `forge build`
+    //    cleanly unlinks 0555 hardlinks, updates outputs, and leaves wt1 + store intact.
+    std::thread::sleep(Duration::from_millis(1100));
+    write_file(
+        &wt2.join("crates/app/build.rs"),
+        "fn main() {\n    println!(\"cargo:rustc-env=APP_FROM_BUILD=888\");\n}\n",
+    );
+    write_file(
+        &wt2.join("crates/mymacro/src/lib.rs"),
+        "use proc_macro::TokenStream;\n\n#[proc_macro]\npub fn magic_number(_input: TokenStream) -> TokenStream {\n    format!(\"{}u64\", helper::base_value() + 9).parse().unwrap()\n}\n",
+    );
+    let edit_out = sb.forge(&wt2, &["build", "--release"], force_hardlink);
+    let edit_err = String::from_utf8_lossy(&edit_out.stderr);
+    assert!(edit_out.status.success(), "wt2 rebuild after editing build.rs & proc-macro failed:\n{edit_err}");
+    let wt2_edited_run = Command::new(&wt2_bin).output().unwrap();
+    assert!(wt2_edited_run.status.success());
+    assert_eq!(String::from_utf8_lossy(&wt2_edited_run.stdout).trim(), "macro=49,core_bs=140,app_bs=888");
+
+    // 6. Two-step revert in wt2 (`forge build --release -p helper` then `forge build --release -p app`)
+    //    must rebuild downstream crates and never produce a stale binary.
+    std::thread::sleep(Duration::from_millis(1100));
+    write_file(&wt2.join("crates/helper/src/lib.rs"), "pub fn base_value() -> u64 { 50 }\n");
+    let edit_helper = sb.forge(&wt2, &["build", "--release"], force_hardlink);
+    assert!(edit_helper.status.success(), "{}", String::from_utf8_lossy(&edit_helper.stderr));
+    let wt2_v2_run = Command::new(&wt2_bin).output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&wt2_v2_run.stdout).trim(), "macro=59,core_bs=150,app_bs=888");
+
+    std::thread::sleep(Duration::from_millis(1100));
+    write_file(&wt2.join("crates/helper/src/lib.rs"), "pub fn base_value() -> u64 { 40 }\n");
+    let rev_helper = sb.forge(&wt2, &["build", "--release", "-p", "helper"], force_hardlink);
+    assert!(rev_helper.status.success(), "{}", String::from_utf8_lossy(&rev_helper.stderr));
+    let rev_app = sb.forge(&wt2, &["build", "--release", "-p", "app"], force_hardlink);
+    assert!(rev_app.status.success(), "{}", String::from_utf8_lossy(&rev_app.stderr));
+    let wt2_rev_run = Command::new(&wt2_bin).output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&wt2_rev_run.stdout).trim(), "macro=49,core_bs=140,app_bs=888");
+
+    // wt1 remains untouched, Fresh, and runnable; store verify remains 100% clean.
+    let wt1_after = sb.forge(&wt1, &["build", "--release", "-v"], force_hardlink);
+    let wt1_after_err = String::from_utf8_lossy(&wt1_after.stderr);
+    assert!(wt1_after.status.success() && !wt1_after_err.contains("Compiling "), "{wt1_after_err}");
+    let wt1_run2 = Command::new(&wt1_bin).output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&wt1_run2.stdout).trim(), "macro=42,core_bs=140,app_bs=777");
+
+    let verify2 = sb.forge(&wt1, &["store", "verify"], force_hardlink);
+    let verify2_out = format!(
+        "{}{}",
+        String::from_utf8_lossy(&verify2.stdout),
+        String::from_utf8_lossy(&verify2.stderr)
+    );
+    assert!(verify2.status.success() && verify2_out.contains("0 damaged"), "{verify2_out}");
 }
