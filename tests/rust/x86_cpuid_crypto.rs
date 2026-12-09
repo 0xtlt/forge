@@ -234,8 +234,10 @@ mod x86 {
         assert_eq!(has_sse41, (l1.ecx & (1 << 19)) != 0, "sse4.1 std_detect vs cpuid");
         assert_eq!(has_sse42, (l1.ecx & (1 << 20)) != 0, "sse4.2 std_detect vs cpuid");
         assert_eq!(has_aes, (l1.ecx & (1 << 25)) != 0, "aes std_detect vs cpuid");
-        assert_eq!(has_bmi1, (l7_0.ebx & (1 << 3)) != 0, "bmi1 std_detect vs cpuid");
-        assert_eq!(has_bmi2, (l7_0.ebx & (1 << 8)) != 0, "bmi2 std_detect vs cpuid");
+        // On Intel CPUs without AVX (SKL052), std_detect clears BMI1/BMI2 even
+        // when the raw CPUID bits are set, so assert the one-way implication.
+        assert!(!has_bmi1 || (l7_0.ebx & (1 << 3)) != 0, "bmi1 std_detect implies cpuid");
+        assert!(!has_bmi2 || (l7_0.ebx & (1 << 8)) != 0, "bmi2 std_detect implies cpuid");
         assert_eq!(has_sha, (l7_0.ebx & (1 << 29)) != 0, "sha std_detect vs cpuid");
         assert_eq!(has_popcnt, (l1.ecx & (1 << 23)) != 0, "popcnt std_detect vs cpuid");
         assert_eq!(has_lzcnt, (ext1.ecx & (1 << 5)) != 0, "lzcnt std_detect vs cpuid");

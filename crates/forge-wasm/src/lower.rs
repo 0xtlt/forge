@@ -19,7 +19,7 @@ enum Label {
     Block(Block),
     /// Backward branch target (`loop`): branching jumps to its start.
     Loop(Block),
-    /// The `if` around a rotated loop ([`LowerCx::rotation`]): branching
+    /// The `block` around a rotated loop ([`LowerCx::rotation`]): branching
     /// leaves the loop.
     LoopExit(Block),
     /// Shared edge-copy stub block inside a merge block ([`LowerCx::plan_edge_stubs`]).
@@ -394,6 +394,11 @@ pub fn compile_function(decls: &ModuleDecls, func: &Function) -> Result<Compiled
     let mut final_code = Vec::with_capacity(prefix.len() + cx.code.len());
     final_code.extend_from_slice(&prefix);
     final_code.extend_from_slice(&cx.code);
+
+    #[cfg(any(debug_assertions, test))]
+    if let Err(err) = crate::shrink::check_no_branch_to_if(&final_code) {
+        panic!("function `{}`: {err} (code: {:02x?})", func.name, final_code);
+    }
 
     Ok(CompiledFunction {
         code: final_code,
@@ -2025,12 +2030,12 @@ impl<'a> LowerCx<'a> {
     // ------------------------------------------------------------------ structured CFG (reducible)
 
     /// A loop emitted rotated: its header `h` (a test and a few
-    /// instructions, run again where each back edge leaves) guards a
-    /// `loop` around the body, whose back edges end in `br_if` to it, and
-    /// the exit follows the `if`. Each iteration then takes one `br_if`
-    /// where it took an `if` and a `br`. Returns the condition and whether
-    /// the loop goes on when it is true, the edge into the body and the
-    /// exit edge.
+    /// instructions, run again where each back edge leaves) sits inside a
+    /// `block` whose `br_if` guards a `loop` around the body, whose back
+    /// edges end in `br_if` to it, and the exit follows the `block`. Each
+    /// iteration then takes one `br_if` where it took an `if` and a `br`.
+    /// Returns the condition and whether the loop goes on when it is true,
+    /// the edge into the body and the exit edge.
     fn rotation(&self, info: &ReducibleInfo, h: Block) -> Option<(Value, bool, BlockCall, BlockCall)> {
         let stays_on_then = info.loop_side[h.index()]?;
         let f = self.func;
@@ -2111,11 +2116,11 @@ impl<'a> LowerCx<'a> {
         if info.is_loop_header[b.index()]
             && let Some((cond, stays, body, exit)) = self.rotation(info, b)
         {
+            self.emit_block(Label::LoopExit(b));
             self.emit_block_body(b)?;
-            self.push_loop_test(cond, stays)?;
+            self.push_loop_test(cond, !stays)?;
             self.debug_assert_no_pending(b);
-            self.emit_if();
-            *self.labels.last_mut().unwrap() = Label::LoopExit(b);
+            self.emit_br_if(0);
             self.emit_loop(Label::Loop(b));
             self.emit_reducible_branch(info, b, &body)?;
             self.emit_end();

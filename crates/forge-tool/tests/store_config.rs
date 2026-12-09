@@ -563,6 +563,45 @@ fn manual_gc_uses_the_configured_max_size_unless_given_one() {
     assert_eq!(bad.status.code(), Some(2), "{}", combined(&bad));
 }
 
+/// What an older Forge left in the legacy `v1/` directories of the store
+/// (and of the C/C++ object cache) shows in `forge store status`, and a
+/// plain `forge store gc` reclaims all of it but what changed in the last
+/// hour, though it keeps 30 days of units.
+#[test]
+fn legacy_v1_directories_are_reported_and_collected() {
+    let tmp = TempDir::new("legacy-v1");
+    let home = tmp.path().join("forge-home");
+    let write_aged = |path: &Path, len: usize, age_secs: u64| {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, vec![7; len]).unwrap();
+        let when = std::time::SystemTime::now() - std::time::Duration::from_secs(age_secs);
+        fs::File::options().write(true).open(path).unwrap().set_modified(when).unwrap();
+    };
+    let (old, fresh) = (home.join("store/v1/blobs/ab/old"), home.join("store/v1/blobs/cd/fresh"));
+    write_aged(&old, 3000, 2 * 3600);
+    write_aged(&fresh, 500, 0);
+    #[cfg(unix)]
+    let cached = home.join("native-cache/v1/units/ab/k1/k2");
+    #[cfg(unix)]
+    write_aged(&cached, 4000, 2 * 3600);
+    let status = || {
+        let out = run_forge(&home, tmp.path(), &["store", "status"], &[]);
+        assert!(out.status.success(), "{}", combined(&out));
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    let before = status();
+    let total = if cfg!(unix) { "7.5 kB" } else { "3.5 kB" };
+    assert!(before.contains(&format!("legacy v1        {total} left by an older Forge")), "{before}");
+
+    let gc = run_forge(&home, tmp.path(), &["store", "gc"], &[]);
+    assert!(gc.status.success(), "{}", combined(&gc));
+    assert!(!old.exists() && fresh.exists());
+    #[cfg(unix)]
+    assert!(!cached.exists() && !home.join("native-cache/v1").exists());
+    let after = status();
+    assert!(after.contains("legacy v1        500 B left by an older Forge"), "{after}");
+}
+
 /// A `rustc` and a `cargo` whose build compiled (and stored) one unit, as
 /// the wrapper logs it.
 #[cfg(unix)]

@@ -59,6 +59,24 @@ mod wrapper_tests {
     }
 }
 
+/// The text of an `asm!` `const` operand, as LLVM's backend writes it
+/// (`asm_const_to_str`): a negative `i8`..`i32` is negative, not the
+/// unsigned bits the constant is stored with.
+pub(crate) fn const_operand_text<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, value: &rustc_middle::mir::ConstOperand<'tcx>) -> Option<String> {
+    let v = crate::constant::codegen_constant_operand(fx, value);
+    let layout = v.layout();
+    if !layout.backend_repr.is_scalar() {
+        return None;
+    }
+    let v = v.load_scalar(fx);
+    let &InstData::Iconst { imm, .. } = fx.bcx.func.value_inst_data(v)? else { return None };
+    // Narrow constants hold their bits masked to the width; wider ones the
+    // low 64 bits sign-extended.
+    let bits = (imm as i128 as u128) & layout.size.unsigned_int_max();
+    let int = rustc_middle::ty::ScalarInt::try_from_uint(bits, layout.size)?;
+    Some(rustc_codegen_ssa::common::asm_const_to_str(fx.tcx, value.span, int, layout))
+}
+
 #[derive(Clone, Copy, PartialEq)]
 enum Class {
     /// `reg`: x0-x30.
@@ -157,13 +175,9 @@ pub(crate) fn try_codegen_aarch64<'tcx>(
                 (Some((c, false)), None)
             }
             InlineAsmOperand::Const { value } => {
-                let v = crate::constant::codegen_constant_operand(fx, value);
-                if !v.layout().backend_repr.is_scalar() {
-                    return false;
-                }
-                let v = v.load_scalar(fx);
-                let Some(&InstData::Iconst { imm, .. }) = fx.bcx.func.value_inst_data(v) else { return false };
-                (Some((Class::Gpr, true)), Some(imm))
+                let Some(text) = const_operand_text(fx, value) else { return false };
+                let Some(c) = parse_int(&text) else { return false };
+                (Some((Class::Gpr, true)), Some(c))
             }
             InlineAsmOperand::SymFn { .. } | InlineAsmOperand::SymStatic { .. } | InlineAsmOperand::Label { .. } => return false,
         };
@@ -1082,13 +1096,8 @@ pub(crate) fn codegen_out_of_line<'tcx>(
                 }
             }
             InlineAsmOperand::Const { value } => {
-                let v = crate::constant::codegen_constant_operand(fx, value);
-                if !v.layout().backend_repr.is_scalar() {
-                    return false;
-                }
-                let v = v.load_scalar(fx);
-                let Some(&InstData::Iconst { imm, .. }) = fx.bcx.func.value_inst_data(v) else { return false };
-                OolOp::Text(imm.to_string())
+                let Some(text) = const_operand_text(fx, value) else { return false };
+                OolOp::Text(text)
             }
             InlineAsmOperand::SymFn { value } => {
                 let ty = fx.monomorphize(value.const_.ty());

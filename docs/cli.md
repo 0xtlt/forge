@@ -79,6 +79,20 @@ When the selected toolchain is stable (`1.100.1` or `1.99.1`), `forge` sets `RUS
 
 Install cross-compilation targets into the toolchain you build with, e.g. `rustup target add --toolchain 1.100.1 <triple>`, `rustup target add --toolchain 1.99.1 <triple>`, or `rustup target add --toolchain nightly-2026-11-13 <triple>`.
 
+### Pinning the toolchain
+
+A plugin matches an exact `rustc` build, not a version range, so a new Rust release has no Forge plugin until a Forge release ships one: the plugins are the ones listed above, and `forge --version` prints the stable versions a binary was released with. Forge installs plugins from its releases; nothing builds one for a new toolchain by itself.
+
+When the toolchain `rustup` or the project asks for has no matching plugin, Forge does not load it anyway: `RUSTUP_TOOLCHAIN` is ignored unless it names a nightly or a plugin's rustc, and a project or default toolchain is used only when a plugin matches it. Selection then falls through the list above, where a plugin's recorded toolchain (which can be older than `rustup default`) comes before `nightly` or rustup's choice. `forge +toolchain` and `FORGE_CARGO` / `FORGE_RUSTC` are used as given. If no plugin can be loaded, the build is LLVM's and prints the reason. Pass `--no-llvm-fallback` (or set `FORGE_NO_LLVM_FALLBACK=1`) in CI to fail instead of silently falling back to LLVM.
+
+Pin the toolchain when the Rust version matters (CI, release binaries) instead of following a floating `stable`:
+
+- a `rust-toolchain.toml` with `channel = "1.100.1"` (or `1.99.1`, or `nightly-2026-11-13`) is read by `rustup` and by Forge; this repository pins the nightly Forge is developed with that way;
+- `RUSTUP_TOOLCHAIN=1.100.1` (when a plugin matches it) or `forge +1.100.1 build` selects one for a single command;
+- `dtolnay/rust-toolchain@stable` and every other floating `stable` follow rustup's current stable, which can be newer than the installed plugins.
+
+`forge doctor` reports the toolchain a build here would use, whether the plugin matches it, and whether the project's `rust-toolchain.toml` asks for another one.
+
 ## Offline and no-`rustup` environments
 
 Forge runs 100% offline on pre-installed `rustc` + `cargo` toolchains without `rustup` (for example, in air-gapped CI or cloud build containers):
@@ -305,8 +319,8 @@ Leading `~/` expands against the user's home directory, and relative paths in `$
 
 | Command | Effect |
 |---|---|
-| `forge store status` | Size, units, source, cross-filesystem check, and space saved (the default subcommand) |
-| `forge store gc [--older-than DAYS] [--max-size N[K\|M\|G]] [--all]` | Drop units unused for 30 days (or `DAYS`), or above `--max-size` (default: `[store] max_size`, if set) the least recently used binaries, test harnesses and other final links first, then the least recently used of the rest, then unreferenced files. Also prunes the C/C++ object cache, empties the quarantine by age (and counts it toward `--max-size`, evicting quarantined files with the other non-final-link entries in least-recently-used order), and reclaims legacy `v1/` store entries by age (or immediately with `--all`) |
+| `forge store status` | Size, units, source, cross-filesystem check, space saved, and the size of the legacy `v1/` directories an older Forge left (the default subcommand) |
+| `forge store gc [--older-than DAYS] [--max-size N[K\|M\|G]] [--all]` | Drop units unused for 30 days (or `DAYS`), or above `--max-size` (default: `[store] max_size`, if set) the least recently used binaries, test harnesses and other final links first, then the least recently used of the rest, then unreferenced files. Also prunes the C/C++ object cache, empties the quarantine by age (and counts it toward `--max-size`, evicting quarantined files with the other non-final-link entries in least-recently-used order), and reclaims the legacy `v1/` directories of the store and the C/C++ object cache whatever the options, all but the files changed in the last hour, which an older Forge still running may be writing |
 | `forge store verify [--dry-run]` | Rehash every file and quarantine what is damaged or tampered with. See [Security](security.md#store-integrity) |
 | `forge store explain PACKAGE[@VERSION]` | List the stored variants of a package and how each differs from the newest. See [Why units miss the store](#why-units-miss-the-store) |
 | `forge store path` | Print the active store's location |
@@ -314,7 +328,7 @@ Leading `~/` expands against the user's home directory, and relative paths in `$
 | `forge store config set <PATH>` | Set `[store] path` globally in `$FORGE_HOME/config.toml` |
 | `forge store config set --project [DIR] <PATH>` | Set a per-project store override in `[store.projects]` (`DIR` defaults to `.`) |
 | `forge store config unset [--project [DIR]]` | Remove the global or per-project store override |
-| `forge store config set --max-size N[K\|M\|G]` | Set `[store] max_size`: after a build that compiled anything, a store (or C/C++ object cache) above that size is collected in the background down to 90% of it, in `forge store gc --max-size` order (final links first, then least recently used first), at most once every 5 minutes. The collection never waits for a build, and a build never waits for it: a unit compiled while a collection runs is not stored |
+| `forge store config set --max-size N[K\|M\|G]` | Set `[store] max_size`: after a build that compiled anything, a store (or C/C++ object cache) above that size is collected in the background down to 90% of it, in `forge store gc --max-size` order (final links first, then least recently used first), at most once every 5 minutes; the legacy `v1/` directories are reclaimed then too, as by `forge store gc`, whatever the size. The collection never waits for a build, and a build never waits for it: a unit compiled while a collection runs is not stored |
 | `forge store config unset --max-size` | Remove `[store] max_size` |
 | `forge store s3 check` | Verify `[store.s3]` / `FORGE_STORE_S3_*` config, credentials, bucket connectivity, and missing-key `404` behavior (`s3:ListBucket`) |
 
@@ -454,6 +468,7 @@ Without `--big`, `forge gen` writes `N` functions. With `--big`, it instead writ
 | `FORGE_LTO` | `0` off, `1` on anywhere, `auto` (default for release executables). See [Architecture](architecture.md#whole-program-lto) |
 | `FORGE_NATIVE_CACHE` | `0`: do not cache C/C++ objects. `1`: use the built-in cache even when `ccache` is installed |
 | `FORGE_STORE_VERIFY=1` | Quarantine and report store entries that fail verification during builds |
+| `FORGE_STORE_LINK_MODE` | `auto` (default), `hardlink`, or `copy`. On Unix filesystems without reflinks (such as Linux `ext4`), `auto` falls back for non-root users to read-only `0444` hardlinks for `.rlib` archives and `.forge-lto` sidecars (safe with plain `cargo` and `rust-analyzer`, while build scripts, proc-macros, binaries, and `.rmeta` stay writable copies). Explicit `FORGE_STORE_LINK_MODE=hardlink` additionally opts into `0555` hardlinks for build-script executables (`build_script_*`) and proc-macro shared libraries (`.so`/`.dylib`) on initial ingest and fresh-profile restores whose dependencies are no newer than the cached blob (intended for pure-`forge` worktrees/CI; falls back to `0755` copies when a transitive dependency ran a `build.rs` in the current worktree or during incremental/partial rebuilds; final user binaries, test binaries, `cdylib`/`dylib`, and `.rmeta` files are always copied). Switching back from `hardlink` to `auto` leaves existing `0555` links in the worktree, so plain `cargo` may still hit permission errors on them until `forge` recompiles those outputs or `cargo clean` is run |
 | `FORGE_STORE_S3_*` | Configure or override the S3-compatible remote L2 build cache (`BUCKET`, `REGION`, `ENDPOINT`, `PREFIX`, `PATH_STYLE`, `READ_ONLY`, `ALLOW_HTTP`, `TIMEOUT_SECS`, `ACCESS_KEY_ID`, `SECRET_ACCESS_KEY`, `SESSION_TOKEN`); excluded from cache keys and stripped from child `rustc` / `rustdoc` environments |
 | `FORGE_STORE_INCREMENTAL=1` | Opt-in portable cross-worktree incremental session caching (`1`/`true`/`yes`/`on`; off by default). Stores finalized sessions in `v2/incr/` on cold misses and stages lazy `.forge-pending/` pointers on store hits for warm first edits (nightly or Forge plugin builds; respects `RUSTC_BOOTSTRAP=-1`, never enables `RUSTC_BOOTSTRAP=1` on stable `--llvm`) |
 | `FORGE_ALLOW_UNTRUSTED_BACKEND=1` | Load a plugin that other users could have replaced (with a warning) |

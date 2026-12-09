@@ -273,3 +273,100 @@ fn wasm32_vectorizer_ops_all_lower() {
         assert!(!forge_opt::vectorize::wasm_simd_ok(&d), "{d:?}");
     }
 }
+
+/// Whole-program wasm32 rebuilds through `FunctionCache` (`.early`, `.bodies`,
+/// `.codegen`) must preserve `Function::ptr_32` across every cache layer.
+#[test]
+fn wasm32_whole_program_body_cache_rebuild_keeps_ptr_32() {
+    use std::fmt::Write as _;
+    use std::path::PathBuf;
+
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("wasm32-body-cache-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let cache = dir.join("wb_main.bodies");
+
+    let build_module = |main_bias: i64| {
+        let mut ir = String::from("ptr32\n");
+        for (name, pre_opt) in [("work_early", false), ("work_preopt", true)] {
+            writeln!(ir, "func @{name}(i32, i32) -> i32 export {{").unwrap();
+            if pre_opt {
+                ir.push_str("  pre_opt 0\n");
+            }
+            ir.push_str("block0(p: i32, x: i32):\n");
+            ir.push_str("  v0 = load.i32 p\n");
+            ir.push_str("  a0 = iadd v0, x\n");
+            // Keep >= 32 live instructions through early and late optimization.
+            for i in 1..=20 {
+                let off = i * 4;
+                writeln!(ir, "  o{i} = iconst.i32 {off}").unwrap();
+                writeln!(ir, "  q{i} = iadd p, o{i}").unwrap();
+                writeln!(ir, "  l{i} = load.i32 q{i}").unwrap();
+                writeln!(ir, "  a{i} = bxor a{}, l{i}", i - 1).unwrap();
+                writeln!(ir, "  store a{i}, q{i}").unwrap();
+            }
+            ir.push_str("  return a20\n}\n");
+        }
+        writeln!(
+            ir,
+            "func @main(i32, i32) -> i32 export {{\n\
+             block0(p: i32, x: i32):\n\
+               k = iconst.i32 {main_bias}\n\
+               y = iadd x, k\n\
+               r1 = call @work_early(p, y)\n\
+               r2 = call @work_preopt(p, r1)\n\
+               return r2\n\
+             }}"
+        )
+        .unwrap();
+        for i in 0..509 {
+            writeln!(ir, "func @f{i}() export {{\nblock0:\n  return\n}}").unwrap();
+        }
+        let mut m = forge::ir::parse::parse_module(&ir).unwrap();
+        m.decls.whole_program = true;
+        m
+    };
+
+    let opts = forge::CompileOptions {
+        triple: "wasm32-unknown-unknown".to_string(),
+        opt_level: forge::OptLevel::O3,
+        verify: true,
+        threads: 1,
+        ..Default::default()
+    };
+
+    // Cold build: populates `.early`, `.bodies`, and `.codegen`.
+    let cold = forge::ir::body_cache::with_body_cache(Some(cache.clone()), || {
+        forge::compile_module(build_module(1), &opts).unwrap()
+    });
+    assert!(cold.starts_with(b"\0asm"));
+    assert!(cache.with_extension("early").is_file(), "expected .early snapshot");
+    assert!(cache.with_extension("bodies").is_file(), "expected .bodies snapshot");
+    assert!(cache.with_extension("codegen").is_file(), "expected .codegen snapshot");
+
+    // Warm rebuild after editing `main`: hits `.early`, `.bodies`, and `.codegen`.
+    let warm = forge::ir::body_cache::with_body_cache(Some(cache.clone()), || {
+        forge::compile_module(build_module(2), &opts).unwrap()
+    });
+    assert!(warm.starts_with(b"\0asm"));
+
+    // Drop `.codegen` so functions restored from `.bodies` must go through
+    // `forge_wasm::lower::compile_function` (requiring `func.ptr_32 == true`).
+    std::fs::remove_file(cache.with_extension("codegen")).unwrap();
+    let from_bodies = forge::ir::body_cache::with_body_cache(Some(cache.clone()), || {
+        forge::compile_module(build_module(1), &opts).unwrap()
+    });
+    assert_eq!(from_bodies, cold, "object rebuilt from .bodies cache must match cold build");
+
+    // Drop `.codegen` and `.bodies` so functions restored from `.early` run
+    // the late pipeline and wasm32 lowering with `func.ptr_32 == true`.
+    std::fs::remove_file(cache.with_extension("codegen")).unwrap();
+    std::fs::remove_file(cache.with_extension("bodies")).unwrap();
+    let from_early = forge::ir::body_cache::with_body_cache(Some(cache.clone()), || {
+        forge::compile_module(build_module(1), &opts).unwrap()
+    });
+    assert_eq!(from_early, cold, "object rebuilt from .early cache must match cold build");
+
+    std::fs::remove_dir_all(dir).unwrap();
+}

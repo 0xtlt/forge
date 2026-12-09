@@ -30,6 +30,7 @@ mod types;
 pub mod unwind;
 pub mod verify;
 pub(crate) mod wire;
+pub mod x86_intrinsic;
 
 pub use entity::*;
 pub use function::*;

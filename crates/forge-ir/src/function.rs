@@ -214,11 +214,8 @@ pub struct Function {
     pub opt_cap: u8,
     /// Per-function size optimization level (`-Copt-level=s`/`z`), preserved
     /// across whole-program LTO when a dependency crate was compiled for size.
-    /// Carried by the text and wire (`forge-lto 7`) formats; legacy bincode
-    /// `forge-lto 3` bodies predate it and keep their layout. Because this
-    /// field is `#[serde(skip)]`, `FunctionCache`'s bincode round-trip drops
-    /// it (along with `ptr_32` and `stack_protector`), so callers restoring
-    /// from cache must re-apply those fields from the source body.
+    /// Carried by the text and wire (`forge-lto 7` and `FunctionCache`) formats;
+    /// legacy bincode `forge-lto 3` bodies predate it and keep their layout.
     #[serde(skip)]
     pub opt_size: OptSize,
     /// The body went through inlining and the early pipeline in its own

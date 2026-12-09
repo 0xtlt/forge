@@ -39,49 +39,24 @@
 //! `FORGE_TEST_TRIPLE=x86_64-apple-darwin` (Rosetta 2) or, for Linux,
 //! `FORGE_LINUX_ARCH=amd64 scripts/linux/test-e2e.sh` (a container).
 
+/// Shared registry of `__forge_x86_*` backend pseudo-op intrinsics and the
+/// `__forge_x86_asm_` inline-assembly prefix.
+///
 /// Calls to functions with this prefix are single instructions the backend
 /// emits in place of the call. CPUID/XGETBV take their arguments in the
 /// call ABI registers, use eax/ecx for the instruction, and return in the
 /// Forge result registers (System V-style: rax/rdx); SSE min/max use
 /// ordinary vector operands:
 ///
-/// * `__forge_x86_cpuid(leaf: i32, subleaf: i32) -> (i64, i64)`: `cpuid`;
-///   the results are `eax | ebx << 32` and `ecx | edx << 32`.
-/// * `__forge_x86_xgetbv(xcr: i32) -> i64`: `xgetbv`, `eax | edx << 32`.
-/// * `__forge_x86_{min,max}{ps,ss,pd,sd}(v128, v128) -> v128`: native SSE
-///   semantics, including second-operand NaNs/zeros and scalar upper lanes.
-/// * `__forge_x86_cvt{,t}{ps,pd}2dq(v128) -> v128`: packed float-to-i32
-///   conversions with native rounding, invalid-input and upper-lane behavior.
-/// * `__forge_x86_cvt{,t}{ss,sd}2si{,64}(v128) -> i32|i64`: scalar float-to-int conversions.
-/// * `__forge_x86_{rcp,rsqrt}{ps,ss}(v128) -> v128`: native estimates;
-///   scalar forms preserve the source vector's upper lanes.
-/// * `__forge_x86_cmp{ps,ss,pd,sd}_<predicate>(v128, v128) -> v128`:
-///   native legacy SSE comparisons (predicates 0 through 7).
-/// * `__forge_x86_ps{ll,rl,ra}{w,d,q}(v128, v128) -> v128`: SSE2 packed
-///   shifts using the low 64 bits of the count (no arithmetic qword form).
-/// * `__forge_x86_prefetch(i64, i32, i32, i32) -> ()`: non-faulting cache
-///   hint with LLVM's address, read/write intent, locality and cache type.
-/// * `__forge_x86_pclmulqdq_<imm>(v128, v128) -> v128`: carry-less multiply.
-/// * `__forge_x86_aes{enc,enclast,dec,declast}(v128, v128) -> v128`,
-///   `__forge_x86_aesimc(v128) -> v128`,
-///   `__forge_x86_aeskeygenassist_<imm>(v128) -> v128`: AES-NI instructions.
-/// * `__forge_x86_sha{1nexte,1msg1,1msg2,256msg1,256msg2}(v128, v128) -> v128`,
-///   `__forge_x86_sha1rnds4_<imm>(v128, v128) -> v128`,
-///   `__forge_x86_sha256rnds2(v128, v128, v128) -> v128`: SHA-NI instructions.
-/// * `__forge_x86_crc32_{8,16,32}(i32, i{8,16,32}) -> i32`,
-///   `__forge_x86_crc32_64(i64, i64) -> i64`: SSE4.2 CRC-32C accumulation.
-/// * `__forge_x86_{bextr,bzhi,pdep,pext}_{32,64}(i{32,64}, i{32,64}) -> i{32,64}`:
-///   BMI1/BMI2 three-operand bit manipulation instructions.
-/// * `__forge_x86_{psignb,psignw,psignd,pmaddubsw,pmulhrsw,packusdw}(v128, v128) -> v128`:
-///   SSSE3/SSE4.1 two-operand packed integer instructions.
-/// * `__forge_x86_round{ps,pd}_<imm>(v128) -> v128`,
-///   `__forge_x86_round{ss,sd}_<imm>(v128, v128) -> v128`,
-///   `__forge_x86_{insertps,dpps,dppd,mpsadbw}_<imm>(v128, v128) -> v128`,
-///   `__forge_x86_phminposuw(v128) -> v128`: SSE4.1 immediate and unary instructions.
-pub const X86_INTRINSIC_PREFIX: &str = "__forge_x86_";
-
-/// Calls to imports with this prefix are inline `asm!` blocks emitted in place ([`asm`]).
-pub const X86_ASM_PREFIX: &str = "__forge_x86_asm_";
+/// Calls to imported functions matching [`X86_INTRINSICS`] are lowered in place
+/// by [`lower`] to single x86-64 instructions instead of emitting a normal call.
+/// Defining the canonical table in `forge_ir::x86_intrinsic` keeps `forge-opt`
+/// (purity, `no_write`, inline cost) and `forge-x86_64` (instruction selection)
+/// in lockstep.
+pub use forge_ir::x86_intrinsic::{
+    X86_ASM_PREFIX, X86_INTRINSICS, X86_INTRINSIC_PREFIX, X86ImmKind, X86IntrinsicKind,
+    X86IntrinsicSpec, is_pure_x86_intrinsic, lookup_x86_intrinsic,
+};
 
 /// The offset of the `SymbolAddr` of the function itself that a catch
 /// funclet returns: the address of its landing, which the funclet

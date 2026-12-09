@@ -916,6 +916,36 @@ fn fold_and_sort_funcs_in(sections: &[(u8, Vec<u8>)], bodies: &mut Vec<Vec<u8>>)
         Some(())
     };
 
+    // A funcref exposes function identity through ref.eq and to the host.
+    // Keep exported and element-referenced functions distinct during ICF.
+    // Every ref.func declaration that reaches this pass is covered here:
+    // Global, Data, and Table forms carrying ref.func disable the pass above.
+    let mut pinned = vec![false; bodies.len()];
+    {
+        let mut pin = |f: u32| {
+            if f >= num_imports {
+                let d = (f - num_imports) as usize;
+                if d < pinned.len() {
+                    pinned[d] = true;
+                }
+            }
+        };
+        if let Some(exps) = &exports {
+            for e in exps {
+                if e.kind == 0x00 {
+                    pin(e.index);
+                }
+            }
+        }
+        if let Some(segs) = &elems {
+            for seg in segs {
+                for &f in &seg.funcs {
+                    pin(f);
+                }
+            }
+        }
+    }
+
     let mut any_changed = false;
 
     // Pass 3: Whole-module ICF, iterated to a fixed point: every folding round
@@ -928,7 +958,12 @@ fn fold_and_sort_funcs_in(sections: &[(u8, Vec<u8>)], bodies: &mut Vec<Vec<u8>>)
         let mut folded = false;
         for d in 0..nd {
             let key = (func_types[d], bodies[d].as_slice());
-            if let Some(&new_d) = seen.get(&key) {
+            if pinned[d] {
+                let new_d = keep_order.len();
+                keep_order.push(d);
+                def_new_idx[d] = num_imports + new_d as u32;
+                seen.entry(key).or_insert(new_d);
+            } else if let Some(&new_d) = seen.get(&key) {
                 def_new_idx[d] = num_imports + new_d as u32;
                 folded = true;
             } else {
@@ -947,6 +982,7 @@ fn fold_and_sort_funcs_in(sections: &[(u8, Vec<u8>)], bodies: &mut Vec<Vec<u8>>)
         }
         func_map.extend_from_slice(&def_new_idx);
         apply_remap(&func_map, &keep_order, &mut func_types, bodies, &mut exports, &mut start_fn, &mut elems)?;
+        pinned = keep_order.iter().map(|&old_d| pinned[old_d]).collect();
         any_changed = true;
     }
 
@@ -1308,6 +1344,155 @@ fn count_func_refs(body: &[u8], num_imports: u32, freq: &mut [u32]) -> Option<()
     Some(())
 }
 
+/// Verify that a function body decodes cleanly and no `br`, `br_if`, or
+/// `br_table` targets an `if` label. Binaryen 129's `IRBuilder` leaves an
+/// `if ... else ... end` targeted by a branch with an unset `end` span (`0`)
+/// when wrapping it in a labeled block, aborting `wasm-opt --debuginfo` once
+/// two such `if`s exist in a module (and `walrus` / `wasm-bindgen --keep-debug`
+/// materializes empty `else` arms on `if ... end`).
+#[cfg(any(debug_assertions, test))]
+pub(crate) fn check_no_branch_to_if(body: &[u8]) -> Result<(), String> {
+    let mut r = Reader { b: body, p: 0 };
+    let groups = r.u32()?;
+    for _ in 0..groups {
+        r.u32()?;
+        let t = r.byte()?;
+        if !is_valtype(t) {
+            return Err(format!("invalid local valtype 0x{t:02x}"));
+        }
+    }
+    macro_rules! skip_memarg {
+        () => {{
+            let align = r.u32()?;
+            if align & 0x40 != 0 {
+                r.u32()?;
+            }
+            r.u64()?;
+        }};
+    }
+    // Control-flow stack: `0x00` = function body, `0x02` = block, `0x03` = loop, `0x04` = if.
+    let mut stack: Vec<(u8, usize)> = vec![(0x00, 0)];
+    let check_target = |stack: &[(u8, usize)], op_name: &str, op_off: usize, depth: u32| -> Result<(), String> {
+        let Some(idx) = stack.len().checked_sub(1 + depth as usize) else {
+            return Err(format!("{op_name} {depth} at offset {op_off} exceeds label stack depth {}", stack.len()));
+        };
+        if stack[idx].0 == 0x04 {
+            return Err(format!(
+                "{op_name} {depth} at offset {op_off} targets `if` opened at offset {}",
+                stack[idx].1
+            ));
+        }
+        Ok(())
+    };
+    while !r.done() {
+        let off = r.p;
+        let op = r.byte()?;
+        match op {
+            0x00 | 0x01 | 0x05 | 0x0F | 0x1A | 0x1B | 0x45..=0xC4 | 0xD1 => {}
+            0x0B => {
+                stack.pop().ok_or_else(|| format!("unmatched `end` at offset {off}"))?;
+            }
+            0x02..=0x04 => {
+                let b = *body.get(r.p).ok_or_else(|| "truncated blocktype".to_string())?;
+                if b == 0x40 || is_valtype(b) {
+                    r.p += 1;
+                } else {
+                    r.sleb()?;
+                }
+                stack.push((op, off));
+            }
+            0x0C => {
+                let d = r.u32()?;
+                check_target(&stack, "br", off, d)?;
+            }
+            0x0D => {
+                let d = r.u32()?;
+                check_target(&stack, "br_if", off, d)?;
+            }
+            0x0E => {
+                let n = r.u32()?;
+                for _ in 0..=n {
+                    let d = r.u32()?;
+                    check_target(&stack, "br_table", off, d)?;
+                }
+            }
+            0x10 | 0x12 | 0x20..=0x26 | 0x3F | 0x40 | 0xD2 => {
+                r.u32()?;
+            }
+            0x11 | 0x13 => {
+                r.u32()?;
+                r.u32()?;
+            }
+            0x1C => {
+                let n = r.u32()?;
+                for _ in 0..n {
+                    r.byte()?;
+                }
+            }
+            0x28..=0x3E => skip_memarg!(),
+            0x41 | 0x42 => {
+                r.sleb()?;
+            }
+            0x43 => {
+                r.take(4)?;
+            }
+            0x44 => {
+                r.take(8)?;
+            }
+            0xD0 => {
+                r.byte()?;
+            }
+            0xFC => {
+                let sub = r.u32()?;
+                match sub {
+                    0..=7 => {}
+                    9 | 11 | 13 | 15..=17 => {
+                        r.u32()?;
+                    }
+                    8 | 10 | 12 | 14 => {
+                        r.u32()?;
+                        r.u32()?;
+                    }
+                    _ => return Err(format!("unknown 0xFC subopcode {sub}")),
+                }
+            }
+            0xFD => {
+                let sub = r.u32()?;
+                match sub {
+                    0..=11 | 92 | 93 => skip_memarg!(),
+                    12 | 13 => {
+                        r.take(16)?;
+                    }
+                    21..=34 => {
+                        r.byte()?;
+                    }
+                    84..=91 => {
+                        skip_memarg!();
+                        r.byte()?;
+                    }
+                    14..=20 | 35..=83 | 94..=0x113 => {}
+                    _ => return Err(format!("unknown 0xFD subopcode {sub}")),
+                }
+            }
+            0xFE => {
+                let sub = r.u32()?;
+                match sub {
+                    0x03 => {
+                        r.byte()?;
+                    }
+                    0x00..=0x02 | 0x10..=0x4E => skip_memarg!(),
+                    _ => return Err(format!("unknown 0xFE subopcode {sub}")),
+                }
+            }
+            _ => return Err(format!("unknown opcode 0x{op:02x} at offset {off}")),
+        }
+    }
+    if !stack.is_empty() {
+        return Err(format!("unclosed control frames at end of body: {stack:?}"));
+    }
+    Ok(())
+}
+
 struct Reader<'a> {
     b: &'a [u8],
     p: usize,
@@ -1536,14 +1721,14 @@ mod tests {
     #[test]
     fn dedups_types_and_folds_identical_functions() {
         // 2 identical types `() -> i32`, 3 functions: f0 and f1 identical (`i32.const 42; end`),
-        // f2 calls f1 and is exported; elem table holds [f0, f1].
+        // f2 calls f1 and is exported; the element segment declares f0.
         let types = vec![2, 0x60, 0, 1, 0x7F, 0x60, 0, 1, 0x7F];
         let funcs = vec![3, 0, 1, 1];
         let table = vec![1, 0x70, 0x01, 2, 2]; // 2-slot funcref table
         let mut exports = vec![2];
-        // export "a" -> func 1 (folded to 0), export "b" -> func 2 (remapped to 1)
-        exports.extend_from_slice(&[1, b'a', 0, 1, 1, b'b', 0, 2]);
-        let elem = vec![1, 0, 0x41, 0, 0x0B, 2, 0, 1]; // offset 0: [f0, f1]
+        // export "a" -> func 0, export "b" -> func 2 (remapped to 1); direct-only func 1 folds to 0
+        exports.extend_from_slice(&[1, b'a', 0, 0, 1, b'b', 0, 2]);
+        let elem = vec![1, 0, 0x41, 0, 0x0B, 1, 0]; // offset 0: [f0]
         let b0 = vec![0, 0x41, 42, 0x0B];
         let b1 = vec![0, 0x41, 42, 0x0B];
         let b2 = vec![0, 0x10, 1, 0x0B]; // call f1
@@ -1602,6 +1787,67 @@ mod tests {
     }
 
     #[test]
+    fn icf_preserves_exported_function_identity() {
+        let types = vec![1, 0x60, 0, 1, 0x7F];
+        let funcs = vec![2, 0, 0];
+        let exports = vec![2, 1, b'a', 0, 0, 1, b'b', 0, 1];
+        let b0 = vec![0, 0x41, 42, 0x0B];
+        let m = module(&[
+            (1, types),
+            (3, funcs),
+            (7, exports),
+            (10, code(&[b0.clone(), b0])),
+        ]);
+        let s = shrink_wasm(&m).unwrap();
+        let out = outline(&s).unwrap();
+        assert_eq!(out.export_funcs, vec![0, 1]);
+        assert_eq!(out.funcs.len(), 2);
+        assert_eq!(shrink_wasm(&s).unwrap(), s, "idempotent");
+        check_shrunk(&m, &s).unwrap();
+        if let Ok(st) = std::process::Command::new("node")
+            .arg("-e")
+            .arg("const b = Buffer.from(process.argv[1], 'hex'); if (!WebAssembly.validate(b)) process.exit(1); const i = new WebAssembly.Instance(new WebAssembly.Module(b)); if (i.exports.a === i.exports.b || i.exports.a() !== 42 || i.exports.b() !== 42) process.exit(2);")
+            .arg(s.iter().map(|b| format!("{b:02x}")).collect::<String>())
+            .status()
+        {
+            assert!(st.success(), "ICF merged two exported function identities");
+        }
+    }
+
+    #[test]
+    fn icf_preserves_element_function_identity() {
+        let types = vec![1, 0x60, 0, 1, 0x7F];
+        let funcs = vec![4, 0, 0, 0, 0];
+        let table = vec![1, 0x70, 0x01, 2, 2];
+        let exports = vec![1, 1, b't', 1, 0];
+        let elem = vec![1, 0, 0x41, 0, 0x0B, 2, 0, 1];
+        let b0 = vec![0, 0x41, 42, 0x0B];
+        let b2 = vec![0, 0x41, 7, 0x0B];
+        let m = module(&[
+            (1, types),
+            (3, funcs),
+            (4, table),
+            (7, exports),
+            (9, elem),
+            (10, code(&[b0.clone(), b0, b2.clone(), b2])),
+        ]);
+        let s = shrink_wasm(&m).unwrap();
+        let out = outline(&s).unwrap();
+        assert_eq!(out.elem_funcs, vec![0, 1]);
+        assert_eq!(out.funcs.len(), 3, "direct-call-only duplicates should still fold");
+        assert_eq!(shrink_wasm(&s).unwrap(), s, "idempotent");
+        check_shrunk(&m, &s).unwrap();
+        if let Ok(st) = std::process::Command::new("node")
+            .arg("-e")
+            .arg("const b = Buffer.from(process.argv[1], 'hex'); if (!WebAssembly.validate(b)) process.exit(1); const i = new WebAssembly.Instance(new WebAssembly.Module(b)); const t = i.exports.t; if (t.get(0) === t.get(1) || t.get(0)() !== 42 || t.get(1)() !== 42) process.exit(2);")
+            .arg(s.iter().map(|b| format!("{b:02x}")).collect::<String>())
+            .status()
+        {
+            assert!(st.success(), "ICF merged two element function identities");
+        }
+    }
+
+    #[test]
     fn sorts_hot_functions_below_128_and_is_idempotent() {
         // Create 140 distinct functions; func 139 is called 50 times by func 0.
         let types = vec![1, 0x60, 0, 0];
@@ -1645,8 +1891,8 @@ mod tests {
         let types = vec![2, 0x60, 0, 1, 0x7F, 0x60, 0, 1, 0x7F];
         let funcs = vec![3, 0, 1, 1];
         let mut exports = vec![2];
-        exports.extend_from_slice(&[1, b'a', 0, 1, 1, b'b', 0, 2]);
-        let elem = vec![1, 0, 0x41, 0, 0x0B, 2, 0, 1];
+        exports.extend_from_slice(&[1, b'a', 0, 0, 1, b'b', 0, 2]);
+        let elem = vec![1, 0, 0x41, 0, 0x0B, 1, 0];
         let b0 = vec![0, 0x41, 42, 0x0B];
         let b2 = vec![0, 0x10, 1, 0x0B];
         let mut secs = vec![(1, types), (3, funcs), (4, table)];

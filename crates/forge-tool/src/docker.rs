@@ -264,6 +264,13 @@ fn join(dir: &str, rel: &str) -> String {
     if dir.is_empty() { rel.to_string() } else { format!("{dir}/{rel}") }
 }
 
+/// Whether `path` stays inside `canonical_root` once symbolic links are
+/// resolved.
+fn inside_root(canonical_root: Option<&Path>, path: &Path) -> bool {
+    let Some(root) = canonical_root else { return true };
+    fs::canonicalize(path).is_ok_and(|real| real.starts_with(root))
+}
+
 /// One path component against one glob component: `*`, `?`, `[abc]`,
 /// `[a-z]`, `[!a-z]` (or `[^a-z]`), the rest literal (as Cargo's `glob`).
 /// Every token but `*` takes exactly one byte, so retrying from the last
@@ -369,12 +376,13 @@ fn components(path: &str) -> Vec<&str> {
     path.split('/').filter(|p| !p.is_empty() && *p != ".").collect()
 }
 
-/// Real (not symlinked) subdirectories of `dir`, sorted.
+/// Subdirectories of `dir` (following symbolic links, as Cargo does), sorted.
 fn subdirs(root: &Path, dir: &str) -> Vec<String> {
     let Ok(entries) = fs::read_dir(root.join(dir)) else { return Vec::new() };
     let mut names: Vec<String> = entries
         .flatten()
-        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+        // `is_dir` follows links: Cargo keeps a member behind a symlinked directory.
+        .filter(|e| e.path().is_dir())
         .filter_map(|e| e.file_name().into_string().ok())
         .collect();
     names.sort();
@@ -384,17 +392,27 @@ fn subdirs(root: &Path, dir: &str) -> Vec<String> {
 /// Directories under `root` that match a `members` entry, sorted: `*`,
 /// `?`, `[...]` within a component and `**` across components.
 fn expand_members(root: &Path, pattern: &str) -> Vec<String> {
+    let canonical_root = fs::canonicalize(root).ok();
     let mut found = vec![String::new()];
     for part in components(pattern) {
         let mut next = Vec::new();
         for dir in &found {
             if part == "**" {
-                // The directory itself and all those below it.
+                // The directory itself and all those below it. A path is
+                // visited once: a symbolic link can lead back up.
                 let mut stack = vec![dir.clone()];
+                let mut visited = BTreeSet::new();
                 while let Some(d) = stack.pop() {
+                    let key = fs::canonicalize(root.join(&d)).unwrap_or_else(|_| root.join(&d));
+                    if !visited.insert(key.clone()) {
+                        continue;
+                    }
+                    next.push(d.clone());
+                    if canonical_root.as_deref().is_some_and(|r| !key.starts_with(r)) {
+                        continue;
+                    }
                     let mut children: Vec<String> = subdirs(root, &d).into_iter().map(|n| join(&d, &n)).collect();
                     children.reverse();
-                    next.push(d);
                     stack.extend(children);
                 }
             } else if is_glob(part) {
@@ -702,6 +720,8 @@ pub fn prepare(manifest: &Path) -> Result<Recipe, String> {
         }
     }
 
+    let canonical_root = fs::canonicalize(root).ok();
+
     // The patches and what they depend on by path (including `workspace = true`
     // path dependencies inherited from `[workspace.dependencies]`): kept whole.
     let mut real = BTreeSet::new();
@@ -710,7 +730,11 @@ pub fn prepare(manifest: &Path) -> Result<Recipe, String> {
             continue;
         }
         let manifest_rel = join(&dir, "Cargo.toml");
-        if let Ok((_, doc)) = read_toml(&root.join(&manifest_rel)) {
+        let path = root.join(&manifest_rel);
+        if !dir.is_empty() && !inside_root(canonical_root.as_deref(), &path) {
+            continue;
+        }
+        if let Ok((_, doc)) = read_toml(&path) {
             real_queue.extend(dependency_dirs(&dir, &doc, &manifest_rel));
             let mut add_ws = |table: Option<&dyn toml_edit::TableLike>| {
                 for (dep_key, item) in table.into_iter().flat_map(|t| t.iter()) {
@@ -744,6 +768,10 @@ pub fn prepare(manifest: &Path) -> Result<Recipe, String> {
         let path = root.join(&manifest_rel);
         if !path.is_file() {
             eprintln!("forge docker: warning: {} does not exist; the recipe leaves it out", path.display());
+            continue;
+        }
+        if !dir.is_empty() && !inside_root(canonical_root.as_deref(), &path) {
+            eprintln!("forge docker: warning: {dir} is outside the workspace; the recipe leaves it out");
             continue;
         }
         let (text, doc) = read_toml(&path)?;
@@ -2418,5 +2446,116 @@ mod tests {
         let mut pat: Vec<&str> = std::iter::repeat_n("**", 5_000).collect();
         pat.push("b");
         assert!(!glob_match(&pat, &comps));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_member_behind_a_symlinked_directory_is_found() {
+        let cargo = std::env::var_os("CARGO").unwrap_or_else(|| env!("CARGO").into());
+        for (tag, pattern) in [("literal", "crates/x"), ("glob", "crates/*")] {
+            let d = Dir::new(&format!("symlink-member-{tag}"));
+            d.write(&[
+                ("Cargo.toml", &format!("[workspace]\nmembers = [\"{pattern}\"]\n")),
+                ("shared/x/Cargo.toml", "[package]\nname = \"x\"\nversion = \"0.1.0\"\nedition = \"2021\"\n"),
+                ("shared/x/src/lib.rs", ""),
+            ]);
+            fs::create_dir_all(d.0.join("crates")).unwrap();
+            std::os::unix::fs::symlink(d.0.join("shared/x"), d.0.join("crates/x")).unwrap();
+            let r = prepare(&d.0.join("Cargo.toml")).unwrap();
+            let names: Vec<&str> = r.packages.iter().map(|p| p.name.as_str()).collect();
+            assert_eq!(names, ["x"], "{tag}");
+            assert!(r.files.contains_key("crates/x/Cargo.toml"), "{tag}: {:?}", r.files.keys().collect::<Vec<_>>());
+            assert!(!r.files.contains_key("shared/x/Cargo.toml"), "{tag}");
+            assert_eq!(r.packages[0].manifest, "crates/x/Cargo.toml", "{tag}");
+            // Materialize into a genuinely empty directory (no pre-existing symlink),
+            // as in a Docker builder stage, and verify Cargo loads the workspace.
+            let out = Dir::new(&format!("symlink-member-out-{tag}"));
+            materialize(&r, &out.0).unwrap();
+            assert!(out.0.join("crates/x/Cargo.toml").is_file(), "{tag}");
+            assert!(out.0.join("crates/x/src/lib.rs").is_file(), "{tag}");
+            let meta = Command::new(&cargo)
+                .args(["metadata", "--no-deps", "--offline", "--format-version", "1", "--manifest-path"])
+                .arg(out.0.join("Cargo.toml"))
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&meta.stdout);
+            let stderr = String::from_utf8_lossy(&meta.stderr);
+            assert!(meta.status.success(), "{tag}: cargo metadata failed:\n{stdout}{stderr}");
+            assert!(stdout.contains("\"name\":\"x\""), "{tag}: {stdout}");
+        }
+        // `**` also traverses a symlinked intermediate directory.
+        let d = Dir::new("symlink-member-globstar");
+        d.write(&[
+            ("Cargo.toml", "[workspace]\nmembers = [\"crates/**/x\"]\n"),
+            ("shared/x/Cargo.toml", "[package]\nname = \"x\"\nversion = \"0.1.0\"\nedition = \"2021\"\n"),
+            ("shared/x/src/lib.rs", ""),
+        ]);
+        fs::create_dir_all(d.0.join("crates")).unwrap();
+        std::os::unix::fs::symlink(d.0.join("shared"), d.0.join("crates/link")).unwrap();
+        let r = prepare(&d.0.join("Cargo.toml")).unwrap();
+        let names: Vec<&str> = r.packages.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(names, ["x"]);
+        assert!(r.files.contains_key("crates/link/x/Cargo.toml"));
+        let out = Dir::new("symlink-member-out-globstar");
+        materialize(&r, &out.0).unwrap();
+        let meta = Command::new(&cargo)
+            .args(["metadata", "--no-deps", "--offline", "--format-version", "1", "--manifest-path"])
+            .arg(out.0.join("Cargo.toml"))
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&meta.stdout);
+        let stderr = String::from_utf8_lossy(&meta.stderr);
+        assert!(meta.status.success(), "globstar: cargo metadata failed:\n{stdout}{stderr}");
+        assert!(stdout.contains("\"name\":\"x\""), "globstar: {stdout}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlink_cycle_and_broken_symlink_are_handled() {
+        let d = Dir::new("symlink-cycle");
+        d.write(&[
+            ("Cargo.toml", "[workspace]\nmembers = [\"crates/**\"]\n"),
+            ("crates/a/Cargo.toml", "[package]\nname = \"a\"\nversion = \"0.1.0\"\n"),
+            ("crates/a/src/lib.rs", ""),
+        ]);
+        // crates/loop is the workspace root again: ** must not walk it forever.
+        std::os::unix::fs::symlink(&d.0, d.0.join("crates/loop")).unwrap();
+        // A broken symlink must be ignored cleanly by both glob and literal expansion.
+        std::os::unix::fs::symlink(d.0.join("does-not-exist"), d.0.join("crates/broken")).unwrap();
+        let found = expand_members(&d.0, "crates/**");
+        assert!(found.contains(&"crates/a".to_string()), "{found:?}");
+        assert!(!found.contains(&"crates/broken".to_string()), "{found:?}");
+        assert!(found.len() < 20, "{found:?}");
+        for pattern in ["crates/*", "crates/**", "crates/broken"] {
+            let ws = format!("[workspace]\nmembers = [\"crates/a\", \"{pattern}\"]\n");
+            fs::write(d.0.join("Cargo.toml"), ws).unwrap();
+            let r = prepare(&d.0.join("Cargo.toml")).unwrap();
+            let names: Vec<&str> = r.packages.iter().map(|p| p.name.as_str()).collect();
+            assert_eq!(names, ["a"], "{pattern}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlink_escaping_the_workspace_is_left_out() {
+        let outside = Dir::new("symlink-outside-pkg");
+        outside.write(&[
+            ("Cargo.toml", "[package]\nname = \"ext\"\nversion = \"0.1.0\"\n"),
+            ("src/lib.rs", ""),
+        ]);
+        let d = Dir::new("symlink-escape-ws");
+        d.write(&[
+            ("Cargo.toml", "[workspace]\nmembers = [\"crates/*\"]\n"),
+            ("crates/ok/Cargo.toml", "[package]\nname = \"ok\"\nversion = \"0.1.0\"\n"),
+            ("crates/ok/src/lib.rs", ""),
+        ]);
+        std::os::unix::fs::symlink(&outside.0, d.0.join("crates/ext")).unwrap();
+        for pattern in ["crates/*", "crates/ext", "crates/**"] {
+            fs::write(d.0.join("Cargo.toml"), format!("[workspace]\nmembers = [\"crates/ok\", \"{pattern}\"]\n")).unwrap();
+            let r = prepare(&d.0.join("Cargo.toml")).unwrap();
+            let names: Vec<&str> = r.packages.iter().map(|p| p.name.as_str()).collect();
+            assert_eq!(names, ["ok"], "{pattern}");
+            assert!(!r.files.contains_key("crates/ext/Cargo.toml"), "{pattern}");
+        }
     }
 }

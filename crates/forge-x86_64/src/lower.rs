@@ -440,8 +440,13 @@ impl<'a> Lower<'a> {
                 // The AVX2 pseudo-calls lower to register operations. Loads
                 // can fold into them, including across another packed op.
                 let avx2 = matches!(*d, InstData::Call { callee, .. } if c.win64
-                    && self.decls.funcs.get(callee.index()).is_some_and(|decl|
-                        decl.linkage == Linkage::Import && decl.name.starts_with("__forge_x86_avx2_")));
+                    && self.decls.funcs.get(callee.index()).is_some_and(|decl| {
+                        decl.linkage == Linkage::Import
+                            && matches!(
+                                crate::lookup_x86_intrinsic(&decl.name),
+                                Some((spec, _)) if spec.kind == crate::X86IntrinsicKind::WinAvx2
+                            )
+                    }));
                 if !avx2 && (d.writes_memory() || matches!(d, InstData::Trap { .. })) {
                     color += 1;
                 }

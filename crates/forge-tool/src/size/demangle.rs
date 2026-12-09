@@ -187,7 +187,7 @@ const MAX_STEPS: u32 = 100_000;
 
 /// Demangles the part of a v0 symbol after `_R`.
 fn v0(s: &str) -> Option<Demangled> {
-    let mut p = V0 { s: s.as_bytes(), pos: 0, out: String::new(), krate: None, depth: 0, steps: 0 };
+    let mut p = V0 { s: s.as_bytes(), pos: 0, out: String::new(), krate: None, depth: 0, steps: 0, bound_lifetimes: 0 };
     // An encoding version (decimal) precedes the path when not 0.
     if p.peek()?.is_ascii_digit() {
         return None;
@@ -205,6 +205,8 @@ struct V0<'a> {
     depth: u32,
     /// Nodes decoded so far, backreferences included.
     steps: u32,
+    /// Late-bound lifetimes in scope (`for<...>`), innermost last.
+    bound_lifetimes: u32,
 }
 
 impl V0<'_> {
@@ -342,7 +344,7 @@ impl V0<'_> {
             }
             b'N' => {
                 let ns = self.next()?;
-                self.path(false)?;
+                self.path(top)?;
                 let (name, dis) = self.ident()?;
                 match ns {
                     b'C' => self.out.push_str(&format!("::{{closure#{dis}}}")),
@@ -354,7 +356,15 @@ impl V0<'_> {
                         }
                         self.out.push_str(&format!("#{dis}}}"));
                     }
-                    b'A'..=b'Z' => self.out.push_str(&format!("::{{{}:{name}#{dis}}}", ns as char)),
+                    b'A'..=b'Z' => {
+                        self.out.push_str("::{");
+                        self.out.push(ns as char);
+                        if !name.is_empty() {
+                            self.out.push(':');
+                            self.out.push_str(&name);
+                        }
+                        self.out.push_str(&format!("#{dis}}}"));
+                    }
                     _ => {
                         if !name.is_empty() {
                             self.out.push_str("::");
@@ -399,8 +409,7 @@ impl V0<'_> {
     fn generic_arg(&mut self) -> Option<()> {
         if self.eat(b'L') {
             let l = self.base62()?;
-            self.lifetime(l);
-            Some(())
+            self.lifetime(l)
         } else if self.eat(b'K') {
             self.konst()
         } else {
@@ -408,8 +417,47 @@ impl V0<'_> {
         }
     }
 
-    fn lifetime(&mut self, l: u64) {
-        self.out.push_str(if l == 0 { "'_" } else { "'a" });
+    /// A lifetime by index: `'_` for 0, else a letter of the binder it is
+    /// bound in (`'a` outermost; De Bruijn index 1, the innermost, gets the
+    /// last letter), `'_123` past `z`.
+    fn lifetime(&mut self, l: u64) -> Option<()> {
+        self.out.push('\'');
+        if l == 0 {
+            self.out.push('_');
+            return Some(());
+        }
+        let depth = (self.bound_lifetimes as u64).checked_sub(l)?;
+        if depth < 26 {
+            self.out.push((b'a' + depth as u8) as char);
+        } else {
+            self.out.push('_');
+            self.out.push_str(&depth.to_string());
+        }
+        Some(())
+    }
+
+    /// Runs `f` in a `G` binder: its lifetimes are printed (`for<'a, ...>`)
+    /// and named while it runs.
+    fn in_binder<F: FnOnce(&mut Self) -> Option<()>>(&mut self, f: F) -> Option<()> {
+        let bound = u32::try_from(self.opt_base62(b'G')?).ok()?;
+        self.steps = self.steps.checked_add(bound).filter(|&s| s <= MAX_STEPS)?;
+        if bound > 0 {
+            self.out.push_str("for<");
+            for i in 0..bound {
+                if i > 0 {
+                    self.out.push_str(", ");
+                }
+                if self.out.len() > MAX_OUTPUT {
+                    return None;
+                }
+                self.bound_lifetimes += 1;
+                self.lifetime(1)?;
+            }
+            self.out.push_str("> ");
+        }
+        let r = f(self);
+        self.bound_lifetimes -= bound;
+        r
     }
 
     fn basic(c: u8) -> Option<&'static str> {
@@ -455,7 +503,7 @@ impl V0<'_> {
                 if self.eat(b'L') {
                     let l = self.base62()?;
                     if l != 0 {
-                        self.lifetime(l);
+                        self.lifetime(l)?;
                         self.out.push(' ');
                     }
                 }
@@ -500,51 +548,59 @@ impl V0<'_> {
                 self.out.push(')');
             }
             b'F' => {
-                self.opt_base62(b'G')?;
-                if self.eat(b'U') {
-                    self.out.push_str("unsafe ");
-                }
-                if self.eat(b'K') {
-                    if self.eat(b'C') {
-                        self.out.push_str("extern \"C\" ");
+                self.in_binder(|p| {
+                    if p.eat(b'U') {
+                        p.out.push_str("unsafe ");
+                    }
+                    if p.eat(b'K') {
+                        if p.eat(b'C') {
+                            p.out.push_str("extern \"C\" ");
+                        } else {
+                            let abi = p.undisambiguated_ident()?;
+                            p.out.push_str(&format!("extern \"{}\" ", abi.replace('_', "-")));
+                        }
+                    }
+                    p.out.push_str("fn(");
+                    let mut n = 0;
+                    while !p.eat(b'E') {
+                        if n > 0 {
+                            p.out.push_str(", ");
+                        }
+                        p.ty()?;
+                        n += 1;
+                    }
+                    p.out.push(')');
+                    if p.peek() == Some(b'u') {
+                        p.pos += 1;
                     } else {
-                        let abi = self.undisambiguated_ident()?;
-                        self.out.push_str(&format!("extern \"{}\" ", abi.replace('_', "-")));
+                        p.out.push_str(" -> ");
+                        p.ty()?;
                     }
-                }
-                self.out.push_str("fn(");
-                let mut n = 0;
-                while !self.eat(b'E') {
-                    if n > 0 {
-                        self.out.push_str(", ");
-                    }
-                    self.ty()?;
-                    n += 1;
-                }
-                self.out.push(')');
-                if self.peek() == Some(b'u') {
-                    self.pos += 1;
-                } else {
-                    self.out.push_str(" -> ");
-                    self.ty()?;
-                }
+                    Some(())
+                })?;
             }
             b'D' => {
                 self.out.push_str("dyn ");
-                self.opt_base62(b'G')?;
-                let mut n = 0;
-                while !self.eat(b'E') {
-                    if n > 0 {
-                        self.out.push_str(" + ");
+                self.in_binder(|p| {
+                    let mut n = 0;
+                    while !p.eat(b'E') {
+                        if n > 0 {
+                            p.out.push_str(" + ");
+                        }
+                        p.dyn_trait()?;
+                        n += 1;
                     }
-                    self.dyn_trait()?;
-                    n += 1;
-                }
+                    Some(())
+                })?;
                 // The object lifetime bound.
                 if !self.eat(b'L') {
                     return None;
                 }
-                self.base62()?;
+                let l = self.base62()?;
+                if l != 0 {
+                    self.out.push_str(" + ");
+                    self.lifetime(l)?;
+                }
             }
             b'B' => self.backref(|p| p.ty())?,
             _ => {
@@ -666,10 +722,15 @@ mod tests {
         check("__RNvCsdjJBDNaxZG_6my_app4main", "my_app::main", Some("my_app"));
         check("_RNCNvCs1234_7mycrate3foo0", "mycrate::foo::{closure#0}", Some("mycrate"));
         check("_RNCNvCs1234_7mycrate3foos_0", "mycrate::foo::{closure#1}", Some("mycrate"));
+        // A namespace with an empty identifier has no `:` before `#`.
+        check("_RNvNKNvC3foo3bar00", "foo::bar::{K#0}", Some("foo"));
         // An empty identifier is one `0`: the next one may start with a digit.
         check("_RNCNCNvCs1234_7mycrate3foos_00", "mycrate::foo::{closure#1}::{closure#0}", Some("mycrate"));
         // Generic function: `mycrate::foo::<u8, &str>`.
         check("_RINvCs1234_7mycrate3foohReE", "mycrate::foo::<u8, &str>", Some("mycrate"));
+        // A generic argument keeps its turbofish inside a closure path:
+        // `a::f::<u8>::{closure#0}`.
+        check("_RNCINvCs1234_1a1fhE0", "a::f::<u8>::{closure#0}", Some("a"));
         // Inherent impl: `<mycrate::Foo>::new`, with the impl in mycrate.
         check("_RNvMs_Cs1234_7mycrateNtB4_3Foo3new", "<mycrate::Foo>::new", Some("mycrate"));
         // Trait impl in crate `app`: `<u32 as core::fmt::Debug>::fmt`.
@@ -680,6 +741,11 @@ mod tests {
         check("_RINvCs1234_1a1fAhj4_E", "a::f::<[u8; 4]>", Some("a"));
         check("_RINvCs1234_1a1fFlEuE", "a::f::<fn(i32)>", Some("a"));
         check("_RINvCs1234_1a1fFKCEmE", "a::f::<extern \"C\" fn() -> u32>", Some("a"));
+        // A binder names its lifetimes and prints them: `for<'a> fn(&'a u8)`.
+        check("_RINvC1a1fFG_RL0_hEuE", "a::f::<for<'a> fn(&'a u8)>", Some("a"));
+        // Each bound lifetime gets its own name (`'a` outermost; De Bruijn index 1,
+        // the innermost, gets the last letter).
+        check("_RINvC1a1fFG0_RL0_hRL1_hEuE", "a::f::<for<'a, 'b> fn(&'b u8, &'a u8)>", Some("a"));
         // A truncated symbol stays mangled.
         check("_RNvCs1234_7mycra", "_RNvCs1234_7mycra", None);
         // A length that overflows stays mangled.
@@ -709,6 +775,38 @@ mod tests {
         assert!(started.elapsed() < std::time::Duration::from_secs(2), "{:?}", started.elapsed());
         assert!(d.name.len() <= MAX_OUTPUT + 1024 || d.name == sym, "{} bytes", d.name.len());
         assert_eq!(d.name, sym, "over the bounds: left mangled");
+    }
+
+    /// Repeated backreferenced big binders inside an `impl_path` (whose output
+    /// is discarded, bypassing `MAX_OUTPUT`) must charge `bound` against
+    /// `MAX_STEPS` so demangling stops quickly instead of expanding quadratically.
+    #[test]
+    fn v0_backreferenced_binder_in_impl_path_is_bounded() {
+        // A single `M` whose `impl_path` is `a::<for<'a, ...> fn()>` with 1,500
+        // bound lifetimes (~10.9 KiB < MAX_OUTPUT, discarded by `impl_path`) and
+        // self type `u8` (only 4 bytes kept in `out`) demangles cleanly.
+        let binder = format!("FG{}Eu", base62(1_499));
+        check(&format!("_RMIC1a{binder}Eh"), "<u8>", Some("a"));
+
+        // Chain 10 levels inside an outer `impl_path`, each referencing the
+        // previous `M` twice via backreferences: `out` stays tiny (`<u8>`),
+        // while total bound lifetimes reach 1,024 * 1,500 > MAX_STEPS (yet
+        // total node visits stay well under MAX_STEPS if `bound` is not charged).
+        let mut sym = String::from("_RMIC1a");
+        let mut prev = sym.len() - 2;
+        sym.push_str(&format!("MIC1a{binder}Eh"));
+        for _ in 0..10 {
+            let here = sym.len() - 2;
+            let b = base62(prev);
+            sym.push_str(&format!("MIB{b}B{b}Eh"));
+            prev = here;
+        }
+        sym.push_str("Eh");
+
+        let started = std::time::Instant::now();
+        let d = demangle(&sym);
+        assert!(started.elapsed() < std::time::Duration::from_secs(2), "{:?}", started.elapsed());
+        assert_eq!(d.name, sym, "over MAX_STEPS: left mangled");
     }
 
     fn base62(n: usize) -> String {

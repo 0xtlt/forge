@@ -426,6 +426,39 @@ fn debug_info_round_trip_and_merge() {
     assert!(!module_to_string(&parse_module(SAMPLE).unwrap()).contains("\n  loc "));
 }
 
+/// A duplicate that supersedes a weak definition changes the symbol: with a
+/// body of its own it replaces the debug entry, without one the earlier body
+/// (and its entry) stays.
+#[test]
+fn merge_supersedes_debug_entries_only_with_a_body() {
+    let weak = |line: u32| {
+        parse_module(&format!(
+            "debug \"forge\" \"unit\" \"/a\"\ndfile \"lib.rs\"\ndfunc @f \"m::f\" 0 {line}\n\n\
+             func @f() -> i64 weak {{\nblock0:\n  v0 = iconst.i64 1\n  return v0\n}}\n"
+        ))
+        .unwrap()
+    };
+    let strong = parse_module("decl @f() -> i64 export\n").unwrap();
+    let m = crate::merge_modules(vec![weak(6), strong]);
+    let id = m.decls.func_by_name("f").unwrap();
+    assert_eq!(m.decls.func(id).linkage, Linkage::Export);
+    assert!(m.body(id).is_some(), "the weak body stays");
+    let d = m.decls.debug.as_ref().unwrap();
+    let entry = d.funcs.iter().find(|df| df.func == id).expect("the entry of the staying body");
+    assert_eq!(entry.line, 6);
+    // With a body, the new definition prevails and so does its entry.
+    let strong = parse_module(
+        "debug \"forge\" \"unit\" \"/b\"\ndfile \"b.rs\"\ndfunc @f \"m::f\" 0 9\n\n\
+         func @f() -> i64 export {\nblock0:\n  v0 = iconst.i64 2\n  return v0\n}\n",
+    )
+    .unwrap();
+    let m = crate::merge_modules(vec![weak(6), strong]);
+    let id = m.decls.func_by_name("f").unwrap();
+    let entries: Vec<_> = m.decls.debug.as_ref().unwrap().funcs.iter().filter(|df| df.func == id).collect();
+    assert_eq!(entries.len(), 1, "one entry for the prevailing body");
+    assert_eq!(entries[0].line, 9);
+}
+
 #[test]
 fn weak_symbol_resolution_is_order_independent() {
     let declaration = |linkage: Linkage, value: u8| {
@@ -1009,4 +1042,21 @@ fn merge_keeps_a_body_when_the_earlier_duplicate_has_none() {
     let id = m.decls.func_by_name("f").unwrap();
     assert!(m.body(id).is_some());
     assert_eq!(m.decls.home[id.index()], crate::HOME_SHARED);
+}
+
+#[test]
+fn heap_promoted_survives_the_text_format_without_pre_opt() {
+    let mut decls = ModuleDecls::default();
+    decls.declare_func("f", Signature::new(&[], &[]), Linkage::Local);
+    for (pre_opt, heap_promoted) in [(false, 0u32), (false, 7), (true, 0), (true, 9)] {
+        let mut f = Function::new("f", Signature::new(&[], &[]));
+        f.pre_opt = pre_opt;
+        f.heap_promoted = heap_promoted;
+        let b = f.append_block();
+        let t = f.make_inst(InstData::Return { args: ValueList::EMPTY }, &[]);
+        f.append_inst(b, t);
+        let text = crate::print::function_to_string(&f, Some(&decls));
+        let back = crate::parse::parse_function(&text, &decls).unwrap_or_else(|e| panic!("{e}\n{text}"));
+        assert_eq!((back.pre_opt, back.heap_promoted), (pre_opt, heap_promoted), "{text}");
+    }
 }
