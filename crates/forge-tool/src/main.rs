@@ -135,7 +135,7 @@ fn usage() -> ExitCode {
          \x20 forge store config [set [--project [DIR]] PATH | unset [--project [DIR]]]\n\
          \x20 forge store config set --max-size N[K|M|G] | unset --max-size   collect the store after builds\n\
          \x20 forge du [DIR]                     real disk use of a target dir\n\
-         \x20 forge worktree seed [FROM] [--force]   clone another worktree's dependencies into target\n\
+         \x20 forge worktree seed [FROM] [--force]   clone another worktree's dependencies into target (Unix)\n\
          \x20 forge dist [--targets LIST] [--out-dir DIR] [--format auto|tar.gz|zip|none] [--dry-run] [--json]\n\
          \x20                                    build the package for each target (macos-arm64, linux-x64,\n\
          \x20                                    windows-x64, wasi, all-desktop, a triple...) and pack the\n\
@@ -622,6 +622,12 @@ fn main() -> ExitCode {
         Some("store") => return child_exit_code(front::store_cmd(&argv[1..])),
         #[cfg(unix)]
         Some("worktree") => return child_exit_code(worktree::cmd(&argv[1..])),
+        // Not cargo's either: cargo would only say it has no such command.
+        #[cfg(not(unix))]
+        Some("worktree") => {
+            eprintln!("forge: `forge worktree seed` is only available on Unix");
+            return ExitCode::FAILURE;
+        }
         Some("du") => return child_exit_code(front::du_cmd(&argv[1..])),
         Some("doctor") => return child_exit_code(doctor::run(&argv[1..])),
         Some("audit") => return child_exit_code(audit::run(&argv[1..])),
