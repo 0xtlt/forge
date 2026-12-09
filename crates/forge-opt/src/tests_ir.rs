@@ -1968,6 +1968,59 @@ block2:
     assert_eq!(count(&t, "store"), 0, "{t}");
 }
 
+/// A memory operation whose operand is derived near `i64::MIN` must not
+/// overflow the cut positions the memop expansion computes from the slot's
+/// accesses: the copied range is far outside them.
+#[test]
+fn sroa_memop_expand_huge_derived_offset_does_not_overflow() {
+    let src = r#"
+func @f() -> i64 export {
+  ss0 = slot 64 align 8
+  ss1 = slot 64 align 8
+block0:
+  a0 = stack_addr ss0
+  a1 = stack_addr ss1
+  c = iconst.i64 1
+  store c, a0
+  min = iconst.i64 -9223372036854775808
+  s = iadd a0, min
+  k = iconst.i64 64
+  memcpy a1, s, k
+  r = load.i64 a0
+  return r
+}
+"#;
+    let m = passes(src, &["sroa"]);
+    let t = text(&m, "f");
+    assert_not(&t, "memcpy");
+}
+
+/// The same derived-offset overflow through a vector access: the vector
+/// cut position is also computed from the access offset and the derived
+/// offset of the copy operand.
+#[test]
+fn sroa_memop_expand_huge_derived_offset_vector_access_does_not_overflow() {
+    let src = r#"
+func @f(v128) -> v128 export {
+  ss0 = slot 64 align 16
+  ss1 = slot 64 align 16
+block0(v0: v128):
+  a0 = stack_addr ss0
+  a1 = stack_addr ss1
+  store v0, a0
+  min = iconst.i64 -9223372036854775808
+  s = iadd a0, min
+  k = iconst.i64 64
+  memcpy a1, s, k
+  r = load.v128 a0
+  return r
+}
+"#;
+    let m = passes(src, &["sroa"]);
+    let t = text(&m, "f");
+    assert_not(&t, "memcpy");
+}
+
 #[test]
 fn overflow_check_on_loop_counter_is_removed() {
     // debug-style `i += 1` with overflow check inside `while i < n`
