@@ -1010,3 +1010,20 @@ fn merge_keeps_a_body_when_the_earlier_duplicate_has_none() {
     assert!(m.body(id).is_some());
     assert_eq!(m.decls.home[id.index()], crate::HOME_SHARED);
 }
+
+#[test]
+fn heap_promoted_survives_the_text_format_without_pre_opt() {
+    let mut decls = ModuleDecls::default();
+    decls.declare_func("f", Signature::new(&[], &[]), Linkage::Local);
+    for (pre_opt, heap_promoted) in [(false, 0u32), (false, 7), (true, 0), (true, 9)] {
+        let mut f = Function::new("f", Signature::new(&[], &[]));
+        f.pre_opt = pre_opt;
+        f.heap_promoted = heap_promoted;
+        let b = f.append_block();
+        let t = f.make_inst(InstData::Return { args: ValueList::EMPTY }, &[]);
+        f.append_inst(b, t);
+        let text = crate::print::function_to_string(&f, Some(&decls));
+        let back = crate::parse::parse_function(&text, &decls).unwrap_or_else(|e| panic!("{e}\n{text}"));
+        assert_eq!((back.pre_opt, back.heap_promoted), (pre_opt, heap_promoted), "{text}");
+    }
+}
