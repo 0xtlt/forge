@@ -1279,7 +1279,7 @@ pub fn optimize_module_staged(m: &mut Module, level: OptLevel, after_inline: Opt
         let eff_sites = info.effective_sites(fid, decls.func(fid));
         let shared = info.call_sites[fid.index()] > if info.few_limit { O3_FEW_SITES } else { O3_FEW_SITES_WIDE };
         let unrolled = if shared && crate::pipeline_late(level).contains(&"unroll") {
-            crate::unroll::copies_cost(&body, decls, &crate::unroll::limits(level), inst_cost)
+            crate::unroll::copies_cost(&body, decls, level, &crate::unroll::limits(level), inst_cost)
         } else {
             SmallVec::new()
         };
@@ -6907,14 +6907,14 @@ block6(r: i64):
         verify_module(&m).unwrap();
         let f = m.body(m.decls.func_by_name("varint").unwrap()).unwrap();
         let lim = crate::unroll::limits(OptLevel::O3);
-        let unrolled = crate::unroll::copies_cost(f, &m.decls, &lim, inst_cost);
+        let unrolled = crate::unroll::copies_cost(f, &m.decls, OptLevel::O3, &lim, inst_cost);
         let rolled = inline_cost(f);
         let charged = callee_cost(f, &m.decls, 0, &unrolled);
         assert_eq!(unrolled.len(), 1, "{unrolled:?}");
         assert!(rolled <= O3_THRESHOLD && charged > O3_THRESHOLD, "rolled {rolled}, charged {charged}");
         // `FORGE_UNROLL=budget=0` and `max_trips` below the trip count unroll nothing, so nothing is charged.
         for lim in [crate::unroll::Limits { budget: 0, ..lim }, crate::unroll::Limits { max_trips: 3, ..lim }] {
-            assert!(crate::unroll::copies_cost(f, &m.decls, &lim, inst_cost).is_empty());
+            assert!(crate::unroll::copies_cost(f, &m.decls, OptLevel::O3, &lim, inst_cost).is_empty());
         }
     }
 
@@ -6955,6 +6955,62 @@ block6(r: i64):
                 check_run(&orig, &full, "decode", &[id, seed]);
             }
         }
+    }
+
+    /// A 3x3 nest of constant-trip loops: the first unroll round copies the
+    /// inner loop, the folds then make the outer one countable.
+    fn nested_loop_helper() -> String {
+        String::from(
+            r#"
+func @nest(i64) -> i64 local {
+block0(p: i64):
+  z = iconst.i64 0
+  one = iconst.i64 1
+  jump block1(z, p)
+block1(i: i64, acc: i64):
+  n = iconst.i64 3
+  c = icmp ult i, n
+  brif c, block2, block7
+block2:
+  jump block3(z, i, acc)
+block3(j: i64, i0: i64, acc0: i64):
+  n2 = iconst.i64 3
+  c2 = icmp ult j, n2
+  brif c2, block4, block5
+block4:
+  t = imul acc0, j
+  u = iadd t, i0
+  v = bxor u, j
+  w = iadd v, acc0
+  j2 = iadd j, one
+  jump block3(j2, i0, w)
+block5:
+  i2 = iadd i0, one
+  jump block1(i2, acc0)
+block7:
+  return acc
+}
+"#,
+        )
+    }
+
+    /// The charge covers the copies of every unroll round, not only the first:
+    /// `run` replays up to four, and a nest is copied level by level.
+    #[test]
+    fn copies_cost_charges_every_unroll_round_of_a_nest() {
+        let m = parse_module(&nested_loop_helper()).unwrap();
+        verify_module(&m).unwrap();
+        let f = m.body(m.decls.func_by_name("nest").unwrap()).unwrap();
+        let lim = crate::unroll::limits(OptLevel::O3);
+        let unrolled = crate::unroll::copies_cost(f, &m.decls, OptLevel::O3, &lim, inst_cost);
+        // One entry per copied loop: the inner one and, a round later, the outer one.
+        assert_eq!(unrolled.len(), 2, "{unrolled:?}");
+        let charged = unrolled_cost(&unrolled, |_| true);
+        let mut work = f.clone();
+        let before = work.num_live_insts();
+        crate::unroll::run(&mut work, &PassCtx { decls: &m.decls, level: OptLevel::O3, attrs: None });
+        let actual = work.num_live_insts() - before;
+        assert!(charged >= actual, "charged {charged}, unroll added {actual}");
     }
 
     /// A shared helper with a short call-free loop (`dot4`) is still inlined at every site and unrolled there.

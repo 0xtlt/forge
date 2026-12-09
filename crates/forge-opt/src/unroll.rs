@@ -104,13 +104,17 @@ pub fn limits(level: OptLevel) -> Limits {
     Limits { max_trips, budget, call_budget: k.calls.unwrap_or(CALL_BUDGET), nest: k.nest, cold: true }
 }
 
+/// Unroll rounds [`run`] replays: unrolling an outer loop gives its inner
+/// loops constant bounds, and their copies another trip count to count.
+const ROUNDS: usize = 4;
+
 pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
     let lim = limits(cx.level);
     // Unrolling an outer loop gives its inner loops constant bounds (e.g.
     // `for i in 0..5 { for j in i+1..5 {..} }` or 3-level Hadamard nests);
     // fold constants and retry.
     let mut changed = false;
-    for _ in 0..4 {
+    for _ in 0..ROUNDS {
         if !unroll(f, cx.decls, &lim) {
             break;
         }
@@ -1347,9 +1351,20 @@ fn plans(f: &Function, decls: &ModuleDecls, cfg: &Cfg, dt: &DomTree, li: &LoopIn
     plans
 }
 
-/// Cost the first [`unroll`] round under `lim` adds to `f` per loop header: copies keep what does not fold.
-pub fn copies_cost(f: &Function, decls: &ModuleDecls, lim: &Limits, cost: impl Fn(&Function, Inst) -> usize) -> SmallVec<[(Block, usize); 2]> {
-    let mut out = SmallVec::new();
+/// Cost every [`unroll`] round under `lim` adds to `f`, per loop header:
+/// copies keep what does not fold.
+///
+/// [`run`] unrolls in up to [`ROUNDS`] rounds: a round copies every loop it
+/// can, the folds after it (`cfg_simplify`, `instcombine`, `dce`) make the
+/// copies' induction values constant, and the next round then copies the
+/// loops around them (a 2-level nest of 3-trip loops ends with nine copies
+/// of its body, not three). Each round is replayed on a copy of `f` exactly
+/// as [`run`] does, and what it adds is charged to the header of the loop it
+/// copies. Headers of copies (a loop inside an already copied loop that
+/// becomes countable per copy) are not charged: the inliner attributes the
+/// cost by the header's place in the original body.
+pub fn copies_cost(f: &Function, decls: &ModuleDecls, level: OptLevel, lim: &Limits, cost: impl Fn(&Function, Inst) -> usize) -> SmallVec<[(Block, usize); 2]> {
+    let mut out: SmallVec<[(Block, usize); 2]> = SmallVec::new();
     if !may_have_loops(f) {
         return out;
     }
@@ -1358,32 +1373,84 @@ pub fn copies_cost(f: &Function, decls: &ModuleDecls, lim: &Limits, cost: impl F
     if li.loops.is_empty() {
         return out;
     }
-    for p in plans(f, decls, &ana.cfg, dt, li, lim, false) {
-        let mut in_loop = BitSet::new(f.blocks.len());
-        for &b in &p.blocks {
-            in_loop.insert(b.index());
-        }
-        let fc = FoldCx::new(f, p.header, &p.blocks, &in_loop, p.iv);
-        let test = f.terminator(p.header);
-        let (mut whole, mut kept) = (0usize, 0usize);
-        for &b in &p.blocks {
-            for &i in f.block_insts(b) {
-                let c = cost(f, i);
-                whole += c;
-                let folds = (Some(i) == test && !p.guarded)
-                    || match *f.inst(i) {
-                        InstData::Brif { cond, .. } => fc.class(f, cond, false, 0) != Fold::Varies,
-                        _ => f.inst_results(i).next().is_some_and(|r| fc.class(f, r, false, 0) != Fold::Varies),
-                    };
-                if !folds {
-                    kept += c;
+    let first = plans(f, decls, &ana.cfg, dt, li, lim, false);
+    if first.is_empty() {
+        return out;
+    }
+    // What one round of `work` adds, per planned loop.
+    let round = |work: &Function, plans: &[Plan]| -> SmallVec<[(Block, usize); 2]> {
+        let mut round = SmallVec::new();
+        for p in plans {
+            let mut in_loop = BitSet::new(work.blocks.len());
+            for &b in &p.blocks {
+                in_loop.insert(b.index());
+            }
+            let fc = FoldCx::new(work, p.header, &p.blocks, &in_loop, p.iv);
+            let test = work.terminator(p.header);
+            let (mut whole, mut kept) = (0usize, 0usize);
+            for &b in &p.blocks {
+                for &i in work.block_insts(b) {
+                    let c = cost(work, i);
+                    whole += c;
+                    let folds = (Some(i) == test && !p.guarded)
+                        || match *work.inst(i) {
+                            InstData::Brif { cond, .. } => fc.class(work, cond, false, 0) != Fold::Varies,
+                            _ => work.inst_results(i).next().is_some_and(|r| fc.class(work, r, false, 0) != Fold::Varies),
+                        };
+                    if !folds {
+                        kept += c;
+                    }
                 }
             }
+            let extra = (p.trips as usize * kept).saturating_sub(whole);
+            if extra > 0 {
+                round.push((p.header, extra));
+            }
         }
-        let extra = (p.trips as usize * kept).saturating_sub(whole);
-        if extra > 0 {
-            out.push((p.header, extra));
+        round
+    };
+    let add = |out: &mut SmallVec<[(Block, usize); 2]>, round: &[(Block, usize)], below: usize| {
+        for &(h, c) in round.iter().filter(|&&(h, _)| h.index() < below) {
+            match out.iter_mut().find(|e| e.0 == h) {
+                Some(e) => e.1 += c,
+                None => out.push((h, c)),
+            }
         }
+    };
+    add(&mut out, &round(f, &first), f.blocks.len());
+    // Flat loops (nothing left around the copies) pay one round only.
+    if first.len() == li.loops.len() && !first.iter().any(|p| p.guarded) {
+        return out;
+    }
+    let cx = PassCtx { decls, level, attrs: None };
+    let mut work = f.clone();
+    for r in 0..ROUNDS {
+        // Each round starts as `unroll` does, on the folded result of the last.
+        remove_unreachable_blocks(&mut work);
+        let ana = crate::util::analyses_loops(&work);
+        let (dt, li) = (ana.dt(), ana.li());
+        if li.loops.is_empty() {
+            break;
+        }
+        let plans = plans(&work, decls, &ana.cfg, dt, li, lim, false);
+        if plans.is_empty() {
+            break;
+        }
+        if r > 0 {
+            // Round 0 is `first`, already charged on the original body.
+            add(&mut out, &round(&work, &plans), f.blocks.len());
+        }
+        for p in &plans {
+            carry_exit_values(&mut work, p, dt);
+        }
+        for p in &plans {
+            apply(&mut work, p, dt);
+        }
+        crate::util::resolve_aliases(&mut work);
+        remove_unreachable_blocks(&mut work);
+        crate::run_pass("cfg_simplify", &mut work, &cx);
+        crate::run_pass("instcombine", &mut work, &cx);
+        crate::run_pass("dce", &mut work, &cx);
     }
     out
 }
