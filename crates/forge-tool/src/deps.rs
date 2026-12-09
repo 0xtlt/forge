@@ -78,6 +78,8 @@ pub struct Dep {
     pub kind: Kind,
     pub req: Option<String>,
     pub source: Source,
+    /// The directory of a path dependency.
+    pub path: Option<PathBuf>,
     pub target: Option<String>,
     pub line: usize,
     /// `# forge-unused: ignore` on its line or the line before.
@@ -142,8 +144,8 @@ fn metadata_ignores(table: Option<&toml_edit::Item>) -> HashSet<String> {
     out
 }
 
-fn parse_dep(key: &str, item: &toml_edit::Item, kind: Kind, target: Option<&str>, line: usize, ws: Option<&Workspace>) -> Dep {
-    let mut dep = Dep { key: key.to_string(), package: key.to_string(), kind, req: None, source: Source::Registry, target: target.map(str::to_string), line, ignored: false };
+fn parse_dep(key: &str, item: &toml_edit::Item, kind: Kind, target: Option<&str>, line: usize, ws: Option<&Workspace>, base: &Path) -> Dep {
+    let mut dep = Dep { key: key.to_string(), package: key.to_string(), kind, req: None, source: Source::Registry, path: None, target: target.map(str::to_string), line, ignored: false };
     if let Some(req) = item.as_str() {
         dep.req = Some(req.to_string());
         return dep;
@@ -156,6 +158,7 @@ fn parse_dep(key: &str, item: &toml_edit::Item, kind: Kind, target: Option<&str>
         dep.package = w.package.clone();
         dep.req = w.req.clone();
         dep.source = w.source.clone();
+        dep.path = w.path.clone();
     }
     if let Some(p) = s("package") {
         dep.package = p;
@@ -163,8 +166,9 @@ fn parse_dep(key: &str, item: &toml_edit::Item, kind: Kind, target: Option<&str>
     if let Some(v) = s("version") {
         dep.req = Some(v);
     }
-    if t.get("path").is_some() {
+    if let Some(p) = s("path") {
         dep.source = Source::Path;
+        dep.path = Some(workspace_path(base, Path::new(&p)));
     } else if t.get("git").is_some() {
         dep.source = Source::Git;
     } else if t.get("registry").is_some() || t.get("registry-index").is_some() {
@@ -205,13 +209,13 @@ fn read_doc(path: &Path) -> Result<(String, toml_edit::Document<String>), String
     Ok((text, doc))
 }
 
-fn table_deps(text: &str, table: &dyn toml_edit::TableLike, kind: Kind, target: Option<&str>, ws: Option<&Workspace>) -> Vec<Dep> {
+fn table_deps(text: &str, table: &dyn toml_edit::TableLike, kind: Kind, target: Option<&str>, ws: Option<&Workspace>, base: &Path) -> Vec<Dep> {
     let lines: Vec<&str> = text.lines().collect();
     table
         .iter()
         .map(|(key, item)| {
             let line = table.get_key_value(key).and_then(|(k, _)| k.span()).or_else(|| item.span()).map_or(0, |s| line_of(text, s.start));
-            let mut dep = parse_dep(key, item, kind, target, line, ws);
+            let mut dep = parse_dep(key, item, kind, target, line, ws, base);
             dep.ignored = line > 0 && has_ignore_comment(&lines, line);
             dep
         })
@@ -222,15 +226,15 @@ pub fn load_package(manifest: &Path, ws: Option<&Workspace>) -> Result<Package, 
     let (text, doc) = read_doc(manifest)?;
     let pkg = doc.get("package").ok_or_else(|| format!("{}: no [package]", shown(manifest)))?;
     let name = pkg.get("name").and_then(|n| n.as_str()).unwrap_or("?").to_string();
+    let dir = manifest.parent().unwrap_or(Path::new("."));
     let mut deps = Vec::new();
     for (kind, target, table) in dep_tables(&doc) {
-        deps.extend(table_deps(&text, table, kind, target.as_deref(), ws));
+        deps.extend(table_deps(&text, table, kind, target.as_deref(), ws, dir));
     }
     let mut ignored = metadata_ignores(Some(pkg));
     if let Some(w) = ws {
         ignored.extend(w.ignored.iter().cloned());
     }
-    let dir = manifest.parent().unwrap_or(Path::new("."));
     let build_script = match pkg.get("build") {
         Some(b) if b.as_bool() == Some(false) => None,
         Some(b) if b.as_str().is_some() => b.as_str().map(|p| dir.join(p)),
@@ -282,7 +286,7 @@ fn load_workspace(manifest: &Path, with_members: bool) -> Result<Workspace, Stri
     let mut w = Workspace { manifest: manifest.to_path_buf(), ..Default::default() };
     let Some(ws) = doc.get("workspace") else { return Ok(w) };
     if let Some(t) = ws.get("dependencies").and_then(|t| t.as_table_like()) {
-        for d in table_deps(&text, t, Kind::Normal, None, None) {
+        for d in table_deps(&text, t, Kind::Normal, None, None, root) {
             w.deps.insert(d.key.clone(), d);
         }
     }
@@ -752,6 +756,12 @@ fn registry_lib_names(package: &str, registries: &[PathBuf]) -> HashSet<String> 
     out
 }
 
+/// The `[lib] name` of the path dependency in `dir`, if it sets one.
+fn path_lib_name(dir: &Path) -> Option<String> {
+    let (_, doc) = read_doc(&dir.join("Cargo.toml")).ok()?;
+    Some(doc.get("lib")?.get("name")?.as_str()?.replace('-', "_"))
+}
+
 #[derive(Debug)]
 pub struct Unused<'a> {
     pub package: &'a Package,
@@ -811,8 +821,14 @@ pub fn find_unused(pkg: &Package) -> Vec<&Dep> {
             continue;
         }
         if !d.renamed() {
-            let regs = registries.get_or_insert_with(|| fs::read_dir(cargo_home().join("registry/src")).map(|d| d.flatten().map(|e| e.path()).collect()).unwrap_or_default());
-            if registry_lib_names(&d.package, regs).iter().any(|lib| scopes.iter().any(|u| u.contains_key(lib))) {
+            let libs = match &d.path {
+                Some(p) => path_lib_name(p).into_iter().collect(),
+                None => {
+                    let regs = registries.get_or_insert_with(|| fs::read_dir(cargo_home().join("registry/src")).map(|d| d.flatten().map(|e| e.path()).collect()).unwrap_or_default());
+                    registry_lib_names(&d.package, regs)
+                }
+            };
+            if libs.iter().any(|lib| scopes.iter().any(|u| u.contains_key(lib))) {
                 continue;
             }
         }
