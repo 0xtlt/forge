@@ -918,8 +918,9 @@ fn fold_and_sort_funcs_in(sections: &[(u8, Vec<u8>)], bodies: &mut Vec<Vec<u8>>)
 
     let mut any_changed = false;
 
-    // Pass 3: Whole-module ICF (iterate to fixed point, bounded at 4 rounds).
-    for _ in 0..4 {
+    // Pass 3: Whole-module ICF, iterated to a fixed point: every folding round
+    // strictly shrinks the function list, so this terminates.
+    loop {
         let nd = bodies.len();
         let mut seen: FxHashMap<(u32, &[u8]), usize> = FxHashMap::default();
         let mut keep_order: Vec<usize> = Vec::with_capacity(nd);
@@ -1793,5 +1794,38 @@ mod tests {
         }
         std::fs::remove_dir_all(&tmp).unwrap();
         assert!(n > 0);
+    }
+
+    /// Folding one level of twin functions can make the next level identical,
+    /// so ICF must iterate to a fixed point. It used to stop after four
+    /// rounds, leaving a longer chain half folded: a second `shrink_wasm`
+    /// then folded more, although the steps are documented as idempotent.
+    #[test]
+    fn icf_folds_a_chain_to_a_fixed_point() {
+        let levels = 5u32;
+        let nf = 2 * levels;
+        let mut funcs = Vec::new();
+        uleb(&mut funcs, nf as u64);
+        funcs.extend(std::iter::repeat_n(0u8, nf as usize));
+        let mut bodies = Vec::new();
+        uleb(&mut bodies, nf as u64);
+        for level in 0..levels {
+            for copy in 0..2 {
+                let mut b = vec![0u8]; // no locals
+                if level == 0 {
+                    b.extend_from_slice(&[0x41, 1, 0x0B]); // i32.const 1; end
+                } else {
+                    b.push(0x10); // call the twin `copy` of the level below
+                    uleb(&mut b, (2 * (level - 1) + copy) as u64);
+                    b.push(0x0B);
+                }
+                uleb(&mut bodies, b.len() as u64);
+                bodies.extend_from_slice(&b);
+            }
+        }
+        let m = module(&[(1, vec![1, 0x60, 0, 1, 0x7F]), (3, funcs), (10, bodies)]);
+        let once = shrink_wasm(&m).unwrap();
+        assert_eq!(outline(&once).unwrap().funcs.len(), levels as usize);
+        assert_eq!(shrink_wasm(&once).unwrap(), once, "a second shrink must not fold more");
     }
 }
