@@ -422,6 +422,13 @@ fn scan_comments(src: &str) -> (String, Vec<std::ops::Range<usize>>) {
     let blank = |out: &mut Vec<u8>, s: &[u8]| out.extend(s.iter().map(|&c| if c == b'\n' { b'\n' } else { b' ' }));
     while i < b.len() {
         let c = b[i];
+        // Raw strings may have a byte or C-string prefix (`br`, `cr`).
+        let raw_prefix = match c {
+            b'r' => 1,
+            b'b' | b'c' if b.get(i + 1) == Some(&b'r') => 2,
+            _ => 0,
+        };
+        let raw = raw_prefix > 0 && matches!(b.get(i + raw_prefix), Some(b'"' | b'#')) && (i == 0 || !is_ident(b[i - 1]));
         if c == b'/' && b.get(i + 1) == Some(&b'/') {
             let end = b[i..].iter().position(|&c| c == b'\n').map_or(b.len(), |p| i + p);
             let doc = (b.get(i + 2) == Some(&b'/') && b.get(i + 3) != Some(&b'/')) || b.get(i + 2) == Some(&b'!');
@@ -465,18 +472,18 @@ fn scan_comments(src: &str) -> (String, Vec<std::ops::Range<usize>>) {
                 blank(&mut out, &b[i..j]);
             }
             i = j;
-        } else if c == b'"' || (c == b'r' && matches!(b.get(i + 1), Some(b'"' | b'#')) && (i == 0 || !is_ident(b[i - 1]))) {
-            // String literal (raw strings: r"..", r#".."#).
+        } else if c == b'"' || raw {
+            // String literal (raw strings: r"..", br#".."#, cr#".."#).
             let start = i;
-            if c == b'r' {
-                let hashes = b[i + 1..].iter().take_while(|&&c| c == b'#').count();
-                if b.get(i + 1 + hashes) != Some(&b'"') {
+            if raw {
+                let hashes = b[i + raw_prefix..].iter().take_while(|&&c| c == b'#').count();
+                if b.get(i + raw_prefix + hashes) != Some(&b'"') {
                     out.push(c);
                     i += 1;
                     continue;
                 }
                 let close: Vec<u8> = std::iter::once(b'"').chain(std::iter::repeat_n(b'#', hashes)).collect();
-                let body = i + 2 + hashes;
+                let body = i + raw_prefix + 1 + hashes;
                 i = b[body..].windows(close.len()).position(|w| w == close.as_slice()).map_or(b.len(), |p| body + p + close.len());
             } else {
                 i += 1;
@@ -1164,13 +1171,22 @@ fn test_only_files(files: &[PathBuf], root: &Path) -> HashSet<PathBuf> {
     // Cargo compiles the library, the binaries and (for a build) the build
     // scripts; `cargo test` compiles the first two with the test harness too.
     // Integration test roots in tests/ and the like are dev targets.
-    let bin_dir = root.join("src").join("bin");
+    let src_dir = root.join("src");
+    let bin_dir = src_dir.join("bin");
+    let lib = src_dir.join("lib.rs");
+    let main = src_dir.join("main.rs");
+    let build = root.join("build.rs");
+    // Only Cargo's conventional target paths are roots; a module may itself
+    // be named main.rs or lib.rs. Custom [[bin]] paths are not inferred.
     let target = |f: &&PathBuf| {
-        let name = f.file_name().and_then(|n| n.to_str()).unwrap_or_default();
-        matches!(name, "lib.rs" | "main.rs") || f.parent() == Some(bin_dir.as_path())
+        let path = f.as_path();
+        path == lib.as_path()
+            || path == main.as_path()
+            || path.parent() == Some(bin_dir.as_path())
+            || (path.file_name().and_then(|n| n.to_str()) == Some("main.rs") && path.parent().and_then(Path::parent) == Some(bin_dir.as_path()))
     };
     let test_roots: Vec<PathBuf> = files.iter().filter(target).cloned().collect();
-    let normal_roots: Vec<PathBuf> = files.iter().filter(|f| target(f) || f.file_name().and_then(|n| n.to_str()) == Some("build.rs")).cloned().collect();
+    let normal_roots: Vec<PathBuf> = files.iter().filter(|f| target(f) || f.as_path() == build.as_path()).cloned().collect();
     let normal = reach(&normal_edges, normal_roots);
     let tests = reach(&test_edges, test_roots);
     tests.difference(&normal).cloned().collect()
@@ -2381,6 +2397,104 @@ fx-normal = "1"
         write("src/lib.rs", "#[cfg(test)]\nmod tests;\n");
         write("src/tests.rs", "/// ```\n/// mod ghost;\n/// ```\n");
         write("src/tests/ghost.rs", "fn f() { fx_normal::x(); }\n");
+        let pkg = load_package(&root.join("Cargo.toml"), None).unwrap();
+        let unused: Vec<&str> = find_unused(&pkg).iter().map(|d| d.key.as_str()).collect();
+        assert!(unused.is_empty(), "reported unused: {unused:?}");
+    }
+
+    #[test]
+    fn prefixed_raw_strings_do_not_hide_test_modules() {
+        let dir = crate::private_tmp::PrivateDir::new("unused-prefixed-raw").unwrap();
+        let root = dir.path();
+        let write = |rel: &str, text: &str| {
+            let p = root.join(rel);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(p, text).unwrap();
+        };
+        write(
+            "Cargo.toml",
+            r#"[package]
+name = "prefixed-raw"
+version = "0.1.0"
+
+[dev-dependencies]
+fx-raw = "1"
+"#,
+        );
+        write("src/tests.rs", "fn t() { fx_raw::x(); }\n");
+        let mut failures = Vec::new();
+        for (prefix, ty) in [("br", "&[u8]"), ("cr", "&std::ffi::CStr"), ("r", "&str")] {
+            let lib = format!("const S: {ty} = {prefix}#\"a \" // not a comment \"#;\n#[cfg(test)]\nmod tests;\n");
+            write("src/lib.rs", &lib);
+            if strip_comments(&lib) != lib {
+                failures.push(format!("{prefix}: comment markers were blanked"));
+            }
+            let pkg = load_package(&root.join("Cargo.toml"), None).unwrap();
+            let unused: Vec<&str> = find_unused(&pkg).iter().map(|d| d.key.as_str()).collect();
+            if !unused.is_empty() {
+                failures.push(format!("{prefix}: reported unused: {unused:?}"));
+            }
+        }
+        assert!(failures.is_empty(), "{failures:?}");
+    }
+
+    #[test]
+    fn nested_main_and_lib_modules_are_not_crate_roots() {
+        let dir = crate::private_tmp::PrivateDir::new("unused-nested-root-names").unwrap();
+        let root = dir.path();
+        let write = |rel: &str, text: &str| {
+            let p = root.join(rel);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(p, text).unwrap();
+        };
+        write(
+            "Cargo.toml",
+            r#"[package]
+name = "nested-root-names"
+version = "0.1.0"
+
+[dev-dependencies]
+fx-main = "1"
+fx-lib = "1"
+"#,
+        );
+        write("src/lib.rs", "#[cfg(test)]\nmod foo;\n");
+        write("src/foo.rs", "mod lib;\nmod main;\n");
+        write("src/foo/main.rs", "#[test]\nfn nested_main_test() { fx_main::x(); }\n");
+        write("src/foo/lib.rs", "#[test]\nfn nested_lib_test() { fx_lib::x(); }\n");
+        let files = ["src/lib.rs", "src/foo.rs", "src/foo/main.rs", "src/foo/lib.rs"].map(|f| root.join(f));
+        let test_only = test_only_files(&files, root);
+        assert!(test_only.contains(&root.join("src/foo/main.rs")), "nested main.rs was treated as a crate root");
+        assert!(test_only.contains(&root.join("src/foo/lib.rs")), "nested lib.rs was treated as a crate root");
+        let pkg = load_package(&root.join("Cargo.toml"), None).unwrap();
+        let unused: Vec<&str> = find_unused(&pkg).iter().map(|d| d.key.as_str()).collect();
+        assert!(unused.is_empty(), "reported unused: {unused:?}");
+    }
+
+    #[test]
+    fn genuine_bin_roots_keep_their_test_modules() {
+        let dir = crate::private_tmp::PrivateDir::new("unused-real-bin-roots").unwrap();
+        let root = dir.path();
+        let write = |rel: &str, text: &str| {
+            let p = root.join(rel);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(p, text).unwrap();
+        };
+        write(
+            "Cargo.toml",
+            r#"[package]
+name = "real-bin-roots"
+version = "0.1.0"
+
+[dev-dependencies]
+fx-direct = "1"
+fx-nested = "1"
+"#,
+        );
+        write("src/bin/direct.rs", "#[cfg(test)]\nmod tests;\n");
+        write("src/bin/direct/tests.rs", "fn t() { fx_direct::x(); }\n");
+        write("src/bin/nested/main.rs", "#[cfg(test)]\nmod tests;\n");
+        write("src/bin/nested/tests.rs", "fn t() { fx_nested::x(); }\n");
         let pkg = load_package(&root.join("Cargo.toml"), None).unwrap();
         let unused: Vec<&str> = find_unused(&pkg).iter().map(|d| d.key.as_str()).collect();
         assert!(unused.is_empty(), "reported unused: {unused:?}");
