@@ -76,6 +76,7 @@ pub mod tagsplit;
 pub mod tailmerge;
 pub mod thread;
 pub mod unroll;
+pub mod unswitch;
 pub mod util;
 pub mod vectorize;
 
@@ -166,6 +167,7 @@ pub const PASSES: &[Pass] = &[
     Pass { name: "unroll", run: unroll::run },
     Pass { name: "runroll", run: runroll::run },
     Pass { name: "loop_vectorize", run: vectorize::run },
+    Pass { name: "loop_unswitch", run: unswitch::run },
     Pass { name: "slp", run: slp::run },
     Pass { name: "slp_pairs", run: slp::run_pairs },
     Pass { name: "loop_idiom", run: idiom::run },
@@ -307,7 +309,7 @@ impl Requirement {
             // coiv also simplifies block parameters on acyclic paths.
             "coiv" => Self::ParamPair,
             // Loop-only passes: skipped immediately on acyclic functions.
-            "deadloop" | "peel" | "licm" | "loop_loads" | "unroll" | "runroll" | "loop_vectorize"
+            "deadloop" | "peel" | "licm" | "loop_loads" | "unroll" | "runroll" | "loop_vectorize" | "loop_unswitch"
             | "loop_idiom" | "rotate" | "promote" | "bump" | "field_cursor" | "rewalk" | "modiv" => Self::Loop,
             "heap2stack" => Self::HasAllocDealloc,
             "heapfwd" => Self::HasAllocMemOp,
@@ -493,6 +495,7 @@ pub fn pipeline_late(level: OptLevel) -> &'static [&'static str] {
             // pipeline. Thread them before if-conversion obscures the loop
             // shape that the vectorizer recognizes.
             "jump_thread",
+            "loop_unswitch",
             "ifconv",
             "dce",
             "cfg_simplify",
@@ -547,6 +550,7 @@ pub fn pipeline_late(level: OptLevel) -> &'static [&'static str] {
             // pipeline. Thread them before if-conversion obscures the loop
             // shape that the vectorizer recognizes.
             "jump_thread",
+            "loop_unswitch",
             "ifconv",
             "dce",
             "cfg_simplify",
@@ -827,7 +831,7 @@ pub(crate) fn pipeline_indices(level: OptLevel) -> (&'static [usize], &'static [
 /// ([`InlinePolicy::size_level`] above 0), where a smaller binary is the
 /// point (wasm32 modules most of all, whose `memcmp`/`memory.copy` are a
 /// call or one instruction).
-pub const SIZE_SKIPPED: &[&str] = &["peel", "tagsplit", "branch_dup", "slice_cmp", "small_copy"];
+pub const SIZE_SKIPPED: &[&str] = &["peel", "tagsplit", "branch_dup", "slice_cmp", "small_copy", "loop_unswitch"];
 
 /// [`pipeline_early`] or [`pipeline_late`] for a size level: without
 /// [`SIZE_SKIPPED`] when it is above 0.
