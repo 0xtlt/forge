@@ -1308,6 +1308,155 @@ fn count_func_refs(body: &[u8], num_imports: u32, freq: &mut [u32]) -> Option<()
     Some(())
 }
 
+/// Verify that a function body decodes cleanly and no `br`, `br_if`, or
+/// `br_table` targets an `if` label. Binaryen 129's `IRBuilder` leaves an
+/// `if ... else ... end` targeted by a branch with an unset `end` span (`0`)
+/// when wrapping it in a labeled block, aborting `wasm-opt --debuginfo` once
+/// two such `if`s exist in a module (and `walrus` / `wasm-bindgen --keep-debug`
+/// materializes empty `else` arms on `if ... end`).
+#[cfg(test)]
+pub(crate) fn check_no_branch_to_if(body: &[u8]) -> Result<(), String> {
+    let mut r = Reader { b: body, p: 0 };
+    let groups = r.u32()?;
+    for _ in 0..groups {
+        r.u32()?;
+        let t = r.byte()?;
+        if !is_valtype(t) {
+            return Err(format!("invalid local valtype 0x{t:02x}"));
+        }
+    }
+    macro_rules! skip_memarg {
+        () => {{
+            let align = r.u32()?;
+            if align & 0x40 != 0 {
+                r.u32()?;
+            }
+            r.u64()?;
+        }};
+    }
+    // Control-flow stack: `0x00` = function body, `0x02` = block, `0x03` = loop, `0x04` = if.
+    let mut stack: Vec<(u8, usize)> = vec![(0x00, 0)];
+    let check_target = |stack: &[(u8, usize)], op_name: &str, op_off: usize, depth: u32| -> Result<(), String> {
+        let Some(idx) = stack.len().checked_sub(1 + depth as usize) else {
+            return Err(format!("{op_name} {depth} at offset {op_off} exceeds label stack depth {}", stack.len()));
+        };
+        if stack[idx].0 == 0x04 {
+            return Err(format!(
+                "{op_name} {depth} at offset {op_off} targets `if` opened at offset {}",
+                stack[idx].1
+            ));
+        }
+        Ok(())
+    };
+    while !r.done() {
+        let off = r.p;
+        let op = r.byte()?;
+        match op {
+            0x00 | 0x01 | 0x05 | 0x0F | 0x1A | 0x1B | 0x45..=0xC4 | 0xD1 => {}
+            0x0B => {
+                stack.pop().ok_or_else(|| format!("unmatched `end` at offset {off}"))?;
+            }
+            0x02..=0x04 => {
+                let b = *body.get(r.p).ok_or_else(|| "truncated blocktype".to_string())?;
+                if b == 0x40 || is_valtype(b) {
+                    r.p += 1;
+                } else {
+                    r.sleb()?;
+                }
+                stack.push((op, off));
+            }
+            0x0C => {
+                let d = r.u32()?;
+                check_target(&stack, "br", off, d)?;
+            }
+            0x0D => {
+                let d = r.u32()?;
+                check_target(&stack, "br_if", off, d)?;
+            }
+            0x0E => {
+                let n = r.u32()?;
+                for _ in 0..=n {
+                    let d = r.u32()?;
+                    check_target(&stack, "br_table", off, d)?;
+                }
+            }
+            0x10 | 0x12 | 0x20..=0x26 | 0x3F | 0x40 | 0xD2 => {
+                r.u32()?;
+            }
+            0x11 | 0x13 => {
+                r.u32()?;
+                r.u32()?;
+            }
+            0x1C => {
+                let n = r.u32()?;
+                for _ in 0..n {
+                    r.byte()?;
+                }
+            }
+            0x28..=0x3E => skip_memarg!(),
+            0x41 | 0x42 => {
+                r.sleb()?;
+            }
+            0x43 => {
+                r.take(4)?;
+            }
+            0x44 => {
+                r.take(8)?;
+            }
+            0xD0 => {
+                r.byte()?;
+            }
+            0xFC => {
+                let sub = r.u32()?;
+                match sub {
+                    0..=7 => {}
+                    9 | 11 | 13 | 15..=17 => {
+                        r.u32()?;
+                    }
+                    8 | 10 | 12 | 14 => {
+                        r.u32()?;
+                        r.u32()?;
+                    }
+                    _ => return Err(format!("unknown 0xFC subopcode {sub}")),
+                }
+            }
+            0xFD => {
+                let sub = r.u32()?;
+                match sub {
+                    0..=11 | 92 | 93 => skip_memarg!(),
+                    12 | 13 => {
+                        r.take(16)?;
+                    }
+                    21..=34 => {
+                        r.byte()?;
+                    }
+                    84..=91 => {
+                        skip_memarg!();
+                        r.byte()?;
+                    }
+                    14..=20 | 35..=83 | 94..=0x113 => {}
+                    _ => return Err(format!("unknown 0xFD subopcode {sub}")),
+                }
+            }
+            0xFE => {
+                let sub = r.u32()?;
+                match sub {
+                    0x03 => {
+                        r.byte()?;
+                    }
+                    0x00..=0x02 | 0x10..=0x4E => skip_memarg!(),
+                    _ => return Err(format!("unknown 0xFE subopcode {sub}")),
+                }
+            }
+            _ => return Err(format!("unknown opcode 0x{op:02x} at offset {off}")),
+        }
+    }
+    if !stack.is_empty() {
+        return Err(format!("unclosed control frames at end of body: {stack:?}"));
+    }
+    Ok(())
+}
+
 struct Reader<'a> {
     b: &'a [u8],
     p: usize,
