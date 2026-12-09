@@ -618,6 +618,32 @@ fn used_data_survives_text_wire_and_merge() {
 }
 
 #[test]
+fn symbol_references_name_the_kind_when_a_function_and_data_share_a_name() {
+    // Functions and data have separate name spaces: a merged whole program
+    // can hold a static and a function with one linker name. A bare `@x`
+    // means the function, so a text round trip must say `data @x` for the
+    // static instead of silently retargeting its relocations.
+    let mut m = Module::new();
+    let f = m.declare_func("x", Signature::new(&[Type::I64], &[]), Linkage::Local);
+    let d = m.declare_data("x", Linkage::Local, DataKind::ReadOnly);
+    m.decls.define_data(
+        d,
+        8,
+        vec![0; 16],
+        vec![
+            DataReloc { offset: 0, target: Symbol::Data(d), addend: 3 },
+            DataReloc { offset: 8, target: Symbol::Func(f), addend: -4 },
+        ],
+    );
+    verify_module(&m).unwrap();
+    let text = module_to_string(&m);
+    assert!(text.contains("reloc 0 data @x+3"), "{text}");
+    assert!(text.contains("reloc 8 func @x-4"), "{text}");
+    let back = parse_module(&text).unwrap();
+    assert_eq!(back.decls.data(back.decls.data_by_name("x").unwrap()).relocs, m.decls.data(d).relocs);
+}
+
+#[test]
 fn wasm_simd_survives_text_wire_merge_and_cache_keys() {
     let source = "ptr32\nwasm_simd\nfunc @f() export {\nblock0:\n  return\n}\n";
     let m = parse_module(source).unwrap();

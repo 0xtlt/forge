@@ -717,8 +717,7 @@ pub fn parse_module(src: &str) -> Result<Module, ParseError> {
             if zeroed || bytes.len().saturating_sub(offset as usize) < m.decls.ptr_bytes() as usize {
                 return p.err("relocation has no initialized pointer-sized slot");
             }
-            let name = p.sym()?;
-            let target = lookup_sym(&m, name).map_or_else(|| p.err(format!("unknown symbol @{name}")), Ok)?;
+            let target = symbol_ref(&mut p, &m.decls)?;
             let addend = p.offset()?;
             relocs.push(DataReloc { offset, target, addend });
         }
@@ -758,11 +757,37 @@ pub fn parse_module(src: &str) -> Result<Module, ParseError> {
     Ok(m)
 }
 
-fn lookup_sym(m: &Module, name: &str) -> Option<Symbol> {
-    if let Some(f) = m.decls.func_by_name(name) {
+/// Parses a symbol reference: `@name`, or `data @name` / `func @name` when
+/// a function and a data object share the name. Functions and data have
+/// separate name spaces (a merged whole program can hold both), so the bare
+/// form keeps meaning the function, and the printer writes the kind when
+/// that would be wrong.
+fn symbol_ref(p: &mut P<'_>, decls: &ModuleDecls) -> R<Symbol> {
+    enum Kind {
+        Func,
+        Data,
+    }
+    let kind = if p.eat_ident("data") {
+        Some(Kind::Data)
+    } else if p.eat_ident("func") {
+        Some(Kind::Func)
+    } else {
+        None
+    };
+    let name = p.sym()?;
+    let found = match kind {
+        Some(Kind::Data) => decls.data_by_name(name).map(Symbol::Data),
+        Some(Kind::Func) => decls.func_by_name(name).map(Symbol::Func),
+        None => lookup_sym(decls, name),
+    };
+    found.map_or_else(|| p.err(format!("unknown symbol @{name}")), Ok)
+}
+
+fn lookup_sym(decls: &ModuleDecls, name: &str) -> Option<Symbol> {
+    if let Some(f) = decls.func_by_name(name) {
         return Some(Symbol::Func(f));
     }
-    m.decls.data_by_name(name).map(Symbol::Data)
+    decls.data_by_name(name).map(Symbol::Data)
 }
 
 /// The names of a body (slices of the source).
@@ -1083,13 +1108,7 @@ fn parse_inst<'a>(p: &mut P<'a>, f: &mut Function, cx: &mut FnCtx<'a>, decls: &M
         let s = p.ident()?;
         AtomicOrdering::ALL.iter().copied().find(|o| o.name() == s).map_or_else(|| p.err("bad ordering"), Ok)
     };
-    let symref = |p: &mut P<'_>| -> R<Symbol> {
-        let name = p.sym()?;
-        if let Some(fid) = decls.func_by_name(name) {
-            return Ok(Symbol::Func(fid));
-        }
-        decls.data_by_name(name).map(Symbol::Data).map_or_else(|| p.err(format!("unknown symbol @{name}")), Ok)
-    };
+    let symref = |p: &mut P<'_>| -> R<Symbol> { symbol_ref(p, decls) };
 
     if let Some(shape) = suffix.and_then(VecShape::from_name) {
         let lane_u8 = |p: &mut P<'_>| -> R<u8> {
