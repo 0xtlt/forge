@@ -595,6 +595,13 @@ fn emit_hex8(
     b.switch_to_block(done_blk);
 }
 
+/// Number of `u64` counters snapshotted per stack chunk during profile flush
+/// (`512 * 8 = 4096` bytes). Each chunk is snapshotted once into stack memory,
+/// folded into the FNV-1a trailer checksum, and written from that same stack
+/// buffer so concurrent threads mutating live counters during process teardown
+/// can never cause a checksum mismatch.
+const PGO_FLUSH_CHUNK_COUNTERS: u32 = 512;
+
 /// Emits the self-contained zero-LLVM `.fprof` flush function and process-exit
 /// registration hook directly into `module`.
 #[allow(clippy::too_many_arguments)]
@@ -685,6 +692,7 @@ fn emit_pgo_runtime(
     let slot_tmp = func.create_stack_slot(1024, 8);
     let slot_fname = func.create_stack_slot(64, 8);
     let slot_trailer = func.create_stack_slot(16, 8);
+    let slot_chunk = (total_counters > 0).then(|| func.create_stack_slot(PGO_FLUSH_CHUNK_COUNTERS * 8, 8));
 
     let mut ssa = SsaState::default();
     {
@@ -708,14 +716,11 @@ fn emit_pgo_runtime(
         let dir_finish = b.create_block();
         let pos_p = b.func.append_block_param(dir_finish, ptr_ty);
         let write_profile = b.create_block();
-        let hash_loop = b.create_block();
-        let h_idx_p = b.func.append_block_param(hash_loop, ptr_ty);
-        let h_val_p = b.func.append_block_param(hash_loop, Type::I64);
-        let hash_body = b.create_block();
-        let hash_done = b.create_block();
-        let final_h_p = b.func.append_block_param(hash_done, Type::I64);
         let do_write = b.create_block();
         let fp_p = b.func.append_block_param(do_write, ptr_ty);
+        let write_trailer = b.create_block();
+        let final_h_p = b.func.append_block_param(write_trailer, Type::I64);
+        let close_and_fail = b.create_block();
         let do_rename = b.create_block();
         let write_fail = b.create_block();
         let done = b.create_block();
@@ -851,36 +856,8 @@ fn emit_pgo_runtime(
         b.memop(MemOpKind::Copy, tp_name_dst, fname_base, len41);
         b.jump(write_profile, &[]);
 
-        // write_profile: compute FNV-1a 64-bit checksum over counters[0..total_counters]
+        // write_profile: open temp file before snapshotting counters.
         b.switch_to_block(write_profile);
-        let cnt_base = b.symbol_addr(Symbol::Data(counters_data), 0);
-        let init_i = b.iconst(ptr_ty, 0);
-        let init_h = b.iconst(Type::I64, FNV1A_OFFSET_BASIS as i64);
-        b.jump(hash_loop, &[init_i, init_h]);
-
-        b.switch_to_block(hash_loop);
-        let total_c = b.iconst(ptr_ty, i64::from(total_counters));
-        let more = b.icmp(IntCC::Ult, h_idx_p, total_c);
-        b.brif(more, hash_body, &[], hash_done, &[h_val_p]);
-
-        b.switch_to_block(hash_body);
-        let three = b.iconst(ptr_ty, 3);
-        let byte_off = b.ishl(h_idx_p, three);
-        let c_ptr = b.iadd(cnt_base, byte_off);
-        let c_val = b.load(Type::I64, MemFlags::trusted(), c_ptr, 0);
-        let xored = b.bxor(h_val_p, c_val);
-        let prime = b.iconst(Type::I64, FNV1A_PRIME as i64);
-        let next_h = b.imul(xored, prime);
-        let next_idx = b.iadd_imm(h_idx_p, 1);
-        b.jump(hash_loop, &[next_idx, next_h]);
-
-        // hash_done: populate trailer and fopen(tmp_path, "wb")
-        b.switch_to_block(hash_done);
-        let tr_base = b.stack_addr(slot_trailer, 0);
-        b.store(MemFlags::trusted(), final_h_p, tr_base, 0);
-        let tr_magic = b.iconst(Type::I64, FPROF_TRAILER_MAGIC as i64);
-        b.store(MemFlags::trusted(), tr_magic, tr_base, 8);
-
         let tp_open = b.stack_addr(slot_tmp, 0);
         let wb_ptr = b.symbol_addr(Symbol::Data(d_wb), 0);
         let open_call = b.call(fn_fopen, &[tp_open, wb_ptr], &fopen_rets);
@@ -888,38 +865,100 @@ fn emit_pgo_runtime(
         let fp_ok = b.icmp_imm(IntCC::Ne, fp, 0);
         b.brif(fp_ok, do_write, &[fp], done, &[]);
 
-        // do_write: fwrite(meta), fwrite(counters), fwrite(trailer), fclose;
-        // only rename temp file into place if every fwrite wrote the expected count AND fclose == 0.
+        // do_write: write header+metadata, then stream counters in stack-snapshotted
+        // chunks so the exact bytes written to disk are the bytes folded into FNV-1a.
         b.switch_to_block(do_write);
         let meta_ptr = b.symbol_addr(Symbol::Data(meta_data), 0);
         let one_sz = b.iconst(ptr_ty, 1);
         let meta_sz = b.iconst(ptr_ty, meta_len as i64);
         let meta_call = b.call(fn_fwrite, &[meta_ptr, one_sz, meta_sz, fp_p], &fwrite_rets);
         let n_meta = b.func.first_result(meta_call);
-        let mut ok_writes = b.icmp(IntCC::Eq, n_meta, meta_sz);
+        let ok_meta = b.icmp(IntCC::Eq, n_meta, meta_sz);
+        let init_h = b.iconst(Type::I64, FNV1A_OFFSET_BASIS as i64);
 
-        if total_counters > 0 {
-            let cnt_ptr = b.symbol_addr(Symbol::Data(counters_data), 0);
+        if let Some(slot_chunk) = slot_chunk {
+            let chunk_loop = b.create_block();
+            let off_p = b.func.append_block_param(chunk_loop, ptr_ty);
+            let h_p = b.func.append_block_param(chunk_loop, Type::I64);
+            let chunk_body = b.create_block();
+            let snap_loop = b.create_block();
+            let j_p = b.func.append_block_param(snap_loop, ptr_ty);
+            let sh_p = b.func.append_block_param(snap_loop, Type::I64);
+            let snap_body = b.create_block();
+            let chunk_write = b.create_block();
+            let chunk_h_p = b.func.append_block_param(chunk_write, Type::I64);
+
+            let cnt_base = b.symbol_addr(Symbol::Data(counters_data), 0);
+            let chunk_base = b.stack_addr(slot_chunk, 0);
+            let total_c = b.iconst(ptr_ty, i64::from(total_counters));
+            let chunk_cap = b.iconst(ptr_ty, i64::from(PGO_FLUSH_CHUNK_COUNTERS));
             let eight_sz = b.iconst(ptr_ty, 8);
-            let ncnt = b.iconst(ptr_ty, i64::from(total_counters));
-            let cnt_call = b.call(fn_fwrite, &[cnt_ptr, eight_sz, ncnt, fp_p], &fwrite_rets);
+            let three = b.iconst(ptr_ty, 3);
+            let prime = b.iconst(Type::I64, FNV1A_PRIME as i64);
+            let init_off = b.iconst(ptr_ty, 0);
+            b.brif(ok_meta, chunk_loop, &[init_off, init_h], close_and_fail, &[]);
+
+            b.switch_to_block(chunk_loop);
+            let more_chunks = b.icmp(IntCC::Ult, off_p, total_c);
+            b.brif(more_chunks, chunk_body, &[], write_trailer, &[h_p]);
+
+            b.switch_to_block(chunk_body);
+            let rem = b.isub(total_c, off_p);
+            let is_full = b.icmp(IntCC::Uge, rem, chunk_cap);
+            let chunk_len = b.select(is_full, chunk_cap, rem);
+            let zero_j = b.iconst(ptr_ty, 0);
+            b.jump(snap_loop, &[zero_j, h_p]);
+
+            // Snapshot each live counter once into the stack chunk and fold that
+            // exact value into the running FNV-1a checksum.
+            b.switch_to_block(snap_loop);
+            let more_j = b.icmp(IntCC::Ult, j_p, chunk_len);
+            b.brif(more_j, snap_body, &[], chunk_write, &[sh_p]);
+
+            b.switch_to_block(snap_body);
+            let idx = b.iadd(off_p, j_p);
+            let byte_off = b.ishl(idx, three);
+            let c_ptr = b.iadd(cnt_base, byte_off);
+            let c_val = b.atomic_load(Type::I64, AtomicOrdering::Relaxed, c_ptr);
+            let buf_off = b.ishl(j_p, three);
+            let buf_ptr = b.iadd(chunk_base, buf_off);
+            b.store(MemFlags::trusted(), c_val, buf_ptr, 0);
+            let xored = b.bxor(sh_p, c_val);
+            let next_h = b.imul(xored, prime);
+            let next_j = b.iadd_imm(j_p, 1);
+            b.jump(snap_loop, &[next_j, next_h]);
+
+            b.switch_to_block(chunk_write);
+            let cnt_call = b.call(fn_fwrite, &[chunk_base, eight_sz, chunk_len, fp_p], &fwrite_rets);
             let n_cnt = b.func.first_result(cnt_call);
-            let ok_cnt = b.icmp(IntCC::Eq, n_cnt, ncnt);
-            ok_writes = b.band(ok_writes, ok_cnt);
+            let ok_cnt = b.icmp(IntCC::Eq, n_cnt, chunk_len);
+            let next_off = b.iadd(off_p, chunk_len);
+            b.brif(ok_cnt, chunk_loop, &[next_off, chunk_h_p], close_and_fail, &[]);
+        } else {
+            b.brif(ok_meta, write_trailer, &[init_h], close_and_fail, &[]);
         }
 
-        let tr_ptr = b.stack_addr(slot_trailer, 0);
+        // write_trailer: emit FNV-1a trailer + magic and close; only rename into place
+        // if every fwrite succeeded AND fclose == 0.
+        b.switch_to_block(write_trailer);
+        let tr_base = b.stack_addr(slot_trailer, 0);
+        b.store(MemFlags::trusted(), final_h_p, tr_base, 0);
+        let tr_magic = b.iconst(Type::I64, FPROF_TRAILER_MAGIC as i64);
+        b.store(MemFlags::trusted(), tr_magic, tr_base, 8);
         let sixteen_sz = b.iconst(ptr_ty, 16);
-        let tr_call = b.call(fn_fwrite, &[tr_ptr, one_sz, sixteen_sz, fp_p], &fwrite_rets);
+        let tr_call = b.call(fn_fwrite, &[tr_base, one_sz, sixteen_sz, fp_p], &fwrite_rets);
         let n_tr = b.func.first_result(tr_call);
         let ok_tr = b.icmp(IntCC::Eq, n_tr, sixteen_sz);
-        ok_writes = b.band(ok_writes, ok_tr);
 
         let close_call = b.call(fn_fclose, &[fp_p], &fclose_rets);
         let close_res = b.func.first_result(close_call);
         let ok_close = b.icmp_imm(IntCC::Eq, close_res, 0);
-        let ok_all = b.band(ok_writes, ok_close);
+        let ok_all = b.band(ok_tr, ok_close);
         b.brif(ok_all, do_rename, &[], write_fail, &[]);
+
+        b.switch_to_block(close_and_fail);
+        b.call(fn_fclose, &[fp_p], &fclose_rets);
+        b.jump(write_fail, &[]);
 
         b.switch_to_block(do_rename);
         let tp_ren = b.stack_addr(slot_tmp, 0);
@@ -2344,5 +2383,100 @@ block3:
             1000,
             "merge block must resolve to 1000 after hot pred resolves, not 0 from cold pred"
         );
+    }
+
+    #[test]
+    fn emit_pgo_runtime_chunked_snapshot_verifies_across_boundaries() {
+        let counts = [
+            0u32,
+            1,
+            PGO_FLUSH_CHUNK_COUNTERS - 1,
+            PGO_FLUSH_CHUNK_COUNTERS,
+            PGO_FLUSH_CHUNK_COUNTERS + 1,
+            PGO_FLUSH_CHUNK_COUNTERS * 2,
+            PGO_FLUSH_CHUNK_COUNTERS * 2 + 17,
+        ];
+        for target in [PgoTarget::MachO, PgoTarget::Elf, PgoTarget::Coff] {
+            for &total_counters in &counts {
+                let mut m = Module::new();
+                let mod_hash = 0x1234_5678_9abc_def0 ^ u64::from(total_counters);
+                let tag = format!("{mod_hash:016x}");
+                let counters_data = m.declare_data(
+                    &format!("__forge_pgo_counters_{tag}"),
+                    Linkage::Local,
+                    DataKind::Zeroed,
+                );
+                m.decls.define_data(counters_data, 8, vec![0u8; (total_counters as usize) * 8], Vec::new());
+                let meta_blob = build_meta_blob(&[], total_counters);
+                let meta_len = meta_blob.len();
+                let meta_data = declare_local_rodata(&mut m, &format!("__forge_pgo_meta_{tag}"), meta_blob, 8);
+
+                emit_pgo_runtime(
+                    &mut m,
+                    target,
+                    mod_hash,
+                    "/tmp/pgo-chunk-test",
+                    meta_data,
+                    meta_len,
+                    counters_data,
+                    total_counters,
+                );
+                verify_module(&m).unwrap_or_else(|e| {
+                    panic!("pre-opt verify failed for target={target:?} counters={total_counters}: {e}")
+                });
+
+                let flush_id = m.decls.func_by_name(&format!("__forge_pgo_flush_{tag}")).unwrap();
+                let flush_fn = m.bodies[flush_id.index()].as_ref().unwrap();
+                let has_atomic_load = flush_fn
+                    .insts
+                    .iter()
+                    .any(|inst| matches!(inst, InstData::AtomicLoad { order: AtomicOrdering::Relaxed, .. }));
+                assert_eq!(
+                    has_atomic_load,
+                    total_counters > 0,
+                    "expected relaxed atomic counter snapshot load iff total_counters > 0"
+                );
+                // Ensure `fwrite` never directly receives the live `counters_data` symbol address.
+                let cnt_sym_vals: Vec<Value> = flush_fn
+                    .insts
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(idx, inst)| match inst {
+                        InstData::SymbolAddr { sym: Symbol::Data(d), .. } if *d == counters_data => {
+                            Some(flush_fn.first_result(Inst::new(idx)))
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                let fwrite_id = m.decls.func_by_name("fwrite").unwrap();
+                for inst in &flush_fn.insts {
+                    if let InstData::Call { callee, args } = inst
+                        && *callee == fwrite_id
+                    {
+                        let arg_list = flush_fn.list(*args);
+                        assert!(
+                            !cnt_sym_vals.contains(&arg_list[0]),
+                            "fwrite must write from stack snapshot buffer, never live counters_data"
+                        );
+                    }
+                }
+
+                let triple = match target {
+                    PgoTarget::MachO => "aarch64-apple-darwin",
+                    PgoTarget::Elf => "x86_64-unknown-linux-gnu",
+                    PgoTarget::Coff => "x86_64-pc-windows-msvc",
+                };
+                crate::optimize_module_hooked_for_target(
+                    &mut m,
+                    crate::OptLevel::O3,
+                    None,
+                    triple,
+                    crate::InlinePolicy::Default,
+                );
+                verify_module(&m).unwrap_or_else(|e| {
+                    panic!("post-O3 verify failed for target={target:?} counters={total_counters}: {e}")
+                });
+            }
+        }
     }
 }
