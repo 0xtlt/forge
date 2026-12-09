@@ -635,6 +635,14 @@ impl<'a> Leb<'a> {
         }
         Ok(())
     }
+    /// A value or reference type: one byte, except `(ref null? ht)`, whose
+    /// heap type follows as an s33.
+    fn valtype(&mut self) -> Result<(), String> {
+        if matches!(self.u8()?, 0x63 | 0x64) {
+            self.uleb()?;
+        }
+        Ok(())
+    }
 }
 
 fn wasm_section_name(id: u8) -> &'static str {
@@ -703,12 +711,12 @@ fn wasm(data: &[u8]) -> Result<Binary, String> {
                             imported_funcs += 1;
                         }
                         1 => {
-                            s.u8()?;
+                            s.valtype()?;
                             s.limits()?;
                         }
                         2 => s.limits()?,
                         3 => {
-                            s.u8()?;
+                            s.valtype()?;
                             s.u8()?;
                         }
                         4 => {
@@ -887,5 +895,41 @@ mod tests {
         let sizes: Vec<u64> = bin.symbols.iter().map(|s| s.size).collect();
         assert_eq!(sizes, [2, 130]);
         assert_eq!(bin.sections.last().unwrap().kind, SectionKind::Code);
+    }
+
+    #[test]
+    fn wasm_imports_of_a_reference_type_are_read_whole() {
+        // A global and a table of `(ref null 0)`: 0x63 is followed by the
+        // heap type, an s33. Read as one byte, it becomes the next import.
+        let mut w = b"\0asm\x01\0\0\0".to_vec();
+        w.extend_from_slice(&[1, 4, 1, 0x60, 0, 0]); // type: 1 type, () -> ()
+        let imports: [&[u8]; 3] = [
+            &[3, b'e', b'n', b'v', 1, b'g', 3, 0x63, 0, 0], // global (ref null 0), immutable
+            &[3, b'e', b'n', b'v', 1, b't', 1, 0x63, 0, 0, 1], // table (ref null 0), min 1
+            &[3, b'e', b'n', b'v', 1, b'f', 0, 0], // function, type 0
+        ];
+        let mut import = vec![imports.len() as u8];
+        for i in imports {
+            import.extend_from_slice(i);
+        }
+        w.push(2); // import section
+        w.extend_from_slice(&leb(import.len()));
+        w.extend_from_slice(&import);
+        w.extend_from_slice(&[3, 2, 1, 0]); // function: 1 function of type 0
+        w.extend_from_slice(&[10, 4, 1, 2, 0, 0x0b]); // code: 1 body (no locals, end)
+        // name: the defined function (index 1) is "named"
+        let mut name = vec![4];
+        name.extend_from_slice(b"name");
+        name.push(1); // subsection: function names
+        let mut sub = vec![1, 1, 5];
+        sub.extend_from_slice(b"named");
+        name.extend_from_slice(&leb(sub.len()));
+        name.extend_from_slice(&sub);
+        w.push(0);
+        w.extend_from_slice(&leb(name.len()));
+        w.extend_from_slice(&name);
+        let bin = parse(&w).unwrap();
+        let syms: Vec<(&str, u64)> = bin.symbols.iter().map(|s| (s.name.as_str(), s.size)).collect();
+        assert_eq!(syms, [("named", 2)]);
     }
 }
