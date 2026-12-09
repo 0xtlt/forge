@@ -132,6 +132,18 @@ fn vex256_prefix(code: &mut Vec<u8>, op: u16, pp: u8, reg: u8, first: u8, rm: u8
     code.push(op as u8);
 }
 
+/// 3-byte VEX (L=0) register-register form for GPR instructions (BMI1/BMI2).
+/// The high byte of `op` selects the map (`1` = 0F, `2` = 0F38, `3` = 0F3A)
+/// and the low byte is the opcode; `pp` is `0` = none, `1` = 66, `2` = F3,
+/// `3` = F2; `w` is VEX.W (`false` = 32-bit, `true` = 64-bit).
+pub fn vex_gpr_rr(code: &mut Vec<u8>, op: u16, pp: u8, w: bool, reg: u8, vvvv: u8, rm: u8) {
+    let map = (op >> 8) as u8;
+    debug_assert!(matches!(map, 1..=3) && pp <= 3 && reg < 16 && vvvv < 16 && rm < 16);
+    let b1 = ((!reg & 8) << 4) | 0x40 | ((!rm & 8) << 2) | map;
+    let b2 = ((w as u8) << 7) | ((!vvvv & 15) << 3) | pp;
+    code.extend_from_slice(&[0xc4, b1, b2, op as u8, 0xc0 | ((reg & 7) << 3) | (rm & 7)]);
+}
+
 /// `[index << shift + disp32]` without a base register (for `lea`).
 pub fn rm_index_only(code: &mut Vec<u8>, w: bool, opc: u32, reg: u8, index: u8, shift: u8, disp: i32) {
     let rex = 0x40 | (w as u8) << 3 | (reg >> 3) << 2 | (index >> 3) << 1;

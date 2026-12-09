@@ -1482,6 +1482,7 @@ fn is_pure_def(mi: &MInst) -> bool {
         MInst::Alu { flags, .. } | MInst::AluImm { flags, .. } => !flags,
         MInst::Mov { .. }
         | MInst::MovImm { .. }
+        | MInst::Bmi { .. }
         | MInst::Crc32 { .. }
         | MInst::Un { .. }
         | MInst::ShiftImm { .. }
@@ -1531,6 +1532,7 @@ fn unsigned_result(mi: MInst, widths: &[u32]) -> Option<(Reg, u32)> {
         MInst::AluImm { op: AluOp::And, sz: Sz::L | Sz::Q, rd, imm, .. } if imm >= 0 => (rd, 32 - imm.leading_zeros()),
         MInst::XmmToGpr { sz: Sz::W, rd, .. } => (rd, 16),
         MInst::Alu { sz: Sz::L, rd, .. } | MInst::AluImm { sz: Sz::L, rd, .. } | MInst::AluMem { sz: Sz::L, rd, .. }
+        | MInst::Bmi { sz: Sz::L, rd, .. }
         | MInst::Crc32 { rd, .. }
         | MInst::ImulMemImm { sz: Sz::L, rd, .. } | MInst::Un { sz: Sz::L, rd, .. } | MInst::Lea { sz: Sz::L, rd, .. } | MInst::Ext { to: Sz::L, rd, .. }
         | MInst::XmmToGpr { sz: Sz::L, rd, .. } | MInst::CvtFToSi { isz: Sz::L, rd, .. } | MInst::VMovmsk { rd, .. } => (rd, 32),
@@ -4615,6 +4617,16 @@ impl Emitter<'_> {
                         self.mov_ri(R11H, bits as u64);
                         self.cmov(Sz::L, Cc::E, d, R11H);
                     }
+                }
+            }
+            MInst::Bmi { op, sz, rd, rn, rm } => {
+                let (d, n, m) = (h(rd), h(rn), h(rm));
+                let w = sz == Sz::Q;
+                match op {
+                    BmiOp::Bextr => enc::vex_gpr_rr(self.code, 0x02F7, 0, w, d, m, n),
+                    BmiOp::Bzhi => enc::vex_gpr_rr(self.code, 0x02F5, 0, w, d, m, n),
+                    BmiOp::Pdep => enc::vex_gpr_rr(self.code, 0x02F5, 3, w, d, n, m),
+                    BmiOp::Pext => enc::vex_gpr_rr(self.code, 0x02F5, 2, w, d, n, m),
                 }
             }
             MInst::Crc32 { sz, rd, rn, rm } => {

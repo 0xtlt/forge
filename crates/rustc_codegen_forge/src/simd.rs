@@ -317,6 +317,11 @@ fn is_x86_64(fx: &FunctionCx<'_, '_, '_>) -> bool {
     fx.tcx.sess.target.arch == rustc_target::spec::Arch::X86_64
 }
 
+fn has_x86_feature(fx: &FunctionCx<'_, '_, '_>, feat: &str) -> bool {
+    is_x86_64(fx)
+        && fx.tcx.asm_target_features(fx.instance.def_id()).iter().any(|f| f.as_str() == feat)
+}
+
 fn is_aarch64(fx: &FunctionCx<'_, '_, '_>) -> bool {
     fx.tcx.sess.target.arch == rustc_target::spec::Arch::AArch64
 }
@@ -4586,15 +4591,24 @@ fn codegen_x86_intrinsic_call<'tcx>(
         return;
     }
     let packed = match base {
-        "pshuf.b" => Some("__forge_x86_pshufb"),
-        "pmulhu.w" => Some("__forge_x86_pmulhuw"),
-        "pmulh.w" => Some("__forge_x86_pmulhw"),
+        "pshuf.b" => Some(("__forge_x86_pshufb", true)),
+        "pmulhu.w" => Some(("__forge_x86_pmulhuw", true)),
+        "pmulh.w" => Some(("__forge_x86_pmulhw", true)),
+        "psign.b" => Some(("__forge_x86_psignb", false)),
+        "psign.w" => Some(("__forge_x86_psignw", false)),
+        "psign.d" => Some(("__forge_x86_psignd", false)),
+        "pmadd.ub.sw" => Some(("__forge_x86_pmaddubsw", false)),
+        "pmul.hr.sw" => Some(("__forge_x86_pmulhrsw", false)),
+        "packusdw" => Some(("__forge_x86_packusdw", false)),
         _ => None,
     };
-    if let Some(instruction) = packed && matches!(ret.layout().size.bytes(), 16 | 32) {
+    if is_x86_64(fx)
+        && let Some((instruction, has_avx2)) = packed
+        && matches!(ret.layout().size.bytes(), 16 | 32)
+    {
         // AVX2 applies these operations independently to each 128-bit half.
         let (x, y) = (op(fx, 0), op(fx, 1));
-        if ret.layout().size.bytes() == 32 && win_avx2(fx) {
+        if has_avx2 && ret.layout().size.bytes() == 32 && win_avx2(fx) {
             avx2_binary(fx, &format!("__forge_x86_avx2_{}", &instruction["__forge_x86_".len()..]), x, y, ret);
             return;
         }
@@ -4872,6 +4886,12 @@ fn codegen_x86_intrinsic_call<'tcx>(
         // r[0] = min of the eight u16 lanes, r[1] = its lowest index, rest 0.
         "phminposuw" => {
             let x = op(fx, 0);
+            if is_x86_64(fx) && ret.layout().size.bytes() == 16 {
+                let a = x.load_scalar(fx);
+                let r = fx.lib_call("__forge_x86_phminposuw", &[Type::V128], &[Type::V128], &[a])[0];
+                ret.write_cvalue(fx, CValue::by_val(r, ret.layout()));
+                return;
+            }
             let l = lanes(fx, x.layout().ty);
             let px = mem(fx, x);
             let d = dest(fx, ret);
@@ -4958,6 +4978,27 @@ fn codegen_x86_intrinsic_call<'tcx>(
             let (x, y) = (op(fx, 0), op(fx, 1));
             let control = op(fx, 2).load_scalar(fx);
             let imm = const_int_operand(fx.bcx.func, control);
+            if is_x86_64(fx)
+                && let Some(imm) = imm
+                && matches!(ret.layout().size.bytes(), 16 | 32)
+            {
+                let args_ty = &[Type::V128, Type::V128];
+                if ret.layout().size.bytes() == 16 {
+                    let (a, b) = (x.load_scalar(fx), y.load_scalar(fx));
+                    let name = format!("__forge_x86_mpsadbw_{}", (imm as u8) & 7);
+                    let r = fx.lib_call(&name, args_ty, &[Type::V128], &[a, b])[0];
+                    ret.write_cvalue(fx, CValue::by_val(r, ret.layout()));
+                } else {
+                    let (a, b) = (load_chunks(fx, x, 2), load_chunks(fx, y, 2));
+                    let v: Vec<_> = a.into_iter().zip(b).enumerate().map(|(half, (a, b))| {
+                        let m = ((imm as u64) >> (3 * half)) & 7;
+                        let name = format!("__forge_x86_mpsadbw_{m}");
+                        fx.lib_call(&name, args_ty, &[Type::V128], &[a, b])[0]
+                    }).collect();
+                    store_chunks(fx, ret, &v);
+                }
+                return;
+            }
             let (px, py) = (mem(fx, x), mem(fx, y));
             let d = dest(fx, ret);
             for half in 0..ret.layout().size.bytes() as i64 / 16 {
@@ -4995,11 +5036,21 @@ fn codegen_x86_intrinsic_call<'tcx>(
         // LDDQU (`sse3.ldu.dq`, `avx.ldu.dq.256`): an unaligned load.
         "ldu.dq" => {
             let addr = op(fx, 0).load_scalar(fx);
-            let d = dest(fx, ret);
-            let dst = d.ptr.get_addr(fx);
-            let len = fx.bcx.iconst(fx.ptr_ty(), ret.layout().size.bytes() as i64);
-            fx.bcx.memop(forge_ir::MemOpKind::Copy, dst, addr, len);
-            finish_dest(fx, d);
+            let bytes = ret.layout().size.bytes();
+            if bytes == 16 {
+                let v = fx.bcx.load(Type::V128, MemFlags::default(), addr, 0);
+                ret.write_cvalue(fx, CValue::by_val(v, ret.layout()));
+            } else if bytes == 32 {
+                let lo = fx.bcx.load(Type::V128, MemFlags::default(), addr, 0);
+                let hi = fx.bcx.load(Type::V128, MemFlags::default(), addr, 16);
+                store_chunks(fx, ret, &[lo, hi]);
+            } else {
+                let d = dest(fx, ret);
+                let dst = d.ptr.get_addr(fx);
+                let len = fx.bcx.iconst(fx.ptr_ty(), bytes as i64);
+                fx.bcx.memop(forge_ir::MemOpKind::Copy, dst, addr, len);
+                finish_dest(fx, d);
+            }
         }
         // LDMXCSR: loads the SSE control/status register from a 32-bit memory operand.
         "ldmxcsr" if feature == "sse" => {
@@ -5056,6 +5107,13 @@ fn codegen_x86_intrinsic_call<'tcx>(
             let x = op(fx, 0).load_scalar(fx);
             let ctl = op(fx, 1).load_scalar(fx);
             let ty = fx.bcx.ty(x);
+            if has_x86_feature(fx, "bmi1") && matches!(ty, Type::I32 | Type::I64) {
+                let ctl = if fx.bcx.ty(ctl) == ty { ctl } else { fx.bcx.int_cast(ctl, ty, false) };
+                let name = if ty == Type::I64 { "__forge_x86_bextr_64" } else { "__forge_x86_bextr_32" };
+                let r = fx.lib_call(name, &[ty, ty], &[ty], &[x, ctl])[0];
+                ret.write_cvalue(fx, CValue::by_val(r, ret.layout()));
+                return;
+            }
             let width = i64::from(ty.bits());
             let start = fx.bcx.band_imm(ctl, 0xFF);
             let eight = fx.bcx.iconst(ty, 8);
@@ -5072,6 +5130,14 @@ fn codegen_x86_intrinsic_call<'tcx>(
         "bzhi.32" | "bzhi.64" => {
             let x = op(fx, 0).load_scalar(fx);
             let idx = op(fx, 1).load_scalar(fx);
+            let ty = fx.bcx.ty(x);
+            if has_x86_feature(fx, "bmi2") && matches!(ty, Type::I32 | Type::I64) {
+                let idx = if fx.bcx.ty(idx) == ty { idx } else { fx.bcx.int_cast(idx, ty, false) };
+                let name = if ty == Type::I64 { "__forge_x86_bzhi_64" } else { "__forge_x86_bzhi_32" };
+                let r = fx.lib_call(name, &[ty, ty], &[ty], &[x, idx])[0];
+                ret.write_cvalue(fx, CValue::by_val(r, ret.layout()));
+                return;
+            }
             let n = fx.bcx.band_imm(idx, 0xFF);
             let r = low_bits(fx, x, n);
             ret.write_cvalue(fx, CValue::by_val(r, ret.layout()));
@@ -5084,6 +5150,18 @@ fn codegen_x86_intrinsic_call<'tcx>(
             let mask = op(fx, 1).load_scalar(fx);
             let ty = fx.bcx.ty(x);
             let deposit = base.starts_with("pdep");
+            if has_x86_feature(fx, "bmi2") && matches!(ty, Type::I32 | Type::I64) {
+                let mask = if fx.bcx.ty(mask) == ty { mask } else { fx.bcx.int_cast(mask, ty, false) };
+                let name = match (deposit, ty == Type::I64) {
+                    (true, false) => "__forge_x86_pdep_32",
+                    (true, true) => "__forge_x86_pdep_64",
+                    (false, false) => "__forge_x86_pext_32",
+                    (false, true) => "__forge_x86_pext_64",
+                };
+                let r = fx.lib_call(name, &[ty, ty], &[ty], &[x, mask])[0];
+                ret.write_cvalue(fx, CValue::by_val(r, ret.layout()));
+                return;
+            }
             let head = fx.bcx.create_block();
             let i = fx.bcx.append_block_param(head, ty);
             let acc = fx.bcx.append_block_param(head, ty);
@@ -5116,9 +5194,33 @@ fn codegen_x86_intrinsic_call<'tcx>(
             let scalar = matches!(base, "round.ss" | "round.sd");
             let (x, src, imm) = if scalar { (op(fx, 0), op(fx, 1), op(fx, 2)) } else { (op(fx, 0), op(fx, 0), op(fx, 1)) };
             let imm = imm.load_scalar(fx);
+            let imm_const = const_int_operand(fx.bcx.func, imm);
+            if is_x86_64(fx)
+                && let Some(c) = imm_const
+                && (ret.layout().size.bytes() == 16 || (!scalar && ret.layout().size.bytes() == 32))
+            {
+                let suffix = &base["round.".len()..];
+                let name = format!("__forge_x86_round{suffix}_{}", c as u8);
+                if scalar {
+                    let (a, b) = (x.load_scalar(fx), src.load_scalar(fx));
+                    let r = fx.lib_call(&name, &[Type::V128, Type::V128], &[Type::V128], &[a, b])[0];
+                    ret.write_cvalue(fx, CValue::by_val(r, ret.layout()));
+                } else if ret.layout().size.bytes() == 16 {
+                    let a = x.load_scalar(fx);
+                    let r = fx.lib_call(&name, &[Type::V128], &[Type::V128], &[a])[0];
+                    ret.write_cvalue(fx, CValue::by_val(r, ret.layout()));
+                } else {
+                    let a = load_chunks(fx, x, 2);
+                    let v: Vec<_> = a.into_iter().map(|a| {
+                        fx.lib_call(&name, &[Type::V128], &[Type::V128], &[a])[0]
+                    }).collect();
+                    store_chunks(fx, ret, &v);
+                }
+                return;
+            }
             let imm = fx.bcx.int_cast(imm, Type::I32, false);
             // Mode index 0..4 into `modes`; with imm[2] set, 0 (nearest even).
-            let mode = match const_int_operand(fx.bcx.func, imm) {
+            let mode = match imm_const {
                 Some(i) => Err(if i & 4 != 0 { 0 } else { (i & 3) as usize }),
                 None => {
                     let low = fx.bcx.band_imm(imm, 3);
@@ -5176,6 +5278,16 @@ fn codegen_x86_intrinsic_call<'tcx>(
         "insertps" => {
             let (x, y) = (op(fx, 0), op(fx, 1));
             let imm = op(fx, 2).load_scalar(fx);
+            if is_x86_64(fx)
+                && let Some(c) = const_int_operand(fx.bcx.func, imm)
+                && ret.layout().size.bytes() == 16
+            {
+                let (a, b) = (x.load_scalar(fx), y.load_scalar(fx));
+                let name = format!("__forge_x86_insertps_{}", c as u8);
+                let r = fx.lib_call(&name, &[Type::V128, Type::V128], &[Type::V128], &[a, b])[0];
+                ret.write_cvalue(fx, CValue::by_val(r, ret.layout()));
+                return;
+            }
             let imm = fx.bcx.int_cast(imm, Type::I32, false);
             let l = lanes(fx, x.layout().ty);
             let (px, py) = (mem(fx, x), mem(fx, y));
@@ -5210,6 +5322,26 @@ fn codegen_x86_intrinsic_call<'tcx>(
         "dpps" | "dppd" | "dp.ps" => {
             let (x, y) = (op(fx, 0), op(fx, 1));
             let imm = op(fx, 2).load_scalar(fx);
+            if is_x86_64(fx)
+                && let Some(c) = const_int_operand(fx.bcx.func, imm)
+                && (ret.layout().size.bytes() == 16 || (base != "dppd" && ret.layout().size.bytes() == 32))
+            {
+                let helper = if base == "dppd" { "dppd" } else { "dpps" };
+                let name = format!("__forge_x86_{helper}_{}", c as u8);
+                let args_ty = &[Type::V128, Type::V128];
+                if ret.layout().size.bytes() == 16 {
+                    let (a, b) = (x.load_scalar(fx), y.load_scalar(fx));
+                    let r = fx.lib_call(&name, args_ty, &[Type::V128], &[a, b])[0];
+                    ret.write_cvalue(fx, CValue::by_val(r, ret.layout()));
+                } else {
+                    let (a, b) = (load_chunks(fx, x, 2), load_chunks(fx, y, 2));
+                    let v: Vec<_> = a.into_iter().zip(b).map(|(a, b)| {
+                        fx.lib_call(&name, args_ty, &[Type::V128], &[a, b])[0]
+                    }).collect();
+                    store_chunks(fx, ret, &v);
+                }
+                return;
+            }
             let imm = fx.bcx.int_cast(imm, Type::I32, false);
             let l = lanes(fx, x.layout().ty);
             let (px, py) = (mem(fx, x), mem(fx, y));
