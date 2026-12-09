@@ -378,8 +378,9 @@ pub(crate) fn same_flag_name(actual: &str, canonical_dash: &str) -> bool {
 
 const LONG_WITH_VALUE: &[&str] = &[
     "--cfg", "--check-cfg", "--crate-name", "--crate-type", "--edition", "--emit", "--print", "--extern", "--sysroot",
-    "--error-format", "--json", "--color", "--diagnostic-width", "--remap-path-prefix", "--cap-lints", "--codegen",
-    "--out-dir", "--explain", "--target", "--allow", "--warn", "--deny", "--forbid", "--force-warn", "--env-set",
+    "--error-format", "--json", "--color", "--diagnostic-width", "--remap-path-prefix", "--remap-path-scope", "--cap-lints",
+    "--codegen", "--out-dir", "--explain", "--target", "--jobs", "--jobs-frontend", "--jobs-backend", "--allow", "--warn",
+    "--deny", "--forbid", "--force-warn", "--env-set",
 ];
 
 impl<'a> Invocation<'a> {
@@ -428,7 +429,7 @@ impl<'a> Invocation<'a> {
                 let (f, rest) = a.split_at_checked(2)?;
                 if !rest.is_empty() {
                     (f, rest)
-                } else if matches!(f, "-C" | "-Z" | "-L" | "-l" | "-A" | "-W" | "-D" | "-F" | "-o") {
+                } else if matches!(f, "-C" | "-Z" | "-L" | "-l" | "-A" | "-W" | "-D" | "-F" | "-o" | "-j") {
                     (f, args.next()?)
                 } else {
                     (f, "")
@@ -9923,6 +9924,27 @@ mod tests {
             let inv = parse_invocation(&cmd).expect(variant);
             assert_eq!(inv.extra_filename, "-abc", "{variant}");
             assert_eq!(inv.output_stem(), "foo-abc", "{variant}");
+        }
+    }
+
+    /// rustc options with a separate value: the value is not the input
+    /// file, and both spellings name the same option in the key.
+    #[test]
+    fn an_options_separate_value_is_not_the_crates_input() {
+        let f = Fixture::new("separate-value");
+        let base = f.cmdline();
+        for (flag, value, inline) in [
+            ("--remap-path-scope", "macro", "--remap-path-scope=macro"),
+            ("-j", "3", "-j3"),
+            ("--jobs", "3", "--jobs=3"),
+            ("--jobs-frontend", "3", "--jobs-frontend=3"),
+            ("--jobs-backend", "3", "--jobs-backend=3"),
+        ] {
+            let cmd = format!("{base} {flag} {value}");
+            let inv = parse_invocation(&cmd).unwrap_or_else(|| panic!("`{flag} {value}` is a compilation"));
+            assert!(inv.hashed.iter().any(|&(f, v)| f == flag && v == value), "`{flag} {value}` is in the key: {:?}", inv.hashed);
+            assert_ne!(f.key_of(&cmd), f.key_of(&format!("{base} {flag} other")), "`{flag}` changes the key");
+            assert_eq!(f.key_of(&cmd), f.key_of(&format!("{base} {inline}")), "`{flag} {value}` and `{inline}` agree");
         }
     }
 
