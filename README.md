@@ -179,6 +179,7 @@ These ship inside the one `forge` binary, so there is nothing else to install or
 | [Security](docs/security.md) | Store integrity and permissions, backend trust checks, stack protector, `forge audit` |
 | [Architecture](docs/architecture.md) | Crate map, the compilation pipeline, whole-program LTO, environment variables |
 | [Benchmarks](docs/benchmarks.md) | Method and results: Cargo vs MBX vs Forge, LLVM 23.1.5, `rustc` built by Forge |
+| [Official rustc tests](docs/rustc-tests.md) | Upstream `core`, `alloc`, `std`, and `rust-lang/rust` `tests/ui` pass rates and runner |
 | [Engineering notes](docs/engineering-notes.md) | The detailed design and measurement log (unwinding, debug info, Linux, Windows, store internals) |
 | [Scalar `f16`](docs/f16.md) | Half-precision support and how to validate it |
 
