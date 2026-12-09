@@ -510,7 +510,7 @@ impl<'a> P<'a> {
             } else if self.eat_ident("aggregate") {
                 let members = self.int()?;
                 let stride = self.int()?;
-                if !(1..=4).contains(&members) || !matches!(stride, 4 | 8 | 16) {
+                if !(1..=4).contains(&members) || !matches!(stride, 2 | 4 | 8 | 16) {
                     return self.err("invalid aggregate parameter layout");
                 }
                 p.purpose = ArgPurpose::Aggregate { members: members as u8, stride: stride as u8 };
