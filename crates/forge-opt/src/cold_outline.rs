@@ -12,6 +12,7 @@ use smallvec::SmallVec;
 struct Key {
     fp16: Option<bool>,
     stack_protector: StackProtector,
+    target_features: Option<Box<TargetFeatures>>,
     slots: Vec<StackSlotData>,
     insts: Vec<InstData>,
     values: Vec<ValueData>,
@@ -19,7 +20,7 @@ struct Key {
 }
 
 impl Key {
-    fn new(f: &Function, ignore_literals: bool) -> Self {
+    fn new(f: &Function, target_features: &Option<Box<TargetFeatures>>, ignore_literals: bool) -> Self {
         let insts = if ignore_literals {
             f.insts.iter().map(|&d| match d {
                 InstData::Iconst { ty, .. } => InstData::Iconst { ty, imm: 0 },
@@ -29,7 +30,7 @@ impl Key {
         } else {
             f.insts.clone()
         };
-        Self { fp16: f.aarch64_fp16, stack_protector: f.stack_protector, slots: f.slots.clone(), insts, values: f.values.clone(), pool: f.pool.clone() }
+        Self { fp16: f.aarch64_fp16, stack_protector: f.stack_protector, target_features: target_features.clone(), slots: f.slots.clone(), insts, values: f.values.clone(), pool: f.pool.clone() }
     }
 }
 
@@ -45,6 +46,7 @@ struct Site {
 
 struct Group {
     callee: FuncId,
+    target_features: Option<Box<TargetFeatures>>,
     body: Function,
     cost: usize,
     sites: Vec<Site>,
@@ -236,7 +238,7 @@ fn candidate(fid: FuncId, f: &Function, b: Block, call_pos: usize, callee: FuncI
     let returns = helper.make_list(&results);
     let ret = helper.make_inst(InstData::Return { args: returns }, &[]);
     helper.append_inst(entry, ret);
-    Some(Group { callee, body: helper, cost, sites: vec![Site { func: fid, block: b, start, call, args, literals: SmallVec::new(), private_slots }] })
+    Some(Group { callee, target_features: decls.func(fid).target_features.clone(), body: helper, cost, sites: vec![Site { func: fid, block: b, start, call, args, literals: SmallVec::new(), private_slots }] })
 }
 
 fn block_can_repeat(f: &Function, b: Block) -> bool {
@@ -420,7 +422,7 @@ pub fn run(m: &mut Module) -> bool {
     let mut seen = FxHashMap::<Key, usize>::default();
     for found in per_func {
         for group in found {
-            let key = Key::new(&group.body, false);
+            let key = Key::new(&group.body, &group.target_features, false);
             match seen.entry(key) {
                 std::collections::hash_map::Entry::Occupied(e) => groups[*e.get()].sites.extend(group.sites),
                 std::collections::hash_map::Entry::Vacant(e) => {
@@ -437,7 +439,7 @@ pub fn run(m: &mut Module) -> bool {
         if g.savings(g.sites.len(), 0) != 0 {
             selected.push(g);
         } else if g.body.sig.params.len() < MAX_ARGS {
-            let key = Key::new(&g.body, true);
+            let key = Key::new(&g.body, &g.target_features, true);
             let index = *seen.entry(key).or_insert_with(|| {
                 shapes.push(Vec::new());
                 shapes.len() - 1
@@ -473,6 +475,7 @@ pub fn run(m: &mut Module) -> bool {
         decl.inline = InlineHint::Never;
         decl.nounwind = nounwind;
         decl.noreturn = noreturn;
+        decl.target_features = g.target_features;
         g.body.name = name;
         m.define_func(id, g.body);
         for site in g.sites {
@@ -834,6 +837,42 @@ block2: cold
         let helper = m.defined_funcs().last().unwrap().1;
         assert_eq!(helper.aarch64_fp16, Some(false));
         assert_eq!(helper.num_live_insts(), 6);
+        forge_ir::verify::verify_module(&m).unwrap();
+    }
+
+    #[test]
+    fn distinct_target_features_do_not_share_outlined_cold_helpers() {
+        let mut src = String::from("decl @stop(i64) import noreturn\n");
+        for n in 0..4 {
+            src += &format!(r#"
+func @f{n}(i64, i8) -> i64 export {{
+block0(v0: i64, v1: i8):
+  brif v1, block1, block2
+block1:
+  return v0
+block2: cold
+  v2 = iconst.i64 3
+  v3 = iadd v0, v2
+  v4 = imul v3, v2
+  v5 = bxor v4, v2
+  call @stop(v5)
+  trap 1
+}}
+"#);
+        }
+        let mut m = forge_ir::parse::parse_module(&src).unwrap();
+        for n in 0..2 {
+            let id = m.decls.func_by_name(&format!("f{n}")).unwrap();
+            m.decls.funcs[id.index()].target_features = TargetFeatures::new(vec!["aes".into()]);
+        }
+        assert!(!run(&mut m), "2 sites per feature set is below the outlining threshold");
+        for n in 2..4 {
+            let id = m.decls.func_by_name(&format!("f{n}")).unwrap();
+            m.decls.funcs[id.index()].target_features = TargetFeatures::new(vec!["aes".into()]);
+        }
+        assert!(run(&mut m), "4 sites with matching target_features should outline");
+        let (helper_id, _) = m.defined_funcs().last().unwrap();
+        assert_eq!(m.decls.func(helper_id).target_features(), &["aes"]);
         forge_ir::verify::verify_module(&m).unwrap();
     }
 

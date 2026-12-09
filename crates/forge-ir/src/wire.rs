@@ -1139,8 +1139,16 @@ pub(crate) fn write_func_decl<const COUNT: bool>(w: &mut Writer<'_, COUNT>, d: &
         | ((d.noreturn as u8) << 3)
         | ((d.nounwind as u8) << 4)
         | ((d.drop_glue as u8) << 5)
+        | ((d.target_features.is_some() as u8) << 6)
         | ((d.wasm_import.is_some() as u8) << 7);
     w.u8(flags);
+    if let Some(tf) = &d.target_features {
+        let feats = tf.as_slice();
+        w.len(feats.len());
+        for feat in feats {
+            w.str(feat);
+        }
+    }
     if let Some(import) = &d.wasm_import {
         w.str(&import.module);
         w.str(&import.name);
@@ -1152,9 +1160,24 @@ pub(crate) fn read_func_decl(r: &mut Reader<'_>) -> io::Result<FuncDecl> {
     let sig = read_signature(r)?;
     let linkage = dec_linkage(r.u8()?)?;
     let flags = r.u8()?;
-    if flags & 0x40 != 0 {
-        return Err(invalid());
-    }
+    let target_features = if flags & 0x40 != 0 {
+        let (n, mut feats) = r.vec(2)?;
+        if n == 0 {
+            return Err(invalid());
+        }
+        for _ in 0..n {
+            let feat = r.string()?;
+            if !crate::TargetFeatures::is_valid_name(&feat)
+                || feats.last().is_some_and(|prev: &String| prev.as_str() >= feat.as_str())
+            {
+                return Err(invalid());
+            }
+            feats.push(feat);
+        }
+        Some(crate::TargetFeatures::from_sorted_unique(feats))
+    } else {
+        None
+    };
     let wasm_import = if flags & 0x80 != 0 {
         Some(Box::new(crate::WasmImport { module: r.string()?, name: r.string()? }))
     } else {
@@ -1171,6 +1194,7 @@ pub(crate) fn read_func_decl(r: &mut Reader<'_>) -> io::Result<FuncDecl> {
         drop_glue: (flags & 0x20) != 0,
         nocapture: 0,
         wasm_import,
+        target_features,
     })
 }
 

@@ -42,6 +42,13 @@ pub fn check_decls(d: &ModuleDecls) -> Result<(), String> {
     if let Some(name) = d.funcs.iter().map(|f| &f.name).chain(d.datas.iter().map(|d| &d.name)).find(|n| n.contains('\0')) {
         return Err(format!("symbol name {name:?} contains a NUL byte"));
     }
+    for func in &d.funcs {
+        if let Some(tf) = &func.target_features
+            && let Some(bad) = tf.as_slice().iter().find(|name| !TargetFeatures::is_valid_name(name))
+        {
+            return Err(format!("@{}: invalid target feature {bad:?}", func.name));
+        }
+    }
     if d.debug.as_ref().is_some_and(|dbg| dbg.funcs.iter().any(|f| f.func.index() >= nf)) {
         return Err("debug function out of range".into());
     }

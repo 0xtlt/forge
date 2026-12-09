@@ -254,6 +254,88 @@ pub struct FuncDecl {
     /// Explicit host import, independent of the linker symbol name.
     #[serde(skip)]
     pub wasm_import: Option<Box<WasmImport>>,
+    /// Per-function target features enabled beyond the compilation baseline
+    /// (`#[target_feature(enable = "...")]`), sorted and deduplicated.
+    /// A callee may be inlined into a caller only when every feature required
+    /// by the callee is also enabled on the caller.
+    #[serde(skip)]
+    pub target_features: Option<Box<TargetFeatures>>,
+}
+
+impl FuncDecl {
+    /// Target features required by this function beyond the baseline.
+    #[inline]
+    pub fn target_features(&self) -> &[String] {
+        self.target_features.as_deref().map_or(&[], TargetFeatures::as_slice)
+    }
+
+    /// True when every target feature required by `self` (as a callee) is also
+    /// enabled on `caller`, allowing `self` to be inlined into `caller`.
+    #[inline]
+    pub fn target_features_compatible_with(&self, caller: &FuncDecl) -> bool {
+        match (&self.target_features, &caller.target_features) {
+            (None, _) => true,
+            (Some(_), None) => false,
+            (Some(callee), Some(caller)) => callee.is_subset_of(caller),
+        }
+    }
+}
+
+/// Sorted, deduplicated set of per-function target features enabled beyond the
+/// module baseline (e.g. from `#[target_feature(enable = "...")]`).
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct TargetFeatures(Box<[String]>);
+
+impl TargetFeatures {
+    /// True for valid ASCII target-feature names (alphanumeric, `_`, `-`, `.`, `+`).
+    #[inline]
+    pub fn is_valid_name(name: &str) -> bool {
+        !name.is_empty()
+            && name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b'+'))
+    }
+
+    /// Builds a canonical (sorted, deduplicated) feature set. Returns `None` if
+    /// no non-empty features remain.
+    pub fn new(mut features: Vec<String>) -> Option<Box<Self>> {
+        features.retain(|f| !f.is_empty());
+        if features.is_empty() {
+            return None;
+        }
+        features.sort_unstable();
+        features.dedup();
+        Some(Box::new(Self(features.into_boxed_slice())))
+    }
+
+    pub(crate) fn from_sorted_unique(features: Vec<String>) -> Box<Self> {
+        debug_assert!(!features.is_empty());
+        debug_assert!(features.windows(2).all(|w| w[0] < w[1]));
+        Box::new(Self(features.into_boxed_slice()))
+    }
+
+    #[inline]
+    pub fn as_slice(&self) -> &[String] {
+        &self.0
+    }
+
+    /// True if every feature in `self` is also present in `other`.
+    pub fn is_subset_of(&self, other: &Self) -> bool {
+        if self.0.len() > other.0.len() {
+            return false;
+        }
+        let mut j = 0;
+        for f in &self.0 {
+            while j < other.0.len() && other.0[j].as_str() < f.as_str() {
+                j += 1;
+            }
+            if j == other.0.len() || other.0[j].as_str() != f.as_str() {
+                return false;
+            }
+            j += 1;
+        }
+        true
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -513,6 +595,7 @@ impl ModuleDecls {
             drop_glue: false,
             nocapture: 0,
             wasm_import: None,
+            target_features: None,
         });
         self.func_names.insert_unique_with_hash(hash, id.0);
         id
@@ -895,11 +978,16 @@ pub fn try_merge_modules(mods: Vec<Module>) -> Result<Module, String> {
                         ed.nounwind |= d.nounwind;
                         ed.cold |= d.cold;
                         ed.drop_glue |= d.drop_glue;
-                        if !ed.linkage.is_definition() && let Some(import) = d.wasm_import {
-                            if ed.wasm_import.as_ref().is_some_and(|old| *old != import) {
-                                return Err(format!("conflicting Wasm host imports for `{}`", ed.name));
+                        if !ed.linkage.is_definition() {
+                            if ed.target_features.is_none() {
+                                ed.target_features = d.target_features;
                             }
-                            ed.wasm_import = Some(import);
+                            if let Some(import) = d.wasm_import {
+                                if ed.wasm_import.as_ref().is_some_and(|old| *old != import) {
+                                    return Err(format!("conflicting Wasm host imports for `{}`", ed.name));
+                                }
+                                ed.wasm_import = Some(import);
+                            }
                         }
                         e
                     } else if d.linkage.supersedes(el) {

@@ -752,3 +752,121 @@ fn builder_keeps_a_parameter_that_guards_its_own_result() {
     b.finalize();
     crate::verify::verify_function(&f, None).unwrap();
 }
+
+#[test]
+fn target_features_roundtrip_subset_wire_merge_and_cache() {
+    use crate::TargetFeatures;
+
+    // Subset logic and canonicalization.
+    let aes = TargetFeatures::new(vec!["aes".into()]).unwrap();
+    let avx2_aes = TargetFeatures::new(vec!["avx2".into(), "aes".into(), "aes".into()]).unwrap();
+    let avx2_vaes = TargetFeatures::new(vec!["vaes".into(), "avx2".into(), "aes".into()]).unwrap();
+    let neon = TargetFeatures::new(vec!["neon".into()]).unwrap();
+    assert_eq!(avx2_aes.as_slice(), &["aes", "avx2"]);
+    assert!(TargetFeatures::new(vec![]).is_none());
+    assert!(TargetFeatures::new(vec![String::new()]).is_none());
+    assert!(aes.is_subset_of(&aes));
+    assert!(aes.is_subset_of(&avx2_aes));
+    assert!(avx2_aes.is_subset_of(&avx2_vaes));
+    assert!(!avx2_aes.is_subset_of(&aes));
+    assert!(!aes.is_subset_of(&neon));
+    assert!(!neon.is_subset_of(&avx2_vaes));
+
+    // Text parse/print roundtrip (including canonical sorting and deduplication).
+    let src = r#"
+decl @ext_aes(i64) -> i64 import target_features "vaes,aes,aes"
+func @helper(i64) -> i64 local alwaysinline target_features "avx2, aes" {
+block0(v0: i64):
+  return v0
+}
+func @plain(i64) -> i64 export {
+block0(v0: i64):
+  v1 = call @helper(v0)
+  return v1
+}
+"#;
+    let m = parse_module(src).unwrap();
+    crate::verify::verify_module(&m).unwrap();
+    let ext = m.decls.func_by_name("ext_aes").unwrap();
+    let helper = m.decls.func_by_name("helper").unwrap();
+    let plain = m.decls.func_by_name("plain").unwrap();
+    assert_eq!(m.decls.func(ext).target_features(), &["aes", "vaes"]);
+    assert_eq!(m.decls.func(helper).target_features(), &["aes", "avx2"]);
+    assert!(m.decls.func(plain).target_features().is_empty());
+    assert!(!m.decls.func(helper).target_features_compatible_with(m.decls.func(plain)));
+    assert!(m.decls.func(plain).target_features_compatible_with(m.decls.func(helper)));
+    assert!(m.decls.func(helper).target_features_compatible_with(m.decls.func(helper)));
+
+    let text = module_to_string(&m);
+    assert!(text.contains("target_features \"aes,vaes\""), "{text}");
+    assert!(text.contains("target_features \"aes,avx2\""), "{text}");
+    assert_eq!(module_to_string(&parse_module(&text).unwrap()), text);
+
+    // Reject empty or invalid feature lists in text IR.
+    assert!(parse_module("decl @bad() import target_features \"\"\n").is_err());
+    assert!(parse_module("decl @bad() import target_features \", ,\"\n").is_err());
+    assert!(parse_module("decl @bad() import target_features \"bad feat\"\n").is_err());
+
+    // Wire (`forge-lto 7`) roundtrip + pruning.
+    let payload = crate::sidecar::encode_wire_module(&m).unwrap();
+    let decoded = crate::sidecar::decode_wire_module(&payload).unwrap();
+    assert_eq!(module_to_string(&decoded), text);
+    assert_eq!(decoded.decls.func(decoded.decls.func_by_name("helper").unwrap()).target_features(), &["aes", "avx2"]);
+    assert_eq!(decoded.decls.func(decoded.decls.func_by_name("ext_aes").unwrap()).target_features(), &["aes", "vaes"]);
+    assert!(decoded.decls.func(decoded.decls.func_by_name("plain").unwrap()).target_features().is_empty());
+
+    // Legacy `forge-lto 3` rejects target_features rather than silently dropping them.
+    assert!(crate::sidecar::encode_binary_module(&m).is_err());
+
+    // Functions without target_features leave bit 6 (`0x40`) clear.
+    let mut plain_bytes = Vec::new();
+    crate::wire::write_func_decl(&mut crate::wire::Writer::new(&mut plain_bytes), m.decls.func(plain));
+    assert_eq!(*plain_bytes.last().unwrap() & 0x40, 0);
+
+    // Wire decoder rejects malformed `target_features` payloads (count 0, unsorted, duplicate, invalid name).
+    let make_bad = |feats: &[&str]| {
+        let mut bytes = plain_bytes.clone();
+        *bytes.last_mut().unwrap() |= 0x40;
+        let mut w = crate::wire::Writer::new(&mut bytes);
+        w.len(feats.len());
+        for f in feats {
+            w.str(f);
+        }
+        bytes
+    };
+    for bad in [
+        make_bad(&[]),
+        make_bad(&["avx2", "aes"]),
+        make_bad(&["aes", "aes"]),
+        make_bad(&[""]),
+        make_bad(&["bad feat"]),
+    ] {
+        assert!(crate::wire::read_func_decl(&mut crate::wire::Reader::new(&bad)).is_err());
+    }
+
+    // `merge_modules` preserves definition target_features across Import + Export in either order.
+    let caller_mod = parse_module(r#"
+decl @aes_fn(i64) -> i64 import
+func @main(i64) -> i64 export {
+block0(v0: i64):
+  v1 = call @aes_fn(v0)
+  return v1
+}
+"#).unwrap();
+    let callee_mod = parse_module(r#"
+func @aes_fn(i64) -> i64 export target_features "aes" {
+block0(v0: i64):
+  return v0
+}
+"#).unwrap();
+    for pair in [vec![caller_mod.clone(), callee_mod.clone()], vec![callee_mod, caller_mod]] {
+        let merged = crate::try_merge_modules(pair).unwrap();
+        let id = merged.decls.func_by_name("aes_fn").unwrap();
+        assert_eq!(merged.decls.func(id).target_features(), &["aes"]);
+    }
+
+    // Body cache digest distinguishes target_features.
+    let no_tf = parse_module(&src.replace(" target_features \"vaes,aes,aes\"", "").replace(" target_features \"avx2, aes\"", "")).unwrap();
+    let digest = |m: &crate::Module| crate::body_cache::module_digest(m, "k").unwrap();
+    assert_ne!(digest(&m), digest(&no_tf));
+}

@@ -1023,6 +1023,7 @@ pub(crate) fn run_with(m: &mut Module, level: OptLevel, budget: Budget, win64: b
             continue;
         }
         let nounwind = m.decls.func(id).nounwind;
+        let target_features = m.decls.func(id).target_features.clone();
         let mut f = replacement.unwrap_or_else(|| m.bodies[k].take().unwrap());
         m.bodies[k] = None;
         if show_stats {
@@ -1043,6 +1044,7 @@ pub(crate) fn run_with(m: &mut Module, level: OptLevel, budget: Budget, win64: b
         let slow = m.declare_func(&name, g.sig.clone(), Linkage::Local);
         m.decls.funcs[slow.index()].inline = InlineHint::Never;
         m.decls.funcs[slow.index()].nounwind = nounwind;
+        m.decls.funcs[slow.index()].target_features = target_features;
         // Debug info: the slow half is code of the function it was split
         // from (its instructions keep their locations): a line table for
         // it too, under its own symbol.

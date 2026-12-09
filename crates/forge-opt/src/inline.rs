@@ -1828,7 +1828,7 @@ fn tiny_callees(m: &Module) -> Vec<Option<Function>> {
 /// `f` changed.
 fn inline_tiny(f: &mut Function, fid: FuncId, decls: &ModuleDecls, tiny: &[Option<Function>]) -> bool {
     let skip_cold = crate::pgo::has_hot_pgo(f);
-    inline_calls_of(f, decls, TINY_DEPTH, skip_cold, false, None, &|g, _| if g != fid { tiny.get(g.index()).and_then(|t| t.as_ref()) } else { None })
+    inline_calls_of(f, fid, decls, TINY_DEPTH, skip_cold, false, None, &|g, _| if g != fid { tiny.get(g.index()).and_then(|t| t.as_ref()) } else { None })
 }
 
 /// Largest callee [`inline_late_calls`] takes. These calls are found after
@@ -1953,12 +1953,14 @@ fn inline_late_calls<'a>(m: &mut Module, lates: &[(FuncId, SmallVec<[FuncId; 2]>
             let (fid, f) = (FuncId::new(i), b.as_mut()?);
             let gs = *by_caller.get(&fid)?;
             let lv = crate::capped(level, f);
+            let caller_decl = decls.func(fid);
             let any = direct_callees(f).any(|g| {
                 g != fid
                     && gs.contains(&g)
                     && bodies.get(&g).is_some_and(|lb| {
                         let scope = if lv == OptLevel::O1 { lb.o1 } else { lb.o2 };
                         scope != LateScope::Never
+                            && target_features_compatible(caller_decl, f, decls.func(g), &lb.body)
                     })
             });
             any.then_some((fid, gs, f))
@@ -1981,7 +1983,7 @@ fn inline_late_calls<'a>(m: &mut Module, lates: &[(FuncId, SmallVec<[FuncId; 2]>
             }
         };
         let max_caller_size = (lv == OptLevel::O1).then_some(O1_MAX_CALLER_SIZE);
-        if inline_calls_of(f, decls, 0, true, true, max_caller_size, &body_of) {
+        if inline_calls_of(f, fid, decls, 0, true, true, max_caller_size, &body_of) {
             run_passes(LATE_CLEANUP, f, &PassCtx { decls, level: lv, attrs: attrs(fid) });
         }
     };
@@ -2012,8 +2014,10 @@ fn catches_in_pad(f: &Function, b: Block, body: &Function, decls: &ModuleDecls) 
 /// Inlines every call in `f` of a function `body_of` gives a body for (and,
 /// up to `max_depth` levels, such calls in the inlined bodies), except in
 /// cold blocks when `skip_cold`. Returns whether `f` changed.
+#[allow(clippy::too_many_arguments)]
 fn inline_calls_of<'a>(
     f: &mut Function,
+    fid: FuncId,
     decls: &ModuleDecls,
     max_depth: u8,
     skip_cold: bool,
@@ -2021,7 +2025,10 @@ fn inline_calls_of<'a>(
     max_caller_size: Option<usize>,
     body_of: &dyn Fn(FuncId, bool) -> Option<&'a Function>,
 ) -> bool {
-    if !direct_callees(f).any(|g| body_of(g, loops).is_some()) {
+    let caller_decl = decls.func(fid);
+    if !direct_callees(f).any(|g| {
+        body_of(g, loops).is_some_and(|body| target_features_compatible(caller_decl, f, decls.func(g), body))
+    }) {
         return false;
     }
     let mut caller_size = max_caller_size.map(|_| inline_cost(f)).unwrap_or(0);
@@ -2055,7 +2062,11 @@ fn inline_calls_of<'a>(
         let pick = f.block_insts(b).iter().enumerate().find_map(|(pos, &i)| match *f.inst(i) {
             InstData::Call { callee, args } => {
                 body_of(callee, looped)
-                    .filter(|body| call_matches_signature(f, i, args, &body.sig) && !catches_in_pad(f, b, body, decls))
+                    .filter(|body| {
+                        target_features_compatible(caller_decl, f, decls.func(callee), body)
+                            && call_matches_signature(f, i, args, &body.sig)
+                            && !catches_in_pad(f, b, body, decls)
+                    })
                     .map(|body| (pos, i, body))
             }
             _ => None,
@@ -2519,6 +2530,25 @@ fn is_cold_block_with(f: &Function, b: Block, _decls: &ModuleDecls, is_cold_call
     })
 }
 
+/// True when every target feature required by `callee` is also enabled on
+/// `caller`, so inlining `callee` into `caller` cannot introduce instructions
+/// unsupported by `caller`'s target-feature set (even under `#[inline(always)]`).
+#[inline]
+fn target_features_compatible(
+    caller_decl: &FuncDecl,
+    caller_body: &Function,
+    callee_decl: &FuncDecl,
+    callee_body: &Function,
+) -> bool {
+    if !callee_decl.target_features_compatible_with(caller_decl) {
+        return false;
+    }
+    if callee_body.aarch64_fp16 == Some(true) && caller_body.aarch64_fp16 == Some(false) {
+        return false;
+    }
+    true
+}
+
 fn inline_body_eligible(d: &FuncDecl, body: &Function) -> bool {
     d.inline != InlineHint::Never && body.sig.variadic_from.is_none() && body.sig == d.sig && body.entry_block().is_some()
 }
@@ -2539,8 +2569,11 @@ fn call_matches_signature(f: &Function, i: Inst, args: ValueList, sig: &Signatur
 }
 
 /// Common eligibility for full inlining and every partial plan.
+#[allow(clippy::too_many_arguments)]
 fn inline_candidate<'a>(
     caller: FuncId,
+    caller_decl: &FuncDecl,
+    caller_body: &Function,
     callee: FuncId,
     d: &FuncDecl,
     info: &ModInfo,
@@ -2555,7 +2588,8 @@ fn inline_candidate<'a>(
         return None;
     }
     let cd = done.get(callee.index())?.get()?;
-    inline_body_eligible(d, &cd.body).then_some(cd)
+    (inline_body_eligible(d, &cd.body) && target_features_compatible(caller_decl, caller_body, d, &cd.body))
+        .then_some(cd)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3760,7 +3794,7 @@ fn inline_into(
                 let reopen = block_ponly && reopened.iter().any(|&(g, n)| g == callee && n > 0);
                 let lvl_depth = if reopen { real_depth.get(&b).copied() } else { None }.unwrap_or_else(|| depth.get(b.index()).copied().unwrap_or(0));
                 let d = decls.func(callee);
-                let Some(candidate) = inline_candidate(fid, callee, d, info, done, lvl_depth) else { continue };
+                let Some(candidate) = inline_candidate(fid, decls.func(fid), f, callee, d, info, done, lvl_depth) else { continue };
                 if !call_matches_signature(f, i, args, &candidate.body.sig) {
                     continue;
                 }
@@ -8581,5 +8615,171 @@ block0(v: i64):
         assert!(!run(InlinePolicy::Default), "default early O2 should inline mid");
         assert!(run(InlinePolicy::Size), "Size early O2 must keep mid out of line");
         assert!(run(InlinePolicy::MinSize), "MinSize early O2 must keep mid out of line");
+    }
+
+    #[test]
+    fn inliner_blocks_incompatible_target_features_and_allows_subsets() {
+        // Covers:
+        // - Single-site local callee with `alwaysinline` + `target_features "aes"`
+        //   called from a baseline caller -> MUST NOT inline (even in tiny/always/single-site).
+        // - Callee with `target_features "aes"` called from caller with `"aes"` -> MUST inline.
+        // - Callee with `target_features "aes"` called from caller with `"aes,avx2,vaes"` -> MUST inline.
+        // - Callee with `target_features "aes,avx2"` called from caller with `"aes"` -> MUST NOT inline.
+        // - Baseline callee called from caller with `"aes"` -> MUST inline.
+        // - Devirtualized indirect call (`inline_late_calls`) to a `"aes"` callee from a
+        //   baseline caller -> MUST NOT inline.
+        let src = r#"
+func @aes_always(i64) -> i64 local alwaysinline target_features "aes" {
+block0(x: i64):
+  k = iconst.i64 11
+  y = bxor x, k
+  return y
+}
+func @aes_tiny(i64) -> i64 local target_features "aes" {
+block0(x: i64):
+  return x
+}
+func @aes_for_same(i64) -> i64 local target_features "aes" {
+block0(x: i64):
+  k = iconst.i64 3
+  y = iadd x, k
+  return y
+}
+func @aes_for_superset(i64) -> i64 local target_features "aes" {
+block0(x: i64):
+  k = iconst.i64 5
+  y = iadd x, k
+  return y
+}
+func @aes_avx2_always(i64) -> i64 local alwaysinline target_features "aes,avx2" {
+block0(x: i64):
+  k = iconst.i64 7
+  y = iadd x, k
+  return y
+}
+func @baseline_helper(i64) -> i64 local {
+block0(x: i64):
+  k = iconst.i64 13
+  y = iadd x, k
+  return y
+}
+func @aes_late_cb(i64) -> i64 local alwaysinline target_features "aes" {
+block0(x: i64):
+  k1 = iconst.i64 17
+  a = iadd x, k1
+  b = imul a, x
+  c = bxor b, k1
+  d = iadd c, a
+  e = imul d, k1
+  return e
+}
+func @apply_cb(ptr, i64) -> i64 local {
+  sig0 = (i64) -> i64
+block0(fp: ptr, x: i64):
+  r = call_indirect sig0, fp(x)
+  return r
+}
+func @baseline_caller(i64) -> i64 export {
+block0(x: i64):
+  a = call @aes_always(x)
+  b = call @aes_tiny(a)
+  fp = symbol_addr @aes_late_cb
+  c = call @apply_cb(fp, b)
+  return c
+}
+func @aes_caller(i64) -> i64 export target_features "aes" {
+block0(x: i64):
+  a = call @aes_for_same(x)
+  b = call @baseline_helper(a)
+  c = call @aes_avx2_always(b)
+  return c
+}
+func @vaes_caller(i64) -> i64 export target_features "aes,avx2,vaes" {
+block0(x: i64):
+  a = call @aes_for_superset(x)
+  return a
+}
+"#;
+        let orig = parse_module(src).unwrap();
+        verify_module(&orig).unwrap();
+        for level in [OptLevel::O1, OptLevel::O2, OptLevel::O3] {
+            let mut opt = orig.clone();
+            crate::optimize_module(&mut opt, level);
+            verify_module(&opt).unwrap();
+
+            assert!(
+                calls(&opt, "baseline_caller", "aes_always"),
+                "{level:?}: baseline caller must NOT inline alwaysinline +aes callee:\n{opt}"
+            );
+            assert!(
+                calls(&opt, "baseline_caller", "aes_tiny"),
+                "{level:?}: baseline caller must NOT inline tiny +aes callee:\n{opt}"
+            );
+            assert!(
+                calls(&opt, "baseline_caller", "aes_late_cb"),
+                "{level:?}: baseline caller must NOT inline devirtualized +aes callee:\n{opt}"
+            );
+            assert!(
+                calls(&opt, "aes_caller", "aes_avx2_always"),
+                "{level:?}: +aes caller must NOT inline +aes,+avx2 callee:\n{opt}"
+            );
+            assert!(
+                !calls(&opt, "aes_caller", "aes_for_same"),
+                "{level:?}: +aes caller MUST inline +aes callee:\n{opt}"
+            );
+            assert!(
+                !calls(&opt, "aes_caller", "baseline_helper"),
+                "{level:?}: +aes caller MUST inline baseline callee:\n{opt}"
+            );
+            assert!(
+                !calls(&opt, "vaes_caller", "aes_for_superset"),
+                "{level:?}: +aes,+avx2,+vaes caller MUST inline +aes callee:\n{opt}"
+            );
+            check_run(&orig, &opt, "baseline_caller", &[42]);
+            check_run(&orig, &opt, "aes_caller", &[42]);
+            check_run(&orig, &opt, "vaes_caller", &[42]);
+        }
+    }
+
+    #[test]
+    fn inliner_blocks_aarch64_fp16_callee_into_non_fp16_caller() {
+        let src = r#"
+func @fp16_callee(i64) -> i64 local alwaysinline {
+  aarch64_fp16 1
+block0(x: i64):
+  k = iconst.i64 1
+  y = iadd x, k
+  return y
+}
+func @base_callee(i64) -> i64 local {
+  aarch64_fp16 0
+block0(x: i64):
+  k = iconst.i64 2
+  y = iadd x, k
+  return y
+}
+func @no_fp16_caller(i64) -> i64 export {
+  aarch64_fp16 0
+block0(x: i64):
+  y = call @fp16_callee(x)
+  return y
+}
+func @fp16_caller(i64) -> i64 export {
+  aarch64_fp16 1
+block0(x: i64):
+  y = call @fp16_callee(x)
+  z = call @base_callee(y)
+  return z
+}
+"#;
+        let orig = parse_module(src).unwrap();
+        let mut opt = orig.clone();
+        crate::optimize_module(&mut opt, OptLevel::O3);
+        verify_module(&opt).unwrap();
+        assert!(calls(&opt, "no_fp16_caller", "fp16_callee"), "non-fp16 caller must not inline fp16 callee:\n{opt}");
+        assert!(!calls(&opt, "fp16_caller", "fp16_callee"), "fp16 caller must inline fp16 callee:\n{opt}");
+        assert!(!calls(&opt, "fp16_caller", "base_callee"), "fp16 caller must inline non-fp16 callee:\n{opt}");
+        check_run(&orig, &opt, "no_fp16_caller", &[9]);
+        check_run(&orig, &opt, "fp16_caller", &[9]);
     }
 }

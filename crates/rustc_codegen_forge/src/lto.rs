@@ -5835,6 +5835,172 @@ fn deferred_library_mode_and_targets_match_frontend() {
     }
 }
 
+/// Real cross-crate whole-program LTO test verifying that per-function
+/// `#[target_feature]` attributes survive `.forge-lto` serialization and block
+/// inlining into baseline callers even under `#[inline(always)]`, while still
+/// allowing inlining into callers with a compatible feature superset and
+/// allowing baseline callees into `#[target_feature]` callers.
+#[cfg(all(unix, any(target_arch = "aarch64", target_arch = "x86_64")))]
+#[test]
+fn lto_blocks_cross_target_feature_inlining_end_to_end() {
+    use std::process::Command;
+
+    let ext = if cfg!(target_os = "macos") { "dylib" } else { "so" };
+    let lib_name = format!("librustc_codegen_forge.{ext}");
+    let plugin = std::env::var_os("FORGE_BACKEND").map(PathBuf::from).or_else(|| {
+        let exe = std::env::current_exe().ok()?;
+        exe.ancestors().take(6).map(|d| d.join(&lib_name)).find(|p| p.is_file())
+    });
+    let Some(plugin) = plugin.filter(|p| p.is_file()) else {
+        eprintln!("skipped: {lib_name} not built yet");
+        return;
+    };
+
+    let feat = if cfg!(target_arch = "aarch64") { "dotprod" } else { "aes" };
+    let dir = std::env::temp_dir().join(format!("forge-lto-target-feature-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let dep_rs = dir.join("tf_dep.rs");
+    let exe_rs = dir.join("tf_exe.rs");
+    let dep_rlib = dir.join("libtf_dep.rlib");
+    let bin = dir.join("tf_exe");
+
+    std::fs::write(
+        &dep_rs,
+        format!(
+            r#"
+#[target_feature(enable = "{feat}")]
+#[inline(always)]
+#[unsafe(no_mangle)]
+pub unsafe fn dep_feat_helper(x: u64) -> u64 {{
+    x.wrapping_mul(3).wrapping_add(11)
+}}
+
+#[inline(always)]
+pub fn dep_base_helper(x: u64) -> u64 {{
+    x.wrapping_add(7)
+}}
+"#
+        ),
+    )
+    .unwrap();
+
+    std::fs::write(
+        &exe_rs,
+        format!(
+            r#"
+#[inline(never)]
+#[unsafe(no_mangle)]
+fn tf_base_caller(x: u64) -> u64 {{
+    let a = unsafe {{ tf_dep::dep_feat_helper(x) }};
+    tf_dep::dep_base_helper(a)
+}}
+
+#[target_feature(enable = "{feat}")]
+#[inline(never)]
+#[unsafe(no_mangle)]
+unsafe fn tf_feat_caller(x: u64) -> u64 {{
+    let a = unsafe {{ tf_dep::dep_feat_helper(x) }};
+    tf_dep::dep_base_helper(a)
+}}
+
+fn main() {{
+    let x = std::hint::black_box(5u64);
+    let _ = tf_base_caller(x);
+    let _ = unsafe {{ tf_feat_caller(x) }};
+}}
+"#
+        ),
+    )
+    .unwrap();
+
+    let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+    let clean_cmd = || {
+        let mut cmd = Command::new(&rustc);
+        for (k, _) in std::env::vars_os() {
+            if k.to_str().is_none_or(|s| s.starts_with("FORGE_") || s.starts_with("__FORGE_")) {
+                cmd.env_remove(k);
+            }
+        }
+        cmd
+    };
+
+    let dep_out = clean_cmd()
+        .arg(format!("-Zcodegen-backend={}", plugin.display()))
+        .args(["--edition=2024", "-Copt-level=3", "-Cpanic=abort", "--crate-type=rlib", "--crate-name=tf_dep"])
+        .arg(&dep_rs)
+        .arg("-o")
+        .arg(&dep_rlib)
+        .env("FORGE_LTO", "1")
+        .output()
+        .unwrap();
+    assert!(dep_out.status.success(), "tf_dep failed:\n{}", String::from_utf8_lossy(&dep_out.stderr));
+    let dep_sidecar = sidecar(&dep_rlib);
+    assert!(dep_sidecar.is_file(), "tf_dep missing .forge-lto sidecar");
+
+    // Verify `.forge-lto` wire sidecar preserved `target_features` on `dep_feat_helper`.
+    let raw = std::fs::read(&dep_sidecar).unwrap();
+    let (decoded, body_start) = ir::sidecar::decode_split(raw).unwrap();
+    let dep_mod = ir::sidecar::decode_wire_module(&decoded[body_start..]).unwrap();
+    let feat_id = dep_mod
+        .decls
+        .funcs
+        .iter()
+        .position(|f| f.name.ends_with("dep_feat_helper"))
+        .expect("dep_feat_helper decl missing in sidecar");
+    assert!(
+        dep_mod.decls.funcs[feat_id].target_features().iter().any(|f| f == feat),
+        "sidecar lost `{feat}` target_feature on dep_feat_helper: {:?}",
+        dep_mod.decls.funcs[feat_id].target_features()
+    );
+
+    // Link via whole-program LTO and inspect post-compact IR of both callers.
+    let exe_out = clean_cmd()
+        .arg(format!("-Zcodegen-backend={}", plugin.display()))
+        .args(["--edition=2024", "-Copt-level=3", "-Cpanic=abort", "--crate-name=tf_exe"])
+        .arg("-L")
+        .arg(&dir)
+        .arg("--extern")
+        .arg(format!("tf_dep={}", dep_rlib.display()))
+        .arg(&exe_rs)
+        .arg("-o")
+        .arg(&bin)
+        .env("FORGE_LTO", "1")
+        .env("FORGE_PRINT_AFTER", "compact")
+        .env("FORGE_PRINT_FUNC", "tf_")
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&exe_out.stderr);
+    assert!(exe_out.status.success(), "tf_exe failed:\n{stderr}");
+
+    let last_body = |needle: &str| -> String {
+        let mut last = None;
+        for chunk in stderr.split("; after compact\n") {
+            if chunk.starts_with("func @") && chunk.lines().next().is_some_and(|l| l.contains(needle)) {
+                last = Some(chunk.to_string());
+            }
+        }
+        last.unwrap_or_else(|| panic!("missing post-compact IR for `{needle}` in:\n{stderr}"))
+    };
+    let base_ir = last_body("tf_base_caller");
+    let feat_ir = last_body("tf_feat_caller");
+    assert!(
+        base_ir.contains("call @") && base_ir.contains("dep_feat_helper"),
+        "baseline caller must NOT inline cross-crate `#[target_feature(enable = \"{feat}\")]` callee:\n{base_ir}"
+    );
+    assert!(
+        !base_ir.contains("dep_base_helper"),
+        "baseline caller should still inline baseline dep_base_helper:\n{base_ir}"
+    );
+    assert!(
+        !feat_ir.contains("call @"),
+        "matching `#[target_feature(enable = \"{feat}\")]` caller should inline both callees:\n{feat_ir}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 fn drops_upstream_objects(sess: &rustc_session::Session) -> bool {
     use rustc_session::config::Lto;
     match sess.lto() {
