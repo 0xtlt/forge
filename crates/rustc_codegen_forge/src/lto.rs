@@ -5857,9 +5857,16 @@ fn lto_blocks_cross_target_feature_inlining_end_to_end() {
     };
 
     let feat = if cfg!(target_arch = "aarch64") { "dotprod" } else { "aes" };
+    struct Cleanup(std::path::PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
     let dir = std::env::temp_dir().join(format!("forge-lto-target-feature-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
+    let _cleanup = Cleanup(dir.clone());
 
     let dep_rs = dir.join("tf_dep.rs");
     let exe_rs = dir.join("tf_exe.rs");
@@ -5871,7 +5878,7 @@ fn lto_blocks_cross_target_feature_inlining_end_to_end() {
         format!(
             r#"
 #[target_feature(enable = "{feat}")]
-#[inline(always)]
+#[inline]
 #[unsafe(no_mangle)]
 pub unsafe fn dep_feat_helper(x: u64) -> u64 {{
     x.wrapping_mul(3).wrapping_add(11)
@@ -5997,8 +6004,6 @@ fn main() {{
         !feat_ir.contains("call @"),
         "matching `#[target_feature(enable = \"{feat}\")]` caller should inline both callees:\n{feat_ir}"
     );
-
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 fn drops_upstream_objects(sess: &rustc_session::Session) -> bool {
