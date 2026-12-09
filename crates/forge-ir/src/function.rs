@@ -109,6 +109,57 @@ impl StackProtector {
     }
 }
 
+/// Per-function size optimization preference (rustc's `-Copt-level=s` / `z`).
+/// Carried by the text and wire (`forge-lto 7`) formats; legacy bincode
+/// `forge-lto 3` bodies predate it and keep their layout.
+#[derive(serde::Serialize, serde::Deserialize, Copy, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Default)]
+pub enum OptSize {
+    #[default]
+    None,
+    /// `-Copt-level=s`: optimize for size.
+    Size,
+    /// `-Copt-level=z`: optimize aggressively for minimum size.
+    MinSize,
+}
+
+impl OptSize {
+    pub fn name(self) -> &'static str {
+        match self {
+            OptSize::None => "none",
+            OptSize::Size => "s",
+            OptSize::MinSize => "z",
+        }
+    }
+
+    pub fn from_name(s: &str) -> Option<OptSize> {
+        match s {
+            "none" => Some(OptSize::None),
+            "s" => Some(OptSize::Size),
+            "z" => Some(OptSize::MinSize),
+            _ => None,
+        }
+    }
+
+    /// Numeric size level: 0 for `None`, 1 for `Size`, 2 for `MinSize`.
+    pub fn level(self) -> u8 {
+        self as u8
+    }
+
+    /// Two-bit encoding (wire format).
+    pub fn bits(self) -> u8 {
+        self as u8
+    }
+
+    pub fn from_bits(b: u8) -> Option<OptSize> {
+        match b {
+            0 => Some(OptSize::None),
+            1 => Some(OptSize::Size),
+            2 => Some(OptSize::MinSize),
+            _ => None,
+        }
+    }
+}
+
 /// A function body in SSA form.
 #[derive(serde::Serialize, serde::Deserialize, Clone, Debug, Default)]
 pub struct Function {
@@ -161,6 +212,12 @@ pub struct Function {
     /// O3; 0: the module's). The whole-program mode keeps each crate's
     /// level (the Forge-built std is compiled at O2).
     pub opt_cap: u8,
+    /// Per-function size optimization level (`-Copt-level=s`/`z`), preserved
+    /// across whole-program LTO when a dependency crate was compiled for size.
+    /// Carried by the text and wire (`forge-lto 7`) formats; legacy bincode
+    /// `forge-lto 3` bodies predate it and keep their layout.
+    #[serde(skip)]
+    pub opt_size: OptSize,
     /// The body went through inlining and the early pipeline in its own
     /// crate, which wrote it for the whole-program mode. The executable's
     /// optimizer only looks at what that crate could not see: the callees

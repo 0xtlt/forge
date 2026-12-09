@@ -704,6 +704,7 @@ fn build_cold_function(f: &Function, plan: &RegionPlan, cold_name: &str) -> (Fun
     let mut cold = Function::new_with_ptr(cold_name, sig.clone(), f.ptr_32);
     cold.aarch64_fp16 = f.aarch64_fp16;
     cold.stack_protector = f.stack_protector;
+    cold.opt_size = f.opt_size;
 
     let mut slot_map: SmallVec<[(StackSlot, StackSlot); 2]> = SmallVec::new();
     for &slot in &plan.private_slots {

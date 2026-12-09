@@ -281,6 +281,9 @@ pub fn write_function(out: &mut String, f: &Function, decls: Option<&ModuleDecls
     if f.opt_cap != 0 {
         writeln!(out, "  opt_cap {}", f.opt_cap)?;
     }
+    if f.opt_size != crate::OptSize::None {
+        writeln!(out, "  opt_size {}", f.opt_size.name())?;
+    }
     if f.pre_opt {
         writeln!(out, "  pre_opt {}", f.heap_promoted)?;
     }

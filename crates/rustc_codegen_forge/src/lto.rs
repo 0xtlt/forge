@@ -1239,9 +1239,23 @@ struct Header<'a> {
     private: usize,
     asm: usize,
     level: u8,
+    opt_size: ir::OptSize,
     // Some("") denotes a deferred sidecar predating content identities.
     deferred: Option<&'a str>,
     target: Option<&'a str>,
+}
+
+fn format_opt_level(level: u8, opt_size: ir::OptSize) -> &'static str {
+    match opt_size {
+        ir::OptSize::Size => "s",
+        ir::OptSize::MinSize => "z",
+        ir::OptSize::None => match level {
+            0 => "0",
+            1 => "1",
+            2 => "2",
+            _ => "3",
+        },
+    }
 }
 
 fn parse_header(line: &str) -> Option<Header<'_>> {
@@ -1255,7 +1269,11 @@ fn parse_header(line: &str) -> Option<Header<'_>> {
     let mut fields = rest.strip_prefix(' ')?.split_ascii_whitespace();
     let private = fields.next()?.parse().ok()?;
     let asm = fields.next()?.parse().ok()?;
-    let level = fields.next()?.parse::<u8>().ok().filter(|&n| n <= 3)?;
+    let (level, opt_size) = match fields.next()? {
+        "s" => (2, ir::OptSize::Size),
+        "z" => (2, ir::OptSize::MinSize),
+        s => (s.parse::<u8>().ok().filter(|&n| n <= 3)?, ir::OptSize::None),
+    };
     let (deferred, target) = match fields.next() {
         None | Some("0") => (None, None),
         Some("1") => {
@@ -1275,7 +1293,7 @@ fn parse_header(line: &str) -> Option<Header<'_>> {
         _ => return None,
     };
     if fields.next().is_some() { return None; }
-    Some(Header { format, private, asm, level, deferred, target })
+    Some(Header { format, private, asm, level, opt_size, deferred, target })
 }
 
 // The rlib's symbol table selects the sidecar generation required by this
@@ -1349,10 +1367,15 @@ pub(crate) fn missing_native_code(sess: &rustc_session::Session, why: String) ->
 /// is left for later (`Ok(false)`): there are others to compile meanwhile.
 pub(crate) fn native_object(module: &Path, base: &crate::backend::CompileOptions, out: &Path, wait: bool, config: Option<&std::ffi::OsStr>) -> Result<bool, String> {
     let scan = scan(module, true)?;
+    let inline_policy = match scan.opt_size {
+        ir::OptSize::None => crate::backend::InlinePolicy::Default,
+        ir::OptSize::Size => crate::backend::InlinePolicy::Size,
+        ir::OptSize::MinSize => crate::backend::InlinePolicy::MinSize,
+    };
     let mut key = Key::new();
     key.field(scan.raw_bytes());
     key.field(base.triple.as_bytes());
-    key.field(&[base.verify as u8, base.function_sections as u8, base.inline_policy as u8, base.static_reloc as u8]);
+    key.field(&[base.verify as u8, base.function_sections as u8, inline_policy as u8, base.static_reloc as u8]);
     key_pgo_into(&base.pgo, &mut key);
     // The configuration includes the plugin identity and backend flags.
     // Outside the Forge driver no such identity is available.
@@ -1390,6 +1413,7 @@ pub(crate) fn native_object(module: &Path, base: &crate::backend::CompileOptions
         2 => crate::backend::OptLevel::O2,
         _ => crate::backend::OptLevel::O3,
     };
+    opts.inline_policy = inline_policy;
     // What a library is compiled with (see `driver::compile_options`).
     opts.import_redirects = Vec::new();
     opts.system_alloc = None;
@@ -1426,8 +1450,15 @@ fn note(tcx: TyCtxt<'_>, why: &str) -> Role {
 
 /// Writes `module` (with the names of the functions only Rust code
 /// references, and the ones assembly names) to `path`.
-pub(crate) fn write(path: &Path, module: &ir::Module, private: &[String], asm_syms: &[String], level: u8) -> Result<(), String> {
-    write_as(path, module, private, asm_syms, level, None).map(drop)
+pub(crate) fn write(
+    path: &Path,
+    module: &ir::Module,
+    private: &[String],
+    asm_syms: &[String],
+    level: u8,
+    opt_size: ir::OptSize,
+) -> Result<(), String> {
+    write_as(path, module, private, asm_syms, level, opt_size, None).map(drop)
 }
 
 fn module_identity(header: &str, target: &str, private: &[String], asm_syms: &[String], text: &str) -> String {
@@ -1469,8 +1500,16 @@ fn module_identity_bin<'a>(
 
 /// Return the identity to include in the archive symbol. The header also
 /// records the producer's target for native fallback.
-pub(crate) fn write_as(path: &Path, module: &ir::Module, private: &[String], asm_syms: &[String], level: u8, deferred_target: Option<&str>) -> Result<String, String> {
-    write_as_with_digest(path, module, private, asm_syms, level, deferred_target, false).map(|(id, _)| id)
+pub(crate) fn write_as(
+    path: &Path,
+    module: &ir::Module,
+    private: &[String],
+    asm_syms: &[String],
+    level: u8,
+    opt_size: ir::OptSize,
+    deferred_target: Option<&str>,
+) -> Result<String, String> {
+    write_as_with_digest(path, module, private, asm_syms, level, opt_size, deferred_target, false).map(|(id, _)| id)
 }
 
 fn blake3_two_slices(a: &[u8], b: &[u8]) -> [u8; 32] {
@@ -1482,23 +1521,26 @@ fn blake3_two_slices(a: &[u8], b: &[u8]) -> [u8; 32] {
 
 /// Like [`write_as`], optionally computing the on-disk BLAKE3 digest in memory
 /// so the library cache can publish without re-reading the written sidecar.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn write_as_with_digest(
     path: &Path,
     module: &ir::Module,
     private: &[String],
     asm_syms: &[String],
     level: u8,
+    opt_size: ir::OptSize,
     deferred_target: Option<&str>,
     compute_digest: bool,
 ) -> Result<(String, Option<[u8; 32]>), String> {
     use std::fmt::Write as _;
     use std::io::Write as _;
+    let level_tag = format_opt_level(level, opt_size);
     let text_mode = crate::env_flag("FORGE_LTO_TEXT");
     let mut id = String::new();
     let tmp = path.with_extension(format!("forge-lto.tmp{}", std::process::id()));
     if text_mode {
         let text = ir::print::module_to_string(module);
-        let mut header = format!("{MAGIC} {} {} {level}", private.len(), asm_syms.len());
+        let mut header = format!("{MAGIC} {} {} {level_tag}", private.len(), asm_syms.len());
         if let Some(target) = deferred_target {
             id = module_identity(&header, target, private, asm_syms, &text);
             write!(header, " 1 id={id} target={target}").unwrap();
@@ -1526,7 +1568,7 @@ pub(crate) fn write_as_with_digest(
     forge_ir::sidecar::append_binary_body(&mut framed, &payload)
         .map_err(|e| format!("cannot compress {}: {e}", path.display()))?;
     drop(payload);
-    let mut header = format!("{MAGIC_WIRE} {} {} {level}", private.len(), asm_syms.len());
+    let mut header = format!("{MAGIC_WIRE} {} {} {level_tag}", private.len(), asm_syms.len());
     if let Some(target) = deferred_target {
         id = module_identity_bin(
             &header,
@@ -1567,6 +1609,8 @@ pub(crate) struct Loaded {
     pub asm_syms: Vec<String>,
     /// The crate's optimization level (1 to 3).
     pub level: u8,
+    /// The crate's size optimization level (`None`, `Size` for `-Os`, `MinSize` for `-Oz`).
+    pub opt_size: ir::OptSize,
 }
 
 // ---- reading the dependencies' modules ----
@@ -1627,6 +1671,7 @@ struct Scan {
     private: Vec<String>,
     asm_syms: Vec<String>,
     level: u8,
+    opt_size: ir::OptSize,
     target: Option<String>,
     syms: Vec<Sym>,
     funcs: Vec<FuncItem>,
@@ -1805,7 +1850,7 @@ fn scan_bytes_inner(path: &Path, bytes: Vec<u8>, eager: bool, wire_deferred_veri
     let bad = || format!("{}: not a Forge LTO module", path.display());
     let nl = bytes.iter().position(|&b| b == b'\n').ok_or_else(bad)?;
     let header_str = std::str::from_utf8(&bytes[..nl]).map_err(|_| bad())?;
-    let Header { format, private: np, asm: na, level, deferred, target } = parse_header(header_str).ok_or_else(bad)?;
+    let Header { format, private: np, asm: na, level, opt_size, deferred, target } = parse_header(header_str).ok_or_else(bad)?;
     if format == Format::Text {
         let text = String::from_utf8(bytes).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
         return scan_text_inner(path, text, eager);
@@ -1848,6 +1893,7 @@ fn scan_bytes_inner(path: &Path, bytes: Vec<u8>, eager: bool, wire_deferred_veri
             private,
             asm_syms,
             level,
+            opt_size,
             target,
             syms: Vec::new(),
             funcs: Vec::new(),
@@ -1920,6 +1966,7 @@ fn scan_bytes_inner(path: &Path, bytes: Vec<u8>, eager: bool, wire_deferred_veri
         private,
         asm_syms,
         level,
+        opt_size,
         target,
         syms,
         funcs,
@@ -1930,7 +1977,7 @@ fn scan_bytes_inner(path: &Path, bytes: Vec<u8>, eager: bool, wire_deferred_veri
 fn scan_text_inner(path: &Path, text: String, eager: bool) -> Result<Scan, String> {
     let bad = || format!("{}: not a Forge LTO module", path.display());
     let (header, mut rest) = text.split_once('\n').ok_or_else(bad)?;
-    let Header { private: np, asm: na, level, deferred, target, .. } = parse_header(header).ok_or_else(bad)?;
+    let Header { private: np, asm: na, level, opt_size, deferred, target, .. } = parse_header(header).ok_or_else(bad)?;
     let count = name_count(np, na, rest.len()).ok_or_else(bad)?;
     // Grow from the names actually read instead of reserving a count from disk.
     let mut names = Vec::new();
@@ -1956,6 +2003,7 @@ fn scan_text_inner(path: &Path, text: String, eager: bool) -> Result<Scan, Strin
         private,
         asm_syms,
         level,
+        opt_size,
         target,
         syms: Vec::new(),
         funcs: Vec::new(),
@@ -2179,7 +2227,7 @@ impl Scans {
         let packer = pruned::Packer::new();
         let results = par_map(self.files, |fi, f| {
             let dead = |item: &FuncItem| live.as_ref().is_some_and(|l| !l[nodes[fi][item.sym as usize] as usize]);
-            let Scan { payload, private, asm_syms, level, funcs, .. } = f;
+            let Scan { payload, private, asm_syms, level, opt_size, funcs, .. } = f;
             match payload {
                 ScanPayload::Text { text, ir } => {
                     let mut pruned = String::new();
@@ -2198,8 +2246,8 @@ impl Scans {
                         &text[ir..]
                     };
                     let module = ir::parse::parse_module(ir_text).map_err(|e| format!("a Forge LTO module: {e}"))?;
-                    let block = snapshot.as_ref().and_then(|_| packer.block_text(&text[..ir], private.len(), asm_syms.len(), level, ir_text));
-                    Ok((Loaded { module, private, asm_syms, level }, block))
+                    let block = snapshot.as_ref().and_then(|_| packer.block_text(&text[..ir], private.len(), asm_syms.len(), level, opt_size, ir_text));
+                    Ok((Loaded { module, private, asm_syms, level, opt_size }, block))
                 }
                 ScanPayload::Binary { wire, bytes, body_start, bodies_offset, index } => {
                     let (idx, raw_bodies) = match index {
@@ -2214,9 +2262,9 @@ impl Scans {
                     };
                     let block = snapshot.as_ref().and_then(|_| {
                         if wire {
-                            packer.block_wire(&private, &asm_syms, level, &idx.decls, &idx.funcs, raw_bodies, &keep)
+                            packer.block_wire(&private, &asm_syms, level, opt_size, &idx.decls, &idx.funcs, raw_bodies, &keep)
                         } else {
-                            packer.block_binary(&private, &asm_syms, level, &idx.decls, &idx.funcs, raw_bodies, &keep)
+                            packer.block_binary(&private, &asm_syms, level, opt_size, &idx.decls, &idx.funcs, raw_bodies, &keep)
                         }
                     });
                     let module = if wire {
@@ -2225,7 +2273,7 @@ impl Scans {
                         forge_ir::sidecar::decode_indexed_module(idx, raw_bodies, Some(&keep))
                     }
                     .map_err(|e| format!("a Forge LTO module: {e}"))?;
-                    Ok((Loaded { module, private, asm_syms, level }, block))
+                    Ok((Loaded { module, private, asm_syms, level, opt_size }, block))
                 }
             }
         }).into_iter().map(|r| r.unwrap_or_else(|| Err("reading a Forge LTO module panicked".into())))
@@ -2691,8 +2739,8 @@ fn a_module_says_whether_its_rlib_has_native_code() {
     std::fs::create_dir_all(&dir).unwrap();
     let m = ir::parse::parse_module("func @f(i64) -> i64 export {\nblock0(v0: i64):\n  return v0\n}\n").unwrap();
     let (plain, deferred) = (dir.join("liba.forge-lto"), dir.join("libb.forge-lto"));
-    write(&plain, &m, &["p".to_string()], &[], 3).unwrap();
-    write_as(&deferred, &m, &["p".to_string()], &["a".to_string()], 2, Some("aarch64-apple-darwin")).unwrap();
+    write(&plain, &m, &["p".to_string()], &[], 3, ir::OptSize::None).unwrap();
+    write_as(&deferred, &m, &["p".to_string()], &["a".to_string()], 2, ir::OptSize::None, Some("aarch64-apple-darwin")).unwrap();
     assert!(deferred_identity(&plain).is_none());
     assert!(deferred_identity(&deferred).is_some_and(|id| id.len() == 32));
     assert!(deferred_identity(&dir.join("libmissing.forge-lto")).is_none());
@@ -2707,6 +2755,67 @@ fn a_module_says_whether_its_rlib_has_native_code() {
     old[last] ^= 1;
     std::fs::write(&deferred, &old).unwrap();
     assert!(scan(&deferred, false).is_err(), "check the body against the published identity");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn sidecar_roundtrips_opt_size_in_wire_text_deferred_and_pruned() {
+    let dir = std::env::temp_dir().join(format!("forge-lto-opt-size-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let m = ir::parse::parse_module("func @f(i64) -> i64 export {\nblock0(v0: i64):\n  return v0\n}\n").unwrap();
+
+    // Wire plain + deferred round-trip for None, Size, MinSize.
+    let cases = [
+        ("o3", 3u8, ir::OptSize::None),
+        ("o2", 2u8, ir::OptSize::None),
+        ("os", 2u8, ir::OptSize::Size),
+        ("oz", 2u8, ir::OptSize::MinSize),
+    ];
+    let mut deferred_ids = Vec::new();
+    for (tag, level, opt_size) in cases {
+        let plain = dir.join(format!("lib{tag}.forge-lto"));
+        let deferred = dir.join(format!("lib{tag}_def.forge-lto"));
+        write(&plain, &m, &["f".to_string()], &[], level, opt_size).unwrap();
+        let id = write_as(&deferred, &m, &["f".to_string()], &[], level, opt_size, Some("aarch64-apple-darwin")).unwrap();
+        deferred_ids.push(id);
+
+        for path in [&plain, &deferred] {
+            let s = scan(path, false).unwrap();
+            assert_eq!((s.level, s.opt_size), (level, opt_size), "{tag}");
+            let loaded = make_scans(vec![s]).load(&["f"], None).unwrap();
+            assert_eq!((loaded[0].level, loaded[0].opt_size), (level, opt_size), "{tag}");
+        }
+    }
+    // Distinct opt_size headers yield distinct deferred identities.
+    assert_ne!(deferred_ids[1], deferred_ids[2], "o2 vs os must have distinct deferred identity");
+    assert_ne!(deferred_ids[2], deferred_ids[3], "os vs oz must have distinct deferred identity");
+
+    // Text headers with `s` and `z` (and rejection of malformed tokens).
+    for (tok, expected_level, expected_size) in [("s", 2, ir::OptSize::Size), ("z", 2, ir::OptSize::MinSize)] {
+        let header = format!("{MAGIC} 0 0 {tok}");
+        let h = parse_header(&header).unwrap();
+        assert_eq!((h.level, h.opt_size), (expected_level, expected_size));
+        let ir_text = "func @f(i64) -> i64 export {\nblock0(v0: i64):\n  return v0\n}\n";
+        let s = scan_text(Path::new("text.forge-lto"), format!("{header}\n{ir_text}"), false).unwrap();
+        assert_eq!((s.level, s.opt_size), (expected_level, expected_size));
+
+        // Pruned snapshot preserves opt_size across pack + parse.
+        let loc = pruned::Location::new(&dir, &format!("deps-{tok}"), "app", "compiler".as_ref());
+        let roots = pruned::root_key(&["f"]);
+        let ScanPayload::Text { text, ir: ir_off } = &s.payload else { unreachable!() };
+        let block = pruned::Packer::new()
+            .block_text(&text[..*ir_off], s.private.len(), s.asm_syms.len(), s.level, s.opt_size, ir_text)
+            .unwrap();
+        loc.write(roots, vec![block]);
+        let snap = loc.read(1).unwrap();
+        let loaded = snap.parse(&[PathBuf::from("text.forge-lto")]).unwrap();
+        assert_eq!((loaded[0].level, loaded[0].opt_size), (expected_level, expected_size));
+    }
+    for bad in ["4", "S", "Z", "sz", "2s"] {
+        assert!(parse_header(&format!("{MAGIC_WIRE} 0 0 {bad}")).is_none(), "{bad}");
+    }
+
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -2747,7 +2856,7 @@ fn cached_native_code_follows_contents_even_with_an_identical_timestamp() {
     let stamp = std::time::SystemTime::now();
     let build = |value| {
         let m = ir::parse::parse_module(&format!("func @answer() -> i64 export {{\nblock0:\n  v0 = iconst.i64 {value}\n  return v0\n}}\n")).unwrap();
-        write_as(&module, &m, &[], &[], 2, Some("aarch64-apple-darwin")).unwrap();
+        write_as(&module, &m, &[], &[], 2, ir::OptSize::None, Some("aarch64-apple-darwin")).unwrap();
         std::fs::File::options().write(true).open(&module).unwrap().set_modified(stamp).unwrap();
         native_object(&module, &crate::backend::CompileOptions::default(), &output, true, Some("test".as_ref())).unwrap();
         std::fs::read(&output).unwrap()
@@ -2880,7 +2989,7 @@ fn a_replaced_sidecar_cannot_supply_code_for_an_earlier_archive() {
     let path = dir.join("module");
     let publish = |name| {
         let m = ir::parse::parse_module(&format!("func @{name}() export {{\nblock0:\n  return\n}}\n")).unwrap();
-        write_as(&path, &m, &[], &[], 2, Some("aarch64-apple-darwin")).unwrap()
+        write_as(&path, &m, &[], &[], 2, ir::OptSize::None, Some("aarch64-apple-darwin")).unwrap()
     };
     let original = publish("a");
     let replacement = publish("b");
@@ -2923,7 +3032,7 @@ fn a_dylib_export_contract_seeds_the_bodies_it_reads() {
         "func @unused() -> i64 export {\nblock0:\n  v0 = iconst.i64 9\n  return v0\n}\n",
     )).unwrap();
     let private = ["api", "inner", "unused"].map(String::from);
-    write(&path, &m, &private, &[], 3).unwrap();
+    write(&path, &m, &private, &[], 3, ir::OptSize::None).unwrap();
     let bodies = |own: &[&str]| -> Vec<String> {
         let scans = make_scans(vec![scan(&path, false).unwrap()]);
         let loaded = scans.load(own, None).unwrap();
@@ -2953,7 +3062,7 @@ fn used_statics_are_roots_in_lazy_module_scans() {
     forge_ir::sidecar::write_body(&mut bytes, source).unwrap();
     std::fs::write(&text, bytes).unwrap();
     let wire = dir.join("wire");
-    write(&wire, &ir::parse::parse_module(source).unwrap(), &[], &[], 3).unwrap();
+    write(&wire, &ir::parse::parse_module(source).unwrap(), &[], &[], 3, ir::OptSize::None).unwrap();
     for path in [&text, &wire] {
         let scans = make_scans(vec![scan(path, false).unwrap()]);
         let symbol = scans.files[0].syms.iter().position(|s| s.hash == name_hash("marker")).unwrap();

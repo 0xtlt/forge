@@ -240,6 +240,16 @@ fn size_policy(tcx: TyCtxt<'_>) -> crate::backend::InlinePolicy {
     }
 }
 
+fn opt_size_of(policy: crate::backend::InlinePolicy) -> crate::backend::ir::OptSize {
+    match policy {
+        crate::backend::InlinePolicy::Size => crate::backend::ir::OptSize::Size,
+        crate::backend::InlinePolicy::MinSize => crate::backend::ir::OptSize::MinSize,
+        crate::backend::InlinePolicy::Default | crate::backend::InlinePolicy::ShareCallees => {
+            crate::backend::ir::OptSize::None
+        }
+    }
+}
+
 fn compile_options(tcx: TyCtxt<'_>) -> crate::backend::CompileOptions {
     crate::backend::CompileOptions {
         triple: rustc_codegen_ssa::back::versioned_llvm_target(tcx.sess).into_owned(),
@@ -710,7 +720,14 @@ fn whole_program(module: &mut ForgeModule, name: &str, cache: &mut Option<(PathB
         // all of the work.
         crate::lto::Role::Write(path) => {
             if lto_raw(module) {
-                crate::lto::write(path, &module.module, &module.lto_private, &module.asm_syms, level_number(module.opts.opt_level))?;
+                crate::lto::write(
+                    path,
+                    &module.module,
+                    &module.lto_private,
+                    &module.asm_syms,
+                    level_number(module.opts.opt_level),
+                    opt_size_of(module.opts.inline_policy),
+                )?;
                 if crate::env_flag("FORGE_TIME") {
                     eprintln!("[forge] {name}: wrote LTO module {} in {:?}", path.display(), t0.elapsed());
                 }
@@ -762,12 +779,21 @@ fn whole_program(module: &mut ForgeModule, name: &str, cache: &mut Option<(PathB
             let mut parts = Vec::with_capacity(1 + loaded.len());
             parts.push(own);
             let level = level_number(module.opts.opt_level);
+            let root_size = opt_size_of(module.opts.inline_policy);
             for mut l in loaded {
-                // Each crate keeps its own level (the Forge-built std is
-                // compiled at O2).
-                if l.level < level {
+                // Each crate keeps its own optimization level and size policy
+                // (e.g. the Forge-built std at O2, or dependency crates built
+                // with `opt-level = "s"` / `"z"`).
+                let cap_level = l.level < level;
+                let set_size = l.opt_size > root_size;
+                if cap_level || set_size {
                     for b in l.module.bodies.iter_mut().flatten() {
-                        b.opt_cap = l.level;
+                        if cap_level {
+                            b.opt_cap = if b.opt_cap == 0 { l.level } else { b.opt_cap.min(l.level) };
+                        }
+                        if set_size {
+                            b.opt_size = b.opt_size.max(l.opt_size);
+                        }
                     }
                 }
                 private.extend(l.private);
@@ -1443,6 +1469,7 @@ fn emit_module(
             &module.lto_private,
             &module.asm_syms,
             level_number(module.opts.opt_level),
+            opt_size_of(module.opts.inline_policy),
             target,
             want_digest,
         )?;

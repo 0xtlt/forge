@@ -1365,7 +1365,7 @@ pub(crate) fn write_function(w: &mut Writer<'_>, f: &Function, include_header: b
     // the bytes it was.)
     let locs_flag = if f.locs.is_empty() { 0 } else { LOCS_COLUMNS };
     w.u8(fp16 | ((f.pre_opt as u8) << 2) | ((has_tail as u8) << 3) | ((f.ptr_32 as u8) << 4) | (f.stack_protector.bits() << 5) | locs_flag);
-    w.u8(f.opt_cap);
+    w.u8((f.opt_cap & 0x03) | ((f.opt_size.bits() & 0x03) << 4));
 
     w.len(f.insts.len());
     for inst in &f.insts {
@@ -1542,7 +1542,12 @@ pub(crate) fn read_function(
     };
     let pre_opt = (flags & 0x04) != 0;
     let ptr_32 = (flags & 0x10) != 0;
-    let opt_cap = r.u8()?;
+    let opt_byte = r.u8()?;
+    if (opt_byte & !0x33) != 0 {
+        return Err(invalid());
+    }
+    let opt_cap = opt_byte & 0x03;
+    let opt_size = crate::OptSize::from_bits((opt_byte >> 4) & 0x03).ok_or_else(invalid)?;
 
     let (n_insts, mut insts) = r.vec(1)?;
     for _ in 0..n_insts {
@@ -1742,6 +1747,7 @@ pub(crate) fn read_function(
             emit_order,
             heap_promoted,
             opt_cap,
+            opt_size,
             pre_opt,
             locs,
             pgo_entry_count: None,

@@ -861,6 +861,14 @@ fn parse_body(p: &mut P<'_>, decls: &ModuleDecls, decl: &FuncDecl) -> R<Function
             if f.opt_cap > 3 { return p.err("invalid optimization level"); }
             continue;
         }
+        if first == "opt_size" && cur.is_none() {
+            let mode = p.ident()?;
+            let Some(mode) = crate::OptSize::from_name(mode) else {
+                return p.err(format!("unknown size optimization mode `{mode}` (none, s, z)"));
+            };
+            f.opt_size = mode;
+            continue;
+        }
         if first == "pre_opt" && cur.is_none() {
             f.pre_opt = true;
             f.heap_promoted = p.integer("promoted size")?;
@@ -1413,7 +1421,7 @@ mod metadata_tests {
             "data @x local bss align 3 zero 1", "decl @f(i64, ... i64, ...) import"] {
             assert!(parse_module(decl).is_err(), "{decl}");
         }
-        for item in ["ro_args 0", "deref_args 0 8 1", "noalias_args -1", "pre_opt 4294967296", "opt_cap 256",
+        for item in ["ro_args 0", "deref_args 0 8 1", "noalias_args -1", "pre_opt 4294967296", "opt_cap 256", "opt_size bogus",
             "ss0 = slot -1 align 8", "ss3 = slot 8 align 8", "sig2 = (i64)", "loc -1", "trap 65536",
             "v1 = load.i8 v0+4294967296", "v1 = extractlane.i8x16 v0, 4294967296"] {
             let src = format!("func @f(i64) export {{\n{item}\nblock0(v0: i64):\n  return\n}}\n");

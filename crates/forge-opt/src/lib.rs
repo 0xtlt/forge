@@ -1339,15 +1339,27 @@ pub fn print_timings() {
 
 // ------------------------------------------------------------------ entry points
 
-/// `level`, lowered to the function's own cap ([`Function::opt_cap`]).
+/// `level`, lowered to the function's own cap ([`Function::opt_cap`],
+/// and at most `O2` when [`Function::opt_size`] requests size optimization).
 pub(crate) fn capped(level: OptLevel, f: &Function) -> OptLevel {
-    let cap = match f.opt_cap {
-        0 => return level,
+    let mut cap = match f.opt_cap {
+        0 => level,
         1 => OptLevel::O1,
         2 => OptLevel::O2,
         _ => OptLevel::O3,
     };
+    if f.opt_size != forge_ir::OptSize::None {
+        cap = cap.min(OptLevel::O2);
+    }
     level.min(cap)
+}
+
+/// Effective size optimization level for `f` (`0` = speed, `1` = `-Os`, `2` = `-Oz`).
+/// Uses the stricter of the module's size level (when `f` runs at the module's
+/// optimization level) and `f`'s own [`Function::opt_size`].
+pub(crate) fn effective_size_level(module_level: OptLevel, module_size: u8, func_level: OptLevel, f: &Function) -> u8 {
+    let base = if func_level == module_level { module_size } else { 0 };
+    base.max(f.opt_size.level())
 }
 
 /// Optimizes a whole module: interprocedural passes (inlining) plus the
@@ -1489,8 +1501,19 @@ fn sret_promote_and_clean(module: &mut Module, level: OptLevel) {
 /// only made when a link asks for it: compiling the module the hook saw
 /// gives the code [`optimize_module`] would have led to. `level` is not O0.
 pub fn optimize_module_early(module: &mut Module, level: OptLevel, after_inline: &mut dyn FnMut(&Module)) {
+    optimize_module_early_with_policy(module, level, InlinePolicy::Default, after_inline);
+}
+
+/// [`optimize_module_early`] under `policy` (preserving `-Copt-level=s`/`z`
+/// thresholds and pipeline exclusions for deferred libraries).
+pub fn optimize_module_early_with_policy(
+    module: &mut Module,
+    level: OptLevel,
+    policy: InlinePolicy,
+    after_inline: &mut dyn FnMut(&Module),
+) {
     debug_assert!(level != OptLevel::O0);
-    inline::optimize_module_staged(module, level, Some(after_inline), true, InlinePolicy::Default);
+    inline::optimize_module_staged(module, level, Some(after_inline), true, policy);
     if options().time {
         print_timings();
     }
