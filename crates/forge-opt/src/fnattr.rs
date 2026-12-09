@@ -329,7 +329,9 @@ pub(crate) fn mark_local_nounwind(m: &mut Module) {
 
 /// Persists inferred per-parameter `nocapture` masks on [`FuncDecl::nocapture`]
 /// so codegen can prove local stack addresses do not escape across earlier
-/// calls before a tail call.
+/// calls before a tail call. Excludes `null_tested` parameters because
+/// `tail_call` trusts `FuncDecl::nocapture` for arbitrary stack-derived
+/// arguments (including shifted `p + k` probes).
 pub(crate) fn mark_nocapture(m: &mut Module) {
     let Some(sums) = solve_module(&m.bodies, &m.decls) else { return };
     for (i, d) in m.decls.funcs.iter_mut().enumerate() {
@@ -337,7 +339,7 @@ pub(crate) fn mark_nocapture(m: &mut Module) {
         d.nocapture = if d.linkage == Linkage::Weak {
             abi
         } else if let Some(s) = sums.get(FuncId::new(i)) {
-            s.nocapture | abi
+            (s.nocapture & !s.null_tested) | abi
         } else {
             abi
         };
@@ -385,6 +387,9 @@ impl Summaries {
     pub fn nounwind(&self, f: FuncId) -> bool {
         self.nounwind.get(f.index()).is_some_and(|b| b.load(Ordering::Acquire))
     }
+    /// Publishes the summary for `f`. Each `FuncId` must be published at most
+    /// once so concurrent readers observing `VALID` with `Acquire` cannot mix
+    /// `null_tested` and `v` halves from different writes.
     pub fn set(&self, f: FuncId, mut s: Summary) {
         let abi = self.abi[f.index()];
         let forced_abi = abi & !s.nocapture;

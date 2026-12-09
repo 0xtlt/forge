@@ -240,6 +240,37 @@ fn exposed_null_check_noalias_direct(x: &mut u64, hint: usize) -> u64 {
     *x
 }
 
+#[inline(never)]
+fn tail_null_clobber() -> usize {
+    let buf = black_box([0xAAu8; 1024]);
+    buf.iter().map(|&b| b as usize).sum()
+}
+
+#[inline(never)]
+fn tail_null_reader(a: usize) -> u64 {
+    black_box(tail_null_clobber());
+    if a == 0 {
+        return 0;
+    }
+    unsafe { *std::ptr::with_exposed_provenance::<u64>(a) }
+}
+
+#[inline(never)]
+fn tail_null_scan(hint: usize) -> u64 {
+    let mut x = black_box(10u64);
+    let a = (&mut x as *mut u64).expose_provenance();
+    let base = hint.wrapping_sub(16384);
+    let mut found = 0usize;
+    for off in 0..32768usize {
+        let g = base.wrapping_add(off);
+        if ptr_is_null(a.wrapping_add(g.wrapping_neg()) as *const u8) {
+            found = g;
+            break;
+        }
+    }
+    tail_null_reader(found)
+}
+
 fn main() {
     println!("repeat: {}", repeat_union_bytes(black_box(7)));
     let mut pair = black_box([1u64, 2u64]);
@@ -249,8 +280,9 @@ fn main() {
     let hint_nt_wrap = (&cell_nt_wrap as *const u64 as usize).wrapping_add(black_box(16));
     let mut cell_nt_direct = black_box(0u64);
     let hint_nt_direct = (&cell_nt_direct as *const u64 as usize).wrapping_add(black_box(16));
+    let hint_tail = (&cell_nt_direct as *const u64 as usize).wrapping_add(black_box(0));
     println!(
-        "exposed: {} {} {} {} {} {} {} {}",
+        "exposed: {} {} {} {} {} {} {} {} {}",
         exposed_store_bits(),
         exposed_store_bsearch(),
         exposed_store_table(),
@@ -259,6 +291,7 @@ fn main() {
         exposed_null_check_slot_direct(),
         exposed_null_check_noalias_wrap(&mut cell_nt_wrap, hint_nt_wrap),
         exposed_null_check_noalias_direct(&mut cell_nt_direct, hint_nt_direct),
+        tail_null_scan(hint_tail),
     );
     let xs: Vec<u32> = (0..100).collect();
     let e = (3u64, 5u64);
