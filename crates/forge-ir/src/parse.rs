@@ -673,6 +673,10 @@ pub fn parse_module(src: &str) -> Result<Module, ParseError> {
         m.decls.debug = Some(dbg);
     }
     // Pass 2: data contents.
+    // A `zero` initializer is the one length the text claims without
+    // carrying its bytes: bound what the module can allocate for it, as the
+    // wire decoder bounds its own allocations.
+    let mut zero_fill_budget = crate::wire::MAX_DECODE_BYTES;
     for (id, ci, pos) in datas {
         let mut p = P { lexed: &chunks[ci], pos };
         p.expect_ident("align")?;
@@ -680,6 +684,13 @@ pub fn parse_module(src: &str) -> Result<Module, ParseError> {
         let zeroed = m.decls.data(id).kind == DataKind::Zeroed;
         let (bytes, mut relocs) = if p.eat_ident("zero") {
             let size: usize = p.integer("zero-fill size")?;
+            if size > zero_fill_budget {
+                return p.err(format!(
+                    "zero-filled data exceeds the {}-byte module decode budget",
+                    crate::wire::MAX_DECODE_BYTES
+                ));
+            }
+            zero_fill_budget -= size;
             let mut bytes = Vec::new();
             if bytes.try_reserve_exact(size).is_err() { return p.err("zero-fill size too large"); }
             bytes.resize(size, 0);
@@ -1445,6 +1456,19 @@ mod metadata_tests {
             } else { src };
             assert!(parse_module(&src).is_err(), "{item}");
         }
+    }
+
+    #[test]
+    fn zero_filled_data_is_bounded_by_the_module_decode_budget() {
+        // A tiny text module must not allocate a multi-gigabyte buffer from
+        // the length a `zero` initializer claims.
+        let over = crate::wire::MAX_DECODE_BYTES + 1;
+        let err = parse_module(&format!("data @x local bss align 1 zero {over}")).unwrap_err();
+        assert!(err.msg.contains("decode budget"), "{err}");
+        // The budget is per module, shared by all its zero-filled data.
+        let half = crate::wire::MAX_DECODE_BYTES / 2 + 1;
+        let src = format!("data @a local bss align 1 zero {half}\ndata @b local bss align 1 zero {half}\n");
+        assert!(parse_module(&src).is_err());
     }
 }
 
