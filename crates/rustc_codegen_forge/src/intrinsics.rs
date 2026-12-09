@@ -90,6 +90,34 @@ fn element_distance(fx: &mut FunctionCx<'_, '_, '_>, diff: Value, stride: u64, u
     }
 }
 
+pub(crate) fn emit_invalid_monomorphization(
+    fx: &FunctionCx<'_, '_, '_>,
+    span: rustc_span::Span,
+    name: rustc_span::Symbol,
+    detail: impl std::fmt::Display,
+) {
+    let mut diag = fx.tcx.dcx().struct_span_err(
+        span,
+        format!("invalid monomorphization of `{name}` intrinsic: {detail}"),
+    );
+    diag.code(rustc_errors::codes::E0511);
+    diag.emit();
+}
+
+fn require_basic_int<'tcx>(
+    fx: &FunctionCx<'_, '_, 'tcx>,
+    span: rustc_span::Span,
+    name: rustc_span::Symbol,
+    ty: ty::Ty<'tcx>,
+) -> bool {
+    if matches!(ty.kind(), ty::Int(_) | ty::Uint(_)) {
+        true
+    } else {
+        emit_invalid_monomorphization(fx, span, name, format_args!("expected basic integer type, found `{ty}`"));
+        false
+    }
+}
+
 pub(crate) fn codegen_intrinsic_call<'tcx>(
     fx: &mut FunctionCx<'_, '_, 'tcx>,
     instance: Instance<'tcx>,
@@ -187,6 +215,11 @@ pub(crate) fn codegen_intrinsic_call<'tcx>(
             ret.write_cvalue(fx, CValue::by_val(v, usize_layout));
         }
         sym::exact_div => {
+            let arg_ty = fx.monomorphize(args[0].node.ty(fx.mir, fx.tcx));
+            if !require_basic_int(fx, source_info.span, intrinsic, arg_ty) {
+                finish(fx, target);
+                return Ok(());
+            }
             args!(fx, args => (x, y));
             let signed = type_sign(x.layout().ty);
             let (a, b) = (x.load_scalar(fx), y.load_scalar(fx));
@@ -233,12 +266,22 @@ pub(crate) fn codegen_intrinsic_call<'tcx>(
             ret.write_cvalue(fx, v);
         }
         sym::saturating_add | sym::saturating_sub => {
+            let arg_ty = fx.monomorphize(args[0].node.ty(fx.mir, fx.tcx));
+            if !require_basic_int(fx, source_info.span, intrinsic, arg_ty) {
+                finish(fx, target);
+                return Ok(());
+            }
             args!(fx, args => (lhs, rhs));
             let op = if intrinsic == sym::saturating_add { BinOp::Add } else { BinOp::Sub };
             let r = crate::num::codegen_saturating_int_binop(fx, op, lhs, rhs);
             ret.write_cvalue(fx, r);
         }
         sym::rotate_left | sym::rotate_right => {
+            let arg_ty = fx.monomorphize(args[0].node.ty(fx.mir, fx.tcx));
+            if !require_basic_int(fx, source_info.span, intrinsic, arg_ty) {
+                finish(fx, target);
+                return Ok(());
+            }
             args!(fx, args => (x, y));
             let layout = x.layout();
             let xv = x.load_scalar(fx);
@@ -267,6 +310,11 @@ pub(crate) fn codegen_intrinsic_call<'tcx>(
             ret.write_cvalue(fx, CValue::by_val(v, layout));
         }
         sym::ctlz | sym::ctlz_nonzero | sym::cttz | sym::cttz_nonzero | sym::ctpop => {
+            let arg_ty = fx.monomorphize(args[0].node.ty(fx.mir, fx.tcx));
+            if !require_basic_int(fx, source_info.span, intrinsic, arg_ty) {
+                finish(fx, target);
+                return Ok(());
+            }
             args!(fx, args => (arg));
             let v = arg.load_scalar(fx);
             let ty = fx.bcx.ty(v);
@@ -280,6 +328,11 @@ pub(crate) fn codegen_intrinsic_call<'tcx>(
             ret.write_cvalue(fx, CValue::by_val(r, ret.layout()));
         }
         sym::bitreverse | sym::bswap => {
+            let arg_ty = fx.monomorphize(args[0].node.ty(fx.mir, fx.tcx));
+            if !require_basic_int(fx, source_info.span, intrinsic, arg_ty) {
+                finish(fx, target);
+                return Ok(());
+            }
             args!(fx, args => (arg));
             let v = arg.load_scalar(fx);
             let ty = fx.bcx.ty(v);

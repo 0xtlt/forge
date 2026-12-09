@@ -2403,6 +2403,40 @@ block3(v30: i64):
 }
 
 #[test]
+fn loop_vectorize_clones_both_results_of_an_invariant_overflow_check() {
+    // b[i] = a[i] + (n as u8).saturating_sub(5), the saturating subtraction
+    // computed in the loop as `usub_overflow` + `select` on its flag.
+    let kern = r#"
+func @kern(i64, i64, i64) -> i64 local {
+block0(v0: i64, v1: i64, v2: i64):
+  v3 = iconst.i64 0
+  jump block1(v3)
+block1(v10: i64):
+  v11 = icmp ult v10, v2
+  brif v11, block2, block3(v10)
+block2:
+  v12 = iadd v0, v10
+  v13 = load.i8 notrap v12
+  v14 = trunc.i8 v2
+  v15 = iconst.i8 5
+  v16, v17 = usub_overflow v14, v15
+  v18 = iconst.i8 0
+  v19 = select v17, v18, v16
+  v20 = iadd v13, v19
+  v21 = iadd v1, v10
+  store notrap v20, v21
+  v22 = iconst.i64 1
+  v23 = iadd v10, v22
+  jump block1(v23)
+block3(v30: i64):
+  return v30
+}
+"#;
+    let src = int_driver(kern, 0, "i64");
+    check_vectorized(&src, &["viadd.i8x16"], &trip_offset_cases(4000));
+}
+
+#[test]
 fn loop_vectorize_pointer_induction_and_iv_data() {
     // for (p, q) in zip(src, dst): *q = (*p as f64 bits) ... with pointer IVs
     // `p != end` (step 8), and dst2[i] = i * 3 (induction used as data).
@@ -12292,6 +12326,48 @@ block0(count: i64):
 }
 
 #[test]
+fn address_offset_steps_do_not_overflow_i64() {
+    // A step wider than i32 cannot move an i32 offset: it is rejected
+    // before the addition, which used to overflow i64 and panic.
+    let src = r#"
+data @d local rodata align 8 = "0123456789abcdef"
+func @huge(i64) -> i64 export {
+  ss0 = slot 16 align 8
+block0(v0: i64):
+  p = stack_addr ss0+8
+  max = iconst.i64 9223372036854775807
+  q = iadd p, max
+  s = symbol_addr @d
+  r = iadd s, max
+  t = iadd q, r
+  return t
+}
+"#;
+    let t = text(&passes(src, &["instcombine"]), "huge");
+    assert_has(&t, "stack_addr ss0+8");
+    assert_has(&t, "symbol_addr @d");
+    // A step that fits still folds into the offset.
+    let small = r#"
+data @d local rodata align 8 = "0123456789abcdef"
+func @small(i64) -> i64 export {
+  ss0 = slot 16 align 8
+block0(v0: i64):
+  p = stack_addr ss0+8
+  four = iconst.i64 4
+  q = iadd p, four
+  s = symbol_addr @d
+  back = iconst.i64 -12
+  r = iadd s, back
+  t = iadd q, r
+  return t
+}
+"#;
+    let t = text(&passes(small, &["instcombine"]), "small");
+    assert_has(&t, "stack_addr ss0+12");
+    assert_has(&t, "symbol_addr @d-12");
+}
+
+#[test]
 fn same_width_niche_test_uses_only_the_range_check() {
     // On the true edge, tag - 8 ranges from 1 to 3. When the range
     // includes tag 8 instead, zero is a real result of the true arm.
@@ -13817,4 +13893,63 @@ block2: cold
         let kept_calls = t.matches("call @mid").count() + t.matches("call @guard").count();
         assert_eq!(kept_calls, usize::from(msvc), "msvc: {msvc}\n{t}");
     }
+}
+
+/// The bounds check of a promoted allocation adds a load/store offset to the
+/// offset derived for its address. A derived offset near `i64::MAX` plus one
+/// must not overflow: the access is outside the allocation, so nothing is
+/// promoted.
+#[test]
+fn heap2stack_huge_derived_offset_does_not_overflow() {
+    let src = r#"
+decl @__rust_alloc(i64, i64) -> i64 import
+decl @__rust_dealloc(i64, i64, i64) import
+func @f(i64) -> i64 export {
+block0(v0: i64):
+  v1 = iconst.i64 8
+  v2 = iconst.i64 8
+  v3 = call @__rust_alloc(v1, v2)
+  v4 = iconst.i64 9223372036854775807
+  v5 = iadd v3, v4
+  v6 = load.i64 v5+1
+  call @__rust_dealloc(v3, v1, v2)
+  return v6
+}
+"#;
+    let m = passes(src, &["heap2stack"]);
+    let t = text(&m, "f");
+    assert_has(&t, "__rust_alloc");
+}
+
+#[test]
+fn merge_funcs_keeps_distinct_function_alignment() {
+    let src = r#"
+func @a(i64) -> i64 export align 4096 {
+block0(v0: i64):
+  v1 = iconst.i64 11
+  v2 = iadd v0, v1
+  v3 = iconst.i64 3
+  v4 = imul v2, v3
+  v5 = iconst.i64 7
+  v6 = bxor v4, v5
+  return v6
+}
+func @b(i64) -> i64 export {
+block0(v0: i64):
+  v1 = iconst.i64 11
+  v2 = iadd v0, v1
+  v3 = iconst.i64 3
+  v4 = imul v2, v3
+  v5 = iconst.i64 7
+  v6 = bxor v4, v5
+  return v6
+}
+"#;
+    let mut m = parse(src);
+    crate::optimize_module(&mut m, OptLevel::O2);
+    forge_ir::verify::verify_module(&m).unwrap();
+    let a = m.decls.func_by_name("a").unwrap();
+    let b = m.decls.func_by_name("b").unwrap();
+    assert_eq!(m.decls.func(a).align, 4096);
+    assert_eq!(m.decls.func(b).align, 0);
 }

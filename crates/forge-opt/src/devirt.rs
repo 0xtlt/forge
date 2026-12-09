@@ -26,10 +26,10 @@
 //! drop slot of types without drop glue), and a `call_indirect` whose
 //! callee is one function with the call's signature becomes a `call`.
 //!
-//! Only defined, read-only, non-weak data is read, at offsets inside the
-//! object, and a pointer only where a relocation starts: anything else
-//! leaves the load alone. The call keeps its place, its arguments and its
-//! results, so an invoking call keeps its unwind edge.
+//! Only defined, read-only, non-preemptible (`Local` or `Hidden`) data is
+//! read, at offsets inside the object, and a pointer only where a relocation
+//! starts: anything else leaves the load alone. The call keeps its place, its
+//! arguments and its results, so an invoking call keeps its unwind edge.
 
 use forge_ir::*;
 use rustc_hash::FxHashMap;
@@ -47,8 +47,8 @@ pub(crate) enum Slot {
 }
 
 /// The contents a load of `ty` at `off` in `d` always sees, when `d` is
-/// read-only data defined here (another object may replace a weak one)
-/// and the load stays inside it. A relocation is only read whole.
+/// non-preemptible read-only data defined here and the load stays inside it.
+/// A relocation is only read whole.
 pub(crate) fn read_slot(decls: &ModuleDecls, ptr_32: bool, d: DataId, off: i64, ty: Type) -> Option<Slot> {
     let dd = decls.datas.get(d.index())?;
     // Only non-preemptible definitions: `Weak` can be overridden at link time,

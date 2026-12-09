@@ -155,6 +155,7 @@ fn rebuild_inner<const RESOLVED: bool>(f: &mut Function, ninsts: usize) {
     g.deref_args = std::mem::take(&mut f.deref_args);
     g.heap_promoted = f.heap_promoted;
     g.opt_cap = f.opt_cap;
+    g.opt_size = f.opt_size;
     g.pre_opt = f.pre_opt;
     g.aarch64_fp16 = f.aarch64_fp16;
     g.stack_protector = f.stack_protector;

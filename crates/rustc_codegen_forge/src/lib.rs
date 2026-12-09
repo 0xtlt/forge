@@ -1114,4 +1114,395 @@ fn main() {{
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    fn find_plugin_for_tests() -> Option<std::path::PathBuf> {
+        let ext = if cfg!(target_os = "macos") {
+            "dylib"
+        } else if cfg!(windows) {
+            "dll"
+        } else {
+            "so"
+        };
+        let lib_name = if cfg!(windows) {
+            format!("rustc_codegen_forge.{ext}")
+        } else {
+            format!("librustc_codegen_forge.{ext}")
+        };
+        std::env::var_os("FORGE_BACKEND")
+            .map(std::path::PathBuf::from)
+            .or_else(|| {
+                let exe = std::env::current_exe().ok()?;
+                exe.ancestors().take(6).map(|d| d.join(&lib_name)).find(|p| p.is_file())
+            })
+            .filter(|p| p.is_file())
+    }
+
+    struct TempDirGuard(std::path::PathBuf);
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn test_temp_dir(tag: &str) -> TempDirGuard {
+        let dir = std::env::temp_dir().join(format!("forge-ui-reg-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        TempDirGuard(dir)
+    }
+
+    #[cfg(forge_rustc_1_102)]
+    fn rustc_is_nightly(rustc: &std::ffi::OsStr) -> bool {
+        std::process::Command::new(rustc)
+            .arg("--version")
+            .output()
+            .ok()
+            .is_some_and(|o| String::from_utf8_lossy(&o.stdout).contains("nightly"))
+    }
+
+    fn exe_path(dir: &std::path::Path, stem: &str) -> std::path::PathBuf {
+        if cfg!(windows) {
+            dir.join(format!("{stem}.exe"))
+        } else {
+            dir.join(stem)
+        }
+    }
+
+    #[test]
+    fn duplicate_main_emits_diagnostic_without_ice() {
+        let Some(plugin) = find_plugin_for_tests() else {
+            return;
+        };
+        let dir = test_temp_dir("dupe-main");
+        let rs = dir.0.join("dupe.rs");
+        let bin = exe_path(&dir.0, "dupe");
+        std::fs::write(
+            &rs,
+            r#"
+fn main() {
+    extern "Rust" {
+        fn main();
+    }
+    unsafe { main(); }
+}
+"#,
+        )
+        .unwrap();
+        let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+        let out = std::process::Command::new(&rustc)
+            .arg(format!("-Zcodegen-backend={}", plugin.display()))
+            .arg(&rs)
+            .arg("-o")
+            .arg(&bin)
+            .output()
+            .unwrap();
+        assert!(!out.status.success(), "expected compilation error");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains("entry symbol `main` declared multiple times"), "{stderr}");
+        assert!(!stderr.contains("panicked at") && !stderr.contains("internal compiler error"), "{stderr}");
+    }
+
+    #[test]
+    fn transmute_scalar_pair_differing_field_widths() {
+        let Some(plugin) = find_plugin_for_tests() else {
+            return;
+        };
+        let dir = test_temp_dir("niche-transmute");
+        let rs = dir.0.join("t.rs");
+        let bin = exe_path(&dir.0, "t");
+        std::fs::write(
+            &rs,
+            r#"
+#[allow(dead_code)]
+enum Foo { A, B }
+#[allow(dead_code)]
+struct Bar { a: usize, b: usize }
+
+fn main() {
+    let v0: Option<(usize, Foo)> = unsafe { std::mem::transmute(Bar { a: 0, b: 0 }) };
+    let v1: Option<(usize, Foo)> = unsafe { std::mem::transmute(Bar { a: 1, b: 0 }) };
+    assert!(matches!(v0, Some((0, Foo::A))));
+    assert!(matches!(v1, Some((1, Foo::A))));
+}
+"#,
+        )
+        .unwrap();
+        let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+        let out = std::process::Command::new(&rustc)
+            .arg(format!("-Zcodegen-backend={}", plugin.display()))
+            .arg("-Cdebug-assertions")
+            .arg(&rs)
+            .arg("-o")
+            .arg(&bin)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "compile failed:\n{}", String::from_utf8_lossy(&out.stderr));
+        let run = std::process::Command::new(&bin).output().unwrap();
+        assert!(run.status.success(), "run failed:\n{}", String::from_utf8_lossy(&run.stderr));
+    }
+
+    #[test]
+    fn anon_constants_deduplicated_at_o0() {
+        let Some(plugin) = find_plugin_for_tests() else {
+            return;
+        };
+        let dir = test_temp_dir("anon-dedup-o0");
+        let rs = dir.0.join("t.rs");
+        let bin = exe_path(&dir.0, "t");
+        std::fs::write(
+            &rs,
+            r#"
+#![allow(ambiguous_wide_pointer_comparisons)]
+use std::sync::Arc;
+use std::task::{Wake, Waker};
+
+trait Foo { fn id(&self) -> usize; }
+impl<T> Foo for T { fn id(&self) -> usize { std::mem::size_of::<T>() } }
+
+#[inline(never)]
+fn simple_eq(a: *const dyn Foo, b: *const dyn Foo) -> bool { a == b }
+
+fn main() {
+    assert!(simple_eq(&0u8 as *const _, &0u8 as *const _));
+    assert!(!simple_eq(&0u8 as *const _, &1u8 as *const _));
+
+    const A: [u8; 2] = [b'h', b'i'];
+    const B: &'static [u8; 2] = &A;
+    const C: *const u8 = B as *const u8;
+    assert_eq!(&A as *const u8, C);
+
+    struct NoopWaker;
+    impl Wake for NoopWaker { fn wake(self: Arc<Self>) {} }
+    let w = Waker::from(Arc::new(NoopWaker));
+    let c = w.clone();
+    assert!(w.will_wake(&c));
+    assert!(c.will_wake(&w));
+}
+"#,
+        )
+        .unwrap();
+        let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+        let out = std::process::Command::new(&rustc)
+            .arg(format!("-Zcodegen-backend={}", plugin.display()))
+            .arg("-Copt-level=0")
+            .arg(&rs)
+            .arg("-o")
+            .arg(&bin)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "compile failed:\n{}", String::from_utf8_lossy(&out.stderr));
+        let run = std::process::Command::new(&bin).output().unwrap();
+        assert!(run.status.success(), "run failed:\n{}", String::from_utf8_lossy(&run.stderr));
+    }
+
+    #[cfg(forge_rustc_1_102)]
+    #[test]
+    fn nightly_ui_fixes_end_to_end() {
+        let Some(plugin) = find_plugin_for_tests() else {
+            return;
+        };
+        let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+        if !rustc_is_nightly(&rustc) {
+            return;
+        }
+        let dir = test_temp_dir("nightly-ui-fixes");
+
+        // 1. Invalid SIMD and integer intrinsic monomorphizations emit E0511 without ICE.
+        let bad_rs = dir.0.join("bad_mono.rs");
+        std::fs::write(
+            &bad_rs,
+            r#"
+#![feature(repr_simd, core_intrinsics)]
+#![crate_type = "rlib"]
+use std::intrinsics;
+use std::intrinsics::simd::{simd_add, simd_cast, simd_select, simd_shuffle};
+
+#[derive(Copy, Clone)]
+pub struct Foo(i64);
+
+#[repr(simd)]
+#[derive(Copy, Clone)]
+pub struct U32x4([u32; 4]);
+
+pub unsafe fn bad(x: Foo, v: U32x4) {
+    let _ = intrinsics::cttz(x);
+    let _ = simd_add(0i32, 1i32);
+    let _ = simd_add(x, x);
+    let _: i32 = simd_cast(0i32);
+    let _ = simd_select(v, 0u32, 1u32);
+    let _: U32x4 = simd_shuffle(v, v, const { [0u32; 4] });
+}
+"#,
+        )
+        .unwrap();
+        let out = std::process::Command::new(&rustc)
+            .arg(format!("-Zcodegen-backend={}", plugin.display()))
+            .arg(&bad_rs)
+            .arg("-o")
+            .arg(dir.0.join("libbad_mono.rlib"))
+            .output()
+            .unwrap();
+        assert!(!out.status.success(), "expected E0511 errors");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains("E0511"), "{stderr}");
+        assert!(!stderr.contains("panicked at") && !stderr.contains("internal compiler error"), "{stderr}");
+
+        // 2. Async drop of sync gen block compiles without `ArgAbi left behind` panic.
+        let async_rs = dir.0.join("async_gen.rs");
+        std::fs::write(
+            &async_rs,
+            r#"
+#![feature(async_drop, gen_blocks)]
+#![allow(incomplete_features, unused)]
+#![crate_type = "lib"]
+pub async fn html() {
+    async gen {
+        gen { yield };
+        yield
+    };
+}
+"#,
+        )
+        .unwrap();
+        let out = std::process::Command::new(&rustc)
+            .arg(format!("-Zcodegen-backend={}", plugin.display()))
+            .arg("--edition=2024")
+            .arg(&async_rs)
+            .arg("-o")
+            .arg(dir.0.join("libasync_gen.rlib"))
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "async_gen failed:\n{}", String::from_utf8_lossy(&out.stderr));
+
+        // 3. `#[rustc_align(4096)]` on dyn trait methods + `asm!(..., options(may_unwind))` + const static merge.
+        let run_rs = dir.0.join("runtime_fixes.rs");
+        let run_bin = exe_path(&dir.0, "runtime_fixes");
+        let call_inst = if cfg!(target_arch = "aarch64") { "bl {}" } else { "call {}" };
+        std::fs::write(
+            &run_rs,
+            format!(
+                r#"
+#![feature(rustc_attrs, fn_align, asm_unwind, adt_const_params, unsized_const_params)]
+#![allow(incomplete_features)]
+use std::arch::asm;
+use std::panic::{{catch_unwind, resume_unwind, AssertUnwindSafe}};
+
+trait Aligned {{
+    #[rustc_align(4096)]
+    fn foo(&self);
+}}
+
+struct DropFlag<'a>(&'a mut bool);
+impl Drop for DropFlag<'_> {{
+    fn drop(&mut self) {{ *self.0 = false; }}
+}}
+
+extern "C-unwind" fn panicky() {{ resume_unwind(Box::new(())); }}
+
+static FOO: usize = 42;
+const BAR: &usize = &FOO;
+fn check_const<const X: &'static usize>() {{
+    assert_eq!(cfg!(opt_mode), std::ptr::eq(X, &FOO));
+}}
+
+fn main() {{
+    assert_eq!((<dyn Aligned>::foo as fn(_) as usize & !1) % 4096, 0);
+
+    let mut flag = true;
+    catch_unwind(AssertUnwindSafe(|| {{
+        let _guard = DropFlag(&mut flag);
+        unsafe {{
+            asm!("{call_inst}", sym panicky, clobber_abi("C"), options(may_unwind));
+        }}
+    }})).expect_err("expected unwind");
+    assert!(!flag, "drop did not run on asm may_unwind");
+
+    check_const::<BAR>();
+}}
+"#
+            ),
+        )
+        .unwrap();
+        for (opt, extra_cfg) in [("0", None), ("2", Some("opt_mode"))] {
+            let mut cmd = std::process::Command::new(&rustc);
+            cmd.arg(format!("-Zcodegen-backend={}", plugin.display()))
+                .arg(format!("-Copt-level={opt}"))
+                .arg("-Cpanic=unwind")
+                .arg(&run_rs)
+                .arg("-o")
+                .arg(&run_bin);
+            if let Some(cfg) = extra_cfg {
+                cmd.args(["--cfg", cfg]);
+            }
+            let out = cmd.output().unwrap();
+            assert!(out.status.success(), "runtime_fixes -O{opt} failed:\n{}", String::from_utf8_lossy(&out.stderr));
+            let run = std::process::Command::new(&run_bin).output().unwrap();
+            assert!(run.status.success(), "runtime_fixes -O{opt} run failed:\n{}", String::from_utf8_lossy(&run.stderr));
+        }
+
+        // 4. Identical inline-asm template used with and without `may_unwind` across
+        //    16 codegen units must keep distinct wrapper symbols so `nounwind` never
+        //    clobbers `may_unwind` during module merging.
+        let cgu_rs = dir.0.join("asm_may_unwind_cgu.rs");
+        let cgu_bin = exe_path(&dir.0, "asm_may_unwind_cgu");
+        let call_reg = if cfg!(target_arch = "aarch64") { "blr {0}" } else { "call {0}" };
+        std::fs::write(
+            &cgu_rs,
+            format!(
+                r#"
+#![feature(asm_unwind)]
+use std::arch::asm;
+use std::panic::{{catch_unwind, resume_unwind, AssertUnwindSafe}};
+
+struct Guard<'a>(&'a mut bool);
+impl Drop for Guard<'_> {{
+    fn drop(&mut self) {{ *self.0 = true; }}
+}}
+
+extern "C" fn noop() {{}}
+extern "C-unwind" fn do_unwind() {{ resume_unwind(Box::new(())); }}
+
+mod plain_cgu {{
+    use super::asm;
+    #[inline(never)]
+    pub fn call_plain(f: extern "C" fn()) {{
+        unsafe {{ asm!("{call_reg}", in(reg) f, clobber_abi("C")); }}
+    }}
+}}
+
+mod unwind_cgu {{
+    use super::asm;
+    #[inline(never)]
+    pub fn call_unwind(f: extern "C-unwind" fn()) {{
+        unsafe {{ asm!("{call_reg}", in(reg) f, clobber_abi("C"), options(may_unwind)); }}
+    }}
+}}
+
+fn main() {{
+    plain_cgu::call_plain(noop);
+    let mut dropped = false;
+    catch_unwind(AssertUnwindSafe(|| {{
+        let _g = Guard(&mut dropped);
+        unwind_cgu::call_unwind(do_unwind);
+    }})).expect_err("expected unwind across 16 CGUs");
+    assert!(dropped, "Drop guard must run when identical asm template has a plain sibling CGU");
+}}
+"#
+            ),
+        )
+        .unwrap();
+        let out = std::process::Command::new(&rustc)
+            .arg(format!("-Zcodegen-backend={}", plugin.display()))
+            .arg("-Copt-level=2")
+            .arg("-Ccodegen-units=16")
+            .arg("-Cpanic=unwind")
+            .arg(&cgu_rs)
+            .arg("-o")
+            .arg(&cgu_bin)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "asm_may_unwind_cgu compile failed:\n{}", String::from_utf8_lossy(&out.stderr));
+        let run = std::process::Command::new(&cgu_bin).output().unwrap();
+        assert!(run.status.success(), "asm_may_unwind_cgu run failed:\n{}", String::from_utf8_lossy(&run.stderr));
+    }
 }

@@ -20,9 +20,6 @@ if (!$Target) {
     if ($Target -notin @('x86_64-pc-windows-gnu', 'x86_64-pc-windows-msvc')) { throw "Pass -Target: rustc's host is $Target" }
 }
 $triple = $Target
-# Without --unwind, forge leaves unwinding MSVC builds to LLVM:
-# build both sides with panic=abort so the comparison covers Forge's code.
-if ($triple -eq 'x86_64-pc-windows-msvc') { $env:CARGO_PROFILE_RELEASE_PANIC = 'abort' }
 $inputFile = (Resolve-Path 'crates\forge-x86_64\src\emit.rs').Path
 $selection = @()
 if ($Toolchain) { $selection += "+$Toolchain" }

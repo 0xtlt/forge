@@ -48,6 +48,33 @@ fn parse_print_roundtrip() {
     assert_eq!(s1, s2);
 }
 
+/// The example at the top of [`crate::print`] is the text format users
+/// copy: it must parse, verify, and be what the printer writes. Read from
+/// the source so it cannot go stale.
+#[test]
+fn the_documented_text_example_is_valid_ir() {
+    let source = include_str!("print.rs");
+    let mut example = String::new();
+    let mut inside = false;
+    for line in source.lines() {
+        let Some(doc) = line.strip_prefix("//!") else { continue };
+        if doc.trim_start().starts_with("```") {
+            if inside {
+                break;
+            }
+            inside = true;
+            continue;
+        }
+        if inside {
+            example.push_str(doc.strip_prefix(' ').unwrap_or(doc));
+            example.push('\n');
+        }
+    }
+    let m = parse_module(&example).unwrap_or_else(|e| panic!("the documented example does not parse: {e}\n{example}"));
+    verify_module(&m).unwrap();
+    assert_eq!(module_to_string(&m), example);
+}
+
 #[test]
 fn ssa_builder_loop() {
     // sum = 0; i = 0; while i < n { sum += i; i += 1 } return sum
@@ -340,6 +367,24 @@ block0(v0: i64):
     assert_eq!(d.relocs[1].addend, 2);
 }
 
+#[test]
+fn merge_identical_consts_keeps_used_roots() {
+    let mut m = parse_module(
+        r#"
+data @__forge_alloc.0 local rodata align 4 = "abcd"
+data @__forge_alloc.1 local rodata align 4 = "abcd" used
+data @__forge_alloc.2 local rodata align 8 = "\00\00\00\00\00\00\00\00" reloc 0 @__forge_alloc.0
+data @__forge_alloc.3 local rodata align 8 = "\00\00\00\00\00\00\00\00" reloc 0 @__forge_alloc.1 used
+"#,
+    )
+    .unwrap();
+    // The plain copies merge first, making the tables identical in turn.
+    // Both survivors inherit the retention request of their removed copy.
+    assert_eq!(crate::merge_identical_consts(&mut m), 2);
+    assert_eq!(m.decls.datas.len(), 2);
+    assert!(m.decls.datas.iter().all(|d| d.used && d.is_root()), "{m}");
+}
+
 /// Debug info goes through the text (a library's module for the
 /// whole-program mode) and through `merge_modules`: one table of files
 /// (the ones kept functions name), locations renumbered.
@@ -439,6 +484,11 @@ fn composite_parameter_layout_survives_text_serialization() {
     let text = "(f32 aggregate 3 4, f32, f32, i64 aggregate 2 8, i64)";
     let module = parse_module(&format!("decl @c{text} import\n")).unwrap();
     assert_eq!(crate::print::sig_to_string(&module.decls.funcs[0].sig), text);
+    // A two-f16 HFA has a 2-byte stride (what the AArch64 ABI accepts for it).
+    let text = "(f16 aggregate 2 2, f16)";
+    let module = parse_module(&format!("decl @c{text} import\n")).unwrap();
+    assert_eq!(crate::print::sig_to_string(&module.decls.funcs[0].sig), text);
+    assert!(parse_module("decl @c(f16 aggregate 2 3) import\n").is_err());
 }
 
 /// Text written before columns: `loc` and one number, the file index (14
@@ -645,4 +695,318 @@ fn commute_float_nans_roundtrips_through_text_wire_merge_and_cache() {
     // Body cache digest distinguishes strict vs RFC 3514 NaN commutativity.
     let digest = |m: &crate::Module| crate::body_cache::module_digest(m, "k").unwrap();
     assert_ne!(digest(&m), digest(&strict));
+}
+
+#[test]
+fn builder_terminates_in_unreachable_cycles_without_a_preheader() {
+    // Two unreachable blocks whose only predecessors are each other, and a
+    // later block that reads the variable: following single-predecessor
+    // blocks used to recurse forever.
+    let mut f = Function::new("cycle", Signature::new(&[], &[Type::I64]));
+    let mut ssa = SsaState::default();
+    let mut b = FunctionBuilder::new(&mut f, &mut ssa);
+    let entry = b.create_block();
+    let a = b.create_block();
+    let c = b.create_block();
+    let read = b.create_block();
+    let exit = b.create_block();
+    let v = b.declare_var(Type::I64);
+    b.switch_to_block(entry);
+    let init = b.iconst(Type::I64, 5);
+    b.def_var(v, init);
+    b.jump(exit, &[]);
+    b.switch_to_block(a);
+    b.jump(c, &[]);
+    b.switch_to_block(c);
+    let cond = b.iconst(Type::I32, 1);
+    b.brif(cond, a, &[], read, &[]);
+    b.switch_to_block(read);
+    let _ = b.use_var(v);
+    b.jump(exit, &[]);
+    b.switch_to_block(exit);
+    let r = b.use_var(v);
+    b.ret(&[r]);
+    b.finalize();
+    crate::verify::verify_function(&f, None).unwrap();
+}
+
+#[test]
+fn builder_keeps_a_parameter_that_guards_its_own_result() {
+    // An unreachable self-loop uses a variable before defining it: the back
+    // edge passes the result around, and replacing the header parameter with
+    // it would make the instruction use its own result.
+    let mut f = Function::new("self_loop", Signature::new(&[], &[Type::I64]));
+    let mut ssa = SsaState::default();
+    let mut b = FunctionBuilder::new(&mut f, &mut ssa);
+    let entry = b.create_block();
+    let loop_block = b.create_block();
+    let exit = b.create_block();
+    let v = b.declare_var(Type::I64);
+    b.switch_to_block(entry);
+    let init = b.iconst(Type::I64, 5);
+    b.def_var(v, init);
+    b.jump(exit, &[]);
+    b.switch_to_block(loop_block);
+    let x = b.use_var(v);
+    let y = b.imul(x, x);
+    b.def_var(v, y);
+    b.jump(loop_block, &[]);
+    b.switch_to_block(exit);
+    let r = b.use_var(v);
+    b.ret(&[r]);
+    b.finalize();
+    crate::verify::verify_function(&f, None).unwrap();
+}
+
+#[test]
+fn target_features_roundtrip_subset_wire_merge_and_cache() {
+    use crate::TargetFeatures;
+
+    // Subset logic and canonicalization.
+    let aes = TargetFeatures::new(vec!["aes".into()]).unwrap();
+    let avx2_aes = TargetFeatures::new(vec!["avx2".into(), "aes".into(), "aes".into()]).unwrap();
+    let avx2_vaes = TargetFeatures::new(vec!["vaes".into(), "avx2".into(), "aes".into()]).unwrap();
+    let neon = TargetFeatures::new(vec!["neon".into()]).unwrap();
+    assert_eq!(avx2_aes.as_slice(), &["aes", "avx2"]);
+    assert!(TargetFeatures::new(vec![]).is_none());
+    assert!(TargetFeatures::new(vec![String::new()]).is_none());
+    assert!(aes.is_subset_of(&aes));
+    assert!(aes.is_subset_of(&avx2_aes));
+    assert!(avx2_aes.is_subset_of(&avx2_vaes));
+    assert!(!avx2_aes.is_subset_of(&aes));
+    assert!(!aes.is_subset_of(&neon));
+    assert!(!neon.is_subset_of(&avx2_vaes));
+
+    // Text parse/print roundtrip (including canonical sorting and deduplication).
+    let src = r#"
+decl @ext_aes(i64) -> i64 import target_features "vaes,aes,aes"
+func @helper(i64) -> i64 local alwaysinline target_features "avx2, aes" {
+block0(v0: i64):
+  return v0
+}
+func @plain(i64) -> i64 export {
+block0(v0: i64):
+  v1 = call @helper(v0)
+  return v1
+}
+"#;
+    let m = parse_module(src).unwrap();
+    crate::verify::verify_module(&m).unwrap();
+    let ext = m.decls.func_by_name("ext_aes").unwrap();
+    let helper = m.decls.func_by_name("helper").unwrap();
+    let plain = m.decls.func_by_name("plain").unwrap();
+    assert_eq!(m.decls.func(ext).target_features(), &["aes", "vaes"]);
+    assert_eq!(m.decls.func(helper).target_features(), &["aes", "avx2"]);
+    assert!(m.decls.func(plain).target_features().is_empty());
+    assert!(!m.decls.func(helper).target_features_compatible_with(m.decls.func(plain)));
+    assert!(m.decls.func(plain).target_features_compatible_with(m.decls.func(helper)));
+    assert!(m.decls.func(helper).target_features_compatible_with(m.decls.func(helper)));
+
+    let text = module_to_string(&m);
+    assert!(text.contains("target_features \"aes,vaes\""), "{text}");
+    assert!(text.contains("target_features \"aes,avx2\""), "{text}");
+    assert_eq!(module_to_string(&parse_module(&text).unwrap()), text);
+
+    // Reject empty or invalid feature lists in text IR.
+    assert!(parse_module("decl @bad() import target_features \"\"\n").is_err());
+    assert!(parse_module("decl @bad() import target_features \", ,\"\n").is_err());
+    assert!(parse_module("decl @bad() import target_features \"bad feat\"\n").is_err());
+
+    // Wire (`forge-lto 7`) roundtrip + pruning.
+    let payload = crate::sidecar::encode_wire_module(&m).unwrap();
+    let decoded = crate::sidecar::decode_wire_module(&payload).unwrap();
+    assert_eq!(module_to_string(&decoded), text);
+    assert_eq!(decoded.decls.func(decoded.decls.func_by_name("helper").unwrap()).target_features(), &["aes", "avx2"]);
+    assert_eq!(decoded.decls.func(decoded.decls.func_by_name("ext_aes").unwrap()).target_features(), &["aes", "vaes"]);
+    assert!(decoded.decls.func(decoded.decls.func_by_name("plain").unwrap()).target_features().is_empty());
+
+    // Legacy `forge-lto 3` rejects target_features rather than silently dropping them.
+    assert!(crate::sidecar::encode_binary_module(&m).is_err());
+
+    // Functions without target_features leave bit 6 (`0x40`) clear.
+    let mut plain_bytes = Vec::new();
+    crate::wire::write_func_decl(&mut crate::wire::Writer::new(&mut plain_bytes), m.decls.func(plain));
+    assert_eq!(*plain_bytes.last().unwrap() & 0x40, 0);
+
+    // Wire decoder rejects malformed `target_features` payloads (count 0, unsorted, duplicate, invalid name).
+    let make_bad = |feats: &[&str]| {
+        let mut bytes = plain_bytes.clone();
+        *bytes.last_mut().unwrap() |= 0x40;
+        let mut w = crate::wire::Writer::new(&mut bytes);
+        w.len(feats.len());
+        for f in feats {
+            w.str(f);
+        }
+        bytes
+    };
+    for bad in [
+        make_bad(&[]),
+        make_bad(&["avx2", "aes"]),
+        make_bad(&["aes", "aes"]),
+        make_bad(&[""]),
+        make_bad(&["bad feat"]),
+    ] {
+        assert!(crate::wire::read_func_decl(&mut crate::wire::Reader::new(&bad)).is_err());
+    }
+
+    // `merge_modules` preserves definition target_features across Import + Export in either order.
+    let caller_mod = parse_module(r#"
+decl @aes_fn(i64) -> i64 import
+func @main(i64) -> i64 export {
+block0(v0: i64):
+  v1 = call @aes_fn(v0)
+  return v1
+}
+"#).unwrap();
+    let callee_mod = parse_module(r#"
+func @aes_fn(i64) -> i64 export target_features "aes" {
+block0(v0: i64):
+  return v0
+}
+"#).unwrap();
+    for pair in [vec![caller_mod.clone(), callee_mod.clone()], vec![callee_mod, caller_mod]] {
+        let merged = crate::try_merge_modules(pair).unwrap();
+        let id = merged.decls.func_by_name("aes_fn").unwrap();
+        assert_eq!(merged.decls.func(id).target_features(), &["aes"]);
+    }
+
+    // Body cache digest distinguishes target_features.
+    let no_tf = parse_module(&src.replace(" target_features \"vaes,aes,aes\"", "").replace(" target_features \"avx2, aes\"", "")).unwrap();
+    let digest = |m: &crate::Module| crate::body_cache::module_digest(m, "k").unwrap();
+    assert_ne!(digest(&m), digest(&no_tf));
+}
+
+#[test]
+fn func_align_roundtrip_wire_merge_and_verify() {
+    use crate::parse::parse_module;
+
+    let src = r#"
+decl @ext_aligned() import align 64
+func @aligned_fn(i64) -> i64 export align 4096 {
+block0(v0: i64):
+  return v0
+}
+func @plain(i64) -> i64 local {
+block0(v0: i64):
+  return v0
+}
+"#;
+    let m = parse_module(src).unwrap();
+    crate::verify::verify_module(&m).unwrap();
+    let ext = m.decls.func_by_name("ext_aligned").unwrap();
+    let aligned = m.decls.func_by_name("aligned_fn").unwrap();
+    let plain = m.decls.func_by_name("plain").unwrap();
+    assert_eq!(m.decls.func(ext).align, 64);
+    assert_eq!(m.decls.func(aligned).align, 4096);
+    assert_eq!(m.decls.func(plain).align, 0);
+
+    let printed = m.to_string();
+    assert!(printed.contains("align 4096"), "{printed}");
+    assert!(printed.contains("align 64"), "{printed}");
+    assert!(!printed.contains("func @plain(i64) -> i64 local align"), "{printed}");
+
+    // Wire (`forge-lto 7`) roundtrip preserves alignment.
+    let wire = crate::sidecar::encode_wire_module(&m).unwrap();
+    let decoded = crate::sidecar::decode_wire_module(&wire).unwrap();
+    assert_eq!(decoded.decls.func(decoded.decls.func_by_name("aligned_fn").unwrap()).align, 4096);
+    assert_eq!(decoded.decls.func(decoded.decls.func_by_name("ext_aligned").unwrap()).align, 64);
+    assert_eq!(decoded.decls.func(decoded.decls.func_by_name("plain").unwrap()).align, 0);
+
+    // Legacy `forge-lto 3` rejects explicit function alignment rather than dropping it.
+    assert!(crate::sidecar::encode_binary_module(&m).is_err());
+
+    // Verifier rejects non-power-of-two and oversized alignments.
+    let mut bad = m.clone();
+    bad.decls.funcs[aligned.index()].align = 3;
+    assert!(crate::verify::verify_module(&bad).is_err());
+    bad.decls.funcs[aligned.index()].align = 1 << 30;
+    assert!(crate::verify::verify_module(&bad).is_err());
+
+    // `merge_modules` preserves alignment across Import + Export in either order.
+    let caller = parse_module("decl @aligned_fn(i64) -> i64 import\n").unwrap();
+    let callee = parse_module(
+        "func @aligned_fn(i64) -> i64 export align 4096 {\nblock0(v0: i64):\n  return v0\n}\n",
+    )
+    .unwrap();
+    for pair in [vec![caller.clone(), callee.clone()], vec![callee, caller]] {
+        let merged = crate::try_merge_modules(pair).unwrap();
+        let id = merged.decls.func_by_name("aligned_fn").unwrap();
+        assert_eq!(merged.decls.func(id).align, 4096);
+    }
+
+    // Body cache digest distinguishes function alignment.
+    let no_align = parse_module(&src.replace(" align 4096", "").replace(" align 64", "")).unwrap();
+    let digest = |m: &crate::Module| crate::body_cache::module_digest(m, "k").unwrap();
+    assert_ne!(digest(&m), digest(&no_align));
+}
+
+#[test]
+fn merge_identical_consts_with_statics_redirects_anon_to_static() {
+    use crate::parse::parse_module;
+
+    let src = r#"
+data @__forge_alloc.0 local rodata align 8 = "\2a\00\00\00\00\00\00\00"
+data @__forge_alloc.1 local rodata align 8 = "\2a\00\00\00\00\00\00\00"
+data @__forge_alloc.2 local rodata align 8 = "\63\00\00\00\00\00\00\00"
+data @__forge_alloc.3 local rodata align 8 = "\77\00\00\00\00\00\00\00"
+data @FOO hidden rodata align 8 = "\2a\00\00\00\00\00\00\00"
+data @PUB export rodata align 8 = "\63\00\00\00\00\00\00\00"
+data @MUT hidden data align 8 = "\77\00\00\00\00\00\00\00"
+func @f() -> i64 export {
+block0:
+  v0 = symbol_addr @__forge_alloc.0
+  v1 = symbol_addr @__forge_alloc.1
+  v2 = symbol_addr @__forge_alloc.2
+  v3 = symbol_addr @__forge_alloc.3
+  v4 = symbol_addr @FOO
+  return v0
+}
+"#;
+    // Without statics (unoptimized): only the two identical anon constants merge.
+    let mut no_stat = parse_module(src).unwrap();
+    assert_eq!(crate::merge_identical_consts(&mut no_stat), 1);
+    crate::verify::verify_module(&no_stat).unwrap();
+    assert!(no_stat.decls.data_by_name("__forge_alloc.0").is_some());
+    assert!(no_stat.decls.data_by_name("FOO").is_some());
+
+    // With statics (optimized): both anon copies of 42 redirect to `@FOO`
+    // (declared *after* them), while exported `@PUB` and writable `@MUT` are not targets.
+    let mut with_stat = parse_module(src).unwrap();
+    assert_eq!(crate::merge_identical_consts_with_statics(&mut with_stat), 2);
+    crate::verify::verify_module(&with_stat).unwrap();
+    assert!(with_stat.decls.data_by_name("__forge_alloc.0").is_none());
+    assert!(with_stat.decls.data_by_name("__forge_alloc.1").is_none());
+    assert!(with_stat.decls.data_by_name("__forge_alloc.2").is_some());
+    assert!(with_stat.decls.data_by_name("__forge_alloc.3").is_some());
+    assert!(with_stat.decls.data_by_name("FOO").is_some());
+    let printed = with_stat.to_string();
+    assert!(printed.contains("v0 = symbol_addr @FOO\n  v1 = symbol_addr @FOO\n"), "{printed}");
+}
+
+/// A duplicate definition whose earlier copy is only a declaration: the
+/// later module's body is the only one, and must not be dropped (nor be
+/// recorded as shared).
+#[test]
+fn merge_keeps_a_body_when_the_earlier_duplicate_has_none() {
+    use crate::parse::parse_module;
+    for linkage in ["export", "weak", "hidden"] {
+        let decl = parse_module(&format!("decl @f() -> i64 {linkage}\n")).unwrap();
+        let body = parse_module(&format!(
+            "func @f() -> i64 {linkage} target_features \"avx2\" {{\nblock0:\n  v0 = iconst.i64 7\n  return v0\n}}\n"
+        ))
+        .unwrap();
+        let m = crate::merge_modules(vec![decl, body]);
+        let id = m.decls.func_by_name("f").unwrap();
+        assert!(m.body(id).is_some(), "{linkage}: the only body was dropped");
+        assert_eq!(m.decls.home[id.index()], 1, "{linkage}: home must name the body's module");
+        assert_eq!(m.decls.func(id).target_features(), &["avx2"], "{linkage}: target_features must be preserved");
+        crate::verify::verify_module(&m).unwrap();
+    }
+    // Two bodies still merge to the first, recorded as shared.
+    let a = parse_module("func @f() -> i64 weak {\nblock0:\n  v0 = iconst.i64 1\n  return v0\n}\n").unwrap();
+    let b = parse_module("func @f() -> i64 weak {\nblock0:\n  v0 = iconst.i64 2\n  return v0\n}\n").unwrap();
+    let m = crate::merge_modules(vec![a, b]);
+    let id = m.decls.func_by_name("f").unwrap();
+    assert!(m.body(id).is_some());
+    assert_eq!(m.decls.home[id.index()], crate::HOME_SHARED);
 }

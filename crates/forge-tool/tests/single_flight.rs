@@ -200,6 +200,105 @@ fn four_concurrent_worktrees_compile_uncached_crate_once() {
 }
 
 #[test]
+fn four_concurrent_worktrees_hardlink_restore_dedups_once() {
+    let f = Fixture::new("dedup4-hardlink");
+    let worktrees = f.create_worktrees(4);
+    let log = f.dir.join("rustc-runs.log");
+    let script = f.write_counting_rustc(&log, "0.4", None);
+
+    let barrier = Arc::new(Barrier::new(4));
+    let outputs: Vec<Output> = std::thread::scope(|s| {
+        let mut handles = Vec::new();
+        for (wt, target) in &worktrees {
+            let barrier = barrier.clone();
+            let f = &f;
+            let script = &script;
+            handles.push(s.spawn(move || {
+                barrier.wait();
+                f.forge_build(wt, target, script, &[("FORGE_STORE_LINK_MODE", "hardlink")])
+            }));
+        }
+        handles.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+
+    for (i, out) in outputs.iter().enumerate() {
+        assert!(
+            out.status.success(),
+            "worktree {} failed: {}",
+            i + 1,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    let runs = fs::read_to_string(&log).unwrap_or_default();
+    let run_count = runs.lines().count();
+    assert_eq!(run_count, 1, "expected 1 rustc invocation across 4 parallel worktrees (hardlink), got {run_count}:\n{runs}");
+
+    let stats = fs::read_to_string(f.store_root.join("v2/stats.log")).unwrap_or_default();
+    let puts = stats.lines().filter(|l| l.starts_with("put\t")).count();
+    let hits = stats.lines().filter(|l| l.starts_with("hit\t")).count();
+    assert_eq!(puts, 1, "expected 1 store put, stats:\n{stats}");
+    assert_eq!(hits, 3, "expected 3 store hits, stats:\n{stats}");
+    if std::env::var_os("FORGE_STORE_NO_CLONE").is_none() {
+        use std::os::unix::fs::MetadataExt;
+        fn collect_files(dir: &Path, out: &mut Vec<fs::Metadata>) {
+            for e in fs::read_dir(dir).into_iter().flatten().flatten() {
+                let p = e.path();
+                let Ok(md) = fs::symlink_metadata(&p) else {
+                    continue;
+                };
+                if md.is_dir() {
+                    collect_files(&p, out);
+                } else if md.is_file() {
+                    out.push(md);
+                }
+            }
+        }
+        let mut blobs = Vec::new();
+        collect_files(&f.store_root.join("v2/blobs"), &mut blobs);
+        let blob_inodes: std::collections::HashSet<(u64, u64)> =
+            blobs.iter().map(|md| (md.dev(), md.ino())).collect();
+
+        let mut linked = Vec::new();
+        for (_, target) in &worktrees {
+            let mut rlibs = Vec::new();
+            fn collect_rlibs(dir: &Path, out: &mut Vec<fs::Metadata>) {
+                for e in fs::read_dir(dir).into_iter().flatten().flatten() {
+                    let p = e.path();
+                    let Ok(md) = fs::symlink_metadata(&p) else {
+                        continue;
+                    };
+                    if md.is_dir() && p.file_name().is_some_and(|n| n != ".forge-ids") {
+                        collect_rlibs(&p, out);
+                    } else if md.is_file() && p.extension().is_some_and(|x| x == "rlib") {
+                        out.push(md);
+                    }
+                }
+            }
+            collect_rlibs(target, &mut rlibs);
+            if let Some(md) = rlibs.into_iter().find(|md| {
+                md.nlink() > 1
+                    && (md.mode() & 0o333) == 0
+                    && blob_inodes.contains(&(md.dev(), md.ino()))
+            }) {
+                linked.push(md);
+            }
+        }
+        assert_eq!(
+            linked.len(),
+            3,
+            "expected 3 worktrees with read-only hardlinked .rlib restores matching a store blob (blobs={}), stats:\n{stats}",
+            blob_inodes.len(),
+        );
+        let first = (linked[0].dev(), linked[0].ino());
+        assert!(
+            linked.iter().all(|md| (md.dev(), md.ino()) == first && md.nlink() >= 4),
+            "expected all 3 restored .rlib files to share the same store blob inode"
+        );
+    }
+}
+
+#[test]
 fn failing_leader_recovers_cleanly_for_waiting_worktree() {
     let f = Fixture::new("recover");
     let worktrees = f.create_worktrees(2);
@@ -345,6 +444,46 @@ fn divergent_submodule_edits_do_not_serialize_remaining_waiters() {
     // and compile concurrently (peak >= 2, typically 3) instead of serializing 3x.
     let peak = max_concurrency(&clog);
     assert!(peak >= 2, "waiters with divergent submodule must compile concurrently, not serialize 3x (peak={peak})");
+}
+
+/// `--explain-misses` across single-flight: the waiter that misses after
+/// the leader stored the unit (same key, other submodule sources) found the
+/// key in its lookup after the wait, and explains its miss by the sources.
+#[test]
+fn a_waiter_explains_its_miss_by_the_leaders_sources() {
+    let f = Fixture::new("explain");
+    let worktrees = f.create_worktrees(2);
+    for (i, (wt, _)) in worktrees.iter().enumerate() {
+        write_file(&wt.join("src/lib.rs"), "mod sub;\npub fn compute(x: u64) -> u64 { sub::val(x) }\n");
+        write_file(&wt.join("src/sub.rs"), &format!("pub fn val(x: u64) -> u64 {{ x.wrapping_add({}) }}\n", i + 10));
+    }
+    let log = f.dir.join("rustc-runs.log");
+    // Long enough for the other build to start waiting on the leader.
+    let script = f.write_counting_rustc(&log, "1", None);
+
+    let barrier = Arc::new(Barrier::new(2));
+    let outputs: Vec<Output> = std::thread::scope(|s| {
+        let handles: Vec<_> = worktrees
+            .iter()
+            .map(|(wt, target)| {
+                let (barrier, f, script) = (barrier.clone(), &f, &script);
+                s.spawn(move || {
+                    barrier.wait();
+                    f.forge_build(wt, target, script, &[("FORGE_SCHEDULER", "0"), ("FORGE_EXPLAIN_MISSES", "1")])
+                })
+            })
+            .collect();
+        handles.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+
+    let stderr: Vec<String> = outputs.iter().map(|out| String::from_utf8_lossy(&out.stderr).into_owned()).collect();
+    for (out, stderr) in outputs.iter().zip(&stderr) {
+        assert!(out.status.success(), "{stderr}");
+    }
+    assert_eq!(fs::read_to_string(&log).unwrap_or_default().lines().count(), 2);
+    let saying = |what: &str| stderr.iter().filter(|s| s.contains(what)).count();
+    assert_eq!(saying("forge:      1  nothing stored to compare with: sf_demo 0.1.0\n"), 1, "{stderr:?}");
+    assert_eq!(saying("forge:      1  sources or env!() values: src/sub.rs changed\n"), 1, "{stderr:?}");
 }
 
 #[test]

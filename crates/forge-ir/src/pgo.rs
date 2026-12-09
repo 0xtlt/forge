@@ -122,9 +122,11 @@ fn fnv_mix_u64(mut h: u64, v: u64) -> u64 {
     h.wrapping_mul(FNV1A_PRIME)
 }
 
-/// Deterministic structural hash of a function's reachable CFG:
-/// reachable block count, each block's terminator kind, `cold` flag, and
-/// successor RPO indices.
+/// Deterministic structural hash of a function's reachable CFG: the
+/// reachable block count, then for each block in RPO its terminator kind,
+/// `cold` flag, number of distinct successors, and those successors' RPO
+/// indices in CFG order. Repeated edges to one destination are not
+/// represented separately.
 pub fn cfg_hash(f: &Function) -> u64 {
     if f.layout.is_empty() {
         return FNV1A_OFFSET_BASIS;
@@ -371,6 +373,16 @@ impl PgoProfile {
             ));
         }
 
+        // Every record has at least its 24-byte header. Reject an impossible
+        // count before sizing the record vector from the untrusted header.
+        let max_records = meta_bytes.len() / 24;
+        if num_funcs > max_records {
+            return Err(format!(
+                "metadata table of {} bytes cannot hold {num_funcs} records (at most {max_records})",
+                meta_bytes.len()
+            ));
+        }
+
         let counters_raw = &bytes[meta_end..counters_end];
         let mut all_counters = Vec::with_capacity(total_counters);
         for &chunk in counters_raw.as_chunks::<8>().0 {
@@ -552,6 +564,11 @@ mod tests {
 
         // Truncated file is rejected.
         assert!(PgoProfile::read_bytes(&bytes[..bytes.len() - 1]).is_err());
+        // A header claiming more records than the metadata can hold is
+        // rejected without allocating for the claimed count.
+        let mut bad_count = bytes.clone();
+        bad_count[8..12].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(PgoProfile::read_bytes(&bad_count).is_err());
         // Flipped metadata byte is rejected via CRC32.
         let mut bad_meta = bytes.clone();
         bad_meta[FPROF_HEADER_SIZE] ^= 0x01;

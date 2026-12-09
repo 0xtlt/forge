@@ -591,8 +591,12 @@ fn neq_switch_run(f: &mut Function) -> bool {
                     continue;
                 }
                 let ty = f.value_type(x);
-                let vals: SmallVec<[u64; 8]> = sw.cases.iter().map(|&(k, _)| mask(ty, k as u128) as u64).collect();
-                facts.push((def_blk, x, vals));
+                // A case key wider than the selector type can never match:
+                // masking it would claim the selector cannot be its low bits.
+                let vals: SmallVec<[u64; 8]> = sw.cases.iter().map(|&(k, _)| k).filter(|&k| k <= ty.mask()).collect();
+                if !vals.is_empty() {
+                    facts.push((def_blk, x, vals));
+                }
             }
             InstData::Brif { cond, then_dest, else_dest } => {
                 if then_dest.block == else_dest.block {
@@ -719,5 +723,44 @@ block7:
         assert!(!text.contains("iconst.i32 60"), "dead case 3 arm survived:\n{text}");
         assert!(!text.contains("iconst.i32 70"), "dead case 7 arm survived:\n{text}");
         assert!(text.contains("iconst.i32 50"), "live case 0 arm missing:\n{text}");
+    }
+
+    #[test]
+    fn switch_default_fact_skips_case_keys_wider_than_the_selector() {
+        // A case key of 257 can never match an i8 selector, so the default
+        // edge of the first switch proves nothing about `x`: the dominated
+        // switch keeps its case 1.
+        let mut m = parse_module(r#"
+func @f(i8) -> i32 export {
+block0(x: i8):
+  switch x, block1 [257: block2]
+block1:
+  switch x, block3 [1: block4, 2: block5]
+block2:
+  v0 = iconst.i32 20
+  return v0
+block3:
+  v1 = iconst.i32 30
+  return v1
+block4:
+  v2 = iconst.i32 40
+  return v2
+block5:
+  v3 = iconst.i32 50
+  return v3
+}
+"#).unwrap();
+        let orig = m.clone();
+        let id = m.decls.func_by_name("f").unwrap();
+        let cx = PassCtx { decls: &m.decls, level: OptLevel::O2, attrs: None };
+        run(m.bodies[id.index()].as_mut().unwrap(), &cx);
+        verify_module(&m).unwrap();
+        let text = forge_ir::print::function_to_string(m.body(id).unwrap(), Some(&m.decls));
+        assert!(text.contains("[1: block4"), "case 1 was pruned:\n{text}");
+        for x in 0..=255u8 {
+            let a = forge_interp::run_outcome(&orig, id, &[forge_interp::Val::i8(x as i8)], 1000);
+            let b = forge_interp::run_outcome(&m, id, &[forge_interp::Val::i8(x as i8)], 1000);
+            forge_interp::check_refines(&a, &b).unwrap_or_else(|e| panic!("x={x}: {e}\n{text}"));
+        }
     }
 }

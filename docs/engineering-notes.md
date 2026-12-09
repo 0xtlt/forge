@@ -1051,12 +1051,31 @@ copy. On APFS, a rebuilt output that is
 byte-identical to an existing store blob can share its blocks too. Each
 worktree keeps its own Cargo fingerprints and incremental state.
 `forge store gc` drops units not
-used for 30 days (or the least recently used ones above `--max-size`) and
+used for 30 days (or, above `--max-size`, the least recently used final
+links first: binaries, test harnesses, examples, benchmarks, `cdylib`s and
+`staticlib`s, which a later build can link again from the libraries still
+stored; then the least recently used of the other units, whole-program
+objects and quarantined files) and
 then the files no unit refers to, however new. It holds the store's lock
 (`v2/gc.lock`) while it does, and a build holds it shared from the first
 file of a unit to its manifest, so a file no manifest names is never one a
-build is still storing, and `--max-size` bounds the whole store. A missing
-or truncated file is a miss, never an error.
+build is still storing, and `--max-size` bounds the whole store. A build
+never waits for that lock: a unit compiled while `gc` runs is not stored.
+With `max_size = "8G"` under `[store]` in
+`$FORGE_HOME/config.toml` (`forge store config set --max-size 8G`), a build
+that compiled anything starts `forge store gc --auto` in the background,
+which, when the store is larger, collects it in that same order, final
+links first, down to 90% of that size, so the
+units of the next builds fit without collecting again; it leaves at once if
+a build is storing a unit or another `gc` runs. A build starts none within
+5 minutes of the last one (by the time of `v2/gc.auto`): back-to-back
+`forge build && forge test` neither walks the store again nor takes its lock
+from the second command, whose units are stored. A missing
+or truncated file is a miss, never an error. A final link's manifest
+carries a `final-link` line; a manifest without one, as forge 0.1.10 and
+earlier wrote them all, counts as a library. Those versions read a marked
+manifest as damaged: a miss, which their `gc` drops and their `store
+verify` quarantines.
 
 **Security.** Every blob is named by the BLAKE3 digest of its bytes, and every
 manifest records the digest and size of each output, so a hit verifies all
@@ -2274,8 +2293,7 @@ Differences from `x86_64-pc-windows-gnu`:
   pads `catch (...)` and gives calls in cleanup code none (an exception
   leaving a cleanup funclet terminates in the CRT), and `catch_unwind`
   catches `rust_panic&` through a copy of std's type descriptor
-  (`__forge_eh_catch_typeinfo`). This is experimental: `forge` keeps
-  unwinding MSVC units on LLVM unless `--unwind` is passed.
+  (`__forge_eh_catch_typeinfo`).
 * When cross-linking `x86_64-pc-windows-msvc` from a non-Windows host without
   an explicit `-Clinker`, `forge` passes `-Clinker=rust-lld` (`lld-link`
   flavor).
@@ -2283,8 +2301,8 @@ Differences from `x86_64-pc-windows-gnu`:
 ## Unwinding
 
 `panic=unwind` works on aarch64-apple-darwin,
-aarch64-unknown-linux-gnu, x86_64-apple-darwin, x86_64-unknown-linux-gnu
-and x86_64-pc-windows-gnu: `Drop` runs while a panic unwinds, `catch_unwind` / `resume_unwind` work, a panic in a destructor
+aarch64-unknown-linux-gnu, x86_64-apple-darwin, x86_64-unknown-linux-gnu,
+x86_64-pc-windows-gnu and x86_64-pc-windows-msvc: `Drop` runs while a panic unwinds, `catch_unwind` / `resume_unwind` work, a panic in a destructor
 during unwinding aborts like with LLVM, and libtest harnesses
 (`#[should_panic]`, failing tests) behave the same. `tests/run_unwind.sh`
 compares six programs with LLVM at `-Copt-level` 0 to 3 (for Linux with
@@ -2292,7 +2310,10 @@ compares six programs with LLVM at `-Copt-level` 0 to 3 (for Linux with
 `FORGE_LINUX_ARCH=amd64 TARGET=x86_64-unknown-linux-gnu` in the emulated
 one; for x86-64 Darwin with `TARGET=x86_64-apple-darwin`, run under
 Rosetta 2); `regex-syntax`'s test suite (147 tests) gives the same output
-with both backends on these targets.
+with both backends on these targets. On MSVC,
+`scripts/windows/test-x64.ps1 -Suite Unwind` compares the same programs
+with LLVM at O0 and O3. CI runs that suite and
+`cargo test --locked -p forge --test e2e_unwind` as separate steps.
 
 How it is built:
 

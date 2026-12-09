@@ -416,6 +416,11 @@ pub enum VecShape {
 }
 
 impl VecShape {
+    /// Shuffle two low i32 lanes with a zero vector to produce two i64 lanes.
+    pub const WIDEN_LOW_U32: [u8; 16] = [0, 1, 2, 3, 16, 17, 18, 19, 4, 5, 6, 7, 16, 17, 18, 19];
+    /// Shuffle two high i32 lanes with a zero vector to produce two i64 lanes.
+    pub const WIDEN_HIGH_U32: [u8; 16] = [8, 9, 10, 11, 16, 17, 18, 19, 12, 13, 14, 15, 16, 17, 18, 19];
+
     pub const ALL: &'static [VecShape] =
         &[VecShape::I8x16, VecShape::I16x8, VecShape::I32x4, VecShape::I64x2, VecShape::F32x4, VecShape::F64x2];
     pub fn lane_ty(self) -> Type {
@@ -638,7 +643,10 @@ impl MemOpKind {
     }
 }
 
-/// A trap reason. Code 0 is `unreachable`/abort.
+/// A trap reason. Code 1 is Rust's `unreachable` (the marker
+/// [`ModuleDecls::unreachable_traps`](crate::ModuleDecls::unreachable_traps)
+/// relies on); 0 is a plain trap (an abort, as the stack protector emits), 2
+/// `abort_immediate` and 3 `breakpoint`.
 #[derive(serde::Serialize, serde::Deserialize, Copy, Clone, PartialEq, Eq, Hash, Debug)]
 pub struct TrapCode(pub u16);
 

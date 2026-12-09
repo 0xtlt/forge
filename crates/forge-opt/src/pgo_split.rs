@@ -165,6 +165,7 @@ pub fn run(m: &mut Module) -> PgoSplitStats {
         }
 
         let parent_name = m.decls.func(fid).name.clone();
+        let parent_features = m.decls.func(fid).target_features.clone();
         let mut any_outlined = false;
         for plan in plans {
             let suffix = next_suffix.entry(parent_name.clone()).or_insert(0);
@@ -184,6 +185,7 @@ pub fn run(m: &mut Module) -> PgoSplitStats {
                 decl.inline = InlineHint::Never;
                 decl.nounwind = plan.nounwind;
                 decl.noreturn = noreturn;
+                decl.target_features = parent_features.clone();
             }
             crate::layout::layout(&mut cold_fn, Some(&m.decls));
             crate::compact::compact(&mut cold_fn);
@@ -704,6 +706,7 @@ fn build_cold_function(f: &Function, plan: &RegionPlan, cold_name: &str) -> (Fun
     let mut cold = Function::new_with_ptr(cold_name, sig.clone(), f.ptr_32);
     cold.aarch64_fp16 = f.aarch64_fp16;
     cold.stack_protector = f.stack_protector;
+    cold.opt_size = f.opt_size;
 
     let mut slot_map: SmallVec<[(StackSlot, StackSlot); 2]> = SmallVec::new();
     for &slot in &plan.private_slots {

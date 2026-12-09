@@ -343,6 +343,133 @@ fn the_first_dev_build_keeps_the_user_s_incremental_directory() {
     }
 }
 
+/// A unit in the store: its manifest, crate, mark, and the blobs it names.
+struct StoredUnit {
+    path: PathBuf,
+    crate_name: String,
+    final_link: bool,
+    blobs: BTreeSet<String>,
+}
+
+fn stored_units(store: &Path) -> Vec<StoredUnit> {
+    let mut units = Vec::new();
+    for shard in fs::read_dir(store.join("v2/units")).unwrap().flatten() {
+        for k1 in fs::read_dir(shard.path()).unwrap().flatten() {
+            for k2 in fs::read_dir(k1.path()).unwrap().flatten() {
+                let text = fs::read_to_string(k2.path()).unwrap();
+                let blobs = text
+                    .lines()
+                    .filter(|l| ["out\t", "dep\t", "stderr\t", "stdout\t"].iter().any(|kind| l.starts_with(kind)))
+                    .filter_map(|l| l.split('\t').nth(1))
+                    .filter(|id| id.len() == 64 && id.bytes().all(|b| b.is_ascii_hexdigit()))
+                    .map(str::to_owned)
+                    .collect();
+                units.push(StoredUnit {
+                    path: k2.path(),
+                    crate_name: text.lines().find_map(|l| l.strip_prefix("crate\t")).unwrap().to_owned(),
+                    final_link: text.lines().any(|l| l == "final-link"),
+                    blobs,
+                });
+            }
+        }
+    }
+    units.sort_by(|a, b| a.path.cmp(&b.path));
+    units
+}
+
+/// Bytes of the files under `dir`, at any depth.
+fn bytes_under(dir: &Path) -> u64 {
+    let Ok(entries) = fs::read_dir(dir) else { return 0 };
+    entries.flatten().map(|e| if e.file_type().unwrap().is_dir() { bytes_under(&e.path()) } else { e.metadata().unwrap().len() }).sum()
+}
+
+/// Bytes of the whole-program objects `--max-size` counts
+/// (`v2/lto/<key>/<file>` of the kinds `Store::lto_objects` names), and not
+/// the hints next to them.
+fn lto_object_bytes(store: &Path) -> u64 {
+    const KINDS: [&str; 7] = ["o", "bodies", "codegen", "early", "pruned", "library", "linked-drop"];
+    let Ok(dirs) = fs::read_dir(store.join("v2/lto")) else { return 0 };
+    dirs.flatten()
+        .filter(|dir| dir.file_type().unwrap().is_dir())
+        .flat_map(|dir| fs::read_dir(dir.path()).unwrap().flatten())
+        .filter(|e| e.file_type().unwrap().is_file())
+        .filter(|e| e.path().extension().is_some_and(|ext| KINDS.iter().any(|k| ext == *k)))
+        .map(|e| e.metadata().unwrap().len())
+        .sum()
+}
+
+/// What `--max-size` counts for these units: their manifests and the blobs
+/// they name, each once.
+fn footprint(store: &Path, units: &[&StoredUnit]) -> u64 {
+    let blobs: BTreeSet<&String> = units.iter().flat_map(|u| &u.blobs).collect();
+    units.iter().map(|u| fs::metadata(&u.path).unwrap().len()).sum::<u64>()
+        + blobs.iter().map(|id| fs::metadata(store.join("v2/blobs").join(&id[..2]).join(id)).unwrap().len()).sum::<u64>()
+}
+
+fn set_mtime(path: &Path, seconds_ago: u64) {
+    let at = std::time::SystemTime::now() - std::time::Duration::from_secs(seconds_ago);
+    fs::File::options().write(true).open(path).unwrap().set_modified(at).unwrap();
+}
+
+#[test]
+fn max_size_evicts_programs_and_test_harnesses_before_the_libraries_checkouts_share() {
+    let sandbox = Sandbox::new("gc-final-links");
+    let (a, b) = (sandbox.checkout("first"), sandbox.checkout("second"));
+    let store = sandbox.0.join("home/store");
+    let tests = ["build", "--release", "--tests", "-p", "base"];
+    sandbox.build(&a, &["build", "--release"], &[]);
+    let (_, misses) = sandbox.build(&a, &tests, &[]);
+    assert_eq!(misses, [("base".into(), "stored".into())]);
+
+    // Programs and test harnesses are stored, marked, and another checkout
+    // takes them from the store.
+    let units = stored_units(&store);
+    let marked = |final_link: bool| units.iter().filter(|u| u.final_link == final_link).map(|u| u.crate_name.clone()).collect::<BTreeSet<_>>();
+    assert_eq!(marked(true), set(&["base", "locate", "tool"]));
+    assert!(marked(false).is_superset(&set(&["base", "generated", "build_script_build", "reader", "place", "middle"])), "{:?}", marked(false));
+    assert!(!marked(false).contains("tool") && !marked(false).contains("locate"));
+    let (hits, _) = sandbox.build(&b, &["build", "--release"], &[]);
+    assert!(hits.is_superset(&set(&["base", "generated", "build_script_build", "tool", "reader"])), "{hits:?}");
+    assert_eq!(sandbox.build(&b, &tests, &[]), (set(&["base"]), vec![]));
+
+    // Every final link used more recently than every library.
+    let units = stored_units(&store);
+    let (finals, libraries): (Vec<&StoredUnit>, Vec<&StoredUnit>) = units.iter().partition(|u| u.final_link);
+    for (i, unit) in finals.iter().enumerate() {
+        set_mtime(&unit.path, 60 - i as u64);
+    }
+    for (i, unit) in libraries.iter().enumerate() {
+        set_mtime(&unit.path, 3600 + i as u64);
+    }
+    let objects = lto_object_bytes(&store);
+    let (total, kept) = (footprint(&store, &units.iter().collect::<Vec<_>>()) + objects, footprint(&store, &libraries) + objects);
+    let gc = |max: u64| {
+        let out = sandbox.forge_cmd(&a, &["store", "gc", "--max-size", &max.to_string()], &[]);
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        let alive = |units: &[&StoredUnit]| units.iter().filter(|u| u.path.exists()).count();
+        (alive(&finals), alive(&libraries))
+    };
+
+    // One byte over: the least recently used final link goes.
+    assert_eq!(gc(total - 1), (finals.len() - 1, libraries.len()));
+    assert!(!finals[0].path.exists());
+    // Down to the libraries: every final link goes, and no library.
+    assert_eq!(gc(kept), (0, libraries.len()));
+    let on_disk = ["units", "blobs", "incr"].iter().map(|dir| bytes_under(&store.join("v2").join(dir))).sum::<u64>();
+    assert_eq!(on_disk + lto_object_bytes(&store), kept);
+
+    // A fresh build takes the libraries from the store, links its programs
+    // again, and stores them, marked, again.
+    let fresh = sandbox.0.join("fresh-target");
+    let (hits, misses) = sandbox.build(&b, &["build", "--release"], &[("CARGO_TARGET_DIR", fresh.to_str().unwrap())]);
+    assert!(hits.is_superset(&set(&["base", "generated", "build_script_build", "reader", "place", "middle"])), "{hits:?} {misses:?}");
+    assert_eq!(names(&misses), set(&["locate", "tool"]), "{misses:?}");
+    assert!(misses.iter().any(|m| m == &("tool".into(), "stored".into())), "{misses:?}");
+    assert_eq!(run(&fresh.join("release/tool")), "crates/base/src/lib.rs part one 42");
+    let relinked = stored_units(&store).into_iter().filter(|u| u.final_link).map(|u| u.crate_name).collect::<BTreeSet<_>>();
+    assert_eq!(relinked, set(&["locate", "tool"]));
+}
+
 /// The DWARF the backend emits (Forge's, with `FORGE_BACKEND`): the
 /// compilation directory and the line tables' files, in a checkout with one
 /// spelling and in one reached through a symbolic link.
@@ -943,6 +1070,69 @@ fn portable_incremental_warm_first_edit_across_worktrees() {
     if is_nightly || !use_llvm_only {
         run_portable_incremental_e2e("default", None, is_nightly && use_llvm_only);
     }
+}
+
+/// A `--no-llvm-fallback` build whose units the wrapper refuses (RUSTFLAGS
+/// select another backend) leaves a seeded target directory as it was: its
+/// `.forge-seeded` marker stays, and nothing is restored from the store, so
+/// no lazy `.forge-pending` incremental pointer is staged. The same build
+/// without the option stages one there.
+#[test]
+fn no_llvm_fallback_refused_build_stages_no_pending_incremental() {
+    let rustc_vv = Command::new("rustc").arg("-vV").output().ok().map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
+    // `-Zcodegen-backend` and the portable sessions' `-Zremap-cwd-prefix`.
+    if !(rustc_vv.contains("nightly") || rustc_vv.contains("dev")) {
+        return;
+    }
+    let sandbox = Sandbox::new("strict-pending");
+    let (wt1, wt2) = (sandbox.0.join("wt1"), sandbox.0.join("wt2"));
+    write_multi_mod(&wt1);
+    write_multi_mod(&wt2);
+    // A plugin rustc never loads: the flags of every unit select LLVM.
+    let plugin = sandbox.0.join("backend/plugin");
+    fs::create_dir_all(plugin.parent().unwrap()).unwrap();
+    fs::write(&plugin, "never loaded").unwrap();
+    let cargo = std::env::var("CARGO").unwrap_or_else(|_| env!("CARGO").into());
+    let env = [
+        ("FORGE_BACKEND", plugin.to_str().unwrap()),
+        ("FORGE_ALLOW_UNTRUSTED_BACKEND", "1"),
+        ("FORGE_CARGO", cargo.as_str()),
+        ("FORGE_STORE_INCREMENTAL", "1"),
+        ("RUSTFLAGS", "-Zcodegen-backend=llvm"),
+        ("FORGE_VERBOSE", "1"),
+        ("FORGE_NATIVE_CACHE", "0"),
+        ("CARGO_NET_OFFLINE", "true"),
+    ];
+    let build = |cwd: &Path, strict: bool| {
+        let args: &[&str] = if strict { &["build", "--no-llvm-fallback"] } else { &["build"] };
+        let out = sandbox.forge_cmd(cwd, args, &env);
+        (out.status.code(), String::from_utf8_lossy(&out.stderr).into_owned())
+    };
+
+    // wt1 fills the store, with the portable incremental sessions.
+    let (code, log) = build(&wt1, false);
+    assert_eq!(code, Some(0), "{log}");
+    assert!(!collect_store_incr_records(&sandbox.0.join("home/store")).is_empty(), "{log}");
+
+    // wt2, seeded (`forge worktree seed`) and so cold.
+    let profile = wt2.join("target/debug");
+    fs::create_dir_all(&profile).unwrap();
+    fs::write(profile.join(".forge-seeded"), "").unwrap();
+    let (code, log) = build(&wt2, true);
+    assert_eq!(code, Some(101), "{log}");
+    let error = "forge: error: `big` would be compiled with the codegen backend its flags select (-Zcodegen-backend=llvm), \
+                 and --no-llvm-fallback forbids that";
+    assert!(log.contains(error) && !log.contains("forge:   hit "), "{log}");
+    assert!(profile.join(".forge-seeded").is_file());
+    assert!(pending_ptrs_under(&profile.join("incremental")).is_empty(), "{log}");
+
+    // Without the option: a store hit that stages the pointer, and the marker goes.
+    let (code, log) = build(&wt2, false);
+    assert_eq!(code, Some(0), "{log}");
+    assert!(log.contains("forge:   hit big "), "{log}");
+    let pointers = pending_ptrs_under(&profile.join("incremental"));
+    assert!(pointers.iter().any(|p| p.starts_with("big")), "{pointers:?}\n{log}");
+    assert!(!profile.join(".forge-seeded").exists());
 }
 
 #[test]

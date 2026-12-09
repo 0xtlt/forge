@@ -48,7 +48,7 @@ impl Entry {
         let options = (triple, *opt_level as u8, threads, function_sections, private_statics, import_redirects, *inline_policy as u8, allocator, tls, static_reloc, pgo_key);
         let input = forge_ir::body_cache::module_digest(
             module,
-            ("forge library outputs v3", compiler.as_encoded_bytes(), name, options, marker, private, assembly_symbols),
+            ("forge library outputs v4", compiler.as_encoded_bytes(), name, options, marker, private, assembly_symbols),
         )?;
         Some(Self { path, blobs: root.parent()?.join("blobs"), input })
     }
@@ -191,6 +191,7 @@ mod tests {
             &["priv_sym".to_string()],
             &["asm_sym".to_string()],
             2,
+            forge_ir::OptSize::None,
             Some("aarch64-apple-darwin"),
             true,
         )

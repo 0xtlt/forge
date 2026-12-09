@@ -342,7 +342,11 @@ pub(crate) fn emit(obj: &mut Object<'_>, dbg: &DebugInfo, funcs: &[CvFunc<'_>], 
         cstr(&mut strings, &full_path(&dbg.comp_dir, name));
     }
     head.subsection(DEBUG_S_STRINGTABLE, &strings, &[]);
-    head.subsection(DEBUG_S_FILECHKSMS, &checksums, &[]);
+    // MSVC's linker drops the whole object's debug info (LNK4209) when
+    // the checksum table is empty.
+    if !checksums.is_empty() {
+        head.subsection(DEBUG_S_FILECHKSMS, &checksums, &[]);
+    }
     head.write(obj, main, amd64)?;
     let tsec = obj.add_section(Vec::new(), b".debug$T".to_vec(), SectionKind::Debug);
     obj.append_section_data(tsec, &types, 4);

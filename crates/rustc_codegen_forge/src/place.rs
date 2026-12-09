@@ -386,28 +386,46 @@ impl<'tcx> CPlace<'tcx> {
         }
         match self.inner {
             CPlaceInner::Var(var) => {
+                let ty = fx.bcx.var_type(var);
+                let dl = &fx.tcx.data_layout;
                 let data = match (from.0, from.1.backend_repr) {
-                    (CValueInner::Scalar(v), _) => v,
-                    (_, BackendRepr::Scalar(_)) => from.load_scalar(fx),
+                    (CValueInner::Scalar(v), _) if fx.bcx.ty(v).bits() == ty.bits() => v,
+                    (_, BackendRepr::Scalar(s)) if s.size(dl).bits() as u32 == ty.bits() => from.load_scalar(fx),
                     _ => {
                         let (ptr, _) = from.force_stack(fx);
                         CValue::by_ref(ptr, dst_layout).load_scalar(fx)
                     }
                 };
-                let ty = fx.bcx.var_type(var);
                 let data = fx.bitcast_to(data, ty);
                 fx.bcx.def_var(var, data);
             }
             CPlaceInner::VarPair(va, vb) => {
+                let (ta, tb) = (fx.bcx.var_type(va), fx.bcx.var_type(vb));
+                let dl = &fx.tcx.data_layout;
+                let dst_b_off = match dst_layout.backend_repr {
+                    BackendRepr::ScalarPair { b_offset, .. } => Some(b_offset),
+                    _ => None,
+                };
                 let (a, b) = match (from.0, from.1.backend_repr) {
-                    (CValueInner::ScalarPair(a, b), _) => (a, b),
-                    (_, BackendRepr::ScalarPair { .. }) => from.load_scalar_pair(fx),
+                    (CValueInner::ScalarPair(a, b), BackendRepr::ScalarPair { b_offset, .. })
+                        if Some(b_offset) == dst_b_off
+                            && fx.bcx.ty(a).bits() == ta.bits()
+                            && fx.bcx.ty(b).bits() == tb.bits() =>
+                    {
+                        (a, b)
+                    }
+                    (_, BackendRepr::ScalarPair { a, b, b_offset })
+                        if Some(b_offset) == dst_b_off
+                            && a.size(dl).bits() as u32 == ta.bits()
+                            && b.size(dl).bits() as u32 == tb.bits() =>
+                    {
+                        from.load_scalar_pair(fx)
+                    }
                     _ => {
                         let (ptr, _) = from.force_stack(fx);
                         CValue::by_ref(ptr, dst_layout).load_scalar_pair(fx)
                     }
                 };
-                let (ta, tb) = (fx.bcx.var_type(va), fx.bcx.var_type(vb));
                 let a = fx.bitcast_to(a, ta);
                 let b = fx.bitcast_to(b, tb);
                 fx.bcx.def_var(va, a);

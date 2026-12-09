@@ -3,7 +3,7 @@
 #![cfg(unix)]
 
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -128,6 +128,7 @@ impl Fixture {
         script(
             &dir.join("bin/cargo"),
             "if [ \"$1\" = -vV ]; then echo 'cargo 1.102.0-nightly'; exit 0; fi\n\
+             if [ \"$1\" = clean ]; then echo \"cargo=$0 clean\"; exit 0; fi\n\
              echo \"cargo=$0 toolchain=$RUSTUP_TOOLCHAIN backend=$__FORGE_BACKEND threads=$__FORGE_THREADS\"\n\
              exec \"$RUSTC_WRAPPER\" \"$RUSTC\" --crate-name demo --edition=2021 src/lib.rs --crate-type lib --emit=link -C metadata=0 --out-dir \"$PWD/target\"",
         );
@@ -152,10 +153,14 @@ impl Fixture {
     }
 
     fn run(&self, exe: &Path, args: &[&str], env: &[(&str, &str)]) -> Out {
+        self.output(self.command(exe, args, env))
+    }
+
+    fn command(&self, exe: &Path, args: &[&str], env: &[(&str, &str)]) -> Command {
         let mut cmd = Command::new(exe);
         for (name, _) in std::env::vars_os() {
             let text = name.to_string_lossy();
-            if ["FORGE_", "__FORGE_", "CARGO", "RUSTUP", "RUSTC", "RUSTFLAGS"].iter().any(|p| text.starts_with(p)) {
+            if ["FORGE_", "__FORGE_", "CARGO", "RUSTUP", "RUSTC", "RUSTFLAGS", "RUSTDOCFLAGS"].iter().any(|p| text.starts_with(p)) {
                 cmd.env_remove(&name);
             }
         }
@@ -169,6 +174,10 @@ impl Fixture {
             // Whatever machine runs the tests: Rosetta has its own test.
             .env("__FORGE_ROSETTA", "0")
             .envs(env.iter().copied());
+        cmd
+    }
+
+    fn output(&self, mut cmd: Command) -> Out {
         // On Linux, a sibling test thread's fork() can briefly hold a writable
         // fd to a freshly-copied test executable before exec() closes it.
         let out = {
@@ -257,28 +266,214 @@ fn setup_refuses_a_backend_directory_others_can_write() {
     let f = Fixture::new("open-dest");
     let backend = f.home().join("backend");
     fs::create_dir_all(&backend).unwrap();
-    let same_name = |a: &str, b: &str| {
-        let id = |flag| String::from_utf8(Command::new("id").arg(flag).output().unwrap().stdout).unwrap();
-        id(a).trim() == id(b).trim()
-    };
-    // Group-writable: the group of a new directory is shared with other
-    // users (macOS's `staff`), unless it is the user's private group.
-    let mut modes = vec![0o777];
-    if !same_name("-gn", "-un") {
-        modes.push(0o775);
+    // Group-writable by a group other users can be in (any but the user's
+    // private group: macOS's `staff`, a supplementary group).
+    let primary = fs::metadata(&backend).unwrap().gid();
+    let mut cases = vec![(0o777, primary)];
+    cases.extend(shared_group().map(|gid| (0o775, gid)));
+    if private_primary_group() == Some(false) {
+        cases.push((0o775, primary));
     }
-    for mode in modes {
+    for (mode, gid) in cases {
+        std::os::unix::fs::chown(&backend, None, Some(gid)).unwrap();
         fs::set_permissions(&backend, fs::Permissions::from_mode(mode)).unwrap();
         let out = f.forge(&["setup", "--backend", f.0.join(PLUGIN).to_str().unwrap()], &[]);
-        assert_eq!(out.code, 1, "mode {mode:o}: {}{}", out.stdout, out.stderr);
+        assert_eq!(out.code, 1, "mode {mode:o}, group {gid}: {}{}", out.stdout, out.stderr);
         assert!(out.stderr.contains("is untrusted") && out.stderr.contains("not installing there"), "{}", out.stderr);
         assert!(!backend.join(PLUGIN).exists() && !f.marker().exists());
         assert!(!f.home().join("bin/forge").exists());
     }
     // Private again: setup goes ahead.
+    std::os::unix::fs::chown(&backend, None, Some(primary)).unwrap();
     fs::set_permissions(&backend, fs::Permissions::from_mode(0o700)).unwrap();
     f.setup();
     assert!(backend.join(PLUGIN).is_file());
+}
+
+/// Whether the user's primary group is one only the user is in, by the
+/// system's own tools: no other member, no other account with it as its
+/// primary group, accounts only from local files (or systemd), each
+/// database on one `db: sources` line of `nsswitch.conf`, and outside any
+/// user namespace. `None` where systemd-userdb has records or services this
+/// does not look into.
+fn private_primary_group() -> Option<bool> {
+    // Only Linux has private groups (and `getent`).
+    if !cfg!(target_os = "linux") {
+        return Some(false);
+    }
+    let listed = |dir: &str| fs::read_dir(dir).map_or(Vec::new(), |d| d.map(|e| e.unwrap().file_name().into_string().unwrap()).collect());
+    let userdb = ["/etc/userdb", "/run/userdb", "/run/host/userdb", "/usr/local/lib/userdb", "/usr/lib/userdb"].iter().any(|d| !listed(d).is_empty());
+    let known = ["io.systemd.Multiplexer", "io.systemd.NameServiceSwitch", "io.systemd.DropIn", "io.systemd.DynamicUser", "io.systemd.Machine"];
+    let services = listed("/run/systemd/userdb");
+    if userdb || services.iter().any(|s| !known.contains(&s.as_str())) {
+        return None;
+    }
+    let identity = |map: &str| fs::read_to_string(map).is_ok_and(|m| m.split_whitespace().eq(["0", "0", "4294967295"]));
+    if !identity("/proc/self/uid_map") || !identity("/proc/self/gid_map") {
+        return Some(false);
+    }
+    let run = |program: &str, args: &[&str]| String::from_utf8(Command::new(program).args(args).output().unwrap().stdout).unwrap();
+    let (user, gid) = (run("id", &["-un"]).trim().to_owned(), run("id", &["-g"]).trim().to_owned());
+    // systemd's dynamic users and machined's container users have ranges
+    // of their own, which their services may answer for.
+    let id: u32 = gid.parse().unwrap();
+    let serves = |service: &str| services.iter().any(|s| s == service);
+    if (serves("io.systemd.DynamicUser") && (61184..=65519).contains(&id)) || (serves("io.systemd.Machine") && id >= 0x10000) {
+        return Some(false);
+    }
+    let group = run("getent", &["group", &gid]);
+    let members = group.trim().rsplit(':').next().unwrap_or("");
+    let alone = members.split(',').filter(|m| !m.is_empty()).all(|m| m == user);
+    let others = run("getent", &["passwd"]).lines().any(|l| l.split(':').nth(3) == Some(gid.as_str()) && l.split(':').next() != Some(user.as_str()));
+    let local = fs::read_to_string("/etc/nsswitch.conf").map_or(true, |text| {
+        ["passwd", "group", "initgroups"].iter().all(|db| {
+            let lines: Vec<&str> = text
+                .lines()
+                .map(|l| l.split('#').next().unwrap().trim_start())
+                .filter(|l| l.split(|c: char| c.is_whitespace() || c == ':').next().is_some_and(|name| name.eq_ignore_ascii_case(db)))
+                .collect();
+            match lines[..] {
+                [] => true,
+                [line] => line[db.len()..].trim_start().strip_prefix(':').is_some_and(|services| {
+                    // Actions (`[NOTFOUND=return]`, spaces and all) are not
+                    // sources; one left open, or a stray `]`, is not read.
+                    let mut sources = String::new();
+                    let mut in_action = false;
+                    for c in services.chars() {
+                        match (c, in_action) {
+                            ('[', false) => in_action = true,
+                            (']', true) => {
+                                in_action = false;
+                                sources.push(' ');
+                            }
+                            ('[' | ']', _) => return false,
+                            (_, true) => {}
+                            (c, false) => sources.push(c),
+                        }
+                    }
+                    !in_action && sources.split_whitespace().all(|w| matches!(w, "files" | "compat" | "altfiles" | "systemd"))
+                }),
+                _ => false,
+            }
+        })
+    });
+    Some(!group.is_empty() && alone && !others && local)
+}
+
+/// A supplementary group of the user: one other users can be in.
+fn shared_group() -> Option<u32> {
+    let ids = String::from_utf8(Command::new("id").arg("-G").output().unwrap().stdout).unwrap();
+    let primary: u32 = String::from_utf8(Command::new("id").arg("-g").output().unwrap().stdout).unwrap().trim().parse().unwrap();
+    ids.split_whitespace().filter_map(|g| g.parse().ok()).find(|&g| g != primary && g != 0)
+}
+
+/// Every directory and file of `dir` writable by the user's group
+/// (`writable`), as `umask 002` (Ubuntu's and Fedora's default) leaves
+/// them, or not.
+fn set_group_write(dir: &Path, writable: bool) {
+    let md = fs::symlink_metadata(dir).unwrap();
+    if md.file_type().is_symlink() {
+        return;
+    }
+    let mode = md.permissions().mode() & 0o7777;
+    fs::set_permissions(dir, fs::Permissions::from_mode(if writable { mode | 0o020 } else { mode & !0o020 })).unwrap();
+    if md.is_dir() {
+        for entry in fs::read_dir(dir).unwrap() {
+            set_group_write(&entry.unwrap().path(), writable);
+        }
+    }
+}
+
+#[test]
+fn umask_002_trees_work_when_only_the_user_s_private_group_can_write() {
+    let f = Fixture::new("umask-002");
+    set_group_write(&f.0, true);
+    let out = f.forge(&["setup", "--backend", f.0.join(PLUGIN).to_str().unwrap()], &[]);
+    match private_primary_group() {
+        Some(true) => {}
+        // Fail closed: the group may have other members.
+        Some(false) => {
+            assert!(out.code == 1 && out.stderr.contains("which other users can be in"), "{}{}", out.stdout, out.stderr);
+            return;
+        }
+        None => return eprintln!("skipped: systemd-userdb has records or services this test does not look into"),
+    }
+    assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+    set_group_write(&f.home(), true);
+    let plugin = f.home().join("backend").join(PLUGIN);
+    assert_ne!(fs::metadata(&plugin).unwrap().permissions().mode() & 0o020, 0);
+    let out = f.doctor(&[]);
+    assert_eq!(out.code, 0, "{}", out.stdout);
+    assert!(line(&out, "pass", "plugin").contains("built for this rustc"), "{}", out.stdout);
+    let build = f.forge(&["build", "--no-store"], &[]);
+    assert!(build.code == 0 && build.stdout.contains(&format!("backend={} ", plugin.display())), "{}{}", build.stdout, build.stderr);
+    // The same directory, writable by a group others can be in, is not
+    // trusted, unless the user says so.
+    if let Some(shared) = shared_group() {
+        let backend = f.home().join("backend");
+        std::os::unix::fs::chown(&backend, None, Some(shared)).unwrap();
+        let out = f.doctor(&[]);
+        let why = format!("the directory {} is writable by group {shared}, which other users can be in", backend.display());
+        assert!(out.code == 1 && line(&out, "FAIL", "plugin").contains(&why), "{}", out.stdout);
+        assert!(line(&f.doctor(&[("FORGE_ALLOW_UNTRUSTED_BACKEND", "1")]), "warn", "plugin").contains(&why));
+        let build = f.forge(&["build", "--no-store"], &[]);
+        assert!(build.stderr.contains(&why) && build.stdout.contains("backend= "), "{}{}", build.stdout, build.stderr);
+    }
+}
+
+/// In bubblewrap's user namespace, root's directories show as
+/// `overflowuid`: the ones above the home directory are trusted, nothing
+/// else they hold is. No group is the user's private group in there.
+#[test]
+#[cfg(target_os = "linux")]
+fn a_user_namespace_trusts_only_the_unmapped_directories_above_home() {
+    let f = Fixture::new("userns");
+    let run = |program: &str, args: &[&str]| Command::new(program).args(args).output().ok().filter(|o| o.status.success());
+    let home = run("getent", &["passwd", &unsafe { libc::geteuid() }.to_string()])
+        .and_then(|o| String::from_utf8(o.stdout).ok()?.trim().split(':').nth(5).map(PathBuf::from));
+    let Some(bwrap) = run("sh", &["-c", "command -v bwrap"]).map(|o| String::from_utf8(o.stdout).unwrap().trim().to_owned()) else {
+        return eprintln!("skipped: no bwrap");
+    };
+    if run(&bwrap, &["--unshare-user", "--ro-bind", "/", "/", "true"]).is_none() {
+        return eprintln!("skipped: bwrap cannot create a user namespace here");
+    }
+    let Some(home) = home.map(|home| home.canonicalize().unwrap_or(home)).filter(|home| f.0.starts_with(home)) else {
+        return eprintln!("skipped: the temporary directory is not in the home directory");
+    };
+    if f.0.ancestors().skip(1).take_while(|dir| dir.starts_with(&home)).any(|dir| fs::metadata(dir).unwrap().mode() & 0o022 != 0) {
+        return eprintln!("skipped: a directory between the home directory and the temporary directory is group- or world-writable");
+    }
+    fs::set_permissions(&f.0, fs::Permissions::from_mode(0o700)).unwrap();
+    f.setup();
+    set_group_write(&f.0, false);
+    let fixture = f.0.to_str().unwrap();
+    let sandboxed = |env: &[(&str, &str)]| {
+        let path = f.complete();
+        let mut all: Vec<(&str, &str)> = path.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        all.extend(env);
+        let exe = f.exe();
+        let args = ["--unshare-user", "--ro-bind", "/", "/", "--bind", fixture, fixture, "--dev", "/dev", "--proc", "/proc", "--", exe.to_str().unwrap(), "doctor"];
+        f.output(f.command(Path::new(&bwrap), &args, &all))
+    };
+    let out = sandboxed(&[]);
+    assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+    assert!(line(&out, "pass", "plugin").contains("built for this rustc"), "{}", out.stdout);
+    // A plugin in root's `/usr`: who owns that is not known in here.
+    let out = sandboxed(&[("FORGE_BACKEND", "/usr/bin/env")]);
+    let why = "the directory /usr belongs to another user outside this user namespace (uid 65534)";
+    assert!(out.code == 1 && line(&out, "FAIL", "plugin").contains(why), "{}", out.stdout);
+    // The user's group: the account files in here may list no one else
+    // while it is shared outside, so it is not trusted, private or not.
+    let backend = f.home().join("backend");
+    let md = fs::metadata(&backend).unwrap();
+    fs::set_permissions(&backend, fs::Permissions::from_mode(md.mode() & 0o7777 | 0o020)).unwrap();
+    let out = sandboxed(&[]);
+    let why = format!("the directory {} is writable by group {}, which other users can be in", backend.display(), md.gid());
+    assert!(out.code == 1 && line(&out, "FAIL", "plugin").contains(&why), "{}", out.stdout);
+    if private_primary_group() == Some(true) {
+        let out = f.doctor(&[]);
+        assert!(out.code == 0 && line(&out, "pass", "plugin").contains("built for this rustc"), "{}", out.stdout);
+    }
 }
 
 #[test]
@@ -302,6 +497,49 @@ fn a_newer_nightly_does_not_disable_the_plugin() {
     let marker = fs::read_to_string(f.marker()).unwrap();
     fs::write(f.marker(), marker.replace(&format!("toolchain: {PINNED}\n"), "")).unwrap();
     assert!(f.forge(&["build", "--no-store"], &[]).stdout.contains(&format!("toolchain={PINNED}-")));
+}
+
+#[test]
+fn different_cargos_are_reported_by_compiling_and_pass_through_commands() {
+    let f = Fixture::new("different-cargos");
+    f.setup();
+    let compiling = f.toolchain_dir(PINNED).join("bin/cargo");
+    let pass_through = f.0.join("cargo-home/bin/cargo");
+    script(&pass_through, "echo 'pass-through clean'; exit 0");
+    let notice = format!(
+        "forge: compiling commands use {}; pass-through commands use {}",
+        compiling.display(),
+        pass_through.display()
+    );
+
+    for args in [&["build", "--no-store"][..], &["clean"][..]] {
+        let out = f.forge(args, &[]);
+        assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+        assert_eq!(out.stderr.matches(&notice).count(), 1, "missing or duplicate notice in:\n{}{}", out.stdout, out.stderr);
+    }
+    // Cargo's quiet flag also silences Forge's notices.
+    for args in [&["build", "--no-store", "--quiet"][..], &["clean", "--quiet"][..]] {
+        let out = f.forge(args, &[]);
+        assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+        assert!(!out.stderr.contains(&notice), "quiet command printed the notice:\n{}", out.stderr);
+    }
+}
+
+#[test]
+fn matching_cargos_are_not_reported_by_compiling_or_pass_through_commands() {
+    let f = Fixture::new("matching-cargos");
+    f.setup();
+    let compiling = f.toolchain_dir(PINNED).join("bin/cargo");
+    let pass_through = f.0.join("cargo-home/bin/cargo");
+    fs::create_dir_all(pass_through.parent().unwrap()).unwrap();
+    fs::hard_link(&compiling, &pass_through).unwrap();
+    let notice = "compiling commands use";
+
+    for args in [&["build", "--no-store"][..], &["clean"][..]] {
+        let out = f.forge(args, &[]);
+        assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+        assert!(!out.stderr.contains(notice), "matching cargos produced a notice:\n{}", out.stderr);
+    }
 }
 
 #[test]
@@ -830,6 +1068,36 @@ fn rustc_bootstrap_minus_one_falls_back_cleanly_to_llvm() {
     assert!(!out.stdout.contains("-Zthreads="), "{}", out.stdout);
 }
 
+/// `lto = "off"` in a release profile skips Forge's per-crate merge of
+/// codegen units and whole-program mode: a warning says so.
+#[test]
+fn lto_off_in_a_release_profile_warns() {
+    let f = Fixture::new("lto-off");
+    f.setup();
+    let manifest = |profiles: &str| {
+        fs::write(f.0.join("project/Cargo.toml"), format!("[package]\nname = \"demo\"\nversion = \"0.1.0\"\n{profiles}")).unwrap();
+    };
+    let lto_warnings = |args: &[&str], env: &[(&str, &str)]| {
+        let out = f.forge(args, env);
+        assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+        warnings(&out).iter().filter(|w| w.contains("lto = \"off\"")).map(|w| w.to_string()).collect::<Vec<_>>()
+    };
+    manifest("[profile.release]\nlto = \"off\"\n[profile.dist]\ninherits = \"release\"\n");
+    let release = lto_warnings(&["build", "--release", "--no-store"], &[]);
+    assert!(release.len() == 1 && release[0].starts_with("forge: warning: profile `release` sets lto = \"off\"") && release[0].contains("`lto = false`"), "{release:?}");
+    // Through `inherits`, named after the profile built.
+    let dist = lto_warnings(&["build", "--profile", "dist", "--no-store"], &[]);
+    assert!(dist.len() == 1 && dist[0].starts_with("forge: warning: profile `dist` sets"), "{dist:?}");
+    // The environment's setting is cargo's too.
+    manifest("");
+    assert_eq!(lto_warnings(&["build", "--release", "--no-store"], &[("CARGO_PROFILE_RELEASE_LTO", "off")]).len(), 1);
+    // Not for `lto = false`, nor when FORGE_LTO says what the user wants, nor for a dev build.
+    manifest("[profile.release]\nlto = false\n[profile.dev]\nlto = \"off\"\n");
+    assert!(lto_warnings(&["build", "--release", "--no-store"], &[]).is_empty());
+    assert!(lto_warnings(&["build", "--no-store"], &[]).is_empty());
+    assert!(lto_warnings(&["build", "--release", "--no-store"], &[("CARGO_PROFILE_RELEASE_LTO", "off"), ("FORGE_LTO", "0")]).is_empty());
+}
+
 #[test]
 fn directory_flag_uses_target_projects_toolchain_profile_and_config() {
     let f = Fixture::new("dir-flag");
@@ -1305,4 +1573,360 @@ fn missing_same_release_toolchain_keeps_default_for_llvm_fallback() {
     assert_eq!(doc.code, 1, "{}", doc.stdout);
     assert!(line(&doc, "pass", "toolchain").contains("nightly (rustup default)"), "{}", doc.stdout);
     assert!(line(&doc, "FAIL", "plugin").contains("built for"), "{}", doc.stdout);
+}
+
+/// `forge setup` as a user runs it, without `FORGE_HOME`: `~/.forge` is in
+/// `home`, and the plugin next to `forge` comes before the installed ones.
+fn setup_without_forge_home(f: &Fixture, home: &Path) -> String {
+    let mut cmd = Command::new(f.exe());
+    for (name, _) in std::env::vars_os() {
+        if ["FORGE_", "__FORGE_", "CARGO", "RUSTUP", "RUSTC"].iter().any(|p| name.to_string_lossy().starts_with(p)) {
+            cmd.env_remove(&name);
+        }
+    }
+    let out = cmd
+        .arg("setup")
+        .current_dir(f.0.join("project"))
+        .env("HOME", home)
+        .env("RUSTUP_HOME", f.0.join("rustup"))
+        .env("CARGO_HOME", f.0.join("cargo-home"))
+        .env("PATH", format!("{}:/usr/bin:/bin", f.0.join("path").display()))
+        .env("__FORGE_ROSETTA", "0")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert!(out.status.success(), "{stdout}{}", String::from_utf8_lossy(&out.stderr));
+    stdout
+}
+
+/// How many `backend` lines of `forge setup` name `plugin`.
+fn listed(stdout: &str, plugin: &Path) -> usize {
+    let canonical = plugin.canonicalize().unwrap();
+    stdout.lines().filter(|l| l.strip_prefix("backend    ").is_some_and(|p| Path::new(p.split(" (").next().unwrap()) == canonical)).count()
+}
+
+/// A plugin as `forge setup` would see it: linked against `driver`.
+fn stand_in(driver: &str, extra: &str) -> String {
+    format!("\0@rpath/librustc_driver-{driver}.{DLL}\0{extra}")
+}
+
+fn marker_text(host: &str, toolchain: &str) -> String {
+    format!("rustc 1.102.0-nightly (8eb778d04)\ncommit-hash: 8eb778d04\nhost: {host}\nrelease: 1.102.0-nightly\ntoolchain: {toolchain}\n")
+}
+
+fn other_host() -> &'static str {
+    if HOST == "x86_64-apple-darwin" { "aarch64-apple-darwin" } else { "x86_64-apple-darwin" }
+}
+
+/// `forge setup` with a new plugin next to `forge`, and in `~/.forge` a
+/// plugin for another machine on top plus an older one of this machine in a
+/// per-toolchain slot (#745): each slot is listed once, and the top one ends
+/// with the new plugin and this machine's marker.
+#[test]
+fn setup_lists_each_slot_once_with_the_marker_of_its_plugin() {
+    let f = Fixture::new("slots");
+    let foreign_name = format!("{PINNED}-{}", other_host());
+    f.toolchain_for(other_host(), &f.0.join("rustup/toolchains").join(&foreign_name), "8eb778d04", "ffeeddccbbaa9988");
+    let home = f.0.join("user");
+    let backend = home.join(".forge/backend");
+    let (top, slot) = (backend.join(PLUGIN), backend.join(PINNED).join(PLUGIN));
+    fs::create_dir_all(slot.parent().unwrap()).unwrap();
+    fs::write(&slot, stand_in("0011223344556677", "")).unwrap();
+    fs::write(slot.with_extension("rustc-version"), marker_text(HOST, PINNED)).unwrap();
+    fs::write(&top, stand_in("ffeeddccbbaa9988", "")).unwrap();
+    fs::write(top.with_extension("rustc-version"), marker_text(other_host(), &foreign_name)).unwrap();
+    let fresh = stand_in("0011223344556677", "new");
+    fs::write(f.exe().with_file_name(PLUGIN), &fresh).unwrap();
+
+    let stdout = setup_without_forge_home(&f, &home);
+    assert_eq!((listed(&stdout, &top), listed(&stdout, &slot)), (1, 1), "{stdout}");
+    assert!(!stdout.contains("another machine"), "{stdout}");
+    assert_eq!(fs::read_to_string(&top).unwrap(), fresh);
+    assert!(fs::read_to_string(top.with_extension("rustc-version")).unwrap().contains(&format!("host: {HOST}\n")));
+}
+
+/// Two new plugins for the same slot: the plugin next to `forge` and one
+/// bundled in `../backend`. The first found keeps the slot, and the other is
+/// listed as skipped rather than silently copied over it.
+#[test]
+fn setup_keeps_the_first_of_two_new_plugins_for_a_slot() {
+    let f = Fixture::new("two-new");
+    let home = f.0.join("user");
+    let fresh = stand_in("0011223344556677", "next to forge");
+    fs::write(f.exe().with_file_name(PLUGIN), &fresh).unwrap();
+    let bundled = f.0.join("backend").join(PLUGIN);
+    fs::create_dir_all(bundled.parent().unwrap()).unwrap();
+    fs::write(&bundled, stand_in("0011223344556677", "bundled")).unwrap();
+
+    let stdout = setup_without_forge_home(&f, &home);
+    let top = home.join(".forge/backend").join(PLUGIN);
+    assert_eq!(fs::read_to_string(&top).unwrap(), fresh);
+    assert_eq!(listed(&stdout, &top), 1, "{stdout}");
+    assert!(stdout.contains(&format!("backend    {} (skipped: ", bundled.canonicalize().unwrap().display())), "{stdout}");
+}
+
+/// With `FORGE_HOME`, installed plugins come before the one next to `forge`:
+/// the new plugin still takes the slot, which is listed once.
+#[test]
+fn setup_with_forge_home_lists_a_replaced_slot_once() {
+    let f = Fixture::new("forge-home-order");
+    f.setup();
+    let top = f.home().join("backend").join(PLUGIN);
+    let fresh = stand_in("0011223344556677", "new");
+    fs::write(f.exe().with_file_name(PLUGIN), &fresh).unwrap();
+    let out = f.forge(&["setup"], &[]);
+    assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+    assert_eq!(listed(&out.stdout, &top), 1, "{}", out.stdout);
+    assert_eq!(fs::read_to_string(&top).unwrap(), fresh);
+    assert!(fs::read_to_string(f.marker()).unwrap().contains(&format!("host: {HOST}\n")));
+}
+
+/// Nothing to install: each reason is given, a plugin for another machine
+/// as well as one whose rustc is not installed.
+#[test]
+fn setup_with_nothing_to_install_says_why() {
+    let f = Fixture::new("nothing");
+    let backend = f.home().join("backend");
+    let (top, slot) = (backend.join(PLUGIN), backend.join("gone").join(PLUGIN));
+    fs::create_dir_all(slot.parent().unwrap()).unwrap();
+    fs::write(&top, stand_in("ffeeddccbbaa9988", "")).unwrap();
+    fs::write(top.with_extension("rustc-version"), marker_text(other_host(), &format!("{PINNED}-{}", other_host()))).unwrap();
+    fs::write(&slot, stand_in("9999999999999999", "")).unwrap();
+    let out = f.forge(&["setup"], &[]);
+    assert_eq!(out.code, 1, "{}{}", out.stdout, out.stderr);
+    assert!(out.stderr.contains("was built for another machine") && out.stderr.contains("rustc that is not installed"), "{}", out.stderr);
+    // Alone, the plugin for another machine is the reason.
+    fs::remove_dir_all(slot.parent().unwrap()).unwrap();
+    let out = f.forge(&["setup"], &[]);
+    assert_eq!(out.code, 1, "{}{}", out.stdout, out.stderr);
+    assert!(out.stderr.contains(&format!("{} was built for another machine", top.display())), "{}", out.stderr);
+    assert!(!out.stderr.contains("not installed") && !out.stderr.contains("no Rust toolchain"), "{}", out.stderr);
+}
+
+/// `--no-llvm-fallback` / `FORGE_NO_LLVM_FALLBACK=1`: a build LLVM would get
+/// fails before cargo runs.
+#[test]
+fn no_llvm_fallback_fails_a_build_llvm_would_get() {
+    let f = Fixture::new("strict-build");
+    f.setup();
+    let nightly = ("RUSTUP_TOOLCHAIN", "nightly");
+    let refused = |out: &Out| {
+        assert!(out.code == 101 && !out.stdout.contains("cargo="), "{}{}", out.stdout, out.stderr);
+        assert!(warnings(out).is_empty(), "{}", out.stderr);
+    };
+    // A plugin built for another rustc, by flag or by variable, even with --quiet.
+    for (args, env) in [
+        (&["build", "--no-store", "--no-llvm-fallback"][..], &[nightly][..]),
+        (&["-q", "test", "--no-store"][..], &[nightly, ("FORGE_NO_LLVM_FALLBACK", "1")][..]),
+        (&["build", "--no-store", "--no-llvm-fallback"][..], &[("FORGE_BACKEND", "/nowhere")][..]),
+    ] {
+        let out = f.forge(args, env);
+        refused(&out);
+        assert!(
+            out.stderr.starts_with("forge: error: this build would compile everything with LLVM (")
+                && out.stderr.contains("), and --no-llvm-fallback forbids that"),
+            "{}",
+            out.stderr
+        );
+    }
+    let out = f.forge(&["build", "--no-store", "--llvm", "--no-llvm-fallback"], &[]);
+    refused(&out);
+    assert_eq!(out.stderr.trim(), "forge: error: --llvm and --no-llvm-fallback contradict each other");
+    // No code to generate: nothing is refused.
+    assert_eq!(f.forge(&["check", "--no-store", "--no-llvm-fallback"], &[nightly]).code, 0);
+    let check = f.forge(&["check", "--no-store", "--no-llvm-fallback"], &[("RUSTC_BOOTSTRAP", "-1")]);
+    assert!(check.code == 0 && !check.stderr.contains("error"), "{}{}", check.stdout, check.stderr);
+    // `0` is off: the usual warning and an LLVM build.
+    broken(&f.forge(&["build", "--no-store"], &[nightly, ("FORGE_NO_LLVM_FALLBACK", "0")]), "built for");
+    // The flag is Forge's, not cargo's, and a working installation builds.
+    let out = f.forge(&["build", "--no-store", "--no-llvm-fallback"], &[]);
+    assert!(out.code == 0 && warnings(&out).is_empty() && out.stdout.contains("-Zcodegen-backend="), "{}{}", out.stdout, out.stderr);
+    assert!(!out.stdout.contains("--no-llvm-fallback"), "{}", out.stdout);
+}
+
+/// Units of a build that LLVM compiles (wasm32 that unwinds, doc tests with
+/// `rustdocflags` in a cargo config) or another backend (doc tests whose
+/// rustdocflags select it): refused before cargo runs, and only when they
+/// are part of the build.
+#[test]
+fn no_llvm_fallback_refuses_units_llvm_would_compile() {
+    let f = Fixture::new("strict-units");
+    f.setup();
+    let run = |args: &[&str], env: &[(&str, &str)]| {
+        let mut args = args.to_vec();
+        args.extend(["--no-store", "--no-llvm-fallback"]);
+        f.forge(&args, env)
+    };
+    let refused = |out: &Out, why: &str| {
+        assert!(out.code == 101 && !out.stdout.contains("cargo="), "{}{}", out.stdout, out.stderr);
+        assert_eq!(out.stderr.trim(), format!("forge: error: {why}, and --no-llvm-fallback forbids that (drop the option to allow LLVM)"));
+    };
+    let built = |out: &Out| assert!(out.code == 0 && out.stdout.contains("cargo=") && !out.stderr.contains("error"), "{}{}", out.stdout, out.stderr);
+
+    // wasm32 unwinds by default; with panic = "abort" its units are Forge's.
+    let wasm = ["build", "--target", "wasm32-unknown-unknown"];
+    refused(&run(&wasm, &[]), "wasm32 units without -Cpanic=abort use LLVM");
+    built(&run(&wasm, &[("CARGO_PROFILE_DEV_PANIC", "abort")]));
+
+    // Doc tests whose rustdocflags select another backend; Forge's own is Forge.
+    let cranelift = ("RUSTDOCFLAGS", "-Zcodegen-backend=cranelift");
+    refused(&run(&["test"], &[cranelift]), "rustdocflags select another codegen backend (-Zcodegen-backend): doc tests are compiled with it");
+    built(&run(&["test", "--no-run"], &[cranelift]));
+    let forge_backend = format!("-Zcodegen-backend={}", f.home().join("backend").join(PLUGIN).display());
+    built(&run(&["test"], &[("RUSTDOCFLAGS", &forge_backend)]));
+    // Without the option: the user's choice, without a note.
+    let out = f.forge(&["test", "--no-store"], &[cranelift]);
+    assert!(out.code == 0 && out.stderr.is_empty(), "{}{}", out.stdout, out.stderr);
+
+    // Doc tests with rustdocflags from a cargo config are LLVM's.
+    fs::create_dir_all(f.0.join("project/.cargo")).unwrap();
+    fs::write(f.0.join("project/.cargo/config.toml"), "[build]\nrustdocflags = [\"--cfg\", \"docsrs\"]\n").unwrap();
+    let doc = "rustdocflags are set in a cargo config: doc tests are compiled with LLVM";
+    for args in [&["test"][..], &["test", "--doc"], &["test", "--lib", "--doc"]] {
+        refused(&run(args, &[]), doc);
+    }
+    // No doc tests run: nothing to refuse (`forge test --fast` builds with `--no-run`).
+    for args in [&["test", "--no-run"][..], &["test", "--lib"], &["test", "--tests"], &["test", "--bin", "demo"], &["bench"]] {
+        built(&run(args, &[]));
+    }
+    // (The runner reads what cargo prints.)
+    let fast = run(&["test", "--fast"], &[]);
+    assert!(fast.code == 0 && !fast.stderr.contains("error"), "{}{}", fast.stdout, fast.stderr);
+    // Without the option: a note, and the build goes on.
+    let out = f.forge(&["test", "--no-store"], &[]);
+    assert!(out.code == 0 && out.stderr.contains(&format!("forge: {doc}")), "{}{}", out.stdout, out.stderr);
+}
+
+/// A crate the backend cannot compile: normally given to LLVM and
+/// remembered; with `--no-llvm-fallback`, the build fails, nothing is
+/// remembered, and what an earlier build gave to LLVM is Forge's again.
+#[test]
+fn no_llvm_fallback_fails_on_a_crate_the_backend_cannot_compile() {
+    let f = Fixture::new("strict-crate");
+    f.setup();
+    let version = "rustc 1.102.0-nightly (8eb778d04)\\ncommit-hash: 8eb778d04\\nhost: {HOST}\\nrelease: 1.102.0-nightly\\n".replace("{HOST}", HOST);
+    // rustc with the plugin fails the way the plugin says it cannot compile something.
+    script(
+        &f.toolchain_dir(PINNED).join("bin/rustc"),
+        &format!(
+            r#"if [ "$1" = -vV ]; then printf '{version}'; exit 0; fi
+case "$*" in *-Zcodegen-backend=*) echo '{{"$message_type":"diagnostic","message":"forge failed to compile demo.cgu.0: unsupported construct"}}' >&2; exit 1;; esac
+echo "rustc $*""#
+        ),
+    );
+    let markers = || fs::read_dir(f.home().join("store/v2/llvm-only")).map_or(0, |d| d.count());
+    let cargo_runs = |out: &Out| out.stdout.matches("cargo=").count();
+    let error = "forge: error: the Forge backend cannot compile `demo` yet (forge failed to compile demo.cgu.0: unsupported construct): \
+                 LLVM would compile it, and --no-llvm-fallback forbids that";
+    let strict = |f: &Fixture| {
+        let out = f.forge(&["build", "--no-store", "--no-llvm-fallback"], &[]);
+        assert!(out.code != 0 && cargo_runs(&out) == 1 && warnings(&out).is_empty(), "{}{}", out.stdout, out.stderr);
+        assert_eq!(out.stderr.matches(error).count(), 1, "{}", out.stderr);
+    };
+    strict(&f);
+    assert_eq!(markers(), 0);
+    // Without the option: one fallback, remembered.
+    let out = f.forge(&["build", "--no-store"], &[]);
+    assert!(out.code == 0 && cargo_runs(&out) == 2, "{}{}", out.stdout, out.stderr);
+    assert!(warnings(&out).iter().any(|w| w.ends_with("using LLVM for that crate and continuing the build")), "{}", out.stderr);
+    assert_eq!(markers(), 1);
+    // With it again: Forge tries the crate again instead of LLVM.
+    strict(&f);
+    assert_eq!(markers(), 1);
+}
+
+/// Every path below `dir`, sorted.
+fn tree(dir: &Path) -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    let mut dirs = vec![dir.to_path_buf()];
+    while let Some(dir) = dirs.pop() {
+        for path in fs::read_dir(&dir).unwrap().map(|e| e.unwrap().path()) {
+            if path.is_dir() {
+                dirs.push(path.clone());
+            }
+            paths.push(path);
+        }
+    }
+    paths.sort();
+    paths
+}
+
+/// A seeded profile directory (`forge worktree seed`) of a cold target.
+fn seed(f: &Fixture, profile_dir: &str) -> PathBuf {
+    let marker = f.0.join("project/target").join(profile_dir).join(".forge-seeded");
+    fs::create_dir_all(marker.parent().unwrap()).unwrap();
+    fs::write(&marker, "").unwrap();
+    marker
+}
+
+/// A build `--no-llvm-fallback` refuses before cargo runs, with the store,
+/// leaves the target directory as it was: a profile directory `forge
+/// worktree seed` prepared keeps its `.forge-seeded` marker (the first
+/// build that succeeds clears it), and nothing is staged in it
+/// (`.forge-pending` incremental pointers, fingerprints).
+#[test]
+fn no_llvm_fallback_refuses_before_the_target_directory_changes() {
+    let f = Fixture::new("strict-seeded");
+    f.setup();
+    let (host, wasm) = (seed(&f, "debug"), seed(&f, "wasm32-unknown-unknown/debug"));
+    let target = f.0.join("project/target");
+    let before = tree(&target);
+    let wasm_build = ["build", "--target", "wasm32-unknown-unknown", "--no-llvm-fallback"];
+    // The whole build (a plugin for another rustc), and wasm32 units that unwind.
+    for (args, env) in [(&["build", "--no-llvm-fallback"][..], &[("RUSTUP_TOOLCHAIN", "nightly")][..]), (&wasm_build[..], &[][..])] {
+        let out = f.forge(args, env);
+        assert!(out.code == 101 && !out.stdout.contains("cargo=") && out.stderr.starts_with("forge: error: "), "{}{}", out.stdout, out.stderr);
+        assert_eq!(tree(&target), before);
+    }
+    // Allowed, the same build runs and clears its marker.
+    let out = f.forge(&wasm_build, &[("CARGO_PROFILE_DEV_PANIC", "abort")]);
+    assert!(out.code == 0 && out.stdout.contains("cargo="), "{}{}", out.stdout, out.stderr);
+    assert!(!wasm.exists() && host.exists());
+}
+
+/// Target code RUSTFLAGS take from Forge (another `-Zcodegen-backend`, or
+/// `-C panic=unwind` over the profile's abort on wasm32) only shows when
+/// cargo compiles it: `--no-llvm-fallback` fails the unit before rustc
+/// runs, and the seeded target directory keeps its marker.
+#[test]
+fn no_llvm_fallback_refuses_units_rustflags_take_from_forge() {
+    let f = Fixture::new("strict-rustflags");
+    f.setup();
+    // cargo passes `DEMO_FLAGS` on, as it does RUSTFLAGS.
+    script(
+        &f.toolchain_dir(PINNED).join("bin/cargo"),
+        "if [ \"$1\" = -vV ]; then echo 'cargo 1.102.0-nightly'; exit 0; fi\n\
+         echo cargo=\n\
+         exec \"$RUSTC_WRAPPER\" \"$RUSTC\" --crate-name demo --edition=2021 src/lib.rs --crate-type lib --emit=link -C metadata=0 --out-dir \"$PWD/target\" $DEMO_FLAGS",
+    );
+    let marker = seed(&f, "debug");
+    let rustc_ran = |out: &Out| out.stdout.lines().any(|l| l.starts_with("rustc "));
+    let refused = |args: &[&str], env: &[(&str, &str)], why: &str| {
+        let out = f.forge(args, env);
+        assert!(out.code == 101 && out.stdout.contains("cargo=") && !rustc_ran(&out), "{}{}", out.stdout, out.stderr);
+        let error = format!("forge: error: `demo` {why}, and --no-llvm-fallback forbids that (drop the option to allow LLVM)\n");
+        assert!(out.stderr.contains(&error), "{}", out.stderr);
+        assert!(marker.exists());
+    };
+    let strict = ["build", "--no-llvm-fallback"];
+    let cranelift = ("DEMO_FLAGS", "-Zcodegen-backend=cranelift");
+    refused(&strict, &[cranelift], "would be compiled with the codegen backend its flags select (-Zcodegen-backend=cranelift)");
+    refused(
+        &["build", "--target", "wasm32-unknown-unknown", "--no-llvm-fallback"],
+        &[("CARGO_PROFILE_DEV_PANIC", "abort"), ("DEMO_FLAGS", "--target wasm32-unknown-unknown -C panic=abort -C panic=unwind")],
+        "would be compiled with LLVM, as it unwinds (-C panic=unwind) and Forge compiles wasm32 code only with -Cpanic=abort",
+    );
+    // Without the option: the backend the flags select.
+    let out = f.forge(&["build"], &[cranelift]);
+    assert!(out.code == 0 && rustc_ran(&out) && out.stdout.matches("-Zcodegen-backend=").count() == 1, "{}{}", out.stdout, out.stderr);
+    let forge_backend = format!("-Zcodegen-backend={}", f.home().join("backend").join(PLUGIN).display());
+    // On this machine Forge compiles code that unwinds: target code whose
+    // `panic = "abort"` RUSTFLAGS override is Forge's, with or without the option.
+    for args in [&strict[..], &["build"]] {
+        let out = f.forge(args, &[("CARGO_PROFILE_DEV_PANIC", "abort"), ("DEMO_FLAGS", "-C panic=abort -C panic=unwind")]);
+        assert!(out.code == 0 && rustc_ran(&out) && out.stdout.contains(&forge_backend), "{}{}", out.stdout, out.stderr);
+    }
+    // Forge's own plugin, named in the flags, is Forge: the build succeeds.
+    let out = f.forge(&strict, &[("DEMO_FLAGS", &forge_backend)]);
+    assert!(out.code == 0 && rustc_ran(&out) && out.stdout.contains(&forge_backend), "{}{}", out.stdout, out.stderr);
 }

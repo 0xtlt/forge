@@ -1185,6 +1185,49 @@ fn config_build_key(root: &Path, key: &str) -> Option<String> {
     })
 }
 
+/// The packages of the lockfile that are not the workspace's.
+fn lock_dependencies(lock: &str, workspace: &BTreeSet<&str>) -> usize {
+    let Ok(doc) = toml_edit::Document::parse(lock) else { return 0 };
+    let Some(packages) = doc.get("package").and_then(|p| p.as_array_of_tables()) else { return 0 };
+    packages.iter().filter(|p| p.get("name").and_then(|n| n.as_str()).is_some_and(|n| !workspace.contains(n))).count()
+}
+
+/// Whether one of the profile directories has a unit's fingerprint
+/// (`.fingerprint/<unit>`, or `build/<pkg>/<hash>/fingerprint`).
+fn has_fingerprints(dirs: &[PathBuf]) -> bool {
+    let non_empty = |d: &Path| fs::read_dir(d).is_ok_and(|mut rd| rd.next().is_some());
+    dirs.iter().any(|d| {
+        non_empty(&d.join(".fingerprint"))
+            || fs::read_dir(d.join("build")).is_ok_and(|rd| {
+                rd.flatten().any(|pkg| fs::read_dir(pkg.path()).is_ok_and(|units| units.flatten().any(|u| u.path().join("fingerprint").is_dir())))
+            })
+    })
+}
+
+/// Removes the stubs' outputs from the profile directories `dirs`. Returns
+/// whether the build left any unit there, looked at before the removal: when
+/// every dependency is dev-only or for another target, only the stubs were
+/// compiled, and that is still a build in the right place. And how many
+/// outputs were removed.
+fn forget_stubs(dirs: &[PathBuf], recipe: &Recipe, root: &Path) -> (bool, usize) {
+    let cooked = has_fingerprints(dirs);
+    (cooked, dirs.iter().map(|d| forget_workspace(d, recipe, root)).sum())
+}
+
+/// The build left its outputs where the next stage gets them (`cooked`,
+/// from [`forget_stubs`]), unless the lockfile `lock` has no dependency.
+fn check_cooked(recipe: &Recipe, lock: &str, cooked: bool, shown: &Path) -> Result<(), String> {
+    let workspace: BTreeSet<&str> = recipe.packages.iter().map(|p| p.name.as_str()).collect();
+    let deps = lock_dependencies(lock, &workspace);
+    if deps == 0 || cooked {
+        return Ok(());
+    }
+    Err(format!(
+        "the build left no outputs of the {deps} dependencies in {}: the cargo that ran keeps them elsewhere, and the next build would compile them again (FORGE_CARGO selects the cargo)",
+        shown.display()
+    ))
+}
+
 fn cook_cmd(args: &[String]) -> Result<(), String> {
     let c = parse_cook(args)?;
     let text = fs::read_to_string(&c.recipe_path).map_err(|e| format!("{}: {e}", c.recipe_path))?;
@@ -1208,7 +1251,8 @@ fn cook_cmd(args: &[String]) -> Result<(), String> {
     // the configuration also moves the outputs), in the target directory
     // (the final outputs) and the build directory (the intermediate ones).
     let mut dirs: Vec<PathBuf> = Vec::new();
-    for base in [Some(c.target_dir(root)), c.build_dir(root)].into_iter().flatten() {
+    let build_dir = c.build_dir(root);
+    for base in [Some(c.target_dir(root)), build_dir.clone()].into_iter().flatten() {
         if !fs::symlink_metadata(&base).is_ok_and(|m| m.is_dir()) {
             continue;
         }
@@ -1229,10 +1273,16 @@ fn cook_cmd(args: &[String]) -> Result<(), String> {
     }
     dirs.sort();
     dirs.dedup();
-    let removed: usize = dirs.iter().map(|d| forget_workspace(d, &recipe, root)).sum();
+    let (cooked, removed) = forget_stubs(&dirs, &recipe, root);
     let status = status.map_err(|e| format!("could not run forge build: {e}"))?;
     if !status.success() {
         return Err(format!("forge build failed ({status})"));
+    }
+    // The next stage gets this directory, and only this one: a cargo that
+    // kept the dependencies somewhere else cooked nothing for it.
+    if build_dir.is_some() {
+        let lock = fs::read_to_string(root.join("Cargo.lock")).unwrap_or_default();
+        check_cooked(&recipe, &lock, cooked, &c.target_dir(root).join(&profile))?;
     }
     eprintln!("forge docker: dependencies cooked; {removed} outputs of the workspace's stubs removed");
     Ok(())
@@ -2161,6 +2211,41 @@ mod tests {
         assert!(!d.0.join(format!("{p}/deps/libmemchr-{ours}.rlib")).exists());
         assert!(!d.0.join(format!("{p}/build/memchr/5555555555555555")).exists());
         assert!(!d.0.join(format!("{p}/deps/libmemchr-{unknown}.rlib")).exists());
+    }
+
+    #[test]
+    fn cook_fails_when_the_dependencies_were_built_elsewhere() {
+        let d = Dir::new("cooked");
+        let recipe = Recipe {
+            packages: vec![Package { name: "app".into(), manifest: "Cargo.toml".into(), targets: Vec::new() }],
+            ..Default::default()
+        };
+        let lock = "version = 4\n[[package]]\nname = \"app\"\nversion = \"0.1.0\"\n[[package]]\nname = \"tinydep\"\nversion = \"0.1.0\"\n";
+        let release = d.0.join("target/release");
+        fs::create_dir_all(&release).unwrap();
+        let dirs = [release.clone()];
+        let cook = |lock: &str| {
+            let (cooked, _) = forget_stubs(&dirs, &recipe, &d.0);
+            check_cooked(&recipe, lock, cooked, &release)
+        };
+        // Only lock files: a cargo that keeps its units elsewhere.
+        d.write(&[("target/release/.cargo-lock", "")]);
+        let err = cook(lock).unwrap_err();
+        assert!(err.contains("1 dependencies") && err.contains("FORGE_CARGO"), "{err}");
+        // No dependency: nothing to cook.
+        assert!(cook("version = 4\n[[package]]\nname = \"app\"\nversion = \"0.1.0\"\n").is_ok());
+        // Dependencies that are all dev-only or for another target: only the
+        // stub was compiled. Its outputs are removed, and that is no failure.
+        let stub = "target/release/.fingerprint/app-0123456789abcdef";
+        d.write(&[(&format!("{stub}/bin-app.json") as &str, "{}")]);
+        assert!(cook(lock).is_ok());
+        assert!(!d.0.join(stub).exists());
+        // Cargo's two layouts.
+        d.write(&[("target/release/build/tinydep/0123456789abcdef/fingerprint/run.json", "{}")]);
+        assert!(cook(lock).is_ok());
+        fs::remove_dir_all(release.join("build")).unwrap();
+        d.write(&[("target/release/.fingerprint/tinydep-0123456789abcdef/lib-tinydep.json", "{}")]);
+        assert!(cook(lock).is_ok());
     }
 
     #[test]
