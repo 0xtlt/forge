@@ -135,6 +135,22 @@ pub struct CargoArgs {
     pub timings_log: Option<PathBuf>,
 }
 
+fn flag_value(args: &[String], a: &str, flag: &str, i: &mut usize) -> Option<String> {
+    if let Some(v) = a.strip_prefix(flag).and_then(|r| r.strip_prefix('=')) {
+        return Some(v.to_string());
+    }
+    if flag.len() == 2 && let Some(v) = a.strip_prefix(flag).filter(|v| !v.is_empty()) {
+        return Some(v.to_string());
+    }
+    if a == flag {
+        let v = args.get(*i).cloned();
+        // The value stays in place for cargo; the loop must skip it.
+        *i += v.is_some() as usize;
+        return v;
+    }
+    None
+}
+
 pub fn parse_cargo_args(args: &[String]) -> CargoArgs {
     let mut out = CargoArgs { profile: "dev".into(), ..CargoArgs::default() };
     let mut args = args;
@@ -153,21 +169,7 @@ pub fn parse_cargo_args(args: &[String]) -> CargoArgs {
             out.cargo.extend(args[i..].iter().cloned());
             break;
         }
-        let value_of = |flag: &str, i: &mut usize| -> Option<String> {
-            if let Some(v) = a.strip_prefix(flag).and_then(|r| r.strip_prefix('=')) {
-                return Some(v.to_string());
-            }
-            if flag.len() == 2 && let Some(v) = a.strip_prefix(flag).filter(|v| !v.is_empty()) {
-                return Some(v.to_string());
-            }
-            if a == flag {
-                let v = args.get(*i).cloned();
-                // The value stays in place for cargo; the loop must skip it.
-                *i += v.is_some() as usize;
-                return v;
-            }
-            None
-        };
+        let value_of = |flag: &str, i: &mut usize| flag_value(args, a, flag, i);
         match a {
             "--llvm" => out.llvm = true,
             "--unwind" => out.unwind = true,
@@ -326,10 +328,16 @@ fn profile_settings<'a>(manifest: Option<&'a toml_edit::Document<impl AsRef<str>
     settings
 }
 
-pub(crate) fn invocation_dir(parsed: &CargoArgs) -> PathBuf {
+fn invocation_dir_from(directory: Option<&Path>) -> PathBuf {
     let mut dir = std::env::current_dir().unwrap_or_default();
-    dir.extend(&parsed.config_args.directory);
+    if let Some(d) = directory {
+        dir.push(d);
+    }
     fs::canonicalize(&dir).unwrap_or(dir)
+}
+
+pub(crate) fn invocation_dir(parsed: &CargoArgs) -> PathBuf {
+    invocation_dir_from(parsed.config_args.directory.as_deref())
 }
 
 /// Does a cargo configuration file that applies from `cwd` (its `.cargo`
@@ -1806,19 +1814,22 @@ struct ConfigPlace {
 }
 
 impl ConfigPlace {
-    fn of(args: &CargoArgs) -> Result<ConfigPlace, String> {
+    fn from_config(config_args: &ConfigArgs) -> Result<ConfigPlace, String> {
         let mut cwd = std::env::current_dir().map_err(|e| e.to_string())?;
-        if let Some(dir) = &args.config_args.directory {
+        if let Some(dir) = &config_args.directory {
             cwd = cwd.join(dir).canonicalize().map_err(|e| format!("{}: {e}", dir.display()))?;
         }
         let cargo_home = std::env::var_os("CARGO_HOME").map(|p| cwd.join(p)).unwrap_or_else(|| home().join(".cargo"));
-        let start = if args.subcommand.as_deref() == Some("install") {
+        Ok(ConfigPlace { start: Some(cwd.clone()), cwd, cargo_home })
+    }
+
+    fn of(args: &CargoArgs) -> Result<ConfigPlace, String> {
+        let mut place = Self::from_config(&args.config_args)?;
+        if args.subcommand.as_deref() == Some("install") {
             // Registry installs ignore local config. Path installs start at the package.
-            args.project.as_ref().map(|p| cwd.join(p).canonicalize()).transpose().map_err(|e| e.to_string())?
-        } else {
-            Some(cwd.clone())
-        };
-        Ok(ConfigPlace { cwd, cargo_home, start })
+            place.start = args.project.as_ref().map(|p| place.cwd.join(p).canonicalize()).transpose().map_err(|e| e.to_string())?;
+        }
+        Ok(place)
     }
 
     /// The directories that can have a configuration file, nearest first.
@@ -2586,7 +2597,7 @@ pub fn cargo(args: &[String]) -> i32 {
 /// [`cargo`], with `FORGE_TIMINGS_LOG` set to `timings_log` in the
 /// environment of cargo (and so of every process it starts).
 pub fn cargo_with(args: &[String], timings_log: Option<&Path>) -> i32 {
-    let mut parsed = parse_cargo_args(args);
+    let mut parsed = expand_alias(args).unwrap_or_else(|| parse_cargo_args(args));
     parsed.timings_log = timings_log.map(Path::to_path_buf);
     let kind = parsed.subcommand.as_deref().map_or(Kind::Plain, kind_of);
     if kind == Kind::Plain {
@@ -2618,6 +2629,127 @@ pub fn cargo_with(args: &[String], timings_log: Option<&Path>) -> i32 {
         }
     }
     run_cargo(&parsed, kind, false).code
+}
+
+/// Cargo's own commands that `kind_of` passes through: an alias of the same
+/// name is ignored.
+const PLAIN_BUILTINS: &[&str] = &[
+    "add", "clean", "config", "fetch", "generate-lockfile", "git-checkout", "help", "info", "init", "locate-project",
+    "login", "logout", "metadata", "new", "owner", "pkgid", "read-manifest", "remove", "report", "search", "tree",
+    "uninstall", "update", "vendor", "verify-project", "version", "yank",
+];
+
+/// Prefix of raw `forge` arguments up to the subcommand token, without
+/// consuming Forge flags or touching anything after the subcommand.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct RawHead {
+    toolchain: Option<String>,
+    config_args: ConfigArgs,
+    subcommand_at: usize,
+}
+
+fn scan_raw_head(args: &[String]) -> Option<RawHead> {
+    let mut head = RawHead::default();
+    let mut i = 0;
+    if let Some(t) = args.first().and_then(|a| a.strip_prefix('+')) {
+        head.toolchain = Some(t.to_string());
+        i = 1;
+    }
+    while i < args.len() {
+        let pos = i;
+        let a = args[i].as_str();
+        i += 1;
+        if a == "--" {
+            return None;
+        }
+        if a == "--power" {
+            i += 1;
+            continue;
+        }
+        if let Some(v) = flag_value(args, a, "--config", &mut i) {
+            head.config_args.overrides.push(v);
+        } else if let Some(v) = flag_value(args, a, "-C", &mut i) {
+            head.config_args.directory = Some(v.into());
+        } else if let Some(v) = flag_value(args, a, "-Z", &mut i) {
+            head.config_args.unstable.push(v);
+        } else if matches!(a, "--color" | "--explain") {
+            i += 1;
+        } else if !a.starts_with('-') {
+            head.subcommand_at = pos;
+            return Some(head);
+        }
+    }
+    None
+}
+
+fn expand_alias_with(args: &[String], mut lookup: impl FnMut(&RawHead, &str) -> Option<Vec<String>>) -> Option<CargoArgs> {
+    let mut head = scan_raw_head(args)?;
+    let first = args[head.subcommand_at].as_str();
+    if kind_of(first) != Kind::Plain || PLAIN_BUILTINS.contains(&first) {
+        return None;
+    }
+    let mut expanded = args.to_vec();
+    let mut seen = HashSet::new();
+    // Aliases may name aliases; stop immediately on cycles and cap depth defensively.
+    for _ in 0..16 {
+        let name = expanded[head.subcommand_at].clone();
+        if !seen.insert(name.clone()) {
+            return None;
+        }
+        let words = lookup(&head, &name)?;
+        if words.is_empty() {
+            return None;
+        }
+        expanded.splice(head.subcommand_at..=head.subcommand_at, words);
+        head = scan_raw_head(&expanded)?;
+        let sub = expanded[head.subcommand_at].as_str();
+        if kind_of(sub) != Kind::Plain {
+            return Some(parse_cargo_args(&expanded));
+        }
+        if PLAIN_BUILTINS.contains(&sub) {
+            return None;
+        }
+    }
+    None
+}
+
+/// `args` parsed with a cargo alias (`rr = "run --release"`) replaced at its
+/// raw command position before Forge flags are interpreted. `None` when the
+/// subcommand is not an alias of a command Forge builds.
+fn expand_alias(args: &[String]) -> Option<CargoArgs> {
+    let initial = scan_raw_head(args)?;
+    let first = args[initial.subcommand_at].as_str();
+    if kind_of(first) != Kind::Plain || PLAIN_BUILTINS.contains(&first) {
+        return None;
+    }
+    // Most projects have no alias: cargo is only asked when one may be set.
+    let dir = invocation_dir_from(initial.config_args.directory.as_deref());
+    let in_env = std::env::vars_os().any(|(k, _)| k.to_str().is_some_and(|k| k.starts_with("CARGO_ALIAS_")));
+    if initial.config_args.overrides.is_empty() && !in_env && !cargo_config_mentions_from(&dir, &["alias", "include"]) {
+        return None;
+    }
+    let mut cached_dir = initial.config_args.directory.clone();
+    let mut tc = find_toolchain_in(initial.toolchain.as_deref(), &dir).ok()?;
+    let mut place = ConfigPlace::from_config(&initial.config_args).ok()?;
+    expand_alias_with(args, |head, name| {
+        if head.config_args.directory != cached_dir {
+            cached_dir = head.config_args.directory.clone();
+            let dir = invocation_dir_from(cached_dir.as_deref());
+            tc = find_toolchain_in(head.toolchain.as_deref(), &dir).ok()?;
+            place = ConfigPlace::from_config(&head.config_args).ok()?;
+        }
+        match query_config(&tc, &head.config_args, &place, &format!("alias.{name}")).ok()?? {
+            Json::Str(s) => Some(s.split_whitespace().map(str::to_string).collect()),
+            Json::Arr(items) => items
+                .into_iter()
+                .map(|i| match i {
+                    Json::Str(s) => Some(s),
+                    _ => None,
+                })
+                .collect(),
+            _ => None,
+        }
+    })
 }
 
 /// What a cargo run left behind.
@@ -7508,5 +7640,106 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn expand_alias_preserves_trailing_args_after_double_dash() {
+        let argv = |items: &[&str]| items.iter().map(|s| (*s).to_string()).collect::<Vec<_>>();
+        let aliases: HashMap<&str, Vec<&str>> = HashMap::from([
+            ("xt", vec!["run", "-q", "--"]),
+            ("xt2", vec!["xt", "--llvm", "bar"]),
+            ("rr", vec!["run", "--release"]),
+            ("rq", vec!["rr", "-q"]),
+            ("br", vec!["build", "--release"]),
+        ]);
+        let expand = |items: &[&str]| {
+            expand_alias_with(&argv(items), |_, name| {
+                aliases.get(name).map(|words| argv(words))
+            })
+        };
+
+        // Flags after an alias ending in `--` belong to the target program, not Forge.
+        let parsed = expand(&["xt", "--llvm", "--unwind", "--no-store", "--power", "eco", "foo"]).unwrap();
+        assert_eq!(parsed.subcommand.as_deref(), Some("run"));
+        assert!(parsed.quiet);
+        assert!(!parsed.llvm);
+        assert!(!parsed.unwind);
+        assert!(!parsed.no_store);
+        assert_eq!(parsed.power, None);
+        assert_eq!(parsed.cargo, argv(&["run", "-q", "--", "--llvm", "--unwind", "--no-store", "--power", "eco", "foo"]));
+
+        // Forge flags before the alias still apply, while identical flags after it stay past `--`.
+        let parsed = expand(&["--llvm", "--power", "eco", "xt", "--llvm", "foo"]).unwrap();
+        assert!(parsed.llvm);
+        assert_eq!(parsed.power.as_deref(), Some("eco"));
+        assert_eq!(parsed.cargo, argv(&["run", "-q", "--", "--llvm", "foo"]));
+
+        // Toolchain and global cargo options before the alias are preserved verbatim.
+        let parsed = expand(&[
+            "+nightly", "-C", "sub", "--config", "alias.xt=\"run -q --\"", "--color", "always", "xt", "--llvm", "foo",
+        ])
+        .unwrap();
+        assert_eq!(parsed.toolchain.as_deref(), Some("nightly"));
+        assert_eq!(parsed.config_args.directory.as_deref(), Some(Path::new("sub")));
+        assert_eq!(parsed.config_args.overrides, vec!["alias.xt=\"run -q --\""]);
+        assert!(!parsed.llvm);
+        assert_eq!(
+            parsed.cargo,
+            argv(&["-C", "sub", "--config", "alias.xt=\"run -q --\"", "--color", "always", "run", "-q", "--", "--llvm", "foo"])
+        );
+
+        // Chained alias passing `--llvm` into an `--`-terminated alias keeps it past `--`.
+        let parsed = expand(&["xt2", "baz"]).unwrap();
+        assert!(!parsed.llvm);
+        assert_eq!(parsed.cargo, argv(&["run", "-q", "--", "--llvm", "bar", "baz"]));
+
+        // Regular string/list aliases and alias-of-alias parse flags inside and around the alias.
+        let parsed = expand(&["br"]).unwrap();
+        assert_eq!(parsed.subcommand.as_deref(), Some("build"));
+        assert_eq!(parsed.profile, "release");
+        let parsed = expand(&["--llvm", "rq", "--offline"]).unwrap();
+        assert_eq!(parsed.subcommand.as_deref(), Some("run"));
+        assert_eq!(parsed.profile, "release");
+        assert!(parsed.quiet);
+        assert!(parsed.llvm);
+        assert!(parsed.offline);
+    }
+
+    #[test]
+    fn expand_alias_stops_on_cycles_and_rejects_empty_aliases() {
+        let argv = |items: &[&str]| items.iter().map(|s| (*s).to_string()).collect::<Vec<_>>();
+
+        // 2-cycle stops after querying each alias once.
+        let mut calls = 0;
+        let out = expand_alias_with(&argv(&["aa"]), |_, name| {
+            calls += 1;
+            match name {
+                "aa" => Some(argv(&["bb"])),
+                "bb" => Some(argv(&["aa"])),
+                _ => None,
+            }
+        });
+        assert!(out.is_none());
+        assert_eq!(calls, 2);
+
+        // Self-cycle stops after a single lookup.
+        let mut calls = 0;
+        let out = expand_alias_with(&argv(&["looped"]), |_, name| {
+            calls += 1;
+            (name == "looped").then(|| argv(&["looped"]))
+        });
+        assert!(out.is_none());
+        assert_eq!(calls, 1);
+
+        // Empty alias must not promote the next user argument into a build command.
+        for next in ["run", "build"] {
+            let mut calls = 0;
+            let out = expand_alias_with(&argv(&["empty", next]), |_, name| {
+                calls += 1;
+                (name == "empty").then(Vec::new)
+            });
+            assert!(out.is_none(), "empty {next}");
+            assert_eq!(calls, 1, "empty {next}");
+        }
     }
 }
