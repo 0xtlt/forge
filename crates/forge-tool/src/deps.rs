@@ -222,6 +222,16 @@ fn table_deps(text: &str, table: &dyn toml_edit::TableLike, kind: Kind, target: 
         .collect()
 }
 
+/// The tables of `key`: `[[key]]`, or the inline `key = [{ ... }]` Cargo
+/// also accepts.
+fn item_tables<'a>(doc: &'a toml_edit::Document<String>, key: &str) -> Vec<&'a dyn toml_edit::TableLike> {
+    match doc.get(key) {
+        Some(toml_edit::Item::ArrayOfTables(a)) => a.iter().map(|t| t as &dyn toml_edit::TableLike).collect(),
+        Some(item) => item.as_array().map(|a| a.iter().filter_map(|v| v.as_inline_table()).map(|t| t as &dyn toml_edit::TableLike).collect()).unwrap_or_default(),
+        None => Vec::new(),
+    }
+}
+
 pub fn load_package(manifest: &Path, ws: Option<&Workspace>) -> Result<Package, String> {
     let (text, doc) = read_doc(manifest)?;
     let pkg = doc.get("package").ok_or_else(|| format!("{}: no [package]", shown(manifest)))?;
@@ -242,8 +252,10 @@ pub fn load_package(manifest: &Path, ws: Option<&Workspace>) -> Result<Package, 
     };
     let mut dev_targets = Vec::new();
     for section in ["test", "bench", "example"] {
-        if let Some(list) = doc.get(section).and_then(|t| t.as_array_of_tables()) {
-            dev_targets.extend(list.iter().filter_map(|t| t.get("path").and_then(|p| p.as_str())).map(|p| dir.join(p)));
+        for t in item_tables(&doc, section) {
+            if let Some(p) = t.get("path").and_then(|p| p.as_str()) {
+                dev_targets.push(dir.join(p));
+            }
         }
     }
     let version = pkg.get("version").and_then(|v| v.as_str()).map(str::to_string);
@@ -1750,6 +1762,36 @@ serde = { workspace = true }
         assert_eq!(packages[0].deps[0].req.as_deref(), Some("1"));
         assert!(packages[0].ignored.contains("serde"));
         assert!(find_unused(&packages[0]).is_empty());
+    }
+
+    #[test]
+    fn inline_target_tables_are_dev_targets() {
+        let dir = crate::private_tmp::PrivateDir::new("inline-target-test").unwrap();
+        let root = dir.path();
+        let write = |rel: &str, text: &str| {
+            let p = root.join(rel);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(p, text).unwrap();
+        };
+        write(
+            "Cargo.toml",
+            r#"test = [{ name = "it", path = "checks/it.rs" }]
+bench = [{ name = "perf", path = "perf/bench.rs" }]
+
+[package]
+name = "inline-target"
+version = "0.1.0"
+
+[dev-dependencies]
+fx-inline = "1"
+"#,
+        );
+        write("src/lib.rs", "pub fn f() {}\n");
+        write("checks/it.rs", "fn t() { fx_inline::go(); }\n");
+        write("perf/bench.rs", "fn b() { fx_inline::go(); }\n");
+        let pkg = load_package(&root.join("Cargo.toml"), None).unwrap();
+        assert_eq!(pkg.dev_targets, [root.join("checks/it.rs"), root.join("perf/bench.rs")]);
+        assert!(find_unused(&pkg).is_empty());
     }
 
     #[test]
