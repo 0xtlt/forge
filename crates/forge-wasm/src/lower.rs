@@ -1414,9 +1414,15 @@ impl<'a> LowerCx<'a> {
                     _ => return false,
                 };
                 let same = |a: &BlockCall, b: &BlockCall| a.block == b.block && f.list(a.args) == f.list(b.args);
+                // The cases `emit_switch` emits: of equal keys the first one wins,
+                // and a case that goes where the default goes is the default.
+                let mut seen = std::collections::HashSet::new();
                 let mut has_live_case = false;
                 let mut in_live_case = false;
                 for &(key, ref bc) in &sw.cases {
+                    if !seen.insert(key) {
+                        continue;
+                    }
                     if key <= max_key && !same(bc, &sw.default) {
                         has_live_case = true;
                         if f.list(bc.args).iter().any(|&a| f.resolve(a) == v) {
