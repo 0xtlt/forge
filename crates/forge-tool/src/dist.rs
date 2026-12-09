@@ -15,8 +15,8 @@
 //! the build left is then copied, stripped and packed:
 //!
 //! * `<name>-<version>-<triple>.tar.gz`, or `.zip` for Windows: the binaries,
-//!   and the package's `README*` and license files, in a directory of the
-//!   archive's name;
+//!   and the package's `README*` and license files (and the readme and
+//!   license file the manifest names), in a directory of the archive's name;
 //! * for WebAssembly, the bare `<bin>-<version>-<triple>.wasm`;
 //! * `SHA256SUMS`, in the format `sha256sum -c` and `shasum -a 256 -c` read.
 //!
@@ -422,6 +422,10 @@ struct Project {
     gated_bins: BTreeSet<String>,
     /// The file names of its `cdylib`s: what a WebAssembly library ships.
     cdylibs: Vec<String>,
+    /// The readme and license file the manifest names (from cargo metadata),
+    /// as paths from the package's directory: they need not be `README*` or
+    /// `LICENSE*`, and an inherited one is `../` in the workspace.
+    named_docs: Vec<PathBuf>,
     config: Config,
 }
 
@@ -494,6 +498,11 @@ impl Project {
             Some(config) => config,
             None => parse_config(metadata.get("metadata").unwrap_or(&Value::Null))?.unwrap_or_default(),
         };
+        let named_docs = ["readme", "license_file"]
+            .iter()
+            .filter_map(|key| package.get(*key).and_then(Value::as_str))
+            .map(|path| dir.join(path))
+            .collect();
         let workspace_root = metadata.get("workspace_root").and_then(Value::as_str).map_or_else(|| dir.clone(), PathBuf::from);
         let id = text("id")?;
         let build_package = (dir == workspace_root && !strs(metadata, "workspace_default_members").eq([id.as_str()])).then_some(id);
@@ -505,6 +514,7 @@ impl Project {
             bins: bins_of(package),
             gated_bins,
             cdylibs,
+            named_docs,
             manifest,
             dir,
             config,
@@ -512,9 +522,23 @@ impl Project {
     }
 }
 
+/// Adds `doc` to `docs`, unless one of its names (also by case: one file where
+/// the archive is unpacked on macOS or Windows) is already there. `what`
+/// names where it came from, in the error.
+fn add_doc(docs: &mut Vec<Doc>, doc: Doc, what: &str) -> Result<(), String> {
+    match docs.iter().find(|d| d.name.eq_ignore_ascii_case(&doc.name)) {
+        Some(there) if same_file(&there.path, &doc.path) => Ok(()),
+        Some(there) => Err(format!("{what}: the archives already have a file named `{}`", there.name)),
+        None => {
+            docs.push(doc);
+            Ok(())
+        }
+    }
+}
+
 /// The files every archive gets besides the binaries: `README*` and the
 /// license files of the package, or of the workspace when the package has
-/// none.
+/// none. [`Plan::new`] adds the readme and license file the manifest names.
 fn find_docs(dir: &Path, workspace_root: &Path) -> Vec<Doc> {
     const GROUPS: &[&[&str]] = &[&["readme"], &["license", "licence", "copying"]];
     let files = |dir: &Path, prefixes: &[&str]| -> Vec<PathBuf> {
@@ -738,17 +762,22 @@ impl Plan {
             (None, None) => cwd.join("dist"),
         };
         let mut docs = find_docs(&project.dir, &project.workspace_root);
+        // What cargo's metadata names, which the scan around the package does
+        // not have to find: a readme or license file of another name, in a
+        // subdirectory, or inherited from the workspace (`../` in the path).
+        for path in &project.named_docs {
+            let doc = Doc { name: file_name(path), path: path.clone() };
+            entry_name(&doc.name)?;
+            if !doc.path.is_file() {
+                return Err(format!("{}: the readme or license file named in the manifest is not a file", doc.path.display()));
+            }
+            add_doc(&mut docs, doc, &path.display().to_string())?;
+        }
         if !config.include.is_empty() {
             let root = project.dir.canonicalize().map_err(|e| format!("{}: {e}", project.dir.display()))?;
             for include in &config.include {
                 let doc = include_doc(&project.dir, &root, include)?;
-                // Names that differ by their case are one file where the
-                // archive is unpacked on macOS or Windows.
-                match docs.iter().find(|d| d.name.eq_ignore_ascii_case(&doc.name)) {
-                    Some(there) if same_file(&there.path, &doc.path) => {}
-                    Some(there) => return Err(format!("metadata.forge.dist: include `{include}`: the archives already have a file named `{}`", there.name)),
-                    None => docs.push(doc),
-                }
+                add_doc(&mut docs, doc, &format!("metadata.forge.dist: include `{include}`"))?;
             }
         }
         let mut plan = Plan {
@@ -2222,6 +2251,36 @@ mod tests {
         with(&["docs/deep/demo"], &["--format", "none"]).unwrap();
         fs::write(pkg.join("docs/demo.EXE"), "").unwrap();
         assert!(with(&["docs/demo.EXE"], &["--targets", "linux-x64,windows-x64"]).unwrap_err().contains("archive for x86_64-pc-windows-msvc"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_manifest_s_readme_and_license_file_are_packed() {
+        let dir = crate::store::test_dir("dist-named-docs");
+        fs::write(dir.join("README.md"), "root\n").unwrap();
+        fs::create_dir_all(dir.join("docs")).unwrap();
+        fs::write(dir.join("docs/INTRO.md"), "intro\n").unwrap();
+        fs::create_dir_all(dir.join("LICENSES")).unwrap();
+        fs::write(dir.join("LICENSES/MIT.txt"), "mit\n").unwrap();
+        let mut project = project(&dir);
+        // The paths are from the package's directory, as cargo prints them.
+        project.named_docs = vec![dir.join("docs/INTRO.md"), dir.join("LICENSES/MIT.txt")];
+        let named = plan(&[], &project).unwrap();
+        let names: Vec<&str> = named.docs.iter().map(|d| d.name.as_str()).collect();
+        assert_eq!(names, ["README.md", "INTRO.md", "MIT.txt"]);
+        // The default readme that cargo names is the one the scan found: one entry.
+        project.named_docs = vec![dir.join("README.md"), dir.join("./README.md")];
+        let once = plan(&[], &project).unwrap();
+        assert_eq!(once.docs.iter().filter(|d| d.name == "README.md").count(), 1);
+        // A named file that is not there, or that another doc hides, is refused
+        // before anything is built.
+        project.named_docs = vec![dir.join("docs/MISSING.md")];
+        let err = plan(&[], &project).unwrap_err();
+        assert!(err.contains("MISSING.md") && err.contains("not a file"), "{err}");
+        project.named_docs = vec![dir.join("docs/README.md")];
+        fs::write(dir.join("docs/README.md"), "another\n").unwrap();
+        let err = plan(&[], &project).unwrap_err();
+        assert!(err.contains("the archives already have a file named `README.md`"), "{err}");
         let _ = fs::remove_dir_all(&dir);
     }
 
