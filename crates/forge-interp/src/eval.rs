@@ -104,6 +104,24 @@ fn f32_of(bits: u128) -> f32 {
 fn f64_of(bits: u128) -> f64 {
     f64::from_bits(bits as u64)
 }
+
+/// True if `bits` is a NaN of the float type `ty`.
+fn is_nan(ty: Type, bits: u128) -> bool {
+    match ty {
+        Type::F16 => f16_of(bits).is_nan(),
+        Type::F32 => f32_of(bits).is_nan(),
+        _ => f64_of(bits).is_nan(),
+    }
+}
+
+/// The NaN `bits` quieted: the quiet bit set, sign and payload kept.
+fn quiet(ty: Type, bits: u128) -> u128 {
+    bits | match ty {
+        Type::F16 => 0x0200,
+        Type::F32 => 1 << 22,
+        _ => 1 << 51,
+    }
+}
 /// A float of type `ty` as an `f64`: exact for f16 and f32.
 #[inline]
 fn float_as_f64(ty: Type, bits: u128) -> f64 {
@@ -174,7 +192,13 @@ pub fn unary(op: UnaryOp, from: Type, to: Type, x: u128) -> u128 {
             // Forge's x86 `round` is `addsd` + `roundsd`, which quiet a
             // signaling NaN. The host's `round` need not: glibc's does, the
             // Windows UCRT's does not.
-            let quiet_x86 = x86_nans() && matches!(op, Sqrt | Floor | Ceil | FTrunc | Nearest | Round);
+            let rounds = matches!(op, Sqrt | Floor | Ceil | FTrunc | Nearest | Round);
+            let quiet_x86 = x86_nans() && rounds;
+            // A rounding operation returns a NaN operand quieted on every
+            // target (`frintp`, `roundss`). The host's may keep the
+            // signaling encoding, and which lowering it gets is not stable
+            // even between two crates of one binary, so do it here.
+            let x = if rounds && is_nan(from, x) { quiet(from, x) } else { x };
             if from == Type::F16 {
                 let a = f16_of(x);
                 let r = match op {
@@ -748,6 +772,36 @@ mod nan_tests {
         assert_eq!(signed(-65520), 0xfc00);
         assert_eq!(unsigned(u128::MAX), 0x7c00);
         assert_eq!(signed(i128::MIN), 0xfc00);
+    }
+
+    #[test]
+    fn rounding_a_nan_operand_quiets_it() {
+        use UnaryOp::*;
+        // Both targets' rounding operations (`frintp`, `roundss`) return a
+        // NaN operand quieted; the host library may keep the signaling
+        // encoding, and which lowering it gets is not stable even between
+        // two crates of one binary.
+        let cases = [
+            (Type::F16, 0x7c01u128, 0x7e01u128), // signaling, positive
+            (Type::F16, 0xfc02, 0xfe02),         // signaling, negative
+            (Type::F16, 0x7e03, 0x7e03),         // quiet: unchanged
+            (Type::F32, 0x7f80_0001, 0x7fc0_0001),
+            (Type::F32, 0xffa2_800c, 0xffe2_800c),
+            (Type::F32, 0x7fc0_0003, 0x7fc0_0003),
+            (Type::F64, 0x7ff0_0000_0000_0001, 0x7ff8_0000_0000_0001),
+            (Type::F64, 0xfff0_0000_0000_0002, 0xfff8_0000_0000_0002),
+            (Type::F64, 0x7ff8_0000_0000_0003, 0x7ff8_0000_0000_0003),
+        ];
+        for op in [Sqrt, Floor, Ceil, FTrunc, Nearest, Round] {
+            for (ty, input, want) in cases {
+                // Not constants the compiler could fold with its own rules.
+                let got = unary(std::hint::black_box(op), ty, ty, std::hint::black_box(input));
+                assert_eq!(got, want, "{op:?} {ty} {input:#x}");
+            }
+        }
+        // The bit operations keep the encoding as it is.
+        assert_eq!(unary(Fneg, Type::F32, Type::F32, 0x7f80_0001), 0xff80_0001);
+        assert_eq!(unary(Fabs, Type::F32, Type::F32, 0xff80_0001), 0x7f80_0001);
     }
 
     #[test]
