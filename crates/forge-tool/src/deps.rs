@@ -1022,10 +1022,11 @@ pub fn parse_index(text: &str) -> Vec<Release> {
 /// line a JSON entry with a version. A transfer cut short leaves a last
 /// line that is not, and the newest releases (listed last) would be lost.
 pub fn complete_index(text: &str) -> bool {
+    // Every entry must also parse as a release: a last line whose version
+    // forge cannot read would be dropped by [`parse_index`], and the newest
+    // releases with it.
     text.ends_with('\n')
-        && text.lines().filter(|l| !l.trim().is_empty()).all(|l| {
-            serde_json::from_str::<Value>(l).is_ok_and(|v| v.get("vers").is_some_and(Value::is_string))
-        })
+        && parse_index(text).len() == text.lines().filter(|l| !l.trim().is_empty()).count()
 }
 
 /// Cargo's cache of a sparse index file: a version byte, a u32 index
@@ -1514,6 +1515,12 @@ async fn main() {
         assert!(!complete_index(&format!("{one}\n{two}")));
         assert!(!complete_index(&format!("{one}\n<html>oops</html>\n")));
         assert!(!complete_index(&format!("{one}\n{{\"name\":\"a\"}}\n")));
+        // Every line has a version, yet the last one does not parse: it is
+        // dropped, and the newest releases would be lost, so the file is not
+        // whole.
+        let cut_version = format!("{one}\n{{\"vers\":\"2.0\",\"yanked\":false}}\n");
+        assert_eq!(parse_index(&cut_version).len(), 1);
+        assert!(!complete_index(&cut_version));
     }
 
     #[test]
