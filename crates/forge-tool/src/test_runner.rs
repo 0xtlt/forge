@@ -171,6 +171,11 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
                 args.get(i - 1).cloned().ok_or_else(|| format!("{flag} needs a value"))
             }
         };
+        if attached.is_some()
+            && matches!(flag, "--fast" | "--fail-fast" | "--no-fail-fast" | "--ignored" | "--include-ignored" | "--list" | "--no-capture" | "--nocapture" | "-h" | "--help")
+        {
+            return Err(format!("{flag} does not take a value"));
+        }
         match flag {
             "--fast" => {}
             "-j" | "--test-threads" => o.jobs = Some(number(flag, &value()?)?),
@@ -226,6 +231,9 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
                 args.get(i - 1).cloned().ok_or_else(|| format!("{flag} needs a value"))
             }
         };
+        if attached.is_some() && matches!(flag, "--exact" | "--ignored" | "--include-ignored" | "--list" | "--nocapture" | "--no-capture" | "--show-output" | "-q" | "--quiet") {
+            return Err(format!("{flag} does not take a value"));
+        }
         match flag {
             "--exact" => o.exact = true,
             "--skip" => o.skips.push(value()?),
@@ -1498,6 +1506,23 @@ mod tests {
         for flag in ["--timeout", "--slow"] {
             assert!(parse(&args(&["test", "--fast", flag, "1e30"])).is_err());
         }
+    }
+
+    #[test]
+    fn boolean_options_reject_attached_values() {
+        for option in [
+            "--fast=false", "--fail-fast=false", "--no-fail-fast=false", "--ignored=false", "--include-ignored=false", "--list=false", "--no-capture=false", "--nocapture=false", "--help=false",
+        ] {
+            assert!(parse(&args(&["test", "--fast", option])).is_err(), "{option}");
+        }
+        // After `--` the same options are still parsed here, for the harness.
+        for option in ["--exact=false", "--ignored=false", "--include-ignored=false", "--list=false", "--nocapture=false", "--show-output=false", "-q=false"] {
+            assert!(parse(&args(&["test", "--fast", "--", option])).is_err(), "{option}");
+        }
+        // Options that take a value still accept one after `=`.
+        let o = options(&["test", "--fast", "--retries=2", "--filter=adds", "--", "--skip=slow", "--test-threads=3"]);
+        assert_eq!((o.retries, o.jobs), (2, Some(3)));
+        assert_eq!((o.filters, o.skips), (args(&["adds"]), args(&["slow"])));
     }
 
     #[test]
