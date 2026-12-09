@@ -2465,6 +2465,9 @@ pub fn cargo(args: &[String]) -> i32 {
 /// environment of cargo (and so of every process it starts).
 pub fn cargo_with(args: &[String], timings_log: Option<&Path>) -> i32 {
     let mut parsed = parse_cargo_args(args);
+    if let Some(expanded) = expand_alias(&parsed) {
+        parsed = expanded;
+    }
     parsed.timings_log = timings_log.map(Path::to_path_buf);
     let kind = parsed.subcommand.as_deref().map_or(Kind::Plain, kind_of);
     if kind == Kind::Plain {
@@ -2496,6 +2499,67 @@ pub fn cargo_with(args: &[String], timings_log: Option<&Path>) -> i32 {
         }
     }
     run_cargo(&parsed, kind, false).code
+}
+
+/// Cargo's own commands that `kind_of` passes through: an alias of the same
+/// name is ignored.
+const PLAIN_BUILTINS: &[&str] = &[
+    "add", "clean", "config", "fetch", "generate-lockfile", "git-checkout", "help", "info", "init", "locate-project",
+    "login", "logout", "metadata", "new", "owner", "pkgid", "read-manifest", "remove", "report", "search", "tree",
+    "uninstall", "update", "vendor", "verify-project", "version", "yank",
+];
+
+/// `parsed` with a cargo alias (`rr = "run --release"`) replaced by the
+/// command forge builds, keeping forge's own flags. `None` when the
+/// subcommand is not an alias of such a command.
+fn expand_alias(parsed: &CargoArgs) -> Option<CargoArgs> {
+    let first = parsed.subcommand.as_deref()?;
+    if kind_of(first) != Kind::Plain || PLAIN_BUILTINS.contains(&first) {
+        return None;
+    }
+    // Most projects have no alias: cargo is only asked when one may be set.
+    let dir = invocation_dir(parsed);
+    let in_env = std::env::vars_os().any(|(k, _)| k.to_str().is_some_and(|k| k.starts_with("CARGO_ALIAS_")));
+    if parsed.config_args.overrides.is_empty() && !in_env && !cargo_config_mentions_from(&dir, &["alias", "include"]) {
+        return None;
+    }
+    let tc = find_toolchain_in(parsed.toolchain.as_deref(), &dir).ok()?;
+    let place = ConfigPlace::of(parsed).ok()?;
+    let mut cargo = parsed.cargo.clone();
+    let mut at = parsed.subcommand_at;
+    // Aliases may name aliases; cargo refuses the recursive ones itself.
+    for _ in 0..16 {
+        let name = cargo.get(at)?.clone();
+        let words: Vec<String> = match query_config(&tc, &parsed.config_args, &place, &format!("alias.{name}")).ok()?? {
+            Json::Str(s) => s.split_whitespace().map(str::to_string).collect(),
+            Json::Arr(items) => items.into_iter().map(|i| match i {
+                Json::Str(s) => Some(s),
+                _ => None,
+            }).collect::<Option<_>>()?,
+            _ => return None,
+        };
+        cargo.splice(at..=at, words);
+        let mut args: Vec<String> = parsed.toolchain.iter().map(|t| format!("+{t}")).collect();
+        args.extend(cargo.iter().cloned());
+        let mut out = parse_cargo_args(&args);
+        let sub = out.subcommand.as_deref()?;
+        if kind_of(sub) != Kind::Plain {
+            out.llvm |= parsed.llvm;
+            out.unwind |= parsed.unwind;
+            out.no_store |= parsed.no_store;
+            out.host_macros |= parsed.host_macros;
+            out.no_llvm_fallback |= parsed.no_llvm_fallback;
+            out.explain_misses |= parsed.explain_misses;
+            out.power = out.power.or_else(|| parsed.power.clone());
+            return Some(out);
+        }
+        if PLAIN_BUILTINS.contains(&sub) {
+            return None;
+        }
+        cargo = out.cargo;
+        at = out.subcommand_at;
+    }
+    None
 }
 
 /// What a cargo run left behind.
