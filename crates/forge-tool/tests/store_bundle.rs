@@ -66,6 +66,42 @@ fn a_bundle_moves_a_unit_to_another_store() {
 }
 
 #[test]
+fn a_damaged_existing_blob_is_not_trusted() {
+    let home = fixture("damaged-existing");
+    let bundle = home.join("bundle");
+    let out = forge(&home, &["export", bundle.to_str().unwrap()]);
+    assert!(out.status.success(), "{}", text(&out));
+
+    // The destination has a regular file at the right blob path, but its
+    // bytes are corrupt and there is no unit manifest yet.
+    let other = home.join("other-home");
+    let destination = other.join("store/v2/blobs").join(&DIGEST[..2]).join(DIGEST);
+    fs::create_dir_all(destination.parent().unwrap()).unwrap();
+    fs::write(&destination, b"HELLO").unwrap();
+    let out = forge(&other, &["import", bundle.to_str().unwrap()]);
+    assert_eq!(out.status.code(), Some(1), "{}", text(&out));
+    let manifest = other.join("store/v2/units/aa").join("a".repeat(64)).join("b".repeat(64));
+    assert!(!manifest.exists(), "a damaged destination published a unit");
+
+    // The expected length is checked too.
+    fs::write(&destination, b"HELLO!").unwrap();
+    let out = forge(&other, &["import", bundle.to_str().unwrap()]);
+    assert_eq!(out.status.code(), Some(1), "{}", text(&out));
+    assert!(!manifest.exists(), "a truncated destination published a unit");
+
+    // A valid pre-existing blob still satisfies the import without being
+    // ingested again.
+    fs::write(&destination, b"hello").unwrap();
+    let out = forge(&other, &["import", bundle.to_str().unwrap()]);
+    assert!(out.status.success(), "{}", text(&out));
+    assert!(text(&out).contains("imported 1 units and 0 files"), "{}", text(&out));
+    assert!(manifest.is_file());
+    let out = forge(&other, &["verify"]);
+    assert!(out.status.success(), "{}", text(&out));
+    fs::remove_dir_all(home).unwrap();
+}
+
+#[test]
 fn a_damaged_bundle_is_refused() {
     let home = fixture("damaged");
     let bundle = home.join("bundle");

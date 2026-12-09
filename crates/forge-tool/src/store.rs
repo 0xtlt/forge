@@ -3576,7 +3576,8 @@ impl Store {
     /// Merges a bundle written by [`Store::export`] into this store. Every
     /// file is checked against its BLAKE3 name before it is stored, and a
     /// unit's manifest is written only after all the files it names are in
-    /// place, under the same lock a build takes. Units already here are kept.
+    /// place, under the same lock a build takes. Units already here are kept;
+    /// a damaged file already in the store fails the import instead.
     pub fn import(&self, dir: &Path) -> io::Result<BundleReport> {
         let not_a_bundle = |e: io::Error| io::Error::new(e.kind(), format!("{} is not a store bundle: {e}", dir.display()));
         let header = fs::read(dir.join(BUNDLE_HEADER_FILE)).map_err(not_a_bundle)?;
@@ -3639,20 +3640,32 @@ impl Store {
                 ));
             }
             if seen.insert(sha.clone()) {
-                files.push((sha, file));
+                files.push((sha, file, md.len()));
             }
         }
         // The manifest is published last, under the lock a build takes to
         // store a unit: `gc` never takes a file a manifest names.
         let _lock = self.write_lock()?;
-        for (sha, file) in files {
-            if open_regular(&self.blob_path(&sha)).is_ok() {
+        for (sha, file, size) in files {
+            let blob = self.blob_path(&sha);
+            let present = match store_file_metadata(&blob, Some(size)) {
+                Ok(md) => Some(md),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+                Err(e) => return Err(e),
+            };
+            if let Some(md) = present {
+                // A regular file at the right path is not enough: its bytes
+                // must match the name before it can satisfy this unit.
+                let mut existing = open_regular(&blob)?;
+                verify_file_stream(&mut existing, &sha, md.len(), &mut Vec::new()).map_err(|e| {
+                    io::Error::new(e.kind(), format!("{} cannot satisfy the import: {e}", blob.display()))
+                })?;
                 report.blobs_present += 1;
                 continue;
             }
             self.ingest_file(&file, &sha)?;
             report.blobs += 1;
-            report.bytes += fs::metadata(&file).map(|md| md.len()).unwrap_or(0);
+            report.bytes += size;
         }
         if open_regular(&self.unit_dir(k1).join(k2)).is_ok() {
             report.units_present += 1;
