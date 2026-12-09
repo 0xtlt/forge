@@ -1381,11 +1381,12 @@ pub fn optimize_module_hooked(module: &mut Module, level: OptLevel, after_inline
 /// Optimize under `policy`, using the target's register argument limits when
 /// outlining a tail call.
 pub fn optimize_module_hooked_for_target(module: &mut Module, level: OptLevel, after_inline: Option<&mut dyn FnMut(&Module)>, triple: &str, policy: InlinePolicy) {
-    if level == OptLevel::O0 {
-        return;
-    }
     module.decls.x86_64 = triple.starts_with("x86_64-");
     module.decls.msvc_eh = triple.ends_with("-windows-msvc");
+    if level == OptLevel::O0 {
+        inline::inline_always(module);
+        return;
+    }
     let timing = options().time;
     let mut mod_phases: Vec<(&'static str, f64)> = Vec::new();
     let mut record = |name: &'static str, t0: Option<Instant>| {
