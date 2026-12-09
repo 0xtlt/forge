@@ -645,8 +645,26 @@ fn dirs_are_cold(dirs: &[PathBuf]) -> bool {
     dirs.iter().all(|dir| !dir.exists() || dir.join(SEEDED_MARKER).is_file())
 }
 
+/// The targets Cargo builds for, as far as they can be told in-process the
+/// way [`effective_targets`] tells them: explicit `--target` first, then
+/// `CARGO_BUILD_TARGET` and Cargo configuration. `None` when only Cargo can
+/// resolve them (`--config` overrides, `include`s, or configuration that is
+/// unreadable or ambiguous), so callers leave the decision to Cargo.
+fn configured_targets(parsed: &CargoArgs) -> Option<Vec<String>> {
+    if !parsed.targets.is_empty() {
+        return Some(parsed.targets.clone());
+    }
+    if !parsed.config_args.overrides.is_empty() {
+        return None;
+    }
+    let place = ConfigPlace::of(parsed).ok()?;
+    let env_target = std::env::var_os("CARGO_BUILD_TARGET");
+    read_targets(place.dirs(), env_target.as_deref()).ok().flatten()
+}
+
 /// Profile directories that `parsed` builds into, or `None` when a Cargo
-/// config file selects the target/build directory.
+/// config file selects the target/build directory or the targets cannot be
+/// resolved in-process.
 fn target_profile_dirs(parsed: &CargoArgs, cwd: &Path, root: &Path) -> Option<Vec<PathBuf>> {
     let var = |name: &str| std::env::var_os(name).filter(|v| !v.is_empty());
     if var("CARGO_BUILD_BUILD_DIR").is_some()
@@ -657,7 +675,7 @@ fn target_profile_dirs(parsed: &CargoArgs, cwd: &Path, root: &Path) -> Option<Ve
     }
     let env = var("CARGO_TARGET_DIR").or_else(|| var("CARGO_BUILD_TARGET_DIR")).map(PathBuf::from);
     let target = target_dir_arg(&parsed.cargo).or(env).map_or_else(|| root.join("target"), |dir| cwd.join(dir));
-    profile_dirs(&target, &parsed.profile, &parsed.targets)
+    profile_dirs(&target, &parsed.profile, &configured_targets(parsed)?)
 }
 
 /// Is this the first build of its profile in a target directory cargo has
@@ -7068,6 +7086,33 @@ mod tests {
         assert_eq!(target_dir_arg(&args("build --target-dir a")), Some("a".into()));
         assert_eq!(target_dir_arg(&args("run --target-dir=b -- --target-dir c")), Some("b".into()));
         assert_eq!(target_dir_arg(&args("build")), None);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn cold_targets_follow_the_target_cargo_builds_for() {
+        let dir = store::test_dir("cold-target-config");
+        let ws = dir.join("ws");
+        fs::create_dir_all(ws.join(".cargo")).unwrap();
+        fs::write(ws.join("Cargo.toml"), "[workspace]\nmembers = []\n").unwrap();
+        fs::write(ws.join(".cargo/config.toml"), "[build]\ntarget = \"aarch64-apple-darwin\"\n").unwrap();
+        let target = ws.join("target");
+        let parsed = parse(&format!(
+            "-Z unstable-options -C {} build --target-dir {}",
+            ws.display(),
+            target.display()
+        ));
+        // Cargo writes the cross profile, not only the host one.
+        let cross = target.join("aarch64-apple-darwin/debug");
+        fs::create_dir_all(&cross).unwrap();
+        assert!(!cold_target(&parsed, &ws, &ws));
+        fs::write(cross.join(SEEDED_MARKER), b"").unwrap();
+        assert!(cold_target(&parsed, &ws, &ws));
+        assert_eq!(seeded_markers_to_clear(&parsed, &ws, &ws), vec![cross.join(SEEDED_MARKER)]);
+        // Only Cargo can resolve these: leave the decision to it.
+        fs::write(ws.join(".cargo/config.toml"), "include = [\"targets.toml\"]\n").unwrap();
+        assert_eq!(configured_targets(&parsed), None);
+        assert!(!cold_target(&parsed, &ws, &ws));
         fs::remove_dir_all(dir).unwrap();
     }
 
