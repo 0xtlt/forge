@@ -200,6 +200,52 @@ fn four_concurrent_worktrees_compile_uncached_crate_once() {
 }
 
 #[test]
+fn four_concurrent_worktrees_hardlink_restore_dedups_once() {
+    let f = Fixture::new("dedup4-hardlink");
+    let worktrees = f.create_worktrees(4);
+    let log = f.dir.join("rustc-runs.log");
+    let script = f.write_counting_rustc(&log, "0.4", None);
+
+    let barrier = Arc::new(Barrier::new(4));
+    let outputs: Vec<Output> = std::thread::scope(|s| {
+        let mut handles = Vec::new();
+        for (wt, target) in &worktrees {
+            let barrier = barrier.clone();
+            let f = &f;
+            let script = &script;
+            handles.push(s.spawn(move || {
+                barrier.wait();
+                f.forge_build(wt, target, script, &[("FORGE_STORE_LINK_MODE", "hardlink")])
+            }));
+        }
+        handles.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+
+    for (i, out) in outputs.iter().enumerate() {
+        assert!(
+            out.status.success(),
+            "worktree {} failed: {}",
+            i + 1,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    let runs = fs::read_to_string(&log).unwrap_or_default();
+    let run_count = runs.lines().count();
+    assert_eq!(run_count, 1, "expected 1 rustc invocation across 4 parallel worktrees (hardlink), got {run_count}:\n{runs}");
+
+    let stats = fs::read_to_string(f.store_root.join("v2/stats.log")).unwrap_or_default();
+    let puts = stats.lines().filter(|l| l.starts_with("put\t")).count();
+    let hits = stats.lines().filter(|l| l.starts_with("hit\t")).count();
+    let hardlink_hits = stats.lines().filter(|l| l.starts_with("hit\t") && l.ends_with("\thardlink")).count();
+    assert_eq!(puts, 1, "expected 1 store put, stats:\n{stats}");
+    assert_eq!(hits, 3, "expected 3 store hits, stats:\n{stats}");
+    if std::env::var_os("FORGE_STORE_NO_CLONE").is_none() {
+        assert_eq!(hardlink_hits, 3, "expected all 3 waiter hits to use hardlink, stats:\n{stats}");
+    }
+}
+
+#[test]
 fn failing_leader_recovers_cleanly_for_waiting_worktree() {
     let f = Fixture::new("recover");
     let worktrees = f.create_worktrees(2);
