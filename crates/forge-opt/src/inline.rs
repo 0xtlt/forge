@@ -1766,13 +1766,11 @@ pub fn optimize_module_staged(m: &mut Module, level: OptLevel, after_inline: Opt
             run_passes(TINY_CLEANUP, f, &PassCtx { level: lv, ..cx });
             clean = 0;
         }
-        let use_cache = f.pgo_entry_count.is_none();
+        let use_cache = f.pgo_entry_count.is_none() && f.pgo_block_counts.is_empty();
         let key = if use_cache { cache.as_ref().and_then(|c| c.key(f, decls)) } else { None };
         if let (Some(c), Some(k)) = (&cache, key)
-            && let Some(saved) = c.restore(fid, k) {
-            let saved_meta = (f.ptr_32, f.stack_protector, f.opt_size);
+            && let Some(saved) = c.restore_function(fid, k) {
             *f = saved;
-            (f.ptr_32, f.stack_protector, f.opt_size) = saved_meta;
             return;
         }
         if clean & attrs_mask != 0
@@ -1787,7 +1785,7 @@ pub fn optimize_module_staged(m: &mut Module, level: OptLevel, after_inline: Opt
             crate::run_pass_indices_with_clean(late.iter().copied(), f, &cx, clean);
         }
         if let (Some(c), Some(k)) = (&cache, key) {
-            c.record(fid, k, f);
+            c.record_function(fid, k, f);
         }
     };
     if threads <= 1 || total < 20_000 {
@@ -2194,7 +2192,7 @@ fn inline_calls_of<'a>(
 fn run_early(body: &mut Function, fid: FuncId, cx: &PassCtx, size: u8, cache: Option<&forge_ir::body_cache::FunctionCache>) -> u64 {
     let (early, _) = crate::pipeline_indices_sized(cx.level, size, cx.decls.ptr_32);
     let run = |f: &mut Function| crate::run_pass_indices_with_clean(early.iter().copied(), f, cx, 0);
-    if body.pgo_entry_count.is_some() {
+    if body.pgo_entry_count.is_some() || !body.pgo_block_counts.is_empty() {
         return run(body);
     }
     let Some((cache, key)) = cache.and_then(|c| c.key(body, cx.decls).map(|key| (c, key))) else {
@@ -2204,16 +2202,14 @@ fn run_early(body: &mut Function, fid: FuncId, cx: &PassCtx, size: u8, cache: Op
         cx.attrs.map_or((0, false), |a| (a.get(id).map_or(0, |s| s.encode()), a.nounwind(id)))
     };
     type Queries = Vec<(FuncId, (u64, bool))>;
-    if let Some((queries, saved)) = cache.restore::<(Queries, Function)>(fid, key)
+    if let Some((queries, saved)) = cache.restore_with_function::<Queries>(fid, key)
         && queries.iter().all(|&(id, before)| facts(id) == before) {
-        let saved_meta = (body.ptr_32, body.stack_protector, body.opt_size);
         *body = saved;
-        (body.ptr_32, body.stack_protector, body.opt_size) = saved_meta;
         return crate::early_clean_mask(cx.level, cx.decls.unwind && body.has_invoke(), true);
     }
     let (clean, ids) = crate::fnattr::track_queries(|| run(body));
     let queries: Queries = ids.into_iter().map(|id| (id, facts(id))).collect();
-    cache.record(fid, key, &(queries, &*body));
+    cache.record_with_function(fid, key, &queries, body);
     clean
 }
 

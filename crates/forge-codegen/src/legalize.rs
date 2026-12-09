@@ -121,9 +121,10 @@ pub fn legalize_i128(f: &Function, decls: &ModuleDecls, s: &mut LegalizeScratch)
     if !uses_i128 {
         return Ok(None);
     }
-    let mut l = Legalizer { old: f, decls, new: Function::new(f.name.clone(), f.sig.clone()), map: std::mem::take(&mut s.map) };
+    let mut l = Legalizer { old: f, decls, new: Function::new_with_ptr(f.name.clone(), f.sig.clone(), f.ptr_32), map: std::mem::take(&mut s.map) };
     l.new.aarch64_fp16 = f.aarch64_fp16;
     l.new.stack_protector = f.stack_protector;
+    l.new.opt_size = f.opt_size;
     let r = l.run();
     s.map = std::mem::take(&mut l.map);
     r.map(|()| Some(l.new)).map_err(|e| CodegenError::Unsupported(format!("{}: {e}", f.name)))

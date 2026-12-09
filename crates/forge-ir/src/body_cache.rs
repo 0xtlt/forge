@@ -319,7 +319,7 @@ impl FunctionCache {
         // The declaration and summary of every callee, including those an
         // indirect call may resolve to while being optimized.
         let mut common = blake3::Hasher::new();
-        common.update(b"forge-fn-cache-v5");
+        common.update(b"forge-fn-cache-v6");
         common.update(path.file_name()?.as_encoded_bytes());
         common.update(&hash_value(&context()));
         let mut common_buf = Vec::with_capacity(64 + d.home.len() * 4 + d.funcs.len() * 64);
@@ -361,7 +361,7 @@ impl FunctionCache {
     }
 
     pub fn key(&self, f: &Function, decls: &ModuleDecls) -> Option<Digest> {
-        if f.insts.len() < 32 {
+        if f.insts.len() < 32 || f.pgo_entry_count.is_some() || !f.pgo_block_counts.is_empty() {
             return None;
         }
         let key = |scratch: &mut KeyScratch| {
@@ -406,18 +406,27 @@ impl FunctionCache {
             .unwrap_or_else(|_| key(&mut KeyScratch::default()))
     }
 
+    /// Restore a generic bincode-serialized cache payload (e.g. `CompiledFunction`).
+    /// For [`Function`] bodies, use [`Self::restore_function`] or
+    /// [`Self::restore_with_function`] so fields skipped by `Function`'s legacy
+    /// serde layout (`ptr_32`, `stack_protector`, `opt_size`) are preserved.
     pub fn restore<T: serde::de::DeserializeOwned>(&self, id: FuncId, key: Digest) -> Option<T> {
         let saved = self.previous.get(&id)?;
         if saved.key != key {
             return None;
         }
-        bincode::DefaultOptions::new()
+        let mut slice = saved.body.as_slice();
+        let value = bincode::DefaultOptions::new()
             .with_fixint_encoding()
             .with_limit(MAX_BYTES)
-            .deserialize(&saved.body)
-            .ok()
+            .deserialize_from(&mut slice)
+            .ok()?;
+        slice.is_empty().then_some(value)
     }
 
+    /// Record a generic bincode-serialized cache payload (e.g. `CompiledFunction`).
+    /// For [`Function`] bodies, use [`Self::record_function`] or
+    /// [`Self::record_with_function`].
     pub fn record(&self, id: FuncId, key: Digest, f: &impl serde::Serialize) {
         let mut body = Vec::new();
         if bincode::DefaultOptions::new()
@@ -427,6 +436,68 @@ impl FunctionCache {
         {
             self.changed.lock().unwrap().insert(id, Entry { key, body }, ENTRY_BUDGET);
         }
+    }
+
+    /// Restore a [`Function`] encoded in the lossless wire format.
+    pub fn restore_function(&self, id: FuncId, key: Digest) -> Option<Function> {
+        let saved = self.previous.get(&id)?;
+        if saved.key != key {
+            return None;
+        }
+        let mut r = crate::wire::Reader::new(&saved.body);
+        let (f, _) = crate::wire::read_function(&mut r, None).ok()?;
+        r.is_empty().then_some(f)
+    }
+
+    /// Record a [`Function`] in the lossless wire format (preserving `ptr_32`,
+    /// `stack_protector`, `opt_size`, etc.).
+    pub fn record_function(&self, id: FuncId, key: Digest, f: &Function) {
+        let mut body = Vec::new();
+        let mut w = crate::wire::Writer::new(&mut body);
+        crate::wire::write_function(&mut w, f, true);
+        self.changed.lock().unwrap().insert(id, Entry { key, body }, ENTRY_BUDGET);
+    }
+
+    /// Restore `(meta, Function)` encoded as `[u32 meta_len][bincode meta][wire function]`.
+    pub fn restore_with_function<M: serde::de::DeserializeOwned>(&self, id: FuncId, key: Digest) -> Option<(M, Function)> {
+        let saved = self.previous.get(&id)?;
+        if saved.key != key {
+            return None;
+        }
+        let (len_bytes, rest) = saved.body.split_first_chunk::<4>()?;
+        let meta_len = u32::from_le_bytes(*len_bytes) as usize;
+        let (meta_bytes, func_bytes) = rest.split_at_checked(meta_len)?;
+        let mut slice = meta_bytes;
+        let meta = bincode::DefaultOptions::new()
+            .with_fixint_encoding()
+            .with_limit(MAX_BYTES)
+            .deserialize_from(&mut slice)
+            .ok()?;
+        if !slice.is_empty() {
+            return None;
+        }
+        let mut r = crate::wire::Reader::new(func_bytes);
+        let (f, _) = crate::wire::read_function(&mut r, None).ok()?;
+        r.is_empty().then_some((meta, f))
+    }
+
+    /// Record `(meta, Function)` as `[u32 meta_len][bincode meta][wire function]`.
+    pub fn record_with_function<M: serde::Serialize>(&self, id: FuncId, key: Digest, meta: &M, f: &Function) {
+        let mut body = vec![0u8; 4];
+        if bincode::DefaultOptions::new()
+            .with_fixint_encoding()
+            .serialize_into(&mut body, meta)
+            .is_err()
+        {
+            return;
+        }
+        let Ok(meta_len) = u32::try_from(body.len() - 4) else {
+            return;
+        };
+        body[..4].copy_from_slice(&meta_len.to_le_bytes());
+        let mut w = crate::wire::Writer::new(&mut body);
+        crate::wire::write_function(&mut w, f, true);
+        self.changed.lock().unwrap().insert(id, Entry { key, body }, ENTRY_BUDGET);
     }
 
     pub fn publish(self) {
@@ -649,11 +720,11 @@ mod tests {
             let key = |c: &FunctionCache, m: &Module| c.key(m.body(id).unwrap(), &m.decls).unwrap();
             let c = snapshot(&m, 3);
             let original = key(&c, &m);
-            c.record(id, original, m.body(id).unwrap());
+            c.record_function(id, original, m.body(id).unwrap());
             c.publish();
 
             let c = snapshot(&m, 3);
-            let restored: Function = c.restore(id, original).unwrap();
+            let restored = c.restore_function(id, original).unwrap();
             assert_eq!(hash_value(&restored), hash_value(m.body(id).unwrap()));
             m.decls.define_data(other, 1, vec![17], vec![]);
             assert_eq!(original, key(&snapshot(&m, 3), &m));
@@ -676,7 +747,7 @@ mod tests {
             let mut bytes = std::fs::read(&path).unwrap();
             bytes[0] ^= 1;
             std::fs::write(&path, &bytes).unwrap();
-            assert!(snapshot(&m, 3).restore::<Function>(id, original).is_none());
+            assert!(snapshot(&m, 3).restore_function(id, original).is_none());
             std::fs::write(&path, &bytes[..12]).unwrap();
             assert!(read_snapshot(&path).is_none());
             let invalid = crate::DataId::new(m.decls.datas.len());
@@ -729,6 +800,74 @@ mod tests {
                 assert_eq!(restored, vec![i as u8; 16]);
             }
         });
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn function_cache_preserves_ptr_32_and_metadata() {
+        let dir = std::env::temp_dir().join(format!("forge-body-cache-ptr32-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("wasm32.bodies");
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(path.with_extension("early"));
+
+        let mut m = Module::new();
+        m.decls.whole_program = true;
+        m.decls.ptr_32 = true;
+        for i in 0..512 {
+            let name = format!("f{i}");
+            let id = m.declare_func(&name, Signature::default(), Linkage::Local);
+            m.define_func(id, Function::new_with_ptr(name, Signature::default(), true));
+        }
+        let id = FuncId::new(0);
+        {
+            let f = m.bodies[0].as_mut().unwrap();
+            f.stack_protector = crate::StackProtector::Strong;
+            f.opt_size = crate::OptSize::Size;
+            f.opt_cap = 2;
+            f.insts.resize(32, InstData::Trap { code: crate::TrapCode(1) });
+            f.results.resize(32, crate::Results::default());
+        }
+
+        let meta = vec![(FuncId::new(1), (0x1234u64, true))];
+        let (mut key_bodies, mut key_early) = (Digest::default(), Digest::default());
+        with_body_cache(Some(path.clone()), || {
+            let bodies = FunctionCache::open(&m, "bodies", || 3u8).unwrap();
+            key_bodies = bodies.key(m.body(id).unwrap(), &m.decls).unwrap();
+            bodies.record_function(id, key_bodies, m.body(id).unwrap());
+            bodies.publish();
+
+            let early = FunctionCache::open(&m, "early", || 3u8).unwrap();
+            key_early = early.key(m.body(id).unwrap(), &m.decls).unwrap();
+            early.record_with_function(id, key_early, &meta, m.body(id).unwrap());
+            early.publish();
+        });
+
+        with_body_cache(Some(path.clone()), || {
+            let bodies = FunctionCache::open(&m, "bodies", || 3u8).unwrap();
+            let restored = bodies.restore_function(id, key_bodies).unwrap();
+            assert!(restored.ptr_32, "ptr_32 must survive FunctionCache round-trip");
+            assert_eq!(restored.stack_protector, crate::StackProtector::Strong);
+            assert_eq!(restored.opt_size, crate::OptSize::Size);
+            assert_eq!(restored.opt_cap, 2);
+
+            let early = FunctionCache::open(&m, "early", || 3u8).unwrap();
+            let (restored_meta, restored_early) =
+                early.restore_with_function::<Vec<(FuncId, (u64, bool))>>(id, key_early).unwrap();
+            assert_eq!(restored_meta, meta);
+            assert!(restored_early.ptr_32, "ptr_32 must survive FunctionCache early round-trip");
+            assert_eq!(restored_early.stack_protector, crate::StackProtector::Strong);
+            assert_eq!(restored_early.opt_size, crate::OptSize::Size);
+            assert_eq!(restored_early.opt_cap, 2);
+        });
+
+        // PGO block counts without entry count must also opt out of caching.
+        m.bodies[0].as_mut().unwrap().pgo_block_counts.push(10);
+        with_body_cache(Some(path.clone()), || {
+            let bodies = FunctionCache::open(&m, "bodies", || 3u8).unwrap();
+            assert!(bodies.key(m.body(id).unwrap(), &m.decls).is_none());
+        });
+
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

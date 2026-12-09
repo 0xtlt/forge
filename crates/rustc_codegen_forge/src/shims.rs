@@ -177,7 +177,7 @@ fn create_windows_heap_wrapper(
     let init_id = mcx.module.declare_func(&init_name, sig.clone(), Linkage::Local);
     mcx.module.decls.funcs[init_id.index()].cold = true;
     mcx.module.decls.funcs[init_id.index()].inline = forge_ir::InlineHint::Never;
-    let mut init_fn = Function::new(init_name, sig.clone());
+    let mut init_fn = Function::new_with_ptr(init_name, sig.clone(), mcx.module.decls.ptr_32);
     let mut b = FunctionBuilder::new(&mut init_fn, &mut mcx.ssa);
     let block = b.create_block();
     let args: Vec<_> = sig.params.iter().map(|v| b.append_block_param(block, v.ty)).collect();
