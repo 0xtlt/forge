@@ -7013,6 +7013,79 @@ block7:
         assert!(charged >= actual, "charged {charged}, unroll added {actual}");
     }
 
+    /// Outer bound 16; each inner loop starts at the outer induction value
+    /// and shares its bound, so only the outer loop is countable initially.
+    fn outer_first_nested_loop_helper() -> String {
+        String::from(
+            r#"
+decl @side(i64) import nounwind
+func @outer_first(i64) -> i64 local {
+block0(p: i64):
+  z = iconst.i64 0
+  one = iconst.i64 1
+  sixteen = iconst.i64 16
+  jump block1(z, p)
+block1(i: i64, acc: i64):
+  c = icmp ult i, sixteen
+  brif c, block2, block7
+block2:
+  jump block3(i, acc)
+block3(j: i64, acc0: i64):
+  c2 = icmp ult j, sixteen
+  brif c2, block4, block5
+block4:
+  call @side(j)
+  t = imul acc0, j
+  u = iadd t, i
+  v = bxor u, j
+  w = iadd v, acc0
+  x = imul w, j
+  j2 = iadd j, one
+  jump block3(j2, x)
+block5:
+  i2 = iadd i, one
+  jump block1(i2, acc0)
+block7:
+  return acc
+}
+"#,
+        )
+    }
+
+    /// The charge keeps the provenance of cloned loop headers: the outer
+    /// loop unrolls first, then every copy's inner loop becomes countable.
+    #[test]
+    fn copies_cost_charges_inner_loops_exposed_by_an_outer_unroll() {
+        let m = parse_module(&outer_first_nested_loop_helper()).unwrap();
+        verify_module(&m).unwrap();
+        let fid = m.decls.func_by_name("outer_first").unwrap();
+        let f = m.body(fid).unwrap();
+        let lim = crate::unroll::limits(OptLevel::O3);
+        let ana = crate::util::analyses_loops(f);
+        let outer = ana.li().loops.iter().max_by_key(|l| l.blocks.len()).unwrap().header;
+        let inner = ana.li().loops.iter().min_by_key(|l| l.blocks.len()).unwrap().header;
+        let unrolled = crate::unroll::copies_cost(f, &m.decls, OptLevel::O3, &lim, inst_cost);
+        // Later-round inner copies charge the original inner header, not a
+        // fresh block discarded by an original-block-count filter.
+        assert_eq!(unrolled.len(), 2, "{unrolled:?}");
+        for header in [outer, inner] {
+            assert!(unrolled.iter().any(|&(h, c)| h == header && c > 0), "missing {header}: {unrolled:?}");
+        }
+        let charged = unrolled_cost(&unrolled, |_| true);
+        let mut work = f.clone();
+        let before = work.num_live_insts();
+        crate::unroll::run(&mut work, &PassCtx { decls: &m.decls, level: OptLevel::O3, attrs: None });
+        let actual = work.num_live_insts() - before;
+        assert!(charged >= actual, "charged {charged} ({unrolled:?}), unroll added {actual}");
+        forge_ir::verify::verify_function(&work, Some(&m.decls)).unwrap();
+        let mut optimized = m.clone();
+        optimized.bodies[fid.index()] = Some(work);
+        verify_module(&optimized).unwrap();
+        for seed in [0, 1, 7, 19] {
+            check_run(&m, &optimized, "outer_first", &[seed]);
+        }
+    }
+
     /// A shared helper with a short call-free loop (`dot4`) is still inlined at every site and unrolled there.
     #[test]
     fn a_shared_numeric_loop_is_still_inlined_and_unrolled() {

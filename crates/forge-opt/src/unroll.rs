@@ -1359,10 +1359,10 @@ fn plans(f: &Function, decls: &ModuleDecls, cfg: &Cfg, dt: &DomTree, li: &LoopIn
 /// copies' induction values constant, and the next round then copies the
 /// loops around them (a 2-level nest of 3-trip loops ends with nine copies
 /// of its body, not three). Each round is replayed on a copy of `f` exactly
-/// as [`run`] does, and what it adds is charged to the header of the loop it
-/// copies. Headers of copies (a loop inside an already copied loop that
-/// becomes countable per copy) are not charged: the inliner attributes the
-/// cost by the header's place in the original body.
+/// as [`run`] does, and what it adds is charged to the original header whose
+/// descendant the round copies. In particular, an outer unroll exposes an
+/// inner loop in each copy: all those loops charge the original inner header.
+/// Blocks created by other passes have no such provenance and are not charged.
 pub fn copies_cost(f: &Function, decls: &ModuleDecls, level: OptLevel, lim: &Limits, cost: impl Fn(&Function, Inst) -> usize) -> SmallVec<[(Block, usize); 2]> {
     let mut out: SmallVec<[(Block, usize); 2]> = SmallVec::new();
     if !may_have_loops(f) {
@@ -1409,15 +1409,19 @@ pub fn copies_cost(f: &Function, decls: &ModuleDecls, level: OptLevel, lim: &Lim
         }
         round
     };
-    let add = |out: &mut SmallVec<[(Block, usize); 2]>, round: &[(Block, usize)], below: usize| {
-        for &(h, c) in round.iter().filter(|&&(h, _)| h.index() < below) {
+    let add = |out: &mut SmallVec<[(Block, usize); 2]>, round: &[(Block, usize)], origins: &[Option<Block>]| {
+        for &(h, c) in round {
+            // A cloned block charges the original block it came from. Blocks
+            // without provenance are conservatively left uncharged.
+            let Some(h) = origins.get(h.index()).copied().flatten() else { continue };
             match out.iter_mut().find(|e| e.0 == h) {
                 Some(e) => e.1 += c,
                 None => out.push((h, c)),
             }
         }
     };
-    add(&mut out, &round(f, &first), f.blocks.len());
+    let mut origins: Vec<Option<Block>> = (0..f.blocks.len()).map(|b| Some(Block::new(b))).collect();
+    add(&mut out, &round(f, &first), &origins);
     // Flat loops (nothing left around the copies) pay one round only.
     if first.len() == li.loops.len() && !first.iter().any(|p| p.guarded) {
         return out;
@@ -1427,6 +1431,9 @@ pub fn copies_cost(f: &Function, decls: &ModuleDecls, level: OptLevel, lim: &Lim
     for r in 0..ROUNDS {
         // Each round starts as `unroll` does, on the folded result of the last.
         remove_unreachable_blocks(&mut work);
+        // Only `apply` below records the origin of the blocks it clones. Any
+        // other new block has no original-block provenance and stays uncharged.
+        origins.resize(work.blocks.len(), None);
         let ana = crate::util::analyses_loops(&work);
         let (dt, li) = (ana.dt(), ana.li());
         if li.loops.is_empty() {
@@ -1438,13 +1445,13 @@ pub fn copies_cost(f: &Function, decls: &ModuleDecls, level: OptLevel, lim: &Lim
         }
         if r > 0 {
             // Round 0 is `first`, already charged on the original body.
-            add(&mut out, &round(&work, &plans), f.blocks.len());
+            add(&mut out, &round(&work, &plans), &origins);
         }
         for p in &plans {
             carry_exit_values(&mut work, p, dt);
         }
         for p in &plans {
-            apply(&mut work, p, dt);
+            apply_with_origins(&mut work, p, dt, Some(&mut origins));
         }
         crate::util::resolve_aliases(&mut work);
         remove_unreachable_blocks(&mut work);
@@ -1456,6 +1463,12 @@ pub fn copies_cost(f: &Function, decls: &ModuleDecls, level: OptLevel, lim: &Lim
 }
 
 fn apply(f: &mut Function, p: &Plan, dt: &DomTree) {
+    apply_with_origins(f, p, dt, None);
+}
+
+/// [`apply`], optionally recording each cloned block's original block in
+/// `origins` (indexed like `f.blocks`). `None` entries stay without provenance.
+fn apply_with_origins(f: &mut Function, p: &Plan, dt: &DomTree, mut origins: Option<&mut Vec<Option<Block>>>) {
     let h = p.header;
     let mut in_loop = BitSet::new(f.blocks.len());
     for &b in &p.blocks {
@@ -1473,6 +1486,9 @@ fn apply(f: &mut Function, p: &Plan, dt: &DomTree) {
                 continue;
             }
             let nb = f.create_block();
+            if let Some(origins) = origins.as_deref_mut() {
+                origins.push(origins[b.index()]);
+            }
             f.blocks[nb.index()].cold = f.blocks[b.index()].cold;
             m.insert(b, nb);
         }
