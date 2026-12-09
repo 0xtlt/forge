@@ -197,11 +197,27 @@ fn parse_args(mut it: impl Iterator<Item = String>) -> Option<Args> {
             _ if s.starts_with("--target=") => a.triple = Some(s["--target=".len()..].to_string()),
             "-j" => a.threads = it.next()?.parse().ok()?,
             "-n" => a.iters = it.next()?.parse().ok()?,
+            "--big" => a.rest.push(s),
+            // An option is not a path: `forge gen --help` must not write a
+            // file named `--help`.
+            _ if s.len() > 1 && s.starts_with('-') => return None,
             _ if a.input.is_none() => a.input = Some(s),
             _ => a.rest.push(s),
         }
     }
     Some(a)
+}
+
+#[test]
+fn ir_tool_options_are_not_taken_for_paths() {
+    let parse = |items: &[&str]| parse_args(items.iter().map(|s| s.to_string()));
+    for argv in [&["gen", "--help"][..], &["opt", "-h"], &["compile", "--bogus", "in.fir"], &["gen", "out.fir", "--size", "5"]] {
+        assert!(parse(argv).is_none(), "{argv:?}");
+    }
+    let a = parse(&["gen", "--big", "out.fir", "20"]).unwrap();
+    assert_eq!((a.input.as_deref(), a.rest.as_slice()), (Some("out.fir"), &["--big".to_string(), "20".to_string()][..]));
+    let a = parse(&["compile", "in.fir", "-o", "-", "-O2", "--target=x86_64-unknown-linux-gnu"]).unwrap();
+    assert_eq!((a.input.as_deref(), a.output.as_deref()), (Some("in.fir"), Some("-")));
 }
 
 fn load(path: &str) -> Result<forge::ir::Module, String> {
