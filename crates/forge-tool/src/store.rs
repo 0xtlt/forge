@@ -5,6 +5,7 @@
 //! <store>/v2/units/ab/<K1>/<K2>         manifest of one compiled unit
 //! <store>/v2/incr/ab/<K1>/<K2>          optional portable incremental session record
 //! <store>/v2/inflight/ab/<K1>.lock      in-flight single-flight compilation lock
+//! <store>/v2/keys/<blake3(pkg)>/<K1>    opt-in: what went into K1 (see `explain.rs`)
 //! <store>/v2/stats.log                  one line per hit / stored unit
 //! <store>/v2/gc.lock                    shared by writers, exclusive for gc
 //! <store>/v2/gc.auto                    when the last automatic collection started
@@ -777,7 +778,7 @@ pub fn now_secs() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
 
-fn esc(s: &str) -> Cow<'_, str> {
+pub(crate) fn esc(s: &str) -> Cow<'_, str> {
     let mut chars = s.match_indices(['\\', '\n', '\t', '\r']).peekable();
     if chars.peek().is_none() {
         return Cow::Borrowed(s);
@@ -3492,6 +3493,44 @@ impl Store {
         })
     }
 
+    /// Where the key records of `package`'s units are.
+    fn keys_dir(&self, package: &str) -> PathBuf {
+        self.root.join("keys").join(hash::hex_of(package.as_bytes()))
+    }
+
+    /// Records what went into the key `k1` of a stored unit of `package`
+    /// (see `explain.rs`).
+    pub fn write_key_record(&self, package: &str, k1: &str, text: &str) -> io::Result<()> {
+        if !valid_blob_id(k1) {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "bad store key"));
+        }
+        self.write_file(&self.keys_dir(package).join(k1), text.as_bytes())
+    }
+
+    /// Whether the unit of `package` stored under `k1` has a key record: a
+    /// regular file, in directories of the store (not through a link).
+    pub fn has_key_record(&self, package: &str, k1: &str) -> bool {
+        let dir = self.keys_dir(package);
+        valid_blob_id(k1) && self.check_dirs(&dir).is_ok() && fs::symlink_metadata(dir.join(k1)).is_ok_and(|md| md.is_file())
+    }
+
+    /// The newest key records of `package` (at most `limit`): each unit
+    /// key, when it was recorded, and the record.
+    pub fn key_records(&self, package: &str, limit: usize) -> Vec<(String, SystemTime, String)> {
+        let dir = self.keys_dir(package);
+        if self.check_dirs(&dir).is_err() {
+            return Vec::new();
+        }
+        let mut found: Vec<(String, SystemTime)> = read_dir_entries(&dir)
+            .into_iter()
+            .filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
+            .filter_map(|e| Some((e.file_name().into_string().ok().filter(|n| valid_blob_id(n))?, e.metadata().ok()?.modified().ok()?)))
+            .collect();
+        found.sort_by_key(|(_, time)| std::cmp::Reverse(*time));
+        found.truncate(limit);
+        found.into_iter().filter_map(|(k1, time)| Some((k1.clone(), time, read_manifest_text(&dir.join(&k1)).ok()?))).collect()
+    }
+
     pub fn write_manifest(&self, k1: &str, k2: &str, m: &Manifest) -> io::Result<()> {
         if !valid_blob_id(k1) || !valid_blob_id(k2) {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "bad store key"));
@@ -3600,6 +3639,11 @@ impl Store {
 
     fn incr_entries(&self) -> impl Iterator<Item = fs::DirEntry> {
         shard_entries(&self.root.join("incr")).flat_map(child_entries)
+    }
+
+    /// The key records of every package (`keys/<blake3(package)>/<K1>`).
+    fn key_entries(&self) -> impl Iterator<Item = fs::DirEntry> {
+        shard_entries(&self.root.join("keys"))
     }
 
     fn all_blobs(&self) -> impl Iterator<Item = fs::DirEntry> {
@@ -3852,6 +3896,9 @@ impl Store {
             st.units += 1;
             st.manifest_bytes += len;
         }
+        for len in self.key_entries().filter_map(|e| record_size(&e)) {
+            st.manifest_bytes += len;
+        }
         for len in self.incr_entries().filter_map(|e| entry_size(&e)) {
             st.manifest_bytes += len;
         }
@@ -4022,6 +4069,8 @@ impl Store {
             let k1 = unit_path.parent()?.file_name()?.to_str()?;
             (valid_blob_id(k1) && valid_blob_id(k2)).then(|| self.incr_path(k1, k2))
         };
+        // The key a unit is stored under: its key record's name.
+        let unit_key = |unit_path: &Path| unit_path.parent()?.file_name()?.to_str().filter(|k1| valid_blob_id(k1)).map(str::to_owned);
         let remove_unit_incr = |unit_path: &Path, report: &mut GcReport| {
             if let Some(ip) = unit_incr_path(unit_path)
                 && let Ok(md) = fs::symlink_metadata(&ip)
@@ -4116,9 +4165,23 @@ impl Store {
             let mut refs: HashMap<String, (u64, u64)> = HashMap::new();
             let sizes: HashMap<String, u64> =
                 self.all_blobs().filter_map(|e| Some((e.file_name().into_string().ok()?, entry_size(&e)?))).collect();
+            // A key record (`explain.rs`) is shared by the units of its key,
+            // like a blob: it goes with the last of them.
+            let mut records: HashMap<String, u64> = HashMap::new();
+            for record in self.key_entries() {
+                if let (Ok(k1), Some(len)) = (record.file_name().into_string(), record_size(&record)) {
+                    *records.entry(k1).or_default() += len;
+                }
+            }
+            let record_ref = |k1: &str| format!("keys/{k1}");
             for unit in &kept {
                 for sha in &unit.blobs {
                     refs.entry(sha.clone()).or_insert((0, sizes.get(sha).copied().unwrap_or(0))).0 += 1;
+                }
+                if let Some(k1) = unit_key(&unit.path)
+                    && let Some(&len) = records.get(&k1)
+                {
+                    refs.entry(record_ref(&k1)).or_insert((0, len)).0 += 1;
                 }
             }
             let mut total = refs.values().map(|r| r.1).sum::<u64>() + report.bytes_left;
@@ -4152,7 +4215,8 @@ impl Store {
                     report.bytes_left -= ilen;
                     report.bytes_freed += ilen;
                 }
-                for sha in unit.blobs {
+                let record = unit_key(&unit.path).map(|k1| record_ref(&k1)).filter(|id| refs.contains_key(id));
+                for sha in unit.blobs.into_iter().chain(record) {
                     let r = refs.get_mut(&sha).unwrap();
                     r.0 -= 1;
                     if r.0 == 0 {
@@ -4197,6 +4261,22 @@ impl Store {
         }
         for shard in root_entries(&self.root.join("incr")).into_iter().filter(is_directory) {
             let _ = fs::remove_dir(shard.path());
+        }
+        // A key record lives as long as a unit stored under its key.
+        let live_keys: std::collections::HashSet<String> = kept.iter().filter_map(|u| unit_key(&u.path)).collect();
+        for package in root_entries(&self.root.join("keys")).into_iter().filter(is_directory) {
+            for record in read_dir_entries(&package.path()) {
+                let name = record.file_name().into_string().unwrap_or_default();
+                let len = record_size(&record).unwrap_or(0);
+                if live_keys.contains(&name) {
+                    report.bytes_left += len;
+                } else if fs::remove_file(record.path()).is_ok() {
+                    report.bytes_freed += len;
+                } else {
+                    report.bytes_left += len;
+                }
+            }
+            let _ = fs::remove_dir(package.path());
         }
         for entry in root_entries(&self.root.join("tmp")) {
             let _ = fs::remove_file(entry.path());
@@ -4597,6 +4677,13 @@ fn shard_entries(root: &Path) -> impl Iterator<Item = fs::DirEntry> + use<> {
 fn entry_size(entry: &fs::DirEntry) -> Option<u64> {
     let md = entry.metadata().ok()?;
     let md = if md.is_symlink() { fs::metadata(entry.path()).ok()? } else { md };
+    md.is_file().then_some(md.len())
+}
+
+/// The size of a key record: a regular file. A link is never followed: it
+/// is not a record, whatever it points to.
+fn record_size(entry: &fs::DirEntry) -> Option<u64> {
+    let md = entry.metadata().ok()?;
     md.is_file().then_some(md.len())
 }
 
@@ -6267,6 +6354,154 @@ mod tests {
         assert_eq!((r.units_removed, r.units_kept, r.blobs_removed, r.bytes_left), (1, 1, 1, budget));
         assert_eq!(store.status().bytes(), budget);
         assert!(!quarantined.exists() && outside.exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn key_records_live_as_long_as_their_units() {
+        let dir = test_dir("key-records");
+        let store = Store::open(&dir.join("store")).unwrap();
+        let (live, gone) = ("a".repeat(64), "b".repeat(64));
+        put(&store, &dir, &live, &"1".repeat(64), "live", b"live output");
+        store.write_key_record("serde", &live, "live record").unwrap();
+        store.write_key_record("serde", &gone, "orphan record").unwrap();
+        store.write_key_record("syn", &gone, "other package").unwrap();
+        assert!(store.write_key_record("serde", "../escape", "x").is_err());
+        let texts = |package| store.key_records(package, 10).into_iter().map(|(_, _, text)| text).collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(texts("serde"), ["live record".to_owned(), "orphan record".to_owned()].into());
+        assert_eq!(store.key_records("serde", 1).len(), 1);
+        // A record is not a manifest: `verify` does not see them, and
+        // `status` counts their bytes, not units.
+        assert_eq!((store.status().units, store.verify(true).problems.len()), (1, 0));
+        // `gc` drops the records of units that are gone, and the packages
+        // left without any.
+        let keep = GcOpts { older_than: None, max_bytes: None, all: false };
+        store.gc(&keep).unwrap();
+        assert_eq!(texts("serde"), ["live record".to_owned()].into());
+        assert!(texts("syn").is_empty() && !store.keys_dir("syn").exists());
+        store.gc(&GcOpts { all: true, ..keep }).unwrap();
+        assert!(texts("serde").is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Under `store.max_size`, key records count like the rest of the
+    /// store, quarantined files included: the collection after builds
+    /// reaches its target by evicting units with their records, in the same
+    /// LRU order as quarantined files, and leaves no record without its unit.
+    #[test]
+    fn key_records_count_toward_the_collection_after_builds() {
+        let dir = test_dir("gc-auto-keys");
+        let store = Store::open(&dir.join("store")).unwrap();
+        let now = SystemTime::now();
+        let age = |path: &Path, minutes: u64| fs::File::options().write(true).open(path).unwrap().set_modified(now - Duration::from_secs(60 * minutes)).unwrap();
+        // Unit `n`, last used `100 - n` minutes ago, its record most of its size.
+        let units: Vec<PathBuf> = (0..10u64)
+            .map(|n| {
+                let k1 = format!("{n:064x}");
+                put(&store, &dir, &k1, &"1".repeat(64), &format!("unit{n}"), &[n as u8; 100]);
+                store.write_key_record("serde", &k1, &"r".repeat(2000)).unwrap();
+                let manifest = store.unit_dir(&k1).join("1".repeat(64));
+                age(&manifest, 100 - n);
+                manifest
+            })
+            .collect();
+        // Older than every unit: the first to go.
+        fs::create_dir_all(store.quarantine_dir()).unwrap();
+        let quarantined = store.quarantine_dir().join("damaged");
+        fs::write(&quarantined, [0; 500]).unwrap();
+        age(&quarantined, 200);
+        let st = store.status();
+        assert_eq!((st.units, st.quarantine_bytes), (10, 500));
+        assert!(st.manifest_bytes > 10 * 2000);
+
+        let max = st.bytes() - 1;
+        let target = auto_gc_target(max);
+        assert_eq!(store.auto_gc(max).unwrap(), AutoGc::Collected);
+        let after = store.status().bytes();
+        assert!(after <= target, "{after} bytes left over a target of {target}");
+        assert!(!quarantined.exists());
+        let gone = units.iter().take_while(|m| !m.exists()).count();
+        assert!(gone > 0 && units[gone..].iter().all(|m| m.exists()), "evicted out of LRU order");
+        let mut recorded: Vec<String> = store.key_records("serde", usize::MAX).into_iter().map(|(k1, _, _)| k1).collect();
+        recorded.sort();
+        let stored: Vec<String> = (gone as u64..10).map(|n| format!("{n:064x}")).collect();
+        assert_eq!(recorded, stored);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A key record is a regular file in directories of the store: a link
+    /// or a directory in its place, or a linked directory on its way, is
+    /// no record, and a link is neither followed nor counted.
+    #[cfg(unix)]
+    #[test]
+    fn key_records_are_files_in_the_store_never_links() {
+        let dir = test_dir("key-record-links");
+        let store = Store::open(&dir.join("store")).unwrap();
+        let (file, link, folder) = ("a".repeat(64), "b".repeat(64), "c".repeat(64));
+        assert!(!store.has_key_record("serde", &file));
+        store.write_key_record("serde", &file, "record").unwrap();
+        assert!(store.has_key_record("serde", &file));
+        assert!(!store.has_key_record("serde", "../escape"));
+        let outside = dir.join("outside");
+        fs::write(&outside, [0; 10_000]).unwrap();
+        std::os::unix::fs::symlink(&outside, store.keys_dir("serde").join(&link)).unwrap();
+        fs::create_dir(store.keys_dir("serde").join(&folder)).unwrap();
+        assert!(!store.has_key_record("serde", &link) && !store.has_key_record("serde", &folder));
+        assert_eq!(store.status().manifest_bytes, "record".len() as u64);
+        // A package directory that is a link: nothing in it is a record.
+        std::os::unix::fs::symlink(store.keys_dir("serde"), store.keys_dir("syn")).unwrap();
+        assert!(!store.has_key_record("syn", &file));
+        assert!(store.key_records("syn", 10).is_empty());
+        // `gc` removes the link (no unit is stored under its name), not what
+        // it points to.
+        store.gc(&GcOpts { older_than: None, max_bytes: None, all: false }).unwrap();
+        assert!(outside.exists() && !store.keys_dir("serde").join(&link).exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Key records count in `status` and `gc --max-size` like the manifests
+    /// they describe: shared by the units of their key, like a blob, a
+    /// record goes with the last of them, and the budget holds for all.
+    #[test]
+    fn key_records_share_the_size_budget_with_their_units() {
+        let dir = test_dir("gc-keys");
+        let store = Store::open(&dir.join("store")).unwrap();
+        let (old, new) = ("a".repeat(64), "b".repeat(64));
+        let units = [(&old, "1".repeat(64), 1u8, 30), (&old, "2".repeat(64), 2, 20), (&new, "3".repeat(64), 3, 10)];
+        let now = SystemTime::now();
+        let mut manifest = Vec::new();
+        for (k1, k2, byte, seconds_ago) in &units {
+            put(&store, &dir, k1, k2, &format!("out{byte}"), &[*byte; 300]);
+            let path = store.unit_dir(k1).join(k2);
+            fs::File::options().write(true).open(&path).unwrap().set_modified(now - Duration::from_secs(*seconds_ago)).unwrap();
+            manifest.push(fs::metadata(&path).unwrap().len());
+        }
+        store.write_key_record("serde", &old, &"o".repeat(1000)).unwrap();
+        store.write_key_record("serde", &new, &"n".repeat(1000)).unwrap();
+        let st = store.status();
+        assert_eq!(st.manifest_bytes, manifest.iter().sum::<u64>() + 2000);
+        // Three outputs, and the diagnostics all of them share.
+        assert_eq!(st.blob_bytes, 3 * 300 + 8);
+        let total = st.manifest_bytes + st.blob_bytes;
+
+        // Within the budget, all of it is left.
+        let r = store.gc(&GcOpts { older_than: None, max_bytes: None, all: false }).unwrap();
+        assert_eq!(r.bytes_left, total);
+
+        // The oldest unit goes alone: the other unit of its key keeps the record.
+        let budget = total - manifest[0] - 300;
+        let r = store.gc(&GcOpts { older_than: None, max_bytes: Some(budget), all: false }).unwrap();
+        assert_eq!((r.units_removed, r.units_kept, r.bytes_left), (1, 2, budget));
+        assert_eq!(store.key_records("serde", 10).len(), 2);
+
+        // The last unit of a key takes its record along.
+        let budget = manifest[2] + 1000 + 300 + 8;
+        let r = store.gc(&GcOpts { older_than: None, max_bytes: Some(budget), all: false }).unwrap();
+        assert_eq!((r.units_removed, r.units_kept, r.bytes_left), (1, 1, budget));
+        let st = store.status();
+        assert_eq!(st.manifest_bytes + st.blob_bytes, budget);
+        let left = store.key_records("serde", 10).into_iter().map(|(k1, _, _)| k1).collect::<Vec<_>>();
+        assert_eq!(left, [new]);
         let _ = fs::remove_dir_all(&dir);
     }
 

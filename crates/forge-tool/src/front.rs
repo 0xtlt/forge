@@ -110,6 +110,10 @@ pub struct CargoArgs {
     /// `--no-llvm-fallback`: fail instead of compiling target code with
     /// LLVM (also `FORGE_NO_LLVM_FALLBACK=1`).
     pub no_llvm_fallback: bool,
+    /// `--explain-misses` (also `FORGE_EXPLAIN_MISSES=1`): record what went
+    /// into the key of every unit stored or reused, and say why units were
+    /// compiled instead of taken from the store. Off, no unit pays for it.
+    pub explain_misses: bool,
     pub quiet: bool,
     /// `--offline` or `--frozen` passed to Cargo (also disables remote S3 cache).
     pub offline: bool,
@@ -170,6 +174,7 @@ pub fn parse_cargo_args(args: &[String]) -> CargoArgs {
             "--no-store" => out.no_store = true,
             "--host-macros" => out.host_macros = true,
             "--no-llvm-fallback" => out.no_llvm_fallback = true,
+            "--explain-misses" => out.explain_misses = true,
             "--power" => {
                 // (A missing value is refused like a wrong one.)
                 out.power = Some(args.get(i).cloned().unwrap_or_default());
@@ -2334,6 +2339,12 @@ fn whole_build_refusal(llvm: &Llvm) -> Option<String> {
         Llvm::Expected(why) if why == "--llvm" => Some("forge: error: --llvm and --no-llvm-fallback contradict each other".into()),
         Llvm::Expected(why) | Llvm::Broken(why) => Some(refused_error(&format!("this build would compile everything with LLVM ({why})"))),
     }
+}
+
+/// `--explain-misses` (or `FORGE_EXPLAIN_MISSES=1`): record key inputs and
+/// explain the misses of this build.
+fn explain_misses(parsed: &CargoArgs) -> bool {
+    parsed.explain_misses || std::env::var_os("FORGE_EXPLAIN_MISSES").is_some_and(|v| !v.is_empty() && v != "0")
 }
 
 fn summarize(text: &str) -> Option<String> {
@@ -4634,6 +4645,13 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, install_bins: bool) -> CargoRun
             if parsed.no_store {
                 cmd.env("__FORGE_NO_STORE", "1");
             }
+            // The wrapper's own switch: rustc and the plugin never see it.
+            cmd.env_remove("FORGE_EXPLAIN_MISSES");
+            if explain_misses(parsed) {
+                cmd.env("__FORGE_EXPLAIN", "1");
+            } else {
+                cmd.env_remove("__FORGE_EXPLAIN");
+            }
         }
         Err(e) => note(&format!("cannot find my own path ({e}): building without the store or the Forge backend")),
     }
@@ -4768,6 +4786,7 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, install_bins: bool) -> CargoRun
     if std::env::var_os("FORGE_VERBOSE").is_some() {
         // One line per rustc invocation: hit / miss, crate, bytes, ms, detail.
         for line in log.lines() {
+            let line = if line.starts_with("explain\t") { crate::explain::readable(line) } else { line.to_owned() };
             eprintln!("forge:   {}", line.replace('\t', " "));
         }
     }
@@ -4776,6 +4795,12 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, install_bins: bool) -> CargoRun
         && let Some(s) = summarize(&log)
     {
         eprintln!("{s}");
+    }
+    // Asked for: even with `--quiet` or `run`.
+    if explain_misses(parsed)
+        && let Some(why) = crate::explain::summary(&log)
+    {
+        eprintln!("{why}");
     }
     if !parsed.quiet
         && !run
@@ -5215,13 +5240,14 @@ fn store_s3_cmd(args: &[String]) -> i32 {
     }
 }
 
-/// `forge store status | gc | verify | path | config | s3 check`.
+/// `forge store status | gc | verify | explain | path | config | s3 check`.
 pub fn store_cmd(args: &[String]) -> i32 {
     match args.first().map(String::as_str) {
         Some("-h" | "--help") => {
             println!(
                 "usage: forge store status | gc [--older-than DAYS] [--max-size N[K|M|G]] [--all] | verify [--dry-run] | path | config [set [--project [DIR]] PATH | unset [--project [DIR]] | set --max-size N[K|M|G] | unset --max-size] | s3 check"
             );
+            println!("       forge store explain PACKAGE[@VERSION]   {}", crate::explain::STORE_EXPLAIN_HELP);
             return 0;
         }
         Some("config") => return store_config_cmd(&args[1..]),
@@ -5239,6 +5265,30 @@ pub fn store_cmd(args: &[String]) -> i32 {
     let open = || Store::open(&root).map_err(|e| eprintln!("forge: cannot open the store at {}: {e}", root.display()));
     match args.first().map(String::as_str) {
         Some("path") => println!("{}", root.display()),
+        Some("explain") => {
+            let usage = format!("usage: forge store explain PACKAGE[@VERSION]   {}", crate::explain::STORE_EXPLAIN_HELP);
+            let spec = match &args[1..] {
+                [flag] if flag == "-h" || flag == "--help" => {
+                    println!("{usage}");
+                    return 0;
+                }
+                [spec] if !spec.starts_with('-') => spec,
+                _ => {
+                    eprintln!("{usage}");
+                    return 2;
+                }
+            };
+            let (package, version) = match spec.split_once('@') {
+                Some((package, version)) => (package, Some(version)),
+                None => (spec.as_str(), None),
+            };
+            let records: Vec<_> = Store::new(&root)
+                .key_records(package, usize::MAX)
+                .into_iter()
+                .filter_map(|(_, time, text)| Some((time, crate::explain::KeyRecord::parse(&text)?)))
+                .collect();
+            print!("{}", crate::explain::report(package, version, &records));
+        }
         Some("status") | None => {
             let Ok(store) = open() else { return 1 };
             let st = store.status();

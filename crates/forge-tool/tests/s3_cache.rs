@@ -1050,6 +1050,51 @@ mod e2e_builds {
         assert_eq!(String::from_utf8_lossy(&run3.stdout).trim(), "AKIA_USER_VALUE_TWO");
     }
 
+    /// `--explain-misses` (`FORGE_EXPLAIN_MISSES=1`): a unit taken from the
+    /// S3 remote cache is in the local store like one taken from it, and
+    /// records its key like one; without the option nothing is recorded.
+    #[test]
+    fn units_from_s3_record_their_keys_only_with_explain_misses() {
+        let server = MockS3Server::start();
+        let tmp = TempDir::new("explain-misses");
+        let real_cargo = PathBuf::from(env!("CARGO"));
+        let real_rustc = std::env::var_os("RUSTC").map(PathBuf::from).unwrap_or_else(|| real_cargo.with_file_name("rustc"));
+        let compile_log = tmp.path().join("compiles.log");
+        let rustc = write_counting_rustc(&tmp.path().join("bin"), &real_rustc, "s3_demo", &compile_log, &tmp.path().join("leaks.log"));
+        let home = tmp.path().join("forge-home");
+        write_trusted_config(
+            &home,
+            &format!("[store.s3]\nbucket = \"{TEST_BUCKET}\"\nregion = \"us-east-1\"\nendpoint = \"{}\"\nprefix = \"{TEST_PREFIX}\"\n", server.endpoint()),
+        );
+        let creds = [("FORGE_STORE_S3_ACCESS_KEY_ID", TEST_AKID), ("FORGE_STORE_S3_SECRET_ACCESS_KEY", TEST_SECRET)];
+        let explained = [creds[0], creds[1], ("FORGE_EXPLAIN_MISSES", "1")];
+        // Every key record of a store (`v2/keys/<package>/<key>`).
+        let records = |store: &Path| -> usize {
+            fs::read_dir(store.join("v2/keys")).into_iter().flatten().flatten().map(|package| fs::read_dir(package.path()).map_or(0, |r| r.count())).sum()
+        };
+        let build = |name: &str, env: &[(&str, &str)]| {
+            let project = tmp.path().join(name);
+            create_demo_crate(&project, "pub fn value() -> u32 { 1 }\n");
+            let store = tmp.path().join(format!("store-{name}"));
+            let out = run_build(&home, &store, &project, &tmp.path().join(format!("target-{name}")), &real_cargo, &rustc, env);
+            assert!(out.status.success(), "{name}:\n{}", combined(&out));
+            store
+        };
+
+        // Compiled, stored and uploaded, without the option: no record.
+        let a = build("a", &creds);
+        assert_eq!(count_lines(&compile_log), 1);
+        assert_eq!(records(&a), 0);
+        // An empty store takes the unit from S3: without the option, no record.
+        let b = build("b", &creds);
+        assert_eq!(count_lines(&compile_log), 1, "not taken from S3");
+        assert_eq!(records(&b), 0);
+        // With it, the unit taken from S3 records its key.
+        let c = build("c", &explained);
+        assert_eq!(count_lines(&compile_log), 1, "not taken from S3");
+        assert_eq!(records(&c), 1);
+    }
+
     #[test]
     fn s3_caches_library_rlib_but_keeps_binary_links_local() {
         let server = MockS3Server::start();

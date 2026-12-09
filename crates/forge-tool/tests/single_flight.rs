@@ -446,6 +446,46 @@ fn divergent_submodule_edits_do_not_serialize_remaining_waiters() {
     assert!(peak >= 2, "waiters with divergent submodule must compile concurrently, not serialize 3x (peak={peak})");
 }
 
+/// `--explain-misses` across single-flight: the waiter that misses after
+/// the leader stored the unit (same key, other submodule sources) found the
+/// key in its lookup after the wait, and explains its miss by the sources.
+#[test]
+fn a_waiter_explains_its_miss_by_the_leaders_sources() {
+    let f = Fixture::new("explain");
+    let worktrees = f.create_worktrees(2);
+    for (i, (wt, _)) in worktrees.iter().enumerate() {
+        write_file(&wt.join("src/lib.rs"), "mod sub;\npub fn compute(x: u64) -> u64 { sub::val(x) }\n");
+        write_file(&wt.join("src/sub.rs"), &format!("pub fn val(x: u64) -> u64 {{ x.wrapping_add({}) }}\n", i + 10));
+    }
+    let log = f.dir.join("rustc-runs.log");
+    // Long enough for the other build to start waiting on the leader.
+    let script = f.write_counting_rustc(&log, "1", None);
+
+    let barrier = Arc::new(Barrier::new(2));
+    let outputs: Vec<Output> = std::thread::scope(|s| {
+        let handles: Vec<_> = worktrees
+            .iter()
+            .map(|(wt, target)| {
+                let (barrier, f, script) = (barrier.clone(), &f, &script);
+                s.spawn(move || {
+                    barrier.wait();
+                    f.forge_build(wt, target, script, &[("FORGE_SCHEDULER", "0"), ("FORGE_EXPLAIN_MISSES", "1")])
+                })
+            })
+            .collect();
+        handles.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+
+    let stderr: Vec<String> = outputs.iter().map(|out| String::from_utf8_lossy(&out.stderr).into_owned()).collect();
+    for (out, stderr) in outputs.iter().zip(&stderr) {
+        assert!(out.status.success(), "{stderr}");
+    }
+    assert_eq!(fs::read_to_string(&log).unwrap_or_default().lines().count(), 2);
+    let saying = |what: &str| stderr.iter().filter(|s| s.contains(what)).count();
+    assert_eq!(saying("forge:      1  nothing stored to compare with: sf_demo 0.1.0\n"), 1, "{stderr:?}");
+    assert_eq!(saying("forge:      1  sources or env!() values: src/sub.rs changed\n"), 1, "{stderr:?}");
+}
+
 #[test]
 fn failing_crate_does_not_serialize_remaining_waiters() {
     let f = Fixture::new("fail-parallel");
