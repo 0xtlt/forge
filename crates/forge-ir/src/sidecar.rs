@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use bincode::Options;
 
-use crate::{BitSet, DataId, FuncId, Function, InstData, Module, ModuleDecls, Symbol};
+use crate::{BitSet, BlockCall, DataId, FuncId, Function, InstData, Module, ModuleDecls, Symbol};
 
 const TAG: &[u8] = b"\xffLZ4";
 // LZ4 blocks have an external size. Bound each allocation made from disk
@@ -316,6 +316,49 @@ fn body_range(entry: &BinFuncEntry) -> io::Result<std::ops::Range<usize>> {
     Ok(start..end)
 }
 
+/// Branch arguments are read by the target block's parameter position
+/// (`heapfwd`, `unroll`, the x86-64 ABI) and `compact` asserts on the
+/// dangling value a missing argument leaves. The verifier checks this for
+/// laid-out calls; a body decoded from disk must be checked before any pass
+/// sees it. Only laid-out calls: a pass that removes a block parameter fixes
+/// the incoming edges of the CFG, which is the layout, and a dead block may
+/// keep stale arguments.
+fn check_branch_arity(body: &Function) -> io::Result<()> {
+    let check = |bc: &BlockCall| -> io::Result<()> {
+        if body.list(bc.args).len() != body.blocks[bc.block.index()].params.len() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Forge sidecar branch argument count does not match the target block",
+            ));
+        }
+        Ok(())
+    };
+    for &b in &body.layout {
+        for &i in &body.blocks[b.index()].insts {
+            match body.insts[i.index()] {
+                InstData::Jump { dest } => check(&dest)?,
+                InstData::Brif { then_dest, else_dest, .. } => {
+                    check(&then_dest)?;
+                    check(&else_dest)?;
+                }
+                InstData::Invoke { normal, unwind, .. } => {
+                    check(&normal)?;
+                    check(&unwind)?;
+                }
+                InstData::Switch { table, .. } => {
+                    let switch = body.switches.get(table.index()).ok_or_else(invalid)?;
+                    for (_, bc) in &switch.cases {
+                        check(bc)?;
+                    }
+                    check(&switch.default)?;
+                }
+                _ => {}
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Decode and validate the index before any bodies are deserialized.
 pub fn decode_binary_index(payload: &[u8]) -> io::Result<(BinIndex, &[u8])> {
     let (len_bytes, rest) = payload.split_first_chunk::<4>().ok_or_else(invalid)?;
@@ -367,6 +410,7 @@ fn decode_binary_func(bodies: &[u8], entry: &BinFuncEntry, decls: &ModuleDecls) 
     {
         return Err(invalid());
     }
+    check_branch_arity(&body)?;
     let mut blocks = BitSet::new(body.blocks.len());
     let mut insts = BitSet::new(body.insts.len());
     for block in &body.layout {
@@ -707,6 +751,7 @@ fn decode_wire_func(
         return Err(invalid());
     }
     crate::verify::check_indices(&body, Some(decls)).map_err(|_| invalid())?;
+    check_branch_arity(&body)?;
     scratch.blocks.reset(body.blocks.len());
     scratch.insts.reset(body.insts.len());
     scratch.frefs.clear();
@@ -1326,5 +1371,40 @@ block0(v0: i64):
             let entry = BinFuncEntry { id: f_none, offset: 0, len: bad.len() as u32, func_refs: Vec::new(), data_refs: Vec::new() };
             assert!(decode_wire_func(&bad, &entry, &m.decls, &mut WireDecodeScratch::default()).is_err(), "{bad_opt_byte:#x}");
         }
+    }
+
+    #[test]
+    fn decoded_bodies_reject_branch_argument_count_mismatches() {
+        // A branch argument list is indexed by the target block's parameter
+        // position: `heapfwd` reads `block_params(b)[k]` for the k-th argument,
+        // `unroll` and the x86-64 ABI index it the same way, and `compact`
+        // asserts on the dangling value a missing argument leaves. The verifier
+        // rejects it; a body decoded from disk must be rejected before any
+        // pass looks at it.
+        let src = r#"
+func @f(i64) -> i64 export {
+block0(v0: i64):
+  jump block1(v0)
+block1(v1: i64):
+  return v1
+}
+"#;
+        for short in [true, false] {
+            let mut m = crate::parse::parse_module(src).unwrap();
+            let f = m.bodies[0].as_mut().unwrap();
+            let jump = f.blocks[0].insts[0];
+            let target = f.layout[1];
+            let v = f.block_params(f.layout[0])[0];
+            let args = if short { crate::ValueList::EMPTY } else { f.make_list(&[v, v]) };
+            f.insts[jump.index()] = crate::InstData::Jump { dest: crate::BlockCall { block: target, args } };
+            let wire = encode_wire_module(&m).unwrap();
+            assert!(decode_wire_module(&wire).is_err(), "wire, short = {short}");
+            let binary = encode_binary_module(&m).unwrap();
+            assert!(decode_binary_module(&binary).is_err(), "binary, short = {short}");
+        }
+        // A consistent branch still decodes in both formats.
+        let m = crate::parse::parse_module(src).unwrap();
+        assert!(decode_wire_module(&encode_wire_module(&m).unwrap()).is_ok());
+        assert!(decode_binary_module(&encode_binary_module(&m).unwrap()).is_ok());
     }
 }
