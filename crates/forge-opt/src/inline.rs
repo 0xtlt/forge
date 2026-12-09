@@ -581,6 +581,10 @@ struct Done {
     late: SmallVec<[FuncId; 2]>,
     /// Callees whose calls the body kept because `REPEAT_MAX` copies were taken.
     repeat_capped: SmallVec<[FuncId; 2]>,
+    /// Whether the body retains a direct call to an inline-eligible callee
+    /// blocked solely by `target_features_compatible` (or transitively calls a
+    /// callee with such a blocked call).
+    has_feature_blocked_calls: bool,
     /// Passes clean at the end of `pipeline_early` (bitmask over `PASSES`).
     early_clean: u64,
 }
@@ -1369,8 +1373,10 @@ pub fn optimize_module_staged(m: &mut Module, level: OptLevel, after_inline: Opt
         let mut frees = false;
         let mut non_cold_calls = 0u8;
         let mut has_indirect_call = false;
+        let mut has_feature_blocked_calls = false;
         let mut hot_cost = 0usize;
         let mut used_slots = BitSet::new(body.slots.len());
+        let fid_decl = decls.func(fid);
         for &b in &body.layout {
             let cold_b = is_cold_block(&body, b, decls);
             for &i in body.block_insts(b) {
@@ -1392,6 +1398,18 @@ pub fn optimize_module_staged(m: &mut Module, level: OptLevel, after_inline: Opt
                             let d = decls.func(callee);
                             if !d.cold && !d.noreturn && !crate::util::is_pure_backend_intrinsic(d) {
                                 non_cold_calls = non_cold_calls.saturating_add(1);
+                            }
+                        }
+                        if !has_feature_blocked_calls
+                            && callee != fid
+                            && let Some(cd) = done.get(callee.index()).and_then(|d| d.get())
+                        {
+                            let gd = decls.func(callee);
+                            if inline_body_eligible(gd, &cd.body)
+                                && (!target_features_compatible(fid_decl, &body, gd, &cd.body)
+                                    || cd.has_feature_blocked_calls)
+                            {
+                                has_feature_blocked_calls = true;
                             }
                         }
                     }
@@ -1463,6 +1481,7 @@ pub fn optimize_module_staged(m: &mut Module, level: OptLevel, after_inline: Opt
             cold_tail,
             late,
             repeat_capped,
+            has_feature_blocked_calls,
             early_clean,
         });
     };
@@ -1767,7 +1786,12 @@ pub fn optimize_module_staged(m: &mut Module, level: OptLevel, after_inline: Opt
         let lv = crate::capped(level, f);
         let fsize = crate::effective_size_level(level, size, lv, f);
         if any_tiny && inline_tiny(f, fid, decls, &tiny) {
-            run_passes(TINY_CLEANUP, f, &PassCtx { level: lv, ..cx });
+            let cleanup = if decls.func(fid).target_features.is_some() && !f.slots.is_empty() {
+                LATE_CLEANUP
+            } else {
+                TINY_CLEANUP
+            };
+            run_passes(cleanup, f, &PassCtx { level: lv, ..cx });
             clean = 0;
         }
         let use_cache = f.pgo_entry_count.is_none() && f.pgo_block_counts.is_empty();
@@ -1891,9 +1915,13 @@ fn tiny_callees(m: &Module) -> Vec<Option<Function>> {
                 return None;
             }
             let call = 2 + b.block_params(entry).len() / 2;
-            let cost = inline_cost(b);
+            let cost = callee_cost(b, &m.decls, 0, &[]);
             let vanishes = sites[i] != u32::MAX;
+            let feature_leaf = d.target_features.is_some()
+                && cost <= TINY_MAX
+                && direct_callees(b).all(|g| crate::util::is_pure_backend_intrinsic(m.decls.func(g)));
             let fits = cost <= call + TINY_SLACK
+                || feature_leaf
                 || (vanishes && cost <= TINY_MAX && (cost - call) * sites[i] as usize <= cost + TINY_FUNCTION);
             fits.then(|| b.clone())
         })
@@ -3807,6 +3835,10 @@ fn inline_into(
     // in them that the callee turned down is looked at again when it now
     // has constant arguments that cut its callee down (`pruned_cost`).
     let mut pruned_only: rustc_hash::FxHashSet<Block> = Default::default();
+    // Blocks cloned from a callee whose body retained calls blocked by
+    // `target_features_compatible` into a caller with strictly wider target
+    // features: revisit for full inlining (even under `pre_opt`).
+    let mut feature_reopened: rustc_hash::FxHashSet<Block> = Default::default();
     let mut dinfo: Option<DropInfo> = None;
     let mut key_home = None;
     let mut big: Option<CallerInfo> = None;
@@ -3860,13 +3892,14 @@ fn inline_into(
         let cold_block = is_cold_block_with(f, b, decls, &is_cold_callee);
         let only = dropped_only.contains(&b);
         let block_ponly = pruned_only.contains(&b);
+        let block_freopen = feature_reopened.contains(&b);
         let pad = in_pad.get(b.index()).copied().unwrap_or(false);
         let mut pick = None;
         let mut shared_copy = false;
         let mut footprint_charge = 0usize;
         for (pos, &i) in f.block_insts(b).iter().enumerate() {
             if let InstData::Call { callee, args } = *f.inst(i) {
-                if judged(callee) && !pgo_hot {
+                if judged(callee) && !pgo_hot && !block_freopen {
                     continue;
                 }
                 let reopen = block_ponly && reopened.iter().any(|&(g, n)| g == callee && n > 0);
@@ -4279,8 +4312,11 @@ fn inline_into(
                         dn.non_cold_calls >= 3
                             || (dn.non_cold_calls >= 2 && (cost > O3_THRESHOLD || dn.slot_bytes >= 64))
                     };
+                    let unlocks_features = dn.has_feature_blocked_calls
+                        && !target_features_compatible(d, &dn.body, decls.func(fid), f);
                     if !single
                         && d.inline != InlineHint::Always
+                        && !unlocks_features
                         && heavy_nonleaf
                         && !dn.has_indirect_call
                         && dn.predicate_path.is_none()
@@ -4407,8 +4443,13 @@ fn inline_into(
                     let always = decls.func(callee).inline == InlineHint::Always;
                     let d = decls.func(callee);
                     let moved = d.linkage == Linkage::Local && info.call_sites[callee.index()] == 1 && !info.addr_taken.contains(callee.index());
+                    let feature_leaf = d.target_features.is_some()
+                        && d.inline != InlineHint::Never
+                        && candidate.is_leaf()
+                        && !candidate.has_loop
+                        && cost <= TINY_MAX;
                     if size + cost <= max_size
-                        || (always && size + cost <= 200_000)
+                        || ((always || feature_leaf) && size + cost <= 200_000)
                         || (dropped && size + cost <= max_size + DROPPED_RESULT_THRESHOLD)
                         || (moved && size + cost <= (max_size + MOVED_BODY_ROOM).min(MAX_CALLER_SIZE))
                     {
@@ -4500,6 +4541,28 @@ fn inline_into(
         if block_ponly {
             pruned_only.insert(cont);
         }
+        if block_freopen {
+            feature_reopened.insert(cont);
+        }
+        // Reopen cloned blocks for full inlining when `callee` retained calls
+        // blocked by `target_features_compatible` and this caller enables
+        // strictly more target features that can now unlock them.
+        let reopen_features = !only
+            && level >= OptLevel::O1
+            && dn.has_feature_blocked_calls
+            && !target_features_compatible(decls.func(callee), body, decls.func(fid), f);
+        if reopen_features {
+            if !partial && crate::util::may_have_loops(body) {
+                let li = crate::util::analyses_loops(body);
+                for (&cb, &nb) in body.layout.iter().zip(blocks.iter()) {
+                    depth[nb.index()] = d + li.li().loop_depth(cb);
+                }
+            }
+            for &nb in blocks.iter().rev() {
+                feature_reopened.insert(nb);
+                work.push(nb);
+            }
+        }
         if !dropped && !only && level >= OptLevel::O2 {
             let mut reopen_loop = false;
             if d > 0 && !partial && !dn.repeat_capped.is_empty() {
@@ -4516,7 +4579,7 @@ fn inline_into(
                     }
                 }
             }
-            if had_consts || reopen_loop {
+            if !reopen_features && (had_consts || reopen_loop) {
                 for &nb in blocks.iter().rev() {
                     pruned_only.insert(nb);
                     work.push(nb);
@@ -4551,7 +4614,7 @@ fn inline_into(
             if nested.contains(&b) {
                 nested.insert(cont);
             }
-            if dropped {
+            if dropped && !reopen_features {
                 for &nb in blocks.iter().rev() {
                     dropped_only.insert(nb);
                     nested.insert(nb);
@@ -9265,5 +9328,165 @@ block0:
         // Local target of an exported/weak data alias must not be stripped.
         assert!(m.decls.data_by_name("impl_val").is_some(), "data alias target was stripped:\n{m}");
         assert_eq!(m.decls.data_aliases.len(), 1);
+    }
+
+    #[test]
+    fn reopens_feature_blocked_calls_across_nested_helpers() {
+        // Multi-level `caller_avx2 [avx2] -> helper1 [none] -> helper2 [none] ->
+        // intrinsic_eq [avx2]` with 32-byte sret/byref stack slots and multiple
+        // call sites. `intrinsic_eq` is blocked when optimizing `helper2`/`helper1`,
+        // must reopen and inline completely into `caller_avx2` (with 0 calls and
+        // 0 intermediate stack loads/stores), while `caller_plain` (without `avx2`)
+        // must still refuse to inline `intrinsic_eq`.
+        let src = r#"
+func @intrinsic_eq(i64, i64, i64) local inlinehint target_features "avx2" {
+  ss0 = slot 32 align 32
+  ss1 = slot 32 align 32
+block0(sret: i64, a: i64, b: i64):
+  pa = stack_addr ss0
+  pb = stack_addr ss1
+  a0 = load.i64 notrap a
+  store notrap a0, pa
+  a1 = load.i64 notrap a+8
+  store notrap a1, pa+8
+  a2 = load.i64 notrap a+16
+  store notrap a2, pa+16
+  a3 = load.i64 notrap a+24
+  store notrap a3, pa+24
+  b0 = load.i64 notrap b
+  store notrap b0, pb
+  b1 = load.i64 notrap b+8
+  store notrap b1, pb+8
+  b2 = load.i64 notrap b+16
+  store notrap b2, pb+16
+  b3 = load.i64 notrap b+24
+  store notrap b3, pb+24
+  va = load.v256 notrap pa
+  vb = load.v256 notrap pb
+  eq = vicmp.i8x32 eq va, vb
+  store notrap eq, sret
+  return
+}
+func @helper2(i64, i64, i64) local alwaysinline {
+  ss0 = slot 32 align 32
+  ss1 = slot 32 align 32
+block0(sret: i64, a: i64, b: i64):
+  t0 = stack_addr ss0
+  t1 = stack_addr ss1
+  call @intrinsic_eq(t0, a, b)
+  call @intrinsic_eq(t1, t0, b)
+  call @intrinsic_eq(sret, t1, a)
+  return
+}
+func @helper1(i64, i64, i64) local alwaysinline {
+  ss0 = slot 32 align 32
+block0(sret: i64, a: i64, b: i64):
+  tmp = stack_addr ss0
+  call @helper2(tmp, a, b)
+  call @helper2(sret, tmp, b)
+  return
+}
+func @caller_avx2(v256, v256) -> v256 export target_features "avx2" {
+  ss0 = slot 32 align 32
+  ss1 = slot 32 align 32
+  ss2 = slot 32 align 32
+block0(x: v256, y: v256):
+  px = stack_addr ss0
+  py = stack_addr ss1
+  pr = stack_addr ss2
+  store notrap x, px
+  store notrap y, py
+  call @helper1(pr, px, py)
+  res = load.v256 notrap pr
+  return res
+}
+func @caller_plain(v256, v256) -> v256 export {
+  ss0 = slot 32 align 32
+  ss1 = slot 32 align 32
+  ss2 = slot 32 align 32
+block0(x: v256, y: v256):
+  px = stack_addr ss0
+  py = stack_addr ss1
+  pr = stack_addr ss2
+  store notrap x, px
+  store notrap y, py
+  call @helper1(pr, px, py)
+  res = load.v256 notrap pr
+  return res
+}
+"#;
+        let orig = parse_module(src).unwrap();
+        verify_module(&orig).unwrap();
+        let va = forge_interp::Val::v256(0x0102_0304_0506_0708_090a_0b0c_0d0e_0f10, 0x1112_1314_1516_1718_191a_1b1c_1d1e_1f20);
+        let vb = forge_interp::Val::v256(0x0102_0004_0506_0008_090a_000c_0d0e_0010, 0x1112_0014_1516_0018_191a_001c_1d1e_0020);
+        let avx2_id = orig.decls.func_by_name("caller_avx2").unwrap();
+        let plain_id = orig.decls.func_by_name("caller_plain").unwrap();
+        let expected_avx2 = forge_interp::run_outcome(&orig, avx2_id, &[va, vb], 10_000);
+        let expected_plain = forge_interp::run_outcome(&orig, plain_id, &[va, vb], 10_000);
+        for level in [OptLevel::O1, OptLevel::O2, OptLevel::O3] {
+            let mut opt = orig.clone();
+            crate::optimize_module(&mut opt, level);
+            verify_module(&opt).unwrap();
+            let f_avx2 = opt.body(opt.decls.func_by_name("caller_avx2").unwrap()).unwrap();
+            let avx2_calls: usize = f_avx2.layout_insts().filter(|&(_, i)| matches!(f_avx2.inst(i), InstData::Call { .. })).count();
+            assert_eq!(avx2_calls, 0, "caller_avx2 must inline all nested feature-blocked calls at {level:?}:\n{f_avx2}");
+            let avx2_mem: usize = f_avx2.layout_insts().filter(|&(_, i)| matches!(f_avx2.inst(i), InstData::Load { .. } | InstData::Store { .. })).count();
+            assert_eq!(avx2_mem, 0, "caller_avx2 must promote all sret/byref V256 slots at {level:?}:\n{f_avx2}");
+            assert!(
+                calls(&opt, "caller_plain", "intrinsic_eq"),
+                "caller_plain without avx2 must NOT inline avx2 intrinsic at {level:?}:\n{opt}"
+            );
+            forge_interp::check_refines(&expected_avx2, &forge_interp::run_outcome(&opt, avx2_id, &[va, vb], 10_000)).unwrap();
+            forge_interp::check_refines(&expected_plain, &forge_interp::run_outcome(&opt, plain_id, &[va, vb], 10_000)).unwrap();
+        }
+    }
+
+    #[test]
+    fn reopens_feature_blocked_calls_multi_tier_feature_ladder() {
+        // Multi-tier ladder: caller [avx,fma] -> h1 [none] -> h2 [avx] -> fma_op [avx,fma].
+        // A caller with only [avx] must inline h1 and h2 but keep fma_op out-of-line.
+        let src = r#"
+func @fma_op(v256, v256) -> v256 local inlinehint target_features "avx,fma" {
+block0(a: v256, b: v256):
+  c = vfadd.f64x4 a, b
+  d = vfmul.f64x4 c, a
+  return d
+}
+func @h2(v256, v256) -> v256 local alwaysinline target_features "avx" {
+block0(a: v256, b: v256):
+  x = call @fma_op(a, b)
+  y = call @fma_op(x, b)
+  return y
+}
+func @h1(v256, v256) -> v256 local alwaysinline {
+block0(a: v256, b: v256):
+  r = call @h2(a, b)
+  return r
+}
+func @caller_fma(v256, v256) -> v256 export target_features "avx,fma" {
+block0(a: v256, b: v256):
+  r = call @h1(a, b)
+  return r
+}
+func @caller_avx_only(v256, v256) -> v256 export target_features "avx" {
+block0(a: v256, b: v256):
+  r = call @h1(a, b)
+  return r
+}
+"#;
+        let orig = parse_module(src).unwrap();
+        verify_module(&orig).unwrap();
+        let mut opt = orig.clone();
+        crate::optimize_module(&mut opt, OptLevel::O2);
+        verify_module(&opt).unwrap();
+        let f_fma = opt.body(opt.decls.func_by_name("caller_fma").unwrap()).unwrap();
+        assert_eq!(
+            f_fma.layout_insts().filter(|&(_, i)| matches!(f_fma.inst(i), InstData::Call { .. })).count(),
+            0,
+            "caller_fma must inline h1 -> h2 -> fma_op:\n{f_fma}"
+        );
+        assert!(!calls(&opt, "caller_avx_only", "h1"), "caller_avx_only must inline h1:\n{opt}");
+        assert!(!calls(&opt, "caller_avx_only", "h2"), "caller_avx_only must inline h2:\n{opt}");
+        assert!(calls(&opt, "caller_avx_only", "fma_op"), "caller_avx_only must NOT inline fma_op:\n{opt}");
     }
 }

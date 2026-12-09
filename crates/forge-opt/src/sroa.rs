@@ -279,23 +279,11 @@ fn analyze_inner<const RESOLVED: bool>(f: &Function, rpo: &[Block], mut derived:
             }
         }
     }
-    // Out-of-bounds accesses and mixed/overlapping V256 accesses: leave such slots alone.
+    // Out-of-bounds accesses: leave such slots alone.
     for (si, su) in a.slots.iter_mut().enumerate() {
         let size = f.slots[si].size as i64;
         if su.accesses.iter().any(|x| x.off < 0 || x.off > size - x.ty.bytes() as i64) {
             su.bad = true;
-        } else if !su.bad && su.accesses.iter().any(|x| x.ty == Type::V256) {
-            let mixed = su.accesses.iter().any(|v| {
-                v.ty == Type::V256
-                    && su.accesses.iter().any(|o| {
-                        let o_end = o.off + i64::from(o.ty.bytes());
-                        let v_end = v.off + 32;
-                        o.off < v_end && v.off < o_end && (o.ty != Type::V256 || o.off != v.off)
-                    })
-            });
-            if mixed {
-                su.bad = true;
-            }
         }
     }
     a
@@ -464,8 +452,9 @@ pub fn sroa(f: &mut Function) -> bool {
     // Keep the declared alignment wherever the address itself is observable.
     let mut relaxed = false;
     for (slot, uses) in f.slots.iter_mut().zip(&an.slots) {
-        if slot.align > 16 && !uses.bad && uses.escapes.is_empty() {
-            slot.align = 16;
+        let max_align = if uses.accesses.iter().any(|x| x.ty == Type::V256) { 32 } else { 16 };
+        if slot.align > max_align && !uses.bad && uses.escapes.is_empty() {
+            slot.align = max_align;
             relaxed = true;
         }
     }
@@ -480,6 +469,15 @@ pub fn sroa(f: &mut Function) -> bool {
     }
     let mut ir_changed = removed;
     if an.slots.iter().any(|s| !s.bad && !s.memops.is_empty()) && expand_memops(f, &an) {
+        ir_changed = true;
+        an = analyze(f, rpo, an.derived);
+        regions = restrict(f, cfg, entry, &mut an, &mut reach);
+    }
+    for _ in 0..8 {
+        if !coalesce_v256_copies(f, &an) {
+            break;
+        }
+        crate::dce::dce(f);
         ir_changed = true;
         an = analyze(f, rpo, an.derived);
         regions = restrict(f, cfg, entry, &mut an, &mut reach);
@@ -557,6 +555,11 @@ fn expand_memops(f: &mut Function, an: &Analysis) -> bool {
             if todo.contains(i.index())
                 && let InstData::MemOp { kind, args: [dst, src, len] } = *f.inst(i) {
                     let len = iconst_of(f, len).unwrap().1 as u64;
+                    let set_const = if kind == MemOpKind::Set {
+                        iconst_of(f, f.resolve(src)).map(|(_, k)| k as u8)
+                    } else {
+                        None
+                    };
                     // Breakpoints from the field layouts of the slots involved.
                     let mut cuts: Vec<i64> = vec![0, len as i64];
                     // Starts of the vector ranges a slot accesses as one vector.
@@ -573,7 +576,7 @@ fn expand_memops(f: &mut Function, an: &Analysis) -> bool {
                                 return;
                             }
                             for acc in &su.accesses {
-                                if acc.ty.is_vector() && kind != MemOpKind::Set {
+                                if acc.ty.is_vector() && (kind != MemOpKind::Set || set_const.is_some()) {
                                     vecs.push((acc.off - o, acc.ty));
                                 }
                                 for p in [acc.off - o, acc.off + acc.ty.bytes() as i64 - o] {
@@ -612,16 +615,28 @@ fn expand_memops(f: &mut Function, an: &Analysis) -> bool {
                     match kind {
                         MemOpKind::Set => {
                             let byte = f.resolve(src);
-                            let cb = iconst_of(f, byte).map(|(_, k)| k as u8);
+                            let cb = set_const;
                             for &(off, ty) in &chunks {
                                 let splat = |n: u32| (0..n).fold(0u128, |acc, _| (acc << 8) | 1);
-                                let v = match cb {
-                                    Some(k) => {
+                                let v = match (ty, cb) {
+                                    (Type::V128, Some(k)) => {
+                                        let (ci, cv) = make_vconst(f, splat(16) * k as u128);
+                                        out.push(ci);
+                                        cv
+                                    }
+                                    (Type::V256, Some(k)) => {
+                                        let (ci, cv) = make_vconst(f, splat(16) * k as u128);
+                                        out.push(ci);
+                                        let (vi, vv) = make1(f, InstData::VConcat { args: [cv, cv] }, Type::V256);
+                                        out.push(vi);
+                                        vv
+                                    }
+                                    (_, Some(k)) => {
                                         let (ci, cv) = make_const(f, ty, splat(ty.bytes()) * k as u128).unwrap();
                                         out.push(ci);
                                         cv
                                     }
-                                    None => {
+                                    (_, None) => {
                                         if ty == Type::I8 {
                                             byte
                                         } else {
@@ -635,7 +650,8 @@ fn expand_memops(f: &mut Function, an: &Analysis) -> bool {
                                         }
                                     }
                                 };
-                                let si = f.make_inst(InstData::Store { flags: fl, value: v, addr: dst, offset: off as i32 }, &[]);
+                                let flags = if ty.is_vector() { MemFlags::NOTRAP } else { fl };
+                                let si = f.make_inst(InstData::Store { flags, value: v, addr: dst, offset: off as i32 }, &[]);
                                 out.push(si);
                             }
                         }
@@ -660,6 +676,658 @@ fn expand_memops(f: &mut Function, an: &Analysis) -> bool {
             out.push(i);
         }
         f.blocks[b.index()].insts = out;
+    }
+    changed
+}
+
+/// Coalesces contiguous 32-byte copies (4x 64-bit, 2x 128-bit, or 8x 32-bit
+/// load/store pairs) where at least one side touches a stack slot range that
+/// already has a `Type::V256` access in this function.
+///
+/// Helpers without `#[target_feature(enable = "avx")]` (such as
+/// `__m256i::as_i8x32`, `ptr::write_unaligned::<__m256d>`, or generic SIMD
+/// wrappers) must lower 32-byte copies as scalar chunks when compiled on their
+/// own. Once inlined into an AVX/AVX2/FMA caller, those scalar copies create
+/// mixed `V256` + scalar accesses on the intermediate `sret`/`byref` slots and
+/// block SROA. Re-widening them here only when a `V256` access already exists
+/// in the function preserves soundness for non-AVX functions and lets SROA
+/// promote every intermediate `__m256*` slot into SSA `ymm` registers.
+fn coalesce_v256_copies(f: &mut Function, an: &Analysis) -> bool {
+    let mut v256_ranges: SmallVec<[(StackSlot, i64); 8]> = SmallVec::new();
+    for (si, su) in an.slots.iter().enumerate() {
+        if su.bad {
+            continue;
+        }
+        let slot = StackSlot::new(si);
+        for acc in &su.accesses {
+            if acc.ty == Type::V256 && !v256_ranges.contains(&(slot, acc.off)) {
+                v256_ranges.push((slot, acc.off));
+            }
+        }
+    }
+    if v256_ranges.is_empty() {
+        return false;
+    }
+
+    #[derive(Copy, Clone, PartialEq, Eq)]
+    enum AddrBase {
+        Slot(StackSlot),
+        Val(Value),
+    }
+
+    let norm_addr = |f: &Function, addr: Value, offset: i32| -> (AddrBase, i64) {
+        if let Some((slot, off)) = an.derived(f, addr) {
+            return (AddrBase::Slot(slot), off.wrapping_add(i64::from(offset)));
+        }
+        let mut cur = f.resolve(addr);
+        let mut off = i64::from(offset);
+        for _ in 0..8 {
+            match f.value_inst_data(cur) {
+                Some(&InstData::Unary { op: UnaryOp::NonNull, arg, .. }) => cur = f.resolve(arg),
+                Some(&InstData::Binary { op: BinaryOp::Iadd, args: [x, y] }) => {
+                    if let Some((_, k)) = iconst_of(f, y) {
+                        off = off.wrapping_add(k as u64 as i64);
+                        cur = f.resolve(x);
+                    } else if let Some((_, k)) = iconst_of(f, x) {
+                        off = off.wrapping_add(k as u64 as i64);
+                        cur = f.resolve(y);
+                    } else {
+                        break;
+                    }
+                }
+                Some(&InstData::Binary { op: BinaryOp::Isub, args: [x, y] }) => {
+                    if let Some((_, k)) = iconst_of(f, y) {
+                        off = off.wrapping_sub(k as u64 as i64);
+                        cur = f.resolve(x);
+                    } else {
+                        break;
+                    }
+                }
+                _ => break,
+            }
+        }
+        (AddrBase::Val(cur), off)
+    };
+
+    let disjoint_ranges = |a_base: AddrBase, a_off: i64, a_len: i64, b_base: AddrBase, b_off: i64, b_len: i64| -> bool {
+        match (a_base, b_base) {
+            (AddrBase::Slot(s1), AddrBase::Slot(s2)) => {
+                if s1 != s2 {
+                    true
+                } else {
+                    match (a_off.checked_add(a_len), b_off.checked_add(b_len)) {
+                        (Some(a_end), Some(b_end)) => a_end <= b_off || b_end <= a_off,
+                        _ => false,
+                    }
+                }
+            }
+            (AddrBase::Slot(s), AddrBase::Val(_)) | (AddrBase::Val(_), AddrBase::Slot(s)) => {
+                an.slots[s.index()].escapes.is_empty()
+            }
+            (AddrBase::Val(v1), AddrBase::Val(v2)) => {
+                v1 == v2
+                    && match (a_off.checked_add(a_len), b_off.checked_add(b_len)) {
+                        (Some(a_end), Some(b_end)) => a_end <= b_off || b_end <= a_off,
+                        _ => false,
+                    }
+            }
+        }
+    };
+
+    let find_v256_base = |base: AddrBase, off: i64, stride: i64| -> Option<i64> {
+        let AddrBase::Slot(s) = base else { return None };
+        v256_ranges
+            .iter()
+            .find(|&&(vs, voff)| vs == s && off >= voff && off + stride <= voff + 32)
+            .map(|&(_, voff)| voff)
+    };
+
+    struct Chunk {
+        load_pos: usize,
+        store_pos: usize,
+        ty: Type,
+        src_base: AddrBase,
+        src_off: i64,
+        dst_base: AddrBase,
+        dst_off: i64,
+        load_flags: MemFlags,
+        store_flags: MemFlags,
+        src_addr: Value,
+        src_inst_off: i32,
+        dst_addr: Value,
+        dst_inst_off: i32,
+    }
+
+    struct Plan {
+        store_first: usize,
+        store_last: usize,
+        store_positions: SmallVec<[usize; 8]>,
+        src_addr: Value,
+        src_off: i32,
+        load_flags: MemFlags,
+        dst_addr: Value,
+        dst_off: i32,
+        store_flags: MemFlags,
+    }
+
+    const MAX_WINDOW: usize = 64;
+    let entry = f.entry_block().unwrap_or(Block::INVALID);
+    // Track whether a non-escaping stack slot is written only in `entry`
+    // (immutable everywhere else in `f`), for O(1) freshness checks on
+    // CSE-deduplicated / hoisted copies from a loop-invariant vector slot.
+    let slot_only_written_in_entry = |s: StackSlot| -> bool {
+        let su = &an.slots[s.index()];
+        !su.bad
+            && su.escapes.is_empty()
+            && su.memops.is_empty()
+            && su.accesses.iter().all(|a| !a.store || a.block == entry)
+    };
+    let mut load_pos_of: Vec<(Block, usize)> = vec![(Block::INVALID, 0); f.insts.len()];
+    for &b in &f.layout {
+        for (pos, &i) in f.block_insts(b).iter().enumerate() {
+            if let InstData::Load { ty, flags, .. } = *f.inst(i)
+                && !flags.contains(MemFlags::VOLATILE)
+                && matches!(ty.bytes(), 4 | 8 | 16)
+            {
+                load_pos_of[i.index()] = (b, pos);
+            }
+        }
+    }
+    let mut changed = false;
+    let mut chunks: Vec<Chunk> = Vec::new();
+
+    for bi in 0..f.layout.len() {
+        let b = f.layout[bi];
+        let insts = f.block_insts(b);
+        if insts.len() < 2 {
+            continue;
+        }
+        chunks.clear();
+        for (pos, &i) in insts.iter().enumerate() {
+            let InstData::Store { flags: sf, value, addr: sa, offset: so } = *f.inst(i) else {
+                continue;
+            };
+            if sf.contains(MemFlags::VOLATILE) {
+                continue;
+            }
+            let val = f.resolve(value);
+            let Some(li) = f.value_inst(val) else { continue };
+            let (lb, lp) = load_pos_of[li.index()];
+            if !lb.is_valid() {
+                continue;
+            }
+            let InstData::Load { ty, flags: lf, addr: la, offset: lo } = *f.inst(li) else {
+                continue;
+            };
+            if f.value_type(val) != ty || !matches!(ty.bytes(), 4 | 8 | 16) {
+                continue;
+            }
+            let (src_base, src_off) = norm_addr(f, la, lo);
+            // Allow source loads either earlier in `b`, or in `entry` when the
+            // source is a non-escaping slot never modified outside `entry` (and
+            // not modified after `lp` in `entry`).
+            let same_block = lb == b && lp < pos;
+            let entry_immutable = lb != b
+                && lb == entry
+                && b != entry
+                && matches!(src_base, AddrBase::Slot(s) if slot_only_written_in_entry(s))
+                && !f.block_insts(entry)[lp + 1..].iter().any(|&ei| match *f.inst(ei) {
+                    InstData::Store { addr, offset, value, .. } => {
+                        let (eb, eo) = norm_addr(f, addr, offset);
+                        !disjoint_ranges(eb, eo, i64::from(f.value_type(value).bytes()), src_base, src_off, i64::from(ty.bytes()))
+                    }
+                    InstData::Call { .. } | InstData::CallIndirect { .. } => false,
+                    _ => f.inst(ei).writes_memory(),
+                });
+            if !same_block && !entry_immutable {
+                continue;
+            }
+            let (dst_base, dst_off) = norm_addr(f, sa, so);
+            chunks.push(Chunk {
+                load_pos: if same_block { lp } else { usize::MAX },
+                store_pos: pos,
+                ty,
+                src_base,
+                src_off,
+                dst_base,
+                dst_off,
+                load_flags: lf,
+                store_flags: sf,
+                src_addr: la,
+                src_inst_off: lo,
+                dst_addr: sa,
+                dst_inst_off: so,
+            });
+        }
+        if chunks.len() < 2 {
+            continue;
+        }
+        let mut used_chunk = vec![false; chunks.len()];
+        let mut plans: Vec<Plan> = Vec::new();
+        for ci in 0..chunks.len() {
+            if used_chunk[ci] {
+                continue;
+            }
+            let c0 = &chunks[ci];
+            let stride = i64::from(c0.ty.bytes());
+            let count = (32 / stride) as usize;
+            let delta = c0.dst_off.wrapping_sub(c0.src_off);
+            let min_src = if let Some(s_base) = find_v256_base(c0.src_base, c0.src_off, stride) {
+                s_base
+            } else if let Some(d_base) = find_v256_base(c0.dst_base, c0.dst_off, stride) {
+                d_base.wrapping_sub(delta)
+            } else {
+                continue;
+            };
+            let min_dst = min_src.wrapping_add(delta);
+            if min_src.checked_add(32).is_none() || min_dst.checked_add(32).is_none() {
+                continue;
+            }
+            if (c0.src_off - min_src) % stride != 0 {
+                continue;
+            }
+            let mut lanes: [Option<usize>; 8] = [None; 8];
+            let l0 = ((c0.src_off - min_src) / stride) as usize;
+            if l0 >= count {
+                continue;
+            }
+            lanes[l0] = Some(ci);
+            let mut found = 1usize;
+            for cj in (ci + 1)..chunks.len() {
+                if found == count {
+                    break;
+                }
+                if used_chunk[cj] {
+                    continue;
+                }
+                let c = &chunks[cj];
+                if c.store_pos.saturating_sub(c0.store_pos) > MAX_WINDOW {
+                    break;
+                }
+                if c.ty != c0.ty
+                    || c.src_base != c0.src_base
+                    || c.dst_base != c0.dst_base
+                    || c.dst_off.wrapping_sub(c.src_off) != delta
+                    || c.src_off < min_src
+                    || c.src_off >= min_src + 32
+                    || (c.src_off - min_src) % stride != 0
+                {
+                    continue;
+                }
+                let lane = ((c.src_off - min_src) / stride) as usize;
+                if lanes[lane].is_none() {
+                    lanes[lane] = Some(cj);
+                    found += 1;
+                }
+            }
+            if found != count {
+                continue;
+            }
+            let mut store_first = usize::MAX;
+            let mut store_last = 0usize;
+            let mut min_load = usize::MAX;
+            let mut max_load = 0usize;
+            let mut any_same_block_load = false;
+            let mut store_positions: SmallVec<[usize; 8]> = SmallVec::new();
+            let mut load_positions: SmallVec<[usize; 8]> = SmallVec::new();
+            let mut load_flags = MemFlags::default();
+            let mut store_flags = MemFlags::default();
+            for (k, slot) in lanes[..count].iter().enumerate() {
+                let c = &chunks[slot.unwrap()];
+                store_first = store_first.min(c.store_pos);
+                store_last = store_last.max(c.store_pos);
+                store_positions.push(c.store_pos);
+                if c.load_pos != usize::MAX {
+                    any_same_block_load = true;
+                    min_load = min_load.min(c.load_pos);
+                    max_load = max_load.max(c.load_pos);
+                    load_positions.push(c.load_pos);
+                }
+                if k == 0 {
+                    load_flags = c.load_flags;
+                    store_flags = c.store_flags;
+                } else {
+                    load_flags = load_flags.common(c.load_flags);
+                    store_flags = store_flags.common(c.store_flags);
+                }
+            }
+            if store_last - store_first > MAX_WINDOW {
+                continue;
+            }
+            if any_same_block_load
+                && max_load > store_first
+                && !disjoint_ranges(c0.src_base, min_src, 32, c0.dst_base, min_dst, 32)
+            {
+                continue;
+            }
+            // 1. Verify no intervening instruction between `store_first` and
+            // `store_last` can observe or modify `dst`.
+            let mut safe = true;
+            for (pos, &inst) in insts.iter().enumerate().take(store_last + 1).skip(store_first) {
+                if store_positions.contains(&pos) || load_positions.contains(&pos) {
+                    continue;
+                }
+                let d = f.inst(inst);
+                if d.is_pure() {
+                    continue;
+                }
+                if let InstData::Load { ty, flags, addr, offset } = *d
+                    && !flags.contains(MemFlags::VOLATILE)
+                {
+                    let (lb, lo) = norm_addr(f, addr, offset);
+                    if disjoint_ranges(lb, lo, i64::from(ty.bytes()), c0.dst_base, min_dst, 32) {
+                        continue;
+                    }
+                }
+                safe = false;
+                break;
+            }
+            if !safe {
+                continue;
+            }
+            // 2. Verify nothing between `min_load` and `store_last` writes to
+            // `src` so loading `src` at `store_last` reads the exact same bytes.
+            if any_same_block_load {
+                let src_private = matches!(c0.src_base, AddrBase::Slot(s) if an.slots[s.index()].escapes.is_empty());
+                let src_immutable_in_b = matches!(c0.src_base, AddrBase::Slot(s) if b != entry && slot_only_written_in_entry(s));
+                if !src_immutable_in_b {
+                    for (pos, &inst) in insts.iter().enumerate().take(store_last + 1).skip(min_load + 1) {
+                        if store_positions.contains(&pos) {
+                            continue;
+                        }
+                        let d = f.inst(inst);
+                        if !d.writes_memory() {
+                            continue;
+                        }
+                        match *d {
+                            InstData::Store { value, addr, offset, .. } => {
+                                let (sb, so) = norm_addr(f, addr, offset);
+                                if disjoint_ranges(sb, so, i64::from(f.value_type(value).bytes()), c0.src_base, min_src, 32) {
+                                    continue;
+                                }
+                            }
+                            InstData::Call { .. } | InstData::CallIndirect { .. } if src_private => {
+                                // A non-escaping stack slot cannot be written by any call.
+                                continue;
+                            }
+                            InstData::MemOp { args: [mdst, _, _], .. } if src_private => {
+                                let (mb, _) = norm_addr(f, mdst, 0);
+                                if mb != c0.src_base {
+                                    continue;
+                                }
+                            }
+                            _ => {}
+                        }
+                        safe = false;
+                        break;
+                    }
+                }
+            }
+            if !safe {
+                continue;
+            }
+            // Reject overlapping store windows in the same block.
+            if plans.iter().any(|p| !(store_last < p.store_first || store_first > p.store_last)) {
+                continue;
+            }
+            for slot in &lanes[..count] {
+                used_chunk[slot.unwrap()] = true;
+            }
+            let base_chunk = &chunks[lanes[0].unwrap()];
+            plans.push(Plan {
+                store_first,
+                store_last,
+                store_positions,
+                src_addr: base_chunk.src_addr,
+                src_off: base_chunk.src_inst_off,
+                load_flags: load_flags.widened(),
+                dst_addr: base_chunk.dst_addr,
+                dst_off: base_chunk.dst_inst_off,
+                store_flags: store_flags.widened(),
+            });
+        }
+        if plans.is_empty() {
+            continue;
+        }
+        let mut remove = vec![false; insts.len()];
+        let mut emit_at: Vec<Option<usize>> = vec![None; insts.len()];
+        for (pi, p) in plans.iter().enumerate() {
+            for &pos in &p.store_positions {
+                remove[pos] = true;
+            }
+            emit_at[p.store_last] = Some(pi);
+        }
+        let old = std::mem::take(&mut f.blocks[b.index()].insts);
+        let mut out = Vec::with_capacity(old.len());
+        for (pos, i) in old.into_iter().enumerate() {
+            if let Some(pi) = emit_at[pos] {
+                let p = &plans[pi];
+                let (li, lv) = make1(
+                    f,
+                    InstData::Load { ty: Type::V256, flags: p.load_flags, addr: p.src_addr, offset: p.src_off },
+                    Type::V256,
+                );
+                let si = f.make_inst(
+                    InstData::Store { flags: p.store_flags, value: lv, addr: p.dst_addr, offset: p.dst_off },
+                    &[],
+                );
+                out.push(li);
+                out.push(si);
+            } else if !remove[pos] {
+                out.push(i);
+            }
+        }
+        f.blocks[b.index()].insts = out;
+        changed = true;
+    }
+
+    // Also coalesce 32-byte constant initializations (4x i64 or 8x i32 constant
+    // stores, e.g. from `_mm256_setr_epi8` / constant shuffle masks) into a
+    // `V256`-accessed stack slot so SROA promotes the constant to SSA `V256`
+    // and LICM can hoist it out of loops.
+    struct ConstStore {
+        pos: usize,
+        ty: Type,
+        slot: StackSlot,
+        off: i64,
+        bits: u64,
+        flags: MemFlags,
+        addr: Value,
+        inst_off: i32,
+    }
+    struct ConstPlan {
+        first: usize,
+        last: usize,
+        positions: SmallVec<[usize; 8]>,
+        lo: u128,
+        hi: u128,
+        addr: Value,
+        off: i32,
+        flags: MemFlags,
+    }
+    let mut cstores: Vec<ConstStore> = Vec::new();
+    for bi in 0..f.layout.len() {
+        let b = f.layout[bi];
+        let insts = f.block_insts(b);
+        if insts.len() < 4 {
+            continue;
+        }
+        cstores.clear();
+        for (pos, &i) in insts.iter().enumerate() {
+            let InstData::Store { flags, value, addr, offset } = *f.inst(i) else {
+                continue;
+            };
+            if flags.contains(MemFlags::VOLATILE) {
+                continue;
+            }
+            let ty = f.value_type(value);
+            if !matches!(ty, Type::I64 | Type::I32) {
+                continue;
+            }
+            let Some((_, bits)) = iconst_of(f, value) else { continue };
+            let (AddrBase::Slot(slot), off) = norm_addr(f, addr, offset) else {
+                continue;
+            };
+            if find_v256_base(AddrBase::Slot(slot), off, i64::from(ty.bytes())).is_none() {
+                continue;
+            }
+            cstores.push(ConstStore {
+                pos,
+                ty,
+                slot,
+                off,
+                bits: bits as u64,
+                flags,
+                addr,
+                inst_off: offset,
+            });
+        }
+        if cstores.len() < 4 {
+            continue;
+        }
+        let mut used_cs = vec![false; cstores.len()];
+        let mut cplans: Vec<ConstPlan> = Vec::new();
+        for ci in 0..cstores.len() {
+            if used_cs[ci] {
+                continue;
+            }
+            let c0 = &cstores[ci];
+            let stride = i64::from(c0.ty.bytes());
+            let count = (32 / stride) as usize;
+            let Some(voff) = find_v256_base(AddrBase::Slot(c0.slot), c0.off, stride) else {
+                continue;
+            };
+            if (c0.off - voff) % stride != 0 {
+                continue;
+            }
+            let mut lanes: [Option<usize>; 8] = [None; 8];
+            let l0 = ((c0.off - voff) / stride) as usize;
+            lanes[l0] = Some(ci);
+            let mut found = 1usize;
+            for cj in (ci + 1)..cstores.len() {
+                if found == count {
+                    break;
+                }
+                if used_cs[cj] {
+                    continue;
+                }
+                let c = &cstores[cj];
+                if c.pos.saturating_sub(c0.pos) > MAX_WINDOW {
+                    break;
+                }
+                if c.ty != c0.ty
+                    || c.slot != c0.slot
+                    || c.off < voff
+                    || c.off >= voff + 32
+                    || (c.off - voff) % stride != 0
+                {
+                    continue;
+                }
+                let lane = ((c.off - voff) / stride) as usize;
+                if lanes[lane].is_none() {
+                    lanes[lane] = Some(cj);
+                    found += 1;
+                }
+            }
+            if found != count {
+                continue;
+            }
+            let mut first = usize::MAX;
+            let mut last = 0usize;
+            let mut positions: SmallVec<[usize; 8]> = SmallVec::new();
+            let mut flags = MemFlags::default();
+            let mut bytes = [0u8; 32];
+            for (k, slot_idx) in lanes[..count].iter().enumerate() {
+                let c = &cstores[slot_idx.unwrap()];
+                first = first.min(c.pos);
+                last = last.max(c.pos);
+                positions.push(c.pos);
+                flags = if k == 0 { c.flags } else { flags.common(c.flags) };
+                let start = k * (stride as usize);
+                let raw = c.bits.to_le_bytes();
+                bytes[start..start + (stride as usize)].copy_from_slice(&raw[..stride as usize]);
+            }
+            if last - first > MAX_WINDOW {
+                continue;
+            }
+            let mut safe = true;
+            for (pos, &inst) in insts.iter().enumerate().take(last + 1).skip(first) {
+                if positions.contains(&pos) {
+                    continue;
+                }
+                let d = f.inst(inst);
+                if d.is_pure() {
+                    continue;
+                }
+                if let InstData::Load { ty, flags: lf, addr, offset } = *d
+                    && !lf.contains(MemFlags::VOLATILE)
+                {
+                    let (lb, lo) = norm_addr(f, addr, offset);
+                    if disjoint_ranges(lb, lo, i64::from(ty.bytes()), AddrBase::Slot(c0.slot), voff, 32) {
+                        continue;
+                    }
+                }
+                safe = false;
+                break;
+            }
+            if !safe || cplans.iter().any(|p| !(last < p.first || first > p.last)) {
+                continue;
+            }
+            for slot_idx in &lanes[..count] {
+                used_cs[slot_idx.unwrap()] = true;
+            }
+            let base = &cstores[lanes[0].unwrap()];
+            let lo = u128::from_le_bytes(bytes[0..16].try_into().unwrap());
+            let hi = u128::from_le_bytes(bytes[16..32].try_into().unwrap());
+            cplans.push(ConstPlan {
+                first,
+                last,
+                positions,
+                lo,
+                hi,
+                addr: base.addr,
+                off: base.inst_off,
+                flags: flags.widened(),
+            });
+        }
+        if cplans.is_empty() {
+            continue;
+        }
+        let mut remove = vec![false; insts.len()];
+        let mut emit_at: Vec<Option<usize>> = vec![None; insts.len()];
+        for (pi, p) in cplans.iter().enumerate() {
+            for &pos in &p.positions {
+                remove[pos] = true;
+            }
+            emit_at[p.last] = Some(pi);
+        }
+        let old = std::mem::take(&mut f.blocks[b.index()].insts);
+        let mut out = Vec::with_capacity(old.len());
+        for (pos, i) in old.into_iter().enumerate() {
+            if let Some(pi) = emit_at[pos] {
+                let p = &cplans[pi];
+                let (li, lv) = make_vconst(f, p.lo);
+                out.push(li);
+                let hv = if p.hi == p.lo {
+                    lv
+                } else {
+                    let (hi_i, hv) = make_vconst(f, p.hi);
+                    out.push(hi_i);
+                    hv
+                };
+                let (ci, cv) = make1(f, InstData::VConcat { args: [lv, hv] }, Type::V256);
+                let si = f.make_inst(
+                    InstData::Store { flags: p.flags, value: cv, addr: p.addr, offset: p.off },
+                    &[],
+                );
+                out.push(ci);
+                out.push(si);
+            } else if !remove[pos] {
+                out.push(i);
+            }
+        }
+        f.blocks[b.index()].insts = out;
+        changed = true;
     }
     changed
 }
@@ -865,6 +1533,14 @@ fn partition(accs: &[Access], store_back: bool) -> (Vec<Field>, AccessFields) {
         let exact = group.iter().all(|&g| accs[g].off == start && accs[g].ty.bytes() as i64 == end - start);
         let ty = if exact {
             group.iter().map(|&g| accs[g].ty).find(|t| t.is_int()).unwrap_or(accs[group[0]].ty)
+        } else if end - start == 32
+            && group.iter().any(|&g| accs[g].ty == Type::V256 && accs[g].off == start)
+            && group.iter().all(|&g| {
+                (accs[g].ty == Type::V256 && accs[g].off == start)
+                    || (accs[g].ty == Type::V128 && (accs[g].off == start || accs[g].off == start + 16))
+            })
+        {
+            Type::V256
         } else {
             let span = (end - start) as u32;
             if span > 8 {
@@ -1066,7 +1742,11 @@ fn promote(f: &mut Function, an: &Analysis, cfg: &Cfg, dt: &DomTree, regions: &[
             acc_list.push((a.block, ai));
             accs.push(AccInfo { var: base + fi as u32, shift, ty: a.ty, store: a.store });
             if a.store {
-                written[base as usize + fi] |= bits_mask(a.ty) << shift;
+                if fields[fi].ty == Type::V256 {
+                    written[base as usize + fi] |= v256_half_mask(a.ty, shift);
+                } else {
+                    written[base as usize + fi] |= bits_mask(a.ty) << shift;
+                }
             }
         }
     }
@@ -1089,7 +1769,12 @@ fn promote(f: &mut Function, an: &Analysis, cfg: &Cfg, dt: &DomTree, regions: &[
         let bs = b.0;
         let a = accs[ai as usize];
         let v = a.var as usize;
-        let full = a.store && written[v] & !(bits_mask(a.ty) << a.shift) == 0;
+        let full = a.store
+            && if var_ty[v] == Type::V256 {
+                written[v] & !v256_half_mask(a.ty, a.shift) == 0
+            } else {
+                written[v] & !(bits_mask(a.ty) << a.shift) == 0
+            };
         if !full && def_stamp[v] != bs && use_stamp[v] != bs {
             use_stamp[v] = bs;
             ue_blocks[v].push(b);
@@ -1441,13 +2126,27 @@ fn promote(f: &mut Function, an: &Analysis, cfg: &Cfg, dt: &DomTree, regions: &[
                     let value = f.resolve(value);
                     let nv = if a.shift == 0 && a.ty.bytes() == fty.bytes() {
                         convert(f, out, value, fty)
+                    } else if fty == Type::V256 {
+                        debug_assert_eq!(a.ty, Type::V128);
+                        if a.shift == 0 {
+                            let hi = push1(f, out, InstData::VHalf { hi: true, arg: cur[v] }, Type::V128);
+                            push1(f, out, InstData::VConcat { args: [value, hi] }, Type::V256)
+                        } else {
+                            debug_assert_eq!(a.shift, 128);
+                            let lo = push1(f, out, InstData::VHalf { hi: false, arg: cur[v] }, Type::V128);
+                            push1(f, out, InstData::VConcat { args: [lo, value] }, Type::V256)
+                        }
                     } else {
                         insert_bits(f, out, cur[v], value, a.shift, written[v])
                     };
                     log.push((a.var, cur[v]));
                     cur[v] = nv;
                 } else {
-                    let x = extract_bits(f, out, cur[v], a.shift, a.ty);
+                    let x = if fty == Type::V256 && a.ty == Type::V128 {
+                        push1(f, out, InstData::VHalf { hi: a.shift == 128, arg: cur[v] }, Type::V128)
+                    } else {
+                        extract_bits(f, out, cur[v], a.shift, a.ty)
+                    };
                     let r = f.first_result(i);
                     f.replace_uses(r, x);
                     alias_bloom |= 1u64 << (r.0 & 63);
@@ -1637,6 +2336,17 @@ fn extract_bits(f: &mut Function, out: &mut Vec<Inst>, field: Value, shift: u32,
 #[inline]
 fn bits_mask(ty: Type) -> u128 {
     if ty.bits() >= 128 { u128::MAX } else { (1u128 << ty.bits()) - 1 }
+}
+
+/// 2-bit half-lane mask for a `V256` field (bit 0 = low 128b, bit 1 = high 128b).
+#[inline]
+fn v256_half_mask(ty: Type, shift: u32) -> u128 {
+    match (ty, shift) {
+        (Type::V256, 0) => 0b11,
+        (Type::V128, 0) => 0b01,
+        (Type::V128, 128) => 0b10,
+        _ => unreachable!(),
+    }
 }
 
 /// `old` with `val` written at bit `shift`. `written`: the bits of the
@@ -1890,5 +2600,187 @@ block2:
         assert!(!f.layout.contains(&dead));
         forge_ir::verify::verify_function(f, Some(&module.decls)).unwrap();
         assert!(!sroa(f));
+    }
+
+    #[test]
+    fn promotes_v256_sret_byref_chain_with_scalar_copies_in_loop() {
+        // Models a hot loop with 4 chained inlined `_mm256_*` calls where
+        // intermediate 32-byte sret/byref slots receive 4x i64 copies (both
+        // interleaved and batched, plus a multi-use CSE'd copy across a pure
+        // backend intrinsic call), a 2x v128 half-store initialization, and a
+        // 4x i64 constant shuffle-mask initialization.
+        let src = r#"
+func @touch_mem(v256) -> v256 local noinline {
+block0(x: v256):
+  return x
+}
+func @f(v256, v128, i64) -> v256 export {
+  ss0 = slot 32 align 32
+  ss1 = slot 32 align 32
+  ss2 = slot 32 align 32
+  ss3 = slot 32 align 32
+  ss4 = slot 32 align 32
+  ss5 = slot 32 align 32
+  ss6 = slot 32 align 32
+block0(init: v256, half: v128, n: i64):
+  p0 = stack_addr ss0
+  store notrap init, p0
+  p1 = stack_addr ss1
+  store notrap half, p1
+  store notrap half, p1+16
+  z = iconst.i64 0
+  jump block1(z)
+block1(i: i64):
+  cond = icmp ult i, n
+  brif cond, block2, block3
+block2:
+  ; Multi-use 4x i64 loads from loop-invariant ss1 (written via 2x v128 in entry)
+  k0 = load.i64 notrap aligned p1
+  k1 = load.i64 notrap aligned p1+8
+  k2 = load.i64 notrap aligned p1+16
+  k3 = load.i64 notrap aligned p1+24
+  p2 = stack_addr ss2
+  store notrap aligned k0, p2
+  store notrap aligned k1, p2+8
+  store notrap aligned k2, p2+16
+  store notrap aligned k3, p2+24
+  ; Step 1: load acc from ss0, load key from ss2, add, store to ss3
+  acc0 = load.v256 notrap p0
+  key0 = load.v256 notrap p2
+  s1 = viadd.i32x8 acc0, key0
+  p3 = stack_addr ss3
+  store notrap s1, p3
+  ; Step 2: interleaved 4x i64 copy ss3 -> ss4 (like `__m256i::as_i8x32`)
+  p4 = stack_addr ss4
+  a0 = load.i64 notrap aligned p3
+  store notrap aligned a0, p4
+  a1 = load.i64 notrap aligned p3+8
+  store notrap aligned a1, p4+8
+  a2 = load.i64 notrap aligned p3+16
+  store notrap aligned a2, p4+16
+  a3 = load.i64 notrap aligned p3+24
+  store notrap aligned a3, p4+24
+  v4 = load.v256 notrap p4
+  ; Step 3: 4x i64 constant store into ss5 (like `_mm256_setr_epi8` mask)
+  p5 = stack_addr ss5
+  c0 = iconst.i64 0x0102030405060708
+  c1 = iconst.i64 0x090a0b0c0d0e0f10
+  store notrap c0, p5
+  store notrap c1, p5+8
+  store notrap c0, p5+16
+  store notrap c1, p5+24
+  mask = load.v256 notrap p5
+  s2_raw = vbxor.i64x4 v4, mask
+  s2 = call @touch_mem(s2_raw)
+  ; Step 4: reuse k0..k3 into ss6 across the intervening call, then update ss0
+  p6 = stack_addr ss6
+  store notrap aligned k0, p6
+  store notrap aligned k1, p6+8
+  store notrap aligned k2, p6+16
+  store notrap aligned k3, p6+24
+  key1 = load.v256 notrap p6
+  s3 = viadd.i32x8 s2, key1
+  store notrap s3, p0
+  one = iconst.i64 1
+  ni = iadd i, one
+  jump block1(ni)
+block3:
+  out = load.v256 notrap p0
+  return out
+}
+"#;
+        let (before, after, id) = scalarize(src);
+        let f = after.body(id).unwrap();
+        let mem_ops = f
+            .layout_insts()
+            .filter(|&(_, i)| matches!(f.inst(i), InstData::Load { .. } | InstData::Store { .. }))
+            .count();
+        assert_eq!(mem_ops, 0, "all intermediate V256 sret/byref stack slots must be promoted:\n{f}");
+        let init = Val::v256(0x1122_3344_5566_7788_99aa_bbcc_ddee_ff00, 0x0011_2233_4455_6677_8899_aabb_ccdd_eeff);
+        let half = Val::new(Type::V128, 0x0101_0202_0303_0404_0505_0606_0707_0808);
+        for n in [0i64, 1, 4] {
+            let args = [init, half, Val::i64(n)];
+            let a = run_outcome(&before, id, &args, 10_000);
+            let b = run_outcome(&after, id, &args, 10_000);
+            assert_eq!(a.result.unwrap(), b.result.unwrap(), "n={n}\n{f}");
+        }
+    }
+
+    #[test]
+    fn non_avx_function_never_gains_v256_from_scalar_32_byte_copies() {
+        let src = r#"
+func @f(i64, i64) export {
+  ss0 = slot 32 align 32
+  ss1 = slot 32 align 32
+block0(src: i64, dst: i64):
+  p0 = stack_addr ss0
+  p1 = stack_addr ss1
+  a0 = load.i64 notrap src
+  a1 = load.i64 notrap src+8
+  a2 = load.i64 notrap src+16
+  a3 = load.i64 notrap src+24
+  store notrap a0, p0
+  store notrap a1, p0+8
+  store notrap a2, p0+16
+  store notrap a3, p0+24
+  b0 = load.i64 notrap p0
+  store notrap b0, p1
+  b1 = load.i64 notrap p0+8
+  store notrap b1, p1+8
+  b2 = load.i64 notrap p0+16
+  store notrap b2, p1+16
+  b3 = load.i64 notrap p0+24
+  store notrap b3, p1+24
+  c0 = load.i64 notrap p1
+  c1 = load.i64 notrap p1+8
+  c2 = load.i64 notrap p1+16
+  c3 = load.i64 notrap p1+24
+  store notrap c0, dst
+  store notrap c1, dst+8
+  store notrap c2, dst+16
+  store notrap c3, dst+24
+  return
+}
+"#;
+        let (_, after, id) = scalarize(src);
+        let f = after.body(id).unwrap();
+        let has_v256 = f.values.iter().any(|v| v.ty == Type::V256)
+            || f.layout_insts().any(|(_, i)| matches!(f.inst(i), InstData::Load { ty: Type::V256, .. } | InstData::VConcat { .. } | InstData::VHalf { .. }));
+        assert!(!has_v256, "non-AVX function must never gain V256 instructions:\n{f}");
+    }
+
+    #[test]
+    fn v256_interleaved_overlapping_copy_preserves_semantics() {
+        // Interleaved copy where dst overlaps src (+8 bytes on the same slot)
+        // produces a repeating 8-byte pattern; coalescing it into a single
+        // load.v256 + store.v256 would be unsound.
+        let src = r#"
+func @f(v256) -> v256 export {
+  ss0 = slot 40 align 32
+block0(v: v256):
+  p = stack_addr ss0
+  store notrap v, p
+  a0 = load.i64 notrap p
+  store notrap a0, p+8
+  a1 = load.i64 notrap p+8
+  store notrap a1, p+16
+  a2 = load.i64 notrap p+16
+  store notrap a2, p+24
+  a3 = load.i64 notrap p+24
+  store notrap a3, p+32
+  out = load.v256 notrap p+8
+  return out
+}
+"#;
+        let before = forge_ir::parse::parse_module(src).unwrap();
+        forge_ir::verify::verify_module(&before).unwrap();
+        let mut after = before.clone();
+        let id = before.decls.func_by_name("f").unwrap();
+        let _ = sroa(after.bodies[id.index()].as_mut().unwrap());
+        forge_ir::verify::verify_module(&after).unwrap();
+        let v = Val::v256(0x0102_0304_0506_0708_1112_1314_1516_1718, 0x2122_2324_2526_2728_3132_3334_3536_3738);
+        let a = run_outcome(&before, id, &[v], 1000);
+        let b = run_outcome(&after, id, &[v], 1000);
+        assert_eq!(a.result.unwrap(), b.result.unwrap());
     }
 }
