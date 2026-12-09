@@ -197,6 +197,69 @@ fn v0(s: &str) -> Option<Demangled> {
     Some(Demangled { name: p.out, krate: p.krate })
 }
 
+/// Decodes a v0 identifier's punycode (`u`-prefixed): the ASCII part is
+/// before the last `_`, and insertion codes after it place the other
+/// characters (RFC 3492). `None`: no valid decoding.
+fn punycode_decode(text: &str) -> Option<String> {
+    let (ascii, puny) = match text.rfind('_') {
+        Some(i) => (&text[..i], &text[i + 1..]),
+        None => ("", text),
+    };
+    if puny.is_empty() {
+        return None;
+    }
+    let mut out: Vec<char> = ascii.chars().collect();
+    let mut bytes = puny.bytes().peekable();
+    const BASE: u64 = 36;
+    const T_MIN: u64 = 1;
+    const T_MAX: u64 = 26;
+    const SKEW: u64 = 38;
+    let mut damp = 700;
+    let mut bias = 72;
+    let mut i: u64 = 0;
+    let mut n: u64 = 0x80;
+    loop {
+        // One delta: where the next character goes, and which one it is.
+        let mut delta: u64 = 0;
+        let mut w: u64 = 1;
+        let mut k: u64 = 0;
+        loop {
+            k += BASE;
+            let t = k.saturating_sub(bias).clamp(T_MIN, T_MAX);
+            let d = match bytes.next()? {
+                d @ b'a'..=b'z' => d - b'a',
+                d @ b'0'..=b'9' => 26 + (d - b'0'),
+                _ => return None,
+            } as u64;
+            delta = delta.checked_add(d.checked_mul(w)?)?;
+            if d < t {
+                break;
+            }
+            w = w.checked_mul(BASE - t)?;
+        }
+        let len = out.len() as u64 + 1;
+        i = i.checked_add(delta)?;
+        n = n.checked_add(i / len)?;
+        i %= len;
+        out.insert(usize::try_from(i).ok()?, char::from_u32(u32::try_from(n).ok()?)?);
+        i += 1;
+        // No more deltas: the rest of the identifier is ASCII.
+        if bytes.peek().is_none() {
+            return Some(out.into_iter().collect());
+        }
+        // Bias adaptation, as in the RFC.
+        delta /= damp;
+        damp = 2;
+        delta += delta / len;
+        let mut k: u64 = 0;
+        while delta > ((BASE - T_MIN) * T_MAX) / 2 {
+            delta /= BASE - T_MIN;
+            k += BASE;
+        }
+        bias = k + ((BASE - T_MIN + 1) * delta) / (delta + SKEW);
+    }
+}
+
 struct V0<'a> {
     s: &'a [u8],
     pos: usize,
@@ -284,7 +347,7 @@ impl V0<'_> {
         let bytes = self.s.get(self.pos..end)?;
         self.pos = end;
         let text = std::str::from_utf8(bytes).ok()?;
-        Some(if puny { format!("{{punycode:{text}}}") } else { text.to_string() })
+        Some(if puny { punycode_decode(text).unwrap_or_else(|| format!("{{punycode:{text}}}")) } else { text.to_string() })
     }
 
     fn enter(&mut self) -> Option<()> {
@@ -690,6 +753,9 @@ mod tests {
         check("_RINvCs1234_1a1fAhj4_E", "a::f::<[u8; 4]>", Some("a"));
         check("_RINvCs1234_1a1fFlEuE", "a::f::<fn(i32)>", Some("a"));
         check("_RINvCs1234_1a1fFKCEmE", "a::f::<extern \"C\" fn() -> u32>", Some("a"));
+        // A `u` identifier: its ASCII part, then punycode for the rest.
+        check("_RNvCsaypaf2xHbBH_4richu15unicode_caf_lbb", "rich::unicode_café", Some("rich"));
+        check("_RNqCs4fqI2P2rA04_11utf8_identsu30____7hkackfecea1cbdathfdh9hlq6y", "utf8_idents::საჭმელად_გემრიელი_სადილი", Some("utf8_idents"));
         // A truncated symbol stays mangled.
         check("_RNvCs1234_7mycra", "_RNvCs1234_7mycra", None);
         // A length that overflows stays mangled.
