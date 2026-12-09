@@ -2068,6 +2068,18 @@ block0(base: i32, a: i32, b: i32):
   store w, base+2147483646
   return
 }
+func @pack_shifted_halves(i32, i32, i32, i32) export {
+block0(p: i32, a: i32, b: i32, n: i32):
+  s = iconst.i64 32
+  la = ishl a, n
+  lb = ishl b, n
+  a64 = uext.i64 la
+  b64 = uext.i64 lb
+  bhi = ishl b64, s
+  w = bor a64, bhi
+  store w, p
+  return
+}
 "#;
     run_in_node("defer_and_pack_soundness", ir, r#"
         const p = 1024 * 60;
@@ -2087,6 +2099,10 @@ block0(base: i32, a: i32, b: i32):
         e.pack_large_offset(base, 0x12345678, 0x9abcdef0 | 0);
         assert.equal(memory.getUint32(p, true), 0x12345678);
         assert.equal(memory.getUint32(p + 4, true), 0x9abcdef0);
+
+        e.pack_shifted_halves(p, -2, 1, 3);
+        assert.equal(memory.getInt32(p, true), -16);
+        assert.equal(memory.getInt32(p + 4, true), 8);
     "#);
     // Volatile store of a packed i64 must stay a single `i64.store` (0x37),
     // never split into two `i32.store`s.

@@ -864,13 +864,15 @@ impl<'a> LowerCx<'a> {
                 _ => {}
             }
         }
-        // What only the pairs that are never built read goes with them.
+        // What only the pairs that are never built read goes with them, but
+        // not the halves, which the pairs' stores and uses still read.
         while let Some(i) = kill.pop() {
             self.skip[i.index()] = true;
             f.for_each_arg(i, |v| {
                 let v = f.resolve(v);
                 uses[v.index()] = uses[v.index()].saturating_sub(1);
                 if uses[v.index()] == 0
+                    && !self.pair_half[v.index()]
                     && let Some(d) = f.value_inst(v)
                     && !self.skip[d.index()]
                     && matches!(*f.inst(d), InstData::Unary { op: UnaryOp::Uext, .. } | InstData::Binary { op: BinaryOp::Ishl, .. })
