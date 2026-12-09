@@ -128,6 +128,7 @@ impl Fixture {
         script(
             &dir.join("bin/cargo"),
             "if [ \"$1\" = -vV ]; then echo 'cargo 1.102.0-nightly'; exit 0; fi\n\
+             if [ \"$1\" = clean ]; then echo \"cargo=$0 clean\"; exit 0; fi\n\
              echo \"cargo=$0 toolchain=$RUSTUP_TOOLCHAIN backend=$__FORGE_BACKEND threads=$__FORGE_THREADS\"\n\
              exec \"$RUSTC_WRAPPER\" \"$RUSTC\" --crate-name demo --edition=2021 src/lib.rs --crate-type lib --emit=link -C metadata=0 --out-dir \"$PWD/target\"",
         );
@@ -302,6 +303,49 @@ fn a_newer_nightly_does_not_disable_the_plugin() {
     let marker = fs::read_to_string(f.marker()).unwrap();
     fs::write(f.marker(), marker.replace(&format!("toolchain: {PINNED}\n"), "")).unwrap();
     assert!(f.forge(&["build", "--no-store"], &[]).stdout.contains(&format!("toolchain={PINNED}-")));
+}
+
+#[test]
+fn different_cargos_are_reported_by_compiling_and_pass_through_commands() {
+    let f = Fixture::new("different-cargos");
+    f.setup();
+    let compiling = f.toolchain_dir(PINNED).join("bin/cargo");
+    let pass_through = f.0.join("cargo-home/bin/cargo");
+    script(&pass_through, "echo 'pass-through clean'; exit 0");
+    let notice = format!(
+        "forge: compiling commands use {}; pass-through commands use {}",
+        compiling.display(),
+        pass_through.display()
+    );
+
+    for args in [&["build", "--no-store"][..], &["clean"][..]] {
+        let out = f.forge(args, &[]);
+        assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+        assert_eq!(out.stderr.matches(&notice).count(), 1, "missing or duplicate notice in:\n{}{}", out.stdout, out.stderr);
+    }
+    // Cargo's quiet flag also silences Forge's notices.
+    for args in [&["build", "--no-store", "--quiet"][..], &["clean", "--quiet"][..]] {
+        let out = f.forge(args, &[]);
+        assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+        assert!(!out.stderr.contains(&notice), "quiet command printed the notice:\n{}", out.stderr);
+    }
+}
+
+#[test]
+fn matching_cargos_are_not_reported_by_compiling_or_pass_through_commands() {
+    let f = Fixture::new("matching-cargos");
+    f.setup();
+    let compiling = f.toolchain_dir(PINNED).join("bin/cargo");
+    let pass_through = f.0.join("cargo-home/bin/cargo");
+    fs::create_dir_all(pass_through.parent().unwrap()).unwrap();
+    fs::hard_link(&compiling, &pass_through).unwrap();
+    let notice = "compiling commands use";
+
+    for args in [&["build", "--no-store"][..], &["clean"][..]] {
+        let out = f.forge(args, &[]);
+        assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+        assert!(!out.stderr.contains(notice), "matching cargos produced a notice:\n{}", out.stderr);
+    }
 }
 
 #[test]
