@@ -1348,7 +1348,7 @@ pub fn optimize_module_staged(m: &mut Module, level: OptLevel, after_inline: Opt
         if let Some(s) = sum {
             summaries.set(fid, s);
             if print_attrs {
-                eprintln!("fnattr {} no_write={} nocapture={:b} readonly={:b} hidden={}", body.name, s.no_write, s.nocapture, s.readonly, unordered.contains(fid.index()));
+                eprintln!("fnattr {} no_write={} nocapture={:b} readonly={:b} null_tested={:b} hidden={}", body.name, s.no_write, s.nocapture, s.readonly, s.null_tested, unordered.contains(fid.index()));
             }
         }
         // Each site of a shared callee pays its unrolled copies; few-site limits were tuned on rolled bodies.
@@ -1735,7 +1735,7 @@ pub fn optimize_module_staged(m: &mut Module, level: OptLevel, after_inline: Opt
     if print_attrs {
         for (i, b) in m.bodies.iter().enumerate() {
             if let (Some(b), Some(s)) = (b, summaries.get(FuncId::new(i))) {
-                eprintln!("fnattr2 {} no_write={} nocapture={:b} readonly={:b}", b.name, s.no_write, s.nocapture, s.readonly);
+                eprintln!("fnattr2 {} no_write={} nocapture={:b} readonly={:b} null_tested={:b}", b.name, s.no_write, s.nocapture, s.readonly, s.null_tested);
             }
         }
     }
@@ -2199,9 +2199,9 @@ fn run_early(body: &mut Function, fid: FuncId, cx: &PassCtx, size: u8, cache: Op
         return run(body);
     };
     let facts = |id| {
-        cx.attrs.map_or((0, false), |a| (a.get(id).map_or(0, |s| s.encode()), a.nounwind(id)))
+        cx.attrs.map_or((0u128, false), |a| (a.get(id).map_or(0, |s| s.encode()), a.nounwind(id)))
     };
-    type Queries = Vec<(FuncId, (u64, bool))>;
+    type Queries = Vec<(FuncId, (u128, bool))>;
     if let Some((queries, saved)) = cache.restore_with_function::<Queries>(fid, key)
         && queries.iter().all(|&(id, before)| facts(id) == before) {
         *body = saved;

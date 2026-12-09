@@ -169,7 +169,7 @@ fn candidate(fid: FuncId, f: &Function, b: Block, call_pos: usize, callee: FuncI
         for (slot, count) in local_counts {
             if count == slot_uses[slot.index()] && crate::util::stack_addr_stays_local(
                 f, b, &body[start..], slot, outside, decls,
-                |callee, k| summaries.get(callee).is_some_and(|s| s.arg_nocapture(k)),
+                |callee| summaries.get(callee),
             ) {
                 private_slots.push(slot);
             }

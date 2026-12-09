@@ -431,7 +431,7 @@ fn try_one(f: &mut Function, cx: &PassCtx, us: &Users, incoming: &mut crate::uti
                 } else {
                     let Some(s) = crate::fnattr::summary_of(cx, callee) else { return false };
                     for (k, &v) in a.iter().enumerate() {
-                        if in_set(f, v) && !s.arg_nocapture(k) {
+                        if in_set(f, v) && (!s.arg_nocapture(k) || (s.arg_null_tested(k) && off_of(f, v) != Some(0))) {
                             return false;
                         }
                     }
