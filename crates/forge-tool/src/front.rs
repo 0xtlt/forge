@@ -111,6 +111,8 @@ pub struct CargoArgs {
     /// LLVM (also `FORGE_NO_LLVM_FALLBACK=1`).
     pub no_llvm_fallback: bool,
     pub quiet: bool,
+    /// `--offline` or `--frozen` passed to Cargo (also disables remote S3 cache).
+    pub offline: bool,
     pub profile: String,
     pub targets: Vec<String>,
     /// `--power`.
@@ -205,6 +207,9 @@ pub fn parse_cargo_args(args: &[String]) -> CargoArgs {
                 }
                 if a == "-q" || a == "--quiet" {
                     out.quiet = true;
+                }
+                if a == "--offline" || a == "--frozen" {
+                    out.offline = true;
                 }
                 out.cargo.push(a.to_string());
                 out.cargo.extend(args[before..i.min(args.len())].iter().cloned());
@@ -4234,6 +4239,11 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, install_bins: bool) -> CargoRun
     {
         cmd.env("RUSTUP_TOOLCHAIN", name);
     }
+    if parsed.offline || offline_mode() {
+        cmd.env("__FORGE_OFFLINE", "1");
+    } else {
+        cmd.env_remove("__FORGE_OFFLINE");
+    }
     if offline_mode() && std::env::var_os("CARGO_NET_OFFLINE").is_none() {
         cmd.env("CARGO_NET_OFFLINE", "true");
     }
@@ -4847,6 +4857,9 @@ fn update_max_size(home: &Path, cfg_file: &Path, max_size: Option<u64>) -> i32 {
         println!("no store max_size configured");
         return 0;
     }
+    if let Some(why) = &cfg.s3_error {
+        eprintln!("forge: warning: ignoring invalid [store.s3] while updating {}: {why}", cfg_file.display());
+    }
     cfg.max_size = max_size;
     if let Err(e) = store::save_store_config(home, &cfg) {
         eprintln!("forge: cannot write {}: {e}", cfg_file.display());
@@ -4869,6 +4882,10 @@ fn store_config_cmd(args: &[String]) -> i32 {
             let loaded = store::load_trusted_config_strict(&home);
             if let Err(ref why) = loaded {
                 eprintln!("forge: warning: {why}");
+            } else if let Ok(Some((_, ref cfg))) = loaded
+                && let Some(ref why) = cfg.s3_error
+            {
+                eprintln!("forge: warning: invalid [store.s3] in {}: {why}", cfg_file.display());
             }
             let resolved = if let Some(s) = env_store {
                 store::ResolvedStore { path: PathBuf::from(s), source: store::StoreSource::Env }
@@ -4961,6 +4978,9 @@ fn store_config_cmd(args: &[String]) -> i32 {
                 eprintln!("forge: store path is not valid UTF-8: {}", resolved_store.display());
                 return 1;
             };
+            if let Some(why) = &cfg.s3_error {
+                eprintln!("forge: warning: ignoring invalid [store.s3] while updating {}: {why}", cfg_file.display());
+            }
             if let Some(dir_arg) = project_dir {
                 let resolved_dir = store::resolve_cli_path(dir_arg, &cwd);
                 let Some(dir_str) = resolved_dir.to_str() else {
@@ -5031,6 +5051,9 @@ fn store_config_cmd(args: &[String]) -> i32 {
                     println!("no project store override configured for {}", resolved_dir.display());
                     return 0;
                 }
+                if let Some(why) = &cfg.s3_error {
+                    eprintln!("forge: warning: ignoring invalid [store.s3] while updating {}: {why}", cfg_file.display());
+                }
                 if let Err(e) = store::save_store_config(&home, &cfg) {
                     eprintln!("forge: cannot write {}: {e}", cfg_file.display());
                     return 1;
@@ -5040,6 +5063,9 @@ fn store_config_cmd(args: &[String]) -> i32 {
                 if cfg.path.take().is_none() {
                     println!("no global store override configured");
                     return 0;
+                }
+                if let Some(why) = &cfg.s3_error {
+                    eprintln!("forge: warning: ignoring invalid [store.s3] while updating {}: {why}", cfg_file.display());
                 }
                 if let Err(e) = store::save_store_config(&home, &cfg) {
                     eprintln!("forge: cannot write {}: {e}", cfg_file.display());
@@ -5115,14 +5141,39 @@ fn store_s3_cmd(args: &[String]) -> i32 {
 
     let client = crate::s3::S3Client::new(cfg);
     match client.head_bucket() {
-        Ok(200..=299) => {
+        Ok(code @ 200..=299) => {
             let readiness = if !client.is_read_only() {
                 "read-write ready"
             } else {
                 "read-only ready (writes disabled)"
             };
-            println!("connection       ok (HTTP 200; {readiness})");
-            0
+            println!("connection       ok (HTTP {code}; {readiness})");
+            match client.head_missing_probe() {
+                Ok(404) => {
+                    println!("missing-key      ok (HTTP 404; s3:ListBucket confirmed)");
+                    0
+                }
+                Ok(403) => {
+                    eprintln!(
+                        "forge: warning: S3 HEAD on missing key returned HTTP 403 instead of 404 (grant `s3:ListBucket` on this bucket/prefix so cache misses return 404 rather than 403)"
+                    );
+                    1
+                }
+                Ok(probe_code @ 200..=299) => {
+                    println!("missing-key      ok (HTTP {probe_code})");
+                    0
+                }
+                Ok(probe_code) => {
+                    eprintln!(
+                        "forge: warning: S3 HEAD on missing key returned unexpected HTTP {probe_code}"
+                    );
+                    1
+                }
+                Err(e) => {
+                    eprintln!("forge: warning: S3 missing-key probe failed: {e}");
+                    1
+                }
+            }
         }
         Ok(403) => {
             eprintln!(

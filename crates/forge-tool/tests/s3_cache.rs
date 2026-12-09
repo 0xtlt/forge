@@ -33,6 +33,9 @@ enum ServerBehavior {
     TamperBlobs,
     /// Return a fixed HTTP status (e.g. 503 or 403) for every request.
     ForceStatus(u16),
+    /// Return 200 on bucket root HEAD, but 403 on missing object keys (simulates
+    /// an IAM policy missing `s3:ListBucket`).
+    ForbiddenOnMissingKey,
 }
 
 struct MockS3State {
@@ -110,6 +113,16 @@ impl MockS3Server {
         keys.sort();
         keys
     }
+
+    #[cfg_attr(not(unix), allow(dead_code))]
+    fn delete_blobs(&self) {
+        self.state.lock().unwrap().objects.retain(|k, _| !k.contains("/v2/blobs/"));
+    }
+
+    #[cfg_attr(not(unix), allow(dead_code))]
+    fn clear_objects(&self) {
+        self.state.lock().unwrap().objects.clear();
+    }
 }
 
 impl Drop for MockS3Server {
@@ -184,7 +197,7 @@ fn handle_http_connection(mut stream: TcpStream, state: &Arc<Mutex<MockS3State>>
 
         match st.behavior {
             ServerBehavior::ForceStatus(code) => (code, status_reason(code), Vec::new()),
-            ServerBehavior::Normal | ServerBehavior::TamperBlobs => {
+            ServerBehavior::Normal | ServerBehavior::TamperBlobs | ServerBehavior::ForbiddenOnMissingKey => {
                 let auth_ok = !st.require_auth
                     || headers.get("authorization").is_some_and(|a| {
                         a.starts_with(&format!("AWS4-HMAC-SHA256 Credential={TEST_AKID}/"))
@@ -222,6 +235,8 @@ fn handle_http_connection(mut stream: TcpStream, state: &Arc<Mutex<MockS3State>>
                             "HEAD" => {
                                 if st.objects.contains_key(key) {
                                     (200, "OK", Vec::new())
+                                } else if st.behavior == ServerBehavior::ForbiddenOnMissingKey {
+                                    (403, "Forbidden", Vec::new())
                                 } else {
                                     (404, "Not Found", Vec::new())
                                 }
@@ -339,6 +354,8 @@ fn forge_cmd(home: &Path, cwd: &Path) -> Command {
         .env("FORGE_HOME", home)
         .env_remove("FORGE_STORE")
         .env_remove("FORGE_OFFLINE")
+        .env_remove("__FORGE_OFFLINE")
+        .env_remove("CARGO_NET_OFFLINE")
         .env_remove("FORGE_STORE_S3_BUCKET")
         .env_remove("FORGE_STORE_S3_REGION")
         .env_remove("FORGE_STORE_S3_ENDPOINT")
@@ -387,18 +404,38 @@ fn s3_check_and_status_cli_verify_connection_and_never_leak_secrets() {
     assert!(out.status.success(), "{text}");
     assert!(text.contains(TEST_BUCKET), "{text}");
     assert!(text.contains("ok (HTTP 200; read-write ready)"), "{text}");
+    assert!(text.contains("missing-key      ok (HTTP 404; s3:ListBucket confirmed)"), "{text}");
     assert!(text.contains("with session token"), "{text}");
     // Secret material must NEVER appear anywhere in stdout or stderr.
     assert!(!text.contains(TEST_SECRET), "secret leaked: {text}");
     assert!(!text.contains(TEST_TOKEN), "session token leaked: {text}");
     assert!(!text.contains(TEST_AKID), "access key id leaked: {text}");
 
-    // Verify server received signed HEAD with x-amz-security-token.
+    // Verify server received signed HEAD on bucket root + missing-key probe with x-amz-security-token.
     let reqs = server.requests();
-    assert_eq!(reqs.len(), 1);
+    assert_eq!(reqs.len(), 2, "expected bucket HEAD + missing-key HEAD, got: {reqs:?}");
     assert_eq!(reqs[0].method, "HEAD");
     assert_eq!(reqs[0].path, format!("/{TEST_BUCKET}"));
     assert_eq!(reqs[0].headers.get("x-amz-security-token").map(String::as_str), Some(TEST_TOKEN));
+    assert_eq!(reqs[1].method, "HEAD");
+    assert_eq!(reqs[1].path, format!("/{TEST_BUCKET}/{TEST_PREFIX}/v2/.forge-s3-check-missing"));
+    assert_eq!(reqs[1].headers.get("x-amz-security-token").map(String::as_str), Some(TEST_TOKEN));
+
+    // 1b. When bucket HEAD returns 200 but missing-key HEAD returns 403 (no s3:ListBucket),
+    //     `forge store s3 check` warns clearly and exits non-zero.
+    server.set_behavior(ServerBehavior::ForbiddenOnMissingKey);
+    let out = forge_cmd(&home, tmp.path())
+        .args(["store", "s3", "check"])
+        .env("FORGE_STORE_S3_ACCESS_KEY_ID", TEST_AKID)
+        .env("FORGE_STORE_S3_SECRET_ACCESS_KEY", TEST_SECRET)
+        .output()
+        .unwrap();
+    let text = combined(&out);
+    assert!(!out.status.success(), "{text}");
+    assert!(text.contains("HTTP 403"), "{text}");
+    assert!(text.contains("s3:ListBucket"), "{text}");
+    assert!(!text.contains(TEST_SECRET), "secret leaked: {text}");
+    server.set_behavior(ServerBehavior::Normal);
 
     // 2. `forge store status` shows active S3 remote without printing keys.
     let out = forge_cmd(&home, tmp.path())
@@ -427,6 +464,35 @@ fn s3_check_and_status_cli_verify_connection_and_never_leak_secrets() {
     assert!(!out.status.success(), "{text}");
     assert!(text.contains("HTTP 403"), "{text}");
     assert!(!text.contains(TEST_SECRET), "secret leaked: {text}");
+
+    // 4. An invalid [store.s3] field must NOT break `[store]` path resolution or
+    //    `forge store config set --max-size`.
+    let custom_store = tmp.path().join("custom-local-store");
+    write_trusted_config(
+        &home,
+        &format!(
+            "[store]\npath = \"{}\"\n\n[store.s3]\nbucket = \"INVALID_UPPER\"\n",
+            custom_store.display()
+        ),
+    );
+    let path_out = forge_cmd(&home, tmp.path()).args(["store", "path"]).output().unwrap();
+    assert!(path_out.status.success(), "{}", combined(&path_out));
+    assert_eq!(
+        String::from_utf8_lossy(&path_out.stdout).trim(),
+        custom_store.to_string_lossy()
+    );
+    let max_out = forge_cmd(&home, tmp.path())
+        .args(["store", "config", "set", "--max-size", "8G"])
+        .output()
+        .unwrap();
+    let max_text = combined(&max_out);
+    assert!(max_out.status.success(), "{max_text}");
+    assert!(max_text.contains("store max_size set to 8G"), "{max_text}");
+    let path_out2 = forge_cmd(&home, tmp.path()).args(["store", "path"]).output().unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&path_out2.stdout).trim(),
+        custom_store.to_string_lossy()
+    );
 }
 
 #[cfg(unix)]
@@ -439,20 +505,26 @@ mod e2e_builds {
         fs::write(path, text).unwrap();
     }
 
-    fn write_counting_rustc(bin_dir: &Path, real_rustc: &Path, compile_log: &Path, leak_log: &Path) -> PathBuf {
+    fn write_counting_rustc(
+        bin_dir: &Path,
+        real_rustc: &Path,
+        crate_name: &str,
+        compile_log: &Path,
+        leak_log: &Path,
+    ) -> PathBuf {
         let script = bin_dir.join("rustc");
         let body = format!(
             "#!/bin/sh\n\
              is_target=0\n\
              prev=''\n\
              for arg in \"$@\"; do\n\
-             \x20 if [ \"$prev\" = \"--crate-name\" ] && [ \"$arg\" = \"s3_demo\" ]; then\n\
+             \x20 if [ \"$prev\" = \"--crate-name\" ] && [ \"$arg\" = \"{crate_name}\" ]; then\n\
              \x20   is_target=1\n\
              \x20 fi\n\
              \x20 prev=\"$arg\"\n\
              done\n\
              if [ \"$is_target\" = \"1\" ]; then\n\
-             \x20 if [ -n \"${{FORGE_STORE_S3_SECRET_ACCESS_KEY:-}}\" ] || [ -n \"${{AWS_SECRET_ACCESS_KEY:-}}\" ] || [ -n \"${{FORGE_STORE_S3_BUCKET:-}}\" ]; then\n\
+             \x20 if [ -n \"${{FORGE_STORE_S3_SECRET_ACCESS_KEY:-}}\" ] || [ -n \"${{FORGE_STORE_S3_BUCKET:-}}\" ]; then\n\
              \x20   echo 'LEAKED' >> {leak:?}\n\
              \x20 fi\n\
              \x20 printf '%s\\n' \"$$\" >> {log:?}\n\
@@ -528,7 +600,7 @@ mod e2e_builds {
 
         let compile_log = tmp.path().join("rustc-invocations.log");
         let leak_log = tmp.path().join("env-leaks.log");
-        let fake_rustc = write_counting_rustc(&tmp.path().join("bin"), &real_rustc, &compile_log, &leak_log);
+        let fake_rustc = write_counting_rustc(&tmp.path().join("bin"), &real_rustc, "s3_demo", &compile_log, &leak_log);
 
         let src_v1 = "pub fn answer(x: u64) -> u64 { x.wrapping_mul(17).wrapping_add(42) }\n";
         let proj_a = tmp.path().join("checkout-a");
@@ -737,6 +809,301 @@ mod e2e_builds {
             "-C target-cpu=native must make ZERO S3 requests, got: {:?}",
             server.requests()
         );
-        assert!(!leak_log.exists(), "rustc child must never inherit S3/AWS secret env vars");
+        assert!(!leak_log.exists(), "rustc child must never inherit FORGE_STORE_S3_* env vars");
+
+        // -------------------------------------------------------------------
+        // Build 7: S3 lifecycle expiration -> HEAD returns 404 and Forge
+        // re-uploads missing blobs (no stale local s3-uploaded markers!)
+        // -------------------------------------------------------------------
+        // 7a. Bucket wiped (blobs + manifests expired), store A still has local blobs
+        //     from Build 1 (drop only store A's local unit manifests to force compile+upload).
+        server.clear_objects();
+        server.clear_requests();
+        let _ = fs::remove_dir_all(store_a.join("v2/units"));
+        let target_lifecycle = tmp.path().join("target-lifecycle");
+        let out7 = run_build(&home, &store_a, &proj_a, &target_lifecycle, &real_cargo, &fake_rustc, &creds);
+        assert!(out7.status.success(), "Build 7a failed:\n{}", combined(&out7));
+        let reqs7 = server.requests();
+        assert!(
+            reqs7.iter().any(|r| r.method == "HEAD" && r.path.contains("/v2/blobs/")),
+            "expected HEAD check before blob PUT: {reqs7:?}"
+        );
+        assert!(
+            reqs7.iter().any(|r| r.method == "PUT" && r.path.contains("/v2/blobs/")),
+            "expected expired blob to be re-uploaded to S3: {reqs7:?}"
+        );
+        assert!(
+            !store_a.join("v2/s3-uploaded").exists(),
+            "persistent v2/s3-uploaded markers must not exist"
+        );
+        // 7b. Fresh store B gets a clean L2 S3 hit from the re-uploaded blob + manifest.
+        let before_hit = count_lines(&compile_log);
+        let store_lc_b = tmp.path().join("store-lifecycle-b");
+        let target_lc_b = tmp.path().join("target-lifecycle-b");
+        let out7b = run_build(&home, &store_lc_b, &proj_b, &target_lc_b, &real_cargo, &fake_rustc, &creds);
+        assert!(out7b.status.success(), "Build 7b failed:\n{}", combined(&out7b));
+        assert_eq!(count_lines(&compile_log), before_hit, "Build 7b must hit S3 after re-upload");
+
+        // 7c. Only blobs expired while manifest remains on S3: fresh store C falls back
+        //     to local compile and repairs S3 by re-uploading the missing blobs!
+        server.delete_blobs();
+        server.clear_requests();
+        let store_lc_c = tmp.path().join("store-lifecycle-c");
+        let target_lc_c = tmp.path().join("target-lifecycle-c");
+        let out7c = run_build(&home, &store_lc_c, &proj_b, &target_lc_c, &real_cargo, &fake_rustc, &creds);
+        assert!(out7c.status.success(), "Build 7c failed:\n{}", combined(&out7c));
+        assert_eq!(count_lines(&compile_log), before_hit + 1, "Build 7c must compile when S3 blobs expired");
+        assert!(
+            server.requests().iter().any(|r| r.method == "PUT" && r.path.contains("/v2/blobs/")),
+            "Build 7c must re-upload expired blobs to S3: {:?}",
+            server.requests()
+        );
+        let store_lc_d = tmp.path().join("store-lifecycle-d");
+        let target_lc_d = tmp.path().join("target-lifecycle-d");
+        let out7d = run_build(&home, &store_lc_d, &proj_b, &target_lc_d, &real_cargo, &fake_rustc, &creds);
+        assert!(out7d.status.success(), "Build 7d failed:\n{}", combined(&out7d));
+        assert_eq!(count_lines(&compile_log), before_hit + 1, "Build 7d must hit S3 after repair");
+
+        // -------------------------------------------------------------------
+        // Build 8: `--offline` and `CARGO_NET_OFFLINE=true` disable S3 cleanly
+        // -------------------------------------------------------------------
+        server.clear_requests();
+        let store_flag_offline = tmp.path().join("store-flag-offline");
+        let target_flag_offline = tmp.path().join("target-flag-offline");
+        let out8a = forge_cmd(&home, &proj_a)
+            .args(["build", "--llvm", "--offline"])
+            .env("FORGE_STORE", &store_flag_offline)
+            .env("FORGE_CARGO", &real_cargo)
+            .env("FORGE_RUSTC", &fake_rustc)
+            .env("CARGO_TARGET_DIR", &target_flag_offline)
+            .env("FORGE_STORE_S3_ACCESS_KEY_ID", TEST_AKID)
+            .env("FORGE_STORE_S3_SECRET_ACCESS_KEY", TEST_SECRET)
+            .output()
+            .unwrap();
+        assert!(out8a.status.success(), "Build 8a (--offline) failed:\n{}", combined(&out8a));
+        assert!(
+            server.requests().is_empty(),
+            "--offline must make ZERO S3 requests, got: {:?}",
+            server.requests()
+        );
+
+        let store_env_offline = tmp.path().join("store-env-offline");
+        let target_env_offline = tmp.path().join("target-env-offline");
+        let cargo_offline_env = [
+            ("FORGE_STORE_S3_ACCESS_KEY_ID", TEST_AKID),
+            ("FORGE_STORE_S3_SECRET_ACCESS_KEY", TEST_SECRET),
+            ("CARGO_NET_OFFLINE", "true"),
+        ];
+        let out8b = run_build(
+            &home,
+            &store_env_offline,
+            &proj_a,
+            &target_env_offline,
+            &real_cargo,
+            &fake_rustc,
+            &cargo_offline_env,
+        );
+        assert!(out8b.status.success(), "Build 8b (CARGO_NET_OFFLINE) failed:\n{}", combined(&out8b));
+        assert!(
+            server.requests().is_empty(),
+            "CARGO_NET_OFFLINE=true must make ZERO S3 requests, got: {:?}",
+            server.requests()
+        );
+    }
+
+    #[test]
+    fn aws_env_vars_preserved_for_option_env_and_cached_cleanly() {
+        let tmp = TempDir::new("aws-option-env");
+        let real_cargo = PathBuf::from(env!("CARGO"));
+        let real_rustc = std::env::var_os("RUSTC")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| real_cargo.with_file_name("rustc"));
+
+        let compile_log = tmp.path().join("rustc-aws.log");
+        let leak_log = tmp.path().join("leak-aws.log");
+        let fake_rustc = write_counting_rustc(&tmp.path().join("bin"), &real_rustc, "aws_env_demo", &compile_log, &leak_log);
+
+        let create_crate = |dir: &Path| {
+            write_file(
+                &dir.join("Cargo.toml"),
+                "[package]\nname = \"aws_env_demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+            );
+            write_file(
+                &dir.join("src/lib.rs"),
+                "pub fn key() -> &'static str { option_env!(\"AWS_ACCESS_KEY_ID\").unwrap_or(\"<unset>\") }\n",
+            );
+            write_file(
+                &dir.join("src/main.rs"),
+                "fn main() { println!(\"{}\", aws_env_demo::key()); }\n",
+            );
+        };
+
+        let proj1 = tmp.path().join("proj-1");
+        let proj2 = tmp.path().join("proj-2");
+        create_crate(&proj1);
+        create_crate(&proj2);
+
+        // No S3 configured at all.
+        let home = tmp.path().join("forge-home");
+        fs::create_dir_all(&home).unwrap();
+        let store = tmp.path().join("store");
+
+        // Build 1 with AWS_ACCESS_KEY_ID set -> compiles lib + bin (2 invocations) and embeds the real value.
+        let target1 = tmp.path().join("target-1");
+        let out1 = run_build(
+            &home,
+            &store,
+            &proj1,
+            &target1,
+            &real_cargo,
+            &fake_rustc,
+            &[("AWS_ACCESS_KEY_ID", "AKIA_USER_VALUE_ONE")],
+        );
+        assert!(out1.status.success(), "Build 1 failed:\n{}", combined(&out1));
+        let run1 = Command::new(target1.join("debug/aws_env_demo")).output().unwrap();
+        assert!(run1.status.success());
+        assert_eq!(String::from_utf8_lossy(&run1.stdout).trim(), "AKIA_USER_VALUE_ONE");
+        let compiles_after_1 = count_lines(&compile_log);
+        assert!(compiles_after_1 >= 1);
+
+        // Build 2 in another checkout with the SAME AWS_ACCESS_KEY_ID -> hits local store (ZERO recompiles!).
+        let target2 = tmp.path().join("target-2");
+        let out2 = run_build(
+            &home,
+            &store,
+            &proj2,
+            &target2,
+            &real_cargo,
+            &fake_rustc,
+            &[("AWS_ACCESS_KEY_ID", "AKIA_USER_VALUE_ONE")],
+        );
+        assert!(out2.status.success(), "Build 2 failed:\n{}", combined(&out2));
+        assert_eq!(
+            count_lines(&compile_log),
+            compiles_after_1,
+            "Build 2 with identical AWS_ACCESS_KEY_ID must hit cache instead of infinite miss!\n{}",
+            combined(&out2)
+        );
+        let run2 = Command::new(target2.join("debug/aws_env_demo")).output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&run2.stdout).trim(), "AKIA_USER_VALUE_ONE");
+
+        // Build 3 with a DIFFERENT AWS_ACCESS_KEY_ID -> recompiles and embeds the new value.
+        let target3 = tmp.path().join("target-3");
+        let out3 = run_build(
+            &home,
+            &store,
+            &proj2,
+            &target3,
+            &real_cargo,
+            &fake_rustc,
+            &[("AWS_ACCESS_KEY_ID", "AKIA_USER_VALUE_TWO")],
+        );
+        assert!(out3.status.success(), "Build 3 failed:\n{}", combined(&out3));
+        assert!(count_lines(&compile_log) > compiles_after_1);
+        let run3 = Command::new(target3.join("debug/aws_env_demo")).output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&run3.stdout).trim(), "AKIA_USER_VALUE_TWO");
+    }
+
+    #[test]
+    fn s3_caches_library_rlib_but_keeps_binary_links_local() {
+        let server = MockS3Server::start();
+        let tmp = TempDir::new("non-link-only");
+        let real_cargo = PathBuf::from(env!("CARGO"));
+        let real_rustc = std::env::var_os("RUSTC")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| real_cargo.with_file_name("rustc"));
+
+        let lib_log = tmp.path().join("lib-compiles.log");
+        let bin_log = tmp.path().join("bin-compiles.log");
+        let script = tmp.path().join("bin/rustc");
+        let body = format!(
+            "#!/bin/sh\n\
+             crate=''\n\
+             prev=''\n\
+             for arg in \"$@\"; do\n\
+             \x20 if [ \"$prev\" = \"--crate-name\" ]; then\n\
+             \x20   crate=\"$arg\"\n\
+             \x20 fi\n\
+             \x20 prev=\"$arg\"\n\
+             done\n\
+             if [ \"$crate\" = \"s3_lib_part\" ]; then\n\
+             \x20 printf '%s\\n' \"$$\" >> {lib:?}\n\
+             elif [ \"$crate\" = \"s3_bin_part\" ]; then\n\
+             \x20 printf '%s\\n' \"$$\" >> {bin:?}\n\
+             fi\n\
+             exec {real:?} \"$@\"\n",
+            lib = lib_log,
+            bin = bin_log,
+            real = real_rustc,
+        );
+        write_file(&script, &body);
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let create_pkg = |dir: &Path| {
+            write_file(
+                &dir.join("Cargo.toml"),
+                "[package]\nname = \"s3_mixed\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n\
+                 [lib]\nname = \"s3_lib_part\"\npath = \"src/lib.rs\"\n\n\
+                 [[bin]]\nname = \"s3_bin_part\"\npath = \"src/main.rs\"\n",
+            );
+            write_file(&dir.join("src/lib.rs"), "pub fn greet() -> &'static str { \"hello-from-rlib\" }\n");
+            write_file(&dir.join("src/main.rs"), "fn main() { println!(\"{}\", s3_lib_part::greet()); }\n");
+        };
+
+        let proj_a = tmp.path().join("pkg-a");
+        let proj_b = tmp.path().join("pkg-b");
+        create_pkg(&proj_a);
+        create_pkg(&proj_b);
+
+        let home = tmp.path().join("forge-home");
+        write_trusted_config(
+            &home,
+            &format!(
+                "[store.s3]\nbucket = \"{TEST_BUCKET}\"\nregion = \"us-east-1\"\nendpoint = \"{}\"\nprefix = \"{TEST_PREFIX}\"\n",
+                server.endpoint()
+            ),
+        );
+        let creds = [
+            ("FORGE_STORE_S3_ACCESS_KEY_ID", TEST_AKID),
+            ("FORGE_STORE_S3_SECRET_ACCESS_KEY", TEST_SECRET),
+        ];
+
+        // Build 1 (store A): compiles both lib and bin, uploads ONLY the lib unit manifest to S3.
+        let store_a = tmp.path().join("store-a");
+        let target_a = tmp.path().join("target-a");
+        let out1 = run_build(&home, &store_a, &proj_a, &target_a, &real_cargo, &script, &creds);
+        assert!(out1.status.success(), "Build 1 failed:\n{}", combined(&out1));
+        assert_eq!(count_lines(&lib_log), 1, "Build 1 must compile library once");
+        assert_eq!(count_lines(&bin_log), 1, "Build 1 must compile/link binary once");
+
+        let unit_keys: Vec<String> = server
+            .object_keys()
+            .into_iter()
+            .filter(|k| k.contains("/v2/units/"))
+            .collect();
+        assert_eq!(
+            unit_keys.len(),
+            1,
+            "S3 must store ONLY the non-link library unit, never the linked binary: {unit_keys:?}"
+        );
+
+        // Build 2 (fresh empty store B): library gets an S3 L2 HIT (zero lib rustc!),
+        // while the final binary stays local (compiled/linked locally, zero S3 PUTs!).
+        server.clear_requests();
+        let store_b = tmp.path().join("store-b");
+        let target_b = tmp.path().join("target-b");
+        let out2 = run_build(&home, &store_b, &proj_b, &target_b, &real_cargo, &script, &creds);
+        let text2 = combined(&out2);
+        assert!(out2.status.success(), "Build 2 failed:\n{text2}");
+        assert_eq!(count_lines(&lib_log), 1, "library must hit S3 L2 without recompiling!\n{text2}");
+        assert_eq!(count_lines(&bin_log), 2, "final binary link must stay local and re-link!\n{text2}");
+        assert!(
+            server.requests().iter().all(|r| r.method != "PUT"),
+            "Build 2 must not upload the linked binary to S3, got: {:?}",
+            server.requests()
+        );
+        let run_bin = Command::new(target_b.join("debug/s3_bin_part")).output().unwrap();
+        assert!(run_bin.status.success());
+        assert_eq!(String::from_utf8_lossy(&run_bin.stdout).trim(), "hello-from-rlib");
     }
 }

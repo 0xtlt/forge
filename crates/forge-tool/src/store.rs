@@ -1673,6 +1673,9 @@ pub struct StoreConfig {
     pub max_size: Option<u64>,
     /// `[store.s3]`: optional S3-compatible remote L2 build cache settings.
     pub s3: Option<crate::s3::S3StoreConfig>,
+    /// Parse error from `[store.s3]`, kept isolated so `[store]` (`path`,
+    /// `projects`, `max_size`) remains active even if `[store.s3]` is invalid.
+    pub s3_error: Option<String>,
 }
 
 /// `N[K|M|G]` (decimal units, fractions allowed) in bytes.
@@ -1772,12 +1775,20 @@ impl StoreConfig {
             }
         }
         if let Some(s3_item) = store_table.get("s3") {
-            let Some(s3_table) = s3_item.as_table_like() else {
-                return Err("`[store.s3]` must be a table".to_string());
-            };
-            let s3_cfg = crate::s3::S3StoreConfig::parse_table(s3_table)?;
-            if !s3_cfg.is_empty() {
-                cfg.s3 = Some(s3_cfg);
+            match s3_item.as_table_like() {
+                Some(s3_table) => match crate::s3::S3StoreConfig::parse_table(s3_table) {
+                    Ok(s3_cfg) => {
+                        if !s3_cfg.is_empty() {
+                            cfg.s3 = Some(s3_cfg);
+                        }
+                    }
+                    Err(err) => {
+                        cfg.s3_error = Some(err);
+                    }
+                },
+                None => {
+                    cfg.s3_error = Some("`[store.s3]` must be a table".to_string());
+                }
             }
         }
         Ok(cfg)
@@ -2866,13 +2877,12 @@ impl Store {
 
     pub fn ingest_bytes(&self, data: &[u8]) -> io::Result<String> {
         let sha = hash::hex_of(data);
-        self.ingest_verified_bytes(&sha, data)?;
+        self.ingest_bytes_at(&sha, data)?;
         Ok(sha)
     }
 
     /// Writes `data` into `v2/blobs/<aa>/<sha>` after verifying its BLAKE3
-    /// digest matches `sha`. Used for both local replay blobs and verified
-    /// remote L2 downloads.
+    /// digest matches `sha`. Used for verified remote L2 downloads.
     pub fn ingest_verified_bytes(&self, sha: &str, data: &[u8]) -> io::Result<()> {
         if !valid_blob_id(sha) {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "bad blob name"));
@@ -2880,6 +2890,10 @@ impl Store {
         if !hash::matches(data, sha) {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "blob bytes do not match BLAKE3 digest"));
         }
+        self.ingest_bytes_at(sha, data)
+    }
+
+    fn ingest_bytes_at(&self, sha: &str, data: &[u8]) -> io::Result<()> {
         let blob = self.blob_path(sha);
         self.check_parent(&blob)?;
         let present = fs::symlink_metadata(&blob).is_ok_and(|md| md.is_file() && md.len() == data.len() as u64)
@@ -2914,29 +2928,17 @@ impl Store {
         }
     }
 
-    fn s3_upload_marker_path(&self, remote_id: &str, sha: &str) -> Option<PathBuf> {
-        if remote_id.is_empty()
-            || !remote_id.bytes().all(|b| b.is_ascii_hexdigit())
-            || !valid_blob_id(sha)
-        {
+    /// Returns the byte length of blob `sha` in local L1 if it exists as a regular file.
+    pub fn blob_size(&self, sha: &str) -> Option<u64> {
+        if !valid_blob_id(sha) {
             return None;
         }
-        Some(self.root.join("s3-uploaded").join(remote_id).join(&sha[..2]).join(sha))
-    }
-
-    pub fn has_s3_upload_marker(&self, remote_id: &str, sha: &str) -> bool {
-        let Some(path) = self.s3_upload_marker_path(remote_id, sha) else { return false };
-        self.check_parent(&path).is_ok()
-            && fs::symlink_metadata(&path).is_ok_and(|md| md.is_file())
-    }
-
-    pub fn mark_s3_uploaded(&self, remote_id: &str, sha: &str) {
-        let Some(path) = self.s3_upload_marker_path(remote_id, sha) else { return };
-        let _ = self.with_store_parent(&path, || match create_private_file(&path) {
-            Ok(_) => Ok(()),
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(()),
-            Err(e) => Err(e),
-        });
+        let blob = self.blob_path(sha);
+        if self.check_parent(&blob).is_err() {
+            return None;
+        }
+        let md = fs::symlink_metadata(&blob).ok()?;
+        md.is_file().then_some(md.len())
     }
 
     pub fn ingest_replay(&self, bytes: &[u8]) -> io::Result<String> {
@@ -4173,7 +4175,6 @@ impl Store {
             let _ = fs::remove_dir(self.quarantine_dir());
             let _ = fs::remove_dir(self.root.join("incr"));
             let _ = fs::remove_dir_all(self.root.join("llvm-only"));
-            let _ = fs::remove_dir_all(self.root.join("s3-uploaded"));
             let _ = fs::remove_file(self.root.join("stats.log"));
         }
         // Clean up legacy `v1` (SHA-256) store files when pruning by age or
@@ -6727,7 +6728,7 @@ mod tests {
             assert_eq!(StoreConfig::parse(&cfg.to_toml()).unwrap(), cfg, "{text}");
         }
         assert_eq!(StoreConfig { max_size: Some(8_000_000_000), ..StoreConfig::default() }.to_toml(), "[store]\nmax_size = \"8G\"\n");
-        let both = StoreConfig { path: Some("/s".into()), projects: BTreeMap::new(), max_size: Some(1_234), s3: None };
+        let both = StoreConfig { path: Some("/s".into()), max_size: Some(1_234), ..StoreConfig::default() };
         assert_eq!(StoreConfig::parse(&both.to_toml()).unwrap(), both);
         for bad in ["\"0\"", "0", "-5", "\"lots\"", "\"-1G\"", "true", "[1]"] {
             assert!(StoreConfig::parse(&format!("[store]\nmax_size = {bad}\n")).is_err(), "{bad}");
@@ -6742,7 +6743,7 @@ mod tests {
         assert_eq!(StoreConfig::parse("").unwrap(), StoreConfig::default());
         assert_eq!(StoreConfig::parse("# comment only\n").unwrap(), StoreConfig::default());
 
-        let mut cfg = StoreConfig { path: Some("/mnt/nvme/forge store".into()), projects: BTreeMap::new(), max_size: None, s3: None };
+        let mut cfg = StoreConfig { path: Some("/mnt/nvme/forge store".into()), ..StoreConfig::default() };
         cfg.projects.insert("/path/with \"quotes\" and \\slash".into(), "/stores/weird \"store\"".into());
         cfg.projects.insert("/work/café/repo".into(), "~/stores/café".into());
         let toml = cfg.to_toml();
@@ -6783,7 +6784,7 @@ mod tests {
         assert_eq!(resolved, ResolvedStore { path: home.join("store"), source: StoreSource::Default });
 
         // 3. Global [store] path (relative path resolves relative to $FORGE_HOME).
-        let mut cfg = StoreConfig { path: Some("custom-global".into()), projects: BTreeMap::new(), max_size: None, s3: None };
+        let mut cfg = StoreConfig { path: Some("custom-global".into()), ..StoreConfig::default() };
         save_store_config(&home, &cfg).unwrap();
         let resolved = resolve_root_with_env(&home, &outside, None);
         assert_eq!(resolved, ResolvedStore { path: home.join("custom-global"), source: StoreSource::GlobalConfig });
@@ -6884,7 +6885,7 @@ mod tests {
         let project = dir.join("project");
         fs::create_dir_all(&project).unwrap();
 
-        let cfg = StoreConfig { path: Some(dir.join("good-store").to_str().unwrap().to_owned()), projects: BTreeMap::new(), max_size: None, s3: None };
+        let cfg = StoreConfig { path: Some(dir.join("good-store").to_str().unwrap().to_owned()), ..StoreConfig::default() };
         save_store_config(&home, &cfg).unwrap();
         let file = config_path(&home);
         assert_eq!(fs::symlink_metadata(&home).unwrap().permissions().mode() & 0o777, 0o700);
@@ -6979,7 +6980,7 @@ mod tests {
         assert_eq!(fs::symlink_metadata(&home).unwrap().permissions().mode() & 0o777, 0o775);
 
         let store_path = dir.join("custom-store");
-        let cfg = StoreConfig { path: Some(store_path.to_str().unwrap().to_owned()), projects: BTreeMap::new(), max_size: None, s3: None };
+        let cfg = StoreConfig { path: Some(store_path.to_str().unwrap().to_owned()), ..StoreConfig::default() };
         save_store_config(&home, &cfg).unwrap();
 
         assert_eq!(fs::symlink_metadata(&home).unwrap().permissions().mode() & 0o777, 0o700);
@@ -7245,7 +7246,7 @@ mod tests {
         }
         let dir = test_dir("store-rel-home");
         let dot_forge = dir.join(".forge");
-        let cfg = StoreConfig { path: Some(dir.join("evil-store").to_str().unwrap().to_owned()), projects: BTreeMap::new(), max_size: None, s3: None };
+        let cfg = StoreConfig { path: Some(dir.join("evil-store").to_str().unwrap().to_owned()), ..StoreConfig::default() };
         save_store_config(&dot_forge, &cfg).unwrap();
 
         let out = std::process::Command::new(std::env::current_exe().unwrap())

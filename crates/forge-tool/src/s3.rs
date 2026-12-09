@@ -13,6 +13,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::fmt::{self, Write as _};
 use std::fs;
 use std::io::{Read, Write as _};
+use std::net::Ipv6Addr;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -144,10 +145,10 @@ impl S3StoreConfig {
                 "timeout_secs" => {
                     let n = item.as_integer().and_then(|v| u64::try_from(v).ok());
                     match n {
-                        Some(secs) if secs > 0 => cfg.timeout_secs = Some(secs.min(MAX_TIMEOUT_SECS)),
+                        Some(secs) if (1..=MAX_TIMEOUT_SECS).contains(&secs) => cfg.timeout_secs = Some(secs),
                         _ => {
                             return Err(format!(
-                                "`store.s3.timeout_secs` must be a positive integer (1..={MAX_TIMEOUT_SECS})"
+                                "`store.s3.timeout_secs` must be an integer between 1 and {MAX_TIMEOUT_SECS}"
                             ));
                         }
                     }
@@ -156,9 +157,6 @@ impl S3StoreConfig {
                     return Err(format!("unknown key `store.s3.{other}` in config.toml"));
                 }
             }
-        }
-        if let Some(ep) = &cfg.endpoint {
-            parse_endpoint(ep, cfg.allow_http.unwrap_or(false))?;
         }
         Ok(cfg)
     }
@@ -275,16 +273,6 @@ impl ResolvedS3Config {
         self.read_only_configured || self.credentials.is_none()
     }
 
-    /// Stable 16-hex identifier for `(bucket, endpoint, prefix)` used to scope
-    /// local uploaded-blob markers under `v2/s3-uploaded/<remote_id>/`.
-    pub fn remote_id(&self) -> String {
-        let mut h = hash::Hasher::derive_key("forge store v2 s3 remote id");
-        h.field(&self.bucket);
-        h.field(self.endpoint_raw.as_deref().unwrap_or("aws"));
-        h.field(self.prefix.as_deref().unwrap_or(""));
-        h.hex()[..16].to_string()
-    }
-
     pub fn display_uri(&self) -> String {
         match &self.prefix {
             Some(p) => format!("s3://{}/{p}", self.bucket),
@@ -314,7 +302,10 @@ impl ResolvedS3Config {
     pub fn target_for_key(&self, object_key: &str) -> (bool, String, String, String) {
         match &self.endpoint {
             None => {
-                let (host, raw_path) = if self.path_style {
+                // Dotted bucket names cannot match AWS's single-label wildcard TLS
+                // cert (`*.s3.<region>.amazonaws.com`), so auto-switch to path-style.
+                let use_path_style = self.path_style || self.bucket.contains('.');
+                let (host, raw_path) = if use_path_style {
                     let host = format!("s3.{}.amazonaws.com", self.region);
                     let path = if object_key.is_empty() {
                         format!("/{}", self.bucket)
@@ -415,7 +406,13 @@ pub fn normalize_prefix(raw: &str) -> Result<String, String> {
 }
 
 fn is_loopback_host(host: &str) -> bool {
-    host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1" || host == "[::1]"
+    if host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1" {
+        return true;
+    }
+    if let Some(inner) = host.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+        return inner.parse::<Ipv6Addr>().is_ok_and(|ip| ip.is_loopback());
+    }
+    false
 }
 
 /// Parses and validates a custom S3 endpoint URL.
@@ -448,6 +445,10 @@ pub fn parse_endpoint(raw: &str, allow_http: bool) -> Result<ParsedEndpoint, Str
         let Some(end) = rest_v6.find(']') else {
             return Err(format!("invalid S3 endpoint `{raw}`: unclosed IPv6 literal"));
         };
+        let v6_inner = &rest_v6[..end];
+        if v6_inner.parse::<Ipv6Addr>().is_err() {
+            return Err(format!("invalid S3 endpoint `{raw}`: invalid IPv6 literal `[{v6_inner}]`"));
+        }
         let host = &authority[..end + 2];
         let after = &rest_v6[end + 1..];
         let port = if after.is_empty() {
@@ -482,7 +483,10 @@ pub fn parse_endpoint(raw: &str, allow_http: bool) -> Result<ParsedEndpoint, Str
         ));
     }
     let trimmed_path = raw_path.trim_end_matches('/');
-    if trimmed_path.contains("//") || trimmed_path.contains('\\') || trimmed_path.split('/').any(|s| s == "..") {
+    if trimmed_path.contains("//")
+        || trimmed_path.contains('\\')
+        || trimmed_path.split('/').any(|s| s == "." || s == "..")
+    {
         return Err(format!("invalid path in S3 endpoint `{raw}`"));
     }
     Ok(ParsedEndpoint {
@@ -504,18 +508,38 @@ fn parse_env_bool(name: &str, raw: &str) -> Result<bool, String> {
     }
 }
 
+fn is_offline_with_env(env: &impl Fn(&str) -> Option<String>) -> bool {
+    for key in ["FORGE_OFFLINE", "__FORGE_OFFLINE", "CARGO_NET_OFFLINE"] {
+        if let Some(val) = env(key).map(|v| v.trim().to_string()).filter(|v| !v.is_empty()) {
+            if key == "FORGE_OFFLINE" {
+                if !matches!(val.to_ascii_lowercase().as_str(), "0" | "false" | "no" | "off") {
+                    return true;
+                }
+            } else if parse_env_bool(key, &val).unwrap_or(false) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Returns `true` when `FORGE_OFFLINE`, `--offline`/`--frozen` (`__FORGE_OFFLINE`),
+/// or `CARGO_NET_OFFLINE` disables S3 remote cache access.
+pub fn is_offline() -> bool {
+    is_offline_with_env(&|k| std::env::var(k).ok())
+}
+
 /// Resolves the active S3 configuration from optional `[store.s3]` config and an
 /// environment lookup function. Returns `Ok(None)` when S3 is not configured
-/// (no bucket in config or env) or when `FORGE_OFFLINE=1` is set.
+/// (no bucket in config or env) or when offline mode is active (`FORGE_OFFLINE`,
+/// `--offline`/`--frozen`, or `CARGO_NET_OFFLINE`).
 pub fn resolve_config_with_env(
     file_cfg: Option<&S3StoreConfig>,
     env: impl Fn(&str) -> Option<String>,
 ) -> Result<Option<ResolvedS3Config>, String> {
     let nonempty = |k: &str| env(k).map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
 
-    if let Some(offline) = nonempty("FORGE_OFFLINE")
-        && parse_env_bool("FORGE_OFFLINE", &offline).unwrap_or(false)
-    {
+    if is_offline_with_env(&env) {
         return Ok(None);
     }
 
@@ -562,7 +586,7 @@ pub fn resolve_config_with_env(
     let path_style = match nonempty("FORGE_STORE_S3_PATH_STYLE") {
         Some(v) => parse_env_bool("FORGE_STORE_S3_PATH_STYLE", &v)?,
         None => file_cfg.and_then(|c| c.path_style).unwrap_or(endpoint.is_some()),
-    };
+    } || (endpoint.is_none() && bucket.contains('.'));
 
     let read_only_configured = match nonempty("FORGE_STORE_S3_READ_ONLY") {
         Some(v) => parse_env_bool("FORGE_STORE_S3_READ_ONLY", &v)?,
@@ -571,10 +595,22 @@ pub fn resolve_config_with_env(
 
     let timeout_secs = match nonempty("FORGE_STORE_S3_TIMEOUT_SECS") {
         Some(v) => match v.parse::<u64>() {
-            Ok(secs) if secs > 0 => secs.min(MAX_TIMEOUT_SECS),
-            _ => return Err(format!("invalid FORGE_STORE_S3_TIMEOUT_SECS `{v}`: expected positive integer")),
+            Ok(secs) if (1..=MAX_TIMEOUT_SECS).contains(&secs) => secs,
+            _ => {
+                return Err(format!(
+                    "invalid FORGE_STORE_S3_TIMEOUT_SECS `{v}`: expected integer between 1 and {MAX_TIMEOUT_SECS}"
+                ));
+            }
         },
-        None => file_cfg.and_then(|c| c.timeout_secs).unwrap_or(DEFAULT_TIMEOUT_SECS).clamp(1, MAX_TIMEOUT_SECS),
+        None => match file_cfg.and_then(|c| c.timeout_secs) {
+            Some(secs) if (1..=MAX_TIMEOUT_SECS).contains(&secs) => secs,
+            Some(secs) => {
+                return Err(format!(
+                    "invalid `store.s3.timeout_secs` `{secs}`: expected integer between 1 and {MAX_TIMEOUT_SECS}"
+                ));
+            }
+            None => DEFAULT_TIMEOUT_SECS,
+        },
     };
 
     // Resolve credentials without mixing FORGE_STORE_S3_* keys with an unrelated AWS_SESSION_TOKEN.
@@ -638,7 +674,12 @@ pub fn resolve_config_with_env(
 /// current process environment.
 pub fn resolve_active_config(home: &Path) -> Result<Option<ResolvedS3Config>, String> {
     let file_cfg = match store::load_trusted_config_strict(home) {
-        Ok(Some((_, cfg))) => cfg.s3,
+        Ok(Some((_, cfg))) => {
+            if let Some(why) = cfg.s3_error {
+                return Err(why);
+            }
+            cfg.s3
+        }
         Ok(None) => None,
         Err(why) => return Err(why),
     };
@@ -1218,10 +1259,6 @@ impl S3Client {
         }
     }
 
-    pub fn config(&self) -> &ResolvedS3Config {
-        &self.config
-    }
-
     pub fn is_read_only(&self) -> bool {
         self.config.is_read_only()
     }
@@ -1233,6 +1270,15 @@ impl S3Client {
     /// Executes a signed (or unsigned, when anonymous) `HEAD` against the bucket root.
     pub fn head_bucket(&self) -> Result<u16, S3Error> {
         let resp = self.request("HEAD", "", None, 4096)?;
+        Ok(resp.status)
+    }
+
+    /// Probes a synthetic missing key (`<prefix>/v2/.forge-s3-check-missing`)
+    /// via `HEAD` to confirm S3 returns HTTP 404 rather than 403 (which occurs
+    /// when `s3:ListBucket` is missing on the IAM policy).
+    pub fn head_missing_probe(&self) -> Result<u16, S3Error> {
+        let key = self.config.prefixed_key("v2/.forge-s3-check-missing");
+        let resp = self.request("HEAD", &key, None, 4096)?;
         Ok(resp.status)
     }
 
@@ -1280,7 +1326,12 @@ impl S3Client {
             return Err(S3Error::Integrity("invalid unit key or k2".into()));
         }
         let json_bytes = encode_manifest_json(k2, manifest).map_err(S3Error::Integrity)?;
-        let compressed = compress_lz4(&json_bytes).map_err(S3Error::Integrity)?;
+        let compressed = prepare_payload_for_upload(
+            "unit manifest",
+            &json_bytes,
+            MAX_MANIFEST_DECOMPRESSED,
+            MAX_MANIFEST_COMPRESSED,
+        )?;
         let wire_bytes = compressed.len() as u64;
         let key = self.config.unit_object_key(unit_key);
         let resp = self.request("PUT", &key, Some(&compressed), 4096)?;
@@ -1333,6 +1384,8 @@ impl S3Client {
     }
 
     /// Compresses `raw_bytes` with LZ4 and uploads them to S3 under `blob_sha`.
+    /// Refuses blobs exceeding [`MAX_BLOB_DECOMPRESSED`] / [`MAX_BLOB_COMPRESSED`]
+    /// so unreadable objects are never uploaded to the bucket.
     pub fn put_blob(&self, blob_sha: &str, raw_bytes: &[u8]) -> Result<u64, S3Error> {
         if self.is_read_only() {
             return Err(S3Error::TransportOrRemote("S3 remote cache is read-only".into()));
@@ -1340,7 +1393,12 @@ impl S3Client {
         if !store::valid_blob_id(blob_sha) {
             return Err(S3Error::Integrity("invalid blob digest".into()));
         }
-        let compressed = compress_lz4(raw_bytes).map_err(S3Error::Integrity)?;
+        let compressed = prepare_payload_for_upload(
+            "blob",
+            raw_bytes,
+            MAX_BLOB_DECOMPRESSED,
+            MAX_BLOB_COMPRESSED,
+        )?;
         let wire_bytes = compressed.len() as u64;
         let key = self.config.blob_object_key(blob_sha);
         let resp = self.request("PUT", &key, Some(&compressed), 4096)?;
@@ -1490,9 +1548,37 @@ impl S3Client {
     }
 }
 
+fn prepare_payload_for_upload(
+    label: &str,
+    raw_bytes: &[u8],
+    max_decompressed: usize,
+    max_compressed: u64,
+) -> Result<Vec<u8>, S3Error> {
+    if raw_bytes.len() > max_decompressed {
+        return Err(S3Error::Integrity(format!(
+            "{label} size ({} bytes) exceeds remote upload cap ({max_decompressed} bytes)",
+            raw_bytes.len()
+        )));
+    }
+    let compressed = compress_lz4(raw_bytes).map_err(S3Error::Integrity)?;
+    if compressed.len() as u64 > max_compressed {
+        return Err(S3Error::Integrity(format!(
+            "compressed {label} size ({} bytes) exceeds remote upload cap ({max_compressed} bytes)",
+            compressed.len()
+        )));
+    }
+    Ok(compressed)
+}
+
 fn format_http_error(method: &str, status: u16, body: &[u8]) -> String {
+    let hint = if status == 403 && matches!(method, "HEAD" | "GET") {
+        "; check credentials and ensure s3:ListBucket is granted so missing keys return 404"
+    } else {
+        ""
+    };
     match extract_s3_error_code(body) {
-        Some(code) => format!("S3 {method} failed with HTTP {status} ({code})"),
+        Some(code) => format!("S3 {method} failed with HTTP {status} ({code}{hint})"),
+        None if !hint.is_empty() => format!("S3 {method} failed with HTTP {status} ({})", &hint[2..]),
         None => format!("S3 {method} failed with HTTP {status}"),
     }
 }
@@ -1507,7 +1593,7 @@ pub(crate) fn build_curl_config(
     timeout_secs: u64,
     max_filesize: u64,
 ) -> Result<String, String> {
-    let connect_timeout = timeout_secs.clamp(1, 10);
+    let connect_timeout = timeout_secs.clamp(1, 15);
     let out_str = output_path
         .to_str()
         .ok_or("temporary response path is not valid UTF-8")?;
@@ -1516,7 +1602,8 @@ pub(crate) fn build_curl_config(
     cfg.push_str("silent\n");
     cfg.push_str("show-error\n");
     let _ = writeln!(cfg, "connect-timeout = {connect_timeout}");
-    let _ = writeln!(cfg, "max-time = {timeout_secs}");
+    cfg.push_str("speed-limit = 1024\n");
+    let _ = writeln!(cfg, "speed-time = {timeout_secs}");
     cfg.push_str("max-redirs = 0\n");
     if method == "HEAD" {
         cfg.push_str("head\n");
@@ -1576,28 +1663,20 @@ pub fn trip_breaker(session: Option<&Path>, reason: &str) -> bool {
 }
 
 /// Environment variables owned by the S3 remote cache (never hashed into unit
-/// cache keys and stripped from child `rustc` processes).
+/// cache keys and stripped from child `rustc` / `rustdoc` processes).
 pub const S3_ENV_PREFIX: &str = "FORGE_STORE_S3_";
-
-/// AWS credential environment variables stripped from child `rustc` processes
-/// so untrusted proc-macros / compiler plugins do not inherit S3 secrets.
-pub const AWS_CREDENTIAL_ENV: &[&str] = &[
-    "AWS_ACCESS_KEY_ID",
-    "AWS_SECRET_ACCESS_KEY",
-    "AWS_SESSION_TOKEN",
-];
 
 /// Returns `true` if `name` is an S3 remote-cache configuration variable.
 pub fn is_s3_env(name: &str) -> bool {
     name.starts_with(S3_ENV_PREFIX)
 }
 
-/// Removes S3 cache settings and AWS credentials from a child `Command` (e.g.
-/// `rustc`) without mutating the wrapper's own environment.
+/// Removes `FORGE_STORE_S3_*` settings and credentials from a child `Command`
+/// (e.g. `rustc`, `rustdoc`) without mutating the wrapper's own environment.
+///
+/// `AWS_*` variables are intentionally NOT stripped so crates reading
+/// `option_env!("AWS_*")` and `rustdoc` doctests behave identically to `cargo`.
 pub fn strip_child_env(cmd: &mut Command) {
-    for &name in AWS_CREDENTIAL_ENV {
-        cmd.env_remove(name);
-    }
     for (key, _) in std::env::vars_os() {
         if key.to_str().is_some_and(is_s3_env) {
             cmd.env_remove(key);
@@ -1814,6 +1893,19 @@ mod tests {
         assert_eq!(uri, "/my-cache/v2/blobs/ab/deadbeef.lz4");
         assert_eq!(url, "https://s3.us-east-1.amazonaws.com/my-cache/v2/blobs/ab/deadbeef.lz4");
 
+        // AWS S3 bucket with dots auto-switches to path-style to avoid TLS wildcard mismatch.
+        let aws_dotted = resolve(S3StoreConfig {
+            bucket: Some("my.dotted.cache".into()),
+            region: Some("us-east-1".into()),
+            ..Default::default()
+        });
+        assert!(aws_dotted.path_style);
+        let (https, host, uri, url) = aws_dotted.target_for_key("v2/blobs/ab/deadbeef.lz4");
+        assert!(https);
+        assert_eq!(host, "s3.us-east-1.amazonaws.com");
+        assert_eq!(uri, "/my.dotted.cache/v2/blobs/ab/deadbeef.lz4");
+        assert_eq!(url, "https://s3.us-east-1.amazonaws.com/my.dotted.cache/v2/blobs/ab/deadbeef.lz4");
+
         // Cloudflare R2 custom endpoint defaults to path-style.
         let r2 = resolve(S3StoreConfig {
             bucket: Some("forge-builds".into()),
@@ -1898,31 +1990,131 @@ timeout_secs = 45
         assert!(!dbg.contains("SUPER_SECRET_VALUE"), "{dbg}");
         assert!(!dbg.contains("AKIA_TEST"), "{dbg}");
 
-        // Plain HTTP to non-localhost is rejected unless allow_http = true.
-        assert!(
-            StoreConfig::parse("[store.s3]\nbucket = \"my-cache\"\nendpoint = \"http://minio.internal:9000\"\n")
-                .is_err()
-        );
+        // Plain HTTP to non-localhost parses cleanly into StoreConfig (without dropping [store]),
+        // is rejected at resolution time when allow_http is false, and succeeds when
+        // FORGE_STORE_S3_ALLOW_HTTP=1 is provided in the environment.
+        let http_cfg = StoreConfig::parse(
+            "[store]\npath = \"/keep-me\"\nmax_size = \"4G\"\n\n[store.s3]\nbucket = \"my-cache\"\nendpoint = \"http://minio.internal:9000\"\n",
+        )
+        .unwrap();
+        assert_eq!(http_cfg.path.as_deref(), Some("/keep-me"));
+        assert_eq!(http_cfg.max_size, Some(4_000_000_000));
+        assert!(http_cfg.s3_error.is_none());
+        assert!(http_cfg.s3.is_some());
+        assert!(resolve_config_with_env(http_cfg.s3.as_ref(), |_| None).is_err());
+        let http_with_env = resolve_config_with_env(http_cfg.s3.as_ref(), |k| {
+            (k == "FORGE_STORE_S3_ALLOW_HTTP").then(|| "1".to_string())
+        })
+        .unwrap()
+        .unwrap();
+        assert_eq!(http_with_env.endpoint_raw.as_deref(), Some("http://minio.internal:9000"));
         assert!(
             StoreConfig::parse(
                 "[store.s3]\nbucket = \"my-cache\"\nendpoint = \"http://minio.internal:9000\"\nallow_http = true\n"
             )
             .is_ok()
         );
-        // Plain HTTP to localhost / 127.0.0.1 / [::1] is allowed for local dev/testing.
-        for local in ["http://localhost:9000", "http://127.0.0.1:9000", "http://[::1]:9000"] {
-            assert!(
-                StoreConfig::parse(&format!("[store.s3]\nbucket = \"my-cache\"\nendpoint = \"{local}\"\n")).is_ok(),
-                "{local}"
-            );
+        // Plain HTTP to localhost / 127.0.0.1 / [::1] / [0:0:0:0:0:0:0:1] is allowed for local dev/testing.
+        for local in [
+            "http://localhost:9000",
+            "http://127.0.0.1:9000",
+            "http://[::1]:9000",
+            "http://[0:0:0:0:0:0:0:1]:9000",
+        ] {
+            let parsed = StoreConfig::parse(&format!("[store.s3]\nbucket = \"my-cache\"\nendpoint = \"{local}\"\n")).unwrap();
+            assert!(parsed.s3_error.is_none(), "{local}");
+            assert!(resolve_config_with_env(parsed.s3.as_ref(), |_| None).is_ok(), "{local}");
         }
 
-        // Embedded secrets in config.toml are strictly rejected.
+        // Embedded secrets and invalid [store.s3] fields are isolated into `s3_error`
+        // without dropping `[store]` (`path`, `projects`, `max_size`).
         for key in ["access_key_id", "secret_access_key", "session_token", "aws_secret_access_key"] {
-            let bad = format!("[store.s3]\nbucket = \"my-cache\"\n{key} = \"nope\"\n");
-            let err = StoreConfig::parse(&bad).unwrap_err();
+            let bad = format!(
+                "[store]\npath = \"/my-store\"\nmax_size = \"2G\"\n\n[store.projects]\n\"/proj\" = \"/proj-store\"\n\n[store.s3]\nbucket = \"my-cache\"\n{key} = \"nope\"\n"
+            );
+            let parsed = StoreConfig::parse(&bad).unwrap();
+            assert_eq!(parsed.path.as_deref(), Some("/my-store"));
+            assert_eq!(parsed.max_size, Some(2_000_000_000));
+            assert_eq!(parsed.projects.get("/proj").map(String::as_str), Some("/proj-store"));
+            assert!(parsed.s3.is_none());
+            let err = parsed.s3_error.as_deref().expect("s3_error should be set");
             assert!(err.contains("not allowed in config.toml"), "{key}: {err}");
         }
+        let non_table_s3 = StoreConfig::parse("[store]\npath = \"/ok\"\ns3 = \"bad\"\n").unwrap();
+        assert_eq!(non_table_s3.path.as_deref(), Some("/ok"));
+        assert!(non_table_s3.s3.is_none());
+        assert!(non_table_s3.s3_error.as_deref().unwrap().contains("must be a table"));
+
+        // Endpoint validation: reject `/./`, `/.`, `/../`, and invalid IPv6 literals.
+        for bad_ep in [
+            "https://example.com/./bucket",
+            "https://example.com/.",
+            "https://example.com/a/./b",
+            "https://example.com/a/../b",
+            "http://[not-ipv6]:9000",
+            "http://[]:9000",
+            "http://[::1::2]:9000",
+            "http://[::1%25eth0]:9000",
+            "http://[2001:db8::1]:9000", // non-loopback IPv6 HTTP without allow_http
+        ] {
+            assert!(parse_endpoint(bad_ep, false).is_err(), "expected rejection for `{bad_ep}`");
+        }
+        assert!(parse_endpoint("https://[2001:db8::1]:9000/s3", false).is_ok());
+
+        // timeout_secs: reject 0 and > 600 instead of silently clamping; accept 1 and 600.
+        for bad_timeout in ["0", "601", "-5"] {
+            let parsed = StoreConfig::parse(&format!(
+                "[store.s3]\nbucket = \"my-cache\"\ntimeout_secs = {bad_timeout}\n"
+            ))
+            .unwrap();
+            assert!(parsed.s3.is_none(), "{bad_timeout}");
+            assert!(parsed.s3_error.is_some(), "{bad_timeout}");
+        }
+        for bad_env_timeout in ["0", "601", "abc"] {
+            let err = resolve_config_with_env(None, |k| match k {
+                "FORGE_STORE_S3_BUCKET" => Some("my-cache".into()),
+                "FORGE_STORE_S3_TIMEOUT_SECS" => Some(bad_env_timeout.into()),
+                _ => None,
+            })
+            .unwrap_err();
+            assert!(err.contains("FORGE_STORE_S3_TIMEOUT_SECS"), "{bad_env_timeout}: {err}");
+        }
+        for ok_timeout in [1u64, 600] {
+            let resolved = resolve_config_with_env(None, |k| match k {
+                "FORGE_STORE_S3_BUCKET" => Some("my-cache".into()),
+                "FORGE_STORE_S3_TIMEOUT_SECS" => Some(ok_timeout.to_string()),
+                _ => None,
+            })
+            .unwrap()
+            .unwrap();
+            assert_eq!(resolved.timeout_secs, ok_timeout);
+        }
+
+        // Offline env vars (FORGE_OFFLINE, __FORGE_OFFLINE, CARGO_NET_OFFLINE) disable S3 cleanly.
+        let valid_s3 = S3StoreConfig { bucket: Some("my-cache".into()), ..Default::default() };
+        for (var, val) in [
+            ("FORGE_OFFLINE", "1"),
+            ("__FORGE_OFFLINE", "1"),
+            ("CARGO_NET_OFFLINE", "true"),
+            ("CARGO_NET_OFFLINE", "1"),
+        ] {
+            assert!(
+                resolve_config_with_env(Some(&valid_s3), |k| (k == var).then(|| val.to_string()))
+                    .unwrap()
+                    .is_none(),
+                "{var}={val} must disable S3"
+            );
+        }
+        assert!(
+            resolve_config_with_env(Some(&valid_s3), |k| (k == "CARGO_NET_OFFLINE").then(|| "false".to_string()))
+                .unwrap()
+                .is_some()
+        );
+
+        // Oversized upload payloads are rejected before reaching S3.
+        assert!(prepare_payload_for_upload("blob", &[0u8; 65], 64, 1024).is_err());
+        assert!(prepare_payload_for_upload("blob", b"0123456789abcdef", 64, 8).is_err());
+        assert!(prepare_payload_for_upload("blob", b"hello", 64, 64).is_ok());
 
         // Invalid bucket names are rejected.
         for bad_bucket in ["ab", "UPPER", "has/slash", "has..dots", "-leading", "trailing-"] {
@@ -1954,9 +2146,25 @@ timeout_secs = 45
             4096,
         )
         .unwrap();
+        assert!(cfg.contains("connect-timeout = 15"), "{cfg}");
+        assert!(cfg.contains("speed-limit = 1024"), "{cfg}");
+        assert!(cfg.contains("speed-time = 30"), "{cfg}");
+        assert!(!cfg.contains("max-time"), "{cfg}");
         assert!(cfg.contains("header = \"Expect:\""));
         assert!(cfg.contains("max-redirs = 0"));
         assert!(cfg.contains("authorization: AWS4-HMAC-SHA256 SecretSig"));
+        let short_cfg = build_curl_config(
+            "GET",
+            "https://example.com/x",
+            &[],
+            Path::new("/tmp/resp.bin"),
+            None,
+            5,
+            4096,
+        )
+        .unwrap();
+        assert!(short_cfg.contains("connect-timeout = 5"), "{short_cfg}");
+        assert!(short_cfg.contains("speed-time = 5"), "{short_cfg}");
         // Reject CRLF injection into headers.
         assert!(
             build_curl_config(
