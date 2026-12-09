@@ -1044,6 +1044,45 @@ fn merge_keeps_a_body_when_the_earlier_duplicate_has_none() {
     assert_eq!(m.decls.home[id.index()], crate::HOME_SHARED);
 }
 
+/// The module that brings the only body need not share the earlier
+/// declaration's linkage: `export` next to `hidden`, or a strong reference
+/// next to a weak definition, still name one symbol.
+#[test]
+fn merge_keeps_a_body_across_linkages() {
+    use crate::parse::parse_module;
+    for first in ["export", "weak", "hidden"] {
+        for second in ["export", "weak", "hidden"] {
+            let decl = parse_module(&format!("decl @f() -> i64 {first}\n")).unwrap();
+            let body = parse_module(&format!(
+                "func @f() -> i64 {second} target_features \"avx2\" {{\nblock0:\n  v0 = iconst.i64 7\n  return v0\n}}\n"
+            ))
+            .unwrap();
+            let m = crate::merge_modules(vec![decl, body]);
+            let id = m.decls.func_by_name("f").unwrap();
+            assert!(m.body(id).is_some(), "{first} then {second}: the only body was dropped");
+            assert_eq!(m.decls.home[id.index()], 1, "{first} then {second}: home must name the body");
+            assert_eq!(m.decls.func(id).target_features(), &["avx2"], "{first} then {second}: features");
+            crate::verify::verify_module(&m).unwrap();
+        }
+    }
+
+    // `export` decl + `weak` body and `weak` body + `export` decl must both
+    // keep the body and resolve to `export` linkage.
+    let export_decl = || parse_module("decl @f() -> i64 export\n").unwrap();
+    let weak_body =
+        || parse_module("func @f() -> i64 weak {\nblock0:\n  v0 = iconst.i64 7\n  return v0\n}\n").unwrap();
+    let decl_then_body = crate::merge_modules(vec![export_decl(), weak_body()]);
+    let body_then_decl = crate::merge_modules(vec![weak_body(), export_decl()]);
+    let id1 = decl_then_body.decls.func_by_name("f").unwrap();
+    let id2 = body_then_decl.decls.func_by_name("f").unwrap();
+    assert!(decl_then_body.body(id1).is_some());
+    assert!(body_then_decl.body(id2).is_some());
+    assert_eq!(decl_then_body.decls.func(id1).linkage, Linkage::Export);
+    assert_eq!(body_then_decl.decls.func(id2).linkage, Linkage::Export);
+    crate::verify::verify_module(&decl_then_body).unwrap();
+    crate::verify::verify_module(&body_then_decl).unwrap();
+}
+
 #[test]
 fn heap_promoted_survives_the_text_format_without_pre_opt() {
     let mut decls = ModuleDecls::default();
