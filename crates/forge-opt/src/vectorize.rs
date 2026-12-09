@@ -1450,6 +1450,22 @@ fn analyze(f: &Function, cfg: &Cfg, chain: &[Block]) -> Option<Plan> {
     let rev = an.rev;
     accesses.retain(|&(i, st)| st || kinds.contains_key(&f.first_result(i)));
     let uf = if an.nvec <= MAX_VEC_FOR_UF2 { 2 } else { 1 };
+    // A v128 part after the first is at `offset + 16` (the parts of a
+    // reversed load go down from `offset - (16 - W/8)`): an i32 offset that
+    // close to its bounds would wrap to an unrelated address.
+    let last = 16 * (uf as i32 - 1);
+    for &(i, _) in &accesses {
+        let offset = match *f.inst(i) {
+            InstData::Load { offset, .. } | InstData::Store { offset, .. } => offset,
+            _ => unreachable!(),
+        };
+        let fits = if rev.contains(&i) {
+            offset.checked_sub(last + (16 - (w / 8) as i32))
+        } else {
+            offset.checked_add(last)
+        };
+        fits?;
+    }
     let min_len = 16u64 * uf as u64;
     let entry_args: Option<SmallVec<[Value; 8]>> = match entries[..] {
         [(t, e)] => Some(f.list(edge(f, t, e as usize).args).iter().map(|&v| f.resolve(v)).collect()),
@@ -1908,6 +1924,16 @@ fn analyze_grouped(
     }
 
     let uf = if exprs.len() <= MAX_VEC_FOR_UF2 { 2 } else { 1 };
+    // The second v128 part of a grouped access is at `offset + 16`.
+    let last = 16 * (uf as i32 - 1);
+    let group_insts = store_groups.iter().map(|(s, _, _)| s[0]).chain(load_groups.iter().map(|l| l[0]));
+    for i in group_insts {
+        let offset = match *f.inst(i) {
+            InstData::Load { offset, .. } | InstData::Store { offset, .. } => offset,
+            _ => unreachable!(),
+        };
+        offset.checked_add(last)?;
+    }
     let min_len = 16u64 * uf as u64;
     let entry_args: Option<SmallVec<[Value; 8]>> = match entries[..] {
         [(t, e)] => Some(f.list(edge(f, t, e as usize).args).iter().map(|&v| f.resolve(v)).collect()),
@@ -4750,5 +4776,101 @@ block6:
                 }
             }
         }
+    }
+
+    #[test]
+    fn a_forward_access_offset_near_i32_max_stays_scalar() {
+        // The second v128 part is at `offset + 16`: an i32 offset that close
+        // to its maximum cannot name it without wrapping.
+        let source = r#"
+func @kernel(i64, i64, i64) local {
+block0(dst: i64, src: i64, n: i64):
+  zero = iconst.i64 0
+  jump block1(zero)
+block1(i: i64):
+  go = icmp ult i, n
+  brif go, block2, block3
+block2:
+  shift = iconst.i64 2
+  offset = ishl i, shift
+  from = iadd src, offset
+  to = iadd dst, offset
+  x = load.i32 notrap from
+  store notrap x, to+2147483647
+  one = iconst.i64 1
+  next = iadd i, one
+  jump block1(next)
+block3:
+  return
+}
+"#;
+        assert!(!vectorize_kernel(source).2);
+        // The same loop with a plain offset still vectorizes.
+        assert!(vectorize_kernel(&source.replace("to+2147483647", "to")).2);
+    }
+
+    #[test]
+    fn a_reversed_load_offset_near_i32_min_stays_scalar() {
+        // A reversed load's first part is already at `offset - (16 - 4)`.
+        let source = r#"
+func @kernel(i64, i64, i64) local {
+block0(dst: i64, src: i64, n: i64):
+  zero = iconst.i64 0
+  jump block1(zero)
+block1(i: i64):
+  go = icmp ult i, n
+  brif go, block2, block3
+block2:
+  shift = iconst.i64 2
+  offset = ishl i, shift
+  from = isub src, offset
+  to = iadd dst, offset
+  x = load.i32 notrap from-2147483643
+  store notrap x, to
+  one = iconst.i64 1
+  next = iadd i, one
+  jump block1(next)
+block3:
+  return
+}
+"#;
+        assert!(!vectorize_kernel(source).2);
+        assert!(vectorize_kernel(&source.replace("from-2147483643", "from")).2);
+    }
+
+    #[test]
+    fn a_grouped_store_offset_near_i32_max_stays_scalar() {
+        // Grouped stores emit their second v128 at `offset + 16` too.
+        let source = r#"
+data @mem local data align 16 zero 1024
+func @kernel(i64, i64, i64, i32, i32) local {
+block0(dst: i64, src: i64, n: i64, a: i32, b: i32):
+  zero = iconst.i64 0
+  jump block1(zero)
+block1(i: i64):
+  go = icmp ult i, n
+  brif go, block2, block3
+block2:
+  three = iconst.i64 3
+  off = ishl i, three
+  pd = iadd dst, off
+  ps = iadd src, off
+  s0 = load.i32 ps
+  s1 = load.i32 ps+4
+  r0 = iadd s0, a
+  r1 = iadd s1, b
+  four = iconst.i64 4
+  pd2 = iadd pd, four
+  store r0, pd+2147483647
+  store r1, pd2+2147483647
+  one = iconst.i64 1
+  next = iadd i, one
+  jump block1(next)
+block3:
+  return
+}
+"#;
+        assert!(!vectorize_kernel(source).2);
+        assert!(vectorize_kernel(&source.replace("+2147483647", "")).2);
     }
 }
