@@ -811,6 +811,18 @@ fn cases() -> Vec<Case> {
     t.c(MInst::Mul1 { signed: false, sz: Q, rm: rdi }, "mul rdi");
     t.c(MInst::Mul1 { signed: true, sz: L, rm: rbx }, "imul ebx");
     t.c(MInst::Mul1 { signed: false, sz: Q, rm: r15 }, "mul r15");
+    // 8-bit mul/div use F6 /n (a different instruction than F7 /n) and need
+    // a REX prefix for spl/bpl/sil/dil; a word operand needs the 0x66 prefix.
+    t.c(MInst::Div { signed: false, sz: B, rm: rcx }, "div cl");
+    t.c(MInst::Div { signed: true, sz: B, rm: rax }, "idiv al");
+    t.c(MInst::Div { signed: false, sz: B, rm: rsp }, "div spl");
+    t.c(MInst::Div { signed: true, sz: B, rm: r9 }, "idiv r9b");
+    t.c(MInst::Div { signed: false, sz: W, rm: rdx }, "div dx");
+    t.c(MInst::Div { signed: true, sz: W, rm: r10 }, "idiv r10w");
+    t.c(MInst::Mul1 { signed: false, sz: B, rm: rbx }, "mul bl");
+    t.c(MInst::Mul1 { signed: true, sz: B, rm: rsi }, "imul sil");
+    t.c(MInst::Mul1 { signed: false, sz: W, rm: rax }, "mul ax");
+    t.c(MInst::Mul1 { signed: true, sz: W, rm: r9 }, "imul r9w");
 
     let bit = |op, sz, rd, rn| MInst::Bit { op, sz, rd, rn };
     t.c(bit(BitOp::Popcnt, Q, rax, rcx), "popcnt rax, rcx");

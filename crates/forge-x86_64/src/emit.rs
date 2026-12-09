@@ -4596,8 +4596,16 @@ impl Emitter<'_> {
                 }
                 self.b(0x99);
             }
-            MInst::Div { signed, sz, rm } => enc::rr(self.code, 0, sz == Sz::Q, 0xF7, if signed { 7 } else { 6 }, h(rm), 0),
-            MInst::Mul1 { signed, sz, rm } => enc::rr(self.code, 0, sz == Sz::Q, 0xF7, if signed { 5 } else { 4 }, h(rm), 0),
+            MInst::Div { signed, sz, rm } => {
+                // F6 /n is the 8-bit form (a byte operand may need a REX prefix);
+                // a word operand needs the 0x66 operand-size prefix.
+                let (opc, byte) = if sz == Sz::B { (0xF6, 2) } else { (0xF7, 0) };
+                enc::rr(self.code, if sz == Sz::W { 0x66 } else { 0 }, sz == Sz::Q, opc, if signed { 7 } else { 6 }, h(rm), byte);
+            }
+            MInst::Mul1 { signed, sz, rm } => {
+                let (opc, byte) = if sz == Sz::B { (0xF6, 2) } else { (0xF7, 0) };
+                enc::rr(self.code, if sz == Sz::W { 0x66 } else { 0 }, sz == Sz::Q, opc, if signed { 5 } else { 4 }, h(rm), byte);
+            }
             MInst::Bit { op, sz, rd, rn } => {
                 let (d, n) = (h(rd), h(rn));
                 let w = sz == Sz::Q;
