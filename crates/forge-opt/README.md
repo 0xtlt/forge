@@ -410,7 +410,7 @@ FORGE_FUZZ_SEEDS=20000 CARGO_TARGET_DIR=target-opt cargo test --release -p forge
   comparing results, the log of external calls (including memory passed to
   them) and final global/heap memory. Runs whose original execution hits
   undefined behaviour are skipped.
-* `magic.rs`: exhaustive i8/i16 checks of the division magic numbers.
+* `magic.rs`: exhaustive i8 checks, sampled i16/i32 checks of the division magic numbers.
 * `tests_vec.rs`: differential fuzzing of the vectorizers with generated
   kernels: loops (element types i8..f64, index or pointer inductions,
   `ult`/`slt`/`ne` exits, selects, reductions, refused ops) and
