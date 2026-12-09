@@ -789,8 +789,18 @@ fn emit_call<'tcx>(
 ) -> SmallVec<[Value; 2]> {
     let inst = match target {
         CallTarget::Direct(id) if !fn_abi.c_variadic => {
-            let rets: SmallVec<[Type; 2]> = fx.mcx.module.decls.func(id).sig.returns.iter().map(|r| r.ty).collect();
-            fx.bcx.call(id, args, &rets)
+            let want = sig_from_fn_abi(fx.tcx, fn_abi);
+            if fx.mcx.module.decls.func(id).sig == want {
+                let rets: SmallVec<[Type; 2]> = want.returns.iter().map(|r| r.ty).collect();
+                fx.bcx.call(id, args, &rets)
+            } else {
+                // The symbol was first declared with another signature (two
+                // clashing extern declarations in one CGU): call it through
+                // its address, with this call site signature.
+                let sig = fx.bcx.func.import_signature(want);
+                let addr = fx.symbol_addr(IrSym::Func(id));
+                fx.bcx.call_indirect(sig, addr, args)
+            }
         }
         CallTarget::Direct(id) => {
             let sig = sig_from_fn_abi(fx.tcx, fn_abi);
