@@ -4344,3 +4344,126 @@ fn v256_functions_return_unsupported() {
     let err = lower_sig(&Signature::new(&[Type::V256], &[])).unwrap_err();
     assert!(matches!(err, forge_codegen::CodegenError::Unsupported(_)));
 }
+
+/// `(priority, function name)` of every WASM_INIT_FUNCS entry of an object.
+fn linking_init_funcs(bytes: &[u8]) -> Vec<(u32, String)> {
+    // Function symbol names by symbol index (empty for other symbols).
+    let mut funcs: Vec<Option<String>> = Vec::new();
+    let mut inits: Vec<(u32, u32)> = Vec::new();
+    let (_, linking) = custom_section_payloads(bytes)
+        .into_iter()
+        .find(|(name, _)| name == "linking")
+        .expect("missing linking section");
+    let mut j = 0;
+    assert_eq!(read_uleb(&linking, &mut j), 2);
+    while j < linking.len() {
+        let sub = linking[j];
+        j += 1;
+        let sublen = read_uleb(&linking, &mut j) as usize;
+        let subend = j + sublen;
+        if sub == 8 {
+            let count = read_uleb(&linking, &mut j);
+            for _ in 0..count {
+                let kind = linking[j];
+                j += 1;
+                let flags = read_uleb(&linking, &mut j);
+                match kind {
+                    0 | 2 | 5 => {
+                        let _idx = read_uleb(&linking, &mut j);
+                        let is_undef = (flags & 0x10) != 0;
+                        let explicit = (flags & 0x40) != 0;
+                        let name = if !is_undef || explicit {
+                            let nlen = read_uleb(&linking, &mut j) as usize;
+                            let name = std::str::from_utf8(&linking[j..j + nlen]).unwrap().to_string();
+                            j += nlen;
+                            Some(name)
+                        } else {
+                            None
+                        };
+                        funcs.push(if kind == 0 { name } else { None });
+                    }
+                    1 => {
+                        let nlen = read_uleb(&linking, &mut j) as usize;
+                        j += nlen;
+                        if (flags & 0x10) == 0 {
+                            let _seg = read_uleb(&linking, &mut j);
+                            let _off = read_uleb(&linking, &mut j);
+                            let _size = read_uleb(&linking, &mut j);
+                        }
+                        funcs.push(None);
+                    }
+                    other => panic!("unexpected symtab kind {other}"),
+                }
+            }
+        } else if sub == 6 {
+            let count = read_uleb(&linking, &mut j);
+            for _ in 0..count {
+                let priority = read_uleb(&linking, &mut j);
+                let sym = read_uleb(&linking, &mut j);
+                inits.push((priority, sym));
+            }
+        }
+        j = subend;
+    }
+    inits
+        .into_iter()
+        .map(|(priority, sym)| {
+            let name = funcs[sym as usize].clone().expect("init func is not a named function symbol");
+            (priority, name)
+        })
+        .collect()
+}
+
+#[test]
+fn init_array_entries_are_recorded_as_init_funcs() {
+    // `wasm-ld` builds `__wasm_call_ctors` from WASM_INIT_FUNCS, not from the
+    // `.init_array` data, so every entry must be listed with its priority.
+    let ir = r#"ptr32
+data @ia0 local rodata align 4 = "\00\00\00\00" reloc 0 @first used section ".init_array"
+data @ia1 local rodata align 4 = "\00\00\00\00" reloc 0 @second used section ".init_array.200"
+func @first() -> i32 export {
+block0:
+  a = iconst.i32 1
+  return a
+}
+func @second() -> i32 export {
+block0:
+  b = iconst.i32 2
+  return b
+}
+"#;
+    let m = forge_ir::parse::parse_module(ir).unwrap();
+    let obj = compile_wasm_module(&m);
+    assert_eq!(linking_init_funcs(&obj), vec![(65535, "first".to_string()), (200, "second".to_string())]);
+}
+
+#[test]
+fn runtime_init_array_entries_run_from_call_ctors() {
+    let ir = r#"
+data @init_fn local rodata align 4 = "\00\00\00\00" reloc 0 @set_it used section ".init_array"
+data @flag local data align 4 = "\00\00\00\00"
+func @set_it() local {
+block0:
+  one = iconst.i32 7
+  p = symbol_addr @flag
+  store one, p
+  return
+}
+func @flag_addr() -> i32 export {
+block0:
+  p = symbol_addr @flag
+  return p
+}
+"#;
+    run_in_node(
+        "init-array",
+        ir,
+        r#"
+        assert.equal(typeof e.__wasm_call_ctors, "function");
+        const at = e.flag_addr();
+        assert.equal(memory.getInt32(at, true), 0);
+        e.__wasm_call_ctors();
+        assert.equal(memory.getInt32(at, true), 7);
+    "#,
+    );
+}
