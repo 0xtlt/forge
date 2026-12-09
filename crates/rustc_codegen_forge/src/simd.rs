@@ -3028,11 +3028,13 @@ fn lane_binop(fx: &mut FunctionCx<'_, '_, '_>, kind: &str, ty: Type, a: Value, b
 }
 
 /// Leaf 1 `ecx` feature bits kept by `codegen_cpuid`:
-/// bit 23 = POPCNT, bit 25 = AES-NI.
-const X86_CPUID_LEAF1_ECX_KEEP: u32 = (1 << 23) | (1 << 25);
+/// bit 0 = SSE3, bit 1 = PCLMULQDQ, bit 9 = SSSE3, bit 19 = SSE4.1,
+/// bit 20 = SSE4.2, bit 23 = POPCNT, bit 25 = AES-NI.
+const X86_CPUID_LEAF1_ECX_KEEP: u32 =
+    (1 << 0) | (1 << 1) | (1 << 9) | (1 << 19) | (1 << 20) | (1 << 23) | (1 << 25);
 /// Leaf 7 subleaf 0 `ebx` feature bits kept by `codegen_cpuid`:
-/// bit 29 = SHA-NI (both SHA-1 and SHA-256 instructions are lowered natively).
-const X86_CPUID_LEAF7_SUB0_EBX_KEEP: u32 = 1 << 29;
+/// bit 3 = BMI1, bit 8 = BMI2, bit 29 = SHA-NI.
+const X86_CPUID_LEAF7_SUB0_EBX_KEEP: u32 = (1 << 3) | (1 << 8) | (1 << 29);
 /// Leaf 0x8000_0001 `ecx` feature bits kept by `codegen_cpuid`:
 /// bit 5 = LZCNT.
 const X86_CPUID_EXT1_ECX_KEEP: u32 = 1 << 5;
@@ -3042,14 +3044,15 @@ const X86_CPUID_EXT1_ECX_KEEP: u32 = 1 << 5;
 /// register out): the `cpuid` instruction, so vendor, family and cache data
 /// are the CPU's. The feature bits are another matter: code behind run-time
 /// detection (`is_x86_feature_detected!`, memchr's dispatch) is compiled by
-/// Forge, which has no 256-bit vectors and emulates few `llvm.x86.*`
-/// intrinsics (see `codegen_x86_intrinsic_call`), so the features that code
-/// would need are reported absent, as a hypervisor masks them:
+/// Forge, which exposes only 128-bit and scalar extensions lowered natively
+/// (see `codegen_x86_intrinsic_call`), while hiding wider/unimplemented
+/// features as a hypervisor masks them:
 ///
-/// * leaf 1: `ecx` keeps POPCNT and AES-NI only (SSE3..SSE4.2, AVX,
-///   XSAVE/OSXSAVE, ... are hidden; `edx`, the x86-64 baseline, is untouched);
-/// * leaf 7: subleaf 0 `ebx` keeps SHA-NI only (AVX2, BMI, AVX-512, VAES,
-///   subleaf 1+, ... are hidden);
+/// * leaf 1: `ecx` keeps SSE3, PCLMULQDQ, SSSE3, SSE4.1, SSE4.2, POPCNT, and
+///   AES-NI (FMA, XSAVE/OSXSAVE, AVX, F16C, RDRAND, ... are hidden; `edx`,
+///   the x86-64 baseline, is untouched);
+/// * leaf 7: subleaf 0 `ebx` keeps BMI1, BMI2, and SHA-NI (AVX2, AVX-512*,
+///   VAES, VPCLMULQDQ, GFNI, subleaf 1+ SHA-512/SM3/SM4, ... are hidden);
 /// * leaf 0x8000_0001: `ecx` keeps LZCNT only.
 ///
 /// Returns false, having written nothing, for another operand shape.
@@ -3155,7 +3158,25 @@ fn x86_sys_call(fx: &mut FunctionCx<'_, '_, '_>, name: &str, ops: &str, args: &[
 }
 
 fn x86_cpuid_kept_feature(name: &str) -> bool {
-    matches!(name, "tsc" | "mmx" | "fxsr" | "sse" | "sse2" | "popcnt" | "aes" | "sha" | "lzcnt")
+    matches!(
+        name,
+        "tsc"
+            | "mmx"
+            | "fxsr"
+            | "sse"
+            | "sse2"
+            | "sse3"
+            | "pclmulqdq"
+            | "ssse3"
+            | "sse4_1"
+            | "sse4_2"
+            | "popcnt"
+            | "aes"
+            | "bmi1"
+            | "bmi2"
+            | "sha"
+            | "lzcnt"
+    )
 }
 
 fn x86_std_detect_kept_mask<'tcx>(tcx: rustc_middle::ty::TyCtxt<'tcx>, detect_mod: rustc_hir::def_id::DefId) -> Option<u128> {
@@ -5711,31 +5732,33 @@ mod x86_cpuid_tests {
     }
 
     #[test]
-    fn cpuid_masks_keep_aes_sha_popcnt_lzcnt_and_hide_unsupported() {
+    fn cpuid_masks_keep_phase1_and_hide_unsupported() {
         let all = [u32::MAX; 4];
 
         // Leaf 0 (max leaf / vendor) and brand leaves are untouched.
         assert_eq!(mask_cpuid(0, 0, all), all);
         assert_eq!(mask_cpuid(0x8000_0002, 0, all), all);
 
-        // Leaf 1: ecx keeps POPCNT (bit 23) and AES-NI (bit 25) only; edx untouched.
+        // Leaf 1: ecx keeps SSE3 (0), PCLMULQDQ (1), SSSE3 (9), SSE4.1 (19),
+        // SSE4.2 (20), POPCNT (23), AES-NI (25); edx untouched.
         let l1 = mask_cpuid(1, 0, all);
+        let expected_l1_ecx = (1 << 0) | (1 << 1) | (1 << 9) | (1 << 19) | (1 << 20) | (1 << 23) | (1 << 25);
         assert_eq!(l1[0], u32::MAX);
         assert_eq!(l1[1], u32::MAX);
-        assert_eq!(l1[2], (1 << 23) | (1 << 25));
+        assert_eq!(l1[2], expected_l1_ecx);
         assert_eq!(l1[3], u32::MAX);
-        // SSE3 (0), PCLMULQDQ (1), SSSE3 (9), FMA (12), SSE4.1 (19), SSE4.2 (20),
-        // XSAVE (26), OSXSAVE (27), AVX (28), F16C (29), RDRAND (30) remain masked.
-        for bit in [0u32, 1, 9, 12, 19, 20, 26, 27, 28, 29, 30] {
+        // FMA (12), XSAVE (26), OSXSAVE (27), AVX (28), F16C (29), RDRAND (30) remain masked.
+        for bit in [12u32, 26, 27, 28, 29, 30] {
             assert_eq!(l1[2] & (1 << bit), 0, "leaf 1 ecx bit {bit} must be masked");
         }
 
-        // Leaf 7 subleaf 0: ebx keeps SHA-NI (bit 29) only; eax/ecx/edx zeroed.
+        // Leaf 7 subleaf 0: ebx keeps BMI1 (3), BMI2 (8), SHA-NI (29); eax/ecx/edx zeroed.
         let l7_0 = mask_cpuid(7, 0, all);
-        assert_eq!(l7_0, [0, 1 << 29, 0, 0]);
-        // BMI1 (3), AVX2 (5), BMI2 (8), AVX-512F (16), AVX-512DQ (17), RDSEED (18),
-        // ADX (19), AVX-512IFMA (21), AVX-512CD (28), AVX-512BW (30), AVX-512VL (31) masked.
-        for bit in [3u32, 5, 8, 16, 17, 18, 19, 21, 28, 30, 31] {
+        let expected_l7_ebx = (1 << 3) | (1 << 8) | (1 << 29);
+        assert_eq!(l7_0, [0, expected_l7_ebx, 0, 0]);
+        // AVX2 (5), AVX-512F (16), AVX-512DQ (17), RDSEED (18), ADX (19),
+        // AVX-512IFMA (21), AVX-512CD (28), AVX-512BW (30), AVX-512VL (31) remain masked.
+        for bit in [5u32, 16, 17, 18, 19, 21, 28, 30, 31] {
             assert_eq!(l7_0[1] & (1 << bit), 0, "leaf 7 subleaf 0 ebx bit {bit} must be masked");
         }
 
@@ -5750,15 +5773,27 @@ mod x86_cpuid_tests {
 
     #[test]
     fn std_detect_kept_features_match_cpuid_masks() {
-        for kept in ["tsc", "mmx", "fxsr", "sse", "sse2", "popcnt", "aes", "sha", "lzcnt"] {
-            assert!(x86_cpuid_kept_feature(kept), "{kept} should be kept");
-        }
-        for masked in [
+        for kept in [
+            "tsc",
+            "mmx",
+            "fxsr",
+            "sse",
+            "sse2",
             "sse3",
+            "pclmulqdq",
             "ssse3",
             "sse4_1",
             "sse4_2",
-            "pclmulqdq",
+            "popcnt",
+            "aes",
+            "bmi1",
+            "bmi2",
+            "sha",
+            "lzcnt",
+        ] {
+            assert!(x86_cpuid_kept_feature(kept), "{kept} should be kept");
+        }
+        for masked in [
             "avx",
             "avx2",
             "avx512f",
@@ -5767,11 +5802,10 @@ mod x86_cpuid_tests {
             "avx512vl",
             "vaes",
             "vpclmulqdq",
+            "gfni",
             "sha512",
             "sm3",
             "sm4",
-            "bmi1",
-            "bmi2",
             "fma",
             "f16c",
             "rdrand",
