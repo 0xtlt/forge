@@ -9149,4 +9149,83 @@ block3:
             "pure x86 backend intrinsic must be summarized as no_write"
         );
     }
+
+    /// A guarded loop keeps its exit test in every copy; a prior audit found
+    /// the copies charged as if the test folded away.
+    #[test]
+    fn copies_cost_charges_a_guarded_loops_kept_exit_test() {
+        let m = parse_module(
+            r#"
+func @fill(i64, i64, i64) -> i64 local {
+block0(ptr: i64, raw_n: i64, v: i64):
+  z = iconst.i64 0
+  one = iconst.i64 1
+  eight = iconst.i64 8
+  n = umin raw_n, eight
+  jump block1(z)
+block1(i: i64):
+  c = icmp ult i, n
+  brif c, block2, block3
+block2:
+  store v, ptr
+  i2 = iadd i, one
+  jump block1(i2)
+block3:
+  return z
+}
+"#,
+        )
+        .unwrap();
+        verify_module(&m).unwrap();
+        let f = m.body(m.decls.func_by_name("fill").unwrap()).unwrap();
+        let lim = crate::unroll::limits(OptLevel::O3);
+        let unrolled = crate::unroll::copies_cost(f, &m.decls, OptLevel::O3, &lim, inst_cost);
+        assert_eq!(unrolled.len(), 1, "{unrolled:?}");
+        let charged = unrolled_cost(&unrolled, |_| true);
+        let mut work = f.clone();
+        let before = inline_cost(&work);
+        crate::unroll::run(&mut work, &PassCtx { decls: &m.decls, level: OptLevel::O3, attrs: None });
+        forge_ir::verify::verify_function(&work, Some(&m.decls)).unwrap();
+        let actual = inline_cost(&work) - before;
+        assert!(charged >= actual, "charged {charged} ({unrolled:?}), unroll added {actual}");
+    }
+
+    /// The last copy is the header alone; its kept instructions are charged
+    /// too (a prior audit found them omitted).
+    #[test]
+    fn copies_cost_charges_the_last_header_copy() {
+        let m = parse_module(
+            r#"
+decl @sink(i64) import nounwind
+func @hdr(i64) -> i64 local {
+block0(p: i64):
+  z = iconst.i64 0
+  one = iconst.i64 1
+  two = iconst.i64 2
+  jump block1(z)
+block1(i: i64):
+  call @sink(i)
+  c = icmp ult i, two
+  brif c, block2, block3
+block2:
+  i2 = iadd i, one
+  jump block1(i2)
+block3:
+  return z
+}
+"#,
+        )
+        .unwrap();
+        verify_module(&m).unwrap();
+        let f = m.body(m.decls.func_by_name("hdr").unwrap()).unwrap();
+        let lim = crate::unroll::limits(OptLevel::O3);
+        let unrolled = crate::unroll::copies_cost(f, &m.decls, OptLevel::O3, &lim, inst_cost);
+        let charged = unrolled_cost(&unrolled, |_| true);
+        let mut work = f.clone();
+        let before = inline_cost(&work);
+        crate::unroll::run(&mut work, &PassCtx { decls: &m.decls, level: OptLevel::O3, attrs: None });
+        forge_ir::verify::verify_function(&work, Some(&m.decls)).unwrap();
+        let actual = inline_cost(&work) - before;
+        assert!(charged >= actual, "charged {charged} ({unrolled:?}), unroll added {actual}");
+    }
 }

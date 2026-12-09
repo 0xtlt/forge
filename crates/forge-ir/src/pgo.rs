@@ -32,6 +32,7 @@
 //! process exit (header+meta, stack-snapshotted counter chunks, trailer) with
 //! zero external runtime library dependencies.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
@@ -403,6 +404,7 @@ impl PgoProfile {
         }
 
         let mut records = Vec::with_capacity(num_funcs);
+        let mut used: BTreeMap<usize, usize> = BTreeMap::new();
         let mut cursor = 0usize;
         for idx in 0..num_funcs {
             if cursor + 24 > meta_bytes.len() {
@@ -430,6 +432,21 @@ impl PgoProfile {
                 return Err(format!(
                     "counter range {start}..{end} out of bounds (total {total_counters}) for `{name}`"
                 ));
+            }
+            // Each function owns its counters: an overlapping range would
+            // merge one function's counts into another, and copying the whole
+            // array once per record amplifies a small file into a huge
+            // allocation. The writers emit disjoint ranges; an empty range
+            // (a function with no counters) may share an offset.
+            if start < end {
+                let lo = used.range(..start).next_back();
+                let hi = used.range(start..).next();
+                if lo.is_some_and(|(_, &e)| e > start) || hi.is_some_and(|(&s, _)| s < end) {
+                    return Err(format!(
+                        "counter range {start}..{end} for `{name}` overlaps another function"
+                    ));
+                }
+                used.insert(start, end);
             }
             records.push(FuncProfile {
                 name,
@@ -552,9 +569,13 @@ fn collect_fprof_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String>
         if name.starts_with(".tmp-") {
             continue;
         }
-        if path.is_dir() {
+        // Recurse into real directories only: following a directory symlink can
+        // read one profile file twice (inflating every counter) or never end on a
+        // symlink cycle. `scripts/release/merge-fprof.py` skips them too.
+        let is_dir = path.is_dir();
+        if is_dir && !entry.file_type().is_ok_and(|t| t.is_symlink()) {
             collect_fprof_files(&path, out)?;
-        } else if path.extension().is_some_and(|ext| ext == "fprof") {
+        } else if !is_dir && path.extension().is_some_and(|ext| ext == "fprof") {
             out.push(path);
         }
     }
@@ -649,7 +670,8 @@ mod tests {
     fn directory_load_does_not_double_count_a_file_with_several_names() {
         use std::os::unix::fs::symlink;
 
-        let dir = std::env::temp_dir().join(format!("forge-fprof-file-alias-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("forge-fprof-file-alias-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let p = PgoProfile::from_entries(vec![FuncProfile {
@@ -667,9 +689,68 @@ mod tests {
         let merged = PgoProfile::load(&dir).expect("directory load should succeed");
         let _ = std::fs::remove_dir_all(&dir);
 
-        assert_eq!(merged.files_loaded(), 1, "one file under three names must be loaded once");
+        assert_eq!(
+            merged.files_loaded(),
+            1,
+            "one file under three names must be loaded once"
+        );
         assert_eq!(merged.files_ignored(), 0);
         assert_eq!(merged.get("f", 0xfeed).unwrap().counters, vec![7]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn directory_load_does_not_double_count_symlinked_alias() {
+        use std::os::unix::fs::symlink;
+
+        let dir =
+            std::env::temp_dir().join(format!("forge-fprof-symlink-alias-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let real = dir.join("real");
+        std::fs::create_dir_all(&real).unwrap();
+        let p = PgoProfile::from_entries(vec![FuncProfile {
+            name: "f".into(),
+            cfg_hash: 0xfeed,
+            num_blocks: 1,
+            num_counters: 1,
+            counters: vec![7],
+        }]);
+        std::fs::write(real.join("a.fprof"), p.write_bytes()).unwrap();
+        // A symlinked alias to the same directory must not load the profile twice.
+        symlink(&real, dir.join("alias")).unwrap();
+
+        let merged = PgoProfile::load(&dir).expect("directory load should succeed");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert_eq!(merged.files_loaded(), 1);
+        assert_eq!(merged.get("f", 0xfeed).unwrap().counters, vec![7]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn directory_load_terminates_on_symlink_cycle() {
+        use std::os::unix::fs::symlink;
+
+        let dir =
+            std::env::temp_dir().join(format!("forge-fprof-symlink-cycle-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let real = dir.join("real");
+        std::fs::create_dir_all(&real).unwrap();
+        let p = PgoProfile::from_entries(vec![FuncProfile {
+            name: "f".into(),
+            cfg_hash: 0xfeed,
+            num_blocks: 1,
+            num_counters: 1,
+            counters: vec![7],
+        }]);
+        std::fs::write(real.join("a.fprof"), p.write_bytes()).unwrap();
+        // Following this directory symlink would recurse forever.
+        symlink(&dir, real.join("loop")).unwrap();
+
+        let merged = PgoProfile::load(&dir).expect("directory load should terminate");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert_eq!(merged.files_loaded(), 1);
     }
 
     #[test]
@@ -714,5 +795,50 @@ block2:
         f1.blocks[b1.index()].cold = true;
         let h1_cold = cfg_hash(f1);
         assert_ne!(h1, h1_cold);
+    }
+
+    /// Assembles a raw `.fprof` blob from metadata records and a counter array.
+    fn raw_profile(records: &[FuncMetaRecord], counters: &[u64]) -> Vec<u8> {
+        let mut out = build_meta_blob(records, counters.len() as u32);
+        for &c in counters {
+            out.extend_from_slice(&c.to_le_bytes());
+        }
+        out.extend_from_slice(&fnv1a_u64_slice(counters).to_le_bytes());
+        out.extend_from_slice(&FPROF_TRAILER_MAGIC.to_le_bytes());
+        out
+    }
+
+    fn meta(name: &str, cfg_hash: u64, num_counters: u32, counter_offset: u32) -> FuncMetaRecord {
+        FuncMetaRecord {
+            name: name.into(),
+            cfg_hash,
+            num_blocks: 1,
+            num_counters,
+            counter_offset,
+        }
+    }
+
+    #[test]
+    fn overlapping_counter_ranges_are_rejected() {
+        // Disjoint ranges are what every writer emits; a hole is harmless.
+        let ok = raw_profile(&[meta("a", 1, 2, 0), meta("b", 2, 1, 3)], &[10, 20, 30, 40]);
+        let p = PgoProfile::read_bytes(&ok).unwrap();
+        assert_eq!(p.get("a", 1).unwrap().counters, [10, 20]);
+        assert_eq!(p.get("b", 2).unwrap().counters, [40]);
+
+        // Empty ranges may share an offset: `write_bytes` emits one per
+        // function that has no counters.
+        let empty = raw_profile(&[meta("e1", 3, 0, 1), meta("e2", 4, 0, 1)], &[7, 8]);
+        PgoProfile::read_bytes(&empty).unwrap();
+
+        // Two records over the same counters would each own them: merging
+        // adds one function's counts into the other, and a file with many
+        // records could make the parser copy the whole array per record.
+        let overlap = raw_profile(&[meta("a", 1, 2, 0), meta("b", 2, 2, 1)], &[10, 20, 30]);
+        let err = PgoProfile::read_bytes(&overlap).unwrap_err();
+        assert!(err.contains("overlaps"), "{err}");
+        // Contained, with the later record first in the table.
+        let contained = raw_profile(&[meta("a", 1, 1, 1), meta("b", 2, 3, 0)], &[10, 20, 30]);
+        assert!(PgoProfile::read_bytes(&contained).is_err());
     }
 }

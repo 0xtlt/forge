@@ -1369,6 +1369,7 @@ fn validate_simd_intrinsic<'tcx>(
     let n = name.as_str();
     let arg_ty = |fx: &FunctionCx<'_, '_, 'tcx>, i: usize| fx.monomorphize(args[i].node.ty(fx.mir, fx.tcx));
     let is_int = |t: Ty<'tcx>| matches!(t.kind(), ty::Int(_) | ty::Uint(_));
+    let is_float = |t: Ty<'tcx>| matches!(t.kind(), ty::Float(_));
     let check_scalar_lane = |fx: &FunctionCx<'_, '_, 'tcx>, vec_ty: Ty<'tcx>, elem: Ty<'tcx>| {
         if matches!(fx.layout_of(elem).backend_repr, BackendRepr::Scalar(_)) {
             true
@@ -1637,8 +1638,9 @@ fn validate_simd_intrinsic<'tcx>(
             }
         }
         "simd_masked_load" => {
+            let ptr_ty = arg_ty(fx, 1);
             let values_ty = arg_ty(fx, 2);
-            let Some((values_len, _)) = require_simd(fx, values_ty, "third") else { return false };
+            let Some((values_len, values_elem)) = require_simd(fx, values_ty, "third") else { return false };
             if require_simd(fx, ret_ty, "return").is_none() {
                 return false;
             }
@@ -1657,10 +1659,22 @@ fn validate_simd_intrinsic<'tcx>(
                 err(fx, span, name, format_args!("expected mask element type to be an integer, found `{in_elem}`"));
                 return false;
             }
+            if !matches!(ptr_ty.kind(), ty::RawPtr(pointee, _) if *pointee == values_elem) {
+                err(
+                    fx,
+                    span,
+                    name,
+                    format_args!(
+                        "expected element type `{values_elem}` of second argument `{ptr_ty}` to be a pointer to the element type `{values_elem}` of the first argument `{values_ty}`, found `{values_elem}` != `*_ {values_elem}`"
+                    ),
+                );
+                return false;
+            }
         }
         "simd_masked_store" => {
+            let ptr_ty = arg_ty(fx, 1);
             let values_ty = arg_ty(fx, 2);
-            let Some((values_len, _)) = require_simd(fx, values_ty, "third") else { return false };
+            let Some((values_len, values_elem)) = require_simd(fx, values_ty, "third") else { return false };
             if values_len != in_len {
                 err(
                     fx,
@@ -1676,8 +1690,166 @@ fn validate_simd_intrinsic<'tcx>(
                 err(fx, span, name, format_args!("expected mask element type to be an integer, found `{in_elem}`"));
                 return false;
             }
+            if !matches!(ptr_ty.kind(), ty::RawPtr(pointee, mir::Mutability::Mut) if *pointee == values_elem) {
+                err(
+                    fx,
+                    span,
+                    name,
+                    format_args!(
+                        "expected element type `{values_elem}` of second argument `{ptr_ty}` to be a pointer to the element type `{values_elem}` of the first argument `{values_ty}`, found `{values_elem}` != `*mut {values_elem}`"
+                    ),
+                );
+                return false;
+            }
         }
-        _ if n.starts_with("simd_reduce_") => {}
+        "simd_gather" | "simd_scatter" => {
+            let is_scatter = n == "simd_scatter";
+            let ptrs_ty = arg_ty(fx, 1);
+            let Some((ptrs_len, ptr_elem)) = require_simd(fx, ptrs_ty, "second") else { return false };
+            if ptrs_len != in_len {
+                err(
+                    fx,
+                    span,
+                    name,
+                    format_args!(
+                        "expected second argument with length {in_len} (same as input type `{in_ty}`), found `{ptrs_ty}` with length {ptrs_len}"
+                    ),
+                );
+                return false;
+            }
+            let ptr_ok = if is_scatter {
+                matches!(ptr_elem.kind(), ty::RawPtr(pointee, mir::Mutability::Mut) if *pointee == in_elem)
+            } else {
+                matches!(ptr_elem.kind(), ty::RawPtr(pointee, _) if *pointee == in_elem)
+            };
+            if !ptr_ok {
+                let expected_ptr = if is_scatter { "*mut" } else { "*_" };
+                err(
+                    fx,
+                    span,
+                    name,
+                    format_args!(
+                        "expected element type `{ptr_elem}` of second argument `{ptrs_ty}` to be a pointer to the element type `{in_elem}` of the first argument `{in_ty}`, found `{ptr_elem}` != `{expected_ptr} {in_elem}`"
+                    ),
+                );
+                return false;
+            }
+            let mask_ty = arg_ty(fx, 2);
+            let Some((mask_len, mask_elem)) = require_simd(fx, mask_ty, "third") else { return false };
+            if mask_len != in_len {
+                err(
+                    fx,
+                    span,
+                    name,
+                    format_args!(
+                        "expected third argument with length {in_len} (same as input type `{in_ty}`), found `{mask_ty}` with length {mask_len}"
+                    ),
+                );
+                return false;
+            }
+            if !is_int(mask_elem) {
+                err(fx, span, name, format_args!("expected mask element type to be an integer, found `{mask_elem}`"));
+                return false;
+            }
+            if !is_scatter && require_simd(fx, ret_ty, "return").is_none() {
+                return false;
+            }
+        }
+        "simd_saturating_add" | "simd_saturating_sub" => {
+            if !is_int(in_elem) {
+                err(
+                    fx,
+                    span,
+                    name,
+                    format_args!("expected element type `{in_elem}` of vector type `{in_ty}` to be a signed or unsigned integer type"),
+                );
+                return false;
+            }
+            if require_simd(fx, ret_ty, "return").is_none() {
+                return false;
+            }
+        }
+        "simd_shl" | "simd_shr" | "simd_funnel_shl" | "simd_funnel_shr" | "simd_and" | "simd_or" | "simd_xor"
+        | "simd_bswap" | "simd_bitreverse" | "simd_ctlz" | "simd_cttz" | "simd_ctpop" => {
+            if !is_int(in_elem) {
+                err(fx, span, name, format_args!("unsupported operation on `{in_ty}` with element `{in_elem}`"));
+                return false;
+            }
+            if require_simd(fx, ret_ty, "return").is_none() {
+                return false;
+            }
+        }
+        "simd_reduce_add_ordered"
+        | "simd_reduce_mul_ordered"
+        | "simd_reduce_add_unordered"
+        | "simd_reduce_mul_unordered"
+        | "simd_reduce_min"
+        | "simd_reduce_max" => {
+            if ret_ty != in_elem {
+                err(
+                    fx,
+                    span,
+                    name,
+                    format_args!("expected return type `{in_elem}` (element of input `{in_ty}`), found `{ret_ty}`"),
+                );
+                return false;
+            }
+            if !(is_int(in_elem) || is_float(in_elem)) {
+                err(
+                    fx,
+                    span,
+                    name,
+                    format_args!("unsupported {n} from `{in_ty}` with element `{in_elem}` to `{ret_ty}`"),
+                );
+                return false;
+            }
+        }
+        "simd_reduce_and" | "simd_reduce_or" | "simd_reduce_xor" => {
+            if ret_ty != in_elem {
+                err(
+                    fx,
+                    span,
+                    name,
+                    format_args!("expected return type `{in_elem}` (element of input `{in_ty}`), found `{ret_ty}`"),
+                );
+                return false;
+            }
+            if !is_int(in_elem) {
+                err(
+                    fx,
+                    span,
+                    name,
+                    format_args!("unsupported {n} from `{in_ty}` with element `{in_elem}` to `{ret_ty}`"),
+                );
+                return false;
+            }
+        }
+        "simd_reduce_all" | "simd_reduce_any" => {
+            if !ret_ty.is_bool() {
+                err(fx, span, name, format_args!("expected return type `bool`, found `{ret_ty}`"));
+                return false;
+            }
+            if !is_int(in_elem) {
+                err(
+                    fx,
+                    span,
+                    name,
+                    format_args!("unsupported {n} from `{in_ty}` with element `{in_elem}` to `{ret_ty}`"),
+                );
+                return false;
+            }
+        }
+        _ if n.starts_with("simd_reduce_") => {
+            if ret_ty != in_elem {
+                err(
+                    fx,
+                    span,
+                    name,
+                    format_args!("expected return type `{in_elem}` (element of input `{in_ty}`), found `{ret_ty}`"),
+                );
+                return false;
+            }
+        }
         _ => {
             if !ret_ty.is_unit() && require_simd(fx, ret_ty, "return").is_none() {
                 return false;
@@ -1792,6 +1964,16 @@ pub(crate) fn codegen_simd_intrinsic_call<'tcx>(
                     let lb = CValue::by_val(b, l.layout);
                     let bop = if n == "simd_saturating_add" { mir::BinOp::Add } else { mir::BinOp::Sub };
                     crate::num::codegen_saturating_int_binop(fx, bop, la, lb).load_scalar(fx)
+                } else if n == "simd_rem" && l.ty.is_float() {
+                    if l.ty == Type::F16 {
+                        let a = fx.bcx.unary(UnaryOp::FPromote, Type::F32, a);
+                        let b = fx.bcx.unary(UnaryOp::FPromote, Type::F32, b);
+                        let r = fx.lib_call("fmodf", &[Type::F32, Type::F32], &[Type::F32], &[a, b])[0];
+                        fx.bcx.unary(UnaryOp::FDemote, Type::F16, r)
+                    } else {
+                        let name = if l.ty == Type::F32 { "fmodf" } else { "fmod" };
+                        fx.lib_call(name, &[l.ty, l.ty], &[l.ty], &[a, b])[0]
+                    }
                 } else {
                     let bop = if l.ty.is_float() {
                         match n {
@@ -1857,6 +2039,38 @@ pub(crate) fn codegen_simd_intrinsic_call<'tcx>(
                     _ => UnaryOp::Popcnt,
                 };
                 let v = if uop == UnaryOp::Bswap && l.ty == Type::I8 { a } else { fx.bcx.unary(uop, l.ty, a) };
+                write_lane(fx, d.ptr, &l, i, v);
+            }
+            finish_dest(fx, d);
+        }
+        "simd_funnel_shl" | "simd_funnel_shr" => {
+            let (x, y, z) = (op(fx, 0), op(fx, 1), op(fx, 2));
+            let l = lanes(fx, x.layout().ty);
+            let bits = l.ty.bits() as i64;
+            let mask = fx.bcx.iconst(l.ty, bits - 1);
+            let width = fx.bcx.iconst(l.ty, bits);
+            let zero = fx.bcx.iconst(l.ty, 0);
+            let (px, py, pz) = (mem(fx, x), mem(fx, y), mem(fx, z));
+            let d = dest(fx, ret);
+            for i in 0..l.count {
+                let a = read_lane(fx, px, &l, i);
+                let b = read_lane(fx, py, &l, i);
+                let s = read_lane(fx, pz, &l, i);
+                let k = fx.bcx.binary(BinaryOp::Band, s, mask);
+                let diff = fx.bcx.binary(BinaryOp::Isub, width, k);
+                let inv = fx.bcx.binary(BinaryOp::Band, diff, mask);
+                let is_zero = fx.bcx.icmp(IntCC::Eq, k, zero);
+                let v = if n == "simd_funnel_shl" {
+                    let hi = fx.bcx.binary(BinaryOp::Ishl, a, k);
+                    let lo = fx.bcx.binary(BinaryOp::Ushr, b, inv);
+                    let combined = fx.bcx.binary(BinaryOp::Bor, hi, lo);
+                    fx.bcx.select(is_zero, a, combined)
+                } else {
+                    let hi = fx.bcx.binary(BinaryOp::Ishl, a, inv);
+                    let lo = fx.bcx.binary(BinaryOp::Ushr, b, k);
+                    let combined = fx.bcx.binary(BinaryOp::Bor, hi, lo);
+                    fx.bcx.select(is_zero, b, combined)
+                };
                 write_lane(fx, d.ptr, &l, i, v);
             }
             finish_dest(fx, d);
