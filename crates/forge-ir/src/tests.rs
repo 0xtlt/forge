@@ -48,6 +48,33 @@ fn parse_print_roundtrip() {
     assert_eq!(s1, s2);
 }
 
+/// The example at the top of [`crate::print`] is the text format users
+/// copy: it must parse, verify, and be what the printer writes. Read from
+/// the source so it cannot go stale.
+#[test]
+fn the_documented_text_example_is_valid_ir() {
+    let source = include_str!("print.rs");
+    let mut example = String::new();
+    let mut inside = false;
+    for line in source.lines() {
+        let Some(doc) = line.strip_prefix("//!") else { continue };
+        if doc.trim_start().starts_with("```") {
+            if inside {
+                break;
+            }
+            inside = true;
+            continue;
+        }
+        if inside {
+            example.push_str(doc.strip_prefix(' ').unwrap_or(doc));
+            example.push('\n');
+        }
+    }
+    let m = parse_module(&example).unwrap_or_else(|e| panic!("the documented example does not parse: {e}\n{example}"));
+    verify_module(&m).unwrap();
+    assert_eq!(module_to_string(&m), example);
+}
+
 #[test]
 fn ssa_builder_loop() {
     // sum = 0; i = 0; while i < n { sum += i; i += 1 } return sum
@@ -645,4 +672,65 @@ fn commute_float_nans_roundtrips_through_text_wire_merge_and_cache() {
     // Body cache digest distinguishes strict vs RFC 3514 NaN commutativity.
     let digest = |m: &crate::Module| crate::body_cache::module_digest(m, "k").unwrap();
     assert_ne!(digest(&m), digest(&strict));
+}
+
+#[test]
+fn builder_terminates_in_unreachable_cycles_without_a_preheader() {
+    // Two unreachable blocks whose only predecessors are each other, and a
+    // later block that reads the variable: following single-predecessor
+    // blocks used to recurse forever.
+    let mut f = Function::new("cycle", Signature::new(&[], &[Type::I64]));
+    let mut ssa = SsaState::default();
+    let mut b = FunctionBuilder::new(&mut f, &mut ssa);
+    let entry = b.create_block();
+    let a = b.create_block();
+    let c = b.create_block();
+    let read = b.create_block();
+    let exit = b.create_block();
+    let v = b.declare_var(Type::I64);
+    b.switch_to_block(entry);
+    let init = b.iconst(Type::I64, 5);
+    b.def_var(v, init);
+    b.jump(exit, &[]);
+    b.switch_to_block(a);
+    b.jump(c, &[]);
+    b.switch_to_block(c);
+    let cond = b.iconst(Type::I32, 1);
+    b.brif(cond, a, &[], read, &[]);
+    b.switch_to_block(read);
+    let _ = b.use_var(v);
+    b.jump(exit, &[]);
+    b.switch_to_block(exit);
+    let r = b.use_var(v);
+    b.ret(&[r]);
+    b.finalize();
+    crate::verify::verify_function(&f, None).unwrap();
+}
+
+#[test]
+fn builder_keeps_a_parameter_that_guards_its_own_result() {
+    // An unreachable self-loop uses a variable before defining it: the back
+    // edge passes the result around, and replacing the header parameter with
+    // it would make the instruction use its own result.
+    let mut f = Function::new("self_loop", Signature::new(&[], &[Type::I64]));
+    let mut ssa = SsaState::default();
+    let mut b = FunctionBuilder::new(&mut f, &mut ssa);
+    let entry = b.create_block();
+    let loop_block = b.create_block();
+    let exit = b.create_block();
+    let v = b.declare_var(Type::I64);
+    b.switch_to_block(entry);
+    let init = b.iconst(Type::I64, 5);
+    b.def_var(v, init);
+    b.jump(exit, &[]);
+    b.switch_to_block(loop_block);
+    let x = b.use_var(v);
+    let y = b.imul(x, x);
+    b.def_var(v, y);
+    b.jump(loop_block, &[]);
+    b.switch_to_block(exit);
+    let r = b.use_var(v);
+    b.ret(&[r]);
+    b.finalize();
+    crate::verify::verify_function(&f, None).unwrap();
 }

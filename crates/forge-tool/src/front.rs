@@ -504,11 +504,9 @@ fn doctest_flags(encoded: Option<&str>, plain: Option<&str>, in_config: bool, pl
     Some((flags.join("\x1f"), true))
 }
 
-/// Drop the backend flag Forge added if this rustdoc invocation unwinds
-/// for MSVC (unless `forge --unwind` asked for Forge there: `force_unwind`,
-/// as for the rustc units) or wasm32. Cargo's rustdoc flags apply to every
-/// selected target.
-pub(super) fn gate_doctest_backend(args: &mut Vec<OsString>, backend_flag: &OsStr, host: &str, force_unwind: bool) {
+/// Drop the backend flag Forge added if this rustdoc invocation unwinds for
+/// wasm32. Cargo's rustdoc flags apply to every selected target.
+pub(super) fn gate_doctest_backend(args: &mut Vec<OsString>, backend_flag: &OsStr, host: &str) {
     let mut target = host;
     let mut panic_abort = false;
     let mut iter = args.iter();
@@ -530,7 +528,7 @@ pub(super) fn gate_doctest_backend(args: &mut Vec<OsString>, backend_flag: &OsSt
             panic_abort = value == "abort";
         }
     }
-    if !crate::wrapper::allows_forge_unwind(target, panic_abort, force_unwind)
+    if !crate::wrapper::allows_forge_unwind(target, panic_abort)
         && let Some(index) = args.iter().rposition(|arg| arg == backend_flag)
     {
         args.remove(index);
@@ -2168,6 +2166,22 @@ fn fallback_warning(krate: &str, reason: &str, earlier: bool) -> String {
     }
 }
 
+/// A profile with `lto = "off"` passes `-C lto=off` to rustc, which then
+/// does not hand an optimized crate's codegen units back to be linked into
+/// one module: Forge optimizes each codegen unit alone (no inlining across
+/// them, duplicated `#[inline]` bodies), and the executable gets no
+/// whole-program mode either. `lto = false` keeps the per-crate merge.
+/// Nothing is said when `FORGE_LTO` is set: the user chose.
+fn lto_off_warning(profile: &str, lto: Option<&str>, user_set_lto: bool) -> Option<String> {
+    (lto == Some("off") && !user_set_lto).then(|| {
+        format!(
+            "forge: warning: profile `{profile}` sets lto = \"off\": rustc then skips Forge's per-crate merge of codegen units and whole-program mode, \
+             which makes binaries larger; use `lto = false` to keep the per-crate merge, or remove the key for whole-program mode too \
+             (set FORGE_LTO=0 to keep \"off\" and silence this)"
+        )
+    })
+}
+
 fn exdev_note(text: &str) -> Option<String> {
     let store = text
         .lines()
@@ -2318,7 +2332,7 @@ fn compilation_config<'a>(
     const SETTINGS: &[&str] = &["__FORGE_BACKEND_ID", "__FORGE_UNWIND", "__FORGE_CROSS"];
     // Only hashed when the option is on: the id of a build without it is
     // what it always was.
-    const OPTIONS: &[&str] = &["__FORGE_HOST_MACROS", "__FORGE_RELOCATE", "__FORGE_FORCE_UNWIND", "__FORGE_EAGER_CRATES", "__FORGE_NO_LLD"];
+    const OPTIONS: &[&str] = &["__FORGE_HOST_MACROS", "__FORGE_RELOCATE", "__FORGE_EAGER_CRATES", "__FORGE_NO_LLD"];
     let codegen = |name: &str| {
         (name.starts_with("FORGE_") || name.ends_with("_DEPLOYMENT_TARGET")) && crate::wrapper::tracks_env(name)
     };
@@ -4069,7 +4083,7 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, install_bins: bool) -> CargoRun
     if let Some(mode) = linux_gnu_no_lld_env(tc.host(), &tc.version, no_lld) {
         cmd.env("__FORGE_NO_LLD", mode);
     }
-    cmd.env_remove("__FORGE_CROSS").env_remove("__FORGE_FORCE_UNWIND");
+    cmd.env_remove("__FORGE_CROSS");
     // `--host-macros` / `FORGE_HOST_MACROS=1`: proc-macros and host
     // libraries through Forge too (see `wrapper.rs`, "Host code"). The
     // wrapper is told with `__FORGE_HOST_MACROS`; the variable itself is
@@ -4117,6 +4131,11 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, install_bins: bool) -> CargoRun
             // `lto = false` or "off" does not. `FORGE_LTO` set by the user
             // decides either way (`FORGE_LTO=0`: off).
             let user_set_lto = std::env::var_os("FORGE_LTO").is_some();
+            if profile.release
+                && let Some(warning) = lto_off_warning(&parsed.profile, lto, user_set_lto)
+            {
+                eprintln!("{warning}");
+            }
             if !user_set_lto {
                 match lto {
                     Some("false" | "off") => {}
@@ -4161,17 +4180,9 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, install_bins: bool) -> CargoRun
                     }
                 }
             }
-            let msvc_target = targets.iter().map(String::as_str).chain(targets.is_empty().then_some(tc.host()))
-                .any(|t| t == crate::wrapper::WINDOWS_MSVC);
             let wasm_target = targets.iter().any(|t| crate::wrapper::is_wasm32(t));
             if wasm_target && (panic != "abort" || kind == Kind::Tests) {
                 note("wasm32 units without -Cpanic=abort use LLVM");
-            }
-            if msvc_target && !parsed.unwind && (panic != "abort" || kind == Kind::Tests) {
-                note("x86_64-pc-windows-msvc units that unwind use LLVM: pass --unwind to compile them with Forge (experimental), or -Cpanic=abort");
-            }
-            if msvc_target && parsed.unwind {
-                cmd.env("__FORGE_FORCE_UNWIND", "1");
             }
             if panic != "abort" || kind == Kind::Tests || parsed.unwind {
                 cmd.env("__FORGE_UNWIND", "1");
@@ -4220,7 +4231,7 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, install_bins: bool) -> CargoRun
                         if added_backend && rustdoc.is_file() {
                             cmd.env("__FORGE_RUSTDOC_BACKEND_FLAG", format!("-Zcodegen-backend={}", plugin.display()));
                         }
-                        if added_backend && (wasm_target || (msvc_target && !parsed.unwind)) {
+                        if added_backend && wasm_target {
                             // LLVM doc tests need the native objects even
                             // when some libraries were built with panic=abort.
                             cmd.env("FORGE_LAZY_LIBS", "0");
@@ -5048,7 +5059,15 @@ pub fn setup_cmd(args: &[String]) -> i32 {
 
     let mut resolved = Vec::new();
     let mut skipped: Vec<(PathBuf, String)> = Vec::new();
+    // Installed plugins built for another machine: no rustc here loads them,
+    // and their marker must not be written again (over a new plugin in
+    // their slot, say).
+    let mut foreign: Vec<PathBuf> = Vec::new();
     for (plugin, source) in sources {
+        if !is_explicit && Marker::read(&plugin).is_some_and(|m| m.foreign()) {
+            foreign.push(plugin);
+            continue;
+        }
         // What the plugin links against decides: the marker must not name the
         // toolchain of another rustc, whatever is selected here. When a
         // rustc_driver hash is present, prefer a pinned rustup toolchain over
@@ -5086,19 +5105,42 @@ pub fn setup_cmd(args: &[String]) -> i32 {
         resolved.push((source, tc));
     }
     if resolved.is_empty() {
+        // Every reason there is.
+        for plugin in &foreign {
+            eprintln!("forge: {} was built for another machine. Build the plugin on this one and pass --backend <path>.", plugin.display());
+        }
         if let Some((plugin, driver)) = skipped.first() {
             eprintln!("forge: {} was built for a rustc that is not installed ({driver}). Install its toolchain, or build the plugin again.", plugin.display());
-        } else {
+        } else if foreign.is_empty() {
             eprintln!("forge: no Rust toolchain found (install rustup, or ensure rustc and cargo are on PATH)");
         }
         return 1;
     }
 
     let bin = bin_dir.join(format!("forge{}", std::env::consts::EXE_SUFFIX));
-    let mut installed = Vec::with_capacity(resolved.len());
+    // Where each plugin went, and whether it is a new one (not the plugin
+    // already in that slot, installed again in place).
+    let mut installed: Vec<(PathBuf, Toolchain, Marker, bool)> = Vec::with_capacity(resolved.len());
+    // New plugins whose slot an earlier one took: (plugin, slot).
+    let mut shadowed: Vec<(PathBuf, PathBuf)> = Vec::new();
+    let same = |a: &Path, b: &Path| a == b || a.canonicalize().is_ok_and(|a| b.canonicalize().is_ok_and(|b| a == b));
     for (source, tc) in resolved {
         let marker = Marker { version: tc.version.clone(), toolchain: tc.pinned_name() };
         let dest = plugin_dest(&backend_dir, &source, &tc);
+        let new = !same(&source, &dest);
+        // Each slot is listed, and has its marker written, once. A new plugin
+        // takes the slot of the one installed there; between new plugins,
+        // the first found (`find_plugins`' order) keeps it.
+        let slot = installed.iter().position(|(d, ..)| same(d, &dest));
+        match slot {
+            // An installed plugin whose slot a new one took in this run: gone.
+            Some(_) if !new => continue,
+            Some(i) if installed[i].3 => {
+                shadowed.push((source, dest));
+                continue;
+            }
+            _ => {}
+        }
         let step = || -> std::io::Result<()> {
             if let Some(parent) = dest.parent() {
                 store::create_private_dir_all(parent)?;
@@ -5118,7 +5160,10 @@ pub fn setup_cmd(args: &[String]) -> i32 {
             eprintln!("forge: setup failed: {e}");
             return 1;
         }
-        installed.push((dest, tc, marker));
+        match slot {
+            Some(i) => installed[i] = (dest, tc, marker, new),
+            None => installed.push((dest, tc, marker, new)),
+        }
     }
     let bin_step = || -> std::io::Result<()> {
         store::create_private_dir_all(&bin_dir)?;
@@ -5128,7 +5173,7 @@ pub fn setup_cmd(args: &[String]) -> i32 {
         eprintln!("forge: setup failed: {e}");
         return 1;
     }
-    for (dest, tc, marker) in &installed {
+    for (dest, tc, marker, _) in &installed {
         println!("backend    {}\n           for {}", dest.display(), tc.version.lines().next().unwrap_or(""));
         match &marker.toolchain {
             Some(name) if tc.name().as_ref() == Some(name) => println!("toolchain  {name}"),
@@ -5139,6 +5184,13 @@ pub fn setup_cmd(args: &[String]) -> i32 {
     }
     for (plugin, driver) in &skipped {
         println!("backend    {} (skipped: matching rustc not installed, {driver})", plugin.display());
+    }
+    for (plugin, dest) in &shadowed {
+        println!("backend    {} (skipped: {} has the plugin found before it)", plugin.display(), dest.display());
+    }
+    // Unless a plugin for this machine took its place.
+    for plugin in foreign.iter().filter(|p| !installed.iter().any(|(d, ..)| same(d, p))) {
+        println!("backend    {} (skipped: built for another machine)", plugin.display());
     }
     println!("forge      {}", bin.display());
     for check in [crate::doctor::forge_on_path(), crate::doctor::ccache()].into_iter().flatten() {
@@ -5772,31 +5824,25 @@ mod tests {
     #[test]
     fn doctest_backend_gate_uses_each_rustdoc_invocations_target_and_panic_strategy() {
         let backend_flag = "-Zcodegen-backend=/forge/plugin";
-        let keeps_backend_with = |host, flags: &[&str], force_unwind| {
+        let keeps_backend = |host, flags: &[&str]| {
             let mut args: Vec<OsString> = ["--test", "src/lib.rs"].into_iter()
                 .chain(flags.iter().copied()).chain([backend_flag]).map(OsString::from).collect();
-            gate_doctest_backend(&mut args, OsStr::new(backend_flag), host, force_unwind);
+            gate_doctest_backend(&mut args, OsStr::new(backend_flag), host);
             assert_eq!(args[1], "src/lib.rs");
             args.iter().any(|arg| arg == backend_flag)
         };
-        let keeps_backend = |host, flags: &[&str]| keeps_backend_with(host, flags, false);
         let msvc = crate::wrapper::WINDOWS_MSVC;
         let gnu = crate::wrapper::WINDOWS_GNU;
-        assert!(!keeps_backend(gnu, &["--target", msvc]));
-        assert!(keeps_backend(msvc, &["--target", gnu]));
-        assert!(!keeps_backend(msvc, &[]));
+        // MSVC keeps the backend when it unwinds, like every other target.
+        assert!(keeps_backend(gnu, &["--target", msvc]));
+        assert!(keeps_backend(msvc, &[]));
         assert!(keeps_backend(gnu, &["--target=x86_64-pc-windows-msvc", "-Cpanic=abort"]));
         assert!(keeps_backend(msvc, &["-C", "panic=abort"]));
-        assert!(!keeps_backend(msvc, &["-Cpanic=abort", "--codegen=panic=unwind"]));
+        assert!(keeps_backend(msvc, &["-Cpanic=abort", "--codegen=panic=unwind"]));
+        // wasm32 doc tests that unwind are LLVM's.
         assert!(!keeps_backend(gnu, &["--target=wasm32-unknown-unknown"]));
         assert!(keeps_backend(gnu, &["--target=wasm32-wasip1", "-Cpanic=abort"]));
         assert!(!keeps_backend(gnu, &["--target=wasm32-wasip1", "-Cpanic=abort", "--codegen=panic=unwind"]));
-        // `forge --unwind`: MSVC doc tests that unwind are Forge's too, as
-        // the libraries they link (which may have no native code); wasm32's
-        // are not.
-        assert!(keeps_backend_with(msvc, &[], true));
-        assert!(keeps_backend_with(gnu, &["--target", msvc], true));
-        assert!(!keeps_backend_with(gnu, &["--target=wasm32-unknown-unknown"], true));
     }
 
     #[test]

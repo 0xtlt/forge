@@ -28,9 +28,9 @@
 //! ```
 //!
 //! The header + metadata table is constant at compile time, so an instrumented
-//! module embeds it directly in read-only data and dumps the entire `.fprof`
-//! file at process exit in three `fwrite` calls (header+meta, counters, trailer)
-//! with zero external runtime library dependencies.
+//! module embeds it directly in read-only data and dumps the `.fprof` file at
+//! process exit (header+meta, stack-snapshotted counter chunks, trailer) with
+//! zero external runtime library dependencies.
 
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
@@ -122,9 +122,11 @@ fn fnv_mix_u64(mut h: u64, v: u64) -> u64 {
     h.wrapping_mul(FNV1A_PRIME)
 }
 
-/// Deterministic structural hash of a function's reachable CFG:
-/// reachable block count, each block's terminator kind, `cold` flag, and
-/// successor RPO indices.
+/// Deterministic structural hash of a function's reachable CFG: the
+/// reachable block count, then for each block in RPO its terminator kind,
+/// `cold` flag, number of distinct successors, and those successors' RPO
+/// indices in CFG order. Repeated edges to one destination are not
+/// represented separately.
 pub fn cfg_hash(f: &Function) -> u64 {
     if f.layout.is_empty() {
         return FNV1A_OFFSET_BASIS;

@@ -194,6 +194,34 @@ fn project(tc: &Toolchain, dir: &Path) -> Option<Check> {
     })
 }
 
+/// Whether `a` and `b` are the same program: one file, or copies of it
+/// (rustup's proxies are hard links or copies of `rustup`).
+fn same_program(a: &Path, b: &Path) -> bool {
+    if let (Ok(ca), Ok(cb)) = (a.canonicalize(), b.canonicalize())
+        && ca == cb
+    {
+        return true;
+    }
+    let (Ok(ma), Ok(mb)) = (std::fs::metadata(a), std::fs::metadata(b)) else { return false };
+    ma.len() == mb.len() && std::fs::read(a).ok().is_some_and(|da| std::fs::read(b).ok().is_some_and(|db| da == db))
+}
+
+/// Compiling commands run the toolchain's `cargo` (`build`); every other
+/// one (`clean`, `metadata`, `tree`, ...) runs `pass_through`, which is
+/// `$CARGO_HOME/bin/cargo`. They only agree when that is rustup's proxy.
+fn cargo(build: &Path, pass_through: &Path, rustup: &Path) -> Option<Check> {
+    const WHAT: &str = "cargo";
+    if !pass_through.is_file() || same_program(pass_through, build) || same_program(pass_through, rustup) {
+        return None;
+    }
+    let found = format!(
+        "`forge build` and the other compiling commands run {}; `forge clean`, `forge metadata` and other cargo commands run {}, which is not rustup's proxy",
+        build.display(),
+        pass_through.display()
+    );
+    Some(Check::new(Level::Warn, WHAT, found).fix("set FORGE_CARGO to the cargo every `forge` command should run"))
+}
+
 fn plugin_label(path: &Path) -> String {
     if let Some(m) = Marker::read(path)
         && let Some(tc) = m.toolchain
@@ -400,6 +428,11 @@ pub fn run(args: &[String]) -> i32 {
     if let (Ok(tc), Ok(dir)) = (&tc, std::env::current_dir()) {
         checks.extend(project(tc, &dir));
     }
+    if let Ok(tc) = &tc
+        && std::env::var_os("FORGE_CARGO").is_none_or(|v| v.is_empty())
+    {
+        checks.extend(cargo(tc.cargo(), &front::proxy("cargo"), &front::proxy("rustup")));
+    }
     checks.push(plugin(&tc, found.as_deref(), marker.as_ref(), &others));
     checks.extend(windows(HOST_TARGET, wrapper::supported_target(HOST_TARGET)));
     checks.extend(linux_linker(HOST_TARGET, on_path("cc").as_deref()));
@@ -497,6 +530,29 @@ mod tests {
         fs::write(&tmp, "").unwrap();
         assert_eq!(store_check(&resolved, None).level, Level::Fail);
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_cargo_home_cargo_other_than_rustup_s_proxy_is_reported() {
+        let dir = store::test_dir("doctor-cargo");
+        let (rustup, home_cargo, toolchain_cargo) = (dir.join("rustup"), dir.join("cargo"), dir.join("toolchain-cargo"));
+        fs::write(&rustup, "rustup").unwrap();
+        fs::write(&toolchain_cargo, "toolchain cargo").unwrap();
+        // No `$CARGO_HOME/bin/cargo`: `cargo` on PATH, nothing to compare.
+        assert!(cargo(&toolchain_cargo, &home_cargo, &rustup).is_none());
+        // rustup's proxy, a copy of `rustup`.
+        fs::write(&home_cargo, "rustup").unwrap();
+        assert!(cargo(&toolchain_cargo, &home_cargo, &rustup).is_none());
+        // The toolchain's own cargo.
+        assert!(cargo(&toolchain_cargo, &toolchain_cargo, &rustup).is_none());
+        // Another cargo.
+        fs::write(&home_cargo, "a cargo fork").unwrap();
+        let check = cargo(&toolchain_cargo, &home_cargo, &rustup).unwrap();
+        assert_eq!(check.level, Level::Warn);
+        let text = check.to_string();
+        assert!(text.contains(&toolchain_cargo.display().to_string()) && text.contains(&home_cargo.display().to_string()), "{text}");
+        assert!(text.contains("FORGE_CARGO"), "{text}");
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

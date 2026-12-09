@@ -16,7 +16,8 @@
 //!   `memcmp`/`bcmp`, tested against null (which folds to true because every
 //!   value in the set is non-null), and passed to `__rust_dealloc`;
 //! * on every path from the copy to a read, nothing writes memory that may
-//!   be `src`, nothing is called (so `src` is neither changed nor freed), and
+//!   be `src` and no call that may write memory runs (a call of a `no_write`
+//!   function is fine: it neither changes nor frees `src`), and
 //!   no loop-carried block parameter in the set carries the copy across a
 //!   redefinition of `src`;
 //! * `src` is available where the allocation was.
@@ -350,7 +351,7 @@ fn try_one(f: &mut Function, cx: &PassCtx, ix: &Index, ab: Block, ai: Inst) -> b
         return false;
     }
     // Every read must be after the copy, and no path from the copy to a read
-    // may write `src` or call anything.
+    // may write `src` or run a call that may write memory.
     let alias = AliasInfo::compute_cx(f, cx);
     let sl = loc(f, src, 0, u64::MAX);
     let nb = f.blocks.len();

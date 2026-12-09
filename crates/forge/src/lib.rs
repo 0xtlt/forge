@@ -426,8 +426,8 @@ pub fn deferred_symbol(rlib: &std::path::Path, crate_marker: Option<&str>) -> Op
     let archive = ArchiveFile::parse(&file).ok()?;
     archive.symbols().ok()??.flatten().find_map(|symbol| {
         let name = std::str::from_utf8(symbol.name()).ok()?;
-        // Mach-O decorates the marker with a leading underscore. AMD64 COFF
-        // records its IR spelling directly in the archive index.
+        // Mach-O decorates the marker with a leading underscore. ELF and
+        // AMD64 COFF record its IR spelling directly in the archive index.
         let name = [name, name.strip_prefix('_')?].into_iter().find(|s| s.starts_with(DEFERRED_SYMBOL_PREFIX))?;
         let matches_crate = crate_marker.is_none_or(|marker| {
             name == marker || name.strip_prefix(marker).and_then(|s| s.strip_prefix('_'))

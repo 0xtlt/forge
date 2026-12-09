@@ -72,7 +72,8 @@ Forge has its own whole-program mode instead of LLVM's LTO. Each library writes 
 |---|---|
 | Release profile with no `lto` key | `FORGE_LTO=auto`: whole-program mode for executables on Darwin, Linux (AArch64 and x86-64, glibc and musl) and x64 Windows. Not for test harnesses. No warning when a dependency has no IR |
 | `lto = true` / `"fat"` / `"thin"` in the profile | `FORGE_LTO=1` (rustc itself is told nothing) |
-| `lto = false` / `"off"` | Off |
+| `lto = false` | Off |
+| `lto = "off"` | Off, and rustc gets `-C lto=off`, so it skips the per-crate merge of an optimized crate's codegen units too (each is optimized alone): larger binaries. `forge` warns unless `FORGE_LTO` is set |
 | `FORGE_LTO=0` / `1` | Off / on anywhere. Overrides the profile |
 | `FORGE_LTO_RAW=1` | Libraries write unoptimized modules, and the executable optimizes everything from scratch (more cross-crate inlining, about twice the work) |
 | `FORGE_DYLIB_LTO=1` | Same step for a Rust `dylib`. It keeps global what rustc exports and makes the rest local |

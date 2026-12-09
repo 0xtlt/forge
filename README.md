@@ -70,7 +70,7 @@ $env:FORGE_EXPERIMENTAL_WINDOWS = '1'
 forge doctor
 ```
 
-Forge does not unwind on MSVC yet: units built with `panic = "unwind"` (Cargo's default, and every test) use LLVM, and `forge` says so once per build. Set `panic = "abort"` in the profile for Forge to compile them. See [Engineering notes → Windows x64 MSVC](docs/engineering-notes.md#windows-x64-msvc).
+Forge unwinds on MSVC with `__CxxFrameHandler3` funclets, as rustc+LLVM do: units built with `panic = "unwind"` (Cargo's default, and every test) go through Forge too. See [Engineering notes → Windows x64 MSVC](docs/engineering-notes.md#windows-x64-msvc).
 
 **Native Windows x64 GNU (experimental, from source):** requires a MinGW-w64 GNU toolchain (`x86_64-pc-windows-gnu`). From PowerShell:
 

@@ -4,9 +4,11 @@
 //! comes here.
 //!
 //! Only `<driver> -c <one source> -o <object>` with options known to have no
-//! other input and no other output is cached. Anything else (links, several
-//! sources, unknown options, a failing compiler) is the real compiler's,
-//! with the arguments as given.
+//! other input and no other output is cached. Links, several sources, unknown
+//! options, and setup or preprocessing failures fall through to the real
+//! compiler with the arguments as given. An eligible compilation that misses
+//! the cache runs that compiler with any target-prefix remaps; a compilation
+//! failure is returned directly, not retried with the original arguments.
 //!
 //! The key covers the compiler, the options and the preprocessed source,
 //! so a changed header, or one that appears where there was none, is

@@ -158,8 +158,9 @@ pub(crate) fn compare_under_constant(
 
 /// Packs common pure [`InstData`] variants bijectively into `(u64, u64)` (16 bytes)
 /// so `State::pure` uses 24-byte hash entries and 2-word equality instead of
-/// 48-byte `InstData` entries. Rare variants (wide `i128` constants, SIMD ops)
-/// fall back to `State::pure_large`.
+/// whole `InstData` entries. `i128` constants are packed too, by the low 64
+/// bits the IR keeps sign-extended; the SIMD variants fall back to
+/// `State::pure_large`.
 #[inline(always)]
 fn pack_pure_key(d: &InstData) -> Option<(u64, u64)> {
     match *d {
