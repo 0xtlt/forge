@@ -39,7 +39,14 @@ pub fn check_decls(d: &ModuleDecls) -> Result<(), String> {
         return Err("personality out of range".into());
     }
     // Object string tables are NUL-terminated.
-    if let Some(name) = d.funcs.iter().map(|f| &f.name).chain(d.datas.iter().map(|d| &d.name)).find(|n| n.contains('\0')) {
+    if let Some(name) = d
+        .funcs
+        .iter()
+        .map(|f| &f.name)
+        .chain(d.datas.iter().map(|d| &d.name))
+        .chain(d.data_aliases.iter().map(|a| &a.name))
+        .find(|n| n.contains('\0'))
+    {
         return Err(format!("symbol name {name:?} contains a NUL byte"));
     }
     for func in &d.funcs {
@@ -70,6 +77,17 @@ pub fn check_decls(d: &ModuleDecls) -> Result<(), String> {
             if data.kind == DataKind::Zeroed || data.bytes.len().saturating_sub(r.offset as usize) < ptr {
                 return Err(format!("@{}: relocation has no initialized pointer-sized slot", data.name));
             }
+        }
+    }
+    for alias in &d.data_aliases {
+        if alias.target.index() >= nd {
+            return Err(format!("@{}: data alias target out of range", alias.name));
+        }
+        if !alias.linkage.is_definition() {
+            return Err(format!("@{}: data alias must have a definition linkage", alias.name));
+        }
+        if !d.datas[alias.target.index()].linkage.is_definition() {
+            return Err(format!("@{}: data alias target @{} is not defined", alias.name, d.datas[alias.target.index()].name));
         }
     }
     Ok(())

@@ -299,7 +299,7 @@ impl<'tcx> CPlace<'tcx> {
         if layout.size.bytes() == 0 {
             return CPlace { inner: CPlaceInner::Addr(Pointer::dangling(crate::layout_align(layout)), None), layout };
         }
-        if layout.size.bytes() >= u32::MAX as u64 - 64 {
+        if layout.size.bytes() > u32::MAX as u64 {
             fx.tcx.dcx().fatal(format!("values of type {} are too big to store on the stack", layout.ty));
         }
         let ptr = fx.create_stack_slot(layout.size.bytes() as u32, layout.align.bytes() as u32);

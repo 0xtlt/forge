@@ -232,8 +232,11 @@ pub fn encode_binary_module(module: &Module) -> io::Result<Vec<u8>> {
     if module.defined_funcs().any(|(_, f)| f.opt_size != crate::OptSize::None) {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "forge-lto 3 does not support opt_size"));
     }
-    if module.decls.datas.iter().any(|d| d.used) {
+    if module.decls.datas.iter().any(|d| d.used || d.compiler_used) {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "forge-lto 3 does not support used statics"));
+    }
+    if !module.decls.data_aliases.is_empty() {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "forge-lto 3 does not support data aliases"));
     }
     if module.decls.datas.iter().any(|d| d.section.is_some()) {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "forge-lto 3 does not support link_section"));

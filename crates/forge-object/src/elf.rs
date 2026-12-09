@@ -249,6 +249,36 @@ pub(crate) fn write(
         data_sec[i] = Some(sec);
     }
 
+    // Data symbol aliases (e.g. externally implementable statics).
+    for alias in &decls.data_aliases {
+        let target_idx = dcanon[alias.target.index()] as usize;
+        let Some(sec) = data_sec[target_idx] else {
+            return Err(ObjectError(format!(
+                "data alias `{}` targets undefined data `{}`",
+                alias.name, decls.datas[target_idx].name
+            )));
+        };
+        let target = &decls.datas[target_idx];
+        let tls = target.kind == DataKind::ThreadLocal;
+        let (scope, weak) = scope_of(alias.linkage);
+        let raw_name = crate::parse_symbol_name(&alias.name).0;
+        let sym = obj.add_symbol(Symbol {
+            name: raw_name.as_bytes().to_vec(),
+            value: data_base[target_idx],
+            size: target.bytes.len() as u64,
+            kind: if tls { SymbolKind::Tls } else { SymbolKind::Data },
+            scope,
+            weak,
+            section: SymbolSection::Section(sec),
+            flags: SymbolFlags::None,
+        });
+        if let Some(import_id) = decls.data_by_name(&alias.name)
+            && !decls.datas[import_id.index()].linkage.is_definition()
+        {
+            syms.datas[import_id.index()] = Some(sym);
+        }
+    }
+
     // Symbols whose address is observed by non-call code relocations or
     // data relocations (for `.llvm_addrsig`, consumed by `lld --icf=safe`).
     let mut addrsig_syms: rustc_hash::FxHashSet<SymbolId> = Default::default();
@@ -1331,6 +1361,43 @@ block0(v0: i64):
         // e_ident[EI_OSABI]
         assert_eq!(object(true)[7], elf::ELFOSABI_GNU);
         assert_eq!(object(false)[7], elf::ELFOSABI_NONE);
+    }
+
+    #[test]
+    fn compiler_used_statics_omit_gnu_retain_and_osabi() {
+        let src = "data @reg local rodata align 1 = \"x\" compiler_used\n";
+        let m = forge_ir::parse::parse_module(src).unwrap();
+        let triple = Triple::parse("x86_64-unknown-linux-gnu").unwrap();
+        let bytes = write(&triple, &m.decls, &[], &ObjectOptions { unwind_info: false, ..Default::default() }).unwrap();
+        assert_eq!(bytes[7], elf::ELFOSABI_NONE);
+        let obj = ElfFile64::<object::Endianness>::parse(&*bytes).unwrap();
+        let sec = obj.section_by_name(".rodata.reg").unwrap();
+        let flags = sec.elf_section_header().sh_flags(object::Endianness::Little);
+        assert_eq!(flags & u64::from(elf::SHF_GNU_RETAIN), 0);
+    }
+
+    #[test]
+    fn data_aliases_share_section_and_bind_same_name_imports() {
+        let src = concat!(
+            "data @impl_s local rodata align 8 = \"\\05\\00\\00\\00\\00\\00\\00\\00\"\n",
+            "data @eii_s import rodata align 8 = \"\"\n",
+            "data @ptr_table export rodata align 8 = \"\\00\\00\\00\\00\\00\\00\\00\\00\" reloc 0 @eii_s\n",
+            "data_alias @eii_s weak @impl_s\n",
+        );
+        let m = forge_ir::parse::parse_module(src).unwrap();
+        let triple = Triple::parse("x86_64-unknown-linux-gnu").unwrap();
+        let bytes = write(&triple, &m.decls, &[], &ObjectOptions { unwind_info: false, ..Default::default() }).unwrap();
+        let obj = ElfFile64::<object::Endianness>::parse(&*bytes).unwrap();
+        let impl_sym = obj.symbols().find(|s| s.name() == Ok("impl_s")).unwrap();
+        let eii_syms: Vec<_> = obj.symbols().filter(|s| s.name() == Ok("eii_s")).collect();
+        // Exactly one `eii_s` symbol (defined weak alias, no duplicate undefined import).
+        assert_eq!(eii_syms.len(), 1);
+        let eii_sym = &eii_syms[0];
+        assert!(eii_sym.is_definition());
+        assert!(eii_sym.is_weak());
+        assert_eq!(eii_sym.section_index(), impl_sym.section_index());
+        assert_eq!(eii_sym.address(), impl_sym.address());
+        assert_eq!(eii_sym.size(), 8);
     }
 
     #[test]

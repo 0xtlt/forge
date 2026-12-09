@@ -282,9 +282,14 @@ pub(crate) fn write(
     let mut by_key: FxHashMap<u128, usize> = FxHashMap::with_capacity_and_hasher(decls.datas.len(), Default::default());
     // Not folded, but has the key of an earlier constant.
     let mut same_key = vec![false; decls.datas.len()];
+    let alias_names: rustc_hash::FxHashSet<&str> = if decls.data_aliases.is_empty() {
+        Default::default()
+    } else {
+        decls.data_aliases.iter().map(|a| a.name.as_str()).collect()
+    };
     let mut data_sym: Vec<Option<SymbolId>> = Vec::with_capacity(decls.datas.len());
     for (i, d) in decls.datas.iter().enumerate() {
-        if d.linkage == Linkage::Import && !used_d[i] {
+        if d.linkage == Linkage::Import && (!used_d[i] || alias_names.contains(d.name.as_str())) {
             data_sym.push(None);
             continue;
         }
@@ -357,7 +362,6 @@ pub(crate) fn write(
         record_name(&d.name, sym);
         data_sym.push(Some(sym));
     }
-    let data_sym = |d: usize| data_sym[d].expect("a data object that is defined or referenced has a symbol");
 
     // Code. Build the `__text` (and optional `__text_cold`) buffers once with
     // exact pre-sized capacities instead of growing `object`'s internal buffers.
@@ -509,9 +513,9 @@ pub(crate) fn write(
                 if !all_zero {
                     return Err(ObjectError(format!("link_section \"{spec}\" on `{}`: a zerofill section cannot hold initialized data or relocations", d.name)));
                 }
-                obj.add_symbol_bss(data_sym(i), sec, d.bytes.len() as u64, align)
+                obj.add_symbol_bss(data_sym[i].expect("defined data has a symbol"), sec, d.bytes.len() as u64, align)
             } else {
-                obj.add_symbol_data(data_sym(i), sec, &d.bytes, align)
+                obj.add_symbol_data(data_sym[i].expect("defined data has a symbol"), sec, &d.bytes, align)
             };
             data_off[i] = Some((sec, off));
             continue;
@@ -531,7 +535,7 @@ pub(crate) fn write(
                     false,
                     &format!("link_section on `{}`", d.name),
                 )?;
-                let off = obj.add_symbol_data(data_sym(i), sec, &d.bytes, align);
+                let off = obj.add_symbol_data(data_sym[i].expect("defined data has a symbol"), sec, &d.bytes, align);
                 data_off[i] = Some((sec, off));
                 continue;
             }
@@ -555,12 +559,47 @@ pub(crate) fn write(
             obj.section_id(sec)
         };
         let off = if matches!(sec, StandardSection::UninitializedData | StandardSection::UninitializedTls) {
-            obj.add_symbol_bss(data_sym(i), sec_id, d.bytes.len() as u64, align)
+            obj.add_symbol_bss(data_sym[i].expect("defined data has a symbol"), sec_id, d.bytes.len() as u64, align)
         } else {
-            obj.add_symbol_data(data_sym(i), sec_id, &d.bytes, align)
+            obj.add_symbol_data(data_sym[i].expect("defined data has a symbol"), sec_id, &d.bytes, align)
         };
         data_off[i] = Some((sec_id, off));
     }
+
+    // Data symbol aliases (e.g. externally implementable statics).
+    for alias in &decls.data_aliases {
+        let target_idx = dcanon[alias.target.index()] as usize;
+        let Some((sec, off)) = data_off[target_idx] else {
+            return Err(ObjectError(format!(
+                "data alias `{}` targets undefined data `{}`",
+                alias.name, decls.datas[target_idx].name
+            )));
+        };
+        let target = &decls.datas[target_idx];
+        let tls = target.kind == DataKind::ThreadLocal;
+        let (scope, weak) = scope_of(alias.linkage);
+        let (raw_name, verbatim) = crate::parse_symbol_name(&alias.name);
+        let sym = obj.add_symbol(Symbol {
+            name: if verbatim { Vec::new() } else { raw_name.as_bytes().to_vec() },
+            value: off,
+            size: target.bytes.len() as u64,
+            kind: if tls { SymbolKind::Tls } else { SymbolKind::Data },
+            scope,
+            weak,
+            section: SymbolSection::Section(sec),
+            flags: SymbolFlags::None,
+        });
+        if verbatim {
+            obj.symbol_mut(sym).name = raw_name.as_bytes().to_vec();
+        }
+        record_name(&alias.name, sym);
+        if let Some(import_id) = decls.data_by_name(&alias.name)
+            && !decls.datas[import_id.index()].linkage.is_definition()
+        {
+            data_sym[import_id.index()] = Some(sym);
+        }
+    }
+    let data_sym = |d: usize| data_sym[d].expect("a data object that is defined or referenced has a symbol");
 
     // Library-call symbols (memcpy, __udivti3, ...), shared with
     // same-named declarations.
@@ -1869,5 +1908,26 @@ block0:
         }
         assert_eq!(fde_pcs, vec![text_addr, text_addr + 16, cold_addr]);
         assert_eq!(fde_lsdas, vec![et_addr]);
+    }
+
+    #[test]
+    fn macho_data_aliases_share_address_and_bind_same_name_imports() {
+        use object::{Object as _, ObjectSymbol as _};
+        let src = concat!(
+            "data @impl_s local rodata align 8 = \"\\05\\00\\00\\00\\00\\00\\00\\00\"\n",
+            "data @eii_s import rodata align 8 = \"\"\n",
+            "data @ptr_table export rodata align 8 = \"\\00\\00\\00\\00\\00\\00\\00\\00\" reloc 0 @eii_s\n",
+            "data_alias @eii_s export @impl_s\n",
+        );
+        let m = forge_ir::parse::parse_module(src).unwrap();
+        let triple = Triple::parse("aarch64-apple-darwin").unwrap();
+        let bytes = write(&triple, &m.decls, &[], &ObjectOptions { unwind_info: false, ..Default::default() }).unwrap();
+        let obj = object::File::parse(&*bytes).unwrap();
+        let impl_sym = obj.symbols().find(|s| s.name() == Ok("_impl_s")).unwrap();
+        let eii_syms: Vec<_> = obj.symbols().filter(|s| s.name() == Ok("_eii_s")).collect();
+        assert_eq!(eii_syms.len(), 1);
+        assert!(eii_syms[0].is_definition());
+        assert_eq!(eii_syms[0].section_index(), impl_sym.section_index());
+        assert_eq!(eii_syms[0].address(), impl_sym.address());
     }
 }

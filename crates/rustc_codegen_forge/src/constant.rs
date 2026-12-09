@@ -320,8 +320,12 @@ pub(crate) fn data_id_for_static(mcx: &mut ModuleCx<'_>, def_id: DefId, definiti
         tcx.dcx().fatal(format!("`{symbol_name}` declared as both a static and a function"));
     }
     let id = mcx.module.declare_data(symbol_name, linkage, kind);
-    if definition && attrs.flags.intersects(CodegenFnAttrFlags::USED_COMPILER | CodegenFnAttrFlags::USED_LINKER) {
-        mcx.module.decls.datas[id.index()].used = true;
+    if definition {
+        if attrs.flags.contains(CodegenFnAttrFlags::USED_LINKER) {
+            mcx.module.decls.datas[id.index()].used = true;
+        } else if attrs.flags.contains(CodegenFnAttrFlags::USED_COMPILER) {
+            mcx.module.decls.datas[id.index()].compiler_used = true;
+        }
     }
     if definition && let Some(section) = attrs.link_section {
         if tls {
@@ -335,6 +339,18 @@ pub(crate) fn data_id_for_static(mcx: &mut ModuleCx<'_>, def_id: DefId, definiti
         }
     }
     mcx.statics.insert(def_id, (id, definition));
+    if definition && !attrs.foreign_item_symbol_aliases.is_empty() {
+        let is_compiler_builtins = tcx.is_compiler_builtins(rustc_hir::def_id::LOCAL_CRATE);
+        for &(alias_def_id, alias_linkage, alias_vis) in &attrs.foreign_item_symbol_aliases {
+            let alias_instance = Instance::mono(tcx, alias_def_id);
+            let alias_name = crate::instance_symbol_name(tcx, alias_instance);
+            if alias_name == symbol_name {
+                continue;
+            }
+            let alias_ir_linkage = crate::driver::linkage_for(alias_linkage, alias_vis, is_compiler_builtins);
+            mcx.module.decls.add_data_alias(alias_name, id, alias_ir_linkage);
+        }
+    }
     id
 }
 

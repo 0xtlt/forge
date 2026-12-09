@@ -1727,4 +1727,104 @@ fn main() {
             assert!(run.status.success(), "simd_ops_ok -O{opt} run failed:\n{}", String::from_utf8_lossy(&run.stderr));
         }
     }
+
+    #[cfg(all(unix, forge_rustc_1_102))]
+    #[test]
+    fn eii_functions_statics_and_used_compiler_strip_end_to_end() {
+        let Some(plugin) = find_plugin_for_tests() else {
+            return;
+        };
+        let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+        if !rustc_is_nightly(&rustc) {
+            return;
+        }
+        let dir = test_temp_dir("eii-and-used-compiler");
+
+        // 1. EII: default fn, explicit override, #[track_caller], and static same-address.
+        let eii_rs = dir.0.join("eii.rs");
+        let eii_bin = exe_path(&dir.0, "eii");
+        std::fs::write(
+            &eii_rs,
+            r#"
+#![feature(extern_item_impls)]
+use std::panic::Location;
+
+#[eii(fn_def)]
+pub fn call_def(x: u64) -> u64 { x + 1 }
+
+#[track_caller]
+#[eii(fn_ov)]
+pub fn call_ov(x: u64) -> u64;
+
+#[fn_ov]
+fn impl_ov(x: u64) -> u64 {
+    assert!(Location::caller().line() > 0);
+    x + 10
+}
+
+#[eii(st_expl)]
+static ST_DECL: u64;
+
+#[st_expl]
+static ST_IMPL: u64 = 77;
+
+fn main() {
+    assert_eq!(call_def(5), 6);
+    assert_eq!(call_ov(5), 15);
+    assert_eq!(ST_DECL, 77);
+    assert_eq!(&ST_DECL as *const u64 as usize, &ST_IMPL as *const u64 as usize);
+}
+"#,
+        )
+        .unwrap();
+        for opt in ["0", "2"] {
+            let out = std::process::Command::new(&rustc)
+                .arg(format!("-Zcodegen-backend={}", plugin.display()))
+                .arg(format!("-Copt-level={opt}"))
+                .arg(&eii_rs)
+                .arg("-o")
+                .arg(&eii_bin)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "eii -O{opt} compile failed:\n{}", String::from_utf8_lossy(&out.stderr));
+            let run = std::process::Command::new(&eii_bin).output().unwrap();
+            assert!(run.status.success(), "eii -O{opt} run failed:\n{}", String::from_utf8_lossy(&run.stderr));
+        }
+
+        // 2. #[used(compiler)] + unused #[no_mangle] referencing an undefined symbol must GC-strip cleanly.
+        let strip_rs = dir.0.join("strip.rs");
+        let strip_bin = exe_path(&dir.0, "strip");
+        std::fs::write(
+            &strip_rs,
+            r#"
+#![feature(used_with_arg)]
+
+unsafe extern "C" {
+    unsafe static FORGE_SHOULD_BE_STRIPPED_UNDEF: usize;
+}
+
+#[unsafe(no_mangle)]
+pub unsafe fn unused_no_mangle_fn() -> usize {
+    unsafe { FORGE_SHOULD_BE_STRIPPED_UNDEF }
+}
+
+#[used(compiler)]
+pub static UNUSED_COMPILER_USED: unsafe fn() -> usize = || unsafe { FORGE_SHOULD_BE_STRIPPED_UNDEF };
+
+fn main() {}
+"#,
+        )
+        .unwrap();
+        let out = std::process::Command::new(&rustc)
+            .arg(format!("-Zcodegen-backend={}", plugin.display()))
+            .arg("--edition=2024")
+            .arg(&strip_rs)
+            .arg("-o")
+            .arg(&strip_bin)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "strip compile failed:\n{}", String::from_utf8_lossy(&out.stderr));
+        let run = std::process::Command::new(&strip_bin).output().unwrap();
+        assert!(run.status.success(), "strip run failed:\n{}", String::from_utf8_lossy(&run.stderr));
+    }
 }
