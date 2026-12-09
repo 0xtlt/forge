@@ -299,12 +299,14 @@ fn valid_toolchain(tc: &str) -> bool {
 pub fn cmd(args: &[String]) -> i32 {
     let opts = match parse_args(args) {
         Ok(o) => o,
+        Err(e) if e.is_empty() => {
+            println!("{USAGE}");
+            return 0;
+        }
         Err(e) => {
-            if !e.is_empty() {
-                eprintln!("forge self-update: {e}");
-            }
+            eprintln!("forge self-update: {e}");
             eprintln!("{USAGE}");
-            return if e.is_empty() { 0 } else { 2 };
+            return 2;
         }
     };
     match run(&opts) {
