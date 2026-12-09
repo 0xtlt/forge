@@ -193,6 +193,15 @@ pub struct Memory {
     /// by-value parameter copy of the current call frames, sorted by base.
     #[cfg(debug_assertions)]
     pub stack_objects: Vec<(u64, u64)>,
+    /// Debug-only provenance of the data objects laid out by the
+    /// interpreter: `(base, end)` of every global, sorted by base.
+    #[cfg(debug_assertions)]
+    pub data_objects: Vec<(u64, u64)>,
+    /// Debug-only provenance of the heap allocations made so far:
+    /// `(base, end)` of every `malloc`/`calloc`/`realloc` block, sorted by
+    /// base (the bump heap never reuses an address).
+    #[cfg(debug_assertions)]
+    pub heap_objects: Vec<(u64, u64)>,
 }
 
 impl Memory {
@@ -214,28 +223,50 @@ impl Memory {
         self.stack_objects.retain(|&(b, _)| b < base);
     }
 
-    /// Debug-only provenance check: an access that starts inside one stack
-    /// object must not extend past its end. The flat model would let it
-    /// silently reach the next object; a real machine has no provenance for
-    /// that, so it is UB.
+    /// Debug-only: records the data object `[base, base + size)`. Objects are
+    /// laid out in increasing address order and never overlap.
     #[cfg(debug_assertions)]
-    fn check_stack_object(&self, addr: u64, len: u64) {
-        if addr >> 32 != 2 {
-            return;
+    pub fn add_data_object(&mut self, base: u64, size: u64) {
+        if size != 0 {
+            self.data_objects.push((base, base + size));
         }
-        // Objects are pushed in increasing address order (frames grow up).
-        let i = self.stack_objects.partition_point(|&(b, _)| b <= addr);
+    }
+
+    /// Debug-only: records the heap object `[base, base + size)`. The bump
+    /// allocator only hands out increasing addresses, so the list stays
+    /// sorted and objects never overlap.
+    #[cfg(debug_assertions)]
+    pub fn add_heap_object(&mut self, base: u64, size: u64) {
+        if size != 0 {
+            self.heap_objects.push((base, base + size));
+        }
+    }
+
+    /// Debug-only provenance check: an access that starts inside one object
+    /// must not extend past its end. The flat model would let it silently
+    /// reach the next object; a real machine has no provenance for that, so
+    /// it is UB.
+    #[cfg(debug_assertions)]
+    fn check_object(&self, addr: u64, len: u64) {
+        let (region, objects) = match addr >> 32 {
+            1 => ("data", &self.data_objects),
+            2 => ("stack", &self.stack_objects),
+            3 => ("heap", &self.heap_objects),
+            _ => return,
+        };
+        // Objects are recorded in increasing address order.
+        let i = objects.partition_point(|&(b, _)| b <= addr);
         if i == 0 {
             return;
         }
-        let (base, end) = self.stack_objects[i - 1];
+        let (base, end) = objects[i - 1];
         if addr >= end {
             return;
         }
         let access_end = addr.saturating_add(len);
         debug_assert!(
             access_end <= end,
-            "stack access {addr:#x}+{len:#x} starts in object {base:#x}..{end:#x} but extends past it"
+            "{region} access {addr:#x}+{len:#x} starts in object {base:#x}..{end:#x} but extends past it"
         );
     }
 
@@ -257,7 +288,7 @@ impl Memory {
     }
     pub fn slice(&self, addr: u64, len: u64) -> Result<&[u8], Trap> {
         #[cfg(debug_assertions)]
-        self.check_stack_object(addr, len);
+        self.check_object(addr, len);
         let oob = Trap::OutOfBounds { addr, size: len };
         let r = self.region(addr).ok_or_else(|| oob.clone())?;
         let off = (addr & 0xffff_ffff) as usize;
@@ -269,7 +300,7 @@ impl Memory {
     }
     pub fn slice_mut(&mut self, addr: u64, len: u64) -> Result<&mut [u8], Trap> {
         #[cfg(debug_assertions)]
-        self.check_stack_object(addr, len);
+        self.check_object(addr, len);
         let oob = Trap::OutOfBounds { addr, size: len };
         let r = self.region_mut(addr).ok_or_else(|| oob.clone())?;
         let off = (addr & 0xffff_ffff) as usize;
@@ -322,6 +353,8 @@ impl Memory {
         self.heap.resize(end, 0);
         let addr = HEAP_BASE + off as u64;
         self.heap_sizes.insert(addr, size);
+        #[cfg(debug_assertions)]
+        self.add_heap_object(addr, size);
         Ok(addr)
     }
     pub fn copy(&mut self, dst: u64, src: u64, len: u64) -> Result<(), Trap> {
@@ -403,6 +436,8 @@ impl<'m> Interpreter<'m> {
             top = align_up(top, d.align as usize);
             data_addr.push(DATA_BASE + top as u64);
             let len = if d.linkage == Linkage::Import && d.bytes.is_empty() { 64 } else { d.bytes.len().max(1) };
+            #[cfg(debug_assertions)]
+            mem.add_data_object(DATA_BASE + top as u64, len as u64);
             top += len;
         }
         mem.data = vec![0u8; top + 16];
