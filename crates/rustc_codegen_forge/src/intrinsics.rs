@@ -1261,6 +1261,11 @@ fn codegen_float_intrinsic<'tcx>(
             let name = format!("__forge_a64_raw_{:08x}_Dnma_{ty}{ty}{ty}{ty}", if f32 { 0x1F00_0000 } else { 0x1F40_0000 });
             fx.lib_call(&name, &[ty; 3], &[ty], &vals)[0]
         }
+        "fma" | "fmuladd" if crate::simd::has_x86_feature(fx, "fma") => {
+            let vals: Vec<Value> = args[..3].iter().map(|a| codegen_operand(fx, &a.node).load_scalar(fx)).collect();
+            let name = if f32 { "__forge_x86_vfmadd_ss" } else { "__forge_x86_vfmadd_sd" };
+            fx.lib_call(name, &[ty; 3], &[ty], &vals)[0]
+        }
         // Fusing is optional: a `fma` call costs more than both operations.
         "fmuladd" => {
             let vals: Vec<Value> = args[..3].iter().map(|a| codegen_operand(fx, &a.node).load_scalar(fx)).collect();

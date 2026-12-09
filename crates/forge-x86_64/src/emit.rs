@@ -1515,7 +1515,9 @@ fn is_pure_def(mi: &MInst) -> bool {
         | MInst::VexUnImm256 { .. }
         | MInst::VexShiftImm256 { .. }
         | MInst::VexBlendv256 { .. }
+        | MInst::VexBlendv { .. }
         | MInst::VexMovmsk256 { .. }
+        | MInst::Fma { .. }
         | MInst::VAlu { .. }
         | MInst::VAluImm { .. }
         | MInst::VAluPool { .. }
@@ -2858,7 +2860,9 @@ fn dead_def_reg(mi: MInst) -> Option<PReg> {
         | MInst::VexUnImm256 { rd, .. }
         | MInst::VexShiftImm256 { rd, .. }
         | MInst::VexBlendv256 { rd, .. }
+        | MInst::VexBlendv { rd, .. }
         | MInst::VexMovmsk256 { rd, .. }
+        | MInst::Fma { rd, .. }
         | MInst::StackAddr { rd, .. }
         | MInst::SymbolAddr { rd, got: false, .. }
         | MInst::Mov { rd, .. }
@@ -3279,7 +3283,13 @@ fn inst_uses_ymm(mi: &MInst, ymm: bool) -> bool {
         | MInst::VexShiftImm256 { .. }
         | MInst::VexBlendv256 { .. }
         | MInst::VexMovmsk256 { .. }
-        | MInst::VexPtest256 { .. } => true,
+        | MInst::VexPtest256 { .. }
+        | MInst::VexBlendv { wide: true, .. }
+        | MInst::VTest { wide: true, .. }
+        | MInst::VexBroadcastMem { wide: true, .. }
+        | MInst::VexMaskLoad { wide: true, .. }
+        | MInst::VexMaskStore { wide: true, .. }
+        | MInst::Fma { kind: FmaKind::Ps256 | FmaKind::Pd256, .. } => true,
         // VConst256 [0; 4] emits L=0 `vxorps xmm, xmm, xmm`; non-zero emits L=1.
         MInst::VConst256 { bits, .. } => bits != [0, 0, 0, 0],
         MInst::VMov { rd, rn } => ymm && rd != rn,
@@ -3315,13 +3325,22 @@ fn vex128_kind(op: SseOp) -> Option<Vex128Kind> {
         | sse::MOVUPS
         | sse::MOVUPS_ST
         | sse::MOVDDUP
+        | sse::MOVSLDUP
+        | sse::MOVSHDUP
         | sse::ROUNDPS
         | sse::ROUNDPD
+        | sse::PERMILPS_IMM
+        | sse::PERMILPD_IMM
+        | sse::VTESTPS
+        | sse::VTESTPD
         | sse::CVTDQ2PS
         | sse::CVTTPS2DQ
         | sse::CVTPS2DQ
         | sse::CVTPD2DQ
         | sse::CVTTPD2DQ
+        | sse::CVTDQ2PD
+        | sse::CVTPS2PD
+        | sse::CVTPD2PS
         | sse::PMOVZXDQ
         | sse::PHMINPOSUW
         | sse::PSHUFD
@@ -3342,7 +3361,16 @@ fn vex128_kind(op: SseOp) -> Option<Vex128Kind> {
         | sse::ADDSD
         | sse::ADDPS
         | sse::ADDPD
+        | sse::HADDPS
         | sse::HADDPD
+        | sse::HSUBPS
+        | sse::HSUBPD
+        | sse::ADDSUBPS
+        | sse::ADDSUBPD
+        | sse::BLENDPS
+        | sse::BLENDPD
+        | sse::PERMILPS_VAR
+        | sse::PERMILPD_VAR
         | sse::MULSS
         | sse::MULSD
         | sse::MULPS
@@ -5179,6 +5207,68 @@ impl Emitter<'_> {
                 let d = h(rd);
                 self.setcc(cc, d);
                 enc::rr(self.code, 0, false, 0x0FB6, d, d, 2);
+            }
+            MInst::VexBlendv { op, wide, rd, rn, rm, mask } => {
+                let (map, pp, w, opc) = op.to_vex().expect("VexBlendv op has VEX map");
+                enc::vex_rr_is4(self.code, map, pp, w, wide, opc, h(rd), h(rn), h(rm), h(mask));
+            }
+            MInst::VTest { op, wide, rn, rm } => {
+                let (map, pp, w, opc) = op.to_vex().expect("VTest op has VEX map");
+                enc::vex_rr(self.code, map, pp, w, wide, opc, h(rn), 0, h(rm));
+            }
+            MInst::VexBroadcastMem { op, wide, rd, mem } => {
+                let m = self.amode(mem);
+                let (map, pp, w, opc) = op.to_vex().expect("VexBroadcastMem op has VEX map");
+                enc::vex_rm(self.code, map, pp, w, wide, opc, h(rd), 0, m);
+            }
+            MInst::VexMaskLoad { pd, wide, rd, mask, mem } => {
+                let m = self.amode(mem);
+                let opc = if pd { 0x2D } else { 0x2C };
+                enc::vex_rm(self.code, VexMap::Of38, VexPp::P66, false, wide, opc, h(rd), h(mask), m);
+            }
+            MInst::VexMaskStore { pd, wide, rs, mask, mem } => {
+                let m = self.amode(mem);
+                let opc = if pd { 0x2F } else { 0x2E };
+                enc::vex_rm(self.code, VexMap::Of38, VexPp::P66, false, wide, opc, h(rs), h(mask), m);
+            }
+            MInst::Fma { op, kind, rd, ra, rb, rc } => {
+                let (d, a, b, c) = (h(rd), h(ra), h(rb), h(rc));
+                let (w, l, scalar) = match kind {
+                    FmaKind::Ss => (false, false, true),
+                    FmaKind::Sd => (true, false, true),
+                    FmaKind::Ps128 => (false, false, false),
+                    FmaKind::Pd128 => (true, false, false),
+                    FmaKind::Ps256 => (false, true, false),
+                    FmaKind::Pd256 => (true, true, false),
+                };
+                let low = match (op, scalar) {
+                    (FmaOp::Fmadd, false) => 0x08,
+                    (FmaOp::Fmadd, true) => 0x09,
+                    (FmaOp::Fmsub, false) => 0x0A,
+                    (FmaOp::Fmsub, true) => 0x0B,
+                    (FmaOp::Fnmadd, false) => 0x0C,
+                    (FmaOp::Fnmadd, true) => 0x0D,
+                    (FmaOp::Fnmsub, false) => 0x0E,
+                    (FmaOp::Fnmsub, true) => 0x0F,
+                    (FmaOp::Fmaddsub, false) => 0x06,
+                    (FmaOp::Fmsubadd, false) => 0x07,
+                    _ => unreachable!("fmaddsub/fmsubadd are packed-only"),
+                };
+                let (form, vvvv, rm) = if d == c {
+                    (0xB0, a, b)
+                } else if d == b {
+                    (0xA0, a, c)
+                } else if d == a {
+                    (0x90, c, b)
+                } else {
+                    if l {
+                        self.vmovaps256(d, c);
+                    } else {
+                        self.movaps(d, c);
+                    }
+                    (0xB0, a, b)
+                };
+                enc::vex_rr(self.code, VexMap::Of38, VexPp::P66, w, l, form | low, d, vvvv, rm);
             }
             MInst::VAlu { op, comm, rd, rn, rm } => {
                 let (d, n, m) = (h(rd), h(rn), h(rm));

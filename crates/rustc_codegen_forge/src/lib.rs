@@ -233,10 +233,49 @@ impl CodegenBackend for ForgeCodegenBackend {
                 Os::None => vec![],
                 _ => vec![sym::neon, Symbol::intern("fp-armv8")],
             },
-            // The x86-64 baseline. (The backend itself uses up to SSE4.2,
-            // but `core::arch` code selected by wider features would call
-            // LLVM intrinsics the frontend does not know.)
-            Arch::X86_64 => vec![Symbol::intern("x87"), Symbol::intern("fxsr"), Symbol::intern("sse"), sym::sse2],
+            // The x86-64 baseline. Explicit `-Ctarget-feature=+avx/+avx2/+fma`
+            // flags opt in to wider register ABIs and native AVX/FMA lowering.
+            Arch::X86_64 => {
+                let mut features = vec![Symbol::intern("x87"), Symbol::intern("fxsr"), Symbol::intern("sse"), sym::sse2];
+                let (mut avx, mut avx2, mut fma) = (false, false, false);
+                for f in sess.opts.cg.target_feature.split(',') {
+                    match f.trim() {
+                        "+avx" => avx = true,
+                        "+avx2" => {
+                            avx = true;
+                            avx2 = true;
+                        }
+                        "+fma" => {
+                            avx = true;
+                            fma = true;
+                        }
+                        "-avx" => {
+                            avx = false;
+                            avx2 = false;
+                            fma = false;
+                        }
+                        "-avx2" => avx2 = false,
+                        "-fma" => fma = false,
+                        _ => {}
+                    }
+                }
+                if avx {
+                    features.extend([
+                        Symbol::intern("sse3"),
+                        Symbol::intern("ssse3"),
+                        Symbol::intern("sse4.1"),
+                        Symbol::intern("sse4.2"),
+                        Symbol::intern("avx"),
+                    ]);
+                }
+                if avx2 {
+                    features.push(Symbol::intern("avx2"));
+                }
+                if fma {
+                    features.push(Symbol::intern("fma"));
+                }
+                features
+            }
             Arch::Wasm32 => {
                 let mut features = vec![
                     Symbol::intern("bulk-memory"),

@@ -32,7 +32,7 @@ fn reg_type(reg: Reg) -> Type {
         // standalone SIMD argument. No floating-point conversion takes place.
         (RegKind::Float, 8) | (RegKind::Vector { .. }, 8) => Type::F64,
         (RegKind::Float, 16) | (RegKind::Vector { .. }, 16) => Type::V128,
-        (RegKind::Vector { .. }, 32) => Type::V256,
+        (RegKind::Float, 32) | (RegKind::Vector { .. }, 32) => Type::V256,
         _ => panic!("rustc_codegen_forge: unsupported ABI register {reg:?}"),
     }
 }

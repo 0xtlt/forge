@@ -444,6 +444,16 @@ fn well_known(d: &FuncDecl) -> Option<Summary> {
         // not mark their inputs `nocapture`.
         return Some(Summary { no_write: true, ret_fresh: false, nocapture: 0, readonly: 0, null_tested: 0 });
     }
+    if let Some((spec, _)) = forge_ir::x86_intrinsic::lookup_x86_intrinsic(&d.name)
+        && matches!(
+            spec.kind,
+            forge_ir::x86_intrinsic::X86IntrinsicKind::AvxBroadcastMem
+                | forge_ir::x86_intrinsic::X86IntrinsicKind::AvxMaskLoad
+        )
+    {
+        let ptrs = all & 0b1;
+        return Some(Summary { no_write: true, ret_fresh: false, nocapture: ptrs, readonly: ptrs, null_tested: 0 });
+    }
     let n = d.name.as_str();
     if matches!(n, "memcmp" | "bcmp") {
         let ptrs = all & 0b11;
@@ -2420,5 +2430,48 @@ block2: cold
             let has_cleanup = unwind_fn.layout_insts().any(|(_, i)| matches!(*unwind_fn.inst(i), InstData::Call { callee, .. } if callee == cleanup_opt_id));
             assert!(has_invoke && has_cleanup, "{level:?}: invoke and cleanup pad around weak callee must be preserved:\n{m}");
         }
+    }
+
+    #[test]
+    fn avx_float_fma_and_maskmov_summaries() {
+        let m = parse_module(r#"
+decl @__forge_x86_vfmadd_ps_256(v256, v256, v256) -> v256 import
+decl @__forge_x86_minps_256(v256, v256) -> v256 import
+decl @__forge_x86_cmpps_256_17(v256, v256) -> v256 import
+decl @__forge_x86_vtestz_ps_256(v256, v256) -> i32 import
+decl @__forge_x86_broadcastss_256(i64) -> v256 import
+decl @__forge_x86_maskload_ps_256(i64, v256) -> v256 import
+decl @__forge_x86_maskstore_ps_256(i64, v256, v256) import
+
+func @caller(i64, v256) -> i32 local {
+block0(p: i64, m: v256):
+  a = call @__forge_x86_broadcastss_256(p)
+  b = call @__forge_x86_maskload_ps_256(p, m)
+  c = call @__forge_x86_vfmadd_ps_256(a, b, m)
+  d = call @__forge_x86_minps_256(c, a)
+  e = call @__forge_x86_cmpps_256_17(d, b)
+  r = call @__forge_x86_vtestz_ps_256(e, m)
+  return r
+}
+"#).unwrap();
+        verify_module(&m).unwrap();
+        let table = solve_module(&m.bodies, &m.decls).unwrap();
+        for pure_sym in [
+            "__forge_x86_vfmadd_ps_256",
+            "__forge_x86_minps_256",
+            "__forge_x86_cmpps_256_17",
+            "__forge_x86_vtestz_ps_256",
+        ] {
+            let s = table.get(m.decls.func_by_name(pure_sym).unwrap()).unwrap();
+            assert!(s.no_write, "{pure_sym} must be no_write: {s:?}");
+        }
+        for ro_sym in ["__forge_x86_broadcastss_256", "__forge_x86_maskload_ps_256"] {
+            let s = table.get(m.decls.func_by_name(ro_sym).unwrap()).unwrap();
+            assert!(s.no_write && s.arg_readonly(0) && s.arg_nocapture(0), "{ro_sym} must be no_write+readonly+nocapture: {s:?}");
+        }
+        let store_id = m.decls.func_by_name("__forge_x86_maskstore_ps_256").unwrap();
+        assert!(table.get(store_id).is_none_or(|s| !s.no_write), "maskstore must not be no_write");
+        let caller = table.get(m.decls.func_by_name("caller").unwrap()).unwrap();
+        assert!(caller.no_write && caller.arg_readonly(0) && caller.arg_nocapture(0), "caller: {caller:?}");
     }
 }

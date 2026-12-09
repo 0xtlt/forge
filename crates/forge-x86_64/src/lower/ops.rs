@@ -2649,6 +2649,485 @@ impl<'a> Lower<'a> {
                 let rm = self.reg(args[1]);
                 self.emit(MInst::Crc32 { sz, rd, rn, rm });
             }
+            K::Fma => {
+                if !self.c.fma {
+                    return unsupported("FMA3 instructions require the `fma` target feature on x86-64");
+                }
+                let (mut op, kind, ty) = match spec.name {
+                    "vfmadd_ss" => (FmaOp::Fmadd, FmaKind::Ss, Type::F32),
+                    "vfmadd_sd" => (FmaOp::Fmadd, FmaKind::Sd, Type::F64),
+                    "vfmsub_ss" => (FmaOp::Fmsub, FmaKind::Ss, Type::F32),
+                    "vfmsub_sd" => (FmaOp::Fmsub, FmaKind::Sd, Type::F64),
+                    "vfnmadd_ss" => (FmaOp::Fnmadd, FmaKind::Ss, Type::F32),
+                    "vfnmadd_sd" => (FmaOp::Fnmadd, FmaKind::Sd, Type::F64),
+                    "vfnmsub_ss" => (FmaOp::Fnmsub, FmaKind::Ss, Type::F32),
+                    "vfnmsub_sd" => (FmaOp::Fnmsub, FmaKind::Sd, Type::F64),
+                    "vfmadd_ps_128" => (FmaOp::Fmadd, FmaKind::Ps128, Type::V128),
+                    "vfmadd_pd_128" => (FmaOp::Fmadd, FmaKind::Pd128, Type::V128),
+                    "vfmsub_ps_128" => (FmaOp::Fmsub, FmaKind::Ps128, Type::V128),
+                    "vfmsub_pd_128" => (FmaOp::Fmsub, FmaKind::Pd128, Type::V128),
+                    "vfnmadd_ps_128" => (FmaOp::Fnmadd, FmaKind::Ps128, Type::V128),
+                    "vfnmadd_pd_128" => (FmaOp::Fnmadd, FmaKind::Pd128, Type::V128),
+                    "vfnmsub_ps_128" => (FmaOp::Fnmsub, FmaKind::Ps128, Type::V128),
+                    "vfnmsub_pd_128" => (FmaOp::Fnmsub, FmaKind::Pd128, Type::V128),
+                    "vfmaddsub_ps_128" => (FmaOp::Fmaddsub, FmaKind::Ps128, Type::V128),
+                    "vfmaddsub_pd_128" => (FmaOp::Fmaddsub, FmaKind::Pd128, Type::V128),
+                    "vfmsubadd_ps_128" => (FmaOp::Fmsubadd, FmaKind::Ps128, Type::V128),
+                    "vfmsubadd_pd_128" => (FmaOp::Fmsubadd, FmaKind::Pd128, Type::V128),
+                    "vfmadd_ps_256" => (FmaOp::Fmadd, FmaKind::Ps256, Type::V256),
+                    "vfmadd_pd_256" => (FmaOp::Fmadd, FmaKind::Pd256, Type::V256),
+                    "vfmsub_ps_256" => (FmaOp::Fmsub, FmaKind::Ps256, Type::V256),
+                    "vfmsub_pd_256" => (FmaOp::Fmsub, FmaKind::Pd256, Type::V256),
+                    "vfnmadd_ps_256" => (FmaOp::Fnmadd, FmaKind::Ps256, Type::V256),
+                    "vfnmadd_pd_256" => (FmaOp::Fnmadd, FmaKind::Pd256, Type::V256),
+                    "vfnmsub_ps_256" => (FmaOp::Fnmsub, FmaKind::Ps256, Type::V256),
+                    "vfnmsub_pd_256" => (FmaOp::Fnmsub, FmaKind::Pd256, Type::V256),
+                    "vfmaddsub_ps_256" => (FmaOp::Fmaddsub, FmaKind::Ps256, Type::V256),
+                    "vfmaddsub_pd_256" => (FmaOp::Fmaddsub, FmaKind::Pd256, Type::V256),
+                    "vfmsubadd_ps_256" => (FmaOp::Fmsubadd, FmaKind::Ps256, Type::V256),
+                    "vfmsubadd_pd_256" => (FmaOp::Fmsubadd, FmaKind::Pd256, Type::V256),
+                    _ => return unsupported(format!("FMA3 intrinsic {}", spec.name)),
+                };
+                if args.len() != 3
+                    || sig.params.len() != 3
+                    || sig.params.iter().any(|p| p.ty != ty)
+                    || sig.returns.len() != 1
+                    || sig.returns[0].ty != ty
+                {
+                    return unsupported("FMA3 intrinsic signature");
+                }
+                let (mut a, mut b, mut c) = (args[0], args[1], args[2]);
+                // Fuse single-use `fneg` on inputs of `vfmadd_*` into `vfmsub`/`vfnmadd`/`vfnmsub`.
+                if op == FmaOp::Fmadd {
+                    let expected_shape = match kind {
+                        FmaKind::Ps128 => Some(VecShape::F32x4),
+                        FmaKind::Pd128 => Some(VecShape::F64x2),
+                        FmaKind::Ps256 => Some(VecShape::F32x8),
+                        FmaKind::Pd256 => Some(VecShape::F64x4),
+                        FmaKind::Ss | FmaKind::Sd => None,
+                    };
+                    let strip_fneg = |me: &mut Self, v: Value| -> Option<Value> {
+                        let d = me.fusable(v, inst)?;
+                        let inner = match *me.f.inst(d) {
+                            InstData::Unary { op: UnaryOp::Fneg, arg, .. } if expected_shape.is_none() => arg,
+                            InstData::VUnary { op: UnaryOp::Fneg, shape, arg } if expected_shape == Some(shape) => arg,
+                            _ => return None,
+                        };
+                        me.fuse(d);
+                        Some(inner)
+                    };
+                    let mut neg_prod = false;
+                    let mut neg_acc = false;
+                    if let Some(inner) = strip_fneg(self, a) {
+                        a = inner;
+                        neg_prod = !neg_prod;
+                    }
+                    if let Some(inner) = strip_fneg(self, b) {
+                        b = inner;
+                        neg_prod = !neg_prod;
+                    }
+                    if let Some(inner) = strip_fneg(self, c) {
+                        c = inner;
+                        neg_acc = true;
+                    }
+                    op = match (neg_prod, neg_acc) {
+                        (false, false) => FmaOp::Fmadd,
+                        (false, true) => FmaOp::Fmsub,
+                        (true, false) => FmaOp::Fnmadd,
+                        (true, true) => FmaOp::Fnmsub,
+                    };
+                }
+                let rd = self.vreg(self.f.first_result(inst));
+                let ra = self.reg(a);
+                let rb = self.reg(b);
+                let rc = self.reg(c);
+                self.emit(MInst::Fma { op, kind, rd, ra, rb, rc });
+            }
+            K::AvxFloatBinary256 => {
+                if !self.c.avx {
+                    return unsupported("AVX 256-bit float instructions require the `avx` target feature on x86-64");
+                }
+                if args.len() != 2
+                    || sig.params.len() != 2
+                    || sig.params.iter().any(|p| p.ty != Type::V256)
+                    || sig.returns.len() != 1
+                    || sig.returns[0].ty != Type::V256
+                {
+                    return unsupported("AVX 256-bit float binary intrinsic signature");
+                }
+                let op = match spec.name {
+                    "minps_256" => sse::MINPS,
+                    "maxps_256" => sse::MAXPS,
+                    "minpd_256" => sse::MINPD,
+                    "maxpd_256" => sse::MAXPD,
+                    "haddps_256" => sse::HADDPS,
+                    "haddpd_256" => sse::HADDPD,
+                    "hsubps_256" => sse::HSUBPS,
+                    "hsubpd_256" => sse::HSUBPD,
+                    "addsubps_256" => sse::ADDSUBPS,
+                    "addsubpd_256" => sse::ADDSUBPD,
+                    "unpcklps_256" => sse::UNPCKLPS,
+                    "unpckhps_256" => sse::UNPCKHPS,
+                    "unpcklpd_256" => sse::UNPCKLPD,
+                    "unpckhpd_256" => sse::UNPCKHPD,
+                    "permilvar_ps_256" => sse::PERMILPS_VAR,
+                    "permilvar_pd_256" => sse::PERMILPD_VAR,
+                    _ => return unsupported(format!("AVX 256-bit float binary intrinsic {}", spec.name)),
+                };
+                let rd = self.vreg(self.f.first_result(inst));
+                let rn = self.reg(args[0]);
+                let rm = self.reg(args[1]);
+                self.emit(MInst::VexAlu256 { op, rd, rn, rm });
+            }
+            K::AvxFloatBinary128 => {
+                if !self.c.avx {
+                    return unsupported("AVX 128-bit float instructions require the `avx` target feature on x86-64");
+                }
+                if args.len() != 2
+                    || sig.params.len() != 2
+                    || sig.params.iter().any(|p| p.ty != Type::V128)
+                    || sig.returns.len() != 1
+                    || sig.returns[0].ty != Type::V128
+                {
+                    return unsupported("AVX 128-bit float binary intrinsic signature");
+                }
+                let op = match spec.name {
+                    "permilvar_ps_128" => sse::PERMILPS_VAR,
+                    "permilvar_pd_128" => sse::PERMILPD_VAR,
+                    _ => return unsupported(format!("AVX 128-bit float binary intrinsic {}", spec.name)),
+                };
+                let rd = self.vreg(self.f.first_result(inst));
+                let rn = self.reg(args[0]);
+                let rm = self.reg(args[1]);
+                self.emit(MInst::VAlu { op, comm: false, rd, rn, rm });
+            }
+            K::AvxFloatBinaryImm256 => {
+                if !self.c.avx {
+                    return unsupported("AVX 256-bit float instructions require the `avx` target feature on x86-64");
+                }
+                if args.len() != 2
+                    || sig.params.len() != 2
+                    || sig.params.iter().any(|p| p.ty != Type::V256)
+                    || sig.returns.len() != 1
+                    || sig.returns[0].ty != Type::V256
+                {
+                    return unsupported("AVX 256-bit float binary immediate intrinsic signature");
+                }
+                let raw_imm = imm.unwrap();
+                // Fuse `vblendps/pd(vadd(x, y), vsub(x, y), 0x55/0x05)` -> `vaddsubps/pd(x, y)`
+                // (emitted by stdarch `_mm256_addsub_ps` / `_mm256_addsub_pd`).
+                if ((spec.name == "blendps_256" && raw_imm == 0x55)
+                    || (spec.name == "blendpd_256" && (raw_imm & 0x0F) == 0x05))
+                    && let (Some(d1), Some(d2)) = (self.fusable(args[0], inst), self.fusable(args[1], inst))
+                    && d1 != d2
+                    && let (
+                        InstData::VBinary { op: BinaryOp::Fadd, shape: s1, args: [x1, y1] },
+                        InstData::VBinary { op: BinaryOp::Fsub, shape: s2, args: [x2, y2] },
+                    ) = (*self.f.inst(d1), *self.f.inst(d2))
+                    && s1 == s2
+                    && ((spec.name == "blendps_256" && s1 == VecShape::F32x8)
+                        || (spec.name == "blendpd_256" && s1 == VecShape::F64x4))
+                    && self.f.resolve(x1) == self.f.resolve(x2)
+                    && self.f.resolve(y1) == self.f.resolve(y2)
+                {
+                    self.fuse(d1);
+                    self.fuse(d2);
+                    let rd = self.vreg(self.f.first_result(inst));
+                    let rn = self.reg(x1);
+                    let rm = self.reg(y1);
+                    self.consume(x2);
+                    self.consume(y2);
+                    let op = if spec.name == "blendps_256" { sse::ADDSUBPS } else { sse::ADDSUBPD };
+                    self.emit(MInst::VexAlu256 { op, rd, rn, rm });
+                    return Ok(true);
+                }
+                let op = match spec.name {
+                    "cmpps_256" => sse::CMPPS,
+                    "cmppd_256" => sse::CMPPD,
+                    "dpps_256" => sse::DPPS,
+                    "blendps_256" => sse::BLENDPS,
+                    "blendpd_256" => sse::BLENDPD,
+                    "shufps_256" => sse::SHUFPS,
+                    "shufpd_256" => sse::SHUFPD,
+                    "perm2f128_256" => sse::PERM2F128,
+                    _ => return unsupported(format!("AVX 256-bit float binary immediate intrinsic {}", spec.name)),
+                };
+                let rd = self.vreg(self.f.first_result(inst));
+                let rn = self.reg(args[0]);
+                let rm = self.reg(args[1]);
+                self.emit(MInst::VexAluImm256 { op, rd, rn, rm, imm: raw_imm });
+            }
+            K::AvxFloatBinaryImm128 => {
+                if !self.c.avx {
+                    return unsupported("AVX 128-bit float instructions require the `avx` target feature on x86-64");
+                }
+                if args.len() != 2
+                    || sig.params.len() != 2
+                    || sig.params.iter().any(|p| p.ty != Type::V128)
+                    || sig.returns.len() != 1
+                    || sig.returns[0].ty != Type::V128
+                {
+                    return unsupported("AVX 128-bit float binary immediate intrinsic signature");
+                }
+                let op = match spec.name {
+                    "vcmpps_128" => sse::CMPPS,
+                    "vcmppd_128" => sse::CMPPD,
+                    "vcmpss" => sse::CMPSS,
+                    "vcmpsd" => sse::CMPSD,
+                    _ => return unsupported(format!("AVX 128-bit float binary immediate intrinsic {}", spec.name)),
+                };
+                let rd = self.vreg(self.f.first_result(inst));
+                let rn = self.reg(args[0]);
+                let rm = self.reg(args[1]);
+                self.emit(MInst::VAluImm { op, rd, rn, rm, imm: imm.unwrap() });
+            }
+            K::AvxFloatUnary256 => {
+                if !self.c.avx {
+                    return unsupported("AVX 256-bit float instructions require the `avx` target feature on x86-64");
+                }
+                if args.len() != 1
+                    || sig.params.len() != 1
+                    || sig.params[0].ty != Type::V256
+                    || sig.returns.len() != 1
+                    || sig.returns[0].ty != Type::V256
+                {
+                    return unsupported("AVX 256-bit float unary intrinsic signature");
+                }
+                let op = match spec.name {
+                    "rcpps_256" => sse::RCPPS,
+                    "rsqrtps_256" => sse::RSQRTPS,
+                    "movsldup_256" => sse::MOVSLDUP,
+                    "movshdup_256" => sse::MOVSHDUP,
+                    "movddup_256" => sse::MOVDDUP,
+                    "cvtdq2ps_256" => sse::CVTDQ2PS,
+                    "cvtps2dq_256" => sse::CVTPS2DQ,
+                    "cvttps2dq_256" => sse::CVTTPS2DQ,
+                    _ => return unsupported(format!("AVX 256-bit float unary intrinsic {}", spec.name)),
+                };
+                let rd = self.vreg(self.f.first_result(inst));
+                let rn = self.reg(args[0]);
+                self.emit(MInst::VexUn256 { op, rd, rn });
+            }
+            K::AvxFloatUnaryImm256 => {
+                if !self.c.avx {
+                    return unsupported("AVX 256-bit float instructions require the `avx` target feature on x86-64");
+                }
+                if args.len() != 1
+                    || sig.params.len() != 1
+                    || sig.params[0].ty != Type::V256
+                    || sig.returns.len() != 1
+                    || sig.returns[0].ty != Type::V256
+                {
+                    return unsupported("AVX 256-bit float unary immediate intrinsic signature");
+                }
+                let op = match spec.name {
+                    "roundps_256" => sse::ROUNDPS,
+                    "roundpd_256" => sse::ROUNDPD,
+                    "permilps_256" => sse::PERMILPS_IMM,
+                    "permilpd_256" => sse::PERMILPD_IMM,
+                    _ => return unsupported(format!("AVX 256-bit float unary immediate intrinsic {}", spec.name)),
+                };
+                let rd = self.vreg(self.f.first_result(inst));
+                let rn = self.reg(args[0]);
+                self.emit(MInst::VexUnImm256 { op, rd, rn, imm: imm.unwrap() });
+            }
+            K::AvxFloatUnaryImm128 => {
+                if !self.c.avx {
+                    return unsupported("AVX 128-bit float instructions require the `avx` target feature on x86-64");
+                }
+                if args.len() != 1
+                    || sig.params.len() != 1
+                    || sig.params[0].ty != Type::V128
+                    || sig.returns.len() != 1
+                    || sig.returns[0].ty != Type::V128
+                {
+                    return unsupported("AVX 128-bit float unary immediate intrinsic signature");
+                }
+                let op = match spec.name {
+                    "permilps_128" => sse::PERMILPS_IMM,
+                    "permilpd_128" => sse::PERMILPD_IMM,
+                    _ => return unsupported(format!("AVX 128-bit float unary immediate intrinsic {}", spec.name)),
+                };
+                let rd = self.vreg(self.f.first_result(inst));
+                let rn = self.reg(args[0]);
+                self.emit(MInst::VUnImm { op, rd, rn, imm: imm.unwrap() });
+            }
+            K::AvxFloatConvert => {
+                if !self.c.avx {
+                    return unsupported("AVX float conversion instructions require the `avx` target feature on x86-64");
+                }
+                let (op, in_ty, out_ty) = match spec.name {
+                    "cvtdq2pd_256" => (sse::CVTDQ2PD, Type::V128, Type::V256),
+                    "cvtps2pd_256" => (sse::CVTPS2PD, Type::V128, Type::V256),
+                    "cvtpd2dq_256" => (sse::CVTPD2DQ, Type::V256, Type::V128),
+                    "cvttpd2dq_256" => (sse::CVTTPD2DQ, Type::V256, Type::V128),
+                    "cvtpd2ps_256" => (sse::CVTPD2PS, Type::V256, Type::V128),
+                    _ => return unsupported(format!("AVX float conversion intrinsic {}", spec.name)),
+                };
+                if args.len() != 1
+                    || sig.params.len() != 1
+                    || sig.params[0].ty != in_ty
+                    || sig.returns.len() != 1
+                    || sig.returns[0].ty != out_ty
+                {
+                    return unsupported("AVX float conversion intrinsic signature");
+                }
+                let rd = self.vreg(self.f.first_result(inst));
+                let rn = self.reg(args[0]);
+                self.emit(MInst::VexUn256 { op, rd, rn });
+            }
+            K::AvxBlendv => {
+                if !self.c.avx {
+                    return unsupported("AVX blendv instructions require the `avx` target feature on x86-64");
+                }
+                let (op, wide, ty) = match spec.name {
+                    "blendvps_128" => (sse::BLENDVPS, false, Type::V128),
+                    "blendvpd_128" => (sse::BLENDVPD, false, Type::V128),
+                    "blendvps_256" => (sse::BLENDVPS, true, Type::V256),
+                    "blendvpd_256" => (sse::BLENDVPD, true, Type::V256),
+                    _ => return unsupported(format!("AVX blendv intrinsic {}", spec.name)),
+                };
+                if args.len() != 3
+                    || sig.params.len() != 3
+                    || sig.params.iter().any(|p| p.ty != ty)
+                    || sig.returns.len() != 1
+                    || sig.returns[0].ty != ty
+                {
+                    return unsupported("AVX blendv intrinsic signature");
+                }
+                let rd = self.vreg(self.f.first_result(inst));
+                let rn = self.reg(args[0]);
+                let rm = self.reg(args[1]);
+                let mask = self.reg(args[2]);
+                self.emit(MInst::VexBlendv { op, wide, rd, rn, rm, mask });
+            }
+            K::AvxVtest => {
+                if !self.c.avx {
+                    return unsupported("AVX vtest instructions require the `avx` target feature on x86-64");
+                }
+                let (op, cc, wide, ty) = match spec.name {
+                    "vtestz_ps_128" => (sse::VTESTPS, Cc::E, false, Type::V128),
+                    "vtestc_ps_128" => (sse::VTESTPS, Cc::B, false, Type::V128),
+                    "vtestnzc_ps_128" => (sse::VTESTPS, Cc::A, false, Type::V128),
+                    "vtestz_pd_128" => (sse::VTESTPD, Cc::E, false, Type::V128),
+                    "vtestc_pd_128" => (sse::VTESTPD, Cc::B, false, Type::V128),
+                    "vtestnzc_pd_128" => (sse::VTESTPD, Cc::A, false, Type::V128),
+                    "vtestz_ps_256" => (sse::VTESTPS, Cc::E, true, Type::V256),
+                    "vtestc_ps_256" => (sse::VTESTPS, Cc::B, true, Type::V256),
+                    "vtestnzc_ps_256" => (sse::VTESTPS, Cc::A, true, Type::V256),
+                    "vtestz_pd_256" => (sse::VTESTPD, Cc::E, true, Type::V256),
+                    "vtestc_pd_256" => (sse::VTESTPD, Cc::B, true, Type::V256),
+                    "vtestnzc_pd_256" => (sse::VTESTPD, Cc::A, true, Type::V256),
+                    _ => return unsupported(format!("AVX vtest intrinsic {}", spec.name)),
+                };
+                if args.len() != 2
+                    || sig.params.len() != 2
+                    || sig.params.iter().any(|p| p.ty != ty)
+                    || sig.returns.len() != 1
+                    || sig.returns[0].ty != Type::I32
+                {
+                    return unsupported("AVX vtest intrinsic signature");
+                }
+                let rd = self.vreg(self.f.first_result(inst));
+                let rn = self.reg(args[0]);
+                let rm = self.reg(args[1]);
+                self.emit(MInst::VTest { op, wide, rn, rm });
+                self.emit(MInst::Setcc { cc, rd });
+            }
+            K::AvxMovmsk256 => {
+                if !self.c.avx {
+                    return unsupported("AVX 256-bit movmsk instructions require the `avx` target feature on x86-64");
+                }
+                if args.len() != 1
+                    || sig.params.len() != 1
+                    || sig.params[0].ty != Type::V256
+                    || sig.returns.len() != 1
+                    || sig.returns[0].ty != Type::I32
+                {
+                    return unsupported("AVX 256-bit movmsk intrinsic signature");
+                }
+                let op = match spec.name {
+                    "movmskps_256" => sse::MOVMSKPS,
+                    "movmskpd_256" => sse::MOVMSKPD,
+                    _ => return unsupported(format!("AVX 256-bit movmsk intrinsic {}", spec.name)),
+                };
+                let rd = self.vreg(self.f.first_result(inst));
+                let rn = self.reg(args[0]);
+                self.emit(MInst::VexMovmsk256 { op, rd, rn });
+            }
+            K::AvxBroadcastMem => {
+                if !self.c.avx {
+                    return unsupported("AVX broadcast instructions require the `avx` target feature on x86-64");
+                }
+                let (op, wide, out_ty) = match spec.name {
+                    "broadcastss_128" => (sse::BROADCASTSS, false, Type::V128),
+                    "broadcastss_256" => (sse::BROADCASTSS, true, Type::V256),
+                    "broadcastsd_256" => (sse::BROADCASTSD, true, Type::V256),
+                    "broadcastf128_256" => (sse::BROADCASTF128, true, Type::V256),
+                    _ => return unsupported(format!("AVX broadcast intrinsic {}", spec.name)),
+                };
+                if args.len() != 1
+                    || sig.params.len() != 1
+                    || sig.params[0].ty != Type::PTR
+                    || sig.returns.len() != 1
+                    || sig.returns[0].ty != out_ty
+                {
+                    return unsupported("AVX broadcast intrinsic signature");
+                }
+                let rd = self.vreg(self.f.first_result(inst));
+                let mem = self.amode(args[0], 0, inst);
+                self.emit(MInst::VexBroadcastMem { op, wide, rd, mem });
+            }
+            K::AvxMaskLoad => {
+                if !self.c.avx {
+                    return unsupported("AVX masked load instructions require the `avx` target feature on x86-64");
+                }
+                let (pd, wide, vty) = match spec.name {
+                    "maskload_ps_128" => (false, false, Type::V128),
+                    "maskload_pd_128" => (true, false, Type::V128),
+                    "maskload_ps_256" => (false, true, Type::V256),
+                    "maskload_pd_256" => (true, true, Type::V256),
+                    _ => return unsupported(format!("AVX masked load intrinsic {}", spec.name)),
+                };
+                if args.len() != 2
+                    || sig.params.len() != 2
+                    || sig.params[0].ty != Type::PTR
+                    || sig.params[1].ty != vty
+                    || sig.returns.len() != 1
+                    || sig.returns[0].ty != vty
+                {
+                    return unsupported("AVX masked load intrinsic signature");
+                }
+                let rd = self.vreg(self.f.first_result(inst));
+                let mask = self.reg(args[1]);
+                let mem = self.amode(args[0], 0, inst);
+                self.emit(MInst::VexMaskLoad { pd, wide, rd, mask, mem });
+            }
+            K::AvxMaskStore => {
+                if !self.c.avx {
+                    return unsupported("AVX masked store instructions require the `avx` target feature on x86-64");
+                }
+                let (pd, wide, vty) = match spec.name {
+                    "maskstore_ps_128" => (false, false, Type::V128),
+                    "maskstore_pd_128" => (true, false, Type::V128),
+                    "maskstore_ps_256" => (false, true, Type::V256),
+                    "maskstore_pd_256" => (true, true, Type::V256),
+                    _ => return unsupported(format!("AVX masked store intrinsic {}", spec.name)),
+                };
+                if args.len() != 3
+                    || sig.params.len() != 3
+                    || sig.params[0].ty != Type::PTR
+                    || sig.params[1].ty != vty
+                    || sig.params[2].ty != vty
+                    || !sig.returns.is_empty()
+                {
+                    return unsupported("AVX masked store intrinsic signature");
+                }
+                let rs = self.reg(args[2]);
+                let mask = self.reg(args[1]);
+                let mem = self.amode(args[0], 0, inst);
+                self.emit(MInst::VexMaskStore { pd, wide, rs, mask, mem });
+            }
         }
         Ok(true)
     }
@@ -3473,6 +3952,47 @@ block0(s: f64, v: v128):
                 K::Avx2Blendv256 => (vec![Type::V256, Type::V256, Type::V256], vec![Type::V256]),
                 K::AvxPtest256 => (vec![Type::V256, Type::V256], vec![Type::I32]),
                 K::Avx2Binary128 => (vec![Type::V128, Type::V128], vec![Type::V128]),
+                K::Fma => {
+                    let t = if spec.name.ends_with("_ss") {
+                        Type::F32
+                    } else if spec.name.ends_with("_sd") {
+                        Type::F64
+                    } else if spec.name.ends_with("_128") {
+                        Type::V128
+                    } else {
+                        Type::V256
+                    };
+                    (vec![t, t, t], vec![t])
+                }
+                K::AvxFloatBinary256 | K::AvxFloatBinaryImm256 => (vec![Type::V256, Type::V256], vec![Type::V256]),
+                K::AvxFloatBinary128 | K::AvxFloatBinaryImm128 => (vec![Type::V128, Type::V128], vec![Type::V128]),
+                K::AvxFloatUnary256 | K::AvxFloatUnaryImm256 => (vec![Type::V256], vec![Type::V256]),
+                K::AvxFloatUnaryImm128 => (vec![Type::V128], vec![Type::V128]),
+                K::AvxFloatConvert => match spec.name {
+                    "cvtdq2pd_256" | "cvtps2pd_256" => (vec![Type::V128], vec![Type::V256]),
+                    _ => (vec![Type::V256], vec![Type::V128]),
+                },
+                K::AvxBlendv => {
+                    let t = if spec.name.ends_with("_256") { Type::V256 } else { Type::V128 };
+                    (vec![t, t, t], vec![t])
+                }
+                K::AvxVtest => {
+                    let t = if spec.name.ends_with("_256") { Type::V256 } else { Type::V128 };
+                    (vec![t, t], vec![Type::I32])
+                }
+                K::AvxMovmsk256 => (vec![Type::V256], vec![Type::I32]),
+                K::AvxBroadcastMem => {
+                    let t = if spec.name.ends_with("_256") { Type::V256 } else { Type::V128 };
+                    (vec![Type::PTR], vec![t])
+                }
+                K::AvxMaskLoad => {
+                    let t = if spec.name.ends_with("_256") { Type::V256 } else { Type::V128 };
+                    (vec![Type::PTR, t], vec![t])
+                }
+                K::AvxMaskStore => {
+                    let t = if spec.name.ends_with("_256") { Type::V256 } else { Type::V128 };
+                    (vec![Type::PTR, t, t], vec![])
+                }
             };
 
             let sig = Signature::new(&params, &returns);
@@ -3515,30 +4035,63 @@ block0(s: f64, v: v128):
                     | K::Avx2Blendv256
                     | K::Avx2Binary128
             );
-            let needs_avx = needs_avx2 || spec.kind == K::AvxPtest256;
-            let mut c = super::super::LowerCtx { avx: needs_avx, avx2: needs_avx2, ymm: needs_avx && f.uses_v256(), ..Default::default() };
+            let needs_avx = needs_avx2
+                || matches!(
+                    spec.kind,
+                    K::AvxPtest256
+                        | K::Fma
+                        | K::AvxFloatBinary256
+                        | K::AvxFloatBinary128
+                        | K::AvxFloatBinaryImm256
+                        | K::AvxFloatBinaryImm128
+                        | K::AvxFloatUnary256
+                        | K::AvxFloatUnaryImm256
+                        | K::AvxFloatUnaryImm128
+                        | K::AvxFloatConvert
+                        | K::AvxBlendv
+                        | K::AvxVtest
+                        | K::AvxMovmsk256
+                        | K::AvxBroadcastMem
+                        | K::AvxMaskLoad
+                        | K::AvxMaskStore
+                );
+            let needs_fma = spec.kind == K::Fma;
+            let uses_v256 = f.uses_v256();
+            let mut c = super::super::LowerCtx {
+                avx: needs_avx,
+                avx2: needs_avx2,
+                fma: needs_fma,
+                ymm: needs_avx && uses_v256,
+                ..Default::default()
+            };
             Lower { f: &f, decls: &decls, c: &mut c, darwin: true, cur_block: 0, cur_pos: 0 }
                 .run()
                 .unwrap_or_else(|e| panic!("failed to lower `{sym}`: {e}"));
 
             // Strict AVX2 gating: every AVX2-only intrinsic must be rejected under AVX1-only.
             if needs_avx2 {
-                let mut avx1_only = super::super::LowerCtx { avx: true, avx2: false, ymm: f.uses_v256(), ..Default::default() };
+                let mut avx1_only = super::super::LowerCtx { avx: true, avx2: false, ymm: uses_v256, ..Default::default() };
                 let err = Lower { f: &f, decls: &decls, c: &mut avx1_only, darwin: true, cur_block: 0, cur_pos: 0 }
                     .run()
                     .expect_err(&format!("AVX2 intrinsic `{sym}` must be rejected without avx2"));
                 assert!(matches!(err, CodegenError::Unsupported(_)), "`{sym}`: expected Unsupported, got {err:?}");
             }
 
-            let has_call_or_prefetch = c.insts.iter().any(|i| {
+            let has_call_or_mem = c.insts.iter().any(|i| {
                 matches!(
                     i,
-                    MInst::Call { .. } | MInst::CallInd { .. } | MInst::RawCall { .. } | MInst::Prefetch { .. }
+                    MInst::Call { .. }
+                        | MInst::CallInd { .. }
+                        | MInst::RawCall { .. }
+                        | MInst::Prefetch { .. }
+                        | MInst::VexBroadcastMem { .. }
+                        | MInst::VexMaskLoad { .. }
+                        | MInst::VexMaskStore { .. }
                 )
             });
             if spec.pure {
                 assert!(!c.has_calls, "pure intrinsic `{sym}` must not mark has_calls");
-                assert!(!has_call_or_prefetch, "pure intrinsic `{sym}` lowered to call/prefetch: {:?}", c.insts);
+                assert!(!has_call_or_mem, "pure intrinsic `{sym}` lowered to call/mem: {:?}", c.insts);
                 if !c.win64 {
                     assert!(
                         !c.insts.iter().any(|i| matches!(i, MInst::Load { .. } | MInst::Store { .. })),
@@ -3548,10 +4101,20 @@ block0(s: f64, v: v128):
                 }
             } else {
                 assert!(
-                    c.has_calls || has_call_or_prefetch,
+                    c.has_calls || has_call_or_mem,
                     "impure intrinsic `{sym}` unexpectedly lowered as pure: {:?}",
                     c.insts
                 );
+            }
+            // Verify FMA intrinsics strictly fail without `+fma`, and AVX-only intrinsics fail without `+avx`.
+            if needs_fma {
+                let mut no_fma = super::super::LowerCtx { avx: true, avx2: true, fma: false, ymm: uses_v256, ..Default::default() };
+                let err = Lower { f: &f, decls: &decls, c: &mut no_fma, darwin: true, cur_block: 0, cur_pos: 0 }.run().unwrap_err();
+                assert!(matches!(err, CodegenError::Unsupported(_)), "`{sym}` must fail without +fma, got {err:?}");
+            } else if needs_avx {
+                let mut no_avx = super::super::LowerCtx { avx: false, avx2: false, fma: false, ymm: false, ..Default::default() };
+                let err = Lower { f: &f, decls: &decls, c: &mut no_avx, darwin: true, cur_block: 0, cur_pos: 0 }.run().unwrap_err();
+                assert!(matches!(err, CodegenError::Unsupported(_)), "`{sym}` must fail without +avx, got {err:?}");
             }
         }
     }

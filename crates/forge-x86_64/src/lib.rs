@@ -107,6 +107,13 @@ pub(crate) fn func_has_avx2(decls: &ModuleDecls, func: &Function) -> bool {
     })
 }
 
+/// True when `func`'s declaration enables FMA3 (`+fma`).
+pub(crate) fn func_has_fma(decls: &ModuleDecls, func: &Function) -> bool {
+    decls.func_by_name(&func.name).is_some_and(|id| {
+        decls.func(id).target_features().iter().any(|feat| feat.as_str() == "fma")
+    })
+}
+
 impl X64Isa {
     pub fn new(triple: Triple) -> Self {
         let darwin = triple.is_darwin();
@@ -156,6 +163,7 @@ impl TargetIsa for X64Isa {
     ) -> Result<CompiledFunction, CodegenError> {
         let avx = func_has_avx(decls, func);
         let avx2 = func_has_avx2(decls, func);
+        let fma = func_has_fma(decls, func);
         let ymm = avx && func.uses_v256();
         if func.uses_v256() && !avx {
             return Err(CodegenError::Unsupported(format!(
@@ -199,6 +207,7 @@ impl TargetIsa for X64Isa {
             s.lower.msvc = self.triple.is_msvc();
             s.lower.avx = avx;
             s.lower.avx2 = avx2;
+            s.lower.fma = fma;
             s.lower.ymm = ymm;
             s.lower.canary_slot = canary_slot;
             s.lower.tls = if self.elf() { Some(self.tls) } else { None };
@@ -242,9 +251,10 @@ impl X64Isa {
         let parent = protected.as_ref().map_or(parent, |(f, _)| f);
         let avx = func_has_avx(decls, func);
         let avx2 = func_has_avx2(decls, func);
+        let fma = func_has_fma(decls, func);
         let ymm = avx && func.uses_v256();
         let mut pieces = Vec::with_capacity(o.funclets.len());
-        pieces.push(self.compile_piece(decls, parent, canary, emit::EhFrame::Parent, None, (avx, avx2, ymm), ctx)?);
+        pieces.push(self.compile_piece(decls, parent, canary, emit::EhFrame::Parent, None, (avx, avx2, fma, ymm), ctx)?);
         let parent_slot_off = pieces[0].1.slot_off.clone();
         for fl in &o.funclets[1..] {
             let landing = matches!(fl.kind, forge_codegen::wineh::FuncletKind::Catch { .. }).then_some(id);
@@ -252,7 +262,7 @@ impl X64Isa {
             let legal = forge_codegen::legalize::legalize_i128(&fl.func, decls, &mut ctx.legalize)?;
             let fl_func = legal.as_ref().unwrap_or(&fl.func);
             let fl_ymm = avx && fl_func.uses_v256();
-            pieces.push(self.compile_piece(decls, fl_func, None, eh, landing, (avx, avx2, fl_ymm), ctx)?);
+            pieces.push(self.compile_piece(decls, fl_func, None, eh, landing, (avx, avx2, fma, fl_ymm), ctx)?);
         }
         funclets::assemble(o, pieces, id, typeinfo).map_err(|e| match e {
             CodegenError::Invalid(m) => CodegenError::Invalid(format!("{}: {m}", func.name)),
@@ -269,10 +279,10 @@ impl X64Isa {
         canary_slot: Option<u32>,
         eh: emit::EhFrame,
         landing_of: Option<forge_ir::FuncId>,
-        features: (bool, bool, bool),
+        features: (bool, bool, bool, bool),
         ctx: &mut CodegenContext,
     ) -> Result<(CompiledFunction, emit::EhOut), CodegenError> {
-        let (avx, avx2, ymm) = features;
+        let (avx, avx2, fma, ymm) = features;
         let mut s = ctx.take_isa_scratch::<Scratch>();
         let funclet = matches!(eh, emit::EhFrame::Funclet { .. });
         let r = (|| {
@@ -280,6 +290,7 @@ impl X64Isa {
             s.lower.msvc = true;
             s.lower.avx = avx;
             s.lower.avx2 = avx2;
+            s.lower.fma = fma;
             s.lower.ymm = ymm;
             s.lower.canary_slot = canary_slot;
             s.lower.tls = None;

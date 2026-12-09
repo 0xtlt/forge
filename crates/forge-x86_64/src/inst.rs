@@ -319,7 +319,12 @@ pub mod sse {
     pub const ADDPS: SseOp = n(0x0F58);
     pub const ADDPD: SseOp = p(0x0F58);
     /// SSE3: `[d0 + d1, s0 + s1]`.
+    pub const HADDPS: SseOp = d(0x0F7C);
     pub const HADDPD: SseOp = p(0x0F7C);
+    pub const HSUBPS: SseOp = d(0x0F7D);
+    pub const HSUBPD: SseOp = p(0x0F7D);
+    pub const ADDSUBPS: SseOp = d(0x0FD0);
+    pub const ADDSUBPD: SseOp = p(0x0FD0);
     pub const MULSS: SseOp = s(0x0F59);
     pub const MULSD: SseOp = d(0x0F59);
     pub const MULPS: SseOp = n(0x0F59);
@@ -367,6 +372,8 @@ pub mod sse {
     pub const MOVHLPS: SseOp = n(0x0F12);
     /// SSE3: `[s0, s0]` (FP-domain `f64x2` splat).
     pub const MOVDDUP: SseOp = d(0x0F12);
+    pub const MOVSLDUP: SseOp = s(0x0F12);
+    pub const MOVSHDUP: SseOp = s(0x0F16);
     pub const UNPCKLPS: SseOp = n(0x0F14);
     pub const UNPCKHPS: SseOp = n(0x0F15);
     pub const UNPCKLPD: SseOp = p(0x0F14);
@@ -390,6 +397,23 @@ pub mod sse {
     pub const CVTPS2DQ: SseOp = p(0x0F5B);
     pub const CVTPD2DQ: SseOp = d(0x0FE6);
     pub const CVTTPD2DQ: SseOp = p(0x0FE6);
+    pub const CVTDQ2PD: SseOp = s(0x0FE6);
+    pub const CVTPS2PD: SseOp = n(0x0F5A);
+    pub const CVTPD2PS: SseOp = p(0x0F5A);
+    pub const BLENDPS: SseOp = p(0x0F3A0C);
+    pub const BLENDPD: SseOp = p(0x0F3A0D);
+    pub const BLENDVPS: SseOp = p(0x0F3A4A);
+    pub const BLENDVPD: SseOp = p(0x0F3A4B);
+    pub const PERMILPS_IMM: SseOp = p(0x0F3A04);
+    pub const PERMILPD_IMM: SseOp = p(0x0F3A05);
+    pub const PERMILPS_VAR: SseOp = p(0x0F380C);
+    pub const PERMILPD_VAR: SseOp = p(0x0F380D);
+    pub const PERM2F128: SseOp = p(0x0F3A06);
+    pub const BROADCASTSS: SseOp = p(0x0F3818);
+    pub const BROADCASTSD: SseOp = p(0x0F3819);
+    pub const BROADCASTF128: SseOp = p(0x0F381A);
+    pub const VTESTPS: SseOp = p(0x0F380E);
+    pub const VTESTPD: SseOp = p(0x0F380F);
     pub const PXOR: SseOp = p(0x0FEF);
     pub const PAND: SseOp = p(0x0FDB);
     pub const PANDN: SseOp = p(0x0FDF);
@@ -573,6 +597,36 @@ pub enum MemKind {
     Set,
 }
 
+/// FMA3 operation kind (`+fma`).
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+#[repr(u8)]
+pub enum FmaOp {
+    /// `+(a * b) + c`
+    Fmadd = 0,
+    /// `+(a * b) - c`
+    Fmsub = 1,
+    /// `-(a * b) + c`
+    Fnmadd = 2,
+    /// `-(a * b) - c`
+    Fnmsub = 3,
+    /// Odd lanes `+(a * b) + c`, even lanes `+(a * b) - c` (packed only).
+    Fmaddsub = 4,
+    /// Odd lanes `+(a * b) - c`, even lanes `+(a * b) + c` (packed only).
+    Fmsubadd = 5,
+}
+
+/// FMA3 operand shape (scalar `f32`/`f64`, 128-bit `ps`/`pd`, or 256-bit `ps`/`pd`).
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+#[repr(u8)]
+pub enum FmaKind {
+    Ss,
+    Sd,
+    Ps128,
+    Pd128,
+    Ps256,
+    Pd256,
+}
+
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 pub enum MInst {
     // ---------------------------------------------------------- integer
@@ -683,6 +737,19 @@ pub enum MInst {
     VexMovmsk256 { op: SseOp, rd: Reg, rn: Reg },
     /// 256-bit AVX `vptest rn, rm` followed by `setcc rd; movzx rd, dl` (modifies flags).
     VexPtest256 { cc: Cc, rd: Reg, rn: Reg, rm: Reg },
+    /// AVX 4-operand variable blend (`vblendvps`/`vblendvpd`, `is4`):
+    /// `rd = sign(mask) ? rm : rn`.
+    VexBlendv { op: SseOp, wide: bool, rd: Reg, rn: Reg, rm: Reg, mask: Reg },
+    /// AVX sign-bit test (`vtestps`/`vtestpd`): sets `ZF` and `CF`.
+    VTest { op: SseOp, wide: bool, rn: Reg, rm: Reg },
+    /// AVX memory broadcast (`vbroadcastss`/`sd`/`f128`): `rd = broadcast([mem])`.
+    VexBroadcastMem { op: SseOp, wide: bool, rd: Reg, mem: AMode },
+    /// AVX masked float load (`vmaskmovps`/`pd`): `rd = maskload([mem], mask)`.
+    VexMaskLoad { pd: bool, wide: bool, rd: Reg, mask: Reg, mem: AMode },
+    /// AVX masked float store (`vmaskmovps`/`pd`): `maskstore([mem], mask, rs)`.
+    VexMaskStore { pd: bool, wide: bool, rs: Reg, mask: Reg, mem: AMode },
+    /// FMA3 ternary operation (`+fma`): `rd = op(ra, rb, rc)` (`±(ra * rb) ± rc`).
+    Fma { op: FmaOp, kind: FmaKind, rd: Reg, ra: Reg, rb: Reg, rc: Reg },
     /// Destructive SSE op: rd = rn op rm.
     VAlu { op: SseOp, comm: bool, rd: Reg, rn: Reg, rm: Reg },
     /// Destructive SSE op with an immediate: rd = op(rn, rm, imm).
@@ -842,11 +909,17 @@ impl MInst {
                 v(rn, Use);
                 v(rm, Use)
             }
-            MInst::VexBlendv256 { rd, rn, rm, mask, .. } => {
+            MInst::VexBlendv256 { rd, rn, rm, mask, .. } | MInst::VexBlendv { rd, rn, rm, mask, .. } => {
                 v(rd, Def);
                 v(rn, Use);
                 v(rm, Use);
                 v(mask, Use)
+            }
+            MInst::Fma { rd, ra, rb, rc, .. } => {
+                v(rd, Def);
+                v(rc, Use);
+                v(ra, Use);
+                v(rb, Use)
             }
             MInst::VConcat { rd, lo, hi } => {
                 v(rd, Def);
@@ -894,7 +967,7 @@ impl MInst {
                 v(rn, Use);
                 amode(mem, &mut v)
             }
-            MInst::Cmp { rn, rm, .. } | MInst::Test { rn, rm, .. } | MInst::Bt { rn, rm, .. } | MInst::FCmp { rn, rm, .. } => {
+            MInst::Cmp { rn, rm, .. } | MInst::Test { rn, rm, .. } | MInst::Bt { rn, rm, .. } | MInst::FCmp { rn, rm, .. } | MInst::VTest { rn, rm, .. } => {
                 v(rn, Use);
                 v(rm, Use)
             }
@@ -919,8 +992,18 @@ impl MInst {
                 v(rm, Use);
                 if amt.is_none() { v(&mut rr(RCX), Use); }
             }
-            MInst::Lea { rd, mem, .. } | MInst::ImulMemImm { rd, mem, .. } | MInst::Load { rd, mem, .. } => {
+            MInst::Lea { rd, mem, .. } | MInst::ImulMemImm { rd, mem, .. } | MInst::Load { rd, mem, .. } | MInst::VexBroadcastMem { rd, mem, .. } => {
                 v(rd, Def);
+                amode(mem, &mut v)
+            }
+            MInst::VexMaskLoad { rd, mask, mem, .. } => {
+                v(rd, Def);
+                v(mask, Use);
+                amode(mem, &mut v)
+            }
+            MInst::VexMaskStore { rs, mask, mem, .. } => {
+                v(rs, Use);
+                v(mask, Use);
                 amode(mem, &mut v)
             }
             MInst::TlsStore { rs, .. } => v(rs, Use),
@@ -1042,6 +1125,7 @@ impl MInst {
                 | MInst::VShiftImm { .. }
                 | MInst::VInsr { .. }
                 | MInst::FNegAbs { .. }
+                | MInst::Fma { .. }
         )
     }
 
@@ -1119,7 +1203,12 @@ impl MInst {
                 | MInst::VexUnImm256 { .. }
                 | MInst::VexShiftImm256 { .. }
                 | MInst::VexBlendv256 { .. }
+                | MInst::VexBlendv { .. }
                 | MInst::VexMovmsk256 { .. }
+                | MInst::VexBroadcastMem { .. }
+                | MInst::VexMaskLoad { .. }
+                | MInst::VexMaskStore { .. }
+                | MInst::Fma { .. }
                 | MInst::SymbolAddr { .. }
                 | MInst::TlsExec { initial: false, .. }
                 | MInst::StackAddr { .. }
