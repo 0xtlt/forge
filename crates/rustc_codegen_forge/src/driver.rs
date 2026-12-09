@@ -264,6 +264,9 @@ fn compile_options(tcx: TyCtxt<'_>) -> crate::backend::CompileOptions {
         system_alloc: system_alloc(tcx),
         tls: tls_options(tcx),
         static_reloc: tcx.sess.relocation_model() == rustc_target::spec::RelocModel::Static,
+        // Forge gives every function and data object its own section
+        // whatever `-Zfunction-sections` says; only the names follow this.
+        unique_section_names: !tcx.sess.opts.unstable_opts.no_unique_section_names,
         pgo: crate::pgo_mode().unwrap_or_default(),
     }
 }
@@ -557,7 +560,7 @@ fn whole_program_key(module: &ForgeModule, name: &str, cache_id: &[u8], lto: &[u
         exports.key_into(&mut k);
     }
     let o = &module.opts;
-    k.field(format!("{:?}", (&o.triple, level_number(o.opt_level), o.verify, o.function_sections, &o.import_redirects, &o.system_alloc, o.inline_policy, o.tls, o.static_reloc)).as_bytes());
+    k.field(format!("{:?}", (&o.triple, level_number(o.opt_level), o.verify, o.function_sections, &o.import_redirects, &o.system_alloc, o.inline_policy, o.tls, o.static_reloc, o.unique_section_names)).as_bytes());
     crate::lto::key_pgo_into(&o.pgo, &mut k);
     for list in [&module.crate_private, &module.lto_private, &module.asm_syms] {
         k.field(&(list.len() as u64).to_le_bytes());
@@ -1279,6 +1282,11 @@ fn whole_program_keys_follow_the_export_contract() {
     assert_ne!(k_off, k_use1);
     assert_ne!(k_gen, k_use1);
     assert_ne!(k_use1, k_use2);
+
+    // `-Zno-unique-section-names` objects differ in their section names.
+    let mut fm = ForgeModule::new(m.clone(), crate::backend::CompileOptions { unique_section_names: false, ..Default::default() });
+    fm.lto = dylib_role(None);
+    assert_ne!(whole_program_key(&fm, "cgu", b"compiler", b"1").unwrap(), exe);
 }
 
 /// Compiling a heap-allocating executable with `-C prefer-dynamic` links

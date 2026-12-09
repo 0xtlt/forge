@@ -33,6 +33,7 @@ fn main() {
         inline_policy: Default::default(),
         tls: Default::default(),
         static_reloc: false,
+        unique_section_names: true,
         pgo: Default::default(),
     };
     let (mut wall, mut cpu) = (f64::MAX, f64::MAX);

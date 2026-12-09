@@ -63,6 +63,10 @@ pub struct CompileOptions {
     /// Static relocation model (`-Crelocation-model=static`): relocated
     /// read-only data on ELF can live in `.rodata` instead of `.data.rel.ro`.
     pub static_reloc: bool,
+    /// ELF section names carry their symbol (`.text.<name>`); `false` is
+    /// rustc's `-Zno-unique-section-names` (see
+    /// [`forge_object::ObjectOptions::unique_section_names`]).
+    pub unique_section_names: bool,
     /// Native Forge PGO mode (`FORGE_PGO_GEN` / `FORGE_PGO_USE`).
     pub pgo: PgoMode,
 }
@@ -96,6 +100,7 @@ impl Default for CompileOptions {
             system_alloc: None,
             tls: TlsOptions::default(),
             static_reloc: false,
+            unique_section_names: true,
             pgo: PgoMode::Off,
         }
     }
@@ -355,6 +360,7 @@ pub fn compile_module_hooked(
         unwind_info: true,
         fold_identical: opts.opt_level != OptLevel::O0,
         static_reloc: opts.static_reloc,
+        unique_section_names: opts.unique_section_names,
     };
     let obj = forge_object::write_object(isa.triple(), &module.decls, &funcs, &object_opts)
         .map_err(|e| Error(e.to_string()))?;
@@ -714,6 +720,7 @@ block7:
                     inline_policy: Default::default(),
                     tls: Default::default(),
                     static_reloc: false,
+                    unique_section_names: true,
                     pgo: PgoMode::Off,
                 };
                 let object = compile_module(module, &opts).unwrap_or_else(|e| panic!("{triple} {opt_level:?}: {e}"));

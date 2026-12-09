@@ -23,33 +23,19 @@ impl Entry {
         private: &[String],
         assembly_symbols: &[String],
     ) -> Option<Self> {
-        let crate::backend::CompileOptions {
-            triple, opt_level, verify, threads, function_sections, private_statics, import_redirects, inline_policy, system_alloc, tls, static_reloc, pgo,
-        } = opts;
-        if *verify || !cfg!(feature = "backend") {
+        if opts.verify || !cfg!(feature = "backend") {
             return None;
         }
         let root = super::cache_root()?;
         let compiler = std::env::var_os("__FORGE_LTO_CACHE_ID")?;
         let mut slot = super::Key::new();
         slot.field(compiler.as_encoded_bytes());
-        slot.field(triple.as_bytes());
+        slot.field(opts.triple.as_bytes());
         slot.field(name.as_bytes());
         let path = root.join("libraries").join(format!("{}.library", slot.hex()));
         // One slot per crate, compiler and target. Its digest covers the
         // complete input even when different variants share that slot.
-        let allocator = system_alloc.as_ref().map(|crate::backend::SystemAlloc { names, malloc_align }| (names, malloc_align));
-        let tls = (tls.shared, tls.local_definitions, tls.model as u8);
-        let pgo_key: (u8, Vec<u8>, bool) = match pgo {
-            crate::backend::PgoMode::Off => (0, Vec::new(), false),
-            crate::backend::PgoMode::Gen { output_path, atomic } => (1, output_path.as_bytes().to_vec(), *atomic),
-            crate::backend::PgoMode::Use(profile) => (2, profile.content_hash().to_vec(), false),
-        };
-        let options = (triple, *opt_level as u8, threads, function_sections, private_statics, import_redirects, *inline_policy as u8, allocator, tls, static_reloc, pgo_key);
-        let input = forge_ir::body_cache::module_digest(
-            module,
-            ("forge library outputs v4", compiler.as_encoded_bytes(), name, options, marker, private, assembly_symbols),
-        )?;
+        let input = input_digest(module, opts, compiler.as_encoded_bytes(), name, marker, private, assembly_symbols)?;
         Some(Self { path, blobs: root.parent()?.join("blobs"), input })
     }
 
@@ -137,9 +123,51 @@ impl Entry {
     }
 }
 
+/// The digest of everything a library's two outputs depend on: the module,
+/// the compiler, every compile option and the names the module is written
+/// with.
+fn input_digest(
+    module: &forge_ir::Module,
+    opts: &crate::backend::CompileOptions,
+    compiler: &[u8],
+    name: &str,
+    marker: Option<&str>,
+    private: &[String],
+    assembly_symbols: &[String],
+) -> Option<[u8; 32]> {
+    let crate::backend::CompileOptions {
+        triple, opt_level, verify: _, threads, function_sections, private_statics, import_redirects, inline_policy, system_alloc, tls, static_reloc,
+        unique_section_names, pgo,
+    } = opts;
+    let allocator = system_alloc.as_ref().map(|crate::backend::SystemAlloc { names, malloc_align }| (names, malloc_align));
+    let tls = (tls.shared, tls.local_definitions, tls.model as u8);
+    let pgo_key: (u8, Vec<u8>, bool) = match pgo {
+        crate::backend::PgoMode::Off => (0, Vec::new(), false),
+        crate::backend::PgoMode::Gen { output_path, atomic } => (1, output_path.as_bytes().to_vec(), *atomic),
+        crate::backend::PgoMode::Use(profile) => (2, profile.content_hash().to_vec(), false),
+    };
+    let options = (
+        triple, *opt_level as u8, threads, function_sections, private_statics, import_redirects, *inline_policy as u8, allocator, tls, static_reloc,
+        unique_section_names, pgo_key,
+    );
+    forge_ir::body_cache::module_digest(module, ("forge library outputs v4", compiler, name, options, marker, private, assembly_symbols))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "backend")]
+    #[test]
+    fn input_digest_separates_section_naming() {
+        let module = forge_ir::parse::parse_module("func @f(i64) -> i64 export {\nblock0(v0: i64):\n  return v0\n}\n").unwrap();
+        let digest = |unique_section_names| {
+            let opts = crate::backend::CompileOptions { unique_section_names, ..Default::default() };
+            input_digest(&module, &opts, b"compiler", "sample", None, &[], &[]).unwrap()
+        };
+        assert_eq!(digest(true), digest(true));
+        assert_ne!(digest(true), digest(false));
+    }
 
     #[test]
     fn restore_requires_both_outputs_from_the_expected_input() {

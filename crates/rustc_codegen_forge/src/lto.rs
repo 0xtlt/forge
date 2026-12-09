@@ -1381,7 +1381,7 @@ pub(crate) fn native_object(module: &Path, base: &crate::backend::CompileOptions
     let mut key = Key::new();
     key.field(scan.raw_bytes());
     key.field(base.triple.as_bytes());
-    key.field(&[base.verify as u8, base.function_sections as u8, inline_policy as u8, base.static_reloc as u8]);
+    key.field(&[base.verify as u8, base.function_sections as u8, inline_policy as u8, base.static_reloc as u8, base.unique_section_names as u8]);
     key_pgo_into(&base.pgo, &mut key);
     // The configuration includes the plugin identity and backend flags.
     // Outside the Forge driver no such identity is available.
@@ -2868,6 +2868,32 @@ fn cached_native_code_follows_contents_even_with_an_identical_timestamp() {
         std::fs::read(&output).unwrap()
     };
     assert_ne!(build(1), build(2));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A library's kept native object is not reused across
+/// `-Zno-unique-section-names`, whose objects name their sections apart.
+#[cfg(feature = "backend")]
+#[test]
+fn cached_native_code_follows_section_naming() {
+    use object::{Object as _, ObjectSection as _};
+    let dir = std::env::temp_dir().join(format!("forge-native-section-names-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let module = dir.join("libtest.forge-lto");
+    let output = dir.join("test.o");
+    let m = ir::parse::parse_module("func @answer() -> i64 export {\nblock0:\n  v0 = iconst.i64 42\n  return v0\n}\n").unwrap();
+    write_as(&module, &m, &[], &[], 2, ir::OptSize::None, Some("x86_64-unknown-linux-gnu")).unwrap();
+    let text_name = |unique_section_names| {
+        let opts = crate::backend::CompileOptions { unique_section_names, ..Default::default() };
+        native_object(&module, &opts, &output, true, Some("test".as_ref())).unwrap();
+        let bytes = std::fs::read(&output).unwrap();
+        let obj = object::File::parse(&*bytes).unwrap();
+        obj.sections().filter_map(|s| s.name().ok().filter(|n| n.starts_with(".text")).map(str::to_owned)).collect::<Vec<_>>()
+    };
+    // Each build follows the setting, not the object kept by the one before.
+    assert_eq!(text_name(true), [".text.answer"]);
+    assert_eq!(text_name(false), [".text"]);
+    assert_eq!(text_name(true), [".text.answer"]);
     let _ = std::fs::remove_dir_all(dir);
 }
 

@@ -4,8 +4,10 @@
 //! * Functions and data objects normally get their own sections
 //!   (`.text.<name>`, `.rodata.<name>`, ...), so `--gc-sections` drops what
 //!   the link does not reach. Data objects with the same `#[link_section]`
-//!   name share that section instead. `Weak` definitions are weak symbols
-//!   without a COMDAT group (the
+//!   name share that section instead. Without
+//!   [`ObjectOptions::unique_section_names`] the sections stay separate but
+//!   share plain names (`.text`, `.rodata`, ...). `Weak` definitions are
+//!   weak symbols without a COMDAT group (the
 //!   `object` crate leaves relocation sections out of groups, which GNU ld
 //!   rejects): the linker binds every reference to one copy and garbage
 //!   collection drops the sections of the others.
@@ -13,7 +15,8 @@
 //!   symbols when a relocation refers to them (`symbols.rs`).
 //! * Unwind information is `.eh_frame` (see [`eh_frame`]). Functions with
 //!   landing pads (`panic=unwind`) get their LSDA in
-//!   `.gcc_except_table.<name>` and a CIE that names the personality routine.
+//!   `.gcc_except_table.<name>` (plain `.gcc_except_table` without unique
+//!   section names) and a CIE that names the personality routine.
 //! * `.note.GNU-stack` marks the stack non-executable.
 
 use std::borrow::Cow;
@@ -78,7 +81,8 @@ pub(crate) fn write(
     let local_names = crate::local_names::local_names(decls, funcs, &fcanon);
 
     // Functions: one section each (`.text.<name>` for hot, `.text.unlikely.<name>`
-    // for cold) so `--gc-sections` and `lld --icf` operate per function.
+    // for cold; `.text` and `.text.unlikely.` without unique names) so
+    // `--gc-sections` and `lld --icf` operate per function.
     let mut func_sec: Vec<SectionId> = Vec::with_capacity(funcs.len());
     for (k, (id, cf)) in funcs.iter().enumerate() {
         let d = decls.func(*id);
@@ -112,15 +116,17 @@ pub(crate) fn write(
             continue;
         }
         let sec = if cf.cold {
+            // The trailing dot keeps the prefix apart from a function named
+            // `unlikely` (LLVM's spelling).
             let mut name = b".text.unlikely.".to_vec();
-            name.extend_from_slice(crate::parse_symbol_name(&d.name).0.as_bytes());
+            name.extend_from_slice(subsection_suffix(opts, crate::parse_symbol_name(&d.name).0.as_bytes()));
             let sec = obj.add_section(Vec::new(), name, SectionKind::Text);
             obj.section_mut(sec).flags = object::SectionFlags::Elf {
                 sh_flags: u64::from(elf::SHF_ALLOC | elf::SHF_EXECINSTR),
             };
             sec
         } else {
-            obj.add_subsection(StandardSection::Text, crate::parse_symbol_name(&d.name).0.as_bytes())
+            obj.add_subsection(StandardSection::Text, subsection_suffix(opts, crate::parse_symbol_name(&d.name).0.as_bytes()))
         };
         obj.set_section_data(sec, cf.code.as_slice(), cf.align.max(4) as u64);
         obj.set_symbol_data(sym, sec, 0, cf.code.len() as u64);
@@ -165,7 +171,7 @@ pub(crate) fn write(
                 DataKind::ReadOnly => StandardSection::ReadOnlyDataWithRel,
                 _ => StandardSection::Data,
             };
-            let sec = obj.add_subsection(std, d.name.as_bytes());
+            let sec = obj.add_subsection(std, subsection_suffix(opts, d.name.as_bytes()));
             obj.set_section_data(sec, d.bytes.as_slice(), align);
             syms.datas[i] = Some(obj.section_symbol(sec));
             data_sec[i] = Some(sec);
@@ -226,7 +232,7 @@ pub(crate) fn write(
             DataKind::ThreadLocal if all_zero => StandardSection::UninitializedTls,
             DataKind::ThreadLocal => StandardSection::Tls,
         };
-        let sec = obj.add_subsection(std, raw_name.as_bytes());
+        let sec = obj.add_subsection(std, subsection_suffix(opts, raw_name.as_bytes()));
         if matches!(std, StandardSection::UninitializedData | StandardSection::UninitializedTls) {
             obj.add_symbol_bss(sym, sec, d.bytes.len() as u64, align);
         } else {
@@ -306,7 +312,7 @@ pub(crate) fn write(
     }
 
     if opts.unwind_info && !funcs.is_empty() {
-        eh_frame(&mut obj, decls, &mut syms, funcs, &func_sec, &fcanon, x86)?;
+        eh_frame(&mut obj, decls, &mut syms, funcs, &func_sec, &fcanon, x86, opts.unique_section_names)?;
     }
 
     if let Some(dbg) = &decls.debug {
@@ -354,6 +360,13 @@ pub(crate) fn write(
     let mut bytes = obj.write().map_err(|e| ObjectError(e.to_string()))?;
     populate_addrsig(&mut bytes, &wanted_addrsig)?;
     Ok(bytes)
+}
+
+/// What `Object::add_subsection` appends to its section's name: `name`,
+/// or nothing without unique section names (a new section of the plain
+/// name all the same).
+fn subsection_suffix<'n>(opts: &ObjectOptions, name: &'n [u8]) -> &'n [u8] {
+    if opts.unique_section_names { name } else { &[] }
 }
 
 /// Populates `.llvm_addrsig` with ULEB128-encoded 1-based `.symtab` indices
@@ -850,7 +863,11 @@ fn cie(data: &mut Vec<u8>, personality: bool, x86: bool) -> Option<u64> {
 /// slot (`DW.ref.<personality>`, a hidden weak data object like the ones
 /// GCC and LLVM emit, so the read-only `.eh_frame` needs no dynamic
 /// relocation), and each FDE points to the function's LSDA, which lives in
-/// a garbage-collectable section shared by functions with identical tables.
+/// a garbage-collectable section shared by functions with identical tables
+/// (`.gcc_except_table.<name>`, or `.gcc_except_table` without
+/// `unique_names`). The `DW.ref.<personality>` slot keeps its unique name
+/// either way, as in LLVM.
+#[allow(clippy::too_many_arguments)]
 fn eh_frame<'a>(
     obj: &mut Object<'a>,
     decls: &ModuleDecls,
@@ -859,6 +876,7 @@ fn eh_frame<'a>(
     func_sec: &[SectionId],
     fcanon: &[u32],
     x86: bool,
+    unique_names: bool,
 ) -> Result<(), ObjectError> {
     let mut data: Vec<u8> = Vec::with_capacity(32 + 40 * funcs.len());
     cie(&mut data, false, x86);
@@ -897,8 +915,11 @@ fn eh_frame<'a>(
             // Forge encodes call sites relative to their function. Equal tables
             // have no function-specific relocation and can share one section.
             let et = *tables.entry(cf.lsda.as_slice()).or_insert_with(|| {
-                let mut name = b".gcc_except_table.".to_vec();
-                name.extend_from_slice(decls.func(*id).name.as_bytes());
+                let mut name = b".gcc_except_table".to_vec();
+                if unique_names {
+                    name.push(b'.');
+                    name.extend_from_slice(decls.func(*id).name.as_bytes());
+                }
                 let et = obj.add_section(Vec::new(), name, SectionKind::ReadOnlyData);
                 obj.set_section_data(et, cf.lsda.as_slice(), crate::lsda_align(&cf.lsda));
                 et
@@ -1830,7 +1851,7 @@ block0:
                 (func("vtable_fn"), ret_fn(ret_bytes.clone())),
                 (func("table_fn"), ret_fn(ret_bytes)),
             ];
-            let bytes = write(&triple, d, &funcs, &ObjectOptions { unwind_info: false, fold_identical: false, static_reloc: false }).unwrap();
+            let bytes = write(&triple, d, &funcs, &ObjectOptions { unwind_info: false, fold_identical: false, static_reloc: false, ..Default::default() }).unwrap();
             let obj = ElfFile64::<object::Endianness>::parse(&*bytes).unwrap();
             let addrsig = obj.section_by_name(".llvm_addrsig").expect("missing .llvm_addrsig");
             let hdr = addrsig.elf_section_header();
@@ -2007,7 +2028,7 @@ block0:
                 funcs.push((func(name), CompiledFunction { code: imm_body(imm), align: 16, ..Default::default() }));
             }
             let triple = Triple::parse("x86_64-unknown-linux-gnu").unwrap();
-            write(&triple, d, &funcs, &ObjectOptions { unwind_info: false, fold_identical: false, static_reloc: true }).unwrap()
+            write(&triple, d, &funcs, &ObjectOptions { unwind_info: false, fold_identical: false, static_reloc: true, ..Default::default() }).unwrap()
         };
 
         let ir_a = r#"
@@ -2293,5 +2314,170 @@ block0:
         assert!(data.windows(cfi.len()).filter(|w| *w == cfi.as_slice()).count() == 2);
         // Personality slot + 2 FDE pc_begin + 1 LSDA = 4 relocations in .eh_frame.
         assert_eq!(eh.relocations().count(), 4);
+    }
+
+    /// Without unique section names every function and data object keeps a
+    /// section of its own (with its relocations and FDE), named for its kind
+    /// alone; cold code goes to `.text.unlikely.`, as LLVM names it.
+    #[test]
+    fn unique_section_names_on_and_off() {
+        let m = forge_ir::parse::parse_module(
+            r#"
+decl @ext(i64) -> i64 import
+data @msg local rodata align 1 = "hi\00"
+data @__forge_alloc.0 local rodata align 1 = "yo\00"
+data @cell export data align 8 = "\01\00\00\00\00\00\00\00"
+data @zero hidden bss align 8 zero 16
+data @tl export tls align 8 = "\07\00\00\00\00\00\00\00"
+data @tz hidden tls align 8 zero 16
+data @tab hidden rodata align 8 = "\00\00\00\00\00\00\00\00" reloc 0 @g
+data @reg local rodata align 1 = "r" used section "my_registry"
+func @f(i64) -> i64 export {
+block0(v0: i64):
+  return v0
+}
+func @g(i64) -> i64 hidden {
+block0(v0: i64):
+  return v0
+}
+func @h(i64) -> i64 hidden {
+block0(v0: i64):
+  return v0
+}
+func @c(i64) -> i64 export {
+block0(v0: i64):
+  return v0
+}
+"#,
+        )
+        .unwrap();
+        let d = &m.decls;
+        let func = |n: &str| d.func_by_name(n).unwrap();
+        let data = |n: &str| RelocTarget::Data(d.data_by_name(n).unwrap());
+        let r = |offset: u32, kind, target| Reloc { offset, kind, target, addend: 0 };
+        let table = [0xff, 0xff, 0x01, 0x04, 0x00, 0x04, 0x00, 0x00];
+        let leaf = |lsda: &[u8], cold| CompiledFunction {
+            code: code(&[0xD65F_03C0]),
+            align: 4,
+            unwind: UnwindInfo::CompactUnwind(0x0200_0000),
+            num_insts: 1,
+            lsda: lsda.to_vec(),
+            cold,
+            ..Default::default()
+        };
+        let f = CompiledFunction {
+            // bl ext / adrp+add msg / adrp+add __forge_alloc.0 / ret
+            code: code(&[0x9400_0000, 0x9000_0000, 0x9100_0000, 0x9000_0000, 0x9100_0000, 0xD65F_03C0]),
+            relocs: vec![
+                r(0, K::Arm64Call26, RelocTarget::Func(func("ext"))),
+                r(4, K::Arm64Page21, data("msg")),
+                r(8, K::Arm64PageOff12, data("msg")),
+                r(12, K::Arm64Page21, data("__forge_alloc.0")),
+                r(16, K::Arm64PageOff12, data("__forge_alloc.0")),
+            ],
+            num_insts: 6,
+            ..leaf(&[], false)
+        };
+        // `g` and `h` share one LSDA section.
+        let funcs = vec![(func("f"), f), (func("g"), leaf(&table, false)), (func("h"), leaf(&table, false)), (func("c"), leaf(&[], true))];
+        let triple = Triple::parse("aarch64-unknown-linux-gnu").unwrap();
+        let mut section_counts = Vec::new();
+        for unique in [true, false] {
+            let opts = ObjectOptions { unwind_info: true, unique_section_names: unique, ..Default::default() };
+            let bytes = write(&triple, d, &funcs, &opts).unwrap();
+            let obj = ElfFile64::<object::Endianness>::parse(&*bytes).unwrap();
+            let named = |base: &str, sym: &str| if unique { format!("{base}.{sym}") } else { base.to_string() };
+            let section_of = |sym: &str| {
+                let s = obj.symbol_by_name(sym).unwrap_or_else(|| panic!("no symbol {sym}"));
+                obj.section_by_index(s.section_index().unwrap()).unwrap()
+            };
+            for (sym, base) in [
+                ("f", ".text"),
+                ("g", ".text"),
+                ("h", ".text"),
+                ("msg", ".rodata"),
+                ("cell", ".data"),
+                ("zero", ".bss"),
+                ("tl", ".tdata"),
+                ("tz", ".tbss"),
+                ("tab", ".data.rel.ro"),
+            ] {
+                assert_eq!(section_of(sym).name().unwrap(), named(base, sym), "unique={unique}");
+            }
+            assert_eq!(section_of("c").name().unwrap(), if unique { ".text.unlikely.c" } else { ".text.unlikely." });
+            assert!(obj.section_by_name(".text.unlikely").is_none());
+            // A `#[link_section]` keeps its name.
+            assert_eq!(section_of("reg").name().unwrap(), "my_registry");
+
+            // Every function and data object is in a section of its own.
+            let syms = ["f", "g", "h", "c", "msg", "cell", "zero", "tl", "tz", "tab"];
+            let secs: rustc_hash::FxHashSet<_> = syms.iter().map(|s| section_of(s).index()).collect();
+            assert_eq!(secs.len(), syms.len(), "unique={unique}");
+
+            // `f`'s relocations stay with its section; the anonymous constant
+            // is the start of a `.rodata` section of its own.
+            let sec_of_symbol = |i| {
+                let s = obj.symbol_by_index(i).unwrap();
+                (s.kind() == object::SymbolKind::Section).then(|| obj.section_by_index(s.section_index().unwrap()).unwrap())
+            };
+            let f_relocs: Vec<(u64, String)> = section_of("f")
+                .relocations()
+                .map(|(off, r)| {
+                    let object::RelocationTarget::Symbol(i) = r.target() else { panic!() };
+                    let name = match sec_of_symbol(i) {
+                        Some(sec) => {
+                            assert_eq!(sec.data().unwrap(), b"yo\0");
+                            assert_ne!(sec.index(), section_of("msg").index());
+                            sec.name().unwrap().to_string()
+                        }
+                        None => obj.symbol_by_index(i).unwrap().name().unwrap().to_string(),
+                    };
+                    (off, name)
+                })
+                .collect();
+            let anon = named(".rodata", "__forge_alloc.0");
+            let want = [(0, "ext"), (4, "msg"), (8, "msg"), (12, anon.as_str()), (16, anon.as_str())].map(|(o, n)| (o, n.to_string()));
+            assert_eq!(f_relocs, want, "unique={unique}");
+
+            // One LSDA section for the shared table; the personality slot
+            // keeps its own name.
+            let tables: Vec<(String, Vec<u8>)> = obj
+                .sections()
+                .filter(|s| s.name().is_ok_and(|n| n.starts_with(".gcc_except_table")))
+                .map(|s| (s.name().unwrap().to_string(), s.data().unwrap().to_vec()))
+                .collect();
+            assert_eq!(tables, [(named(".gcc_except_table", "g"), table.to_vec())]);
+            assert!(obj.section_by_name(".data.DW.ref.rust_eh_personality").is_some());
+
+            // FDEs address each function's own section (and the LSDA's).
+            let lsda_sec = obj.section_by_name(&tables[0].0).unwrap().index();
+            let eh_targets: Vec<_> = obj
+                .section_by_name(".eh_frame")
+                .unwrap()
+                .relocations()
+                .filter_map(|(_, r)| {
+                    let object::RelocationTarget::Symbol(i) = r.target() else { panic!() };
+                    sec_of_symbol(i).map(|s| s.index())
+                })
+                .collect();
+            let [sf, sg, sh, sc] = ["f", "g", "h", "c"].map(|s| section_of(s).index());
+            assert_eq!(eh_targets, [sf, sg, lsda_sec, sh, lsda_sec, sc], "unique={unique}");
+
+            if !unique {
+                // No section name carries a symbol's.
+                let plain = [
+                    "", ".text", ".text.unlikely.", ".rodata", ".data", ".bss", ".tdata", ".tbss", ".data.rel.ro", ".gcc_except_table",
+                    ".eh_frame", ".note.GNU-stack", ".llvm_addrsig", ".symtab", ".strtab", ".shstrtab", "my_registry",
+                    ".data.DW.ref.rust_eh_personality",
+                ];
+                for s in obj.sections() {
+                    let name = s.name().unwrap();
+                    assert!(plain.contains(&name.strip_prefix(".rela").unwrap_or(name)), "{name}");
+                }
+            }
+            section_counts.push(obj.sections().count());
+        }
+        // Only the names differ.
+        assert_eq!(section_counts[0], section_counts[1]);
     }
 }

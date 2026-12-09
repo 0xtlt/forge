@@ -46,7 +46,7 @@ impl std::fmt::Display for ObjectError {
 }
 impl std::error::Error for ObjectError {}
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct ObjectOptions {
     /// Emit unwind tables (compact unwind on Mach-O, `.eh_frame` on ELF,
     /// `.pdata` / `.xdata` on COFF).
@@ -60,6 +60,20 @@ pub struct ObjectOptions {
     /// read-only data on ELF lives in `.rodata` rather than `.data.rel.ro`,
     /// since no dynamic relocations are applied at load time.
     pub static_reloc: bool,
+    /// ELF section names carry the symbol they hold (`.text.<name>`,
+    /// `.rodata.<name>`, ...). Without (rustc's `-Zno-unique-section-names`),
+    /// every function and data object still gets its own section, but
+    /// sections share the plain names (`.text`, `.rodata`, ...; cold code
+    /// `.text.unlikely.`, as LLVM names it), which shrinks the string table;
+    /// linker scripts and section ordering files can then no longer select
+    /// one symbol's section. No effect on other formats.
+    pub unique_section_names: bool,
+}
+
+impl Default for ObjectOptions {
+    fn default() -> Self {
+        ObjectOptions { unwind_info: false, fold_identical: false, static_reloc: false, unique_section_names: true }
+    }
 }
 
 /// Cleanup-only tables contain a byte header and ULEB128 fields. Keep the
