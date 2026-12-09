@@ -464,6 +464,12 @@ impl<'m> Interpreter<'m> {
                 return Ok(ret_ptr(arg(0)));
             }
             "memcmp" | "bcmp" => {
+                // Comparing nothing reads nothing: like libc, the pointers
+                // need not point anywhere when the length is 0 (`&[]`'s
+                // pointer is dangling), so do not look them up in a region.
+                if arg(2) == 0 {
+                    return Ok(vec![Val::i32(0)]);
+                }
                 let a = self.mem.slice(arg(0), arg(2))?.to_vec();
                 let b = self.mem.slice(arg(1), arg(2))?;
                 let r = a.iter().zip(b).find(|(x, y)| x != y).map_or(0i32, |(x, y)| *x as i32 - *y as i32);

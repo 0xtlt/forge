@@ -139,6 +139,26 @@ fn imports_enforce_their_declared_arity() {
 }
 
 #[test]
+fn memcmp_of_zero_length_needs_no_valid_pointer() {
+    let src = "decl @memcmp(i64, i64, i64) -> i32 import\ndecl @bcmp(i64, i64, i64) -> i32 import";
+    let m = parse_module(src).unwrap();
+    verify_module(&m).unwrap();
+    let mut it = Interpreter::new(&m);
+    // Comparing nothing reads nothing: glibc returns 0 for a zero length, and
+    // LLVM folds `memcmp(p, q, 0)` to 0, whatever the pointers are. `&[]`'s
+    // pointer is dangling, not in any region.
+    let dangling = Val::i64(1);
+    let zero = Val::i64(0);
+    assert_eq!(it.call("memcmp", &[dangling, dangling, zero]).unwrap(), vec![Val::i32(0)]);
+    assert_eq!(it.call("bcmp", &[dangling, dangling, zero]).unwrap(), vec![Val::i32(0)]);
+    // A real comparison still reads its operands.
+    assert_eq!(
+        it.call("memcmp", &[dangling, dangling, Val::i64(1)]),
+        Err(Trap::OutOfBounds { addr: 1, size: 1 })
+    );
+}
+
+#[test]
 fn generated_programs_verify_and_run() {
     let mut ran = 0;
     for seed in 0..300 {
