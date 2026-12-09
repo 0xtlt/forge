@@ -5543,7 +5543,12 @@ fn probe_key(ctx: &Ctx, rustc: &str, args: &[String], env: impl Iterator<Item = 
     let mut h = Hasher::derive_key("forge store v2 probe");
     h.field(&ctx.rustc_id);
     h.field(rustc);
-    h.field(fs::metadata(rustc).ok().map(|md| stamp(&md)).unwrap_or_default());
+    // The answers are kept in this machine's Forge home, not shared like a
+    // store unit: another compiler at the same path is told apart by its
+    // full identity (on Unix, the change time a rewrite cannot restore),
+    // not by its size and modification time.
+    let identity = fs::metadata(rustc).map(|md| extern_stamp(&md).unwrap_or_else(|| stamp(&md))).unwrap_or_default();
+    h.field(identity);
     for a in args {
         h.field(a);
         // A target specification, a codegen backend: files named by an
@@ -8025,6 +8030,26 @@ mod tests {
         assert!(key(info, &[("RUST_TARGET_PATH", "/specs")]).is_none());
         #[cfg(windows)]
         assert!(key(info, &[("Rust_Target_Path", "/specs")]).is_none());
+    }
+
+    /// A probe answer describes the rustc that gave it. Another compiler can
+    /// take its place and put its modification time back, so the cache must
+    /// tell them apart by what a rewrite cannot restore (on Unix, the change
+    /// time).
+    #[cfg(unix)]
+    #[test]
+    fn a_replaced_rustc_asks_its_questions_again() {
+        let f = Fixture::new("probe-rustc-identity");
+        let rustc = f.dir.join("rustc");
+        fs::write(&rustc, b"the first compiler").unwrap();
+        let key = || probe_key(&f.ctx, rustc.to_str().unwrap(), &args("-vV"), std::iter::empty());
+        let first = key().unwrap();
+        assert_eq!(key().unwrap(), first, "the same compiler asks the same question");
+        let modified = fs::metadata(&rustc).unwrap().modified().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        fs::write(&rustc, b"another compiler!!").unwrap();
+        fs::File::options().write(true).open(&rustc).unwrap().set_modified(modified).unwrap();
+        assert_ne!(key().unwrap(), first, "a compiler replaced behind its path is another one");
     }
 
     #[cfg(unix)]
