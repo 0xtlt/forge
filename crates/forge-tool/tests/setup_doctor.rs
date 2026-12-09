@@ -152,11 +152,23 @@ impl Fixture {
         self.run(&self.exe(), args, env)
     }
 
+    fn forge_in(&self, dir: &Path, args: &[&str], env: &[(&str, &str)]) -> Out {
+        self.run_in(dir, &self.exe(), args, env)
+    }
+
     fn run(&self, exe: &Path, args: &[&str], env: &[(&str, &str)]) -> Out {
         self.output(self.command(exe, args, env))
     }
 
+    fn run_in(&self, dir: &Path, exe: &Path, args: &[&str], env: &[(&str, &str)]) -> Out {
+        self.output(self.command_in(dir, exe, args, env))
+    }
+
     fn command(&self, exe: &Path, args: &[&str], env: &[(&str, &str)]) -> Command {
+        self.command_in(&self.0.join("project"), exe, args, env)
+    }
+
+    fn command_in(&self, dir: &Path, exe: &Path, args: &[&str], env: &[(&str, &str)]) -> Command {
         let mut cmd = Command::new(exe);
         for (name, _) in std::env::vars_os() {
             let text = name.to_string_lossy();
@@ -165,7 +177,7 @@ impl Fixture {
             }
         }
         cmd.args(args)
-            .current_dir(self.0.join("project"))
+            .current_dir(dir)
             .env("FORGE_HOME", self.home())
             .env("RUSTUP_HOME", self.0.join("rustup"))
             .env("CARGO_HOME", self.0.join("cargo-home"))
@@ -1880,4 +1892,53 @@ fn no_llvm_fallback_refuses_units_rustflags_take_from_forge() {
     // Forge's own plugin, named in the flags, is Forge: the build succeeds.
     let out = f.forge(&strict, &[("DEMO_FLAGS", &forge_backend)]);
     assert!(out.code == 0 && rustc_ran(&out) && out.stdout.contains(&forge_backend), "{}{}", out.stdout, out.stderr);
+}
+
+#[test]
+fn directory_flag_uses_target_projects_eager_note() {
+    let f = Fixture::new("eager-note-dir");
+    f.setup();
+    let cargo = f.toolchain_dir(PINNED).join("bin/cargo");
+    script(
+        &cargo,
+        "if [ \"$1\" = -vV ]; then echo 'cargo 1.102.0-nightly'; exit 0; fi\n\
+         echo \"lazy=${FORGE_LAZY_LIBS:-unset}\"\n\
+         if [ -z \"$FORGE_LAZY_LIBS\" ] && [ \"${FAIL_ON_UNSET:-0}\" = 1 ]; then\n\
+             printf 'eager\\tdemo\\n' >> \"$__FORGE_SESSION\"\n\
+             exit 1\n\
+         fi",
+    );
+    let other = f.0.join("other");
+    let third = f.0.join("third");
+    for dir in [&other, &third] {
+        fs::create_dir_all(dir.join("src")).unwrap();
+        fs::write(dir.join("Cargo.toml"), "[package]\nname = \"other\"\nversion = \"0.1.0\"\n").unwrap();
+        fs::write(dir.join("src/lib.rs"), "").unwrap();
+    }
+
+    // `-C ../other` records the eager note for `other`, not the caller's cwd.
+    let via_dir = f.forge(&["-Z", "unstable-options", "-C", "../other", "build", "--no-store"], &[("FAIL_ON_UNSET", "1")]);
+    assert_eq!(via_dir.code, 0, "{}{}", via_dir.stdout, via_dir.stderr);
+    assert_eq!(via_dir.stdout.lines().collect::<Vec<_>>(), vec!["lazy=unset", "lazy=0"]);
+
+    let in_other = f.forge_in(&other, &["build", "--no-store"], &[]);
+    assert_eq!(in_other.code, 0, "{}{}", in_other.stdout, in_other.stderr);
+    assert_eq!(in_other.stdout.trim(), "lazy=0");
+
+    let in_caller = f.forge(&["build", "--no-store"], &[]);
+    assert_eq!(in_caller.code, 0, "{}{}", in_caller.stdout, in_caller.stderr);
+    assert_eq!(in_caller.stdout.trim(), "lazy=unset");
+
+    // `--manifest-path ../third/Cargo.toml` records the eager note for `third`, not the caller's cwd.
+    let via_manifest = f.forge(&["build", "--manifest-path", "../third/Cargo.toml", "--no-store"], &[("FAIL_ON_UNSET", "1")]);
+    assert_eq!(via_manifest.code, 0, "{}{}", via_manifest.stdout, via_manifest.stderr);
+    assert_eq!(via_manifest.stdout.lines().collect::<Vec<_>>(), vec!["lazy=unset", "lazy=0"]);
+
+    let in_third = f.forge_in(&third, &["build", "--no-store"], &[]);
+    assert_eq!(in_third.code, 0, "{}{}", in_third.stdout, in_third.stderr);
+    assert_eq!(in_third.stdout.trim(), "lazy=0");
+
+    let in_caller = f.forge(&["build", "--no-store"], &[]);
+    assert_eq!(in_caller.code, 0, "{}{}", in_caller.stdout, in_caller.stderr);
+    assert_eq!(in_caller.stdout.trim(), "lazy=unset");
 }
