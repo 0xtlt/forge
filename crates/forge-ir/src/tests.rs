@@ -731,6 +731,21 @@ fn commute_float_nans_roundtrips_through_text_wire_merge_and_cache() {
 }
 
 #[test]
+fn whole_program_survives_the_text_format() {
+    // The text format is the input of `forge compile`/`opt` on `.fir` files:
+    // a dumped whole-program module read back must keep the mode that gates
+    // the interprocedural passes (IPCP, constant merging, devirtualization).
+    let mut m = parse_module("func @f() export {\nblock0:\n  return\n}\n").unwrap();
+    assert!(!m.decls.whole_program);
+    for whole in [true, false] {
+        m.decls.whole_program = whole;
+        let text = module_to_string(&m);
+        assert_eq!(text.contains("whole_program"), whole, "{text}");
+        assert_eq!(parse_module(&text).unwrap().decls.whole_program, whole, "{text}");
+    }
+}
+
+#[test]
 fn builder_terminates_in_unreachable_cycles_without_a_preheader() {
     // Two unreachable blocks whose only predecessors are each other, and a
     // later block that reads the variable: following single-predecessor

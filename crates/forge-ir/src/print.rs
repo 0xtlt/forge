@@ -163,6 +163,9 @@ fn write_decls(out: &mut String, d: &ModuleDecls, has_body: impl Fn(FuncId) -> b
     if d.commute_float_nans {
         writeln!(out, "commute_float_nans")?;
     }
+    if d.whole_program {
+        writeln!(out, "whole_program")?;
+    }
     if let Some(p) = d.personality {
         writeln!(out, "personality @{}", d.funcs[p.index()].name)?;
     }
