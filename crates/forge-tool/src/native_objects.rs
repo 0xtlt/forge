@@ -4,9 +4,11 @@
 //! comes here.
 //!
 //! Only `<driver> -c <one source> -o <object>` with options known to have no
-//! other input and no other output is cached. Anything else (links, several
-//! sources, unknown options, a failing compiler) is the real compiler's,
-//! with the arguments as given.
+//! other input and no other output is cached. Links, several sources, unknown
+//! options, and setup or preprocessing failures fall through to the real
+//! compiler with the arguments as given. An eligible compilation that misses
+//! the cache runs that compiler with any target-prefix remaps; a compilation
+//! failure is returned directly, not retried with the original arguments.
 //!
 //! The key covers the compiler, the options and the preprocessed source,
 //! so a changed header, or one that appears where there was none, is
@@ -544,7 +546,11 @@ fn restore(store: &Store, key: &str, output: &Path) -> Option<Vec<u8>> {
     store.manifests(key).find_map(|(path, m)| {
         let [object] = m.outputs.as_slice() else { return None };
         let stderr = store.read_replay(&m.stderr).ok()?;
-        let (_, method) = store.stage_output(object, output.to_owned(), &mut Vec::new()).ok()?.publish().ok()?;
+        let (_, method) = store
+            .stage_output_with_policy(object, output.to_owned(), &mut Vec::new(), store::RestorePolicy::NoHardlink, None)
+            .ok()?
+            .publish()
+            .ok()?;
         store.touch(&path);
         store.log_stat("hit", object.size, m.compile_ms, method);
         Some(stderr)
@@ -562,8 +568,9 @@ fn save(store: &Store, key: &Key, prefixes: &[(String, &str)], output: &Path, st
     });
     let key = if local { &key.exact } else { &key.shared };
     let hashed = store::HashedBytes::new(object);
-    // Until the manifest names it, `gc` must not take the object.
-    let _lock = store.write_lock().ok()?;
+    // Until the manifest names it, `gc` must not take the object. While a
+    // `gc` runs, the object is not stored rather than waited for.
+    let _lock = store.write_lock().ok()??;
     let method = store.ingest_hashed_file(output, &hashed).ok()?;
     let sha = hashed.sha().to_owned();
     let size = hashed.len() as u64;

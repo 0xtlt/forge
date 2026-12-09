@@ -1,6 +1,7 @@
 #!/bin/sh
-# Direct execution test for x86-64 CPUID masking (AES-NI and SHA-NI unmasked;
-# unsupported features kept masked) and native AES-NI / SHA-NI / CRC32C codegen.
+# Direct execution test for x86-64 CPUID masking (Phase 1 extensions, AES-NI,
+# and SHA-NI unmasked; AVX/AVX2/AVX-512* kept masked) and native AES-NI /
+# SHA-NI / CRC32C codegen.
 set -eu
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 TOOLCHAIN=${FORGE_TOOLCHAIN:-$(sed -n 's/^channel *= *"\([^"]*\)".*/\1/p' "$ROOT/rust-toolchain.toml")}

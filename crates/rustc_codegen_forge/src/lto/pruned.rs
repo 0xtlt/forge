@@ -25,8 +25,9 @@ impl Snapshot {
             let private = f.private.clone();
             let asm_syms = f.asm_syms.clone();
             let level = f.level;
+            let opt_size = f.opt_size;
             let module = f.into_module_for_merge().ok()?;
-            Some(Loaded { module, private, asm_syms, level })
+            Some(Loaded { module, private, asm_syms, level, opt_size })
         })
         .into_iter()
         .map(Option::flatten)
@@ -118,7 +119,15 @@ impl Packer {
         Self(AtomicUsize::new(MAX_PACKED - ENVELOPE))
     }
 
-    pub(super) fn block_text(&self, header_and_names: &str, private: usize, asm_syms: usize, level: u8, ir: &str) -> Option<Vec<u8>> {
+    pub(super) fn block_text(
+        &self,
+        header_and_names: &str,
+        private: usize,
+        asm_syms: usize,
+        level: u8,
+        opt_size: forge_ir::OptSize,
+        ir: &str,
+    ) -> Option<Vec<u8>> {
         let (_, names) = header_and_names.split_once('\n')?;
         // write_body stores inputs above 256 MiB verbatim.
         if ir.len() > MAX_PACKED || self.0.load(Ordering::Relaxed) <= names.len() {
@@ -126,7 +135,8 @@ impl Packer {
             return None;
         }
         let mut bytes = Vec::new();
-        writeln!(bytes, "{} {} {} {}", super::MAGIC, private, asm_syms, level).ok()?;
+        let level_tag = super::format_opt_level(level, opt_size);
+        writeln!(bytes, "{} {} {} {}", super::MAGIC, private, asm_syms, level_tag).ok()?;
         bytes.extend_from_slice(names.as_bytes());
         forge_ir::sidecar::write_body(&mut bytes, ir).ok()?;
         self.charge(bytes)
@@ -138,6 +148,7 @@ impl Packer {
         private: &[String],
         asm_syms: &[String],
         level: u8,
+        opt_size: forge_ir::OptSize,
         decls: &forge_ir::ModuleDecls,
         funcs: &[forge_ir::sidecar::BinFuncEntry],
         raw_bodies: &[u8],
@@ -146,7 +157,8 @@ impl Packer {
         if self.0.load(Ordering::Relaxed) == 0 {
             return None;
         }
-        let header = format!("{} {} {} {}\n", super::MAGIC_BIN, private.len(), asm_syms.len(), level);
+        let level_tag = super::format_opt_level(level, opt_size);
+        let header = format!("{} {} {} {}\n", super::MAGIC_BIN, private.len(), asm_syms.len(), level_tag);
         let names = private.iter().chain(asm_syms);
         let prefix_len = names.clone().try_fold(header.len(), |len, name| len.checked_add(name.len())?.checked_add(1))?;
         // Reserve the snapshot envelope, block length, and binary marker.
@@ -167,6 +179,7 @@ impl Packer {
         private: &[String],
         asm_syms: &[String],
         level: u8,
+        opt_size: forge_ir::OptSize,
         decls: &forge_ir::ModuleDecls,
         funcs: &[forge_ir::sidecar::BinFuncEntry],
         raw_bodies: &[u8],
@@ -175,7 +188,8 @@ impl Packer {
         if self.0.load(Ordering::Relaxed) == 0 {
             return None;
         }
-        let header = format!("{} {} {} {}\n", super::MAGIC_WIRE, private.len(), asm_syms.len(), level);
+        let level_tag = super::format_opt_level(level, opt_size);
+        let header = format!("{} {} {} {}\n", super::MAGIC_WIRE, private.len(), asm_syms.len(), level_tag);
         let names = private.iter().chain(asm_syms);
         let prefix_len = names.clone().try_fold(header.len(), |len, name| len.checked_add(name.len())?.checked_add(1))?;
         let max_payload = (MAX_PACKED - ENVELOPE - 8 - 4).checked_sub(prefix_len)?;
@@ -220,10 +234,10 @@ mod tests {
         let ir = "func @answer() -> i64 export {\nblock0:\n  v0 = iconst.i64 7\n  return v0\n}\n";
         let scan = scan_text(&path, format!("{} 1 0 3\nanswer\n{ir}", super::super::MAGIC), false).unwrap();
         let super::super::ScanPayload::Text { text, ir: ir_off } = &scan.payload else { unreachable!() };
-        let block = Packer::new().block_text(&text[..*ir_off], scan.private.len(), scan.asm_syms.len(), scan.level, ir).unwrap();
+        let block = Packer::new().block_text(&text[..*ir_off], scan.private.len(), scan.asm_syms.len(), scan.level, scan.opt_size, ir).unwrap();
         let one_block = Packer(AtomicUsize::new(8 + block.len()));
-        assert!(one_block.block_text(&text[..*ir_off], scan.private.len(), scan.asm_syms.len(), scan.level, ir).is_some());
-        assert!(one_block.block_text(&text[..*ir_off], scan.private.len(), scan.asm_syms.len(), scan.level, ir).is_none());
+        assert!(one_block.block_text(&text[..*ir_off], scan.private.len(), scan.asm_syms.len(), scan.level, scan.opt_size, ir).is_some());
+        assert!(one_block.block_text(&text[..*ir_off], scan.private.len(), scan.asm_syms.len(), scan.level, scan.opt_size, ir).is_none());
         loc.write(roots, vec![block]);
         let snapshot = loc.read(1).unwrap();
         assert_eq!(snapshot.roots, roots);

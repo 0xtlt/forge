@@ -62,6 +62,8 @@ pub(crate) struct ModuleCx<'tcx> {
     def_path_names: FxHashMap<rustc_hir::def_id::DefId, String>,
     /// Cached `fp16` target-feature check per `DefId` (AArch64 only, when `explicit_fp16` is `None`).
     fp16_defs: FxHashMap<rustc_hir::def_id::DefId, bool>,
+    /// Cached per-function target features beyond the session baseline, keyed by `DefId`.
+    target_feature_defs: FxHashMap<rustc_hir::def_id::DefId, Option<Box<forge_ir::TargetFeatures>>>,
     /// Cached bitmask of `std_detect` x86 `Feature` discriminants kept by `codegen_cpuid`.
     pub(crate) x86_detect_kept_mask: Option<Option<u128>>,
     /// Per-CGU caches for rustc's `layout_of` and `fn_abi_of_instance` queries.
@@ -163,6 +165,7 @@ impl<'tcx> ModuleCx<'tcx> {
             last_debug_line: None,
             def_path_names: FxHashMap::default(),
             fp16_defs: FxHashMap::default(),
+            target_feature_defs: FxHashMap::default(),
             x86_detect_kept_mask: None,
             layouts: RefCell::new(FxHashMap::default()),
             fn_abis: RefCell::new(FxHashMap::default()),
@@ -220,6 +223,25 @@ impl<'tcx> ModuleCx<'tcx> {
         let fn_abi = self.fn_abi(instance);
         let sig = crate::abi::sig_from_fn_abi(tcx, fn_abi);
         let id = self.module.declare_func(name, sig, linkage);
+        let target_features = if !attrs.target_features.is_empty() {
+            let sess_feats = tcx.asm_target_features(rustc_hir::def_id::CRATE_DEF_ID.to_def_id());
+            self.target_feature_defs
+                .entry(instance.def_id())
+                .or_insert_with(|| {
+                    let list: Vec<String> = tcx
+                        .asm_target_features(instance.def_id())
+                        .iter()
+                        .copied()
+                        .chain(attrs.target_features.iter().map(|f| f.name))
+                        .filter(|f| !sess_feats.contains(f))
+                        .map(|f| f.as_str().to_string())
+                        .collect();
+                    forge_ir::TargetFeatures::new(list)
+                })
+                .clone()
+        } else {
+            None
+        };
         let decl = &mut self.module.decls.funcs[id.index()];
         if tcx.sess.target.arch == rustc_target::spec::Arch::Wasm32 {
             let def_id = instance.def_id();
@@ -241,6 +263,12 @@ impl<'tcx> ModuleCx<'tcx> {
         };
         decl.cold = attrs.flags.contains(CodegenFnAttrFlags::COLD);
         decl.drop_glue = matches!(instance.def, ty::InstanceKind::Shim(ty::ShimKind::DropGlue(..)));
+        if let Some(align) = attrs.alignment {
+            decl.align = decl.align.max(align.bytes() as u32);
+        }
+        if target_features.is_some() || linkage.is_definition() {
+            decl.target_features = target_features;
+        }
         if self.unwind {
             // A diverging function may still unwind into its caller's
             // landing pads: `noreturn` (nothing of the caller runs after
@@ -799,7 +827,8 @@ pub(crate) fn debug_loc(mcx: &mut ModuleCx<'_>, span: Span) -> Option<(u32, u32,
         Ok(loc) => (loc.sf, Some(loc.line)),
         Err(empty_file) => (empty_file, None),
     };
-    let remapped = !mcx.tcx.sess.opts.remap_path_prefix.is_empty();
+    let remapped = !mcx.tcx.sess.opts.remap_path_prefix.is_empty()
+        || mcx.tcx.sess.opts.unstable_opts.remap_cwd_prefix.is_some();
     let file = *mcx.debug_files.entry(source.start_pos).or_insert_with(|| {
         // `--remap-path-prefix` decides, as with the other backends. Without
         // it the standard library's sources keep their local names.
@@ -1273,11 +1302,15 @@ fn codegen_terminator<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, bb: BasicBlock, b
         TerminatorKind::Call { unwind: UnwindAction::Terminate(_), .. }
         | TerminatorKind::Drop { unwind: UnwindAction::Terminate(_), .. }
         | TerminatorKind::Assert { unwind: UnwindAction::Terminate(_), .. }
+        | TerminatorKind::InlineAsm { unwind: UnwindAction::Terminate(_), .. }
             if fx.mcx.msvc_eh && bb_data.is_cleanup =>
         {
             None
         }
-        TerminatorKind::Call { unwind, .. } | TerminatorKind::Drop { unwind, .. } | TerminatorKind::Assert { unwind, .. } => {
+        TerminatorKind::Call { unwind, .. }
+        | TerminatorKind::Drop { unwind, .. }
+        | TerminatorKind::Assert { unwind, .. }
+        | TerminatorKind::InlineAsm { unwind, .. } => {
             unwind_block(fx, *unwind, source_info.span)
         }
         _ => None,
@@ -2176,7 +2209,10 @@ fn codegen_inline_asm<'tcx>(
 ) {
     use rustc_ast::InlineAsmTemplatePiece;
     // aarch64: straight-line templates are assembled instruction by instruction.
-    if fx.tcx.sess.target.arch == rustc_target::spec::Arch::AArch64 && crate::asm::try_codegen_aarch64(fx, template, operands) {
+    if fx.tcx.sess.target.arch == rustc_target::spec::Arch::AArch64
+        && !options.contains(rustc_ast::InlineAsmOptions::MAY_UNWIND)
+        && crate::asm::try_codegen_aarch64(fx, template, operands)
+    {
         match targets.first() {
             Some(&t) => {
                 let b = fx.get_block(t);
@@ -2266,7 +2302,7 @@ fn codegen_inline_asm<'tcx>(
             fx.bcx.fence(forge_ir::AtomicOrdering::SeqCst)
         }
         // Other supported templates: in place on x86-64, else a wrapper for the system assembler.
-        _ if crate::asm::codegen_x86(fx, template, operands, options, span, true) || crate::asm::codegen_out_of_line(fx, template, operands) => {
+        _ if crate::asm::codegen_x86(fx, template, operands, options, span, true) || crate::asm::codegen_out_of_line(fx, template, operands, options) => {
             match targets.first() {
                 Some(&t) => {
                     let b = fx.get_block(t);

@@ -510,7 +510,7 @@ impl<'a> P<'a> {
             } else if self.eat_ident("aggregate") {
                 let members = self.int()?;
                 let stride = self.int()?;
-                if !(1..=4).contains(&members) || !matches!(stride, 4 | 8 | 16) {
+                if !(1..=4).contains(&members) || !matches!(stride, 2 | 4 | 8 | 16) {
                     return self.err("invalid aggregate parameter layout");
                 }
                 p.purpose = ArgPurpose::Aggregate { members: members as u8, stride: stride as u8 };
@@ -546,6 +546,27 @@ impl<'a> P<'a> {
                 d.nounwind = true
             } else if self.eat_ident("dropglue") {
                 d.drop_glue = true
+            } else if self.eat_ident("target_features") {
+                let raw = self.string()?;
+                let feats: Vec<String> = raw
+                    .split(',')
+                    .map(|f| f.trim())
+                    .filter(|f| !f.is_empty())
+                    .map(str::to_string)
+                    .collect();
+                if feats.is_empty() {
+                    return self.err("target_features requires at least one feature name");
+                }
+                if feats.iter().any(|f| !crate::TargetFeatures::is_valid_name(f)) {
+                    return self.err("invalid target feature name");
+                }
+                d.target_features = crate::TargetFeatures::new(feats);
+            } else if self.eat_ident("align") {
+                let align = self.alignment()?;
+                if align > (1 << 29) {
+                    return self.err("function alignment exceeds 2^29");
+                }
+                d.align = align;
             } else if self.eat_ident("wasmimport") {
                 d.wasm_import = Some(Box::new(crate::WasmImport { module: self.string()?, name: self.string()? }));
             } else {
@@ -658,6 +679,10 @@ pub fn parse_module(src: &str) -> Result<Module, ParseError> {
         m.decls.debug = Some(dbg);
     }
     // Pass 2: data contents.
+    // A `zero` initializer is the one length the text claims without
+    // carrying its bytes: bound what the module can allocate for it, as the
+    // wire decoder bounds its own allocations.
+    let mut zero_fill_budget = crate::wire::MAX_DECODE_BYTES;
     for (id, ci, pos) in datas {
         let mut p = P { lexed: &chunks[ci], pos };
         p.expect_ident("align")?;
@@ -665,6 +690,13 @@ pub fn parse_module(src: &str) -> Result<Module, ParseError> {
         let zeroed = m.decls.data(id).kind == DataKind::Zeroed;
         let (bytes, mut relocs) = if p.eat_ident("zero") {
             let size: usize = p.integer("zero-fill size")?;
+            if size > zero_fill_budget {
+                return p.err(format!(
+                    "zero-filled data exceeds the {}-byte module decode budget",
+                    crate::wire::MAX_DECODE_BYTES
+                ));
+            }
+            zero_fill_budget -= size;
             let mut bytes = Vec::new();
             if bytes.try_reserve_exact(size).is_err() { return p.err("zero-fill size too large"); }
             bytes.resize(size, 0);
@@ -861,6 +893,14 @@ fn parse_body(p: &mut P<'_>, decls: &ModuleDecls, decl: &FuncDecl) -> R<Function
             if f.opt_cap > 3 { return p.err("invalid optimization level"); }
             continue;
         }
+        if first == "opt_size" && cur.is_none() {
+            let mode = p.ident()?;
+            let Some(mode) = crate::OptSize::from_name(mode) else {
+                return p.err(format!("unknown size optimization mode `{mode}` (none, s, z)"));
+            };
+            f.opt_size = mode;
+            continue;
+        }
         if first == "pre_opt" && cur.is_none() {
             f.pre_opt = true;
             f.heap_promoted = p.integer("promoted size")?;
@@ -903,6 +943,11 @@ fn parse_body(p: &mut P<'_>, decls: &ModuleDecls, decl: &FuncDecl) -> R<Function
                     let vn = p.ident()?;
                     p.expect_punct(':')?;
                     let ty = p.ty()?;
+                    // A block parameter's index is a u16: `append_block_param`
+                    // panics past it, and text is untrusted input.
+                    if f.block_params(b).len() > u16::MAX as usize {
+                        return p.err("block has more parameters than the u16 index range");
+                    }
                     let v = f.append_block_param(b, ty);
                     cx.define(&mut f, vn, v).or_else(|e| p.err(e))?;
                     if p.eat_punct(')') {
@@ -1413,7 +1458,7 @@ mod metadata_tests {
             "data @x local bss align 3 zero 1", "decl @f(i64, ... i64, ...) import"] {
             assert!(parse_module(decl).is_err(), "{decl}");
         }
-        for item in ["ro_args 0", "deref_args 0 8 1", "noalias_args -1", "pre_opt 4294967296", "opt_cap 256",
+        for item in ["ro_args 0", "deref_args 0 8 1", "noalias_args -1", "pre_opt 4294967296", "opt_cap 256", "opt_size bogus",
             "ss0 = slot -1 align 8", "ss3 = slot 8 align 8", "sig2 = (i64)", "loc -1", "trap 65536",
             "v1 = load.i8 v0+4294967296", "v1 = extractlane.i8x16 v0, 4294967296"] {
             let src = format!("func @f(i64) export {{\n{item}\nblock0(v0: i64):\n  return\n}}\n");
@@ -1422,6 +1467,33 @@ mod metadata_tests {
             } else { src };
             assert!(parse_module(&src).is_err(), "{item}");
         }
+    }
+
+    #[test]
+    fn zero_filled_data_is_bounded_by_the_module_decode_budget() {
+        // A tiny text module must not allocate a multi-gigabyte buffer from
+        // the length a `zero` initializer claims.
+        let over = crate::wire::MAX_DECODE_BYTES + 1;
+        let err = parse_module(&format!("data @x local bss align 1 zero {over}")).unwrap_err();
+        assert!(err.msg.contains("decode budget"), "{err}");
+        // The budget is per module, shared by all its zero-filled data.
+        let half = crate::wire::MAX_DECODE_BYTES / 2 + 1;
+        let src = format!("data @a local bss align 1 zero {half}\ndata @b local bss align 1 zero {half}\n");
+        assert!(parse_module(&src).is_err());
+    }
+
+    #[test]
+    fn a_block_with_more_parameters_than_u16_indices_is_a_parse_error() {
+        // `append_block_param` panics past the u16 parameter index range: a
+        // text module must fail with a parse error before it gets there.
+        let params = |n: usize| (0..n).map(|i| format!("v{i}: i64, ")).collect::<String>();
+        let parse = |n: usize| {
+            parse_module(&format!("func @f() export {{\nblock0({}last: i64):\n  return\n}}\n", params(n)))
+        };
+        // The last representable parameter index is u16::MAX.
+        assert!(parse(u16::MAX as usize).is_ok());
+        let err = parse(u16::MAX as usize + 1).unwrap_err();
+        assert_eq!(err.msg, "block has more parameters than the u16 index range");
     }
 }
 

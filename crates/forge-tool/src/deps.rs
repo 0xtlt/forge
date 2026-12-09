@@ -200,8 +200,8 @@ fn dep_tables(doc: &toml_edit::Document<String>) -> Vec<(Kind, Option<String>, &
 }
 
 fn read_doc(path: &Path) -> Result<(String, toml_edit::Document<String>), String> {
-    let text = fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    let doc = toml_edit::Document::parse(text.clone()).map_err(|e| format!("{}: {e}", path.display()))?;
+    let text = fs::read_to_string(path).map_err(|e| format!("{}: {e}", shown(path)))?;
+    let doc = toml_edit::Document::parse(text.clone()).map_err(|e| format!("{}: {e}", shown(path)))?;
     Ok((text, doc))
 }
 
@@ -220,7 +220,7 @@ fn table_deps(text: &str, table: &dyn toml_edit::TableLike, kind: Kind, target: 
 
 pub fn load_package(manifest: &Path, ws: Option<&Workspace>) -> Result<Package, String> {
     let (text, doc) = read_doc(manifest)?;
-    let pkg = doc.get("package").ok_or_else(|| format!("{}: no [package]", manifest.display()))?;
+    let pkg = doc.get("package").ok_or_else(|| format!("{}: no [package]", shown(manifest)))?;
     let name = pkg.get("name").and_then(|n| n.as_str()).unwrap_or("?").to_string();
     let mut deps = Vec::new();
     for (kind, target, table) in dep_tables(&doc) {
@@ -398,7 +398,7 @@ pub fn targets(manifest_path: Option<&Path>, workspace: bool) -> Result<(Option<
     };
     let packages = manifests.iter().map(|m| load_package(m, ws.as_ref())).collect::<Result<Vec<_>, _>>()?;
     if packages.is_empty() {
-        return Err(format!("{}: no packages (a workspace without members?)", manifest.display()));
+        return Err(format!("{}: no packages (a workspace without members?)", shown(&manifest)));
     }
     Ok((ws, packages))
 }
@@ -866,7 +866,25 @@ fn usage_error(usage: &str, msg: &str) -> i32 {
 
 fn relative(path: &Path) -> String {
     let cwd = std::env::current_dir().ok().and_then(|c| c.canonicalize().ok());
-    cwd.and_then(|c| path.strip_prefix(c).ok().map(|p| p.display().to_string())).unwrap_or_else(|| path.display().to_string())
+    cwd.and_then(|c| path.strip_prefix(c).ok().map(|p| p.display().to_string())).unwrap_or_else(|| shown(path))
+}
+
+/// A canonical path as users write it: without the `\\?\` (or `\\?\UNC\`)
+/// prefix `canonicalize` gives Windows paths.
+fn shown(path: &Path) -> String {
+    let s = path.display().to_string();
+    #[cfg(windows)]
+    {
+        if let Some(share) = s.strip_prefix(r"\\?\UNC\") {
+            return format!(r"\\{share}");
+        }
+        if let Some(disk) = s.strip_prefix(r"\\?\")
+            && disk.as_bytes().get(1) == Some(&b':')
+        {
+            return disk.to_string();
+        }
+    }
+    s
 }
 
 fn unused(o: &UnusedOpts) -> Result<i32, String> {
@@ -893,11 +911,11 @@ fn unused(o: &UnusedOpts) -> Result<i32, String> {
     }
     let total: usize = results.iter().map(|r| r.deps.len()).sum::<usize>() + ws_unused.len();
     if o.json {
-        let dep = |d: &Dep, manifest: &Path| json!({ "name": d.key, "package": d.package, "kind": d.kind.table(), "target": d.target, "manifest": manifest.display().to_string(), "line": d.line });
+        let dep = |d: &Dep, manifest: &Path| json!({ "name": d.key, "package": d.package, "kind": d.kind.table(), "target": d.target, "manifest": shown(manifest), "line": d.line });
         let out = json!({
             "packages": results.iter().map(|r| json!({
                 "name": r.package.name,
-                "manifest": r.package.manifest.display().to_string(),
+                "manifest": shown(&r.package.manifest),
                 "unused": r.deps.iter().map(|d| dep(d, &r.package.manifest)).collect::<Vec<_>>(),
             })).collect::<Vec<_>>(),
             "workspace_unused": ws.as_ref().map(|w| ws_unused.iter().map(|d| dep(d, &w.manifest)).collect::<Vec<_>>()).unwrap_or_default(),
@@ -1050,7 +1068,7 @@ fn cached_index(name: &str) -> Option<Vec<Release>> {
 fn index_base_url(configured: Option<String>) -> Result<String, String> {
     let base = configured.unwrap_or_else(|| "https://index.crates.io".into());
     let base = base.trim_end_matches('/').to_string();
-    let scheme_ok = ["https://", "http://", "file://"].iter().any(|s| base.len() > s.len() && base[..s.len()].eq_ignore_ascii_case(s));
+    let scheme_ok = ["https://", "http://", "file://"].iter().any(|s| base.len() > s.len() && base.as_bytes()[..s.len()].eq_ignore_ascii_case(s.as_bytes()));
     if !scheme_ok || base.chars().any(|c| c.is_whitespace() || c.is_control() || matches!(c, '"' | '\'' | '\\')) {
         return Err(format!("invalid index URL {base:?} (FORGE_INDEX_URL must be an https, http or file URL)"));
     }
@@ -1505,7 +1523,8 @@ async fn main() {
         assert_eq!(index_base_url(None).unwrap(), "https://index.crates.io");
         assert_eq!(check("https://index.crates.io/").unwrap(), "https://index.crates.io");
         assert!(check("file:///tmp/index").is_ok());
-        for bad in ["ftp://x", "-K/etc/passwd", "https://x\"\nurl = \"y", "https://a b", "index.crates.io"] {
+        assert!(check("https://example.com/caf\u{e9}").is_ok());
+        for bad in ["ftp://x", "-K/etc/passwd", "https://x\"\nurl = \"y", "https://a b", "index.crates.io", "https:/\u{e9}"] {
             assert!(check(bad).is_err(), "{bad:?}");
         }
     }

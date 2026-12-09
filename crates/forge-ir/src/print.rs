@@ -2,7 +2,8 @@
 //!
 //! ```text
 //! decl @puts(i64) -> i32 import
-//! data @msg rodata align 1 = "hi\00"
+//! data @msg local rodata align 1 = "hi\00"
+//!
 //! func @add(i64, i64) -> i64 export {
 //!   ss0 = slot 16 align 8
 //! block0(v0: i64, v1: i64):
@@ -236,6 +237,13 @@ fn write_func_attrs(s: &mut String, f: &FuncDecl) {
     if f.drop_glue {
         s.push_str(" dropglue");
     }
+    if let Some(tf) = &f.target_features {
+        s.push_str(" target_features ");
+        write_bytes(s, tf.as_slice().join(",").as_bytes());
+    }
+    if f.align != 0 {
+        let _ = write!(s, " align {}", f.align);
+    }
     if let Some(import) = &f.wasm_import {
         s.push_str(" wasmimport ");
         write_bytes(s, import.module.as_bytes());
@@ -280,6 +288,9 @@ pub fn write_function(out: &mut String, f: &Function, decls: Option<&ModuleDecls
     }
     if f.opt_cap != 0 {
         writeln!(out, "  opt_cap {}", f.opt_cap)?;
+    }
+    if f.opt_size != crate::OptSize::None {
+        writeln!(out, "  opt_size {}", f.opt_size.name())?;
     }
     if f.pre_opt {
         writeln!(out, "  pre_opt {}", f.heap_promoted)?;

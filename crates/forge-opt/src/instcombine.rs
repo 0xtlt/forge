@@ -2206,12 +2206,20 @@ fn simplify_binary(c: &mut Cx, _inst: Inst, op: BinaryOp, [a, b]: [Value; 2]) ->
             let ko = k as u64 as i64;
             match da {
                 Some(InstData::StackAddr { slot, offset }) => {
-                    if let Some(o) = i32::try_from(offset as i64 + ko).ok().filter(|_| ko.unsigned_abs() < 1 << 31) {
+                    // Check the step before adding it: a step wider than i32
+                    // cannot move an i32 offset, and offset + step would
+                    // overflow i64 (wrapping to a value that still misses).
+                    if ko.unsigned_abs() < 1 << 31
+                        && let Some(o) = i32::try_from(i64::from(offset) + ko).ok()
+                    {
                         return Act::Rewrite(InstData::StackAddr { slot, offset: o });
                     }
                 }
                 Some(InstData::SymbolAddr { sym, offset }) => {
-                    if let Some(o) = i32::try_from(offset as i64 + ko).ok().filter(|_| ko.unsigned_abs() < 1 << 31) {
+                    // As above, for a symbol address's offset.
+                    if ko.unsigned_abs() < 1 << 31
+                        && let Some(o) = i32::try_from(i64::from(offset) + ko).ok()
+                    {
                         return Act::Rewrite(InstData::SymbolAddr { sym, offset: o });
                     }
                 }
@@ -3735,6 +3743,53 @@ fn halves_equal(f: &Function, v: Value, depth: u32) -> bool {
     }
 }
 
+/// If an `InsertLane` chain (anchored at `src` or a `Splat` for the last
+/// remaining lane) writes every lane of `shape` back from the corresponding
+/// `ExtractLane` of the same `v128` value `src`, return `Some(src)`.
+fn reassembled_vector_source(c: &Cx, shape: VecShape, lane: u8, v: Value, x: Value) -> Option<Value> {
+    let bits = shape.lane_bits();
+    let extract_src = |val: Value, want_lane: u8| -> Option<Value> {
+        let mut cur = c.f.resolve(val);
+        if let Some(InstData::Unary { op: UnaryOp::Bitcast, arg, .. }) = c.def(cur) {
+            cur = c.f.resolve(arg);
+        }
+        let Some(InstData::ExtractLane { shape: s2, lane: l2, arg }) = c.def(cur) else {
+            return None;
+        };
+        (s2.lane_bits() == bits && l2 == want_lane).then(|| c.f.resolve(arg))
+    };
+    let src = extract_src(x, lane)?;
+    let lanes = shape.lanes() as usize;
+    let all: u16 = if lanes == 16 { u16::MAX } else { (1u16 << lanes) - 1 };
+    let mut filled: u16 = 1u16 << lane;
+    let mut cur = c.f.resolve(v);
+    for _ in 0..=lanes {
+        if cur == src || filled == all {
+            return Some(src);
+        }
+        match c.def(cur) {
+            Some(InstData::InsertLane { shape: cs, lane: cl, args: [prev, val] }) if cs.lane_bits() == bits => {
+                if (filled >> cl) & 1 == 0 {
+                    if extract_src(val, cl) != Some(src) {
+                        return None;
+                    }
+                    filled |= 1u16 << cl;
+                }
+                cur = c.f.resolve(prev);
+            }
+            Some(InstData::Splat { shape: cs, arg: val }) if cs.lane_bits() == bits => {
+                let rem = all & !filled;
+                if rem.count_ones() == 1 && extract_src(val, rem.trailing_zeros() as u8) == Some(src) {
+                    return Some(src);
+                }
+                return None;
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
 /// Constant folding and identities of the vector instructions. Float lanes
 /// only get bit-exact constant folding (as for scalars).
 fn simplify_vector(c: &mut Cx, d: InstData) -> Act {
@@ -3802,6 +3857,13 @@ fn simplify_vector(c: &mut Cx, d: InstData) -> Act {
                 && s2.lane_bits() == shape.lane_bits()
             {
                 return Act::Replace(v);
+            }
+            // Rebuilding a vector lane-by-lane from extracts of the same source
+            // (e.g. SROA splitting a v128 through i64 copies and reassembling it
+            // via `insert_lane(splat(extract_lane(src, 0)), 1, extract_lane(src, 1))`)
+            // is the identity on `src`.
+            if let Some(src) = reassembled_vector_source(c, shape, lane, v, x) {
+                return Act::Replace(src);
             }
             // A later insert into the same lane overwrites an earlier one.
             if let Some(InstData::InsertLane { shape: s2, lane: l2, args: [v2, _] }) = c.def(v)
@@ -4846,5 +4908,76 @@ block0(src: i64, dst: i64):
         verify_module(&mc).unwrap();
         let irc = forge_ir::print::function_to_string(mc.body(idc).unwrap(), Some(&mc.decls));
         assert!(!irc.contains("bitcast") && irc.contains("load.i64") && irc.matches("load.f32").count() == 2, "{irc}");
+    }
+
+    #[test]
+    fn elides_vector_lane_reassembly_from_same_source() {
+        use forge_interp::{check_refines, run_outcome};
+        let src = r#"
+func @reassemble_i64x2(v128) -> v128 export {
+block0(v: v128):
+  lo = extractlane.i64x2 v, 0
+  hi = extractlane.i64x2 v, 1
+  s = splat.i64x2 lo
+  r = insertlane.i64x2 s, hi, 1
+  return r
+}
+func @reassemble_bitcast_f64x2(v128) -> v128 export {
+block0(v: v128):
+  lo = extractlane.i64x2 v, 0
+  hi = extractlane.i64x2 v, 1
+  flo = bitcast.f64 lo
+  fhi = bitcast.f64 hi
+  s = splat.f64x2 flo
+  r = insertlane.f64x2 s, fhi, 1
+  return r
+}
+func @reassemble_i32x4(v128) -> v128 export {
+block0(v: v128):
+  e0 = extractlane.i32x4 v, 0
+  e1 = extractlane.i32x4 v, 1
+  e2 = extractlane.i32x4 v, 2
+  e3 = extractlane.i32x4 v, 3
+  s = splat.i32x4 e0
+  t1 = insertlane.i32x4 s, e1, 1
+  t2 = insertlane.i32x4 t1, e2, 2
+  t3 = insertlane.i32x4 t2, e3, 3
+  return t3
+}
+func @swap_i64x2_kept(v128) -> v128 export {
+block0(v: v128):
+  lo = extractlane.i64x2 v, 0
+  hi = extractlane.i64x2 v, 1
+  s = splat.i64x2 hi
+  r = insertlane.i64x2 s, lo, 1
+  return r
+}
+"#;
+        let orig = parse_module(src).unwrap();
+        let mut m = orig.clone();
+        let cx = PassCtx { decls: &m.decls, level: crate::OptLevel::O2, attrs: None };
+        for name in ["reassemble_i64x2", "reassemble_bitcast_f64x2", "reassemble_i32x4", "swap_i64x2_kept"] {
+            let id = m.decls.func_by_name(name).unwrap();
+            crate::run_passes(&["instcombine", "dce"], m.bodies[id.index()].as_mut().unwrap(), &cx);
+        }
+        verify_module(&m).unwrap();
+        for name in ["reassemble_i64x2", "reassemble_bitcast_f64x2", "reassemble_i32x4"] {
+            let id = m.decls.func_by_name(name).unwrap();
+            let ir = forge_ir::print::function_to_string(m.body(id).unwrap(), Some(&m.decls));
+            assert!(
+                !ir.contains("extractlane") && !ir.contains("insertlane") && !ir.contains("splat"),
+                "{name} should simplify to identity:\n{ir}"
+            );
+        }
+        let swap_id = m.decls.func_by_name("swap_i64x2_kept").unwrap();
+        let swap_ir = forge_ir::print::function_to_string(m.body(swap_id).unwrap(), Some(&m.decls));
+        assert!(swap_ir.contains("insertlane"), "lane swap must NOT simplify to identity:\n{swap_ir}");
+        for bits in [0x0123_4567_89ab_cdef_fedc_ba98_7654_3210u128, 0u128, u128::MAX] {
+            let args = [Val::new(Type::V128, bits)];
+            for name in ["reassemble_i64x2", "reassemble_bitcast_f64x2", "reassemble_i32x4", "swap_i64x2_kept"] {
+                let id = orig.decls.func_by_name(name).unwrap();
+                check_refines(&run_outcome(&orig, id, &args, 100), &run_outcome(&m, id, &args, 100)).unwrap();
+            }
+        }
     }
 }

@@ -94,12 +94,23 @@ fn unwind_calls(f: &Function, b: Block, decls: &ModuleDecls) -> usize {
 /// [`unwind_calls`].
 pub(crate) fn callee_cost(f: &Function, decls: &ModuleDecls, per_call: usize, unrolled: &[(Block, usize)]) -> usize {
     let calls: usize = if per_call == 0 { 0 } else { f.layout.iter().map(|&b| unwind_calls(f, b, decls)).sum() };
-    inline_cost(f) + calls * per_call + unrolled_cost(unrolled, |_| true)
+    let body_cost: usize = f.layout_insts().map(|(_, i)| inst_cost_with_decls(f, decls, i)).sum();
+    body_cost + calls * per_call + unrolled_cost(unrolled, |_| true)
 }
 
 /// The unroller's copies (see [`crate::unroll::copies_cost`]) of the loops whose header passes `inc`.
 fn unrolled_cost(unrolled: &[(Block, usize)], inc: impl Fn(Block) -> bool) -> usize {
     unrolled.iter().filter(|&&(h, _)| inc(h)).map(|&(_, c)| c).sum()
+}
+
+#[inline]
+fn inst_cost_with_decls(f: &Function, decls: &ModuleDecls, i: Inst) -> usize {
+    if let InstData::Call { callee, .. } = *f.inst(i)
+        && crate::util::is_pure_backend_intrinsic(decls.func(callee))
+    {
+        return 1;
+    }
+    inst_cost(f, i)
 }
 
 #[inline]
@@ -149,13 +160,7 @@ fn pruned_cost(f: &Function, consts: &[(usize, u128)], decls: &ModuleDecls, unro
     let mut seen = vec![false; f.blocks.len()];
     let mut stack = vec![entry];
     seen[entry.index()] = true;
-    let mut cost = 0;
-    let per_call = unwind_call_cost();
     while let Some(b) = stack.pop() {
-        cost += f.block_insts(b).iter().map(|&i| inst_cost(f, i)).sum::<usize>();
-        if per_call != 0 {
-            cost += per_call * unwind_calls(f, b, decls);
-        }
         let Some(t) = f.terminator(b) else { continue };
         let only = match *f.inst(t) {
             InstData::Brif { cond, then_dest, else_dest } => cond_val(cond).map(|c| if c != 0 { then_dest.block } else { else_dest.block }),
@@ -175,6 +180,75 @@ fn pruned_cost(f: &Function, consts: &[(usize, u128)], decls: &ModuleDecls, unro
             Some(s) => reach(s),
             None => (0..crate::util::num_edges(f, t)).for_each(|k| reach(crate::util::edge(f, t, k).block)),
         }
+    }
+    // Track pure instructions whose operands are all compile-time constants so
+    // helpers that pack constant arguments into scalars or vectors (e.g.
+    // `_mm_setr_epi8` lookup tables) are charged their post-folding cost
+    // rather than their unfolded lane-assembly IR.
+    let mut const_vals = vec![false; f.values.len()];
+    for &(idx, _) in consts {
+        if let Some(&p) = params.get(idx) {
+            const_vals[p.index()] = true;
+        }
+    }
+    let mut cost = 0;
+    let mut folded_v128 = false;
+    let per_call = unwind_call_cost();
+    for &b in &f.layout {
+        if !seen[b.index()] {
+            continue;
+        }
+        for &i in f.block_insts(b) {
+            let folds = match *f.inst(i) {
+                InstData::Iconst { .. } | InstData::Fconst { .. } | InstData::Vconst { .. } => true,
+                InstData::Binary { op, args: [a, b] } if !op.can_trap() => {
+                    const_vals[f.resolve(a).index()] && const_vals[f.resolve(b).index()]
+                }
+                InstData::Unary { op, arg, .. } if op != UnaryOp::NonNull => const_vals[f.resolve(arg).index()],
+                InstData::Splat { arg, .. }
+                | InstData::ExtractLane { arg, .. }
+                | InstData::VUnary { arg, .. }
+                | InstData::VBitmask { arg, .. }
+                | InstData::VReduce { arg, .. } => const_vals[f.resolve(arg).index()],
+                InstData::Icmp { args: [a, b], .. }
+                | InstData::Fcmp { args: [a, b], .. }
+                | InstData::Overflow { args: [a, b], .. }
+                | InstData::InsertLane { args: [a, b], .. }
+                | InstData::VBinary { args: [a, b], .. }
+                | InstData::VIcmp { args: [a, b], .. }
+                | InstData::VFcmp { args: [a, b], .. }
+                | InstData::Shuffle { args: [a, b], .. } => {
+                    const_vals[f.resolve(a).index()] && const_vals[f.resolve(b).index()]
+                }
+                InstData::Select { cond, args: [a, b] } => {
+                    const_vals[f.resolve(cond).index()]
+                        && const_vals[f.resolve(a).index()]
+                        && const_vals[f.resolve(b).index()]
+                }
+                InstData::VSelect { args: [m, a, b] } => {
+                    const_vals[f.resolve(m).index()]
+                        && const_vals[f.resolve(a).index()]
+                        && const_vals[f.resolve(b).index()]
+                }
+                _ => false,
+            };
+            if folds {
+                for r in f.inst_results(i) {
+                    const_vals[r.index()] = true;
+                    if f.value_type(r) == Type::V128 {
+                        folded_v128 = true;
+                    }
+                }
+            } else {
+                cost += inst_cost_with_decls(f, decls, i);
+            }
+        }
+        if per_call != 0 {
+            cost += per_call * unwind_calls(f, b, decls);
+        }
+    }
+    if cost == 0 && folded_v128 {
+        cost = 1;
     }
     cost + unrolled_cost(unrolled, |h| seen[h.index()])
 }
@@ -673,7 +747,7 @@ fn cold_tail_plan(f: &Function, cost: usize, decls: &ModuleDecls, unrolled: &[(B
         diverges &= traps;
         for &x in &blocks {
             region[x.index()] = true;
-            rcost += f.block_insts(x).iter().map(|&i| inst_cost(f, i)).sum::<usize>();
+            rcost += f.block_insts(x).iter().map(|&i| inst_cost_with_decls(f, decls, i)).sum::<usize>();
         }
         slow.get_or_insert(s);
     }
@@ -1224,18 +1298,20 @@ pub fn optimize_module_staged(m: &mut Module, level: OptLevel, after_inline: Opt
     let inputs: Vec<Mutex<Option<Function>>> = m.bodies.iter_mut().map(|b| Mutex::new(b.take())).collect();
     let done: Vec<OnceLock<Done>> = (0..nf).map(|_| OnceLock::new()).collect();
 
-    let refine_large_inlining = level == OptLevel::O3;
+    let module_level = level;
+    let refine_large_inlining = module_level == OptLevel::O3;
     // The cheapest body that `surviving_cost` is asked about.
     let specialize_above = if info.share_callees { SHARED_THRESHOLD } else { LARGE_CALLER_SPENT };
     let specialize_above = if info.benefit { specialize_above.min(BENEFIT_COST) } else { specialize_above };
     let process = |fid: FuncId| {
         let mut body = inputs[fid.index()].lock().unwrap().take().unwrap();
-        let level = crate::capped(level, &body);
+        let level = crate::capped(module_level, &body);
+        let func_size = crate::effective_size_level(module_level, info.size, level, &body);
         let attrs = (!no_attrs).then_some(crate::fnattr::AttrView { table: &summaries, hidden: Some((&unordered, fid)) });
         let cx = PassCtx { decls, level, attrs };
         let t0 = Instant::now();
         let mut out = InlineOut::default();
-        let before_inline = inline_into(&mut body, fid, decls, &info, &done, level, &mut out);
+        let before_inline = inline_into(&mut body, fid, decls, &info, &done, level, func_size, &mut out);
         let InlineOut { mut late, repeat_capped } = out;
         let inlined = before_inline.is_some();
         crate::INLINE_NANOS.fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
@@ -1249,7 +1325,7 @@ pub fn optimize_module_staged(m: &mut Module, level: OptLevel, after_inline: Opt
             // closure behind a `&mut dyn FnMut` of a callee inlined above).
             let watch = level >= OptLevel::O1 && body.layout_insts().any(|(_, i)| matches!(body.inst(i), InstData::CallIndirect { .. }));
             let before: SmallVec<[FuncId; 8]> = if watch { direct_callees(&body).collect() } else { SmallVec::new() };
-            let clean = run_early(&mut body, fid, &cx, info.size, early_cache.as_ref());
+            let clean = run_early(&mut body, fid, &cx, func_size, early_cache.as_ref());
             if watch {
                 for g in direct_callees(&body) {
                     if g != fid && info.addr_taken.contains(g.index()) && !before.contains(&g) && !late.contains(&g) {
@@ -1279,7 +1355,7 @@ pub fn optimize_module_staged(m: &mut Module, level: OptLevel, after_inline: Opt
         let eff_sites = info.effective_sites(fid, decls.func(fid));
         let shared = info.call_sites[fid.index()] > if info.few_limit { O3_FEW_SITES } else { O3_FEW_SITES_WIDE };
         let unrolled = if shared && crate::pipeline_late(level).contains(&"unroll") {
-            crate::unroll::copies_cost(&body, decls, &crate::unroll::limits(level), inst_cost)
+            crate::unroll::copies_cost(&body, decls, level, &crate::unroll::limits(level), inst_cost)
         } else {
             SmallVec::new()
         };
@@ -1295,7 +1371,7 @@ pub fn optimize_module_staged(m: &mut Module, level: OptLevel, after_inline: Opt
             let cold_b = is_cold_block(&body, b, decls);
             for &i in body.block_insts(b) {
                 if !cold_b {
-                    hot_cost += inst_cost(&body, i);
+                    hot_cost += inst_cost_with_decls(&body, decls, i);
                 }
                 match *body.inst(i) {
                     InstData::StackAddr { slot, .. } => {
@@ -1310,7 +1386,7 @@ pub fn optimize_module_staged(m: &mut Module, level: OptLevel, after_inline: Opt
                         }
                         if !cold_b {
                             let d = decls.func(callee);
-                            if !d.cold && !d.noreturn {
+                            if !d.cold && !d.noreturn && !crate::util::is_pure_backend_intrinsic(d) {
                                 non_cold_calls = non_cold_calls.saturating_add(1);
                             }
                         }
@@ -1684,15 +1760,19 @@ pub fn optimize_module_staged(m: &mut Module, level: OptLevel, after_inline: Opt
     let attrs_mask = crate::attrs_pass_mask();
     let finish = |fid: FuncId, f: &mut Function| {
         let mut clean = early_clean[fid.index()];
+        let lv = crate::capped(level, f);
+        let fsize = crate::effective_size_level(level, size, lv, f);
         if any_tiny && inline_tiny(f, fid, decls, &tiny) {
-            run_passes(TINY_CLEANUP, f, &cx);
+            run_passes(TINY_CLEANUP, f, &PassCtx { level: lv, ..cx });
             clean = 0;
         }
         let use_cache = f.pgo_entry_count.is_none();
         let key = if use_cache { cache.as_ref().and_then(|c| c.key(f, decls)) } else { None };
         if let (Some(c), Some(k)) = (&cache, key)
             && let Some(saved) = c.restore(fid, k) {
+            let saved_meta = (f.ptr_32, f.stack_protector, f.opt_size);
             *f = saved;
+            (f.ptr_32, f.stack_protector, f.opt_size) = saved_meta;
             return;
         }
         if clean & attrs_mask != 0
@@ -1700,9 +1780,8 @@ pub fn optimize_module_staged(m: &mut Module, level: OptLevel, after_inline: Opt
         {
             clean &= !attrs_mask;
         }
-        if f.opt_cap != 0 {
-            let lv = crate::capped(level, f);
-            let (_, late) = crate::pipeline_indices_sized(lv, if lv == level { size } else { 0 }, cx.decls.ptr_32);
+        if lv != level || fsize != size {
+            let (_, late) = crate::pipeline_indices_sized(lv, fsize, cx.decls.ptr_32);
             crate::run_pass_indices_with_clean(late.iter().copied(), f, &PassCtx { level: lv, ..cx }, clean);
         } else {
             crate::run_pass_indices_with_clean(late.iter().copied(), f, &cx, clean);
@@ -1823,7 +1902,7 @@ fn tiny_callees(m: &Module) -> Vec<Option<Function>> {
 /// `f` changed.
 fn inline_tiny(f: &mut Function, fid: FuncId, decls: &ModuleDecls, tiny: &[Option<Function>]) -> bool {
     let skip_cold = crate::pgo::has_hot_pgo(f);
-    inline_calls_of(f, decls, TINY_DEPTH, skip_cold, false, None, &|g, _| if g != fid { tiny.get(g.index()).and_then(|t| t.as_ref()) } else { None })
+    inline_calls_of(f, fid, decls, TINY_DEPTH, skip_cold, false, None, &|g, _| if g != fid { tiny.get(g.index()).and_then(|t| t.as_ref()) } else { None })
 }
 
 /// Largest callee [`inline_late_calls`] takes. These calls are found after
@@ -1948,12 +2027,14 @@ fn inline_late_calls<'a>(m: &mut Module, lates: &[(FuncId, SmallVec<[FuncId; 2]>
             let (fid, f) = (FuncId::new(i), b.as_mut()?);
             let gs = *by_caller.get(&fid)?;
             let lv = crate::capped(level, f);
+            let caller_decl = decls.func(fid);
             let any = direct_callees(f).any(|g| {
                 g != fid
                     && gs.contains(&g)
                     && bodies.get(&g).is_some_and(|lb| {
                         let scope = if lv == OptLevel::O1 { lb.o1 } else { lb.o2 };
                         scope != LateScope::Never
+                            && target_features_compatible(caller_decl, f, decls.func(g), &lb.body)
                     })
             });
             any.then_some((fid, gs, f))
@@ -1976,7 +2057,7 @@ fn inline_late_calls<'a>(m: &mut Module, lates: &[(FuncId, SmallVec<[FuncId; 2]>
             }
         };
         let max_caller_size = (lv == OptLevel::O1).then_some(O1_MAX_CALLER_SIZE);
-        if inline_calls_of(f, decls, 0, true, true, max_caller_size, &body_of) {
+        if inline_calls_of(f, fid, decls, 0, true, true, max_caller_size, &body_of) {
             run_passes(LATE_CLEANUP, f, &PassCtx { decls, level: lv, attrs: attrs(fid) });
         }
     };
@@ -2007,8 +2088,10 @@ fn catches_in_pad(f: &Function, b: Block, body: &Function, decls: &ModuleDecls) 
 /// Inlines every call in `f` of a function `body_of` gives a body for (and,
 /// up to `max_depth` levels, such calls in the inlined bodies), except in
 /// cold blocks when `skip_cold`. Returns whether `f` changed.
+#[allow(clippy::too_many_arguments)]
 fn inline_calls_of<'a>(
     f: &mut Function,
+    fid: FuncId,
     decls: &ModuleDecls,
     max_depth: u8,
     skip_cold: bool,
@@ -2016,7 +2099,10 @@ fn inline_calls_of<'a>(
     max_caller_size: Option<usize>,
     body_of: &dyn Fn(FuncId, bool) -> Option<&'a Function>,
 ) -> bool {
-    if !direct_callees(f).any(|g| body_of(g, loops).is_some()) {
+    let caller_decl = decls.func(fid);
+    if !direct_callees(f).any(|g| {
+        body_of(g, loops).is_some_and(|body| target_features_compatible(caller_decl, f, decls.func(g), body))
+    }) {
         return false;
     }
     let mut caller_size = max_caller_size.map(|_| inline_cost(f)).unwrap_or(0);
@@ -2050,7 +2136,11 @@ fn inline_calls_of<'a>(
         let pick = f.block_insts(b).iter().enumerate().find_map(|(pos, &i)| match *f.inst(i) {
             InstData::Call { callee, args } => {
                 body_of(callee, looped)
-                    .filter(|body| call_matches_signature(f, i, args, &body.sig) && !catches_in_pad(f, b, body, decls))
+                    .filter(|body| {
+                        target_features_compatible(caller_decl, f, decls.func(callee), body)
+                            && call_matches_signature(f, i, args, &body.sig)
+                            && !catches_in_pad(f, b, body, decls)
+                    })
                     .map(|body| (pos, i, body))
             }
             _ => None,
@@ -2116,7 +2206,9 @@ fn run_early(body: &mut Function, fid: FuncId, cx: &PassCtx, size: u8, cache: Op
     type Queries = Vec<(FuncId, (u64, bool))>;
     if let Some((queries, saved)) = cache.restore::<(Queries, Function)>(fid, key)
         && queries.iter().all(|&(id, before)| facts(id) == before) {
+        let saved_meta = (body.ptr_32, body.stack_protector, body.opt_size);
         *body = saved;
+        (body.ptr_32, body.stack_protector, body.opt_size) = saved_meta;
         return crate::early_clean_mask(cx.level, cx.decls.unwind && body.has_invoke(), true);
     }
     let (clean, ids) = crate::fnattr::track_queries(|| run(body));
@@ -2512,6 +2604,25 @@ fn is_cold_block_with(f: &Function, b: Block, _decls: &ModuleDecls, is_cold_call
     })
 }
 
+/// True when every target feature required by `callee` is also enabled on
+/// `caller`, so inlining `callee` into `caller` cannot introduce instructions
+/// unsupported by `caller`'s target-feature set (even under `#[inline(always)]`).
+#[inline]
+fn target_features_compatible(
+    caller_decl: &FuncDecl,
+    caller_body: &Function,
+    callee_decl: &FuncDecl,
+    callee_body: &Function,
+) -> bool {
+    if !callee_decl.target_features_compatible_with(caller_decl) {
+        return false;
+    }
+    if callee_body.aarch64_fp16 == Some(true) && caller_body.aarch64_fp16 == Some(false) {
+        return false;
+    }
+    true
+}
+
 fn inline_body_eligible(d: &FuncDecl, body: &Function) -> bool {
     d.inline != InlineHint::Never && body.sig.variadic_from.is_none() && body.sig == d.sig && body.entry_block().is_some()
 }
@@ -2532,8 +2643,11 @@ fn call_matches_signature(f: &Function, i: Inst, args: ValueList, sig: &Signatur
 }
 
 /// Common eligibility for full inlining and every partial plan.
+#[allow(clippy::too_many_arguments)]
 fn inline_candidate<'a>(
     caller: FuncId,
+    caller_decl: &FuncDecl,
+    caller_body: &Function,
     callee: FuncId,
     d: &FuncDecl,
     info: &ModInfo,
@@ -2548,7 +2662,8 @@ fn inline_candidate<'a>(
         return None;
     }
     let cd = done.get(callee.index())?.get()?;
-    inline_body_eligible(d, &cd.body).then_some(cd)
+    (inline_body_eligible(d, &cd.body) && target_features_compatible(caller_decl, caller_body, d, &cd.body))
+        .then_some(cd)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2559,6 +2674,7 @@ fn should_inline(
     info: &ModInfo,
     cd: &Done,
     level: OptLevel,
+    caller_size: u8,
     caller_orig_size: usize,
     cold_site: bool,
     loop_depth: u32,
@@ -2589,7 +2705,7 @@ fn should_inline(
     // gates are enabled; spare tiny forwarding wrappers (`orig_size < NONHOT_WRAPPER`)
     // and widely shared callers (`call_sites > O3_FEW_SITES`) to avoid shrinking
     // a shared helper below `O3_THRESHOLD` and fanning it out to its callers.
-    let nonwrapper = info.few_limit && info.benefit && caller_orig_size >= NONHOT_WRAPPER;
+    let nonwrapper = caller_size == 0 && info.few_limit && info.benefit && caller_orig_size >= NONHOT_WRAPPER;
     let nonhot_few_caller = nonwrapper && !hot_caller && info.call_sites[caller.index()] <= O3_FEW_SITES;
     let wasm32 = decls.ptr_32;
     let o1_hint_leaf = level == OptLevel::O1
@@ -2603,9 +2719,9 @@ fn should_inline(
         OptLevel::O0 => return None,
         OptLevel::O1 if d.inline == InlineHint::None && !cd.has_loop && cd.is_leaf() && cd.slot_bytes == 0 => O1_LEAF_THRESHOLD,
         OptLevel::O1 => O1_THRESHOLD,
-        OptLevel::O2 if info.size > 0 && eff_sites <= SIZE_FEW_SITES => O2_THRESHOLD,
-        OptLevel::O2 if info.size >= 2 => MIN_SIZE_THRESHOLD,
-        OptLevel::O2 if info.size == 1 => SIZE_THRESHOLD,
+        OptLevel::O2 if caller_size > 0 && eff_sites <= SIZE_FEW_SITES => O2_THRESHOLD,
+        OptLevel::O2 if caller_size >= 2 => MIN_SIZE_THRESHOLD,
+        OptLevel::O2 if caller_size == 1 => SIZE_THRESHOLD,
         OptLevel::O2 => O2_THRESHOLD,
         // Cold and large callers still use the separate limits below.
         OptLevel::O3 if info.call_sites[callee.index()] > if info.few_limit { O3_FEW_SITES } else { O3_FEW_SITES_WIDE } => O3_THRESHOLD,
@@ -2626,7 +2742,7 @@ fn should_inline(
     };
     let base = crate::options().inline_threshold.map_or(base, |t| if level >= OptLevel::O2 { t } else { base });
     let mut threshold = base;
-    let min_size = info.size >= 2;
+    let min_size = caller_size >= 2;
     if d.inline == InlineHint::Hint {
         if level == OptLevel::O1 {
             threshold = if o1_hint_leaf {
@@ -2661,7 +2777,7 @@ fn should_inline(
         && level >= OptLevel::O3
         && !single_site
         && !pgo_site.is_hot()
-        && !(resolved_callback && info.size == 0)
+        && !(resolved_callback && caller_size == 0)
         && crate::options().inline_threshold.is_none()
     {
         // On wasm32, direct calls have no prologue or callee-save overhead,
@@ -2680,7 +2796,7 @@ fn should_inline(
         }
     }
     threshold += 4 * nconst_args;
-    if level >= OptLevel::O2 && info.size == 0 && crate::options().inline_threshold.is_none() {
+    if level >= OptLevel::O2 && caller_size == 0 && crate::options().inline_threshold.is_none() {
         let cap = pgo_hot_cap();
         match pgo_site {
             PgoSite::Hot => {
@@ -2702,7 +2818,7 @@ fn should_inline(
             threshold = threshold.max(boosted);
         }
     }
-    if dropped && info.size == 0 {
+    if dropped && caller_size == 0 {
         threshold = threshold.max(DROPPED_RESULT_THRESHOLD);
     }
     let o1_hot_fits = o1_hint_leaf && cd.hot_cost <= threshold && cd.cost <= O1_HINT_LEAF_MAX_TOTAL;
@@ -3461,6 +3577,7 @@ struct InlineOut {
     repeat_capped: SmallVec<[FuncId; 2]>,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn inline_into(
     f: &mut Function,
     fid: FuncId,
@@ -3468,6 +3585,7 @@ fn inline_into(
     info: &ModInfo,
     done: &[OnceLock<Done>],
     level: OptLevel,
+    caller_size: u8,
     out: &mut InlineOut,
 ) -> Option<usize> {
     let InlineOut { late, repeat_capped: capped_out } = out;
@@ -3552,7 +3670,7 @@ fn inline_into(
     let hot_fn = info.loop_called.contains(fid.index())
         || info.rec_called.contains(fid.index())
         || info.family_size[info.family[fid.index()] as usize] > 1;
-    let nonhot_few = info.few_limit && info.benefit && orig_size >= NONHOT_WRAPPER && !hot_fn && info.call_sites[fid.index()] <= O3_FEW_SITES;
+    let nonhot_few = caller_size == 0 && info.few_limit && info.benefit && orig_size >= NONHOT_WRAPPER && !hot_fn && info.call_sites[fid.index()] <= O3_FEW_SITES;
     let mut rare: Vec<u8> = if level >= OptLevel::O3 {
         rare_blocks(f, decls)
     } else {
@@ -3702,10 +3820,10 @@ fn inline_into(
     let cold_caller = cold_wasm_o3 && (decls.func(fid).cold || returns_through_cold_with(f, decls, &is_cold_callee));
     // Error blocks (see `error_blocks`); the blocks inlined there are
     // error blocks too.
-    let mut errs: Vec<bool> = if info.benefit { error_blocks(f, decls) } else { Vec::new() };
+    let mut errs: Vec<bool> = if caller_size == 0 && info.benefit { error_blocks(f, decls) } else { Vec::new() };
     // Only small callers can take a first dropped-result callee. A larger
     // caller therefore has no nested dropped-result sites to revisit either.
-    let mut swept = level < OptLevel::O2 || orig_size > DROPPED_RESULT_CALLER;
+    let mut swept = level < OptLevel::O2 || caller_size > 0 || orig_size > DROPPED_RESULT_CALLER;
     loop {
         let Some(b) = work.pop() else {
             if swept {
@@ -3750,7 +3868,7 @@ fn inline_into(
                 let reopen = block_ponly && reopened.iter().any(|&(g, n)| g == callee && n > 0);
                 let lvl_depth = if reopen { real_depth.get(&b).copied() } else { None }.unwrap_or_else(|| depth.get(b.index()).copied().unwrap_or(0));
                 let d = decls.func(callee);
-                let Some(candidate) = inline_candidate(fid, callee, d, info, done, lvl_depth) else { continue };
+                let Some(candidate) = inline_candidate(fid, decls.func(fid), f, callee, d, info, done, lvl_depth) else { continue };
                 if !call_matches_signature(f, i, args, &candidate.body.sig) {
                     continue;
                 }
@@ -3773,7 +3891,7 @@ fn inline_into(
                             && !candidate.has_loop)
                         && (candidate.has_loop || candidate.cost > SIZE_THRESHOLD));
                 let resolved_callback = resolves_callback(f, f.list(args), &candidate.specializes);
-                let mut choice = if only { None } else { should_inline(fid, callee, decls, info, candidate, level, orig_size, cold && !pad, lvl_depth, nconst, &consts, ponly, false, pgo_site, resolved_callback) };
+                let mut choice = if only { None } else { should_inline(fid, callee, decls, info, candidate, level, caller_size, orig_size, cold && !pad, lvl_depth, nconst, &consts, ponly, false, pgo_site, resolved_callback) };
                 // The partial plan in `choice` is the callee's `cold_tail`.
                 let mut cold_tail = false;
                 if choice.is_none() && pgo_site != PgoSite::Cold && !only && !ponly && lvl_depth == 0 && nonhot_few && !cold && !pad
@@ -3842,7 +3960,7 @@ fn inline_into(
                     let dn = done[callee.index()].get().unwrap();
                     let (cost, _) = choice.unwrap();
                     let huge_caller = size >= LOOP_COND_HUGE_CALLER || caller_slot_bytes >= LOOP_COND_HUGE_SLOTS;
-                    let loop_limit = if resolved_callback && info.size == 0 && dn.slot_bytes < RARE_LOOP_SLOT_LIMIT {
+                    let loop_limit = if resolved_callback && caller_size == 0 && dn.slot_bytes < RARE_LOOP_SLOT_LIMIT {
                         Some(220 + 4 * nconst)
                     } else if lrtier >= 2 || (lrtier >= 1 && huge_caller) {
                         let base_limit = if dn.has_loop {
@@ -4020,7 +4138,7 @@ fn inline_into(
                 {
                     let d = decls.func(callee);
                     let dn = done[callee.index()].get();
-                    let base = if level >= OptLevel::O3 && crate::options().inline_threshold.is_none() && !(resolved_callback && info.size == 0) {
+                    let base = if level >= OptLevel::O3 && crate::options().inline_threshold.is_none() && !(resolved_callback && caller_size == 0) {
                         if d.inline == InlineHint::Hint && dn.is_some_and(|dn| !dn.is_leaf()) {
                             MANY_SITES_O3_NONLEAF_HINT_THRESHOLD
                         } else {
@@ -4065,7 +4183,7 @@ fn inline_into(
                             && !fits(choice, RARE_SHARED_THRESHOLD)
                             && choice.is_some()
                             && !dn.is_leaf()
-                            && !(resolved_callback && info.size == 0 && dn.cost <= 220)
+                            && !(resolved_callback && caller_size == 0 && dn.cost <= 220)
                             && !(d.drop_glue && ends_meet(dn, big.get_or_insert_with(|| caller_info(f, fid, decls, info, done, &orig))))
                         {
                             choice = None;
@@ -4252,11 +4370,11 @@ fn inline_into(
                 // (A call that `SHARED_THRESHOLD` or a benefit gate cut down to
                 // its fast side still takes the whole body of a result that is
                 // dropped at once.)
-                if (choice.is_none() || capped || gated) && choice.is_none_or(|(_, partial)| partial) && pgo_site != PgoSite::Cold && !ponly && level >= OptLevel::O2 && !cold && fits && f.list(args).iter().any(|&a| slot_of(f, a).is_some()) {
+                if (choice.is_none() || capped || gated) && choice.is_none_or(|(_, partial)| partial) && pgo_site != PgoSite::Cold && !ponly && level >= OptLevel::O2 && caller_size == 0 && !cold && fits && f.list(args).iter().any(|&a| slot_of(f, a).is_some()) {
                     let di = dinfo.get_or_insert_with(|| drop_info(f, decls));
                     let hit = dropped_at_once(f, decls, di, b, pos, i);
                     if hit {
-                        let whole = should_inline(fid, callee, decls, info, candidate, level, orig_size, cold, lvl_depth, nconst, &consts, false, true, pgo_site, resolved_callback).filter(|&(_, partial)| !partial);
+                        let whole = should_inline(fid, callee, decls, info, candidate, level, caller_size, orig_size, cold, lvl_depth, nconst, &consts, false, true, pgo_site, resolved_callback).filter(|&(_, partial)| !partial);
                         dropped = whole.is_some();
                         if dropped {
                             choice = whole;
@@ -4264,7 +4382,7 @@ fn inline_into(
                     }
                 }
                 if let Some((cost, _)) = choice {
-                    let rep_cost = if lvl_depth == 0 || (decls.ptr_32 && candidate.has_loop) {
+                    let rep_cost = if (lvl_depth == 0 && !info.loop_called.contains(fid.index())) || (decls.ptr_32 && candidate.has_loop) {
                         REPEAT_NOLOOP_COST
                     } else {
                         REPEAT_COST
@@ -4310,7 +4428,7 @@ fn inline_into(
         let dn = done[callee.index()].get().unwrap();
         let body = &dn.body;
         let slow = if partial { (if cold_tail { &dn.cold_tail } else { &dn.partial }).as_ref().map(|p| (p, callee)) } else { None };
-        let rep_cost = if site_depth == 0 || (decls.ptr_32 && dn.has_loop) {
+        let rep_cost = if (site_depth == 0 && !info.loop_called.contains(fid.index())) || (decls.ptr_32 && dn.has_loop) {
             REPEAT_NOLOOP_COST
         } else {
             REPEAT_COST
@@ -4324,6 +4442,13 @@ fn inline_into(
         for &g in &dn.late {
             if g != fid && !late.contains(&g) {
                 late.push(g);
+            }
+        }
+        if !partial {
+            for &g in &dn.repeat_capped {
+                if g != fid && !capped_out.contains(&g) {
+                    capped_out.push(g);
+                }
             }
         }
         size += cost;
@@ -4371,28 +4496,47 @@ fn inline_into(
         if block_ponly {
             pruned_only.insert(cont);
         }
-        if had_consts && !dropped && !only && level >= OptLevel::O2 {
-            for &nb in blocks.iter().rev() {
-                pruned_only.insert(nb);
-                work.push(nb);
-            }
-            let dead_cost: usize = blocks.iter().filter(|nb| !live[nb.index()]).map(|&nb| f.block_insts(nb).iter().map(|&i| inst_cost(f, i)).sum::<usize>()).sum();
-            let mut granted = false;
-            for &g in if partial { &[][..] } else { &dn.repeat_capped[..] } {
-                let fits = dead_cost / done[g.index()].get().map_or(usize::MAX, |d| d.cost.max(1));
-                let n = fits.min(REPEAT_MAX as usize) as u32;
-                granted |= n > 0;
-                match reopened.iter_mut().find(|r| r.0 == g) {
-                    Some(r) => r.1 = (r.1 + n).min(REPEAT_MAX),
-                    None if n > 0 => reopened.push((g, n)),
-                    None => {}
+        if !dropped && !only && level >= OptLevel::O2 {
+            let mut reopen_loop = false;
+            if d > 0 && !partial && !dn.repeat_capped.is_empty() {
+                for &g in &dn.repeat_capped {
+                    if let Some(gd) = done.get(g.index()).and_then(|x| x.get())
+                        && gd.cost <= REPEAT_COST
+                        && !(decls.ptr_32 && gd.has_loop)
+                    {
+                        reopen_loop = true;
+                        match reopened.iter_mut().find(|r| r.0 == g) {
+                            Some(r) => r.1 = u32::MAX,
+                            None => reopened.push((g, u32::MAX)),
+                        }
+                    }
                 }
             }
-            if granted && crate::util::may_have_loops(body) {
-                let li = crate::util::analyses_loops(body);
-                // A full copy clones the callee's layout in order.
-                for (&cb, &nb) in body.layout.iter().zip(blocks.iter()) {
-                    real_depth.insert(nb, d + li.li().loop_depth(cb));
+            if had_consts || reopen_loop {
+                for &nb in blocks.iter().rev() {
+                    pruned_only.insert(nb);
+                    work.push(nb);
+                }
+            }
+            if had_consts {
+                let dead_cost: usize = blocks.iter().filter(|nb| !live[nb.index()]).map(|&nb| f.block_insts(nb).iter().map(|&i| inst_cost_with_decls(f, decls, i)).sum::<usize>()).sum();
+                let mut granted = false;
+                for &g in if partial { &[][..] } else { &dn.repeat_capped[..] } {
+                    let fits = dead_cost / done[g.index()].get().map_or(usize::MAX, |d| d.cost.max(1));
+                    let n = fits.min(REPEAT_MAX as usize) as u32;
+                    granted |= n > 0;
+                    match reopened.iter_mut().find(|r| r.0 == g) {
+                        Some(r) => r.1 = r.1.saturating_add(n).min(REPEAT_MAX).max(r.1),
+                        None if n > 0 => reopened.push((g, n)),
+                        None => {}
+                    }
+                }
+                if granted && crate::util::may_have_loops(body) {
+                    let li = crate::util::analyses_loops(body);
+                    // A full copy clones the callee's layout in order.
+                    for (&cb, &nb) in body.layout.iter().zip(blocks.iter()) {
+                        real_depth.insert(nb, d + li.li().loop_depth(cb));
+                    }
                 }
             }
         }
@@ -6907,14 +7051,14 @@ block6(r: i64):
         verify_module(&m).unwrap();
         let f = m.body(m.decls.func_by_name("varint").unwrap()).unwrap();
         let lim = crate::unroll::limits(OptLevel::O3);
-        let unrolled = crate::unroll::copies_cost(f, &m.decls, &lim, inst_cost);
+        let unrolled = crate::unroll::copies_cost(f, &m.decls, OptLevel::O3, &lim, inst_cost);
         let rolled = inline_cost(f);
         let charged = callee_cost(f, &m.decls, 0, &unrolled);
         assert_eq!(unrolled.len(), 1, "{unrolled:?}");
         assert!(rolled <= O3_THRESHOLD && charged > O3_THRESHOLD, "rolled {rolled}, charged {charged}");
         // `FORGE_UNROLL=budget=0` and `max_trips` below the trip count unroll nothing, so nothing is charged.
         for lim in [crate::unroll::Limits { budget: 0, ..lim }, crate::unroll::Limits { max_trips: 3, ..lim }] {
-            assert!(crate::unroll::copies_cost(f, &m.decls, &lim, inst_cost).is_empty());
+            assert!(crate::unroll::copies_cost(f, &m.decls, OptLevel::O3, &lim, inst_cost).is_empty());
         }
     }
 
@@ -6954,6 +7098,135 @@ block6(r: i64):
             for seed in [0x80, 0x8181, 0x7e] {
                 check_run(&orig, &full, "decode", &[id, seed]);
             }
+        }
+    }
+
+    /// A 3x3 nest of constant-trip loops: the first unroll round copies the
+    /// inner loop, the folds then make the outer one countable.
+    fn nested_loop_helper() -> String {
+        String::from(
+            r#"
+func @nest(i64) -> i64 local {
+block0(p: i64):
+  z = iconst.i64 0
+  one = iconst.i64 1
+  jump block1(z, p)
+block1(i: i64, acc: i64):
+  n = iconst.i64 3
+  c = icmp ult i, n
+  brif c, block2, block7
+block2:
+  jump block3(z, i, acc)
+block3(j: i64, i0: i64, acc0: i64):
+  n2 = iconst.i64 3
+  c2 = icmp ult j, n2
+  brif c2, block4, block5
+block4:
+  t = imul acc0, j
+  u = iadd t, i0
+  v = bxor u, j
+  w = iadd v, acc0
+  j2 = iadd j, one
+  jump block3(j2, i0, w)
+block5:
+  i2 = iadd i0, one
+  jump block1(i2, acc0)
+block7:
+  return acc
+}
+"#,
+        )
+    }
+
+    /// The charge covers the copies of every unroll round, not only the first:
+    /// `run` replays up to four, and a nest is copied level by level.
+    #[test]
+    fn copies_cost_charges_every_unroll_round_of_a_nest() {
+        let m = parse_module(&nested_loop_helper()).unwrap();
+        verify_module(&m).unwrap();
+        let f = m.body(m.decls.func_by_name("nest").unwrap()).unwrap();
+        let lim = crate::unroll::limits(OptLevel::O3);
+        let unrolled = crate::unroll::copies_cost(f, &m.decls, OptLevel::O3, &lim, inst_cost);
+        // One entry per copied loop: the inner one and, a round later, the outer one.
+        assert_eq!(unrolled.len(), 2, "{unrolled:?}");
+        let charged = unrolled_cost(&unrolled, |_| true);
+        let mut work = f.clone();
+        let before = work.num_live_insts();
+        crate::unroll::run(&mut work, &PassCtx { decls: &m.decls, level: OptLevel::O3, attrs: None });
+        let actual = work.num_live_insts() - before;
+        assert!(charged >= actual, "charged {charged}, unroll added {actual}");
+    }
+
+    /// Outer bound 16; each inner loop starts at the outer induction value
+    /// and shares its bound, so only the outer loop is countable initially.
+    fn outer_first_nested_loop_helper() -> String {
+        String::from(
+            r#"
+decl @side(i64) import nounwind
+func @outer_first(i64) -> i64 local {
+block0(p: i64):
+  z = iconst.i64 0
+  one = iconst.i64 1
+  sixteen = iconst.i64 16
+  jump block1(z, p)
+block1(i: i64, acc: i64):
+  c = icmp ult i, sixteen
+  brif c, block2, block7
+block2:
+  jump block3(i, acc)
+block3(j: i64, acc0: i64):
+  c2 = icmp ult j, sixteen
+  brif c2, block4, block5
+block4:
+  call @side(j)
+  t = imul acc0, j
+  u = iadd t, i
+  v = bxor u, j
+  w = iadd v, acc0
+  x = imul w, j
+  j2 = iadd j, one
+  jump block3(j2, x)
+block5:
+  i2 = iadd i, one
+  jump block1(i2, acc0)
+block7:
+  return acc
+}
+"#,
+        )
+    }
+
+    /// The charge keeps the provenance of cloned loop headers: the outer
+    /// loop unrolls first, then every copy's inner loop becomes countable.
+    #[test]
+    fn copies_cost_charges_inner_loops_exposed_by_an_outer_unroll() {
+        let m = parse_module(&outer_first_nested_loop_helper()).unwrap();
+        verify_module(&m).unwrap();
+        let fid = m.decls.func_by_name("outer_first").unwrap();
+        let f = m.body(fid).unwrap();
+        let lim = crate::unroll::limits(OptLevel::O3);
+        let ana = crate::util::analyses_loops(f);
+        let outer = ana.li().loops.iter().max_by_key(|l| l.blocks.len()).unwrap().header;
+        let inner = ana.li().loops.iter().min_by_key(|l| l.blocks.len()).unwrap().header;
+        let unrolled = crate::unroll::copies_cost(f, &m.decls, OptLevel::O3, &lim, inst_cost);
+        // Later-round inner copies charge the original inner header, not a
+        // fresh block discarded by an original-block-count filter.
+        assert_eq!(unrolled.len(), 2, "{unrolled:?}");
+        for header in [outer, inner] {
+            assert!(unrolled.iter().any(|&(h, c)| h == header && c > 0), "missing {header}: {unrolled:?}");
+        }
+        let charged = unrolled_cost(&unrolled, |_| true);
+        let mut work = f.clone();
+        let before = work.num_live_insts();
+        crate::unroll::run(&mut work, &PassCtx { decls: &m.decls, level: OptLevel::O3, attrs: None });
+        let actual = work.num_live_insts() - before;
+        assert!(charged >= actual, "charged {charged} ({unrolled:?}), unroll added {actual}");
+        forge_ir::verify::verify_function(&work, Some(&m.decls)).unwrap();
+        let mut optimized = m.clone();
+        optimized.bodies[fid.index()] = Some(work);
+        verify_module(&optimized).unwrap();
+        for seed in [0, 1, 7, 19] {
+            check_run(&m, &optimized, "outer_first", &[seed]);
         }
     }
 
@@ -8389,6 +8662,491 @@ block3:
         assert!(
             calls(&opt, "dyn_inloop_0", "walk_inloop"),
             "ptr32 O3 inside loop must cap looping walker called with dynamic fn pointer:\n{opt}"
+        );
+    }
+
+    #[test]
+    fn lto_mixed_o3_and_size_opt_preserves_size_inlining_and_skips_unroll() {
+        // `mid` (~30 insts): > SIZE_THRESHOLD (20) and > TINY_MAX (24), < O3_THRESHOLD (110).
+        let mut mid_body = String::new();
+        for i in 0..30 {
+            let _ = writeln!(mid_body, "  x{} = imul x{i}, x{i}", i + 1);
+        }
+        // `small` (~14 insts): > MIN_SIZE_THRESHOLD (6), <= SIZE_THRESHOLD (20).
+        let mut small_body = String::new();
+        for i in 0..14 {
+            let _ = writeln!(small_body, "  y{} = imul y{i}, y{i}", i + 1);
+        }
+        let src = format!(
+            r#"
+decl @sink(i64) import
+func @mid(i64) -> i64 local {{
+block0(x0: i64):
+{mid_body}  return x30
+}}
+func @small(i64) -> i64 local {{
+block0(y0: i64):
+{small_body}  return y14
+}}
+func @caller_o3(i64) -> i64 export {{
+block0(v: i64):
+  a = call @mid(v)
+  b = call @small(a)
+  return b
+}}
+func @caller_size(i64) -> i64 export {{
+  opt_cap 2
+  opt_size s
+block0(v: i64):
+  a = call @mid(v)
+  b = call @small(a)
+  return b
+}}
+func @caller_minsize(i64) -> i64 export {{
+  opt_cap 2
+  opt_size z
+block0(v: i64):
+  a = call @mid(v)
+  b = call @small(a)
+  return b
+}}
+func @caller_minsize2(i64) -> i64 export {{
+  opt_cap 2
+  opt_size z
+block0(v: i64):
+  a = call @mid(v)
+  b = call @small(a)
+  return b
+}}
+func @caller_minsize3(i64) -> i64 export {{
+  opt_cap 2
+  opt_size z
+block0(v: i64):
+  a = call @mid(v)
+  b = call @small(a)
+  return b
+}}
+func @caller_minsize4(i64) -> i64 export {{
+  opt_cap 2
+  opt_size z
+block0(v: i64):
+  a = call @mid(v)
+  b = call @small(a)
+  return b
+}}
+func @loop_o3(i64) -> i64 export {{
+block0(x: i64):
+  z = iconst.i64 0
+  jump block1(z, x)
+block1(i: i64, acc: i64):
+  lim = iconst.i64 4
+  c = icmp ult i, lim
+  brif c, block2, block3
+block2:
+  call @sink(acc)
+  one = iconst.i64 1
+  acc2 = iadd acc, i
+  i2 = iadd i, one
+  jump block1(i2, acc2)
+block3:
+  return acc
+}}
+func @loop_size(i64) -> i64 export {{
+  opt_cap 2
+  opt_size s
+block0(x: i64):
+  z = iconst.i64 0
+  jump block1(z, x)
+block1(i: i64, acc: i64):
+  lim = iconst.i64 4
+  c = icmp ult i, lim
+  brif c, block2, block3
+block2:
+  call @sink(acc)
+  one = iconst.i64 1
+  acc2 = iadd acc, i
+  i2 = iadd i, one
+  jump block1(i2, acc2)
+block3:
+  return acc
+}}
+"#
+        );
+        let mut m = parse_module(&src).unwrap();
+        m.decls.whole_program = true;
+        verify_module(&m).unwrap();
+        crate::optimize_module_hooked_for_target(&mut m, OptLevel::O3, None, "aarch64-apple-darwin", InlinePolicy::Default);
+        verify_module(&m).unwrap();
+
+        let calls_callee = |caller: &str, callee: &str| {
+            let id = m.decls.func_by_name(caller).unwrap();
+            let text = forge_ir::print::function_to_string(m.body(id).unwrap(), Some(&m.decls));
+            text.contains(&format!("call @{callee}"))
+        };
+
+        // O3 caller inlines both `mid` (cost ~24) and `small` (cost ~12).
+        assert!(!calls_callee("caller_o3", "mid"), "O3 caller must inline mid:\n{m}");
+        assert!(!calls_callee("caller_o3", "small"), "O3 caller must inline small:\n{m}");
+
+        // `-Os` caller keeps `mid` (> SIZE_THRESHOLD=20) out of line, but inlines `small` (<= 20).
+        assert!(calls_callee("caller_size", "mid"), "opt_size=s caller must keep mid out of line:\n{m}");
+        assert!(!calls_callee("caller_size", "small"), "opt_size=s caller should inline small:\n{m}");
+
+        // `-Oz` caller keeps both `mid` and `small` (> MIN_SIZE_THRESHOLD=6) out of line.
+        assert!(calls_callee("caller_minsize", "mid"), "opt_size=z caller must keep mid out of line:\n{m}");
+        assert!(calls_callee("caller_minsize", "small"), "opt_size=z caller must keep small out of line:\n{m}");
+
+        // O3 loop unrolls (acyclic), while `-Os` loop stays rolled (retains a loop).
+        let loop_o3 = m.body(m.decls.func_by_name("loop_o3").unwrap()).unwrap();
+        let loop_size = m.body(m.decls.func_by_name("loop_size").unwrap()).unwrap();
+        assert!(!crate::util::may_have_loops(loop_o3), "O3 loop should unroll:\n{m}");
+        assert!(crate::util::may_have_loops(loop_size), "opt_size=s loop must stay rolled:\n{m}");
+    }
+
+    #[test]
+    fn early_with_policy_respects_size_inlining() {
+        let mut body = String::new();
+        for i in 0..24 {
+            let _ = writeln!(body, "  x{} = imul x{i}, x{i}", i + 1);
+        }
+        let src = format!(
+            r#"
+func @mid(i64) -> i64 local {{
+block0(x0: i64):
+{body}  return x24
+}}
+func @a(i64) -> i64 export {{
+block0(v: i64):
+  r = call @mid(v)
+  return r
+}}
+func @b(i64) -> i64 export {{
+block0(v: i64):
+  r = call @mid(v)
+  return r
+}}
+func @c(i64) -> i64 export {{
+block0(v: i64):
+  r = call @mid(v)
+  return r
+}}
+"#
+        );
+        let run = |policy: InlinePolicy| {
+            let mut m = parse_module(&src).unwrap();
+            let mut captured = String::new();
+            crate::optimize_module_early_with_policy(&mut m, OptLevel::O2, policy, &mut |mod_mid| {
+                let a = mod_mid.decls.func_by_name("a").unwrap();
+                captured = forge_ir::print::function_to_string(mod_mid.body(a).unwrap(), Some(&mod_mid.decls));
+            });
+            captured.contains("call @mid")
+        };
+        assert!(!run(InlinePolicy::Default), "default early O2 should inline mid");
+        assert!(run(InlinePolicy::Size), "Size early O2 must keep mid out of line");
+        assert!(run(InlinePolicy::MinSize), "MinSize early O2 must keep mid out of line");
+    }
+
+    #[test]
+    fn inliner_blocks_incompatible_target_features_and_allows_subsets() {
+        // Covers:
+        // - Single-site local callee with `alwaysinline` + `target_features "aes"`
+        //   called from a baseline caller -> MUST NOT inline (even in tiny/always/single-site).
+        // - Callee with `target_features "aes"` called from caller with `"aes"` -> MUST inline.
+        // - Callee with `target_features "aes"` called from caller with `"aes,avx2,vaes"` -> MUST inline.
+        // - Callee with `target_features "aes,avx2"` called from caller with `"aes"` -> MUST NOT inline.
+        // - Baseline callee called from caller with `"aes"` -> MUST inline.
+        // - Devirtualized indirect call (`inline_late_calls`) to a `"aes"` callee from a
+        //   baseline caller -> MUST NOT inline.
+        let src = r#"
+func @aes_always(i64) -> i64 local alwaysinline target_features "aes" {
+block0(x: i64):
+  k = iconst.i64 11
+  y = bxor x, k
+  return y
+}
+func @aes_tiny(i64) -> i64 local target_features "aes" {
+block0(x: i64):
+  return x
+}
+func @aes_for_same(i64) -> i64 local target_features "aes" {
+block0(x: i64):
+  k = iconst.i64 3
+  y = iadd x, k
+  return y
+}
+func @aes_for_superset(i64) -> i64 local target_features "aes" {
+block0(x: i64):
+  k = iconst.i64 5
+  y = iadd x, k
+  return y
+}
+func @aes_avx2_always(i64) -> i64 local alwaysinline target_features "aes,avx2" {
+block0(x: i64):
+  k = iconst.i64 7
+  y = iadd x, k
+  return y
+}
+func @baseline_helper(i64) -> i64 local {
+block0(x: i64):
+  k = iconst.i64 13
+  y = iadd x, k
+  return y
+}
+func @aes_late_cb(i64) -> i64 local alwaysinline target_features "aes" {
+block0(x: i64):
+  k1 = iconst.i64 17
+  a = iadd x, k1
+  b = imul a, x
+  c = bxor b, k1
+  d = iadd c, a
+  e = imul d, k1
+  return e
+}
+func @apply_cb(ptr, i64) -> i64 local {
+  sig0 = (i64) -> i64
+block0(fp: ptr, x: i64):
+  r = call_indirect sig0, fp(x)
+  return r
+}
+func @baseline_caller(i64) -> i64 export {
+block0(x: i64):
+  a = call @aes_always(x)
+  b = call @aes_tiny(a)
+  fp = symbol_addr @aes_late_cb
+  c = call @apply_cb(fp, b)
+  return c
+}
+func @aes_caller(i64) -> i64 export target_features "aes" {
+block0(x: i64):
+  a = call @aes_for_same(x)
+  b = call @baseline_helper(a)
+  c = call @aes_avx2_always(b)
+  return c
+}
+func @vaes_caller(i64) -> i64 export target_features "aes,avx2,vaes" {
+block0(x: i64):
+  a = call @aes_for_superset(x)
+  return a
+}
+"#;
+        let orig = parse_module(src).unwrap();
+        verify_module(&orig).unwrap();
+        for level in [OptLevel::O1, OptLevel::O2, OptLevel::O3] {
+            let mut opt = orig.clone();
+            crate::optimize_module(&mut opt, level);
+            verify_module(&opt).unwrap();
+
+            assert!(
+                calls(&opt, "baseline_caller", "aes_always"),
+                "{level:?}: baseline caller must NOT inline alwaysinline +aes callee:\n{opt}"
+            );
+            assert!(
+                calls(&opt, "baseline_caller", "aes_tiny"),
+                "{level:?}: baseline caller must NOT inline tiny +aes callee:\n{opt}"
+            );
+            assert!(
+                calls(&opt, "baseline_caller", "aes_late_cb"),
+                "{level:?}: baseline caller must NOT inline devirtualized +aes callee:\n{opt}"
+            );
+            assert!(
+                calls(&opt, "aes_caller", "aes_avx2_always"),
+                "{level:?}: +aes caller must NOT inline +aes,+avx2 callee:\n{opt}"
+            );
+            assert!(
+                !calls(&opt, "aes_caller", "aes_for_same"),
+                "{level:?}: +aes caller MUST inline +aes callee:\n{opt}"
+            );
+            assert!(
+                !calls(&opt, "aes_caller", "baseline_helper"),
+                "{level:?}: +aes caller MUST inline baseline callee:\n{opt}"
+            );
+            assert!(
+                !calls(&opt, "vaes_caller", "aes_for_superset"),
+                "{level:?}: +aes,+avx2,+vaes caller MUST inline +aes callee:\n{opt}"
+            );
+            check_run(&orig, &opt, "baseline_caller", &[42]);
+            check_run(&orig, &opt, "aes_caller", &[42]);
+            check_run(&orig, &opt, "vaes_caller", &[42]);
+        }
+    }
+
+    #[test]
+    fn inliner_blocks_aarch64_fp16_callee_into_non_fp16_caller() {
+        let src = r#"
+func @fp16_callee(i64) -> i64 local alwaysinline {
+  aarch64_fp16 1
+block0(x: i64):
+  k = iconst.i64 1
+  y = iadd x, k
+  return y
+}
+func @base_callee(i64) -> i64 local {
+  aarch64_fp16 0
+block0(x: i64):
+  k = iconst.i64 2
+  y = iadd x, k
+  return y
+}
+func @no_fp16_caller(i64) -> i64 export {
+  aarch64_fp16 0
+block0(x: i64):
+  y = call @fp16_callee(x)
+  return y
+}
+func @fp16_caller(i64) -> i64 export {
+  aarch64_fp16 1
+block0(x: i64):
+  y = call @fp16_callee(x)
+  z = call @base_callee(y)
+  return z
+}
+"#;
+        let orig = parse_module(src).unwrap();
+        let mut opt = orig.clone();
+        crate::optimize_module(&mut opt, OptLevel::O3);
+        verify_module(&opt).unwrap();
+        assert!(calls(&opt, "no_fp16_caller", "fp16_callee"), "non-fp16 caller must not inline fp16 callee:\n{opt}");
+        assert!(!calls(&opt, "fp16_caller", "fp16_callee"), "fp16 caller must inline fp16 callee:\n{opt}");
+        assert!(!calls(&opt, "fp16_caller", "base_callee"), "fp16 caller must inline non-fp16 callee:\n{opt}");
+        check_run(&orig, &opt, "no_fp16_caller", &[9]);
+        check_run(&orig, &opt, "fp16_caller", &[9]);
+    }
+
+    #[test]
+    fn pruned_cost_folds_constant_vector_builder_past_repeat_limit() {
+        // A pure helper assembling a v128 from 16 byte parameters has ~50 unfolded
+        // IR instructions (> REPEAT_NOLOOP_COST = 24), so without constant-folding
+        // cost estimation only 2 of 3 calls would inline under REPEAT_MAX = 2.
+        // When all 16 args are constant, the entire body folds to one vconst.
+        let mut build = String::new();
+        build.push_str("  zero = iconst.i64 0\n  v0 = splat.i64x2 zero\n");
+        for lane in 0..16 {
+            writeln!(build, "  v{} = insertlane.i8x16 v{lane}, p{lane}, {lane}", lane + 1).unwrap();
+        }
+        // Pad with pure arithmetic on constant params so raw cost > REPEAT_COST (45).
+        writeln!(build, "  k0 = iconst.i8 1").unwrap();
+        writeln!(build, "  k1 = splat.i8x16 k0").unwrap();
+        let mut last = "v16".to_string();
+        for s in 0..35 {
+            let next = format!("t{s}");
+            writeln!(build, "  {next} = vbxor.i8x16 {last}, k1").unwrap();
+            last = next;
+        }
+        let params_ty = vec!["i8"; 16].join(", ");
+        let params_sig: String = (0..16).map(|i| format!("p{i}: i8")).collect::<Vec<_>>().join(", ");
+        let mut call_consts = String::new();
+        let mut call_args = Vec::new();
+        for c in 0..3 {
+            let mut args = Vec::new();
+            for k in 0..16 {
+                writeln!(call_consts, "  c{c}_{k} = iconst.i8 {}", (c * 17 + k) & 0xff).unwrap();
+                args.push(format!("c{c}_{k}"));
+            }
+            call_args.push(args.join(", "));
+        }
+        let src = format!(
+            r#"func @pack16({params_ty}) -> v128 local inlinehint {{
+block0({params_sig}):
+{build}  return {last}
+}}
+func @use3(v128) -> v128 export {{
+block0(x: v128):
+{call_consts}  r0 = call @pack16({})
+  r1 = call @pack16({})
+  r2 = call @pack16({})
+  a0 = vband.i8x16 x, r0
+  a1 = vbor.i8x16 a0, r1
+  a2 = vbxor.i8x16 a1, r2
+  return a2
+}}
+"#,
+            call_args[0], call_args[1], call_args[2]
+        );
+        let orig = parse_module(&src).unwrap();
+        let mut opt = orig.clone();
+        crate::optimize_module(&mut opt, OptLevel::O3);
+        verify_module(&opt).unwrap();
+        assert!(
+            !calls(&opt, "use3", "pack16"),
+            "all 3 constant-arg vector builder calls must inline and fold:\n{opt}"
+        );
+        let use3 = opt.body(opt.decls.func_by_name("use3").unwrap()).unwrap();
+        let ir = forge_ir::print::function_to_string(use3, Some(&opt.decls));
+        assert!(
+            !ir.contains("insertlane"),
+            "folded vector builder calls should collapse to vconst:\n{ir}"
+        );
+    }
+
+    #[test]
+    fn pure_backend_intrinsic_loop_helper_inlines_all_unrolled_steps() {
+        // A ~32-inst SIMD step using pure `__forge_x86_pshufb` intrinsics is
+        // called 4 times in a helper `step4` which is called from a loop.
+        // Because `__forge_x86_pshufb` costs 1 (not 3), is a leaf, and `step4`
+        // is loop-called, all 4 calls to `step` must inline into `scan` with
+        // no remaining calls and `fnattr` must recognize `pshufb` as `no_write`.
+        let mut body = String::from("  acc0 = load.v128 notrap state\n  t = vconst 0x0706050403020100, 0x0f0e0d0c0b0a0908\n");
+        let mut prev = "acc0".to_string();
+        for k in 0..3 {
+            let s = format!("sh{k}");
+            let m = format!("mx{k}");
+            writeln!(body, "  {s} = call @__forge_x86_pshufb(t, {prev})").unwrap();
+            writeln!(body, "  {m} = vbxor.i8x16 {s}, x").unwrap();
+            prev = m;
+        }
+        // Pad to ~30 insts (> REPEAT_NOLOOP_COST = 24, <= REPEAT_COST = 45).
+        for k in 0..22 {
+            let n = format!("p{k}");
+            writeln!(body, "  {n} = vbor.i8x16 {prev}, x").unwrap();
+            prev = n;
+        }
+        writeln!(body, "  store notrap {prev}, state").unwrap();
+        let src = format!(
+            r#"decl @__forge_x86_pshufb(v128, v128) -> v128 import nounwind
+func @step(i64, v128) local inlinehint {{
+block0(state: i64, x: v128):
+{body}  return
+}}
+func @step4(i64, v128, v128, v128, v128) local inlinehint {{
+block0(state: i64, a: v128, b: v128, c: v128, d: v128):
+  call @step(state, a)
+  call @step(state, b)
+  call @step(state, c)
+  call @step(state, d)
+  return
+}}
+func @scan(i64, v128) -> v128 export {{
+  ss0 = slot 16 align 16
+block0(n: i64, x: v128):
+  p = stack_addr ss0
+  store notrap stack x, p
+  one = iconst.i64 1
+  zero = iconst.i64 0
+  jump block1(n)
+block1(i: i64):
+  done = icmp eq i, zero
+  brif done, block3, block2
+block2:
+  call @step4(p, x, x, x, x)
+  i2 = isub i, one
+  jump block1(i2)
+block3:
+  out = load.v128 notrap stack p
+  return out
+}}
+"#
+        );
+        let orig = parse_module(&src).unwrap();
+        let mut opt = orig.clone();
+        crate::optimize_module(&mut opt, OptLevel::O3);
+        verify_module(&opt).unwrap();
+        assert!(!calls(&opt, "scan", "step4"), "step4 must inline into scan:\n{opt}");
+        assert!(!calls(&opt, "scan", "step"), "all 4 unrolled step calls must inline into scan:\n{opt}");
+        let summaries = crate::fnattr::Summaries::new(&opt.decls);
+        let pshufb = opt.decls.func_by_name("__forge_x86_pshufb").unwrap();
+        assert!(
+            summaries.get(pshufb).is_some_and(|s| s.no_write),
+            "pure x86 backend intrinsic must be summarized as no_write"
         );
     }
 }

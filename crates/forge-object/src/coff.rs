@@ -1838,6 +1838,29 @@ block0(v0: i64):
     }
 
     #[test]
+    fn msvc_codeview_has_no_empty_file_checksum_table() {
+        // A module without source files, like rustc's allocator shim.
+        let mut m = forge_ir::Module::new();
+        let f = m.declare_func("f", Default::default(), Linkage::Export);
+        m.decls.debug = Some(Box::new(forge_ir::DebugInfo {
+            producer: "forge test".into(),
+            name: "t".into(),
+            comp_dir: r"D:\w".into(),
+            files: Vec::new(),
+            funcs: Vec::new(),
+        }));
+        let funcs = [(f, CompiledFunction { code: vec![0xc3], unwind: UnwindInfo::None, ..Default::default() })];
+        for target in ["x86_64-pc-windows-msvc", "aarch64-pc-windows-msvc"] {
+            let bytes = write(&Triple::parse(target).unwrap(), &m.decls, &funcs, &ObjectOptions::default()).unwrap();
+            let obj = object::File::parse(&*bytes).unwrap();
+            let debug_s = obj.section_by_name(".debug$S").unwrap();
+            let subs = codeview_subsections(debug_s.data().unwrap());
+            // MSVC's link.exe reports an empty one as corrupt (LNK4209).
+            assert_eq!(subs.iter().map(|s| s.0).collect::<Vec<_>>(), [0xf1, 0xf3], "{target}");
+        }
+    }
+
+    #[test]
     fn msvc_codeview_truncates_long_symbol_names() {
         let mut m = forge_ir::Module::new();
         let f1 = m.declare_func("long_a", Default::default(), Linkage::Export);

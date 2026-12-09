@@ -10,6 +10,7 @@ const IR: &str = r#"
 data @local local tls align 4 zero 4
 data @shared export tls align 4 zero 4
 data @ext import tls align 4 zero 4
+data @wide local tls align 8 zero 8
 func @bump(i64, i64) -> i64 export {
 block0(v0: i64, v1: i64):
   p = tls_addr @local
@@ -26,6 +27,31 @@ func @shared_addr() -> i64 export {
 block0:
   p = tls_addr @shared
   return p
+}
+func @read() -> i64 export {
+block0:
+  p = tls_addr @wide
+  v = load.i64 p
+  return v
+}
+func @read_at() -> i64 export {
+block0:
+  p = tls_addr @wide
+  v = load.i64 p+4
+  return v
+}
+func @write(i64) -> i64 export {
+block0(v0: i64):
+  p = tls_addr @wide
+  store v0, p
+  return v0
+}
+func @read_write(i64) -> i64 export {
+block0(v0: i64):
+  p = tls_addr @wide
+  v = load.i64 p
+  store v0, p
+  return v
 }
 "#;
 
@@ -131,4 +157,31 @@ fn high_registers_encode_rex_bits() {
         assert_eq!(modrm >> 6, 2);
         assert_eq!((modrm >> 3) & 7, modrm & 7);
     }
+}
+
+#[test]
+fn a_single_use_local_exec_address_folds_into_the_access() {
+    // One use of the address: the fs-relative access carries the TPOFF32
+    // relocation, and the `mov r, fs:0` / `lea r, [r + disp]`
+    // materialization is gone (no LEA is left in the code).
+    let no_lea = |code: &[u8]| !code.windows(2).any(|w| w[0] & 0xF8 == 0x48 && w[1] == 0x8D);
+    for (name, opcode) in [("read", 0x8B), ("write", 0x89)] {
+        let cf = compile(LINUX, TlsOptions::executable(), name);
+        assert_eq!(kinds(&cf), [RelocKind::X86TpOff32], "{name}: {:02x?}", cf.code);
+        assert!(no_lea(&cf.code), "{name}: {:02x?}", cf.code);
+        let at = cf.relocs[0].offset as usize;
+        // fs: REX(.W) op /r SIB=25 disp32
+        assert_eq!(cf.code[at - 5], 0x64, "{name}: {:02x?}", cf.code);
+        assert_eq!(cf.code[at - 4] & 0xF8, 0x48, "{name}: {:02x?}", cf.code);
+        assert_eq!(cf.code[at - 3], opcode, "{name}: {:02x?}", cf.code);
+        assert_eq!(cf.code[at - 2] & 0xC7, 0x04, "{name}: {:02x?}", cf.code);
+        assert_eq!(cf.code[at - 1], 0x25, "{name}: {:02x?}", cf.code);
+        assert_eq!(cf.relocs[0].addend, 0);
+    }
+    // The access offset is the relocation addend.
+    let cf = compile(LINUX, TlsOptions::executable(), "read_at");
+    assert_eq!(cf.relocs[0].addend, 4);
+    // Two uses of the address: it is materialized once and both accesses use it.
+    let cf = compile(LINUX, TlsOptions::executable(), "read_write");
+    assert_eq!(thread_pointer_loads(&cf.code), 1, "{:02x?}", cf.code);
 }

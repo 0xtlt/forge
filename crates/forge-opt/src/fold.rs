@@ -252,9 +252,14 @@ pub fn binary(op: BinaryOp, ty: Type, a: u128, b: u128) -> Option<u128> {
         Umin => a.min(b),
         Umax => a.max(b),
         Sqdmulh | Sqrdmulh => {
-            let round = if op == Sqrdmulh { 1i128 << (w - 1) } else { 0 };
-            let r = (2 * sa * sb + round) >> w;
-            mask(ty, r.min(smax_of(ty)) as u128)
+            // `2 * sa * sb` does not fit i128 for 64-bit lanes: it is 2^127
+            // when both lanes are MIN. Halve the fraction instead,
+            // (2p + 2^(w-1)) >> w == (p + 2^(w-2)) >> (w-1), and saturate the
+            // quotient to the lane: MIN * MIN is the one product whose
+            // result leaves it.
+            let p = sa * sb;
+            let r = if op == Sqrdmulh { (p + (1i128 << (w - 2))) >> (w - 1) } else { p >> (w - 1) };
+            mask(ty, r.clamp(smin_of(ty), smax_of(ty)) as u128)
         }
         _ => unreachable!(),
     })
@@ -519,6 +524,21 @@ mod tests {
             assert_eq!(inclusive_bounds(ty, (Ne, 0), (Ult, umax)), Some((1, umax - 1, false)));
             assert_eq!(inclusive_bounds(ty, (Sge, 0), (Ule, umax)), None);
         }
+    }
+
+    #[test]
+    fn sqdmulh_saturates_without_wrapping_the_doubled_product() {
+        // MIN * MIN is 2^126, so the doubled product is 2^127: past i128::MAX.
+        let min = 1u128 << 63;
+        let max = min - 1;
+        assert_eq!(binary(BinaryOp::Sqdmulh, Type::I64, min, min), Some(max));
+        assert_eq!(binary(BinaryOp::Sqrdmulh, Type::I64, min, min), Some(max));
+        // MIN * (MIN + 1) stays just below the maximum.
+        assert_eq!(binary(BinaryOp::Sqdmulh, Type::I64, min, min + 1), Some(max));
+        assert_eq!(binary(BinaryOp::Sqrdmulh, Type::I64, min, min + 1), Some(max));
+        // The narrow lanes keep their results.
+        let i32_min = 1u128 << 31;
+        assert_eq!(binary(BinaryOp::Sqdmulh, Type::I32, i32_min, i32_min), Some((1u128 << 31) - 1));
     }
 
     #[test]
