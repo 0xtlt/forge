@@ -2,9 +2,7 @@
 //! the `object` crate.
 //!
 //! * Functions and data normally get separate COMDAT sections for linker GC.
-//!   Weak functions emit a COFF weak external pointing to a `.weak.<sym>.default`
-//!   fallback in a COMDAT ANY section so strong overrides replace them cleanly;
-//!   weak data uses ANY selection, strong definitions NODUPLICATES.
+//!   Weak definitions use ANY selection, strong definitions NODUPLICATES.
 //!   On AMD64 the COMDAT key already names the function, so strong text
 //!   sections only need the name `.text`. Anonymous data uses short local
 //!   keys. Read-only constants with identical referrers may share a COMDAT.
@@ -261,7 +259,7 @@ pub(crate) fn write(
             size: 0,
             kind: SymbolKind::Text,
             scope: scope_of(d.linkage),
-            weak: d.linkage == Linkage::Weak,
+            weak: false,
             section: SymbolSection::Undefined,
             flags: SymbolFlags::None,
         });
@@ -505,12 +503,6 @@ pub(crate) fn write(
         let d = decls.func(*id);
         if fcanon[k] != k as u32 { continue; }
         let fsym = syms.funcs[id.index()].unwrap();
-        let code_sym = if d.linkage == Linkage::Weak {
-            debug_assert_eq!(placements[k].1, 0);
-            obj.section_symbol(placements[k].0)
-        } else {
-            fsym
-        };
         let leader = text_leader[k];
         let record = match cf.unwind {
             UnwindInfo::WindowsX64 { ref record, .. } if opts.unwind_info => Some(Cow::Borrowed(record.as_slice())),
@@ -614,8 +606,8 @@ pub(crate) fn write(
             let xsym = obj.section_symbol(xsec);
             if let UnwindInfo::WindowsX64 { code_len, ref ranges, .. } = cf.unwind {
                 let at = obj.append_section_data(psec, &[0; 12], 4);
-                nb(&mut obj, psec, at, code_sym, 0)?;
-                nb(&mut obj, psec, at + 4, code_sym, i64::from(code_len))?;
+                nb(&mut obj, psec, at, fsym, 0)?;
+                nb(&mut obj, psec, at + 4, fsym, i64::from(code_len))?;
                 nb(&mut obj, psec, at + 8, xsym, xoff as i64)?;
                 // One entry per further range; ranges with the same record
                 // share it.
@@ -649,8 +641,8 @@ pub(crate) fn write(
                         }
                     };
                     let at = obj.append_section_data(psec, &[0; 12], 4);
-                    nb(&mut obj, psec, at, code_sym, i64::from(r.start))?;
-                    nb(&mut obj, psec, at + 4, code_sym, i64::from(r.end))?;
+                    nb(&mut obj, psec, at, fsym, i64::from(r.start))?;
+                    nb(&mut obj, psec, at + 4, fsym, i64::from(r.end))?;
                     nb(&mut obj, psec, at + 8, xsym, roff as i64)?;
                 }
                 if let Some(info) = cxx {
@@ -662,7 +654,7 @@ pub(crate) fn write(
                     for (off, target) in relocs {
                         let (symbol, addend) = match target {
                             Rva::Xdata(to) => (xsym, (base + to) as i64),
-                            Rva::Code(to) => (code_sym, i64::from(to)),
+                            Rva::Code(to) => (fsym, i64::from(to)),
                             Rva::Data(t) => (syms.data(&mut obj, t), section_addends[t.index()]),
                         };
                         nb(&mut obj, xsec, base + off, symbol, addend)?;
@@ -670,7 +662,7 @@ pub(crate) fn write(
                 }
             } else {
                 let at = obj.append_section_data(psec, &[0; 8], 4);
-                nb(&mut obj, psec, at, code_sym, 0)?;
+                nb(&mut obj, psec, at, fsym, 0)?;
                 nb(&mut obj, psec, at + 4, xsym, xoff as i64)?;
             }
         }
@@ -689,7 +681,7 @@ pub(crate) fn write(
             let (Some(&k), Some(sym)) = (at.get(&f.func), syms.funcs[f.func.index()]) else { continue };
             let linkage = decls.func(f.func).linkage;
             cv.push(crate::codeview::CvFunc {
-                sym: if linkage == Linkage::Weak { obj.section_symbol(placements[k].0) } else { sym },
+                sym,
                 size: funcs[k].1.code.len() as u32,
                 func: f,
                 rows: &funcs[k].1.lines,
@@ -713,61 +705,7 @@ pub(crate) fn write(
         }
     }
 
-    let mut bytes = obj.write().map_err(|e| ObjectError(e.to_string()))?;
-    normalize_coff_weak_defaults(&mut bytes);
-    Ok(bytes)
-}
-
-/// Gives every COFF weak external's fallback symbol the deterministic name
-/// `.weak.<sym>.default` instead of `object`'s per-TU `.weak.<sym>.<unique>`.
-/// Because `Linkage::Weak` covers both overridable defaults (`WeakAny`) and
-/// duplicated ODR definitions (`LinkOnceODR`/`WeakODR`), a shared fallback name
-/// in a `COMDAT ANY` section allows two weak definitions in separate objects to
-/// link without duplicate-symbol errors while still letting any strong
-/// definition override the weak external.
-fn normalize_coff_weak_defaults(bytes: &mut Vec<u8>) {
-    if bytes.len() < 20 {
-        return;
-    }
-    let symtab_off = u32::from_le_bytes(bytes[8..12].try_into().unwrap()) as usize;
-    let num_syms = u32::from_le_bytes(bytes[12..16].try_into().unwrap()) as usize;
-    let Some(strtab_off) = symtab_off.checked_add(num_syms.saturating_mul(18)) else {
-        return;
-    };
-    if num_syms == 0 || strtab_off + 4 > bytes.len() {
-        return;
-    }
-    let mut i = 0;
-    while i < num_syms {
-        let pos = symtab_off + i * 18;
-        let storage_class = bytes[pos + 16];
-        let num_aux = bytes[pos + 17] as usize;
-        if storage_class == pe::IMAGE_SYM_CLASS_WEAK_EXTERNAL && num_aux == 1 && i + 1 < num_syms {
-            let def_idx = u32::from_le_bytes(bytes[pos + 18..pos + 22].try_into().unwrap()) as usize;
-            if def_idx < num_syms {
-                let raw_name = &bytes[pos..pos + 8];
-                let sym_name: Vec<u8> = if raw_name[..4] == [0, 0, 0, 0] {
-                    let off = u32::from_le_bytes(raw_name[4..8].try_into().unwrap()) as usize;
-                    let start = strtab_off + off;
-                    let end = bytes[start..].iter().position(|&b| b == 0).map_or(bytes.len(), |n| start + n);
-                    bytes[start..end].to_vec()
-                } else {
-                    let end = raw_name.iter().position(|&b| b == 0).unwrap_or(8);
-                    raw_name[..end].to_vec()
-                };
-                let new_off = u32::try_from(bytes.len() - strtab_off).expect("COFF string table exceeds 4 GiB");
-                bytes.extend_from_slice(b".weak.");
-                bytes.extend_from_slice(&sym_name);
-                bytes.extend_from_slice(b".default\0");
-                let strtab_len = u32::try_from(bytes.len() - strtab_off).expect("COFF string table exceeds 4 GiB");
-                bytes[strtab_off..strtab_off + 4].copy_from_slice(&strtab_len.to_le_bytes());
-                let def_pos = symtab_off + def_idx * 18;
-                bytes[def_pos..def_pos + 4].copy_from_slice(&[0, 0, 0, 0]);
-                bytes[def_pos + 4..def_pos + 8].copy_from_slice(&new_off.to_le_bytes());
-            }
-        }
-        i += 1 + num_aux;
-    }
+    obj.write().map_err(|e| ObjectError(e.to_string()))
 }
 
 /// `__CxxFrameHandler3`, the handler of functions with C++ EH tables.
@@ -1438,8 +1376,7 @@ mod tests {
             (sym.section_index().unwrap(), sym.address())
         };
         assert_eq!(location("first"), location("alias"));
-        assert!(obj.symbol_by_name("weak").unwrap().is_weak());
-        assert_ne!(location("first"), location(".weak.weak.default"));
+        assert_ne!(location("first"), location("weak"));
         assert_eq!(obj.sections().filter(|s| s.name() == Ok(".pdata")).count(), 2);
         assert_eq!(obj.sections().filter(|s| s.name() == Ok(".xdata")).count(), 1);
     }
@@ -1887,13 +1824,8 @@ block0(v0: i64):
                     assert_eq!(table, [size, 0, 1, 20, 0, 1], "{target}");
                 }
                 // The function's COMDAT holds its records.
-                let comdat = obj.comdats().find(|c| c.sections().any(|s| s == sec.index())).unwrap();
-                let comdat_sym = obj.symbol_by_index(comdat.symbol()).unwrap().name().unwrap();
-                if name == ".text$w" {
-                    assert_eq!(comdat_sym, ".weak.w.default", "{target}: {comdat_sym}");
-                } else {
-                    assert_eq!(comdat_sym, name, "{target}");
-                }
+                let comdat = obj.comdats().find(|c| obj.symbol_by_index(c.symbol()).unwrap().name() == Ok(&name)).unwrap();
+                assert!(comdat.sections().any(|s| s == sec.index()), "{target}: {name}");
                 procs.push((name, *kind, size, ty, cstr_at(body, 35).to_string()));
             }
             assert_eq!(
@@ -1901,7 +1833,7 @@ block0(v0: i64):
                 [
                     ("f".to_string(), 0x1147, 5, 0x1002, "t::f".to_string()),
                     ("g".to_string(), 0x1146, 6, 0x1003, "t::g<u8>".to_string()),
-                    (".text$w".to_string(), 0x1147, 7, 0x1002, "t::f".to_string()),
+                    ("w".to_string(), 0x1147, 7, 0x1002, "t::f".to_string()),
                 ],
                 "{target}"
             );
@@ -2183,186 +2115,5 @@ block0(v0: i64):
         let hot_sym = obj.symbol_by_name("hot_fn").unwrap();
         let hot_sec = obj.section_by_index(hot_sym.section_index().unwrap()).unwrap();
         assert_eq!(hot_sec.name().unwrap(), ".text");
-    }
-
-    #[test]
-    fn weak_function_emits_weak_external_and_default_target() {
-        use object::read::coff::{CoffFile, ImageSymbol};
-
-        let mut m = forge_ir::Module::new();
-        let caller = m.declare_func("caller", Default::default(), Linkage::Export);
-        let weak_fn = m.declare_func("eii_default", Default::default(), Linkage::Weak);
-        let caller_cf = CompiledFunction {
-            code: vec![0xE8, 0, 0, 0, 0, 0xC3],
-            relocs: vec![Reloc {
-                offset: 1,
-                kind: K::X86CallPc32,
-                target: RelocTarget::Func(weak_fn),
-                addend: 0,
-            }],
-            align: 16,
-            ..Default::default()
-        };
-        let weak_cf = CompiledFunction {
-            code: vec![0xB8, 1, 0, 0, 0, 0xC3],
-            align: 16,
-            unwind: UnwindInfo::WindowsX64 { record: vec![1, 0, 0, 0], code_len: 6, ranges: vec![], cxx: None },
-            ..Default::default()
-        };
-
-        let triple = Triple::parse("x86_64-pc-windows-msvc").unwrap();
-        let bytes = write(
-            &triple,
-            &m.decls,
-            &[(caller, caller_cf), (weak_fn, weak_cf)],
-            &ObjectOptions { unwind_info: true, ..Default::default() },
-        )
-        .unwrap();
-
-        let coff: CoffFile<'_> = CoffFile::parse(&*bytes).unwrap();
-        let symtab = coff.coff_symbol_table();
-        let mut weak_entry = None;
-        let mut default_entry = None;
-        for (idx, raw) in symtab.iter() {
-            let name = raw.name(symtab.strings()).unwrap();
-            if name == b"eii_default" {
-                weak_entry = Some((idx, raw));
-            } else if name == b".weak.eii_default.default" {
-                default_entry = Some((idx, raw));
-            }
-        }
-        let (weak_idx, weak_raw) = weak_entry.expect("missing weak external symbol `eii_default`");
-        let (def_idx, def_raw) = default_entry.expect("missing weak default symbol `.weak.eii_default.default`");
-
-        assert_eq!(weak_raw.storage_class(), pe::IMAGE_SYM_CLASS_WEAK_EXTERNAL);
-        assert_eq!(weak_raw.section_number(), pe::IMAGE_SYM_UNDEFINED);
-        assert_eq!(weak_raw.number_of_aux_symbols(), 1);
-        let aux = symtab.aux_weak_external(weak_idx).unwrap();
-        assert_eq!(aux.weak_default_sym_index.get(object::LittleEndian) as usize, def_idx.0);
-        assert_eq!(aux.weak_search_type.get(object::LittleEndian), pe::IMAGE_WEAK_EXTERN_SEARCH_ALIAS);
-
-        // Default target symbol is defined in the weak function's COMDAT `.text$eii_default` section.
-        assert_eq!(def_raw.storage_class(), pe::IMAGE_SYM_CLASS_EXTERNAL);
-        let obj = object::File::parse(&*bytes).unwrap();
-        let def_sym = obj.symbol_by_index(def_idx).unwrap();
-        let weak_sec = obj.section_by_index(def_sym.section_index().unwrap()).unwrap();
-        assert_eq!(weak_sec.name().unwrap(), ".text$eii_default");
-        let comdat = obj.comdats().find(|c| c.symbol() == def_idx).expect("missing COMDAT for weak default");
-        assert_eq!(comdat.kind(), ComdatKind::Any);
-        assert!(comdat.sections().any(|s| s == weak_sec.index()));
-
-        // Caller's call relocation targets the weak external so a strong override wins at link time.
-        let caller_sec = obj.section_by_name(".text").unwrap();
-        let call_relocs: Vec<_> = caller_sec.relocations().collect();
-        assert_eq!(call_relocs.len(), 1);
-        assert_eq!(call_relocs[0].1.target(), object::RelocationTarget::Symbol(weak_idx));
-
-        // `.pdata` for the weak function relocates against `.text$eii_default`, not the weak external.
-        let pdata_sec = obj.section_by_name(".pdata").unwrap();
-        let pdata_syms: Vec<_> = pdata_sec
-            .relocations()
-            .map(|(_, r)| {
-                let object::RelocationTarget::Symbol(s) = r.target() else { panic!() };
-                obj.symbol_by_index(s).unwrap().name().unwrap().to_string()
-            })
-            .collect();
-        assert_eq!(pdata_syms, [".text$eii_default", ".text$eii_default", ".xdata"]);
-
-        // End-to-end COFF link check with `rust-lld -flavor link` when available:
-        // weak default alone, weak + strong override, and two weak definitions.
-        let rust_lld = std::process::Command::new("rustc")
-            .args(["--print", "sysroot"])
-            .output()
-            .ok()
-            .filter(|o| o.status.success())
-            .and_then(|o| {
-                let sysroot = std::path::PathBuf::from(String::from_utf8_lossy(&o.stdout).trim());
-                let lib = sysroot.join("lib").join("rustlib");
-                for entry in std::fs::read_dir(&lib).ok()?.flatten() {
-                    let p = entry.path().join("bin").join("rust-lld");
-                    if p.is_file() {
-                        return Some(p);
-                    }
-                    let p_exe = entry.path().join("bin").join("rust-lld.exe");
-                    if p_exe.is_file() {
-                        return Some(p_exe);
-                    }
-                }
-                None
-            });
-        let Some(lld) = rust_lld else { return };
-
-        let mut strong_m = forge_ir::Module::new();
-        let strong_fn = strong_m.declare_func("eii_default", Default::default(), Linkage::Export);
-        let strong_cf = CompiledFunction {
-            code: vec![0xB8, 5, 0, 0, 0, 0xC3],
-            align: 16,
-            unwind: UnwindInfo::WindowsX64 { record: vec![1, 0, 0, 0], code_len: 6, ranges: vec![], cxx: None },
-            ..Default::default()
-        };
-        let strong_bytes = write(
-            &triple,
-            &strong_m.decls,
-            &[(strong_fn, strong_cf)],
-            &ObjectOptions { unwind_info: true, ..Default::default() },
-        )
-        .unwrap();
-
-        let mut weak2_m = forge_ir::Module::new();
-        let other_fn = weak2_m.declare_func("other_export", Default::default(), Linkage::Export);
-        let weak2_fn = weak2_m.declare_func("eii_default", Default::default(), Linkage::Weak);
-        let other_cf = CompiledFunction { code: vec![0xC3], align: 16, ..Default::default() };
-        let weak2_cf = CompiledFunction {
-            code: vec![0xB8, 2, 0, 0, 0, 0xC3],
-            align: 16,
-            unwind: UnwindInfo::WindowsX64 { record: vec![1, 0, 0, 0], code_len: 6, ranges: vec![], cxx: None },
-            ..Default::default()
-        };
-        let weak2_bytes = write(
-            &triple,
-            &weak2_m.decls,
-            &[(other_fn, other_cf), (weak2_fn, weak2_cf)],
-            &ObjectOptions { unwind_info: true, ..Default::default() },
-        )
-        .unwrap();
-
-        struct CleanupDir(std::path::PathBuf);
-        impl Drop for CleanupDir {
-            fn drop(&mut self) {
-                let _ = std::fs::remove_dir_all(&self.0);
-            }
-        }
-        let dir = CleanupDir(std::env::temp_dir().join(format!("forge-coff-weak-{}", std::process::id())));
-        let _ = std::fs::create_dir_all(&dir.0);
-        let weak_obj = dir.0.join("weak.obj");
-        let strong_obj = dir.0.join("strong.obj");
-        let weak2_obj = dir.0.join("weak2.obj");
-        std::fs::write(&weak_obj, &bytes).unwrap();
-        std::fs::write(&strong_obj, &strong_bytes).unwrap();
-        std::fs::write(&weak2_obj, &weak2_bytes).unwrap();
-
-        for (label, objs, opt) in [
-            ("weak_alone", vec![&weak_obj], "/OPT:REF"),
-            ("weak_plus_strong_ref", vec![&weak_obj, &strong_obj], "/OPT:REF"),
-            ("weak_plus_strong_noref", vec![&weak_obj, &strong_obj], "/OPT:NOREF"),
-            ("strong_plus_weak", vec![&strong_obj, &weak_obj], "/OPT:REF"),
-            ("two_weaks", vec![&weak_obj, &weak2_obj], "/OPT:REF"),
-            ("two_weaks_plus_strong", vec![&weak_obj, &weak2_obj, &strong_obj], "/OPT:REF"),
-        ] {
-            let out_exe = dir.0.join(format!("{label}.exe"));
-            let mut cmd = std::process::Command::new(&lld);
-            cmd.args(["-flavor", "link", "/SUBSYSTEM:CONSOLE", "/MACHINE:X64", "/ENTRY:caller", opt])
-                .arg(format!("/OUT:{}", out_exe.display()));
-            for o in objs {
-                cmd.arg(o);
-            }
-            let out = cmd.output().unwrap();
-            assert!(
-                out.status.success(),
-                "{label} link failed:\nstdout: {}\nstderr: {}",
-                String::from_utf8_lossy(&out.stdout),
-                String::from_utf8_lossy(&out.stderr),
-            );
-        }
     }
 }
