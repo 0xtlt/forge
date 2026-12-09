@@ -4831,6 +4831,10 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, install_bins: bool) -> CargoRun
 
 fn finish(status: std::io::Result<std::process::ExitStatus>) -> i32 {
     match status {
+        // Killed by a signal: 128 + its number, as cargo and the shells say.
+        #[cfg(unix)]
+        Ok(s) => s.code().unwrap_or_else(|| 128 + std::os::unix::process::ExitStatusExt::signal(&s).unwrap_or(1)),
+        #[cfg(not(unix))]
         Ok(s) => s.code().unwrap_or(1),
         Err(e) => {
             eprintln!("forge: cannot run cargo: {e}");
