@@ -14003,3 +14003,56 @@ fn heap_promoted_survives_the_opt_pipeline_text() {
     assert_eq!(back.heap_promoted, f.heap_promoted);
     assert!(!back.pre_opt);
 }
+
+/// A copy out of a slot whose address is derived near `i64::MIN` must not
+/// overflow the range arithmetic of narrow copies: the copied range does not
+/// meet the bytes written to the slot, so the copy goes.
+#[test]
+fn narrow_copy_huge_derived_offset_does_not_overflow() {
+    let src = r#"
+func @f() -> i64 export {
+  ss0 = slot 64 align 8
+  ss1 = slot 64 align 8
+block0:
+  a0 = stack_addr ss0
+  a1 = stack_addr ss1
+  c = iconst.i64 1
+  store c, a0
+  min = iconst.i64 -9223372036854775808
+  s = iadd a0, min
+  k = iconst.i64 64
+  memcpy a1, s, k
+  r = load.i64 a0
+  return r
+}
+"#;
+    let m = passes(src, &["memcpyopt"]);
+    assert_not(&text(&m, "f"), "memcpy");
+}
+
+/// A copy destination derived near `i64::MAX` must not overflow the relative
+/// offset merge computes for an access it would move: the access is outside
+/// the destination slot, so the merge is skipped and the copy stays.
+#[test]
+fn merged_copy_huge_derived_offset_does_not_overflow() {
+    let src = r#"
+func @f() -> i64 export {
+  ss0 = slot 64 align 8
+  ss1 = slot 64 align 8
+block0:
+  a0 = stack_addr ss0
+  a1 = stack_addr ss1
+  c = iconst.i64 1
+  store c, a0+8
+  x = load.i64 a0
+  max = iconst.i64 9223372036854775807
+  d = iadd a1, max
+  k = iconst.i64 64
+  memcpy d, a0, k
+  r = load.i64 a1
+  return r
+}
+"#;
+    let m = passes(src, &["memcpyopt"]);
+    assert_has(&text(&m, "f"), "memcpy");
+}
