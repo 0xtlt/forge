@@ -85,7 +85,19 @@ pub fn reg_env() -> RegEnv {
     let ints = vec![RAX, RCX, RDX, RSI, RDI, R8, R9, R10, RBX, R14, R15, R12, R13];
     let mut floats: Vec<PReg> = (0..8).rev().map(xmm).collect();
     floats.extend((8..15).map(xmm));
-    RegEnv { allocatable: [ints, floats], callee_saved: callee_saved(), partially_saved: PRegSet::EMPTY }
+    RegEnv {
+        allocatable: [ints, floats],
+        callee_saved: callee_saved(),
+        partially_saved: PRegSet::EMPTY,
+        vector_units: 2,
+    }
+}
+
+/// Register environment for System V functions using 256-bit `ymm` vectors.
+pub fn avx_reg_env() -> RegEnv {
+    let mut env = reg_env();
+    env.vector_units = 4;
+    env
 }
 
 /// Register environment for functions using the Microsoft x64 calling convention.
@@ -98,10 +110,23 @@ pub fn win64_reg_env() -> RegEnv {
     env.allocatable[0].extend([RSI, RDI]);
     env.callee_saved = env.callee_saved.with(RSI).with(RDI);
     // XMM5 is the emitter's volatile scratch. Win64 preserves the
-    // low 128 bits of XMM6..15, enough for every Forge vector.
+    // low 128 bits of XMM6..15, enough for 128-bit vectors.
     env.allocatable[1] = (0..5).rev().chain(6..15).map(xmm).collect();
     for r in 6..15 {
         env.callee_saved.insert(xmm(r));
+    }
+    env
+}
+
+/// Register environment for Microsoft x64 functions using 256-bit `ymm` vectors.
+/// Calls preserve only the lower 128 bits of `xmm6..xmm15`, so those registers
+/// are marked [`RegEnv::partially_saved`] and 256-bit vectors spill across calls
+/// into 32-byte (4-unit) slots.
+pub fn win64_avx_reg_env() -> RegEnv {
+    let mut env = win64_reg_env();
+    env.vector_units = 4;
+    for r in 6..16 {
+        env.partially_saved.insert(xmm(r));
     }
     env
 }

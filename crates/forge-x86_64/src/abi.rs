@@ -84,7 +84,7 @@ pub fn classify(sig: &Signature, extra_tys: &[Type], windows: bool) -> Result<Ab
                 (Type::I128, 0..=2) => ArgLoc::RegPair(WIN_ARGS[position], WIN_ARGS[position + 1]),
                 (Type::I128, 3) => ArgLoc::RegStack(R9, 32),
                 (Type::I128, _) => ArgLoc::StackPair(8 * position as u32),
-                (_, 0..=3) if ty.uses_fp_regs() && ty != Type::V128 => ArgLoc::Reg(xmm(position as u8)),
+                (_, 0..=3) if ty.uses_fp_regs() && !ty.is_vector() => ArgLoc::Reg(xmm(position as u8)),
                 (_, 0..=3) => ArgLoc::Reg(WIN_ARGS[position]),
                 _ => ArgLoc::Stack(8 * position as u32),
             };
@@ -126,10 +126,17 @@ pub fn classify(sig: &Signature, extra_tys: &[Type], windows: bool) -> Result<Ab
             ni += 1;
             continue;
         }
-        let size = if ty == Type::V128 { 16 } else { 8 };
+        let size = match ty {
+            Type::V256 => 32,
+            Type::V128 => 16,
+            _ => 8,
+        };
         off = align_up(off, size);
         info.args.push(ArgLoc::Stack(off));
         off += size;
+        if size > 16 {
+            info.stack_align = info.stack_align.max(size);
+        }
     }
     info.stack_size = if win64 { align_up(8 * (position as u32).max(4), 16) } else { align_up(off, 16) };
     info.num_xmm = nf;

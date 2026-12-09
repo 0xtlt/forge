@@ -107,29 +107,152 @@ fn modrm_mem(code: &mut Vec<u8>, reg: u8, m: Mem) -> usize {
     0
 }
 
+/// VEX opcode map (`mmmmm` field of 3-byte VEX).
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+#[repr(u8)]
+pub enum VexMap {
+    /// `0F`
+    Of = 1,
+    /// `0F 38`
+    Of38 = 2,
+    /// `0F 3A`
+    Of3a = 3,
+}
+
+impl VexMap {
+    #[inline]
+    pub const fn from_u8(m: u8) -> Self {
+        match m {
+            1 => VexMap::Of,
+            2 => VexMap::Of38,
+            3 => VexMap::Of3a,
+            _ => panic!("invalid VEX map"),
+        }
+    }
+}
+
+/// VEX implied mandatory SIMD prefix (`pp` field).
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+#[repr(u8)]
+pub enum VexPp {
+    None = 0,
+    P66 = 1,
+    PF3 = 2,
+    PF2 = 3,
+}
+
+impl VexPp {
+    #[inline]
+    pub const fn from_pfx(pfx: u8) -> Self {
+        match pfx {
+            0x66 => VexPp::P66,
+            0xF3 => VexPp::PF3,
+            0xF2 => VexPp::PF2,
+            _ => VexPp::None,
+        }
+    }
+
+    #[inline]
+    pub const fn from_u8(pp: u8) -> Self {
+        match pp {
+            0 => VexPp::None,
+            1 => VexPp::P66,
+            2 => VexPp::PF3,
+            3 => VexPp::PF2,
+            _ => panic!("invalid VEX pp"),
+        }
+    }
+}
+
+/// Emits a 2-byte (`0xC5`) or 3-byte (`0xC4`) VEX prefix followed by the
+/// 1-byte opcode `op`.
+///
+/// Chooses the 2-byte form whenever `map == 0F`, `w == false`, and neither
+/// `rm` nor `index` requires bit 3 (`< 8`). Pass `vvvv = 0` when `VEX.vvvv`
+/// is unused (encodes as `1111b`). For RIP-relative operands (`Mem::base ==
+/// NONE`), pass `rm = 0` and `index = 0`.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub fn vex_prefix(
+    code: &mut Vec<u8>,
+    map: VexMap,
+    pp: VexPp,
+    w: bool,
+    l: bool,
+    reg: u8,
+    vvvv: u8,
+    rm: u8,
+    index: u8,
+    op: u8,
+) {
+    debug_assert!(reg < 16 && vvvv < 16 && rm < 16 && index < 16);
+    let r = (!reg & 8) << 4;
+    let b2 = ((w as u8) << 7) | ((!vvvv & 15) << 3) | ((l as u8) << 2) | (pp as u8);
+    if map == VexMap::Of && !w && rm < 8 && index < 8 {
+        code.extend_from_slice(&[0xC5, r | b2, op]);
+    } else {
+        let b1 = r | ((!index & 8) << 3) | ((!rm & 8) << 2) | (map as u8);
+        code.extend_from_slice(&[0xC4, b1, b2, op]);
+    }
+}
+
+/// Unified VEX register-register form: `ModRM.reg = reg`, `VEX.vvvv = vvvv`, `ModRM.rm = rm`.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub fn vex_rr(code: &mut Vec<u8>, map: VexMap, pp: VexPp, w: bool, l: bool, op: u8, reg: u8, vvvv: u8, rm: u8) {
+    vex_prefix(code, map, pp, w, l, reg, vvvv, rm, 0, op);
+    code.push(0xC0 | ((reg & 7) << 3) | (rm & 7));
+}
+
+/// Unified VEX register-memory form: `ModRM.reg = reg`, `VEX.vvvv = vvvv`, `ModRM.rm = mem`.
+/// Returns the byte offset of the 32-bit displacement for RIP-relative operands
+/// (`mem.base == NONE`), or `0` otherwise.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub fn vex_rm(code: &mut Vec<u8>, map: VexMap, pp: VexPp, w: bool, l: bool, op: u8, reg: u8, vvvv: u8, mem: Mem) -> usize {
+    let base = if mem.base == NONE { 0 } else { mem.base };
+    let index = if mem.index == NONE { 0 } else { mem.index };
+    vex_prefix(code, map, pp, w, l, reg, vvvv, base, index, op);
+    modrm_mem(code, reg, mem)
+}
+
+/// VEX register-register form with an `is4` 4th register operand in bits `[7:4]`
+/// of the trailing immediate byte (e.g. `vblendvps`/`vblendvpd`/`vpblendvb`).
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub fn vex_rr_is4(code: &mut Vec<u8>, map: VexMap, pp: VexPp, w: bool, l: bool, op: u8, reg: u8, vvvv: u8, rm: u8, is4: u8) {
+    debug_assert!(is4 < 16);
+    vex_rr(code, map, pp, w, l, op, reg, vvvv, rm);
+    code.push(is4 << 4);
+}
+
+/// VEX register-memory form with an `is4` 4th register operand in bits `[7:4]`
+/// of the trailing immediate byte.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub fn vex_rm_is4(code: &mut Vec<u8>, map: VexMap, pp: VexPp, w: bool, l: bool, op: u8, reg: u8, vvvv: u8, mem: Mem, is4: u8) -> usize {
+    debug_assert!(is4 < 16);
+    let at = vex_rm(code, map, pp, w, l, op, reg, vvvv, mem);
+    code.push(is4 << 4);
+    at
+}
+
+/// Emits `vzeroupper` (`C5 F8 77`).
+#[inline]
+pub fn vzeroupper(code: &mut Vec<u8>) {
+    code.extend_from_slice(&[0xC5, 0xF8, 0x77]);
+}
+
 /// Packed 256-bit VEX register form. The high byte of `op` selects
 /// the opcode map. A reserved vvvv field is encoded by passing zero.
 pub fn vex256_rr(code: &mut Vec<u8>, op: u16, prefix: u8, reg: u8, first: u8, rm: u8) {
-    vex256_prefix(code, op, prefix, reg, first, rm, 0);
-    code.push(0xc0 | (reg & 7) << 3 | (rm & 7));
+    vex_rr(code, VexMap::from_u8((op >> 8) as u8), VexPp::from_u8(prefix), false, true, op as u8, reg, first, rm);
 }
 
-pub fn vex256_rm(code: &mut Vec<u8>, op: u16, reg: u8, first: u8, mem: Mem) {
-    let index = if mem.index == NONE { 0 } else { mem.index };
-    vex256_prefix(code, op, 1, reg, first, mem.base, index);
-    modrm_mem(code, reg, mem);
-}
-
-fn vex256_prefix(code: &mut Vec<u8>, op: u16, pp: u8, reg: u8, first: u8, rm: u8, index: u8) {
-    let map = (op >> 8) as u8;
-    let r = (!reg & 8) << 4;
-    let bits = (!first & 15) << 3 | 4 | pp;
-    if map == 1 && rm < 8 && index < 8 {
-        code.extend_from_slice(&[0xc5, r | bits]);
-    } else {
-        code.extend_from_slice(&[0xc4, r | ((!index & 8) << 3) | ((!rm & 8) << 2) | map, bits]);
-    }
-    code.push(op as u8);
+/// Packed 256-bit VEX memory form with `pp = 66` (`0x66`). Returns the
+/// displacement offset for RIP-relative operands, or `0` otherwise.
+pub fn vex256_rm(code: &mut Vec<u8>, op: u16, reg: u8, first: u8, mem: Mem) -> usize {
+    vex_rm(code, VexMap::from_u8((op >> 8) as u8), VexPp::P66, false, true, op as u8, reg, first, mem)
 }
 
 /// 3-byte VEX (L=0) register-register form for GPR instructions (BMI1/BMI2).
@@ -137,11 +260,7 @@ fn vex256_prefix(code: &mut Vec<u8>, op: u16, pp: u8, reg: u8, first: u8, rm: u8
 /// and the low byte is the opcode; `pp` is `0` = none, `1` = 66, `2` = F3,
 /// `3` = F2; `w` is VEX.W (`false` = 32-bit, `true` = 64-bit).
 pub fn vex_gpr_rr(code: &mut Vec<u8>, op: u16, pp: u8, w: bool, reg: u8, vvvv: u8, rm: u8) {
-    let map = (op >> 8) as u8;
-    debug_assert!(matches!(map, 1..=3) && pp <= 3 && reg < 16 && vvvv < 16 && rm < 16);
-    let b1 = ((!reg & 8) << 4) | 0x40 | ((!rm & 8) << 2) | map;
-    let b2 = ((w as u8) << 7) | ((!vvvv & 15) << 3) | pp;
-    code.extend_from_slice(&[0xc4, b1, b2, op as u8, 0xc0 | ((reg & 7) << 3) | (rm & 7)]);
+    vex_rr(code, VexMap::from_u8((op >> 8) as u8), VexPp::from_u8(pp), w, false, op as u8, reg, vvvv, rm);
 }
 
 /// `[index << shift + disp32]` without a base register (for `lea`).
