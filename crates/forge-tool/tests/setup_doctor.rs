@@ -1942,3 +1942,69 @@ fn directory_flag_uses_target_projects_eager_note() {
     assert_eq!(in_caller.code, 0, "{}{}", in_caller.stdout, in_caller.stderr);
     assert_eq!(in_caller.stdout.trim(), "lazy=unset");
 }
+
+#[test]
+fn directory_flag_uses_target_projects_toolchain_in_test_fast() {
+    let f = Fixture::new("dir-flag-test-fast");
+    f.setup();
+    let stable_driver = "1122334455667788";
+    let stable_plugin = f.0.join("stable-plugin").join(PLUGIN);
+    fs::create_dir_all(stable_plugin.parent().unwrap()).unwrap();
+    fs::write(&stable_plugin, format!("\0@rpath/librustc_driver-{stable_driver}.{DLL}\0")).unwrap();
+    let stable_dir = f.toolchain_dir("1.100.1");
+    let version = format!("rustc 1.100.1 (20ddd0171 2026-11-25)\\ncommit-hash: 20ddd0171\\nhost: {HOST}\\nrelease: 1.100.1\\n");
+    script(&stable_dir.join("bin/rustc"), &format!("if [ \"$1\" = -vV ]; then printf '{version}'; exit 0; fi\necho \"rustc $*\""));
+    script(
+        &stable_dir.join("bin/cargo"),
+        "if [ \"$1\" = -vV ]; then echo 'cargo 1.100.1'; exit 0; fi\n\
+         prev=\n\
+         for a in \"$@\"; do\n\
+             if [ \"$prev\" = get ]; then echo \"error: config value \\`$a\\` is not set\" >&2; exit 1; fi\n\
+             prev=$a\n\
+         done\n\
+         case \" $* \" in *\" metadata \"*) echo '{\"packages\":[]}'; exit 0;; esac",
+    );
+    fs::create_dir_all(stable_dir.join("lib")).unwrap();
+    fs::write(stable_dir.join("lib").join(format!("librustc_driver-{stable_driver}.{DLL}")), "").unwrap();
+    assert_eq!(f.forge(&["setup", "--backend", stable_plugin.to_str().unwrap()], &[]).code, 0);
+
+    // Caller directory pins 1.100.1; `-C ../other` pins nightly-2026-11-13.
+    fs::write(f.0.join("project/rust-toolchain.toml"), "[toolchain]\nchannel = \"1.100.1\"\n").unwrap();
+    let other = f.0.join("other");
+    fs::create_dir_all(&other).unwrap();
+    let other_manifest = other.join("Cargo.toml");
+    fs::write(&other_manifest, "[package]\nname = \"other\"\nversion = \"0.1.0\"\n").unwrap();
+    fs::write(other.join("rust-toolchain.toml"), format!("[toolchain]\nchannel = \"{PINNED}\"\n")).unwrap();
+
+    let test_bin = f.0.join("other-test");
+    script(
+        &test_bin,
+        "case \"$*\" in\n\
+             \"--list --format terse\") echo 'checks_cargo: test'; exit 0;;\n\
+             \"--list --format terse --ignored\") exit 0;;\n\
+         esac\n\
+         echo \"CARGO=$CARGO\"\n\
+         case \"$CARGO\" in *nightly-2026-11-13*) exit 0;; *) exit 1;; esac",
+    );
+    let expected_cargo = f.toolchain_dir(PINNED).join("bin/cargo");
+    script(
+        &expected_cargo,
+        &format!(
+            "if [ \"$1\" = -vV ]; then echo 'cargo 1.102.0-nightly'; exit 0; fi\n\
+             prev=\n\
+             for a in \"$@\"; do\n\
+                 if [ \"$prev\" = get ]; then echo \"error: config value \\`$a\\` is not set\" >&2; exit 1; fi\n\
+                 prev=$a\n\
+             done\n\
+             case \" $* \" in *\" metadata \"*) echo '{{\"packages\":[]}}'; exit 0;; esac\n\
+             echo '{{\"reason\":\"compiler-artifact\",\"package_id\":\"path+file://{}#0.1.0\",\"manifest_path\":\"{}\",\"target\":{{\"kind\":[\"lib\"],\"name\":\"other\"}},\"profile\":{{\"test\":true}},\"executable\":\"{}\"}}'",
+            other.display(),
+            other_manifest.display(),
+            test_bin.display(),
+        ),
+    );
+
+    let out = f.forge(&["-Z", "unstable-options", "-C", "../other", "test", "--fast", "--no-capture"], &[]);
+    assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+    assert!(out.stdout.contains(&format!("CARGO={}", expected_cargo.display())), "{}{}", out.stdout, out.stderr);
+}
