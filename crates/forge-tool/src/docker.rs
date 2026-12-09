@@ -619,6 +619,31 @@ fn dependency_dirs(dir: &str, doc: &Toml, manifest_rel: &str) -> Vec<String> {
     dirs
 }
 
+/// The directories of the dependencies of `doc` that inherit from
+/// `[workspace.dependencies]` (`dep.workspace = true`): Cargo resolves their
+/// path there, not in the manifest that uses them.
+fn inherited_workspace_dirs(doc: &Toml, ws_dep_paths: &BTreeMap<String, String>, out: &mut Vec<String>) {
+    let mut add = |table: Option<&dyn toml_edit::TableLike>| {
+        for (dep_key, item) in table.into_iter().flat_map(|t| t.iter()) {
+            if item.as_table_like().and_then(|t| t.get("workspace")).and_then(|w| w.as_bool()) == Some(true)
+                && let Some(dep_dir) = ws_dep_paths.get(dep_key)
+            {
+                out.push(dep_dir.clone());
+            }
+        }
+    };
+    for sec in ["dependencies", "dev-dependencies", "build-dependencies"] {
+        add(doc.get(sec).and_then(|v| v.as_table_like()));
+    }
+    if let Some(targets) = doc.get("target").and_then(|t| t.as_table_like()) {
+        for (_, cfg) in targets.iter() {
+            for sec in ["dependencies", "dev-dependencies", "build-dependencies"] {
+                add(cfg.as_table_like().and_then(|t| t.get(sec)).and_then(|v| v.as_table_like()));
+            }
+        }
+    }
+}
+
 /// Every file of the package in `dir` but its build outputs, hidden files
 /// and nested packages.
 fn package_sources(root: &Path, dir: &str, files: &mut BTreeMap<String, String>) -> Result<(), String> {
@@ -703,11 +728,13 @@ pub fn prepare(manifest: &Path) -> Result<Recipe, String> {
     for (name, p) in root_paths.iter().cloned().chain(patches.iter().cloned()) {
         let is_patch = patches.iter().any(|(n, q)| *n == name && *q == p);
         match normalize(Path::new(&p)) {
+            // A `[workspace.dependencies]` path joins the queue where a package
+            // inherits it (`workspace = true`): Cargo only makes it a member then.
             Some(dir) => {
                 if is_patch {
                     real_queue.push(dir.clone());
+                    queue.push(dir);
                 }
-                queue.push(dir);
             }
             None => eprintln!("forge docker: warning: {p} is outside the workspace; the recipe leaves it out"),
         }
@@ -736,25 +763,7 @@ pub fn prepare(manifest: &Path) -> Result<Recipe, String> {
         }
         if let Ok((_, doc)) = read_toml(&path) {
             real_queue.extend(dependency_dirs(&dir, &doc, &manifest_rel));
-            let mut add_ws = |table: Option<&dyn toml_edit::TableLike>| {
-                for (dep_key, item) in table.into_iter().flat_map(|t| t.iter()) {
-                    if item.as_table_like().and_then(|t| t.get("workspace")).and_then(|w| w.as_bool()) == Some(true)
-                        && let Some(dep_dir) = ws_dep_paths.get(dep_key)
-                    {
-                        real_queue.push(dep_dir.clone());
-                    }
-                }
-            };
-            for sec in ["dependencies", "dev-dependencies", "build-dependencies"] {
-                add_ws(doc.get(sec).and_then(|v| v.as_table_like()));
-            }
-            if let Some(targets) = doc.get("target").and_then(|t| t.as_table_like()) {
-                for (_, cfg) in targets.iter() {
-                    for sec in ["dependencies", "dev-dependencies", "build-dependencies"] {
-                        add_ws(cfg.as_table_like().and_then(|t| t.get(sec)).and_then(|v| v.as_table_like()));
-                    }
-                }
-            }
+            inherited_workspace_dirs(&doc, &ws_dep_paths, &mut real_queue);
         }
     }
 
@@ -776,6 +785,7 @@ pub fn prepare(manifest: &Path) -> Result<Recipe, String> {
         }
         let (text, doc) = read_toml(&path)?;
         queue.extend(dependency_dirs(&dir, &doc, &manifest_rel));
+        inherited_workspace_dirs(&doc, &ws_dep_paths, &mut queue);
         recipe.files.insert(manifest_rel.clone(), text);
         let Some(name) = doc.get("package").and_then(|p| p.as_table_like()).and_then(|p| str_key(p, "name")) else {
             continue;
@@ -2312,6 +2322,24 @@ mod tests {
         assert!(wildcard(b"[!a-c]x?", b"dxy") && !wildcard(b"[!a-c]x?", b"bxy") && wildcard(b"[ab]*", b"b1"));
         assert!(glob_match(&["**", "c"], &["crates", "nested", "c"]) && glob_match(&["a", "**"], &["a"]));
         assert!(!glob_match(&["*"], &["a", "b"]));
+    }
+
+    #[test]
+    fn a_workspace_dependency_no_one_inherits_is_not_a_package() {
+        let d = Dir::new("ws-dep-unused");
+        d.write(&[
+            ("Cargo.toml", "[workspace]\nmembers = [\"app\"]\nresolver = \"2\"\n[workspace.dependencies]\nhelper = { path = \"helper\" }\n"),
+            ("app/Cargo.toml", "[package]\nname = \"app\"\nversion = \"0.1.0\"\n"),
+            ("app/src/main.rs", "fn main() {}\n"),
+            ("helper/Cargo.toml", "[package]\nname = \"helper\"\nversion = \"0.1.0\"\n"),
+            ("helper/src/bin/helperbin.rs", "fn main() {}\n"),
+        ]);
+        let r = prepare(&d.0.join("Cargo.toml")).unwrap();
+        let names: Vec<&str> = r.packages.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(names, ["app"]);
+        assert!(!r.files.contains_key("helper/Cargo.toml"));
+        // The image ships the workspace's binary, not an unused dependency's.
+        assert_eq!(choose_bin(&r, None).unwrap(), "app");
     }
 
     #[test]
