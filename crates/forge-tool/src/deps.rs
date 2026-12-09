@@ -250,7 +250,8 @@ pub fn load_package(manifest: &Path, ws: Option<&Workspace>) -> Result<Package, 
     Ok(Package { name, version, manifest: manifest.to_path_buf(), deps, build_script, dev_targets, ignored })
 }
 
-/// A `members` pattern: `*` and `?` match within one path component.
+/// A `members` pattern: `*` and `?` match within one path component,
+/// `**` any number of them.
 fn glob(root: &Path, pattern: &str) -> Vec<PathBuf> {
     fn matches(p: &[u8], s: &[u8]) -> bool {
         match (p.first(), s.first()) {
@@ -261,18 +262,52 @@ fn glob(root: &Path, pattern: &str) -> Vec<PathBuf> {
             _ => false,
         }
     }
+    /// Every directory below `dir`, in name order. A link back to an ancestor
+    /// is not followed, so a directory cycle ends.
+    fn below(dir: &Path, ancestors: &mut Vec<PathBuf>, out: &mut Vec<PathBuf>) {
+        let Ok(entries) = fs::read_dir(dir) else { return };
+        let mut found: Vec<PathBuf> = entries.flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect();
+        found.sort();
+        for path in found {
+            out.push(path.clone());
+            let id = path.canonicalize().unwrap_or_else(|_| path.clone());
+            if ancestors.contains(&id) {
+                continue;
+            }
+            ancestors.push(id);
+            below(&path, ancestors, out);
+            ancestors.pop();
+        }
+    }
+    let parts: Vec<&str> = pattern.split('/').filter(|p| !p.is_empty() && *p != ".").collect();
     let mut dirs = vec![root.to_path_buf()];
-    for part in pattern.split('/').filter(|p| !p.is_empty() && *p != ".") {
+    for (i, part) in parts.iter().enumerate() {
         let mut next = Vec::new();
-        for d in &dirs {
-            if part.contains(['*', '?']) {
-                let Ok(entries) = fs::read_dir(d) else { continue };
-                // `is_dir` follows links: Cargo keeps a member behind a symlinked directory.
-                let mut found: Vec<PathBuf> = entries.flatten().filter(|e| e.path().is_dir() && matches(part.as_bytes(), e.file_name().as_encoded_bytes())).map(|e| e.path()).collect();
-                found.sort();
-                next.extend(found);
-            } else {
-                next.push(d.join(part));
+        if *part == "**" {
+            // As the glob crate Cargo uses: `**` matches zero or more whole
+            // components, and a trailing `**` every directory below the one it
+            // starts at, not that directory itself.
+            let last = i + 1 == parts.len();
+            for d in &dirs {
+                if !last {
+                    next.push(d.clone());
+                }
+                let mut ancestors = vec![d.canonicalize().unwrap_or_else(|_| d.clone())];
+                below(d, &mut ancestors, &mut next);
+            }
+            next.sort();
+            next.dedup();
+        } else {
+            for d in &dirs {
+                if part.contains(['*', '?']) {
+                    let Ok(entries) = fs::read_dir(d) else { continue };
+                    // `is_dir` follows links: Cargo keeps a member behind a symlinked directory.
+                    let mut found: Vec<PathBuf> = entries.flatten().filter(|e| e.path().is_dir() && matches(part.as_bytes(), e.file_name().as_encoded_bytes())).map(|e| e.path()).collect();
+                    found.sort();
+                    next.extend(found);
+                } else {
+                    next.push(d.join(part));
+                }
             }
         }
         dirs = next;
@@ -1768,5 +1803,29 @@ serde = { workspace = true }
             std::os::unix::fs::symlink(dir.path().join("tools/x"), dir.path().join("crates/linked")).unwrap();
             assert_eq!(rel(glob(dir.path(), "crates/*")), ["crates/a", "crates/b", "crates/bb", "crates/linked"]);
         }
+    }
+
+    #[test]
+    fn globs_members_recursively_with_double_star() {
+        let dir = crate::private_tmp::PrivateDir::new("glob-recursive-test").unwrap();
+        let root = dir.path();
+        for d in ["crates/b", "crates/x", "crates/x/bb", "crates/y", "crates/y/z", "crates/y/z/bbb"] {
+            fs::create_dir_all(root.join(d)).unwrap();
+            fs::write(root.join(d).join("Cargo.toml"), "[package]\nname = \"p\"\nversion = \"0.1.0\"\n").unwrap();
+        }
+        // The directories load_workspace keeps: those with a manifest.
+        let members = |pattern: &str| {
+            let mut v: Vec<String> = glob(root, pattern).into_iter().filter(|d| d.join("Cargo.toml").is_file()).map(|p| p.strip_prefix(root).unwrap().to_string_lossy().replace('\\', "/")).collect();
+            v.sort();
+            v
+        };
+        // Cargo's glob crate: a trailing `**` is every directory below, not the base.
+        assert_eq!(members("crates/**"), ["crates/b", "crates/x", "crates/x/bb", "crates/y", "crates/y/z", "crates/y/z/bbb"]);
+        // `**` matches zero or more whole components; `*` stays in one.
+        assert_eq!(members("crates/**/b*"), ["crates/b", "crates/x/bb", "crates/y/z/bbb"]);
+        assert_eq!(members("**/b*"), ["crates/b", "crates/x/bb", "crates/y/z/bbb"]);
+        assert_eq!(members("crates/*"), ["crates/b", "crates/x", "crates/y"]);
+        // Consecutive `**` are one, as in the glob crate.
+        assert_eq!(members("crates/**/**"), members("crates/**"));
     }
 }
