@@ -346,12 +346,21 @@ fn lower_bounds(f: &Function, rpo: &[Block]) -> LowerBounds {
     };
     let mut slots: rustc_hash::FxHashMap<Value, (StackSlot, i64)> = rustc_hash::FxHashMap::default();
     let mut walk = vec![(Value::INVALID, 0i64, true); n];
-    // With 32-bit addresses: the largest offset from the root (the
-    // smallest is in `walk`), which bounds what the walk follows.
-    let mut top = if p32 { vec![0i64; n] } else { Vec::new() };
-    // The most a non-negative offset adds with 32-bit addresses: a small
-    // integer (below 2^16 + 1) times 128.
+    // The largest offset from the root (the smallest is in `walk`), which
+    // bounds what the walk follows so no sum can wrap around the address space.
+    let mut top = vec![0i64; n];
+    // The most a non-negative offset adds: on 32-bit, a small integer
+    // (below 2^16 + 1) times 128; on 64-bit, bounded so chained additions stay
+    // far below 2^64.
     const NONNEG_32: i64 = ((1 << 16) + 1) * 128;
+    const NONNEG_64: i64 = 1 << 48;
+    // Maximum constant per-iteration step allowed for a 64-bit induction
+    // pointer (one 4 KiB page): stepping from within +-MAX_SPAN would need >2^51
+    // iterations to wrap around 2^64.
+    const MAX_IV_STEP: i64 = 1 << 12;
+    let max_off = max_span(p32);
+    let max_hi = if p32 { MAX_SPAN_32 } else { 1 << 56 };
+    let nonneg_hi = if p32 { NONNEG_32 } else { NONNEG_64 };
     let mut defb = vec![Block::INVALID; n];
     let get = |walk: &[(Value, i64, bool)], v: Value| -> (Value, i64, bool) {
         let w = walk[v.index()];
@@ -377,29 +386,22 @@ fn lower_bounds(f: &Function, rpo: &[Block]) -> LowerBounds {
             // An added constant (a signed `i32` with 32-bit addresses).
             let k_of = |k: u128| if p32 { i64::from(k as u32 as i32) } else { k as u64 as i64 };
             let top_of = |top: &[i64], v: Value| if walk[v.index()].0.is_valid() { top[v.index()] } else { 0 };
-            // With 32-bit addresses, the largest offset of the result.
             let mut hi = 0i64;
             let w = match *f.inst(i) {
                 InstData::Unary { op: UnaryOp::NonNull, arg, .. } => {
                     let arg = f.resolve(arg);
-                    if p32 {
-                        hi = top_of(&top, arg);
-                    }
+                    hi = top_of(&top, arg);
                     get(&walk, arg)
                 }
                 InstData::Binary { op: BinaryOp::Iadd, args: [x, y] } => {
                     let (x, y) = (f.resolve(x), f.resolve(y));
                     if let Some((_, k)) = iconst_of(f, y) {
                         let w = get(&walk, x);
-                        if p32 {
-                            hi = top_of(&top, x).saturating_add(k_of(k));
-                        }
+                        hi = top_of(&top, x).saturating_add(k_of(k));
                         off(w, w.1.checked_add(k_of(k)))
                     } else if let Some((_, k)) = iconst_of(f, x) {
                         let w = get(&walk, y);
-                        if p32 {
-                            hi = top_of(&top, y).saturating_add(k_of(k));
-                        }
+                        hi = top_of(&top, y).saturating_add(k_of(k));
                         off(w, w.1.checked_add(k_of(k)))
                     } else {
                         let small = small.get_or_insert_with(&compute_small);
@@ -413,9 +415,7 @@ fn lower_bounds(f: &Function, rpo: &[Block]) -> LowerBounds {
                         match base {
                             Some(base) => {
                                 let w = get(&walk, base);
-                                if p32 {
-                                    hi = top_of(&top, base).saturating_add(NONNEG_32);
-                                }
+                                hi = top_of(&top, base).saturating_add(nonneg_hi);
                                 (w.0, w.1, false)
                             }
                             None => (r, 0, true),
@@ -426,9 +426,7 @@ fn lower_bounds(f: &Function, rpo: &[Block]) -> LowerBounds {
                     Some((_, k)) => {
                         let x = f.resolve(x);
                         let w = get(&walk, x);
-                        if p32 {
-                            hi = top_of(&top, x).saturating_sub(k_of(k));
-                        }
+                        hi = top_of(&top, x).saturating_sub(k_of(k));
                         off(w, w.1.checked_sub(k_of(k)))
                     }
                     None => (r, 0, true),
@@ -439,29 +437,26 @@ fn lower_bounds(f: &Function, rpo: &[Block]) -> LowerBounds {
                 }
                 _ => (r, 0, true),
             };
-            if p32 {
-                // Every offset from the root stays within the window.
-                if w.0 == r || w.1 < -MAX_SPAN_32 || hi > MAX_SPAN_32 || hi < w.1 {
-                    walk[r.index()] = (r, 0, true);
-                    top[r.index()] = 0;
-                } else {
-                    walk[r.index()] = w;
-                    top[r.index()] = hi;
-                }
-                continue;
+            // Every offset from the root stays within the non-wrapping window.
+            if w.0 == r || w.1 < -max_off || w.1 > max_off || hi > max_hi || hi < w.1 {
+                walk[r.index()] = (r, 0, true);
+                top[r.index()] = 0;
+            } else {
+                walk[r.index()] = w;
+                top[r.index()] = hi;
             }
-            walk[r.index()] = w;
         }
     }
     // A pointer that only moves up in a loop can wrap around 32 bits.
     if p32 {
         return LowerBounds { walk, iv: rustc_hash::FxHashMap::default(), slots };
     }
-    // Induction pointers: every incoming value is the param itself plus a
-    // non-negative amount, or at least one common root (defined in a block
-    // that strictly dominates the param's) plus a constant, possibly
-    // through a sibling param already known to be such a pointer (rounds,
-    // so that only established facts are used).
+    // Induction pointers: every incoming value is either the param itself plus
+    // a small exact constant step (0..=MAX_IV_STEP, so it cannot wrap around
+    // 2^64 back below its start), or at least one common root (defined in a
+    // block that strictly dominates the param's) plus an offset within
+    // [-MAX_SPAN, MAX_SPAN], possibly through a sibling param already known to
+    // be such a pointer (rounds, so that only established facts are used).
     let mut iv: rustc_hash::FxHashMap<Value, (Value, i64)> = rustc_hash::FxHashMap::default();
     let mut ana = None;
     for _ in 0..3 {
@@ -474,16 +469,16 @@ fn lower_bounds(f: &Function, rpo: &[Block]) -> LowerBounds {
             let mut lo = i64::MAX;
             let mut ok = true;
             for &a in args {
-                let (mut r, mut o, _) = get(&walk, a);
+                let (mut r, mut o, exact) = get(&walk, a);
                 if r == p {
-                    ok &= o >= 0;
+                    ok &= exact && (0..=MAX_IV_STEP).contains(&o);
                     continue;
                 }
                 // Through a sibling (a param of the same block): a root
                 // defined outside stays, so that accesses based on it
                 // directly compare exactly.
                 if let Some(&(r2, lo2)) = iv.get(&r).filter(|_| defb[r.index()] == defb[p.index()]) {
-                    match lo2.checked_add(o) {
+                    match lo2.checked_add(o).filter(|x| (-MAX_SPAN..=MAX_SPAN).contains(x)) {
                         Some(x) => (r, o) = (r2, x),
                         None => ok = false,
                     }
@@ -498,7 +493,7 @@ fn lower_bounds(f: &Function, rpo: &[Block]) -> LowerBounds {
                 lo = lo.min(o);
             }
             let Some(root) = root else { continue };
-            if !ok {
+            if !ok || !(-MAX_SPAN..=MAX_SPAN).contains(&lo) {
                 continue;
             }
             let (pb, rb) = (defb[p.index()], defb[root.index()]);
@@ -994,6 +989,9 @@ impl RootWalk {
 /// (if any) in [`TaintWalk::finish`].
 struct TaintWalk<'a> {
     cx: Option<&'a crate::PassCtx<'a>>,
+    entry: Block,
+    root: &'a [u32],
+    root_bit: &'a [(u32, u32)],
     taint: Vec<u32>,
     seen: Vec<bool>,
     /// Per block: `noalias` params that may have been captured before entry.
@@ -1002,42 +1000,137 @@ struct TaintWalk<'a> {
     cur_cap: u32,
     /// Union of all captures seen anywhere in the function.
     any_captured: u32,
+    /// `noalias` params leaked into control flow or non-safe comparisons.
+    leaked: u32,
     again: bool,
 }
 
 impl<'a> TaintWalk<'a> {
-    /// `Err` holds the result when there is no walk to make.
-    fn new(
+    #[inline]
+    fn root_noalias_bit(&self, v: Value) -> u32 {
+        let rv = self.root.get(v.index()).copied().unwrap_or(ROOT_NONE);
+        if rv < ROOT_SLOT_BASE {
+            self.root_bit.iter().find(|x| x.0 == rv).map_or(0, |x| x.1)
+        } else {
+            0
+        }
+    }
+
+    #[inline]
+    fn is_unmodified_noalias_param<const RESOLVED: bool>(&self, f: &Function, mut v: Value, tv: u32) -> bool {
+        if tv == 0 {
+            return false;
+        }
+        v = res::<RESOLVED>(f, v);
+        let mut steps = 0;
+        while steps < 8 {
+            match f.values[v.index()].def {
+                ValueDef::Param(b, idx) if b == self.entry => {
+                    return self.root_bit.iter().find(|x| x.0 == u32::from(idx)).is_some_and(|&(_, bit)| bit == tv);
+                }
+                ValueDef::Result(i, _) => {
+                    if let InstData::Unary { op: UnaryOp::NonNull, arg, .. } = f.insts[i.index()] {
+                        v = res::<RESOLVED>(f, arg);
+                        steps += 1;
+                    } else {
+                        return false;
+                    }
+                }
+                _ => return false,
+            }
+        }
+        false
+    }
+
+    #[inline]
+    fn icmp_leak<const RESOLVED: bool>(&self, f: &Function, cc: IntCC, x: Value, y: Value, tx: u32, ty: u32) -> u32 {
+        let tab = tx | ty;
+        if tab == 0 {
+            return 0;
+        }
+        if matches!(cc, IntCC::Eq | IntCC::Ne) {
+            let is_zero = |v: Value| iconst_of(f, v).is_some_and(|(_, k)| k == 0);
+            let mut safe = 0u32;
+            let (rx, ry) = (self.root_noalias_bit(x), self.root_noalias_bit(y));
+            if rx != 0 && rx == ry {
+                safe |= rx;
+            }
+            if ty == 0 && is_zero(y) && self.is_unmodified_noalias_param::<RESOLVED>(f, x, tx) {
+                safe |= tx;
+            }
+            if tx == 0 && is_zero(x) && self.is_unmodified_noalias_param::<RESOLVED>(f, y, ty) {
+                safe |= ty;
+            }
+            tab & !safe
+        } else {
+            tab
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn compute<const RESOLVED: bool>(
         f: &Function,
         rpo: &[Block],
         cx: Option<&'a crate::PassCtx<'a>>,
+        root: &'a [u32],
+        root_bit: &'a [(u32, u32)],
         mut taint: Vec<u32>,
         mut seen: Vec<bool>,
         mut entry_cap: Vec<u32>,
-    ) -> Result<TaintWalk<'a>, TaintWalkResult> {
+    ) -> TaintWalkResult {
         let Some(&entry) = rpo.first() else {
             taint.clear();
-            return Err((taint, u32::MAX, Vec::new(), seen, entry_cap));
+            return (taint, u32::MAX, u32::MAX, Vec::new(), seen, entry_cap);
         };
         let params = f.block_params(entry);
         taint.clear();
         taint.resize(f.values.len(), 0u32);
         let mut active = 0u32;
-        for (k, &i) in f.noalias_args.iter().enumerate().take(32) {
+        for &(i, bit) in root_bit {
             if let Some(&p) = params.get(i as usize) {
-                taint[p.index()] |= 1 << k;
-                active |= 1 << k;
+                taint[p.index()] |= bit;
+                active |= bit;
             }
         }
         if active == 0 {
             taint.clear();
-            return Err((taint, u32::MAX, Vec::new(), seen, entry_cap));
+            return (taint, u32::MAX, u32::MAX, Vec::new(), seen, entry_cap);
         }
         seen.clear();
         seen.resize(f.blocks.len(), false);
         entry_cap.clear();
         entry_cap.resize(f.blocks.len(), 0u32);
-        Ok(TaintWalk { cx, taint, seen, entry_cap, cur_cap: 0, any_captured: 0, again: false })
+        let mut w = TaintWalk {
+            cx,
+            entry,
+            root,
+            root_bit,
+            taint,
+            seen,
+            entry_cap,
+            cur_cap: 0,
+            any_captured: 0,
+            leaked: 0,
+            again: false,
+        };
+        for round in 0.. {
+            if round == 16 {
+                return (Vec::new(), u32::MAX, u32::MAX, Vec::new(), w.seen, w.entry_cap);
+            }
+            w.again = false;
+            w.seen.fill(false);
+            for &b in rpo {
+                w.block_start(b);
+                for &i in f.block_insts(b) {
+                    w.inst::<RESOLVED>(f, i, f.inst(i));
+                }
+            }
+            if !w.again {
+                break;
+            }
+        }
+        let call_cap = if w.any_captured != 0 { w.collect_call_caps::<RESOLVED>(f, rpo) } else { Vec::new() };
+        (w.taint, w.any_captured, w.leaked, call_cap, w.seen, w.entry_cap)
     }
 
     #[inline(always)]
@@ -1049,8 +1142,6 @@ impl<'a> TaintWalk<'a> {
     #[inline(always)]
     fn inst<const RESOLVED: bool>(&mut self, f: &Function, i: Inst, d: &InstData) {
         let cx = self.cx;
-        let taint = &mut self.taint;
-        let cur = &mut self.cur_cap;
         let t = |taint: &[u32], v: Value| taint[res::<RESOLVED>(f, v).index()];
         match *d {
             InstData::Iconst { .. }
@@ -1062,38 +1153,77 @@ impl<'a> TaintWalk<'a> {
             | InstData::VariadicStart
             | InstData::Fence { .. }
             | InstData::Trap { .. }
-            | InstData::Icmp { .. }
-            | InstData::Fcmp { .. }
             | InstData::Return { .. } => {}
-            InstData::Load { .. } | InstData::AtomicLoad { .. } | InstData::LandingPad => {
-                if *cur != 0 {
-                    taint[f.first_result(i).index()] |= *cur;
+            InstData::Icmp { cc, args: [x, y] } => {
+                let (xr, yr) = (res::<RESOLVED>(f, x), res::<RESOLVED>(f, y));
+                let (tx, ty) = (self.taint[xr.index()], self.taint[yr.index()]);
+                let cap = self.icmp_leak::<RESOLVED>(f, cc, xr, yr, tx, ty);
+                if cap != 0 {
+                    self.cur_cap |= cap;
+                    self.any_captured |= cap;
+                    self.leaked |= cap;
+                    self.taint[f.first_result(i).index()] |= cap;
                 }
             }
-            InstData::Store { value, .. } | InstData::AtomicStore { value, .. } => {
-                *cur |= t(taint, value);
-                self.any_captured |= *cur;
-            }
-            InstData::AtomicRmw { value, .. } => {
-                *cur |= t(taint, value);
-                self.any_captured |= *cur;
-                if *cur != 0 {
-                    taint[f.first_result(i).index()] |= *cur;
+            InstData::Fcmp { args: [x, y], .. } => {
+                let cap = t(&self.taint, x) | t(&self.taint, y);
+                if cap != 0 {
+                    self.cur_cap |= cap;
+                    self.any_captured |= cap;
+                    self.leaked |= cap;
+                    self.taint[f.first_result(i).index()] |= cap;
                 }
             }
-            InstData::AtomicCas { expected, replacement, .. } => {
-                *cur |= t(taint, expected) | t(taint, replacement);
-                self.any_captured |= *cur;
-                if *cur != 0 {
-                    taint[f.first_result(i).index()] |= *cur;
+            InstData::Load { addr, .. } | InstData::AtomicLoad { addr, .. } => {
+                let ar = res::<RESOLVED>(f, addr);
+                let extra = self.taint[ar.index()] & !self.root_noalias_bit(ar);
+                if extra != 0 {
+                    self.cur_cap |= extra;
+                    self.any_captured |= extra;
+                }
+                let ta = self.cur_cap | extra;
+                if ta != 0 {
+                    self.taint[f.first_result(i).index()] |= ta;
                 }
             }
-            InstData::MemOp { kind, args: [_, src, len] } => {
-                *cur |= t(taint, len);
+            InstData::LandingPad => {
+                if self.cur_cap != 0 {
+                    self.taint[f.first_result(i).index()] |= self.cur_cap;
+                }
+            }
+            InstData::Store { value, addr, .. } | InstData::AtomicStore { value, addr, .. } => {
+                let ar = res::<RESOLVED>(f, addr);
+                self.cur_cap |= t(&self.taint, value) | (self.taint[ar.index()] & !self.root_noalias_bit(ar));
+                self.any_captured |= self.cur_cap;
+            }
+            InstData::AtomicRmw { value, addr, .. } => {
+                let ar = res::<RESOLVED>(f, addr);
+                self.cur_cap |= t(&self.taint, value) | (self.taint[ar.index()] & !self.root_noalias_bit(ar));
+                self.any_captured |= self.cur_cap;
+                if self.cur_cap != 0 {
+                    self.taint[f.first_result(i).index()] |= self.cur_cap;
+                }
+            }
+            InstData::AtomicCas { addr, expected, replacement, .. } => {
+                let ar = res::<RESOLVED>(f, addr);
+                self.cur_cap |= t(&self.taint, expected)
+                    | t(&self.taint, replacement)
+                    | (self.taint[ar.index()] & !self.root_noalias_bit(ar));
+                self.any_captured |= self.cur_cap;
+                if self.cur_cap != 0 {
+                    self.taint[f.first_result(i).index()] |= self.cur_cap;
+                }
+            }
+            InstData::MemOp { kind, args: [dst, src, len] } => {
+                let dr = res::<RESOLVED>(f, dst);
+                self.cur_cap |= t(&self.taint, len) | (self.taint[dr.index()] & !self.root_noalias_bit(dr));
                 if kind == MemOpKind::Set {
-                    *cur |= t(taint, src);
+                    self.cur_cap |= t(&self.taint, src);
+                } else {
+                    let sr = res::<RESOLVED>(f, src);
+                    self.cur_cap |= self.taint[sr.index()] & !self.root_noalias_bit(sr);
                 }
-                self.any_captured |= *cur;
+                self.any_captured |= self.cur_cap;
             }
             InstData::Call { callee, args } => {
                 // Nothing of this function runs after a call that neither
@@ -1102,39 +1232,66 @@ impl<'a> TaintWalk<'a> {
                 if !noreturn {
                     let s = cx.and_then(|c| crate::fnattr::summary_of(c, callee));
                     for (j, &a) in f.list(args).iter().enumerate() {
-                        if !s.is_some_and(|s| s.arg_nocapture(j)) {
-                            *cur |= t(taint, a);
+                        let ar = res::<RESOLVED>(f, a);
+                        let ta = self.taint[ar.index()];
+                        if ta != 0 {
+                            if !s.is_some_and(|s| s.arg_nocapture(j)) {
+                                self.cur_cap |= ta;
+                            } else {
+                                self.cur_cap |= ta & !self.root_noalias_bit(ar);
+                            }
                         }
                     }
-                    self.any_captured |= *cur;
-                    if *cur != 0 {
+                    self.any_captured |= self.cur_cap;
+                    if self.cur_cap != 0 {
                         for r in f.inst_results(i) {
-                            taint[r.index()] |= *cur;
+                            self.taint[r.index()] |= self.cur_cap;
                         }
                     }
                 }
             }
             InstData::CallIndirect { sig, callee, args } => {
                 let abi = crate::fnattr::abi_nocapture(&f.sigs[sig.index()]);
-                *cur |= t(taint, callee);
+                self.cur_cap |= t(&self.taint, callee);
                 for (j, &a) in f.list(args).iter().enumerate() {
-                    if j >= crate::fnattr::MAX_ARGS || abi >> j & 1 == 0 {
-                        *cur |= t(taint, a);
+                    let ar = res::<RESOLVED>(f, a);
+                    let ta = self.taint[ar.index()];
+                    if ta != 0 {
+                        if j >= crate::fnattr::MAX_ARGS || abi >> j & 1 == 0 {
+                            self.cur_cap |= ta;
+                        } else {
+                            self.cur_cap |= ta & !self.root_noalias_bit(ar);
+                        }
                     }
                 }
-                self.any_captured |= *cur;
-                if *cur != 0 {
+                self.any_captured |= self.cur_cap;
+                if self.cur_cap != 0 {
                     for r in f.inst_results(i) {
-                        taint[r.index()] |= *cur;
+                        self.taint[r.index()] |= self.cur_cap;
                     }
                 }
             }
             InstData::Jump { .. } | InstData::Brif { .. } | InstData::Switch { .. } | InstData::Invoke { .. } => {
-                if let InstData::Switch { arg, .. } = *d {
-                    *cur |= t(taint, arg);
-                    self.any_captured |= *cur;
+                match *d {
+                    InstData::Brif { cond, .. } => {
+                        let tc = t(&self.taint, cond);
+                        if tc != 0 && !self.is_unmodified_noalias_param::<RESOLVED>(f, cond, tc) {
+                            self.cur_cap |= tc;
+                            self.any_captured |= tc;
+                            self.leaked |= tc;
+                        }
+                    }
+                    InstData::Switch { arg, .. } => {
+                        let ta = t(&self.taint, arg);
+                        if ta != 0 {
+                            self.cur_cap |= ta;
+                            self.any_captured |= ta;
+                            self.leaked |= ta;
+                        }
+                    }
+                    _ => {}
                 }
-                let cur_val = *cur;
+                let cur_val = self.cur_cap;
                 f.for_each_dest(i, |bc| {
                     let bi = bc.block.index();
                     if cur_val & !self.entry_cap[bi] != 0 {
@@ -1143,10 +1300,10 @@ impl<'a> TaintWalk<'a> {
                     }
                     let ps = f.block_params(bc.block);
                     for (k, &a) in f.list(bc.args).iter().enumerate() {
-                        let ta = taint[res::<RESOLVED>(f, a).index()];
+                        let ta = self.taint[res::<RESOLVED>(f, a).index()];
                         let Some(&pv) = ps.get(k) else { continue };
-                        if ta & !taint[pv.index()] != 0 {
-                            taint[pv.index()] |= ta;
+                        if ta & !self.taint[pv.index()] != 0 {
+                            self.taint[pv.index()] |= ta;
                             // The uses of the param were already
                             // looked at: once more.
                             self.again |= self.seen[bi];
@@ -1155,36 +1312,48 @@ impl<'a> TaintWalk<'a> {
                 });
             }
             InstData::Unary { arg, .. } => {
-                let ta = taint[res::<RESOLVED>(f, arg).index()];
+                let ta = self.taint[res::<RESOLVED>(f, arg).index()];
                 if ta != 0 {
-                    taint[f.first_result(i).index()] |= ta;
+                    self.taint[f.first_result(i).index()] |= ta;
                 }
             }
-            InstData::Binary { args: [a, b], .. } => {
-                let ta = taint[res::<RESOLVED>(f, a).index()] | taint[res::<RESOLVED>(f, b).index()];
-                if ta != 0 {
-                    taint[f.first_result(i).index()] |= ta;
+            InstData::Binary { op, args: [a, b] } => {
+                let (ta, tb) = (self.taint[res::<RESOLVED>(f, a).index()], self.taint[res::<RESOLVED>(f, b).index()]);
+                if matches!(op, BinaryOp::Iadd | BinaryOp::Isub) && (ta & tb) != 0 {
+                    let both = ta & tb;
+                    self.cur_cap |= both;
+                    self.any_captured |= both;
+                }
+                let tab = ta | tb;
+                if tab != 0 {
+                    self.taint[f.first_result(i).index()] |= tab;
                 }
             }
             InstData::Select { cond, args: [a, b] } => {
-                let ta = taint[res::<RESOLVED>(f, cond).index()] | taint[res::<RESOLVED>(f, a).index()] | taint[res::<RESOLVED>(f, b).index()];
+                let tc = t(&self.taint, cond);
+                if tc != 0 && !self.is_unmodified_noalias_param::<RESOLVED>(f, cond, tc) {
+                    self.cur_cap |= tc;
+                    self.any_captured |= tc;
+                    self.leaked |= tc;
+                }
+                let ta = tc | self.taint[res::<RESOLVED>(f, a).index()] | self.taint[res::<RESOLVED>(f, b).index()];
                 if ta != 0 {
-                    taint[f.first_result(i).index()] |= ta;
+                    self.taint[f.first_result(i).index()] |= ta;
                 }
             }
             _ => {
                 if f.num_results(i) == 0 {
                     // Any other consumer (a return aside: nothing
                     // runs after it) is taken to keep the value.
-                    f.for_each_arg(i, |v| *cur |= taint[res::<RESOLVED>(f, v).index()]);
-                    self.any_captured |= *cur;
+                    f.for_each_arg(i, |v| self.cur_cap |= self.taint[res::<RESOLVED>(f, v).index()]);
+                    self.any_captured |= self.cur_cap;
                     return;
                 }
                 let mut ta = 0;
-                f.for_each_arg(i, |v| ta |= taint[res::<RESOLVED>(f, v).index()]);
+                f.for_each_arg(i, |v| ta |= self.taint[res::<RESOLVED>(f, v).index()]);
                 if ta != 0 {
                     for r in f.inst_results(i) {
-                        taint[r.index()] |= ta;
+                        self.taint[r.index()] |= ta;
                     }
                 }
             }
@@ -1202,16 +1371,42 @@ impl<'a> TaintWalk<'a> {
             let mut cur = self.entry_cap[b.index()];
             for &i in f.block_insts(b) {
                 match *f.inst(i) {
-                    InstData::Store { value, .. } | InstData::AtomicStore { value, .. } | InstData::AtomicRmw { value, .. } => {
-                        cur |= t(value);
+                    InstData::Icmp { cc, args: [x, y] } => {
+                        let (xr, yr) = (res::<RESOLVED>(f, x), res::<RESOLVED>(f, y));
+                        cur |= self.icmp_leak::<RESOLVED>(f, cc, xr, yr, taint[xr.index()], taint[yr.index()]);
                     }
-                    InstData::AtomicCas { expected, replacement, .. } => {
-                        cur |= t(expected) | t(replacement);
+                    InstData::Fcmp { args: [x, y], .. } => cur |= t(x) | t(y),
+                    InstData::Load { addr, .. } | InstData::AtomicLoad { addr, .. } => {
+                        let ar = res::<RESOLVED>(f, addr);
+                        cur |= taint[ar.index()] & !self.root_noalias_bit(ar);
                     }
-                    InstData::MemOp { kind, args: [_, src, len] } => {
-                        cur |= t(len);
+                    InstData::Binary { op: BinaryOp::Iadd | BinaryOp::Isub, args: [a, b] } => {
+                        cur |= t(a) & t(b);
+                    }
+                    InstData::Select { cond, .. } | InstData::Brif { cond, .. } => {
+                        let tc = t(cond);
+                        if tc != 0 && !self.is_unmodified_noalias_param::<RESOLVED>(f, cond, tc) {
+                            cur |= tc;
+                        }
+                    }
+                    InstData::Store { value, addr, .. }
+                    | InstData::AtomicStore { value, addr, .. }
+                    | InstData::AtomicRmw { value, addr, .. } => {
+                        let ar = res::<RESOLVED>(f, addr);
+                        cur |= t(value) | (taint[ar.index()] & !self.root_noalias_bit(ar));
+                    }
+                    InstData::AtomicCas { addr, expected, replacement, .. } => {
+                        let ar = res::<RESOLVED>(f, addr);
+                        cur |= t(expected) | t(replacement) | (taint[ar.index()] & !self.root_noalias_bit(ar));
+                    }
+                    InstData::MemOp { kind, args: [dst, src, len] } => {
+                        let dr = res::<RESOLVED>(f, dst);
+                        cur |= t(len) | (taint[dr.index()] & !self.root_noalias_bit(dr));
                         if kind == MemOpKind::Set {
                             cur |= t(src);
+                        } else {
+                            let sr = res::<RESOLVED>(f, src);
+                            cur |= taint[sr.index()] & !self.root_noalias_bit(sr);
                         }
                     }
                     InstData::Call { callee, args } => {
@@ -1220,8 +1415,14 @@ impl<'a> TaintWalk<'a> {
                         if !noreturn {
                             let s = cx.and_then(|c| crate::fnattr::summary_of(c, callee));
                             for (j, &a) in f.list(args).iter().enumerate() {
-                                if !s.is_some_and(|s| s.arg_nocapture(j)) {
-                                    cur |= t(a);
+                                let ar = res::<RESOLVED>(f, a);
+                                let ta = taint[ar.index()];
+                                if ta != 0 {
+                                    if !s.is_some_and(|s| s.arg_nocapture(j)) {
+                                        cur |= ta;
+                                    } else {
+                                        cur |= ta & !self.root_noalias_bit(ar);
+                                    }
                                 }
                             }
                         }
@@ -1231,8 +1432,14 @@ impl<'a> TaintWalk<'a> {
                         let abi = crate::fnattr::abi_nocapture(&f.sigs[sig.index()]);
                         cur |= t(callee);
                         for (j, &a) in f.list(args).iter().enumerate() {
-                            if j >= crate::fnattr::MAX_ARGS || abi >> j & 1 == 0 {
-                                cur |= t(a);
+                            let ar = res::<RESOLVED>(f, a);
+                            let ta = taint[ar.index()];
+                            if ta != 0 {
+                                if j >= crate::fnattr::MAX_ARGS || abi >> j & 1 == 0 {
+                                    cur |= ta;
+                                } else {
+                                    cur |= ta & !self.root_noalias_bit(ar);
+                                }
                             }
                         }
                     }
@@ -1249,12 +1456,7 @@ impl<'a> TaintWalk<'a> {
                             | InstData::LandingPad
                             | InstData::Fence { .. }
                             | InstData::Trap { .. }
-                            | InstData::Load { .. }
-                            | InstData::AtomicLoad { .. }
-                            | InstData::Icmp { .. }
-                            | InstData::Fcmp { .. }
                             | InstData::Jump { .. }
-                            | InstData::Brif { .. }
                             | InstData::Invoke { .. }
                             | InstData::Return { .. }
                     ) && f.num_results(i) == 0 =>
@@ -1268,33 +1470,9 @@ impl<'a> TaintWalk<'a> {
         call_cap.sort_unstable_by_key(|x| x.0);
         call_cap
     }
-
-    /// The rounds after the first one (made by the caller), and the result.
-    fn finish<const RESOLVED: bool>(mut self, f: &Function, rpo: &[Block]) -> TaintWalkResult {
-        for round in 0.. {
-            if round == 16 {
-                return (Vec::new(), u32::MAX, Vec::new(), self.seen, self.entry_cap);
-            }
-            if round > 0 {
-                self.again = false;
-                self.seen.fill(false);
-                for &b in rpo {
-                    self.block_start(b);
-                    for &i in f.block_insts(b) {
-                        self.inst::<RESOLVED>(f, i, f.inst(i));
-                    }
-                }
-            }
-            if !self.again {
-                break;
-            }
-        }
-        let call_cap = if self.any_captured != 0 { self.collect_call_caps::<RESOLVED>(f, rpo) } else { Vec::new() };
-        (self.taint, self.any_captured, call_cap, self.seen, self.entry_cap)
-    }
 }
 
-type TaintWalkResult = (Vec<u32>, u32, Vec<(Inst, u32)>, Vec<bool>, Vec<u32>);
+type TaintWalkResult = (Vec<u32>, u32, u32, Vec<(Inst, u32)>, Vec<bool>, Vec<u32>);
 
 type SlotFlowResult = (
     Vec<(StackSlot, u32)>,
@@ -1317,13 +1495,14 @@ fn sanitize_roots_with_taint<const RESOLVED: bool>(
     root: &mut Vec<u32>,
     taint: &[u32],
     root_bit: &[(u32, u32)],
+    noalias_leaked: u32,
     captured: &BitSet,
     slot_taint: &[u32],
     slot_cap_bit: &[(StackSlot, u32)],
     slot_leaked: u32,
-) {
+) -> bool {
     if root.is_empty() || (f.noalias_args.is_empty() && captured.is_empty()) {
-        return;
+        return false;
     }
     let bit_of = |r: u32| root_bit.iter().find(|x| x.0 == r).map_or(0, |x| x.1);
     let slot_bit_of = |s: StackSlot| {
@@ -1335,7 +1514,7 @@ fn sanitize_roots_with_taint<const RESOLVED: bool>(
         }
         if rv < ROOT_SLOT_BASE {
             let bit = bit_of(rv);
-            if bit == 0 {
+            if bit == 0 || noalias_leaked & bit != 0 {
                 return true;
             }
             taint.get(off.index()).is_none_or(|&t| t & bit != 0)
@@ -1384,7 +1563,7 @@ fn sanitize_roots_with_taint<const RESOLVED: bool>(
         }
     }
     if !mixed_any {
-        return;
+        return false;
     }
     let mut prop_converged = false;
     for _ in 0..8 {
@@ -1418,6 +1597,7 @@ fn sanitize_roots_with_taint<const RESOLVED: bool>(
     if !prop_converged {
         root.clear();
     }
+    true
 }
 
 /// Flow-sensitive capture analysis for captured local stack slots (up to 32).
@@ -1566,8 +1746,13 @@ fn compute_slot_flow<const RESOLVED: bool>(
                         if !noreturn {
                             let s = cx.and_then(|c| crate::fnattr::summary_of(c, callee));
                             for (j, &a) in f.list(args).iter().enumerate() {
-                                if !s.is_some_and(|s| s.arg_nocapture(j)) {
-                                    cur |= t(&slot_taint, a);
+                                let ta = t(&slot_taint, a);
+                                if ta != 0 {
+                                    if !s.is_some_and(|s| s.arg_nocapture(j)) {
+                                        cur |= ta;
+                                    } else {
+                                        cur |= ta & !root_slot_bit(a);
+                                    }
                                 }
                             }
                             if cur != 0 {
@@ -1581,8 +1766,13 @@ fn compute_slot_flow<const RESOLVED: bool>(
                         let abi = crate::fnattr::abi_nocapture(&f.sigs[sig.index()]);
                         cur |= t(&slot_taint, callee);
                         for (j, &a) in f.list(args).iter().enumerate() {
-                            if j >= crate::fnattr::MAX_ARGS || abi >> j & 1 == 0 {
-                                cur |= t(&slot_taint, a);
+                            let ta = t(&slot_taint, a);
+                            if ta != 0 {
+                                if j >= crate::fnattr::MAX_ARGS || abi >> j & 1 == 0 {
+                                    cur |= ta;
+                                } else {
+                                    cur |= ta & !root_slot_bit(a);
+                                }
                             }
                         }
                         if cur != 0 {
@@ -1729,8 +1919,13 @@ fn compute_slot_flow<const RESOLVED: bool>(
                     if !noreturn {
                         let s = cx.and_then(|c| crate::fnattr::summary_of(c, callee));
                         for (j, &a) in f.list(args).iter().enumerate() {
-                            if !s.is_some_and(|s| s.arg_nocapture(j)) {
-                                cur |= t(a);
+                            let ta = t(a);
+                            if ta != 0 {
+                                if !s.is_some_and(|s| s.arg_nocapture(j)) {
+                                    cur |= ta;
+                                } else {
+                                    cur |= ta & !root_slot_bit(a);
+                                }
                             }
                         }
                     }
@@ -1740,8 +1935,13 @@ fn compute_slot_flow<const RESOLVED: bool>(
                     let abi = crate::fnattr::abi_nocapture(&f.sigs[sig.index()]);
                     cur |= t(callee);
                     for (j, &a) in f.list(args).iter().enumerate() {
-                        if j >= crate::fnattr::MAX_ARGS || abi >> j & 1 == 0 {
-                            cur |= t(a);
+                        let ta = t(a);
+                        if ta != 0 {
+                            if j >= crate::fnattr::MAX_ARGS || abi >> j & 1 == 0 {
+                                cur |= ta;
+                            } else {
+                                cur |= ta & !root_slot_bit(a);
+                            }
                         }
                     }
                 }
@@ -2279,6 +2479,7 @@ pub struct AliasInfo {
     /// (see [`TaintWalk`]); the bit of a param is its position in `noalias_args`.
     taint: Vec<u32>,
     kept: u32,
+    leaked: u32,
     /// When `kept != 0`: sorted `(call_inst, pre_call_capture_mask)` for every
     /// reachable call instruction.
     call_cap: Vec<(Inst, u32)>,
@@ -2512,31 +2713,14 @@ impl AliasInfo {
     fn compute_lb<const RESOLVED: bool>(f: &Function, rpo: &[Block], cx: Option<&crate::PassCtx>, lb: bool) -> AliasInfo {
         let cx = cx.filter(|c| c.attrs.is_some());
         let mut scratch = ALIAS_SCRATCH.try_with(|s| std::mem::take(&mut *s.borrow_mut())).unwrap_or_default();
-        // The first walks of `slot_facts`, `RootWalk`, `TaintWalk` and
-        // `SpanWalk` are made as one: each instruction is read once.
+        // The first walks of `slot_facts`, `RootWalk`, and `SpanWalk` are made
+        // as one: each instruction is read once. `TaintWalk` runs after
+        // `RootWalk` finishes so it can distinguish clean pointer addresses and
+        // same-root equalities from bit-extraction / table-lookup leaks.
         let mut slots = SlotWalk::new(f, cx, std::mem::take(&mut scratch.slot_of));
         let slot_walk = slots.walks();
         let has_slots = slots.has_slots;
         let mut roots = RootWalk::new(f, std::mem::take(&mut scratch.root));
-        let mut taint = if f.noalias_args.is_empty() {
-            scratch.taint.clear();
-            Err((
-                std::mem::take(&mut scratch.taint),
-                u32::MAX,
-                Vec::new(),
-                std::mem::take(&mut scratch.taint_seen),
-                std::mem::take(&mut scratch.taint_entry_cap),
-            ))
-        } else {
-            TaintWalk::new(
-                f,
-                rpo,
-                cx,
-                std::mem::take(&mut scratch.taint),
-                std::mem::take(&mut scratch.taint_seen),
-                std::mem::take(&mut scratch.taint_entry_cap),
-            )
-        };
         let mut span = SpanWalk::new(
             f,
             rpo,
@@ -2547,7 +2731,7 @@ impl AliasInfo {
             std::mem::take(&mut scratch.joined_dirty),
         );
         let has_span_edges = !span.edges.is_empty();
-        if !has_slots && roots.is_err() && taint.is_err() {
+        if !has_slots && roots.is_err() {
             for &b in rpo {
                 if slot_walk {
                     slots.block_start(f, b);
@@ -2597,15 +2781,12 @@ impl AliasInfo {
                 if slot_walk {
                     slots.block_start(f, b);
                 }
-                if let Ok(t) = &mut taint {
-                    t.block_start(b);
-                }
                 if has_span_edges {
                     span.block_start(f, b);
                 }
                 for &i in f.block_insts(b) {
                     let d = f.inst(i);
-                    // Fast skip for instructions ignored by all four walks (except
+                    // Fast skip for instructions ignored by all three walks (except
                     // slot numbering when `seq` is active).
                     if matches!(
                         *d,
@@ -2618,6 +2799,9 @@ impl AliasInfo {
                             | InstData::Fence { .. }
                             | InstData::Trap { .. }
                             | InstData::Fcmp { .. }
+                            | InstData::Load { .. }
+                            | InstData::AtomicLoad { .. }
+                            | InstData::LandingPad
                     ) {
                         if slot_walk {
                             slots.n += 1;
@@ -2627,23 +2811,6 @@ impl AliasInfo {
                                     slots.seq[r.index()] = (n, b);
                                 }
                             }
-                        }
-                        continue;
-                    }
-                    if matches!(*d, InstData::Load { .. } | InstData::AtomicLoad { .. } | InstData::LandingPad) {
-                        if slot_walk {
-                            slots.n += 1;
-                            if !slots.seq.is_empty() {
-                                let n = slots.n;
-                                for r in f.inst_results(i) {
-                                    slots.seq[r.index()] = (n, b);
-                                }
-                            }
-                        }
-                        if let Ok(t) = &mut taint
-                            && t.cur_cap != 0
-                        {
-                            t.taint[f.first_result(i).index()] |= t.cur_cap;
                         }
                         continue;
                     }
@@ -2664,9 +2831,6 @@ impl AliasInfo {
                         )
                     {
                         r.inst::<RESOLVED>(f, i, d);
-                    }
-                    if let Ok(t) = &mut taint {
-                        t.inst::<RESOLVED>(f, i, d);
                     }
                     if matches!(*d, InstData::Binary { op: BinaryOp::Iadd | BinaryOp::Isub, .. } | InstData::Select { .. }) {
                         span.inst(f, i, d);
@@ -2715,12 +2879,31 @@ impl AliasInfo {
             Ok(w) => w.finish::<RESOLVED>(f, rpo),
             Err(root) => root,
         };
-        let (taint, kept, call_cap, mut taint_seen, taint_entry_cap) = match taint {
-            Ok(w) => w.finish::<RESOLVED>(f, rpo),
-            Err(r) => r,
-        };
         let root_bit: Vec<(u32, u32)> =
-            if taint.is_empty() { Vec::new() } else { f.noalias_args.iter().take(32).enumerate().map(|(k, &i)| (i, 1u32 << k)).collect() };
+            if f.noalias_args.is_empty() { Vec::new() } else { f.noalias_args.iter().take(32).enumerate().map(|(k, &i)| (i, 1u32 << k)).collect() };
+        let (mut taint, mut kept, mut leaked, mut call_cap, mut taint_seen, mut taint_entry_cap) = if root_bit.is_empty() {
+            scratch.taint.clear();
+            (
+                std::mem::take(&mut scratch.taint),
+                u32::MAX,
+                u32::MAX,
+                Vec::new(),
+                std::mem::take(&mut scratch.taint_seen),
+                std::mem::take(&mut scratch.taint_entry_cap),
+            )
+        } else {
+            TaintWalk::compute::<RESOLVED>(
+                f,
+                rpo,
+                cx,
+                &root,
+                &root_bit,
+                std::mem::take(&mut scratch.taint),
+                std::mem::take(&mut scratch.taint_seen),
+                std::mem::take(&mut scratch.taint_entry_cap),
+            )
+        };
+        let root_bit = if taint.is_empty() { Vec::new() } else { root_bit };
         let (slot_cap_bit, slot_taint, slot_leaked, slot_block_cap, slot_mid_cap, slot_call_cap, slot_entry_cap) = if !captured.is_empty() {
             compute_slot_flow::<RESOLVED>(
                 f,
@@ -2737,7 +2920,46 @@ impl AliasInfo {
             st.clear();
             (Vec::new(), st, 0, Vec::new(), Vec::new(), Vec::new(), std::mem::take(&mut scratch.slot_entry_cap))
         };
-        sanitize_roots_with_taint::<RESOLVED>(f, rpo, &mut root, &taint, &root_bit, &captured, &slot_taint, &slot_cap_bit, slot_leaked);
+        let mut root_changed = sanitize_roots_with_taint::<RESOLVED>(
+            f,
+            rpo,
+            &mut root,
+            &taint,
+            &root_bit,
+            leaked,
+            &captured,
+            &slot_taint,
+            &slot_cap_bit,
+            slot_leaked,
+        );
+        // If sanitizing disqualified any `noalias` root (e.g. `p + (p & mask)`),
+        // recompute `TaintWalk` so comparisons/accesses using that value are no
+        // longer treated as clean `noalias` roots.
+        let mut refine = 0;
+        while root_changed && !root_bit.is_empty() && !taint.is_empty() {
+            refine += 1;
+            if refine > 4 {
+                taint.clear();
+                kept = u32::MAX;
+                leaked = u32::MAX;
+                call_cap.clear();
+                break;
+            }
+            (taint, kept, leaked, call_cap, taint_seen, taint_entry_cap) =
+                TaintWalk::compute::<RESOLVED>(f, rpo, cx, &root, &root_bit, taint, taint_seen, taint_entry_cap);
+            root_changed = sanitize_roots_with_taint::<RESOLVED>(
+                f,
+                rpo,
+                &mut root,
+                &taint,
+                &root_bit,
+                leaked,
+                &captured,
+                &slot_taint,
+                &slot_cap_bit,
+                slot_leaked,
+            );
+        }
         let lb = if lb || crate::options().alias_lb_eager { lower_bounds(f, rpo) } else { LowerBounds::default() };
         let SpanWalk { spans, edges: span_edges, joined_state, joined_val, joined_dirty, .. } = span;
         scratch.taint_seen = taint_seen;
@@ -2767,6 +2989,7 @@ impl AliasInfo {
             root,
             taint,
             kept,
+            leaked,
             call_cap,
             root_bit,
             slot_cap_bit,
@@ -2841,12 +3064,16 @@ impl AliasInfo {
         let Some(&w) = self.lb.walk.get(v.index()) else { return false };
         let (r, o) = if w.0.is_valid() { (w.0, w.1) } else { (v, 0) };
         let (r, o) = match self.lb.iv.get(&r) {
-            Some(&(root, lo)) => (root, lo.saturating_add(o)),
+            Some(&(root, lo)) => match lo.checked_add(o) {
+                Some(sum) => (root, sum),
+                None => return false,
+            },
             None => (r, o),
         };
+        let max = max_span(self.ptr_32) as u64;
         self.lb.slots.get(&r).is_some_and(|&(rs, ro)| {
             rs == s
-                && (!self.ptr_32 || ro.unsigned_abs() <= MAX_SPAN_32 as u64)
+                && ro.unsigned_abs() <= max
                 && i128::from(ro) + i128::from(o) + i128::from(b.off) >= i128::from(a.off) + i128::from(a.size)
         })
     }
@@ -2931,11 +3158,11 @@ impl AliasInfo {
     /// `a` (based on `x`) and `b` (based on `y`) are apart by the lower
     /// bounds of [`lower_bounds`]: over a common root, one access is exact
     /// and the other one starts at or past its end.
-    /// With 32-bit addresses, both accesses are small enough for the lower
-    /// bounds to compare them (see [`lower_bounds`]).
+    /// Both accesses are within the non-wrapping window for the address width.
     fn lb_window(&self, a: &Loc, b: &Loc) -> bool {
-        let small = |l: &Loc| l.off.unsigned_abs() <= MAX_SPAN_32 as u64 && l.size <= MAX_SPAN_32 as u64;
-        !self.ptr_32 || (small(a) && small(b))
+        let max = max_span(self.ptr_32) as u64;
+        let small = |l: &Loc| l.off.unsigned_abs() <= max && l.size <= max;
+        small(a) && small(b)
     }
 
     fn lb_apart(&self, x: Value, a: &Loc, y: Value, b: &Loc) -> bool {
@@ -2951,8 +3178,10 @@ impl AliasInfo {
             if r != v {
                 c.push(w);
             }
-            if let Some(&(root, lo)) = self.lb.iv.get(&r) {
-                c.push((root, lo.saturating_add(o), false));
+            if let Some(&(root, lo)) = self.lb.iv.get(&r)
+                && let Some(sum) = lo.checked_add(o)
+            {
+                c.push((root, sum, false));
             }
             c
         };
@@ -3023,11 +3252,12 @@ impl AliasInfo {
     }
 
     /// `x` is cleanly based on a `noalias` param, and `y` is neither computed
-    /// from that param nor loaded/returned after a capture of it.
+    /// from that param nor loaded/returned after a capture of it (nor could its
+    /// bits have been reconstructed after a control-flow leak).
     #[inline]
     fn root_apart(&self, x: Value, y: Value) -> bool {
         let bit = self.private_root(x);
-        bit != 0 && self.taint.get(y.index()).is_some_and(|&t| t & bit == 0)
+        bit != 0 && self.leaked & bit == 0 && self.taint.get(y.index()).is_some_and(|&t| t & bit == 0)
     }
 
     /// Like [`Self::may_alias`], also using flow-sensitive pre-capture facts
@@ -4781,5 +5011,289 @@ block0:
                 assert_eq!(got.result, Ok(vec![Val::i64(2)]), "{label} {level:?}");
             }
         }
+    }
+
+    #[test]
+    fn wrapping_induction_pointer_and_large_offsets_do_not_prove_disjoint() {
+        use forge_interp::{Val, check_refines, run_outcome};
+
+        // Case 1: induction pointer starts at `base + 8` and steps by
+        // `0x7fff_ffff_ffff_fffc` so on iteration 2 `p == base (mod 2^64)`.
+        // `*p = 99` aliases `*base` and the sum must be 1 + 1 + 99 + 99 = 200.
+        let wrap_iv = r#"
+func @bug_alias_lb(i64) -> i64 local {
+  deref_args 0 16
+  noalias_args 0
+block0(base: i64):
+  k8 = iconst.i64 8
+  p0 = iadd base, k8
+  z = iconst.i64 0
+  i0 = iconst.i32 0
+  jump block1(i0, z, p0)
+block1(i: i32, sum: i64, p: i64):
+  k4 = iconst.i32 4
+  cond = icmp ult i, k4
+  brif cond, block4, block5
+block4:
+  k1 = iconst.i32 1
+  ni = iadd i, k1
+  k2 = iconst.i32 2
+  is2 = icmp eq i, k2
+  brif is2, block2, block3
+block2:
+  k99 = iconst.i64 99
+  store notrap k99, p
+  jump block3
+block3:
+  v = load.i64 notrap base
+  nsum = iadd sum, v
+  step = iconst.i64 9223372036854775804
+  np = iadd p, step
+  jump block1(ni, nsum, np)
+block5:
+  return sum
+}
+func @main() -> i64 export {
+  ss0 = slot 16 align 8
+block0:
+  a = stack_addr ss0
+  k1 = iconst.i64 1
+  k2 = iconst.i64 2
+  store k1, a
+  store k2, a+8
+  r = call @bug_alias_lb(a)
+  return r
+}
+"#;
+        let orig = forge_ir::parse::parse_module(wrap_iv).unwrap();
+        forge_ir::verify::verify_module(&orig).unwrap();
+        let f_id = orig.decls.func_by_name("bug_alias_lb").unwrap();
+        let main_id = orig.decls.func_by_name("main").unwrap();
+        let f = orig.body(f_id).unwrap();
+        let cx = crate::PassCtx { decls: &orig.decls, level: crate::OptLevel::O3, attrs: None };
+        let a = AliasInfo::compute_with_lower_bounds(f, &cx);
+        let locs: Vec<Loc> = f
+            .layout_insts()
+            .filter_map(|(_, i)| match *f.inst(i) {
+                InstData::Load { ty, addr, offset, .. } => Some(loc(f, addr, i64::from(offset), u64::from(ty.bytes()))),
+                InstData::Store { value, addr, offset, .. } => Some(loc(f, addr, i64::from(offset), u64::from(f.value_type(value).bytes()))),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(locs.len(), 2);
+        assert!(a.may_alias(&locs[0], &locs[1]), "wrapping induction step must alias base");
+
+        let base = run_outcome(&orig, main_id, &[], 50_000);
+        assert_eq!(base.result, Ok(vec![Val::i64(200)]));
+        for level in [crate::OptLevel::O2, crate::OptLevel::O3] {
+            let mut m = orig.clone();
+            crate::optimize_module(&mut m, level);
+            forge_ir::verify::verify_module(&m).unwrap();
+            let got = run_outcome(&m, main_id, &[], 50_000);
+            check_refines(&base, &got).unwrap_or_else(|e| panic!("{level:?}: {e}\n{m}"));
+            assert_eq!(got.result, Ok(vec![Val::i64(200)]), "{level:?}");
+        }
+
+        // Case 2: large positive constant steps (`1 << 32`, `1 << 40`) and
+        // dynamic non-negative steps (`uext(u32) << 7`) must not form `iv`.
+        for step_ir in [
+            "step = iconst.i64 4294967296\n  np = iadd p, step",
+            "step = iconst.i64 1099511627776\n  np = iadd p, step",
+            "u = uext.i64 i\n  k7 = iconst.i64 7\n  step = ishl u, k7\n  np = iadd p, step",
+        ] {
+            let src = wrap_iv.replace("step = iconst.i64 9223372036854775804\n  np = iadd p, step", step_ir);
+            let m = forge_ir::parse::parse_module(&src).unwrap();
+            let f = m.body(m.decls.func_by_name("bug_alias_lb").unwrap()).unwrap();
+            let cx = crate::PassCtx { decls: &m.decls, level: crate::OptLevel::O3, attrs: None };
+            let a = AliasInfo::compute_with_lower_bounds(f, &cx);
+            let locs: Vec<Loc> = f
+                .layout_insts()
+                .filter_map(|(_, i)| match *f.inst(i) {
+                    InstData::Load { ty, addr, offset, .. } => Some(loc(f, addr, i64::from(offset), u64::from(ty.bytes()))),
+                    InstData::Store { value, addr, offset, .. } => Some(loc(f, addr, i64::from(offset), u64::from(f.value_type(value).bytes()))),
+                    _ => None,
+                })
+                .collect();
+            assert!(a.may_alias(&locs[0], &locs[1]), "step must alias:\n{step_ir}");
+        }
+
+        // Case 3: non-loop 64-bit wrapping offset chain
+        // `base + (2^63 - 8) + uext(16u32) + (2^63 - 8) == base (mod 2^64)`.
+        let wrap_nonloop = r#"
+func @f(i64, i32) -> i64 export {
+block0(base: i64, idx: i32):
+  big = iconst.i64 9223372036854775800
+  q1 = iadd base, big
+  u = uext.i64 idx
+  q2 = iadd q1, u
+  b = iadd q2, big
+  x = load.i64 base
+  store x, b
+  return x
+}
+"#;
+        let m = forge_ir::parse::parse_module(wrap_nonloop).unwrap();
+        let f = m.body(m.decls.func_by_name("f").unwrap()).unwrap();
+        let ana = crate::util::analyses_rpo(f);
+        let a = AliasInfo::compute_lb::<false>(f, ana.rpo(), None, true);
+        let locs: Vec<Loc> = f
+            .layout_insts()
+            .filter_map(|(_, i)| match *f.inst(i) {
+                InstData::Load { ty, addr, offset, .. } => Some(loc(f, addr, i64::from(offset), u64::from(ty.bytes()))),
+                InstData::Store { value, addr, offset, .. } => Some(loc(f, addr, i64::from(offset), u64::from(f.value_type(value).bytes()))),
+                _ => None,
+            })
+            .collect();
+        assert!(a.may_alias(&locs[0], &locs[1]), "non-loop 64-bit wrapping chain must alias");
+
+        // Case 4 (positive): a small constant step (e.g. 8 or 64) starting at
+        // `base + 8` still proves disjoint from `*base`.
+        for step in [8i64, 64] {
+            let src = wrap_iv.replace("9223372036854775804", &step.to_string());
+            let m = forge_ir::parse::parse_module(&src).unwrap();
+            let f = m.body(m.decls.func_by_name("bug_alias_lb").unwrap()).unwrap();
+            let cx = crate::PassCtx { decls: &m.decls, level: crate::OptLevel::O3, attrs: None };
+            let a = AliasInfo::compute_with_lower_bounds(f, &cx);
+            let locs: Vec<Loc> = f
+                .layout_insts()
+                .filter_map(|(_, i)| match *f.inst(i) {
+                    InstData::Load { ty, addr, offset, .. } => Some(loc(f, addr, i64::from(offset), u64::from(ty.bytes()))),
+                    InstData::Store { value, addr, offset, .. } => Some(loc(f, addr, i64::from(offset), u64::from(f.value_type(value).bytes()))),
+                    _ => None,
+                })
+                .collect();
+            assert!(!a.may_alias(&locs[0], &locs[1]), "small constant step {step} should stay disjoint");
+        }
+    }
+
+    #[test]
+    fn noalias_control_flow_and_table_leaks_alias_reconstructed_pointer() {
+        use forge_interp::{Val, check_refines, run_outcome};
+
+        // Reconstruct a `noalias` parameter bit-by-bit via `band` + `brif`
+        // (and `icmp ne 0` + `brif`), write 99 through the reconstructed
+        // pointer, and reload `*p`. Must alias and return 99 at O2/O3.
+        for use_icmp in [false, true] {
+            let branch = if use_icmp {
+                "  bit = band p, mask\n  nz = icmp ne bit, z\n  brif nz, block3, block4(acc)"
+            } else {
+                "  bit = band p, mask\n  brif bit, block3, block4(acc)"
+            };
+            let src = format!(r#"
+func @f(i64) -> i64 local {{
+  noalias_args 0
+block0(p: i64):
+  k10 = iconst.i64 10
+  store k10, p
+  z = iconst.i64 0
+  k64 = iconst.i64 64
+  k1 = iconst.i64 1
+  jump block1(z, z)
+block1(i: i64, acc: i64):
+  done = icmp uge i, k64
+  brif done, block5, block2
+block2:
+  mask = ishl k1, i
+{branch}
+block3:
+  nacc = bor acc, mask
+  jump block4(nacc)
+block4(acc2: i64):
+  ni = iadd i, k1
+  jump block1(ni, acc2)
+block5:
+  k99 = iconst.i64 99
+  store k99, acc
+  r = load.i64 p
+  return r
+}}
+func @main() -> i64 export {{
+  ss0 = slot 8 align 8
+block0:
+  p = stack_addr ss0
+  r = call @f(p)
+  return r
+}}
+"#);
+            let orig = forge_ir::parse::parse_module(&src).unwrap();
+            forge_ir::verify::verify_module(&orig).unwrap();
+            let main_id = orig.decls.func_by_name("main").unwrap();
+            let base = run_outcome(&orig, main_id, &[], 50_000);
+            assert_eq!(base.result, Ok(vec![Val::i64(99)]));
+            for level in [crate::OptLevel::O2, crate::OptLevel::O3] {
+                let mut m = orig.clone();
+                crate::optimize_module(&mut m, level);
+                forge_ir::verify::verify_module(&m).unwrap();
+                let got = run_outcome(&m, main_id, &[], 50_000);
+                check_refines(&base, &got).unwrap_or_else(|e| panic!("use_icmp={use_icmp} {level:?}: {e}\n{m}"));
+                assert_eq!(got.result, Ok(vec![Val::i64(99)]));
+            }
+        }
+
+        // Table-lookup laundering of a `noalias` parameter: `load TABLE[(p & 1) << 3]`.
+        let table_src = r#"
+data @tbl local rodata align 8 = "\00\00\00\00\00\00\00\00\01\00\00\00\00\00\00\00"
+func @f(i64) -> i64 export {
+  noalias_args 0
+block0(p: i64):
+  k1 = iconst.i64 1
+  k3 = iconst.i64 3
+  b = band p, k1
+  off = ishl b, k3
+  tbl = symbol_addr @tbl
+  addr = iadd tbl, off
+  q = load.i64 addr
+  v = load.i64 p
+  store v, q
+  return v
+}
+"#;
+        let m = forge_ir::parse::parse_module(table_src).unwrap();
+        let f = m.body(m.decls.func_by_name("f").unwrap()).unwrap();
+        let a = AliasInfo::compute(f);
+        let locs: Vec<Loc> = f
+            .layout_insts()
+            .filter_map(|(_, i)| match *f.inst(i) {
+                InstData::Load { ty, addr, offset, .. } => Some(loc(f, addr, i64::from(offset), u64::from(ty.bytes()))),
+                InstData::Store { value, addr, offset, .. } => Some(loc(f, addr, i64::from(offset), u64::from(f.value_type(value).bytes()))),
+                _ => None,
+            })
+            .collect();
+        // locs[1] is `load p`, locs[2] is `store v, q`.
+        assert!(a.may_alias(&locs[1], &locs[2]), "table-laundered noalias address must alias");
+
+        // Positive: a direct null check and a same-root equality compare on a
+        // `noalias` parameter keep it disjoint from an unrelated pointer.
+        let safe_src = r#"
+func @f(i64, i64, i64) -> i64 export {
+  noalias_args 0
+block0(p: i64, n: i64, other: i64):
+  z = iconst.i64 0
+  nn = icmp ne p, z
+  brif nn, block1, block3
+block1:
+  end = iadd p, n
+  ne = icmp ne p, end
+  brif ne, block2, block3
+block2:
+  v = load.i64 p
+  store v, other
+  return v
+block3:
+  return z
+}
+"#;
+        let m = forge_ir::parse::parse_module(safe_src).unwrap();
+        let f = m.body(m.decls.func_by_name("f").unwrap()).unwrap();
+        let a = AliasInfo::compute(f);
+        let locs: Vec<Loc> = f
+            .layout_insts()
+            .filter_map(|(_, i)| match *f.inst(i) {
+                InstData::Load { ty, addr, offset, .. } => Some(loc(f, addr, i64::from(offset), u64::from(ty.bytes()))),
+                InstData::Store { value, addr, offset, .. } => Some(loc(f, addr, i64::from(offset), u64::from(f.value_type(value).bytes()))),
+                _ => None,
+            })
+            .collect();
+        assert!(!a.may_alias(&locs[0], &locs[1]), "null check and same-root eq compare must keep noalias disjoint");
     }
 }

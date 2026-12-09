@@ -61,8 +61,120 @@ fn repeat_union_bytes(k: u8) -> u32 {
     first + cells.iter().map(|c| unsafe { c.assume_init_ref().load(Ordering::Relaxed) } as u32).sum::<u32>()
 }
 
+// Wrapping pointer induction arithmetic can wrap back to `base` modulo 2^N:
+// `base + 8 + 2 * ((usize::MAX >> 1) - 3) == base`.
+#[inline(never)]
+fn wrapping_induction_alias(arr: &mut [u64; 2]) -> u64 {
+    let base = arr.as_mut_ptr();
+    let mut p = unsafe { base.add(1) };
+    let mut sum = 0u64;
+    let step = (usize::MAX >> 1) - 3;
+    for i in 0..4u32 {
+        if i == 2 {
+            unsafe { *p = 99; }
+        }
+        sum += unsafe { *base };
+        p = p.wrapping_byte_add(step);
+    }
+    sum
+}
+
+// Bit-by-bit address reconstruction via control flow, comparisons, and table
+// lookups captures the pointer parameter (must not be marked `nocapture`).
+#[inline(never)]
+fn expose_bits(p: *mut u64) -> usize {
+    let x = p.expose_provenance();
+    let mut out = 0usize;
+    for b in 0..usize::BITS {
+        if (x & (1usize << b)) != 0 {
+            out |= 1usize << b;
+        }
+    }
+    out
+}
+
+#[inline(never)]
+fn expose_bsearch(p: *mut u64) -> usize {
+    let x = p.expose_provenance();
+    let mut lo = 0usize;
+    let mut hi = usize::MAX;
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if x > mid {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    lo
+}
+
+static BIT_TABLE: [usize; 2] = [0, 1];
+#[inline(never)]
+fn expose_table(p: *mut u64) -> usize {
+    let x = p.expose_provenance();
+    let mut out = 0usize;
+    for b in 0..usize::BITS {
+        let bit = BIT_TABLE[(x >> b) & 1];
+        out |= bit << b;
+    }
+    out
+}
+
+#[inline(never)]
+fn exposed_store_bits() -> u64 {
+    let mut x = 10u64;
+    let addr = expose_bits(&mut x as *mut u64);
+    let q = std::ptr::with_exposed_provenance_mut::<u64>(addr);
+    unsafe { *q = 99; }
+    x
+}
+
+#[inline(never)]
+fn exposed_store_bsearch() -> u64 {
+    let mut x = 10u64;
+    let addr = expose_bsearch(&mut x as *mut u64);
+    let q = std::ptr::with_exposed_provenance_mut::<u64>(addr);
+    unsafe { *q = 99; }
+    x
+}
+
+#[inline(never)]
+fn exposed_store_table() -> u64 {
+    let mut x = 10u64;
+    let addr = expose_table(&mut x as *mut u64);
+    let q = std::ptr::with_exposed_provenance_mut::<u64>(addr);
+    unsafe { *q = 99; }
+    x
+}
+
+#[inline(never)]
+fn inline_noalias_exposed_store(p: &mut u64) -> u64 {
+    *p = 10;
+    let x = (p as *mut u64).expose_provenance();
+    let mut out = 0usize;
+    for b in 0..usize::BITS {
+        if (x & (1usize << b)) != 0 {
+            out |= 1usize << b;
+        }
+    }
+    let q = std::ptr::with_exposed_provenance_mut::<u64>(out);
+    unsafe { *q = 99; }
+    *p
+}
+
 fn main() {
     println!("repeat: {}", repeat_union_bytes(black_box(7)));
+    let mut pair = black_box([1u64, 2u64]);
+    println!("wrap_iv: {}", wrapping_induction_alias(&mut pair));
+    let mut cell = black_box(0u64);
+    println!(
+        "exposed: {} {} {} {}",
+        exposed_store_bits(),
+        exposed_store_bsearch(),
+        exposed_store_table(),
+        inline_noalias_exposed_store(&mut cell),
+    );
     let xs: Vec<u32> = (0..100).collect();
     let e = (3u64, 5u64);
     println!("optional: {} {}", sum_with_optional(black_box(&xs), black_box(None)), sum_with_optional(black_box(&xs), black_box(Some(&e))));

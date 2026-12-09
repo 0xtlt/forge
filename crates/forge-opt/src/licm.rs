@@ -46,6 +46,79 @@ fn hoistable(f: &Function, d: &InstData) -> bool {
     }
 }
 
+/// True if executing `d` is guaranteed to transfer control normally to the next
+/// instruction without trapping, unwinding, diverging, or synchronizing.
+fn transfer_safe_inst(f: &Function, cx: &PassCtx, d: &InstData) -> bool {
+    match *d {
+        InstData::Binary { op, args: [_, b] } if op.can_trap() => {
+            iconst_of(f, b).is_some_and(|(ty, k)| k != 0 && (!matches!(op, BinaryOp::Sdiv | BinaryOp::Srem) || sext(ty, k) != -1))
+        }
+        InstData::Load { flags, .. } | InstData::Store { flags, .. } => {
+            flags.contains(MemFlags::NOTRAP) && !flags.contains(MemFlags::VOLATILE)
+        }
+        InstData::Call { callee, .. } => is_pure_backend_intrinsic(cx.decls.func(callee)),
+        _ => d.is_pure(),
+    }
+}
+
+/// Marks every block in `blocks` (a loop's blocks in RPO, starting at its
+/// header `blocks[0]`) that is guaranteed to be entered on the first iteration
+/// before any loop exit, backedge/inner cycle, trap, unwind, call, or sync
+/// barrier.
+fn compute_must_exec(
+    f: &Function,
+    cx: &PassCtx,
+    blocks: &[Block],
+    block_pos: &mut [usize],
+    must_exec: &mut BitSet,
+) {
+    must_exec.clear();
+    let m = blocks.len();
+    if m == 0 {
+        return;
+    }
+    for (idx, &b) in blocks.iter().enumerate() {
+        block_pos[b.index()] = idx;
+    }
+    let mut reach = SmallVec::<[bool; 16]>::from_elem(false, m);
+    reach[0] = true;
+    let mut max_jump = 0usize;
+    for (idx, &b) in blocks.iter().enumerate() {
+        if !reach[idx] {
+            continue;
+        }
+        if max_jump <= idx {
+            must_exec.insert(b.index());
+        }
+        let insts = f.block_insts(b);
+        let Some((&term, body)) = insts.split_last() else {
+            break;
+        };
+        let safe_term = matches!(*f.inst(term), InstData::Jump { .. } | InstData::Brif { .. } | InstData::Switch { .. });
+        if !safe_term || !body.iter().all(|&i| transfer_safe_inst(f, cx, f.inst(i))) {
+            // Execution may stop inside `b`, so no strictly later block is
+            // guaranteed to be reached before stopping.
+            break;
+        }
+        f.for_each_dest(term, |bc| {
+            let sp = block_pos[bc.block.index()];
+            if sp < m && sp > idx {
+                reach[sp] = true;
+                max_jump = max_jump.max(sp);
+            } else {
+                // Loop exit or backedge/cycle edge.
+                max_jump = m;
+            }
+        });
+        if max_jump >= m {
+            break;
+        }
+    }
+    for &b in blocks {
+        block_pos[b.index()] = usize::MAX;
+    }
+}
+
 /// Ensures every loop with an outside predecessor has a preheader.
 /// Returns true if blocks were created.
 fn make_preheaders(f: &mut Function, cfg: &Cfg, li: &LoopInfo) -> bool {
@@ -128,6 +201,8 @@ pub fn licm(f: &mut Function, cx: &PassCtx) -> bool {
     };
     let mut alias: Option<crate::alias::AliasInfo> = None;
     let mut in_loop = BitSet::new(f.blocks.len());
+    let mut must_exec = BitSet::new(f.blocks.len());
+    let mut block_pos = vec![usize::MAX; f.blocks.len()];
     // Innermost loops first (headers of inner loops come later in RPO).
     for l in li.loops.iter().rev() {
         in_loop.clear();
@@ -186,22 +261,39 @@ pub fn licm(f: &mut Function, cx: &PassCtx) -> bool {
                 }
             }
         }
-        // Blocks with an edge out of the loop: a block dominating all of
-        // them runs whenever the loop is entered.
-        let exiting: SmallVec<[Block; 4]> =
-            l.blocks.iter().copied().filter(|&b| f.successors(b).iter().any(|s| !in_loop.contains(s.index()))).collect();
+        let blocks: Vec<Block> = dt.rpo.iter().copied().filter(|b| in_loop.contains(b.index())).collect();
+        compute_must_exec(f, cx, &blocks, &mut block_pos, &mut must_exec);
         // A `readonly notrap` load cannot fault where it is, which may be
         // only because a test before it found its pointer valid (a vtable
-        // entry behind `Option<&dyn T>`, `None` passing a null vtable).
-        // It moves to the preheader only when nothing in the loop decides
-        // whether it runs, or when it reads the function's own arguments
-        // (`scoped`, for the whole call) or constant data.
-        let anywhere = |f: &Function, i: Inst, b: Block| -> bool {
-            let InstData::Load { flags, addr, offset, .. } = *f.inst(i) else { return true };
-            if flags.contains(MemFlags::SCOPED) || (!sync && exiting.iter().all(|&e| dt.dominates(b, e))) {
+        // entry behind `Option<&dyn T>`, `None` passing a null vtable) or
+        // because an earlier call may unwind/diverge before reaching it.
+        // It moves to the preheader only when execution of the loop header is
+        // guaranteed to reach it on the first turn before any exit, backedge,
+        // trap, call, or sync barrier, or when it reads the function's own
+        // arguments (`scoped`, for the whole call) or in-bounds constant/stack data.
+        let anywhere = |f: &Function, i: Inst, guaranteed: bool| -> bool {
+            let InstData::Load { ty, flags, addr, offset } = *f.inst(i) else { return true };
+            if flags.contains(MemFlags::SCOPED) || (!sync && guaranteed) {
                 return true;
             }
-            matches!(crate::alias::decompose(f, addr, offset as i64).0, crate::alias::Base::Sym(_) | crate::alias::Base::Slot(_))
+            let (base, off) = crate::alias::decompose(f, addr, offset as i64);
+            let size = i64::from(ty.bytes());
+            match base {
+                crate::alias::Base::Slot(s) => {
+                    let slot = &f.slots[s.index()];
+                    let aligned = !flags.contains(MemFlags::ALIGNED) || (slot.align >= ty.bytes() && off % size == 0);
+                    aligned && off >= 0 && off <= i64::from(slot.size) - size
+                }
+                crate::alias::Base::Sym(Symbol::Data(id)) => {
+                    let d = cx.decls.data(id);
+                    let aligned = !flags.contains(MemFlags::ALIGNED) || (d.align >= ty.bytes() && off % size == 0);
+                    !matches!(d.linkage, Linkage::Import | Linkage::WeakImport)
+                        && aligned
+                        && off >= 0
+                        && off <= d.bytes.len() as i64 - size
+                }
+                _ => false,
+            }
         };
         // A wide dispatch in a lookup loop executes only one arm. Hoisting
         // every arm's field loads adds work even on a one-iteration hit and
@@ -225,18 +317,19 @@ pub fn licm(f: &mut Function, cx: &PassCtx) -> bool {
         // Keep at most one additional stack value live around a loop and
         // avoid adding liveness across a call.
         let mut stack_hoisted = false;
-        let blocks: Vec<Block> = dt.rpo.iter().copied().filter(|b| in_loop.contains(b.index())).collect();
         for &b in &blocks {
             let n = f.blocks[b.index()].insts.len();
+            let mut prefix_safe = must_exec.contains(b.index());
             for k in 0..n.saturating_sub(1) {
                 let i = f.blocks[b.index()].insts[k];
                 let d = *f.inst(i);
+                let guaranteed = prefix_safe;
+                prefix_safe &= transfer_safe_inst(f, cx, &d);
                 let is_load = matches!(d, InstData::Load { .. });
-                if is_load && dispatch_arms.iter().any(|&arm| dt.dominates(arm, b))
-                    && !exiting.iter().all(|&e| dt.dominates(b, e)) {
+                if is_load && dispatch_arms.iter().any(|&arm| dt.dominates(arm, b)) && !guaranteed {
                     continue;
                 }
-                let stack_proof = if hoistable(f, &d) && anywhere(f, i, b) {
+                let stack_proof = if hoistable(f, &d) && anywhere(f, i, guaranteed) {
                     false
                 } else if let InstData::Load { ty, flags, addr, offset } = d {
                     if flags.contains(MemFlags::VOLATILE) || opaque || writes.len() > 64 || calls.len() > 16 {
@@ -332,7 +425,7 @@ pub fn licm(f: &mut Function, cx: &PassCtx) -> bool {
                 }
                 // A load moved ahead of a loop's exits or traps loses any
                 // promise about the validity of a Rust bool at that point.
-                if is_load && (stack_proof || !exiting.iter().all(|&e| dt.dominates(b, e))) {
+                if is_load && (stack_proof || !guaranteed) {
                     crate::util::drop_speculation_unsafe_flags(f, &[i]);
                 }
                 iblock[i.index()] = ph;
@@ -582,5 +675,178 @@ block3:
             })
             .collect();
         assert_eq!(entry_offsets, vec![152, 160], "{}", forge_ir::print::function_to_string(f, None));
+    }
+
+    /// A `readonly notrap` load inside an infinite loop (no normal exiting
+    /// blocks), behind a conditional branch, after a call that may unwind or
+    /// diverge, or after an inner loop must not be hoisted to the preheader.
+    /// Guaranteed loads before any call/exit/branch (including past a pure
+    /// diamond merge) and in-bounds defined rodata loads still hoist.
+    #[test]
+    fn readonly_notrap_loads_require_guaranteed_execution_or_proven_bounds() {
+        let cases: &[(&str, &str, bool)] = &[
+            (
+                "infinite_loop_guarded_vtable_after_call",
+                r#"
+decl @maybe_stop() import
+decl @sink(i64) import
+func @f(i64, i64) export {
+block0(v0: i64, v1: i64):
+  jump block1
+block1:
+  call @maybe_stop()
+  brif v0, block2, block1
+block2:
+  v2 = load.i64 notrap aligned readonly v1+24
+  call @sink(v2)
+  jump block1
+}
+"#,
+                false,
+            ),
+            (
+                "infinite_loop_conditional_without_call",
+                r#"
+func @f(i64, i64) export {
+block0(v0: i64, v1: i64):
+  jump block1
+block1:
+  brif v0, block2, block1
+block2:
+  v2 = load.i64 notrap readonly v1
+  brif v2, block1, block1
+}
+"#,
+                false,
+            ),
+            (
+                "exiting_loop_load_after_call_in_header",
+                r#"
+decl @maybe_stop() import
+func @f(i64, i64) -> i64 export {
+block0(v0: i64, v1: i64):
+  jump block1
+block1:
+  call @maybe_stop()
+  v2 = load.i64 notrap readonly v1
+  brif v0, block2, block1
+block2:
+  return v2
+}
+"#,
+                false,
+            ),
+            (
+                "load_after_inner_loop_that_may_diverge",
+                r#"
+func @f(i64, i64) -> i64 export {
+block0(v0: i64, v1: i64):
+  jump block1
+block1:
+  jump block2
+block2:
+  brif v0, block2, block3
+block3:
+  v2 = load.i64 notrap readonly v1
+  brif v2, block4, block1
+block4:
+  return v2
+}
+"#,
+                false,
+            ),
+            (
+                "conditional_out_of_bounds_rodata_and_import_data_stay",
+                r#"
+data @small local rodata align 8 = "\01\00\00\00\00\00\00\00"
+func @f(i64) -> i64 export {
+block0(v0: i64):
+  p = symbol_addr @small
+  jump block1
+block1:
+  brif v0, block2, block3
+block2:
+  v1 = load.i64 notrap readonly p+8
+  brif v1, block1, block3
+block3:
+  z = iconst.i64 0
+  return z
+}
+"#,
+                false,
+            ),
+            (
+                "header_load_before_call_hoists",
+                r#"
+decl @maybe_stop() import
+func @f(i64, i64) -> i64 export {
+block0(v0: i64, v1: i64):
+  jump block1
+block1:
+  v2 = load.i64 notrap readonly v1
+  call @maybe_stop()
+  brif v0, block2, block1
+block2:
+  return v2
+}
+"#,
+                true,
+            ),
+            (
+                "pure_diamond_merge_load_hoists",
+                r#"
+func @f(i64, i64) -> i64 export {
+block0(v0: i64, v1: i64):
+  jump block1
+block1:
+  brif v0, block2, block3
+block2:
+  k1 = iconst.i64 1
+  jump block4(k1)
+block3:
+  k2 = iconst.i64 2
+  jump block4(k2)
+block4(v2: i64):
+  v3 = load.i64 notrap readonly v1
+  v4 = iadd v2, v3
+  brif v4, block5, block1
+block5:
+  return v4
+}
+"#,
+                true,
+            ),
+            (
+                "conditional_in_bounds_defined_rodata_hoists",
+                r#"
+data @tbl local rodata align 8 = "\2a\00\00\00\00\00\00\00"
+func @f(i64) -> i64 export {
+block0(v0: i64):
+  p = symbol_addr @tbl
+  jump block1
+block1:
+  brif v0, block2, block3
+block2:
+  v1 = load.i64 notrap aligned readonly p
+  brif v1, block1, block3
+block3:
+  z = iconst.i64 0
+  return z
+}
+"#,
+                true,
+            ),
+        ];
+
+        for &(name, src, expect_hoisted) in cases {
+            let mut m = forge_ir::parse::parse_module(src).unwrap_or_else(|e| panic!("{name}: {e}"));
+            forge_ir::verify::verify_module(&m).unwrap();
+            let f = m.bodies.iter_mut().flatten().next().unwrap();
+            let cx = PassCtx { decls: &m.decls, level: crate::OptLevel::O3, attrs: None };
+            licm(f, &cx);
+            forge_ir::verify::verify_function(f, Some(&m.decls)).unwrap();
+            let in_entry = f.block_insts(f.entry_block().unwrap()).iter().any(|&i| matches!(f.inst(i), InstData::Load { .. }));
+            assert_eq!(in_entry, expect_hoisted, "{name}:\n{}", forge_ir::print::function_to_string(f, None));
+        }
     }
 }
