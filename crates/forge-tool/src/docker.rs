@@ -1777,6 +1777,19 @@ mod tests {
         }
     }
 
+    #[test]
+    fn subcommand_help_prints_the_usage() {
+        let a = |s: &str| s.split_whitespace().map(String::from).collect::<Vec<_>>();
+        for sub in ["init", "build", "prepare", "cook"] {
+            for help in ["--help", "-h"] {
+                assert_eq!(cmd(&a(&format!("{sub} {help}"))), 0, "forge docker {sub} {help}");
+            }
+        }
+        assert_eq!(cmd(&a("cook --release --help")), 0);
+        assert_eq!(cmd(&a("cook --bogus")), 1);
+        assert_eq!(cmd(&a("nope --help")), 2);
+    }
+
     const WORKSPACE: &[(&str, &str)] = &[
         ("Cargo.toml", "[workspace]\nmembers = [\"crates/*\", \"app\"]\nexclude = [\"crates/ignored\"]\nresolver = \"2\"\n[workspace.dependencies]\nshared = { path = \"vendor/shared\" }\n"),
         ("Cargo.lock", "# lock\nversion = 4\n"),
