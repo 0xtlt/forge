@@ -130,6 +130,7 @@ fn same_tables(f: &Function, g: &Function) -> bool {
 
 fn same_pre_late_facts(f: &Function, g: &Function) -> bool {
     f.opt_cap == g.opt_cap
+        && f.opt_size == g.opt_size
         && f.ro_args == g.ro_args
         && f.noalias_args == g.noalias_args
         && f.deref_args == g.deref_args
@@ -152,6 +153,7 @@ fn structural_fingerprint(f: &Function, decl: &FuncDecl, is_cand: &[bool], pre_l
     (decl.nounwind, decl.noreturn, decl.cold, decl.drop_glue).hash(&mut h);
     if pre_late {
         f.opt_cap.hash(&mut h);
+        f.opt_size.hash(&mut h);
         f.ro_args.hash(&mut h);
         f.noalias_args.hash(&mut h);
         f.deref_args.hash(&mut h);
@@ -507,6 +509,7 @@ fn merge_direct_duplicates_impl(m: &mut Module, pre_late: bool) {
         thunk.aarch64_fp16 = old.aarch64_fp16;
         thunk.stack_protector = old.stack_protector;
         thunk.opt_cap = old.opt_cap;
+        thunk.opt_size = old.opt_size;
         thunk.pgo_entry_count = old.pgo_entry_count;
         if !old.pgo_block_counts.is_empty() {
             let entry_cnt = old
@@ -600,7 +603,7 @@ fn merge_shared_callees_with_uses(m: &mut Module, cached_uses: Option<Uses>, all
         .defined_funcs()
         .filter_map(|(id, f)| {
             let decl = m.decls.func(id);
-            let warm_ok = allow_warm && f.insts.len() >= 40;
+            let warm_ok = (allow_warm || f.opt_size.level() >= 2) && f.insts.len() >= 40;
             if !(decl.drop_glue || decl.cold || uses.warm[id.index()] == 0 || warm_ok)
                 || Some(id) == m.decls.personality
                 || decl.name == "rust_eh_personality"
@@ -1310,10 +1313,11 @@ fn merge_parameterized_with_uses(m: &mut Module, allow_warm: bool) -> (bool, Use
         .defined_funcs()
         .filter_map(|(id, f)| {
             let decl = m.decls.func(id);
+            let warm_ok = allow_warm || f.opt_size.level() >= 1;
             if decl.linkage != Linkage::Local
                 || (decl.name.starts_with("__forge_") && !decl.name.starts_with("__forge_cold_"))
                 || decl.name.starts_with("forge.")
-                || (!allow_warm && uses.warm[id.index()] != 0)
+                || (!warm_ok && uses.warm[id.index()] != 0)
                 || uses.calls_self.contains(id.index())
                 || Some(id) == m.decls.personality
                 || decl.name == "rust_eh_personality"
@@ -2420,6 +2424,89 @@ block0(x: i64):
         assert!(m.body(f2).is_none(), "post-late should merge identical bodies across opt_cap");
         assert!(m.body(f3).is_none(), "post-late should merge identical bodies across pre-late arg facts");
         assert_eq!(Interpreter::new(&m).call("driver", &[Val::i64(10)]).unwrap(), before);
+    }
+
+    #[test]
+    fn pre_late_respects_opt_size_and_post_late_merges_warm_opt_size_functions() {
+        let mut ops = String::new();
+        for i in 0..20 {
+            let _ = std::fmt::Write::write_fmt(&mut ops, format_args!("  v{} = iadd v{i}, c\n", i + 1));
+        }
+        let src = format!(
+            r#"
+func @same_o2(i64) -> i64 local {{
+  opt_cap 2
+block0(v0: i64):
+  c = iconst.i64 5
+{ops}  return v20
+}}
+func @same_os(i64) -> i64 local {{
+  opt_cap 2
+  opt_size s
+block0(v0: i64):
+  c = iconst.i64 5
+{ops}  return v20
+}}
+func @warm_os_a(i64) -> i64 local {{
+  opt_cap 2
+  opt_size s
+block0(v0: i64):
+  c = iconst.i64 11
+{ops}  return v20
+}}
+func @warm_os_b(i64) -> i64 local {{
+  opt_cap 2
+  opt_size s
+block0(v0: i64):
+  c = iconst.i64 13
+{ops}  return v20
+}}
+func @warm_o3_a(i64) -> i64 local {{
+block0(v0: i64):
+  c = iconst.i64 17
+{ops}  return v20
+}}
+func @warm_o3_b(i64) -> i64 local {{
+block0(v0: i64):
+  c = iconst.i64 19
+{ops}  return v20
+}}
+func @driver(i64) -> i64 export {{
+block0(x: i64):
+  a = call @same_o2(x)
+  b = call @same_os(a)
+  c = call @warm_os_a(b)
+  d = call @warm_os_b(c)
+  e = call @warm_o3_a(d)
+  f = call @warm_o3_b(e)
+  return f
+}}
+"#
+        );
+        let mut m = forge_ir::parse::parse_module(&src).unwrap();
+        m.decls.whole_program = true;
+        let before = Interpreter::new(&m).call("driver", &[Val::i64(1)]).unwrap();
+
+        merge_direct_duplicates_pre_late(&mut m);
+        assert!(m.body(m.decls.func_by_name("same_o2").unwrap()).is_some());
+        assert!(
+            m.body(m.decls.func_by_name("same_os").unwrap()).is_some(),
+            "pre-late must not merge identical bodies across opt_size"
+        );
+
+        run_sized(&mut m, 0);
+        forge_ir::verify::verify_module(&m).unwrap();
+        assert_eq!(Interpreter::new(&m).call("driver", &[Val::i64(1)]).unwrap(), before);
+        assert!(
+            m.body(m.decls.func_by_name("warm_os_a").unwrap()).is_none()
+                || m.body(m.decls.func_by_name("warm_os_b").unwrap()).is_none(),
+            "warm opt_size=s functions should merge via parameterized merging even when root size_level=0:\n{m}"
+        );
+        assert!(
+            m.body(m.decls.func_by_name("warm_o3_a").unwrap()).is_some()
+                && m.body(m.decls.func_by_name("warm_o3_b").unwrap()).is_some(),
+            "warm opt_size=none functions must stay unmerged when root size_level=0:\n{m}"
+        );
     }
 
     #[test]

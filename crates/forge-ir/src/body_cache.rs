@@ -669,6 +669,10 @@ mod tests {
             m.decls.funcs[1].nocapture = 0;
             m.bodies[0].as_mut().unwrap().opt_cap = 1;
             assert_ne!(original, key(&snapshot(&m, 3), &m));
+            m.bodies[0].as_mut().unwrap().opt_cap = 0;
+            m.bodies[0].as_mut().unwrap().opt_size = crate::OptSize::Size;
+            assert_ne!(original, key(&snapshot(&m, 3), &m));
+            m.bodies[0].as_mut().unwrap().opt_size = crate::OptSize::None;
             let mut bytes = std::fs::read(&path).unwrap();
             bytes[0] ^= 1;
             std::fs::write(&path, &bytes).unwrap();

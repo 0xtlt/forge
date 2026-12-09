@@ -1224,18 +1224,20 @@ pub fn optimize_module_staged(m: &mut Module, level: OptLevel, after_inline: Opt
     let inputs: Vec<Mutex<Option<Function>>> = m.bodies.iter_mut().map(|b| Mutex::new(b.take())).collect();
     let done: Vec<OnceLock<Done>> = (0..nf).map(|_| OnceLock::new()).collect();
 
-    let refine_large_inlining = level == OptLevel::O3;
+    let module_level = level;
+    let refine_large_inlining = module_level == OptLevel::O3;
     // The cheapest body that `surviving_cost` is asked about.
     let specialize_above = if info.share_callees { SHARED_THRESHOLD } else { LARGE_CALLER_SPENT };
     let specialize_above = if info.benefit { specialize_above.min(BENEFIT_COST) } else { specialize_above };
     let process = |fid: FuncId| {
         let mut body = inputs[fid.index()].lock().unwrap().take().unwrap();
-        let level = crate::capped(level, &body);
+        let level = crate::capped(module_level, &body);
+        let func_size = crate::effective_size_level(module_level, info.size, level, &body);
         let attrs = (!no_attrs).then_some(crate::fnattr::AttrView { table: &summaries, hidden: Some((&unordered, fid)) });
         let cx = PassCtx { decls, level, attrs };
         let t0 = Instant::now();
         let mut out = InlineOut::default();
-        let before_inline = inline_into(&mut body, fid, decls, &info, &done, level, &mut out);
+        let before_inline = inline_into(&mut body, fid, decls, &info, &done, level, func_size, &mut out);
         let InlineOut { mut late, repeat_capped } = out;
         let inlined = before_inline.is_some();
         crate::INLINE_NANOS.fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
@@ -1249,7 +1251,7 @@ pub fn optimize_module_staged(m: &mut Module, level: OptLevel, after_inline: Opt
             // closure behind a `&mut dyn FnMut` of a callee inlined above).
             let watch = level >= OptLevel::O1 && body.layout_insts().any(|(_, i)| matches!(body.inst(i), InstData::CallIndirect { .. }));
             let before: SmallVec<[FuncId; 8]> = if watch { direct_callees(&body).collect() } else { SmallVec::new() };
-            let clean = run_early(&mut body, fid, &cx, info.size, early_cache.as_ref());
+            let clean = run_early(&mut body, fid, &cx, func_size, early_cache.as_ref());
             if watch {
                 for g in direct_callees(&body) {
                     if g != fid && info.addr_taken.contains(g.index()) && !before.contains(&g) && !late.contains(&g) {
@@ -1684,15 +1686,19 @@ pub fn optimize_module_staged(m: &mut Module, level: OptLevel, after_inline: Opt
     let attrs_mask = crate::attrs_pass_mask();
     let finish = |fid: FuncId, f: &mut Function| {
         let mut clean = early_clean[fid.index()];
+        let lv = crate::capped(level, f);
+        let fsize = crate::effective_size_level(level, size, lv, f);
         if any_tiny && inline_tiny(f, fid, decls, &tiny) {
-            run_passes(TINY_CLEANUP, f, &cx);
+            run_passes(TINY_CLEANUP, f, &PassCtx { level: lv, ..cx });
             clean = 0;
         }
         let use_cache = f.pgo_entry_count.is_none();
         let key = if use_cache { cache.as_ref().and_then(|c| c.key(f, decls)) } else { None };
         if let (Some(c), Some(k)) = (&cache, key)
             && let Some(saved) = c.restore(fid, k) {
+            let saved_meta = (f.ptr_32, f.stack_protector, f.opt_size);
             *f = saved;
+            (f.ptr_32, f.stack_protector, f.opt_size) = saved_meta;
             return;
         }
         if clean & attrs_mask != 0
@@ -1700,9 +1706,8 @@ pub fn optimize_module_staged(m: &mut Module, level: OptLevel, after_inline: Opt
         {
             clean &= !attrs_mask;
         }
-        if f.opt_cap != 0 {
-            let lv = crate::capped(level, f);
-            let (_, late) = crate::pipeline_indices_sized(lv, if lv == level { size } else { 0 }, cx.decls.ptr_32);
+        if lv != level || fsize != size {
+            let (_, late) = crate::pipeline_indices_sized(lv, fsize, cx.decls.ptr_32);
             crate::run_pass_indices_with_clean(late.iter().copied(), f, &PassCtx { level: lv, ..cx }, clean);
         } else {
             crate::run_pass_indices_with_clean(late.iter().copied(), f, &cx, clean);
@@ -2116,7 +2121,9 @@ fn run_early(body: &mut Function, fid: FuncId, cx: &PassCtx, size: u8, cache: Op
     type Queries = Vec<(FuncId, (u64, bool))>;
     if let Some((queries, saved)) = cache.restore::<(Queries, Function)>(fid, key)
         && queries.iter().all(|&(id, before)| facts(id) == before) {
+        let saved_meta = (body.ptr_32, body.stack_protector, body.opt_size);
         *body = saved;
+        (body.ptr_32, body.stack_protector, body.opt_size) = saved_meta;
         return crate::early_clean_mask(cx.level, cx.decls.unwind && body.has_invoke(), true);
     }
     let (clean, ids) = crate::fnattr::track_queries(|| run(body));
@@ -2559,6 +2566,7 @@ fn should_inline(
     info: &ModInfo,
     cd: &Done,
     level: OptLevel,
+    caller_size: u8,
     caller_orig_size: usize,
     cold_site: bool,
     loop_depth: u32,
@@ -2589,7 +2597,7 @@ fn should_inline(
     // gates are enabled; spare tiny forwarding wrappers (`orig_size < NONHOT_WRAPPER`)
     // and widely shared callers (`call_sites > O3_FEW_SITES`) to avoid shrinking
     // a shared helper below `O3_THRESHOLD` and fanning it out to its callers.
-    let nonwrapper = info.few_limit && info.benefit && caller_orig_size >= NONHOT_WRAPPER;
+    let nonwrapper = caller_size == 0 && info.few_limit && info.benefit && caller_orig_size >= NONHOT_WRAPPER;
     let nonhot_few_caller = nonwrapper && !hot_caller && info.call_sites[caller.index()] <= O3_FEW_SITES;
     let wasm32 = decls.ptr_32;
     let o1_hint_leaf = level == OptLevel::O1
@@ -2603,9 +2611,9 @@ fn should_inline(
         OptLevel::O0 => return None,
         OptLevel::O1 if d.inline == InlineHint::None && !cd.has_loop && cd.is_leaf() && cd.slot_bytes == 0 => O1_LEAF_THRESHOLD,
         OptLevel::O1 => O1_THRESHOLD,
-        OptLevel::O2 if info.size > 0 && eff_sites <= SIZE_FEW_SITES => O2_THRESHOLD,
-        OptLevel::O2 if info.size >= 2 => MIN_SIZE_THRESHOLD,
-        OptLevel::O2 if info.size == 1 => SIZE_THRESHOLD,
+        OptLevel::O2 if caller_size > 0 && eff_sites <= SIZE_FEW_SITES => O2_THRESHOLD,
+        OptLevel::O2 if caller_size >= 2 => MIN_SIZE_THRESHOLD,
+        OptLevel::O2 if caller_size == 1 => SIZE_THRESHOLD,
         OptLevel::O2 => O2_THRESHOLD,
         // Cold and large callers still use the separate limits below.
         OptLevel::O3 if info.call_sites[callee.index()] > if info.few_limit { O3_FEW_SITES } else { O3_FEW_SITES_WIDE } => O3_THRESHOLD,
@@ -2626,7 +2634,7 @@ fn should_inline(
     };
     let base = crate::options().inline_threshold.map_or(base, |t| if level >= OptLevel::O2 { t } else { base });
     let mut threshold = base;
-    let min_size = info.size >= 2;
+    let min_size = caller_size >= 2;
     if d.inline == InlineHint::Hint {
         if level == OptLevel::O1 {
             threshold = if o1_hint_leaf {
@@ -2661,7 +2669,7 @@ fn should_inline(
         && level >= OptLevel::O3
         && !single_site
         && !pgo_site.is_hot()
-        && !(resolved_callback && info.size == 0)
+        && !(resolved_callback && caller_size == 0)
         && crate::options().inline_threshold.is_none()
     {
         // On wasm32, direct calls have no prologue or callee-save overhead,
@@ -2680,7 +2688,7 @@ fn should_inline(
         }
     }
     threshold += 4 * nconst_args;
-    if level >= OptLevel::O2 && info.size == 0 && crate::options().inline_threshold.is_none() {
+    if level >= OptLevel::O2 && caller_size == 0 && crate::options().inline_threshold.is_none() {
         let cap = pgo_hot_cap();
         match pgo_site {
             PgoSite::Hot => {
@@ -2702,7 +2710,7 @@ fn should_inline(
             threshold = threshold.max(boosted);
         }
     }
-    if dropped && info.size == 0 {
+    if dropped && caller_size == 0 {
         threshold = threshold.max(DROPPED_RESULT_THRESHOLD);
     }
     let o1_hot_fits = o1_hint_leaf && cd.hot_cost <= threshold && cd.cost <= O1_HINT_LEAF_MAX_TOTAL;
@@ -3461,6 +3469,7 @@ struct InlineOut {
     repeat_capped: SmallVec<[FuncId; 2]>,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn inline_into(
     f: &mut Function,
     fid: FuncId,
@@ -3468,6 +3477,7 @@ fn inline_into(
     info: &ModInfo,
     done: &[OnceLock<Done>],
     level: OptLevel,
+    caller_size: u8,
     out: &mut InlineOut,
 ) -> Option<usize> {
     let InlineOut { late, repeat_capped: capped_out } = out;
@@ -3552,7 +3562,7 @@ fn inline_into(
     let hot_fn = info.loop_called.contains(fid.index())
         || info.rec_called.contains(fid.index())
         || info.family_size[info.family[fid.index()] as usize] > 1;
-    let nonhot_few = info.few_limit && info.benefit && orig_size >= NONHOT_WRAPPER && !hot_fn && info.call_sites[fid.index()] <= O3_FEW_SITES;
+    let nonhot_few = caller_size == 0 && info.few_limit && info.benefit && orig_size >= NONHOT_WRAPPER && !hot_fn && info.call_sites[fid.index()] <= O3_FEW_SITES;
     let mut rare: Vec<u8> = if level >= OptLevel::O3 {
         rare_blocks(f, decls)
     } else {
@@ -3702,10 +3712,10 @@ fn inline_into(
     let cold_caller = cold_wasm_o3 && (decls.func(fid).cold || returns_through_cold_with(f, decls, &is_cold_callee));
     // Error blocks (see `error_blocks`); the blocks inlined there are
     // error blocks too.
-    let mut errs: Vec<bool> = if info.benefit { error_blocks(f, decls) } else { Vec::new() };
+    let mut errs: Vec<bool> = if caller_size == 0 && info.benefit { error_blocks(f, decls) } else { Vec::new() };
     // Only small callers can take a first dropped-result callee. A larger
     // caller therefore has no nested dropped-result sites to revisit either.
-    let mut swept = level < OptLevel::O2 || orig_size > DROPPED_RESULT_CALLER;
+    let mut swept = level < OptLevel::O2 || caller_size > 0 || orig_size > DROPPED_RESULT_CALLER;
     loop {
         let Some(b) = work.pop() else {
             if swept {
@@ -3773,7 +3783,7 @@ fn inline_into(
                             && !candidate.has_loop)
                         && (candidate.has_loop || candidate.cost > SIZE_THRESHOLD));
                 let resolved_callback = resolves_callback(f, f.list(args), &candidate.specializes);
-                let mut choice = if only { None } else { should_inline(fid, callee, decls, info, candidate, level, orig_size, cold && !pad, lvl_depth, nconst, &consts, ponly, false, pgo_site, resolved_callback) };
+                let mut choice = if only { None } else { should_inline(fid, callee, decls, info, candidate, level, caller_size, orig_size, cold && !pad, lvl_depth, nconst, &consts, ponly, false, pgo_site, resolved_callback) };
                 // The partial plan in `choice` is the callee's `cold_tail`.
                 let mut cold_tail = false;
                 if choice.is_none() && pgo_site != PgoSite::Cold && !only && !ponly && lvl_depth == 0 && nonhot_few && !cold && !pad
@@ -3842,7 +3852,7 @@ fn inline_into(
                     let dn = done[callee.index()].get().unwrap();
                     let (cost, _) = choice.unwrap();
                     let huge_caller = size >= LOOP_COND_HUGE_CALLER || caller_slot_bytes >= LOOP_COND_HUGE_SLOTS;
-                    let loop_limit = if resolved_callback && info.size == 0 && dn.slot_bytes < RARE_LOOP_SLOT_LIMIT {
+                    let loop_limit = if resolved_callback && caller_size == 0 && dn.slot_bytes < RARE_LOOP_SLOT_LIMIT {
                         Some(220 + 4 * nconst)
                     } else if lrtier >= 2 || (lrtier >= 1 && huge_caller) {
                         let base_limit = if dn.has_loop {
@@ -4020,7 +4030,7 @@ fn inline_into(
                 {
                     let d = decls.func(callee);
                     let dn = done[callee.index()].get();
-                    let base = if level >= OptLevel::O3 && crate::options().inline_threshold.is_none() && !(resolved_callback && info.size == 0) {
+                    let base = if level >= OptLevel::O3 && crate::options().inline_threshold.is_none() && !(resolved_callback && caller_size == 0) {
                         if d.inline == InlineHint::Hint && dn.is_some_and(|dn| !dn.is_leaf()) {
                             MANY_SITES_O3_NONLEAF_HINT_THRESHOLD
                         } else {
@@ -4065,7 +4075,7 @@ fn inline_into(
                             && !fits(choice, RARE_SHARED_THRESHOLD)
                             && choice.is_some()
                             && !dn.is_leaf()
-                            && !(resolved_callback && info.size == 0 && dn.cost <= 220)
+                            && !(resolved_callback && caller_size == 0 && dn.cost <= 220)
                             && !(d.drop_glue && ends_meet(dn, big.get_or_insert_with(|| caller_info(f, fid, decls, info, done, &orig))))
                         {
                             choice = None;
@@ -4252,11 +4262,11 @@ fn inline_into(
                 // (A call that `SHARED_THRESHOLD` or a benefit gate cut down to
                 // its fast side still takes the whole body of a result that is
                 // dropped at once.)
-                if (choice.is_none() || capped || gated) && choice.is_none_or(|(_, partial)| partial) && pgo_site != PgoSite::Cold && !ponly && level >= OptLevel::O2 && !cold && fits && f.list(args).iter().any(|&a| slot_of(f, a).is_some()) {
+                if (choice.is_none() || capped || gated) && choice.is_none_or(|(_, partial)| partial) && pgo_site != PgoSite::Cold && !ponly && level >= OptLevel::O2 && caller_size == 0 && !cold && fits && f.list(args).iter().any(|&a| slot_of(f, a).is_some()) {
                     let di = dinfo.get_or_insert_with(|| drop_info(f, decls));
                     let hit = dropped_at_once(f, decls, di, b, pos, i);
                     if hit {
-                        let whole = should_inline(fid, callee, decls, info, candidate, level, orig_size, cold, lvl_depth, nconst, &consts, false, true, pgo_site, resolved_callback).filter(|&(_, partial)| !partial);
+                        let whole = should_inline(fid, callee, decls, info, candidate, level, caller_size, orig_size, cold, lvl_depth, nconst, &consts, false, true, pgo_site, resolved_callback).filter(|&(_, partial)| !partial);
                         dropped = whole.is_some();
                         if dropped {
                             choice = whole;
@@ -8390,5 +8400,186 @@ block3:
             calls(&opt, "dyn_inloop_0", "walk_inloop"),
             "ptr32 O3 inside loop must cap looping walker called with dynamic fn pointer:\n{opt}"
         );
+    }
+
+    #[test]
+    fn lto_mixed_o3_and_size_opt_preserves_size_inlining_and_skips_unroll() {
+        // `mid` (~30 insts): > SIZE_THRESHOLD (20) and > TINY_MAX (24), < O3_THRESHOLD (110).
+        let mut mid_body = String::new();
+        for i in 0..30 {
+            let _ = writeln!(mid_body, "  x{} = imul x{i}, x{i}", i + 1);
+        }
+        // `small` (~14 insts): > MIN_SIZE_THRESHOLD (6), <= SIZE_THRESHOLD (20).
+        let mut small_body = String::new();
+        for i in 0..14 {
+            let _ = writeln!(small_body, "  y{} = imul y{i}, y{i}", i + 1);
+        }
+        let src = format!(
+            r#"
+decl @sink(i64) import
+func @mid(i64) -> i64 local {{
+block0(x0: i64):
+{mid_body}  return x30
+}}
+func @small(i64) -> i64 local {{
+block0(y0: i64):
+{small_body}  return y14
+}}
+func @caller_o3(i64) -> i64 export {{
+block0(v: i64):
+  a = call @mid(v)
+  b = call @small(a)
+  return b
+}}
+func @caller_size(i64) -> i64 export {{
+  opt_cap 2
+  opt_size s
+block0(v: i64):
+  a = call @mid(v)
+  b = call @small(a)
+  return b
+}}
+func @caller_minsize(i64) -> i64 export {{
+  opt_cap 2
+  opt_size z
+block0(v: i64):
+  a = call @mid(v)
+  b = call @small(a)
+  return b
+}}
+func @caller_minsize2(i64) -> i64 export {{
+  opt_cap 2
+  opt_size z
+block0(v: i64):
+  a = call @mid(v)
+  b = call @small(a)
+  return b
+}}
+func @caller_minsize3(i64) -> i64 export {{
+  opt_cap 2
+  opt_size z
+block0(v: i64):
+  a = call @mid(v)
+  b = call @small(a)
+  return b
+}}
+func @caller_minsize4(i64) -> i64 export {{
+  opt_cap 2
+  opt_size z
+block0(v: i64):
+  a = call @mid(v)
+  b = call @small(a)
+  return b
+}}
+func @loop_o3(i64) -> i64 export {{
+block0(x: i64):
+  z = iconst.i64 0
+  jump block1(z, x)
+block1(i: i64, acc: i64):
+  lim = iconst.i64 4
+  c = icmp ult i, lim
+  brif c, block2, block3
+block2:
+  call @sink(acc)
+  one = iconst.i64 1
+  acc2 = iadd acc, i
+  i2 = iadd i, one
+  jump block1(i2, acc2)
+block3:
+  return acc
+}}
+func @loop_size(i64) -> i64 export {{
+  opt_cap 2
+  opt_size s
+block0(x: i64):
+  z = iconst.i64 0
+  jump block1(z, x)
+block1(i: i64, acc: i64):
+  lim = iconst.i64 4
+  c = icmp ult i, lim
+  brif c, block2, block3
+block2:
+  call @sink(acc)
+  one = iconst.i64 1
+  acc2 = iadd acc, i
+  i2 = iadd i, one
+  jump block1(i2, acc2)
+block3:
+  return acc
+}}
+"#
+        );
+        let mut m = parse_module(&src).unwrap();
+        m.decls.whole_program = true;
+        verify_module(&m).unwrap();
+        crate::optimize_module_hooked_for_target(&mut m, OptLevel::O3, None, "aarch64-apple-darwin", InlinePolicy::Default);
+        verify_module(&m).unwrap();
+
+        let calls_callee = |caller: &str, callee: &str| {
+            let id = m.decls.func_by_name(caller).unwrap();
+            let text = forge_ir::print::function_to_string(m.body(id).unwrap(), Some(&m.decls));
+            text.contains(&format!("call @{callee}"))
+        };
+
+        // O3 caller inlines both `mid` (cost ~24) and `small` (cost ~12).
+        assert!(!calls_callee("caller_o3", "mid"), "O3 caller must inline mid:\n{m}");
+        assert!(!calls_callee("caller_o3", "small"), "O3 caller must inline small:\n{m}");
+
+        // `-Os` caller keeps `mid` (> SIZE_THRESHOLD=20) out of line, but inlines `small` (<= 20).
+        assert!(calls_callee("caller_size", "mid"), "opt_size=s caller must keep mid out of line:\n{m}");
+        assert!(!calls_callee("caller_size", "small"), "opt_size=s caller should inline small:\n{m}");
+
+        // `-Oz` caller keeps both `mid` and `small` (> MIN_SIZE_THRESHOLD=6) out of line.
+        assert!(calls_callee("caller_minsize", "mid"), "opt_size=z caller must keep mid out of line:\n{m}");
+        assert!(calls_callee("caller_minsize", "small"), "opt_size=z caller must keep small out of line:\n{m}");
+
+        // O3 loop unrolls (acyclic), while `-Os` loop stays rolled (retains a loop).
+        let loop_o3 = m.body(m.decls.func_by_name("loop_o3").unwrap()).unwrap();
+        let loop_size = m.body(m.decls.func_by_name("loop_size").unwrap()).unwrap();
+        assert!(!crate::util::may_have_loops(loop_o3), "O3 loop should unroll:\n{m}");
+        assert!(crate::util::may_have_loops(loop_size), "opt_size=s loop must stay rolled:\n{m}");
+    }
+
+    #[test]
+    fn early_with_policy_respects_size_inlining() {
+        let mut body = String::new();
+        for i in 0..24 {
+            let _ = writeln!(body, "  x{} = imul x{i}, x{i}", i + 1);
+        }
+        let src = format!(
+            r#"
+func @mid(i64) -> i64 local {{
+block0(x0: i64):
+{body}  return x24
+}}
+func @a(i64) -> i64 export {{
+block0(v: i64):
+  r = call @mid(v)
+  return r
+}}
+func @b(i64) -> i64 export {{
+block0(v: i64):
+  r = call @mid(v)
+  return r
+}}
+func @c(i64) -> i64 export {{
+block0(v: i64):
+  r = call @mid(v)
+  return r
+}}
+"#
+        );
+        let run = |policy: InlinePolicy| {
+            let mut m = parse_module(&src).unwrap();
+            let mut captured = String::new();
+            crate::optimize_module_early_with_policy(&mut m, OptLevel::O2, policy, &mut |mod_mid| {
+                let a = mod_mid.decls.func_by_name("a").unwrap();
+                captured = forge_ir::print::function_to_string(mod_mid.body(a).unwrap(), Some(&mod_mid.decls));
+            });
+            captured.contains("call @mid")
+        };
+        assert!(!run(InlinePolicy::Default), "default early O2 should inline mid");
+        assert!(run(InlinePolicy::Size), "Size early O2 must keep mid out of line");
+        assert!(run(InlinePolicy::MinSize), "MinSize early O2 must keep mid out of line");
     }
 }

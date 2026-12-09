@@ -411,7 +411,7 @@ pub fn compile_module_deferred_with_marker(
     let started = phase_start();
     module.decls.x86_64 = opts.triple.starts_with("x86_64-");
     module.decls.msvc_eh = opts.triple.ends_with("-windows-msvc");
-    forge_opt::optimize_module_early(&mut module, opts.opt_level, &mut |m| marker = after_inline(m));
+    forge_opt::optimize_module_early_with_policy(&mut module, opts.opt_level, opts.inline_policy, &mut |m| marker = after_inline(m));
     add_phase_time(&OPT_NANOS, started);
     stub_object(&*isa, &marker.map_err(Error)?)
 }

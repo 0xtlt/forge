@@ -957,7 +957,7 @@ pub(crate) fn run_with(m: &mut Module, level: OptLevel, budget: Budget, win64: b
             !d.noreturn
                 && !d.cold
                 && !d.name.starts_with("__forge_")
-                && m.bodies[k].as_ref().is_some_and(|f| f.layout.len() >= 3 && f.sig.variadic_from.is_none())
+                && m.bodies[k].as_ref().is_some_and(|f| f.opt_size == OptSize::None && f.layout.len() >= 3 && f.sig.variadic_from.is_none())
         })
         .collect();
     if candidates.is_empty() {
@@ -1216,5 +1216,39 @@ block2:
         let slow_sig = &m.decls.func(m.decls.func_by_name("with_byval.slow").unwrap()).sig;
         assert_eq!(slow_sig.params.len(), 2);
         assert!(slow_sig.params.iter().all(|p| p.purpose == ArgPurpose::Normal), "{slow_sig:?}");
+    }
+
+    #[test]
+    fn fastpath_skips_opt_size_functions_in_o3_module() {
+        let src = r#"
+decl @work(i64, i64) -> i64 import
+func @o3_fn(i64, i64) -> i64 export {
+block0(v0: i64, v1: i64):
+  brif v0, block1, block2
+block1:
+  a = iadd v0, v1
+  return a
+block2:
+  r = call @work(v0, v1)
+  return r
+}
+func @size_fn(i64, i64) -> i64 export {
+  opt_cap 2
+  opt_size s
+block0(v0: i64, v1: i64):
+  brif v0, block1, block2
+block1:
+  a = iadd v0, v1
+  return a
+block2:
+  r = call @work(v0, v1)
+  return r
+}
+"#;
+        let mut m = forge_ir::parse::parse_module(src).unwrap();
+        let changed = run_with(&mut m, OptLevel::O3, Budget { cost: MAX_COST, shared: MAX_SHARED }, false, false);
+        assert!(changed);
+        assert!(m.decls.func_by_name("o3_fn.slow").is_some(), "O3 function should split");
+        assert!(m.decls.func_by_name("size_fn.slow").is_none(), "opt_size=s function must not split");
     }
 }
