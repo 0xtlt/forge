@@ -770,3 +770,315 @@ fn build_script_and_proc_macro_hardlink_dedup_across_worktrees() {
     );
     assert!(verify2.status.success() && verify2_out.contains("0 damaged"), "{verify2_out}");
 }
+
+fn create_lib_chain_workspace(sb: &Sandbox, name: &str, helper_value: u64, mtime: Option<SystemTime>) -> PathBuf {
+    let root = sb.dir.join(name);
+    let files = [
+        (
+            "Cargo.toml",
+            "[workspace]\nmembers = [\"crates/*\"]\nresolver = \"2\"\n".to_string(),
+        ),
+        (
+            "crates/helper/Cargo.toml",
+            "[package]\nname = \"helper\"\nversion = \"0.1.0\"\nedition = \"2021\"\n".to_string(),
+        ),
+        (
+            "crates/helper/src/lib.rs",
+            format!("#[inline(never)]\npub fn value() -> u64 {{ {helper_value} }}\n"),
+        ),
+        (
+            "crates/mid/Cargo.toml",
+            "[package]\nname = \"mid\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\nhelper = { path = \"../helper\" }\n".to_string(),
+        ),
+        (
+            "crates/mid/src/lib.rs",
+            "#[inline(never)]\npub fn run() -> u64 { helper::value() }\n".to_string(),
+        ),
+        (
+            "crates/app/Cargo.toml",
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\nmid = { path = \"../mid\" }\n".to_string(),
+        ),
+        (
+            "crates/app/src/main.rs",
+            "fn main() { println!(\"{}\", mid::run()); }\n".to_string(),
+        ),
+    ];
+    for (rel, body) in files {
+        let path = root.join(rel);
+        write_file(&path, &body);
+        if let Some(ts) = mtime {
+            fs::File::options().write(true).open(&path).unwrap().set_modified(ts).unwrap();
+        }
+    }
+    root
+}
+
+/// Regression test for `cargo clean -p helper` + split builds (`-p helper`,
+/// then `-p app`) when the store already holds an older blob matching the
+/// edited `helper`. The restored `.rmeta` must stay fresh (`>= now`) because
+/// the profile directory already contains downstream fingerprints.
+#[test]
+fn cargo_clean_package_split_build_library_does_not_clamp_rmeta_stale() {
+    if running_as_root() {
+        return;
+    }
+    let sb = Sandbox::new("clean-pkg-rmeta");
+    let force_hardlink = supports_reflink(&sb.dir);
+
+    let past = SystemTime::now() - Duration::from_secs(120);
+    let wt2 = create_lib_chain_workspace(&sb, "wt2", 50, Some(past));
+    let out_wt2 = sb.forge(&wt2, &["build", "--release"], force_hardlink);
+    assert!(out_wt2.status.success(), "wt2 build failed:\n{}", String::from_utf8_lossy(&out_wt2.stderr));
+
+    std::thread::sleep(Duration::from_millis(1100));
+    let wt1 = create_lib_chain_workspace(&sb, "wt1", 40, None);
+    let out_wt1 = sb.forge(&wt1, &["build", "--release"], force_hardlink);
+    assert!(out_wt1.status.success(), "wt1 build failed:\n{}", String::from_utf8_lossy(&out_wt1.stderr));
+    let wt1_bin = wt1.join("target/release/app");
+    let run1 = Command::new(&wt1_bin).output().unwrap();
+    assert!(run1.status.success());
+    assert_eq!(String::from_utf8_lossy(&run1.stdout).trim(), "40");
+
+    std::thread::sleep(Duration::from_millis(1100));
+    write_file(
+        &wt1.join("crates/helper/src/lib.rs"),
+        "#[inline(never)]\npub fn value() -> u64 { 50 }\n",
+    );
+    let clean = sb.plain_cargo(&wt1, &["clean", "--release", "-p", "helper"]);
+    assert!(clean.status.success(), "cargo clean -p helper failed:\n{}", String::from_utf8_lossy(&clean.stderr));
+
+    let build_helper = sb.forge(&wt1, &["build", "--release", "-p", "helper"], force_hardlink);
+    let helper_err = String::from_utf8_lossy(&build_helper.stderr);
+    assert!(build_helper.status.success(), "split build -p helper failed:\n{helper_err}");
+    assert!(helper_err.contains("forge:   hit helper"), "expected helper store hit:\n{helper_err}");
+
+    let build_app = sb.forge(&wt1, &["build", "--release", "-p", "app"], force_hardlink);
+    let app_err = String::from_utf8_lossy(&build_app.stderr);
+    assert!(build_app.status.success(), "split build -p app failed:\n{app_err}");
+
+    let run2 = Command::new(&wt1_bin).output().unwrap();
+    assert!(run2.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&run2.stdout).trim(),
+        "50",
+        "stale binary after cargo clean -p helper + split build:\nhelper stderr:\n{helper_err}\napp stderr:\n{app_err}"
+    );
+}
+
+fn create_macro_chain_workspace(sb: &Sandbox, name: &str, macro_value: u64, description: Option<&str>, mtime: Option<SystemTime>) -> PathBuf {
+    let root = sb.dir.join(name);
+    let desc_line = description.map_or_else(String::new, |d| format!("description = \"{d}\"\n"));
+    let files = [
+        (
+            "Cargo.toml",
+            "[workspace]\nmembers = [\"crates/*\"]\nresolver = \"2\"\n\n[profile.release.build-override]\nopt-level = 3\n".to_string(),
+        ),
+        (
+            "crates/mymacro/Cargo.toml",
+            format!("[package]\nname = \"mymacro\"\nversion = \"0.1.0\"\nedition = \"2021\"\n{desc_line}\n[lib]\nproc-macro = true\n"),
+        ),
+        (
+            "crates/mymacro/src/lib.rs",
+            format!(
+                "use proc_macro::TokenStream;\n\n#[proc_macro]\npub fn answer(_input: TokenStream) -> TokenStream {{\n    \"{macro_value}u64\".parse().unwrap()\n}}\n"
+            ),
+        ),
+        (
+            "crates/user/Cargo.toml",
+            "[package]\nname = \"user\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\nmymacro = { path = \"../mymacro\" }\n".to_string(),
+        ),
+        (
+            "crates/user/src/lib.rs",
+            "#[inline(never)]\npub fn answer() -> u64 { mymacro::answer!() }\n".to_string(),
+        ),
+        (
+            "crates/app/Cargo.toml",
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\nuser = { path = \"../user\" }\n".to_string(),
+        ),
+        (
+            "crates/app/src/main.rs",
+            "fn main() { println!(\"{}\", user::answer()); }\n".to_string(),
+        ),
+    ];
+    for (rel, body) in files {
+        let path = root.join(rel);
+        write_file(&path, &body);
+        if let Some(ts) = mtime {
+            fs::File::options().write(true).open(&path).unwrap().set_modified(ts).unwrap();
+        }
+    }
+    root
+}
+
+/// Regression test for `cargo clean -p mymacro` + split builds (`-p mymacro`,
+/// then `-p app`) on both:
+/// 1. Cache miss producing bytes matching an older store blob (Case B ingest).
+/// 2. Cache hit matching an older store blob (restore).
+///
+/// Neither path may install an older-than-now inode when downstream
+/// fingerprints already exist in the target profile directory.
+#[test]
+fn cargo_clean_package_split_build_proc_macro_does_not_link_older_blob_stale() {
+    if running_as_root() {
+        return;
+    }
+    let sb = Sandbox::new("clean-pkg-macro");
+    let force_hardlink = supports_reflink(&sb.dir);
+
+    let past = SystemTime::now() - Duration::from_secs(120);
+    let wt2 = create_macro_chain_workspace(&sb, "wt2", 43, None, Some(past));
+    let out_wt2 = sb.forge(&wt2, &["build", "--release"], force_hardlink);
+    assert!(out_wt2.status.success(), "wt2 build failed:\n{}", String::from_utf8_lossy(&out_wt2.stderr));
+
+    // Subcase 1: cache miss in wt1 (`description` changes `CARGO_PKG_DESCRIPTION`
+    // in the unit key while producing identical release dylib bytes matching
+    // wt2's older store blob -> exercises Case B ingest).
+    std::thread::sleep(Duration::from_millis(1100));
+    let wt1 = create_macro_chain_workspace(&sb, "wt1", 42, None, None);
+    let out_wt1 = sb.forge(&wt1, &["build", "--release"], force_hardlink);
+    assert!(out_wt1.status.success(), "wt1 build failed:\n{}", String::from_utf8_lossy(&out_wt1.stderr));
+    let wt1_bin = wt1.join("target/release/app");
+    let run1 = Command::new(&wt1_bin).output().unwrap();
+    assert!(run1.status.success());
+    assert_eq!(String::from_utf8_lossy(&run1.stdout).trim(), "42");
+
+    std::thread::sleep(Duration::from_millis(1100));
+    write_file(
+        &wt1.join("crates/mymacro/Cargo.toml"),
+        "[package]\nname = \"mymacro\"\nversion = \"0.1.0\"\nedition = \"2021\"\ndescription = \"miss-trigger\"\n\n[lib]\nproc-macro = true\n",
+    );
+    write_file(
+        &wt1.join("crates/mymacro/src/lib.rs"),
+        "use proc_macro::TokenStream;\n\n#[proc_macro]\npub fn answer(_input: TokenStream) -> TokenStream {\n    \"43u64\".parse().unwrap()\n}\n",
+    );
+    let clean1 = sb.plain_cargo(&wt1, &["clean", "--release", "-p", "mymacro"]);
+    assert!(clean1.status.success(), "cargo clean -p mymacro failed:\n{}", String::from_utf8_lossy(&clean1.stderr));
+
+    let build_macro1 = sb.forge(&wt1, &["build", "--release", "-p", "mymacro"], force_hardlink);
+    let macro1_err = String::from_utf8_lossy(&build_macro1.stderr);
+    assert!(build_macro1.status.success(), "split build -p mymacro (miss) failed:\n{macro1_err}");
+    assert!(!macro1_err.contains("forge:   hit mymacro"), "expected mymacro cache miss:\n{macro1_err}");
+
+    let build_app1 = sb.forge(&wt1, &["build", "--release", "-p", "app"], force_hardlink);
+    let app1_err = String::from_utf8_lossy(&build_app1.stderr);
+    assert!(build_app1.status.success(), "split build -p app failed:\n{app1_err}");
+
+    let run2 = Command::new(&wt1_bin).output().unwrap();
+    assert!(run2.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&run2.stdout).trim(),
+        "43",
+        "stale binary after cargo clean -p mymacro + Case B ingest:\nmacro stderr:\n{macro1_err}\napp stderr:\n{app1_err}"
+    );
+
+    // Subcase 2: cache hit in wt3 (exact source match with wt2's older blob).
+    let wt3 = create_macro_chain_workspace(&sb, "wt3", 42, None, None);
+    let out_wt3 = sb.forge(&wt3, &["build", "--release"], force_hardlink);
+    assert!(out_wt3.status.success(), "wt3 build failed:\n{}", String::from_utf8_lossy(&out_wt3.stderr));
+    let wt3_bin = wt3.join("target/release/app");
+    assert_eq!(String::from_utf8_lossy(&Command::new(&wt3_bin).output().unwrap().stdout).trim(), "42");
+
+    std::thread::sleep(Duration::from_millis(1100));
+    write_file(
+        &wt3.join("crates/mymacro/src/lib.rs"),
+        "use proc_macro::TokenStream;\n\n#[proc_macro]\npub fn answer(_input: TokenStream) -> TokenStream {\n    \"43u64\".parse().unwrap()\n}\n",
+    );
+    let clean2 = sb.plain_cargo(&wt3, &["clean", "--release", "-p", "mymacro"]);
+    assert!(clean2.status.success(), "cargo clean -p mymacro failed:\n{}", String::from_utf8_lossy(&clean2.stderr));
+
+    let build_macro2 = sb.forge(&wt3, &["build", "--release", "-p", "mymacro"], force_hardlink);
+    let macro2_err = String::from_utf8_lossy(&build_macro2.stderr);
+    assert!(build_macro2.status.success(), "split build -p mymacro (hit) failed:\n{macro2_err}");
+    assert!(macro2_err.contains("forge:   hit mymacro"), "expected mymacro store hit:\n{macro2_err}");
+
+    let build_app2 = sb.forge(&wt3, &["build", "--release", "-p", "app"], force_hardlink);
+    let app2_err = String::from_utf8_lossy(&build_app2.stderr);
+    assert!(build_app2.status.success(), "split build -p app failed:\n{app2_err}");
+
+    let run3 = Command::new(&wt3_bin).output().unwrap();
+    assert!(run3.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&run3.stdout).trim(),
+        "43",
+        "stale binary after cargo clean -p mymacro + cache hit restore:\nmacro stderr:\n{macro2_err}\napp stderr:\n{app2_err}"
+    );
+}
+
+/// User `[[bin]]` targets whose name starts with `build_script_` (Cargo sets
+/// `CARGO_BIN_NAME` for them, unlike real `build.rs` build scripts) must stay
+/// copied with writable `0755` permissions and distinct inodes from the store.
+#[test]
+fn user_bin_named_build_script_tool_stays_copied() {
+    if running_as_root() {
+        return;
+    }
+    let sb = Sandbox::new("user-bin-build-script-prefix");
+    let force_hardlink = supports_reflink(&sb.dir);
+
+    let make_wt = |name: &str| {
+        let root = sb.dir.join(name);
+        write_file(
+            &root.join("Cargo.toml"),
+            "[package]\nname = \"toolpkg\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[[bin]]\nname = \"build_script_tool\"\npath = \"src/main.rs\"\n",
+        );
+        write_file(
+            &root.join("src/main.rs"),
+            "fn main() { println!(\"user-tool-ok\"); }\n",
+        );
+        root
+    };
+
+    let wt1 = make_wt("wt1");
+    let wt2 = make_wt("wt2");
+
+    let out1 = sb.forge(&wt1, &["build", "--release"], force_hardlink);
+    assert!(out1.status.success(), "wt1 build failed:\n{}", String::from_utf8_lossy(&out1.stderr));
+    let out2 = sb.forge(&wt2, &["build", "--release"], force_hardlink);
+    let err2 = String::from_utf8_lossy(&out2.stderr);
+    assert!(out2.status.success(), "wt2 build failed:\n{err2}");
+    assert!(err2.contains("forge:   hit build_script_tool"), "expected store hit in wt2:\n{err2}");
+
+    let store_inodes = store_blob_inodes(&sb.store_root);
+    let wt1_bin = wt1.join("target/release/build_script_tool");
+    let wt2_bin = wt2.join("target/release/build_script_tool");
+    let md1 = fs::symlink_metadata(&wt1_bin).unwrap();
+    let md2 = fs::symlink_metadata(&wt2_bin).unwrap();
+
+    for (label, bin, md) in [("wt1", &wt1_bin, &md1), ("wt2", &wt2_bin, &md2)] {
+        assert!(
+            !store_inodes.contains_key(&(md.dev(), md.ino())),
+            "{label} user bin `build_script_tool` must NOT share a store blob inode (mode={:o}, nlink={})",
+            md.permissions().mode() & 0o777,
+            md.nlink(),
+        );
+        assert_eq!(
+            md.permissions().mode() & 0o777,
+            0o755,
+            "{label} user bin `build_script_tool` must remain writable 0755",
+        );
+        let run = Command::new(bin).output().unwrap();
+        assert!(run.status.success());
+        assert_eq!(String::from_utf8_lossy(&run.stdout).trim(), "user-tool-ok");
+    }
+    assert_ne!(
+        (md1.dev(), md1.ino()),
+        (md2.dev(), md2.ino()),
+        "wt1 and wt2 user binaries named `build_script_tool` must have distinct inodes",
+    );
+
+    // Also verify every internal artifact under target/release (whether in
+    // `deps/` or Cargo's `build/<pkg>/<hash>/out/`) stays copied and writable.
+    for (label, wt) in [("wt1", &wt1), ("wt2", &wt2)] {
+        let artifacts = collect_build_scripts(&wt.join("target/release"));
+        assert!(!artifacts.is_empty(), "{label} expected build_script_tool artifacts");
+        for (rel, p) in artifacts {
+            let md = fs::symlink_metadata(&p).unwrap();
+            assert!(
+                !store_inodes.contains_key(&(md.dev(), md.ino())),
+                "{label} artifact {} must not share a store inode",
+                rel.display()
+            );
+            assert_eq!(md.permissions().mode() & 0o777, 0o755);
+        }
+    }
+}

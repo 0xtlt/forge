@@ -128,10 +128,11 @@ pub enum IngestPolicy {
     AllowSharedHardlink,
     /// Allow read-only executable (`0555`) hard-link-back on non-reflink
     /// filesystems for non-empty executable build-script binaries and
-    /// proc-macro shared libraries (`.so`/`.dylib`). When the blob already
-    /// exists, replace the worktree output only if the existing blob's `mtime`
-    /// is at least `min_mtime` (or unconditionally if `None`).
-    AllowSharedExecHardlink(Option<SystemTime>),
+    /// proc-macro shared libraries (`.so`/`.dylib`). Case A (creating a new
+    /// blob) preserves the freshly compiled output's `mtime`; Case B
+    /// (replacing the output with an existing blob) succeeds only when the
+    /// existing blob's `mtime` is at least `min_mtime`.
+    AllowSharedExecHardlink(SystemTime),
     /// Allow hard-link-back when creating a new blob (preserving the worktree
     /// output's `mtime`), and when the blob already exists only replace the
     /// worktree output if the existing blob is already at least as new.
@@ -3299,7 +3300,7 @@ impl Store {
         match policy {
             IngestPolicy::AllowSharedHardlink => {}
             IngestPolicy::AllowSharedExecHardlink(min_mtime) => {
-                if min_mtime.is_some_and(|min| bmd.modified().ok().is_none_or(|bm| bm < min)) {
+                if bmd.modified().ok().is_none_or(|bm| bm < min_mtime) {
                     return Ok(false);
                 }
             }
@@ -6837,7 +6838,7 @@ mod tests {
                     .ingest_hashed_file_with_policy(
                         &wt1_file,
                         &hashed,
-                        IngestPolicy::AllowSharedExecHardlink(None),
+                        IngestPolicy::AllowSharedExecHardlink(orig_mtime),
                         Some(&wt1_pre),
                     )
                     .unwrap(),
@@ -6899,7 +6900,7 @@ mod tests {
             assert_eq!(wt3_md.permissions().mode() & 0o777, 0o755, "{name}");
             assert_eq!(fs::symlink_metadata(store.blob_path(hashed.sha())).unwrap().modified().unwrap(), orig_mtime);
 
-            // Case B ingest with min_mtime = None -> Hardlink (0555, nlink=4, mtime preserved).
+            // Case B ingest with min_mtime <= orig_mtime -> Hardlink (0555, nlink=4, mtime preserved).
             let wt4_file = dir.join("wt4_case_b").join(name);
             fs::create_dir_all(wt4_file.parent().unwrap()).unwrap();
             fs::write(&wt4_file, payload).unwrap();
@@ -6910,7 +6911,7 @@ mod tests {
                     .ingest_hashed_file_with_policy(
                         &wt4_file,
                         &hashed,
-                        IngestPolicy::AllowSharedExecHardlink(None),
+                        IngestPolicy::AllowSharedExecHardlink(orig_mtime),
                         Some(&wt4_pre),
                     )
                     .unwrap(),
@@ -6934,7 +6935,7 @@ mod tests {
                     .ingest_hashed_file_with_policy(
                         &wt5_file,
                         &hashed,
-                        IngestPolicy::AllowSharedExecHardlink(Some(SystemTime::now())),
+                        IngestPolicy::AllowSharedExecHardlink(SystemTime::now()),
                         Some(&wt5_pre),
                     )
                     .unwrap(),
@@ -6954,7 +6955,7 @@ mod tests {
         let bin_pre = fs::symlink_metadata(&bin_path).unwrap();
         assert_eq!(
             store
-                .ingest_hashed_file_with_policy(&bin_path, &bin_hashed, IngestPolicy::AllowSharedExecHardlink(None), Some(&bin_pre))
+                .ingest_hashed_file_with_policy(&bin_path, &bin_hashed, IngestPolicy::AllowSharedExecHardlink(old_mtime), Some(&bin_pre))
                 .unwrap(),
             Method::Copy
         );

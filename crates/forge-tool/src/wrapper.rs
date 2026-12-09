@@ -218,6 +218,14 @@ pub struct Ctx {
     /// The first build of a target directory: nothing to reuse from an
     /// incremental cache, so units are compiled without one and stored.
     pub cold: bool,
+    /// True only when the front-end verified before Cargo started that every
+    /// target profile directory for this invocation had absent or empty
+    /// `.fingerprint/`, `deps/`, and `build/` directories (`__FORGE_FRESH_PROFILE`).
+    ///
+    /// Fail-closed: absent (raw wrapper calls, `cargo clean -p X`, incremental
+    /// rebuilds, or unresolvable target/build dirs) forces fresh (`>= now`)
+    /// output mtimes so downstream fingerprints are never left stale.
+    pub fresh_profile: bool,
     /// Set `RUSTC_BOOTSTRAP=1` ONLY on the wrapped `rustc` invocation that
     /// passes `-Zcodegen-backend=...` (when compiling with a stable toolchain
     /// that matches a Forge plugin).
@@ -306,6 +314,7 @@ impl Ctx {
             session: var("__FORGE_SESSION").map(PathBuf::from),
             workspace_root: var("__FORGE_WORKSPACE_ROOT").map(PathBuf::from),
             cold: var("__FORGE_COLD_TARGET").is_some(),
+            fresh_profile: var("__FORGE_FRESH_PROFILE").is_some(),
             rustc_bootstrap: !bootstrap_disabled && var("__FORGE_RUSTC_BOOTSTRAP").is_some(),
             rustc_nightly: var("__FORGE_RUSTC_NIGHTLY").is_some(),
             allow_unstable_remap: !bootstrap_disabled && var("__FORGE_ALLOW_UNSTABLE_REMAP").is_some(),
@@ -907,8 +916,11 @@ impl<'a> Invocation<'a> {
         format!("{}{}", self.crate_name, self.extra_filename)
     }
 
-    fn is_build_script(&self) -> bool {
+    fn is_build_script(&self, has_cargo_bin_name: bool) -> bool {
+        // Cargo always sets `CARGO_BIN_NAME` for user `[[bin]]` / `[[example]]`
+        // targets and never for `build.rs` build scripts.
         !self.is_test
+            && !has_cargo_bin_name
             && self.crate_types.as_slice() == ["bin"]
             && self.crate_name.starts_with("build_script_")
     }
@@ -917,17 +929,11 @@ impl<'a> Invocation<'a> {
         !self.is_test && self.crate_types.as_slice() == ["proc-macro"]
     }
 
-    /// Whether output `o` of this unit is eligible for read-only executable
-    /// (`0555`) hardlinking on non-reflink filesystems.
-    ///
-    /// Only build-script executables (`build_script_*`) and proc-macro shared
-    /// libraries (`.so`/`.dylib`) are eligible; final user binaries, test
-    /// binaries, examples, benches, and `cdylib`/`dylib` crates stay copied.
-    fn is_exec_hardlink_eligible_output(&self, o: &Output) -> bool {
+    fn is_exec_hardlink_eligible_output_with_bin_name(&self, o: &Output, has_cargo_bin_name: bool) -> bool {
         if !o.exec || o.rel.contains('/') || o.rel.contains('\\') {
             return false;
         }
-        if self.is_build_script() {
+        if self.is_build_script(has_cargo_bin_name) {
             o.rel == self.output_stem() && Path::new(&o.rel).extension().is_none()
         } else if self.is_proc_macro() {
             Path::new(&o.rel)
@@ -937,6 +943,17 @@ impl<'a> Invocation<'a> {
         } else {
             false
         }
+    }
+
+    /// Whether output `o` of this unit is eligible for read-only executable
+    /// (`0555`) hardlinking on non-reflink filesystems.
+    ///
+    /// Only build-script executables (`build_script_*`, with `CARGO_BIN_NAME`
+    /// unset) and proc-macro shared libraries (`.so`/`.dylib`) are eligible;
+    /// final user binaries (even if named `build_script_*`), test binaries,
+    /// examples, benches, and `cdylib`/`dylib` crates stay copied.
+    fn is_exec_hardlink_eligible_output(&self, o: &Output) -> bool {
+        self.is_exec_hardlink_eligible_output_with_bin_name(o, std::env::var_os("CARGO_BIN_NAME").is_some())
     }
 
     fn job_profile(&self) -> crate::scheduler::JobProfile {
@@ -1400,6 +1417,7 @@ pub(super) const APPLE_TOOL_ENV: &[&str] = &[
 const FRONT_END_ONLY_ENV: &[&str] = &[
     "FORGE_RELOCATE_WORKSPACE", "FORGE_HOST_MACROS", "FORGE_NO_LLD", "FORGE_NO_LLVM_FALLBACK", "FORGE_EXPLAIN_MISSES", "FORGE_OFFLINE",
     "FORGE_WATCH_POLL", "FORGE_DOCKER", "FORGE_REPO", "FORGE_INDEX_URL", "FORGE_ADVISORY_DB_URL", "FORGE_CARGO_INSTALL",
+    "__FORGE_FRESH_PROFILE",
 ];
 
 /// The environment variables that go into the key: what cargo sets for the
@@ -4415,15 +4433,20 @@ impl Unit<'_> {
                 .is_some_and(|e| e.eq_ignore_ascii_case("rmeta"))
         });
         let has_exec_hardlink_output = m.outputs.iter().any(|o| self.inv.is_exec_hardlink_eligible_output(o));
-        // A restore into a directory with no prior dep-info or outputs of this
-        // unit is a cold restore (e.g. a fresh worktree). On a warm rebuild or
-        // revert in an existing `target/`, keep copied `.rmeta` and executable
-        // outputs stamped to `now` so downstream crates never see a stale mtime.
+        // Allow older-than-now mtimes (`.rmeta` clamping and shared `0555`
+        // executable hardlinks) ONLY when BOTH:
+        // - the front-end verified that every targeted profile directory was
+        //   genuinely fresh before Cargo started (`ctx.fresh_profile`), AND
+        // - this unit has no prior dep-info or outputs in `out_dir`.
+        // On any incremental build, `cargo clean -p X`, revert, or raw wrapper
+        // call, keep copied `.rmeta` and executable outputs stamped to `now`
+        // so downstream fingerprints never see a stale mtime.
         let cold_restore = fs::symlink_metadata(self.inv.out_dir.join(format!("{}.d", self.inv.output_stem()))).is_err()
             && m.outputs.iter().all(|o| fs::symlink_metadata(self.inv.out_dir.join(&o.rel)).is_err());
+        let allow_cold_mtime = self.ctx.fresh_profile && cold_restore;
         let output_policy = |o: &Output| -> store::RestorePolicy {
             if o.exec {
-                if cold_restore && self.inv.is_exec_hardlink_eligible_output(o) {
+                if allow_cold_mtime && self.inv.is_exec_hardlink_eligible_output(o) {
                     store::RestorePolicy::AllowSharedExecHardlink
                 } else {
                     store::RestorePolicy::NoHardlink
@@ -4441,14 +4464,15 @@ impl Unit<'_> {
         // - If `OUT_DIR` is set, Cargo just executed this unit's build script
         //   (`run-build-script` has `mtime == now`), so this unit's output
         //   mtime must stay `>= now`.
-        // Needed only on Unix cold restores when hardlinks are enabled:
+        // Needed only on Unix fresh-profile cold restores when hardlinks are
+        // enabled:
         // - For build scripts and proc-macros (no `.rmeta`), guards shared
         //   `0555` hardlinks against `dep_mtime > blob_mtime` Cargo dirtying.
         // - For cold library restores whose `.rlib` was hardlinked, clamps the
         //   copied `.rmeta` mtime to `max(rlib_mtime, dep_max_mtime)` so
         //   downstream proc-macros and build scripts can hardlink cleanly too.
         #[cfg(unix)]
-        let dep_max_mtime = if cold_restore
+        let dep_max_mtime = if allow_cold_mtime
             && store::link_mode() != store::LinkMode::Copy
             && (writes_fresh_rmeta || has_exec_hardlink_output)
         {
@@ -4502,7 +4526,7 @@ impl Unit<'_> {
             staged
         };
         #[cfg(unix)]
-        if cold_restore && writes_fresh_rmeta {
+        if allow_cold_mtime && writes_fresh_rmeta {
             let hardlinked_rlib_mtime = m
                 .outputs
                 .iter()
@@ -4600,7 +4624,6 @@ impl Unit<'_> {
     ) -> (i32, store::InflightOutcome) {
         let skip_outputs = why_not.is_some() && !self.inv.can_be_extern();
         let loads_mr = if skip_outputs { false } else { self.inv.loads_manifest_reader() };
-        let had_prior_depinfo = fs::symlink_metadata(self.inv.out_dir.join(format!("{}.d", self.inv.output_stem()))).is_ok();
         unlink_readonly_or_shared_outputs(self.inv.out_dir, &self.inv.output_stem());
         let started = SystemTime::now();
         // NTFS and Linux coarse-clock filesystems (CLOCK_REALTIME_COARSE) can
@@ -4911,7 +4934,6 @@ impl Unit<'_> {
                 &stdout_all,
                 prev_hashes,
                 workspace_leaked,
-                had_prior_depinfo,
                 pending_incremental,
             ),
         };
@@ -4944,7 +4966,6 @@ impl Unit<'_> {
         stdout: &[u8],
         prev_hashes: &HashMap<String, Option<HashedInput>>,
         workspace_leaked: bool,
-        had_prior_depinfo: bool,
         mut pending_incremental: Option<PendingIncremental>,
     ) -> Result<(Method, bool), &'static str> {
         let dep_name = format!("{}.d", self.inv.output_stem());
@@ -5039,23 +5060,21 @@ impl Unit<'_> {
                 .and_then(|e| e.to_str())
                 .is_some_and(|e| e.eq_ignore_ascii_case("rmeta"))
         });
+        // On ingest, Case A creates a new `0555` blob directly from this just-
+        // compiled output (keeping its fresh mtime), while Case B (replacing a
+        // freshly compiled output with an existing store blob) must NEVER swap
+        // in an inode older than `started` (or older than any `--extern` dep),
+        // preventing stale downstream fingerprints after `cargo clean -p X`.
         #[cfg(unix)]
         let exec_min_mtime = if outputs.iter().any(|(_, o, _, _)| self.inv.is_exec_hardlink_eligible_output(o))
             && store::link_mode() != store::LinkMode::Copy
         {
-            if had_prior_depinfo || std::env::var_os("OUT_DIR").is_some() {
-                Some(started)
-            } else {
-                max_extern_mtime(&self.inv.externs)
-            }
+            max_extern_mtime(&self.inv.externs).map_or(started, |dep| dep.max(started))
         } else {
-            None
+            started
         };
         #[cfg(not(unix))]
-        let exec_min_mtime: Option<SystemTime> = {
-            let _ = had_prior_depinfo;
-            None
-        };
+        let exec_min_mtime = started;
         let loads_mr = self.inv.loads_manifest_reader();
         let (mut cloned_bytes, mut hardlinked_bytes, mut copied_bytes) = (0u64, 0u64, 0u64);
         for (path, o, data, expected_md) in &mut outputs {
@@ -6478,6 +6497,7 @@ mod tests {
                     host_macros: false,
                     workspace_root: None,
                     cold: false,
+                    fresh_profile: false,
                     rustc_bootstrap: false,
                     rustc_nightly: false,
                     allow_unstable_remap: false,
@@ -9393,16 +9413,20 @@ mod tests {
     #[test]
     fn exec_hardlink_eligibility_matches_only_build_scripts_and_proc_macros() {
         let t = if cfg!(windows) { "C:/t" } else { "/t" };
-        let eligible = |flags: &str, rel: &str, exec: bool| {
+        let eligible_with = |flags: &str, rel: &str, exec: bool, has_cargo_bin_name: bool| {
             let cmd = format!("{flags} --emit=dep-info,link --out-dir {t}/debug/deps src/lib.rs");
             let inv = parse_invocation(&cmd).unwrap();
-            inv.is_exec_hardlink_eligible_output(&Output {
-                rel: rel.into(),
-                sha: "0".repeat(64),
-                size: 128,
-                exec,
-            })
+            inv.is_exec_hardlink_eligible_output_with_bin_name(
+                &Output {
+                    rel: rel.into(),
+                    sha: "0".repeat(64),
+                    size: 128,
+                    exec,
+                },
+                has_cargo_bin_name,
+            )
         };
+        let eligible = |flags: &str, rel: &str, exec: bool| eligible_with(flags, rel, exec, false);
 
         let bs_plain = "--crate-name build_script_build --crate-type bin";
         assert!(eligible(bs_plain, "build_script_build", true));
@@ -9413,6 +9437,12 @@ mod tests {
         let bs_hashed = "--crate-name build_script_custom --crate-type bin -C extra-filename=-a1b2c3";
         assert!(eligible(bs_hashed, "build_script_custom-a1b2c3", true));
         assert!(!eligible(bs_hashed, "build_script_custom", true));
+
+        // User `[[bin]]` targets named `build_script_*` always have `CARGO_BIN_NAME`
+        // set by Cargo and must never be treated as build scripts.
+        let user_bs_bin = "--crate-name build_script_tool --crate-type bin -C extra-filename=-deadbeef";
+        assert!(!eligible_with(user_bs_bin, "build_script_tool-deadbeef", true, true));
+        assert!(!eligible_with(bs_plain, "build_script_build", true, true));
 
         let pm = "--crate-name my_macro --crate-type proc-macro -C extra-filename=-deadbeef";
         assert!(eligible(pm, "libmy_macro-deadbeef.so", true));
@@ -9430,6 +9460,9 @@ mod tests {
         assert!(!eligible("--crate-name dyn_lib --crate-type dylib", "libdyn_lib.dylib", true));
         assert!(!eligible("--crate-name corelib --crate-type lib", "libcorelib.rlib", false));
         assert!(!eligible("--crate-name corelib --crate-type lib", "libcorelib.so", true));
+
+        // Internal fresh-profile session flag must never affect unit cache keys.
+        assert!(!tracks_env("__FORGE_FRESH_PROFILE"));
     }
 
     #[test]
