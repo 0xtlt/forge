@@ -138,6 +138,8 @@ fn rewrite_pre_inst(
         | MInst::StackAddr { .. }
         | MInst::JumpTable { .. }
         | MInst::LoadFs { .. }
+        | MInst::TlsLoad { .. }
+        | MInst::TlsStore { .. }
         | MInst::Trap { .. }
         | MInst::Avx2Binary { .. }
         | MInst::Avx2Mem { .. }

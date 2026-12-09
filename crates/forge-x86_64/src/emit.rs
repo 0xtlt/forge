@@ -4479,6 +4479,22 @@ impl Emitter<'_> {
                 self.code.extend_from_slice(&[0x64, 0x48 | (d >> 3) << 2, 0x8B, (d & 7) << 3 | 4, 0x25]);
                 self.code.extend_from_slice(&disp.to_le_bytes());
             }
+            MInst::TlsLoad { rd, target, offset } => {
+                // fs: REX.W 8B /r with a SIB of no base and no index: an
+                // absolute disp32 in the fs segment, relocated.
+                let d = h(rd);
+                self.code.extend_from_slice(&[0x64, 0x48 | (d >> 3) << 2, 0x8B, (d & 7) << 3 | 4, 0x25]);
+                let at = self.code.len();
+                self.code.extend_from_slice(&[0; 4]);
+                self.reloc(at, RelocKind::X86TpOff32, target, i64::from(offset));
+            }
+            MInst::TlsStore { rs, target, offset } => {
+                let s = h(rs);
+                self.code.extend_from_slice(&[0x64, 0x48 | (s >> 3) << 2, 0x89, (s & 7) << 3 | 4, 0x25]);
+                let at = self.code.len();
+                self.code.extend_from_slice(&[0; 4]);
+                self.reloc(at, RelocKind::X86TpOff32, target, i64::from(offset));
+            }
             MInst::LoadSymbol { op, rd, target, offset } => {
                 let at = self.load_reg(op, h(rd), Mem::rip());
                 self.reloc(at, RelocKind::X86PcRel32, target, i64::from(offset));

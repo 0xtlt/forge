@@ -521,6 +521,12 @@ pub enum MInst {
     /// `mov rd, qword ptr fs:[disp]` (the stack-protector guard of the
     /// Linux thread control block).
     LoadFs { rd: Reg, disp: i32 },
+    /// `mov rd, qword ptr fs:[disp32]`, the disp32 relocated against a
+    /// thread-local symbol in the local-exec model: a `TlsExec` address
+    /// folded into the 64-bit load that reads through it.
+    TlsLoad { rd: Reg, target: RelocTarget, offset: i32 },
+    /// `mov qword ptr fs:[disp32], rs`, as [`MInst::TlsLoad`].
+    TlsStore { rs: Reg, target: RelocTarget, offset: i32 },
     Store { op: StoreOp, rs: Reg, mem: AMode },
     StoreImm { sz: Sz, imm: i32, mem: AMode },
     /// rd = cc ? 1 : 0 (zero-extended to 32 bits)
@@ -702,6 +708,7 @@ impl MInst {
             | MInst::VConst { rd, .. }
             | MInst::LoadSymbol { rd, .. }
             | MInst::LoadFs { rd, .. }
+            | MInst::TlsLoad { rd, .. }
             | MInst::SymbolAddr { rd, .. }
             | MInst::TlsExec { rd, .. }
             | MInst::StackAddr { rd, .. } => v(rd, Def),
@@ -775,6 +782,7 @@ impl MInst {
                 v(rd, Def);
                 amode(mem, &mut v)
             }
+            MInst::TlsStore { rs, .. } => v(rs, Use),
             MInst::Store { rs, mem, .. } => {
                 v(rs, Use);
                 amode(mem, &mut v)
@@ -959,6 +967,8 @@ impl MInst {
                 | MInst::Ext { .. }
                 | MInst::LoadSymbol { .. }
                 | MInst::LoadFs { .. }
+                | MInst::TlsLoad { .. }
+                | MInst::TlsStore { .. }
                 | MInst::LoadTable { .. }
                 | MInst::Load { .. }
                 | MInst::Store { .. }

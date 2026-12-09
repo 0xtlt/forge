@@ -70,6 +70,13 @@ impl<'a> Lower<'a> {
                     let mem = self.amode(addr, offset as i64, inst);
                     self.c.volatile_imm_store |= flags.contains(MemFlags::VOLATILE);
                     self.emit(MInst::StoreImm { sz: nat_sz(ty), imm, mem });
+                } else if self.foldable_tls_addr(addr, inst)
+                    && let InstData::TlsAddr { data } = *self.f.inst(self.f.value_inst(self.f.resolve(addr)).unwrap())
+                    && store_op(ty) == StoreOp::Q64
+                {
+                    self.consume(addr);
+                    let rs = self.reg(value);
+                    self.emit(MInst::TlsStore { rs, target: RelocTarget::Data(data), offset });
                 } else {
                     let rs = self.reg(value);
                     let mem = self.amode(addr, offset as i64, inst);
@@ -311,6 +318,15 @@ impl<'a> Lower<'a> {
             let (target, _) = self.symbol_target(sym)?;
             self.consume(addr);
             self.emit(MInst::LoadSymbol { op, rd, target, offset });
+        } else if self.foldable_tls_addr(addr, inst)
+            && let InstData::TlsAddr { data } = *self.f.inst(self.f.value_inst(self.f.resolve(addr)).unwrap())
+            && op == LoadOp::Q64
+        {
+            // The one use of a local-exec TLS address is this 64-bit load:
+            // read it straight from the segment instead of materializing
+            // the address with `mov r, fs:0; lea r, [r + disp32]`.
+            self.consume(addr);
+            self.emit(MInst::TlsLoad { rd, target: RelocTarget::Data(data), offset });
         } else {
             let mem = self.amode(addr, i64::from(offset), inst);
             self.emit(MInst::Load { op, rd, mem });
@@ -352,6 +368,18 @@ impl<'a> Lower<'a> {
             TlsModel::InitialExec => Some(true),
             TlsModel::GeneralDynamic | TlsModel::LocalDynamic => None,
         }
+    }
+
+    /// `v` is a local-exec TLS address defined once, in this block, used
+    /// only here: the access can carry the TLS offset itself.
+    fn foldable_tls_addr(&self, v: Value, user: Inst) -> bool {
+        let v = self.f.resolve(v);
+        let Some(d) = self.f.value_inst(v) else { return false };
+        self.c.inst_block[d.index()] == self.c.inst_block[user.index()]
+            && self.c.uses[v.index()] == 1
+            && !self.c.fused[d.index()]
+            && self.c.hoist_to[d.index()] == NONE
+            && matches!(*self.f.inst(d), InstData::TlsAddr { data } if self.static_tls_block(data) == Some(false))
     }
 
     pub(super) fn symbol_target(&self, sym: Symbol) -> R<(RelocTarget, bool)> {
