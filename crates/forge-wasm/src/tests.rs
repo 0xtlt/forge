@@ -4324,3 +4324,23 @@ block5(res: i32):
         assert.equal(e.nested_if_else_guard(1, 5, 3), 2);
     "#);
 }
+
+#[test]
+fn v256_functions_return_unsupported() {
+    let srcs = [
+        "ptr32\nfunc @v256_param(v256) -> v256 export {\nblock0(v0: v256):\n  return v0\n}\n",
+        "ptr32\nfunc @v256_concat(v128) -> v128 export {\nblock0(v0: v128):\n  v1 = vconcat v0, v0\n  v2 = vhalf.hi v1\n  return v2\n}\n",
+        "ptr32\nfunc @v256_wide_op(i32) -> i32 export {\nblock0(v0: i32):\n  v1 = splat.i32x8 v0\n  v2 = viadd.i32x8 v1, v1\n  v3 = extractlane.i32x8 v2, 7\n  return v3\n}\n",
+        "ptr32\nfunc @v256_mem(i32) export {\nblock0(p: i32):\n  v0 = load.v256 p\n  store v0, p\n  return\n}\n",
+    ];
+    let target = isa(Triple::parse("wasm32-unknown-unknown").unwrap());
+    let mut ctx = CodegenContext::default();
+    for src in srcs {
+        let m = forge_ir::parse::parse_module(src).unwrap();
+        let (_, f) = m.defined_funcs().next().unwrap();
+        let err = target.compile_function(&m.decls, f, &mut ctx).unwrap_err();
+        assert!(matches!(err, forge_codegen::CodegenError::Unsupported(_)), "expected Unsupported, got {err:?}");
+    }
+    let err = lower_sig(&Signature::new(&[Type::V256], &[])).unwrap_err();
+    assert!(matches!(err, forge_codegen::CodegenError::Unsupported(_)));
+}

@@ -248,7 +248,8 @@ pub fn stack_addr_escapes_to_tail_call(
                     | InstData::ExtractLane { arg, .. }
                     | InstData::VUnary { arg, .. }
                     | InstData::VReduce { arg, .. }
-                    | InstData::VBitmask { arg, .. } => {
+                    | InstData::VBitmask { arg, .. }
+                    | InstData::VHalf { arg, .. } => {
                         if is_tainted(&tainted, arg) {
                             for r in f.inst_results(inst) {
                                 if !tainted[r.index()] {
@@ -264,7 +265,8 @@ pub fn stack_addr_escapes_to_tail_call(
                     | InstData::VBinary { args: [a, b], .. }
                     | InstData::VIcmp { args: [a, b], .. }
                     | InstData::VFcmp { args: [a, b], .. }
-                    | InstData::Shuffle { args: [a, b], .. } => {
+                    | InstData::Shuffle { args: [a, b], .. }
+                    | InstData::VConcat { args: [a, b] } => {
                         if is_tainted(&tainted, a) || is_tainted(&tainted, b) {
                             for r in f.inst_results(inst) {
                                 if !tainted[r.index()] {

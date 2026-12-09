@@ -1427,7 +1427,9 @@ fn simplify(c: &mut Cx, inst: Inst) -> Act {
         | InstData::VSelect { .. }
         | InstData::Shuffle { .. }
         | InstData::VReduce { .. }
-        | InstData::VBitmask { .. } => simplify_vector(c, d),
+        | InstData::VBitmask { .. }
+        | InstData::VConcat { .. }
+        | InstData::VHalf { .. } => simplify_vector(c, d),
         InstData::Store { flags, value, addr, offset } => {
             if let Some((base, off)) = fold_addr(c, addr, offset) {
                 return Act::Rewrite(InstData::Store { flags, value, addr: base, offset: off });
@@ -3794,6 +3796,42 @@ fn reassembled_vector_source(c: &Cx, shape: VecShape, lane: u8, v: Value, x: Val
 /// only get bit-exact constant folding (as for scalars).
 fn simplify_vector(c: &mut Cx, d: InstData) -> Act {
     use BinaryOp::*;
+    match d {
+        InstData::Splat { shape, .. }
+        | InstData::ExtractLane { shape, .. }
+        | InstData::InsertLane { shape, .. }
+        | InstData::VUnary { shape, .. }
+        | InstData::VBinary { shape, .. }
+        | InstData::VIcmp { shape, .. }
+        | InstData::VFcmp { shape, .. }
+        | InstData::VReduce { shape, .. }
+        | InstData::VBitmask { shape, .. }
+            if shape.wide() =>
+        {
+            return Act::Keep;
+        }
+        InstData::VSelect { args: [m, a, b] } if c.f.value_type(m) == Type::V256 => {
+            return if a == b { Act::Replace(a) } else { Act::Keep };
+        }
+        InstData::VHalf { hi, arg } => {
+            if let Some(InstData::VConcat { args }) = c.def(arg) {
+                return Act::Replace(args[usize::from(hi)]);
+            }
+            return Act::Keep;
+        }
+        InstData::VConcat { args: [lo, hi] } => {
+            if let (
+                Some(InstData::VHalf { hi: false, arg: a }),
+                Some(InstData::VHalf { hi: true, arg: b }),
+            ) = (c.def(lo), c.def(hi))
+                && c.f.resolve(a) == c.f.resolve(b)
+            {
+                return Act::Replace(c.f.resolve(a));
+            }
+            return Act::Keep;
+        }
+        _ => {}
+    }
     match d {
         InstData::Splat { shape, arg } => {
             if let Some((_, x)) = const_of(c.f, arg) {

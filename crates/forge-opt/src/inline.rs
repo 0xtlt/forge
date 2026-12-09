@@ -209,7 +209,8 @@ fn pruned_cost(f: &Function, consts: &[(usize, u128)], decls: &ModuleDecls, unro
                 | InstData::ExtractLane { arg, .. }
                 | InstData::VUnary { arg, .. }
                 | InstData::VBitmask { arg, .. }
-                | InstData::VReduce { arg, .. } => const_vals[f.resolve(arg).index()],
+                | InstData::VReduce { arg, .. }
+                | InstData::VHalf { arg, .. } => const_vals[f.resolve(arg).index()],
                 InstData::Icmp { args: [a, b], .. }
                 | InstData::Fcmp { args: [a, b], .. }
                 | InstData::Overflow { args: [a, b], .. }
@@ -217,7 +218,8 @@ fn pruned_cost(f: &Function, consts: &[(usize, u128)], decls: &ModuleDecls, unro
                 | InstData::VBinary { args: [a, b], .. }
                 | InstData::VIcmp { args: [a, b], .. }
                 | InstData::VFcmp { args: [a, b], .. }
-                | InstData::Shuffle { args: [a, b], .. } => {
+                | InstData::Shuffle { args: [a, b], .. }
+                | InstData::VConcat { args: [a, b] } => {
                     const_vals[f.resolve(a).index()] && const_vals[f.resolve(b).index()]
                 }
                 InstData::Select { cond, args: [a, b] } => {
@@ -235,7 +237,7 @@ fn pruned_cost(f: &Function, consts: &[(usize, u128)], decls: &ModuleDecls, unro
             if folds {
                 for r in f.inst_results(i) {
                     const_vals[r.index()] = true;
-                    if f.value_type(r) == Type::V128 {
+                    if f.value_type(r).is_vector() {
                         folded_v128 = true;
                     }
                 }
@@ -4987,7 +4989,8 @@ pub(crate) fn remap_fixed(d: &mut InstData, mv: impl Fn(Value) -> Value) {
         | InstData::ExtractLane { arg, .. }
         | InstData::VUnary { arg, .. }
         | InstData::VReduce { arg, .. }
-            | InstData::VBitmask { arg, .. } => *arg = mv(*arg),
+        | InstData::VBitmask { arg, .. }
+        | InstData::VHalf { arg, .. } => *arg = mv(*arg),
         InstData::VSelect { args } => {
             for a in args.iter_mut() {
                 *a = mv(*a);
@@ -5001,7 +5004,8 @@ pub(crate) fn remap_fixed(d: &mut InstData, mv: impl Fn(Value) -> Value) {
         | InstData::VBinary { args, .. }
         | InstData::VIcmp { args, .. }
         | InstData::VFcmp { args, .. }
-        | InstData::Shuffle { args, .. } => {
+        | InstData::Shuffle { args, .. }
+        | InstData::VConcat { args } => {
             args[0] = mv(args[0]);
             args[1] = mv(args[1]);
         }

@@ -3174,8 +3174,10 @@ impl X86Expose {
             if token.eq_ignore_ascii_case("avx") {
                 out.avx = true;
             } else if token.eq_ignore_ascii_case("avx2") {
+                out.avx = true;
                 out.avx2 = true;
             } else if token.eq_ignore_ascii_case("fma") {
+                out.avx = true;
                 out.fma = true;
             }
         }
@@ -4844,9 +4846,25 @@ fn avx_compare<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, x: CValue<'tcx>, y: CVal
 /// Any unhandled intrinsic in an exposed family must fail compilation with
 /// `span_fatal` rather than silently lowering to a runtime `abort()`.
 fn x86_family_exposed(rest: &str) -> bool {
-    // 256-bit / 512-bit variants (e.g. VPCLMULQDQ, VAES) belong to wider
-    // families that remain hidden behind CPUID masking.
-    if rest.ends_with(".256") || rest.ends_with(".512") {
+    x86_family_exposed_with(rest, x86_expose())
+}
+
+fn x86_family_exposed_with(rest: &str, expose: X86Expose) -> bool {
+    if rest.ends_with(".512") {
+        return false;
+    }
+    if expose.avx && rest.starts_with("avx.") {
+        return true;
+    }
+    if expose.avx2 && rest.starts_with("avx2.") {
+        return true;
+    }
+    if expose.fma && rest.starts_with("fma.") {
+        return true;
+    }
+    // 256-bit variants of non-AVX families (e.g. VPCLMULQDQ, VAES) remain
+    // hidden behind CPUID masking.
+    if rest.ends_with(".256") {
         return false;
     }
     rest.starts_with("sse.")
@@ -6344,7 +6362,7 @@ fn codegen_x86_pcmpstr<'tcx>(
 mod x86_cpuid_tests {
     use super::{
         CpuidReg, X86_KEPT, X86Expose, X86ExposeGroup, x86_cpuid_keep_mask_for,
-        x86_cpuid_kept_feature_with, x86_family_exposed,
+        x86_cpuid_kept_feature_with, x86_family_exposed_with,
     };
 
     /// Pure reference of the masking applied by `codegen_cpuid` to `(eax, ebx, ecx, edx)`.
@@ -6534,13 +6552,29 @@ mod x86_cpuid_tests {
             assert!(!x86_cpuid_kept_feature_with(still_masked, expose), "{still_masked} must stay masked");
         }
 
-        // Individual opt-ins only toggle their own family.
+        // Individual opt-ins toggle their own family; avx2 and fma imply avx.
         let avx_only = X86Expose::parse("avx");
         assert_eq!(mask_cpuid(1, 0, all, avx_only)[2] ^ def_l1, (1 << 26) | (1 << 27) | (1 << 28));
         assert_eq!(mask_cpuid(7, 0, all, avx_only)[1], def_l7);
         assert!(x86_cpuid_kept_feature_with("avx", avx_only));
         assert!(!x86_cpuid_kept_feature_with("avx2", avx_only));
         assert!(!x86_cpuid_kept_feature_with("fma", avx_only));
+
+        let avx2_opt = X86Expose::parse("avx2");
+        assert!(avx2_opt.avx && avx2_opt.avx2 && !avx2_opt.fma);
+        assert_eq!(mask_cpuid(1, 0, all, avx2_opt)[2] ^ def_l1, (1 << 26) | (1 << 27) | (1 << 28));
+        assert_eq!(mask_cpuid(7, 0, all, avx2_opt)[1] ^ def_l7, 1 << 5);
+        assert!(x86_cpuid_kept_feature_with("avx", avx2_opt));
+        assert!(x86_cpuid_kept_feature_with("avx2", avx2_opt));
+        assert!(!x86_cpuid_kept_feature_with("fma", avx2_opt));
+
+        let fma_opt = X86Expose::parse("fma");
+        assert!(fma_opt.avx && fma_opt.fma && !fma_opt.avx2);
+        assert_eq!(mask_cpuid(1, 0, all, fma_opt)[2] ^ def_l1, (1 << 12) | (1 << 26) | (1 << 27) | (1 << 28));
+        assert_eq!(mask_cpuid(7, 0, all, fma_opt)[1], def_l7);
+        assert!(x86_cpuid_kept_feature_with("avx", fma_opt));
+        assert!(x86_cpuid_kept_feature_with("fma", fma_opt));
+        assert!(!x86_cpuid_kept_feature_with("avx2", fma_opt));
     }
 
     #[test]
@@ -6563,7 +6597,10 @@ mod x86_cpuid_tests {
             "bmi.bextr.32",
             "bmi2.pdep.64",
         ] {
-            assert!(x86_family_exposed(exposed), "`{exposed}` should be treated as exposed");
+            assert!(
+                x86_family_exposed_with(exposed, X86Expose::DEFAULT),
+                "`{exposed}` should be treated as exposed"
+            );
         }
         for hidden in [
             "avx.hadd.ps.256",
@@ -6584,7 +6621,39 @@ mod x86_cpuid_tests {
             "vcvtps2ph.128",
             "sse4a.extrq",
         ] {
-            assert!(!x86_family_exposed(hidden), "`{hidden}` should remain hidden");
+            assert!(
+                !x86_family_exposed_with(hidden, X86Expose::DEFAULT),
+                "`{hidden}` should remain hidden"
+            );
+        }
+
+        // FORGE_X86_EXPOSE exposes matching avx/avx2/fma families to span_fatal
+        // while keeping AVX-512, VPCLMULQDQ, VAES, and F16C hidden.
+        let avx_only = X86Expose::parse("avx");
+        assert!(x86_family_exposed_with("avx.hadd.ps.256", avx_only));
+        assert!(!x86_family_exposed_with("avx2.pshuf.b", avx_only));
+        assert!(!x86_family_exposed_with("fma.vfmadd.ps", avx_only));
+
+        let avx2 = X86Expose::parse("avx2");
+        assert!(x86_family_exposed_with("avx.hadd.ps.256", avx2));
+        assert!(x86_family_exposed_with("avx2.pshuf.b", avx2));
+        assert!(!x86_family_exposed_with("fma.vfmadd.ps", avx2));
+
+        let all = X86Expose::parse("avx,avx2,fma");
+        assert!(x86_family_exposed_with("avx.hadd.ps.256", all));
+        assert!(x86_family_exposed_with("avx2.pshuf.b", all));
+        assert!(x86_family_exposed_with("fma.vfmadd.ps", all));
+        assert!(x86_family_exposed_with("fma.vfmadd.ps.256", all));
+        for still_hidden in [
+            "avx512.mask.add.ps.512",
+            "pclmulqdq.256",
+            "pclmulqdq.512",
+            "aesni.aesenc.256",
+            "aesni.aesenc.512",
+            "vcvtps2ph.128",
+            "vcvtps2ph.256",
+        ] {
+            assert!(!x86_family_exposed_with(still_hidden, all), "`{still_hidden}` must stay hidden");
         }
     }
 
