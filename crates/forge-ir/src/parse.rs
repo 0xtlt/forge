@@ -906,6 +906,10 @@ fn parse_body(p: &mut P<'_>, decls: &ModuleDecls, decl: &FuncDecl) -> R<Function
             f.heap_promoted = p.integer("promoted size")?;
             continue;
         }
+        if first == "heap_promoted" && cur.is_none() {
+            f.heap_promoted = p.integer("promoted size")?;
+            continue;
+        }
         if matches!(first, "ro_args" | "deref_args" | "noalias_args") && cur.is_none() {
             let mut l = Vec::new();
             while !p.at_eol() {
