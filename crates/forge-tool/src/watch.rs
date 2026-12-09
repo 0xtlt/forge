@@ -1389,7 +1389,7 @@ fn watch(opts: &Options, forge: &Path, cwd: &Path, default_root: &Path) -> Resul
             if let Some(run) = run.take() {
                 run.stop();
             }
-            return Ok(child::INTERRUPTED_CODE);
+            return Ok(child::interrupted_code());
         }
         if let Some(current) = &mut run
             && let Some(code) = current.poll()

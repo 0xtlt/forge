@@ -9,12 +9,12 @@
 
 use std::io;
 use std::process::{Child, Command, ExitStatus};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::time::Duration;
 #[cfg(unix)]
 use std::time::Instant;
 
-static INTERRUPTED: AtomicBool = AtomicBool::new(false);
+static INTERRUPTED: AtomicI32 = AtomicI32::new(0);
 static BUSY: AtomicBool = AtomicBool::new(false);
 
 /// Makes `cmd` the leader of a new process group (Unix).
@@ -32,7 +32,7 @@ pub fn catch_interrupts() {
     #[cfg(unix)]
     {
         extern "C" fn on_signal(signal: libc::c_int) {
-            if !BUSY.load(Ordering::SeqCst) || INTERRUPTED.swap(true, Ordering::SeqCst) {
+            if !BUSY.load(Ordering::SeqCst) || INTERRUPTED.swap(signal, Ordering::SeqCst) != 0 {
                 // SAFETY: `_exit` is async-signal-safe.
                 unsafe { libc::_exit(128 + signal) };
             }
@@ -53,11 +53,17 @@ pub fn set_busy(busy: bool) {
 
 /// Whether the user asked to stop (see [`catch_interrupts`]).
 pub fn interrupted() -> bool {
-    INTERRUPTED.load(Ordering::SeqCst)
+    INTERRUPTED.load(Ordering::SeqCst) != 0
 }
 
-/// The exit code of a run the user interrupted.
-pub const INTERRUPTED_CODE: i32 = 130;
+/// The exit code of a run the user interrupted: 128 + the signal, as the
+/// shells report it (130, SIGINT, when none was recorded).
+pub fn interrupted_code() -> i32 {
+    match INTERRUPTED.load(Ordering::SeqCst) {
+        0 => 130,
+        signal => 128 + signal,
+    }
+}
 
 /// Is any process of the group `pid` led still running?
 #[cfg(unix)]
