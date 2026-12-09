@@ -2467,7 +2467,9 @@ fn layout_frame(lc: &LowerCtx, ec: &mut EmitCtx, f: &Function, decls: &forge_ir:
         ec.slot_off[c] = off;
         off = off.checked_add(8).ok_or_else(|| CodegenError::Abi("stack frame too large".into()))?;
     }
-    let needs_frame = lc.has_calls || off > 0 || !saved.is_empty() || funclet;
+    // An over-aligned slot realigns rsp: that prologue is needed even when
+    // nothing else is kept on the stack (a zero-sized slot alone).
+    let needs_frame = lc.has_calls || off > 0 || !saved.is_empty() || funclet || realign > 0;
     // After `push rbp` the stack is 16-byte aligned; keep it so below the
     // callee-saved pushes.
     let mut locals = align_up(off, 16);
