@@ -4322,11 +4322,11 @@ block5(res: i32):
     "#);
 }
 
-/// `(name, symbol index)` of the defined function symbols and the
-/// `(priority, symbol index)` entries of WASM_INIT_FUNCS, from an object.
-fn linking_init_funcs(bytes: &[u8]) -> (Vec<(String, u32)>, Vec<(u32, u32)>) {
-    let mut funcs = Vec::new();
-    let mut inits = Vec::new();
+/// `(priority, function name)` of every WASM_INIT_FUNCS entry of an object.
+fn linking_init_funcs(bytes: &[u8]) -> Vec<(u32, String)> {
+    // Function symbol names by symbol index (empty for other symbols).
+    let mut funcs: Vec<Option<String>> = Vec::new();
+    let mut inits: Vec<(u32, u32)> = Vec::new();
     let (_, linking) = custom_section_payloads(bytes)
         .into_iter()
         .find(|(name, _)| name == "linking")
@@ -4340,7 +4340,7 @@ fn linking_init_funcs(bytes: &[u8]) -> (Vec<(String, u32)>, Vec<(u32, u32)>) {
         let subend = j + sublen;
         if sub == 8 {
             let count = read_uleb(&linking, &mut j);
-            for i in 0..count {
+            for _ in 0..count {
                 let kind = linking[j];
                 j += 1;
                 let flags = read_uleb(&linking, &mut j);
@@ -4349,14 +4349,15 @@ fn linking_init_funcs(bytes: &[u8]) -> (Vec<(String, u32)>, Vec<(u32, u32)>) {
                         let _idx = read_uleb(&linking, &mut j);
                         let is_undef = (flags & 0x10) != 0;
                         let explicit = (flags & 0x40) != 0;
-                        if !is_undef || explicit {
+                        let name = if !is_undef || explicit {
                             let nlen = read_uleb(&linking, &mut j) as usize;
                             let name = std::str::from_utf8(&linking[j..j + nlen]).unwrap().to_string();
                             j += nlen;
-                            if kind == 0 {
-                                funcs.push((name, i));
-                            }
-                        }
+                            Some(name)
+                        } else {
+                            None
+                        };
+                        funcs.push(if kind == 0 { name } else { None });
                     }
                     1 => {
                         let nlen = read_uleb(&linking, &mut j) as usize;
@@ -4366,6 +4367,7 @@ fn linking_init_funcs(bytes: &[u8]) -> (Vec<(String, u32)>, Vec<(u32, u32)>) {
                             let _off = read_uleb(&linking, &mut j);
                             let _size = read_uleb(&linking, &mut j);
                         }
+                        funcs.push(None);
                     }
                     other => panic!("unexpected symtab kind {other}"),
                 }
@@ -4380,7 +4382,13 @@ fn linking_init_funcs(bytes: &[u8]) -> (Vec<(String, u32)>, Vec<(u32, u32)>) {
         }
         j = subend;
     }
-    (funcs, inits)
+    inits
+        .into_iter()
+        .map(|(priority, sym)| {
+            let name = funcs[sym as usize].clone().expect("init func is not a named function symbol");
+            (priority, name)
+        })
+        .collect()
 }
 
 #[test]
@@ -4403,15 +4411,7 @@ block0:
 "#;
     let m = forge_ir::parse::parse_module(ir).unwrap();
     let obj = compile_wasm_module(&m);
-    let (funcs, inits) = linking_init_funcs(&obj);
-    let sym = |n: &str| {
-        funcs
-            .iter()
-            .find(|(f, _)| f == n)
-            .unwrap_or_else(|| panic!("no function symbol {n}"))
-            .1
-    };
-    assert_eq!(inits, vec![(65535, sym("first")), (200, sym("second"))]);
+    assert_eq!(linking_init_funcs(&obj), vec![(65535, "first".to_string()), (200, "second".to_string())]);
 }
 
 #[test]
