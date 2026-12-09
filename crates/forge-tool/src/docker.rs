@@ -2265,7 +2265,6 @@ mod tests {
         let d = Dir::new("globs");
         let (a, b, c, x, t1, t2) = (pkg("a"), pkg("b"), pkg("c"), pkg("x"), pkg("tool1"), pkg("tool9"));
         d.write(&[
-                // Cargo reads `exclude` literally: `crates/legacy/*` is no glob, so it excludes nothing.
             ("Cargo.toml", "[workspace]\nmembers = [\"crates/**\", \"tools/tool[0-5]\"]\nexclude = [\"crates/legacy/*\", \"crates/b\"]\n"),
             ("crates/a/Cargo.toml", &a),
             ("crates/nested/deep/c/Cargo.toml", &c),
@@ -2276,6 +2275,7 @@ mod tests {
         ]);
         let r = prepare(&d.0.join("Cargo.toml")).unwrap();
         let names: BTreeSet<&str> = r.packages.iter().map(|p| p.name.as_str()).collect();
+        // Cargo reads `exclude` literally: `crates/legacy/*` is no glob, so `crates/legacy/x` stays.
         assert_eq!(names, BTreeSet::from(["a", "c", "x", "tool1"]));
         assert!(wildcard(b"[!a-c]x?", b"dxy") && !wildcard(b"[!a-c]x?", b"bxy") && wildcard(b"[ab]*", b"b1"));
     }
