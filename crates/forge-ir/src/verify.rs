@@ -308,13 +308,18 @@ pub fn verify_function(f: &Function, decls: Option<&ModuleDecls>) -> Result<(), 
     };
     let dominates = |a: Block, b: Block| dt.as_ref().map_or(a == b, |dt| dt.dominates(a, b));
 
-    // Is `v` available at instruction `user` (in block `ub`)?
+    // Is `v` available at instruction `user` (in block `ub`)? The def must
+    // name an existing parameter or result: passes index by that number.
     let available = |v: Value, ub: Block, upos: u32| -> bool {
         match f.value_def(v) {
-            ValueDef::Param(b, _) => in_layout.contains(b.index()) && dominates(b, ub),
-            ValueDef::Result(di, _) => {
+            ValueDef::Param(b, k) => {
+                in_layout.contains(b.index())
+                    && usize::from(k) < f.blocks[b.index()].params.len()
+                    && dominates(b, ub)
+            }
+            ValueDef::Result(di, k) => {
                 let db = inst_block[di.index()];
-                if !db.is_valid() {
+                if !db.is_valid() || usize::from(k) >= f.results[di.index()].len as usize {
                     return false;
                 }
                 if db == ub { inst_pos[di.index()] < upos } else { dominates(db, ub) }
@@ -353,7 +358,16 @@ pub fn verify_function(f: &Function, decls: Option<&ModuleDecls>) -> Result<(), 
                 }
             });
             if let Some(v) = bad {
-                return err(format!("{inst} in {b} uses {v} which does not dominate it"));
+                let why = match f.value_def(v) {
+                    ValueDef::Param(pb, k) if usize::from(k) >= f.block_params(pb).len() => {
+                        format!("{v} is not parameter {k} of {pb}")
+                    }
+                    ValueDef::Result(di, k) if usize::from(k) >= f.num_results(di) => {
+                        format!("{v} is not result {k} of {di}")
+                    }
+                    _ => format!("{v} which does not dominate it"),
+                };
+                return err(format!("{inst} in {b} uses {why}"));
             }
             if let Some(msg) = result_mismatch(f, inst, ptr_ty) {
                 return err(format!("{inst}: {msg}"));
@@ -722,6 +736,44 @@ mod tests {
             " v0 = call @g()\n invoke block1, unwind block2(v0)\nblock1:\n return\nblock2(v1: i64): cold\n v2 = landingpad\n return\n",
         );
         assert!(message(&bad).contains("unwind argument"), "{}", message(&bad));
+    }
+
+    #[test]
+    fn operands_must_name_an_existing_param_or_result() {
+        let message = |f: &Function| verify_function(f, None).unwrap_err().msg;
+        let base = || {
+            let mut f = Function::new("f", Signature::new(&[Type::I32], &[]));
+            let entry = f.append_block();
+            let p = f.append_block_param(entry, Type::I32);
+            let add = f.make_inst(InstData::Binary { op: BinaryOp::Iadd, args: [p, p] }, &[Type::I32]);
+            f.append_inst(entry, add);
+            let ret = f.make_inst(InstData::Return { args: ValueList::EMPTY }, &[]);
+            f.append_inst(entry, ret);
+            (f, entry, add)
+        };
+        verify_function(&base().0, None).unwrap();
+
+        // A value that claims to be a parameter the block does not have.
+        let (mut f, entry, add) = base();
+        let stray = f.make_value(Type::I32, ValueDef::Param(entry, 1));
+        let InstData::Binary { args, .. } = &mut f.insts[add.index()] else { panic!() };
+        args[1] = stray;
+        assert!(message(&f).contains("is not parameter 1"), "{}", message(&f));
+
+        // A value that claims to be a result the instruction does not have.
+        let (mut f, entry, add) = base();
+        let c = f.make_inst(InstData::Iconst { ty: Type::I32, imm: 1 }, &[Type::I32]);
+        f.blocks[entry.index()].insts.insert(0, c);
+        let stray = f.make_value(Type::I32, ValueDef::Result(c, 1));
+        let InstData::Binary { args, .. } = &mut f.insts[add.index()] else { panic!() };
+        args[1] = stray;
+        assert!(message(&f).contains("is not result 1"), "{}", message(&f));
+
+        // Unused values keep a stale position after a pass removes their
+        // parameter: only operands are checked.
+        let (mut f, entry, _) = base();
+        f.make_value(Type::I32, ValueDef::Param(entry, 7));
+        verify_function(&f, None).unwrap();
     }
 
     #[test]
