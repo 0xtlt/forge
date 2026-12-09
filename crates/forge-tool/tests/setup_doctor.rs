@@ -1287,3 +1287,131 @@ fn foreign_plugin_next_to_forge_suggests_file_removal_not_rm_r() {
     assert!(line(&slot_out, "warn", "plugin").contains("is for another machine"), "{}", slot_out.stdout);
     assert!(slot_out.stdout.contains(&format!("rm -r {}", slot_dir.display())), "{}", slot_out.stdout);
 }
+
+/// `forge setup` as a user runs it, without `FORGE_HOME`: `~/.forge` is in
+/// `home`, and the plugin next to `forge` comes before the installed ones.
+fn setup_without_forge_home(f: &Fixture, home: &Path) -> String {
+    let mut cmd = Command::new(f.exe());
+    for (name, _) in std::env::vars_os() {
+        if ["FORGE_", "__FORGE_", "CARGO", "RUSTUP", "RUSTC"].iter().any(|p| name.to_string_lossy().starts_with(p)) {
+            cmd.env_remove(&name);
+        }
+    }
+    let out = cmd
+        .arg("setup")
+        .current_dir(f.0.join("project"))
+        .env("HOME", home)
+        .env("RUSTUP_HOME", f.0.join("rustup"))
+        .env("CARGO_HOME", f.0.join("cargo-home"))
+        .env("PATH", format!("{}:/usr/bin:/bin", f.0.join("path").display()))
+        .env("__FORGE_ROSETTA", "0")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert!(out.status.success(), "{stdout}{}", String::from_utf8_lossy(&out.stderr));
+    stdout
+}
+
+/// How many `backend` lines of `forge setup` name `plugin`.
+fn listed(stdout: &str, plugin: &Path) -> usize {
+    let canonical = plugin.canonicalize().unwrap();
+    stdout.lines().filter(|l| l.strip_prefix("backend    ").is_some_and(|p| Path::new(p.split(" (").next().unwrap()) == canonical)).count()
+}
+
+/// A plugin as `forge setup` would see it: linked against `driver`.
+fn stand_in(driver: &str, extra: &str) -> String {
+    format!("\0@rpath/librustc_driver-{driver}.{DLL}\0{extra}")
+}
+
+fn marker_text(host: &str, toolchain: &str) -> String {
+    format!("rustc 1.102.0-nightly (8eb778d04)\ncommit-hash: 8eb778d04\nhost: {host}\nrelease: 1.102.0-nightly\ntoolchain: {toolchain}\n")
+}
+
+fn other_host() -> &'static str {
+    if HOST == "x86_64-apple-darwin" { "aarch64-apple-darwin" } else { "x86_64-apple-darwin" }
+}
+
+/// `forge setup` with a new plugin next to `forge`, and in `~/.forge` a
+/// plugin for another machine on top plus an older one of this machine in a
+/// per-toolchain slot (#745): each slot is listed once, and the top one ends
+/// with the new plugin and this machine's marker.
+#[test]
+fn setup_lists_each_slot_once_with_the_marker_of_its_plugin() {
+    let f = Fixture::new("slots");
+    let foreign_name = format!("{PINNED}-{}", other_host());
+    f.toolchain_for(other_host(), &f.0.join("rustup/toolchains").join(&foreign_name), "8eb778d04", "ffeeddccbbaa9988");
+    let home = f.0.join("user");
+    let backend = home.join(".forge/backend");
+    let (top, slot) = (backend.join(PLUGIN), backend.join(PINNED).join(PLUGIN));
+    fs::create_dir_all(slot.parent().unwrap()).unwrap();
+    fs::write(&slot, stand_in("0011223344556677", "")).unwrap();
+    fs::write(slot.with_extension("rustc-version"), marker_text(HOST, PINNED)).unwrap();
+    fs::write(&top, stand_in("ffeeddccbbaa9988", "")).unwrap();
+    fs::write(top.with_extension("rustc-version"), marker_text(other_host(), &foreign_name)).unwrap();
+    let fresh = stand_in("0011223344556677", "new");
+    fs::write(f.exe().with_file_name(PLUGIN), &fresh).unwrap();
+
+    let stdout = setup_without_forge_home(&f, &home);
+    assert_eq!((listed(&stdout, &top), listed(&stdout, &slot)), (1, 1), "{stdout}");
+    assert!(!stdout.contains("another machine"), "{stdout}");
+    assert_eq!(fs::read_to_string(&top).unwrap(), fresh);
+    assert!(fs::read_to_string(top.with_extension("rustc-version")).unwrap().contains(&format!("host: {HOST}\n")));
+}
+
+/// Two new plugins for the same slot: the plugin next to `forge` and one
+/// bundled in `../backend`. The first found keeps the slot, and the other is
+/// listed as skipped rather than silently copied over it.
+#[test]
+fn setup_keeps_the_first_of_two_new_plugins_for_a_slot() {
+    let f = Fixture::new("two-new");
+    let home = f.0.join("user");
+    let fresh = stand_in("0011223344556677", "next to forge");
+    fs::write(f.exe().with_file_name(PLUGIN), &fresh).unwrap();
+    let bundled = f.0.join("backend").join(PLUGIN);
+    fs::create_dir_all(bundled.parent().unwrap()).unwrap();
+    fs::write(&bundled, stand_in("0011223344556677", "bundled")).unwrap();
+
+    let stdout = setup_without_forge_home(&f, &home);
+    let top = home.join(".forge/backend").join(PLUGIN);
+    assert_eq!(fs::read_to_string(&top).unwrap(), fresh);
+    assert_eq!(listed(&stdout, &top), 1, "{stdout}");
+    assert!(stdout.contains(&format!("backend    {} (skipped: ", bundled.canonicalize().unwrap().display())), "{stdout}");
+}
+
+/// With `FORGE_HOME`, installed plugins come before the one next to `forge`:
+/// the new plugin still takes the slot, which is listed once.
+#[test]
+fn setup_with_forge_home_lists_a_replaced_slot_once() {
+    let f = Fixture::new("forge-home-order");
+    f.setup();
+    let top = f.home().join("backend").join(PLUGIN);
+    let fresh = stand_in("0011223344556677", "new");
+    fs::write(f.exe().with_file_name(PLUGIN), &fresh).unwrap();
+    let out = f.forge(&["setup"], &[]);
+    assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+    assert_eq!(listed(&out.stdout, &top), 1, "{}", out.stdout);
+    assert_eq!(fs::read_to_string(&top).unwrap(), fresh);
+    assert!(fs::read_to_string(f.marker()).unwrap().contains(&format!("host: {HOST}\n")));
+}
+
+/// Nothing to install: each reason is given, a plugin for another machine
+/// as well as one whose rustc is not installed.
+#[test]
+fn setup_with_nothing_to_install_says_why() {
+    let f = Fixture::new("nothing");
+    let backend = f.home().join("backend");
+    let (top, slot) = (backend.join(PLUGIN), backend.join("gone").join(PLUGIN));
+    fs::create_dir_all(slot.parent().unwrap()).unwrap();
+    fs::write(&top, stand_in("ffeeddccbbaa9988", "")).unwrap();
+    fs::write(top.with_extension("rustc-version"), marker_text(other_host(), &format!("{PINNED}-{}", other_host()))).unwrap();
+    fs::write(&slot, stand_in("9999999999999999", "")).unwrap();
+    let out = f.forge(&["setup"], &[]);
+    assert_eq!(out.code, 1, "{}{}", out.stdout, out.stderr);
+    assert!(out.stderr.contains("was built for another machine") && out.stderr.contains("rustc that is not installed"), "{}", out.stderr);
+    // Alone, the plugin for another machine is the reason.
+    fs::remove_dir_all(slot.parent().unwrap()).unwrap();
+    let out = f.forge(&["setup"], &[]);
+    assert_eq!(out.code, 1, "{}{}", out.stdout, out.stderr);
+    assert!(out.stderr.contains(&format!("{} was built for another machine", top.display())), "{}", out.stderr);
+    assert!(!out.stderr.contains("not installed") && !out.stderr.contains("no Rust toolchain"), "{}", out.stderr);
+}

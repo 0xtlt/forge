@@ -5069,7 +5069,15 @@ pub fn setup_cmd(args: &[String]) -> i32 {
 
     let mut resolved = Vec::new();
     let mut skipped: Vec<(PathBuf, String)> = Vec::new();
+    // Installed plugins built for another machine: no rustc here loads them,
+    // and their marker must not be written again (over a new plugin in
+    // their slot, say).
+    let mut foreign: Vec<PathBuf> = Vec::new();
     for (plugin, source) in sources {
+        if !is_explicit && Marker::read(&plugin).is_some_and(|m| m.foreign()) {
+            foreign.push(plugin);
+            continue;
+        }
         // What the plugin links against decides: the marker must not name the
         // toolchain of another rustc, whatever is selected here. When a
         // rustc_driver hash is present, prefer a pinned rustup toolchain over
@@ -5107,19 +5115,42 @@ pub fn setup_cmd(args: &[String]) -> i32 {
         resolved.push((source, tc));
     }
     if resolved.is_empty() {
+        // Every reason there is.
+        for plugin in &foreign {
+            eprintln!("forge: {} was built for another machine. Build the plugin on this one and pass --backend <path>.", plugin.display());
+        }
         if let Some((plugin, driver)) = skipped.first() {
             eprintln!("forge: {} was built for a rustc that is not installed ({driver}). Install its toolchain, or build the plugin again.", plugin.display());
-        } else {
+        } else if foreign.is_empty() {
             eprintln!("forge: no Rust toolchain found (install rustup, or ensure rustc and cargo are on PATH)");
         }
         return 1;
     }
 
     let bin = bin_dir.join(format!("forge{}", std::env::consts::EXE_SUFFIX));
-    let mut installed = Vec::with_capacity(resolved.len());
+    // Where each plugin went, and whether it is a new one (not the plugin
+    // already in that slot, installed again in place).
+    let mut installed: Vec<(PathBuf, Toolchain, Marker, bool)> = Vec::with_capacity(resolved.len());
+    // New plugins whose slot an earlier one took: (plugin, slot).
+    let mut shadowed: Vec<(PathBuf, PathBuf)> = Vec::new();
+    let same = |a: &Path, b: &Path| a == b || a.canonicalize().is_ok_and(|a| b.canonicalize().is_ok_and(|b| a == b));
     for (source, tc) in resolved {
         let marker = Marker { version: tc.version.clone(), toolchain: tc.pinned_name() };
         let dest = plugin_dest(&backend_dir, &source, &tc);
+        let new = !same(&source, &dest);
+        // Each slot is listed, and has its marker written, once. A new plugin
+        // takes the slot of the one installed there; between new plugins,
+        // the first found (`find_plugins`' order) keeps it.
+        let slot = installed.iter().position(|(d, ..)| same(d, &dest));
+        match slot {
+            // An installed plugin whose slot a new one took in this run: gone.
+            Some(_) if !new => continue,
+            Some(i) if installed[i].3 => {
+                shadowed.push((source, dest));
+                continue;
+            }
+            _ => {}
+        }
         let step = || -> std::io::Result<()> {
             if let Some(parent) = dest.parent() {
                 store::create_private_dir_all(parent)?;
@@ -5139,7 +5170,10 @@ pub fn setup_cmd(args: &[String]) -> i32 {
             eprintln!("forge: setup failed: {e}");
             return 1;
         }
-        installed.push((dest, tc, marker));
+        match slot {
+            Some(i) => installed[i] = (dest, tc, marker, new),
+            None => installed.push((dest, tc, marker, new)),
+        }
     }
     let bin_step = || -> std::io::Result<()> {
         store::create_private_dir_all(&bin_dir)?;
@@ -5149,7 +5183,7 @@ pub fn setup_cmd(args: &[String]) -> i32 {
         eprintln!("forge: setup failed: {e}");
         return 1;
     }
-    for (dest, tc, marker) in &installed {
+    for (dest, tc, marker, _) in &installed {
         println!("backend    {}\n           for {}", dest.display(), tc.version.lines().next().unwrap_or(""));
         match &marker.toolchain {
             Some(name) if tc.name().as_ref() == Some(name) => println!("toolchain  {name}"),
@@ -5160,6 +5194,13 @@ pub fn setup_cmd(args: &[String]) -> i32 {
     }
     for (plugin, driver) in &skipped {
         println!("backend    {} (skipped: matching rustc not installed, {driver})", plugin.display());
+    }
+    for (plugin, dest) in &shadowed {
+        println!("backend    {} (skipped: {} has the plugin found before it)", plugin.display(), dest.display());
+    }
+    // Unless a plugin for this machine took its place.
+    for plugin in foreign.iter().filter(|p| !installed.iter().any(|(d, ..)| same(d, p))) {
+        println!("backend    {} (skipped: built for another machine)", plugin.display());
     }
     println!("forge      {}", bin.display());
     for check in [crate::doctor::forge_on_path(), crate::doctor::ccache()].into_iter().flatten() {
