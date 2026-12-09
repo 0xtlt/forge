@@ -7263,8 +7263,8 @@ fn codegen_x86_intrinsic_call<'tcx>(
     let base = base.trim_end_matches(".128").trim_end_matches(".256");
     // `_mm256_zeroupper`/`_mm256_zeroall` only avoid SSE/AVX transition
     // penalties; no Rust value depends on them, so they compile to nothing.
-    // On Win64, `std_detect` reports AVX, so code guarded by it (rand_chacha,
-    // ...) reaches them at run time.
+    // `std_detect` reports AVX across all OSes, so code guarded by it
+    // (rand_chacha, ...) reaches them at run time.
     if matches!(rest, "avx.vzeroupper" | "avx.vzeroall") {
         return;
     }

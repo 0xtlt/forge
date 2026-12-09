@@ -973,10 +973,7 @@ fn x86_target_config_features(cpu: &str, target_feature: &str, host_native: &[&s
         | "znver3"
         | "znver4"
         | "znver5"
-        | "bdver4"
-        | "lujiazui"
-        | "yongfeng"
-        | "shijidadao" => {
+        | "bdver4" => {
             f.enable("avx2");
             f.fma = true;
             f.popcnt = true;
