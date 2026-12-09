@@ -292,11 +292,13 @@ pub(crate) fn system_malloc_fast_path(tcx: TyCtxt<'_>) -> bool {
     t.is_like_darwin && t.pointer_width == 64 && !crate::env_flag("FORGE_NO_ALLOC_FAST_PATH")
 }
 
-/// Use the process heap only for the ordinary allocator supplied by std.
+/// Use the process heap only for the ordinary allocator supplied by std
+/// when this crate generates the allocator shim itself.
 pub(crate) fn windows_heap_shim(tcx: TyCtxt<'_>) -> bool {
     crate::is_win64(&tcx.sess.target)
         && tcx.crate_types() == [crate::CrateType::Executable]
-        && tcx.allocator_kind(()) == Some(rustc_ast::expand::allocator::AllocatorKind::Default)
+        && rustc_codegen_ssa::base::allocator_kind_for_codegen(tcx)
+            == Some(rustc_ast::expand::allocator::AllocatorKind::Default)
         && tcx.crates(()).iter().any(|&c| tcx.crate_name(c) == rustc_span::sym::std)
         && !crate::env_flag("FORGE_NO_ALLOC_FAST_PATH")
 }
@@ -340,13 +342,15 @@ fn system_alloc(tcx: TyCtxt<'_>) -> Option<crate::backend::SystemAlloc> {
 /// With the default allocator, the shim this crate is linked with defines
 /// `__rust_alloc` and friends as jumps to std's `__rdl_alloc`...: the
 /// crate's own calls go there directly (what LTO makes of the shim), one
-/// taken branch less per allocation and per free. Only known where the
-/// shim is generated (an executable); libraries keep calling the shim.
+/// taken branch less per allocation and per free. Only known where this
+/// crate actually generates the shim (a statically linked executable);
+/// libraries and executables linking a dynamic crate such as `libstd.so`
+/// keep calling `__rust_alloc` and friends exported by the dylib.
 fn allocator_redirects(tcx: TyCtxt<'_>) -> Vec<(String, String)> {
     use rustc_ast::expand::allocator::{ALLOCATOR_METHODS, AllocatorKind, default_fn_name, global_fn_name};
     use rustc_symbol_mangling::mangle_internal_symbol;
     if crate::env_flag("FORGE_NO_ALLOC_REDIRECT") || windows_heap_shim(tcx)
-        || tcx.allocator_kind(()) != Some(AllocatorKind::Default)
+        || rustc_codegen_ssa::base::allocator_kind_for_codegen(tcx) != Some(AllocatorKind::Default)
         || tcx.crate_types().iter().any(|t| *t != crate::CrateType::Executable)
     {
         return Vec::new();
@@ -1260,6 +1264,160 @@ fn whole_program_keys_follow_the_export_contract() {
     assert_ne!(k_off, k_use1);
     assert_ne!(k_gen, k_use1);
     assert_ne!(k_use1, k_use2);
+}
+
+/// Compiling a heap-allocating executable with `-C prefer-dynamic` links
+/// dynamically against `libstd` (whose allocator shim exports `__rust_alloc`
+/// etc. while keeping `__rdl_alloc` hidden on ELF). The executable must keep
+/// calling `__rust_*` instead of redirecting to `__rdl_*`, and link and run
+/// cleanly at both `-O0` and `-O2`.
+#[test]
+fn prefer_dynamic_executable_uses_dylib_allocator_shim() {
+    use object::{Object as _, ObjectSymbol as _};
+    use std::process::Command;
+
+    let lib_name = if cfg!(target_os = "windows") {
+        "rustc_codegen_forge.dll"
+    } else if cfg!(target_os = "macos") {
+        "librustc_codegen_forge.dylib"
+    } else {
+        "librustc_codegen_forge.so"
+    };
+    let plugin = std::env::var_os("FORGE_BACKEND")
+        .map(PathBuf::from)
+        .or_else(|| {
+            let exe = std::env::current_exe().ok()?;
+            exe.ancestors().take(6).map(|d| d.join(lib_name)).find(|p| p.is_file())
+        })
+        .or_else(|| {
+            let p = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../target-plugin/release")
+                .join(lib_name);
+            p.is_file().then_some(p)
+        });
+    let Some(plugin) = plugin.filter(|p| p.is_file()) else {
+        eprintln!("skipped: {lib_name} not built yet");
+        return;
+    };
+
+    let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+    let libdir_out = Command::new(&rustc).args(["--print", "target-libdir"]).output().unwrap();
+    assert!(libdir_out.status.success(), "rustc --print target-libdir failed");
+    let target_libdir = PathBuf::from(String::from_utf8_lossy(&libdir_out.stdout).trim());
+    let has_dynamic_std = std::fs::read_dir(&target_libdir).ok().is_some_and(|entries| {
+        entries.flatten().any(|e| {
+            let name = e.file_name();
+            let Some(name) = name.to_str() else { return false };
+            if cfg!(target_os = "windows") {
+                name.starts_with("std-") && name.ends_with(".dll")
+            } else if cfg!(target_os = "macos") {
+                name.starts_with("libstd-") && name.ends_with(".dylib")
+            } else {
+                name.starts_with("libstd-") && name.ends_with(".so")
+            }
+        })
+    });
+    if !has_dynamic_std {
+        eprintln!("skipped: no dynamic libstd in {}", target_libdir.display());
+        return;
+    }
+
+    struct Cleanup(PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let dir = Cleanup(std::env::temp_dir().join(format!("forge-prefer-dynamic-alloc-{}", std::process::id())));
+    let _ = std::fs::remove_dir_all(&dir.0);
+    std::fs::create_dir_all(&dir.0).unwrap();
+
+    let rs_path = dir.0.join("alloc_dyn.rs");
+    std::fs::write(
+        &rs_path,
+        r#"
+use std::hint::black_box;
+
+fn main() {
+    let mut v: Vec<u64> = Vec::with_capacity(black_box(4));
+    for i in 1..=black_box(16u64) {
+        v.push(i);
+    }
+    let zeros = vec![0u8; black_box(64)];
+    let mut s = String::from("sum=");
+    let sum: u64 = v.iter().sum();
+    s.push_str(&sum.to_string());
+    let boxed = Box::new((s, zeros.len()));
+    println!("{}:{}", boxed.0, boxed.1);
+}
+"#,
+    )
+    .unwrap();
+
+    for opt in ["0", "2"] {
+        let out_dir = dir.0.join(format!("o{opt}"));
+        std::fs::create_dir_all(&out_dir).unwrap();
+        let compile = Command::new(&rustc)
+            .arg(format!("-Zcodegen-backend={}", plugin.display()))
+            .args([
+                "--edition=2024",
+                "--crate-name=alloc_dyn",
+                "-Cprefer-dynamic",
+                "-Ccodegen-units=1",
+                "--emit=obj,link",
+            ])
+            .arg(format!("-Copt-level={opt}"))
+            .arg(&rs_path)
+            .arg("--out-dir")
+            .arg(&out_dir)
+            .output()
+            .unwrap();
+        assert!(
+            compile.status.success(),
+            "rustc -Cprefer-dynamic -O{opt} failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&compile.stdout),
+            String::from_utf8_lossy(&compile.stderr),
+        );
+
+        let obj_path = {
+            let o = out_dir.join("alloc_dyn.o");
+            if o.is_file() { o } else { out_dir.join("alloc_dyn.obj") }
+        };
+        let obj_bytes = std::fs::read(&obj_path).unwrap();
+        let obj = object::File::parse(obj_bytes.as_slice()).unwrap();
+        for sym in obj.symbols() {
+            let Ok(name) = sym.name() else { continue };
+            for forbidden in ["__rdl_alloc", "__rdl_alloc_zeroed", "__rdl_dealloc", "__rdl_realloc"] {
+                assert!(
+                    !name.contains(forbidden),
+                    "object for -Cprefer-dynamic -O{opt} must not reference `{forbidden}` (found `{name}`)"
+                );
+            }
+        }
+
+        let bin_name = if cfg!(target_os = "windows") { "alloc_dyn.exe" } else { "alloc_dyn" };
+        let bin_path = out_dir.join(bin_name);
+        let mut run = Command::new(&bin_path);
+        if cfg!(target_os = "windows") {
+            let mut paths = vec![target_libdir.clone()];
+            if let Some(existing) = std::env::var_os("PATH") {
+                paths.extend(std::env::split_paths(&existing));
+            }
+            run.env("PATH", std::env::join_paths(paths).unwrap());
+        } else if cfg!(target_os = "macos") {
+            run.env("DYLD_LIBRARY_PATH", &target_libdir);
+        } else {
+            run.env("LD_LIBRARY_PATH", &target_libdir);
+        }
+        let out = run.output().unwrap();
+        assert!(
+            out.status.success(),
+            "running -Cprefer-dynamic -O{opt} binary failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr),
+        );
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "sum=136:64");
+    }
 }
 
 /// Assembles the module's assembly text (`global_asm!` and the wrappers of
