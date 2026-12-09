@@ -597,7 +597,10 @@ pub(crate) fn write(
         let (sec, base, _) = func_loc[k];
         for r in &cf.relocs {
             let symbol = sym_for(&mut obj, r.target);
-            if let Some(r_type) = x86_reloc_type(r.kind) {
+            if x86 {
+                let Some(r_type) = x86_reloc_type(r.kind) else {
+                    return Err(ObjectError(format!("relocation {:?} in an x86-64 object", r.kind)));
+                };
                 // RIP-relative 32-bit field ending the instruction: the
                 // addend is relative to the end of the field.
                 obj.add_relocation(
@@ -1574,6 +1577,39 @@ data @u local rodata align 1 = "de"
             assert!(!names.iter().any(|n| n.contains('\x01')), "{triple_str}: {names:?}");
             assert!(!names.iter().any(|n| n == "___ZN7SkPaint8setColorEj"), "{triple_str}: {names:?}");
             assert!(!names.iter().any(|n| n == "_raw_import" || n == "_raw_export_fn" || n == "_raw_export_data"), "{triple_str}: {names:?}");
+        }
+    }
+
+    #[test]
+    fn relocations_of_the_other_architecture_are_rejected() {
+        // A Mach-O object is for one architecture, whose relocation types are
+        // its own: a kind of the other architecture would write a type the
+        // linker reads as something else.
+        let m = forge_ir::parse::parse_module(IR).unwrap();
+        let d = &m.decls;
+        let f = d.func_by_name("a").unwrap();
+        let x86 = [K::X86CallPc32, K::X86PcRel32, K::X86GotPcRel32, K::X86TlvPcRel32];
+        let arm = [
+            K::Arm64Call26,
+            K::Arm64Page21,
+            K::Arm64PageOff12,
+            K::Arm64GotPage21,
+            K::Arm64GotPageOff12,
+            K::Arm64TlvPage21,
+            K::Arm64TlvPageOff12,
+        ];
+        for (triple, kinds) in [("aarch64-apple-darwin", &x86[..]), ("x86_64-apple-darwin", &arm[..])] {
+            let triple = Triple::parse(triple).unwrap();
+            for &kind in kinds {
+                let cf = CompiledFunction {
+                    code: vec![0; 8],
+                    relocs: vec![Reloc { offset: 0, kind, target: RelocTarget::Func(f), addend: 0 }],
+                    align: 4,
+                    ..Default::default()
+                };
+                let err = write(&triple, d, &[(f, cf)], &ObjectOptions::default()).unwrap_err();
+                assert!(err.0.contains("relocation"), "{triple} {kind:?}: {err}");
+            }
         }
     }
 
