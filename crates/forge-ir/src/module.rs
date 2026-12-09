@@ -1005,8 +1005,12 @@ pub fn try_merge_modules(mods: Vec<Module>) -> Result<Module, String> {
                             replacement.cold |= ed.cold;
                             replacement.drop_glue |= ed.drop_glue;
                             replacement.align = replacement.align.max(ed.align);
-                        } else if let Some(debug) = out.decls.debug.as_deref_mut() {
-                            // The debug entry must describe the prevailing body.
+                        } else if defined
+                            && let Some(debug) = out.decls.debug.as_deref_mut()
+                        {
+                            // The debug entry must describe the prevailing body:
+                            // this module brings one. A declaration-only duplicate
+                            // leaves the earlier body (and its entry) in place.
                             debug.funcs.retain(|df| df.func != e);
                         }
                         *ed = replacement;
