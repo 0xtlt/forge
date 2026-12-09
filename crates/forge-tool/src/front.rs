@@ -5622,7 +5622,7 @@ pub fn store_cmd(args: &[String]) -> i32 {
 
         }
         Some(other) => {
-            eprintln!("forge store: unknown command `{other}` (status, gc, verify, path, config, s3)");
+            eprintln!("forge store: unknown command `{other}` (status, gc, verify, explain, path, config, s3)");
             return 2;
         }
     }
