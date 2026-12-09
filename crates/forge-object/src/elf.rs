@@ -71,6 +71,12 @@ pub(crate) fn write(
     let arch = if x86 { Architecture::X86_64 } else { Architecture::Aarch64 };
     let abs64 = if x86 { elf::R_X86_64_64 } else { elf::R_AARCH64_ABS64 };
     let mut obj = Object::new(BinaryFormat::Elf, arch, Endianness::Little);
+    // `SHF_GNU_RETAIN` (set on a `#[used]` static below) is a GNU extension:
+    // GNU ld only honors OS-specific section flags of an object that declares
+    // the GNU ABI, as GCC's objects do, and otherwise drops the section.
+    if decls.datas.iter().any(|d| d.used) {
+        obj.flags = object::FileFlags::Elf { os_abi: elf::ELFOSABI_GNU, abi_version: 0, e_flags: 0 };
+    }
     let mut syms = Symbols::new(decls, SymbolScope::Unknown);
 
     let fold_tags: Vec<u32> = funcs.iter().map(|(_, cf)| u32::from(cf.cold)).collect();
@@ -1253,6 +1259,22 @@ block0(v0: i64):
             let flags = sec.elf_section_header().sh_flags(object::Endianness::Little);
             assert_eq!(flags & u64::from(elf::SHF_GNU_RETAIN), u64::from(elf::SHF_GNU_RETAIN));
         }
+    }
+
+    /// `SHF_GNU_RETAIN` is a GNU extension: GNU ld ignores OS-specific
+    /// section flags of an object that does not declare the GNU ABI, and
+    /// drops a `#[used]` static under `--gc-sections`.
+    #[test]
+    fn used_statics_declare_the_gnu_abi() {
+        let object = |used: bool| {
+            let src = format!("data @reg local rodata align 1 = \"x\"{}\n", if used { " used" } else { "" });
+            let m = forge_ir::parse::parse_module(&src).unwrap();
+            let triple = Triple::parse("aarch64-unknown-linux-gnu").unwrap();
+            write(&triple, &m.decls, &[], &ObjectOptions { unwind_info: false, ..Default::default() }).unwrap()
+        };
+        // e_ident[EI_OSABI]
+        assert_eq!(object(true)[7], elf::ELFOSABI_GNU);
+        assert_eq!(object(false)[7], elf::ELFOSABI_NONE);
     }
 
     #[test]
