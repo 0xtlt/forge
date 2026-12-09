@@ -284,16 +284,21 @@ fn four_concurrent_worktrees_hardlink_restore_dedups_once() {
                 linked.push(md);
             }
         }
+        // Non-root ingest hard-links back the leader's `.rlib` into the store
+        // as well, so all 4 worktrees share the single read-only store inode
+        // (`nlink >= 5`: store + 4 worktrees). Root skips ingest link-back.
+        let expected_linked = if unsafe { libc::geteuid() == 0 } { 3 } else { 4 };
+        let expected_nlink = (expected_linked + 1) as u64;
         assert_eq!(
             linked.len(),
-            3,
-            "expected 3 worktrees with read-only hardlinked .rlib restores matching a store blob (blobs={}), stats:\n{stats}",
+            expected_linked,
+            "expected {expected_linked} worktrees with read-only hardlinked .rlib files matching a store blob (blobs={}), stats:\n{stats}",
             blob_inodes.len(),
         );
         let first = (linked[0].dev(), linked[0].ino());
         assert!(
-            linked.iter().all(|md| (md.dev(), md.ino()) == first && md.nlink() >= 4),
-            "expected all 3 restored .rlib files to share the same store blob inode"
+            linked.iter().all(|md| (md.dev(), md.ino()) == first && md.nlink() >= expected_nlink),
+            "expected all {expected_linked} .rlib files to share the same store blob inode (nlink >= {expected_nlink})"
         );
     }
 }

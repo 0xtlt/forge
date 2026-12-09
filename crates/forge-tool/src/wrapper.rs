@@ -2013,6 +2013,13 @@ pub(crate) fn extern_stamp(md: &fs::Metadata) -> Option<String> {
 /// Reads `path` and returns its bytes together with a verified stamp taken
 /// from the same open file descriptor when the path still points to it.
 pub(crate) fn read_with_stamp(path: &Path) -> io::Result<(Vec<u8>, Option<String>)> {
+    let (data, stamp, _) = read_with_stamp_and_metadata(path)?;
+    Ok((data, stamp))
+}
+
+/// Like [`read_with_stamp`], also returning the verified regular-file metadata
+/// (checked against `symlink_metadata`) for race-safe hard-link-back on ingest.
+fn read_with_stamp_and_metadata(path: &Path) -> io::Result<(Vec<u8>, Option<String>, Option<fs::Metadata>)> {
     let mut file = fs::File::open(path)?;
     let md = file.metadata()?;
     let mut data = Vec::with_capacity(md.len() as usize);
@@ -2021,7 +2028,11 @@ pub(crate) fn read_with_stamp(path: &Path) -> io::Result<(Vec<u8>, Option<String
         data.len() as u64 == md.len()
             && fs::metadata(path).ok().and_then(|now| extern_stamp(&now)).as_deref() == Some(st.as_str())
     });
-    Ok((data, stamp))
+    let expected_md = (stamp.is_some()
+        && md.is_file()
+        && fs::symlink_metadata(path).is_ok_and(|now| now.is_file() && extern_stamp(&now) == stamp))
+        .then_some(md);
+    Ok((data, stamp, expected_md))
 }
 
 /// Records the identity of a test output file next to it.
@@ -4064,21 +4075,19 @@ impl Unit<'_> {
         } else {
             store::RestorePolicy::ExclusiveHardlinkOnly
         };
-        // Compute the newest source input or non-`.rmeta` extern mtime so
-        // hardlinked `.rlib` outputs on already-shared blobs (`nlink > 1`)
-        // never look older than freshly generated `OUT_DIR`, checked-out
-        // sources, or freshly copied dependency `.rlib`s to Cargo's fingerprint.
-        // Skip `.rmeta` externs: `.rmeta` files are always freshly copied on
-        // restore and would otherwise force every downstream crate in `wt3+`
-        // to fall back to copy.
-        let min_mtime = m
-            .inputs
+        // Compute the newest non-`.rmeta` extern mtime (do not include source
+        // files: Cargo checks sources against `.fingerprint` dep-info stamped
+        // at rustc start, never against restored `.rlib` or `.forge-lto`
+        // mtimes). Skip `.rmeta` externs: `.rmeta` files are always freshly
+        // copied on restore.
+        let min_mtime = self
+            .inv
+            .externs
             .iter()
-            .filter_map(|(p, _)| self.paths.resolve_input(p))
-            .chain(self.inv.externs.iter().filter_map(|e| {
+            .filter_map(|e| {
                 let p = Path::new(e.path?);
-                (!p.extension().is_some_and(|ext| ext == "rmeta")).then_some(Cow::Borrowed(p))
-            }))
+                (!p.extension().is_some_and(|ext| ext == "rmeta")).then_some(p)
+            })
             .filter_map(|p| fs::metadata(p).ok()?.modified().ok())
             .max();
         // Verify the exact clones or copies before publishing any output.
@@ -4389,7 +4398,13 @@ impl Unit<'_> {
         if reported.iter().any(|rel| outputs.iter().all(|o| o.rel != *rel)) {
             why_not = why_not.or(Some("a reported artifact is missing"));
         }
-        let mut recorded = Vec::with_capacity(output_count);
+        struct RecordedOutput {
+            path: PathBuf,
+            output: Output,
+            data: Option<store::HashedBytes>,
+            expected_md: Option<fs::Metadata>,
+        }
+        let mut recorded: Vec<RecordedOutput> = Vec::with_capacity(output_count);
         let mut bytes = 0;
         let mut pipelined = pipelined.into_inner();
         let need_leak_check = why_not.is_none();
@@ -4409,13 +4424,18 @@ impl Unit<'_> {
             {
                 record_leak(meta.leak, &mut why_not);
                 bytes += meta.size;
-                recorded.push((path, Output { rel, sha: meta.sha, size: meta.size, exec }, meta.data));
+                recorded.push(RecordedOutput {
+                    path,
+                    output: Output { rel, sha: meta.sha, size: meta.size, exec },
+                    data: meta.data,
+                    expected_md: None,
+                });
                 continue;
             }
             pending_outputs.push((rel, path, exec));
         }
-        let process_output = |(rel, path, exec): (String, PathBuf, bool)| -> Option<(PathBuf, Output, Option<store::HashedBytes>, Option<Leak>)> {
-            let (data, stamp) = read_with_stamp(&path).ok()?;
+        let process_output = |(rel, path, exec): (String, PathBuf, bool)| -> Option<(RecordedOutput, Option<Leak>)> {
+            let (data, stamp, expected_md) = read_with_stamp_and_metadata(&path).ok()?;
             let hashed = store::HashedBytes::new(data);
             write_id_with_stamp(&path, &self.k1, hashed.sha(), self.complete, stamp.as_deref());
             write_manifest_reader_with_stamp(&path, loads_mr, hashed.sha(), stamp.as_deref(), Some(hashed.bytes()));
@@ -4438,13 +4458,21 @@ impl Unit<'_> {
             } else {
                 (None, None)
             };
-            Some((path, Output { rel, sha, size, exec }, kept, leak))
+            Some((
+                RecordedOutput {
+                    path,
+                    output: Output { rel, sha, size, exec },
+                    data: kept,
+                    expected_md,
+                },
+                leak,
+            ))
         };
         let workers = pending_outputs.len().min(4);
-        for (path, out, kept, leak) in parallel_map(pending_outputs, workers, process_output, |_| false).into_iter().flatten().flatten() {
+        for (rec, leak) in parallel_map(pending_outputs, workers, process_output, |_| false).into_iter().flatten().flatten() {
             record_leak(leak, &mut why_not);
-            bytes += out.size;
-            recorded.push((path, out, kept));
+            bytes += rec.output.size;
+            recorded.push(rec);
         }
         if recorded.len() != output_count {
             why_not = why_not.or(Some("unreadable outputs"));
@@ -4466,7 +4494,16 @@ impl Unit<'_> {
         };
         let stored = match why_not {
             Some(reason) => Err(reason),
-            None => self.put(started, ms, recorded, &stderr_all, &stdout_all, prev_hashes, workspace_leaked, pending_incremental),
+            None => self.put(
+                started,
+                ms,
+                recorded.into_iter().map(|r| (r.path, r.output, r.data, r.expected_md)).collect(),
+                &stderr_all,
+                &stdout_all,
+                prev_hashes,
+                workspace_leaked,
+                pending_incremental,
+            ),
         };
         if let (Some(fresh), Some((crate_dir, session_dir, session_path))) = (&fresh_incr, &located_session) {
             install_fresh_session(&fresh.real_incr_dir, crate_dir, session_dir, session_path);
@@ -4492,7 +4529,7 @@ impl Unit<'_> {
         &self,
         started: SystemTime,
         ms: u64,
-        mut outputs: Vec<(PathBuf, Output, Option<store::HashedBytes>)>,
+        mut outputs: Vec<(PathBuf, Output, Option<store::HashedBytes>, Option<fs::Metadata>)>,
         stderr: &[u8],
         stdout: &[u8],
         prev_hashes: &HashMap<String, Option<HashedInput>>,
@@ -4585,16 +4622,64 @@ impl Unit<'_> {
         // Until the manifest names them, `gc` must not take the files. A
         // build never waits for a `gc`: while one runs, the unit is not stored.
         let Some(_lock) = self.store.write_lock().map_err(io)? else { return Err("the store is being collected") };
-        let mut method = Method::Clone;
-        for (path, o, data) in &mut outputs {
-            let ingested = match data.take() {
-                Some(hashed) => self.store.ingest_hashed_file(path, &hashed),
-                None => self.store.ingest_file(path, &o.sha),
+        let writes_fresh_rmeta = outputs.iter().any(|(_, o, _, _)| {
+            Path::new(&o.rel)
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("rmeta"))
+        });
+        let loads_mr = self.inv.loads_manifest_reader();
+        let (mut cloned_bytes, mut hardlinked_bytes, mut copied_bytes) = (0u64, 0u64, 0u64);
+        for (path, o, data, expected_md) in &mut outputs {
+            let ingest_policy = if o.exec || !store::hardlink_eligible_path(path) {
+                store::IngestPolicy::NoHardlink
+            } else if writes_fresh_rmeta {
+                store::IngestPolicy::AllowSharedHardlink
+            } else {
+                store::IngestPolicy::ExclusiveHardlinkOnly
             };
-            if ingested.map_err(io)? == Method::Copy {
-                method = Method::Copy;
+            let ingested = match data.take() {
+                Some(hashed) => self.store.ingest_hashed_file_with_policy(
+                    path,
+                    &hashed,
+                    ingest_policy,
+                    expected_md.as_ref(),
+                ),
+                None => self.store.ingest_file_with_policy(
+                    path,
+                    &o.sha,
+                    ingest_policy,
+                    expected_md.as_ref(),
+                ),
+            }
+            .map_err(io)?;
+            match ingested {
+                Method::Clone => cloned_bytes = cloned_bytes.saturating_add(o.size),
+                Method::Hardlink => {
+                    hardlinked_bytes = hardlinked_bytes.saturating_add(o.size);
+                    // Refresh `.forge-ids` and `.manifest-reader` stamps after
+                    // hard-link-back (which updates `st_ctime` via chmod/link or
+                    // swaps to an existing shared inode) so downstream crates
+                    // avoid re-hashing the `.rlib`.
+                    if let Ok(md) = fs::symlink_metadata(path.as_path())
+                        && md.is_file()
+                        && md.len() == o.size
+                        && let Some(stamp) = extern_stamp(&md)
+                    {
+                        write_id_with_stamp(path, &self.k1, &o.sha, self.complete, Some(&stamp));
+                        write_manifest_reader_with_stamp(path, loads_mr, &o.sha, Some(&stamp), None);
+                    }
+                }
+                Method::Copy => copied_bytes = copied_bytes.saturating_add(o.size),
             }
         }
+        let method = if hardlinked_bytes > 0 && hardlinked_bytes >= cloned_bytes && hardlinked_bytes >= copied_bytes {
+            Method::Hardlink
+        } else if copied_bytes > 0 && copied_bytes > cloned_bytes && copied_bytes > hardlinked_bytes {
+            Method::Copy
+        } else {
+            Method::Clone
+        };
         // Optional portable incremental record stored separately in
         // `v2/incr/<ab>/<key>/<k2>` under the same shared `v2/gc.lock` write
         // lock BEFORE publishing `v2/units/<ab>/<key>/<k2>`.
@@ -4626,7 +4711,7 @@ impl Unit<'_> {
             final_link: self.inv.links_final_artifact(),
             inputs,
             env,
-            outputs: outputs.into_iter().map(|(_, o, _)| o).collect(),
+            outputs: outputs.into_iter().map(|(_, o, _, _)| o).collect(),
             depinfo: Some((dep_name, self.store.ingest_replay(dep.as_bytes()).map_err(io)?)),
             stderr: self.store.ingest_replay(stderr.as_bytes()).map_err(io)?,
             stdout: if stdout.is_empty() { String::new() } else { self.store.ingest_replay(stdout).map_err(io)? },
