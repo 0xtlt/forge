@@ -734,10 +734,11 @@ fn wasm(data: &[u8]) -> Result<Binary, String> {
             10 => {
                 code_section = Some(sections.len());
                 for _ in 0..s.uleb()? {
-                    let before = s.pos;
+                    // The body itself (locals and instructions), not the
+                    // LEB128 that gives its length.
                     let size = s.uleb()?;
                     s.bytes(size)?;
-                    bodies.push((s.pos - before) as u64);
+                    bodies.push(size);
                 }
                 ("code".into(), SectionKind::Code)
             }
@@ -840,4 +841,51 @@ fn wasm_linking(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// LEB128 of a section or body length.
+    fn leb(mut n: usize) -> Vec<u8> {
+        let mut out = Vec::new();
+        loop {
+            let b = (n & 0x7f) as u8;
+            n >>= 7;
+            if n == 0 {
+                out.push(b);
+                return out;
+            }
+            out.push(b | 0x80);
+        }
+    }
+
+    #[test]
+    fn wasm_function_sizes_are_the_bodies_not_their_length_prefix() {
+        // Two functions `() -> ()`, one empty and one of 128 nops, so that
+        // the second body length takes two bytes of LEB128.
+        let mut wasm = b"\0asm\x01\0\0\0".to_vec();
+        wasm.extend_from_slice(&[1, 4, 1, 0x60, 0, 0]); // type: 1 type, () -> ()
+        wasm.extend_from_slice(&[3, 3, 2, 0, 0]); // function: 2 functions of type 0
+        let body = |nops: usize| {
+            let mut b = vec![0u8]; // no locals
+            b.extend(std::iter::repeat_n(0x01, nops)); // nop
+            b.push(0x0b); // end
+            b
+        };
+        let bodies = [body(0), body(128)];
+        let mut code = vec![bodies.len() as u8];
+        for b in &bodies {
+            code.extend_from_slice(&leb(b.len()));
+            code.extend_from_slice(b);
+        }
+        wasm.push(10); // code section
+        wasm.extend_from_slice(&leb(code.len()));
+        wasm.extend_from_slice(&code);
+        let bin = parse(&wasm).unwrap();
+        let sizes: Vec<u64> = bin.symbols.iter().map(|s| s.size).collect();
+        assert_eq!(sizes, [2, 130]);
+        assert_eq!(bin.sections.last().unwrap().kind, SectionKind::Code);
+    }
 }
