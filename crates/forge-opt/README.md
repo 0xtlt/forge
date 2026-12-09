@@ -377,8 +377,8 @@ Environment variables (read once):
   handed out by the cache is compared with a fresh computation, as are
   the alias facts one pass hands to the next (below).
 * `FORGE_OPT_TIME=1`: per-pass timings at the end of `optimize_module`.
-* `FORGE_VECTORIZE=0`: no `loop_vectorize`/`slp` in the pipelines (they
-  still run when named explicitly, e.g. by tests or `optfile`).
+* `FORGE_VECTORIZE=0`: no `loop_vectorize`, `slp` or `slp_pairs` in the
+  pipelines (they still run when named explicitly, e.g. by tests or `optfile`).
 * `FORGE_NO_DEVIRT=1`: vtables and function pointers known through a
   join, a parameter or a result are not followed (see above).
 
