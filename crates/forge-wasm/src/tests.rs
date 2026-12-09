@@ -2027,7 +2027,7 @@ block3:
             assert.equal(e.strlen(at), s.length, `strlen(${s})`);
         }
     "#);
-    // `sum`: the test is a guard `if` and a `br_if` back: no `br`.
+    // `sum`: the test is a guard `block` + `br_if` and a `br_if` back: no `br`.
     let sum = lowered(
         "func @sum(i32) -> i32 export {\nblock0(n: i32):\n  zero = iconst.i32 0\n  jump block1(zero, zero)\n\
          block1(i: i32, acc: i32):\n  more = icmp ult i, n\n  brif more, block2, block3\n\
@@ -4179,4 +4179,145 @@ block0:
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr)
     );
+}
+
+#[test]
+fn no_branches_target_if_labels() {
+    // 1. Sanity-check the structural verifier itself against direct `br`, `br_if`,
+    // `br_table`, and nested `br` targeting `if`, as well as valid `block` targets.
+    assert!(crate::shrink::check_no_branch_to_if(&[0x00, 0x41, 0x01, 0x04, 0x40, 0x0C, 0x00, 0x0B, 0x0B]).is_err());
+    assert!(crate::shrink::check_no_branch_to_if(&[0x00, 0x41, 0x01, 0x04, 0x40, 0x41, 0x01, 0x0D, 0x00, 0x0B, 0x0B]).is_err());
+    assert!(crate::shrink::check_no_branch_to_if(&[0x00, 0x41, 0x01, 0x04, 0x40, 0x41, 0x00, 0x0E, 0x00, 0x00, 0x0B, 0x0B]).is_err());
+    assert!(crate::shrink::check_no_branch_to_if(&[0x00, 0x41, 0x01, 0x04, 0x40, 0x03, 0x40, 0x0C, 0x01, 0x0B, 0x0B, 0x0B]).is_err());
+    assert!(crate::shrink::check_no_branch_to_if(&[0x00, 0x02, 0x40, 0x41, 0x00, 0x0D, 0x00, 0x03, 0x40, 0x0C, 0x01, 0x0B, 0x0B, 0x0B]).is_ok());
+
+    // 2. End-to-end IR cases that previously emitted branches targeting `if`:
+    //    - rotated loop with 2 latches (`stays = true` and `stays = false`);
+    //    - rotated loop with 1 latch inside an `if` (early return in other arm);
+    //    - nested rotated loops;
+    //    - `if ... else ...` whose arm ends with `cmp; if { <body>; br $merge } end`.
+    let ir = r#"
+func @rot_two_latches_true(i32) -> i32 export {
+block0(n: i32):
+  zero = iconst.i32 0
+  jump block1(zero, zero)
+block1(i: i32, acc: i32):
+  more = icmp ult i, n
+  brif more, block2, block5
+block2:
+  one = iconst.i32 1
+  i2 = iadd i, one
+  mask = band i, one
+  brif mask, block3, block4
+block3:
+  acc3 = iadd acc, i
+  jump block1(i2, acc3)
+block4:
+  three = iconst.i32 3
+  acc4 = iadd acc, three
+  jump block1(i2, acc4)
+block5:
+  return acc
+}
+
+func @rot_nested_single_latch(i32, i32) -> i32 export {
+block0(n: i32, stop: i32):
+  zero = iconst.i32 0
+  jump block1(zero, zero)
+block1(i: i32, acc: i32):
+  done = icmp eq i, n
+  brif done, block5, block2
+block2:
+  hit = icmp eq i, stop
+  brif hit, block3, block4
+block3:
+  one = iconst.i32 1
+  i2 = iadd i, one
+  acc2 = iadd acc, i
+  jump block1(i2, acc2)
+block4:
+  ten = iconst.i32 10
+  r = iadd acc, ten
+  return r
+block5:
+  return acc
+}
+
+func @nested_rot_loops(i32, i32) -> i32 export {
+block0(n: i32, m: i32):
+  zero = iconst.i32 0
+  jump block1(zero, zero)
+block1(i: i32, acc: i32):
+  outer_ok = icmp ult i, n
+  brif outer_ok, block2, block7
+block2:
+  jump block3(zero, acc)
+block3(j: i32, inner_acc: i32):
+  inner_ok = icmp ult j, m
+  brif inner_ok, block4, block6
+block4:
+  one = iconst.i32 1
+  j2 = iadd j, one
+  odd = band j, one
+  brif odd, block4a, block4b
+block4a:
+  a1 = iadd inner_acc, j
+  jump block3(j2, a1)
+block4b:
+  a2 = iadd inner_acc, i
+  jump block3(j2, a2)
+block6:
+  one2 = iconst.i32 1
+  i2 = iadd i, one2
+  jump block1(i2, inner_acc)
+block7:
+  return acc
+}
+
+func @nested_if_else_guard(i32, i32, i32) -> i32 export {
+block0(a: i32, b: i32, c: i32):
+  zero = iconst.i32 0
+  one = iconst.i32 1
+  c1 = icmp eq a, zero
+  brif c1, block1, block2
+block1:
+  x1 = iadd b, c
+  c2 = icmp eq b, one
+  brif c2, block5(x1), block4
+block2:
+  x2 = imul b, c
+  c3 = icmp eq c, one
+  brif c3, block5(x2), block4
+block4:
+  y = isub b, c
+  jump block5(y)
+block5(res: i32):
+  return res
+}
+"#;
+    let m = forge_ir::parse::parse_module(&format!("ptr32\n{ir}")).unwrap();
+    forge_ir::verify::verify_module(&m).unwrap();
+    for f in m.bodies.iter().flatten() {
+        let cf = crate::lower::compile_function(&m.decls, f).unwrap();
+        crate::shrink::check_no_branch_to_if(&cf.code)
+            .unwrap_or_else(|e| panic!("function `{}` failed check_no_branch_to_if: {e}", f.name));
+    }
+
+    run_in_node("no-branch-to-if", ir, r#"
+        const rotTwo = n => { let a = 0; for (let i = 0; i < n; i++) a += (i & 1) ? i : 3; return a; };
+        for (const n of [0, 1, 2, 5, 11]) assert.equal(e.rot_two_latches_true(n), rotTwo(n));
+        assert.equal(e.rot_nested_single_latch(0, 0), 0);
+        assert.equal(e.rot_nested_single_latch(5, 0), 10);
+        assert.equal(e.rot_nested_single_latch(1, 0), 0);
+        const nested = (n, m) => {
+            let a = 0;
+            for (let i = 0; i < n; i++) for (let j = 0; j < m; j++) a += (j & 1) ? j : i;
+            return a;
+        };
+        for (const [n, m] of [[0, 0], [0, 4], [3, 0], [4, 5]]) assert.equal(e.nested_rot_loops(n, m), nested(n, m));
+        assert.equal(e.nested_if_else_guard(0, 1, 7), 8);
+        assert.equal(e.nested_if_else_guard(0, 5, 7), -2);
+        assert.equal(e.nested_if_else_guard(1, 5, 1), 5);
+        assert.equal(e.nested_if_else_guard(1, 5, 3), 2);
+    "#);
 }
