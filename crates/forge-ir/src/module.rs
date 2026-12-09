@@ -1019,6 +1019,14 @@ pub fn try_merge_modules(mods: Vec<Module>) -> Result<Module, String> {
                             if edef {
                                 home[e.index()] = HOME_SHARED;
                             } else {
+                                let ed = &mut out.decls.funcs[e.index()];
+                                let mut replacement = d;
+                                replacement.noreturn |= ed.noreturn;
+                                replacement.nounwind |= ed.nounwind;
+                                replacement.cold |= ed.cold;
+                                replacement.drop_glue |= ed.drop_glue;
+                                replacement.align = replacement.align.max(ed.align);
+                                *ed = replacement;
                                 keep[i] = true;
                             }
                         }

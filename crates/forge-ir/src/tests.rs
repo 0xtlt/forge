@@ -992,13 +992,14 @@ fn merge_keeps_a_body_when_the_earlier_duplicate_has_none() {
     for linkage in ["export", "weak", "hidden"] {
         let decl = parse_module(&format!("decl @f() -> i64 {linkage}\n")).unwrap();
         let body = parse_module(&format!(
-            "func @f() -> i64 {linkage} {{\nblock0:\n  v0 = iconst.i64 7\n  return v0\n}}\n"
+            "func @f() -> i64 {linkage} target_features \"avx2\" {{\nblock0:\n  v0 = iconst.i64 7\n  return v0\n}}\n"
         ))
         .unwrap();
         let m = crate::merge_modules(vec![decl, body]);
         let id = m.decls.func_by_name("f").unwrap();
         assert!(m.body(id).is_some(), "{linkage}: the only body was dropped");
         assert_eq!(m.decls.home[id.index()], 1, "{linkage}: home must name the body's module");
+        assert_eq!(m.decls.func(id).target_features(), &["avx2"], "{linkage}: target_features must be preserved");
         crate::verify::verify_module(&m).unwrap();
     }
     // Two bodies still merge to the first, recorded as shared.
