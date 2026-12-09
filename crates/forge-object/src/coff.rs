@@ -677,6 +677,29 @@ pub(crate) fn write(
             comdat(&mut obj, d.linkage, syms.funcs[id.index()].unwrap(), group);
         }
     }
+    // `#[used]`: the linker drops an unreferenced COMDAT of an archive
+    // member, so name each used global in `/INCLUDE:` as LLVM does on MSVC.
+    if triple.is_msvc() {
+        let mut directives = Vec::new();
+        let mut seen = rustc_hash::FxHashSet::default();
+        for (i, d) in decls.datas.iter().enumerate() {
+            if !d.used || d.linkage == Linkage::Import { continue; }
+            // A local symbol is invisible to the linker, which would fail
+            // on its `/INCLUDE:`; its section is kept with its object anyway.
+            let Some(sym) = syms.datas[i].filter(|&s| obj.symbol(s).scope != SymbolScope::Compilation) else { continue };
+            if !seen.insert(sym) { continue; }
+            let name = &obj.symbol(sym).name;
+            let bare = name.iter().all(|&c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'@' | b'#'));
+            directives.extend_from_slice(b" /INCLUDE:");
+            if !bare { directives.push(b'"'); }
+            directives.extend_from_slice(name);
+            if !bare { directives.push(b'"'); }
+        }
+        if !directives.is_empty() {
+            let sec = obj.add_section(Vec::new(), b".drectve".to_vec(), SectionKind::Linker);
+            obj.append_section_data(sec, &directives, 1);
+        }
+    }
 
     obj.write().map_err(|e| ObjectError(e.to_string()))
 }
@@ -2057,6 +2080,26 @@ block0(v0: i64):
         assert_eq!(typ, pe::IMAGE_REL_AMD64_ADDR64);
         let object::RelocationTarget::Symbol(sym) = relocs[0].1.target() else { panic!() };
         assert_eq!(obj.symbol_by_index(sym).unwrap().name(), Ok("my_ctor"));
+    }
+
+    #[test]
+    fn used_statics_are_included_on_msvc() {
+        let mut m = forge_ir::Module::new();
+        let f = m.declare_func("f", Default::default(), Linkage::Export);
+        for (name, linkage, used) in [("kept", Linkage::Export, true), ("a$b", Linkage::Export, true), ("hidden", Linkage::Local, true), ("plain", Linkage::Export, false)] {
+            let d = m.declare_data(name, linkage, DataKind::ReadOnly);
+            m.decls.define_data(d, 4, name.as_bytes().to_vec(), Vec::new());
+            m.decls.datas[d.index()].used = used;
+        }
+        let body = CompiledFunction { code: vec![0xc3], align: 4, ..Default::default() };
+        let drectve = |target: &str| {
+            let bytes = write(&Triple::parse(target).unwrap(), &m.decls, &[(f, body.clone())], &ObjectOptions::default()).unwrap();
+            let obj = object::File::parse(&*bytes).unwrap();
+            obj.section_by_name(".drectve").map(|s| String::from_utf8(s.data().unwrap().to_vec()).unwrap())
+        };
+        assert_eq!(drectve("x86_64-pc-windows-msvc").as_deref(), Some(" /INCLUDE:kept /INCLUDE:\"a$b\""));
+        assert_eq!(drectve("aarch64-pc-windows-msvc").as_deref(), Some(" /INCLUDE:kept /INCLUDE:\"a$b\""));
+        assert_eq!(drectve("x86_64-pc-windows-gnu"), None);
     }
 
     #[test]
