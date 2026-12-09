@@ -344,6 +344,19 @@ fn run(opts: &Options) -> Result<(), String> {
     install(&repo, &tag, target)
 }
 
+/// The rustup arguments that install `tc`: the toolchain the backend links
+/// against, its build tools, and the clippy/rustfmt components `forge clippy`
+/// and `forge fmt` run.
+fn rustup_install_args(tc: &str) -> Vec<&str> {
+    let components = ["llvm-tools", "clippy", "rustfmt"];
+    let mut args = vec!["toolchain", "install", tc, "--profile", "minimal"];
+    args.extend(components.into_iter().flat_map(|c| ["--component", c]));
+    if tc.contains("nightly") {
+        args.extend(["--component", "rustc-dev", "--component", "rust-src"]);
+    }
+    args
+}
+
 fn install(repo: &str, tag: &str, target: &str) -> Result<(), String> {
     let home = store::forge_home();
     store::create_private_dir_all(&home).map_err(|e| format!("{}: {e}", home.display()))?;
@@ -407,12 +420,8 @@ fn install(repo: &str, tag: &str, target: &str) -> Result<(), String> {
             return Err(format!("manifest.json names an invalid toolchain {tc:?}; nothing was changed"));
         }
         eprintln!("forge: installing the {tc} toolchain the backend needs (rustup)");
-        let mut rustup_args = vec!["toolchain", "install", tc, "--profile", "minimal", "--component", "llvm-tools"];
-        if tc.contains("nightly") {
-            rustup_args.extend(["--component", "rustc-dev", "--component", "rust-src"]);
-        }
         let ok = Command::new("rustup")
-            .args(&rustup_args)
+            .args(rustup_install_args(tc))
             .status()
             .is_ok_and(|s| s.success());
         if !ok {
@@ -656,6 +665,24 @@ mod tests {
             "https://github.com/o/r/releases/download/v0.1.0/SHA256SUMS.txt"
         );
         assert!(RELEASE_TARGETS.iter().all(|t| crate::wrapper::FORGE_TARGETS.contains(t)));
+    }
+
+    #[test]
+    fn the_toolchain_install_includes_clippy_and_rustfmt() {
+        let components = |args: &[&str]| -> Vec<String> {
+            args.windows(2)
+                .filter(|w| w[0] == "--component")
+                .map(|w| w[1].to_string())
+                .collect()
+        };
+        let stable = components(&rustup_install_args("1.100.1"));
+        assert_eq!(stable, ["llvm-tools", "clippy", "rustfmt"], "{stable:?}");
+        let nightly = components(&rustup_install_args("nightly-2026-11-13"));
+        assert_eq!(
+            nightly,
+            ["llvm-tools", "clippy", "rustfmt", "rustc-dev", "rust-src"],
+            "{nightly:?}"
+        );
     }
 
     #[test]
