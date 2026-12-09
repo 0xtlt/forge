@@ -180,6 +180,7 @@ These ship inside the one `forge` binary, so there is nothing else to install or
 | [Architecture](docs/architecture.md) | Crate map, the compilation pipeline, whole-program LTO, environment variables |
 | [Benchmarks](docs/benchmarks.md) | Method and results: Cargo vs MBX vs Forge, LLVM 23.1.5, `rustc` built by Forge |
 | [Engineering notes](docs/engineering-notes.md) | The detailed design and measurement log (unwinding, debug info, Linux, Windows, store internals) |
+| [Continuous integration](docs/ci.md) | Caching the store between CI runs, a GitHub Actions recipe, and keeping it bounded |
 | [Scalar `f16`](docs/f16.md) | Half-precision support and how to validate it |
 
 Per-crate notes: [`forge-opt`](crates/forge-opt/README.md) (optimizer passes) and [`forge-aarch64`](crates/forge-aarch64/README.md) (AArch64 backend). Design rationale: [ARCHITECTURE.md](ARCHITECTURE.md).
