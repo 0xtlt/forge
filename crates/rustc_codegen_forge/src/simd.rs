@@ -28,6 +28,7 @@ pub(crate) fn simd_copy_type(tcx: ty::TyCtxt<'_>, layout: TyAndLayout<'_>) -> Ty
         4 => Type::I32,
         8 => Type::F64,
         16 => Type::V128,
+        32 if tcx.sess.target.arch == rustc_target::spec::Arch::X86_64 => Type::V256,
         n => tcx.dcx().fatal(format!(
             "rustc_codegen_forge: {n}-byte SIMD vectors ({}) are not supported yet",
             layout.ty
@@ -267,6 +268,100 @@ fn vector_simd_enabled() -> bool {
 fn wide_vector_simd_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| !crate::env_flag("FORGE_NO_WIDE_SIMD"))
+}
+
+/// `FORGE_NO_V256=1` disables native 256-bit `Type::V256` emission inside
+/// function bodies and falls back to 128-bit chunks (for A/B parity checks),
+/// while keeping `Type::V256` at ABI boundaries where the C/SysV/Win64 ABI
+/// requires `ymm`.
+pub(crate) fn v256_allowed() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !crate::env_flag("FORGE_NO_V256"))
+}
+
+/// Whether the current x86-64 function enables AVX (or a feature implying AVX).
+pub(crate) fn fn_has_avx(fx: &FunctionCx<'_, '_, '_>) -> bool {
+    is_x86_64(fx)
+        && fx.tcx.asm_target_features(fx.instance.def_id()).iter().any(|f| {
+            matches!(
+                f.as_str(),
+                "avx" | "avx2" | "fma" | "f16c" | "vaes" | "vpclmulqdq" | "avx512f" | "avx512bw" | "avx512vl" | "avx512dq"
+            )
+        })
+}
+
+/// Whether the current x86-64 function enables AVX2 (or a feature implying AVX2).
+pub(crate) fn fn_has_avx2(fx: &FunctionCx<'_, '_, '_>) -> bool {
+    is_x86_64(fx)
+        && fx.tcx.asm_target_features(fx.instance.def_id()).iter().any(|f| {
+            matches!(f.as_str(), "avx2" | "vaes" | "avx512f" | "avx512bw" | "avx512vl" | "avx512dq")
+        })
+}
+
+/// Whether the current function may emit `Type::V256` IR instructions.
+pub(crate) fn v256_enabled(fx: &FunctionCx<'_, '_, '_>) -> bool {
+    v256_allowed() && fn_has_avx(fx)
+}
+
+/// Whether the current function may emit AVX2-only 256-bit integer `VEX.256` ops.
+fn v256_avx2_enabled(fx: &FunctionCx<'_, '_, '_>) -> bool {
+    v256_allowed() && fn_has_avx2(fx)
+}
+
+fn wide_shape_from_lane(lane: Type) -> Option<VecShape> {
+    Some(match lane {
+        Type::I8 => VecShape::I8x32,
+        Type::I16 => VecShape::I16x16,
+        Type::I32 => VecShape::I32x8,
+        Type::I64 => VecShape::I64x4,
+        Type::F32 => VecShape::F32x8,
+        Type::F64 => VecShape::F64x4,
+        _ => return None,
+    })
+}
+
+/// A 32-byte SIMD type that maps onto one `v256` register.
+fn v256_ty<'tcx>(fx: &FunctionCx<'_, '_, 'tcx>, ty: Ty<'tcx>) -> Option<VecTy> {
+    if !ty.is_simd() {
+        return None;
+    }
+    let (count, lane_ty) = ty.simd_size_and_type(fx.tcx);
+    if !matches!(lane_ty.kind(), ty::Int(_) | ty::Uint(_) | ty::Float(ty::FloatTy::F32 | ty::FloatTy::F64)) {
+        return None;
+    }
+    let lane = fx.layout_of(lane_ty);
+    let bytes = fx.layout_of(ty).size.bytes();
+    if bytes != 32 || count * lane.size.bytes() != 32 {
+        return None;
+    }
+    let BackendRepr::Scalar(s) = lane.backend_repr else { return None };
+    let shape = wide_shape_from_lane(fx.scalar_ty(s))?;
+    Some(VecTy { shape, count, bytes: 32, signed: is_signed(lane_ty) })
+}
+
+fn load_v256<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, v: CValue<'tcx>) -> Value {
+    if let Some(val) = v.try_scalar()
+        && fx.bcx.ty(val) == Type::V256
+    {
+        return val;
+    }
+    mem(fx, v).load(fx, Type::V256, MemFlags::default())
+}
+
+fn store_v256<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, ret: CPlace<'tcx>, v: Value) {
+    ret.write_cvalue(fx, CValue::by_val(v, ret.layout()));
+}
+
+pub(crate) fn vconst256_bytes(fx: &mut FunctionCx<'_, '_, '_>, bytes: [u8; 32]) -> Value {
+    let lo = u128::from_le_bytes(bytes[0..16].try_into().unwrap());
+    let hi = u128::from_le_bytes(bytes[16..32].try_into().unwrap());
+    let vlo = fx.bcx.vconst(lo);
+    let vhi = fx.bcx.vconst(hi);
+    fx.bcx.vconcat(vlo, vhi)
+}
+
+fn is_const_zero<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, op: &Operand<'tcx>, len: u64) -> bool {
+    const_operand_bytes(fx, op, len).is_some_and(|b| b.iter().all(|&x| x == 0))
 }
 
 /// `FORGE_SIMD_LOG=1` reports every SIMD intrinsic call that is emulated lane
@@ -738,31 +833,941 @@ fn wasm_simd_ops_compile_and_reject_unsupported() {
     assert!(compile_one(Type::V128, &|bcx, a, b| bcx.vicmp(IntCC::Ult, VecShape::I64x2, a, b)).unwrap_err().to_string().contains("unsupported"));
 }
 
-/// Wide operations are legal inside an AVX2 function or when the
-/// compilation explicitly targets AVX2. The default executable stays portable.
-fn win_avx2(fx: &FunctionCx<'_, '_, '_>) -> bool {
-    let sess = fx.tcx.sess;
-    if !crate::is_win64(&sess.target) { return false }
-    if fx.tcx.asm_target_features(fx.instance.def_id()).iter().any(|f| f.as_str() == "avx2") { return true }
-    let mut enabled = false;
-    #[cfg(all(target_arch = "x86_64", target_os = "windows"))]
-    if sess.opts.cg.target_cpu.as_deref() == Some("native") {
-        enabled = std::is_x86_feature_detected!("avx2");
-    }
-    for flag in sess.opts.cg.target_feature.split(',') {
-        match flag {
-            "+avx2" => enabled = true,
-            "-avx2" | "-avx" => enabled = false,
-            _ => {}
+/// Native 256-bit `Type::V256` lowering for portable `simd_*` intrinsics when
+/// AVX/AVX2 is enabled on the current x86-64 function (and `FORGE_NO_V256` is
+/// not set). Returns `false` to fall back to 128-bit chunks or lane-by-lane
+/// emulation (`try_v256_shuffle` may evaluate pure operands before falling
+/// back, which DCE removes if unused).
+fn try_v256_vector_intrinsic<'tcx>(
+    fx: &mut FunctionCx<'_, '_, 'tcx>,
+    n: &str,
+    args: &[Spanned<Operand<'tcx>>],
+    ret: CPlace<'tcx>,
+) -> bool {
+    let arg_ty = |fx: &FunctionCx<'_, '_, 'tcx>, i: usize| fx.monomorphize(args[i].node.ty(fx.mir, fx.tcx));
+    let ret_ty = ret.layout().ty;
+    let op = |fx: &mut FunctionCx<'_, '_, 'tcx>, i: usize| codegen_operand(fx, &args[i].node);
+    let const_lane = |fx: &mut FunctionCx<'_, '_, 'tcx>, i: usize, count: u64| -> Option<u8> {
+        let c = args[i].node.constant()?;
+        let cv = fx.monomorphize(c.const_);
+        let v = cv.try_eval_scalar_int(fx.tcx, fx.typing_env())?;
+        let idx = v.to_bits(v.size()) as u64;
+        (idx < count).then_some(idx as u8)
+    };
+    match n {
+        "simd_eq" | "simd_ne" | "simd_lt" | "simd_le" | "simd_gt" | "simd_ge" => {
+            let (Some(vt), Some(rt)) = (v256_ty(fx, arg_ty(fx, 0)), v256_ty(fx, ret_ty)) else { return false };
+            if rt.count != vt.count || rt.shape.lane_bits() != vt.shape.lane_bits() || rt.shape.is_float() {
+                return false;
+            }
+            let (x, y) = (op(fx, 0), op(fx, 1));
+            let (a, b) = (load_v256(fx, x), load_v256(fx, y));
+            let m = if vt.shape.is_float() {
+                let cc = match n {
+                    "simd_eq" => FloatCC::Eq,
+                    "simd_ne" => FloatCC::Ne,
+                    "simd_lt" => FloatCC::Lt,
+                    "simd_le" => FloatCC::Le,
+                    "simd_gt" => FloatCC::Gt,
+                    _ => FloatCC::Ge,
+                };
+                fx.bcx.vfcmp(cc, vt.shape, a, b)
+            } else {
+                let cc = match (n, vt.signed) {
+                    ("simd_eq", _) => IntCC::Eq,
+                    ("simd_ne", _) => IntCC::Ne,
+                    ("simd_lt", true) => IntCC::Slt,
+                    ("simd_lt", false) => IntCC::Ult,
+                    ("simd_le", true) => IntCC::Sle,
+                    ("simd_le", false) => IntCC::Ule,
+                    ("simd_gt", true) => IntCC::Sgt,
+                    ("simd_gt", false) => IntCC::Ugt,
+                    (_, true) => IntCC::Sge,
+                    (_, false) => IntCC::Uge,
+                };
+                fx.bcx.vicmp(cc, vt.shape, a, b)
+            };
+            store_v256(fx, ret, m);
         }
+        "simd_add" | "simd_sub" | "simd_mul" | "simd_div" | "simd_and" | "simd_or" | "simd_xor" | "simd_shl"
+        | "simd_shr" => {
+            let Some(vt) = v256_ty(fx, arg_ty(fx, 0)) else { return false };
+            if v256_ty(fx, arg_ty(fx, 1)) != Some(vt) || v256_ty(fx, ret_ty) != Some(vt) {
+                return false;
+            }
+            let bop = match (n, vt.shape.is_float()) {
+                ("simd_add", true) => BinaryOp::Fadd,
+                ("simd_sub", true) => BinaryOp::Fsub,
+                ("simd_mul", true) => BinaryOp::Fmul,
+                ("simd_div", true) => BinaryOp::Fdiv,
+                ("simd_add", false) => BinaryOp::Iadd,
+                ("simd_sub", false) => BinaryOp::Isub,
+                ("simd_mul", false) => BinaryOp::Imul,
+                ("simd_and", false) => BinaryOp::Band,
+                ("simd_or", false) => BinaryOp::Bor,
+                ("simd_xor", false) => BinaryOp::Bxor,
+                ("simd_shl", false) => BinaryOp::Ishl,
+                ("simd_shr", false) if vt.signed => BinaryOp::Sshr,
+                ("simd_shr", false) => BinaryOp::Ushr,
+                _ => return false,
+            };
+            let (x, y) = (op(fx, 0), op(fx, 1));
+            let (a, b) = (load_v256(fx, x), load_v256(fx, y));
+            let v = fx.bcx.vbinary(bop, vt.shape, a, b);
+            store_v256(fx, ret, v);
+        }
+        "simd_neg" | "simd_fabs" | "simd_fsqrt" => {
+            let Some(vt) = v256_ty(fx, arg_ty(fx, 0)) else { return false };
+            let uop = match (n, vt.shape.is_float()) {
+                ("simd_neg", true) => UnaryOp::Fneg,
+                ("simd_neg", false) => UnaryOp::Ineg,
+                ("simd_fabs", true) => UnaryOp::Fabs,
+                ("simd_fsqrt", true) => UnaryOp::Sqrt,
+                _ => return false,
+            };
+            let x = op(fx, 0);
+            let a = load_v256(fx, x);
+            let v = fx.bcx.vunary(uop, vt.shape, a);
+            store_v256(fx, ret, v);
+        }
+        "simd_saturating_add" | "simd_saturating_sub" => {
+            if !v256_avx2_enabled(fx) {
+                return false;
+            }
+            let Some(vt) = v256_ty(fx, arg_ty(fx, 0)) else { return false };
+            if v256_ty(fx, arg_ty(fx, 1)) != Some(vt) || v256_ty(fx, ret_ty) != Some(vt) {
+                return false;
+            }
+            let name = match (n == "simd_saturating_add", vt.signed, vt.shape) {
+                (true, true, VecShape::I8x32) => "__forge_x86_vpaddsb_256",
+                (true, true, VecShape::I16x16) => "__forge_x86_vpaddsw_256",
+                (true, false, VecShape::I8x32) => "__forge_x86_vpaddusb_256",
+                (true, false, VecShape::I16x16) => "__forge_x86_vpaddusw_256",
+                (false, true, VecShape::I8x32) => "__forge_x86_vpsubsb_256",
+                (false, true, VecShape::I16x16) => "__forge_x86_vpsubsw_256",
+                (false, false, VecShape::I8x32) => "__forge_x86_vpsubusb_256",
+                (false, false, VecShape::I16x16) => "__forge_x86_vpsubusw_256",
+                _ => return false,
+            };
+            let (x, y) = (op(fx, 0), op(fx, 1));
+            let (a, b) = (load_v256(fx, x), load_v256(fx, y));
+            let r = fx.lib_call(name, &[Type::V256, Type::V256], &[Type::V256], &[a, b])[0];
+            store_v256(fx, ret, r);
+        }
+        "simd_select" => {
+            let (Some(mt), Some(vt)) = (v256_ty(fx, arg_ty(fx, 0)), v256_ty(fx, arg_ty(fx, 1))) else { return false };
+            if mt.count != vt.count || mt.shape.lane_bits() != vt.shape.lane_bits() || v256_ty(fx, ret_ty) != Some(vt) {
+                return false;
+            }
+            let (m, x, y) = (op(fx, 0), op(fx, 1), op(fx, 2));
+            let (m, a, b) = (load_v256(fx, m), load_v256(fx, x), load_v256(fx, y));
+            let v = fx.bcx.vselect(m, a, b);
+            store_v256(fx, ret, v);
+        }
+        "simd_splat" => {
+            let Some(rt) = v256_ty(fx, ret_ty) else { return false };
+            let x = op(fx, 0);
+            let e = x.load_scalar(fx);
+            let v = fx.bcx.splat(rt.shape, e);
+            store_v256(fx, ret, v);
+        }
+        "simd_bitmask" => {
+            let Some(vt) = v256_ty(fx, arg_ty(fx, 0)) else { return false };
+            let BackendRepr::Scalar(s) = ret.layout().backend_repr else { return false };
+            let rty = fx.scalar_ty(s);
+            if !rty.is_int() || u64::from(rty.bits()) < vt.count {
+                return false;
+            }
+            let x = op(fx, 0);
+            let a = load_v256(fx, x);
+            let m = fx.bcx.vbitmask(vt.shape, a);
+            let m = fx.bcx.int_cast(m, rty, false);
+            ret.write_cvalue(fx, CValue::by_val(m, ret.layout()));
+        }
+        "simd_extract" => {
+            let Some(vt) = v256_ty(fx, arg_ty(fx, 0)) else { return false };
+            let Some(lane) = const_lane(fx, 1, vt.count) else { return false };
+            let x = op(fx, 0);
+            let a = load_v256(fx, x);
+            let v = fx.bcx.extract_lane(vt.shape, a, lane);
+            ret.write_cvalue(fx, CValue::by_val(v, ret.layout()));
+        }
+        "simd_insert" => {
+            let Some(vt) = v256_ty(fx, arg_ty(fx, 0)) else { return false };
+            let Some(lane) = const_lane(fx, 1, vt.count) else { return false };
+            let (x, e) = (op(fx, 0), op(fx, 2));
+            let a = load_v256(fx, x);
+            let e = e.load_scalar(fx);
+            let v = fx.bcx.insert_lane(vt.shape, a, lane, e);
+            store_v256(fx, ret, v);
+        }
+        "simd_cast" | "simd_as" => {
+            let in_ty = arg_ty(fx, 0);
+            // 32B -> 32B same-width integer bit-preserving cast.
+            if let (Some(vt), Some(rt)) = (v256_ty(fx, in_ty), v256_ty(fx, ret_ty))
+                && !vt.shape.is_float()
+                && !rt.shape.is_float()
+                && vt.count == rt.count
+                && vt.shape.lane_bits() == rt.shape.lane_bits()
+            {
+                let x = op(fx, 0);
+                let a = load_v256(fx, x);
+                store_v256(fx, ret, a);
+                return true;
+            }
+            // 4B/8B/16B -> 32B integer sign/zero extension (vpmovsx* / vpmovzx*).
+            if v256_avx2_enabled(fx)
+                && let Some(rt) = v256_ty(fx, ret_ty)
+                && !rt.shape.is_float()
+                && in_ty.is_simd()
+            {
+                let (in_count, in_lane_ty) = in_ty.simd_size_and_type(fx.tcx);
+                let in_bytes = fx.layout_of(in_ty).size.bytes();
+                let in_lane_bits = fx.layout_of(in_lane_ty).size.bits() as u32;
+                let in_is_int = matches!(in_lane_ty.kind(), ty::Int(_) | ty::Uint(_));
+                if in_is_int && in_count == rt.count && matches!(in_bytes, 4 | 8 | 16) {
+                    let signed = is_signed(in_lane_ty);
+                    let helper = match (signed, in_lane_bits, rt.shape.lane_bits()) {
+                        (true, 8, 16) => Some("__forge_x86_vpmovsxbw_256"),
+                        (true, 8, 32) => Some("__forge_x86_vpmovsxbd_256"),
+                        (true, 8, 64) => Some("__forge_x86_vpmovsxbq_256"),
+                        (true, 16, 32) => Some("__forge_x86_vpmovsxwd_256"),
+                        (true, 16, 64) => Some("__forge_x86_vpmovsxwq_256"),
+                        (true, 32, 64) => Some("__forge_x86_vpmovsxdq_256"),
+                        (false, 8, 16) => Some("__forge_x86_vpmovzxbw_256"),
+                        (false, 8, 32) => Some("__forge_x86_vpmovzxbd_256"),
+                        (false, 8, 64) => Some("__forge_x86_vpmovzxbq_256"),
+                        (false, 16, 32) => Some("__forge_x86_vpmovzxwd_256"),
+                        (false, 16, 64) => Some("__forge_x86_vpmovzxwq_256"),
+                        (false, 32, 64) => Some("__forge_x86_vpmovzxdq_256"),
+                        _ => None,
+                    };
+                    if let Some(helper) = helper {
+                        let x = op(fx, 0);
+                        let src128 = if let Some(vt) = vec_ty(fx, in_ty) {
+                            load_v(fx, x, vt)
+                        } else {
+                            // 4-byte SIMD input (`i8x4`/`u8x4`): load low 32 bits into xmm.
+                            let w = mem(fx, x).load(fx, Type::I32, MemFlags::default());
+                            fx.bcx.splat(VecShape::I32x4, w)
+                        };
+                        let r = fx.lib_call(helper, &[Type::V128], &[Type::V256], &[src128])[0];
+                        store_v256(fx, ret, r);
+                        return true;
+                    }
+                }
+            }
+            // 32B -> 16B half-width integer truncation (e.g. `i64x4 -> i32x4`).
+            if let (Some(vt), Some(rt)) = (v256_ty(fx, in_ty), vec_ty(fx, ret_ty))
+                && !vt.shape.is_float()
+                && !rt.shape.is_float()
+                && rt.bytes == 16
+                && rt.count == vt.count
+                && rt.shape.lane_bits() * 2 == vt.shape.lane_bits()
+            {
+                let (lb, sb) = ((rt.shape.lane_bits() / 8) as u8, (vt.shape.lane_bits() / 8) as u8);
+                let half_lanes = 8 / lb;
+                let mut idx = [0u8; 16];
+                for i in 0..16u8 {
+                    let (lane, byte) = (i / lb, i % lb);
+                    idx[i as usize] = if i < 8 {
+                        lane * sb + byte
+                    } else {
+                        16 + (lane - half_lanes) * sb + byte
+                    };
+                }
+                let x = op(fx, 0);
+                let a = load_v256(fx, x);
+                let lo = fx.bcx.vhalf(false, a);
+                let hi = fx.bcx.vhalf(true, a);
+                let v = fx.bcx.shuffle(lo, hi, idx);
+                store_v(fx, ret, v, rt);
+                return true;
+            }
+            return false;
+        }
+        "simd_reduce_or" | "simd_reduce_and" | "simd_reduce_xor" | "simd_reduce_any" | "simd_reduce_all"
+        | "simd_reduce_add_unordered" | "simd_reduce_add_ordered" | "simd_reduce_min" | "simd_reduce_max" => {
+            let Some(vt) = v256_ty(fx, arg_ty(fx, 0)) else { return false };
+            if vt.shape.is_float() {
+                return false;
+            }
+            let half = vt.shape.half();
+            let bop = match n {
+                "simd_reduce_or" => BinaryOp::Bor,
+                "simd_reduce_and" => BinaryOp::Band,
+                "simd_reduce_xor" => BinaryOp::Bxor,
+                "simd_reduce_any" => BinaryOp::Umax,
+                "simd_reduce_all" => BinaryOp::Umin,
+                "simd_reduce_add_unordered" | "simd_reduce_add_ordered" => BinaryOp::Iadd,
+                "simd_reduce_min" => if vt.signed { BinaryOp::Smin } else { BinaryOp::Umin },
+                _ => if vt.signed { BinaryOp::Smax } else { BinaryOp::Umax },
+            };
+            let x = op(fx, 0);
+            let a = load_v256(fx, x);
+            let lo = fx.bcx.vhalf(false, a);
+            let hi = fx.bcx.vhalf(true, a);
+            let comb = fx.bcx.vbinary(bop, half, lo, hi);
+            let mut r = if matches!(n, "simd_reduce_or" | "simd_reduce_and" | "simd_reduce_xor") {
+                let mut acc = fx.bcx.extract_lane(half, comb, 0);
+                for lane in 1..half.lanes() {
+                    let elem = fx.bcx.extract_lane(half, comb, lane as u8);
+                    acc = fx.bcx.binary(bop, acc, elem);
+                }
+                acc
+            } else {
+                fx.bcx.vreduce(bop, half, comb)
+            };
+            if n == "simd_reduce_add_ordered" {
+                let init = op(fx, 1).load_scalar(fx);
+                r = fx.bcx.binary(BinaryOp::Iadd, init, r);
+            }
+            if n == "simd_reduce_any" || n == "simd_reduce_all" {
+                let z = fx.bcx.iconst(half.lane_ty(), 0);
+                r = fx.bcx.icmp(IntCC::Ne, r, z);
+            }
+            ret.write_cvalue(fx, CValue::by_val(r, ret.layout()));
+        }
+        "simd_shuffle" => {
+            return try_v256_shuffle(fx, args, ret);
+        }
+        _ => return false,
     }
-    enabled
+    true
 }
 
-fn avx2_binary<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, op: &str, a: CValue<'tcx>, b: CValue<'tcx>, ret: CPlace<'tcx>) {
-    let (a, b) = (load_chunks(fx, a, 2), load_chunks(fx, b, 2));
-    let values = fx.lib_call(op, &[Type::V128; 4], &[Type::V128; 2], &[a[0], a[1], b[0], b[1]]);
-    store_chunks(fx, ret, &values);
+/// Lowers 256-bit `simd_shuffle` patterns (and 16B->4B contiguous prefix used by
+/// `_mm256_cvtepi8_epi64`) directly to single AVX2 VEX instructions where
+/// possible, with `VConcat`/`VHalf` fallback.
+fn try_v256_shuffle<'tcx>(
+    fx: &mut FunctionCx<'_, '_, 'tcx>,
+    args: &[Spanned<Operand<'tcx>>],
+    ret: CPlace<'tcx>,
+) -> bool {
+    let in_ty = fx.monomorphize(args[0].node.ty(fx.mir, fx.tcx));
+    let in_ty1 = fx.monomorphize(args[1].node.ty(fx.mir, fx.tcx));
+    let ret_ty = ret.layout().ty;
+    if !in_ty.is_simd() || !ret_ty.is_simd() || in_ty != in_ty1 {
+        return false;
+    }
+    let (in_count, in_lane) = in_ty.simd_size_and_type(fx.tcx);
+    let (out_count, out_lane) = ret_ty.simd_size_and_type(fx.tcx);
+    if in_lane != out_lane {
+        return false;
+    }
+    let lb = fx.layout_of(in_lane).size.bytes();
+    let in_bytes = fx.layout_of(in_ty).size.bytes();
+    let out_bytes = fx.layout_of(ret_ty).size.bytes();
+    if in_count * lb != in_bytes || out_count * lb != out_bytes {
+        return false;
+    }
+    // 16B -> 4B contiguous prefix (`i8x16 -> i8x4` for `_mm256_cvtepi8_epi64`/`_mm256_cvtepu8_epi64`).
+    if in_bytes == 16 && out_bytes == 4 {
+        let Some(bytes) = const_operand_bytes(fx, &args[2].node, out_count * 4) else {
+            return false;
+        };
+        let mut ok = true;
+        let mut from_b = false;
+        for i in 0..out_count {
+            let Ok(k) = read_target_uint(fx.tcx.data_layout.endian, &bytes[i as usize * 4..i as usize * 4 + 4]) else {
+                return false;
+            };
+            let k = k as u64;
+            if i == 0 {
+                if k == 0 {
+                    from_b = false;
+                } else if k == in_count {
+                    from_b = true;
+                } else {
+                    ok = false;
+                    break;
+                }
+            } else if k != (if from_b { in_count } else { 0 }) + i {
+                ok = false;
+                break;
+            }
+        }
+        if ok {
+            let (x, y) = (codegen_operand(fx, &args[0].node), codegen_operand(fx, &args[1].node));
+            let src = if from_b { y } else { x };
+            let w = mem(fx, src).load(fx, Type::I32, MemFlags::default());
+            let d = dest(fx, ret);
+            d.ptr.store(fx, w, MemFlags::default());
+            finish_dest(fx, d);
+            return true;
+        }
+        return false;
+    }
+    if !matches!((in_bytes, out_bytes), (32, 32) | (32, 16) | (16, 32)) {
+        return false;
+    }
+    let Some(bytes) = const_operand_bytes(fx, &args[2].node, out_count * 4) else {
+        return false;
+    };
+    let mut bidx = Vec::with_capacity(out_bytes as usize);
+    for i in 0..out_count {
+        let Ok(k) = read_target_uint(fx.tcx.data_layout.endian, &bytes[i as usize * 4..i as usize * 4 + 4]) else {
+            return false;
+        };
+        let k = k as u64;
+        if k >= 2 * in_count {
+            return false;
+        }
+        let base = if k < in_count { k * lb } else { in_bytes + (k - in_count) * lb };
+        for b in 0..lb {
+            bidx.push((base + b) as u8);
+        }
+    }
+    let a_zero = is_const_zero(fx, &args[0].node, in_bytes);
+    let b_zero = is_const_zero(fx, &args[1].node, in_bytes);
+    let avx2 = v256_avx2_enabled(fx);
+    let contiguous = |slice: &[u8], start: u8| slice.iter().enumerate().all(|(i, &b)| b == start + i as u8);
+
+    // Case 1: 32B -> 16B (extract 128-bit half or 128-bit shuffle of halves).
+    if in_bytes == 32 && out_bytes == 16 {
+        let Some(rt) = vec_ty(fx, ret_ty) else { return false };
+        let (x, y) = (codegen_operand(fx, &args[0].node), codegen_operand(fx, &args[1].node));
+        if contiguous(&bidx, 0) {
+            let a = load_v256(fx, x);
+            let r = fx.bcx.vhalf(false, a);
+            store_v(fx, ret, r, rt);
+            return true;
+        }
+        if contiguous(&bidx, 16) {
+            let a = load_v256(fx, x);
+            let r = fx.bcx.vhalf(true, a);
+            store_v(fx, ret, r, rt);
+            return true;
+        }
+        if contiguous(&bidx, 32) {
+            let b = load_v256(fx, y);
+            let r = fx.bcx.vhalf(false, b);
+            store_v(fx, ret, r, rt);
+            return true;
+        }
+        if contiguous(&bidx, 48) {
+            let b = load_v256(fx, y);
+            let r = fx.bcx.vhalf(true, b);
+            store_v(fx, ret, r, rt);
+            return true;
+        }
+        // Fallback: up to 2 source halves -> 128-bit shuffle.
+        let mut srcs: smallvec::SmallVec<[u8; 2]> = smallvec::SmallVec::new();
+        let mut idx = [0u8; 16];
+        for (i, &bi) in bidx.iter().enumerate() {
+            let half = bi / 16;
+            let pos = match srcs.iter().position(|&h| h == half) {
+                Some(p) => p,
+                None if srcs.len() < 2 => {
+                    srcs.push(half);
+                    srcs.len() - 1
+                }
+                None => return false,
+            };
+            idx[i] = (pos as u8) * 16 + (bi % 16);
+        }
+        let get_half = |fx: &mut FunctionCx<'_, '_, 'tcx>, h: u8| -> Value {
+            let v = if h < 2 { load_v256(fx, x) } else { load_v256(fx, y) };
+            fx.bcx.vhalf((h & 1) != 0, v)
+        };
+        let s0 = get_half(fx, srcs[0]);
+        let s1 = srcs.get(1).map_or(s0, |&h| get_half(fx, h));
+        let r = fx.bcx.shuffle(s0, s1, idx);
+        store_v(fx, ret, r, rt);
+        return true;
+    }
+
+    // Case 2: 16B -> 32B (vconcat, vpbroadcastb/w/d/q, or 2x 128-bit shuffle + vconcat).
+    if in_bytes == 16 && out_bytes == 32 {
+        let Some(vt) = vec_ty(fx, in_ty) else { return false };
+        let (x, y) = (codegen_operand(fx, &args[0].node), codegen_operand(fx, &args[1].node));
+        // Direct 128-bit half concat (`_mm256_broadcastsi128_si256`, `_mm256_zextsi128_si256`, `_mm256_set_m128i`, `_mm256_castsi128_si256`).
+        let half_src = |slice: &[u8]| -> Option<u8> {
+            if contiguous(slice, 0) {
+                Some(0)
+            } else if contiguous(slice, 16) {
+                Some(1)
+            } else if a_zero && slice.iter().all(|&b| b < 16) {
+                Some(0)
+            } else if b_zero && slice.iter().all(|&b| b >= 16) {
+                Some(1)
+            } else {
+                None
+            }
+        };
+        if let (Some(h0), Some(h1)) = (half_src(&bidx[0..16]), half_src(&bidx[16..32])) {
+            let lo = if h0 == 0 { load_v(fx, x, vt) } else { load_v(fx, y, vt) };
+            let hi = if h1 == h0 {
+                lo
+            } else if h1 == 0 {
+                load_v(fx, x, vt)
+            } else {
+                load_v(fx, y, vt)
+            };
+            let r = fx.bcx.vconcat(lo, hi);
+            store_v256(fx, ret, r);
+            return true;
+        }
+        // AVX2 lane-0 broadcast from xmm (`_mm256_broadcastb/w/d/q_epi*`).
+        if avx2 {
+            for (elem_w, helper) in [
+                (1usize, "__forge_x86_vpbroadcastb_256"),
+                (2, "__forge_x86_vpbroadcastw_256"),
+                (4, "__forge_x86_vpbroadcastd_256"),
+                (8, "__forge_x86_vpbroadcastq_256"),
+            ] {
+                for (src_off, use_b) in [(0u8, false), (16u8, true)] {
+                    if bidx.iter().enumerate().all(|(i, &b)| b == src_off + (i % elem_w) as u8) {
+                        let s = load_v(fx, if use_b { y } else { x }, vt);
+                        let r = fx.lib_call(helper, &[Type::V128], &[Type::V256], &[s])[0];
+                        store_v256(fx, ret, r);
+                        return true;
+                    }
+                }
+            }
+        }
+        // Fallback: 2x 128-bit shuffle + vconcat.
+        let (a, b) = (load_v(fx, x, vt), load_v(fx, y, vt));
+        let lo_idx: [u8; 16] = bidx[0..16].try_into().unwrap();
+        let hi_idx: [u8; 16] = bidx[16..32].try_into().unwrap();
+        let lo = fx.bcx.shuffle(a, b, lo_idx);
+        let hi = if hi_idx == lo_idx { lo } else { fx.bcx.shuffle(a, b, hi_idx) };
+        let r = fx.bcx.vconcat(lo, hi);
+        store_v256(fx, ret, r);
+        return true;
+    }
+
+    // Case 3: 32B + 32B -> 32B.
+    let (x, y) = (codegen_operand(fx, &args[0].node), codegen_operand(fx, &args[1].node));
+
+    // Identity: all from `a` or all from `b`.
+    if contiguous(&bidx, 0) {
+        let a = load_v256(fx, x);
+        store_v256(fx, ret, a);
+        return true;
+    }
+    if contiguous(&bidx, 32) {
+        let b = load_v256(fx, y);
+        store_v256(fx, ret, b);
+        return true;
+    }
+
+    if avx2 {
+        // 1. vinserti128 (`_mm256_inserti128_si256`): one half unchanged from one input,
+        // other half is the low 128 bits of the other input.
+        if contiguous(&bidx[0..16], 32) && contiguous(&bidx[16..32], 16) {
+            let (a, b) = (load_v256(fx, x), load_v256(fx, y));
+            let b_lo = fx.bcx.vhalf(false, b);
+            let r = fx.lib_call("__forge_x86_vinserti128_256_0", &[Type::V256, Type::V128], &[Type::V256], &[a, b_lo])[0];
+            store_v256(fx, ret, r);
+            return true;
+        }
+        if contiguous(&bidx[0..16], 0) && contiguous(&bidx[16..32], 32) {
+            let (a, b) = (load_v256(fx, x), load_v256(fx, y));
+            let b_lo = fx.bcx.vhalf(false, b);
+            let r = fx.lib_call("__forge_x86_vinserti128_256_1", &[Type::V256, Type::V128], &[Type::V256], &[a, b_lo])[0];
+            store_v256(fx, ret, r);
+            return true;
+        }
+        if contiguous(&bidx[0..16], 0) && contiguous(&bidx[16..32], 48) {
+            let (a, b) = (load_v256(fx, x), load_v256(fx, y));
+            let a_lo = fx.bcx.vhalf(false, a);
+            let r = fx.lib_call("__forge_x86_vinserti128_256_0", &[Type::V256, Type::V128], &[Type::V256], &[b, a_lo])[0];
+            store_v256(fx, ret, r);
+            return true;
+        }
+        if contiguous(&bidx[0..16], 32) && contiguous(&bidx[16..32], 0) {
+            let (a, b) = (load_v256(fx, x), load_v256(fx, y));
+            let a_lo = fx.bcx.vhalf(false, a);
+            let r = fx.lib_call("__forge_x86_vinserti128_256_1", &[Type::V256, Type::V128], &[Type::V256], &[b, a_lo])[0];
+            store_v256(fx, ret, r);
+            return true;
+        }
+
+        // 2. vperm2i128 (`_mm256_permute2x128_si256`): each 128-bit output half is an
+        // intact 128-bit half of `a` or `b`, or zero (from a constant-zero operand).
+        let lane128_code = |slice: &[u8]| -> Option<u8> {
+            if a_zero && slice.iter().all(|&b| b < 32) {
+                return Some(8);
+            }
+            if b_zero && slice.iter().all(|&b| b >= 32) {
+                return Some(8);
+            }
+            (0..4u8).find(|&code| contiguous(slice, code * 16))
+        };
+        if let (Some(c0), Some(c1)) = (lane128_code(&bidx[0..16]), lane128_code(&bidx[16..32])) {
+            let imm = c0 | (c1 << 4);
+            let (a, b) = (load_v256(fx, x), load_v256(fx, y));
+            let name = format!("__forge_x86_vperm2i128_256_{imm}");
+            let r = fx.lib_call(&name, &[Type::V256, Type::V256], &[Type::V256], &[a, b])[0];
+            store_v256(fx, ret, r);
+            return true;
+        }
+
+        // 3. In-lane byte shifts (`vpslldq`, `vpsrldq`) when one operand is constant zero.
+        for (is_z, z_lo, z_hi, src_off, src_op) in [(a_zero, 0u8, 32u8, 32u8, y), (b_zero, 32u8, 64u8, 0u8, x)] {
+            if !is_z {
+                continue;
+            }
+            // All zero -> return zero vector.
+            if bidx.iter().all(|&b| (z_lo..z_hi).contains(&b)) {
+                let z = vconst256_bytes(fx, [0u8; 32]);
+                store_v256(fx, ret, z);
+                return true;
+            }
+            for k in 1..16usize {
+                // vpslldq by k: in each 128-bit half, [0..k] from zero, [k..16] from src[0..16-k].
+                let is_shl = [0usize, 16].iter().all(|&h| {
+                    (0..k).all(|i| (z_lo..z_hi).contains(&bidx[h + i]))
+                        && (k..16).all(|i| bidx[h + i] == src_off + (h + i - k) as u8)
+                });
+                if is_shl {
+                    let s = load_v256(fx, src_op);
+                    let name = format!("__forge_x86_vpslldq_256_{k}");
+                    let r = fx.lib_call(&name, &[Type::V256], &[Type::V256], &[s])[0];
+                    store_v256(fx, ret, r);
+                    return true;
+                }
+                // vpsrldq by k: in each 128-bit half, [0..16-k] from src[k..16], [16-k..16] from zero.
+                let is_shr = [0usize, 16].iter().all(|&h| {
+                    (0..16 - k).all(|i| bidx[h + i] == src_off + (h + i + k) as u8)
+                        && (16 - k..16).all(|i| (z_lo..z_hi).contains(&bidx[h + i]))
+                });
+                if is_shr {
+                    let s = load_v256(fx, src_op);
+                    let name = format!("__forge_x86_vpsrldq_256_{k}");
+                    let r = fx.lib_call(&name, &[Type::V256], &[Type::V256], &[s])[0];
+                    store_v256(fx, ret, r);
+                    return true;
+                }
+            }
+        }
+
+        // 4. In-lane align right (`vpalignr`): concatenate (hi:lo) per 128-bit lane, shift right k bytes.
+        for &(hi_off, lo_off, swap_hi_lo) in &[
+            (32u8, 0u8, true),  // hi = b, lo = a (matches `_mm256_alignr_epi8`!)
+            (0u8, 32u8, false), // hi = a, lo = b
+            (0u8, 0u8, false),  // hi = a, lo = a
+            (32u8, 32u8, true), // hi = b, lo = b
+        ] {
+            for k in 1..16usize {
+                let matches = [0usize, 16].iter().all(|&h| {
+                    (0..16).all(|i| {
+                        let expected = if i < 16 - k {
+                            lo_off + (h + i + k) as u8
+                        } else {
+                            hi_off + (h + i + k - 16) as u8
+                        };
+                        bidx[h + i] == expected
+                    })
+                });
+                if matches {
+                    let (hi_v, lo_v) = match (hi_off, lo_off) {
+                        (32, 0) => (load_v256(fx, y), load_v256(fx, x)),
+                        (0, 32) => (load_v256(fx, x), load_v256(fx, y)),
+                        (0, 0) => {
+                            let a = load_v256(fx, x);
+                            (a, a)
+                        }
+                        _ => {
+                            let b = load_v256(fx, y);
+                            (b, b)
+                        }
+                    };
+                    let _ = swap_hi_lo;
+                    let name = format!("__forge_x86_vpalignr_256_{k}");
+                    let r = fx.lib_call(&name, &[Type::V256, Type::V256], &[Type::V256], &[hi_v, lo_v])[0];
+                    store_v256(fx, ret, r);
+                    return true;
+                }
+            }
+        }
+
+        // 5. In-lane unpacks (`vpunpck{l,h}{bw,wd,dq,qdq}`).
+        let unpacks: &[(usize, bool, &str)] = &[
+            (1, false, "__forge_x86_vpunpcklbw_256"),
+            (2, false, "__forge_x86_vpunpcklwd_256"),
+            (4, false, "__forge_x86_vpunpckldq_256"),
+            (8, false, "__forge_x86_vpunpcklqdq_256"),
+            (1, true, "__forge_x86_vpunpckhbw_256"),
+            (2, true, "__forge_x86_vpunpckhwd_256"),
+            (4, true, "__forge_x86_vpunpckhdq_256"),
+            (8, true, "__forge_x86_vpunpckhqdq_256"),
+        ];
+        for &(ew, high, helper) in unpacks {
+            let off = if high { 8usize } else { 0 };
+            for &(s0_off, s1_off) in &[(0u8, 32u8), (32u8, 0u8), (0u8, 0u8), (32u8, 32u8)] {
+                let matches = [0usize, 16].iter().all(|&h| {
+                    (0..16 / ew).all(|e| {
+                        let base = if e % 2 == 0 { s0_off } else { s1_off };
+                        let src_elem = e / 2;
+                        (0..ew).all(|b| bidx[h + e * ew + b] == base + (h + off + src_elem * ew + b) as u8)
+                    })
+                });
+                if matches {
+                    let (v0, v1) = match (s0_off, s1_off) {
+                        (0, 32) => (load_v256(fx, x), load_v256(fx, y)),
+                        (32, 0) => (load_v256(fx, y), load_v256(fx, x)),
+                        (0, 0) => {
+                            let a = load_v256(fx, x);
+                            (a, a)
+                        }
+                        _ => {
+                            let b = load_v256(fx, y);
+                            (b, b)
+                        }
+                    };
+                    let r = fx.lib_call(helper, &[Type::V256, Type::V256], &[Type::V256], &[v0, v1])[0];
+                    store_v256(fx, ret, r);
+                    return true;
+                }
+            }
+        }
+
+        // 6. Dword blend (`vpblendd`): each dword d in 0..8 comes from a[d] or b[d].
+        {
+            let mut imm = 0u8;
+            let mut ok = true;
+            for d in 0..8usize {
+                if contiguous(&bidx[d * 4..d * 4 + 4], (d * 4) as u8) {
+                    // bit = 0 (a)
+                } else if contiguous(&bidx[d * 4..d * 4 + 4], 32 + (d * 4) as u8) {
+                    imm |= 1 << d;
+                } else {
+                    ok = false;
+                    break;
+                }
+            }
+            if ok {
+                let (a, b) = (load_v256(fx, x), load_v256(fx, y));
+                let name = format!("__forge_x86_vpblendd_256_{imm}");
+                let r = fx.lib_call(&name, &[Type::V256, Type::V256], &[Type::V256], &[a, b])[0];
+                store_v256(fx, ret, r);
+                return true;
+            }
+        }
+
+        // 7. Word blend (`vpblendw`): both 128-bit halves pick the same a/b per word w in 0..8.
+        {
+            let mut imm = 0u8;
+            let mut ok = true;
+            for w in 0..8usize {
+                let lo_a = contiguous(&bidx[w * 2..w * 2 + 2], (w * 2) as u8);
+                let hi_a = contiguous(&bidx[16 + w * 2..16 + w * 2 + 2], 16 + (w * 2) as u8);
+                let lo_b = contiguous(&bidx[w * 2..w * 2 + 2], 32 + (w * 2) as u8);
+                let hi_b = contiguous(&bidx[16 + w * 2..16 + w * 2 + 2], 48 + (w * 2) as u8);
+                if lo_a && hi_a {
+                    // bit = 0
+                } else if lo_b && hi_b {
+                    imm |= 1 << w;
+                } else {
+                    ok = false;
+                    break;
+                }
+            }
+            if ok {
+                let (a, b) = (load_v256(fx, x), load_v256(fx, y));
+                let name = format!("__forge_x86_vpblendw_256_{imm}");
+                let r = fx.lib_call(&name, &[Type::V256, Type::V256], &[Type::V256], &[a, b])[0];
+                store_v256(fx, ret, r);
+                return true;
+            }
+        }
+
+        // Single-source patterns (all bytes come from `a` or all from `b`).
+        let single_src = if bidx.iter().all(|&b| b < 32) {
+            Some((0u8, x))
+        } else if bidx.iter().all(|&b| b >= 32) {
+            Some((32u8, y))
+        } else {
+            None
+        };
+        if let Some((src_off, src_op)) = single_src {
+            let rel: [u8; 32] = std::array::from_fn(|i| bidx[i] - src_off);
+
+            // 8. Cross-lane 4x64 permute (`vpermq`).
+            if (0..4usize).all(|q| rel[q * 8] % 8 == 0 && contiguous(&rel[q * 8..q * 8 + 8], rel[q * 8])) {
+                let imm = (0..4usize).fold(0u8, |acc, q| acc | ((rel[q * 8] / 8) << (2 * q)));
+                let s = load_v256(fx, src_op);
+                let name = format!("__forge_x86_vpermq_256_{imm}");
+                let r = fx.lib_call(&name, &[Type::V256], &[Type::V256], &[s])[0];
+                store_v256(fx, ret, r);
+                return true;
+            }
+
+            // 9. In-lane dword shuffle (`vpshufd`).
+            if (0..4usize).all(|d| {
+                rel[d * 4] < 16
+                    && rel[d * 4] % 4 == 0
+                    && contiguous(&rel[d * 4..d * 4 + 4], rel[d * 4])
+                    && contiguous(&rel[16 + d * 4..16 + d * 4 + 4], rel[d * 4] + 16)
+            }) {
+                let imm = (0..4usize).fold(0u8, |acc, d| acc | ((rel[d * 4] / 4) << (2 * d)));
+                let s = load_v256(fx, src_op);
+                let name = format!("__forge_x86_vpshufd_256_{imm}");
+                let r = fx.lib_call(&name, &[Type::V256], &[Type::V256], &[s])[0];
+                store_v256(fx, ret, r);
+                return true;
+            }
+
+            // 10. In-lane low/high word shuffles (`vpshuflw`, `vpshufhw`).
+            if contiguous(&rel[8..16], 8)
+                && contiguous(&rel[24..32], 24)
+                && (0..4usize).all(|w| {
+                    rel[w * 2] < 8
+                        && rel[w * 2] % 2 == 0
+                        && contiguous(&rel[w * 2..w * 2 + 2], rel[w * 2])
+                        && contiguous(&rel[16 + w * 2..16 + w * 2 + 2], rel[w * 2] + 16)
+                })
+            {
+                let imm = (0..4usize).fold(0u8, |acc, w| acc | ((rel[w * 2] / 2) << (2 * w)));
+                let s = load_v256(fx, src_op);
+                let name = format!("__forge_x86_vpshuflw_256_{imm}");
+                let r = fx.lib_call(&name, &[Type::V256], &[Type::V256], &[s])[0];
+                store_v256(fx, ret, r);
+                return true;
+            }
+            if contiguous(&rel[0..8], 0)
+                && contiguous(&rel[16..24], 16)
+                && (0..4usize).all(|w| {
+                    let b = rel[8 + w * 2];
+                    (8..16).contains(&b)
+                        && b % 2 == 0
+                        && contiguous(&rel[8 + w * 2..8 + w * 2 + 2], b)
+                        && contiguous(&rel[24 + w * 2..24 + w * 2 + 2], b + 16)
+                })
+            {
+                let imm = (0..4usize).fold(0u8, |acc, w| acc | (((rel[8 + w * 2] - 8) / 2) << (2 * w)));
+                let s = load_v256(fx, src_op);
+                let name = format!("__forge_x86_vpshufhw_256_{imm}");
+                let r = fx.lib_call(&name, &[Type::V256], &[Type::V256], &[s])[0];
+                store_v256(fx, ret, r);
+                return true;
+            }
+
+            // 11. Lane-0 broadcast from 256-bit source (`vpbroadcastb/w/d/q`).
+            for (elem_w, helper) in [
+                (1usize, "__forge_x86_vpbroadcastb_256"),
+                (2, "__forge_x86_vpbroadcastw_256"),
+                (4, "__forge_x86_vpbroadcastd_256"),
+                (8, "__forge_x86_vpbroadcastq_256"),
+            ] {
+                if rel.iter().enumerate().all(|(i, &b)| b == (i % elem_w) as u8) {
+                    let s = load_v256(fx, src_op);
+                    let lo = fx.bcx.vhalf(false, s);
+                    let r = fx.lib_call(helper, &[Type::V128], &[Type::V256], &[lo])[0];
+                    store_v256(fx, ret, r);
+                    return true;
+                }
+            }
+
+            // 12. Arbitrary cross-lane 8x32 permute (`vpermd`).
+            if (0..8usize).all(|d| rel[d * 4] % 4 == 0 && contiguous(&rel[d * 4..d * 4 + 4], rel[d * 4])) {
+                let mut idx_bytes = [0u8; 32];
+                for d in 0..8usize {
+                    let lane = (rel[d * 4] / 4) as u32;
+                    idx_bytes[d * 4..d * 4 + 4].copy_from_slice(&lane.to_le_bytes());
+                }
+                let s = load_v256(fx, src_op);
+                let idx_v = vconst256_bytes(fx, idx_bytes);
+                let r = fx.lib_call("__forge_x86_vpermd_256", &[Type::V256, Type::V256], &[Type::V256], &[s, idx_v])[0];
+                store_v256(fx, ret, r);
+                return true;
+            }
+        }
+
+        // 13. General in-lane 1- or 2-source byte shuffle (`vpshufb` [+ `vpshufb` + `vpor`]).
+        let in_lane = (0..16usize).all(|i| bidx[i] < 16 || (32..48).contains(&bidx[i]))
+            && (16..32usize).all(|i| (16..32).contains(&bidx[i]) || bidx[i] >= 48);
+        if in_lane {
+            let mut ma = [0x80u8; 32];
+            let mut mb = [0x80u8; 32];
+            let mut uses_a = false;
+            let mut uses_b = false;
+            for i in 0..32usize {
+                let bi = bidx[i];
+                if bi < 32 {
+                    if !a_zero {
+                        ma[i] = bi & 15;
+                        uses_a = true;
+                    }
+                } else if !b_zero {
+                    mb[i] = (bi - 32) & 15;
+                    uses_b = true;
+                }
+            }
+            let r = match (uses_a, uses_b) {
+                (false, false) => vconst256_bytes(fx, [0u8; 32]),
+                (true, false) => {
+                    let a = load_v256(fx, x);
+                    let m = vconst256_bytes(fx, ma);
+                    fx.lib_call("__forge_x86_vpshufb_256", &[Type::V256, Type::V256], &[Type::V256], &[a, m])[0]
+                }
+                (false, true) => {
+                    let b = load_v256(fx, y);
+                    let m = vconst256_bytes(fx, mb);
+                    fx.lib_call("__forge_x86_vpshufb_256", &[Type::V256, Type::V256], &[Type::V256], &[b, m])[0]
+                }
+                (true, true) => {
+                    let (a, b) = (load_v256(fx, x), load_v256(fx, y));
+                    let m_a = vconst256_bytes(fx, ma);
+                    let m_b = vconst256_bytes(fx, mb);
+                    let ta = fx.lib_call("__forge_x86_vpshufb_256", &[Type::V256, Type::V256], &[Type::V256], &[a, m_a])[0];
+                    let tb = fx.lib_call("__forge_x86_vpshufb_256", &[Type::V256, Type::V256], &[Type::V256], &[b, m_b])[0];
+                    fx.bcx.vbinary(BinaryOp::Bor, VecShape::I8x32, ta, tb)
+                }
+            };
+            store_v256(fx, ret, r);
+            return true;
+        }
+    }
+
+    // 14. Fallback (AVX1-only or cross-lane byte/word shuffle): split into 128-bit halves
+    // via `VHalf`, perform 128-bit `Shuffle` per half, and recombine via `VConcat`.
+    let mut plan: [([u8; 2], [u8; 16]); 2] = [([0, 0], [0; 16]); 2];
+    for h in 0..2usize {
+        let mut srcs: smallvec::SmallVec<[u8; 2]> = smallvec::SmallVec::new();
+        let mut idx = [0u8; 16];
+        for i in 0..16usize {
+            let bi = bidx[h * 16 + i];
+            let sh = bi / 16;
+            let pos = match srcs.iter().position(|&s| s == sh) {
+                Some(p) => p,
+                None if srcs.len() < 2 => {
+                    srcs.push(sh);
+                    srcs.len() - 1
+                }
+                None => return false,
+            };
+            idx[i] = (pos as u8) * 16 + (bi % 16);
+        }
+        let s0 = srcs[0];
+        let s1 = srcs.get(1).copied().unwrap_or(s0);
+        plan[h] = ([s0, s1], idx);
+    }
+    let (a, b) = (load_v256(fx, x), load_v256(fx, y));
+    let mut halves: [Option<Value>; 4] = [None; 4];
+    let mut get = |fx: &mut FunctionCx<'_, '_, 'tcx>, h: u8| -> Value {
+        if let Some(v) = halves[h as usize] {
+            return v;
+        }
+        let v = fx.bcx.vhalf((h & 1) != 0, if h < 2 { a } else { b });
+        halves[h as usize] = Some(v);
+        v
+    };
+    let r_lo = {
+        let ([p, q], idx) = plan[0];
+        let (vp, vq) = (get(fx, p), get(fx, q));
+        fx.bcx.shuffle(vp, vq, idx)
+    };
+    let r_hi = {
+        let ([p, q], idx) = plan[1];
+        let (vp, vq) = (get(fx, p), get(fx, q));
+        fx.bcx.shuffle(vp, vq, idx)
+    };
+    let r = fx.bcx.vconcat(r_lo, r_hi);
+    store_v256(fx, ret, r);
+    true
 }
 
 /// Lane-wise operations on vectors of several 16-byte chunks: one `v128` operation
@@ -818,11 +1823,6 @@ fn try_wide_vector_intrinsic<'tcx>(
                     return false;
                 }
                 let (x, y) = (op(fx, 0), op(fx, 1));
-                if n == "simd_eq" && k == 2 && win_avx2(fx) {
-                    let name = format!("__forge_x86_avx2_eq{}", vt.shape.lane_bits());
-                    avx2_binary(fx, &name, x, y, ret);
-                    return true;
-                }
                 let (a, b) = (load_chunks(fx, x, k), load_chunks(fx, y, k));
                 let m: Vec<Value> = (0..k as usize).map(|h| fx.bcx.vicmp(cc, vt.shape, a[h], b[h])).collect();
                 store_chunks(fx, ret, &m);
@@ -850,20 +1850,20 @@ fn try_wide_vector_intrinsic<'tcx>(
                 return false;
             }
             let (x, y) = (op(fx, 0), op(fx, 1));
-            if k == 2 && !vt.shape.is_float() && win_avx2(fx) {
-                let code = match n {
-                    "simd_and" => Some("and".to_owned()), "simd_or" => Some("or".to_owned()),
-                    "simd_xor" => Some("xor".to_owned()),
-                    "simd_add" | "simd_sub" => Some(format!("{}{}", &n[5..], vt.shape.lane_bits())),
-                    _ => None,
-                };
-                if let Some(code) = code {
-                    avx2_binary(fx, &format!("__forge_x86_avx2_{code}"), x, y, ret);
-                    return true;
-                }
-            }
             let (a, b) = (load_chunks(fx, x, k), load_chunks(fx, y, k));
             let v: Vec<Value> = (0..k as usize).map(|h| fx.bcx.vbinary(bop, vt.shape, a[h], b[h])).collect();
+            store_chunks(fx, ret, &v);
+        }
+        "simd_select" => {
+            let (Some((mt, mk)), Some((vt, k))) = (wide_ty(fx, arg_ty(fx, 0)), wide_ty(fx, arg_ty(fx, 1))) else {
+                return false;
+            };
+            if mk != k || mt.count != vt.count || mt.shape.lane_bits() != vt.shape.lane_bits() || wide_ty(fx, ret_ty) != Some((vt, k)) {
+                return false;
+            }
+            let (m, x, y) = (op(fx, 0), op(fx, 1), op(fx, 2));
+            let (mc, a, b) = (load_chunks(fx, m, k), load_chunks(fx, x, k), load_chunks(fx, y, k));
+            let v: Vec<Value> = (0..k as usize).map(|h| fx.bcx.vselect(mc[h], a[h], b[h])).collect();
             store_chunks(fx, ret, &v);
         }
         "simd_saturating_add" | "simd_saturating_sub" => {
@@ -952,13 +1952,6 @@ fn try_wide_vector_intrinsic<'tcx>(
                 return false;
             }
             let x = op(fx, 0);
-            if vt.shape == VecShape::I8x16 && k == 2 && win_avx2(fx) {
-                let halves = load_chunks(fx, x, 2);
-                let mask = fx.lib_call("__forge_x86_avx2_mask8", &[Type::V128; 2], &[Type::I32], &halves)[0];
-                let m = fx.bcx.int_cast(mask, rty, false);
-                ret.write_cvalue(fx, CValue::by_val(m, ret.layout()));
-                return true;
-            }
             let v = load_chunks(fx, x, k);
             let mut acc = None;
             for h in 0..k {
@@ -993,6 +1986,9 @@ fn try_vector_intrinsic<'tcx>(
     }
     if args.is_empty() {
         return false;
+    }
+    if v256_enabled(fx) && try_v256_vector_intrinsic(fx, n, args, ret) {
+        return true;
     }
     if wide_vector_simd_enabled() && try_wide_vector_intrinsic(fx, n, args, ret) {
         return true;
@@ -3643,6 +4639,72 @@ fn x86_std_detect_kept_mask<'tcx>(tcx: rustc_middle::ty::TyCtxt<'tcx>, detect_mo
     Some(mask)
 }
 
+/// Lowers `core::core_arch::simd::{simd_imin,simd_imax}` directly in AVX2
+/// callers so `_mm256_{min,max}_ep{i,u}{8,16,32}` emit native `vpmin*`/`vpmax*`
+/// instead of calling a non-AVX2 monomorphized helper.
+pub(crate) fn codegen_x86_avx2_helper_call<'tcx>(
+    fx: &mut FunctionCx<'_, '_, 'tcx>,
+    instance: rustc_middle::ty::Instance<'tcx>,
+    args: &[Spanned<Operand<'tcx>>],
+    ret_place: CPlace<'tcx>,
+    target: Option<forge_ir::Block>,
+) -> bool {
+    if !v256_avx2_enabled(fx) || args.len() != 2 {
+        return false;
+    }
+    let did = instance.def_id();
+    if did.is_local() || fx.tcx.crate_name(did.krate).as_str() != "core" {
+        return false;
+    }
+    let Some(name) = fx.tcx.opt_item_name(did) else { return false };
+    let is_min = match name.as_str() {
+        "simd_imin" => true,
+        "simd_imax" => false,
+        _ => return false,
+    };
+    let parent = fx.tcx.parent(did);
+    if fx.tcx.def_path(parent).to_string_no_crate_verbose() != "::core_arch::simd" {
+        return false;
+    }
+    let ret_ty = ret_place.layout().ty;
+    let Some(vt) = v256_ty(fx, ret_ty) else { return false };
+    if vt.shape.is_float() {
+        return false;
+    }
+    let a_ty = fx.monomorphize(args[0].node.ty(fx.mir, fx.tcx));
+    let b_ty = fx.monomorphize(args[1].node.ty(fx.mir, fx.tcx));
+    if a_ty != ret_ty || b_ty != ret_ty {
+        return false;
+    }
+    let x = codegen_operand(fx, &args[0].node);
+    let y = codegen_operand(fx, &args[1].node);
+    let (a, b) = (load_v256(fx, x), load_v256(fx, y));
+    let r = if matches!(vt.shape, VecShape::I8x32 | VecShape::I16x16 | VecShape::I32x8) {
+        let op = match (is_min, vt.signed) {
+            (true, true) => BinaryOp::Smin,
+            (true, false) => BinaryOp::Umin,
+            (false, true) => BinaryOp::Smax,
+            (false, false) => BinaryOp::Umax,
+        };
+        fx.bcx.vbinary(op, vt.shape, a, b)
+    } else {
+        let cc = match (is_min, vt.signed) {
+            (true, true) => IntCC::Slt,
+            (true, false) => IntCC::Ult,
+            (false, true) => IntCC::Sgt,
+            (false, false) => IntCC::Ugt,
+        };
+        let m = fx.bcx.vicmp(cc, vt.shape, a, b);
+        fx.bcx.vselect(m, a, b)
+    };
+    store_v256(fx, ret_place, r);
+    match target {
+        Some(t) => fx.bcx.jump(t, &[]),
+        None => fx.bcx.trap(1),
+    }
+    true
+}
+
 /// Masks `std::is_x86_feature_detected!` against prebuilt `libstd` so runtime dispatch matches `codegen_cpuid`.
 pub(crate) fn codegen_x86_std_detect_call<'tcx>(
     fx: &mut FunctionCx<'_, '_, 'tcx>,
@@ -5289,6 +6351,14 @@ fn codegen_x86_intrinsic_call<'tcx>(
         let (_, instruction) = rest.split_once('.').unwrap();
         let name = format!("__forge_x86_{}", instruction.replace('.', ""));
         if ret.layout().size.bytes() == 32 {
+            if v256_avx2_enabled(fx) {
+                let a = load_v256(fx, x);
+                let b = load_v(fx, count, ct);
+                let vname = format!("__forge_x86_v{}_256", instruction.replace('.', ""));
+                let r = fx.lib_call(&vname, &[Type::V256, Type::V128], &[Type::V256], &[a, b])[0];
+                store_v256(fx, ret, r);
+                return;
+            }
             // The AVX2 forms shift both 128-bit halves by the same count
             // (the low 64 bits of the 128-bit count operand).
             let (a, b) = (load_chunks(fx, x, 2), load_v(fx, count, ct));
@@ -5528,25 +6598,28 @@ fn codegen_x86_intrinsic_call<'tcx>(
         return;
     }
     let packed = match base {
-        "pshuf.b" => Some(("__forge_x86_pshufb", true)),
-        "pmulhu.w" => Some(("__forge_x86_pmulhuw", true)),
-        "pmulh.w" => Some(("__forge_x86_pmulhw", true)),
-        "psign.b" => Some(("__forge_x86_psignb", false)),
-        "psign.w" => Some(("__forge_x86_psignw", false)),
-        "psign.d" => Some(("__forge_x86_psignd", false)),
-        "pmadd.ub.sw" => Some(("__forge_x86_pmaddubsw", false)),
-        "pmul.hr.sw" => Some(("__forge_x86_pmulhrsw", false)),
-        "packusdw" => Some(("__forge_x86_packusdw", false)),
+        "pshuf.b" => Some("__forge_x86_pshufb"),
+        "pmulhu.w" => Some("__forge_x86_pmulhuw"),
+        "pmulh.w" => Some("__forge_x86_pmulhw"),
+        "psign.b" => Some("__forge_x86_psignb"),
+        "psign.w" => Some("__forge_x86_psignw"),
+        "psign.d" => Some("__forge_x86_psignd"),
+        "pmadd.ub.sw" => Some("__forge_x86_pmaddubsw"),
+        "pmul.hr.sw" => Some("__forge_x86_pmulhrsw"),
+        "packusdw" => Some("__forge_x86_packusdw"),
         _ => None,
     };
     if is_x86_64(fx)
-        && let Some((instruction, has_avx2)) = packed
+        && let Some(instruction) = packed
         && matches!(ret.layout().size.bytes(), 16 | 32)
     {
         // AVX2 applies these operations independently to each 128-bit half.
         let (x, y) = (op(fx, 0), op(fx, 1));
-        if has_avx2 && ret.layout().size.bytes() == 32 && win_avx2(fx) {
-            avx2_binary(fx, &format!("__forge_x86_avx2_{}", &instruction["__forge_x86_".len()..]), x, y, ret);
+        if ret.layout().size.bytes() == 32 && v256_avx2_enabled(fx) {
+            let (a, b) = (load_v256(fx, x), load_v256(fx, y));
+            let vname = format!("__forge_x86_v{}_256", &instruction["__forge_x86_".len()..]);
+            let r = fx.lib_call(&vname, &[Type::V256, Type::V256], &[Type::V256], &[a, b])[0];
+            store_v256(fx, ret, r);
             return;
         }
         let arguments = &[Type::V128, Type::V128];
@@ -5569,6 +6642,13 @@ fn codegen_x86_intrinsic_call<'tcx>(
         // result and the second the rest (AVX2 packs each half on its own).
         "packuswb" | "packsswb" | "packusdw" | "packssdw" => {
             let (x, y) = (op(fx, 0), op(fx, 1));
+            if ret.layout().size.bytes() == 32 && v256_avx2_enabled(fx) {
+                let (a, b) = (load_v256(fx, x), load_v256(fx, y));
+                let vname = format!("__forge_x86_v{base}_256");
+                let r = fx.lib_call(&vname, &[Type::V256, Type::V256], &[Type::V256], &[a, b])[0];
+                store_v256(fx, ret, r);
+                return;
+            }
             let input = lanes(fx, x.layout().ty);
             let output = lanes(fx, ret.layout().ty);
             let (px, py) = (mem(fx, x), mem(fx, y));
@@ -5599,6 +6679,21 @@ fn codegen_x86_intrinsic_call<'tcx>(
         // (sign fill for psrav).
         "psllv.d" | "psllv.q" | "psrlv.d" | "psrlv.q" | "psrav.d" => {
             let (x, y) = (op(fx, 0), op(fx, 1));
+            let bytes = ret.layout().size.bytes();
+            if bytes == 32 && v256_avx2_enabled(fx) {
+                let (a, b) = (load_v256(fx, x), load_v256(fx, y));
+                let vname = format!("__forge_x86_v{}_256", base.replace('.', ""));
+                let r = fx.lib_call(&vname, &[Type::V256, Type::V256], &[Type::V256], &[a, b])[0];
+                store_v256(fx, ret, r);
+                return;
+            }
+            if bytes == 16 && fn_has_avx2(fx) {
+                let (a, b) = (x.load_scalar(fx), y.load_scalar(fx));
+                let vname = format!("__forge_x86_v{}_128", base.replace('.', ""));
+                let r = fx.lib_call(&vname, &[Type::V128, Type::V128], &[Type::V128], &[a, b])[0];
+                ret.write_cvalue(fx, CValue::by_val(r, ret.layout()));
+                return;
+            }
             let l = lanes(fx, x.layout().ty);
             let (px, py) = (mem(fx, x), mem(fx, y));
             let d = dest(fx, ret);
@@ -5643,6 +6738,12 @@ fn codegen_x86_intrinsic_call<'tcx>(
         // r[i] = a[2i] * b[2i] + a[2i+1] * b[2i+1] (i16 lanes -> i32 lanes).
         "pmadd.wd" => {
             let (x, y) = (op(fx, 0), op(fx, 1));
+            if ret.layout().size.bytes() == 32 && v256_avx2_enabled(fx) {
+                let (a, b) = (load_v256(fx, x), load_v256(fx, y));
+                let r = fx.lib_call("__forge_x86_vpmaddwd_256", &[Type::V256, Type::V256], &[Type::V256], &[a, b])[0];
+                store_v256(fx, ret, r);
+                return;
+            }
             let l = lanes(fx, x.layout().ty);
             let rl = lanes(fx, ret.layout().ty);
             let (px, py) = (mem(fx, x), mem(fx, y));
@@ -5683,6 +6784,13 @@ fn codegen_x86_intrinsic_call<'tcx>(
         // r[i] = (a[i] + b[i] + 1) >> 1, unsigned, without overflow.
         "pavg.b" | "pavg.w" => {
             let (x, y) = (op(fx, 0), op(fx, 1));
+            if ret.layout().size.bytes() == 32 && v256_avx2_enabled(fx) {
+                let (a, b) = (load_v256(fx, x), load_v256(fx, y));
+                let vname = if base == "pavg.b" { "__forge_x86_vpavgb_256" } else { "__forge_x86_vpavgw_256" };
+                let r = fx.lib_call(vname, &[Type::V256, Type::V256], &[Type::V256], &[a, b])[0];
+                store_v256(fx, ret, r);
+                return;
+            }
             let l = lanes(fx, x.layout().ty);
             let (px, py) = (mem(fx, x), mem(fx, y));
             let d = dest(fx, ret);
@@ -5747,11 +6855,27 @@ fn codegen_x86_intrinsic_call<'tcx>(
             }
             finish_dest(fx, d);
         }
+        // Horizontal add/sub (AVX2 256-bit LLVM intrinsic forms, if called directly).
+        "phadd.w" | "phadd.d" | "phadd.sw" | "phsub.w" | "phsub.d" | "phsub.sw"
+            if ret.layout().size.bytes() == 32 && v256_avx2_enabled(fx) =>
+        {
+            let (x, y) = (op(fx, 0), op(fx, 1));
+            let (a, b) = (load_v256(fx, x), load_v256(fx, y));
+            let vname = format!("__forge_x86_v{}_256", base.replace('.', ""));
+            let r = fx.lib_call(&vname, &[Type::V256, Type::V256], &[Type::V256], &[a, b])[0];
+            store_v256(fx, ret, r);
+        }
         // Lane permutes by a run-time index vector (second operand):
         // permd/permps pick from all 8 lanes (index & 7); vpermilvar picks
         // within the result lane's own 128-bit half (ps: index & 3, pd: bit 1).
         "permd" | "permps" | "vpermilvar.ps" | "vpermilvar.pd" => {
             let (x, y) = (op(fx, 0), op(fx, 1));
+            if base == "permd" && ret.layout().size.bytes() == 32 && v256_avx2_enabled(fx) {
+                let (a, b) = (load_v256(fx, x), load_v256(fx, y));
+                let r = fx.lib_call("__forge_x86_vpermd_256", &[Type::V256, Type::V256], &[Type::V256], &[a, b])[0];
+                store_v256(fx, ret, r);
+                return;
+            }
             let l = lanes(fx, x.layout().ty);
             let il = lanes(fx, y.layout().ty);
             let (px, py) = (mem(fx, x), mem(fx, y));
@@ -5783,9 +6907,17 @@ fn codegen_x86_intrinsic_call<'tcx>(
         // PTEST/VTEST flags: ZF = (a & b) == 0, CF = (!a & b) == 0, over all
         // bits (ptest) or only the lanes' sign bits (vtest). testz returns ZF,
         // testc CF, testnzc !ZF && !CF.
-        "ptestnzc" | "vtestz.ps" | "vtestc.ps" | "vtestnzc.ps" | "vtestz.pd" | "vtestc.pd" | "vtestnzc.pd" => {
+        "ptestz" | "ptestc" | "ptestnzc" | "vtestz.ps" | "vtestc.ps" | "vtestnzc.ps" | "vtestz.pd" | "vtestc.pd"
+        | "vtestnzc.pd" => {
             let (x, y) = (op(fx, 0), op(fx, 1));
             let size = x.layout().size.bytes();
+            if matches!(base, "ptestz" | "ptestc" | "ptestnzc") && size == 32 && v256_enabled(fx) {
+                let (a, b) = (load_v256(fx, x), load_v256(fx, y));
+                let vname = format!("__forge_x86_v{base}_256");
+                let r = fx.lib_call(&vname, &[Type::V256, Type::V256], &[Type::I32], &[a, b])[0];
+                ret.write_cvalue(fx, CValue::by_val(r, ret.layout()));
+                return;
+            }
             let (px, py) = (mem(fx, x), mem(fx, y));
             let bits: i64 = if base.ends_with(".ps") {
                 0x8000_0000_8000_0000_u64 as i64
@@ -5808,9 +6940,9 @@ fn codegen_x86_intrinsic_call<'tcx>(
             }
             let zf = fx.bcx.icmp_imm(IntCC::Eq, and, 0);
             let cf = fx.bcx.icmp_imm(IntCC::Eq, andn, 0);
-            let flag = if base.starts_with("vtestz") {
+            let flag = if base.starts_with("vtestz") || base == "ptestz" {
                 zf
-            } else if base.starts_with("vtestc") {
+            } else if base.starts_with("vtestc") || base == "ptestc" {
                 cf
             } else {
                 let nz = fx.bcx.icmp_imm(IntCC::Ne, and, 0);
@@ -5852,6 +6984,12 @@ fn codegen_x86_intrinsic_call<'tcx>(
         // Sum of absolute differences of each group of 8 bytes (-> u64 lanes).
         "psad.bw" => {
             let (x, y) = (op(fx, 0), op(fx, 1));
+            if ret.layout().size.bytes() == 32 && v256_avx2_enabled(fx) {
+                let (a, b) = (load_v256(fx, x), load_v256(fx, y));
+                let r = fx.lib_call("__forge_x86_vpsadbw_256", &[Type::V256, Type::V256], &[Type::V256], &[a, b])[0];
+                store_v256(fx, ret, r);
+                return;
+            }
             let l = lanes(fx, x.layout().ty);
             let rl = lanes(fx, ret.layout().ty);
             let (px, py) = (mem(fx, x), mem(fx, y));
@@ -5925,6 +7063,11 @@ fn codegen_x86_intrinsic_call<'tcx>(
                     let name = format!("__forge_x86_mpsadbw_{}", (imm as u8) & 7);
                     let r = fx.lib_call(&name, args_ty, &[Type::V128], &[a, b])[0];
                     ret.write_cvalue(fx, CValue::by_val(r, ret.layout()));
+                } else if v256_avx2_enabled(fx) {
+                    let (a, b) = (load_v256(fx, x), load_v256(fx, y));
+                    let name = format!("__forge_x86_vmpsadbw_256_{}", (imm as u8) & 0x3f);
+                    let r = fx.lib_call(&name, &[Type::V256, Type::V256], &[Type::V256], &[a, b])[0];
+                    store_v256(fx, ret, r);
                 } else {
                     let (a, b) = (load_chunks(fx, x, 2), load_chunks(fx, y, 2));
                     let v: Vec<_> = a.into_iter().zip(b).enumerate().map(|(half, (a, b))| {
@@ -5977,6 +7120,9 @@ fn codegen_x86_intrinsic_call<'tcx>(
             if bytes == 16 {
                 let v = fx.bcx.load(Type::V128, MemFlags::default(), addr, 0);
                 ret.write_cvalue(fx, CValue::by_val(v, ret.layout()));
+            } else if bytes == 32 && v256_enabled(fx) {
+                let v = fx.bcx.load(Type::V256, MemFlags::default(), addr, 0);
+                store_v256(fx, ret, v);
             } else if bytes == 32 {
                 let lo = fx.bcx.load(Type::V128, MemFlags::default(), addr, 0);
                 let hi = fx.bcx.load(Type::V128, MemFlags::default(), addr, 16);

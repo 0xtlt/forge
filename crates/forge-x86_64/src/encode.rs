@@ -243,18 +243,6 @@ pub fn vzeroupper(code: &mut Vec<u8>) {
     code.extend_from_slice(&[0xC5, 0xF8, 0x77]);
 }
 
-/// Packed 256-bit VEX register form. The high byte of `op` selects
-/// the opcode map. A reserved vvvv field is encoded by passing zero.
-pub fn vex256_rr(code: &mut Vec<u8>, op: u16, prefix: u8, reg: u8, first: u8, rm: u8) {
-    vex_rr(code, VexMap::from_u8((op >> 8) as u8), VexPp::from_u8(prefix), false, true, op as u8, reg, first, rm);
-}
-
-/// Packed 256-bit VEX memory form with `pp = 66` (`0x66`). Returns the
-/// displacement offset for RIP-relative operands, or `0` otherwise.
-pub fn vex256_rm(code: &mut Vec<u8>, op: u16, reg: u8, first: u8, mem: Mem) -> usize {
-    vex_rm(code, VexMap::from_u8((op >> 8) as u8), VexPp::P66, false, true, op as u8, reg, first, mem)
-}
-
 /// 3-byte VEX (L=0) register-register form for GPR instructions (BMI1/BMI2).
 /// The high byte of `op` selects the map (`1` = 0F, `2` = 0F38, `3` = 0F3A)
 /// and the low byte is the opcode; `pp` is `0` = none, `1` = 66, `2` = F3,

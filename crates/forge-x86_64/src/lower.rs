@@ -451,17 +451,7 @@ impl<'a> Lower<'a> {
             for &inst in f.block_insts(b) {
                 c.inst_block[inst.index()] = b.0;
                 let d = f.inst(inst);
-                // The AVX2 pseudo-calls lower to register operations. Loads
-                // can fold into them, including across another packed op.
-                let avx2 = matches!(*d, InstData::Call { callee, .. } if c.win64
-                    && self.decls.funcs.get(callee.index()).is_some_and(|decl| {
-                        decl.linkage == Linkage::Import
-                            && matches!(
-                                crate::lookup_x86_intrinsic(&decl.name),
-                                Some((spec, _)) if spec.kind == crate::X86IntrinsicKind::WinAvx2
-                            )
-                    }));
-                if !avx2 && (d.writes_memory() || matches!(d, InstData::Trap { .. })) {
+                if d.writes_memory() || matches!(d, InstData::Trap { .. }) {
                     color += 1;
                 }
                 c.inst_color[inst.index()] = color;

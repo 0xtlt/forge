@@ -51,8 +51,28 @@ pub enum X86IntrinsicKind {
     Bmi,
     /// SSE4.2 CRC-32C accumulation (8/16/32/64-bit source).
     Crc32,
-    /// Win64 split-pair 256-bit AVX2 helper (`__forge_x86_avx2_*`).
-    WinAvx2,
+    /// Two-operand 256-bit AVX2 integer vector op: `(v256, v256) -> v256`.
+    Avx2Binary256,
+    /// Two-operand 256-bit AVX2 integer vector op with an immediate byte: `(v256, v256) -> v256`.
+    Avx2BinaryImm256,
+    /// 256-bit AVX2 packed shift by 128-bit count operand: `(v256, v128) -> v256`.
+    Avx2ShiftCount256,
+    /// 256-bit AVX2 immediate byte shift (`vpslldq`/`vpsrldq`): `(v256) -> v256`.
+    Avx2ShiftImm256,
+    /// One-operand 256-bit AVX2 integer vector op (`vpabsb/w/d`): `(v256) -> v256`.
+    Avx2Unary256,
+    /// One-operand 256-bit AVX2 immediate shuffle/permute (`vpshufd/hw/lw`, `vpermq`): `(v256) -> v256`.
+    Avx2UnaryImm256,
+    /// 128-bit to 256-bit AVX2 broadcast or sign/zero-extension (`vpbroadcast*`, `vpmovsx/zx*`): `(v128) -> v256`.
+    Avx2Widen128To256,
+    /// 256-bit AVX2 128-bit lane insert (`vinserti128`): `(v256, v128) -> v256`.
+    Avx2Insert128,
+    /// 256-bit AVX2 variable byte blend (`vpblendvb`): `(v256, v256, v256) -> v256`.
+    Avx2Blendv256,
+    /// 256-bit AVX packed bit test (`vptest` + `setz`/`setc`/`seta`): `(v256, v256) -> i32`.
+    AvxPtest256,
+    /// Two-operand 128-bit AVX2 variable per-lane shift (`vpsllvd/q`, `vpsrlvd/q`, `vpsravd`): `(v128, v128) -> v128`.
+    Avx2Binary128,
 }
 
 /// Declarative entry in [`X86_INTRINSICS`].
@@ -184,26 +204,121 @@ pub const X86_INTRINSICS: &[X86IntrinsicSpec] = &[
     spec("crc32_32", X86IntrinsicKind::Crc32, X86ImmKind::None, true),
     spec("crc32_64", X86IntrinsicKind::Crc32, X86ImmKind::None, true),
 
-    // Win64 split-pair AVX2 helpers: (v128 x 2) -> i32 or (v128 x 4) -> (v128, v128).
-    spec("avx2_mask8", X86IntrinsicKind::WinAvx2, X86ImmKind::None, true),
-    spec("avx2_eq8", X86IntrinsicKind::WinAvx2, X86ImmKind::None, true),
-    spec("avx2_eq16", X86IntrinsicKind::WinAvx2, X86ImmKind::None, true),
-    spec("avx2_eq32", X86IntrinsicKind::WinAvx2, X86ImmKind::None, true),
-    spec("avx2_eq64", X86IntrinsicKind::WinAvx2, X86ImmKind::None, true),
-    spec("avx2_and", X86IntrinsicKind::WinAvx2, X86ImmKind::None, true),
-    spec("avx2_or", X86IntrinsicKind::WinAvx2, X86ImmKind::None, true),
-    spec("avx2_xor", X86IntrinsicKind::WinAvx2, X86ImmKind::None, true),
-    spec("avx2_add8", X86IntrinsicKind::WinAvx2, X86ImmKind::None, true),
-    spec("avx2_add16", X86IntrinsicKind::WinAvx2, X86ImmKind::None, true),
-    spec("avx2_add32", X86IntrinsicKind::WinAvx2, X86ImmKind::None, true),
-    spec("avx2_add64", X86IntrinsicKind::WinAvx2, X86ImmKind::None, true),
-    spec("avx2_sub8", X86IntrinsicKind::WinAvx2, X86ImmKind::None, true),
-    spec("avx2_sub16", X86IntrinsicKind::WinAvx2, X86ImmKind::None, true),
-    spec("avx2_sub32", X86IntrinsicKind::WinAvx2, X86ImmKind::None, true),
-    spec("avx2_sub64", X86IntrinsicKind::WinAvx2, X86ImmKind::None, true),
-    spec("avx2_pshufb", X86IntrinsicKind::WinAvx2, X86ImmKind::None, true),
-    spec("avx2_pmulhuw", X86IntrinsicKind::WinAvx2, X86ImmKind::None, true),
-    spec("avx2_pmulhw", X86IntrinsicKind::WinAvx2, X86ImmKind::None, true),
+    // AVX2 256-bit integer binary ops: (v256, v256) -> v256.
+    spec("vpaddsb_256", X86IntrinsicKind::Avx2Binary256, X86ImmKind::None, true),
+    spec("vpaddsw_256", X86IntrinsicKind::Avx2Binary256, X86ImmKind::None, true),
+    spec("vpaddusb_256", X86IntrinsicKind::Avx2Binary256, X86ImmKind::None, true),
+    spec("vpaddusw_256", X86IntrinsicKind::Avx2Binary256, X86ImmKind::None, true),
+    spec("vpsubsb_256", X86IntrinsicKind::Avx2Binary256, X86ImmKind::None, true),
+    spec("vpsubsw_256", X86IntrinsicKind::Avx2Binary256, X86ImmKind::None, true),
+    spec("vpsubusb_256", X86IntrinsicKind::Avx2Binary256, X86ImmKind::None, true),
+    spec("vpsubusw_256", X86IntrinsicKind::Avx2Binary256, X86ImmKind::None, true),
+    spec("vpavgb_256", X86IntrinsicKind::Avx2Binary256, X86ImmKind::None, true),
+    spec("vpavgw_256", X86IntrinsicKind::Avx2Binary256, X86ImmKind::None, true),
+    spec("vpsignb_256", X86IntrinsicKind::Avx2Binary256, X86ImmKind::None, true),
+    spec("vpsignw_256", X86IntrinsicKind::Avx2Binary256, X86ImmKind::None, true),
+    spec("vpsignd_256", X86IntrinsicKind::Avx2Binary256, X86ImmKind::None, true),
+    spec("vpmulhw_256", X86IntrinsicKind::Avx2Binary256, X86ImmKind::None, true),
+    spec("vpmulhuw_256", X86IntrinsicKind::Avx2Binary256, X86ImmKind::None, true),
+    spec("vpmulhrsw_256", X86IntrinsicKind::Avx2Binary256, X86ImmKind::None, true),
+    spec("vpmuludq_256", X86IntrinsicKind::Avx2Binary256, X86ImmKind::None, true),
+    spec("vpmuldq_256", X86IntrinsicKind::Avx2Binary256, X86ImmKind::None, true),
+    spec("vpmaddwd_256", X86IntrinsicKind::Avx2Binary256, X86ImmKind::None, true),
+    spec("vpmaddubsw_256", X86IntrinsicKind::Avx2Binary256, X86ImmKind::None, true),
+    spec("vpsadbw_256", X86IntrinsicKind::Avx2Binary256, X86ImmKind::None, true),
+    spec("vphaddw_256", X86IntrinsicKind::Avx2Binary256, X86ImmKind::None, true),
+    spec("vphaddd_256", X86IntrinsicKind::Avx2Binary256, X86ImmKind::None, true),
+    spec("vphaddsw_256", X86IntrinsicKind::Avx2Binary256, X86ImmKind::None, true),
+    spec("vphsubw_256", X86IntrinsicKind::Avx2Binary256, X86ImmKind::None, true),
+    spec("vphsubd_256", X86IntrinsicKind::Avx2Binary256, X86ImmKind::None, true),
+    spec("vphsubsw_256", X86IntrinsicKind::Avx2Binary256, X86ImmKind::None, true),
+    spec("vpsllvd_256", X86IntrinsicKind::Avx2Binary256, X86ImmKind::None, true),
+    spec("vpsllvq_256", X86IntrinsicKind::Avx2Binary256, X86ImmKind::None, true),
+    spec("vpsrlvd_256", X86IntrinsicKind::Avx2Binary256, X86ImmKind::None, true),
+    spec("vpsrlvq_256", X86IntrinsicKind::Avx2Binary256, X86ImmKind::None, true),
+    spec("vpsravd_256", X86IntrinsicKind::Avx2Binary256, X86ImmKind::None, true),
+    spec("vpshufb_256", X86IntrinsicKind::Avx2Binary256, X86ImmKind::None, true),
+    spec("vpacksswb_256", X86IntrinsicKind::Avx2Binary256, X86ImmKind::None, true),
+    spec("vpackssdw_256", X86IntrinsicKind::Avx2Binary256, X86ImmKind::None, true),
+    spec("vpackuswb_256", X86IntrinsicKind::Avx2Binary256, X86ImmKind::None, true),
+    spec("vpackusdw_256", X86IntrinsicKind::Avx2Binary256, X86ImmKind::None, true),
+    spec("vpunpcklbw_256", X86IntrinsicKind::Avx2Binary256, X86ImmKind::None, true),
+    spec("vpunpcklwd_256", X86IntrinsicKind::Avx2Binary256, X86ImmKind::None, true),
+    spec("vpunpckldq_256", X86IntrinsicKind::Avx2Binary256, X86ImmKind::None, true),
+    spec("vpunpcklqdq_256", X86IntrinsicKind::Avx2Binary256, X86ImmKind::None, true),
+    spec("vpunpckhbw_256", X86IntrinsicKind::Avx2Binary256, X86ImmKind::None, true),
+    spec("vpunpckhwd_256", X86IntrinsicKind::Avx2Binary256, X86ImmKind::None, true),
+    spec("vpunpckhdq_256", X86IntrinsicKind::Avx2Binary256, X86ImmKind::None, true),
+    spec("vpunpckhqdq_256", X86IntrinsicKind::Avx2Binary256, X86ImmKind::None, true),
+    spec("vpermd_256", X86IntrinsicKind::Avx2Binary256, X86ImmKind::None, true),
+
+    // AVX2 256-bit integer binary immediate ops: (v256, v256) -> v256.
+    spec("vpalignr_256", X86IntrinsicKind::Avx2BinaryImm256, X86ImmKind::U8, true),
+    spec("vpblendw_256", X86IntrinsicKind::Avx2BinaryImm256, X86ImmKind::U8, true),
+    spec("vpblendd_256", X86IntrinsicKind::Avx2BinaryImm256, X86ImmKind::U8, true),
+    spec("vperm2i128_256", X86IntrinsicKind::Avx2BinaryImm256, X86ImmKind::U8, true),
+    spec("vmpsadbw_256", X86IntrinsicKind::Avx2BinaryImm256, X86ImmKind::U8, true),
+
+    // AVX2 256-bit packed shift by 128-bit count operand: (v256, v128) -> v256.
+    spec("vpsllw_256", X86IntrinsicKind::Avx2ShiftCount256, X86ImmKind::None, true),
+    spec("vpslld_256", X86IntrinsicKind::Avx2ShiftCount256, X86ImmKind::None, true),
+    spec("vpsllq_256", X86IntrinsicKind::Avx2ShiftCount256, X86ImmKind::None, true),
+    spec("vpsrlw_256", X86IntrinsicKind::Avx2ShiftCount256, X86ImmKind::None, true),
+    spec("vpsrld_256", X86IntrinsicKind::Avx2ShiftCount256, X86ImmKind::None, true),
+    spec("vpsrlq_256", X86IntrinsicKind::Avx2ShiftCount256, X86ImmKind::None, true),
+    spec("vpsraw_256", X86IntrinsicKind::Avx2ShiftCount256, X86ImmKind::None, true),
+    spec("vpsrad_256", X86IntrinsicKind::Avx2ShiftCount256, X86ImmKind::None, true),
+
+    // AVX2 256-bit in-lane byte shifts by immediate: (v256) -> v256.
+    spec("vpslldq_256", X86IntrinsicKind::Avx2ShiftImm256, X86ImmKind::U8, true),
+    spec("vpsrldq_256", X86IntrinsicKind::Avx2ShiftImm256, X86ImmKind::U8, true),
+
+    // AVX2 256-bit unary integer ops: (v256) -> v256.
+    spec("vpabsb_256", X86IntrinsicKind::Avx2Unary256, X86ImmKind::None, true),
+    spec("vpabsw_256", X86IntrinsicKind::Avx2Unary256, X86ImmKind::None, true),
+    spec("vpabsd_256", X86IntrinsicKind::Avx2Unary256, X86ImmKind::None, true),
+
+    // AVX2 256-bit unary immediate ops: (v256) -> v256.
+    spec("vpshufd_256", X86IntrinsicKind::Avx2UnaryImm256, X86ImmKind::U8, true),
+    spec("vpshufhw_256", X86IntrinsicKind::Avx2UnaryImm256, X86ImmKind::U8, true),
+    spec("vpshuflw_256", X86IntrinsicKind::Avx2UnaryImm256, X86ImmKind::U8, true),
+    spec("vpermq_256", X86IntrinsicKind::Avx2UnaryImm256, X86ImmKind::U8, true),
+
+    // AVX2 128-bit -> 256-bit broadcasts & sign/zero-extensions: (v128) -> v256.
+    spec("vpbroadcastb_256", X86IntrinsicKind::Avx2Widen128To256, X86ImmKind::None, true),
+    spec("vpbroadcastw_256", X86IntrinsicKind::Avx2Widen128To256, X86ImmKind::None, true),
+    spec("vpbroadcastd_256", X86IntrinsicKind::Avx2Widen128To256, X86ImmKind::None, true),
+    spec("vpbroadcastq_256", X86IntrinsicKind::Avx2Widen128To256, X86ImmKind::None, true),
+    spec("vpmovsxbw_256", X86IntrinsicKind::Avx2Widen128To256, X86ImmKind::None, true),
+    spec("vpmovsxbd_256", X86IntrinsicKind::Avx2Widen128To256, X86ImmKind::None, true),
+    spec("vpmovsxbq_256", X86IntrinsicKind::Avx2Widen128To256, X86ImmKind::None, true),
+    spec("vpmovsxwd_256", X86IntrinsicKind::Avx2Widen128To256, X86ImmKind::None, true),
+    spec("vpmovsxwq_256", X86IntrinsicKind::Avx2Widen128To256, X86ImmKind::None, true),
+    spec("vpmovsxdq_256", X86IntrinsicKind::Avx2Widen128To256, X86ImmKind::None, true),
+    spec("vpmovzxbw_256", X86IntrinsicKind::Avx2Widen128To256, X86ImmKind::None, true),
+    spec("vpmovzxbd_256", X86IntrinsicKind::Avx2Widen128To256, X86ImmKind::None, true),
+    spec("vpmovzxbq_256", X86IntrinsicKind::Avx2Widen128To256, X86ImmKind::None, true),
+    spec("vpmovzxwd_256", X86IntrinsicKind::Avx2Widen128To256, X86ImmKind::None, true),
+    spec("vpmovzxwq_256", X86IntrinsicKind::Avx2Widen128To256, X86ImmKind::None, true),
+    spec("vpmovzxdq_256", X86IntrinsicKind::Avx2Widen128To256, X86ImmKind::None, true),
+
+    // AVX2 128-bit lane insert into 256-bit vector: (v256, v128) -> v256.
+    spec("vinserti128_256", X86IntrinsicKind::Avx2Insert128, X86ImmKind::U8Below(2), true),
+
+    // AVX2 256-bit variable byte blend: (v256, v256, v256) -> v256.
+    spec("vpblendvb_256", X86IntrinsicKind::Avx2Blendv256, X86ImmKind::None, true),
+
+    // AVX 256-bit packed bit test: (v256, v256) -> i32.
+    spec("vptestz_256", X86IntrinsicKind::AvxPtest256, X86ImmKind::None, true),
+    spec("vptestc_256", X86IntrinsicKind::AvxPtest256, X86ImmKind::None, true),
+    spec("vptestnzc_256", X86IntrinsicKind::AvxPtest256, X86ImmKind::None, true),
+
+    // AVX2 128-bit variable per-lane shifts: (v128, v128) -> v128.
+    spec("vpsllvd_128", X86IntrinsicKind::Avx2Binary128, X86ImmKind::None, true),
+    spec("vpsllvq_128", X86IntrinsicKind::Avx2Binary128, X86ImmKind::None, true),
+    spec("vpsrlvd_128", X86IntrinsicKind::Avx2Binary128, X86ImmKind::None, true),
+    spec("vpsrlvq_128", X86IntrinsicKind::Avx2Binary128, X86ImmKind::None, true),
+    spec("vpsravd_128", X86IntrinsicKind::Avx2Binary128, X86ImmKind::None, true),
 ];
 
 /// Resolves a `__forge_x86_*` symbol name against [`X86_INTRINSICS`].
