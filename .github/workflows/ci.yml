@@ -73,6 +73,13 @@ jobs:
           TARGET: ${{ matrix.target }}
         run: tests/run_x86_cpuid_crypto.sh
 
+      - name: Test x86-64 SIMD Phase 1A native encodings on Linux x86-64
+        if: matrix.target == 'x86_64-unknown-linux-gnu'
+        env:
+          PLUGIN: ${{ github.workspace }}/target-plugin/release/${{ matrix.plugin }}
+          TARGET: ${{ matrix.target }}
+        run: tests/run_x86_simd_phase1a.sh
+
       - name: Test x86-64 GFNI on Linux x86-64
         if: matrix.target == 'x86_64-unknown-linux-gnu'
         env:
