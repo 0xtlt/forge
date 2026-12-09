@@ -5411,6 +5411,11 @@ pub fn store_cmd(args: &[String]) -> i32 {
                 Some((package, version)) => (package, Some(version)),
                 None => (spec.as_str(), None),
             };
+            // `""`, `serde@`, `@1.0`: no package, or an empty version.
+            if package.is_empty() || version == Some("") {
+                eprintln!("{usage}");
+                return 2;
+            }
             let records: Vec<_> = Store::new(&root)
                 .key_records(package, usize::MAX)
                 .into_iter()
