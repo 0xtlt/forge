@@ -318,6 +318,8 @@ On Unix without `ccache` on `PATH` (or with `FORGE_NATIVE_CACHE=1`), Forge cache
 
 CI runners start empty, so a cold build gets no store hits. Keeping the store between runs with [`actions/cache`](https://github.com/actions/cache) is what lets CI reuse compiled units. Cache the store root, not `target/`: the store already deduplicates every output, and a restored `target/` would be much larger and staler.
 
+The `[store.s3]` remote cache (see `forge store` above) also shares compiled units between runners, but it uploads only non-link units (`rlib`, `lib`, `rmeta`). `actions/cache` needs no bucket and preserves the whole local store, including final links such as binaries and test harnesses; the two compose.
+
 Cache what `forge store path` prints: `$FORGE_HOME/store` by default (`~/.forge/store`), or the `FORGE_STORE` / `[store] path` override. Do not cache all of `$FORGE_HOME`: the plugins, toolchain markers and `config.toml` beside the store are toolchain-specific and cheap to reinstall.
 
 ```yaml
@@ -326,7 +328,7 @@ Cache what `forge store path` prints: `$FORGE_HOME/store` by default (`~/.forge/
   uses: actions/cache@v4
   with:
     path: ~/.forge/store # the output of `forge store path`; adjust if FORGE_HOME/FORGE_STORE is set
-    key: forge-store-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}-${{ github.run_id }}
+    key: forge-store-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}-${{ github.run_id }}-${{ github.run_attempt }}
     restore-keys: |
       forge-store-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}-
       forge-store-${{ runner.os }}-${{ runner.arch }}-
@@ -340,13 +342,13 @@ Cache what `forge store path` prints: `$FORGE_HOME/store` by default (`~/.forge/
 
 - **OS and architecture** are in the key because cache archives are not shared across operating systems by default (`enableCrossOsArchive` is off) and a store's units are for one host and target; restoring another OS's store would only waste space.
 - **`hashFiles`** starts a new lineage when `Cargo.lock` or the pinned toolchain changes, instead of evicting the entries the new build needs; the second `restore-key` still falls back to the older cache.
-- **`github.run_id`** because a cache entry is immutable: once a key is saved, later runs can only read it, so without a per-run suffix the store would freeze at its first save. Each run saves a new snapshot, and GitHub evicts the least recently used one when the repository limit is reached (10 GB by default).
+- **`github.run_id` and `github.run_attempt`** because a cache entry is immutable: once a key is saved, later runs can only read it, so without a per-run suffix the store would freeze at its first save. A re-run keeps `run_id` but has a new `run_attempt`. Each run saves a new snapshot, and GitHub evicts the least recently used one when the repository limit is reached (10 GB by default).
 
-A restored entry is always safe: blobs are named by the BLAKE3 digest of their content and manifests record the digest and size of every output, so a stale or partial cache is either reused exactly or ignored (see [Security](security.md#store-integrity)). That is what makes `restore-keys` and an older cache usable. Caches are scoped to a branch: a run restores its own branch's entries and the default branch's, so a pull request starts from `main`'s store.
+A restored entry is always consistent: blobs are named by the BLAKE3 digest of their content and manifests record the digest and size of every output, so a stale or partial cache is either reused exactly or ignored (see [Security](security.md#store-integrity)). BLAKE3 detects corruption, not forgery: manifests are unsigned and trust relies on the store being private, so save the store only from trusted workflows, never from `pull_request_target` or jobs that run untrusted pull-request code. Consistency is what makes `restore-keys` and an older cache usable. Caches are scoped to a branch: a run restores its own branch's entries and the default branch's, so a pull request starts from `main`'s store.
 
-`forge store gc` drops units unused for 30 days (or `--older-than DAYS`), or the least recently used ones above `--max-size`, then unreferenced files; it also prunes the C/C++ object cache, empties the quarantine by age and reclaims legacy `v1/` entries. Run it last: the cache saves afterwards, in its post step, and only for a successful job, so this is the state that is uploaded. Choose `--max-size` below the repository limit divided by the number of saved lineages (or keep the 30-day default), and never use `--all` in CI.
+`forge store gc` drops units unused for 30 days (or `--older-than DAYS`), or above `--max-size` the least recently used final links (binaries, test harnesses) first and then the other units in least-recently-used order, then unreferenced files; it also prunes the C/C++ object cache, empties the quarantine by age and reclaims legacy `v1/` entries. Run it last: the cache saves afterwards, in its post step, and only for a successful job, so this is the state that is uploaded. Leave `[store] max_size` unset in these jobs: a build above it starts a background collection that can race with the cache save; the explicit `forge store gc --max-size` is deterministic. Choose `--max-size` below the repository limit divided by the number of saved lineages (or keep the 30-day default), and never use `--all` in CI (it also clears `v2/stats.log`).
 
-Keep the store on the same filesystem as `target/`: across filesystems Forge copies instead of cloning (the `EXDEV` note above); on hosted runners the default `~/.forge/store` and the workspace share one. The C/C++ object cache (`$FORGE_HOME/native-cache`) is separate from the store; cache it too only if build scripts compile C/C++, and `forge store gc` prunes it as well.
+Keep the store on the same filesystem as `target/`: across filesystems Forge copies instead of cloning (the `EXDEV` note above). On Linux and macOS hosted runners the default `~/.forge/store` and the workspace share one filesystem; on Windows hosted runners the workspace is on `D:` while the home directory is on `C:`, and NTFS does not support reflinks, so Forge copies there. The C/C++ object cache (`$FORGE_HOME/native-cache`) is separate from the store; cache it too only if build scripts compile C/C++, and `forge store gc` prunes it as well.
 
 ## `forge worktree seed`
 
