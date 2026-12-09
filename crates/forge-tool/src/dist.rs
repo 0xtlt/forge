@@ -2361,7 +2361,8 @@ mod tests {
         let dir = crate::store::test_dir("dist-tar");
         fs::create_dir_all(&dir).unwrap();
         fs::write(dir.join("a.tar.gz"), &archive).unwrap();
-        if system(&dir, "tar", &["-xzf", "a.tar.gz"]).is_some() {
+        // `-p`: the modes of the archive, not those the umask leaves.
+        if system(&dir, "tar", &["-xpzf", "a.tar.gz"]).is_some() {
             assert_eq!(fs::read(dir.join("demo-1.0.0-x/demo")).unwrap(), entries[1].data);
             assert_eq!(fs::read(dir.join("demo-1.0.0-x/README.md")).unwrap(), b"# demo\n");
             #[cfg(unix)]
