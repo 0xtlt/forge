@@ -2754,6 +2754,149 @@ block3:
     check_all(src, &m, "drive", &slp_offset_cases());
 }
 
+#[test]
+fn slp_does_not_move_a_load_above_an_atomic_store() {
+    // The atomic store writes p+4 between the scalar loads, so packing them
+    // into one vector load would move it above the store. p is a private
+    // stack slot, which must not make the atomic look like a call that
+    // cannot touch it.
+    let src = r#"
+func @f(i32) -> i32, i32, i32, i32 export {
+  ss0 = slot 16 align 16
+  ss1 = slot 16 align 16
+block0(c: i32):
+  p = stack_addr ss0
+  q = stack_addr ss1
+  one = iconst.i32 1
+  two = iconst.i32 2
+  three = iconst.i32 3
+  four = iconst.i32 4
+  four64 = iconst.i64 4
+  seven = iconst.i32 7
+  store one, p
+  store two, p+4
+  store three, p+8
+  store four, p+12
+  p4 = iadd p, four64
+  x0 = load.i32 p
+  atomic_store relaxed seven, p4
+  x1 = load.i32 p+4
+  x2 = load.i32 p+8
+  x3 = load.i32 p+12
+  y0 = iadd x0, c
+  y1 = iadd x1, c
+  y2 = iadd x2, c
+  y3 = iadd x3, c
+  store y0, q
+  store y1, q+4
+  store y2, q+8
+  store y3, q+12
+  return y0, y1, y2, y3
+}
+"#;
+    let m = passes(src, &["slp", "dce"]);
+    assert_has(&text(&m, "f"), "atomic_store");
+    check_all(src, &m, "f", &[vec![Val::i32(10)]]);
+}
+
+#[test]
+fn slp_does_not_sink_a_store_below_a_relaxed_atomic_load() {
+    // A relaxed atomic_load is not a sync barrier, yet it can still read a
+    // private stack slot. Treating non-call opaque memory ops as calls would
+    // let SLP sink the packed store past the atomic_load.
+    let src = r#"
+func @f(i32) -> i32 export {
+  ss0 = slot 16 align 16
+  ss1 = slot 16 align 16
+block0(c: i32):
+  p = stack_addr ss0
+  q = stack_addr ss1
+  zero = iconst.i32 0
+  one = iconst.i32 1
+  two = iconst.i32 2
+  three = iconst.i32 3
+  four = iconst.i32 4
+  four64 = iconst.i64 4
+  store one, p
+  store two, p+4
+  store three, p+8
+  store four, p+12
+  store zero, q
+  store zero, q+4
+  store zero, q+8
+  store zero, q+12
+  x0 = load.i32 p
+  x1 = load.i32 p+4
+  x2 = load.i32 p+8
+  x3 = load.i32 p+12
+  y0 = iadd x0, c
+  y1 = iadd x1, c
+  y2 = iadd x2, c
+  y3 = iadd x3, c
+  q4 = iadd q, four64
+  store y0, q
+  store y1, q+4
+  r = atomic_load.i32 relaxed q4
+  store y2, q+8
+  store y3, q+12
+  return r
+}
+"#;
+    let m = passes(src, &["slp", "dce"]);
+    assert_has(&text(&m, "f"), "atomic_load");
+    check_all(src, &m, "f", &[vec![Val::i32(10)]]);
+}
+
+#[test]
+fn slp_does_not_sink_a_store_below_a_memcpy() {
+    // memcpy reads a private stack slot, so SLP must not treat it like a call
+    // that cannot touch non-escaping stack slots and sink packed stores past it.
+    let src = r#"
+func @f(i32) -> i32, i32 export {
+  ss0 = slot 16 align 16
+  ss1 = slot 16 align 16
+  ss2 = slot 16 align 16
+block0(c: i32):
+  p = stack_addr ss0
+  q = stack_addr ss1
+  dst = stack_addr ss2
+  zero = iconst.i32 0
+  one = iconst.i32 1
+  two = iconst.i32 2
+  three = iconst.i32 3
+  four = iconst.i32 4
+  n = iconst.i64 16
+  store one, p
+  store two, p+4
+  store three, p+8
+  store four, p+12
+  store zero, q
+  store zero, q+4
+  store zero, q+8
+  store zero, q+12
+  x0 = load.i32 p
+  x1 = load.i32 p+4
+  x2 = load.i32 p+8
+  x3 = load.i32 p+12
+  y0 = iadd x0, c
+  y1 = iadd x1, c
+  y2 = iadd x2, c
+  y3 = iadd x3, c
+  store y0, q
+  store y1, q+4
+  memcpy dst, q, n
+  store y2, q+8
+  store y3, q+12
+  r0 = load.i32 dst
+  r1 = load.i32 dst+4
+  return r0, r1
+}
+"#;
+    let m = passes(src, &["slp", "dce"]);
+    assert_has(&text(&m, "f"), "memcpy");
+    check_all(src, &m, "f", &[vec![Val::i32(10)]]);
+}
+
 /// An n-body-like time loop whose state lives in loop-carried params:
 /// positions (x, y, z) as i64 bits, velocities as f64, one pairwise force.
 const SLP_LOOP: &str = r#"
