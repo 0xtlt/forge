@@ -723,7 +723,13 @@ pub fn private_size(path: &Path) -> Option<u64> {
         fm_extents: [FiemapExtent; BATCH],
     }
     let file = open_nonblocking(path, true).ok()?;
-    if file.metadata().ok()?.blocks() == 0 {
+    let md = file.metadata().ok()?;
+    if md.blocks() == 0 {
+        return Some(0);
+    }
+    // Another link to the same inode keeps every block: deleting this
+    // path frees nothing.
+    if md.nlink() > 1 {
         return Some(0);
     }
     let (mut private, mut shared, mut start) = (0u64, 0u64, 0u64);
@@ -5334,6 +5340,26 @@ mod tests {
         let packed_clone = dir.join("packed-clone");
         clone_file(&packed, &packed_clone).unwrap();
         assert_eq!(private_size(&packed_clone), Some(0));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A hard link shares the inode: deleting one path frees nothing, so the
+    /// blocks are not private to it (as APFS private size reports too).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_private_size_counts_a_hard_link_as_shared() {
+        let dir = test_dir("linux-private-size-hardlink");
+        let file = dir.join("file");
+        fs::write(&file, noise(256 * 1024, 7)).unwrap();
+        let allocated = fs::metadata(&file).unwrap().blocks() * 512;
+        assert!(allocated > 0);
+        assert_eq!(private_size(&file), Some(allocated));
+        let link = dir.join("link");
+        fs::hard_link(&file, &link).unwrap();
+        assert_eq!(private_size(&file), Some(0));
+        assert_eq!(private_size(&link), Some(0));
+        fs::remove_file(&link).unwrap();
+        assert!(private_size(&file).unwrap() > 0);
         let _ = fs::remove_dir_all(&dir);
     }
 
