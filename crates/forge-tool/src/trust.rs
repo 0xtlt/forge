@@ -167,11 +167,17 @@ mod linux {
                 Userdb::default()
             };
             writers.groups.extend(private_group(euid, &accounts, &groups, &userdb));
-        } else if let Some(home) = accounts.iter().find(|a| a.uid == euid).map(|a| PathBuf::from(a.home)) {
-            let mut homes = vec![home.clone()];
-            homes.extend(home.canonicalize().ok());
-            let overflow = fs::read_to_string("/proc/sys/kernel/overflowuid").ok();
-            writers.unmapped = unmapped(uid_map.as_deref(), overflow.as_deref(), &homes);
+        } else {
+            // The id numbered 0 is root's group only where `gid_map` says
+            // so: in a namespace an unprivileged user made, it is that
+            // user's own group, which may be shared.
+            writers.groups = root_group(gid_map.as_deref()).into_iter().collect();
+            if let Some(home) = accounts.iter().find(|a| a.uid == euid).map(|a| PathBuf::from(a.home)) {
+                let mut homes = vec![home.clone()];
+                homes.extend(home.canonicalize().ok());
+                let overflow = fs::read_to_string("/proc/sys/kernel/overflowuid").ok();
+                writers.unmapped = unmapped(uid_map.as_deref(), overflow.as_deref(), &homes);
+            }
         }
         writers
     }
@@ -409,6 +415,19 @@ mod linux {
     /// namespace's, every id itself? Not if it cannot be read.
     pub(super) fn identity(map: Option<&str>) -> bool {
         map.and_then(id_ranges).is_some_and(|ranges| ranges == [[0, 0, u64::from(u32::MAX)]])
+    }
+
+    /// The gid root's group has in this namespace: the inside id
+    /// `gid_map` maps from gid 0, if any. Only that group may be trusted
+    /// for a group write: an unprivileged namespace maps the id numbered 0
+    /// from the caller's own group, which may be shared.
+    pub(super) fn root_group(gid_map: Option<&str>) -> Option<u32> {
+        for [inside, outside, count] in id_ranges(gid_map?)? {
+            if outside == 0 && count > 0 {
+                return u32::try_from(inside).ok();
+            }
+        }
+        None
     }
 
     /// [`Unmapped`] in a user namespace (`uid_map` is not the identity) that
@@ -649,6 +668,57 @@ mod tests {
             assert!(!identity(Some(map)), "{map:?}");
         }
         assert!(!identity(None));
+    }
+
+    #[test]
+    fn only_the_group_mapped_from_root_is_root_s_in_a_namespace() {
+        // The initial user namespace maps every id to itself.
+        assert_eq!(root_group(Some("         0          0 4294967295\n")), Some(0));
+        // `unshare -Ur` maps the caller's own group to gid 0.
+        assert_eq!(root_group(Some("      1000       1000          1\n")), None);
+        // A container manager may map root's group to another inside id, or
+        // map a range that starts at it.
+        assert_eq!(root_group(Some("500 0 1\n1 100000 65536\n")), Some(500));
+        assert_eq!(root_group(Some("0 0 65536\n")), Some(0));
+        // A map with no root group, an empty range, a map that is not one,
+        // and no map at all.
+        assert_eq!(root_group(Some("0 1000 1\n")), None);
+        assert_eq!(root_group(Some("0 1000 0\n")), None);
+        assert_eq!(root_group(Some("0 0\n")), None);
+        assert_eq!(root_group(None), None);
+    }
+
+    /// Run in `unshare -Ur` (`FORGE_TRUST_TEST_NAMESPACE`), where gid 0 is
+    /// the caller's group: `Writers` trusts it only if `gid_map` maps root's.
+    #[test]
+    fn a_namespace_trusts_the_group_numbered_zero_only_if_it_maps_root_s() {
+        const NAME: &str = "trust::tests::a_namespace_trusts_the_group_numbered_zero_only_if_it_maps_root_s";
+        if std::env::var_os("FORGE_TRUST_TEST_NAMESPACE").is_some() {
+            let gid_map = std::fs::read_to_string("/proc/self/gid_map").ok();
+            let root_mapped = gid_map.as_deref().is_some_and(|map| {
+                map.lines().any(|line| {
+                    let f: Vec<u64> = line.split_whitespace().filter_map(|x| x.parse().ok()).collect();
+                    f.len() == 3 && f[1] == 0 && f[2] > 0
+                })
+            });
+            assert_eq!(Writers::current().group(0), root_mapped, "{gid_map:?}");
+            return;
+        }
+        let unshare = std::process::Command::new("unshare").args(["-Ur", "--", "true"]).status();
+        if !unshare.is_ok_and(|s| s.success()) {
+            return eprintln!("skipped: cannot create a user namespace here");
+        }
+        let out = std::process::Command::new("unshare")
+            .args(["-Ur", "--", std::env::current_exe().unwrap().to_str().unwrap(), "--exact", NAME, "--nocapture"])
+            .env("FORGE_TRUST_TEST_NAMESPACE", "1")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "in `unshare -Ur`: {}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
     }
 
     #[test]
