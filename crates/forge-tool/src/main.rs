@@ -579,6 +579,15 @@ fn prefixed_toolchain_reaches_dist_and_cross() {
 }
 
 fn main() -> ExitCode {
+    // Rust ignores SIGPIPE, so the write that fails when the reader of our
+    // output goes away (`forge ... | head`) returns EPIPE and every
+    // `println!` panics on it. Die quietly instead, as the other Unix
+    // programs do: the reader asked for less output.
+    #[cfg(unix)]
+    unsafe {
+        // SAFETY: the disposition of SIGPIPE is set once, before any thread runs.
+        libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+    }
     let mut args = std::env::args_os();
     let argv0 = args.next();
     #[cfg(unix)]
