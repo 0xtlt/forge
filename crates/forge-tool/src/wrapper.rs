@@ -875,6 +875,15 @@ impl<'a> Invocation<'a> {
         !self.is_test && self.crate_types.iter().any(|t| matches!(*t, "lib" | "rlib" | "proc-macro" | "dylib"))
     }
 
+    /// Does this unit link something no crate is built on: a binary, test
+    /// harness, example, benchmark, `cdylib` or `staticlib`? It is stored
+    /// like any unit, marked so `forge store gc --max-size` evicts it before
+    /// the libraries builds reuse ([`Manifest::final_link`]). Build scripts
+    /// are not: every target directory compiles them again.
+    fn links_final_artifact(&self) -> bool {
+        self.is_link() && !self.can_be_extern() && !self.crate_name.starts_with("build_script_")
+    }
+
     fn output_stem(&self) -> String {
         format!("{}{}", self.crate_name, self.extra_filename)
     }
@@ -4593,6 +4602,7 @@ impl Unit<'_> {
             crate_name: self.inv.crate_name.to_owned(),
             created: store::now_secs(),
             compile_ms: ms,
+            final_link: self.inv.links_final_artifact(),
             inputs,
             env,
             outputs: outputs.into_iter().map(|(_, o, _)| o).collect(),
@@ -8403,6 +8413,37 @@ mod tests {
         assert_eq!(fs::read(&user_out).unwrap(), b"precious user file");
         assert_eq!(fs::symlink_metadata(&user_out).unwrap().permissions().mode() & 0o777, 0o444);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn final_links_are_what_no_crate_is_built_on() {
+        let t = if cfg!(windows) { "C:/t" } else { "/t" };
+        let final_link = |unit: &str, emit: &str| {
+            parse_invocation(&format!("{unit} --emit={emit} --out-dir {t}/debug/deps src/lib.rs")).unwrap().links_final_artifact()
+        };
+        for unit in [
+            "--crate-name myapp --crate-type bin",
+            "--crate-name myapp",
+            "--crate-name mylib --test",
+            "--crate-name mymacro --crate-type proc-macro --test",
+            "--crate-name myapp --crate-type bin --test",
+            "--crate-name plugin --crate-type cdylib",
+            "--crate-name archive --crate-type staticlib",
+        ] {
+            assert!(final_link(unit, "dep-info,link"), "{unit}");
+            // `cargo check --tests`: metadata only, nothing linked.
+            assert!(!final_link(unit, "dep-info,metadata"), "{unit}");
+        }
+        for unit in [
+            "--crate-name mylib --crate-type lib",
+            "--crate-name mylib --crate-type rlib",
+            "--crate-name mymacro --crate-type proc-macro",
+            "--crate-name shared --crate-type dylib",
+            "--crate-name both --crate-type cdylib --crate-type rlib",
+            "--crate-name build_script_build --crate-type bin",
+        ] {
+            assert!(!final_link(unit, "dep-info,metadata,link"), "{unit}");
+        }
     }
 
     #[test]
