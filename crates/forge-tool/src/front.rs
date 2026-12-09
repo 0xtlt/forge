@@ -2397,7 +2397,7 @@ fn summarize(text: &str) -> Option<String> {
         s += &format!("; remote S3: {s3_hits} hit{}, {s3_puts} uploaded", if s3_hits == 1 { "" } else { "s" });
     }
     if native_hits + native_misses > 0 {
-        s += &format!("; C/C++: {native_hits} objects reused, {native_misses} compiled");
+        s += &format!("; C/C++: {native_hits} object{} reused, {native_misses} compiled", if native_hits == 1 { "" } else { "s" });
     }
     Some(s)
 }
@@ -7215,6 +7215,16 @@ mod tests {
         let summary = summarize(log).expect("expected summary");
         assert!(summary.contains("1 unit from the store"), "{summary}");
         assert!(summary.contains("1 compiled (1 added to the store)"), "{summary}");
+    }
+
+    #[test]
+    fn a_single_reused_native_object_is_singular() {
+        let log = "hit\tfoo\t1024\t10\tclone\ncc-hit\tx.c\t0\t0\t\n";
+        let summary = summarize(log).expect("expected summary");
+        assert!(summary.contains("C/C++: 1 object reused, 0 compiled"), "{summary}");
+        let log = "hit\tfoo\t1024\t10\tclone\ncc-hit\tx.c\t0\t0\t\ncc-hit\ty.c\t0\t0\t\ncc-miss\tz.c\t0\t0\t\n";
+        let summary = summarize(log).expect("expected summary");
+        assert!(summary.contains("C/C++: 2 objects reused, 1 compiled"), "{summary}");
     }
 
     #[test]
