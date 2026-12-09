@@ -1266,6 +1266,15 @@ pub fn merge_identical_consts(m: &mut Module) -> usize {
     if removed == 0 {
         return 0;
     }
+    // `used` is not part of the identity: if any copy is a root, the
+    // representative that remains must be one too.
+    for i in 0..n {
+        let root = rep[i] as usize;
+        if root != i {
+            let used = m.decls.datas[i].used;
+            m.decls.datas[root].used |= used;
+        }
+    }
     // Compact the table and renumber the references.
     let mut dmap: Vec<DataId> = Vec::with_capacity(n);
     let mut next = 0;
