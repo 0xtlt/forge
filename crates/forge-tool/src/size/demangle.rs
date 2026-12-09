@@ -489,6 +489,10 @@ impl V0<'_> {
 
     fn ty(&mut self) -> Option<()> {
         self.enter()?;
+        // The unstable splat feature marks a function argument type.
+        if self.eat(b'w') {
+            self.out.push_str("#[splat] ");
+        }
         let c = self.peek()?;
         if let Some(b) = Self::basic(c) {
             self.pos += 1;
@@ -741,6 +745,9 @@ mod tests {
         check("_RINvCs1234_1a1fAhj4_E", "a::f::<[u8; 4]>", Some("a"));
         check("_RINvCs1234_1a1fFlEuE", "a::f::<fn(i32)>", Some("a"));
         check("_RINvCs1234_1a1fFKCEmE", "a::f::<extern \"C\" fn() -> u32>", Some("a"));
+        // A splat marker on a function argument type.
+        check("_RMNvCsiksvdpJ6Jnj_14splat_mangling4mainINtB0_4TypeFwThmEEuE", "<splat_mangling::main::Type<fn(#[splat] (u8, u32))>>", Some("splat_mangling"));
+        check("_RMs2_NvCsiksvdpJ6Jnj_14splat_mangling4mainINtB3_4TypePFwTmaEEuE", "<splat_mangling::main::Type<*const fn(#[splat] (u32, i8))>>", Some("splat_mangling"));
         // A binder names its lifetimes and prints them: `for<'a> fn(&'a u8)`.
         check("_RINvC1a1fFG_RL0_hEuE", "a::f::<for<'a> fn(&'a u8)>", Some("a"));
         // Each bound lifetime gets its own name (`'a` outermost; De Bruijn index 1,
