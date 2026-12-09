@@ -2206,12 +2206,20 @@ fn simplify_binary(c: &mut Cx, _inst: Inst, op: BinaryOp, [a, b]: [Value; 2]) ->
             let ko = k as u64 as i64;
             match da {
                 Some(InstData::StackAddr { slot, offset }) => {
-                    if let Some(o) = i32::try_from(offset as i64 + ko).ok().filter(|_| ko.unsigned_abs() < 1 << 31) {
+                    // Check the step before adding it: a step wider than i32
+                    // cannot move an i32 offset, and offset + step would
+                    // overflow i64 (wrapping to a value that still misses).
+                    if ko.unsigned_abs() < 1 << 31
+                        && let Some(o) = i32::try_from(i64::from(offset) + ko).ok()
+                    {
                         return Act::Rewrite(InstData::StackAddr { slot, offset: o });
                     }
                 }
                 Some(InstData::SymbolAddr { sym, offset }) => {
-                    if let Some(o) = i32::try_from(offset as i64 + ko).ok().filter(|_| ko.unsigned_abs() < 1 << 31) {
+                    // As above, for a symbol address's offset.
+                    if ko.unsigned_abs() < 1 << 31
+                        && let Some(o) = i32::try_from(i64::from(offset) + ko).ok()
+                    {
                         return Act::Rewrite(InstData::SymbolAddr { sym, offset: o });
                     }
                 }
