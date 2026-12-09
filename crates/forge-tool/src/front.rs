@@ -5256,6 +5256,10 @@ fn store_s3_cmd(args: &[String]) -> i32 {
             return 0;
         }
         Some("check") if args.len() == 1 => {}
+        Some("check") if args[1..].iter().any(|a| a == "-h" || a == "--help") => {
+            println!("usage: forge store s3 check");
+            return 0;
+        }
         Some("check") => {
             eprintln!("usage: forge store s3 check");
             return 2;
