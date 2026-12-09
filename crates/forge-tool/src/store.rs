@@ -4179,10 +4179,11 @@ impl Store {
         shard_entries(&self.root.join("units")).flat_map(child_entries)
     }
 
-    /// Every manifest, or the first error listing a directory of `units/`:
-    /// a collection that missed units would take the files they name for
-    /// unreferenced ones and remove them.
-    fn all_manifest_entries(&self) -> io::Result<Vec<fs::DirEntry>> {
+    /// Every manifest (path, size, mtime), or the first error listing a
+    /// directory of `units/` or reading a manifest's metadata: a collection
+    /// that missed units would take the files they name for unreferenced
+    /// ones and remove them.
+    fn all_manifest_entries(&self) -> io::Result<Vec<(PathBuf, u64, SystemTime)>> {
         let list = |dir: &Path| match list_dir(dir) {
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
             listed => listed.map_err(|e| io::Error::new(e.kind(), format!("cannot list {}: {e}", dir.display()))),
@@ -4194,7 +4195,15 @@ impl Store {
         let mut manifests = Vec::new();
         for shard in list(&units)?.into_iter().filter(is_directory) {
             for unit in list(&shard.path())?.into_iter().filter(is_directory) {
-                manifests.extend(list(&unit.path())?);
+                for entry in list(&unit.path())? {
+                    let path = entry.path();
+                    match fs::metadata(&path) {
+                        Ok(md) if md.is_file() => manifests.push((path, md.len(), md.modified().unwrap_or(UNIX_EPOCH))),
+                        Ok(_) => {}
+                        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                        Err(e) => return Err(io::Error::new(e.kind(), format!("cannot read {}: {e}", path.display()))),
+                    }
+                }
             }
         }
         Ok(manifests)
@@ -4660,7 +4669,7 @@ impl Store {
             blobs: Vec<String>,
         }
         let mut kept: Vec<KeptUnit> = Vec::new();
-        for (path, len, mtime) in self.all_manifest_entries()?.into_iter().filter_map(cache_file) {
+        for (path, len, mtime) in self.all_manifest_entries()? {
             let age = now.duration_since(mtime).unwrap_or(Duration::ZERO);
             let expired = opts.all || opts.older_than.is_some_and(|limit| age >= limit);
             // A successfully evicted unit has no live references to trace.
@@ -7458,13 +7467,16 @@ mod tests {
         let sha = &unit.outputs[0].sha;
         let opts = GcOpts { older_than: Some(Duration::from_secs(30 * 86400)), max_bytes: None, all: false };
         let k1_dir = store.unit_dir(&"a".repeat(64));
-        for unlisted in [store.root.join("units"), k1_dir.parent().unwrap().to_path_buf(), k1_dir.clone()] {
-            fs::set_permissions(&unlisted, fs::Permissions::from_mode(0o000)).unwrap();
+        // Unreadable (`0o000`), or listed but not searchable (`0o400`: the
+        // names are there, the manifests' metadata is not).
+        let dirs = [store.root.join("units"), k1_dir.parent().unwrap().to_path_buf(), k1_dir.clone()];
+        for (unlisted, mode) in dirs.iter().map(|d| (d, 0o000)).chain([(&k1_dir, 0o400)]) {
+            fs::set_permissions(unlisted, fs::Permissions::from_mode(mode)).unwrap();
             let gc = store.gc(&opts);
-            fs::set_permissions(&unlisted, fs::Permissions::from_mode(0o700)).unwrap();
-            let err = gc.expect_err("gc must fail when it cannot list every unit");
+            fs::set_permissions(unlisted, fs::Permissions::from_mode(0o700)).unwrap();
+            let err = gc.expect_err("gc must fail when it cannot see every unit");
             assert!(err.to_string().contains(&unlisted.display().to_string()), "{err}");
-            assert_eq!(store.read_blob(sha).unwrap(), b"still used", "{} unreadable", unlisted.display());
+            assert_eq!(store.read_blob(sha).unwrap(), b"still used", "{} at {mode:o}", unlisted.display());
         }
         let r = store.gc(&opts).unwrap();
         assert_eq!((r.units_kept, r.blobs_removed), (1, 0));
