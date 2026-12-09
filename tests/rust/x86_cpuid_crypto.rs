@@ -223,11 +223,10 @@ mod x86 {
         let (raw_eax, raw_ebx): (u32, u32);
         unsafe {
             asm!(
-                "push rbx",
+                "mov {ebx:r}, rbx",
                 "cpuid",
-                "mov {ebx:e}, ebx",
-                "pop rbx",
-                ebx = lateout(reg) raw_ebx,
+                "xchg {ebx:r}, rbx",
+                ebx = out(reg) raw_ebx,
                 inout("eax") 0u32 => raw_eax,
                 out("ecx") _,
                 out("edx") _,

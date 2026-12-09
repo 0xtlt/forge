@@ -3146,6 +3146,9 @@ const X86_CPUID_EXT1_ECX_KEEP: u32 = 1 << 5;
 ///   VAES, VPCLMULQDQ, GFNI, subleaf 1+ SHA-512/SM3/SM4, ... are hidden);
 /// * leaf 0x8000_0001: `ecx` keeps LZCNT only.
 ///
+/// Only `__cpuid_count`-shaped calls are masked: other `cpuid`/`xgetbv`
+/// inline asm executes directly.
+///
 /// Returns false, having written nothing, for another operand shape.
 pub(crate) fn codegen_cpuid<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, operands: &[mir::InlineAsmOperand<'tcx>]) -> bool {
     use mir::InlineAsmOperand as Op;
