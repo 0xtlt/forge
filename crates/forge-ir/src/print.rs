@@ -241,6 +241,9 @@ fn write_func_attrs(s: &mut String, f: &FuncDecl) {
         s.push_str(" target_features ");
         write_bytes(s, tf.as_slice().join(",").as_bytes());
     }
+    if f.align != 0 {
+        let _ = write!(s, " align {}", f.align);
+    }
     if let Some(import) = &f.wasm_import {
         s.push_str(" wasmimport ");
         write_bytes(s, import.module.as_bytes());

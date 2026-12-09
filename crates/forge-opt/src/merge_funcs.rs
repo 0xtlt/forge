@@ -150,7 +150,7 @@ fn structural_fingerprint(f: &Function, decl: &FuncDecl, is_cand: &[bool], pre_l
     f.sig.hash(&mut h);
     f.aarch64_fp16.hash(&mut h);
     f.stack_protector.hash(&mut h);
-    (decl.nounwind, decl.noreturn, decl.cold, decl.drop_glue).hash(&mut h);
+    (decl.nounwind, decl.noreturn, decl.cold, decl.drop_glue, decl.align).hash(&mut h);
         decl.target_features.hash(&mut h);
     if pre_late {
         f.opt_cap.hash(&mut h);
@@ -380,7 +380,7 @@ fn merge_direct_duplicates_impl(m: &mut Module, pre_late: bool) {
             let rep = groups[gid as usize][0];
             let d = m.decls.func(rep);
             let g = m.body(rep).unwrap();
-            (decl.nounwind, decl.noreturn, decl.cold, decl.drop_glue) == (d.nounwind, d.noreturn, d.cold, d.drop_glue)
+            (decl.nounwind, decl.noreturn, decl.cold, decl.drop_glue, decl.align) == (d.nounwind, d.noreturn, d.cold, d.drop_glue, d.align)
                 && decl.target_features == d.target_features
                 && same_tables(f, g)
                 && (!pre_late || same_pre_late_facts(f, g))
@@ -691,7 +691,7 @@ fn merge_shared_callees_with_uses(m: &mut Module, cached_uses: Option<Uses>, all
                 let cand_si = bucket[j];
                 let (cid, ref cand_sk) = skels[cand_si];
                 let (g, d) = (m.body(cid).unwrap(), m.decls.func(cid));
-                if (d.nounwind, d.noreturn, d.cold, d.drop_glue) != (r.nounwind, r.noreturn, r.cold, r.drop_glue)
+                if (d.nounwind, d.noreturn, d.cold, d.drop_glue, d.align) != (r.nounwind, r.noreturn, r.cold, r.drop_glue, r.align)
                     || d.target_features != r.target_features
                     || !rep_sk.same_structure(cand_sk, f, g)
                 {
@@ -883,6 +883,7 @@ fn merge_shared_callees_with_uses(m: &mut Module, cached_uses: Option<Uses>, all
         hd.noreturn = r.noreturn;
         hd.drop_glue = r.drop_glue;
         hd.target_features = r.target_features;
+        hd.align = r.align;
         if let Some(dbg) = m.decls.debug.as_deref_mut()
             && let Some(rep_dbg) = dbg.funcs.iter().find(|d| d.func == rep).cloned()
         {
@@ -1122,7 +1123,7 @@ impl Skeleton {
         f.sig.hash(&mut h);
         f.aarch64_fp16.hash(&mut h);
         f.stack_protector.hash(&mut h);
-        (decl.nounwind, decl.noreturn, decl.cold, decl.drop_glue).hash(&mut h);
+        (decl.nounwind, decl.noreturn, decl.cold, decl.drop_glue, decl.align).hash(&mut h);
         decl.target_features.hash(&mut h);
         f.slots.hash(&mut h);
         block_shapes.hash(&mut h);
@@ -1401,7 +1402,7 @@ fn merge_parameterized_with_uses(m: &mut Module, allow_warm: bool) -> (bool, Use
                 let cand_si = bucket[j];
                 let (cid, ref cand_sk) = skels[cand_si];
                 let (g, d) = (m.body(cid).unwrap(), m.decls.func(cid));
-                if (d.nounwind, d.noreturn, d.cold, d.drop_glue) != (r.nounwind, r.noreturn, r.cold, r.drop_glue)
+                if (d.nounwind, d.noreturn, d.cold, d.drop_glue, d.align) != (r.nounwind, r.noreturn, r.cold, r.drop_glue, r.align)
                     || d.target_features != r.target_features
                     || !rep_sk.same_structure(cand_sk, f, g)
                 {
@@ -1632,7 +1633,7 @@ fn prepare_parameterized(
     let helper_name = body.name.clone();
     let helper = m.declare_func(&helper_name, body.sig.clone(), Linkage::Local);
     let d = &mut m.decls.funcs[helper.index()];
-    (d.nounwind, d.noreturn, d.cold, d.drop_glue, d.inline) = (r.nounwind, r.noreturn, r.cold, r.drop_glue, r.inline);
+    (d.nounwind, d.noreturn, d.cold, d.drop_glue, d.inline, d.align) = (r.nounwind, r.noreturn, r.cold, r.drop_glue, r.inline, r.align);
     d.target_features = r.target_features;
     if let Some(dbg) = m.decls.debug.as_deref_mut()
         && let Some(rep_dbg) = dbg.funcs.iter().find(|d| d.func == rep).cloned()

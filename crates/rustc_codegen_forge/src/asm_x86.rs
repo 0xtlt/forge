@@ -738,7 +738,13 @@ pub(crate) fn codegen<'tcx>(
         fx.mcx.asm.push((name.clone(), text));
     }
     let addr = buf.get_addr(fx);
-    fx.lib_call(&name, &[Type::I64], &[], &[addr]);
+    let may_unwind = options.contains(InlineAsmOptions::MAY_UNWIND);
+    let id = fx.mcx.lib_func(&name, &[Type::I64], &[]);
+    if may_unwind {
+        fx.mcx.module.decls.funcs[id.index()].nounwind = false;
+    }
+    fx.bcx.call(id, &[addr], &[]);
+    crate::base::invoke_after_call(fx, may_unwind);
     for (i, out_kind, place) in outs {
         let slot = buf.offset_i64(fx, buf_offs[i] as i64);
         match out_kind {

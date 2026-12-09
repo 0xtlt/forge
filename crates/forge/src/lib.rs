@@ -597,7 +597,8 @@ fn compile_functions_with_layout(
             && let Some(compiled) = c.restore(id, key) {
             return Ok(compiled);
         }
-        let compiled = isa.compile_function(decls, f, ctx)?;
+        let mut compiled = isa.compile_function(decls, f, ctx)?;
+        compiled.align = compiled.align.max(decls.func(id).align);
         if let (Some(c), Some(key)) = (&cache, key) {
             c.record(id, key, &compiled);
         }

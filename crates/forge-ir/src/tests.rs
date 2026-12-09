@@ -875,3 +875,110 @@ block0(v0: i64):
     let digest = |m: &crate::Module| crate::body_cache::module_digest(m, "k").unwrap();
     assert_ne!(digest(&m), digest(&no_tf));
 }
+
+#[test]
+fn func_align_roundtrip_wire_merge_and_verify() {
+    use crate::parse::parse_module;
+
+    let src = r#"
+decl @ext_aligned() import align 64
+func @aligned_fn(i64) -> i64 export align 4096 {
+block0(v0: i64):
+  return v0
+}
+func @plain(i64) -> i64 local {
+block0(v0: i64):
+  return v0
+}
+"#;
+    let m = parse_module(src).unwrap();
+    crate::verify::verify_module(&m).unwrap();
+    let ext = m.decls.func_by_name("ext_aligned").unwrap();
+    let aligned = m.decls.func_by_name("aligned_fn").unwrap();
+    let plain = m.decls.func_by_name("plain").unwrap();
+    assert_eq!(m.decls.func(ext).align, 64);
+    assert_eq!(m.decls.func(aligned).align, 4096);
+    assert_eq!(m.decls.func(plain).align, 0);
+
+    let printed = m.to_string();
+    assert!(printed.contains("align 4096"), "{printed}");
+    assert!(printed.contains("align 64"), "{printed}");
+    assert!(!printed.contains("func @plain(i64) -> i64 local align"), "{printed}");
+
+    // Wire (`forge-lto 7`) roundtrip preserves alignment.
+    let wire = crate::sidecar::encode_wire_module(&m).unwrap();
+    let decoded = crate::sidecar::decode_wire_module(&wire).unwrap();
+    assert_eq!(decoded.decls.func(decoded.decls.func_by_name("aligned_fn").unwrap()).align, 4096);
+    assert_eq!(decoded.decls.func(decoded.decls.func_by_name("ext_aligned").unwrap()).align, 64);
+    assert_eq!(decoded.decls.func(decoded.decls.func_by_name("plain").unwrap()).align, 0);
+
+    // Legacy `forge-lto 3` rejects explicit function alignment rather than dropping it.
+    assert!(crate::sidecar::encode_binary_module(&m).is_err());
+
+    // Verifier rejects non-power-of-two and oversized alignments.
+    let mut bad = m.clone();
+    bad.decls.funcs[aligned.index()].align = 3;
+    assert!(crate::verify::verify_module(&bad).is_err());
+    bad.decls.funcs[aligned.index()].align = 1 << 30;
+    assert!(crate::verify::verify_module(&bad).is_err());
+
+    // `merge_modules` preserves alignment across Import + Export in either order.
+    let caller = parse_module("decl @aligned_fn(i64) -> i64 import\n").unwrap();
+    let callee = parse_module(
+        "func @aligned_fn(i64) -> i64 export align 4096 {\nblock0(v0: i64):\n  return v0\n}\n",
+    )
+    .unwrap();
+    for pair in [vec![caller.clone(), callee.clone()], vec![callee, caller]] {
+        let merged = crate::try_merge_modules(pair).unwrap();
+        let id = merged.decls.func_by_name("aligned_fn").unwrap();
+        assert_eq!(merged.decls.func(id).align, 4096);
+    }
+
+    // Body cache digest distinguishes function alignment.
+    let no_align = parse_module(&src.replace(" align 4096", "").replace(" align 64", "")).unwrap();
+    let digest = |m: &crate::Module| crate::body_cache::module_digest(m, "k").unwrap();
+    assert_ne!(digest(&m), digest(&no_align));
+}
+
+#[test]
+fn merge_identical_consts_with_statics_redirects_anon_to_static() {
+    use crate::parse::parse_module;
+
+    let src = r#"
+data @__forge_alloc.0 local rodata align 8 = "\2a\00\00\00\00\00\00\00"
+data @__forge_alloc.1 local rodata align 8 = "\2a\00\00\00\00\00\00\00"
+data @__forge_alloc.2 local rodata align 8 = "\63\00\00\00\00\00\00\00"
+data @__forge_alloc.3 local rodata align 8 = "\77\00\00\00\00\00\00\00"
+data @FOO hidden rodata align 8 = "\2a\00\00\00\00\00\00\00"
+data @PUB export rodata align 8 = "\63\00\00\00\00\00\00\00"
+data @MUT hidden data align 8 = "\77\00\00\00\00\00\00\00"
+func @f() -> i64 export {
+block0:
+  v0 = symbol_addr @__forge_alloc.0
+  v1 = symbol_addr @__forge_alloc.1
+  v2 = symbol_addr @__forge_alloc.2
+  v3 = symbol_addr @__forge_alloc.3
+  v4 = symbol_addr @FOO
+  return v0
+}
+"#;
+    // Without statics (unoptimized): only the two identical anon constants merge.
+    let mut no_stat = parse_module(src).unwrap();
+    assert_eq!(crate::merge_identical_consts(&mut no_stat), 1);
+    crate::verify::verify_module(&no_stat).unwrap();
+    assert!(no_stat.decls.data_by_name("__forge_alloc.0").is_some());
+    assert!(no_stat.decls.data_by_name("FOO").is_some());
+
+    // With statics (optimized): both anon copies of 42 redirect to `@FOO`
+    // (declared *after* them), while exported `@PUB` and writable `@MUT` are not targets.
+    let mut with_stat = parse_module(src).unwrap();
+    assert_eq!(crate::merge_identical_consts_with_statics(&mut with_stat), 2);
+    crate::verify::verify_module(&with_stat).unwrap();
+    assert!(with_stat.decls.data_by_name("__forge_alloc.0").is_none());
+    assert!(with_stat.decls.data_by_name("__forge_alloc.1").is_none());
+    assert!(with_stat.decls.data_by_name("__forge_alloc.2").is_some());
+    assert!(with_stat.decls.data_by_name("__forge_alloc.3").is_some());
+    assert!(with_stat.decls.data_by_name("FOO").is_some());
+    let printed = with_stat.to_string();
+    assert!(printed.contains("v0 = symbol_addr @FOO\n  v1 = symbol_addr @FOO\n"), "{printed}");
+}

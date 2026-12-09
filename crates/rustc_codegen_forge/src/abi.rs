@@ -554,8 +554,15 @@ pub(crate) fn codegen_fn_prelude<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, start_
     if fx.instance.def.requires_caller_location(fx.tcx) {
         let arg_abi = arg_abis.next().unwrap();
         fx.caller_location = cvalue_for_param(fx, arg_abi, &mut params);
+        assert!(arg_abis.next().is_none(), "ArgAbi left behind");
+    } else {
+        // Compiler-generated shims such as `FutureDropPoll` for sync `gen`
+        // coroutines can have trailing ABI arguments that MIR does not bind.
+        for arg_abi in arg_abis {
+            let (_, rest) = params.split_at(arg_param_count(&arg_abi.mode));
+            params = rest;
+        }
     }
-    assert!(arg_abis.next().is_none(), "ArgAbi left behind");
     assert!(params.is_empty(), "param left behind");
 
     for local in fx.mir.vars_and_temps_iter() {

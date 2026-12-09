@@ -1133,7 +1133,7 @@ fn dec_inst(r: &mut Reader<'_>) -> io::Result<InstData> {
 pub(crate) fn write_func_decl<const COUNT: bool>(w: &mut Writer<'_, COUNT>, d: &FuncDecl) {
     w.str(&d.name);
     write_signature(w, &d.sig);
-    w.u8(enc_linkage(d.linkage));
+    w.u8(enc_linkage(d.linkage) | (((d.align != 0) as u8) << 7));
     let flags = enc_inline(d.inline)
         | ((d.cold as u8) << 2)
         | ((d.noreturn as u8) << 3)
@@ -1153,12 +1153,17 @@ pub(crate) fn write_func_decl<const COUNT: bool>(w: &mut Writer<'_, COUNT>, d: &
         w.str(&import.module);
         w.str(&import.name);
     }
+    if d.align != 0 {
+        w.varu32(d.align);
+    }
 }
 
 pub(crate) fn read_func_decl(r: &mut Reader<'_>) -> io::Result<FuncDecl> {
     let name = r.string()?;
     let sig = read_signature(r)?;
-    let linkage = dec_linkage(r.u8()?)?;
+    let raw_linkage = r.u8()?;
+    let has_align = (raw_linkage & 0x80) != 0;
+    let linkage = dec_linkage(raw_linkage & 0x7f)?;
     let flags = r.u8()?;
     let target_features = if flags & 0x40 != 0 {
         let (n, mut feats) = r.vec(2)?;
@@ -1183,6 +1188,15 @@ pub(crate) fn read_func_decl(r: &mut Reader<'_>) -> io::Result<FuncDecl> {
     } else {
         None
     };
+    let align = if has_align {
+        let a = r.varu32()?;
+        if a == 0 || !a.is_power_of_two() || a > (1 << 29) {
+            return Err(invalid());
+        }
+        a
+    } else {
+        0
+    };
     Ok(FuncDecl {
         name,
         sig,
@@ -1195,6 +1209,7 @@ pub(crate) fn read_func_decl(r: &mut Reader<'_>) -> io::Result<FuncDecl> {
         nocapture: 0,
         wasm_import,
         target_features,
+        align,
     })
 }
 

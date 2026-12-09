@@ -43,6 +43,9 @@ pub fn check_decls(d: &ModuleDecls) -> Result<(), String> {
         return Err(format!("symbol name {name:?} contains a NUL byte"));
     }
     for func in &d.funcs {
+        if func.align != 0 && (!func.align.is_power_of_two() || func.align > (1 << 29)) {
+            return Err(format!("@{}: function alignment {} is not a power of two up to 2^29", func.name, func.align));
+        }
         if let Some(tf) = &func.target_features
             && let Some(bad) = tf.as_slice().iter().find(|name| !TargetFeatures::is_valid_name(name))
         {

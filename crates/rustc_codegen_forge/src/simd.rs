@@ -151,24 +151,52 @@ fn simd_align_flags<'tcx>(args: crate::intrinsics::GenericArgs<'tcx>, idx: usize
     }
 }
 
-fn const_operand_bytes<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, op: &Operand<'tcx>, len: u64) -> Vec<u8> {
-    let Some(c) = op.constant() else { fx.tcx.dcx().fatal("SIMD shuffle index must be a constant") };
+fn const_operand_bytes<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, op: &Operand<'tcx>, len: u64) -> Option<Vec<u8>> {
+    let c = op.constant()?;
     let cv = fx.monomorphize(c.const_);
-    let val = cv.eval(fx.tcx, fx.typing_env(), c.span).expect("const eval");
+    let val = cv.eval(fx.tcx, fx.typing_env(), c.span).ok()?;
     match val {
         ConstValue::Indirect { alloc_id, offset } => {
             let alloc = fx.tcx.global_alloc(alloc_id).unwrap_memory();
-            alloc
+            let bytes = alloc
                 .inner()
                 .get_bytes_strip_provenance(fx, alloc_range(offset, rustc_abi::Size::from_bytes(len)))
-                .unwrap()
-                .to_vec()
+                .ok()?;
+            Some(bytes.to_vec())
         }
         ConstValue::Scalar(rustc_middle::mir::interpret::Scalar::Int(i)) => {
-            i.to_bits(i.size()).to_le_bytes()[..len as usize].to_vec()
+            let size = i.size().bytes();
+            if len > size {
+                return None;
+            }
+            Some(i.to_bits(i.size()).to_le_bytes()[..len as usize].to_vec())
         }
-        other => fx.tcx.dcx().fatal(format!("unsupported shuffle index constant {other:?}")),
+        _ => None,
     }
+}
+
+fn const_operand_u128<'tcx>(fx: &FunctionCx<'_, '_, 'tcx>, op: &Operand<'tcx>) -> Option<u128> {
+    let c = op.constant()?;
+    let cv = fx.monomorphize(c.const_);
+    match cv.eval(fx.tcx, fx.typing_env(), c.span).ok()? {
+        ConstValue::Scalar(rustc_middle::mir::interpret::Scalar::Int(i)) => Some(i.to_bits(i.size())),
+        _ => None,
+    }
+}
+
+fn shuffle_const_generic_indices<'tcx>(
+    generic_args: crate::intrinsics::GenericArgs<'tcx>,
+) -> Option<Vec<u32>> {
+    #[cfg(all(forge_rustc_1_100, not(forge_rustc_1_102)))]
+    use rustc_middle::ty::consts::ConstExt;
+    let c = generic_args.get(2)?.as_const()?;
+    let val = c.to_value();
+    let branch = val.to_branch();
+    let mut out = Vec::with_capacity(branch.len());
+    for elem in branch {
+        out.push(elem.to_leaf().to_u32());
+    }
+    Some(out)
 }
 
 /// The memory index of `llvm.wasm.memory.{size,grow}`, if a constant.
@@ -861,7 +889,9 @@ fn try_wide_vector_intrinsic<'tcx>(
             }
             let lb = (vt.shape.lane_bits() / 8) as u64;
             let total = rt.count * rk;
-            let bytes = const_operand_bytes(fx, &args[2].node, total * 4);
+            let Some(bytes) = const_operand_bytes(fx, &args[2].node, total * 4) else {
+                return false;
+            };
             let mut plan: Vec<([usize; 2], [u8; 16])> = Vec::with_capacity(rk as usize);
             for h in 0..rk {
                 let mut srcs: smallvec::SmallVec<[usize; 2]> = smallvec::SmallVec::new();
@@ -1239,7 +1269,9 @@ fn try_vector_intrinsic<'tcx>(
             if rt.shape != vt.shape {
                 return false;
             }
-            let bytes = const_operand_bytes(fx, &args[2].node, rt.count * 4);
+            let Some(bytes) = const_operand_bytes(fx, &args[2].node, rt.count * 4) else {
+                return false;
+            };
             let lb = (vt.shape.lane_bits() / 8) as u64;
             let mut idx = [0u8; 16];
             for i in 0..rt.count {
@@ -1316,6 +1348,340 @@ fn try_vector_intrinsic<'tcx>(
     true
 }
 
+/// Validates SIMD intrinsic monomorphization types before lowering, emitting
+/// `E0511` diagnostics rather than panicking on invalid types or indices.
+fn validate_simd_intrinsic<'tcx>(
+    fx: &mut FunctionCx<'_, '_, 'tcx>,
+    name: Symbol,
+    generic_args: crate::intrinsics::GenericArgs<'tcx>,
+    args: &[Spanned<Operand<'tcx>>],
+    ret_ty: Ty<'tcx>,
+    span: Span,
+) -> bool {
+    #[cfg(all(forge_rustc_1_100, not(forge_rustc_1_102)))]
+    use rustc_middle::ty::consts::ConstExt;
+    use crate::intrinsics::emit_invalid_monomorphization as err;
+    let n = name.as_str();
+    let arg_ty = |fx: &FunctionCx<'_, '_, 'tcx>, i: usize| fx.monomorphize(args[i].node.ty(fx.mir, fx.tcx));
+    let is_int = |t: Ty<'tcx>| matches!(t.kind(), ty::Int(_) | ty::Uint(_));
+    let check_scalar_lane = |fx: &FunctionCx<'_, '_, 'tcx>, vec_ty: Ty<'tcx>, elem: Ty<'tcx>| {
+        if matches!(fx.layout_of(elem).backend_repr, BackendRepr::Scalar(_)) {
+            true
+        } else {
+            err(fx, span, name, format_args!("unsupported operation on `{vec_ty}` with element `{elem}`"));
+            false
+        }
+    };
+    let require_simd = |fx: &FunctionCx<'_, '_, 'tcx>, ty: Ty<'tcx>, role: &str| -> Option<(u64, Ty<'tcx>)> {
+        if !ty.is_simd() {
+            err(fx, span, name, format_args!("expected SIMD {role} type, found non-SIMD `{ty}`"));
+            return None;
+        }
+        let (len, elem) = ty.simd_size_and_type(fx.tcx);
+        if !check_scalar_lane(fx, ty, elem) {
+            return None;
+        }
+        Some((len, elem))
+    };
+
+    if n == "simd_select_bitmask" {
+        let Some((len, _)) = require_simd(fx, arg_ty(fx, 1), "argument") else { return false };
+        let expected_int_bits = len.max(8).next_power_of_two();
+        let expected_bytes = len.div_ceil(8);
+        let mask_ty = arg_ty(fx, 0);
+        let ok = match mask_ty.kind() {
+            ty::Int(i) => i.bit_width() == Some(expected_int_bits),
+            ty::Uint(i) => i.bit_width() == Some(expected_int_bits),
+            ty::Array(elem, alen) => {
+                matches!(elem.kind(), ty::Uint(ty::UintTy::U8))
+                    && alen.try_to_target_usize(fx.tcx) == Some(expected_bytes)
+            }
+            _ => false,
+        };
+        if !ok {
+            err(
+                fx,
+                span,
+                name,
+                format_args!("invalid bitmask `{mask_ty}`, expected `u{expected_int_bits}` or `[u8; {expected_bytes}]`"),
+            );
+            return false;
+        }
+        return require_simd(fx, ret_ty, "return").is_some();
+    }
+
+    if n == "simd_splat" {
+        let Some((_, out_elem)) = require_simd(fx, ret_ty, "return") else { return false };
+        let in_ty = arg_ty(fx, 0);
+        if in_ty != out_elem {
+            err(
+                fx,
+                span,
+                name,
+                format_args!("expected element type `{out_elem}` of vector type `{ret_ty}`, found `{in_ty}`"),
+            );
+            return false;
+        }
+        return true;
+    }
+
+    if args.is_empty() {
+        return true;
+    }
+    let in_ty = arg_ty(fx, 0);
+    let Some((in_len, in_elem)) = require_simd(fx, in_ty, "input") else { return false };
+
+    match n {
+        "simd_eq" | "simd_ne" | "simd_lt" | "simd_le" | "simd_gt" | "simd_ge" => {
+            let Some((out_len, out_ty)) = require_simd(fx, ret_ty, "return") else { return false };
+            if in_len != out_len {
+                err(
+                    fx,
+                    span,
+                    name,
+                    format_args!(
+                        "expected return type with length {in_len} (same as input type `{in_ty}`), found `{ret_ty}` with length {out_len}"
+                    ),
+                );
+                return false;
+            }
+            if !is_int(out_ty) {
+                err(
+                    fx,
+                    span,
+                    name,
+                    format_args!("expected return type with integer elements, found `{ret_ty}` with non-integer `{out_ty}`"),
+                );
+                return false;
+            }
+        }
+        "simd_shuffle" => {
+            let idx_ty = arg_ty(fx, 2);
+            let idx_len = if idx_ty.is_simd() && matches!(idx_ty.simd_size_and_type(fx.tcx).1.kind(), ty::Uint(ty::UintTy::U32)) {
+                idx_ty.simd_size_and_type(fx.tcx).0
+            } else {
+                err(fx, span, name, format_args!("simd_shuffle index must be a SIMD vector of `u32`, got `{idx_ty}`"));
+                return false;
+            };
+            let Some((out_len, out_ty)) = require_simd(fx, ret_ty, "return") else { return false };
+            if out_len != idx_len {
+                err(
+                    fx,
+                    span,
+                    name,
+                    format_args!("expected return type of length {idx_len}, found `{ret_ty}` with length {out_len}"),
+                );
+                return false;
+            }
+            if in_elem != out_ty {
+                err(
+                    fx,
+                    span,
+                    name,
+                    format_args!(
+                        "expected return element type `{in_elem}` (element of input `{in_ty}`), found `{ret_ty}` with element type `{out_ty}`"
+                    ),
+                );
+                return false;
+            }
+            let Some(bytes) = const_operand_bytes(fx, &args[2].node, idx_len * 4) else {
+                fx.tcx.dcx().span_err(span, "could not evaluate shuffle_indices at compile time");
+                return false;
+            };
+            let total_len = u128::from(in_len) * 2;
+            for i in 0..idx_len {
+                let Some(idx) = read_target_uint(fx.tcx.data_layout.endian, &bytes[i as usize * 4..i as usize * 4 + 4]).ok() else {
+                    return false;
+                };
+                if idx >= total_len {
+                    err(fx, span, name, format_args!("SIMD index #{i} is out of bounds (limit {total_len})"));
+                    return false;
+                }
+            }
+        }
+        "simd_shuffle_const_generic" => {
+            let Some(indices) = shuffle_const_generic_indices(generic_args) else {
+                fx.tcx.dcx().span_err(span, "could not evaluate shuffle_indices at compile time");
+                return false;
+            };
+            let idx_len = indices.len() as u64;
+            let Some((out_len, out_ty)) = require_simd(fx, ret_ty, "return") else { return false };
+            if out_len != idx_len {
+                err(
+                    fx,
+                    span,
+                    name,
+                    format_args!("expected return type of length {idx_len}, found `{ret_ty}` with length {out_len}"),
+                );
+                return false;
+            }
+            if in_elem != out_ty {
+                err(
+                    fx,
+                    span,
+                    name,
+                    format_args!(
+                        "expected return element type `{in_elem}` (element of input `{in_ty}`), found `{ret_ty}` with element type `{out_ty}`"
+                    ),
+                );
+                return false;
+            }
+            let total_len = u128::from(in_len) * 2;
+            let mut ok = true;
+            for (i, &idx) in indices.iter().enumerate() {
+                if u128::from(idx) >= total_len {
+                    err(fx, span, name, format_args!("SIMD index #{i} is out of bounds (limit {total_len})"));
+                    ok = false;
+                }
+            }
+            return ok;
+        }
+        "simd_insert" | "simd_insert_dyn" => {
+            let out_ty = arg_ty(fx, 2);
+            if in_elem != out_ty {
+                err(
+                    fx,
+                    span,
+                    name,
+                    format_args!("expected inserted type `{in_elem}` (element of input `{in_ty}`), found `{out_ty}`"),
+                );
+                return false;
+            }
+            if n == "simd_insert"
+                && let Some(idx) = const_operand_u128(fx, &args[1].node)
+                && idx >= u128::from(in_len)
+            {
+                err(fx, span, name, format_args!("SIMD index #1 is out of bounds (limit {in_len})"));
+                return false;
+            }
+        }
+        "simd_extract" | "simd_extract_dyn" => {
+            if ret_ty != in_elem {
+                err(
+                    fx,
+                    span,
+                    name,
+                    format_args!("expected return type `{in_elem}` (element of input `{in_ty}`), found `{ret_ty}`"),
+                );
+                return false;
+            }
+            if n == "simd_extract"
+                && let Some(idx) = const_operand_u128(fx, &args[1].node)
+                && idx >= u128::from(in_len)
+            {
+                err(fx, span, name, format_args!("SIMD index #1 is out of bounds (limit {in_len})"));
+                return false;
+            }
+        }
+        "simd_select" => {
+            let Some((v_len, _)) = require_simd(fx, arg_ty(fx, 1), "argument") else { return false };
+            if in_len != v_len {
+                err(
+                    fx,
+                    span,
+                    name,
+                    format_args!("mismatched lengths: mask length `{in_len}` != other vector length `{v_len}`"),
+                );
+                return false;
+            }
+            if !is_int(in_elem) {
+                err(fx, span, name, format_args!("expected mask element type to be an integer, found `{in_elem}`"));
+                return false;
+            }
+            if require_simd(fx, ret_ty, "return").is_none() {
+                return false;
+            }
+        }
+        "simd_bitmask" => {
+            if !is_int(in_elem) {
+                err(fx, span, name, format_args!("expected mask element type to be an integer, found `{in_elem}`"));
+                return false;
+            }
+            let expected_int_bits = in_len.max(8).next_power_of_two();
+            let expected_bytes = in_len.div_ceil(8);
+            let ok = match ret_ty.kind() {
+                ty::Uint(i) => i.bit_width() == Some(expected_int_bits),
+                ty::Array(elem, alen) => {
+                    matches!(elem.kind(), ty::Uint(ty::UintTy::U8))
+                        && alen.try_to_target_usize(fx.tcx) == Some(expected_bytes)
+                }
+                _ => false,
+            };
+            if !ok {
+                err(
+                    fx,
+                    span,
+                    name,
+                    format_args!("cannot return `{ret_ty}`, expected `u{expected_int_bits}` or `[u8; {expected_bytes}]`"),
+                );
+                return false;
+            }
+        }
+        "simd_cast" | "simd_as" => {
+            let Some((out_len, _)) = require_simd(fx, ret_ty, "return") else { return false };
+            if in_len != out_len {
+                err(
+                    fx,
+                    span,
+                    name,
+                    format_args!(
+                        "expected return type with length {in_len} (same as input type `{in_ty}`), found `{ret_ty}` with length {out_len}"
+                    ),
+                );
+                return false;
+            }
+        }
+        "simd_masked_load" => {
+            let values_ty = arg_ty(fx, 2);
+            let Some((values_len, _)) = require_simd(fx, values_ty, "third") else { return false };
+            if require_simd(fx, ret_ty, "return").is_none() {
+                return false;
+            }
+            if values_len != in_len {
+                err(
+                    fx,
+                    span,
+                    name,
+                    format_args!(
+                        "expected third argument with length {in_len} (same as input type `{in_ty}`), found `{values_ty}` with length {values_len}"
+                    ),
+                );
+                return false;
+            }
+            if !is_int(in_elem) {
+                err(fx, span, name, format_args!("expected mask element type to be an integer, found `{in_elem}`"));
+                return false;
+            }
+        }
+        "simd_masked_store" => {
+            let values_ty = arg_ty(fx, 2);
+            let Some((values_len, _)) = require_simd(fx, values_ty, "third") else { return false };
+            if values_len != in_len {
+                err(
+                    fx,
+                    span,
+                    name,
+                    format_args!(
+                        "expected third argument with length {in_len} (same as input type `{in_ty}`), found `{values_ty}` with length {values_len}"
+                    ),
+                );
+                return false;
+            }
+            if !is_int(in_elem) {
+                err(fx, span, name, format_args!("expected mask element type to be an integer, found `{in_elem}`"));
+                return false;
+            }
+        }
+        _ if n.starts_with("simd_reduce_") => {}
+        _ => {
+            if !ret_ty.is_unit() && require_simd(fx, ret_ty, "return").is_none() {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 pub(crate) fn codegen_simd_intrinsic_call<'tcx>(
     fx: &mut FunctionCx<'_, '_, 'tcx>,
     name: Symbol,
@@ -1324,6 +1690,9 @@ pub(crate) fn codegen_simd_intrinsic_call<'tcx>(
     ret: CPlace<'tcx>,
     span: Span,
 ) {
+    if !validate_simd_intrinsic(fx, name, generic_args, args, ret.layout().ty, span) {
+        return;
+    }
     let n = name.as_str();
     if fx.tcx.sess.target.arch == rustc_target::spec::Arch::X86_64 {
         // Half lanes use i16 storage only for bit-preserving shuffles and
@@ -1720,13 +2089,33 @@ pub(crate) fn codegen_simd_intrinsic_call<'tcx>(
             let (x, y) = (op(fx, 0), op(fx, 1));
             let l = lanes(fx, x.layout().ty);
             let rl = lanes(fx, ret.layout().ty);
-            let bytes = const_operand_bytes(fx, &args[2].node, rl.count * 4);
+            let Some(bytes) = const_operand_bytes(fx, &args[2].node, rl.count * 4) else {
+                fx.tcx.dcx().span_err(span, "could not evaluate shuffle_indices at compile time");
+                return;
+            };
             let (px, py) = (mem(fx, x), mem(fx, y));
             let d = dest(fx, ret);
             for i in 0..rl.count {
                 let idx = read_target_uint(fx.tcx.data_layout.endian, &bytes[i as usize * 4..i as usize * 4 + 4]).unwrap() as u64;
                 let v = if idx < l.count { read_lane(fx, px, &l, idx) } else { read_lane(fx, py, &l, idx - l.count) };
                 write_lane(fx, d.ptr, &rl, i, v);
+            }
+            finish_dest(fx, d);
+        }
+        "simd_shuffle_const_generic" => {
+            let (x, y) = (op(fx, 0), op(fx, 1));
+            let l = lanes(fx, x.layout().ty);
+            let rl = lanes(fx, ret.layout().ty);
+            let Some(indices) = shuffle_const_generic_indices(generic_args) else {
+                fx.tcx.dcx().span_err(span, "could not evaluate shuffle_indices at compile time");
+                return;
+            };
+            let (px, py) = (mem(fx, x), mem(fx, y));
+            let d = dest(fx, ret);
+            for (i, &idx) in indices.iter().enumerate() {
+                let idx = u64::from(idx);
+                let v = if idx < l.count { read_lane(fx, px, &l, idx) } else { read_lane(fx, py, &l, idx - l.count) };
+                write_lane(fx, d.ptr, &rl, i as u64, v);
             }
             finish_dest(fx, d);
         }

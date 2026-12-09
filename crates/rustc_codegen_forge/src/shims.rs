@@ -41,6 +41,18 @@ pub(crate) fn maybe_create_entry_wrapper(mcx: &mut ModuleCx<'_>, is_primary_cgu:
         Signature::new(&[], &[Type::I32])
     };
     let entry_name = tcx.sess.target.options.entry_name.as_ref();
+    if mcx.module.decls.func_by_name(entry_name).is_some()
+        || mcx.module.decls.data_by_name(entry_name).is_some()
+    {
+        let mut diag = tcx.dcx().struct_span_fatal(
+            tcx.def_span(main_def_id),
+            format!("entry symbol `{entry_name}` declared multiple times"),
+        );
+        diag.help(
+            "did you use `#[no_mangle]` on `fn main`? Use `#![no_main]` to suppress the usual Rust-generated entry point",
+        );
+        diag.emit();
+    }
     let cmain_id = mcx.module.declare_func(entry_name, cmain_sig.clone(), Linkage::Export);
 
     let main_instance = Instance::mono(tcx, main_def_id);
