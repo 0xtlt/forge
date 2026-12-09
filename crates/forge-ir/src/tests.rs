@@ -484,6 +484,11 @@ fn composite_parameter_layout_survives_text_serialization() {
     let text = "(f32 aggregate 3 4, f32, f32, i64 aggregate 2 8, i64)";
     let module = parse_module(&format!("decl @c{text} import\n")).unwrap();
     assert_eq!(crate::print::sig_to_string(&module.decls.funcs[0].sig), text);
+    // A two-f16 HFA has a 2-byte stride (what the AArch64 ABI accepts for it).
+    let text = "(f16 aggregate 2 2, f16)";
+    let module = parse_module(&format!("decl @c{text} import\n")).unwrap();
+    assert_eq!(crate::print::sig_to_string(&module.decls.funcs[0].sig), text);
+    assert!(parse_module("decl @c(f16 aggregate 2 3) import\n").is_err());
 }
 
 /// Text written before columns: `loc` and one number, the file index (14
