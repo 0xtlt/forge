@@ -456,7 +456,7 @@ impl<'tcx> CPlace<'tcx> {
                                 to_ptr.store(fx, v, MemFlags::default());
                                 return;
                             }
-                            // SIMD vectors move as one register (`v128` / `f64`) so their
+                            // SIMD vectors move as one register (`v128` / `f64` / `i32` / `i16` / `i8`) so their
                             // stack slots see uniform accesses and SROA can promote them.
                             // On `wasm32` without `simd128`, 16-byte vectors fall through to
                             // scalar `emit_memcpy` so no `v128` (`0xfd`) instructions are emitted.
@@ -643,7 +643,7 @@ impl<'tcx> FunctionCx<'_, '_, 'tcx> {
 #[inline]
 fn allow_simd_vector_copy(is_wasm32: bool, module_wasm_simd: bool, fn_has_simd128: bool, size_bytes: u64) -> bool {
     match size_bytes {
-        8 => true,
+        1 | 2 | 4 | 8 => true,
         16 => !is_wasm32 || module_wasm_simd || fn_has_simd128,
         _ => false,
     }
@@ -664,9 +664,12 @@ mod tests {
 
     #[test]
     fn simd_vector_copy_respects_wasm32_simd128() {
-        // 8-byte SIMD vectors use `f64` and are always safe on wasm32.
-        assert!(allow_simd_vector_copy(true, false, false, 8));
-        assert!(allow_simd_vector_copy(false, false, false, 8));
+        // 1-, 2-, 4-, and 8-byte SIMD vectors use scalar carriers (`i8`/`i16`/`i32`/`f64`)
+        // and are always safe on wasm32.
+        for size in [1, 2, 4, 8] {
+            assert!(allow_simd_vector_copy(true, false, false, size));
+            assert!(allow_simd_vector_copy(false, false, false, size));
+        }
 
         // 16-byte SIMD vectors require `simd128` on wasm32 (either module-wide
         // via `-Ctarget-feature=+simd128` or per-function via `#[target_feature]`).
@@ -679,7 +682,7 @@ mod tests {
         assert!(allow_simd_vector_copy(false, false, false, 16));
 
         // Other vector widths always fall back to `emit_memcpy`.
-        for size in [0, 4, 32, 64] {
+        for size in [0, 32, 64] {
             assert!(!allow_simd_vector_copy(false, true, true, size));
             assert!(!allow_simd_vector_copy(true, true, true, size));
         }

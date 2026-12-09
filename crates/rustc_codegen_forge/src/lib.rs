@@ -1892,4 +1892,278 @@ fn main() {}
         let run = std::process::Command::new(&strip_bin).output().unwrap();
         assert!(run.status.success(), "strip run failed:\n{}", String::from_utf8_lossy(&run.stderr));
     }
+
+    #[cfg(forge_rustc_1_102)]
+    #[test]
+    fn nightly_sub_8byte_simd_gather_and_e0511_parity() {
+        let Some(plugin) = find_plugin_for_tests() else {
+            return;
+        };
+        let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+        if !rustc_is_nightly(&rustc) {
+            return;
+        }
+        let dir = test_temp_dir("simd-sub8-e0511");
+
+        // 1. Sub-8-byte SIMD vectors (1-, 2-, and 4-byte, including 3-lane padded
+        //    vectors and 4-byte masks in `simd_gather`/`simd_scatter`) across ABI
+        //    boundaries at -O0 and -O2.
+        let simd_rs = dir.0.join("sub8_simd.rs");
+        let simd_bin = exe_path(&dir.0, "sub8_simd");
+        std::fs::write(
+            &simd_rs,
+            r#"
+#![feature(repr_simd, core_intrinsics)]
+use std::intrinsics::simd::*;
+
+#[repr(simd)]
+#[derive(Copy, Clone)]
+struct U8x1([u8; 1]);
+
+#[repr(simd)]
+#[derive(Copy, Clone)]
+struct U8x2([u8; 2]);
+
+#[repr(simd)]
+#[derive(Copy, Clone)]
+struct I8x3([i8; 3]);
+
+#[repr(simd)]
+#[derive(Copy, Clone)]
+struct I16x3([i16; 3]);
+
+#[repr(simd)]
+#[derive(Copy, Clone)]
+struct I8x4([i8; 4]);
+
+#[repr(simd)]
+#[derive(Copy, Clone)]
+struct U16x2([u16; 2]);
+
+#[repr(simd)]
+#[derive(Copy, Clone)]
+struct U32x1([u32; 1]);
+
+#[repr(simd)]
+#[derive(Copy, Clone)]
+struct Usize4([usize; 4]);
+
+#[repr(simd)]
+#[derive(Copy, Clone)]
+struct Ptr4([*const usize; 4]);
+
+#[repr(simd)]
+#[derive(Copy, Clone)]
+struct MutPtr4([*mut usize; 4]);
+
+#[repr(simd)]
+#[derive(Copy, Clone)]
+struct Idx2([u32; 2]);
+
+#[repr(simd)]
+#[derive(Copy, Clone)]
+struct Idx4([u32; 4]);
+
+#[inline(never)]
+unsafe fn roundtrip_1(a: U8x1) -> U8x1 {
+    simd_add(a, simd_splat(7u8))
+}
+
+#[inline(never)]
+unsafe fn roundtrip_2(a: U8x2, b: U8x2) -> U8x2 {
+    const IDX: Idx2 = Idx2([0, 3]);
+    simd_shuffle(a, b, IDX)
+}
+
+#[inline(never)]
+unsafe fn roundtrip_4(mask: I8x4, a: I8x4, b: I8x4) -> I8x4 {
+    let sel = simd_select(mask, a, b);
+    const IDX: Idx4 = Idx4([3, 2, 1, 0]);
+    simd_shuffle(sel, b, IDX)
+}
+
+fn main() {
+    unsafe {
+        let r1: [u8; 1] = std::mem::transmute(roundtrip_1(U8x1([35])));
+        assert_eq!(r1, [42]);
+
+        let r2: [u8; 2] = std::mem::transmute(roundtrip_2(U8x2([10, 11]), U8x2([12, 13])));
+        assert_eq!(r2, [10, 13]);
+
+        let c3: I16x3 = simd_cast(I8x3([10, -3, -9]));
+        let c3_lanes = [
+            simd_extract::<_, i16>(c3, 0),
+            simd_extract::<_, i16>(c3, 1),
+            simd_extract::<_, i16>(c3, 2),
+        ];
+        assert_eq!(c3_lanes, [10, -3, -9]);
+
+        let mask = I8x4([-1, 0, -1, 0]);
+        let r4 = roundtrip_4(mask, I8x4([1, 2, 3, 4]), I8x4([10, 20, 30, 40]));
+        let r4_arr: [i8; 4] = std::mem::transmute(r4);
+        assert_eq!(r4_arr, [40, 3, 20, 1]);
+        assert_eq!(simd_reduce_min::<_, i8>(r4), 1);
+        assert_eq!(simd_reduce_max::<_, i8>(r4), 40);
+
+        let sp1: U32x1 = simd_splat(123u32);
+        let sp1_c: U32x1 = const { simd_splat(123u32) };
+        assert_eq!(simd_extract::<_, u32>(sp1, 0), simd_extract::<_, u32>(sp1_c, 0));
+
+        let sw: [u16; 2] = std::mem::transmute(simd_bswap(U16x2([0x1234, 0xabcd])));
+        assert_eq!(sw, [0x3412, 0xcdab]);
+
+        // simd_gather / simd_scatter with 4-byte mask (`I8x4`) and usize lanes.
+        let src: [usize; 4] = [10, 11, 12, 13];
+        let ptrs = Ptr4(std::array::from_fn(|i| src.as_ptr().add(i)));
+        let def = Usize4([90, 91, 92, 93]);
+        let g: [usize; 4] = std::mem::transmute(simd_gather(def, ptrs, mask));
+        assert_eq!(g, [10, 91, 12, 93]);
+
+        let mut dst: [usize; 4] = [0; 4];
+        let mptrs = MutPtr4(std::array::from_fn(|i| dst.as_mut_ptr().add(i)));
+        simd_scatter(Usize4([100, 101, 102, 103]), mptrs, mask);
+        assert_eq!(dst, [100, 0, 102, 0]);
+    }
+}
+"#,
+        )
+        .unwrap();
+        for opt in ["0", "2"] {
+            let out = std::process::Command::new(&rustc)
+                .arg(format!("-Zcodegen-backend={}", plugin.display()))
+                .arg(format!("-Copt-level={opt}"))
+                .arg("-Cprefer-dynamic=no")
+                .arg(&simd_rs)
+                .arg("-o")
+                .arg(&simd_bin)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "sub8_simd -O{opt} compile failed:\n{}", String::from_utf8_lossy(&out.stderr));
+            let run = std::process::Command::new(&simd_bin).output().unwrap();
+            assert!(run.status.success(), "sub8_simd -O{opt} run failed:\n{}", String::from_utf8_lossy(&run.stderr));
+        }
+
+        // 2. Atomic RMW mismatched rhs, atomic_{max,min,umax,umin} signedness, and
+        //    float simd_reduce_{min,max} all emit E0511 cleanly.
+        let bad_rs = dir.0.join("bad_e0511_parity.rs");
+        std::fs::write(
+            &bad_rs,
+            r#"
+#![feature(repr_simd, core_intrinsics)]
+#![allow(warnings)]
+#![crate_type = "rlib"]
+use std::intrinsics::{self, AtomicOrdering::Relaxed};
+use std::intrinsics::simd::{simd_reduce_max, simd_reduce_min};
+
+#[repr(simd)]
+#[derive(Copy, Clone)]
+pub struct F32x4(pub [f32; 4]);
+
+pub unsafe fn check_e0511_parity(
+    u: *mut u32,
+    i: *mut i32,
+    p: *mut *mut u8,
+    f: F32x4,
+) {
+    let _ = intrinsics::atomic_xadd::<u32, u8, { Relaxed }>(u, 1);
+    let _ = intrinsics::atomic_xsub::<*mut u8, u32, { Relaxed }>(p, 1);
+    let _ = intrinsics::atomic_and::<u32, u16, { Relaxed }>(u, 1);
+    let _ = intrinsics::atomic_nand::<*mut u8, isize, { Relaxed }>(p, 1);
+    let _ = intrinsics::atomic_or::<u32, i32, { Relaxed }>(u, 1);
+    let _ = intrinsics::atomic_xor::<*mut u8, *mut u8, { Relaxed }>(p, core::ptr::null_mut());
+    let _ = intrinsics::atomic_max::<u32, { Relaxed }>(u, 1);
+    let _ = intrinsics::atomic_min::<*mut u8, { Relaxed }>(p, core::ptr::null_mut());
+    let _ = intrinsics::atomic_umax::<i32, { Relaxed }>(i, 1);
+    let _ = intrinsics::atomic_umin::<*mut u8, { Relaxed }>(p, core::ptr::null_mut());
+    let _: f32 = simd_reduce_min(f);
+    let _: f32 = simd_reduce_max(f);
+}
+"#,
+        )
+        .unwrap();
+        let out = std::process::Command::new(&rustc)
+            .arg(format!("-Zcodegen-backend={}", plugin.display()))
+            .arg(&bad_rs)
+            .arg("-o")
+            .arg(dir.0.join("libbad_e0511_parity.rlib"))
+            .output()
+            .unwrap();
+        assert!(!out.status.success(), "expected E0511 errors");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let e0511_count = stderr.matches("error[E0511]").count();
+        assert_eq!(e0511_count, 12, "expected 12 E0511 diagnostics, got {e0511_count}:\n{stderr}");
+        assert!(
+            !stderr.contains("panicked at")
+                && !stderr.contains("internal compiler error")
+                && !stderr.contains("bitcast between differently sized types")
+                && !stderr.contains("verifier error"),
+            "{stderr}"
+        );
+
+        // 3. `simd_rem` on `f128` lanes fails cleanly with a span_fatal instead of
+        //    falling through to integer `Urem` on `V128`.
+        let f128_rs = dir.0.join("bad_f128_rem.rs");
+        std::fs::write(
+            &f128_rs,
+            r#"
+#![feature(repr_simd, core_intrinsics, f128)]
+#![allow(warnings)]
+#![crate_type = "rlib"]
+use std::intrinsics::simd::simd_rem;
+
+#[repr(simd)]
+#[derive(Copy, Clone)]
+pub struct F128x2(pub [f128; 2]);
+
+pub unsafe fn rem_f128(a: F128x2, b: F128x2) -> F128x2 {
+    simd_rem(a, b)
+}
+"#,
+        )
+        .unwrap();
+        let out = std::process::Command::new(&rustc)
+            .arg(format!("-Zcodegen-backend={}", plugin.display()))
+            .arg(&f128_rs)
+            .arg("-o")
+            .arg(dir.0.join("libbad_f128_rem.rlib"))
+            .output()
+            .unwrap();
+        assert!(!out.status.success(), "expected clean error for f128 simd_rem");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains("simd_rem on f128 lanes is not supported"), "{stderr}");
+        assert!(
+            !stderr.contains("panicked at")
+                && !stderr.contains("internal compiler error")
+                && !stderr.contains("verifier error"),
+            "{stderr}"
+        );
+
+        // 4. Invalid SIMD local layouts preserve the local declaration span.
+        let zero_rs = dir.0.join("zero_simd.rs");
+        std::fs::write(
+            &zero_rs,
+            r#"
+#![feature(repr_simd)]
+#![allow(warnings)]
+#[repr(simd)]
+struct Simd<T, const N: usize>([T; N]);
+fn main() {
+    let _empty = Simd([1.0_f64; 0]);
+}
+"#,
+        )
+        .unwrap();
+        let out = std::process::Command::new(&rustc)
+            .arg(format!("-Zcodegen-backend={}", plugin.display()))
+            .arg("-Cprefer-dynamic=no")
+            .arg(&zero_rs)
+            .arg("-o")
+            .arg(exe_path(&dir.0, "zero_simd"))
+            .output()
+            .unwrap();
+        assert!(!out.status.success(), "expected zero-length SIMD layout error");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains("has zero elements"), "{stderr}");
+        assert!(stderr.contains("zero_simd.rs:7:9"), "expected local span in error:\n{stderr}");
+    }
 }

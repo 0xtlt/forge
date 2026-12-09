@@ -185,10 +185,15 @@ impl<'tcx> ModuleCx<'tcx> {
 
     #[inline]
     pub fn layout_of(&self, ty: Ty<'tcx>) -> TyAndLayout<'tcx> {
+        self.spanned_layout_of(ty, rustc_span::DUMMY_SP)
+    }
+
+    #[inline]
+    pub fn spanned_layout_of(&self, ty: Ty<'tcx>, span: Span) -> TyAndLayout<'tcx> {
         if let Some(&layout) = self.layouts.borrow().get(&ty) {
             return layout;
         }
-        let layout = FullyMonomorphizedLayoutCx(self.tcx).layout_of(ty);
+        let layout = FullyMonomorphizedLayoutCx(self.tcx).spanned_layout_of(ty, span);
         self.layouts.borrow_mut().insert(ty, layout);
         layout
     }
@@ -473,6 +478,10 @@ impl<'tcx> FunctionCx<'_, '_, 'tcx> {
     #[inline]
     pub fn layout_of(&self, ty: Ty<'tcx>) -> TyAndLayout<'tcx> {
         self.mcx.layout_of(ty)
+    }
+
+    pub fn spanned_layout_of(&self, ty: Ty<'tcx>, span: Span) -> TyAndLayout<'tcx> {
+        self.mcx.spanned_layout_of(ty, span)
     }
 
     #[inline]
@@ -1128,7 +1137,7 @@ fn codegen_fn_body<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, start_block: Block) 
     let mut locals = IndexVec::with_capacity(fx.mir.local_decls.len());
     locals.push(LocalInfo::new(fx.fn_abi.ret.layout));
     for (local, decl) in fx.mir.local_decls.iter_enumerated().skip(1) {
-        let layout = fx.layout_of(fx.monomorphize(decl.ty));
+        let layout = fx.spanned_layout_of(fx.monomorphize(decl.ty), decl.source_info.span);
         if local.index() <= fx.mir.arg_count && layout.is_uninhabited() {
             fx.bcx.trap(1);
             return;
