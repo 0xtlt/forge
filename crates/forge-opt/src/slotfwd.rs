@@ -133,7 +133,9 @@ fn slot_accesses_inner<const RESOLVED: bool>(f: &Function, decls: &ModuleDecls, 
                     };
                     // An offset that does not fit is unknown, not wrapped: the
                     // signed range checks below would then see the wrong bytes.
-                    let offset = base.and_then(|o| iconst_of(f, other).and_then(|(_, c)| o.checked_add(c as i64)));
+                    // A constant pointer step is a signed offset of the pointer
+                    // type: on 32-bit addresses `iconst.i32 -8` is -8, not 2^32 - 8.
+                    let offset = base.and_then(|o| iconst_sext(f, other).and_then(|c| o.checked_add(c)));
                     der.insert(f.first_result(i), (slot, offset));
                 }
                 InstData::Unary { op: UnaryOp::NonNull, arg, .. } => {
@@ -670,5 +672,32 @@ block0:
         assert!(run(f, &cx));
         forge_ir::verify::verify_function(f, Some(&module.decls)).unwrap();
         assert!(!f.layout_insts().any(|(_, i)| matches!(f.inst(i), InstData::Load { .. })));
+    }
+
+    #[test]
+    fn negative_pointer_offsets_are_sign_extended_on_32_bit_addresses() {
+        // `q = p - 8`, then `load q+16` reads `p+8`, where 42 was stored.
+        let mut module = forge_ir::parse::parse_module(r#"
+ptr32
+func @f() -> i32 export {
+  ss0 = slot 16 align 4
+block0:
+  p = stack_addr ss0
+  c = iconst.i32 42
+  store c, p+8
+  k = iconst.i32 -8
+  q = iadd p, k
+  v = load.i32 notrap q+16
+  return v
+}
+"#).unwrap();
+        let f = module.bodies[0].as_mut().unwrap();
+        let cx = PassCtx { decls: &module.decls, level: crate::OptLevel::O2, attrs: None };
+        assert!(run(f, &cx));
+        forge_ir::verify::verify_function(f, Some(&module.decls)).unwrap();
+        assert!(!f.layout_insts().any(|(_, i)| matches!(f.inst(i), InstData::Load { .. })));
+        let ret = f.block_insts(f.entry_block().unwrap()).iter().rev().find(|&&i| matches!(f.inst(i), InstData::Return { .. })).copied().unwrap();
+        let InstData::Return { args } = *f.inst(ret) else { unreachable!() };
+        assert_eq!(f.iconst_value(f.list(args)[0]), Some(42));
     }
 }
