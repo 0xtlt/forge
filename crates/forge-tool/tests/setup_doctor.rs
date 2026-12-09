@@ -3,7 +3,7 @@
 #![cfg(unix)]
 
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -152,6 +152,10 @@ impl Fixture {
     }
 
     fn run(&self, exe: &Path, args: &[&str], env: &[(&str, &str)]) -> Out {
+        self.output(self.command(exe, args, env))
+    }
+
+    fn command(&self, exe: &Path, args: &[&str], env: &[(&str, &str)]) -> Command {
         let mut cmd = Command::new(exe);
         for (name, _) in std::env::vars_os() {
             let text = name.to_string_lossy();
@@ -169,6 +173,10 @@ impl Fixture {
             // Whatever machine runs the tests: Rosetta has its own test.
             .env("__FORGE_ROSETTA", "0")
             .envs(env.iter().copied());
+        cmd
+    }
+
+    fn output(&self, mut cmd: Command) -> Out {
         // On Linux, a sibling test thread's fork() can briefly hold a writable
         // fd to a freshly-copied test executable before exec() closes it.
         let out = {
@@ -257,28 +265,214 @@ fn setup_refuses_a_backend_directory_others_can_write() {
     let f = Fixture::new("open-dest");
     let backend = f.home().join("backend");
     fs::create_dir_all(&backend).unwrap();
-    let same_name = |a: &str, b: &str| {
-        let id = |flag| String::from_utf8(Command::new("id").arg(flag).output().unwrap().stdout).unwrap();
-        id(a).trim() == id(b).trim()
-    };
-    // Group-writable: the group of a new directory is shared with other
-    // users (macOS's `staff`), unless it is the user's private group.
-    let mut modes = vec![0o777];
-    if !same_name("-gn", "-un") {
-        modes.push(0o775);
+    // Group-writable by a group other users can be in (any but the user's
+    // private group: macOS's `staff`, a supplementary group).
+    let primary = fs::metadata(&backend).unwrap().gid();
+    let mut cases = vec![(0o777, primary)];
+    cases.extend(shared_group().map(|gid| (0o775, gid)));
+    if private_primary_group() == Some(false) {
+        cases.push((0o775, primary));
     }
-    for mode in modes {
+    for (mode, gid) in cases {
+        std::os::unix::fs::chown(&backend, None, Some(gid)).unwrap();
         fs::set_permissions(&backend, fs::Permissions::from_mode(mode)).unwrap();
         let out = f.forge(&["setup", "--backend", f.0.join(PLUGIN).to_str().unwrap()], &[]);
-        assert_eq!(out.code, 1, "mode {mode:o}: {}{}", out.stdout, out.stderr);
+        assert_eq!(out.code, 1, "mode {mode:o}, group {gid}: {}{}", out.stdout, out.stderr);
         assert!(out.stderr.contains("is untrusted") && out.stderr.contains("not installing there"), "{}", out.stderr);
         assert!(!backend.join(PLUGIN).exists() && !f.marker().exists());
         assert!(!f.home().join("bin/forge").exists());
     }
     // Private again: setup goes ahead.
+    std::os::unix::fs::chown(&backend, None, Some(primary)).unwrap();
     fs::set_permissions(&backend, fs::Permissions::from_mode(0o700)).unwrap();
     f.setup();
     assert!(backend.join(PLUGIN).is_file());
+}
+
+/// Whether the user's primary group is one only the user is in, by the
+/// system's own tools: no other member, no other account with it as its
+/// primary group, accounts only from local files (or systemd), each
+/// database on one `db: sources` line of `nsswitch.conf`, and outside any
+/// user namespace. `None` where systemd-userdb has records or services this
+/// does not look into.
+fn private_primary_group() -> Option<bool> {
+    // Only Linux has private groups (and `getent`).
+    if !cfg!(target_os = "linux") {
+        return Some(false);
+    }
+    let listed = |dir: &str| fs::read_dir(dir).map_or(Vec::new(), |d| d.map(|e| e.unwrap().file_name().into_string().unwrap()).collect());
+    let userdb = ["/etc/userdb", "/run/userdb", "/run/host/userdb", "/usr/local/lib/userdb", "/usr/lib/userdb"].iter().any(|d| !listed(d).is_empty());
+    let known = ["io.systemd.Multiplexer", "io.systemd.NameServiceSwitch", "io.systemd.DropIn", "io.systemd.DynamicUser", "io.systemd.Machine"];
+    let services = listed("/run/systemd/userdb");
+    if userdb || services.iter().any(|s| !known.contains(&s.as_str())) {
+        return None;
+    }
+    let identity = |map: &str| fs::read_to_string(map).is_ok_and(|m| m.split_whitespace().eq(["0", "0", "4294967295"]));
+    if !identity("/proc/self/uid_map") || !identity("/proc/self/gid_map") {
+        return Some(false);
+    }
+    let run = |program: &str, args: &[&str]| String::from_utf8(Command::new(program).args(args).output().unwrap().stdout).unwrap();
+    let (user, gid) = (run("id", &["-un"]).trim().to_owned(), run("id", &["-g"]).trim().to_owned());
+    // systemd's dynamic users and machined's container users have ranges
+    // of their own, which their services may answer for.
+    let id: u32 = gid.parse().unwrap();
+    let serves = |service: &str| services.iter().any(|s| s == service);
+    if (serves("io.systemd.DynamicUser") && (61184..=65519).contains(&id)) || (serves("io.systemd.Machine") && id >= 0x10000) {
+        return Some(false);
+    }
+    let group = run("getent", &["group", &gid]);
+    let members = group.trim().rsplit(':').next().unwrap_or("");
+    let alone = members.split(',').filter(|m| !m.is_empty()).all(|m| m == user);
+    let others = run("getent", &["passwd"]).lines().any(|l| l.split(':').nth(3) == Some(gid.as_str()) && l.split(':').next() != Some(user.as_str()));
+    let local = fs::read_to_string("/etc/nsswitch.conf").map_or(true, |text| {
+        ["passwd", "group", "initgroups"].iter().all(|db| {
+            let lines: Vec<&str> = text
+                .lines()
+                .map(|l| l.split('#').next().unwrap().trim_start())
+                .filter(|l| l.split(|c: char| c.is_whitespace() || c == ':').next().is_some_and(|name| name.eq_ignore_ascii_case(db)))
+                .collect();
+            match lines[..] {
+                [] => true,
+                [line] => line[db.len()..].trim_start().strip_prefix(':').is_some_and(|services| {
+                    // Actions (`[NOTFOUND=return]`, spaces and all) are not
+                    // sources; one left open, or a stray `]`, is not read.
+                    let mut sources = String::new();
+                    let mut in_action = false;
+                    for c in services.chars() {
+                        match (c, in_action) {
+                            ('[', false) => in_action = true,
+                            (']', true) => {
+                                in_action = false;
+                                sources.push(' ');
+                            }
+                            ('[' | ']', _) => return false,
+                            (_, true) => {}
+                            (c, false) => sources.push(c),
+                        }
+                    }
+                    !in_action && sources.split_whitespace().all(|w| matches!(w, "files" | "compat" | "altfiles" | "systemd"))
+                }),
+                _ => false,
+            }
+        })
+    });
+    Some(!group.is_empty() && alone && !others && local)
+}
+
+/// A supplementary group of the user: one other users can be in.
+fn shared_group() -> Option<u32> {
+    let ids = String::from_utf8(Command::new("id").arg("-G").output().unwrap().stdout).unwrap();
+    let primary: u32 = String::from_utf8(Command::new("id").arg("-g").output().unwrap().stdout).unwrap().trim().parse().unwrap();
+    ids.split_whitespace().filter_map(|g| g.parse().ok()).find(|&g| g != primary && g != 0)
+}
+
+/// Every directory and file of `dir` writable by the user's group
+/// (`writable`), as `umask 002` (Ubuntu's and Fedora's default) leaves
+/// them, or not.
+fn set_group_write(dir: &Path, writable: bool) {
+    let md = fs::symlink_metadata(dir).unwrap();
+    if md.file_type().is_symlink() {
+        return;
+    }
+    let mode = md.permissions().mode() & 0o7777;
+    fs::set_permissions(dir, fs::Permissions::from_mode(if writable { mode | 0o020 } else { mode & !0o020 })).unwrap();
+    if md.is_dir() {
+        for entry in fs::read_dir(dir).unwrap() {
+            set_group_write(&entry.unwrap().path(), writable);
+        }
+    }
+}
+
+#[test]
+fn umask_002_trees_work_when_only_the_user_s_private_group_can_write() {
+    let f = Fixture::new("umask-002");
+    set_group_write(&f.0, true);
+    let out = f.forge(&["setup", "--backend", f.0.join(PLUGIN).to_str().unwrap()], &[]);
+    match private_primary_group() {
+        Some(true) => {}
+        // Fail closed: the group may have other members.
+        Some(false) => {
+            assert!(out.code == 1 && out.stderr.contains("which other users can be in"), "{}{}", out.stdout, out.stderr);
+            return;
+        }
+        None => return eprintln!("skipped: systemd-userdb has records or services this test does not look into"),
+    }
+    assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+    set_group_write(&f.home(), true);
+    let plugin = f.home().join("backend").join(PLUGIN);
+    assert_ne!(fs::metadata(&plugin).unwrap().permissions().mode() & 0o020, 0);
+    let out = f.doctor(&[]);
+    assert_eq!(out.code, 0, "{}", out.stdout);
+    assert!(line(&out, "pass", "plugin").contains("built for this rustc"), "{}", out.stdout);
+    let build = f.forge(&["build", "--no-store"], &[]);
+    assert!(build.code == 0 && build.stdout.contains(&format!("backend={} ", plugin.display())), "{}{}", build.stdout, build.stderr);
+    // The same directory, writable by a group others can be in, is not
+    // trusted, unless the user says so.
+    if let Some(shared) = shared_group() {
+        let backend = f.home().join("backend");
+        std::os::unix::fs::chown(&backend, None, Some(shared)).unwrap();
+        let out = f.doctor(&[]);
+        let why = format!("the directory {} is writable by group {shared}, which other users can be in", backend.display());
+        assert!(out.code == 1 && line(&out, "FAIL", "plugin").contains(&why), "{}", out.stdout);
+        assert!(line(&f.doctor(&[("FORGE_ALLOW_UNTRUSTED_BACKEND", "1")]), "warn", "plugin").contains(&why));
+        let build = f.forge(&["build", "--no-store"], &[]);
+        assert!(build.stderr.contains(&why) && build.stdout.contains("backend= "), "{}{}", build.stdout, build.stderr);
+    }
+}
+
+/// In bubblewrap's user namespace, root's directories show as
+/// `overflowuid`: the ones above the home directory are trusted, nothing
+/// else they hold is. No group is the user's private group in there.
+#[test]
+#[cfg(target_os = "linux")]
+fn a_user_namespace_trusts_only_the_unmapped_directories_above_home() {
+    let f = Fixture::new("userns");
+    let run = |program: &str, args: &[&str]| Command::new(program).args(args).output().ok().filter(|o| o.status.success());
+    let home = run("getent", &["passwd", &unsafe { libc::geteuid() }.to_string()])
+        .and_then(|o| String::from_utf8(o.stdout).ok()?.trim().split(':').nth(5).map(PathBuf::from));
+    let Some(bwrap) = run("sh", &["-c", "command -v bwrap"]).map(|o| String::from_utf8(o.stdout).unwrap().trim().to_owned()) else {
+        return eprintln!("skipped: no bwrap");
+    };
+    if run(&bwrap, &["--unshare-user", "--ro-bind", "/", "/", "true"]).is_none() {
+        return eprintln!("skipped: bwrap cannot create a user namespace here");
+    }
+    let Some(home) = home.map(|home| home.canonicalize().unwrap_or(home)).filter(|home| f.0.starts_with(home)) else {
+        return eprintln!("skipped: the temporary directory is not in the home directory");
+    };
+    if f.0.ancestors().skip(1).take_while(|dir| dir.starts_with(&home)).any(|dir| fs::metadata(dir).unwrap().mode() & 0o022 != 0) {
+        return eprintln!("skipped: a directory between the home directory and the temporary directory is group- or world-writable");
+    }
+    fs::set_permissions(&f.0, fs::Permissions::from_mode(0o700)).unwrap();
+    f.setup();
+    set_group_write(&f.0, false);
+    let fixture = f.0.to_str().unwrap();
+    let sandboxed = |env: &[(&str, &str)]| {
+        let path = f.complete();
+        let mut all: Vec<(&str, &str)> = path.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        all.extend(env);
+        let exe = f.exe();
+        let args = ["--unshare-user", "--ro-bind", "/", "/", "--bind", fixture, fixture, "--dev", "/dev", "--proc", "/proc", "--", exe.to_str().unwrap(), "doctor"];
+        f.output(f.command(Path::new(&bwrap), &args, &all))
+    };
+    let out = sandboxed(&[]);
+    assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+    assert!(line(&out, "pass", "plugin").contains("built for this rustc"), "{}", out.stdout);
+    // A plugin in root's `/usr`: who owns that is not known in here.
+    let out = sandboxed(&[("FORGE_BACKEND", "/usr/bin/env")]);
+    let why = "the directory /usr belongs to another user outside this user namespace (uid 65534)";
+    assert!(out.code == 1 && line(&out, "FAIL", "plugin").contains(why), "{}", out.stdout);
+    // The user's group: the account files in here may list no one else
+    // while it is shared outside, so it is not trusted, private or not.
+    let backend = f.home().join("backend");
+    let md = fs::metadata(&backend).unwrap();
+    fs::set_permissions(&backend, fs::Permissions::from_mode(md.mode() & 0o7777 | 0o020)).unwrap();
+    let out = sandboxed(&[]);
+    let why = format!("the directory {} is writable by group {}, which other users can be in", backend.display(), md.gid());
+    assert!(out.code == 1 && line(&out, "FAIL", "plugin").contains(&why), "{}", out.stdout);
+    if private_primary_group() == Some(true) {
+        let out = f.doctor(&[]);
+        assert!(out.code == 0 && line(&out, "pass", "plugin").contains("built for this rustc"), "{}", out.stdout);
+    }
 }
 
 #[test]

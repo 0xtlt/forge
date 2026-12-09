@@ -231,7 +231,7 @@ fn repo_local_and_parent_dot_forge_config_are_completely_ignored() {
 #[cfg(unix)]
 #[test]
 fn untrusted_forge_home_config_is_refused_with_warning() {
-    use std::os::unix::fs::{PermissionsExt, symlink};
+    use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 
     let tmp = TempDir::new("untrusted");
     let home = tmp.path().join("forge-home");
@@ -243,9 +243,18 @@ fn untrusted_forge_home_config_is_refused_with_warning() {
     let cfg = home.join("config.toml");
     let content = format!("[store]\npath = \"{}\"\n", evil_store.display());
 
-    // World-writable (0666) and group-writable (0664) configs are ignored with a warning.
-    for mode in [0o666, 0o664] {
+    // World-writable (0666) configs, and group-writable (0664) ones in a
+    // group other users can be in (a supplementary group of the user), are
+    // ignored with a warning.
+    fs::write(&cfg, &content).unwrap();
+    let primary = fs::metadata(&cfg).unwrap().gid();
+    let id = |flag| String::from_utf8(Command::new("id").arg(flag).output().unwrap().stdout).unwrap();
+    let shared = id("-G").split_whitespace().filter_map(|g| g.parse::<u32>().ok()).find(|&g| g != primary && g != 0);
+    let mut cases = vec![(0o666, primary)];
+    cases.extend(shared.map(|gid| (0o664, gid)));
+    for (mode, gid) in cases {
         fs::write(&cfg, &content).unwrap();
+        std::os::unix::fs::chown(&cfg, None, Some(gid)).unwrap();
         fs::set_permissions(&cfg, fs::Permissions::from_mode(mode)).unwrap();
         let out = run_forge(&home, &repo, &["store", "path"], &[]);
         assert!(out.status.success(), "{}", combined(&out));
@@ -259,6 +268,7 @@ fn untrusted_forge_home_config_is_refused_with_warning() {
     }
 
     // Hardlinked config.toml (nlink != 1) is refused even when mode is 0600.
+    std::os::unix::fs::chown(&cfg, None, Some(primary)).unwrap();
     fs::set_permissions(&cfg, fs::Permissions::from_mode(0o600)).unwrap();
     let hardlink = tmp.path().join("hardlink.toml");
     fs::hard_link(&cfg, &hardlink).unwrap();
