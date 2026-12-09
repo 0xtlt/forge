@@ -31,8 +31,10 @@ struct Cx<'a> {
     f: &'a mut Function,
     out: &'a mut Vec<Inst>,
     decls: &'a ModuleDecls,
-    /// `memcmp` calls whose result is only compared with zero.
+    /// `memcmp` calls whose result is only compared with zero for (in)equality.
     memcmp_eq: &'a [Inst],
+    /// `memcmp` calls whose result is only compared with zero (any order).
+    memcmp_sign: &'a [Inst],
     uses: &'a mut [u32],
 }
 
@@ -106,6 +108,7 @@ struct CombineScratch {
     out: Vec<Inst>,
     uses: Vec<u32>,
     memcmp_eq: Vec<Inst>,
+    memcmp_sign: Vec<Inst>,
     memcmp_calls: Vec<(Value, Inst, bool)>,
 }
 
@@ -150,6 +153,7 @@ fn combine_inner(f: &mut Function, decls: &ModuleDecls, run_vecload: bool) -> bo
         sc.uses.clear();
         sc.uses.resize(f.values.len(), 0);
         sc.memcmp_eq.clear();
+        sc.memcmp_sign.clear();
         sc.memcmp_calls.clear();
         macro_rules! bump {
             ($v:expr) => {{
@@ -348,12 +352,12 @@ fn combine_inner(f: &mut Function, decls: &ModuleDecls, run_vecload: bool) -> bo
         scan_uses(f, &mut sc, false, false, &mut d1, &mut d2, &mut d3, &mut d4, &mut d5);
     }
     if !sc.memcmp_calls.is_empty() {
-        finish_memcmp_eq_only(f, &mut sc.memcmp_calls, &mut sc.memcmp_eq);
+        finish_memcmp_use_sets(f, &mut sc.memcmp_calls, &mut sc.memcmp_eq, &mut sc.memcmp_sign);
     }
     // Operands only need resolving once something has been replaced (passes
     // leave no aliased operands behind).
     let mut alias_bloom = 0u64;
-    let CombineScratch { mut out, mut uses, memcmp_eq, memcmp_calls } = sc;
+    let CombineScratch { mut out, mut uses, memcmp_eq, memcmp_sign, memcmp_calls } = sc;
     for &b in order {
         let mut old = std::mem::take(&mut f.blocks[b.index()].insts);
         let mut dirty_out = false;
@@ -412,7 +416,7 @@ fn combine_inner(f: &mut Function, decls: &ModuleDecls, run_vecload: bool) -> bo
             loop {
                 let prev_len = out.len();
                 let act = {
-                    let mut c = Cx { f, out: &mut out, decls, memcmp_eq: &memcmp_eq, uses: &mut uses };
+                    let mut c = Cx { f, out: &mut out, decls, memcmp_eq: &memcmp_eq, memcmp_sign: &memcmp_sign, uses: &mut uses };
                     simplify(&mut c, inst)
                 };
                 if !dirty_out && (out.len() != prev_len || !matches!(act, Act::Keep)) {
@@ -479,8 +483,12 @@ fn combine_inner(f: &mut Function, decls: &ModuleDecls, run_vecload: bool) -> bo
             out = Vec::new();
         }
     }
-    if uses.capacity() <= 1 << 16 && memcmp_eq.capacity() <= 1 << 16 && memcmp_calls.capacity() <= 1 << 16 {
-        let _ = COMBINE_SCRATCH.try_with(|s| *s.borrow_mut() = CombineScratch { out, uses, memcmp_eq, memcmp_calls });
+    if uses.capacity() <= 1 << 16
+        && memcmp_eq.capacity() <= 1 << 16
+        && memcmp_sign.capacity() <= 1 << 16
+        && memcmp_calls.capacity() <= 1 << 16
+    {
+        let _ = COMBINE_SCRATCH.try_with(|s| *s.borrow_mut() = CombineScratch { out, uses, memcmp_eq, memcmp_sign, memcmp_calls });
     }
     changed
 }
@@ -1537,10 +1545,16 @@ fn simplify_call(c: &mut Cx, inst: Inst, callee: FuncId, args: ValueList) -> Act
     if n == 0 {
         return c.konst(rty, 0).map_or(Act::Keep, Act::Replace);
     }
-    // memcmp's sign carries the ordering: only expand when every use asks
-    // for (in)equality.
+    // memcmp's sign carries the ordering, but not its value: the three-way
+    // form computes the sign (-1, 0 or 1), not memcmp's exact result (the
+    // difference of the first differing bytes), so it may stand in for the
+    // call only where every use reads the result as a sign.
     if !is_bcmp && !c.memcmp_eq.contains(&inst) {
-        return if n <= MAX_MEMCMP_ORDER_INLINE { memcmp_order(c, a, b, n as u32, rty) } else { Act::Keep };
+        return if n <= MAX_MEMCMP_ORDER_INLINE && c.memcmp_sign.contains(&inst) {
+            memcmp_order(c, a, b, n as u32, rty)
+        } else {
+            Act::Keep
+        };
     }
     let n = n as u32;
     let size = [8u32, 4, 2, 1].into_iter().find(|&s| s <= n).unwrap();
@@ -1608,22 +1622,27 @@ fn memcmp_order(c: &mut Cx, a: Value, b: Value, n: u32, rty: Type) -> Act {
     Act::Replace(c.bin(BinaryOp::Isub, gt, lt))
 }
 
-/// Filters `memcmp` calls (collected during the use-count pass) to those whose
-/// result is only used by `icmp eq/ne` against zero or as a branch condition.
-fn finish_memcmp_eq_only(f: &Function, calls: &mut [(Value, Inst, bool)], out: &mut Vec<Inst>) {
+/// Filters `memcmp` calls (collected during the use-count pass) into those
+/// whose result is only used by `icmp eq/ne` against zero or as a branch
+/// condition (`eq`), and those whose every use reads at most its sign, an
+/// `icmp` against zero (`sign`: the three-way expansion returns -1, 0 or 1,
+/// not memcmp's exact result).
+fn finish_memcmp_use_sets(f: &Function, calls: &mut [(Value, Inst, bool)], eq: &mut Vec<Inst>, sign: &mut Vec<Inst>) {
     let is_zero = |v: Value| iconst_of(f, v).is_some_and(|(_, k)| k == 0);
+    let mut sign_ok = vec![true; calls.len()];
     for (_, i) in f.layout_insts() {
-        let ok_use = match *f.inst(i) {
-            InstData::Icmp { cc: IntCC::Eq | IntCC::Ne, args: [x, y] } => {
-                if is_zero(y) { Some(f.resolve(x)) } else if is_zero(x) { Some(f.resolve(y)) } else { None }
+        let (ok_use, sign_use) = match *f.inst(i) {
+            InstData::Icmp { cc, args: [x, y] } => {
+                let zero_side = if is_zero(y) { Some(f.resolve(x)) } else if is_zero(x) { Some(f.resolve(y)) } else { None };
+                (matches!(cc, IntCC::Eq | IntCC::Ne).then_some(zero_side).flatten(), zero_side)
             }
             // Branch on truthiness (`brif (icmp ne r, 0)` is folded to this).
             InstData::Brif { cond, then_dest, else_dest } => {
                 let c = f.resolve(cond);
                 let in_args = [then_dest, else_dest].iter().any(|d| f.list(d.args).iter().any(|&a| f.resolve(a) == c));
-                (!in_args).then_some(c)
+                ((!in_args).then_some(c), None)
             }
-            _ => None,
+            _ => (None, None),
         };
         f.for_each_arg(i, |v| {
             let v = f.resolve(v);
@@ -1632,9 +1651,15 @@ fn finish_memcmp_eq_only(f: &Function, calls: &mut [(Value, Inst, bool)], out: &
                     c.2 = false;
                 }
             }
+            if Some(v) != sign_use {
+                for (k, _) in calls.iter().enumerate().filter(|(_, c)| c.0 == v) {
+                    sign_ok[k] = false;
+                }
+            }
         });
     }
-    out.extend(calls.iter().filter(|c| c.2).map(|c| c.1));
+    eq.extend(calls.iter().filter(|c| c.2).map(|c| c.1));
+    sign.extend(calls.iter().zip(&sign_ok).filter(|&(_, &ok)| ok).map(|(c, _)| c.1));
 }
 
 /// Constant-length memory operations up to this size become loads/stores.

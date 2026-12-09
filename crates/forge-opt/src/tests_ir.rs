@@ -3358,6 +3358,37 @@ block0:
 }
 
 #[test]
+fn memcmp_value_use_keeps_the_call() {
+    // The three-way expansion of a memcmp computes its sign (-1, 0 or 1);
+    // memcmp returns the difference of the first differing bytes. A use
+    // that reads the value (an addition here) keeps the call.
+    let src = r#"
+decl @memcmp(i64, i64, i64) -> i32 import
+func @exact(i64, i64) -> i32 export {
+  ss0 = slot 8 align 8
+  ss1 = slot 8 align 8
+block0(a: i64, b: i64):
+  p = stack_addr ss0
+  q = stack_addr ss1
+  store a, p
+  store b, q
+  n = iconst.i64 4
+  r = call @memcmp(p, q, n)
+  one = iconst.i32 1
+  v = iadd r, one
+  return v
+}
+"#;
+    let runs = [
+        ("exact", vec![Val::u64(2), Val::u64(0)]),
+        ("exact", vec![Val::u64(0), Val::u64(2)]),
+        ("exact", vec![Val::u64(7), Val::u64(7)]),
+    ];
+    let m = opt(src, OptLevel::O2, &runs);
+    assert_has(&text(&m, "exact"), "call @memcmp");
+}
+
+#[test]
 fn eqprop_uses_switch_cases() {
     // match tag { 3 => tag * 10, _ => 0 }  ->  case 3 returns 30.
     let src = r#"
