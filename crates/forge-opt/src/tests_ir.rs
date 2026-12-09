@@ -14003,3 +14003,37 @@ fn heap_promoted_survives_the_opt_pipeline_text() {
     assert_eq!(back.heap_promoted, f.heap_promoted);
     assert!(!back.pre_opt);
 }
+
+#[test]
+fn heap2stack_keeps_volatile_accesses() {
+    let src = r#"
+decl @__rust_alloc(i64, i64) -> i64 import
+decl @__rust_dealloc(i64, i64, i64) import
+func @volatile_store(i64) export {
+block0(v0: i64):
+  v1 = iconst.i64 8
+  v2 = iconst.i64 8
+  v3 = call @__rust_alloc(v1, v2)
+  store volatile v0, v3
+  call @__rust_dealloc(v3, v1, v2)
+  return
+}
+func @volatile_load(i64) -> i64 export {
+block0(v0: i64):
+  v1 = iconst.i64 8
+  v2 = iconst.i64 8
+  v3 = call @__rust_alloc(v1, v2)
+  store v0, v3
+  v4 = load.i64 volatile v3
+  call @__rust_dealloc(v3, v1, v2)
+  return v4
+}
+"#;
+    let m = passes(src, &["heap2stack"]);
+    let t = text(&m, "volatile_store");
+    assert_has(&t, "store volatile");
+    assert_has(&t, "call @__rust_alloc");
+    let t = text(&m, "volatile_load");
+    assert_has(&t, "load.i64 volatile");
+    assert_has(&t, "call @__rust_alloc");
+}
