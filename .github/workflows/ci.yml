@@ -73,6 +73,13 @@ jobs:
           TARGET: ${{ matrix.target }}
         run: tests/run_x86_sha512.sh
 
+      - name: Test x86-64 SM3/SM4 on Linux x86-64
+        if: matrix.target == 'x86_64-unknown-linux-gnu'
+        env:
+          PLUGIN: ${{ github.workspace }}/target-plugin/release/${{ matrix.plugin }}
+          TARGET: ${{ matrix.target }}
+        run: tests/run_x86_sm3_sm4.sh
+
       - name: Test x86-64 CPUID, AES-NI, SHA-NI, and CRC32C on Linux x86-64
         if: matrix.target == 'x86_64-unknown-linux-gnu'
         env:
