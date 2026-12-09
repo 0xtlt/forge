@@ -412,7 +412,13 @@ impl<'m> Interpreter<'m> {
         let ret_ptr = |v: u64| vec![Val::u64(v)];
         match name {
             "malloc" => return self.mem.malloc(arg(0)).map(ret_ptr),
-            "calloc" => return self.mem.malloc(arg(0).wrapping_mul(arg(1))).map(ret_ptr),
+            "calloc" => {
+                // libc returns a null pointer when count * size overflows.
+                let Some(size) = arg(0).checked_mul(arg(1)) else {
+                    return Ok(ret_ptr(0));
+                };
+                return self.mem.malloc(size).map(ret_ptr);
+            }
             "realloc" => {
                 let old = arg(0);
                 let new = self.mem.malloc(arg(1))?;

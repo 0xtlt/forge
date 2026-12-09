@@ -77,6 +77,28 @@ fn oversized_allocation_returns_a_trap() {
 }
 
 #[test]
+fn calloc_rejects_a_count_size_overflow() {
+    let src = "decl @calloc(i64, i64) -> i64 import";
+    let m = parse_module(src).unwrap();
+    verify_module(&m).unwrap();
+    let mut it = Interpreter::new(&m);
+    // The product wraps to 0 in u64; libc's calloc returns NULL on an overflow.
+    let r = it.call("calloc", &[Val::i64(1 << 32), Val::i64(1 << 32)]).unwrap();
+    assert_eq!(r.len(), 1);
+    assert_eq!(r[0].bits, 0);
+    assert!(it.mem.heap.is_empty());
+    assert!(it.mem.heap_sizes.is_empty());
+    // u64::MAX * 2 overflows too: NULL, not a trap.
+    let r = it.call("calloc", &[Val::i64(-1), Val::i64(2)]).unwrap();
+    assert_eq!(r[0].bits, 0);
+    // A product that fits still allocates zeroed memory.
+    let r = it.call("calloc", &[Val::i64(4), Val::i64(8)]).unwrap();
+    let addr = r[0].bits as u64;
+    assert_ne!(addr, 0);
+    assert_eq!(it.mem.slice(addr, 32).unwrap(), &[0u8; 32][..]);
+}
+
+#[test]
 fn semantics_edge_cases() {
     use eval::*;
     use forge_ir::{BinaryOp::*, Type::*, UnaryOp::*};
