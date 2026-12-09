@@ -928,7 +928,12 @@ fn eh_frame<'a>(
         let len = (data.len() - start - 4) as u32;
         data[start..start + 4].copy_from_slice(&len.to_le_bytes());
     }
-    let sec = obj.add_section(Vec::new(), b".eh_frame".to_vec(), SectionKind::ReadOnlyData);
+    // The x86-64 psABI types `.eh_frame` as `SHT_X86_64_UNWIND` (as LLVM and
+    // `object`'s own `StandardSection::EhFrame` do); GNU as still uses
+    // `SHT_PROGBITS`, and AArch64 has no such type, so it keeps that.
+    let kind = if x86 { SectionKind::Elf(elf::SHT_X86_64_UNWIND) } else { SectionKind::ReadOnlyData };
+    let sec = obj.add_section(Vec::new(), b".eh_frame".to_vec(), kind);
+    obj.section_mut(sec).flags = object::SectionFlags::Elf { sh_flags: u64::from(elf::SHF_ALLOC) };
     obj.set_section_data(sec, data, 8);
     let prel32 = RelocationFlags::Elf { r_type: if x86 { elf::R_X86_64_PC32 } else { elf::R_AARCH64_PREL32 } };
     let abs64 = RelocationFlags::Elf { r_type: if x86 { elf::R_X86_64_64 } else { elf::R_AARCH64_ABS64 } };
@@ -1600,6 +1605,28 @@ data @cells local data align 8 = "\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\
         assert!(strip(&fdes[1].2).is_empty());
         // w: stp x29, x30, [sp, #-16]! / mov x29, sp
         assert_eq!(strip(&fdes[2].2), [0x41, 0x0e, 16, 0x9d, 2, 0x9e, 1, 0x41, 0x0c, 29, 16]);
+    }
+
+    /// The x86-64 psABI types `.eh_frame` as `SHT_X86_64_UNWIND` (LLVM does
+    /// the same); AArch64 has no such type and keeps `SHT_PROGBITS`.
+    #[test]
+    fn eh_frame_has_the_target_unwind_type() {
+        let e = object::Endianness::Little;
+        let m = forge_ir::parse::parse_module("func @f() export {\nblock0:\n  return\n}\n").unwrap();
+        for (target, x86) in [("x86_64-unknown-linux-gnu", true), ("aarch64-unknown-linux-gnu", false)] {
+            let triple = Triple::parse(target).unwrap();
+            let body = if x86 { vec![0xC3] } else { code(&[0xD65F_03C0]) };
+            let funcs = [(m.decls.func_by_name("f").unwrap(), CompiledFunction { code: body, align: 4, ..Default::default() })];
+            let bytes = write(&triple, &m.decls, &funcs, &ObjectOptions { unwind_info: true, ..Default::default() }).unwrap();
+            let obj = ElfFile64::<object::Endianness>::parse(&*bytes).unwrap();
+            let hdr = obj.section_by_name(".eh_frame").unwrap().elf_section_header();
+            let want = if x86 { elf::SHT_X86_64_UNWIND } else { elf::SHT_PROGBITS };
+            assert_eq!(hdr.sh_type(e), want, "{target}");
+            assert_eq!(hdr.sh_flags(e), u64::from(elf::SHF_ALLOC), "{target}");
+            assert_eq!(hdr.sh_addralign(e), 8, "{target}");
+            assert_eq!(hdr.sh_link(e), 0, "{target}");
+            assert_eq!(hdr.sh_info(e), 0, "{target}");
+        }
     }
 
     /// A function with landing pads: LSDA section, "zPLR" CIE, personality slot.
