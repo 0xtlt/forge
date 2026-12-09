@@ -639,8 +639,10 @@ pub fn referenced_names(src: &str, into: &mut HashMap<String, usize>) {
         // (Not a turbofish `f::<T>`, a method `.f::<T>`, or a keyword.)
         if b.get(after..after + 2) == Some(b"::") && b.get(skip_ws(after + 2)) != Some(&b'<') && !KEYWORDS.contains(&word) {
             let before = back_ws(i);
-            let root = if before >= 1 && b[before - 1] == b'.' {
-                false
+            // A `.` on an earlier line (`//! Keys.`) or a `..` range (`0..num_cpus::get()`)
+            // is not a field/method access; a single `.` on the same line still is.
+            let root = if before >= 1 && b[before - 1] == b'.' && !b[before..i].contains(&b'\n') {
+                before >= 2 && b[before - 2] == b'.'
             } else if before >= 2 && &b[before - 2..before] == b"::" {
                 let p = back_ws(before - 2);
                 p == 0 || !(is_ident(b[p - 1]) || matches!(b[p - 1], b'>' | b')'))
@@ -1451,6 +1453,21 @@ async fn main() {
 }
 "#;
         assert_eq!(names(src), set(&["anyhow", "humantime_serde", "itertools", "libc", "log", "once_cell", "rand", "regex", "serde", "std", "tokio"]));
+    }
+
+    #[test]
+    fn a_path_after_a_line_break_or_a_range_is_a_root() {
+        // A doc sentence ends with `.` on its own line: `bitflags` is a crate
+        // root, not a method of `Keys`.
+        assert_eq!(names("//! Keys.\n\nbitflags::bitflags! {}\n"), set(&["bitflags"]));
+        // `0..num_cpus::get()` and `0..=num_cpus::get()` are ranges, not field accesses.
+        assert_eq!(names("for _ in 0..num_cpus::get() {}\n"), set(&["num_cpus"]));
+        assert_eq!(names("for _ in 0..=num_cpus::get() {}\n"), set(&["num_cpus"]));
+        // A single `.` is still a method access.
+        assert_eq!(names("foo.bar::baz();\n"), set(&[]));
+        // A path split across lines at `::` still treats only the first segment as root.
+        assert_eq!(names("foo\n::bar::baz();\n"), set(&["foo"]));
+        assert_eq!(names("a::\n inner::f();\n"), set(&["a"]));
     }
 
     #[test]
