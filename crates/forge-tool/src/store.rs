@@ -537,6 +537,7 @@ fn is_exdev(_err: &io::Error) -> bool {
     false
 }
 
+#[cfg(any(unix, test))]
 fn clone_or_copy_with(
     src: &Path,
     dst: &Path,
