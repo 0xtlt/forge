@@ -119,7 +119,7 @@ block0(v0: i64):
     assert_not(&t, "memcpy");
     assert_not(&t, "stack_addr");
     assert_not(&t, "slot");
-    assert_has(&t, "load.i64 notrap aligned v0+8");
+    assert_has(&t, "load.i64 notrap v0+8");
     assert_eq!(count(&t, "load"), 1, "{t}");
 }
 
