@@ -120,6 +120,17 @@ case "$UI_MODE" in
         ;;
 esac
 
+case "$TEST_TIMEOUT" in
+    ''|*[!0-9]*)
+        printf 'error: --timeout must be a positive integer (got %s)\n' "$TEST_TIMEOUT" >&2
+        exit 2
+        ;;
+    0)
+        printf 'error: --timeout must be a positive integer (got %s)\n' "$TEST_TIMEOUT" >&2
+        exit 2
+        ;;
+esac
+
 if [ -z "$JOBS" ]; then
     if command -v nproc >/dev/null 2>&1; then
         JOBS=$(nproc)
@@ -129,6 +140,13 @@ if [ -z "$JOBS" ]; then
         JOBS=4
     fi
 fi
+
+case "$JOBS" in
+    ''|*[!0-9]*|0)
+        printf 'error: --jobs must be a positive integer (got %s)\n' "$JOBS" >&2
+        exit 2
+        ;;
+esac
 
 UNAME_S=$(uname -s)
 if [ "$UNAME_S" = "Darwin" ]; then
@@ -181,7 +199,19 @@ RUSTC_COMMIT=$(printf '%s\n' "$RUSTC_VV" | sed -n 's/^commit-hash: //p')
 RUSTC_RELEASE=$(printf '%s\n' "$RUSTC_VV" | sed -n 's/^release: //p')
 ORIG_SYSROOT=$("$RUSTC_BIN" "+$TOOLCHAIN" --print sysroot)
 RUST_SRC_LIB="$ORIG_SYSROOT/lib/rustlib/src/rust/library"
-TARGET_ENV=$(printf '%s' "$TARGET" | tr 'a-z-' 'A-Z_')
+US=$(printf '\037')
+
+encode_rustflags() {
+    _encoded=""
+    for _flag in "$@"; do
+        if [ -z "$_encoded" ]; then
+            _encoded="$_flag"
+        else
+            _encoded="${_encoded}${US}${_flag}"
+        fi
+    done
+    printf '%s' "$_encoded"
+}
 
 if [ ! -d "$RUST_SRC_LIB" ]; then
     printf 'error: rust-src component not installed at %s\n' "$RUST_SRC_LIB" >&2
@@ -220,7 +250,9 @@ cleanup() {
             "$WORKDIR/ui-build-default" "$WORKDIR/ui-build-static"
     fi
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 printf 'Forge official rustc test suite runner\n'
 printf '  toolchain : %s (%s, %s)\n' "$TOOLCHAIN" "$RUSTC_RELEASE" "$RUSTC_COMMIT"
@@ -247,13 +279,22 @@ import sys
 path = sys.argv[1]
 with open(path, "r", encoding="utf-8") as f:
     text = f.read()
-text = text.replace('crate-type = ["dylib", "rlib"]', 'crate-type = ["rlib"]')
+old = 'crate-type = ["dylib", "rlib"]'
+new = 'crate-type = ["rlib"]'
+if old not in text:
+    sys.stderr.write(f"error: expected {old!r} in {path}\n")
+    sys.exit(1)
+text = text.replace(old, new, 1)
 with open(path, "w", encoding="utf-8") as f:
     f.write(text)
 PY
 
-    COMMON_STD_FLAGS="-Zcodegen-backend=$PLUGIN_PATH --cap-lints=allow -Zforce-unstable-if-unmarked --cfg backtrace_in_libstd"
-    env "CARGO_TARGET_${TARGET_ENV}_RUSTFLAGS=$COMMON_STD_FLAGS" \
+    COMMON_STD_FLAGS=$(encode_rustflags \
+        "-Zcodegen-backend=$PLUGIN_PATH" \
+        "--cap-lints=allow" \
+        "-Zforce-unstable-if-unmarked" \
+        "--cfg" "backtrace_in_libstd")
+    CARGO_ENCODED_RUSTFLAGS="$COMMON_STD_FLAGS" \
         "$CARGO_BIN" "+$TOOLCHAIN" build --release --locked \
         --manifest-path "$LIBSRC_COPY/Cargo.toml" \
         -p sysroot --features panic-unwind,backtrace \
@@ -275,9 +316,12 @@ run_core() {
     ensure_forge_sysroot
     printf '\n==> Running official libcore tests (coretests + corebenches)...\n'
     LOG="$LOGS_DIR/core.log"
-    FLAGS="--sysroot=$FORGE_SYSROOT -Zcodegen-backend=$PLUGIN_PATH --cap-lints=allow"
+    FLAGS=$(encode_rustflags \
+        "--sysroot=$FORGE_SYSROOT" \
+        "-Zcodegen-backend=$PLUGIN_PATH" \
+        "--cap-lints=allow")
     set +e
-    env "CARGO_TARGET_${TARGET_ENV}_RUSTFLAGS=$FLAGS" \
+    CARGO_ENCODED_RUSTFLAGS="$FLAGS" \
         "$CARGO_BIN" "+$TOOLCHAIN" test --release --locked \
         --manifest-path "$LIBSRC_COPY/Cargo.toml" \
         -p coretests --tests \
@@ -296,9 +340,12 @@ run_alloc() {
     ensure_forge_sysroot
     printf '\n==> Running official liballoc tests (alloctests + allocbenches)...\n'
     LOG="$LOGS_DIR/alloc.log"
-    FLAGS="--sysroot=$FORGE_SYSROOT -Zcodegen-backend=$PLUGIN_PATH --cap-lints=allow"
+    FLAGS=$(encode_rustflags \
+        "--sysroot=$FORGE_SYSROOT" \
+        "-Zcodegen-backend=$PLUGIN_PATH" \
+        "--cap-lints=allow")
     set +e
-    env "CARGO_TARGET_${TARGET_ENV}_RUSTFLAGS=$FLAGS" \
+    CARGO_ENCODED_RUSTFLAGS="$FLAGS" \
         "$CARGO_BIN" "+$TOOLCHAIN" test --release --locked \
         --manifest-path "$LIBSRC_COPY/Cargo.toml" \
         -p alloctests --lib --tests \
@@ -317,9 +364,14 @@ run_std() {
     ensure_forge_sysroot
     printf '\n==> Running official libstd tests (std unit + integration + stdbenches)...\n'
     LOG="$LOGS_DIR/std.log"
-    FLAGS="--sysroot=$FORGE_SYSROOT -Zcodegen-backend=$PLUGIN_PATH --cap-lints=allow -Zforce-unstable-if-unmarked --cfg backtrace_in_libstd"
+    FLAGS=$(encode_rustflags \
+        "--sysroot=$FORGE_SYSROOT" \
+        "-Zcodegen-backend=$PLUGIN_PATH" \
+        "--cap-lints=allow" \
+        "-Zforce-unstable-if-unmarked" \
+        "--cfg" "backtrace_in_libstd")
     set +e
-    env "CARGO_TARGET_${TARGET_ENV}_RUSTFLAGS=$FLAGS" \
+    CARGO_ENCODED_RUSTFLAGS="$FLAGS" \
         "$CARGO_BIN" "+$TOOLCHAIN" test --release --locked \
         --manifest-path "$LIBSRC_COPY/Cargo.toml" \
         -p std --lib --tests \

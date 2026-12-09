@@ -4,7 +4,7 @@ Forge is tested directly against the upstream Rust standard library suites (`cor
 
 ## Baseline measurements
 
-Measured on **2026-12-09** against Forge `56f29b7` (`origin/main`) with `librustc_codegen_forge.so` (release build):
+Measured on **2026-12-09** against Forge commit `56f29b7` with `librustc_codegen_forge.so` (release build):
 
 - **Toolchain:** `nightly-2026-11-13` (`rustc 1.102.0-nightly`, commit `8eb778d04094d3af4b26580cab327e0413eb1e02`, `2026-11-12`)
 - **Host / target:** `x86_64-unknown-linux-gnu` (16-core AMD Ryzen, Ubuntu 24.04 container, `CC=clang`)
@@ -39,7 +39,9 @@ Run with unmodified upstream `compiletest` built from commit `8eb778d04`, 16 par
 | Forge (`-C prefer-dynamic=no`, static `std`) | 21,474 | 662 | 818 | 22,136 | **97.01%** | 4,297 / 4,809 (89.35%) | 80 s |
 | Forge (LLVM-passing tests passing in default **or** static mode) | 21,837 | 261 | — | 22,098 | **98.82%** | 4,627 / 4,805 (96.30%) | — |
 
-Per-mode breakdown of the 22,954 `tests/ui` tests:
+The LLVM baseline row, the combined default-or-static row, and the cross-mode overlap analysis below come from a separate baseline comparison run alongside `tests/run_rustc_suite.sh --suite ui --ui-mode both`.
+
+Per-mode breakdown of the 22,136 executed `tests/ui` tests (22,954 total minus 818 ignored):
 
 | UI test directive | LLVM baseline | Forge (`default`) | Forge (`static`) |
 |---|---:|---:|---:|
@@ -49,19 +51,19 @@ Per-mode breakdown of the 22,954 `tests/ui` tests:
 | `build-pass` | 570 / 570 (100.00%) | 532 / 570 (93.33%) | 500 / 570 (87.72%) |
 | `build-fail` | 236 / 245 (96.33%) | 192 / 245 (78.37%) | 185 / 245 (75.51%) |
 | `check-pass` | 4,722 / 4,732 (99.79%) | 4,698 / 4,732 (99.28%) | 4,695 / 4,732 (99.22%) |
-| `check-fail` | 296 / 296 (100.00%) | 290 / 296 (97.97%) | 290 / 296 (97.97%) |
-| `ui` default (`check-fail`) | 12,039 / 12,054 (99.88%) | 12,030 / 12,054 (99.80%) | 12,007 / 12,054 (99.61%) |
+| `check-fail` (explicit directive) | 296 / 296 (100.00%) | 290 / 296 (97.97%) | 290 / 296 (97.97%) |
+| Default UI error tests (implicit `check-fail`) | 12,039 / 12,054 (99.88%) | 12,030 / 12,054 (99.80%) | 12,007 / 12,054 (99.61%) |
 
 #### Root-cause breakdown of `tests/ui` failures
 
 1. **Dynamic `std` allocator shim (`688` tests in `default` mode):** `compiletest` passes `-C prefer-dynamic` by default so UI tests link dynamically against `libstd-*.so`. Under `-C prefer-dynamic`, Forge-compiled objects fail to link heap-allocating tests with `undefined symbol: __rustc::__rdl_alloc` / `__rdl_alloc_zeroed`.
 2. **Static-mode auxiliary dylib conflict (`400` tests in `static` mode):** Passing `-C prefer-dynamic=no` resolves the allocator-shim issue for standalone tests (lifting `run-pass` by +313), but `compiletest` still compiles `aux-build` crates as `dylib`s against `libstd.so`, causing rustc to reject mixing dynamic and static `std` (`cannot satisfy dependencies so std only shows up once`). 44 tests hit both `#1` in default mode and `#2` in static mode.
-3. **Remaining `217` non-harness failures across both modes** (excluding the 44 `#1`+`#2` overlap and the 38 standalone-harness failures that also fail on LLVM):
+3. **Remaining `217` non-harness failures across both modes** (excluding the 44 `#1`+`#2` overlap and the 38 tests that also fail on LLVM):
    - **61** — LLVM-specific sanitizer / CFI / kCFI / Control Flow Guard target-modifier tests (`allow-partial-mitigations/`, `target_modifiers/`).
    - **33** — Diagnostic differences (`stderr` mismatches or expected LLVM-backend compile errors not emitted, e.g. `asm/x86_64/type-check-3.rs`, `duplicate/dupe-symbols-7.rs`).
    - **28** — Externally implementable items (`tests/ui/eii/`) symbol linkage / version-script errors.
    - **22** — Unsupported SIMD widths/intrinsics (`4-byte SIMD vectors`, `simd_gather`) and invalid-monomorphization SIMD tests.
-   - **18** — Runtime execution failures across all 4,805 compiled+executed tests (zero `SIGSEGV`, zero `SIGILL`, zero timeouts):
+   - **18** — Runtime execution failures across all 4,235 executed tests (4,805 codegen+exec tests including 570 `build-pass`; zero `SIGSEGV`, zero `SIGILL`, zero timeouts):
      - **12** in `tests/ui/codegen/equal-pointers-unequal/*` (LLVM pointer-provenance optimization tests).
      - **1** `SIGABRT` stack overflow in `tests/ui/explicit-tail-calls/recursion-etc.rs` (unstable guaranteed tail-call elimination).
      - **5** individual runtime assertion/panic mismatches: `asm/x86_64/may_unwind.rs`, `attributes/fn-align-dyn.rs`, `lto/thin-lto-inlines2.rs`, `mir/mir_raw_fat_ptr.rs`, `statics/const_generics.rs#opt`.
