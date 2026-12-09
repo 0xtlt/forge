@@ -2136,7 +2136,8 @@ pub fn level1_key(
                 for file in mentioned_files(arg, Path::new(cwd)) {
                     hash_inputs(&mut h, file_sha(&file));
                 }
-                if !linker {
+                // Search directories and response files only reach the linker.
+                if !linker || !inv.is_link() {
                     return;
                 }
                 let mut handle_token = |piece: &str| {
@@ -2165,7 +2166,11 @@ pub fn level1_key(
                     {
                         let rsp = unquote(rsp);
                         if !rsp.is_empty() {
-                            if let Some(sha) = file_sha(&Path::new(cwd).join(rsp)) {
+                            // Not `@/dev/stdin` or a FIFO, whose reader could wait forever.
+                            let rsp = Path::new(cwd).join(rsp);
+                            if rsp.is_file()
+                                && let Some(sha) = file_sha(&rsp)
+                            {
                                 h.field(sha);
                             }
                             hash_inputs(&mut h, None);
@@ -6935,7 +6940,7 @@ mod tests {
         let dir = f.dir.join("ext-libs");
         fs::create_dir(&dir).unwrap();
         let archive = dir.join("libext.a");
-        let base: Vec<String> = args(&f.cmdline());
+        let base: Vec<String> = args(&f.cmdline().replace("--crate-type lib", "--crate-type bin"));
         let d = dir.display().to_string();
         let forms: Vec<Vec<String>> = vec![
             vec!["-C".into(), format!("link-arg=-L{d}")],
@@ -6959,12 +6964,16 @@ mod tests {
             fs::write(&archive, b"plain").unwrap();
             assert_eq!(key().2, Some("untracked build input"), "{extra:?}");
         }
+        // A library does not link: the directory cannot make it uncacheable.
+        let argv: Vec<String> = args(&f.cmdline()).into_iter().chain(["-C".into(), format!("link-arg=-L{d}")]).collect();
+        let inv = Invocation::parse(argv.iter().map(String::as_str)).unwrap();
+        assert_eq!(level1_key(&f.ctx, &inv, f.dir.to_str().unwrap(), &f.paths, &f.env, &[], true).2, None);
     }
 
     #[test]
     fn linker_response_files_invalidate_keys_while_dyld_tokens_stay_cacheable() {
         let f = Fixture::new("linker-rsp");
-        let base = args(&f.cmdline());
+        let base = args(&f.cmdline().replace("--crate-type lib", "--crate-type bin"));
         let rsp = f.dir.join("link.rsp");
         for extra in [
             vec!["-C", "link-arg=@link.rsp"],
