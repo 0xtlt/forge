@@ -166,15 +166,31 @@ fn parse_dep(key: &str, item: &toml_edit::Item, kind: Kind, target: Option<&str>
     if let Some(v) = s("version") {
         dep.req = Some(v);
     }
+    // The source: a path or git checkout, or a registry. Cargo reserves
+    // `crates-io` for the default registry and accepts its index URLs, so
+    // naming either explicitly is still crates.io, not an alternative.
     if let Some(p) = s("path") {
         dep.source = Source::Path;
         dep.path = Some(workspace_path(base, Path::new(&p)));
     } else if t.get("git").is_some() {
         dep.source = Source::Git;
-    } else if t.get("registry").is_some() || t.get("registry-index").is_some() {
+    } else if let Some(name) = s("registry")
+        && name != "crates-io"
+    {
+        dep.source = Source::OtherRegistry;
+    } else if let Some(url) = s("registry-index")
+        && !is_crates_io_index(&url)
+    {
         dep.source = Source::OtherRegistry;
     }
     dep
+}
+
+/// Whether a `registry-index` URL is crates.io's: the git index or the
+/// sparse one (Cargo accepts either, with or without `sparse+`).
+fn is_crates_io_index(url: &str) -> bool {
+    let url = url.strip_prefix("sparse+").unwrap_or(url).trim_end_matches('/');
+    url == "https://github.com/rust-lang/crates.io-index" || url == "https://index.crates.io"
 }
 
 fn dep_tables(doc: &toml_edit::Document<String>) -> Vec<(Kind, Option<String>, &dyn toml_edit::TableLike)> {
@@ -1768,5 +1784,34 @@ serde = { workspace = true }
             std::os::unix::fs::symlink(dir.path().join("tools/x"), dir.path().join("crates/linked")).unwrap();
             assert_eq!(rel(glob(dir.path(), "crates/*")), ["crates/a", "crates/b", "crates/bb", "crates/linked"]);
         }
+    }
+
+    #[test]
+    fn an_explicit_crates_io_registry_is_the_default_one() {
+        let dir = crate::private_tmp::PrivateDir::new("explicit-crates-io").unwrap();
+        fs::write(
+            dir.path().join("Cargo.toml"),
+            r#"[package]
+name = "app"
+version = "0.1.0"
+
+[dependencies]
+by-name = { version = "1", registry = "crates-io" }
+by-index = { version = "1", registry-index = "https://github.com/rust-lang/crates.io-index" }
+by-sparse = { version = "1", registry-index = "sparse+https://index.crates.io/" }
+mirror = { version = "1", registry = "my-mirror" }
+other = { version = "1", registry-index = "https://example.com/index" }
+"#,
+        )
+        .unwrap();
+        let pkg = load_package(&dir.path().join("Cargo.toml"), None).unwrap();
+        let source = |key: &str| pkg.deps.iter().find(|d| d.key == key).unwrap().source.clone();
+        // Cargo reserves `crates-io` for the default registry and accepts its
+        // index URLs, so none of these is an alternative registry.
+        assert_eq!(source("by-name"), Source::Registry);
+        assert_eq!(source("by-index"), Source::Registry);
+        assert_eq!(source("by-sparse"), Source::Registry);
+        assert_eq!(source("mirror"), Source::OtherRegistry);
+        assert_eq!(source("other"), Source::OtherRegistry);
     }
 }
