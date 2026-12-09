@@ -154,7 +154,7 @@ Every other Cargo command works too (`forge run`, `forge clippy`, `forge doc`, `
 ## Why Forge?
 
 - **Native Rust backend, no libLLVM.** Forge lowers rustc's MIR to its own SSA IR, optimizes it, and emits AArch64, x86-64 and WebAssembly machine code directly. The plugin links 0 MB of `libLLVM`.
-- **Shared copy-on-write store.** A crate compiled once is reused by every checkout that needs the same build, as a copy-on-write clone on macOS APFS, Linux filesystems with reflink support and Windows Dev Drives (ReFS), and a plain copy elsewhere. On `synbench`, a second git worktree builds in **0.17 s** where Cargo takes 7.11 s (**42× faster**). On `realworld`, warm one-line edits are **2.2× faster** (0.25 s) and no-op rebuilds take **34 ms**.
+- **Shared copy-on-write store.** A crate compiled once is reused by every checkout that needs the same build, as a copy-on-write clone on macOS APFS, Linux filesystems with reflink support and Windows Dev Drives (ReFS), and a plain copy elsewhere. An optional S3-compatible remote cache (AWS S3, Cloudflare R2, MinIO, Tigris, Garage, and others — embedded via `rustls` backed by `aws-lc-rs` and statically linked `zstd`, with zero system `curl` or `openssl-sys` runtime dependency) can layer behind the local store for teams and CI. On `synbench`, a second git worktree builds in **0.17 s** where Cargo takes 7.11 s (**42× faster**). On `realworld`, warm one-line edits are **2.2× faster** (0.25 s) and no-op rebuilds take **34 ms**.
 - **Smaller, faster binaries.** Compared with rustc + LLVM 23.1.5: **−20% to −52%** binary size and **−21% to −28%** run time on the headline benchmarks. Forge has also compiled `rustc` itself: **72 s** to build and link, an **89 MB** binary (LLVM: 232 MB).
 - **Native hosts.** macOS on Apple Silicon, and on Intel from source (no prebuilt release). Linux on arm64 and x86-64 (glibc). Windows x64 is experimental (`FORGE_EXPERIMENTAL_WINDOWS=1`).
 - **18 targets out of the box, plus 2 experimental.** macOS, static `linux-musl` (cross-linked with the bundled `rust-lld`, nothing to install), Linux glibc, iOS, tvOS, watchOS, visionOS, Mac Catalyst, Android, `wasm32-unknown-unknown` and `wasm32-wasip1`. Windows MSVC and GNU need `FORGE_EXPERIMENTAL_WINDOWS=1`. See [Cross-compilation](docs/cross-compilation.md).
@@ -175,7 +175,7 @@ These ship inside the one `forge` binary, so there is nothing else to install or
 | [`forge audit`](docs/cli.md#forge-audit) | Checks against RustSec advisories, checks licenses, writes a CycloneDX / SPDX SBOM | `cargo-audit`, `cargo-deny` |
 | [`forge unused`](docs/cli.md#forge-unused) / [`outdated`](docs/cli.md#forge-outdated) | Finds unused dependencies and newer releases on crates.io | `cargo-machete`, `cargo-outdated` |
 | [`forge dist`](docs/cli.md#forge-dist) / [`cross`](docs/cli.md#forge-cross) | Builds reproducible release archives with `SHA256SUMS` for many targets in one command | `cargo-dist`, `cross` |
-| [`forge store`](docs/cli.md#forge-store) `verify` / `gc` | Rehashes and quarantines damaged store entries, and prunes old ones | — |
+| [`forge store`](docs/cli.md#forge-store) `verify` / `gc` / `s3 check` | Rehashes and quarantines damaged store entries, prunes old ones, and checks S3 remote cache connectivity | `sccache` |
 | [`forge du`](docs/cli.md#forge-du) | Shows how much disk space a `target/` really uses, counting shared clones once | — |
 | [`forge doctor`](docs/cli.md#forge-doctor) | Checks the installation and says how to fix each problem | — |
 

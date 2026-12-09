@@ -111,6 +111,8 @@ pub struct CargoArgs {
     /// LLVM (also `FORGE_NO_LLVM_FALLBACK=1`).
     pub no_llvm_fallback: bool,
     pub quiet: bool,
+    /// `--offline` or `--frozen` passed to Cargo (also disables remote S3 cache).
+    pub offline: bool,
     pub profile: String,
     pub targets: Vec<String>,
     /// `--power`.
@@ -205,6 +207,9 @@ pub fn parse_cargo_args(args: &[String]) -> CargoArgs {
                 }
                 if a == "-q" || a == "--quiet" {
                     out.quiet = true;
+                }
+                if a == "--offline" || a == "--frozen" {
+                    out.offline = true;
                 }
                 out.cargo.push(a.to_string());
                 out.cargo.extend(args[before..i.min(args.len())].iter().cloned());
@@ -2243,6 +2248,34 @@ fn exdev_note(text: &str) -> Option<String> {
     ))
 }
 
+fn s3_note(text: &str) -> Option<String> {
+    let mut first_reason: Option<&str> = None;
+    let mut count = 0u64;
+    for line in text.lines() {
+        let mut fields = line.split('\t');
+        let (Some("s3-err"), Some(_), Some(_), Some(_), Some(detail), None) =
+            (fields.next(), fields.next(), fields.next(), fields.next(), fields.next(), fields.next())
+        else {
+            continue;
+        };
+        if first_reason.is_none() && !detail.is_empty() {
+            first_reason = Some(detail);
+        }
+        count += 1;
+    }
+    let reason = first_reason?;
+    if count > 1 {
+        let extra = count - 1;
+        Some(format!(
+            "forge: warning: remote S3 cache error ({reason}; +{extra} more); fell back to local compilation"
+        ))
+    } else {
+        Some(format!(
+            "forge: warning: remote S3 cache error ({reason}); fell back to local compilation"
+        ))
+    }
+}
+
 /// What the Forge backend did on `krate`: it panicked, or does not support
 /// something in it yet.
 fn backend_failure(krate: &str, reason: &str) -> String {
@@ -2307,6 +2340,7 @@ fn summarize(text: &str) -> Option<String> {
     let (mut hits, mut hit_bytes, mut hit_ms, mut misses, mut stored) = (0u64, 0u64, 0u64, 0u64, 0u64);
     let (mut cloned, mut hardlinked, mut copied) = (false, false, false);
     let (mut native_hits, mut native_misses) = (0u64, 0u64);
+    let (mut s3_hits, mut s3_puts) = (0u64, 0u64);
     for line in text.lines() {
         let mut fields = line.split('\t');
         let (Some(kind), Some(_), Some(bytes), Some(ms), Some(detail), None) =
@@ -2329,6 +2363,8 @@ fn summarize(text: &str) -> Option<String> {
             }
             "cc-hit" => native_hits += 1,
             "cc-miss" => native_misses += 1,
+            "s3-hit" => s3_hits += 1,
+            "s3-put" => s3_puts += 1,
             _ => {}
         }
     }
@@ -2346,6 +2382,9 @@ fn summarize(text: &str) -> Option<String> {
         s += &format!(" ({} {how}; {:.1} s of rustc skipped)", human(hit_bytes), hit_ms as f64 / 1000.0);
     }
     s += &format!(", {misses} compiled ({stored} added to the store)");
+    if s3_hits + s3_puts > 0 {
+        s += &format!("; remote S3: {s3_hits} hit{}, {s3_puts} uploaded", if s3_hits == 1 { "" } else { "s" });
+    }
     if native_hits + native_misses > 0 {
         s += &format!("; C/C++: {native_hits} objects reused, {native_misses} compiled");
     }
@@ -4200,6 +4239,11 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, install_bins: bool) -> CargoRun
     {
         cmd.env("RUSTUP_TOOLCHAIN", name);
     }
+    if parsed.offline || offline_mode() {
+        cmd.env("__FORGE_OFFLINE", "1");
+    } else {
+        cmd.env_remove("__FORGE_OFFLINE");
+    }
     if offline_mode() && std::env::var_os("CARGO_NET_OFFLINE").is_none() {
         cmd.env("CARGO_NET_OFFLINE", "true");
     }
@@ -4739,11 +4783,18 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, install_bins: bool) -> CargoRun
     {
         eprintln!("{note}");
     }
+    if !parsed.quiet
+        && !run
+        && let Some(note) = s3_note(&log)
+    {
+        eprintln!("{note}");
+    }
     if !parsed.no_store && compiled_anything(&log) {
         collect_after_build(&store_root);
     }
     if let Some(path) = session {
         let _ = fs::remove_file(path);
+        let _ = fs::remove_file(crate::s3::breaker_file(path));
         let _ = fs::remove_dir_all(crate::wrapper::memo_dir(path));
     }
     link_tools.remove();
@@ -4788,6 +4839,19 @@ fn store_config_usage(to_stderr: bool) {
     }
 }
 
+/// Refuses to rewrite `config.toml` while `[store.s3]` has a parse error so
+/// `config set`/`unset` never silently drops the user's `[store.s3]` section.
+fn check_s3_preservable(cfg: &store::StoreConfig, cfg_file: &Path) -> Result<(), ()> {
+    if let Some(why) = &cfg.s3_error {
+        eprintln!(
+            "forge: cannot update {}: invalid [store.s3] ({why}); fix or remove [store.s3] first",
+            cfg_file.display()
+        );
+        return Err(());
+    }
+    Ok(())
+}
+
 /// Sets (`Some`) or removes `store.max_size` in `config.toml`.
 fn update_max_size(home: &Path, cfg_file: &Path, max_size: Option<u64>) -> i32 {
     if !home.is_absolute() {
@@ -4805,6 +4869,9 @@ fn update_max_size(home: &Path, cfg_file: &Path, max_size: Option<u64>) -> i32 {
     if max_size.is_none() && cfg.max_size.is_none() {
         println!("no store max_size configured");
         return 0;
+    }
+    if check_s3_preservable(&cfg, cfg_file).is_err() {
+        return 1;
     }
     cfg.max_size = max_size;
     if let Err(e) = store::save_store_config(home, &cfg) {
@@ -4828,6 +4895,10 @@ fn store_config_cmd(args: &[String]) -> i32 {
             let loaded = store::load_trusted_config_strict(&home);
             if let Err(ref why) = loaded {
                 eprintln!("forge: warning: {why}");
+            } else if let Ok(Some((_, ref cfg))) = loaded
+                && let Some(ref why) = cfg.s3_error
+            {
+                eprintln!("forge: warning: invalid [store.s3] in {}: {why}", cfg_file.display());
             }
             let resolved = if let Some(s) = env_store {
                 store::ResolvedStore { path: PathBuf::from(s), source: store::StoreSource::Env }
@@ -4920,6 +4991,9 @@ fn store_config_cmd(args: &[String]) -> i32 {
                 eprintln!("forge: store path is not valid UTF-8: {}", resolved_store.display());
                 return 1;
             };
+            if check_s3_preservable(&cfg, &cfg_file).is_err() {
+                return 1;
+            }
             if let Some(dir_arg) = project_dir {
                 let resolved_dir = store::resolve_cli_path(dir_arg, &cwd);
                 let Some(dir_str) = resolved_dir.to_str() else {
@@ -4990,6 +5064,9 @@ fn store_config_cmd(args: &[String]) -> i32 {
                     println!("no project store override configured for {}", resolved_dir.display());
                     return 0;
                 }
+                if check_s3_preservable(&cfg, &cfg_file).is_err() {
+                    return 1;
+                }
                 if let Err(e) = store::save_store_config(&home, &cfg) {
                     eprintln!("forge: cannot write {}: {e}", cfg_file.display());
                     return 1;
@@ -4999,6 +5076,9 @@ fn store_config_cmd(args: &[String]) -> i32 {
                 if cfg.path.take().is_none() {
                     println!("no global store override configured");
                     return 0;
+                }
+                if check_s3_preservable(&cfg, &cfg_file).is_err() {
+                    return 1;
                 }
                 if let Err(e) = store::save_store_config(&home, &cfg) {
                     eprintln!("forge: cannot write {}: {e}", cfg_file.display());
@@ -5015,16 +5095,137 @@ fn store_config_cmd(args: &[String]) -> i32 {
     }
 }
 
-/// `forge store status | gc | verify | path | config`.
+fn store_s3_cmd(args: &[String]) -> i32 {
+    match args.first().map(String::as_str) {
+        Some("-h" | "--help") => {
+            println!("usage: forge store s3 check");
+            return 0;
+        }
+        Some("check") if args.len() == 1 => {}
+        Some("check") => {
+            eprintln!("usage: forge store s3 check");
+            return 2;
+        }
+        _ => {
+            eprintln!("usage: forge store s3 check");
+            return 2;
+        }
+    }
+    let home = store::forge_home();
+    let cfg = match crate::s3::resolve_active_config(&home) {
+        Ok(Some(cfg)) => cfg,
+        Ok(None) => {
+            eprintln!(
+                "forge: no S3 remote cache configured (set `[store.s3]` in {} or FORGE_STORE_S3_BUCKET)",
+                store::config_path(&home).display()
+            );
+            return 1;
+        }
+        Err(e) => {
+            eprintln!("forge: invalid S3 remote cache config: {e}");
+            return 1;
+        }
+    };
+    let endpoint_label = match &cfg.endpoint_raw {
+        Some(ep) => ep.as_str(),
+        None => "AWS S3 (default)",
+    };
+    let style = if cfg.path_style { "path-style" } else { "virtual-hosted" };
+    let mode = if !cfg.is_read_only() {
+        "read-write"
+    } else if cfg.read_only_configured {
+        "read-only (configured)"
+    } else {
+        "read-only (no credentials)"
+    };
+    let creds = cfg.auth.describe();
+    println!("bucket           {}", cfg.bucket);
+    println!("region           {}", cfg.region);
+    println!("endpoint         {endpoint_label}");
+    println!("style            {style}");
+    println!("prefix           {}", cfg.prefix.as_deref().unwrap_or("(none)"));
+    println!("mode             {mode}");
+    println!("credentials      {creds}");
+    println!("timeout          {}s", cfg.timeout_secs);
+
+    let client = crate::s3::S3Client::new(cfg);
+    match client.check_bucket() {
+        Ok(code @ 200..=299) => {
+            let readiness = if !client.is_read_only() {
+                "read-write ready"
+            } else {
+                "read-only ready (writes disabled)"
+            };
+            println!("connection       ok (HTTP {code}; {readiness})");
+            match client.head_missing_probe() {
+                Ok(404) => {
+                    println!("missing-key      ok (HTTP 404; s3:ListBucket confirmed)");
+                    0
+                }
+                Ok(403) => {
+                    eprintln!(
+                        "forge: warning: S3 HEAD on missing key returned HTTP 403 instead of 404 (grant `s3:ListBucket` on this bucket/prefix so cache misses return 404 rather than 403)"
+                    );
+                    1
+                }
+                Ok(probe_code @ 200..=299) => {
+                    println!("missing-key      ok (HTTP {probe_code})");
+                    0
+                }
+                Ok(probe_code) => {
+                    eprintln!(
+                        "forge: warning: S3 HEAD on missing key returned unexpected HTTP {probe_code}"
+                    );
+                    1
+                }
+                Err(e) => {
+                    eprintln!("forge: warning: S3 missing-key probe failed: {e}");
+                    1
+                }
+            }
+        }
+        Ok(401) => {
+            eprintln!("forge: S3 bucket check returned HTTP 401 Unauthorized (check credentials)");
+            1
+        }
+        Ok(403) => {
+            eprintln!(
+                "forge: S3 bucket check returned HTTP 403 Forbidden (check credentials, region, or s3:ListBucket permission)"
+            );
+            1
+        }
+        Ok(404) => {
+            eprintln!("forge: S3 bucket check returned HTTP 404 Not Found (bucket does not exist)");
+            1
+        }
+        Ok(code @ (301 | 307)) => {
+            eprintln!(
+                "forge: S3 bucket check returned HTTP {code} redirect (check region or custom endpoint)"
+            );
+            1
+        }
+        Ok(code) => {
+            eprintln!("forge: S3 bucket check returned HTTP {code}");
+            1
+        }
+        Err(e) => {
+            eprintln!("forge: S3 connectivity check failed: {e}");
+            1
+        }
+    }
+}
+
+/// `forge store status | gc | verify | path | config | s3 check`.
 pub fn store_cmd(args: &[String]) -> i32 {
     match args.first().map(String::as_str) {
         Some("-h" | "--help") => {
             println!(
-                "usage: forge store status | gc [--older-than DAYS] [--max-size N[K|M|G]] [--all] | verify [--dry-run] | path | config [set [--project [DIR]] PATH | unset [--project [DIR]] | set --max-size N[K|M|G] | unset --max-size]"
+                "usage: forge store status | gc [--older-than DAYS] [--max-size N[K|M|G]] [--all] | verify [--dry-run] | path | config [set [--project [DIR]] PATH | unset [--project [DIR]] | set --max-size N[K|M|G] | unset --max-size] | s3 check"
             );
             return 0;
         }
         Some("config") => return store_config_cmd(&args[1..]),
+        Some("s3") => return store_s3_cmd(&args[1..]),
         // These take nothing: a typo'd option must not run them.
         Some(cmd @ ("status" | "path")) if args.len() > 1 => {
             eprintln!("usage: forge store {cmd}");
@@ -5067,6 +5268,36 @@ pub fn store_cmd(args: &[String]) -> i32 {
                 println!(
                     "C/C++ objects    {} ({}), reused {} times, {:.1} s of compilation skipped",
                     native.units, human(native.bytes()), native.hits, native.hit_ms as f64 / 1000.0
+                );
+            }
+            match crate::s3::resolve_active_config(&store::forge_home()) {
+                Ok(Some(s3)) => {
+                    let ep = s3.endpoint_raw.as_deref().unwrap_or("AWS S3");
+                    let mode = if s3.is_read_only() { "read-only" } else { "read-write" };
+                    let creds = if s3.has_credentials() { "yes" } else { "no" };
+                    println!(
+                        "remote S3        {} (region {}, {}, {}, credentials: {})",
+                        s3.display_uri(),
+                        s3.region,
+                        ep,
+                        mode,
+                        creds
+                    );
+                }
+                Ok(None) => {}
+                Err(why) => {
+                    println!("remote S3        invalid config ({why})");
+                }
+            }
+            if st.s3_hits + st.s3_misses + st.s3_puts + st.s3_errors > 0 {
+                println!(
+                    "remote stats     {} hits ({}), {} misses, {} uploaded ({}), {} errors",
+                    st.s3_hits,
+                    human(st.s3_hit_bytes),
+                    st.s3_misses,
+                    st.s3_puts,
+                    human(st.s3_put_bytes),
+                    st.s3_errors
                 );
             }
             let target = project_target_dir(&cwd);
@@ -5205,7 +5436,7 @@ pub fn store_cmd(args: &[String]) -> i32 {
 
         }
         Some(other) => {
-            eprintln!("forge store: unknown command `{other}` (status, gc, verify, path, config)");
+            eprintln!("forge store: unknown command `{other}` (status, gc, verify, path, config, s3)");
             return 2;
         }
     }

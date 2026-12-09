@@ -681,6 +681,7 @@ pub fn run(parsed: &CargoArgs) -> Option<i32> {
         host_macros: parsed.host_macros,
         no_llvm_fallback: parsed.no_llvm_fallback,
         quiet: parsed.quiet,
+        offline: parsed.offline,
         profile: plan.profile.clone(),
         targets: plan.target.iter().cloned().collect(),
         config_args: parsed.config_args.clone(),
