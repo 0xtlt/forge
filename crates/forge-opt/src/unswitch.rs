@@ -24,8 +24,13 @@
 //! is then a plain chain for the passes that follow. Everything the loop
 //! executes, including its exits, side effects and possible panics, still
 //! happens once per iteration in exactly one copy, so the order of side
-//! effects is unchanged. At most [`MAX_UNSWITCHES`] loops per function are
-//! unswitched.
+//! effects is unchanged.
+//!
+//! At most [`MAX_UNSWITCHES`] distinct invariant conditions per function are
+//! unswitched. Each condition is unswitched in every loop family that still
+//! tests it, so independent selectors do not leave the original family scalar
+//! after a clone was specialized. A family is cloned at most once per
+//! condition: two selectors therefore make at most four families per loop.
 
 use forge_ir::*;
 use smallvec::SmallVec;
@@ -35,7 +40,7 @@ use crate::util::*;
 
 /// Largest loop (all instructions of its blocks) that is unswitched.
 const MAX_BODY: usize = 64;
-/// Most loops unswitched per function.
+/// Most distinct invariant conditions unswitched per function.
 const MAX_UNSWITCHES: usize = 2;
 
 pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
@@ -43,23 +48,32 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
         return false;
     }
     let mut changed = false;
-    let mut tried: Vec<Block> = Vec::new();
+    let mut tried: Vec<Value> = Vec::new();
     for _ in 0..MAX_UNSWITCHES {
-        let Some(cand) = pick(f, &tried) else { break };
-        tried.push(cand.header);
-        if !unswitch(f, &cand) {
-            continue;
-        }
-        changed = true;
-        // The destination a copy cannot take is unreachable now: remove it
-        // so the copy is a chain, and fold and drop what specialization left.
-        for _ in 0..3 {
-            let mut ch = crate::run_pass("cfg_simplify", f, cx);
-            ch |= crate::run_pass("instcombine", f, cx);
-            crate::run_pass("dce", f, cx);
-            if !ch {
-                break;
+        let Some(first) = pick(f, None, &tried, &[]) else { break };
+        let arg = first.arg;
+        tried.push(arg);
+        // Cover every existing family testing this condition, including the
+        // original family when an earlier condition was unswitched in its
+        // clone first. `done` bounds the round to one clone per family.
+        let mut done: Vec<Block> = Vec::new();
+        let mut next = Some(first);
+        while let Some(cand) = next {
+            let Some(clone) = unswitch(f, &cand) else { break };
+            changed = true;
+            done.push(cand.header);
+            done.push(clone);
+            // The destination a copy cannot take is unreachable now: remove
+            // it so the copy is a chain, and fold and drop specialization.
+            for _ in 0..3 {
+                let mut ch = crate::run_pass("cfg_simplify", f, cx);
+                ch |= crate::run_pass("instcombine", f, cx);
+                crate::run_pass("dce", f, cx);
+                if !ch {
+                    break;
+                }
             }
+            next = pick(f, Some(arg), &[], &done);
         }
     }
     changed
@@ -72,6 +86,8 @@ struct Candidate {
     /// (a `brif`'s condition or a `switch`'s argument).
     branch_block: Block,
     branch: Inst,
+    /// The invariant value tested by the branch.
+    arg: Value,
     /// One edge of the branch per copy; every edge belongs to the copy of
     /// the first edge to the same destination.
     edges: [usize; 2],
@@ -98,13 +114,13 @@ fn same_dest(f: &Function, a: BlockCall, b: BlockCall) -> bool {
     }
 }
 
-fn pick(f: &Function, tried: &[Block]) -> Option<Candidate> {
+fn pick(f: &Function, wanted: Option<Value>, tried: &[Value], done: &[Block]) -> Option<Candidate> {
     let ana = analyses_loops(f);
     let (cfg, dt, li) = (&ana.cfg, ana.dt(), ana.li());
     let blocks_of = inst_blocks(f);
     'loops: for l in li.loops.iter().rev() {
         let h = l.header;
-        if tried.contains(&h) || f.blocks[h.index()].cold {
+        if done.contains(&h) || f.blocks[h.index()].cold {
             continue;
         }
         let size: usize = l.blocks.iter().map(|&b| f.block_insts(b).len()).sum();
@@ -173,7 +189,7 @@ fn pick(f: &Function, tried: &[Block]) -> Option<Candidate> {
             }) {
                 continue;
             }
-            if const_of(f, arg).is_some() {
+            if const_of(f, arg).is_some() || tried.contains(&arg) || wanted.is_some_and(|v| v != arg) {
                 continue;
             }
             let Some(ab) = value_block(f, &blocks_of, arg) else { continue };
@@ -190,6 +206,7 @@ fn pick(f: &Function, tried: &[Block]) -> Option<Candidate> {
                 blocks: l.blocks.clone(),
                 branch_block: b,
                 branch: bt,
+                arg,
                 edges,
                 entry: (et, ee),
             });
@@ -198,13 +215,13 @@ fn pick(f: &Function, tried: &[Block]) -> Option<Candidate> {
     None
 }
 
-fn unswitch(f: &mut Function, c: &Candidate) -> bool {
+fn unswitch(f: &mut Function, c: &Candidate) -> Option<Block> {
     let h = c.header;
     let orig = *f.inst(c.branch);
     let target0 = edge(f, c.branch, c.edges[0]);
     let bmap = crate::tagsplit::clone_blocks(f, &c.blocks);
     let hc = bmap[&h];
-    let Some(bt_c) = f.terminator(bmap[&c.branch_block]) else { return false };
+    let bt_c = f.terminator(bmap[&c.branch_block])?;
     let target1 = edge(f, bt_c, c.edges[1]);
     f.insts[c.branch.index()] = InstData::Jump { dest: target0 };
     f.insts[bt_c.index()] = InstData::Jump { dest: target1 };
@@ -234,7 +251,7 @@ fn unswitch(f: &mut Function, c: &Candidate) -> bool {
     let pos = f.layout.iter().position(|&x| x == h).unwrap();
     f.layout.insert(pos, ph);
     pipe_fast_mark_cfg_dirty();
-    true
+    Some(hc)
 }
 
 #[cfg(test)]
@@ -426,4 +443,120 @@ block0(n: i64, sel: i8):
         let k = m.decls.func_by_name("kernel").unwrap();
         assert!(!run_pass("loop_unswitch", m.bodies[k.index()].as_mut().unwrap(), &cx));
     }
+    /// The issue's two independent `get()` selectors: `first.get(i)` and
+    /// `second.get(i)` each choose between a buffer and a constant-like arm.
+    fn two_selector_source() -> String {
+        let mut bytes = Vec::new();
+        for j in 0..128 {
+            let x = match j / 32 {
+                0 => j as f64 * 0.25 - 2.0,
+                1 => 1.5 - (j % 32) as f64 * 0.125,
+                2 => (j % 5) as f64 - 1.0,
+                _ => 0.375 * (j % 7) as f64 + 0.5,
+            };
+            bytes.extend(x.to_le_bytes());
+        }
+        let data: String = bytes.iter().map(|b| format!("\\{b:02x}")).collect();
+        format!(
+            r#"
+data @mem local data align 16 = "{data}"
+func @kernel(i64, i64, i64, i64, i64, i64, i8, i8) local {{
+block0(buf: i64, n: i64, a: i64, b: i64, c: i64, d: i64, sel_first: i8, sel_second: i8):
+  zero = iconst.i64 0
+  jump block1(zero)
+block1(i: i64):
+  go = icmp ult i, n
+  brif go, block2, block12
+block2:
+  sh = iconst.i64 3
+  off = ishl i, sh
+  brif sel_first, block3, block4
+block3:
+  pa = iadd a, off
+  xa = load.f64 notrap pa
+  jump block5(xa)
+block4:
+  pb = iadd b, off
+  xb = load.f64 notrap pb
+  jump block5(xb)
+block5(p: f64):
+  brif sel_second, block6, block7
+block6:
+  pc = iadd c, off
+  ya = load.f64 notrap pc
+  jump block8(ya)
+block7:
+  pd = iadd d, off
+  yb = load.f64 notrap pd
+  jump block8(yb)
+block8(q: f64):
+  z = fconst.f64 0x0
+  iszero = fcmp eq p, z
+  brif iszero, block9, block10
+block9:
+  k = fconst.f64 0x3fd8000000000000
+  jump block11(k)
+block10:
+  diff = fsub q, p
+  m = fmul p, diff
+  r = fadd p, m
+  jump block11(r)
+block11(v: f64):
+  pbuf = iadd buf, off
+  store notrap v, pbuf
+  one = iconst.i64 1
+  next = iadd i, one
+  jump block1(next)
+block12:
+  return
+}}
+func @drive(i64, i8, i8) export {{
+block0(n: i64, sel_first: i8, sel_second: i8):
+  buf = symbol_addr @mem
+  c256 = iconst.i64 256
+  a = iadd buf, c256
+  c512 = iconst.i64 512
+  b = iadd buf, c512
+  c768 = iconst.i64 768
+  c = iadd buf, c768
+  c1024 = iconst.i64 1024
+  d = iadd buf, c1024
+  call @kernel(buf, n, a, b, c, d, sel_first, sel_second)
+  return
+}}
+"#
+        )
+    }
+
+    #[test]
+    fn two_independent_selectors_cover_all_four_families() {
+        let source = two_selector_source();
+        let (original, optimized) = optimize(&source, crate::pipeline_late(OptLevel::O2));
+        let f = kernel(&optimized);
+        let vector_loops = f
+            .layout
+            .iter()
+            .filter(|&&b| {
+                f.successors(b).contains(&b)
+                    && f.block_insts(b)
+                        .iter()
+                        .any(|&i| matches!(*f.inst(i), InstData::VBinary { op: BinaryOp::Fmul, shape: VecShape::F64x2, .. }))
+            })
+            .count();
+        assert_eq!(vector_loops, 4, "each selector family must vectorize:\n{f}");
+
+        let driver = original.decls.func_by_name("drive").unwrap();
+        for sel_first in [0i8, 1] {
+            for sel_second in [0i8, 1] {
+                for n in [0i64, 1, 2, 3, 4, 7, 8, 9, 16, 17, 31, 32] {
+                    let args = [Val::i64(n), Val::i8(sel_first), Val::i8(sel_second)];
+                    let before = run_outcome(&original, driver, &args, 100_000);
+                    let after = run_outcome(&optimized, driver, &args, 100_000);
+                    check_refines(&before, &after)
+                        .unwrap_or_else(|e| panic!("n={n} sel_first={sel_first} sel_second={sel_second}: {e}"));
+                }
+            }
+        }
+    }
+
 }
