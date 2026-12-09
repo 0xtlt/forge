@@ -2168,6 +2168,22 @@ fn fallback_warning(krate: &str, reason: &str, earlier: bool) -> String {
     }
 }
 
+/// A profile with `lto = "off"` passes `-C lto=off` to rustc, which then
+/// does not hand an optimized crate's codegen units back to be linked into
+/// one module: Forge optimizes each codegen unit alone (no inlining across
+/// them, duplicated `#[inline]` bodies), and the executable gets no
+/// whole-program mode either. `lto = false` keeps the per-crate merge.
+/// Nothing is said when `FORGE_LTO` is set: the user chose.
+fn lto_off_warning(profile: &str, lto: Option<&str>, user_set_lto: bool) -> Option<String> {
+    (lto == Some("off") && !user_set_lto).then(|| {
+        format!(
+            "forge: warning: profile `{profile}` sets lto = \"off\": rustc then skips Forge's per-crate merge of codegen units and whole-program mode, \
+             which makes binaries larger; use `lto = false` to keep the per-crate merge, or remove the key for whole-program mode too \
+             (set FORGE_LTO=0 to keep \"off\" and silence this)"
+        )
+    })
+}
+
 fn exdev_note(text: &str) -> Option<String> {
     let store = text
         .lines()
@@ -4117,6 +4133,11 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, install_bins: bool) -> CargoRun
             // `lto = false` or "off" does not. `FORGE_LTO` set by the user
             // decides either way (`FORGE_LTO=0`: off).
             let user_set_lto = std::env::var_os("FORGE_LTO").is_some();
+            if profile.release
+                && let Some(warning) = lto_off_warning(&parsed.profile, lto, user_set_lto)
+            {
+                eprintln!("{warning}");
+            }
             if !user_set_lto {
                 match lto {
                     Some("false" | "off") => {}

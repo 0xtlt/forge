@@ -830,6 +830,36 @@ fn rustc_bootstrap_minus_one_falls_back_cleanly_to_llvm() {
     assert!(!out.stdout.contains("-Zthreads="), "{}", out.stdout);
 }
 
+/// `lto = "off"` in a release profile skips Forge's per-crate merge of
+/// codegen units and whole-program mode: a warning says so.
+#[test]
+fn lto_off_in_a_release_profile_warns() {
+    let f = Fixture::new("lto-off");
+    f.setup();
+    let manifest = |profiles: &str| {
+        fs::write(f.0.join("project/Cargo.toml"), format!("[package]\nname = \"demo\"\nversion = \"0.1.0\"\n{profiles}")).unwrap();
+    };
+    let lto_warnings = |args: &[&str], env: &[(&str, &str)]| {
+        let out = f.forge(args, env);
+        assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+        warnings(&out).iter().filter(|w| w.contains("lto = \"off\"")).map(|w| w.to_string()).collect::<Vec<_>>()
+    };
+    manifest("[profile.release]\nlto = \"off\"\n[profile.dist]\ninherits = \"release\"\n");
+    let release = lto_warnings(&["build", "--release", "--no-store"], &[]);
+    assert!(release.len() == 1 && release[0].starts_with("forge: warning: profile `release` sets lto = \"off\"") && release[0].contains("`lto = false`"), "{release:?}");
+    // Through `inherits`, named after the profile built.
+    let dist = lto_warnings(&["build", "--profile", "dist", "--no-store"], &[]);
+    assert!(dist.len() == 1 && dist[0].starts_with("forge: warning: profile `dist` sets"), "{dist:?}");
+    // The environment's setting is cargo's too.
+    manifest("");
+    assert_eq!(lto_warnings(&["build", "--release", "--no-store"], &[("CARGO_PROFILE_RELEASE_LTO", "off")]).len(), 1);
+    // Not for `lto = false`, nor when FORGE_LTO says what the user wants, nor for a dev build.
+    manifest("[profile.release]\nlto = false\n[profile.dev]\nlto = \"off\"\n");
+    assert!(lto_warnings(&["build", "--release", "--no-store"], &[]).is_empty());
+    assert!(lto_warnings(&["build", "--no-store"], &[]).is_empty());
+    assert!(lto_warnings(&["build", "--release", "--no-store"], &[("CARGO_PROFILE_RELEASE_LTO", "off"), ("FORGE_LTO", "0")]).is_empty());
+}
+
 #[test]
 fn directory_flag_uses_target_projects_toolchain_profile_and_config() {
     let f = Fixture::new("dir-flag");
