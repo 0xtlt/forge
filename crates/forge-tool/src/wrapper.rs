@@ -4717,25 +4717,44 @@ impl Unit<'_> {
                 continue;
             }
 
+            // Hold local shared write_lock while staging and publishing L1 blobs
+            // + manifest so GC cannot sweep staged files in `tmp/` or newly
+            // published blobs before the manifest references them.
+            let Ok(Some(_lock)) = self.store.write_lock() else {
+                return false;
+            };
+
+            struct StagedBlobs(Vec<(String, PathBuf)>);
+            impl Drop for StagedBlobs {
+                fn drop(&mut self) {
+                    for (_, path) in self.0.drain(..) {
+                        let _ = fs::remove_file(path);
+                    }
+                }
+            }
+
             let referenced = crate::s3::manifest_referenced_blobs(&manifest);
             let mut total_wire_bytes = manifest_wire_bytes;
-            let mut downloaded: Vec<(String, Vec<u8>)> = Vec::new();
+            let mut staged = StagedBlobs(Vec::new());
             let mut fetch_ok = true;
 
             for (sha, expected_size) in &referenced {
                 if self.store.has_blob(sha, *expected_size) {
                     continue;
                 }
-                match client.get_blob(sha, *expected_size) {
-                    Ok(Some((bytes, wire_bytes))) => {
+                let Ok((tmp_path, file)) = self.store.create_staged_blob() else {
+                    return false;
+                };
+                staged.0.push((sha.clone(), tmp_path));
+                match client.get_blob_to_writer(sha, *expected_size, io::BufWriter::new(file)) {
+                    Ok(Some(wire_bytes)) => {
                         total_wire_bytes = total_wire_bytes.saturating_add(wire_bytes);
-                        downloaded.push((sha.clone(), bytes));
                     }
                     Ok(None) => {
                         fetch_ok = false;
                         break;
                     }
-                    Err(e) => {
+                    Err(crate::s3::BlobWriteError::S3(e)) => {
                         self.note_s3_error(&e);
                         if e.should_trip_breaker() {
                             tripped = true;
@@ -4743,30 +4762,25 @@ impl Unit<'_> {
                         fetch_ok = false;
                         break;
                     }
+                    Err(crate::s3::BlobWriteError::LocalIo) => {
+                        return false;
+                    }
                 }
             }
 
             if !fetch_ok {
+                drop(staged);
+                drop(_lock);
                 if tripped {
                     break;
                 }
                 continue;
             }
 
-            // Hold local write_lock while populating L1 blobs + manifest so GC
-            // cannot sweep newly written blobs before the manifest references them.
-            let Ok(Some(_lock)) = self.store.write_lock() else {
-                return false;
-            };
-            let mut ingest_ok = true;
-            for (sha, bytes) in &downloaded {
-                if self.store.ingest_verified_bytes(sha, bytes).is_err() {
-                    ingest_ok = false;
-                    break;
+            while let Some((sha, tmp_path)) = staged.0.pop() {
+                if self.store.publish_staged_blob(&sha, &tmp_path).is_err() {
+                    return false;
                 }
-            }
-            if !ingest_ok {
-                return false;
             }
             if self.store.write_manifest(key, &remote_k2, &manifest).is_err() {
                 return false;

@@ -1953,6 +1953,40 @@ pub fn load_trusted_config_strict(home: &Path) -> Result<Option<(String, StoreCo
     Ok(Some((text, cfg)))
 }
 
+/// Loads only `[store.s3]` from `$FORGE_HOME/config.toml` when the file is
+/// trusted and explicitly defines `[store.s3]`.
+///
+/// Returns `Ok(None)` when `home` is relative, `config.toml` is missing or
+/// untrusted (e.g. bad permissions), the file fails top-level TOML parsing, or
+/// `[store.s3]` is absent (even if unrelated `[store]` keys such as `max_size`
+/// are invalid). Returns `Err` only when `[store.s3]` IS present and invalid.
+pub fn load_trusted_s3_config(home: &Path) -> Result<Option<crate::s3::S3StoreConfig>, String> {
+    if !home.is_absolute() {
+        return Ok(None);
+    }
+    let path = config_path(home);
+    let Ok(Some(text)) = read_trusted_config(&path) else {
+        return Ok(None);
+    };
+    let Ok(doc) = toml_edit::Document::parse(&text) else {
+        return Ok(None);
+    };
+    let Some(s3_item) = doc
+        .get("store")
+        .and_then(|s| s.as_table_like())
+        .and_then(|t| t.get("s3"))
+    else {
+        return Ok(None);
+    };
+    match s3_item.as_table_like() {
+        Some(s3_table) => {
+            let s3_cfg = crate::s3::S3StoreConfig::parse_table(s3_table)?;
+            Ok((!s3_cfg.is_empty()).then_some(s3_cfg))
+        }
+        None => Err("`[store.s3]` must be a table".to_string()),
+    }
+}
+
 /// Writes `$FORGE_HOME/config.toml` atomically (`0600` temp file in
 /// `$FORGE_HOME` + rename), creating `$FORGE_HOME` as `0700` if absent,
 /// tightening an existing group- or world-writable `$FORGE_HOME` owned by the
@@ -2881,16 +2915,31 @@ impl Store {
         Ok(sha)
     }
 
-    /// Writes `data` into `v2/blobs/<aa>/<sha>` after verifying its BLAKE3
-    /// digest matches `sha`. Used for verified remote L2 downloads.
-    pub fn ingest_verified_bytes(&self, sha: &str, data: &[u8]) -> io::Result<()> {
+    /// Creates a private temporary file in `v2/tmp/` for streaming a remote L2
+    /// blob directly to disk before publishing it via [`Store::publish_staged_blob`].
+    pub fn create_staged_blob(&self) -> io::Result<(PathBuf, fs::File)> {
+        let tmp = self.tmp_path();
+        let file = self.with_store_parent(&tmp, || create_private_file(&tmp))?;
+        Ok((tmp, file))
+    }
+
+    /// Atomically publishes an already BLAKE3-verified staged file from
+    /// `v2/tmp/` into `v2/blobs/<aa>/<sha>`. Removes `staged_path` on error.
+    pub fn publish_staged_blob(&self, sha: &str, staged_path: &Path) -> io::Result<()> {
         if !valid_blob_id(sha) {
+            let _ = fs::remove_file(staged_path);
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "bad blob name"));
         }
-        if !hash::matches(data, sha) {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "blob bytes do not match BLAKE3 digest"));
+        let blob = self.blob_path(sha);
+        if let Err(e) = self.check_parent(&blob) {
+            let _ = fs::remove_file(staged_path);
+            return Err(e);
         }
-        self.ingest_bytes_at(sha, data)
+        let result = self.with_store_parent(&blob, || fs::rename(staged_path, &blob));
+        if result.is_err() {
+            let _ = fs::remove_file(staged_path);
+        }
+        result
     }
 
     fn ingest_bytes_at(&self, sha: &str, data: &[u8]) -> io::Result<()> {

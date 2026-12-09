@@ -1,9 +1,9 @@
 //! Native S3-compatible remote build cache (L2 store).
 //!
-//! Uses Apache Arrow's [`object_store`] (`aws` feature, pure-Rust `rustls` TLS)
-//! over a lazily initialized `tokio` runtime so there is zero startup or
-//! runtime overhead when S3 remote caching is not configured and no external
-//! `curl` binary is required.
+//! Uses Apache Arrow's [`object_store`] (`aws` feature, `rustls` TLS backed by
+//! `aws-lc-rs`) and statically linked `zstd` over a lazily initialized `tokio`
+//! runtime so there is zero startup or runtime overhead when S3 remote caching
+//! is not configured and no system `curl` or `openssl-sys` runtime dependency.
 //!
 //! Bucket layout (under optional `<prefix>/`):
 //! - Unit manifests: `<prefix>/v2/units/<aa>/<unit_key>.json.zst`
@@ -12,30 +12,38 @@
 use std::collections::{BTreeMap, HashSet};
 use std::fmt::{self, Write as _};
 use std::fs;
-use std::io::{Read, Write as _};
+use std::io::{self, Read, Write as _};
 use std::net::Ipv6Addr;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use std::sync::OnceLock;
 use std::time::Duration;
 
+use bytes::Bytes;
 use futures_util::StreamExt;
 use object_store::aws::{AmazonS3, AmazonS3Builder, AmazonS3ConfigKey};
 use object_store::path::Path as ObjectPath;
 use object_store::{BackoffConfig, ClientOptions, ObjectStore, ObjectStoreExt, PutPayload, RetryConfig};
 use serde_json::{Value, json};
 
-use crate::hash;
 use crate::store::{self, Manifest, Output};
 
 /// Default request stall timeout for S3 operations (seconds).
 pub const DEFAULT_TIMEOUT_SECS: u64 = 30;
 /// Upper bound for configured S3 request timeout (seconds).
 pub const MAX_TIMEOUT_SECS: u64 = 600;
+/// Minimum assumed transfer throughput (256 KiB/s) used to compute size-aware
+/// total operation timeout budgets on top of `timeout_secs`.
+const MIN_TRANSFER_BYTES_PER_SEC: u64 = 256 * 1024;
 /// Default AWS region when neither config nor environment specifies one.
 pub const DEFAULT_REGION: &str = "us-east-1";
 /// Zstandard compression level used for remote unit manifests and blobs.
 pub const ZSTD_LEVEL: i32 = 3;
+/// Maximum Zstandard decoder window log for remote unit manifests (`2^23` = 8 MiB).
+pub const MAX_MANIFEST_ZSTD_WINDOW_LOG: u32 = 23;
+/// Maximum Zstandard decoder window log for remote blobs (`2^25` = 32 MiB;
+/// standard zstd level 3 uses a window log <= 23 while bounding decoder RAM).
+pub const MAX_BLOB_ZSTD_WINDOW_LOG: u32 = 25;
 
 /// Hard upper bound on decompressed unit manifest JSON size (8 MiB).
 pub const MAX_MANIFEST_DECOMPRESSED: usize = 8 << 20;
@@ -786,20 +794,24 @@ pub fn resolve_config_with_env(
     }))
 }
 
+/// Resolves the active S3 configuration from `$FORGE_HOME/config.toml` and an
+/// environment lookup function.
+///
+/// Unrelated `[store]` config failures, untrusted permissions, or relative
+/// `FORGE_HOME` values do NOT produce false S3 errors when `[store.s3]` is not
+/// defined and `FORGE_STORE_S3_BUCKET` is unset.
+pub fn resolve_active_config_with_env(
+    home: &Path,
+    env: impl Fn(&str) -> Option<String>,
+) -> Result<Option<ResolvedS3Config>, String> {
+    let file_cfg = store::load_trusted_s3_config(home)?;
+    resolve_config_with_env(file_cfg.as_ref(), env)
+}
+
 /// Resolves the active S3 configuration from `$FORGE_HOME/config.toml` and the
 /// current process environment.
 pub fn resolve_active_config(home: &Path) -> Result<Option<ResolvedS3Config>, String> {
-    let file_cfg = match store::load_trusted_config_strict(home) {
-        Ok(Some((_, cfg))) => {
-            if let Some(why) = cfg.s3_error {
-                return Err(why);
-            }
-            cfg.s3
-        }
-        Ok(None) => None,
-        Err(why) => return Err(why),
-    };
-    resolve_config_with_env(file_cfg.as_ref(), |k| std::env::var(k).ok())
+    resolve_active_config_with_env(home, |k| std::env::var(k).ok())
 }
 
 // ---------------------------------------------------------------------------
@@ -812,13 +824,21 @@ pub fn compress_zstd(data: &[u8]) -> Result<Vec<u8>, String> {
 }
 
 /// Decompresses a Zstandard frame via a streaming decoder while enforcing
-/// `max_uncompressed` bytes (prevents OOM / zip bombs on untrusted remote data).
-pub fn decompress_zstd_capped(compressed: &[u8], max_uncompressed: usize) -> Result<Vec<u8>, String> {
+/// `max_uncompressed` bytes and `window_log_max` (prevents OOM / zip bombs on
+/// untrusted remote data).
+pub fn decompress_zstd_capped(
+    compressed: &[u8],
+    max_uncompressed: usize,
+    window_log_max: u32,
+) -> Result<Vec<u8>, String> {
     if compressed.is_empty() {
         return Err("empty zstd payload".into());
     }
-    let decoder = zstd::stream::read::Decoder::new(compressed)
+    let mut decoder = zstd::stream::read::Decoder::with_buffer(compressed)
         .map_err(|e| format!("corrupt zstd payload: {e}"))?;
+    decoder
+        .window_log_max(window_log_max)
+        .map_err(|e| format!("failed to configure zstd window_log_max: {e}"))?;
     let limit = (max_uncompressed as u64).saturating_add(1);
     let mut out = Vec::new();
     decoder
@@ -831,6 +851,55 @@ pub fn decompress_zstd_capped(compressed: &[u8], max_uncompressed: usize) -> Res
         ));
     }
     Ok(out)
+}
+
+/// Failure when streaming a remote blob to local disk, separating S3/integrity
+/// errors from local filesystem I/O failures.
+#[derive(Debug)]
+pub enum BlobWriteError {
+    S3(S3Error),
+    LocalIo,
+}
+
+/// Decompresses a Zstandard frame via a streaming decoder directly into
+/// `writer` in 64 KiB chunks while enforcing `max_uncompressed` bytes and
+/// `window_log_max`, returning `(uncompressed_bytes, blake3_hex_digest)`.
+fn decompress_zstd_to_writer(
+    compressed: &[u8],
+    max_uncompressed: usize,
+    window_log_max: u32,
+    writer: &mut impl io::Write,
+) -> Result<(u64, String), BlobWriteError> {
+    if compressed.is_empty() {
+        return Err(BlobWriteError::S3(S3Error::Integrity("empty zstd payload".into())));
+    }
+    let mut decoder = zstd::stream::read::Decoder::with_buffer(compressed)
+        .map_err(|e| BlobWriteError::S3(S3Error::Integrity(format!("corrupt zstd payload: {e}"))))?;
+    decoder
+        .window_log_max(window_log_max)
+        .map_err(|e| BlobWriteError::S3(S3Error::Integrity(format!("failed to configure zstd window_log_max: {e}"))))?;
+    let mut hasher = blake3::Hasher::new();
+    let mut buf = [0u8; 64 * 1024];
+    let mut total: u64 = 0;
+    let max_u64 = max_uncompressed as u64;
+    loop {
+        let n = decoder
+            .read(&mut buf)
+            .map_err(|e| BlobWriteError::S3(S3Error::Integrity(format!("corrupt zstd payload: {e}"))))?;
+        if n == 0 {
+            break;
+        }
+        total = total.saturating_add(n as u64);
+        if total > max_u64 {
+            return Err(BlobWriteError::S3(S3Error::Integrity(format!(
+                "zstd uncompressed size exceeds cap ({max_uncompressed} bytes)"
+            ))));
+        }
+        hasher.update(&buf[..n]);
+        writer.write_all(&buf[..n]).map_err(|_| BlobWriteError::LocalIo)?;
+    }
+    writer.flush().map_err(|_| BlobWriteError::LocalIo)?;
+    Ok((total, hasher.finalize().to_hex().to_string()))
 }
 
 /// Returns whether `rel` is a safe relative path for a unit output or dep-info
@@ -1237,6 +1306,16 @@ fn build_amazon_s3(cfg: &ResolvedS3Config) -> Result<AmazonS3, String> {
         .map_err(|e| format!("failed to construct S3 client: {e}"))
 }
 
+/// Computes the total wall-clock timeout budget for an S3 operation carrying
+/// `expected_bytes`: base `timeout_secs` plus 1 second per 256 KiB of payload.
+///
+/// Paired with the HTTP client's per-chunk `read_timeout` (`timeout_secs`),
+/// this prevents slow-drip responses from hanging indefinitely while granting
+/// large blobs proportional transfer time on slower uplinks.
+pub(crate) fn operation_timeout(timeout_secs: u64, expected_bytes: u64) -> Duration {
+    Duration::from_secs(timeout_secs.saturating_add(expected_bytes / MIN_TRANSFER_BYTES_PER_SEC))
+}
+
 /// Native S3-compatible remote cache client backed by [`object_store::aws::AmazonS3`].
 #[derive(Debug)]
 pub struct S3Client {
@@ -1273,12 +1352,19 @@ impl S3Client {
         let store = self.store()?;
         let rt = s3_runtime()?;
         let probe = ObjectPath::from(self.config.prefixed_key("v2/.forge-s3-check-missing"));
-        match rt.block_on(store.list_with_delimiter(Some(&probe))) {
-            Ok(_) => Ok(200),
-            Err(e) => match extract_http_status(&e) {
+        let budget = operation_timeout(self.config.timeout_secs, 0);
+        match rt.block_on(async {
+            tokio::time::timeout(budget, store.list_with_delimiter(Some(&probe))).await
+        }) {
+            Ok(Ok(_)) => Ok(200),
+            Ok(Err(e)) => match extract_http_status(&e) {
                 Some(code) => Ok(code),
                 None => Err(format_object_store_error("LIST", e)),
             },
+            Err(_) => Err(S3Error::TransportOrRemote(format!(
+                "S3 LIST timed out after {}s",
+                budget.as_secs()
+            ))),
         }
     }
 
@@ -1289,13 +1375,18 @@ impl S3Client {
         let store = self.store()?;
         let rt = s3_runtime()?;
         let key = ObjectPath::from(self.config.prefixed_key("v2/.forge-s3-check-missing"));
-        match rt.block_on(store.head(&key)) {
-            Ok(_) => Ok(200),
-            Err(object_store::Error::NotFound { .. }) => Ok(404),
-            Err(e) => match extract_http_status(&e) {
+        let budget = operation_timeout(self.config.timeout_secs, 0);
+        match rt.block_on(async { tokio::time::timeout(budget, store.head(&key)).await }) {
+            Ok(Ok(_)) => Ok(200),
+            Ok(Err(object_store::Error::NotFound { .. })) => Ok(404),
+            Ok(Err(e)) => match extract_http_status(&e) {
                 Some(code) => Ok(code),
                 None => Err(format_object_store_error("HEAD", e)),
             },
+            Err(_) => Err(S3Error::TransportOrRemote(format!(
+                "S3 HEAD timed out after {}s",
+                budget.as_secs()
+            ))),
         }
     }
 
@@ -1307,25 +1398,31 @@ impl S3Client {
         let store = self.store()?;
         let rt = s3_runtime()?;
         let key = ObjectPath::from(self.config.blob_object_key(blob_sha));
-        match rt.block_on(store.head(&key)) {
-            Ok(_) => Ok(true),
-            Err(object_store::Error::NotFound { .. }) => Ok(false),
-            Err(e) => Err(format_object_store_error("HEAD", e)),
+        let budget = operation_timeout(self.config.timeout_secs, 0);
+        match rt.block_on(async { tokio::time::timeout(budget, store.head(&key)).await }) {
+            Ok(Ok(_)) => Ok(true),
+            Ok(Err(object_store::Error::NotFound { .. })) => Ok(false),
+            Ok(Err(e)) => Err(format_object_store_error("HEAD", e)),
+            Err(_) => Err(S3Error::TransportOrRemote(format!(
+                "S3 HEAD timed out after {}s",
+                budget.as_secs()
+            ))),
         }
     }
 
-    /// Downloads, Zstandard-decompresses (with strict streaming size cap), and
-    /// strictly validates a unit manifest from S3. Returns `Ok(None)` on 404.
+    /// Downloads, Zstandard-decompresses (with strict streaming size cap and
+    /// bounded decoder window), and strictly validates a unit manifest from S3.
+    /// Returns `Ok(None)` on 404.
     pub fn get_unit_manifest(&self, unit_key: &str) -> Result<Option<(String, Manifest, u64)>, S3Error> {
         if !store::valid_blob_id(unit_key) {
             return Err(S3Error::Integrity("invalid unit key".into()));
         }
         let key = self.config.unit_object_key(unit_key);
-        let Some(compressed) = self.get_object_capped(&key, MAX_MANIFEST_COMPRESSED)? else {
+        let Some(compressed) = self.get_object_capped(&key, MAX_MANIFEST_COMPRESSED, None)? else {
             return Ok(None);
         };
         let wire_bytes = compressed.len() as u64;
-        let json_bytes = decompress_zstd_capped(&compressed, MAX_MANIFEST_DECOMPRESSED)
+        let json_bytes = decompress_zstd_capped(&compressed, MAX_MANIFEST_DECOMPRESSED, MAX_MANIFEST_ZSTD_WINDOW_LOG)
             .map_err(S3Error::Integrity)?;
         let (k2, manifest) = decode_manifest_json(&json_bytes).map_err(S3Error::Integrity)?;
         Ok(Some((k2, manifest, wire_bytes)))
@@ -1352,42 +1449,50 @@ impl S3Client {
         Ok(wire_bytes)
     }
 
-    /// Downloads, Zstandard-decompresses (with strict streaming size cap), and
-    /// verifies the BLAKE3 digest of a blob from S3. Returns `Ok(None)` on 404.
-    pub fn get_blob(&self, blob_sha: &str, expected_size: Option<u64>) -> Result<Option<(Vec<u8>, u64)>, S3Error> {
+    /// Downloads, streams Zstandard decompression directly into `writer` (with
+    /// strict size cap and bounded decoder window), and verifies the BLAKE3
+    /// digest of a blob from S3. Returns `Ok(None)` on 404, or `Ok(Some(wire_bytes))`.
+    pub fn get_blob_to_writer(
+        &self,
+        blob_sha: &str,
+        expected_size: Option<u64>,
+        mut writer: impl io::Write,
+    ) -> Result<Option<u64>, BlobWriteError> {
         if !store::valid_blob_id(blob_sha) {
-            return Err(S3Error::Integrity("invalid blob digest".into()));
+            return Err(BlobWriteError::S3(S3Error::Integrity("invalid blob digest".into())));
         }
         let max_decompressed = match expected_size {
             Some(sz) if sz > MAX_BLOB_DECOMPRESSED as u64 => {
-                return Err(S3Error::Integrity(format!(
+                return Err(BlobWriteError::S3(S3Error::Integrity(format!(
                     "expected blob size {sz} exceeds limit {MAX_BLOB_DECOMPRESSED}"
-                )));
+                ))));
             }
             Some(sz) => sz as usize,
             None => MAX_BLOB_DECOMPRESSED,
         };
         let key = self.config.blob_object_key(blob_sha);
-        let Some(compressed) = self.get_object_capped(&key, MAX_BLOB_COMPRESSED)? else {
+        let Some(compressed) = self
+            .get_object_capped(&key, MAX_BLOB_COMPRESSED, expected_size)
+            .map_err(BlobWriteError::S3)?
+        else {
             return Ok(None);
         };
         let wire_bytes = compressed.len() as u64;
-        let bytes = decompress_zstd_capped(&compressed, max_decompressed)
-            .map_err(S3Error::Integrity)?;
+        let (written, actual_sha) =
+            decompress_zstd_to_writer(&compressed, max_decompressed, MAX_BLOB_ZSTD_WINDOW_LOG, &mut writer)?;
         if let Some(sz) = expected_size
-            && bytes.len() as u64 != sz
+            && written != sz
         {
-            return Err(S3Error::Integrity(format!(
-                "blob {blob_sha} size mismatch: expected {sz}, got {}",
-                bytes.len()
-            )));
+            return Err(BlobWriteError::S3(S3Error::Integrity(format!(
+                "blob {blob_sha} size mismatch: expected {sz}, got {written}"
+            ))));
         }
-        if !hash::matches(&bytes, blob_sha) {
-            return Err(S3Error::Integrity(format!(
+        if actual_sha != blob_sha {
+            return Err(BlobWriteError::S3(S3Error::Integrity(format!(
                 "blob {blob_sha} failed BLAKE3 verification after download"
-            )));
+            ))));
         }
-        Ok(Some((bytes, wire_bytes)))
+        Ok(Some(wire_bytes))
     }
 
     /// Compresses `raw_bytes` with Zstandard (level 3) and uploads them to S3
@@ -1412,35 +1517,62 @@ impl S3Client {
         Ok(wire_bytes)
     }
 
-    /// Streams an object from S3 while strictly enforcing `max_bytes` before
-    /// buffering the full payload in memory.
-    fn get_object_capped(&self, key: &str, max_bytes: u64) -> Result<Option<Vec<u8>>, S3Error> {
+    /// Streams an object from S3 while strictly enforcing `max_bytes` and a
+    /// size-aware wall-clock timeout budget, pre-sizing the receive buffer to
+    /// `res.meta.size.min(max_bytes)` to avoid repeated doubling reallocations.
+    fn get_object_capped(
+        &self,
+        key: &str,
+        max_bytes: u64,
+        expected_hint: Option<u64>,
+    ) -> Result<Option<Vec<u8>>, S3Error> {
         let store = self.store()?;
         let rt = s3_runtime()?;
         let path = ObjectPath::from(key);
+        let timeout_secs = self.config.timeout_secs;
         rt.block_on(async {
-            let res = match store.get(&path).await {
-                Ok(res) => res,
-                Err(object_store::Error::NotFound { .. }) => return Ok(None),
-                Err(e) => return Err(format_object_store_error("GET", e)),
+            let header_budget = operation_timeout(timeout_secs, 0);
+            let res = match tokio::time::timeout(header_budget, store.get(&path)).await {
+                Ok(Ok(res)) => res,
+                Ok(Err(object_store::Error::NotFound { .. })) => return Ok(None),
+                Ok(Err(e)) => return Err(format_object_store_error("GET", e)),
+                Err(_) => {
+                    return Err(S3Error::TransportOrRemote(format!(
+                        "S3 GET timed out after {}s",
+                        header_budget.as_secs()
+                    )));
+                }
             };
             if res.meta.size > max_bytes {
                 return Err(S3Error::Integrity(format!(
                     "remote object exceeds download size cap ({max_bytes} bytes)"
                 )));
             }
-            let initial_cap = usize::try_from(res.meta.size.min(max_bytes).min(1 << 20)).unwrap_or(0);
+            let expected_wire = if res.meta.size > 0 {
+                res.meta.size
+            } else {
+                expected_hint.unwrap_or(0).min(max_bytes)
+            };
+            let body_budget = operation_timeout(timeout_secs, expected_wire);
+            let initial_cap = usize::try_from(res.meta.size.min(max_bytes)).unwrap_or(0);
             let mut buf = Vec::with_capacity(initial_cap);
             let mut stream = res.into_stream();
-            while let Some(chunk) = stream.next().await {
-                let chunk = chunk.map_err(|e| format_object_store_error("GET", e))?;
-                if (buf.len() as u64).saturating_add(chunk.len() as u64) > max_bytes {
-                    return Err(S3Error::Integrity(format!(
-                        "remote object exceeds download size cap ({max_bytes} bytes)"
-                    )));
+            tokio::time::timeout(body_budget, async {
+                while let Some(chunk) = stream.next().await {
+                    let chunk = chunk.map_err(|e| format_object_store_error("GET", e))?;
+                    if (buf.len() as u64).saturating_add(chunk.len() as u64) > max_bytes {
+                        return Err(S3Error::Integrity(format!(
+                            "remote object exceeds download size cap ({max_bytes} bytes)"
+                        )));
+                    }
+                    buf.extend_from_slice(&chunk);
                 }
-                buf.extend_from_slice(&chunk);
-            }
+                Ok(())
+            })
+            .await
+            .map_err(|_| {
+                S3Error::TransportOrRemote(format!("S3 GET timed out after {}s", body_budget.as_secs()))
+            })??;
             Ok(Some(buf))
         })
     }
@@ -1449,26 +1581,70 @@ impl S3Client {
         let store = self.store()?;
         let rt = s3_runtime()?;
         let path = ObjectPath::from(key);
+        let payload = Bytes::from(compressed);
+        let budget = operation_timeout(self.config.timeout_secs, payload.len() as u64);
+        let timeout_secs = self.config.timeout_secs;
         rt.block_on(async {
-            if compressed.len() > MULTIPART_THRESHOLD {
-                let mut upload = store
-                    .put_multipart(&path)
+            if payload.len() > MULTIPART_THRESHOLD {
+                let init_budget = operation_timeout(timeout_secs, 0);
+                let mut upload = tokio::time::timeout(init_budget, store.put_multipart(&path))
                     .await
+                    .map_err(|_| {
+                        S3Error::TransportOrRemote(format!(
+                            "S3 PUT timed out after {}s",
+                            init_budget.as_secs()
+                        ))
+                    })?
                     .map_err(|e| format_object_store_error("PUT", e))?;
-                for chunk in compressed.chunks(MULTIPART_CHUNK_SIZE) {
-                    if let Err(e) = upload.put_part(PutPayload::from(chunk.to_vec())).await {
-                        let _ = upload.abort().await;
-                        return Err(format_object_store_error("PUT", e));
+
+                let deadline = tokio::time::Instant::now() + budget;
+                let mut upload_err: Option<S3Error> = None;
+                let mut offset = 0;
+                while offset < payload.len() {
+                    let end = (offset + MULTIPART_CHUNK_SIZE).min(payload.len());
+                    let part = PutPayload::from_bytes(payload.slice(offset..end));
+                    match tokio::time::timeout_at(deadline, upload.put_part(part)).await {
+                        Ok(Ok(())) => offset = end,
+                        Ok(Err(e)) => {
+                            upload_err = Some(format_object_store_error("PUT", e));
+                            break;
+                        }
+                        Err(_) => {
+                            upload_err = Some(S3Error::TransportOrRemote(format!(
+                                "S3 PUT timed out after {}s",
+                                budget.as_secs()
+                            )));
+                            break;
+                        }
                     }
                 }
-                upload
-                    .complete()
-                    .await
-                    .map_err(|e| format_object_store_error("PUT", e))?;
+                if upload_err.is_none() {
+                    match tokio::time::timeout_at(deadline, upload.complete()).await {
+                        Ok(Ok(_)) => return Ok(()),
+                        Ok(Err(e)) => {
+                            upload_err = Some(format_object_store_error("PUT", e));
+                        }
+                        Err(_) => {
+                            upload_err = Some(S3Error::TransportOrRemote(format!(
+                                "S3 PUT timed out after {}s",
+                                budget.as_secs()
+                            )));
+                        }
+                    }
+                }
+                if let Some(err) = upload_err {
+                    // Best-effort abort so failed/timed-out multipart uploads
+                    // do not leave orphaned parts in the bucket.
+                    let abort_budget = Duration::from_secs(timeout_secs.min(10));
+                    let _ = tokio::time::timeout(abort_budget, upload.abort()).await;
+                    return Err(err);
+                }
             } else {
-                store
-                    .put(&path, PutPayload::from(compressed))
+                tokio::time::timeout(budget, store.put(&path, PutPayload::from_bytes(payload)))
                     .await
+                    .map_err(|_| {
+                        S3Error::TransportOrRemote(format!("S3 PUT timed out after {}s", budget.as_secs()))
+                    })?
                     .map_err(|e| format_object_store_error("PUT", e))?;
             }
             Ok(())
@@ -1556,8 +1732,11 @@ pub fn strip_child_env(cmd: &mut Command) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::hash;
     use crate::store::StoreConfig;
     use std::net::TcpListener;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::thread;
 
     #[test]
@@ -1905,16 +2084,46 @@ timeout_secs = 45
         // of 1024 bytes rejects it without allocating 2 MiB.
         let bomb = compress_zstd(&vec![0u8; 2 << 20]).unwrap();
         assert!(bomb.len() < 1024, "expected tiny compressed bomb, got {} bytes", bomb.len());
-        let err = decompress_zstd_capped(&bomb, 1024).unwrap_err();
+        let err = decompress_zstd_capped(&bomb, 1024, MAX_MANIFEST_ZSTD_WINDOW_LOG).unwrap_err();
         assert!(err.contains("exceeds cap"), "{err}");
 
         // Empty and corrupt zstd payloads are rejected.
-        assert!(decompress_zstd_capped(&[], 1024).is_err());
-        assert!(decompress_zstd_capped(&[0xff, 0xff, 0xff, 0xff], 1024).is_err());
+        assert!(decompress_zstd_capped(&[], 1024, MAX_MANIFEST_ZSTD_WINDOW_LOG).is_err());
+        assert!(decompress_zstd_capped(&[0xff, 0xff, 0xff, 0xff], 1024, MAX_MANIFEST_ZSTD_WINDOW_LOG).is_err());
 
         // Empty slice compresses and round-trips cleanly.
         let empty_zst = compress_zstd(&[]).unwrap();
-        assert_eq!(decompress_zstd_capped(&empty_zst, 1024).unwrap(), Vec::<u8>::new());
+        assert_eq!(
+            decompress_zstd_capped(&empty_zst, 1024, MAX_MANIFEST_ZSTD_WINDOW_LOG).unwrap(),
+            Vec::<u8>::new()
+        );
+
+        // zstd window_log_max is strictly enforced on streaming decoders.
+        let mut enc = zstd::stream::write::Encoder::new(Vec::new(), ZSTD_LEVEL).unwrap();
+        enc.window_log(24).unwrap();
+        enc.write_all(b"window-log-test").unwrap();
+        let big_win = enc.finish().unwrap();
+        assert!(
+            decompress_zstd_capped(&big_win, 1024, MAX_MANIFEST_ZSTD_WINDOW_LOG).is_err(),
+            "frame with window_log=24 must be rejected by window_log_max=23"
+        );
+        assert_eq!(
+            decompress_zstd_capped(&big_win, 1024, MAX_BLOB_ZSTD_WINDOW_LOG).unwrap(),
+            b"window-log-test"
+        );
+
+        // Streaming writer enforces cap and returns exact BLAKE3 digest.
+        let mut sink = Vec::new();
+        let (written, digest) =
+            decompress_zstd_to_writer(&big_win, 1024, MAX_BLOB_ZSTD_WINDOW_LOG, &mut sink).unwrap();
+        assert_eq!(written, 15);
+        assert_eq!(sink, b"window-log-test");
+        assert_eq!(digest, hash::hex_of(b"window-log-test"));
+        let mut bomb_sink = Vec::new();
+        assert!(matches!(
+            decompress_zstd_to_writer(&bomb, 1024, MAX_BLOB_ZSTD_WINDOW_LOG, &mut bomb_sink),
+            Err(BlobWriteError::S3(S3Error::Integrity(ref msg))) if msg.contains("exceeds cap")
+        ));
 
         // Valid round-trip manifest JSON + zstd level 3.
         let blob_sha = hash::hex_of(b"hello world");
@@ -1938,7 +2147,8 @@ timeout_secs = 45
         };
         let encoded = encode_manifest_json(&k2, &m).unwrap();
         let packed = compress_zstd(&encoded).unwrap();
-        let unpacked = decompress_zstd_capped(&packed, MAX_MANIFEST_DECOMPRESSED).unwrap();
+        let unpacked =
+            decompress_zstd_capped(&packed, MAX_MANIFEST_DECOMPRESSED, MAX_MANIFEST_ZSTD_WINDOW_LOG).unwrap();
         let (dec_k2, dec_m) = decode_manifest_json(&unpacked).unwrap();
         assert_eq!(dec_k2, k2);
         assert_eq!(dec_m, m);
@@ -2006,11 +2216,126 @@ timeout_secs = 45
         .unwrap()
         .unwrap();
         let client = S3Client::new(cfg);
-        let err = client.get_object_capped("v2/blobs/aa/oversized.zst", 512).unwrap_err();
+        let err = client.get_object_capped("v2/blobs/aa/oversized.zst", 512, None).unwrap_err();
         assert!(
             matches!(err, S3Error::Integrity(ref msg) if msg.contains("download size cap")),
             "expected Integrity download size cap error, got {err:?}"
         );
         let _ = handle.join();
+    }
+
+    #[test]
+    fn operation_timeout_budget_and_slow_drip_timeout() {
+        assert_eq!(operation_timeout(30, 0), Duration::from_secs(30));
+        assert_eq!(operation_timeout(30, 256 * 1024 - 1), Duration::from_secs(30));
+        assert_eq!(operation_timeout(30, 256 * 1024), Duration::from_secs(31));
+        assert_eq!(operation_timeout(30, 64 << 20), Duration::from_secs(30 + 256));
+        assert_eq!(operation_timeout(1, 2048), Duration::from_secs(1));
+
+        // Slow-drip server sends 1 byte every 150ms (never triggering the 1s
+        // per-chunk read_timeout); the outer size-aware tokio::time::timeout
+        // must still abort the GET after ~1s instead of hanging for 5 minutes.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_srv = Arc::clone(&stop);
+        let handle = thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut req = [0u8; 2048];
+                let _ = stream.read(&mut req);
+                let resp = "HTTP/1.1 200 OK\r\nContent-Length: 2048\r\nConnection: close\r\n\r\n";
+                if stream.write_all(resp.as_bytes()).is_ok() {
+                    let _ = stream.flush();
+                    for _ in 0..2048 {
+                        if stop_srv.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        if stream.write_all(b"a").is_err() || stream.flush().is_err() {
+                            break;
+                        }
+                        thread::sleep(Duration::from_millis(150));
+                    }
+                }
+            }
+        });
+
+        let cfg = resolve_config_with_env(
+            Some(&S3StoreConfig {
+                bucket: Some("drip-test".into()),
+                endpoint: Some(format!("http://{addr}")),
+                timeout_secs: Some(1),
+                ..Default::default()
+            }),
+            |_| None,
+        )
+        .unwrap()
+        .unwrap();
+        let client = S3Client::new(cfg);
+        let err = client.get_object_capped("v2/blobs/aa/drip.zst", 4096, None).unwrap_err();
+        stop.store(true, Ordering::Relaxed);
+        let _ = handle.join();
+        assert!(
+            matches!(err, S3Error::TransportOrRemote(ref msg) if msg.contains("timed out")),
+            "expected TransportOrRemote timeout error on slow-drip stream, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn resolve_active_config_ignores_non_s3_config_errors() {
+        let dir = std::env::temp_dir().join(format!("forge-s3-active-cfg-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let cfg_path = dir.join("config.toml");
+
+        let write_cfg = |content: &str, mode: u32| {
+            fs::write(&cfg_path, content).unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(&cfg_path, fs::Permissions::from_mode(mode)).unwrap();
+            }
+            let _ = mode;
+        };
+
+        // 1. Bad `[store] max_size` with NO `[store.s3]` and no env bucket -> Ok(None).
+        write_cfg("[store]\nmax_size = \"not-a-size\"\n", 0o600);
+        assert!(resolve_active_config_with_env(&dir, |_| None).unwrap().is_none());
+
+        // 2. Relative FORGE_HOME with no env bucket -> Ok(None).
+        assert!(
+            resolve_active_config_with_env(Path::new("relative-forge-home"), |_| None)
+                .unwrap()
+                .is_none()
+        );
+
+        // 3. Untrusted config.toml permissions (0666 on Unix) with no env bucket -> Ok(None).
+        #[cfg(unix)]
+        {
+            write_cfg("[store]\npath = \"/tmp/store\"\n", 0o666);
+            assert!(resolve_active_config_with_env(&dir, |_| None).unwrap().is_none());
+        }
+
+        // 4. Present AND invalid `[store.s3]` still returns Err (even alongside bad `[store]`).
+        write_cfg(
+            "[store]\nmax_size = \"not-a-size\"\n\n[store.s3]\nbucket = \"my-cache\"\naccess_key_id = \"nope\"\n",
+            0o600,
+        );
+        let err = resolve_active_config_with_env(&dir, |_| None).unwrap_err();
+        assert!(err.contains("not allowed in config.toml"), "{err}");
+
+        // 5. No `[store.s3]`, but invalid `FORGE_STORE_S3_BUCKET` env var still returns Err.
+        write_cfg("[store]\nmax_size = \"not-a-size\"\n", 0o600);
+        let env_err = resolve_active_config_with_env(&dir, |k| {
+            (k == "FORGE_STORE_S3_BUCKET").then(|| "INVALID_UPPER".to_string())
+        })
+        .unwrap_err();
+        assert!(env_err.contains("invalid S3 bucket name"), "{env_err}");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

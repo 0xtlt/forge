@@ -421,6 +421,7 @@ name = "forge-tool"
 version = "0.1.10"
 dependencies = [
  "blake3",
+ "bytes",
  "forge",
  "forge-x86_64",
  "futures-util",
