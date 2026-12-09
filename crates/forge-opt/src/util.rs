@@ -24,6 +24,48 @@ pub(crate) fn is_pure_backend_intrinsic(d: &FuncDecl) -> bool {
     d.linkage == Linkage::Import && forge_ir::x86_intrinsic::is_pure_x86_intrinsic(&d.name)
 }
 
+/// Whether `d` is an in-place backend instruction intrinsic (including
+/// memory-accessing single-instruction intrinsics such as `vbroadcastf128`,
+/// `vmaskmovps`, and `prefetch`, excluding fixed-ABI `RawCall` ops like
+/// `cpuid`/`xgetbv`).
+#[inline]
+pub(crate) fn is_backend_intrinsic(d: &FuncDecl) -> bool {
+    d.linkage == Linkage::Import
+        && forge_ir::x86_intrinsic::lookup_x86_intrinsic(&d.name)
+            .is_some_and(|(s, _)| s.kind != forge_ir::x86_intrinsic::X86IntrinsicKind::RawCall)
+}
+
+thread_local! {
+    /// When `true` on the current worker thread, early per-function passes
+    /// (`sroa`, `slotfwd`, `cse`, `tagphi`) leave stack slots of size `>= 32`
+    /// bytes intact so generic SIMD helpers retaining feature-blocked calls do
+    /// not prematurely split `__m256*` values into scalar `i64` phis/copies
+    /// before being inlined into a feature-unlocking (`avx`/`avx2`/`fma`) caller.
+    static DEFER_WIDE_SLOTS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[inline]
+pub(crate) fn defer_wide_slots() -> bool {
+    DEFER_WIDE_SLOTS.with(|c| c.get())
+}
+
+pub(crate) struct DeferWideSlotsGuard(bool);
+
+impl DeferWideSlotsGuard {
+    #[inline]
+    pub(crate) fn enter(defer: bool) -> Self {
+        let prev = DEFER_WIDE_SLOTS.with(|c| c.replace(defer));
+        Self(prev)
+    }
+}
+
+impl Drop for DeferWideSlotsGuard {
+    #[inline]
+    fn drop(&mut self) {
+        DEFER_WIDE_SLOTS.with(|c| c.set(self.0));
+    }
+}
+
 /// Whether every use of a slot address in this block (or outlined suffix)
 /// stays in the region. All of the slot's `StackAddr`s must be in `insts`, and
 /// `outside` marks values with uses the scan cannot see.

@@ -45,6 +45,10 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
 }
 
 const MAX_MEMOP_EXPAND: u64 = 128;
+/// Fixed-size `MemOp::Copy`/`Move`/`Set` touching a `Type::V256`-accessed slot
+/// (such as 4-way AVX2 ChaCha20's 256-byte `8 x v256` state) expand up to this
+/// many bytes (at most 8 `v256` loads + 8 `v256` stores).
+const MAX_V256_MEMOP_EXPAND: u64 = 256;
 /// Copies and fills of up to this many bytes are expanded on wasm32 even
 /// for slots that are only copied (see [`expand_memops`]): one `i64` load
 /// and store.
@@ -123,6 +127,9 @@ struct Analysis {
     slots: Vec<SlotUses>,
     /// (slot, offset) each derived address value points to.
     derived: Vec<(StackSlot, i64)>,
+    /// Non-bad slots that have a `Type::V256` access (or are transitively
+    /// connected to one via a `<= MAX_V256_MEMOP_EXPAND` copy/move).
+    v256_slots: BitSet,
     /// Whether an operand seen is an alias (every operand of the reachable
     /// instructions goes through [`Analysis::derived`]).
     alias_args: std::cell::Cell<bool>,
@@ -164,6 +171,7 @@ fn analyze_inner<const RESOLVED: bool>(f: &Function, rpo: &[Block], mut derived:
     let mut a = Analysis {
         slots: (0..f.slots.len()).map(|_| SlotUses::default()).collect(),
         derived,
+        v256_slots: BitSet::new(f.slots.len()),
         alias_args: std::cell::Cell::new(false),
     };
     let mut has_der = false;
@@ -238,7 +246,7 @@ fn analyze_inner<const RESOLVED: bool>(f: &Function, rpo: &[Block], mut derived:
                 }
                 InstData::MemOp { kind, args: [dst, src, len] } => {
                     bad(&mut a, len);
-                    let small = iconst_of(f, len).is_some_and(|(_, k)| k as u64 <= MAX_MEMOP_EXPAND);
+                    let small = iconst_of(f, len).is_some_and(|(_, k)| k as u64 <= MAX_V256_MEMOP_EXPAND);
                     let mut sides: SmallVec<[Value; 2]> = SmallVec::new();
                     sides.push(dst);
                     if kind != MemOpKind::Set {
@@ -280,10 +288,101 @@ fn analyze_inner<const RESOLVED: bool>(f: &Function, rpo: &[Block], mut derived:
         }
     }
     // Out-of-bounds accesses: leave such slots alone.
+    // Also defer wide slots (`>= 32` bytes) in feature-blocked helpers until
+    // they are inlined into a feature-unlocking caller (or finalized standalone).
+    let defer_wide = crate::util::defer_wide_slots();
+    let mut has_wide_memop = false;
+    let mut has_any_v256 = false;
     for (si, su) in a.slots.iter_mut().enumerate() {
         let size = f.slots[si].size as i64;
-        if su.accesses.iter().any(|x| x.off < 0 || x.off > size - x.ty.bytes() as i64) {
+        if (defer_wide && size >= 32)
+            || su.accesses.iter().any(|x| x.off < 0 || x.off > size - x.ty.bytes() as i64)
+        {
             su.bad = true;
+            continue;
+        }
+        if su.accesses.iter().any(|x| x.ty == Type::V256) {
+            a.v256_slots.insert(si);
+            has_any_v256 = true;
+        }
+        if !has_wide_memop && !su.memops.is_empty() {
+            has_wide_memop = su.memops.iter().any(|&(m, _)| {
+                matches!(*f.inst(m), InstData::MemOp { args: [_, _, len], .. }
+                    if iconst_of(f, len).is_some_and(|(_, k)| k as u64 > MAX_MEMOP_EXPAND))
+            });
+        }
+    }
+    if has_any_v256 {
+        // Propagate `v256_slots` across fixed-size Copy/Move edges between
+        // non-bad slots so intermediate 256-byte state buffers expand as V256.
+        let mut copy_edges: SmallVec<[(usize, usize); 8]> = SmallVec::new();
+        for (si, su) in a.slots.iter().enumerate() {
+            if su.bad {
+                continue;
+            }
+            for &(m, _) in &su.memops {
+                if let InstData::MemOp { kind: MemOpKind::Copy | MemOpKind::Move, args: [dst, src, _] } = *f.inst(m)
+                    && let Some((ds, _)) = a.derived_of::<RESOLVED>(f, dst)
+                    && let Some((ss, _)) = a.derived_of::<RESOLVED>(f, src)
+                    && ds != ss
+                    && ds.index() == si
+                    && !a.slots[ss.index()].bad
+                {
+                    copy_edges.push((ds.index(), ss.index()));
+                }
+            }
+        }
+        if !copy_edges.is_empty() {
+            loop {
+                let mut added = false;
+                for &(ds, ss) in &copy_edges {
+                    let dv = a.v256_slots.contains(ds);
+                    let sv = a.v256_slots.contains(ss);
+                    if dv && !sv {
+                        a.v256_slots.insert(ss);
+                        added = true;
+                    } else if sv && !dv {
+                        a.v256_slots.insert(ds);
+                        added = true;
+                    }
+                }
+                if !added {
+                    break;
+                }
+            }
+        }
+    }
+    if has_wide_memop {
+        // Only keep `128 < len <= 256` memops when at least one side touches a
+        // `v256_slots` member (and constant byte for `Set`). Everything else
+        // escapes as before so non-AVX functions never gain `V256` ops.
+        let derived_v256 = |a: &Analysis, v: Value| -> bool {
+            a.derived_of::<RESOLVED>(f, v)
+                .is_some_and(|(s, _)| !a.slots[s.index()].bad && a.v256_slots.contains(s.index()))
+        };
+        let mut drop_ops: SmallVec<[(usize, usize); 8]> = SmallVec::new();
+        for (si, su) in a.slots.iter().enumerate() {
+            if su.bad || su.memops.is_empty() {
+                continue;
+            }
+            for (mi, &(m, _)) in su.memops.iter().enumerate() {
+                let InstData::MemOp { kind, args: [dst, src, len] } = *f.inst(m) else { continue };
+                let Some((_, k)) = iconst_of(f, len) else { continue };
+                if (k as u64) <= MAX_MEMOP_EXPAND {
+                    continue;
+                }
+                let ok = match kind {
+                    MemOpKind::Set => iconst_of(f, f.resolve(src)).is_some() && derived_v256(&a, dst),
+                    MemOpKind::Copy | MemOpKind::Move => derived_v256(&a, dst) || derived_v256(&a, src),
+                };
+                if !ok {
+                    drop_ops.push((si, mi));
+                }
+            }
+        }
+        for &(si, mi) in drop_ops.iter().rev() {
+            let (_, b) = a.slots[si].memops.remove(mi);
+            a.slots[si].escape(b);
         }
     }
     a
@@ -564,6 +663,7 @@ fn expand_memops(f: &mut Function, an: &Analysis) -> bool {
                     let mut cuts: Vec<i64> = vec![0, len as i64];
                     // Starts of the vector ranges a slot accesses as one vector.
                     let mut vecs: SmallVec<[(i64, Type); 2]> = SmallVec::new();
+                    let mut allow_v256 = false;
                     let mut add_cuts = |v: Value| {
                         if let Some((s, o)) = an.derived(f, v) {
                             // A slot that stays in memory here (not
@@ -574,6 +674,9 @@ fn expand_memops(f: &mut Function, an: &Analysis) -> bool {
                             let su = &an.slots[s.index()];
                             if su.bad || !su.memops.iter().any(|&(m, _)| m == i) {
                                 return;
+                            }
+                            if an.v256_slots.contains(s.index()) && (kind != MemOpKind::Set || set_const.is_some()) {
+                                allow_v256 = true;
                             }
                             for acc in &su.accesses {
                                 if acc.ty.is_vector() && (kind != MemOpKind::Set || set_const.is_some()) {
@@ -606,6 +709,11 @@ fn expand_memops(f: &mut Function, an: &Analysis) -> bool {
                         }
                         while p < end {
                             let rem = end - p;
+                            if allow_v256 && rem >= 32 {
+                                chunks.push((p, Type::V256));
+                                p += 32;
+                                continue;
+                            }
                             let sz = [8i64, 4, 2, 1].into_iter().find(|&s| s <= rem).unwrap();
                             chunks.push((p, Type::int(sz as u32 * 8).unwrap()));
                             p += sz;
@@ -863,26 +971,27 @@ fn coalesce_v256_copies(f: &mut Function, an: &Analysis) -> bool {
                 continue;
             }
             let (src_base, src_off) = norm_addr(f, la, lo);
-            // Allow source loads either earlier in `b`, or in `entry` when the
-            // source is a non-escaping slot never modified outside `entry` (and
-            // not modified after `lp` in `entry`).
+            // Allow source loads either earlier in `b`, from a non-escaping
+            // slot written only in `entry` (immutable everywhere else, and not
+            // overwritten after `li`'s live index in `entry`), or from any
+            // dominating `readonly` load (e.g. `&self.v1` in `memchr`).
             let same_block = lb == b && lp < pos;
             let entry_immutable = lb != b
-                && lb == entry
-                && b != entry
                 && matches!(src_base, AddrBase::Slot(s) if slot_only_written_in_entry(s))
-                // `entry` may already have been rewritten above, so look up `li`'s live index.
-                && f.block_insts(entry).iter().position(|&x| x == li).is_some_and(|cur_lp| {
-                    !f.block_insts(entry)[cur_lp + 1..].iter().any(|&ei| match *f.inst(ei) {
-                        InstData::Store { addr, offset, value, .. } => {
-                            let (eb, eo) = norm_addr(f, addr, offset);
-                            !disjoint_ranges(eb, eo, i64::from(f.value_type(value).bytes()), src_base, src_off, i64::from(ty.bytes()))
-                        }
-                        InstData::Call { .. } | InstData::CallIndirect { .. } => false,
-                        _ => f.inst(ei).writes_memory(),
-                    })
-                });
-            if !same_block && !entry_immutable {
+                && (lb != entry
+                    || f.block_insts(entry).iter().position(|&x| x == li).is_some_and(|cur_lp| {
+                        // `entry` may already have been rewritten above, so look up `li`'s live index.
+                        !f.block_insts(entry)[cur_lp + 1..].iter().any(|&ei| match *f.inst(ei) {
+                            InstData::Store { addr, offset, value, .. } => {
+                                let (eb, eo) = norm_addr(f, addr, offset);
+                                !disjoint_ranges(eb, eo, i64::from(f.value_type(value).bytes()), src_base, src_off, i64::from(ty.bytes()))
+                            }
+                            InstData::Call { .. } | InstData::CallIndirect { .. } => false,
+                            _ => f.inst(ei).writes_memory(),
+                        })
+                    }));
+            let readonly_dom = lb != b && lf.contains(MemFlags::READONLY);
+            if !same_block && !entry_immutable && !readonly_dom {
                 continue;
             }
             let (dst_base, dst_off) = norm_addr(f, sa, so);
@@ -1032,7 +1141,8 @@ fn coalesce_v256_copies(f: &mut Function, an: &Analysis) -> bool {
             // `src` so loading `src` at `store_last` reads the exact same bytes.
             if any_same_block_load {
                 let src_private = matches!(c0.src_base, AddrBase::Slot(s) if an.slots[s.index()].escapes.is_empty());
-                let src_immutable_in_b = matches!(c0.src_base, AddrBase::Slot(s) if b != entry && slot_only_written_in_entry(s));
+                let src_immutable_in_b = load_flags.contains(MemFlags::READONLY)
+                    || matches!(c0.src_base, AddrBase::Slot(s) if b != entry && slot_only_written_in_entry(s));
                 if !src_immutable_in_b {
                     for (pos, &inst) in insts.iter().enumerate().take(store_last + 1).skip(min_load + 1) {
                         if store_positions.contains(&pos) {
@@ -2898,5 +3008,104 @@ block1:
         let a = run_outcome(&before, id, &[v, Val::i64(5)], 1000);
         let b = run_outcome(&after, id, &[v, Val::i64(5)], 1000);
         assert_eq!(a.result.unwrap(), b.result.unwrap());
+    }
+
+    #[test]
+    fn expands_and_promotes_256_byte_v256_state_copy() {
+        // ChaCha20 4-way AVX2 pattern: 256-byte (`8 x v256`) state copied
+        // between stack slots via `memcpy(..., 256)`. Must expand into `v256`
+        // ops and promote completely to SSA `v256` with 0 `MemOp`s and 0 stack
+        // loads/stores. A non-AVX 256-byte copy must stay untouched (no V256).
+        let src = r#"
+func @chacha_state_avx2(v256, v256) -> v256 export {
+  ss0 = slot 256 align 32
+  ss1 = slot 256 align 32
+block0(a: v256, b: v256):
+  p0 = stack_addr ss0
+  p1 = stack_addr ss1
+  c256 = iconst.i64 256
+  z = iconst.i8 0
+  memset p0, z, c256
+  store notrap a, p0
+  store notrap b, p0+32
+  store notrap a, p0+64
+  store notrap b, p0+96
+  store notrap a, p0+128
+  store notrap b, p0+160
+  store notrap a, p0+192
+  store notrap b, p0+224
+  memcpy p1, p0, c256
+  v0 = load.v256 notrap p1
+  v1 = load.v256 notrap p1+32
+  v2 = load.v256 notrap p1+64
+  v3 = load.v256 notrap p1+96
+  v4 = load.v256 notrap p1+128
+  v5 = load.v256 notrap p1+160
+  v6 = load.v256 notrap p1+192
+  v7 = load.v256 notrap p1+224
+  s0 = viadd.i32x8 v0, v1
+  s1 = viadd.i32x8 v2, v3
+  s2 = viadd.i32x8 v4, v5
+  s3 = viadd.i32x8 v6, v7
+  t0 = vbxor.i64x4 s0, s1
+  t1 = vbxor.i64x4 s2, s3
+  r = viadd.i32x8 t0, t1
+  return r
+}
+func @non_avx_256_copy(i64) -> i64 export {
+  ss0 = slot 256 align 8
+  ss1 = slot 256 align 8
+block0(x: i64):
+  p0 = stack_addr ss0
+  p1 = stack_addr ss1
+  c256 = iconst.i64 256
+  store notrap x, p0
+  memcpy p1, p0, c256
+  r = load.i64 notrap p1
+  return r
+}
+"#;
+        let before = forge_ir::parse::parse_module(src).unwrap();
+        forge_ir::verify::verify_module(&before).unwrap();
+        let mut after = before.clone();
+
+        let avx_id = before.decls.func_by_name("chacha_state_avx2").unwrap();
+        let plain_id = before.decls.func_by_name("non_avx_256_copy").unwrap();
+        assert!(sroa(after.bodies[avx_id.index()].as_mut().unwrap()));
+        let _ = sroa(after.bodies[plain_id.index()].as_mut().unwrap());
+        forge_ir::verify::verify_module(&after).unwrap();
+
+        let f_avx = after.bodies[avx_id.index()].as_ref().unwrap();
+        let memops = f_avx
+            .layout_insts()
+            .filter(|&(_, i)| matches!(f_avx.inst(i), InstData::MemOp { .. }))
+            .count();
+        let loads_stores = f_avx
+            .layout_insts()
+            .filter(|&(_, i)| matches!(f_avx.inst(i), InstData::Load { .. } | InstData::Store { .. }))
+            .count();
+        assert_eq!(memops, 0, "chacha_state_avx2 must expand 256-byte MemOps:\n{f_avx}");
+        assert_eq!(loads_stores, 0, "chacha_state_avx2 must promote all 8 V256 fields to SSA:\n{f_avx}");
+
+        let f_plain = after.bodies[plain_id.index()].as_ref().unwrap();
+        let plain_memops = f_plain
+            .layout_insts()
+            .filter(|&(_, i)| matches!(f_plain.inst(i), InstData::MemOp { kind: MemOpKind::Copy, .. }))
+            .count();
+        assert_eq!(plain_memops, 1, "non-AVX 256-byte MemOp::Copy must remain untouched:\n{f_plain}");
+        let plain_has_v256 = f_plain.values.iter().any(|v| v.ty == Type::V256)
+            || f_plain.layout_insts().any(|(_, i)| matches!(f_plain.inst(i), InstData::Load { ty: Type::V256, .. } | InstData::VConcat { .. }));
+        assert!(!plain_has_v256, "non-AVX function must never gain V256 ops:\n{f_plain}");
+
+        let va = Val::v256(0x0102_0304_0506_0708_1112_1314_1516_1718, 0x2122_2324_2526_2728_3132_3334_3536_3738);
+        let vb = Val::v256(0x0a0b_0c0d_0e0f_1011_1213_1415_1617_1819, 0x2a2b_2c2d_2e2f_3031_3233_3435_3637_3839);
+        assert_eq!(
+            run_outcome(&before, avx_id, &[va, vb], 10_000).result.unwrap(),
+            run_outcome(&after, avx_id, &[va, vb], 10_000).result.unwrap(),
+        );
+        assert_eq!(
+            run_outcome(&before, plain_id, &[Val::i64(0x1234_5678_9abc_def0)], 10_000).result.unwrap(),
+            run_outcome(&after, plain_id, &[Val::i64(0x1234_5678_9abc_def0)], 10_000).result.unwrap(),
+        );
     }
 }

@@ -1831,6 +1831,12 @@ struct PredMem {
     calls: SmallVec<[Inst; 2]>,
 }
 
+#[inline]
+fn is_deferred_wide_slot(f: &Function, base: Base) -> bool {
+    crate::util::defer_wide_slots()
+        && matches!(base, Base::Slot(s) if f.slots[s.index()].size >= 32)
+}
+
 impl PredMem {
     fn scan(f: &Function, cx: &PassCtx, alias: &AliasInfo, block: Block, below_dom: bool) -> PredMem {
         let mut pm = PredMem { block, clean: false, below_dom, opaque: false, facts: SmallVec::new(), writes: SmallVec::new(), calls: SmallVec::new() };
@@ -1844,7 +1850,7 @@ impl PredMem {
                 InstData::Load { ty, flags, addr, offset } => {
                     let (base, off) = decompose(f, addr, offset as i64);
                     let l = Loc { base, off, size: ty.bytes() as u64 };
-                    if base != Base::Unknown && !flags.contains(MemFlags::VOLATILE) && !pm.facts.iter().any(|m| m.loc == l) && pm.facts.len() < 8 {
+                    if base != Base::Unknown && !is_deferred_wide_slot(f, base) && !flags.contains(MemFlags::VOLATILE) && !pm.facts.iter().any(|m| m.loc == l) && pm.facts.len() < 8 {
                         pm.facts.push(MemFact { loc: l, val: f.first_result(i), readonly: false });
                     }
                 }
@@ -1857,7 +1863,7 @@ impl PredMem {
                     } else {
                         pm.writes.push((l, i));
                     }
-                    if !flags.contains(MemFlags::VOLATILE) && base != Base::Unknown && pm.facts.len() < 8 {
+                    if !flags.contains(MemFlags::VOLATILE) && base != Base::Unknown && !is_deferred_wide_slot(f, base) && pm.facts.len() < 8 {
                         pm.facts.push(MemFact { loc: l, val: f.resolve(value), readonly: false });
                     }
                 }
@@ -2004,6 +2010,7 @@ fn merge_loads(
                     let l = Loc { base, off, size: ty.bytes() as u64 };
                     if !flags.contains(MemFlags::VOLATILE)
                         && matches!(base, Base::Val(_) | Base::Slot(_))
+                        && !is_deferred_wide_slot(f, base)
                         && i32::try_from(off).is_ok()
                         && !stores.iter().any(|&(s, si)| may_alias_at(alias, b, si, &s, &l))
                         && !w.iter().any(|x| x.0 == l)
@@ -2566,7 +2573,7 @@ fn join_loads(
                 // The address exists on entry (any definition inside `b` must precede `i`).
                 let on_entry = match l.base {
                     Base::Val(v) => !f.value_inst(v).is_some_and(|d| block_insts[..idx].contains(&d)),
-                    Base::Slot(_) => true,
+                    Base::Slot(s) => !(crate::util::defer_wide_slots() && f.slots[s.index()].size >= 32),
                     _ => false,
                 };
                 if on_entry
@@ -3281,7 +3288,7 @@ fn process_block(
             InstData::Load { ty, flags, addr, offset } if !flags.contains(MemFlags::VOLATILE) => {
                 let (base, off) = decompose(f, addr, offset as i64);
                 let l = Loc { base, off, size: ty.bytes() as u64 };
-                if base == Base::Unknown {
+                if base == Base::Unknown || is_deferred_wide_slot(f, base) {
                     if dirty_out {
                         out.push(inst);
                     }
@@ -3361,7 +3368,7 @@ fn process_block(
                     if !mem.is_empty() {
                         mem.retain(|m| !may_alias_at(alias, b, inst, &m.loc, &l));
                     }
-                    if !flags.contains(MemFlags::VOLATILE) && base != Base::Unknown {
+                    if !flags.contains(MemFlags::VOLATILE) && base != Base::Unknown && !is_deferred_wide_slot(f, base) {
                         push_fact(mem, MemFact { loc: l, val: value, readonly: false });
                     }
                 }
