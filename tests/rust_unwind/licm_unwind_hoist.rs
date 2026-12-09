@@ -48,6 +48,9 @@ fn loop_post_call_vtable(x: Option<&dyn Foo>, mut n: u32) -> u32 {
 }
 
 fn main() {
+    // Silence the default panic hook so OS thread IDs on stderr don't differ across runs.
+    std::panic::set_hook(Box::new(|_| {}));
+
     let r1 = std::panic::catch_unwind(|| loop_guarded_dyn(black_box(None), black_box(0)));
     println!("none_stop={}", r1.is_err());
 
