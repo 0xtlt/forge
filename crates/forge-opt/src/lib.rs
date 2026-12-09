@@ -14,7 +14,7 @@
 //! * `FORGE_PRINT_AFTER=pass|inline|all`: print the function after the pass
 //!   (`FORGE_PRINT_FUNC=substr` limits it to matching function names).
 //! * `FORGE_OPT_TIME=1`: print per-pass timings at the end of `optimize_module`.
-//! * `FORGE_VECTORIZE=0`: keep `loop_vectorize` and `slp` out of the pipelines.
+//! * `FORGE_VECTORIZE=0`: keep `loop_vectorize`, `slp` and `slp_pairs` out of the pipelines.
 //! * `FORGE_NO_FNATTR=1`: no inferred function attributes ([`fnattr`]): every
 //!   call is opaque again. `FORGE_PRINT_FNATTR=1` prints the summaries.
 //! * `FORGE_NO_SRET_PROMOTE=1`: keep wasm32 `sret` results in memory

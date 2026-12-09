@@ -106,7 +106,7 @@ fn usage() -> ExitCode {
          \x20     --unwind     compile the units without panic=abort with Forge too (the default\n\
          \x20                  unless the profile says panic = \"abort\")\n\
          \x20     --no-store   do not read or write the shared store\n\
-         \x20     --host-macros  compile proc-macros and host libraries with Forge too (Apple Arm64\n\
+         \x20     --host-macros  compile proc-macros and host libraries with Forge too (macOS\n\
          \x20                  and Linux glibc hosts; also FORGE_HOST_MACROS=1; one that rustc cannot\n\
          \x20                  load goes back to LLVM)\n\
          \x20     --power auto|eco|max  how much of the machine to use (also FORGE_POWER): auto leaves up to\n\

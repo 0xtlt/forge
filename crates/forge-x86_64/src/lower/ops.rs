@@ -372,9 +372,6 @@ impl<'a> Lower<'a> {
 
     // ------------------------------------------------------------ helpers
 
-    /// Address mode for an access at `addr + offset`:
-    /// `[base + index << shift + disp]`, folding constant offsets, stack
-    /// slots, and one add with an optionally scaled index.
     /// 8-byte loads from `[s + o]`, `[s + o + 8]` stored only to `[d + p]`,
     /// `[d + p + 8]`: one 16-byte `movups` load and store (8 bytes of code
     /// instead of 16), as a copy of 16 bytes or more is.
@@ -523,6 +520,9 @@ impl<'a> Lower<'a> {
         true
     }
 
+    /// Address mode for an access at `addr + offset`:
+    /// `[base + index << shift + disp]`, folding constant offsets, stack
+    /// slots, and one add with an optionally scaled index.
     pub(super) fn amode(&mut self, addr: Value, offset: i64, user: Inst) -> AMode {
         let mut a = self.f.resolve(addr);
         let mut disp = offset;

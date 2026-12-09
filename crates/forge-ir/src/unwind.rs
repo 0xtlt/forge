@@ -39,9 +39,10 @@ impl Function {
     }
 }
 
-/// The cleanup code of `f`: per block, whether it is only reached through
-/// an unwind edge (landing pads and what they alone lead to). Empty for a
-/// function without `invoke`.
+/// The cleanup code of `f`: per block, whether no path from the entry
+/// reaches it without crossing an unwind edge (landing pads and what they
+/// alone lead to). Blocks unreachable from the entry are also marked.
+/// Empty for a function without `invoke`.
 pub fn cleanup_blocks(f: &Function) -> Vec<bool> {
     if !f.has_invoke() {
         return Vec::new();

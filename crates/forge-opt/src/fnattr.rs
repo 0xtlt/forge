@@ -21,8 +21,10 @@
 //! bottom-up order of [`crate::inline`]. A callee without a summary
 //! (imported, indirect, or a cycle member that is not final yet) is assumed
 //! to do anything; self-recursion is solved optimistically (greatest
-//! fixpoint). Calls to `noreturn` functions are ignored: nothing runs after
-//! them.
+//! fixpoint). A `noreturn` call is ignored only when it cannot unwind:
+//! nothing runs after it. A call that may unwind hands control to the
+//! cleanup code of the caller (a panic formats its message, runs hooks and
+//! drops values), so its writes and captures count like any other call.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 

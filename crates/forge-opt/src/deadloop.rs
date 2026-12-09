@@ -10,11 +10,17 @@
 //! non-volatile loads), none of its values is used outside it, and all its
 //! exit edges go to one block with the same arguments (defined outside the
 //! loop). Rust has no forward-progress guarantee, so the loop must also
-//! provably terminate: its header reads memory at a pointer that every back
-//! edge advances by a nonzero constant. An endless run would read ever
-//! further away from any allocation, which is undefined behavior, so every
-//! defined execution leaves the loop, through the one exit, with the same
-//! arguments. (This is syn's `Cursor` walk over `None` groups whose result
+//! provably terminate. Both accepted proofs require an integer header
+//! parameter advanced by the same nonzero constant on every back edge and an
+//! acyclic body apart from those back edges. A header load through that
+//! parameter proves termination: an endless run would read ever further away
+//! from any allocation, which is undefined behavior. Alternatively, a test
+//! dominating every latch can compare the parameter (or its next value) with
+//! a loop-invariant bound: `!=` requires an odd step, ordered tests require a
+//! unit step in the appropriate direction, and inclusive tests also require a
+//! non-extreme constant bound. Every defined execution therefore leaves the
+//! loop through the one exit with the same arguments. (This is syn's `Cursor`
+//! walk over `None` groups whose result
 //! `peek_keyword` drops; LLVM keeps it: it cannot assume progress for Rust.)
 
 use forge_ir::*;

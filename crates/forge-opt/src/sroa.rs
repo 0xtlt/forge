@@ -1,8 +1,13 @@
 //! Scalar replacement of aggregates + mem2reg.
 //!
-//! A stack slot is promoted when every use of its address (through constant
-//! offsets) is a non-volatile load or store address, or a `memcpy`/`memmove`/
-//! `memset` operand with a small constant length. Memory operations touching
+//! A stack slot is promoted when its address is only used by non-volatile
+//! loads and stores (through constant offsets), or as a `memcpy`/`memmove`/
+//! `memset` operand with a small constant length; if the address escapes
+//! (passed to a call, stored, used as a block argument, ...), the blocks
+//! reachable from the escaping uses keep memory semantics and everything else
+//! is still promoted: on every edge entering that escaped region the promoted
+//! fields are stored back to the slot (within a bounded budget). Memory
+//! operations touching
 //! such slots are first expanded into loads/stores, chunked along the field
 //! boundaries of the slots involved. Accesses are then partitioned into
 //! fields: identical `(offset, size)` accesses form a field of that type
