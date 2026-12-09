@@ -546,6 +546,21 @@ impl<'a> P<'a> {
                 d.nounwind = true
             } else if self.eat_ident("dropglue") {
                 d.drop_glue = true
+            } else if self.eat_ident("target_features") {
+                let raw = self.string()?;
+                let feats: Vec<String> = raw
+                    .split(',')
+                    .map(|f| f.trim())
+                    .filter(|f| !f.is_empty())
+                    .map(str::to_string)
+                    .collect();
+                if feats.is_empty() {
+                    return self.err("target_features requires at least one feature name");
+                }
+                if feats.iter().any(|f| !crate::TargetFeatures::is_valid_name(f)) {
+                    return self.err("invalid target feature name");
+                }
+                d.target_features = crate::TargetFeatures::new(feats);
             } else if self.eat_ident("wasmimport") {
                 d.wasm_import = Some(Box::new(crate::WasmImport { module: self.string()?, name: self.string()? }));
             } else {

@@ -238,6 +238,9 @@ pub fn encode_binary_module(module: &Module) -> io::Result<Vec<u8>> {
     if module.decls.datas.iter().any(|d| d.section.is_some()) {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "forge-lto 3 does not support link_section"));
     }
+    if module.decls.funcs.iter().any(|f| f.target_features.is_some()) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "forge-lto 3 does not support target_features"));
+    }
     let work: Vec<(FuncId, &Function)> = module.defined_funcs().collect();
     let n = work.len();
     type EncodedFunc = (Vec<FuncId>, Vec<DataId>, Vec<u8>);

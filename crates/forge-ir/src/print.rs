@@ -237,6 +237,10 @@ fn write_func_attrs(s: &mut String, f: &FuncDecl) {
     if f.drop_glue {
         s.push_str(" dropglue");
     }
+    if let Some(tf) = &f.target_features {
+        s.push_str(" target_features ");
+        write_bytes(s, tf.as_slice().join(",").as_bytes());
+    }
     if let Some(import) = &f.wasm_import {
         s.push_str(" wasmimport ");
         write_bytes(s, import.module.as_bytes());

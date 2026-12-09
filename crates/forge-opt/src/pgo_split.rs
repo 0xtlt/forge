@@ -165,6 +165,7 @@ pub fn run(m: &mut Module) -> PgoSplitStats {
         }
 
         let parent_name = m.decls.func(fid).name.clone();
+        let parent_features = m.decls.func(fid).target_features.clone();
         let mut any_outlined = false;
         for plan in plans {
             let suffix = next_suffix.entry(parent_name.clone()).or_insert(0);
@@ -184,6 +185,7 @@ pub fn run(m: &mut Module) -> PgoSplitStats {
                 decl.inline = InlineHint::Never;
                 decl.nounwind = plan.nounwind;
                 decl.noreturn = noreturn;
+                decl.target_features = parent_features.clone();
             }
             crate::layout::layout(&mut cold_fn, Some(&m.decls));
             crate::compact::compact(&mut cold_fn);

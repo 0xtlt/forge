@@ -151,6 +151,7 @@ fn structural_fingerprint(f: &Function, decl: &FuncDecl, is_cand: &[bool], pre_l
     f.aarch64_fp16.hash(&mut h);
     f.stack_protector.hash(&mut h);
     (decl.nounwind, decl.noreturn, decl.cold, decl.drop_glue).hash(&mut h);
+        decl.target_features.hash(&mut h);
     if pre_late {
         f.opt_cap.hash(&mut h);
         f.opt_size.hash(&mut h);
@@ -380,6 +381,7 @@ fn merge_direct_duplicates_impl(m: &mut Module, pre_late: bool) {
             let d = m.decls.func(rep);
             let g = m.body(rep).unwrap();
             (decl.nounwind, decl.noreturn, decl.cold, decl.drop_glue) == (d.nounwind, d.noreturn, d.cold, d.drop_glue)
+                && decl.target_features == d.target_features
                 && same_tables(f, g)
                 && (!pre_late || same_pre_late_facts(f, g))
                 && (whole || f.emit_order == g.emit_order)
@@ -690,6 +692,7 @@ fn merge_shared_callees_with_uses(m: &mut Module, cached_uses: Option<Uses>, all
                 let (cid, ref cand_sk) = skels[cand_si];
                 let (g, d) = (m.body(cid).unwrap(), m.decls.func(cid));
                 if (d.nounwind, d.noreturn, d.cold, d.drop_glue) != (r.nounwind, r.noreturn, r.cold, r.drop_glue)
+                    || d.target_features != r.target_features
                     || !rep_sk.same_structure(cand_sk, f, g)
                 {
                     misses += 1;
@@ -879,6 +882,7 @@ fn merge_shared_callees_with_uses(m: &mut Module, cached_uses: Option<Uses>, all
         hd.nounwind = r.nounwind;
         hd.noreturn = r.noreturn;
         hd.drop_glue = r.drop_glue;
+        hd.target_features = r.target_features;
         if let Some(dbg) = m.decls.debug.as_deref_mut()
             && let Some(rep_dbg) = dbg.funcs.iter().find(|d| d.func == rep).cloned()
         {
@@ -1119,6 +1123,7 @@ impl Skeleton {
         f.aarch64_fp16.hash(&mut h);
         f.stack_protector.hash(&mut h);
         (decl.nounwind, decl.noreturn, decl.cold, decl.drop_glue).hash(&mut h);
+        decl.target_features.hash(&mut h);
         f.slots.hash(&mut h);
         block_shapes.hash(&mut h);
         ops.hash(&mut h);
@@ -1397,6 +1402,7 @@ fn merge_parameterized_with_uses(m: &mut Module, allow_warm: bool) -> (bool, Use
                 let (cid, ref cand_sk) = skels[cand_si];
                 let (g, d) = (m.body(cid).unwrap(), m.decls.func(cid));
                 if (d.nounwind, d.noreturn, d.cold, d.drop_glue) != (r.nounwind, r.noreturn, r.cold, r.drop_glue)
+                    || d.target_features != r.target_features
                     || !rep_sk.same_structure(cand_sk, f, g)
                 {
                     misses += 1;
@@ -1627,6 +1633,7 @@ fn prepare_parameterized(
     let helper = m.declare_func(&helper_name, body.sig.clone(), Linkage::Local);
     let d = &mut m.decls.funcs[helper.index()];
     (d.nounwind, d.noreturn, d.cold, d.drop_glue, d.inline) = (r.nounwind, r.noreturn, r.cold, r.drop_glue, r.inline);
+    d.target_features = r.target_features;
     if let Some(dbg) = m.decls.debug.as_deref_mut()
         && let Some(rep_dbg) = dbg.funcs.iter().find(|d| d.func == rep).cloned()
     {
@@ -1769,6 +1776,23 @@ block0(x: i64):
         let n = m.defined_funcs().count();
         merge_direct_duplicates(&mut m);
         assert_eq!(m.defined_funcs().count(), n, "{m}");
+        forge_ir::verify::verify_module(&m).unwrap();
+    }
+
+    #[test]
+    fn distinct_decl_target_features_do_not_merge_and_shared_body_inherits_them() {
+        let mut m = specialized_module();
+        let a = m.decls.func_by_name("a").unwrap();
+        let b = m.decls.func_by_name("b").unwrap();
+        m.decls.funcs[a.index()].target_features = TargetFeatures::new(vec!["aes".into()]);
+        let n = m.decls.funcs.len();
+        run(&mut m);
+        assert_eq!(m.decls.funcs.len(), n, "distinct target_features must not share a body");
+
+        m.decls.funcs[b.index()].target_features = TargetFeatures::new(vec!["aes".into()]);
+        run(&mut m);
+        assert_eq!(m.decls.funcs.len(), n + 1, "matching target_features may share a body");
+        assert_eq!(m.decls.funcs[n].target_features(), &["aes"]);
         forge_ir::verify::verify_module(&m).unwrap();
     }
 
