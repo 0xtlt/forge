@@ -9,7 +9,8 @@
 //! ```
 //!
 //! The release archives are the ones `install.sh` downloads:
-//! `forge-<tag>-<target>.tar.gz`, with `bin/forge`, `backend/<plugin>` and
+//! `forge-<tag>-<target>.tar.gz`, with `bin/forge` (`bin/forge.exe` on
+//! Windows), `backend/<plugin>` and
 //! `manifest.json`, listed in the release's `SHA256SUMS.txt`. Downloads go
 //! through `curl`, archives are unpacked by `tar`, and every archive is
 //! checked against its SHA-256 before anything is replaced.
@@ -31,8 +32,21 @@ pub const STABLE_TOOLCHAIN: &str = STABLE_TOOLCHAINS[0];
 /// All stable rustc toolchains Forge ships prebuilt backends for (primary first).
 pub const STABLE_TOOLCHAINS: &[&str] = &["1.100.1", "1.99.1"];
 /// The hosts a release archive is built for.
-pub const RELEASE_TARGETS: &[&str] = &["aarch64-apple-darwin", "x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"];
+pub const RELEASE_TARGETS: &[&str] =
+    &["aarch64-apple-darwin", "x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu", "x86_64-pc-windows-msvc"];
 const SUMS: &str = "SHA256SUMS.txt";
+/// The prefix of the directory an update keeps the replaced files in.
+const BACKUP_TAG: &str = "update-backup";
+/// The prefix of the directory a failed rollback leaves the files it could
+/// not put back in, for the user: old backups are removed, these are not.
+const RECOVERY_TAG: &str = "update-recovery";
+/// The file in the Forge home whose lock serializes updates.
+const LOCK_FILE: &str = ".self-update.lock";
+
+/// The `forge` binary, relative to an install (and to a release archive).
+fn forge_bin() -> PathBuf {
+    Path::new("bin").join(format!("forge{}", std::env::consts::EXE_SUFFIX))
+}
 
 /// What this binary is: set by the release workflows at build time.
 #[derive(Debug, Clone, PartialEq)]
@@ -257,7 +271,8 @@ fn curl(args: &[&str]) -> Result<Vec<u8>, String> {
 
 fn latest_tag(repo: &str) -> Result<String, String> {
     let url = format!("https://github.com/{repo}/releases/latest");
-    let effective = curl(&["-o", "/dev/null", "-w", "%{url_effective}", &url])?;
+    let null = if cfg!(windows) { "NUL" } else { "/dev/null" };
+    let effective = curl(&["-o", null, "-w", "%{url_effective}", &url])?;
     tag_from_latest_url(&String::from_utf8_lossy(&effective))
         .ok_or_else(|| format!("{repo} has no stable release yet (try --nightly)"))
 }
@@ -380,7 +395,7 @@ fn install(repo: &str, tag: &str, target: &str) -> Result<(), String> {
     }
     regular_dir(&unpacked.join("bin"))?;
     let unpacked_backend = regular_dir(&unpacked.join("backend"))?;
-    let new_bin = regular_file(&unpacked.join("bin").join("forge"))?;
+    let new_bin = regular_file(&unpacked.join(forge_bin()))?;
     regular_file(&unpacked_backend.join(PLUGIN))?;
     // Additional per-toolchain plugins packaged under `backend/<toolchain>/<PLUGIN>`.
     let mut plugins = vec![Path::new("backend").join(PLUGIN)];
@@ -430,7 +445,7 @@ fn install(repo: &str, tag: &str, target: &str) -> Result<(), String> {
     }
 
     let mut files = plugins.clone();
-    files.push(PathBuf::from("bin/forge"));
+    files.push(forge_bin());
     let has_manifest = if manifest.is_file() {
         regular_file(&manifest)?;
         files.push(PathBuf::from("manifest.json"));
@@ -447,7 +462,7 @@ fn install(repo: &str, tag: &str, target: &str) -> Result<(), String> {
         store::create_private_dir_all(parent).map_err(|e| io(parent, e))?;
         fs::rename(unpacked.join(file), &staged).map_err(|e| io(&staged, e))?;
     }
-    let setup = Command::new(prepared.join("bin/forge"))
+    let setup = Command::new(prepared.join(forge_bin()))
         .env("FORGE_HOME", &prepared)
         .env_remove("FORGE_BACKEND")
         .arg("setup")
@@ -508,34 +523,36 @@ fn reject_symlink(p: &Path) -> Result<(), String> {
 /// and keep any backups that could not be restored.
 fn replace_files_atomically(home: &Path, swaps: &[(Option<PathBuf>, PathBuf)]) -> Result<(), String> {
     let io = |p: &Path, e: std::io::Error| format!("{}: {e}", p.display());
-    // Release hosts are Unix. Serialize the live swaps so rolling one update
-    // back cannot undo another update that just succeeded.
-    #[cfg(unix)]
+    // Serialize the live swaps so rolling one update back cannot undo
+    // another update that just succeeded. A regular file, because Windows
+    // does not lock a directory; the file stays.
     let _lock = {
-        let dir = fs::File::open(home).map_err(|e| io(home, e))?;
-        dir.lock().map_err(|e| io(home, e))?;
-        dir
+        let path = home.join(LOCK_FILE);
+        let mut options = fs::File::options();
+        options.read(true).write(true).create(true).truncate(false);
+        // A symbolic link planted there is not followed.
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, libc::O_NOFOLLOW);
+        let file = options.open(&path).map_err(|e| io(&path, e))?;
+        file.lock().map_err(|e| io(&path, e))?;
+        file
     };
-    let backup_dir = private_tmp::PrivateDir::new_in(home, "update-backup").map_err(|e| io(home, e))?;
+    #[cfg(windows)]
+    remove_old_backups(home);
+    let backup_dir = private_tmp::PrivateDir::new_in(home, BACKUP_TAG).map_err(|e| io(home, e))?;
+    // Windows cannot rename a file over a running executable (the forge.exe
+    // doing this update), but it can rename the executable away: there, the
+    // backups are the destinations moved aside, and a failure puts all of
+    // them back.
+    let moved = cfg!(windows);
     let mut backups = Vec::with_capacity(swaps.len());
     for (idx, (_, to)) in swaps.iter().enumerate() {
         let dst = backup_dir.path().join(format!("old-{idx}"));
-        let backup = match fs::symlink_metadata(to) {
-            Ok(md) if md.file_type().is_file() => {
-                fs::hard_link(to, &dst)
-                    .or_else(|_| fs::copy(to, &dst).map(|_| ()))
-                    .map_err(|e| io(&dst, e))?;
-                Some(dst)
-            }
-            Ok(md) if md.is_symlink() => {
-                fs::hard_link(to, &dst).map_err(|e| io(&dst, e))?;
-                Some(dst)
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-            Err(e) => return Err(io(to, e)),
-            Ok(_) => return Err(format!("{} is not an installed file", to.display())),
-        };
-        backups.push((to.as_path(), backup));
+        match back_up(to, &dst, moved) {
+            Ok(backup) => backups.push((to.as_path(), backup)),
+            Err(e) if moved => return Err(restore_files(e, &backups, backup_dir)),
+            Err(e) => return Err(e),
+        }
     }
     for (idx, (from, to)) in swaps.iter().enumerate() {
         let result = match from {
@@ -546,14 +563,53 @@ fn replace_files_atomically(home: &Path, swaps: &[(Option<PathBuf>, PathBuf)]) -
             },
         };
         if let Err(e) = result {
-            return Err(restore_files(io(to, e), &backups[..idx], backup_dir));
+            let undo = if moved { backups.len() } else { idx };
+            return Err(restore_files(io(to, e), &backups[..undo], backup_dir));
         }
     }
     Ok(())
 }
 
+/// Removes the backups earlier updates could not: Windows does not delete
+/// an executable while it runs, and the forge.exe that ran an update is in
+/// its backup. A backup less than a day old may belong to an update still
+/// running, and is kept.
+#[cfg(windows)]
+fn remove_old_backups(home: &Path) {
+    let prefix = format!("forge-{BACKUP_TAG}-");
+    let Ok(entries) = fs::read_dir(home) else { return };
+    for entry in entries.flatten() {
+        let old = entry
+            .metadata()
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.elapsed().ok())
+            .is_some_and(|age| age > std::time::Duration::from_secs(24 * 60 * 60));
+        if old && entry.file_name().to_str().is_some_and(|n| n.starts_with(&prefix)) && entry.file_type().is_ok_and(|t| t.is_dir()) {
+            let _ = fs::remove_dir_all(entry.path());
+        }
+    }
+}
+
+/// Backs up the installed file `to` as `dst`, moving it there when `moved`
+/// (else linking or copying it). `None`: there is no such file.
+fn back_up(to: &Path, dst: &Path, moved: bool) -> Result<Option<PathBuf>, String> {
+    let io = |p: &Path, e: std::io::Error| format!("{}: {e}", p.display());
+    match fs::symlink_metadata(to) {
+        Ok(md) if md.file_type().is_file() && moved => fs::rename(to, dst).map_err(|e| io(to, e))?,
+        Ok(md) if md.file_type().is_file() => {
+            fs::hard_link(to, dst).or_else(|_| fs::copy(to, dst).map(|_| ())).map_err(|e| io(dst, e))?
+        }
+        Ok(md) if md.is_symlink() => fs::hard_link(to, dst).map_err(|e| io(dst, e))?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(io(to, e)),
+        Ok(_) => return Err(format!("{} is not an installed file", to.display())),
+    }
+    Ok(Some(dst.to_path_buf()))
+}
+
 fn restore_files(mut error: String, completed: &[(&Path, Option<PathBuf>)], backups: private_tmp::PrivateDir) -> String {
-    let mut incomplete = false;
+    let mut stuck = Vec::new();
     for (dest, backup) in completed.iter().rev() {
         let result = match backup {
             Some(b) => fs::rename(b, dest),
@@ -563,17 +619,38 @@ fn restore_files(mut error: String, completed: &[(&Path, Option<PathBuf>)], back
             },
         };
         if let Err(e) = result {
-            incomplete = true;
-            error.push_str(&format!("\ncould not restore {}: {e}", dest.display()));
-            if let Some(b) = backup {
-                error.push_str(&format!(" (backup {})", b.display()));
-            }
+            stuck.push((dest, backup, e));
         }
     }
-    if incomplete {
-        error.push_str(&format!("\nbackups kept in {}", backups.keep().display()));
+    if stuck.is_empty() {
+        return error;
     }
+    // A later update removes backup directories a day old. The one the user
+    // needs to recover from is renamed out of their way, running executable
+    // and all; if the rename fails, it keeps its name.
+    let from = backups.keep();
+    let to = recovery_dir(&from);
+    let kept = match to.as_deref().map(|to| fs::rename(&from, to)) {
+        Some(Ok(())) => to.unwrap_or_default(),
+        _ => from.clone(),
+    };
+    for (dest, backup, e) in stuck {
+        error.push_str(&format!("
+could not restore {}: {e}", dest.display()));
+        if let Some(b) = backup.as_deref().and_then(|b| b.strip_prefix(&from).ok()) {
+            error.push_str(&format!(" (backup {})", kept.join(b).display()));
+        }
+    }
+    error.push_str(&format!("
+backups kept in {}", kept.display()));
     error
+}
+
+/// `forge-update-recovery-…` for the backup directory `forge-update-backup-…`.
+fn recovery_dir(backups: &Path) -> Option<PathBuf> {
+    let name = backups.file_name()?.to_str()?;
+    let id = name.strip_prefix(&format!("forge-{BACKUP_TAG}-"))?;
+    Some(backups.with_file_name(format!("forge-{RECOVERY_TAG}-{id}")))
 }
 
 fn regular_file(p: &Path) -> Result<PathBuf, String> {
@@ -664,7 +741,8 @@ mod tests {
             download_url("o/r", "v0.1.0", "SHA256SUMS.txt"),
             "https://github.com/o/r/releases/download/v0.1.0/SHA256SUMS.txt"
         );
-        assert!(RELEASE_TARGETS.iter().all(|t| crate::wrapper::FORGE_TARGETS.contains(t)));
+        assert!(RELEASE_TARGETS.iter().all(|t| crate::wrapper::FORGE_TARGETS.contains(t) || crate::wrapper::is_experimental_windows(t)));
+        assert!(RELEASE_TARGETS.iter().all(|t| crate::wrapper::host_supported(t)));
     }
 
     #[test]
@@ -745,7 +823,7 @@ mod tests {
     #[test]
     fn a_failed_restore_preserves_the_backup_and_continues() {
         let home = private_tmp::PrivateDir::new("update-restore").unwrap();
-        let backups = private_tmp::PrivateDir::new_in(home.path(), "backup").unwrap();
+        let backups = private_tmp::PrivateDir::new_in(home.path(), BACKUP_TAG).unwrap();
         let saved = backups.path().join("old-1");
         fs::write(&saved, "original").unwrap();
         let blocked = home.path().join("blocked");
@@ -754,9 +832,79 @@ mod tests {
         let new_file = home.path().join("new-file");
         fs::write(&new_file, "").unwrap();
         let error = restore_files("update failed".into(), &[(&new_file, None), (&blocked, Some(saved.clone()))], backups);
-        assert!(error.contains(saved.to_string_lossy().as_ref()), "{error}");
-        assert_eq!(fs::read_to_string(saved).unwrap(), "original");
         assert!(!new_file.exists());
+        // The backup left the directory old backups are removed from, for
+        // one they are not.
+        assert!(!saved.exists());
+        let kept: Vec<PathBuf> = fs::read_dir(home.path()).unwrap().map(|e| e.unwrap().path()).filter(|p| p.is_dir() && *p != blocked).collect();
+        assert_eq!(kept.len(), 1, "{kept:?}");
+        let name = kept[0].file_name().unwrap().to_str().unwrap();
+        assert!(name.starts_with(&format!("forge-{RECOVERY_TAG}-")) && !name.starts_with(&format!("forge-{BACKUP_TAG}-")), "{name}");
+        let saved = kept[0].join("old-1");
+        assert_eq!(fs::read_to_string(&saved).unwrap(), "original");
+        assert!(error.contains(saved.to_string_lossy().as_ref()), "{error}");
+        assert!(error.contains(&format!("backups kept in {}", kept[0].display())), "{error}");
+    }
+
+    #[test]
+    fn updates_wait_for_the_lock_file() {
+        let root = store::test_dir("self-update-lock");
+        let (stage, dest) = (root.join("stage"), root.join("dest"));
+        fs::create_dir_all(&stage).unwrap();
+        fs::create_dir_all(&dest).unwrap();
+        let file = dest.join("forge");
+        fs::write(&file, "old").unwrap();
+        fs::write(stage.join("new"), "new").unwrap();
+        // Another update holds the lock.
+        let held = fs::File::options().read(true).write(true).create(true).truncate(false).open(stage.join(LOCK_FILE)).unwrap();
+        held.lock().unwrap();
+        let update = {
+            let (stage, file) = (stage.clone(), file.clone());
+            std::thread::spawn(move || replace_files_atomically(&stage, &[(Some(stage.join("new")), file)]))
+        };
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        assert_eq!(fs::read_to_string(&file).unwrap(), "old");
+        held.unlock().unwrap();
+        update.join().unwrap().unwrap();
+        assert_eq!(fs::read_to_string(&file).unwrap(), "new");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn running_executables_are_replaced_and_restored() {
+        let root = store::test_dir("self-update-running");
+        let (stage, dest) = (root.join("stage"), root.join("dest"));
+        fs::create_dir_all(&stage).unwrap();
+        fs::create_dir_all(dest.join("bin")).unwrap();
+        // A running copy of cmd.exe stands for the forge.exe doing the update.
+        let exe = dest.join("bin").join("forge.exe");
+        let system = std::env::var_os("SystemRoot").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+        fs::copy(system.join("System32").join("cmd.exe"), &exe).unwrap();
+        let mut child = Command::new(&exe)
+            .args(["/c", "ping", "-n", "30", "127.0.0.1"])
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        assert!(fs::rename(stage.join("missing"), &exe).is_err());
+        let old_len = fs::metadata(&exe).unwrap().len();
+
+        // A later failure (a directory in the way) puts the running one back.
+        let blocked = dest.join("blocked");
+        fs::create_dir_all(blocked.join("keep")).unwrap();
+        fs::write(stage.join("new"), "new forge").unwrap();
+        fs::write(stage.join("other"), "x").unwrap();
+        let err = replace_files_atomically(&stage, &[(Some(stage.join("new")), exe.clone()), (Some(stage.join("other")), blocked.clone())]);
+        assert!(err.is_err());
+        assert_eq!(fs::metadata(&exe).unwrap().len(), old_len);
+
+        // Replacing it while it runs succeeds.
+        replace_files_atomically(&stage, &[(Some(stage.join("new")), exe.clone())]).unwrap();
+        assert_eq!(fs::read_to_string(&exe).unwrap(), "new forge");
+        child.kill().ok();
+        child.wait().ok();
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
