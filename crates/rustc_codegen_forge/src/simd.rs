@@ -3977,6 +3977,91 @@ fn sha_rotr(fx: &mut FunctionCx<'_, '_, '_>, v: Value, n: i64) -> Value {
     fx.bcx.binary(BinaryOp::Rotr, v, n)
 }
 
+/// `(x ror a) ^ (x ror b) ^ (x ror c)` on an i64, or `x >> c` for the last
+/// term if `shift`.
+fn sha512_sigma(fx: &mut FunctionCx<'_, '_, '_>, x: Value, [a, b, c]: [i64; 3], shift: bool) -> Value {
+    let rotr = |fx: &mut FunctionCx<'_, '_, '_>, n: i64| {
+        let n = fx.bcx.iconst(Type::I64, n);
+        fx.bcx.binary(BinaryOp::Rotr, x, n)
+    };
+    let (ra, rb) = (rotr(fx, a), rotr(fx, b));
+    let rc = if shift {
+        let n = fx.bcx.iconst(Type::I64, c);
+        fx.bcx.ushr(x, n)
+    } else {
+        rotr(fx, c)
+    };
+    let r = fx.bcx.bxor(ra, rb);
+    fx.bcx.bxor(r, rc)
+}
+
+/// SHA512 (`vsha512msg1`, `vsha512msg2`, `vsha512rnds2`) on the 64-bit words
+/// of the operands, as in the SDM pseudo-code.
+fn codegen_x86_sha512<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, rest: &str, args: &[Spanned<Operand<'tcx>>], ret: CPlace<'tcx>) {
+    let words = |fx: &mut FunctionCx<'_, '_, 'tcx>, i: usize| {
+        let v = codegen_operand(fx, &args[i].node);
+        let n = v.layout().size.bytes() as i64 / 8;
+        let p = mem(fx, v);
+        (0..n).map(|j| p.offset_i64(fx, 8 * j).load(fx, Type::I64, MemFlags::default())).collect::<Vec<_>>()
+    };
+    let (x, y) = (words(fx, 0), words(fx, 1));
+    let out: Vec<Value> = match rest {
+        "vsha512msg1" => {
+            // w[i] + s0(w[i + 1]), with w[4] the low qword of the second operand.
+            let next = [x[1], x[2], x[3], y[0]];
+            (0..4)
+                .map(|i| {
+                    let s = sha512_sigma(fx, next[i], [1, 8, 7], true);
+                    fx.bcx.iadd(x[i], s)
+                })
+                .collect()
+        }
+        "vsha512msg2" => {
+            // w[16 + i] = x[i] + s1(w[14 + i]), with w[14], w[15] from the second operand.
+            let mut w = vec![y[2], y[3]];
+            for i in 0..4 {
+                let s = sha512_sigma(fx, w[i], [19, 61, 6], true);
+                w.push(fx.bcx.iadd(x[i], s));
+            }
+            w.split_off(2)
+        }
+        _ => {
+            let wk = words(fx, 2);
+            let ones = fx.bcx.iconst(Type::I64, -1);
+            let [mut a, mut b, mut e, mut f] = [y[3], y[2], y[1], y[0]];
+            let [mut c, mut d, mut g, mut h] = [x[3], x[2], x[1], x[0]];
+            for &k in &wk[..2] {
+                // t1 = CH(e, f, g) + SIGMA1(e) + wk + h
+                let ef = fx.bcx.band(e, f);
+                let not_e = fx.bcx.bxor(e, ones);
+                let ge = fx.bcx.band(g, not_e);
+                let ch = fx.bcx.bxor(ef, ge);
+                let s1 = sha512_sigma(fx, e, [14, 18, 41], false);
+                let t1 = fx.bcx.iadd(ch, s1);
+                let t1 = fx.bcx.iadd(t1, k);
+                let t1 = fx.bcx.iadd(t1, h);
+                // t2 = MAJ(a, b, c) + SIGMA0(a)
+                let ab = fx.bcx.band(a, b);
+                let ac = fx.bcx.band(a, c);
+                let bc = fx.bcx.band(b, c);
+                let maj = fx.bcx.bxor(ab, ac);
+                let maj = fx.bcx.bxor(maj, bc);
+                let s0 = sha512_sigma(fx, a, [28, 34, 39], false);
+                let t2 = fx.bcx.iadd(maj, s0);
+                let new_a = fx.bcx.iadd(t1, t2);
+                let new_e = fx.bcx.iadd(t1, d);
+                (h, g, f, e, d, c, b, a) = (g, f, e, new_e, c, b, a, new_a);
+            }
+            vec![f, e, b, a]
+        }
+    };
+    let d = dest(fx, ret);
+    for (i, v) in out.into_iter().enumerate() {
+        d.ptr.offset_i64(fx, 8 * i as i64).store(fx, v, MemFlags::default());
+    }
+    finish_dest(fx, d);
+}
+
 fn sha_not(fx: &mut FunctionCx<'_, '_, '_>, v: Value) -> Value {
     let ones = fx.bcx.iconst(Type::I32, -1);
     fx.bcx.bxor(v, ones)
@@ -4281,6 +4366,10 @@ fn codegen_x86_intrinsic_call<'tcx>(
     if let Some(form) = rest.strip_prefix("avx512bf16.")
         && codegen_x86_avx512_bf16(fx, form, args, ret)
     {
+        return;
+    }
+    if matches!(rest, "vsha512msg1" | "vsha512msg2" | "vsha512rnds2") {
+        codegen_x86_sha512(fx, rest, args, ret);
         return;
     }
     if matches!(rest, "pclmulqdq" | "pclmulqdq.256" | "pclmulqdq.512") {
