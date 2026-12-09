@@ -90,7 +90,10 @@ struct Scratch {
 pub(crate) fn func_has_avx(decls: &ModuleDecls, func: &Function) -> bool {
     decls.func_by_name(&func.name).is_some_and(|id| {
         decls.func(id).target_features().iter().any(|feat| {
-            matches!(feat.as_str(), "avx" | "avx2" | "fma" | "f16c" | "vaes" | "vpclmulqdq" | "avx512f")
+            matches!(
+                feat.as_str(),
+                "avx" | "avx2" | "fma" | "f16c" | "vaes" | "vpclmulqdq" | "avx512f" | "avx512bw" | "avx512vl" | "avx512dq"
+            )
         })
     })
 }
@@ -98,7 +101,9 @@ pub(crate) fn func_has_avx(decls: &ModuleDecls, func: &Function) -> bool {
 /// True when `func`'s declaration enables AVX2 (or a feature that implies AVX2).
 pub(crate) fn func_has_avx2(decls: &ModuleDecls, func: &Function) -> bool {
     decls.func_by_name(&func.name).is_some_and(|id| {
-        decls.func(id).target_features().iter().any(|feat| matches!(feat.as_str(), "avx2" | "avx512f"))
+        decls.func(id).target_features().iter().any(|feat| {
+            matches!(feat.as_str(), "avx2" | "vaes" | "avx512f" | "avx512bw" | "avx512vl" | "avx512dq")
+        })
     })
 }
 

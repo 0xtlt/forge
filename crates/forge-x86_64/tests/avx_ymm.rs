@@ -442,3 +442,189 @@ block0(a: v256, b: v256, lo128: v128, s: i32, sf: f32):
         }
     }
 }
+
+#[test]
+fn sysv_avx_spills_live_v256_across_win64cc_call() {
+    let linux_ir = r#"
+decl @w() win64cc import
+func @sysv_calls_win64(i64, i64) export target_features "avx" {
+block0(src: i64, dst: i64):
+  v0 = load.v256 src
+  v1 = load.v256 src+32
+  v2 = load.v256 src+64
+  v3 = load.v256 src+96
+  call @w()
+  a0 = vfadd.f32x8 v0, v1
+  a1 = vfadd.f32x8 v2, v3
+  a2 = vfadd.f32x8 a0, a1
+  store a2, dst
+  return
+}
+"#;
+    let win_sysv64_ir = r#"
+decl @w() import
+func @win_sysv64_calls_win64(i64, i64) sysv64 export target_features "avx" {
+block0(src: i64, dst: i64):
+  v0 = load.v256 src
+  v1 = load.v256 src+32
+  v2 = load.v256 src+64
+  v3 = load.v256 src+96
+  call @w()
+  a0 = vfadd.f32x8 v0, v1
+  a1 = vfadd.f32x8 v2, v3
+  a2 = vfadd.f32x8 a0, a1
+  store a2, dst
+  return
+}
+"#;
+
+    let cases = [
+        ("linux-sysv-to-win64cc", "x86_64-unknown-linux-gnu", linux_ir),
+        ("win-sysv64-to-win64", "x86_64-pc-windows-msvc", win_sysv64_ir),
+    ];
+    for (tag, triple, ir) in cases {
+        let cf = compile(triple, ir).unwrap_or_else(|e| panic!("{tag} ({triple}): {e:?}"));
+        // Must emit vzeroupper before `call @w()` and before `ret`.
+        assert_eq!(count_vzeroupper(&cf.code), 2, "{tag}: expected vzeroupper before call and ret");
+
+        // Verify vzeroupper immediately precedes `call rel32` (0xE8).
+        let call_vzero = cf
+            .code
+            .windows(4)
+            .position(|w| w[..3] == VZEROUPPER && w[3] == 0xE8)
+            .unwrap_or_else(|| panic!("{tag}: expected `vzeroupper; call` sequence in {:02x?}", cf.code));
+        assert!(call_vzero > 0, "{tag}: expected spills before vzeroupper; call");
+
+        if let Some(asm) = disasm_x86_64(tag, &cf.code) {
+            assert!(!asm.contains("<bad>"), "{tag}: invalid instruction:\n{asm}");
+            let lines: Vec<&str> = asm.lines().collect();
+            let vzero_idx = lines
+                .iter()
+                .position(|l| l.contains("vzeroupper"))
+                .unwrap_or_else(|| panic!("{tag}: expected vzeroupper in:\n{asm}"));
+            let call_idx = lines[vzero_idx..]
+                .iter()
+                .position(|l| l.contains("\tcall") || l.contains(" call "))
+                .map(|off| vzero_idx + off)
+                .unwrap_or_else(|| panic!("{tag}: expected call after vzeroupper in:\n{asm}"));
+            assert_eq!(call_idx, vzero_idx + 1, "{tag}: expected call immediately after vzeroupper in:\n{asm}");
+
+            let is_stack_spill_store = |l: &&str| {
+                if let Some(ops) = l.split("vmovups").nth(1)
+                    && let Some((dst, src)) = ops.split_once(',')
+                {
+                    dst.contains("ymmword ptr")
+                        && (dst.contains("[rbp") || dst.contains("[rsp"))
+                        && src.contains("ymm")
+                } else {
+                    false
+                }
+            };
+            let is_stack_spill_reload = |l: &&str| {
+                if let Some(ops) = l.split("vmovups").nth(1)
+                    && let Some((dst, src)) = ops.split_once(',')
+                {
+                    dst.contains("ymm")
+                        && src.contains("ymmword ptr")
+                        && (src.contains("[rbp") || src.contains("[rsp"))
+                } else {
+                    false
+                }
+            };
+
+            let spills_before = lines[..vzero_idx].iter().filter(|l| is_stack_spill_store(l)).count();
+            let reloads_after = lines[call_idx + 1..].iter().filter(|l| is_stack_spill_reload(l)).count();
+            assert!(
+                spills_before >= 4,
+                "{tag}: expected all 4 live v256 values spilled before vzeroupper; call, found {spills_before}:\n{asm}"
+            );
+            assert!(
+                reloads_after >= 4,
+                "{tag}: expected all 4 live v256 values reloaded after call, found {reloads_after}:\n{asm}"
+            );
+
+            let contains_reg = |hay: &str, reg: &str| {
+                let bytes = hay.as_bytes();
+                hay.match_indices(reg).any(|(pos, _)| {
+                    bytes.get(pos + reg.len()).is_none_or(|b| !b.is_ascii_alphanumeric())
+                })
+            };
+            // Ensure no ymm6..ymm15 is read after the call before being written after the call.
+            let mut defined_after_call = [false; 16];
+            for &line in &lines[call_idx + 1..] {
+                let Some(mnem_idx) = line.find("ymm") else { continue };
+                let rest = &line[mnem_idx..];
+                // In Intel syntax, the first operand is the destination unless it is a memory store.
+                let mut parts = rest.split(',');
+                let dst = parts.next().unwrap_or("");
+                let srcs: Vec<&str> = parts.collect();
+                for s in &srcs {
+                    for (r, &defined) in defined_after_call.iter().enumerate().skip(6) {
+                        let name = format!("ymm{r}");
+                        if contains_reg(s, &name) && !defined {
+                            panic!("{tag}: {name} read across win64cc call without reload in `{line}`:\n{asm}");
+                        }
+                    }
+                }
+                if !dst.contains("ptr") {
+                    for (r, defined) in defined_after_call.iter_mut().enumerate() {
+                        let name = format!("ymm{r}");
+                        if contains_reg(dst, &name) {
+                            *defined = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn win64_tls_addr_does_not_emit_vzeroupper_before_teb_read() {
+    const GS_TEB_TLS: [u8; 9] = [0x65, 0x48, 0x8b, 0x0c, 0x25, 0x58, 0x00, 0x00, 0x00];
+
+    let ir = r#"
+data @tl local tls align 32 zero 32
+func @win64_tls_live_v256(i64) -> i32 export target_features "avx" {
+block0(src: i64):
+  v0 = load.v256 src
+  v1 = load.v256 src+32
+  p = tls_addr @tl
+  s = vfadd.f32x8 v0, v1
+  store s, p
+  x = extractlane.i32x8 s, 7
+  return x
+}
+"#;
+    let cf = compile("x86_64-pc-windows-msvc", ir).unwrap();
+    let teb_pos = cf
+        .code
+        .windows(GS_TEB_TLS.len())
+        .position(|w| w == GS_TEB_TLS)
+        .unwrap_or_else(|| panic!("expected Win64 `mov rcx, gs:[0x58]` TEB read in {:02x?}", cf.code));
+
+    assert_eq!(
+        count_vzeroupper(&cf.code[..teb_pos]),
+        0,
+        "Win64 TlsAddr must NOT emit vzeroupper before gs:[0x58] TEB read"
+    );
+    assert_eq!(
+        count_vzeroupper(&cf.code[teb_pos..]),
+        1,
+        "expected exactly one vzeroupper after TEB read (before ret)"
+    );
+    assert_eq!(count_vzeroupper(&cf.code), 1);
+
+    if let Some(asm) = disasm_x86_64("win64-tls-live-v256", &cf.code) {
+        assert!(!asm.contains("<bad>"), "invalid instruction:\n{asm}");
+        let lines: Vec<&str> = asm.lines().collect();
+        let teb_idx = lines
+            .iter()
+            .position(|l| l.contains("gs:") && l.contains("0x58"))
+            .unwrap_or_else(|| panic!("expected gs:[0x58] in disassembly:\n{asm}"));
+        let vzero_before_teb = lines[..teb_idx].iter().filter(|l| l.contains("vzeroupper")).count();
+        let vzero_after_teb = lines[teb_idx + 1..].iter().filter(|l| l.contains("vzeroupper")).count();
+        assert_eq!(vzero_before_teb, 0, "unexpected vzeroupper before gs:[0x58]:\n{asm}");
+        assert_eq!(vzero_after_teb, 1, "expected exactly 1 vzeroupper before ret:\n{asm}");
+    }
+}

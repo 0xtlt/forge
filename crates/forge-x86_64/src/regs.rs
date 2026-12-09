@@ -94,9 +94,16 @@ pub fn reg_env() -> RegEnv {
 }
 
 /// Register environment for System V functions using 256-bit `ymm` vectors.
+/// Cross-ABI calls to `win64cc` callees preserve only the lower 128 bits of
+/// `xmm6..xmm15` (and emit `vzeroupper`), so those registers are marked
+/// [`RegEnv::partially_saved`] to ensure 256-bit vectors spill across them;
+/// System V calls already clobber all `xmm0..xmm15`.
 pub fn avx_reg_env() -> RegEnv {
     let mut env = reg_env();
     env.vector_units = 4;
+    for r in 6..16 {
+        env.partially_saved.insert(xmm(r));
+    }
     env
 }
 

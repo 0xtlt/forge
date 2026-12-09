@@ -3275,7 +3275,10 @@ fn inst_uses_ymm(mi: &MInst, ymm: bool) -> bool {
         | MInst::VConcat { .. }
         | MInst::VHalfHi { .. }
         | MInst::VexAlu256 { .. }
-        | MInst::VexUn256 { .. } => true,
+        | MInst::VexUn256 { .. }
+        | MInst::Avx2Binary { .. }
+        | MInst::Avx2Mem { .. }
+        | MInst::Avx2Mask { .. } => true,
         // VConst256 [0; 4] emits L=0 `vxorps xmm, xmm, xmm`; non-zero emits L=1.
         MInst::VConst256 { bits, .. } => bits != [0, 0, 0, 0],
         MInst::VMov { rd, rn } => ymm && rd != rn,
@@ -5464,7 +5467,7 @@ impl Emitter<'_> {
             }
             MInst::TlsAddr { target, .. } => {
                 self.xscratch_mask = None;
-                if self.frame.needs_vzeroupper {
+                if self.frame.needs_vzeroupper && !self.frame.win64 {
                     enc::vzeroupper(self.code);
                 }
                 self.unwind_barriers.push(self.pos());
