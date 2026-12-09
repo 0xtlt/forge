@@ -1271,3 +1271,26 @@ fn v256_builder_uninitialized_var_materializes_valid_zero() {
     b.finalize();
     crate::verify::verify_function(&f, None).unwrap();
 }
+
+/// A declaration that supersedes a weak definition but brings no body of
+/// its own (a strong reference next to a weak definition) keeps the earlier
+/// body: what describes that body must stay with it. Otherwise the inliner
+/// sees no target features on a body that uses them and may inline it into
+/// a caller that does not have them.
+#[test]
+fn merge_keeps_a_staying_body_declaration_fields() {
+    use crate::parse::parse_module;
+    for linkage in ["export", "hidden"] {
+        let body = parse_module(
+            "func @f() -> i64 weak target_features \"avx2\" align 64 {\nblock0:\n  v0 = iconst.i64 7\n  return v0\n}\n",
+        )
+        .unwrap();
+        let decl = parse_module(&format!("decl @f() -> i64 {linkage}\n")).unwrap();
+        let m = crate::merge_modules(vec![body, decl]);
+        let id = m.decls.func_by_name("f").unwrap();
+        assert!(m.body(id).is_some(), "{linkage}: the body stays");
+        assert_eq!(m.decls.func(id).target_features(), &["avx2"], "{linkage}: features of the staying body");
+        assert_eq!(m.decls.func(id).align, 64, "{linkage}: alignment of the staying body");
+        crate::verify::verify_module(&m).unwrap();
+    }
+}

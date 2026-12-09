@@ -998,22 +998,33 @@ pub fn try_merge_modules(mods: Vec<Module>) -> Result<Module, String> {
                         e
                     } else if d.linkage.supersedes(el) {
                         let ed = &mut out.decls.funcs[e.index()];
-                        let mut replacement = d;
                         if !el.is_definition() {
+                            let mut replacement = d;
                             replacement.noreturn |= ed.noreturn;
                             replacement.nounwind |= ed.nounwind;
                             replacement.cold |= ed.cold;
                             replacement.drop_glue |= ed.drop_glue;
                             replacement.align = replacement.align.max(ed.align);
-                        } else if defined
-                            && let Some(debug) = out.decls.debug.as_deref_mut()
-                        {
-                            // The debug entry must describe the prevailing body:
-                            // this module brings one. A declaration-only duplicate
-                            // leaves the earlier body (and its entry) in place.
-                            debug.funcs.retain(|df| df.func != e);
+                            *ed = replacement;
+                        } else if !defined && edef {
+                            // The earlier body stays: this copy is a declaration
+                            // without one (a strong reference next to a weak
+                            // definition), so only the symbol's linkage changes.
+                            // The signature, target features and other attributes
+                            // describe the kept body, and the inliner gates on them.
+                            ed.linkage = d.linkage;
+                        } else {
+                            if defined
+                                && let Some(debug) = out.decls.debug.as_deref_mut()
+                            {
+                                // The debug entry must describe the prevailing
+                                // body: this module brings one. A
+                                // declaration-only duplicate leaves the earlier
+                                // body (and its entry) in place.
+                                debug.funcs.retain(|df| df.func != e);
+                            }
+                            *ed = d;
                         }
-                        *ed = replacement;
                         keep[i] = defined;
                         e
                     } else {
