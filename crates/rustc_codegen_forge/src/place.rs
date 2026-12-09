@@ -198,7 +198,7 @@ impl<'tcx> CValue<'tcx> {
                         fx.mark_nonnull(v, s)
                     }
                     BackendRepr::SimdVector { .. } => {
-                        let ty = crate::simd::simd_abi_type(fx.tcx, layout);
+                        let ty = crate::simd::simd_copy_type(fx.tcx, layout);
                         ptr.load(fx, ty, MemFlags::default())
                     }
                     _ => bug(format_args!("load_scalar on non-scalar layout {:?}", layout.ty)),

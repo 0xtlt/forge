@@ -1,8 +1,8 @@
 //! Calling convention: rustc `FnAbi` -> Forge signatures, function prelude,
 //! calls, returns and drops.
 
-use forge_ir::{AbiParam, ArgExt, Block, IntCC, MemFlags, Signature, Symbol as IrSym, Type, Value};
-use rustc_abi::{BackendRepr, CanonAbi, ExternAbi, FieldIdx, Reg, RegKind, Scalar, Size};
+use forge_ir::{AbiParam, ArgExt, Block, IntCC, MemFlags, Signature, Symbol as IrSym, Type, Value, VecShape};
+use rustc_abi::{BackendRepr, CanonAbi, ExternAbi, FieldIdx, Float, Primitive, Reg, RegKind, Scalar, Size};
 use rustc_index::IndexVec;
 use rustc_middle::mir::{self, BasicBlock, Local, Operand, Place, RETURN_PLACE};
 use rustc_middle::ty::layout::{FnAbiOf, HasTypingEnv, TyAndLayout};
@@ -120,12 +120,276 @@ fn cast_arguments_keep_padding_and_register_offsets() {
     }
 }
 
-fn arg_abi_params<'tcx>(tcx: TyCtxt<'tcx>, arg: &ArgAbi<'tcx, Ty<'tcx>>) -> SmallVec<[AbiParam; 2]> {
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum SimdElemKind {
+    Int,
+    F16,
+    F32,
+    Other,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum DirectSimdPlan {
+    /// Pass/return as a single IR value of the exact layout size.
+    Direct(Type),
+    /// AArch64: pass/return in a 64-bit `d` register (`Type::F64`, 8-byte stack
+    /// slot on Darwin, Linux, and Windows), with `count` lanes of `elem_bytes`
+    /// zero-extended to `lane_stride`-byte lanes.
+    AArch64D64 { count: u8, elem_bytes: u8, lane_stride: u8 },
+    /// x86-64 (SysV and Win64) and wasm32 (`+simd128`): pass/return in a `v128`
+    /// carrier with `packed_bytes` (`1`, `2`, or `4`) packed in the low bytes.
+    V128Packed { packed_bytes: u8 },
+    /// `<3 x i8>` / `<3 x u8>`: scalarized to 3 `i32` GPR parameters/returns
+    /// (matching LLVM on AArch64 Darwin/Linux/Windows and x86-64 SysV/Win64).
+    SplitI8x3,
+}
+
+impl DirectSimdPlan {
+    fn param_count(self) -> usize {
+        match self {
+            DirectSimdPlan::SplitI8x3 => 3,
+            _ => 1,
+        }
+    }
+
+    fn abi_params(self) -> SmallVec<[AbiParam; 4]> {
+        match self {
+            DirectSimdPlan::Direct(ty) => smallvec![AbiParam::new(ty)],
+            DirectSimdPlan::AArch64D64 { .. } => smallvec![AbiParam::new(Type::F64)],
+            DirectSimdPlan::V128Packed { .. } => smallvec![AbiParam::new(Type::V128)],
+            DirectSimdPlan::SplitI8x3 => {
+                smallvec![AbiParam::new(Type::I32), AbiParam::new(Type::I32), AbiParam::new(Type::I32)]
+            }
+        }
+    }
+}
+
+fn direct_simd_plan_for_shape(
+    arch: &rustc_target::spec::Arch,
+    wasm_simd: bool,
+    size_bytes: u64,
+    count: u64,
+    elem_kind: SimdElemKind,
+    elem_bytes: u64,
+) -> Option<DirectSimdPlan> {
+    use rustc_target::spec::Arch;
+    match size_bytes {
+        8 => return Some(DirectSimdPlan::Direct(Type::F64)),
+        16 => return Some(DirectSimdPlan::Direct(Type::V128)),
+        n if n >= 8 => return None,
+        _ => {}
+    }
+    match arch {
+        Arch::AArch64 => match (count, elem_kind, elem_bytes, size_bytes) {
+            (1, SimdElemKind::Int, 1, 1) => Some(DirectSimdPlan::AArch64D64 { count: 1, elem_bytes: 1, lane_stride: 8 }),
+            (1, SimdElemKind::Int, 2, 2) => Some(DirectSimdPlan::AArch64D64 { count: 1, elem_bytes: 2, lane_stride: 8 }),
+            (1, SimdElemKind::Int | SimdElemKind::F32, 4, 4) => {
+                Some(DirectSimdPlan::AArch64D64 { count: 1, elem_bytes: 4, lane_stride: 8 })
+            }
+            (1, SimdElemKind::F16, 2, 2) => Some(DirectSimdPlan::Direct(Type::F16)),
+            // `<2 x half>` is widened to `v4f16` (low 32 bits packed in a `d` reg).
+            (2, SimdElemKind::F16, 2, 4) => {
+                Some(DirectSimdPlan::AArch64D64 { count: 1, elem_bytes: 4, lane_stride: 8 })
+            }
+            (2, SimdElemKind::Int, 1, 2) => Some(DirectSimdPlan::AArch64D64 { count: 2, elem_bytes: 1, lane_stride: 4 }),
+            (2, SimdElemKind::Int, 2, 4) => Some(DirectSimdPlan::AArch64D64 { count: 2, elem_bytes: 2, lane_stride: 4 }),
+            (4, SimdElemKind::Int, 1, 4) => Some(DirectSimdPlan::AArch64D64 { count: 4, elem_bytes: 1, lane_stride: 2 }),
+            (3, SimdElemKind::Int, 1, 4) => Some(DirectSimdPlan::SplitI8x3),
+            _ => None,
+        },
+        Arch::X86_64 => match (count, elem_kind, elem_bytes, size_bytes) {
+            (1, SimdElemKind::Int, 1, 1) => Some(DirectSimdPlan::Direct(Type::I8)),
+            (1, SimdElemKind::Int, 2, 2) => Some(DirectSimdPlan::Direct(Type::I16)),
+            (1, SimdElemKind::Int, 4, 4) => Some(DirectSimdPlan::Direct(Type::I32)),
+            (1, SimdElemKind::F32, 4, 4) => Some(DirectSimdPlan::Direct(Type::F32)),
+            (1, SimdElemKind::F16, 2, 2) | (2, SimdElemKind::Int, 1, 2) => {
+                Some(DirectSimdPlan::V128Packed { packed_bytes: 2 })
+            }
+            (2, SimdElemKind::F16, 2, 4) | (4, SimdElemKind::Int, 1, 4) | (2, SimdElemKind::Int, 2, 4) => {
+                Some(DirectSimdPlan::V128Packed { packed_bytes: 4 })
+            }
+            (3, SimdElemKind::Int, 1, 4) => Some(DirectSimdPlan::SplitI8x3),
+            _ => None,
+        },
+        Arch::Wasm32 if wasm_simd => match (count, elem_kind, elem_bytes, size_bytes) {
+            (1, SimdElemKind::F16, 2, 2) => Some(DirectSimdPlan::Direct(Type::F16)),
+            (1, SimdElemKind::Int, 1, 1) => Some(DirectSimdPlan::V128Packed { packed_bytes: 1 }),
+            (2, SimdElemKind::Int, 1, 2) | (1, SimdElemKind::Int, 2, 2) => {
+                Some(DirectSimdPlan::V128Packed { packed_bytes: 2 })
+            }
+            (4, SimdElemKind::Int, 1, 4)
+            | (2, SimdElemKind::Int, 2, 4)
+            | (1, SimdElemKind::Int | SimdElemKind::F32, 4, 4) => Some(DirectSimdPlan::V128Packed { packed_bytes: 4 }),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn direct_simd_plan<'tcx>(tcx: TyCtxt<'tcx>, layout: TyAndLayout<'tcx>) -> DirectSimdPlan {
+    let BackendRepr::SimdVector { element, count } = layout.backend_repr else {
+        bug(format_args!("direct_simd_plan on non-SIMD layout {:?}", layout.ty));
+    };
+    let count = count.as_u64();
+    let elem_kind = match element.primitive() {
+        Primitive::Int(..) | Primitive::Pointer(..) => SimdElemKind::Int,
+        Primitive::Float(Float::F16) => SimdElemKind::F16,
+        Primitive::Float(Float::F32) => SimdElemKind::F32,
+        Primitive::Float(_) => SimdElemKind::Other,
+    };
+    let elem_bytes = element.size(&tcx.data_layout).bytes();
+    let size = layout.size.bytes();
+    let wasm_simd = tcx.sess.target.arch == rustc_target::spec::Arch::Wasm32 && crate::wasm_simd_enabled(tcx.sess);
+    direct_simd_plan_for_shape(&tcx.sess.target.arch, wasm_simd, size, count, elem_kind, elem_bytes).unwrap_or_else(|| {
+        tcx.dcx().fatal(format!(
+            "rustc_codegen_forge: direct {size}-byte SIMD vector ({}) is not supported on {}",
+            layout.ty, tcx.sess.target.llvm_target
+        ))
+    })
+}
+
+fn arg_abi_param_count<'tcx>(tcx: TyCtxt<'tcx>, arg: &ArgAbi<'tcx, Ty<'tcx>>) -> usize {
+    match arg.mode {
+        PassMode::Direct(_) if matches!(arg.layout.backend_repr, BackendRepr::SimdVector { .. }) => {
+            direct_simd_plan(tcx, arg.layout).param_count()
+        }
+        _ => arg_param_count(&arg.mode),
+    }
+}
+
+fn pack_direct_simd<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, arg: CValue<'tcx>) -> SmallVec<[Value; 4]> {
+    let layout = arg.layout();
+    match direct_simd_plan(fx.tcx, layout) {
+        DirectSimdPlan::Direct(ty) => {
+            let v = match arg.try_scalar() {
+                Some(v) => fx.bitcast_to(v, ty),
+                None => {
+                    let (ptr, meta) = arg.force_stack(fx);
+                    assert!(meta.is_none());
+                    ptr.load(fx, ty, MemFlags::default())
+                }
+            };
+            smallvec![v]
+        }
+        DirectSimdPlan::AArch64D64 { count, elem_bytes, lane_stride } => {
+            let raw = arg.load_scalar(fx);
+            let raw_ty = fx.bcx.ty(raw);
+            let raw_int = fx.bitcast_to(raw, raw_ty.as_int());
+            let raw64 = fx.bcx.int_cast(raw_int, Type::I64, false);
+            let bits = if count == 1 {
+                raw64
+            } else {
+                let lane_mask = (1i64 << (elem_bytes * 8)) - 1;
+                let mut acc = fx.bcx.band_imm(raw64, lane_mask);
+                for i in 1..count {
+                    let src_sh = fx.bcx.iconst(Type::I64, i64::from(i * elem_bytes * 8));
+                    let lane = fx.bcx.ushr(raw64, src_sh);
+                    let lane = fx.bcx.band_imm(lane, lane_mask);
+                    let dst_sh = fx.bcx.iconst(Type::I64, i64::from(i * lane_stride * 8));
+                    let lane = fx.bcx.ishl(lane, dst_sh);
+                    acc = fx.bcx.bor(acc, lane);
+                }
+                acc
+            };
+            smallvec![fx.bitcast_to(bits, Type::F64)]
+        }
+        DirectSimdPlan::V128Packed { .. } => {
+            let raw = arg.load_scalar(fx);
+            let raw_ty = fx.bcx.ty(raw);
+            let raw_int = fx.bitcast_to(raw, raw_ty.as_int());
+            let low32 = if fx.bcx.ty(raw_int) == Type::I32 {
+                raw_int
+            } else {
+                fx.bcx.int_cast(raw_int, Type::I32, false)
+            };
+            smallvec![fx.bcx.splat(VecShape::I32x4, low32)]
+        }
+        DirectSimdPlan::SplitI8x3 => {
+            if let Some(raw) = arg.try_scalar() {
+                let raw32 = fx.bitcast_to(raw, Type::I32);
+                let b0 = fx.bcx.band_imm(raw32, 0xff);
+                let sh8 = fx.bcx.iconst(Type::I32, 8);
+                let s1 = fx.bcx.ushr(raw32, sh8);
+                let b1 = fx.bcx.band_imm(s1, 0xff);
+                let sh16 = fx.bcx.iconst(Type::I32, 16);
+                let s2 = fx.bcx.ushr(raw32, sh16);
+                let b2 = fx.bcx.band_imm(s2, 0xff);
+                smallvec![b0, b1, b2]
+            } else {
+                let (ptr, meta) = arg.force_stack(fx);
+                assert!(meta.is_none());
+                let raw0 = ptr.load(fx, Type::I8, MemFlags::default());
+                let b0 = fx.bcx.int_cast(raw0, Type::I32, false);
+                let p1 = ptr.offset_i64(fx, 1);
+                let raw1 = p1.load(fx, Type::I8, MemFlags::default());
+                let b1 = fx.bcx.int_cast(raw1, Type::I32, false);
+                let p2 = ptr.offset_i64(fx, 2);
+                let raw2 = p2.load(fx, Type::I8, MemFlags::default());
+                let b2 = fx.bcx.int_cast(raw2, Type::I32, false);
+                smallvec![b0, b1, b2]
+            }
+        }
+    }
+}
+
+fn unpack_direct_simd<'tcx>(
+    fx: &mut FunctionCx<'_, '_, 'tcx>,
+    layout: TyAndLayout<'tcx>,
+    vals: &[Value],
+) -> CValue<'tcx> {
+    match direct_simd_plan(fx.tcx, layout) {
+        DirectSimdPlan::Direct(_) => CValue::by_val(vals[0], layout),
+        DirectSimdPlan::AArch64D64 { count, elem_bytes, lane_stride } => {
+            let w = fx.bitcast_to(vals[0], Type::I64);
+            let dst_ty = crate::simd::simd_copy_type(fx.tcx, layout);
+            let packed = if count == 1 {
+                fx.bcx.int_cast(w, dst_ty, false)
+            } else {
+                let lane_mask = (1i64 << (elem_bytes * 8)) - 1;
+                let mut acc = fx.bcx.band_imm(w, lane_mask);
+                for i in 1..count {
+                    let src_sh = fx.bcx.iconst(Type::I64, i64::from(i * lane_stride * 8));
+                    let lane = fx.bcx.ushr(w, src_sh);
+                    let lane = fx.bcx.band_imm(lane, lane_mask);
+                    let dst_sh = fx.bcx.iconst(Type::I64, i64::from(i * elem_bytes * 8));
+                    let lane = fx.bcx.ishl(lane, dst_sh);
+                    acc = fx.bcx.bor(acc, lane);
+                }
+                fx.bcx.int_cast(acc, dst_ty, false)
+            };
+            CValue::by_val(packed, layout)
+        }
+        DirectSimdPlan::V128Packed { packed_bytes } => {
+            let low32 = fx.bcx.extract_lane(VecShape::I32x4, vals[0], 0);
+            let packed = match packed_bytes {
+                1 => fx.bcx.int_cast(low32, Type::I8, false),
+                2 => fx.bcx.int_cast(low32, Type::I16, false),
+                4 => low32,
+                _ => unreachable!("unexpected packed_bytes {packed_bytes}"),
+            };
+            CValue::by_val(packed, layout)
+        }
+        DirectSimdPlan::SplitI8x3 => {
+            let b0 = fx.bcx.band_imm(vals[0], 0xff);
+            let b1 = fx.bcx.band_imm(vals[1], 0xff);
+            let sh8 = fx.bcx.iconst(Type::I32, 8);
+            let b1 = fx.bcx.ishl(b1, sh8);
+            let b2 = fx.bcx.band_imm(vals[2], 0xff);
+            let sh16 = fx.bcx.iconst(Type::I32, 16);
+            let b2 = fx.bcx.ishl(b2, sh16);
+            let b01 = fx.bcx.bor(b0, b1);
+            let packed = fx.bcx.bor(b01, b2);
+            CValue::by_val(packed, layout)
+        }
+    }
+}
+
+fn arg_abi_params<'tcx>(tcx: TyCtxt<'tcx>, arg: &ArgAbi<'tcx, Ty<'tcx>>) -> SmallVec<[AbiParam; 4]> {
     match arg.mode {
         PassMode::Ignore => smallvec![],
         PassMode::Direct(attrs) => match arg.layout.backend_repr {
             BackendRepr::Scalar(s) => smallvec![AbiParam::ext(scalar_to_ir(tcx, s), ext_of(attrs))],
-            BackendRepr::SimdVector { .. } => smallvec![AbiParam::new(crate::simd::simd_abi_type(tcx, arg.layout))],
+            BackendRepr::SimdVector { .. } => direct_simd_plan(tcx, arg.layout).abi_params(),
             _ => tcx.dcx().fatal(format!("rustc_codegen_forge: unsupported direct argument {:?}", arg.layout.ty)),
         },
         PassMode::Pair(a_attrs, b_attrs) => match arg.layout.backend_repr {
@@ -137,13 +401,13 @@ fn arg_abi_params<'tcx>(tcx: TyCtxt<'tcx>, arg: &ArgAbi<'tcx, Ty<'tcx>>) -> Smal
         },
         #[cfg(forge_rustc_1_100)]
         PassMode::Cast { ref cast, pad_i32_count } => {
-            let mut v: SmallVec<[AbiParam; 2]> = (0..pad_i32_count).map(|_| AbiParam::new(Type::I32)).collect();
+            let mut v: SmallVec<[AbiParam; 4]> = (0..pad_i32_count).map(|_| AbiParam::new(Type::I32)).collect();
             v.extend(cast_target_to_params(cast).into_iter().map(|(_, t)| AbiParam::new(t)));
             v
         }
         #[cfg(not(forge_rustc_1_100))]
         PassMode::Cast { ref cast, pad_i32 } => {
-            let mut v: SmallVec<[AbiParam; 2]> = if pad_i32 { smallvec![AbiParam::new(Type::I32)] } else { smallvec![] };
+            let mut v: SmallVec<[AbiParam; 4]> = if pad_i32 { smallvec![AbiParam::new(Type::I32)] } else { smallvec![] };
             v.extend(cast_target_to_params(cast).into_iter().map(|(_, t)| AbiParam::new(t)));
             v
         }
@@ -264,6 +528,7 @@ fn mode_facts(mode: &PassMode) -> SmallVec<[PointerFacts; 2]> {
 /// The facts of every parameter of a (non-variadic) function, in the order
 /// of [`sig_from_fn_abi`]: the return slot first.
 pub(crate) fn for_each_pointer_fact<'tcx>(
+    tcx: TyCtxt<'tcx>,
     fn_abi: &FnAbi<'tcx, Ty<'tcx>>,
     limit: usize,
     mut f: impl FnMut(u32, PointerFacts),
@@ -282,6 +547,16 @@ pub(crate) fn for_each_pointer_fact<'tcx>(
         idx += 1;
     }
     for arg in &fn_abi.args {
+        if matches!(arg.mode, PassMode::Direct(_)) && matches!(arg.layout.backend_repr, BackendRepr::SimdVector { .. }) {
+            for _ in 0..arg_abi_param_count(tcx, arg) {
+                if idx >= limit {
+                    return;
+                }
+                f(idx as u32, PointerFacts::default());
+                idx += 1;
+            }
+            continue;
+        }
         for facts in mode_facts(&arg.mode) {
             if idx >= limit {
                 return;
@@ -417,6 +692,19 @@ pub(crate) fn sig_from_fn_abi<'tcx>(tcx: TyCtxt<'tcx>, fn_abi: &FnAbi<'tcx, Ty<'
         }
         c => tcx.dcx().fatal(format!("rustc_codegen_forge: calling convention {c:?} is not supported")),
     };
+    if fn_abi.c_variadic {
+        for arg in std::iter::once(&fn_abi.ret).chain(fn_abi.args.iter()) {
+            if matches!(arg.mode, PassMode::Direct(_))
+                && matches!(arg.layout.backend_repr, BackendRepr::SimdVector { .. })
+                && arg.layout.size.bytes() < 8
+            {
+                tcx.dcx().fatal(format!(
+                    "rustc_codegen_forge: direct sub-8-byte SIMD vector ({}) in C-variadic signature is not supported",
+                    arg.layout.ty
+                ));
+            }
+        }
+    }
     let (ret_ptr, returns) = ret_abi_params(tcx, &fn_abi.ret);
     let mut params: Vec<AbiParam> = ret_ptr.into_iter().collect();
     let groups = tcx.sess.target.arch == rustc_target::spec::Arch::AArch64
@@ -480,17 +768,18 @@ fn cvalue_for_param<'tcx>(
     arg_abi: &ArgAbi<'tcx, Ty<'tcx>>,
     params: &mut &[Value],
 ) -> Option<CValue<'tcx>> {
-    let (vals, rest) = params.split_at(arg_param_count(&arg_abi.mode));
+    let (vals, rest) = params.split_at(arg_abi_param_count(fx.tcx, arg_abi));
     *params = rest;
     Some(match arg_abi.mode {
         PassMode::Ignore => return None,
-        PassMode::Direct(_) => {
-            let v = match arg_abi.layout.backend_repr {
-                BackendRepr::Scalar(s) => abi_bool(fx, vals[0], s),
-                _ => vals[0],
-            };
-            fx.mark_value(CValue::by_val(v, arg_abi.layout))
-        }
+        PassMode::Direct(_) => match arg_abi.layout.backend_repr {
+            BackendRepr::Scalar(s) => {
+                let v = abi_bool(fx, vals[0], s);
+                fx.mark_value(CValue::by_val(v, arg_abi.layout))
+            }
+            BackendRepr::SimdVector { .. } => unpack_direct_simd(fx, arg_abi.layout, vals),
+            _ => fx.mark_value(CValue::by_val(vals[0], arg_abi.layout)),
+        },
         PassMode::Pair(..) => {
             let (a, b) = match arg_abi.layout.backend_repr {
                 BackendRepr::ScalarPair { a, b, .. } => (abi_bool(fx, vals[0], a), abi_bool(fx, vals[1], b)),
@@ -582,7 +871,7 @@ pub(crate) fn codegen_fn_prelude<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, start_
         // Compiler-generated shims such as `FutureDropPoll` for sync `gen`
         // coroutines can have trailing ABI arguments that MIR does not bind.
         for arg_abi in arg_abis {
-            let (_, rest) = params.split_at(arg_param_count(&arg_abi.mode));
+            let (_, rest) = params.split_at(arg_abi_param_count(fx.tcx, arg_abi));
             params = rest;
         }
     }
@@ -736,10 +1025,13 @@ fn adjust_arg_for_abi<'tcx>(
     arg: CValue<'tcx>,
     arg_abi: &ArgAbi<'tcx, Ty<'tcx>>,
     is_owned: bool,
-) -> SmallVec<[Value; 2]> {
+) -> SmallVec<[Value; 4]> {
     match arg_abi.mode {
         PassMode::Ignore => smallvec![],
         PassMode::Direct(_) => {
+            if matches!(arg_abi.layout.backend_repr, BackendRepr::SimdVector { .. }) {
+                return pack_direct_simd(fx, arg);
+            }
             let v = arg.load_scalar(fx);
             let want = arg_abi_params(fx.tcx, arg_abi)[0].ty;
             smallvec![fx.bitcast_to(v, want)]
@@ -750,13 +1042,13 @@ fn adjust_arg_for_abi<'tcx>(
         }
         #[cfg(forge_rustc_1_100)]
         PassMode::Cast { ref cast, pad_i32_count } => {
-            let mut v: SmallVec<[Value; 2]> = (0..pad_i32_count).map(|_| fx.bcx.iconst(Type::I32, 0)).collect();
+            let mut v: SmallVec<[Value; 4]> = (0..pad_i32_count).map(|_| fx.bcx.iconst(Type::I32, 0)).collect();
             v.extend(to_casted_value(fx, arg, cast));
             v
         }
         #[cfg(not(forge_rustc_1_100))]
         PassMode::Cast { ref cast, pad_i32 } => {
-            let mut v: SmallVec<[Value; 2]> = if pad_i32 { smallvec![fx.bcx.iconst(Type::I32, 0)] } else { smallvec![] };
+            let mut v: SmallVec<[Value; 4]> = if pad_i32 { smallvec![fx.bcx.iconst(Type::I32, 0)] } else { smallvec![] };
             v.extend(to_casted_value(fx, arg, cast));
             v
         }
@@ -816,12 +1108,12 @@ fn emit_call<'tcx>(
     target: CallTarget,
     fn_abi: &FnAbi<'tcx, Ty<'tcx>>,
     args: &[Value],
-) -> SmallVec<[Value; 2]> {
+) -> SmallVec<[Value; 4]> {
     let inst = match target {
         CallTarget::Direct(id) if !fn_abi.c_variadic => {
             let want = sig_from_fn_abi(fx.tcx, fn_abi);
             if fx.mcx.module.decls.func(id).sig == want {
-                let rets: SmallVec<[Type; 2]> = want.returns.iter().map(|r| r.ty).collect();
+                let rets: SmallVec<[Type; 4]> = want.returns.iter().map(|r| r.ty).collect();
                 fx.bcx.call(id, args, &rets)
             } else {
                 // The symbol was first declared with another signature (two
@@ -854,7 +1146,7 @@ fn with_call_return_arg<'tcx>(
     fx: &mut FunctionCx<'_, '_, 'tcx>,
     ret_abi: &ArgAbi<'tcx, Ty<'tcx>>,
     ret_place: CPlace<'tcx>,
-    f: impl FnOnce(&mut FunctionCx<'_, '_, 'tcx>, Option<Value>) -> SmallVec<[Value; 2]>,
+    f: impl FnOnce(&mut FunctionCx<'_, '_, 'tcx>, Option<Value>) -> SmallVec<[Value; 4]>,
 ) {
     let (tmp_place, ret_ptr) = match ret_abi.mode {
         PassMode::Indirect { .. } => match ret_place.try_to_ptr() {
@@ -872,10 +1164,13 @@ fn with_call_return_arg<'tcx>(
         PassMode::Ignore => {}
         PassMode::Direct(_) => {
             let v = match ret_abi.layout.backend_repr {
-                BackendRepr::Scalar(s) => abi_bool(fx, results[0], s),
-                _ => results[0],
+                BackendRepr::Scalar(s) => {
+                    let v = abi_bool(fx, results[0], s);
+                    fx.mark_value(CValue::by_val(v, ret_abi.layout))
+                }
+                BackendRepr::SimdVector { .. } => unpack_direct_simd(fx, ret_abi.layout, &results),
+                _ => fx.mark_value(CValue::by_val(results[0], ret_abi.layout)),
             };
-            let v = fx.mark_value(CValue::by_val(v, ret_abi.layout));
             ret_place.write_cvalue(fx, v)
         }
         PassMode::Pair(..) => {
@@ -1129,10 +1424,16 @@ pub(crate) fn codegen_return(fx: &mut FunctionCx<'_, '_, '_>) {
         PassMode::IndirectUnsized { .. } => bug(format_args!("unsized return")),
         PassMode::Direct(_) => {
             let place = fx.get_local_place(RETURN_PLACE);
-            let v = place.to_cvalue(fx).load_scalar(fx);
-            let want = fx.bcx.func.sig.returns[0].ty;
-            let v = fx.bitcast_to(v, want);
-            fx.bcx.ret(&[v]);
+            let val = place.to_cvalue(fx);
+            if matches!(fn_abi.ret.layout.backend_repr, BackendRepr::SimdVector { .. }) {
+                let vals = pack_direct_simd(fx, val);
+                fx.bcx.ret(&vals);
+            } else {
+                let v = val.load_scalar(fx);
+                let want = fx.bcx.func.sig.returns[0].ty;
+                let v = fx.bitcast_to(v, want);
+                fx.bcx.ret(&[v]);
+            }
         }
         PassMode::Pair(..) => {
             let place = fx.get_local_place(RETURN_PLACE);
@@ -1151,6 +1452,101 @@ pub(crate) fn codegen_return(fx: &mut FunctionCx<'_, '_, '_>) {
 #[allow(dead_code)]
 pub(crate) fn instance_is_cold(tcx: TyCtxt<'_>, instance: Instance<'_>) -> bool {
     tcx.codegen_instance_attrs(instance.def).flags.contains(CodegenFnAttrFlags::COLD)
+}
+
+#[cfg(test)]
+#[test]
+fn direct_simd_plan_matches_llvm_across_targets() {
+    use rustc_target::spec::Arch;
+    use DirectSimdPlan as P;
+    use SimdElemKind as E;
+
+    // 8-byte and 16-byte vectors continue to use the pre-existing F64/V128 carrier paths (unchanged by sub-8-byte SIMD lowering).
+    for arch in [Arch::AArch64, Arch::X86_64, Arch::Wasm32] {
+        assert_eq!(direct_simd_plan_for_shape(&arch, false, 8, 8, E::Int, 1), Some(P::Direct(Type::F64)));
+        assert_eq!(direct_simd_plan_for_shape(&arch, false, 16, 16, E::Int, 1), Some(P::Direct(Type::V128)));
+        assert_eq!(direct_simd_plan_for_shape(&arch, false, 32, 8, E::Int, 4), None);
+    }
+
+    // AArch64 (Darwin, Linux, Windows): all 10 sub-8-byte SIMD shapes.
+    assert_eq!(
+        direct_simd_plan_for_shape(&Arch::AArch64, false, 1, 1, E::Int, 1),
+        Some(P::AArch64D64 { count: 1, elem_bytes: 1, lane_stride: 8 })
+    );
+    assert_eq!(
+        direct_simd_plan_for_shape(&Arch::AArch64, false, 2, 1, E::Int, 2),
+        Some(P::AArch64D64 { count: 1, elem_bytes: 2, lane_stride: 8 })
+    );
+    assert_eq!(
+        direct_simd_plan_for_shape(&Arch::AArch64, false, 4, 1, E::Int, 4),
+        Some(P::AArch64D64 { count: 1, elem_bytes: 4, lane_stride: 8 })
+    );
+    assert_eq!(
+        direct_simd_plan_for_shape(&Arch::AArch64, false, 4, 1, E::F32, 4),
+        Some(P::AArch64D64 { count: 1, elem_bytes: 4, lane_stride: 8 })
+    );
+    assert_eq!(direct_simd_plan_for_shape(&Arch::AArch64, false, 2, 1, E::F16, 2), Some(P::Direct(Type::F16)));
+    assert_eq!(
+        direct_simd_plan_for_shape(&Arch::AArch64, false, 4, 2, E::F16, 2),
+        Some(P::AArch64D64 { count: 1, elem_bytes: 4, lane_stride: 8 })
+    );
+    assert_eq!(
+        direct_simd_plan_for_shape(&Arch::AArch64, false, 2, 2, E::Int, 1),
+        Some(P::AArch64D64 { count: 2, elem_bytes: 1, lane_stride: 4 })
+    );
+    assert_eq!(
+        direct_simd_plan_for_shape(&Arch::AArch64, false, 4, 2, E::Int, 2),
+        Some(P::AArch64D64 { count: 2, elem_bytes: 2, lane_stride: 4 })
+    );
+    assert_eq!(
+        direct_simd_plan_for_shape(&Arch::AArch64, false, 4, 4, E::Int, 1),
+        Some(P::AArch64D64 { count: 4, elem_bytes: 1, lane_stride: 2 })
+    );
+    assert_eq!(direct_simd_plan_for_shape(&Arch::AArch64, false, 4, 3, E::Int, 1), Some(P::SplitI8x3));
+    assert_eq!(P::SplitI8x3.param_count(), 3);
+    assert_eq!(P::SplitI8x3.abi_params().len(), 3);
+
+    // x86-64 (SysV and Win64): all 10 sub-8-byte SIMD shapes.
+    assert_eq!(direct_simd_plan_for_shape(&Arch::X86_64, false, 1, 1, E::Int, 1), Some(P::Direct(Type::I8)));
+    assert_eq!(direct_simd_plan_for_shape(&Arch::X86_64, false, 2, 1, E::Int, 2), Some(P::Direct(Type::I16)));
+    assert_eq!(direct_simd_plan_for_shape(&Arch::X86_64, false, 4, 1, E::Int, 4), Some(P::Direct(Type::I32)));
+    assert_eq!(direct_simd_plan_for_shape(&Arch::X86_64, false, 4, 1, E::F32, 4), Some(P::Direct(Type::F32)));
+    assert_eq!(
+        direct_simd_plan_for_shape(&Arch::X86_64, false, 2, 1, E::F16, 2),
+        Some(P::V128Packed { packed_bytes: 2 })
+    );
+    assert_eq!(
+        direct_simd_plan_for_shape(&Arch::X86_64, false, 4, 2, E::F16, 2),
+        Some(P::V128Packed { packed_bytes: 4 })
+    );
+    assert_eq!(
+        direct_simd_plan_for_shape(&Arch::X86_64, false, 2, 2, E::Int, 1),
+        Some(P::V128Packed { packed_bytes: 2 })
+    );
+    assert_eq!(
+        direct_simd_plan_for_shape(&Arch::X86_64, false, 4, 4, E::Int, 1),
+        Some(P::V128Packed { packed_bytes: 4 })
+    );
+    assert_eq!(
+        direct_simd_plan_for_shape(&Arch::X86_64, false, 4, 2, E::Int, 2),
+        Some(P::V128Packed { packed_bytes: 4 })
+    );
+    assert_eq!(direct_simd_plan_for_shape(&Arch::X86_64, false, 4, 3, E::Int, 1), Some(P::SplitI8x3));
+
+    // wasm32: direct sub-8-byte SIMD requires simd128 and rejects sret-packed shapes.
+    assert_eq!(direct_simd_plan_for_shape(&Arch::Wasm32, false, 4, 4, E::Int, 1), None);
+    assert_eq!(direct_simd_plan_for_shape(&Arch::Wasm32, true, 2, 1, E::F16, 2), Some(P::Direct(Type::F16)));
+    assert_eq!(
+        direct_simd_plan_for_shape(&Arch::Wasm32, true, 4, 4, E::Int, 1),
+        Some(P::V128Packed { packed_bytes: 4 })
+    );
+    assert_eq!(direct_simd_plan_for_shape(&Arch::Wasm32, true, 4, 3, E::Int, 1), None);
+    assert_eq!(direct_simd_plan_for_shape(&Arch::Wasm32, true, 4, 2, E::F16, 2), None);
+
+    // Unsupported architectures or shapes fall back cleanly (`None` -> fatal).
+    assert_eq!(direct_simd_plan_for_shape(&Arch::RiscV64, false, 4, 4, E::Int, 1), None);
+    assert_eq!(direct_simd_plan_for_shape(&Arch::AArch64, false, 3, 3, E::Int, 1), None);
+    assert_eq!(direct_simd_plan_for_shape(&Arch::X86_64, false, 4, 4, E::Other, 1), None);
 }
 
 #[allow(dead_code)]

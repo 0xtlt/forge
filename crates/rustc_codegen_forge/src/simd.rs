@@ -19,8 +19,9 @@ use rustc_span::{Span, Spanned, Symbol};
 use crate::base::{FunctionCx, codegen_operand};
 use crate::place::{CPlace, CValue, Pointer};
 
-/// IR type used to pass a SIMD vector of this layout in a register.
-pub(crate) fn simd_abi_type(tcx: ty::TyCtxt<'_>, layout: TyAndLayout<'_>) -> Type {
+/// IR type used for packed in-body copies of a SIMD vector (stack-to-stack /
+/// `CValue::load_scalar`). Cross-function ABI lowering lives in `crate::abi`.
+pub(crate) fn simd_copy_type(tcx: ty::TyCtxt<'_>, layout: TyAndLayout<'_>) -> Type {
     match layout.size.bytes() {
         1 => Type::I8,
         2 => Type::I16,

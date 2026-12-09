@@ -1021,7 +1021,7 @@ pub(crate) fn codegen_fn<'tcx>(mcx: &mut ModuleCx<'tcx>, instance: Instance<'tcx
     }
     mcx.ssa = ssa;
     if tcx.sess.opts.optimize != rustc_session::config::OptLevel::No {
-        mark_pointer_params(&mut func, fn_abi);
+        mark_pointer_params(tcx, &mut func, fn_abi);
     }
 
     if let Some(filter) = &mcx.dump_ir
@@ -1045,6 +1045,7 @@ pub(crate) fn codegen_fn<'tcx>(mcx: &mut ModuleCx<'tcx>, instance: Instance<'tcx
 /// loads through the readonly ones `readonly notrap scoped` (also after
 /// inlining), so LICM can hoist them, e.g. a sort pivot.
 fn mark_pointer_params<'tcx>(
+    tcx: TyCtxt<'tcx>,
     func: &mut forge_ir::Function,
     fn_abi: &rustc_target::callconv::FnAbi<'tcx, rustc_middle::ty::Ty<'tcx>>,
 ) {
@@ -1053,7 +1054,7 @@ fn mark_pointer_params<'tcx>(
     }
     let Some(entry) = func.entry_block() else { return };
     let num_params = func.block_params(entry).len();
-    crate::abi::for_each_pointer_fact(fn_abi, num_params, |idx, facts| {
+    crate::abi::for_each_pointer_fact(tcx, fn_abi, num_params, |idx, facts| {
         if facts.noalias {
             func.noalias_args.push(idx);
         }
