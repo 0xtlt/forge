@@ -4968,13 +4968,20 @@ fn finish(status: std::io::Result<std::process::ExitStatus>) -> i32 {
     }
 }
 
+/// `N[h|d|w]` (hours, days, weeks; days without a unit, fractions allowed).
 fn parse_age(s: &str) -> Option<Duration> {
     let s = s.trim();
-    let days: f64 = s.strip_suffix('d').unwrap_or(s).parse().ok()?;
-    if days.is_sign_negative() {
+    let (num, secs) = match s.chars().last()? {
+        'h' => (&s[..s.len() - 1], 3600.0),
+        'd' => (&s[..s.len() - 1], 86400.0),
+        'w' => (&s[..s.len() - 1], 7.0 * 86400.0),
+        _ => (s, 86400.0),
+    };
+    let n: f64 = num.parse().ok()?;
+    if n.is_sign_negative() {
         return None;
     }
-    Duration::try_from_secs_f64(days * 86400.0).ok()
+    Duration::try_from_secs_f64(n * secs).ok()
 }
 
 fn store_config_usage(to_stderr: bool) {
@@ -6458,7 +6465,10 @@ mod tests {
         }
         assert_eq!(parse_age("0"), Some(Duration::ZERO));
         assert_eq!(parse_age("0.5d"), Some(Duration::from_secs(43200)));
-        for invalid in ["-1", "-1e-999", "NaN", "inf", "1e99", "1dd"] {
+        assert_eq!(parse_age("7"), Some(Duration::from_secs(7 * 86400)));
+        assert_eq!(parse_age("12h"), Some(Duration::from_secs(12 * 3600)));
+        assert_eq!(parse_age("2w"), Some(Duration::from_secs(14 * 86400)));
+        for invalid in ["-1", "-1e-999", "NaN", "inf", "1e99", "1dd", "1hd", "h", "-2h", "1e99w", "3m"] {
             assert_eq!(parse_age(invalid), None, "{invalid}");
         }
     }
