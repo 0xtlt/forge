@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use bincode::Options;
 
-use crate::{BitSet, DataId, FuncId, Function, InstData, Module, ModuleDecls, Symbol, ValueDef, ValueList};
+use crate::{BitSet, DataId, FuncId, Function, InstData, Module, ModuleDecls, Symbol};
 
 const TAG: &[u8] = b"\xffLZ4";
 // LZ4 blocks have an external size. Bound each allocation made from disk
@@ -677,7 +677,6 @@ pub fn decode_wire_index(payload: &[u8]) -> io::Result<(BinIndex, &[u8])> {
 struct WireDecodeScratch {
     blocks: BitSet,
     insts: BitSet,
-    aliases: Vec<u8>,
     frefs: Vec<FuncId>,
     drefs: Vec<DataId>,
 }
@@ -691,14 +690,14 @@ fn decode_wire_func(
     let slice = bodies.get(body_range(entry)?).ok_or_else(invalid)?;
     let decl = decls.funcs.get(entry.id.index()).ok_or_else(invalid)?;
     let mut r = crate::wire::Reader::new(slice);
-    let (body, has_alias) = crate::wire::read_function(&mut r, Some((decl.name.clone(), decl.sig.clone())))?;
+    let (body, _) = crate::wire::read_function(&mut r, Some((decl.name.clone(), decl.sig.clone())))?;
     if body.ptr_32 != decls.ptr_32 {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "Forge sidecar function and module pointer widths differ"));
     }
     if !r.is_empty() || body.layout.is_empty() || body.insts.len() != body.results.len() {
         return Err(invalid());
     }
-    validate_wire_value_ranges(&body, has_alias, &mut scratch.aliases)?;
+    crate::verify::check_indices(&body, Some(decls)).map_err(|_| invalid())?;
     scratch.blocks.reset(body.blocks.len());
     scratch.insts.reset(body.insts.len());
     scratch.frefs.clear();
@@ -732,79 +731,6 @@ fn decode_wire_func(
         return Err(invalid());
     }
     Ok(body)
-}
-
-fn validate_wire_value_ranges(body: &Function, has_alias: bool, aliases: &mut Vec<u8>) -> io::Result<()> {
-    let list_in_bounds = |list: ValueList| {
-        list.start.checked_add(list.len).is_some_and(|end| end as usize <= body.pool.len())
-    };
-    for inst in &body.insts {
-        let valid = match *inst {
-            InstData::Call { args, .. } | InstData::CallIndirect { args, .. } | InstData::Return { args } => {
-                list_in_bounds(args)
-            }
-            InstData::Jump { dest } => list_in_bounds(dest.args),
-            InstData::Brif { then_dest, else_dest, .. } => {
-                list_in_bounds(then_dest.args) && list_in_bounds(else_dest.args)
-            }
-            InstData::Invoke { normal, unwind, .. } => {
-                list_in_bounds(normal.args) && list_in_bounds(unwind.args)
-            }
-            _ => true,
-        };
-        if !valid {
-            return Err(invalid());
-        }
-    }
-    for table in &body.switches {
-        if !list_in_bounds(table.default.args)
-            || table.cases.iter().any(|(_, call)| !list_in_bounds(call.args))
-        {
-            return Err(invalid());
-        }
-    }
-    if body.results.iter().any(|res| {
-        res.first.checked_add(u32::from(res.len)).is_none_or(|end| end as usize > body.values.len())
-    }) {
-        return Err(invalid());
-    }
-
-    if !has_alias {
-        return Ok(());
-    }
-
-    // Mark each chain while walking it, then mark the whole chain as validated.
-    // Shared tails are checked once, even when aliases point forward.
-    const UNVISITED: u8 = 0;
-    const VISITING: u8 = 1;
-    const VALIDATED: u8 = 2;
-    aliases.clear();
-    aliases.resize(body.values.len(), UNVISITED);
-    for (start, data) in body.values.iter().enumerate() {
-        if !matches!(data.def, ValueDef::Alias(_)) || aliases[start] == VALIDATED {
-            continue;
-        }
-        let mut index = start;
-        loop {
-            let state = aliases.get_mut(index).ok_or_else(invalid)?;
-            let ValueDef::Alias(next) = body.values[index].def else { break };
-            if *state == VALIDATED {
-                break;
-            }
-            if *state == VISITING {
-                return Err(invalid());
-            }
-            *state = VISITING;
-            index = next.index();
-        }
-        index = start;
-        while aliases[index] == VISITING {
-            aliases[index] = VALIDATED;
-            let ValueDef::Alias(next) = body.values[index].def else { unreachable!() };
-            index = next.index();
-        }
-    }
-    Ok(())
 }
 
 /// Build a pruned `forge-lto 7` payload containing only entries where `keep[i]` is true.
@@ -936,6 +862,7 @@ pub fn decode_wire_indexed_module(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{ValueDef, ValueList};
 
     #[test]
     fn chunked_bodies_restore_every_byte_and_require_a_complete_stream() {
@@ -1289,6 +1216,20 @@ block0:
         assert!(decode(&alias).is_err());
         alias.values[1].def = ValueDef::Alias(crate::Value(2));
         assert!(decode(&alias).is_err());
+
+        // The list itself can be in bounds while the value it names is not.
+        let mut bad = valid.clone();
+        bad.pool[0] = crate::Value(valid.values.len() as u32);
+        assert!(decode(&bad).is_err());
+
+        // Fixed instruction operands need the same check as pooled ones.
+        let mut bad = valid.clone();
+        bad.insts[1] = InstData::Unary {
+            op: crate::UnaryOp::Bnot,
+            ty: crate::Type::I64,
+            arg: crate::Value(valid.values.len() as u32),
+        };
+        assert!(decode(&bad).is_err());
     }
 
     #[test]
