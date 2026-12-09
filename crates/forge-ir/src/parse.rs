@@ -943,6 +943,11 @@ fn parse_body(p: &mut P<'_>, decls: &ModuleDecls, decl: &FuncDecl) -> R<Function
                     let vn = p.ident()?;
                     p.expect_punct(':')?;
                     let ty = p.ty()?;
+                    // A block parameter's index is a u16: `append_block_param`
+                    // panics past it, and text is untrusted input.
+                    if f.block_params(b).len() > u16::MAX as usize {
+                        return p.err("block has more parameters than the u16 index range");
+                    }
                     let v = f.append_block_param(b, ty);
                     cx.define(&mut f, vn, v).or_else(|e| p.err(e))?;
                     if p.eat_punct(')') {
@@ -1475,6 +1480,20 @@ mod metadata_tests {
         let half = crate::wire::MAX_DECODE_BYTES / 2 + 1;
         let src = format!("data @a local bss align 1 zero {half}\ndata @b local bss align 1 zero {half}\n");
         assert!(parse_module(&src).is_err());
+    }
+
+    #[test]
+    fn a_block_with_more_parameters_than_u16_indices_is_a_parse_error() {
+        // `append_block_param` panics past the u16 parameter index range: a
+        // text module must fail with a parse error before it gets there.
+        let params = |n: usize| (0..n).map(|i| format!("v{i}: i64, ")).collect::<String>();
+        let parse = |n: usize| {
+            parse_module(&format!("func @f() export {{\nblock0({}last: i64):\n  return\n}}\n", params(n)))
+        };
+        // The last representable parameter index is u16::MAX.
+        assert!(parse(u16::MAX as usize).is_ok());
+        let err = parse(u16::MAX as usize + 1).unwrap_err();
+        assert_eq!(err.msg, "block has more parameters than the u16 index range");
     }
 }
 
