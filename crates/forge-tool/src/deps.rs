@@ -515,7 +515,10 @@ fn item_end(b: &[u8], mut i: usize) -> usize {
             continue;
         }
         match b[i] {
-            b'\'' => i = skip_char(b, i),
+            b'\'' => {
+                i = skip_char(b, i);
+                continue;
+            }
             b'(' | b'[' | b'{' => depth += 1,
             b')' | b']' => depth = depth.saturating_sub(1),
             b'}' => {
@@ -1116,7 +1119,19 @@ fn test_only_files(files: &[PathBuf], root: &Path) -> HashSet<PathBuf> {
         let bases = module_bases(f, root);
         let mut test = Vec::new();
         let mut normal = Vec::new();
-        for decl in module_decls(&strip_comments(&src)) {
+        // Doctests may use dev-dependencies, but their examples are not
+        // module declarations of the crate being scanned.
+        let (code, docs) = scan_comments(&src);
+        let mut code = code.into_bytes();
+        for range in docs {
+            for c in &mut code[range] {
+                if *c != b'\n' {
+                    *c = b' ';
+                }
+            }
+        }
+        let code = String::from_utf8(code).unwrap_or_default();
+        for decl in module_decls(&code) {
             let in_test = possible(&decl.cfgs, true);
             let in_normal = possible(&decl.cfgs, false);
             for base in &bases {
@@ -2298,6 +2313,74 @@ fx-never2 = "1"
         write("src/a/b.rs", "fn f() { fx_never::x(); }\n");
         write("src/c.rs", "#[cfg(not(test))]\nmod d;\n");
         write("src/c/d.rs", "fn f() { fx_never2::x(); }\n");
+        let pkg = load_package(&root.join("Cargo.toml"), None).unwrap();
+        let unused: Vec<&str> = find_unused(&pkg).iter().map(|d| d.key.as_str()).collect();
+        assert!(unused.is_empty(), "reported unused: {unused:?}");
+    }
+
+    #[test]
+    fn test_only_text_does_not_skip_closing_delimiters_after_chars() {
+        for src in [
+            "#[cfg(test)]\nmod t { fn g() -> char {'x'} }\nfn after() { real_after::x(); }\n",
+            "#[cfg(test)]\nmod t { fn g() { let a = ['x']; } }\nfn after() { real_after::x(); }\n",
+            "#[cfg(test)]\nmod t { fn g() { f('x'); } }\nfn after() { real_after::x(); }\n",
+        ] {
+            let t = test_only_text(src);
+            assert_eq!(t.len(), src.len());
+            assert!(names(&t).is_empty(), "normal code leaked into test-only text: {t}");
+        }
+    }
+
+    #[test]
+    fn doc_comments_do_not_declare_normal_modules() {
+        let dir = crate::private_tmp::PrivateDir::new("unused-doc-normal-mod").unwrap();
+        let root = dir.path();
+        let write = |rel: &str, text: &str| {
+            let p = root.join(rel);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(p, text).unwrap();
+        };
+        write(
+            "Cargo.toml",
+            r#"[package]
+name = "doc-normal-mod"
+version = "0.1.0"
+
+[dev-dependencies]
+fx-dev = "1"
+"#,
+        );
+        // The doc comment is not a second, unconditional declaration.
+        write("src/lib.rs", "/// mod tests;\n#[cfg(test)]\nmod tests;\n");
+        write("src/tests.rs", "fn t() { fx_dev::x(); }\n");
+        let pkg = load_package(&root.join("Cargo.toml"), None).unwrap();
+        let unused: Vec<&str> = find_unused(&pkg).iter().map(|d| d.key.as_str()).collect();
+        assert!(unused.is_empty(), "reported unused: {unused:?}");
+    }
+
+    #[test]
+    fn doc_comments_do_not_declare_test_modules() {
+        let dir = crate::private_tmp::PrivateDir::new("unused-doc-test-mod").unwrap();
+        let root = dir.path();
+        let write = |rel: &str, text: &str| {
+            let p = root.join(rel);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(p, text).unwrap();
+        };
+        write(
+            "Cargo.toml",
+            r#"[package]
+name = "doc-test-mod"
+version = "0.1.0"
+
+[dependencies]
+fx-normal = "1"
+"#,
+        );
+        // A module mentioned only by a doctest is not compiled at all.
+        write("src/lib.rs", "#[cfg(test)]\nmod tests;\n");
+        write("src/tests.rs", "/// ```\n/// mod ghost;\n/// ```\n");
+        write("src/tests/ghost.rs", "fn f() { fx_normal::x(); }\n");
         let pkg = load_package(&root.join("Cargo.toml"), None).unwrap();
         let unused: Vec<&str> = find_unused(&pkg).iter().map(|d| d.key.as_str()).collect();
         assert!(unused.is_empty(), "reported unused: {unused:?}");
