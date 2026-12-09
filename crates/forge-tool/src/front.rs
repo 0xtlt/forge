@@ -5313,12 +5313,19 @@ pub fn store_cmd(args: &[String]) -> i32 {
             }
             println!("                 {} of the store shares its blocks with the target dir that built it", human(st.put_bytes_cloned));
             #[cfg(unix)]
-            {
+            let native_legacy_bytes = {
                 let native = Store::new(&crate::native_objects::default_root()).status();
                 println!(
                     "C/C++ objects    {} ({}), reused {} times, {:.1} s of compilation skipped",
                     native.units, human(native.bytes()), native.hits, native.hit_ms as f64 / 1000.0
                 );
+                native.legacy_bytes
+            };
+            #[cfg(not(unix))]
+            let native_legacy_bytes = 0;
+            let legacy_bytes = st.legacy_bytes + native_legacy_bytes;
+            if legacy_bytes > 0 {
+                println!("legacy v1        {} left by an older Forge (`forge store gc` removes it)", human(legacy_bytes));
             }
             match crate::s3::resolve_active_config(&store::forge_home()) {
                 Ok(Some(s3)) => {

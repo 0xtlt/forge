@@ -1059,7 +1059,9 @@ that compiled anything starts `forge store gc --auto` in the background,
 which, when the store is larger, collects it in that same order, final
 links first, down to 90% of that size, so the
 units of the next builds fit without collecting again; it leaves at once if
-a build is storing a unit or another `gc` runs. A build starts none within
+a build is storing a unit or another `gc` runs. Whatever the size, it also
+reclaims the legacy `v1/` directories as `forge store gc` does (see
+Security below). A build starts none within
 5 minutes of the last one (by the time of `v2/gc.auto`): back-to-back
 `forge build && forge test` neither walks the store again nor takes its lock
 from the second command, whose units are stored. A missing
@@ -1078,8 +1080,11 @@ files it names, and moves what fails, and anything that does not belong in
 the layout (a symbolic link, a stray file), to `<store>/v2/quarantine`; it
 exits with 1 when it found something (`--dry-run` only reports).
 `FORGE_STORE_VERIFY=1` does the same during builds for an entry that fails
-verification. `forge store gc` empties the quarantine by age and reclaims
-legacy `v1/` store entries by age (or immediately with `--all`). The store
+verification. `forge store gc` empties the quarantine by age and, whatever
+its options, reclaims the legacy `v1/` directories of the store and the
+C/C++ object cache, all but the files changed within the last hour (an
+older Forge still running may be writing them), never following a link or
+a junction; `forge store status` shows their size. The store
 creates its directories private to their owner (`0700`), writes manifests
 and logs `0600` through fresh temporary files renamed into place, opens
 store files without following symbolic links, and only accepts lowercase
