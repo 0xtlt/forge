@@ -14098,6 +14098,57 @@ block0(v0: i64):
     assert_has(&t, "__rust_alloc");
 }
 
+/// A loop parameter carries `p + 2^31`; the access at `x - (2^31 - 8)` reads
+/// `p + 8`, in bounds. Rewriting the parameter as a `stack_addr` must not
+/// narrow that offset to `i32` (`2^31` as `i32` is `-2^31`: the load then
+/// reads 4 GiB below the slot). The store in the loop keeps `cse` from
+/// forwarding the load to the store before the loop.
+#[test]
+fn heap2stack_keeps_a_param_offset_that_does_not_fit_i32() {
+    let src = r#"
+decl @__rust_alloc(i64, i64) -> i64 import
+decl @__rust_dealloc(i64, i64, i64) import
+func @f(i8) -> i64 export {
+block0(c: i8):
+  sz = iconst.i64 24
+  al = iconst.i64 8
+  p = call @__rust_alloc(sz, al)
+  seven = iconst.i64 7
+  store seven, p+8
+  big = iconst.i64 2147483648
+  z = iconst.i64 0
+  brif c, blockA, blockB
+blockA:
+  qa = iadd p, big
+  jump block1(qa, z)
+blockB:
+  qb = iadd p, big
+  jump block1(qb, z)
+block1(x: i64, i: i64):
+  v = load.i64 x-2147483640
+  store i, p+8
+  one = iconst.i64 1
+  ni = iadd i, one
+  cont = icmp ult ni, one
+  brif cont, block1(x, ni), block2(v)
+block2(r: i64):
+  call @__rust_dealloc(p, sz, al)
+  return r
+}
+"#;
+    let orig = parse(src);
+    let want = vec![7u128];
+    assert_eq!(eval_with_alloc(&orig, "f", &[Val::i8(1)]), want);
+    let m = passes(src, &["heap2stack"]);
+    assert_eq!(eval_with_alloc(&m, "f", &[Val::i8(1)]), want, "heap2stack miscompiles:\n{}", text(&m, "f"));
+    for level in [OptLevel::O2, OptLevel::O3] {
+        let mut m = orig.clone();
+        optimize_module(&mut m, level);
+        verify_module(&m).unwrap();
+        assert_eq!(eval_with_alloc(&m, "f", &[Val::i8(1)]), want, "{level:?} miscompiles:\n{}", text(&m, "f"));
+    }
+}
+
 #[test]
 fn merge_funcs_keeps_distinct_function_alignment() {
     let src = r#"
