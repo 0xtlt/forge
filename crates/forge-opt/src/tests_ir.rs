@@ -2403,6 +2403,40 @@ block3(v30: i64):
 }
 
 #[test]
+fn loop_vectorize_clones_both_results_of_an_invariant_overflow_check() {
+    // b[i] = a[i] + (n as u8).saturating_sub(5), the saturating subtraction
+    // computed in the loop as `usub_overflow` + `select` on its flag.
+    let kern = r#"
+func @kern(i64, i64, i64) -> i64 local {
+block0(v0: i64, v1: i64, v2: i64):
+  v3 = iconst.i64 0
+  jump block1(v3)
+block1(v10: i64):
+  v11 = icmp ult v10, v2
+  brif v11, block2, block3(v10)
+block2:
+  v12 = iadd v0, v10
+  v13 = load.i8 notrap v12
+  v14 = trunc.i8 v2
+  v15 = iconst.i8 5
+  v16, v17 = usub_overflow v14, v15
+  v18 = iconst.i8 0
+  v19 = select v17, v18, v16
+  v20 = iadd v13, v19
+  v21 = iadd v1, v10
+  store notrap v20, v21
+  v22 = iconst.i64 1
+  v23 = iadd v10, v22
+  jump block1(v23)
+block3(v30: i64):
+  return v30
+}
+"#;
+    let src = int_driver(kern, 0, "i64");
+    check_vectorized(&src, &["viadd.i8x16"], &trip_offset_cases(4000));
+}
+
+#[test]
 fn loop_vectorize_pointer_induction_and_iv_data() {
     // for (p, q) in zip(src, dst): *q = (*p as f64 bits) ... with pointer IVs
     // `p != end` (step 8), and dst2[i] = i * 3 (induction used as data).
