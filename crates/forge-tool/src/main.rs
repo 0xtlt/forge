@@ -578,6 +578,20 @@ fn prefixed_toolchain_reaches_dist_and_cross() {
     assert_eq!(dist_or_cross_args(&args(&["+", "dist"])), None);
 }
 
+/// The commands Forge answers itself rather than passing to cargo, so that
+/// `forge help CMD` is `forge CMD --help` for them.
+const FORGE_COMMANDS: &[&str] = &[
+    "store", "worktree", "du", "dist", "cross", "setup", "doctor", "self-update", "audit", "unused", "outdated", "size",
+    "bloat", "timings", "watch", "docker",
+];
+
+fn help_for_forge_command(argv: &[String]) -> Option<Vec<String>> {
+    match argv {
+        [help, cmd] if help == "help" && FORGE_COMMANDS.contains(&cmd.as_str()) => Some(vec![cmd.clone(), "--help".into()]),
+        _ => None,
+    }
+}
+
 fn main() -> ExitCode {
     let mut args = std::env::args_os();
     let argv0 = args.next();
@@ -605,6 +619,7 @@ fn main() -> ExitCode {
     if std::env::var_os("__FORGE_WRAPPER").is_some() && argv.first().is_some_and(|arg| rustc_like(arg)) {
         return child_exit_code(wrapper::run(&argv));
     }
+    let argv = help_for_forge_command(&argv).unwrap_or(argv);
     if let Some((cmd, args)) = dist_or_cross_args(&argv) {
         return child_exit_code(match cmd {
             "dist" => dist::dist_cmd(&args),
