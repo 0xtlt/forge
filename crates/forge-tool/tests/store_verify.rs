@@ -139,3 +139,17 @@ fn verify_missing_optional_incremental_blob_quarantines_only_incr_record() {
     assert!(text(&clean).contains("1 files verified, 0 damaged; 1 units verified, 0 damaged"), "{}", text(&clean));
     fs::remove_dir_all(home).unwrap();
 }
+
+#[test]
+fn status_and_path_reject_extra_arguments() {
+    let home = fixture_named("extra-args");
+    for cmd in ["status", "path"] {
+        let out = forge(&home, &[cmd]);
+        assert_eq!(out.status.code(), Some(0), "{}", text(&out));
+        let out = forge(&home, &[cmd, "--bogus"]);
+        assert_eq!(out.status.code(), Some(2), "{}", text(&out));
+        assert!(text(&out).contains(&format!("usage: forge store {cmd}")), "{}", text(&out));
+        assert!(out.stdout.is_empty(), "{}", text(&out));
+    }
+    fs::remove_dir_all(home).unwrap();
+}

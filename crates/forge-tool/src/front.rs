@@ -5025,6 +5025,11 @@ pub fn store_cmd(args: &[String]) -> i32 {
             return 0;
         }
         Some("config") => return store_config_cmd(&args[1..]),
+        // These take nothing: a typo'd option must not run them.
+        Some(cmd @ ("status" | "path")) if args.len() > 1 => {
+            eprintln!("usage: forge store {cmd}");
+            return 2;
+        }
         _ => {}
     }
     let cwd = std::env::current_dir().unwrap_or_default();
