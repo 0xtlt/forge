@@ -510,14 +510,12 @@ fn scan_comments(src: &str) -> (String, Vec<std::ops::Range<usize>>) {
 fn item_end(b: &[u8], mut i: usize) -> usize {
     let mut depth = 0usize;
     while i < b.len() {
+        if let Some(end) = skip_string(b, i) {
+            i = end;
+            continue;
+        }
         match b[i] {
-            b'"' => {
-                i += 1;
-                while i < b.len() && b[i] != b'"' {
-                    i += if b[i] == b'\\' { 2 } else { 1 };
-                }
-            }
-            b'\'' if b.get(i + 2) == Some(&b'\'') => i += 2,
+            b'\'' => i = skip_char(b, i),
             b'(' | b'[' | b'{' => depth += 1,
             b')' | b']' => depth = depth.saturating_sub(1),
             b'}' => {
@@ -535,8 +533,10 @@ fn item_end(b: &[u8], mut i: usize) -> usize {
 }
 
 /// The parts of a library or binary source that only tests compile: the
-/// items under `#[cfg(test)]` (or a `cfg` that needs `test`) and the doc
-/// comments (doctests). Everything else is blanked, offsets kept.
+/// items under `#[cfg(test)]` (or a `cfg` that only test builds satisfy) and
+/// the doc comments (doctests). Everything else is blanked, offsets kept.
+/// A kept item keeps its nested items too, even ones a test build disables,
+/// so names are over-approximated (never lost).
 pub fn test_only_text(src: &str) -> String {
     let (stripped, docs) = scan_comments(src);
     let b = stripped.as_bytes();
@@ -575,7 +575,13 @@ pub fn test_only_text(src: &str) -> String {
             end += 1;
         }
         let attr: String = stripped[j + 1..end.min(b.len())].chars().filter(|c| !c.is_whitespace()).collect();
-        let needs_test = attr.starts_with("cfg(") && !attr.contains("not(") && attr.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).any(|w| w == "test");
+        // Test-only means no normal build can have this configuration:
+        // `cfg(test)` or `cfg(all(test, ...))`, not `cfg(any(test, unix))`.
+        let needs_test = attr
+            .strip_prefix("cfg(")
+            .and_then(|a| a.strip_suffix(')'))
+            .and_then(parse_cfg)
+            .is_some_and(|cfg| possible(std::slice::from_ref(&cfg), true) && !possible(&[cfg], false));
         if !needs_test {
             continue;
         }
@@ -731,10 +737,11 @@ fn rust_files(dir: &Path) -> Vec<PathBuf> {
 }
 
 /// A `mod name;` declaration: the module name, and the inline modules
-/// (`mod outer { ... }`) it is nested in.
+/// (`mod outer { ... }`) and `#[cfg(...)]` predicates it is nested in.
 struct ModuleDecl {
     inline: Vec<String>,
     name: String,
+    cfgs: Vec<Cfg>,
 }
 
 /// Skips a string literal at `i`, with its `b`, `c`, `r`, `br` or `cr`
@@ -778,14 +785,178 @@ fn skip_char(b: &[u8], i: usize) -> usize {
     if b.get(i + 1 + len) == Some(&b'\'') { i + 2 + len } else { i + 1 }
 }
 
-/// The `mod name;` declarations of `text`, with the inline modules they are
-/// nested in. Literals are skipped; comments are expected to be stripped.
+/// A parsed `cfg` predicate.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Cfg {
+    /// A bare name (`unix`, `test`).
+    Atom(String),
+    /// `name = "value"` (`feature = "x"`).
+    KeyValue(String, String),
+    All(Vec<Cfg>),
+    Any(Vec<Cfg>),
+    Not(Box<Cfg>),
+}
+
+/// Parses a `cfg` expression (`any(test, unix)`).
+fn parse_cfg(text: &str) -> Option<Cfg> {
+    struct Parser<'a> {
+        b: &'a [u8],
+        i: usize,
+    }
+    impl Parser<'_> {
+        fn ws(&mut self) {
+            while self.b.get(self.i).is_some_and(u8::is_ascii_whitespace) {
+                self.i += 1;
+            }
+        }
+        fn eat(&mut self, c: u8) -> bool {
+            self.ws();
+            let found = self.b.get(self.i) == Some(&c);
+            if found {
+                self.i += 1;
+            }
+            found
+        }
+        fn ident(&mut self) -> Option<String> {
+            self.ws();
+            let start = self.i;
+            while self.b.get(self.i).is_some_and(|&c| is_ident(c) || c == b'-') {
+                self.i += 1;
+            }
+            std::str::from_utf8(&self.b[start..self.i]).ok().filter(|s| !s.is_empty()).map(str::to_string)
+        }
+        fn string(&mut self) -> Option<String> {
+            self.ws();
+            if self.b.get(self.i) != Some(&b'"') {
+                return None;
+            }
+            self.i += 1;
+            let start = self.i;
+            while self.b.get(self.i).is_some_and(|&c| c != b'"') {
+                self.i += 1;
+            }
+            let s = std::str::from_utf8(&self.b[start..self.i]).ok()?.to_string();
+            self.i += 1;
+            Some(s)
+        }
+        fn expr(&mut self) -> Option<Cfg> {
+            let word = self.ident()?;
+            match word.as_str() {
+                "all" | "any" => {
+                    self.eat(b'(').then_some(())?;
+                    let mut list = Vec::new();
+                    loop {
+                        if self.eat(b')') {
+                            break;
+                        }
+                        list.push(self.expr()?);
+                        if self.eat(b',') {
+                            continue;
+                        }
+                        if self.eat(b')') {
+                            break;
+                        }
+                        return None;
+                    }
+                    Some(if word == "all" { Cfg::All(list) } else { Cfg::Any(list) })
+                }
+                "not" => {
+                    self.eat(b'(').then_some(())?;
+                    let inner = self.expr()?;
+                    let _ = self.eat(b',');
+                    self.eat(b')').then_some(Cfg::Not(Box::new(inner)))
+                }
+                name => {
+                    if self.eat(b'=') {
+                        Some(Cfg::KeyValue(name.to_string(), self.string()?))
+                    } else {
+                        Some(Cfg::Atom(name.to_string()))
+                    }
+                }
+            }
+        }
+    }
+    let mut p = Parser { b: text.as_bytes(), i: 0 };
+    let cfg = p.expr()?;
+    p.ws();
+    (p.i == p.b.len()).then_some(cfg)
+}
+
+/// The attribute's `cfg(...)` predicate, if it has one.
+fn cfg_attr(attr: &str) -> Option<Cfg> {
+    let attr = attr.trim();
+    let inner = attr.strip_prefix("cfg")?.trim_start().strip_prefix('(')?.strip_suffix(')')?;
+    parse_cfg(inner)
+}
+
+/// Adds every non-`test` atom of `cfg` to `keys`.
+fn cfg_keys<'a>(cfg: &'a Cfg, keys: &mut Vec<(&'a str, Option<&'a str>)>) {
+    let add = |key: (&'a str, Option<&'a str>), keys: &mut Vec<(&'a str, Option<&'a str>)>| {
+        if !keys.contains(&key) {
+            keys.push(key);
+        }
+    };
+    match cfg {
+        Cfg::Atom(n) if n != "test" => add((n, None), keys),
+        Cfg::Atom(_) => {}
+        Cfg::KeyValue(k, v) => add((k, Some(v)), keys),
+        Cfg::All(cs) | Cfg::Any(cs) => cs.iter().for_each(|c| cfg_keys(c, keys)),
+        Cfg::Not(c) => cfg_keys(c, keys),
+    }
+}
+
+fn holds(cfg: &Cfg, test: bool, atom: &dyn Fn(&str, Option<&str>) -> bool) -> bool {
+    match cfg {
+        Cfg::Atom(n) if n == "test" => test,
+        Cfg::Atom(n) => atom(n, None),
+        Cfg::KeyValue(k, v) => atom(k, Some(v)),
+        Cfg::All(cs) => cs.iter().all(|c| holds(c, test, atom)),
+        Cfg::Any(cs) => cs.iter().any(|c| holds(c, test, atom)),
+        Cfg::Not(c) => !holds(c, test, atom),
+    }
+}
+
+/// Whether all of `cfgs` can hold at once when `cfg(test)` is `test`.
+/// Every other cfg is free to be either way.
+fn possible(cfgs: &[Cfg], test: bool) -> bool {
+    let mut keys = Vec::new();
+    for cfg in cfgs {
+        cfg_keys(cfg, &mut keys);
+    }
+    // Too many unknowns to try them all: assume they can hold.
+    if keys.len() > 12 {
+        return true;
+    }
+    (0..1u32 << keys.len()).any(|mask| {
+        let atom = |name: &str, value: Option<&str>| {
+            if name == "test" && value.is_none() {
+                return test;
+            }
+            keys.iter().position(|&(k, v)| k == name && v == value).is_some_and(|p| mask >> p & 1 == 1)
+        };
+        cfgs.iter().all(|c| holds(c, test, &atom))
+    })
+}
+
+/// The `mod name;` declarations of `text`, with the inline modules and
+/// `#[cfg(...)]` predicates they are nested in. Literals are skipped;
+/// comments are expected to be stripped. A declaration a macro expands to is
+/// not seen.
 fn module_decls(text: &str) -> Vec<ModuleDecl> {
     let b = text.as_bytes();
     let mut out = Vec::new();
-    let mut inline: Vec<(String, usize)> = Vec::new();
+    // The brace stack: `true` for an inline module (module scope continues).
+    let mut braces: Vec<bool> = Vec::new();
+    // Open inline modules: their name, the cfgs they added, and their depth.
+    let mut inline: Vec<(String, usize, usize)> = Vec::new();
+    let mut inline_cfgs: Vec<Cfg> = Vec::new();
+    // The `#[cfg(...)]`s of the item that follows.
+    let mut pending: Vec<Cfg> = Vec::new();
+    // A `mod name {` whose brace has not been counted yet.
+    let mut open_inline: Option<(String, Vec<Cfg>)> = None;
     let mut depth = 0usize;
     let mut i = 0;
+    let scope = |braces: &[bool]| braces.iter().all(|&inline| inline);
     while i < b.len() {
         if let Some(end) = skip_string(b, i) {
             i = end;
@@ -793,15 +964,41 @@ fn module_decls(text: &str) -> Vec<ModuleDecl> {
         }
         match b[i] {
             b'\'' => i = skip_char(b, i),
+            b'#' if scope(&braces) => {
+                if b.get(i + 1) == Some(&b'[')
+                    && let Some(end) = attr_end(b, i + 1)
+                {
+                    if let Some(cfg) = cfg_attr(&text[i + 2..end]) {
+                        pending.push(cfg);
+                    }
+                    i = end + 1;
+                    continue;
+                }
+                i += 1;
+            }
             b'{' => {
+                let item = open_inline.take();
+                braces.push(item.is_some());
                 depth += 1;
+                if let Some((name, cfgs)) = item {
+                    inline.push((name, cfgs.len(), depth));
+                    inline_cfgs.extend(cfgs);
+                }
+                pending.clear();
                 i += 1;
             }
             b'}' => {
                 depth = depth.saturating_sub(1);
-                while inline.last().is_some_and(|(_, d)| *d > depth) {
-                    inline.pop();
+                if braces.pop() == Some(true)
+                    && let Some((_, added, _)) = inline.pop()
+                {
+                    inline_cfgs.truncate(inline_cfgs.len() - added);
                 }
+                pending.clear();
+                i += 1;
+            }
+            b';' if scope(&braces) => {
+                pending.clear();
                 i += 1;
             }
             c if is_ident(c) => {
@@ -809,12 +1006,16 @@ fn module_decls(text: &str) -> Vec<ModuleDecl> {
                 while b.get(i).is_some_and(|&c| is_ident(c)) {
                     i += 1;
                 }
-                if &b[start..i] != b"mod" {
+                if &b[start..i] != b"mod" || !scope(&braces) {
                     continue;
                 }
                 let mut j = i;
                 while b.get(j).is_some_and(u8::is_ascii_whitespace) {
                     j += 1;
+                }
+                // A raw identifier names the module without its `r#`.
+                if b.get(j) == Some(&b'r') && b.get(j + 1) == Some(&b'#') && b.get(j + 2).is_some_and(|&c| is_ident(c)) {
+                    j += 2;
                 }
                 let name_start = j;
                 while b.get(j).is_some_and(|&c| is_ident(c)) {
@@ -826,12 +1027,15 @@ fn module_decls(text: &str) -> Vec<ModuleDecl> {
                 }
                 match b.get(j) {
                     Some(b';') if !name.is_empty() => {
-                        out.push(ModuleDecl { inline: inline.iter().map(|(n, _)| n.clone()).collect(), name: name.to_string() });
+                        let mut cfgs = inline_cfgs.clone();
+                        cfgs.extend(pending.iter().cloned());
+                        out.push(ModuleDecl { inline: inline.iter().map(|(n, _, _)| n.clone()).collect(), name: name.to_string(), cfgs });
+                        pending.clear();
                         i = j + 1;
                     }
                     Some(b'{') if !name.is_empty() => {
                         // The brace itself is counted on the next pass.
-                        inline.push((name.to_string(), depth + 1));
+                        open_inline = Some((name.to_string(), std::mem::take(&mut pending)));
                         i = j;
                     }
                     _ => {}
@@ -841,6 +1045,33 @@ fn module_decls(text: &str) -> Vec<ModuleDecl> {
         }
     }
     out
+}
+
+/// The index of the `]` that closes the attribute whose `[` is at `i`.
+fn attr_end(b: &[u8], mut i: usize) -> Option<usize> {
+    let mut depth = 0usize;
+    while i < b.len() {
+        if let Some(end) = skip_string(b, i) {
+            i = end;
+            continue;
+        }
+        match b[i] {
+            b'\'' => {
+                i = skip_char(b, i);
+                continue;
+            }
+            b'[' => depth += 1,
+            b']' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(i);
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
 }
 
 /// The files a `mod name;` declaration can name under `base`, after its
@@ -874,36 +1105,32 @@ fn module_bases(file: &Path, root: &Path) -> Vec<PathBuf> {
     bases
 }
 
-/// The source files compiled only for tests: reached from a `mod name;` in
-/// `#[cfg(test)]` code, and what those declare in turn, unless the module
-/// tree also reaches them outside tests. Their names are dev-dependency uses.
+/// The source files compiled only for tests: reachable from a crate root when
+/// `cfg(test)` is set, but not when it is not. Their names are
+/// dev-dependency uses. A `#[path]` override is not followed.
 fn test_only_files(files: &[PathBuf], root: &Path) -> HashSet<PathBuf> {
-    let mut all_edges: HashMap<PathBuf, Vec<PathBuf>> = HashMap::new();
+    let mut test_edges: HashMap<PathBuf, Vec<PathBuf>> = HashMap::new();
     let mut normal_edges: HashMap<PathBuf, Vec<PathBuf>> = HashMap::new();
-    let mut test_targets: Vec<PathBuf> = Vec::new();
     for f in files {
         let Ok(src) = fs::read_to_string(f) else { continue };
         let bases = module_bases(f, root);
-        let mut all: HashMap<PathBuf, usize> = HashMap::new();
-        let mut test: HashMap<PathBuf, usize> = HashMap::new();
-        for (counts, text) in [(&mut all, strip_comments(&src)), (&mut test, test_only_text(&src))] {
-            for decl in module_decls(&text) {
-                for base in &bases {
-                    for path in resolve_module(base, &decl) {
-                        *counts.entry(path).or_default() += 1;
+        let mut test = Vec::new();
+        let mut normal = Vec::new();
+        for decl in module_decls(&strip_comments(&src)) {
+            let in_test = possible(&decl.cfgs, true);
+            let in_normal = possible(&decl.cfgs, false);
+            for base in &bases {
+                for path in resolve_module(base, &decl) {
+                    if in_test && !test.contains(&path) {
+                        test.push(path.clone());
+                    }
+                    if in_normal && !normal.contains(&path) {
+                        normal.push(path.clone());
                     }
                 }
             }
         }
-        // A module declared both for tests and outside them is compiled in both.
-        let mut normal = Vec::new();
-        for (path, count) in &all {
-            if *count > test.get(path).copied().unwrap_or(0) {
-                normal.push(path.clone());
-            }
-        }
-        test_targets.extend(test.into_keys());
-        all_edges.insert(f.clone(), all.into_keys().collect());
+        test_edges.insert(f.clone(), test);
         normal_edges.insert(f.clone(), normal);
     }
     let reach = |edges: &HashMap<PathBuf, Vec<PathBuf>>, from: Vec<PathBuf>| {
@@ -919,19 +1146,18 @@ fn test_only_files(files: &[PathBuf], root: &Path) -> HashSet<PathBuf> {
         }
         seen
     };
-    // Crate roots that are not test targets: the library, binaries and build
-    // scripts (integration test roots, in tests/ and the like, are dev).
+    // Cargo compiles the library, the binaries and (for a build) the build
+    // scripts; `cargo test` compiles the first two with the test harness too.
+    // Integration test roots in tests/ and the like are dev targets.
     let bin_dir = root.join("src").join("bin");
-    let roots: Vec<PathBuf> = files
-        .iter()
-        .filter(|f| {
-            let name = f.file_name().and_then(|n| n.to_str()).unwrap_or_default();
-            matches!(name, "lib.rs" | "main.rs" | "build.rs") || f.parent() == Some(bin_dir.as_path())
-        })
-        .cloned()
-        .collect();
-    let normal = reach(&normal_edges, roots);
-    let tests = reach(&all_edges, test_targets);
+    let target = |f: &&PathBuf| {
+        let name = f.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+        matches!(name, "lib.rs" | "main.rs") || f.parent() == Some(bin_dir.as_path())
+    };
+    let test_roots: Vec<PathBuf> = files.iter().filter(target).cloned().collect();
+    let normal_roots: Vec<PathBuf> = files.iter().filter(|f| target(f) || f.file_name().and_then(|n| n.to_str()) == Some("build.rs")).cloned().collect();
+    let normal = reach(&normal_edges, normal_roots);
+    let tests = reach(&test_edges, test_roots);
     tests.difference(&normal).cloned().collect()
 }
 
@@ -1987,6 +2213,102 @@ fx-inline = "1"
         let pkg = load_package(&root.join("Cargo.toml"), None).unwrap();
         let unused: Vec<&str> = find_unused(&pkg).iter().map(|d| d.key.as_str()).collect();
         assert!(unused.is_empty(), "reported unused: {unused:?}");
+    }
+
+    #[test]
+    fn a_cfg_that_can_hold_without_tests_is_normal() {
+        let dir = crate::private_tmp::PrivateDir::new("unused-any-test").unwrap();
+        let root = dir.path();
+        let write = |rel: &str, text: &str| {
+            let p = root.join(rel);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(p, text).unwrap();
+        };
+        write(
+            "Cargo.toml",
+            r#"[package]
+name = "any-test"
+version = "0.1.0"
+
+[dependencies]
+fx-unix = "1"
+fx-feature = "1"
+"#,
+        );
+        // `any(test, ...)` also holds in a normal build, so these modules are
+        // not test-only and the dependencies they name are normal ones.
+        write("src/lib.rs", "#[cfg(any(test, unix))]\nmod a;\n\n#[cfg(any(test, feature = \"x\"))]\nmod b;\n");
+        write("src/a.rs", "fn f() { fx_unix::x(); }\n");
+        write("src/b.rs", "fn f() { fx_feature::x(); }\n");
+        let pkg = load_package(&root.join("Cargo.toml"), None).unwrap();
+        let unused: Vec<&str> = find_unused(&pkg).iter().map(|d| d.key.as_str()).collect();
+        assert!(unused.is_empty(), "reported unused: {unused:?}");
+    }
+
+    #[test]
+    fn raw_identifier_modules_are_resolved() {
+        let dir = crate::private_tmp::PrivateDir::new("unused-raw-mod").unwrap();
+        let root = dir.path();
+        let write = |rel: &str, text: &str| {
+            let p = root.join(rel);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(p, text).unwrap();
+        };
+        write(
+            "Cargo.toml",
+            r#"[package]
+name = "raw-mod"
+version = "0.1.0"
+
+[dev-dependencies]
+fx-raw = "1"
+"#,
+        );
+        // `mod r#foo;` names src/foo.rs.
+        write("src/lib.rs", "pub fn f() {}\n\n#[cfg(test)]\nmod r#foo;\n");
+        write("src/foo.rs", "fn f() { fx_raw::x(); }\n");
+        let pkg = load_package(&root.join("Cargo.toml"), None).unwrap();
+        let unused: Vec<&str> = find_unused(&pkg).iter().map(|d| d.key.as_str()).collect();
+        assert!(unused.is_empty(), "reported unused: {unused:?}");
+    }
+
+    #[test]
+    fn nested_cfg_cannot_make_a_module_test_only() {
+        let dir = crate::private_tmp::PrivateDir::new("unused-nested-cfg").unwrap();
+        let root = dir.path();
+        let write = |rel: &str, text: &str| {
+            let p = root.join(rel);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(p, text).unwrap();
+        };
+        write(
+            "Cargo.toml",
+            r#"[package]
+name = "nested-cfg"
+version = "0.1.0"
+
+[dependencies]
+fx-never = "1"
+fx-never2 = "1"
+"#,
+        );
+        // `b` is inside a test module but disabled by `not(test)`, so a test
+        // build never compiles it; the same for `d` under the test-only `c`.
+        write("src/lib.rs", "#[cfg(test)]\nmod a {\n    #[cfg(not(test))]\n    mod b;\n}\n\n#[cfg(test)]\nmod c;\n");
+        write("src/a/b.rs", "fn f() { fx_never::x(); }\n");
+        write("src/c.rs", "#[cfg(not(test))]\nmod d;\n");
+        write("src/c/d.rs", "fn f() { fx_never2::x(); }\n");
+        let pkg = load_package(&root.join("Cargo.toml"), None).unwrap();
+        let unused: Vec<&str> = find_unused(&pkg).iter().map(|d| d.key.as_str()).collect();
+        assert!(unused.is_empty(), "reported unused: {unused:?}");
+    }
+
+    #[test]
+    fn test_only_text_skips_raw_strings_and_chars() {
+        let src = "#[cfg(test)]\nmod t {\n    const A: &str = r#\"a \" } mod nope;\"#;\n    const B: char = '\"';\n    fn g() { test_c::x(); }\n}\nfn after() { real_d::x(); }\n";
+        let t = test_only_text(src);
+        assert_eq!(t.len(), src.len());
+        assert_eq!(names(&t), set(&["test_c"]));
     }
 
     #[test]
