@@ -131,15 +131,6 @@ impl Fixture {
 
     fn forge_build(&self, wt: &Path, target: &Path, rustc_script: &Path, extra_env: &[(&str, &str)]) -> Output {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_forge"));
-        cmd.current_dir(wt)
-            .args(["--llvm", "build", "--offline"])
-            .env("FORGE_HOME", &self.forge_home)
-            .env("FORGE_STORE", &self.store_root)
-            .env("FORGE_CARGO", &self.real_cargo)
-            .env("FORGE_RUSTC", rustc_script)
-            .env("CARGO_TARGET_DIR", target)
-            .env("FORGE_NO_PROBE_CACHE", "1")
-            .env_remove("FORGE_SINGLE_FLIGHT");
         for (name, _) in std::env::vars_os() {
             let text = name.to_string_lossy();
             if (text.starts_with("CARGO_") && text != "CARGO_HOME")
@@ -150,6 +141,15 @@ impl Fixture {
                 cmd.env_remove(&name);
             }
         }
+        cmd.current_dir(wt)
+            .args(["--llvm", "build", "--offline"])
+            .env("FORGE_HOME", &self.forge_home)
+            .env("FORGE_STORE", &self.store_root)
+            .env("FORGE_CARGO", &self.real_cargo)
+            .env("FORGE_RUSTC", rustc_script)
+            .env("CARGO_TARGET_DIR", target)
+            .env("FORGE_NO_PROBE_CACHE", "1")
+            .env_remove("FORGE_SINGLE_FLIGHT");
         for &(k, v) in extra_env {
             cmd.env(k, v);
         }
