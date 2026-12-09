@@ -1541,10 +1541,39 @@ fn same_readonly_hardlink(a: &fs::Metadata, b: &fs::Metadata) -> bool {
     a.dev() == b.dev()
         && a.ino() == b.ino()
         && a.len() == b.len()
+        && a.uid() == b.uid()
+        && a.gid() == b.gid()
         && a.mtime() == b.mtime()
         && a.mtime_nsec() == b.mtime_nsec()
         && b.is_file()
         && (b.permissions().mode() & 0o333) == 0
+}
+
+/// Acquires an exclusive `flock` on a store blob with a bounded wait.
+///
+/// Any process holding a read-only descriptor to a hardlink of the blob (or a
+/// suspended `forge` process) could otherwise stall restores indefinitely. On
+/// timeout — or on filesystems that reject `LOCK_EX` on `O_RDONLY` descriptors
+/// (such as Linux NFS or illumos/Solaris) — returns `false` so the caller
+/// safely falls back to copying.
+#[cfg(unix)]
+fn try_lock_blob_bounded(file: &fs::File, timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    let mut backoff = Duration::from_millis(1);
+    loop {
+        match file.try_lock() {
+            Ok(()) => return true,
+            Err(fs::TryLockError::WouldBlock) => {
+                let now = Instant::now();
+                if now >= deadline {
+                    return false;
+                }
+                std::thread::sleep(backoff.min(deadline - now));
+                backoff = (backoff * 2).min(Duration::from_millis(20));
+            }
+            Err(fs::TryLockError::Error(_)) => return false,
+        }
+    }
 }
 
 impl StagedOutput {
@@ -2952,7 +2981,9 @@ impl Store {
         // `touch_file_now` never mutates `mtime` on an already-shared inode,
         // `ExclusiveHardlinkOnly` never shares a concurrently claimed blob,
         // and no caller links a still-writable blob before `0444` is set.
-        if blob_file.lock().is_err() {
+        // Bounded wait ensures a stalled peer or NFS/illumos `EBADF` safely
+        // falls back to copy instead of hanging.
+        if !try_lock_blob_bounded(&blob_file, Duration::from_secs(2)) {
             return Ok(None);
         }
         let md = blob_file.metadata()?;

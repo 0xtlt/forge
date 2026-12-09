@@ -237,11 +237,37 @@ fn four_concurrent_worktrees_hardlink_restore_dedups_once() {
     let stats = fs::read_to_string(f.store_root.join("v2/stats.log")).unwrap_or_default();
     let puts = stats.lines().filter(|l| l.starts_with("put\t")).count();
     let hits = stats.lines().filter(|l| l.starts_with("hit\t")).count();
-    let hardlink_hits = stats.lines().filter(|l| l.starts_with("hit\t") && l.ends_with("\thardlink")).count();
     assert_eq!(puts, 1, "expected 1 store put, stats:\n{stats}");
     assert_eq!(hits, 3, "expected 3 store hits, stats:\n{stats}");
     if std::env::var_os("FORGE_STORE_NO_CLONE").is_none() {
-        assert_eq!(hardlink_hits, 3, "expected all 3 waiter hits to use hardlink, stats:\n{stats}");
+        use std::os::unix::fs::MetadataExt;
+        fn rlibs(dir: &Path, out: &mut Vec<fs::Metadata>) {
+            for e in fs::read_dir(dir).into_iter().flatten().flatten() {
+                let p = e.path();
+                let Ok(md) = fs::symlink_metadata(&p) else {
+                    continue;
+                };
+                if md.is_dir() && p.file_name().is_some_and(|n| n != ".forge-ids") {
+                    rlibs(&p, out);
+                } else if md.is_file() && p.extension().is_some_and(|x| x == "rlib") {
+                    out.push(md);
+                }
+            }
+        }
+        let mut found = Vec::new();
+        for (_, target) in &worktrees {
+            rlibs(target, &mut found);
+        }
+        let linked: Vec<_> =
+            found.iter().filter(|md| md.nlink() > 1 && md.mode() & 0o333 == 0).collect();
+        assert_eq!(
+            linked.len(),
+            3,
+            "expected 3 read-only hardlinked .rlib restores, stats:\n{stats}"
+        );
+        assert!(linked.iter().all(|md| {
+            (md.dev(), md.ino()) == (linked[0].dev(), linked[0].ino()) && md.nlink() == 4
+        }));
     }
 }
 
