@@ -13818,3 +13818,19 @@ block2: cold
         assert_eq!(kept_calls, usize::from(msvc), "msvc: {msvc}\n{t}");
     }
 }
+
+/// A promoted heap allocation is remembered in `heap_promoted`, which the
+/// text format now writes even when the body is not `pre_opt`: a body read
+/// back must not get a second budget.
+#[test]
+fn heap_promoted_survives_the_opt_pipeline_text() {
+    let m = passes(HEAP_TEMPS, &["heap2stack"]);
+    let id = m.decls.func_by_name("boxed").unwrap();
+    let f = m.body(id).unwrap();
+    assert!(f.heap_promoted > 0, "expected a promotion\n{f}");
+    let text = function_to_string(f, Some(&m.decls));
+    assert!(text.contains("heap_promoted"), "{text}");
+    let back = forge_ir::parse::parse_function(&text, &m.decls).unwrap();
+    assert_eq!(back.heap_promoted, f.heap_promoted);
+    assert!(!back.pre_opt);
+}
