@@ -163,17 +163,102 @@ fn inline_noalias_exposed_store(p: &mut u64) -> u64 {
     *p
 }
 
+// Passing a shifted pointer `p + k` to a `nocapture` callee that only checks
+// `x.is_null()` tests `p == -k` and captures `p` (both stack-slot and `&mut`).
+#[inline(never)]
+fn ptr_is_null(x: *const u8) -> bool {
+    x.is_null()
+}
+
+#[inline(never)]
+fn same_addr_via_null_check(p: *mut u64, k: usize) -> bool {
+    let a = p.expose_provenance();
+    ptr_is_null(a.wrapping_add(k) as *const u8)
+}
+
+#[inline(never)]
+fn exposed_null_check_slot_wrap() -> u64 {
+    let mut x = 10u64;
+    let y = black_box(0u64);
+    let base = (&y as *const u64 as usize).wrapping_sub(4096);
+    for off in 0..8192usize {
+        let guess = base.wrapping_add(off);
+        if same_addr_via_null_check(&mut x as *mut u64, guess.wrapping_neg()) {
+            let q = std::ptr::with_exposed_provenance_mut::<u64>(guess);
+            unsafe { *q = 99; }
+            break;
+        }
+    }
+    x
+}
+
+#[inline(never)]
+fn exposed_null_check_slot_direct() -> u64 {
+    let mut x = 10u64;
+    let y = black_box(0u64);
+    let base = (&y as *const u64 as usize).wrapping_sub(4096);
+    for off in 0..8192usize {
+        let guess = base.wrapping_add(off);
+        let a = (&mut x as *mut u64).expose_provenance();
+        if ptr_is_null(a.wrapping_add(guess.wrapping_neg()) as *const u8) {
+            let q = std::ptr::with_exposed_provenance_mut::<u64>(guess);
+            unsafe { *q = 99; }
+            break;
+        }
+    }
+    x
+}
+
+#[inline(never)]
+fn exposed_null_check_noalias_wrap(x: &mut u64, hint: usize) -> u64 {
+    *x = 10;
+    let base = hint.wrapping_sub(4096);
+    for off in 0..8192usize {
+        let guess = base.wrapping_add(off);
+        if same_addr_via_null_check(x as *mut u64, guess.wrapping_neg()) {
+            let q = std::ptr::with_exposed_provenance_mut::<u64>(guess);
+            unsafe { *q = 99; }
+            break;
+        }
+    }
+    *x
+}
+
+#[inline(never)]
+fn exposed_null_check_noalias_direct(x: &mut u64, hint: usize) -> u64 {
+    *x = 10;
+    let base = hint.wrapping_sub(4096);
+    for off in 0..8192usize {
+        let guess = base.wrapping_add(off);
+        let a = (x as *mut u64).expose_provenance();
+        if ptr_is_null(a.wrapping_add(guess.wrapping_neg()) as *const u8) {
+            let q = std::ptr::with_exposed_provenance_mut::<u64>(guess);
+            unsafe { *q = 99; }
+            break;
+        }
+    }
+    *x
+}
+
 fn main() {
     println!("repeat: {}", repeat_union_bytes(black_box(7)));
     let mut pair = black_box([1u64, 2u64]);
     println!("wrap_iv: {}", wrapping_induction_alias(&mut pair));
     let mut cell = black_box(0u64);
+    let mut cell_nt_wrap = black_box(0u64);
+    let hint_nt_wrap = (&cell_nt_wrap as *const u64 as usize).wrapping_add(black_box(16));
+    let mut cell_nt_direct = black_box(0u64);
+    let hint_nt_direct = (&cell_nt_direct as *const u64 as usize).wrapping_add(black_box(16));
     println!(
-        "exposed: {} {} {} {}",
+        "exposed: {} {} {} {} {} {} {} {}",
         exposed_store_bits(),
         exposed_store_bsearch(),
         exposed_store_table(),
         inline_noalias_exposed_store(&mut cell),
+        exposed_null_check_slot_wrap(),
+        exposed_null_check_slot_direct(),
+        exposed_null_check_noalias_wrap(&mut cell_nt_wrap, hint_nt_wrap),
+        exposed_null_check_noalias_direct(&mut cell_nt_direct, hint_nt_direct),
     );
     let xs: Vec<u32> = (0..100).collect();
     let e = (3u64, 5u64);

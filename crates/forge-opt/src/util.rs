@@ -34,10 +34,21 @@ pub(crate) fn stack_addr_stays_local(
     slot: StackSlot,
     outside: &[bool],
     decls: &ModuleDecls,
-    nocapture: impl Fn(FuncId, usize) -> bool,
+    summary: impl Fn(FuncId) -> Option<crate::fnattr::Summary>,
 ) -> bool {
     let mut derived = SmallVec::<[Value; 8]>::new();
     let invoking = f.invoking_call(block);
+    let is_unmodified = |mut v: Value| -> bool {
+        v = f.resolve(v);
+        for _ in 0..8 {
+            match f.value_inst_data(v) {
+                Some(&InstData::StackAddr { slot: s, offset }) => return s == slot && offset == 0,
+                Some(&InstData::Unary { op: UnaryOp::NonNull, arg, .. }) => v = f.resolve(arg),
+                _ => return false,
+            }
+        }
+        false
+    };
     for &i in insts {
         let local = |v| derived.contains(&f.resolve(v));
         match *f.inst(i) {
@@ -54,8 +65,13 @@ pub(crate) fn stack_addr_stays_local(
             InstData::Call { callee, args } => {
                 let d = decls.func(callee);
                 let terminal = d.noreturn && d.nounwind && invoking != Some(i);
-                if !terminal && f.list(args).iter().enumerate().any(|(k, &a)| local(a) && !nocapture(callee, k)) {
-                    return false;
+                if !terminal {
+                    let s = summary(callee);
+                    if f.list(args).iter().enumerate().any(|(k, &a)| {
+                        local(a) && !s.is_some_and(|s| s.arg_nocapture(k) && (!s.arg_null_tested(k) || is_unmodified(a)))
+                    }) {
+                        return false;
+                    }
                 }
                 continue;
             }

@@ -287,7 +287,9 @@ pub fn licm(f: &mut Function, cx: &PassCtx) -> bool {
                 crate::alias::Base::Sym(Symbol::Data(id)) => {
                     let d = cx.decls.data(id);
                     let aligned = !flags.contains(MemFlags::ALIGNED) || (d.align >= ty.bytes() && off % size == 0);
-                    !matches!(d.linkage, Linkage::Import | Linkage::WeakImport)
+                    // Exclude imports and weak definitions: a weak symbol may
+                    // be overridden at link time by a smaller definition.
+                    !matches!(d.linkage, Linkage::Import | Linkage::WeakImport | Linkage::Weak)
                         && aligned
                         && off >= 0
                         && off <= d.bytes.len() as i64 - size
@@ -815,6 +817,26 @@ block5:
 }
 "#,
                 true,
+            ),
+            (
+                "conditional_weak_data_stays",
+                r#"
+data @tbl weak rodata align 8 = "\2a\00\00\00\00\00\00\00"
+func @f(i64) -> i64 export {
+block0(v0: i64):
+  p = symbol_addr @tbl
+  jump block1
+block1:
+  brif v0, block2, block3
+block2:
+  v1 = load.i64 notrap aligned readonly p
+  brif v1, block1, block3
+block3:
+  z = iconst.i64 0
+  return z
+}
+"#,
+                false,
             ),
             (
                 "conditional_in_bounds_defined_rodata_hoists",

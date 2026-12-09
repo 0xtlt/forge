@@ -349,9 +349,10 @@ fn lower_bounds(f: &Function, rpo: &[Block]) -> LowerBounds {
     // The largest offset from the root (the smallest is in `walk`), which
     // bounds what the walk follows so no sum can wrap around the address space.
     let mut top = vec![0i64; n];
-    // The most a non-negative offset adds: on 32-bit, a small integer
-    // (below 2^16 + 1) times 128; on 64-bit, bounded so chained additions stay
-    // far below 2^64.
+    // Upper-bound budget charged for each dynamic non-negative offset: on
+    // 32-bit, a small integer (below 2^16 + 1) times 128 is proven <= NONNEG_32;
+    // on 64-bit, loop counters are only assumed not to reach 2^48 in practice,
+    // so charging NONNEG_64 caps chained dynamic additions well below 2^64.
     const NONNEG_32: i64 = ((1 << 16) + 1) * 128;
     const NONNEG_64: i64 = 1 << 48;
     // Maximum constant per-iteration step allowed for a 64-bit induction
@@ -757,6 +758,28 @@ impl SpanWalk {
             }
         }
     }
+}
+
+/// True iff `v` resolves (through aliases and `nonnull` only, with no
+/// arithmetic offset) to `stack_addr slot` at offset 0.
+#[inline]
+fn is_unmodified_slot_addr<const RESOLVED: bool>(f: &Function, mut v: Value, slot: StackSlot) -> bool {
+    v = res::<RESOLVED>(f, v);
+    let mut steps = 0;
+    while steps < 8 {
+        match f.values[v.index()].def {
+            ValueDef::Result(i, _) => match f.insts[i.index()] {
+                InstData::StackAddr { slot: s, offset } => return s == slot && offset == 0,
+                InstData::Unary { op: UnaryOp::NonNull, arg, .. } => {
+                    v = res::<RESOLVED>(f, arg);
+                    steps += 1;
+                }
+                _ => return false,
+            },
+            _ => return false,
+        }
+    }
+    false
 }
 
 #[inline(always)]
@@ -1237,6 +1260,11 @@ impl<'a> TaintWalk<'a> {
                         if ta != 0 {
                             if !s.is_some_and(|s| s.arg_nocapture(j)) {
                                 self.cur_cap |= ta;
+                            } else if s.is_some_and(|s| s.arg_null_tested(j)) {
+                                if !self.is_unmodified_noalias_param::<RESOLVED>(f, ar, ta) {
+                                    self.cur_cap |= ta;
+                                    self.leaked |= ta;
+                                }
                             } else {
                                 self.cur_cap |= ta & !self.root_noalias_bit(ar);
                             }
@@ -1259,8 +1287,9 @@ impl<'a> TaintWalk<'a> {
                     if ta != 0 {
                         if j >= crate::fnattr::MAX_ARGS || abi >> j & 1 == 0 {
                             self.cur_cap |= ta;
-                        } else {
-                            self.cur_cap |= ta & !self.root_noalias_bit(ar);
+                        } else if !self.is_unmodified_noalias_param::<RESOLVED>(f, ar, ta) {
+                            self.cur_cap |= ta;
+                            self.leaked |= ta;
                         }
                     }
                 }
@@ -1420,6 +1449,10 @@ impl<'a> TaintWalk<'a> {
                                 if ta != 0 {
                                     if !s.is_some_and(|s| s.arg_nocapture(j)) {
                                         cur |= ta;
+                                    } else if s.is_some_and(|s| s.arg_null_tested(j)) {
+                                        if !self.is_unmodified_noalias_param::<RESOLVED>(f, ar, ta) {
+                                            cur |= ta;
+                                        }
                                     } else {
                                         cur |= ta & !self.root_noalias_bit(ar);
                                     }
@@ -1434,12 +1467,12 @@ impl<'a> TaintWalk<'a> {
                         for (j, &a) in f.list(args).iter().enumerate() {
                             let ar = res::<RESOLVED>(f, a);
                             let ta = taint[ar.index()];
-                            if ta != 0 {
-                                if j >= crate::fnattr::MAX_ARGS || abi >> j & 1 == 0 {
-                                    cur |= ta;
-                                } else {
-                                    cur |= ta & !self.root_noalias_bit(ar);
-                                }
+                            if ta != 0
+                                && (j >= crate::fnattr::MAX_ARGS
+                                    || abi >> j & 1 == 0
+                                    || !self.is_unmodified_noalias_param::<RESOLVED>(f, ar, ta))
+                            {
+                                cur |= ta;
                             }
                         }
                     }
@@ -1649,6 +1682,27 @@ fn compute_slot_flow<const RESOLVED: bool>(
     seen.resize(f.blocks.len(), false);
 
     let is_zero = |v: Value| iconst_of(f, v).is_some_and(|(_, k)| k == 0);
+    let is_unmodified_slot_taint = |v: Value, tv: u32| -> bool {
+        if tv == 0 || !tv.is_power_of_two() {
+            return false;
+        }
+        let mut cur = res::<RESOLVED>(f, v);
+        let mut steps = 0;
+        while steps < 8 {
+            match f.values[cur.index()].def {
+                ValueDef::Result(i, _) => match f.insts[i.index()] {
+                    InstData::StackAddr { slot, offset } => return offset == 0 && bit_of(slot) == tv,
+                    InstData::Unary { op: UnaryOp::NonNull, arg, .. } => {
+                        cur = res::<RESOLVED>(f, arg);
+                        steps += 1;
+                    }
+                    _ => return false,
+                },
+                _ => return false,
+            }
+        }
+        false
+    };
     let is_inbounds_slot_addr = |v: Value, tv: u32| -> bool {
         if let (Base::Slot(s), off) = decompose(f, v, 0) {
             let size = i64::from(f.slots[s.index()].size);
@@ -1750,6 +1804,10 @@ fn compute_slot_flow<const RESOLVED: bool>(
                                 if ta != 0 {
                                     if !s.is_some_and(|s| s.arg_nocapture(j)) {
                                         cur |= ta;
+                                    } else if s.is_some_and(|s| s.arg_null_tested(j)) {
+                                        if !is_unmodified_slot_taint(a, ta) {
+                                            cur |= ta;
+                                        }
                                     } else {
                                         cur |= ta & !root_slot_bit(a);
                                     }
@@ -1767,12 +1825,12 @@ fn compute_slot_flow<const RESOLVED: bool>(
                         cur |= t(&slot_taint, callee);
                         for (j, &a) in f.list(args).iter().enumerate() {
                             let ta = t(&slot_taint, a);
-                            if ta != 0 {
-                                if j >= crate::fnattr::MAX_ARGS || abi >> j & 1 == 0 {
-                                    cur |= ta;
-                                } else {
-                                    cur |= ta & !root_slot_bit(a);
-                                }
+                            if ta != 0
+                                && (j >= crate::fnattr::MAX_ARGS
+                                    || abi >> j & 1 == 0
+                                    || !is_unmodified_slot_taint(a, ta))
+                            {
+                                cur |= ta;
                             }
                         }
                         if cur != 0 {
@@ -1923,6 +1981,11 @@ fn compute_slot_flow<const RESOLVED: bool>(
                             if ta != 0 {
                                 if !s.is_some_and(|s| s.arg_nocapture(j)) {
                                     cur |= ta;
+                                } else if s.is_some_and(|s| s.arg_null_tested(j)) {
+                                    if !is_unmodified_slot_taint(a, ta) {
+                                        cur |= ta;
+                                        slot_leaked |= ta;
+                                    }
                                 } else {
                                     cur |= ta & !root_slot_bit(a);
                                 }
@@ -1939,8 +2002,9 @@ fn compute_slot_flow<const RESOLVED: bool>(
                         if ta != 0 {
                             if j >= crate::fnattr::MAX_ARGS || abi >> j & 1 == 0 {
                                 cur |= ta;
-                            } else {
-                                cur |= ta & !root_slot_bit(a);
+                            } else if !is_unmodified_slot_taint(a, ta) {
+                                cur |= ta;
+                                slot_leaked |= ta;
                             }
                         }
                     }
@@ -2124,8 +2188,16 @@ fn slot_objects(f: &Function, rpo: &[Block], cx: Option<&crate::PassCtx>) -> (Ve
                     let noreturn = crate::fnattr::ignores_noreturn_call(cx.decls, callee);
                     let s = crate::fnattr::summary_of(cx, callee);
                     for (j, &a) in f.list(args).iter().enumerate() {
-                        if !noreturn && !s.is_some_and(|s| s.arg_nocapture(j)) {
-                            cap(of(a));
+                        let sl = of(a);
+                        if sl.is_valid() {
+                            let safe = noreturn
+                                || s.is_some_and(|s| {
+                                    s.arg_nocapture(j)
+                                        && (!s.arg_null_tested(j) || is_unmodified_slot_addr::<false>(f, a, sl))
+                                });
+                            if !safe {
+                                cap(sl);
+                            }
                         }
                     }
                 }
@@ -2133,8 +2205,13 @@ fn slot_objects(f: &Function, rpo: &[Block], cx: Option<&crate::PassCtx>) -> (Ve
                     let abi = crate::fnattr::abi_nocapture(&f.sigs[sig.index()]);
                     cap(of(callee));
                     for (j, &a) in f.list(args).iter().enumerate() {
-                        if j >= crate::fnattr::MAX_ARGS || abi >> j & 1 == 0 {
-                            cap(of(a));
+                        let sl = of(a);
+                        if sl.is_valid()
+                            && (j >= crate::fnattr::MAX_ARGS
+                                || abi >> j & 1 == 0
+                                || !is_unmodified_slot_addr::<false>(f, a, sl))
+                        {
+                            cap(sl);
                         }
                     }
                 }
@@ -2317,7 +2394,12 @@ impl<'a> SlotWalk<'a> {
                 for (j, &a) in f.list(args).iter().enumerate() {
                     if let Some(sl) = derived(slot_of, a) {
                         escaped.insert(sl.index());
-                        if !noreturn && !s.is_some_and(|s| s.arg_nocapture(j)) {
+                        let safe = noreturn
+                            || s.is_some_and(|s| {
+                                s.arg_nocapture(j)
+                                    && (!s.arg_null_tested(j) || is_unmodified_slot_addr::<RESOLVED>(f, a, sl))
+                            });
+                        if !safe {
                             captured.insert(sl.index());
                         }
                     }
@@ -2346,7 +2428,10 @@ impl<'a> SlotWalk<'a> {
                 for (j, &a) in f.list(args).iter().enumerate() {
                     if let Some(sl) = derived(slot_of, a) {
                         escaped.insert(sl.index());
-                        if j >= crate::fnattr::MAX_ARGS || abi >> j & 1 == 0 {
+                        if j >= crate::fnattr::MAX_ARGS
+                            || abi >> j & 1 == 0
+                            || !is_unmodified_slot_addr::<RESOLVED>(f, a, sl)
+                        {
                             captured.insert(sl.index());
                         }
                     }
@@ -5295,5 +5380,191 @@ block3:
             })
             .collect();
         assert!(!a.may_alias(&locs[0], &locs[1]), "null check and same-root eq compare must keep noalias disjoint");
+    }
+
+    #[test]
+    fn null_tested_callee_captures_shifted_but_not_direct_args() {
+        use forge_interp::{Val, check_refines, run_outcome};
+
+        let src = r#"
+func @is_null(i64) -> i8 local noinline {
+block0(p: i64):
+  z = iconst.i64 0
+  c = icmp eq p, z
+  return c
+}
+func @read_only(i64) -> i64 local noinline {
+block0(p: i64):
+  v = load.i64 p
+  return v
+}
+func @direct_slot_scan() -> i64 export {
+  ss0 = slot 8 align 8
+  ss1 = slot 8 align 8
+block0:
+  x = stack_addr ss0
+  y = stack_addr ss1
+  k10 = iconst.i64 10
+  store notrap stack k10, x
+  k64 = iconst.i64 64
+  base = isub y, k64
+  k128 = iconst.i64 128
+  z = iconst.i64 0
+  k1 = iconst.i64 1
+  jump block1(z)
+block1(off: i64):
+  done = icmp uge off, k128
+  brif done, block4, block2
+block2:
+  guess = iadd base, off
+  neg = isub z, guess
+  shifted = iadd x, neg
+  hit = call @is_null(shifted)
+  brif hit, block3, block5
+block3:
+  k99 = iconst.i64 99
+  store notrap k99, guess
+  jump block4
+block5:
+  noff = iadd off, k1
+  jump block1(noff)
+block4:
+  v = load.i64 notrap stack x
+  return v
+}
+func @direct_noalias_scan(i64, i64) -> i64 local noinline {
+  noalias_args 0
+block0(p: i64, hint: i64):
+  k10 = iconst.i64 10
+  store notrap k10, p
+  k64 = iconst.i64 64
+  base = isub hint, k64
+  k128 = iconst.i64 128
+  z = iconst.i64 0
+  k1 = iconst.i64 1
+  jump block1(z)
+block1(off: i64):
+  done = icmp uge off, k128
+  brif done, block4, block2
+block2:
+  guess = iadd base, off
+  neg = isub z, guess
+  shifted = iadd p, neg
+  hit = call @is_null(shifted)
+  brif hit, block3, block5
+block3:
+  k99 = iconst.i64 99
+  store notrap k99, guess
+  jump block4
+block5:
+  noff = iadd off, k1
+  jump block1(noff)
+block4:
+  v = load.i64 notrap p
+  return v
+}
+func @run_direct_noalias_scan() -> i64 export {
+  ss0 = slot 8 align 8
+  ss1 = slot 8 align 8
+block0:
+  x = stack_addr ss0
+  y = stack_addr ss1
+  v = call @direct_noalias_scan(x, y)
+  return v
+}
+func @const_offset_slot_null_test(i64) -> i64 local {
+  ss0 = slot 8 align 8
+block0(other: i64):
+  x = stack_addr ss0
+  k16 = iconst.i64 16
+  shifted = iadd x, k16
+  _c = call @is_null(shifted)
+  v = load.i64 x
+  store v, other
+  return v
+}
+func @safe_direct_noalias_null_test(i64, i64) -> i64 local {
+  noalias_args 0
+block0(p: i64, other: i64):
+  _c = call @is_null(p)
+  v = load.i64 p
+  store v, other
+  return v
+}
+func @safe_direct_slot_null_test(i64) -> i64 local {
+  ss0 = slot 8 align 8
+block0(other: i64):
+  x = stack_addr ss0
+  _c = call @is_null(x)
+  v = load.i64 x
+  store v, other
+  return v
+}
+func @safe_shifted_read_only_noalias(i64, i64, i64) -> i64 local {
+  noalias_args 0
+block0(p: i64, k: i64, other: i64):
+  q = iadd p, k
+  _r = call @read_only(q)
+  v = load.i64 p
+  store v, other
+  return v
+}
+func @safe_shifted_read_only_slot(i64, i64) -> i64 local {
+  ss0 = slot 16 align 8
+block0(k: i64, other: i64):
+  x = stack_addr ss0
+  q = iadd x, k
+  _r = call @read_only(q)
+  v = load.i64 x
+  store v, other
+  return v
+}
+"#;
+        let orig = forge_ir::parse::parse_module(src).unwrap();
+        forge_ir::verify::verify_module(&orig).unwrap();
+        let table = crate::fnattr::solve_module(&orig.bodies, &orig.decls).unwrap();
+        let cx = crate::PassCtx {
+            decls: &orig.decls,
+            level: crate::OptLevel::O3,
+            attrs: Some(crate::fnattr::AttrView { table: &table, hidden: None }),
+        };
+
+        let check_pair = |name: &str, expect_alias: bool| {
+            let f = orig.body(orig.decls.func_by_name(name).unwrap()).unwrap();
+            let a = AliasInfo::compute_cx(f, &cx);
+            let locs: Vec<Loc> = f
+                .layout_insts()
+                .filter_map(|(_, i)| match *f.inst(i) {
+                    InstData::Load { ty, addr, offset, .. } => Some(loc(f, addr, i64::from(offset), u64::from(ty.bytes()))),
+                    InstData::Store { value, addr, offset, .. } => Some(loc(f, addr, i64::from(offset), u64::from(f.value_type(value).bytes()))),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(a.may_alias(&locs[0], &locs[1]), expect_alias, "{name}");
+        };
+
+        // Constant-offset `stack_addr + 16` passed to `null_tested` callee must capture.
+        check_pair("const_offset_slot_null_test", true);
+        // Direct unmodified `p` / `stack_addr` to `is_null` stays disjoint.
+        check_pair("safe_direct_noalias_null_test", false);
+        check_pair("safe_direct_slot_null_test", false);
+        // Shifted arg to non-`null_tested` `nocapture` callee stays disjoint.
+        check_pair("safe_shifted_read_only_noalias", false);
+        check_pair("safe_shifted_read_only_slot", false);
+
+        // End-to-end O2/O3 execution of both stack-slot and `noalias` direct `is_null(p + k)` scans.
+        for entry in ["direct_slot_scan", "run_direct_noalias_scan"] {
+            let id = orig.decls.func_by_name(entry).unwrap();
+            let base = run_outcome(&orig, id, &[], 50_000);
+            assert_eq!(base.result, Ok(vec![Val::i64(99)]), "{entry} baseline");
+            for level in [crate::OptLevel::O2, crate::OptLevel::O3] {
+                let mut m = orig.clone();
+                crate::optimize_module(&mut m, level);
+                forge_ir::verify::verify_module(&m).unwrap();
+                let got = run_outcome(&m, id, &[], 50_000);
+                check_refines(&base, &got).unwrap_or_else(|e| panic!("{entry} {level:?}: {e}\n{m}"));
+                assert_eq!(got.result, Ok(vec![Val::i64(99)]), "{entry} {level:?}");
+            }
+        }
     }
 }
