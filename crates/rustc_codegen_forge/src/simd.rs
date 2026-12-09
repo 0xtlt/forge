@@ -4334,6 +4334,110 @@ fn codegen_x86_sm3_sm4<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, rest: &str, args
     finish_dest(fx, d);
 }
 
+/// SSE4a `extrq`/`extrqi`/`insertq`/`insertqi` on the low qword; the upper
+/// qword (undefined after the instruction) keeps the first operand's.
+fn codegen_x86_sse4a<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, op: &str, args: &[Spanned<Operand<'tcx>>], ret: CPlace<'tcx>) {
+    let qwords = |fx: &mut FunctionCx<'_, '_, 'tcx>, i: usize| {
+        let v = codegen_operand(fx, &args[i].node);
+        let p = mem(fx, v);
+        [0, 8].map(|off| p.offset_i64(fx, off).load(fx, Type::I64, MemFlags::default()))
+    };
+    let field = |fx: &mut FunctionCx<'_, '_, 'tcx>, v: Value| {
+        let v = fx.bcx.int_cast(v, Type::I64, false);
+        fx.bcx.band_imm(v, 63)
+    };
+    let x = qwords(fx, 0);
+    // Length and index fields: from bits 5:0 and 13:8 of a control qword, or
+    // from the two immediate operands.
+    let (y, len, idx) = match op {
+        "extrq" | "insertq" => {
+            let y = qwords(fx, 1);
+            let ctl = if op == "extrq" { y[0] } else { y[1] };
+            let len = fx.bcx.band_imm(ctl, 63);
+            let eight = fx.bcx.iconst(Type::I64, 8);
+            let idx = fx.bcx.ushr(ctl, eight);
+            let idx = fx.bcx.band_imm(idx, 63);
+            (y, len, idx)
+        }
+        "extrqi" | "insertqi" => {
+            let first = if op == "extrqi" { 1 } else { 2 };
+            let y = if op == "insertqi" { qwords(fx, 1) } else { x };
+            let len = codegen_operand(fx, &args[first].node).load_scalar(fx);
+            let idx = codegen_operand(fx, &args[first + 1].node).load_scalar(fx);
+            (y, field(fx, len), field(fx, idx))
+        }
+        _ => crate::place::bug(format_args!("unknown SSE4a intrinsic {op}")),
+    };
+    // A length of 0 means 64: the mask is all ones shifted right by (-len) & 63.
+    let ones = fx.bcx.iconst(Type::I64, -1);
+    let zero = fx.bcx.iconst(Type::I64, 0);
+    let neg = fx.bcx.isub(zero, len);
+    let neg = fx.bcx.band_imm(neg, 63);
+    let mask = fx.bcx.ushr(ones, neg);
+    let low = if op.starts_with("extrq") {
+        let v = fx.bcx.ushr(x[0], idx);
+        fx.bcx.band(v, mask)
+    } else {
+        let m = fx.bcx.ishl(mask, idx);
+        let keep = fx.bcx.bxor(m, ones);
+        let keep = fx.bcx.band(x[0], keep);
+        let ins = fx.bcx.ishl(y[0], idx);
+        let ins = fx.bcx.band(ins, m);
+        fx.bcx.bor(keep, ins)
+    };
+    let d = dest(fx, ret);
+    d.ptr.store(fx, low, MemFlags::default());
+    d.ptr.offset_i64(fx, 8).store(fx, x[1], MemFlags::default());
+    finish_dest(fx, d);
+}
+
+/// IFMA `vpmadd52{l,h}uq` (AVX512-IFMA and AVX-IFMA): per qword, multiply the
+/// low 52 bits of the second and third operands and add the low (`high` =
+/// false) or high 52 bits of the 104-bit product to the first operand.
+fn codegen_x86_madd52<'tcx>(
+    fx: &mut FunctionCx<'_, '_, 'tcx>,
+    high: bool,
+    width: &str,
+    args: &[Spanned<Operand<'tcx>>],
+    ret: CPlace<'tcx>,
+) {
+    let lanes: i64 = match width {
+        "128" => 2,
+        "256" => 4,
+        "512" => 8,
+        _ => crate::place::bug(format_args!("unknown vpmadd52 width {width}")),
+    };
+    let ptrs: Vec<Pointer> = (0..3)
+        .map(|i| {
+            let v = codegen_operand(fx, &args[i].node);
+            mem(fx, v)
+        })
+        .collect();
+    let mut out = Vec::with_capacity(lanes as usize);
+    for lane in 0..lanes {
+        let [z, x, y] = [0, 1, 2].map(|i| ptrs[i].offset_i64(fx, 8 * lane).load(fx, Type::I64, MemFlags::default()));
+        let mask = fx.bcx.iconst(Type::I64, (1 << 52) - 1);
+        let (x, y) = (fx.bcx.band(x, mask), fx.bcx.band(y, mask));
+        let lo = fx.bcx.imul(x, y);
+        let part = if high {
+            // Bits 103:52 of the product: (hi << 12) | (lo >> 52).
+            let hi = fx.bcx.binary(BinaryOp::Umulhi, x, y);
+            let (n12, n52) = (fx.bcx.iconst(Type::I64, 12), fx.bcx.iconst(Type::I64, 52));
+            let hi = fx.bcx.ishl(hi, n12);
+            let lo = fx.bcx.ushr(lo, n52);
+            fx.bcx.bor(hi, lo)
+        } else {
+            fx.bcx.band(lo, mask)
+        };
+        out.push(fx.bcx.iadd(z, part));
+    }
+    let d = dest(fx, ret);
+    for (i, v) in out.into_iter().enumerate() {
+        d.ptr.offset_i64(fx, 8 * i as i64).store(fx, v, MemFlags::default());
+    }
+    finish_dest(fx, d);
+}
+
 fn sha_not(fx: &mut FunctionCx<'_, '_, '_>, v: Value) -> Value {
     let ones = fx.bcx.iconst(Type::I32, -1);
     fx.bcx.bxor(v, ones)
@@ -4646,6 +4750,18 @@ fn codegen_x86_intrinsic_call<'tcx>(
     }
     if rest.starts_with("vsm3") || rest.starts_with("vsm4") {
         codegen_x86_sm3_sm4(fx, rest, args, ret);
+        return;
+    }
+    if let Some(op) = rest.strip_prefix("sse4a.") {
+        codegen_x86_sse4a(fx, op, args, ret);
+        return;
+    }
+    if let Some(width) = rest.strip_prefix("avx512.vpmadd52l.uq.") {
+        codegen_x86_madd52(fx, false, width, args, ret);
+        return;
+    }
+    if let Some(width) = rest.strip_prefix("avx512.vpmadd52h.uq.") {
+        codegen_x86_madd52(fx, true, width, args, ret);
         return;
     }
     if matches!(rest, "pclmulqdq" | "pclmulqdq.256" | "pclmulqdq.512") {
