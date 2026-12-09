@@ -572,8 +572,39 @@ pub fn package_of(id: &str) -> Option<(String, String, String)> {
 /// A tracking key the way cargo shows a package: `name v1.0.0 (/dir)`.
 fn shown(key: &str) -> String {
     match package_of(key) {
-        Some((name, version, source)) => format!("{name} v{version} ({})", source.strip_prefix("path+file://").unwrap_or(&source)),
+        Some((name, version, source)) => {
+            let source = source.strip_prefix("path+file://").map_or(source.clone(), url_path);
+            format!("{name} v{version} ({source})")
+        }
         None => key.to_string(),
+    }
+}
+
+/// The file path of the path part of a `file://` URL: `%20` is a space,
+/// and on Windows `/C:/dir` is `C:\dir`.
+fn url_path(path: &str) -> String {
+    let mut bytes = Vec::with_capacity(path.len());
+    let mut rest = path.as_bytes();
+    while let Some((&b, tail)) = rest.split_first() {
+        let hex = tail
+            .get(..2)
+            .filter(|h| h.iter().all(u8::is_ascii_hexdigit))
+            .and_then(|h| u8::from_str_radix(std::str::from_utf8(h).ok()?, 16).ok());
+        match hex {
+            Some(decoded) if b == b'%' => {
+                bytes.push(decoded);
+                rest = &tail[2..];
+            }
+            _ => {
+                bytes.push(b);
+                rest = tail;
+            }
+        }
+    }
+    let path = String::from_utf8_lossy(&bytes).into_owned();
+    match path.strip_prefix('/').filter(|p| cfg!(windows) && p.as_bytes().get(1) == Some(&b':')) {
+        Some(drive) => drive.replace('/', "\\"),
+        None => path,
     }
 }
 
@@ -853,6 +884,11 @@ mod tests {
         assert_eq!(p("registry+https://github.com/rust-lang/crates.io-index#rg@14.0.0").as_deref(), Some("rg 14.0.0 (registry+https://github.com/rust-lang/crates.io-index)"));
         assert_eq!(p("nonsense"), None);
         assert_eq!(shown("app 1.2.3 (path+file:///x/dir)"), "app v1.2.3 (/x/dir)");
+        // As cargo shows it: the file path, not the URL's spelling of it.
+        assert_eq!(shown("app 1.2.3 (path+file:///x/my%20dir%2525)"), "app v1.2.3 (/x/my dir%25)");
+        assert_eq!(shown("app 1.2.3 (path+file:///x/100%zz%+1)"), "app v1.2.3 (/x/100%zz%+1)");
+        let drive = shown("app 1.2.3 (path+file:///C:/my%20dir/app)");
+        assert_eq!(drive, if cfg!(windows) { r"app v1.2.3 (C:\my dir\app)" } else { "app v1.2.3 (/C:/my dir/app)" });
     }
 
     #[test]
