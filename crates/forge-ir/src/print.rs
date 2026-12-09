@@ -166,6 +166,13 @@ fn write_decls(out: &mut String, d: &ModuleDecls, has_body: impl Fn(FuncId) -> b
     if let Some(p) = d.personality {
         writeln!(out, "personality @{}", d.funcs[p.index()].name)?;
     }
+    if !d.home.is_empty() {
+        write!(out, "home")?;
+        for h in &d.home {
+            write!(out, " {h}")?;
+        }
+        writeln!(out)?;
+    }
     if let Some(dbg) = &d.debug {
         let esc = |s: &str| escape_bytes(s.as_bytes());
         writeln!(out, "debug {} {} {}", esc(&dbg.producer), esc(&dbg.name), esc(&dbg.comp_dir))?;

@@ -618,6 +618,24 @@ fn used_data_survives_text_wire_and_merge() {
 }
 
 #[test]
+fn home_survives_text_wire_and_binary() {
+    // Which module each body came from after the whole-program merge: the
+    // inliner's `from_another_module` reads it (see `XCRATE_THRESHOLD`).
+    let m = parse_module("func @f() export {\nblock0:\n  return\n}\n").unwrap();
+    assert!(m.decls.home.is_empty());
+    assert!(!module_to_string(&m).contains("home"));
+    let mut m = m;
+    m.decls.home = vec![0, 2, crate::HOME_SHARED, u32::MAX];
+    let text = module_to_string(&m);
+    assert!(text.contains("home 0 2 4294967294 4294967295\n"), "{text}");
+    assert_eq!(parse_module(&text).unwrap().decls.home, m.decls.home);
+    let payload = crate::sidecar::encode_wire_module(&m).unwrap();
+    assert_eq!(crate::sidecar::decode_wire_module(&payload).unwrap().decls.home, m.decls.home);
+    let payload = crate::sidecar::encode_binary_module(&m).unwrap();
+    assert_eq!(crate::sidecar::decode_binary_module(&payload).unwrap().decls.home, m.decls.home);
+}
+
+#[test]
 fn wasm_simd_survives_text_wire_merge_and_cache_keys() {
     let source = "ptr32\nwasm_simd\nfunc @f() export {\nblock0:\n  return\n}\n";
     let m = parse_module(source).unwrap();
