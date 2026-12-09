@@ -28,6 +28,10 @@ const WASM_SYM_UNDEFINED: u32 = 0x10;
 const WASM_SYM_EXPLICIT_NAME: u32 = 0x40;
 const WASM_SYM_NO_STRIP: u32 = 0x80;
 
+/// `WASM_SEGMENT_INFO` flag: keep the segment even when nothing references it
+/// (`#[used]` statics).
+const WASM_SEG_FLAG_RETAIN: u32 = 4;
+
 #[inline]
 fn raw_symbol_name(name: &str) -> &str {
     name.strip_prefix('\x01').unwrap_or(name)
@@ -464,7 +468,9 @@ pub fn write(
         segs.push(SegInfo {
             name: seg_name,
             p2align: align.trailing_zeros(),
-            flags: 0,
+            // A `#[used]` static has no IR reference but must survive
+            // `wasm-ld --gc-sections`, which keeps retained segments.
+            flags: if d.used { WASM_SEG_FLAG_RETAIN } else { 0 },
             vaddr: cur_vaddr,
             data_id: did,
         });

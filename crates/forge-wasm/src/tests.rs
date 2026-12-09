@@ -3518,6 +3518,76 @@ block0:
 }
 
 #[test]
+fn used_data_segment_is_retained_through_gc_sections() {
+    use std::process::Command;
+
+    // A `#[used]` static has no IR reference, so only the object's segment
+    // metadata can keep it: `wasm-ld --gc-sections` drops an unreferenced
+    // data segment unless WASM_SEGMENT_INFO flags it WASM_SEG_FLAG_RETAIN
+    // (LLVM sets it for SHF_GNU_RETAIN sections).
+    let ir = r#"ptr32
+data @kept local rodata align 1 = "USEDMARKER" used
+data @dropped local rodata align 1 = "DROPMARKER"
+func @entry() -> i32 export {
+block0:
+  v = iconst.i32 0
+  return v
+}
+"#;
+    let m = forge_ir::parse::parse_module(ir).unwrap();
+    let obj = compile_wasm_module(&m);
+
+    // WASM_SEGMENT_INFO lists the used segment with RETAIN, the other with no flags.
+    let (_, linking) = custom_section_payloads(&obj).into_iter().find(|(name, _)| name == "linking").unwrap();
+    let mut j = 0;
+    assert_eq!(read_uleb(&linking, &mut j), 2);
+    let mut seg_flags = Vec::new();
+    while j < linking.len() {
+        let sub = linking[j];
+        j += 1;
+        let sublen = read_uleb(&linking, &mut j) as usize;
+        let subend = j + sublen;
+        if sub == 5 {
+            let count = read_uleb(&linking, &mut j);
+            for _ in 0..count {
+                let nlen = read_uleb(&linking, &mut j) as usize;
+                let name = std::str::from_utf8(&linking[j..j + nlen]).unwrap().to_string();
+                j += nlen;
+                let _p2align = read_uleb(&linking, &mut j);
+                let flags = read_uleb(&linking, &mut j);
+                seg_flags.push((name, flags));
+            }
+        }
+        j = subend;
+    }
+    let flags_of = |want: &str| seg_flags.iter().find(|(n, _)| n == want).map(|&(_, f)| f);
+    assert_eq!(flags_of(".rodata.kept"), Some(4), "used segment must be retained: {seg_flags:?}");
+    assert_eq!(flags_of(".rodata.dropped"), Some(0), "unused segment must carry no flags: {seg_flags:?}");
+
+    // The linked module keeps the used bytes and drops the unused ones.
+    let Some(rust_lld) = runtime_linker() else { return };
+    let tmp = std::env::temp_dir().join(format!("forge-wasm-used-gc-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+    let obj_path = tmp.join("module.o");
+    let wasm_path = tmp.join("module.wasm");
+    std::fs::write(&obj_path, obj).unwrap();
+    let link = Command::new(rust_lld)
+        .args(["-flavor", "wasm", "--no-entry", "--export=entry", "--gc-sections"])
+        .arg(&obj_path)
+        .arg("-o")
+        .arg(&wasm_path)
+        .output()
+        .unwrap();
+    assert!(link.status.success(), "rust-lld failed: {}", String::from_utf8_lossy(&link.stderr));
+    let linked = std::fs::read(&wasm_path).unwrap();
+    std::fs::remove_dir_all(&tmp).unwrap();
+    let contains = |needle: &str| linked.windows(needle.len()).any(|w| w == needle.as_bytes());
+    assert!(contains("USEDMARKER"), "a #[used] static was dropped by --gc-sections");
+    assert!(!contains("DROPMARKER"), "an unused static was kept by --gc-sections");
+}
+
+#[test]
 fn link_section_rejects_relocs_reserved_names_and_tls() {
     let triple = Triple::parse("wasm32-unknown-unknown").unwrap();
 
