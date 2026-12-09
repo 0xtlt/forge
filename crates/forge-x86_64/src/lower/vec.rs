@@ -52,6 +52,12 @@ impl<'a> Lower<'a> {
                 self.vunary(op, shape, rd, rn)?;
             }
             InstData::VBinary { op, shape, args } => {
+                if op == BinaryOp::Imul && shape == VecShape::I64x2 && args.iter().all(|&v| self.fits_u32_lanes(v)) {
+                    let rn = self.reg(args[0]);
+                    let rm = self.reg(args[1]);
+                    self.emit(MInst::VAlu { op: sse::PMULUDQ, comm: true, rd, rn, rm });
+                    return Ok(());
+                }
                 // Shifts by a constant splat.
                 if matches!(op, BinaryOp::Ishl | BinaryOp::Ushr | BinaryOp::Sshr)
                     && let Some(k) = self.splat_const(args[1], shape)
@@ -161,6 +167,26 @@ impl<'a> Lower<'a> {
                 self.vbinary(op, shape, fp_comm, rd, rn, rm)?;
             }
             InstData::VIcmp { cc, shape, args } => {
+                let cc = if shape == VecShape::I64x2 && args.iter().all(|&v| self.fits_u32_lanes(v)) {
+                    match cc {
+                        IntCC::Ult => IntCC::Slt,
+                        IntCC::Ule => IntCC::Sle,
+                        IntCC::Ugt => IntCC::Sgt,
+                        IntCC::Uge => {
+                            if let Some(bound) = self.splat_const(args[1], shape).filter(|&n| n != 0) {
+                                self.consume(args[1]);
+                                let rn = self.reg(args[0]);
+                                let rm = self.vconst(Self::lane_splat(shape, bound - 1));
+                                self.vicmp(IntCC::Sgt, shape, rd, rn, rm);
+                                return Ok(());
+                            }
+                            IntCC::Sge
+                        }
+                        _ => cc,
+                    }
+                } else {
+                    cc
+                };
                 let rn = self.reg(args[0]);
                 let rm = self.reg(args[1]);
                 self.vicmp(cc, shape, rd, rn, rm);
@@ -188,6 +214,11 @@ impl<'a> Lower<'a> {
                 self.vselect(rd, m, a, b);
             }
             InstData::Shuffle { args, idx } => {
+                if self.widens_low_dwords(args, idx) {
+                    self.consume(args[1]);
+                    self.widen_low_dwords(rd, args[0], inst);
+                    return Ok(());
+                }
                 let same = f.resolve(args[0]) == f.resolve(args[1]);
                 // PSHUFD selects any four intact dwords from a single input.
                 let source = usize::from(idx[0] >= 16);
@@ -299,6 +330,48 @@ impl<'a> Lower<'a> {
             _ => return unsupported("vector instruction"),
         }
         Ok(())
+    }
+
+    fn widens_low_dwords(&self, args: [Value; 2], idx: [u8; 16]) -> bool {
+        idx == VecShape::WIDEN_LOW_U32 && self.splat_const(args[1], VecShape::I64x2) == Some(0)
+    }
+
+    fn fits_u32_lanes(&self, v: Value) -> bool {
+        match self.f.value_inst_data(self.f.resolve(v)) {
+            Some(&InstData::Shuffle { args, idx }) => self.widens_low_dwords(args, idx),
+            Some(InstData::Vconst { bits }) => bits.iter().all(|&lane| lane <= u64::from(u32::MAX)),
+            Some(&InstData::Splat { shape: VecShape::I64x2, arg }) => self.iconst(arg).is_some_and(|n| n <= u64::from(u32::MAX))
+                || matches!(self.f.value_inst_data(self.f.resolve(arg)), Some(InstData::Unary { op: UnaryOp::Uext, arg, .. }) if self.ty(*arg).bits() <= 32),
+            _ => false,
+        }
+    }
+
+    fn widen_low_dwords(&mut self, rd: Reg, src: Value, inst: Inst) {
+        if let Some(splat) = self.fusable(src, inst)
+            && let InstData::Splat { shape: VecShape::I64x2, arg } = *self.f.inst(splat)
+        {
+            let load = self.fusable(arg, inst);
+            let preceding = &self.f.block_insts(Block(self.cur_block))[..self.cur_pos];
+            if let Some(load) = load
+                && preceding.iter().rev().take_while(|&&i| i != load).all(|&i| {
+                    let d = self.f.inst(i);
+                    d.is_pure() || matches!(d, InstData::Load { flags, .. } if !flags.contains(MemFlags::VOLATILE))
+                })
+                && let Some(mem) = self.mem_operand(arg, inst, Type::I64)
+            {
+                self.fuse(splat);
+                self.emit(MInst::Load { op: LoadOp::Z32x2, rd, mem });
+                return;
+            }
+            self.fuse(splat);
+            let scalar = self.reg(arg);
+            let packed = self.new_vec();
+            self.emit(MInst::GprToXmm { sz: Sz::Q, rd: packed, rn: scalar });
+            self.emit(MInst::VUn { op: sse::PMOVZXDQ, rd, rn: packed });
+            return;
+        }
+        let rn = self.reg(src);
+        self.emit(MInst::VUn { op: sse::PMOVZXDQ, rd, rn });
     }
 
     /// The byte sign mask of a comparison against zero is already in the input.

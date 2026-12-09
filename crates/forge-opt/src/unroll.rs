@@ -844,7 +844,7 @@ fn affine(f: &Function, v: Value) -> (AffBase, i64) {
 }
 
 /// `v` without `nonnull` markers (pointer induction variables).
-fn strip_nonnull(f: &Function, v: Value) -> Value {
+pub(crate) fn strip_nonnull(f: &Function, v: Value) -> Value {
     let mut v = f.resolve(v);
     while let Some(&InstData::Unary { op: UnaryOp::NonNull, arg, .. }) = f.value_inst_data(v) {
         v = f.resolve(arg);

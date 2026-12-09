@@ -2209,6 +2209,34 @@ block0(p: i32, x: i64):
 }
 
 #[test]
+fn packed_widening_keeps_an_eight_byte_memory_access() {
+    let ir = r#"
+func @f(i32) -> i64 export {
+block0(p: i32):
+  raw = load.i64 p
+  packed = splat.i64x2 raw
+  zero = vconst 0, 0
+  wide = shuffle packed, zero, [0, 1, 2, 3, 16, 17, 18, 19, 4, 5, 6, 7, 16, 17, 18, 19]
+  squares = vimul.i64x2 wide, wide
+  totals = viadd.i64x2 squares, wide
+  sum = vreduce_iadd.i64x2 totals
+  return sum
+}
+"#;
+    let code = lowered(ir).code;
+    assert!(contains(&code, &[0xfd, 0x0a, 0, 0]), "{code:02x?}");
+    assert!(contains(&code, &[0xfd, 0xc9, 0x01]), "{code:02x?}");
+    assert!(contains(&code, &[0xfd, 0xde, 0x01]), "{code:02x?}");
+    run_in_node("packed-dwords", ir, r#"
+        for (const at of [memory.byteLength - 9, memory.byteLength - 8]) {
+            memory.setUint32(at, 0xffffffff, true);
+            memory.setUint32(at + 4, 0x80000001, true);
+            assert.equal(e.f(at), BigInt.asIntN(64, 0xffffffffn ** 2n + 0x80000001n ** 2n + 0x17fffffffn + 1n));
+        }
+    "#);
+}
+
+#[test]
 fn zero_tests_invert_onto_loop_back_edges() {
     // `x != 0` closing a loop: `br_if 0` on `x` itself, no `eqz` nor `br`.
     let count = lowered(
