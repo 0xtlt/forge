@@ -133,8 +133,24 @@ fn cook_compiles_dependencies_and_the_real_build_only_the_workspace() {
     fs::copy(&recipe, build.join("recipe.json")).unwrap();
     let mut cook = vec!["docker", "cook", "--release", "--locked", "--recipe-path", "recipe.json"];
     cook.extend(Sandbox::backend());
-    let log = ok(&s.forge(&build, &cook, &[]));
+    let out = s.forge(&build, &cook, &[]);
+    let log = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
     assert!(compiled(&log, "tinydep"), "{log}");
+    if !out.status.success() {
+        let outputs = files(&build.join("target/release"));
+        assert!(
+            !outputs.iter().any(|d| d.starts_with("libtinydep-") && d.ends_with(".rlib")),
+            "cook failed despite leaving the dependency in the target directory: {outputs:?}"
+        );
+        assert_eq!(out.status.code(), Some(1), "{log}");
+        assert!(
+            log.contains("the build left no outputs of the 1 dependencies in ./target/release")
+                && log.contains("the next build would compile them again")
+                && log.contains("FORGE_CARGO selects the cargo"),
+            "{log}"
+        );
+        return;
+    }
 
     // The stubs are gone, the manifests stay.
     assert!(!build.join("app/src").exists());

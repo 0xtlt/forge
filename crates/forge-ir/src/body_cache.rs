@@ -319,7 +319,7 @@ impl FunctionCache {
         // The declaration and summary of every callee, including those an
         // indirect call may resolve to while being optimized.
         let mut common = blake3::Hasher::new();
-        common.update(b"forge-fn-cache-v4");
+        common.update(b"forge-fn-cache-v5");
         common.update(path.file_name()?.as_encoded_bytes());
         common.update(&hash_value(&context()));
         let mut common_buf = Vec::with_capacity(64 + d.home.len() * 4 + d.funcs.len() * 64);
@@ -341,6 +341,7 @@ impl FunctionCache {
             w.len(d.funcs.len());
             for f in &d.funcs {
                 crate::wire::write_func_decl(&mut w, f);
+                w.varu32(f.nocapture);
             }
         }
         common.update(blake3::hash(&common_buf).as_bytes());
@@ -663,8 +664,15 @@ mod tests {
             m.decls.funcs[1].nounwind = true;
             assert_ne!(original, key(&snapshot(&m, 3), &m));
             m.decls.funcs[1].nounwind = false;
+            m.decls.funcs[1].nocapture = 1;
+            assert_ne!(original, key(&snapshot(&m, 3), &m));
+            m.decls.funcs[1].nocapture = 0;
             m.bodies[0].as_mut().unwrap().opt_cap = 1;
             assert_ne!(original, key(&snapshot(&m, 3), &m));
+            m.bodies[0].as_mut().unwrap().opt_cap = 0;
+            m.bodies[0].as_mut().unwrap().opt_size = crate::OptSize::Size;
+            assert_ne!(original, key(&snapshot(&m, 3), &m));
+            m.bodies[0].as_mut().unwrap().opt_size = crate::OptSize::None;
             let mut bytes = std::fs::read(&path).unwrap();
             bytes[0] ^= 1;
             std::fs::write(&path, &bytes).unwrap();

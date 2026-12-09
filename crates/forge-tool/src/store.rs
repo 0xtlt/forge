@@ -1,9 +1,14 @@
 //! The shared build store (`~/.forge/store` unless `FORGE_STORE` is set).
 //!
 //! ```text
-//! <store>/v1/blobs/ab/<sha256>          one file per distinct output content
-//! <store>/v1/units/ab/<K1>/<K2>         manifest of one compiled unit
-//! <store>/v1/stats.log                  one line per hit / stored unit
+//! <store>/v2/blobs/ab/<blake3>          one file per distinct output content
+//! <store>/v2/units/ab/<K1>/<K2>         manifest of one compiled unit
+//! <store>/v2/incr/ab/<K1>/<K2>          optional portable incremental session record
+//! <store>/v2/inflight/ab/<K1>.lock      in-flight single-flight compilation lock
+//! <store>/v2/keys/<blake3(pkg)>/<K1>    opt-in: what went into K1 (see `explain.rs`)
+//! <store>/v2/stats.log                  one line per hit / stored unit
+//! <store>/v2/gc.lock                    shared by writers, exclusive for gc
+//! <store>/v2/gc.auto                    when the last automatic collection started
 //! ```
 //!
 //! Blobs are content-addressed, so identical outputs are stored once.
@@ -14,18 +19,18 @@
 //! neither can corrupt the other. Where cloning is unsupported (or across
 //! volumes), Forge falls back to a copy.
 //!
-//! Integrity: every blob is named by the SHA-256 of its content and every
+//! Integrity: every blob is named by the BLAKE3 digest of its content and every
 //! manifest records the digest and size of each output, so all reads are
 //! verified before anything reaches a target directory. `forge store verify`
 //! audits a whole store and moves damaged or tampered entries to
-//! `<store>/v1/quarantine`; with `FORGE_STORE_VERIFY=1` a build does the same
+//! `<store>/v2/quarantine`; with `FORGE_STORE_VERIFY=1` a build does the same
 //! for any entry that fails verification on read (and says so on stderr).
 //!
 //! Hardening: the directories the store creates are private to their owner
 //! (`0700` on Unix), the files it writes are created afresh (`O_EXCL`, `0600`
 //! for manifests and logs) and renamed into place, store files are opened
 //! without following symbolic links, and keys and blob names must be
-//! lowercase SHA-256 hex so they can never name a path outside their shard.
+//! lowercase BLAKE3 hex so they can never name a path outside their shard.
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
@@ -34,20 +39,26 @@ use std::ffi::CString;
 use std::ffi::OsStr;
 use std::fmt::Write as _;
 use std::fs;
-use std::io::{self, Read, Write};
+use std::io::{self, BufRead, Read, Seek, Write};
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 use std::os::unix::ffi::OsStrExt;
 #[cfg(unix)]
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use crate::sha256;
+use crate::hash;
+
+/// Active on-disk store layout version (`v2` = BLAKE3 content addressing).
+pub(crate) const STORE_VERSION: &str = "v2";
+/// Previous SHA-256 store layout, cleaned up by `forge store gc`.
+const LEGACY_STORE_VERSION: &str = "v1";
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Method {
     Clone,
+    Hardlink,
     Copy,
 }
 
@@ -55,9 +66,143 @@ impl Method {
     pub fn name(self) -> &'static str {
         match self {
             Method::Clone => "clone",
+            Method::Hardlink => "hardlink",
             Method::Copy => "copy",
         }
     }
+}
+
+/// Controls how store outputs are restored into target directories.
+///
+/// Configured via `FORGE_STORE_LINK_MODE=auto|hardlink|copy` (default `auto`).
+/// `FORGE_STORE_NO_CLONE` (set to any value) forces [`LinkMode::Copy`] for
+/// backwards compatibility.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum LinkMode {
+    Auto,
+    Hardlink,
+    Copy,
+}
+
+pub fn link_mode() -> LinkMode {
+    if std::env::var_os("FORGE_STORE_NO_CLONE").is_some() {
+        return LinkMode::Copy;
+    }
+    match std::env::var("FORGE_STORE_LINK_MODE").ok().as_deref() {
+        Some(v) if v.eq_ignore_ascii_case("copy") => LinkMode::Copy,
+        Some(v) if v.eq_ignore_ascii_case("hardlink") => LinkMode::Hardlink,
+        _ => LinkMode::Auto,
+    }
+}
+
+/// Per-output restore policy passed by callers such as the rustc wrapper.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum RestorePolicy {
+    /// Allow read-only (`0444`) hardlinking of non-empty `.rlib` outputs,
+    /// including sharing an already-linked (`nlink > 1`) blob when the unit
+    /// also writes a fresh `.rmeta` for Cargo's freshness check.
+    AllowSharedHardlink,
+    /// Allow read-only (`0444`) hardlinking only when the blob is exclusive
+    /// (`nlink == 1`, so its `mtime` can be refreshed safely); fall back to
+    /// single-pass copy+verify when `nlink > 1`.
+    ExclusiveHardlinkOnly,
+    /// Never hardlink (e.g. C/C++ native object files or incremental session files).
+    NoHardlink,
+}
+
+/// Strict allowlist of output extensions eligible for read-only (`0444`)
+/// hardlinking on non-reflink filesystems.
+///
+/// Only `.rlib` archives are hardlinked:
+/// - Plain `cargo` always unlinks `.rlib` files before invoking `rustc`, and
+///   post-processing tools (`strip`, `objcopy`, `patchelf`) never mutate them.
+/// - Every Cargo library unit writes a fresh copied `.rmeta` (`0644`) beside
+///   the `.rlib`, keeping downstream freshness checks accurate across worktrees.
+/// - All other outputs (binaries, executables, `.so`/`.dylib`/`.dll`, `.a`,
+///   `.dwo`, `.ll`, `.s`, `.bc`, `.rmeta`, `.d`, `.o`, build scripts, test
+///   binaries) always use reflink or single-pass copy+verify.
+#[cfg(unix)]
+pub(crate) fn hardlink_eligible_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("rlib"))
+}
+
+#[cfg(unix)]
+fn running_as_root() -> bool {
+    // SAFETY: `geteuid` has no preconditions and always succeeds.
+    unsafe { libc::geteuid() == 0 }
+}
+
+/// In-process cache of whether reflink (`FICLONE` / `clonefile`) is supported
+/// for a `(src_dev, dst_dev)` filesystem pair so non-reflink filesystems such
+/// as Linux `ext4` do not pay a failing `FICLONE` ioctl on every artifact.
+#[cfg(unix)]
+mod reflink_cache {
+    use std::collections::HashMap;
+    use std::io;
+    use std::sync::{Mutex, OnceLock};
+
+    static CACHE: OnceLock<Mutex<HashMap<(u64, u64), bool>>> = OnceLock::new();
+
+    fn map() -> &'static Mutex<HashMap<(u64, u64), bool>> {
+        CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+    }
+
+    pub(super) fn get(src_dev: u64, dst_dev: u64) -> Option<bool> {
+        map().lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(&(src_dev, dst_dev)).copied()
+    }
+
+    pub(super) fn set(src_dev: u64, dst_dev: u64, supported: bool) {
+        map().lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert((src_dev, dst_dev), supported);
+    }
+
+    /// Errors that indicate the filesystem pair cannot reflink (safe to cache
+    /// as `false`), rather than per-file or transient failures such as
+    /// `EINVAL` (e.g. btrfs `nodatacow`), `EEXIST`, `ENOENT`, `EACCES`, or
+    /// `ENOSPC`.
+    #[allow(unreachable_patterns)] // On Linux, ENOTSUP == EOPNOTSUPP.
+    pub(super) fn is_unsupported_error(err: &io::Error) -> bool {
+        if err.kind() == io::ErrorKind::Unsupported {
+            return true;
+        }
+        matches!(
+            err.raw_os_error(),
+            Some(libc::EOPNOTSUPP | libc::ENOTSUP | libc::ENOSYS | libc::ENOTTY)
+        )
+    }
+}
+
+/// Sets `file`'s modification time to the filesystem's own current clock.
+///
+/// Using `futimens(fd, NULL)` (`UTIME_NOW`) on Unix avoids stamping files with
+/// high-resolution `CLOCK_REALTIME` ahead of Linux's `CLOCK_REALTIME_COARSE`
+/// filesystem clock (which can otherwise make a restored artifact appear up to
+/// 4 ms newer than Cargo's `.fingerprint` file created immediately afterward).
+fn touch_file_now(file: &fs::File) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd;
+        // SAFETY: `file` holds a valid open descriptor and NULL requests `UTIME_NOW`.
+        if unsafe { libc::futimens(file.as_raw_fd(), std::ptr::null()) } == 0 {
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error())
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        file.set_modified(SystemTime::now())
+    }
+}
+
+#[cfg(unix)]
+fn path_dev(path: &Path) -> Option<u64> {
+    if let Ok(md) = fs::symlink_metadata(path) {
+        return Some(md.dev());
+    }
+    let abs = std::path::absolute(path).ok()?;
+    abs.ancestors().find_map(|p| fs::metadata(p).ok().map(|m| m.dev()))
 }
 
 #[cfg(target_os = "macos")]
@@ -66,7 +211,7 @@ fn clone_file(src: &Path, dst: &Path) -> io::Result<()> {
     unsafe extern "C" {
         fn clonefile(src: *const c_char, dst: *const c_char, flags: u32) -> c_int;
     }
-    if std::env::var_os("FORGE_STORE_NO_CLONE").is_some() {
+    if link_mode() == LinkMode::Copy {
         return Err(io::ErrorKind::Unsupported.into());
     }
     let s = CString::new(src.as_os_str().as_bytes())?;
@@ -81,7 +226,7 @@ fn clone_file(src: &Path, dst: &Path) -> io::Result<()> {
 #[cfg(target_os = "linux")]
 fn clone_file(src: &Path, dst: &Path) -> io::Result<()> {
     use std::os::fd::AsRawFd;
-    if std::env::var_os("FORGE_STORE_NO_CLONE").is_some() {
+    if link_mode() == LinkMode::Copy {
         return Err(io::ErrorKind::Unsupported.into());
     }
     // Never a link, a FIFO or a device: only the regular file at `src`.
@@ -113,7 +258,7 @@ fn clone_file(src: &Path, dst: &Path) -> io::Result<()> {
 /// side writes to them.
 #[cfg(windows)]
 fn clone_file(src: &Path, dst: &Path) -> io::Result<()> {
-    if std::env::var_os("FORGE_STORE_NO_CLONE").is_some() {
+    if link_mode() == LinkMode::Copy {
         return Err(io::ErrorKind::Unsupported.into());
     }
     block_clone::clone(src, dst)
@@ -633,7 +778,7 @@ pub fn now_secs() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
 
-fn esc(s: &str) -> Cow<'_, str> {
+pub(crate) fn esc(s: &str) -> Cow<'_, str> {
     let mut chars = s.match_indices(['\\', '\n', '\t', '\r']).peekable();
     if chars.peek().is_none() {
         return Cow::Borrowed(s);
@@ -676,7 +821,7 @@ pub(crate) fn unesc(s: &str) -> String {
     out
 }
 
-/// Blob names and store keys: 64 lowercase hex digits (a SHA-256). Nothing
+/// Blob names and store keys: 64 lowercase hex digits (a BLAKE3 digest). Nothing
 /// else is ever joined to a store path: `..`, `/` or a short name could
 /// escape the shard, or panic when the shard prefix is sliced off.
 pub(crate) fn valid_blob_id(s: &str) -> bool {
@@ -688,13 +833,13 @@ pub(crate) fn valid_blob_id(s: &str) -> bool {
 const MAX_INLINE: usize = 256 << 10;
 const MAX_INLINE_HEX: usize = 32 << 10;
 
-fn inline_parts(reference: &str) -> Option<(&str, &str)> {
+pub(crate) fn inline_parts(reference: &str) -> Option<(&str, &str)> {
     let (sha, hex) = reference.strip_prefix("lz4:")?.split_once(':')?;
     (valid_blob_id(sha) && (8..=MAX_INLINE_HEX).contains(&hex.len())
         && hex.len().is_multiple_of(2) && hex.is_ascii()).then_some((sha, hex))
 }
 
-fn valid_replay(reference: &str) -> bool {
+pub(crate) fn valid_replay(reference: &str) -> bool {
     valid_blob_id(reference) || inline_parts(reference).is_some()
 }
 
@@ -723,13 +868,66 @@ fn read_verified_file(path: &Path, sha: &str, size: u64, bytes: &mut Vec<u8>) ->
     Ok(file)
 }
 
+const STREAM_BUF_SIZE: usize = 64 * 1024;
+
+fn verify_file_stream(file: &mut fs::File, sha: &str, size: u64, buf: &mut Vec<u8>) -> io::Result<()> {
+    buf.resize(STREAM_BUF_SIZE, 0);
+    let mut hasher = blake3::Hasher::new();
+    let mut total: u64 = 0;
+    loop {
+        let n = file.read(buf)?;
+        if n == 0 {
+            break;
+        }
+        total = total.saturating_add(n as u64);
+        if total > size {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "stored blob does not match its hash"));
+        }
+        hasher.update(&buf[..n]);
+    }
+    if total != size || hasher.finalize().to_hex().as_str() != sha {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "stored blob does not match its hash"));
+    }
+    Ok(())
+}
+
+/// Streams `from` into `to` while computing BLAKE3 in a single pass, verifying
+/// both exact length and digest before returning `Ok(())`.
+fn copy_and_verify(
+    from: &mut fs::File,
+    to: &mut fs::File,
+    sha: &str,
+    size: u64,
+    buf: &mut Vec<u8>,
+) -> io::Result<()> {
+    buf.resize(STREAM_BUF_SIZE, 0);
+    let mut hasher = blake3::Hasher::new();
+    let mut total: u64 = 0;
+    loop {
+        let n = from.read(buf)?;
+        if n == 0 {
+            break;
+        }
+        total = total.saturating_add(n as u64);
+        if total > size {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "stored blob does not match its hash"));
+        }
+        hasher.update(&buf[..n]);
+        to.write_all(&buf[..n])?;
+    }
+    if total != size || hasher.finalize().to_hex().as_str() != sha {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "stored blob does not match its hash"));
+    }
+    Ok(())
+}
+
 fn verify_file_contents(file: &mut fs::File, sha: &str, size: u64, bytes: &mut Vec<u8>) -> io::Result<()> {
     bytes.clear();
     let len = usize::try_from(size).map_err(io::Error::other)?;
     bytes.try_reserve_exact(len).map_err(io::Error::other)?;
     // The size is known. Limit the read in case the inode grew in the meantime.
     file.take(size.saturating_add(1)).read_to_end(bytes)?;
-    if bytes.len() != len || !sha256::matches(bytes, sha) {
+    if bytes.len() != len || !hash::matches(bytes, sha) {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "stored blob does not match its hash"));
     }
     Ok(())
@@ -751,7 +949,7 @@ fn verified_bytes(path: &Path, sha: &str) -> io::Result<Vec<u8>> {
 }
 
 /// Decodes and verifies an inline (`lz4:<sha>:<hex>`) replay reference.
-fn decode_inline(sha: &str, hex: &str) -> io::Result<Vec<u8>> {
+pub(crate) fn decode_inline(sha: &str, hex: &str) -> io::Result<Vec<u8>> {
     let invalid = || io::Error::new(io::ErrorKind::InvalidData, "invalid inline store data");
     let digit = |b| match b {
         b'0'..=b'9' => Ok(b - b'0'),
@@ -768,7 +966,7 @@ fn decode_inline(sha: &str, hex: &str) -> io::Result<Vec<u8>> {
         return Err(invalid());
     }
     let bytes = lz4_flex::block::decompress(block, size).map_err(|_| invalid())?;
-    if bytes.len() != size || !sha256::matches(&bytes, sha) {
+    if bytes.len() != size || !hash::matches(&bytes, sha) {
         return Err(invalid());
     }
     Ok(bytes)
@@ -783,12 +981,202 @@ pub struct Output {
     pub exec: bool,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IncrementalFile {
+    /// Relative path inside `<crate_dir>/<session_dir>`.
+    pub name: String,
+    pub sha: String,
+    pub size: u64,
+}
+
+/// A portable finalized rustc incremental compilation session stored in
+/// `v2/incr/<ab>/<k1>/<k2>`, referencing blobs in `v2/blobs/`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IncrementalSession {
+    /// Crate-specific directory under `<incremental_dir>` (e.g. `foo-1r88w697il4xo`).
+    pub crate_dir: String,
+    /// Finalized session directory name (e.g. `s-<ts>-<id>-<hash>`).
+    pub session_dir: String,
+    /// Regular files inside `<crate_dir>/<session_dir>`, excluding `*.lock` and `*-working`.
+    pub files: Vec<IncrementalFile>,
+}
+
+const INCR_RECORD_HEADER: &str = "forge-incr\t1";
+
+impl IncrementalSession {
+    pub fn is_valid(&self) -> bool {
+        valid_single_component(&self.crate_dir)
+            && valid_single_component(&self.session_dir)
+            && is_finalized_session_name(&self.session_dir)
+            && !self.files.is_empty()
+            && self.files.iter().all(|f| {
+                valid_blob_id(&f.sha) && valid_rel_subpath(&f.name) && !f.name.ends_with(".lock")
+            })
+    }
+
+    pub fn to_text(&self) -> String {
+        let mut s = String::with_capacity(256 + self.files.len() * 100);
+        writeln!(s, "{INCR_RECORD_HEADER}").unwrap();
+        writeln!(s, "crate-dir\t{}", esc(&self.crate_dir)).unwrap();
+        writeln!(s, "session-dir\t{}", esc(&self.session_dir)).unwrap();
+        for f in &self.files {
+            writeln!(s, "file\t{}\t{}\t{}", f.sha, f.size, esc(&f.name)).unwrap();
+        }
+        writeln!(s, "end").unwrap();
+        s
+    }
+
+    pub fn parse(text: &str) -> Option<Self> {
+        let mut lines = text.lines();
+        if lines.next()? != INCR_RECORD_HEADER {
+            return None;
+        }
+        let mut crate_dir: Option<String> = None;
+        let mut session_dir: Option<String> = None;
+        let mut files: Vec<IncrementalFile> = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        let mut ended = false;
+        for line in lines {
+            let mut fields = line.split('\t');
+            match fields.next()? {
+                "crate-dir" => {
+                    if crate_dir.is_some() {
+                        return None;
+                    }
+                    let dir = unesc(fields.next()?);
+                    if !valid_single_component(&dir) {
+                        return None;
+                    }
+                    crate_dir = Some(dir);
+                }
+                "session-dir" => {
+                    if session_dir.is_some() {
+                        return None;
+                    }
+                    let dir = unesc(fields.next()?);
+                    if !valid_single_component(&dir) || !is_finalized_session_name(&dir) {
+                        return None;
+                    }
+                    session_dir = Some(dir);
+                }
+                "file" => {
+                    let sha = fields.next()?.to_string();
+                    let size = fields.next()?.parse().ok()?;
+                    let name = unesc(fields.next()?);
+                    if !valid_blob_id(&sha)
+                        || !valid_rel_subpath(&name)
+                        || name.ends_with(".lock")
+                        || !seen.insert(name.clone())
+                    {
+                        return None;
+                    }
+                    files.push(IncrementalFile { name, sha, size });
+                }
+                "end" => ended = true,
+                _ => return None,
+            }
+            if fields.next().is_some() {
+                return None;
+            }
+        }
+        if !ended || files.is_empty() {
+            return None;
+        }
+        Some(Self {
+            crate_dir: crate_dir?,
+            session_dir: session_dir?,
+            files,
+        })
+    }
+
+    pub fn into_blob_ids(self) -> Vec<String> {
+        self.files.into_iter().map(|f| f.sha).collect()
+    }
+}
+
+pub(crate) fn is_finalized_session_name(name: &str) -> bool {
+    name.starts_with("s-") && !name.ends_with(".lock") && !name.ends_with("-working")
+}
+
+/// Derives rustc's sibling lockfile name (`s-<ts>-<id>.lock`) for a finalized
+/// session directory (`s-<ts>-<id>-<hash>`).
+pub(crate) fn incremental_session_lock_name(session_dir: &str) -> Option<String> {
+    if !is_finalized_session_name(session_dir) {
+        return None;
+    }
+    let (prefix, hash) = session_dir.rsplit_once('-')?;
+    (!hash.is_empty() && prefix.starts_with("s-") && prefix[2..].contains('-'))
+        .then(|| format!("{prefix}.lock"))
+}
+
+/// Returns true if `crate_dir` already contains at least one finalized rustc
+/// incremental session directory (`s-<ts>-<id>-<hash>/`).
+pub(crate) fn has_finalized_incremental_session(crate_dir: &Path) -> bool {
+    let Ok(rd) = fs::read_dir(crate_dir) else { return false };
+    rd.flatten().any(|entry| {
+        entry.file_type().is_ok_and(|t| t.is_dir())
+            && entry.file_name().to_str().is_some_and(is_finalized_session_name)
+    })
+}
+
+/// Best-effort cleanup of stale Forge temporary directories (e.g.
+/// `.forge-fresh-*` or `.forge-incr-tmp-*` left behind by SIGKILL/Ctrl-C)
+/// strictly older than `max_age`. Never follows symlinks.
+pub(crate) fn cleanup_stale_temp_dirs(parent: &Path, prefix: &str, max_age: Duration) {
+    let Ok(rd) = fs::read_dir(parent) else { return };
+    let now = SystemTime::now();
+    for entry in rd.flatten() {
+        let Some(name) = entry.file_name().into_string().ok() else { continue };
+        if !name.starts_with(prefix) {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(md) = fs::symlink_metadata(&path) else { continue };
+        if !md.is_dir() {
+            continue;
+        }
+        let Ok(mtime) = md.modified() else { continue };
+        if now.duration_since(mtime).is_ok_and(|age| age >= max_age) {
+            let _ = fs::remove_dir_all(&path);
+        }
+    }
+}
+
+pub(crate) fn valid_single_component(s: &str) -> bool {
+    if s.is_empty() || s.contains(['/', '\\']) {
+        return false;
+    }
+    let mut comps = Path::new(s).components();
+    matches!(comps.next(), Some(Component::Normal(_))) && comps.next().is_none()
+}
+
+fn valid_rel_subpath(s: &str) -> bool {
+    if s.is_empty() || s.contains('\\') {
+        return false;
+    }
+    let mut any = false;
+    for c in Path::new(s).components() {
+        if !matches!(c, Component::Normal(_)) {
+            return false;
+        }
+        any = true;
+    }
+    any
+}
+
 /// What one compiled unit read and what it produced.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Manifest {
     pub crate_name: String,
     pub created: u64,
     pub compile_ms: u64,
+    /// The unit links something no crate is built on (a binary, test
+    /// harness, example, benchmark, `cdylib` or `staticlib`), which
+    /// `--max-size` evicts before the libraries builds reuse. Written as a
+    /// `final-link` line only when set, so a library's manifest reads the
+    /// same as before the mark existed, and one without it (every older
+    /// manifest) is a library.
+    pub final_link: bool,
     /// Source files rustc read (from its dep-info) and their hashes.
     pub inputs: Vec<(String, String)>,
     /// Environment variables rustc read (`env!`), `None` when unset.
@@ -803,9 +1191,12 @@ pub struct Manifest {
 
 impl Manifest {
     pub fn to_text(&self) -> String {
-        let mut s = String::from("forge-manifest\t1\n");
+        let mut s = String::from("forge-manifest\t2\n");
         writeln!(s, "crate\t{}", esc(&self.crate_name)).unwrap();
         writeln!(s, "created\t{}\nms\t{}", self.created, self.compile_ms).unwrap();
+        if self.final_link {
+            s.push_str("final-link\n");
+        }
         for (path, sha) in &self.inputs {
             writeln!(s, "in\t{sha}\t{}", esc(path)).unwrap();
         }
@@ -834,7 +1225,7 @@ impl Manifest {
     pub fn parse(text: &str) -> Option<Manifest> {
         let mut m = Manifest::default();
         let mut lines = text.lines();
-        if lines.next()? != "forge-manifest\t1" {
+        if lines.next()? != "forge-manifest\t2" {
             return None;
         }
         let mut ended = false;
@@ -844,6 +1235,7 @@ impl Manifest {
                 "crate" => m.crate_name = unesc(fields.next()?),
                 "created" => m.created = fields.next()?.parse().ok()?,
                 "ms" => m.compile_ms = fields.next()?.parse().ok()?,
+                "final-link" => m.final_link = true,
                 "in" => {
                     let sha = fields.next()?;
                     m.inputs.push((unesc(fields.next()?), sha.to_string()));
@@ -893,10 +1285,230 @@ impl Manifest {
     }
 }
 
+/// File bytes paired with their BLAKE3 hex digest.
+///
+/// The only constructor hashes `bytes` itself, so the digest and bytes
+/// cannot diverge.
+pub struct HashedBytes {
+    bytes: Vec<u8>,
+    sha: String,
+}
+
+impl HashedBytes {
+    pub fn new(bytes: Vec<u8>) -> Self {
+        let sha = hash::hex_of(&bytes);
+        Self { bytes, sha }
+    }
+
+    pub fn bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+
+    pub fn sha(&self) -> &str {
+        &self.sha
+    }
+
+    pub fn len(&self) -> usize {
+        self.bytes.len()
+    }
+
+    pub fn into_bytes(self) -> Vec<u8> {
+        self.bytes
+    }
+}
+
+const INFLIGHT_WAIT_MIN_BACKOFF: Duration = Duration::from_millis(2);
+const INFLIGHT_WAIT_MAX_BACKOFF: Duration = Duration::from_millis(50);
+const INFLIGHT_STOPPED_CHECK_INTERVAL: Duration = Duration::from_millis(250);
+const INFLIGHT_STOPPED_GRACE: Duration = Duration::from_millis(500);
+const INFLIGHT_MAX_WAIT: Duration = Duration::from_secs(120);
+
+/// Terminal outcome recorded in the single-flight lock file by the leader
+/// before releasing its exclusive lock.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InflightOutcome {
+    /// Leader finished and stored a cross-checkout shareable unit.
+    Shared,
+    /// Leader finished, but the unit could not be shared across checkouts
+    /// (e.g. checkout-specific path leak or skipped store write).
+    Unshareable,
+    /// Leader compilation failed.
+    Failed,
+}
+
+impl InflightOutcome {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Shared => "shared",
+            Self::Unshareable => "unshareable",
+            Self::Failed => "failed",
+        }
+    }
+}
+
+/// Result returned by [`InflightWaiter::wait`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WaitResult {
+    /// Leader completed normally with a recorded terminal outcome.
+    Finished(InflightOutcome),
+    /// Leader released the lock without recording a terminal outcome
+    /// (crashed or was killed).
+    LeaderCrashed,
+    /// Leader is stopped (`^Z` / `SIGSTOP`) past the grace window, or the
+    /// safety wait timeout expired; caller should compile locally.
+    TimedOutOrStopped,
+}
+
+fn write_inflight_state(file: &mut fs::File, pid: u32, state: &str) {
+    let text = format!("pid={pid}\nstate={state}\n");
+    let _ = file.rewind();
+    let _ = file.write_all(text.as_bytes());
+    let _ = file.set_len(text.len() as u64);
+    let _ = file.flush();
+}
+
+fn parse_inflight_meta(text: &str) -> (Option<u32>, Option<InflightOutcome>) {
+    let mut pid = None;
+    let mut outcome = None;
+    for line in text.lines() {
+        if let Some(v) = line.strip_prefix("pid=") {
+            pid = v.trim().parse::<u32>().ok().filter(|&p| p > 0);
+        } else if let Some(v) = line.strip_prefix("state=") {
+            outcome = match v.trim() {
+                "shared" => Some(InflightOutcome::Shared),
+                "unshareable" => Some(InflightOutcome::Unshareable),
+                "failed" => Some(InflightOutcome::Failed),
+                _ => None,
+            };
+        }
+    }
+    (pid, outcome)
+}
+
+fn read_inflight_meta(file: &mut fs::File) -> (Option<u32>, Option<InflightOutcome>) {
+    if file.rewind().is_err() {
+        return (None, None);
+    }
+    let mut text = String::new();
+    if Read::by_ref(file).take(256).read_to_string(&mut text).is_err() {
+        return (None, None);
+    }
+    parse_inflight_meta(&text)
+}
+
+/// Exclusive lock held by the single-flight leader compiling a unit (`k1`).
+///
+/// Dropping this guard releases the lock without unlinking the lock file so
+/// concurrent waiters sharing the inode wake up cleanly without the POSIX
+/// `flock` unlink race. Idle lock files are swept by [`Store::gc`].
+#[derive(Debug)]
+pub struct InflightGuard {
+    file: fs::File,
+    pid: u32,
+}
+
+impl InflightGuard {
+    /// Records the leader's terminal outcome in the lock file and releases the
+    /// exclusive lock so waiters wake up knowing whether to restore or compile
+    /// concurrently without re-electing a leader.
+    pub fn finish(mut self, outcome: InflightOutcome) {
+        write_inflight_state(&mut self.file, self.pid, outcome.as_str());
+        drop(self);
+    }
+}
+
+impl Drop for InflightGuard {
+    fn drop(&mut self) {
+        let _ = self.file.unlock();
+    }
+}
+
+/// Handle held by a single-flight waiter when another process is currently
+/// compiling unit `k1`.
+#[derive(Debug)]
+pub struct InflightWaiter {
+    file: fs::File,
+}
+
+impl InflightWaiter {
+    /// Polls with non-blocking `try_lock_shared()` and bounded exponential
+    /// backoff until the leader releases its exclusive lock, bailing out
+    /// cleanly if the leader process is stopped (`^Z`) or the safety timeout
+    /// expires.
+    pub fn wait(self) -> io::Result<WaitResult> {
+        self.wait_with_timeouts(
+            INFLIGHT_MAX_WAIT,
+            INFLIGHT_STOPPED_CHECK_INTERVAL,
+            INFLIGHT_STOPPED_GRACE,
+        )
+    }
+
+    pub(crate) fn wait_with_timeouts(
+        mut self,
+        max_wait: Duration,
+        stopped_check_interval: Duration,
+        stopped_grace: Duration,
+    ) -> io::Result<WaitResult> {
+        let started = Instant::now();
+        let mut last_check = started;
+        let mut stopped_since: Option<Instant> = None;
+        let mut pause = INFLIGHT_WAIT_MIN_BACKOFF;
+        loop {
+            match self.file.try_lock_shared() {
+                Ok(()) => {
+                    let (_, outcome) = read_inflight_meta(&mut self.file);
+                    let _ = self.file.unlock();
+                    return Ok(match outcome {
+                        Some(o) => WaitResult::Finished(o),
+                        None => WaitResult::LeaderCrashed,
+                    });
+                }
+                Err(fs::TryLockError::WouldBlock) => {}
+                Err(fs::TryLockError::Error(e)) => return Err(e),
+            }
+            if started.elapsed() >= max_wait {
+                return Ok(WaitResult::TimedOutOrStopped);
+            }
+            if last_check.elapsed() >= stopped_check_interval {
+                last_check = Instant::now();
+                let (pid, _) = read_inflight_meta(&mut self.file);
+                let leader_stopped = pid.is_some_and(|p| crate::scheduler::stopped(&[p]));
+                if leader_stopped {
+                    let since = *stopped_since.get_or_insert_with(Instant::now);
+                    if since.elapsed() >= stopped_grace {
+                        return Ok(WaitResult::TimedOutOrStopped);
+                    }
+                } else {
+                    stopped_since = None;
+                }
+            }
+            let remaining = max_wait.saturating_sub(started.elapsed());
+            if remaining.is_zero() {
+                return Ok(WaitResult::TimedOutOrStopped);
+            }
+            std::thread::sleep(pause.min(remaining));
+            pause = (pause * 2).min(INFLIGHT_WAIT_MAX_BACKOFF);
+        }
+    }
+}
+
+/// Outcome of [`Store::try_inflight_lock`].
+#[derive(Debug)]
+pub enum InflightLock {
+    /// This process acquired the exclusive lock and should compile the unit.
+    Leader(InflightGuard),
+    /// Another process holds the exclusive lock; wait and re-check the store.
+    Waiter(InflightWaiter),
+}
+
 pub struct Store {
     root: PathBuf,
     /// `FORGE_STORE_VERIFY=1`: see [`Store::on_read_failure`].
     verify_reads: bool,
+    /// Set if any read on this `Store` saw `InvalidData`, so a fallback
+    /// recompile re-verifies existing blobs in [`Store::share_existing`] and
+    /// heals same-size corruption even when `verify_reads` is off.
+    saw_invalid_data: AtomicBool,
     /// Whether an `EXDEV` clone failure should record a session note suggesting
     /// `forge store config set --project`. Disabled for the C/C++ native cache.
     note_exdev: bool,
@@ -931,6 +1543,52 @@ fn same_file_version(a: &fs::Metadata, b: &fs::Metadata) -> bool {
         && a.ctime() == b.ctime() && a.ctime_nsec() == b.ctime_nsec()
 }
 
+/// Checks whether a verified read-only hardlinked staging file still refers to
+/// the same unmodified inode.
+///
+/// Unlike [`same_file_version`], this ignores `st_ctime`, because POSIX
+/// `link(2)` and `unlink(2)` on any other worktree's hardlink to the same
+/// store blob legitimately advance `st_ctime` on the shared inode.
+#[cfg(unix)]
+fn same_readonly_hardlink(a: &fs::Metadata, b: &fs::Metadata) -> bool {
+    a.dev() == b.dev()
+        && a.ino() == b.ino()
+        && a.len() == b.len()
+        && a.uid() == b.uid()
+        && a.gid() == b.gid()
+        && a.mtime() == b.mtime()
+        && a.mtime_nsec() == b.mtime_nsec()
+        && b.is_file()
+        && (b.permissions().mode() & 0o333) == 0
+}
+
+/// Acquires an exclusive `flock` on a store blob with a bounded wait.
+///
+/// Any process holding a read-only descriptor to a hardlink of the blob (or a
+/// suspended `forge` process) could otherwise stall restores indefinitely. On
+/// timeout — or on filesystems that reject `LOCK_EX` on `O_RDONLY` descriptors
+/// (such as Linux NFS or illumos/Solaris) — returns `false` so the caller
+/// safely falls back to copying.
+#[cfg(unix)]
+fn try_lock_blob_bounded(file: &fs::File, timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    let mut backoff = Duration::from_millis(1);
+    loop {
+        match file.try_lock() {
+            Ok(()) => return true,
+            Err(fs::TryLockError::WouldBlock) => {
+                let now = Instant::now();
+                if now >= deadline {
+                    return false;
+                }
+                std::thread::sleep(backoff.min(deadline - now));
+                backoff = (backoff * 2).min(Duration::from_millis(20));
+            }
+            Err(fs::TryLockError::Error(_)) => return false,
+        }
+    }
+}
+
 impl StagedOutput {
     #[cfg(any(unix, test))]
     pub fn publish(self) -> io::Result<(PathBuf, Method)> {
@@ -943,10 +1601,17 @@ impl StagedOutput {
         let md = if let Some(verified) = self.verified_metadata.take()
             && let Ok(current) = fs::symlink_metadata(&self.tmp)
         {
-            if !same_file_version(&verified, &current) {
-                return Err(io::Error::new(io::ErrorKind::InvalidData, "staged output changed before publication"));
+            if self.method == Method::Hardlink {
+                if !same_readonly_hardlink(&verified, &current) {
+                    return Err(io::Error::new(io::ErrorKind::InvalidData, "staged output changed before publication"));
+                }
+                same_file_version(&verified, &current).then_some(verified)
+            } else {
+                if !same_file_version(&verified, &current) {
+                    return Err(io::Error::new(io::ErrorKind::InvalidData, "staged output changed before publication"));
+                }
+                Some(verified)
             }
-            Some(verified)
         } else {
             None
         };
@@ -1004,6 +1669,38 @@ pub struct ResolvedStore {
 pub struct StoreConfig {
     pub path: Option<String>,
     pub projects: BTreeMap<String, String>,
+    /// `store.max_size`: after a build, a store above this many bytes is
+    /// collected in the background to 90% of it (see [`Store::auto_gc`]).
+    pub max_size: Option<u64>,
+    /// `[store.s3]`: optional S3-compatible remote L2 build cache settings.
+    pub s3: Option<crate::s3::S3StoreConfig>,
+    /// Parse error from `[store.s3]`, kept isolated so `[store]` (`path`,
+    /// `projects`, `max_size`) remains active even if `[store.s3]` is invalid.
+    pub s3_error: Option<String>,
+}
+
+/// `N[K|M|G]` (decimal units, fractions allowed) in bytes.
+pub fn parse_size(s: &str) -> Option<u64> {
+    let s = s.trim();
+    let (num, mult) = match s.chars().last()?.to_ascii_uppercase() {
+        'K' => (&s[..s.len() - 1], 1_000),
+        'M' => (&s[..s.len() - 1], 1_000_000),
+        'G' => (&s[..s.len() - 1], 1_000_000_000),
+        _ => (s, 1),
+    };
+    if let Ok(n) = num.parse::<u64>() {
+        return n.checked_mul(mult);
+    }
+    let bytes = num.parse::<f64>().ok()? * mult as f64;
+    (!bytes.is_sign_negative() && bytes < u64::MAX as f64).then_some(bytes as u64)
+}
+
+/// The shortest exact [`parse_size`] spelling of `bytes`.
+pub fn format_size(bytes: u64) -> String {
+    match [(1_000_000_000, 'G'), (1_000_000, 'M'), (1_000, 'K')].into_iter().find(|(unit, _)| bytes >= *unit && bytes.is_multiple_of(*unit)) {
+        Some((unit, suffix)) => format!("{}{suffix}", bytes / unit),
+        None => bytes.to_string(),
+    }
 }
 
 /// Maximum size accepted for `$FORGE_HOME/config.toml` (1 MiB).
@@ -1067,14 +1764,47 @@ impl StoreConfig {
                 }
             }
         }
+        if let Some(item) = store_table.get("max_size") {
+            let bytes = match (item.as_str(), item.as_integer()) {
+                (Some(text), _) => parse_size(text),
+                (_, Some(n)) => u64::try_from(n).ok(),
+                _ => None,
+            };
+            match bytes {
+                Some(bytes) if bytes > 0 => cfg.max_size = Some(bytes),
+                _ => return Err("`store.max_size` must be a size above 0 such as \"8G\", \"500M\" or a number of bytes".to_string()),
+            }
+        }
+        if let Some(s3_item) = store_table.get("s3") {
+            match s3_item.as_table_like() {
+                Some(s3_table) => match crate::s3::S3StoreConfig::parse_table(s3_table) {
+                    Ok(s3_cfg) => {
+                        if !s3_cfg.is_empty() {
+                            cfg.s3 = Some(s3_cfg);
+                        }
+                    }
+                    Err(err) => {
+                        cfg.s3_error = Some(err);
+                    }
+                },
+                None => {
+                    cfg.s3_error = Some("`[store.s3]` must be a table".to_string());
+                }
+            }
+        }
         Ok(cfg)
     }
 
     pub fn to_toml(&self) -> String {
         let mut out = String::new();
-        if let Some(path) = &self.path {
+        if self.path.is_some() || self.max_size.is_some() {
             out.push_str("[store]\n");
+        }
+        if let Some(path) = &self.path {
             let _ = writeln!(out, "path = {}", escape_toml_basic_string(path));
+        }
+        if let Some(bytes) = self.max_size {
+            let _ = writeln!(out, "max_size = \"{}\"", format_size(bytes));
         }
         if !self.projects.is_empty() {
             if !out.is_empty() {
@@ -1090,17 +1820,29 @@ impl StoreConfig {
                 );
             }
         }
+        if let Some(s3) = &self.s3 {
+            s3.write_toml(&mut out, escape_toml_basic_string);
+        }
         out
     }
 }
 
 /// Opens and reads `$FORGE_HOME/config.toml` if it exists, verifying on Unix
 /// that its parent directory (`$FORGE_HOME`) is owned by `geteuid()` and not
-/// group- or world-writable (`mode & 0o022 == 0`), and that `config.toml` is a
+/// writable by other users (by everyone, or by a group other than root's or
+/// this user's private group: see `trust.rs`), and that `config.toml` is a
 /// regular file (opened with `O_NOFOLLOW | O_NONBLOCK`), has `nlink() == 1`
-/// (not hardlinked), is owned by `geteuid()`, and is not group- or
-/// world-writable (`mode & 0o022 == 0`).
+/// (not hardlinked), is owned by `geteuid()`, and is not writable by other
+/// users either.
 pub fn read_trusted_config(path: &Path) -> Result<Option<String>, String> {
+    #[cfg(unix)]
+    return read_trusted_config_for(path, crate::trust::Writers::current());
+    #[cfg(not(unix))]
+    read_trusted_config_for(path)
+}
+
+/// [`read_trusted_config`] by the rules of `writers`.
+fn read_trusted_config_for(path: &Path, #[cfg(unix)] writers: &crate::trust::Writers) -> Result<Option<String>, String> {
     let mut options = fs::File::options();
     options.read(true);
     #[cfg(unix)]
@@ -1124,8 +1866,7 @@ pub fn read_trusted_config(path: &Path) -> Result<Option<String>, String> {
     }
     #[cfg(unix)]
     {
-        // SAFETY: `geteuid` has no preconditions and cannot fail.
-        let euid = unsafe { libc::geteuid() };
+        let euid = writers.euid;
         let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
         let dir_md = fs::metadata(parent).map_err(|e| format!("cannot inspect {}: {e}", parent.display()))?;
         if dir_md.uid() != euid {
@@ -1137,7 +1878,7 @@ pub fn read_trusted_config(path: &Path) -> Result<Option<String>, String> {
             ));
         }
         let dir_mode = dir_md.mode() & 0o7777;
-        if dir_mode & 0o022 != 0 {
+        if writers.others_can_write(dir_mode, dir_md.gid()) {
             return Err(format!(
                 "ignoring {}: directory {} is group- or world-writable (mode {:04o}; fix with `chmod 700 {}`)",
                 path.display(),
@@ -1161,7 +1902,7 @@ pub fn read_trusted_config(path: &Path) -> Result<Option<String>, String> {
             ));
         }
         let mode = md.mode() & 0o7777;
-        if mode & 0o022 != 0 {
+        if writers.others_can_write(mode, md.gid()) {
             return Err(format!(
                 "ignoring {}: group- or world-writable (mode {:04o}; fix with `chmod 600 {}`)",
                 path.display(),
@@ -1211,6 +1952,40 @@ pub fn load_trusted_config_strict(home: &Path) -> Result<Option<(String, StoreCo
     };
     let cfg = StoreConfig::parse(&text).map_err(|e| format!("ignoring {}: {e}", path.display()))?;
     Ok(Some((text, cfg)))
+}
+
+/// Loads only `[store.s3]` from `$FORGE_HOME/config.toml` when the file is
+/// trusted and explicitly defines `[store.s3]`.
+///
+/// Returns `Ok(None)` when `home` is relative, `config.toml` is missing or
+/// untrusted (e.g. bad permissions), the file fails top-level TOML parsing, or
+/// `[store.s3]` is absent (even if unrelated `[store]` keys such as `max_size`
+/// are invalid). Returns `Err` only when `[store.s3]` IS present and invalid.
+pub fn load_trusted_s3_config(home: &Path) -> Result<Option<crate::s3::S3StoreConfig>, String> {
+    if !home.is_absolute() {
+        return Ok(None);
+    }
+    let path = config_path(home);
+    let Ok(Some(text)) = read_trusted_config(&path) else {
+        return Ok(None);
+    };
+    let Ok(doc) = toml_edit::Document::parse(&text) else {
+        return Ok(None);
+    };
+    let Some(s3_item) = doc
+        .get("store")
+        .and_then(|s| s.as_table_like())
+        .and_then(|t| t.get("s3"))
+    else {
+        return Ok(None);
+    };
+    match s3_item.as_table_like() {
+        Some(s3_table) => {
+            let s3_cfg = crate::s3::S3StoreConfig::parse_table(s3_table)?;
+            Ok((!s3_cfg.is_empty()).then_some(s3_cfg))
+        }
+        None => Err("`[store.s3]` must be a table".to_string()),
+    }
 }
 
 /// Writes `$FORGE_HOME/config.toml` atomically (`0600` temp file in
@@ -1507,7 +2282,40 @@ impl Store {
 
     /// Clones `src` to the new file `dst`, one of them in the store and the
     /// other in the directory of `project`, the build's side.
-    #[cfg(not(windows))]
+    #[cfg(unix)]
+    fn clone_into(&self, src: &Path, dst: &Path, _project: &Path) -> io::Result<()> {
+        if link_mode() == LinkMode::Copy {
+            return Err(io::ErrorKind::Unsupported.into());
+        }
+        let devs = path_dev(src).zip(dst.parent().and_then(path_dev));
+        if let Some((src_dev, dst_dev)) = devs {
+            if src_dev != dst_dev {
+                return Err(io::Error::from_raw_os_error(libc::EXDEV));
+            }
+            if reflink_cache::get(src_dev, dst_dev) == Some(false) {
+                return Err(io::ErrorKind::Unsupported.into());
+            }
+        }
+        match clone_file(src, dst) {
+            Ok(()) => {
+                if let Some((src_dev, dst_dev)) = devs {
+                    reflink_cache::set(src_dev, dst_dev, true);
+                }
+                Ok(())
+            }
+            Err(e) => {
+                if let Some((src_dev, dst_dev)) = devs
+                    && src_dev == dst_dev
+                    && reflink_cache::is_unsupported_error(&e)
+                {
+                    reflink_cache::set(src_dev, dst_dev, false);
+                }
+                Err(e)
+            }
+        }
+    }
+
+    #[cfg(not(any(unix, windows)))]
     fn clone_into(&self, src: &Path, dst: &Path, _project: &Path) -> io::Result<()> {
         clone_file(src, dst)
     }
@@ -1520,7 +2328,7 @@ impl Store {
     /// store; a store that cannot clone says so at most once.
     #[cfg(windows)]
     fn clone_into(&self, src: &Path, dst: &Path, project: &Path) -> io::Result<()> {
-        if std::env::var_os("FORGE_STORE_NO_CLONE").is_some() {
+        if link_mode() == LinkMode::Copy {
             return Err(io::ErrorKind::Unsupported.into());
         }
         let dir = project.parent().unwrap_or(project);
@@ -1586,9 +2394,9 @@ impl Store {
         Ok(store)
     }
 
-    /// Fails when `dir` or a directory between it and the store's `v1` (that
+    /// Fails when `dir` or a directory between it and the store's `v2` (that
     /// one included) is not a real directory. A symbolic link to a directory
-    /// there (`v1`, `blobs/ab`, `units/ab/<K1>`, `tmp`, `quarantine`...)
+    /// there (`v2`, `blobs/ab`, `units/ab/<K1>`, `tmp`, `quarantine`...)
     /// would lead reads and writes out of the store, so every store path is
     /// checked before it is used. Missing directories are fine: the store
     /// creates them private when it needs them. The configured root itself
@@ -1641,8 +2449,9 @@ impl Store {
     /// create only the directories they need, even on the first build.
     pub fn new(root: &Path) -> Store {
         Store {
-            root: root.join("v1"),
+            root: root.join(STORE_VERSION),
             verify_reads: verify_on_read(),
+            saw_invalid_data: AtomicBool::new(false),
             note_exdev: true,
             exdev_logged: AtomicBool::new(false),
             #[cfg(windows)]
@@ -1654,10 +2463,209 @@ impl Store {
         }
     }
 
+    /// Whether keeping already-hashed output bytes in memory is likely to avoid
+    /// a second full-file read/hash during [`Store::ingest_hashed_file`].
+    ///
+    /// On clone-capable filesystems such as macOS APFS (same device),
+    /// `ingest_hashed_file` clones the on-disk file instead of writing the
+    /// buffer, so holding large buffers in memory is unnecessary.
+    pub fn prefers_buffered_ingest(&self, out_dir: &Path) -> bool {
+        if link_mode() == LinkMode::Copy || different_filesystems(&self.root, out_dir) {
+            return true;
+        }
+        #[cfg(unix)]
+        if let Some((sd, td)) = path_dev(&self.root).zip(path_dev(out_dir))
+            && reflink_cache::get(sd, td) == Some(false)
+        {
+            return true;
+        }
+        !cfg!(target_os = "macos")
+    }
+
     /// Where the Forge plugin keeps the objects of whole programs, by the
     /// key of what the step read (the wrapper tells it; see `gc`).
     pub fn lto_dir(&self) -> PathBuf {
         self.root.join("lto")
+    }
+
+    /// Held shared by a writer from the first file it adds for a unit until
+    /// the unit's manifest is in place, and exclusively by [`Store::gc`]:
+    /// while `gc` holds it, a file no manifest names belongs to no build.
+    /// Never waits: `None` while a `gc` holds it, and the writer then stores
+    /// nothing, so a build never stalls on a collection.
+    pub fn write_lock(&self) -> io::Result<Option<fs::File>> {
+        self.lock(false, false)
+    }
+
+    /// `None` when `wait` is false and another process holds the lock in a
+    /// mode that excludes this one.
+    fn lock(&self, exclusive: bool, wait: bool) -> io::Result<Option<fs::File>> {
+        let file = self.open_control_file("gc.lock")?;
+        let locked = match (exclusive, wait) {
+            (true, true) => file.lock(),
+            (false, true) => file.lock_shared(),
+            (true, false) => match file.try_lock() {
+                Err(fs::TryLockError::WouldBlock) => return Ok(None),
+                result => result.map_err(io::Error::from),
+            },
+            (false, false) => match file.try_lock_shared() {
+                Err(fs::TryLockError::WouldBlock) => return Ok(None),
+                result => result.map_err(io::Error::from),
+            },
+        };
+        locked.map(|()| Some(file))
+    }
+
+    /// The regular file `name` at the top of the store (`gc.lock`,
+    /// `gc.auto`), created if missing.
+    fn open_control_file(&self, name: &str) -> io::Result<fs::File> {
+        self.open_private_file(&self.root.join(name), Create::IfMissing, &format!("the store's {name}"))
+    }
+
+    /// Path to the cross-worktree single-flight lock file for unit `k1`.
+    pub fn inflight_lock_path(&self, k1: &str) -> PathBuf {
+        let shard = k1.get(..2).filter(|_| valid_blob_id(k1)).unwrap_or("invalid");
+        self.root.join("inflight").join(shard).join(format!("{k1}.lock"))
+    }
+
+    /// Opens for reading and writing the regular file at `path` in the store
+    /// (`what` in errors), created private as `create` says: never through a
+    /// link or a reparse point, nor into a FIFO.
+    fn open_private_file(&self, path: &Path, create: Create, what: &str) -> io::Result<fs::File> {
+        let mut options = fs::File::options();
+        options.read(true).write(true);
+        match create {
+            Create::No => {}
+            Create::IfMissing => {
+                options.create(true);
+            }
+            Create::New => {
+                options.create_new(true);
+            }
+        }
+        #[cfg(unix)]
+        {
+            // A FIFO planted here must not hang the open: it fails the check
+            // below. (`flock` blocks or not by its own flag, not this one.)
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+            options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+        }
+        let file = if create != Create::No {
+            self.with_store_parent(path, || options.open(path))
+        } else {
+            self.check_parent(path)?;
+            options.open(path)
+        };
+        #[cfg(unix)]
+        let file = file.map_err(|e| {
+            if e.raw_os_error() == Some(libc::ELOOP) {
+                return io::Error::new(io::ErrorKind::InvalidData, format!("{what} is a symbolic link"));
+            }
+            e
+        });
+        let file = file?;
+        let md = file.metadata()?;
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+            if (md.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, format!("{what} is a reparse point")));
+            }
+        }
+        if !md.is_file() {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, format!("{what} is not a regular file")));
+        }
+        Ok(file)
+    }
+
+    /// Attempts to acquire the cross-worktree single-flight lock for unit `k1`.
+    ///
+    /// Returns [`InflightLock::Leader`] if this process acquired the exclusive
+    /// lock, or [`InflightLock::Waiter`] if another worktree is already
+    /// compiling `k1`. Must be called BEFORE acquiring scheduler slots so
+    /// waiters never hold CPU or memory slots while waiting on a leader.
+    pub fn try_inflight_lock(&self, k1: &str) -> io::Result<InflightLock> {
+        if !valid_blob_id(k1) {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "bad store key"));
+        }
+        let path = self.inflight_lock_path(k1);
+        for _ in 0..3 {
+            let file = self.open_private_file(&path, Create::IfMissing, "in-flight lock")?;
+            match file.try_lock() {
+                Ok(()) => {
+                    // Verify our locked fd still refers to the live path on disk
+                    // in case a concurrent `Store::gc` unlinked it right between
+                    // `open` and `try_lock`.
+                    #[cfg(unix)]
+                    let still_linked = {
+                        let fd_md = file.metadata()?;
+                        fs::symlink_metadata(&path)
+                            .is_ok_and(|p_md| p_md.dev() == fd_md.dev() && p_md.ino() == fd_md.ino())
+                    };
+                    #[cfg(not(unix))]
+                    let still_linked = true;
+                    if !still_linked {
+                        let _ = file.unlock();
+                        continue;
+                    }
+                    let mut file = file;
+                    let pid = std::process::id();
+                    write_inflight_state(&mut file, pid, "running");
+                    return Ok(InflightLock::Leader(InflightGuard { file, pid }));
+                }
+                Err(fs::TryLockError::WouldBlock) => {
+                    return Ok(InflightLock::Waiter(InflightWaiter { file }));
+                }
+                Err(fs::TryLockError::Error(e)) => return Err(e),
+            }
+        }
+        Err(io::Error::new(io::ErrorKind::WouldBlock, "in-flight lock file rotated concurrently"))
+    }
+
+    /// Sweeps idle single-flight lock files in `v2/inflight/` without disturbing
+    /// locks currently held by active compilations.
+    fn sweep_inflight(&self) {
+        let inflight = self.root.join("inflight");
+        if self.check_dirs(&inflight).is_err() || fs::symlink_metadata(&inflight).is_err() {
+            return;
+        }
+        for shard in root_entries(&inflight).into_iter().filter(is_directory) {
+            let shard_path = shard.path();
+            if self.check_dirs(&shard_path).is_err() {
+                continue;
+            }
+            for entry in read_dir_entries(&shard_path) {
+                let path = entry.path();
+                if !entry.file_type().is_ok_and(|t| t.is_file()) {
+                    continue;
+                }
+                let Ok(file) = self.open_private_file(&path, Create::No, "in-flight lock") else {
+                    continue;
+                };
+                if file.try_lock().is_ok() {
+                    #[cfg(unix)]
+                    {
+                        let _ = fs::remove_file(&path);
+                        let _ = file.unlock();
+                    }
+                    #[cfg(not(unix))]
+                    {
+                        let _ = file.unlock();
+                        drop(file);
+                        let _ = fs::remove_file(&path);
+                    }
+                }
+            }
+            let _ = fs::remove_dir(&shard_path);
+        }
+        let _ = fs::remove_dir(&inflight);
     }
 
     fn tmp_path(&self) -> PathBuf {
@@ -1722,7 +2730,11 @@ impl Store {
     /// Called when reading the blob `sha` failed. With `FORGE_STORE_VERIFY=1`,
     /// a blob whose own bytes do not match its name is quarantined.
     fn on_read_failure(&self, sha: &str, error: &io::Error) {
-        if error.kind() != io::ErrorKind::InvalidData || !self.verify_reads || !valid_blob_id(sha) {
+        if error.kind() != io::ErrorKind::InvalidData {
+            return;
+        }
+        self.saw_invalid_data.store(true, Ordering::Relaxed);
+        if !self.verify_reads || !valid_blob_id(sha) {
             return;
         }
         let blob = self.blob_path(sha);
@@ -1740,26 +2752,68 @@ impl Store {
 
     /// Adds `file`, whose content hash is `sha`, to the store.
     pub fn ingest_file(&self, file: &Path, sha: &str) -> io::Result<Method> {
+        self.ingest_file_inner(file, sha, None)
+    }
+
+    /// Adds `file`, whose already-hashed bytes are in `data`, to the store.
+    ///
+    /// When the filesystem supports copy-on-write clones, the on-disk file is
+    /// still cloned and verified so the output and store share blocks. When
+    /// cloning is unavailable, `data` is written directly to a private staging
+    /// file and published without re-reading or re-hashing `file`.
+    pub fn ingest_hashed_file(&self, file: &Path, data: &HashedBytes) -> io::Result<Method> {
+        self.ingest_file_inner(file, data.sha(), Some(data.bytes()))
+    }
+
+    fn ingest_file_inner(&self, file: &Path, sha: &str, verified_data: Option<&[u8]>) -> io::Result<Method> {
         if !valid_blob_id(sha) {
             return Err(io::Error::other("bad blob name"));
         }
         let blob = self.blob_path(sha);
         self.check_parent(&blob)?;
-        if let Ok(method) = self.share_existing(file, &blob, sha) {
+        let expected_len = verified_data.map(|d| d.len() as u64);
+        if let Ok(method) = self.share_existing(file, &blob, sha, expected_len) {
             return Ok(method);
         }
         let tmp = self.tmp_path();
         // Two worktrees can produce the same bytes at once. Keep the first
         // blob so their outputs can share one set of blocks.
         let result = (|| {
-            let method = self.with_store_parent(&tmp, || {
-                clone_or_copy_with(file, &tmp, || self.clone_into(file, &tmp, file), || self.note_cross_device())
-            })?;
-            // The file may have changed since `sha` was computed: never
-            // publish a blob whose bytes don't match its name.
-            verified_bytes(&tmp, sha)?;
+            let (method, needs_verify) = match verified_data {
+                Some(data) => self.with_store_parent(&tmp, || {
+                    if fs::symlink_metadata(file).is_ok_and(|md| md.is_file()) {
+                        match self.clone_into(file, &tmp, file) {
+                            Ok(()) => return Ok((Method::Clone, true)),
+                            Err(e) if is_exdev(&e) => self.note_cross_device(),
+                            Err(_) => {}
+                        }
+                    }
+                    let mut out = create_private_file(&tmp)?;
+                    if let Err(e) = out.write_all(data) {
+                        drop(out);
+                        let _ = fs::remove_file(&tmp);
+                        return Err(e);
+                    }
+                    Ok((Method::Copy, false))
+                })?,
+                None => {
+                    let method = self.with_store_parent(&tmp, || {
+                        clone_or_copy_with(file, &tmp, || self.clone_into(file, &tmp, file), || self.note_cross_device())
+                    })?;
+                    (method, true)
+                }
+            };
+            // If `tmp` came from the on-disk `file`, `file` may have changed
+            // since `sha` was computed: never publish a blob whose bytes don't
+            // match its name. Bytes written directly from `HashedBytes` were
+            // already hashed from that exact buffer.
+            if needs_verify {
+                verified_bytes(&tmp, sha)?;
+            }
             if let Err(e) = self.with_store_parent(&blob, || fs::hard_link(&tmp, &blob)) {
-                if e.kind() == io::ErrorKind::AlreadyExists && let Ok(existing) = self.share_existing(file, &blob, sha) {
+                if e.kind() == io::ErrorKind::AlreadyExists
+                    && let Ok(existing) = self.share_existing(file, &blob, sha, expected_len)
+                {
                     return Ok(existing);
                 }
                 // Filesystems without hard links, or an existing damaged blob.
@@ -1771,39 +2825,52 @@ impl Store {
         result
     }
 
-    fn share_existing(&self, file: &Path, blob: &Path, sha: &str) -> io::Result<Method> {
+    fn share_existing(&self, file: &Path, blob: &Path, sha: &str, expected_len: Option<u64>) -> io::Result<Method> {
         self.check_parent(blob)?;
         let src = fs::symlink_metadata(blob)?;
         if !src.is_file() {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "not a regular store file"));
         }
+        let expected_len = expected_len.or_else(|| fs::metadata(file).ok().filter(|md| md.is_file()).map(|md| md.len()));
+        if expected_len.is_some_and(|len| src.len() != len) {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "store file truncated or incorrect size"));
+        }
         #[cfg(any(target_os = "macos", target_os = "linux"))]
-        let shared = self.reclone_output(file, blob, sha, &src).is_ok();
+        let shared = match self.reclone_output(file, blob, sha, &src) {
+            Ok(()) => true,
+            Err(e) if e.kind() == io::ErrorKind::InvalidData => return Err(e),
+            Err(_) => false,
+        };
         #[cfg(not(any(target_os = "macos", target_os = "linux")))]
         let shared = {
             let _ = file;
             false
         };
-        let (method, file) = if shared {
-            (Method::Clone, open_regular(blob).ok())
-        } else {
-            let file = read_verified_file(blob, sha, src.len(), &mut Vec::new())?;
-            (Method::Copy, Some(file))
-        };
-        // Keep a verified entry out of reach of a concurrent `gc` sweep.
-        // Windows only sets times through a handle opened for writing.
-        #[cfg(windows)]
-        let file = file.and_then(|_| fs::File::options().write(true).open(blob).ok());
-        if let Some(file) = file {
-            let _ = file.set_modified(SystemTime::now());
+        if shared {
+            return Ok(Method::Clone);
         }
-        Ok(method)
+        if self.verify_reads || self.saw_invalid_data.load(Ordering::Relaxed) {
+            read_verified_file(blob, sha, src.len(), &mut Vec::new())?;
+        } else {
+            // Reads still verify every hit before publishing into `target/`.
+            // Avoid re-reading and re-hashing an already-committed immutable
+            // blob on copy-only filesystems unless strict verification is on
+            // or a prior read failure on this store signaled corruption.
+            let file = open_regular(blob)?;
+            if file.metadata()?.len() != src.len() {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "store file truncated or incorrect size"));
+            }
+        }
+        Ok(Method::Copy)
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     fn reclone_output(&self, file: &Path, blob: &Path, sha: &str, src: &fs::Metadata) -> io::Result<()> {
         use std::os::unix::fs::MetadataExt;
 
+        if link_mode() == LinkMode::Copy {
+            return Err(io::ErrorKind::Unsupported.into());
+        }
         let md = fs::symlink_metadata(file)?;
         if !md.is_file() || md.len() != src.len() || md.dev() != src.dev()
             || md.nlink() != 1 || md.uid() != src.uid() || md.gid() != src.gid()
@@ -1812,8 +2879,11 @@ impl Store {
         {
             return Err(io::Error::other("file cannot be safely replaced with a clone"));
         }
+        if reflink_cache::get(src.dev(), md.dev()) == Some(false) {
+            return Err(io::ErrorKind::Unsupported.into());
+        }
         let tmp = self.tmp_path();
-        self.with_store_parent(&tmp, || clone_file(blob, &tmp))?;
+        self.with_store_parent(&tmp, || self.clone_into(blob, &tmp, file))?;
         let result = (|| {
             // A damaged store entry must never replace a successful compiler
             // output. Verify the temporary clone before publishing it.
@@ -1841,10 +2911,41 @@ impl Store {
     }
 
     pub fn ingest_bytes(&self, data: &[u8]) -> io::Result<String> {
-        let sha = sha256::hex_of(data);
-        let blob = self.blob_path(&sha);
+        let sha = hash::hex_of(data);
+        self.ingest_bytes_at(&sha, data)?;
+        Ok(sha)
+    }
+
+    /// Creates a private temporary file in `v2/tmp/` for streaming a remote L2
+    /// blob directly to disk before publishing it via [`Store::publish_staged_blob`].
+    pub fn create_staged_blob(&self) -> io::Result<(PathBuf, fs::File)> {
+        let tmp = self.tmp_path();
+        let file = self.with_store_parent(&tmp, || create_private_file(&tmp))?;
+        Ok((tmp, file))
+    }
+
+    /// Atomically publishes an already BLAKE3-verified staged file from
+    /// `v2/tmp/` into `v2/blobs/<aa>/<sha>`. Removes `staged_path` on error.
+    pub fn publish_staged_blob(&self, sha: &str, staged_path: &Path) -> io::Result<()> {
+        if !valid_blob_id(sha) {
+            let _ = fs::remove_file(staged_path);
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "bad blob name"));
+        }
+        let blob = self.blob_path(sha);
+        if let Err(e) = self.check_parent(&blob) {
+            let _ = fs::remove_file(staged_path);
+            return Err(e);
+        }
+        let result = self.with_store_parent(&blob, || fs::rename(staged_path, &blob));
+        if result.is_err() {
+            let _ = fs::remove_file(staged_path);
+        }
+        result
+    }
+
+    fn ingest_bytes_at(&self, sha: &str, data: &[u8]) -> io::Result<()> {
+        let blob = self.blob_path(sha);
         self.check_parent(&blob)?;
-        // We already have the bytes used to compute the address.
         let present = fs::symlink_metadata(&blob).is_ok_and(|md| md.is_file() && md.len() == data.len() as u64)
             && open_regular(&blob).and_then(|mut f| {
                 let mut existing = Vec::with_capacity(data.len());
@@ -1853,14 +2954,48 @@ impl Store {
         if !present {
             self.write_file(&blob, data)?;
         }
-        Ok(sha)
+        Ok(())
+    }
+
+    /// Fast check whether blob `sha` is already present in local L1 (regular
+    /// file, matching `expected_size` if given, and verified if `verify_reads`).
+    pub fn has_blob(&self, sha: &str, expected_size: Option<u64>) -> bool {
+        if !valid_blob_id(sha) {
+            return false;
+        }
+        let blob = self.blob_path(sha);
+        if self.check_parent(&blob).is_err() {
+            return false;
+        }
+        let Ok(md) = fs::symlink_metadata(&blob) else { return false };
+        if !md.is_file() || expected_size.is_some_and(|sz| md.len() != sz) {
+            return false;
+        }
+        if self.verify_reads || self.saw_invalid_data.load(Ordering::Relaxed) {
+            verified_bytes(&blob, sha).is_ok()
+        } else {
+            true
+        }
+    }
+
+    /// Returns the byte length of blob `sha` in local L1 if it exists as a regular file.
+    pub fn blob_size(&self, sha: &str) -> Option<u64> {
+        if !valid_blob_id(sha) {
+            return None;
+        }
+        let blob = self.blob_path(sha);
+        if self.check_parent(&blob).is_err() {
+            return None;
+        }
+        let md = fs::symlink_metadata(&blob).ok()?;
+        md.is_file().then_some(md.len())
     }
 
     pub fn ingest_replay(&self, bytes: &[u8]) -> io::Result<String> {
         if bytes.len() <= MAX_INLINE {
             let packed = lz4_flex::block::compress_prepend_size(bytes);
             if packed.len() <= MAX_INLINE_HEX / 2 {
-                return Ok(format!("lz4:{}:{}", sha256::hex_of(bytes), sha256::hex(&packed)));
+                return Ok(format!("lz4:{}:{}", hash::hex_of(bytes), hash::hex(&packed)));
             }
         }
         self.ingest_bytes(bytes)
@@ -1884,26 +3019,415 @@ impl Store {
 
     /// Prepare a fresh, verified file beside its destination. The caller
     /// can validate all the outputs of a unit before publishing any of them.
+    #[cfg(test)]
     pub fn stage_output(&self, output: &Output, dest: PathBuf, bytes: &mut Vec<u8>) -> io::Result<StagedOutput> {
+        self.stage_output_with_policy(output, dest, bytes, RestorePolicy::AllowSharedHardlink, None)
+    }
+
+    /// Like [`Store::stage_output`], with an explicit [`RestorePolicy`] and an
+    /// optional minimum `mtime` required for Cargo freshness when hardlinking
+    /// an already-shared blob (`nlink > 1`).
+    pub fn stage_output_with_policy(
+        &self,
+        output: &Output,
+        dest: PathBuf,
+        bytes: &mut Vec<u8>,
+        policy: RestorePolicy,
+        min_mtime: Option<SystemTime>,
+    ) -> io::Result<StagedOutput> {
         if !valid_blob_id(&output.sha) {
             return Err(io::Error::other("bad blob name"));
         }
-        self.stage_verified(output, dest, bytes).inspect_err(|e| self.on_read_failure(&output.sha, e))
+        self.stage_verified_with_policy(output, dest, bytes, policy, min_mtime)
+            .inspect_err(|e| self.on_read_failure(&output.sha, e))
     }
 
-    fn stage_verified(&self, output: &Output, dest: PathBuf, bytes: &mut Vec<u8>) -> io::Result<StagedOutput> {
+    /// Restores a cached portable incremental session into
+    /// `<incremental_dir>/<crate_dir>/<session_dir>/`, verifying every blob via
+    /// reflink or single-pass copy (`0644`, never hardlinked).
+    ///
+    /// Returns `Ok(false)` without modifying anything if `<crate_dir>` already
+    /// contains a finalized session directory (never clobbers an active local
+    /// incremental session).
+    pub fn restore_incremental_session(
+        &self,
+        session: &IncrementalSession,
+        incremental_dir: &Path,
+    ) -> io::Result<bool> {
+        if !valid_single_component(&session.crate_dir)
+            || !valid_single_component(&session.session_dir)
+            || !is_finalized_session_name(&session.session_dir)
+            || session.files.is_empty()
+        {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid incremental session"));
+        }
+        let crate_path = incremental_dir.join(&session.crate_dir);
+        if has_finalized_incremental_session(&crate_path) {
+            return Ok(false);
+        }
+        fs::create_dir_all(&crate_path)?;
+        if has_finalized_incremental_session(&crate_path) {
+            return Ok(false);
+        }
+        cleanup_stale_temp_dirs(&crate_path, ".forge-incr-tmp-", Duration::from_secs(3600));
+
+        struct StagingDir {
+            path: PathBuf,
+            published: bool,
+        }
+        impl Drop for StagingDir {
+            fn drop(&mut self) {
+                if !self.published {
+                    let _ = fs::remove_dir_all(&self.path);
+                }
+            }
+        }
+
+        let staging_path = loop {
+            let n = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let candidate = crate_path.join(format!(".forge-incr-tmp-{}-{n}", std::process::id()));
+            match fs::create_dir(&candidate) {
+                Ok(()) => break candidate,
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e),
+            }
+        };
+        let mut staging = StagingDir { path: staging_path, published: false };
+
+        let restore_one = |f: &IncrementalFile, scratch: &mut Vec<u8>| -> io::Result<()> {
+            if !valid_rel_subpath(&f.name) || f.name.ends_with(".lock") {
+                return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid incremental file name"));
+            }
+            let out = Output { rel: f.name.clone(), sha: f.sha.clone(), size: f.size, exec: false };
+            let dest = staging.path.join(&f.name);
+            let staged = self.stage_output_with_policy(&out, dest, scratch, RestorePolicy::NoHardlink, None)?;
+            staged.publish_with_metadata()?;
+            Ok(())
+        };
+
+        let total_bytes = session.files.iter().fold(0u64, |acc, f| acc.saturating_add(f.size));
+        if session.files.len() >= 4 && total_bytes >= 256 * 1024 {
+            let next = std::sync::atomic::AtomicUsize::new(0);
+            let err: std::sync::Mutex<Option<io::Error>> = std::sync::Mutex::new(None);
+            let workers = session.files.len().min(4);
+            std::thread::scope(|s| {
+                for _ in 0..workers {
+                    s.spawn(|| {
+                        let mut scratch = Vec::new();
+                        loop {
+                            if err.lock().unwrap_or_else(std::sync::PoisonError::into_inner).is_some() {
+                                break;
+                            }
+                            let k = next.fetch_add(1, Ordering::Relaxed);
+                            let Some(f) = session.files.get(k) else { break };
+                            if let Err(e) = restore_one(f, &mut scratch) {
+                                let mut slot = err.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                                if slot.is_none() {
+                                    *slot = Some(e);
+                                }
+                                break;
+                            }
+                        }
+                    });
+                }
+            });
+            if let Some(e) = err.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner) {
+                return Err(e);
+            }
+        } else {
+            let mut scratch = Vec::new();
+            for f in &session.files {
+                restore_one(f, &mut scratch)?;
+            }
+        }
+
+        // Re-check right before publishing so a concurrent build's session wins.
+        if has_finalized_incremental_session(&crate_path) {
+            return Ok(false);
+        }
+        // Create rustc's sibling lockfile (`s-<ts>-<id>.lock`) before publishing
+        // the session directory so rustc can open and lock it without ENOENT.
+        if let Some(lock_name) = incremental_session_lock_name(&session.session_dir) {
+            let lock_path = crate_path.join(lock_name);
+            let mut opts = fs::File::options();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o644);
+            match opts.open(&lock_path) {
+                Ok(_) => {}
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(e),
+            }
+        }
+        let final_dir = crate_path.join(&session.session_dir);
+        match fs::rename(&staging.path, &final_dir) {
+            Ok(()) => {
+                staging.published = true;
+                Ok(true)
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists || final_dir.exists() => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
+    #[cfg(unix)]
+    #[allow(clippy::too_many_arguments)]
+    fn try_stage_hardlink(
+        &self,
+        blob: &Path,
+        output: &Output,
+        dest: &Path,
+        target_dev: u64,
+        allow_shared_blob: bool,
+        min_mtime: Option<SystemTime>,
+        bytes: &mut Vec<u8>,
+    ) -> io::Result<Option<StagedOutput>> {
+        let blob_file = open_regular(blob)?;
+        // Serialize the exclusive-blob (`nlink == 1`) mtime/mode transition
+        // and `hard_link` against concurrent restores of the same blob so
+        // `touch_file_now` never mutates `mtime` on an already-shared inode,
+        // `ExclusiveHardlinkOnly` never shares a concurrently claimed blob,
+        // and no caller links a still-writable blob before `0444` is set.
+        // Bounded wait ensures a stalled peer or NFS/illumos `EBADF` safely
+        // falls back to copy instead of hanging.
+        if !try_lock_blob_bounded(&blob_file, Duration::from_secs(2)) {
+            return Ok(None);
+        }
+        let md = blob_file.metadata()?;
+        if !md.is_file() || md.len() != output.size {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "store file truncated or incorrect size"));
+        }
+        if md.dev() != target_dev || md.nlink() == 0 {
+            return Ok(None);
+        }
+        let Ok(path_md) = fs::symlink_metadata(blob) else {
+            return Ok(None);
+        };
+        if path_md.dev() != md.dev() || path_md.ino() != md.ino() {
+            return Ok(None);
+        }
+        const DESIRED_MODE: u32 = 0o444;
+        let cur_mode = md.permissions().mode() & 0o777;
+        let cur_exec = (cur_mode & 0o111) != 0;
+        let cur_writable = (cur_mode & 0o222) != 0;
+        if md.nlink() > 1 {
+            // Only reuse an already-shared inode (`nlink > 1`) when the caller
+            // also writes a fresh `.rmeta` for Cargo's freshness check, and
+            // never link to a writable or executable shared inode.
+            if !allow_shared_blob || cur_exec || cur_writable {
+                return Ok(None);
+            }
+            // Never bump `mtime` on an already-shared inode (that would dirty
+            // Cargo fingerprints in other worktrees). If the existing blob is
+            // older than the caller's newest input/dependency, fall back to a
+            // fresh single-pass copy instead.
+            if let Some(min_mtime) = min_mtime
+                && md.modified().map_or(true, |t| t < min_mtime)
+            {
+                return Ok(None);
+            }
+        } else {
+            // Exclusive blob (`nlink == 1`): nobody else shares this inode yet.
+            // Refresh `mtime` and enforce read-only `0444` mode BEFORE
+            // `hard_link` so Cargo sees a fresh output and no non-root consumer
+            // can truncate-in-place.
+            if touch_file_now(&blob_file).is_err() {
+                return Ok(None);
+            }
+            if cur_mode != DESIRED_MODE
+                && blob_file.set_permissions(fs::Permissions::from_mode(DESIRED_MODE)).is_err()
+            {
+                return Ok(None);
+            }
+        }
+        let tmp = loop {
+            let tmp = temp_sibling(dest);
+            if tmp == dest { continue; }
+            match with_parent(&tmp, || fs::hard_link(blob, &tmp)) {
+                Ok(()) => break tmp,
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(_) => return Ok(None),
+            }
+        };
+        let _ = blob_file.unlock();
+        drop(blob_file);
+        let mut staged = StagedOutput {
+            tmp,
+            dest: dest.to_path_buf(),
+            method: Method::Hardlink,
+            published: false,
+            verified_metadata: None,
+        };
+        let mut file = open_regular(&staged.tmp)?;
+        let before = file.metadata()?;
+        let linked_mode = before.permissions().mode() & 0o777;
+        // Guard against a concurrent blob swap or mode race.
+        if before.dev() != md.dev()
+            || before.ino() != md.ino()
+            || (linked_mode & 0o333) != 0
+        {
+            return Ok(None);
+        }
+        verify_file_stream(&mut file, &output.sha, output.size, bytes)?;
+        let after = file.metadata()?;
+        if before.len() != output.size || !same_readonly_hardlink(&before, &after) {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "staged output changed during verification"));
+        }
+        staged.verified_metadata = Some(before);
+        Ok(Some(staged))
+    }
+
+    #[cfg(unix)]
+    fn stage_verified_with_policy(
+        &self,
+        output: &Output,
+        dest: PathBuf,
+        bytes: &mut Vec<u8>,
+        policy: RestorePolicy,
+        min_mtime: Option<SystemTime>,
+    ) -> io::Result<StagedOutput> {
         let blob = self.blob_path(&output.sha);
         self.check_parent(&blob)?;
-        // Keep the temporary name independent of the artifact: a valid
-        // 255-character filename has no room for a suffix. Reserve a new
-        // sibling even when another restore is running in this process.
-        let direct_write = cfg!(windows) && !dest.extension().and_then(|e| e.to_str())
-            .is_some_and(|e| e.eq_ignore_ascii_case("dll") || e.eq_ignore_ascii_case("exe"));
-        let (tmp, mut new_file) = loop {
+        let blob_md = store_file_metadata(&blob, Some(output.size))?;
+        let blob_dev = blob_md.dev();
+        let mode = link_mode();
+
+        let parent = dest.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+        let target_dev = match fs::metadata(parent) {
+            Ok(md) => md.dev(),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                fs::create_dir_all(parent)?;
+                fs::metadata(parent)?.dev()
+            }
+            Err(e) => return Err(e),
+        };
+        let same_fs = blob_dev == target_dev;
+        if !same_fs && mode != LinkMode::Copy {
+            self.note_cross_device();
+        }
+
+        // 1. In `auto` mode on the same filesystem, try copy-on-write reflink
+        //    first (cached per `(store_dev, target_dev)` so non-reflink mounts
+        //    such as ext4 skip failing `FICLONE` ioctls after the first probe).
+        if mode == LinkMode::Auto && same_fs && reflink_cache::get(blob_dev, target_dev) != Some(false) {
+            let cloned_tmp = loop {
+                let tmp = temp_sibling(&dest);
+                if tmp == dest { continue; }
+                match with_parent(&tmp, || self.clone_into(&blob, &tmp, &dest)) {
+                    Ok(()) => break Some(tmp),
+                    Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                    Err(e) if is_exdev(&e) => {
+                        self.note_cross_device();
+                        break None;
+                    }
+                    Err(_) => break None,
+                }
+            };
+            if let Some(tmp) = cloned_tmp {
+                let mut staged = StagedOutput {
+                    tmp,
+                    dest,
+                    method: Method::Clone,
+                    published: false,
+                    verified_metadata: None,
+                };
+                store_file_metadata(&staged.tmp, Some(output.size))?;
+                let mut file = open_regular(&staged.tmp)?;
+                file.set_permissions(fs::Permissions::from_mode(if output.exec { 0o755 } else { 0o644 }))?;
+                touch_file_now(&file)?;
+                // Snapshot the descriptor before reading so its stamp cannot
+                // pick up timestamps from a later write to the verified bytes.
+                let before = file.metadata().ok();
+                verify_file_stream(&mut file, &output.sha, output.size, bytes)?;
+                if let (Some(before), Ok(after)) = (before, file.metadata()) {
+                    if before.len() != output.size || !same_file_version(&before, &after) {
+                        return Err(io::Error::new(io::ErrorKind::InvalidData, "staged output changed during verification"));
+                    }
+                    staged.verified_metadata = Some(before);
+                }
+                return Ok(staged);
+            }
+        }
+
+        // 2. Safe read-only (`0444`) hardlink on the same filesystem (non-reflink
+        //    `auto` fallback when non-root, or explicit `FORGE_STORE_LINK_MODE=hardlink`).
+        //    Strict allowlist: only non-empty, non-executable `.rlib` files.
+        //    In `auto` mode, skip hardlinking as root (`euid == 0`) because root
+        //    bypasses `0444` read-only permissions and could truncate shared blobs.
+        let allow_hardlink = policy != RestorePolicy::NoHardlink
+            && match mode {
+                LinkMode::Hardlink => true,
+                LinkMode::Auto => !running_as_root(),
+                LinkMode::Copy => false,
+            };
+        let allow_shared_blob = policy == RestorePolicy::AllowSharedHardlink;
+        if allow_hardlink
+            && same_fs
+            && output.size > 0
+            && !output.exec
+            && hardlink_eligible_path(&dest)
+            && let Some(staged) =
+                self.try_stage_hardlink(&blob, output, &dest, target_dev, allow_shared_blob, min_mtime, bytes)?
+        {
+            return Ok(staged);
+        }
+
+        // 3. Single-pass stream copy + BLAKE3 verify fallback.
+        let copy_mode = if output.exec { 0o755 } else { 0o644 };
+        let (tmp, mut to) = loop {
+            let tmp = temp_sibling(&dest);
+            if tmp == dest { continue; }
+            match with_parent(&tmp, || {
+                let mut opts = fs::File::options();
+                opts.write(true).create_new(true);
+                std::os::unix::fs::OpenOptionsExt::mode(&mut opts, copy_mode);
+                opts.open(&tmp)
+            }) {
+                Ok(file) => break (tmp, file),
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e),
+            }
+        };
+        let mut staged = StagedOutput {
+            tmp,
+            dest,
+            method: Method::Copy,
+            published: false,
+            verified_metadata: None,
+        };
+        let mut from = open_regular(&blob)?;
+        if from.metadata()?.len() != output.size {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "store file truncated or incorrect size"));
+        }
+        copy_and_verify(&mut from, &mut to, &output.sha, output.size, bytes)?;
+        to.set_permissions(fs::Permissions::from_mode(copy_mode))?;
+        touch_file_now(&to)?;
+        let md = to.metadata()?;
+        if md.len() != output.size {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "staged output changed during verification"));
+        }
+        staged.verified_metadata = Some(md);
+        Ok(staged)
+    }
+
+    #[cfg(not(unix))]
+    fn stage_verified_with_policy(
+        &self,
+        output: &Output,
+        dest: PathBuf,
+        bytes: &mut Vec<u8>,
+        _policy: RestorePolicy,
+        _min_mtime: Option<SystemTime>,
+    ) -> io::Result<StagedOutput> {
+        let blob = self.blob_path(&output.sha);
+        self.check_parent(&blob)?;
+        store_file_metadata(&blob, Some(output.size))?;
+        let (tmp, new_file) = loop {
             let tmp = temp_sibling(&dest);
             if tmp == dest { continue; }
             match with_parent(&tmp, || self.clone_into(&blob, &tmp, &dest)) {
                 Ok(()) => break (tmp, None),
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
                 Err(e) if is_exdev(&e) => self.note_cross_device(),
                 Err(_) => {}
             }
@@ -1919,55 +3443,28 @@ impl Store {
             dest,
             method,
             published: false,
-            #[cfg(unix)]
-            verified_metadata: None,
         };
-        #[cfg(unix)]
-        let mut staged = staged;
-        // Where it cannot clone, Windows restores ordinary artifacts from
-        // verified bytes. Keep the native copy for executables and DLLs,
-        // and for Unix metadata.
-        if let Some(mut file) = new_file.take_if(|_| direct_write) {
-            read_verified(&blob, &output.sha, Some(output.size), bytes)?;
-            file.write_all(bytes)?;
+        if let Some(mut to) = new_file {
+            // Stream-copy and verify BLAKE3 in a single pass directly into the
+            // newly created temporary file (including `.exe` and `.dll` on
+            // Windows) so non-cloned restores avoid a double read and never
+            // publish unverified bytes.
+            let mut from = open_regular(&blob)?;
+            if from.metadata()?.len() != output.size {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "store file truncated or incorrect size"));
+            }
+            copy_and_verify(&mut from, &mut to, &output.sha, output.size, bytes)?;
+            #[cfg(windows)]
+            touch_file_now(&to)?;
         } else {
-            if let Some(file) = new_file {
-                // Into the file this call created: never through a link
-                // that replaced it in the meantime.
-                #[cfg(unix)]
-                {
-                    let mut file = file;
-                    io::copy(&mut open_regular(&blob)?, &mut file)?;
-                }
-                #[cfg(not(unix))]
-                {
-                    drop(file);
-                    fs::copy(&blob, &staged.tmp)?;
-                }
+            let mut file = open_regular(&staged.tmp)?;
+            if file.metadata()?.len() != output.size {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "store file truncated or incorrect size"));
             }
-            #[cfg(unix)]
-            {
-                store_file_metadata(&staged.tmp, Some(output.size))?;
-                let mut file = open_regular(&staged.tmp)?;
-                file.set_permissions(fs::Permissions::from_mode(if output.exec { 0o755 } else { 0o644 }))?;
-                file.set_modified(SystemTime::now())?;
-                // Snapshot the descriptor before reading so its stamp cannot
-                // pick up timestamps from a later write to the verified bytes.
-                let before = file.metadata().ok();
-                verify_file_contents(&mut file, &output.sha, output.size, bytes)?;
-                if let (Some(before), Ok(after)) = (before, file.metadata()) {
-                    if before.len() != output.size || !same_file_version(&before, &after) {
-                        return Err(io::Error::new(io::ErrorKind::InvalidData, "staged output changed during verification"));
-                    }
-                    staged.verified_metadata = Some(before);
-                }
-            }
-            #[cfg(not(unix))]
-            {
-                let _ = read_verified(&staged.tmp, &output.sha, Some(output.size), bytes)?;
-                #[cfg(windows)]
-                fs::File::options().write(true).open(&staged.tmp)?.set_modified(SystemTime::now())?;
-            }
+            verify_file_stream(&mut file, &output.sha, output.size, bytes)?;
+            drop(file);
+            #[cfg(windows)]
+            touch_file_now(&fs::File::options().write(true).open(&staged.tmp)?)?;
         }
         Ok(staged)
     }
@@ -1975,6 +3472,10 @@ impl Store {
     fn unit_dir(&self, k1: &str) -> PathBuf {
         let shard = k1.get(..2).filter(|_| valid_blob_id(k1)).unwrap_or("invalid");
         self.root.join("units").join(shard).join(k1)
+    }
+
+    pub fn unit_manifest_path(&self, k1: &str, k2: &str) -> PathBuf {
+        self.unit_dir(k1).join(k2)
     }
 
     /// Read one manifest at a time so a hit stops I/O on older source revisions.
@@ -1992,11 +3493,101 @@ impl Store {
         })
     }
 
+    /// Where the key records of `package`'s units are.
+    fn keys_dir(&self, package: &str) -> PathBuf {
+        self.root.join("keys").join(hash::hex_of(package.as_bytes()))
+    }
+
+    /// Records what went into the key `k1` of a stored unit of `package`
+    /// (see `explain.rs`).
+    pub fn write_key_record(&self, package: &str, k1: &str, text: &str) -> io::Result<()> {
+        if !valid_blob_id(k1) {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "bad store key"));
+        }
+        self.write_file(&self.keys_dir(package).join(k1), text.as_bytes())
+    }
+
+    /// Whether the unit of `package` stored under `k1` has a key record: a
+    /// regular file, in directories of the store (not through a link).
+    pub fn has_key_record(&self, package: &str, k1: &str) -> bool {
+        let dir = self.keys_dir(package);
+        valid_blob_id(k1) && self.check_dirs(&dir).is_ok() && fs::symlink_metadata(dir.join(k1)).is_ok_and(|md| md.is_file())
+    }
+
+    /// The newest key records of `package` (at most `limit`): each unit
+    /// key, when it was recorded, and the record.
+    pub fn key_records(&self, package: &str, limit: usize) -> Vec<(String, SystemTime, String)> {
+        let dir = self.keys_dir(package);
+        if self.check_dirs(&dir).is_err() {
+            return Vec::new();
+        }
+        let mut found: Vec<(String, SystemTime)> = read_dir_entries(&dir)
+            .into_iter()
+            .filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
+            .filter_map(|e| Some((e.file_name().into_string().ok().filter(|n| valid_blob_id(n))?, e.metadata().ok()?.modified().ok()?)))
+            .collect();
+        found.sort_by_key(|(_, time)| std::cmp::Reverse(*time));
+        found.truncate(limit);
+        found.into_iter().filter_map(|(k1, time)| Some((k1.clone(), time, read_manifest_text(&dir.join(&k1)).ok()?))).collect()
+    }
+
     pub fn write_manifest(&self, k1: &str, k2: &str, m: &Manifest) -> io::Result<()> {
         if !valid_blob_id(k1) || !valid_blob_id(k2) {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "bad store key"));
         }
         self.write_file(&self.unit_dir(k1).join(k2), m.to_text().as_bytes())
+    }
+
+    fn incr_dir(&self, k1: &str) -> PathBuf {
+        let shard = k1.get(..2).filter(|_| valid_blob_id(k1)).unwrap_or("invalid");
+        self.root.join("incr").join(shard).join(k1)
+    }
+
+    pub fn incr_path(&self, k1: &str, k2: &str) -> PathBuf {
+        self.incr_dir(k1).join(k2)
+    }
+
+    pub fn write_incremental(&self, k1: &str, k2: &str, session: &IncrementalSession) -> io::Result<()> {
+        if !valid_blob_id(k1) || !valid_blob_id(k2) || !session.is_valid() {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "bad incremental store record"));
+        }
+        self.write_file(&self.incr_dir(k1).join(k2), session.to_text().as_bytes())
+    }
+
+    pub fn read_incremental(&self, k1: &str, k2: &str) -> Option<IncrementalSession> {
+        if !valid_blob_id(k1) || !valid_blob_id(k2) {
+            return None;
+        }
+        let dir = self.incr_dir(k1);
+        self.check_dirs(&dir).ok()?;
+        let text = read_manifest_text(&dir.join(k2)).ok()?;
+        IncrementalSession::parse(&text)
+    }
+
+    /// Lightweight peek used on store hits: verifies a `v2/incr/<ab>/<k1>/<k2>`
+    /// record exists safely (`O_NOFOLLOW`) and reads its `crate-dir` name
+    /// without parsing the file list or materializing any blobs.
+    pub fn peek_incremental_crate_dir(&self, k1: &str, k2: &str) -> Option<String> {
+        if !valid_blob_id(k1) || !valid_blob_id(k2) {
+            return None;
+        }
+        let dir = self.incr_dir(k1);
+        self.check_dirs(&dir).ok()?;
+        let file = open_regular(&dir.join(k2)).ok()?;
+        let mut reader = io::BufReader::new(file.take(4096));
+        let mut line1 = String::new();
+        reader.read_line(&mut line1).ok()?;
+        if line1.trim_end_matches(['\r', '\n']) != INCR_RECORD_HEADER {
+            return None;
+        }
+        let mut line2 = String::new();
+        reader.read_line(&mut line2).ok()?;
+        let rest = line2.trim_end_matches(['\r', '\n']).strip_prefix("crate-dir\t")?;
+        if rest.contains('\t') {
+            return None;
+        }
+        let crate_dir = unesc(rest);
+        valid_single_component(&crate_dir).then_some(crate_dir)
     }
 
     /// Writes `data` to a fresh private temporary file, then renames it over
@@ -2044,6 +3635,15 @@ impl Store {
 
     fn manifest_entries(&self) -> impl Iterator<Item = fs::DirEntry> {
         shard_entries(&self.root.join("units")).flat_map(child_entries)
+    }
+
+    fn incr_entries(&self) -> impl Iterator<Item = fs::DirEntry> {
+        shard_entries(&self.root.join("incr")).flat_map(child_entries)
+    }
+
+    /// The key records of every package (`keys/<blake3(package)>/<K1>`).
+    fn key_entries(&self) -> impl Iterator<Item = fs::DirEntry> {
+        shard_entries(&self.root.join("keys"))
     }
 
     fn all_blobs(&self) -> impl Iterator<Item = fs::DirEntry> {
@@ -2120,11 +3720,12 @@ impl Store {
                     Err(e) if e.kind() == io::ErrorKind::NotFound => {}
                     Err(_) => {
                         report.blobs_bad += 1;
-                        flag(&mut report, &path, "content does not match its SHA-256");
+                        flag(&mut report, &path, "content does not match its BLAKE3 digest");
                     }
                 }
             }
         }
+        let mut live_units = std::collections::HashSet::new();
         for (shard, entries) in self.shards("units", &mut report, &mut flag, &unreadable) {
             for unit in entries {
                 let dir = unit.path();
@@ -2168,8 +3769,8 @@ impl Store {
                         Some((sha, hex)) => decode_inline(sha, hex).is_ok(),
                         None => blob_ok(r),
                     };
-                    let size_ok = |o: &Output| fs::symlink_metadata(self.blob_path(&o.sha)).is_ok_and(|md| md.len() == o.size);
-                    let broken = m.outputs.iter().find(|o| !blob_ok(&o.sha) || !size_ok(o)).map(|o| format!("output {} is missing or damaged", o.rel))
+                    let size_ok = |sha: &str, size: u64| fs::symlink_metadata(self.blob_path(sha)).is_ok_and(|md| md.len() == size);
+                    let broken = m.outputs.iter().find(|o| !blob_ok(&o.sha) || !size_ok(&o.sha, o.size)).map(|o| format!("output {} is missing or damaged", o.rel))
                         .or_else(|| (!replay_ok(&m.stderr) || !replay_ok(&m.stdout)).then(|| "diagnostics are missing or damaged".into()))
                         .or_else(|| m.depinfo.as_ref().filter(|(_, r)| !replay_ok(r)).map(|_| "dep-info is missing or damaged".into()));
                     match broken {
@@ -2177,7 +3778,60 @@ impl Store {
                             report.units_bad += 1;
                             flag(&mut report, &path, &why);
                         }
-                        None => report.units_ok += 1,
+                        None => {
+                            report.units_ok += 1;
+                            live_units.insert((k1.clone(), k2));
+                        }
+                    }
+                }
+            }
+        }
+        // Audit optional `v2/incr/<ab>/<k1>/<k2>` records independently so a
+        // missing or damaged optional incremental blob quarantines ONLY the
+        // incremental record, leaving the compiled unit in `v2/units/` intact.
+        for (shard, entries) in self.shards("incr", &mut report, &mut flag, &unreadable) {
+            for unit in entries {
+                let dir = unit.path();
+                let k1 = unit.file_name().into_string().unwrap_or_default();
+                if !valid_blob_id(&k1) || !k1.starts_with(&shard) || !unit.file_type().is_ok_and(|t| t.is_dir()) {
+                    flag(&mut report, &dir, "not an incremental unit directory");
+                    continue;
+                }
+                let entries = match list_dir(&dir) {
+                    Ok(entries) => entries,
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                    Err(e) => {
+                        unreadable(&mut report, &dir, &e);
+                        continue;
+                    }
+                };
+                for entry in entries {
+                    let path = entry.path();
+                    let k2 = entry.file_name().into_string().unwrap_or_default();
+                    if !valid_blob_id(&k2) || !entry.file_type().is_ok_and(|t| t.is_file()) {
+                        flag(&mut report, &path, "not an incremental record");
+                        continue;
+                    }
+                    let text = match read_manifest_text(&path) {
+                        Ok(text) => text,
+                        Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                        Err(e) => {
+                            flag(&mut report, &path, &format!("unreadable incremental record: {e}"));
+                            continue;
+                        }
+                    };
+                    let Some(inc) = IncrementalSession::parse(&text) else {
+                        flag(&mut report, &path, "malformed incremental record");
+                        continue;
+                    };
+                    if !live_units.contains(&(k1.clone(), k2)) {
+                        flag(&mut report, &path, "incremental record has no matching unit manifest");
+                        continue;
+                    }
+                    let blob_ok = |sha: &str| good.contains(sha) || (valid_blob_id(sha) && verified_bytes(&self.blob_path(sha), sha).is_ok());
+                    let size_ok = |sha: &str, size: u64| fs::symlink_metadata(self.blob_path(sha)).is_ok_and(|md| md.len() == size);
+                    if let Some(f) = inc.files.iter().find(|f| !blob_ok(&f.sha) || !size_ok(&f.sha, f.size)) {
+                        flag(&mut report, &path, &format!("incremental file {} is missing or damaged", f.name));
                     }
                 }
             }
@@ -2242,6 +3896,20 @@ impl Store {
             st.units += 1;
             st.manifest_bytes += len;
         }
+        for len in self.key_entries().filter_map(|e| record_size(&e)) {
+            st.manifest_bytes += len;
+        }
+        for len in self.incr_entries().filter_map(|e| entry_size(&e)) {
+            st.manifest_bytes += len;
+        }
+        // Not followed: a quarantined entry may be a link.
+        for entry in root_entries(&self.quarantine_dir()) {
+            if let Ok(md) = fs::symlink_metadata(entry.path())
+                && md.is_file()
+            {
+                st.quarantine_bytes += md.len();
+            }
+        }
         for len in self.all_blobs().chain(self.lto_objects()).filter_map(|e| entry_size(&e)) {
             st.blobs += 1;
             st.blob_bytes += len;
@@ -2257,10 +3925,10 @@ impl Store {
                     "hit" => {
                         st.hits += 1;
                         st.hit_ms += ms;
-                        if f[3] == "clone" {
-                            st.hit_bytes_cloned += bytes;
-                        } else {
-                            st.hit_bytes_copied += bytes;
+                        match f[3] {
+                            "clone" => st.hit_bytes_cloned += bytes,
+                            "hardlink" => st.hit_bytes_hardlinked += bytes,
+                            _ => st.hit_bytes_copied += bytes,
                         }
                     }
                     "put" => {
@@ -2268,6 +3936,20 @@ impl Store {
                         if f[3] == "clone" {
                             st.put_bytes_cloned += bytes;
                         }
+                    }
+                    "s3-hit" => {
+                        st.s3_hits += 1;
+                        st.s3_hit_bytes += bytes;
+                    }
+                    "s3-miss" => {
+                        st.s3_misses += 1;
+                    }
+                    "s3-put" => {
+                        st.s3_puts += 1;
+                        st.s3_put_bytes += bytes;
+                    }
+                    "s3-err" => {
+                        st.s3_errors += 1;
                     }
                     _ => {}
                 }
@@ -2277,15 +3959,136 @@ impl Store {
     }
 
     /// Prunes unit manifests by age / total size, then deletes the blobs no
-    /// remaining manifest refers to.
-    pub fn gc(&self, opts: &GcOpts) -> GcReport {
+    /// remaining manifest refers to, however new: it holds the store's lock
+    /// (see [`Store::write_lock`]), so none is a running build's yet. Waits
+    /// for the units being stored.
+    ///
+    /// Above `max_bytes`, final links ([`Manifest::final_link`]) go first,
+    /// least recently used first, then the other units, whole-program
+    /// objects and quarantined files in one least-recently-used order.
+    pub fn gc(&self, opts: &GcOpts) -> io::Result<GcReport> {
+        Ok(self.collect(opts, true)?.unwrap_or_default())
+    }
+
+    /// [`Store::gc`], or `None` at once while a build is storing a unit or
+    /// another `gc` runs.
+    pub fn try_gc(&self, opts: &GcOpts) -> io::Result<Option<GcReport>> {
+        self.collect(opts, false)
+    }
+
+    /// When the last automatic collection of this store started (`gc.auto`).
+    fn auto_gc_time(&self) -> Option<SystemTime> {
+        fs::symlink_metadata(self.root.join("gc.auto")).and_then(|md| md.modified()).ok()
+    }
+
+    /// Whether no automatic collection started within [`AUTO_GC_INTERVAL`]
+    /// (by the time of `gc.auto`). A time ahead of the clock does not count.
+    /// Never for a store not created yet: it has nothing to collect, and
+    /// gets no `gc.auto` to say so.
+    pub fn auto_gc_due(&self) -> bool {
+        if fs::symlink_metadata(&self.root).is_err_and(|e| e.kind() == io::ErrorKind::NotFound) {
+            return false;
+        }
+        self.auto_gc_time().and_then(|t| SystemTime::now().duration_since(t).ok()).is_none_or(|age| age >= AUTO_GC_INTERVAL)
+    }
+
+    /// Opens `gc.auto`, creating it if missing; `true` when this call did.
+    fn open_auto_gc_stamp(&self) -> io::Result<(fs::File, bool)> {
+        let (path, what) = (self.root.join("gc.auto"), "the store's gc.auto");
+        for _ in 0..3 {
+            match self.open_private_file(&path, Create::No, what) {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                opened => return opened.map(|file| (file, false)),
+            }
+            match self.open_private_file(&path, Create::New, what) {
+                // Created by another collection meanwhile: open that one.
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+                created => return created.map(|file| (file, true)),
+            }
+        }
+        Err(io::Error::new(io::ErrorKind::WouldBlock, "gc.auto was created and removed concurrently"))
+    }
+
+    /// What a build starts in the background with `store.max_size` set: at
+    /// most once per [`AUTO_GC_INTERVAL`], and when the store is above `max`,
+    /// collects it down to [`auto_gc_target`] without waiting for the lock.
+    pub fn auto_gc(&self, max: u64) -> io::Result<AutoGc> {
+        // Within any budget, and nothing to create the layout for.
+        if fs::symlink_metadata(&self.root).is_err_and(|e| e.kind() == io::ErrorKind::NotFound) {
+            return Ok(AutoGc::WithinBudget);
+        }
+        if !self.auto_gc_due() {
+            return Ok(AutoGc::NotDue);
+        }
+        // Held to the end: of two builds that found it due together, one
+        // collects and owns the time; the other leaves it alone. Checked
+        // again once held: the other may have stamped it meanwhile (one
+        // this call created has no time yet).
+        let (stamp, created) = self.open_auto_gc_stamp()?;
+        match stamp.try_lock() {
+            Ok(()) => {}
+            Err(fs::TryLockError::WouldBlock) => return Ok(AutoGc::NotDue),
+            Err(fs::TryLockError::Error(e)) => return Err(e),
+        }
+        if !created && !self.auto_gc_due() {
+            return Ok(AutoGc::NotDue);
+        }
+        // Stamped before the walk: builds that finish meanwhile start none.
+        stamp.set_modified(SystemTime::now())?;
+        if self.status().bytes() <= max {
+            return Ok(AutoGc::WithinBudget);
+        }
+        let opts = GcOpts { older_than: None, max_bytes: Some(auto_gc_target(max)), all: false };
+        match self.try_gc(&opts)? {
+            Some(_) => Ok(AutoGc::Collected),
+            None => {
+                // Due again, with a time every filesystem can record.
+                stamp.set_modified(SystemTime::now().checked_sub(AUTO_GC_INTERVAL).unwrap_or(UNIX_EPOCH))?;
+                Ok(AutoGc::Busy)
+            }
+        }
+    }
+
+    fn collect(&self, opts: &GcOpts, wait: bool) -> io::Result<Option<GcReport>> {
         let now = SystemTime::now();
         let mut report = GcReport::default();
-        // Never sweep through a `v1` that leads somewhere else.
-        if self.check_dirs(&self.root).is_err() {
-            return report;
+        // Never sweep through a `v2` that leads somewhere else.
+        self.check_dirs(&self.root)?;
+        if fs::symlink_metadata(&self.root).is_err_and(|e| e.kind() == io::ErrorKind::NotFound) {
+            // Reclaim any legacy `v1/` store even when `v2/` does not exist yet.
+            if (opts.all || opts.older_than.is_some())
+                && let Some(parent) = self.root.parent()
+            {
+                gc_legacy_v1(&parent.join(LEGACY_STORE_VERSION), now, opts, &mut report);
+            }
+            return Ok(Some(report));
         }
-        let mut kept = Vec::new();
+        let Some(_lock) = self.lock(true, wait)? else { return Ok(None) };
+        let unit_incr_path = |unit_path: &Path| -> Option<PathBuf> {
+            let k2 = unit_path.file_name()?.to_str()?;
+            let k1 = unit_path.parent()?.file_name()?.to_str()?;
+            (valid_blob_id(k1) && valid_blob_id(k2)).then(|| self.incr_path(k1, k2))
+        };
+        // The key a unit is stored under: its key record's name.
+        let unit_key = |unit_path: &Path| unit_path.parent()?.file_name()?.to_str().filter(|k1| valid_blob_id(k1)).map(str::to_owned);
+        let remove_unit_incr = |unit_path: &Path, report: &mut GcReport| {
+            if let Some(ip) = unit_incr_path(unit_path)
+                && let Ok(md) = fs::symlink_metadata(&ip)
+                && md.is_file()
+                && fs::remove_file(&ip).is_ok()
+            {
+                report.bytes_freed += md.len();
+            }
+        };
+        struct KeptUnit {
+            path: PathBuf,
+            mtime: SystemTime,
+            final_link: bool,
+            len: u64,
+            incr: Option<(PathBuf, u64)>,
+            blobs: Vec<String>,
+        }
+        let mut kept: Vec<KeptUnit> = Vec::new();
         for (path, len, mtime) in self.manifest_entries().filter_map(cache_file) {
             let age = now.duration_since(mtime).unwrap_or(Duration::ZERO);
             let expired = opts.all || opts.older_than.is_some_and(|limit| age >= limit);
@@ -2293,19 +4096,39 @@ impl Store {
             if expired && fs::remove_file(&path).is_ok() {
                 report.units_removed += 1;
                 report.bytes_freed += len;
+                remove_unit_incr(&path, &mut report);
                 continue;
             }
             if let Some(m) = read_manifest_text(&path).ok().and_then(|s| Manifest::parse(&s)) {
-                kept.push((path, mtime, len, m.into_blob_ids()));
+                let final_link = m.final_link;
+                let mut blobs = m.into_blob_ids();
+                let mut incr = None;
+                if let Some(ip) = unit_incr_path(&path)
+                    && let Ok(md) = fs::symlink_metadata(&ip)
+                    && md.is_file()
+                {
+                    let ilen = md.len();
+                    if let Some(inc) = read_manifest_text(&ip).ok().and_then(|s| IncrementalSession::parse(&s)) {
+                        blobs.extend(inc.into_blob_ids());
+                        report.bytes_left += ilen;
+                        incr = Some((ip, ilen));
+                    } else if fs::remove_file(&ip).is_ok() {
+                        report.bytes_freed += ilen;
+                    }
+                }
+                kept.push(KeptUnit { path, mtime, final_link, len, incr, blobs });
                 report.bytes_left += len;
             } else if fs::remove_file(&path).is_ok() {
                 report.units_removed += 1;
                 report.bytes_freed += len;
+                remove_unit_incr(&path, &mut report);
             } else {
                 report.bytes_left += len;
             }
         }
-        let mut lto = Vec::new();
+        // Whole-program objects (`true`), and quarantined files: evicted by
+        // age, and under `max_bytes` in the same LRU order as units.
+        let mut objects = Vec::new();
         for (path, len, mtime) in self.lto_objects().filter_map(cache_file) {
             let age = now.duration_since(mtime).unwrap_or(Duration::ZERO);
             if (opts.all || opts.older_than.is_some_and(|limit| age >= limit)) && fs::remove_file(&path).is_ok() {
@@ -2313,44 +4136,87 @@ impl Store {
                 report.bytes_freed += len;
             } else {
                 report.bytes_left += len;
-                lto.push((path, len, mtime));
+                objects.push((path, len, mtime, true));
+            }
+        }
+        // Quarantined entries are kept for inspection, as long as old units.
+        // (Never followed: one may be a link.)
+        for entry in root_entries(&self.quarantine_dir()) {
+            let path = entry.path();
+            let Ok(md) = fs::symlink_metadata(&path) else { continue };
+            let mtime = md.modified().unwrap_or(UNIX_EPOCH);
+            let len = if md.is_file() { md.len() } else { 0 };
+            if opts.all || opts.older_than.is_some_and(|limit| now.duration_since(mtime).unwrap_or(Duration::ZERO) >= limit) {
+                let removed = if md.is_dir() { fs::remove_dir_all(&path) } else { fs::remove_file(&path) };
+                if removed.is_ok() {
+                    report.bytes_freed += len;
+                    continue;
+                }
+            }
+            if md.is_file() {
+                report.bytes_left += len;
+                objects.push((path, len, mtime, false));
             }
         }
         if let Some(max) = opts.max_bytes {
-            // Evict units and whole-program objects in the same LRU order.
+            // Evict final links first, then the other units and whole-program
+            // objects in the same LRU order. A program a later build asks for
+            // again is linked from the libraries still stored.
             let mut refs: HashMap<String, (u64, u64)> = HashMap::new();
             let sizes: HashMap<String, u64> =
                 self.all_blobs().filter_map(|e| Some((e.file_name().into_string().ok()?, entry_size(&e)?))).collect();
-            for (_, _, _, blobs) in &kept {
-                for sha in blobs {
+            // A key record (`explain.rs`) is shared by the units of its key,
+            // like a blob: it goes with the last of them.
+            let mut records: HashMap<String, u64> = HashMap::new();
+            for record in self.key_entries() {
+                if let (Ok(k1), Some(len)) = (record.file_name().into_string(), record_size(&record)) {
+                    *records.entry(k1).or_default() += len;
+                }
+            }
+            let record_ref = |k1: &str| format!("keys/{k1}");
+            for unit in &kept {
+                for sha in &unit.blobs {
                     refs.entry(sha.clone()).or_insert((0, sizes.get(sha).copied().unwrap_or(0))).0 += 1;
+                }
+                if let Some(k1) = unit_key(&unit.path)
+                    && let Some(&len) = records.get(&k1)
+                {
+                    refs.entry(record_ref(&k1)).or_insert((0, len)).0 += 1;
                 }
             }
             let mut total = refs.values().map(|r| r.1).sum::<u64>() + report.bytes_left;
-            lto.sort_by_key(|entry| entry.2);
-            kept.sort_by_key(|entry| entry.1);
-            let mut objects = lto.into_iter().peekable();
+            objects.sort_by_key(|entry| entry.2);
+            kept.sort_by_key(|entry| (!entry.final_link, entry.mtime));
+            let mut objects = objects.into_iter().peekable();
             let mut units = std::mem::take(&mut kept).into_iter().peekable();
             while total > max {
-                if objects.peek().is_some_and(|object| units.peek().is_none_or(|unit| object.2 <= unit.1)) {
-                    let (path, len, _) = objects.next().unwrap();
+                if objects.peek().is_some_and(|object| units.peek().is_none_or(|unit| !unit.final_link && object.2 <= unit.mtime)) {
+                    let (path, len, _, is_object) = objects.next().unwrap();
                     if fs::remove_file(&path).is_ok() {
                         total -= len;
                         report.bytes_left -= len;
-                        report.blobs_removed += 1;
+                        report.blobs_removed += u64::from(is_object);
                         report.bytes_freed += len;
                     }
                     continue;
                 }
-                let Some((path, mtime, len, blobs)) = units.next() else { break };
-                if fs::remove_file(&path).is_err() {
-                    kept.push((path, mtime, len, blobs));
+                let Some(unit) = units.next() else { break };
+                if fs::remove_file(&unit.path).is_err() {
+                    kept.push(unit);
                     continue;
                 }
-                total -= len;
-                report.bytes_left -= len;
-                report.bytes_freed += len;
-                for sha in blobs {
+                total -= unit.len;
+                report.bytes_left -= unit.len;
+                report.bytes_freed += unit.len;
+                if let Some((ip, ilen)) = unit.incr
+                    && fs::remove_file(&ip).is_ok()
+                {
+                    total -= ilen;
+                    report.bytes_left -= ilen;
+                    report.bytes_freed += ilen;
+                }
+                let record = unit_key(&unit.path).map(|k1| record_ref(&k1)).filter(|id| refs.contains_key(id));
+                for sha in unit.blobs.into_iter().chain(record) {
                     let r = refs.get_mut(&sha).unwrap();
                     r.0 -= 1;
                     if r.0 == 0 {
@@ -2362,11 +4228,20 @@ impl Store {
             kept.extend(units);
         }
         report.units_kept = kept.len() as u64;
-        let live: std::collections::HashSet<&str> = kept.iter().flat_map(|(_, _, _, blobs)| blobs.iter().map(String::as_str)).collect();
-        for (path, len, mtime) in self.all_blobs().filter_map(cache_file) {
+        // Sweep any orphan `v2/incr/` records whose parent unit no longer exists.
+        let live_incr: std::collections::HashSet<&Path> = kept
+            .iter()
+            .filter_map(|u| u.incr.as_ref().map(|(p, _)| p.as_path()))
+            .collect();
+        for (path, len, _) in self.incr_entries().filter_map(cache_file) {
+            if !live_incr.contains(path.as_path()) && fs::remove_file(&path).is_ok() {
+                report.bytes_freed += len;
+            }
+        }
+        let live: std::collections::HashSet<&str> = kept.iter().flat_map(|u| u.blobs.iter().map(String::as_str)).collect();
+        for (path, len, _) in self.all_blobs().filter_map(cache_file) {
             let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-            let young = now.duration_since(mtime).unwrap_or(Duration::ZERO) < opts.blob_grace;
-            if live.contains(name) || (young && !opts.all) {
+            if live.contains(name) {
                 report.bytes_left += len;
                 continue;
             }
@@ -2381,12 +4256,30 @@ impl Store {
         for unit in shard_entries(&self.root.join("units")).filter(is_directory) {
             let _ = fs::remove_dir(unit.path());
         }
-        for entry in root_entries(&self.root.join("tmp")) {
-            let tmp = entry.path();
-            let old = fs::metadata(&tmp).and_then(|m| m.modified()).is_ok_and(|t| now.duration_since(t).unwrap_or(Duration::ZERO) >= opts.blob_grace);
-            if old || opts.all {
-                let _ = fs::remove_file(&tmp);
+        for unit in shard_entries(&self.root.join("incr")).filter(is_directory) {
+            let _ = fs::remove_dir(unit.path());
+        }
+        for shard in root_entries(&self.root.join("incr")).into_iter().filter(is_directory) {
+            let _ = fs::remove_dir(shard.path());
+        }
+        // A key record lives as long as a unit stored under its key.
+        let live_keys: std::collections::HashSet<String> = kept.iter().filter_map(|u| unit_key(&u.path)).collect();
+        for package in root_entries(&self.root.join("keys")).into_iter().filter(is_directory) {
+            for record in read_dir_entries(&package.path()) {
+                let name = record.file_name().into_string().unwrap_or_default();
+                let len = record_size(&record).unwrap_or(0);
+                if live_keys.contains(&name) {
+                    report.bytes_left += len;
+                } else if fs::remove_file(record.path()).is_ok() {
+                    report.bytes_freed += len;
+                } else {
+                    report.bytes_left += len;
+                }
             }
+            let _ = fs::remove_dir(package.path());
+        }
+        for entry in root_entries(&self.root.join("tmp")) {
+            let _ = fs::remove_file(entry.path());
         }
         // Clean up LTO hints and temporary files by age.
         for dir in root_entries(&self.lto_dir()).into_iter().filter(is_directory) {
@@ -2406,25 +4299,346 @@ impl Store {
             }
             let _ = fs::remove_dir(&dir);
         }
-        // Quarantined entries are kept for inspection, as long as old units.
-        for entry in root_entries(&self.quarantine_dir()) {
-            let path = entry.path();
-            let age = fs::symlink_metadata(&path).and_then(|m| m.modified()).map_or(Duration::ZERO, |t| now.duration_since(t).unwrap_or(Duration::ZERO));
-            if opts.all || opts.older_than.is_some_and(|limit| age >= limit) {
-                let len = fs::symlink_metadata(&path).map_or(0, |m| if m.is_file() { m.len() } else { 0 });
-                let removed = if entry.file_type().is_ok_and(|t| t.is_dir()) { fs::remove_dir_all(&path) } else { fs::remove_file(&path) };
-                if removed.is_ok() {
-                    report.bytes_freed += len;
-                }
-            }
-        }
+        self.sweep_inflight();
         if opts.all {
             let _ = fs::remove_dir(self.quarantine_dir());
+            let _ = fs::remove_dir(self.root.join("incr"));
             let _ = fs::remove_dir_all(self.root.join("llvm-only"));
             let _ = fs::remove_file(self.root.join("stats.log"));
         }
-        report
+        // Clean up legacy `v1` (SHA-256) store files when pruning by age or
+        // `--all`, touching only Forge's known `v1` layout and never following
+        // symbolic links or junctions.
+        if (opts.all || opts.older_than.is_some())
+            && let Some(parent) = self.root.parent()
+        {
+            gc_legacy_v1(&parent.join(LEGACY_STORE_VERSION), now, opts, &mut report);
+        }
+        Ok(Some(report))
     }
+}
+
+const LEGACY_V1_DIRS: &[&str] = &["blobs", "units", "tmp", "lto", "quarantine", "llvm-only", "eager"];
+const LEGACY_V1_MARKERS: &[&str] = &["blobs", "units"];
+const LEGACY_V1_STATS_LOG: &str = "stats.log";
+const MAX_LEGACY_DEPTH: usize = 16;
+
+#[cfg(unix)]
+fn gc_legacy_v1(legacy: &Path, now: SystemTime, opts: &GcOpts, report: &mut GcReport) {
+    use std::ffi::{CStr, CString};
+    use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd};
+    use std::os::unix::ffi::OsStrExt;
+
+    fn open_dir_nofollow(path: &Path) -> Option<OwnedFd> {
+        let cpath = CString::new(path.as_os_str().as_bytes()).ok()?;
+        let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+        // SAFETY: `cpath` is a valid NUL-terminated path.
+        let fd = unsafe { libc::open(cpath.as_ptr(), flags) };
+        if fd < 0 {
+            return None;
+        }
+        // SAFETY: `fd` is a newly opened valid file descriptor.
+        Some(unsafe { OwnedFd::from_raw_fd(fd) })
+    }
+
+    fn openat_dir_nofollow(dirfd: libc::c_int, name: &CStr) -> Option<OwnedFd> {
+        let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+        // SAFETY: `dirfd` is an open directory fd and `name` is NUL-terminated.
+        let fd = unsafe { libc::openat(dirfd, name.as_ptr(), flags) };
+        if fd < 0 {
+            return None;
+        }
+        // SAFETY: `fd` is a newly opened valid file descriptor.
+        Some(unsafe { OwnedFd::from_raw_fd(fd) })
+    }
+
+    fn fstatat_nofollow(dirfd: libc::c_int, name: &CStr) -> Option<libc::stat> {
+        let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
+        // SAFETY: `dirfd` is open, `name` is NUL-terminated, `st` is valid for writes.
+        let rc = unsafe { libc::fstatat(dirfd, name.as_ptr(), st.as_mut_ptr(), libc::AT_SYMLINK_NOFOLLOW) };
+        if rc != 0 {
+            return None;
+        }
+        // SAFETY: `fstatat` initialized `st` on success.
+        Some(unsafe { st.assume_init() })
+    }
+
+    fn stat_mtime(st: &libc::stat) -> Option<SystemTime> {
+        let secs = u64::try_from(st.st_mtime).ok()?;
+        let nanos = u32::try_from(st.st_mtime_nsec).ok()?;
+        Some(UNIX_EPOCH + Duration::new(secs, nanos))
+    }
+
+    fn stat_size(st: &libc::stat) -> u64 {
+        u64::try_from(st.st_size).unwrap_or(0)
+    }
+
+    fn is_expired(st: &libc::stat, now: SystemTime, opts: &GcOpts) -> bool {
+        if opts.all {
+            return true;
+        }
+        let Some(limit) = opts.older_than else { return false };
+        let age = stat_mtime(st)
+            .and_then(|t| now.duration_since(t).ok())
+            .unwrap_or(Duration::ZERO);
+        age >= limit
+    }
+
+    fn sweep_dirfd(fd: OwnedFd, now: SystemTime, opts: &GcOpts, depth: usize, report: &mut GcReport) {
+        if depth > MAX_LEGACY_DEPTH {
+            return;
+        }
+        let raw = fd.into_raw_fd();
+        // SAFETY: `raw` is a valid open directory fd; `fdopendir` takes ownership on success.
+        let dir = unsafe { libc::fdopendir(raw) };
+        if dir.is_null() {
+            // SAFETY: `fdopendir` failed, so we still own `raw` and must close it.
+            unsafe { libc::close(raw) };
+            return;
+        }
+        struct DirGuard(*mut libc::DIR);
+        impl Drop for DirGuard {
+            fn drop(&mut self) {
+                // SAFETY: `self.0` is a valid `DIR*` from `fdopendir`.
+                unsafe { libc::closedir(self.0) };
+            }
+        }
+        let guard = DirGuard(dir);
+        // SAFETY: `guard.0` is a valid `DIR*`.
+        let dfd = unsafe { libc::dirfd(guard.0) };
+        if dfd < 0 {
+            return;
+        }
+
+        // Collect entry names before mutating the directory.
+        let mut names = Vec::new();
+        loop {
+            // SAFETY: `guard.0` is a valid `DIR*` used exclusively on this thread.
+            let ent = unsafe { libc::readdir(guard.0) };
+            if ent.is_null() {
+                break;
+            }
+            // SAFETY: `d_name` is a NUL-terminated C string inside `dirent`.
+            let name = unsafe { CStr::from_ptr((*ent).d_name.as_ptr()) };
+            if matches!(name.to_bytes(), b"." | b"..") {
+                continue;
+            }
+            names.push(name.to_owned());
+        }
+
+        for name in names {
+            let Some(st) = fstatat_nofollow(dfd, &name) else { continue };
+            match st.st_mode & libc::S_IFMT {
+                libc::S_IFDIR => {
+                    if let Some(child_fd) = openat_dir_nofollow(dfd, &name) {
+                        sweep_dirfd(child_fd, now, opts, depth + 1, report);
+                        // Remove child directory only if empty; never follows symlinks.
+                        // SAFETY: `dfd` is open and `name` is NUL-terminated.
+                        unsafe { libc::unlinkat(dfd, name.as_ptr(), libc::AT_REMOVEDIR) };
+                    }
+                }
+                libc::S_IFREG => {
+                    if is_expired(&st, now, opts) {
+                        // SAFETY: `dfd` is open and `name` is NUL-terminated.
+                        if unsafe { libc::unlinkat(dfd, name.as_ptr(), 0) } == 0 {
+                            report.bytes_freed += stat_size(&st);
+                        }
+                    }
+                }
+                libc::S_IFLNK => {
+                    // Never follow symlinks; in `--all` mode unlink only the symlink itself.
+                    if opts.all {
+                        // SAFETY: `dfd` is open and `name` is NUL-terminated.
+                        unsafe { libc::unlinkat(dfd, name.as_ptr(), 0) };
+                    }
+                }
+                _ => {
+                    if opts.all {
+                        // SAFETY: `dfd` is open and `name` is NUL-terminated.
+                        unsafe { libc::unlinkat(dfd, name.as_ptr(), 0) };
+                    }
+                }
+            }
+        }
+    }
+
+    // Open `<root>/v1` without following a symlink; skip if missing, not a dir, or a symlink.
+    let Some(v1_fd) = open_dir_nofollow(legacy) else {
+        return;
+    };
+    let dfd = v1_fd.as_raw_fd();
+
+    // Only touch `<root>/v1` if it actually has Forge's `blobs/` or `units/` as a real directory.
+    let is_forge_v1 = LEGACY_V1_MARKERS.iter().any(|&marker| {
+        CString::new(marker)
+            .ok()
+            .and_then(|c| fstatat_nofollow(dfd, &c))
+            .is_some_and(|st| (st.st_mode & libc::S_IFMT) == libc::S_IFDIR)
+    });
+    if !is_forge_v1 {
+        return;
+    }
+
+    // Only operate on Forge's known `v1` subdirectories.
+    for &sub in LEGACY_V1_DIRS {
+        let Ok(name) = CString::new(sub) else { continue };
+        let Some(st) = fstatat_nofollow(dfd, &name) else { continue };
+        match st.st_mode & libc::S_IFMT {
+            libc::S_IFDIR => {
+                if let Some(child_fd) = openat_dir_nofollow(dfd, &name) {
+                    sweep_dirfd(child_fd, now, opts, 1, report);
+                    // SAFETY: `dfd` is open and `name` is NUL-terminated.
+                    unsafe { libc::unlinkat(dfd, name.as_ptr(), libc::AT_REMOVEDIR) };
+                }
+            }
+            libc::S_IFLNK if opts.all => {
+                // SAFETY: `dfd` is open and `name` is NUL-terminated.
+                unsafe { libc::unlinkat(dfd, name.as_ptr(), 0) };
+            }
+            _ => {}
+        }
+    }
+
+    // Clean Forge's `v1/stats.log` if present.
+    if let Ok(name) = CString::new(LEGACY_V1_STATS_LOG)
+        && let Some(st) = fstatat_nofollow(dfd, &name)
+    {
+        match st.st_mode & libc::S_IFMT {
+            libc::S_IFREG if is_expired(&st, now, opts) => {
+                // SAFETY: `dfd` is open and `name` is NUL-terminated.
+                if unsafe { libc::unlinkat(dfd, name.as_ptr(), 0) } == 0 {
+                    report.bytes_freed += stat_size(&st);
+                }
+            }
+            libc::S_IFLNK if opts.all => {
+                // SAFETY: `dfd` is open and `name` is NUL-terminated.
+                unsafe { libc::unlinkat(dfd, name.as_ptr(), 0) };
+            }
+            _ => {}
+        }
+    }
+
+    drop(v1_fd);
+    // Remove `<root>/v1` only if empty.
+    let _ = fs::remove_dir(legacy);
+}
+
+#[cfg(not(unix))]
+fn gc_legacy_v1(legacy: &Path, now: SystemTime, opts: &GcOpts, report: &mut GcReport) {
+    fn is_real_dir(path: &Path) -> bool {
+        fs::symlink_metadata(path).is_ok_and(|md| md.is_dir())
+    }
+
+    fn sum_regular_files(dir: &Path, depth: usize) -> u64 {
+        if depth > MAX_LEGACY_DEPTH || !is_real_dir(dir) {
+            return 0;
+        }
+        let mut total = 0u64;
+        for entry in read_dir_entries(dir) {
+            let Ok(ft) = entry.file_type() else { continue };
+            if ft.is_dir() {
+                total += sum_regular_files(&entry.path(), depth + 1);
+            } else if ft.is_file()
+                && let Ok(md) = fs::symlink_metadata(entry.path())
+                && md.is_file()
+            {
+                total += md.len();
+            }
+        }
+        total
+    }
+
+    fn sweep_aged(dir: &Path, now: SystemTime, limit: Duration, depth: usize, report: &mut GcReport) {
+        if depth > MAX_LEGACY_DEPTH || !is_real_dir(dir) {
+            return;
+        }
+        let entries = read_dir_entries(dir);
+        let mut all_expired_files = !entries.is_empty();
+        let mut shard_bytes = 0u64;
+        for entry in &entries {
+            let Ok(ft) = entry.file_type() else {
+                all_expired_files = false;
+                break;
+            };
+            if !ft.is_file() {
+                all_expired_files = false;
+                break;
+            }
+            let Ok(md) = fs::symlink_metadata(entry.path()) else {
+                all_expired_files = false;
+                break;
+            };
+            let age = md.modified().ok().and_then(|t| now.duration_since(t).ok()).unwrap_or(Duration::ZERO);
+            if !md.is_file() || age < limit {
+                all_expired_files = false;
+                break;
+            }
+            shard_bytes += md.len();
+        }
+        if all_expired_files && fs::remove_dir_all(dir).is_ok() {
+            report.bytes_freed += shard_bytes;
+            return;
+        }
+        for entry in entries {
+            let Ok(ft) = entry.file_type() else { continue };
+            let path = entry.path();
+            if ft.is_dir() {
+                sweep_aged(&path, now, limit, depth + 1, report);
+            } else if ft.is_file()
+                && let Ok(md) = fs::symlink_metadata(&path)
+                && md.is_file()
+            {
+                let age = md.modified().ok().and_then(|t| now.duration_since(t).ok()).unwrap_or(Duration::ZERO);
+                if age >= limit && fs::remove_file(&path).is_ok() {
+                    report.bytes_freed += md.len();
+                }
+            }
+        }
+        let _ = fs::remove_dir(dir);
+    }
+
+    if !is_real_dir(legacy) {
+        return;
+    }
+    if !LEGACY_V1_MARKERS.iter().any(|marker| is_real_dir(&legacy.join(marker))) {
+        return;
+    }
+
+    for &sub in LEGACY_V1_DIRS {
+        let sub_path = legacy.join(sub);
+        let Ok(md) = fs::symlink_metadata(&sub_path) else { continue };
+        if md.file_type().is_symlink() {
+            if opts.all {
+                let _ = fs::remove_file(&sub_path).or_else(|_| fs::remove_dir(&sub_path));
+            }
+            continue;
+        }
+        if !md.is_dir() {
+            continue;
+        }
+        if opts.all {
+            let bytes = sum_regular_files(&sub_path, 1);
+            if fs::remove_dir_all(&sub_path).is_ok() {
+                report.bytes_freed += bytes;
+            }
+        } else if let Some(limit) = opts.older_than {
+            sweep_aged(&sub_path, now, limit, 1, report);
+        }
+    }
+
+    let stats_path = legacy.join(LEGACY_V1_STATS_LOG);
+    if let Ok(md) = fs::symlink_metadata(&stats_path) {
+        if md.is_file() {
+            let age = md.modified().ok().and_then(|t| now.duration_since(t).ok()).unwrap_or(Duration::ZERO);
+            if (opts.all || opts.older_than.is_some_and(|limit| age >= limit)) && fs::remove_file(&stats_path).is_ok() {
+                report.bytes_freed += md.len();
+            }
+        } else if md.file_type().is_symlink() && opts.all {
+            let _ = fs::remove_file(&stats_path);
+        }
+    }
+
+    let _ = fs::remove_dir(legacy);
 }
 
 fn read_dir_entries(dir: &Path) -> Vec<fs::DirEntry> {
@@ -2466,6 +4680,13 @@ fn entry_size(entry: &fs::DirEntry) -> Option<u64> {
     md.is_file().then_some(md.len())
 }
 
+/// The size of a key record: a regular file. A link is never followed: it
+/// is not a record, whatever it points to.
+fn record_size(entry: &fs::DirEntry) -> Option<u64> {
+    let md = entry.metadata().ok()?;
+    md.is_file().then_some(md.len())
+}
+
 fn cache_file(entry: fs::DirEntry) -> Option<(PathBuf, u64, SystemTime)> {
     let path = entry.path();
     let md = fs::metadata(&path).ok()?;
@@ -2482,24 +4703,72 @@ pub fn forge_home() -> PathBuf {
 #[derive(Default, Debug)]
 pub struct Status {
     pub units: u64,
+    /// Unit manifests, and the incremental records stored with them.
     pub manifest_bytes: u64,
     pub blobs: u64,
     pub blob_bytes: u64,
+    /// What verification moved to `quarantine/` (see [`Store::quarantine`]).
+    pub quarantine_bytes: u64,
     pub hits: u64,
     pub hit_bytes_cloned: u64,
+    pub hit_bytes_hardlinked: u64,
     pub hit_bytes_copied: u64,
     pub hit_ms: u64,
     pub puts: u64,
     pub put_bytes_cloned: u64,
+    pub s3_hits: u64,
+    pub s3_hit_bytes: u64,
+    pub s3_misses: u64,
+    pub s3_puts: u64,
+    pub s3_put_bytes: u64,
+    pub s3_errors: u64,
+}
+
+impl Status {
+    /// What `gc --max-size` (and `store.max_size`) holds to its budget.
+    pub fn bytes(&self) -> u64 {
+        self.manifest_bytes + self.blob_bytes + self.quarantine_bytes
+    }
+}
+
+/// The least time between two automatic collections of a store (see
+/// [`Store::auto_gc`]): back-to-back builds (`forge build && forge test`)
+/// neither walk the store again nor take its lock from the next one.
+pub const AUTO_GC_INTERVAL: Duration = Duration::from_secs(5 * 60);
+
+/// What an automatic collection brings a store above `store.max_size` down
+/// to: 90% of it, so the builds that follow store their units without
+/// pushing it over again at once.
+pub fn auto_gc_target(max: u64) -> u64 {
+    max - max / 10
+}
+
+/// Whether [`Store::open_private_file`] creates the file.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Create {
+    No,
+    IfMissing,
+    /// Fails with `AlreadyExists` when it is there.
+    New,
+}
+
+/// What [`Store::auto_gc`] did.
+#[derive(Debug, PartialEq, Eq)]
+pub enum AutoGc {
+    /// One started less than [`AUTO_GC_INTERVAL`] ago.
+    NotDue,
+    /// The store is within `store.max_size`.
+    WithinBudget,
+    /// A build was storing a unit, or another `gc` ran: the next build tries again.
+    Busy,
+    /// Brought down to [`auto_gc_target`].
+    Collected,
 }
 
 pub struct GcOpts {
     pub older_than: Option<Duration>,
     pub max_bytes: Option<u64>,
     pub all: bool,
-    /// Unreferenced blobs younger than this are kept: a running build may
-    /// be about to write the manifest that refers to them.
-    pub blob_grace: Duration,
 }
 
 /// What [`Store::verify`] found.
@@ -2526,7 +4795,8 @@ pub struct GcReport {
     pub units_kept: u64,
     pub blobs_removed: u64,
     pub bytes_freed: u64,
-    /// Logical bytes in manifests, ordinary blobs and whole-program objects after collection.
+    /// Logical bytes in manifests, ordinary blobs, whole-program objects and
+    /// quarantined files after collection.
     pub bytes_left: u64,
 }
 
@@ -2564,13 +4834,14 @@ mod tests {
     fn put(store: &Store, dir: &Path, k1: &str, k2: &str, name: &str, content: &[u8]) -> Manifest {
         let file = dir.join(name);
         fs::write(&file, content).unwrap();
-        let sha = sha256::hex_of(content);
+        let sha = hash::hex_of(content);
         store.ingest_file(&file, &sha).unwrap();
         let m = Manifest {
             crate_name: name.to_string(),
             created: now_secs(),
             compile_ms: 12,
-            inputs: vec![("src/a b.rs".into(), sha256::hex_of(b"x"))],
+            final_link: false,
+            inputs: vec![("src/a b.rs".into(), hash::hex_of(b"x"))],
             env: vec![("A".into(), Some("tab\there\\n".into())), ("B".into(), None)],
             outputs: vec![Output { rel: name.to_string(), sha, size: content.len() as u64, exec: false }],
             depinfo: None,
@@ -2605,8 +4876,27 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    /// Only a final link's manifest carries the mark, so a library's reads as
+    /// it did before the mark, and one without it, as every older forge wrote
+    /// them, is a library, whatever it holds.
     #[test]
-    fn store_keys_and_blob_names_must_be_sha256_hex() {
+    fn only_final_links_are_marked_and_older_manifests_are_libraries() {
+        let (sha, stderr) = (hash::hex_of(b"program"), "c".repeat(64));
+        let older = format!(
+            "forge-manifest\t2\ncrate\tapp\ncreated\t7\nms\t12\nin\t{sha}\tsrc/main.rs\nout\t{sha}\t7\t1\tapp-0123\nstderr\t{stderr}\nstdout\t\nend\n"
+        );
+        let parsed = Manifest::parse(&older).unwrap();
+        assert!(!parsed.final_link);
+        assert_eq!(parsed.to_text(), older);
+        let marked = Manifest { final_link: true, ..parsed };
+        let text = marked.to_text();
+        assert_eq!(text, older.replace("ms\t12\n", "ms\t12\nfinal-link\n"));
+        assert_eq!(Manifest::parse(&text), Some(marked));
+        assert!(Manifest::parse(&text.replace("final-link\n", "final-link\t1\n")).is_none());
+    }
+
+    #[test]
+    fn store_keys_and_blob_names_must_be_blake3_hex() {
         let dir = test_dir("store-keys");
         let store = Store::open(&dir.join("store")).unwrap();
         let m = put(&store, &dir, &"a".repeat(64), &"b".repeat(64), "lib", b"bytes");
@@ -2624,7 +4914,7 @@ mod tests {
 
         // A file that no longer matches the hash it was ingested under (it
         // changed after hashing) is refused, not stored under that name.
-        let stale = sha256::hex_of(b"before");
+        let stale = hash::hex_of(b"before");
         fs::write(dir.join("changed"), b"after").unwrap();
         assert_eq!(store.ingest_file(&dir.join("changed"), &stale).unwrap_err().kind(), io::ErrorKind::InvalidData);
         assert!(!store.blob_path(&stale).exists());
@@ -2641,7 +4931,7 @@ mod tests {
         let root = dir.join("home/store");
         let store = Store::open(&root).unwrap();
         assert_eq!(mode(&dir), 0o755);
-        for d in [dir.join("home"), root.clone(), root.join("v1"), root.join("v1/blobs"), root.join("v1/units"), root.join("v1/tmp")] {
+        for d in [dir.join("home"), root.clone(), root.join("v2"), root.join("v2/blobs"), root.join("v2/units"), root.join("v2/tmp")] {
             assert_eq!(mode(&d), 0o700, "{}", d.display());
         }
         let m = put(&store, &dir, &"a".repeat(64), &"b".repeat(64), "lib", b"bytes");
@@ -2650,7 +4940,7 @@ mod tests {
         assert_eq!(mode(manifest.parent().unwrap()), 0o700);
         assert_eq!(mode(store.blob_path(&m.outputs[0].sha).parent().unwrap()), 0o700);
         store.log_stat("hit", 1, 1, Method::Copy);
-        assert_eq!(mode(&root.join("v1/stats.log")), 0o600);
+        assert_eq!(mode(&root.join("v2/stats.log")), 0o600);
         fs::remove_dir_all(dir).unwrap();
     }
 
@@ -2725,7 +5015,7 @@ mod tests {
         assert!(store.ingest_file(&dir.join("lib"), &sha).is_err());
         let before = fs::read_dir(&moved).unwrap().count();
         // A new blob whose shard is a link is not written through it.
-        let other_shard = store.blob_path(&sha256::hex_of(b"other")).parent().unwrap().to_path_buf();
+        let other_shard = store.blob_path(&hash::hex_of(b"other")).parent().unwrap().to_path_buf();
         if other_shard != shard {
             fs::create_dir(&other_shard).unwrap();
             let moved_other = relink(&other_shard, "other-shard");
@@ -2765,10 +5055,10 @@ mod tests {
         assert!(report.not_moved > 0, "{:?}", report.problems);
         assert!(stray.exists() && empty(&quarantine));
 
-        // `v1` itself.
+        // `v2` itself.
         let other_root = dir.join("store2");
         fs::create_dir(&other_root).unwrap();
-        symlink(&store.root, other_root.join("v1")).unwrap();
+        symlink(&store.root, other_root.join("v2")).unwrap();
         let linked = Store::new(&other_root);
         assert!(linked.read_blob(&sha).is_err());
         assert_eq!(linked.manifests(&k1).count(), 0);
@@ -2788,9 +5078,12 @@ mod tests {
         let sha = store.ingest_bytes(b"fifo test").unwrap();
         let blob = store.blob_path(&sha);
         fs::remove_file(&blob).unwrap();
-        let c = std::ffi::CString::new(blob.as_os_str().as_bytes()).unwrap();
-        // SAFETY: `c` is a valid NUL-terminated path.
-        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+        let lock = store.root.join("gc.lock");
+        for fifo in [&blob, &lock] {
+            let c = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
+            // SAFETY: `c` is a valid NUL-terminated path.
+            assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+        }
         let (tx, rx) = mpsc::channel();
         let (out, copy) = (dir.join("out"), dir.join("copy"));
         let worker = {
@@ -2801,17 +5094,21 @@ mod tests {
                 let staged = store.stage_output(&output, out, &mut Vec::new()).map(drop);
                 let opened = open_regular(&blob).map(drop);
                 let copied = copy_new(&blob, &copy).map(drop);
-                tx.send((staged.is_err(), opened.unwrap_err().kind(), copied.unwrap_err().kind())).unwrap();
+                let locked = store.write_lock().map(drop);
+                tx.send((staged.is_err(), opened.unwrap_err().kind(), copied.unwrap_err().kind(), locked.unwrap_err().kind())).unwrap();
             })
         };
         let result = rx.recv_timeout(Duration::from_secs(10));
         if result.is_err() {
             // Unblock the stuck open before failing.
-            let _ = std::os::unix::fs::OpenOptionsExt::custom_flags(fs::File::options().write(true), libc::O_NONBLOCK).open(&blob);
+            for fifo in [&blob, &lock] {
+                let _ = std::os::unix::fs::OpenOptionsExt::custom_flags(fs::File::options().write(true), libc::O_NONBLOCK).open(fifo);
+            }
             panic!("reading a FIFO in the store hung");
         }
         worker.join().unwrap();
-        assert_eq!(result.unwrap(), (true, io::ErrorKind::InvalidData, io::ErrorKind::InvalidData));
+        let invalid = io::ErrorKind::InvalidData;
+        assert_eq!(result.unwrap(), (true, invalid, invalid, invalid));
         assert!(!out.exists() && !copy.exists());
         fs::remove_dir_all(dir).unwrap();
     }
@@ -2858,7 +5155,7 @@ mod tests {
         let blob = store.blob_path(&bad.outputs[0].sha);
         fs::write(&blob, b"BAD OUTPUT").unwrap();
         let garbled = store.unit_dir(&"c".repeat(64)).join("3".repeat(64));
-        fs::write(&garbled, "forge-manifest\t1\nout\tnope\n").unwrap();
+        fs::write(&garbled, "forge-manifest\t2\nout\tnope\n").unwrap();
         let stray = store.root.join("blobs/zz");
         fs::create_dir_all(&stray).unwrap();
         let misplaced = store.blob_path(&good.outputs[0].sha).with_file_name("f".repeat(64));
@@ -2885,8 +5182,8 @@ mod tests {
         // The next build stores the unit again, and gc empties the quarantine.
         put(&store, &dir, &"b".repeat(64), &"2".repeat(64), "bad", b"bad output");
         assert_eq!(store.read_blob(&bad.outputs[0].sha).unwrap(), b"bad output");
-        let opts = GcOpts { older_than: None, max_bytes: None, all: true, blob_grace: Duration::ZERO };
-        store.gc(&opts);
+        let opts = GcOpts { older_than: None, max_bytes: None, all: true };
+        store.gc(&opts).unwrap();
         assert!(!store.quarantine_dir().exists());
         fs::remove_dir_all(dir).unwrap();
     }
@@ -2931,7 +5228,8 @@ mod tests {
         fs::create_dir_all(dest.parent().unwrap()).unwrap();
         fs::write(&dest, b"stale").unwrap();
         let before = SystemTime::now() - Duration::from_secs(2);
-        materialize(&store, &m.outputs[0].sha, &dest, true).unwrap();
+        let method = materialize(&store, &m.outputs[0].sha, &dest, true).unwrap();
+        assert_ne!(method, Method::Hardlink, "executable outputs are never hardlinked");
         assert_eq!(fs::read(&dest).unwrap(), b"compiled bytes");
         let md = fs::metadata(&dest).unwrap();
         assert!(md.modified().unwrap() >= before, "materialized files must look freshly built");
@@ -2954,9 +5252,11 @@ mod tests {
     fn restore_stamps_only_the_verified_staged_version() {
         let dir = test_dir("restore-staged-version");
         let store = Store::open(&dir.join("store")).unwrap();
-        let dest = dir.join("artifact");
+        // Use `.rmeta` so the staged file is always writable (copied/cloned) on
+        // every filesystem, allowing in-place tamper simulation.
+        let dest = dir.join("artifact.rmeta");
         let sha = store.ingest_bytes(b"original").unwrap();
-        let output = Output { rel: "artifact".into(), sha, size: 8, exec: false };
+        let output = Output { rel: "artifact.rmeta".into(), sha, size: 8, exec: false };
         let stage = || store.stage_output(&output, dest.clone(), &mut Vec::new()).unwrap();
 
         let staged = stage();
@@ -3083,7 +5383,7 @@ mod tests {
             assert_eq!(reader.read_replay(&m.stderr).unwrap(), b"warning\n");
         }
         assert_eq!(reader.status().blobs, 2);
-        assert!(fs::read_dir(root.join("v1/tmp")).unwrap().next().is_none());
+        assert!(fs::read_dir(root.join("v2/tmp")).unwrap().next().is_none());
         fs::remove_dir_all(dir).unwrap();
     }
 
@@ -3214,13 +5514,24 @@ mod tests {
         }
         assert_eq!(private_size(&shm_src), None);
 
-        // The store on tmpfs copies, stages and verifies without stray files.
+        // The store on tmpfs ingests by copy, hardlinks `.rlib` outputs on the
+        // same filesystem (0444 when non-root), and copies `.rmeta` and other
+        // artifacts (0644/0755) without stray files.
         let store = Store::open(&other.join("store")).unwrap();
-        let sha = sha256::hex_of(&bytes);
+        let sha = hash::hex_of(&bytes);
         assert_eq!(store.ingest_file(&shm_src, &sha).unwrap(), Method::Copy);
-        assert_eq!(materialize(&store, &sha, &other.join("restored"), false).unwrap(), Method::Copy);
-        assert_eq!(fs::read(other.join("restored")).unwrap(), bytes);
-        assert!(fs::read_dir(other.join("store/v1/tmp")).unwrap().next().is_none());
+        let expect_rlib = match link_mode() {
+            LinkMode::Hardlink => Method::Hardlink,
+            LinkMode::Auto if !running_as_root() => Method::Hardlink,
+            _ => Method::Copy,
+        };
+        assert_eq!(materialize(&store, &sha, &other.join("restored.rlib"), false).unwrap(), expect_rlib);
+        assert_eq!(fs::read(other.join("restored.rlib")).unwrap(), bytes);
+        assert_eq!(materialize(&store, &sha, &other.join("restored.rmeta"), false).unwrap(), Method::Copy);
+        assert_eq!(fs::read(other.join("restored.rmeta")).unwrap(), bytes);
+        assert_eq!(materialize(&store, &sha, &other.join("restored_bin"), true).unwrap(), Method::Copy);
+        assert_eq!(fs::read(other.join("restored_bin")).unwrap(), bytes);
+        assert!(fs::read_dir(other.join("store/v2/tmp")).unwrap().next().is_none());
         let _ = fs::remove_dir_all(&other);
         let _ = fs::remove_dir_all(&dir);
     }
@@ -3248,7 +5559,7 @@ mod tests {
         assert!(fs::symlink_metadata(&dst).is_err());
         assert_eq!(clone_or_copy(&src, &dst).unwrap(), Method::Copy);
         let store = Store::open(&dir.join("store")).unwrap();
-        let sha = sha256::hex_of(&bytes);
+        let sha = hash::hex_of(&bytes);
         assert_eq!(store.ingest_file(&src, &sha).unwrap(), Method::Copy);
         assert_eq!(store.ingest_file(&dst, &sha).unwrap(), Method::Copy);
         assert_eq!(materialize(&store, &sha, &dir.join("restored"), false).unwrap(), Method::Copy);
@@ -3306,7 +5617,7 @@ mod tests {
         let dir = test_dir("linux-reclone");
         let store = Store::open(&dir.join("store")).unwrap();
         let bytes = noise(256 * 1024, 6);
-        let sha = sha256::hex_of(&bytes);
+        let sha = hash::hex_of(&bytes);
         let [first, second, tagged, linked] = ["first", "second", "tagged", "linked"].map(|n| dir.join(n));
         for file in [&first, &second, &tagged, &linked] {
             fs::write(file, &bytes).unwrap();
@@ -3347,7 +5658,7 @@ mod tests {
         let before = ino(&linked);
         assert_eq!(store.ingest_file(&linked, &sha).unwrap(), Method::Copy);
         assert_eq!(ino(&linked), before);
-        assert!(fs::read_dir(dir.join("store/v1/tmp")).unwrap().next().is_none());
+        assert!(fs::read_dir(dir.join("store/v2/tmp")).unwrap().next().is_none());
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -3356,24 +5667,306 @@ mod tests {
     fn linux_stage_output_clones_and_sets_permissions() {
         let dir = test_dir("linux-stage");
         let store = Store::open(&dir.join("store")).unwrap();
-        let bytes = noise(256 * 1024, 7);
-        let sha = sha256::hex_of(&bytes);
-        let src = dir.join("built");
-        fs::write(&src, &bytes).unwrap();
-        store.ingest_file(&src, &sha).unwrap();
-        for (name, exec, mode) in [("bin", true, 0o755), ("lib.rlib", false, 0o644)] {
+        for (idx, (name, exec)) in [("bin", true), ("lib.rlib", false), ("lib.rmeta", false)].into_iter().enumerate() {
+            let bytes = noise(256 * 1024, 7 + idx as u64);
+            let sha = hash::hex_of(&bytes);
+            let src = dir.join(format!("built-{idx}"));
+            fs::write(&src, &bytes).unwrap();
+            store.ingest_file(&src, &sha).unwrap();
             let dest = dir.join("target").join(name);
             fs::create_dir_all(dest.parent().unwrap()).unwrap();
             let method = materialize(&store, &sha, &dest, exec).unwrap();
+            let is_rlib = name.ends_with(".rlib") && !exec;
+            let expect_hardlink = match link_mode() {
+                LinkMode::Hardlink => is_rlib,
+                LinkMode::Auto => is_rlib && !running_as_root(),
+                LinkMode::Copy => false,
+            };
             if let Some(clone) = expect_clone(&dir) {
-                assert_eq!(method, if clone { Method::Clone } else { Method::Copy });
+                let expected = if clone {
+                    Method::Clone
+                } else if expect_hardlink {
+                    Method::Hardlink
+                } else {
+                    Method::Copy
+                };
+                assert_eq!(method, expected, "{name}");
             }
             assert_eq!(fs::read(&dest).unwrap(), bytes);
-            assert_eq!(fs::metadata(&dest).unwrap().permissions().mode() & 0o777, mode);
+            let expected_mode = match (method, exec) {
+                (Method::Hardlink, _) => 0o444,
+                (_, true) => 0o755,
+                (_, false) => 0o644,
+            };
+            assert_eq!(fs::metadata(&dest).unwrap().permissions().mode() & 0o777, expected_mode, "{name}");
             if method == Method::Clone && fs_type(&dir) == BTRFS {
                 assert_eq!(private_size(&dest), Some(0));
             }
         }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hardlink_restore_allowlists_only_nonempty_rlibs_with_readonly_mode() {
+        const NAME: &str = "store::tests::hardlink_restore_allowlists_only_nonempty_rlibs_with_readonly_mode";
+        if std::env::var("FORGE_STORE_LINK_MODE").ok().as_deref() != Some("hardlink") {
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([NAME, "--exact", "--test-threads=1"])
+                .env("FORGE_STORE_LINK_MODE", "hardlink")
+                .env_remove("FORGE_STORE_NO_CLONE")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            assert!(out.status.success() && stdout.contains("1 passed"), "{stdout}{}", String::from_utf8_lossy(&out.stderr));
+            return;
+        }
+        let dir = test_dir("hardlink-restore");
+        let store = Store::open(&dir.join("store")).unwrap();
+        let target = dir.join("target/debug/deps");
+        fs::create_dir_all(&target).unwrap();
+
+        // 1. Non-exec `.rlib` -> 0444 hardlink sharing blob inode.
+        let rlib_bytes = b"rlib payload bytes for hardlink test";
+        let rlib_sha = store.ingest_bytes(rlib_bytes).unwrap();
+        let rlib_dest = target.join("libfoo.rlib");
+        assert_eq!(materialize(&store, &rlib_sha, &rlib_dest, false).unwrap(), Method::Hardlink);
+        let rlib_md = fs::symlink_metadata(&rlib_dest).unwrap();
+        let blob_md = fs::symlink_metadata(store.blob_path(&rlib_sha)).unwrap();
+        assert_eq!(rlib_md.ino(), blob_md.ino());
+        assert_eq!(rlib_md.nlink(), 2);
+        assert_eq!(rlib_md.permissions().mode() & 0o777, 0o444);
+        assert_eq!(blob_md.permissions().mode() & 0o777, 0o444);
+
+        // 2. Shared-blob guard (`nlink > 1`): `AllowSharedHardlink` shares the
+        //    `0444` inode across worktrees, while `ExclusiveHardlinkOnly` (used
+        //    when a unit does not write a fresh `.rmeta`) falls back to Copy.
+        let rlib_out = Output { rel: "libfoo.rlib".into(), sha: rlib_sha.clone(), size: rlib_bytes.len() as u64, exec: false };
+        let shared_dest = target.join("libfoo_wt3.rlib");
+        let (_, shared_method) = store
+            .stage_output_with_policy(&rlib_out, shared_dest.clone(), &mut Vec::new(), RestorePolicy::AllowSharedHardlink, None)
+            .unwrap()
+            .publish()
+            .unwrap();
+        assert_eq!(shared_method, Method::Hardlink);
+        assert_eq!(fs::symlink_metadata(&shared_dest).unwrap().nlink(), 3);
+
+        let excl_dest = target.join("libfoo_no_rmeta.rlib");
+        let (_, excl_method) = store
+            .stage_output_with_policy(&rlib_out, excl_dest.clone(), &mut Vec::new(), RestorePolicy::ExclusiveHardlinkOnly, None)
+            .unwrap()
+            .publish()
+            .unwrap();
+        assert_eq!(excl_method, Method::Copy);
+        assert_eq!(fs::symlink_metadata(&excl_dest).unwrap().nlink(), 1);
+        assert_eq!(fs::symlink_metadata(&excl_dest).unwrap().permissions().mode() & 0o777, 0o644);
+
+        // 3. Strict `.rlib`-only allowlist: binaries, shared libraries, staticlibs,
+        //    debug/IR/object files, `.rmeta`, `.d`, and exec `.rlib`s are NEVER hardlinked.
+        let non_rlib_cases = [
+            ("my_bin", true, 0o755),
+            ("build_script_build", true, 0o755),
+            ("libproc.so", true, 0o755),
+            ("libproc.dylib", true, 0o755),
+            ("proc.dll", false, 0o644),
+            ("libstatic.a", false, 0o644),
+            ("unit.dwo", false, 0o644),
+            ("unit.ll", false, 0o644),
+            ("unit.s", false, 0o644),
+            ("unit.bc", false, 0o644),
+            ("libfoo.rmeta", false, 0o644),
+            ("foo.d", false, 0o644),
+            ("native.o", false, 0o644),
+            ("exec_not_rlib.rlib", true, 0o755),
+        ];
+        for (name, exec, expected_mode) in non_rlib_cases {
+            let dest = target.join(name);
+            assert_eq!(materialize(&store, &rlib_sha, &dest, exec).unwrap(), Method::Copy, "{name}");
+            let md = fs::symlink_metadata(&dest).unwrap();
+            assert_eq!(md.nlink(), 1, "{name}");
+            assert_eq!(md.permissions().mode() & 0o777, expected_mode, "{name}");
+            assert_ne!(md.ino(), blob_md.ino(), "{name}");
+        }
+        // The shared `.rlib` blob's permissions remain untouched (`0444`).
+        assert_eq!(fs::symlink_metadata(store.blob_path(&rlib_sha)).unwrap().permissions().mode() & 0o777, 0o444);
+
+        // 4. Empty (`size == 0`) `.rlib` artifacts are NEVER hardlinked.
+        let empty_sha = store.ingest_bytes(b"").unwrap();
+        let empty_dest = target.join("empty.rlib");
+        assert_eq!(materialize(&store, &empty_sha, &empty_dest, false).unwrap(), Method::Copy);
+        assert_eq!(fs::symlink_metadata(&empty_dest).unwrap().nlink(), 1);
+        assert_eq!(fs::symlink_metadata(&empty_dest).unwrap().permissions().mode() & 0o777, 0o644);
+
+        // 5. `store.verify`, `store.gc`, and `rm -rf target` all work cleanly on `0444` blobs.
+        let report = store.verify(false);
+        assert!(report.problems.is_empty(), "{:?}", report.problems);
+        assert_eq!(report.blobs_ok, 2);
+        let gc = store.gc(&GcOpts { older_than: None, max_bytes: None, all: true }).unwrap();
+        assert_eq!(gc.blobs_removed, 2);
+        assert!(!store.blob_path(&rlib_sha).exists());
+        // Hardlinked targets remain intact after GC unlinks the store copy.
+        assert_eq!(fs::read(&rlib_dest).unwrap(), rlib_bytes);
+        assert_eq!(fs::read(&shared_dest).unwrap(), rlib_bytes);
+        fs::remove_dir_all(&target).unwrap();
+        assert!(!target.exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn concurrent_hardlink_restores_tolerate_shared_inode_ctime_updates() {
+        const NAME: &str = "store::tests::concurrent_hardlink_restores_tolerate_shared_inode_ctime_updates";
+        if std::env::var("FORGE_STORE_LINK_MODE").ok().as_deref() != Some("hardlink") {
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([NAME, "--exact", "--test-threads=1"])
+                .env("FORGE_STORE_LINK_MODE", "hardlink")
+                .env_remove("FORGE_STORE_NO_CLONE")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            assert!(out.status.success() && stdout.contains("1 passed"), "{stdout}{}", String::from_utf8_lossy(&out.stderr));
+            return;
+        }
+        let dir = test_dir("hardlink-concurrent");
+        let store = Store::open(&dir.join("store")).unwrap();
+        let target = dir.join("targets");
+        fs::create_dir_all(&target).unwrap();
+
+        // 1. Concurrent `AllowSharedHardlink` restores on a freshly ingested
+        //    blob (`nlink == 1`, `0600`) must all succeed via hardlink without
+        //    failing `same_file_version` when peer links advance `st_ctime`.
+        let threads = 8;
+        for round in 0..16 {
+            let mut payload = vec![(round as u8).wrapping_mul(37); 512 * 1024 + round];
+            payload[0] = round as u8;
+            let sha = store.ingest_bytes(&payload).unwrap();
+            let output = Output { rel: format!("libshared_{round}.rlib"), sha: sha.clone(), size: payload.len() as u64, exec: false };
+            let barrier = std::sync::Barrier::new(threads);
+            let results: Vec<Method> = std::thread::scope(|s| {
+                let mut handles = Vec::with_capacity(threads);
+                for t in 0..threads {
+                    let barrier = &barrier;
+                    let store = &store;
+                    let output = &output;
+                    let dest = target.join(format!("r{round}_wt{t}.rlib"));
+                    handles.push(s.spawn(move || {
+                        barrier.wait();
+                        let staged = store
+                            .stage_output_with_policy(output, dest, &mut Vec::new(), RestorePolicy::AllowSharedHardlink, None)
+                            .unwrap();
+                        let (_, method, _) = staged.publish_with_metadata().unwrap();
+                        method
+                    }));
+                }
+                handles.into_iter().map(|h| h.join().unwrap()).collect()
+            });
+            assert!(results.iter().all(|&m| m == Method::Hardlink), "round {round}: expected all hardlinks, got {results:?}");
+            let blob_md = fs::symlink_metadata(store.blob_path(&sha)).unwrap();
+            assert_eq!(blob_md.nlink(), (threads + 1) as u64);
+            assert_eq!(blob_md.permissions().mode() & 0o777, 0o444);
+        }
+
+        // 2. Concurrent `ExclusiveHardlinkOnly` restores on a fresh blob must
+        //    allow at most one hardlink and cleanly copy-fallback the rest.
+        let excl_threads = 4;
+        for round in 0..8 {
+            let payload = vec![0xA0u8.wrapping_add(round as u8); 64 * 1024 + round];
+            let sha = store.ingest_bytes(&payload).unwrap();
+            let output = Output { rel: format!("libexcl_{round}.rlib"), sha: sha.clone(), size: payload.len() as u64, exec: false };
+            let barrier = std::sync::Barrier::new(excl_threads);
+            let results: Vec<Method> = std::thread::scope(|s| {
+                let mut handles = Vec::with_capacity(excl_threads);
+                for t in 0..excl_threads {
+                    let barrier = &barrier;
+                    let store = &store;
+                    let output = &output;
+                    let dest = target.join(format!("e{round}_wt{t}.rlib"));
+                    handles.push(s.spawn(move || {
+                        barrier.wait();
+                        let staged = store
+                            .stage_output_with_policy(output, dest, &mut Vec::new(), RestorePolicy::ExclusiveHardlinkOnly, None)
+                            .unwrap();
+                        let (_, method, _) = staged.publish_with_metadata().unwrap();
+                        method
+                    }));
+                }
+                handles.into_iter().map(|h| h.join().unwrap()).collect()
+            });
+            let hardlinks = results.iter().filter(|&&m| m == Method::Hardlink).count();
+            let copies = results.iter().filter(|&&m| m == Method::Copy).count();
+            assert_eq!(hardlinks, 1, "round {round}: expected exactly 1 exclusive hardlink, got {results:?}");
+            assert_eq!(copies, excl_threads - 1, "round {round}: expected remaining copies, got {results:?}");
+            assert_eq!(fs::symlink_metadata(store.blob_path(&sha)).unwrap().nlink(), 2);
+        }
+
+        // 3. Publication still rejects tampering (e.g. swapping a staged hardlink
+        //    or making it writable) before rename.
+        let payload = b"readonly hardlink tamper check";
+        let sha = store.ingest_bytes(payload).unwrap();
+        let output = Output { rel: "libtamper.rlib".into(), sha, size: payload.len() as u64, exec: false };
+        let dest = target.join("libtamper.rlib");
+        let staged = store
+            .stage_output_with_policy(&output, dest.clone(), &mut Vec::new(), RestorePolicy::AllowSharedHardlink, None)
+            .unwrap();
+        assert_eq!(staged.method, Method::Hardlink);
+        fs::remove_file(&staged.tmp).unwrap();
+        fs::write(&staged.tmp, b"replaced payload").unwrap();
+        assert_eq!(staged.publish_with_metadata().unwrap_err().kind(), io::ErrorKind::InvalidData);
+        assert!(!dest.exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reflink_cache_does_not_cache_per_file_einval() {
+        assert!(reflink_cache::is_unsupported_error(&io::Error::from_raw_os_error(libc::EOPNOTSUPP)));
+        assert!(reflink_cache::is_unsupported_error(&io::Error::from_raw_os_error(libc::ENOSYS)));
+        assert!(!reflink_cache::is_unsupported_error(&io::Error::from_raw_os_error(libc::EINVAL)));
+        assert!(!reflink_cache::is_unsupported_error(&io::Error::from_raw_os_error(libc::EEXIST)));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn link_mode_copy_forces_single_pass_copy_and_rejects_corrupted_blob() {
+        const NAME: &str = "store::tests::link_mode_copy_forces_single_pass_copy_and_rejects_corrupted_blob";
+        if std::env::var("FORGE_STORE_LINK_MODE").ok().as_deref() != Some("copy") {
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([NAME, "--exact", "--test-threads=1"])
+                .env("FORGE_STORE_LINK_MODE", "copy")
+                .env_remove("FORGE_STORE_NO_CLONE")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            assert!(out.status.success() && stdout.contains("1 passed"), "{stdout}{}", String::from_utf8_lossy(&out.stderr));
+            return;
+        }
+        let dir = test_dir("link-mode-copy");
+        let store = Store::open(&dir.join("store")).unwrap();
+        let bytes = vec![0x5Au8; 256 * 1024 + 17];
+        let sha = store.ingest_bytes(&bytes).unwrap();
+        let dest = dir.join("target/libbig.rlib");
+        fs::create_dir_all(dest.parent().unwrap()).unwrap();
+        let before = SystemTime::now() - Duration::from_secs(2);
+        assert_eq!(materialize(&store, &sha, &dest, false).unwrap(), Method::Copy);
+        let md = fs::symlink_metadata(&dest).unwrap();
+        assert_eq!(md.nlink(), 1);
+        assert_eq!(md.permissions().mode() & 0o777, 0o644);
+        assert!(md.modified().unwrap() >= before);
+        assert_eq!(fs::read(&dest).unwrap(), bytes);
+
+        // Corrupt one byte in the middle of the multi-chunk blob and verify
+        // single-pass copy rejects it without overwriting `dest` or leaking temps.
+        let mut corrupted = bytes.clone();
+        corrupted[130_000] ^= 0xFF;
+        fs::write(store.blob_path(&sha), &corrupted).unwrap();
+        let output = Output { rel: "libbig.rlib".into(), sha: sha.clone(), size: bytes.len() as u64, exec: false };
+        assert_eq!(
+            store.stage_output(&output, dest.clone(), &mut Vec::new()).err().map(|e| e.kind()),
+            Some(io::ErrorKind::InvalidData)
+        );
+        assert_eq!(fs::read(&dest).unwrap(), bytes);
+        assert_eq!(fs::read_dir(dest.parent().unwrap()).unwrap().count(), 1, "no temp sibling left behind");
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -3383,7 +5976,7 @@ mod tests {
         let dir = test_dir("reclone");
         let store = Store::open(&dir.join("store")).unwrap();
         let bytes = vec![b'a'; 64 * 1024];
-        let sha = sha256::hex_of(&bytes);
+        let sha = hash::hex_of(&bytes);
         let first = dir.join("first");
         let second = dir.join("second");
         fs::write(&first, &bytes).unwrap();
@@ -3439,19 +6032,243 @@ mod tests {
     }
 
     #[test]
-    fn reusing_a_blob_refreshes_its_time() {
-        let dir = test_dir("reuse-touch");
-        let store = Store::open(&dir.join("store")).unwrap();
-        let first = put(&store, &dir, &"a".repeat(64), &"1".repeat(64), "first", b"same output");
-        let blob = store.blob_path(&first.outputs[0].sha);
-        let ancient = SystemTime::now() - Duration::from_secs(90 * 86400);
-        fs::File::options().write(true).open(&blob).unwrap().set_modified(ancient).unwrap();
-        // Another output with the same bytes shares the blob: a concurrent
-        // `gc` must see it as just used, not 90 days old.
-        fs::write(dir.join("second"), b"same output").unwrap();
-        store.ingest_file(&dir.join("second"), &first.outputs[0].sha).unwrap();
-        let age = SystemTime::now().duration_since(fs::metadata(&blob).unwrap().modified().unwrap()).unwrap_or_default();
-        assert!(age < Duration::from_secs(86400), "blob still looks {age:?} old");
+    fn ingest_hashed_file_publishes_and_heals_damaged_blobs() {
+        let dir = test_dir("ingest-hashed");
+        let mut store = Store::open(&dir.join("store")).unwrap();
+        store.verify_reads = false;
+        let payload = b"compiled artifact bytes".to_vec();
+        let hashed = HashedBytes::new(payload.clone());
+        let src = dir.join("out.rlib");
+        fs::write(&src, &payload).unwrap();
+
+        // First ingest stores the bytes.
+        store.ingest_hashed_file(&src, &hashed).unwrap();
+        let blob = store.blob_path(hashed.sha());
+        assert_eq!(store.read_blob(hashed.sha()).unwrap(), payload);
+
+        // Truncated blob is always detected by size mismatch and healed.
+        fs::write(&blob, b"short").unwrap();
+        store.ingest_hashed_file(&src, &hashed).unwrap();
+        assert_eq!(store.read_blob(hashed.sha()).unwrap(), payload);
+
+        // Same-size corruption: a failed read sets `saw_invalid_data`, so the
+        // fallback recompile re-verifies and heals the blob even with verify_reads off.
+        fs::write(&blob, b"COMPILED ARTIFACT BYTES").unwrap();
+        assert_eq!(store.read_blob(hashed.sha()).unwrap_err().kind(), io::ErrorKind::InvalidData);
+        assert!(blob.exists(), "verify_reads=false leaves the blob for rebuild to replace");
+        store.ingest_hashed_file(&src, &hashed).unwrap();
+        assert_eq!(store.read_blob(hashed.sha()).unwrap(), payload);
+
+        // With verify_reads=true (FORGE_STORE_VERIFY=1), same-size corruption is
+        // healed on ingest even without a prior read failure on this Store instance.
+        let mut strict = Store::open(&dir.join("store")).unwrap();
+        strict.verify_reads = true;
+        fs::write(&blob, b"COMPILED ARTIFACT BYTES").unwrap();
+        strict.ingest_hashed_file(&src, &hashed).unwrap();
+        assert_eq!(strict.read_blob(hashed.sha()).unwrap(), payload);
+
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn gc_reclaims_legacy_v1_directory_safely() {
+        let dir = test_dir("gc-legacy-v1");
+        let root = dir.join("store");
+        let store = Store::open(&root).unwrap();
+        let old_blob = root.join("v1/blobs/ab/old");
+        let fresh_blob = root.join("v1/blobs/cd/fresh");
+        let old_unit = root.join("v1/units/ef/key1/key2");
+        let old_stats = root.join("v1/stats.log");
+        fs::create_dir_all(old_blob.parent().unwrap()).unwrap();
+        fs::create_dir_all(fresh_blob.parent().unwrap()).unwrap();
+        fs::create_dir_all(old_unit.parent().unwrap()).unwrap();
+        fs::write(&old_blob, b"ancient legacy bytes").unwrap();
+        fs::write(&fresh_blob, b"recent legacy bytes").unwrap();
+        fs::write(&old_unit, b"old manifest").unwrap();
+        fs::write(&old_stats, b"hit 1\n").unwrap();
+        let ancient = SystemTime::now() - Duration::from_secs(60 * 86400);
+        for p in [&old_blob, &old_unit, &old_stats] {
+            fs::File::options().write(true).open(p).unwrap().set_modified(ancient).unwrap();
+        }
+
+        let aged = store.gc(&GcOpts {
+            older_than: Some(Duration::from_secs(30 * 86400)),
+            max_bytes: None,
+            all: false,
+        }).unwrap();
+        assert!(!old_blob.exists(), "expired legacy v1 blob should be removed");
+        assert!(!old_unit.exists(), "expired legacy v1 unit should be removed");
+        assert!(!old_stats.exists(), "expired legacy v1 stats.log should be removed");
+        assert!(fresh_blob.exists(), "recent legacy v1 file should remain until aged out or --all");
+        let expected_aged = (b"ancient legacy bytes".len() + b"old manifest".len() + b"hit 1\n".len()) as u64;
+        assert_eq!(aged.bytes_freed, expected_aged);
+
+        let all = store.gc(&GcOpts {
+            older_than: None,
+            max_bytes: None,
+            all: true,
+        }).unwrap();
+        assert!(!root.join("v1").exists(), "empty legacy v1 directory should be removed on --all");
+        assert_eq!(all.bytes_freed, b"recent legacy bytes".len() as u64);
+
+        // Also works when `v2/` has not been created yet (e.g. `Store::new`).
+        let legacy_only = dir.join("legacy-only");
+        let legacy_blob = legacy_only.join("v1/blobs/ab/old");
+        fs::create_dir_all(legacy_blob.parent().unwrap()).unwrap();
+        fs::write(&legacy_blob, b"legacy only bytes").unwrap();
+        let r = Store::new(&legacy_only).gc(&GcOpts { older_than: None, max_bytes: None, all: true }).unwrap();
+        assert_eq!(r.bytes_freed, b"legacy only bytes".len() as u64);
+        assert!(!legacy_only.join("v1").exists());
+        assert!(!legacy_only.join("v2").exists());
+
+        // Nonexistent store returns an empty report without creating anything.
+        let missing = dir.join("missing");
+        let empty = Store::new(&missing).gc(&GcOpts { older_than: None, max_bytes: None, all: true }).unwrap();
+        assert_eq!((empty.units_removed, empty.blobs_removed, empty.bytes_freed), (0, 0, 0));
+        assert!(!missing.exists());
+
+        // A non-directory `v2` fails cleanly.
+        let bad_v2 = dir.join("bad-v2");
+        fs::create_dir_all(&bad_v2).unwrap();
+        fs::write(bad_v2.join("v2"), b"not a dir").unwrap();
+        assert!(Store::new(&bad_v2).gc(&GcOpts { older_than: None, max_bytes: None, all: false }).is_err());
+
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn gc_preserves_unrelated_files_under_v1() {
+        let dir = test_dir("gc-legacy-v1-unrelated");
+        let root = dir.join("store");
+        let store = Store::open(&root).unwrap();
+        let ancient = SystemTime::now() - Duration::from_secs(60 * 86400);
+
+        // 1. A user-owned `<root>/v1/` with no Forge `blobs/` or `units/` is never touched.
+        let note = root.join("v1/notes/deep/important.txt");
+        fs::create_dir_all(note.parent().unwrap()).unwrap();
+        fs::write(&note, b"do not delete").unwrap();
+        fs::File::options().write(true).open(&note).unwrap().set_modified(ancient).unwrap();
+
+        let aged = store.gc(&GcOpts {
+            older_than: Some(Duration::from_secs(30 * 86400)),
+            max_bytes: None,
+            all: false,
+        }).unwrap();
+        assert!(note.exists(), "unrelated v1/ file must survive default 30-day gc");
+        assert_eq!(aged.bytes_freed, 0);
+
+        let all = store.gc(&GcOpts {
+            older_than: None,
+            max_bytes: None,
+            all: true,
+        }).unwrap();
+        assert!(note.exists(), "unrelated v1/ file must survive gc --all");
+        assert_eq!(all.bytes_freed, 0);
+
+        // 2. Even when `<root>/v1/` IS a Forge v1 store (`v1/blobs/` exists),
+        // unknown directories/files under `v1/` are still preserved while Forge's
+        // own `v1/blobs/` is cleaned.
+        let old_blob = root.join("v1/blobs/ab/old");
+        let fresh_blob = root.join("v1/blobs/cd/fresh");
+        fs::create_dir_all(old_blob.parent().unwrap()).unwrap();
+        fs::create_dir_all(fresh_blob.parent().unwrap()).unwrap();
+        fs::write(&old_blob, b"forge old blob").unwrap();
+        fs::write(&fresh_blob, b"forge fresh blob").unwrap();
+        fs::File::options().write(true).open(&old_blob).unwrap().set_modified(ancient).unwrap();
+
+        let aged2 = store.gc(&GcOpts {
+            older_than: Some(Duration::from_secs(30 * 86400)),
+            max_bytes: None,
+            all: false,
+        }).unwrap();
+        assert!(!old_blob.exists(), "expired Forge v1 blob should be removed");
+        assert!(fresh_blob.exists(), "fresh Forge v1 blob should remain");
+        assert!(note.exists(), "unknown v1/notes/deep/important.txt must survive 30-day gc");
+        assert_eq!(aged2.bytes_freed, b"forge old blob".len() as u64);
+
+        let all2 = store.gc(&GcOpts {
+            older_than: None,
+            max_bytes: None,
+            all: true,
+        }).unwrap();
+        assert!(!root.join("v1/blobs").exists(), "Forge v1/blobs should be removed on --all");
+        assert!(note.exists(), "unknown v1/notes/deep/important.txt must survive gc --all");
+        assert_eq!(fs::read(&note).unwrap(), b"do not delete");
+        assert_eq!(all2.bytes_freed, b"forge fresh blob".len() as u64);
+
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn gc_never_follows_symlinks_in_legacy_v1() {
+        let dir = test_dir("gc-legacy-v1-symlinks");
+        let root = dir.join("store");
+        let store = Store::open(&root).unwrap();
+        let ancient = SystemTime::now() - Duration::from_secs(60 * 86400);
+
+        // 1. Symlinked `<root>/v1 -> outside` (even with `outside/blobs/...`).
+        let outside_v1 = dir.join("outside-v1");
+        let victim1 = outside_v1.join("blobs/ab/keep");
+        fs::create_dir_all(victim1.parent().unwrap()).unwrap();
+        fs::write(&victim1, b"precious-v1").unwrap();
+        fs::File::options().write(true).open(&victim1).unwrap().set_modified(ancient).unwrap();
+        std::os::unix::fs::symlink(&outside_v1, root.join("v1")).unwrap();
+
+        store.gc(&GcOpts {
+            older_than: Some(Duration::from_secs(30 * 86400)),
+            max_bytes: None,
+            all: false,
+        }).unwrap();
+        assert!(victim1.exists(), "30-day gc must never follow a symlinked v1");
+        store.gc(&GcOpts {
+            older_than: None,
+            max_bytes: None,
+            all: true,
+        }).unwrap();
+        assert!(victim1.exists(), "gc --all must never follow a symlinked v1");
+        fs::remove_file(root.join("v1")).unwrap();
+
+        // 2. Real `<root>/v1` with symlinked `<root>/v1/blobs -> outside` and no `v1/units`.
+        let outside_blobs = dir.join("outside-blobs");
+        let victim2 = outside_blobs.join("ab/keep");
+        fs::create_dir_all(victim2.parent().unwrap()).unwrap();
+        fs::write(&victim2, b"precious-blobs").unwrap();
+        fs::File::options().write(true).open(&victim2).unwrap().set_modified(ancient).unwrap();
+        fs::create_dir_all(root.join("v1")).unwrap();
+        std::os::unix::fs::symlink(&outside_blobs, root.join("v1/blobs")).unwrap();
+
+        store.gc(&GcOpts {
+            older_than: None,
+            max_bytes: None,
+            all: true,
+        }).unwrap();
+        assert!(victim2.exists(), "gc must never treat symlinked v1/blobs as a Forge store");
+        fs::remove_file(root.join("v1/blobs")).unwrap();
+
+        // 3. Real Forge `<root>/v1/blobs` containing a symlinked shard `v1/blobs/ab -> outside`.
+        let outside_shard = dir.join("outside-shard");
+        let victim3 = outside_shard.join("keep");
+        fs::create_dir_all(&outside_shard).unwrap();
+        fs::write(&victim3, b"precious-shard").unwrap();
+        fs::File::options().write(true).open(&victim3).unwrap().set_modified(ancient).unwrap();
+        fs::create_dir_all(root.join("v1/blobs")).unwrap();
+        std::os::unix::fs::symlink(&outside_shard, root.join("v1/blobs/ab")).unwrap();
+
+        store.gc(&GcOpts {
+            older_than: Some(Duration::from_secs(30 * 86400)),
+            max_bytes: None,
+            all: false,
+        }).unwrap();
+        assert!(victim3.exists(), "30-day gc must never descend into symlinked v1/blobs/ab");
+        store.gc(&GcOpts {
+            older_than: None,
+            max_bytes: None,
+            all: true,
+        }).unwrap();
+        assert!(victim3.exists(), "gc --all must never delete files through symlinked v1/blobs/ab");
+        assert_eq!(fs::read(&victim3).unwrap(), b"precious-shard");
+
         fs::remove_dir_all(dir).unwrap();
     }
 
@@ -3467,8 +6284,8 @@ mod tests {
             let path = store.unit_dir(&k.repeat(64)).join((if k == "a" { "1" } else { "3" }).repeat(64));
             fs::File::options().write(true).open(path).unwrap().set_modified(ancient).unwrap();
         }
-        let opts = GcOpts { older_than: Some(Duration::from_secs(30 * 86400)), max_bytes: None, all: false, blob_grace: Duration::ZERO };
-        let r = store.gc(&opts);
+        let opts = GcOpts { older_than: Some(Duration::from_secs(30 * 86400)), max_bytes: None, all: false };
+        let r = store.gc(&opts).unwrap();
         assert_eq!((r.units_removed, r.units_kept), (2, 1));
         assert_eq!(r.blobs_removed, 1, "only the blob no live unit refers to");
         assert!(store.read_blob(&old.outputs[0].sha).is_err());
@@ -3477,26 +6294,214 @@ mod tests {
         assert!(store.manifests(&"a".repeat(64)).next().is_none());
         assert_eq!(store.manifests(&"b".repeat(64)).count(), 1);
         // Nothing to do the second time.
-        let r = store.gc(&opts);
+        let r = store.gc(&opts).unwrap();
         assert_eq!((r.units_removed, r.blobs_removed), (0, 0));
         // A size limit evicts least recently used units first.
         put(&store, &dir, &"d".repeat(64), &"4".repeat(64), "big", &[7u8; 4096]);
         store.touch(&store.unit_dir(&"d".repeat(64)).join("4".repeat(64)));
         let budget = 4096 + 8 + fs::metadata(store.unit_dir(&"d".repeat(64)).join("4".repeat(64))).unwrap().len();
-        let r = store.gc(&GcOpts { older_than: None, max_bytes: Some(budget), all: false, blob_grace: Duration::ZERO });
+        let r = store.gc(&GcOpts { older_than: None, max_bytes: Some(budget), all: false }).unwrap();
         assert_eq!((r.units_removed, r.units_kept), (1, 1));
         assert!(store.read_blob(&new.outputs[0].sha).is_err());
-        // The grace period protects blobs a running build has not linked yet.
+        // A file no unit names goes however new it is.
         let orphan = store.ingest_bytes(b"orphan").unwrap();
-        let r = store.gc(&GcOpts { older_than: None, max_bytes: None, all: false, blob_grace: Duration::from_secs(3600) });
-        assert_eq!(r.blobs_removed, 0);
+        let r = store.gc(&GcOpts { older_than: None, max_bytes: None, all: false }).unwrap();
+        assert_eq!(r.blobs_removed, 1);
         let status = store.status();
-        assert_eq!(r.bytes_left, status.manifest_bytes + status.blob_bytes);
-        assert!(store.read_blob(&orphan).is_ok());
-        let r = store.gc(&GcOpts { older_than: None, max_bytes: None, all: true, blob_grace: Duration::ZERO });
+        assert_eq!(r.bytes_left, status.bytes());
+        assert!(store.read_blob(&orphan).is_err());
+        let r = store.gc(&GcOpts { older_than: None, max_bytes: None, all: true }).unwrap();
         assert_eq!(r.units_kept, 0);
         assert_eq!(r.bytes_left, 0);
         assert_eq!(store.status().blobs, 0);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// `max_size` bounds what `verify` quarantined too: quarantined files go
+    /// in the units' LRU order, and a quarantined link is not followed.
+    #[cfg(unix)]
+    #[test]
+    fn quarantine_shares_the_size_budget() {
+        let dir = test_dir("gc-quarantine");
+        let store = Store::open(&dir.join("store")).unwrap();
+        let (old, new) = ("a".repeat(64), "b".repeat(64));
+        put(&store, &dir, &old, &"1".repeat(64), "old", &[1; 300]);
+        put(&store, &dir, &new, &"2".repeat(64), "new", &[2; 300]);
+        fs::create_dir_all(store.quarantine_dir()).unwrap();
+        let quarantined = store.quarantine_dir().join("blob.1");
+        fs::write(&quarantined, [0; 500]).unwrap();
+        let outside = dir.join("outside");
+        fs::write(&outside, [0; 10_000]).unwrap();
+        std::os::unix::fs::symlink(&outside, store.quarantine_dir().join("link.2")).unwrap();
+        let now = SystemTime::now();
+        let (old_unit, new_unit) = (store.unit_dir(&old).join("1".repeat(64)), store.unit_dir(&new).join("2".repeat(64)));
+        for (path, seconds_ago) in [(&quarantined, 30), (&old_unit, 20), (&new_unit, 10)] {
+            fs::File::options().write(true).open(path).unwrap().set_modified(now - Duration::from_secs(seconds_ago)).unwrap();
+        }
+        let manifests = fs::metadata(&old_unit).unwrap().len() + fs::metadata(&new_unit).unwrap().len();
+        let st = store.status();
+        assert_eq!((st.manifest_bytes, st.quarantine_bytes), (manifests, 500));
+        assert_eq!(st.bytes(), manifests + 300 + 300 + 8 + 500);
+
+        // Under the budget, all of it is counted as left.
+        let r = store.gc(&GcOpts { older_than: None, max_bytes: None, all: false }).unwrap();
+        assert_eq!(r.bytes_left, st.bytes());
+
+        // The newest unit fits; the quarantined file, older, goes first (not
+        // counted as a blob), then the old unit and its output.
+        let budget = fs::metadata(&new_unit).unwrap().len() + 300 + 8;
+        let r = store.gc(&GcOpts { older_than: None, max_bytes: Some(budget), all: false }).unwrap();
+        assert_eq!((r.units_removed, r.units_kept, r.blobs_removed, r.bytes_left), (1, 1, 1, budget));
+        assert_eq!(store.status().bytes(), budget);
+        assert!(!quarantined.exists() && outside.exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn key_records_live_as_long_as_their_units() {
+        let dir = test_dir("key-records");
+        let store = Store::open(&dir.join("store")).unwrap();
+        let (live, gone) = ("a".repeat(64), "b".repeat(64));
+        put(&store, &dir, &live, &"1".repeat(64), "live", b"live output");
+        store.write_key_record("serde", &live, "live record").unwrap();
+        store.write_key_record("serde", &gone, "orphan record").unwrap();
+        store.write_key_record("syn", &gone, "other package").unwrap();
+        assert!(store.write_key_record("serde", "../escape", "x").is_err());
+        let texts = |package| store.key_records(package, 10).into_iter().map(|(_, _, text)| text).collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(texts("serde"), ["live record".to_owned(), "orphan record".to_owned()].into());
+        assert_eq!(store.key_records("serde", 1).len(), 1);
+        // A record is not a manifest: `verify` does not see them, and
+        // `status` counts their bytes, not units.
+        assert_eq!((store.status().units, store.verify(true).problems.len()), (1, 0));
+        // `gc` drops the records of units that are gone, and the packages
+        // left without any.
+        let keep = GcOpts { older_than: None, max_bytes: None, all: false };
+        store.gc(&keep).unwrap();
+        assert_eq!(texts("serde"), ["live record".to_owned()].into());
+        assert!(texts("syn").is_empty() && !store.keys_dir("syn").exists());
+        store.gc(&GcOpts { all: true, ..keep }).unwrap();
+        assert!(texts("serde").is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Under `store.max_size`, key records count like the rest of the
+    /// store, quarantined files included: the collection after builds
+    /// reaches its target by evicting units with their records, in the same
+    /// LRU order as quarantined files, and leaves no record without its unit.
+    #[test]
+    fn key_records_count_toward_the_collection_after_builds() {
+        let dir = test_dir("gc-auto-keys");
+        let store = Store::open(&dir.join("store")).unwrap();
+        let now = SystemTime::now();
+        let age = |path: &Path, minutes: u64| fs::File::options().write(true).open(path).unwrap().set_modified(now - Duration::from_secs(60 * minutes)).unwrap();
+        // Unit `n`, last used `100 - n` minutes ago, its record most of its size.
+        let units: Vec<PathBuf> = (0..10u64)
+            .map(|n| {
+                let k1 = format!("{n:064x}");
+                put(&store, &dir, &k1, &"1".repeat(64), &format!("unit{n}"), &[n as u8; 100]);
+                store.write_key_record("serde", &k1, &"r".repeat(2000)).unwrap();
+                let manifest = store.unit_dir(&k1).join("1".repeat(64));
+                age(&manifest, 100 - n);
+                manifest
+            })
+            .collect();
+        // Older than every unit: the first to go.
+        fs::create_dir_all(store.quarantine_dir()).unwrap();
+        let quarantined = store.quarantine_dir().join("damaged");
+        fs::write(&quarantined, [0; 500]).unwrap();
+        age(&quarantined, 200);
+        let st = store.status();
+        assert_eq!((st.units, st.quarantine_bytes), (10, 500));
+        assert!(st.manifest_bytes > 10 * 2000);
+
+        let max = st.bytes() - 1;
+        let target = auto_gc_target(max);
+        assert_eq!(store.auto_gc(max).unwrap(), AutoGc::Collected);
+        let after = store.status().bytes();
+        assert!(after <= target, "{after} bytes left over a target of {target}");
+        assert!(!quarantined.exists());
+        let gone = units.iter().take_while(|m| !m.exists()).count();
+        assert!(gone > 0 && units[gone..].iter().all(|m| m.exists()), "evicted out of LRU order");
+        let mut recorded: Vec<String> = store.key_records("serde", usize::MAX).into_iter().map(|(k1, _, _)| k1).collect();
+        recorded.sort();
+        let stored: Vec<String> = (gone as u64..10).map(|n| format!("{n:064x}")).collect();
+        assert_eq!(recorded, stored);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A key record is a regular file in directories of the store: a link
+    /// or a directory in its place, or a linked directory on its way, is
+    /// no record, and a link is neither followed nor counted.
+    #[cfg(unix)]
+    #[test]
+    fn key_records_are_files_in_the_store_never_links() {
+        let dir = test_dir("key-record-links");
+        let store = Store::open(&dir.join("store")).unwrap();
+        let (file, link, folder) = ("a".repeat(64), "b".repeat(64), "c".repeat(64));
+        assert!(!store.has_key_record("serde", &file));
+        store.write_key_record("serde", &file, "record").unwrap();
+        assert!(store.has_key_record("serde", &file));
+        assert!(!store.has_key_record("serde", "../escape"));
+        let outside = dir.join("outside");
+        fs::write(&outside, [0; 10_000]).unwrap();
+        std::os::unix::fs::symlink(&outside, store.keys_dir("serde").join(&link)).unwrap();
+        fs::create_dir(store.keys_dir("serde").join(&folder)).unwrap();
+        assert!(!store.has_key_record("serde", &link) && !store.has_key_record("serde", &folder));
+        assert_eq!(store.status().manifest_bytes, "record".len() as u64);
+        // A package directory that is a link: nothing in it is a record.
+        std::os::unix::fs::symlink(store.keys_dir("serde"), store.keys_dir("syn")).unwrap();
+        assert!(!store.has_key_record("syn", &file));
+        assert!(store.key_records("syn", 10).is_empty());
+        // `gc` removes the link (no unit is stored under its name), not what
+        // it points to.
+        store.gc(&GcOpts { older_than: None, max_bytes: None, all: false }).unwrap();
+        assert!(outside.exists() && !store.keys_dir("serde").join(&link).exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Key records count in `status` and `gc --max-size` like the manifests
+    /// they describe: shared by the units of their key, like a blob, a
+    /// record goes with the last of them, and the budget holds for all.
+    #[test]
+    fn key_records_share_the_size_budget_with_their_units() {
+        let dir = test_dir("gc-keys");
+        let store = Store::open(&dir.join("store")).unwrap();
+        let (old, new) = ("a".repeat(64), "b".repeat(64));
+        let units = [(&old, "1".repeat(64), 1u8, 30), (&old, "2".repeat(64), 2, 20), (&new, "3".repeat(64), 3, 10)];
+        let now = SystemTime::now();
+        let mut manifest = Vec::new();
+        for (k1, k2, byte, seconds_ago) in &units {
+            put(&store, &dir, k1, k2, &format!("out{byte}"), &[*byte; 300]);
+            let path = store.unit_dir(k1).join(k2);
+            fs::File::options().write(true).open(&path).unwrap().set_modified(now - Duration::from_secs(*seconds_ago)).unwrap();
+            manifest.push(fs::metadata(&path).unwrap().len());
+        }
+        store.write_key_record("serde", &old, &"o".repeat(1000)).unwrap();
+        store.write_key_record("serde", &new, &"n".repeat(1000)).unwrap();
+        let st = store.status();
+        assert_eq!(st.manifest_bytes, manifest.iter().sum::<u64>() + 2000);
+        // Three outputs, and the diagnostics all of them share.
+        assert_eq!(st.blob_bytes, 3 * 300 + 8);
+        let total = st.manifest_bytes + st.blob_bytes;
+
+        // Within the budget, all of it is left.
+        let r = store.gc(&GcOpts { older_than: None, max_bytes: None, all: false }).unwrap();
+        assert_eq!(r.bytes_left, total);
+
+        // The oldest unit goes alone: the other unit of its key keeps the record.
+        let budget = total - manifest[0] - 300;
+        let r = store.gc(&GcOpts { older_than: None, max_bytes: Some(budget), all: false }).unwrap();
+        assert_eq!((r.units_removed, r.units_kept, r.bytes_left), (1, 2, budget));
+        assert_eq!(store.key_records("serde", 10).len(), 2);
+
+        // The last unit of a key takes its record along.
+        let budget = manifest[2] + 1000 + 300 + 8;
+        let r = store.gc(&GcOpts { older_than: None, max_bytes: Some(budget), all: false }).unwrap();
+        assert_eq!((r.units_removed, r.units_kept, r.bytes_left), (1, 1, budget));
+        let st = store.status();
+        assert_eq!(st.manifest_bytes + st.blob_bytes, budget);
+        let left = store.key_records("serde", 10).into_iter().map(|(k1, _, _)| k1).collect::<Vec<_>>();
+        assert_eq!(left, [new]);
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -3523,8 +6528,8 @@ mod tests {
         // Status includes objects and ordinary blobs, including diagnostics.
         assert_eq!(store.status().blob_bytes, 64 + 8 + 150 + 12 + 40);
         let budget = 112 + fs::metadata(&unit_path).unwrap().len();
-        let mut opts = GcOpts { older_than: None, max_bytes: Some(budget), all: false, blob_grace: Duration::ZERO };
-        let report = store.gc(&opts);
+        let mut opts = GcOpts { older_than: None, max_bytes: Some(budget), all: false };
+        let report = store.gc(&opts).unwrap();
         assert_eq!((report.units_removed, report.blobs_removed, report.bytes_freed), (0, 2, 162));
         assert_eq!(report.bytes_left, budget);
         assert!(store.read_blob(&unit.outputs[0].sha).is_ok());
@@ -3533,7 +6538,7 @@ mod tests {
         assert_eq!(store.status().blob_bytes, 112);
 
         opts.max_bytes = Some(40);
-        let report = store.gc(&opts);
+        let report = store.gc(&opts).unwrap();
         assert_eq!((report.units_removed, report.blobs_removed), (1, 2));
         assert_eq!(report.bytes_left, 40);
         assert_eq!(store.status().blob_bytes, 40);
@@ -3541,12 +6546,488 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    /// `forge store gc --max-size 8G` before each build: each run evicts
+    /// units, and the files only they named, minutes old, used to stay
+    /// outside the size budget (47 GB left over an 8 GB cap).
+    #[test]
+    fn max_size_also_bounds_files_earlier_evictions_left() {
+        let dir = test_dir("gc-max-size-orphans");
+        let store = Store::open(&dir.join("store")).unwrap();
+        let evicted = put(&store, &dir, &"a".repeat(64), &"1".repeat(64), "evicted", &[1; 4096]);
+        put(&store, &dir, &"b".repeat(64), &"2".repeat(64), "kept", &[2; 64]);
+        fs::remove_file(store.unit_dir(&"a".repeat(64)).join("1".repeat(64))).unwrap();
+        let live = store.status();
+        let budget = 64 + 8 + live.manifest_bytes;
+        assert!(live.bytes() > budget);
+
+        let r = store.gc(&GcOpts { older_than: None, max_bytes: Some(budget), all: false }).unwrap();
+        assert_eq!((r.units_removed, r.units_kept, r.blobs_removed, r.bytes_freed), (0, 1, 1, 4096));
+        assert_eq!(r.bytes_left, budget);
+        let after = store.status();
+        assert_eq!(after.bytes(), budget);
+        assert!(store.read_blob(&evicted.outputs[0].sha).is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Above `--max-size`, binaries and test harnesses go before the
+    /// libraries builds reuse, however recently each was used, and each
+    /// group goes least recently used first, the libraries with whole-program
+    /// objects and quarantined files. A manifest without the mark (as older
+    /// forge wrote them) is a library.
+    #[test]
+    fn max_size_evicts_final_links_before_libraries() {
+        let dir = test_dir("gc-final-links-first");
+        let store = Store::open(&dir.join("store")).unwrap();
+        let k2 = "1".repeat(64);
+        let unit = |k1: &str| store.unit_dir(&k1.repeat(64)).join(&k2);
+        let final_link = |k1: &str, name: &str, content: &[u8]| {
+            let mut m = put(&store, &dir, &k1.repeat(64), &k2, name, content);
+            m.final_link = true;
+            store.write_manifest(&k1.repeat(64), &k2, &m).unwrap();
+            m
+        };
+        let older_blob = store.ingest_bytes(&[3; 300]).unwrap();
+        let stderr = store.ingest_bytes(b"warning\n").unwrap();
+        let older = format!("forge-manifest\t2\ncrate\tolder\ncreated\t1\nms\t5\nout\t{older_blob}\t300\t0\tlibolder.rlib\nstderr\t{stderr}\nstdout\t\nend\n");
+        store.write_file(&unit("a"), older.as_bytes()).unwrap();
+        put(&store, &dir, &"b".repeat(64), &k2, "lib", &[4; 200]);
+        let bin = final_link("c", "bin", &[5; 1000]);
+        let test = final_link("d", "test", &[6; 700]);
+        let objects = store.lto_dir().join("deps-key");
+        fs::create_dir_all(&objects).unwrap();
+        let object = objects.join("whole.o");
+        fs::write(&object, [0; 30]).unwrap();
+        fs::create_dir_all(store.quarantine_dir()).unwrap();
+        let quarantined = store.quarantine_dir().join("blob.1");
+        fs::write(&quarantined, [0; 40]).unwrap();
+        let now = SystemTime::now();
+        for (path, seconds_ago) in [(quarantined.clone(), 300), (object.clone(), 200), (unit("a"), 100), (unit("b"), 50), (unit("c"), 40), (unit("d"), 10)] {
+            fs::File::options().write(true).open(path).unwrap().set_modified(now - Duration::from_secs(seconds_ago)).unwrap();
+        }
+        let size = |path: PathBuf| fs::metadata(path).unwrap().len();
+        let on_disk = || store.status().bytes();
+        let gc = |max| store.gc(&GcOpts { older_than: None, max_bytes: Some(max), all: false }).unwrap();
+        let alive = |k1: &str| unit(k1).exists();
+        let total = on_disk();
+        let libraries = size(unit("a")) + 300 + size(unit("b")) + 200 + 8 + 30 + 40;
+        assert_eq!(total, libraries + size(unit("c")) + 1000 + size(unit("d")) + 700);
+
+        // One byte over: the least recently used final link goes, though
+        // both libraries, the object and the quarantined file are older.
+        let bin_bytes = size(unit("c")) + 1000;
+        let r = gc(total - 1);
+        assert_eq!((r.units_removed, r.blobs_removed, r.bytes_left), (1, 1, total - bin_bytes));
+        assert!(!alive("c") && alive("d") && alive("a") && alive("b") && object.exists() && quarantined.exists());
+        assert!(store.read_blob(&bin.outputs[0].sha).is_err());
+        // Down to the libraries: the other final link goes, though used
+        // more recently than any of them.
+        let r = gc(libraries);
+        assert_eq!((r.units_removed, r.blobs_removed, r.bytes_left), (1, 1, libraries));
+        assert!(!alive("d") && alive("a") && alive("b") && object.exists() && quarantined.exists());
+        assert!(store.read_blob(&test.outputs[0].sha).is_err());
+        assert_eq!(on_disk(), libraries);
+        // Then libraries, whole-program objects and quarantined files in one
+        // LRU order: the quarantined file (not a store file), the object,
+        // then the unmarked library, older than the other.
+        let r = gc(libraries - 1);
+        assert_eq!((r.units_removed, r.blobs_removed, r.bytes_left), (0, 0, libraries - 40));
+        assert!(!quarantined.exists() && object.exists());
+        let r = gc(libraries - 41);
+        assert_eq!((r.units_removed, r.blobs_removed, r.bytes_left), (0, 1, libraries - 70));
+        assert!(!object.exists() && alive("a") && alive("b"));
+        let older_bytes = size(unit("a")) + 300;
+        let r = gc(libraries - 71);
+        assert_eq!((r.units_removed, r.blobs_removed, r.bytes_left), (1, 1, libraries - 70 - older_bytes));
+        assert!(!alive("a") && alive("b"));
+        assert!(store.read_blob(&older_blob).is_err() && store.read_blob(&stderr).is_ok());
+        assert_eq!(on_disk(), r.bytes_left);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A final link evicted for `--max-size` takes its incremental session
+    /// record and files with it; a library's stays with the library.
+    #[test]
+    fn max_size_evicts_a_final_link_s_incremental_session_with_it() {
+        let dir = test_dir("gc-final-link-incr");
+        let store = Store::open(&dir.join("store")).unwrap();
+        let (lib_k1, bin_k1, k2) = ("a".repeat(64), "b".repeat(64), "1".repeat(64));
+        let session = |name: &str, bytes: &[u8]| IncrementalSession {
+            crate_dir: format!("{name}-1abc"),
+            session_dir: "s-1000-2000-abcdef".into(),
+            files: vec![IncrementalFile { name: "dep-graph.bin".into(), sha: store.ingest_bytes(bytes).unwrap(), size: bytes.len() as u64 }],
+        };
+        put(&store, &dir, &lib_k1, &k2, "lib", &[1; 100]);
+        let lib_session = session("lib", &[2; 100]);
+        store.write_incremental(&lib_k1, &k2, &lib_session).unwrap();
+        let mut bin = put(&store, &dir, &bin_k1, &k2, "bin", &[3; 100]);
+        bin.final_link = true;
+        store.write_manifest(&bin_k1, &k2, &bin).unwrap();
+        let bin_session = session("bin", &[4; 500]);
+        store.write_incremental(&bin_k1, &k2, &bin_session).unwrap();
+        // The library is the least recently used.
+        let now = SystemTime::now();
+        for (k1, seconds_ago) in [(&lib_k1, 100), (&bin_k1, 10)] {
+            fs::File::options().write(true).open(store.unit_dir(k1).join(&k2)).unwrap()
+                .set_modified(now - Duration::from_secs(seconds_ago)).unwrap();
+        }
+        let on_disk = || {
+            let status = store.status();
+            status.manifest_bytes + status.blob_bytes
+        };
+        let total = on_disk();
+
+        let r = store.gc(&GcOpts { older_than: None, max_bytes: Some(total - 1), all: false }).unwrap();
+        assert_eq!((r.units_removed, r.units_kept, r.blobs_removed), (1, 1, 2));
+        assert!(!store.unit_dir(&bin_k1).join(&k2).exists() && !store.incr_path(&bin_k1, &k2).exists());
+        assert!(store.read_blob(&bin_session.files[0].sha).is_err());
+        assert_eq!(store.read_incremental(&lib_k1, &k2), Some(lib_session.clone()));
+        assert!(store.read_blob(&lib_session.files[0].sha).is_ok());
+        assert_eq!(on_disk(), r.bytes_left);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn gc_waits_for_a_unit_being_stored() {
+        let dir = test_dir("gc-write-lock");
+        let root = dir.join("store");
+        let store = Store::open(&root).unwrap();
+        let lock = store.write_lock().unwrap().unwrap();
+        let sha = store.ingest_bytes(b"output of a running build").unwrap();
+        let (done, finished) = std::sync::mpsc::channel();
+        let gc = std::thread::spawn(move || {
+            let r = Store::new(&root).gc(&GcOpts { older_than: None, max_bytes: Some(0), all: false }).unwrap();
+            done.send(()).unwrap();
+            r
+        });
+        assert!(finished.recv_timeout(Duration::from_millis(300)).is_err(), "gc ran while a unit was being stored");
+        let m = Manifest {
+            crate_name: "unit".into(),
+            outputs: vec![Output { rel: "lib".into(), sha: sha.clone(), size: 25, exec: false }],
+            stderr: store.ingest_replay(b"").unwrap(),
+            ..Manifest::default()
+        };
+        store.write_manifest(&"a".repeat(64), &"1".repeat(64), &m).unwrap();
+        drop(lock);
+        // The unit is complete when gc looks: a whole unit to evict, never a
+        // manifest whose file is gone.
+        let r = gc.join().unwrap();
+        assert_eq!((r.units_removed, r.blobs_removed), (1, 1));
+        assert!(store.manifests(&"a".repeat(64)).next().is_none());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// What a build stores and what `store.max_size` collects in the
+    /// background never wait for each other: whoever comes second gives up.
+    #[test]
+    fn writers_and_try_gc_never_wait_for_each_other() {
+        let dir = test_dir("gc-try-lock");
+        let store = Store::open(&dir.join("store")).unwrap();
+        put(&store, &dir, &"a".repeat(64), &"1".repeat(64), "unit", &[1; 4096]);
+        let opts = GcOpts { older_than: None, max_bytes: Some(0), all: false };
+        let quick = |started: std::time::Instant| assert!(started.elapsed() < Duration::from_secs(2), "waited {:?}", started.elapsed());
+
+        let writer = store.write_lock().unwrap().expect("no gc runs");
+        let started = std::time::Instant::now();
+        assert!(store.try_gc(&opts).unwrap().is_none(), "collected while a unit was being stored");
+        quick(started);
+        assert_eq!(store.manifests(&"a".repeat(64)).count(), 1);
+        assert!(store.write_lock().unwrap().is_some(), "writers share the lock");
+        drop(writer);
+
+        let gc = store.lock(true, true).unwrap().unwrap();
+        let started = std::time::Instant::now();
+        assert!(store.write_lock().unwrap().is_none(), "a writer got the lock during a gc");
+        assert!(store.try_gc(&opts).unwrap().is_none(), "two collections at once");
+        quick(started);
+        drop(gc);
+
+        let r = store.try_gc(&opts).unwrap().expect("nobody holds the lock");
+        assert_eq!((r.units_removed, r.bytes_left), (1, 0));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Builds storing units while `store.max_size` collections run: every
+    /// unit left is whole, and the store ends within its budget.
+    #[test]
+    fn collections_during_writes_leave_only_complete_units() {
+        let dir = test_dir("gc-concurrent");
+        let root = dir.join("store");
+        Store::open(&root).unwrap();
+        let budget = 64 * 1024;
+        let stop = std::sync::Arc::new(AtomicBool::new(false));
+        let writers: Vec<_> = (0..4u64)
+            .map(|w| {
+                let (root, dir) = (root.clone(), dir.clone());
+                std::thread::spawn(move || {
+                    let store = Store::new(&root);
+                    let (mut stored, mut skipped) = (0u32, 0u32);
+                    for i in 0..u64::MAX {
+                        if stored == 30 {
+                            break;
+                        }
+                        // The wrapper's order: lock, files, manifest, unlock.
+                        let Some(_lock) = store.write_lock().unwrap() else {
+                            skipped += 1;
+                            std::thread::yield_now();
+                            continue;
+                        };
+                        let content: Vec<u8> = (0..4096 + i).map(|b| (b * 31 + w * 7 + i) as u8).collect();
+                        let file = dir.join(format!("out-{w}-{i}"));
+                        fs::write(&file, &content).unwrap();
+                        let sha = hash::hex_of(&content);
+                        store.ingest_file(&file, &sha).unwrap();
+                        let m = Manifest {
+                            crate_name: format!("c{w}"),
+                            outputs: vec![Output { rel: format!("lib{w}-{i}.rlib"), sha, size: content.len() as u64, exec: false }],
+                            stderr: store.ingest_replay(b"").unwrap(),
+                            ..Manifest::default()
+                        };
+                        let key = |n: u64| format!("{:064x}", n);
+                        store.write_manifest(&key(w * 1000 + i + 1), &key(1), &m).unwrap();
+                        stored += 1;
+                    }
+                    (stored, skipped)
+                })
+            })
+            .collect();
+        let collector = {
+            let (root, stop) = (root.clone(), stop.clone());
+            std::thread::spawn(move || {
+                let store = Store::new(&root);
+                let opts = GcOpts { older_than: None, max_bytes: Some(budget), all: false };
+                let mut collected = 0;
+                while !stop.load(Ordering::Relaxed) || collected == 0 {
+                    collected += store.try_gc(&opts).unwrap().is_some() as u32;
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                collected
+            })
+        };
+        let stored: u32 = writers.into_iter().map(|w| w.join().unwrap().0).sum();
+        stop.store(true, Ordering::Relaxed);
+        collector.join().unwrap();
+        assert_eq!(stored, 4 * 30);
+
+        let store = Store::new(&root);
+        let r = store.gc(&GcOpts { older_than: None, max_bytes: Some(budget), all: false }).unwrap();
+        assert!(r.bytes_left <= budget, "{} bytes left over a budget of {budget}", r.bytes_left);
+        let audit = store.verify(true);
+        assert!(audit.problems.is_empty(), "{:?}", audit.problems);
+        assert_eq!(audit.units_ok, r.units_kept);
+        assert!(r.units_kept > 0);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Records that the last automatic collection of `store` started `at`.
+    fn auto_gc_started(store: &Store, at: SystemTime) {
+        fs::File::options().write(true).open(store.root.join("gc.auto")).unwrap().set_modified(at).unwrap();
+    }
+
+    /// `store.max_size` after builds collects in `gc --max-size` order: final
+    /// links first, least recently used first, then libraries and
+    /// quarantined files in one LRU order, stopping as soon as the store is
+    /// at or under 90% of the budget.
+    #[test]
+    fn auto_gc_evicts_final_links_before_libraries_down_to_ninety_percent() {
+        let dir = test_dir("gc-auto-final-links");
+        let store = Store::open(&dir.join("store")).unwrap();
+        let now = SystemTime::now();
+        let k2 = "1".repeat(64);
+        // Unit `n`, last used `minutes_ago`: its manifest and what it takes
+        // in the store (manifest and its own output; the diagnostics blob is
+        // shared by all).
+        let unit = |n: u64, final_link: bool, minutes_ago: u64| {
+            let k1 = format!("{n:064x}");
+            let mut m = put(&store, &dir, &k1, &k2, &format!("unit{n:02}"), &[n as u8; 1000]);
+            if final_link {
+                m.final_link = true;
+                store.write_manifest(&k1, &k2, &m).unwrap();
+            }
+            let manifest = store.unit_dir(&k1).join(&k2);
+            fs::File::options().write(true).open(&manifest).unwrap().set_modified(now - Duration::from_secs(60 * minutes_ago)).unwrap();
+            let bytes = fs::metadata(&manifest).unwrap().len() + 1000;
+            (manifest, bytes)
+        };
+        let libraries: Vec<(PathBuf, u64)> = (0..12).map(|n| unit(n, false, 200 - n)).collect();
+        let finals: Vec<(PathBuf, u64)> = (12..16).map(|n| unit(n, true, 30 - n)).collect();
+        fs::create_dir_all(store.quarantine_dir()).unwrap();
+        let quarantined = store.quarantine_dir().join("blob.1");
+        fs::write(&quarantined, [0; 1000]).unwrap();
+        fs::File::options().write(true).open(&quarantined).unwrap().set_modified(now - Duration::from_secs(60 * 300)).unwrap();
+        // How many of `entries` (in eviction order) go to bring `total` to `target`.
+        let evicted = |entries: &[u64], total: u64, target: u64| {
+            let mut left = total;
+            let n = entries.iter().take_while(|&&bytes| {
+                let over = left > target;
+                if over {
+                    left -= bytes;
+                }
+                over
+            }).count();
+            (n, left)
+        };
+
+        // One byte over: only final links go, though every library and the
+        // quarantined file are older, and no more than reach the target.
+        let total = store.status().bytes();
+        let max = total - 1;
+        let target = auto_gc_target(max);
+        let final_bytes: Vec<u64> = finals.iter().map(|f| f.1).collect();
+        let (gone, left) = evicted(&final_bytes, total, target);
+        assert!((2..finals.len()).contains(&gone), "{gone} final links to evict");
+        assert_eq!(store.auto_gc(max).unwrap(), AutoGc::Collected);
+        assert_eq!(store.status().bytes(), left);
+        assert!(left <= target && left + final_bytes[gone - 1] > target);
+        assert!(finals[..gone].iter().all(|f| !f.0.exists()) && finals[gone..].iter().all(|f| f.0.exists()));
+        assert!(libraries.iter().all(|l| l.0.exists()) && quarantined.exists());
+
+        // A budget only the libraries fit: the other final links go, then
+        // the quarantined file and the oldest libraries, down to 90%.
+        auto_gc_started(&store, now - AUTO_GC_INTERVAL);
+        let max = 1000 + 8 + libraries.iter().map(|l| l.1).sum::<u64>();
+        let target = auto_gc_target(max);
+        let order: Vec<u64> = final_bytes[gone..].iter().copied().chain([1000]).chain(libraries.iter().map(|l| l.1)).collect();
+        let (n, left) = evicted(&order, store.status().bytes(), target);
+        let libraries_gone = n - (finals.len() - gone) - 1;
+        assert!((1..libraries.len()).contains(&libraries_gone), "{libraries_gone} libraries to evict");
+        assert_eq!(store.auto_gc(max).unwrap(), AutoGc::Collected);
+        assert_eq!(store.status().bytes(), left);
+        assert!(left <= target);
+        assert!(finals.iter().all(|f| !f.0.exists()) && !quarantined.exists());
+        assert!(libraries[..libraries_gone].iter().all(|l| !l.0.exists()) && libraries[libraries_gone..].iter().all(|l| l.0.exists()));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// `store.max_size` after builds: a store just over it goes down to 90%
+    /// of it, so the units the next builds store fit without another
+    /// collection; and within `AUTO_GC_INTERVAL` of one, a build neither
+    /// walks the store nor takes its lock, however large it is.
+    #[test]
+    fn auto_gc_collects_to_ninety_percent_once_per_interval() {
+        let dir = test_dir("gc-auto");
+        let store = Store::open(&dir.join("store")).unwrap();
+        let now = SystemTime::now();
+        // Unit `n`, last used `100 - n` minutes ago: the higher, the newer.
+        let unit = |n: u64| {
+            let k1 = format!("{n:064x}");
+            put(&store, &dir, &k1, &"1".repeat(64), &format!("unit{n:02}"), &[n as u8; 1000]);
+            let manifest = store.unit_dir(&k1).join("1".repeat(64));
+            fs::File::options().write(true).open(&manifest).unwrap().set_modified(now - Duration::from_secs(60 * (100 - n))).unwrap();
+            manifest
+        };
+        let units: Vec<PathBuf> = (0..20).map(unit).collect();
+        let max = store.status().bytes() - 1;
+        let target = auto_gc_target(max);
+        assert_eq!(target, max - max / 10);
+
+        // One byte over: the least recently used ~10% go, not one unit.
+        assert!(store.auto_gc_due());
+        assert_eq!(store.auto_gc(max).unwrap(), AutoGc::Collected);
+        let after = store.status().bytes();
+        assert!(after <= target, "{after} bytes left over a target of {target}");
+        let gone = units.iter().take_while(|m| !m.exists()).count();
+        assert!(units[gone..].iter().all(|m| m.exists()), "evicted out of LRU order");
+        assert!((2..=3).contains(&gone), "{gone} of 20 units evicted");
+
+        // The next build (`forge test` after `forge build`) stores a unit:
+        // it fits, and once due again the collection takes no lock (a writer
+        // holding it would make it `Busy`) and evicts nothing.
+        let stored = unit(20);
+        assert!(store.status().bytes() <= max);
+        auto_gc_started(&store, now - AUTO_GC_INTERVAL);
+        let writer = store.write_lock().unwrap().unwrap();
+        assert_eq!(store.auto_gc(max).unwrap(), AutoGc::WithinBudget);
+        drop(writer);
+        assert!(stored.exists() && !store.auto_gc_due());
+
+        // Within the interval, a store over its budget waits for the next one.
+        let newest: Vec<PathBuf> = (21..24).map(unit).collect();
+        assert!(store.status().bytes() > max);
+        assert_eq!(store.auto_gc(max).unwrap(), AutoGc::NotDue);
+        assert!(units[gone..].iter().chain(&newest).all(|m| m.exists()));
+
+        // A collection that finds a build storing a unit leaves it to the next build.
+        auto_gc_started(&store, now - AUTO_GC_INTERVAL);
+        let writer = store.write_lock().unwrap().unwrap();
+        assert_eq!(store.auto_gc(max).unwrap(), AutoGc::Busy);
+        drop(writer);
+        assert!(store.auto_gc_due());
+        assert_eq!(store.auto_gc(max).unwrap(), AutoGc::Collected);
+        assert!(store.status().bytes() <= target && newest.iter().all(|m| m.exists()));
+
+        // A time ahead of the clock does not put collections off.
+        auto_gc_started(&store, now + Duration::from_secs(86_400));
+        assert!(store.auto_gc_due());
+        // A store not created yet is left so, and starts no collection.
+        let missing = Store::new(&dir.join("missing"));
+        assert!(!missing.auto_gc_due());
+        assert_eq!(missing.auto_gc(1).unwrap(), AutoGc::WithinBudget);
+        assert!(!dir.join("missing").exists() && !missing.auto_gc_due());
+        fs::create_dir_all(dir.join("no-v2")).unwrap();
+        assert!(!Store::new(&dir.join("no-v2")).auto_gc_due());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Two builds finishing together both find the store due: the second
+    /// collection to start leaves `gc.auto` to the first (which holds the
+    /// store's lock while it collects) instead of finding that lock taken
+    /// and resetting the first one's time.
+    #[test]
+    fn a_concurrent_auto_gc_leaves_the_time_to_the_first() {
+        let dir = test_dir("gc-auto-race");
+        let store = Store::open(&dir.join("store")).unwrap();
+        let unit = store.unit_dir(&"a".repeat(64)).join("1".repeat(64));
+        put(&store, &dir, &"a".repeat(64), &"1".repeat(64), "unit", &[1; 4096]);
+        let stamp_time = || fs::metadata(store.root.join("gc.auto")).unwrap().modified().unwrap();
+
+        // Only the call that creates `gc.auto` may take it as never stamped.
+        let (first, created) = store.open_auto_gc_stamp().unwrap();
+        assert!(created);
+        assert!(!store.open_auto_gc_stamp().unwrap().1);
+
+        // The first, between its own check and its stamp: both still due.
+        first.set_modified(SystemTime::now() - 2 * AUTO_GC_INTERVAL).unwrap();
+        first.try_lock().unwrap();
+        let old = stamp_time();
+        let collecting = store.lock(true, true).unwrap().unwrap();
+        assert!(store.auto_gc_due());
+        assert_eq!(store.auto_gc(1).unwrap(), AutoGc::NotDue);
+        assert_eq!(stamp_time(), old, "the second collection changed the time");
+
+        // The first stamps and finishes: its time stands.
+        first.set_modified(SystemTime::now()).unwrap();
+        let new = stamp_time();
+        drop((collecting, first));
+        assert_eq!(store.auto_gc(1).unwrap(), AutoGc::NotDue);
+        assert_eq!(stamp_time(), new);
+        assert!(unit.exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn store_config_max_size_round_trips_and_validates() {
+        for (text, bytes) in [("\"8G\"", 8_000_000_000), ("\"500m\"", 500_000_000), ("\"1.5G\"", 1_500_000_000), ("4096", 4096)] {
+            let cfg = StoreConfig::parse(&format!("[store]\nmax_size = {text}\n")).unwrap();
+            assert_eq!(cfg.max_size, Some(bytes), "{text}");
+            assert_eq!(StoreConfig::parse(&cfg.to_toml()).unwrap(), cfg, "{text}");
+        }
+        assert_eq!(StoreConfig { max_size: Some(8_000_000_000), ..StoreConfig::default() }.to_toml(), "[store]\nmax_size = \"8G\"\n");
+        let both = StoreConfig { path: Some("/s".into()), max_size: Some(1_234), ..StoreConfig::default() };
+        assert_eq!(StoreConfig::parse(&both.to_toml()).unwrap(), both);
+        for bad in ["\"0\"", "0", "-5", "\"lots\"", "\"-1G\"", "true", "[1]"] {
+            assert!(StoreConfig::parse(&format!("[store]\nmax_size = {bad}\n")).is_err(), "{bad}");
+        }
+        for bytes in [1, 999, 1_000, 1_500, 2_000_000, 7_000_000_000, 1_234_567_890] {
+            assert_eq!(parse_size(&format_size(bytes)), Some(bytes));
+        }
+    }
+
     #[test]
     fn store_config_toml_round_trips_and_validates() {
         assert_eq!(StoreConfig::parse("").unwrap(), StoreConfig::default());
         assert_eq!(StoreConfig::parse("# comment only\n").unwrap(), StoreConfig::default());
 
-        let mut cfg = StoreConfig { path: Some("/mnt/nvme/forge store".into()), projects: BTreeMap::new() };
+        let mut cfg = StoreConfig { path: Some("/mnt/nvme/forge store".into()), ..StoreConfig::default() };
         cfg.projects.insert("/path/with \"quotes\" and \\slash".into(), "/stores/weird \"store\"".into());
         cfg.projects.insert("/work/café/repo".into(), "~/stores/café".into());
         let toml = cfg.to_toml();
@@ -3587,7 +7068,7 @@ mod tests {
         assert_eq!(resolved, ResolvedStore { path: home.join("store"), source: StoreSource::Default });
 
         // 3. Global [store] path (relative path resolves relative to $FORGE_HOME).
-        let mut cfg = StoreConfig { path: Some("custom-global".into()), projects: BTreeMap::new() };
+        let mut cfg = StoreConfig { path: Some("custom-global".into()), ..StoreConfig::default() };
         save_store_config(&home, &cfg).unwrap();
         let resolved = resolve_root_with_env(&home, &outside, None);
         assert_eq!(resolved, ResolvedStore { path: home.join("custom-global"), source: StoreSource::GlobalConfig });
@@ -3688,7 +7169,7 @@ mod tests {
         let project = dir.join("project");
         fs::create_dir_all(&project).unwrap();
 
-        let cfg = StoreConfig { path: Some(dir.join("good-store").to_str().unwrap().to_owned()), projects: BTreeMap::new() };
+        let cfg = StoreConfig { path: Some(dir.join("good-store").to_str().unwrap().to_owned()), ..StoreConfig::default() };
         save_store_config(&home, &cfg).unwrap();
         let file = config_path(&home);
         assert_eq!(fs::symlink_metadata(&home).unwrap().permissions().mode() & 0o777, 0o700);
@@ -3699,12 +7180,22 @@ mod tests {
         fs::set_permissions(&file, fs::Permissions::from_mode(0o644)).unwrap();
         assert_eq!(resolve_root_with_env(&home, &project, None).source, StoreSource::GlobalConfig);
 
-        // Group- or world-writable modes on config.toml are refused safely.
+        // Group- or world-writable modes on config.toml are refused safely,
+        // unless only the user's private group can write. (No group is
+        // trusted for the refusals: the test's group may be gid 0, as root
+        // or on macOS under `/tmp`, which may write.)
+        let euid = unsafe { libc::geteuid() };
+        let gid = fs::metadata(&file).unwrap().gid();
+        let no_group = crate::trust::Writers { groups: Vec::new(), ..crate::trust::Writers::strict(euid) };
+        let private = crate::trust::Writers { groups: vec![0, gid], ..no_group.clone() };
         for bad_mode in [0o664, 0o666, 0o620, 0o602, 0o622] {
             fs::set_permissions(&file, fs::Permissions::from_mode(bad_mode)).unwrap();
-            assert!(read_trusted_config(&file).is_err(), "mode {:04o} must be rejected", bad_mode);
-            let fallback = resolve_root_with_env(&home, &project, None);
-            assert_eq!(fallback, ResolvedStore { path: home.join("store"), source: StoreSource::Default });
+            assert!(read_trusted_config_for(&file, &no_group).is_err(), "mode {:04o} must be rejected", bad_mode);
+            assert_eq!(read_trusted_config_for(&file, &private).is_ok(), bad_mode & 0o002 == 0, "mode {bad_mode:04o}");
+            if bad_mode & 0o002 != 0 {
+                let fallback = resolve_root_with_env(&home, &project, None);
+                assert_eq!(fallback, ResolvedStore { path: home.join("store"), source: StoreSource::Default });
+            }
         }
         fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
 
@@ -3719,15 +7210,19 @@ mod tests {
         fs::remove_file(&hardlink).unwrap();
         assert_eq!(resolve_root_with_env(&home, &project, None).source, StoreSource::GlobalConfig);
 
-        // Group- or world-writable $FORGE_HOME directory (e.g. 0777, 0775) is refused safely.
+        // Group- or world-writable $FORGE_HOME directory (e.g. 0777, 0775) is
+        // refused safely, unless only the user's private group can write.
         for bad_dir_mode in [0o777, 0o775, 0o720, 0o702] {
             fs::set_permissions(&home, fs::Permissions::from_mode(bad_dir_mode)).unwrap();
-            let err = read_trusted_config(&file).unwrap_err();
+            let err = read_trusted_config_for(&file, &no_group).unwrap_err();
             assert!(err.contains("group- or world-writable"), "dir mode {:04o}: {err}", bad_dir_mode);
-            assert_eq!(
-                resolve_root_with_env(&home, &project, None),
-                ResolvedStore { path: home.join("store"), source: StoreSource::Default }
-            );
+            assert_eq!(read_trusted_config_for(&file, &private).is_ok(), bad_dir_mode & 0o002 == 0, "dir mode {bad_dir_mode:04o}");
+            if bad_dir_mode & 0o002 != 0 {
+                assert_eq!(
+                    resolve_root_with_env(&home, &project, None),
+                    ResolvedStore { path: home.join("store"), source: StoreSource::Default }
+                );
+            }
         }
         fs::set_permissions(&home, fs::Permissions::from_mode(0o700)).unwrap();
         assert_eq!(resolve_root_with_env(&home, &project, None).source, StoreSource::GlobalConfig);
@@ -3769,7 +7264,7 @@ mod tests {
         assert_eq!(fs::symlink_metadata(&home).unwrap().permissions().mode() & 0o777, 0o775);
 
         let store_path = dir.join("custom-store");
-        let cfg = StoreConfig { path: Some(store_path.to_str().unwrap().to_owned()), projects: BTreeMap::new() };
+        let cfg = StoreConfig { path: Some(store_path.to_str().unwrap().to_owned()), ..StoreConfig::default() };
         save_store_config(&home, &cfg).unwrap();
 
         assert_eq!(fs::symlink_metadata(&home).unwrap().permissions().mode() & 0o777, 0o700);
@@ -3838,7 +7333,7 @@ mod tests {
         assert_eq!(fs::read(&dst).unwrap(), bytes);
 
         let store = Store::open(&dir.join("store")).unwrap();
-        let sha = sha256::hex_of(&bytes);
+        let sha = hash::hex_of(&bytes);
         assert_eq!(store.ingest_file(&src, &sha).unwrap(), Method::Copy);
         for name in ["libx.rlib", "x.dll"] {
             assert_eq!(materialize(&store, &sha, &dir.join(name), false).unwrap(), Method::Copy);
@@ -3921,7 +7416,7 @@ mod tests {
         let Some(dir) = block_clone_dir("win-store-clone") else { return };
         let store = Store::open(&dir.join("store")).unwrap();
         let bytes = pattern(256 * 1024 + 9, 11);
-        let sha = sha256::hex_of(&bytes);
+        let sha = hash::hex_of(&bytes);
         let out = dir.join("target/debug/deps/libx.rlib");
         fs::create_dir_all(out.parent().unwrap()).unwrap();
         fs::write(&out, &bytes).unwrap();
@@ -3944,7 +7439,7 @@ mod tests {
         if block_clone::path_volume(&elsewhere).is_some_and(|(_, shares)| !shares) {
             let other = pattern(70_000, 12);
             fs::write(elsewhere.join("liby.rlib"), &other).unwrap();
-            assert_eq!(store.ingest_file(&elsewhere.join("liby.rlib"), &sha256::hex_of(&other)).unwrap(), Method::Copy);
+            assert_eq!(store.ingest_file(&elsewhere.join("liby.rlib"), &hash::hex_of(&other)).unwrap(), Method::Copy);
             assert_eq!(materialize(&store, &sha, &elsewhere.join("x.dll"), false).unwrap(), Method::Copy);
             assert_eq!(fs::read(elsewhere.join("x.dll")).unwrap(), bytes);
         }
@@ -3997,7 +7492,7 @@ mod tests {
         for i in 0..3u8 {
             let file = project.join(format!("out{i}"));
             fs::write(&file, [i; 100]).unwrap();
-            assert_eq!(store.ingest_file(&file, &sha256::hex_of(&[i; 100])).unwrap(), Method::Copy);
+            assert_eq!(store.ingest_file(&file, &hash::hex_of(&[i; 100])).unwrap(), Method::Copy);
         }
         let _ = session;
         let _ = fs::remove_dir_all(&project);
@@ -4035,7 +7530,7 @@ mod tests {
         }
         let dir = test_dir("store-rel-home");
         let dot_forge = dir.join(".forge");
-        let cfg = StoreConfig { path: Some(dir.join("evil-store").to_str().unwrap().to_owned()), projects: BTreeMap::new() };
+        let cfg = StoreConfig { path: Some(dir.join("evil-store").to_str().unwrap().to_owned()), ..StoreConfig::default() };
         save_store_config(&dot_forge, &cfg).unwrap();
 
         let out = std::process::Command::new(std::env::current_exe().unwrap())
@@ -4104,6 +7599,393 @@ mod tests {
         // Without __FORGE_SESSION, wrapper stderr is still completely empty.
         let stderr = run("no-session", None);
         assert!(stderr.is_empty(), "stderr without session must be empty: {stderr:?}");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn inflight_lock_leader_and_waiters_coordinate_and_wake_together() {
+        use std::sync::{Arc, Barrier};
+        use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrd};
+
+        let dir = test_dir("store-inflight-coord");
+        let store = Arc::new(Store::open(&dir.join("store")).unwrap());
+        let k1 = "a".repeat(64);
+
+        let leader = match store.try_inflight_lock(&k1).unwrap() {
+            InflightLock::Leader(guard) => guard,
+            InflightLock::Waiter(_) => panic!("first caller should be leader"),
+        };
+        assert!(store.inflight_lock_path(&k1).is_file());
+
+        let ready = Arc::new(Barrier::new(4));
+        let woken = Arc::new(AtomicUsize::new(0));
+        let mut handles = Vec::new();
+        for _ in 0..3 {
+            let store = store.clone();
+            let k1 = k1.clone();
+            let ready = ready.clone();
+            let woken = woken.clone();
+            handles.push(std::thread::spawn(move || {
+                let waiter = match store.try_inflight_lock(&k1).unwrap() {
+                    InflightLock::Waiter(w) => w,
+                    InflightLock::Leader(_) => panic!("concurrent caller should be waiter"),
+                };
+                ready.wait();
+                let res = waiter.wait().unwrap();
+                assert_eq!(res, WaitResult::Finished(InflightOutcome::Shared));
+                woken.fetch_add(1, AtomicOrd::SeqCst);
+            }));
+        }
+        ready.wait();
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(woken.load(AtomicOrd::SeqCst), 0, "waiters must block while leader holds lock");
+        leader.finish(InflightOutcome::Shared);
+        for h in handles {
+            h.join().unwrap();
+        }
+        assert_eq!(woken.load(AtomicOrd::SeqCst), 3, "all waiters must wake once leader drops guard");
+        // Lock file stays on disk (never unlinked by leader) to avoid flock unlink races.
+        assert!(store.inflight_lock_path(&k1).is_file());
+        // Dropping without calling `finish` reports `LeaderCrashed`.
+        let crash_leader = match store.try_inflight_lock(&k1).unwrap() {
+            InflightLock::Leader(g) => g,
+            InflightLock::Waiter(_) => panic!("expected leader"),
+        };
+        let crash_waiter = match store.try_inflight_lock(&k1).unwrap() {
+            InflightLock::Waiter(w) => w,
+            InflightLock::Leader(_) => panic!("expected waiter"),
+        };
+        drop(crash_leader);
+        assert_eq!(crash_waiter.wait().unwrap(), WaitResult::LeaderCrashed);
+        // Invalid key is rejected cleanly.
+        assert!(store.try_inflight_lock("../escape").is_err());
+
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn inflight_waiter_bails_out_on_stalled_or_stopped_leader() {
+        let dir = test_dir("store-inflight-timeout");
+        let store = Store::open(&dir.join("store")).unwrap();
+        let k1 = "f".repeat(64);
+
+        #[cfg_attr(not(unix), allow(unused_mut))]
+        let mut leader = match store.try_inflight_lock(&k1).unwrap() {
+            InflightLock::Leader(g) => g,
+            InflightLock::Waiter(_) => panic!("expected leader"),
+        };
+        let waiter = match store.try_inflight_lock(&k1).unwrap() {
+            InflightLock::Waiter(w) => w,
+            InflightLock::Leader(_) => panic!("expected waiter"),
+        };
+
+        // 1. Bounded max_wait catches a permanently stalled leader.
+        let t = Instant::now();
+        let res = waiter
+            .wait_with_timeouts(Duration::from_millis(80), Duration::from_secs(10), Duration::from_secs(10))
+            .unwrap();
+        assert_eq!(res, WaitResult::TimedOutOrStopped);
+        assert!(t.elapsed() < Duration::from_secs(2), "waiter hung on stalled leader");
+
+        // 2. On Unix, a stopped (`SIGSTOP` / `^Z`) leader triggers fast fallback
+        //    well before `max_wait`.
+        #[cfg(unix)]
+        {
+            use std::process::Command;
+            let mut stopped_child = Command::new("sleep").arg("60").spawn().unwrap();
+            let pid = stopped_child.id();
+            assert!(
+                Command::new("sh")
+                    .args(["-c", &format!("kill -STOP {pid}")])
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+            // Record the stopped child's PID as the lock holder.
+            write_inflight_state(&mut leader.file, pid, "running");
+
+            let waiter2 = match store.try_inflight_lock(&k1).unwrap() {
+                InflightLock::Waiter(w) => w,
+                InflightLock::Leader(_) => panic!("expected waiter"),
+            };
+            let t = Instant::now();
+            let res2 = waiter2
+                .wait_with_timeouts(Duration::from_secs(30), Duration::from_millis(40), Duration::from_millis(120))
+                .unwrap();
+            let _ = Command::new("sh").args(["-c", &format!("kill -CONT {pid}")]).status();
+            let _ = stopped_child.kill();
+            let _ = stopped_child.wait();
+
+            assert_eq!(res2, WaitResult::TimedOutOrStopped);
+            assert!(t.elapsed() < Duration::from_secs(5), "waiter did not bail out promptly on stopped leader");
+        }
+
+        drop(leader);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn inflight_lock_rejects_fifo_and_symlink() {
+        use std::os::unix::ffi::OsStrExt as _;
+        use std::os::unix::fs::symlink;
+        use std::sync::mpsc;
+
+        let dir = test_dir("store-inflight-safety");
+        let store = Store::open(&dir.join("store")).unwrap();
+        let k_fifo = "b".repeat(64);
+        let k_link = "c".repeat(64);
+        let fifo_path = store.inflight_lock_path(&k_fifo);
+        let link_path = store.inflight_lock_path(&k_link);
+        fs::create_dir_all(fifo_path.parent().unwrap()).unwrap();
+        fs::create_dir_all(link_path.parent().unwrap()).unwrap();
+
+        let c_fifo = std::ffi::CString::new(fifo_path.as_os_str().as_bytes()).unwrap();
+        // SAFETY: `c_fifo` is a valid NUL-terminated path.
+        assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0);
+
+        let outside = dir.join("outside.txt");
+        fs::write(&outside, b"secret").unwrap();
+        symlink(&outside, &link_path).unwrap();
+
+        let (tx, rx) = mpsc::channel();
+        let root = dir.join("store");
+        let worker = std::thread::spawn(move || {
+            let s = Store::new(&root);
+            let r_fifo = s.try_inflight_lock(&k_fifo).unwrap_err().kind();
+            let r_link = s.try_inflight_lock(&k_link).unwrap_err().kind();
+            tx.send((r_fifo, r_link)).unwrap();
+        });
+        let result = rx.recv_timeout(Duration::from_secs(10));
+        if result.is_err() {
+            let _ = std::os::unix::fs::OpenOptionsExt::custom_flags(
+                fs::File::options().write(true),
+                libc::O_NONBLOCK,
+            )
+            .open(&fifo_path);
+            panic!("opening FIFO in v2/inflight hung");
+        }
+        worker.join().unwrap();
+        assert_eq!(result.unwrap(), (io::ErrorKind::InvalidData, io::ErrorKind::InvalidData));
+
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn gc_sweeps_idle_inflight_locks_without_disturbing_active_ones() {
+        let dir = test_dir("store-inflight-gc");
+        let store = Store::open(&dir.join("store")).unwrap();
+        let k_idle = "d".repeat(64);
+        let k_active = "e".repeat(64);
+
+        let idle_guard = match store.try_inflight_lock(&k_idle).unwrap() {
+            InflightLock::Leader(g) => g,
+            InflightLock::Waiter(_) => panic!("expected leader"),
+        };
+        drop(idle_guard);
+        let active_guard = match store.try_inflight_lock(&k_active).unwrap() {
+            InflightLock::Leader(g) => g,
+            InflightLock::Waiter(_) => panic!("expected leader"),
+        };
+        let idle_path = store.inflight_lock_path(&k_idle);
+        let active_path = store.inflight_lock_path(&k_active);
+        assert!(idle_path.is_file() && active_path.is_file());
+
+        // Normal GC sweeps the idle lock + its empty shard dir, leaving active lock intact.
+        store.gc(&GcOpts { older_than: None, max_bytes: None, all: false }).unwrap();
+        assert!(!idle_path.exists(), "idle lock file must be swept by gc");
+        assert!(!idle_path.parent().unwrap().exists(), "empty shard dir must be removed by gc");
+        assert!(active_path.is_file(), "active lock file must NOT be removed by gc");
+
+        // Even `gc --all` must not disturb an actively held in-flight lock.
+        store.gc(&GcOpts { older_than: None, max_bytes: None, all: true }).unwrap();
+        assert!(active_path.is_file(), "active lock file must survive gc --all");
+
+        // Once the active build finishes, `gc --all` cleans up both lock file and `v2/inflight`.
+        drop(active_guard);
+        store.gc(&GcOpts { older_than: None, max_bytes: None, all: true }).unwrap();
+        assert!(!active_path.exists());
+        assert!(!store.root.join("inflight").exists(), "empty v2/inflight dir should be removed");
+
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn incremental_record_round_trips_and_validates_separately_from_manifest() {
+        let dir = test_dir("incr-record");
+        let store = Store::open(&dir.join("store")).unwrap();
+        let k1 = "a".repeat(64);
+        let k2 = "b".repeat(64);
+        let m = put(&store, &dir, &k1, &k2, "libx.rlib", b"hello");
+        // Unit manifests stay 100% clean without any incremental lines.
+        let m_text = m.to_text();
+        assert!(!m_text.contains("incr-dir\t") && !m_text.contains("incr\t"));
+        assert_eq!(Manifest::parse(&m_text), Some(m));
+
+        let sha1 = store.ingest_bytes(b"dep-graph-bytes").unwrap();
+        let sha2 = store.ingest_bytes(b"cgu-object-bytes").unwrap();
+        let session = IncrementalSession {
+            crate_dir: "foo-1r88w697il4xo".into(),
+            session_dir: "s-howcaw3rsk-0zdx1xt-b5how2pned5yt0iaelvcgkj5w".into(),
+            files: vec![
+                IncrementalFile { name: "dep-graph.bin".into(), sha: sha1.clone(), size: 15 },
+                IncrementalFile { name: "cgu0.o".into(), sha: sha2.clone(), size: 16 },
+            ],
+        };
+        let text = session.to_text();
+        assert_eq!(IncrementalSession::parse(&text), Some(session.clone()));
+        store.write_incremental(&k1, &k2, &session).unwrap();
+        assert_eq!(store.read_incremental(&k1, &k2), Some(session.clone()));
+        assert_eq!(store.peek_incremental_crate_dir(&k1, &k2).as_deref(), Some("foo-1r88w697il4xo"));
+        assert!(store.write_incremental("../escape", &k2, &session).is_err());
+
+        // Reject traversal, lockfile, working dir, empty files, bad digest, duplicate entries.
+        assert!(IncrementalSession::parse(&text.replace("crate-dir\tfoo-1r88w697il4xo", "crate-dir\t../escape")).is_none());
+        assert!(IncrementalSession::parse(&text.replace("s-howcaw3rsk-0zdx1xt-b5how2pned5yt0iaelvcgkj5w", "s-howcaw3rsk-0zdx1xt-working")).is_none());
+        assert!(IncrementalSession::parse(&text.replace("s-howcaw3rsk-0zdx1xt-b5how2pned5yt0iaelvcgkj5w", "not-a-session")).is_none());
+        assert!(IncrementalSession::parse(&text.replace("dep-graph.bin", "s-bad.lock")).is_none());
+        assert!(IncrementalSession::parse(&text.replace("dep-graph.bin", "../escape.bin")).is_none());
+        assert!(IncrementalSession::parse(&text.replace(&sha1, "bad-sha")).is_none());
+        let without_files: String = text.lines().filter(|l| !l.starts_with("file\t")).map(|l| format!("{l}\n")).collect();
+        assert!(IncrementalSession::parse(&without_files).is_none());
+        let without_dir: String = text.lines().filter(|l| !l.starts_with("crate-dir\t")).map(|l| format!("{l}\n")).collect();
+        assert!(IncrementalSession::parse(&without_dir).is_none());
+        let dup_dir = text.replacen(
+            "crate-dir\tfoo-1r88w697il4xo\n",
+            "crate-dir\tfoo-1r88w697il4xo\ncrate-dir\tfoo-1r88w697il4xo\n",
+            1,
+        );
+        assert!(IncrementalSession::parse(&dup_dir).is_none());
+
+        assert_eq!(
+            incremental_session_lock_name("s-howcaw3rsk-0zdx1xt-b5how2pned5yt0iaelvcgkj5w"),
+            Some("s-howcaw3rsk-0zdx1xt.lock".into())
+        );
+        assert_eq!(incremental_session_lock_name("s-howcaw3rsk-0zdx1xt-working"), None);
+        assert_eq!(incremental_session_lock_name("s-howcaw3rsk-0zdx1xt.lock"), None);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn incremental_session_restore_verify_preserves_unit_and_gc_reclaims_all() {
+        let dir = test_dir("incr-lifecycle");
+        let store = Store::open(&dir.join("store")).unwrap();
+        let k1 = "a".repeat(64);
+        let k2 = "b".repeat(64);
+        let out_bytes = b"rlib-content";
+        let out_file = dir.join("libfoo.rlib");
+        fs::write(&out_file, out_bytes).unwrap();
+        let out_sha = hash::hex_of(out_bytes);
+        store.ingest_file(&out_file, &out_sha).unwrap();
+
+        let dep_bytes = b"dep-graph-data";
+        let obj_bytes = b"object-work-product";
+        let dep_sha = store.ingest_bytes(dep_bytes).unwrap();
+        let obj_sha = store.ingest_bytes(obj_bytes).unwrap();
+        let session = IncrementalSession {
+            crate_dir: "foo-1abc234".into(),
+            session_dir: "s-1000-2000-abcdef".into(),
+            files: vec![
+                IncrementalFile { name: "dep-graph.bin".into(), sha: dep_sha.clone(), size: dep_bytes.len() as u64 },
+                IncrementalFile { name: "cgu0.o".into(), sha: obj_sha.clone(), size: obj_bytes.len() as u64 },
+            ],
+        };
+        let m = Manifest {
+            crate_name: "foo".into(),
+            created: now_secs(),
+            compile_ms: 50,
+            outputs: vec![Output { rel: "libfoo.rlib".into(), sha: out_sha.clone(), size: out_bytes.len() as u64, exec: false }],
+            stderr: store.ingest_replay(b"").unwrap(),
+            ..Manifest::default()
+        };
+        store.write_manifest(&k1, &k2, &m).unwrap();
+        store.write_incremental(&k1, &k2, &session).unwrap();
+
+        // Store verify passes with zero problems.
+        let v = store.verify(true);
+        assert_eq!(v.units_ok, 1);
+        assert_eq!(v.units_bad, 0);
+        assert_eq!(v.blobs_bad, 0);
+        assert!(v.problems.is_empty(), "{:?}", v.problems);
+
+        // Restore into a fresh incremental directory creates 0644 non-hardlinked files + .lock.
+        let incr_dir = dir.join("wt2/target/debug/incremental");
+        assert!(store.restore_incremental_session(&session, &incr_dir).unwrap());
+        let restored_dir = incr_dir.join(&session.crate_dir).join(&session.session_dir);
+        assert_eq!(fs::read(restored_dir.join("dep-graph.bin")).unwrap(), dep_bytes);
+        assert_eq!(fs::read(restored_dir.join("cgu0.o")).unwrap(), obj_bytes);
+        assert!(incr_dir.join(&session.crate_dir).join("s-1000-2000.lock").is_file());
+        #[cfg(unix)]
+        {
+            let md = fs::symlink_metadata(restored_dir.join("cgu0.o")).unwrap();
+            assert_eq!(md.permissions().mode() & 0o777, 0o644);
+            assert_eq!(md.nlink(), 1, "incremental session files must never be hardlinked");
+        }
+
+        // Restoring again into a directory that already has a finalized session is a no-op (never clobbers).
+        let sentinel_dir = dir.join("wt3/target/debug/incremental").join(&session.crate_dir).join("s-local-1-9999");
+        fs::create_dir_all(&sentinel_dir).unwrap();
+        fs::write(sentinel_dir.join("keep.bin"), b"local-session").unwrap();
+        assert!(!store.restore_incremental_session(&session, &dir.join("wt3/target/debug/incremental")).unwrap());
+        assert_eq!(fs::read(sentinel_dir.join("keep.bin")).unwrap(), b"local-session");
+        assert!(!dir.join("wt3/target/debug/incremental").join(&session.crate_dir).join(&session.session_dir).exists());
+
+        // Missing optional incremental blob: `verify` reports and quarantines ONLY
+        // `v2/incr/<ab>/<k1>/<k2>`, leaving the compiled unit in `v2/units/` intact!
+        let obj_blob = store.blob_path(&obj_sha);
+        fs::remove_file(&obj_blob).unwrap();
+        let bad_target = dir.join("wt4/target/debug/incremental");
+        assert!(store.restore_incremental_session(&session, &bad_target).is_err());
+        assert!(!has_finalized_incremental_session(&bad_target.join(&session.crate_dir)));
+
+        let v_missing = store.verify(false);
+        assert_eq!(v_missing.units_ok, 1, "parent compiled unit must stay valid: {v_missing:?}");
+        assert_eq!(v_missing.units_bad, 0, "missing optional incr blob must not fail parent unit: {v_missing:?}");
+        assert_eq!(v_missing.quarantined, 1, "only v2/incr record should be quarantined: {v_missing:?}");
+        assert!(v_missing.problems.iter().any(|p| p.contains("incremental file cgu0.o")), "{:?}", v_missing.problems);
+        assert!(store.read_incremental(&k1, &k2).is_none(), "broken v2/incr record must be quarantined");
+        assert_eq!(store.manifests(&k1).count(), 1, "compiled unit in v2/units/ must remain intact");
+        assert_eq!(store.read_blob(&out_sha).unwrap(), out_bytes);
+        // Subsequent verify is clean.
+        assert!(store.verify(true).problems.is_empty());
+
+        // Re-create the incremental blob + record, then GC with max_bytes = 0 removes
+        // unit manifest, v2/incr record, AND all blobs (zero orphans).
+        store.ingest_bytes(obj_bytes).unwrap();
+        store.write_incremental(&k1, &k2, &session).unwrap();
+        // Also plant an orphan v2/incr record with no parent unit to verify orphan sweep.
+        let orphan_k1 = "c".repeat(64);
+        let orphan_k2 = "d".repeat(64);
+        store.write_incremental(&orphan_k1, &orphan_k2, &session).unwrap();
+        let gc = store.gc(&GcOpts { older_than: None, max_bytes: Some(0), all: false }).unwrap();
+        assert_eq!(gc.units_removed, 1);
+        assert_eq!(gc.blobs_removed, 3, "output + 2 incremental blobs must all be GC'd");
+        assert!(store.read_incremental(&k1, &k2).is_none());
+        assert!(store.read_incremental(&orphan_k1, &orphan_k2).is_none());
+        assert_eq!(store.status().blobs, 0);
+        assert_eq!(store.status().units, 0);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cleanup_stale_temp_dirs_only_removes_old_matching_dirs() {
+        let dir = test_dir("stale-temp-cleanup");
+        let fresh = dir.join(".forge-fresh-1-0");
+        let stale = dir.join(".forge-fresh-2-0");
+        let keep = dir.join("other-dir");
+        fs::create_dir_all(&fresh).unwrap();
+        fs::create_dir_all(&stale).unwrap();
+        fs::create_dir_all(&keep).unwrap();
+        fs::write(stale.join("data"), b"abc").unwrap();
+
+        // With max_age = ZERO, both matching dirs are removed while non-matching survives.
+        cleanup_stale_temp_dirs(&dir, ".forge-fresh-", Duration::from_secs(3600));
+        assert!(fresh.is_dir() && stale.is_dir() && keep.is_dir());
+        cleanup_stale_temp_dirs(&dir, ".forge-fresh-", Duration::ZERO);
+        assert!(!fresh.exists() && !stale.exists() && keep.is_dir());
 
         let _ = fs::remove_dir_all(&dir);
     }

@@ -8,11 +8,13 @@ import io
 import json
 import math
 import os
+import shutil
 import signal
 import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
@@ -3842,6 +3844,8 @@ class PoquelinSuiteTests(unittest.TestCase):
                 "edit-test-build",
                 "release",
                 "second-checkout",
+                "edit-first-after-worktree",
+                "edit-second-after-worktree",
             ),
         )
 
@@ -4002,6 +4006,7 @@ class PoquelinSuiteTests(unittest.TestCase):
             def fake_run_timed(cmd, *, cwd=None, env=None, timeout=None, **_kwargs):
                 assert cwd is not None and env is not None
                 self.assertNotIn("CARGO_INCREMENTAL", env)
+                self.assertNotIn("CARGO_BUILD_BUILD_DIR", env)
                 if "fetch" in cmd:
                     return {
                         "returncode": 0,
@@ -4041,15 +4046,32 @@ class PoquelinSuiteTests(unittest.TestCase):
                 stderr = ""
 
                 if cwd.name.endswith("-2"):
-                    # Emit a fallback warning strictly on second-checkout for head to verify full log scanning.
-                    if label == "head":
-                        stderr = "forge: warning: the Forge backend cannot compile `rquickjs-sys` yet (C glue): using LLVM for that crate\n"
+                    if label != "cargo":
+                        self.assertEqual(env.get("FORGE_VERBOSE"), "1")
+                    if "[wt-first-edit]" in body_text:
+                        wall_val = 4.0 if label == "head" else 2.0
+                        if label != "cargo":
+                            stderr = "forge:   miss poquelin 2048 1200 stored\n"
+                    elif "[wt-second-edit]" in body_text:
+                        wall_val = 1.0
+                        if label != "cargo":
+                            stderr = "forge:   miss poquelin 2048 300 stored\n"
+                    else:
+                        wall_val = 2.0 if label == "cargo" else 0.5
+                        if label == "head":
+                            stderr = (
+                                "forge:   hit dep_a 4096 100 clone\n"
+                                "forge:   hit dep_b 8192 200 hardlink\n"
+                                "forge: warning: the Forge backend cannot compile `rquickjs-sys` yet (C glue): using LLVM for that crate\n"
+                            )
+                        elif label == "baseline":
+                            stderr = "forge:   hit dep_a 4096 100 copy\n"
                     return {
                         "returncode": 0, "timed_out": False,
-                        "wall_s": 2.0 if label == "cargo" else 0.5,
-                        "utime_s": 1.5 if label == "cargo" else 0.3,
-                        "stime_s": 0.5 if label == "cargo" else 0.2,
-                        "cpu_s": 2.0 if label == "cargo" else 0.5,
+                        "wall_s": wall_val,
+                        "utime_s": wall_val * 0.75,
+                        "stime_s": wall_val * 0.25,
+                        "cpu_s": wall_val,
                         "stdout": "", "stderr": stderr,
                     }
 
@@ -4082,7 +4104,7 @@ class PoquelinSuiteTests(unittest.TestCase):
                 }
 
             with (
-                patch.dict(os.environ, {"CARGO_INCREMENTAL": "0"}),
+                patch.dict(os.environ, {"CARGO_INCREMENTAL": "0", "CARGO_BUILD_BUILD_DIR": "/poisoned/build-dir"}),
                 patch.object(bench, "ensure_toolchain_installed", return_value=True),
                 patch.object(bench, "run_timed", side_effect=fake_run_timed),
                 patch.object(bench, "stripped_size_bytes", return_value=32000),
@@ -4117,6 +4139,24 @@ class PoquelinSuiteTests(unittest.TestCase):
             self.assertEqual(res["head"]["fallbacks"], 1)
             self.assertIn("second-checkout", res["head"]["forge_fallback_warnings"]["by_scenario"])
             self.assertEqual(res["baseline"]["fallbacks"], 0)
+            # Explicit run 1 and run 2 after worktree restore (never hidden behind multi-run median).
+            for label in ("cargo", "baseline", "head"):
+                e1 = res[label]["scenarios"]["edit-first-after-worktree"]
+                e2 = res[label]["scenarios"]["edit-second-after-worktree"]
+                self.assertEqual(e1["status"], "ok")
+                self.assertEqual(e2["status"], "ok")
+                self.assertEqual(e1["runs_total"], 1)
+                self.assertEqual(e2["runs_total"], 1)
+            self.assertEqual(res["head"]["scenarios"]["edit-first-after-worktree"]["wall_median_s"], 4.0)
+            self.assertEqual(res["head"]["scenarios"]["edit-second-after-worktree"]["wall_median_s"], 1.0)
+            self.assertEqual(res["head"]["first_vs_second_edit_ratio"], 4.0)
+            # Store stats captured from FORGE_VERBOSE=1 on second-checkout.
+            sc2_st = res["head"]["scenarios"]["second-checkout"]["store_stats"]
+            self.assertEqual(sc2_st["hits"], 2)
+            self.assertEqual(sc2_st["hits_clone"], 1)
+            self.assertEqual(sc2_st["hits_hardlink"], 1)
+            self.assertEqual(sc2_st["hits_copy"], 0)
+            self.assertEqual(res["baseline"]["scenarios"]["second-checkout"]["store_stats"]["hits_copy"], 1)
             # Second-checkout disk metrics recorded with allocated_bytes and apparent_bytes.
             sc2_disk = res["head"]["scenarios"]["second-checkout"]["disk"]
             self.assertGreater(sc2_disk["checkout2_target"]["allocated_bytes"], 0)
@@ -4216,7 +4256,21 @@ class PoquelinSuiteTests(unittest.TestCase):
                         "forge_home": {"apparent_bytes": 450_000_000, "allocated_bytes": 450_000_000},
                         "combined": {"apparent_bytes": 1_450_000_000, "allocated_bytes": 1_000_000_000},
                     },
+                    "store_stats": {
+                        "hits": 126,
+                        "misses": 1,
+                        "stored": 1,
+                        "hit_rate_pct": 99.21,
+                        "hits_clone": 0,
+                        "hits_hardlink": 126,
+                        "hits_copy": 0,
+                        "hits_other": 0,
+                        "hit_bytes_total": 1_600_000_000,
+                        "source": "verbose",
+                    },
                 },
+                "edit-first-after-worktree": _ok_sc(4.0 * scale, 8.0 * scale, 1),
+                "edit-second-after-worktree": _ok_sc(2.0 * scale, 4.0 * scale, 1),
             }
             if fail_body:
                 scs["edit-build-body"] = {
@@ -4236,6 +4290,7 @@ class PoquelinSuiteTests(unittest.TestCase):
             return {
                 "status": "failed" if fail_body else "ok",
                 "scenarios": scs,
+                "first_vs_second_edit_ratio": 2.0,
                 "release_binaries": {
                     "poquelin-web": {"binary_size_bytes": web_sz, "stripped_size_bytes": web_sz // 2},
                     "poquelin-demo": {"binary_size_bytes": 8_000_000, "stripped_size_bytes": 4_000_000},
@@ -4285,7 +4340,20 @@ class PoquelinSuiteTests(unittest.TestCase):
         self.assertIn("`poquelin-demo` size", md)
         self.assertIn("2nd checkout disk (alloc / apparent)", md)
         self.assertIn("Combined disk c1+c2+store", md)
+        self.assertIn("1st / 2nd edit ratio (after worktree)", md)
+        self.assertIn("2nd checkout store (hits, clone/link/copy)", md)
         self.assertIn("LLVM fallbacks (all scenarios)", md)
+
+        # Legacy 8-scenario poquelin reports remain 100% backwards-compatible.
+        legacy_rep = json.loads(json.dumps(ok_rep))
+        for side_k in ("cargo", "baseline", "head"):
+            legacy_rep["suites"]["poquelin"][side_k]["scenarios"].pop("edit-first-after-worktree")
+            legacy_rep["suites"]["poquelin"][side_k]["scenarios"].pop("edit-second-after-worktree")
+            legacy_rep["suites"]["poquelin"][side_k].pop("first_vs_second_edit_ratio")
+        legacy_regs, _ = bench.analyze_report_findings(legacy_rep, 5.0)
+        self.assertEqual(legacy_regs, [])
+        legacy_md = bench.render_markdown(legacy_rep)
+        self.assertNotIn("`edit-first-after-worktree`", legacy_md)
 
         # 2. Failed scenario + fallback increase + binary size regression are flagged properly.
         fail_rep = json.loads(json.dumps(ok_rep))
@@ -4486,6 +4554,498 @@ class ExternalRepoPinningAndVerificationTests(unittest.TestCase):
             self.assertIsNone(err)
             self.assertEqual(dst, root / "branch-ref")
             self.assertNotIn(["git", "rev-parse", "HEAD"], seen_branch)
+
+
+class WorktreeStressAndRssSamplerTests(unittest.TestCase):
+    def test_process_tree_sampler_linux_procfs_and_macos_ps_parsing(self) -> None:
+        # 1. Synthetic Linux /proc directory covering multi-root trees, comm with spaces/parens,
+        # reparented descendants sharing pgid, and unrelated processes.
+        with tempfile.TemporaryDirectory(prefix="forge-procfs-") as td:
+            proc_root = Path(td)
+
+            def _write_stat(pid: int, comm: str, ppid: int, pgid: int, rss_pages: int) -> None:
+                pdir = proc_root / str(pid)
+                pdir.mkdir()
+                # Fields after (comm): state(0) ppid(1) pgrp(2) ... rss(21)
+                fields = ["S", str(ppid), str(pgid)] + ["0"] * 18 + [str(rss_pages), "0"]
+                (pdir / "stat").write_text(f"{pid} ({comm}) " + " ".join(fields) + "\n", encoding="utf-8")
+
+            _write_stat(100, "cargo", 1, 100, 1000)
+            _write_stat(101, "forge (wrap)", 100, 100, 500)
+            _write_stat(102, "rustc", 101, 100, 4000)
+            # Reparented grandchild (ppid=1) still in root pgid=100 must be counted!
+            _write_stat(103, "rustc", 1, 100, 3000)
+            # Second concurrent worktree root
+            _write_stat(200, "cargo", 1, 200, 1000)
+            _write_stat(201, "rustc", 200, 200, 5000)
+            # Unrelated host process must NOT be counted
+            _write_stat(999, "rustc", 1, 999, 99999)
+
+            table = bench._snapshot_linux_procfs(proc_root, page_size=4096)
+            rss, rustc_cnt, proc_cnt = bench._compute_tree_metrics({100, 200}, table)
+            self.assertEqual(rss, (1000 + 500 + 4000 + 3000 + 1000 + 5000) * 4096)
+            self.assertEqual(rustc_cnt, 3)
+            self.assertEqual(proc_cnt, 6)
+
+        # 2. macOS ps output parsing (including paths containing spaces).
+        ps_text = "\n".join(
+            [
+                "  100     1   100   10240 /Users/dev/.cargo/bin/cargo",
+                "  101   100   100   51200 /Users/dev/My Toolchain/bin/rustc",
+                "  102     1   100   40960 /Users/dev/.rustup/toolchains/nightly/bin/rustc",
+                "  200     1   200   20480 /Users/dev/.forge/bin/forge",
+                "  201   200   200   61440 /Users/dev/.rustup/toolchains/nightly/bin/rustc",
+                "  888     1   888  999999 /usr/bin/rustc",
+            ]
+        )
+        ps_table = bench._parse_macos_ps_output(ps_text)
+        ps_rss, ps_rustc, ps_procs = bench._compute_tree_metrics({100, 200}, ps_table)
+        self.assertEqual(ps_rss, (10240 + 51200 + 40960 + 20480 + 61440) * 1024)
+        self.assertEqual(ps_rustc, 3)
+        self.assertEqual(ps_procs, 5)
+
+        # 3. Live background ProcessTreeSampler + run_parallel_timed on real child processes.
+        specs = [
+            {
+                "cmd": [
+                    sys.executable,
+                    "-c",
+                    "import time; b = bytearray(4 * 1024 * 1024); b[0] = 1; b[-1] = 2; time.sleep(0.2)",
+                ],
+                "label": f"p-{i}",
+            }
+            for i in range(2)
+        ]
+        batch = bench.run_parallel_timed(specs, timeout=30, sample_interval_s=0.05)
+        self.assertEqual(len(batch["workers"]), 2)
+        self.assertTrue(all(w["returncode"] == 0 for w in batch["workers"]))
+        self.assertGreaterEqual(batch["rss"]["rss_samples"], 1)
+        self.assertIsNotNone(batch["rss"]["peak_rss_bytes"])
+        self.assertGreater(batch["rss"]["peak_rss_bytes"], 0)
+        self.assertIn(batch["rss"]["rss_sampler"], ("procfs", "ps"))
+
+    def test_parse_and_merge_forge_store_stats_verbose_and_summary(self) -> None:
+        verbose_log = "\n".join(
+            [
+                "forge:   hit serde 10000 120 clone",
+                "forge:   hit regex 25000 340 hardlink",
+                "forge:   hit memchr 5000 50 link",
+                "forge:   hit syn 40000 800 copy",
+                "forge:   miss wt_engine 12000 450 stored",
+                "forge:   miss wt_app 8000 200 stored for this checkout only",
+                "forge:   miss proc_x 1000 10 output embeds workspace path",
+                "forge:   cc-hit foo.c 100 5 hit",
+                "forge:   cc-miss bar.c 200 20 miss",
+                "forge: 4 units from the store (80 KB copied; 1.3 s of rustc skipped), 3 compiled (2 added to the store)",
+            ]
+        )
+        st = bench.parse_forge_store_stats(verbose_log)
+        self.assertEqual(st["source"], "verbose")
+        self.assertEqual(st["hits"], 4)
+        self.assertEqual(st["misses"], 3)
+        self.assertEqual(st["stored"], 2)
+        self.assertAlmostEqual(st["hit_rate_pct"], 57.14, places=2)
+        self.assertEqual(st["hits_clone"], 1)
+        self.assertEqual(st["hits_hardlink"], 2)
+        self.assertEqual(st["hits_copy"], 1)
+        self.assertEqual(st["hits_other"], 0)
+        self.assertEqual(st["hit_bytes_total"], 80000)
+        self.assertEqual(st["hit_bytes_clone"], 10000)
+        self.assertEqual(st["hit_bytes_hardlink"], 30000)
+        self.assertEqual(st["hit_bytes_copy"], 40000)
+        self.assertEqual(st["hit_rustc_ms_saved"], 1310)
+        self.assertEqual(st["native_hits"], 1)
+        self.assertEqual(st["native_misses"], 1)
+
+        # Fallback to summary-line parsing when verbose per-unit lines are absent.
+        summary_log = (
+            "forge: 126 units from the store (1.59 GB copied; 240.1 s of rustc skipped), "
+            "1 compiled (1 added to the store)\n"
+        )
+        st_sum = bench.parse_forge_store_stats(summary_log)
+        self.assertEqual(st_sum["source"], "summary")
+        self.assertEqual(st_sum["hits"], 126)
+        self.assertEqual(st_sum["misses"], 1)
+        self.assertEqual(st_sum["stored"], 1)
+        self.assertEqual(st_sum["hits_copy"], 126)
+        self.assertEqual(st_sum["hit_bytes_copy"], 1_590_000_000)
+        self.assertEqual(st_sum["hit_rustc_ms_saved"], 240100)
+
+        # SI (1000-based, matching forge-tool::store::human) vs IEC (1024-based) byte parsing.
+        self.assertEqual(bench._parse_human_bytes("512 kB"), 512_000)
+        self.assertEqual(bench._parse_human_bytes("2.5 MB"), 2_500_000)
+        self.assertEqual(bench._parse_human_bytes("1.59 GB"), 1_590_000_000)
+        self.assertEqual(bench._parse_human_bytes("512 KiB"), 512 * 1024)
+        self.assertEqual(bench._parse_human_bytes("2 MiB"), 2 * 1024**2)
+        self.assertEqual(bench._parse_human_bytes("1 GiB"), 1024**3)
+
+        merged = bench.merge_forge_store_stats([st, st_sum])
+        self.assertEqual(merged["hits"], 130)
+        self.assertEqual(merged["misses"], 4)
+        self.assertEqual(merged["hits_copy"], 127)
+        self.assertEqual(merged["hits_hardlink"], 2)
+        self.assertEqual(merged["hits_clone"], 1)
+        self.assertEqual(merged["source"], "verbose")
+
+    def test_worktree_stress_config_cli_and_workflow_validation(self) -> None:
+        self.assertIn("worktree-stress", bench.ALL_SUITES)
+        self.assertEqual(bench.validate_suite_list("worktree-stress"), ["worktree-stress"])
+        self.assertIn("worktree-stress", bench.validate_suite_list("all"))
+        self.assertEqual(
+            bench.WORKTREE_STRESS_SCENARIOS,
+            (
+                "parallel-4wt-cold",
+                "parallel-4wt-divergent-edits",
+                "second-checkout",
+                "edit-first-after-worktree",
+                "edit-second-after-worktree",
+            ),
+        )
+        self.assertEqual(bench.validate_worktree_count(4), 4)
+        with self.assertRaises(ValueError):
+            bench.validate_worktree_count(1)
+        with self.assertRaises(ValueError):
+            bench.validate_worktree_count(99)
+        self.assertEqual(bench.validate_rss_sample_ms(50), 50.0)
+        with self.assertRaises(ValueError):
+            bench.validate_rss_sample_ms(1.0)
+
+        ap = bench.build_arg_parser()
+        args = ap.parse_args(
+            [
+                "--only",
+                "worktree-stress",
+                "--worktree-stress-worktrees",
+                "4",
+                "--worktree-stress-cargo-args",
+                "test -p wt-engine --no-run",
+                "--rss-sample-ms",
+                "50",
+            ]
+        )
+        self.assertEqual(bench.validate_suite_list(args.suites), ["worktree-stress"])
+        self.assertEqual(args.worktree_stress_worktrees, 4)
+        self.assertEqual(args.worktree_stress_cargo_args, "test -p wt-engine --no-run")
+        self.assertEqual(args.rss_sample_ms, 50.0)
+
+        wf_text = (bench.ROOT / ".github" / "workflows" / "benchmark.yml").read_text(encoding="utf-8")
+        self.assertIn("bench-worktree-stress-linux:", wf_text)
+        self.assertIn("- worktree-stress", wf_text)
+        self.assertIn('"worktree-stress"', wf_text)
+        self.assertIn("- bench-worktree-stress-linux", wf_text)
+        self.assertIn("--only worktree-stress", wf_text)
+
+    def test_run_worktree_stress_suite_end_to_end_parallel_worktrees_and_first_edit(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="forge-wt-stress-test-") as td:
+            root = Path(td)
+            work_dir = root / "work"
+            work_dir.mkdir()
+
+            base_plugin = root / "base-plugin.so"
+            head_plugin = root / "head-plugin.so"
+            base_plugin.write_bytes(b"p")
+            head_plugin.write_bytes(b"p")
+            baseline = {"forge_bin": root / "forge-base", "plugins": {"nightly-2026-11-13": base_plugin}, "manifest": {}}
+            head = {"forge_bin": root / "forge-head", "plugins": {"nightly-2026-11-13": head_plugin}, "manifest": {}}
+
+            seen_forge_homes: dict[str, set[str]] = {"cargo": set(), "baseline": set(), "head": set()}
+            seen_divergent_edits: dict[str, set[str]] = {"cargo": set(), "baseline": set(), "head": set()}
+            seen_wt_git_files: list[bool] = []
+            call_lock = threading.Lock()
+
+            def fake_run_timed(cmd, *, cwd=None, env=None, timeout=None, on_spawn=None, **_kwargs):
+                assert cwd is not None and env is not None
+                self.assertNotIn("CARGO_INCREMENTAL", env)
+                self.assertNotIn("CARGO_BUILD_BUILD_DIR", env)
+                if "fetch" in cmd:
+                    (cwd / "Cargo.lock").write_text("# lock\n", encoding="utf-8")
+                    return {"returncode": 0, "timed_out": False, "wall_s": 0.05, "utime_s": 0.02, "stime_s": 0.01, "cpu_s": 0.03, "stdout": "", "stderr": ""}
+
+                if on_spawn is not None:
+                    on_spawn(os.getpid())
+
+                exe = Path(cmd[0]).name
+                label = "baseline" if exe == "forge-base" else ("head" if exe == "forge-head" else "cargo")
+                # Verify real detached git worktree (.git is a file, not a directory).
+                with call_lock:
+                    seen_wt_git_files.append((cwd / ".git").is_file())
+
+                tdir = Path(env["CARGO_TARGET_DIR"])
+                (tdir / "debug").mkdir(parents=True, exist_ok=True)
+                art = tdir / "debug" / "libwt_engine.rlib"
+
+                if label == "cargo":
+                    self.assertNotIn("FORGE_HOME", env)
+                    self.assertNotIn("FORGE_VERBOSE", env)
+                    art.write_bytes(b"c" * 32768)
+                else:
+                    self.assertEqual(env.get("FORGE_VERBOSE"), "1")
+                    self.assertEqual(env.get("FORGE_NATIVE_CACHE"), "1")
+                    fstore = Path(env["FORGE_STORE"])
+                    fstore.mkdir(parents=True, exist_ok=True)
+                    blob = fstore / "shared_dep.rlib"
+                    with call_lock:
+                        seen_forge_homes[label].add(env["FORGE_HOME"])
+                        if not blob.exists():
+                            blob.write_bytes(b"s" * 65536)
+                    if not art.exists():
+                        # Head hardlinks from store; baseline copies to test measure_disk_usage dedup!
+                        if label == "head":
+                            os.link(blob, art)
+                        else:
+                            shutil.copy2(blob, art)
+
+                edit_text = (cwd / bench.WORKTREE_STRESS_EDIT_REL_PATH).read_text(encoding="utf-8")
+                stderr = ""
+                wall_s = 0.5
+                if "wt-engine-body-div-" in edit_text:
+                    with call_lock:
+                        seen_divergent_edits[label].add(edit_text)
+                    wall_s = 0.8 if label == "cargo" else (1.2 if label == "baseline" else 0.6)
+                    if label != "cargo":
+                        stderr = "forge:   hit wt_core 32768 200 hardlink\nforge:   miss wt_engine 16384 500 stored\n"
+                elif "wt-engine-body-wt-first-" in edit_text:
+                    wall_s = 1.0 if label == "cargo" else (4.0 if label == "baseline" else 1.1)
+                    if label != "cargo":
+                        stderr = "forge:   miss wt_engine 16384 900 stored\n"
+                elif "wt-engine-body-wt-second-" in edit_text:
+                    wall_s = 1.0
+                    if label != "cargo":
+                        stderr = "forge:   miss wt_engine 16384 300 stored\n"
+                elif cwd.name.endswith("-fresh"):
+                    wall_s = 2.0 if label == "cargo" else (0.9 if label == "baseline" else 0.3)
+                    if label == "head":
+                        stderr = "forge:   hit wt_core 65536 400 hardlink\nforge:   hit wt_engine 32768 600 hardlink\n"
+                    elif label == "baseline":
+                        stderr = "forge:   hit wt_core 65536 400 copy\nforge:   hit wt_engine 32768 600 copy\n"
+                else:
+                    # parallel-4wt-cold
+                    wall_s = 2.5 if label == "cargo" else (1.8 if label == "baseline" else 1.0)
+                    if label == "head":
+                        stderr = "forge:   hit serde 65536 300 hardlink\nforge:   miss wt_engine 16384 400 stored\n"
+                    elif label == "baseline":
+                        stderr = "forge:   miss serde 65536 300 stored\nforge:   miss wt_engine 16384 400 stored\n"
+
+                return {
+                    "returncode": 0,
+                    "timed_out": False,
+                    "wall_s": wall_s,
+                    "utime_s": wall_s * 0.8,
+                    "stime_s": wall_s * 0.2,
+                    "cpu_s": wall_s,
+                    "stdout": "",
+                    "stderr": stderr,
+                }
+
+            with (
+                patch.dict(os.environ, {"CARGO_INCREMENTAL": "0", "CARGO_BUILD_BUILD_DIR": "/poisoned/build-dir"}),
+                patch.object(bench, "ensure_toolchain_installed", return_value=True),
+                patch.object(bench, "run_timed", side_effect=fake_run_timed),
+            ):
+                res = bench.run_worktree_stress_suite(
+                    work_dir,
+                    "nightly-2026-11-13",
+                    baseline,
+                    head,
+                    worktree_count=4,
+                    sample_interval_s=0.05,
+                )
+
+            self.assertEqual(res["status"], "ok")
+            self.assertEqual(res["fixture"], "builtin-3crate")
+            self.assertEqual(res["config"]["worktree_count"], 4)
+            # Every single build ran inside a genuine detached git worktree.
+            self.assertTrue(seen_wt_git_files)
+            self.assertTrue(all(seen_wt_git_files))
+            # Isolated FORGE_HOME per Forge variant.
+            self.assertEqual(len(seen_forge_homes["baseline"]), 1)
+            self.assertEqual(len(seen_forge_homes["head"]), 1)
+            self.assertNotEqual(seen_forge_homes["baseline"], seen_forge_homes["head"])
+            # All 4 worktrees received 4 distinct 1-line edits in parallel-4wt-divergent-edits.
+            for label in ("cargo", "baseline", "head"):
+                self.assertEqual(len(seen_divergent_edits[label]), 4)
+                self.assertEqual(res[label]["scenarios"]["parallel-4wt-cold"]["parallel_workers"], 4)
+                self.assertEqual(res[label]["scenarios"]["parallel-4wt-divergent-edits"]["parallel_workers"], 4)
+                self.assertEqual(res[label]["scenarios"]["edit-first-after-worktree"]["runs_total"], 1)
+                self.assertEqual(res[label]["scenarios"]["edit-second-after-worktree"]["runs_total"], 1)
+            # Store breakdown aggregated across 4 concurrent workers.
+            head_cold_st = res["head"]["scenarios"]["parallel-4wt-cold"]["store_stats"]
+            self.assertEqual(head_cold_st["hits"], 4)
+            self.assertEqual(head_cold_st["hits_hardlink"], 4)
+            self.assertEqual(head_cold_st["misses"], 4)
+            # Warm second-checkout must hit the store with zero misses (no CARGO_BUILD_BUILD_DIR poisoning).
+            for label in ("baseline", "head"):
+                sc2_st = res[label]["scenarios"]["second-checkout"]["store_stats"]
+                self.assertGreater(sc2_st["hits"], 0)
+                self.assertEqual(sc2_st["misses"], 0)
+            # Hardlinked head uses strictly less combined allocated disk across 4 worktrees + store than copying baseline.
+            head_alloc = res["head"]["scenarios"]["parallel-4wt-cold"]["disk"]["combined"]["allocated_bytes"]
+            base_alloc = res["baseline"]["scenarios"]["parallel-4wt-cold"]["disk"]["combined"]["allocated_bytes"]
+            self.assertLess(head_alloc, base_alloc)
+            # Temporary worktrees, targets, and forge homes were cleaned up after each variant.
+            suite_work = work_dir / "suite-worktree-stress"
+            for label in ("cargo", "baseline", "head"):
+                self.assertFalse((suite_work / f"forge-home-{label}").exists())
+                self.assertFalse((suite_work / f"wt-{label}-fresh").exists())
+                self.assertFalse((suite_work / f"target-{label}-wt1").exists())
+
+    def test_worktree_stress_regressions_merge_and_markdown_rendering(self) -> None:
+        def _ok_wts_sc(
+            wall: float,
+            rss: int,
+            rustc_n: int,
+            *,
+            workers: int = 1,
+            alloc_bytes: int | None = None,
+            store_stats: dict | None = None,
+        ) -> dict:
+            disk = (
+                {"combined": {"allocated_bytes": alloc_bytes, "apparent_bytes": alloc_bytes * 2}}
+                if alloc_bytes is not None
+                else None
+            )
+            return {
+                "status": "ok",
+                "parallel_workers": workers,
+                "runs_total": workers,
+                "runs_ok": workers,
+                "runs_failed": 0,
+                "wall_s": wall,
+                "wall_median_s": wall,
+                "worker_wall_s": [wall] * workers,
+                "cpu_s": wall * workers,
+                "cpu_median_s": wall * workers,
+                "worker_cpu_s": [wall] * workers,
+                "peak_rss_bytes": rss,
+                "peak_concurrent_rustc": rustc_n,
+                "peak_concurrent_procs": rustc_n + workers,
+                "rss_samples": 20,
+                "rss_sampler": "procfs",
+                "disk": disk,
+                "store_stats": store_stats,
+                "fallbacks": 0,
+                "whole_build_fallback": False,
+                "fallback_details": {"count": 0, "whole_build_fallback": False, "whole_build_reason": None, "crates": []},
+                "error": None,
+            }
+
+        def _make_variant(
+            *,
+            scale: float = 1.0,
+            e1_wall: float = 1.5,
+            e2_wall: float = 1.2,
+            div_rss: int = 800_000_000,
+            cold_disk: int = 500_000_000,
+            is_forge: bool = True,
+            extra_fb: int = 0,
+        ) -> dict:
+            st_cold = (
+                {
+                    "hits": 60,
+                    "misses": 20,
+                    "stored": 20,
+                    "hit_rate_pct": 75.0,
+                    "hits_clone": 0,
+                    "hits_hardlink": 60,
+                    "hits_copy": 0,
+                    "hits_other": 0,
+                    "hit_bytes_total": 120_000_000,
+                    "source": "verbose",
+                }
+                if is_forge
+                else None
+            )
+            scs = {
+                "parallel-4wt-cold": _ok_wts_sc(12.0 * scale, 900_000_000, 8, workers=4, alloc_bytes=cold_disk, store_stats=st_cold),
+                "parallel-4wt-divergent-edits": _ok_wts_sc(6.0 * scale, div_rss, 4, workers=4, alloc_bytes=cold_disk + 20_000_000),
+                "second-checkout": _ok_wts_sc(1.5 * scale, 200_000_000, 1, workers=1, alloc_bytes=cold_disk // 2, store_stats=st_cold),
+                "edit-first-after-worktree": _ok_wts_sc(e1_wall, 300_000_000, 1, workers=1),
+                "edit-second-after-worktree": _ok_wts_sc(e2_wall, 250_000_000, 1, workers=1),
+            }
+            return {
+                "status": "ok",
+                "scenarios": scs,
+                "first_vs_second_edit_ratio": round(e1_wall / e2_wall, 3),
+                "fallbacks": extra_fb,
+                "whole_build_fallback": False,
+                "fallback_details": {"count": extra_fb, "whole_build_fallback": False, "whole_build_reason": None, "crates": []},
+                "forge_fallback_warnings": {
+                    "total_unique_crates": extra_fb,
+                    "whole_build_fallback": False,
+                    "crates": [],
+                    "by_scenario": {"parallel-4wt-cold": {"count": extra_fb}} if extra_fb else {},
+                },
+                "error": None,
+            }
+
+        ok_rep = {
+            "schema_version": 1,
+            "generated_at": "2026-12-08T00:00:00Z",
+            "host": {"target": "x86_64-unknown-linux-gnu"},
+            "refs": {"baseline": {"label": "v0.1.8", "sha": "aaaaaaaaaa"}, "head": {"label": "HEAD", "sha": "bbbbbbbbbb"}},
+            "config": {"max_regression_pct": 5.0},
+            "suites": {
+                "worktree-stress": {
+                    "status": "ok",
+                    "fixture": "builtin-3crate",
+                    "toolchain": "nightly-2026-11-13",
+                    "scenarios": list(bench.WORKTREE_STRESS_SCENARIOS),
+                    "config": {"worktree_count": 4, "cargo_args": ["build", "--workspace"]},
+                    "cargo": _make_variant(scale=1.8, e1_wall=2.0, e2_wall=1.5, is_forge=False),
+                    "baseline": _make_variant(scale=1.0),
+                    "head": _make_variant(scale=1.0),
+                }
+            },
+        }
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "wts.json"
+            p.write_text(json.dumps(ok_rep), encoding="utf-8")
+            merged = bench.merge_reports([p], max_regression_pct=5.0)
+        self.assertEqual(merged["regressions"], [])
+        md = bench.render_markdown(merged)
+        self.assertIn("### `worktree-stress`", md)
+        self.assertIn("`parallel-4wt-cold`", md)
+        self.assertIn("`parallel-4wt-divergent-edits`", md)
+        self.assertIn("`edit-first-after-worktree` (run 1)", md)
+        self.assertIn("`edit-second-after-worktree` (run 2)", md)
+        self.assertIn("1st / 2nd edit ratio (after worktree)", md)
+        self.assertIn("4-wt cold combined disk (alloc / app)", md)
+        self.assertIn("Store Restore Breakdown (`FORGE_VERBOSE=1`)", md)
+
+        # Regressions: first-edit spike + parallel RSS spike + combined disk spike + fallback increase.
+        reg_rep = json.loads(json.dumps(ok_rep))
+        reg_rep["suites"]["worktree-stress"]["head"] = _make_variant(
+            scale=1.0,
+            e1_wall=4.5,
+            e2_wall=1.2,
+            div_rss=1_100_000_000,
+            cold_disk=700_000_000,
+            extra_fb=1,
+        )
+        regs, _ = bench.analyze_report_findings(reg_rep, 5.0)
+        metrics = {r["metric"] for r in regs}
+        self.assertIn("edit-first-after-worktree (wall)", metrics)
+        self.assertIn("parallel-4wt-divergent-edits (peak RSS)", metrics)
+        self.assertIn("parallel-4wt-cold (combined disk)", metrics)
+        self.assertIn("LLVM fallbacks", metrics)
+
+        # Small RSS jitter below 16 MiB floor must NOT false-positive.
+        jitter_rep = json.loads(json.dumps(ok_rep))
+        jitter_rep["suites"]["worktree-stress"]["baseline"]["scenarios"]["parallel-4wt-divergent-edits"]["peak_rss_bytes"] = 50_000_000
+        jitter_rep["suites"]["worktree-stress"]["head"]["scenarios"]["parallel-4wt-divergent-edits"]["peak_rss_bytes"] = 58_000_000
+        jitter_regs, _ = bench.analyze_report_findings(jitter_rep, 5.0)
+        self.assertEqual(jitter_regs, [])
+
+        # Moderate single-sample wall (+10%) and RSS (+10%) jitter must route to noisy_deltas, not regressions.
+        noisy_rep = json.loads(json.dumps(ok_rep))
+        noisy_rep["suites"]["worktree-stress"]["head"]["scenarios"]["edit-first-after-worktree"]["wall_s"] = 1.65
+        noisy_rep["suites"]["worktree-stress"]["head"]["scenarios"]["edit-first-after-worktree"]["wall_median_s"] = 1.65
+        noisy_rep["suites"]["worktree-stress"]["head"]["scenarios"]["parallel-4wt-divergent-edits"]["peak_rss_bytes"] = 880_000_000
+        noisy_regs, noisy_info = bench.analyze_report_findings(noisy_rep, 5.0)
+        self.assertEqual(noisy_regs, [])
+        noisy_metrics = {n["metric"] for n in noisy_info}
+        self.assertIn("edit-first-after-worktree (wall)", noisy_metrics)
+        self.assertIn("parallel-4wt-divergent-edits (peak RSS)", noisy_metrics)
 
 
 if __name__ == "__main__":

@@ -40,8 +40,13 @@ impl Cfg {
         // is the fill cursor of `s` and ends up as the start of `s + 1`.
         pred_start.clear();
         pred_start.resize(n + 2, 0u32);
+        let mut recorded = BitSet::new(n);
         for &b in &f.layout {
-            if succ_range[b.index()].1 != 0 {
+            // A block listed twice is recorded at its first position only:
+            // recording it again would move its range past the edges of the
+            // blocks in between, and the fill below walks `succ_range` in
+            // layout order.
+            if !recorded.insert(b.index()) {
                 continue;
             }
             let start = succ_data.len();
@@ -569,6 +574,33 @@ mod tests {
                 assert!(!cfg.is_current(&f));
             }
         }
+    }
+
+    #[test]
+    fn duplicate_layout_blocks_keep_later_predecessors() {
+        // `d` returns (no successors) and is listed twice: the second
+        // listing used to overwrite its recorded range with one starting
+        // past the successor pool, so the predecessor fill skipped `x` and
+        // the dominator tree then indexed an undefined dominator.
+        let mut f = Function::default();
+        let a = f.append_block();
+        let d = f.append_block();
+        let x = f.append_block();
+        let z = f.append_block();
+        let t = f.make_inst(InstData::Jump { dest: BlockCall { block: x, args: ValueList::EMPTY } }, &[]);
+        f.append_inst(a, t);
+        let t = f.make_inst(InstData::Return { args: ValueList::EMPTY }, &[]);
+        f.append_inst(d, t);
+        let t = f.make_inst(InstData::Jump { dest: BlockCall { block: z, args: ValueList::EMPTY } }, &[]);
+        f.append_inst(x, t);
+        let t = f.make_inst(InstData::Return { args: ValueList::EMPTY }, &[]);
+        f.append_inst(z, t);
+        f.layout = vec![a, d, x, z, d];
+        let cfg = Cfg::compute(&f);
+        assert_eq!(cfg.preds(x), &[a]);
+        assert_eq!(cfg.preds(z), &[x]);
+        let dt = DomTree::compute(&f, &cfg);
+        assert!(dt.dominates(a, z) && dt.dominates(x, z));
     }
 
     #[test]

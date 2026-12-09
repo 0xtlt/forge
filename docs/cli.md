@@ -30,8 +30,10 @@ These flags are taken out of the command line before Cargo sees it.
 |---|---|
 | `--llvm` | Compile with LLVM instead of the Forge backend (the store and parallel frontend stay on) |
 | `--no-store` | Do not read or write the shared store |
-| `--unwind` | Compile units without `panic=abort` with Forge as well. This is already the default unless the profile sets `panic = "abort"`. On `x86_64-pc-windows-msvc` these units otherwise use LLVM; `--unwind` compiles them with Forge's `__CxxFrameHandler3` funclets (experimental) |
+| `--explain-misses` | Record what went into the key of every unit the build stores or reuses, and end the build with why units were compiled instead of taken from the store. Off by default: without it, a build hashes no key twice and writes no key record. Same as `FORGE_EXPLAIN_MISSES=1`. See [Why units miss the store](#why-units-miss-the-store) |
+| `--unwind` | Compile units without `panic=abort` with Forge as well. This is already the default unless the profile sets `panic = "abort"` (wasm32 units that unwind always use LLVM). On `x86_64-pc-windows-msvc`, these units use Forge's `__CxxFrameHandler3` funclets |
 | `--host-macros` | Also compile proc-macros and host libraries with Forge (macOS and Linux glibc hosts). Same as `FORGE_HOST_MACROS=1`. A proc-macro that rustc cannot load goes back to LLVM |
+| `--no-llvm-fallback` | Fail instead of compiling target code with LLVM (see below). Same as `FORGE_NO_LLVM_FALLBACK=1`. For CI and release gates |
 | `--power auto\|eco\|max` | How much of the machine a build uses. Same as `FORGE_POWER`, and the flag wins |
 
 ### When LLVM is used instead
@@ -40,7 +42,9 @@ These flags are taken out of the command line before Cargo sees it.
 
 - `--llvm` was passed, the target is not supported, or the plugin is missing or was built for another rustc. An installation problem is reported as `forge: warning:` and points to `forge doctor`.
 - Per crate: build scripts and proc-macros (these run inside the compiler), and any crate the backend cannot compile yet. The first attempt fails, `forge` records it in the store and retries that crate with LLVM. Later builds go straight to LLVM. Each such crate gets one `forge: warning:` line per build.
-- `wasm32` units without `-Cpanic=abort`.
+- `wasm32` units without `-Cpanic=abort`, and doc tests when `rustdocflags` are set in a cargo config.
+
+With `--no-llvm-fallback`, every case above except build scripts and proc-macros is a `forge: error:` instead, and the build fails (exit 101) before cargo runs, or, for a crate, when the backend fails on it. A wasm32 crate that unwinds only because `-C panic=unwind` in RUSTFLAGS overrides the profile's `panic = "abort"` fails when cargo compiles it, before rustc runs. So does target code whose flags (RUSTFLAGS, a profile's `codegen-backend`) select another backend with `-Zcodegen-backend`, and doc tests whose rustdocflags do. Doc tests count only when they run (not for `bench`, `--no-run`, or a selection of targets without `--doc`). Crates an earlier build gave to LLVM are compiled with Forge again, and a crate the backend cannot compile fails the build without being recorded. Build scripts and proc-macros still use LLVM: they run inside the compiler, not in the program. With `--host-macros` too, a proc-macro or host library Forge fails on goes back to LLVM as usual (with its warning), and the crate that loaded it is not blamed. The standard library is not checked: the prebuilt one is LLVM's, and with `FORGE_BUILD_STD=1` (`-Zbuild-std`) `compiler_builtins` on `wasm32` and `proc_macro` on targets other than AArch64 stay on LLVM without an error.
 
 ## Power and CPU use
 
@@ -290,7 +294,7 @@ Runs that Cargo command with `--target <TRIPLE>`, using the same short names as 
 
 ## `forge store`
 
-The store (`~/.forge/store` by default) holds one file per distinct content (`blobs/<sha256>`) and one manifest per compiled unit. The active store root is resolved in order from:
+The store (`~/.forge/store` by default) holds one file per distinct content (`v2/blobs/<blake3>`) and one manifest per compiled unit. The active store root is resolved in order from:
 
 1. `FORGE_STORE` (when non-empty)
 2. Longest directory prefix match in `[store.projects]` in `$FORGE_HOME/config.toml` (keys are matched lexically as written after `~/` expansion; `forge store config set --project` canonicalizes keys when writing them)
@@ -302,13 +306,60 @@ Leading `~/` expands against the user's home directory, and relative paths in `$
 | Command | Effect |
 |---|---|
 | `forge store status` | Size, units, source, cross-filesystem check, and space saved (the default subcommand) |
-| `forge store gc [--older-than DAYS] [--max-size N[K\|M\|G]] [--all]` | Drop units unused for 30 days (or `DAYS`), or the least recently used ones above `--max-size`, then unreferenced files. Also prunes the C/C++ object cache and empties the quarantine by age |
+| `forge store gc [--older-than DAYS] [--max-size N[K\|M\|G]] [--all]` | Drop units unused for 30 days (or `DAYS`), or above `--max-size` (default: `[store] max_size`, if set) the least recently used binaries, test harnesses and other final links first, then the least recently used of the rest, then unreferenced files. Also prunes the C/C++ object cache, empties the quarantine by age (and counts it toward `--max-size`, evicting quarantined files with the other non-final-link entries in least-recently-used order), and reclaims legacy `v1/` store entries by age (or immediately with `--all`) |
 | `forge store verify [--dry-run]` | Rehash every file and quarantine what is damaged or tampered with. See [Security](security.md#store-integrity) |
+| `forge store explain PACKAGE[@VERSION]` | List the stored variants of a package and how each differs from the newest. See [Why units miss the store](#why-units-miss-the-store) |
 | `forge store path` | Print the active store's location |
 | `forge store config` | Print the active store root, its source, and `$FORGE_HOME/config.toml` |
 | `forge store config set <PATH>` | Set `[store] path` globally in `$FORGE_HOME/config.toml` |
 | `forge store config set --project [DIR] <PATH>` | Set a per-project store override in `[store.projects]` (`DIR` defaults to `.`) |
 | `forge store config unset [--project [DIR]]` | Remove the global or per-project store override |
+| `forge store config set --max-size N[K\|M\|G]` | Set `[store] max_size`: after a build that compiled anything, a store (or C/C++ object cache) above that size is collected in the background down to 90% of it, in `forge store gc --max-size` order (final links first, then least recently used first), at most once every 5 minutes. The collection never waits for a build, and a build never waits for it: a unit compiled while a collection runs is not stored |
+| `forge store config unset --max-size` | Remove `[store] max_size` |
+| `forge store s3 check` | Verify `[store.s3]` / `FORGE_STORE_S3_*` config, credentials, bucket connectivity, and missing-key `404` behavior (`s3:ListBucket`) |
+
+### Remote S3-compatible cache (L2)
+
+Forge can layer an S3-compatible bucket behind the local L1 store (AWS S3, Cloudflare R2, MinIO, Tigris, Garage, Wasabi, Backblaze B2, DigitalOcean Spaces, Ceph RGW, LocalStack) using an embedded `object_store` + `rustls` (backed by `aws-lc-rs`) client and statically linked `zstd` — zero system `curl` or `openssl-sys` runtime dependency (100% self-contained runtime binary), with HTTP/2 keep-alive, automatic retries on `429`/`503`, size-aware operation timeouts, and multipart uploads for large blobs. Local L1 is always checked first with zero network or async runtime overhead; on an L1 miss, Forge queries S3 for the Zstandard-compressed (level 3) unit manifest (`<prefix>/v2/units/<aa>/<unit_key>.json.zst`), streams missing blobs (`<prefix>/v2/blobs/<aa>/<blob_blake3>.zst`) to staged files on disk while verifying every blob's BLAKE3 digest before publishing into local L1, and restores outputs normally. After a local compile, Forge checks each blob with `HEAD` and uploads missing blobs (up to 512 MiB) before the unit manifest so concurrent readers never observe incomplete manifests. Any network, TLS, auth, or remote error fails open to local compilation.
+
+**Scope and semantics:**
+- **Non-link units only (`rlib`, `lib`, `rmeta`).** Only library/metadata compilation units are fetched from or uploaded to S3. Host-linked artifacts (executables, test binaries, `dylib`/`cdylib`/`staticlib`, proc-macros, and build scripts) stay in local L1 because system libraries, glibc, and SDKs are keyed by path rather than content. Units built with `-C target-cpu=native` also skip S3 fetch and upload.
+- **Manifest keying (`k1`).** Remote unit manifests are keyed by `k1` (`<prefix>/v2/units/<aa>/<k1>.json.zst`), so last writer wins across branches with identical `k1` (same flags and dependencies) and different `k2` (different source files); a mismatched `k2` is rejected on fetch and compiles locally.
+- **Compile-time `env!()` / `option_env!()`.** Values read at compile time via `env!()` or `option_env!()` are recorded in unit manifests and embedded in `.rlib` metadata uploaded to the shared bucket.
+- **Required IAM permissions.** All principals (both read-only and read-write) require `s3:ListBucket` in addition to `s3:GetObject` (and `s3:PutObject` for writers) so nonexistent keys return HTTP `404` rather than `403`. Run `forge store s3 check` to probe both the bucket and a missing key.
+- **Offline mode.** `--offline`, `--frozen`, `CARGO_NET_OFFLINE=true`, and `FORGE_OFFLINE=1` disable S3 remote cache access cleanly.
+
+Configure under `[store.s3]` in `$FORGE_HOME/config.toml` (never put credentials in `config.toml`; pass them via environment variables or the standard AWS credential chain):
+
+```toml
+[store.s3]
+bucket = "my-forge-cache"
+region = "auto"                                        # or AWS region (default: AWS_REGION / us-east-1)
+endpoint = "https://<account>.r2.cloudflarestorage.com" # optional; defaults to AWS S3
+prefix = "ci/forge"                                    # optional key prefix
+path_style = true                                      # default: true when endpoint is set or AWS bucket contains `.`, false otherwise
+read_only = false                                      # default: false (always read-only without credentials)
+allow_http = false                                     # default: false (loopback HTTP allowed for local dev)
+timeout_secs = 30                                      # default: 30 (valid range: 1..=600; per-chunk stall timeout + base of size-aware total timeout)
+```
+
+Environment variables override `config.toml`: `FORGE_STORE_S3_BUCKET`, `FORGE_STORE_S3_REGION`, `FORGE_STORE_S3_ENDPOINT`, `FORGE_STORE_S3_PREFIX`, `FORGE_STORE_S3_PATH_STYLE`, `FORGE_STORE_S3_READ_ONLY`, `FORGE_STORE_S3_ALLOW_HTTP`, `FORGE_STORE_S3_TIMEOUT_SECS`. Explicit `FORGE_STORE_S3_ACCESS_KEY_ID` / `FORGE_STORE_S3_SECRET_ACCESS_KEY` / `FORGE_STORE_S3_SESSION_TOKEN` credentials take precedence; otherwise Forge falls back to `AWS_*` env vars, WebIdentity OIDC (`AWS_WEB_IDENTITY_TOKEN_FILE` + `AWS_ROLE_ARN`), ECS/EKS container credentials, static key profiles in `~/.aws/credentials` (`AWS_PROFILE`; for SSO, assume-role, or `credential_process`, export credentials via `aws configure export-credentials` or `AWS_*` env vars), opt-in EC2 IMDS (probed only when `AWS_EC2_METADATA_DISABLED=false`, `AWS_METADATA_ENDPOINT`, or `AWS_EXECUTION_ENV` is set so developer laptops are not probed by default), or unsigned public-read (`read_only`) when unauthenticated. Run `forge store s3 check` to verify connectivity and permissions. See [Security](security.md#remote-s3-cache-trust-boundary).
+
+### Why units miss the store
+
+Key records are opt-in. A build with `--explain-misses` (or `FORGE_EXPLAIN_MISSES=1`, for every build of a shell or CI job) keeps, with every unit it stores, what went into the unit's key, input by input, and records the units it takes from the store that have no record yet (also those it takes from the S3 remote cache into the local store; records are never uploaded). Without the option a build hashes no key a second time and writes no record. Records live in `v2/keys/`: `forge store status` counts them with the manifests, and `gc` (including `--max-size`) removes a record with the last unit stored under its key. Only settings show their values (`-C opt-level`, `--target`, features, cfgs); paths, linker arguments and environment variables are recorded as digests. The build also compares every unit it compiles with the closest stored unit of the same package version, crate and root source file, and ends with the dimensions they differ in, most common first:
+
+```text
+forge: 0 units from the store, 21 compiled (21 added to the store)
+forge: why 21 units were compiled (--explain-misses):
+forge:     20  codegen flags: added -C target-cpu=native
+forge:      2  build script output: OUT_DIR changed
+forge:      2  target cfg: CARGO_CFG_TARGET_FEATURE changed
+forge:      1  nothing stored to compare with: app-b 0.1.0
+forge: hint: key records are kept only for the units a build with --explain-misses (or FORGE_EXPLAIN_MISSES=1) stores or takes from the store: build once with it where the other units were stored
+```
+
+A unit counts under every dimension it differs in, except the ones that follow from other units: `only dependencies differ` means a crate below it was compiled differently, and `metadata` (Cargo's hash, `OUT_DIR`'s path) is never counted on its own. `nothing stored to compare with` means no unit of that package version and target is stored with a record: the units were stored by builds without `--explain-misses`. Build once with the option in the checkout that stored them (it records the units it reuses), and later misses are explained. `sources or env!() values` means the same key with other sources; `not stored` gives the reason a unit could not be stored. With `FORGE_VERBOSE=1`, each unit's explanation is printed as well. `forge store explain` says the same when a package has no record. A store can be shared with other users, so the explanation and `forge store explain` print control characters, Unicode direction overrides and line separators from records escaped (`\u{1b}`), never as terminal escape sequences or reordered text.
 
 On Unix, when a reflink clone fails with `EXDEV` because the store and `target/` are on different filesystems, Forge falls back to copying and emits a once-per-build note pointing to `forge store config set --project <path>`. `forge doctor` and `forge store status` also check for a cross-filesystem mismatch.
 
@@ -359,7 +410,7 @@ forge self-update --force            # reinstall even if that version is install
 forge --forge-version                # Forge's version, commit, release channel and pinned toolchain
 ```
 
-Downloads `forge-<tag>-<target>.tar.gz` and `SHA256SUMS.txt` from the GitHub release with `curl`, refuses the archive unless its SHA-256 matches, unpacks it with `tar` inside `FORGE_HOME` (default `~/.forge`), runs the new `forge setup` in the staging directory, then installs the binary, bundled plugins and their generated toolchain markers by atomic renames. A setup failure leaves the installed files in place. If a rename fails, Forge restores the earlier files and reports where any backups that could not be restored were kept. A build running at that moment sees the old file or the new one, never half of one. Upgrading from `v0.1.2` installs the new `forge` binary and the primary `1.100.1` stable plugin in the first pass (`v0.1.2` only installs the top-level plugin before deleting its staging directory); run `forge self-update --force` (or `install.sh`) once afterward if you also want the additional bundled plugins (`1.99.1` and `nightly-2026-11-13`). From `v0.1.3` onward, `forge self-update` installs all bundled plugins in a single pass. Prebuilt releases exist for `aarch64-apple-darwin`, `x86_64-unknown-linux-gnu` and `aarch64-unknown-linux-gnu` (glibc). `FORGE_REPO` (default `0xtlt/forge`) points at another repository.
+Downloads `forge-<tag>-<target>.tar.gz` and `SHA256SUMS.txt` from the GitHub release with `curl`, refuses the archive unless its SHA-256 matches, unpacks it with `tar` inside `FORGE_HOME` (default `~/.forge`), runs the new `forge setup` in the staging directory, then installs the binary, bundled plugins and their generated toolchain markers by atomic renames. A setup failure leaves the installed files in place. If a rename fails, Forge restores the earlier files and reports where any backups that could not be restored were kept. A build running at that moment sees the old file or the new one, never half of one. Upgrading from `v0.1.2` installs the new `forge` binary and the primary `1.100.1` stable plugin in the first pass (`v0.1.2` only installs the top-level plugin before deleting its staging directory); run `forge self-update --force` (or `install.sh`) once afterward if you also want the additional bundled plugins (`1.99.1` and `nightly-2026-11-13`). From `v0.1.3` onward, `forge self-update` installs all bundled plugins in a single pass. Prebuilt releases exist for `aarch64-apple-darwin`, `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu` (glibc) and, experimentally, `x86_64-pc-windows-msvc`. On Windows a running `forge.exe` or loaded backend cannot be overwritten, so the old files are renamed into `forge-update-backup-*` first; a backup directory that is still in use is removed by a later update after a day. `FORGE_REPO` (default `0xtlt/forge`) points at another repository.
 
 The stable channel compares release tags, the nightly channel compares the commit in the release's `manifest.json`. A build from source reports the `dev` channel, so `forge self-update` always replaces it. When `FORGE_OFFLINE=1` is set, `forge self-update` exits with an error without making any network requests.
 
@@ -393,12 +444,18 @@ Without `--big`, `forge gen` writes `N` functions. With `--big`, it instead writ
 | `FORGE_THREADS` | rustc `-Zthreads` for every unit (`1` turns the parallel frontend off) |
 | `FORGE_CODEGEN_THREADS` | Most threads one rustc's optimizer and code generator use |
 | `FORGE_SCHEDULER=0` | Do not share the CPU budget with other builds on the machine |
+| `FORGE_SCHEDULER_MEM=0` | Disable memory-aware concurrency gating and per-crate RSS weight tracking |
+| `FORGE_MAX_MEMORY` | Override the scheduler's memory budget across concurrent builds (e.g. `8G`, `4096M`, `1.5GiB`) |
+| `FORGE_SINGLE_FLIGHT=0` | Disable cross-worktree single-flight deduplication of concurrent identical compiles |
 | `FORGE_NO_JOBSERVER_THREADS=1` | One backend thread per rustc under a pipe jobserver |
 | `FORGE_HOST_MACROS=1` | Same as `--host-macros` |
+| `FORGE_NO_LLVM_FALLBACK=1` | Same as `--no-llvm-fallback` |
 | `FORGE_BUILD_STD=1` | `build` and `run`: compile std with Forge too (`-Zbuild-std`, needs `rust-src`; `std,panic_abort` on `wasm32-*`), stored once per toolchain and flags |
 | `FORGE_LTO` | `0` off, `1` on anywhere, `auto` (default for release executables). See [Architecture](architecture.md#whole-program-lto) |
 | `FORGE_NATIVE_CACHE` | `0`: do not cache C/C++ objects. `1`: use the built-in cache even when `ccache` is installed |
 | `FORGE_STORE_VERIFY=1` | Quarantine and report store entries that fail verification during builds |
+| `FORGE_STORE_S3_*` | Configure or override the S3-compatible remote L2 build cache (`BUCKET`, `REGION`, `ENDPOINT`, `PREFIX`, `PATH_STYLE`, `READ_ONLY`, `ALLOW_HTTP`, `TIMEOUT_SECS`, `ACCESS_KEY_ID`, `SECRET_ACCESS_KEY`, `SESSION_TOKEN`); excluded from cache keys and stripped from child `rustc` / `rustdoc` environments |
+| `FORGE_STORE_INCREMENTAL=1` | Opt-in portable cross-worktree incremental session caching (`1`/`true`/`yes`/`on`; off by default). Stores finalized sessions in `v2/incr/` on cold misses and stages lazy `.forge-pending/` pointers on store hits for warm first edits (nightly or Forge plugin builds; respects `RUSTC_BOOTSTRAP=-1`, never enables `RUSTC_BOOTSTRAP=1` on stable `--llvm`) |
 | `FORGE_ALLOW_UNTRUSTED_BACKEND=1` | Load a plugin that other users could have replaced (with a warning) |
 | `FORGE_EXPERIMENTAL_WINDOWS=1` | Enable the x64 Windows targets and hosts |
 | `FORGE_RELOCATE_WORKSPACE=0` | Keep workspace crates tied to their checkout (no sharing across worktrees) |
@@ -406,5 +463,6 @@ Without `--big`, `forge gen` writes `N` functions. With `--big`, it instead writ
 | `FORGE_NO_PROBE_CACHE=1` | Send Cargo's `rustc -vV` / `--print=cfg` probes to rustc every time instead of `$FORGE_HOME/cache` |
 | `FORGE_VERBOSE=1` | One line per rustc invocation: store hit or miss, and why a unit was not stored |
 | `FORGE_KEY_TRACE=<dir>` | Write what went into each store key |
+| `FORGE_EXPLAIN_MISSES=1` | Same as `--explain-misses`: record key inputs and explain misses (off by default; not part of any key) |
 
 Backend tuning and debug knobs are listed in [Architecture → Environment variables](architecture.md#environment-variables).

@@ -1133,32 +1133,71 @@ fn dec_inst(r: &mut Reader<'_>) -> io::Result<InstData> {
 pub(crate) fn write_func_decl<const COUNT: bool>(w: &mut Writer<'_, COUNT>, d: &FuncDecl) {
     w.str(&d.name);
     write_signature(w, &d.sig);
-    w.u8(enc_linkage(d.linkage));
+    // Bit 7 of the linkage byte marks an explicit non-zero function alignment
+    // (encoded as a trailing u32 after the flags/metadata fields).
+    w.u8(enc_linkage(d.linkage) | (((d.align != 0) as u8) << 7));
     let flags = enc_inline(d.inline)
         | ((d.cold as u8) << 2)
         | ((d.noreturn as u8) << 3)
         | ((d.nounwind as u8) << 4)
         | ((d.drop_glue as u8) << 5)
+        | ((d.target_features.is_some() as u8) << 6)
         | ((d.wasm_import.is_some() as u8) << 7);
     w.u8(flags);
+    if let Some(tf) = &d.target_features {
+        let feats = tf.as_slice();
+        w.len(feats.len());
+        for feat in feats {
+            w.str(feat);
+        }
+    }
     if let Some(import) = &d.wasm_import {
         w.str(&import.module);
         w.str(&import.name);
+    }
+    if d.align != 0 {
+        w.varu32(d.align);
     }
 }
 
 pub(crate) fn read_func_decl(r: &mut Reader<'_>) -> io::Result<FuncDecl> {
     let name = r.string()?;
     let sig = read_signature(r)?;
-    let linkage = dec_linkage(r.u8()?)?;
+    let raw_linkage = r.u8()?;
+    let has_align = (raw_linkage & 0x80) != 0;
+    let linkage = dec_linkage(raw_linkage & 0x7f)?;
     let flags = r.u8()?;
-    if flags & 0x40 != 0 {
-        return Err(invalid());
-    }
+    let target_features = if flags & 0x40 != 0 {
+        let (n, mut feats) = r.vec(2)?;
+        if n == 0 {
+            return Err(invalid());
+        }
+        for _ in 0..n {
+            let feat = r.string()?;
+            if !crate::TargetFeatures::is_valid_name(&feat)
+                || feats.last().is_some_and(|prev: &String| prev.as_str() >= feat.as_str())
+            {
+                return Err(invalid());
+            }
+            feats.push(feat);
+        }
+        Some(crate::TargetFeatures::from_sorted_unique(feats))
+    } else {
+        None
+    };
     let wasm_import = if flags & 0x80 != 0 {
         Some(Box::new(crate::WasmImport { module: r.string()?, name: r.string()? }))
     } else {
         None
+    };
+    let align = if has_align {
+        let a = r.varu32()?;
+        if a == 0 || !a.is_power_of_two() || a > (1 << 29) {
+            return Err(invalid());
+        }
+        a
+    } else {
+        0
     };
     Ok(FuncDecl {
         name,
@@ -1169,7 +1208,10 @@ pub(crate) fn read_func_decl(r: &mut Reader<'_>) -> io::Result<FuncDecl> {
         noreturn: (flags & 0x08) != 0,
         nounwind: (flags & 0x10) != 0,
         drop_glue: (flags & 0x20) != 0,
+        nocapture: 0,
         wasm_import,
+        target_features,
+        align,
     })
 }
 
@@ -1364,7 +1406,8 @@ pub(crate) fn write_function(w: &mut Writer<'_>, f: &Function, include_header: b
     // the bytes it was.)
     let locs_flag = if f.locs.is_empty() { 0 } else { LOCS_COLUMNS };
     w.u8(fp16 | ((f.pre_opt as u8) << 2) | ((has_tail as u8) << 3) | ((f.ptr_32 as u8) << 4) | (f.stack_protector.bits() << 5) | locs_flag);
-    w.u8(f.opt_cap);
+    debug_assert!(f.opt_cap <= 3, "opt_cap {} exceeds 2-bit wire range", f.opt_cap);
+    w.u8((f.opt_cap & 0x03) | ((f.opt_size.bits() & 0x03) << 4));
 
     w.len(f.insts.len());
     for inst in &f.insts {
@@ -1541,7 +1584,12 @@ pub(crate) fn read_function(
     };
     let pre_opt = (flags & 0x04) != 0;
     let ptr_32 = (flags & 0x10) != 0;
-    let opt_cap = r.u8()?;
+    let opt_byte = r.u8()?;
+    if (opt_byte & !0x33) != 0 {
+        return Err(invalid());
+    }
+    let opt_cap = opt_byte & 0x03;
+    let opt_size = crate::OptSize::from_bits((opt_byte >> 4) & 0x03).ok_or_else(invalid)?;
 
     let (n_insts, mut insts) = r.vec(1)?;
     for _ in 0..n_insts {
@@ -1741,6 +1789,7 @@ pub(crate) fn read_function(
             emit_order,
             heap_promoted,
             opt_cap,
+            opt_size,
             pre_opt,
             locs,
             pgo_entry_count: None,

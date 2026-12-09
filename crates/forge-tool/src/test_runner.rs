@@ -22,7 +22,7 @@
 //! Plain `forge test` is cargo's own runner, untouched. Doctests have no
 //! binary to list, and are not run here.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::OsString;
 use std::io::{IsTerminal, Read};
 use std::path::{Path, PathBuf};
@@ -344,14 +344,35 @@ pub fn parse_artifacts(stdout: &str) -> Vec<Binary> {
     // `(package_id, profile_dir)` so host and target builds do not leak
     // across resolver-2 workspaces.
     let mut script_env = HashMap::new();
+    // A package's binaries, which cargo names to its integration tests and
+    // benchmarks when they run (`CARGO_BIN_EXE_<name>`), keyed the same way.
+    // By name: cargo reports a binary again when forge runs it twice.
+    let mut bin_exes: HashMap<(String, Option<PathBuf>), BTreeMap<OsString, OsString>> = HashMap::new();
     for line in stdout.lines().filter(|l| l.starts_with('{')) {
         let Ok(message) = serde_json::from_str::<serde_json::Value>(line) else { continue };
+        if message["reason"] == "compiler-artifact"
+            && message["profile"]["test"] == false
+            && message["target"]["kind"].as_array().is_some_and(|kinds| kinds.iter().any(|k| k == "bin"))
+            && let (Some(package_id), Some(name), Some(exe)) =
+                (message["package_id"].as_str(), message["target"]["name"].as_str(), message["executable"].as_str())
+        {
+            // Cargo reports the copy in the profile directory itself.
+            let exe = Path::new(exe);
+            let profile_dir = profile_dir_of_exe(exe).or_else(|| exe.parent().map(Path::to_path_buf));
+            bin_exes.entry((package_id.to_string(), profile_dir)).or_default().insert(format!("CARGO_BIN_EXE_{name}").into(), exe.into());
+            continue;
+        }
         if message["reason"] != "build-script-executed" {
             continue;
         }
         let Some(package_id) = message["package_id"].as_str() else { continue };
-        let profile_dir = message["out_dir"].as_str().map(Path::new).and_then(profile_dir_of_out_dir);
+        let out_dir = message["out_dir"].as_str();
+        let profile_dir = out_dir.map(Path::new).and_then(profile_dir_of_out_dir);
         let vars = script_env.entry((package_id.to_string(), profile_dir)).or_insert_with(Vec::new);
+        // Cargo also sets the script's `OUT_DIR` when it runs the tests.
+        if let Some(out_dir) = out_dir {
+            vars.push((OsString::from("OUT_DIR"), OsString::from(out_dir)));
+        }
         for pair in message["env"].as_array().into_iter().flatten() {
             if let (Some(key), Some(value)) = (pair[0].as_str(), pair[1].as_str()) {
                 vars.push((OsString::from(key), OsString::from(value)));
@@ -397,11 +418,15 @@ pub fn parse_artifacts(stdout: &str) -> Vec<Binary> {
             env.push(("CARGO_MANIFEST_PATH".into(), manifest.as_os_str().to_owned()));
         }
         let profile_dir = profile_dir_of_exe(&exe);
+        let kind = message["target"]["kind"][0].as_str();
+        if matches!(kind, Some("test" | "bench")) {
+            env.extend(bin_exes.get(&(package_id.to_string(), profile_dir.clone())).into_iter().flatten().map(|(k, v)| (k.clone(), v.clone())));
+        }
         let vars = script_env
             .get(&(package_id.to_string(), profile_dir))
             .or_else(|| script_env.get(&(package_id.to_string(), None)));
         env.extend(vars.into_iter().flatten().cloned());
-        let proc_macro = message["target"]["kind"][0].as_str() == Some("proc-macro");
+        let proc_macro = kind == Some("proc-macro");
         binaries.push(Binary { id, manifest: manifest.to_path_buf(), exe, proc_macro, cwd, env, runner: Vec::new() });
     }
     binaries.sort_by(|a, b| (&a.id, &a.exe).cmp(&(&b.id, &b.exe)));
@@ -1470,12 +1495,14 @@ mod tests {
             artifact("lib", "app", true, Some("app-1")),
             // Built for the integration tests, not a test itself.
             artifact("bin", "app", false, Some("app")),
+            artifact("bin", "my-app", false, Some("my-app")),
             artifact("bin", "app", true, Some("app-2")),
             artifact("example", "demo", true, Some("demo-1")),
             artifact("bench", "speed", true, Some("speed-1")),
             artifact("proc-macro", "derive", true, Some("derive-1")),
             // forge ran cargo again.
             artifact("test", "it", true, Some("it-1")),
+            artifact("bin", "my-app", false, Some("my-app")),
             // Build scripts: this package's (after its tests: order does not matter), and another's.
             format!(r#"{{"reason":"build-script-executed","package_id":"path+file://{root}#app@0.3.0","linked_libs":[],"linked_paths":[],"cfgs":[],"env":[["FROM_SCRIPT","yes"],["EMPTY",""]],"out_dir":"/t/out"}}"#),
             r#"{"reason":"build-script-executed","package_id":"path+file:///other#dep@1.0.0","env":[["OTHER","no"]]}"#.to_string(),
@@ -1496,6 +1523,23 @@ mod tests {
         assert_eq!(env("CARGO_MANIFEST_PATH"), Some(format!("{root}/Cargo.toml")));
         // A build script's `rustc-env`, for its own package only.
         assert_eq!((env("FROM_SCRIPT").as_deref(), env("EMPTY").as_deref(), env("OTHER")), (Some("yes"), Some(""), None));
+        // And, as cargo does, where that script wrote its files.
+        assert_eq!(env("OUT_DIR").as_deref(), Some("/t/out"));
+        // The package's binaries, for its integration tests and benchmarks only, as with cargo.
+        let bin_exe = |id: &str| {
+            let binary = binaries.iter().find(|b| b.id == id).unwrap();
+            binary.env.iter().find(|(k, _)| k == "CARGO_BIN_EXE_app").map(|(_, v)| v.to_str().unwrap().to_string())
+        };
+        let ids = ["app::it", "app::bench/speed", "app", "app::bin/app", "app::example/demo"];
+        let built = Some("/t/debug/deps/app".to_string());
+        assert_eq!(ids.map(bin_exe), [built.clone(), built, None, None, None]);
+        // Named as cargo names it, hyphen included, once though cargo ran twice.
+        let my_app: Vec<&OsString> = it.env.iter().filter(|(k, _)| k == "CARGO_BIN_EXE_my-app").map(|(_, v)| v).collect();
+        assert_eq!(my_app, ["/t/debug/deps/my-app"]);
+        let uplifted = stdout.replace(r#""test":false},"features":[],"filenames":["x"],"executable":"/t/debug/deps/app""#, r#""test":false},"features":[],"filenames":["x"],"executable":"/t/debug/app""#);
+        assert_ne!(uplifted, stdout);
+        let it = parse_artifacts(&uplifted).into_iter().find(|b| b.id == "app::it").unwrap();
+        assert!(it.env.iter().any(|(k, v)| k == "CARGO_BIN_EXE_app" && v == "/t/debug/app"));
 
         // Host vs target builds of the same package_id do not leak envs across profile dirs.
         let cross = [
@@ -1506,6 +1550,10 @@ mod tests {
         let cross_bins = parse_artifacts(&cross);
         let cross_env = |name: &str| cross_bins[0].env.iter().find(|(k, _)| k == name).map(|(_, v)| v.to_str().unwrap().to_string());
         assert_eq!((cross_env("TARGET_ONLY").as_deref(), cross_env("HOST_ONLY")), (Some("1"), None));
+        assert_eq!(cross_env("OUT_DIR").as_deref(), Some("/t/aarch64-unknown-linux-gnu/debug/build/app/t1/out"));
+        // A binary of the host build is not the one the target's tests run.
+        let host_bin = format!(r#"{{"reason":"compiler-artifact","package_id":"path+file://{root}#app@0.3.0","target":{{"kind":["bin"],"name":"app"}},"profile":{{"test":false}},"executable":"/t/debug/app"}}"#);
+        assert!(parse_artifacts(&format!("{host_bin}\n{cross}"))[0].env.iter().all(|(k, _)| k != "CARGO_BIN_EXE_app"));
         assert!(parse_artifacts("").is_empty());
     }
 
@@ -2029,8 +2077,11 @@ mod tests {
 
         let attempt = run_once(Command::new("/no/such/program"), true, None, Duration::from_secs(60), &mut |_| {});
         assert!(matches!(attempt.outcome, Outcome::Failed(why) if why.starts_with("cannot start")));
-        let mut crash = Command::new("sh");
-        crash.args(["-c", "kill -SEGV $$"]);
-        assert_eq!(run_once(crash, true, None, Duration::from_secs(60), &mut |_| {}).outcome, Outcome::Failed("signal 11 (SIGSEGV)".into()));
+        // Killed, not crashed: macOS reports a crashing process with a dialog.
+        let mut killed = Command::new("sh");
+        killed.args(["-c", "kill -KILL $$"]);
+        assert_eq!(run_once(killed, true, None, Duration::from_secs(60), &mut |_| {}).outcome, Outcome::Failed("signal 9 (SIGKILL)".into()));
+        use std::os::unix::process::ExitStatusExt;
+        assert_eq!(describe(ExitStatus::from_raw(libc::SIGSEGV)), "signal 11 (SIGSEGV)");
     }
 }

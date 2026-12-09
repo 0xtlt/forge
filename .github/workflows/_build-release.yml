@@ -136,15 +136,13 @@ jobs:
             find smoke -name '*.fprof'
             exit 1
           fi
-          # The plugin's file name, the smoke binary's suffix, and how it panics:
-          # MSVC unwinding is experimental, so the release smoke program stays
-          # on panic=abort there and does not catch.
+          # The plugin's file name and the smoke binary's suffix.
           exe=""
           panic=unwind
           case "${{ matrix.target }}" in
             *-apple-darwin) plugin_file=librustc_codegen_forge.dylib ;;
             *-linux-*) plugin_file=librustc_codegen_forge.so ;;
-            *-windows-msvc) plugin_file=rustc_codegen_forge.dll; exe=.exe; panic=abort; export FORGE_EXPERIMENTAL_WINDOWS=1 ;;
+            *-windows-msvc) plugin_file=rustc_codegen_forge.dll; exe=.exe; export FORGE_EXPERIMENTAL_WINDOWS=1 ;;
             *) echo "::error::Unsupported target ${{ matrix.target }}"; exit 1 ;;
           esac
           smoke/bin/forge --forge-version

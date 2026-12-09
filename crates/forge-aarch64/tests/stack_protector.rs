@@ -79,6 +79,22 @@ fn protection_turns_tail_calls_into_calls() {
 }
 
 #[test]
+fn protection_turns_indirect_tail_calls_into_calls() {
+    let ir = |mode: &str| {
+        format!(
+            "func @t(i64, i64) -> i64 export {{\n  stack_protector {mode}\n  sig0 = (i64) -> i64\nblock0(fp: i64, x: i64):\n  v1 = call_indirect sig0, fp(x)\n  return v1\n}}\n"
+        )
+    };
+    let unprot = compile("aarch64-apple-darwin", &ir("none"), "t");
+    assert!(words(&unprot).iter().any(|&w| w & 0xffff_fc1f == 0xd61f_0000), "unprotected should emit br");
+    assert!(!words(&unprot).iter().any(|&w| w & 0xffff_fc1f == 0xd63f_0000), "unprotected should not emit blr");
+    let prot = compile("aarch64-apple-darwin", &ir("all"), "t");
+    assert!(words(&prot).iter().any(|&w| w & 0xffff_fc1f == 0xd63f_0000), "protected must emit blr so canary runs");
+    assert!(!words(&prot).iter().any(|&w| w & 0xffff_fc1f == 0xd61f_0000), "protected must not emit br");
+    assert_eq!(relocs_to(&prot, LibCall::StackChkFail).len(), 1);
+}
+
+#[test]
 fn linux_uses_the_got_guard_and_windows_the_security_cookie() {
     let linux = compile("aarch64-unknown-linux-gnu", &buffer_ir("all"), "buf");
     assert_eq!(relocs_to(&linux, LibCall::StackChkGuard).len(), 4);

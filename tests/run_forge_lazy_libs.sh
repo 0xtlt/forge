@@ -313,7 +313,7 @@ check "a new link recovers a missing stub module" 0 $st
 [ $st = 0 ] || echo "$log" | tail -15
 check "... the recovered executable runs" "$WANT" "$($D/app)"
 rm -r "$W/target"
-rm -rf "$FORGE_HOME/store/v1/eager"
+rm -rf "$FORGE_HOME/store/v2/eager"
 
 # Switching one producer to LLVM must discard the sidecar from its previous
 # Forge build. Otherwise a later whole-program link can use the old body.
@@ -325,7 +325,7 @@ check "fallback uses the new body" "two/9/7 51 #7 42" "$($D/app)"
 check "LLVM producer has no stale module" "" "$(find "$D" -name 'libbase-*.forge-lto' -not -path '*/.forge-ids/*')"
 sed_inplace 's/AtomicU32::new(50)/AtomicU32::new(40)/' "$W/base/src/lib.rs"
 rm -r "$W/target"
-rm -rf "$FORGE_HOME/store/v1/llvm-only"
+rm -rf "$FORGE_HOME/store/v2/llvm-only"
 
 # --- an executable LLVM links: the libraries are compiled whole
 log=$(FORGE_TEST_PANIC=app $FORGE build --release --target $TRIPLE -p app 2>&1); check "an executable the plugin panics on builds" 0 $?
@@ -339,9 +339,9 @@ check "... without stubs" "" "$(stubs $D)"
 check "... and it runs" "$WANT" "$($D/app)"
 
 # (That is remembered for the directory: forget it for what follows.)
-notes=$(ls $FORGE_HOME/store/v1/eager 2>/dev/null | wc -l | tr -d ' ')
+notes=$(ls $FORGE_HOME/store/v2/eager 2>/dev/null | wc -l | tr -d ' ')
 check "the directory is noted as one that keeps whole libraries" 1 "$notes"
-rm -rf $FORGE_HOME/store/v1/eager
+rm -rf $FORGE_HOME/store/v2/eager
 
 # --- without --target: the libraries are shared with the host side, and
 # --- what a proc-macro (LLVM's) links is checked when it is compiled
@@ -361,23 +361,23 @@ check "... runs" "$WANT" "$($W/target/release/app)"
 log=$($FORGE build --release -p app 2>&1); check "the next build too" 0 $?
 case "$log" in *"is linked by LLVM"*) echo "FAIL  ... without building twice"; fails=$((fails + 1)) ;; *) echo "ok    ... without building twice" ;; esac
 check "... no stub" "" "$(stubs $W/target/release)"
-rm -r "$W/target" "$FORGE_HOME/store/v1/eager"
+rm -r "$W/target" "$FORGE_HOME/store/v2/eager"
 log=$($FORGE build --release -p script 2>&1); st=$?
 check "a build script runs with its optimized build dependency" 0 $st
 [ $st = 0 ] || echo "$log" | tail -15
 sed_inplace '/build-override/,$d' $W/Cargo.toml
-rm -rf $FORGE_HOME/store/v1/eager
+rm -rf $FORGE_HOME/store/v2/eager
 
 # Profile-driven LTO (`[profile.release] lto = "thin"`) also defers plain rlibs
 # while keeping packages with explicit `[profile.release.package.<pkg>]` opt
 # overrides eager.
-rm -rf "$W/target" "$FORGE_HOME/store/v1/llvm-only" "$FORGE_HOME/store/v1/eager"
+rm -rf "$W/target" "$FORGE_HOME/store/v2/llvm-only" "$FORGE_HOME/store/v2/eager"
 printf '\n[profile.release]\nlto = "thin"\n[profile.release.package.base]\nopt-level = 3\n' >> $W/Cargo.toml
 log=$($FORGE build --release --target $TRIPLE -p app 2>&1); check "profile lto = thin defers plain rlibs" 0 $?
 check "... honors package opt override as eager while deferring others" "mid" "$(stubs $D)"
 check "... and runs" "$WANT" "$($D/app)"
 sed_inplace '/\[profile\.release\]/,$d' $W/Cargo.toml
-rm -rf "$W/target" "$FORGE_HOME/store/v1/eager"
+rm -rf "$W/target" "$FORGE_HOME/store/v2/eager"
 
 # Keep requested intermediate objects usable outside of Forge.
 log=$(RUSTFLAGS=-Csave-temps $FORGE build --release --target $TRIPLE -p app 2>&1); check "save native intermediates" 0 $?

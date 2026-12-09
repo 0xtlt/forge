@@ -191,7 +191,7 @@ fn is_const(f: &Function, v: Value) -> bool {
 }
 
 /// Values defined in the loop and used outside it.
-fn outside_uses(f: &Function, blocks: &[Block], in_loop: &BitSet) -> Vec<Value> {
+pub(crate) fn outside_uses(f: &Function, blocks: &[Block], in_loop: &BitSet) -> Vec<Value> {
     let mut def = BitSet::new(f.values.len());
     for &b in blocks {
         for &p in f.block_params(b) {

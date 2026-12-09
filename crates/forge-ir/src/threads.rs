@@ -11,7 +11,7 @@
 //!   besides the calling thread. Workers join as tokens become available and
 //!   give them back when they are done;
 //! * under the pipe jobserver plain cargo makes (`--jobserver-auth=R,W`), the
-//!   same, with the tokens read by a helper thread (see [`Pipe`]): the pipe
+//!   same, with the tokens read by a helper thread (see `Pipe`): the pipe
 //!   is shared with cargo and the other rustcs, so its descriptors stay
 //!   blocking, and only the helper ever waits on them, never past the end of
 //!   a pool. With

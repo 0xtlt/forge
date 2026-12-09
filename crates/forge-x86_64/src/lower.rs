@@ -386,7 +386,7 @@ impl<'a> Lower<'a> {
         c.tail_call = None;
         c.invoke_call = None;
         c.sret = None;
-        c.has_stack_addr = f.layout_insts().any(|(_, i)| matches!(f.inst(i), InstData::StackAddr { .. }))
+        c.has_stack_addr = f.layout_insts().any(|(_, i)| matches!(f.inst(i), InstData::StackAddr { .. } | InstData::VariadicStart))
             || f.sig.params.iter().any(|p| matches!(p.purpose, ArgPurpose::ByVal { .. }));
         c.aux.clear();
         c.aux_insts.clear();
@@ -1567,38 +1567,49 @@ impl<'a> Lower<'a> {
         Ok(())
     }
 
-    /// The direct call right before `ret` if it can become a tail call. A
-    /// function with a struct-return pointer hands `rax` that pointer back:
-    /// so does a callee it passes the pointer on to as the callee's own.
+    /// The direct or indirect call right before `ret` if it can become a tail
+    /// call. A function with a struct-return pointer hands `rax` that pointer
+    /// back: so does a callee it passes the pointer on to as the callee's own.
     fn tail_call_candidate(&self, ret: Inst, ret_args: ValueList) -> Option<Inst> {
         let f = self.f;
-        if self.c.has_stack_addr || self.c.funclet || crate::no_tail_calls() {
+        if self.c.funclet || self.c.canary_slot.is_some() || crate::no_tail_calls() {
             return None;
         }
-        let insts = f.block_insts(Block::new(self.cur_block as usize));
+        let block = Block::new(self.cur_block as usize);
+        let insts = f.block_insts(block);
         let k = insts.iter().position(|&i| i == ret)?;
-        let call = *insts.get(k.checked_sub(1)?)?;
+        let mut call_pos = k.checked_sub(1)?;
+        while matches!(*f.inst(insts[call_pos]), InstData::Unary { op: UnaryOp::NonNull, .. }) {
+            call_pos = call_pos.checked_sub(1)?;
+        }
+        let call = insts[call_pos];
         if !self.c.hoisted[self.cur_block as usize].is_empty() {
             return None;
         }
-        let InstData::Call { callee, args } = *f.inst(call) else { return None };
         let lib_sig;
-        let sig = match forge_codegen::legalize::func_id_libcall(callee) {
-            Some(lc) => {
-                lib_sig = forge_codegen::legalize::libcall_signature(lc);
-                // The Win64 wide runtime adapter needs temporaries in this frame.
-                if self.c.win64 && lib_sig.params.iter().chain(&lib_sig.returns).any(|p| p.ty == Type::I128) {
-                    return None;
-                }
-                &lib_sig
+        let (sig, args) = match *f.inst(call) {
+            InstData::Call { callee, args } => {
+                let sig = match forge_codegen::legalize::func_id_libcall(callee) {
+                    Some(lc) => {
+                        lib_sig = forge_codegen::legalize::libcall_signature(lc);
+                        // The Win64 wide runtime adapter needs temporaries in this frame.
+                        if self.c.win64 && lib_sig.params.iter().chain(&lib_sig.returns).any(|p| p.ty == Type::I128) {
+                            return None;
+                        }
+                        &lib_sig
+                    }
+                    None => {
+                        let name = &self.decls.func(callee).name;
+                        if name.starts_with("__forge_is_constant") || name.starts_with(crate::X86_INTRINSIC_PREFIX) {
+                            return None;
+                        }
+                        &self.decls.func(callee).sig
+                    }
+                };
+                (sig, args)
             }
-            None => {
-                let name = &self.decls.func(callee).name;
-                if name.starts_with("__forge_is_constant") || name.starts_with(crate::X86_INTRINSIC_PREFIX) {
-                    return None;
-                }
-                &self.decls.func(callee).sig
-            }
+            InstData::CallIndirect { sig, args, .. } => (&f.sigs[sig.index()], args),
+            _ => return None,
         };
         // A Win64 void wrapper may discard a scalar return in a volatile
         // register. Both functions must still agree on hidden sret operands.
@@ -1612,8 +1623,23 @@ impl<'a> Lower<'a> {
         if sig.variadic_from.is_some() || (!discarded && sig.returns != f.sig.returns) {
             return None;
         }
+        let strip_nonnull = |mut v: Value| {
+            loop {
+                v = f.resolve(v);
+                if let ValueDef::Result(d, 0) = f.value_def(v)
+                    && let InstData::Unary { op: UnaryOp::NonNull, arg, .. } = *f.inst(d)
+                {
+                    v = arg;
+                    continue;
+                }
+                return v;
+            }
+        };
         let results: SmallVec<[Value; 2]> = f.inst_results(call).collect();
-        if !discarded && f.list(ret_args) != &results[..] {
+        let ret_vals = f.list(ret_args);
+        if !discarded
+            && (ret_vals.len() != results.len() || !ret_vals.iter().zip(&results).all(|(&a, &r)| strip_nonnull(a) == r))
+        {
             return None;
         }
         let nflat: usize = sig.params.iter().map(|p| if p.ty == Type::I128 { 2 } else { 1 }).sum();
@@ -1638,7 +1664,13 @@ impl<'a> Lower<'a> {
         if win64 && sig.params.iter().any(|p| p.ty == Type::V128) {
             return None;
         }
-        (abi.stack_size == home_size && abi.args.iter().all(in_regs) && abi.rets.iter().all(in_regs)).then_some(call)
+        if abi.stack_size != home_size || !abi.args.iter().all(in_regs) || !abi.rets.iter().all(in_regs) {
+            return None;
+        }
+        if self.c.has_stack_addr && forge_codegen::tail_call::stack_addr_escapes_to_tail_call(f, self.decls, block, call) {
+            return None;
+        }
+        Some(call)
     }
 
     fn add_info(&mut self, ci: CallInfo) -> u32 {

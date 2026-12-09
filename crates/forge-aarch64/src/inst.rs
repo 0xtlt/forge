@@ -721,6 +721,9 @@ pub enum MInst {
     /// Epilogue, then `b target`: a call in tail position. `info.uses` are
     /// the argument registers.
     TailCall { target: RelocTarget, info: u32 },
+    /// Epilogue, then `br rn`: an indirect call in tail position. `info.uses`
+    /// are the argument registers.
+    TailCallInd { rn: Reg, info: u32 },
 
     Jump { target: u32 },
     /// Ends a block right after its call: the call returns to `normal`
@@ -944,7 +947,7 @@ impl MInst {
                     v(&mut Reg::preg(p), Def)
                 }
             }
-            MInst::CallInd { rn, info } => {
+            MInst::CallInd { rn, info } | MInst::TailCallInd { rn, info } => {
                 v(rn, Use);
                 let ci = infos[*info as usize];
                 for p in ci.uses.iter() {
@@ -1162,7 +1165,7 @@ impl MInst {
                     v(Reg::preg(p), Def)
                 }
             }
-            MInst::CallInd { rn, info } => {
+            MInst::CallInd { rn, info } | MInst::TailCallInd { rn, info } => {
                 v(rn, Use);
                 let ci = infos[info as usize];
                 for p in ci.uses.iter() {

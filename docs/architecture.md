@@ -58,7 +58,7 @@ Adding a target means writing a new `forge-<isa>` crate that implements `TargetI
 `forge` sets itself as Cargo's `RUSTC_WRAPPER`, like sccache does. Cargo keeps doing dependency resolution, scheduling, fingerprints and build scripts. `forge` sees every rustc invocation, so it can choose the backend per crate and fall back to LLVM for a crate it cannot compile.
 
 - **The store** (`~/.forge/store`) holds one blob per distinct content and one manifest per unit. Files are cloned in and out with APFS `clonefile` on macOS, `FICLONE` on Linux filesystems with reflinks and block cloning on Windows ReFS (Dev Drive), so a hit costs no disk space. Other filesystems copy.
-- **The key** of a unit is a SHA-256 over everything that determines rustc's output (see [Security → What the key covers](security.md#what-the-key-covers)).
+- **The key** of a unit is a domain-separated BLAKE3 digest over everything that determines rustc's output (see [Security → What the key covers](security.md#what-the-key-covers)).
 - **Workspaces across checkouts.** In keys and debug info, the workspace root is remapped to `/forge-workspace`. A new git worktree therefore takes its unchanged workspace crates from the store. `FORGE_RELOCATE_WORKSPACE=0` turns this off.
 - **Native C/C++ cache.** On Unix, the objects that build scripts compile with `cc`, `clang`, `gcc` (and their C++ variants) are cached in `$FORGE_HOME/native-cache`. If `ccache` is on `PATH`, Forge uses it instead.
 
@@ -72,7 +72,8 @@ Forge has its own whole-program mode instead of LLVM's LTO. Each library writes 
 |---|---|
 | Release profile with no `lto` key | `FORGE_LTO=auto`: whole-program mode for executables on Darwin, Linux (AArch64 and x86-64, glibc and musl) and x64 Windows. Not for test harnesses. No warning when a dependency has no IR |
 | `lto = true` / `"fat"` / `"thin"` in the profile | `FORGE_LTO=1` (rustc itself is told nothing) |
-| `lto = false` / `"off"` | Off |
+| `lto = false` | Off |
+| `lto = "off"` | Off, and rustc gets `-C lto=off`, so it skips the per-crate merge of an optimized crate's codegen units too (each is optimized alone): larger binaries. `forge` warns unless `FORGE_LTO` is set |
 | `FORGE_LTO=0` / `1` | Off / on anywhere. Overrides the profile |
 | `FORGE_LTO_RAW=1` | Libraries write unoptimized modules, and the executable optimizes everything from scratch (more cross-crate inlining, about twice the work) |
 | `FORGE_DYLIB_LTO=1` | Same step for a Rust `dylib`. It keeps global what rustc exports and makes the rest local |

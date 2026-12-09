@@ -1,9 +1,14 @@
-//! Merge equivalent local monomorphizations after the per-function pipeline,
-//! on compact, numbered SSA. Direct-only duplicates can share an entry point.
-//! A body specialized on one callee can also be shared through wrappers that
-//! bind that callee to an extra pointer argument. Bodies that differ in a few
-//! constants or symbol addresses share one that takes them as arguments
-//! (`FORGE_NO_PARAM_MERGE=1` turns this off).
+//! Merge equivalent local monomorphizations, on compact, numbered SSA.
+//! In whole-program O2+ builds `merge_direct_duplicates_pre_late` merges
+//! direct duplicates before `argfacts` and the late per-function pipeline,
+//! keeping only bodies whose `opt_cap`, argument facts and PGO counts agree,
+//! so duplicates are optimized and codegen'd once; `run_sized` merges them
+//! again after that pipeline, where those facts no longer block a match.
+//! `FORGE_NO_ICF` turns both off. Direct-only duplicates can share an entry
+//! point. A body specialized on one callee can also be shared through
+//! wrappers that bind that callee to an extra pointer argument. Bodies that
+//! differ in a few constants or symbol addresses share one that takes them as
+//! arguments (`FORGE_NO_PARAM_MERGE=1` turns this off).
 use std::hash::{Hash, Hasher};
 use std::sync::{OnceLock, atomic::{AtomicUsize, Ordering}};
 
@@ -125,6 +130,7 @@ fn same_tables(f: &Function, g: &Function) -> bool {
 
 fn same_pre_late_facts(f: &Function, g: &Function) -> bool {
     f.opt_cap == g.opt_cap
+        && f.opt_size == g.opt_size
         && f.ro_args == g.ro_args
         && f.noalias_args == g.noalias_args
         && f.deref_args == g.deref_args
@@ -144,9 +150,11 @@ fn structural_fingerprint(f: &Function, decl: &FuncDecl, is_cand: &[bool], pre_l
     f.sig.hash(&mut h);
     f.aarch64_fp16.hash(&mut h);
     f.stack_protector.hash(&mut h);
-    (decl.nounwind, decl.noreturn, decl.cold, decl.drop_glue).hash(&mut h);
+    (decl.nounwind, decl.noreturn, decl.cold, decl.drop_glue, decl.align).hash(&mut h);
+        decl.target_features.hash(&mut h);
     if pre_late {
         f.opt_cap.hash(&mut h);
+        f.opt_size.hash(&mut h);
         f.ro_args.hash(&mut h);
         f.noalias_args.hash(&mut h);
         f.deref_args.hash(&mut h);
@@ -372,7 +380,8 @@ fn merge_direct_duplicates_impl(m: &mut Module, pre_late: bool) {
             let rep = groups[gid as usize][0];
             let d = m.decls.func(rep);
             let g = m.body(rep).unwrap();
-            (decl.nounwind, decl.noreturn, decl.cold, decl.drop_glue) == (d.nounwind, d.noreturn, d.cold, d.drop_glue)
+            (decl.nounwind, decl.noreturn, decl.cold, decl.drop_glue, decl.align) == (d.nounwind, d.noreturn, d.cold, d.drop_glue, d.align)
+                && decl.target_features == d.target_features
                 && same_tables(f, g)
                 && (!pre_late || same_pre_late_facts(f, g))
                 && (whole || f.emit_order == g.emit_order)
@@ -502,6 +511,7 @@ fn merge_direct_duplicates_impl(m: &mut Module, pre_late: bool) {
         thunk.aarch64_fp16 = old.aarch64_fp16;
         thunk.stack_protector = old.stack_protector;
         thunk.opt_cap = old.opt_cap;
+        thunk.opt_size = old.opt_size;
         thunk.pgo_entry_count = old.pgo_entry_count;
         if !old.pgo_block_counts.is_empty() {
             let entry_cnt = old
@@ -538,8 +548,10 @@ pub fn run(m: &mut Module) {
 }
 
 /// Like [`run`], also allowing parameterized and shared-callee merging on
-/// warm local functions (and in single-crate builds) under `-Os`/`-Oz`
-/// (`size_level > 0`).
+/// warm local functions (and in single-crate builds) under `-Os`/`-Oz`:
+/// parameterized merging of warm functions at `-Os` and above
+/// (`size_level > 0`), shared-callee merging of warm functions only at `-Oz`
+/// (`size_level > 1`).
 pub fn run_sized(m: &mut Module, size_level: u8) {
     let timing = crate::options().time;
     let t0 = timing.then(std::time::Instant::now);
@@ -593,7 +605,7 @@ fn merge_shared_callees_with_uses(m: &mut Module, cached_uses: Option<Uses>, all
         .defined_funcs()
         .filter_map(|(id, f)| {
             let decl = m.decls.func(id);
-            let warm_ok = allow_warm && f.insts.len() >= 40;
+            let warm_ok = (allow_warm || f.opt_size.level() >= 2) && f.insts.len() >= 40;
             if !(decl.drop_glue || decl.cold || uses.warm[id.index()] == 0 || warm_ok)
                 || Some(id) == m.decls.personality
                 || decl.name == "rust_eh_personality"
@@ -679,7 +691,8 @@ fn merge_shared_callees_with_uses(m: &mut Module, cached_uses: Option<Uses>, all
                 let cand_si = bucket[j];
                 let (cid, ref cand_sk) = skels[cand_si];
                 let (g, d) = (m.body(cid).unwrap(), m.decls.func(cid));
-                if (d.nounwind, d.noreturn, d.cold, d.drop_glue) != (r.nounwind, r.noreturn, r.cold, r.drop_glue)
+                if (d.nounwind, d.noreturn, d.cold, d.drop_glue, d.align) != (r.nounwind, r.noreturn, r.cold, r.drop_glue, r.align)
+                    || d.target_features != r.target_features
                     || !rep_sk.same_structure(cand_sk, f, g)
                 {
                     misses += 1;
@@ -869,6 +882,8 @@ fn merge_shared_callees_with_uses(m: &mut Module, cached_uses: Option<Uses>, all
         hd.nounwind = r.nounwind;
         hd.noreturn = r.noreturn;
         hd.drop_glue = r.drop_glue;
+        hd.target_features = r.target_features;
+        hd.align = r.align;
         if let Some(dbg) = m.decls.debug.as_deref_mut()
             && let Some(rep_dbg) = dbg.funcs.iter().find(|d| d.func == rep).cloned()
         {
@@ -1108,7 +1123,8 @@ impl Skeleton {
         f.sig.hash(&mut h);
         f.aarch64_fp16.hash(&mut h);
         f.stack_protector.hash(&mut h);
-        (decl.nounwind, decl.noreturn, decl.cold, decl.drop_glue).hash(&mut h);
+        (decl.nounwind, decl.noreturn, decl.cold, decl.drop_glue, decl.align).hash(&mut h);
+        decl.target_features.hash(&mut h);
         f.slots.hash(&mut h);
         block_shapes.hash(&mut h);
         ops.hash(&mut h);
@@ -1303,10 +1319,11 @@ fn merge_parameterized_with_uses(m: &mut Module, allow_warm: bool) -> (bool, Use
         .defined_funcs()
         .filter_map(|(id, f)| {
             let decl = m.decls.func(id);
+            let warm_ok = allow_warm || f.opt_size.level() >= 1;
             if decl.linkage != Linkage::Local
                 || (decl.name.starts_with("__forge_") && !decl.name.starts_with("__forge_cold_"))
                 || decl.name.starts_with("forge.")
-                || (!allow_warm && uses.warm[id.index()] != 0)
+                || (!warm_ok && uses.warm[id.index()] != 0)
                 || uses.calls_self.contains(id.index())
                 || Some(id) == m.decls.personality
                 || decl.name == "rust_eh_personality"
@@ -1385,7 +1402,8 @@ fn merge_parameterized_with_uses(m: &mut Module, allow_warm: bool) -> (bool, Use
                 let cand_si = bucket[j];
                 let (cid, ref cand_sk) = skels[cand_si];
                 let (g, d) = (m.body(cid).unwrap(), m.decls.func(cid));
-                if (d.nounwind, d.noreturn, d.cold, d.drop_glue) != (r.nounwind, r.noreturn, r.cold, r.drop_glue)
+                if (d.nounwind, d.noreturn, d.cold, d.drop_glue, d.align) != (r.nounwind, r.noreturn, r.cold, r.drop_glue, r.align)
+                    || d.target_features != r.target_features
                     || !rep_sk.same_structure(cand_sk, f, g)
                 {
                     misses += 1;
@@ -1615,7 +1633,8 @@ fn prepare_parameterized(
     let helper_name = body.name.clone();
     let helper = m.declare_func(&helper_name, body.sig.clone(), Linkage::Local);
     let d = &mut m.decls.funcs[helper.index()];
-    (d.nounwind, d.noreturn, d.cold, d.drop_glue, d.inline) = (r.nounwind, r.noreturn, r.cold, r.drop_glue, r.inline);
+    (d.nounwind, d.noreturn, d.cold, d.drop_glue, d.inline, d.align) = (r.nounwind, r.noreturn, r.cold, r.drop_glue, r.inline, r.align);
+    d.target_features = r.target_features;
     if let Some(dbg) = m.decls.debug.as_deref_mut()
         && let Some(rep_dbg) = dbg.funcs.iter().find(|d| d.func == rep).cloned()
     {
@@ -1758,6 +1777,23 @@ block0(x: i64):
         let n = m.defined_funcs().count();
         merge_direct_duplicates(&mut m);
         assert_eq!(m.defined_funcs().count(), n, "{m}");
+        forge_ir::verify::verify_module(&m).unwrap();
+    }
+
+    #[test]
+    fn distinct_decl_target_features_do_not_merge_and_shared_body_inherits_them() {
+        let mut m = specialized_module();
+        let a = m.decls.func_by_name("a").unwrap();
+        let b = m.decls.func_by_name("b").unwrap();
+        m.decls.funcs[a.index()].target_features = TargetFeatures::new(vec!["aes".into()]);
+        let n = m.decls.funcs.len();
+        run(&mut m);
+        assert_eq!(m.decls.funcs.len(), n, "distinct target_features must not share a body");
+
+        m.decls.funcs[b.index()].target_features = TargetFeatures::new(vec!["aes".into()]);
+        run(&mut m);
+        assert_eq!(m.decls.funcs.len(), n + 1, "matching target_features may share a body");
+        assert_eq!(m.decls.funcs[n].target_features(), &["aes"]);
         forge_ir::verify::verify_module(&m).unwrap();
     }
 
@@ -2413,6 +2449,89 @@ block0(x: i64):
         assert!(m.body(f2).is_none(), "post-late should merge identical bodies across opt_cap");
         assert!(m.body(f3).is_none(), "post-late should merge identical bodies across pre-late arg facts");
         assert_eq!(Interpreter::new(&m).call("driver", &[Val::i64(10)]).unwrap(), before);
+    }
+
+    #[test]
+    fn pre_late_respects_opt_size_and_post_late_merges_warm_opt_size_functions() {
+        let mut ops = String::new();
+        for i in 0..20 {
+            let _ = std::fmt::Write::write_fmt(&mut ops, format_args!("  v{} = iadd v{i}, c\n", i + 1));
+        }
+        let src = format!(
+            r#"
+func @same_o2(i64) -> i64 local {{
+  opt_cap 2
+block0(v0: i64):
+  c = iconst.i64 5
+{ops}  return v20
+}}
+func @same_os(i64) -> i64 local {{
+  opt_cap 2
+  opt_size s
+block0(v0: i64):
+  c = iconst.i64 5
+{ops}  return v20
+}}
+func @warm_os_a(i64) -> i64 local {{
+  opt_cap 2
+  opt_size s
+block0(v0: i64):
+  c = iconst.i64 11
+{ops}  return v20
+}}
+func @warm_os_b(i64) -> i64 local {{
+  opt_cap 2
+  opt_size s
+block0(v0: i64):
+  c = iconst.i64 13
+{ops}  return v20
+}}
+func @warm_o3_a(i64) -> i64 local {{
+block0(v0: i64):
+  c = iconst.i64 17
+{ops}  return v20
+}}
+func @warm_o3_b(i64) -> i64 local {{
+block0(v0: i64):
+  c = iconst.i64 19
+{ops}  return v20
+}}
+func @driver(i64) -> i64 export {{
+block0(x: i64):
+  a = call @same_o2(x)
+  b = call @same_os(a)
+  c = call @warm_os_a(b)
+  d = call @warm_os_b(c)
+  e = call @warm_o3_a(d)
+  f = call @warm_o3_b(e)
+  return f
+}}
+"#
+        );
+        let mut m = forge_ir::parse::parse_module(&src).unwrap();
+        m.decls.whole_program = true;
+        let before = Interpreter::new(&m).call("driver", &[Val::i64(1)]).unwrap();
+
+        merge_direct_duplicates_pre_late(&mut m);
+        assert!(m.body(m.decls.func_by_name("same_o2").unwrap()).is_some());
+        assert!(
+            m.body(m.decls.func_by_name("same_os").unwrap()).is_some(),
+            "pre-late must not merge identical bodies across opt_size"
+        );
+
+        run_sized(&mut m, 0);
+        forge_ir::verify::verify_module(&m).unwrap();
+        assert_eq!(Interpreter::new(&m).call("driver", &[Val::i64(1)]).unwrap(), before);
+        assert!(
+            m.body(m.decls.func_by_name("warm_os_a").unwrap()).is_none()
+                || m.body(m.decls.func_by_name("warm_os_b").unwrap()).is_none(),
+            "warm opt_size=s functions should merge via parameterized merging even when root size_level=0:\n{m}"
+        );
+        assert!(
+            m.body(m.decls.func_by_name("warm_o3_a").unwrap()).is_some()
+                && m.body(m.decls.func_by_name("warm_o3_b").unwrap()).is_some(),
+            "warm opt_size=none functions must stay unmerged when root size_level=0:\n{m}"
+        );
     }
 
     #[test]

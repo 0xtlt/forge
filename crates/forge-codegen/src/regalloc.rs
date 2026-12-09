@@ -402,12 +402,18 @@ fn same_holds(a: &Holds, b: &Holds) -> bool {
     a.list.len() == b.list.len() && a.regs == b.regs && a.list.iter().all(|h| b.list.contains(h))
 }
 
+fn keep_forwarded_remat(forwarded_remat: &mut [bool], fact: u32) {
+    if fact & REMAT != 0 && let Some(needed) = forwarded_remat.get_mut((fact & !REMAT) as usize) {
+        *needed = true;
+    }
+}
+
 /// What the move `e` does to `holds`, and what is left of it: nothing for a
 /// reload into the register that already mirrors the slot, a constant
 /// loaded into the register that has it, a store of a register into the
 /// slot it mirrors or a move between two registers that mirror one slot;
 /// a register move for a reload of a slot that another register mirrors.
-fn forward_edit(holds: &mut Holds, mut e: Edit) -> Option<Edit> {
+fn forward_edit(holds: &mut Holds, mut e: Edit, forwarded_remat: &mut [bool]) -> Option<Edit> {
     match (e.from, e.to) {
         (Loc::Stack(s), Loc::Reg(q)) => {
             if holds.contains(&(q, s, e.class)) {
@@ -428,7 +434,16 @@ fn forward_edit(holds: &mut Holds, mut e: Edit) -> Option<Edit> {
         }
         (Loc::Reg(r), Loc::Reg(q)) => {
             let facts: SmallVec<[u32; 4]> = holds.iter().filter(|h| h.0 == r && h.2 == e.class).map(|h| h.1).collect();
-            if facts.iter().any(|&s| holds.contains(&(q, s, e.class))) {
+            let mut shared = false;
+            for &s in &facts {
+                if holds.contains(&(q, s, e.class)) {
+                    // This copy can be the only reason the destination has the
+                    // constant after its original definition would be elided.
+                    keep_forwarded_remat(forwarded_remat, s);
+                    shared = true;
+                }
+            }
+            if shared {
                 return None;
             }
             kill_reg(holds, q);
@@ -439,6 +454,7 @@ fn forward_edit(holds: &mut Holds, mut e: Edit) -> Option<Edit> {
         (Loc::Remat(v), Loc::Reg(q)) => {
             let h = (q, REMAT | v, e.class);
             if holds.contains(&h) {
+                keep_forwarded_remat(forwarded_remat, h.1);
                 return None;
             }
             kill_reg(holds, q);
@@ -609,7 +625,7 @@ fn mirrors_at_block_starts(
                         at_call = Some(holds.clone());
                     }
                     while ei < ee && edits[ei].gap <= i {
-                        forward_edit(&mut holds, edits[ei]);
+                        forward_edit(&mut holds, edits[ei], &mut []);
                         ei += 1;
                     }
                     while ri < remat_defs.len() && remat_defs[ri] < i {
@@ -623,7 +639,7 @@ fn mirrors_at_block_starts(
                     i += 1;
                 }
                 while ei < ee {
-                    forward_edit(&mut holds, edits[ei]);
+                    forward_edit(&mut holds, edits[ei], &mut []);
                     ei += 1;
                 }
             }
@@ -920,15 +936,7 @@ fn forward_reloads_with_preds(
                     at_call = Some(holds.clone());
                 }
                 while ei < ee && edits[ei].gap <= i {
-                    let orig = edits[ei];
-                    let res = forward_edit(&mut holds, orig);
-                    if track_dead_remat
-                        && let Loc::Remat(v) = orig.from
-                        && res != Some(orig)
-                    {
-                        forwarded_remat[v as usize] = true;
-                    }
-                    kept.extend(res);
+                    kept.extend(forward_edit(&mut holds, edits[ei], &mut forwarded_remat));
                     ei += 1;
                 }
                 while ri < remat_defs.len() && remat_defs[ri] < i {
@@ -942,15 +950,7 @@ fn forward_reloads_with_preds(
                 i += 1;
             }
             while ei < ee {
-                let orig = edits[ei];
-                let res = forward_edit(&mut holds, orig);
-                if track_dead_remat
-                    && let Loc::Remat(v) = orig.from
-                    && res != Some(orig)
-                {
-                    forwarded_remat[v as usize] = true;
-                }
-                kept.extend(res);
+                kept.extend(forward_edit(&mut holds, edits[ei], &mut forwarded_remat));
                 ei += 1;
             }
         }

@@ -16,8 +16,10 @@
 //!   stay behind. A build script's own `OUT_DIR` in
 //!   what it told Cargo is rewritten, as Cargo itself does.
 //!
-//! Incremental state, final binaries and documentation are not copied:
-//! rustc does not reuse incremental state from another working directory.
+//! Incremental state, final binaries and documentation are not copied from
+//! the source checkout: the first `forge build` in the seeded worktree treats
+//! workspace crates as cold (hitting the shared build store, and staging lazy
+//! portable incremental session pointers when `FORGE_STORE_INCREMENTAL=1`).
 //! Files are copy-on-write clones where the filesystem has them, and keep
 //! their modification times, which Cargo compares with each other.
 
@@ -217,6 +219,13 @@ fn seed(from: Option<&Path>, force: bool) -> Result<String> {
                 copy(piece, &staging.join(rel), &mut total)?;
             }
             unit.rewrite(&real, &staging, &foreign, &dest)?;
+        }
+        // Mark each seeded profile directory so the first `forge build` treats
+        // workspace crates as cold (hits the shared store, and stages lazy
+        // portable incremental pointers when `FORGE_STORE_INCREMENTAL=1`) while
+        // Cargo skips the seeded dependencies.
+        for profile in profiles(&staging) {
+            fs::write(profile.join(front::SEEDED_MARKER), b"")?;
         }
         // Cargo's mark of a target directory, which the wrapper looks for.
         let tag = "Signature: 8a477f597d28d172789f06886806bc55\n# This file is a cache directory tag created by cargo.\n# For information about cache directory tags see https://bford.info/cachedir/\n";

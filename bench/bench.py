@@ -11,6 +11,7 @@ Suites:
   - laravel    : https://github.com/laravel/rust.git (stable toolchain)
   - freya      : https://github.com/marc2332/freya.git (CI=true, Skia tarball caching)
   - poquelin   : https://gitlab.com/akanoa-test/poquelin.git (multi-crate workflow suite)
+  - worktree-stress : 4-worktree parallel cold/divergent-edits + first-edit-after-worktree (RSS/disk/store)
   - bun        : https://github.com/oven-sh/bun.git (LLVM no-LTO vs Forge baseline/head)
   - top500     : Top N crates from crates.io (sharded, resumable, rolling cleanup)
 
@@ -36,6 +37,7 @@ import platform
 import random
 import re
 import resource
+import shlex
 import shutil
 import signal
 import stat
@@ -54,7 +56,18 @@ from typing import Any
 SCHEMA_VERSION = 1
 ROOT = Path(__file__).resolve().parent.parent
 
-ALL_SUITES = ("programs", "synbench", "realworld", "shopify", "laravel", "freya", "poquelin", "bun", "top500")
+ALL_SUITES = (
+    "programs",
+    "synbench",
+    "realworld",
+    "shopify",
+    "laravel",
+    "freya",
+    "poquelin",
+    "worktree-stress",
+    "bun",
+    "top500",
+)
 FAST_SUITES = ("programs", "synbench", "realworld")
 ALL_COMPARE_COMPILERS = ("cranelift", "blaze")
 DEFAULT_STABLE_TOOLCHAIN = "1.100.1"
@@ -105,8 +118,8 @@ SHOPIFY_VENDORS = ["Acme", "Globex", "Initech", "Umbrella", "Hooli", "Stark"]
 SHOPIFY_TAGS = ["summer", "new", "gift-card", "final-sale", "bundle", "eco", "limited"]
 
 LARAVEL_REPO_URL = "https://github.com/laravel/rust.git"
-# Pinned laravel/rust commit.
-DEFAULT_LARAVEL_REF = "886967714092eba5c145cb03e2dc47a7e132d901"
+# Pinned laravel/rust commit (last commit compatible with published laravel-rust 0.2.0 on crates.io).
+DEFAULT_LARAVEL_REF = "bdd8da111d2c869d88f8a69e694fbeaa124cc75c"
 FREYA_REPO_URL = "https://github.com/marc2332/freya.git"
 # Pinned marc2332/freya commit (includes examples/component_button.rs).
 DEFAULT_FREYA_REF = "062d979192a267a8693052f345eebc72e2748749"
@@ -122,6 +135,8 @@ POQUELIN_SCENARIOS = (
     "edit-test-build",
     "release",
     "second-checkout",
+    "edit-first-after-worktree",
+    "edit-second-after-worktree",
 )
 POQUELIN_RELEASE_BINARIES = ("poquelin-web", "poquelin-demo")
 POQUELIN_BODY_EDIT_REL_PATH = "crates/poquelin/src/error.rs"
@@ -131,6 +146,28 @@ POQUELIN_IFACE_EDIT_NEEDLE = "pub const MAINTENANCE_LOCK: i64 = 0x706f_7175_656c
 DEFAULT_POQUELIN_NOOP_RUNS = 5
 DEFAULT_POQUELIN_EDIT_RUNS = 3
 DEFAULT_POQUELIN_TEST_EDIT_RUNS = 3
+WORKTREE_STRESS_SCENARIOS = (
+    "parallel-4wt-cold",
+    "parallel-4wt-divergent-edits",
+    "second-checkout",
+    "edit-first-after-worktree",
+    "edit-second-after-worktree",
+)
+DEFAULT_WORKTREE_STRESS_COUNT = 4
+MAX_WORKTREE_STRESS_COUNT = 16
+DEFAULT_WORKTREE_STRESS_CARGO_ARGS = ("build", "--workspace")
+DEFAULT_RSS_SAMPLE_INTERVAL_S = 0.05
+DEFAULT_RESOURCE_REGRESSION_FLOOR_BYTES = 16 * 1024 * 1024
+# Single-sample wall time and 50ms-sampled parallel peak RSS in worktree-stress
+# have higher run-to-run jitter on shared CI runners than multi-run medians.
+# Combined disk remains strict (deterministic), while single-sample wall/RSS
+# require a wider margin and route smaller deltas to informational noisy_deltas.
+WORKTREE_STRESS_WALL_REGRESSION_PCT = 20.0
+WORKTREE_STRESS_WALL_NOISE_FLOOR_S = 0.25
+WORKTREE_STRESS_RSS_REGRESSION_PCT = 20.0
+WORKTREE_STRESS_RSS_FLOOR_BYTES = 64 * 1024 * 1024
+WORKTREE_STRESS_EDIT_REL_PATH = "crates/wt-engine/src/lib.rs"
+WORKTREE_STRESS_EDIT_NEEDLE = 'format!("wt-engine: {}", "wt-engine-body-base")'
 BUN_REPO_URL = "https://github.com/oven-sh/bun.git"
 # Pinned Bun commit matching the benchmark.yml LLVM 23.1.1 & Bun 1.4.4 pins.
 DEFAULT_BUN_REF = "b4928cbc25057180b02c94720de2bb0a50edcdf2"
@@ -163,6 +200,17 @@ WHOLE_BUILD_FALLBACK_RE = re.compile(
     r"^forge:\s+warning:\s+(.+?):\s+compiling everything with LLVM",
     re.M,
 )
+FORGE_VERBOSE_LINE_RE = re.compile(
+    r"^forge:\s+(hit|miss|cc-hit|cc-miss)\s+(\S+)\s+(\d+)\s+(\d+)(?:\s+(.*))?$",
+    re.M,
+)
+FORGE_SUMMARY_LINE_RE = re.compile(
+    r"^forge:\s+(\d+)\s+units?\s+from\s+the\s+store"
+    r"(?:\s+\(([^;)]+);\s*([0-9.]+)\s*s\s+of\s+rustc\s+skipped\))?"
+    r",\s+(\d+)\s+compiled\s+\((\d+)\s+added\s+to\s+the\s+store\)",
+    re.M,
+)
+HUMAN_BYTES_RE = re.compile(r"([0-9]+(?:\.[0-9]+)?)\s*(B|KB|MB|GB|TB|KiB|MiB|GiB|TiB)\b", re.I)
 BUN_CRATE_ERROR_PATTERNS = (
     re.compile(r"^\[\d+/\d+\]\s+rustc\s+([A-Za-z0-9_-]+)[^\r\n]*\r?\nFAILED:", re.M),
     re.compile(r"run\.ts\s+rustc\s+[^\r\n]*[/\\]units[/\\]([A-Za-z0-9_-]+)-[0-9a-f]{8,}\.json[^\r\n]*\r?\nFAILED:", re.M),
@@ -234,6 +282,20 @@ def validate_top_crates(count: int) -> int:
     if isinstance(count, bool) or not isinstance(count, int) or count < 1 or count > MAX_TOP_CRATES:
         raise ValueError(f"invalid top_crates (must be 1..={MAX_TOP_CRATES}): {count!r}")
     return count
+
+
+def validate_worktree_count(count: int) -> int:
+    """Validate worktree-stress concurrent worktree count (bounded to 2..=MAX_WORKTREE_STRESS_COUNT)."""
+    if isinstance(count, bool) or not isinstance(count, int) or count < 2 or count > MAX_WORKTREE_STRESS_COUNT:
+        raise ValueError(f"invalid worktree count (must be 2..={MAX_WORKTREE_STRESS_COUNT}): {count!r}")
+    return count
+
+
+def validate_rss_sample_ms(val: float) -> float:
+    """Validate RSS process-tree sampling interval in milliseconds (10..=5000 ms)."""
+    if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(val) or val < 10.0 or val > 5000.0:
+        raise ValueError(f"invalid rss_sample_ms (must be finite and 10..=5000): {val!r}")
+    return float(val)
 
 
 def escape_md_cell(text: Any, *, max_len: int = 300) -> str:
@@ -528,6 +590,7 @@ def run_timed(
     env: dict[str, str] | None = None,
     timeout: int | None = None,
     drain_timeout: float = 5.0,
+    on_spawn: Any = None,
 ) -> dict[str, Any]:
     """Run a command in its own process group and measure wall and per-child CPU seconds.
 
@@ -549,6 +612,11 @@ def run_timed(
         stderr=subprocess.PIPE,
         start_new_session=True,
     )
+    if on_spawn is not None:
+        try:
+            on_spawn(proc.pid)
+        except Exception:
+            pass
 
     def _kill_group(sig: int) -> None:
         try:
@@ -744,6 +812,456 @@ def parse_forge_fallbacks(output: str) -> dict[str, Any]:
         "whole_build_fallback": whole_build,
         "whole_build_reason": whole_reason,
         "crates": crates,
+    }
+
+
+def _parse_human_bytes(text: str) -> int:
+    """Parse a human-readable size string like ``1.59 GB`` or ``512 kB`` into bytes.
+
+    SI units (``kB``/``MB``/``GB``/``TB``) use powers of 1000 to match
+    ``forge-tool::store::human``; IEC units (``KiB``/``MiB``/``GiB``/``TiB``)
+    use powers of 1024.
+    """
+    m = HUMAN_BYTES_RE.search(text or "")
+    if not m:
+        return 0
+    val = float(m.group(1))
+    unit = m.group(2).lower()
+    scale = {
+        "b": 1,
+        "kb": 10**3,
+        "kib": 1024,
+        "mb": 10**6,
+        "mib": 1024**2,
+        "gb": 10**9,
+        "gib": 1024**3,
+        "tb": 10**12,
+        "tib": 1024**4,
+    }.get(unit, 1)
+    return int(round(val * scale))
+
+
+def parse_forge_store_stats(output: str) -> dict[str, Any]:
+    """Parse Forge store hit/miss and transfer-mode (clone/hardlink/copy) breakdown.
+
+    Prefers per-unit lines emitted when ``FORGE_VERBOSE=1`` is set
+    (``forge:   hit <crate> <bytes> <ms> <method>`` / ``forge:   miss ...``) and
+    falls back to the standard ``forge: N units from the store (...)`` summary line
+    if verbose per-unit lines are absent.
+    """
+    clean = strip_ansi(output or "")
+    hits = 0
+    misses = 0
+    stored = 0
+    hits_clone = 0
+    hits_hardlink = 0
+    hits_copy = 0
+    hits_other = 0
+    hit_bytes_total = 0
+    hit_bytes_clone = 0
+    hit_bytes_hardlink = 0
+    hit_bytes_copy = 0
+    hit_bytes_other = 0
+    hit_rustc_ms_saved = 0
+    native_hits = 0
+    native_misses = 0
+    saw_verbose = False
+
+    for m in FORGE_VERBOSE_LINE_RE.finditer(clean):
+        saw_verbose = True
+        kind = m.group(1)
+        nbytes = int(m.group(3))
+        ms = int(m.group(4))
+        detail = (m.group(5) or "").strip().lower()
+        if kind == "hit":
+            hits += 1
+            hit_bytes_total += nbytes
+            hit_rustc_ms_saved += ms
+            tokens = detail.split()
+            if "hardlink" in detail or "hardlinked" in detail or (tokens and tokens[0] == "link"):
+                hits_hardlink += 1
+                hit_bytes_hardlink += nbytes
+            elif "clone" in detail or "reflink" in detail:
+                hits_clone += 1
+                hit_bytes_clone += nbytes
+            elif "copy" in detail or "copied" in detail:
+                hits_copy += 1
+                hit_bytes_copy += nbytes
+            else:
+                hits_other += 1
+                hit_bytes_other += nbytes
+        elif kind == "miss":
+            misses += 1
+            if detail.startswith("stored"):
+                stored += 1
+        elif kind == "cc-hit":
+            native_hits += 1
+        elif kind == "cc-miss":
+            native_misses += 1
+
+    source = "verbose" if saw_verbose else "none"
+    if not saw_verbose:
+        for sm in FORGE_SUMMARY_LINE_RE.finditer(clean):
+            source = "summary"
+            s_hits = int(sm.group(1))
+            s_paren = (sm.group(2) or "").lower()
+            s_skip_s = float(sm.group(3)) if sm.group(3) else 0.0
+            s_misses = int(sm.group(4))
+            s_stored = int(sm.group(5))
+            s_bytes = _parse_human_bytes(s_paren)
+            hits += s_hits
+            misses += s_misses
+            stored += s_stored
+            hit_bytes_total += s_bytes
+            hit_rustc_ms_saved += int(round(s_skip_s * 1000.0))
+            if s_hits > 0:
+                if "hardlink" in s_paren:
+                    hits_hardlink += s_hits
+                    hit_bytes_hardlink += s_bytes
+                elif "clone" in s_paren or "reflink" in s_paren:
+                    hits_clone += s_hits
+                    hit_bytes_clone += s_bytes
+                elif "copy" in s_paren or "copied" in s_paren:
+                    hits_copy += s_hits
+                    hit_bytes_copy += s_bytes
+                else:
+                    hits_other += s_hits
+                    hit_bytes_other += s_bytes
+
+    total_units = hits + misses
+    hit_rate_pct = round(100.0 * hits / total_units, 2) if total_units > 0 else None
+    return {
+        "hits": hits,
+        "misses": misses,
+        "stored": stored,
+        "hit_rate_pct": hit_rate_pct,
+        "hits_clone": hits_clone,
+        "hits_hardlink": hits_hardlink,
+        "hits_copy": hits_copy,
+        "hits_other": hits_other,
+        "hit_bytes_total": hit_bytes_total,
+        "hit_bytes_clone": hit_bytes_clone,
+        "hit_bytes_hardlink": hit_bytes_hardlink,
+        "hit_bytes_copy": hit_bytes_copy,
+        "hit_bytes_other": hit_bytes_other,
+        "hit_rustc_ms_saved": hit_rustc_ms_saved,
+        "native_hits": native_hits,
+        "native_misses": native_misses,
+        "source": source,
+    }
+
+
+def merge_forge_store_stats(stats_list: list[dict[str, Any]]) -> dict[str, Any]:
+    """Sum multiple ``parse_forge_store_stats`` dicts across parallel workers/runs."""
+    int_keys = (
+        "hits",
+        "misses",
+        "stored",
+        "hits_clone",
+        "hits_hardlink",
+        "hits_copy",
+        "hits_other",
+        "hit_bytes_total",
+        "hit_bytes_clone",
+        "hit_bytes_hardlink",
+        "hit_bytes_copy",
+        "hit_bytes_other",
+        "hit_rustc_ms_saved",
+        "native_hits",
+        "native_misses",
+    )
+    acc = {k: 0 for k in int_keys}
+    sources: set[str] = set()
+    for st in stats_list:
+        if not isinstance(st, dict):
+            continue
+        for k in int_keys:
+            acc[k] += int(st.get(k) or 0)
+        src = st.get("source")
+        if src and src != "none":
+            sources.add(str(src))
+    total_units = acc["hits"] + acc["misses"]
+    source = "verbose" if "verbose" in sources else ("summary" if "summary" in sources else "none")
+    return {
+        **acc,
+        "hit_rate_pct": round(100.0 * acc["hits"] / total_units, 2) if total_units > 0 else None,
+        "source": source,
+    }
+
+
+def _is_rustc_comm(comm: str) -> bool:
+    """Return True if a process command name corresponds to a ``rustc`` compiler process."""
+    name = os.path.basename((comm or "").strip().strip("()")).lower()
+    return name in ("rustc", "rustc.exe")
+
+
+def _compute_tree_metrics(
+    root_pids: set[int],
+    proc_table: dict[int, tuple[int, int, int, str]],
+) -> tuple[int, int, int]:
+    """Given ``pid -> (ppid, pgid, rss_bytes, comm)``, compute ``(total_rss, rustc_count, proc_count)``.
+
+    Matches every process reachable via PPID descent from ``root_pids`` OR sharing a
+    process group with any root PID (catching reparented descendants in ``start_new_session``
+    process groups).
+    """
+    if not root_pids or not proc_table:
+        return (0, 0, 0)
+    children_by_ppid: dict[int, list[int]] = {}
+    matched: set[int] = set()
+    for pid, (ppid, pgid, _rss, _comm) in proc_table.items():
+        children_by_ppid.setdefault(ppid, []).append(pid)
+        if pid in root_pids or pgid in root_pids:
+            matched.add(pid)
+
+    queue: list[int] = list(root_pids | matched)
+    visited: set[int] = set(queue)
+    while queue:
+        cur = queue.pop()
+        for child in children_by_ppid.get(cur, ()):
+            if child not in visited:
+                visited.add(child)
+                queue.append(child)
+            matched.add(child)
+
+    matched_live = [p for p in matched if p in proc_table]
+    total_rss = sum(max(0, proc_table[p][2]) for p in matched_live)
+    rustc_count = sum(1 for p in matched_live if _is_rustc_comm(proc_table[p][3]))
+    return (total_rss, rustc_count, len(matched_live))
+
+
+def _snapshot_linux_procfs(
+    proc_root: Path = Path("/proc"),
+    *,
+    page_size: int | None = None,
+) -> dict[int, tuple[int, int, int, str]]:
+    """Lightweight Linux ``/proc`` scan returning ``pid -> (ppid, pgid, rss_bytes, comm)``."""
+    if page_size is None:
+        try:
+            page_size = int(os.sysconf("SC_PAGE_SIZE"))
+        except (AttributeError, OSError, ValueError):
+            page_size = 4096
+    table: dict[int, tuple[int, int, int, str]] = {}
+    try:
+        entries = list(os.scandir(proc_root))
+    except OSError:
+        return table
+    for ent in entries:
+        if not ent.name.isdigit():
+            continue
+        pid = int(ent.name)
+        try:
+            raw = (Path(ent.path) / "stat").read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        lp = raw.find("(")
+        rp = raw.rfind(")")
+        if lp < 0 or rp <= lp:
+            continue
+        comm = raw[lp + 1 : rp]
+        rest = raw[rp + 2 :].split()
+        if len(rest) < 22:
+            continue
+        try:
+            ppid = int(rest[1])
+            pgid = int(rest[2])
+            rss_pages = max(0, int(rest[21]))
+        except ValueError:
+            continue
+        table[pid] = (ppid, pgid, rss_pages * page_size, comm)
+    return table
+
+
+def _parse_macos_ps_output(text: str) -> dict[int, tuple[int, int, int, str]]:
+    """Parse ``ps -axo pid=,ppid=,pgid=,rss=,comm=`` output into ``pid -> (ppid, pgid, rss_bytes, comm)``."""
+    table: dict[int, tuple[int, int, int, str]] = {}
+    for line in (text or "").splitlines():
+        s = line.strip()
+        if not s:
+            continue
+        parts = s.split(None, 4)
+        if len(parts) < 5:
+            continue
+        try:
+            pid = int(parts[0])
+            ppid = int(parts[1])
+            pgid = int(parts[2])
+            rss_kb = max(0, int(parts[3]))
+        except ValueError:
+            continue
+        table[pid] = (ppid, pgid, rss_kb * 1024, parts[4].strip())
+    return table
+
+
+def _snapshot_macos_ps() -> dict[int, tuple[int, int, int, str]]:
+    """Sample process tree RSS and commands via ``ps`` on macOS/BSD."""
+    try:
+        res = subprocess.run(
+            ["ps", "-axo", "pid=,ppid=,pgid=,rss=,comm="],
+            capture_output=True,
+            text=True,
+            timeout=2.0,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return {}
+    if res.returncode != 0:
+        return {}
+    return _parse_macos_ps_output(res.stdout)
+
+
+class ProcessTreeSampler:
+    """Lightweight background sampler for combined process-tree RSS and concurrent ``rustc`` count.
+
+    Uses direct ``/proc/<pid>/stat`` scanning on Linux (zero subprocess overhead) and
+    ``ps -axo pid=,ppid=,pgid=,rss=,comm=`` on macOS/BSD at ``interval_s`` (default 50 ms).
+    """
+
+    def __init__(
+        self,
+        *,
+        interval_s: float = DEFAULT_RSS_SAMPLE_INTERVAL_S,
+        snapshot_fn: Any = None,
+        sampler_name: str | None = None,
+    ) -> None:
+        self._interval_s = max(0.01, float(interval_s))
+        if snapshot_fn is not None:
+            self._snapshot_fn = snapshot_fn
+            self._sampler_name = sampler_name or "custom"
+        elif sys.platform.startswith("linux") and Path("/proc").is_dir():
+            self._snapshot_fn = _snapshot_linux_procfs
+            self._sampler_name = "procfs"
+        elif sys.platform == "darwin" or shutil.which("ps"):
+            self._snapshot_fn = _snapshot_macos_ps
+            self._sampler_name = "ps"
+        else:
+            self._snapshot_fn = None
+            self._sampler_name = "none"
+
+        self._lock = threading.Lock()
+        self._root_pids: set[int] = set()
+        self._stop_event = threading.Event()
+        self._thread: threading.Thread | None = None
+        self._peak_rss_bytes = 0
+        self._peak_rustc = 0
+        self._peak_procs = 0
+        self._samples = 0
+
+    def add_root_pid(self, pid: int) -> None:
+        with self._lock:
+            self._root_pids.add(int(pid))
+
+    def sample_once(self) -> tuple[int, int, int]:
+        if self._snapshot_fn is None:
+            return (0, 0, 0)
+        with self._lock:
+            roots = set(self._root_pids)
+        if not roots:
+            return (0, 0, 0)
+        try:
+            table = self._snapshot_fn()
+        except Exception:
+            return (0, 0, 0)
+        rss_bytes, rustc_cnt, proc_cnt = _compute_tree_metrics(roots, table)
+        with self._lock:
+            self._samples += 1
+            if rss_bytes > self._peak_rss_bytes:
+                self._peak_rss_bytes = rss_bytes
+            if rustc_cnt > self._peak_rustc:
+                self._peak_rustc = rustc_cnt
+            if proc_cnt > self._peak_procs:
+                self._peak_procs = proc_cnt
+        return (rss_bytes, rustc_cnt, proc_cnt)
+
+    def _run_loop(self) -> None:
+        while not self._stop_event.is_set():
+            self.sample_once()
+            self._stop_event.wait(self._interval_s)
+
+    def start(self) -> "ProcessTreeSampler":
+        if self._snapshot_fn is None or self._thread is not None:
+            return self
+        self._stop_event.clear()
+        self._thread = threading.Thread(target=self._run_loop, name="forge-rss-sampler", daemon=True)
+        self._thread.start()
+        return self
+
+    def stop(self) -> dict[str, Any]:
+        self._stop_event.set()
+        if self._thread is not None:
+            self._thread.join(timeout=max(2.0, self._interval_s * 10.0))
+            self._thread = None
+        return self.summary()
+
+    def summary(self) -> dict[str, Any]:
+        with self._lock:
+            return {
+                "peak_rss_bytes": self._peak_rss_bytes if self._samples > 0 else None,
+                "peak_concurrent_rustc": self._peak_rustc,
+                "peak_concurrent_procs": self._peak_procs,
+                "rss_samples": self._samples,
+                "rss_sampler": self._sampler_name,
+            }
+
+    def __enter__(self) -> "ProcessTreeSampler":
+        return self.start()
+
+    def __exit__(self, _exc_type: Any, _exc: Any, _tb: Any) -> None:
+        self.stop()
+
+
+def run_parallel_timed(
+    specs: list[dict[str, Any]],
+    *,
+    timeout: int | None = None,
+    sample_interval_s: float = DEFAULT_RSS_SAMPLE_INTERVAL_S,
+    sampler: ProcessTreeSampler | None = None,
+) -> dict[str, Any]:
+    """Run multiple commands concurrently and measure batch wall time, CPU sum, and peak tree RSS."""
+    if not specs:
+        return {
+            "wall_s": 0.0,
+            "workers": [],
+            "rss": {
+                "peak_rss_bytes": None,
+                "peak_concurrent_rustc": 0,
+                "peak_concurrent_procs": 0,
+                "rss_samples": 0,
+                "rss_sampler": "none",
+            },
+        }
+
+    active_sampler = sampler if sampler is not None else ProcessTreeSampler(interval_s=sample_interval_s)
+    barrier = threading.Barrier(len(specs)) if len(specs) > 1 else None
+
+    def _run_one(spec: dict[str, Any]) -> dict[str, Any]:
+        if barrier is not None:
+            try:
+                barrier.wait(timeout=10.0)
+            except threading.BrokenBarrierError:
+                pass
+        return run_timed(
+            spec["cmd"],
+            cwd=spec.get("cwd"),
+            env=spec.get("env"),
+            timeout=timeout,
+            on_spawn=active_sampler.add_root_pid,
+        )
+
+    active_sampler.start()
+    t0 = time.perf_counter()
+    try:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=len(specs)) as pool:
+            futures = [pool.submit(_run_one, spec) for spec in specs]
+            workers = [fut.result() for fut in futures]
+    finally:
+        batch_wall_s = max(0.0, time.perf_counter() - t0)
+        rss_info = active_sampler.stop()
+
+    return {
+        "wall_s": batch_wall_s,
+        "workers": workers,
+        "rss": rss_info,
     }
 
 
@@ -4297,12 +4815,14 @@ def run_poquelin_suite(
         tdir2 = suite_work / f"target-{label}-2"
         fhome: Path | None = None
 
+        # Do NOT set CARGO_BUILD_BUILD_DIR: forge-tool::front::cold_target() treats a
+        # set CARGO_BUILD_BUILD_DIR as non-cold and skips storing workspace crates.
         env1 = dict(base_env)
+        env1.pop("CARGO_BUILD_BUILD_DIR", None)
         env1["CARGO_TARGET_DIR"] = str(tdir1)
-        env1["CARGO_BUILD_BUILD_DIR"] = str(tdir1)
         env2 = dict(base_env)
+        env2.pop("CARGO_BUILD_BUILD_DIR", None)
         env2["CARGO_TARGET_DIR"] = str(tdir2)
-        env2["CARGO_BUILD_BUILD_DIR"] = str(tdir2)
 
         if plugin is not None:
             fhome = (suite_work / f"forge-home-{label}").resolve()
@@ -4314,6 +4834,7 @@ def run_poquelin_suite(
                 ve["FORGE_STORE"] = str(fstore)
                 ve["FORGE_BACKEND"] = str(plugin)
                 ve["FORGE_NATIVE_CACHE"] = "1"
+            env2["FORGE_VERBOSE"] = "1"
 
         variant_meta[label] = {
             "prefix_cmd": prefix_cmd,
@@ -4375,10 +4896,13 @@ def run_poquelin_suite(
             )
             scenario_runs[label]["noop"].append(res)
 
-    # 3. second-checkout: fresh second clone built against warm FORGE_HOME store.
-    # Run right after cold-build + noop so checkout1_target, checkout2_target, and
-    # forge_home contain pure dev `build --workspace` artifacts for apples-to-apples
-    # CoW allocated-block accounting, then clean up checkout 2 to save runner disk space.
+    # 3. second-checkout + explicit 1st & 2nd edits after worktree restore:
+    # Fresh second checkout built against warm FORGE_HOME store. Run right after
+    # cold-build + noop so checkout1_target, checkout2_target, and forge_home contain
+    # pure dev `build --workspace` artifacts for apples-to-apples CoW allocated-block
+    # accounting. Immediately before cleaning up checkout 2, time 1-line edit run 1
+    # (`edit-first-after-worktree`) and run 2 (`edit-second-after-worktree`) explicitly
+    # (never averaged/medianed together) so any cold-incremental 1st-edit spike is caught.
     for label in active_labels:
         meta = variant_meta[label]
         proj2 = meta["proj2"]
@@ -4404,6 +4928,26 @@ def run_poquelin_suite(
             "forge_home": fh_disk,
             "combined": measure_disk_usage(combined_paths),
         }
+        sc2_sum = summarize_timed_runs([res], check_fallbacks=meta["is_forge"])
+        if sc2_sum["status"] == "ok":
+            _apply_poquelin_body_edit(proj2, orig_body_text, "wt-first-edit")
+            res_e1 = run_timed(
+                meta["prefix_cmd"] + ["build", "--workspace"],
+                cwd=proj2,
+                env=meta["env2"],
+                timeout=timeout,
+            )
+            scenario_runs[label]["edit-first-after-worktree"].append(res_e1)
+            e1_sum = summarize_timed_runs([res_e1], check_fallbacks=meta["is_forge"])
+            if e1_sum["status"] == "ok":
+                _apply_poquelin_body_edit(proj2, orig_body_text, "wt-second-edit")
+                res_e2 = run_timed(
+                    meta["prefix_cmd"] + ["build", "--workspace"],
+                    cwd=proj2,
+                    env=meta["env2"],
+                    timeout=timeout,
+                )
+                scenario_runs[label]["edit-second-after-worktree"].append(res_e2)
         cleanup_directory(proj2)
         cleanup_directory(meta["tdir2"])
 
@@ -4510,8 +5054,24 @@ def run_poquelin_suite(
             runs = scenario_runs[label][sc_name]
             if runs:
                 sc_sum = summarize_timed_runs(runs, check_fallbacks=is_forge)
+                if is_forge and sc_name in ("second-checkout", "edit-first-after-worktree", "edit-second-after-worktree"):
+                    st_list = [
+                        parse_forge_store_stats(
+                            "\n".join(p for p in (r.get("stderr") or "", r.get("stdout") or "") if p)
+                        )
+                        for r in runs
+                    ]
+                    merged_st = merge_forge_store_stats(st_list)
+                    if merged_st["source"] != "none":
+                        sc_sum["store_stats"] = merged_st
             else:
-                sc_sum = _skipped_poquelin_scenario("skipped after cold-build failure")
+                skip_reason = (
+                    "skipped after second-checkout or prior worktree-edit failure"
+                    if sc_name in ("edit-first-after-worktree", "edit-second-after-worktree")
+                    and label in active_labels
+                    else "skipped after cold-build failure"
+                )
+                sc_sum = _skipped_poquelin_scenario(skip_reason)
             if sc_name == "second-checkout" and second_checkout_disk[label] is not None:
                 sc_sum["disk"] = second_checkout_disk[label]
             sc_map[sc_name] = sc_sum
@@ -4525,6 +5085,20 @@ def run_poquelin_suite(
                 any_failed = True
                 if first_err is None:
                     first_err = f"{sc_name}: {sc_sum.get('error') or 'failed'}"
+
+        e1_w = sc_map.get("edit-first-after-worktree", {}).get("wall_median_s")
+        e2_w = sc_map.get("edit-second-after-worktree", {}).get("wall_median_s")
+        first_vs_second_ratio = (
+            round(float(e1_w) / float(e2_w), 3)
+            if (
+                sc_map.get("edit-first-after-worktree", {}).get("status") == "ok"
+                and sc_map.get("edit-second-after-worktree", {}).get("status") == "ok"
+                and e1_w is not None
+                and e2_w is not None
+                and float(e2_w) > 0.0
+            )
+            else None
+        )
 
         merged_fb = merge_fallback_details(all_fb_list) if is_forge else {
             "count": 0,
@@ -4543,6 +5117,7 @@ def run_poquelin_suite(
         results[label] = {
             "status": "failed" if any_failed else "ok",
             "scenarios": sc_map,
+            "first_vs_second_edit_ratio": first_vs_second_ratio,
             "release_binaries": release_bins[label],
             "fallbacks": merged_fb["count"],
             "whole_build_fallback": bool(merged_fb["whole_build_fallback"]),
@@ -4572,6 +5147,746 @@ def run_poquelin_suite(
             "test_edit_runs": test_edit_runs,
             "body_edit_file": POQUELIN_BODY_EDIT_REL_PATH,
             "iface_edit_file": POQUELIN_IFACE_EDIT_REL_PATH,
+            "cargo_incremental": "profile-default",
+        },
+        "cargo": results["cargo"],
+        "baseline": results["baseline"],
+        "head": results["head"],
+    }
+
+
+# ---------------------------------------------------------------------------
+# Suite 4.6: worktree-stress (multi-worktree parallel & first-edit suite)
+# ---------------------------------------------------------------------------
+
+
+def prepare_worktree_stress_workspace(dest_dir: Path) -> Path:
+    """Create a deterministic, self-contained 3-crate workspace for ``worktree-stress``.
+
+    Layout:
+      - ``crates/wt-core``   : upstream workspace lib (8 modules using serde/serde_json/regex)
+      - ``crates/wt-engine`` : primary edited workspace lib (16 modules + edit anchor in lib.rs)
+      - ``crates/wt-app``    : downstream binary crate exercising both libraries
+
+    Uses Cargo's dev profile with ``incremental = true`` and ``debug = "line-tables-only"``
+    so cold-incremental first-edit spikes, store restore transfer modes, and 4-way
+    concurrent ``rustc`` peak RSS are directly observable while keeping total runtime fast.
+    """
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    (dest_dir / "Cargo.toml").write_text(
+        '[workspace]\n'
+        'resolver = "2"\n'
+        'members = ["crates/wt-core", "crates/wt-engine", "crates/wt-app"]\n\n'
+        '[workspace.package]\n'
+        'version = "0.1.0"\n'
+        'edition = "2021"\n\n'
+        '[workspace.dependencies]\n'
+        'regex = "1"\n'
+        'serde = { version = "1", features = ["derive"] }\n'
+        'serde_json = "1"\n\n'
+        '[profile.dev]\n'
+        'debug = "line-tables-only"\n'
+        'incremental = true\n',
+        encoding="utf-8",
+    )
+
+    core_src = dest_dir / "crates" / "wt-core" / "src"
+    core_src.mkdir(parents=True, exist_ok=True)
+    (dest_dir / "crates" / "wt-core" / "Cargo.toml").write_text(
+        '[package]\n'
+        'name = "wt-core"\n'
+        'version.workspace = true\n'
+        'edition.workspace = true\n\n'
+        '[dependencies]\n'
+        'regex.workspace = true\n'
+        'serde.workspace = true\n'
+        'serde_json.workspace = true\n',
+        encoding="utf-8",
+    )
+    core_mods = [f"m{i:02d}" for i in range(8)]
+    for idx, mod_name in enumerate(core_mods):
+        arms = "\n".join(
+            f"        {k} => acc.wrapping_mul(31).wrapping_add({(idx + 1) * (k + 3)}u64),"
+            for k in range(16)
+        )
+        (core_src / f"{mod_name}.rs").write_text(
+            'use serde::{Deserialize, Serialize};\n\n'
+            '#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]\n'
+            f'pub struct CoreRecord{idx:02d} {{\n'
+            '    pub id: u64,\n'
+            '    pub label: String,\n'
+            '    pub tags: Vec<String>,\n'
+            '    pub weight: i64,\n'
+            '    pub active: bool,\n'
+            '}\n\n'
+            '#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]\n'
+            f'pub enum CoreEvent{idx:02d} {{\n'
+            f'    Created(CoreRecord{idx:02d}),\n'
+            '    Updated { id: u64, delta: i64 },\n'
+            '    Deleted(u64),\n'
+            '}\n\n'
+            f'pub fn evaluate(seed: u64) -> u64 {{\n'
+            f'    let rec = CoreRecord{idx:02d} {{\n'
+            f'        id: seed ^ {idx + 1}u64,\n'
+            f'        label: format!("core-{idx:02d}-{{seed}}"),\n'
+            f'        tags: vec!["alpha".to_string(), format!("t{{}}", seed % {idx + 3})],\n'
+            f'        weight: (seed as i64).wrapping_add({idx * 17}),\n'
+            f'        active: seed % 2 == {idx % 2},\n'
+            '    };\n'
+            f'    let ev = CoreEvent{idx:02d}::Created(rec.clone());\n'
+            '    let encoded = serde_json::to_string(&ev).unwrap_or_default();\n'
+            f'    let decoded: Option<CoreEvent{idx:02d}> = serde_json::from_str(&encoded).ok();\n'
+            '    let re = regex::Regex::new(r"[a-z]+-[0-9]+").unwrap();\n'
+            '    let mut acc = encoded.len() as u64 + re.find_iter(&encoded).count() as u64;\n'
+            '    if decoded.is_some() {\n'
+            '        acc = acc.wrapping_add(rec.id);\n'
+            '    }\n'
+            '    match (seed + acc) % 16 {\n'
+            f'{arms}\n'
+            '        _ => acc,\n'
+            '    }\n'
+            '}\n',
+            encoding="utf-8",
+        )
+    core_lib_lines = [f"pub mod {m};" for m in core_mods]
+    core_lib_lines.append("")
+    core_lib_lines.append("pub fn digest_all(seed: u64) -> u64 {")
+    core_lib_lines.append("    let mut acc = seed;")
+    for m in core_mods:
+        core_lib_lines.append(f"    acc = acc.wrapping_add({m}::evaluate(acc));")
+    core_lib_lines.append("    acc")
+    core_lib_lines.append("}")
+    (core_src / "lib.rs").write_text("\n".join(core_lib_lines) + "\n", encoding="utf-8")
+
+    engine_src = dest_dir / "crates" / "wt-engine" / "src"
+    engine_src.mkdir(parents=True, exist_ok=True)
+    (dest_dir / "crates" / "wt-engine" / "Cargo.toml").write_text(
+        '[package]\n'
+        'name = "wt-engine"\n'
+        'version.workspace = true\n'
+        'edition.workspace = true\n\n'
+        '[dependencies]\n'
+        'wt-core = { path = "../wt-core" }\n'
+        'regex.workspace = true\n'
+        'serde.workspace = true\n'
+        'serde_json.workspace = true\n',
+        encoding="utf-8",
+    )
+    engine_mods = [f"s{i:02d}" for i in range(16)]
+    for idx, mod_name in enumerate(engine_mods):
+        arms = "\n".join(
+            f"        {k} => acc.wrapping_mul(131).wrapping_add({(idx + 5) * (k + 7)}u64),"
+            for k in range(24)
+        )
+        (engine_src / f"{mod_name}.rs").write_text(
+            'use serde::{Deserialize, Serialize};\n\n'
+            '#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]\n'
+            f'pub struct StagePayload{idx:02d} {{\n'
+            '    pub step_id: u64,\n'
+            '    pub name: String,\n'
+            '    pub inputs: Vec<String>,\n'
+            '    pub metrics: Vec<i64>,\n'
+            '    pub retry_limit: u32,\n'
+            '}\n\n'
+            '#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]\n'
+            f'pub enum StageOutcome{idx:02d} {{\n'
+            f'    Completed(StagePayload{idx:02d}),\n'
+            '    Deferred { after_ms: u64, reason: String },\n'
+            '    Failed(String),\n'
+            '}\n\n'
+            f'pub fn step(seed: u64) -> u64 {{\n'
+            f'    let payload = StagePayload{idx:02d} {{\n'
+            f'        step_id: seed.wrapping_add({idx + 11}u64),\n'
+            f'        name: format!("stage-{idx:02d}-{{}}", seed % 97),\n'
+            f'        inputs: vec![format!("in-{idx:02d}"), format!("k{{}}", seed % 13)],\n'
+            f'        metrics: vec![(seed % 100) as i64, {idx * 11}i64, -{(idx + 1) * 3}i64],\n'
+            f'        retry_limit: {(idx % 5) + 1},\n'
+            '    };\n'
+            f'    let outcome = if seed % 3 == 0 {{\n'
+            f'        StageOutcome{idx:02d}::Completed(payload)\n'
+            '    } else {\n'
+            f'        StageOutcome{idx:02d}::Deferred {{ after_ms: (seed % 500) + {idx + 1}u64, reason: payload.name }}\n'
+            '    };\n'
+            '    let encoded = serde_json::to_string(&outcome).unwrap_or_default();\n'
+            f'    let back: Result<StageOutcome{idx:02d}, _> = serde_json::from_str(&encoded);\n'
+            '    let re = regex::Regex::new(r"(?:stage|in)-[0-9]+").unwrap();\n'
+            '    let mut acc = encoded.len() as u64 + re.find_iter(&encoded).count() as u64;\n'
+            '    if let Ok(parsed) = back {\n'
+            f'        if let StageOutcome{idx:02d}::Completed(p) = parsed {{\n'
+            '            acc = acc.wrapping_add(p.step_id);\n'
+            '        }\n'
+            '    }\n'
+            '    match (seed ^ acc) % 24 {\n'
+            f'{arms}\n'
+            '        _ => acc,\n'
+            '    }\n'
+            '}\n',
+            encoding="utf-8",
+        )
+    engine_lib_lines = [f"pub mod {m};" for m in engine_mods]
+    engine_lib_lines.extend(
+        [
+            "",
+            "pub fn engine_banner() -> String {",
+            f"    {WORKTREE_STRESS_EDIT_NEEDLE}",
+            "}",
+            "",
+            "pub fn run_engine(seed: u64) -> (String, u64) {",
+            "    let mut acc = wt_core::digest_all(seed);",
+            *[f"    acc = acc.wrapping_add({m}::step(acc));" for m in engine_mods],
+            "    (engine_banner(), acc)",
+            "}",
+        ]
+    )
+    (engine_src / "lib.rs").write_text("\n".join(engine_lib_lines) + "\n", encoding="utf-8")
+
+    app_src = dest_dir / "crates" / "wt-app" / "src"
+    app_src.mkdir(parents=True, exist_ok=True)
+    (dest_dir / "crates" / "wt-app" / "Cargo.toml").write_text(
+        '[package]\n'
+        'name = "wt-app"\n'
+        'version.workspace = true\n'
+        'edition.workspace = true\n\n'
+        '[dependencies]\n'
+        'wt-core = { path = "../wt-core" }\n'
+        'wt-engine = { path = "../wt-engine" }\n',
+        encoding="utf-8",
+    )
+    (app_src / "main.rs").write_text(
+        'fn main() {\n'
+        '    let (banner, digest) = wt_engine::run_engine(42);\n'
+        '    println!("{banner} {digest}");\n'
+        '}\n\n'
+        '#[cfg(test)]\n'
+        'mod tests {\n'
+        '    #[test]\n'
+        '    fn engine_smoke() {\n'
+        '        let (banner, digest) = wt_engine::run_engine(7);\n'
+        '        assert!(banner.starts_with("wt-engine:"));\n'
+        '        assert!(digest > 0);\n'
+        '    }\n'
+        '}\n',
+        encoding="utf-8",
+    )
+    return dest_dir
+
+
+def _init_local_git_repo(repo_dir: Path) -> None:
+    """Initialize a standalone git repository in ``repo_dir`` with a single baseline commit."""
+    git_run(repo_dir, ["init", "-q"])
+    git_run(repo_dir, ["config", "user.name", "forge-bench"])
+    git_run(repo_dir, ["config", "user.email", "forge-bench@example.invalid"])
+    git_run(repo_dir, ["add", "-A"])
+    git_run(
+        repo_dir,
+        [
+            "-c",
+            "commit.gpgsign=false",
+            "-c",
+            "core.hooksPath=/dev/null",
+            "commit",
+            "-q",
+            "-m",
+            "worktree-stress baseline",
+        ],
+    )
+
+
+def _add_detached_git_worktree(origin_repo: Path, wt_dir: Path) -> None:
+    """Create a fresh detached git worktree at ``wt_dir`` pointing to ``HEAD``."""
+    if wt_dir.exists():
+        cleanup_directory(wt_dir)
+    wt_dir.parent.mkdir(parents=True, exist_ok=True)
+    git_run(origin_repo, ["worktree", "add", "--quiet", "--detach", str(wt_dir), "HEAD"])
+
+
+def _remove_git_worktree(origin_repo: Path, wt_dir: Path) -> None:
+    """Remove a detached git worktree cleanly and prune stale worktree metadata."""
+    try:
+        git_run(origin_repo, ["worktree", "remove", "--force", str(wt_dir)], check=False)
+    except OSError:
+        pass
+    if wt_dir.exists():
+        cleanup_directory(wt_dir)
+    try:
+        git_run(origin_repo, ["worktree", "prune"], check=False)
+    except OSError:
+        pass
+
+
+def _apply_worktree_stress_edit(
+    wt_dir: Path,
+    rel_path: str,
+    original_text: str,
+    tag: str,
+    *,
+    needle: str | None = None,
+) -> None:
+    """Apply a deterministic 1-line edit inside ``wt_dir / rel_path``."""
+    target = wt_dir / rel_path
+    if needle and original_text.count(needle) == 1:
+        replacement = f'format!("wt-engine: {{}}", "wt-engine-body-{tag}")'
+        updated = original_text.replace(needle, replacement, 1)
+    else:
+        updated = f'{original_text.rstrip()}\n#[allow(dead_code)]\nconst _FORGE_BENCH_WT_EDIT: &str = "{tag}";\n'
+    target.write_text(updated, encoding="utf-8")
+
+
+def _summarize_worktree_batch(
+    batch: dict[str, Any],
+    *,
+    is_forge: bool,
+    disk: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Summarize a ``run_parallel_timed`` batch (1 or N concurrent worktrees)."""
+    workers = list(batch.get("workers") or [])
+    rss_info = dict(batch.get("rss") or {})
+    if not workers:
+        return {
+            "status": "skipped",
+            "parallel_workers": 0,
+            "runs_total": 0,
+            "runs_ok": 0,
+            "runs_failed": 0,
+            "wall_s": None,
+            "wall_median_s": None,
+            "worker_wall_s": [],
+            "cpu_s": None,
+            "cpu_median_s": None,
+            "worker_cpu_s": [],
+            "peak_rss_bytes": None,
+            "peak_concurrent_rustc": 0,
+            "peak_concurrent_procs": 0,
+            "rss_samples": 0,
+            "rss_sampler": rss_info.get("rss_sampler") or "none",
+            "disk": disk,
+            "store_stats": None,
+            "fallbacks": 0,
+            "whole_build_fallback": False,
+            "fallback_details": {
+                "count": 0,
+                "whole_build_fallback": False,
+                "whole_build_reason": None,
+                "crates": [],
+            },
+            "error": None,
+        }
+
+    runs_ok = 0
+    runs_failed = 0
+    worker_walls: list[float] = []
+    worker_cpus: list[float] = []
+    fb_list: list[dict[str, Any]] = []
+    st_list: list[dict[str, Any]] = []
+    first_error: str | None = None
+
+    for idx, w in enumerate(workers, start=1):
+        combined_out = "\n".join(p for p in (w.get("stderr") or "", w.get("stdout") or "") if p)
+        if is_forge:
+            fb = parse_forge_fallbacks(combined_out)
+            fb_list.append(fb)
+            st_list.append(parse_forge_store_stats(combined_out))
+            whole_fb = bool(fb.get("whole_build_fallback"))
+        else:
+            fb = {"count": 0, "whole_build_fallback": False, "whole_build_reason": None, "crates": []}
+            whole_fb = False
+
+        rc = w.get("returncode")
+        timed_out = bool(w.get("timed_out"))
+        ok = (rc == 0) and not timed_out and not whole_fb
+        if ok:
+            runs_ok += 1
+            if w.get("wall_s") is not None:
+                worker_walls.append(round(max(0.0, float(w["wall_s"])), 4))
+            if w.get("utime_s") is not None and w.get("stime_s") is not None:
+                w_cpu = max(0.0, float(w["utime_s"])) + max(0.0, float(w["stime_s"]))
+                worker_cpus.append(round(w_cpu, 4))
+            elif w.get("cpu_s") is not None:
+                worker_cpus.append(round(max(0.0, float(w["cpu_s"])), 4))
+        else:
+            runs_failed += 1
+            if first_error is None:
+                prefix = f"wt-{idx}: " if len(workers) > 1 else ""
+                if whole_fb:
+                    first_error = (
+                        f"{prefix}whole-build LLVM fallback: "
+                        f"{fb.get('whole_build_reason') or 'compiling everything with LLVM'}"
+                    )
+                elif timed_out:
+                    first_error = f"{prefix}{extract_error_snippet(combined_out) or 'timed out'}"
+                else:
+                    snippet = extract_error_snippet(combined_out)
+                    first_error = f"{prefix}{snippet or f'exit code {rc}'}"
+
+    merged_fb = merge_fallback_details(fb_list) if is_forge else {
+        "count": 0,
+        "whole_build_fallback": False,
+        "whole_build_reason": None,
+        "crates": [],
+    }
+    merged_st = merge_forge_store_stats(st_list) if is_forge else None
+    all_ok = runs_failed == 0
+    batch_wall = round(max(0.0, float(batch.get("wall_s", 0.0))), 4) if all_ok else None
+    total_cpu = round(sum(worker_cpus), 4) if (all_ok and worker_cpus) else None
+
+    return {
+        "status": "ok" if all_ok else "failed",
+        "parallel_workers": len(workers),
+        "runs_total": len(workers),
+        "runs_ok": runs_ok,
+        "runs_failed": runs_failed,
+        "wall_s": batch_wall,
+        "wall_median_s": batch_wall,
+        "worker_wall_s": worker_walls,
+        "cpu_s": total_cpu,
+        "cpu_median_s": total_cpu,
+        "worker_cpu_s": worker_cpus,
+        "peak_rss_bytes": rss_info.get("peak_rss_bytes"),
+        "peak_concurrent_rustc": int(rss_info.get("peak_concurrent_rustc") or 0),
+        "peak_concurrent_procs": int(rss_info.get("peak_concurrent_procs") or 0),
+        "rss_samples": int(rss_info.get("rss_samples") or 0),
+        "rss_sampler": rss_info.get("rss_sampler") or "none",
+        "disk": disk,
+        "store_stats": merged_st,
+        "fallbacks": merged_fb["count"],
+        "whole_build_fallback": bool(merged_fb["whole_build_fallback"]),
+        "fallback_details": merged_fb,
+        "error": first_error,
+    }
+
+
+def _skipped_worktree_scenario(reason: str) -> dict[str, Any]:
+    out = _summarize_worktree_batch({"wall_s": 0.0, "workers": [], "rss": {}}, is_forge=False)
+    out["error"] = reason
+    return out
+
+
+def run_worktree_stress_suite(
+    work_dir: Path,
+    toolchain: str,
+    baseline: dict[str, Any],
+    head: dict[str, Any],
+    *,
+    stress_dir: str | None = None,
+    edit_rel_path: str | None = None,
+    worktree_count: int = DEFAULT_WORKTREE_STRESS_COUNT,
+    cargo_args: list[str] | tuple[str, ...] | None = None,
+    sample_interval_s: float = DEFAULT_RSS_SAMPLE_INTERVAL_S,
+    timeout: int = 1200,
+) -> dict[str, Any]:
+    """Run the 3-way multi-worktree parallel & first-edit benchmark suite (Issue #675).
+
+    Scenarios (for ``cargo``, ``forge baseline``, ``forge head`` with isolated ``FORGE_HOME``):
+      1. ``parallel-4wt-cold``: N fresh detached git worktrees built concurrently against an
+         empty store (measures single-flight dedup, cold parallel wall/CPU, peak combined RSS,
+         peak concurrent ``rustc``, store hit/copy/hardlink/clone breakdown, and combined disk).
+      2. ``parallel-4wt-divergent-edits``: N distinct 1-line edits across the N worktrees built
+         concurrently (measures heavy-crate memory scheduling and parallel incremental RAM/wall).
+      3. ``second-checkout``: fresh detached git worktree restoring from the warm store.
+      4. ``edit-first-after-worktree``: explicit 1st 1-line edit right after worktree restore
+         (run 1 isolated, NEVER hidden behind a multi-run median).
+      5. ``edit-second-after-worktree``: explicit 2nd 1-line edit right after run 1.
+    """
+    base_plugin = resolve_plugin_for_tc(baseline, toolchain)
+    head_plugin = resolve_plugin_for_tc(head, toolchain)
+    if not base_plugin or not head_plugin:
+        return {
+            "status": "skipped",
+            "reason": f"missing Forge plugin for toolchain {toolchain}",
+        }
+
+    worktree_count = validate_worktree_count(int(worktree_count))
+    cargo_cmd_args = list(cargo_args) if cargo_args else list(DEFAULT_WORKTREE_STRESS_CARGO_ARGS)
+    sample_interval_s = max(0.01, float(sample_interval_s))
+
+    base_env = clean_base_env()
+    # Keep Cargo's real dev profile defaults (incremental = true) for realistic worktree edits.
+    for var in ("CARGO_INCREMENTAL", "CARGO_BUILD_INCREMENTAL"):
+        base_env.pop(var, None)
+    if not ensure_toolchain_installed(toolchain, base_env):
+        return {
+            "status": "skipped",
+            "reason": f"toolchain {toolchain} is not installed and could not be installed",
+        }
+
+    suite_work = work_dir / "suite-worktree-stress"
+    suite_work.mkdir(parents=True, exist_ok=True)
+    origin_repo = suite_work / "origin-repo"
+    if origin_repo.exists():
+        cleanup_directory(origin_repo)
+
+    if stress_dir:
+        src_p = Path(stress_dir).expanduser().resolve()
+        if not src_p.is_dir():
+            return {"status": "error", "error": f"worktree-stress dir does not exist: {src_p}"}
+        copy_project_tree(src_p, origin_repo, ignore_names=(".git",), ignore_root_only=("target",))
+        fixture_kind = f"custom:{src_p.name}"
+        if edit_rel_path:
+            resolved_edit_rel = edit_rel_path
+        else:
+            leaf = find_leaf_rs_file(origin_repo)
+            if not leaf:
+                return {"status": "error", "error": f"no editable .rs file found in {src_p}"}
+            resolved_edit_rel = leaf.relative_to(origin_repo).as_posix()
+        edit_needle: str | None = None
+    else:
+        prepare_worktree_stress_workspace(origin_repo)
+        fixture_kind = "builtin-3crate"
+        resolved_edit_rel = edit_rel_path or WORKTREE_STRESS_EDIT_REL_PATH
+        edit_needle = WORKTREE_STRESS_EDIT_NEEDLE if resolved_edit_rel == WORKTREE_STRESS_EDIT_REL_PATH else None
+
+    edit_target_file = origin_repo / resolved_edit_rel
+    if not edit_target_file.is_file():
+        return {"status": "error", "error": f"worktree-stress edit target not found: {resolved_edit_rel}"}
+    orig_edit_text = edit_target_file.read_text(encoding="utf-8", errors="replace")
+    if edit_needle and orig_edit_text.count(edit_needle) != 1:
+        return {"status": "error", "error": f"edit anchor not found uniquely in {resolved_edit_rel}"}
+
+    cargo_bin = str(Path.home() / ".cargo" / "bin" / "cargo")
+    if not Path(cargo_bin).is_file():
+        cargo_bin = shutil.which("cargo", path=base_env["PATH"]) or "cargo"
+
+    # Pre-fetch dependencies once outside all timed measurements so Cargo.lock is committed
+    # into origin_repo and every detached git worktree builds completely offline/reproducibly.
+    fetch_res = run_timed([cargo_bin, f"+{toolchain}", "fetch", "-q"], cwd=origin_repo, env=base_env, timeout=timeout)
+    if fetch_res.get("returncode") != 0 or fetch_res.get("timed_out"):
+        return {
+            "status": "error",
+            "error": (
+                f"worktree-stress cargo fetch failed "
+                f"(returncode={fetch_res.get('returncode')}, timed_out={fetch_res.get('timed_out')}): "
+                + ((fetch_res.get("stderr") or fetch_res.get("stdout") or "").strip()[:300])
+            ),
+        }
+
+    _init_local_git_repo(origin_repo)
+
+    variants: list[tuple[str, list[str], Path | None]] = [
+        ("cargo", [cargo_bin, f"+{toolchain}"], None),
+        ("baseline", [str(baseline["forge_bin"]), f"+{toolchain}"], base_plugin),
+        ("head", [str(head["forge_bin"]), f"+{toolchain}"], head_plugin),
+    ]
+
+    results: dict[str, Any] = {}
+    for label, prefix_cmd, plugin in variants:
+        is_forge = plugin is not None
+        fhome: Path | None = None
+        fstore: Path | None = None
+        if is_forge:
+            fhome = (suite_work / f"forge-home-{label}").resolve()
+            fhome.mkdir(parents=True, exist_ok=True)
+            os.chmod(fhome, 0o700)
+            fstore = fhome / "store"
+
+        def _make_env(tdir: Path) -> dict[str, str]:
+            # Do NOT set CARGO_BUILD_BUILD_DIR: forge-tool::front::cold_target() treats
+            # a set CARGO_BUILD_BUILD_DIR as non-cold, preventing workspace crates from
+            # being stored and masking the first-edit-after-worktree spike.
+            ve = dict(base_env)
+            ve.pop("CARGO_BUILD_BUILD_DIR", None)
+            ve["CARGO_TARGET_DIR"] = str(tdir)
+            if is_forge and fhome is not None and fstore is not None and plugin is not None:
+                ve["FORGE_HOME"] = str(fhome)
+                ve["FORGE_STORE"] = str(fstore)
+                ve["FORGE_BACKEND"] = str(plugin)
+                ve["FORGE_NATIVE_CACHE"] = "1"
+                ve["FORGE_VERBOSE"] = "1"
+            return ve
+
+        wt_dirs = [suite_work / f"wt-{label}-{i}" for i in range(1, worktree_count + 1)]
+        tdirs = [suite_work / f"target-{label}-wt{i}" for i in range(1, worktree_count + 1)]
+        wt_fresh = suite_work / f"wt-{label}-fresh"
+        tdir_fresh = suite_work / f"target-{label}-fresh"
+
+        sc_map: dict[str, dict[str, Any]] = {}
+        try:
+            for wt_d in wt_dirs:
+                _add_detached_git_worktree(origin_repo, wt_d)
+
+            # 1. parallel-4wt-cold: N fresh detached worktrees built concurrently (empty store)
+            cold_specs = [
+                {"cmd": prefix_cmd + cargo_cmd_args, "cwd": wt_d, "env": _make_env(t_d), "label": f"wt-{i}"}
+                for i, (wt_d, t_d) in enumerate(zip(wt_dirs, tdirs), start=1)
+            ]
+            cold_batch = run_parallel_timed(cold_specs, timeout=timeout, sample_interval_s=sample_interval_s)
+            cold_combined_paths = list(tdirs) + ([fhome] if fhome is not None else [])
+            cold_disk = {
+                "worktree_targets": [measure_disk_usage(t_d) for t_d in tdirs],
+                "targets_combined": measure_disk_usage(tdirs),
+                "forge_home": measure_disk_usage(fhome) if fhome is not None else None,
+                "combined": measure_disk_usage(cold_combined_paths),
+            }
+            sc_cold = _summarize_worktree_batch(cold_batch, is_forge=is_forge, disk=cold_disk)
+            sc_map["parallel-4wt-cold"] = sc_cold
+
+            # 2. parallel-4wt-divergent-edits: N distinct 1-line edits built concurrently
+            if sc_cold["status"] == "ok":
+                for idx, wt_d in enumerate(wt_dirs, start=1):
+                    _apply_worktree_stress_edit(
+                        wt_d,
+                        resolved_edit_rel,
+                        orig_edit_text,
+                        f"div-{label}-{idx}",
+                        needle=edit_needle,
+                    )
+                div_specs = [
+                    {"cmd": prefix_cmd + cargo_cmd_args, "cwd": wt_d, "env": _make_env(t_d), "label": f"wt-{i}"}
+                    for i, (wt_d, t_d) in enumerate(zip(wt_dirs, tdirs), start=1)
+                ]
+                div_batch = run_parallel_timed(div_specs, timeout=timeout, sample_interval_s=sample_interval_s)
+                div_combined_paths = list(tdirs) + ([fhome] if fhome is not None else [])
+                div_disk = {
+                    "worktree_targets": [measure_disk_usage(t_d) for t_d in tdirs],
+                    "targets_combined": measure_disk_usage(tdirs),
+                    "forge_home": measure_disk_usage(fhome) if fhome is not None else None,
+                    "combined": measure_disk_usage(div_combined_paths),
+                }
+                sc_div = _summarize_worktree_batch(div_batch, is_forge=is_forge, disk=div_disk)
+            else:
+                sc_div = _skipped_worktree_scenario("skipped after parallel-4wt-cold failure")
+            sc_map["parallel-4wt-divergent-edits"] = sc_div
+
+            # Free parallel worktrees + their targets before fresh-worktree restore (keep FORGE_HOME warm).
+            for wt_d in wt_dirs:
+                _remove_git_worktree(origin_repo, wt_d)
+            for t_d in tdirs:
+                cleanup_directory(t_d)
+
+            # 3. second-checkout: fresh detached worktree restoring from warm FORGE_HOME store
+            if sc_cold["status"] == "ok":
+                _add_detached_git_worktree(origin_repo, wt_fresh)
+                fresh_spec = [
+                    {"cmd": prefix_cmd + cargo_cmd_args, "cwd": wt_fresh, "env": _make_env(tdir_fresh), "label": "fresh"}
+                ]
+                sc2_batch = run_parallel_timed(fresh_spec, timeout=timeout, sample_interval_s=sample_interval_s)
+                sc2_combined_paths = [tdir_fresh] + ([fhome] if fhome is not None else [])
+                sc2_disk = {
+                    "checkout_target": measure_disk_usage(tdir_fresh),
+                    "forge_home": measure_disk_usage(fhome) if fhome is not None else None,
+                    "combined": measure_disk_usage(sc2_combined_paths),
+                }
+                sc_second = _summarize_worktree_batch(sc2_batch, is_forge=is_forge, disk=sc2_disk)
+            else:
+                sc_second = _skipped_worktree_scenario("skipped after parallel-4wt-cold failure")
+            sc_map["second-checkout"] = sc_second
+
+            # 4. edit-first-after-worktree: EXPLICIT run 1 right after fresh worktree restore
+            if sc_second["status"] == "ok":
+                _apply_worktree_stress_edit(
+                    wt_fresh,
+                    resolved_edit_rel,
+                    orig_edit_text,
+                    f"wt-first-{label}",
+                    needle=edit_needle,
+                )
+                e1_spec = [
+                    {"cmd": prefix_cmd + cargo_cmd_args, "cwd": wt_fresh, "env": _make_env(tdir_fresh), "label": "edit-1"}
+                ]
+                e1_batch = run_parallel_timed(e1_spec, timeout=timeout, sample_interval_s=sample_interval_s)
+                sc_e1 = _summarize_worktree_batch(e1_batch, is_forge=is_forge)
+            else:
+                sc_e1 = _skipped_worktree_scenario("skipped after second-checkout failure")
+            sc_map["edit-first-after-worktree"] = sc_e1
+
+            # 5. edit-second-after-worktree: EXPLICIT run 2 right after run 1
+            if sc_e1["status"] == "ok":
+                _apply_worktree_stress_edit(
+                    wt_fresh,
+                    resolved_edit_rel,
+                    orig_edit_text,
+                    f"wt-second-{label}",
+                    needle=edit_needle,
+                )
+                e2_spec = [
+                    {"cmd": prefix_cmd + cargo_cmd_args, "cwd": wt_fresh, "env": _make_env(tdir_fresh), "label": "edit-2"}
+                ]
+                e2_batch = run_parallel_timed(e2_spec, timeout=timeout, sample_interval_s=sample_interval_s)
+                sc_e2 = _summarize_worktree_batch(e2_batch, is_forge=is_forge)
+            else:
+                sc_e2 = _skipped_worktree_scenario("skipped after edit-first-after-worktree failure")
+            sc_map["edit-second-after-worktree"] = sc_e2
+        finally:
+            for wt_d in [*wt_dirs, wt_fresh]:
+                _remove_git_worktree(origin_repo, wt_d)
+            for t_d in [*tdirs, tdir_fresh]:
+                cleanup_directory(t_d)
+            if fhome is not None:
+                cleanup_directory(fhome)
+
+        all_fb_list: list[dict[str, Any]] = []
+        fb_by_scenario: dict[str, dict[str, Any]] = {}
+        first_err: str | None = None
+        any_failed = False
+        for sc_name in WORKTREE_STRESS_SCENARIOS:
+            sc_sum = sc_map[sc_name]
+            if is_forge:
+                fb_det = sc_sum["fallback_details"]
+                all_fb_list.append(fb_det)
+                if fb_det.get("count", 0) > 0 or fb_det.get("whole_build_fallback"):
+                    fb_by_scenario[sc_name] = fb_det
+            if sc_sum["status"] == "failed":
+                any_failed = True
+                if first_err is None:
+                    first_err = f"{sc_name}: {sc_sum.get('error') or 'failed'}"
+
+        merged_fb = merge_fallback_details(all_fb_list) if is_forge else {
+            "count": 0,
+            "whole_build_fallback": False,
+            "whole_build_reason": None,
+            "crates": [],
+        }
+        if merged_fb.get("whole_build_fallback"):
+            any_failed = True
+            if first_err is None:
+                first_err = (
+                    f"whole-build LLVM fallback: "
+                    f"{merged_fb.get('whole_build_reason') or 'compiling everything with LLVM'}"
+                )
+
+        e1_w = sc_map["edit-first-after-worktree"].get("wall_s")
+        e2_w = sc_map["edit-second-after-worktree"].get("wall_s")
+        first_vs_second_ratio = (
+            round(float(e1_w) / float(e2_w), 3)
+            if (
+                sc_map["edit-first-after-worktree"]["status"] == "ok"
+                and sc_map["edit-second-after-worktree"]["status"] == "ok"
+                and e1_w is not None
+                and e2_w is not None
+                and float(e2_w) > 0.0
+            )
+            else None
+        )
+
+        results[label] = {
+            "status": "failed" if any_failed else "ok",
+            "scenarios": sc_map,
+            "first_vs_second_edit_ratio": first_vs_second_ratio,
+            "fallbacks": merged_fb["count"],
+            "whole_build_fallback": bool(merged_fb["whole_build_fallback"]),
+            "fallback_details": merged_fb,
+            "forge_fallback_warnings": {
+                "total_unique_crates": merged_fb["count"],
+                "whole_build_fallback": bool(merged_fb["whole_build_fallback"]),
+                "crates": merged_fb["crates"],
+                "by_scenario": fb_by_scenario,
+            },
+            "error": first_err,
+        }
+
+    overall_status = "ok"
+    if any(results[k]["status"] != "ok" for k in ("cargo", "baseline", "head")):
+        overall_status = "failed"
+
+    return {
+        "status": overall_status,
+        "fixture": fixture_kind,
+        "toolchain": toolchain,
+        "scenarios": list(WORKTREE_STRESS_SCENARIOS),
+        "config": {
+            "worktree_count": worktree_count,
+            "cargo_args": cargo_cmd_args,
+            "edit_file": resolved_edit_rel,
+            "rss_sample_ms": round(sample_interval_s * 1000.0, 2),
             "cargo_incremental": "profile-default",
         },
         "cargo": results["cargo"],
@@ -5833,6 +7148,229 @@ def analyze_report_findings(
                             (h_bins.get(bin_name) or {}).get("binary_size_bytes"),
                         )
 
+        # 3.6. worktree-stress (multi-worktree parallel & first-edit suite)
+        wts = suites.get("worktree-stress")
+        if wts and wts.get("status") not in ("skipped", "error"):
+            c = wts.get("cargo") or {}
+            b = wts.get("baseline") or {}
+            h = wts.get("head") or {}
+            c_scs = c.get("scenarios") or {}
+            b_scs = b.get("scenarios") or {}
+            h_scs = h.get("scenarios") or {}
+            recorded_wts_failure = False
+
+            wts_wall_pct = max(max_regression_pct, WORKTREE_STRESS_WALL_REGRESSION_PCT)
+            wts_wall_floor_s = max(noise_floor_s, WORKTREE_STRESS_WALL_NOISE_FLOOR_S)
+            wts_rss_pct = max(max_regression_pct, WORKTREE_STRESS_RSS_REGRESSION_PCT)
+
+            def _check_wts_wall(sc_metric: str, b_val: float | int | None, h_val: float | int | None) -> None:
+                d = pct_delta(h_val, b_val)
+                if d is None or d <= max_regression_pct:
+                    return
+                abs_delta_s = float(h_val) - float(b_val)
+                if d > wts_wall_pct and abs_delta_s >= wts_wall_floor_s:
+                    regressions.append(
+                        {
+                            "target": target,
+                            "suite": "worktree-stress",
+                            "metric": sc_metric,
+                            "baseline": b_val,
+                            "head": h_val,
+                            "delta_pct": round(d, 2),
+                            "severity": "regression",
+                            "detail": (
+                                f"+{d:.2f}% exceeds {wts_wall_pct:.1f}% single-sample threshold "
+                                f"(+{abs_delta_s:.3f}s)"
+                            ),
+                        }
+                    )
+                else:
+                    noisy_deltas.append(
+                        {
+                            "target": target,
+                            "suite": "worktree-stress",
+                            "metric": sc_metric,
+                            "baseline": b_val,
+                            "head": h_val,
+                            "delta_pct": round(d, 2),
+                            "severity": "noise",
+                            "detail": (
+                                f"single-sample wall jitter (+{d:.2f}%, +{abs_delta_s * 1000:.1f} ms; "
+                                f"threshold >{wts_wall_pct:.1f}% and >={wts_wall_floor_s * 1000:.0f} ms)"
+                            ),
+                        }
+                    )
+
+            def _check_resource_bytes(
+                sc_metric: str,
+                b_val: int | None,
+                h_val: int | None,
+                *,
+                pct_threshold: float = max_regression_pct,
+                floor_bytes: int = DEFAULT_RESOURCE_REGRESSION_FLOOR_BYTES,
+                single_sample_noisy: bool = False,
+            ) -> None:
+                if b_val is None or h_val is None:
+                    return
+                diff = int(h_val) - int(b_val)
+                if diff < DEFAULT_RESOURCE_REGRESSION_FLOOR_BYTES:
+                    return
+                d = pct_delta(h_val, b_val)
+                if d is None or d <= max_regression_pct:
+                    return
+                if diff >= floor_bytes and d > pct_threshold:
+                    regressions.append(
+                        {
+                            "target": target,
+                            "suite": "worktree-stress",
+                            "metric": sc_metric,
+                            "baseline": int(b_val),
+                            "head": int(h_val),
+                            "delta_pct": round(d, 2),
+                            "severity": "regression",
+                            "detail": (
+                                f"{sc_metric} increased {format_bytes(b_val)} -> {format_bytes(h_val)} "
+                                f"({d:+.1f}% > +{pct_threshold:.1f}%)"
+                            ),
+                        }
+                    )
+                elif single_sample_noisy:
+                    noisy_deltas.append(
+                        {
+                            "target": target,
+                            "suite": "worktree-stress",
+                            "metric": sc_metric,
+                            "baseline": int(b_val),
+                            "head": int(h_val),
+                            "delta_pct": round(d, 2),
+                            "severity": "noise",
+                            "detail": (
+                                f"single-sample {sc_metric} jitter {format_bytes(b_val)} -> {format_bytes(h_val)} "
+                                f"({d:+.1f}%; threshold >+{pct_threshold:.1f}% and >={format_bytes(floor_bytes)})"
+                            ),
+                        }
+                    )
+
+            for sc_name in WORKTREE_STRESS_SCENARIOS:
+                c_sc = c_scs.get(sc_name) or {}
+                b_sc = b_scs.get(sc_name) or {}
+                h_sc = h_scs.get(sc_name) or {}
+                if not h_sc and not b_sc and not c_sc:
+                    continue
+                c_sc_ok = _side_build_ok(c_sc)
+                b_sc_ok = _side_build_ok(b_sc)
+                h_sc_ok = _side_build_ok(h_sc)
+                if h_sc and not h_sc_ok:
+                    if h_sc.get("status") == "skipped" and recorded_wts_failure:
+                        continue
+                    recorded_wts_failure = True
+                    head_st = _side_status_label(h_sc)
+                    base_st = _side_status_label(b_sc)
+                    if b_sc_ok:
+                        regressions.append(
+                            {
+                                "target": target,
+                                "suite": "worktree-stress",
+                                "metric": sc_name,
+                                "baseline": "ok",
+                                "head": head_st,
+                                "delta_pct": None,
+                                "severity": "failure",
+                                "detail": h_sc.get("error") or f"worktree-stress {sc_name} failed",
+                            }
+                        )
+                    elif c_sc_ok:
+                        regressions.append(
+                            {
+                                "target": target,
+                                "suite": "worktree-stress",
+                                "metric": sc_name,
+                                "baseline": base_st,
+                                "head": head_st,
+                                "delta_pct": None,
+                                "severity": "failure",
+                                "detail": f"head {sc_name} failed (cargo succeeded): {h_sc.get('error') or 'failed'}",
+                            }
+                        )
+                    else:
+                        regressions.append(
+                            {
+                                "target": target,
+                                "suite": "worktree-stress",
+                                "metric": f"{sc_name} (cargo + head failed)",
+                                "baseline": base_st,
+                                "head": head_st,
+                                "delta_pct": None,
+                                "severity": "external_failure",
+                                "detail": f"cargo + head failed: {h_sc.get('error') or c_sc.get('error') or 'failed'}",
+                            }
+                        )
+                if b_sc_ok and h_sc_ok:
+                    _check_wts_wall(
+                        f"{sc_name} (wall)",
+                        b_sc.get("wall_s") if b_sc.get("wall_s") is not None else b_sc.get("wall_median_s"),
+                        h_sc.get("wall_s") if h_sc.get("wall_s") is not None else h_sc.get("wall_median_s"),
+                    )
+                    if sc_name in ("parallel-4wt-cold", "parallel-4wt-divergent-edits"):
+                        _check_resource_bytes(
+                            f"{sc_name} (peak RSS)",
+                            b_sc.get("peak_rss_bytes"),
+                            h_sc.get("peak_rss_bytes"),
+                            pct_threshold=wts_rss_pct,
+                            floor_bytes=WORKTREE_STRESS_RSS_FLOOR_BYTES,
+                            single_sample_noisy=True,
+                        )
+                    if sc_name in ("parallel-4wt-cold", "parallel-4wt-divergent-edits", "second-checkout"):
+                        b_alloc = ((b_sc.get("disk") or {}).get("combined") or {}).get("allocated_bytes")
+                        h_alloc = ((h_sc.get("disk") or {}).get("combined") or {}).get("allocated_bytes")
+                        _check_resource_bytes(f"{sc_name} (combined disk)", b_alloc, h_alloc)
+
+            c_ok, b_ok, h_ok = _side_build_ok(c), _side_build_ok(b), _side_build_ok(h)
+            if not h_ok and not recorded_wts_failure:
+                head_st = _side_status_label(h)
+                base_st = _side_status_label(b)
+                if b_ok or c_ok:
+                    regressions.append(
+                        {
+                            "target": target,
+                            "suite": "worktree-stress",
+                            "metric": "build",
+                            "baseline": "ok" if b_ok else base_st,
+                            "head": head_st,
+                            "delta_pct": None,
+                            "severity": "failure",
+                            "detail": h.get("error") or "worktree-stress build failed",
+                        }
+                    )
+                else:
+                    regressions.append(
+                        {
+                            "target": target,
+                            "suite": "worktree-stress",
+                            "metric": "build (cargo + head failed)",
+                            "baseline": base_st,
+                            "head": head_st,
+                            "delta_pct": None,
+                            "severity": "external_failure",
+                            "detail": f"cargo + head failed: {h.get('error') or c.get('error') or 'failed'}",
+                        }
+                    )
+
+            if b_ok and h_ok:
+                if int(h.get("fallbacks", 0)) > int(b.get("fallbacks", 0)):
+                    regressions.append(
+                        {
+                            "target": target,
+                            "suite": "worktree-stress",
+                            "metric": "LLVM fallbacks",
+                            "baseline": int(b.get("fallbacks", 0)),
+                            "head": int(h.get("fallbacks", 0)),
+                            "delta_pct": None,
+                            "severity": "regression",
+                            "detail": f"fallbacks increased {b.get('fallbacks', 0)} -> {h.get('fallbacks', 0)}",
+                        }
+                    )
+
         # 4. top500
         top = suites.get("top500")
         if top and top.get("status") not in ("skipped", "error"):
@@ -7087,6 +8625,22 @@ def render_markdown(report: dict[str, Any], *, max_bytes: int = MAX_MARKDOWN_BYT
                     cpu_str = _fmt_sec(sc.get("cpu_median_s"))
                     return f"{w_str} / {cpu_str}"
 
+                def _fmt_store_stats_cell(st: dict[str, Any] | None) -> str:
+                    if not isinstance(st, dict) or st.get("source") == "none":
+                        return "-"
+                    hits = int(st.get("hits") or 0)
+                    misses = int(st.get("misses") or 0)
+                    tot = hits + misses
+                    if tot == 0:
+                        return "-"
+                    rate = st.get("hit_rate_pct")
+                    rate_s = f"{float(rate):.0f}%" if rate is not None else "-"
+                    cl = int(st.get("hits_clone") or 0)
+                    hl = int(st.get("hits_hardlink") or 0)
+                    cp = int(st.get("hits_copy") or 0)
+                    hb = int(st.get("hit_bytes_total") or 0)
+                    return f"{hits}/{tot} ({rate_s}) [{cl} clone, {hl} link, {cp} copy; {format_bytes(hb)}]"
+
                 c_scs = c.get("scenarios") or {}
                 b_scs = b.get("scenarios") or {}
                 h_scs = h.get("scenarios") or {}
@@ -7094,6 +8648,8 @@ def render_markdown(report: dict[str, Any], *, max_bytes: int = MAX_MARKDOWN_BYT
                     c_sc = c_scs.get(sc_name) or {}
                     b_sc = b_scs.get(sc_name) or {}
                     h_sc = h_scs.get(sc_name) or {}
+                    if not c_sc and not b_sc and not h_sc:
+                        continue
                     c_sc_ok = _side_build_ok(c_sc)
                     b_sc_ok = _side_build_ok(b_sc)
                     h_sc_ok = _side_build_ok(h_sc)
@@ -7123,6 +8679,14 @@ def render_markdown(report: dict[str, Any], *, max_bytes: int = MAX_MARKDOWN_BYT
                     lines.append(
                         f"| {row_label} | {_fmt_poq_sc_cell(c_sc)} | {_fmt_poq_sc_cell(b_sc)} | "
                         f"{_fmt_poq_sc_cell(h_sc)} | {vs_cargo} | {vs_base} |"
+                    )
+
+                if any(x.get("first_vs_second_edit_ratio") is not None for x in (c, b, h)):
+                    def _fmt_ratio(v: Any) -> str:
+                        return f"{float(v):.2f}x" if v is not None else "-"
+                    lines.append(
+                        f"| 1st / 2nd edit ratio (after worktree) | {_fmt_ratio(c.get('first_vs_second_edit_ratio'))} | "
+                        f"{_fmt_ratio(b.get('first_vs_second_edit_ratio'))} | {_fmt_ratio(h.get('first_vs_second_edit_ratio'))} | - | - |"
                     )
 
                 def _fmt_poq_bin_cell(side: dict[str, Any], bin_name: str) -> str:
@@ -7172,6 +8736,13 @@ def render_markdown(report: dict[str, Any], *, max_bytes: int = MAX_MARKDOWN_BYT
                         f"{_fmt_delta(h_comb_alloc, c_comb_alloc, 9999)} | {_fmt_delta(h_comb_alloc, b_comb_alloc, 9999)} |"
                     )
 
+                if any((x or {}).get("store_stats") for x in (b_sc2, h_sc2)):
+                    lines.append(
+                        f"| 2nd checkout store (hits, clone/link/copy) | - | "
+                        f"{_fmt_store_stats_cell((b_sc2 or {}).get('store_stats'))} | "
+                        f"{_fmt_store_stats_cell((h_sc2 or {}).get('store_stats'))} | - | - |"
+                    )
+
                 poq_fb_delta = f"{int(h.get('fallbacks', 0)) - int(b.get('fallbacks', 0)):+d}" if bh_ok else "-"
                 lines.append(
                     f"| LLVM fallbacks (all scenarios) | 0 | {b.get('fallbacks', 0)} | {h.get('fallbacks', 0)} | - | {poq_fb_delta} |"
@@ -7199,6 +8770,179 @@ def render_markdown(report: dict[str, Any], *, max_bytes: int = MAX_MARKDOWN_BYT
                         poq_notes.append(f"- **{s_label} LLVM fallback warnings:** {sc_list}")
                 if poq_notes:
                     lines.extend(poq_notes)
+                    lines.append("")
+
+        # 3.6. worktree-stress (multi-worktree parallel & first-edit suite)
+        wts = suites.get("worktree-stress")
+        if wts:
+            wts_tc = fmt_md_code(wts.get("toolchain") or "")
+            wts_fix = fmt_md_code(wts.get("fixture") or "builtin-3crate")
+            wts_n = int((wts.get("config") or {}).get("worktree_count") or DEFAULT_WORKTREE_STRESS_COUNT)
+            lines.append(f"### `worktree-stress` ({wts_tc}, {wts_fix}, {wts_n} worktrees)")
+            lines.append("")
+            if wts.get("status") == "skipped":
+                lines.append(f"_Skipped: {escape_md_cell(wts.get('reason', 'unavailable'))}_")
+                lines.append("")
+            elif wts.get("status") == "error":
+                lines.append(f"_Error: {escape_md_cell(wts.get('error', 'unexpected error'))}_")
+                lines.append("")
+            else:
+                c, b, h = wts["cargo"], wts["baseline"], wts["head"]
+                c_ok, b_ok, h_ok = _side_build_ok(c), _side_build_ok(b), _side_build_ok(h)
+                bh_ok = b_ok and h_ok
+                lines.append(
+                    f"| Scenario / Metric | `cargo` (wall / RSS / rustc) | `forge {base_label}` (wall / RSS / rustc) | "
+                    f"`forge {head_label}` (wall / RSS / rustc) | Head vs Cargo | Δ Head vs `{base_label}` |"
+                )
+                lines.append("|---|---:|---:|---:|---:|---:|")
+                if not (c_ok and b_ok and h_ok):
+                    lines.append(
+                        f"| Status | {_fmt_md_status(c)} | {_fmt_md_status(b)} | {_fmt_md_status(h)} | - | - |"
+                    )
+
+                def _fmt_wts_sc_cell(sc: dict[str, Any] | None) -> str:
+                    if not sc:
+                        return "-"
+                    if sc.get("status") == "skipped":
+                        return "skipped"
+                    if not _side_build_ok(sc):
+                        if sc.get("whole_build_fallback"):
+                            return "**failed** (whole-build fallback)"
+                        ok_n = int(sc.get("runs_ok") or 0)
+                        tot_n = int(sc.get("runs_total") or 0)
+                        if tot_n > 1:
+                            return f"**failed** ({ok_n}/{tot_n} ok)"
+                        return "**failed**"
+                    w_val = sc.get("wall_s") if sc.get("wall_s") is not None else sc.get("wall_median_s")
+                    w_str = _fmt_sec(w_val)
+                    rss_str = format_bytes(sc.get("peak_rss_bytes"))
+                    rustc_str = str(int(sc.get("peak_concurrent_rustc") or 0))
+                    return f"{w_str} / {rss_str} / {rustc_str}"
+
+                def _fmt_wts_store_cell(st: dict[str, Any] | None) -> str:
+                    if not isinstance(st, dict) or st.get("source") == "none":
+                        return "-"
+                    hits = int(st.get("hits") or 0)
+                    misses = int(st.get("misses") or 0)
+                    tot = hits + misses
+                    if tot == 0:
+                        return "-"
+                    rate = st.get("hit_rate_pct")
+                    rate_s = f"{float(rate):.0f}%" if rate is not None else "-"
+                    cl = int(st.get("hits_clone") or 0)
+                    hl = int(st.get("hits_hardlink") or 0)
+                    cp = int(st.get("hits_copy") or 0)
+                    hb = int(st.get("hit_bytes_total") or 0)
+                    return f"{hits}/{tot} ({rate_s}) [{cl} clone, {hl} link, {cp} copy; {format_bytes(hb)}]"
+
+                def _fmt_wts_disk_cell(sc: dict[str, Any] | None, key: str = "combined") -> str:
+                    d = ((sc or {}).get("disk") or {}).get(key)
+                    if not isinstance(d, dict):
+                        return "-"
+                    return f"{format_bytes(d.get('allocated_bytes'))} / {format_bytes(d.get('apparent_bytes'))}"
+
+                c_scs = c.get("scenarios") or {}
+                b_scs = b.get("scenarios") or {}
+                h_scs = h.get("scenarios") or {}
+                for sc_name in WORKTREE_STRESS_SCENARIOS:
+                    c_sc = c_scs.get(sc_name) or {}
+                    b_sc = b_scs.get(sc_name) or {}
+                    h_sc = h_scs.get(sc_name) or {}
+                    if not c_sc and not b_sc and not h_sc:
+                        continue
+                    c_sc_ok = _side_build_ok(c_sc)
+                    b_sc_ok = _side_build_ok(b_sc)
+                    h_sc_ok = _side_build_ok(h_sc)
+                    c_w = c_sc.get("wall_s") if c_sc.get("wall_s") is not None else c_sc.get("wall_median_s")
+                    b_w = b_sc.get("wall_s") if b_sc.get("wall_s") is not None else b_sc.get("wall_median_s")
+                    h_w = h_sc.get("wall_s") if h_sc.get("wall_s") is not None else h_sc.get("wall_median_s")
+                    row_label = (
+                        f"`{sc_name}` (run 1)"
+                        if sc_name == "edit-first-after-worktree"
+                        else (f"`{sc_name}` (run 2)" if sc_name == "edit-second-after-worktree" else f"`{sc_name}`")
+                    )
+                    vs_cargo = _fmt_speedup(c_w, h_w) if (c_sc_ok and h_sc_ok) else "-"
+                    vs_base = (
+                        _fmt_timing_delta(h_w, b_w, max_reg, abs_noise_floor_s=noise_floor_s)
+                        if (b_sc_ok and h_sc_ok)
+                        else "-"
+                    )
+                    lines.append(
+                        f"| {row_label} | {_fmt_wts_sc_cell(c_sc)} | {_fmt_wts_sc_cell(b_sc)} | "
+                        f"{_fmt_wts_sc_cell(h_sc)} | {vs_cargo} | {vs_base} |"
+                    )
+
+                if any(x.get("first_vs_second_edit_ratio") is not None for x in (c, b, h)):
+                    def _fmt_wts_ratio(v: Any) -> str:
+                        return f"{float(v):.2f}x" if v is not None else "-"
+                    lines.append(
+                        f"| 1st / 2nd edit ratio (after worktree) | {_fmt_wts_ratio(c.get('first_vs_second_edit_ratio'))} | "
+                        f"{_fmt_wts_ratio(b.get('first_vs_second_edit_ratio'))} | {_fmt_wts_ratio(h.get('first_vs_second_edit_ratio'))} | - | - |"
+                    )
+
+                for disk_sc, disk_label in (
+                    ("parallel-4wt-cold", f"{wts_n}-wt cold combined disk (alloc / app)"),
+                    ("parallel-4wt-divergent-edits", f"{wts_n}-wt divergent combined disk (alloc / app)"),
+                    ("second-checkout", "Fresh worktree+store disk (alloc / app)"),
+                ):
+                    c_ds, b_ds, h_ds = c_scs.get(disk_sc), b_scs.get(disk_sc), h_scs.get(disk_sc)
+                    if any((x or {}).get("disk") for x in (c_ds, b_ds, h_ds)):
+                        c_alloc = (((c_ds or {}).get("disk") or {}).get("combined") or {}).get("allocated_bytes")
+                        b_alloc = (((b_ds or {}).get("disk") or {}).get("combined") or {}).get("allocated_bytes")
+                        h_alloc = (((h_ds or {}).get("disk") or {}).get("combined") or {}).get("allocated_bytes")
+                        lines.append(
+                            f"| {disk_label} | {_fmt_wts_disk_cell(c_ds)} | {_fmt_wts_disk_cell(b_ds)} | "
+                            f"{_fmt_wts_disk_cell(h_ds)} | {_fmt_delta(h_alloc, c_alloc, 9999)} | {_fmt_delta(h_alloc, b_alloc, 9999)} |"
+                        )
+
+                wts_fb_delta = f"{int(h.get('fallbacks', 0)) - int(b.get('fallbacks', 0)):+d}" if bh_ok else "-"
+                lines.append(
+                    f"| LLVM fallbacks (all scenarios) | 0 | {b.get('fallbacks', 0)} | {h.get('fallbacks', 0)} | - | {wts_fb_delta} |"
+                )
+                lines.append("")
+
+                store_rows: list[str] = []
+                for sc_name in WORKTREE_STRESS_SCENARIOS:
+                    b_st = (b_scs.get(sc_name) or {}).get("store_stats")
+                    h_st = (h_scs.get(sc_name) or {}).get("store_stats")
+                    if _fmt_wts_store_cell(b_st) != "-" or _fmt_wts_store_cell(h_st) != "-":
+                        store_rows.append(
+                            f"| `{sc_name}` | {_fmt_wts_store_cell(b_st)} | {_fmt_wts_store_cell(h_st)} |"
+                        )
+                if store_rows:
+                    lines.append("#### Store Restore Breakdown (`FORGE_VERBOSE=1`)")
+                    lines.append("")
+                    lines.append(
+                        f"| Scenario | `forge {base_label}` (hits/total, clone/link/copy) | "
+                        f"`forge {head_label}` (hits/total, clone/link/copy) |"
+                    )
+                    lines.append("|---|---|---|")
+                    lines.extend(store_rows)
+                    lines.append("")
+
+                lines.append(
+                    "_Peak RSS & concurrent `rustc` sampled across all worker process trees; "
+                    "disk `alloc` uses `st_blocks * 512` (hardlinks deduplicated by `(st_dev, st_ino)`)._"
+                )
+                lines.append("")
+
+                wts_notes: list[str] = []
+                for s_label, s_obj, s_ok in (
+                    ("`cargo`", c, c_ok),
+                    (f"`forge {base_label}`", b, b_ok),
+                    (f"`forge {head_label}`", h, h_ok),
+                ):
+                    if not s_ok and s_obj.get("error"):
+                        wts_notes.append(f"- **{s_label} failed:** {escape_md_cell(s_obj.get('error'))}")
+                    fb_warn = s_obj.get("forge_fallback_warnings") or {}
+                    by_sc = fb_warn.get("by_scenario") or {}
+                    if by_sc:
+                        sc_list = ", ".join(
+                            f"{fmt_md_code(k)} ({v.get('count', 0)})" for k, v in by_sc.items()
+                        )
+                        wts_notes.append(f"- **{s_label} LLVM fallback warnings:** {sc_list}")
+                if wts_notes:
+                    lines.extend(wts_notes)
                     lines.append("")
 
         # 4. top500
@@ -7277,7 +9021,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(
         description="Unified 3-way Forge benchmark runner (cargo vs forge <baseline> vs forge <head>).",
     )
-    ap.add_argument("--only", "--suites", dest="suites", default="all", help="Comma-separated suites: programs,synbench,realworld,shopify,laravel,freya,poquelin,bun,top500 or all")
+    ap.add_argument("--only", "--suites", dest="suites", default="all", help="Comma-separated suites: programs,synbench,realworld,shopify,laravel,freya,poquelin,worktree-stress,bun,top500 or all")
     ap.add_argument("--fast", action="store_true", help="Shorthand for --only programs,synbench,realworld")
     ap.add_argument(
         "--shopify-profiles",
@@ -7322,6 +9066,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--poquelin-noop-runs", type=int, default=DEFAULT_POQUELIN_NOOP_RUNS, help=f"No-op build repetitions for poquelin (default: {DEFAULT_POQUELIN_NOOP_RUNS})")
     ap.add_argument("--poquelin-edit-runs", type=int, default=DEFAULT_POQUELIN_EDIT_RUNS, help=f"Body/interface edit repetitions for poquelin (default: {DEFAULT_POQUELIN_EDIT_RUNS})")
     ap.add_argument("--poquelin-test-edit-runs", type=int, default=DEFAULT_POQUELIN_TEST_EDIT_RUNS, help=f"Test edit-build repetitions for poquelin (default: {DEFAULT_POQUELIN_TEST_EDIT_RUNS})")
+    ap.add_argument("--worktree-stress-dir", default="", help="Optional existing workspace/repo checkout for worktree-stress (default: built-in 3-crate workspace)")
+    ap.add_argument("--worktree-stress-edit-file", default="", help="Optional relative .rs path to edit in custom --worktree-stress-dir")
+    ap.add_argument("--worktree-stress-worktrees", type=int, default=DEFAULT_WORKTREE_STRESS_COUNT, help=f"Number of concurrent detached git worktrees for worktree-stress (default: {DEFAULT_WORKTREE_STRESS_COUNT}, range 2..{MAX_WORKTREE_STRESS_COUNT})")
+    ap.add_argument("--worktree-stress-cargo-args", default=" ".join(DEFAULT_WORKTREE_STRESS_CARGO_ARGS), help=f"Cargo subcommand and flags for worktree-stress (default: {' '.join(DEFAULT_WORKTREE_STRESS_CARGO_ARGS)!r})")
+    ap.add_argument("--rss-sample-ms", type=float, default=DEFAULT_RSS_SAMPLE_INTERVAL_S * 1000.0, help=f"Process-tree RSS sampling interval in ms (default: {int(DEFAULT_RSS_SAMPLE_INTERVAL_S * 1000)})")
     ap.add_argument("--max-regression", type=float, default=DEFAULT_MAX_REGRESSION_PCT, help=f"Regression threshold pct (default: {DEFAULT_MAX_REGRESSION_PCT})")
     ap.add_argument("--fail-on-regression", action="store_true", help="Exit non-zero if any regression exceeds --max-regression")
     ap.add_argument("--json", dest="json_out", default="", help="Write JSON report to path")
@@ -7392,6 +9141,11 @@ def main(argv: list[str] | None = None) -> int:
         shard = parse_shard_spec(args.shard) if args.shard else None
         if "top500" in suites:
             validate_top_crates(args.top_crates)
+        if "worktree-stress" in suites:
+            validate_worktree_count(args.worktree_stress_worktrees)
+            validate_rss_sample_ms(args.rss_sample_ms)
+            if not shlex.split(args.worktree_stress_cargo_args or ""):
+                raise ValueError("--worktree-stress-cargo-args must not be empty")
         shopify_profiles = validate_shopify_profiles(args.shopify_profiles) if "shopify" in suites else None
         time_budget_s = args.time_budget if args.time_budget and args.time_budget > 0 else None
 
@@ -7667,6 +9421,24 @@ def main(argv: list[str] | None = None) -> int:
                     noop_runs=args.poquelin_noop_runs,
                     edit_runs=args.poquelin_edit_runs,
                     test_edit_runs=args.poquelin_test_edit_runs,
+                ),
+            )
+
+        if "worktree-stress" in suites:
+            wts_cargo_args = shlex.split(args.worktree_stress_cargo_args)
+            wts_sample_s = validate_rss_sample_ms(args.rss_sample_ms) / 1000.0
+            _run_suite_safe(
+                "worktree-stress",
+                lambda: run_worktree_stress_suite(
+                    work_dir,
+                    primary_tc,
+                    baseline_bundle,
+                    head_bundle,
+                    stress_dir=args.worktree_stress_dir or None,
+                    edit_rel_path=args.worktree_stress_edit_file or None,
+                    worktree_count=args.worktree_stress_worktrees,
+                    cargo_args=wts_cargo_args,
+                    sample_interval_s=wts_sample_s,
                 ),
             )
 

@@ -21,8 +21,10 @@
 //! bottom-up order of [`crate::inline`]. A callee without a summary
 //! (imported, indirect, or a cycle member that is not final yet) is assumed
 //! to do anything; self-recursion is solved optimistically (greatest
-//! fixpoint). Calls to `noreturn` functions are ignored: nothing runs after
-//! them.
+//! fixpoint). A `noreturn` call is ignored only when it cannot unwind:
+//! nothing runs after it. A call that may unwind hands control to the
+//! cleanup code of the caller (a panic formats its message, runs hooks and
+//! drops values), so its writes and captures count like any other call.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -32,7 +34,7 @@ use crate::alias::{Base, decompose};
 use crate::util::{edge, iconst_of, num_edges};
 
 /// Parameters beyond this index are never `nocapture`/`readonly`.
-pub const MAX_ARGS: usize = 30;
+pub const MAX_ARGS: usize = forge_ir::NOCAPTURE_MAX_ARGS;
 
 #[derive(Copy, Clone, PartialEq, Eq, Debug, Default)]
 pub struct Summary {
@@ -305,6 +307,23 @@ pub(crate) fn mark_local_nounwind(m: &mut Module) {
     }
 }
 
+/// Persists inferred per-parameter `nocapture` masks on [`FuncDecl::nocapture`]
+/// so codegen can prove local stack addresses do not escape across earlier
+/// calls before a tail call.
+pub(crate) fn mark_nocapture(m: &mut Module) {
+    let Some(sums) = solve_module(&m.bodies, &m.decls) else { return };
+    for (i, d) in m.decls.funcs.iter_mut().enumerate() {
+        let abi = abi_nocapture(&d.sig);
+        d.nocapture = if d.linkage == Linkage::Weak {
+            abi
+        } else if let Some(s) = sums.get(FuncId::new(i)) {
+            s.nocapture | abi
+        } else {
+            abi
+        };
+    }
+}
+
 /// The parameters the ABI says are not captured: the return slot and
 /// values passed by reference (`ArgPurpose`). This holds for any callee,
 /// known or not.
@@ -363,8 +382,11 @@ fn well_known(d: &FuncDecl) -> Option<Summary> {
     if d.linkage != Linkage::Import {
         return None;
     }
-    let n = d.name.as_str();
     let all = (1u32 << d.sig.params.len().min(MAX_ARGS)) - 1;
+    if crate::util::is_pure_backend_intrinsic(d) {
+        return Some(Summary { no_write: true, ret_fresh: false, nocapture: all, readonly: all });
+    }
+    let n = d.name.as_str();
     if matches!(n, "memcmp" | "bcmp" | "strlen") {
         return Some(Summary { no_write: true, ret_fresh: false, nocapture: all, readonly: all });
     }

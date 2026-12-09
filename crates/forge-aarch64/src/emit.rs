@@ -5303,7 +5303,7 @@ fn copy_producer(
                 if copyable_result(&mut mi).is_some_and(|r| r.to_preg() == src) {
                     return Some(site);
                 }
-                if mi.is_call() || matches!(mi, MInst::Raw { .. } | MInst::Ret { .. } | MInst::TailCall { .. } | MInst::Jump { .. }
+                if mi.is_call() || matches!(mi, MInst::Raw { .. } | MInst::Ret { .. } | MInst::TailCall { .. } | MInst::TailCallInd { .. } | MInst::Jump { .. }
                     | MInst::CondBr { .. } | MInst::CmpBr3 { .. } | MInst::Invoke { .. } | MInst::JumpTable { .. } | MInst::Trap { .. }) {
                     break;
                 }
@@ -5412,7 +5412,7 @@ fn overwritten_before_read(lc: &LowerCtx, edits: &[Edit], start: u32, end: u32, 
             }
         });
         if used { return false; }
-        if def || matches!(*mi, MInst::Ret { .. } | MInst::TailCall { .. }) { return true; }
+        if def || matches!(*mi, MInst::Ret { .. } | MInst::TailCall { .. } | MInst::TailCallInd { .. }) { return true; }
         if let Some(clobbers) = mi.clobbers(&lc.call_infos) { return clobbers.contains(r); }
         if matches!(*mi, MInst::Jump { .. } | MInst::Invoke { .. } | MInst::CondBr { .. } | MInst::CmpBr3 { .. } | MInst::JumpTable { .. } | MInst::Raw { .. } | MInst::Trap { .. }) {
             return false;
@@ -5524,7 +5524,7 @@ fn writeback_at(lc: &LowerCtx, edits: &[Edit], ek: usize, i: u32, end: u32, allo
         {
             return Some((j, word, bump_first));
         }
-        if other.is_call() || matches!(other, MInst::Ret { .. } | MInst::TailCall { .. } | MInst::Jump { .. }
+        if other.is_call() || matches!(other, MInst::Ret { .. } | MInst::TailCall { .. } | MInst::TailCallInd { .. } | MInst::Jump { .. }
             | MInst::Invoke { .. } | MInst::CondBr { .. } | MInst::CmpBr3 { .. } | MInst::JumpTable { .. } | MInst::Trap { .. } | MInst::Raw { .. } | MInst::CompilerBarrier)
         {
             break;
@@ -5669,7 +5669,7 @@ fn alu_with_compare(mut alu: MInst, cmp: MInst, after: &[MInst]) -> Option<(MIns
             MInst::CCmp { cond, .. } | MInst::CCmpImm { cond, .. } | MInst::CondBr { kind: CondBrKind::Cond(cond), .. } =>
                 return nz(cond).then_some((alu, false)),
             MInst::CmpBr3 { .. } => return None,
-            MInst::Ret { .. } | MInst::TailCall { .. } | MInst::Jump { .. } | MInst::CondBr { .. }
+            MInst::Ret { .. } | MInst::TailCall { .. } | MInst::TailCallInd { .. } | MInst::Jump { .. } | MInst::CondBr { .. }
             | MInst::Call { .. } | MInst::CallInd { .. } | MInst::FpuCmp { .. } => return Some((alu, false)),
             _ if keeps_flags(&mi) => continue,
             // Among ALU operations only ADDS/SUBS/ANDS fail keeps_flags.
@@ -7311,6 +7311,15 @@ impl Emitter<'_> {
                 self.restore_frame();
                 self.reloc(RelocKind::Arm64Call26, target, 0);
                 self.put(enc_b(0));
+            }
+            MInst::TailCallInd { rn, .. } => {
+                let mut r = h(rn);
+                if self.frame.needs_frame && r >= 19 {
+                    self.put(enc_alu_rrr(AluOp::Orr, Size::X, 16, 31, r));
+                    r = 16;
+                }
+                self.restore_frame();
+                self.put(enc_br(r));
             }
             MInst::Jump { target } => {
                 let t = forward[target as usize];

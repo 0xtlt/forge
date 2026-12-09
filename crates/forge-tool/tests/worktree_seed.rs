@@ -90,7 +90,13 @@ impl Fixture {
         cmd.current_dir(self.dir.join(dir)).env("CARGO_HOME", self.dir.join("cargo-home")).env("FORGE_HOME", self.dir.join("forge-home"));
         for (name, _) in std::env::vars_os() {
             let text = name.to_string_lossy();
-            if text.starts_with("CARGO_") && text != "CARGO_HOME" || text.starts_with("GIT_") || text.contains("RUSTFLAGS") || text.contains("RUSTC") {
+            if text.starts_with("CARGO_") && text != "CARGO_HOME"
+                || text.starts_with("GIT_")
+                || text.contains("RUSTFLAGS")
+                || text.contains("RUSTC")
+                || text == "CI"
+                || text == "FORGE_STORE_INCREMENTAL"
+            {
                 cmd.env_remove(&name);
             }
         }
@@ -205,4 +211,104 @@ fn an_existing_target_directory_is_left_alone() {
     let out = f.command(env!("CARGO_BIN_EXE_forge"), "two").args(["worktree", "seed"]).env("CARGO_TARGET_DIR", &shared).output().unwrap();
     assert!(!out.status.success() && String::from_utf8_lossy(&out.stderr).contains("CARGO_TARGET_DIR"));
     assert!(!target.exists());
+}
+
+#[test]
+fn worktree_seed_first_forge_build_hits_store_and_restores_incremental() {
+    let f = Fixture::new("seed-portable-incr");
+    let forge_build_raw = |dir: &str| {
+        f.command(env!("CARGO_BIN_EXE_forge"), dir)
+            .args(["build", "--llvm", "--offline"])
+            .env("FORGE_CARGO", env!("CARGO"))
+            .env("FORGE_VERBOSE", "1")
+            .env("FORGE_NATIVE_CACHE", "0")
+            .env("FORGE_STORE_INCREMENTAL", "1")
+            .output()
+            .unwrap()
+    };
+    let forge_build = |dir: &str| {
+        let out = forge_build_raw(dir);
+        let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert!(out.status.success(), "{stderr}");
+        stderr
+    };
+
+    // Cold build in main populates store + portable incremental session in v2/incr/ for `member`.
+    let log1 = forge_build("main");
+    assert!(log1.contains("miss member ") && log1.contains("stored"), "{log1}");
+
+    // Seed `two` from `main`: third-party deps are cloned, workspace crates are left for Cargo.
+    let (ok, line) = f.seed("two", &[]);
+    assert!(ok && line.contains("seeded"), "{line}");
+    assert!(f.dir.join("two/target/debug/.forge-seeded").is_file());
+    assert!(!f.dir.join("two/target/debug/incremental").exists());
+
+    // A failed build in a freshly seeded worktree must NOT remove `.forge-seeded`.
+    let member_lib = f.dir.join("two/member/src/lib.rs");
+    let orig_member = fs::read_to_string(&member_lib).unwrap();
+    fs::write(&member_lib, "pub fn v() -> i32 { compile_error!(\"boom\") }").unwrap();
+    let failed = forge_build_raw("two");
+    assert!(!failed.status.success(), "expected compile failure");
+    assert!(
+        f.dir.join("two/target/debug/.forge-seeded").is_file(),
+        "failed build must preserve .forge-seeded"
+    );
+    fs::write(&member_lib, &orig_member).unwrap();
+
+    // First successful `forge build` in seeded `two` hits the store for `member`,
+    // does NOT re-run `dep`'s build script, clears `.forge-seeded`, and on
+    // nightly (where `--llvm` can use `-Zremap-cwd-prefix` without
+    // `RUSTC_BOOTSTRAP=1`) stages ONLY a lazy `.forge-pending/member-*.ptr` pointer.
+    let log2 = forge_build("two");
+    assert!(log2.contains("hit member "), "expected store hit for workspace crate `member` after worktree seed:\n{log2}");
+    assert_eq!(f.script_runs("dep"), 1, "seeded dependency build script must not re-run");
+    assert!(!f.dir.join("two/target/debug/.forge-seeded").exists());
+
+    let rustc_bin = Path::new(env!("CARGO")).with_file_name("rustc");
+    let rustc_vv = Command::new(if rustc_bin.is_file() { rustc_bin.as_os_str() } else { std::ffi::OsStr::new("rustc") })
+        .arg("-vV")
+        .output()
+        .ok()
+        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+        .unwrap_or_default();
+    if !(rustc_vv.contains("nightly") || rustc_vv.contains("dev")) {
+        return;
+    }
+
+    let incr = f.dir.join("two/target/debug/incremental");
+    let pending = incr.join(".forge-pending");
+    let has_member_ptr = fs::read_dir(&pending)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .any(|e| {
+            let n = e.file_name().to_string_lossy().into_owned();
+            n.starts_with("member") && n.ends_with(".ptr")
+        });
+    assert!(has_member_ptr, "expected lazy pending pointer for `member` in {}", pending.display());
+    let has_eager_session = fs::read_dir(&incr)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .any(|e| e.file_name().to_string_lossy().starts_with("member-"));
+    assert!(!has_eager_session, "wt2 checkout build must stay lazy (no eager incremental dir)");
+
+    // First warm edit in `two` consumes the pending pointer, materializes the cached
+    // session before invoking rustc, and reuses it without discarding cache!
+    fs::write(&member_lib, "pub fn v() -> i32 { 2 }").unwrap();
+    let log3 = forge_build("two");
+    assert!(!log3.contains("completely ignoring cache"), "{log3}");
+    assert!(!log3.contains("could not create session directory lock file"), "{log3}");
+    let has_member_session = fs::read_dir(&incr)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .any(|e| e.file_name().to_string_lossy().starts_with("member-"));
+    assert!(has_member_session, "expected materialized incremental session for `member` after first edit in {}", incr.display());
+    let ptr_still_there = fs::read_dir(&pending)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .any(|e| e.file_name().to_string_lossy().starts_with("member"));
+    assert!(!ptr_still_there, "pending pointer for `member` must be consumed after first edit");
 }

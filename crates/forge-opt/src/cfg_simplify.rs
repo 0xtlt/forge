@@ -605,7 +605,11 @@ fn thread_and_merge(f: &mut Function, alias_bloom: &mut u64) -> bool {
                             // but expose call + return so tail calls still lower.
                             if !f.slots.is_empty() && sc.npreds[d.index()] >= 3 {
                                 let ins = f.block_insts(p);
-                                if ins.len() < 2 || !f.inst(ins[ins.len() - 2]).is_call() {
+                                let mut k = ins.len() - 1;
+                                while k > 0 && matches!(*f.inst(ins[k - 1]), InstData::Unary { op: UnaryOp::NonNull, .. }) {
+                                    k -= 1;
+                                }
+                                if k == 0 || !f.inst(ins[k - 1]).is_call() {
                                     continue;
                                 }
                             }
@@ -1435,6 +1439,46 @@ block5(v: i64):
             assert!(matches!(f.inst(f.terminator(arm).unwrap()), InstData::Return { .. }));
             verify_module(&m).unwrap();
         }
+    }
+
+    #[test]
+    fn shared_return_exposes_indirect_tail_call_through_nonnull() {
+        let mut m = parse_module(r#"
+func @f(i64, i64, i64) -> i8 export {
+  ss0 = slot 8 align 8
+  sig0 = (i64) -> i8
+block0(tag: i64, fp: i64, x: i64):
+  slot = stack_addr ss0
+  store x, slot
+  switch tag, block1 [1: block2, 2: block3, 3: block4]
+block1:
+  a = iconst.i8 1
+  jump block5(a)
+block2:
+  b = iconst.i8 2
+  jump block5(b)
+block3:
+  c = iconst.i8 3
+  jump block5(c)
+block4:
+  d = call_indirect sig0, fp(x)
+  e = nonnull.i8 d
+  jump block5(e)
+block5(v: i8):
+  return v
+}
+"#).unwrap();
+        let id = m.decls.func_by_name("f").unwrap();
+        let f = m.bodies[id.index()].as_mut().unwrap();
+        let blocks = f.layout.clone();
+        assert!(simplify(f));
+        let &[call, nn, ret] = f.block_insts(blocks[4]) else {
+            panic!("the indirect call + nonnull should return directly");
+        };
+        assert!(matches!(f.inst(call), InstData::CallIndirect { .. }));
+        assert!(matches!(f.inst(nn), InstData::Unary { op: UnaryOp::NonNull, .. }));
+        assert!(matches!(f.inst(ret), InstData::Return { args } if f.list(*args) == [f.first_result(nn)]));
+        verify_module(&m).unwrap();
     }
 
     fn check_switch(ty: Type, cases: &str, expected: &str, inputs: impl IntoIterator<Item = u64>) {

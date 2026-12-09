@@ -179,6 +179,19 @@ pub enum BitOp {
     Popcnt,
 }
 
+/// BMI1 / BMI2 three-operand VEX GPR instructions.
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub enum BmiOp {
+    /// `bextr rd, rn, rm` (`RMV`: `rn` = src, `rm` = control; modifies flags).
+    Bextr,
+    /// `bzhi rd, rn, rm` (`RMV`: `rn` = src, `rm` = index; modifies flags).
+    Bzhi,
+    /// `pdep rd, rn, rm` (`RVM`: `rn` = src, `rm` = mask; preserves flags).
+    Pdep,
+    /// `pext rd, rn, rm` (`RVM`: `rn` = src, `rm` = mask; preserves flags).
+    Pext,
+}
+
 /// Load kinds (destination width / extension).
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 pub enum LoadOp {
@@ -195,6 +208,7 @@ pub enum LoadOp {
     F32,
     F64,
     V128,
+    Z32x2,
 }
 
 impl LoadOp {
@@ -203,7 +217,7 @@ impl LoadOp {
             LoadOp::U8 | LoadOp::S8L | LoadOp::S8Q => 1,
             LoadOp::U16 | LoadOp::S16L | LoadOp::S16Q | LoadOp::F16 => 2,
             LoadOp::U32 | LoadOp::S32Q | LoadOp::F32 => 4,
-            LoadOp::Q64 | LoadOp::F64 => 8,
+            LoadOp::Q64 | LoadOp::F64 | LoadOp::Z32x2 => 8,
             LoadOp::V128 => 16,
         }
     }
@@ -334,6 +348,9 @@ pub mod sse {
     pub const ROUNDPD: SseOp = p(0x0F3A09);
     pub const ROUNDSS: SseOp = p(0x0F3A0A);
     pub const ROUNDSD: SseOp = p(0x0F3A0B);
+    pub const DPPS: SseOp = p(0x0F3A40);
+    pub const DPPD: SseOp = p(0x0F3A41);
+    pub const MPSADBW: SseOp = p(0x0F3A42);
     pub const PCLMULQDQ: SseOp = p(0x0F3A44);
     pub const CMPPS: SseOp = n(0x0FC2);
     pub const CMPPD: SseOp = p(0x0FC2);
@@ -363,6 +380,7 @@ pub mod sse {
     pub const PMULLW: SseOp = p(0x0FD5);
     pub const PMULLD: SseOp = p(0x0F3840);
     pub const PMULUDQ: SseOp = p(0x0FF4);
+    pub const PMOVZXDQ: SseOp = p(0x0F3835);
     pub const PCMPEQB: SseOp = p(0x0F74);
     pub const PCMPEQW: SseOp = p(0x0F75);
     pub const PCMPEQD: SseOp = p(0x0F76);
@@ -385,6 +403,13 @@ pub mod sse {
     pub const PMAXUD: SseOp = p(0x0F383F);
     pub const PMULHW: SseOp = p(0x0FE5);
     pub const PMULHUW: SseOp = p(0x0FE4);
+    pub const PMADDUBSW: SseOp = p(0x0F3804);
+    pub const PSIGNB: SseOp = p(0x0F3808);
+    pub const PSIGNW: SseOp = p(0x0F3809);
+    pub const PSIGND: SseOp = p(0x0F380A);
+    pub const PMULHRSW: SseOp = p(0x0F380B);
+    pub const PACKUSDW: SseOp = p(0x0F382B);
+    pub const PHMINPOSUW: SseOp = p(0x0F3841);
     pub const PSHUFB: SseOp = p(0x0F3800);
     pub const PSHUFD: SseOp = p(0x0F70);
     pub const PSHUFLW: SseOp = d(0x0F70);
@@ -521,6 +546,12 @@ pub enum MInst {
     /// `mov rd, qword ptr fs:[disp]` (the stack-protector guard of the
     /// Linux thread control block).
     LoadFs { rd: Reg, disp: i32 },
+    /// `mov rd, qword ptr fs:[disp32]`, the disp32 relocated against a
+    /// thread-local symbol in the local-exec model: a `TlsExec` address
+    /// folded into the 64-bit load that reads through it.
+    TlsLoad { rd: Reg, target: RelocTarget, offset: i32 },
+    /// `mov qword ptr fs:[disp32], rs`, as [`MInst::TlsLoad`].
+    TlsStore { rs: Reg, target: RelocTarget, offset: i32 },
     Store { op: StoreOp, rs: Reg, mem: AMode },
     StoreImm { sz: Sz, imm: i32, mem: AMode },
     /// rd = cc ? 1 : 0 (zero-extended to 32 bits)
@@ -536,6 +567,8 @@ pub enum MInst {
     /// rdx:rax = rax * rm
     Mul1 { signed: bool, sz: Sz, rm: Reg },
     Bit { op: BitOp, sz: Sz, rd: Reg, rn: Reg },
+    /// BMI1 / BMI2 non-destructive 3-address VEX GPR op (`sz` is L or Q).
+    Bmi { op: BmiOp, sz: Sz, rd: Reg, rn: Reg, rm: Reg },
     /// SSE4.2 CRC-32C: `rd = crc32(rn, rm)` with source width `sz`
     /// (`B`/`W`/`L` use a 32-bit accumulator; `Q` uses 64-bit).
     Crc32 { sz: Sz, rd: Reg, rn: Reg, rm: Reg },
@@ -638,6 +671,8 @@ pub enum MInst {
     Ret { info: u32 },
     /// Epilogue, then `jmp target`: a call in tail position.
     TailCall { target: RelocTarget, info: u32 },
+    /// Epilogue, then `jmp *rn`: an indirect call in tail position.
+    TailCallInd { rn: Reg, info: u32 },
     Jump { target: u32 },
     /// Ends a block right after its call: the call returns to `normal`
     /// (a block holding the result moves) or unwinds to the landing pad
@@ -701,10 +736,11 @@ impl MInst {
             | MInst::VConst { rd, .. }
             | MInst::LoadSymbol { rd, .. }
             | MInst::LoadFs { rd, .. }
+            | MInst::TlsLoad { rd, .. }
             | MInst::SymbolAddr { rd, .. }
             | MInst::TlsExec { rd, .. }
             | MInst::StackAddr { rd, .. } => v(rd, Def),
-            MInst::Alu { rd, rn, rm, .. } | MInst::Crc32 { rd, rn, rm, .. } | MInst::Cmov { rd, rn, rm, .. } | MInst::FCmov { rd, rn, rm, .. } | MInst::VAlu { rd, rn, rm, .. } | MInst::VAluImm { rd, rn, rm, .. } | MInst::VInsr { rd, rn, rm, .. } => {
+            MInst::Alu { rd, rn, rm, .. } | MInst::Bmi { rd, rn, rm, .. } | MInst::Crc32 { rd, rn, rm, .. } | MInst::Cmov { rd, rn, rm, .. } | MInst::FCmov { rd, rn, rm, .. } | MInst::VAlu { rd, rn, rm, .. } | MInst::VAluImm { rd, rn, rm, .. } | MInst::VInsr { rd, rn, rm, .. } => {
                 v(rd, Def);
                 v(rn, Use);
                 v(rm, Use)
@@ -774,6 +810,7 @@ impl MInst {
                 v(rd, Def);
                 amode(mem, &mut v)
             }
+            MInst::TlsStore { rs, .. } => v(rs, Use),
             MInst::Store { rs, mem, .. } => {
                 v(rs, Use);
                 amode(mem, &mut v)
@@ -835,7 +872,7 @@ impl MInst {
                     v(&mut Reg::preg(p), Def)
                 }
             }
-            MInst::CallInd { rn, info } => {
+            MInst::CallInd { rn, info } | MInst::TailCallInd { rn, info } => {
                 v(rn, Use);
                 let ci = infos[*info as usize];
                 for p in ci.uses.iter() {
@@ -958,6 +995,8 @@ impl MInst {
                 | MInst::Ext { .. }
                 | MInst::LoadSymbol { .. }
                 | MInst::LoadFs { .. }
+                | MInst::TlsLoad { .. }
+                | MInst::TlsStore { .. }
                 | MInst::LoadTable { .. }
                 | MInst::Load { .. }
                 | MInst::Store { .. }
@@ -975,6 +1014,7 @@ impl MInst {
                 | MInst::StackAddr { .. }
                 | MInst::GprToXmm { .. }
                 | MInst::XmmToGpr { .. }
+                | MInst::Bmi { op: BmiOp::Pdep | BmiOp::Pext, .. }
                 | MInst::Crc32 { .. }
                 | MInst::Sha256Rnds2 { .. }
         )

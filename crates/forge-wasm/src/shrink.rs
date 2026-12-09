@@ -32,6 +32,8 @@
 //!   invalidate them;
 //! * function-index renumbering and ICF are skipped when index-bearing custom
 //!   sections (such as `name`) are present so symbol/name tables stay valid;
+//! * type deduplication is skipped when a `name` section has a type-indexed
+//!   subsection (type, field, or parameter names), which it does not rewrite;
 //! * type dedup, ICF and renumbering are skipped when the module has a
 //!   section they do not rewrite (a Tag section, a table with an
 //!   initializer expression or a typed reference type, ...), and each one
@@ -49,6 +51,7 @@ pub fn shrink_wasm(bytes: &[u8]) -> Result<Vec<u8>, String> {
     }
     let mut sections: Vec<(u8, Vec<u8>)> = Vec::new();
     let mut allow_func_remap = true;
+    let mut allow_type_dedup = true;
     let mut r = Reader { b: bytes, p: 8 };
     while !r.done() {
         let id = r.byte()?;
@@ -66,6 +69,11 @@ pub fn shrink_wasm(bytes: &[u8]) -> Result<Vec<u8>, String> {
                 || name == b"external_debug_info"
             {
                 return Ok(bytes.to_vec());
+            }
+            if name == b"name"
+                && name_section_has_type_indices(Reader { b: payload, p: c.p }).unwrap_or(true)
+            {
+                allow_type_dedup = false;
             }
             if name != b"producers" && name != b"target_features" {
                 // Keep function indices intact when `name` or an unrecognized
@@ -88,8 +96,9 @@ pub fn shrink_wasm(bytes: &[u8]) -> Result<Vec<u8>, String> {
         }
     }
 
-    // Pass 2: deduplicate identical Type entries if every code body decoded.
-    if all_bodies_decoded {
+    // Pass 2: deduplicate identical Type entries if every code body decoded
+    // and no name subsection refers to the old type indices.
+    if all_bodies_decoded && allow_type_dedup {
         let _ = dedup_types(&mut sections, &mut bodies);
     }
 
@@ -119,6 +128,20 @@ pub fn shrink_wasm(bytes: &[u8]) -> Result<Vec<u8>, String> {
         out.extend_from_slice(&payload);
     }
     Ok(out)
+}
+
+/// Whether the subsections following a `name` custom section's name string
+/// include a map keyed by type indices: type names (4), field names (10), or
+/// parameter names (12). `None` when the subsection sequence is malformed.
+fn name_section_has_type_indices(mut r: Reader<'_>) -> Option<bool> {
+    let mut found = false;
+    while !r.done() {
+        let id = r.byte().ok()?;
+        let size = r.u32().ok()? as usize;
+        r.take(size).ok()?;
+        found |= matches!(id, 4 | 10 | 12);
+    }
+    Some(found)
 }
 
 // ------------------------------------------------------------------ sanity check
@@ -895,8 +918,9 @@ fn fold_and_sort_funcs_in(sections: &[(u8, Vec<u8>)], bodies: &mut Vec<Vec<u8>>)
 
     let mut any_changed = false;
 
-    // Pass 3: Whole-module ICF (iterate to fixed point, bounded at 4 rounds).
-    for _ in 0..4 {
+    // Pass 3: Whole-module ICF, iterated to a fixed point: every folding round
+    // strictly shrinks the function list, so this terminates.
+    loop {
         let nd = bodies.len();
         let mut seen: FxHashMap<(u32, &[u8]), usize> = FxHashMap::default();
         let mut keep_order: Vec<usize> = Vec::with_capacity(nd);
@@ -1546,6 +1570,38 @@ mod tests {
     }
 
     #[test]
+    fn type_indexed_name_subsections_disable_type_dedup() {
+        let name = |id: u8, body: &[u8]| {
+            let mut payload = vec![4];
+            payload.extend_from_slice(b"name");
+            payload.push(id);
+            uleb(&mut payload, body.len() as u64);
+            payload.extend_from_slice(body);
+            payload
+        };
+        let types = vec![2, 0x60, 0, 0, 0x60, 0, 0];
+
+        // Subsection 4 names type 1 as `T`. Deduplicating the two identical
+        // types without rewriting this map would leave that index out of range.
+        // Subsections 10 and 12 use indirect maps keyed in the same space;
+        // empty maps exercise their guards without needing GC type declarations.
+        for (id, body) in [(4, &[1, 1, 1, b'T'][..]), (10, &[0][..]), (12, &[0][..])] {
+            let typed = module(&[(1, types.clone()), (0, name(id, body))]);
+            let shrunk = shrink_wasm(&typed).unwrap();
+            assert_eq!(shrunk, typed, "name subsection {id}");
+            check_shrunk(&typed, &shrunk).unwrap();
+        }
+
+        // A function-name-only section does not refer to types, so it must not
+        // disable the size optimization.
+        let functions = module(&[(1, types), (0, name(1, &[0]))]);
+        let expected = module(&[(1, vec![1, 0x60, 0, 0]), (0, name(1, &[0]))]);
+        let shrunk = shrink_wasm(&functions).unwrap();
+        assert_eq!(shrunk, expected);
+        check_shrunk(&functions, &shrunk).unwrap();
+    }
+
+    #[test]
     fn sorts_hot_functions_below_128_and_is_idempotent() {
         // Create 140 distinct functions; func 139 is called 50 times by func 0.
         let types = vec![1, 0x60, 0, 0];
@@ -1738,5 +1794,38 @@ mod tests {
         }
         std::fs::remove_dir_all(&tmp).unwrap();
         assert!(n > 0);
+    }
+
+    /// Folding one level of twin functions can make the next level identical,
+    /// so ICF must iterate to a fixed point. It used to stop after four
+    /// rounds, leaving a longer chain half folded: a second `shrink_wasm`
+    /// then folded more, although the steps are documented as idempotent.
+    #[test]
+    fn icf_folds_a_chain_to_a_fixed_point() {
+        let levels = 5u32;
+        let nf = 2 * levels;
+        let mut funcs = Vec::new();
+        uleb(&mut funcs, nf as u64);
+        funcs.extend(std::iter::repeat_n(0u8, nf as usize));
+        let mut bodies = Vec::new();
+        uleb(&mut bodies, nf as u64);
+        for level in 0..levels {
+            for copy in 0..2 {
+                let mut b = vec![0u8]; // no locals
+                if level == 0 {
+                    b.extend_from_slice(&[0x41, 1, 0x0B]); // i32.const 1; end
+                } else {
+                    b.push(0x10); // call the twin `copy` of the level below
+                    uleb(&mut b, (2 * (level - 1) + copy) as u64);
+                    b.push(0x0B);
+                }
+                uleb(&mut bodies, b.len() as u64);
+                bodies.extend_from_slice(&b);
+            }
+        }
+        let m = module(&[(1, vec![1, 0x60, 0, 1, 0x7F]), (3, funcs), (10, bodies)]);
+        let once = shrink_wasm(&m).unwrap();
+        assert_eq!(outline(&once).unwrap().funcs.len(), levels as usize);
+        assert_eq!(shrink_wasm(&once).unwrap(), once, "a second shrink must not fold more");
     }
 }

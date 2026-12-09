@@ -15,6 +15,102 @@ pub(crate) fn is_inline_asm_call(decls: &ModuleDecls, callee: FuncId) -> bool {
     decls.func(callee).name.starts_with("__forge_x86_asm_")
 }
 
+/// Whether `d` is a pure register-to-register backend instruction intrinsic
+/// (lowered in place to a single target instruction without memory effects,
+/// control flow, or call-clobber overhead).
+#[inline]
+pub(crate) fn is_pure_backend_intrinsic(d: &FuncDecl) -> bool {
+    if d.linkage != Linkage::Import {
+        return false;
+    }
+    let Some(rest) = d.name.strip_prefix("__forge_x86_") else {
+        return false;
+    };
+    matches!(
+        rest,
+        "pshufb"
+            | "pmulhw"
+            | "pmulhuw"
+            | "pmaddubsw"
+            | "psignb"
+            | "psignw"
+            | "psignd"
+            | "pmulhrsw"
+            | "packusdw"
+            | "phminposuw"
+            | "minps"
+            | "maxps"
+            | "minss"
+            | "maxss"
+            | "minpd"
+            | "maxpd"
+            | "minsd"
+            | "maxsd"
+            | "rcpps"
+            | "rcpss"
+            | "rsqrtps"
+            | "rsqrtss"
+            | "cvtps2dq"
+            | "cvttps2dq"
+            | "cvtpd2dq"
+            | "cvttpd2dq"
+            | "cvtss2si"
+            | "cvttss2si"
+            | "cvtss2si64"
+            | "cvttss2si64"
+            | "cvtsd2si"
+            | "cvttsd2si"
+            | "cvtsd2si64"
+            | "cvttsd2si64"
+            | "psllw"
+            | "pslld"
+            | "psllq"
+            | "psrlw"
+            | "psrld"
+            | "psrlq"
+            | "psraw"
+            | "psrad"
+            | "aesenc"
+            | "aesenclast"
+            | "aesdec"
+            | "aesdeclast"
+            | "aesimc"
+            | "sha1nexte"
+            | "sha1msg1"
+            | "sha1msg2"
+            | "sha256msg1"
+            | "sha256msg2"
+            | "sha256rnds2"
+            | "crc32_8"
+            | "crc32_16"
+            | "crc32_32"
+            | "crc32_64"
+            | "bextr_32"
+            | "bextr_64"
+            | "bzhi_32"
+            | "bzhi_64"
+            | "pdep_32"
+            | "pdep_64"
+            | "pext_32"
+            | "pext_64"
+    ) || rest.starts_with("pclmulqdq_")
+        || rest.starts_with("aeskeygenassist_")
+        || rest.starts_with("sha1rnds4_")
+        || rest.starts_with("roundps_")
+        || rest.starts_with("roundpd_")
+        || rest.starts_with("roundss_")
+        || rest.starts_with("roundsd_")
+        || rest.starts_with("insertps_")
+        || rest.starts_with("dpps_")
+        || rest.starts_with("dppd_")
+        || rest.starts_with("mpsadbw_")
+        || rest.starts_with("cmpps_")
+        || rest.starts_with("cmpss_")
+        || rest.starts_with("cmppd_")
+        || rest.starts_with("cmpsd_")
+        || rest.starts_with("avx2_")
+}
+
 /// Whether every use of a slot address in this block (or outlined suffix)
 /// stays in the region. All of the slot's `StackAddr`s must be in `insts`, and
 /// `outside` marks values with uses the scan cannot see.
@@ -1165,23 +1261,50 @@ pub fn dom_preorder(dt: &DomTree) -> Vec<Block> {
     out
 }
 
-/// Conservative loop test: false only if every edge goes forward in layout
-/// order (then the layout is a topological order and there is no cycle).
+/// True if the CFG has a cycle. Exact, and independent of layout order:
+/// the layout is ordered for the code, not for the graph, so an acyclic
+/// function can still jump from a later block to an earlier one.
 pub fn may_have_loops(f: &Function) -> bool {
-    let mut seen = BitSet::new(f.blocks.len());
+    // A cycle among the placed blocks, not a back edge in layout order: the
+    // layout is ordered for the code (hot fallthrough first, cold arms and
+    // shared returns after), so an acyclic function can jump from a later
+    // block to an earlier one, and reading that as a loop kept loop-free
+    // helpers (a UTF-8 decode, `String::push`) out of the O1 leaf inlining
+    // budget. Kahn's algorithm: the blocks a cycle keeps never lose their
+    // last incoming edge. Blocks outside the layout are unreachable and keep
+    // whatever the transforms left in them, as before.
+    let mut placed = vec![false; f.blocks.len()];
+    let mut indegree = vec![0u32; f.blocks.len()];
     for &b in &f.layout {
-        // Include b itself so self edges count. The layout lists each
-        // placed block once, so the set represents positions through b.
-        seen.insert(b.index());
+        placed[b.index()] = true;
+    }
+    for &b in &f.layout {
         if let Some(t) = f.terminator(b) {
-            let mut back = false;
-            f.for_each_dest(t, |bc| back |= seen.contains(bc.block.index()));
-            if back {
-                return true;
-            }
+            f.for_each_dest(t, |d| {
+                if placed[d.block.index()] {
+                    indegree[d.block.index()] += 1;
+                }
+            });
         }
     }
-    false
+    let mut ready: Vec<Block> = f.layout.iter().copied().filter(|&b| indegree[b.index()] == 0).collect();
+    let mut left = f.layout.len();
+    while let Some(b) = ready.pop() {
+        left -= 1;
+        if let Some(t) = f.terminator(b) {
+            f.for_each_dest(t, |d| {
+                if !placed[d.block.index()] {
+                    return;
+                }
+                let e = &mut indegree[d.block.index()];
+                *e -= 1;
+                if *e == 0 {
+                    ready.push(d.block);
+                }
+            });
+        }
+    }
+    left != 0
 }
 
 /// True if a block's instructions contain anything that writes memory.
@@ -1335,8 +1458,9 @@ block3:
         let mut acyclic = function(&m, "acyclic").clone();
         assert!(!may_have_loops(&acyclic));
         assert!(Requirement::for_pass("coiv").met(&acyclic, &cx_empty, Some(crate::FuncFlags::compute(&acyclic, &cx_empty))));
+        // Reordering the layout does not make a cycle: the check is on the CFG.
         acyclic.layout.swap(1, 2);
-        assert!(may_have_loops(&acyclic));
+        assert!(!may_have_loops(&acyclic));
         assert!(analyses_loops(&acyclic).li().loops.is_empty());
         compare_pipelines(&acyclic, &m.decls);
         assert!(may_have_loops(function(&m, "loopy")));

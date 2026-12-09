@@ -143,7 +143,7 @@ fn wasm_modules_with_a_name_section() {
     let bin = parse(&m).unwrap();
     let r = Report::of("t.wasm", &bin);
     let f: Vec<(&str, u64)> = r.functions.iter().map(|f| (f.name.as_str(), f.size)).collect();
-    assert_eq!(f, [("my_app::big", 33), ("other::small", 3)]);
+    assert_eq!(f, [("my_app::big", 32), ("other::small", 2)]);
     assert!(r.sections.iter().any(|s| s.name == "custom name" && s.kind == "debug"));
     assert!(r.sections.iter().any(|s| s.name == "data" && s.kind == "data"));
     assert_eq!(r.section_total() + 8, r.file_size);

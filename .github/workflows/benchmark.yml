@@ -9,7 +9,8 @@
 #     and stages a self-contained bench harness artifact.
 #   - Untrusted third-party / sandboxed Stage 2 workloads (bench-shopify: wasm32-wasip1,
 #     bench-external-linux: laravel/freya, bench-poquelin-linux: poquelin,
-#     bench-bun: oven-sh/bun, bench-top500: crates.io top-N) run strictly on Linux
+#     bench-worktree-stress-linux: multi-worktree stress, bench-bun: oven-sh/bun,
+#     bench-top500: crates.io top-N) run strictly on Linux
 #     inside unprivileged Docker containers:
 #       * --rm --user "$(id -u):$(id -g)" --cap-drop ALL --security-opt no-new-privileges:true
 #       * Default isolated PID namespace (host Runner.Worker & ACTIONS_RUNTIME_TOKEN
@@ -43,6 +44,7 @@ on:
           - shopify
           - external
           - poquelin
+          - worktree-stress
           - bun
           - top500
       baseline_ref:
@@ -109,7 +111,7 @@ jobs:
           spec.loader.exec_module(mod)
 
           raw_suites = os.environ.get("INPUT_SUITES", "all").strip()
-          allowed_suites = {"all", "core", "shopify", "external", "poquelin", "bun", "top500"}
+          allowed_suites = {"all", "core", "shopify", "external", "poquelin", "worktree-stress", "bun", "top500"}
           if raw_suites not in allowed_suites:
               raise SystemExit(f"invalid suites input: {raw_suites!r} (expected one of {sorted(allowed_suites)})")
           mod.validate_suite_list(raw_suites)
@@ -833,6 +835,101 @@ jobs:
         if: always()
         run: docker rmi -f forge-sandbox-poquelin >/dev/null 2>&1 || true
 
+  bench-worktree-stress-linux:
+    name: worktree-stress 4wt parallel & first-edit (x86_64-unknown-linux-gnu, sandboxed)
+    needs: [build-forge-linux]
+    if: inputs.suites == 'all' || inputs.suites == 'worktree-stress'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions: {}
+    steps:
+      - name: Download benchmark harness
+        uses: actions/download-artifact@v4
+        with:
+          name: bench-harness
+          path: harness
+
+      - name: Download prebuilt Forge binaries
+        uses: actions/download-artifact@v4
+        with:
+          name: forge-bins-x86_64-unknown-linux-gnu
+          path: prebuilt
+
+      - name: Install pinned Rust toolchain on host (mounted read-only into sandbox)
+        run: |
+          set -euo pipefail
+          chmod +x prebuilt/baseline/bin/forge prebuilt/head/bin/forge harness/bench/bench.py
+          channel=$(sed -n 's/^channel *= *"\([^"]*\)".*/\1/p' harness/rust-toolchain.toml)
+          rustup toolchain install "$channel" --profile minimal --component rustc-dev,llvm-tools,rust-src
+
+      - name: Build ephemeral worktree-stress sandbox image
+        run: |
+          set -euo pipefail
+          mkdir -p docker-ctx
+          cat > docker-ctx/Dockerfile <<'EOF'
+          FROM ubuntu:24.04
+          ENV DEBIAN_FRONTEND=noninteractive
+          RUN apt-get update && apt-get install -y --no-install-recommends \
+                build-essential ca-certificates git python3 \
+              && rm -rf /var/lib/apt/lists/*
+          EOF
+          docker build -q -t forge-sandbox-worktree-stress docker-ctx
+
+      - name: Run worktree-stress benchmark suite inside unprivileged Docker sandbox
+        env:
+          INPUT_MAX_REGRESSION_PCT: ${{ inputs.max_regression_pct }}
+        run: |
+          set -euo pipefail
+          mkdir -p sandbox-work/home sandbox-work/tmp sandbox-work/cargo-home sandbox-work/results
+          docker run --rm \
+            --user "$(id -u):$(id -g)" \
+            --security-opt no-new-privileges:true \
+            --cap-drop ALL \
+            --pids-limit 4096 \
+            -v "$PWD/harness:/harness:ro" \
+            -v "$PWD/prebuilt:/prebuilt:ro" \
+            -v "$HOME/.rustup:/opt/rustup:ro" \
+            -v "$HOME/.cargo/bin:/opt/cargo-bin:ro" \
+            -v "$PWD/sandbox-work:/work:rw" \
+            -w /work \
+            -e HOME=/work/home \
+            -e TMPDIR=/work/tmp \
+            -e CARGO_HOME=/work/cargo-home \
+            -e RUSTUP_HOME=/opt/rustup \
+            -e PATH="/opt/cargo-bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" \
+            -e CARGO_TERM_COLOR=never \
+            -e NO_COLOR=1 \
+            -e MAX_REGRESSION_PCT="$INPUT_MAX_REGRESSION_PCT" \
+            forge-sandbox-worktree-stress \
+            sh -c 'exec python3 /harness/bench/bench.py \
+              --only worktree-stress \
+              --baseline-bin-dir /prebuilt/baseline \
+              --head-bin-dir /prebuilt/head \
+              --max-regression "$MAX_REGRESSION_PCT" \
+              --json /work/results/worktree-stress-x86_64-unknown-linux-gnu.json'
+
+      - name: Stage regular worktree-stress result files (reject symlinks)
+        if: always()
+        run: |
+          set -euo pipefail
+          rm -rf upload && mkdir upload
+          if [ -d sandbox-work/results ] && [ ! -L sandbox-work/results ]; then
+            find sandbox-work/results -maxdepth 1 -type f -name '*.json' -size -100M -exec cp -- {} upload/ \;
+          fi
+
+      - name: Upload worktree-stress benchmark results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: bench-result-worktree-stress-x86_64-unknown-linux-gnu
+          path: upload/*.json
+          retention-days: 1
+          if-no-files-found: warn
+
+      - name: Clean up ephemeral worktree-stress sandbox image
+        if: always()
+        run: docker rmi -f forge-sandbox-worktree-stress >/dev/null 2>&1 || true
+
   bench-bun:
     name: external bun (x86_64-unknown-linux-gnu, sandboxed)
     needs: [build-forge-linux]
@@ -1106,6 +1203,7 @@ jobs:
       - bench-shopify
       - bench-external-linux
       - bench-poquelin-linux
+      - bench-worktree-stress-linux
       - bench-bun
       - bench-top500
     if: ${{ !cancelled() }}

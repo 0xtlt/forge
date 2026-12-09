@@ -411,7 +411,7 @@ pub fn compile_module_deferred_with_marker(
     let started = phase_start();
     module.decls.x86_64 = opts.triple.starts_with("x86_64-");
     module.decls.msvc_eh = opts.triple.ends_with("-windows-msvc");
-    forge_opt::optimize_module_early(&mut module, opts.opt_level, &mut |m| marker = after_inline(m));
+    forge_opt::optimize_module_early_with_policy(&mut module, opts.opt_level, opts.inline_policy, &mut |m| marker = after_inline(m));
     add_phase_time(&OPT_NANOS, started);
     stub_object(&*isa, &marker.map_err(Error)?)
 }
@@ -426,8 +426,8 @@ pub fn deferred_symbol(rlib: &std::path::Path, crate_marker: Option<&str>) -> Op
     let archive = ArchiveFile::parse(&file).ok()?;
     archive.symbols().ok()??.flatten().find_map(|symbol| {
         let name = std::str::from_utf8(symbol.name()).ok()?;
-        // Mach-O decorates the marker with a leading underscore. AMD64 COFF
-        // records its IR spelling directly in the archive index.
+        // Mach-O decorates the marker with a leading underscore. ELF and
+        // AMD64 COFF record its IR spelling directly in the archive index.
         let name = [name, name.strip_prefix('_')?].into_iter().find(|s| s.starts_with(DEFERRED_SYMBOL_PREFIX))?;
         let matches_crate = crate_marker.is_none_or(|marker| {
             name == marker || name.strip_prefix(marker).and_then(|s| s.strip_prefix('_'))
@@ -597,7 +597,8 @@ fn compile_functions_with_layout(
             && let Some(compiled) = c.restore(id, key) {
             return Ok(compiled);
         }
-        let compiled = isa.compile_function(decls, f, ctx)?;
+        let mut compiled = isa.compile_function(decls, f, ctx)?;
+        compiled.align = compiled.align.max(decls.func(id).align);
         if let (Some(c), Some(key)) = (&cache, key) {
             c.record(id, key, &compiled);
         }

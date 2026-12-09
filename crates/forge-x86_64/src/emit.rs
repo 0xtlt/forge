@@ -1482,6 +1482,7 @@ fn is_pure_def(mi: &MInst) -> bool {
         MInst::Alu { flags, .. } | MInst::AluImm { flags, .. } => !flags,
         MInst::Mov { .. }
         | MInst::MovImm { .. }
+        | MInst::Bmi { .. }
         | MInst::Crc32 { .. }
         | MInst::Un { .. }
         | MInst::ShiftImm { .. }
@@ -1531,6 +1532,7 @@ fn unsigned_result(mi: MInst, widths: &[u32]) -> Option<(Reg, u32)> {
         MInst::AluImm { op: AluOp::And, sz: Sz::L | Sz::Q, rd, imm, .. } if imm >= 0 => (rd, 32 - imm.leading_zeros()),
         MInst::XmmToGpr { sz: Sz::W, rd, .. } => (rd, 16),
         MInst::Alu { sz: Sz::L, rd, .. } | MInst::AluImm { sz: Sz::L, rd, .. } | MInst::AluMem { sz: Sz::L, rd, .. }
+        | MInst::Bmi { sz: Sz::L, rd, .. }
         | MInst::Crc32 { rd, .. }
         | MInst::ImulMemImm { sz: Sz::L, rd, .. } | MInst::Un { sz: Sz::L, rd, .. } | MInst::Lea { sz: Sz::L, rd, .. } | MInst::Ext { to: Sz::L, rd, .. }
         | MInst::XmmToGpr { sz: Sz::L, rd, .. } | MInst::CvtFToSi { isz: Sz::L, rd, .. } | MInst::VMovmsk { rd, .. } => (rd, 32),
@@ -2764,6 +2766,7 @@ fn is_terminator_inst(mi: MInst) -> bool {
             | MInst::JumpTable { .. }
             | MInst::Ret { .. }
             | MInst::TailCall { .. }
+            | MInst::TailCallInd { .. }
             | MInst::Trap { .. }
     )
 }
@@ -3347,6 +3350,7 @@ impl Emitter<'_> {
             LoadOp::F32 => enc::rm(c, 0xF3, false, 0x0F10, d, m, false),
             LoadOp::F64 => enc::rm(c, 0xF2, false, 0x0F10, d, m, false),
             LoadOp::V128 => enc::rm(c, 0, false, 0x0F10, d, m, false),
+            LoadOp::Z32x2 => enc::rm(c, sse::PMOVZXDQ.pfx(), false, sse::PMOVZXDQ.opc(), d, m, false),
         }
     }
 
@@ -4478,6 +4482,22 @@ impl Emitter<'_> {
                 self.code.extend_from_slice(&[0x64, 0x48 | (d >> 3) << 2, 0x8B, (d & 7) << 3 | 4, 0x25]);
                 self.code.extend_from_slice(&disp.to_le_bytes());
             }
+            MInst::TlsLoad { rd, target, offset } => {
+                // fs: REX.W 8B /r with a SIB of no base and no index: an
+                // absolute disp32 in the fs segment, relocated.
+                let d = h(rd);
+                self.code.extend_from_slice(&[0x64, 0x48 | (d >> 3) << 2, 0x8B, (d & 7) << 3 | 4, 0x25]);
+                let at = self.code.len();
+                self.code.extend_from_slice(&[0; 4]);
+                self.reloc(at, RelocKind::X86TpOff32, target, i64::from(offset));
+            }
+            MInst::TlsStore { rs, target, offset } => {
+                let s = h(rs);
+                self.code.extend_from_slice(&[0x64, 0x48 | (s >> 3) << 2, 0x89, (s & 7) << 3 | 4, 0x25]);
+                let at = self.code.len();
+                self.code.extend_from_slice(&[0; 4]);
+                self.reloc(at, RelocKind::X86TpOff32, target, i64::from(offset));
+            }
             MInst::LoadSymbol { op, rd, target, offset } => {
                 let at = self.load_reg(op, h(rd), Mem::rip());
                 self.reloc(at, RelocKind::X86PcRel32, target, i64::from(offset));
@@ -4598,6 +4618,16 @@ impl Emitter<'_> {
                         self.mov_ri(R11H, bits as u64);
                         self.cmov(Sz::L, Cc::E, d, R11H);
                     }
+                }
+            }
+            MInst::Bmi { op, sz, rd, rn, rm } => {
+                let (d, n, m) = (h(rd), h(rn), h(rm));
+                let w = sz == Sz::Q;
+                match op {
+                    BmiOp::Bextr => enc::vex_gpr_rr(self.code, 0x02F7, 0, w, d, m, n),
+                    BmiOp::Bzhi => enc::vex_gpr_rr(self.code, 0x02F5, 0, w, d, m, n),
+                    BmiOp::Pdep => enc::vex_gpr_rr(self.code, 0x02F5, 3, w, d, n, m),
+                    BmiOp::Pext => enc::vex_gpr_rr(self.code, 0x02F5, 2, w, d, n, m),
                 }
             }
             MInst::Crc32 { sz, rd, rn, rm } => {
@@ -5092,6 +5122,16 @@ impl Emitter<'_> {
                 let at = self.code.len();
                 enc::imm32(self.code, 0);
                 self.reloc(at, RelocKind::X86CallPc32, target, 0);
+                self.dead_end = self.pos();
+            }
+            MInst::TailCallInd { rn, .. } => {
+                let mut r = h(rn);
+                if self.frame.needs_frame && (r == RBPH || self.frame.saved.iter().any(|&p| hw(p) == r)) {
+                    self.mov_rr(Sz::Q, R11H, r);
+                    r = R11H;
+                }
+                self.epilogue();
+                enc::rr(self.code, 0, self.frame.win64, 0xFF, 4, r, 0);
                 self.dead_end = self.pos();
             }
             MInst::Jump { target } => {

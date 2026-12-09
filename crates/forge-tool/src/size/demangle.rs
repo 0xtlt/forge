@@ -252,11 +252,22 @@ impl V0<'_> {
     }
 
     fn decimal(&mut self) -> Option<usize> {
-        let start = self.pos;
-        while self.peek().is_some_and(|c| c.is_ascii_digit()) {
-            self.pos += 1;
+        // One digit, and more only after a nonzero first one: a length of 0
+        // is the single `0` of an empty identifier, and the identifier after
+        // it may start with a digit too (`...s9_00...` names two of them).
+        let first = self.next()?;
+        if !first.is_ascii_digit() {
+            return None;
         }
-        std::str::from_utf8(&self.s[start..self.pos]).ok()?.parse().ok()
+        if first == b'0' {
+            return Some(0);
+        }
+        let mut n = usize::from(first - b'0');
+        while let Some(d) = self.peek().filter(|c| c.is_ascii_digit()) {
+            self.pos += 1;
+            n = n.checked_mul(10)?.checked_add(usize::from(d - b'0'))?;
+        }
+        Some(n)
     }
 
     fn ident(&mut self) -> Option<(String, u64)> {
@@ -655,6 +666,8 @@ mod tests {
         check("__RNvCsdjJBDNaxZG_6my_app4main", "my_app::main", Some("my_app"));
         check("_RNCNvCs1234_7mycrate3foo0", "mycrate::foo::{closure#0}", Some("mycrate"));
         check("_RNCNvCs1234_7mycrate3foos_0", "mycrate::foo::{closure#1}", Some("mycrate"));
+        // An empty identifier is one `0`: the next one may start with a digit.
+        check("_RNCNCNvCs1234_7mycrate3foos_00", "mycrate::foo::{closure#1}::{closure#0}", Some("mycrate"));
         // Generic function: `mycrate::foo::<u8, &str>`.
         check("_RINvCs1234_7mycrate3foohReE", "mycrate::foo::<u8, &str>", Some("mycrate"));
         // Inherent impl: `<mycrate::Foo>::new`, with the impl in mycrate.
