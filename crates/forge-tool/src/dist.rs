@@ -376,10 +376,14 @@ struct Config {
 fn parse_config(metadata: &Value) -> Result<Option<Config>, String> {
     let Some(table) = metadata.pointer("/forge/dist") else { return Ok(None) };
     let table = table.as_object().ok_or("metadata.forge.dist is not a table")?;
-    let strings = |key: &str, value: &Value| -> Result<Vec<String>, String> {
+    // A list in one string, the way the command line takes it: only
+    // `targets` has such a form. An include is a path, and a path can have
+    // a comma (an array is how several are written).
+    let strings = |key: &str, value: &Value, comma_list: bool| -> Result<Vec<String>, String> {
         let wrong = || format!("metadata.forge.dist: `{key}` is not a list of strings");
         match value {
-            Value::String(list) => Ok(list.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect()),
+            Value::String(list) if comma_list => Ok(list.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect()),
+            Value::String(one) => Ok(if one.is_empty() { Vec::new() } else { vec![one.clone()] }),
             Value::Array(items) => items.iter().map(|item| item.as_str().map(str::to_string).ok_or_else(wrong)).collect(),
             _ => Err(wrong()),
         }
@@ -387,8 +391,8 @@ fn parse_config(metadata: &Value) -> Result<Option<Config>, String> {
     let mut config = Config::default();
     for (key, value) in table {
         match key.as_str() {
-            "targets" => config.targets = strings(key, value)?,
-            "include" => config.include = strings(key, value)?,
+            "targets" => config.targets = strings(key, value, true)?,
+            "include" => config.include = strings(key, value, false)?,
             "format" => config.format = Some(parse_format(value.as_str().ok_or("metadata.forge.dist: `format` is not a string")?)?),
             "out-dir" => config.out_dir = Some(value.as_str().ok_or("metadata.forge.dist: `out-dir` is not a string")?.to_string()),
             "strip" => config.strip = Some(value.as_bool().ok_or("metadata.forge.dist: `strip` is not true or false")?),
@@ -1984,6 +1988,11 @@ mod tests {
         // A list in one string, the way the command line takes it.
         let one = parse_config(&json!({ "forge": { "dist": { "targets": "macos-arm64, linux-x64" } } })).unwrap().unwrap();
         assert_eq!(one.targets, ["macos-arm64", "linux-x64"]);
+        // An include stays one path: a comma is a character of a file name.
+        for include in [json!("NOTES,extra.md"), json!(["NOTES,extra.md"])] {
+            let inc = parse_config(&json!({ "forge": { "dist": { "include": include } } })).unwrap().unwrap();
+            assert_eq!(inc.include, ["NOTES,extra.md"]);
+        }
         assert_eq!(parse_config(&json!({ "forge": { "dist": {} } })).unwrap(), Some(Config::default()));
         for none in [Value::Null, json!({}), json!({ "forge": {} }), json!({ "docs": { "rs": {} } })] {
             assert_eq!(parse_config(&none).unwrap(), None);
