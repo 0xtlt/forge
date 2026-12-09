@@ -12292,6 +12292,48 @@ block0(count: i64):
 }
 
 #[test]
+fn address_offset_steps_do_not_overflow_i64() {
+    // A step wider than i32 cannot move an i32 offset: it is rejected
+    // before the addition, which used to overflow i64 and panic.
+    let src = r#"
+data @d local rodata align 8 = "0123456789abcdef"
+func @huge(i64) -> i64 export {
+  ss0 = slot 16 align 8
+block0(v0: i64):
+  p = stack_addr ss0+8
+  max = iconst.i64 9223372036854775807
+  q = iadd p, max
+  s = symbol_addr @d
+  r = iadd s, max
+  t = iadd q, r
+  return t
+}
+"#;
+    let t = text(&passes(src, &["instcombine"]), "huge");
+    assert_has(&t, "stack_addr ss0+8");
+    assert_has(&t, "symbol_addr @d");
+    // A step that fits still folds into the offset.
+    let small = r#"
+data @d local rodata align 8 = "0123456789abcdef"
+func @small(i64) -> i64 export {
+  ss0 = slot 16 align 8
+block0(v0: i64):
+  p = stack_addr ss0+8
+  four = iconst.i64 4
+  q = iadd p, four
+  s = symbol_addr @d
+  back = iconst.i64 -12
+  r = iadd s, back
+  t = iadd q, r
+  return t
+}
+"#;
+    let t = text(&passes(small, &["instcombine"]), "small");
+    assert_has(&t, "stack_addr ss0+12");
+    assert_has(&t, "symbol_addr @d-12");
+}
+
+#[test]
 fn same_width_niche_test_uses_only_the_range_check() {
     // On the true edge, tag - 8 ranges from 1 to 3. When the range
     // includes tag 8 instead, zero is a real result of the true arm.
