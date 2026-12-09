@@ -193,7 +193,24 @@ fn v0(s: &str) -> Option<Demangled> {
         return None;
     }
     p.path(true)?;
-    // An instantiating crate may follow; it is not printed.
+    // An instantiating crate may follow; it is not printed. Its path ends
+    // where a nested item's suffix would begin.
+    let mut rest = &s[p.pos..];
+    if rest.starts_with(|c: char| c.is_ascii_uppercase()) {
+        let saved = std::mem::take(&mut p.out);
+        let parsed = p.path(false).is_some();
+        p.out = saved;
+        rest = if parsed { &s[p.pos..] } else { "" };
+    }
+    // A nested item's numeric suffix (`.0`, `.0.0`) is part of its name:
+    // `THREAD_INFO.0` and `THREAD_INFO.1` are different symbols, not one.
+    // Decoration suffixes (`.cold`, `.llvm.123`) are dropped: they name the
+    // same item.
+    if let Some(suffix) = rest.strip_prefix('.')
+        && suffix.split('.').all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
+    {
+        p.out.push_str(rest);
+    }
     Some(Demangled { name: p.out, krate: p.krate })
 }
 
@@ -751,6 +768,30 @@ mod tests {
         // A length that overflows stays mangled.
         check("_RNvCs1234_18446744073709551615x3foo", "_RNvCs1234_18446744073709551615x3foo", None);
         check("_ZN18446744073709551615xE", "_ZN18446744073709551615xE", None);
+    }
+
+    /// A nested item's numeric suffix (`.0`, `.0.0`) is part of its name:
+    /// `THREAD_INFO.0` and `THREAD_INFO.1` are different symbols, not one.
+    /// Decoration suffixes (`.cold`, `.llvm.123`) still name the same item.
+    #[test]
+    fn v0_nested_item_suffix() {
+        // From rustc-demangle's `demangle_extra_suffix`.
+        check(
+            "_RNvNtNtNtNtCs92dm3009vxr_4rand4rngs7adapter9reseeding4fork23FORK_HANDLER_REGISTERED.0.0",
+            "rand::rngs::adapter::reseeding::fork::FORK_HANDLER_REGISTERED.0.0",
+            Some("rand"),
+        );
+        check(
+            "_RNvNtNtNtNtCs92dm3009vxr_4rand4rngs7adapter9reseeding4fork23FORK_HANDLER_REGISTERED.1",
+            "rand::rngs::adapter::reseeding::fork::FORK_HANDLER_REGISTERED.1",
+            Some("rand"),
+        );
+        // An instantiating crate comes before the suffix; it is not printed.
+        check("_RNvCs1234_1a3fooCs5678_1b.0", "a::foo.0", Some("a"));
+        // The parts of one function (LLVM's `.cold`/`.warm`, ThinLTO's
+        // `.llvm.123`) stay together: one item, one row in `forge size`.
+        check("_RNvCs1234_1a3foo.cold", "a::foo", Some("a"));
+        check("_RNvCs1234_1a3foo.llvm.12345", "a::foo", Some("a"));
     }
 
     /// Each tuple repeats the previous one twice through backreferences:
