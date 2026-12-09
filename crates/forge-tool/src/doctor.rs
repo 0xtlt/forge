@@ -398,6 +398,12 @@ fn windows(host: &str, enabled: bool) -> Option<Check> {
 
 /// `forge doctor`. Exits with 1 if the installation is broken.
 pub fn run(args: &[String]) -> i32 {
+    if let [help] = args
+        && (help == "-h" || help == "--help")
+    {
+        println!("usage: forge doctor");
+        return 0;
+    }
     if !args.is_empty() {
         eprintln!("usage: forge doctor");
         return 2;
@@ -455,6 +461,14 @@ mod tests {
     fn checks_print_on_one_line_and_the_fix_below() {
         assert_eq!(Check::new(Level::Pass, "store", "here").to_string(), "store      here");
         assert_eq!(Check::new(Level::Warn, "ccache", "no").fix("do").to_string(), "ccache     no\n           do");
+    }
+
+    #[test]
+    fn help_is_not_an_unknown_argument() {
+        for help in ["--help", "-h"] {
+            assert_eq!(run(&[help.to_string()]), 0, "{help}");
+        }
+        assert_eq!(run(&["--fix".to_string()]), 2);
     }
 
     #[test]
