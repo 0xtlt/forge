@@ -222,6 +222,7 @@ pub fn rand_val(rng: &mut Rng, ty: Type) -> Val {
     match ty {
         Type::F32 => Val::f32(interesting_float(rng) as f32),
         Type::F64 => Val::f64(interesting_float(rng)),
+        Type::V256 => Val::v256(interesting_int(rng, Type::V128), interesting_int(rng, Type::V128)),
         _ => Val::new(ty, interesting_int(rng, ty)),
     }
 }
@@ -1200,6 +1201,12 @@ impl FnGen<'_, '_> {
                         &[UnaryOp::Ineg, UnaryOp::Bnot, UnaryOp::FToSSat, UnaryOp::FToUSat]
                     }
                     VecShape::I16x8 => &[UnaryOp::Ineg, UnaryOp::Bnot],
+                    VecShape::I8x32
+                    | VecShape::I16x16
+                    | VecShape::I32x8
+                    | VecShape::I64x4
+                    | VecShape::F32x8
+                    | VecShape::F64x4 => unreachable!("progen only generates 128-bit vector shapes"),
                 };
                 let op = *self.rng.pick(ops);
                 let a = self.vexpr(d);

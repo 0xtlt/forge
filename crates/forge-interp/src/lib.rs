@@ -34,24 +34,37 @@ use rustc_hash::FxHashMap;
 
 pub use eval::{mask, sext};
 
-/// A typed value: integers are zero-extended bit patterns, floats raw IEEE bits.
+/// A typed value: integers are zero-extended bit patterns, floats raw IEEE bits,
+/// and `v256` stores the low 128 bits in `bits` and high 128 bits in `hi`.
 #[derive(Copy, Clone, PartialEq, Eq, Hash)]
 pub struct Val {
     pub ty: Type,
     pub bits: u128,
+    pub hi: u128,
 }
 
 impl Val {
     pub fn new(ty: Type, bits: u128) -> Val {
         let bits = match ty {
+            Type::F16 => bits as u16 as u128,
             Type::F32 => bits as u32 as u128,
             Type::F64 => bits as u64 as u128,
             _ => mask(ty, bits),
         };
-        Val { ty, bits }
+        Val { ty, bits, hi: 0 }
+    }
+    pub fn v256(lo: u128, hi: u128) -> Val {
+        Val { ty: Type::V256, bits: lo, hi }
+    }
+    pub fn from_pair(ty: Type, pair: [u128; 2]) -> Val {
+        if ty == Type::V256 {
+            Val::v256(pair[0], pair[1])
+        } else {
+            Val::new(ty, pair[0])
+        }
     }
     pub fn zero(ty: Type) -> Val {
-        Val { ty, bits: 0 }
+        Val { ty, bits: 0, hi: 0 }
     }
     pub fn i8(x: i8) -> Val {
         Val::new(Type::I8, x as u8 as u128)
@@ -75,10 +88,13 @@ impl Val {
         Val::u64(x)
     }
     pub fn f32(x: f32) -> Val {
-        Val { ty: Type::F32, bits: x.to_bits() as u128 }
+        Val { ty: Type::F32, bits: x.to_bits() as u128, hi: 0 }
     }
     pub fn f64(x: f64) -> Val {
-        Val { ty: Type::F64, bits: x.to_bits() as u128 }
+        Val { ty: Type::F64, bits: x.to_bits() as u128, hi: 0 }
+    }
+    pub fn as_v256(self) -> [u128; 2] {
+        [self.bits, self.hi]
     }
     pub fn as_u64(self) -> u64 {
         self.bits as u64
@@ -102,6 +118,8 @@ impl fmt::Debug for Val {
         match self.ty {
             Type::F32 => write!(f, "f32:{}({:#x})", self.as_f32(), self.bits),
             Type::F64 => write!(f, "f64:{}({:#x})", self.as_f64(), self.bits),
+            Type::V128 => write!(f, "v128:{:#034x}", self.bits),
+            Type::V256 => write!(f, "v256:{:#034x}_{:032x}", self.hi, self.bits),
             t => write!(f, "{}:{}", t, self.as_i128()),
         }
     }
@@ -222,10 +240,24 @@ impl Memory {
         Ok(())
     }
     pub fn load(&self, ty: Type, addr: u64) -> Result<Val, Trap> {
-        Ok(Val::new(ty, self.read_uint(addr, ty.bytes())?))
+        if ty == Type::V256 {
+            let s = self.slice(addr, 32)?;
+            let lo = u128::from_le_bytes(s[..16].try_into().unwrap());
+            let hi = u128::from_le_bytes(s[16..32].try_into().unwrap());
+            Ok(Val::v256(lo, hi))
+        } else {
+            Ok(Val::new(ty, self.read_uint(addr, ty.bytes())?))
+        }
     }
     pub fn store(&mut self, v: Val, addr: u64) -> Result<(), Trap> {
-        self.write_uint(addr, v.ty.bytes(), v.bits)
+        if v.ty == Type::V256 {
+            let s = self.slice_mut(addr, 32)?;
+            s[..16].copy_from_slice(&v.bits.to_le_bytes());
+            s[16..32].copy_from_slice(&v.hi.to_le_bytes());
+            Ok(())
+        } else {
+            self.write_uint(addr, v.ty.bytes(), v.bits)
+        }
     }
     /// Bump allocation on the heap (16-byte aligned, zero-initialized).
     pub fn malloc(&mut self, size: u64) -> Result<u64, Trap> {
@@ -463,12 +495,18 @@ impl<'m> Interpreter<'m> {
         for r in &decl.sig.returns {
             self.import_counter += 1;
             let x = self.import_counter.wrapping_mul(0x9E37_79B9_7F4A_7C15).rotate_left(17);
-            let bits = match r.ty {
-                Type::F32 => ((x % 1000) as f32 * 0.25).to_bits() as u128,
-                Type::F64 => ((x % 100000) as f64 * 0.125).to_bits() as u128,
-                _ => (x as u128) ^ ((x as u128) << 64),
+            let val = match r.ty {
+                Type::F32 => Val::new(Type::F32, ((x % 1000) as f32 * 0.25).to_bits() as u128),
+                Type::F64 => Val::new(Type::F64, ((x % 100000) as f64 * 0.125).to_bits() as u128),
+                Type::V256 => {
+                    let lo = (x as u128) ^ ((x as u128) << 64);
+                    let y = x.wrapping_mul(0x9E37_79B9_7F4A_7C15).rotate_left(23);
+                    let hi = (y as u128) ^ ((y as u128) << 64);
+                    Val::v256(lo, hi)
+                }
+                _ => Val::new(r.ty, (x as u128) ^ ((x as u128) << 64)),
             };
-            out.push(Val::new(r.ty, bits));
+            out.push(val);
         }
         Ok(out)
     }
@@ -500,7 +538,7 @@ impl<'m> Interpreter<'m> {
 
     fn run(&mut self, f: &'m Function, slots: &[u64], args: &[Val]) -> Result<Vec<Val>, Trap> {
         let entry = f.entry_block().ok_or_else(|| Trap::Host(format!("{} has no body", f.name)))?;
-        let mut regs = vec![0u128; f.values.len()];
+        let mut regs = vec![[0u128; 2]; f.values.len()];
         let params = f.block_params(entry);
         let variadic = f.sig.variadic_from == Some(params.len() as u16);
         if args.len() < params.len() || (!variadic && args.len() != params.len()) {
@@ -526,13 +564,14 @@ impl<'m> Interpreter<'m> {
                 let bytes = self.mem.slice(a.bits as u64, u64::from(size))?.to_vec();
                 self.mem.stack.resize(end, 0);
                 self.mem.stack[at..end].copy_from_slice(&bytes);
-                u128::from(STACK_BASE + at as u64)
+                [u128::from(STACK_BASE + at as u64), 0]
             } else {
-                Val::new(f.value_type(p), a.bits).bits
+                let v = Val::from_pair(f.value_type(p), [a.bits, a.hi]);
+                [v.bits, v.hi]
             };
         }
         let mut block = entry;
-        let mut tmp: Vec<u128> = Vec::new();
+        let mut tmp: Vec<[u128; 2]> = Vec::new();
         loop {
             let insts = f.block_insts(block);
             let mut next: Option<Block> = None;
@@ -542,6 +581,11 @@ impl<'m> Interpreter<'m> {
                     return Err(Trap::StepLimit);
                 }
                 macro_rules! get {
+                    ($v:expr) => {
+                        regs[f.resolve($v).index()][0]
+                    };
+                }
+                macro_rules! get_pair {
                     ($v:expr) => {
                         regs[f.resolve($v).index()]
                     };
@@ -554,31 +598,99 @@ impl<'m> Interpreter<'m> {
                 macro_rules! set {
                     ($n:expr, $bits:expr) => {{
                         let r = f.result(inst, $n);
-                        regs[r.index()] = Val::new(f.value_type(r), $bits).bits;
+                        regs[r.index()] = [Val::new(f.value_type(r), $bits).bits, 0];
                     }};
                 }
-                let addr_of = |regs: &[u128], a: Value, off: i32| -> u64 {
-                    (regs[f.resolve(a).index()] as u64).wrapping_add(off as i64 as u64)
+                macro_rules! set_pair {
+                    ($n:expr, $pair:expr) => {{
+                        let r = f.result(inst, $n);
+                        let v = Val::from_pair(f.value_type(r), $pair);
+                        regs[r.index()] = [v.bits, v.hi];
+                    }};
+                }
+                let addr_of = |regs: &[[u128; 2]], a: Value, off: i32| -> u64 {
+                    (regs[f.resolve(a).index()][0] as u64).wrapping_add(off as i64 as u64)
                 };
                 match *f.inst(inst) {
                     ref d @ (InstData::Iconst { .. } | InstData::Fconst { .. } | InstData::Vconst { .. }) => {
                         set!(0, eval::const_bits(d).unwrap())
                     }
-                    InstData::Splat { shape, arg } => set!(0, eval::splat(shape, get!(arg))),
-                    InstData::ExtractLane { shape, lane, arg } => set!(0, eval::lane(shape, get!(arg), lane as u32)),
+                    InstData::Splat { shape, arg } => {
+                        if shape.wide() {
+                            set_pair!(0, eval::splat_256(shape, get!(arg)))
+                        } else {
+                            set!(0, eval::splat(shape, get!(arg)))
+                        }
+                    }
+                    InstData::ExtractLane { shape, lane, arg } => {
+                        if shape.wide() {
+                            set!(0, eval::lane_256(shape, get_pair!(arg), lane as u32))
+                        } else {
+                            set!(0, eval::lane(shape, get!(arg), lane as u32))
+                        }
+                    }
                     InstData::InsertLane { shape, lane, args } => {
-                        set!(0, eval::set_lane(shape, get!(args[0]), lane as u32, get!(args[1])))
+                        if shape.wide() {
+                            set_pair!(0, eval::set_lane_256(shape, get_pair!(args[0]), lane as u32, get!(args[1])))
+                        } else {
+                            set!(0, eval::set_lane(shape, get!(args[0]), lane as u32, get!(args[1])))
+                        }
                     }
-                    InstData::VUnary { op, shape, arg } => set!(0, eval::vunary(op, shape, get!(arg))),
+                    InstData::VUnary { op, shape, arg } => {
+                        if shape.wide() {
+                            set_pair!(0, eval::vunary_256(op, shape, get_pair!(arg)))
+                        } else {
+                            set!(0, eval::vunary(op, shape, get!(arg)))
+                        }
+                    }
                     InstData::VBinary { op, shape, args } => {
-                        set!(0, eval::vbinary(op, shape, get!(args[0]), get!(args[1])))
+                        if shape.wide() {
+                            set_pair!(0, eval::vbinary_256(op, shape, get_pair!(args[0]), get_pair!(args[1])))
+                        } else {
+                            set!(0, eval::vbinary(op, shape, get!(args[0]), get!(args[1])))
+                        }
                     }
-                    InstData::VIcmp { cc, shape, args } => set!(0, eval::vicmp(cc, shape, get!(args[0]), get!(args[1]))),
-                    InstData::VFcmp { cc, shape, args } => set!(0, eval::vfcmp(cc, shape, get!(args[0]), get!(args[1]))),
-                    InstData::VSelect { args } => set!(0, eval::vselect(get!(args[0]), get!(args[1]), get!(args[2]))),
+                    InstData::VIcmp { cc, shape, args } => {
+                        if shape.wide() {
+                            set_pair!(0, eval::vicmp_256(cc, shape, get_pair!(args[0]), get_pair!(args[1])))
+                        } else {
+                            set!(0, eval::vicmp(cc, shape, get!(args[0]), get!(args[1])))
+                        }
+                    }
+                    InstData::VFcmp { cc, shape, args } => {
+                        if shape.wide() {
+                            set_pair!(0, eval::vfcmp_256(cc, shape, get_pair!(args[0]), get_pair!(args[1])))
+                        } else {
+                            set!(0, eval::vfcmp(cc, shape, get!(args[0]), get!(args[1])))
+                        }
+                    }
+                    InstData::VSelect { args } => {
+                        if ty!(args[0]) == Type::V256 {
+                            set_pair!(0, eval::vselect_256(get_pair!(args[0]), get_pair!(args[1]), get_pair!(args[2])))
+                        } else {
+                            set!(0, eval::vselect(get!(args[0]), get!(args[1]), get!(args[2])))
+                        }
+                    }
                     InstData::Shuffle { args, ref idx } => set!(0, eval::shuffle(get!(args[0]), get!(args[1]), idx)),
-                    InstData::VBitmask { shape, arg } => set!(0, eval::vbitmask(shape, get!(arg))),
-                    InstData::VReduce { op, shape, arg } => set!(0, eval::vreduce(op, shape, get!(arg))),
+                    InstData::VBitmask { shape, arg } => {
+                        if shape.wide() {
+                            set!(0, eval::vbitmask_256(shape, get_pair!(arg)))
+                        } else {
+                            set!(0, eval::vbitmask(shape, get!(arg)))
+                        }
+                    }
+                    InstData::VReduce { op, shape, arg } => {
+                        if shape.wide() {
+                            set!(0, eval::vreduce_256(op, shape, get_pair!(arg)))
+                        } else {
+                            set!(0, eval::vreduce(op, shape, get!(arg)))
+                        }
+                    }
+                    InstData::VConcat { args } => set_pair!(0, [get!(args[0]), get!(args[1])]),
+                    InstData::VHalf { hi, arg } => {
+                        let pair = get_pair!(arg);
+                        set!(0, if hi { pair[1] } else { pair[0] })
+                    }
                     InstData::Unary { op, ty, arg } => set!(0, eval::unary(op, ty!(arg), ty, get!(arg))),
                     InstData::Binary { op, args } => {
                         set!(0, eval::binary(op, ty!(args[0]), get!(args[0]), get!(args[1]))?)
@@ -596,15 +708,16 @@ impl<'m> Interpreter<'m> {
                     }
                     InstData::Select { cond, args } => {
                         let c = mask(ty!(cond), get!(cond)) != 0;
-                        set!(0, if c { get!(args[0]) } else { get!(args[1]) })
+                        set_pair!(0, if c { get_pair!(args[0]) } else { get_pair!(args[1]) })
                     }
                     InstData::Load { ty, addr, offset, .. } => {
                         let a = addr_of(&regs, addr, offset);
-                        set!(0, self.mem.load(ty, a)?.bits)
+                        let v = self.mem.load(ty, a)?;
+                        set_pair!(0, [v.bits, v.hi])
                     }
                     InstData::Store { value, addr, offset, .. } => {
                         let a = addr_of(&regs, addr, offset);
-                        self.mem.store(Val::new(ty!(value), get!(value)), a)?;
+                        self.mem.store(Val::from_pair(ty!(value), get_pair!(value)), a)?;
                     }
                     InstData::VariadicStart => set!(0, variadic_start as u128),
                     InstData::StackAddr { slot, offset } => {
@@ -615,7 +728,7 @@ impl<'m> Interpreter<'m> {
                     }
                     InstData::TlsAddr { data } => set!(0, self.data_addr[data.index()] as u128),
                     InstData::Call { callee, args } => {
-                        let a: Vec<Val> = f.list(args).iter().map(|&v| Val::new(ty!(v), get!(v))).collect();
+                        let a: Vec<Val> = f.list(args).iter().map(|&v| Val::from_pair(ty!(v), get_pair!(v))).collect();
                         match self.call_id(callee, &a) {
                             Err(Trap::Unwind(e)) => match self.unwind_edge(f, block, inst) {
                                 Some(d) => {
@@ -637,7 +750,7 @@ impl<'m> Interpreter<'m> {
                             None
                         };
                         let id = id.ok_or(Trap::BadIndirectCall(addr))?;
-                        let a: Vec<Val> = f.list(args).iter().map(|&v| Val::new(ty!(v), get!(v))).collect();
+                        let a: Vec<Val> = f.list(args).iter().map(|&v| Val::from_pair(ty!(v), get_pair!(v))).collect();
                         match self.call_id(id, &a) {
                             Err(Trap::Unwind(e)) => match self.unwind_edge(f, block, inst) {
                                 Some(d) => {
@@ -660,11 +773,12 @@ impl<'m> Interpreter<'m> {
                     }
                     InstData::AtomicLoad { ty, addr, .. } => {
                         let a = addr_of(&regs, addr, 0);
-                        set!(0, self.mem.load(ty, a)?.bits)
+                        let v = self.mem.load(ty, a)?;
+                        set_pair!(0, [v.bits, v.hi])
                     }
                     InstData::AtomicStore { value, addr, .. } => {
                         let a = addr_of(&regs, addr, 0);
-                        self.mem.store(Val::new(ty!(value), get!(value)), a)?;
+                        self.mem.store(Val::from_pair(ty!(value), get_pair!(value)), a)?;
                     }
                     InstData::AtomicRmw { op, ty, addr, value, .. } => {
                         let a = addr_of(&regs, addr, 0);
@@ -697,7 +811,7 @@ impl<'m> Interpreter<'m> {
                         next = Some(self.take_edge(f, d, &mut regs, &mut tmp));
                     }
                     InstData::Return { args } => {
-                        return Ok(f.list(args).iter().map(|&v| Val::new(ty!(v), get!(v))).collect());
+                        return Ok(f.list(args).iter().map(|&v| Val::from_pair(ty!(v), get_pair!(v))).collect());
                     }
                     InstData::Trap { code } => return Err(Trap::User(code.0)),
                     InstData::LandingPad => set!(0, self.exception as u128),
@@ -720,18 +834,19 @@ impl<'m> Interpreter<'m> {
         }
     }
 
-    fn write_results(&self, f: &Function, inst: Inst, r: &[Val], regs: &mut [u128]) -> Result<(), Trap> {
+    fn write_results(&self, f: &Function, inst: Inst, r: &[Val], regs: &mut [[u128; 2]]) -> Result<(), Trap> {
         if r.len() != f.num_results(inst) {
             return Err(Trap::Host(format!("call returned {} values, expected {}", r.len(), f.num_results(inst))));
         }
         for (i, v) in r.iter().enumerate() {
             let res = f.result(inst, i);
-            regs[res.index()] = Val::new(f.value_type(res), v.bits).bits;
+            let masked = Val::from_pair(f.value_type(res), [v.bits, v.hi]);
+            regs[res.index()] = [masked.bits, masked.hi];
         }
         Ok(())
     }
 
-    fn take_edge(&self, f: &Function, bc: &BlockCall, regs: &mut [u128], tmp: &mut Vec<u128>) -> Block {
+    fn take_edge(&self, f: &Function, bc: &BlockCall, regs: &mut [[u128; 2]], tmp: &mut Vec<[u128; 2]>) -> Block {
         tmp.clear();
         tmp.extend(f.list(bc.args).iter().map(|&v| regs[f.resolve(v).index()]));
         for (&p, &x) in f.block_params(bc.block).iter().zip(tmp.iter()) {

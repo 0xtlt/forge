@@ -362,6 +362,7 @@ fn enc_type(t: Type) -> u8 {
         Type::F64 => 6,
         Type::V128 => 7,
         Type::F16 => 8,
+        Type::V256 => 9,
     }
 }
 
@@ -377,6 +378,7 @@ fn dec_type(b: u8) -> io::Result<Type> {
         6 => Type::F64,
         7 => Type::V128,
         8 => Type::F16,
+        9 => Type::V256,
         _ => return Err(invalid()),
     })
 }
@@ -526,12 +528,18 @@ fn enc_vecshape(s: VecShape) -> u8 {
         VecShape::I64x2 => 3,
         VecShape::F32x4 => 4,
         VecShape::F64x2 => 5,
+        VecShape::I8x32 => 6,
+        VecShape::I16x16 => 7,
+        VecShape::I32x8 => 8,
+        VecShape::I64x4 => 9,
+        VecShape::F32x8 => 10,
+        VecShape::F64x4 => 11,
     }
 }
 
 #[inline]
 fn dec_vecshape(b: u8) -> io::Result<VecShape> {
-    VecShape::ALL.get(b as usize).copied().ok_or_else(invalid)
+    VecShape::WIRE.get(b as usize).copied().ok_or_else(invalid)
 }
 
 #[inline]
@@ -1062,6 +1070,16 @@ fn enc_inst(w: &mut Writer<'_>, inst: &InstData) {
             enc_block_call(w, unwind);
             w.bool(catch);
         }
+        InstData::VConcat { args } => {
+            w.u8(41);
+            w.varu32(args[0].0);
+            w.varu32(args[1].0);
+        }
+        InstData::VHalf { hi, arg } => {
+            w.u8(42);
+            w.bool(hi);
+            w.varu32(arg.0);
+        }
     }
 }
 
@@ -1126,6 +1144,8 @@ fn dec_inst(r: &mut Reader<'_>) -> io::Result<InstData> {
         38 => InstData::Return { args: dec_value_list_tagged(r)? },
         39 => InstData::Trap { code: TrapCode(r.varu16()?) },
         40 => InstData::Invoke { normal: dec_block_call(r)?, unwind: dec_block_call(r)?, catch: r.bool()? },
+        41 => InstData::VConcat { args: [Value(r.varu32()?), Value(r.varu32()?)] },
+        42 => InstData::VHalf { hi: r.bool()?, arg: Value(r.varu32()?) },
         _ => return Err(invalid()),
     })
 }

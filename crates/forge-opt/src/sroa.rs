@@ -279,11 +279,23 @@ fn analyze_inner<const RESOLVED: bool>(f: &Function, rpo: &[Block], mut derived:
             }
         }
     }
-    // Out-of-bounds accesses: leave such slots alone.
+    // Out-of-bounds accesses and mixed/overlapping V256 accesses: leave such slots alone.
     for (si, su) in a.slots.iter_mut().enumerate() {
         let size = f.slots[si].size as i64;
         if su.accesses.iter().any(|x| x.off < 0 || x.off > size - x.ty.bytes() as i64) {
             su.bad = true;
+        } else if !su.bad && su.accesses.iter().any(|x| x.ty == Type::V256) {
+            let mixed = su.accesses.iter().any(|v| {
+                v.ty == Type::V256
+                    && su.accesses.iter().any(|o| {
+                        let o_end = o.off + i64::from(o.ty.bytes());
+                        let v_end = v.off + 32;
+                        o.off < v_end && v.off < o_end && (o.ty != Type::V256 || o.off != v.off)
+                    })
+            });
+            if mixed {
+                su.bad = true;
+            }
         }
     }
     a
@@ -547,8 +559,8 @@ fn expand_memops(f: &mut Function, an: &Analysis) -> bool {
                     let len = iconst_of(f, len).unwrap().1 as u64;
                     // Breakpoints from the field layouts of the slots involved.
                     let mut cuts: Vec<i64> = vec![0, len as i64];
-                    // Starts of the 16-byte ranges a slot accesses as one vector.
-                    let mut vecs: SmallVec<[i64; 2]> = SmallVec::new();
+                    // Starts of the vector ranges a slot accesses as one vector.
+                    let mut vecs: SmallVec<[(i64, Type); 2]> = SmallVec::new();
                     let mut add_cuts = |v: Value| {
                         if let Some((s, o)) = an.derived(f, v) {
                             // A slot that stays in memory here (not
@@ -561,8 +573,8 @@ fn expand_memops(f: &mut Function, an: &Analysis) -> bool {
                                 return;
                             }
                             for acc in &su.accesses {
-                                if acc.ty == Type::V128 && kind != MemOpKind::Set {
-                                    vecs.push(acc.off - o);
+                                if acc.ty.is_vector() && kind != MemOpKind::Set {
+                                    vecs.push((acc.off - o, acc.ty));
                                 }
                                 for p in [acc.off - o, acc.off + acc.ty.bytes() as i64 - o] {
                                     if p > 0 && p < len as i64 {
@@ -582,11 +594,11 @@ fn expand_memops(f: &mut Function, an: &Analysis) -> bool {
                     for w in cuts.windows(2) {
                         let (mut p, end) = (w[0], w[1]);
                         // A vector moves as one value: the slot then has a
-                        // single `v128` field, where two 8-byte stores
-                        // followed by a 16-byte load would keep it in
-                        // memory (and defeat store-to-load forwarding).
-                        if end - p == 16 && vecs.contains(&p) {
-                            chunks.push((p, Type::V128));
+                        // single vector field, where narrower stores followed
+                        // by a vector load would keep it in memory (and defeat
+                        // store-to-load forwarding).
+                        if let Some(&(_, vty)) = vecs.iter().find(|&&(off, ty)| off == p && end - p == i64::from(ty.bytes())) {
+                            chunks.push((p, vty));
                             continue;
                         }
                         while p < end {
@@ -628,8 +640,8 @@ fn expand_memops(f: &mut Function, an: &Analysis) -> bool {
                             }
                         }
                         MemOpKind::Copy | MemOpKind::Move => {
-                            // The bytes of a copy are not known to be 16-byte aligned.
-                            let flags_of = |ty: Type| if ty == Type::V128 { MemFlags::NOTRAP } else { fl };
+                            // The bytes of a copy are not known to be vector-aligned.
+                            let flags_of = |ty: Type| if ty.is_vector() { MemFlags::NOTRAP } else { fl };
                             let mut vals = Vec::with_capacity(chunks.len());
                             for &(off, ty) in &chunks {
                                 let (li, lv) = make1(f, InstData::Load { ty, flags: flags_of(ty), addr: src, offset: off as i32 }, ty);
@@ -1215,23 +1227,30 @@ fn promote(f: &mut Function, an: &Analysis, cfg: &Cfg, dt: &DomTree, regions: &[
 
     // Zero values for reads of never-written bytes.
     let entry = dt.rpo[0];
-    let mut zero_of: [Option<Value>; 9] = [None; 9];
+    let mut zero_of: [Option<Value>; Type::COUNT] = [None; Type::COUNT];
     let mut entry_prefix: Vec<Inst> = Vec::new();
     let mut cur: Vec<Value> = Vec::with_capacity(nvars);
     for &ty in &var_ty {
         let slot = &mut zero_of[ty as usize];
         if slot.is_none() {
-            let z = if ty.is_vector() {
-                // No vector constants in the IR: bitcast an i128 zero.
-                let (i, z) = make_const(f, Type::I128, 0).unwrap();
-                entry_prefix.push(i);
-                let (bi, bz) = make1(f, InstData::Unary { op: UnaryOp::Bitcast, ty, arg: z }, ty);
-                entry_prefix.push(bi);
-                bz
-            } else {
-                let (i, z) = make_const(f, ty, 0).unwrap();
-                entry_prefix.push(i);
-                z
+            let z = match ty {
+                Type::V256 => {
+                    let (zi, zv) = make_vconst(f, 0);
+                    entry_prefix.push(zi);
+                    let (ci, cv) = make1(f, InstData::VConcat { args: [zv, zv] }, Type::V256);
+                    entry_prefix.push(ci);
+                    cv
+                }
+                Type::V128 => {
+                    let (zi, zv) = make_vconst(f, 0);
+                    entry_prefix.push(zi);
+                    zv
+                }
+                _ => {
+                    let (i, z) = make_const(f, ty, 0).unwrap();
+                    entry_prefix.push(i);
+                    z
+                }
             };
             *slot = Some(z);
         }

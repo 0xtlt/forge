@@ -305,7 +305,8 @@ fn remap_fixed(d: &mut InstData, mv: impl Fn(Value) -> Value) {
         | InstData::ExtractLane { arg, .. }
         | InstData::VUnary { arg, .. }
         | InstData::VReduce { arg, .. }
-            | InstData::VBitmask { arg, .. } => *arg = mv(*arg),
+        | InstData::VBitmask { arg, .. }
+        | InstData::VHalf { arg, .. } => *arg = mv(*arg),
         InstData::VSelect { args } => {
             for a in args.iter_mut() {
                 *a = mv(*a);
@@ -319,7 +320,8 @@ fn remap_fixed(d: &mut InstData, mv: impl Fn(Value) -> Value) {
         | InstData::VBinary { args, .. }
         | InstData::VIcmp { args, .. }
         | InstData::VFcmp { args, .. }
-        | InstData::Shuffle { args, .. } => {
+        | InstData::Shuffle { args, .. }
+        | InstData::VConcat { args } => {
             args[0] = mv(args[0]);
             args[1] = mv(args[1]);
         }

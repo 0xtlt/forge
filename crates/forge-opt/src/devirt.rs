@@ -57,6 +57,9 @@ pub(crate) fn read_slot(decls: &ModuleDecls, ptr_32: bool, d: DataId, off: i64, 
         return None;
     }
     let size = ty.bytes() as i64;
+    if size > 16 {
+        return None;
+    }
     let end = off.checked_add(size)?;
     if off < 0 || end > dd.bytes.len() as i64 {
         return None;

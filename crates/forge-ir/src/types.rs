@@ -12,16 +12,21 @@ pub enum Type {
     I128,
     F32,
     F64,
-    /// 128 bits held in a SIMD register (q register on AArch64). Moved by
-    /// load/store, block params, call args/returns and `bitcast` to/from
+    /// 128 bits held in a SIMD register (q register on AArch64, xmm on x86-64).
+    /// Moved by load/store, block params, call args/returns and `bitcast` to/from
     /// `i128`; the lane-wise vector instructions (`VBinary`, `Splat`, ...)
     /// give it a lane layout per instruction (`VecShape`).
     V128,
     F16,
+    /// 256 bits held in a wide SIMD register (ymm on x86-64). Moved by
+    /// load/store, block params, call args/returns, `vconcat`/`vhalf`, and
+    /// wide lane-wise vector instructions (`VecShape`).
+    V256,
 }
 
 impl Type {
     pub const PTR: Type = Type::I64;
+    pub const COUNT: usize = Type::V256 as usize + 1;
 
     #[inline]
     pub fn bits(self) -> u32 {
@@ -31,6 +36,7 @@ impl Type {
             Type::I32 | Type::F32 => 32,
             Type::I64 | Type::F64 => 64,
             Type::I128 | Type::V128 => 128,
+            Type::V256 => 256,
         }
     }
     #[inline]
@@ -43,7 +49,7 @@ impl Type {
     }
     #[inline]
     pub fn is_vector(self) -> bool {
-        self == Type::V128
+        matches!(self, Type::V128 | Type::V256)
     }
     /// Lives in the floating-point/SIMD register file.
     #[inline]
@@ -79,7 +85,8 @@ impl Type {
             Type::F32 => Type::I32,
             Type::F64 => Type::I64,
             Type::V128 => Type::I128,
-            t => t,
+            Type::V256 => panic!("Type::V256 has no matching scalar integer type"),
+            Type::I8 | Type::I16 | Type::I32 | Type::I64 | Type::I128 => self,
         }
     }
     /// Mask of the significant bits of an integer of this type (stored in u64).
@@ -98,6 +105,7 @@ impl Type {
             Type::F32 => "f32",
             Type::F64 => "f64",
             Type::V128 => "v128",
+            Type::V256 => "v256",
         }
     }
     pub fn from_name(s: &str) -> Option<Type> {
@@ -111,6 +119,7 @@ impl Type {
             "f32" => Type::F32,
             "f64" => Type::F64,
             "v128" => Type::V128,
+            "v256" => Type::V256,
             _ => return None,
         })
     }
@@ -243,6 +252,10 @@ impl Signature {
             call_conv: CallConv::Default,
             variadic_from: None,
         }
+    }
+
+    pub fn uses_v256(&self) -> bool {
+        self.params.iter().any(|p| p.ty == Type::V256) || self.returns.iter().any(|r| r.ty == Type::V256)
     }
 }
 

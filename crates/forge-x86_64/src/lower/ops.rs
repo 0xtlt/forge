@@ -245,6 +245,9 @@ impl<'a> Lower<'a> {
             | InstData::Shuffle { .. }
             | InstData::VReduce { .. }
             | InstData::VBitmask { .. } => self.lower_vector(inst)?,
+            InstData::VConcat { .. } | InstData::VHalf { .. } => {
+                return Err(CodegenError::Unsupported("256-bit vector instructions are not yet supported on x86-64".into()));
+            }
             InstData::Jump { .. }
             | InstData::Invoke { .. }
             | InstData::Brif { .. }

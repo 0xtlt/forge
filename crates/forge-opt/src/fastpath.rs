@@ -664,7 +664,7 @@ fn plan_in(f: &Function, decls: &ModuleDecls, entry: Block, budget: Budget, win6
             // The optional selector shares one of the four positional slots.
             // Win64 passes vector arguments through temporaries in the caller.
             return params.len() + usize::from(targets.len() > 1) <= 4
-                && params.iter().all(|p| !matches!(p.ty, Type::I128 | Type::V128));
+                && params.iter().all(|p| p.ty != Type::I128 && !p.ty.is_vector());
         }
         let max_ints = if decls.x86_64 { MAX_X86_SYSV_INT_REGS } else { MAX_REGS };
         let fps = params.iter().filter(|p| p.ty.uses_fp_regs()).count();
@@ -696,9 +696,25 @@ fn plan_in(f: &Function, decls: &ModuleDecls, entry: Block, budget: Budget, win6
 }
 
 fn zero(f: &mut Function, ty: Type, out: &mut Vec<Inst>) -> Value {
-    let (i, v) = if ty == Type::V128 { make_vconst(f, 0) } else { make_const(f, ty, 0).expect("a scalar constant") };
-    out.push(i);
-    v
+    match ty {
+        Type::V256 => {
+            let (zi, zv) = make_vconst(f, 0);
+            out.push(zi);
+            let (ci, cv) = make1(f, InstData::VConcat { args: [zv, zv] }, Type::V256);
+            out.push(ci);
+            cv
+        }
+        Type::V128 => {
+            let (i, v) = make_vconst(f, 0);
+            out.push(i);
+            v
+        }
+        _ => {
+            let (i, v) = make_const(f, ty, 0).expect("a scalar constant");
+            out.push(i);
+            v
+        }
+    }
 }
 
 /// The copy of `f` entered at the plan's targets.

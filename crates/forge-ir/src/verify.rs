@@ -394,17 +394,37 @@ pub fn verify_function(f: &Function, decls: Option<&ModuleDecls>) -> Result<(), 
                     (t(args[0]) != t(args[1]) || !t(cond).is_int() || t(args[0]).is_vector())
                         .then(|| "select operand types".into())
                 }
-                InstData::Load { addr, .. } | InstData::AtomicLoad { addr, .. } => {
-                    (t(addr) != ptr_ty).then(|| "address is not a pointer".into())
+                InstData::Load { addr, .. } => (t(addr) != ptr_ty).then(|| "address is not a pointer".into()),
+                InstData::AtomicLoad { ty, addr, .. } => {
+                    if t(addr) != ptr_ty {
+                        Some("address is not a pointer".into())
+                    } else if ty.is_vector() {
+                        Some("atomic_load does not support vector types".into())
+                    } else {
+                        None
+                    }
                 }
-                InstData::Store { addr, .. } | InstData::AtomicStore { addr, .. } => {
-                    (t(addr) != ptr_ty).then(|| "address is not a pointer".into())
+                InstData::Store { addr, .. } => (t(addr) != ptr_ty).then(|| "address is not a pointer".into()),
+                InstData::AtomicStore { value, addr, .. } => {
+                    if t(addr) != ptr_ty {
+                        Some("address is not a pointer".into())
+                    } else if t(value).is_vector() {
+                        Some("atomic_store does not support vector types".into())
+                    } else {
+                        None
+                    }
                 }
                 InstData::AtomicRmw { ty, addr, value, .. } => {
                     (t(addr) != ptr_ty || t(value) != ty || !ty.is_int()).then(|| "atomic_rmw types".into())
                 }
                 InstData::AtomicCas { ty, addr, expected, replacement, .. } => {
-                    (t(addr) != ptr_ty || t(expected) != ty || t(replacement) != ty).then(|| "atomic_cas types".into())
+                    if t(addr) != ptr_ty || t(expected) != ty || t(replacement) != ty {
+                        Some("atomic_cas types".into())
+                    } else if ty.is_vector() {
+                        Some("atomic_cas does not support vector types".into())
+                    } else {
+                        None
+                    }
                 }
                 InstData::VariadicStart => {
                     if f.sig.variadic_from.map(usize::from) != Some(f.sig.params.len()) {
@@ -492,44 +512,47 @@ pub fn verify_function(f: &Function, decls: Option<&ModuleDecls>) -> Result<(), 
                     }
                 }
                 InstData::Vconst { .. } => (res(0) != Type::V128).then(|| "vconst result must be v128".into()),
-                InstData::Splat { shape, arg } => {
-                    (t(arg) != shape.lane_ty() || res(0) != Type::V128).then(|| "splat operand must be the lane type".into())
-                }
-                InstData::ExtractLane { shape, lane, arg } => (t(arg) != Type::V128
+                InstData::Splat { shape, arg } => (t(arg) != shape.lane_ty() || res(0) != shape.vec_type())
+                    .then(|| format!("splat.{shape} operand must be {} and result {}", shape.lane_ty(), shape.vec_type())),
+                InstData::ExtractLane { shape, lane, arg } => (t(arg) != shape.vec_type()
                     || res(0) != shape.lane_ty()
                     || lane as u32 >= shape.lanes())
                 .then(|| "extractlane types or lane".into()),
-                InstData::InsertLane { shape, lane, args } => (t(args[0]) != Type::V128
+                InstData::InsertLane { shape, lane, args } => (t(args[0]) != shape.vec_type()
                     || t(args[1]) != shape.lane_ty()
-                    || res(0) != Type::V128
+                    || res(0) != shape.vec_type()
                     || lane as u32 >= shape.lanes())
                 .then(|| "insertlane types or lane".into()),
                 InstData::VUnary { op, shape, arg } => {
-                    if t(arg) != Type::V128 || res(0) != Type::V128 {
-                        Some("vector unary operand/result must be v128".into())
+                    let vty = shape.vec_type();
+                    if t(arg) != vty || res(0) != vty {
+                        Some(format!("vector unary operand/result must be {vty}"))
                     } else {
                         check_vunary(op, shape)
                     }
                 }
                 InstData::VBinary { op, shape, args } => {
-                    if t(args[0]) != Type::V128 || t(args[1]) != Type::V128 || res(0) != Type::V128 {
-                        Some("vector binary operands/result must be v128".into())
+                    let vty = shape.vec_type();
+                    if t(args[0]) != vty || t(args[1]) != vty || res(0) != vty {
+                        Some(format!("vector binary operands/result must be {vty}"))
                     } else {
                         check_vbinary(op, shape)
                     }
                 }
-                InstData::VIcmp { shape, args, .. } => (t(args[0]) != Type::V128
-                    || t(args[1]) != Type::V128
-                    || res(0) != Type::V128
-                    || shape.is_float())
-                .then(|| "vicmp needs v128 operands and an integer shape".into()),
-                InstData::VFcmp { shape, args, .. } => (t(args[0]) != Type::V128
-                    || t(args[1]) != Type::V128
-                    || res(0) != Type::V128
-                    || !shape.is_float())
-                .then(|| "vfcmp needs v128 operands and a float shape".into()),
+                InstData::VIcmp { shape, args, .. } => {
+                    let vty = shape.vec_type();
+                    (t(args[0]) != vty || t(args[1]) != vty || res(0) != vty || shape.is_float())
+                        .then(|| format!("vicmp.{shape} needs {vty} operands and an integer shape"))
+                }
+                InstData::VFcmp { shape, args, .. } => {
+                    let vty = shape.vec_type();
+                    (t(args[0]) != vty || t(args[1]) != vty || res(0) != vty || !shape.is_float())
+                        .then(|| format!("vfcmp.{shape} needs {vty} operands and a float shape"))
+                }
                 InstData::VSelect { args } => {
-                    (args.iter().any(|&a| t(a) != Type::V128) || res(0) != Type::V128).then(|| "vselect operands must be v128".into())
+                    let vty = t(args[0]);
+                    (!vty.is_vector() || t(args[1]) != vty || t(args[2]) != vty || res(0) != vty)
+                        .then(|| "vselect operands and result must have the same vector type".into())
                 }
                 InstData::Shuffle { args, idx } => {
                     if t(args[0]) != Type::V128 || t(args[1]) != Type::V128 || res(0) != Type::V128 {
@@ -540,9 +563,8 @@ pub fn verify_function(f: &Function, decls: Option<&ModuleDecls>) -> Result<(), 
                         None
                     }
                 }
-                InstData::VBitmask { arg, .. } => {
-                    (t(arg) != Type::V128 || res(0) != Type::I32).then(|| "vbitmask takes a v128 and gives an i32".into())
-                }
+                InstData::VBitmask { shape, arg } => (t(arg) != shape.vec_type() || res(0) != Type::I32)
+                    .then(|| format!("vbitmask.{shape} takes a {} and gives an i32", shape.vec_type())),
                 InstData::VReduce { op, shape, arg } => {
                     use BinaryOp::*;
                     let ok = if shape.is_float() {
@@ -550,14 +572,21 @@ pub fn verify_function(f: &Function, decls: Option<&ModuleDecls>) -> Result<(), 
                     } else {
                         matches!(op, Iadd | Smin | Smax | Umin | Umax)
                     };
-                    if t(arg) != Type::V128 || res(0) != shape.lane_ty() {
-                        Some("vreduce operand must be v128, result the lane type".into())
+                    let vty = shape.vec_type();
+                    if t(arg) != vty || res(0) != shape.lane_ty() {
+                        Some(format!("vreduce operand must be {vty}, result the lane type"))
                     } else if !ok {
                         Some(format!("vreduce_{} on {shape}", op.name()))
                     } else {
                         None
                     }
                 }
+                InstData::VConcat { args } => (t(args[0]) != Type::V128
+                    || t(args[1]) != Type::V128
+                    || res(0) != Type::V256)
+                .then(|| "vconcat takes two v128 operands and produces v256".into()),
+                InstData::VHalf { arg, .. } => (t(arg) != Type::V256 || res(0) != Type::V128)
+                    .then(|| "vhalf takes a v256 operand and produces v128".into()),
                 InstData::Return { args } => {
                     let a = f.list(args);
                     if a.len() != f.sig.returns.len() {
@@ -594,7 +623,9 @@ fn check_unary(op: UnaryOp, from: Type, to: Type) -> Option<String> {
         FDemote => from.is_float() && to.is_float() && from.bits() > to.bits(),
         Bitcast => {
             from.bits() == to.bits()
-                && (from.is_float() != to.is_float() || (from.is_vector() && to == Type::I128) || (to.is_vector() && from == Type::I128))
+                && (from.is_float() != to.is_float()
+                    || (from == Type::V128 && to == Type::I128)
+                    || (to == Type::V128 && from == Type::I128))
         }
         NonNull => from.is_int() && from == to,
     };
@@ -608,7 +639,7 @@ fn check_vunary(op: UnaryOp, shape: VecShape) -> Option<String> {
         Popcnt => shape == VecShape::I8x16,
         Fneg | Fabs | Sqrt | Floor | Ceil | FTrunc | Nearest | Round => shape.is_float(),
         SToF | UToF => shape.is_float(),
-        FToSSat | FToUSat => matches!(shape, VecShape::I32x4 | VecShape::I64x2),
+        FToSSat | FToUSat => matches!(shape.half(), VecShape::I32x4 | VecShape::I64x2),
         _ => false,
     };
     (!ok).then(|| format!("v{}.{shape} is invalid", op.name()))
@@ -642,17 +673,21 @@ fn result_mismatch(f: &Function, inst: Inst, ptr_ty: Type) -> Option<String> {
         | InstData::AtomicRmw { ty, .. }
         | InstData::AtomicCas { ty, .. } => &[ty],
         InstData::Binary { args, .. } | InstData::Select { args, .. } => &[t(args[0])],
+        InstData::VSelect { args } => &[t(args[0])],
         InstData::Overflow { args, .. } => &[t(args[0]), Type::I8],
         InstData::Icmp { .. } | InstData::Fcmp { .. } => &[Type::I8],
-        InstData::Vconst { .. }
-        | InstData::Splat { .. }
-        | InstData::InsertLane { .. }
-        | InstData::VUnary { .. }
-        | InstData::VBinary { .. }
-        | InstData::VIcmp { .. }
-        | InstData::VFcmp { .. }
-        | InstData::VSelect { .. }
-        | InstData::Shuffle { .. } => &[Type::V128],
+        InstData::Vconst { .. } | InstData::Shuffle { .. } | InstData::VHalf { .. } => &[Type::V128],
+        InstData::VConcat { .. } => &[Type::V256],
+        InstData::Splat { shape, .. }
+        | InstData::InsertLane { shape, .. }
+        | InstData::VUnary { shape, .. }
+        | InstData::VBinary { shape, .. }
+        | InstData::VIcmp { shape, .. }
+        | InstData::VFcmp { shape, .. } => match shape.vec_type() {
+            Type::V128 => &[Type::V128],
+            Type::V256 => &[Type::V256],
+            _ => unreachable!(),
+        },
         InstData::ExtractLane { shape, .. } | InstData::VReduce { shape, .. } => &[shape.lane_ty()],
         InstData::VBitmask { .. } => &[Type::I32],
         InstData::VariadicStart
