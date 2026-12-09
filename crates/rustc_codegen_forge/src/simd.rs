@@ -4553,6 +4553,54 @@ fn codegen_x86_madd52<'tcx>(
     finish_dest(fx, d);
 }
 
+/// AVX-512 `vpternlog{d,q}`: each result bit is bit `(a << 2) | (b << 1) | c`
+/// of the immediate, where `a`, `b` and `c` are that bit of the three
+/// operands. The lane size doesn't matter, so this works on qwords.
+fn codegen_x86_pternlog<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, args: &[Spanned<Operand<'tcx>>], ret: CPlace<'tcx>) {
+    let ptrs: Vec<Pointer> = (0..3)
+        .map(|i| {
+            let v = codegen_operand(fx, &args[i].node);
+            mem(fx, v)
+        })
+        .collect();
+    let imm = codegen_operand(fx, &args[3].node).load_scalar(fx);
+    let known = const_int_operand(fx.bcx.func, imm);
+    let imm = fx.bcx.int_cast(imm, Type::I64, false);
+    let ones = fx.bcx.iconst(Type::I64, -1);
+    let zero = fx.bcx.iconst(Type::I64, 0);
+    let mut out = Vec::new();
+    for q in 0..ret.layout().size.bytes() as i64 / 8 {
+        let [a, b, c] = [0, 1, 2].map(|i| ptrs[i].offset_i64(fx, 8 * q).load(fx, Type::I64, MemFlags::default()));
+        let [na, nb, nc] = [a, b, c].map(|v| fx.bcx.bxor(v, ones));
+        let mut r = zero;
+        for bit in 0..8 {
+            if known.is_some_and(|k| k >> bit & 1 == 0) {
+                continue;
+            }
+            let x = if bit & 4 != 0 { a } else { na };
+            let y = if bit & 2 != 0 { b } else { nb };
+            let z = if bit & 1 != 0 { c } else { nc };
+            let xy = fx.bcx.band(x, y);
+            let mut term = fx.bcx.band(xy, z);
+            if known.is_none() {
+                // MIR can keep the const-generic immediate in a local.
+                let n = fx.bcx.iconst(Type::I64, bit);
+                let set = fx.bcx.ushr(imm, n);
+                let set = fx.bcx.band_imm(set, 1);
+                let select = fx.bcx.isub(zero, set);
+                term = fx.bcx.band(term, select);
+            }
+            r = fx.bcx.bor(r, term);
+        }
+        out.push(r);
+    }
+    let d = dest(fx, ret);
+    for (i, v) in out.into_iter().enumerate() {
+        d.ptr.offset_i64(fx, 8 * i as i64).store(fx, v, MemFlags::default());
+    }
+    finish_dest(fx, d);
+}
+
 fn sha_not(fx: &mut FunctionCx<'_, '_, '_>, v: Value) -> Value {
     let ones = fx.bcx.iconst(Type::I32, -1);
     fx.bcx.bxor(v, ones)
@@ -4911,6 +4959,10 @@ fn codegen_x86_intrinsic_call<'tcx>(
     }
     if let Some(width) = rest.strip_prefix("avx512.vpmadd52h.uq.") {
         codegen_x86_madd52(fx, true, width, args, ret);
+        return;
+    }
+    if rest.starts_with("avx512.pternlog.") {
+        codegen_x86_pternlog(fx, args, ret);
         return;
     }
     if matches!(rest, "pclmulqdq" | "pclmulqdq.256" | "pclmulqdq.512") {
