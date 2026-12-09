@@ -405,7 +405,7 @@ impl V0<'_> {
             }
             b'N' => {
                 let ns = self.next()?;
-                self.path(false)?;
+                self.path(top)?;
                 let (name, dis) = self.ident()?;
                 match ns {
                     b'C' => self.out.push_str(&format!("::{{closure#{dis}}}")),
@@ -743,6 +743,9 @@ mod tests {
         check("_RNCNCNvCs1234_7mycrate3foos_00", "mycrate::foo::{closure#1}::{closure#0}", Some("mycrate"));
         // Generic function: `mycrate::foo::<u8, &str>`.
         check("_RINvCs1234_7mycrate3foohReE", "mycrate::foo::<u8, &str>", Some("mycrate"));
+        // A generic argument keeps its turbofish inside a closure path:
+        // `a::f::<u8>::{closure#0}`.
+        check("_RNCINvCs1234_1a1fhE0", "a::f::<u8>::{closure#0}", Some("a"));
         // Inherent impl: `<mycrate::Foo>::new`, with the impl in mycrate.
         check("_RNvMs_Cs1234_7mycrateNtB4_3Foo3new", "<mycrate::Foo>::new", Some("mycrate"));
         // Trait impl in crate `app`: `<u32 as core::fmt::Debug>::fmt`.
