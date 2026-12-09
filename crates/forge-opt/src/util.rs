@@ -1269,7 +1269,7 @@ pub fn mark_ro_arg_loads(f: &mut Function) -> bool {
             let crate::alias::Base::Val(v) = base else { continue };
             if let Some(&(_, n)) = ro.iter().find(|(p, _)| *p == v)
                 && off >= 0
-                && off + ty.bytes() as i64 <= n
+                && off.checked_add(ty.bytes() as i64).is_some_and(|end| end <= n)
             {
                 *f.inst_mut(i) = InstData::Load { ty, flags: flags.with(want), addr, offset };
                 changed = true;
@@ -1545,5 +1545,54 @@ block2: cold
                 check_refines(&expected, &actual).unwrap_or_else(|e| panic!("seed {seed} ({func}): {e}"));
             }
         }
+    }
+
+    #[test]
+    fn mark_ro_arg_loads_rejects_overflowing_offset() {
+        let m = parse_module(r#"
+func @ro_overflow(i64) -> i64 export {
+  ro_args 0 16
+block0(v0: i64):
+  v1 = load.i64 v0 + 8
+  v2 = iconst.i64 9223372036854775800
+  v3 = iadd v0, v2
+  v4 = load.i64 v3
+  v5 = load.i64 v0 + 12
+  v6 = iadd v1, v4
+  v7 = iadd v6, v5
+  return v7
+}
+"#).unwrap();
+        verify_module(&m).unwrap();
+        let mut f = function(&m, "ro_overflow").clone();
+        assert!(mark_ro_arg_loads(&mut f));
+        assert!(!mark_ro_arg_loads(&mut f));
+        verify_function(&f, Some(&m.decls)).unwrap();
+
+        let loads: Vec<MemFlags> = f
+            .block_insts(f.entry_block().unwrap())
+            .iter()
+            .filter_map(|&i| match *f.inst(i) {
+                InstData::Load { flags, .. } => Some(flags),
+                _ => None,
+            })
+            .collect();
+        let want = MemFlags::READONLY.with(MemFlags::NOTRAP).with(MemFlags::SCOPED);
+        assert_eq!(loads.len(), 3);
+        assert_eq!(loads[0], want, "in-bounds load at offset 8 must be marked");
+        assert!(
+            !loads[1].contains(MemFlags::READONLY)
+                && !loads[1].contains(MemFlags::NOTRAP)
+                && !loads[1].contains(MemFlags::SCOPED),
+            "overflowing load at i64::MAX - 7 must not be marked: {:?}",
+            loads[1]
+        );
+        assert!(
+            !loads[2].contains(MemFlags::READONLY)
+                && !loads[2].contains(MemFlags::NOTRAP)
+                && !loads[2].contains(MemFlags::SCOPED),
+            "out-of-bounds load at offset 12 must not be marked: {:?}",
+            loads[2]
+        );
     }
 }
