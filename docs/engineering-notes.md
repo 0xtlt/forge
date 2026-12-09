@@ -2285,8 +2285,8 @@ one; for x86-64 Darwin with `TARGET=x86_64-apple-darwin`, run under
 Rosetta 2); `regex-syntax`'s test suite (147 tests) gives the same output
 with both backends on these targets. On MSVC,
 `scripts/windows/test-x64.ps1 -Suite Unwind` compares the same programs
-with LLVM at O0-O3, and CI runs it with
-`cargo test -p forge --test e2e_unwind`.
+with LLVM at O0 and O3. CI runs that suite and
+`cargo test --locked -p forge --test e2e_unwind` as separate steps.
 
 How it is built:
 
