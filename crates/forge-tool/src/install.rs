@@ -320,7 +320,9 @@ impl Plan {
                 Some((f, v)) if f.starts_with("--") => (f, Some(v.to_string())),
                 _ => (a.as_str(), None),
             };
-            let mut value = || inline.clone().or_else(|| it.next().cloned());
+            // A following option is not a value: cargo refuses
+            // `--root --force` too, and only `--root=--force` names it.
+            let mut value = || inline.clone().or_else(|| it.next().filter(|v| !v.starts_with('-') || v.as_str() == "-").cloned());
             match flag {
                 "--path" if path.is_none() => path = Some(value()?),
                 "--root" => plan.root = Some(PathBuf::from(value()?)),
@@ -860,6 +862,13 @@ mod tests {
             assert!(p.build.iter().any(|a| a == "--bin=x"));
         }
         assert_eq!(plan("install --path . --profile fast").unwrap().profile, "fast");
+        // A following option is not the value of an option: cargo errors.
+        for cargo_s in ["install --path . --root --force", "install --path . --root -q", "install --path --force"] {
+            assert_eq!(plan(cargo_s), None, "{cargo_s}");
+        }
+        // The `=` form still names a path that starts with `-`.
+        assert_eq!(plan("install --path . --root=--force").unwrap().root.as_deref(), Some(Path::new("--force")));
+        assert_eq!(plan("install --path=-app").unwrap().path, Path::new("-app"));
         for cargo_s in [
             "install ripgrep",
             "install",
