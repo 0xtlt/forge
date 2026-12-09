@@ -12,4 +12,5 @@ fn main() {
     println!("{}", l_i128(-12345678901234567890123456789, 98765432109876543210987654321));
     let k = 10u8;
     println!("{:?}", l_callback(cb, &|p: P2| S3 { a: p.x as u8 + k, b: (p.y * 100.0) as u16, c: k }));
+    println!("{:?}", l_bool_pair(0x1234_5678_9abc_def0));
 }
