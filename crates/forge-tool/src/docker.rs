@@ -344,34 +344,6 @@ fn is_glob(s: &str) -> bool {
     s.contains(['*', '?', '['])
 }
 
-/// A `/`-separated path against a `/`-separated glob, component by
-/// component; a `**` component matches any number of directories. Same
-/// last-star retry as [`wildcard`], one level up.
-fn glob_match(pattern: &[&str], path: &[&str]) -> bool {
-    let (mut p, mut n) = (0, 0);
-    let mut star: Option<(usize, usize)> = None;
-    loop {
-        let matched = match pattern.get(p) {
-            None if n == path.len() => return true,
-            None => false,
-            Some(&"**") => {
-                p += 1;
-                star = Some((p, n));
-                continue;
-            }
-            Some(part) => path.get(n).is_some_and(|c| wildcard(part.as_bytes(), c.as_bytes())),
-        };
-        match star {
-            _ if matched => (p, n) = (p + 1, n + 1),
-            Some((sp, sn)) if sn < path.len() => {
-                star = Some((sp, sn + 1));
-                (p, n) = (sp, sn + 1);
-            }
-            _ => return false,
-        }
-    }
-}
-
 fn components(path: &str) -> Vec<&str> {
     path.split('/').filter(|p| !p.is_empty() && *p != ".").collect()
 }
@@ -428,19 +400,13 @@ fn expand_members(root: &Path, pattern: &str) -> Vec<String> {
     found
 }
 
-/// Whether `[workspace] exclude` leaves `dir` out: a path excludes itself
-/// and what is below it; a glob, the directories it matches and what is
-/// below them.
-fn excluded(exclude: &[String], dir: &str) -> bool {
-    let parts = components(dir);
-    exclude.iter().any(|x| {
-        if is_glob(x) {
-            let pattern = components(x);
-            (1..=parts.len()).any(|n| glob_match(&pattern, &parts[..n]))
-        } else {
-            dir == x || dir.starts_with(&format!("{x}/"))
-        }
-    })
+/// Whether `[workspace] exclude` leaves `dir` out, as Cargo decides it: the
+/// path is below an `exclude` entry, and not below a `members` entry either
+/// (a member named by hand stays, whatever `exclude` says). Cargo reads both
+/// lists as literal paths, so a glob in either is not expanded.
+fn excluded(members: &[String], exclude: &[String], dir: &str) -> bool {
+    let under = |list: &[String]| list.iter().any(|x| x.is_empty() || dir == x || dir.starts_with(&format!("{x}/")));
+    under(exclude) && !under(members)
 }
 
 /// Every `path` of a dependency table (`[dependencies]`, `[target.*.dev-dependencies]`, ...).
@@ -674,19 +640,20 @@ pub fn prepare(manifest: &Path) -> Result<Recipe, String> {
     }
     let mut root_paths = Vec::new();
     if let Some(ws) = root_doc.get("workspace").and_then(|w| w.as_table_like()) {
-        let exclude: Vec<String> = ws
-            .get("exclude")
-            .and_then(|e| e.as_array())
-            .map(|a| a.iter().filter_map(|v| v.as_str()).filter_map(|s| normalize(Path::new(s))).collect())
-            .unwrap_or_default();
-        let members = ws.get("members").and_then(|m| m.as_array());
-        for pattern in members.into_iter().flatten().filter_map(|v| v.as_str()) {
+        let paths = |key: &str| -> Vec<String> {
+            ws.get(key)
+                .and_then(|e| e.as_array())
+                .map(|a| a.iter().filter_map(|v| v.as_str()).filter_map(|s| normalize(Path::new(s))).collect())
+                .unwrap_or_default()
+        };
+        let (member_paths, exclude) = (paths("members"), paths("exclude"));
+        for pattern in ws.get("members").and_then(|m| m.as_array()).into_iter().flatten().filter_map(|v| v.as_str()) {
             for dir in expand_members(root, pattern) {
                 let Some(dir) = normalize(Path::new(&dir)) else {
                     eprintln!("forge docker: warning: member {pattern} is outside the workspace; the recipe leaves it out");
                     continue;
                 };
-                if !excluded(&exclude, &dir) && root.join(&dir).join("Cargo.toml").is_file() {
+                if !excluded(&member_paths, &exclude, &dir) && root.join(&dir).join("Cargo.toml").is_file() {
                     queue.push(dir);
                 }
             }
@@ -2298,6 +2265,7 @@ mod tests {
         let d = Dir::new("globs");
         let (a, b, c, x, t1, t2) = (pkg("a"), pkg("b"), pkg("c"), pkg("x"), pkg("tool1"), pkg("tool9"));
         d.write(&[
+                // Cargo reads `exclude` literally: `crates/legacy/*` is no glob, so it excludes nothing.
             ("Cargo.toml", "[workspace]\nmembers = [\"crates/**\", \"tools/tool[0-5]\"]\nexclude = [\"crates/legacy/*\", \"crates/b\"]\n"),
             ("crates/a/Cargo.toml", &a),
             ("crates/nested/deep/c/Cargo.toml", &c),
@@ -2308,10 +2276,30 @@ mod tests {
         ]);
         let r = prepare(&d.0.join("Cargo.toml")).unwrap();
         let names: BTreeSet<&str> = r.packages.iter().map(|p| p.name.as_str()).collect();
-        assert_eq!(names, BTreeSet::from(["a", "c", "tool1"]));
+        assert_eq!(names, BTreeSet::from(["a", "c", "x", "tool1"]));
         assert!(wildcard(b"[!a-c]x?", b"dxy") && !wildcard(b"[!a-c]x?", b"bxy") && wildcard(b"[ab]*", b"b1"));
-        assert!(glob_match(&["**", "c"], &["crates", "nested", "c"]) && glob_match(&["a", "**"], &["a"]));
-        assert!(!glob_match(&["*"], &["a", "b"]));
+    }
+
+    #[test]
+    fn exclude_is_literal_and_a_listed_member_stays() {
+        let pkg = |name: &str| format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\n");
+        let d = Dir::new("exclude-literal");
+        d.write(&[
+            // `crates/b*` is no glob to Cargo, and the hand-listed `crates/a`
+            // is a member although `exclude` names it.
+            ("Cargo.toml", "[workspace]\nmembers = [\"crates/*\", \"crates/a\"]\nexclude = [\"crates/a\", \"crates/b*\"]\n"),
+            ("crates/a/Cargo.toml", &pkg("a")),
+            ("crates/a/src/lib.rs", ""),
+            ("crates/b/Cargo.toml", &pkg("b")),
+            ("crates/b/src/lib.rs", ""),
+            ("crates/bb/Cargo.toml", &pkg("bb")),
+            ("crates/bb/src/lib.rs", ""),
+        ]);
+        let names = |r: &Recipe| -> Vec<String> { r.packages.iter().map(|p| p.name.clone()).collect() };
+        assert_eq!(names(&prepare(&d.0.join("Cargo.toml")).unwrap()), ["a", "b", "bb"]);
+        // Without the hand-listed member, `crates/a` is excluded.
+        d.write(&[("Cargo.toml", "[workspace]\nmembers = [\"crates/*\"]\nexclude = [\"crates/a\", \"crates/b*\"]\n")]);
+        assert_eq!(names(&prepare(&d.0.join("Cargo.toml")).unwrap()), ["b", "bb"]);
     }
 
     #[test]
@@ -2409,14 +2397,6 @@ mod tests {
         }
     }
 
-    fn glob_reference(pattern: &[&str], path: &[&str]) -> bool {
-        match pattern.split_first() {
-            None => path.is_empty(),
-            Some((&"**", rest)) => (0..=path.len()).any(|skip| glob_reference(rest, &path[skip..])),
-            Some((p, rest)) => path.split_first().is_some_and(|(n, tail)| wildcard_reference(p.as_bytes(), n.as_bytes()) && glob_reference(rest, tail)),
-        }
-    }
-
     #[test]
     fn globs_match_like_the_recursive_matcher() {
         let mut rng = crate::fuzz::Rng::new(0x610b);
@@ -2426,11 +2406,6 @@ mod tests {
             let p = word(&mut rng, 9, alphabet);
             let n = word(&mut rng, 7, b"ab[]-");
             assert_eq!(wildcard(p.as_bytes(), n.as_bytes()), wildcard_reference(p.as_bytes(), n.as_bytes()), "{p:?} {n:?}");
-            let gp = word(&mut rng, 12, b"a*/");
-            let gn = word(&mut rng, 10, b"ab/");
-            let gp = gp.replace("**", "/**/");
-            let (gp, gn) = (components(&gp), components(&gn));
-            assert_eq!(glob_match(&gp, &gn), glob_reference(&gp, &gn), "{gp:?} {gn:?}");
         }
     }
 
@@ -2442,10 +2417,6 @@ mod tests {
         let pattern = "*a".repeat(5_000) + "b";
         assert!(!wildcard(pattern.as_bytes(), name.as_bytes()));
         assert!(wildcard(&b"*".repeat(1 << 20), b"x"));
-        let comps: Vec<&str> = std::iter::repeat_n("a", 10_000).collect();
-        let mut pat: Vec<&str> = std::iter::repeat_n("**", 5_000).collect();
-        pat.push("b");
-        assert!(!glob_match(&pat, &comps));
     }
 
     #[cfg(unix)]
