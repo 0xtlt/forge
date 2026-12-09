@@ -606,8 +606,10 @@ pub fn referenced_names(src: &str, into: &mut HashMap<String, usize>) {
         }
         i
     };
+    // A line break ends the lookback: a `.` ending the previous line
+    // (`//! Keys.`) is not a method access.
     let back_ws = |mut i: usize| {
-        while i > 0 && b[i - 1].is_ascii_whitespace() {
+        while i > 0 && matches!(b[i - 1], b' ' | b'\t' | b'\r') {
             i -= 1;
         }
         i
@@ -639,7 +641,10 @@ pub fn referenced_names(src: &str, into: &mut HashMap<String, usize>) {
         // (Not a turbofish `f::<T>`, a method `.f::<T>`, or a keyword.)
         if b.get(after..after + 2) == Some(b"::") && b.get(skip_ws(after + 2)) != Some(&b'<') && !KEYWORDS.contains(&word) {
             let before = back_ws(i);
-            let root = if before >= 1 && b[before - 1] == b'.' {
+            // `..` is a range (`0..num_cpus::get()`), not a field access.
+            let root = if before >= 2 && b[before - 1] == b'.' && b[before - 2] == b'.' {
+                true
+            } else if before >= 1 && b[before - 1] == b'.' {
                 false
             } else if before >= 2 && &b[before - 2..before] == b"::" {
                 let p = back_ws(before - 2);
@@ -1451,6 +1456,17 @@ async fn main() {
 }
 "#;
         assert_eq!(names(src), set(&["anyhow", "humantime_serde", "itertools", "libc", "log", "once_cell", "rand", "regex", "serde", "std", "tokio"]));
+    }
+
+    #[test]
+    fn a_path_after_a_line_break_or_a_range_is_a_root() {
+        // A doc sentence ends with `.` on its own line: `bitflags` is a crate
+        // root, not a method of `Keys`.
+        assert_eq!(names("//! Keys.\n\nbitflags::bitflags! {}\n"), set(&["bitflags"]));
+        // `0..num_cpus::get()` is a range, not a field access.
+        assert_eq!(names("for _ in 0..num_cpus::get() {}\n"), set(&["num_cpus"]));
+        // A single `.` is still a method access.
+        assert_eq!(names("foo.bar::baz();\n"), set(&[]));
     }
 
     #[test]
