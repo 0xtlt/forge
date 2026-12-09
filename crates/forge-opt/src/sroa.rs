@@ -573,10 +573,14 @@ fn expand_memops(f: &mut Function, an: &Analysis) -> bool {
                                 return;
                             }
                             for acc in &su.accesses {
+                                // Both offsets are exact modulo the address
+                                // width (see `analyze`): their difference, the
+                                // access's position in the copy, is too.
+                                let rel = acc.off.wrapping_sub(o);
                                 if acc.ty.is_vector() && kind != MemOpKind::Set {
-                                    vecs.push((acc.off - o, acc.ty));
+                                    vecs.push((rel, acc.ty));
                                 }
-                                for p in [acc.off - o, acc.off + acc.ty.bytes() as i64 - o] {
+                                for p in [rel, rel.wrapping_add(acc.ty.bytes() as i64)] {
                                     if p > 0 && p < len as i64 {
                                         cuts.push(p);
                                     }
