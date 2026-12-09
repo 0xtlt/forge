@@ -4344,3 +4344,30 @@ fn v256_functions_return_unsupported() {
     let err = lower_sig(&Signature::new(&[Type::V256], &[])).unwrap_err();
     assert!(matches!(err, forge_codegen::CodegenError::Unsupported(_)));
 }
+
+#[test]
+fn runtime_vector_reductions_wrap_at_the_lane_width() {
+    // A reduction is defined at the lane type (`forge_interp::eval::vreduce`
+    // folds with it), so the i32 sum of i8/i16 lanes wraps: 16 lanes of 127
+    // are 0xF0 as an i8, not 0x7F0.
+    let ir = r#"
+func @reduce_i8(i8) -> i8 export {
+block0(x: i8):
+  v = splat.i8x16 x
+  r = vreduce_iadd.i8x16 v
+  return r
+}
+func @reduce_i16(i16) -> i16 export {
+block0(x: i16):
+  v = splat.i16x8 x
+  r = vreduce_iadd.i16x8 v
+  return r
+}
+"#;
+    run_in_node("reduce-wrap", ir, r#"
+        assert.equal(e.reduce_i8(127), 240);
+        assert.equal(e.reduce_i8(1), 16);
+        assert.equal(e.reduce_i16(32767), 65528);
+        assert.equal(e.reduce_i16(1), 8);
+    "#);
+}

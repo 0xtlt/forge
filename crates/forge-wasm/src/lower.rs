@@ -6673,6 +6673,19 @@ impl<'a> LowerCx<'a> {
                 _ => return Err(CodegenError::Unsupported(format!("vreduce {bop:?} on {shape}"))),
             }
         }
+        // A reduction is defined at the lane type (the result is a lane), so
+        // the i32 sum of i8 or i16 lanes wraps; mask it back to the lane width.
+        match shape {
+            VecShape::I8x16 => {
+                self.emit_i32_const(0xff);
+                self.emit_op(op::I32_AND);
+            }
+            VecShape::I16x8 => {
+                self.emit_i32_const(0xffff);
+                self.emit_op(op::I32_AND);
+            }
+            _ => {}
+        }
         self.emit_local_set(dst.lo);
         Ok(())
     }
