@@ -68,6 +68,14 @@
 ///   `__forge_x86_sha256rnds2(v128, v128, v128) -> v128`: SHA-NI instructions.
 /// * `__forge_x86_crc32_{8,16,32}(i32, i{8,16,32}) -> i32`,
 ///   `__forge_x86_crc32_64(i64, i64) -> i64`: SSE4.2 CRC-32C accumulation.
+/// * `__forge_x86_{bextr,bzhi,pdep,pext}_{32,64}(i{32,64}, i{32,64}) -> i{32,64}`:
+///   BMI1/BMI2 three-operand bit manipulation instructions.
+/// * `__forge_x86_{psignb,psignw,psignd,pmaddubsw,pmulhrsw,packusdw}(v128, v128) -> v128`:
+///   SSSE3/SSE4.1 two-operand packed integer instructions.
+/// * `__forge_x86_round{ps,pd}_<imm>(v128) -> v128`,
+///   `__forge_x86_round{ss,sd}_<imm>(v128, v128) -> v128`,
+///   `__forge_x86_{insertps,dpps,dppd,mpsadbw}_<imm>(v128, v128) -> v128`,
+///   `__forge_x86_phminposuw(v128) -> v128`: SSE4.1 immediate and unary instructions.
 pub const X86_INTRINSIC_PREFIX: &str = "__forge_x86_";
 
 /// Calls to imports with this prefix are inline `asm!` blocks emitted in place ([`asm`]).

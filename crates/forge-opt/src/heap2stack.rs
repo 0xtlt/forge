@@ -368,8 +368,12 @@ fn try_one(f: &mut Function, cx: &PassCtx, us: &Users, incoming: &mut crate::uti
         match *f.inst(i) {
             InstData::Unary { op: UnaryOp::NonNull, .. } | InstData::Binary { op: BinaryOp::Iadd, .. } => {}
             InstData::Load { ty, addr, offset, .. } => {
-                let Some(o) = off_of(f, addr) else { return false };
-                if !in_bounds(o + offset as i64, ty.bytes() as u64) {
+                // A derived offset can be near i64::MAX: a sum that does not
+                // fit is outside every allocation, but must not wrap.
+                let Some(o) = off_of(f, addr).and_then(|o| o.checked_add(offset as i64)) else {
+                    return false;
+                };
+                if !in_bounds(o, ty.bytes() as u64) {
                     return false;
                 }
                 read = true;
@@ -378,8 +382,10 @@ fn try_one(f: &mut Function, cx: &PassCtx, us: &Users, incoming: &mut crate::uti
                 if in_set(f, value) {
                     return false;
                 }
-                let Some(o) = off_of(f, addr) else { return false };
-                if !in_bounds(o + offset as i64, f.value_type(value).bytes() as u64) {
+                let Some(o) = off_of(f, addr).and_then(|o| o.checked_add(offset as i64)) else {
+                    return false;
+                };
+                if !in_bounds(o, f.value_type(value).bytes() as u64) {
                     return false;
                 }
                 writes.push((b, i));

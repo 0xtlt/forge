@@ -231,7 +231,7 @@ fn repo_local_and_parent_dot_forge_config_are_completely_ignored() {
 #[cfg(unix)]
 #[test]
 fn untrusted_forge_home_config_is_refused_with_warning() {
-    use std::os::unix::fs::{PermissionsExt, symlink};
+    use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 
     let tmp = TempDir::new("untrusted");
     let home = tmp.path().join("forge-home");
@@ -243,9 +243,18 @@ fn untrusted_forge_home_config_is_refused_with_warning() {
     let cfg = home.join("config.toml");
     let content = format!("[store]\npath = \"{}\"\n", evil_store.display());
 
-    // World-writable (0666) and group-writable (0664) configs are ignored with a warning.
-    for mode in [0o666, 0o664] {
+    // World-writable (0666) configs, and group-writable (0664) ones in a
+    // group other users can be in (a supplementary group of the user), are
+    // ignored with a warning.
+    fs::write(&cfg, &content).unwrap();
+    let primary = fs::metadata(&cfg).unwrap().gid();
+    let id = |flag| String::from_utf8(Command::new("id").arg(flag).output().unwrap().stdout).unwrap();
+    let shared = id("-G").split_whitespace().filter_map(|g| g.parse::<u32>().ok()).find(|&g| g != primary && g != 0);
+    let mut cases = vec![(0o666, primary)];
+    cases.extend(shared.map(|gid| (0o664, gid)));
+    for (mode, gid) in cases {
         fs::write(&cfg, &content).unwrap();
+        std::os::unix::fs::chown(&cfg, None, Some(gid)).unwrap();
         fs::set_permissions(&cfg, fs::Permissions::from_mode(mode)).unwrap();
         let out = run_forge(&home, &repo, &["store", "path"], &[]);
         assert!(out.status.success(), "{}", combined(&out));
@@ -259,6 +268,7 @@ fn untrusted_forge_home_config_is_refused_with_warning() {
     }
 
     // Hardlinked config.toml (nlink != 1) is refused even when mode is 0600.
+    std::os::unix::fs::chown(&cfg, None, Some(primary)).unwrap();
     fs::set_permissions(&cfg, fs::Permissions::from_mode(0o600)).unwrap();
     let hardlink = tmp.path().join("hardlink.toml");
     fs::hard_link(&cfg, &hardlink).unwrap();
@@ -501,4 +511,257 @@ fn exdev_session_note_printed_once_by_front_and_suppressed_by_quiet() {
     let noop = run_forge(&home, &repo, &["build", "--llvm"], &noop_env);
     assert!(noop.status.success(), "{}", combined(&noop));
     assert!(!String::from_utf8_lossy(&noop.stderr).contains("different filesystems"));
+}
+
+/// A unit of `len` bytes, named by `n`, as old as `age_secs`.
+fn seed_sized_unit(store_root: &Path, n: u8, len: usize, age_secs: u64) -> PathBuf {
+    let v2 = store_root.join("v2");
+    let sha = format!("{n:02x}").repeat(32);
+    let blob = v2.join("blobs").join(&sha[..2]).join(&sha);
+    fs::create_dir_all(blob.parent().unwrap()).unwrap();
+    fs::write(&blob, vec![n; len]).unwrap();
+    let k1 = format!("{:02x}", n.wrapping_add(1)).repeat(32);
+    let unit = v2.join("units").join(&k1[..2]).join(&k1);
+    fs::create_dir_all(&unit).unwrap();
+    let manifest = unit.join("b".repeat(64));
+    fs::write(
+        &manifest,
+        format!("forge-manifest\t2\ncrate\tdemo{n}\ncreated\t0\nms\t1\nout\t{sha}\t{len}\t0\tlibdemo{n}.rlib\nstderr\t{DIGEST}\nstdout\t\nend\n"),
+    )
+    .unwrap();
+    let when = std::time::SystemTime::now() - std::time::Duration::from_secs(age_secs);
+    fs::File::options().write(true).open(&manifest).unwrap().set_modified(when).unwrap();
+    manifest
+}
+
+#[test]
+fn manual_gc_uses_the_configured_max_size_unless_given_one() {
+    let tmp = TempDir::new("manual-gc-max-size");
+    let home = tmp.path().join("forge-home");
+    let store = home.join("store");
+    let set = run_forge(&home, tmp.path(), &["store", "config", "set", "--max-size", "20K"], &[]);
+    assert!(set.status.success(), "{}", combined(&set));
+    seed_unit(&store);
+    let older = seed_sized_unit(&store, 0x22, 16_000, 4 * 3600);
+    let old = seed_sized_unit(&store, 0x11, 16_000, 3 * 3600);
+    let newest = seed_sized_unit(&store, 0x33, 16_000, 60);
+    let gc = |args: &[&str]| {
+        let out = run_forge(&home, tmp.path(), &[&["store", "gc"], args].concat(), &[]);
+        assert!(out.status.success(), "{args:?}: {}", combined(&out));
+    };
+
+    // A larger `--max-size` overrides the configured 20 kB: nothing goes.
+    gc(&["--max-size=100K"]);
+    assert!(older.exists() && old.exists() && newest.exists());
+    // Without it, `store.max_size` applies: the least recently used go.
+    gc(&[]);
+    assert!(!older.exists() && !old.exists() && newest.exists());
+    // A smaller one overrides it the other way, in either spelling.
+    gc(&["--max-size", "10K"]);
+    assert!(!newest.exists());
+    let bad = run_forge(&home, tmp.path(), &["store", "gc", "--max-size=lots"], &[]);
+    assert_eq!(bad.status.code(), Some(2), "{}", combined(&bad));
+}
+
+/// A `rustc` and a `cargo` whose build compiled (and stored) one unit, as
+/// the wrapper logs it.
+#[cfg(unix)]
+fn fake_toolchain(dir: &Path) -> (PathBuf, PathBuf) {
+    use std::os::unix::fs::PermissionsExt;
+
+    let fake_rustc = dir.join("fake-rustc");
+    let fake_cargo = dir.join("fake-cargo");
+    fs::write(
+        &fake_rustc,
+        "#!/bin/sh\nprintf 'rustc 1.102.0-nightly (deadbeef)\\ncommit-hash: deadbeef\\nhost: aarch64-apple-darwin\\nrelease: 1.102.0-nightly\\n'\n",
+    )
+    .unwrap();
+    fs::write(
+        &fake_cargo,
+        "#!/bin/sh\nif [ \"$1\" = \"-vV\" ]; then echo 'cargo 1.102.0-nightly (deadbeef)'; exit 0; fi\n\
+         [ -n \"$__FORGE_SESSION\" ] && printf 'miss\\tdemo\\t16000\\t5\\tstored\\n' >> \"$__FORGE_SESSION\"\n\
+         exit 0\n",
+    )
+    .unwrap();
+    for script in [&fake_rustc, &fake_cargo] {
+        fs::set_permissions(script, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    (fake_rustc, fake_cargo)
+}
+
+/// Records that the last automatic collection of the store started `at`.
+#[cfg(unix)]
+fn auto_gc_started(store_root: &Path, at: std::time::SystemTime) {
+    fs::File::options().write(true).open(store_root.join("v2/gc.auto")).unwrap().set_modified(at).unwrap();
+}
+
+#[cfg(unix)]
+fn wait_for(what: &str, done: impl Fn() -> bool) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while !done() {
+        assert!(std::time::Instant::now() < deadline, "timed out waiting for {what}");
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+
+/// The bytes of the store's units and files.
+#[cfg(unix)]
+fn store_bytes(store_root: &Path) -> u64 {
+    let tree = |dir: &str| -> u64 {
+        fs::read_dir(store_root.join("v2").join(dir))
+            .unwrap()
+            .flat_map(|shard| fs::read_dir(shard.unwrap().path()).unwrap())
+            .map(|entry| entry.unwrap().path())
+            .map(|path| if path.is_dir() { fs::read_dir(&path).unwrap().map(|m| m.unwrap().metadata().unwrap().len()).sum() } else { fs::metadata(&path).unwrap().len() })
+            .sum()
+    };
+    tree("units") + tree("blobs")
+}
+
+#[cfg(unix)]
+#[test]
+fn max_size_is_configured_and_enforced_in_the_background_after_builds() {
+    let tmp = TempDir::new("max-size");
+    let home = tmp.path().join("forge-home");
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(&repo).unwrap();
+    let store = home.join("store");
+
+    for bad in ["0", "lots", "-1G"] {
+        let out = run_forge(&home, &repo, &["store", "config", "set", "--max-size", bad], &[]);
+        assert_eq!(out.status.code(), Some(2), "{bad}: {}", combined(&out));
+    }
+    let set = run_forge(&home, &repo, &["store", "config", "set", "--max-size=20K"], &[]);
+    assert!(set.status.success(), "{}", combined(&set));
+    assert!(fs::read_to_string(home.join("config.toml")).unwrap().contains("max_size = \"20K\""));
+    // Setting the store path keeps the limit.
+    let path = run_forge(&home, &repo, &["store", "config", "set", store.to_str().unwrap()], &[]);
+    assert!(path.status.success(), "{}", combined(&path));
+    let config = fs::read_to_string(home.join("config.toml")).unwrap();
+    assert!(config.contains("max_size = \"20K\"") && config.contains("path = "), "{config}");
+    let status = run_forge(&home, &repo, &["store", "status"], &[]);
+    assert!(String::from_utf8_lossy(&status.stdout).contains("max size         20.0 kB"), "{}", combined(&status));
+
+    // 3 units of 16 kB: the two least recently used have to go.
+    seed_unit(&store);
+    let old = seed_sized_unit(&store, 0x11, 16_000, 3 * 3600);
+    let older = seed_sized_unit(&store, 0x22, 16_000, 4 * 3600);
+    let newest = seed_sized_unit(&store, 0x33, 16_000, 60);
+
+    let (fake_rustc, fake_cargo) = fake_toolchain(tmp.path());
+    let env = [("FORGE_RUSTC", fake_rustc.to_str().unwrap()), ("FORGE_CARGO", fake_cargo.to_str().unwrap())];
+
+    // A collection (or a unit being stored) holds the lock: neither the
+    // build nor its background collection waits for it.
+    let lock = fs::File::options().read(true).write(true).create(true).truncate(false).open(store.join("v2/gc.lock")).unwrap();
+    lock.lock().unwrap();
+    let started = std::time::Instant::now();
+    let auto = run_forge(&home, &repo, &["store", "gc", "--auto"], &[]);
+    assert!(auto.status.success(), "{}", combined(&auto));
+    let build = run_forge(&home, &repo, &["build", "--llvm"], &env);
+    assert!(build.status.success(), "{}", combined(&build));
+    assert!(started.elapsed() < std::time::Duration::from_secs(20), "waited {:?} for the store's lock", started.elapsed());
+    assert!(old.exists() && older.exists() && newest.exists(), "collected while the lock was held");
+    lock.unlock().unwrap();
+
+    // Once nothing holds it, the build's collection brings the store under
+    // 20 kB. (Due at once: the background collection of the build above
+    // may have started meanwhile, and leave on the lock just released.)
+    auto_gc_started(&store, std::time::UNIX_EPOCH);
+    let build = run_forge(&home, &repo, &["build", "--llvm"], &env);
+    assert!(build.status.success(), "{}", combined(&build));
+    wait_for("the collection after the build", || !old.exists() && !older.exists());
+    assert!(newest.exists(), "the most recently used unit must stay");
+    let blobs: u64 = fs::read_dir(store.join("v2/blobs"))
+        .unwrap()
+        .flat_map(|shard| fs::read_dir(shard.unwrap().path()).unwrap())
+        .map(|blob| blob.unwrap().metadata().unwrap().len())
+        .sum();
+    assert!(blobs <= 20_000, "{blobs} bytes of files left");
+
+    let unset = run_forge(&home, &repo, &["store", "config", "unset", "--max-size"], &[]);
+    assert!(unset.status.success(), "{}", combined(&unset));
+    let config = fs::read_to_string(home.join("config.toml")).unwrap();
+    assert!(!config.contains("max_size") && config.contains("path = "), "{config}");
+}
+
+/// `forge build && forge test` with the store over `store.max_size`: the
+/// first build's collection leaves it at 90%, so what the second command
+/// stores stays, and for `AUTO_GC_INTERVAL` no build collects again, even
+/// over the limit. After that, the next build does.
+#[cfg(unix)]
+#[test]
+fn back_to_back_builds_keep_their_units_below_max_size() {
+    let tmp = TempDir::new("max-size-back-to-back");
+    let home = tmp.path().join("forge-home");
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(&repo).unwrap();
+    let store = home.join("store");
+    let set = run_forge(&home, &repo, &["store", "config", "set", "--max-size", "100K"], &[]);
+    assert!(set.status.success(), "{}", combined(&set));
+    // 12 units of 10 kB, the first the least recently used.
+    let units: Vec<PathBuf> = (0..12u8).map(|n| seed_sized_unit(&store, 0x40 + n, 10_000, 3600 * (24 - u64::from(n)))).collect();
+    assert!(store_bytes(&store) > 100_000);
+    let (fake_rustc, fake_cargo) = fake_toolchain(tmp.path());
+    let env = [("FORGE_RUSTC", fake_rustc.to_str().unwrap()), ("FORGE_CARGO", fake_cargo.to_str().unwrap())];
+    let build = || {
+        let out = run_forge(&home, &repo, &["build", "--llvm"], &env);
+        assert!(out.status.success(), "{}", combined(&out));
+    };
+    let gc_done = || {
+        // Its lock is free once it is.
+        let lock = fs::File::options().read(true).write(true).open(store.join("v2/gc.lock")).unwrap();
+        lock.lock().unwrap();
+    };
+
+    // `forge build`: its collection takes the store to 90 kB, not 100.
+    build();
+    wait_for("the collection after `forge build`", || store_bytes(&store) <= 90_000);
+    gc_done();
+    let kept = units.iter().position(|unit| unit.exists()).unwrap();
+    assert!(units[kept..].iter().all(|unit| unit.exists()), "evicted out of LRU order");
+    assert!(store_bytes(&store) > 80_000, "collected more than to 90%: {} bytes left", store_bytes(&store));
+
+    // `forge test` right after stores a unit of 9 kB: it fits, and stays.
+    let tested = seed_sized_unit(&store, 0x60, 9_000, 0);
+    assert!(store_bytes(&store) <= 100_000);
+    build();
+    // Within the interval, no build or `gc --auto` walks or collects the
+    // store, even over its limit.
+    let large = seed_sized_unit(&store, 0x61, 30_000, 0);
+    build();
+    let auto = run_forge(&home, &repo, &["store", "gc", "--auto"], &[]);
+    assert!(auto.status.success(), "{}", combined(&auto));
+    assert!(units[kept..].iter().chain([&tested, &large]).all(|unit| unit.exists()));
+
+    // Once the interval is over, the next build collects it to 90% again.
+    auto_gc_started(&store, std::time::SystemTime::now() - std::time::Duration::from_secs(6 * 60));
+    build();
+    wait_for("the collection once the interval is over", || store_bytes(&store) <= 90_000);
+    assert!(tested.exists() && large.exists(), "the most recently used units must stay");
+}
+
+/// The C/C++ object cache keeps its own `v2/gc.auto`: a build starts the
+/// collection when the cache is due, even though the store is not.
+#[cfg(unix)]
+#[test]
+fn a_build_collects_the_object_cache_when_only_it_is_due() {
+    let tmp = TempDir::new("max-size-object-cache");
+    let home = tmp.path().join("forge-home");
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(&repo).unwrap();
+    let set = run_forge(&home, &repo, &["store", "config", "set", "--max-size", "20K"], &[]);
+    assert!(set.status.success(), "{}", combined(&set));
+    let store = home.join("store");
+    seed_unit(&store);
+    fs::write(store.join("v2/gc.auto"), "").unwrap();
+    let cache = home.join("native-cache");
+    let old = seed_sized_unit(&cache, 0x11, 16_000, 3 * 3600);
+    let newest = seed_sized_unit(&cache, 0x33, 16_000, 60);
+    let (fake_rustc, fake_cargo) = fake_toolchain(tmp.path());
+    let env = [("FORGE_RUSTC", fake_rustc.to_str().unwrap()), ("FORGE_CARGO", fake_cargo.to_str().unwrap())];
+    let build = run_forge(&home, &repo, &["build", "--llvm"], &env);
+    assert!(build.status.success(), "{}", combined(&build));
+    wait_for("the object cache's collection", || !old.exists());
+    assert!(newest.exists());
 }

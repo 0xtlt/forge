@@ -42,6 +42,16 @@ pub fn check_decls(d: &ModuleDecls) -> Result<(), String> {
     if let Some(name) = d.funcs.iter().map(|f| &f.name).chain(d.datas.iter().map(|d| &d.name)).find(|n| n.contains('\0')) {
         return Err(format!("symbol name {name:?} contains a NUL byte"));
     }
+    for func in &d.funcs {
+        if func.align != 0 && (!func.align.is_power_of_two() || func.align > (1 << 29)) {
+            return Err(format!("@{}: function alignment {} is not a power of two up to 2^29", func.name, func.align));
+        }
+        if let Some(tf) = &func.target_features
+            && let Some(bad) = tf.as_slice().iter().find(|name| !TargetFeatures::is_valid_name(name))
+        {
+            return Err(format!("@{}: invalid target feature {bad:?}", func.name));
+        }
+    }
     if d.debug.as_ref().is_some_and(|dbg| dbg.funcs.iter().any(|f| f.func.index() >= nf)) {
         return Err("debug function out of range".into());
     }
@@ -449,6 +459,16 @@ pub fn verify_function(f: &Function, decls: Option<&ModuleDecls>) -> Result<(), 
                     let last_call = insts.iter().rposition(|&i| f.inst(i).is_call());
                     if last_call.is_some_and(|p| p + 2 != insts.len()) {
                         Some("instructions between the invoking call and its invoke".into())
+                    } else if let Some(p) = last_call {
+                        // The unwind edge leaves at the call: a value computed
+                        // after it (the call's own results too) never runs
+                        // when the call unwinds, so the pad cannot take it.
+                        f.list(unwind.args)
+                            .iter()
+                            .map(|&a| f.resolve(a))
+                            .find(|&a| !available(a, b, p as u32))
+                            .map(|a| format!("unwind argument {a} is not available before the invoking call"))
+                            .or_else(|| check_bc(normal).err().or_else(|| check_bc(unwind).err()))
                     } else {
                         check_bc(normal).err().or_else(|| check_bc(unwind).err())
                     }
@@ -683,6 +703,26 @@ fn check_call(f: &Function, sig: &Signature, args: &[Value], inst: Inst) -> Opti
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unwind_arguments_must_be_available_before_the_invoking_call() {
+        let parse = |body: &str| {
+            let src = format!("unwind\ndecl @g() -> i64 import\nfunc @f() export {{\nblock0:\n{body}}}\n");
+            let m = crate::parse::parse_module(&src).unwrap_or_else(|e| panic!("{e}\n{src}"));
+            m.bodies.into_iter().flatten().next().unwrap()
+        };
+        let message = |f: &Function| verify_function(f, None).unwrap_err().msg;
+        // A value computed before the call is available on both edges.
+        let good = parse(
+            " v0 = iconst.i64 1\n v1 = call @g()\n invoke block1, unwind block2(v0)\nblock1:\n return\nblock2(v2: i64): cold\n v3 = landingpad\n return\n",
+        );
+        verify_function(&good, None).unwrap();
+        // The call's own result is only there when it returns.
+        let bad = parse(
+            " v0 = call @g()\n invoke block1, unwind block2(v0)\nblock1:\n return\nblock2(v1: i64): cold\n v2 = landingpad\n return\n",
+        );
+        assert!(message(&bad).contains("unwind argument"), "{}", message(&bad));
+    }
 
     #[test]
     fn a_single_block_is_checked_by_position() {

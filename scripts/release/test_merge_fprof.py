@@ -95,6 +95,25 @@ class MergeFprofTests(unittest.TestCase):
             rc = merge_fprof.main(["merge-fprof.py", str(root), str(root / "merged.fprof")])
             self.assertEqual(rc, 1)
 
+    def test_collects_profiles_from_subdirectories_like_the_loader(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            top = root / "top.fprof"
+            nested = root / "nested" / "deep" / "nested.fprof"
+            nested.parent.mkdir(parents=True)
+            top.write_bytes(make_fprof([(b"top_fn", 1, 1, [1])]))
+            nested.write_bytes(make_fprof([(b"nested_fn", 2, 1, [2])]))
+            (root / "nested" / "notes.txt").write_text("not a profile")
+            self.assertEqual(sorted(merge_fprof.collect_inputs(root)), sorted([top, nested]))
+
+    def test_rejects_temporary_profiles_in_subdirectories(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "nested").mkdir()
+            (root / "nested" / ".tmp-partial").write_bytes(b"x")
+            with self.assertRaisesRegex(ValueError, "incomplete temporary"):
+                merge_fprof.collect_inputs(root)
+
 
 if __name__ == "__main__":
     unittest.main()

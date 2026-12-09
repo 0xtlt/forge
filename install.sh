@@ -168,13 +168,14 @@ The download is corrupt or has been tampered with. Nothing was installed."
     if [ -n "$TOOLCHAIN" ]; then
         if command -v rustup >/dev/null 2>&1; then
             say "installing the $TOOLCHAIN toolchain the backend needs (rustup)"
+            # clippy and rustfmt: `forge clippy` and `forge fmt` run them.
             case "$TOOLCHAIN" in
                 *nightly*)
-                    rustup toolchain install "$TOOLCHAIN" --profile minimal --component rustc-dev --component llvm-tools --component rust-src >&2 \
+                    rustup toolchain install "$TOOLCHAIN" --profile minimal --component rustc-dev --component llvm-tools --component rust-src --component clippy --component rustfmt >&2 \
                         || say "warning: rustup could not install $TOOLCHAIN"
                     ;;
                 *)
-                    rustup toolchain install "$TOOLCHAIN" --profile minimal --component llvm-tools >&2 \
+                    rustup toolchain install "$TOOLCHAIN" --profile minimal --component llvm-tools --component clippy --component rustfmt >&2 \
                         || say "warning: rustup could not install $TOOLCHAIN"
                     ;;
             esac

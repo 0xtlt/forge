@@ -1,0 +1,93 @@
+name: Rustc & Stdlib Test Suites
+
+on:
+  schedule:
+    - cron: "0 4 * * 0"
+  workflow_dispatch:
+    inputs:
+      suite:
+        description: Suite to run
+        required: false
+        type: choice
+        default: all
+        options:
+          - all
+          - core
+          - alloc
+          - std
+          - ui
+      ui_mode:
+        description: Linking mode for tests/ui
+        required: false
+        type: choice
+        default: both
+        options:
+          - both
+          - default
+          - static
+
+permissions:
+  contents: read
+
+concurrency:
+  group: rustc-tests-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  RUST_BACKTRACE: "1"
+
+jobs:
+  rustc-tests:
+    name: official rustc suites (x86_64-unknown-linux-gnu)
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/setup-toolchain
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: cargo-registry-rustc-tests-${{ hashFiles('Cargo.lock') }}
+          restore-keys: cargo-registry-rustc-tests-
+
+      - name: Ensure clang is available for Linux global_asm!
+        run: |
+          if ! command -v clang >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends clang
+          fi
+          clang --version | head -n 1
+
+      - name: Build release rustc_codegen_forge
+        run: cargo build --release --locked -p rustc_codegen_forge --target-dir target-plugin
+
+      - name: Run official rustc and stdlib test suites
+        env:
+          SUITE: ${{ inputs.suite || 'all' }}
+          UI_MODE: ${{ inputs.ui_mode || 'both' }}
+          PLUGIN: ${{ github.workspace }}/target-plugin/release/librustc_codegen_forge.so
+        run: |
+          set -eu
+          tests/run_rustc_suite.sh \
+            --suite "$SUITE" \
+            --ui-mode "$UI_MODE" \
+            --plugin "$PLUGIN" \
+            --summary-md rustc-tests-summary.md \
+            --allow-ui-failures
+
+      - name: Publish summary
+        if: always() && hashFiles('rustc-tests-summary.md') != ''
+        run: cat rustc-tests-summary.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload summary artifact
+        if: always() && hashFiles('rustc-tests-summary.md') != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: rustc-tests-summary
+          path: rustc-tests-summary.md
+          retention-days: 30

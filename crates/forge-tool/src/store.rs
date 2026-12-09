@@ -5,8 +5,10 @@
 //! <store>/v2/units/ab/<K1>/<K2>         manifest of one compiled unit
 //! <store>/v2/incr/ab/<K1>/<K2>          optional portable incremental session record
 //! <store>/v2/inflight/ab/<K1>.lock      in-flight single-flight compilation lock
+//! <store>/v2/keys/<blake3(pkg)>/<K1>    opt-in: what went into K1 (see `explain.rs`)
 //! <store>/v2/stats.log                  one line per hit / stored unit
 //! <store>/v2/gc.lock                    shared by writers, exclusive for gc
+//! <store>/v2/gc.auto                    when the last automatic collection started
 //! ```
 //!
 //! Blobs are content-addressed, so identical outputs are stored once.
@@ -776,7 +778,7 @@ pub fn now_secs() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
 
-fn esc(s: &str) -> Cow<'_, str> {
+pub(crate) fn esc(s: &str) -> Cow<'_, str> {
     let mut chars = s.match_indices(['\\', '\n', '\t', '\r']).peekable();
     if chars.peek().is_none() {
         return Cow::Borrowed(s);
@@ -831,13 +833,13 @@ pub(crate) fn valid_blob_id(s: &str) -> bool {
 const MAX_INLINE: usize = 256 << 10;
 const MAX_INLINE_HEX: usize = 32 << 10;
 
-fn inline_parts(reference: &str) -> Option<(&str, &str)> {
+pub(crate) fn inline_parts(reference: &str) -> Option<(&str, &str)> {
     let (sha, hex) = reference.strip_prefix("lz4:")?.split_once(':')?;
     (valid_blob_id(sha) && (8..=MAX_INLINE_HEX).contains(&hex.len())
         && hex.len().is_multiple_of(2) && hex.is_ascii()).then_some((sha, hex))
 }
 
-fn valid_replay(reference: &str) -> bool {
+pub(crate) fn valid_replay(reference: &str) -> bool {
     valid_blob_id(reference) || inline_parts(reference).is_some()
 }
 
@@ -947,7 +949,7 @@ fn verified_bytes(path: &Path, sha: &str) -> io::Result<Vec<u8>> {
 }
 
 /// Decodes and verifies an inline (`lz4:<sha>:<hex>`) replay reference.
-fn decode_inline(sha: &str, hex: &str) -> io::Result<Vec<u8>> {
+pub(crate) fn decode_inline(sha: &str, hex: &str) -> io::Result<Vec<u8>> {
     let invalid = || io::Error::new(io::ErrorKind::InvalidData, "invalid inline store data");
     let digit = |b| match b {
         b'0'..=b'9' => Ok(b - b'0'),
@@ -1168,6 +1170,13 @@ pub struct Manifest {
     pub crate_name: String,
     pub created: u64,
     pub compile_ms: u64,
+    /// The unit links something no crate is built on (a binary, test
+    /// harness, example, benchmark, `cdylib` or `staticlib`), which
+    /// `--max-size` evicts before the libraries builds reuse. Written as a
+    /// `final-link` line only when set, so a library's manifest reads the
+    /// same as before the mark existed, and one without it (every older
+    /// manifest) is a library.
+    pub final_link: bool,
     /// Source files rustc read (from its dep-info) and their hashes.
     pub inputs: Vec<(String, String)>,
     /// Environment variables rustc read (`env!`), `None` when unset.
@@ -1185,6 +1194,9 @@ impl Manifest {
         let mut s = String::from("forge-manifest\t2\n");
         writeln!(s, "crate\t{}", esc(&self.crate_name)).unwrap();
         writeln!(s, "created\t{}\nms\t{}", self.created, self.compile_ms).unwrap();
+        if self.final_link {
+            s.push_str("final-link\n");
+        }
         for (path, sha) in &self.inputs {
             writeln!(s, "in\t{sha}\t{}", esc(path)).unwrap();
         }
@@ -1223,6 +1235,7 @@ impl Manifest {
                 "crate" => m.crate_name = unesc(fields.next()?),
                 "created" => m.created = fields.next()?.parse().ok()?,
                 "ms" => m.compile_ms = fields.next()?.parse().ok()?,
+                "final-link" => m.final_link = true,
                 "in" => {
                     let sha = fields.next()?;
                     m.inputs.push((unesc(fields.next()?), sha.to_string()));
@@ -1530,6 +1543,52 @@ fn same_file_version(a: &fs::Metadata, b: &fs::Metadata) -> bool {
         && a.ctime() == b.ctime() && a.ctime_nsec() == b.ctime_nsec()
 }
 
+/// Checks whether a verified read-only hardlinked staging file still refers to
+/// the same unmodified inode.
+///
+/// Unlike [`same_file_version`], this ignores `st_ctime`, because POSIX
+/// `link(2)` and `unlink(2)` on any other worktree's hardlink to the same
+/// store blob legitimately advance `st_ctime` on the shared inode.
+#[cfg(unix)]
+fn same_readonly_hardlink(a: &fs::Metadata, b: &fs::Metadata) -> bool {
+    a.dev() == b.dev()
+        && a.ino() == b.ino()
+        && a.len() == b.len()
+        && a.uid() == b.uid()
+        && a.gid() == b.gid()
+        && a.mtime() == b.mtime()
+        && a.mtime_nsec() == b.mtime_nsec()
+        && b.is_file()
+        && (b.permissions().mode() & 0o333) == 0
+}
+
+/// Acquires an exclusive `flock` on a store blob with a bounded wait.
+///
+/// Any process holding a read-only descriptor to a hardlink of the blob (or a
+/// suspended `forge` process) could otherwise stall restores indefinitely. On
+/// timeout — or on filesystems that reject `LOCK_EX` on `O_RDONLY` descriptors
+/// (such as Linux NFS or illumos/Solaris) — returns `false` so the caller
+/// safely falls back to copying.
+#[cfg(unix)]
+fn try_lock_blob_bounded(file: &fs::File, timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    let mut backoff = Duration::from_millis(1);
+    loop {
+        match file.try_lock() {
+            Ok(()) => return true,
+            Err(fs::TryLockError::WouldBlock) => {
+                let now = Instant::now();
+                if now >= deadline {
+                    return false;
+                }
+                std::thread::sleep(backoff.min(deadline - now));
+                backoff = (backoff * 2).min(Duration::from_millis(20));
+            }
+            Err(fs::TryLockError::Error(_)) => return false,
+        }
+    }
+}
+
 impl StagedOutput {
     #[cfg(any(unix, test))]
     pub fn publish(self) -> io::Result<(PathBuf, Method)> {
@@ -1542,10 +1601,17 @@ impl StagedOutput {
         let md = if let Some(verified) = self.verified_metadata.take()
             && let Ok(current) = fs::symlink_metadata(&self.tmp)
         {
-            if !same_file_version(&verified, &current) {
-                return Err(io::Error::new(io::ErrorKind::InvalidData, "staged output changed before publication"));
+            if self.method == Method::Hardlink {
+                if !same_readonly_hardlink(&verified, &current) {
+                    return Err(io::Error::new(io::ErrorKind::InvalidData, "staged output changed before publication"));
+                }
+                same_file_version(&verified, &current).then_some(verified)
+            } else {
+                if !same_file_version(&verified, &current) {
+                    return Err(io::Error::new(io::ErrorKind::InvalidData, "staged output changed before publication"));
+                }
+                Some(verified)
             }
-            Some(verified)
         } else {
             None
         };
@@ -1603,6 +1669,38 @@ pub struct ResolvedStore {
 pub struct StoreConfig {
     pub path: Option<String>,
     pub projects: BTreeMap<String, String>,
+    /// `store.max_size`: after a build, a store above this many bytes is
+    /// collected in the background to 90% of it (see [`Store::auto_gc`]).
+    pub max_size: Option<u64>,
+    /// `[store.s3]`: optional S3-compatible remote L2 build cache settings.
+    pub s3: Option<crate::s3::S3StoreConfig>,
+    /// Parse error from `[store.s3]`, kept isolated so `[store]` (`path`,
+    /// `projects`, `max_size`) remains active even if `[store.s3]` is invalid.
+    pub s3_error: Option<String>,
+}
+
+/// `N[K|M|G]` (decimal units, fractions allowed) in bytes.
+pub fn parse_size(s: &str) -> Option<u64> {
+    let s = s.trim();
+    let (num, mult) = match s.chars().last()?.to_ascii_uppercase() {
+        'K' => (&s[..s.len() - 1], 1_000),
+        'M' => (&s[..s.len() - 1], 1_000_000),
+        'G' => (&s[..s.len() - 1], 1_000_000_000),
+        _ => (s, 1),
+    };
+    if let Ok(n) = num.parse::<u64>() {
+        return n.checked_mul(mult);
+    }
+    let bytes = num.parse::<f64>().ok()? * mult as f64;
+    (!bytes.is_sign_negative() && bytes < u64::MAX as f64).then_some(bytes as u64)
+}
+
+/// The shortest exact [`parse_size`] spelling of `bytes`.
+pub fn format_size(bytes: u64) -> String {
+    match [(1_000_000_000, 'G'), (1_000_000, 'M'), (1_000, 'K')].into_iter().find(|(unit, _)| bytes >= *unit && bytes.is_multiple_of(*unit)) {
+        Some((unit, suffix)) => format!("{}{suffix}", bytes / unit),
+        None => bytes.to_string(),
+    }
 }
 
 /// Maximum size accepted for `$FORGE_HOME/config.toml` (1 MiB).
@@ -1666,14 +1764,47 @@ impl StoreConfig {
                 }
             }
         }
+        if let Some(item) = store_table.get("max_size") {
+            let bytes = match (item.as_str(), item.as_integer()) {
+                (Some(text), _) => parse_size(text),
+                (_, Some(n)) => u64::try_from(n).ok(),
+                _ => None,
+            };
+            match bytes {
+                Some(bytes) if bytes > 0 => cfg.max_size = Some(bytes),
+                _ => return Err("`store.max_size` must be a size above 0 such as \"8G\", \"500M\" or a number of bytes".to_string()),
+            }
+        }
+        if let Some(s3_item) = store_table.get("s3") {
+            match s3_item.as_table_like() {
+                Some(s3_table) => match crate::s3::S3StoreConfig::parse_table(s3_table) {
+                    Ok(s3_cfg) => {
+                        if !s3_cfg.is_empty() {
+                            cfg.s3 = Some(s3_cfg);
+                        }
+                    }
+                    Err(err) => {
+                        cfg.s3_error = Some(err);
+                    }
+                },
+                None => {
+                    cfg.s3_error = Some("`[store.s3]` must be a table".to_string());
+                }
+            }
+        }
         Ok(cfg)
     }
 
     pub fn to_toml(&self) -> String {
         let mut out = String::new();
-        if let Some(path) = &self.path {
+        if self.path.is_some() || self.max_size.is_some() {
             out.push_str("[store]\n");
+        }
+        if let Some(path) = &self.path {
             let _ = writeln!(out, "path = {}", escape_toml_basic_string(path));
+        }
+        if let Some(bytes) = self.max_size {
+            let _ = writeln!(out, "max_size = \"{}\"", format_size(bytes));
         }
         if !self.projects.is_empty() {
             if !out.is_empty() {
@@ -1689,17 +1820,29 @@ impl StoreConfig {
                 );
             }
         }
+        if let Some(s3) = &self.s3 {
+            s3.write_toml(&mut out, escape_toml_basic_string);
+        }
         out
     }
 }
 
 /// Opens and reads `$FORGE_HOME/config.toml` if it exists, verifying on Unix
 /// that its parent directory (`$FORGE_HOME`) is owned by `geteuid()` and not
-/// group- or world-writable (`mode & 0o022 == 0`), and that `config.toml` is a
+/// writable by other users (by everyone, or by a group other than root's or
+/// this user's private group: see `trust.rs`), and that `config.toml` is a
 /// regular file (opened with `O_NOFOLLOW | O_NONBLOCK`), has `nlink() == 1`
-/// (not hardlinked), is owned by `geteuid()`, and is not group- or
-/// world-writable (`mode & 0o022 == 0`).
+/// (not hardlinked), is owned by `geteuid()`, and is not writable by other
+/// users either.
 pub fn read_trusted_config(path: &Path) -> Result<Option<String>, String> {
+    #[cfg(unix)]
+    return read_trusted_config_for(path, crate::trust::Writers::current());
+    #[cfg(not(unix))]
+    read_trusted_config_for(path)
+}
+
+/// [`read_trusted_config`] by the rules of `writers`.
+fn read_trusted_config_for(path: &Path, #[cfg(unix)] writers: &crate::trust::Writers) -> Result<Option<String>, String> {
     let mut options = fs::File::options();
     options.read(true);
     #[cfg(unix)]
@@ -1723,8 +1866,7 @@ pub fn read_trusted_config(path: &Path) -> Result<Option<String>, String> {
     }
     #[cfg(unix)]
     {
-        // SAFETY: `geteuid` has no preconditions and cannot fail.
-        let euid = unsafe { libc::geteuid() };
+        let euid = writers.euid;
         let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
         let dir_md = fs::metadata(parent).map_err(|e| format!("cannot inspect {}: {e}", parent.display()))?;
         if dir_md.uid() != euid {
@@ -1736,7 +1878,7 @@ pub fn read_trusted_config(path: &Path) -> Result<Option<String>, String> {
             ));
         }
         let dir_mode = dir_md.mode() & 0o7777;
-        if dir_mode & 0o022 != 0 {
+        if writers.others_can_write(dir_mode, dir_md.gid()) {
             return Err(format!(
                 "ignoring {}: directory {} is group- or world-writable (mode {:04o}; fix with `chmod 700 {}`)",
                 path.display(),
@@ -1760,7 +1902,7 @@ pub fn read_trusted_config(path: &Path) -> Result<Option<String>, String> {
             ));
         }
         let mode = md.mode() & 0o7777;
-        if mode & 0o022 != 0 {
+        if writers.others_can_write(mode, md.gid()) {
             return Err(format!(
                 "ignoring {}: group- or world-writable (mode {:04o}; fix with `chmod 600 {}`)",
                 path.display(),
@@ -1810,6 +1952,40 @@ pub fn load_trusted_config_strict(home: &Path) -> Result<Option<(String, StoreCo
     };
     let cfg = StoreConfig::parse(&text).map_err(|e| format!("ignoring {}: {e}", path.display()))?;
     Ok(Some((text, cfg)))
+}
+
+/// Loads only `[store.s3]` from `$FORGE_HOME/config.toml` when the file is
+/// trusted and explicitly defines `[store.s3]`.
+///
+/// Returns `Ok(None)` when `home` is relative, `config.toml` is missing or
+/// untrusted (e.g. bad permissions), the file fails top-level TOML parsing, or
+/// `[store.s3]` is absent (even if unrelated `[store]` keys such as `max_size`
+/// are invalid). Returns `Err` only when `[store.s3]` IS present and invalid.
+pub fn load_trusted_s3_config(home: &Path) -> Result<Option<crate::s3::S3StoreConfig>, String> {
+    if !home.is_absolute() {
+        return Ok(None);
+    }
+    let path = config_path(home);
+    let Ok(Some(text)) = read_trusted_config(&path) else {
+        return Ok(None);
+    };
+    let Ok(doc) = toml_edit::Document::parse(&text) else {
+        return Ok(None);
+    };
+    let Some(s3_item) = doc
+        .get("store")
+        .and_then(|s| s.as_table_like())
+        .and_then(|t| t.get("s3"))
+    else {
+        return Ok(None);
+    };
+    match s3_item.as_table_like() {
+        Some(s3_table) => {
+            let s3_cfg = crate::s3::S3StoreConfig::parse_table(s3_table)?;
+            Ok((!s3_cfg.is_empty()).then_some(s3_cfg))
+        }
+        None => Err("`[store.s3]` must be a table".to_string()),
+    }
 }
 
 /// Writes `$FORGE_HOME/config.toml` atomically (`0600` temp file in
@@ -2315,27 +2491,35 @@ impl Store {
     /// Held shared by a writer from the first file it adds for a unit until
     /// the unit's manifest is in place, and exclusively by [`Store::gc`]:
     /// while `gc` holds it, a file no manifest names belongs to no build.
-    pub fn write_lock(&self) -> io::Result<fs::File> {
-        self.lock(false)
+    /// Never waits: `None` while a `gc` holds it, and the writer then stores
+    /// nothing, so a build never stalls on a collection.
+    pub fn write_lock(&self) -> io::Result<Option<fs::File>> {
+        self.lock(false, false)
     }
 
-    fn lock(&self, exclusive: bool) -> io::Result<fs::File> {
-        let path = self.root.join("gc.lock");
-        let mut options = fs::File::options();
-        options.read(true).write(true).create(true);
-        #[cfg(unix)]
-        {
-            // A FIFO planted here must not hang the open: it fails the check
-            // below. (`flock` blocks or not by its own flag, not this one.)
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-        }
-        let file = self.with_store_parent(&path, || options.open(&path))?;
-        if !file.metadata()?.is_file() {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "the store's lock is not a regular file"));
-        }
-        if exclusive { file.lock()? } else { file.lock_shared()? }
-        Ok(file)
+    /// `None` when `wait` is false and another process holds the lock in a
+    /// mode that excludes this one.
+    fn lock(&self, exclusive: bool, wait: bool) -> io::Result<Option<fs::File>> {
+        let file = self.open_control_file("gc.lock")?;
+        let locked = match (exclusive, wait) {
+            (true, true) => file.lock(),
+            (false, true) => file.lock_shared(),
+            (true, false) => match file.try_lock() {
+                Err(fs::TryLockError::WouldBlock) => return Ok(None),
+                result => result.map_err(io::Error::from),
+            },
+            (false, false) => match file.try_lock_shared() {
+                Err(fs::TryLockError::WouldBlock) => return Ok(None),
+                result => result.map_err(io::Error::from),
+            },
+        };
+        locked.map(|()| Some(file))
+    }
+
+    /// The regular file `name` at the top of the store (`gc.lock`,
+    /// `gc.auto`), created if missing.
+    fn open_control_file(&self, name: &str) -> io::Result<fs::File> {
+        self.open_private_file(&self.root.join(name), Create::IfMissing, &format!("the store's {name}"))
     }
 
     /// Path to the cross-worktree single-flight lock file for unit `k1`.
@@ -2344,14 +2528,25 @@ impl Store {
         self.root.join("inflight").join(shard).join(format!("{k1}.lock"))
     }
 
-    fn open_inflight_file(&self, path: &Path, create: bool) -> io::Result<fs::File> {
+    /// Opens for reading and writing the regular file at `path` in the store
+    /// (`what` in errors), created private as `create` says: never through a
+    /// link or a reparse point, nor into a FIFO.
+    fn open_private_file(&self, path: &Path, create: Create, what: &str) -> io::Result<fs::File> {
         let mut options = fs::File::options();
         options.read(true).write(true);
-        if create {
-            options.create(true);
+        match create {
+            Create::No => {}
+            Create::IfMissing => {
+                options.create(true);
+            }
+            Create::New => {
+                options.create_new(true);
+            }
         }
         #[cfg(unix)]
         {
+            // A FIFO planted here must not hang the open: it fails the check
+            // below. (`flock` blocks or not by its own flag, not this one.)
             use std::os::unix::fs::OpenOptionsExt;
             options.mode(0o600).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
         }
@@ -2361,7 +2556,7 @@ impl Store {
             const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
             options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
         }
-        let file = if create {
+        let file = if create != Create::No {
             self.with_store_parent(path, || options.open(path))
         } else {
             self.check_parent(path)?;
@@ -2370,7 +2565,7 @@ impl Store {
         #[cfg(unix)]
         let file = file.map_err(|e| {
             if e.raw_os_error() == Some(libc::ELOOP) {
-                return io::Error::new(io::ErrorKind::InvalidData, "in-flight lock is a symbolic link");
+                return io::Error::new(io::ErrorKind::InvalidData, format!("{what} is a symbolic link"));
             }
             e
         });
@@ -2381,11 +2576,11 @@ impl Store {
             use std::os::windows::fs::MetadataExt;
             const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
             if (md.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
-                return Err(io::Error::new(io::ErrorKind::InvalidData, "in-flight lock is a reparse point"));
+                return Err(io::Error::new(io::ErrorKind::InvalidData, format!("{what} is a reparse point")));
             }
         }
         if !md.is_file() {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "in-flight lock is not a regular file"));
+            return Err(io::Error::new(io::ErrorKind::InvalidData, format!("{what} is not a regular file")));
         }
         Ok(file)
     }
@@ -2402,7 +2597,7 @@ impl Store {
         }
         let path = self.inflight_lock_path(k1);
         for _ in 0..3 {
-            let file = self.open_inflight_file(&path, true)?;
+            let file = self.open_private_file(&path, Create::IfMissing, "in-flight lock")?;
             match file.try_lock() {
                 Ok(()) => {
                     // Verify our locked fd still refers to the live path on disk
@@ -2451,7 +2646,7 @@ impl Store {
                 if !entry.file_type().is_ok_and(|t| t.is_file()) {
                     continue;
                 }
-                let Ok(file) = self.open_inflight_file(&path, false) else {
+                let Ok(file) = self.open_private_file(&path, Create::No, "in-flight lock") else {
                     continue;
                 };
                 if file.try_lock().is_ok() {
@@ -2717,9 +2912,40 @@ impl Store {
 
     pub fn ingest_bytes(&self, data: &[u8]) -> io::Result<String> {
         let sha = hash::hex_of(data);
-        let blob = self.blob_path(&sha);
+        self.ingest_bytes_at(&sha, data)?;
+        Ok(sha)
+    }
+
+    /// Creates a private temporary file in `v2/tmp/` for streaming a remote L2
+    /// blob directly to disk before publishing it via [`Store::publish_staged_blob`].
+    pub fn create_staged_blob(&self) -> io::Result<(PathBuf, fs::File)> {
+        let tmp = self.tmp_path();
+        let file = self.with_store_parent(&tmp, || create_private_file(&tmp))?;
+        Ok((tmp, file))
+    }
+
+    /// Atomically publishes an already BLAKE3-verified staged file from
+    /// `v2/tmp/` into `v2/blobs/<aa>/<sha>`. Removes `staged_path` on error.
+    pub fn publish_staged_blob(&self, sha: &str, staged_path: &Path) -> io::Result<()> {
+        if !valid_blob_id(sha) {
+            let _ = fs::remove_file(staged_path);
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "bad blob name"));
+        }
+        let blob = self.blob_path(sha);
+        if let Err(e) = self.check_parent(&blob) {
+            let _ = fs::remove_file(staged_path);
+            return Err(e);
+        }
+        let result = self.with_store_parent(&blob, || fs::rename(staged_path, &blob));
+        if result.is_err() {
+            let _ = fs::remove_file(staged_path);
+        }
+        result
+    }
+
+    fn ingest_bytes_at(&self, sha: &str, data: &[u8]) -> io::Result<()> {
+        let blob = self.blob_path(sha);
         self.check_parent(&blob)?;
-        // We already have the bytes used to compute the address.
         let present = fs::symlink_metadata(&blob).is_ok_and(|md| md.is_file() && md.len() == data.len() as u64)
             && open_regular(&blob).and_then(|mut f| {
                 let mut existing = Vec::with_capacity(data.len());
@@ -2728,7 +2954,41 @@ impl Store {
         if !present {
             self.write_file(&blob, data)?;
         }
-        Ok(sha)
+        Ok(())
+    }
+
+    /// Fast check whether blob `sha` is already present in local L1 (regular
+    /// file, matching `expected_size` if given, and verified if `verify_reads`).
+    pub fn has_blob(&self, sha: &str, expected_size: Option<u64>) -> bool {
+        if !valid_blob_id(sha) {
+            return false;
+        }
+        let blob = self.blob_path(sha);
+        if self.check_parent(&blob).is_err() {
+            return false;
+        }
+        let Ok(md) = fs::symlink_metadata(&blob) else { return false };
+        if !md.is_file() || expected_size.is_some_and(|sz| md.len() != sz) {
+            return false;
+        }
+        if self.verify_reads || self.saw_invalid_data.load(Ordering::Relaxed) {
+            verified_bytes(&blob, sha).is_ok()
+        } else {
+            true
+        }
+    }
+
+    /// Returns the byte length of blob `sha` in local L1 if it exists as a regular file.
+    pub fn blob_size(&self, sha: &str) -> Option<u64> {
+        if !valid_blob_id(sha) {
+            return None;
+        }
+        let blob = self.blob_path(sha);
+        if self.check_parent(&blob).is_err() {
+            return None;
+        }
+        let md = fs::symlink_metadata(&blob).ok()?;
+        md.is_file().then_some(md.len())
     }
 
     pub fn ingest_replay(&self, bytes: &[u8]) -> io::Result<String> {
@@ -2923,11 +3183,27 @@ impl Store {
         bytes: &mut Vec<u8>,
     ) -> io::Result<Option<StagedOutput>> {
         let blob_file = open_regular(blob)?;
+        // Serialize the exclusive-blob (`nlink == 1`) mtime/mode transition
+        // and `hard_link` against concurrent restores of the same blob so
+        // `touch_file_now` never mutates `mtime` on an already-shared inode,
+        // `ExclusiveHardlinkOnly` never shares a concurrently claimed blob,
+        // and no caller links a still-writable blob before `0444` is set.
+        // Bounded wait ensures a stalled peer or NFS/illumos `EBADF` safely
+        // falls back to copy instead of hanging.
+        if !try_lock_blob_bounded(&blob_file, Duration::from_secs(2)) {
+            return Ok(None);
+        }
         let md = blob_file.metadata()?;
         if !md.is_file() || md.len() != output.size {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "store file truncated or incorrect size"));
         }
-        if md.dev() != target_dev {
+        if md.dev() != target_dev || md.nlink() == 0 {
+            return Ok(None);
+        }
+        let Ok(path_md) = fs::symlink_metadata(blob) else {
+            return Ok(None);
+        };
+        if path_md.dev() != md.dev() || path_md.ino() != md.ino() {
             return Ok(None);
         }
         const DESIRED_MODE: u32 = 0o444;
@@ -2973,6 +3249,8 @@ impl Store {
                 Err(_) => return Ok(None),
             }
         };
+        let _ = blob_file.unlock();
+        drop(blob_file);
         let mut staged = StagedOutput {
             tmp,
             dest: dest.to_path_buf(),
@@ -2992,7 +3270,7 @@ impl Store {
         }
         verify_file_stream(&mut file, &output.sha, output.size, bytes)?;
         let after = file.metadata()?;
-        if before.len() != output.size || !same_file_version(&before, &after) {
+        if before.len() != output.size || !same_readonly_hardlink(&before, &after) {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "staged output changed during verification"));
         }
         staged.verified_metadata = Some(before);
@@ -3196,6 +3474,10 @@ impl Store {
         self.root.join("units").join(shard).join(k1)
     }
 
+    pub fn unit_manifest_path(&self, k1: &str, k2: &str) -> PathBuf {
+        self.unit_dir(k1).join(k2)
+    }
+
     /// Read one manifest at a time so a hit stops I/O on older source revisions.
     /// Only regular files with a valid key as their name are manifests.
     pub fn manifests(&self, k1: &str) -> impl Iterator<Item = (PathBuf, Manifest)> {
@@ -3209,6 +3491,44 @@ impl Store {
             let manifest = Manifest::parse(&read_manifest_text(&path).ok()?)?;
             Some((path, manifest))
         })
+    }
+
+    /// Where the key records of `package`'s units are.
+    fn keys_dir(&self, package: &str) -> PathBuf {
+        self.root.join("keys").join(hash::hex_of(package.as_bytes()))
+    }
+
+    /// Records what went into the key `k1` of a stored unit of `package`
+    /// (see `explain.rs`).
+    pub fn write_key_record(&self, package: &str, k1: &str, text: &str) -> io::Result<()> {
+        if !valid_blob_id(k1) {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "bad store key"));
+        }
+        self.write_file(&self.keys_dir(package).join(k1), text.as_bytes())
+    }
+
+    /// Whether the unit of `package` stored under `k1` has a key record: a
+    /// regular file, in directories of the store (not through a link).
+    pub fn has_key_record(&self, package: &str, k1: &str) -> bool {
+        let dir = self.keys_dir(package);
+        valid_blob_id(k1) && self.check_dirs(&dir).is_ok() && fs::symlink_metadata(dir.join(k1)).is_ok_and(|md| md.is_file())
+    }
+
+    /// The newest key records of `package` (at most `limit`): each unit
+    /// key, when it was recorded, and the record.
+    pub fn key_records(&self, package: &str, limit: usize) -> Vec<(String, SystemTime, String)> {
+        let dir = self.keys_dir(package);
+        if self.check_dirs(&dir).is_err() {
+            return Vec::new();
+        }
+        let mut found: Vec<(String, SystemTime)> = read_dir_entries(&dir)
+            .into_iter()
+            .filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
+            .filter_map(|e| Some((e.file_name().into_string().ok().filter(|n| valid_blob_id(n))?, e.metadata().ok()?.modified().ok()?)))
+            .collect();
+        found.sort_by_key(|(_, time)| std::cmp::Reverse(*time));
+        found.truncate(limit);
+        found.into_iter().filter_map(|(k1, time)| Some((k1.clone(), time, read_manifest_text(&dir.join(&k1)).ok()?))).collect()
     }
 
     pub fn write_manifest(&self, k1: &str, k2: &str, m: &Manifest) -> io::Result<()> {
@@ -3319,6 +3639,11 @@ impl Store {
 
     fn incr_entries(&self) -> impl Iterator<Item = fs::DirEntry> {
         shard_entries(&self.root.join("incr")).flat_map(child_entries)
+    }
+
+    /// The key records of every package (`keys/<blake3(package)>/<K1>`).
+    fn key_entries(&self) -> impl Iterator<Item = fs::DirEntry> {
+        shard_entries(&self.root.join("keys"))
     }
 
     fn all_blobs(&self) -> impl Iterator<Item = fs::DirEntry> {
@@ -3733,8 +4058,19 @@ impl Store {
             st.units += 1;
             st.manifest_bytes += len;
         }
+        for len in self.key_entries().filter_map(|e| record_size(&e)) {
+            st.manifest_bytes += len;
+        }
         for len in self.incr_entries().filter_map(|e| entry_size(&e)) {
             st.manifest_bytes += len;
+        }
+        // Not followed: a quarantined entry may be a link.
+        for entry in root_entries(&self.quarantine_dir()) {
+            if let Ok(md) = fs::symlink_metadata(entry.path())
+                && md.is_file()
+            {
+                st.quarantine_bytes += md.len();
+            }
         }
         for len in self.all_blobs().chain(self.lto_objects()).filter_map(|e| entry_size(&e)) {
             st.blobs += 1;
@@ -3763,6 +4099,20 @@ impl Store {
                             st.put_bytes_cloned += bytes;
                         }
                     }
+                    "s3-hit" => {
+                        st.s3_hits += 1;
+                        st.s3_hit_bytes += bytes;
+                    }
+                    "s3-miss" => {
+                        st.s3_misses += 1;
+                    }
+                    "s3-put" => {
+                        st.s3_puts += 1;
+                        st.s3_put_bytes += bytes;
+                    }
+                    "s3-err" => {
+                        st.s3_errors += 1;
+                    }
                     _ => {}
                 }
             }
@@ -3772,8 +4122,96 @@ impl Store {
 
     /// Prunes unit manifests by age / total size, then deletes the blobs no
     /// remaining manifest refers to, however new: it holds the store's lock
-    /// (see [`Store::write_lock`]), so none is a running build's yet.
+    /// (see [`Store::write_lock`]), so none is a running build's yet. Waits
+    /// for the units being stored.
+    ///
+    /// Above `max_bytes`, final links ([`Manifest::final_link`]) go first,
+    /// least recently used first, then the other units, whole-program
+    /// objects and quarantined files in one least-recently-used order.
     pub fn gc(&self, opts: &GcOpts) -> io::Result<GcReport> {
+        Ok(self.collect(opts, true)?.unwrap_or_default())
+    }
+
+    /// [`Store::gc`], or `None` at once while a build is storing a unit or
+    /// another `gc` runs.
+    pub fn try_gc(&self, opts: &GcOpts) -> io::Result<Option<GcReport>> {
+        self.collect(opts, false)
+    }
+
+    /// When the last automatic collection of this store started (`gc.auto`).
+    fn auto_gc_time(&self) -> Option<SystemTime> {
+        fs::symlink_metadata(self.root.join("gc.auto")).and_then(|md| md.modified()).ok()
+    }
+
+    /// Whether no automatic collection started within [`AUTO_GC_INTERVAL`]
+    /// (by the time of `gc.auto`). A time ahead of the clock does not count.
+    /// Never for a store not created yet: it has nothing to collect, and
+    /// gets no `gc.auto` to say so.
+    pub fn auto_gc_due(&self) -> bool {
+        if fs::symlink_metadata(&self.root).is_err_and(|e| e.kind() == io::ErrorKind::NotFound) {
+            return false;
+        }
+        self.auto_gc_time().and_then(|t| SystemTime::now().duration_since(t).ok()).is_none_or(|age| age >= AUTO_GC_INTERVAL)
+    }
+
+    /// Opens `gc.auto`, creating it if missing; `true` when this call did.
+    fn open_auto_gc_stamp(&self) -> io::Result<(fs::File, bool)> {
+        let (path, what) = (self.root.join("gc.auto"), "the store's gc.auto");
+        for _ in 0..3 {
+            match self.open_private_file(&path, Create::No, what) {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                opened => return opened.map(|file| (file, false)),
+            }
+            match self.open_private_file(&path, Create::New, what) {
+                // Created by another collection meanwhile: open that one.
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+                created => return created.map(|file| (file, true)),
+            }
+        }
+        Err(io::Error::new(io::ErrorKind::WouldBlock, "gc.auto was created and removed concurrently"))
+    }
+
+    /// What a build starts in the background with `store.max_size` set: at
+    /// most once per [`AUTO_GC_INTERVAL`], and when the store is above `max`,
+    /// collects it down to [`auto_gc_target`] without waiting for the lock.
+    pub fn auto_gc(&self, max: u64) -> io::Result<AutoGc> {
+        // Within any budget, and nothing to create the layout for.
+        if fs::symlink_metadata(&self.root).is_err_and(|e| e.kind() == io::ErrorKind::NotFound) {
+            return Ok(AutoGc::WithinBudget);
+        }
+        if !self.auto_gc_due() {
+            return Ok(AutoGc::NotDue);
+        }
+        // Held to the end: of two builds that found it due together, one
+        // collects and owns the time; the other leaves it alone. Checked
+        // again once held: the other may have stamped it meanwhile (one
+        // this call created has no time yet).
+        let (stamp, created) = self.open_auto_gc_stamp()?;
+        match stamp.try_lock() {
+            Ok(()) => {}
+            Err(fs::TryLockError::WouldBlock) => return Ok(AutoGc::NotDue),
+            Err(fs::TryLockError::Error(e)) => return Err(e),
+        }
+        if !created && !self.auto_gc_due() {
+            return Ok(AutoGc::NotDue);
+        }
+        // Stamped before the walk: builds that finish meanwhile start none.
+        stamp.set_modified(SystemTime::now())?;
+        if self.status().bytes() <= max {
+            return Ok(AutoGc::WithinBudget);
+        }
+        let opts = GcOpts { older_than: None, max_bytes: Some(auto_gc_target(max)), all: false };
+        match self.try_gc(&opts)? {
+            Some(_) => Ok(AutoGc::Collected),
+            None => {
+                // Due again, with a time every filesystem can record.
+                stamp.set_modified(SystemTime::now().checked_sub(AUTO_GC_INTERVAL).unwrap_or(UNIX_EPOCH))?;
+                Ok(AutoGc::Busy)
+            }
+        }
+    }
+
+    fn collect(&self, opts: &GcOpts, wait: bool) -> io::Result<Option<GcReport>> {
         let now = SystemTime::now();
         let mut report = GcReport::default();
         // Never sweep through a `v2` that leads somewhere else.
@@ -3785,14 +4223,16 @@ impl Store {
             {
                 gc_legacy_v1(&parent.join(LEGACY_STORE_VERSION), now, opts, &mut report);
             }
-            return Ok(report);
+            return Ok(Some(report));
         }
-        let _lock = self.lock(true)?;
+        let Some(_lock) = self.lock(true, wait)? else { return Ok(None) };
         let unit_incr_path = |unit_path: &Path| -> Option<PathBuf> {
             let k2 = unit_path.file_name()?.to_str()?;
             let k1 = unit_path.parent()?.file_name()?.to_str()?;
             (valid_blob_id(k1) && valid_blob_id(k2)).then(|| self.incr_path(k1, k2))
         };
+        // The key a unit is stored under: its key record's name.
+        let unit_key = |unit_path: &Path| unit_path.parent()?.file_name()?.to_str().filter(|k1| valid_blob_id(k1)).map(str::to_owned);
         let remove_unit_incr = |unit_path: &Path, report: &mut GcReport| {
             if let Some(ip) = unit_incr_path(unit_path)
                 && let Ok(md) = fs::symlink_metadata(&ip)
@@ -3805,6 +4245,7 @@ impl Store {
         struct KeptUnit {
             path: PathBuf,
             mtime: SystemTime,
+            final_link: bool,
             len: u64,
             incr: Option<(PathBuf, u64)>,
             blobs: Vec<String>,
@@ -3821,6 +4262,7 @@ impl Store {
                 continue;
             }
             if let Some(m) = read_manifest_text(&path).ok().and_then(|s| Manifest::parse(&s)) {
+                let final_link = m.final_link;
                 let mut blobs = m.into_blob_ids();
                 let mut incr = None;
                 if let Some(ip) = unit_incr_path(&path)
@@ -3836,7 +4278,7 @@ impl Store {
                         report.bytes_freed += ilen;
                     }
                 }
-                kept.push(KeptUnit { path, mtime, len, incr, blobs });
+                kept.push(KeptUnit { path, mtime, final_link, len, incr, blobs });
                 report.bytes_left += len;
             } else if fs::remove_file(&path).is_ok() {
                 report.units_removed += 1;
@@ -3846,7 +4288,9 @@ impl Store {
                 report.bytes_left += len;
             }
         }
-        let mut lto = Vec::new();
+        // Whole-program objects (`true`), and quarantined files: evicted by
+        // age, and under `max_bytes` in the same LRU order as units.
+        let mut objects = Vec::new();
         for (path, len, mtime) in self.lto_objects().filter_map(cache_file) {
             let age = now.duration_since(mtime).unwrap_or(Duration::ZERO);
             if (opts.all || opts.older_than.is_some_and(|limit| age >= limit)) && fs::remove_file(&path).is_ok() {
@@ -3854,31 +4298,66 @@ impl Store {
                 report.bytes_freed += len;
             } else {
                 report.bytes_left += len;
-                lto.push((path, len, mtime));
+                objects.push((path, len, mtime, true));
+            }
+        }
+        // Quarantined entries are kept for inspection, as long as old units.
+        // (Never followed: one may be a link.)
+        for entry in root_entries(&self.quarantine_dir()) {
+            let path = entry.path();
+            let Ok(md) = fs::symlink_metadata(&path) else { continue };
+            let mtime = md.modified().unwrap_or(UNIX_EPOCH);
+            let len = if md.is_file() { md.len() } else { 0 };
+            if opts.all || opts.older_than.is_some_and(|limit| now.duration_since(mtime).unwrap_or(Duration::ZERO) >= limit) {
+                let removed = if md.is_dir() { fs::remove_dir_all(&path) } else { fs::remove_file(&path) };
+                if removed.is_ok() {
+                    report.bytes_freed += len;
+                    continue;
+                }
+            }
+            if md.is_file() {
+                report.bytes_left += len;
+                objects.push((path, len, mtime, false));
             }
         }
         if let Some(max) = opts.max_bytes {
-            // Evict units and whole-program objects in the same LRU order.
+            // Evict final links first, then the other units and whole-program
+            // objects in the same LRU order. A program a later build asks for
+            // again is linked from the libraries still stored.
             let mut refs: HashMap<String, (u64, u64)> = HashMap::new();
             let sizes: HashMap<String, u64> =
                 self.all_blobs().filter_map(|e| Some((e.file_name().into_string().ok()?, entry_size(&e)?))).collect();
+            // A key record (`explain.rs`) is shared by the units of its key,
+            // like a blob: it goes with the last of them.
+            let mut records: HashMap<String, u64> = HashMap::new();
+            for record in self.key_entries() {
+                if let (Ok(k1), Some(len)) = (record.file_name().into_string(), record_size(&record)) {
+                    *records.entry(k1).or_default() += len;
+                }
+            }
+            let record_ref = |k1: &str| format!("keys/{k1}");
             for unit in &kept {
                 for sha in &unit.blobs {
                     refs.entry(sha.clone()).or_insert((0, sizes.get(sha).copied().unwrap_or(0))).0 += 1;
                 }
+                if let Some(k1) = unit_key(&unit.path)
+                    && let Some(&len) = records.get(&k1)
+                {
+                    refs.entry(record_ref(&k1)).or_insert((0, len)).0 += 1;
+                }
             }
             let mut total = refs.values().map(|r| r.1).sum::<u64>() + report.bytes_left;
-            lto.sort_by_key(|entry| entry.2);
-            kept.sort_by_key(|entry| entry.mtime);
-            let mut objects = lto.into_iter().peekable();
+            objects.sort_by_key(|entry| entry.2);
+            kept.sort_by_key(|entry| (!entry.final_link, entry.mtime));
+            let mut objects = objects.into_iter().peekable();
             let mut units = std::mem::take(&mut kept).into_iter().peekable();
             while total > max {
-                if objects.peek().is_some_and(|object| units.peek().is_none_or(|unit| object.2 <= unit.mtime)) {
-                    let (path, len, _) = objects.next().unwrap();
+                if objects.peek().is_some_and(|object| units.peek().is_none_or(|unit| !unit.final_link && object.2 <= unit.mtime)) {
+                    let (path, len, _, is_object) = objects.next().unwrap();
                     if fs::remove_file(&path).is_ok() {
                         total -= len;
                         report.bytes_left -= len;
-                        report.blobs_removed += 1;
+                        report.blobs_removed += u64::from(is_object);
                         report.bytes_freed += len;
                     }
                     continue;
@@ -3898,7 +4377,8 @@ impl Store {
                     report.bytes_left -= ilen;
                     report.bytes_freed += ilen;
                 }
-                for sha in unit.blobs {
+                let record = unit_key(&unit.path).map(|k1| record_ref(&k1)).filter(|id| refs.contains_key(id));
+                for sha in unit.blobs.into_iter().chain(record) {
                     let r = refs.get_mut(&sha).unwrap();
                     r.0 -= 1;
                     if r.0 == 0 {
@@ -3944,6 +4424,22 @@ impl Store {
         for shard in root_entries(&self.root.join("incr")).into_iter().filter(is_directory) {
             let _ = fs::remove_dir(shard.path());
         }
+        // A key record lives as long as a unit stored under its key.
+        let live_keys: std::collections::HashSet<String> = kept.iter().filter_map(|u| unit_key(&u.path)).collect();
+        for package in root_entries(&self.root.join("keys")).into_iter().filter(is_directory) {
+            for record in read_dir_entries(&package.path()) {
+                let name = record.file_name().into_string().unwrap_or_default();
+                let len = record_size(&record).unwrap_or(0);
+                if live_keys.contains(&name) {
+                    report.bytes_left += len;
+                } else if fs::remove_file(record.path()).is_ok() {
+                    report.bytes_freed += len;
+                } else {
+                    report.bytes_left += len;
+                }
+            }
+            let _ = fs::remove_dir(package.path());
+        }
         for entry in root_entries(&self.root.join("tmp")) {
             let _ = fs::remove_file(entry.path());
         }
@@ -3965,18 +4461,6 @@ impl Store {
             }
             let _ = fs::remove_dir(&dir);
         }
-        // Quarantined entries are kept for inspection, as long as old units.
-        for entry in root_entries(&self.quarantine_dir()) {
-            let path = entry.path();
-            let age = fs::symlink_metadata(&path).and_then(|m| m.modified()).map_or(Duration::ZERO, |t| now.duration_since(t).unwrap_or(Duration::ZERO));
-            if opts.all || opts.older_than.is_some_and(|limit| age >= limit) {
-                let len = fs::symlink_metadata(&path).map_or(0, |m| if m.is_file() { m.len() } else { 0 });
-                let removed = if entry.file_type().is_ok_and(|t| t.is_dir()) { fs::remove_dir_all(&path) } else { fs::remove_file(&path) };
-                if removed.is_ok() {
-                    report.bytes_freed += len;
-                }
-            }
-        }
         self.sweep_inflight();
         if opts.all {
             let _ = fs::remove_dir(self.quarantine_dir());
@@ -3992,7 +4476,7 @@ impl Store {
         {
             gc_legacy_v1(&parent.join(LEGACY_STORE_VERSION), now, opts, &mut report);
         }
-        Ok(report)
+        Ok(Some(report))
     }
 }
 
@@ -4358,6 +4842,13 @@ fn entry_size(entry: &fs::DirEntry) -> Option<u64> {
     md.is_file().then_some(md.len())
 }
 
+/// The size of a key record: a regular file. A link is never followed: it
+/// is not a record, whatever it points to.
+fn record_size(entry: &fs::DirEntry) -> Option<u64> {
+    let md = entry.metadata().ok()?;
+    md.is_file().then_some(md.len())
+}
+
 fn cache_file(entry: fs::DirEntry) -> Option<(PathBuf, u64, SystemTime)> {
     let path = entry.path();
     let md = fs::metadata(&path).ok()?;
@@ -4374,9 +4865,12 @@ pub fn forge_home() -> PathBuf {
 #[derive(Default, Debug)]
 pub struct Status {
     pub units: u64,
+    /// Unit manifests, and the incremental records stored with them.
     pub manifest_bytes: u64,
     pub blobs: u64,
     pub blob_bytes: u64,
+    /// What verification moved to `quarantine/` (see [`Store::quarantine`]).
+    pub quarantine_bytes: u64,
     pub hits: u64,
     pub hit_bytes_cloned: u64,
     pub hit_bytes_hardlinked: u64,
@@ -4384,6 +4878,53 @@ pub struct Status {
     pub hit_ms: u64,
     pub puts: u64,
     pub put_bytes_cloned: u64,
+    pub s3_hits: u64,
+    pub s3_hit_bytes: u64,
+    pub s3_misses: u64,
+    pub s3_puts: u64,
+    pub s3_put_bytes: u64,
+    pub s3_errors: u64,
+}
+
+impl Status {
+    /// What `gc --max-size` (and `store.max_size`) holds to its budget.
+    pub fn bytes(&self) -> u64 {
+        self.manifest_bytes + self.blob_bytes + self.quarantine_bytes
+    }
+}
+
+/// The least time between two automatic collections of a store (see
+/// [`Store::auto_gc`]): back-to-back builds (`forge build && forge test`)
+/// neither walk the store again nor take its lock from the next one.
+pub const AUTO_GC_INTERVAL: Duration = Duration::from_secs(5 * 60);
+
+/// What an automatic collection brings a store above `store.max_size` down
+/// to: 90% of it, so the builds that follow store their units without
+/// pushing it over again at once.
+pub fn auto_gc_target(max: u64) -> u64 {
+    max - max / 10
+}
+
+/// Whether [`Store::open_private_file`] creates the file.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Create {
+    No,
+    IfMissing,
+    /// Fails with `AlreadyExists` when it is there.
+    New,
+}
+
+/// What [`Store::auto_gc`] did.
+#[derive(Debug, PartialEq, Eq)]
+pub enum AutoGc {
+    /// One started less than [`AUTO_GC_INTERVAL`] ago.
+    NotDue,
+    /// The store is within `store.max_size`.
+    WithinBudget,
+    /// A build was storing a unit, or another `gc` ran: the next build tries again.
+    Busy,
+    /// Brought down to [`auto_gc_target`].
+    Collected,
 }
 
 pub struct GcOpts {
@@ -4437,7 +4978,8 @@ pub struct GcReport {
     pub units_kept: u64,
     pub blobs_removed: u64,
     pub bytes_freed: u64,
-    /// Logical bytes in manifests, ordinary blobs and whole-program objects after collection.
+    /// Logical bytes in manifests, ordinary blobs, whole-program objects and
+    /// quarantined files after collection.
     pub bytes_left: u64,
 }
 
@@ -4481,6 +5023,7 @@ mod tests {
             crate_name: name.to_string(),
             created: now_secs(),
             compile_ms: 12,
+            final_link: false,
             inputs: vec![("src/a b.rs".into(), hash::hex_of(b"x"))],
             env: vec![("A".into(), Some("tab\there\\n".into())), ("B".into(), None)],
             outputs: vec![Output { rel: name.to_string(), sha, size: content.len() as u64, exec: false }],
@@ -4576,6 +5119,25 @@ mod tests {
         assert!(Manifest::parse(&text.replace(&m.stderr, &"/".repeat(64))).is_none());
         assert!(Manifest::parse(&text.replace("stdout\t\n", "stdout\tnot-a-digest\n")).is_none());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Only a final link's manifest carries the mark, so a library's reads as
+    /// it did before the mark, and one without it, as every older forge wrote
+    /// them, is a library, whatever it holds.
+    #[test]
+    fn only_final_links_are_marked_and_older_manifests_are_libraries() {
+        let (sha, stderr) = (hash::hex_of(b"program"), "c".repeat(64));
+        let older = format!(
+            "forge-manifest\t2\ncrate\tapp\ncreated\t7\nms\t12\nin\t{sha}\tsrc/main.rs\nout\t{sha}\t7\t1\tapp-0123\nstderr\t{stderr}\nstdout\t\nend\n"
+        );
+        let parsed = Manifest::parse(&older).unwrap();
+        assert!(!parsed.final_link);
+        assert_eq!(parsed.to_text(), older);
+        let marked = Manifest { final_link: true, ..parsed };
+        let text = marked.to_text();
+        assert_eq!(text, older.replace("ms\t12\n", "ms\t12\nfinal-link\n"));
+        assert_eq!(Manifest::parse(&text), Some(marked));
+        assert!(Manifest::parse(&text.replace("final-link\n", "final-link\t1\n")).is_none());
     }
 
     #[test]
@@ -5497,6 +6059,111 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn concurrent_hardlink_restores_tolerate_shared_inode_ctime_updates() {
+        const NAME: &str = "store::tests::concurrent_hardlink_restores_tolerate_shared_inode_ctime_updates";
+        if std::env::var("FORGE_STORE_LINK_MODE").ok().as_deref() != Some("hardlink") {
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([NAME, "--exact", "--test-threads=1"])
+                .env("FORGE_STORE_LINK_MODE", "hardlink")
+                .env_remove("FORGE_STORE_NO_CLONE")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            assert!(out.status.success() && stdout.contains("1 passed"), "{stdout}{}", String::from_utf8_lossy(&out.stderr));
+            return;
+        }
+        let dir = test_dir("hardlink-concurrent");
+        let store = Store::open(&dir.join("store")).unwrap();
+        let target = dir.join("targets");
+        fs::create_dir_all(&target).unwrap();
+
+        // 1. Concurrent `AllowSharedHardlink` restores on a freshly ingested
+        //    blob (`nlink == 1`, `0600`) must all succeed via hardlink without
+        //    failing `same_file_version` when peer links advance `st_ctime`.
+        let threads = 8;
+        for round in 0..16 {
+            let mut payload = vec![(round as u8).wrapping_mul(37); 512 * 1024 + round];
+            payload[0] = round as u8;
+            let sha = store.ingest_bytes(&payload).unwrap();
+            let output = Output { rel: format!("libshared_{round}.rlib"), sha: sha.clone(), size: payload.len() as u64, exec: false };
+            let barrier = std::sync::Barrier::new(threads);
+            let results: Vec<Method> = std::thread::scope(|s| {
+                let mut handles = Vec::with_capacity(threads);
+                for t in 0..threads {
+                    let barrier = &barrier;
+                    let store = &store;
+                    let output = &output;
+                    let dest = target.join(format!("r{round}_wt{t}.rlib"));
+                    handles.push(s.spawn(move || {
+                        barrier.wait();
+                        let staged = store
+                            .stage_output_with_policy(output, dest, &mut Vec::new(), RestorePolicy::AllowSharedHardlink, None)
+                            .unwrap();
+                        let (_, method, _) = staged.publish_with_metadata().unwrap();
+                        method
+                    }));
+                }
+                handles.into_iter().map(|h| h.join().unwrap()).collect()
+            });
+            assert!(results.iter().all(|&m| m == Method::Hardlink), "round {round}: expected all hardlinks, got {results:?}");
+            let blob_md = fs::symlink_metadata(store.blob_path(&sha)).unwrap();
+            assert_eq!(blob_md.nlink(), (threads + 1) as u64);
+            assert_eq!(blob_md.permissions().mode() & 0o777, 0o444);
+        }
+
+        // 2. Concurrent `ExclusiveHardlinkOnly` restores on a fresh blob must
+        //    allow at most one hardlink and cleanly copy-fallback the rest.
+        let excl_threads = 4;
+        for round in 0..8 {
+            let payload = vec![0xA0u8.wrapping_add(round as u8); 64 * 1024 + round];
+            let sha = store.ingest_bytes(&payload).unwrap();
+            let output = Output { rel: format!("libexcl_{round}.rlib"), sha: sha.clone(), size: payload.len() as u64, exec: false };
+            let barrier = std::sync::Barrier::new(excl_threads);
+            let results: Vec<Method> = std::thread::scope(|s| {
+                let mut handles = Vec::with_capacity(excl_threads);
+                for t in 0..excl_threads {
+                    let barrier = &barrier;
+                    let store = &store;
+                    let output = &output;
+                    let dest = target.join(format!("e{round}_wt{t}.rlib"));
+                    handles.push(s.spawn(move || {
+                        barrier.wait();
+                        let staged = store
+                            .stage_output_with_policy(output, dest, &mut Vec::new(), RestorePolicy::ExclusiveHardlinkOnly, None)
+                            .unwrap();
+                        let (_, method, _) = staged.publish_with_metadata().unwrap();
+                        method
+                    }));
+                }
+                handles.into_iter().map(|h| h.join().unwrap()).collect()
+            });
+            let hardlinks = results.iter().filter(|&&m| m == Method::Hardlink).count();
+            let copies = results.iter().filter(|&&m| m == Method::Copy).count();
+            assert_eq!(hardlinks, 1, "round {round}: expected exactly 1 exclusive hardlink, got {results:?}");
+            assert_eq!(copies, excl_threads - 1, "round {round}: expected remaining copies, got {results:?}");
+            assert_eq!(fs::symlink_metadata(store.blob_path(&sha)).unwrap().nlink(), 2);
+        }
+
+        // 3. Publication still rejects tampering (e.g. swapping a staged hardlink
+        //    or making it writable) before rename.
+        let payload = b"readonly hardlink tamper check";
+        let sha = store.ingest_bytes(payload).unwrap();
+        let output = Output { rel: "libtamper.rlib".into(), sha, size: payload.len() as u64, exec: false };
+        let dest = target.join("libtamper.rlib");
+        let staged = store
+            .stage_output_with_policy(&output, dest.clone(), &mut Vec::new(), RestorePolicy::AllowSharedHardlink, None)
+            .unwrap();
+        assert_eq!(staged.method, Method::Hardlink);
+        fs::remove_file(&staged.tmp).unwrap();
+        fs::write(&staged.tmp, b"replaced payload").unwrap();
+        assert_eq!(staged.publish_with_metadata().unwrap_err().kind(), io::ErrorKind::InvalidData);
+        assert!(!dest.exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn reflink_cache_does_not_cache_per_file_einval() {
         assert!(reflink_cache::is_unsupported_error(&io::Error::from_raw_os_error(libc::EOPNOTSUPP)));
         assert!(reflink_cache::is_unsupported_error(&io::Error::from_raw_os_error(libc::ENOSYS)));
@@ -5886,12 +6553,200 @@ mod tests {
         let r = store.gc(&GcOpts { older_than: None, max_bytes: None, all: false }).unwrap();
         assert_eq!(r.blobs_removed, 1);
         let status = store.status();
-        assert_eq!(r.bytes_left, status.manifest_bytes + status.blob_bytes);
+        assert_eq!(r.bytes_left, status.bytes());
         assert!(store.read_blob(&orphan).is_err());
         let r = store.gc(&GcOpts { older_than: None, max_bytes: None, all: true }).unwrap();
         assert_eq!(r.units_kept, 0);
         assert_eq!(r.bytes_left, 0);
         assert_eq!(store.status().blobs, 0);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// `max_size` bounds what `verify` quarantined too: quarantined files go
+    /// in the units' LRU order, and a quarantined link is not followed.
+    #[cfg(unix)]
+    #[test]
+    fn quarantine_shares_the_size_budget() {
+        let dir = test_dir("gc-quarantine");
+        let store = Store::open(&dir.join("store")).unwrap();
+        let (old, new) = ("a".repeat(64), "b".repeat(64));
+        put(&store, &dir, &old, &"1".repeat(64), "old", &[1; 300]);
+        put(&store, &dir, &new, &"2".repeat(64), "new", &[2; 300]);
+        fs::create_dir_all(store.quarantine_dir()).unwrap();
+        let quarantined = store.quarantine_dir().join("blob.1");
+        fs::write(&quarantined, [0; 500]).unwrap();
+        let outside = dir.join("outside");
+        fs::write(&outside, [0; 10_000]).unwrap();
+        std::os::unix::fs::symlink(&outside, store.quarantine_dir().join("link.2")).unwrap();
+        let now = SystemTime::now();
+        let (old_unit, new_unit) = (store.unit_dir(&old).join("1".repeat(64)), store.unit_dir(&new).join("2".repeat(64)));
+        for (path, seconds_ago) in [(&quarantined, 30), (&old_unit, 20), (&new_unit, 10)] {
+            fs::File::options().write(true).open(path).unwrap().set_modified(now - Duration::from_secs(seconds_ago)).unwrap();
+        }
+        let manifests = fs::metadata(&old_unit).unwrap().len() + fs::metadata(&new_unit).unwrap().len();
+        let st = store.status();
+        assert_eq!((st.manifest_bytes, st.quarantine_bytes), (manifests, 500));
+        assert_eq!(st.bytes(), manifests + 300 + 300 + 8 + 500);
+
+        // Under the budget, all of it is counted as left.
+        let r = store.gc(&GcOpts { older_than: None, max_bytes: None, all: false }).unwrap();
+        assert_eq!(r.bytes_left, st.bytes());
+
+        // The newest unit fits; the quarantined file, older, goes first (not
+        // counted as a blob), then the old unit and its output.
+        let budget = fs::metadata(&new_unit).unwrap().len() + 300 + 8;
+        let r = store.gc(&GcOpts { older_than: None, max_bytes: Some(budget), all: false }).unwrap();
+        assert_eq!((r.units_removed, r.units_kept, r.blobs_removed, r.bytes_left), (1, 1, 1, budget));
+        assert_eq!(store.status().bytes(), budget);
+        assert!(!quarantined.exists() && outside.exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn key_records_live_as_long_as_their_units() {
+        let dir = test_dir("key-records");
+        let store = Store::open(&dir.join("store")).unwrap();
+        let (live, gone) = ("a".repeat(64), "b".repeat(64));
+        put(&store, &dir, &live, &"1".repeat(64), "live", b"live output");
+        store.write_key_record("serde", &live, "live record").unwrap();
+        store.write_key_record("serde", &gone, "orphan record").unwrap();
+        store.write_key_record("syn", &gone, "other package").unwrap();
+        assert!(store.write_key_record("serde", "../escape", "x").is_err());
+        let texts = |package| store.key_records(package, 10).into_iter().map(|(_, _, text)| text).collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(texts("serde"), ["live record".to_owned(), "orphan record".to_owned()].into());
+        assert_eq!(store.key_records("serde", 1).len(), 1);
+        // A record is not a manifest: `verify` does not see them, and
+        // `status` counts their bytes, not units.
+        assert_eq!((store.status().units, store.verify(true).problems.len()), (1, 0));
+        // `gc` drops the records of units that are gone, and the packages
+        // left without any.
+        let keep = GcOpts { older_than: None, max_bytes: None, all: false };
+        store.gc(&keep).unwrap();
+        assert_eq!(texts("serde"), ["live record".to_owned()].into());
+        assert!(texts("syn").is_empty() && !store.keys_dir("syn").exists());
+        store.gc(&GcOpts { all: true, ..keep }).unwrap();
+        assert!(texts("serde").is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Under `store.max_size`, key records count like the rest of the
+    /// store, quarantined files included: the collection after builds
+    /// reaches its target by evicting units with their records, in the same
+    /// LRU order as quarantined files, and leaves no record without its unit.
+    #[test]
+    fn key_records_count_toward_the_collection_after_builds() {
+        let dir = test_dir("gc-auto-keys");
+        let store = Store::open(&dir.join("store")).unwrap();
+        let now = SystemTime::now();
+        let age = |path: &Path, minutes: u64| fs::File::options().write(true).open(path).unwrap().set_modified(now - Duration::from_secs(60 * minutes)).unwrap();
+        // Unit `n`, last used `100 - n` minutes ago, its record most of its size.
+        let units: Vec<PathBuf> = (0..10u64)
+            .map(|n| {
+                let k1 = format!("{n:064x}");
+                put(&store, &dir, &k1, &"1".repeat(64), &format!("unit{n}"), &[n as u8; 100]);
+                store.write_key_record("serde", &k1, &"r".repeat(2000)).unwrap();
+                let manifest = store.unit_dir(&k1).join("1".repeat(64));
+                age(&manifest, 100 - n);
+                manifest
+            })
+            .collect();
+        // Older than every unit: the first to go.
+        fs::create_dir_all(store.quarantine_dir()).unwrap();
+        let quarantined = store.quarantine_dir().join("damaged");
+        fs::write(&quarantined, [0; 500]).unwrap();
+        age(&quarantined, 200);
+        let st = store.status();
+        assert_eq!((st.units, st.quarantine_bytes), (10, 500));
+        assert!(st.manifest_bytes > 10 * 2000);
+
+        let max = st.bytes() - 1;
+        let target = auto_gc_target(max);
+        assert_eq!(store.auto_gc(max).unwrap(), AutoGc::Collected);
+        let after = store.status().bytes();
+        assert!(after <= target, "{after} bytes left over a target of {target}");
+        assert!(!quarantined.exists());
+        let gone = units.iter().take_while(|m| !m.exists()).count();
+        assert!(gone > 0 && units[gone..].iter().all(|m| m.exists()), "evicted out of LRU order");
+        let mut recorded: Vec<String> = store.key_records("serde", usize::MAX).into_iter().map(|(k1, _, _)| k1).collect();
+        recorded.sort();
+        let stored: Vec<String> = (gone as u64..10).map(|n| format!("{n:064x}")).collect();
+        assert_eq!(recorded, stored);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A key record is a regular file in directories of the store: a link
+    /// or a directory in its place, or a linked directory on its way, is
+    /// no record, and a link is neither followed nor counted.
+    #[cfg(unix)]
+    #[test]
+    fn key_records_are_files_in_the_store_never_links() {
+        let dir = test_dir("key-record-links");
+        let store = Store::open(&dir.join("store")).unwrap();
+        let (file, link, folder) = ("a".repeat(64), "b".repeat(64), "c".repeat(64));
+        assert!(!store.has_key_record("serde", &file));
+        store.write_key_record("serde", &file, "record").unwrap();
+        assert!(store.has_key_record("serde", &file));
+        assert!(!store.has_key_record("serde", "../escape"));
+        let outside = dir.join("outside");
+        fs::write(&outside, [0; 10_000]).unwrap();
+        std::os::unix::fs::symlink(&outside, store.keys_dir("serde").join(&link)).unwrap();
+        fs::create_dir(store.keys_dir("serde").join(&folder)).unwrap();
+        assert!(!store.has_key_record("serde", &link) && !store.has_key_record("serde", &folder));
+        assert_eq!(store.status().manifest_bytes, "record".len() as u64);
+        // A package directory that is a link: nothing in it is a record.
+        std::os::unix::fs::symlink(store.keys_dir("serde"), store.keys_dir("syn")).unwrap();
+        assert!(!store.has_key_record("syn", &file));
+        assert!(store.key_records("syn", 10).is_empty());
+        // `gc` removes the link (no unit is stored under its name), not what
+        // it points to.
+        store.gc(&GcOpts { older_than: None, max_bytes: None, all: false }).unwrap();
+        assert!(outside.exists() && !store.keys_dir("serde").join(&link).exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Key records count in `status` and `gc --max-size` like the manifests
+    /// they describe: shared by the units of their key, like a blob, a
+    /// record goes with the last of them, and the budget holds for all.
+    #[test]
+    fn key_records_share_the_size_budget_with_their_units() {
+        let dir = test_dir("gc-keys");
+        let store = Store::open(&dir.join("store")).unwrap();
+        let (old, new) = ("a".repeat(64), "b".repeat(64));
+        let units = [(&old, "1".repeat(64), 1u8, 30), (&old, "2".repeat(64), 2, 20), (&new, "3".repeat(64), 3, 10)];
+        let now = SystemTime::now();
+        let mut manifest = Vec::new();
+        for (k1, k2, byte, seconds_ago) in &units {
+            put(&store, &dir, k1, k2, &format!("out{byte}"), &[*byte; 300]);
+            let path = store.unit_dir(k1).join(k2);
+            fs::File::options().write(true).open(&path).unwrap().set_modified(now - Duration::from_secs(*seconds_ago)).unwrap();
+            manifest.push(fs::metadata(&path).unwrap().len());
+        }
+        store.write_key_record("serde", &old, &"o".repeat(1000)).unwrap();
+        store.write_key_record("serde", &new, &"n".repeat(1000)).unwrap();
+        let st = store.status();
+        assert_eq!(st.manifest_bytes, manifest.iter().sum::<u64>() + 2000);
+        // Three outputs, and the diagnostics all of them share.
+        assert_eq!(st.blob_bytes, 3 * 300 + 8);
+        let total = st.manifest_bytes + st.blob_bytes;
+
+        // Within the budget, all of it is left.
+        let r = store.gc(&GcOpts { older_than: None, max_bytes: None, all: false }).unwrap();
+        assert_eq!(r.bytes_left, total);
+
+        // The oldest unit goes alone: the other unit of its key keeps the record.
+        let budget = total - manifest[0] - 300;
+        let r = store.gc(&GcOpts { older_than: None, max_bytes: Some(budget), all: false }).unwrap();
+        assert_eq!((r.units_removed, r.units_kept, r.bytes_left), (1, 2, budget));
+        assert_eq!(store.key_records("serde", 10).len(), 2);
+
+        // The last unit of a key takes its record along.
+        let budget = manifest[2] + 1000 + 300 + 8;
+        let r = store.gc(&GcOpts { older_than: None, max_bytes: Some(budget), all: false }).unwrap();
+        assert_eq!((r.units_removed, r.units_kept, r.bytes_left), (1, 1, budget));
+        let st = store.status();
+        assert_eq!(st.manifest_bytes + st.blob_bytes, budget);
+        let left = store.key_records("serde", 10).into_iter().map(|(k1, _, _)| k1).collect::<Vec<_>>();
+        assert_eq!(left, [new]);
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -5948,14 +6803,131 @@ mod tests {
         fs::remove_file(store.unit_dir(&"a".repeat(64)).join("1".repeat(64))).unwrap();
         let live = store.status();
         let budget = 64 + 8 + live.manifest_bytes;
-        assert!(live.manifest_bytes + live.blob_bytes > budget);
+        assert!(live.bytes() > budget);
 
         let r = store.gc(&GcOpts { older_than: None, max_bytes: Some(budget), all: false }).unwrap();
         assert_eq!((r.units_removed, r.units_kept, r.blobs_removed, r.bytes_freed), (0, 1, 1, 4096));
         assert_eq!(r.bytes_left, budget);
         let after = store.status();
-        assert_eq!(after.manifest_bytes + after.blob_bytes, budget);
+        assert_eq!(after.bytes(), budget);
         assert!(store.read_blob(&evicted.outputs[0].sha).is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Above `--max-size`, binaries and test harnesses go before the
+    /// libraries builds reuse, however recently each was used, and each
+    /// group goes least recently used first, the libraries with whole-program
+    /// objects and quarantined files. A manifest without the mark (as older
+    /// forge wrote them) is a library.
+    #[test]
+    fn max_size_evicts_final_links_before_libraries() {
+        let dir = test_dir("gc-final-links-first");
+        let store = Store::open(&dir.join("store")).unwrap();
+        let k2 = "1".repeat(64);
+        let unit = |k1: &str| store.unit_dir(&k1.repeat(64)).join(&k2);
+        let final_link = |k1: &str, name: &str, content: &[u8]| {
+            let mut m = put(&store, &dir, &k1.repeat(64), &k2, name, content);
+            m.final_link = true;
+            store.write_manifest(&k1.repeat(64), &k2, &m).unwrap();
+            m
+        };
+        let older_blob = store.ingest_bytes(&[3; 300]).unwrap();
+        let stderr = store.ingest_bytes(b"warning\n").unwrap();
+        let older = format!("forge-manifest\t2\ncrate\tolder\ncreated\t1\nms\t5\nout\t{older_blob}\t300\t0\tlibolder.rlib\nstderr\t{stderr}\nstdout\t\nend\n");
+        store.write_file(&unit("a"), older.as_bytes()).unwrap();
+        put(&store, &dir, &"b".repeat(64), &k2, "lib", &[4; 200]);
+        let bin = final_link("c", "bin", &[5; 1000]);
+        let test = final_link("d", "test", &[6; 700]);
+        let objects = store.lto_dir().join("deps-key");
+        fs::create_dir_all(&objects).unwrap();
+        let object = objects.join("whole.o");
+        fs::write(&object, [0; 30]).unwrap();
+        fs::create_dir_all(store.quarantine_dir()).unwrap();
+        let quarantined = store.quarantine_dir().join("blob.1");
+        fs::write(&quarantined, [0; 40]).unwrap();
+        let now = SystemTime::now();
+        for (path, seconds_ago) in [(quarantined.clone(), 300), (object.clone(), 200), (unit("a"), 100), (unit("b"), 50), (unit("c"), 40), (unit("d"), 10)] {
+            fs::File::options().write(true).open(path).unwrap().set_modified(now - Duration::from_secs(seconds_ago)).unwrap();
+        }
+        let size = |path: PathBuf| fs::metadata(path).unwrap().len();
+        let on_disk = || store.status().bytes();
+        let gc = |max| store.gc(&GcOpts { older_than: None, max_bytes: Some(max), all: false }).unwrap();
+        let alive = |k1: &str| unit(k1).exists();
+        let total = on_disk();
+        let libraries = size(unit("a")) + 300 + size(unit("b")) + 200 + 8 + 30 + 40;
+        assert_eq!(total, libraries + size(unit("c")) + 1000 + size(unit("d")) + 700);
+
+        // One byte over: the least recently used final link goes, though
+        // both libraries, the object and the quarantined file are older.
+        let bin_bytes = size(unit("c")) + 1000;
+        let r = gc(total - 1);
+        assert_eq!((r.units_removed, r.blobs_removed, r.bytes_left), (1, 1, total - bin_bytes));
+        assert!(!alive("c") && alive("d") && alive("a") && alive("b") && object.exists() && quarantined.exists());
+        assert!(store.read_blob(&bin.outputs[0].sha).is_err());
+        // Down to the libraries: the other final link goes, though used
+        // more recently than any of them.
+        let r = gc(libraries);
+        assert_eq!((r.units_removed, r.blobs_removed, r.bytes_left), (1, 1, libraries));
+        assert!(!alive("d") && alive("a") && alive("b") && object.exists() && quarantined.exists());
+        assert!(store.read_blob(&test.outputs[0].sha).is_err());
+        assert_eq!(on_disk(), libraries);
+        // Then libraries, whole-program objects and quarantined files in one
+        // LRU order: the quarantined file (not a store file), the object,
+        // then the unmarked library, older than the other.
+        let r = gc(libraries - 1);
+        assert_eq!((r.units_removed, r.blobs_removed, r.bytes_left), (0, 0, libraries - 40));
+        assert!(!quarantined.exists() && object.exists());
+        let r = gc(libraries - 41);
+        assert_eq!((r.units_removed, r.blobs_removed, r.bytes_left), (0, 1, libraries - 70));
+        assert!(!object.exists() && alive("a") && alive("b"));
+        let older_bytes = size(unit("a")) + 300;
+        let r = gc(libraries - 71);
+        assert_eq!((r.units_removed, r.blobs_removed, r.bytes_left), (1, 1, libraries - 70 - older_bytes));
+        assert!(!alive("a") && alive("b"));
+        assert!(store.read_blob(&older_blob).is_err() && store.read_blob(&stderr).is_ok());
+        assert_eq!(on_disk(), r.bytes_left);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A final link evicted for `--max-size` takes its incremental session
+    /// record and files with it; a library's stays with the library.
+    #[test]
+    fn max_size_evicts_a_final_link_s_incremental_session_with_it() {
+        let dir = test_dir("gc-final-link-incr");
+        let store = Store::open(&dir.join("store")).unwrap();
+        let (lib_k1, bin_k1, k2) = ("a".repeat(64), "b".repeat(64), "1".repeat(64));
+        let session = |name: &str, bytes: &[u8]| IncrementalSession {
+            crate_dir: format!("{name}-1abc"),
+            session_dir: "s-1000-2000-abcdef".into(),
+            files: vec![IncrementalFile { name: "dep-graph.bin".into(), sha: store.ingest_bytes(bytes).unwrap(), size: bytes.len() as u64 }],
+        };
+        put(&store, &dir, &lib_k1, &k2, "lib", &[1; 100]);
+        let lib_session = session("lib", &[2; 100]);
+        store.write_incremental(&lib_k1, &k2, &lib_session).unwrap();
+        let mut bin = put(&store, &dir, &bin_k1, &k2, "bin", &[3; 100]);
+        bin.final_link = true;
+        store.write_manifest(&bin_k1, &k2, &bin).unwrap();
+        let bin_session = session("bin", &[4; 500]);
+        store.write_incremental(&bin_k1, &k2, &bin_session).unwrap();
+        // The library is the least recently used.
+        let now = SystemTime::now();
+        for (k1, seconds_ago) in [(&lib_k1, 100), (&bin_k1, 10)] {
+            fs::File::options().write(true).open(store.unit_dir(k1).join(&k2)).unwrap()
+                .set_modified(now - Duration::from_secs(seconds_ago)).unwrap();
+        }
+        let on_disk = || {
+            let status = store.status();
+            status.manifest_bytes + status.blob_bytes
+        };
+        let total = on_disk();
+
+        let r = store.gc(&GcOpts { older_than: None, max_bytes: Some(total - 1), all: false }).unwrap();
+        assert_eq!((r.units_removed, r.units_kept, r.blobs_removed), (1, 1, 2));
+        assert!(!store.unit_dir(&bin_k1).join(&k2).exists() && !store.incr_path(&bin_k1, &k2).exists());
+        assert!(store.read_blob(&bin_session.files[0].sha).is_err());
+        assert_eq!(store.read_incremental(&lib_k1, &k2), Some(lib_session.clone()));
+        assert!(store.read_blob(&lib_session.files[0].sha).is_ok());
+        assert_eq!(on_disk(), r.bytes_left);
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -5964,7 +6936,7 @@ mod tests {
         let dir = test_dir("gc-write-lock");
         let root = dir.join("store");
         let store = Store::open(&root).unwrap();
-        let lock = store.write_lock().unwrap();
+        let lock = store.write_lock().unwrap().unwrap();
         let sha = store.ingest_bytes(b"output of a running build").unwrap();
         let (done, finished) = std::sync::mpsc::channel();
         let gc = std::thread::spawn(move || {
@@ -5989,12 +6961,318 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    /// What a build stores and what `store.max_size` collects in the
+    /// background never wait for each other: whoever comes second gives up.
+    #[test]
+    fn writers_and_try_gc_never_wait_for_each_other() {
+        let dir = test_dir("gc-try-lock");
+        let store = Store::open(&dir.join("store")).unwrap();
+        put(&store, &dir, &"a".repeat(64), &"1".repeat(64), "unit", &[1; 4096]);
+        let opts = GcOpts { older_than: None, max_bytes: Some(0), all: false };
+        let quick = |started: std::time::Instant| assert!(started.elapsed() < Duration::from_secs(2), "waited {:?}", started.elapsed());
+
+        let writer = store.write_lock().unwrap().expect("no gc runs");
+        let started = std::time::Instant::now();
+        assert!(store.try_gc(&opts).unwrap().is_none(), "collected while a unit was being stored");
+        quick(started);
+        assert_eq!(store.manifests(&"a".repeat(64)).count(), 1);
+        assert!(store.write_lock().unwrap().is_some(), "writers share the lock");
+        drop(writer);
+
+        let gc = store.lock(true, true).unwrap().unwrap();
+        let started = std::time::Instant::now();
+        assert!(store.write_lock().unwrap().is_none(), "a writer got the lock during a gc");
+        assert!(store.try_gc(&opts).unwrap().is_none(), "two collections at once");
+        quick(started);
+        drop(gc);
+
+        let r = store.try_gc(&opts).unwrap().expect("nobody holds the lock");
+        assert_eq!((r.units_removed, r.bytes_left), (1, 0));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Builds storing units while `store.max_size` collections run: every
+    /// unit left is whole, and the store ends within its budget.
+    #[test]
+    fn collections_during_writes_leave_only_complete_units() {
+        let dir = test_dir("gc-concurrent");
+        let root = dir.join("store");
+        Store::open(&root).unwrap();
+        let budget = 64 * 1024;
+        let stop = std::sync::Arc::new(AtomicBool::new(false));
+        let writers: Vec<_> = (0..4u64)
+            .map(|w| {
+                let (root, dir) = (root.clone(), dir.clone());
+                std::thread::spawn(move || {
+                    let store = Store::new(&root);
+                    let (mut stored, mut skipped) = (0u32, 0u32);
+                    for i in 0..u64::MAX {
+                        if stored == 30 {
+                            break;
+                        }
+                        // The wrapper's order: lock, files, manifest, unlock.
+                        let Some(_lock) = store.write_lock().unwrap() else {
+                            skipped += 1;
+                            std::thread::yield_now();
+                            continue;
+                        };
+                        let content: Vec<u8> = (0..4096 + i).map(|b| (b * 31 + w * 7 + i) as u8).collect();
+                        let file = dir.join(format!("out-{w}-{i}"));
+                        fs::write(&file, &content).unwrap();
+                        let sha = hash::hex_of(&content);
+                        store.ingest_file(&file, &sha).unwrap();
+                        let m = Manifest {
+                            crate_name: format!("c{w}"),
+                            outputs: vec![Output { rel: format!("lib{w}-{i}.rlib"), sha, size: content.len() as u64, exec: false }],
+                            stderr: store.ingest_replay(b"").unwrap(),
+                            ..Manifest::default()
+                        };
+                        let key = |n: u64| format!("{:064x}", n);
+                        store.write_manifest(&key(w * 1000 + i + 1), &key(1), &m).unwrap();
+                        stored += 1;
+                    }
+                    (stored, skipped)
+                })
+            })
+            .collect();
+        let collector = {
+            let (root, stop) = (root.clone(), stop.clone());
+            std::thread::spawn(move || {
+                let store = Store::new(&root);
+                let opts = GcOpts { older_than: None, max_bytes: Some(budget), all: false };
+                let mut collected = 0;
+                while !stop.load(Ordering::Relaxed) || collected == 0 {
+                    collected += store.try_gc(&opts).unwrap().is_some() as u32;
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                collected
+            })
+        };
+        let stored: u32 = writers.into_iter().map(|w| w.join().unwrap().0).sum();
+        stop.store(true, Ordering::Relaxed);
+        collector.join().unwrap();
+        assert_eq!(stored, 4 * 30);
+
+        let store = Store::new(&root);
+        let r = store.gc(&GcOpts { older_than: None, max_bytes: Some(budget), all: false }).unwrap();
+        assert!(r.bytes_left <= budget, "{} bytes left over a budget of {budget}", r.bytes_left);
+        let audit = store.verify(true);
+        assert!(audit.problems.is_empty(), "{:?}", audit.problems);
+        assert_eq!(audit.units_ok, r.units_kept);
+        assert!(r.units_kept > 0);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Records that the last automatic collection of `store` started `at`.
+    fn auto_gc_started(store: &Store, at: SystemTime) {
+        fs::File::options().write(true).open(store.root.join("gc.auto")).unwrap().set_modified(at).unwrap();
+    }
+
+    /// `store.max_size` after builds collects in `gc --max-size` order: final
+    /// links first, least recently used first, then libraries and
+    /// quarantined files in one LRU order, stopping as soon as the store is
+    /// at or under 90% of the budget.
+    #[test]
+    fn auto_gc_evicts_final_links_before_libraries_down_to_ninety_percent() {
+        let dir = test_dir("gc-auto-final-links");
+        let store = Store::open(&dir.join("store")).unwrap();
+        let now = SystemTime::now();
+        let k2 = "1".repeat(64);
+        // Unit `n`, last used `minutes_ago`: its manifest and what it takes
+        // in the store (manifest and its own output; the diagnostics blob is
+        // shared by all).
+        let unit = |n: u64, final_link: bool, minutes_ago: u64| {
+            let k1 = format!("{n:064x}");
+            let mut m = put(&store, &dir, &k1, &k2, &format!("unit{n:02}"), &[n as u8; 1000]);
+            if final_link {
+                m.final_link = true;
+                store.write_manifest(&k1, &k2, &m).unwrap();
+            }
+            let manifest = store.unit_dir(&k1).join(&k2);
+            fs::File::options().write(true).open(&manifest).unwrap().set_modified(now - Duration::from_secs(60 * minutes_ago)).unwrap();
+            let bytes = fs::metadata(&manifest).unwrap().len() + 1000;
+            (manifest, bytes)
+        };
+        let libraries: Vec<(PathBuf, u64)> = (0..12).map(|n| unit(n, false, 200 - n)).collect();
+        let finals: Vec<(PathBuf, u64)> = (12..16).map(|n| unit(n, true, 30 - n)).collect();
+        fs::create_dir_all(store.quarantine_dir()).unwrap();
+        let quarantined = store.quarantine_dir().join("blob.1");
+        fs::write(&quarantined, [0; 1000]).unwrap();
+        fs::File::options().write(true).open(&quarantined).unwrap().set_modified(now - Duration::from_secs(60 * 300)).unwrap();
+        // How many of `entries` (in eviction order) go to bring `total` to `target`.
+        let evicted = |entries: &[u64], total: u64, target: u64| {
+            let mut left = total;
+            let n = entries.iter().take_while(|&&bytes| {
+                let over = left > target;
+                if over {
+                    left -= bytes;
+                }
+                over
+            }).count();
+            (n, left)
+        };
+
+        // One byte over: only final links go, though every library and the
+        // quarantined file are older, and no more than reach the target.
+        let total = store.status().bytes();
+        let max = total - 1;
+        let target = auto_gc_target(max);
+        let final_bytes: Vec<u64> = finals.iter().map(|f| f.1).collect();
+        let (gone, left) = evicted(&final_bytes, total, target);
+        assert!((2..finals.len()).contains(&gone), "{gone} final links to evict");
+        assert_eq!(store.auto_gc(max).unwrap(), AutoGc::Collected);
+        assert_eq!(store.status().bytes(), left);
+        assert!(left <= target && left + final_bytes[gone - 1] > target);
+        assert!(finals[..gone].iter().all(|f| !f.0.exists()) && finals[gone..].iter().all(|f| f.0.exists()));
+        assert!(libraries.iter().all(|l| l.0.exists()) && quarantined.exists());
+
+        // A budget only the libraries fit: the other final links go, then
+        // the quarantined file and the oldest libraries, down to 90%.
+        auto_gc_started(&store, now - AUTO_GC_INTERVAL);
+        let max = 1000 + 8 + libraries.iter().map(|l| l.1).sum::<u64>();
+        let target = auto_gc_target(max);
+        let order: Vec<u64> = final_bytes[gone..].iter().copied().chain([1000]).chain(libraries.iter().map(|l| l.1)).collect();
+        let (n, left) = evicted(&order, store.status().bytes(), target);
+        let libraries_gone = n - (finals.len() - gone) - 1;
+        assert!((1..libraries.len()).contains(&libraries_gone), "{libraries_gone} libraries to evict");
+        assert_eq!(store.auto_gc(max).unwrap(), AutoGc::Collected);
+        assert_eq!(store.status().bytes(), left);
+        assert!(left <= target);
+        assert!(finals.iter().all(|f| !f.0.exists()) && !quarantined.exists());
+        assert!(libraries[..libraries_gone].iter().all(|l| !l.0.exists()) && libraries[libraries_gone..].iter().all(|l| l.0.exists()));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// `store.max_size` after builds: a store just over it goes down to 90%
+    /// of it, so the units the next builds store fit without another
+    /// collection; and within `AUTO_GC_INTERVAL` of one, a build neither
+    /// walks the store nor takes its lock, however large it is.
+    #[test]
+    fn auto_gc_collects_to_ninety_percent_once_per_interval() {
+        let dir = test_dir("gc-auto");
+        let store = Store::open(&dir.join("store")).unwrap();
+        let now = SystemTime::now();
+        // Unit `n`, last used `100 - n` minutes ago: the higher, the newer.
+        let unit = |n: u64| {
+            let k1 = format!("{n:064x}");
+            put(&store, &dir, &k1, &"1".repeat(64), &format!("unit{n:02}"), &[n as u8; 1000]);
+            let manifest = store.unit_dir(&k1).join("1".repeat(64));
+            fs::File::options().write(true).open(&manifest).unwrap().set_modified(now - Duration::from_secs(60 * (100 - n))).unwrap();
+            manifest
+        };
+        let units: Vec<PathBuf> = (0..20).map(unit).collect();
+        let max = store.status().bytes() - 1;
+        let target = auto_gc_target(max);
+        assert_eq!(target, max - max / 10);
+
+        // One byte over: the least recently used ~10% go, not one unit.
+        assert!(store.auto_gc_due());
+        assert_eq!(store.auto_gc(max).unwrap(), AutoGc::Collected);
+        let after = store.status().bytes();
+        assert!(after <= target, "{after} bytes left over a target of {target}");
+        let gone = units.iter().take_while(|m| !m.exists()).count();
+        assert!(units[gone..].iter().all(|m| m.exists()), "evicted out of LRU order");
+        assert!((2..=3).contains(&gone), "{gone} of 20 units evicted");
+
+        // The next build (`forge test` after `forge build`) stores a unit:
+        // it fits, and once due again the collection takes no lock (a writer
+        // holding it would make it `Busy`) and evicts nothing.
+        let stored = unit(20);
+        assert!(store.status().bytes() <= max);
+        auto_gc_started(&store, now - AUTO_GC_INTERVAL);
+        let writer = store.write_lock().unwrap().unwrap();
+        assert_eq!(store.auto_gc(max).unwrap(), AutoGc::WithinBudget);
+        drop(writer);
+        assert!(stored.exists() && !store.auto_gc_due());
+
+        // Within the interval, a store over its budget waits for the next one.
+        let newest: Vec<PathBuf> = (21..24).map(unit).collect();
+        assert!(store.status().bytes() > max);
+        assert_eq!(store.auto_gc(max).unwrap(), AutoGc::NotDue);
+        assert!(units[gone..].iter().chain(&newest).all(|m| m.exists()));
+
+        // A collection that finds a build storing a unit leaves it to the next build.
+        auto_gc_started(&store, now - AUTO_GC_INTERVAL);
+        let writer = store.write_lock().unwrap().unwrap();
+        assert_eq!(store.auto_gc(max).unwrap(), AutoGc::Busy);
+        drop(writer);
+        assert!(store.auto_gc_due());
+        assert_eq!(store.auto_gc(max).unwrap(), AutoGc::Collected);
+        assert!(store.status().bytes() <= target && newest.iter().all(|m| m.exists()));
+
+        // A time ahead of the clock does not put collections off.
+        auto_gc_started(&store, now + Duration::from_secs(86_400));
+        assert!(store.auto_gc_due());
+        // A store not created yet is left so, and starts no collection.
+        let missing = Store::new(&dir.join("missing"));
+        assert!(!missing.auto_gc_due());
+        assert_eq!(missing.auto_gc(1).unwrap(), AutoGc::WithinBudget);
+        assert!(!dir.join("missing").exists() && !missing.auto_gc_due());
+        fs::create_dir_all(dir.join("no-v2")).unwrap();
+        assert!(!Store::new(&dir.join("no-v2")).auto_gc_due());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Two builds finishing together both find the store due: the second
+    /// collection to start leaves `gc.auto` to the first (which holds the
+    /// store's lock while it collects) instead of finding that lock taken
+    /// and resetting the first one's time.
+    #[test]
+    fn a_concurrent_auto_gc_leaves_the_time_to_the_first() {
+        let dir = test_dir("gc-auto-race");
+        let store = Store::open(&dir.join("store")).unwrap();
+        let unit = store.unit_dir(&"a".repeat(64)).join("1".repeat(64));
+        put(&store, &dir, &"a".repeat(64), &"1".repeat(64), "unit", &[1; 4096]);
+        let stamp_time = || fs::metadata(store.root.join("gc.auto")).unwrap().modified().unwrap();
+
+        // Only the call that creates `gc.auto` may take it as never stamped.
+        let (first, created) = store.open_auto_gc_stamp().unwrap();
+        assert!(created);
+        assert!(!store.open_auto_gc_stamp().unwrap().1);
+
+        // The first, between its own check and its stamp: both still due.
+        first.set_modified(SystemTime::now() - 2 * AUTO_GC_INTERVAL).unwrap();
+        first.try_lock().unwrap();
+        let old = stamp_time();
+        let collecting = store.lock(true, true).unwrap().unwrap();
+        assert!(store.auto_gc_due());
+        assert_eq!(store.auto_gc(1).unwrap(), AutoGc::NotDue);
+        assert_eq!(stamp_time(), old, "the second collection changed the time");
+
+        // The first stamps and finishes: its time stands.
+        first.set_modified(SystemTime::now()).unwrap();
+        let new = stamp_time();
+        drop((collecting, first));
+        assert_eq!(store.auto_gc(1).unwrap(), AutoGc::NotDue);
+        assert_eq!(stamp_time(), new);
+        assert!(unit.exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn store_config_max_size_round_trips_and_validates() {
+        for (text, bytes) in [("\"8G\"", 8_000_000_000), ("\"500m\"", 500_000_000), ("\"1.5G\"", 1_500_000_000), ("4096", 4096)] {
+            let cfg = StoreConfig::parse(&format!("[store]\nmax_size = {text}\n")).unwrap();
+            assert_eq!(cfg.max_size, Some(bytes), "{text}");
+            assert_eq!(StoreConfig::parse(&cfg.to_toml()).unwrap(), cfg, "{text}");
+        }
+        assert_eq!(StoreConfig { max_size: Some(8_000_000_000), ..StoreConfig::default() }.to_toml(), "[store]\nmax_size = \"8G\"\n");
+        let both = StoreConfig { path: Some("/s".into()), max_size: Some(1_234), ..StoreConfig::default() };
+        assert_eq!(StoreConfig::parse(&both.to_toml()).unwrap(), both);
+        for bad in ["\"0\"", "0", "-5", "\"lots\"", "\"-1G\"", "true", "[1]"] {
+            assert!(StoreConfig::parse(&format!("[store]\nmax_size = {bad}\n")).is_err(), "{bad}");
+        }
+        for bytes in [1, 999, 1_000, 1_500, 2_000_000, 7_000_000_000, 1_234_567_890] {
+            assert_eq!(parse_size(&format_size(bytes)), Some(bytes));
+        }
+    }
+
     #[test]
     fn store_config_toml_round_trips_and_validates() {
         assert_eq!(StoreConfig::parse("").unwrap(), StoreConfig::default());
         assert_eq!(StoreConfig::parse("# comment only\n").unwrap(), StoreConfig::default());
 
-        let mut cfg = StoreConfig { path: Some("/mnt/nvme/forge store".into()), projects: BTreeMap::new() };
+        let mut cfg = StoreConfig { path: Some("/mnt/nvme/forge store".into()), ..StoreConfig::default() };
         cfg.projects.insert("/path/with \"quotes\" and \\slash".into(), "/stores/weird \"store\"".into());
         cfg.projects.insert("/work/café/repo".into(), "~/stores/café".into());
         let toml = cfg.to_toml();
@@ -6035,7 +7313,7 @@ mod tests {
         assert_eq!(resolved, ResolvedStore { path: home.join("store"), source: StoreSource::Default });
 
         // 3. Global [store] path (relative path resolves relative to $FORGE_HOME).
-        let mut cfg = StoreConfig { path: Some("custom-global".into()), projects: BTreeMap::new() };
+        let mut cfg = StoreConfig { path: Some("custom-global".into()), ..StoreConfig::default() };
         save_store_config(&home, &cfg).unwrap();
         let resolved = resolve_root_with_env(&home, &outside, None);
         assert_eq!(resolved, ResolvedStore { path: home.join("custom-global"), source: StoreSource::GlobalConfig });
@@ -6136,7 +7414,7 @@ mod tests {
         let project = dir.join("project");
         fs::create_dir_all(&project).unwrap();
 
-        let cfg = StoreConfig { path: Some(dir.join("good-store").to_str().unwrap().to_owned()), projects: BTreeMap::new() };
+        let cfg = StoreConfig { path: Some(dir.join("good-store").to_str().unwrap().to_owned()), ..StoreConfig::default() };
         save_store_config(&home, &cfg).unwrap();
         let file = config_path(&home);
         assert_eq!(fs::symlink_metadata(&home).unwrap().permissions().mode() & 0o777, 0o700);
@@ -6147,12 +7425,22 @@ mod tests {
         fs::set_permissions(&file, fs::Permissions::from_mode(0o644)).unwrap();
         assert_eq!(resolve_root_with_env(&home, &project, None).source, StoreSource::GlobalConfig);
 
-        // Group- or world-writable modes on config.toml are refused safely.
+        // Group- or world-writable modes on config.toml are refused safely,
+        // unless only the user's private group can write. (No group is
+        // trusted for the refusals: the test's group may be gid 0, as root
+        // or on macOS under `/tmp`, which may write.)
+        let euid = unsafe { libc::geteuid() };
+        let gid = fs::metadata(&file).unwrap().gid();
+        let no_group = crate::trust::Writers { groups: Vec::new(), ..crate::trust::Writers::strict(euid) };
+        let private = crate::trust::Writers { groups: vec![0, gid], ..no_group.clone() };
         for bad_mode in [0o664, 0o666, 0o620, 0o602, 0o622] {
             fs::set_permissions(&file, fs::Permissions::from_mode(bad_mode)).unwrap();
-            assert!(read_trusted_config(&file).is_err(), "mode {:04o} must be rejected", bad_mode);
-            let fallback = resolve_root_with_env(&home, &project, None);
-            assert_eq!(fallback, ResolvedStore { path: home.join("store"), source: StoreSource::Default });
+            assert!(read_trusted_config_for(&file, &no_group).is_err(), "mode {:04o} must be rejected", bad_mode);
+            assert_eq!(read_trusted_config_for(&file, &private).is_ok(), bad_mode & 0o002 == 0, "mode {bad_mode:04o}");
+            if bad_mode & 0o002 != 0 {
+                let fallback = resolve_root_with_env(&home, &project, None);
+                assert_eq!(fallback, ResolvedStore { path: home.join("store"), source: StoreSource::Default });
+            }
         }
         fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
 
@@ -6167,15 +7455,19 @@ mod tests {
         fs::remove_file(&hardlink).unwrap();
         assert_eq!(resolve_root_with_env(&home, &project, None).source, StoreSource::GlobalConfig);
 
-        // Group- or world-writable $FORGE_HOME directory (e.g. 0777, 0775) is refused safely.
+        // Group- or world-writable $FORGE_HOME directory (e.g. 0777, 0775) is
+        // refused safely, unless only the user's private group can write.
         for bad_dir_mode in [0o777, 0o775, 0o720, 0o702] {
             fs::set_permissions(&home, fs::Permissions::from_mode(bad_dir_mode)).unwrap();
-            let err = read_trusted_config(&file).unwrap_err();
+            let err = read_trusted_config_for(&file, &no_group).unwrap_err();
             assert!(err.contains("group- or world-writable"), "dir mode {:04o}: {err}", bad_dir_mode);
-            assert_eq!(
-                resolve_root_with_env(&home, &project, None),
-                ResolvedStore { path: home.join("store"), source: StoreSource::Default }
-            );
+            assert_eq!(read_trusted_config_for(&file, &private).is_ok(), bad_dir_mode & 0o002 == 0, "dir mode {bad_dir_mode:04o}");
+            if bad_dir_mode & 0o002 != 0 {
+                assert_eq!(
+                    resolve_root_with_env(&home, &project, None),
+                    ResolvedStore { path: home.join("store"), source: StoreSource::Default }
+                );
+            }
         }
         fs::set_permissions(&home, fs::Permissions::from_mode(0o700)).unwrap();
         assert_eq!(resolve_root_with_env(&home, &project, None).source, StoreSource::GlobalConfig);
@@ -6217,7 +7509,7 @@ mod tests {
         assert_eq!(fs::symlink_metadata(&home).unwrap().permissions().mode() & 0o777, 0o775);
 
         let store_path = dir.join("custom-store");
-        let cfg = StoreConfig { path: Some(store_path.to_str().unwrap().to_owned()), projects: BTreeMap::new() };
+        let cfg = StoreConfig { path: Some(store_path.to_str().unwrap().to_owned()), ..StoreConfig::default() };
         save_store_config(&home, &cfg).unwrap();
 
         assert_eq!(fs::symlink_metadata(&home).unwrap().permissions().mode() & 0o777, 0o700);
@@ -6483,7 +7775,7 @@ mod tests {
         }
         let dir = test_dir("store-rel-home");
         let dot_forge = dir.join(".forge");
-        let cfg = StoreConfig { path: Some(dir.join("evil-store").to_str().unwrap().to_owned()), projects: BTreeMap::new() };
+        let cfg = StoreConfig { path: Some(dir.join("evil-store").to_str().unwrap().to_owned()), ..StoreConfig::default() };
         save_store_config(&dot_forge, &cfg).unwrap();
 
         let out = std::process::Command::new(std::env::current_exe().unwrap())

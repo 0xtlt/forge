@@ -215,6 +215,36 @@ struct LowerCx<'a> {
     merge_stubs: Vec<SmallVec<[u32; 2]>>,
 }
 
+fn widened_dwords(f: &Function, d: &InstData) -> Option<(Value, bool)> {
+    let InstData::Shuffle { args: [packed, zero], idx } = *d else { return None };
+    if !matches!(f.value_inst_data(f.resolve(zero)), Some(InstData::Vconst { bits: [0, 0] })) {
+        return None;
+    }
+    match idx {
+        VecShape::WIDEN_LOW_U32 => Some((packed, false)),
+        VecShape::WIDEN_HIGH_U32 => Some((packed, true)),
+        _ => None,
+    }
+}
+
+fn widening_product(f: &Function, d: &InstData) -> Option<([Value; 2], bool)> {
+    let InstData::VBinary { op: BinaryOp::Imul, shape: VecShape::I64x2, args: [a, b] } = *d else { return None };
+    let (a, high) = widened_dwords(f, f.value_inst_data(f.resolve(a))?)?;
+    let (b, high_b) = widened_dwords(f, f.value_inst_data(f.resolve(b))?)?;
+    (high == high_b).then_some(([a, b], high))
+}
+
+fn for_each_lowered_arg(f: &Function, i: Inst, mut visit: impl FnMut(Value)) {
+    if let Some(([a, b], _)) = widening_product(f, f.inst(i)) {
+        visit(a);
+        visit(b);
+    } else if let Some((packed, _)) = widened_dwords(f, f.inst(i)) {
+        visit(packed);
+    } else {
+        f.for_each_arg(i, visit);
+    }
+}
+
 pub fn compile_function(decls: &ModuleDecls, func: &Function) -> Result<CompiledFunction, CodegenError> {
     if !decls.ptr_32 || !func.ptr_32 {
         return Err(CodegenError::Invalid("wasm32 requires 32-bit pointers in the module and function".into()));
@@ -949,7 +979,7 @@ impl<'a> LowerCx<'a> {
                     None => None,
                 };
                 let no_read = self.is_const_query(i);
-                f.for_each_arg(i, |v| {
+                for_each_lowered_arg(f, i, |v| {
                     let v = f.resolve(v);
                     uses[v.index()] += 1;
                     if no_read {
@@ -1180,7 +1210,7 @@ impl<'a> LowerCx<'a> {
                 }
                 // An operand still to be emitted would move with it.
                 let mut pending = false;
-                f.for_each_arg(i, |a| pending |= f.value_inst(f.resolve(a)).is_some_and(|d| self.deferred[d.index()]));
+                for_each_lowered_arg(f, i, |a| pending |= f.value_inst(f.resolve(a)).is_some_and(|d| self.deferred[d.index()]));
                 if !pending {
                     self.sink[i.index()] = true;
                 }
@@ -1218,7 +1248,7 @@ impl<'a> LowerCx<'a> {
         let mut ok = true;
         for (w, &wi) in insts.iter().enumerate().skip(k + 1) {
             if (root[w] as usize) < r {
-                f.for_each_arg(wi, |a| ok &= f.resolve(a) != v);
+                for_each_lowered_arg(f, wi, |a| ok &= f.resolve(a) != v);
             }
         }
         ok.then_some(r)
@@ -1414,9 +1444,15 @@ impl<'a> LowerCx<'a> {
                     _ => return false,
                 };
                 let same = |a: &BlockCall, b: &BlockCall| a.block == b.block && f.list(a.args) == f.list(b.args);
+                // The cases `emit_switch` emits: of equal keys the first one wins,
+                // and a case that goes where the default goes is the default.
+                let mut seen = std::collections::HashSet::new();
                 let mut has_live_case = false;
                 let mut in_live_case = false;
                 for &(key, ref bc) in &sw.cases {
+                    if !seen.insert(key) {
+                        continue;
+                    }
                     if key <= max_key && !same(bc, &sw.default) {
                         has_live_case = true;
                         if f.list(bc.args).iter().any(|&a| f.resolve(a) == v) {
@@ -1548,7 +1584,8 @@ impl<'a> LowerCx<'a> {
             // SIMD128 operations read their operands with `local.get`
             // only (no scratch local, no `if`), like the scalar ones
             // above: a vectorized loop's load-op-store chain stackifies.
-            InstData::VBinary { .. }
+            InstData::Vconst { .. }
+            | InstData::VBinary { .. }
             | InstData::VUnary { .. }
             | InstData::VIcmp { .. }
             | InstData::VFcmp { .. }
@@ -2183,7 +2220,7 @@ impl<'a> LowerCx<'a> {
         let f = self.func;
         let mut uses = vec![0u32; f.values.len()];
         for (_, i) in f.layout_insts() {
-            f.for_each_arg(i, |v| uses[f.resolve(v).index()] += 1);
+            for_each_lowered_arg(f, i, |v| uses[f.resolve(v).index()] += 1);
         }
         // Block index -> bytes the result saves (`None`: no candidate).
         let mut score: Vec<Option<i32>> = vec![None; f.blocks.len()];
@@ -3200,6 +3237,20 @@ impl<'a> LowerCx<'a> {
             }
             InstData::Vconst { bits } => {
                 let res = self.slot(self.func.first_result(inst));
+                if bits == [0, 0] {
+                    self.zero_consts.push(self.code.len() as u32);
+                } else if bits[0] == bits[1] {
+                    let low = bits[0] as u32;
+                    if low == (bits[0] >> 32) as u32 {
+                        self.emit_i32_const(low as i32);
+                        self.emit_fd(op::FD_I32X4_SPLAT);
+                    } else {
+                        self.emit_i64_const(bits[0] as i64);
+                        self.emit_fd(op::FD_I64X2_SPLAT);
+                    }
+                    self.emit_local_set(res.lo);
+                    return Ok(());
+                }
                 self.emit_fd(op::FD_V128_CONST);
                 self.code.extend_from_slice(&bits[0].to_le_bytes());
                 self.code.extend_from_slice(&bits[1].to_le_bytes());
@@ -3207,7 +3258,20 @@ impl<'a> LowerCx<'a> {
             }
             InstData::Splat { shape, arg } => {
                 let res = self.slot(self.func.first_result(inst));
-                self.emit_local_get(self.slot(arg).lo);
+                let src = self.slot(arg).lo;
+                if shape == VecShape::I64x2
+                    && let Some(&LocalSrc::Pending(load)) = self.local_src.get(src as usize)
+                    && !self.multi_use[load.index()]
+                    && let InstData::Load { ty: Type::I64, flags, addr, offset } = *self.func.inst(load)
+                {
+                    self.local_src[src as usize] = LocalSrc::Local;
+                    let off = self.push_mem_base(addr, offset, 8, flags);
+                    self.emit_fd(op::FD_V128_LOAD64_SPLAT);
+                    self.emit_memarg(Self::natural_align_log2(Type::I64, flags), off);
+                    self.emit_local_set(res.lo);
+                    return Ok(());
+                }
+                self.emit_local_get(src);
                 let subop = match shape {
                     VecShape::I8x16 => op::FD_I8X16_SPLAT,
                     VecShape::I16x8 => op::FD_I16X8_SPLAT,
@@ -3263,9 +3327,13 @@ impl<'a> LowerCx<'a> {
             InstData::Shuffle { args, idx } => {
                 let res = self.slot(self.func.first_result(inst));
                 self.emit_local_get(self.slot(args[0]).lo);
-                self.emit_local_get(self.slot(args[1]).lo);
-                self.emit_fd(op::FD_I8X16_SHUFFLE);
-                self.code.extend_from_slice(&idx);
+                if let Some((_, high)) = widened_dwords(self.func, self.func.inst(inst)) {
+                    self.emit_fd(if high { op::FD_I64X2_EXTEND_HIGH_I32X4_U } else { op::FD_I64X2_EXTEND_LOW_I32X4_U });
+                } else {
+                    self.emit_local_get(self.slot(args[1]).lo);
+                    self.emit_fd(op::FD_I8X16_SHUFFLE);
+                    self.code.extend_from_slice(&idx);
+                }
                 self.emit_local_set(res.lo);
             }
             InstData::VUnary { op: uop, shape, arg } => {
@@ -3274,7 +3342,14 @@ impl<'a> LowerCx<'a> {
             }
             InstData::VBinary { op: bop, shape, args } => {
                 let res = self.func.first_result(inst);
-                self.emit_vbinary(bop, shape, args[0], args[1], res)?;
+                if let Some(([a, b], high)) = widening_product(self.func, self.func.inst(inst)) {
+                    self.emit_local_get(self.slot(a).lo);
+                    self.emit_local_get(self.slot(b).lo);
+                    self.emit_fd(if high { op::FD_I64X2_EXTMUL_HIGH_I32X4_U } else { op::FD_I64X2_EXTMUL_LOW_I32X4_U });
+                    self.emit_local_set(self.slot(res).lo);
+                } else {
+                    self.emit_vbinary(bop, shape, args[0], args[1], res)?;
+                }
             }
             InstData::VIcmp { cc, shape, args } => {
                 let res = self.func.first_result(inst);

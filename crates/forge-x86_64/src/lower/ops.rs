@@ -70,6 +70,13 @@ impl<'a> Lower<'a> {
                     let mem = self.amode(addr, offset as i64, inst);
                     self.c.volatile_imm_store |= flags.contains(MemFlags::VOLATILE);
                     self.emit(MInst::StoreImm { sz: nat_sz(ty), imm, mem });
+                } else if self.foldable_tls_addr(addr, inst)
+                    && let InstData::TlsAddr { data } = *self.f.inst(self.f.value_inst(self.f.resolve(addr)).unwrap())
+                    && store_op(ty) == StoreOp::Q64
+                {
+                    self.consume(addr);
+                    let rs = self.reg(value);
+                    self.emit(MInst::TlsStore { rs, target: RelocTarget::Data(data), offset });
                 } else {
                     let rs = self.reg(value);
                     let mem = self.amode(addr, offset as i64, inst);
@@ -311,6 +318,15 @@ impl<'a> Lower<'a> {
             let (target, _) = self.symbol_target(sym)?;
             self.consume(addr);
             self.emit(MInst::LoadSymbol { op, rd, target, offset });
+        } else if self.foldable_tls_addr(addr, inst)
+            && let InstData::TlsAddr { data } = *self.f.inst(self.f.value_inst(self.f.resolve(addr)).unwrap())
+            && op == LoadOp::Q64
+        {
+            // The one use of a local-exec TLS address is this 64-bit load:
+            // read it straight from the segment instead of materializing
+            // the address with `mov r, fs:0; lea r, [r + disp32]`.
+            self.consume(addr);
+            self.emit(MInst::TlsLoad { rd, target: RelocTarget::Data(data), offset });
         } else {
             let mem = self.amode(addr, i64::from(offset), inst);
             self.emit(MInst::Load { op, rd, mem });
@@ -354,6 +370,18 @@ impl<'a> Lower<'a> {
         }
     }
 
+    /// `v` is a local-exec TLS address defined once, in this block, used
+    /// only here: the access can carry the TLS offset itself.
+    fn foldable_tls_addr(&self, v: Value, user: Inst) -> bool {
+        let v = self.f.resolve(v);
+        let Some(d) = self.f.value_inst(v) else { return false };
+        self.c.inst_block[d.index()] == self.c.inst_block[user.index()]
+            && self.c.uses[v.index()] == 1
+            && !self.c.fused[d.index()]
+            && self.c.hoist_to[d.index()] == NONE
+            && matches!(*self.f.inst(d), InstData::TlsAddr { data } if self.static_tls_block(data) == Some(false))
+    }
+
     pub(super) fn symbol_target(&self, sym: Symbol) -> R<(RelocTarget, bool)> {
         Ok(match sym {
             Symbol::Func(id) => {
@@ -372,9 +400,6 @@ impl<'a> Lower<'a> {
 
     // ------------------------------------------------------------ helpers
 
-    /// Address mode for an access at `addr + offset`:
-    /// `[base + index << shift + disp]`, folding constant offsets, stack
-    /// slots, and one add with an optionally scaled index.
     /// 8-byte loads from `[s + o]`, `[s + o + 8]` stored only to `[d + p]`,
     /// `[d + p + 8]`: one 16-byte `movups` load and store (8 bytes of code
     /// instead of 16), as a copy of 16 bytes or more is.
@@ -523,6 +548,9 @@ impl<'a> Lower<'a> {
         true
     }
 
+    /// Address mode for an access at `addr + offset`:
+    /// `[base + index << shift + disp]`, folding constant offsets, stack
+    /// slots, and one add with an optionally scaled index.
     pub(super) fn amode(&mut self, addr: Value, offset: i64, user: Inst) -> AMode {
         let mut a = self.f.resolve(addr);
         let mut disp = offset;
@@ -2032,6 +2060,21 @@ impl<'a> Lower<'a> {
             return Ok(());
         }
         if let Ok(RelocTarget::Func(id)) = target
+            && let Some((op, sz, ty)) = bmi_intrinsic(&self.decls.func(id).name)
+        {
+            if args.len() != 2 || sig.params.len() != 2
+                || sig.params[0].ty != ty || sig.params[1].ty != ty
+                || sig.returns.len() != 1 || sig.returns[0].ty != ty
+            {
+                return unsupported("BMI1/BMI2 intrinsic signature");
+            }
+            let rd = self.vreg(self.f.first_result(inst));
+            let rn = self.reg(args[0]);
+            let rm = self.reg(args[1]);
+            self.emit(MInst::Bmi { op, sz, rd, rn, rm });
+            return Ok(());
+        }
+        if let Ok(RelocTarget::Func(id)) = target
             && let Some((sz, acc_ty, src_ty)) = crc32_intrinsic(&self.decls.func(id).name)
         {
             if args.len() != 2 || sig.params.len() != 2
@@ -2355,21 +2398,21 @@ fn shift_amode(m: AMode, d: i32) -> AMode {
 fn sse_binary_imm(name: &str) -> Option<(SseOp, u8)> {
     let (name, predicate) = name.strip_prefix(crate::X86_INTRINSIC_PREFIX)?.rsplit_once('_')?;
     let imm = predicate.parse::<u8>().ok()?;
-    if name == "pclmulqdq" {
-        return Some((sse::PCLMULQDQ, imm & 0x11));
+    match name {
+        "pclmulqdq" => Some((sse::PCLMULQDQ, imm & 0x11)),
+        "sha1rnds4" => (imm < 4).then_some((sse::SHA1RNDS4, imm)),
+        "roundss" => Some((sse::ROUNDSS, imm)),
+        "roundsd" => Some((sse::ROUNDSD, imm)),
+        "insertps" => Some((sse::INSERTPS, imm)),
+        "dpps" => Some((sse::DPPS, imm)),
+        "dppd" => Some((sse::DPPD, imm)),
+        "mpsadbw" => Some((sse::MPSADBW, imm)),
+        "cmpps" if imm < 8 => Some((sse::CMPPS, imm)),
+        "cmpss" if imm < 8 => Some((sse::CMPSS, imm)),
+        "cmppd" if imm < 8 => Some((sse::CMPPD, imm)),
+        "cmpsd" if imm < 8 => Some((sse::CMPSD, imm)),
+        _ => None,
     }
-    if name == "sha1rnds4" {
-        return (imm < 4).then_some((sse::SHA1RNDS4, imm));
-    }
-    if imm >= 8 { return None; }
-    let op = match name {
-        "cmpps" => sse::CMPPS,
-        "cmpss" => sse::CMPSS,
-        "cmppd" => sse::CMPPD,
-        "cmpsd" => sse::CMPSD,
-        _ => return None,
-    };
-    Some((op, imm))
 }
 
 fn sse_estimate(name: &str) -> Option<(SseOp, bool)> {
@@ -2410,6 +2453,12 @@ fn sse_binary(name: &str) -> Option<SseOp> {
     Some(match name.strip_prefix(crate::X86_INTRINSIC_PREFIX)? {
         "pmulhw" => sse::PMULHW,
         "pmulhuw" => sse::PMULHUW,
+        "pmaddubsw" => sse::PMADDUBSW,
+        "psignb" => sse::PSIGNB,
+        "psignw" => sse::PSIGNW,
+        "psignd" => sse::PSIGND,
+        "pmulhrsw" => sse::PMULHRSW,
+        "packusdw" => sse::PACKUSDW,
         "pshufb" => sse::PSHUFB,
         "minps" => sse::MINPS,
         "maxps" => sse::MAXPS,
@@ -2443,6 +2492,7 @@ fn sse_binary(name: &str) -> Option<SseOp> {
 fn sse_unary(name: &str) -> Option<SseOp> {
     Some(match name.strip_prefix(crate::X86_INTRINSIC_PREFIX)? {
         "aesimc" => sse::AESIMC,
+        "phminposuw" => sse::PHMINPOSUW,
         _ => return None,
     })
 }
@@ -2452,8 +2502,24 @@ fn sse_unary_imm(name: &str) -> Option<(SseOp, u8)> {
     let imm = imm.parse::<u8>().ok()?;
     match name {
         "aeskeygenassist" => Some((sse::AESKEYGENASSIST, imm)),
+        "roundps" => Some((sse::ROUNDPS, imm)),
+        "roundpd" => Some((sse::ROUNDPD, imm)),
         _ => None,
     }
+}
+
+fn bmi_intrinsic(name: &str) -> Option<(BmiOp, Sz, Type)> {
+    Some(match name.strip_prefix(crate::X86_INTRINSIC_PREFIX)? {
+        "bextr_32" => (BmiOp::Bextr, Sz::L, Type::I32),
+        "bextr_64" => (BmiOp::Bextr, Sz::Q, Type::I64),
+        "bzhi_32" => (BmiOp::Bzhi, Sz::L, Type::I32),
+        "bzhi_64" => (BmiOp::Bzhi, Sz::Q, Type::I64),
+        "pdep_32" => (BmiOp::Pdep, Sz::L, Type::I32),
+        "pdep_64" => (BmiOp::Pdep, Sz::Q, Type::I64),
+        "pext_32" => (BmiOp::Pext, Sz::L, Type::I32),
+        "pext_64" => (BmiOp::Pext, Sz::Q, Type::I64),
+        _ => return None,
+    })
 }
 
 fn crc32_intrinsic(name: &str) -> Option<(Sz, Type, Type)> {
@@ -2776,6 +2842,130 @@ mod tests {
             let crcs: Vec<_> = c.insts.iter().filter(|i| matches!(i, MInst::Crc32 { sz, .. } if *sz == expected)).collect();
             assert_eq!(crcs.len(), 1);
             assert!(crcs[0].keeps_flags());
+        }
+    }
+
+    #[test]
+    fn bmi_and_ssse3_sse41_intrinsics_lower_without_call_clobbers() {
+        // BMI1 / BMI2 32-bit and 64-bit helpers.
+        for (name, ty, expected_op, expected_sz, keeps_flags) in [
+            ("bextr_32", Type::I32, BmiOp::Bextr, Sz::L, false),
+            ("bextr_64", Type::I64, BmiOp::Bextr, Sz::Q, false),
+            ("bzhi_32", Type::I32, BmiOp::Bzhi, Sz::L, false),
+            ("bzhi_64", Type::I64, BmiOp::Bzhi, Sz::Q, false),
+            ("pdep_32", Type::I32, BmiOp::Pdep, Sz::L, true),
+            ("pdep_64", Type::I64, BmiOp::Pdep, Sz::Q, true),
+            ("pext_32", Type::I32, BmiOp::Pext, Sz::L, true),
+            ("pext_64", Type::I64, BmiOp::Pext, Sz::Q, true),
+        ] {
+            let sig = Signature::new(&[ty, ty], &[ty]);
+            let mut decls = ModuleDecls::default();
+            let callee = decls.declare_func(&format!("__forge_x86_{name}"), sig.clone(), forge_ir::Linkage::Import);
+            let mut f = Function::new("test", sig);
+            let mut ssa = forge_ir::builder::SsaState::default();
+            let mut b = forge_ir::builder::FunctionBuilder::new(&mut f, &mut ssa);
+            let entry = b.create_block();
+            let a = b.append_block_param(entry, ty);
+            let z = b.append_block_param(entry, ty);
+            b.switch_to_block(entry);
+            let call = b.call(callee, &[a, z], &[ty]);
+            let r = b.func.first_result(call);
+            b.ret(&[r]);
+            b.seal_all_blocks();
+            let mut c = super::super::LowerCtx::default();
+            Lower { f: &f, decls: &decls, c: &mut c, darwin: true, cur_block: 0, cur_pos: 0 }.run().unwrap();
+            assert!(!c.has_calls, "{name} must not impose call clobbers");
+            let bmis: Vec<_> = c.insts.iter().filter(|i| matches!(i, MInst::Bmi { op, sz, .. } if *op == expected_op && *sz == expected_sz)).collect();
+            assert_eq!(bmis.len(), 1, "{name}");
+            assert_eq!(bmis[0].keeps_flags(), keeps_flags, "{name} keeps_flags mismatch");
+        }
+
+        // SSSE3 / SSE4.1 two-operand packed helpers.
+        for (name, expected) in [
+            ("psignb", sse::PSIGNB),
+            ("psignw", sse::PSIGNW),
+            ("psignd", sse::PSIGND),
+            ("pmaddubsw", sse::PMADDUBSW),
+            ("pmulhrsw", sse::PMULHRSW),
+            ("packusdw", sse::PACKUSDW),
+        ] {
+            let sig = Signature::new(&[Type::V128, Type::V128], &[Type::V128]);
+            let mut decls = ModuleDecls::default();
+            let callee = decls.declare_func(&format!("__forge_x86_{name}"), sig.clone(), forge_ir::Linkage::Import);
+            let mut f = Function::new("test", sig);
+            let mut ssa = forge_ir::builder::SsaState::default();
+            let mut b = forge_ir::builder::FunctionBuilder::new(&mut f, &mut ssa);
+            let entry = b.create_block();
+            let a = b.append_block_param(entry, Type::V128);
+            let z = b.append_block_param(entry, Type::V128);
+            b.switch_to_block(entry);
+            let call = b.call(callee, &[a, z], &[Type::V128]);
+            let r = b.func.first_result(call);
+            b.ret(&[r]);
+            b.seal_all_blocks();
+            let mut c = super::super::LowerCtx::default();
+            Lower { f: &f, decls: &decls, c: &mut c, darwin: true, cur_block: 0, cur_pos: 0 }.run().unwrap();
+            assert!(!c.has_calls, "{name} must not impose call clobbers");
+            assert_eq!(c.insts.iter().filter(|i| matches!(i, MInst::VAlu { op, comm: false, .. } if *op == expected)).count(), 1, "{name}");
+        }
+
+        // SSE4.1 unary (phminposuw) and unary-immediate (roundps, roundpd).
+        for (name, expected_op, expected_imm) in [
+            ("phminposuw", sse::PHMINPOSUW, None),
+            ("roundps_11", sse::ROUNDPS, Some(11u8)),
+            ("roundpd_12", sse::ROUNDPD, Some(12u8)),
+        ] {
+            let sig = Signature::new(&[Type::V128], &[Type::V128]);
+            let mut decls = ModuleDecls::default();
+            let callee = decls.declare_func(&format!("__forge_x86_{name}"), sig.clone(), forge_ir::Linkage::Import);
+            let mut f = Function::new("test", sig);
+            let mut ssa = forge_ir::builder::SsaState::default();
+            let mut b = forge_ir::builder::FunctionBuilder::new(&mut f, &mut ssa);
+            let entry = b.create_block();
+            let a = b.append_block_param(entry, Type::V128);
+            b.switch_to_block(entry);
+            let call = b.call(callee, &[a], &[Type::V128]);
+            let r = b.func.first_result(call);
+            b.ret(&[r]);
+            b.seal_all_blocks();
+            let mut c = super::super::LowerCtx::default();
+            Lower { f: &f, decls: &decls, c: &mut c, darwin: true, cur_block: 0, cur_pos: 0 }.run().unwrap();
+            assert!(!c.has_calls, "{name} must not impose call clobbers");
+            let count = c.insts.iter().filter(|i| match (i, expected_imm) {
+                (MInst::VUn { op, .. }, None) => *op == expected_op,
+                (MInst::VUnImm { op, imm, .. }, Some(e)) => *op == expected_op && *imm == e,
+                _ => false,
+            }).count();
+            assert_eq!(count, 1, "{name}");
+        }
+
+        // SSE4.1 binary-immediate (roundss, roundsd, insertps, dpps, dppd, mpsadbw).
+        for (name, expected_op, expected_imm) in [
+            ("roundss_9", sse::ROUNDSS, 9u8),
+            ("roundsd_10", sse::ROUNDSD, 10u8),
+            ("insertps_213", sse::INSERTPS, 213u8),
+            ("dpps_241", sse::DPPS, 241u8),
+            ("dppd_51", sse::DPPD, 51u8),
+            ("mpsadbw_5", sse::MPSADBW, 5u8),
+        ] {
+            let sig = Signature::new(&[Type::V128, Type::V128], &[Type::V128]);
+            let mut decls = ModuleDecls::default();
+            let callee = decls.declare_func(&format!("__forge_x86_{name}"), sig.clone(), forge_ir::Linkage::Import);
+            let mut f = Function::new("test", sig);
+            let mut ssa = forge_ir::builder::SsaState::default();
+            let mut b = forge_ir::builder::FunctionBuilder::new(&mut f, &mut ssa);
+            let entry = b.create_block();
+            let a = b.append_block_param(entry, Type::V128);
+            let z = b.append_block_param(entry, Type::V128);
+            b.switch_to_block(entry);
+            let call = b.call(callee, &[a, z], &[Type::V128]);
+            let r = b.func.first_result(call);
+            b.ret(&[r]);
+            b.seal_all_blocks();
+            let mut c = super::super::LowerCtx::default();
+            Lower { f: &f, decls: &decls, c: &mut c, darwin: true, cur_block: 0, cur_pos: 0 }.run().unwrap();
+            assert!(!c.has_calls, "{name} must not impose call clobbers");
+            assert_eq!(c.insts.iter().filter(|i| matches!(i, MInst::VAluImm { op, imm, .. } if *op == expected_op && *imm == expected_imm)).count(), 1, "{name}");
         }
     }
 
