@@ -1048,7 +1048,12 @@ then the files no unit refers to, however new. It holds the store's lock
 (`v2/gc.lock`) while it does, and a build holds it shared from the first
 file of a unit to its manifest, so a file no manifest names is never one a
 build is still storing, and `--max-size` bounds the whole store. A missing
-or truncated file is a miss, never an error.
+or truncated file is a miss, never an error. `forge store export DIR` writes
+every complete unit and the files it names to a bundle (a plain directory
+tree), and `forge store import DIR` merges one back, verifying every file
+against its BLAKE3 name: this is how units travel between machines, the
+transport a distributed build needs. Incremental sessions, whole-program
+objects and the C/C++ cache are not in a bundle.
 
 **Security.** Every blob is named by the BLAKE3 digest of its bytes, and every
 manifest records the digest and size of each output, so a hit verifies all

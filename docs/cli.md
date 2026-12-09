@@ -304,6 +304,8 @@ Leading `~/` expands against the user's home directory, and relative paths in `$
 | `forge store status` | Size, units, source, cross-filesystem check, and space saved (the default subcommand) |
 | `forge store gc [--older-than DAYS] [--max-size N[K\|M\|G]] [--all]` | Drop units unused for 30 days (or `DAYS`), or the least recently used ones above `--max-size`, then unreferenced files. Also prunes the C/C++ object cache, empties the quarantine by age, and reclaims legacy `v1/` store entries by age (or immediately with `--all`) |
 | `forge store verify [--dry-run]` | Rehash every file and quarantine what is damaged or tampered with. See [Security](security.md#store-integrity) |
+| `forge store export DIR` | Copy every complete unit (its manifest and the files it names) into `DIR`, a bundle another machine merges with `forge store import`: how build results travel between a client and remote workers. `DIR` must be absent or empty; incremental sessions, whole-program objects and the C/C++ object cache are not in a bundle |
+| `forge store import DIR` | Merge a bundle into this store. Every file is verified against its BLAKE3 digest first, and a unit's manifest is written only after all its files are in place; units already present are kept |
 | `forge store path` | Print the active store's location |
 | `forge store config` | Print the active store root, its source, and `$FORGE_HOME/config.toml` |
 | `forge store config set <PATH>` | Set `[store] path` globally in `$FORGE_HOME/config.toml` |

@@ -3514,6 +3514,155 @@ impl Store {
         report
     }
 
+    /// Copies every complete unit of the store, and the files its manifest
+    /// names, into `dir`: a bundle that [`Store::import`] merges into another
+    /// store. This is the transport a distributed build uses between a client
+    /// and its workers: dependency units go out, compiled ones come back.
+    /// `dir` must be absent or empty. Incremental sessions, whole-program
+    /// objects and the C/C++ object cache are not in a bundle.
+    pub fn export(&self, dir: &Path) -> io::Result<BundleReport> {
+        match fs::read_dir(dir) {
+            Ok(mut entries) => {
+                if entries.next().is_some() {
+                    return Err(io::Error::new(io::ErrorKind::AlreadyExists, format!("{} is not empty", dir.display())));
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => fs::create_dir_all(dir)?,
+            Err(e) => return Err(e),
+        }
+        create_private_file(&dir.join(BUNDLE_HEADER_FILE))?.write_all(BUNDLE_HEADER.as_bytes())?;
+        let mut report = BundleReport::default();
+        let mut exported = std::collections::HashSet::new();
+        let mut bytes = Vec::new();
+        // A snapshot: the shared lock keeps `gc` from taking a file while it
+        // is copied, and a build that stores a unit waits for the copy.
+        let _lock = self.lock(false)?;
+        for entry in self.manifest_entries() {
+            let path = entry.path();
+            let k1 = path.parent().and_then(|d| d.file_name()).and_then(|n| n.to_str()).unwrap_or_default();
+            let k2 = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+            let manifest = || io::Error::new(io::ErrorKind::InvalidData, format!("{} is not a unit manifest; run `forge store verify`", path.display()));
+            if !valid_blob_id(k1) || !valid_blob_id(k2) || !entry.file_type().is_ok_and(|t| t.is_file()) {
+                return Err(manifest());
+            }
+            let text = read_manifest_text(&path)?;
+            let Some(m) = Manifest::parse(&text) else { return Err(manifest()) };
+            for sha in m.into_blob_ids() {
+                if !exported.insert(sha.clone()) {
+                    continue;
+                }
+                let src = self.blob_path(&sha);
+                let mut from = open_regular(&src).map_err(|e| {
+                    io::Error::new(e.kind(), format!("unit {k1}/{k2} names {}, which is not in the store ({e}); run `forge store verify`", src.display()))
+                })?;
+                let size = from.metadata()?.len();
+                let dest = dir.join("blobs").join(&sha[..2]).join(&sha);
+                fs::create_dir_all(dest.parent().unwrap())?;
+                let mut to = create_private_file(&dest)?;
+                copy_and_verify(&mut from, &mut to, &sha, size, &mut bytes)?;
+                report.blobs += 1;
+                report.bytes += size;
+            }
+            // The manifest last, as `import` writes it: a bundle an
+            // interrupted export left behind never names a missing file.
+            let unit = dir.join("units").join(&k1[..2]).join(k1);
+            fs::create_dir_all(&unit)?;
+            create_private_file(&unit.join(k2))?.write_all(text.as_bytes())?;
+            report.units += 1;
+        }
+        Ok(report)
+    }
+
+    /// Merges a bundle written by [`Store::export`] into this store. Every
+    /// file is checked against its BLAKE3 name before it is stored, and a
+    /// unit's manifest is written only after all the files it names are in
+    /// place, under the same lock a build takes. Units already here are kept.
+    pub fn import(&self, dir: &Path) -> io::Result<BundleReport> {
+        let not_a_bundle = |e: io::Error| io::Error::new(e.kind(), format!("{} is not a store bundle: {e}", dir.display()));
+        let header = fs::read(dir.join(BUNDLE_HEADER_FILE)).map_err(not_a_bundle)?;
+        if header != BUNDLE_HEADER.as_bytes() {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, format!("{} is not a store bundle this forge reads", dir.display())));
+        }
+        let mut report = BundleReport::default();
+        let shards = match list_dir(&dir.join("units")) {
+            Ok(shards) => shards,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(report),
+            Err(e) => return Err(e),
+        };
+        for shard in shards {
+            let shard_name = shard.file_name().into_string().unwrap_or_default();
+            let hex = shard_name.len() == 2 && shard_name.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
+            if !hex || !is_directory(&shard) {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, format!("{} is not a bundle shard", shard.path().display())));
+            }
+            for unit in list_dir(&shard.path())? {
+                let k1 = unit.file_name().into_string().unwrap_or_default();
+                if !valid_blob_id(&k1) || !k1.starts_with(&shard_name) || !is_directory(&unit) {
+                    return Err(io::Error::new(io::ErrorKind::InvalidData, format!("{} is not a bundle unit", unit.path().display())));
+                }
+                for entry in list_dir(&unit.path())? {
+                    let k2 = entry.file_name().into_string().unwrap_or_default();
+                    if !valid_blob_id(&k2) || !entry.file_type().is_ok_and(|t| t.is_file()) {
+                        return Err(io::Error::new(io::ErrorKind::InvalidData, format!("{} is not a bundle manifest", entry.path().display())));
+                    }
+                    self.import_unit(dir, &k1, &k2, &entry.path(), &mut report)?;
+                }
+            }
+        }
+        Ok(report)
+    }
+
+    fn import_unit(&self, dir: &Path, k1: &str, k2: &str, path: &Path, report: &mut BundleReport) -> io::Result<()> {
+        let text = read_manifest_text(path)?;
+        let Some(m) = Manifest::parse(&text) else {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, format!("{} is not a store manifest", path.display())));
+        };
+        // Check the whole unit before storing any of it: every file it names
+        // must be in the bundle, a regular file, and the size the manifest
+        // recorded for an output.
+        let mut files = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for sha in m.clone().into_blob_ids() {
+            let file = dir.join("blobs").join(&sha[..2]).join(&sha);
+            let md = fs::symlink_metadata(&file).map_err(|e| {
+                io::Error::new(e.kind(), format!("{} names {}, which the bundle does not have: {e}", path.display(), sha))
+            })?;
+            if !md.is_file() {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, format!("{} is not a regular file", file.display())));
+            }
+            if let Some(o) = m.outputs.iter().find(|o| o.sha == sha)
+                && md.len() != o.size
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("{} is {} bytes, but {} records {}", file.display(), md.len(), path.display(), o.size),
+                ));
+            }
+            if seen.insert(sha.clone()) {
+                files.push((sha, file));
+            }
+        }
+        // The manifest is published last, under the lock a build takes to
+        // store a unit: `gc` never takes a file a manifest names.
+        let _lock = self.write_lock()?;
+        for (sha, file) in files {
+            if open_regular(&self.blob_path(&sha)).is_ok() {
+                report.blobs_present += 1;
+                continue;
+            }
+            self.ingest_file(&file, &sha)?;
+            report.blobs += 1;
+            report.bytes += fs::metadata(&file).map(|md| md.len()).unwrap_or(0);
+        }
+        if open_regular(&self.unit_dir(k1).join(k2)).is_ok() {
+            report.units_present += 1;
+        } else {
+            self.write_manifest(k1, k2, &m)?;
+            report.units += 1;
+        }
+        Ok(())
+    }
+
     /// The shards (`ab/`) of `kind`, with their entries. Anything else in
     /// the directory, a link to a directory included, is flagged, and a
     /// directory that cannot be listed is reported rather than skipped.
@@ -4230,6 +4379,27 @@ pub struct GcOpts {
     pub all: bool,
 }
 
+/// The file that marks a directory as a store bundle, and its first line.
+/// A bundle is a plain directory tree (`units/`, `blobs/`, the header), so any
+/// transport that moves files between machines can carry it (rsync, NFS, tar).
+pub const BUNDLE_HEADER_FILE: &str = "forge-store-bundle";
+pub const BUNDLE_HEADER: &str = "forge-store-bundle\t1\n";
+
+/// What [`Store::export`] or [`Store::import`] moved.
+#[derive(Default, Debug)]
+pub struct BundleReport {
+    /// Units written (export) or new in the store (import).
+    pub units: u64,
+    /// Files written (export) or new in the store (import).
+    pub blobs: u64,
+    /// The bytes of those files.
+    pub bytes: u64,
+    /// Import: units the store already had.
+    pub units_present: u64,
+    /// Import: files the store already had.
+    pub blobs_present: u64,
+}
+
 /// What [`Store::verify`] found.
 #[derive(Default, Debug)]
 pub struct VerifyReport {
@@ -4307,6 +4477,68 @@ mod tests {
         };
         store.write_manifest(k1, k2, &m).unwrap();
         m
+    }
+
+    #[test]
+    fn a_bundle_moves_units_between_stores() {
+        let dir = test_dir("store-bundle");
+        let store = Store::open(&dir.join("store")).unwrap();
+        let m = put(&store, &dir, &"a".repeat(64), &"b".repeat(64), "libx.rlib", b"hello");
+        let bundle = dir.join("bundle");
+        let r = store.export(&bundle).unwrap();
+        // The output and the diagnostics.
+        assert_eq!((r.units, r.blobs), (1, 2), "{r:?}");
+        assert_eq!(fs::read_to_string(bundle.join(BUNDLE_HEADER_FILE)).unwrap(), BUNDLE_HEADER);
+
+        let other = Store::open(&dir.join("store2")).unwrap();
+        let r = other.import(&bundle).unwrap();
+        assert_eq!((r.units, r.blobs, r.units_present, r.blobs_present), (1, 2, 0, 0), "{r:?}");
+        assert_eq!(other.manifests(&"a".repeat(64)).map(|(_, m)| m).collect::<Vec<_>>(), vec![m.clone()]);
+        assert_eq!(other.read_blob(&m.outputs[0].sha).unwrap(), b"hello");
+        // A second import has nothing left to do.
+        let r = other.import(&bundle).unwrap();
+        assert_eq!((r.units, r.blobs, r.units_present, r.blobs_present), (0, 0, 1, 2), "{r:?}");
+
+        // A bundle is written once, into an empty directory.
+        assert_eq!(store.export(&bundle).unwrap_err().kind(), io::ErrorKind::AlreadyExists);
+
+        // A file that does not match its name fails the import, and the unit
+        // is not written.
+        let blob = bundle.join("blobs").join(&m.outputs[0].sha[..2]).join(&m.outputs[0].sha);
+        let good = fs::read(&blob).unwrap();
+        fs::write(&blob, b"HELLO").unwrap();
+        let third = Store::open(&dir.join("store3")).unwrap();
+        assert!(third.import(&bundle).is_err());
+        assert_eq!(third.manifests(&"a".repeat(64)).count(), 0);
+        // A file the manifest names but the bundle lacks.
+        fs::remove_file(&blob).unwrap();
+        assert!(third.import(&bundle).is_err());
+        assert_eq!(third.manifests(&"a".repeat(64)).count(), 0);
+        fs::write(&blob, &good).unwrap();
+        // Not a bundle at all.
+        assert_eq!(third.import(&dir.join("store2")).unwrap_err().kind(), io::ErrorKind::NotFound);
+        assert_eq!(third.import(&bundle).unwrap().units, 1);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A bundle is not trusted: a link where a manifest belongs is refused.
+    #[cfg(unix)]
+    #[test]
+    fn a_bundle_does_not_follow_links() {
+        use std::os::unix::fs::symlink;
+        let dir = test_dir("store-bundle-links");
+        let store = Store::open(&dir.join("store")).unwrap();
+        put(&store, &dir, &"a".repeat(64), &"b".repeat(64), "lib", b"bytes");
+        let bundle = dir.join("bundle");
+        store.export(&bundle).unwrap();
+        let manifest = bundle.join("units").join("aa").join("a".repeat(64)).join("b".repeat(64));
+        let real = dir.join("real");
+        fs::rename(&manifest, &real).unwrap();
+        symlink(&real, &manifest).unwrap();
+        let other = Store::open(&dir.join("store2")).unwrap();
+        assert!(other.import(&bundle).is_err());
+        assert_eq!(other.manifests(&"a".repeat(64)).count(), 0);
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
