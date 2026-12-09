@@ -1,5 +1,7 @@
 //! AMD64 argument classification. Win64 allocates the first four arguments by
-//! position (RCX/RDX/R8/R9 or XMM0–3) and reserves 32 bytes of home space.
+//! position (RCX/RDX/R8/R9, or XMM0–3 for scalar floats) and reserves 32 bytes
+//! of home space. A `v128` argument is passed by reference in its position's
+//! integer register or stack slot.
 //! rustc passes 1-, 2-, 4- and 8-byte C aggregates as integers, and larger
 //! or odd-sized aggregates and C i128 arguments by reference.
 //!

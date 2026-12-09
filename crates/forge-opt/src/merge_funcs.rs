@@ -1,9 +1,14 @@
-//! Merge equivalent local monomorphizations after the per-function pipeline,
-//! on compact, numbered SSA. Direct-only duplicates can share an entry point.
-//! A body specialized on one callee can also be shared through wrappers that
-//! bind that callee to an extra pointer argument. Bodies that differ in a few
-//! constants or symbol addresses share one that takes them as arguments
-//! (`FORGE_NO_PARAM_MERGE=1` turns this off).
+//! Merge equivalent local monomorphizations, on compact, numbered SSA.
+//! In whole-program O2+ builds `merge_direct_duplicates_pre_late` merges
+//! direct duplicates before `argfacts` and the late per-function pipeline,
+//! keeping only bodies whose `opt_cap`, argument facts and PGO counts agree,
+//! so duplicates are optimized and codegen'd once; `run_sized` merges them
+//! again after that pipeline, where those facts no longer block a match.
+//! `FORGE_NO_ICF` turns both off. Direct-only duplicates can share an entry
+//! point. A body specialized on one callee can also be shared through
+//! wrappers that bind that callee to an extra pointer argument. Bodies that
+//! differ in a few constants or symbol addresses share one that takes them as
+//! arguments (`FORGE_NO_PARAM_MERGE=1` turns this off).
 use std::hash::{Hash, Hasher};
 use std::sync::{OnceLock, atomic::{AtomicUsize, Ordering}};
 
@@ -538,8 +543,10 @@ pub fn run(m: &mut Module) {
 }
 
 /// Like [`run`], also allowing parameterized and shared-callee merging on
-/// warm local functions (and in single-crate builds) under `-Os`/`-Oz`
-/// (`size_level > 0`).
+/// warm local functions (and in single-crate builds) under `-Os`/`-Oz`:
+/// parameterized merging of warm functions at `-Os` and above
+/// (`size_level > 0`), shared-callee merging of warm functions only at `-Oz`
+/// (`size_level > 1`).
 pub fn run_sized(m: &mut Module, size_level: u8) {
     let timing = crate::options().time;
     let t0 = timing.then(std::time::Instant::now);

@@ -638,7 +638,10 @@ impl MemOpKind {
     }
 }
 
-/// A trap reason. Code 0 is `unreachable`/abort.
+/// A trap reason. Code 1 is Rust's `unreachable` (the marker
+/// [`ModuleDecls::unreachable_traps`](crate::ModuleDecls::unreachable_traps)
+/// relies on); 0 is a plain trap (an abort, as the stack protector emits), 2
+/// `abort_immediate` and 3 `breakpoint`.
 #[derive(serde::Serialize, serde::Deserialize, Copy, Clone, PartialEq, Eq, Hash, Debug)]
 pub struct TrapCode(pub u16);
 
