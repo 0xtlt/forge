@@ -55,6 +55,14 @@ forge docker cook [--recipe-path PATH] [--release] [--profile P] [--target TRIPL
 \x20                 [--offline] [--frozen] [--target-dir DIR] [--llvm] [--no-build]";
 
 pub fn cmd(args: &[String]) -> i32 {
+    // `forge docker cook --help`; what follows `--` is docker's or cargo's.
+    if let [sub, rest @ ..] = args
+        && matches!(sub.as_str(), "init" | "build" | "prepare" | "cook")
+        && rest.iter().take_while(|a| *a != "--").any(|a| a == "-h" || a == "--help")
+    {
+        println!("{USAGE}");
+        return 0;
+    }
     let result = match args.first().map(String::as_str) {
         Some("prepare") => prepare_cmd(&args[1..]),
         Some("cook") => cook_cmd(&args[1..]),
