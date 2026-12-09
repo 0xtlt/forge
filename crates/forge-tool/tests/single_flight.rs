@@ -2,6 +2,8 @@
 //! deduplication (`v2/inflight/<ab>/<k1>.lock`).
 #![cfg(unix)]
 
+mod common;
+
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -25,10 +27,6 @@ impl Drop for Fixture {
 fn write_file(path: &Path, text: &str) {
     fs::create_dir_all(path.parent().unwrap()).unwrap();
     fs::write(path, text).unwrap();
-}
-
-fn make_executable(path: &Path) {
-    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
 }
 
 impl Fixture {
@@ -124,8 +122,7 @@ impl Fixture {
             log = log_file,
             rustc = self.real_rustc,
         );
-        write_file(&script, &body);
-        make_executable(&script);
+        common::write_executable(&script, &body);
         script
     }
 
