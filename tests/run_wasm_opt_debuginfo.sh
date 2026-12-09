@@ -16,7 +16,13 @@ ROOT=$(cd "$(dirname "$0")/.." && pwd)
 TOOLCHAIN=${FORGE_TOOLCHAIN:-$(sed -n 's/^channel *= *"\([^"]*\)".*/\1/p' "$ROOT/rust-toolchain.toml")}
 PLUGIN=${PLUGIN:-$ROOT/target-plugin/release/librustc_codegen_forge.so}
 OUT=${OUT:-$ROOT/target-tests/wasm-opt-debuginfo}
-RUSTC=${RUSTC:-$([ -x "$HOME/.cargo/bin/rustc" ] && echo "$HOME/.cargo/bin/rustc" || command -v rustc)}
+if [ -z "${RUSTC_BIN:-}" ]; then
+    if [ -x "$HOME/.cargo/bin/rustc" ]; then
+        RUSTC_BIN="$HOME/.cargo/bin/rustc"
+    else
+        RUSTC_BIN=$(command -v rustc)
+    fi
+fi
 WASM_OPT=${WASM_OPT:-$(command -v wasm-opt || true)}
 
 if [ ! -f "$PLUGIN" ]; then
@@ -34,7 +40,7 @@ trap '[ -n "${KEEP:-}" ] || rm -rf "$OUT"' EXIT
 
 "$WASM_OPT" --version
 
-"$RUSTC" "+${TOOLCHAIN:-nightly}" --edition=2021 \
+"$RUSTC_BIN" "+${TOOLCHAIN:-nightly}" --edition=2021 \
     --target wasm32-unknown-unknown --crate-type=cdylib \
     -Copt-level=3 -Cdebuginfo=2 -Cpanic=abort \
     "-Zcodegen-backend=$PLUGIN" \
@@ -115,13 +121,24 @@ def materialize_empty_else(body):
             out.extend(body[start:p])
         elif op in (0x00, 0x01, 0x0F, 0x1A, 0x1B, 0xD1) or (0x45 <= op <= 0xC4):
             out.extend(body[start:p])
-        elif op in (0x0C, 0x0D, 0x10, 0x12, 0x3F, 0x40, 0xD2) or (0x20 <= op <= 0x26):
+        elif op in (0x0C, 0x0D):
+            depth, p = read_uleb(body, p)
+            if depth >= len(stack):
+                raise ValueError(f"branch depth {depth} out of range at {start}")
+            if stack[-1 - depth][0] == 0x04:
+                raise ValueError(f"branch op 0x{op:02x} at {start} targets `if` label (depth {depth})")
+            out.extend(body[start:p])
+        elif op in (0x10, 0x12, 0x3F, 0x40, 0xD2) or (0x20 <= op <= 0x26):
             _, p = read_uleb(body, p)
             out.extend(body[start:p])
         elif op == 0x0E:
             cnt, p = read_uleb(body, p)
             for _ in range(cnt + 1):
-                _, p = read_uleb(body, p)
+                depth, p = read_uleb(body, p)
+                if depth >= len(stack):
+                    raise ValueError(f"br_table depth {depth} out of range at {start}")
+                if stack[-1 - depth][0] == 0x04:
+                    raise ValueError(f"br_table at {start} targets `if` label (depth {depth})")
             out.extend(body[start:p])
         elif op in (0x11, 0x13):
             _, p = read_uleb(body, p)
@@ -217,7 +234,12 @@ while p < len(data):
 
 if debug_info_bytes == 0:
     raise SystemExit("expected non-empty .debug_info custom section in compiled wasm")
+if inserted_total == 0:
+    raise SystemExit("expected at least one void `if ... end` to materialize an empty `else`")
 
+# DWARF code offsets are left unremapped after inserting empty `else` bytes;
+# Binaryen 129's `AddrExprMap::add` only requires valid DWARF sections and
+# `if ... else ... end` blocks to exercise its expression-location bookkeeping.
 open(dst_path, "wb").write(out)
 print(f"smoke.wasm: .debug_info={debug_info_bytes} bytes, empty-else materialized={inserted_total}")
 PY
@@ -249,6 +271,10 @@ for (const path of process.argv.slice(2)) {
     assert.equal(e.nested_if_else_guard_a(1, 5, 3), 2);
     assert.equal(e.nested_if_else_guard_b(-1, 2, 7), 10);
     assert.equal(e.nested_if_else_guard_b(1, 5, 2), 12);
+    assert.equal(e.p_continue_two(0) >>> 0, 0);
+    assert.equal(e.p_continue_two(10) >>> 0, 161);
+    assert.equal(e.p_match_loop(0) >>> 0, 0);
+    assert.equal(e.p_match_loop(10) >>> 0, 15);
     assert.ok((e.std_dwarf_anchor(8) >>> 0) > 0);
 }
 JS

@@ -183,7 +183,10 @@ jobs:
         if: matrix.target == 'x86_64-unknown-linux-gnu'
         env:
           PLUGIN: ${{ github.workspace }}/target-plugin/release/${{ matrix.plugin }}
-        run: WASM_OPT="$HOME/.cache/binaryen-version_129/wasm-opt" tests/run_wasm_opt_debuginfo.sh
+        run: |
+          set -eu
+          echo "3836c83e2b8999d48013334f7e97bf5078f3fa81c9beb9df5cdcef8df8202fdf  $HOME/.cache/binaryen-version_129/wasm-opt" | sha256sum -c -
+          WASM_OPT="$HOME/.cache/binaryen-version_129/wasm-opt" tests/run_wasm_opt_debuginfo.sh
 
       - name: Run LTO end-to-end tests with the release backend
         env:

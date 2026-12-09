@@ -4191,7 +4191,8 @@ fn no_branches_target_if_labels() {
     assert!(crate::shrink::check_no_branch_to_if(&[0x00, 0x41, 0x01, 0x04, 0x40, 0x03, 0x40, 0x0C, 0x01, 0x0B, 0x0B, 0x0B]).is_err());
     assert!(crate::shrink::check_no_branch_to_if(&[0x00, 0x02, 0x40, 0x41, 0x00, 0x0D, 0x00, 0x03, 0x40, 0x0C, 0x01, 0x0B, 0x0B, 0x0B]).is_ok());
 
-    // 2. End-to-end IR cases covering the shapes that previously emitted branches targeting `if`:
+    // 2. End-to-end IR cases covering rotated loops and nested `if`/`else`
+    //    guards (the first three previously emitted branches targeting `if`):
     //    - `rot_two_latches_true`: rotated loop (`stays = true`) with 2 latches;
     //    - `rot_nested_single_latch`: rotated loop (`stays = false`) with 1 latch inside an `if`
     //      and an early return in the other arm;

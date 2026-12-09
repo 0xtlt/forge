@@ -1,10 +1,11 @@
 // Regression smoke test for wasm32 `-C debuginfo=2` compatibility with
 // Binaryen 129 `wasm-opt --debuginfo` and `wasm-opt -Oz --debuginfo`.
 //
-// Exercises the control-flow shapes that previously emitted branches targeting
-// `if` labels (rotated loops with two latches, single-latch rotated loops
-// inside `if`, nested rotated loops, and nested `if`/`else` guards across
-// multiple functions) while retaining DWARF debug sections in the linked module.
+// Includes multi-continue and match-in-loop rotated-loop shapes (`p_continue_two`,
+// `p_match_loop`) that previously emitted branches targeting `if` labels and
+// tripped Binaryen 129's `AddrExprMap::add` assertion after empty-`else`
+// materialization, alongside additional loop and `if`/`else` shapes and a
+// minimal std anchor that retains DWARF debug sections in the linked module.
 
 use std::hint::black_box as bb;
 
@@ -106,6 +107,44 @@ pub extern "C" fn nested_if_else_guard_b(a: i32, b: i32, c: i32) -> i32 {
         x ^ c
     };
     out.wrapping_add(bb(b).wrapping_sub(c))
+}
+
+#[no_mangle]
+pub extern "C" fn p_continue_two(n: u32) -> u32 {
+    let mut acc = 0u32;
+    let mut i = 0u32;
+    while i < n {
+        i += 1;
+        if bb(i) % 3 == 0 {
+            acc = acc.wrapping_add(i);
+            continue;
+        }
+        if bb(i) % 5 == 0 {
+            acc ^= i;
+            continue;
+        }
+        acc = acc.wrapping_mul(3);
+    }
+    acc
+}
+
+#[no_mangle]
+pub extern "C" fn p_match_loop(n: u32) -> u32 {
+    let mut acc = 0u32;
+    let mut i = 0u32;
+    while i < n {
+        match bb(i) % 4 {
+            0 => acc = acc.wrapping_add(1),
+            1 => acc = acc.wrapping_mul(3),
+            2 => acc ^= i,
+            _ => {
+                i += 2;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    acc
 }
 
 // Pull in a minimal std allocation + formatting path so `rust-lld` preserves
