@@ -730,71 +730,180 @@ fn rust_files(dir: &Path) -> Vec<PathBuf> {
     out
 }
 
-/// The module files a source declares with `mod name;` in `text` (so the
-/// test-only text gives the modules only tests compile). A `#[path]` override
-/// is not followed.
-fn declared_modules(file: &Path, text: &str) -> Vec<PathBuf> {
-    let dir = file.parent().unwrap_or(Path::new("."));
-    let name = file.file_name().and_then(|n| n.to_str()).unwrap_or_default();
-    // A crate root (and `mod.rs`) looks for its modules beside it; any other
-    // file in a directory named after itself.
-    let is_root = matches!(name, "lib.rs" | "main.rs" | "build.rs" | "mod.rs")
-        || dir.file_name().is_some_and(|d| matches!(d.to_str(), Some("tests" | "benches" | "examples" | "bin")));
-    let base = if is_root { dir.to_path_buf() } else { dir.join(file.file_stem().unwrap_or_default()) };
+/// A `mod name;` declaration: the module name, and the inline modules
+/// (`mod outer { ... }`) it is nested in.
+struct ModuleDecl {
+    inline: Vec<String>,
+    name: String,
+}
+
+/// Skips a string literal at `i`, with its `b`, `c`, `r`, `br` or `cr`
+/// prefix: a plain string honors escapes, a raw one ends at `"` plus its
+/// `#`s. `None` when no literal starts there.
+fn skip_string(b: &[u8], i: usize) -> Option<usize> {
+    let mut j = i;
+    if matches!(b.get(j), Some(b'b' | b'c')) {
+        j += 1;
+    }
+    if b.get(j) == Some(&b'r') {
+        j += 1;
+    }
+    let hashes = b[j..].iter().take_while(|&&c| c == b'#').count();
+    if b.get(j + hashes) != Some(&b'"') {
+        return None;
+    }
+    let start = j + hashes + 1;
+    if hashes == 0 {
+        let mut k = start;
+        while k < b.len() {
+            match b[k] {
+                b'\\' => k += 2,
+                b'"' => return Some(k + 1),
+                _ => k += 1,
+            }
+        }
+        return Some(b.len());
+    }
+    let close: Vec<u8> = std::iter::once(b'"').chain(std::iter::repeat_n(b'#', hashes)).collect();
+    Some(b[start..].windows(close.len()).position(|w| w == close.as_slice()).map_or(b.len(), |p| start + p + close.len()))
+}
+
+/// Skips a char literal or a lifetime at `i`.
+fn skip_char(b: &[u8], i: usize) -> usize {
+    if b.get(i + 1) == Some(&b'\\') {
+        return b[i + 2..].iter().position(|&c| c == b'\'').map_or(i + 1, |p| i + 3 + p);
+    }
+    let rest = b.get(i + 1..).and_then(|s| std::str::from_utf8(s).ok()).unwrap_or_default();
+    let len = rest.chars().next().map_or(1, char::len_utf8);
+    if b.get(i + 1 + len) == Some(&b'\'') { i + 2 + len } else { i + 1 }
+}
+
+/// The `mod name;` declarations of `text`, with the inline modules they are
+/// nested in. Literals are skipped; comments are expected to be stripped.
+fn module_decls(text: &str) -> Vec<ModuleDecl> {
     let b = text.as_bytes();
     let mut out = Vec::new();
+    let mut inline: Vec<(String, usize)> = Vec::new();
+    let mut depth = 0usize;
     let mut i = 0;
-    while let Some(p) = b[i..].windows(3).position(|w| w == b"mod") {
-        let at = i + p;
-        i = at + 3;
-        // The whole word `mod`, not `model` or `my_mod`.
-        if (at > 0 && is_ident(b[at - 1])) || b.get(at + 3).is_some_and(|&c| is_ident(c)) {
+    while i < b.len() {
+        if let Some(end) = skip_string(b, i) {
+            i = end;
             continue;
         }
-        let mut j = at + 3;
-        while b.get(j).is_some_and(u8::is_ascii_whitespace) {
-            j += 1;
-        }
-        let start = j;
-        while b.get(j).is_some_and(|&c| is_ident(c)) {
-            j += 1;
-        }
-        let Some(name) = text.get(start..j) else { continue };
-        while b.get(j).is_some_and(u8::is_ascii_whitespace) {
-            j += 1;
-        }
-        if name.is_empty() || b.get(j) != Some(&b';') {
-            continue;
-        }
-        for path in [base.join(format!("{name}.rs")), base.join(name).join("mod.rs")] {
-            if path.is_file() && !out.contains(&path) {
-                out.push(path);
+        match b[i] {
+            b'\'' => i = skip_char(b, i),
+            b'{' => {
+                depth += 1;
+                i += 1;
             }
+            b'}' => {
+                depth = depth.saturating_sub(1);
+                while inline.last().is_some_and(|(_, d)| *d > depth) {
+                    inline.pop();
+                }
+                i += 1;
+            }
+            c if is_ident(c) => {
+                let start = i;
+                while b.get(i).is_some_and(|&c| is_ident(c)) {
+                    i += 1;
+                }
+                if &b[start..i] != b"mod" {
+                    continue;
+                }
+                let mut j = i;
+                while b.get(j).is_some_and(u8::is_ascii_whitespace) {
+                    j += 1;
+                }
+                let name_start = j;
+                while b.get(j).is_some_and(|&c| is_ident(c)) {
+                    j += 1;
+                }
+                let Some(name) = text.get(name_start..j) else { continue };
+                while b.get(j).is_some_and(u8::is_ascii_whitespace) {
+                    j += 1;
+                }
+                match b.get(j) {
+                    Some(b';') if !name.is_empty() => {
+                        out.push(ModuleDecl { inline: inline.iter().map(|(n, _)| n.clone()).collect(), name: name.to_string() });
+                        i = j + 1;
+                    }
+                    Some(b'{') if !name.is_empty() => {
+                        // The brace itself is counted on the next pass.
+                        inline.push((name.to_string(), depth + 1));
+                        i = j;
+                    }
+                    _ => {}
+                }
+            }
+            _ => i += 1,
         }
     }
     out
 }
 
+/// The files a `mod name;` declaration can name under `base`, after its
+/// inline modules.
+fn resolve_module(base: &Path, decl: &ModuleDecl) -> Vec<PathBuf> {
+    let mut dir = base.to_path_buf();
+    for part in &decl.inline {
+        dir.push(part);
+    }
+    [dir.join(format!("{}.rs", decl.name)), dir.join(&decl.name).join("mod.rs")].into_iter().filter(|p| p.is_file()).collect()
+}
+
+/// The directories a source's `mod name;` declarations resolve against: its
+/// own module directory (beside a crate root or `mod.rs`, in `<stem>/` for
+/// any other file), and the file's directory when Cargo also compiles it as a
+/// target of its own (every `.rs` directly in `tests/`, `benches/`,
+/// `examples/` and `src/bin/`).
+fn module_bases(file: &Path, root: &Path) -> Vec<PathBuf> {
+    let dir = file.parent().unwrap_or(Path::new("."));
+    let name = file.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+    if matches!(name, "lib.rs" | "main.rs" | "build.rs" | "mod.rs") {
+        return vec![dir.to_path_buf()];
+    }
+    let mut bases = vec![dir.join(file.file_stem().unwrap_or_default())];
+    let bin_dir = root.join("src").join("bin");
+    let target_dir = (dir.parent() == Some(root) && matches!(dir.file_name().and_then(|d| d.to_str()), Some("tests" | "benches" | "examples")))
+        || dir == bin_dir;
+    if target_dir {
+        bases.push(dir.to_path_buf());
+    }
+    bases
+}
+
 /// The source files compiled only for tests: reached from a `mod name;` in
 /// `#[cfg(test)]` code, and what those declare in turn, unless the module
 /// tree also reaches them outside tests. Their names are dev-dependency uses.
-fn test_only_files(files: &[PathBuf]) -> HashSet<PathBuf> {
+fn test_only_files(files: &[PathBuf], root: &Path) -> HashSet<PathBuf> {
     let mut all_edges: HashMap<PathBuf, Vec<PathBuf>> = HashMap::new();
     let mut normal_edges: HashMap<PathBuf, Vec<PathBuf>> = HashMap::new();
     let mut test_targets: Vec<PathBuf> = Vec::new();
     for f in files {
         let Ok(src) = fs::read_to_string(f) else { continue };
-        let test = declared_modules(f, &test_only_text(&src));
-        let mut normal = declared_modules(f, &strip_comments(&src));
-        for t in &test {
-            if let Some(p) = normal.iter().position(|n| n == t) {
-                normal.remove(p);
+        let bases = module_bases(f, root);
+        let mut all: HashMap<PathBuf, usize> = HashMap::new();
+        let mut test: HashMap<PathBuf, usize> = HashMap::new();
+        for (counts, text) in [(&mut all, strip_comments(&src)), (&mut test, test_only_text(&src))] {
+            for decl in module_decls(&text) {
+                for base in &bases {
+                    for path in resolve_module(base, &decl) {
+                        *counts.entry(path).or_default() += 1;
+                    }
+                }
             }
         }
-        test_targets.extend(test.iter().cloned());
-        let all = all_edges.entry(f.clone()).or_default();
-        all.extend(test.iter().cloned());
-        all.extend(normal.iter().cloned());
+        // A module declared both for tests and outside them is compiled in both.
+        let mut normal = Vec::new();
+        for (path, count) in &all {
+            if *count > test.get(path).copied().unwrap_or(0) {
+                normal.push(path.clone());
+            }
+        }
+        test_targets.extend(test.into_keys());
+        all_edges.insert(f.clone(), all.into_keys().collect());
         normal_edges.insert(f.clone(), normal);
     }
     let reach = |edges: &HashMap<PathBuf, Vec<PathBuf>>, from: Vec<PathBuf>| {
@@ -810,12 +919,14 @@ fn test_only_files(files: &[PathBuf]) -> HashSet<PathBuf> {
         }
         seen
     };
-    // Only real crate roots are compiled outside tests.
+    // Crate roots that are not test targets: the library, binaries and build
+    // scripts (integration test roots, in tests/ and the like, are dev).
+    let bin_dir = root.join("src").join("bin");
     let roots: Vec<PathBuf> = files
         .iter()
         .filter(|f| {
             let name = f.file_name().and_then(|n| n.to_str()).unwrap_or_default();
-            matches!(name, "lib.rs" | "main.rs") || f.parent().and_then(|d| d.file_name()).is_some_and(|d| d == "bin")
+            matches!(name, "lib.rs" | "main.rs" | "build.rs") || f.parent() == Some(bin_dir.as_path())
         })
         .cloned()
         .collect();
@@ -877,7 +988,7 @@ pub fn find_unused(pkg: &Package) -> Vec<&Dep> {
     let dir = pkg.manifest.parent().unwrap_or(Path::new("."));
     let mut used: HashMap<Kind, HashMap<String, usize>> = HashMap::new();
     let files = rust_files(dir);
-    let test_only = test_only_files(&files);
+    let test_only = test_only_files(&files, dir);
     for f in files {
         let Ok(src) = fs::read_to_string(&f) else { continue };
         let kind = if test_only.contains(&f) { Kind::Dev } else { file_kind(pkg, dir, &f) };
@@ -1781,13 +1892,98 @@ fx-nested = "1"
 fx-mod-rs = "1"
 "#,
         );
-        // A `#[cfg(test)] mod tests;` file module, and one it declares itself.
+        // A `#[cfg(test)] mod tests;` file module, and the files it declares:
+        // src/tests/helpers.rs resolves its own modules in src/tests/helpers/.
         write("src/lib.rs", "mod nested;\n\npub fn f() {}\n\n#[cfg(test)]\nmod tests;\n");
         write("src/tests.rs", "mod helpers;\n\n#[test]\nfn t() { fx_unit::x(); }\n");
-        write("src/tests/helpers.rs", "fn h() { fx_nested::x(); }\n");
+        write("src/tests/helpers.rs", "mod data;\n");
+        write("src/tests/helpers/data.rs", "fn d() { fx_nested::x(); }\n");
         // `mod.rs` looks for its modules beside it.
         write("src/nested/mod.rs", "#[cfg(test)]\nmod tests;\n");
         write("src/nested/tests.rs", "fn t() { fx_mod_rs::x(); }\n");
+        let pkg = load_package(&root.join("Cargo.toml"), None).unwrap();
+        let unused: Vec<&str> = find_unused(&pkg).iter().map(|d| d.key.as_str()).collect();
+        assert!(unused.is_empty(), "reported unused: {unused:?}");
+    }
+
+    #[test]
+    fn cfg_test_bin_module_files_resolve_like_rustc() {
+        let dir = crate::private_tmp::PrivateDir::new("unused-cfg-bin-test").unwrap();
+        let root = dir.path();
+        let write = |rel: &str, text: &str| {
+            let p = root.join(rel);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(p, text).unwrap();
+        };
+        write(
+            "Cargo.toml",
+            r#"[package]
+name = "cfg-bin"
+version = "0.1.0"
+
+[dev-dependencies]
+fx-bin-data = "1"
+"#,
+        );
+        // A bin target whose test module sits in src/bin/tool/tests/.
+        write("src/bin/tool/main.rs", "fn main() {}\n\n#[cfg(test)]\nmod tests;\n");
+        write("src/bin/tool/tests.rs", "mod helpers;\n");
+        write("src/bin/tool/tests/helpers.rs", "mod data;\n");
+        write("src/bin/tool/tests/helpers/data.rs", "fn d() { fx_bin_data::x(); }\n");
+        let pkg = load_package(&root.join("Cargo.toml"), None).unwrap();
+        let unused: Vec<&str> = find_unused(&pkg).iter().map(|d| d.key.as_str()).collect();
+        assert!(unused.is_empty(), "reported unused: {unused:?}");
+    }
+
+    #[test]
+    fn a_module_declared_for_tests_and_outside_them_is_normal() {
+        let dir = crate::private_tmp::PrivateDir::new("unused-both-cfg-test").unwrap();
+        let root = dir.path();
+        let write = |rel: &str, text: &str| {
+            let p = root.join(rel);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(p, text).unwrap();
+        };
+        write(
+            "Cargo.toml",
+            r#"[package]
+name = "both-cfg"
+version = "0.1.0"
+
+[dependencies]
+fx-both = "1"
+"#,
+        );
+        // The same module, compiled with and without the test harness.
+        write("src/lib.rs", "#[cfg(test)]\nmod imp;\n#[cfg(not(test))]\nmod imp;\n");
+        write("src/imp.rs", "fn f() { fx_both::x(); }\n");
+        let pkg = load_package(&root.join("Cargo.toml"), None).unwrap();
+        let unused: Vec<&str> = find_unused(&pkg).iter().map(|d| d.key.as_str()).collect();
+        assert!(unused.is_empty(), "reported unused: {unused:?}");
+    }
+
+    #[test]
+    fn inline_cfg_test_modules_resolve_under_the_inline_name() {
+        let dir = crate::private_tmp::PrivateDir::new("unused-inline-test").unwrap();
+        let root = dir.path();
+        let write = |rel: &str, text: &str| {
+            let p = root.join(rel);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(p, text).unwrap();
+        };
+        write(
+            "Cargo.toml",
+            r#"[package]
+name = "inline-test"
+version = "0.1.0"
+
+[dev-dependencies]
+fx-inline = "1"
+"#,
+        );
+        // `mod helper;` in an inline module resolves to src/outer/helper.rs.
+        write("src/lib.rs", "pub fn f() {}\n\n#[cfg(test)]\nmod outer {\n    mod helper;\n}\n");
+        write("src/outer/helper.rs", "fn h() { fx_inline::x(); }\n");
         let pkg = load_package(&root.join("Cargo.toml"), None).unwrap();
         let unused: Vec<&str> = find_unused(&pkg).iter().map(|d| d.key.as_str()).collect();
         assert!(unused.is_empty(), "reported unused: {unused:?}");
