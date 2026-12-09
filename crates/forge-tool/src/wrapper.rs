@@ -9733,8 +9733,9 @@ mod tests {
             assert!(!tracks_env(name), "{name} should not enter k1 unconditionally");
         }
 
+        let out_dir = if cfg!(windows) { r"C:\tmp\out" } else { "/tmp/out" };
         let is_native = |extra: &[&str]| {
-            let mut args = vec!["--crate-name", "demo", "--emit=dep-info,link", "--out-dir", "/tmp/out", "src/lib.rs"];
+            let mut args = vec!["--crate-name", "demo", "--emit=dep-info,link", "--out-dir", out_dir, "src/lib.rs"];
             args.extend_from_slice(extra);
             Invocation::parse(args).unwrap().is_target_cpu_native()
         };
@@ -9749,7 +9750,7 @@ mod tests {
 
         // Verify non-link units (rlib/lib/rmeta) vs linked units (bin/dylib/proc-macro/test).
         let is_link = |extra: &[&str]| {
-            let mut args = vec!["--crate-name", "demo", "--out-dir", "/tmp/out", "src/lib.rs"];
+            let mut args = vec!["--crate-name", "demo", "--out-dir", out_dir, "src/lib.rs"];
             args.extend_from_slice(extra);
             Invocation::parse(args).unwrap().is_link()
         };
