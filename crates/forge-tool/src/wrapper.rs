@@ -3500,6 +3500,13 @@ struct HostRecord {
     externs: Vec<PathBuf>,
 }
 
+/// The identity of the artifact a [`HostRecord`] was written for: on Unix
+/// the stable stamp `--extern` artifacts use (including ctime, which a
+/// rewrite cannot put back), and length and modification time elsewhere.
+fn artifact_stamp(md: &fs::Metadata) -> String {
+    extern_stamp(md).unwrap_or_else(|| stamp(md))
+}
+
 impl HostRecord {
     fn of(inv: &Invocation, marker: &Path) -> HostRecord {
         HostRecord {
@@ -3527,9 +3534,9 @@ impl HostRecord {
         let text = fs::read_to_string(Self::file(dir, lib)).ok()?;
         let mut lines = text.lines();
         let head: Vec<&str> = lines.next()?.split('\t').collect();
-        let [version, kind, crate_name, marker, len, mtime] = head[..] else { return None };
+        let [version, kind, crate_name, marker, recorded] = head[..] else { return None };
         // The marker is a file of this store, whatever the record says.
-        if version != "1" || marker.len() != 64 || !marker.bytes().all(|b| b.is_ascii_hexdigit()) {
+        if version != "2" || marker.len() != 64 || !marker.bytes().all(|b| b.is_ascii_hexdigit()) {
             return None;
         }
         let record = HostRecord {
@@ -3541,7 +3548,7 @@ impl HostRecord {
             externs: lines.map(PathBuf::from).collect(),
         };
         let md = fs::metadata(record.artifact()).ok()?;
-        (stamp(&md) == format!("{len}\t{mtime}")).then_some(record)
+        (artifact_stamp(&md) == recorded).then_some(record)
     }
 
     /// The record of the unit that made `artifact` (an `.rlib`, an
@@ -3554,7 +3561,7 @@ impl HostRecord {
     fn write(&self) {
         let Ok(md) = fs::metadata(self.artifact()) else { return };
         let path = Self::file(&self.dir, &self.lib);
-        let mut text = format!("1\t{}\t{}\t{}\t{}\n", if self.proc_macro { "proc-macro" } else { "lib" }, self.crate_name, self.marker, stamp(&md));
+        let mut text = format!("2\t{}\t{}\t{}\t{}\n", if self.proc_macro { "proc-macro" } else { "lib" }, self.crate_name, self.marker, artifact_stamp(&md));
         for e in &self.externs {
             text += &format!("{}\n", e.display());
         }
@@ -7385,6 +7392,27 @@ mod tests {
         assert!(HostRecord::of_artifact(&dylib).is_none());
         let off = Ctx { host_macros: false, ..f.ctx.clone() };
         assert!(!note_host_failure(&off, &both, None, KILLED, b"", before));
+    }
+
+    /// A host record says Forge made the artifact that is there. Another
+    /// build can replace the file and put its modification time back, so the
+    /// record must tell the artifact it wrote from the one now on disk.
+    #[cfg(unix)]
+    #[test]
+    fn a_replaced_host_artifact_has_no_record() {
+        let mut f = Fixture::new("host-record-replaced");
+        f.ctx.host_macros = true;
+        let cmdline = host_cmdline(&f, "five", "proc-macro", &[]);
+        let inv = parse_invocation(&cmdline).unwrap();
+        host_unit(&f, &inv);
+        let artifact = inv.out_dir.join(format!("lib{}.dylib", inv.output_stem()));
+        assert!(HostRecord::of_artifact(&artifact).is_some());
+        let modified = fs::metadata(&artifact).unwrap().modified().unwrap();
+        let mut bytes = fs::read(&artifact).unwrap();
+        bytes[0] ^= 0xff;
+        fs::write(&artifact, &bytes).unwrap();
+        fs::File::options().write(true).open(&artifact).unwrap().set_modified(modified).unwrap();
+        assert!(HostRecord::of_artifact(&artifact).is_none(), "a record outlived its artifact");
     }
 
     #[test]
