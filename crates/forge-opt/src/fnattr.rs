@@ -382,8 +382,11 @@ fn well_known(d: &FuncDecl) -> Option<Summary> {
     if d.linkage != Linkage::Import {
         return None;
     }
-    let n = d.name.as_str();
     let all = (1u32 << d.sig.params.len().min(MAX_ARGS)) - 1;
+    if crate::util::is_pure_backend_intrinsic(d) {
+        return Some(Summary { no_write: true, ret_fresh: false, nocapture: all, readonly: all });
+    }
+    let n = d.name.as_str();
     if matches!(n, "memcmp" | "bcmp" | "strlen") {
         return Some(Summary { no_write: true, ret_fresh: false, nocapture: all, readonly: all });
     }

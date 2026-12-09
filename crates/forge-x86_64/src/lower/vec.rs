@@ -127,6 +127,31 @@ impl<'a> Lower<'a> {
                         return Ok(());
                     }
                 }
+                // a - umin(a, b) -> psubusb (i8x16) / psubusw (i16x8): unsigned saturating subtraction.
+                if op == BinaryOp::Isub
+                    && matches!(shape, VecShape::I8x16 | VecShape::I16x8)
+                    && let Some(d) = self.fusable(args[1], inst)
+                    && let InstData::VBinary { op: BinaryOp::Umin, shape: s2, args: [x, y] } = *f.inst(d)
+                    && s2 == shape
+                {
+                    let a_r = f.resolve(args[0]);
+                    let (rhs, dup) = if f.resolve(x) == a_r {
+                        (Some(y), x)
+                    } else if f.resolve(y) == a_r {
+                        (Some(x), y)
+                    } else {
+                        (None, x)
+                    };
+                    if let Some(rhs) = rhs {
+                        self.fuse(d);
+                        let rn = self.reg(args[0]);
+                        let rm = self.reg(rhs);
+                        self.consume(dup);
+                        let op = if shape == VecShape::I8x16 { sse::PSUBUSB } else { sse::PSUBUSW };
+                        self.emit(MInst::VAlu { op, comm: false, rd, rn, rm });
+                        return Ok(());
+                    }
+                }
                 let fp_comm = matches!(op, BinaryOp::Fadd | BinaryOp::Fmul)
                     && (self.decls.commute_float_nans
                         || self.is_known_non_nan_vec(args[0], shape)
@@ -188,6 +213,23 @@ impl<'a> Lower<'a> {
                         let op = if l0 & 1 == 0 { sse::PUNPCKLQDQ } else { sse::PUNPCKHQDQ };
                         let (rn, rm) = if l0 < 2 { (a, b) } else { (b, a) };
                         self.emit(MInst::VAlu { op, comm: false, rd, rn, rm });
+                        return Ok(());
+                    }
+                }
+                // PALIGNR: concatenate (hi:lo) and shift right by k bytes (1..=15).
+                let k0 = idx[0];
+                if (1..16).contains(&k0) && (0..16).all(|i| idx[i] == k0 + i as u8) {
+                    self.emit(MInst::VAluImm { op: sse::PALIGNR, rd, rn: b, rm: a, imm: k0 });
+                    return Ok(());
+                }
+                if (17..32).contains(&k0) && (0..16).all(|i| idx[i] == (k0 + i as u8) & 31) {
+                    self.emit(MInst::VAluImm { op: sse::PALIGNR, rd, rn: a, rm: b, imm: k0 - 16 });
+                    return Ok(());
+                }
+                if same {
+                    let k = k0 & 15;
+                    if (1..16).contains(&k) && (0..16).all(|i| (idx[i] & 15) == ((k + i as u8) & 15)) {
+                        self.emit(MInst::VAluImm { op: sse::PALIGNR, rd, rn: a, rm: a, imm: k });
                         return Ok(());
                     }
                 }

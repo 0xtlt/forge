@@ -94,12 +94,23 @@ fn unwind_calls(f: &Function, b: Block, decls: &ModuleDecls) -> usize {
 /// [`unwind_calls`].
 pub(crate) fn callee_cost(f: &Function, decls: &ModuleDecls, per_call: usize, unrolled: &[(Block, usize)]) -> usize {
     let calls: usize = if per_call == 0 { 0 } else { f.layout.iter().map(|&b| unwind_calls(f, b, decls)).sum() };
-    inline_cost(f) + calls * per_call + unrolled_cost(unrolled, |_| true)
+    let body_cost: usize = f.layout_insts().map(|(_, i)| inst_cost_with_decls(f, decls, i)).sum();
+    body_cost + calls * per_call + unrolled_cost(unrolled, |_| true)
 }
 
 /// The unroller's copies (see [`crate::unroll::copies_cost`]) of the loops whose header passes `inc`.
 fn unrolled_cost(unrolled: &[(Block, usize)], inc: impl Fn(Block) -> bool) -> usize {
     unrolled.iter().filter(|&&(h, _)| inc(h)).map(|&(_, c)| c).sum()
+}
+
+#[inline]
+fn inst_cost_with_decls(f: &Function, decls: &ModuleDecls, i: Inst) -> usize {
+    if let InstData::Call { callee, .. } = *f.inst(i)
+        && crate::util::is_pure_backend_intrinsic(decls.func(callee))
+    {
+        return 1;
+    }
+    inst_cost(f, i)
 }
 
 #[inline]
@@ -149,13 +160,7 @@ fn pruned_cost(f: &Function, consts: &[(usize, u128)], decls: &ModuleDecls, unro
     let mut seen = vec![false; f.blocks.len()];
     let mut stack = vec![entry];
     seen[entry.index()] = true;
-    let mut cost = 0;
-    let per_call = unwind_call_cost();
     while let Some(b) = stack.pop() {
-        cost += f.block_insts(b).iter().map(|&i| inst_cost(f, i)).sum::<usize>();
-        if per_call != 0 {
-            cost += per_call * unwind_calls(f, b, decls);
-        }
         let Some(t) = f.terminator(b) else { continue };
         let only = match *f.inst(t) {
             InstData::Brif { cond, then_dest, else_dest } => cond_val(cond).map(|c| if c != 0 { then_dest.block } else { else_dest.block }),
@@ -175,6 +180,75 @@ fn pruned_cost(f: &Function, consts: &[(usize, u128)], decls: &ModuleDecls, unro
             Some(s) => reach(s),
             None => (0..crate::util::num_edges(f, t)).for_each(|k| reach(crate::util::edge(f, t, k).block)),
         }
+    }
+    // Track pure instructions whose operands are all compile-time constants so
+    // helpers that pack constant arguments into scalars or vectors (e.g.
+    // `_mm_setr_epi8` lookup tables) are charged their post-folding cost
+    // rather than their unfolded lane-assembly IR.
+    let mut const_vals = vec![false; f.values.len()];
+    for &(idx, _) in consts {
+        if let Some(&p) = params.get(idx) {
+            const_vals[p.index()] = true;
+        }
+    }
+    let mut cost = 0;
+    let mut folded_v128 = false;
+    let per_call = unwind_call_cost();
+    for &b in &f.layout {
+        if !seen[b.index()] {
+            continue;
+        }
+        for &i in f.block_insts(b) {
+            let folds = match *f.inst(i) {
+                InstData::Iconst { .. } | InstData::Fconst { .. } | InstData::Vconst { .. } => true,
+                InstData::Binary { op, args: [a, b] } if !op.can_trap() => {
+                    const_vals[f.resolve(a).index()] && const_vals[f.resolve(b).index()]
+                }
+                InstData::Unary { op, arg, .. } if op != UnaryOp::NonNull => const_vals[f.resolve(arg).index()],
+                InstData::Splat { arg, .. }
+                | InstData::ExtractLane { arg, .. }
+                | InstData::VUnary { arg, .. }
+                | InstData::VBitmask { arg, .. }
+                | InstData::VReduce { arg, .. } => const_vals[f.resolve(arg).index()],
+                InstData::Icmp { args: [a, b], .. }
+                | InstData::Fcmp { args: [a, b], .. }
+                | InstData::Overflow { args: [a, b], .. }
+                | InstData::InsertLane { args: [a, b], .. }
+                | InstData::VBinary { args: [a, b], .. }
+                | InstData::VIcmp { args: [a, b], .. }
+                | InstData::VFcmp { args: [a, b], .. }
+                | InstData::Shuffle { args: [a, b], .. } => {
+                    const_vals[f.resolve(a).index()] && const_vals[f.resolve(b).index()]
+                }
+                InstData::Select { cond, args: [a, b] } => {
+                    const_vals[f.resolve(cond).index()]
+                        && const_vals[f.resolve(a).index()]
+                        && const_vals[f.resolve(b).index()]
+                }
+                InstData::VSelect { args: [m, a, b] } => {
+                    const_vals[f.resolve(m).index()]
+                        && const_vals[f.resolve(a).index()]
+                        && const_vals[f.resolve(b).index()]
+                }
+                _ => false,
+            };
+            if folds {
+                for r in f.inst_results(i) {
+                    const_vals[r.index()] = true;
+                    if f.value_type(r) == Type::V128 {
+                        folded_v128 = true;
+                    }
+                }
+            } else {
+                cost += inst_cost_with_decls(f, decls, i);
+            }
+        }
+        if per_call != 0 {
+            cost += per_call * unwind_calls(f, b, decls);
+        }
+    }
+    if cost == 0 && folded_v128 {
+        cost = 1;
     }
     cost + unrolled_cost(unrolled, |h| seen[h.index()])
 }
@@ -673,7 +747,7 @@ fn cold_tail_plan(f: &Function, cost: usize, decls: &ModuleDecls, unrolled: &[(B
         diverges &= traps;
         for &x in &blocks {
             region[x.index()] = true;
-            rcost += f.block_insts(x).iter().map(|&i| inst_cost(f, i)).sum::<usize>();
+            rcost += f.block_insts(x).iter().map(|&i| inst_cost_with_decls(f, decls, i)).sum::<usize>();
         }
         slow.get_or_insert(s);
     }
@@ -1297,7 +1371,7 @@ pub fn optimize_module_staged(m: &mut Module, level: OptLevel, after_inline: Opt
             let cold_b = is_cold_block(&body, b, decls);
             for &i in body.block_insts(b) {
                 if !cold_b {
-                    hot_cost += inst_cost(&body, i);
+                    hot_cost += inst_cost_with_decls(&body, decls, i);
                 }
                 match *body.inst(i) {
                     InstData::StackAddr { slot, .. } => {
@@ -1312,7 +1386,7 @@ pub fn optimize_module_staged(m: &mut Module, level: OptLevel, after_inline: Opt
                         }
                         if !cold_b {
                             let d = decls.func(callee);
-                            if !d.cold && !d.noreturn {
+                            if !d.cold && !d.noreturn && !crate::util::is_pure_backend_intrinsic(d) {
                                 non_cold_calls = non_cold_calls.saturating_add(1);
                             }
                         }
@@ -4308,7 +4382,7 @@ fn inline_into(
                     }
                 }
                 if let Some((cost, _)) = choice {
-                    let rep_cost = if lvl_depth == 0 || (decls.ptr_32 && candidate.has_loop) {
+                    let rep_cost = if (lvl_depth == 0 && !info.loop_called.contains(fid.index())) || (decls.ptr_32 && candidate.has_loop) {
                         REPEAT_NOLOOP_COST
                     } else {
                         REPEAT_COST
@@ -4354,7 +4428,7 @@ fn inline_into(
         let dn = done[callee.index()].get().unwrap();
         let body = &dn.body;
         let slow = if partial { (if cold_tail { &dn.cold_tail } else { &dn.partial }).as_ref().map(|p| (p, callee)) } else { None };
-        let rep_cost = if site_depth == 0 || (decls.ptr_32 && dn.has_loop) {
+        let rep_cost = if (site_depth == 0 && !info.loop_called.contains(fid.index())) || (decls.ptr_32 && dn.has_loop) {
             REPEAT_NOLOOP_COST
         } else {
             REPEAT_COST
@@ -4368,6 +4442,13 @@ fn inline_into(
         for &g in &dn.late {
             if g != fid && !late.contains(&g) {
                 late.push(g);
+            }
+        }
+        if !partial {
+            for &g in &dn.repeat_capped {
+                if g != fid && !capped_out.contains(&g) {
+                    capped_out.push(g);
+                }
             }
         }
         size += cost;
@@ -4415,28 +4496,47 @@ fn inline_into(
         if block_ponly {
             pruned_only.insert(cont);
         }
-        if had_consts && !dropped && !only && level >= OptLevel::O2 {
-            for &nb in blocks.iter().rev() {
-                pruned_only.insert(nb);
-                work.push(nb);
-            }
-            let dead_cost: usize = blocks.iter().filter(|nb| !live[nb.index()]).map(|&nb| f.block_insts(nb).iter().map(|&i| inst_cost(f, i)).sum::<usize>()).sum();
-            let mut granted = false;
-            for &g in if partial { &[][..] } else { &dn.repeat_capped[..] } {
-                let fits = dead_cost / done[g.index()].get().map_or(usize::MAX, |d| d.cost.max(1));
-                let n = fits.min(REPEAT_MAX as usize) as u32;
-                granted |= n > 0;
-                match reopened.iter_mut().find(|r| r.0 == g) {
-                    Some(r) => r.1 = (r.1 + n).min(REPEAT_MAX),
-                    None if n > 0 => reopened.push((g, n)),
-                    None => {}
+        if !dropped && !only && level >= OptLevel::O2 {
+            let mut reopen_loop = false;
+            if d > 0 && !partial && !dn.repeat_capped.is_empty() {
+                for &g in &dn.repeat_capped {
+                    if let Some(gd) = done.get(g.index()).and_then(|x| x.get())
+                        && gd.cost <= REPEAT_COST
+                        && !(decls.ptr_32 && gd.has_loop)
+                    {
+                        reopen_loop = true;
+                        match reopened.iter_mut().find(|r| r.0 == g) {
+                            Some(r) => r.1 = u32::MAX,
+                            None => reopened.push((g, u32::MAX)),
+                        }
+                    }
                 }
             }
-            if granted && crate::util::may_have_loops(body) {
-                let li = crate::util::analyses_loops(body);
-                // A full copy clones the callee's layout in order.
-                for (&cb, &nb) in body.layout.iter().zip(blocks.iter()) {
-                    real_depth.insert(nb, d + li.li().loop_depth(cb));
+            if had_consts || reopen_loop {
+                for &nb in blocks.iter().rev() {
+                    pruned_only.insert(nb);
+                    work.push(nb);
+                }
+            }
+            if had_consts {
+                let dead_cost: usize = blocks.iter().filter(|nb| !live[nb.index()]).map(|&nb| f.block_insts(nb).iter().map(|&i| inst_cost_with_decls(f, decls, i)).sum::<usize>()).sum();
+                let mut granted = false;
+                for &g in if partial { &[][..] } else { &dn.repeat_capped[..] } {
+                    let fits = dead_cost / done[g.index()].get().map_or(usize::MAX, |d| d.cost.max(1));
+                    let n = fits.min(REPEAT_MAX as usize) as u32;
+                    granted |= n > 0;
+                    match reopened.iter_mut().find(|r| r.0 == g) {
+                        Some(r) => r.1 = r.1.saturating_add(n).min(REPEAT_MAX).max(r.1),
+                        None if n > 0 => reopened.push((g, n)),
+                        None => {}
+                    }
+                }
+                if granted && crate::util::may_have_loops(body) {
+                    let li = crate::util::analyses_loops(body);
+                    // A full copy clones the callee's layout in order.
+                    for (&cb, &nb) in body.layout.iter().zip(blocks.iter()) {
+                        real_depth.insert(nb, d + li.li().loop_depth(cb));
+                    }
                 }
             }
         }
@@ -8910,5 +9010,143 @@ block0(x: i64):
         assert!(!calls(&opt, "fp16_caller", "base_callee"), "fp16 caller must inline non-fp16 callee:\n{opt}");
         check_run(&orig, &opt, "no_fp16_caller", &[9]);
         check_run(&orig, &opt, "fp16_caller", &[9]);
+    }
+
+    #[test]
+    fn pruned_cost_folds_constant_vector_builder_past_repeat_limit() {
+        // A pure helper assembling a v128 from 16 byte parameters has ~50 unfolded
+        // IR instructions (> REPEAT_NOLOOP_COST = 24), so without constant-folding
+        // cost estimation only 2 of 3 calls would inline under REPEAT_MAX = 2.
+        // When all 16 args are constant, the entire body folds to one vconst.
+        let mut build = String::new();
+        build.push_str("  zero = iconst.i64 0\n  v0 = splat.i64x2 zero\n");
+        for lane in 0..16 {
+            writeln!(build, "  v{} = insertlane.i8x16 v{lane}, p{lane}, {lane}", lane + 1).unwrap();
+        }
+        // Pad with pure arithmetic on constant params so raw cost > REPEAT_COST (45).
+        writeln!(build, "  k0 = iconst.i8 1").unwrap();
+        writeln!(build, "  k1 = splat.i8x16 k0").unwrap();
+        let mut last = "v16".to_string();
+        for s in 0..35 {
+            let next = format!("t{s}");
+            writeln!(build, "  {next} = vbxor.i8x16 {last}, k1").unwrap();
+            last = next;
+        }
+        let params_ty = vec!["i8"; 16].join(", ");
+        let params_sig: String = (0..16).map(|i| format!("p{i}: i8")).collect::<Vec<_>>().join(", ");
+        let mut call_consts = String::new();
+        let mut call_args = Vec::new();
+        for c in 0..3 {
+            let mut args = Vec::new();
+            for k in 0..16 {
+                writeln!(call_consts, "  c{c}_{k} = iconst.i8 {}", (c * 17 + k) & 0xff).unwrap();
+                args.push(format!("c{c}_{k}"));
+            }
+            call_args.push(args.join(", "));
+        }
+        let src = format!(
+            r#"func @pack16({params_ty}) -> v128 local inlinehint {{
+block0({params_sig}):
+{build}  return {last}
+}}
+func @use3(v128) -> v128 export {{
+block0(x: v128):
+{call_consts}  r0 = call @pack16({})
+  r1 = call @pack16({})
+  r2 = call @pack16({})
+  a0 = vband.i8x16 x, r0
+  a1 = vbor.i8x16 a0, r1
+  a2 = vbxor.i8x16 a1, r2
+  return a2
+}}
+"#,
+            call_args[0], call_args[1], call_args[2]
+        );
+        let orig = parse_module(&src).unwrap();
+        let mut opt = orig.clone();
+        crate::optimize_module(&mut opt, OptLevel::O3);
+        verify_module(&opt).unwrap();
+        assert!(
+            !calls(&opt, "use3", "pack16"),
+            "all 3 constant-arg vector builder calls must inline and fold:\n{opt}"
+        );
+        let use3 = opt.body(opt.decls.func_by_name("use3").unwrap()).unwrap();
+        let ir = forge_ir::print::function_to_string(use3, Some(&opt.decls));
+        assert!(
+            !ir.contains("insertlane"),
+            "folded vector builder calls should collapse to vconst:\n{ir}"
+        );
+    }
+
+    #[test]
+    fn pure_backend_intrinsic_loop_helper_inlines_all_unrolled_steps() {
+        // A ~32-inst SIMD step using pure `__forge_x86_pshufb` intrinsics is
+        // called 4 times in a helper `step4` which is called from a loop.
+        // Because `__forge_x86_pshufb` costs 1 (not 3), is a leaf, and `step4`
+        // is loop-called, all 4 calls to `step` must inline into `scan` with
+        // no remaining calls and `fnattr` must recognize `pshufb` as `no_write`.
+        let mut body = String::from("  acc0 = load.v128 notrap state\n  t = vconst 0x0706050403020100, 0x0f0e0d0c0b0a0908\n");
+        let mut prev = "acc0".to_string();
+        for k in 0..3 {
+            let s = format!("sh{k}");
+            let m = format!("mx{k}");
+            writeln!(body, "  {s} = call @__forge_x86_pshufb(t, {prev})").unwrap();
+            writeln!(body, "  {m} = vbxor.i8x16 {s}, x").unwrap();
+            prev = m;
+        }
+        // Pad to ~30 insts (> REPEAT_NOLOOP_COST = 24, <= REPEAT_COST = 45).
+        for k in 0..22 {
+            let n = format!("p{k}");
+            writeln!(body, "  {n} = vbor.i8x16 {prev}, x").unwrap();
+            prev = n;
+        }
+        writeln!(body, "  store notrap {prev}, state").unwrap();
+        let src = format!(
+            r#"decl @__forge_x86_pshufb(v128, v128) -> v128 import nounwind
+func @step(i64, v128) local inlinehint {{
+block0(state: i64, x: v128):
+{body}  return
+}}
+func @step4(i64, v128, v128, v128, v128) local inlinehint {{
+block0(state: i64, a: v128, b: v128, c: v128, d: v128):
+  call @step(state, a)
+  call @step(state, b)
+  call @step(state, c)
+  call @step(state, d)
+  return
+}}
+func @scan(i64, v128) -> v128 export {{
+  ss0 = slot 16 align 16
+block0(n: i64, x: v128):
+  p = stack_addr ss0
+  store notrap stack x, p
+  one = iconst.i64 1
+  zero = iconst.i64 0
+  jump block1(n)
+block1(i: i64):
+  done = icmp eq i, zero
+  brif done, block3, block2
+block2:
+  call @step4(p, x, x, x, x)
+  i2 = isub i, one
+  jump block1(i2)
+block3:
+  out = load.v128 notrap stack p
+  return out
+}}
+"#
+        );
+        let orig = parse_module(&src).unwrap();
+        let mut opt = orig.clone();
+        crate::optimize_module(&mut opt, OptLevel::O3);
+        verify_module(&opt).unwrap();
+        assert!(!calls(&opt, "scan", "step4"), "step4 must inline into scan:\n{opt}");
+        assert!(!calls(&opt, "scan", "step"), "all 4 unrolled step calls must inline into scan:\n{opt}");
+        let summaries = crate::fnattr::Summaries::new(&opt.decls);
+        let pshufb = opt.decls.func_by_name("__forge_x86_pshufb").unwrap();
+        assert!(
+            summaries.get(pshufb).is_some_and(|s| s.no_write),
+            "pure x86 backend intrinsic must be summarized as no_write"
+        );
     }
 }
