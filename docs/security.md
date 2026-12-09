@@ -9,7 +9,7 @@ Every file in the store is named by the BLAKE3 digest of its bytes (`v2/blobs/<b
 - **Verified on every hit.** A store hit checks everything it restores before anything reaches `target/`. A damaged or tampered entry counts as a miss, and the unit is compiled again. A missing or truncated file is also a miss, never an error.
 - **`forge store verify`** rehashes the whole store and the C/C++ object cache, and checks every manifest against the files it names. Anything that fails, or does not belong in the layout (a symlink, a stray file), moves to `<store>/v2/quarantine`. The command exits 1 when it finds something. `--dry-run` only reports.
 - **`FORGE_STORE_VERIFY=1`** does the same during builds: an entry that fails verification is quarantined and reported.
-- Builds never read from the quarantine. `forge store gc` empties it by age, and evicts quarantined files with the least recently used units above `--max-size` (or `[store] max_size`).
+- Builds never read from the quarantine. `forge store gc` empties it by age, and evicts quarantined files with the least recently used units above `--max-size` (or `[store] max_size`), after binaries, test harnesses and other final links.
 
 ### Permissions and paths
 

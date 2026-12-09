@@ -1043,7 +1043,11 @@ copy. On APFS, a rebuilt output that is
 byte-identical to an existing store blob can share its blocks too. Each
 worktree keeps its own Cargo fingerprints and incremental state.
 `forge store gc` drops units not
-used for 30 days (or the least recently used ones above `--max-size`) and
+used for 30 days (or, above `--max-size`, the least recently used final
+links first: binaries, test harnesses, examples, benchmarks, `cdylib`s and
+`staticlib`s, which a later build can link again from the libraries still
+stored; then the least recently used of the other units, whole-program
+objects and quarantined files) and
 then the files no unit refers to, however new. It holds the store's lock
 (`v2/gc.lock`) while it does, and a build holds it shared from the first
 file of a unit to its manifest, so a file no manifest names is never one a
@@ -1052,14 +1056,18 @@ never waits for that lock: a unit compiled while `gc` runs is not stored.
 With `max_size = "8G"` under `[store]` in
 `$FORGE_HOME/config.toml` (`forge store config set --max-size 8G`), a build
 that compiled anything starts `forge store gc --auto` in the background,
-which, when the store is larger, collects the least recently used units,
-whole-program objects and quarantined files down to 90% of that size, so the
+which, when the store is larger, collects it in that same order, final
+links first, down to 90% of that size, so the
 units of the next builds fit without collecting again; it leaves at once if
 a build is storing a unit or another `gc` runs. A build starts none within
 5 minutes of the last one (by the time of `v2/gc.auto`): back-to-back
 `forge build && forge test` neither walks the store again nor takes its lock
 from the second command, whose units are stored. A missing
-or truncated file is a miss, never an error.
+or truncated file is a miss, never an error. A final link's manifest
+carries a `final-link` line; a manifest without one, as forge 0.1.10 and
+earlier wrote them all, counts as a library. Those versions read a marked
+manifest as damaged: a miss, which their `gc` drops and their `store
+verify` quarantines.
 
 **Security.** Every blob is named by the BLAKE3 digest of its bytes, and every
 manifest records the digest and size of each output, so a hit verifies all

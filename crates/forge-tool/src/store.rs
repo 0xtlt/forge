@@ -1169,6 +1169,13 @@ pub struct Manifest {
     pub crate_name: String,
     pub created: u64,
     pub compile_ms: u64,
+    /// The unit links something no crate is built on (a binary, test
+    /// harness, example, benchmark, `cdylib` or `staticlib`), which
+    /// `--max-size` evicts before the libraries builds reuse. Written as a
+    /// `final-link` line only when set, so a library's manifest reads the
+    /// same as before the mark existed, and one without it (every older
+    /// manifest) is a library.
+    pub final_link: bool,
     /// Source files rustc read (from its dep-info) and their hashes.
     pub inputs: Vec<(String, String)>,
     /// Environment variables rustc read (`env!`), `None` when unset.
@@ -1186,6 +1193,9 @@ impl Manifest {
         let mut s = String::from("forge-manifest\t2\n");
         writeln!(s, "crate\t{}", esc(&self.crate_name)).unwrap();
         writeln!(s, "created\t{}\nms\t{}", self.created, self.compile_ms).unwrap();
+        if self.final_link {
+            s.push_str("final-link\n");
+        }
         for (path, sha) in &self.inputs {
             writeln!(s, "in\t{sha}\t{}", esc(path)).unwrap();
         }
@@ -1224,6 +1234,7 @@ impl Manifest {
                 "crate" => m.crate_name = unesc(fields.next()?),
                 "created" => m.created = fields.next()?.parse().ok()?,
                 "ms" => m.compile_ms = fields.next()?.parse().ok()?,
+                "final-link" => m.final_link = true,
                 "in" => {
                     let sha = fields.next()?;
                     m.inputs.push((unesc(fields.next()?), sha.to_string()));
@@ -3762,6 +3773,10 @@ impl Store {
     /// remaining manifest refers to, however new: it holds the store's lock
     /// (see [`Store::write_lock`]), so none is a running build's yet. Waits
     /// for the units being stored.
+    ///
+    /// Above `max_bytes`, final links ([`Manifest::final_link`]) go first,
+    /// least recently used first, then the other units, whole-program
+    /// objects and quarantined files in one least-recently-used order.
     pub fn gc(&self, opts: &GcOpts) -> io::Result<GcReport> {
         Ok(self.collect(opts, true)?.unwrap_or_default())
     }
@@ -3877,6 +3892,7 @@ impl Store {
         struct KeptUnit {
             path: PathBuf,
             mtime: SystemTime,
+            final_link: bool,
             len: u64,
             incr: Option<(PathBuf, u64)>,
             blobs: Vec<String>,
@@ -3893,6 +3909,7 @@ impl Store {
                 continue;
             }
             if let Some(m) = read_manifest_text(&path).ok().and_then(|s| Manifest::parse(&s)) {
+                let final_link = m.final_link;
                 let mut blobs = m.into_blob_ids();
                 let mut incr = None;
                 if let Some(ip) = unit_incr_path(&path)
@@ -3908,7 +3925,7 @@ impl Store {
                         report.bytes_freed += ilen;
                     }
                 }
-                kept.push(KeptUnit { path, mtime, len, incr, blobs });
+                kept.push(KeptUnit { path, mtime, final_link, len, incr, blobs });
                 report.bytes_left += len;
             } else if fs::remove_file(&path).is_ok() {
                 report.units_removed += 1;
@@ -3951,7 +3968,9 @@ impl Store {
             }
         }
         if let Some(max) = opts.max_bytes {
-            // Evict units and whole-program objects in the same LRU order.
+            // Evict final links first, then the other units and whole-program
+            // objects in the same LRU order. A program a later build asks for
+            // again is linked from the libraries still stored.
             let mut refs: HashMap<String, (u64, u64)> = HashMap::new();
             let sizes: HashMap<String, u64> =
                 self.all_blobs().filter_map(|e| Some((e.file_name().into_string().ok()?, entry_size(&e)?))).collect();
@@ -3962,11 +3981,11 @@ impl Store {
             }
             let mut total = refs.values().map(|r| r.1).sum::<u64>() + report.bytes_left;
             objects.sort_by_key(|entry| entry.2);
-            kept.sort_by_key(|entry| entry.mtime);
+            kept.sort_by_key(|entry| (!entry.final_link, entry.mtime));
             let mut objects = objects.into_iter().peekable();
             let mut units = std::mem::take(&mut kept).into_iter().peekable();
             while total > max {
-                if objects.peek().is_some_and(|object| units.peek().is_none_or(|unit| object.2 <= unit.mtime)) {
+                if objects.peek().is_some_and(|object| units.peek().is_none_or(|unit| !unit.final_link && object.2 <= unit.mtime)) {
                     let (path, len, _, is_object) = objects.next().unwrap();
                     if fs::remove_file(&path).is_ok() {
                         total -= len;
@@ -4586,6 +4605,7 @@ mod tests {
             crate_name: name.to_string(),
             created: now_secs(),
             compile_ms: 12,
+            final_link: false,
             inputs: vec![("src/a b.rs".into(), hash::hex_of(b"x"))],
             env: vec![("A".into(), Some("tab\there\\n".into())), ("B".into(), None)],
             outputs: vec![Output { rel: name.to_string(), sha, size: content.len() as u64, exec: false }],
@@ -4619,6 +4639,25 @@ mod tests {
         assert!(Manifest::parse(&text.replace(&m.stderr, &"/".repeat(64))).is_none());
         assert!(Manifest::parse(&text.replace("stdout\t\n", "stdout\tnot-a-digest\n")).is_none());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Only a final link's manifest carries the mark, so a library's reads as
+    /// it did before the mark, and one without it, as every older forge wrote
+    /// them, is a library, whatever it holds.
+    #[test]
+    fn only_final_links_are_marked_and_older_manifests_are_libraries() {
+        let (sha, stderr) = (hash::hex_of(b"program"), "c".repeat(64));
+        let older = format!(
+            "forge-manifest\t2\ncrate\tapp\ncreated\t7\nms\t12\nin\t{sha}\tsrc/main.rs\nout\t{sha}\t7\t1\tapp-0123\nstderr\t{stderr}\nstdout\t\nend\n"
+        );
+        let parsed = Manifest::parse(&older).unwrap();
+        assert!(!parsed.final_link);
+        assert_eq!(parsed.to_text(), older);
+        let marked = Manifest { final_link: true, ..parsed };
+        let text = marked.to_text();
+        assert_eq!(text, older.replace("ms\t12\n", "ms\t12\nfinal-link\n"));
+        assert_eq!(Manifest::parse(&text), Some(marked));
+        assert!(Manifest::parse(&text.replace("final-link\n", "final-link\t1\n")).is_none());
     }
 
     #[test]
@@ -6147,6 +6186,123 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    /// Above `--max-size`, binaries and test harnesses go before the
+    /// libraries builds reuse, however recently each was used, and each
+    /// group goes least recently used first, the libraries with whole-program
+    /// objects and quarantined files. A manifest without the mark (as older
+    /// forge wrote them) is a library.
+    #[test]
+    fn max_size_evicts_final_links_before_libraries() {
+        let dir = test_dir("gc-final-links-first");
+        let store = Store::open(&dir.join("store")).unwrap();
+        let k2 = "1".repeat(64);
+        let unit = |k1: &str| store.unit_dir(&k1.repeat(64)).join(&k2);
+        let final_link = |k1: &str, name: &str, content: &[u8]| {
+            let mut m = put(&store, &dir, &k1.repeat(64), &k2, name, content);
+            m.final_link = true;
+            store.write_manifest(&k1.repeat(64), &k2, &m).unwrap();
+            m
+        };
+        let older_blob = store.ingest_bytes(&[3; 300]).unwrap();
+        let stderr = store.ingest_bytes(b"warning\n").unwrap();
+        let older = format!("forge-manifest\t2\ncrate\tolder\ncreated\t1\nms\t5\nout\t{older_blob}\t300\t0\tlibolder.rlib\nstderr\t{stderr}\nstdout\t\nend\n");
+        store.write_file(&unit("a"), older.as_bytes()).unwrap();
+        put(&store, &dir, &"b".repeat(64), &k2, "lib", &[4; 200]);
+        let bin = final_link("c", "bin", &[5; 1000]);
+        let test = final_link("d", "test", &[6; 700]);
+        let objects = store.lto_dir().join("deps-key");
+        fs::create_dir_all(&objects).unwrap();
+        let object = objects.join("whole.o");
+        fs::write(&object, [0; 30]).unwrap();
+        fs::create_dir_all(store.quarantine_dir()).unwrap();
+        let quarantined = store.quarantine_dir().join("blob.1");
+        fs::write(&quarantined, [0; 40]).unwrap();
+        let now = SystemTime::now();
+        for (path, seconds_ago) in [(quarantined.clone(), 300), (object.clone(), 200), (unit("a"), 100), (unit("b"), 50), (unit("c"), 40), (unit("d"), 10)] {
+            fs::File::options().write(true).open(path).unwrap().set_modified(now - Duration::from_secs(seconds_ago)).unwrap();
+        }
+        let size = |path: PathBuf| fs::metadata(path).unwrap().len();
+        let on_disk = || store.status().bytes();
+        let gc = |max| store.gc(&GcOpts { older_than: None, max_bytes: Some(max), all: false }).unwrap();
+        let alive = |k1: &str| unit(k1).exists();
+        let total = on_disk();
+        let libraries = size(unit("a")) + 300 + size(unit("b")) + 200 + 8 + 30 + 40;
+        assert_eq!(total, libraries + size(unit("c")) + 1000 + size(unit("d")) + 700);
+
+        // One byte over: the least recently used final link goes, though
+        // both libraries, the object and the quarantined file are older.
+        let bin_bytes = size(unit("c")) + 1000;
+        let r = gc(total - 1);
+        assert_eq!((r.units_removed, r.blobs_removed, r.bytes_left), (1, 1, total - bin_bytes));
+        assert!(!alive("c") && alive("d") && alive("a") && alive("b") && object.exists() && quarantined.exists());
+        assert!(store.read_blob(&bin.outputs[0].sha).is_err());
+        // Down to the libraries: the other final link goes, though used
+        // more recently than any of them.
+        let r = gc(libraries);
+        assert_eq!((r.units_removed, r.blobs_removed, r.bytes_left), (1, 1, libraries));
+        assert!(!alive("d") && alive("a") && alive("b") && object.exists() && quarantined.exists());
+        assert!(store.read_blob(&test.outputs[0].sha).is_err());
+        assert_eq!(on_disk(), libraries);
+        // Then libraries, whole-program objects and quarantined files in one
+        // LRU order: the quarantined file (not a store file), the object,
+        // then the unmarked library, older than the other.
+        let r = gc(libraries - 1);
+        assert_eq!((r.units_removed, r.blobs_removed, r.bytes_left), (0, 0, libraries - 40));
+        assert!(!quarantined.exists() && object.exists());
+        let r = gc(libraries - 41);
+        assert_eq!((r.units_removed, r.blobs_removed, r.bytes_left), (0, 1, libraries - 70));
+        assert!(!object.exists() && alive("a") && alive("b"));
+        let older_bytes = size(unit("a")) + 300;
+        let r = gc(libraries - 71);
+        assert_eq!((r.units_removed, r.blobs_removed, r.bytes_left), (1, 1, libraries - 70 - older_bytes));
+        assert!(!alive("a") && alive("b"));
+        assert!(store.read_blob(&older_blob).is_err() && store.read_blob(&stderr).is_ok());
+        assert_eq!(on_disk(), r.bytes_left);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A final link evicted for `--max-size` takes its incremental session
+    /// record and files with it; a library's stays with the library.
+    #[test]
+    fn max_size_evicts_a_final_link_s_incremental_session_with_it() {
+        let dir = test_dir("gc-final-link-incr");
+        let store = Store::open(&dir.join("store")).unwrap();
+        let (lib_k1, bin_k1, k2) = ("a".repeat(64), "b".repeat(64), "1".repeat(64));
+        let session = |name: &str, bytes: &[u8]| IncrementalSession {
+            crate_dir: format!("{name}-1abc"),
+            session_dir: "s-1000-2000-abcdef".into(),
+            files: vec![IncrementalFile { name: "dep-graph.bin".into(), sha: store.ingest_bytes(bytes).unwrap(), size: bytes.len() as u64 }],
+        };
+        put(&store, &dir, &lib_k1, &k2, "lib", &[1; 100]);
+        let lib_session = session("lib", &[2; 100]);
+        store.write_incremental(&lib_k1, &k2, &lib_session).unwrap();
+        let mut bin = put(&store, &dir, &bin_k1, &k2, "bin", &[3; 100]);
+        bin.final_link = true;
+        store.write_manifest(&bin_k1, &k2, &bin).unwrap();
+        let bin_session = session("bin", &[4; 500]);
+        store.write_incremental(&bin_k1, &k2, &bin_session).unwrap();
+        // The library is the least recently used.
+        let now = SystemTime::now();
+        for (k1, seconds_ago) in [(&lib_k1, 100), (&bin_k1, 10)] {
+            fs::File::options().write(true).open(store.unit_dir(k1).join(&k2)).unwrap()
+                .set_modified(now - Duration::from_secs(seconds_ago)).unwrap();
+        }
+        let on_disk = || {
+            let status = store.status();
+            status.manifest_bytes + status.blob_bytes
+        };
+        let total = on_disk();
+
+        let r = store.gc(&GcOpts { older_than: None, max_bytes: Some(total - 1), all: false }).unwrap();
+        assert_eq!((r.units_removed, r.units_kept, r.blobs_removed), (1, 1, 2));
+        assert!(!store.unit_dir(&bin_k1).join(&k2).exists() && !store.incr_path(&bin_k1, &k2).exists());
+        assert!(store.read_blob(&bin_session.files[0].sha).is_err());
+        assert_eq!(store.read_incremental(&lib_k1, &k2), Some(lib_session.clone()));
+        assert!(store.read_blob(&lib_session.files[0].sha).is_ok());
+        assert_eq!(on_disk(), r.bytes_left);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn gc_waits_for_a_unit_being_stored() {
         let dir = test_dir("gc-write-lock");
@@ -6282,6 +6438,81 @@ mod tests {
     /// Records that the last automatic collection of `store` started `at`.
     fn auto_gc_started(store: &Store, at: SystemTime) {
         fs::File::options().write(true).open(store.root.join("gc.auto")).unwrap().set_modified(at).unwrap();
+    }
+
+    /// `store.max_size` after builds collects in `gc --max-size` order: final
+    /// links first, least recently used first, then libraries and
+    /// quarantined files in one LRU order, stopping as soon as the store is
+    /// at or under 90% of the budget.
+    #[test]
+    fn auto_gc_evicts_final_links_before_libraries_down_to_ninety_percent() {
+        let dir = test_dir("gc-auto-final-links");
+        let store = Store::open(&dir.join("store")).unwrap();
+        let now = SystemTime::now();
+        let k2 = "1".repeat(64);
+        // Unit `n`, last used `minutes_ago`: its manifest and what it takes
+        // in the store (manifest and its own output; the diagnostics blob is
+        // shared by all).
+        let unit = |n: u64, final_link: bool, minutes_ago: u64| {
+            let k1 = format!("{n:064x}");
+            let mut m = put(&store, &dir, &k1, &k2, &format!("unit{n:02}"), &[n as u8; 1000]);
+            if final_link {
+                m.final_link = true;
+                store.write_manifest(&k1, &k2, &m).unwrap();
+            }
+            let manifest = store.unit_dir(&k1).join(&k2);
+            fs::File::options().write(true).open(&manifest).unwrap().set_modified(now - Duration::from_secs(60 * minutes_ago)).unwrap();
+            let bytes = fs::metadata(&manifest).unwrap().len() + 1000;
+            (manifest, bytes)
+        };
+        let libraries: Vec<(PathBuf, u64)> = (0..12).map(|n| unit(n, false, 200 - n)).collect();
+        let finals: Vec<(PathBuf, u64)> = (12..16).map(|n| unit(n, true, 30 - n)).collect();
+        fs::create_dir_all(store.quarantine_dir()).unwrap();
+        let quarantined = store.quarantine_dir().join("blob.1");
+        fs::write(&quarantined, [0; 1000]).unwrap();
+        fs::File::options().write(true).open(&quarantined).unwrap().set_modified(now - Duration::from_secs(60 * 300)).unwrap();
+        // How many of `entries` (in eviction order) go to bring `total` to `target`.
+        let evicted = |entries: &[u64], total: u64, target: u64| {
+            let mut left = total;
+            let n = entries.iter().take_while(|&&bytes| {
+                let over = left > target;
+                if over {
+                    left -= bytes;
+                }
+                over
+            }).count();
+            (n, left)
+        };
+
+        // One byte over: only final links go, though every library and the
+        // quarantined file are older, and no more than reach the target.
+        let total = store.status().bytes();
+        let max = total - 1;
+        let target = auto_gc_target(max);
+        let final_bytes: Vec<u64> = finals.iter().map(|f| f.1).collect();
+        let (gone, left) = evicted(&final_bytes, total, target);
+        assert!((2..finals.len()).contains(&gone), "{gone} final links to evict");
+        assert_eq!(store.auto_gc(max).unwrap(), AutoGc::Collected);
+        assert_eq!(store.status().bytes(), left);
+        assert!(left <= target && left + final_bytes[gone - 1] > target);
+        assert!(finals[..gone].iter().all(|f| !f.0.exists()) && finals[gone..].iter().all(|f| f.0.exists()));
+        assert!(libraries.iter().all(|l| l.0.exists()) && quarantined.exists());
+
+        // A budget only the libraries fit: the other final links go, then
+        // the quarantined file and the oldest libraries, down to 90%.
+        auto_gc_started(&store, now - AUTO_GC_INTERVAL);
+        let max = 1000 + 8 + libraries.iter().map(|l| l.1).sum::<u64>();
+        let target = auto_gc_target(max);
+        let order: Vec<u64> = final_bytes[gone..].iter().copied().chain([1000]).chain(libraries.iter().map(|l| l.1)).collect();
+        let (n, left) = evicted(&order, store.status().bytes(), target);
+        let libraries_gone = n - (finals.len() - gone) - 1;
+        assert!((1..libraries.len()).contains(&libraries_gone), "{libraries_gone} libraries to evict");
+        assert_eq!(store.auto_gc(max).unwrap(), AutoGc::Collected);
+        assert_eq!(store.status().bytes(), left);
+        assert!(left <= target);
+        assert!(finals.iter().all(|f| !f.0.exists()) && !quarantined.exists());
+        assert!(libraries[..libraries_gone].iter().all(|l| !l.0.exists()) && libraries[libraries_gone..].iter().all(|l| l.0.exists()));
+        let _ = fs::remove_dir_all(&dir);
     }
 
     /// `store.max_size` after builds: a store just over it goes down to 90%
