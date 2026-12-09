@@ -795,8 +795,10 @@ fn whole_program(module: &mut ForgeModule, name: &str, cache: &mut Option<(PathB
             for mut l in loaded {
                 // Each crate keeps its own optimization level and size policy
                 // (e.g. the Forge-built std at O2, or dependency crates built
-                // with `opt-level = "s"` / `"z"`).
-                let cap_level = l.level < level;
+                // with `opt-level = "s"` / `"z"`). Unoptimized bitcode rlibs
+                // (`l.level == 0`) stay uncapped so the LTO link optimizes them
+                // at the root crate's level.
+                let cap_level = l.level > 0 && l.level < level;
                 let set_size = l.opt_size > root_size;
                 if cap_level || set_size {
                     for b in l.module.bodies.iter_mut().flatten() {
