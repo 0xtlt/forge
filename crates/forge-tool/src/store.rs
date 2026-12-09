@@ -1530,6 +1530,52 @@ fn same_file_version(a: &fs::Metadata, b: &fs::Metadata) -> bool {
         && a.ctime() == b.ctime() && a.ctime_nsec() == b.ctime_nsec()
 }
 
+/// Checks whether a verified read-only hardlinked staging file still refers to
+/// the same unmodified inode.
+///
+/// Unlike [`same_file_version`], this ignores `st_ctime`, because POSIX
+/// `link(2)` and `unlink(2)` on any other worktree's hardlink to the same
+/// store blob legitimately advance `st_ctime` on the shared inode.
+#[cfg(unix)]
+fn same_readonly_hardlink(a: &fs::Metadata, b: &fs::Metadata) -> bool {
+    a.dev() == b.dev()
+        && a.ino() == b.ino()
+        && a.len() == b.len()
+        && a.uid() == b.uid()
+        && a.gid() == b.gid()
+        && a.mtime() == b.mtime()
+        && a.mtime_nsec() == b.mtime_nsec()
+        && b.is_file()
+        && (b.permissions().mode() & 0o333) == 0
+}
+
+/// Acquires an exclusive `flock` on a store blob with a bounded wait.
+///
+/// Any process holding a read-only descriptor to a hardlink of the blob (or a
+/// suspended `forge` process) could otherwise stall restores indefinitely. On
+/// timeout — or on filesystems that reject `LOCK_EX` on `O_RDONLY` descriptors
+/// (such as Linux NFS or illumos/Solaris) — returns `false` so the caller
+/// safely falls back to copying.
+#[cfg(unix)]
+fn try_lock_blob_bounded(file: &fs::File, timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    let mut backoff = Duration::from_millis(1);
+    loop {
+        match file.try_lock() {
+            Ok(()) => return true,
+            Err(fs::TryLockError::WouldBlock) => {
+                let now = Instant::now();
+                if now >= deadline {
+                    return false;
+                }
+                std::thread::sleep(backoff.min(deadline - now));
+                backoff = (backoff * 2).min(Duration::from_millis(20));
+            }
+            Err(fs::TryLockError::Error(_)) => return false,
+        }
+    }
+}
+
 impl StagedOutput {
     #[cfg(any(unix, test))]
     pub fn publish(self) -> io::Result<(PathBuf, Method)> {
@@ -1542,10 +1588,17 @@ impl StagedOutput {
         let md = if let Some(verified) = self.verified_metadata.take()
             && let Ok(current) = fs::symlink_metadata(&self.tmp)
         {
-            if !same_file_version(&verified, &current) {
-                return Err(io::Error::new(io::ErrorKind::InvalidData, "staged output changed before publication"));
+            if self.method == Method::Hardlink {
+                if !same_readonly_hardlink(&verified, &current) {
+                    return Err(io::Error::new(io::ErrorKind::InvalidData, "staged output changed before publication"));
+                }
+                same_file_version(&verified, &current).then_some(verified)
+            } else {
+                if !same_file_version(&verified, &current) {
+                    return Err(io::Error::new(io::ErrorKind::InvalidData, "staged output changed before publication"));
+                }
+                Some(verified)
             }
-            Some(verified)
         } else {
             None
         };
@@ -2923,11 +2976,27 @@ impl Store {
         bytes: &mut Vec<u8>,
     ) -> io::Result<Option<StagedOutput>> {
         let blob_file = open_regular(blob)?;
+        // Serialize the exclusive-blob (`nlink == 1`) mtime/mode transition
+        // and `hard_link` against concurrent restores of the same blob so
+        // `touch_file_now` never mutates `mtime` on an already-shared inode,
+        // `ExclusiveHardlinkOnly` never shares a concurrently claimed blob,
+        // and no caller links a still-writable blob before `0444` is set.
+        // Bounded wait ensures a stalled peer or NFS/illumos `EBADF` safely
+        // falls back to copy instead of hanging.
+        if !try_lock_blob_bounded(&blob_file, Duration::from_secs(2)) {
+            return Ok(None);
+        }
         let md = blob_file.metadata()?;
         if !md.is_file() || md.len() != output.size {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "store file truncated or incorrect size"));
         }
-        if md.dev() != target_dev {
+        if md.dev() != target_dev || md.nlink() == 0 {
+            return Ok(None);
+        }
+        let Ok(path_md) = fs::symlink_metadata(blob) else {
+            return Ok(None);
+        };
+        if path_md.dev() != md.dev() || path_md.ino() != md.ino() {
             return Ok(None);
         }
         const DESIRED_MODE: u32 = 0o444;
@@ -2973,6 +3042,8 @@ impl Store {
                 Err(_) => return Ok(None),
             }
         };
+        let _ = blob_file.unlock();
+        drop(blob_file);
         let mut staged = StagedOutput {
             tmp,
             dest: dest.to_path_buf(),
@@ -2992,7 +3063,7 @@ impl Store {
         }
         verify_file_stream(&mut file, &output.sha, output.size, bytes)?;
         let after = file.metadata()?;
-        if before.len() != output.size || !same_file_version(&before, &after) {
+        if before.len() != output.size || !same_readonly_hardlink(&before, &after) {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "staged output changed during verification"));
         }
         staged.verified_metadata = Some(before);
@@ -5247,6 +5318,111 @@ mod tests {
         assert_eq!(fs::read(&shared_dest).unwrap(), rlib_bytes);
         fs::remove_dir_all(&target).unwrap();
         assert!(!target.exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn concurrent_hardlink_restores_tolerate_shared_inode_ctime_updates() {
+        const NAME: &str = "store::tests::concurrent_hardlink_restores_tolerate_shared_inode_ctime_updates";
+        if std::env::var("FORGE_STORE_LINK_MODE").ok().as_deref() != Some("hardlink") {
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([NAME, "--exact", "--test-threads=1"])
+                .env("FORGE_STORE_LINK_MODE", "hardlink")
+                .env_remove("FORGE_STORE_NO_CLONE")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            assert!(out.status.success() && stdout.contains("1 passed"), "{stdout}{}", String::from_utf8_lossy(&out.stderr));
+            return;
+        }
+        let dir = test_dir("hardlink-concurrent");
+        let store = Store::open(&dir.join("store")).unwrap();
+        let target = dir.join("targets");
+        fs::create_dir_all(&target).unwrap();
+
+        // 1. Concurrent `AllowSharedHardlink` restores on a freshly ingested
+        //    blob (`nlink == 1`, `0600`) must all succeed via hardlink without
+        //    failing `same_file_version` when peer links advance `st_ctime`.
+        let threads = 8;
+        for round in 0..16 {
+            let mut payload = vec![(round as u8).wrapping_mul(37); 512 * 1024 + round];
+            payload[0] = round as u8;
+            let sha = store.ingest_bytes(&payload).unwrap();
+            let output = Output { rel: format!("libshared_{round}.rlib"), sha: sha.clone(), size: payload.len() as u64, exec: false };
+            let barrier = std::sync::Barrier::new(threads);
+            let results: Vec<Method> = std::thread::scope(|s| {
+                let mut handles = Vec::with_capacity(threads);
+                for t in 0..threads {
+                    let barrier = &barrier;
+                    let store = &store;
+                    let output = &output;
+                    let dest = target.join(format!("r{round}_wt{t}.rlib"));
+                    handles.push(s.spawn(move || {
+                        barrier.wait();
+                        let staged = store
+                            .stage_output_with_policy(output, dest, &mut Vec::new(), RestorePolicy::AllowSharedHardlink, None)
+                            .unwrap();
+                        let (_, method, _) = staged.publish_with_metadata().unwrap();
+                        method
+                    }));
+                }
+                handles.into_iter().map(|h| h.join().unwrap()).collect()
+            });
+            assert!(results.iter().all(|&m| m == Method::Hardlink), "round {round}: expected all hardlinks, got {results:?}");
+            let blob_md = fs::symlink_metadata(store.blob_path(&sha)).unwrap();
+            assert_eq!(blob_md.nlink(), (threads + 1) as u64);
+            assert_eq!(blob_md.permissions().mode() & 0o777, 0o444);
+        }
+
+        // 2. Concurrent `ExclusiveHardlinkOnly` restores on a fresh blob must
+        //    allow at most one hardlink and cleanly copy-fallback the rest.
+        let excl_threads = 4;
+        for round in 0..8 {
+            let payload = vec![0xA0u8.wrapping_add(round as u8); 64 * 1024 + round];
+            let sha = store.ingest_bytes(&payload).unwrap();
+            let output = Output { rel: format!("libexcl_{round}.rlib"), sha: sha.clone(), size: payload.len() as u64, exec: false };
+            let barrier = std::sync::Barrier::new(excl_threads);
+            let results: Vec<Method> = std::thread::scope(|s| {
+                let mut handles = Vec::with_capacity(excl_threads);
+                for t in 0..excl_threads {
+                    let barrier = &barrier;
+                    let store = &store;
+                    let output = &output;
+                    let dest = target.join(format!("e{round}_wt{t}.rlib"));
+                    handles.push(s.spawn(move || {
+                        barrier.wait();
+                        let staged = store
+                            .stage_output_with_policy(output, dest, &mut Vec::new(), RestorePolicy::ExclusiveHardlinkOnly, None)
+                            .unwrap();
+                        let (_, method, _) = staged.publish_with_metadata().unwrap();
+                        method
+                    }));
+                }
+                handles.into_iter().map(|h| h.join().unwrap()).collect()
+            });
+            let hardlinks = results.iter().filter(|&&m| m == Method::Hardlink).count();
+            let copies = results.iter().filter(|&&m| m == Method::Copy).count();
+            assert_eq!(hardlinks, 1, "round {round}: expected exactly 1 exclusive hardlink, got {results:?}");
+            assert_eq!(copies, excl_threads - 1, "round {round}: expected remaining copies, got {results:?}");
+            assert_eq!(fs::symlink_metadata(store.blob_path(&sha)).unwrap().nlink(), 2);
+        }
+
+        // 3. Publication still rejects tampering (e.g. swapping a staged hardlink
+        //    or making it writable) before rename.
+        let payload = b"readonly hardlink tamper check";
+        let sha = store.ingest_bytes(payload).unwrap();
+        let output = Output { rel: "libtamper.rlib".into(), sha, size: payload.len() as u64, exec: false };
+        let dest = target.join("libtamper.rlib");
+        let staged = store
+            .stage_output_with_policy(&output, dest.clone(), &mut Vec::new(), RestorePolicy::AllowSharedHardlink, None)
+            .unwrap();
+        assert_eq!(staged.method, Method::Hardlink);
+        fs::remove_file(&staged.tmp).unwrap();
+        fs::write(&staged.tmp, b"replaced payload").unwrap();
+        assert_eq!(staged.publish_with_metadata().unwrap_err().kind(), io::ErrorKind::InvalidData);
+        assert!(!dest.exists());
+
         let _ = fs::remove_dir_all(&dir);
     }
 
