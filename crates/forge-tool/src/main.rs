@@ -4,7 +4,7 @@
 //!
 //! ```text
 //! forge build | run | test | check | ... [cargo args] [--llvm] [--unwind] [--no-store] [--host-macros]
-//!             [--power auto|eco|max]
+//!             [--no-llvm-fallback] [--power auto|eco|max]
 //! forge <any other cargo command>    # passed to cargo unchanged
 //! forge watch [-x CMD]... [-w PATH]  # run forge commands again when sources change
 //! forge test --fast [-j N] ...       # every test in its own process, in parallel
@@ -112,6 +112,8 @@ fn usage() -> ExitCode {
          \x20     --host-macros  compile proc-macros and host libraries with Forge too (macOS\n\
          \x20                  and Linux glibc hosts; also FORGE_HOST_MACROS=1; one that rustc cannot\n\
          \x20                  load goes back to LLVM)\n\
+         \x20     --no-llvm-fallback  fail instead of compiling target code with LLVM (also\n\
+         \x20                  FORGE_NO_LLVM_FALLBACK=1; for CI and release gates)\n\
          \x20     --power auto|eco|max  how much of the machine to use (also FORGE_POWER): auto leaves up to\n\
          \x20                  4 cores free on AC, and is eco on battery: half the P-cores, low clocks\n\
          \x20 forge <any other cargo command>   (passed to cargo unchanged)\n\

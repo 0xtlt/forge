@@ -32,6 +32,7 @@ These flags are taken out of the command line before Cargo sees it.
 | `--no-store` | Do not read or write the shared store |
 | `--unwind` | Compile units without `panic=abort` with Forge as well. This is already the default unless the profile sets `panic = "abort"` (wasm32 units that unwind always use LLVM). On `x86_64-pc-windows-msvc`, these units use Forge's `__CxxFrameHandler3` funclets |
 | `--host-macros` | Also compile proc-macros and host libraries with Forge (macOS and Linux glibc hosts). Same as `FORGE_HOST_MACROS=1`. A proc-macro that rustc cannot load goes back to LLVM |
+| `--no-llvm-fallback` | Fail instead of compiling target code with LLVM (see below). Same as `FORGE_NO_LLVM_FALLBACK=1`. For CI and release gates |
 | `--power auto\|eco\|max` | How much of the machine a build uses. Same as `FORGE_POWER`, and the flag wins |
 
 ### When LLVM is used instead
@@ -40,7 +41,9 @@ These flags are taken out of the command line before Cargo sees it.
 
 - `--llvm` was passed, the target is not supported, or the plugin is missing or was built for another rustc. An installation problem is reported as `forge: warning:` and points to `forge doctor`.
 - Per crate: build scripts and proc-macros (these run inside the compiler), and any crate the backend cannot compile yet. The first attempt fails, `forge` records it in the store and retries that crate with LLVM. Later builds go straight to LLVM. Each such crate gets one `forge: warning:` line per build.
-- `wasm32` units without `-Cpanic=abort`.
+- `wasm32` units without `-Cpanic=abort`, and doc tests when `rustdocflags` are set in a cargo config.
+
+With `--no-llvm-fallback`, every case above except build scripts and proc-macros is a `forge: error:` instead, and the build fails (exit 101) before cargo runs, or, for a crate, when the backend fails on it. A wasm32 crate that unwinds only because `-C panic=unwind` in RUSTFLAGS overrides the profile's `panic = "abort"` fails when cargo compiles it, before rustc runs. So does target code whose flags (RUSTFLAGS, a profile's `codegen-backend`) select another backend with `-Zcodegen-backend`, and doc tests whose rustdocflags do. Doc tests count only when they run (not for `bench`, `--no-run`, or a selection of targets without `--doc`). Crates an earlier build gave to LLVM are compiled with Forge again, and a crate the backend cannot compile fails the build without being recorded. Build scripts and proc-macros still use LLVM: they run inside the compiler, not in the program. With `--host-macros` too, a proc-macro or host library Forge fails on goes back to LLVM as usual (with its warning), and the crate that loaded it is not blamed. The standard library is not checked: the prebuilt one is LLVM's, and with `FORGE_BUILD_STD=1` (`-Zbuild-std`) `compiler_builtins` on `wasm32` and `proc_macro` on targets other than AArch64 stay on LLVM without an error.
 
 ## Power and CPU use
 
@@ -398,6 +401,7 @@ Without `--big`, `forge gen` writes `N` functions. With `--big`, it instead writ
 | `FORGE_SINGLE_FLIGHT=0` | Disable cross-worktree single-flight deduplication of concurrent identical compiles |
 | `FORGE_NO_JOBSERVER_THREADS=1` | One backend thread per rustc under a pipe jobserver |
 | `FORGE_HOST_MACROS=1` | Same as `--host-macros` |
+| `FORGE_NO_LLVM_FALLBACK=1` | Same as `--no-llvm-fallback` |
 | `FORGE_BUILD_STD=1` | `build` and `run`: compile std with Forge too (`-Zbuild-std`, needs `rust-src`; `std,panic_abort` on `wasm32-*`), stored once per toolchain and flags |
 | `FORGE_LTO` | `0` off, `1` on anywhere, `auto` (default for release executables). See [Architecture](architecture.md#whole-program-lto) |
 | `FORGE_NATIVE_CACHE` | `0`: do not cache C/C++ objects. `1`: use the built-in cache even when `ccache` is installed |

@@ -159,7 +159,7 @@ impl Fixture {
         let mut cmd = Command::new(exe);
         for (name, _) in std::env::vars_os() {
             let text = name.to_string_lossy();
-            if ["FORGE_", "__FORGE_", "CARGO", "RUSTUP", "RUSTC", "RUSTFLAGS"].iter().any(|p| text.starts_with(p)) {
+            if ["FORGE_", "__FORGE_", "CARGO", "RUSTUP", "RUSTC", "RUSTFLAGS", "RUSTDOCFLAGS"].iter().any(|p| text.starts_with(p)) {
                 cmd.env_remove(&name);
             }
         }
@@ -1608,4 +1608,232 @@ fn setup_with_nothing_to_install_says_why() {
     assert_eq!(out.code, 1, "{}{}", out.stdout, out.stderr);
     assert!(out.stderr.contains(&format!("{} was built for another machine", top.display())), "{}", out.stderr);
     assert!(!out.stderr.contains("not installed") && !out.stderr.contains("no Rust toolchain"), "{}", out.stderr);
+}
+
+/// `--no-llvm-fallback` / `FORGE_NO_LLVM_FALLBACK=1`: a build LLVM would get
+/// fails before cargo runs.
+#[test]
+fn no_llvm_fallback_fails_a_build_llvm_would_get() {
+    let f = Fixture::new("strict-build");
+    f.setup();
+    let nightly = ("RUSTUP_TOOLCHAIN", "nightly");
+    let refused = |out: &Out| {
+        assert!(out.code == 101 && !out.stdout.contains("cargo="), "{}{}", out.stdout, out.stderr);
+        assert!(warnings(out).is_empty(), "{}", out.stderr);
+    };
+    // A plugin built for another rustc, by flag or by variable, even with --quiet.
+    for (args, env) in [
+        (&["build", "--no-store", "--no-llvm-fallback"][..], &[nightly][..]),
+        (&["-q", "test", "--no-store"][..], &[nightly, ("FORGE_NO_LLVM_FALLBACK", "1")][..]),
+        (&["build", "--no-store", "--no-llvm-fallback"][..], &[("FORGE_BACKEND", "/nowhere")][..]),
+    ] {
+        let out = f.forge(args, env);
+        refused(&out);
+        assert!(
+            out.stderr.starts_with("forge: error: this build would compile everything with LLVM (")
+                && out.stderr.contains("), and --no-llvm-fallback forbids that"),
+            "{}",
+            out.stderr
+        );
+    }
+    let out = f.forge(&["build", "--no-store", "--llvm", "--no-llvm-fallback"], &[]);
+    refused(&out);
+    assert_eq!(out.stderr.trim(), "forge: error: --llvm and --no-llvm-fallback contradict each other");
+    // No code to generate: nothing is refused.
+    assert_eq!(f.forge(&["check", "--no-store", "--no-llvm-fallback"], &[nightly]).code, 0);
+    let check = f.forge(&["check", "--no-store", "--no-llvm-fallback"], &[("RUSTC_BOOTSTRAP", "-1")]);
+    assert!(check.code == 0 && !check.stderr.contains("error"), "{}{}", check.stdout, check.stderr);
+    // `0` is off: the usual warning and an LLVM build.
+    broken(&f.forge(&["build", "--no-store"], &[nightly, ("FORGE_NO_LLVM_FALLBACK", "0")]), "built for");
+    // The flag is Forge's, not cargo's, and a working installation builds.
+    let out = f.forge(&["build", "--no-store", "--no-llvm-fallback"], &[]);
+    assert!(out.code == 0 && warnings(&out).is_empty() && out.stdout.contains("-Zcodegen-backend="), "{}{}", out.stdout, out.stderr);
+    assert!(!out.stdout.contains("--no-llvm-fallback"), "{}", out.stdout);
+}
+
+/// Units of a build that LLVM compiles (wasm32 that unwinds, doc tests with
+/// `rustdocflags` in a cargo config) or another backend (doc tests whose
+/// rustdocflags select it): refused before cargo runs, and only when they
+/// are part of the build.
+#[test]
+fn no_llvm_fallback_refuses_units_llvm_would_compile() {
+    let f = Fixture::new("strict-units");
+    f.setup();
+    let run = |args: &[&str], env: &[(&str, &str)]| {
+        let mut args = args.to_vec();
+        args.extend(["--no-store", "--no-llvm-fallback"]);
+        f.forge(&args, env)
+    };
+    let refused = |out: &Out, why: &str| {
+        assert!(out.code == 101 && !out.stdout.contains("cargo="), "{}{}", out.stdout, out.stderr);
+        assert_eq!(out.stderr.trim(), format!("forge: error: {why}, and --no-llvm-fallback forbids that (drop the option to allow LLVM)"));
+    };
+    let built = |out: &Out| assert!(out.code == 0 && out.stdout.contains("cargo=") && !out.stderr.contains("error"), "{}{}", out.stdout, out.stderr);
+
+    // wasm32 unwinds by default; with panic = "abort" its units are Forge's.
+    let wasm = ["build", "--target", "wasm32-unknown-unknown"];
+    refused(&run(&wasm, &[]), "wasm32 units without -Cpanic=abort use LLVM");
+    built(&run(&wasm, &[("CARGO_PROFILE_DEV_PANIC", "abort")]));
+
+    // Doc tests whose rustdocflags select another backend; Forge's own is Forge.
+    let cranelift = ("RUSTDOCFLAGS", "-Zcodegen-backend=cranelift");
+    refused(&run(&["test"], &[cranelift]), "rustdocflags select another codegen backend (-Zcodegen-backend): doc tests are compiled with it");
+    built(&run(&["test", "--no-run"], &[cranelift]));
+    let forge_backend = format!("-Zcodegen-backend={}", f.home().join("backend").join(PLUGIN).display());
+    built(&run(&["test"], &[("RUSTDOCFLAGS", &forge_backend)]));
+    // Without the option: the user's choice, without a note.
+    let out = f.forge(&["test", "--no-store"], &[cranelift]);
+    assert!(out.code == 0 && out.stderr.is_empty(), "{}{}", out.stdout, out.stderr);
+
+    // Doc tests with rustdocflags from a cargo config are LLVM's.
+    fs::create_dir_all(f.0.join("project/.cargo")).unwrap();
+    fs::write(f.0.join("project/.cargo/config.toml"), "[build]\nrustdocflags = [\"--cfg\", \"docsrs\"]\n").unwrap();
+    let doc = "rustdocflags are set in a cargo config: doc tests are compiled with LLVM";
+    for args in [&["test"][..], &["test", "--doc"], &["test", "--lib", "--doc"]] {
+        refused(&run(args, &[]), doc);
+    }
+    // No doc tests run: nothing to refuse (`forge test --fast` builds with `--no-run`).
+    for args in [&["test", "--no-run"][..], &["test", "--lib"], &["test", "--tests"], &["test", "--bin", "demo"], &["bench"]] {
+        built(&run(args, &[]));
+    }
+    // (The runner reads what cargo prints.)
+    let fast = run(&["test", "--fast"], &[]);
+    assert!(fast.code == 0 && !fast.stderr.contains("error"), "{}{}", fast.stdout, fast.stderr);
+    // Without the option: a note, and the build goes on.
+    let out = f.forge(&["test", "--no-store"], &[]);
+    assert!(out.code == 0 && out.stderr.contains(&format!("forge: {doc}")), "{}{}", out.stdout, out.stderr);
+}
+
+/// A crate the backend cannot compile: normally given to LLVM and
+/// remembered; with `--no-llvm-fallback`, the build fails, nothing is
+/// remembered, and what an earlier build gave to LLVM is Forge's again.
+#[test]
+fn no_llvm_fallback_fails_on_a_crate_the_backend_cannot_compile() {
+    let f = Fixture::new("strict-crate");
+    f.setup();
+    let version = "rustc 1.102.0-nightly (8eb778d04)\\ncommit-hash: 8eb778d04\\nhost: {HOST}\\nrelease: 1.102.0-nightly\\n".replace("{HOST}", HOST);
+    // rustc with the plugin fails the way the plugin says it cannot compile something.
+    script(
+        &f.toolchain_dir(PINNED).join("bin/rustc"),
+        &format!(
+            r#"if [ "$1" = -vV ]; then printf '{version}'; exit 0; fi
+case "$*" in *-Zcodegen-backend=*) echo '{{"$message_type":"diagnostic","message":"forge failed to compile demo.cgu.0: unsupported construct"}}' >&2; exit 1;; esac
+echo "rustc $*""#
+        ),
+    );
+    let markers = || fs::read_dir(f.home().join("store/v2/llvm-only")).map_or(0, |d| d.count());
+    let cargo_runs = |out: &Out| out.stdout.matches("cargo=").count();
+    let error = "forge: error: the Forge backend cannot compile `demo` yet (forge failed to compile demo.cgu.0: unsupported construct): \
+                 LLVM would compile it, and --no-llvm-fallback forbids that";
+    let strict = |f: &Fixture| {
+        let out = f.forge(&["build", "--no-store", "--no-llvm-fallback"], &[]);
+        assert!(out.code != 0 && cargo_runs(&out) == 1 && warnings(&out).is_empty(), "{}{}", out.stdout, out.stderr);
+        assert_eq!(out.stderr.matches(error).count(), 1, "{}", out.stderr);
+    };
+    strict(&f);
+    assert_eq!(markers(), 0);
+    // Without the option: one fallback, remembered.
+    let out = f.forge(&["build", "--no-store"], &[]);
+    assert!(out.code == 0 && cargo_runs(&out) == 2, "{}{}", out.stdout, out.stderr);
+    assert!(warnings(&out).iter().any(|w| w.ends_with("using LLVM for that crate and continuing the build")), "{}", out.stderr);
+    assert_eq!(markers(), 1);
+    // With it again: Forge tries the crate again instead of LLVM.
+    strict(&f);
+    assert_eq!(markers(), 1);
+}
+
+/// Every path below `dir`, sorted.
+fn tree(dir: &Path) -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    let mut dirs = vec![dir.to_path_buf()];
+    while let Some(dir) = dirs.pop() {
+        for path in fs::read_dir(&dir).unwrap().map(|e| e.unwrap().path()) {
+            if path.is_dir() {
+                dirs.push(path.clone());
+            }
+            paths.push(path);
+        }
+    }
+    paths.sort();
+    paths
+}
+
+/// A seeded profile directory (`forge worktree seed`) of a cold target.
+fn seed(f: &Fixture, profile_dir: &str) -> PathBuf {
+    let marker = f.0.join("project/target").join(profile_dir).join(".forge-seeded");
+    fs::create_dir_all(marker.parent().unwrap()).unwrap();
+    fs::write(&marker, "").unwrap();
+    marker
+}
+
+/// A build `--no-llvm-fallback` refuses before cargo runs, with the store,
+/// leaves the target directory as it was: a profile directory `forge
+/// worktree seed` prepared keeps its `.forge-seeded` marker (the first
+/// build that succeeds clears it), and nothing is staged in it
+/// (`.forge-pending` incremental pointers, fingerprints).
+#[test]
+fn no_llvm_fallback_refuses_before_the_target_directory_changes() {
+    let f = Fixture::new("strict-seeded");
+    f.setup();
+    let (host, wasm) = (seed(&f, "debug"), seed(&f, "wasm32-unknown-unknown/debug"));
+    let target = f.0.join("project/target");
+    let before = tree(&target);
+    let wasm_build = ["build", "--target", "wasm32-unknown-unknown", "--no-llvm-fallback"];
+    // The whole build (a plugin for another rustc), and wasm32 units that unwind.
+    for (args, env) in [(&["build", "--no-llvm-fallback"][..], &[("RUSTUP_TOOLCHAIN", "nightly")][..]), (&wasm_build[..], &[][..])] {
+        let out = f.forge(args, env);
+        assert!(out.code == 101 && !out.stdout.contains("cargo=") && out.stderr.starts_with("forge: error: "), "{}{}", out.stdout, out.stderr);
+        assert_eq!(tree(&target), before);
+    }
+    // Allowed, the same build runs and clears its marker.
+    let out = f.forge(&wasm_build, &[("CARGO_PROFILE_DEV_PANIC", "abort")]);
+    assert!(out.code == 0 && out.stdout.contains("cargo="), "{}{}", out.stdout, out.stderr);
+    assert!(!wasm.exists() && host.exists());
+}
+
+/// Target code RUSTFLAGS take from Forge (another `-Zcodegen-backend`, or
+/// `-C panic=unwind` over the profile's abort on wasm32) only shows when
+/// cargo compiles it: `--no-llvm-fallback` fails the unit before rustc
+/// runs, and the seeded target directory keeps its marker.
+#[test]
+fn no_llvm_fallback_refuses_units_rustflags_take_from_forge() {
+    let f = Fixture::new("strict-rustflags");
+    f.setup();
+    // cargo passes `DEMO_FLAGS` on, as it does RUSTFLAGS.
+    script(
+        &f.toolchain_dir(PINNED).join("bin/cargo"),
+        "if [ \"$1\" = -vV ]; then echo 'cargo 1.102.0-nightly'; exit 0; fi\n\
+         echo cargo=\n\
+         exec \"$RUSTC_WRAPPER\" \"$RUSTC\" --crate-name demo --edition=2021 src/lib.rs --crate-type lib --emit=link -C metadata=0 --out-dir \"$PWD/target\" $DEMO_FLAGS",
+    );
+    let marker = seed(&f, "debug");
+    let rustc_ran = |out: &Out| out.stdout.lines().any(|l| l.starts_with("rustc "));
+    let refused = |args: &[&str], env: &[(&str, &str)], why: &str| {
+        let out = f.forge(args, env);
+        assert!(out.code == 101 && out.stdout.contains("cargo=") && !rustc_ran(&out), "{}{}", out.stdout, out.stderr);
+        let error = format!("forge: error: `demo` {why}, and --no-llvm-fallback forbids that (drop the option to allow LLVM)\n");
+        assert!(out.stderr.contains(&error), "{}", out.stderr);
+        assert!(marker.exists());
+    };
+    let strict = ["build", "--no-llvm-fallback"];
+    let cranelift = ("DEMO_FLAGS", "-Zcodegen-backend=cranelift");
+    refused(&strict, &[cranelift], "would be compiled with the codegen backend its flags select (-Zcodegen-backend=cranelift)");
+    refused(
+        &["build", "--target", "wasm32-unknown-unknown", "--no-llvm-fallback"],
+        &[("CARGO_PROFILE_DEV_PANIC", "abort"), ("DEMO_FLAGS", "--target wasm32-unknown-unknown -C panic=abort -C panic=unwind")],
+        "would be compiled with LLVM, as it unwinds (-C panic=unwind) and Forge compiles wasm32 code only with -Cpanic=abort",
+    );
+    // Without the option: the backend the flags select.
+    let out = f.forge(&["build"], &[cranelift]);
+    assert!(out.code == 0 && rustc_ran(&out) && out.stdout.matches("-Zcodegen-backend=").count() == 1, "{}{}", out.stdout, out.stderr);
+    let forge_backend = format!("-Zcodegen-backend={}", f.home().join("backend").join(PLUGIN).display());
+    // On this machine Forge compiles code that unwinds: target code whose
+    // `panic = "abort"` RUSTFLAGS override is Forge's, with or without the option.
+    for args in [&strict[..], &["build"]] {
+        let out = f.forge(args, &[("CARGO_PROFILE_DEV_PANIC", "abort"), ("DEMO_FLAGS", "-C panic=abort -C panic=unwind")]);
+        assert!(out.code == 0 && rustc_ran(&out) && out.stdout.contains(&forge_backend), "{}{}", out.stdout, out.stderr);
+    }
+    // Forge's own plugin, named in the flags, is Forge: the build succeeds.
+    let out = f.forge(&strict, &[("DEMO_FLAGS", &forge_backend)]);
+    assert!(out.code == 0 && rustc_ran(&out) && out.stdout.contains(&forge_backend), "{}{}", out.stdout, out.stderr);
 }

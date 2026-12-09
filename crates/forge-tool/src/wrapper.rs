@@ -232,6 +232,11 @@ pub struct Ctx {
     /// Opt-out of rustup's bundled `rust-lld` default on native Linux GNU
     /// hosts (`FORGE_NO_LLD=1`).
     pub no_lld: NoLld,
+    /// `--no-llvm-fallback`: Forge compiles every unit of target code it
+    /// would, even one an earlier build gave to LLVM, and a unit it fails on
+    /// fails the build instead of being given to LLVM (no marker is
+    /// written). See [`refuses_llvm`].
+    pub no_llvm_fallback: bool,
 }
 
 /// How `FORGE_NO_LLD=1` controls Linux GNU linker selection in the wrapper.
@@ -306,6 +311,7 @@ impl Ctx {
                 None if std::env::var_os("FORGE_NO_LLD").is_some_and(|v| !v.is_empty() && v != "0") => NoLld::SkipForge,
                 None => NoLld::Off,
             },
+            no_llvm_fallback: var("__FORGE_NO_LLVM_FALLBACK").is_some(),
         })
     }
 }
@@ -333,6 +339,10 @@ pub struct Invocation<'a> {
     pub dep_dirs: Vec<&'a str>,
     pub target: Option<&'a str>,
     pub panic_abort: bool,
+    /// A `-C panic=abort` (cargo's, from the profile) came before the
+    /// final `-C panic=unwind` (RUSTFLAGS come after cargo's flags): the
+    /// unit is target code, even without `--target`.
+    pub abort_overridden: bool,
     pub is_test: bool,
     /// Every argument that goes into the key verbatim, as (flag, value).
     pub hashed: Vec<(&'a str, &'a str)>,
@@ -346,7 +356,7 @@ pub struct Invocation<'a> {
 
 /// Matches a `-C` / `-Z` option name against a hyphenated canonical name,
 /// accepting `_` in `actual` wherever `canonical_dash` has `-` (as rustc does).
-fn same_flag_name(actual: &str, canonical_dash: &str) -> bool {
+pub(crate) fn same_flag_name(actual: &str, canonical_dash: &str) -> bool {
     actual.len() == canonical_dash.len()
         && actual.bytes().zip(canonical_dash.bytes()).all(|(a, b)| a == b || (a == b'_' && b == b'-'))
 }
@@ -373,6 +383,7 @@ impl<'a> Invocation<'a> {
             dep_dirs: Vec::new(),
             target: None,
             panic_abort: false,
+            abort_overridden: false,
             is_test: false,
             hashed: Vec::with_capacity(args.size_hint().0),
             rendering: Vec::new(),
@@ -454,7 +465,11 @@ impl<'a> Invocation<'a> {
                     let (k, v) = value.split_once('=').unwrap_or((value, ""));
                     match k {
                         _ if same_flag_name(k, "extra-filename") => inv.extra_filename = v,
-                        "panic" => inv.panic_abort = v == "abort",
+                        "panic" => {
+                            let abort_before = inv.panic_abort || inv.abort_overridden;
+                            inv.panic_abort = v == "abort";
+                            inv.abort_overridden = abort_before && !inv.panic_abort;
+                        }
                         "incremental" => {
                             // The incremental directory is per project.
                             incremental = true;
@@ -503,13 +518,59 @@ impl<'a> Invocation<'a> {
         allows_forge_unwind(self.effective_target(), self.panic_abort)
     }
 
+    /// Does this unit panic as the build's target code does? Any unit of an
+    /// unwinding build does; in a `panic = "abort"` build, a unit with
+    /// cargo's `-C panic=abort`, even when a `-C panic=unwind` from RUSTFLAGS
+    /// overrides it. The host code of that build has neither.
+    fn target_panic(&self, ctx: &Ctx) -> bool {
+        self.panic_abort || self.abort_overridden || ctx.unwind
+    }
+
+    /// Target code: not a proc-macro, built for `--target` in a cross
+    /// build, and panicking as the build's target code does.
+    fn target_code(&self, ctx: &Ctx) -> bool {
+        !self.crate_types.contains(&"proc-macro") && (!ctx.cross || self.target.is_some()) && self.target_panic(ctx)
+    }
+
+    /// `--no-llvm-fallback`: why this unit of target code, which Forge would
+    /// compile but for how it panics or the backend its flags select, goes
+    /// to another backend (completes "`crate` ..."). The front-end refuses a
+    /// build whose profile unwinds on wasm32 before cargo runs; RUSTFLAGS
+    /// (`-C panic=unwind`, `-Zcodegen-backend`) only show here.
+    /// The standard library's crates that [`Invocation::uses_forge`] leaves
+    /// to LLVM under `-Zbuild-std` are not refused: the prebuilt standard
+    /// library a build without it links is LLVM's too.
+    fn refused(&self, ctx: &Ctx) -> Option<String> {
+        if !(ctx.no_llvm_fallback && self.target_code(ctx) && self.target.is_none_or(supported_target) && self.emit.contains(&"link")) {
+            return None;
+        }
+        let forge = ctx.backend.as_deref()?;
+        match self.explicit_codegen_backend() {
+            Some(backend) if backend != forge => {
+                Some(format!("would be compiled with the codegen backend its flags select (-Zcodegen-backend={backend})"))
+            }
+            // The user's own `-Zcodegen-backend=<Forge's plugin>`.
+            Some(_) => None,
+            // Only wasm32 code that unwinds is LLVM's.
+            None => (!self.panic_allows_forge()).then(|| {
+                "would be compiled with LLVM, as it unwinds (-C panic=unwind) and Forge compiles wasm32 code only with -Cpanic=abort".into()
+            }),
+        }
+    }
+
     fn has_explicit_linker(&self) -> bool {
         has_linker_or_flavor(self.hashed.iter().copied())
     }
 
     fn has_explicit_codegen_backend(&self) -> bool {
-        self.hashed.iter().any(|(flag, value)| {
-            *flag == "-Z" && same_flag_name(value.split_once('=').map_or(*value, |(name, _)| name), "codegen-backend")
+        self.explicit_codegen_backend().is_some()
+    }
+
+    /// The backend `-Zcodegen-backend` selects: rustc takes the last one.
+    fn explicit_codegen_backend(&self) -> Option<&'a str> {
+        self.hashed.iter().rev().find_map(|&(flag, value)| {
+            let (name, backend) = value.split_once('=').unwrap_or((value, ""));
+            (flag == "-Z" && same_flag_name(name, "codegen-backend")).then_some(backend)
         })
     }
 
@@ -654,20 +715,18 @@ impl<'a> Invocation<'a> {
             && self.crate_types.iter().all(|t| matches!(*t, "lib" | "rlib"))
     }
 
-    /// Target code goes through Forge; proc-macros (dylibs loaded by rustc)
-    /// stay on LLVM, and so does the host code of a `panic = "abort"`
-    /// build (build scripts, proc-macro dependencies). With
-    /// `FORGE_HOST_MACROS`, [`Invocation::host_code`] goes through Forge.
+    /// Target code goes through Forge ([`Invocation::target_code`]);
+    /// proc-macros (dylibs loaded by rustc) stay on LLVM, and so does the
+    /// host code of a `panic = "abort"` build (build scripts, proc-macro
+    /// dependencies). With `FORGE_HOST_MACROS`, [`Invocation::host_code`]
+    /// goes through Forge.
     pub fn uses_forge(&self, ctx: &Ctx) -> bool {
-        let target_code = (!ctx.cross || self.target.is_some())
-            && (self.panic_abort || ctx.unwind)
-            && !self.crate_types.contains(&"proc-macro");
         ctx.backend.is_some()
             // rustc lets a later `-Zcodegen-backend` replace an earlier one.
             // Respect the unit's existing choice instead of overriding it.
             && !self.has_explicit_codegen_backend()
             && self.panic_allows_forge()
-            && (target_code || (ctx.host_macros && self.host_code(ctx)))
+            && (self.target_code(ctx) || (ctx.host_macros && self.host_code(ctx)))
             // With `-Zbuild-std`: its build script enables the `f16` and
             // `f128` routines from the cfgs of rustc's default backend;
             // wasm32 does not have either type yet.
@@ -692,7 +751,7 @@ impl<'a> Invocation<'a> {
     pub fn host_code(&self, ctx: &Ctx) -> bool {
         let proc_macro = self.crate_types.contains(&"proc-macro");
         let library = !self.crate_types.is_empty() && self.crate_types.iter().all(|t| matches!(*t, "lib" | "rlib"));
-        let host_side = ctx.cross || !(self.panic_abort || ctx.unwind);
+        let host_side = ctx.cross || !self.target_panic(ctx);
         self.target.is_none() && !self.is_test && (proc_macro || (library && host_side))
     }
 
@@ -1276,7 +1335,7 @@ pub(super) const APPLE_TOOL_ENV: &[&str] = &[
 
 /// Settings the front-end has already acted on before cargo runs the
 /// wrapper. The plugin does not know them, and they are not in the key.
-const FRONT_END_ONLY_ENV: &[&str] = &["FORGE_RELOCATE_WORKSPACE", "FORGE_HOST_MACROS", "FORGE_NO_LLD"];
+const FRONT_END_ONLY_ENV: &[&str] = &["FORGE_RELOCATE_WORKSPACE", "FORGE_HOST_MACROS", "FORGE_NO_LLD", "FORGE_NO_LLVM_FALLBACK"];
 
 /// The environment variables that go into the key: what cargo sets for the
 /// crate, what the linker reads, and the Forge plugin's knobs.
@@ -1292,7 +1351,7 @@ pub(super) fn tracks_env(name: &str) -> bool {
     const NOT: &[&str] =
         &["FORGE_STORE", "FORGE_STORE_NO_CLONE", "FORGE_STORE_LINK_MODE", "FORGE_STORE_INCREMENTAL", "FORGE_HOME", "FORGE_BACKEND", "FORGE_CARGO", "FORGE_RUSTC", "FORGE_THREADS", "FORGE_VERBOSE", "FORGE_KEY_TRACE", "FORGE_NO_PROBE_CACHE", "FORGE_NATIVE_CACHE", "FORGE_HOST_MACROS",
           "FORGE_POWER", "FORGE_JOBS", "FORGE_SCHEDULER", "FORGE_SCHEDULER_MEM", "FORGE_MAX_MEMORY", "FORGE_SINGLE_FLIGHT", "FORGE_CODEGEN_THREADS", "FORGE_RELOCATE_WORKSPACE", "FORGE_NO_LLD",
-          "FORGE_STORE_VERIFY", "FORGE_ALLOW_UNTRUSTED_BACKEND", "FORGE_OFFLINE",
+          "FORGE_NO_LLVM_FALLBACK", "FORGE_STORE_VERIFY", "FORGE_ALLOW_UNTRUSTED_BACKEND", "FORGE_OFFLINE",
           // Where `forge timings` collects events: what is built does not depend on it.
           crate::timings::ENV];
     (EXACT.contains(&name) || APPLE_TOOL_ENV.contains(&name) || PREFIX.iter().any(|p| name.starts_with(p))) && !NOT.contains(&name)
@@ -3096,22 +3155,7 @@ fn marker_reason(marker: &Path) -> String {
 /// handed to dependent crates depends on the backend, so the retry cannot
 /// happen here, behind cargo's back.
 fn note_backend_failure(ctx: &Ctx, inv: &Invocation, marker: &Path, code: Option<i32>, stderr: &[u8]) {
-    let text = String::from_utf8_lossy(stderr);
-    // The plugin names itself in what it does not support; a failure of
-    // Forge's own code generation (register allocation, encoding...) says
-    // `forge failed to compile <module>`.
-    let blamed = text.lines().find(|l| l.contains("rustc_codegen_forge") || l.contains("forge failed to compile "));
-    let crashed = code.is_none() || text.contains("internal compiler error") || text.contains("the compiler unexpectedly panicked");
-    if blamed.is_none() && !crashed {
-        return;
-    }
-    // A panic of the plugin is a bug of the backend, not a construct it
-    // does not know yet: say what it said.
-    let reason = match panic_message(&text) {
-        Some(p) => format!("{PANIC_REASON}{p}"),
-        None => blamed.and_then(|l| json_string_field(l, "message")).unwrap_or_else(|| "the backend crashed".into()),
-    };
-    let reason = reason.replace(['\t', '\n', '\\'], " ");
+    let Some(reason) = backend_failure_reason(code, stderr) else { return };
     let _ = fs::create_dir_all(marker.parent().unwrap());
     if fs::write(marker, format!("{}: {reason}\n", inv.crate_name)).is_ok() {
         session_log(ctx, "fallback", inv, 0, 0, &reason);
@@ -3121,6 +3165,27 @@ fn note_backend_failure(ctx: &Ctx, inv: &Invocation, marker: &Path, code: Option
             session_log(ctx, "eager", inv, 0, 0, "");
         }
     }
+}
+
+/// Why a unit compiled with Forge failed, on one line, if the backend is to
+/// blame (an unsupported construct, a crash) rather than the crate.
+fn backend_failure_reason(code: Option<i32>, stderr: &[u8]) -> Option<String> {
+    let text = String::from_utf8_lossy(stderr);
+    // The plugin names itself in what it does not support; a failure of
+    // Forge's own code generation (register allocation, encoding...) says
+    // `forge failed to compile <module>`.
+    let blamed = text.lines().find(|l| l.contains("rustc_codegen_forge") || l.contains("forge failed to compile "));
+    let crashed = code.is_none() || text.contains("internal compiler error") || text.contains("the compiler unexpectedly panicked");
+    if blamed.is_none() && !crashed {
+        return None;
+    }
+    // A panic of the plugin is a bug of the backend, not a construct it
+    // does not know yet: say what it said.
+    let reason = match panic_message(&text) {
+        Some(p) => format!("{PANIC_REASON}{p}"),
+        None => blamed.and_then(|l| json_string_field(l, "message")).unwrap_or_else(|| "the backend crashed".into()),
+    };
+    Some(reason.replace(['\t', '\n', '\\'], " "))
 }
 
 /// How the recorded reason of a fallback starts when a proc-macro compiled
@@ -3526,10 +3591,29 @@ fn note_failure(ctx: &Ctx, inv: &Invocation, marker: Option<&Path>, exit: Exit, 
     if note_host_failure(ctx, inv, marker, exit, stderr, started) {
         return;
     }
-    if let Some(marker) = marker {
+    let Some(marker) = marker else { return };
+    if refuses_llvm(ctx, inv) {
+        // Nothing goes back to LLVM, and nothing is remembered: the
+        // front-end says why the build failed.
+        if let Some(reason) = backend_failure_reason(exit.code, stderr) {
+            session_log(ctx, "refused", inv, 0, 0, &reason);
+        }
+    } else {
         note_backend_failure(ctx, inv, marker, exit.code, stderr);
     }
 }
+
+/// `--no-llvm-fallback` keeps this unit on Forge: target code. Host code
+/// Forge compiles with `--host-macros` (proc-macros and their libraries)
+/// still goes back to LLVM when it fails, as it is LLVM's without the
+/// option, and the target crate that loaded it is not blamed.
+fn refuses_llvm(ctx: &Ctx, inv: &Invocation) -> bool {
+    ctx.no_llvm_fallback && !(ctx.host_macros && inv.host_code(ctx))
+}
+
+/// The session log's kind for a unit `--no-llvm-fallback` stops before
+/// rustc runs ([`Invocation::refused`]).
+pub(crate) const REFUSED_UNIT: &str = "refused-unit";
 
 /// Maximum total size of a workspace crate's incremental session cached in the
 /// `v2` store (256 MiB). Larger sessions are skipped without preventing normal
@@ -4956,9 +5040,14 @@ fn run_invocation(
     cargo_incr_dir: Option<&Path>,
     warm_cargo_incr: bool,
 ) -> i32 {
+    if let Some(why) = inv.refused(&ctx) {
+        // Before anything is written: the front-end says why the build failed.
+        session_log(&ctx, REFUSED_UNIT, &inv, 0, 0, &why);
+        return 101;
+    }
     let explicit_backend = inv.has_explicit_codegen_backend();
     let marker = inv.uses_forge(&ctx).then(|| llvm_only_marker(&ctx, &inv));
-    let uses_forge = marker.as_ref().is_some_and(|m| !m.exists());
+    let uses_forge = marker.as_ref().is_some_and(|m| refuses_llvm(&ctx, &inv) || !m.exists());
     crate::timings::note_backend(uses_forge);
     if let Some(m) = marker.as_ref().filter(|_| !uses_forge) {
         // An earlier build gave up on this unit: the front-end says so in
@@ -5572,6 +5661,7 @@ mod tests {
                     allow_unstable_remap: false,
                     sysroot: None,
                     no_lld: NoLld::Off,
+                    no_llvm_fallback: false,
                 },
                 paths: Paths { out_dir: format!("{t}/release/deps"), target_dir: t, build_out: None, workspace: None },
                 env: BTreeMap::from([("CARGO_PKG_VERSION".to_string(), "1.2.3".to_string())]),
@@ -6443,6 +6533,188 @@ mod tests {
         assert!(HostRecord::of_artifact(&dylib).is_none());
         let off = Ctx { host_macros: false, ..f.ctx.clone() };
         assert!(!note_host_failure(&off, &both, None, KILLED, b"", before));
+    }
+
+    #[test]
+    fn no_llvm_fallback_refuses_target_code_and_lets_host_code_go_back() {
+        let mut f = Fixture::new("strict-host");
+        f.ctx.host_macros = true;
+        f.ctx.no_llvm_fallback = true;
+        let session = f.dir.join("session");
+        fs::File::create_new(&session).unwrap();
+        f.ctx.session = Some(session.clone());
+        let t = f.paths.target_dir.clone();
+        let mac = host_cmdline(&f, "mac", "proc-macro", &[]);
+        let mac = parse_invocation(&mac).unwrap();
+        host_unit(&f, &mac);
+        let user = format!("{} --extern mac={t}/release/build/mac/out/libmac-1.dylib", f.cmdline().replace("--crate-name foo", "--crate-name user"));
+        let user = parse_invocation(&user).unwrap();
+        fs::create_dir_all(user.out_dir).unwrap();
+        let target = f.cmdline();
+        let target = parse_invocation(&target).unwrap();
+        assert!(refuses_llvm(&f.ctx, &user) && refuses_llvm(&f.ctx, &target) && !refuses_llvm(&f.ctx, &mac));
+        let before = SystemTime::now();
+        let log = || fs::read_to_string(&session).unwrap();
+        let unsupported = b"{\"$message_type\":\"diagnostic\",\"message\":\"forge failed to compile x.cgu.0: unsupported\"}\n";
+
+        // A proc-macro of Forge's that rustc cannot load goes back to LLVM
+        // as without the option; the crate that loaded it is not blamed.
+        let user_marker = llvm_only_marker(&f.ctx, &user);
+        let unloadable = b"{\"$message_type\":\"diagnostic\",\"message\":\"can't find crate for `mac`\"}\n";
+        note_failure(&f.ctx, &user, Some(&user_marker), FAILED, unloadable, before);
+        assert!(llvm_only_marker(&f.ctx, &mac).exists() && !user_marker.exists());
+        assert!(log().starts_with("fallback\tmac\t") && !log().contains("refused"), "{}", log());
+
+        // Target code the backend fails on: refused, and not remembered.
+        let target_marker = llvm_only_marker(&f.ctx, &target);
+        note_failure(&f.ctx, &target, Some(&target_marker), FAILED, unsupported, before);
+        assert!(!target_marker.exists());
+        assert!(log().ends_with("refused\tfoo\t0\t0\tforge failed to compile x.cgu.0: unsupported\n"), "{}", log());
+
+        // Host code the backend fails on goes back to LLVM.
+        let mac_marker = llvm_only_marker(&f.ctx, &mac);
+        fs::remove_file(&mac_marker).unwrap();
+        note_failure(&f.ctx, &mac, Some(&mac_marker), FAILED, unsupported, before);
+        assert_eq!(marker_reason(&mac_marker), "forge failed to compile x.cgu.0: unsupported");
+    }
+
+    /// RUSTFLAGS can take target code Forge would compile to another
+    /// backend: a `-C panic=unwind` after the profile's `-C panic=abort`
+    /// (on wasm32), or a `-Zcodegen-backend`.
+    /// `--no-llvm-fallback` fails such a unit before rustc runs.
+    #[test]
+    fn no_llvm_fallback_refuses_target_code_rustflags_take_from_forge() {
+        let f = Fixture::new("strict-rustflags");
+        let strict = Ctx { cross: true, no_llvm_fallback: true, ..f.ctx.clone() };
+        let abort = f.cmdline();
+        let refused = |ctx: &Ctx, cmd: &str| parse_invocation(cmd).unwrap().refused(ctx);
+        // MSVC only with FORGE_EXPERIMENTAL_WINDOWS=1.
+        assert!(supported_target("wasm32-wasip1") && supported_target("wasm32-unknown-unknown"));
+        for target in ["wasm32-wasip1", "wasm32-unknown-unknown"] {
+            let overridden = format!("{abort} --target={target} -Cpanic=unwind");
+            assert!(parse_invocation(&overridden).unwrap().abort_overridden);
+            assert!(refused(&strict, &overridden).is_some_and(|why| why.starts_with("would be compiled with LLVM, as it unwinds")), "{target}");
+            // Abort: Forge's; without the option: LLVM's, as before.
+            assert_eq!(refused(&strict, &format!("{abort} --target={target}")), None);
+            assert_eq!(refused(&f.ctx, &overridden), None);
+            // Host code in a cross build, and code that generates none.
+            assert_eq!(refused(&strict, &format!("{abort} -Cpanic=unwind")), None);
+            assert_eq!(refused(&strict, &overridden.replace("dep-info,metadata,link", "dep-info,metadata")), None);
+        }
+        // Forge compiles MSVC code that unwinds, as any other but wasm32's.
+        let msvc = format!("{abort} --target={WINDOWS_MSVC} -Cpanic=unwind");
+        let msvc = parse_invocation(&msvc).unwrap();
+        assert_eq!(msvc.refused(&strict), None);
+        assert_eq!(msvc.uses_forge(&strict), supported_target(WINDOWS_MSVC));
+        // In a build for this machine with `panic = "abort"`, a unit that
+        // only unwinds is host code; one whose abort was overridden is not.
+        let unwinding = abort.replace("-C panic=abort", "-C panic=unwind");
+        assert!(!parse_invocation(&unwinding).unwrap().abort_overridden);
+        assert!(!parse_invocation(&format!("{abort} -Cpanic=unwind -Cpanic=abort")).unwrap().abort_overridden);
+
+        // Another backend, in a cross build and in a build for this machine;
+        // rustc takes the last `-Zcodegen-backend`.
+        let native = Ctx { no_llvm_fallback: true, ..f.ctx.clone() };
+        for (ctx, unit) in [(&strict, format!("{abort} --target=wasm32-wasip1")), (&native, abort.clone())] {
+            for (flags, backend) in [
+                ("-Zcodegen-backend=cranelift", "cranelift"),
+                ("-Z codegen_backend=llvm", "llvm"),
+                ("-Zcodegen-backend=/plugin.dylib -Zcodegen-backend=llvm", "llvm"),
+            ] {
+                let cmd = format!("{unit} {flags}");
+                let why = format!("would be compiled with the codegen backend its flags select (-Zcodegen-backend={backend})");
+                assert_eq!(refused(ctx, &cmd), Some(why), "{cmd}");
+                assert_eq!(refused(&f.ctx, &cmd), None, "{cmd}");
+            }
+            // Forge's own plugin, named by the user.
+            assert_eq!(refused(ctx, &format!("{unit} -Zcodegen-backend=llvm -Zcodegen-backend=/plugin.dylib")), None);
+        }
+        // Host code and proc-macros may use any backend.
+        assert_eq!(refused(&native, &abort.replace("-C panic=abort", "-Zcodegen-backend=llvm")), None);
+        assert_eq!(refused(&native, &format!("{} -Zcodegen-backend=llvm", abort.replace("--crate-type lib", "--crate-type proc-macro"))), None);
+        // The standard library under `-Zbuild-std` is not checked:
+        // `compiler_builtins` for wasm32 stays LLVM's, as the prebuilt one is.
+        let builtins = format!("{abort} --target=wasm32-wasip1").replace("--crate-name foo", "--crate-name compiler_builtins");
+        assert!(!parse_invocation(&builtins).unwrap().uses_forge(&strict));
+        assert_eq!(refused(&strict, &builtins), None);
+    }
+
+    /// A unit `--no-llvm-fallback` refuses stops before the wrapper touches
+    /// the target directory: rustc does not run (`false` would exit 1), and
+    /// the library's Forge IR sidecar, retired before any compile, stays.
+    /// (The `.forge-pending` incremental pointers, which depend on the
+    /// process's environment and directory, are checked end to end in
+    /// `tests/relocatable_workspace.rs`.)
+    #[test]
+    fn a_refused_unit_leaves_the_target_directory_alone() {
+        let mut f = Fixture::new("strict-side-effects");
+        let session = f.dir.join("session");
+        fs::File::create_new(&session).unwrap();
+        f.ctx.session = Some(session.clone());
+        let strict = Ctx { cross: true, no_llvm_fallback: true, ..f.ctx.clone() };
+        let cmd = format!("{} --target=wasm32-wasip1 -Cpanic=unwind", f.cmdline());
+        let args: Vec<String> = cmd.split_whitespace().map(str::to_owned).collect();
+        let inv = parse_invocation(&cmd).unwrap();
+        let sidecar = inv.out_dir.join(format!("lib{}.forge-lto", inv.output_stem()));
+        fs::write(&sidecar, b"ir").unwrap();
+
+        let code = run_invocation(strict, parse_invocation(&cmd).unwrap(), &["false".into()], &args, &args, false, None, false);
+        assert_eq!(code, 101);
+        let log = fs::read_to_string(&session).unwrap();
+        assert!(log.starts_with(&format!("{REFUSED_UNIT}\tfoo\t0\t0\twould be compiled with LLVM, as it unwinds")), "{log}");
+        assert_eq!(fs::read(&sidecar).unwrap(), b"ir");
+
+        // Without the option the unit goes to LLVM, and its sidecar goes.
+        let code = run_invocation(f.ctx.clone(), parse_invocation(&cmd).unwrap(), &["false".into()], &args, &args, false, None, false);
+        assert_eq!(code, 1);
+        assert!(!sidecar.exists());
+    }
+
+    /// A `panic = "abort"` profile that `-C panic=unwind` in RUSTFLAGS
+    /// overrides, in a build for this machine (Forge compiles code that
+    /// unwinds on every host): the unit is still target code, and Forge's
+    /// (not host code, and not LLVM's).
+    #[test]
+    fn target_code_whose_abort_rustflags_override_stays_forge_s() {
+        let f = Fixture::new("abort-overridden");
+        let inv = format!("{} -Cpanic=unwind", f.cmdline());
+        let inv = parse_invocation(&inv).unwrap();
+        assert!(inv.abort_overridden && !inv.panic_abort);
+        for (host_macros, no_llvm_fallback) in [(false, false), (true, false), (false, true), (true, true)] {
+            let ctx = Ctx { host_macros, no_llvm_fallback, ..f.ctx.clone() };
+            assert!(inv.target_code(&ctx) && !inv.host_code(&ctx));
+            assert!(inv.uses_forge(&ctx) && inv.refused(&ctx).is_none());
+        }
+        // The same library on the host side: no `-C panic=abort` to override.
+        let host = f.cmdline().replace("-C panic=abort", "-Cpanic=unwind");
+        let host = parse_invocation(&host).unwrap();
+        assert!(host.host_code(&f.ctx) && !host.target_code(&f.ctx) && !host.uses_forge(&f.ctx));
+    }
+
+    /// With `--no-llvm-fallback`, a unit of target code is Forge's or
+    /// refused, whatever the build, its target, panic flags and backend.
+    #[test]
+    fn no_llvm_fallback_leaves_no_target_code_to_another_backend() {
+        let f = Fixture::new("strict-matrix");
+        let base = f.cmdline().replace(" -C panic=abort", "");
+        let targets = [String::new(), format!(" --target={HOST_TARGET}"), " --target=wasm32-wasip1".into(), format!(" --target={WINDOWS_MSVC}")];
+        let mut target_units = 0;
+        for (cross, unwind) in [(false, false), (false, true), (true, false), (true, true)] {
+            let ctx = Ctx { cross, unwind, no_llvm_fallback: true, ..f.ctx.clone() };
+            for target in targets.iter().filter(|t| t.strip_prefix(" --target=").is_none_or(supported_target)) {
+                for panic in ["", " -C panic=abort", " -C panic=abort -Cpanic=unwind", " -Cpanic=unwind"] {
+                    for backend in ["", " -Zcodegen-backend=llvm", " -Zcodegen_backend=cranelift"] {
+                        let cmd = format!("{base}{target}{panic}{backend}");
+                        let inv = parse_invocation(&cmd).unwrap();
+                        if inv.target_code(&ctx) {
+                            target_units += 1;
+                            assert_ne!(inv.uses_forge(&ctx), inv.refused(&ctx).is_some(), "cross={cross} unwind={unwind}: {cmd}");
+                        }
+                    }
+                }
+            }
+        }
+        assert!(target_units > 0);
     }
 
     #[test]

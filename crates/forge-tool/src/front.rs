@@ -107,6 +107,9 @@ pub struct CargoArgs {
     /// `--host-macros`: compile proc-macros and host libraries with Forge
     /// too (also `FORGE_HOST_MACROS=1`).
     pub host_macros: bool,
+    /// `--no-llvm-fallback`: fail instead of compiling target code with
+    /// LLVM (also `FORGE_NO_LLVM_FALLBACK=1`).
+    pub no_llvm_fallback: bool,
     pub quiet: bool,
     pub profile: String,
     pub targets: Vec<String>,
@@ -164,6 +167,7 @@ pub fn parse_cargo_args(args: &[String]) -> CargoArgs {
             "--unwind" => out.unwind = true,
             "--no-store" => out.no_store = true,
             "--host-macros" => out.host_macros = true,
+            "--no-llvm-fallback" => out.no_llvm_fallback = true,
             "--power" => {
                 // (A missing value is refused like a wrong one.)
                 out.power = Some(args.get(i).cloned().unwrap_or_default());
@@ -495,13 +499,28 @@ fn doctest_flags(encoded: Option<&str>, plain: Option<&str>, in_config: bool, pl
         (None, None) if in_config => return None,
         (None, None) => Vec::new(),
     };
-    if flags.iter().any(|f| f.starts_with("-Zcodegen-backend") || *f == "codegen-backend" || f.starts_with("codegen-backend=")) {
+    if flags.iter().any(|f| doctest_backend_flag(f).is_some()) {
         // The user chose a backend for the doc tests.
         return Some((flags.join("\x1f"), false));
     }
     let backend = format!("-Zcodegen-backend={plugin}");
     flags.push(&backend);
     Some((flags.join("\x1f"), true))
+}
+
+/// The backend `-Zcodegen-backend` selects in rustdoc's flags (separated
+/// by `\x1f`, as [`doctest_flags`] makes them): rustdoc takes the last one.
+fn doctest_backend(flags: &str) -> Option<&str> {
+    flags.split('\x1f').rev().find_map(doctest_backend_flag)
+}
+
+/// The backend one rustdoc flag selects: `-Zcodegen-backend=<backend>`,
+/// or `codegen-backend=<backend>` after a separate `-Z`, with `_` for `-`
+/// as rustc accepts (`""` without a value).
+fn doctest_backend_flag(flag: &str) -> Option<&str> {
+    let option = flag.strip_prefix("-Z").unwrap_or(flag);
+    let (name, backend) = option.split_once('=').unwrap_or((option, ""));
+    crate::wrapper::same_flag_name(name, "codegen-backend").then_some(backend)
 }
 
 /// Drop the backend flag Forge added if this rustdoc invocation unwinds for
@@ -2033,12 +2052,12 @@ fn choose_backend(args: &CargoArgs, kind: Kind, tc: &Toolchain) -> Result<(PathB
     if args.llvm {
         return Err(Llvm::Expected("--llvm".into()));
     }
-    if crate::wrapper::rustc_bootstrap_disabled() {
-        return Err(Llvm::Expected("RUSTC_BOOTSTRAP=-1 disables -Zcodegen-backend".into()));
-    }
     match kind {
         Kind::Codegen | Kind::Tests => {}
         _ => return Err(Llvm::NoCode),
+    }
+    if crate::wrapper::rustc_bootstrap_disabled() {
+        return Err(Llvm::Expected("RUSTC_BOOTSTRAP=-1 disables -Zcodegen-backend".into()));
     }
     let toolchain = |why: String| if tc.source.chosen() { Llvm::Expected(why) } else { Llvm::Broken(why) };
     if let Some(why) = host_mismatch(tc.host()) {
@@ -2153,10 +2172,7 @@ fn fallback_warning(krate: &str, reason: &str, earlier: bool) -> String {
             format!("forge: warning: {what}: using LLVM for it and for the host libraries it links, and continuing the build")
         };
     }
-    let what = match reason.strip_prefix(crate::wrapper::PANIC_REASON) {
-        Some(p) => format!("the Forge backend panicked on `{krate}` ({p})"),
-        None => format!("the Forge backend cannot compile `{krate}` yet ({reason})"),
-    };
+    let what = backend_failure(krate, reason);
     if earlier {
         format!("forge: warning: {what} in an earlier build: `{krate}` is compiled with LLVM")
     } else {
@@ -2188,6 +2204,66 @@ fn exdev_note(text: &str) -> Option<String> {
     Some(format!(
         "forge: note: store ({store}) and target are on different filesystems; reflinks disabled — move store with 'forge store config set --project <path>'"
     ))
+}
+
+/// What the Forge backend did on `krate`: it panicked, or does not support
+/// something in it yet.
+fn backend_failure(krate: &str, reason: &str) -> String {
+    match reason.strip_prefix(crate::wrapper::PANIC_REASON) {
+        Some(p) => format!("the Forge backend panicked on `{krate}` ({p})"),
+        None => format!("the Forge backend cannot compile `{krate}` yet ({reason})"),
+    }
+}
+
+/// `--no-llvm-fallback` (or `FORGE_NO_LLVM_FALLBACK=1`): the build fails
+/// rather than compile target code with LLVM.
+fn no_llvm_fallback(parsed: &CargoArgs) -> bool {
+    parsed.no_llvm_fallback || std::env::var("FORGE_NO_LLVM_FALLBACK").is_ok_and(|v| !v.is_empty() && v != "0")
+}
+
+/// The error of a `--no-llvm-fallback` build that would have compiled
+/// target code with LLVM: `why` says which.
+fn refused_error(why: &str) -> String {
+    format!("forge: error: {why}, and --no-llvm-fallback forbids that (drop the option to allow LLVM)")
+}
+
+/// Ends a `--no-llvm-fallback` build that would give target code to LLVM,
+/// before cargo runs and before anything in the target directory changes.
+fn refuse(errors: Vec<String>, link_tools: LinkTools, rustc_version: String) -> CargoRun {
+    // Even with --quiet.
+    for error in &errors {
+        eprintln!("{error}");
+    }
+    link_tools.remove();
+    CargoRun { code: 101, stdout: String::new(), rustc_version }
+}
+
+/// Does this command run doc tests? As cargo decides: `test`, without
+/// `--no-run`, and either `--doc` or no selection of other targets.
+fn runs_doctests(parsed: &CargoArgs) -> bool {
+    if !matches!(parsed.subcommand.as_deref(), Some("test" | "t")) {
+        return false;
+    }
+    let (mut no_run, mut doc, mut selected) = (false, false, false);
+    for arg in parsed.cargo.iter().skip(parsed.subcommand_at + 1).take_while(|a| *a != "--") {
+        match arg.split_once('=').map_or(arg.as_str(), |(flag, _)| flag) {
+            "--no-run" => no_run = true,
+            "--doc" => doc = true,
+            "--lib" | "--bins" | "--bin" | "--tests" | "--test" | "--examples" | "--example" | "--benches" | "--bench" | "--all-targets" => selected = true,
+            _ => {}
+        }
+    }
+    !no_run && (doc || !selected)
+}
+
+/// The error of a `--no-llvm-fallback` build for a whole build LLVM would
+/// get; `None` when there is no code to generate.
+fn whole_build_refusal(llvm: &Llvm) -> Option<String> {
+    match llvm {
+        Llvm::NoCode => None,
+        Llvm::Expected(why) if why == "--llvm" => Some("forge: error: --llvm and --no-llvm-fallback contradict each other".into()),
+        Llvm::Expected(why) | Llvm::Broken(why) => Some(refused_error(&format!("this build would compile everything with LLVM ({why})"))),
+    }
 }
 
 fn summarize(text: &str) -> Option<String> {
@@ -2330,7 +2406,9 @@ fn compilation_config<'a>(
     const SETTINGS: &[&str] = &["__FORGE_BACKEND_ID", "__FORGE_UNWIND", "__FORGE_CROSS"];
     // Only hashed when the option is on: the id of a build without it is
     // what it always was.
-    const OPTIONS: &[&str] = &["__FORGE_HOST_MACROS", "__FORGE_RELOCATE", "__FORGE_EAGER_CRATES", "__FORGE_NO_LLD"];
+    // `__FORGE_NO_LLVM_FALLBACK`: cargo must compile again what an earlier
+    // build may have given to LLVM.
+    const OPTIONS: &[&str] = &["__FORGE_HOST_MACROS", "__FORGE_RELOCATE", "__FORGE_EAGER_CRATES", "__FORGE_NO_LLD", "__FORGE_NO_LLVM_FALLBACK"];
     let codegen = |name: &str| {
         (name.starts_with("FORGE_") || name.ends_with("_DEPLOYMENT_TARGET")) && crate::wrapper::tracks_env(name)
     };
@@ -4088,6 +4166,14 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, install_bins: bool) -> CargoRun
     // the front-end's, and the plugin never sees it.
     let host_macros = parsed.host_macros || std::env::var("FORGE_HOST_MACROS").is_ok_and(|v| !v.is_empty() && v != "0");
     cmd.env_remove("FORGE_HOST_MACROS").env_remove("__FORGE_HOST_MACROS");
+    // `--no-llvm-fallback` / `FORGE_NO_LLVM_FALLBACK=1`: the wrapper is told
+    // with `__FORGE_NO_LLVM_FALLBACK`. Target code this build would give to
+    // LLVM is a note, or with the option, an error that stops the build.
+    let strict = no_llvm_fallback(parsed);
+    cmd.env_remove("FORGE_NO_LLVM_FALLBACK").env_remove("__FORGE_NO_LLVM_FALLBACK");
+    if strict {
+        cmd.env("__FORGE_NO_LLVM_FALLBACK", "1");
+    }
     // The store, the compiler and the plugin whose host code can go back
     // to LLVM during the build (`wrapper::host_generation`).
     let mut host_state = None;
@@ -4115,6 +4201,40 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, install_bins: bool) -> CargoRun
             let profile = profile_settings(manifest.as_deref(), &parsed.profile);
             let configured = std::env::var(&var).ok();
             let panic = configured.as_deref().or(profile.panic).unwrap_or("unwind");
+            let wasm_target = targets.iter().any(|t| crate::wrapper::is_wasm32(t));
+            // Doc tests: rustdoc compiles them itself, without the wrapper.
+            let doc_flags = (kind == Kind::Tests).then(|| {
+                let var = |name: &str| std::env::var(name).ok().filter(|v| !v.is_empty());
+                let in_config = cargo_config_mentions_from(&cwd, &["rustdocflags"]);
+                doctest_flags(var("CARGO_ENCODED_RUSTDOCFLAGS").as_deref(), var("RUSTDOCFLAGS").as_deref(), in_config, &plugin.to_string_lossy())
+            });
+            let rustdoc_wrapper = rustdoc.is_file().then(|| std::env::current_exe().ok()).flatten();
+            // The target code this build gives to LLVM, known before
+            // anything is changed: `--no-llvm-fallback` stops here.
+            let mut llvm_units: Vec<&str> = Vec::new();
+            if wasm_target && (panic != "abort" || kind == Kind::Tests) {
+                llvm_units.push("wasm32 units without -Cpanic=abort use LLVM");
+            }
+            if runs_doctests(parsed) {
+                let forge_plugin = plugin.to_string_lossy();
+                match &doc_flags {
+                    Some(None) => llvm_units.push("rustdocflags are set in a cargo config: doc tests are compiled with LLVM"),
+                    Some(Some((_, true))) if wasm_target && rustdoc_wrapper.is_none() => {
+                        llvm_units.push("cannot wrap rustdoc: doc tests are compiled with LLVM");
+                    }
+                    // The user's choice, without the option.
+                    Some(Some((flags, false))) if strict && doctest_backend(flags) != Some(forge_plugin.as_ref()) => {
+                        llvm_units.push("rustdocflags select another codegen backend (-Zcodegen-backend): doc tests are compiled with it");
+                    }
+                    _ => {}
+                }
+            }
+            if strict && !llvm_units.is_empty() {
+                return refuse(llvm_units.into_iter().map(refused_error).collect(), link_tools, tc.version);
+            }
+            for why in llvm_units {
+                note(why);
+            }
             // The Forge backend has no LTO. Left on, the crate that links
             // would go to LLVM and find no bitcode in its dependencies.
             let prefix = var.strip_suffix("_PANIC").unwrap_or(&var);
@@ -4178,10 +4298,6 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, install_bins: bool) -> CargoRun
                     }
                 }
             }
-            let wasm_target = targets.iter().any(|t| crate::wrapper::is_wasm32(t));
-            if wasm_target && (panic != "abort" || kind == Kind::Tests) {
-                note("wasm32 units without -Cpanic=abort use LLVM");
-            }
             if panic != "abort" || kind == Kind::Tests || parsed.unwind {
                 cmd.env("__FORGE_UNWIND", "1");
             } else {
@@ -4219,11 +4335,8 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, install_bins: bool) -> CargoRun
                     host_state.is_some(),
                 );
             }
-            // Doc tests: rustdoc compiles them itself, without the wrapper.
-            if kind == Kind::Tests {
-                let var = |name: &str| std::env::var(name).ok().filter(|v| !v.is_empty());
-                let in_config = cargo_config_mentions_from(&cwd, &["rustdocflags"]);
-                match doctest_flags(var("CARGO_ENCODED_RUSTDOCFLAGS").as_deref(), var("RUSTDOCFLAGS").as_deref(), in_config, &plugin.to_string_lossy()) {
+            if let Some(doc_flags) = doc_flags {
+                match doc_flags {
                     Some((flags, added_backend)) => {
                         let mut forward_flags = true;
                         if added_backend && rustdoc.is_file() {
@@ -4233,17 +4346,16 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, install_bins: bool) -> CargoRun
                             // LLVM doc tests need the native objects even
                             // when some libraries were built with panic=abort.
                             cmd.env("FORGE_LAZY_LIBS", "0");
-                            if rustdoc.is_file() && let Ok(exe) = std::env::current_exe() {
-                                cmd.env("RUSTDOC", exe)
-                                    .env("__FORGE_RUSTDOC", &rustdoc);
-                            } else {
-                                note("cannot wrap rustdoc: doc tests are compiled with LLVM");
-                                forward_flags = false;
+                            match &rustdoc_wrapper {
+                                Some(exe) => {
+                                    cmd.env("RUSTDOC", exe).env("__FORGE_RUSTDOC", &rustdoc);
+                                }
+                                None => forward_flags = false,
                             }
                         }
                         // Another backend's doc tests link the libraries'
                         // own objects.
-                        if !flags.split('\x1f').any(|f| f.strip_prefix("-Zcodegen-backend=") == Some(plugin.to_string_lossy().as_ref())) {
+                        if doctest_backend(&flags) != Some(plugin.to_string_lossy().as_ref()) {
                             cmd.env("FORGE_LAZY_LIBS", "0");
                         }
                         if forward_flags {
@@ -4251,7 +4363,6 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, install_bins: bool) -> CargoRun
                         }
                     }
                     None => {
-                        note("rustdocflags are set in a cargo config: doc tests are compiled with LLVM");
                         // They link the libraries' own objects.
                         cmd.env("FORGE_LAZY_LIBS", "0");
                     }
@@ -4265,6 +4376,9 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, install_bins: bool) -> CargoRun
             }
         }
         Err(llvm) => {
+            if strict && let Some(error) = whole_build_refusal(&llvm) {
+                return refuse(vec![error], link_tools, tc.version);
+            }
             match &llvm {
                 Llvm::NoCode => {}
                 Llvm::Expected(why) => note(&format!("compiling with LLVM: {why}")),
@@ -4452,6 +4566,22 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, install_bins: bool) -> CargoRun
         if !warned.iter().any(|w| w == f[1]) {
             eprintln!("{}", fallback_warning(f[1], f.get(4).unwrap_or(&""), true));
             warned.push(f[1].to_string());
+        }
+    }
+    // `--no-llvm-fallback`: what the backend failed on, and LLVM did not
+    // compile instead, and the units the wrapper stopped before rustc.
+    let mut errors: Vec<String> = Vec::new();
+    for line in log.lines() {
+        let f: Vec<&str> = line.split('\t').collect();
+        let why = match f[0] {
+            "refused" => format!("{}: LLVM would compile it", backend_failure(f[1], f.get(4).unwrap_or(&""))),
+            crate::wrapper::REFUSED_UNIT => format!("`{}` {}", f[1], f.get(4).unwrap_or(&"")),
+            _ => continue,
+        };
+        let error = refused_error(&why);
+        if !errors.contains(&error) {
+            eprintln!("{error}");
+            errors.push(error);
         }
     }
     // What `--host-macros` saw and did not act on (see `wrapper.rs`, "Host
@@ -5731,6 +5861,7 @@ mod tests {
             ("__FORGE_RELOCATE", "1"),
             ("__FORGE_NO_LLD", "1"),
             ("__FORGE_NO_LLD", "disable-rustc"),
+            ("__FORGE_NO_LLVM_FALLBACK", "1"),
             ("FORGE_OPT", "0"),
             ("FORGE_LTO", "0"),
         ] {
@@ -5740,6 +5871,7 @@ mod tests {
         for extra in [
             ("FORGE_HOME", "/elsewhere"), ("FORGE_STORE", "/store"),
             ("FORGE_VERBOSE", "1"), ("FORGE_NATIVE_CACHE", "0"), ("FORGE_HOST_MACROS", "1"), ("FORGE_NO_LLD", "1"),
+            ("FORGE_NO_LLVM_FALLBACK", "1"),
             // A build unplugged half way goes on where it was.
             ("__FORGE_THREADS", "4"), ("__FORGE_LLVM_THREADS", "4"), ("__FORGE_SYSROOT", "/sysroot"),
             ("FORGE_THREADS", "4"),
@@ -5835,8 +5967,18 @@ mod tests {
         assert_eq!(doctest_flags(Some("--cfg\x1fa b"), Some("-Dwarnings"), false, "/p"), Some(("--cfg\x1fa b\x1f-Zcodegen-backend=/p".into(), true)));
         // A backend the user chose is not replaced.
         assert_eq!(doctest_flags(None, Some("-Zcodegen-backend=cranelift"), false, "/p"), Some(("-Zcodegen-backend=cranelift".into(), false)));
+        // In each of rustc's spellings.
+        for chosen in ["-Zcodegen_backend=cranelift", "-Z codegen-backend=cranelift", "-Z codegen_backend=cranelift"] {
+            assert!(doctest_flags(None, Some(chosen), false, "/p").is_some_and(|(_, added)| !added), "{chosen}");
+        }
         // Flags from a cargo config would be lost behind a variable.
         assert_eq!(doctest_flags(None, None, true, "/p"), None);
+        // The backend rustdoc gets: the last one, in either form.
+        assert_eq!(doctest_backend("--cfg\x1fdocsrs"), None);
+        assert_eq!(doctest_backend("-Zcodegen-backend=/p\x1f-Zcodegen-backend=cranelift"), Some("cranelift"));
+        assert_eq!(doctest_backend("-Z\x1fcodegen-backend=cranelift\x1f-Zcodegen-backend=/p"), Some("/p"));
+        assert_eq!(doctest_backend("-Zcodegen-backend=/p\x1f-Zcodegen_backend=cranelift"), Some("cranelift"));
+        assert_eq!(doctest_backend("-Zcodegen-backend=/p\x1f-Z\x1fcodegen_backend=cranelift"), Some("cranelift"));
     }
 
     #[test]
@@ -5864,14 +6006,30 @@ mod tests {
     }
 
     #[test]
+    fn doc_tests_run_as_cargo_decides() {
+        for runs in ["test", "t -p foo --release", "test --doc", "test --lib --doc", "test -- --bins --no-run", "+stable test --features=x"] {
+            assert!(runs_doctests(&parse(runs)), "{runs}");
+        }
+        for skips in [
+            "bench", "build", "test --no-run", "test --doc --no-run", "test --lib", "test --bins", "test --bin app", "test --bin=app",
+            "test --tests", "test --test it", "test --examples", "test --example=x", "test --benches", "test --bench b", "test --all-targets",
+        ] {
+            assert!(!runs_doctests(&parse(skips)), "{skips}");
+        }
+    }
+
+    #[test]
     fn forge_flags_are_removed_and_the_rest_is_cargo_s() {
         let a = parse("build --release --llvm -p foo --features a,b");
         assert_eq!(a.cargo, ["build", "--release", "-p", "foo", "--features", "a,b"]);
         assert!(a.llvm && !a.unwind && !a.host_macros && a.profile == "release");
         let a = parse("build --host-macros --release -- --host-macros");
         assert_eq!(a.cargo, ["build", "--release", "--", "--host-macros"]);
-        assert!(a.host_macros);
+        assert!(a.host_macros && !a.no_llvm_fallback);
         assert_eq!(a.subcommand.as_deref(), Some("build"));
+        let a = parse("test --no-llvm-fallback -p foo -- --no-llvm-fallback");
+        assert_eq!(a.cargo, ["test", "-p", "foo", "--", "--no-llvm-fallback"]);
+        assert!(a.no_llvm_fallback);
 
         let a = parse("+stable -Z unstable-options --config x=1 test --profile=ci --target wasm32-wasip1 -q -- --llvm --nocapture");
         assert_eq!(a.toolchain.as_deref(), Some("stable"));
