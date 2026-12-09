@@ -247,7 +247,11 @@ mod linux {
         let space = |c: char| matches!(c, ' ' | '\t' | '\n' | '\x0b' | '\x0c' | '\r');
         let mut found = None;
         for line in nsswitch.lines() {
-            let line = line.split('#').next().unwrap_or("").trim_start_matches(space);
+            // glibc has no comment syntax: a line is skipped only when its
+            // first word is not a database name, and a trailing `#` and what
+            // follows it are sources like any other (`# systemd` still reads
+            // systemd-userdb). Stripping them would trust sources glibc reads.
+            let line = line.trim_start_matches(space);
             // The name as glibc reads it: up to a space or a colon. glibc
             // matches it exactly; any spelling of `db` counts here.
             let name = &line[..line.find(|c| space(c) || c == ':').unwrap_or(line.len())];
@@ -588,11 +592,18 @@ mod tests {
         assert_eq!(sources(Some("passwd: files systemd\ngroup: files systemd\n"), "group"), Some((vec![etc("group")], true)));
         assert_eq!(sources(Some("# local\npasswd:\tcompat\n"), "passwd"), Some((vec![etc("passwd")], false)));
         assert_eq!(
-            sources(Some("group: files [SUCCESS=merge] altfiles systemd # ostree\n"), "group"),
+            sources(Some("group: files [SUCCESS=merge] altfiles systemd\n"), "group"),
             Some((vec![etc("group"), PathBuf::from("/usr/lib/group")], true))
         );
+        assert_eq!(sources(Some("group: files [SUCCESS=merge] altfiles systemd # ostree\n"), "group"), None);
         assert_eq!(sources(Some("group: files [ NOTFOUND=return ] systemd\n"), "group"), Some((vec![etc("group")], true)));
         assert_eq!(sources(Some("group: files[NOTFOUND=return]systemd\n"), "group"), Some((vec![etc("group")], true)));
+        // glibc does not treat `#` as a comment: it reads what follows as
+        // more sources (`#` is a module that does not exist, `systemd` is
+        // systemd-userdb). A line whose sources Forge cannot read in full
+        // must not make this user's group private.
+        assert_eq!(sources(Some("group: files # systemd\n"), "group"), None);
+        assert_eq!(sources(Some("group: files # ostree\n"), "group"), None);
         // An action stuck to a remote source still names it; one left open,
         // or a stray `]`, is not understood.
         for line in ["files [NOTFOUND=return]sss", "files [NOTFOUND=return", "files [NOTFOUND=return sss", "files ] systemd", "files [[x]] systemd"] {
