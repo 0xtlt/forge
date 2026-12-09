@@ -102,9 +102,8 @@ struct Args {
     rest: Vec<String>,
 }
 
-fn usage() -> ExitCode {
-    eprintln!(
-        "forge: cargo, with the Forge backend and a shared build store\n\n\
+fn usage_text() -> &'static str {
+    "forge: cargo, with the Forge backend and a shared build store\n\n\
          usage:\n  forge build | run | test | check | install | doc | clippy ... [cargo args]\n\
          \x20     --llvm       compile with LLVM instead of the Forge backend\n\
          \x20     --unwind     compile the units without panic=abort with Forge too (the default\n\
@@ -175,8 +174,17 @@ fn usage() -> ExitCode {
          \x20 FORGE_STORE_VERIFY=1 (quarantine store entries that fail verification, and say so),\n\
          \x20 FORGE_ALLOW_UNTRUSTED_BACKEND=1 (load a plugin that other users could have replaced)\n\n\
          IR tools:\n  forge compile in.fir -o out.o [-O0..-O3] [--verify] [--target T] [-j N]\n  forge disasm in.fir [-O..]\n  forge opt in.fir [-O..]          (print optimized IR)\n  forge bench in.fir [-O..] [-n ITERS] [-j N]\n  forge gen out.fir [N] [--big]  (N functions; --big: N diamond segments in one function)"
-    );
+}
+
+fn usage() -> ExitCode {
+    eprintln!("{}", usage_text());
     ExitCode::from(2)
+}
+
+/// `-h`, `--help` and `help` print the usage on stdout and succeed, as cargo does.
+fn help() -> ExitCode {
+    println!("{}", usage_text());
+    ExitCode::SUCCESS
 }
 
 fn parse_args(mut it: impl Iterator<Item = String>) -> Option<Args> {
@@ -613,8 +621,9 @@ fn main() -> ExitCode {
         });
     }
     match argv.first().map(String::as_str) {
-        None | Some("-h" | "--help") => return usage(),
-        Some("help") if argv.len() == 1 => return usage(),
+        None => return usage(),
+        Some("-h" | "--help") => return help(),
+        Some("help") if argv.len() == 1 => return help(),
         Some("compile" | "disasm" | "opt" | "gen") => {}
         // `forge bench x.fir` benchmarks the code generator; `forge bench`
         // is `cargo bench`.
