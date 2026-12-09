@@ -617,8 +617,8 @@ fn main() -> ExitCode {
         Some("help") if argv.len() == 1 => return usage(),
         Some("compile" | "disasm" | "opt" | "gen") => {}
         // `forge bench x.fir` benchmarks the code generator; `forge bench`
-        // is `cargo bench`.
-        Some("bench") if argv.get(1).is_some_and(|a| a.ends_with(".fir")) => {}
+        // is `cargo bench`. The file can come after flags (`bench -O2 x.fir`).
+        Some("bench") if argv.iter().skip(1).any(|a| a.ends_with(".fir")) => {}
         Some("store") => return child_exit_code(front::store_cmd(&argv[1..])),
         #[cfg(unix)]
         Some("worktree") => return child_exit_code(worktree::cmd(&argv[1..])),
