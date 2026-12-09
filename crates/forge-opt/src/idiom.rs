@@ -663,7 +663,15 @@ fn unreachable_default(f: &mut Function, t: Inst, table: SwitchRef) -> bool {
         }
     }
     let dest = best.1;
-    let cases: Vec<(u64, BlockCall)> = data.cases.iter().copied().filter(|c| !same(f, &c.1, &dest)).collect();
+    // Of equal case values the first one wins (SwitchData): dropping the
+    // first copy of a key must not revive a later one with another target.
+    let mut seen = rustc_hash::FxHashSet::default();
+    let mut cases: Vec<(u64, BlockCall)> = Vec::with_capacity(data.cases.len());
+    for &(k, bc) in data.cases.iter() {
+        if seen.insert(k) && !same(f, &bc, &dest) {
+            cases.push((k, bc));
+        }
+    }
     if cases.is_empty() {
         f.insts[t.index()] = InstData::Jump { dest };
         return true;
@@ -1060,6 +1068,48 @@ block1(result: i8):
                 let got = vm.call("class", &[Val::new(ty, x.into())]).unwrap();
                 assert_eq!(got[0].as_u64(), u64::from(keys.contains(&x)), "selector {x}");
             }
+        }
+    }
+
+    #[test]
+    fn a_shadowed_duplicate_case_keeps_its_first_destination() {
+        // `5` appears twice: the first case wins, so `5` must return 10.
+        // Making the busiest destination the default must not revive the
+        // dead second `5: block2` when the first one is dropped.
+        let src = r#"unreachable_traps
+func @class(i32) -> i32 export {
+block0(x: i32):
+  switch x, block_def [5: block1, 5: block2, 6: block1, 7: block1]
+block1:
+  a = iconst.i32 10
+  return a
+block2:
+  b = iconst.i32 20
+  return b
+block_def:
+  trap 1
+}"#;
+        let orig = forge_ir::parse::parse_module(src).unwrap();
+        forge_ir::verify::verify_module(&orig).unwrap();
+        let mut m = orig.clone();
+        let f = m.bodies[0].as_mut().unwrap();
+        assert!(switch_to_branches(
+            f,
+            &PassCtx {
+                decls: &m.decls,
+                level: crate::OptLevel::O3,
+                attrs: None
+            }
+        ));
+        forge_ir::verify::verify_module(&m).unwrap();
+        let mut orig_vm = Interpreter::new(&orig);
+        let mut opt_vm = Interpreter::new(&m);
+        for x in [5i32, 6, 7] {
+            assert_eq!(
+                orig_vm.call("class", &[Val::i32(x)]).unwrap(),
+                opt_vm.call("class", &[Val::i32(x)]).unwrap(),
+                "selector {x}"
+            );
         }
     }
 
