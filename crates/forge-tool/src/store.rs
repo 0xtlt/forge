@@ -10617,6 +10617,7 @@ mod tests {
 
     #[test]
     fn gc_compression_and_concurrent_restore_race_zero_not_found() {
+        #[cfg(unix)]
         const NAME: &str = "store::tests::gc_compression_and_concurrent_restore_race_zero_not_found";
         let run_stress = |tag: &str| {
             let dir = test_dir(tag);
