@@ -788,7 +788,9 @@ fn skip_string(b: &[u8], i: usize) -> Option<usize> {
 /// Skips a char literal or a lifetime at `i`.
 fn skip_char(b: &[u8], i: usize) -> usize {
     if b.get(i + 1) == Some(&b'\\') {
-        return b[i + 2..].iter().position(|&c| c == b'\'').map_or(i + 1, |p| i + 3 + p);
+        // The escaped character may be a quote (`'\''`): find the closing
+        // quote after it.
+        return b[i + 3..].iter().position(|&c| c == b'\'').map_or(i + 1, |p| i + 4 + p);
     }
     let rest = b.get(i + 1..).and_then(|s| std::str::from_utf8(s).ok()).unwrap_or_default();
     let len = rest.chars().next().map_or(1, char::len_utf8);
@@ -1248,9 +1250,14 @@ pub fn find_unused(pkg: &Package) -> Vec<&Dep> {
     let test_only = test_only_files(&files, dir);
     for f in files {
         let Ok(src) = fs::read_to_string(&f) else { continue };
-        let kind = if test_only.contains(&f) { Kind::Dev } else { file_kind(pkg, dir, &f) };
+        let is_test_only = test_only.contains(&f);
+        let kind = if is_test_only { Kind::Dev } else { file_kind(pkg, dir, &f) };
         referenced_names(&src, used.entry(kind).or_default());
-        if kind == Kind::Normal {
+        if is_test_only {
+            // An out-of-line `#[cfg(test)]` module has the normal
+            // dependencies in scope too, like an inline one.
+            referenced_names(&src, used.entry(Kind::Normal).or_default());
+        } else if kind == Kind::Normal {
             referenced_names(&test_only_text(&src), used.entry(Kind::Dev).or_default());
         }
     }
@@ -2161,6 +2168,45 @@ fx-mod-rs = "1"
         let pkg = load_package(&root.join("Cargo.toml"), None).unwrap();
         let unused: Vec<&str> = find_unused(&pkg).iter().map(|d| d.key.as_str()).collect();
         assert!(unused.is_empty(), "reported unused: {unused:?}");
+    }
+
+    #[test]
+    fn cfg_test_file_modules_use_normal_dependencies_too() {
+        let dir = crate::private_tmp::PrivateDir::new("unused-cfg-file-normal").unwrap();
+        let root = dir.path();
+        let write = |rel: &str, text: &str| {
+            let p = root.join(rel);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(p, text).unwrap();
+        };
+        write(
+            "Cargo.toml",
+            r#"[package]
+name = "cfg-files-normal"
+version = "0.1.0"
+
+[dependencies]
+fx-normal = "1"
+
+[dev-dependencies]
+fx-dev = "1"
+"#,
+        );
+        // A normal dependency used only inside an out-of-line test module is
+        // used, as it would be in an inline `#[cfg(test)] mod tests`.
+        write("src/lib.rs", "pub fn f() {}\n\n#[cfg(test)]\nmod tests;\n");
+        write("src/tests.rs", "#[test]\nfn t() { fx_normal::x(); fx_dev::x(); }\n");
+        let pkg = load_package(&root.join("Cargo.toml"), None).unwrap();
+        let unused: Vec<&str> = find_unused(&pkg).iter().map(|d| d.key.as_str()).collect();
+        assert!(unused.is_empty(), "reported unused: {unused:?}");
+    }
+
+    #[test]
+    fn skip_char_skips_a_quote_escaped_in_a_char_literal() {
+        assert_eq!(skip_char(b"'\\''", 0), 4);
+        assert_eq!(skip_char(b"'\\\\'", 0), 4);
+        assert_eq!(skip_char(b"'\\n'", 0), 4);
+        assert_eq!(skip_char(b"'x'", 0), 3);
     }
 
     #[test]
