@@ -571,7 +571,10 @@ pub fn render_html(t: &Timeline, s: &Summary) -> String {
     let mut tick = 0;
     while tick <= t.wall && step > 0 {
         let _ = write!(svg, r#"<line class="grid" x1="{0:.1}" x2="{0:.1}" y1="{1}" y2="{height}"/><text class="axis" x="{0:.1}" y="14">{2}</text>"#, x(tick), TOP - 4.0, secs(tick));
-        tick += step;
+        // The last tick of a log with extreme times can be within one step
+        // of u64::MAX: the next one would wrap around and draw forever.
+        let Some(next) = tick.checked_add(step) else { break };
+        tick = next;
     }
     for (i, u) in t.units.iter().enumerate() {
         let (x0, w) = (x(u.start), (x(u.end) - x(u.start)).max(1.0));
@@ -1081,6 +1084,18 @@ mod tests {
         assert_eq!(cmd(&["--from-log".into(), s(&log_path), "--save-log".into(), s(&dir)]), 1);
         assert_eq!(cmd(&["--from-log".into(), s(&dir.join("missing"))]), 1);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn extreme_timestamps_do_not_overflow_the_html_axis() {
+        let t = parse_log(&format!("build\t0\t{}\t0\nunit\ta\tt\tlib\t0\t1000\tmiss\tforge\t\t1", u64::MAX));
+        let s = summarize(&t, 1);
+        let html = render_html(&t, &s);
+        assert!(html.contains("Forge build timings"));
+        // The axis stops at the last tick that fits, instead of wrapping to a
+        // small one and drawing ticks forever (or panicking on the overflow).
+        let ticks = html.matches("class=\"axis\"").count();
+        assert!(ticks > 0 && ticks < 100, "{ticks} ticks");
     }
 
     #[test]
