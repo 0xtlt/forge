@@ -2857,7 +2857,7 @@ mod tests {
             sig.call_conv = cc;
             let mut decls = ModuleDecls::default();
             let callee = decls.declare_func("__forge_x86_cpuid", sig, forge_ir::Linkage::Import);
-            let mut f = Function::new("test", Signature::new(&[], &[]));
+            let mut f = Function::new("test", Signature::new(&[Type::I32, Type::I32], &[]));
             let mut ssa = forge_ir::builder::SsaState::default();
             let mut b = forge_ir::builder::FunctionBuilder::new(&mut f, &mut ssa);
             let entry = b.create_block();
