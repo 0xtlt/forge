@@ -15,6 +15,102 @@ pub(crate) fn is_inline_asm_call(decls: &ModuleDecls, callee: FuncId) -> bool {
     decls.func(callee).name.starts_with("__forge_x86_asm_")
 }
 
+/// Whether `d` is a pure register-to-register backend instruction intrinsic
+/// (lowered in place to a single target instruction without memory effects,
+/// control flow, or call-clobber overhead).
+#[inline]
+pub(crate) fn is_pure_backend_intrinsic(d: &FuncDecl) -> bool {
+    if d.linkage != Linkage::Import {
+        return false;
+    }
+    let Some(rest) = d.name.strip_prefix("__forge_x86_") else {
+        return false;
+    };
+    matches!(
+        rest,
+        "pshufb"
+            | "pmulhw"
+            | "pmulhuw"
+            | "pmaddubsw"
+            | "psignb"
+            | "psignw"
+            | "psignd"
+            | "pmulhrsw"
+            | "packusdw"
+            | "phminposuw"
+            | "minps"
+            | "maxps"
+            | "minss"
+            | "maxss"
+            | "minpd"
+            | "maxpd"
+            | "minsd"
+            | "maxsd"
+            | "rcpps"
+            | "rcpss"
+            | "rsqrtps"
+            | "rsqrtss"
+            | "cvtps2dq"
+            | "cvttps2dq"
+            | "cvtpd2dq"
+            | "cvttpd2dq"
+            | "cvtss2si"
+            | "cvttss2si"
+            | "cvtss2si64"
+            | "cvttss2si64"
+            | "cvtsd2si"
+            | "cvttsd2si"
+            | "cvtsd2si64"
+            | "cvttsd2si64"
+            | "psllw"
+            | "pslld"
+            | "psllq"
+            | "psrlw"
+            | "psrld"
+            | "psrlq"
+            | "psraw"
+            | "psrad"
+            | "aesenc"
+            | "aesenclast"
+            | "aesdec"
+            | "aesdeclast"
+            | "aesimc"
+            | "sha1nexte"
+            | "sha1msg1"
+            | "sha1msg2"
+            | "sha256msg1"
+            | "sha256msg2"
+            | "sha256rnds2"
+            | "crc32_8"
+            | "crc32_16"
+            | "crc32_32"
+            | "crc32_64"
+            | "bextr_32"
+            | "bextr_64"
+            | "bzhi_32"
+            | "bzhi_64"
+            | "pdep_32"
+            | "pdep_64"
+            | "pext_32"
+            | "pext_64"
+    ) || rest.starts_with("pclmulqdq_")
+        || rest.starts_with("aeskeygenassist_")
+        || rest.starts_with("sha1rnds4_")
+        || rest.starts_with("roundps_")
+        || rest.starts_with("roundpd_")
+        || rest.starts_with("roundss_")
+        || rest.starts_with("roundsd_")
+        || rest.starts_with("insertps_")
+        || rest.starts_with("dpps_")
+        || rest.starts_with("dppd_")
+        || rest.starts_with("mpsadbw_")
+        || rest.starts_with("cmpps_")
+        || rest.starts_with("cmpss_")
+        || rest.starts_with("cmppd_")
+        || rest.starts_with("cmpsd_")
+        || rest.starts_with("avx2_")
+}
+
 /// Whether every use of a slot address in this block (or outlined suffix)
 /// stays in the region. All of the slot's `StackAddr`s must be in `insts`, and
 /// `outside` marks values with uses the scan cannot see.

@@ -2366,6 +2366,75 @@ fn vector_umax_sub_fuses_to_sse_psubus() {
     }
 }
 
+#[test]
+fn vector_sub_umin_fuses_to_sse_psubus() {
+    for (shape, op, min_op) in [
+        ("i8x16", [0x66u8, 0x0f, 0xd8], [0x66u8, 0x0f, 0xda]),
+        ("i16x8", [0x66u8, 0x0f, 0xd9], [0x66u8, 0x0f, 0x38]),
+    ] {
+        for (lhs, rhs) in [("a", "b"), ("b", "a")] {
+            let ir = format!(
+                "func @sat(v128, v128) -> v128 export {{\nblock0(a: v128, b: v128):\n  m = vumin.{shape} {lhs}, {rhs}\n  r = visub.{shape} a, m\n  return r\n}}\n"
+            );
+            let cf = compile(&ir, "x86_64-unknown-linux-gnu");
+            assert!(
+                cf.code.windows(3).any(|w| w == op),
+                "{shape} ({lhs},{rhs}): expected psubusb/psubusw ({op:02x?}) in {:02x?}",
+                cf.code
+            );
+            assert!(
+                !cf.code.windows(3).any(|w| w == min_op),
+                "{shape} ({lhs},{rhs}): unexpected pminub/pminuw ({min_op:02x?}) left in {:02x?}",
+                cf.code
+            );
+        }
+    }
+}
+
+#[test]
+fn vector_shuffle_lowers_to_palignr() {
+    use forge_x86_64::regs::xmm;
+    assert_eq!(
+        encode_inst(&MInst::VAluImm { op: sse::PALIGNR, rd: Reg::preg(xmm(1)), rn: Reg::preg(xmm(1)), rm: Reg::preg(xmm(2)), imm: 15 }, false).unwrap(),
+        [0x66, 0x0f, 0x3a, 0x0f, 0xca, 0x0f]
+    );
+    let palignr_opc = [0x0fu8, 0x3a, 0x0f];
+    let pshufb_opc = [0x0fu8, 0x38, 0x00];
+    // Case 1: idx = [k..16, 16..16+k] (a is low, b is high)
+    for k in [1u8, 7, 13, 14, 15] {
+        let idx: Vec<String> = (0..16u8).map(|i| (k + i).to_string()).collect();
+        let ir = format!(
+            "func @al(v128, v128) -> v128 export {{\nblock0(a: v128, b: v128):\n  r = shuffle a, b, [{}]\n  return r\n}}\n",
+            idx.join(", ")
+        );
+        let cf = compile(&ir, "x86_64-unknown-linux-gnu");
+        assert!(cf.code.windows(3).any(|w| w == palignr_opc), "case1 k={k}: missing palignr in {:02x?}", cf.code);
+        assert!(!cf.code.windows(3).any(|w| w == pshufb_opc), "case1 k={k}: unexpected pshufb in {:02x?}", cf.code);
+    }
+    // Case 2: idx = [16+k..32, 0..k] (b is low, a is high)
+    for k in [1u8, 4, 13, 14, 15] {
+        let idx: Vec<String> = (0..16u8).map(|i| ((16 + k + i) & 31).to_string()).collect();
+        let ir = format!(
+            "func @al(v128, v128) -> v128 export {{\nblock0(a: v128, b: v128):\n  r = shuffle a, b, [{}]\n  return r\n}}\n",
+            idx.join(", ")
+        );
+        let cf = compile(&ir, "x86_64-unknown-linux-gnu");
+        assert!(cf.code.windows(3).any(|w| w == palignr_opc), "case2 k={k}: missing palignr in {:02x?}", cf.code);
+        assert!(!cf.code.windows(3).any(|w| w == pshufb_opc), "case2 k={k}: unexpected pshufb in {:02x?}", cf.code);
+    }
+    // Case 3: single-vector byte rotation (same operand)
+    for k in [1u8, 5, 15] {
+        let idx: Vec<String> = (0..16u8).map(|i| ((k + i) & 15).to_string()).collect();
+        let ir = format!(
+            "func @rot(v128) -> v128 export {{\nblock0(a: v128):\n  r = shuffle a, a, [{}]\n  return r\n}}\n",
+            idx.join(", ")
+        );
+        let cf = compile(&ir, "x86_64-unknown-linux-gnu");
+        assert!(cf.code.windows(3).any(|w| w == palignr_opc), "case3 k={k}: missing palignr in {:02x?}", cf.code);
+        assert!(!cf.code.windows(3).any(|w| w == pshufb_opc), "case3 k={k}: unexpected pshufb in {:02x?}", cf.code);
+    }
+}
+
 /// The memory and packed forms no table above encodes: the ALU
 /// memory-immediate and memory-register updates at every size and
 /// immediate boundary, the memory float compare, the stack-protector guard

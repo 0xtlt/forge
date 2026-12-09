@@ -201,6 +201,83 @@ mod x86 {
         h.u64(_mm_cmpestrs::<{ _SIDD_UBYTE_OPS | _SIDD_CMP_EQUAL_ANY }>(needle, 5, hay, 16) as u64);
         h.u64(_mm_cmpestro::<{ _SIDD_UBYTE_OPS | _SIDD_CMP_EQUAL_ANY }>(needle, 5, hay, 16) as u64);
         h.u64(_mm_cmpestra::<{ _SIDD_UBYTE_OPS | _SIDD_CMP_EQUAL_ANY }>(needle, 5, hay, 16) as u64);
+
+        // Exercise PALIGNR across all shift counts 1..=15 (two-vector and self-rotation),
+        // PSUBUSB/PSUBUSW saturating subtraction boundaries, and an unrolled 4-chunk
+        // SSE4.2 table-lookup loop with constant `_mm_setr_epi8` tables.
+        let p0: __m128i = black_box(transmute([0u8, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]));
+        let p1: __m128i = black_box(transmute([16u8, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31]));
+        h.m128i(_mm_alignr_epi8::<1>(p1, p0));
+        h.m128i(_mm_alignr_epi8::<2>(p1, p0));
+        h.m128i(_mm_alignr_epi8::<7>(p1, p0));
+        h.m128i(_mm_alignr_epi8::<13>(p1, p0));
+        h.m128i(_mm_alignr_epi8::<14>(p1, p0));
+        h.m128i(_mm_alignr_epi8::<15>(p1, p0));
+        h.m128i(_mm_alignr_epi8::<15>(p0, p1));
+        h.m128i(_mm_alignr_epi8::<5>(p0, p0));
+        h.m128i(_mm_alignr_epi8::<15>(p1, p1));
+
+        let su0: __m128i = black_box(transmute([0u8, 1, 127, 128, 223, 224, 239, 240, 254, 255, 10, 20, 30, 40, 50, 60]));
+        let su1: __m128i = black_box(transmute([1u8, 1, 128, 127, 223, 223, 239, 239, 255, 254, 20, 10, 30, 39, 51, 0]));
+        h.m128i(_mm_subs_epu8(su0, su1));
+        h.m128i(_mm_subs_epu8(su1, su0));
+        let sw0: __m128i = black_box(transmute([0u16, 1, 32767, 32768, 65534, 65535, 100, 200]));
+        let sw1: __m128i = black_box(transmute([1u16, 1, 32768, 32767, 65535, 65534, 200, 100]));
+        h.m128i(_mm_subs_epu16(sw0, sw1));
+        h.m128i(_mm_subs_epu16(sw1, sw0));
+
+        #[repr(C)]
+        struct Chunk64([__m128i; 4]);
+        #[target_feature(enable = "sse4.2")]
+        #[inline]
+        unsafe fn tbl16(
+            v0: u8, v1: u8, v2: u8, v3: u8, v4: u8, v5: u8, v6: u8, v7: u8,
+            v8: u8, v9: u8, v10: u8, v11: u8, v12: u8, v13: u8, v14: u8, v15: u8,
+        ) -> __m128i {
+            _mm_setr_epi8(
+                v0 as i8, v1 as i8, v2 as i8, v3 as i8, v4 as i8, v5 as i8, v6 as i8, v7 as i8,
+                v8 as i8, v9 as i8, v10 as i8, v11 as i8, v12 as i8, v13 as i8, v14 as i8, v15 as i8,
+            )
+        }
+        #[target_feature(enable = "sse4.2")]
+        #[inline]
+        unsafe fn step_chunk(prev: &mut __m128i, acc: &mut __m128i, cur: __m128i) {
+            let p1 = _mm_alignr_epi8::<15>(cur, *prev);
+            let p2 = _mm_alignr_epi8::<14>(cur, *prev);
+            let p3 = _mm_alignr_epi8::<13>(cur, *prev);
+            let mask = _mm_set1_epi8(0x0f);
+            let hi = _mm_and_si128(_mm_srli_epi16::<4>(p1), mask);
+            let lo = _mm_and_si128(p1, mask);
+            let cur_hi = _mm_and_si128(_mm_srli_epi16::<4>(cur), mask);
+            let t0 = _mm_shuffle_epi8(tbl16(2, 2, 2, 2, 2, 2, 2, 2, 128, 128, 128, 128, 33, 1, 21, 73), hi);
+            let t1 = _mm_shuffle_epi8(tbl16(231, 163, 131, 131, 139, 203, 203, 203, 203, 203, 203, 203, 203, 219, 203, 203), lo);
+            let t2 = _mm_shuffle_epi8(tbl16(1, 1, 1, 1, 1, 1, 1, 1, 230, 174, 186, 186, 1, 1, 1, 1), cur_hi);
+            let sc = _mm_and_si128(_mm_and_si128(t0, t1), t2);
+            let s2 = _mm_subs_epu8(p2, _mm_set1_epi8(0xdfu8 as i8));
+            let s3 = _mm_subs_epu8(p3, _mm_set1_epi8(0xefu8 as i8));
+            let gt = _mm_cmpgt_epi8(_mm_or_si128(s2, s3), _mm_setzero_si128());
+            let err = _mm_xor_si128(sc, _mm_and_si128(gt, _mm_set1_epi8(0x80u8 as i8)));
+            *acc = _mm_or_si128(*acc, err);
+            *prev = cur;
+        }
+        let sample = black_box(b"H\xc3\xa9llo w\xc3\xb6rld! \xe6\x97\xa5\xe6\x9c\xac\xe8\xaa\x9e\xf0\x9f\x9a\x80\xf0\x9f\x8e\x89 \xd0\x9f\xd1\x80\xd0\xb8\xd0\xb2\xd0\xb5\xd1\x82! Caf\xc3\xa9 na\xc3\xafve r\xc3\xa9sum\xc3\xa9... 1234567890abcdef");
+        let mut prev = _mm_setzero_si128();
+        let mut acc = _mm_setzero_si128();
+        for rep in 0..4usize {
+            let off = (rep * 16) % (sample.len() - 64);
+            let ptr = sample.as_ptr().add(off);
+            let blk = Chunk64([
+                _mm_loadu_si128(ptr.cast()),
+                _mm_loadu_si128(ptr.add(16).cast()),
+                _mm_loadu_si128(ptr.add(32).cast()),
+                _mm_loadu_si128(ptr.add(48).cast()),
+            ]);
+            for v in blk.0 {
+                step_chunk(&mut prev, &mut acc, v);
+            }
+        }
+        h.m128i(acc);
+        h.m128i(prev);
     }
 
     #[inline(never)]
