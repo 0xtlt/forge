@@ -4152,9 +4152,15 @@ impl Store {
         }
         let mut options = fs::File::options();
         options.write(true);
+        // A FIFO planted here must not hang the open: it fails the check below.
         #[cfg(unix)]
-        std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, libc::O_NOFOLLOW);
-        let _ = options.open(manifest).and_then(|f| f.set_modified(SystemTime::now()));
+        std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        let _ = options.open(manifest).and_then(|f| {
+            if !f.metadata()?.is_file() {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "not a regular store file"));
+            }
+            f.set_modified(SystemTime::now())
+        });
     }
 
     pub fn log_stat(&self, kind: &str, bytes: u64, ms: u64, method: Method) {
@@ -5559,6 +5565,45 @@ mod tests {
         let invalid = io::ErrorKind::InvalidData;
         assert_eq!(result.unwrap(), (true, invalid, invalid, invalid));
         assert!(!out.exists() && !copy.exists());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A FIFO where a manifest belongs does not hang `touch`.
+    #[cfg(unix)]
+    #[test]
+    fn a_fifo_at_a_manifest_does_not_hang() {
+        use std::os::unix::ffi::OsStrExt as _;
+        use std::sync::mpsc;
+        let dir = test_dir("store-touch-fifo");
+        let store = Store::open(&dir.join("store")).unwrap();
+        let manifest = store.unit_dir(&"a".repeat(64)).join("b".repeat(64));
+        fs::create_dir_all(manifest.parent().unwrap()).unwrap();
+        let c = std::ffi::CString::new(manifest.as_os_str().as_bytes()).unwrap();
+        // SAFETY: `c` is a valid NUL-terminated path.
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+        let (tx, rx) = mpsc::channel();
+        let worker = {
+            let (root, manifest) = (dir.join("store"), manifest.clone());
+            std::thread::spawn(move || {
+                Store::new(&root).touch(&manifest);
+                tx.send(()).unwrap();
+            })
+        };
+        let result = rx.recv_timeout(Duration::from_secs(10));
+        if result.is_err() {
+            // Unblock the stuck open before failing.
+            let _reader = std::os::unix::fs::OpenOptionsExt::custom_flags(fs::File::options().read(true), libc::O_NONBLOCK).open(&manifest);
+            let _ = rx.recv_timeout(Duration::from_secs(10));
+            panic!("touching a FIFO in the store hung");
+        }
+        worker.join().unwrap();
+        // A regular manifest is still touched.
+        let regular = store.unit_dir(&"c".repeat(64)).join("d".repeat(64));
+        fs::create_dir_all(regular.parent().unwrap()).unwrap();
+        fs::write(&regular, b"manifest").unwrap();
+        fs::File::options().write(true).open(&regular).unwrap().set_modified(UNIX_EPOCH).unwrap();
+        store.touch(&regular);
+        assert!(fs::metadata(&regular).unwrap().modified().unwrap() > UNIX_EPOCH);
         fs::remove_dir_all(dir).unwrap();
     }
 
