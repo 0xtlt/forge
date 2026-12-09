@@ -5389,6 +5389,32 @@ impl Unit<'_> {
                     return;
                 }
             }
+            // If the blob is stored locally only as a cold `.zst` frame,
+            // verify its decompressed BLAKE3 and upload the compressed frame
+            // directly without re-compressing.
+            match self.store.read_verified_compressed_blob(
+                sha,
+                crate::s3::MAX_BLOB_DECOMPRESSED,
+                crate::s3::MAX_BLOB_COMPRESSED,
+            ) {
+                Ok(Some(zst_bytes)) => {
+                    match client.put_compressed_blob(sha, zst_bytes) {
+                        Ok(wire_bytes) => {
+                            total_wire_bytes = total_wire_bytes.saturating_add(wire_bytes);
+                        }
+                        Err(crate::s3::S3Error::Integrity(_)) => {
+                            return;
+                        }
+                        Err(e) => {
+                            self.note_s3_error(&e);
+                            return;
+                        }
+                    }
+                    continue;
+                }
+                Ok(None) => {}
+                Err(_) => return,
+            }
             let Ok(raw) = self.store.read_blob(sha) else {
                 return;
             };
