@@ -287,8 +287,7 @@ fn run(a: Args) -> Result<(), String> {
         "bench" => {
             let input = a.input.clone().ok_or("missing input")?;
             let m = load(&input)?;
-            bench(m, &a);
-            Ok(())
+            bench(m, &a)
         }
         "gen" => {
             let out = a.input.clone().ok_or("missing output path")?;
@@ -333,9 +332,9 @@ fn thread_cpu_secs() -> f64 {
     ts.sec as f64 + ts.nsec as f64 * 1e-9
 }
 
-fn bench(m: forge::ir::Module, a: &Args) {
+fn bench(m: forge::ir::Module, a: &Args) -> Result<(), String> {
     let opts = options(a);
-    let isa = forge::lookup_isa(&opts.triple).unwrap();
+    let isa = forge::lookup_isa(&opts.triple).map_err(|e| e.to_string())?;
     // Optimize once (the optimizer is measured separately).
     let mut m2 = m.clone();
     let t0 = Instant::now();
@@ -347,7 +346,7 @@ fn bench(m: forge::ir::Module, a: &Args) {
     for _ in 0..a.iters.max(1) {
         let t = Instant::now();
         let c0 = thread_cpu_secs();
-        let (funcs, st) = forge::compile_functions(&*isa, &m2, opts.threads).unwrap();
+        let (funcs, st) = forge::compile_functions(&*isa, &m2, opts.threads).map_err(|e| e.to_string())?;
         let dt = t.elapsed().as_secs_f64();
         best_cpu = best_cpu.min(thread_cpu_secs() - c0);
         best = best.min(dt);
@@ -356,7 +355,7 @@ fn bench(m: forge::ir::Module, a: &Args) {
     }
     let st = stats.unwrap();
     let t = Instant::now();
-    let (funcs, _) = forge::compile_functions(&*isa, &m2, opts.threads).unwrap();
+    let (funcs, _) = forge::compile_functions(&*isa, &m2, opts.threads).map_err(|e| e.to_string())?;
     let obj = forge::codegen_object(&*isa, &m2, &funcs);
     let obj_time = t.elapsed().as_secs_f64() - best;
     println!(
@@ -378,6 +377,15 @@ fn bench(m: forge::ir::Module, a: &Args) {
         );
     }
     println!("object writing: ~{:.2} ms ({} bytes)", obj_time.max(0.0) * 1e3, obj.len());
+    Ok(())
+}
+
+#[test]
+fn bench_reports_an_unsupported_target() {
+    let m = forge::ir::parse::parse_module("func @f(i64) -> i64 export {\nblock0(v0: i64):\n  return v0\n}\n").unwrap();
+    let a = parse_args(["bench", "f.fir", "--target", "bogus-tgt"].into_iter().map(str::to_string)).unwrap();
+    let err = bench(m, &a).unwrap_err();
+    assert!(err.contains("unsupported architecture"), "{err}");
 }
 
 fn forge_opt_optimize(m: &mut forge::ir::Module, level: OptLevel) {
