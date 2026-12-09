@@ -3861,7 +3861,7 @@ impl Store {
         let mut bytes = Vec::new();
         // A snapshot: the shared lock keeps `gc` from taking a file while it
         // is copied, and a build that stores a unit waits for the copy.
-        let _lock = self.lock(false)?;
+        let _lock = self.lock(false, true)?;
         for entry in self.manifest_entries() {
             let path = entry.path();
             let k1 = path.parent().and_then(|d| d.file_name()).and_then(|n| n.to_str()).unwrap_or_default();
@@ -3970,7 +3970,7 @@ impl Store {
         }
         // The manifest is published last, under the lock a build takes to
         // store a unit: `gc` never takes a file a manifest names.
-        let _lock = self.write_lock()?;
+        let _lock = self.lock(false, true)?;
         for (sha, file, size) in files {
             let blob = self.blob_path(&sha);
             let present = match store_file_metadata(&blob, Some(size)) {
