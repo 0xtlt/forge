@@ -502,9 +502,28 @@ fn discover(root: &Path, dir: &str) -> Vec<(String, String)> {
 }
 
 /// The targets of the package in `dir` (relative to `root`).
-fn package_targets(root: &Path, dir: &str, doc: &Toml, name: &str) -> Vec<Target> {
+///
+/// `ws_edition` is `[workspace.package] edition`, for a package whose own
+/// edition is inherited.
+fn package_targets(root: &Path, dir: &str, doc: &Toml, name: &str, ws_edition: Option<&str>) -> Vec<Target> {
     let pkg = doc.get("package").and_then(|p| p.as_table_like());
-    let auto = |key: &str| pkg.and_then(|p| p.get(key)).and_then(|v| v.as_bool()) != Some(false);
+    // Cargo's auto-discovery default: on, except that a 2015-edition package
+    // that manually defines a target of a kind does not discover that kind,
+    // unless an `autobins` (and so on) says otherwise.
+    let edition = match pkg.and_then(|p| p.get("edition")) {
+        None => Some("2015"),
+        Some(v) => match v.as_str() {
+            Some(s) => Some(s),
+            None if v.get("workspace").and_then(|w| w.as_bool()) == Some(true) => ws_edition,
+            None => None,
+        },
+    };
+    let auto = |key: &str, section: &str| {
+        if let Some(v) = pkg.and_then(|p| p.get(key)).and_then(|v| v.as_bool()) {
+            return v;
+        }
+        !(edition == Some("2015") && doc.get(section).and_then(|i| i.as_array_of_tables()).is_some_and(|a| !a.is_empty()))
+    };
     let exists = |rel: &str| root.join(dir).join(rel).is_file();
     let mut targets: Vec<Target> = Vec::new();
     let push = |targets: &mut Vec<Target>, kind, name: String, rel: &str| {
@@ -528,7 +547,7 @@ fn package_targets(root: &Path, dir: &str, doc: &Toml, name: &str) -> Vec<Target
         let kind = if proc_macro { TargetKind::ProcMacro } else { TargetKind::Lib };
         let lib_name = str_key(lib, "name").unwrap_or(&crate_name).to_string();
         push(&mut targets, kind, lib_name, str_key(lib, "path").unwrap_or("src/lib.rs"));
-    } else if auto("autolib") && exists("src/lib.rs") {
+    } else if auto("autolib", "lib") && exists("src/lib.rs") {
         push(&mut targets, TargetKind::Lib, crate_name, "src/lib.rs");
     }
 
@@ -563,7 +582,7 @@ fn package_targets(root: &Path, dir: &str, doc: &Toml, name: &str) -> Vec<Target
             declared.push((tname.to_string(), rel));
         }
         let mut found = Vec::new();
-        if auto(auto_key) {
+        if auto(auto_key, key) {
             if kind == TargetKind::Bin && exists("src/main.rs") {
                 found.push((name.to_string(), "src/main.rs".to_string()));
             }
@@ -657,6 +676,8 @@ fn package_sources(root: &Path, dir: &str, files: &mut BTreeMap<String, String>)
 pub fn prepare(manifest: &Path) -> Result<Recipe, String> {
     let root = manifest.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
     let (root_text, root_doc) = read_toml(manifest)?;
+    // What `edition.workspace = true` inherits.
+    let ws_edition = root_doc.get("workspace").and_then(|w| w.get("package")).and_then(|p| p.get("edition")).and_then(|e| e.as_str());
     let mut recipe = Recipe::default();
     recipe.files.insert("Cargo.toml".into(), root_text);
     for file in ROOT_FILES {
@@ -789,7 +810,7 @@ pub fn prepare(manifest: &Path) -> Result<Recipe, String> {
             package_sources(root, &dir, &mut recipe.files)?;
             continue;
         }
-        let targets = package_targets(root, &dir, &doc, name);
+        let targets = package_targets(root, &dir, &doc, name, ws_edition);
         packages.insert(manifest_rel.clone(), Package { name: name.to_string(), manifest: manifest_rel, targets });
     }
     recipe.packages = packages.into_values().collect();
@@ -1914,6 +1935,73 @@ mod tests {
         use TargetKind::*;
         let t = |k, n: &str, p: &str| (k, n.to_string(), p.to_string());
         assert_eq!(targets(&r, "solo"), [t(Lib, "solo_lib", "lib/mod.rs"), t(Bin, "a", "src/bin/a/main.rs"), t(Bin, "b", "tools/b.rs")]);
+    }
+
+    #[test]
+    fn auto_discovery_defaults_follow_the_edition() {
+        let d = Dir::new("auto-targets");
+        d.write(&[
+            ("src/main.rs", "fn main() {}\n"),
+            ("src/bin/extra.rs", "fn main() {}\n"),
+            ("src/declared.rs", "fn main() {}\n"),
+            ("tests/extra.rs", "fn main() {}\n"),
+            ("tests/declared.rs", "fn main() {}\n"),
+        ]);
+        use TargetKind::*;
+        let t = |k, n: &str, p: &str| (k, n.to_string(), p.to_string());
+        // 2015: a manually defined target of a kind turns that kind's
+        // auto-discovery off by default.
+        d.write(&[("Cargo.toml", "[package]\nname = \"old\"\nversion = \"0.1.0\"\n[[bin]]\nname = \"declared-bin\"\npath = \"src/declared.rs\"\n[[test]]\nname = \"declared-test\"\npath = \"tests/declared.rs\"\n")]);
+        let r = prepare(&d.0.join("Cargo.toml")).unwrap();
+        assert_eq!(targets(&r, "old"), [t(Bin, "declared-bin", "src/declared.rs"), t(Test, "declared-test", "tests/declared.rs")]);
+        // 2018 and later always discover.
+        d.write(&[("Cargo.toml", "[package]\nname = \"new\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[[bin]]\nname = \"declared-bin\"\npath = \"src/declared.rs\"\n[[test]]\nname = \"declared-test\"\npath = \"tests/declared.rs\"\n")]);
+        let r = prepare(&d.0.join("Cargo.toml")).unwrap();
+        assert_eq!(
+            targets(&r, "new"),
+            [
+                t(Bin, "declared-bin", "src/declared.rs"),
+                t(Bin, "extra", "src/bin/extra.rs"),
+                t(Bin, "new", "src/main.rs"),
+                t(Test, "declared-test", "tests/declared.rs"),
+                t(Test, "extra", "tests/extra.rs"),
+            ]
+        );
+        // An explicit `autobins` still wins.
+        d.write(&[("Cargo.toml", "[package]\nname = \"forced\"\nversion = \"0.1.0\"\nautobins = true\n[[bin]]\nname = \"declared-bin\"\npath = \"src/declared.rs\"\n")]);
+        let r = prepare(&d.0.join("Cargo.toml")).unwrap();
+        assert_eq!(
+            targets(&r, "forced"),
+            [
+                t(Bin, "declared-bin", "src/declared.rs"),
+                t(Bin, "extra", "src/bin/extra.rs"),
+                t(Bin, "forced", "src/main.rs"),
+                t(Test, "declared", "tests/declared.rs"),
+                t(Test, "extra", "tests/extra.rs"),
+            ]
+        );
+    }
+
+    #[test]
+    fn inherited_edition_selects_the_auto_discovery_default() {
+        let d = Dir::new("inherited-edition");
+        d.write(&[
+            ("Cargo.toml", "[workspace]\nmembers = [\"m\"]\n[workspace.package]\nedition = \"2015\"\n"),
+            ("m/Cargo.toml", "[package]\nname = \"m\"\nversion = \"0.1.0\"\nedition.workspace = true\n[[bin]]\nname = \"declared\"\npath = \"src/declared.rs\"\n"),
+            ("m/src/main.rs", "fn main() {}\n"),
+            ("m/src/declared.rs", "fn main() {}\n"),
+            ("m/src/bin/extra.rs", "fn main() {}\n"),
+        ]);
+        use TargetKind::*;
+        let t = |k, n: &str, p: &str| (k, n.to_string(), p.to_string());
+        let r = prepare(&d.0.join("Cargo.toml")).unwrap();
+        assert_eq!(targets(&r, "m"), [t(Bin, "declared", "m/src/declared.rs")]);
+        d.write(&[("Cargo.toml", "[workspace]\nmembers = [\"m\"]\n[workspace.package]\nedition = \"2021\"\n")]);
+        let r = prepare(&d.0.join("Cargo.toml")).unwrap();
+        assert_eq!(
+            targets(&r, "m"),
+            [t(Bin, "declared", "m/src/declared.rs"), t(Bin, "extra", "m/src/bin/extra.rs"), t(Bin, "m", "m/src/main.rs")]
+        );
     }
 
     #[test]
