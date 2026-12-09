@@ -433,7 +433,18 @@ pub fn parse_artifacts(stdout: &str) -> Vec<Binary> {
         let core = version.split('+').next().unwrap_or("");
         let (numbers, pre) = core.split_once('-').unwrap_or((core, ""));
         let mut parts = numbers.splitn(3, '.');
-        let mut env: Vec<(OsString, OsString)> = vec![
+        let profile_dir = profile_dir_of_exe(&exe);
+        // Cargo applies a build script's environment first, then sets its own
+        // variables: a script cannot override them (`fill_env`).
+        let mut env: Vec<(OsString, OsString)> = Vec::new();
+        let vars = script_env
+            .get(&(package_id.to_string(), profile_dir.clone()))
+            .or_else(|| script_env.get(&(package_id.to_string(), None)));
+        env.extend(vars.into_iter().flatten().cloned());
+        if matches!(kind, "test" | "bench") {
+            env.extend(bin_exes.get(&(package_id.to_string(), profile_dir)).into_iter().flatten().map(|(k, v)| (k.clone(), v.clone())));
+        }
+        env.extend([
             ("CARGO_MANIFEST_DIR".into(), cwd.clone().into_os_string()),
             ("CARGO_PKG_NAME".into(), package.into()),
             ("CARGO_PKG_VERSION_MAJOR".into(), parts.next().unwrap_or("").into()),
@@ -441,18 +452,10 @@ pub fn parse_artifacts(stdout: &str) -> Vec<Binary> {
             ("CARGO_PKG_VERSION_PATCH".into(), parts.next().unwrap_or("").into()),
             ("CARGO_PKG_VERSION_PRE".into(), pre.into()),
             ("CARGO_PKG_VERSION".into(), version.into()),
-        ];
+        ]);
         if !manifest.as_os_str().is_empty() {
             env.push(("CARGO_MANIFEST_PATH".into(), manifest.as_os_str().to_owned()));
         }
-        let profile_dir = profile_dir_of_exe(&exe);
-        if matches!(kind, "test" | "bench") {
-            env.extend(bin_exes.get(&(package_id.to_string(), profile_dir.clone())).into_iter().flatten().map(|(k, v)| (k.clone(), v.clone())));
-        }
-        let vars = script_env
-            .get(&(package_id.to_string(), profile_dir))
-            .or_else(|| script_env.get(&(package_id.to_string(), None)));
-        env.extend(vars.into_iter().flatten().cloned());
         let proc_macro = kind == "proc-macro";
         binaries.push(Binary { id, manifest: manifest.to_path_buf(), exe, proc_macro, custom_harness, cwd, env, runner: Vec::new() });
     }
@@ -1536,7 +1539,7 @@ mod tests {
             artifact("test", "it", true, Some("it-1")),
             artifact("bin", "my-app", false, Some("my-app")),
             // Build scripts: this package's (after its tests: order does not matter), and another's.
-            format!(r#"{{"reason":"build-script-executed","package_id":"path+file://{root}#app@0.3.0","linked_libs":[],"linked_paths":[],"cfgs":[],"env":[["FROM_SCRIPT","yes"],["EMPTY",""]],"out_dir":"/t/out"}}"#),
+            format!(r#"{{"reason":"build-script-executed","package_id":"path+file://{root}#app@0.3.0","linked_libs":[],"linked_paths":[],"cfgs":[],"env":[["FROM_SCRIPT","yes"],["EMPTY",""],["CARGO_PKG_NAME","from-script"],["CARGO_MANIFEST_DIR","from-script"]],"out_dir":"/t/out"}}"#),
             r#"{"reason":"build-script-executed","package_id":"path+file:///other#dep@1.0.0","env":[["OTHER","no"]]}"#.to_string(),
             "{not json either".to_string(),
             r#"{"reason":"build-finished","success":true}"#.to_string(),
@@ -1548,7 +1551,8 @@ mod tests {
         assert_eq!(ids, [("app", "app-1"), ("app", "derive-1"), ("app::bench/speed", "speed-1"), ("app::bin/app", "app-2"), ("app::example/demo", "demo-1"), ("app::it", "it-1")]);
         let it = binaries.last().unwrap();
         assert_eq!(it.cwd, Path::new(&root));
-        let env = |name: &str| it.env.iter().find(|(k, _)| k == name).map(|(_, v)| v.to_str().unwrap().to_string());
+        // The last value of a variable is the one the test runs with.
+        let env = |name: &str| it.env.iter().rev().find(|(k, _)| k == name).map(|(_, v)| v.to_str().unwrap().to_string());
         assert_eq!((env("CARGO_PKG_NAME").as_deref(), env("CARGO_PKG_VERSION").as_deref(), env("CARGO_MANIFEST_DIR")), (Some("app"), Some("0.3.0"), Some(root.clone())));
         let parts = ["CARGO_PKG_VERSION_MAJOR", "CARGO_PKG_VERSION_MINOR", "CARGO_PKG_VERSION_PATCH", "CARGO_PKG_VERSION_PRE"].map(|k| env(k).unwrap());
         assert_eq!(parts, ["0", "3", "0", ""]);
@@ -1557,6 +1561,8 @@ mod tests {
         assert_eq!((env("FROM_SCRIPT").as_deref(), env("EMPTY").as_deref(), env("OTHER")), (Some("yes"), Some(""), None));
         // And, as cargo does, where that script wrote its files.
         assert_eq!(env("OUT_DIR").as_deref(), Some("/t/out"));
+        // But not over the variables cargo sets itself: they come after it.
+        assert_eq!((env("CARGO_PKG_NAME").as_deref(), env("CARGO_MANIFEST_DIR")), (Some("app"), Some(root.clone())));
         // The package's binaries, for its integration tests and benchmarks only, as with cargo.
         let bin_exe = |id: &str| {
             let binary = binaries.iter().find(|b| b.id == id).unwrap();
