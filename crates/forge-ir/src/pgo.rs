@@ -540,9 +540,13 @@ fn collect_fprof_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String>
         if name.starts_with(".tmp-") {
             continue;
         }
-        if path.is_dir() {
+        // Recurse into real directories only: following a directory symlink can
+        // read one profile file twice (inflating every counter) or never end on a
+        // symlink cycle. `scripts/release/merge-fprof.py` skips them too.
+        let is_dir = path.is_dir();
+        if is_dir && !entry.file_type().is_ok_and(|t| t.is_symlink()) {
             collect_fprof_files(&path, out)?;
-        } else if path.extension().is_some_and(|ext| ext == "fprof") {
+        } else if !is_dir && path.extension().is_some_and(|ext| ext == "fprof") {
             out.push(path);
         }
     }
@@ -630,6 +634,59 @@ mod tests {
         assert_eq!(entry.counters, vec![u64::MAX, 42]);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn directory_load_does_not_double_count_symlinked_alias() {
+        use std::os::unix::fs::symlink;
+
+        let dir = std::env::temp_dir().join(format!("forge-fprof-symlink-alias-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let real = dir.join("real");
+        std::fs::create_dir_all(&real).unwrap();
+        let p = PgoProfile::from_entries(vec![FuncProfile {
+            name: "f".into(),
+            cfg_hash: 0xfeed,
+            num_blocks: 1,
+            num_counters: 1,
+            counters: vec![7],
+        }]);
+        std::fs::write(real.join("a.fprof"), p.write_bytes()).unwrap();
+        // A symlinked alias to the same directory must not load the profile twice.
+        symlink(&real, dir.join("alias")).unwrap();
+
+        let merged = PgoProfile::load(&dir).expect("directory load should succeed");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert_eq!(merged.files_loaded(), 1);
+        assert_eq!(merged.get("f", 0xfeed).unwrap().counters, vec![7]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn directory_load_terminates_on_symlink_cycle() {
+        use std::os::unix::fs::symlink;
+
+        let dir = std::env::temp_dir().join(format!("forge-fprof-symlink-cycle-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let real = dir.join("real");
+        std::fs::create_dir_all(&real).unwrap();
+        let p = PgoProfile::from_entries(vec![FuncProfile {
+            name: "f".into(),
+            cfg_hash: 0xfeed,
+            num_blocks: 1,
+            num_counters: 1,
+            counters: vec![7],
+        }]);
+        std::fs::write(real.join("a.fprof"), p.write_bytes()).unwrap();
+        // Following this directory symlink would recurse forever.
+        symlink(&dir, real.join("loop")).unwrap();
+
+        let merged = PgoProfile::load(&dir).expect("directory load should terminate");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert_eq!(merged.files_loaded(), 1);
     }
 
     #[test]
