@@ -1165,23 +1165,50 @@ pub fn dom_preorder(dt: &DomTree) -> Vec<Block> {
     out
 }
 
-/// Conservative loop test: false only if every edge goes forward in layout
-/// order (then the layout is a topological order and there is no cycle).
+/// True if the CFG has a cycle. Exact, and independent of layout order:
+/// the layout is ordered for the code, not for the graph, so an acyclic
+/// function can still jump from a later block to an earlier one.
 pub fn may_have_loops(f: &Function) -> bool {
-    let mut seen = BitSet::new(f.blocks.len());
+    // A cycle among the placed blocks, not a back edge in layout order: the
+    // layout is ordered for the code (hot fallthrough first, cold arms and
+    // shared returns after), so an acyclic function can jump from a later
+    // block to an earlier one, and reading that as a loop kept loop-free
+    // helpers (a UTF-8 decode, `String::push`) out of the O1 leaf inlining
+    // budget. Kahn's algorithm: the blocks a cycle keeps never lose their
+    // last incoming edge. Blocks outside the layout are unreachable and keep
+    // whatever the transforms left in them, as before.
+    let mut placed = vec![false; f.blocks.len()];
+    let mut indegree = vec![0u32; f.blocks.len()];
     for &b in &f.layout {
-        // Include b itself so self edges count. The layout lists each
-        // placed block once, so the set represents positions through b.
-        seen.insert(b.index());
+        placed[b.index()] = true;
+    }
+    for &b in &f.layout {
         if let Some(t) = f.terminator(b) {
-            let mut back = false;
-            f.for_each_dest(t, |bc| back |= seen.contains(bc.block.index()));
-            if back {
-                return true;
-            }
+            f.for_each_dest(t, |d| {
+                if placed[d.block.index()] {
+                    indegree[d.block.index()] += 1;
+                }
+            });
         }
     }
-    false
+    let mut ready: Vec<Block> = f.layout.iter().copied().filter(|&b| indegree[b.index()] == 0).collect();
+    let mut left = f.layout.len();
+    while let Some(b) = ready.pop() {
+        left -= 1;
+        if let Some(t) = f.terminator(b) {
+            f.for_each_dest(t, |d| {
+                if !placed[d.block.index()] {
+                    return;
+                }
+                let e = &mut indegree[d.block.index()];
+                *e -= 1;
+                if *e == 0 {
+                    ready.push(d.block);
+                }
+            });
+        }
+    }
+    left != 0
 }
 
 /// True if a block's instructions contain anything that writes memory.
@@ -1335,8 +1362,9 @@ block3:
         let mut acyclic = function(&m, "acyclic").clone();
         assert!(!may_have_loops(&acyclic));
         assert!(Requirement::for_pass("coiv").met(&acyclic, &cx_empty, Some(crate::FuncFlags::compute(&acyclic, &cx_empty))));
+        // Reordering the layout does not make a cycle: the check is on the CFG.
         acyclic.layout.swap(1, 2);
-        assert!(may_have_loops(&acyclic));
+        assert!(!may_have_loops(&acyclic));
         assert!(analyses_loops(&acyclic).li().loops.is_empty());
         compare_pipelines(&acyclic, &m.decls);
         assert!(may_have_loops(function(&m, "loopy")));
