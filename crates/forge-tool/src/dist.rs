@@ -542,9 +542,25 @@ struct Doc {
 }
 
 /// Whether `name` can be a file of an archive, on every system that unpacks
-/// it: one component, no separator of any system.
+/// it: one component, no separator of any system, and a name Windows can
+/// make too (no `<>:"|?*`, no trailing dot or space, not a device name).
 fn entry_name(name: &str) -> Result<(), String> {
-    let wrong = name.is_empty() || name == "." || name == ".." || name.contains(['/', '\\']) || name.chars().any(char::is_control);
+    // Windows ignores the case of a name and the extension of a device name:
+    // `con.txt` is `CON`, and `COM1.log` is `COM1`. It reads the superscript
+    // digits as digits too.
+    const DEVICES: [&str; 28] = [
+        "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6",
+        "LPT7", "LPT8", "LPT9", "COM¹", "COM²", "COM³", "LPT¹", "LPT²", "LPT³",
+    ];
+    let stem = name.split('.').next().unwrap_or_default().trim_end_matches([' ', '.']);
+    let wrong = name.is_empty()
+        || name == "."
+        || name == ".."
+        || name.contains(['/', '\\'])
+        || name.chars().any(char::is_control)
+        || name.contains(['<', '>', ':', '"', '|', '?', '*'])
+        || name.ends_with(['.', ' '])
+        || DEVICES.iter().any(|d| d.eq_ignore_ascii_case(stem));
     if wrong { Err(format!("`{}` cannot be the name of a file in an archive", name.escape_debug())) } else { Ok(()) }
 }
 
@@ -1868,6 +1884,13 @@ mod tests {
             assert!(entry_name(wrong).unwrap_err().contains("cannot be the name of a file in an archive"), "{wrong:?}");
         }
         for fine in ["README.md", "demo.exe", "LICENSE-MIT", "..hidden", "a b"] {
+            entry_name(fine).unwrap();
+        }
+        // Windows unpacks them too: its rules for a file name apply.
+        for wrong in ["CON", "con.txt", "AUX.tar.gz", "COM1.log", "lpt9", "COM¹", "trailing.", "trailing ", "a:b", "a<b", "a>b", "a\"b", "a|b", "a?b", "a*b"] {
+            assert!(entry_name(wrong).unwrap_err().contains("cannot be the name of a file in an archive"), "{wrong:?}");
+        }
+        for fine in ["COM0", "LPT10", "console", "COM1foo", "foo.CON"] {
             entry_name(fine).unwrap();
         }
         let project = Project { name: "demo".into(), version: "1.0.0".into(), bins: strings(&["demo"]), ..Project::default() };
