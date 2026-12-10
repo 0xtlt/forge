@@ -596,7 +596,8 @@ impl<'tcx> FunctionCx<'_, '_, 'tcx> {
         // Keep x86 vector slots visible to promotion and copy propagation.
         // The backend aligns surviving slots inside a fixed frame on Win64
         // (for SEH), and realigns the frame on System V.
-        let native_slot = self.tcx.sess.target.arch == rustc_target::spec::Arch::X86_64 && align <= 4096;
+        let native_slot = self.tcx.sess.target.arch == rustc_target::spec::Arch::X86_64
+            && (align <= 4096 || (!self.tcx.sess.target.is_like_windows && align <= (1 << 29)));
         if align <= 16 || native_slot {
             let ss = self.bcx.func.create_stack_slot(size.max(1), align);
             Pointer::stack_slot(ss)

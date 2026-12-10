@@ -618,6 +618,51 @@ fn used_data_survives_text_wire_and_merge() {
 }
 
 #[test]
+fn compiler_used_and_data_aliases_survive_text_wire_merge_and_compaction() {
+    let source = concat!(
+        "data @__forge_alloc.0 local rodata align 1 = \"dup\"\n",
+        "data @__forge_alloc.1 local rodata align 1 = \"dup\"\n",
+        "data @impl_a local rodata align 8 = \"\\05\\00\\00\\00\\00\\00\\00\\00\"\n",
+        "data @keep_c local rodata align 1 = \"k\" compiler_used\n",
+        "data_alias @eii_sym weak @impl_a\n",
+    );
+    let m = parse_module(source).unwrap();
+    crate::verify::verify_module(&m).unwrap();
+    let keep_c = m.decls.data(m.decls.data_by_name("keep_c").unwrap());
+    assert!(keep_c.compiler_used && !keep_c.used && keep_c.is_root());
+    assert_eq!(m.decls.data_aliases.len(), 1);
+    assert_eq!(m.decls.data_aliases[0].name, "eii_sym");
+    assert_eq!(m.decls.data_aliases[0].linkage, crate::Linkage::Weak);
+
+    // Text and wire round-trips preserve both compiler_used and data_aliases.
+    let printed = module_to_string(&m);
+    assert!(printed.contains("compiler_used\n"), "{printed}");
+    assert!(printed.contains("data_alias @eii_sym weak @impl_a\n"), "{printed}");
+    assert_eq!(module_to_string(&parse_module(&printed).unwrap()), printed);
+    let wire = crate::sidecar::decode_wire_module(&crate::sidecar::encode_wire_module(&m).unwrap()).unwrap();
+    assert_eq!(module_to_string(&wire), printed);
+    assert!(crate::sidecar::encode_binary_module(&m).is_err());
+
+    // Constant compaction remaps data_alias targets.
+    let mut compacted = m.clone();
+    assert_eq!(crate::merge_identical_consts(&mut compacted), 1);
+    crate::verify::verify_module(&compacted).unwrap();
+    assert_eq!(compacted.decls.data(compacted.decls.data_aliases[0].target).name, "impl_a");
+
+    // Merging a strong alias supersedes a weak alias with the same name.
+    let strong = parse_module(concat!(
+        "data @impl_b local rodata align 8 = \"\\09\\00\\00\\00\\00\\00\\00\\00\"\n",
+        "data_alias @eii_sym export @impl_b\n",
+    ))
+    .unwrap();
+    let merged = crate::try_merge_modules(vec![m, strong]).unwrap();
+    crate::verify::verify_module(&merged).unwrap();
+    assert_eq!(merged.decls.data_aliases.len(), 1);
+    assert_eq!(merged.decls.data_aliases[0].linkage, crate::Linkage::Export);
+    assert_eq!(merged.decls.data(merged.decls.data_aliases[0].target).name, "impl_b");
+}
+
+#[test]
 fn wasm_simd_survives_text_wire_merge_and_cache_keys() {
     let source = "ptr32\nwasm_simd\nfunc @f() export {\nblock0:\n  return\n}\n";
     let m = parse_module(source).unwrap();

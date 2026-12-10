@@ -1339,18 +1339,20 @@ pub fn optimize_module_staged(m: &mut Module, level: OptLevel, after_inline: Opt
         } else {
             crate::early_clean_mask(level, decls.unwind && body.has_invoke(), false)
         };
-        let t0 = crate::options().time.then(Instant::now);
-        let sum = attrs.and_then(|a| crate::fnattr::summarize(&body, fid, decls, &|g| a.get(g)));
-        if let Some(t0) = t0 {
-            crate::FNATTR_NANOS[0].fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
-        }
-        if decls.unwind && attrs.is_some_and(|a| crate::fnattr::body_nounwind(&body, fid, decls, &|g| a.nounwind(g))) {
-            summaries.set_nounwind(fid);
-        }
-        if let Some(s) = sum {
-            summaries.set(fid, s);
-            if print_attrs {
-                eprintln!("fnattr {} no_write={} nocapture={:b} readonly={:b} null_tested={:b} hidden={}", body.name, s.no_write, s.nocapture, s.readonly, s.null_tested, unordered.contains(fid.index()));
+        if decls.func(fid).linkage != Linkage::Weak {
+            let t0 = crate::options().time.then(Instant::now);
+            let sum = attrs.and_then(|a| crate::fnattr::summarize(&body, fid, decls, &|g| a.get(g)));
+            if let Some(t0) = t0 {
+                crate::FNATTR_NANOS[0].fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            }
+            if decls.unwind && attrs.is_some_and(|a| crate::fnattr::body_nounwind(&body, fid, decls, &|g| a.nounwind(g))) {
+                summaries.set_nounwind(fid);
+            }
+            if let Some(s) = sum {
+                summaries.set(fid, s);
+                if print_attrs {
+                    eprintln!("fnattr {} no_write={} nocapture={:b} readonly={:b} null_tested={:b} hidden={}", body.name, s.no_write, s.nocapture, s.readonly, s.null_tested, unordered.contains(fid.index()));
+                }
             }
         }
         // Each site of a shared callee pays its unrolled copies; few-site limits were tuned on rolled bodies.
@@ -1874,7 +1876,7 @@ fn tiny_callees(m: &Module) -> Vec<Option<Function>> {
             let b = b.as_ref()?;
             let d = &m.decls.funcs[i];
             let entry = b.entry_block()?;
-            if d.inline == InlineHint::Never || b.sig.variadic_from.is_some() || b.sig != d.sig {
+            if d.inline == InlineHint::Never || d.linkage == Linkage::Weak || b.sig.variadic_from.is_some() || b.sig != d.sig {
                 return None;
             }
             // A call of these marks its block as cold.
@@ -2622,7 +2624,11 @@ fn target_features_compatible(
 }
 
 fn inline_body_eligible(d: &FuncDecl, body: &Function) -> bool {
-    d.inline != InlineHint::Never && body.sig.variadic_from.is_none() && body.sig == d.sig && body.entry_block().is_some()
+    d.inline != InlineHint::Never
+        && d.linkage != Linkage::Weak
+        && body.sig.variadic_from.is_none()
+        && body.sig == d.sig
+        && body.entry_block().is_some()
 }
 
 /// Whether the call `i` passes what `sig` takes and expects what it
@@ -5085,6 +5091,11 @@ fn reachable(m: &Module) -> (BitSet, BitSet) {
         if d.is_root() {
             live_d.insert(i);
             work_d.push(i);
+        }
+    }
+    for a in &m.decls.data_aliases {
+        if a.linkage != Linkage::Local && live_d.insert(a.target.index()) {
+            work_d.push(a.target.index());
         }
     }
     // Parallel pre-extraction of per-function symbol references when the module
@@ -9227,5 +9238,32 @@ block3:
         forge_ir::verify::verify_function(&work, Some(&m.decls)).unwrap();
         let actual = inline_cost(&work) - before;
         assert!(charged >= actual, "charged {charged} ({unrolled:?}), unroll added {actual}");
+    }
+
+    #[test]
+    fn weak_functions_are_not_inlined_and_data_alias_targets_stay_alive() {
+        let src = r#"
+data @impl_val local rodata align 8 = "\05\00\00\00\00\00\00\00"
+data_alias @eii_static weak @impl_val
+func @eii_default() -> i64 weak {
+block0:
+  v0 = iconst.i64 42
+  return v0
+}
+func @caller() -> i64 export {
+block0:
+  v0 = call @eii_default()
+  return v0
+}
+"#;
+        let mut m = parse_module(src).unwrap();
+        crate::optimize_module(&mut m, OptLevel::O2);
+        verify_module(&m).unwrap();
+        // Weak function must remain called out-of-line so a strong definition
+        // from another object can override it at link time.
+        assert!(calls(&m, "caller", "eii_default"), "weak callee must not be inlined:\n{m}");
+        // Local target of an exported/weak data alias must not be stripped.
+        assert!(m.decls.data_by_name("impl_val").is_some(), "data alias target was stripped:\n{m}");
+        assert_eq!(m.decls.data_aliases.len(), 1);
     }
 }

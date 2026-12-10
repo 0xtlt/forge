@@ -151,6 +151,11 @@ fn check_bounds(decls: &ModuleDecls, funcs: &[(FuncId, CompiledFunction)]) -> Re
             }
         }
     }
+    for alias in &decls.data_aliases {
+        if !data_ok(alias.target) {
+            return Err(ObjectError(format!("{}: data alias names an undeclared target", alias.name)));
+        }
+    }
     Ok(())
 }
 
