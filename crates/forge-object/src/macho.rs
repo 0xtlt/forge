@@ -338,7 +338,15 @@ pub(crate) fn write(
             scope,
             weak,
             section: SymbolSection::Undefined,
-            flags: SymbolFlags::None,
+            // `#[used]`: ld64 keeps an atom that nothing references under
+            // `-dead_strip` only when its symbol says so (LLVM sets the same
+            // bit). The symbol is a definition, so a weak one is a weak
+            // definition.
+            flags: if d.used {
+                SymbolFlags::MachO { n_desc: macho::N_NO_DEAD_STRIP | if weak { macho::N_WEAK_DEF } else { 0 } }
+            } else {
+                SymbolFlags::None
+            },
         });
         if let Some(k) = keys[i] {
             by_key.insert(k, i);
@@ -1481,6 +1489,33 @@ block0(v0: i64):
         let bytes = write(&triple, &m.decls, &[], &ObjectOptions::default()).unwrap();
         let obj = object::File::parse(&*bytes).unwrap();
         assert!(obj.symbols().any(|s| s.name() == Ok("l___forge_alloc.7")));
+    }
+
+    #[test]
+    fn used_statics_are_not_dead_stripped() {
+        let m = forge_ir::parse::parse_module(
+            r#"
+data @kept local rodata align 1 = "x" used
+data @weak_kept weak rodata align 1 = "w" used
+data @plain local rodata align 1 = "y"
+"#,
+        )
+        .unwrap();
+        let triple = Triple::parse("aarch64-apple-darwin").unwrap();
+        let bytes = write(&triple, &m.decls, &[], &ObjectOptions::default()).unwrap();
+        let obj = object::File::parse(&*bytes).unwrap();
+        let n_desc = |name: &str| match obj.symbols().find(|s| s.name() == Ok(name)).unwrap().flags() {
+            object::SymbolFlags::MachO { n_desc } => n_desc,
+            f => panic!("{f:?}"),
+        };
+        // `ld -dead_strip` keeps an atom only when its symbol says so, and a
+        // weak `#[used]` static keeps its weak definition bits too.
+        assert_ne!(n_desc("_kept") & macho::N_NO_DEAD_STRIP, 0);
+        assert_eq!(
+            n_desc("_weak_kept") & (macho::N_NO_DEAD_STRIP | macho::N_WEAK_DEF),
+            macho::N_NO_DEAD_STRIP | macho::N_WEAK_DEF
+        );
+        assert_eq!(n_desc("_plain") & macho::N_NO_DEAD_STRIP, 0);
     }
 
     // The names of the constants of a module with a path string, a
