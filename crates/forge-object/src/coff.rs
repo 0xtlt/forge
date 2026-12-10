@@ -259,7 +259,7 @@ pub(crate) fn write(
             size: 0,
             kind: SymbolKind::Text,
             scope: scope_of(d.linkage),
-            weak: false,
+            weak: d.linkage == Linkage::Weak,
             section: SymbolSection::Undefined,
             flags: SymbolFlags::None,
         });
@@ -1345,7 +1345,14 @@ mod tests {
         let bytes = write(&target, &m.decls, &funcs, &opts).unwrap();
         let obj = object::File::parse(&*bytes).unwrap();
         let location = |name| {
+            // A weak function is a weak external: its default symbol holds
+            // the body.
             let sym = obj.symbol_by_name(name).unwrap();
+            let sym = if sym.is_weak() {
+                obj.symbols().find(|s| s.name().unwrap_or("").starts_with(&format!(".weak.{name}"))).unwrap()
+            } else {
+                sym
+            };
             (sym.section_index().unwrap(), sym.address())
         };
         assert_eq!(location("first"), location("alias"));
@@ -1796,8 +1803,12 @@ block0(v0: i64):
                 } else {
                     assert_eq!(table, [size, 0, 1, 20, 0, 1], "{target}");
                 }
-                // The function's COMDAT holds its records.
-                let comdat = obj.comdats().find(|c| obj.symbol_by_index(c.symbol()).unwrap().name() == Ok(&name)).unwrap();
+                // The function's COMDAT holds its records (a weak function's
+                // is keyed by its weak default symbol).
+                let comdat = obj.comdats().find(|c| {
+                    let symbol = obj.symbol_by_index(c.symbol()).unwrap();
+                    symbol.name() == Ok(&name) || symbol.name().unwrap_or("").starts_with(&format!(".weak.{name}"))
+                }).unwrap();
                 assert!(comdat.sections().any(|s| s == sec.index()), "{target}: {name}");
                 procs.push((name, *kind, size, ty, cstr_at(body, 35).to_string()));
             }
@@ -2088,5 +2099,29 @@ block0(v0: i64):
         let hot_sym = obj.symbol_by_name("hot_fn").unwrap();
         let hot_sec = obj.section_by_index(hot_sym.section_index().unwrap()).unwrap();
         assert_eq!(hot_sec.name().unwrap(), ".text");
+    }
+
+    #[test]
+    fn weak_functions_stay_weak_externals() {
+        let mut m = forge_ir::Module::new();
+        let w = m.declare_func("weak_fn", Default::default(), Linkage::Weak);
+        let s = m.declare_func("strong_fn", Default::default(), Linkage::Export);
+        let body = |b: u8| CompiledFunction { code: vec![0xb8, b, 0, 0, 0, 0xc3], ..Default::default() };
+        let target = Triple::parse("x86_64-pc-windows-msvc").unwrap();
+        let bytes = write(&target, &m.decls, &[(w, body(1)), (s, body(2))], &ObjectOptions::default()).unwrap();
+        let obj = object::File::parse(&*bytes).unwrap();
+        // A weak definition is a weak external, not only a COMDAT: another
+        // object's strong definition must override it, or lld-link reports a
+        // duplicate symbol for the strong copy behind the COMDAT.
+        let weak = obj.symbol_by_name("weak_fn").unwrap();
+        assert!(weak.is_weak() && weak.section_index().is_none());
+        // Its default symbol holds the body in the function's COMDAT section.
+        let default = obj.symbols().find(|s| s.name().unwrap_or("").starts_with(".weak.weak_fn")).unwrap();
+        assert!(!default.is_weak());
+        let sec = default.section_index().unwrap();
+        assert_eq!(obj.section_by_index(sec).unwrap().data().unwrap(), &body(1).code[..]);
+        assert!(obj.comdats().any(|c| c.kind() == ComdatKind::Any && c.sections().any(|s| s == sec)));
+        // A strong definition keeps its ordinary symbol.
+        assert!(!obj.symbol_by_name("strong_fn").unwrap().is_weak());
     }
 }
