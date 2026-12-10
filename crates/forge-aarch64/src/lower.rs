@@ -169,6 +169,9 @@ pub struct LowerCtx {
     /// The stack-protector canary slot (`forge_codegen::stack_protect`):
     /// the frame layout puts it above every other slot.
     pub canary_slot: Option<u32>,
+    /// The indirect result (sret) pointer's vreg: AAPCS64 takes it in x8 and
+    /// returns it in x0.
+    pub sret: Option<Reg>,
     // scratch
     cur: Vec<MInst>,
     rev: Vec<MInst>,
@@ -378,6 +381,7 @@ impl<'a> Lower<'a> {
         c.pgo_ids.clear();
         c.outgoing_size = 0;
         c.has_calls = false;
+        c.sret = None;
         c.uses_incoming_stack = false;
         c.varargs_home = self.platform == Platform::Windows && f.sig.variadic_from.is_some()
             && f.layout_insts().any(|(_, i)| matches!(f.inst(i), InstData::VariadicStart));
@@ -2144,19 +2148,26 @@ impl<'a> Lower<'a> {
         let entry = f.entry_block().unwrap();
         let params = f.block_params(entry);
         let mut pi = 0;
-        for loc in abi.args.iter().copied() {
+        for (k, loc) in abi.args.iter().copied().enumerate() {
             let (slots, n): ([(ArgLoc, Value); 2], usize) = match loc {
                 ArgLoc::RegPair(a, b) => ([(ArgLoc::Reg(a), params[pi]), (ArgLoc::Reg(b), params[pi + 1])], 2),
                 ArgLoc::StackPair(off) => ([(ArgLoc::Stack(off), params[pi]), (ArgLoc::Stack(off + 8), params[pi + 1])], 2),
                 l => ([(l, params[pi]), (l, params[pi])], 1),
             };
             pi += n;
+            let is_sret = f.sig.params.get(k).is_some_and(|p| p.purpose == ArgPurpose::StructReturn);
             for &(l, p) in &slots[..n] {
-                if self.c.uses[p.index()] == 0 {
+                let used = self.c.uses[p.index()] > 0;
+                if !used && !is_sret {
                     continue;
                 }
                 let ty = self.ty(p);
+                // The pointer gets a register even when the body never names
+                // it: x0 returns it.
                 let rd = self.vreg(p);
+                if is_sret {
+                    self.c.sret = Some(rd);
+                }
                 match l {
                     ArgLoc::Reg(preg) if !is_fpr(preg) && ty.is_float() => {
                         self.emit(MInst::MovToFpu { sz: ops::fsize(ty), rd, rn: Reg::preg(preg) });
@@ -2253,6 +2264,25 @@ impl<'a> Lower<'a> {
                         moves.push((Reg::preg(p), r, ty));
                         uses.insert(p);
                     }
+                }
+                // AAPCS64 also returns the indirect result address in x0.
+                // The entry block is lowered before `lower_params` records
+                // the pointer, so a return in it finds the parameter itself.
+                let mut sret = self.c.sret;
+                if sret.is_none()
+                    && let Some(k) = f.sig.params.iter().position(|p| p.purpose == ArgPurpose::StructReturn)
+                    && let Some(entry) = f.entry_block()
+                {
+                    let pi: usize = f.sig.params[..k].iter().map(|p| if p.ty == Type::I128 { 2 } else { 1 }).sum();
+                    if let Some(&p) = f.block_params(entry).get(pi) {
+                        sret = Some(self.vreg(p));
+                    }
+                }
+                if let Some(s) = sret
+                    && !uses.contains(x(0))
+                {
+                    moves.push((Reg::preg(x(0)), s, Type::I64));
+                    uses.insert(x(0));
                 }
                 for (p, r, ty) in moves {
                     self.emit(copy_inst(ty, p, r));
@@ -2390,6 +2420,19 @@ impl<'a> Lower<'a> {
         let in_regs = |l: &ArgLoc| matches!(l, ArgLoc::Reg(_) | ArgLoc::RegPair(..));
         if abi.stack_size != 0 || !abi.args.iter().all(in_regs) || !abi.rets.iter().all(in_regs) {
             return None;
+        }
+        if f.sig.params.iter().any(|p| p.purpose == ArgPurpose::StructReturn) {
+            // The callee gets our indirect result pointer and returns it in
+            // x0: a tail call to one with none (or another pointer) would
+            // hand our caller the wrong address.
+            let at = |sig: &Signature| {
+                let k = sig.params.iter().position(|p| p.purpose == ArgPurpose::StructReturn)?;
+                Some(sig.params[..k].iter().map(|p| if p.ty == Type::I128 { 2 } else { 1 }).sum::<usize>())
+            };
+            let (own, theirs) = (at(&f.sig)?, at(sig)?);
+            if f.resolve(f.block_params(f.entry_block()?)[own]) != f.resolve(f.list(args)[theirs]) {
+                return None;
+            }
         }
         if self.c.has_stack_addr && forge_codegen::tail_call::stack_addr_escapes_to_tail_call(f, self.decls, block, call) {
             return None;
@@ -5424,4 +5467,49 @@ fn pow2_ctz_min() -> usize {
 fn pow2_switch_off() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *V.get_or_init(|| std::env::var_os("FORGE_NO_POW2_SWITCH").is_some())
+}
+
+#[cfg(test)]
+mod sret_tests {
+    use super::*;
+
+    fn lower(ir: &str) -> LowerCtx {
+        let m = forge_ir::parse::parse_module(ir).unwrap_or_else(|e| panic!("{e}\n{ir}"));
+        let (_, f) = m.defined_funcs().next().unwrap();
+        let mut c = LowerCtx::default();
+        let mut l = Lower { f, decls: &m.decls, c: &mut c, platform: Platform::Darwin, lse: false, crc: false, fp16: false, x18: false, cur_block: 0 };
+        l.run().unwrap();
+        c
+    }
+
+    /// The indirect result address goes back in x0 (AAPCS64), both for a
+    /// body that writes through the pointer and for one that never names
+    /// it (the pointer must still be kept and returned).
+    #[test]
+    fn the_sret_pointer_returns_in_x0() {
+        for ir in [
+            "func @fill(i64 sret, i64) export {\nblock0(p: i64, v: i64):\n  store v, p\n  return\n}\n",
+            "func @fill(i64 sret) export {\nblock0(p: i64):\n  return\n}\n",
+            "decl @other() import\nfunc @wrap(i64 sret) export {\nblock0(p: i64):\n  call @other()\n  return\n}\n",
+        ] {
+            let c = lower(ir);
+            let s = c.sret.expect("the sret pointer is tracked");
+            let mut before_ret = c.insts.iter().rev();
+            let info = before_ret
+                .find_map(|i| match *i {
+                    MInst::Ret { info } => Some(info),
+                    _ => None,
+                })
+                .expect("a return");
+            assert!(c.call_infos[info as usize].uses.contains(x(0)), "the return must read x0: {ir}");
+            // The last move before the return hands the pointer to x0.
+            let mov = before_ret
+                .find_map(|i| match *i {
+                    MInst::Mov { rd, rm } => Some((rd, rm)),
+                    _ => None,
+                })
+                .expect("a move");
+            assert_eq!(mov, (Reg::preg(x(0)), s), "{ir}");
+        }
+    }
 }
