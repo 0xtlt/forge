@@ -331,6 +331,17 @@ fn body_range(entry: &BinFuncEntry) -> io::Result<std::ops::Range<usize>> {
     Ok(start..end)
 }
 
+/// Bound the per-function body array a module decode allocates: one
+/// `Option<Function>` per declared function. A 256 MiB index can declare tens
+/// of millions of functions (a minimal `FuncDecl` is a few bytes), far more
+/// than the decode budget holds.
+fn check_body_slots(num_funcs: usize) -> io::Result<()> {
+    if num_funcs > crate::wire::MAX_DECODE_BYTES / std::mem::size_of::<Option<Function>>() {
+        return Err(invalid());
+    }
+    Ok(())
+}
+
 /// Decode and validate the index before any bodies are deserialized.
 pub fn decode_binary_index(payload: &[u8]) -> io::Result<(BinIndex, &[u8])> {
     let (len_bytes, rest) = payload.split_first_chunk::<4>().ok_or_else(invalid)?;
@@ -456,6 +467,7 @@ pub fn decode_indexed_module(mut index: BinIndex, bodies: &[u8], keep: Option<&[
     if keep.is_some_and(|keep| keep.len() != index.funcs.len()) {
         return Err(invalid());
     }
+    check_body_slots(index.decls.funcs.len())?;
     index.decls.rebuild_indices();
     let mut module_bodies: Vec<Option<Function>> = vec![None; index.decls.funcs.len()];
     for (i, entry) in index.funcs.iter().enumerate() {
@@ -819,9 +831,7 @@ pub fn decode_wire_indexed_module(
         return Err(invalid());
     }
     let num_funcs = index.decls.funcs.len();
-    if num_funcs > crate::wire::MAX_DECODE_BYTES / std::mem::size_of::<Option<Function>>() {
-        return Err(invalid());
-    }
+    check_body_slots(num_funcs)?;
     if rebuild_indices {
         index.decls.rebuild_indices();
     }
@@ -1013,6 +1023,35 @@ block0:
             addend: 0,
         }]);
         assert!(decode_binary_index(&encode_binary_module(&bad_decls).unwrap()).is_err());
+    }
+
+    #[test]
+    fn decoded_body_arrays_are_bounded_by_the_decode_budget() {
+        // One `Option<Function>` per declared function: a forge-lto 3 index
+        // may declare far more functions than it has bodies, so the count is
+        // bounded before the array is allocated (as the wire decoder does).
+        let limit = crate::wire::MAX_DECODE_BYTES / std::mem::size_of::<Option<Function>>();
+        assert!(check_body_slots(limit).is_ok());
+        assert!(check_body_slots(limit + 1).is_err());
+        let decl = crate::FuncDecl {
+            name: String::new(),
+            sig: crate::Signature::default(),
+            linkage: crate::Linkage::Import,
+            inline: crate::InlineHint::None,
+            cold: false,
+            noreturn: false,
+            nounwind: false,
+            drop_glue: false,
+            nocapture: 0,
+            wasm_import: None,
+            target_features: None,
+            align: 0,
+        };
+        let mut index = BinIndex { decls: ModuleDecls::default(), funcs: Vec::new() };
+        index.decls.funcs = vec![decl; limit + 1];
+        // Before the bound this allocated the whole body array and returned
+        // a module of empty bodies.
+        assert!(decode_indexed_module(index, &[], None).is_err());
     }
 
     #[test]
