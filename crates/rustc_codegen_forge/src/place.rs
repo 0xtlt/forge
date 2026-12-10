@@ -595,7 +595,9 @@ pub(crate) fn codegen_field<'tcx>(
 ) -> (Pointer, TyAndLayout<'tcx>) {
     let field_offset = layout.fields.offset(field.index());
     let field_layout = layout.field(&*fx, field.index());
-    if field_layout.is_sized() || matches!(field_layout.ty.kind(), ty::Slice(..) | ty::Str) {
+    // An alignment known here, or offset 0, which any alignment leaves alone
+    // (the field of a newtype of an extern type, whose alignment nobody knows).
+    if field_layout.is_sized() || matches!(field_layout.ty.kind(), ty::Slice(..) | ty::Str) || field_offset.bytes() == 0 {
         return (base.offset_i64(fx, field_offset.bytes() as i64), field_layout);
     }
     // Unsized tail (dyn Trait): align the offset dynamically.

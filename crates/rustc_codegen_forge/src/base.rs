@@ -424,11 +424,15 @@ pub(crate) struct FullyMonomorphizedLayoutCx<'tcx>(pub TyCtxt<'tcx>);
 impl<'tcx> LayoutOfHelpers<'tcx> for FullyMonomorphizedLayoutCx<'tcx> {
     #[inline]
     fn handle_layout_err(&self, err: LayoutError<'tcx>, span: Span, ty: Ty<'tcx>) -> ! {
-        if let LayoutError::SizeOverflow(_) | LayoutError::InvalidSimd { .. } | LayoutError::ReferencesError(_) = err {
-            self.0.sess.dcx().span_fatal(span, err.to_string())
+        let message = if let LayoutError::SizeOverflow(_) | LayoutError::InvalidSimd { .. } | LayoutError::ReferencesError(_) = err {
+            err.to_string()
         } else {
-            self.0.sess.dcx().span_fatal(span, format!("failed to get layout for `{}`: {}", ty, err))
-        }
+            format!("failed to get layout for `{}`: {}", ty, err)
+        };
+        // A layout no place in the source asked for (`layout_of`): rustc
+        // reports it with no place, where a dummy span is line 1, column 1
+        // of the crate to whoever reads the diagnostic as JSON.
+        if span.is_dummy() { self.0.sess.dcx().fatal(message) } else { self.0.sess.dcx().span_fatal(span, message) }
     }
 }
 
@@ -1491,6 +1495,20 @@ fn codegen_terminator_inner<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, bb_data: &'
             );
         }
         TerminatorKind::TailCall { func, args, fn_span } => {
+            // `become` of a `#[track_caller]` function gives it no caller
+            // to track: rustc's backends say so where they emit the call.
+            if let ty::FnDef(def_id, fn_args) = *fx.monomorphize(func.ty(fx.mir, fx.tcx)).kind()
+                && Instance::expect_resolve(fx.tcx, fx.typing_env(), def_id, fn_args.no_bound_vars().unwrap(), *fn_span).def.requires_caller_location(fx.tcx)
+                && let Some(hir_id) = source_info.scope.lint_root(&fx.mir.source_scopes)
+            {
+                fx.tcx.emit_node_lint(
+                    rustc_lint_defs::builtin::TAIL_CALL_TRACK_CALLER,
+                    hir_id,
+                    rustc_errors::DiagDecorator(|d| {
+                        d.primary_message("tail calling a function marked with `#[track_caller]` has no special effect").span(*fn_span);
+                    }),
+                );
+            }
             let source_info = mir::SourceInfo { span: *fn_span, ..source_info };
             // wasm32 has no tail call unless the feature gives it one, and
             // a call that keeps its caller's frame overflows the stack of a
@@ -2164,6 +2182,20 @@ pub(crate) fn size_and_align_of<'tcx>(
             let full_size = fx.bcx.band(add, neg);
             (full_size, full_align)
         }
+        // An extern type has neither: asking is a panic when the code runs, as with rustc.
+        ty::Foreign(_) => {
+            use rustc_middle::ty::print::{with_no_trimmed_paths, with_no_visible_paths};
+            let msg = with_no_visible_paths!(with_no_trimmed_paths!(format!(
+                "attempted to compute the size or alignment of extern type `{ty}`"
+            )));
+            codegen_panic_nounwind(fx, &msg, rustc_span::DUMMY_SP);
+            // The panic ended the block: what the caller makes of the answer is never run.
+            let unreachable = fx.bcx.create_block();
+            fx.bcx.switch_to_block(unreachable);
+            fx.bcx.seal_block(unreachable);
+            fx.bcx.set_cold(unreachable);
+            (fx.bcx.iconst(ptr, layout.size.bytes() as i64), fx.bcx.iconst(ptr, layout.align.bytes() as i64))
+        }
         _ => fx.tcx.dcx().fatal(format!("size_and_align_of for {ty} is not supported")),
     }
 }
@@ -2291,13 +2323,7 @@ fn codegen_inline_asm<'tcx>(
         && !options.contains(rustc_ast::InlineAsmOptions::MAY_UNWIND)
         && crate::asm::try_codegen_aarch64(fx, template, operands)
     {
-        match targets.first() {
-            Some(&t) => {
-                let b = fx.get_block(t);
-                fx.bcx.jump(b, &[]);
-            }
-            None => fx.bcx.trap(1),
-        }
+        leave_inline_asm(fx, operands, options, targets, None);
         return;
     }
     let mut text = String::new();
@@ -2350,13 +2376,7 @@ fn codegen_inline_asm<'tcx>(
         && code.contains("cpuid")
         && crate::simd::codegen_cpuid(fx, operands)
     {
-        match targets.first() {
-            Some(&t) => {
-                let b = fx.get_block(t);
-                fx.bcx.jump(b, &[]);
-            }
-            None => fx.bcx.trap(1),
-        }
+        leave_inline_asm(fx, operands, options, targets, None);
         return;
     }
     // Inline `asm!("xgetbv", ...)`: native `xgetbv` (`RawCall` kind 1),
@@ -2365,13 +2385,7 @@ fn codegen_inline_asm<'tcx>(
         && code == "xgetbv"
         && crate::simd::codegen_xgetbv(fx, operands)
     {
-        match targets.first() {
-            Some(&t) => {
-                let b = fx.get_block(t);
-                fx.bcx.jump(b, &[]);
-            }
-            None => fx.bcx.trap(1),
-        }
+        leave_inline_asm(fx, operands, options, targets, None);
         return;
     }
     // Any other form of raw `cpuid` detection: report zero so callers cannot
@@ -2381,14 +2395,8 @@ fn codegen_inline_asm<'tcx>(
     match code.as_str() {
         "" => {}
         // x86 hints and fences are the exact instruction when the assembler is at hand.
-        _ if hint && crate::asm::codegen_x86(fx, template, operands, options, span, false) => {
-            match targets.first() {
-                Some(&t) => {
-                    let b = fx.get_block(t);
-                    fx.bcx.jump(b, &[]);
-                }
-                None => fx.bcx.trap(1),
-            }
+        _ if hint && crate::asm::codegen_x86(fx, template, operands, options, span, false).is_some() => {
+            leave_inline_asm(fx, operands, options, targets, None);
             return;
         }
         "nop" | "yield" | "pause" => {}
@@ -2397,20 +2405,18 @@ fn codegen_inline_asm<'tcx>(
         }
         _ if no_features => {}
         // Other supported templates: in place on x86-64, else a wrapper for the system assembler.
-        _ if crate::asm::codegen_x86(fx, template, operands, options, span, true) || crate::asm::codegen_out_of_line(fx, template, operands, options) => {
-            match targets.first() {
-                Some(&t) => {
-                    let b = fx.get_block(t);
-                    fx.bcx.jump(b, &[]);
-                }
-                None => fx.bcx.trap(1),
-            }
+        _ => {
+            let emitted = crate::asm::codegen_x86(fx, template, operands, options, span, true)
+                .or_else(|| crate::asm::codegen_out_of_line(fx, template, operands, options));
+            let Some(emitted) = emitted else {
+                fx.tcx.dcx().span_fatal(
+                    span,
+                    format!("inline assembly is not supported by rustc_codegen_forge yet (template: `{}`)", text.trim()),
+                )
+            };
+            leave_inline_asm(fx, operands, options, targets, emitted.selector);
             return;
         }
-        _ => fx.tcx.dcx().span_fatal(
-            span,
-            format!("inline assembly is not supported by rustc_codegen_forge yet (template: `{}`)", text.trim()),
-        ),
     }
     for op in operands {
         match op {
@@ -2433,22 +2439,60 @@ fn codegen_inline_asm<'tcx>(
             InlineAsmOperand::In { value, .. } => {
                 codegen_operand(fx, value);
             }
+            // A template without an instruction jumps to no label.
             InlineAsmOperand::Out { place: None, .. }
             | InlineAsmOperand::InOut { out_place: None, .. }
             | InlineAsmOperand::Const { .. }
             | InlineAsmOperand::SymFn { .. }
-            | InlineAsmOperand::SymStatic { .. } => {}
-            InlineAsmOperand::Out { place: Some(_), .. } | InlineAsmOperand::Label { .. } => fx.tcx.dcx().span_fatal(
+            | InlineAsmOperand::SymStatic { .. }
+            | InlineAsmOperand::Label { .. } => {}
+            InlineAsmOperand::Out { place: Some(_), .. } => fx.tcx.dcx().span_fatal(
                 span,
-                "inline assembly with outputs or labels is not supported by rustc_codegen_forge yet",
+                "inline assembly with outputs and no instruction is not supported by rustc_codegen_forge yet",
             ),
         }
     }
-    match targets.first() {
-        Some(&t) => {
+    leave_inline_asm(fx, operands, options, targets, None);
+}
+
+/// Ends the block of an `asm!`: where its code jumped to when it has `label`
+/// operands and `selector` says which one (`asm::Emitted`), else its
+/// destination. Falling through a `noreturn` block is undefined: a trap.
+fn leave_inline_asm<'tcx>(
+    fx: &mut FunctionCx<'_, '_, 'tcx>,
+    operands: &[InlineAsmOperand<'tcx>],
+    options: rustc_ast::InlineAsmOptions,
+    targets: &[BasicBlock],
+    selector: Option<Value>,
+) {
+    // With `noreturn` every target is a label's.
+    let destination = if options.contains(rustc_ast::InlineAsmOptions::NORETURN) { None } else { targets.first() };
+    let labels: Vec<(u64, Block)> = operands
+        .iter()
+        .filter_map(|op| match op {
+            InlineAsmOperand::Label { target_index } => Some(fx.get_block(targets[*target_index])),
+            _ => None,
+        })
+        .zip(1..)
+        .map(|(block, k)| (k, block))
+        .collect();
+    match (selector, destination) {
+        (Some(selector), Some(&t)) if !labels.is_empty() => {
+            let fallthrough = fx.get_block(t);
+            fx.bcx.switch(selector, &labels, fallthrough);
+        }
+        (Some(selector), None) if !labels.is_empty() => {
+            let fallthrough = fx.bcx.create_block();
+            fx.bcx.switch(selector, &labels, fallthrough);
+            fx.bcx.switch_to_block(fallthrough);
+            fx.bcx.seal_block(fallthrough);
+            fx.bcx.set_cold(fallthrough);
+            fx.bcx.trap(1);
+        }
+        (_, Some(&t)) => {
             let b = fx.get_block(t);
             fx.bcx.jump(b, &[]);
         }
-        None => fx.bcx.trap(1),
+        (_, None) => fx.bcx.trap(1),
     }
 }

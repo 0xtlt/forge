@@ -35,6 +35,7 @@ extern crate rustc_errors;
 extern crate rustc_fs_util;
 extern crate rustc_hir;
 extern crate rustc_index;
+extern crate rustc_lint_defs;
 extern crate rustc_metadata;
 extern crate rustc_middle;
 extern crate rustc_session;
@@ -217,6 +218,12 @@ impl CodegenBackend for ForgeCodegenBackend {
     }
 
     fn target_config(&self, sess: &InitSession) -> TargetConfig {
+        // rustc's checks of `-Ctarget-feature` (a name without `+` or `-`,
+        // unknown, unstable and forbidden names, features that go
+        // together) come with the function its backends compute the
+        // enabled features with. Forge answers with the features it
+        // implements, below, and keeps the checks.
+        let _ = rustc_codegen_ssa::target_features::internal_target_features::<1>(sess, |feature| std::iter::once(feature).collect(), |_| false);
         let target_features = match sess.target.arch {
             Arch::AArch64 => match &sess.target.os {
                 Os::MacOs => vec![sym::neon, sym::aes, sym::sha2, sym::sha3, Symbol::intern("fp-armv8"), Symbol::intern("fp16"), Symbol::intern("lse")],
@@ -1788,6 +1795,243 @@ fn main() {{
             dir.join(format!("{stem}.exe"))
         } else {
             dir.join(stem)
+        }
+    }
+
+    /// rustc's `tests/ui/limits/vtable.rs`: the type is too big where no
+    /// place in the source names it, and the error says so without one.
+    #[test]
+    fn layout_error_nothing_in_the_source_asked_for_has_no_span() {
+        let Some(plugin) = find_plugin_for_tests() else {
+            return;
+        };
+        let dir = test_temp_dir("limits-vtable");
+        let rs = dir.0.join("vtable.rs");
+        std::fs::write(
+            &rs,
+            "pub trait Trait {}\nimpl<T> Trait for T {}\npub fn foo(x: &[u8; usize::MAX]) -> &dyn Trait {\n    x as &dyn Trait\n}\n",
+        )
+        .unwrap();
+        let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+        let out = std::process::Command::new(&rustc)
+            .arg(format!("-Zcodegen-backend={}", plugin.display()))
+            .args(["--crate-type=lib", "--emit=mir", "-Cdebuginfo=0", "--error-format=json", "--out-dir"])
+            .arg(&dir.0)
+            .arg(&rs)
+            .output()
+            .unwrap();
+        assert!(!out.status.success(), "expected compilation error");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let error = stderr
+            .lines()
+            .find(|l| l.contains("\"message\":\"values of the type `[u8; usize::MAX]` are too big for the target architecture\""))
+            .unwrap_or_else(|| panic!("{stderr}"));
+        assert!(error.contains("\"spans\":[]"), "{error}");
+    }
+
+    /// rustc's `tests/ui/layout/size-of-val-raw-too-big-64.rs`: the call that
+    /// needs the layout is where the error is.
+    #[test]
+    fn layout_error_of_size_of_val_points_at_the_call() {
+        let Some(plugin) = find_plugin_for_tests() else {
+            return;
+        };
+        let dir = test_temp_dir("size-of-val-too-big");
+        let rs = dir.0.join("too_big.rs");
+        std::fs::write(
+            &rs,
+            "#![feature(core_intrinsics)]\n#![allow(internal_features)]\n#[repr(C)]\npub struct Example([u8; isize::MAX as usize], [u16]);\npub fn check(x: *const Example) -> usize {\n    unsafe { std::intrinsics::size_of_val(x) }\n}\n",
+        )
+        .unwrap();
+        let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+        let out = std::process::Command::new(&rustc)
+            .arg(format!("-Zcodegen-backend={}", plugin.display()))
+            .args(["--crate-type=lib", "-Cdebuginfo=0", "--error-format=json", "--out-dir"])
+            .arg(&dir.0)
+            .arg(&rs)
+            .output()
+            .unwrap();
+        assert!(!out.status.success(), "expected compilation error");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let error = stderr.lines().find(|l| l.contains("are too big for the target architecture\",")).unwrap_or_else(|| panic!("{stderr}"));
+        assert!(error.contains("\"line_start\":6,\"line_end\":6,\"column_start\":14,\"column_end\":45,\"is_primary\":true"), "{error}");
+    }
+
+    /// rustc's `tests/ui/extern/extern-types-field-offset.rs`: the offset of
+    /// a field after an extern type needs an alignment nobody knows, which
+    /// is a panic when the code runs, not an error when it is compiled.
+    #[test]
+    fn size_of_an_extern_type_panics_at_run_time() {
+        let Some(plugin) = find_plugin_for_tests() else {
+            return;
+        };
+        let dir = test_temp_dir("extern-type-offset");
+        let rs = dir.0.join("offset.rs");
+        std::fs::write(
+            &rs,
+            r#"#![feature(extern_types)]
+extern "C" {
+    type Opaque;
+}
+struct Newtype(Opaque);
+struct S {
+    i: i32,
+    j: i32,
+    a: Newtype,
+}
+fn main() {
+    let buf = [7i32; 4];
+    let x: &Newtype = unsafe { &*(&buf as *const _ as *const Newtype) };
+    std::hint::black_box(&x.0);
+    let x: &S = unsafe { &*(&buf as *const _ as *const S) };
+    assert_eq!(*std::hint::black_box(&x.i) + *std::hint::black_box(&x.j), 14);
+    eprintln!("sized fields read");
+    if std::env::args().count() > 1 {
+        std::hint::black_box(&x.a);
+    }
+}
+"#,
+        )
+        .unwrap();
+        let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+        for opt in ["0", "3"] {
+            let bin = exe_path(&dir.0, &format!("offset-{opt}"));
+            let out = std::process::Command::new(&rustc)
+                .arg(format!("-Zcodegen-backend={}", plugin.display()))
+                .arg(format!("-Copt-level={opt}"))
+                .arg(&rs)
+                .arg("-o")
+                .arg(&bin)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "rustc -O{opt} failed:\n{}", String::from_utf8_lossy(&out.stderr));
+            let run = std::process::Command::new(&bin).output().unwrap();
+            assert!(run.status.success(), "-O{opt}: {}", String::from_utf8_lossy(&run.stderr));
+            let run = std::process::Command::new(&bin).arg("unsized").env("RUST_BACKTRACE", "0").output().unwrap();
+            let stderr = String::from_utf8_lossy(&run.stderr);
+            assert!(!run.status.success(), "-O{opt}: {stderr}");
+            assert!(stderr.contains("sized fields read\n"), "-O{opt}: {stderr}");
+            assert!(stderr.contains("attempted to compute the size or alignment of extern type `Opaque`"), "-O{opt}: {stderr}");
+        }
+    }
+
+    /// rustc's `tests/ui/linkage-attr/linkage-attr-does-not-panic-llvm-issue-33992.rs`:
+    /// `linkonce` statics are definitions, as `linkonce` functions are.
+    #[cfg(unix)]
+    #[test]
+    fn linkonce_statics_are_weak_definitions() {
+        let Some(plugin) = find_plugin_for_tests() else {
+            return;
+        };
+        let dir = test_temp_dir("linkonce-static");
+        let rs = dir.0.join("linkonce.rs");
+        let bin = exe_path(&dir.0, "linkonce");
+        std::fs::write(
+            &rs,
+            r#"#![feature(linkage)]
+#[linkage = "linkonce"]
+pub static ONCE: u32 = 4;
+#[linkage = "linkonce_odr"]
+pub static ONCE_ODR: u32 = 5;
+#[linkage = "weak"]
+pub static WEAK: u32 = 7;
+#[linkage = "weak_odr"]
+pub static WEAK_ODR: u32 = 8;
+fn main() {
+    let all = [&ONCE, &ONCE_ODR, &WEAK, &WEAK_ODR].map(|v| *std::hint::black_box(v));
+    assert_eq!(all, [4, 5, 7, 8]);
+}
+"#,
+        )
+        .unwrap();
+        let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+        let out = std::process::Command::new(&rustc).arg(format!("-Zcodegen-backend={}", plugin.display())).arg(&rs).arg("-o").arg(&bin).output().unwrap();
+        assert!(out.status.success(), "rustc failed:\n{}", String::from_utf8_lossy(&out.stderr));
+        let run = std::process::Command::new(&bin).output().unwrap();
+        assert!(run.status.success(), "{}", String::from_utf8_lossy(&run.stderr));
+    }
+
+    /// rustc's `tests/ui/explicit-tail-calls/callee_is_track_caller.rs`: the
+    /// warning comes from the backend, where the call is emitted.
+    #[test]
+    fn tail_call_of_a_track_caller_function_is_a_warning() {
+        let Some(plugin) = find_plugin_for_tests() else {
+            return;
+        };
+        let dir = test_temp_dir("tail-call-track-caller");
+        let rs = dir.0.join("become.rs");
+        let bin = exe_path(&dir.0, "become");
+        std::fs::write(
+            &rs,
+            "#![expect(incomplete_features)]\n#![feature(explicit_tail_calls)]\nfn a(x: u32) -> u32 {\n    become b(x);\n}\n#[track_caller]\nfn b(x: u32) -> u32 {\n    x + 42\n}\nfn c(x: u32) -> u32 {\n    become a(x);\n}\nfn main() {\n    assert_eq!(c(12), 54);\n}\n",
+        )
+        .unwrap();
+        let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+        let out = std::process::Command::new(&rustc)
+            .arg(format!("-Zcodegen-backend={}", plugin.display()))
+            .arg("-Zdeduplicate-diagnostics=no")
+            .arg(&rs)
+            .arg("-o")
+            .arg(&bin)
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{stderr}");
+        assert_eq!(stderr.matches("warning: tail calling a function marked with `#[track_caller]` has no special effect").count(), 1, "{stderr}");
+        assert!(stderr.contains("become.rs:4:12") && stderr.contains("`#[warn(tail_call_track_caller)]` on by default"), "{stderr}");
+        assert!(std::process::Command::new(&bin).status().unwrap().success());
+    }
+
+    /// rustc's `tests/ui/target-feature/missing-plusminus.rs`: the checks of
+    /// `-Ctarget-feature` rustc's own backends make.
+    #[test]
+    fn target_feature_flag_without_a_sign_is_a_warning() {
+        let Some(plugin) = find_plugin_for_tests() else {
+            return;
+        };
+        let dir = test_temp_dir("target-feature-flag");
+        let rs = dir.0.join("lib.rs");
+        std::fs::write(&rs, "pub fn f() {}\n").unwrap();
+        let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+        let out = std::process::Command::new(&rustc)
+            .arg(format!("-Zcodegen-backend={}", plugin.display()))
+            .args(["--crate-type=rlib", "-Ctarget-feature=banana", "-Zdeduplicate-diagnostics=no", "--out-dir"])
+            .arg(&dir.0)
+            .arg(&rs)
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{stderr}");
+        assert_eq!(stderr.matches("warning: ignoring feature with missing prefix in `-Ctarget-feature`: `banana`").count(), 1, "{stderr}");
+        assert!(stderr.contains("warning: 1 warning emitted"), "{stderr}");
+    }
+
+    /// `tests/rust/inline_asm_goto.rs` (`label` operands, and `sym` and
+    /// `const` operands that name a symbol) prints what it prints with LLVM.
+    #[cfg(all(unix, any(target_arch = "x86_64", target_arch = "aarch64")))]
+    #[test]
+    fn asm_label_and_symbol_operands_match_llvm_end_to_end() {
+        let Some(plugin) = find_plugin_for_tests() else {
+            return;
+        };
+        let dir = test_temp_dir("asm-goto");
+        let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/rust/inline_asm_goto.rs");
+        let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+        let run = |name: &str, flags: &[String]| {
+            let bin = exe_path(&dir.0, name);
+            let out = std::process::Command::new(&rustc).args(flags).arg(&source).arg("-o").arg(&bin).output().unwrap();
+            assert!(out.status.success(), "rustc {flags:?} failed:\n{}", String::from_utf8_lossy(&out.stderr));
+            let out = std::process::Command::new(&bin).output().unwrap();
+            assert!(out.status.success(), "{name} failed: {:?}\n{}", out.status, String::from_utf8_lossy(&out.stderr));
+            String::from_utf8(out.stdout).unwrap()
+        };
+        let llvm = run("llvm", &["-Copt-level=2".into()]);
+        for line in ["jump true false", "sign -5 -1 -1 10", "every_register 6 2013", "calls [111, 222, 333]", "addresses [true, true, true, true] quoted 0x510751"] {
+            assert!(llvm.lines().any(|l| l == line), "missing `{line}`:\n{llvm}");
+        }
+        for opt in ["0", "3"] {
+            let forge = run(&format!("forge-{opt}"), &[format!("-Zcodegen-backend={}", plugin.display()), format!("-Copt-level={opt}")]);
+            assert_eq!(forge, llvm, "-Copt-level={opt}");
         }
     }
 

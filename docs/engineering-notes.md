@@ -2538,6 +2538,44 @@ read rsp, rbp (any width) or a rip-relative address without a symbol
 in the wrapper it would read the wrapper's frame. `tests/run_inline_asm.sh`
 and `crates/forge-x86_64/tests/inline_asm.rs` run these cases.
 
+### `label` operands, and operands that name a symbol
+
+A block with `label` operands (asm goto) ends in one of several places,
+and the backend has no instruction with more than one way out. The plugin
+turns the choice into a value (`exit_stubs` in
+`crates/rustc_codegen_forge/src/asm.rs`): after the template come one stub
+per `label` operand and one for falling through, each recording its number
+(0 for falling through, `k` for the `k`-th `label` operand) before all of
+them meet at the end of the code. The template names the stubs
+(`.Lforge_asm_exit_<k>`, `Lforge_asm_exit_<k>` on Mach-O: labels the
+assembler keeps to itself). The block is then code with one way in and one
+way out, as any other, plus one more result; the function `switch`es on it
+to the blocks of the labels once the outputs are written, so an output is
+set on every way out, as rustc defines it.
+
+| Where the block is | Where the number is recorded |
+|---|---|
+| x86-64, in place | a general register no operand uses, declared as one more `oq<n>` output |
+| x86-64, wrapper | a slot of the wrapper's frame (the code may use every register), returned in rax |
+| aarch64, wrapper | x0, saved first, then a slot of the wrapper's frame, returned in x0 |
+
+In place, the block goes out of line when its operands leave no general
+register. A wrapper adds the hash of its name to its labels: the wrappers
+of a crate are assembled in one file. A template without an instruction
+has nothing to jump with, and falls through. `options(noreturn)` leaves
+only the labels: falling through is a trap.
+
+`sym` operands name what a pointer to the item would call (the shim of a
+`#[track_caller]` function), a thread-local `static` under its own name on
+ELF (the template applies the relocations of its thread-local model; on
+x86-64 such a block is out of line), and are written quoted, as LLVM
+prints them, when the name has characters outside `[0-9A-Za-z_$.]`
+(`exit@GLIBC_2.2.5`, any `#[export_name]`). A `const` operand that is an
+address (`asm_const_ptr`) is written `symbol+offset` when it points into a
+`static` or to a function, and is a compile error when it points into a
+constant without a name, whose data each codegen unit names for itself.
+`tests/rust/inline_asm_goto.rs` runs all of these against LLVM.
+
 ## Not supported yet
 
 * Rust panic unwinding on Windows ARM64 MSVC. Foreign
@@ -2547,7 +2585,7 @@ and `crates/forge-x86_64/tests/inline_asm.rs` run these cases.
   fast-math), strided or early-exit loops. Only the common
   `llvm.aarch64.neon.*` intrinsic families are supported; 32-byte and
   larger SIMD types are emulated lane by lane.
-* Inline assembly with `label` operands, and register classes outside
+* Inline assembly with register classes outside
   aarch64 general/vector registers or x86-64 general/XMM registers.
   x86-64 templates run in place (see "Inline assembly on x86-64"), with an
   assembled SysV wrapper as the fallback. Explicit x86 high-byte register
