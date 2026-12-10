@@ -391,6 +391,33 @@ pub(crate) fn write(
         data_place[i] = Some((sec, off));
     }
 
+    // Data symbol aliases (e.g. externally implementable statics).
+    for alias in &decls.data_aliases {
+        let target_idx = dcanon[alias.target.index()] as usize;
+        let Some((sec, off)) = data_place[target_idx] else {
+            return err(format!(
+                "data alias `{}` targets undefined data `{}`",
+                alias.name, decls.datas[target_idx].name
+            ));
+        };
+        let raw_name = crate::parse_symbol_name(&alias.name).0;
+        let sym = obj.add_symbol(Symbol {
+            name: raw_name.as_bytes().to_vec(),
+            value: off,
+            size: 0,
+            kind: SymbolKind::Data,
+            scope: scope_of(alias.linkage),
+            weak: alias.linkage == Linkage::Weak,
+            section: SymbolSection::Section(sec),
+            flags: SymbolFlags::None,
+        });
+        if let Some(import_id) = decls.data_by_name(&alias.name)
+            && !decls.datas[import_id.index()].linkage.is_definition()
+        {
+            syms.datas[import_id.index()] = Some(sym);
+        }
+    }
+
     // Code relocations.
     for (k, (id, cf)) in funcs.iter().enumerate() {
         if fcanon[k] != k as u32 { continue; }

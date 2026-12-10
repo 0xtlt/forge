@@ -207,6 +207,7 @@ fn crate_private<'tcx>(tcx: TyCtxt<'tcx>, instance: rustc_middle::ty::Instance<'
     // ones: `contains_extern_indicator` sees it, and `#[export_name]`, in both.
     !(attrs.contains_extern_indicator()
         || attrs.flags.intersects(CodegenFnAttrFlags::USED_COMPILER | CodegenFnAttrFlags::USED_LINKER)
+        || !attrs.foreign_item_symbol_aliases.is_empty()
         || attrs.linkage.is_some()
         || tcx.is_entrypoint(def_id))
 }
@@ -390,6 +391,7 @@ fn codegen_cgu(tcx: TyCtxt<'_>, cgu_name: Symbol) -> ForgeModule {
     let mut lto_private: Vec<String> = Vec::new();
     let lto = lto_role(tcx);
     let mut is_naked: Vec<bool> = vec![false; mono_items.len()];
+    let mut fn_aliases: Vec<(forge_ir::FuncId, forge_ir::FuncId)> = Vec::new();
 
     // Declare all functions of this CGU with their final linkage first so
     // calls between them are direct and local.
@@ -397,24 +399,44 @@ fn codegen_cgu(tcx: TyCtxt<'_>, cgu_name: Symbol) -> ForgeModule {
         if let MonoItem::Fn(instance) = item {
             let attrs = tcx.codegen_instance_attrs(instance.def);
             // A naked function is defined by the module's assembly.
-            if attrs.flags.contains(CodegenFnAttrFlags::NAKED) {
+            let id = if attrs.flags.contains(CodegenFnAttrFlags::NAKED) {
                 is_naked[idx] = true;
-                mcx.declare_instance_with_attrs(instance, crate::backend::ir::Linkage::Import, &attrs);
-                continue;
-            }
-            let linkage = linkage_for(data.linkage, data.visibility, is_compiler_builtins);
-            let id = mcx.declare_instance_with_attrs(instance, linkage, &attrs);
-            if data.linkage == RLinkage::External && !is_compiler_builtins
-                && (data.visibility == Visibility::Hidden || !matches!(lto, crate::lto::Role::None))
-                && crate_private(tcx, instance)
-            {
-                let name = &mcx.module.decls.func(id).name;
-                if data.visibility == Visibility::Hidden {
-                    private.push(name.clone());
+                mcx.declare_instance_with_attrs(instance, crate::backend::ir::Linkage::Import, &attrs)
+            } else {
+                let linkage = linkage_for(data.linkage, data.visibility, is_compiler_builtins);
+                let id = mcx.declare_instance_with_attrs(instance, linkage, &attrs);
+                if data.linkage == RLinkage::External && !is_compiler_builtins
+                    && (data.visibility == Visibility::Hidden || !matches!(lto, crate::lto::Role::None))
+                    && crate_private(tcx, instance)
+                {
+                    let name = &mcx.module.decls.func(id).name;
+                    if data.visibility == Visibility::Hidden {
+                        private.push(name.clone());
+                    }
+                    if !matches!(lto, crate::lto::Role::None) {
+                        lto_private.push(name.clone());
+                    }
                 }
-                if !matches!(lto, crate::lto::Role::None) {
-                    lto_private.push(name.clone());
+                id
+            };
+            // Declare externally implementable item (EII) function aliases.
+            for &(alias_def_id, alias_linkage, alias_vis) in &attrs.foreign_item_symbol_aliases {
+                let alias_instance = rustc_middle::ty::Instance::mono(tcx, alias_def_id);
+                let alias_name = crate::instance_symbol_name(tcx, alias_instance);
+                if alias_name == mcx.module.decls.func(id).name {
+                    continue;
                 }
+                let alias_ir_linkage = linkage_for(alias_linkage, alias_vis, is_compiler_builtins);
+                let aliasee = mcx.module.decls.func(id).clone();
+                let alias_id = mcx.module.declare_func(alias_name, aliasee.sig, alias_ir_linkage);
+                let alias_decl = &mut mcx.module.decls.funcs[alias_id.index()];
+                alias_decl.cold = aliasee.cold;
+                alias_decl.noreturn = aliasee.noreturn;
+                alias_decl.nounwind = aliasee.nounwind;
+                alias_decl.target_features = aliasee.target_features;
+                alias_decl.align = aliasee.align;
+                mcx.instances.insert(alias_instance, alias_id);
+                fn_aliases.push((alias_id, id));
             }
         }
     }
@@ -450,6 +472,9 @@ fn codegen_cgu(tcx: TyCtxt<'_>, cgu_name: Symbol) -> ForgeModule {
             }
             MonoItem::GlobalAsm(item_id) => crate::asm::codegen_global_asm(&mut mcx, item_id),
         }
+    }
+    for (alias_id, aliasee_id) in fn_aliases {
+        crate::shims::codegen_fn_alias(&mut mcx, alias_id, aliasee_id);
     }
     crate::shims::maybe_create_entry_wrapper(&mut mcx, cgu.is_primary());
     mcx.finalize_constants();
@@ -761,6 +786,7 @@ fn whole_program(module: &mut ForgeModule, name: &str, cache: &mut Option<(PathB
             let decls = &module.module.decls;
             let mut own = decls.funcs.iter().map(|d| d.name.as_str())
                 .chain(decls.datas.iter().map(|d| d.name.as_str()))
+                .chain(decls.data_aliases.iter().map(|a| a.name.as_str()))
                 .chain(module.asm_syms.iter().map(String::as_str))
                 .chain(exports.iter().flat_map(|e| e.names()).map(String::as_str));
             let (loaded, actual_key) = match crate::lto::take_or_read(&paths, &mut own) {

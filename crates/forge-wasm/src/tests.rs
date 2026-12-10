@@ -2068,6 +2068,107 @@ block0(base: i32, a: i32, b: i32):
   store w, base+2147483646
   return
 }
+func @pack_shifted_halves(i32, i32, i32, i32) export {
+block0(p: i32, a: i32, b: i32, n: i32):
+  s = iconst.i64 32
+  la = ishl a, n
+  lb = ishl b, n
+  a64 = uext.i64 la
+  b64 = uext.i64 lb
+  bhi = ishl b64, s
+  w = bor a64, bhi
+  store w, p
+  return
+}
+func @pack_stored_twice(i32, i32, i32) export {
+block0(p: i32, a: i32, n: i32):
+  la = ishl a, n
+  lb = ushr a, n
+  s = iconst.i64 32
+  a64 = uext.i64 la
+  b64 = uext.i64 lb
+  bhi = ishl b64, s
+  w = bor a64, bhi
+  store w, p
+  one = iconst.i32 1
+  store one, p+16
+  store w, p+8
+  return
+}
+func @pack_stored_in_a_branch(i32, i32, i32, i32) export {
+block0(p: i32, a: i32, n: i32, c: i32):
+  la = ishl a, n
+  lb = ushr a, n
+  s = iconst.i64 32
+  a64 = uext.i64 la
+  b64 = uext.i64 lb
+  bhi = ishl b64, s
+  w = bor a64, bhi
+  brif c, block1, block2
+block1:
+  store w, p
+  return
+block2:
+  store w, p+8
+  return
+}
+func @pack_halves_read_in_a_branch(i32, i32, i32, i32) -> i32 export {
+block0(p: i32, a: i32, n: i32, c: i32):
+  s = iconst.i64 32
+  la = ishl a, n
+  lb = ushr a, n
+  a64 = uext.i64 la
+  b64 = uext.i64 lb
+  bhi = ishl b64, s
+  w = bor a64, bhi
+  store w, p
+  brif c, block1, block2
+block1:
+  lo = trunc.i32 w
+  return lo
+block2:
+  t = ushr w, s
+  hi = trunc.i32 t
+  return hi
+}
+func @pack_in_a_loop(i32, i32, i32) export {
+block0(p: i32, a: i32, n: i32):
+  zero = iconst.i32 0
+  jump block1(zero)
+block1(i: i32):
+  s = iconst.i64 32
+  la = ishl a, i
+  lb = iadd a, i
+  a64 = uext.i64 la
+  b64 = uext.i64 lb
+  bhi = ishl b64, s
+  w = bor a64, bhi
+  eight = iconst.i32 8
+  off = imul i, eight
+  q = iadd p, off
+  store w, q
+  one = iconst.i32 1
+  i2 = iadd i, one
+  done = icmp eq i2, n
+  brif done, block2, block1(i2)
+block2:
+  return
+}
+func @pack_shifted_lanes(i32, i32, i32) export {
+block0(p: i32, q: i32, n: i32):
+  v = load.v128 p
+  a = extractlane.i32x4 v, 0
+  b = extractlane.i32x4 v, 1
+  la = ishl a, n
+  lb = sshr b, n
+  s = iconst.i64 32
+  a64 = uext.i64 la
+  b64 = uext.i64 lb
+  bhi = ishl b64, s
+  w = bor a64, bhi
+  store w, q
+  return
+}
 "#;
     run_in_node("defer_and_pack_soundness", ir, r#"
         const p = 1024 * 60;
@@ -2087,6 +2188,41 @@ block0(base: i32, a: i32, b: i32):
         e.pack_large_offset(base, 0x12345678, 0x9abcdef0 | 0);
         assert.equal(memory.getUint32(p, true), 0x12345678);
         assert.equal(memory.getUint32(p + 4, true), 0x9abcdef0);
+
+        e.pack_shifted_halves(p, -2, 1, 3);
+        assert.equal(memory.getInt32(p, true), -16);
+        assert.equal(memory.getInt32(p + 4, true), 8);
+
+        e.pack_stored_twice(p, -2, 3);
+        for (const o of [0, 8]) {
+            assert.equal(memory.getInt32(p + o, true), -16);
+            assert.equal(memory.getInt32(p + o + 4, true), 0x1fffffff);
+        }
+
+        for (const c of [1, 0]) {
+            const at = c ? p : p + 8;
+            memory.setBigInt64(at, 0n, true);
+            e.pack_stored_in_a_branch(p, -2, 3, c);
+            assert.equal(memory.getInt32(at, true), -16);
+            assert.equal(memory.getInt32(at + 4, true), 0x1fffffff);
+        }
+
+        assert.equal(e.pack_halves_read_in_a_branch(p, 0x81, 4, 1), 0x810);
+        assert.equal(e.pack_halves_read_in_a_branch(p, 0x81, 4, 0), 0x8);
+        assert.equal(memory.getInt32(p, true), 0x810);
+        assert.equal(memory.getInt32(p + 4, true), 0x8);
+
+        e.pack_in_a_loop(p, 3, 3);
+        for (let i = 0; i < 3; i++) {
+            assert.equal(memory.getInt32(p + 8 * i, true), 3 << i);
+            assert.equal(memory.getInt32(p + 8 * i + 4, true), 3 + i);
+        }
+
+        memory.setInt32(p, -2, true);
+        memory.setInt32(p + 4, -64, true);
+        e.pack_shifted_lanes(p, q, 3);
+        assert.equal(memory.getInt32(q, true), -16);
+        assert.equal(memory.getInt32(q + 4, true), -8);
     "#);
     // Volatile store of a packed i64 must stay a single `i64.store` (0x37),
     // never split into two `i32.store`s.

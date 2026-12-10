@@ -144,7 +144,7 @@ pub struct EmitCtx {
     fixups: Vec<Fixup>,
     relocs: Vec<Reloc>,
     code: Vec<u8>,
-    slot_off: Vec<u32>,
+    slot_off: Vec<u64>,
     dce_uses: Vec<u32>,
     /// Scratch of the pre-allocation scheduler.
     sched: sched::Scratch,
@@ -208,7 +208,7 @@ struct Frame {
     pairs: Vec<(PReg, PReg)>,
     cs_size: u32,
     /// Bytes below the callee-saved area.
-    locals: u32,
+    locals: u64,
     realign: u32,
     spill_base: u32,
 }
@@ -303,7 +303,7 @@ struct Emitter<'a> {
     fixups: &'a mut Vec<Fixup>,
     relocs: &'a mut Vec<Reloc>,
     frame: &'a Frame,
-    slot_off: &'a [u32],
+    slot_off: &'a [u64],
     /// Selects emitted before conditional branches, by gap.
     selects: &'a [edge_csel::Select],
     /// Every conditional branch hops over a `b` to its target.
@@ -3674,14 +3674,15 @@ fn layout_frame(lc: &LowerCtx, ec: &mut EmitCtx, f: &Function, decls: &forge_ir:
     let outgoing = align_up(lc.outgoing_size, 16);
     // 16-byte aligned (sp is): even spill units hold 16-byte vector slots.
     let spill_base = outgoing;
-    // Placed in u64: frames past u32 are rejected rather than wrapped.
-    const FRAME_MAX: u64 = u32::MAX as u64;
-    let too_big = || err(format!("stack frame of `{}` exceeds 4 GiB", f.name));
+    // Placed in u64: Windows ARM64 SEH caps frames at 4 GiB, while Unix/Darwin
+    // frames support multi-gigabyte stack slots (e.g. `[u8; u32::MAX]`) up to 1 TiB.
+    let frame_max: u64 = if lc.ms_frame { u32::MAX as u64 } else { 1u64 << 40 };
+    let too_big = || err(format!("stack frame of `{}` exceeds target stack limit", f.name));
     let spill_end = outgoing as u64 + 8 * ec.ra_out.num_spill_slots as u64;
-    if spill_end > FRAME_MAX {
+    if spill_end > frame_max {
         return too_big();
     }
-    let mut off = spill_end as u32;
+    let mut off = spill_end;
     let mut max_align = 16;
     ec.slot_off.clear();
     let slots_at = off;
@@ -3724,20 +3725,20 @@ fn layout_frame(lc: &LowerCtx, ec: &mut EmitCtx, f: &Function, decls: &forge_ir:
     let coloring = forge_codegen::stack_slots::color_stack_slots(f, decls, lc.canary_slot, &slot_size, &slot_align);
     let ng = coloring.groups.len();
     let canary_group = canary.map(|c| coloring.group_of[c] as usize);
-    let mut group_off = vec![0u32; ng];
+    let mut group_off = vec![0u64; ng];
     for (g, &(sz, a)) in coloring.groups.iter().enumerate() {
         if Some(g) == canary_group {
             continue;
         }
         let a = a.max(1);
         max_align = max_align.max(a);
-        let at = (off as u64).next_multiple_of(a as u64);
+        let at = off.next_multiple_of(a as u64);
         let end = at + sz as u64;
-        if end > FRAME_MAX {
+        if end > frame_max {
             return too_big();
         }
-        group_off[g] = at as u32;
-        off = end as u32;
+        group_off[g] = at;
+        off = end;
     }
     ec.slot_off.reserve(f.slots.len());
     for i in 0..f.slots.len() {
@@ -3745,15 +3746,15 @@ fn layout_frame(lc: &LowerCtx, ec: &mut EmitCtx, f: &Function, decls: &forge_ir:
     }
     // The prologue reserves FP/LR, the varargs home, the callee-saved
     // pairs, the locals and, when realigning, up to `realign - 1` more
-    // bytes: all of it must fit u32.
+    // bytes: all of it must fit `frame_max`.
     let varargs_home: u64 = if lc.varargs_home { 64 } else { 0 };
     let realign_pad: u64 = if max_align > 16 && !f.slots.is_empty() { max_align as u64 - 1 } else { 0 };
-    let fits = |end: u64| end.next_multiple_of(16) + cs_size as u64 + 16 + varargs_home + realign_pad <= FRAME_MAX;
+    let fits = |end: u64| end.next_multiple_of(16) + cs_size as u64 + 16 + varargs_home + realign_pad <= frame_max;
     // Too big in this order: the reordered placement below may still fit.
-    if !fits(off as u64) && !(off > PAIR_REACH && ng > 1) {
+    if !fits(off) && !(off > PAIR_REACH as u64 && ng > 1) {
         return too_big();
     }
-    if off > PAIR_REACH && ng > 1 {
+    if off > PAIR_REACH as u64 && ng > 1 {
         // `ldp`/`stp` reach 504 bytes above sp (a pair further away is two
         // accesses): the slot groups with most pair accesses per byte go lowest.
         let weight = &mut ec.scratch_u32;
@@ -3788,15 +3789,14 @@ fn layout_frame(lc: &LowerCtx, ec: &mut EmitCtx, f: &Function, decls: &forge_ir:
                 std::cmp::Reverse(weight[g as usize] as u64 * 1024 / window)
             });
             // Placed in u64 first: the new order can need more padding than
-            // the old one, past what `locals` (rounded to 16) holds in u32.
-            // Then the old order stays.
-            let mut new_group_off = vec![0u32; ng];
-            let mut cand = slots_at as u64;
+            // the old one, past `frame_max`. Then the old order stays.
+            let mut new_group_off = vec![0u64; ng];
+            let mut cand = slots_at;
             let align_u64 = |v: u64, a: u64| v.div_ceil(a) * a;
             let mut place = |g: u32, off: &mut u64| {
                 let (sz, al) = coloring.groups[g as usize];
                 *off = align_u64(*off, al.max(1) as u64);
-                new_group_off[g as usize] = *off as u32;
+                new_group_off[g as usize] = *off;
                 *off += sz as u64;
             };
             // The densest fill the window above sp; the next ones go to
@@ -3820,25 +3820,25 @@ fn layout_frame(lc: &LowerCtx, ec: &mut EmitCtx, f: &Function, decls: &forge_ir:
                 for i in 0..f.slots.len() {
                     ec.slot_off[i] = new_group_off[coloring.group_of[i] as usize];
                 }
-                off = cand as u32;
+                off = cand;
             }
         }
     }
     if let Some(c) = canary {
         // Highest slot, right below the callee-saved registers and the
         // frame record: a buffer overflowing upward reaches it first.
-        let at = (off as u64).next_multiple_of(8);
+        let at = off.next_multiple_of(8);
         let end = at + 8;
-        if end > FRAME_MAX {
+        if end > frame_max {
             return too_big();
         }
-        ec.slot_off[c] = at as u32;
-        off = end as u32;
+        ec.slot_off[c] = at;
+        off = end;
     }
-    if !fits(off as u64) {
+    if !fits(off) {
         return too_big();
     }
-    let locals = align_up(off, 16);
+    let locals = off.next_multiple_of(16);
     let realign = if max_align > 16 && !f.slots.is_empty() { max_align } else { 0 };
     // An over-aligned slot realigns sp: that prologue is needed even when
     // nothing else is kept on the stack (a zero-sized slot alone).
@@ -6027,8 +6027,8 @@ impl Emitter<'_> {
         // untouched below it, so the next callee's `stp` (at most 16 + 160 +
         // 64 bytes further down) stays within a page of a touched address.
         // Darwin uses 16 KiB hardware guard pages; Linux and Windows use 4 KiB.
-        let probe_page = fr.probe_page;
-        let probe_step = (probe_page >> 12) as u16;
+        let probe_page = u64::from(fr.probe_page);
+        let probe_step = (fr.probe_page >> 12) as u16;
         let mut l = fr.locals;
         if l > 0 {
             if l >= probe_page {
@@ -6039,7 +6039,7 @@ impl Emitter<'_> {
                         self.put(STR_XZR_SP);
                     }
                 } else {
-                    materialize_const(17, pages as u64, Size::X, |w| self.put(w));
+                    materialize_const(17, pages, Size::X, |w| self.put(w));
                     let top = self.pos();
                     self.put(enc_alu_imm12(AluOp::Sub, Size::X, 31, 31, probe_step, true));
                     self.put(STR_XZR_SP);
@@ -6057,8 +6057,8 @@ impl Emitter<'_> {
             }
         }
         // Realigning drops sp by up to `realign - 16` more bytes.
-        let slack = fr.realign.saturating_sub(16);
-        if l > 0 && l + slack > STACK_PROBE_MAX_UNPROBED {
+        let slack = u64::from(fr.realign.saturating_sub(16));
+        if l > 0 && l + slack > u64::from(STACK_PROBE_MAX_UNPROBED) {
             self.put(STR_XZR_SP);
             l = 0;
         }
@@ -6067,7 +6067,7 @@ impl Emitter<'_> {
             self.put(enc_alu_imm12(AluOp::Add, Size::X, 16, 31, 0, false));
             let bits = logical_imm(!(fr.realign as u64 - 1), 64).unwrap();
             self.put(enc_logic_imm(AluOp::And, Size::X, 31, 16, bits));
-            if fr.realign > probe_page {
+            if u64::from(fr.realign) > probe_page {
                 // Touch every page from the old sp (x16) down to the new one
                 // with a non-destructive load (if locals == 0 and sp was
                 // already aligned, sp still points at the saved frame record):
@@ -6082,7 +6082,7 @@ impl Emitter<'_> {
                 self.put(enc_ldst_uimm(ldst_base_load(LoadOp::X64), 31, 16, 0));
                 let off = top as i64 - self.pos() as i64;
                 self.put(enc_bcond(Cond::Hi, off));
-            } else if l + slack > STACK_PROBE_MAX_UNPROBED {
+            } else if l + slack > u64::from(STACK_PROBE_MAX_UNPROBED) {
                 self.put(LDR_XZR_SP);
             }
         }
@@ -7473,7 +7473,7 @@ impl Emitter<'_> {
     fn mem_inline(&mut self, kind: MemKind, dst: Place, src: Place, len: u32) -> R<()> {
         let base = |p: Place| match p {
             Place::Reg(r) => (hw(r.to_preg()), 0),
-            Place::Slot { slot, off } => (31, i64::from(self.slot_off[slot as usize]) + i64::from(off)),
+            Place::Slot { slot, off } => (31, self.slot_off[slot as usize] as i64 + i64::from(off)),
         };
         let dst_place = dst;
         let ((dst, dst_off), (src, src_off)) = (base(dst), base(src));
@@ -7997,7 +7997,7 @@ mod post_alloc_tests {
         lc: &LowerCtx,
         frame: &Frame,
         remat_def: &[u32],
-        slot_off: &[u32],
+        slot_off: &[u64],
         f: impl FnOnce(&mut Emitter) -> T,
     ) -> (T, Vec<u32>) {
         let (mut lines, mut win_epilogues, mut code, mut fixups, mut relocs) = Default::default();
@@ -8102,11 +8102,12 @@ mod post_alloc_tests {
     #[test]
     fn reordered_slots_that_overflow_the_frame_keep_their_order() {
         // Slot 0: Q pairs (align 16); slot 1: X pairs; slot 2 fills the
-        // rest of a 0xFFFFFFE0-byte frame (FP/LR take the last 16 bytes).
+        // rest of a 0xFFFFFFE0-byte Windows SEH frame (FP/LR take the last 16 bytes).
         // Moving slot 1 first pads slot 0 past u32.
         let qpair = MInst::LoadPair { op: LoadOp::Q128, rd1: vr(0), rd2: vr(1), mem: AMode::Slot { slot: 0, off: 0 } };
         let xpair = MInst::LoadPair { op: LoadOp::X64, rd1: xr(9), rd2: xr(10), mem: AMode::Slot { slot: 1, off: 0 } };
-        let lc = build_blocks(&[&[qpair, xpair, MInst::Ret { info: 0 }]]);
+        let mut lc = build_blocks(&[&[qpair, xpair, MInst::Ret { info: 0 }]]);
+        lc.ms_frame = true;
         let f = Function {
             slots: vec![
                 forge_ir::StackSlotData { size: 32, align: 16 },
@@ -8124,8 +8125,9 @@ mod post_alloc_tests {
 
     #[test]
     fn frames_past_u32_are_rejected() {
-        // Two 3 GiB slots: 6 GiB of locals used to wrap to 2 GiB.
-        let lc = LowerCtx::default();
+        // Windows ARM64 SEH caps frames at 4 GiB: two 3 GiB slots are rejected.
+        let mut lc = LowerCtx::default();
+        lc.ms_frame = true;
         let mut f = Function { slots: vec![forge_ir::StackSlotData { size: 3 << 30, align: 8 }; 2], ..Default::default() };
         let mut ec = EmitCtx::default();
         let decls = forge_ir::ModuleDecls::default();
@@ -8133,9 +8135,13 @@ mod post_alloc_tests {
         // One 3 GiB slot still fits.
         f.slots.pop();
         assert_eq!(layout_frame(&lc, &mut ec, &f, &decls).unwrap().locals, 3 << 30);
-        // Locals that fit u32 alone but not with the FP/LR pair.
+        // Locals that fit u32 alone but not with the FP/LR pair on Windows SEH.
         f.slots = vec![forge_ir::StackSlotData { size: 0xFFFF_FFF0, align: 8 }];
         assert!(layout_frame(&lc, &mut ec, &f, &decls).is_err());
+        // Unix/Darwin frames support 4 GiB stack slots (e.g. `[u8; u32::MAX]`).
+        lc.ms_frame = false;
+        f.slots = vec![forge_ir::StackSlotData { size: u32::MAX, align: 1 }];
+        assert_eq!(layout_frame(&lc, &mut ec, &f, &decls).unwrap().locals, 1u64 << 32);
     }
 
     #[test]
@@ -8143,7 +8149,7 @@ mod post_alloc_tests {
         let q = |off| MInst::LoadPair { op: LoadOp::Q128, rd1: vr(0), rd2: vr(1), mem: AMode::Slot { slot: 0, off } };
         let lc = build_blocks(&[&[q(0), q(32), q(64), MInst::Ret { info: 0 }]]);
         let base = (1i64 << 24) + 16;
-        let (r, words) = with_emitter(&lc, &no_frame(), &[], &[base as u32], |em| {
+        let (r, words) = with_emitter(&lc, &no_frame(), &[], &[base as u64], |em| {
             let mut r = Vec::new();
             for k in 0..3 {
                 em.at = k;
@@ -8194,7 +8200,7 @@ mod post_alloc_tests {
         let insts = [ld(0), st(0), ld(32), st(32), lt, tt, MInst::Ret { info: 0 }];
         let lc = build_blocks(&[&insts]);
         let frame = Frame { locals: 0x4000, ..no_frame() };
-        let emit = |slot_off: &[u32]| {
+        let emit = |slot_off: &[u64]| {
             with_emitter(&lc, &frame, &[], slot_off, |em| {
                 for (k, mi) in insts[..6].iter().enumerate() {
                     em.at = k as u32;

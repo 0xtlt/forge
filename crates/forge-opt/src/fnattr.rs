@@ -110,6 +110,9 @@ pub struct Summaries {
 /// `_Unwind_Resume`) is not looked at: drop glue that calls itself for a
 /// boxed field invokes itself, to free the box if the inner drop unwinds.
 pub fn body_nounwind(f: &Function, me: FuncId, decls: &ModuleDecls, known: &dyn Fn(FuncId) -> bool) -> bool {
+    if decls.func(me).linkage == Linkage::Weak {
+        return false;
+    }
     let quiet = |callee: FuncId| callee == me || decls.func(callee).nounwind || known(callee);
     let Some(entry) = f.entry_block() else { return true };
     let mut seen = vec![false; f.blocks.len()];
@@ -214,7 +217,11 @@ pub(crate) fn solve_nounwind(bodies: &[Option<Function>], decls: &ModuleDecls, l
         return vec![false; n];
     }
     let mut nu: Vec<bool> = (0..n)
-        .map(|i| bodies.get(i).is_some_and(|b| b.is_some()) && (!locals_only || decls.funcs[i].linkage == Linkage::Local))
+        .map(|i| {
+            bodies.get(i).is_some_and(|b| b.is_some())
+                && decls.funcs[i].linkage != Linkage::Weak
+                && (!locals_only || decls.funcs[i].linkage == Linkage::Local)
+        })
         .collect();
     let check_ids: Vec<usize> = (0..n)
         .filter(|&i| nu[i] && !proven.get(i).copied().unwrap_or(false))
@@ -1024,6 +1031,9 @@ fn summarize_on_paths(
 ) -> Option<Summary> {
     let entry = f.entry_block()?;
     let d = decls.func(me);
+    if d.linkage == Linkage::Weak {
+        return None;
+    }
     let params = f.block_params(entry);
     if f.sig.variadic_from.is_some() || f.sig != d.sig || params.len() != f.sig.params.len() {
         return None;
@@ -1355,8 +1365,13 @@ fn solve_module_with_threads(bodies: &[Option<Function>], decls: &ModuleDecls, t
         }
         _ => abi_only(fi),
     };
+    // Weak definitions may be replaced by a strong override at link time, so
+    // their local bodies cannot prove any summary or nounwind property.
+    let analyzable = |i: usize| {
+        bodies.get(i).is_some_and(|b| b.is_some()) && decls.funcs[i].linkage != Linkage::Weak
+    };
     let mut cur: Vec<Option<Summary>> =
-        (0..n).map(|i| if bodies.get(i).is_some_and(|b| b.is_some()) { Some(top) } else { well_known(&decls.funcs[i]).or(abi_only(i)) }).collect();
+        (0..n).map(|i| if analyzable(i) { Some(top) } else { well_known(&decls.funcs[i]).or(abi_only(i)) }).collect();
     // Effects in a dead cleanup should not prevent proving readonly or
     // nocapture. Infer nounwind from local bodies because a call to an
     // interposable definition might behave differently at runtime.
@@ -1364,7 +1379,7 @@ fn solve_module_with_threads(bodies: &[Option<Function>], decls: &ModuleDecls, t
     let quiet = |g: FuncId| decls.func(g).nounwind || local_nounwind[g.index()];
     let mut callers: Vec<Vec<u32>> = vec![Vec::new(); n];
     let mut callees: Vec<Vec<u32>> = vec![Vec::new(); n];
-    let defined: Vec<usize> = (0..n).filter(|&i| bodies.get(i).is_some_and(|b| b.is_some())).collect();
+    let defined: Vec<usize> = (0..n).filter(|&i| analyzable(i)).collect();
     let nd = defined.len();
     let threads = thread_limit.min(nd / 32 + 1);
     let mut queued = BitSet::new(n);
@@ -1375,7 +1390,7 @@ fn solve_module_with_threads(bodies: &[Option<Function>], decls: &ModuleDecls, t
             for (_, inst) in b.layout_insts() {
                 if let InstData::Call { callee, .. } = *b.inst(inst) {
                     let g = callee.index();
-                    if g != i && bodies.get(g).is_some_and(|x| x.is_some()) && !callees[i].contains(&(g as u32)) {
+                    if g != i && analyzable(g) && !callees[i].contains(&(g as u32)) {
                         callees[i].push(g as u32);
                         callers[g].push(i as u32);
                     }
@@ -1433,7 +1448,7 @@ fn solve_module_with_threads(bodies: &[Option<Function>], decls: &ModuleDecls, t
                 for (_, inst) in body.layout_insts() {
                     if let InstData::Call { callee, .. } = *body.inst(inst) {
                         let g = callee.index();
-                        if g != fi && bodies.get(g).is_some_and(|x| x.is_some()) && !f_callees.contains(&(g as u32)) {
+                        if g != fi && analyzable(g) && !f_callees.contains(&(g as u32)) {
                             f_callees.push(g as u32);
                         }
                     }
@@ -2320,6 +2335,90 @@ block0:
                 check_refines(&base, &got).unwrap_or_else(|e| panic!("{entry} {level:?}: {e}\n{m}"));
                 assert_eq!(got.result, Ok(vec![Val::i64(99)]), "{entry} {level:?}");
             }
+        }
+    }
+
+    #[test]
+    fn weak_callees_are_opaque_for_summaries_and_nounwind() {
+        let src = r#"
+unwind
+decl @cleanup(i64) import
+func @weak_hook(i64) weak {
+block0(v0: i64):
+  return
+}
+func @call_weak_write() -> i64 export {
+  ss0 = slot 8 align 8
+block0:
+  v0 = stack_addr ss0
+  v1 = iconst.i64 0
+  store notrap aligned v1, v0
+  call @weak_hook(v0)
+  v2 = load.i64 notrap aligned v0
+  return v2
+}
+func @call_weak_unwind(i64) -> i64 export {
+block0(v0: i64):
+  call @weak_hook(v0)
+  invoke block1, catch block2
+block1:
+  v1 = iconst.i64 1
+  return v1
+block2: cold
+  v2 = landingpad
+  call @cleanup(v2)
+  v3 = iconst.i64 2
+  return v3
+}
+"#;
+        let orig = parse_module(src).unwrap();
+        verify_module(&orig).unwrap();
+        let weak_id = orig.decls.func_by_name("weak_hook").unwrap();
+        let write_id = orig.decls.func_by_name("call_weak_write").unwrap();
+        let unwind_id = orig.decls.func_by_name("call_weak_unwind").unwrap();
+
+        // Direct helpers must refuse to summarize or prove nounwind for weak bodies.
+        assert!(summarize(orig.body(weak_id).unwrap(), weak_id, &orig.decls, &|_| None).is_none());
+        assert!(!body_nounwind(orig.body(weak_id).unwrap(), weak_id, &orig.decls, &|_| false));
+
+        for threads in [1, 4] {
+            let table = solve_module_with_threads(&orig.bodies, &orig.decls, threads).unwrap();
+            assert!(table.get(weak_id).is_none(), "threads={threads}: weak callee must not have a summary");
+            assert!(!table.nounwind(weak_id), "threads={threads}: weak callee must not be inferred nounwind");
+            assert!(!table.nounwind(unwind_id), "threads={threads}: caller of weak callee must not be inferred nounwind");
+            assert!(
+                !table.get(write_id).is_some_and(|s| s.no_write),
+                "threads={threads}: caller of weak callee must not be inferred no_write"
+            );
+        }
+
+        for level in [crate::OptLevel::O2, crate::OptLevel::O3] {
+            let mut m = orig.clone();
+            crate::optimize_module(&mut m, level);
+            verify_module(&m).unwrap();
+
+            // Store before the weak call and reload after it must survive (not folded to 0).
+            let write_fn = m.body(m.decls.func_by_name("call_weak_write").unwrap()).unwrap();
+            let weak_opt_id = m.decls.func_by_name("weak_hook").unwrap();
+            let mut saw_store = false;
+            let mut saw_call = false;
+            let mut saw_load_after_call = false;
+            for (_, i) in write_fn.layout_insts() {
+                match *write_fn.inst(i) {
+                    InstData::Store { .. } if !saw_call => saw_store = true,
+                    InstData::Call { callee, .. } if callee == weak_opt_id => saw_call = true,
+                    InstData::Load { .. } if saw_call => saw_load_after_call = true,
+                    _ => {}
+                }
+            }
+            assert!(saw_store && saw_call && saw_load_after_call, "{level:?}: store/call/reload around weak callee must be preserved:\n{m}");
+
+            // Unwind edge and cleanup landing pad around the weak call must survive.
+            let unwind_fn = m.body(m.decls.func_by_name("call_weak_unwind").unwrap()).unwrap();
+            let cleanup_opt_id = m.decls.func_by_name("cleanup").unwrap();
+            let has_invoke = unwind_fn.layout_insts().any(|(_, i)| matches!(unwind_fn.inst(i), InstData::Invoke { .. }));
+            let has_cleanup = unwind_fn.layout_insts().any(|(_, i)| matches!(*unwind_fn.inst(i), InstData::Call { callee, .. } if callee == cleanup_opt_id));
+            assert!(has_invoke && has_cleanup, "{level:?}: invoke and cleanup pad around weak callee must be preserved:\n{m}");
         }
     }
 }
