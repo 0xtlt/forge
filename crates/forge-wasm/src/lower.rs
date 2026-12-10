@@ -2083,6 +2083,30 @@ impl<'a> LowerCx<'a> {
                     self.emit_local_set(dst.lo);
                 }
             }
+            // A relaxed SIMD instruction (`core::arch::wasm32`'s
+            // `*_relaxed_*`): the `v128` operands in argument order, then
+            // `0xFD opcode` with no immediate. The opcodes start at 0x100,
+            // so the ULEB takes two bytes (`0x100` is `80 02`).
+            WasmIntrinsicKind::RelaxedSimd { opcode, arity } => {
+                let operands = self.func.list(args);
+                if operands.len() != usize::from(arity)
+                    || operands.iter().any(|&a| self.val_ty(a) != Type::V128)
+                    || self.func.num_results(inst) != 1
+                    || self.func.value_type(self.func.first_result(inst)) != Type::V128
+                {
+                    return Err(CodegenError::Invalid(format!(
+                        "relaxed SIMD instruction 0xFD {opcode:#x} takes {arity} v128 operands and returns one v128"
+                    )));
+                }
+                for &a in operands {
+                    self.emit_local_get(self.slot(a).lo);
+                }
+                // `emit_fd` records `simd128`, which `relaxed-simd` implies.
+                self.features_used.insert(WasmFeatures::RELAXED_SIMD);
+                self.emit_fd(opcode);
+                let dst = self.slot(self.func.first_result(inst));
+                self.emit_local_set(dst.lo);
+            }
         }
         Ok(())
     }

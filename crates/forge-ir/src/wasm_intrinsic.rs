@@ -58,6 +58,16 @@ pub enum WasmIntrinsicKind {
     /// pad this call unwinds to or out of the function, as it goes past
     /// LLVM's `catch` of the tag. Needs the `exception-handling` feature.
     Catch,
+    /// A relaxed SIMD instruction (`relaxed-simd`): `0xFD opcode`, which
+    /// pops `arity` `v128` operands, pushed in argument order, and pushes
+    /// one `v128`. It has no immediate.
+    ///
+    /// Where the specification lets engines differ (out-of-range swizzle
+    /// indices and conversions, fused or unfused multiply-add, NaN and
+    /// signed-zero operands of min/max, ...), the result is the engine's:
+    /// the instruction is an opaque value, never folded and never
+    /// rewritten into a generic vector operation.
+    RelaxedSimd { opcode: u32, arity: u8 },
 }
 
 /// Declarative entry in [`WASM_INTRINSICS`].
@@ -75,6 +85,12 @@ pub struct WasmIntrinsic {
 
 const fn spec(name: &'static str, kind: WasmIntrinsicKind, pure: bool) -> WasmIntrinsic {
     WasmIntrinsic { name, kind, pure }
+}
+
+/// A relaxed SIMD instruction: pure, as it only computes its result from
+/// its operands (the same result for the same operands on one engine).
+const fn relaxed(name: &'static str, opcode: u32, arity: u8) -> WasmIntrinsic {
+    spec(name, WasmIntrinsicKind::RelaxedSimd { opcode, arity }, true)
 }
 
 /// Canonical table of all `__forge_wasm_*` backend pseudo-ops.
@@ -97,6 +113,32 @@ pub const WASM_INTRINSICS: &[WasmIntrinsic] = &[
     spec("throw", WasmIntrinsicKind::Throw, false),
     // Throws again what it does not catch.
     spec("catch", WasmIntrinsicKind::Catch, false),
+    // Relaxed SIMD, in opcode order: the instructions of
+    // `core::arch::wasm32`'s `*_relaxed_*` functions (LLVM's
+    // `llvm.wasm.relaxed.*`), with the operand order of both.
+    relaxed("relaxed_swizzle", 0x100, 2),
+    relaxed("relaxed_trunc_f32x4_s", 0x101, 1),
+    relaxed("relaxed_trunc_f32x4_u", 0x102, 1),
+    relaxed("relaxed_trunc_f64x2_s_zero", 0x103, 1),
+    relaxed("relaxed_trunc_f64x2_u_zero", 0x104, 1),
+    // `a * b + c` and `-(a * b) + c`, fused or not.
+    relaxed("relaxed_madd_f32x4", 0x105, 3),
+    relaxed("relaxed_nmadd_f32x4", 0x106, 3),
+    relaxed("relaxed_madd_f64x2", 0x107, 3),
+    relaxed("relaxed_nmadd_f64x2", 0x108, 3),
+    // `(a, b, mask)`: `a` where the mask is set, `b` elsewhere.
+    relaxed("relaxed_laneselect_i8x16", 0x109, 3),
+    relaxed("relaxed_laneselect_i16x8", 0x10A, 3),
+    relaxed("relaxed_laneselect_i32x4", 0x10B, 3),
+    relaxed("relaxed_laneselect_i64x2", 0x10C, 3),
+    relaxed("relaxed_min_f32x4", 0x10D, 2),
+    relaxed("relaxed_max_f32x4", 0x10E, 2),
+    relaxed("relaxed_min_f64x2", 0x10F, 2),
+    relaxed("relaxed_max_f64x2", 0x110, 2),
+    relaxed("relaxed_q15mulr_s", 0x111, 2),
+    relaxed("relaxed_dot_i8x16_i7x16_s", 0x112, 2),
+    // `(a, b, acc)`: the dot product of `a` and `b`, added to `acc`.
+    relaxed("relaxed_dot_i8x16_i7x16_add_s", 0x113, 3),
 ];
 
 /// Symbol of the [`WasmIntrinsicKind::MustTail`] marker.
@@ -188,6 +230,51 @@ mod tests {
     }
 
     #[test]
+    fn relaxed_simd_intrinsics_cover_the_opcode_range_in_order() {
+        let relaxed: Vec<(&str, u32, u8)> = WASM_INTRINSICS
+            .iter()
+            .filter_map(|entry| match entry.kind {
+                WasmIntrinsicKind::RelaxedSimd { opcode, arity } => {
+                    assert!(entry.pure, "`{}` is pure", entry.name);
+                    assert!(entry.name.starts_with("relaxed_"), "`{}`", entry.name);
+                    Some((entry.name, opcode, arity))
+                }
+                _ => None,
+            })
+            .collect();
+        // One entry per instruction of the proposal, `0x100..=0x113`.
+        assert_eq!(relaxed.iter().map(|&(_, opcode, _)| opcode).collect::<Vec<_>>(), (0x100..=0x113).collect::<Vec<_>>());
+        let of = |name: &str| {
+            let symbol = format!("{WASM_INTRINSIC_PREFIX}{name}");
+            assert!(is_pure(&symbol), "`{symbol}`");
+            match lookup(&symbol).unwrap().kind {
+                WasmIntrinsicKind::RelaxedSimd { opcode, arity } => (opcode, arity),
+                kind => panic!("`{symbol}` is {kind:?}"),
+            }
+        };
+        assert_eq!(of("relaxed_swizzle"), (0x100, 2));
+        assert_eq!(of("relaxed_trunc_f32x4_s"), (0x101, 1));
+        assert_eq!(of("relaxed_trunc_f32x4_u"), (0x102, 1));
+        assert_eq!(of("relaxed_trunc_f64x2_s_zero"), (0x103, 1));
+        assert_eq!(of("relaxed_trunc_f64x2_u_zero"), (0x104, 1));
+        assert_eq!(of("relaxed_madd_f32x4"), (0x105, 3));
+        assert_eq!(of("relaxed_nmadd_f32x4"), (0x106, 3));
+        assert_eq!(of("relaxed_madd_f64x2"), (0x107, 3));
+        assert_eq!(of("relaxed_nmadd_f64x2"), (0x108, 3));
+        assert_eq!(of("relaxed_laneselect_i8x16"), (0x109, 3));
+        assert_eq!(of("relaxed_laneselect_i16x8"), (0x10A, 3));
+        assert_eq!(of("relaxed_laneselect_i32x4"), (0x10B, 3));
+        assert_eq!(of("relaxed_laneselect_i64x2"), (0x10C, 3));
+        assert_eq!(of("relaxed_min_f32x4"), (0x10D, 2));
+        assert_eq!(of("relaxed_max_f32x4"), (0x10E, 2));
+        assert_eq!(of("relaxed_min_f64x2"), (0x10F, 2));
+        assert_eq!(of("relaxed_max_f64x2"), (0x110, 2));
+        assert_eq!(of("relaxed_q15mulr_s"), (0x111, 2));
+        assert_eq!(of("relaxed_dot_i8x16_i7x16_s"), (0x112, 2));
+        assert_eq!(of("relaxed_dot_i8x16_i7x16_add_s"), (0x113, 3));
+    }
+
+    #[test]
     fn other_symbols_are_not_intrinsics() {
         for symbol in [
             "__forge_wasm_",
@@ -197,6 +284,9 @@ mod tests {
             "__forge_wasm_memory_atomic",
             "__forge_wasm_memory_atomic_wait",
             "__forge_wasm_atomic_fence",
+            "__forge_wasm_relaxed_",
+            "__forge_wasm_relaxed_madd",
+            "__forge_wasm_relaxed_swizzle_i8x16",
             "__forge_x86_cpuid",
             "memory_size",
             "memcpy",
