@@ -179,6 +179,17 @@ fn usage() -> ExitCode {
     ExitCode::from(2)
 }
 
+/// One occurrence of an option that takes a value: rustc refuses a second
+/// one (`Option 'o' given more than once`), and Cargo does too. `-O2 -O3` is
+/// not an error: the optimization level is one setting, and the last wins.
+fn once(given: &mut Vec<&'static str>, flag: &'static str) -> Option<()> {
+    if given.contains(&flag) {
+        return None;
+    }
+    given.push(flag);
+    Some(())
+}
+
 fn parse_args(mut it: impl Iterator<Item = String>) -> Option<Args> {
     let cmd = it.next()?;
     let mut a = Args {
@@ -192,18 +203,35 @@ fn parse_args(mut it: impl Iterator<Item = String>) -> Option<Args> {
         iters: 5,
         rest: Vec::new(),
     };
+    // The options that take a value, each at most once.
+    let mut given: Vec<&'static str> = Vec::new();
     while let Some(s) = it.next() {
         match s.as_str() {
-            "-o" => a.output = Some(it.next()?),
+            "-o" => {
+                once(&mut given, "-o")?;
+                a.output = Some(it.next()?);
+            }
             "-O0" => a.opt = OptLevel::O0,
             "-O1" => a.opt = OptLevel::O1,
             "-O2" => a.opt = OptLevel::O2,
             "-O3" => a.opt = OptLevel::O3,
             "--verify" => a.verify = true,
-            "--target" => a.triple = Some(it.next()?),
-            _ if s.starts_with("--target=") => a.triple = Some(s["--target=".len()..].to_string()),
-            "-j" => a.threads = it.next()?.parse().ok()?,
-            "-n" => a.iters = it.next()?.parse().ok()?,
+            "--target" => {
+                once(&mut given, "--target")?;
+                a.triple = Some(it.next()?);
+            }
+            _ if s.starts_with("--target=") => {
+                once(&mut given, "--target")?;
+                a.triple = Some(s["--target=".len()..].to_string());
+            }
+            "-j" => {
+                once(&mut given, "-j")?;
+                a.threads = it.next()?.parse().ok()?;
+            }
+            "-n" => {
+                once(&mut given, "-n")?;
+                a.iters = it.next()?.parse().ok()?;
+            }
             "--big" => a.rest.push(s),
             // An option is not a path: `forge gen --help` must not write a
             // file named `--help`.
@@ -225,6 +253,25 @@ fn ir_tool_options_are_not_taken_for_paths() {
     assert_eq!((a.input.as_deref(), a.rest.as_slice()), (Some("out.fir"), &["--big".to_string(), "20".to_string()][..]));
     let a = parse(&["compile", "in.fir", "-o", "-", "-O2", "--target=x86_64-unknown-linux-gnu"]).unwrap();
     assert_eq!((a.input.as_deref(), a.output.as_deref()), (Some("in.fir"), Some("-")));
+}
+
+#[test]
+fn an_ir_tool_option_is_given_once() {
+    let parse = |items: &[&str]| parse_args(items.iter().map(|s| s.to_string()));
+    for argv in [
+        &["compile", "in.fir", "-o", "a.o", "-o", "b.o"][..],
+        &["compile", "in.fir", "-j", "1", "-j", "2"],
+        &["compile", "in.fir", "--target", "x", "--target=y"],
+        &["bench", "in.fir", "-n", "1", "-n", "2"],
+    ] {
+        assert!(parse(argv).is_none(), "{argv:?}");
+    }
+    // Each once, together; -O may repeat, and the last level wins.
+    let a = parse(&["compile", "in.fir", "-o", "out.o", "--target=x86_64-unknown-linux-gnu", "-j", "2", "-n", "7", "-O2", "-O3"]).unwrap();
+    assert_eq!(
+        (a.output.as_deref(), a.triple.as_deref(), a.threads, a.iters, a.opt),
+        (Some("out.o"), Some("x86_64-unknown-linux-gnu"), 2, 7, OptLevel::O3)
+    );
 }
 
 #[test]
