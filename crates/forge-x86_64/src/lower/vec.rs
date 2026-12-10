@@ -16,6 +16,9 @@ type LaneOp<'a, 'op> = dyn FnMut(&mut Lower<'a>, Reg, Reg, Option<Reg>) -> R<()>
 
 impl<'a> Lower<'a> {
     pub(super) fn lower_vector(&mut self, inst: Inst) -> R<()> {
+        if self.is_v512_inst(inst) {
+            return self.lower_vector512(inst);
+        }
         let f = self.f;
         let rd = self.vreg(f.first_result(inst));
         match *f.inst(inst) {
@@ -36,6 +39,9 @@ impl<'a> Lower<'a> {
                 }
             }
             InstData::VHalf { hi, arg } => {
+                if self.fold_quarter(inst, hi, arg, rd)? {
+                    return Ok(());
+                }
                 let rn = self.reg(arg);
                 if hi {
                     self.emit(MInst::VHalfHi { rd, rn });
@@ -796,7 +802,7 @@ impl<'a> Lower<'a> {
         }
     }
 
-    fn splat(&mut self, shape: VecShape, rd: Reg, rn: Reg) {
+    pub(super) fn splat(&mut self, shape: VecShape, rd: Reg, rn: Reg) {
         if shape.bits() == 256 {
             if self.c.avx2 {
                 match shape {
@@ -859,7 +865,7 @@ impl<'a> Lower<'a> {
     }
 
     /// `rd` (scalar of the lane type) = lane `lane` of the vector `rn`.
-    fn extract_lane(&mut self, shape: VecShape, lane: u8, rd: Reg, rn: Reg) {
+    pub(super) fn extract_lane(&mut self, shape: VecShape, lane: u8, rd: Reg, rn: Reg) {
         if shape.bits() == 256 {
             let half = shape.half();
             let half_lanes = half.lanes() as u8;
@@ -891,7 +897,7 @@ impl<'a> Lower<'a> {
         }
     }
 
-    fn insert_lane(&mut self, shape: VecShape, lane: u8, rd: Reg, rn: Reg, rm: Reg) {
+    pub(super) fn insert_lane(&mut self, shape: VecShape, lane: u8, rd: Reg, rn: Reg, rm: Reg) {
         if shape.bits() == 256 {
             let half = shape.half();
             let half_lanes = half.lanes() as u8;
@@ -933,7 +939,7 @@ impl<'a> Lower<'a> {
         self.emit(MInst::VAluImm { op, rd, rn, rm, imm });
     }
 
-    fn vfcmp256(&mut self, cc: FloatCC, shape: VecShape, rd: Reg, ra: Reg, rb: Reg) {
+    pub(super) fn vfcmp256(&mut self, cc: FloatCC, shape: VecShape, rd: Reg, ra: Reg, rb: Reg) {
         let op = if shape == VecShape::F32x8 { sse::CMPPS } else { sse::CMPPD };
         let (rn, rm, imm) = match cc {
             FloatCC::Eq => (ra, rb, 0),
@@ -948,7 +954,7 @@ impl<'a> Lower<'a> {
         self.emit(MInst::VexAluImm256 { op, rd, rn, rm, imm });
     }
 
-    fn vbitmask128(&mut self, shape: VecShape, rd: Reg, rn: Reg) {
+    pub(super) fn vbitmask128(&mut self, shape: VecShape, rd: Reg, rn: Reg) {
         match shape {
             VecShape::I8x16 => self.emit(MInst::VMovmsk { op: sse::PMOVMSKB, rd, rn }),
             VecShape::I32x4 | VecShape::F32x4 => self.emit(MInst::VMovmsk { op: sse::MOVMSKPS, rd, rn }),
@@ -984,7 +990,7 @@ impl<'a> Lower<'a> {
     }
 
     /// The same 64-bit pattern in both halves, built from a lane pattern.
-    fn lane_splat(shape: VecShape, lane: u64) -> [u64; 2] {
+    pub(super) fn lane_splat(shape: VecShape, lane: u64) -> [u64; 2] {
         let lb = shape.lane_bits();
         let mut v = 0u64;
         let mut i = 0;
@@ -1037,7 +1043,7 @@ impl<'a> Lower<'a> {
         [h[0], h[1], h[0], h[1]]
     }
 
-    fn vicmp256(&mut self, cc: IntCC, shape: VecShape, rd: Reg, rn: Reg, rm: Reg) {
+    pub(super) fn vicmp256(&mut self, cc: IntCC, shape: VecShape, rd: Reg, rn: Reg, rm: Reg) {
         debug_assert!(self.c.avx2 && shape.bits() == 256);
         let s = size_of(shape) as usize;
         let eq = [sse::PCMPEQB, sse::PCMPEQW, sse::PCMPEQD, sse::PCMPEQQ][s];
@@ -1266,7 +1272,7 @@ impl<'a> Lower<'a> {
         self.vbinary256(op, shape, rd, rn, rm)
     }
 
-    fn vunary(&mut self, op: UnaryOp, shape: VecShape, rd: Reg, rn: Reg) -> R<()> {
+    pub(super) fn vunary(&mut self, op: UnaryOp, shape: VecShape, rd: Reg, rn: Reg) -> R<()> {
         if shape.bits() == 256 {
             let f32s = shape == VecShape::F32x8;
             match op {
@@ -1365,7 +1371,7 @@ impl<'a> Lower<'a> {
         Ok(())
     }
 
-    fn vbinary256(&mut self, op: BinaryOp, shape: VecShape, rd: Reg, rn: Reg, rm: Reg) -> R<()> {
+    pub(super) fn vbinary256(&mut self, op: BinaryOp, shape: VecShape, rd: Reg, rn: Reg, rm: Reg) -> R<()> {
         let s = size_of(shape) as usize;
         let f32s = shape == VecShape::F32x8;
         let native = match op {

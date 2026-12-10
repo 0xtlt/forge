@@ -362,17 +362,19 @@ pub fn evex_prefix(
     b: bool,
     op: u8,
 ) {
-    debug_assert!(reg < 32 && vvvv < 32 && mask.k < 8);
-    debug_assert!(mask.k != 0 || !mask.zeroing, "zeroing needs a write mask");
+    // Checked in release builds too: a register number past its field
+    // would spill into the neighbouring prefix bits.
+    assert!(reg < 32 && vvvv < 32 && mask.k < 8, "EVEX operand out of range");
+    assert!(mask.k != 0 || !mask.zeroing, "zeroing needs a write mask");
     // The extension bits of ModRM.rm: B is bit 3, X is bit 4 of a register
     // or bit 3 of a memory operand's index.
     let (x, bb) = match rm {
         EvexRm::Reg(r) => {
-            debug_assert!(r < 32);
+            assert!(r < 32, "EVEX rm register out of range");
             (r >> 4 & 1, r >> 3 & 1)
         }
         EvexRm::Mem { base, index } => {
-            debug_assert!(base < 16 && index < 16);
+            assert!(base < 16 && index < 16, "EVEX base or index register out of range");
             (index >> 3, base >> 3)
         }
     };
@@ -518,21 +520,21 @@ impl KWidth {
 
 /// `kmov{b,w,d,q} dst, src` between two opmask registers.
 pub fn kmov_kk(code: &mut Vec<u8>, width: KWidth, dst: u8, src: u8) {
-    debug_assert!(dst < 8 && src < 8);
+    assert!(dst < 8 && src < 8, "opmask operand out of range");
     let (pp, w) = width.kk();
     vex_rr(code, VexMap::Of, pp, w, false, 0x90, dst, 0, src);
 }
 
 /// `kmov{b,w,d,q} k, [mem]`. Returns the displacement offset like [`vex_rm`].
 pub fn kmov_km(code: &mut Vec<u8>, width: KWidth, k: u8, mem: Mem) -> usize {
-    debug_assert!(k < 8);
+    assert!(k < 8, "opmask operand out of range");
     let (pp, w) = width.kk();
     vex_rm(code, VexMap::Of, pp, w, false, 0x90, k, 0, mem)
 }
 
 /// `kmov{b,w,d,q} [mem], k`. Returns the displacement offset like [`vex_rm`].
 pub fn kmov_mk(code: &mut Vec<u8>, width: KWidth, mem: Mem, k: u8) -> usize {
-    debug_assert!(k < 8);
+    assert!(k < 8, "opmask operand out of range");
     let (pp, w) = width.kk();
     vex_rm(code, VexMap::Of, pp, w, false, 0x91, k, 0, mem)
 }
@@ -540,7 +542,7 @@ pub fn kmov_mk(code: &mut Vec<u8>, width: KWidth, mem: Mem, k: u8) -> usize {
 /// `kmov{b,w,d,q} k, gpr`: the low bits of a general register (32-bit
 /// operand, 64-bit for `q`) into an opmask register.
 pub fn kmov_kg(code: &mut Vec<u8>, width: KWidth, k: u8, gpr: u8) {
-    debug_assert!(k < 8 && gpr < 16);
+    assert!(k < 8 && gpr < 16, "opmask operand out of range");
     let (pp, w) = width.kg();
     vex_rr(code, VexMap::Of, pp, w, false, 0x92, k, 0, gpr);
 }
@@ -548,14 +550,14 @@ pub fn kmov_kg(code: &mut Vec<u8>, width: KWidth, k: u8, gpr: u8) {
 /// `kmov{b,w,d,q} gpr, k`: an opmask register, zero-extended, into a
 /// general register.
 pub fn kmov_gk(code: &mut Vec<u8>, width: KWidth, gpr: u8, k: u8) {
-    debug_assert!(k < 8 && gpr < 16);
+    assert!(k < 8 && gpr < 16, "opmask operand out of range");
     let (pp, w) = width.kg();
     vex_rr(code, VexMap::Of, pp, w, false, 0x93, gpr, 0, k);
 }
 
 /// `kortest{b,w,d,q} a, b`: ZF if `a | b` is zero, CF if it is all ones.
 pub fn kortest(code: &mut Vec<u8>, width: KWidth, a: u8, b: u8) {
-    debug_assert!(a < 8 && b < 8);
+    assert!(a < 8 && b < 8, "opmask operand out of range");
     let (pp, w) = width.kk();
     vex_rr(code, VexMap::Of, pp, w, false, 0x98, a, 0, b);
 }
@@ -563,7 +565,7 @@ pub fn kortest(code: &mut Vec<u8>, width: KWidth, a: u8, b: u8) {
 /// `ktest{b,w,d,q} a, b`: ZF if `a & b` is zero, CF if `!a & b` is zero.
 /// The `w` form needs AVX512DQ, unlike the other `w` forms.
 pub fn ktest(code: &mut Vec<u8>, width: KWidth, a: u8, b: u8) {
-    debug_assert!(a < 8 && b < 8);
+    assert!(a < 8 && b < 8, "opmask operand out of range");
     let (pp, w) = width.kk();
     vex_rr(code, VexMap::Of, pp, w, false, 0x99, a, 0, b);
 }
@@ -586,14 +588,14 @@ impl KLogic {
 
 /// `k{and,andn,or,xnor,xor}{b,w,d,q} dst, a, b`.
 pub fn k_logic(code: &mut Vec<u8>, op: KLogic, width: KWidth, dst: u8, a: u8, b: u8) {
-    debug_assert!(dst < 8 && a < 8 && b < 8);
+    assert!(dst < 8 && a < 8 && b < 8, "opmask operand out of range");
     let (pp, w) = width.kk();
     vex_rr(code, VexMap::Of, pp, w, true, op as u8, dst, a, b);
 }
 
 /// `knot{b,w,d,q} dst, src`.
 pub fn knot(code: &mut Vec<u8>, width: KWidth, dst: u8, src: u8) {
-    debug_assert!(dst < 8 && src < 8);
+    assert!(dst < 8 && src < 8, "opmask operand out of range");
     let (pp, w) = width.kk();
     vex_rr(code, VexMap::Of, pp, w, false, 0x44, dst, 0, src);
 }

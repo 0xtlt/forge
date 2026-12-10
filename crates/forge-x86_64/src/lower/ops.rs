@@ -2055,6 +2055,18 @@ impl<'a> Lower<'a> {
                 me.emit(MInst::Store { op: StoreOp::V256, rs: value, mem: AMode::Base { base: ptr, disp: 0 } });
                 return ptr;
             }
+            if win64 && ty == Type::V512 {
+                // The same for a 64-byte-aligned temporary: 112 bytes on
+                // 16-byte alignment always hold one, at `(slot + 48) & -64`.
+                let slot = me.scratch_slot(112, 16);
+                let base = me.new_int();
+                me.emit(MInst::StackAddr { rd: base, slot, off: 48 });
+                let ptr = me.new_int();
+                me.emit(MInst::AluImm { op: AluOp::And, sz: Sz::Q, flags: false, rd: ptr, rn: base, imm: -64 });
+                let value = me.reg(a);
+                me.emit(MInst::Store { op: StoreOp::V512, rs: value, mem: AMode::Base { base: ptr, disp: 0 } });
+                return ptr;
+            }
             if ty.is_int() && ty.bits() < 32 && ext != ArgExt::None { me.ext32(a, ext == ArgExt::Sext) } else { me.reg(a) }
         };
         // Stack arguments (8-byte slots; integers are stored whole).
@@ -2122,9 +2134,13 @@ impl<'a> Lower<'a> {
         for &p in &rets {
             defs.insert(p);
         }
-        let keeps_ymm = !win64 && locs.iter().any(|&(loc, a, _)| matches!(loc, ArgLoc::Reg(_)) && self.ty(a) == Type::V256);
+        let keeps_ymm =
+            !win64 && locs.iter().any(|&(loc, a, _)| matches!(loc, ArgLoc::Reg(_)) && matches!(self.ty(a), Type::V256 | Type::V512));
         if sig.returns.iter().any(|r| r.ty == Type::V256) {
             self.c.has_v256_call_ret = true;
+        }
+        if sig.returns.iter().any(|r| r.ty == Type::V512) {
+            self.c.has_v512_call_ret = true;
         }
         if tail {
             let info = self.add_info(CallInfo { uses, keeps_ymm, ..Default::default() });

@@ -25,7 +25,7 @@
 //! register), so a cycle in progress is never disturbed.
 //! Edits never change the condition flags.
 
-use forge_codegen::{Literal, append_literals, intern_literal, intern_literal256};
+use forge_codegen::{Literal, append_literals, intern_literal, intern_literal256, intern_literal512};
 use forge_codegen::regalloc::{
     INST_IS_MOVE as INST_IS_MOVE_FLAG, INST_REUSE_COMMUTES as INST_REUSE_COMMUTES_FLAG, INST_REUSE_HINT as INST_REUSE_HINT_FLAG, INST_UNWINDS as INST_UNWINDS_FLAG, NO_CLOBBER as NO_CLOBBER_ID,
 };
@@ -35,7 +35,8 @@ use forge_codegen::{
 };
 use forge_ir::Function;
 
-use crate::encode::{self as enc, Mem, VexMap, VexPp};
+use crate::encode::{self as enc, KWidth, Mask, Mem, VecLen, VexMap, VexPp};
+use crate::evex::{self, EvexArgs, EvexOp, RegMem};
 use crate::inst::*;
 use crate::lower::LowerCtx;
 use crate::regs::*;
@@ -246,8 +247,15 @@ struct Frame {
     avx2: bool,
     /// Function uses 256-bit `ymm` values (`RegEnv::vector_units == 4`).
     ymm: bool,
-    /// Function executes `L=1` (256-bit) VEX ops or receives a `v256` in `ymm`:
-    /// emit `vzeroupper` before non-YMM calls, tail calls, and returns.
+    /// Function uses 512-bit `zmm` values (`RegEnv::vector_units == 8`):
+    /// vector moves and spills are `EVEX.512`. Set only with AVX512F.
+    zmm: bool,
+    /// The function's target features: no `EVEX` instruction is emitted
+    /// that they do not enable.
+    features: crate::X86Features,
+    /// Function executes `L=1` (256-bit) VEX ops, any 512-bit `EVEX` op, or
+    /// receives a `v256`/`v512` in `ymm`/`zmm`: emit `vzeroupper` before
+    /// non-YMM calls, tail calls, and returns.
     needs_vzeroupper: bool,
     xscratch: u8,
     needs_frame: bool,
@@ -300,6 +308,8 @@ struct Emitter<'a> {
     lines: &'a mut Vec<(u32, u64)>,
     remat_def: &'a [u32],
     table_values: &'a [u64],
+    /// The words of each `MInst::VConst512`.
+    consts512: &'a [[u64; 8]],
     value_tables: &'a mut ValueTables,
     code: &'a mut Vec<u8>,
     fixups: &'a mut Vec<Fixup>,
@@ -741,6 +751,7 @@ fn emit_once(
         lines: &mut ec.lines,
         remat_def: &ec.remat_def,
         table_values: &lc.table_values,
+        consts512: &lc.consts512,
         value_tables: &mut ec.value_tables,
         code: &mut ec.code,
         fixups: &mut ec.fixups,
@@ -1507,6 +1518,11 @@ fn is_pure_def(mi: &MInst) -> bool {
         | MInst::FConst { .. }
         | MInst::VConst { .. }
         | MInst::VConst256 { .. }
+        | MInst::VConst512 { .. }
+        | MInst::Evex { .. }
+        | MInst::EvexTern { .. }
+        | MInst::EvexCmpVec { .. }
+        | MInst::EvexToGpr { .. }
         | MInst::VConcat { .. }
         | MInst::VHalfHi { .. }
         | MInst::VexAlu256 { .. }
@@ -2135,6 +2151,7 @@ fn build_ra_func(lc: &mut LowerCtx, ec: &mut EmitCtx) -> R<()> {
             | MInst::FConst { rd, .. }
             | MInst::VConst { rd, .. }
             | MInst::VConst256 { rd, .. }
+            | MInst::VConst512 { rd, .. }
             | MInst::StackAddr { rd, .. }
             | MInst::SymbolAddr { rd, got: false, .. } => {
                 if let Some(v) = rd.as_vreg() {
@@ -2378,9 +2395,12 @@ fn layout_frame(lc: &LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function, dec
             c += ucount[u];
         }
         u += 1;
-        // Vector spill slots (16B or 32B) sit on 16-byte stack alignment
+        // Vector spill slots (16B, 32B or 64B) sit on 16-byte stack alignment
         // (never >16B so Win64 frames are never realigned; spills use unaligned vmovups).
-        let align = if u - start >= 2 { 16 } else { 8 };
+        // A 64-byte slot also starts at a multiple of 64 from rsp: its
+        // `EVEX` displacement then fits one byte (`disp8*64`) up to 8 KiB.
+        // That is an offset, not an alignment of rsp, which stays 16 bytes.
+        let align = if lc.zmm && u - start >= 8 { 64 } else if u - start >= 2 { 16 } else { 8 };
         items.push((c, 8 * (u - start) as u32, align, It::Spill(start, u)));
     }
     // The stack-protector canary is placed above everything else (below).
@@ -2531,8 +2551,9 @@ fn layout_frame(lc: &LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function, dec
             };
             from_rsp || from_rbp
         };
+        let unit_bytes = 8 * vec_units as i64;
         for &o in &spill_off {
-            if !can_address(o as i64) || !can_address(o as i64 + 16) {
+            if !can_address(o as i64) || !can_address(o as i64 + unit_bytes) {
                 return Err(too_big());
             }
         }
@@ -2560,9 +2581,9 @@ fn layout_frame(lc: &LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function, dec
         _ => (false, Vec::new()),
     };
     let unwind_help = ec.eh_out.unwind_help_slot.map(|k| ec.slot_off[k as usize] as u32);
-    let ymm = lc.ymm;
-    let sysv_v256_param = !win64 && f.sig.params.iter().any(|p| p.ty == forge_ir::Type::V256);
-    let edit_uses_ymm = ymm
+    let (ymm, zmm) = (lc.ymm, lc.zmm);
+    let sysv_wide_param = !win64 && f.sig.params.iter().any(|p| matches!(p.ty, forge_ir::Type::V256 | forge_ir::Type::V512));
+    let edit_uses_ymm = (ymm || zmm)
         && ec.ra_out.edits.iter().any(|e| {
             e.class == RegClass::Vector
                 && match (e.from, e.to) {
@@ -2570,19 +2591,21 @@ fn layout_frame(lc: &LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function, dec
                     (Loc::Remat(v), Loc::Reg(_)) => {
                         let di = ec.remat_def.get(v as usize).copied().unwrap_or(NONE);
                         di != NONE
-                            && matches!(
-                                lc.insts.get(di as usize),
-                                Some(MInst::VConst256 { bits, .. }) if *bits != [0, 0, 0, 0]
-                            )
+                            && match lc.insts.get(di as usize) {
+                                Some(MInst::VConst256 { bits, .. }) => *bits != [0, 0, 0, 0],
+                                Some(MInst::VConst512 { .. }) => true,
+                                _ => false,
+                            }
                     }
                     _ => true,
                 }
         });
     let needs_vzeroupper = lc.avx
-        && (sysv_v256_param
+        && (sysv_wide_param
             || lc.has_v256_call_ret
+            || lc.has_v512_call_ret
             || edit_uses_ymm
-            || lc.insts.iter().any(|mi| inst_uses_ymm(mi, ymm)));
+            || lc.insts.iter().any(|mi| inst_uses_ymm(mi, ymm || zmm)));
     Ok(Frame {
         win64: lc.win64,
         win64_abi: win64,
@@ -2590,6 +2613,8 @@ fn layout_frame(lc: &LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function, dec
         avx: lc.avx,
         avx2: lc.avx2,
         ymm,
+        zmm,
+        features: lc.features,
         needs_vzeroupper,
         xscratch,
         needs_frame,
@@ -2853,6 +2878,11 @@ fn dead_def_reg(mi: MInst) -> Option<PReg> {
         | MInst::FConst { rd, .. }
         | MInst::VConst { rd, .. }
         | MInst::VConst256 { rd, .. }
+        | MInst::VConst512 { rd, .. }
+        | MInst::Evex { rd, .. }
+        | MInst::EvexTern { rd, .. }
+        | MInst::EvexCmpVec { rd, .. }
+        | MInst::EvexToGpr { rd, .. }
         | MInst::VConcat { rd, .. }
         | MInst::VHalfHi { rd, .. }
         | MInst::VexAlu256 { rd, .. }
@@ -3268,13 +3298,19 @@ fn emit_body(
     Ok(())
 }
 
-/// True when `mi` emits at least one `L=1` (256-bit) VEX instruction.
-fn inst_uses_ymm(mi: &MInst, ymm: bool) -> bool {
+/// True when `mi` emits at least one `L=1` (256-bit) VEX instruction or
+/// a 512-bit `EVEX` one: either leaves the upper state dirty. `wide`: the
+/// function's vector moves are 256 or 512 bits.
+fn inst_uses_ymm(mi: &MInst, wide: bool) -> bool {
     match *mi {
-        MInst::Load { op: LoadOp::V256, .. }
-        | MInst::LoadSymbol { op: LoadOp::V256, .. }
-        | MInst::LoadTable { op: LoadOp::V256, .. }
-        | MInst::Store { op: StoreOp::V256, .. }
+        MInst::Load { op: LoadOp::V256 | LoadOp::V512, .. }
+        | MInst::LoadSymbol { op: LoadOp::V256 | LoadOp::V512, .. }
+        | MInst::LoadTable { op: LoadOp::V256 | LoadOp::V512, .. }
+        | MInst::Store { op: StoreOp::V256 | StoreOp::V512, .. }
+        | MInst::VConst512 { .. }
+        | MInst::EvexTern { .. }
+        | MInst::EvexCmpVec { .. }
+        | MInst::EvexToGpr { .. }
         | MInst::VConcat { .. }
         | MInst::VHalfHi { .. }
         | MInst::VexAlu256 { .. }
@@ -3294,7 +3330,8 @@ fn inst_uses_ymm(mi: &MInst, ymm: bool) -> bool {
         | MInst::Fma { kind: FmaKind::Ps256 | FmaKind::Pd256, .. } => true,
         // VConst256 [0; 4] emits L=0 `vxorps xmm, xmm, xmm`; non-zero emits L=1.
         MInst::VConst256 { bits, .. } => bits != [0, 0, 0, 0],
-        MInst::VMov { rd, rn } => ymm && rd != rn,
+        MInst::Evex { ll, .. } => ll != VecLen::L128,
+        MInst::VMov { rd, rn } => wide && rd != rn,
         _ => false,
     }
 }
@@ -3573,6 +3610,90 @@ impl Emitter<'_> {
     fn vmovups256_st(&mut self, s: u8, m: Mem) {
         enc::vex_rm(self.code, VexMap::Of, VexPp::None, false, true, 0x11, s, 0, m);
     }
+
+    // ------------------------------------------------- AVX-512 (EVEX)
+    //
+    // Every `EVEX` instruction goes through `evex_enc`, which refuses one
+    // the function's features do not enable. The lowering selects only
+    // enabled forms and returns `Unsupported` otherwise; this is the
+    // backstop, so a slip can never put an instruction the CPU may lack
+    // into the output.
+
+    fn evex_enc(&mut self, op: &EvexOp, a: EvexArgs) -> usize {
+        assert!(
+            op.enabled(a.ll, &self.frame.features),
+            "`{}` at {:?} selected in a function whose target features do not enable it",
+            op.name,
+            a.ll
+        );
+        op.encode(self.code, a)
+    }
+    /// `op` on registers, operands by role as in `MInst::Evex`.
+    #[allow(clippy::too_many_arguments)]
+    fn evex_rr(&mut self, op: &EvexOp, ll: VecLen, rd: u8, rn: u8, rm: u8, imm: u8, mask: Mask) {
+        let f = &op.form;
+        let (reg, vvvv, src) = match f.dst {
+            evex::Dst::Reg => (rd, if f.vvvv.is_some() { rn } else { 0 }, rm),
+            evex::Dst::Rm => (rm, 0, rd),
+            evex::Dst::Vvvv => (0, rd, rm),
+        };
+        self.evex_enc(op, EvexArgs { ll, reg, vvvv, rm: RegMem::Reg(src), mask, bcst: false, imm });
+    }
+    /// `op reg, [m]` (a load) or `op [m], reg` (a store): no `vvvv`.
+    fn evex_mem(&mut self, op: &EvexOp, ll: VecLen, reg: u8, m: Mem) -> usize {
+        self.evex_enc(op, EvexArgs { ll, reg, vvvv: 0, rm: RegMem::Mem(m), mask: Mask::NONE, bcst: false, imm: 0 })
+    }
+    fn vmovaps512(&mut self, d: u8, s: u8) {
+        if d != s {
+            self.evex_rr(&evex::VMOVAPS, VecLen::L512, d, s, s, 0, Mask::NONE);
+        }
+    }
+    /// Unaligned 64-byte spill and reload (`vmovups zmm`).
+    fn vmovups512_ld(&mut self, d: u8, m: Mem) -> usize {
+        self.evex_mem(&evex::VMOVUPS, VecLen::L512, d, m)
+    }
+    fn vmovups512_st(&mut self, s: u8, m: Mem) {
+        self.evex_mem(&evex::VMOVUPS_ST, VecLen::L512, s, m);
+    }
+    /// Unaligned 64-byte load and store of a `v512` (`vmovdqu64 zmm`).
+    fn vmovdqu512_ld(&mut self, d: u8, m: Mem) -> usize {
+        self.evex_mem(&evex::VMOVDQU64, VecLen::L512, d, m)
+    }
+    fn vmovdqu512_st(&mut self, s: u8, m: Mem) {
+        self.evex_mem(&evex::VMOVDQU64_ST, VecLen::L512, s, m);
+    }
+    /// A 512-bit constant: `vpxord` zeroes, `vpternlogd $0xff` sets every
+    /// bit, a 16-byte pattern repeated four times is broadcast from a
+    /// 16-byte literal (`vbroadcasti32x4`), anything else is loaded from a
+    /// 64-byte one.
+    fn vconst512(&mut self, rd: u8, bits: [u64; 8]) {
+        let ll = VecLen::L512;
+        if bits == [0; 8] {
+            self.evex_rr(&evex::VPXORD, ll, rd, rd, rd, 0, Mask::NONE);
+        } else if bits == [u64::MAX; 8] {
+            self.evex_rr(&evex::VPTERNLOGD, ll, rd, rd, rd, 0xFF, Mask::NONE);
+        } else if bits.chunks(2).all(|c| c == &bits[..2]) {
+            let idx = intern_literal(self.pool, bits[0] as u128 | (bits[1] as u128) << 64, 16);
+            let at = self.evex_mem(&evex::VBROADCASTI32X4, ll, rd, Mem::rip());
+            self.pool_fix.push((at as u32, idx));
+        } else {
+            let w = |k: usize| bits[2 * k] as u128 | (bits[2 * k + 1] as u128) << 64;
+            let idx = intern_literal512(self.pool, [w(0), w(1), w(2), w(3)], 64);
+            let at = self.vmovdqu512_ld(rd, Mem::rip());
+            self.pool_fix.push((at as u32, idx));
+        }
+    }
+    /// `kmov{kw} gpr, k1` after a compare or sign-bit move into `k1`.
+    fn kmov_from_k1(&mut self, kw: KWidth, gpr: u8) {
+        let f = &self.frame.features;
+        let ok = match kw {
+            KWidth::W => f.avx512f,
+            KWidth::B => f.avx512dq,
+            KWidth::D | KWidth::Q => f.avx512bw,
+        };
+        assert!(ok, "kmov{kw:?} selected in a function whose target features do not enable it");
+        enc::kmov_gk(self.code, kw, gpr, 1);
+    }
     /// SSE reg-reg: `op reg, rm` (re-encoded as VEX.128 when `frame.avx` and allowlisted).
     fn sse(&mut self, op: SseOp, reg: u8, rm: u8) {
         if self.frame.avx
@@ -3796,6 +3917,7 @@ impl Emitter<'_> {
             LoadOp::F64 => self.sse_m(sse::MOVSD, d, m),
             LoadOp::V128 => self.sse_m(sse::MOVUPS, d, m),
             LoadOp::V256 => self.vmovups256_ld(d, m),
+            LoadOp::V512 => self.vmovdqu512_ld(d, m),
             LoadOp::Z32x2 => self.sse_m(sse::PMOVZXDQ, d, m),
         }
     }
@@ -4253,6 +4375,7 @@ impl Emitter<'_> {
             (Some(a), Some(b)) => {
                 match (is_xmm(a), is_xmm(b)) {
                     (false, false) => if a != b { self.mov_rr(Sz::Q, hw(b), hw(a)); },
+                    (true, true) if class == RegClass::Vector && self.frame.zmm => self.vmovaps512(hw(b), hw(a)),
                     (true, true) if class == RegClass::Vector && self.frame.ymm => self.vmovaps256(hw(b), hw(a)),
                     (true, true) => self.movaps(hw(b), hw(a)),
                     // movq gpr <- xmm / xmm <- gpr (cycle through r11).
@@ -4266,7 +4389,10 @@ impl Emitter<'_> {
                 if !is_xmm(a) {
                     self.store64(hw(a), m);
                 } else if class == RegClass::Vector {
-                    if self.frame.ymm {
+                    if self.frame.zmm {
+                        // Unaligned 64-byte spill, like the 32-byte one.
+                        self.vmovups512_st(hw(a), m);
+                    } else if self.frame.ymm {
                         // Unaligned 32-byte spill (Win64 frames keep 16-byte stack alignment).
                         self.vmovups256_st(hw(a), m);
                     } else {
@@ -4282,7 +4408,9 @@ impl Emitter<'_> {
                 if !is_xmm(b) {
                     self.load64(hw(b), m);
                 } else if class == RegClass::Vector {
-                    if self.frame.ymm {
+                    if self.frame.zmm {
+                        self.vmovups512_ld(hw(b), m);
+                    } else if self.frame.ymm {
                         self.vmovups256_ld(hw(b), m);
                     } else {
                         self.sse_m(sse::MOVUPS, hw(b), m);
@@ -4296,7 +4424,12 @@ impl Emitter<'_> {
                 let (ms, md) = (self.spill(s), self.spill(d));
                 if self.xscratch_busy {
                     // The SSE scratch register is taken, so r11 is free (one scratch value at a time).
-                    let units = if class == RegClass::Vector { if self.frame.ymm { 4 } else { 2 } } else { 1 };
+                    let units = match class {
+                        RegClass::Vector if self.frame.zmm => 8,
+                        RegClass::Vector if self.frame.ymm => 4,
+                        RegClass::Vector => 2,
+                        _ => 1,
+                    };
                     for half in 0..units {
                         let (mut a, mut b) = (ms, md);
                         a.disp += 8 * half;
@@ -4305,7 +4438,10 @@ impl Emitter<'_> {
                         self.store64(R11H, b);
                     }
                 } else if class == RegClass::Vector {
-                    if self.frame.ymm {
+                    if self.frame.zmm {
+                        self.vmovups512_ld(self.frame.xscratch, ms);
+                        self.vmovups512_st(self.frame.xscratch, md);
+                    } else if self.frame.ymm {
                         self.vmovups256_ld(self.frame.xscratch, ms);
                         self.vmovups256_st(self.frame.xscratch, md);
                     } else {
@@ -4408,6 +4544,20 @@ impl Emitter<'_> {
                 self.vconst256(self.frame.xscratch, bits);
                 let m = self.spill(s);
                 self.vmovups256_st(self.frame.xscratch, m);
+            }
+            (MInst::VConst512 { idx, .. }, Loc::Reg(p)) => self.vconst512(hw(p), self.consts512[idx as usize]),
+            (MInst::VConst512 { idx, .. }, Loc::Stack(s)) if self.xscratch_busy => {
+                let m = self.spill(s);
+                for (k, &word) in self.consts512[idx as usize].iter().enumerate() {
+                    let mut dst = m;
+                    dst.disp += 8 * k as i32;
+                    self.store_imm64(dst, word);
+                }
+            }
+            (MInst::VConst512 { idx, .. }, Loc::Stack(s)) => {
+                self.vconst512(self.frame.xscratch, self.consts512[idx as usize]);
+                let m = self.spill(s);
+                self.vmovups512_st(self.frame.xscratch, m);
             }
             (MInst::StackAddr { slot, off, .. }, Loc::Reg(p)) => {
                 let m = self.amode(AMode::Slot { slot, off });
@@ -5021,6 +5171,7 @@ impl Emitter<'_> {
                     StoreOp::F64 => { self.sse_m(sse::MOVSD_ST, s, m); }
                     StoreOp::V128 => { self.sse_m(sse::MOVUPS_ST, s, m); }
                     StoreOp::V256 => self.vmovups256_st(s, m),
+                    StoreOp::V512 => self.vmovdqu512_st(s, m),
                 }
             }
             MInst::StoreImm { sz, imm, mem } => {
@@ -5163,7 +5314,9 @@ impl Emitter<'_> {
             }
             MInst::VMov { rd, rn } => {
                 if rd != rn {
-                    if self.frame.ymm {
+                    if self.frame.zmm {
+                        self.vmovaps512(h(rd), h(rn));
+                    } else if self.frame.ymm {
                         self.vmovaps256(h(rd), h(rn));
                     } else {
                         self.movaps(h(rd), h(rn));
@@ -5175,6 +5328,48 @@ impl Emitter<'_> {
             MInst::FConst { sz, rd, bits } => self.fconst(sz, h(rd), bits),
             MInst::VConst { rd, bits } => self.vconst(h(rd), bits),
             MInst::VConst256 { rd, bits } => self.vconst256(h(rd), bits),
+            MInst::VConst512 { rd, idx } => self.vconst512(h(rd), self.consts512[idx as usize]),
+            MInst::Evex { op, ll, rd, rn, rm, imm } => self.evex_rr(op, ll, h(rd), h(rn), h(rm), imm, Mask::NONE),
+            MInst::EvexTern { op, ll, rd, ra, rb, rc, imm } => {
+                let (d, a, b, c) = (h(rd), h(ra), h(rb), h(rc));
+                let copy = |me: &mut Self, d: u8, s: u8| {
+                    if d != s {
+                        me.evex_rr(&evex::VMOVDQA64, ll, d, s, s, 0, Mask::NONE);
+                    }
+                };
+                if d == a || (d != b && d != c) {
+                    copy(self, d, a);
+                    self.evex_rr(op, ll, d, b, c, imm, Mask::NONE);
+                } else {
+                    // `rd` holds another input: work in the scratch register.
+                    self.xscratch_mask = None;
+                    let x = self.frame.xscratch;
+                    copy(self, x, a);
+                    self.evex_rr(op, ll, x, b, c, imm, Mask::NONE);
+                    copy(self, d, x);
+                }
+            }
+            MInst::EvexCmpVec { cmp, to_vec, rd, rn, rm, imm } => {
+                let ll = VecLen::L512;
+                self.evex_enc(cmp, EvexArgs { ll, reg: 1, vvvv: h(rn), rm: RegMem::Reg(h(rm)), mask: Mask::NONE, bcst: false, imm });
+                let d = h(rd);
+                if to_vec.form.rm == evex::Opd::K {
+                    self.evex_enc(to_vec, EvexArgs { ll, reg: d, vvvv: 0, rm: RegMem::Reg(1), mask: Mask::NONE, bcst: false, imm: 0 });
+                } else {
+                    // `vpternlog rd{k1}{z}, rd, rd, $0xff`: ones where k1 is set.
+                    self.evex_enc(to_vec, EvexArgs { ll, reg: d, vvvv: d, rm: RegMem::Reg(d), mask: Mask::zero(1), bcst: false, imm: 0xFF });
+                }
+            }
+            MInst::EvexToGpr { op, kw, rd, rn, rm, imm } => {
+                let ll = VecLen::L512;
+                let a = if op.form.vvvv.is_some() {
+                    EvexArgs { ll, reg: 1, vvvv: h(rn), rm: RegMem::Reg(h(rm)), mask: Mask::NONE, bcst: false, imm }
+                } else {
+                    EvexArgs { ll, reg: 1, vvvv: 0, rm: RegMem::Reg(h(rn)), mask: Mask::NONE, bcst: false, imm: 0 }
+                };
+                self.evex_enc(op, a);
+                self.kmov_from_k1(kw, h(rd));
+            }
             MInst::VConcat { rd, lo, hi } => {
                 let opc = if self.frame.avx2 { 0x38 } else { 0x18 };
                 enc::vex_rr(self.code, VexMap::Of3a, VexPp::P66, false, true, opc, h(rd), h(lo), h(hi));
@@ -6445,6 +6640,8 @@ fn encode_inst_with(mi: &MInst, flags_live: bool, avx: bool, avx2: bool, ymm: bo
         avx,
         avx2,
         ymm,
+        zmm: false,
+        features: crate::X86Features { avx, avx2, ..Default::default() },
         needs_vzeroupper: false,
         xscratch: 15,
         needs_frame: false,
@@ -6475,6 +6672,7 @@ fn encode_inst_with(mi: &MInst, flags_live: bool, avx: bool, avx2: bool, ymm: bo
         lines: &mut lines,
         remat_def: &[],
         table_values: &[],
+        consts512: &[],
         value_tables: &mut ValueTables::default(),
         code: &mut code,
         fixups: &mut fixups,

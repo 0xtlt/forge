@@ -2,10 +2,14 @@
 # Carry-less multiplies against a scalar model, and the run-time detection of
 # VPCLMULQDQ: LLVM and Forge must detect it on the same CPUs. Forge's build
 # runs the 256-bit form as one VEX.256 instruction when the CPU has it; its
-# FORGE_NO_V256 build and the 512-bit form multiply each 128-bit lane with
-# PCLMULQDQ, so they run on any CPU with AVX (--run-256, --run-512).
+# FORGE_NO_V256=1 FORGE_NO_V512=1 build and the 512-bit form multiply each
+# 128-bit lane with PCLMULQDQ, so they run on any CPU with AVX (--run-256,
+# --run-512). Forge's default build keeps the 512-bit form's vectors in `zmm`
+# registers, so it runs it only when the CPU has AVX-512F and VPCLMULQDQ
+# (tests/x86_host.sh).
 #
-# RUNNER runs the binaries (an emulator for a CPU the host does not have).
+# RUNNER runs the binaries (an emulator for a CPU the host does not have;
+# HOST_AVX512=1 when it has AVX-512).
 # REQUIRE_VPCLMULQDQ=1 fails when the 256-bit instruction did not run.
 set -eu
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
@@ -17,6 +21,7 @@ RUSTC=${RUSTC:-$(command -v rustc || printf '%s/.cargo/bin/rustc' "$HOME")}
 RUNNER=${RUNNER:-}
 REQUIRE_VPCLMULQDQ=${REQUIRE_VPCLMULQDQ:-0}
 SRC=$ROOT/tests/rust/x86_vpclmulqdq.rs
+. "$ROOT/tests/x86_host.sh"
 if [ "$(uname -m)" = "arm64" ]; then
     export ROSETTA_ADVERTISE_AVX=1
 fi
@@ -25,6 +30,10 @@ mkdir -p "$OUT"
 require=
 if [ "$REQUIRE_VPCLMULQDQ" = "1" ]; then
     require=--require-vpclmulqdq
+fi
+zmm=
+if host_has avx512f vpclmulqdq; then
+    zmm=--run-512
 fi
 detected() {
     sed -n 's/.* vpclmulqdq=\([a-z]*\) .*/\1/p' "$1"
@@ -38,13 +47,13 @@ for opt in ${OPTS:-0 1 2 3}; do
     "$RUSTC" "+$TOOLCHAIN" --edition=2021 --target "$TARGET" -Copt-level="$opt" ${RUSTFLAGS_EXTRA:-} \
         "-Zcodegen-backend=$PLUGIN" "$SRC" -o "$OUT/forge-$opt"
     # shellcheck disable=SC2086
-    FORGE_NO_V256=1 "$RUSTC" "+$TOOLCHAIN" --edition=2021 --target "$TARGET" -Copt-level="$opt" ${RUSTFLAGS_EXTRA:-} \
+    FORGE_NO_V256=1 FORGE_NO_V512=1 "$RUSTC" "+$TOOLCHAIN" --edition=2021 --target "$TARGET" -Copt-level="$opt" ${RUSTFLAGS_EXTRA:-} \
         "-Zcodegen-backend=$PLUGIN" "$SRC" -o "$OUT/forge-nov256-$opt"
 
     # shellcheck disable=SC2086
     $RUNNER "$OUT/llvm-$opt" $require > "$OUT/llvm-$opt.txt"
     # shellcheck disable=SC2086
-    $RUNNER "$OUT/forge-$opt" --assert-forge-mask --run-512 $require > "$OUT/forge-$opt.txt"
+    $RUNNER "$OUT/forge-$opt" --assert-forge-mask $zmm $require > "$OUT/forge-$opt.txt"
     # shellcheck disable=SC2086
     $RUNNER "$OUT/forge-nov256-$opt" --assert-forge-mask --run-256 --run-512 $require > "$OUT/forge-nov256-$opt.txt"
     for build in forge forge-nov256; do

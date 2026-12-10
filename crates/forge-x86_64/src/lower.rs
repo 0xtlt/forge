@@ -29,6 +29,7 @@ use crate::regs::*;
 mod asm;
 mod ops;
 mod switch;
+mod v512;
 mod vec;
 
 /// A machine block produced by lowering.
@@ -62,13 +63,16 @@ pub struct AsmBlob {
 
 impl LowerCtx {
     /// Records the target features of the function about to be lowered.
-    /// `ymm` is whether it holds 256-bit values in `ymm` registers.
-    pub fn set_features(&mut self, features: crate::X86Features, ymm: bool) {
+    /// `ymm` is whether it holds 256-bit values in `ymm` registers, `zmm`
+    /// whether it holds 512-bit values in `zmm` registers.
+    pub fn set_features(&mut self, features: crate::X86Features, ymm: bool, zmm: bool) {
+        self.features = features;
         self.avx = features.avx;
         self.avx2 = features.avx2;
         self.fma = features.fma;
         self.vpclmulqdq = features.vpclmulqdq;
         self.ymm = ymm;
+        self.zmm = zmm;
     }
 }
 
@@ -87,8 +91,18 @@ pub struct LowerCtx {
     pub vpclmulqdq: bool,
     /// Function uses 256-bit `ymm` values (`avx && func.uses_v256()`).
     pub ymm: bool,
+    /// Function uses 512-bit `zmm` values (`avx512f && func.uses_v512()`):
+    /// every `Vector` register move and spill is 64 bytes wide.
+    pub zmm: bool,
+    /// Every target feature of the function. The `EVEX` instructions are
+    /// selected only when `features` enables them.
+    pub features: crate::X86Features,
     /// Any call in this function returns a `v256` value in `ymm`.
     pub has_v256_call_ret: bool,
+    /// Any call in this function returns a `v512` value in `zmm`.
+    pub has_v512_call_ret: bool,
+    /// The words of each `MInst::VConst512`.
+    pub consts512: Vec<[u64; 8]>,
     /// ELF thread-local options (`None` on other formats).
     pub tls: Option<forge_codegen::TlsOptions>,
     // per value
@@ -311,8 +325,8 @@ pub(crate) fn load_op(ty: Type) -> LoadOp {
         Type::F64 => LoadOp::F64,
         Type::V128 => LoadOp::V128,
         Type::V256 => LoadOp::V256,
-        // `Lower::run` rejects every function that uses a `v512`.
-        Type::I128 | Type::V512 => unreachable!(),
+        Type::V512 => LoadOp::V512,
+        Type::I128 => unreachable!(),
     }
 }
 
@@ -327,7 +341,8 @@ pub(crate) fn store_op(ty: Type) -> StoreOp {
         Type::F64 => StoreOp::F64,
         Type::V128 => StoreOp::V128,
         Type::V256 => StoreOp::V256,
-        Type::I128 | Type::V512 => unreachable!(),
+        Type::V512 => StoreOp::V512,
+        Type::I128 => unreachable!(),
     }
 }
 
@@ -343,8 +358,9 @@ impl<'a> Lower<'a> {
 
     pub fn run(&mut self) -> R<()> {
         let f = self.f;
-        if f.uses_v512() {
-            return Err(CodegenError::Unsupported("512-bit vectors (v512) are not supported on x86-64 yet".into()));
+        // No `zmm` register and no `EVEX` instruction without AVX512F.
+        if f.uses_v512() && !self.c.features.avx512f {
+            return Err(CodegenError::Unsupported("512-bit vectors (v512) require the `avx512f` target feature on x86-64".into()));
         }
         if f.uses_v256() && !self.c.avx {
             return Err(CodegenError::Unsupported("256-bit vectors (v256) require the `avx` target feature on x86-64".into()));
@@ -420,6 +436,8 @@ impl<'a> Lower<'a> {
         c.volatile_imm_store = false;
         c.has_calls = false;
         c.has_v256_call_ret = false;
+        c.has_v512_call_ret = false;
+        c.consts512.clear();
         c.tail_call = None;
         c.invoke_call = None;
         c.sret = None;
@@ -1659,7 +1677,7 @@ impl<'a> Lower<'a> {
         for (p, r, ty) in moves {
             self.emit(copy_inst(ty, p, r));
         }
-        let keeps_ymm = f.sig.returns.iter().any(|r| r.ty == Type::V256);
+        let keeps_ymm = f.sig.returns.iter().any(|r| matches!(r.ty, Type::V256 | Type::V512));
         let info = self.add_info(CallInfo { uses, keeps_ymm, ..Default::default() });
         self.emit(MInst::Ret { info });
         Ok(())

@@ -83,7 +83,6 @@ impl Type {
             _ => return None,
         })
     }
-    /// The integer type with the same width (identity for integers).
     /// The vector type twice as wide (`v128` to `v256`, `v256` to `v512`).
     pub fn double_vector(self) -> Option<Type> {
         match self {
@@ -100,6 +99,7 @@ impl Type {
             _ => None,
         }
     }
+    /// The integer type with the same width (identity for integers).
     pub fn as_int(self) -> Type {
         match self {
             Type::F16 => Type::I16,

@@ -399,6 +399,7 @@ fn analyze_guard_block(
             | MInst::FConst { rd, .. }
             | MInst::VConst { rd, .. }
             | MInst::VConst256 { rd, .. }
+            | MInst::VConst512 { rd, .. }
             | MInst::SymbolAddr { rd, .. }
             | MInst::Load { rd, mem: AMode::InArg { .. }, .. }
                 if !rd.is_virtual() && callee_saved.contains(rd.to_preg()) =>
@@ -1071,6 +1072,8 @@ mod tests {
             avx: false,
             avx2: false,
             ymm: false,
+            zmm: false,
+            features: crate::X86Features::default(),
             needs_vzeroupper: false,
             xscratch: 15,
             needs_frame: true,
