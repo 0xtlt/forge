@@ -155,7 +155,7 @@ pub fn lookup_isa_with_tls(triple: &str, tls: TlsOptions) -> Result<Box<dyn Targ
             }
         }
         _ => Err(Error(format!(
-            "target `{triple}` is not supported by Forge yet (supported: aarch64-apple-darwin, aarch64-unknown-linux-gnu, aarch64-unknown-linux-musl, x86_64-apple-darwin, x86_64-unknown-linux-gnu, x86_64-unknown-linux-musl, wasm32-unknown-unknown, wasm32-wasip1, wasm32-wasip2)"
+            "target `{triple}` is not supported by Forge yet (supported: aarch64-apple-darwin, aarch64-unknown-linux-gnu, aarch64-unknown-linux-musl, x86_64-apple-darwin, x86_64-unknown-linux-gnu, x86_64-unknown-linux-musl, wasm32-unknown-unknown, wasm32-wasip1, wasm32-wasip1-threads, wasm32-wasip2)"
         ))),
     }
 }
@@ -865,13 +865,13 @@ block2:
             let t = Triple::parse(triple).unwrap();
             assert_eq!((t.arch, t.os), (Arch::Wasm32, Os::Wasi), "{triple}");
         }
-        for triple in ["wasm32-wasip2", "wasm32-wasip1", "wasm32-unknown-unknown"] {
+        for triple in ["wasm32-wasip2", "wasm32-wasip1", "wasm32-wasip1-threads", "wasm32-unknown-unknown"] {
             let isa = lookup_isa(triple).unwrap_or_else(|e| panic!("{triple}: {e}"));
             assert_eq!(isa.triple().arch, Arch::Wasm32, "{triple}");
         }
         // A target without a backend is told the list, which names it.
         let e = lookup_isa("aarch64-unknown-none").err().expect("no bare-metal backend").to_string();
-        assert!(e.contains("wasm32-wasip1, wasm32-wasip2)"), "{e}");
+        assert!(e.contains("wasm32-wasip1, wasm32-wasip1-threads, wasm32-wasip2)"), "{e}");
 
         const IR: &str = "ptr32\nfunc @add(i32, i32) -> i32 export {\nblock0(v0: i32, v1: i32):\n  v2 = iadd v0, v1\n  return v2\n}\n";
         let object = |triple: &str| {
