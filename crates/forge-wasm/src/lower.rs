@@ -10,7 +10,7 @@ use smallvec::SmallVec;
 
 use crate::abi::{WasmSig, checked_align_up, ir_type_to_wasm, libcall_sig, lower_decl_sig, lower_sig, varargs_layout};
 use crate::cfg::{CfgPlan, ReducibleInfo, analyze_cfg};
-use crate::encode::{ValType, op, sleb32, sleb32_padded5, sleb64, uleb32, uleb32_padded5};
+use crate::encode::{ValType, catch, op, sleb32, sleb32_padded5, sleb64, uleb32, uleb32_padded5};
 use crate::locals::{Ctl, CtlOp, LocalOp, LocalOpKind};
 
 /// Label stack entry for tracking Wasm structured control-flow branch depths.
@@ -151,6 +151,30 @@ enum TailRole {
     MarkerCopy,
 }
 
+/// What a landing pad reads of the exception that enters it, which decides
+/// the catch clause of the `try_table` around its invoking call
+/// ([`LowerCx::plan_unwind`]).
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+enum PadClass {
+    /// Nothing (a pad that ends the program): `catch_all`.
+    Opaque,
+    /// The exception itself, to throw it again when the cleanup is done or
+    /// to catch it with the `__forge_wasm_catch` pseudo-op (`catch_unwind`):
+    /// `catch_all_ref`, the `exnref` kept in a local.
+    Rethrow,
+    /// The address of the `_Unwind_Exception`, read at once:
+    /// `catch $__cpp_exception`. The exceptions of another tag are not
+    /// Rust's to catch and go past, out of the function.
+    Pointer,
+    /// Both: `catch_all_ref`, then the address out of the `exnref`
+    /// ([`LowerCx::emit_exception_address`]), which an exception of
+    /// another tag does not have: it goes past, as with `Pointer`.
+    Both,
+}
+
+/// Symbol of the call that resumes unwinding at the end of a cleanup.
+const UNWIND_RESUME: &str = "_Unwind_Resume";
+
 /// Offsets below this go in a memarg ([`LowerCx::push_mem_base`]).
 const LOW_MEMORY: i64 = 1024;
 
@@ -266,6 +290,24 @@ struct LowerCx<'a> {
     tail_calls: Vec<Option<TailCall>>,
     /// Instruction index -> its part in a tail call.
     tail_role: Vec<TailRole>,
+    /// The function has landing pads to lower (`panic=unwind`): its
+    /// `invoke`s take their unwind edge when the invoking call throws.
+    has_pads: bool,
+    /// Instruction index -> an invoking call: emitted by its block's
+    /// terminator, inside a `try_table` (empty without pads).
+    invoking: Vec<bool>,
+    /// Block index -> for the destination of an unwind edge, what it reads
+    /// of the exception and its `landingpad` result (empty without pads).
+    pads: Vec<Option<(PadClass, Option<Value>)>>,
+    /// Value index -> the `exnref` local that follows an exception pointer
+    /// which may reach `_Unwind_Resume` (`u32::MAX`: none; empty when no
+    /// value has one). The pointer says which exception to throw again;
+    /// the `exnref` is what `throw_ref` takes.
+    exn_shadow: Vec<u32>,
+    /// Local holding the `__stack_pointer` of the function's body, which
+    /// every landing pad restores: the callee that threw never ran its
+    /// epilogue.
+    sp_base: Option<u32>,
 }
 
 fn widened_dwords(f: &Function, d: &InstData) -> Option<(Value, bool)> {
@@ -308,9 +350,22 @@ pub fn compile_function(decls: &ModuleDecls, func: &Function) -> Result<Compiled
             func.name
         )));
     }
-    if decls.unwind {
-        return Err(CodegenError::Unsupported("wasm32 unwinding requires LLVM or -Cpanic=abort".into()));
+    // Landing pads are `try_table`s. Without `panic=unwind` an `invoke` is
+    // a jump to its normal destination, as it always was.
+    let has_pads = decls.unwind && func.has_invoke();
+    if decls.unwind && !decls.wasm_features.contains(WasmFeatures::EXCEPTION_HANDLING) {
+        return Err(CodegenError::Unsupported(
+            "wasm32 unwinding needs the `exception-handling` target feature (or -Cpanic=abort)".into(),
+        ));
     }
+    // Unwind edges in the form the lowering expects (already the case for
+    // modules compiled through `forge::compile_module`).
+    let split = (has_pads && forge_ir::unwind::needs_unwind_split(func)).then(|| {
+        let mut f = func.clone();
+        forge_ir::unwind::split_unwind_edges(&mut f);
+        f
+    });
+    let func = split.as_ref().unwrap_or(func);
     check_byval(&func.sig)?;
     let entry = func.entry_block().ok_or_else(|| CodegenError::Invalid("function has no entry block".into()))?;
     // A local function returns its results on the operand stack
@@ -369,6 +424,11 @@ pub fn compile_function(decls: &ModuleDecls, func: &Function) -> Result<Compiled
         merge_stubs: Vec::new(),
         tail_calls: Vec::new(),
         tail_role: Vec::new(),
+        has_pads,
+        invoking: Vec::new(),
+        pads: Vec::new(),
+        exn_shadow: Vec::new(),
+        sp_base: None,
     };
 
     cx.plan_tail_calls()?;
@@ -381,14 +441,20 @@ pub fn compile_function(decls: &ModuleDecls, func: &Function) -> Result<Compiled
         cx.layout_frame()?;
     }
     cx.assign_locals(entry);
+    if has_pads {
+        cx.plan_unwind()?;
+    }
     cx.plan_zext();
     cx.plan_pairs();
     cx.plan_values();
 
     // Analyze CFG and emit structured control flow.
     let plan = analyze_cfg(func);
+    // A landing pad restores `__stack_pointer` to the frame, which is
+    // then allocated at entry: every pad is entered with the frame live.
     if let CfgPlan::Reducible(ref info) = plan
         && cx.frame_size > 0
+        && !has_pads
     {
         cx.plan_frame_home(info)?;
     }
@@ -396,6 +462,19 @@ pub fn compile_function(decls: &ModuleDecls, func: &Function) -> Result<Compiled
     // Emit shadow stack prologue if frame_size > 0 (unless it goes later).
     if cx.frame_size > 0 && cx.frame_home.is_none() {
         cx.emit_prologue();
+    }
+    if has_pads {
+        // Without a frame the pads restore the `__stack_pointer` the
+        // function was entered with.
+        cx.sp_base = Some(match cx.fp_local {
+            Some(fp) => fp,
+            None => {
+                let saved = cx.alloc_local(ValType::I32);
+                cx.emit_global_get_sp();
+                cx.emit_local_set(saved);
+                saved
+            }
+        });
     }
 
     match plan {
@@ -1347,6 +1426,11 @@ impl<'a> LowerCx<'a> {
         if self.is_const_query(inst) || f.num_results(inst) != 1 || self.tail_role.get(inst.index()).is_some_and(|&r| r != TailRole::None) {
             return false;
         }
+        // An invoking call runs inside its `try_table`, where the block's
+        // terminator emits it: never at the use of its result.
+        if self.invoking.get(inst.index()) == Some(&true) {
+            return false;
+        }
         let decl = self.decls.func(callee);
         if decl.sig.variadic_from.is_some() || decl.sig.returns.len() != 1 {
             return false;
@@ -1933,6 +2017,62 @@ impl<'a> LowerCx<'a> {
                 let dst = self.slot(self.func.first_result(inst));
                 self.emit_local_set(dst.lo);
             }
+            // `llvm.wasm.throw(0, exception)`: `throw $__cpp_exception`.
+            WasmIntrinsicKind::Throw => {
+                let args: SmallVec<[Value; 2]> = self.func.list(args).iter().copied().collect();
+                let typed = args.len() == 2 && args.iter().all(|&a| self.val_ty(a) == Type::I32) && self.func.num_results(inst) == 0;
+                if !typed {
+                    return Err(CodegenError::Invalid(format!("{}: wrong signature for the throw pseudo-op", self.func.name)));
+                }
+                if !self.decls.wasm_features.contains(WasmFeatures::EXCEPTION_HANDLING) {
+                    return Err(CodegenError::Unsupported(format!(
+                        "{}: `throw` needs the wasm32 `exception-handling` target feature",
+                        self.func.name
+                    )));
+                }
+                // LLVM numbers the tags it knows: 0 is `__cpp_exception`,
+                // the only one a Rust panic or a C++ exception has.
+                let tag = self.func.resolve(args[0]);
+                if !matches!(self.func.value_inst_data(tag), Some(&InstData::Iconst { imm: 0, .. })) {
+                    return Err(CodegenError::Unsupported(format!(
+                        "{}: only the `__cpp_exception` tag (0) can be thrown on wasm32",
+                        self.func.name
+                    )));
+                }
+                self.features_used.insert(WasmFeatures::EXCEPTION_HANDLING);
+                self.emit_local_get(self.slot(args[1]).lo);
+                self.emit_exit(op::THROW);
+                self.emit_tag_index();
+            }
+            // The address of the exception a pad caught, which one of
+            // another tag does not have: that one is thrown again, to the
+            // pad of this call when it is an invoking call.
+            WasmIntrinsicKind::Catch => {
+                let args: SmallVec<[Value; 1]> = self.func.list(args).iter().copied().collect();
+                let typed = args.len() == 1
+                    && self.val_ty(args[0]) == Type::I32
+                    && self.func.num_results(inst) == 1
+                    && self.func.value_type(self.func.first_result(inst)) == Type::I32;
+                if !typed {
+                    return Err(CodegenError::Invalid(format!("{}: wrong signature for the catch pseudo-op", self.func.name)));
+                }
+                if !self.decls.wasm_features.contains(WasmFeatures::EXCEPTION_HANDLING) {
+                    return Err(CodegenError::Unsupported(format!(
+                        "{}: `catch` needs the wasm32 `exception-handling` target feature",
+                        self.func.name
+                    )));
+                }
+                let dst = self.slot(self.func.first_result(inst)).lo;
+                match self.shadow_of(args[0]) {
+                    Some(shadow) => self.emit_exception_address(shadow, dst),
+                    // No `exnref` follows an address that no landing pad
+                    // of this function received: it is one of the tag's.
+                    None => {
+                        self.emit_local_get(self.slot(args[0]).lo);
+                        self.emit_local_set(dst);
+                    }
+                }
+            }
             // The marker of a guaranteed tail call is no instruction: its
             // result is its argument, where the call reads it.
             WasmIntrinsicKind::MustTail => {
@@ -2365,6 +2505,10 @@ impl<'a> LowerCx<'a> {
         if params.len() != 1 {
             return None;
         }
+        // An exception pointer travels with its `exnref`: two locals.
+        if self.shadow_of(params[0]).is_some() {
+            return None;
+        }
         let tys = ir_type_to_wasm(self.val_ty(params[0]));
         (tys.len() == 1).then(|| tys[0])
     }
@@ -2698,6 +2842,15 @@ impl<'a> LowerCx<'a> {
                 self.debug_assert_no_pending_multi_use(b);
                 self.emit_reducible_branch(info, b, dest)?;
             }
+            InstData::Invoke { ref normal, ref unwind, .. } if self.has_pads => {
+                // The landing pad and all it alone leads to sit in the
+                // `block` the call leaves when it returns: the pad never
+                // falls out of it, and the normal path follows.
+                self.emit_invoking_call(b, unwind.block)?;
+                self.emit_reducible_branch(info, b, unwind)?;
+                self.emit_end();
+                self.emit_reducible_branch(info, b, normal)?;
+            }
             InstData::Invoke { ref normal, .. } => {
                 // panic=abort on wasm32: unwind edge is never taken.
                 self.debug_assert_no_pending_multi_use(b);
@@ -2792,6 +2945,13 @@ impl<'a> LowerCx<'a> {
                 Ok(())
             };
             match *self.func.inst(term) {
+                InstData::Invoke { ref normal, ref unwind, .. } if self.has_pads => {
+                    // The landing pad is the dispatcher's next state.
+                    self.emit_invoking_call(b, unwind.block)?;
+                    jump_to(self, unwind)?;
+                    self.emit_end();
+                    jump_to(self, normal)?;
+                }
                 InstData::Jump { ref dest } | InstData::Invoke { normal: ref dest, .. } => {
                     self.debug_assert_no_pending_multi_use(b);
                     jump_to(self, dest)?;
@@ -3045,6 +3205,31 @@ impl<'a> LowerCx<'a> {
         if params.is_empty() {
             return;
         }
+        // The `exnref` of each exception pointer that has one follows it,
+        // in parallel too. A source that is no exception (the null pointer
+        // of an edge that is not an unwind edge) has none: null.
+        if !self.exn_shadow.is_empty() {
+            let mut shadows: SmallVec<[(Option<u32>, u32); 2]> = SmallVec::new();
+            for (&arg, &param) in args.iter().zip(params) {
+                let Some(dst) = self.shadow_of(param) else { continue };
+                let src = self.shadow_of(arg);
+                if src != Some(dst) {
+                    shadows.push((src, dst));
+                }
+            }
+            for &(src, _) in &shadows {
+                match src {
+                    Some(src) => self.emit_local_get(src),
+                    None => {
+                        self.emit_op(op::REF_NULL);
+                        self.code.push(ValType::ExnRef as u8);
+                    }
+                }
+            }
+            for &(_, dst) in shadows.iter().rev() {
+                self.emit_local_set(dst);
+            }
+        }
         // On a stack machine, pushing all sources first and popping into
         // destinations in reverse order implements arbitrary parallel copies
         // (including permutation cycles) with zero temporary locals.
@@ -3154,9 +3339,12 @@ impl<'a> LowerCx<'a> {
         let insts = self.func.block_insts(b);
         let non_term = insts.len().saturating_sub(1);
         for &inst in &insts[..non_term] {
-            // A tail call is emitted by the terminator, a sunk instruction
-            // after the others.
-            if self.sink[inst.index()] || self.tail_role.get(inst.index()) == Some(&TailRole::Call) {
+            // A tail call and an invoking call are emitted by the
+            // terminator, a sunk instruction after the others.
+            if self.sink[inst.index()]
+                || self.tail_role.get(inst.index()) == Some(&TailRole::Call)
+                || self.invoking.get(inst.index()) == Some(&true)
+            {
                 continue;
             }
             if !self.skip[inst.index()] {
@@ -3342,6 +3530,12 @@ impl<'a> LowerCx<'a> {
                     }
                     return Ok(());
                 }
+                // The end of a cleanup throws its exception again: no
+                // unwinder is called.
+                if let Some(exception) = self.unwind_resume(inst) {
+                    self.emit_resume(exception);
+                    return Ok(());
+                }
                 // A `__forge_wasm_*` pseudo-op (the frontend's import for a
                 // WebAssembly instruction) is that instruction, not a call.
                 if fdecl.linkage == forge_ir::Linkage::Import
@@ -3432,6 +3626,10 @@ impl<'a> LowerCx<'a> {
             InstData::Fence { .. } => {
                 // Single-threaded wasm32: memory fence is a no-op.
             }
+            // What the pad reads of its exception was written where the
+            // `try_table` of its invoking call landed
+            // ([`LowerCx::emit_invoking_call`]).
+            InstData::LandingPad if self.has_pads => {}
             InstData::LandingPad => {
                 let res = self.slot(self.func.first_result(inst));
                 self.emit_i32_const(0);
@@ -4423,6 +4621,341 @@ impl<'a> LowerCx<'a> {
             }
         }
         Ok(())
+    }
+
+    // ------------------------------------------------------------------ unwinding
+
+    /// The `exnref` local of an exception pointer that has one.
+    #[inline]
+    fn shadow_of(&self, v: Value) -> Option<u32> {
+        self.exn_shadow.get(self.func.resolve(v).index()).copied().filter(|&local| local != u32::MAX)
+    }
+
+    /// The exception `inst` resumes unwinding with, when it is the call of
+    /// `_Unwind_Resume` that ends a cleanup.
+    fn unwind_resume(&self, inst: Inst) -> Option<Value> {
+        if !self.decls.unwind {
+            return None;
+        }
+        let InstData::Call { callee, args } = *self.func.inst(inst) else { return None };
+        let decl = self.decls.func(callee);
+        let args = self.func.list(args);
+        (decl.linkage == forge_ir::Linkage::Import && decl.name == UNWIND_RESUME && args.len() == 1).then(|| args[0])
+    }
+
+    /// The exception `inst` catches, when it is the `__forge_wasm_catch`
+    /// pseudo-op ([`WasmIntrinsicKind::Catch`]).
+    fn caught_exception(&self, inst: Inst) -> Option<Value> {
+        let InstData::Call { callee, args } = *self.func.inst(inst) else { return None };
+        let decl = self.decls.func(callee);
+        let args = self.func.list(args);
+        (decl.linkage == forge_ir::Linkage::Import
+            && args.len() == 1
+            && forge_ir::wasm_intrinsic::lookup(&decl.name).is_some_and(|i| i.kind == WasmIntrinsicKind::Catch))
+        .then(|| args[0])
+    }
+
+    /// Lowers the unwind edges of a function that has some: checks their
+    /// form, marks the invoking calls and decides what each landing pad
+    /// receives ([`PadClass`]).
+    ///
+    /// A pad is told by the uses of its `landingpad` result, followed
+    /// through the block parameters that carry it, and not by the `catch`
+    /// flag of its `invoke`: the inliner sets that flag on the cleanups of
+    /// a body it inlines under a catching call. A value that reaches
+    /// `_Unwind_Resume` is thrown again, and so may one that reaches the
+    /// `__forge_wasm_catch` pseudo-op, so an `exnref` local follows it
+    /// from parameter to parameter; any other use reads the address of the
+    /// exception.
+    fn plan_unwind(&mut self) -> Result<(), CodegenError> {
+        let f = self.func;
+        let invalid = |what: String| CodegenError::Invalid(format!("{}: {what}", f.name));
+        let mut in_edges = vec![0u32; f.blocks.len()];
+        for &b in &f.layout {
+            if let Some(term) = f.terminator(b) {
+                f.for_each_dest(term, |bc| in_edges[bc.block.index()] += 1);
+            }
+        }
+        self.invoking = vec![false; f.insts.len()];
+        self.pads = vec![None; f.blocks.len()];
+        // Parameter <- argument, over every edge.
+        let mut edges: Vec<(Value, Value)> = Vec::new();
+        // Value index -> read as an address, thrown again.
+        let mut pointer = vec![false; f.values.len()];
+        let mut resumed = vec![false; f.values.len()];
+        let mut landing: Vec<(Block, Value)> = Vec::new();
+        for &b in &f.layout {
+            let insts = f.block_insts(b);
+            for &i in insts {
+                match *f.inst(i) {
+                    InstData::Jump { .. } | InstData::Invoke { .. } | InstData::Trap { .. } => {}
+                    InstData::Brif { cond, .. } => pointer[f.resolve(cond).index()] = true,
+                    InstData::Switch { arg, .. } => pointer[f.resolve(arg).index()] = true,
+                    _ => match self.unwind_resume(i).or_else(|| self.caught_exception(i)) {
+                        Some(exception) => resumed[f.resolve(exception).index()] = true,
+                        None => f.for_each_arg(i, |v| pointer[f.resolve(v).index()] = true),
+                    },
+                }
+            }
+            let Some(&term) = insts.last() else { continue };
+            f.for_each_dest(term, |bc| {
+                for (&arg, &param) in f.list(bc.args).iter().zip(f.block_params(bc.block)) {
+                    edges.push((f.resolve(param), f.resolve(arg)));
+                }
+            });
+            let InstData::Invoke { unwind, .. } = *f.inst(term) else { continue };
+            let pad = unwind.block;
+            let call = insts.len().checked_sub(2).map(|k| insts[k]).filter(|&i| f.inst(i).is_call());
+            let Some(call) = call else {
+                return Err(invalid(format!("the `invoke` of {b} does not follow its invoking call")));
+            };
+            if !unwind.args.is_empty() || !f.block_params(pad).is_empty() || in_edges[pad.index()] != 1 {
+                return Err(invalid(format!("the landing pad {pad} is not entered by one unwind edge without arguments")));
+            }
+            self.invoking[call.index()] = true;
+            let result = f.block_insts(pad).iter().find(|&&i| matches!(*f.inst(i), InstData::LandingPad)).map(|&i| f.first_result(i));
+            self.pads[pad.index()] = Some((PadClass::Opaque, result));
+            if let Some(result) = result {
+                landing.push((pad, result));
+            }
+        }
+        if landing.is_empty() {
+            return Ok(());
+        }
+        // What an argument is read as, its parameters are too: to a fixed
+        // point, from the parameters back to what feeds them.
+        loop {
+            let mut changed = false;
+            for &(param, arg) in &edges {
+                for flags in [&mut pointer, &mut resumed] {
+                    if flags[param.index()] && !flags[arg.index()] {
+                        flags[arg.index()] = true;
+                        changed = true;
+                    }
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        // The values an exception pointer flows into.
+        let mut derived = vec![false; f.values.len()];
+        for &(_, result) in &landing {
+            derived[result.index()] = true;
+        }
+        loop {
+            let mut changed = false;
+            for &(param, arg) in &edges {
+                if derived[arg.index()] && !derived[param.index()] {
+                    derived[param.index()] = true;
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        for &(pad, result) in &landing {
+            let class = match (resumed[result.index()], pointer[result.index()]) {
+                (false, false) => PadClass::Opaque,
+                (true, false) => PadClass::Rethrow,
+                (false, true) => PadClass::Pointer,
+                (true, true) => PadClass::Both,
+            };
+            self.pads[pad.index()] = Some((class, Some(result)));
+        }
+        if (0..f.values.len()).any(|v| derived[v] && resumed[v]) {
+            self.exn_shadow = vec![u32::MAX; f.values.len()];
+            for v in 0..f.values.len() {
+                if derived[v] && resumed[v] {
+                    self.exn_shadow[v] = self.alloc_local(ValType::ExnRef);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// `block` with one result.
+    fn emit_typed_block(&mut self, result: ValType) {
+        self.emit_ctl(Ctl::Block);
+        self.emit_op(op::BLOCK);
+        self.code.push(result as u8);
+        self.labels.push(Label::Anon);
+    }
+
+    /// The index of the `__cpp_exception` tag, for the linker to fill in.
+    fn emit_tag_index(&mut self) {
+        let offset = self.code.len() as u32;
+        uleb32_padded5(&mut self.code, 0);
+        self.relocs.push(Reloc { offset, kind: RelocKind::WasmTagIndexLeb, target: RelocTarget::WasmCppException, addend: 0 });
+    }
+
+    /// `try_table` without a result and with these catch clauses: each a
+    /// kind of [`catch`] and the label it branches to, counted from outside
+    /// the `try_table`. The two kinds that name a tag name
+    /// `__cpp_exception`. Each clause is an edge out of the body
+    /// ([`Ctl::Catch`]), recorded here and by [`LowerCx::emit_catch_edges`].
+    fn emit_try_table(&mut self, clauses: &[(u8, u32)]) {
+        self.features_used.insert(WasmFeatures::EXCEPTION_HANDLING);
+        self.emit_ctl(Ctl::Block);
+        self.emit_op(op::TRY_TABLE);
+        self.code.push(op::BLOCK_VOID);
+        uleb32(&mut self.code, clauses.len() as u32);
+        for &(kind, label) in clauses {
+            self.code.push(kind);
+            if matches!(kind, catch::CATCH | catch::CATCH_REF) {
+                self.emit_tag_index();
+            }
+            uleb32(&mut self.code, label);
+        }
+        self.labels.push(Label::Anon);
+        self.emit_catch_edges(clauses);
+    }
+
+    /// The edges of the clauses of the `try_table` being emitted, from
+    /// this point of its body.
+    fn emit_catch_edges(&mut self, clauses: &[(u8, u32)]) {
+        for &(_, label) in clauses {
+            self.emit_ctl(Ctl::Catch(label + 1));
+        }
+    }
+
+    /// Whether reading `v` now would emit a call: the pending result of a
+    /// call, or of an instruction that reads one.
+    fn pending_call(&self, v: Value, depth: u32) -> bool {
+        let f = self.func;
+        let local = self.value_locals[f.resolve(v).index()].lo;
+        let Some(&LocalSrc::Pending(inst)) = self.local_src.get(local as usize) else { return false };
+        if f.inst(inst).is_call() || depth > MAX_DEFER_DEPTH {
+            return true;
+        }
+        let mut found = false;
+        for_each_lowered_arg(f, inst, |a| found |= self.pending_call(a, depth + 1));
+        found
+    }
+
+    /// Throws again the exception whose address is `exception`
+    /// (`_Unwind_Resume`): the `exnref` that came with it, unchanged. An
+    /// address no `exnref` follows is thrown as a new `__cpp_exception`.
+    fn emit_resume(&mut self, exception: Value) {
+        self.features_used.insert(WasmFeatures::EXCEPTION_HANDLING);
+        match self.shadow_of(exception) {
+            Some(shadow) => {
+                self.emit_local_get(shadow);
+                self.emit_exit(op::THROW_REF);
+            }
+            None => {
+                self.emit_local_get(self.slot(exception).lo);
+                self.emit_exit(op::THROW);
+                self.emit_tag_index();
+            }
+        }
+    }
+
+    /// Emits the invoking call of `b` and the entry of its landing pad
+    /// `pad`, in the shape LLVM gives them:
+    ///
+    /// ```text
+    /// block                         ;; left when the call returns
+    ///   block (result exnref)       ;; or i32, or nothing
+    ///     try_table (catch_all_ref 0)
+    ///       <the invoking call>
+    ///       br 2
+    ///     end
+    ///     unreachable
+    ///   end
+    ///   local.set $exception
+    ///   <restore __stack_pointer>
+    ///   ;; the caller emits the pad here, then the `end`
+    /// ```
+    ///
+    /// Only the invoking call runs inside the `try_table`: no other call of
+    /// the block unwinds to this pad.
+    fn emit_invoking_call(&mut self, b: Block, pad: Block) -> Result<(), CodegenError> {
+        let f = self.func;
+        let insts = f.block_insts(b);
+        let call = insts[insts.len() - 2];
+        debug_assert!(self.invoking[call.index()], "{b} ends in an `invoke` without its invoking call");
+        let (class, result) = self.pads[pad.index()].expect("the destination of an unwind edge is a landing pad");
+        // A call still to be emitted where the invoking call reads its
+        // result would run inside the `try_table` too.
+        let mut args: SmallVec<[Value; 8]> = SmallVec::new();
+        f.for_each_arg(call, |v| args.push(v));
+        for v in args {
+            if self.pending_call(v, 0) {
+                self.force_pending(v);
+            }
+        }
+        self.emit_block(Label::Anon);
+        let clause = match class {
+            PadClass::Opaque => {
+                self.emit_block(Label::Anon);
+                catch::CATCH_ALL
+            }
+            PadClass::Rethrow | PadClass::Both => {
+                self.emit_typed_block(ValType::ExnRef);
+                catch::CATCH_ALL_REF
+            }
+            PadClass::Pointer => {
+                self.emit_typed_block(ValType::I32);
+                catch::CATCH
+            }
+        };
+        let clauses = [(clause, 0)];
+        self.emit_try_table(&clauses);
+        self.emit_inst(call)?;
+        self.debug_assert_no_pending_multi_use(b);
+        self.emit_catch_edges(&clauses);
+        self.emit_br(2);
+        self.emit_end();
+        self.emit_exit(op::UNREACHABLE);
+        self.emit_end();
+        match (class, result) {
+            (PadClass::Opaque, _) | (_, None) => {}
+            (PadClass::Pointer, Some(result)) => self.emit_local_set(self.slot(result).lo),
+            (PadClass::Rethrow, Some(result)) => {
+                let shadow = self.shadow_of(result).expect("an exception thrown again has an `exnref` local");
+                self.emit_local_set(shadow);
+            }
+            (PadClass::Both, Some(result)) => {
+                let shadow = self.shadow_of(result).expect("an exception thrown again has an `exnref` local");
+                self.emit_local_set(shadow);
+                self.emit_exception_address(shadow, self.slot(result).lo);
+            }
+        }
+        // The callee that threw never ran its epilogue.
+        let sp = self.sp_base.expect("a function with landing pads keeps its stack pointer");
+        self.emit_local_get(sp);
+        self.emit_global_set_sp();
+        Ok(())
+    }
+
+    /// Sets `dst` to the address of the `_Unwind_Exception` the `exnref`
+    /// local `exn` holds: thrown again inside a `try_table` that catches it
+    /// right back with its value. An exception of another tag (the
+    /// embedder's) has no address to give the pad: nothing catches it here
+    /// and it goes on, as it passes LLVM's `catch` of the tag, to the pad
+    /// of the invoking call this is emitted for (a `__forge_wasm_catch`
+    /// that unwinds to the cleanup around it) or out of the function.
+    ///
+    /// ```text
+    /// block (result i32)
+    ///   try_table (catch $__cpp_exception 0)
+    ///     local.get $exn  throw_ref
+    ///   end
+    ///   unreachable
+    /// end
+    /// local.set $dst
+    /// ```
+    fn emit_exception_address(&mut self, exn: u32, dst: u32) {
+        self.emit_typed_block(ValType::I32);
+        self.emit_try_table(&[(catch::CATCH, 0)]);
+        self.emit_local_get(exn);
+        self.emit_exit(op::THROW_REF);
+        self.emit_end();
+        self.emit_exit(op::UNREACHABLE);
+        self.emit_end();
+        self.emit_local_set(dst);
     }
 
     // ------------------------------------------------------------------ tail calls

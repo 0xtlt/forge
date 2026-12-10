@@ -18,7 +18,7 @@ rustup target add --toolchain nightly-2026-11-13 <triple>
 | `x86_64-unknown-linux-musl` | `linux-x64` | **Nothing**: static binary linked with the bundled `rust-lld` |
 | `aarch64-unknown-linux-gnu` | `linux-arm64-gnu` | Native on Linux. From a Mac, a Linux linker (see below) |
 | `x86_64-unknown-linux-gnu` | `linux-x64-gnu` | Native on Linux. From a Mac, a Linux linker (see below) |
-| `wasm32-unknown-unknown` | `wasm`, `wasm32` | `panic = "abort"` (see [WebAssembly](#webassembly)) |
+| `wasm32-unknown-unknown` | `wasm`, `wasm32` | `panic = "abort"`, or [unwinding](#unwinding) with `exception-handling` (see [WebAssembly](#webassembly)) |
 | `wasm32-wasip1` | `wasi`, `wasip1` | `panic = "abort"` |
 | `wasm32-wasip1-threads` | — | `panic = "abort"`. Threads over a shared memory (see [WebAssembly](#webassembly)) |
 | `wasm32-wasip2` | `wasip2` | `panic = "abort"`. The output is a component (see [WASI 0.2 components](#wasi-02-components)) |
@@ -103,7 +103,7 @@ wasmtime run target/wasm32-wasip2/release/app.wasm
 
 The `forge-wasm` crate compiles Forge IR directly into relocatable WebAssembly objects (Linking Convention v2), which `wasm-ld` / `rust-lld -flavor wasm` link. Limitations:
 
-- Units without `-Cpanic=abort` (including tests) are compiled with LLVM, and `forge` prints a note when that happens.
+- Units without `-Cpanic=abort` (including tests) are compiled with LLVM unless the `exception-handling` feature is on (see [Unwinding](#unwinding)), and `forge` prints a note when that happens.
 - Only WebAssembly 2.0 is supported (see below).
 
 ### WebAssembly 2.0 only
@@ -138,6 +138,21 @@ forge build --release --target wasm32-wasip1-threads
 - `wasm32-wasip1-threads` needs a runtime with wasi-threads. `wasmtime` no longer has it; `tests/wasm/wasi_threads.mjs` runs such a module in Node, one Worker per thread.
 - The prebuilt std of `wasm32-unknown-unknown` has no `atomics`, and the linker refuses to put it in a shared memory: there `--shared-memory` needs `no_std` or `-Zbuild-std`, as with LLVM.
 - Atomics are at most 64 bits wide (`max-atomic-width`), as with LLVM.
+
+### Unwinding
+
+With the `exception-handling` target feature Forge compiles wasm32 code that unwinds (`-Cpanic=unwind`): landing pads are the `try_table` blocks of WebAssembly 3.0 (never the `try` / `catch` / `delegate` of the earlier proposal), a panic is the `throw` of the `__cpp_exception` tag with the address of the exception, cleanups end in `throw_ref`, and `catch_unwind` takes the exceptions of the tag only. An exception of the embedder's (a JavaScript `Error`, another tag) runs every cleanup it unwinds through, inlined under a `catch_unwind` or around one, and goes past, the same object as it came. Every landing pad restores `__stack_pointer` first, so the frames an exception unwound are released. The objects import the tag as LLVM's do (`env.__cpp_exception`, `R_WASM_TAG_INDEX_LEB`), and link with LLVM's.
+
+```sh
+RUSTFLAGS="-Cpanic=unwind -Ctarget-feature=+exception-handling" \
+  forge build --release --target wasm32-wasip1 -Zbuild-std=std,panic_unwind
+```
+
+- The feature is on with `-Ctarget-feature=+exception-handling` or `-Ctarget-cpu=bleeding-edge`, the last `+exception-handling` / `-exception-handling` winning. `forge` gives a unit that unwinds without one of them to LLVM, as before (`--no-llvm-fallback` fails the build instead).
+- The prebuilt std of the wasm32 targets aborts on a panic: a program only unwinds with a std built for it (`-Zbuild-std=std,panic_unwind`), as with LLVM. `FORGE_BUILD_STD=1` adds `panic_unwind` when the build unwinds.
+- The crate that defines the tag does it in `global_asm!` (std's `unwind`: `.globl`, `.tagtype` and a label). Forge writes the object of such assembly itself: no C compiler that knows wasm32 is needed. Other wasm32 `global_asm!` still goes to the system assembler (`clang`).
+- The module needs an engine with `try_table` and `exnref` (Node 22 or later runs them).
+- `tests/run_wasm_eh.sh` compares Forge builds with LLVM builds in Node: a `no_std` crate (with tail calls, `atomics` and `FORGE_LTO=1` too) and a std program, at every optimization level.
 
 ## Apple platforms
 

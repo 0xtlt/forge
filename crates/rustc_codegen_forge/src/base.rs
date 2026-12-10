@@ -102,14 +102,17 @@ impl<'tcx> ModuleCx<'tcx> {
         };
         // Landing pads need the LSDA and personality in the object's unwind
         // tables (Mach-O, ELF and MinGW x64), or MSVC C++ EH funclets (MSVC
-        // x64). Elsewhere panics keep the old behaviour (no cleanup code:
+        // x64); on wasm32 they are `try_table`s, which need the
+        // `exception-handling` feature (`init` refuses to unwind without
+        // it). Elsewhere panics keep the old behaviour (no cleanup code:
         // build with `-Cpanic=abort`).
         let msvc = tcx.sess.target.llvm_target == "x86_64-pc-windows-msvc";
-        let unwind = tcx.sess.panic_strategy().unwinds()
-            && (tcx.sess.target.llvm_target.contains("apple") || tcx.sess.target.llvm_target.contains("linux")
+        let wasm = tcx.sess.target.arch == rustc_target::spec::Arch::Wasm32;
+        let native = (tcx.sess.target.llvm_target.contains("apple") || tcx.sess.target.llvm_target.contains("linux")
                 || tcx.sess.target.llvm_target == "x86_64-pc-windows-gnu" || msvc)
-            && matches!(tcx.sess.target.arch, rustc_target::spec::Arch::AArch64 | rustc_target::spec::Arch::X86_64)
-            && !crate::env_flag("FORGE_NO_UNWIND");
+            && matches!(tcx.sess.target.arch, rustc_target::spec::Arch::AArch64 | rustc_target::spec::Arch::X86_64);
+        let wasm_eh = wasm && tcx.sess.internal_target_features.contains(&rustc_span::Symbol::intern("exception-handling"));
+        let unwind = tcx.sess.panic_strategy().unwinds() && (native || wasm_eh) && !crate::env_flag("FORGE_NO_UNWIND");
         let explicit_fp16 = if tcx.sess.target.arch == rustc_target::spec::Arch::AArch64 {
             tcx.sess.opts.cg.target_feature.split(',').rev().find_map(|f| match f {
                 "+fp16" => Some(true),
@@ -1250,7 +1253,9 @@ fn exc_var(fx: &mut FunctionCx<'_, '_, '_>) -> forge_ir::builder::Variable {
 
 /// Declares the personality routine of the functions with landing pads.
 pub(crate) fn declare_personality(fx: &mut FunctionCx<'_, '_, '_>) {
-    if fx.mcx.module.decls.personality.is_some() {
+    // WebAssembly has no unwind tables for a personality to read: the
+    // engine finds the `try_table` that catches.
+    if fx.mcx.module.decls.personality.is_some() || fx.tcx.sess.target.arch == rustc_target::spec::Arch::Wasm32 {
         return;
     }
     let id = match fx.tcx.lang_items().eh_personality() {

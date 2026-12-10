@@ -1727,8 +1727,11 @@ fn no_llvm_fallback_refuses_units_llvm_would_compile() {
 
     // wasm32 unwinds by default; with panic = "abort" its units are Forge's.
     let wasm = ["build", "--target", "wasm32-unknown-unknown"];
-    refused(&run(&wasm, &[]), "wasm32 units without -Cpanic=abort use LLVM");
+    refused(&run(&wasm, &[]), "wasm32 units without -Cpanic=abort or -Ctarget-feature=+exception-handling use LLVM");
     built(&run(&wasm, &[("CARGO_PROFILE_DEV_PANIC", "abort")]));
+    // With exception handling they are Forge's when they unwind too.
+    built(&run(&wasm, &[("RUSTFLAGS", "-Ctarget-feature=+exception-handling")]));
+    refused(&run(&wasm, &[("RUSTFLAGS", "-Ctarget-feature=-exception-handling")]), "wasm32 units without -Cpanic=abort or -Ctarget-feature=+exception-handling use LLVM");
 
     // Doc tests whose rustdocflags select another backend; Forge's own is Forge.
     let cranelift = ("RUSTDOCFLAGS", "-Zcodegen-backend=cranelift");
@@ -1876,7 +1879,7 @@ fn no_llvm_fallback_refuses_units_rustflags_take_from_forge() {
     refused(
         &["build", "--target", "wasm32-unknown-unknown", "--no-llvm-fallback"],
         &[("CARGO_PROFILE_DEV_PANIC", "abort"), ("DEMO_FLAGS", "--target wasm32-unknown-unknown -C panic=abort -C panic=unwind")],
-        "would be compiled with LLVM, as it unwinds (-C panic=unwind) and Forge compiles wasm32 code only with -Cpanic=abort",
+        "would be compiled with LLVM, as it unwinds (-C panic=unwind) and Forge compiles wasm32 code that unwinds only with -Ctarget-feature=+exception-handling",
     );
     // Without the option: the backend the flags select.
     let out = f.forge(&["build"], &[cranelift]);

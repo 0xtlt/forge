@@ -14054,6 +14054,89 @@ block4: cold
 }
 
 #[test]
+fn wasm_cleanups_resume_into_catch_pads_and_still_jump_into_cleanups() {
+    // block2 is a cleanup that resumes into the catch pad block4, and so
+    // does block5, the cleanup of a body inlined under the catching call.
+    // block7 resumes into the cleanup block9 under a call that does not
+    // catch. With WebAssembly exception handling only block7 jumps: a
+    // cleanup that continued in the handler would be entered as the
+    // handler is, by Rust's exceptions only, and those of the embedder
+    // would skip it.
+    let src = r#"
+unwind
+decl @__forge_test_throw(i64) import cold
+decl @_Unwind_Resume(ptr) import cold
+decl @sink(i64) import nounwind
+func @f(i64) -> i64 export {
+block0(v0: i64):
+  v10 = iconst.i64 1
+  v11 = band v0, v10
+  call @__forge_test_throw(v11)
+  invoke block1, unwind block2
+block1:
+  v12 = iconst.i64 2
+  v13 = band v0, v12
+  call @__forge_test_throw(v13)
+  invoke block6, catch block5
+block6:
+  v14 = iconst.i64 4
+  v15 = band v0, v14
+  call @__forge_test_throw(v15)
+  invoke block8, unwind block7
+block8:
+  return v0
+block2: cold
+  v1 = landingpad
+  call @sink(v0)
+  call @_Unwind_Resume(v1)
+  invoke block3, catch block4
+block5: cold
+  v5 = landingpad
+  call @sink(v13)
+  call @_Unwind_Resume(v5)
+  invoke block3, catch block4
+block7: cold
+  v7 = landingpad
+  call @sink(v15)
+  call @_Unwind_Resume(v7)
+  invoke block3, unwind block9
+block3: cold
+  trap 1
+block4: cold
+  v2 = landingpad
+  v3 = iconst.i64 -1
+  return v3
+block9: cold
+  v9 = landingpad
+  call @sink(v10)
+  call @_Unwind_Resume(v9)
+  trap 1
+}
+"#;
+    let runs: Vec<_> = (0..8).map(|x| ("f", vec![Val::i64(x)])).collect();
+    for wasm_eh in [false, true] {
+        let mut m = parse(src);
+        m.decls.wasm_features.set(forge_ir::WasmFeatures::EXCEPTION_HANDLING, wasm_eh);
+        let decls = m.decls.clone();
+        let cx = PassCtx { decls: &decls, level: OptLevel::O2, attrs: None };
+        let f = m.bodies.iter_mut().flatten().next().unwrap();
+        assert!(crate::cfg_simplify::chain_resumes(f, &cx));
+        forge_ir::verify::verify_function(f, Some(&decls)).unwrap();
+        // Repeating the pass leaves the resumes it kept.
+        assert!(!crate::cfg_simplify::chain_resumes(f, &cx));
+        check_runs(src, &m, &runs);
+        let t = text(&m, "f");
+        // The resume that ends block9 stays; those into block4 stay with
+        // the feature, each still under its catching call, next to the
+        // one of block1. The unwind edge of block7 is gone either way.
+        let kept = if wasm_eh { 2 } else { 0 };
+        assert_eq!(t.matches("call @_Unwind_Resume").count(), 1 + kept, "wasm_eh: {wasm_eh}\n{t}");
+        assert_eq!(t.matches(", catch block").count(), 1 + kept, "wasm_eh: {wasm_eh}\n{t}");
+        assert_eq!(t.matches(", unwind block").count(), 2, "wasm_eh: {wasm_eh}\n{t}");
+    }
+}
+
+#[test]
 fn msvc_catching_bodies_stay_out_of_cleanup_code() {
     let src = r#"
 unwind

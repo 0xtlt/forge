@@ -740,6 +740,22 @@ pub(crate) fn codegen_intrinsic_call<'tcx>(
                 fx.bcx.switch_to_block(caught);
                 let e = fx.bcx.landingpad();
                 let ptr = fx.ptr_ty();
+                // On wasm32 the pad receives every exception, and only
+                // Rust's are for `catch_fn`: the pseudo-op gives the
+                // address of one and throws any other again (the
+                // embedder's, which has none). That one unwinds to what
+                // is around this call, as it goes past LLVM's `catch` of
+                // the tag.
+                let e = if fx.tcx.sess.target.arch == rustc_target::spec::Arch::Wasm32 {
+                    let id = fx.mcx.lib_func(forge_ir::wasm_intrinsic::CATCH, &[ptr], &[ptr]);
+                    fx.mcx.module.decls.funcs[id.index()].nounwind = false;
+                    let call = fx.bcx.call(id, &[e], &[ptr]);
+                    let address = fx.bcx.func.first_result(call);
+                    crate::base::invoke_after_call(fx, true);
+                    address
+                } else {
+                    e
+                };
                 let sig2 = forge_ir::Signature::new(&[ptr, ptr], &[]);
                 let sig2 = fx.bcx.func.import_signature(sig2);
                 fx.bcx.call_indirect(sig2, catch_fn, &[data, e]);
