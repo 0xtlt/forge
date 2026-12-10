@@ -1577,6 +1577,30 @@ fn inline_policy(module: &ForgeModule) -> crate::backend::InlinePolicy {
     }
 }
 
+/// `--emit=llvm-ir`: Forge has no LLVM IR, so the file rustc expects for a
+/// regular codegen unit holds the unit's Forge IR as lowered from MIR. rustc
+/// copies the file of a single unit to the crate's `.ll` output and fails
+/// when it is missing.
+fn emit_ir_text(
+    output_filenames: &rustc_session::config::OutputFilenames,
+    module: &ForgeModule,
+    kind: ModuleKind,
+    name: &str,
+) -> Result<Option<PathBuf>, String> {
+    if kind != ModuleKind::Regular || !output_filenames.outputs.contains_key(&OutputType::LlvmAssembly) {
+        return Ok(None);
+    }
+    let path = output_filenames.temp_path_for_cgu(OutputType::LlvmAssembly, name);
+    let text = ir_text(name, &module.module);
+    std::fs::write(&path, text).map_err(|e| format!("error writing {}: {e}", path.display()))?;
+    Ok(Some(path))
+}
+
+/// The text of an `--emit=llvm-ir` file.
+fn ir_text(name: &str, module: &crate::backend::ir::Module) -> String {
+    format!("; Forge IR of codegen unit {name} (rustc_codegen_forge emits no LLVM IR)\n{module}")
+}
+
 fn emit_module(
     output_filenames: &rustc_session::config::OutputFilenames,
     save_temps: bool,
@@ -1586,6 +1610,7 @@ fn emit_module(
     name: String,
 ) -> Result<CompiledModule, String> {
     let mut module = module;
+    let ir_file = emit_ir_text(output_filenames, &module, kind, &name)?;
     let is_dylib = matches!(module.lto, crate::lto::Role::Link { is_dylib: true, .. });
     let mut cache = whole_program_cache(&module, &name);
     if let Some((object, hint)) = &cache {
@@ -1625,7 +1650,7 @@ fn emit_module(
                 dwarf_object: None,
                 bytecode: None,
                 assembly: None,
-                llvm_ir: None,
+                llvm_ir: ir_file,
                 #[cfg(not(forge_rustc_1_100))]
                 links_from_incr_cache: Vec::new(),
             });
@@ -1764,7 +1789,7 @@ fn emit_module(
         dwarf_object: None,
         bytecode: None,
         assembly: None,
-        llvm_ir: None,
+        llvm_ir: ir_file,
         #[cfg(not(forge_rustc_1_100))]
         links_from_incr_cache: Vec::new(),
     })

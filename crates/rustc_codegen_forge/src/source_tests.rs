@@ -87,3 +87,70 @@ fn c_variadic_definitions_match_llvm_and_c() {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+/// `--emit=llvm-ir` succeeds and leaves the unit's Forge IR in the `.ll`
+/// file rustc expects (rustc failed to copy a file that was never written),
+/// here for one symbol declared with two types
+/// (`tests/ui/statics/issue-91050-{1,2}.rs`).
+#[test]
+fn emit_llvm_ir_writes_forge_ir() {
+    let Some(plugin) = plugin() else { return };
+    let dir = scratch("emit-ir");
+    let src = dir.join("clashing_statics.rs");
+    std::fs::write(
+        &src,
+        r#"
+pub mod before {
+    #[unsafe(no_mangle)]
+    pub static GLOBAL1: [u8; 1] = [1];
+    unsafe extern "C" {
+        pub static GLOBAL3: [u8; 1];
+    }
+    pub unsafe fn first() -> u8 {
+        unsafe { GLOBAL3[0] }
+    }
+}
+pub mod inner {
+    unsafe extern "C" {
+        pub static GLOBAL1: u8;
+        pub static GLOBAL2: u8;
+        pub static GLOBAL3: u8;
+    }
+    pub fn call() -> u8 {
+        unsafe { GLOBAL1 + GLOBAL2 + GLOBAL3 }
+    }
+}
+pub mod after {
+    #[unsafe(no_mangle)]
+    pub static GLOBAL2: [u8; 1] = [2];
+}
+"#,
+    )
+    .unwrap();
+    let compile = |emit: &str| {
+        let out = rustc()
+            .arg(format!("-Zcodegen-backend={}", plugin.display()))
+            .args(["--edition=2021", "--crate-type=rlib", "--crate-name=clashing", "-Cno-prepopulate-passes"])
+            .arg(format!("--emit={emit}"))
+            .arg("--out-dir")
+            .arg(&dir)
+            .arg(&src)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "--emit={emit}: {}", String::from_utf8_lossy(&out.stderr));
+        assert!(out.stderr.is_empty(), "--emit={emit}: {}", String::from_utf8_lossy(&out.stderr));
+    };
+    let ll = dir.join("clashing.ll");
+    for emit in ["llvm-ir", "llvm-ir,obj", "llvm-ir,link"] {
+        let _ = std::fs::remove_file(&ll);
+        compile(emit);
+        let text = std::fs::read_to_string(&ll).unwrap_or_else(|e| panic!("--emit={emit}: {}: {e}", ll.display()));
+        assert!(text.starts_with("; Forge IR of codegen unit clashing."), "--emit={emit}: {text}");
+        for symbol in ["@GLOBAL1", "@GLOBAL2", "@GLOBAL3"] {
+            assert!(text.contains(symbol), "--emit={emit}: no {symbol} in {text}");
+        }
+    }
+    assert!(dir.join("clashing.o").is_file());
+    assert!(dir.join("libclashing.rlib").is_file());
+    let _ = std::fs::remove_dir_all(&dir);
+}
