@@ -282,7 +282,10 @@ impl EvexOp {
     /// That displacement counts from the end of the instruction, which
     /// lies one byte further when the form has an immediate.
     pub fn encode(&self, code: &mut Vec<u8>, a: EvexArgs) -> usize {
-        debug_assert!(self.accepts(&a), "{}: invalid operands {a:?}", self.name);
+        // A real check, not a debug one: operands out of range would set
+        // the wrong prefix bits, and `{k0}{z}` or a stray mask would change
+        // what the instruction does, without any other sign.
+        assert!(self.accepts(&a), "{}: invalid operands {a:?}", self.name);
         let reg = match self.form.reg {
             RegSlot::Opd(_) => a.reg,
             RegSlot::Digit(d) => d,
@@ -808,6 +811,43 @@ mod tests {
         // Lengths the form does not exist at.
         assert!(!VBROADCASTI64X4.accepts(&EvexArgs { ll: VecLen::L256, ..store }));
         assert!(!VPERMD.accepts(&rr(VecLen::L128, 0, 1, 2)));
+    }
+
+    /// `encode` checks its operands in every build, not only with debug
+    /// assertions: an operand it cannot encode is a panic, never bytes.
+    #[test]
+    #[should_panic(expected = "invalid operands")]
+    fn encode_rejects_zeroing_without_a_mask() {
+        let mut code = Vec::new();
+        VPADDD.encode(&mut code, EvexArgs { mask: Mask { k: 0, zeroing: true }, ..rr(VecLen::L512, 0, 1, 2) });
+    }
+
+    #[test]
+    #[should_panic(expected = "invalid operands")]
+    fn encode_rejects_a_register_past_its_field() {
+        let mut code = Vec::new();
+        VPADDD.encode(&mut code, rr(VecLen::L512, 32, 1, 2));
+    }
+
+    #[test]
+    #[should_panic(expected = "invalid operands")]
+    fn encode_rejects_an_extended_base_register() {
+        let mut code = Vec::new();
+        VMOVDQU64.encode(&mut code, EvexArgs { rm: RegMem::Mem(Mem::base(16, 0)), ..rr(VecLen::L512, 0, 0, 0) });
+    }
+
+    #[test]
+    #[should_panic(expected = "zeroing needs a write mask")]
+    fn prefix_rejects_zeroing_without_a_mask() {
+        let mut code = Vec::new();
+        encode::evex_rr(&mut code, VexMap::Of, VexPp::P66, false, VecLen::L512, 0xFE, 0, 1, 2, Mask { k: 0, zeroing: true });
+    }
+
+    #[test]
+    #[should_panic(expected = "opmask operand out of range")]
+    fn kmov_rejects_an_opmask_past_k7() {
+        let mut code = Vec::new();
+        encode::kmov_kg(&mut code, encode::KWidth::W, 8, 0);
     }
 
     #[test]
