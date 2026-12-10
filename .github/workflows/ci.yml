@@ -234,21 +234,48 @@ jobs:
           FORGE_BACKEND: ${{ github.workspace }}/target-plugin-1.99.1/release/${{ matrix.plugin }}
         run: cargo +1.99.1 test --locked -p rustc_codegen_forge --lib --target-dir target-plugin-1.99.1
 
+      # Keep the shared store between runs: a CI runner starts empty, so without
+      # this every run is a cold build. The key is computed once and reused by
+      # the restore and save steps. A per-run suffix is needed because a cache
+      # entry is immutable; restore-keys still pick up the previous run's store.
+      - name: Compute the Forge store cache key
+        id: forge-store
+        env:
+          CACHE_KEY: forge-store-${{ matrix.target }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}-${{ github.run_id }}-${{ github.run_attempt }}
+          RESTORE_KEY: forge-store-${{ matrix.target }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}-
+          FALLBACK_KEY: forge-store-${{ matrix.target }}-
+        run: |
+          {
+            echo "key=$CACHE_KEY"
+            echo "restore-key=$RESTORE_KEY"
+            echo "fallback-key=$FALLBACK_KEY"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Restore the Forge store
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/forge-store
+          key: ${{ steps.forge-store.outputs.key }}
+          restore-keys: |
+            ${{ steps.forge-store.outputs.restore-key }}
+            ${{ steps.forge-store.outputs.fallback-key }}
+
       - name: Smoke test forge build --release on stable 1.100.1 and 1.99.1
         run: |
           set -eu
           cargo build --release --locked -p forge-tool --target-dir target-plugin
           FORGE_HOME=$(mktemp -d)
           export FORGE_HOME
-          export FORGE_STORE="$FORGE_HOME/store"
+          export FORGE_STORE="$RUNNER_TEMP/forge-store"
+          mkdir -p "$FORGE_STORE"
           trap 'rm -rf "$FORGE_HOME"' EXIT
           target-plugin/release/forge setup \
             --backend "target-plugin-stable/release/${{ matrix.plugin }}" \
             --backend "target-plugin-1.99.1/release/${{ matrix.plugin }}"
           (cd "$FORGE_HOME" && PATH="$FORGE_HOME/bin:$PATH" "$FORGE_HOME/bin/forge" doctor)
-          (cd bench/realworld && "$FORGE_HOME/bin/forge" +1.100.1 build --release --no-store)
+          (cd bench/realworld && "$FORGE_HOME/bin/forge" +1.100.1 build --release)
           bench/realworld/target/release/realworld >/dev/null
-          (cd bench/realworld && "$FORGE_HOME/bin/forge" +1.99.1 build --release --no-store)
+          (cd bench/realworld && "$FORGE_HOME/bin/forge" +1.99.1 build --release)
           bench/realworld/target/release/realworld >/dev/null
 
       # `#[no_mangle]` and other attributes reach the backend differently in
@@ -258,6 +285,27 @@ jobs:
           RUSTC_BOOTSTRAP: "1"
           FORGE_TOOLCHAIN: "1.100.1"
         run: tests/run_forge_lto_cli.sh "$PWD/target-plugin-stable/release/${{ matrix.plugin }}"
+
+      # Bound the cache and save the trimmed store. Save only from main: a pull
+      # request's cache is scoped to that PR and would only consume the quota.
+      - name: Trim the Forge store
+        id: trim
+        if: always()
+        env:
+          FORGE_STORE: ${{ runner.temp }}/forge-store
+        run: |
+          set -eu
+          if [ -d "$FORGE_STORE" ] && [ -x target-plugin/release/forge ]; then
+            target-plugin/release/forge store gc --max-size 2G
+          fi
+          if [ -d "$FORGE_STORE" ]; then echo "save=true" >> "$GITHUB_OUTPUT"; else echo "save=false" >> "$GITHUB_OUTPUT"; fi
+
+      - name: Save the Forge store
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.trim.outputs.save == 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/forge-store
+          key: ${{ steps.forge-store.outputs.key }}
 
   windows:
     name: test (x86_64-pc-windows-msvc)
