@@ -114,6 +114,43 @@ struct EdgeStub {
     sample: BlockCall,
 }
 
+/// What a tail call calls ([`LowerCx::plan_tail_calls`]).
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+enum TailTarget {
+    /// `return_call` of the function.
+    Direct(forge_ir::FuncId),
+    /// `return_call_indirect` of the function's table slot: its sret
+    /// thunk, when the function itself returns on the operand stack.
+    Table(forge_ir::FuncId),
+    /// `return_call_indirect` of this table index.
+    Indirect(Value),
+}
+
+/// A call that leaves the function: `return_call[_indirect]` in place of
+/// `call[_indirect]` and `return`.
+#[derive(Copy, Clone, Debug)]
+struct TailCall {
+    call: Inst,
+    target: TailTarget,
+    /// Marked by `__forge_wasm_musttail`: it frees the frame first. The
+    /// others are only taken by a function without a frame.
+    guaranteed: bool,
+}
+
+/// The part an instruction has in a tail call.
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+enum TailRole {
+    None,
+    /// The call: emitted by its block's terminator.
+    Call,
+    /// A `__forge_wasm_musttail` marker whose call names its function: no
+    /// code.
+    Marker,
+    /// A marker whose result is read (the table index of its call) or
+    /// marks no call: a copy of its argument.
+    MarkerCopy,
+}
+
 /// Offsets below this go in a memarg ([`LowerCx::push_mem_base`]).
 const LOW_MEMORY: i64 = 1024;
 
@@ -224,6 +261,11 @@ struct LowerCx<'a> {
     edge_stubs: Vec<EdgeStub>,
     /// Merge block index -> indices into `edge_stubs` hosted right inside its `block`.
     merge_stubs: Vec<SmallVec<[u32; 2]>>,
+    /// Block index -> the tail call that ends it
+    /// ([`LowerCx::plan_tail_calls`]).
+    tail_calls: Vec<Option<TailCall>>,
+    /// Instruction index -> its part in a tail call.
+    tail_role: Vec<TailRole>,
 }
 
 fn widened_dwords(f: &Function, d: &InstData) -> Option<(Value, bool)> {
@@ -325,9 +367,19 @@ pub fn compile_function(decls: &ModuleDecls, func: &Function) -> Result<Compiled
         in_frame: Vec::new(),
         edge_stubs: Vec::new(),
         merge_stubs: Vec::new(),
+        tail_calls: Vec::new(),
+        tail_role: Vec::new(),
     };
 
+    cx.plan_tail_calls()?;
     cx.layout_frame()?;
+    // Only a function without a frame takes the tail calls nothing
+    // guarantees: laid out again with the scratch of those calls.
+    if cx.frame_size > 0 && cx.drop_unguaranteed_tail_calls() {
+        cx.slot_offsets.clear();
+        cx.call_scratch_offset = 0;
+        cx.layout_frame()?;
+    }
     cx.assign_locals(entry);
     cx.plan_zext();
     cx.plan_pairs();
@@ -370,7 +422,9 @@ pub fn compile_function(decls: &ModuleDecls, func: &Function) -> Result<Compiled
         cx.code.pop();
         cx.ctl_ops.pop();
         cx.num_insts -= 1;
-    } else if !cx.wasm_sig.wasm_type.results.is_empty() && !matches!(cx.last_op, op::UNREACHABLE | op::BR | op::BR_TABLE) {
+    } else if !cx.wasm_sig.wasm_type.results.is_empty()
+        && !matches!(cx.last_op, op::UNREACHABLE | op::BR | op::BR_TABLE | op::RETURN_CALL | op::RETURN_CALL_INDIRECT)
+    {
         cx.emit_exit(op::UNREACHABLE);
     }
 
@@ -486,6 +540,11 @@ impl<'a> LowerCx<'a> {
     /// Bytes and alignment of the frame's call scratch area `inst` uses
     /// (`(0, 1)`: none).
     fn inst_scratch_need(&self, inst: Inst) -> Result<(u32, u32), CodegenError> {
+        // A tail call reads no result: the callee writes where the caller
+        // was told to.
+        if self.tail_role.get(inst.index()) == Some(&TailRole::Call) {
+            return Ok((0, 1));
+        }
         Ok(match *self.func.inst(inst) {
             InstData::Call { callee, args } => {
                 let decl = self.decls.func(callee);
@@ -1285,7 +1344,7 @@ impl<'a> LowerCx<'a> {
     fn deferrable_call(&self, inst: Inst) -> bool {
         let f = self.func;
         let InstData::Call { callee, .. } = *f.inst(inst) else { return false };
-        if self.is_const_query(inst) || f.num_results(inst) != 1 {
+        if self.is_const_query(inst) || f.num_results(inst) != 1 || self.tail_role.get(inst.index()).is_some_and(|&r| r != TailRole::None) {
             return false;
         }
         let decl = self.decls.func(callee);
@@ -1874,6 +1933,16 @@ impl<'a> LowerCx<'a> {
                 let dst = self.slot(self.func.first_result(inst));
                 self.emit_local_set(dst.lo);
             }
+            // The marker of a guaranteed tail call is no instruction: its
+            // result is its argument, where the call reads it.
+            WasmIntrinsicKind::MustTail => {
+                if self.tail_role.get(inst.index()) == Some(&TailRole::MarkerCopy) {
+                    let a = self.func.list(args)[0];
+                    self.emit_local_get(self.slot(a).lo);
+                    let dst = self.slot(self.func.first_result(inst));
+                    self.emit_local_set(dst.lo);
+                }
+            }
         }
         Ok(())
     }
@@ -2262,7 +2331,7 @@ impl<'a> LowerCx<'a> {
                 // through lost its `br 0`, its argument is on the stack);
                 // anything else before the `end` (a void `if` both arms of
                 // which branch out) is never run past.
-                if !matches!(self.last_op, op::BR | op::BR_TABLE | op::RETURN | op::UNREACHABLE) {
+                if !matches!(self.last_op, op::BR | op::BR_TABLE | op::RETURN | op::UNREACHABLE | op::RETURN_CALL | op::RETURN_CALL_INDIRECT) {
                     self.emit_exit(op::UNREACHABLE);
                 }
                 self.emit_end();
@@ -2619,6 +2688,11 @@ impl<'a> LowerCx<'a> {
 
     fn emit_reducible_terminator(&mut self, info: &ReducibleInfo, b: Block) -> Result<(), CodegenError> {
         let term = self.func.terminator(b).ok_or_else(|| CodegenError::Invalid(format!("{b} has no terminator")))?;
+        if let Some(tail) = self.tail_calls.get(b.index()).copied().flatten() {
+            self.emit_tail_call(b, tail)?;
+            self.debug_assert_no_pending(b);
+            return Ok(());
+        }
         match *self.func.inst(term) {
             InstData::Jump { ref dest } => {
                 self.debug_assert_no_pending_multi_use(b);
@@ -2650,7 +2724,7 @@ impl<'a> LowerCx<'a> {
                     self.debug_assert_no_pending_multi_use(b);
                     self.emit_if();
                     self.emit_reducible_branch(info, b, then_dest)?;
-                    if matches!(self.last_op, op::RETURN | op::UNREACHABLE | op::BR | op::BR_TABLE) {
+                    if matches!(self.last_op, op::RETURN | op::UNREACHABLE | op::BR | op::BR_TABLE | op::RETURN_CALL | op::RETURN_CALL_INDIRECT) {
                         // The arm leaves before its end: the other one
                         // needs no `else`, it follows the `if`.
                         self.emit_end();
@@ -2703,6 +2777,11 @@ impl<'a> LowerCx<'a> {
             self.emit_end();
             self.emit_block_body(b)?;
             let term = self.func.terminator(b).ok_or_else(|| CodegenError::Invalid(format!("{b} has no terminator")))?;
+            if let Some(tail) = self.tail_calls.get(b.index()).copied().flatten() {
+                self.emit_tail_call(b, tail)?;
+                self.debug_assert_no_pending(b);
+                continue;
+            }
             let jump_to = |cx: &mut Self, bc: &BlockCall| -> Result<(), CodegenError> {
                 cx.emit_parallel_copy(bc);
                 let target_idx = block_to_idx[bc.block.index()];
@@ -3075,7 +3154,9 @@ impl<'a> LowerCx<'a> {
         let insts = self.func.block_insts(b);
         let non_term = insts.len().saturating_sub(1);
         for &inst in &insts[..non_term] {
-            if self.sink[inst.index()] {
+            // A tail call is emitted by the terminator, a sunk instruction
+            // after the others.
+            if self.sink[inst.index()] || self.tail_role.get(inst.index()) == Some(&TailRole::Call) {
                 continue;
             }
             if !self.skip[inst.index()] {
@@ -4339,6 +4420,307 @@ impl<'a> LowerCx<'a> {
                 self.emit_local_set(dst.lo);
             } else {
                 self.emit_op(op::DROP);
+            }
+        }
+        Ok(())
+    }
+
+    // ------------------------------------------------------------------ tail calls
+
+    /// Whether `inst` calls the `__forge_wasm_musttail` marker.
+    fn is_musttail_marker(&self, inst: Inst) -> bool {
+        let InstData::Call { callee, .. } = *self.func.inst(inst) else { return false };
+        let d = self.decls.func(callee);
+        d.linkage == forge_ir::Linkage::Import
+            && forge_ir::wasm_intrinsic::lookup(&d.name).is_some_and(|i| i.kind == WasmIntrinsicKind::MustTail)
+    }
+
+    /// Whether `call`, the last instruction of `b` before its terminator,
+    /// is followed by the `return` of exactly its results: the terminator
+    /// is that `return`, or a jump to a block that only returns what the
+    /// jump passes it.
+    fn returns_results_of(&self, b: Block, call: Inst) -> bool {
+        let f = self.func;
+        let insts = f.block_insts(b);
+        let n = insts.len();
+        if n < 2 || insts[n - 2] != call {
+            return false;
+        }
+        let results: SmallVec<[Value; 4]> = f.inst_results(call).collect();
+        if results.iter().any(|&r| f.resolve(r) != r) {
+            return false;
+        }
+        let same = |vals: &[Value]| vals.len() == results.len() && vals.iter().zip(&results).all(|(&v, &r)| f.resolve(v) == r);
+        match *f.inst(insts[n - 1]) {
+            InstData::Return { args } => same(f.list(args)),
+            InstData::Jump { ref dest } => {
+                let &[ret] = f.block_insts(dest.block) else { return false };
+                let InstData::Return { args } = *f.inst(ret) else { return false };
+                let params = f.block_params(dest.block);
+                let passed = f.list(dest.args);
+                if params.len() != passed.len() {
+                    return false;
+                }
+                let returned: Option<SmallVec<[Value; 4]>> = f
+                    .list(args)
+                    .iter()
+                    .map(|&v| {
+                        let v = f.resolve(v);
+                        params.iter().position(|&p| p == v).map(|k| passed[k])
+                    })
+                    .collect();
+                returned.is_some_and(|r| same(&r))
+            }
+            _ => false,
+        }
+    }
+
+    /// How a call of `sig` (of the function `direct`, when one is named)
+    /// can replace this function's frame, or why it cannot:
+    /// `return_call` hands the callee's results to the caller's caller, so
+    /// both must return the same way.
+    ///
+    /// | caller | callee | |
+    /// |---|---|---|
+    /// | result | result, same types | `return_call` |
+    /// | sret | sret, same types | the caller's sret pointer, `return_call` |
+    /// | operand stack | operand stack, same types | `return_call` |
+    /// | sret | operand stack | the callee's sret thunk, by its table slot |
+    /// | operand stack | sret | not a tail call |
+    /// | any | C-variadic | not a tail call (the arguments are in the frame) |
+    fn tail_target(&self, sig: &Signature, direct: Option<forge_ir::FuncId>, callee: Option<Value>) -> Result<TailTarget, String> {
+        if sig.variadic_from.is_some() || self.wasm_sig.variadic_from.is_some() {
+            return Err("a C-variadic function keeps its arguments in the frame of its caller".into());
+        }
+        check_byval(sig).map_err(|e| e.to_string())?;
+        let mine = &self.func.sig.returns;
+        let narrow = |ty: Type| matches!(ty, Type::I8 | Type::I16);
+        if sig.returns.len() != mine.len()
+            || sig.returns.iter().zip(mine).any(|(c, m)| c.ty != m.ty || (narrow(m.ty) && m.ext != ArgExt::None && m.ext != c.ext))
+        {
+            return Err("the callee does not return what the caller returns".into());
+        }
+        let wsig = match direct {
+            Some(id) => lower_decl_sig(self.decls.func(id)),
+            None => lower_sig(sig),
+        }
+        .map_err(|e| e.to_string())?;
+        match (self.wasm_sig.sret.is_some(), wsig.sret.is_some()) {
+            (true, false) => match direct {
+                Some(id) => Ok(TailTarget::Table(id)),
+                None => Err("the callee does not return what the caller returns".into()),
+            },
+            (false, true) => {
+                Err("the caller returns its results on the operand stack and the callee through a hidden pointer".into())
+            }
+            _ if wsig.wasm_type.results != self.wasm_sig.wasm_type.results => {
+                Err("the callee does not return what the caller returns".into())
+            }
+            _ => match (direct, callee) {
+                (Some(id), _) => Ok(TailTarget::Direct(id)),
+                (None, Some(v)) => Ok(TailTarget::Indirect(v)),
+                (None, None) => Err("the call names no callee".into()),
+            },
+        }
+    }
+
+    /// Finds the calls that leave the function as `return_call` /
+    /// `return_call_indirect`: a call immediately followed by the `return`
+    /// of exactly its results ([`LowerCx::returns_results_of`]) whose
+    /// callee returns the way this function does
+    /// ([`LowerCx::tail_target`]).
+    ///
+    /// * Guaranteed: an indirect call of the result of a
+    ///   `__forge_wasm_musttail` marker (Rust's `become`). It is taken
+    ///   whatever the frame, which the `return_call` frees first, and
+    ///   whatever the module's features (the frontend only emits the marker
+    ///   where `tail-call` is enabled). A marker whose call is not one is an
+    ///   error: the stack would grow where the program was told it does not.
+    /// * Opportunistic: any other call in tail position, with `tail-call`
+    ///   enabled, kept only by a function without a frame
+    ///   ([`LowerCx::drop_unguaranteed_tail_calls`]): nothing of the caller
+    ///   is then left for the callee to point into, and `__stack_pointer` is
+    ///   what it was at entry. Never an import by its WebAssembly name or a
+    ///   `__forge_*` pseudo-op.
+    ///
+    /// A block that ends in an `invoke` is never one (its call is not
+    /// followed by a `return`), so no `return_call` is inside what catches.
+    fn plan_tail_calls(&mut self) -> Result<(), CodegenError> {
+        let f = self.func;
+        let opportunistic = self.decls.wasm_features.contains(WasmFeatures::TAIL_CALL);
+        let has_marker = self.decls.func_by_name(forge_ir::wasm_intrinsic::MUSTTAIL).is_some();
+        if !opportunistic && !has_marker {
+            return Ok(());
+        }
+        self.tail_calls = vec![None; f.blocks.len()];
+        self.tail_role = vec![TailRole::None; f.insts.len()];
+        let refused = |why: String| CodegenError::Unsupported(format!("{}: guaranteed tail call could not be honored: {why}", f.name));
+
+        // Marker result -> its marker, and how its result is read.
+        let mut marker_of: Vec<Option<Inst>> = Vec::new();
+        let mut markers: SmallVec<[(Block, Inst); 4]> = SmallVec::new();
+        if has_marker {
+            for &b in &f.layout {
+                for &i in f.block_insts(b) {
+                    if !self.is_musttail_marker(i) {
+                        continue;
+                    }
+                    let InstData::Call { args, .. } = *f.inst(i) else { unreachable!() };
+                    let ptr = |v: Value| f.value_type(v) == Type::I32;
+                    if f.num_results(i) != 1 || !ptr(f.first_result(i)) || f.list(args).len() != 1 || !ptr(f.list(args)[0]) {
+                        return Err(CodegenError::Invalid(format!("{}: `{}` is `(ptr) -> ptr`", f.name, forge_ir::wasm_intrinsic::MUSTTAIL)));
+                    }
+                    if marker_of.is_empty() {
+                        marker_of = vec![None; f.values.len()];
+                    }
+                    marker_of[f.first_result(i).index()] = Some(i);
+                    markers.push((b, i));
+                }
+            }
+        }
+        // Marker -> (uses of its result, the call that reads it as its callee).
+        let mut reads: rustc_hash::FxHashMap<Inst, (u32, Option<Inst>)> = rustc_hash::FxHashMap::default();
+        if !markers.is_empty() {
+            for (_, i) in f.layout_insts() {
+                let callee = match *f.inst(i) {
+                    InstData::CallIndirect { callee, .. } => Some(f.resolve(callee)),
+                    _ => None,
+                };
+                f.for_each_arg(i, |v| {
+                    let v = f.resolve(v);
+                    if let Some(m) = marker_of[v.index()] {
+                        let e = reads.entry(m).or_insert((0, None));
+                        e.0 += 1;
+                        if callee == Some(v) {
+                            e.1 = Some(i);
+                        }
+                    }
+                });
+            }
+        }
+        for &(b, m) in &markers {
+            let (uses, call) = reads.get(&m).copied().unwrap_or((0, None));
+            if uses == 0 {
+                // It marks no call.
+                self.tail_role[m.index()] = TailRole::MarkerCopy;
+                continue;
+            }
+            let Some(call) = call.filter(|_| uses == 1) else {
+                return Err(refused("the callee's address is read by more than its call".into()));
+            };
+            let InstData::CallIndirect { sig, .. } = *f.inst(call) else { unreachable!() };
+            if !self.returns_results_of(b, call) {
+                return Err(refused("the call is not followed by the return of its results".into()));
+            }
+            let InstData::Call { args, .. } = *f.inst(m) else { unreachable!() };
+            let addr = f.resolve(f.list(args)[0]);
+            let sig = &f.sigs[sig.index()];
+            // The function the address names, called as it is declared.
+            let named = match f.value_inst_data(addr) {
+                Some(&InstData::SymbolAddr { sym: Symbol::Func(id), offset: 0 }) => Some(id),
+                _ => None,
+            };
+            if named.is_some_and(|id| {
+                let d = self.decls.func(id);
+                d.linkage == forge_ir::Linkage::Import && d.name.starts_with("__forge_")
+            }) {
+                return Err(refused("the callee is a backend pseudo-op".into()));
+            }
+            let direct = named.filter(|&id| self.decls.func(id).sig == *sig);
+            let target = self.tail_target(sig, direct, Some(f.first_result(m))).map_err(refused)?;
+            self.tail_role[m.index()] = if matches!(target, TailTarget::Indirect(_)) { TailRole::MarkerCopy } else { TailRole::Marker };
+            self.tail_role[call.index()] = TailRole::Call;
+            self.tail_calls[b.index()] = Some(TailCall { call, target, guaranteed: true });
+        }
+        if !opportunistic {
+            return Ok(());
+        }
+        for &b in &f.layout {
+            let insts = f.block_insts(b);
+            if insts.len() < 2 || self.tail_calls[b.index()].is_some() {
+                continue;
+            }
+            let call = insts[insts.len() - 2];
+            let target = match *f.inst(call) {
+                InstData::Call { callee, .. } => {
+                    let d = self.decls.func(callee);
+                    if d.wasm_import.is_some() || d.name.starts_with("__forge_") {
+                        continue;
+                    }
+                    self.tail_target(&d.sig, Some(callee), None)
+                }
+                InstData::CallIndirect { sig, callee, .. } => self.tail_target(&f.sigs[sig.index()], None, Some(callee)),
+                _ => continue,
+            };
+            if let Ok(target) = target
+                && self.returns_results_of(b, call)
+            {
+                self.tail_role[call.index()] = TailRole::Call;
+                self.tail_calls[b.index()] = Some(TailCall { call, target, guaranteed: false });
+            }
+        }
+        Ok(())
+    }
+
+    /// Makes plain calls again of the tail calls no marker guarantees (the
+    /// function has a frame) and says whether there was one.
+    fn drop_unguaranteed_tail_calls(&mut self) -> bool {
+        let mut dropped = false;
+        for t in &mut self.tail_calls {
+            if let Some(tail) = *t
+                && !tail.guaranteed
+            {
+                self.tail_role[tail.call.index()] = TailRole::None;
+                *t = None;
+                dropped = true;
+            }
+        }
+        dropped
+    }
+
+    /// Ends `b` with its tail call: the caller's sret pointer (when it has
+    /// one), the arguments, then the frame is freed (the arguments wait on
+    /// the operand stack) and `return_call` / `return_call_indirect` leaves.
+    fn emit_tail_call(&mut self, b: Block, tail: TailCall) -> Result<(), CodegenError> {
+        let (sig, args) = match *self.func.inst(tail.call) {
+            InstData::Call { callee, args } => (self.decls.func(callee).sig.clone(), args),
+            InstData::CallIndirect { sig, args, .. } => (self.func.sigs[sig.index()].clone(), args),
+            _ => unreachable!("tail call of a non-call"),
+        };
+        let args: SmallVec<[Value; 8]> = self.func.list(args).iter().copied().collect();
+        if let Some(sret) = self.sret_local {
+            self.emit_local_get(sret);
+        }
+        for (&v, p) in args.iter().zip(&sig.params) {
+            self.push_abi_arg(v, p.ty, p.ext);
+        }
+        match tail.target {
+            TailTarget::Direct(_) => {}
+            TailTarget::Table(id) => self.emit_symbol_addr(Symbol::Func(id), 0),
+            TailTarget::Indirect(callee) => self.emit_local_get(self.slot(callee).lo),
+        }
+        if self.frame_live(b) {
+            self.emit_epilogue();
+        }
+        self.features_used.insert(WasmFeatures::TAIL_CALL);
+        self.emit_ctl(Ctl::Exit);
+        match tail.target {
+            TailTarget::Direct(callee) => {
+                self.emit_op(op::RETURN_CALL);
+                let offset = self.code.len() as u32;
+                uleb32_padded5(&mut self.code, 0);
+                self.relocs.push(Reloc { offset, kind: RelocKind::WasmFunctionIndexLeb, target: RelocTarget::Func(callee), addend: 0 });
+            }
+            TailTarget::Table(_) | TailTarget::Indirect(_) => {
+                self.uses_indirect_table = true;
+                let sig_idx = self.intern_indirect_sig(&sig);
+                self.emit_op(op::RETURN_CALL_INDIRECT);
+                let offset = self.code.len() as u32;
+                uleb32_padded5(&mut self.code, 0);
+                self.relocs.push(Reloc { offset, kind: RelocKind::WasmTypeIndexLeb, target: RelocTarget::WasmType(sig_idx), addend: 0 });
+                let offset = self.code.len() as u32;
+                uleb32_padded5(&mut self.code, 0);
+                self.relocs.push(Reloc { offset, kind: RelocKind::WasmTableNumberLeb, target: RelocTarget::WasmIndirectTable, addend: 0 });
             }
         }
         Ok(())

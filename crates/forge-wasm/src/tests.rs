@@ -5752,3 +5752,610 @@ block0:
         "#,
     );
 }
+
+// ------------------------------------------------------------------ tail calls
+
+/// What the calls of a compiled function are, by the opcode before each
+/// relocated index: `(call, return_call, call_indirect, return_call_indirect)`.
+fn call_ops(cf: &forge_codegen::CompiledFunction) -> (usize, usize, usize, usize) {
+    use forge_codegen::RelocKind;
+    let mut n = (0, 0, 0, 0);
+    for r in &cf.relocs {
+        let opcode = cf.code[r.offset as usize - 1];
+        match (r.kind, opcode) {
+            (RelocKind::WasmFunctionIndexLeb, 0x10) => n.0 += 1,
+            (RelocKind::WasmFunctionIndexLeb, 0x12) => n.1 += 1,
+            (RelocKind::WasmTypeIndexLeb, 0x11) => n.2 += 1,
+            (RelocKind::WasmTypeIndexLeb, 0x13) => n.3 += 1,
+            (RelocKind::WasmFunctionIndexLeb | RelocKind::WasmTypeIndexLeb, other) => panic!("index after opcode {other:#04x}"),
+            _ => {}
+        }
+    }
+    n
+}
+
+fn uses_tail_call(cf: &forge_codegen::CompiledFunction) -> bool {
+    let forge_codegen::UnwindInfo::Wasm { features_used, .. } = cf.unwind else { panic!("not a wasm function") };
+    features_used & forge_ir::WasmFeatures::TAIL_CALL.bits() != 0
+}
+
+fn uses_stack_pointer(cf: &forge_codegen::CompiledFunction) -> bool {
+    let forge_codegen::UnwindInfo::Wasm { uses_stack_pointer, .. } = cf.unwind else { panic!("not a wasm function") };
+    uses_stack_pointer
+}
+
+/// The function `name` of `ir`, compiled with (`tail`) or without the
+/// module's `tail-call` feature.
+fn tail_compiled(ir: &str, name: &str, tail: bool) -> Result<forge_codegen::CompiledFunction, forge_codegen::CodegenError> {
+    let m = forge_ir::parse::parse_module(&format!("ptr32\n{}{ir}", if tail { "wasm_tail_call\n" } else { "" })).unwrap();
+    forge_ir::verify::verify_module(&m).expect("IR verification failed");
+    assert_eq!(m.decls.wasm_features.contains(forge_ir::WasmFeatures::TAIL_CALL), tail);
+    crate::lower::compile_function(&m.decls, m.body(m.decls.func_by_name(name).unwrap()).unwrap())
+}
+
+/// Every row of the ABI table of `LowerCx::tail_target`, for the calls in
+/// tail position that nothing marks.
+const TAIL_ABI_IR: &str = r#"
+decl @g(i32) -> i32 import
+decl @g8(i32) -> i8 import
+decl @sink(i32) import
+decl @wide(i64) -> i128 import
+decl @ext_pair(i32) -> i32, i64 import
+decl @printf(i32, ...) -> i32 import
+decl @host(i32) -> i32 import wasmimport "env" "host"
+decl @__forge_wasm_memory_grow(i32) -> i32 import
+func @pair(i32) -> i32, i64 local {
+block0(x: i32):
+  y = uext.i64 x
+  return x, y
+}
+func @direct(i32) -> i32 export {
+block0(x: i32):
+  r = call @g(x)
+  return r
+}
+func @void(i32) export {
+block0(x: i32):
+  call @sink(x)
+  return
+}
+func @sret(i64) -> i128 export {
+block0(x: i64):
+  r = call @wide(x)
+  return r
+}
+func @multi(i32) -> i32, i64 local {
+block0(x: i32):
+  a, b = call @pair(x)
+  return a, b
+}
+func @sret_to_multi(i32) -> i32, i64 export {
+block0(x: i32):
+  a, b = call @pair(x)
+  return a, b
+}
+func @multi_to_sret(i32) -> i32, i64 local {
+block0(x: i32):
+  a, b = call @ext_pair(x)
+  return a, b
+}
+func @variadic(i32) -> i32 export {
+block0(x: i32):
+  r = call @printf(x)
+  return r
+}
+func @swapped(i32) -> i64, i32 local {
+block0(x: i32):
+  a, b = call @pair(x)
+  return b, a
+}
+func @not_returned(i32) -> i32 export {
+block0(x: i32):
+  r = call @g(x)
+  return x
+}
+func @used_after(i32) -> i32 export {
+block0(x: i32):
+  r = call @g(x)
+  one = iconst.i32 1
+  s = iadd r, one
+  return s
+}
+func @narrow(i32) -> i8 sext export {
+block0(x: i32):
+  r = call @g8(x)
+  return r
+}
+func @import_by_name(i32) -> i32 export {
+block0(x: i32):
+  r = call @host(x)
+  return r
+}
+func @pseudo_op(i32) -> i32 export {
+block0(x: i32):
+  r = call @__forge_wasm_memory_grow(x)
+  return r
+}
+func @through_table(i32, i32) -> i32 export {
+  sig0 = (i32) -> i32
+block0(f: i32, x: i32):
+  r = call_indirect sig0, f(x)
+  return r
+}
+func @through_join(i32) -> i32 export {
+block0(x: i32):
+  brif x, block1, block2
+block1:
+  a = call @g(x)
+  jump block3(a)
+block2:
+  b = call @direct(x)
+  jump block3(b)
+block3(r: i32):
+  return r
+}
+func @framed(i32) -> i32 export {
+  ss0 = slot 16 align 4
+block0(x: i32):
+  p = stack_addr ss0
+  store x, p
+  r = call @g(p)
+  return r
+}
+func @framed_wide(i64) -> i64 export {
+block0(x: i64):
+  w = call @wide(x)
+  lo = trunc.i64 w
+  r = call @g64(lo)
+  return r
+}
+decl @g64(i64) -> i64 import
+"#;
+
+#[test]
+fn calls_in_tail_position_are_return_calls_where_the_abi_allows() {
+    let ops = |name: &str| {
+        let cf = tail_compiled(TAIL_ABI_IR, name, true).unwrap();
+        // `+tail-call` is recorded exactly when a `return_call` is emitted.
+        let n = call_ops(&cf);
+        assert_eq!(uses_tail_call(&cf), n.1 + n.3 != 0, "{name}");
+        // Without the feature nothing changes.
+        let plain = tail_compiled(TAIL_ABI_IR, name, false).unwrap();
+        let p = call_ops(&plain);
+        assert_eq!((p.1, p.3, uses_tail_call(&plain)), (0, 0, false), "{name}");
+        assert_eq!(p.0 + p.2, n.0 + n.1 + n.2 + n.3, "{name}");
+        (n, cf)
+    };
+    // result -> result, no result -> no result.
+    assert_eq!(ops("direct").0, (0, 1, 0, 0));
+    assert_eq!(ops("void").0, (0, 1, 0, 0));
+    // sret -> sret: the caller's own hidden pointer is the callee's, and
+    // the scratch a plain call would return into is not allocated.
+    let (n, sret) = ops("sret");
+    assert_eq!(n, (0, 1, 0, 0));
+    assert!(!uses_stack_pointer(&sret));
+    assert!(uses_stack_pointer(&tail_compiled(TAIL_ABI_IR, "sret", false).unwrap()));
+    assert!(contains(&sret.code, &[0x20, 0x00, 0x20, 0x01, 0x12]), "{:02x?}", sret.code);
+    // operand stack -> operand stack.
+    assert_eq!(ops("multi").0, (0, 1, 0, 0));
+    // sret -> operand stack: the callee's sret thunk, by its table slot.
+    let (n, thunk) = ops("sret_to_multi");
+    assert_eq!(n, (0, 0, 0, 1));
+    assert!(thunk.relocs.iter().any(|r| r.kind == forge_codegen::RelocKind::WasmTableIndexSleb));
+    // operand stack -> sret, C-variadic callee: plain calls.
+    assert_eq!(ops("multi_to_sret").0, (1, 0, 0, 0));
+    assert_eq!(ops("variadic").0, (1, 0, 0, 0));
+    // Not the `return` of exactly the call's results.
+    assert_eq!(ops("swapped").0, (1, 0, 0, 0));
+    assert_eq!(ops("not_returned").0, (1, 0, 0, 0));
+    assert_eq!(ops("used_after").0, (1, 0, 0, 0));
+    // The caller extends its narrow result, the callee does not.
+    assert_eq!(ops("narrow").0, (1, 0, 0, 0));
+    // An import by its WebAssembly name and a pseudo-op are not candidates.
+    assert_eq!(ops("import_by_name").0, (1, 0, 0, 0));
+    assert_eq!(ops("pseudo_op").0, (0, 0, 0, 0));
+    assert_eq!(ops("through_table").0, (0, 0, 0, 1));
+    // The results reach the `return` through a jump to a block that only
+    // returns them.
+    assert_eq!(ops("through_join").0, (0, 2, 0, 0));
+    // A frame (a slot, the scratch of another call): plain calls, and the
+    // frame is freed after them.
+    let (n, framed) = ops("framed");
+    assert_eq!(n, (1, 0, 0, 0));
+    assert!(uses_stack_pointer(&framed));
+    assert_eq!(ops("framed_wide").0, (2, 0, 0, 0));
+}
+
+/// `become` as the frontend writes it: the marker returns the address of
+/// the callee, which the call in tail position goes through.
+const MUSTTAIL_IR: &str = r#"
+decl @__forge_wasm_musttail(i32) -> i32 import nounwind
+decl @g(i32) -> i32 import
+decl @wide(i64) -> i128 import
+decl @ext_pair(i32) -> i32, i64 import
+decl @printf(i32, ...) -> i32 import
+decl @host(i32) -> i32 import wasmimport "env" "host"
+decl @__forge_wasm_memory_grow(i32) -> i32 import
+func @pair(i32) -> i32, i64 local {
+block0(x: i32):
+  y = uext.i64 x
+  return x, y
+}
+func @direct(i32) -> i32 export {
+  sig0 = (i32) -> i32
+block0(x: i32):
+  a = symbol_addr @g
+  p = call @__forge_wasm_musttail(a)
+  r = call_indirect sig0, p(x)
+  return r
+}
+func @framed(i32) -> i32 export {
+  sig0 = (i32) -> i32
+  ss0 = slot 64 align 8
+block0(x: i32):
+  s = stack_addr ss0
+  store x, s
+  y = call @g(s)
+  a = symbol_addr @g
+  p = call @__forge_wasm_musttail(a)
+  r = call_indirect sig0, p(y)
+  return r
+}
+func @sret(i64) -> i128 export {
+  sig0 = (i64) -> i128
+block0(x: i64):
+  a = symbol_addr @wide
+  p = call @__forge_wasm_musttail(a)
+  r = call_indirect sig0, p(x)
+  return r
+}
+func @multi(i32) -> i32, i64 local {
+  sig0 = (i32) -> i32, i64
+block0(x: i32):
+  a = symbol_addr @pair
+  p = call @__forge_wasm_musttail(a)
+  u, v = call_indirect sig0, p(x)
+  return u, v
+}
+func @sret_to_multi(i32) -> i32, i64 export {
+  sig0 = (i32) -> i32, i64
+block0(x: i32):
+  a = symbol_addr @pair
+  p = call @__forge_wasm_musttail(a)
+  u, v = call_indirect sig0, p(x)
+  return u, v
+}
+func @through_table(i32, i32) -> i32 export {
+  sig0 = (i32) -> i32
+block0(f: i32, x: i32):
+  p = call @__forge_wasm_musttail(f)
+  r = call_indirect sig0, p(x)
+  return r
+}
+func @loaded(i32, i32) -> i32 export {
+  sig0 = (i32) -> i32
+block0(t: i32, x: i32):
+  f = load.i32 t
+  p = call @__forge_wasm_musttail(f)
+  store x, t
+  r = call_indirect sig0, p(x)
+  return r
+}
+func @other_signature(i32) -> i32 export {
+  sig0 = (i32, i32) -> i32
+block0(x: i32):
+  a = symbol_addr @g
+  p = call @__forge_wasm_musttail(a)
+  r = call_indirect sig0, p(x, x)
+  return r
+}
+func @import_by_name(i32) -> i32 export {
+  sig0 = (i32) -> i32
+block0(x: i32):
+  a = symbol_addr @host
+  p = call @__forge_wasm_musttail(a)
+  r = call_indirect sig0, p(x)
+  return r
+}
+func @through_join(i32) -> i32 export {
+  sig0 = (i32) -> i32
+block0(x: i32):
+  brif x, block1, block2
+block1:
+  a = symbol_addr @g
+  p = call @__forge_wasm_musttail(a)
+  r = call_indirect sig0, p(x)
+  jump block3(r)
+block2:
+  jump block3(x)
+block3(v: i32):
+  return v
+}
+func @unread(i32) -> i32 export {
+block0(x: i32):
+  a = symbol_addr @g
+  p = call @__forge_wasm_musttail(a)
+  r = call @g(x)
+  return r
+}
+"#;
+
+#[test]
+fn marked_tail_calls_are_guaranteed_return_calls() {
+    for tail in [false, true] {
+        let ops = |name: &str| {
+            let cf = tail_compiled(MUSTTAIL_IR, name, tail).unwrap();
+            let n = call_ops(&cf);
+            assert_eq!(uses_tail_call(&cf), n.1 + n.3 != 0, "{name}");
+            (n, cf)
+        };
+        let table_slots = |cf: &forge_codegen::CompiledFunction| {
+            cf.relocs.iter().filter(|r| r.kind == forge_codegen::RelocKind::WasmTableIndexSleb).count()
+        };
+        // The marker is honored whatever the module's features (it is
+        // only written where `tail-call` is enabled): a `return_call` of
+        // the function the address names, whose address is never taken.
+        let (n, direct) = ops("direct");
+        assert_eq!(n, (0, 1, 0, 0));
+        assert_eq!(table_slots(&direct), 0);
+        // With a frame: freed (`global.set`) right before the `return_call`,
+        // the arguments on the operand stack.
+        let (n, framed) = ops("framed");
+        assert_eq!(n, (1, 1, 0, 0));
+        let at = framed.code.iter().position(|&b| b == 0x12).unwrap();
+        assert_eq!(framed.code[at - 6], 0x24, "{:02x?}", framed.code);
+        assert_eq!(framed.code.windows(2).filter(|w| w[1] == 0x24 && w[0] != 0x41).count(), 2, "{:02x?}", framed.code);
+        // sret -> sret, operand stack -> operand stack.
+        let (n, sret) = ops("sret");
+        assert_eq!(n, (0, 1, 0, 0));
+        assert!(!uses_stack_pointer(&sret));
+        assert_eq!(ops("multi").0, (0, 1, 0, 0));
+        // sret -> operand stack: the sret thunk in the callee's table slot.
+        let (n, thunk) = ops("sret_to_multi");
+        assert_eq!(n, (0, 0, 0, 1));
+        assert_eq!(table_slots(&thunk), 1);
+        // An address that names no function: `return_call_indirect`.
+        assert_eq!(ops("through_table").0, (0, 0, 0, 1));
+        // The address is read where the marker is, before the store.
+        let (n, loaded) = ops("loaded");
+        assert_eq!(n, (0, 0, 0, 1));
+        let (load, store) = (loaded.code.iter().position(|&b| b == 0x28).unwrap(), loaded.code.iter().position(|&b| b == 0x36).unwrap());
+        assert!(load < store, "{:02x?}", loaded.code);
+        // Called with another signature than its declaration: by its address.
+        let (n, other) = ops("other_signature");
+        assert_eq!(n, (0, 0, 0, 1));
+        assert_eq!(table_slots(&other), 1);
+        // An import by its WebAssembly name is a function like another.
+        assert_eq!(ops("import_by_name").0, (0, 1, 0, 0));
+        assert_eq!(ops("through_join").0, (0, 1, 0, 0));
+        // A marker nothing reads marks no call: the call after it is an
+        // ordinary one (a tail call only with the feature).
+        let (n, unread) = ops("unread");
+        assert_eq!(n, if tail { (0, 1, 0, 0) } else { (1, 0, 0, 0) });
+        assert_eq!(table_slots(&unread), 1);
+    }
+}
+
+#[test]
+fn a_marked_tail_call_that_cannot_be_one_is_an_error() {
+    let refused = |body: &str, decl: &str, why: &str| {
+        let ir = format!(
+            "decl @__forge_wasm_musttail(i32) -> i32 import nounwind\n\
+             decl @g(i32) -> i32 import\n\
+             decl @ext_pair(i32) -> i32, i64 import\n\
+             decl @printf(i32, ...) -> i32 import\n\
+             decl @__forge_wasm_memory_grow(i32) -> i32 import\n\
+             func @f{decl} {{\n{body}}}\n"
+        );
+        for tail in [false, true] {
+            match tail_compiled(&ir, "f", tail) {
+                Err(forge_codegen::CodegenError::Unsupported(e)) => {
+                    assert!(e.starts_with("f: guaranteed tail call could not be honored: "), "{e}");
+                    assert!(e.contains(why), "{e}");
+                }
+                other => panic!("{body}: {:?}", other.map(|cf| cf.code)),
+            }
+        }
+    };
+    let marked = "  a = symbol_addr @g\n  p = call @__forge_wasm_musttail(a)\n";
+    // The call is not followed by the `return` of exactly its results.
+    for tail in [
+        "  r = call_indirect sig0, p(x)\n  one = iconst.i32 1\n  s = iadd r, one\n  return s\n",
+        "  r = call_indirect sig0, p(x)\n  return x\n",
+        "  r = call_indirect sig0, p(x)\n  s = call @g(r)\n  return s\n",
+        "  r = call_indirect sig0, p(x)\n  jump block1(r)\nblock1(v: i32):\n  s = call @g(v)\n  return s\n",
+        "  r = call_indirect sig0, p(x)\n  jump block1\nblock1:\n  return r\n",
+    ] {
+        refused(&format!("  sig0 = (i32) -> i32\nblock0(x: i32):\n{marked}{tail}"), "(i32) -> i32 export", "not followed by the return of its results");
+    }
+    // The address goes elsewhere than to its call.
+    for tail in [
+        "  r = call @g(p)\n  return r\n",
+        "  r = call_indirect sig0, p(p)\n  return r\n",
+        "  jump block1(p)\nblock1(q: i32):\n  r = call_indirect sig0, q(x)\n  return r\n",
+    ] {
+        refused(&format!("  sig0 = (i32) -> i32\nblock0(x: i32):\n{marked}{tail}"), "(i32) -> i32 export", "read by more than its call");
+    }
+    // operand stack -> sret.
+    refused(
+        "  sig0 = (i32) -> i32, i64\nblock0(x: i32):\n  a = symbol_addr @ext_pair\n  p = call @__forge_wasm_musttail(a)\n  u, v = call_indirect sig0, p(x)\n  return u, v\n",
+        "(i32) -> i32, i64 local",
+        "through a hidden pointer",
+    );
+    refused(
+        "  sig0 = (i32) -> i32, i64\nblock0(f: i32, x: i32):\n  p = call @__forge_wasm_musttail(f)\n  u, v = call_indirect sig0, p(x)\n  return u, v\n",
+        "(i32, i32) -> i32, i64 local",
+        "through a hidden pointer",
+    );
+    // A C-variadic callee, a C-variadic caller.
+    refused(
+        "  sig0 = (i32, ...) -> i32\nblock0(x: i32):\n  a = symbol_addr @printf\n  p = call @__forge_wasm_musttail(a)\n  r = call_indirect sig0, p(x, x)\n  return r\n",
+        "(i32) -> i32 export",
+        "C-variadic",
+    );
+    refused(
+        &format!("  sig0 = (i32) -> i32\nblock0(x: i32):\n{marked}  r = call_indirect sig0, p(x)\n  return r\n"),
+        "(i32, ...) -> i32 export",
+        "C-variadic",
+    );
+    // Results the caller does not return as they are.
+    refused(
+        &format!("  sig0 = (i32) -> i8\nblock0(x: i32):\n{marked}  r = call_indirect sig0, p(x)\n  return r\n"),
+        "(i32) -> i8 sext export",
+        "does not return what the caller returns",
+    );
+    // A pseudo-op is no function.
+    refused(
+        "  sig0 = (i32) -> i32\nblock0(x: i32):\n  a = symbol_addr @__forge_wasm_memory_grow\n  p = call @__forge_wasm_musttail(a)\n  r = call_indirect sig0, p(x)\n  return r\n",
+        "(i32) -> i32 export",
+        "pseudo-op",
+    );
+    // The marker itself is `(ptr) -> ptr`.
+    let bad = "decl @__forge_wasm_musttail() import nounwind\nfunc @f() export {\nblock0:\n  call @__forge_wasm_musttail()\n  return\n}\n";
+    assert!(matches!(tail_compiled(bad, "f", true), Err(forge_codegen::CodegenError::Invalid(_))));
+}
+
+#[test]
+fn tail_call_is_a_target_feature_only_of_objects_that_hold_one() {
+    let features = |ir: &str| {
+        let m = forge_ir::parse::parse_module(&format!("ptr32\n{ir}")).unwrap();
+        validate_wasm_object(&compile_wasm_module(&m)).features
+    };
+    let has = |f: &[String]| f.iter().any(|f| f == "+tail-call");
+    let plain = "decl @g(i32) -> i32 import\nfunc @f(i32) -> i32 export {\nblock0(x: i32):\n  r = call @g(x)\n  return r\n}\n";
+    let no_tail = "decl @g(i32) -> i32 import\nfunc @f(i32) -> i32 export {\nblock0(x: i32):\n  r = call @g(x)\n  return x\n}\n";
+    assert!(!has(&features(plain)));
+    assert!(has(&features(&format!("wasm_tail_call\n{plain}"))));
+    // Enabled, but no call is in tail position: not declared.
+    assert!(!has(&features(&format!("wasm_tail_call\n{no_tail}"))));
+    // A marked call in a module without the feature (merged from one with
+    // it): declared, since the `return_call` is there.
+    let marked = "decl @__forge_wasm_musttail(i32) -> i32 import nounwind\ndecl @g(i32) -> i32 import\n\
+                  func @f(i32) -> i32 export {\n  sig0 = (i32) -> i32\nblock0(x: i32):\n  a = symbol_addr @g\n  p = call @__forge_wasm_musttail(a)\n  r = call_indirect sig0, p(x)\n  return r\n}\n";
+    let f = features(marked);
+    assert!(has(&f), "{f:?}");
+    // The marker is no import of the object.
+    let m = forge_ir::parse::parse_module(&format!("ptr32\n{marked}")).unwrap();
+    assert!(!contains(&compile_wasm_module(&m), b"__forge_wasm_musttail"));
+}
+
+#[test]
+fn an_invoking_call_is_never_a_tail_call() {
+    let ir = "decl @g(i32) -> i32 import\n\
+              func @f(i32) -> i32 export {\nblock0(x: i32):\n  r = call @g(x)\n  invoke block1(r), unwind block2\nblock1(v: i32):\n  return v\nblock2:\n  e = landingpad\n  trap 1\n}\n";
+    let cf = tail_compiled(ir, "f", true).unwrap();
+    assert_eq!(call_ops(&cf), (1, 0, 0, 0));
+    assert!(!uses_tail_call(&cf));
+}
+
+#[test]
+fn runtime_tail_calls_keep_the_stack_flat() {
+    // Mutual recursion ten million deep: each `return_call` replaces its
+    // caller, with or without a frame, through a function, a table slot or
+    // an sret thunk. `__stack_pointer` is back where it was after each.
+    let ir = r#"
+wasm_tail_call
+decl @__forge_wasm_musttail(i32) -> i32 import nounwind
+func @even(i32) -> i32 export {
+  sig0 = (i32) -> i32
+block0(n: i32):
+  brif n, block1, block2
+block1:
+  one = iconst.i32 1
+  m = isub n, one
+  a = symbol_addr @odd
+  p = call @__forge_wasm_musttail(a)
+  r = call_indirect sig0, p(m)
+  return r
+block2:
+  t = iconst.i32 1
+  return t
+}
+func @odd(i32) -> i32 local {
+  sig0 = (i32) -> i32
+  ss0 = slot 64 align 8
+block0(n: i32):
+  brif n, block1, block2
+block1:
+  s = stack_addr ss0
+  store n, s+60
+  k = call @touch(s)
+  one = iconst.i32 1
+  m = isub k, one
+  a = symbol_addr @even
+  p = call @__forge_wasm_musttail(a)
+  r = call_indirect sig0, p(m)
+  return r
+block2:
+  f = iconst.i32 0
+  return f
+}
+func @touch(i32) -> i32 local noinline {
+block0(s: i32):
+  n = load.i32 s+60
+  return n
+}
+func @count(i32, i64) -> i64 export {
+block0(n: i32, acc: i64):
+  brif n, block1, block2
+block1:
+  one = iconst.i32 1
+  m = isub n, one
+  w = uext.i64 n
+  sum = iadd acc, w
+  r = call @count(m, sum)
+  return r
+block2:
+  return acc
+}
+func @pair(i32, i64) -> i64, i64 local {
+block0(n: i32, acc: i64):
+  brif n, block1, block2
+block1:
+  one = iconst.i32 1
+  m = isub n, one
+  w = uext.i64 n
+  sum = iadd acc, w
+  a, b = call @pair(m, sum)
+  return a, b
+block2:
+  z = iconst.i64 7
+  return acc, z
+}
+func @pair_sum(i32) -> i64, i64 export {
+block0(n: i32):
+  z = iconst.i64 0
+  a, b = call @pair(n, z)
+  return a, b
+}
+func @via_slot(i32, i32) -> i32 export {
+  sig0 = (i32) -> i32
+block0(f: i32, n: i32):
+  p = call @__forge_wasm_musttail(f)
+  r = call_indirect sig0, p(n)
+  return r
+}
+func @even_addr() -> i32 export {
+block0:
+  a = symbol_addr @even
+  return a
+}
+"#;
+    run_in_node(
+        "tail-calls",
+        ir,
+        r#"
+        const sp = e.__stack_pointer.value;
+        assert.equal(e.even(10000000), 1);
+        assert.equal(e.even(10000001), 0);
+        assert.equal(e.__stack_pointer.value, sp);
+        assert.equal(e.count(10000001, 0n), 50000015000001n);
+        const out = sp - 64;
+        e.pair_sum(out, 3000000);
+        assert.equal(memory.getBigInt64(out, true), 4500001500000n);
+        assert.equal(memory.getBigInt64(out + 8, true), 7n);
+        assert.equal(e.via_slot(e.even_addr(), 9000001), 0);
+        assert.equal(e.__stack_pointer.value, sp);
+    "#,
+    );
+}

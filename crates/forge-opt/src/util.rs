@@ -16,6 +16,28 @@ pub(crate) fn is_inline_asm_call(decls: &ModuleDecls, callee: FuncId) -> bool {
     decls.func(callee).name.starts_with(forge_ir::x86_intrinsic::X86_ASM_PREFIX)
 }
 
+/// Whether `i` is half of a guaranteed WebAssembly tail call (Rust's
+/// `become`): the call of the `__forge_wasm_musttail` marker
+/// (`forge_ir::wasm_intrinsic::MUSTTAIL`), or the `call_indirect` of its
+/// result. The backend needs the two as the frontend left them: the marker's
+/// operand a literal `symbol_addr` where the callee is named (a
+/// `return_call`, the only tail call there is between some return
+/// conventions), its result read by that one call, and the call followed by
+/// the `return` of its results.
+pub(crate) fn is_musttail_call(f: &Function, decls: &ModuleDecls, i: Inst) -> bool {
+    let marker = |callee: FuncId| {
+        let d = decls.func(callee);
+        d.linkage == Linkage::Import && d.name == forge_ir::wasm_intrinsic::MUSTTAIL
+    };
+    match *f.inst(i) {
+        InstData::Call { callee, .. } => marker(callee),
+        InstData::CallIndirect { callee, .. } => {
+            matches!(f.value_inst_data(f.resolve(callee)), Some(&InstData::Call { callee, .. }) if marker(callee))
+        }
+        _ => false,
+    }
+}
+
 /// Whether `d` is a pure register-to-register backend instruction intrinsic
 /// (lowered in place to a single target instruction without memory effects,
 /// control flow, or call-clobber overhead).

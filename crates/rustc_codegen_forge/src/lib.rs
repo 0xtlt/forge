@@ -257,6 +257,11 @@ impl CodegenBackend for ForgeCodegenBackend {
                 if wasm_atomics_enabled(sess) {
                     features.push(Symbol::intern("atomics"));
                 }
+                // `cfg(target_feature = "tail-call")`, and what lets
+                // `forge-wasm` emit `return_call` (`base.rs` reads it back).
+                if wasm_tail_call_enabled(sess) {
+                    features.push(Symbol::intern("tail-call"));
+                }
                 features
             }
             _ => vec![],
@@ -1211,6 +1216,51 @@ fn wasm_atomics_follow_the_cpu_and_the_last_feature() {
     assert!(on("generic", "-atomics,+atomics"));
     // Only the feature itself.
     assert!(!on("generic", "+atomics-extra,atomics,+shared-mem"));
+}
+
+/// Whether wasm32 code may use `return_call` / `return_call_indirect`:
+/// `-Ctarget-feature=+tail-call` or `-Ctarget-cpu=bleeding-edge`, the last
+/// of `+tail-call`/`-tail-call` winning, as with LLVM. Off by default, like
+/// the wasm32 targets' base features.
+pub(crate) fn wasm_tail_call_enabled(sess: &InitSession) -> bool {
+    let cpu = sess.opts.cg.target_cpu.as_deref().unwrap_or(sess.target.cpu.as_ref());
+    wasm_feature_enabled(cpu, sess.target.features.split(',').chain(sess.opts.cg.target_feature.split(',')), "tail-call")
+}
+
+/// Whether the optional wasm32 feature `name` is on for `-Ctarget-cpu=cpu`
+/// and the `+feature`/`-feature` flags `flags` (the target's, then the
+/// command line's): `bleeding-edge` enables it, the last flag that names it
+/// wins.
+fn wasm_feature_enabled<'a>(cpu: &str, flags: impl Iterator<Item = &'a str>, name: &str) -> bool {
+    let mut on = cpu == "bleeding-edge";
+    for flag in flags {
+        match flag.trim().split_at_checked(1) {
+            Some(("+", f)) if f == name => on = true,
+            Some(("-", f)) if f == name => on = false,
+            _ => {}
+        }
+    }
+    on
+}
+
+#[cfg(test)]
+#[test]
+fn wasm_tail_call_follows_the_target_cpu_and_the_last_feature_flag() {
+    let on = |cpu: &str, flags: &str| wasm_feature_enabled(cpu, "".split(',').chain(flags.split(',')), "tail-call");
+    // Off unless asked for: the wasm32 targets' `generic` and `mvp`/`lime1`.
+    for cpu in ["generic", "mvp", "lime1"] {
+        assert!(!on(cpu, ""));
+        assert!(on(cpu, "+tail-call"));
+        assert!(on(cpu, "+simd128, +tail-call ,-atomics"));
+        assert!(!on(cpu, "+tail-call,-tail-call"));
+        assert!(on(cpu, "-tail-call,+tail-call"));
+        // Other features, and names that only contain it, are not it.
+        assert!(!on(cpu, "+simd128,+tail-calls,tail-call,++tail-call"));
+    }
+    assert!(on("bleeding-edge", ""));
+    assert!(on("bleeding-edge", "-atomics"));
+    assert!(!on("bleeding-edge", "-tail-call"));
+    assert!(on("bleeding-edge", "-tail-call,+tail-call"));
 }
 
 pub(crate) fn env_flag(name: &str) -> bool {
