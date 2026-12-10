@@ -4672,12 +4672,25 @@ impl Store {
                 }
                 kept.push(KeptUnit { path, mtime, final_link, len, incr, blobs });
                 report.bytes_left += len;
-            } else if fs::remove_file(&path).is_ok() {
-                report.units_removed += 1;
-                report.bytes_freed += len;
-                remove_unit_incr(&path, &mut report);
             } else {
-                report.bytes_left += len;
+                match fs::remove_file(&path) {
+                    Ok(()) => {
+                        report.units_removed += 1;
+                        report.bytes_freed += len;
+                        remove_unit_incr(&path, &mut report);
+                    }
+                    // Gone since it was listed.
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                    // Left there: the files it names may still be in use, and
+                    // an unreadable manifest does not say which ones. Sweeping
+                    // them as unreferenced would leave it naming gone blobs.
+                    Err(e) => {
+                        return Err(io::Error::new(
+                            e.kind(),
+                            format!("cannot read or remove the manifest {}: {e}", path.display()),
+                        ));
+                    }
+                }
             }
         }
         // Whole-program objects (`true`), and quarantined files: evicted by
@@ -7431,6 +7444,39 @@ mod tests {
         let cached = write_aged(&cache.join("v1/units/ab/k1/k2"), b"old", HOURS_2);
         assert_eq!(Store::new(&cache).auto_gc(u64::MAX).unwrap(), AutoGc::WithinBudget);
         assert!(!cached.exists() && !cache.join("v1").exists() && !cache.join("v2").exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A unit whose manifest can be neither read nor removed is not a
+    /// collection's to sweep: the files it names may still be in use, and
+    /// an unreadable manifest does not say which ones.
+    #[cfg(unix)]
+    #[test]
+    fn gc_fails_instead_of_removing_the_files_of_an_unreadable_manifest() {
+        use std::os::unix::fs::PermissionsExt;
+        if running_as_root() {
+            return; // Permissions do not stop root.
+        }
+        let dir = test_dir("gc-unreadable-manifest");
+        let store = Store::open(&dir.join("store")).unwrap();
+        let unit = put(&store, &dir, &"a".repeat(64), &"1".repeat(64), "kept", b"still used");
+        let sha = unit.outputs[0].sha.clone();
+        let manifest = store.unit_dir(&"a".repeat(64)).join("1".repeat(64));
+        let unit_dir = manifest.parent().unwrap().to_path_buf();
+        let set = |path: &Path, mode: u32| fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+        set(&manifest, 0o000);
+        set(&unit_dir, 0o500);
+        let opts = GcOpts { older_than: None, max_bytes: None, all: false };
+        let gc = store.gc(&opts);
+        set(&unit_dir, 0o700);
+        set(&manifest, 0o600);
+        let err = gc.expect_err("a collection must not sweep a unit it cannot read");
+        assert!(err.to_string().contains(&manifest.display().to_string()), "{err}");
+        assert_eq!(store.read_blob(&sha).unwrap(), b"still used", "the unit's files are still in use");
+        // Readable again, `--all` takes the unit and its files.
+        let r = store.gc(&GcOpts { all: true, ..opts }).unwrap();
+        assert_eq!((r.units_removed, r.blobs_removed), (1, 2));
+        assert!(store.read_blob(&sha).is_err());
         let _ = fs::remove_dir_all(&dir);
     }
 
