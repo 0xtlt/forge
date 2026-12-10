@@ -1261,6 +1261,55 @@ block0(a: {ty}, b: {ty}, lane: i8):
     assert!(run.status.success(), "node failed: {}", String::from_utf8_lossy(&run.stderr));
 }
 
+#[test]
+fn runtime_scalar_minmax_quiets_a_signaling_nan() {
+    // Both operands NaN: the sequence selects the first operand as it was,
+    // so a signaling NaN came back signaling. The reference
+    // (`float_minmax_bits`) quiets the first of two NaNs, as the x86-64
+    // backend does with its trailing subtraction of zero.
+    let ir = r#"
+func @min_f32() -> i32 export {
+block0:
+  x = iconst.i32 2139095041
+  a = bitcast.f32 x
+  y = iconst.i32 2143289346
+  b = bitcast.f32 y
+  m = fmin a, b
+  bits = bitcast.i32 m
+  return bits
+}
+func @max_f64() -> i64 export {
+block0:
+  x = iconst.i64 9218868437227405313
+  a = bitcast.f64 x
+  y = iconst.i64 9221120237041090562
+  b = bitcast.f64 y
+  m = fmax a, b
+  bits = bitcast.i64 m
+  return bits
+}
+func @min_f32_num(f32, f32) -> i32 export {
+block0(a: f32, b: f32):
+  m = fmin a, b
+  bits = bitcast.i32 m
+  return bits
+}
+"#;
+    run_in_node("scalar-minmax-snan", ir, r#"
+        // Quiet bit set: the wasm spec guarantees an arithmetic NaN, not a
+        // particular payload, so only the quiet bit is asserted.
+        const r32 = e.min_f32();
+        assert.equal(r32 & 0x7fc00000, 0x7fc00000);
+        const r64 = e.max_f64();
+        assert.equal(r64 & 0x7ff8000000000000n, 0x7ff8000000000000n);
+        // A single NaN next to a number is still ignored, and -0 ordered below +0.
+        assert.equal(e.min_f32_num(NaN, 3), 0x40400000);
+        assert.equal(e.min_f32_num(3, NaN), 0x40400000);
+        assert.equal(e.min_f32_num(-0, 0), 0x80000000 | 0);
+        assert.equal(e.min_f32_num(0, -0), 0x80000000 | 0);
+    "#);
+}
+
 // ------------------------------------------------------------------ code shape
 
 /// The code of the first function of `ir`: local declarations, then body.
