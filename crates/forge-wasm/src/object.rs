@@ -82,15 +82,16 @@ fn init_array_priority(name: &str) -> u32 {
 
 /// Custom section names owned by the relocatable object format itself;
 /// emitting a user custom section with one of these names would corrupt
-/// the `.o` metadata read by `wasm-ld`. `name`, `producers` and `dylink.0`
-/// are parsed as structured metadata too: arbitrary bytes abort or fail
-/// the link (`name section ended prematurely`, `LLVM ERROR: EOF while
-/// reading string`), and `dylink.0` makes the object look dynamic.
+/// the `.o` metadata read by `wasm-ld`. `name`, `producers`, the legacy
+/// `dylink` and `dylink.0` are parsed as structured metadata too:
+/// arbitrary bytes abort or fail the link (`name section ended
+/// prematurely`, `LLVM ERROR: malformed uleb128, extends past end`), and
+/// `dylink` / `dylink.0` make the object look dynamic.
 #[inline]
 fn is_reserved_object_custom_section(name: &str) -> bool {
     matches!(
         name,
-        "linking" | "name" | "producers" | "target_features" | "dylink.0"
+        "linking" | "name" | "producers" | "target_features" | "dylink" | "dylink.0"
     ) || name.starts_with("reloc.")
 }
 
