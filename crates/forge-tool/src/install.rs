@@ -440,32 +440,23 @@ fn is_file_name(name: &str) -> bool {
 }
 
 fn parse_v1(text: &str) -> Option<BTreeMap<String, BTreeSet<String>>> {
-    let mut v1 = BTreeMap::new();
-    let mut in_v1 = false;
-    for line in text.lines() {
-        let line = line.trim();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        if line.starts_with('[') {
-            in_v1 = line == "[v1]";
-            if !in_v1 {
-                return None;
-            }
-            continue;
-        }
-        if !in_v1 {
-            return None;
-        }
-        let (Json::Str(key), rest) = Json::parse_prefix(line)? else { return None };
-        let bins = Json::parse(rest.trim_start().strip_prefix('=')?)?;
-        let Json::Arr(items) = &bins else { return None };
-        if items.iter().any(|j| !matches!(j, Json::Str(_))) {
-            return None;
-        }
-        v1.insert(key, bins.strings().into_iter().collect());
+    // Cargo wraps a package's binary list over several lines once it is long,
+    // so the file is read as the TOML document it is, not a line at a time.
+    if text.trim().is_empty() {
+        return Some(BTreeMap::new());
     }
-    Some(v1)
+    let doc = toml_edit::Document::parse(text).ok()?;
+    // Only the [v1] table cargo writes: anything else is not read here.
+    if doc.as_table().len() != 1 {
+        return None;
+    }
+    let v1 = doc.get("v1")?.as_table()?;
+    v1.iter()
+        .map(|(key, value)| {
+            let bins = value.as_array()?.iter().map(|bin| bin.as_str().map(str::to_string)).collect::<Option<BTreeSet<String>>>()?;
+            Some((key.to_string(), bins))
+        })
+        .collect()
 }
 
 impl Tracking {
@@ -1072,6 +1063,19 @@ mod tests {
         assert!(t.record(next, &beta, info, &[key.into()], &available).is_empty());
         assert_eq!(t.v1[key], BTreeSet::from(["alpha".into()]));
         assert_eq!(t.v1[next], beta);
+    }
+
+    #[test]
+    fn cargo_s_multiline_tracking_list_is_read() {
+        // Cargo wraps a package's binary list over several lines once the
+        // line is long: two binaries are enough.
+        let v1 = "[v1]\n\"app 1.0.0 (path+file:///x/app)\" = [\n    \"app\",\n    \"app-extra\",\n]\n";
+        let v2 = r#"{"installs":{"app 1.0.0 (path+file:///x/app)":{"version_req":null,"bins":["app","app-extra"],"profile":"release"}}}"#;
+        let t = Tracking::parse(v1, v2).unwrap();
+        assert_eq!(t.v1["app 1.0.0 (path+file:///x/app)"], BTreeSet::from(["app".into(), "app-extra".into()]));
+        assert_eq!(t.owner("app-extra").map(String::as_str), Some("app 1.0.0 (path+file:///x/app)"));
+        // Another table is still cargo's, not read here.
+        assert_eq!(Tracking::parse("[v1]\n[v2]\n", ""), None);
     }
 
     #[test]

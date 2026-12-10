@@ -14,5 +14,7 @@ for opt in ${OPTS:-0 1 2 3}; do
         "$ROOT/tests/rust/x86_avx512_bf16.rs" -o "$OUT/llvm-$opt"
     "$HOME/.cargo/bin/rustc" "+$TOOLCHAIN" --edition=2021 --target "$TARGET" -Copt-level="$opt" \
         "-Zcodegen-backend=$PLUGIN" "$ROOT/tests/rust/x86_avx512_bf16.rs" -o "$OUT/forge-$opt"
-    echo "AVX512-BF16 $TARGET O$opt: LLVM $("$OUT/llvm-$opt"), Forge $("$OUT/forge-$opt" --emulated)"
+    llvm_out=$("$OUT/llvm-$opt")
+    forge_out=$("$OUT/forge-$opt" --emulated)
+    echo "AVX512-BF16 $TARGET O$opt: LLVM $llvm_out, Forge $forge_out"
 done

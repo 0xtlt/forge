@@ -618,6 +618,75 @@ fn used_data_survives_text_wire_and_merge() {
 }
 
 #[test]
+fn compiler_used_and_data_aliases_survive_text_wire_merge_and_compaction() {
+    let source = concat!(
+        "data @__forge_alloc.0 local rodata align 1 = \"dup\"\n",
+        "data @__forge_alloc.1 local rodata align 1 = \"dup\"\n",
+        "data @impl_a local rodata align 8 = \"\\05\\00\\00\\00\\00\\00\\00\\00\"\n",
+        "data @keep_c local rodata align 1 = \"k\" compiler_used\n",
+        "data_alias @eii_sym weak @impl_a\n",
+    );
+    let m = parse_module(source).unwrap();
+    crate::verify::verify_module(&m).unwrap();
+    let keep_c = m.decls.data(m.decls.data_by_name("keep_c").unwrap());
+    assert!(keep_c.compiler_used && !keep_c.used && keep_c.is_root());
+    assert_eq!(m.decls.data_aliases.len(), 1);
+    assert_eq!(m.decls.data_aliases[0].name, "eii_sym");
+    assert_eq!(m.decls.data_aliases[0].linkage, crate::Linkage::Weak);
+
+    // Text and wire round-trips preserve both compiler_used and data_aliases.
+    let printed = module_to_string(&m);
+    assert!(printed.contains("compiler_used\n"), "{printed}");
+    assert!(printed.contains("data_alias @eii_sym weak @impl_a\n"), "{printed}");
+    assert_eq!(module_to_string(&parse_module(&printed).unwrap()), printed);
+    let wire = crate::sidecar::decode_wire_module(&crate::sidecar::encode_wire_module(&m).unwrap()).unwrap();
+    assert_eq!(module_to_string(&wire), printed);
+    assert!(crate::sidecar::encode_binary_module(&m).is_err());
+
+    // Constant compaction remaps data_alias targets.
+    let mut compacted = m.clone();
+    assert_eq!(crate::merge_identical_consts(&mut compacted), 1);
+    crate::verify::verify_module(&compacted).unwrap();
+    assert_eq!(compacted.decls.data(compacted.decls.data_aliases[0].target).name, "impl_a");
+
+    // Merging a strong alias supersedes a weak alias with the same name.
+    let strong = parse_module(concat!(
+        "data @impl_b local rodata align 8 = \"\\09\\00\\00\\00\\00\\00\\00\\00\"\n",
+        "data_alias @eii_sym export @impl_b\n",
+    ))
+    .unwrap();
+    let merged = crate::try_merge_modules(vec![m, strong]).unwrap();
+    crate::verify::verify_module(&merged).unwrap();
+    assert_eq!(merged.decls.data_aliases.len(), 1);
+    assert_eq!(merged.decls.data_aliases[0].linkage, crate::Linkage::Export);
+    assert_eq!(merged.decls.data(merged.decls.data_aliases[0].target).name, "impl_b");
+}
+
+#[test]
+fn legacy_binary_sidecar_rejects_metadata_it_cannot_carry() {
+    // `forge-lto 3` (bincode) predates these fields and its serde layout
+    // skips them: encoding must fail instead of silently dropping them, as
+    // it already does for pointer width, stack protector, opt_size, used
+    // statics, link sections, target features and function alignment.
+    let source = "func @f() export {\nblock0:\n  return\n}\n";
+    let mut m = parse_module(source).unwrap();
+    m.decls.commute_float_nans = true;
+    assert!(crate::sidecar::encode_binary_module(&m).unwrap_err().to_string().contains("commute_float_nans"));
+    let mut m = parse_module(source).unwrap();
+    m.decls.wasm_simd = true;
+    assert!(crate::sidecar::encode_binary_module(&m).unwrap_err().to_string().contains("wasm_simd"));
+    let mut m = parse_module("decl @host() import\nfunc @f() export {\nblock0:\n  return\n}\n").unwrap();
+    m.decls.funcs[0].wasm_import = Some(Box::new(crate::WasmImport { module: "env".into(), name: "host".into() }));
+    assert!(crate::sidecar::encode_binary_module(&m).unwrap_err().to_string().contains("wasm imports"));
+
+    // A module without them still round-trips through the legacy format.
+    let m = parse_module(source).unwrap();
+    let bytes = crate::sidecar::encode_binary_module(&m).unwrap();
+    let decoded = crate::sidecar::decode_binary_module(&bytes).unwrap();
+    assert_eq!(module_to_string(&decoded), module_to_string(&m));
+}
+
+#[test]
 fn wasm_simd_survives_text_wire_merge_and_cache_keys() {
     let source = "ptr32\nwasm_simd\nfunc @f() export {\nblock0:\n  return\n}\n";
     let m = parse_module(source).unwrap();
@@ -1313,4 +1382,44 @@ fn merge_keeps_a_staying_body_declaration_fields() {
         assert_eq!(m.decls.home[id.index()], 1, "{tag}: home names the body");
         crate::verify::verify_module(&m).unwrap();
     }
+}
+
+/// Copies of one mangled local instance are one symbol. When only one copy
+/// has a body it must stay under the shared name: renaming it apart left the
+/// declaration - and every call to it - without a definition.
+#[test]
+fn merge_keeps_one_symbol_for_a_mangled_local_instance() {
+    use crate::parse::parse_module;
+    let decl = || {
+        parse_module(
+            "decl @_Rfoo() -> i64 local\nfunc @caller() -> i64 export {\nblock0:\n  v0 = call @_Rfoo()\n  return v0\n}\n",
+        )
+        .unwrap()
+    };
+    let body = || {
+        parse_module("func @_Rfoo() -> i64 local {\nblock0:\n  v0 = iconst.i64 7\n  return v0\n}\n").unwrap()
+    };
+    for mods in [vec![decl(), body()], vec![body(), decl()]] {
+        let m = crate::merge_modules(mods);
+        let id = m.decls.func_by_name("_Rfoo").unwrap();
+        assert!(m.body(id).is_some(), "the only body must stay with the symbol");
+        assert!(m.decls.func_by_name("_Rfoo.m1").is_none(), "no copy renamed apart");
+        let caller = m.decls.func_by_name("caller").unwrap();
+        let callee = m
+            .body(caller)
+            .unwrap()
+            .insts
+            .iter()
+            .find_map(|inst| match inst {
+                crate::InstData::Call { callee, .. } => Some(*callee),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(callee, id, "the call must reach the body");
+        crate::verify::verify_module(&m).unwrap();
+    }
+    // Two bodies still keep the first, recorded as shared.
+    let m = crate::merge_modules(vec![body(), body()]);
+    let id = m.decls.func_by_name("_Rfoo").unwrap();
+    assert_eq!(m.decls.home[id.index()], crate::HOME_SHARED);
 }

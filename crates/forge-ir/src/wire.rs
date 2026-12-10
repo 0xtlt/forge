@@ -15,7 +15,7 @@ use smallvec::SmallVec;
 
 use crate::{
     AbiParam, ArgExt, ArgPurpose, AtomicOrdering, AtomicRmwOp, BinaryOp, Block, BlockCall,
-    BlockData, CallConv, DataDecl, DataId, DataKind, DataReloc, DebugFunc, DebugInfo, FloatCC,
+    BlockData, CallConv, DataAlias, DataDecl, DataId, DataKind, DataReloc, DebugFunc, DebugInfo, FloatCC,
     FuncDecl, FuncId, Function, InlineHint, Inst, InstData, IntCC, Linkage, MemFlags, MemOpKind,
     ModuleDecls, OverflowOp, Results, SigRef, Signature, StackSlot, StackSlotData, SwitchData,
     SwitchRef, Symbol, TrapCode, Type, UnaryOp, Value, ValueData, ValueDef, ValueList, VecShape,
@@ -1254,7 +1254,8 @@ pub(crate) fn write_data_decl<const COUNT: bool>(w: &mut Writer<'_, COUNT>, d: &
         }
         None => w.u8(0),
     }
-    w.u8(d.used as u8);
+    let used_flags = (d.used as u8) | ((d.compiler_used as u8) << 1);
+    w.u8(used_flags);
 }
 
 pub(crate) fn read_data_decl(r: &mut Reader<'_>) -> io::Result<DataDecl> {
@@ -1275,12 +1276,13 @@ pub(crate) fn read_data_decl(r: &mut Reader<'_>) -> io::Result<DataDecl> {
         1 => Some(r.string()?),
         _ => return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid data section flag")),
     };
-    let used = match r.u8()? {
-        0 => false,
-        1 => true,
-        _ => return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid data used flag")),
-    };
-    Ok(DataDecl { name, linkage, kind, align, bytes, relocs, used, section })
+    let used_flags = r.u8()?;
+    if used_flags & !0x03 != 0 {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid data used flag"));
+    }
+    let used = (used_flags & 0x01) != 0;
+    let compiler_used = (used_flags & 0x02) != 0;
+    Ok(DataDecl { name, linkage, kind, align, bytes, relocs, used, compiler_used, section })
 }
 
 pub(crate) fn write_module_decls<const COUNT: bool>(w: &mut Writer<'_, COUNT>, decls: &ModuleDecls) {
@@ -1301,8 +1303,16 @@ pub(crate) fn write_module_decls<const COUNT: bool>(w: &mut Writer<'_, COUNT>, d
         | ((decls.ptr_32 as u8) << 6)
         | ((decls.wasm_simd as u8) << 7);
     w.u8(flags);
-    let flags2 = decls.commute_float_nans as u8;
+    let flags2 = (decls.commute_float_nans as u8) | ((!decls.data_aliases.is_empty() as u8) << 1);
     w.u8(flags2);
+    if !decls.data_aliases.is_empty() {
+        w.len(decls.data_aliases.len());
+        for a in &decls.data_aliases {
+            w.str(&a.name);
+            w.u8(enc_linkage(a.linkage));
+            w.varu32(a.target.0);
+        }
+    }
     if let Some(p) = decls.personality {
         w.varu32(p.0);
     }
@@ -1338,9 +1348,21 @@ pub(crate) fn read_module_decls(r: &mut Reader<'_>) -> io::Result<ModuleDecls> {
     // Every bit is a flag (0x80: `wasm_simd`).
     let flags = r.u8()?;
     let flags2 = r.u8()?;
-    if flags2 & !0x01 != 0 {
+    if flags2 & !0x03 != 0 {
         return Err(invalid());
     }
+    let data_aliases = if (flags2 & 0x02) != 0 {
+        let (na, mut aliases) = r.vec(3)?;
+        for _ in 0..na {
+            let name = r.string()?;
+            let linkage = dec_linkage(r.u8()?)?;
+            let target = DataId(r.varu32()?);
+            aliases.push(DataAlias { name, target, linkage });
+        }
+        aliases
+    } else {
+        Vec::new()
+    };
     let personality = if (flags & 0x10) != 0 { Some(FuncId(r.varu32()?)) } else { None };
     let home = r.u32_vec()?;
     let debug = if (flags & 0x20) != 0 {
@@ -1367,6 +1389,7 @@ pub(crate) fn read_module_decls(r: &mut Reader<'_>) -> io::Result<ModuleDecls> {
     let mut decls = ModuleDecls::default();
     decls.funcs = funcs;
     decls.datas = datas;
+    decls.data_aliases = data_aliases;
     decls.unwind = (flags & 0x01) != 0;
     decls.no_trap_after_noreturn = (flags & 0x02) != 0;
     decls.unreachable_traps = (flags & 0x04) != 0;
