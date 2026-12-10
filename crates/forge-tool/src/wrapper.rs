@@ -376,12 +376,21 @@ pub(crate) fn same_flag_name(actual: &str, canonical_dash: &str) -> bool {
         && actual.bytes().zip(canonical_dash.bytes()).all(|(a, b)| a == b || (a == b'_' && b == b'-'))
 }
 
+/// The long rustc options that take their value as the next argument, from
+/// `rustc_optgroups` in rustc_session's `config.rs`. The regression test
+/// `every_rustc_option_with_a_separate_value_is_read_as_its_option` holds the
+/// same table, so an option missing here fails it. `--env-set` is not in the
+/// pinned rustc's table but stays for versions that have it.
 const LONG_WITH_VALUE: &[&str] = &[
     "--cfg", "--check-cfg", "--crate-name", "--crate-type", "--edition", "--emit", "--print", "--extern", "--sysroot",
     "--error-format", "--json", "--color", "--diagnostic-width", "--remap-path-prefix", "--remap-path-scope", "--cap-lints",
-    "--codegen", "--out-dir", "--explain", "--target", "--jobs", "--jobs-frontend", "--jobs-backend", "--allow", "--warn",
-    "--deny", "--forbid", "--force-warn", "--env-set",
+    "--codegen", "--out-dir", "--explain", "--target", "--jobs", "--jobs-frontend", "--jobs-backend", "--jobs-linker",
+    "--allow", "--warn", "--deny", "--forbid", "--force-warn", "--env-set",
 ];
+
+/// The short rustc options that take their value as the next argument
+/// (`-j 2`); an attached value (`-j2`) is split off by the flag's own length.
+const SHORT_WITH_VALUE: &[&str] = &["-C", "-Z", "-L", "-l", "-A", "-W", "-D", "-F", "-o", "-j"];
 
 impl<'a> Invocation<'a> {
     /// `None` when `args` is not a compilation the wrapper understands
@@ -429,7 +438,7 @@ impl<'a> Invocation<'a> {
                 let (f, rest) = a.split_at_checked(2)?;
                 if !rest.is_empty() {
                     (f, rest)
-                } else if matches!(f, "-C" | "-Z" | "-L" | "-l" | "-A" | "-W" | "-D" | "-F" | "-o" | "-j") {
+                } else if SHORT_WITH_VALUE.contains(&f) {
                     (f, args.next()?)
                 } else {
                     (f, "")
@@ -9967,24 +9976,73 @@ mod tests {
         }
     }
 
-    /// rustc options with a separate value: the value is not the input
-    /// file, and both spellings name the same option in the key.
+    /// Every top-level rustc option that takes its value as the next argument
+    /// (`rustc_optgroups` in rustc_session's `config.rs`, rustc
+    /// 1.102.0-nightly 8eb778d04094d3af4b26580cab327e0413eb1e02), with a
+    /// sample value. Both spellings of an option are listed.
+    ///
+    /// `--print`, `--explain` and `-o` are not compilations: `parse` declines
+    /// them whatever their value, so only their presence in the tables is
+    /// checked.
+    const RUSTC_OPTIONS_WITH_VALUE: &[(&str, &str)] = &[
+        ("--cfg", "feature=\"x\""),
+        ("--check-cfg", "cfg(feature)"),
+        ("-L", "native=/x"),
+        ("-l", "foo"),
+        ("--crate-type", "lib"),
+        ("--crate-name", "w"),
+        ("--edition", "2021"),
+        ("--emit", "metadata"),
+        ("--print", "crate-name"),
+        ("-o", "out"),
+        ("--out-dir", "/tmp/out"),
+        ("--explain", "E0001"),
+        ("--target", "x86_64-unknown-linux-gnu"),
+        ("--allow", "warnings"),
+        ("-A", "warnings"),
+        ("--warn", "warnings"),
+        ("-W", "warnings"),
+        ("--force-warn", "warnings"),
+        ("--deny", "warnings"),
+        ("-D", "warnings"),
+        ("--forbid", "warnings"),
+        ("-F", "warnings"),
+        ("--cap-lints", "allow"),
+        ("--codegen", "opt-level=1"),
+        ("-C", "opt-level=1"),
+        ("--extern", "extra=/x/libextra.rlib"),
+        ("--sysroot", "/sysroot"),
+        ("-Z", "unstable-options"),
+        ("--error-format", "json"),
+        ("--json", "artifacts"),
+        ("--color", "always"),
+        ("--diagnostic-width", "80"),
+        ("--remap-path-prefix", "/a=/b"),
+        ("--remap-path-scope", "macro"),
+        ("--jobs", "2"),
+        ("-j", "2"),
+        ("--jobs-frontend", "2"),
+        ("--jobs-backend", "2"),
+        ("--jobs-linker", "2"),
+    ];
+
     #[test]
-    fn an_options_separate_value_is_not_the_crates_input() {
-        let f = Fixture::new("separate-value");
+    fn every_rustc_option_with_a_separate_value_is_read_as_its_option() {
+        let f = Fixture::new("value-options");
         let base = f.cmdline();
-        for (flag, value, inline) in [
-            ("--remap-path-scope", "macro", "--remap-path-scope=macro"),
-            ("-j", "3", "-j3"),
-            ("--jobs", "3", "--jobs=3"),
-            ("--jobs-frontend", "3", "--jobs-frontend=3"),
-            ("--jobs-backend", "3", "--jobs-backend=3"),
-        ] {
+        for &(flag, value) in RUSTC_OPTIONS_WITH_VALUE {
+            let known = if flag.starts_with("--") { LONG_WITH_VALUE.contains(&flag) } else { SHORT_WITH_VALUE.contains(&flag) };
+            assert!(known, "`{flag}` takes the next argument");
+            if matches!(flag, "--print" | "--explain" | "-o") {
+                continue;
+            }
             let cmd = format!("{base} {flag} {value}");
             let inv = parse_invocation(&cmd).unwrap_or_else(|| panic!("`{flag} {value}` is a compilation"));
-            assert!(inv.hashed.iter().any(|&(f, v)| f == flag && v == value), "`{flag} {value}` is in the key: {:?}", inv.hashed);
-            assert_ne!(f.key_of(&cmd), f.key_of(&format!("{base} {flag} other")), "`{flag}` changes the key");
-            assert_eq!(f.key_of(&cmd), f.key_of(&format!("{base} {inline}")), "`{flag} {value}` and `{inline}` agree");
+            assert!(!inv.hashed.contains(&("input", value)), "`{flag}` reads `{value}` as its value, not as the input: {:?}", inv.hashed);
+            let attached = if flag.starts_with("--") { format!("{flag}={value}") } else { format!("{flag}{value}") };
+            let inline_cmd = format!("{base} {attached}");
+            let inline = parse_invocation(&inline_cmd).unwrap_or_else(|| panic!("`{attached}` is a compilation"));
+            assert_eq!(inv.hashed, inline.hashed, "`{flag} {value}` and `{attached}` name the same option");
         }
     }
 
