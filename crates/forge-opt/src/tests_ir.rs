@@ -4236,6 +4236,20 @@ fn heap_clone_is_kept_when_the_source_changes_or_a_call_intervenes() {
 }
 
 #[test]
+fn heap_clone_is_kept_across_a_sync_barrier() {
+    // An acquire load (or a fence) may make the writes of another thread
+    // visible: reads of the copy cannot become reads of the source after it.
+    for barrier in ["atomic_load.i64 acquire", "atomic_load.i64 seqcst"] {
+        let src = CLONE_CMP_DROP.replace(
+            "  v36 = nonnull.i64 v35\n",
+            &format!("  v36 = nonnull.i64 v35\n  v70 = {barrier} v33\n"),
+        );
+        let t = text(&passes(&src, &["heapfwd"]), "f");
+        assert_has(&t, "__rust_alloc");
+    }
+}
+
+#[test]
 fn heap_clone_is_kept_when_source_changes_after_read_in_copy_block() {
     let src = r#"
 decl @__rust_alloc(i64, i64) -> i64 import

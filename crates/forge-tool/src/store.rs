@@ -892,8 +892,12 @@ const MAX_INLINE_HEX: usize = 32 << 10;
 
 pub(crate) fn inline_parts(reference: &str) -> Option<(&str, &str)> {
     let (sha, hex) = reference.strip_prefix("lz4:")?.split_once(':')?;
+    // The payload is hex: [`decode_inline`] can read nothing else. Checking it
+    // here keeps `Manifest::parse` from accepting a reference every read then
+    // fails on, which would stay a permanent miss instead of a damaged entry.
     (valid_blob_id(sha) && (8..=MAX_INLINE_HEX).contains(&hex.len())
-        && hex.len().is_multiple_of(2) && hex.is_ascii()).then_some((sha, hex))
+        && hex.len().is_multiple_of(2) && hex.bytes().all(|b| b.is_ascii_hexdigit()))
+        .then_some((sha, hex))
 }
 
 pub(crate) fn valid_replay(reference: &str) -> bool {
@@ -5322,6 +5326,14 @@ mod tests {
         assert!(Manifest::parse(&text.replace(&m.outputs[0].sha, &invalid)).is_none());
         assert!(Manifest::parse(&text.replace(&m.stderr, &"/".repeat(64))).is_none());
         assert!(Manifest::parse(&text.replace("stdout\t\n", "stdout\tnot-a-digest\n")).is_none());
+        // A replay reference is a blob name or inline hex: one no decoder can
+        // read is not a manifest either.
+        let inline = store.ingest_replay(b"warning\n").unwrap();
+        assert!(Manifest::parse(&text.replace(&m.stderr, &inline)).is_some());
+        for bad in ["zzzzzzzz", "0123abcg", "aaaa:aaa"] {
+            let broken = text.replace(&m.stderr, &format!("lz4:{}:{bad}", "d".repeat(64)));
+            assert_eq!(Manifest::parse(&broken), None, "{bad}");
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 

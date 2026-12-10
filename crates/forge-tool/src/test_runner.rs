@@ -23,7 +23,7 @@
 //! binary to list, and are not run here.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::io::{IsTerminal, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
@@ -483,7 +483,19 @@ pub fn parse_linked_paths(stdout: &str) -> Vec<PathBuf> {
     paths
 }
 
-/// Cargo puts the profile directory directly below the target triple.
+/// What Cargo calls a target: its triple, or the stem of a target
+/// specification (`specs/board.json` is `board`) - the name of its
+/// directory (`target/board`) and of its configuration tables
+/// (`[target.board]`).
+fn target_name(target: &str) -> &str {
+    if target.ends_with(".json") {
+        Path::new(target).file_stem().and_then(OsStr::to_str).unwrap_or(target)
+    } else {
+        target
+    }
+}
+
+/// Cargo puts the profile directory directly below the target's name.
 fn triple_of<'a>(binary: &Binary, targets: &'a [String], host: &'a str) -> &'a str {
     if binary.proc_macro || targets.is_empty() {
         return host;
@@ -496,7 +508,7 @@ fn triple_of<'a>(binary: &Binary, targets: &'a [String], host: &'a str) -> &'a s
         Some(dir).filter(|p| p.ends_with("deps") || p.ends_with("examples"))
     };
     let triple = artifacts.and_then(Path::parent).and_then(Path::parent).and_then(Path::file_name);
-    targets.iter().find(|t| triple == Some(t.as_ref())).map_or(host, String::as_str)
+    targets.iter().map(|target| target_name(target)).find(|name| triple == Some(OsStr::new(name))).unwrap_or(host)
 }
 
 /// Where the dynamic linker looks for libraries, as with cargo: what the
@@ -1664,6 +1676,10 @@ mod tests {
         // what the host's build scripts made is in the same target directory.
         let cross = dirs("/t/wasm32-wasip1/debug/deps/app-1.wasm", target, &["/t/debug/build/z-1/out", "/t/wasm32-wasip1/debug/build/y-1/out", "/opt/lib"], Some(Path::new("/rust")), "wasm32-wasip1");
         assert_eq!(cross[..5], paths(&["/t/debug/build/z-1/out", "/t/wasm32-wasip1/debug/build/y-1/out", "/t/wasm32-wasip1/debug/deps", "/t/wasm32-wasip1/debug", "/rust/lib/rustlib/wasm32-wasip1/lib"]));
+        // A target specification is named by its stem: its profile directory
+        // is below that name, and so is its rustlib.
+        let spec = dirs("/t/board/debug/deps/app-1", target, &[], Some(Path::new("/rust")), "board");
+        assert_eq!(spec[..3], paths(&["/t/board/debug/deps", "/t/board/debug", "/rust/lib/rustlib/board/lib"]));
         // Not in a target directory: the binary's own directory.
         assert_eq!(dirs("/t/app", None, &["/t/lib"], None, "host")[0], PathBuf::from("/t"));
         assert!(!dirs("/t/app", None, &["/t/lib"], None, "host").contains(&PathBuf::from("/t/lib")));
@@ -1691,6 +1707,12 @@ mod tests {
         assert_eq!(triple_of(&proc_macro, &targets, "host"), "host");
         assert_eq!(triple_of(&binary_at("/t/debug/deps/app-1"), &targets, "host"), "host");
         assert_eq!(triple_of(&binary_at("/t/debug/deps/app-1"), &[], "host"), "host");
+        // A target specification is named by its file stem, as Cargo names
+        // it for the directory and the configuration tables.
+        let specs = args(&["specs/board.json", "/abs/path/wasm32-wasip1.json"]);
+        assert_eq!(triple_of(&binary_at("/t/board/debug/deps/app-1"), &specs, "host"), "board");
+        assert_eq!(triple_of(&binary_at("/t/wasm32-wasip1/debug/build/probe/abcd/out/probe-abcd"), &specs, "host"), "wasm32-wasip1");
+        assert_eq!(triple_of(&binary_at("/t/boardish/debug/deps/app-1"), &specs, "host"), "host");
     }
 
     #[cfg(unix)]
