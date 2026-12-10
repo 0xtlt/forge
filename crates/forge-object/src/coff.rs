@@ -216,10 +216,11 @@ pub(crate) fn write(
             text_leader.push(text_leader[rep]);
             continue;
         }
-        // Addends go into the instructions.
+        // Addends go into the instructions. An Abs64 field is its own
+        // addend (the object writer puts it in the 8 bytes), as on AMD64.
         let mut code = std::borrow::Cow::Borrowed(cf.code.as_slice());
         for r in &cf.relocs {
-            if !amd64 && r.addend != 0 {
+            if !amd64 && r.addend != 0 && r.kind != RelocKind::Abs64 {
                 patch_addend(code.to_mut(), r.offset as usize, r.kind, r.addend)
                     .map_err(|m| ObjectError(format!("{}: {m}", d.name)))?;
             }
@@ -431,6 +432,7 @@ pub(crate) fn write(
                 match r.kind {
                     RelocKind::X86SecRel32 => (pe::IMAGE_REL_AMD64_SECREL, r.addend),
                     RelocKind::X86CallPc32 | RelocKind::X86PcRel32 => (pe::IMAGE_REL_AMD64_REL32, r.addend - 4),
+                    RelocKind::Abs64 => (pe::IMAGE_REL_AMD64_ADDR64, r.addend),
                     _ => return err(format!("{}: unsupported AMD64 COFF relocation {:?}", decls.func(*id).name, r.kind)),
                 }
             } else {
@@ -438,7 +440,8 @@ pub(crate) fn write(
                 let word = obj.section(sec).data().get(at..at + 4).map(|b| u32::from_le_bytes(b.try_into().unwrap())).unwrap_or(0);
                 let typ = aarch64_reloc(r.kind, word)
                     .ok_or_else(|| ObjectError(format!("{}: relocation {:?} on {word:#010x} has no COFF form", decls.func(*id).name, r.kind)))?;
-                (typ, 0)
+                // An Abs64 field holds its addend itself, as on AMD64.
+                (typ, if r.kind == RelocKind::Abs64 { r.addend } else { 0 })
             };
             let symbol = syms.target(&mut obj, r.target);
             let addend = match r.target {
@@ -2187,5 +2190,36 @@ block0(v0: i64):
         }
         // Strong thread-locals keep their ordinary symbol.
         assert!(!obj.symbol_by_name("strong_tls").unwrap().is_weak());
+    }
+
+    #[test]
+    fn absolute_code_relocations_use_addr64() {
+        // An 8-byte absolute reference in code (`Abs64`, which `check_bounds`
+        // measures as 8 bytes) is an ADDR64 relocation on both COFF
+        // architectures, with its addend in the field.
+        for (target, text) in [("x86_64-pc-windows-msvc", ".text"), ("aarch64-pc-windows-msvc", ".text$f")] {
+            let mut m = forge_ir::Module::new();
+            let f = m.declare_func("f", Default::default(), Linkage::Export);
+            let d = m.declare_data("d", Linkage::Export, DataKind::ReadOnly);
+            m.decls.define_data(d, 8, vec![0; 8], vec![]);
+            let body = CompiledFunction {
+                code: vec![0x90; 12],
+                align: 8,
+                relocs: vec![Reloc { offset: 4, kind: K::Abs64, target: RelocTarget::Data(d), addend: 0x1234 }],
+                ..Default::default()
+            };
+            let bytes = write(&Triple::parse(target).unwrap(), &m.decls, &[(f, body)], &ObjectOptions::default()).unwrap();
+            let obj = object::File::parse(&*bytes).unwrap();
+            let sec = obj.section_by_name(text).unwrap();
+            let relocs: Vec<_> = sec.relocations().collect();
+            assert_eq!(relocs.len(), 1, "{target}");
+            let (off, r) = &relocs[0];
+            assert_eq!(*off, 4, "{target}");
+            let RF::Coff { typ } = r.flags() else { panic!() };
+            assert_eq!(typ, if text == ".text" { pe::IMAGE_REL_AMD64_ADDR64 } else { pe::IMAGE_REL_ARM64_ADDR64 }, "{target}");
+            let object::RelocationTarget::Symbol(sym) = r.target() else { panic!() };
+            assert_eq!(obj.symbol_by_index(sym).unwrap().name(), Ok("d"), "{target}");
+            assert_eq!(u64::from_le_bytes(sec.data().unwrap()[4..12].try_into().unwrap()), 0x1234, "{target}");
+        }
     }
 }
