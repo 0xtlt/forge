@@ -64,6 +64,9 @@ pub(crate) struct ModuleCx<'tcx> {
     fp16_defs: FxHashMap<rustc_hir::def_id::DefId, bool>,
     /// Cached per-function target features beyond the session baseline, keyed by `DefId`.
     target_feature_defs: FxHashMap<rustc_hir::def_id::DefId, Option<Box<forge_ir::TargetFeatures>>>,
+    /// Session-wide x86 AVX-family features (`-Ctarget-feature=+avx/+avx2/+fma`),
+    /// if any, so `forge-x86_64` sees AVX/FMA even on functions without `#[target_feature]`.
+    sess_x86_avx_feats: Option<Box<forge_ir::TargetFeatures>>,
     /// Cached bitmask of `std_detect` x86 `Feature` discriminants kept by `codegen_cpuid`.
     pub(crate) x86_detect_kept_mask: Option<Option<u128>>,
     /// Per-CGU caches for rustc's `layout_of` and `fn_abi_of_instance` queries.
@@ -144,6 +147,23 @@ impl<'tcx> ModuleCx<'tcx> {
                 funcs: Vec::new(),
             }));
         }
+        let sess_x86_avx_feats = if tcx.sess.target.arch == rustc_target::spec::Arch::X86_64 {
+            let list: Vec<String> = tcx
+                .asm_target_features(rustc_hir::def_id::CRATE_DEF_ID.to_def_id())
+                .iter()
+                .map(|f| f.as_str())
+                .filter(|f| {
+                    matches!(
+                        *f,
+                        "avx" | "avx2" | "fma" | "f16c" | "vaes" | "vpclmulqdq" | "avx512f" | "avx512bw" | "avx512vl" | "avx512dq"
+                    )
+                })
+                .map(str::to_string)
+                .collect();
+            forge_ir::TargetFeatures::new(list)
+        } else {
+            None
+        };
         ModuleCx {
             tcx,
             unwind,
@@ -166,6 +186,7 @@ impl<'tcx> ModuleCx<'tcx> {
             def_path_names: FxHashMap::default(),
             fp16_defs: FxHashMap::default(),
             target_feature_defs: FxHashMap::default(),
+            sess_x86_avx_feats,
             x86_detect_kept_mask: None,
             layouts: RefCell::new(FxHashMap::default()),
             fn_abis: RefCell::new(FxHashMap::default()),
@@ -228,17 +249,9 @@ impl<'tcx> ModuleCx<'tcx> {
         let fn_abi = self.fn_abi(instance);
         let sig = crate::abi::sig_from_fn_abi(tcx, fn_abi);
         let id = self.module.declare_func(name, sig, linkage);
-        let keep_avx = |f: rustc_span::Symbol| {
-            matches!(
-                f.as_str(),
-                "avx" | "avx2" | "fma" | "f16c" | "vaes" | "vpclmulqdq" | "avx512f" | "avx512bw" | "avx512vl" | "avx512dq"
-            )
-        };
-        let sess_feats = tcx.asm_target_features(rustc_hir::def_id::CRATE_DEF_ID.to_def_id());
-        let crate_has_avx = tcx.sess.target.arch == rustc_target::spec::Arch::X86_64
-            && linkage.is_definition()
-            && sess_feats.iter().any(|&f| keep_avx(f));
-        let target_features = if !attrs.target_features.is_empty() || crate_has_avx {
+        let target_features = if !attrs.target_features.is_empty() {
+            let sess_feats = tcx.asm_target_features(rustc_hir::def_id::CRATE_DEF_ID.to_def_id());
+            let sess_avx = self.sess_x86_avx_feats.as_deref();
             self.target_feature_defs
                 .entry(instance.def_id())
                 .or_insert_with(|| {
@@ -247,14 +260,15 @@ impl<'tcx> ModuleCx<'tcx> {
                         .iter()
                         .copied()
                         .chain(attrs.target_features.iter().map(|f| f.name))
-                        .filter(|f| !sess_feats.contains(f) || (crate_has_avx && keep_avx(*f)))
+                        .filter(|f| !sess_feats.contains(f))
                         .map(|f| f.as_str().to_string())
+                        .chain(sess_avx.into_iter().flat_map(|tf| tf.as_slice().iter().cloned()))
                         .collect();
                     forge_ir::TargetFeatures::new(list)
                 })
                 .clone()
         } else {
-            None
+            self.sess_x86_avx_feats.clone()
         };
         let decl = &mut self.module.decls.funcs[id.index()];
         if tcx.sess.target.arch == rustc_target::spec::Arch::Wasm32 {

@@ -69,6 +69,8 @@ pub struct LowerCtx {
     pub avx: bool,
     /// Function target features enable AVX2 (`+avx2` or higher).
     pub avx2: bool,
+    /// Function target features enable FMA3 (`+fma`).
+    pub fma: bool,
     /// Function uses 256-bit `ymm` values (`avx && func.uses_v256()`).
     pub ymm: bool,
     /// Any call in this function returns a `v256` value in `ymm`.
@@ -1074,6 +1076,12 @@ impl<'a> Lower<'a> {
                 (!flags.contains(MemFlags::VOLATILE) && self.c.inst_color[d.index()] == self.c.inst_color[user.index()]).then_some(d)
             }
             InstData::Overflow { .. } => None,
+            InstData::Call { callee, .. } => self
+                .decls
+                .funcs
+                .get(callee.index())
+                .is_some_and(|decl| decl.linkage == Linkage::Import && crate::is_pure_x86_intrinsic(&decl.name))
+                .then_some(d),
             _ => data.is_pure().then_some(d),
         }
     }

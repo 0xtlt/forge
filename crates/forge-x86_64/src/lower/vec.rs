@@ -44,6 +44,19 @@ impl<'a> Lower<'a> {
                 }
             }
             InstData::Splat { shape, arg } => {
+                if self.c.avx
+                    && matches!(shape, VecShape::F32x4 | VecShape::F32x8 | VecShape::F64x4)
+                    && let Some(mem) = self.mem_operand(arg, inst, shape.lane_ty())
+                {
+                    let (op, wide) = match shape {
+                        VecShape::F32x4 => (sse::BROADCASTSS, false),
+                        VecShape::F32x8 => (sse::BROADCASTSS, true),
+                        VecShape::F64x4 => (sse::BROADCASTSD, true),
+                        _ => unreachable!(),
+                    };
+                    self.emit(MInst::VexBroadcastMem { op, wide, rd, mem });
+                    return Ok(());
+                }
                 let rn = self.reg(arg);
                 self.splat(shape, rd, rn);
             }
@@ -76,6 +89,30 @@ impl<'a> Lower<'a> {
             }
             InstData::VBinary { op, shape, args } => {
                 if shape.wide() {
+                    // Fuse `vaddpd/vsubpd(unpcklpd_256(a, b), unpckhpd_256(a, b))` -> `vhaddpd/vhsubpd(a, b)`
+                    // (emitted by stdarch `_mm256_hadd_pd` / `_mm256_hsub_pd`).
+                    if matches!(op, BinaryOp::Fadd | BinaryOp::Fsub)
+                        && shape == VecShape::F64x4
+                        && let (Some(d1), Some(d2)) = (self.fusable(args[0], inst), self.fusable(args[1], inst))
+                        && d1 != d2
+                        && let (InstData::Call { callee: c1, args: a1 }, InstData::Call { callee: c2, args: a2 }) = (*f.inst(d1), *f.inst(d2))
+                        && self.decls.func(c1).name == "__forge_x86_unpcklpd_256"
+                        && self.decls.func(c2).name == "__forge_x86_unpckhpd_256"
+                        && let ([x1, y1], [x2, y2]) = (f.list(a1), f.list(a2))
+                        && f.resolve(*x1) == f.resolve(*x2)
+                        && f.resolve(*y1) == f.resolve(*y2)
+                    {
+                        let (x1, y1, x2, y2) = (*x1, *y1, *x2, *y2);
+                        self.fuse(d1);
+                        self.fuse(d2);
+                        let rn = self.reg(x1);
+                        let rm = self.reg(y1);
+                        self.consume(x2);
+                        self.consume(y2);
+                        let sop = if op == BinaryOp::Fadd { sse::HADDPD } else { sse::HSUBPD };
+                        self.emit(MInst::VexAlu256 { op: sop, rd, rn, rm });
+                        return Ok(());
+                    }
                     self.lower_vbinary256(inst, op, shape, args, rd)?;
                     return Ok(());
                 }
@@ -238,13 +275,7 @@ impl<'a> Lower<'a> {
                 let ra = self.reg(args[0]);
                 let rb = self.reg(args[1]);
                 if shape.wide() {
-                    let (a_hi, b_hi) = (self.new_vec(), self.new_vec());
-                    self.emit(MInst::VHalfHi { rd: a_hi, rn: ra });
-                    self.emit(MInst::VHalfHi { rd: b_hi, rn: rb });
-                    let (r_lo, r_hi) = (self.new_vec(), self.new_vec());
-                    self.vfcmp128(cc, shape.half(), r_lo, ra, rb);
-                    self.vfcmp128(cc, shape.half(), r_hi, a_hi, b_hi);
-                    self.emit(MInst::VConcat { rd, lo: r_lo, hi: r_hi });
+                    self.vfcmp256(cc, shape, rd, ra, rb);
                     return Ok(());
                 }
                 self.vfcmp128(cc, shape, rd, ra, rb);
@@ -603,18 +634,31 @@ impl<'a> Lower<'a> {
 
     fn splat(&mut self, shape: VecShape, rd: Reg, rn: Reg) {
         if shape.wide() {
-            if self.c.avx2 && !shape.is_float() {
-                let (sz, op) = match shape {
-                    VecShape::I8x32 => (Sz::L, sse::VPBROADCASTB),
-                    VecShape::I16x16 => (Sz::L, sse::VPBROADCASTW),
-                    VecShape::I32x8 => (Sz::L, sse::VPBROADCASTD),
-                    VecShape::I64x4 => (Sz::Q, sse::VPBROADCASTQ),
-                    _ => unreachable!(),
-                };
-                let t = self.new_vec();
-                self.emit(MInst::GprToXmm { sz, rd: t, rn });
-                self.emit(MInst::VexUn256 { op, rd, rn: t });
-                return;
+            if self.c.avx2 {
+                match shape {
+                    VecShape::I8x32 | VecShape::I16x16 | VecShape::I32x8 | VecShape::I64x4 => {
+                        let (sz, op) = match shape {
+                            VecShape::I8x32 => (Sz::L, sse::VPBROADCASTB),
+                            VecShape::I16x16 => (Sz::L, sse::VPBROADCASTW),
+                            VecShape::I32x8 => (Sz::L, sse::VPBROADCASTD),
+                            VecShape::I64x4 => (Sz::Q, sse::VPBROADCASTQ),
+                            _ => unreachable!(),
+                        };
+                        let t = self.new_vec();
+                        self.emit(MInst::GprToXmm { sz, rd: t, rn });
+                        self.emit(MInst::VexUn256 { op, rd, rn: t });
+                        return;
+                    }
+                    VecShape::F32x8 => {
+                        self.emit(MInst::VexUn256 { op: sse::BROADCASTSS, rd, rn });
+                        return;
+                    }
+                    VecShape::F64x4 => {
+                        self.emit(MInst::VexUn256 { op: sse::BROADCASTSD, rd, rn });
+                        return;
+                    }
+                    _ => {}
+                }
             }
             let half = self.new_vec();
             self.splat(shape.half(), half, rn);
@@ -723,6 +767,21 @@ impl<'a> Lower<'a> {
             FloatCC::Ge => (rb, ra, 2),
         };
         self.emit(MInst::VAluImm { op, rd, rn, rm, imm });
+    }
+
+    fn vfcmp256(&mut self, cc: FloatCC, shape: VecShape, rd: Reg, ra: Reg, rb: Reg) {
+        let op = if shape == VecShape::F32x8 { sse::CMPPS } else { sse::CMPPD };
+        let (rn, rm, imm) = match cc {
+            FloatCC::Eq => (ra, rb, 0),
+            FloatCC::Lt => (ra, rb, 1),
+            FloatCC::Le => (ra, rb, 2),
+            FloatCC::Uno => (ra, rb, 3),
+            FloatCC::Ne => (ra, rb, 4),
+            FloatCC::Ord => (ra, rb, 7),
+            FloatCC::Gt => (rb, ra, 1),
+            FloatCC::Ge => (rb, ra, 2),
+        };
+        self.emit(MInst::VexAluImm256 { op, rd, rn, rm, imm });
     }
 
     fn vbitmask128(&mut self, shape: VecShape, rd: Reg, rn: Reg) {
@@ -1053,6 +1112,7 @@ impl<'a> Lower<'a> {
 
     fn vunary(&mut self, op: UnaryOp, shape: VecShape, rd: Reg, rn: Reg) -> R<()> {
         if shape.wide() {
+            let f32s = shape == VecShape::F32x8;
             match op {
                 UnaryOp::Bnot => {
                     let ones = self.new_vec();
@@ -1067,9 +1127,33 @@ impl<'a> Lower<'a> {
                     self.emit(MInst::VexAlu256 { op: sub, rd, rn: z, rm: rn });
                     return Ok(());
                 }
+                UnaryOp::Fneg | UnaryOp::Fabs => {
+                    let sign = 1u64 << (shape.lane_bits() - 1);
+                    let (mask, o) = if op == UnaryOp::Fneg { (sign, sse::XORPS) } else { (!sign, sse::ANDPS) };
+                    let [w0, w1] = Self::lane_splat(shape.half(), mask);
+                    let c = self.new_vec();
+                    self.emit(MInst::VConst256 { rd: c, bits: [w0, w1, w0, w1] });
+                    self.emit(MInst::VexAlu256 { op: o, rd, rn, rm: c });
+                    return Ok(());
+                }
                 UnaryOp::Sqrt => {
-                    let o = if shape == VecShape::F32x8 { sse::SQRTPS } else { sse::SQRTPD };
+                    let o = if f32s { sse::SQRTPS } else { sse::SQRTPD };
                     self.emit(MInst::VexUn256 { op: o, rd, rn });
+                    return Ok(());
+                }
+                UnaryOp::Floor | UnaryOp::Ceil | UnaryOp::FTrunc | UnaryOp::Nearest => {
+                    let imm = match op {
+                        UnaryOp::Floor => 9,
+                        UnaryOp::Ceil => 10,
+                        UnaryOp::FTrunc => 11,
+                        _ => 8,
+                    };
+                    let o = if f32s { sse::ROUNDPS } else { sse::ROUNDPD };
+                    self.emit(MInst::VexUnImm256 { op: o, rd, rn, imm });
+                    return Ok(());
+                }
+                UnaryOp::SToF if f32s => {
+                    self.emit(MInst::VexUn256 { op: sse::CVTDQ2PS, rd, rn });
                     return Ok(());
                 }
                 _ => {
@@ -1149,6 +1233,47 @@ impl<'a> Lower<'a> {
         if let Some(o) = native {
             self.emit(MInst::VexAlu256 { op: o, rd, rn, rm });
             return Ok(());
+        }
+        match op {
+            BinaryOp::Fmin | BinaryOp::Fmax => {
+                // Rust min/max per lane in 256-bit YMM registers (AVX1-safe: FP bitwise ops).
+                let (o, cmp) = match (op == BinaryOp::Fmin, f32s) {
+                    (true, true) => (sse::MINPS, sse::CMPPS),
+                    (true, false) => (sse::MINPD, sse::CMPPD),
+                    (false, true) => (sse::MAXPS, sse::CMPPS),
+                    (false, false) => (sse::MAXPD, sse::CMPPD),
+                };
+                let (t1, t2, ma, mb, u, v) =
+                    (self.new_vec(), self.new_vec(), self.new_vec(), self.new_vec(), self.new_vec(), self.new_vec());
+                self.emit(MInst::VexAlu256 { op: o, rd: t1, rn, rm });
+                self.emit(MInst::VexAlu256 { op: o, rd: t2, rn: rm, rm: rn });
+                self.emit(MInst::VexAluImm256 { op: cmp, rd: ma, rn, rm: rn, imm: 3 });
+                self.emit(MInst::VexAluImm256 { op: cmp, rd: mb, rn: rm, rm, imm: 3 });
+                if op == BinaryOp::Fmin {
+                    self.emit(MInst::VexAlu256 { op: sse::ANDNPS, rd: v, rn: ma, rm: t2 });
+                    self.emit(MInst::VexAlu256 { op: sse::ORPS, rd: u, rn: t1, rm: v });
+                } else {
+                    self.emit(MInst::VexAlu256 { op: sse::ORPS, rd: v, rn: ma, rm: t2 });
+                    self.emit(MInst::VexAlu256 { op: sse::ANDPS, rd: u, rn: t1, rm: v });
+                }
+                let (s1, s2, r, zero) = (self.new_vec(), self.new_vec(), self.new_vec(), self.new_vec());
+                self.emit(MInst::VexAlu256 { op: sse::ANDPS, rd: s1, rn: t2, rm: mb });
+                self.emit(MInst::VexAlu256 { op: sse::ANDNPS, rd: s2, rn: mb, rm: u });
+                self.emit(MInst::VexAlu256 { op: sse::ORPS, rd: r, rn: s1, rm: s2 });
+                self.emit(MInst::VConst256 { rd: zero, bits: [0; 4] });
+                self.emit(MInst::VexAlu256 { op: if f32s { sse::SUBPS } else { sse::SUBPD }, rd, rn: r, rm: zero });
+                return Ok(());
+            }
+            BinaryOp::Fcopysign => {
+                let [w0, w1] = Self::lane_splat(shape.half(), 1 << (shape.lane_bits() - 1));
+                let (sign, s1, s2) = (self.new_vec(), self.new_vec(), self.new_vec());
+                self.emit(MInst::VConst256 { rd: sign, bits: [w0, w1, w0, w1] });
+                self.emit(MInst::VexAlu256 { op: sse::ANDPS, rd: s1, rn: rm, rm: sign });
+                self.emit(MInst::VexAlu256 { op: sse::ANDNPS, rd: s2, rn: sign, rm: rn });
+                self.emit(MInst::VexAlu256 { op: sse::ORPS, rd, rn: s1, rm: s2 });
+                return Ok(());
+            }
+            _ => {}
         }
         let (a_hi, b_hi) = (self.new_vec(), self.new_vec());
         self.emit(MInst::VHalfHi { rd: a_hi, rn });
