@@ -596,8 +596,8 @@ mod mem {
     const MAX_WEIGHT_ENTRIES: usize = 1024;
     /// Floor for recorded crate RSS to avoid noisy tiny measurements (16 MiB).
     const MIN_RECORDED_RSS: u64 = 16 << 20;
-    /// Max time to spin on `mem.lock` during reservation before admitting
-    /// without blocking forever (e.g. if a holder was suspended with `^Z`).
+    /// Max time to spin on `mem.lock` in one look at memory. A job that
+    /// does not get it looks again ([`Gate::poll`]).
     const MEM_LOCK_ACQUIRE_TIMEOUT: Duration = Duration::from_millis(750);
     /// Max time to spin on `mem.lock` during `Drop` or weight recording.
     const MEM_LOCK_DROP_TIMEOUT: Duration = Duration::from_millis(250);
@@ -606,6 +606,18 @@ mod mem {
     /// How long a job waits for memory before it goes ahead of the jobs that
     /// came after it, so that small ones cannot keep a large one out.
     const STARVING: Duration = Duration::from_secs(3);
+    /// How long a job memory holds back reads its denials from the table
+    /// without `mem.lock`, after a look under it. A look under it removes
+    /// the lines of jobs that were killed, and an admission or a claim
+    /// takes it. Dozens of jobs that wait, each looking every `POLL` under
+    /// `mem.lock`, kept it busy enough on a slow runner that jobs went
+    /// without it.
+    const LOOK: Duration = Duration::from_secs(1);
+    /// How long `mem.lock` must stay with one holder, which no other look
+    /// took it from, for a job to go past the gate without it: a holder
+    /// that was stopped (`^Z`), or a forge from before `mem.mark`. A lock
+    /// that others take in turn only makes it wait.
+    const STUCK: Duration = Duration::from_secs(3);
     /// How long memory must hold a job back for the build to say so.
     pub(super) const NOTICE: Duration = Duration::from_secs(1);
     /// The session log's lines of jobs memory held back for `NOTICE` or more:
@@ -615,9 +627,17 @@ mod mem {
 
     static MEM_SEQ: AtomicU64 = AtomicU64::new(0);
 
+    /// What a claim's token starts with ([`try_reserve_as`]), on its line of
+    /// `mem-state.tsv` and on its marker. A forge from before claims reads
+    /// and writes four fields a line, but keeps every token as it found it:
+    /// a fifth field would not survive it, and two claims that both lost it
+    /// would each wait for the other. A reservation's token starts with a
+    /// digit ([`unique_marker_token`]).
+    const CLAIM: &str = "claim-";
+
     /// Generates a collision-resistant marker name (`{pid}-{seq}-{ns}-{rand}`)
     /// so containers with overlapping PID namespaces sharing one `FORGE_HOME`
-    /// never collide.
+    /// never collide. A claim's is this after [`CLAIM`].
     fn unique_marker_token() -> String {
         use std::collections::hash_map::RandomState;
         use std::hash::{BuildHasher, Hasher};
@@ -650,6 +670,25 @@ mod mem {
             std::thread::sleep(pause.min(remaining));
             pause = (pause * 2).min(WAIT.1);
         }
+    }
+
+    /// Takes `mem.lock` within `timeout`, and leaves a mark of its own in
+    /// `mem.mark`: a job that does not get it can tell a lock that others
+    /// take in turn, whose mark changes, from one a stopped holder keeps
+    /// ([`Gate::poll`]). None: somebody else has it. (Not in `mem.lock`
+    /// itself: on Windows, nobody else can read a locked file.)
+    fn lock_mem(root: &Path, timeout: Duration) -> io::Result<Option<File>> {
+        let lock = open(&root.join("mem.lock"))?;
+        if !try_lock_with_timeout(&lock, timeout)? {
+            return Ok(None);
+        }
+        let _ = fs::write(root.join("mem.mark"), unique_marker_token());
+        Ok(Some(lock))
+    }
+
+    /// The mark of the last holder of `mem.lock` ([`lock_mem`]).
+    fn mem_mark(root: &Path) -> Vec<u8> {
+        fs::read(root.join("mem.mark")).unwrap_or_default()
     }
 
     pub(super) fn memory_gating_enabled() -> bool {
@@ -1277,17 +1316,25 @@ mod mem {
                 share_with_children(file);
             }
         }
+
+        /// Gives up its marker, under `mem.lock`: the caller writes the
+        /// table without its entry.
+        fn release(mut self) {
+            if let Some(file) = self.marker.take() {
+                let _ = file.unlock();
+                drop(file);
+                let _ = fs::remove_file(&self.marker_path);
+            }
+        }
     }
 
     impl Drop for MemoryReservation {
         fn drop(&mut self) {
-            if let Some(file) = self.marker.take() {
-                let _ = file.unlock();
-                drop(file);
-            }
-            if let Ok(lock) = open(&self.root.join("mem.lock"))
-                && try_lock_with_timeout(&lock, self.drop_lock_timeout).unwrap_or(false)
-            {
+            // None: released.
+            let Some(file) = self.marker.take() else { return };
+            let _ = file.unlock();
+            drop(file);
+            if let Ok(Some(lock)) = lock_mem(&self.root, self.drop_lock_timeout) {
                 let active_dir = self.root.join("mem-active");
                 let (entries, _) = load_live_reservations(&self.root, &active_dir, Some(&self.token), false);
                 let _ = save_reservations(&self.root, &entries);
@@ -1304,23 +1351,46 @@ mod mem {
     pub(super) enum ReserveOutcome {
         /// Admitted with a tracked cross-process memory reservation.
         Reserved(MemoryReservation),
-        /// Admitted without a reservation (unavailable memory snapshot or
-        /// `mem.lock` contention timeout).
+        /// Admitted without a reservation: no memory snapshot is available.
         AdmitBypass,
         /// Denied by memory policy; the caller waits, without a CPU slot.
         Denied(Refusal),
+        /// `mem.lock` stayed with somebody else, whose mark this is
+        /// ([`mem_mark`]): the caller looks again.
+        Busy(Vec<u8>),
     }
 
-    /// A line of `mem-state.tsv`: `<token> <pid> <est_rss> <heavy>`, and
-    /// `claim` after them for a job that waits.
+    /// How [`try_reserve_as`] looks at the table.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(super) enum Look {
+        /// Under `mem.lock`, which removes the lines of jobs that were killed.
+        Full,
+        /// The same, and a caller memory denies gets a claim, if it has none.
+        Claim,
+        /// A denial is read from the table without `mem.lock` (see [`LOOK`]).
+        Quick,
+    }
+
+    /// A line of `mem-state.tsv`: `<token> <pid> <est_rss> <heavy>`.
     struct ActiveEntry {
         token: String,
         pid: u32,
         est_rss: u64,
         heavy: bool,
+    }
+
+    impl ActiveEntry {
+        fn parse(line: &str) -> Option<ActiveEntry> {
+            let mut fields = line.split('\t');
+            let (token, pid, est_rss, heavy) = (fields.next()?, fields.next()?, fields.next()?, fields.next()?);
+            Some(ActiveEntry { token: token.to_owned(), pid: pid.parse().ok()?, est_rss: est_rss.parse().ok()?, heavy: heavy == "1" })
+        }
+
         /// Not running yet: a job that has waited [`STARVING`] for memory
         /// and goes before the ones that came after it.
-        claim: bool,
+        fn is_claim(&self) -> bool {
+            self.token.starts_with(CLAIM)
+        }
     }
 
     fn marker_is_alive(path: &Path) -> bool {
@@ -1356,22 +1426,14 @@ mod mem {
         }
         let mut first_claim = false;
         for line in text.lines() {
-            let mut fields = line.split('\t');
-            let (Some(token), Some(pid), Some(est_rss), Some(heavy)) =
-                (fields.next(), fields.next(), fields.next(), fields.next())
-            else {
+            let Some(entry) = ActiveEntry::parse(line).filter(|e| skip_token != Some(e.token.as_str())) else {
                 left_out = true;
                 continue;
             };
-            let (false, Ok(pid), Ok(est_rss)) = (skip_token == Some(token), pid.parse::<u32>(), est_rss.parse::<u64>()) else {
-                left_out = true;
-                continue;
-            };
-            let heavy = heavy == "1";
-            let claim = fields.next() == Some("claim");
-            if (claim && first_claim && !every_claim) || marker_is_alive(&active_dir.join(token)) {
+            let claim = entry.is_claim();
+            if (claim && first_claim && !every_claim) || marker_is_alive(&active_dir.join(&entry.token)) {
                 first_claim |= claim;
-                live.push(ActiveEntry { token: token.to_owned(), pid, est_rss, heavy, claim });
+                live.push(entry);
             } else {
                 left_out = true;
             }
@@ -1386,26 +1448,34 @@ mod mem {
         let mut buf = String::with_capacity(entries.len() * 40);
         for e in entries {
             use std::fmt::Write as _;
-            let _ = writeln!(buf, "{}\t{}\t{}\t{}{}", e.token, e.pid, e.est_rss, u8::from(e.heavy), if e.claim { "\tclaim" } else { "" });
+            let _ = writeln!(buf, "{}\t{}\t{}\t{}", e.token, e.pid, e.est_rss, u8::from(e.heavy));
         }
         file.write_all(buf.as_bytes())
     }
 
-    /// The processes that hold memory, or wait for it with a claim. Read
+    /// The processes that hold memory, and the first claim's: the jobs
+    /// count it as running, and the claims behind it hold nothing back (one
+    /// whose job was killed keeps its line until it comes first). Read
     /// without `mem.lock`: a torn or stale line names no stopped process.
     pub(super) fn holders(root: &Path) -> Vec<u32> {
         let text = fs::read_to_string(root.join("mem-state.tsv")).unwrap_or_default();
-        text.lines().filter_map(|line| line.split('\t').nth(1)?.parse().ok()).collect()
+        let mut first_claim = false;
+        text.lines()
+            .filter_map(|line| {
+                let mut fields = line.split('\t');
+                if fields.next()?.starts_with(CLAIM) && std::mem::replace(&mut first_claim, true) {
+                    return None;
+                }
+                fields.next()?.parse().ok()
+            })
+            .collect()
     }
 
     /// Sweeps any unlocked stale files in `<root>/mem-active/`.
     pub(super) fn sweep_stale_markers(root: &Path) {
         let active_dir = root.join("mem-active");
         let Ok(rd) = fs::read_dir(&active_dir) else { return };
-        let Ok(lock) = open(&root.join("mem.lock")) else { return };
-        if lock.try_lock().is_err() {
-            return;
-        }
+        let Ok(Some(lock)) = lock_mem(root, Duration::ZERO) else { return };
         for entry in rd.flatten() {
             let path = entry.path();
             let _ = marker_is_alive(&path);
@@ -1417,7 +1487,7 @@ mod mem {
 
     #[cfg(test)]
     pub(super) fn try_reserve(root: &Path, source: &PolicySource, est_rss: u64) -> io::Result<ReserveOutcome> {
-        try_reserve_as(root, source, est_rss, &mut None, false, MEM_LOCK_ACQUIRE_TIMEOUT, MEM_LOCK_DROP_TIMEOUT)
+        try_reserve_as(root, source, est_rss, &mut None, Look::Full, MEM_LOCK_ACQUIRE_TIMEOUT, MEM_LOCK_DROP_TIMEOUT)
     }
 
     #[cfg(test)]
@@ -1428,13 +1498,30 @@ mod mem {
         acquire_timeout: Duration,
         drop_timeout: Duration,
     ) -> io::Result<ReserveOutcome> {
-        try_reserve_as(root, source, est_rss, &mut None, false, acquire_timeout, drop_timeout)
+        try_reserve_as(root, source, est_rss, &mut None, Look::Full, acquire_timeout, drop_timeout)
+    }
+
+    /// Why memory denies a job of `est_rss` beside the jobs of `table`, if
+    /// it does. `claim`: the job's own, if it has one.
+    fn verdict(policy: &MemoryPolicy, table: &[ActiveEntry], claim: Option<&MemoryReservation>, est_rss: u64, live_available: u64) -> Option<Refusal> {
+        let own = claim.map(|c| c.token.as_str());
+        let ahead = table.iter().position(|e| Some(e.token.as_str()) == own).unwrap_or(table.len());
+        let first = table[..ahead].iter().find(|e| e.is_claim());
+        let running = table.iter().filter(|e| !e.is_claim());
+        let (mut active_jobs, mut reserved_rss, mut active_heavy) = (0, 0u64, 0);
+        for e in running.chain(first) {
+            active_jobs += 1;
+            reserved_rss = reserved_rss.saturating_add(e.est_rss);
+            active_heavy += usize::from(e.heavy);
+        }
+        policy.refusal(active_jobs, reserved_rss, active_heavy, est_rss, live_available)
     }
 
     /// Atomically checks memory policy against live active jobs and reserves
     /// `est_rss` if permitted. `claim`: the caller's claim, if it has one; a
-    /// `starving` caller that memory denies gets one, and an admitted one
-    /// turns its claim into its reservation.
+    /// caller that memory denies gets one with [`Look::Claim`], and an
+    /// admitted one gives it up for its reservation, in the same write of
+    /// the table.
     ///
     /// The oldest claim goes first: the other jobs count it as running, so
     /// that they are only admitted alongside it, and they do not have the
@@ -1446,7 +1533,7 @@ mod mem {
         source: &PolicySource,
         est_rss: u64,
         claim: &mut Option<MemoryReservation>,
-        starving: bool,
+        look: Look,
         acquire_timeout: Duration,
         drop_timeout: Duration,
     ) -> io::Result<ReserveOutcome> {
@@ -1455,32 +1542,27 @@ mod mem {
         let Some((policy, live_available)) = source.evaluate() else {
             return Ok(ReserveOutcome::AdmitBypass);
         };
+        // A line whose job was killed only denies more: the look under
+        // `mem.lock` removes it, and decides an admission.
+        if look == Look::Quick {
+            let text = fs::read_to_string(root.join("mem-state.tsv")).unwrap_or_default();
+            let table: Vec<ActiveEntry> = text.lines().filter_map(ActiveEntry::parse).collect();
+            if let Some(why) = verdict(&policy, &table, claim.as_ref(), est_rss, live_available) {
+                return Ok(ReserveOutcome::Denied(why));
+            }
+        }
         let active_dir = root.join("mem-active");
         if !active_dir.is_dir() {
             fs::create_dir_all(&active_dir)?;
         }
-        let lock = open(&root.join("mem.lock"))?;
-        if !try_lock_with_timeout(&lock, acquire_timeout)? {
-            return Ok(ReserveOutcome::AdmitBypass);
-        }
+        let Some(lock) = lock_mem(root, acquire_timeout)? else {
+            return Ok(ReserveOutcome::Busy(mem_mark(root)));
+        };
         let result = (|| {
             let (mut live, mut changed) = load_live_reservations(root, &active_dir, None, false);
-            let own = claim.as_ref().map(|c| c.token.as_str());
-            let ahead = live.iter().position(|e| Some(e.token.as_str()) == own).unwrap_or(live.len());
-            let first = live[..ahead].iter().find(|e| e.claim);
-            // Never its own entry, even read as running: an older forge
-            // writes four fields a line and drops `claim`, and a claimant
-            // that counted itself would wait for itself.
-            let running = live.iter().filter(|e| !e.claim && Some(e.token.as_str()) != own);
-            let (mut active_jobs, mut reserved_rss, mut active_heavy) = (0, 0u64, 0);
-            for e in running.chain(first) {
-                active_jobs += 1;
-                reserved_rss = reserved_rss.saturating_add(e.est_rss);
-                active_heavy += usize::from(e.heavy);
-            }
             let heavy = policy.is_heavy(est_rss);
-            if let Some(why) = policy.refusal(active_jobs, reserved_rss, active_heavy, est_rss, live_available) {
-                if starving && claim.is_none() {
+            if let Some(why) = verdict(&policy, &live, claim.as_ref(), est_rss, live_available) {
+                if look == Look::Claim && claim.is_none() {
                     *claim = register(root, &active_dir, &mut live, est_rss, heavy, true, drop_timeout).ok();
                     changed |= claim.is_some();
                 }
@@ -1491,24 +1573,28 @@ mod mem {
                 }
                 return Ok(ReserveOutcome::Denied(why));
             }
-            let reservation = match claim.take() {
-                Some(own) => {
-                    match live.iter_mut().find(|e| e.token == own.token) {
-                        Some(e) => e.claim = false,
-                        None => live.push(ActiveEntry { token: own.token.clone(), pid: std::process::id(), est_rss, heavy, claim: false }),
-                    }
-                    own
-                }
-                None => register(root, &active_dir, &mut live, est_rss, heavy, false, drop_timeout)?,
-            };
-            save_reservations(root, &live)?;
+            // A claimant's reservation has a token of its own ([`CLAIM`]):
+            // its marker is locked before the claim's goes, and the table
+            // has one or the other, all under `mem.lock`.
+            let reservation = register(root, &active_dir, &mut live, est_rss, heavy, false, drop_timeout)?;
+            if let Some(own) = claim.as_ref() {
+                live.retain(|e| e.token != own.token);
+            }
+            if let Err(err) = save_reservations(root, &live) {
+                reservation.release();
+                return Err(err);
+            }
+            if let Some(own) = claim.take() {
+                own.release();
+            }
             Ok(ReserveOutcome::Reserved(reservation))
         })();
         let _ = lock.unlock();
         result
     }
 
-    /// A new entry of `live`, held by its locked marker. Under `mem.lock`.
+    /// A new entry of `live`, held by its locked marker: a claim, or a
+    /// reservation. Under `mem.lock`.
     fn register(
         root: &Path,
         active_dir: &Path,
@@ -1518,13 +1604,13 @@ mod mem {
         claim: bool,
         drop_timeout: Duration,
     ) -> io::Result<MemoryReservation> {
-        let token = unique_marker_token();
+        let token = if claim { format!("{CLAIM}{}", unique_marker_token()) } else { unique_marker_token() };
         let marker_path = active_dir.join(&token);
         let marker = open(&marker_path)?;
         if !try_lock(&marker)? {
             return Err(io::Error::other("a new memory marker is locked"));
         }
-        live.push(ActiveEntry { token: token.clone(), pid: std::process::id(), est_rss, heavy, claim });
+        live.push(ActiveEntry { token: token.clone(), pid: std::process::id(), est_rss, heavy });
         Ok(MemoryReservation { root: root.to_path_buf(), token, marker_path, marker: Some(marker), drop_lock_timeout: drop_timeout })
     }
 
@@ -1546,22 +1632,57 @@ mod mem {
         held: Option<Held>,
         /// Its place before the jobs that came after it, once it starves.
         claim: Option<MemoryReservation>,
+        /// When it last looked at the table under `mem.lock` ([`LOOK`]).
+        looked: Option<Instant>,
+        /// Since when `mem.lock` has had the same holder, whose mark this is.
+        busy: Option<(Instant, Vec<u8>)>,
+        acquire_timeout: Duration,
+        stuck: Duration,
     }
 
     impl<'a> Gate<'a> {
         pub(super) fn new(root: &'a Path, source: PolicySource, est_rss: u64) -> Gate<'a> {
-            Gate { root, source, est_rss, since: None, held: None, claim: None }
+            Gate { root, source, est_rss, since: None, held: None, claim: None, looked: None, busy: None, acquire_timeout: MEM_LOCK_ACQUIRE_TIMEOUT, stuck: STUCK }
+        }
+
+        /// The same, quicker to give up on `mem.lock`.
+        #[cfg(test)]
+        pub(super) fn with_timeouts(mut self, acquire_timeout: Duration, stuck: Duration) -> Gate<'a> {
+            (self.acquire_timeout, self.stuck) = (acquire_timeout, stuck);
+            self
         }
 
         pub(super) fn poll(&mut self) -> Admit {
-            let starving = self.since.is_some_and(|since| since.elapsed() >= STARVING);
-            let outcome = try_reserve_as(self.root, &self.source, self.est_rss, &mut self.claim, starving, MEM_LOCK_ACQUIRE_TIMEOUT, MEM_LOCK_DROP_TIMEOUT);
+            let look = if self.claim.is_none() && self.since.is_some_and(|since| since.elapsed() >= STARVING) {
+                Look::Claim
+            } else if self.looked.is_some_and(|at| at.elapsed() < LOOK) {
+                Look::Quick
+            } else {
+                Look::Full
+            };
+            let outcome = try_reserve_as(self.root, &self.source, self.est_rss, &mut self.claim, look, self.acquire_timeout, MEM_LOCK_DROP_TIMEOUT);
+            let busy = self.busy.take();
             let admit = match outcome {
                 Ok(ReserveOutcome::Reserved(reservation)) => Admit::Reserved(reservation),
                 Ok(ReserveOutcome::Denied(why)) => {
+                    if look != Look::Quick {
+                        self.looked = Some(Instant::now());
+                    }
                     self.held = Some(Held { waited: Duration::ZERO, why });
                     self.since.get_or_insert_with(Instant::now);
                     Admit::Wait
+                }
+                // Others taking `mem.lock` in turn is no reason to go past
+                // the gate: only a holder that keeps it is.
+                Ok(ReserveOutcome::Busy(mark)) => {
+                    let since = busy.filter(|(_, last)| *last == mark).map_or_else(Instant::now, |(since, _)| since);
+                    if since.elapsed() >= self.stuck {
+                        self.claim = None;
+                        Admit::Bypass
+                    } else {
+                        self.busy = Some((since, mark));
+                        Admit::Wait
+                    }
                 }
                 // A memory-subsystem I/O error disables only memory gating,
                 // and CPU scheduling stays.
@@ -2624,7 +2745,8 @@ Cached:          8000000 kB
         let external_lock = open(&dir.join("mem.lock")).unwrap();
         external_lock.lock().unwrap();
 
-        // A concurrent `try_reserve` must NOT hang: it times out and bypasses cleanly.
+        // A concurrent `try_reserve` must NOT hang: it times out and says the
+        // lock is busy, with the mark its last holder left.
         let t = Instant::now();
         let outcome = mem::try_reserve_with_timeouts(
             &dir,
@@ -2634,7 +2756,9 @@ Cached:          8000000 kB
             Duration::from_millis(80),
         )
         .unwrap();
-        assert!(matches!(outcome, mem::ReserveOutcome::AdmitBypass));
+        let mem::ReserveOutcome::Busy(mark) = outcome else { panic!("expected Busy, got {outcome:?}") };
+        assert_eq!(mark, fs::read(dir.join("mem.mark")).unwrap());
+        assert!(!mark.is_empty());
         assert!(t.elapsed() < Duration::from_secs(2), "try_reserve hung on contended mem.lock");
 
         // Dropping the existing reservation must NOT hang and must still unlink its marker file.
@@ -2645,6 +2769,69 @@ Cached:          8000000 kB
 
         let _ = external_lock.unlock();
         drop(external_lock);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_job_waits_for_a_busy_mem_lock_and_goes_past_only_one_a_holder_keeps() {
+        let dir = crate::store::test_dir("scheduler-mem-busy-lock");
+        let policy = mem::MemoryPolicy { budget_bytes: 1000 << 20, headroom_bytes: 0 };
+        let src = mem::PolicySource::Fixed { policy, live_available: u64::MAX };
+        let (acquire, stuck) = (Duration::from_millis(20), Duration::from_millis(300));
+        let external = open(&dir.join("mem.lock")).unwrap();
+        external.lock().unwrap();
+        let mut gate = mem::Gate::new(&dir, src, 100 << 20).with_timeouts(acquire, stuck);
+        // Others take the lock in turn, for longer than `stuck`: the job
+        // waits for it, however long that takes.
+        let t = Instant::now();
+        for i in 0.. {
+            fs::write(dir.join("mem.mark"), format!("{i}")).unwrap();
+            assert!(matches!(gate.poll(), mem::Admit::Wait), "a busy mem.lock let a job past the gate");
+            if t.elapsed() >= stuck * 3 {
+                break;
+            }
+        }
+        // A holder that keeps it lets the job go, once `stuck` went by.
+        let t = Instant::now();
+        fs::write(dir.join("mem.mark"), "kept").unwrap();
+        let admit = loop {
+            match gate.poll() {
+                mem::Admit::Wait => continue,
+                other => break other,
+            }
+        };
+        assert!(matches!(admit, mem::Admit::Bypass) && t.elapsed() >= stuck);
+        // A free lock admits the job, with a reservation.
+        external.unlock().unwrap();
+        let mut gate = mem::Gate::new(&dir, src, 100 << 20).with_timeouts(acquire, stuck);
+        assert!(matches!(gate.poll(), mem::Admit::Reserved(_)));
+        assert_eq!(fs::read_to_string(dir.join("mem-state.tsv")).unwrap(), "");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_denial_needs_no_mem_lock_but_an_admission_and_a_claim_do() {
+        use mem::Look::{Claim, Full, Quick};
+        use mem::ReserveOutcome::{Busy, Denied, Reserved};
+        let dir = crate::store::test_dir("scheduler-mem-quick-look");
+        let policy = mem::MemoryPolicy { budget_bytes: 1000 << 20, headroom_bytes: 0 };
+        let src = mem::PolicySource::Fixed { policy, live_available: u64::MAX };
+        let t = Duration::from_millis(50);
+        let reserve = |est: u64, claim: &mut Option<MemoryReservation>, look| mem::try_reserve_as(&dir, &src, est << 20, claim, look, t, t).unwrap();
+        let Reserved(running) = reserve(600, &mut None, Full) else { panic!("an empty table admits") };
+        let external = open(&dir.join("mem.lock")).unwrap();
+        external.lock().unwrap();
+        // The table says no: a quick look says so without the lock...
+        assert!(matches!(reserve(600, &mut None, Quick), Denied(_)));
+        // ...and a full look, a claim or an admission waits for it.
+        assert!(matches!(reserve(600, &mut None, Full), Busy(_)));
+        let mut claim = None;
+        assert!(matches!(reserve(600, &mut claim, Claim), Busy(_)) && claim.is_none());
+        assert!(matches!(reserve(300, &mut None, Quick), Busy(_)));
+        external.unlock().unwrap();
+        let Reserved(small) = reserve(300, &mut None, Quick) else { panic!("300 MiB fit beside 600") };
+        drop((small, running));
+        assert_eq!(fs::read_to_string(dir.join("mem-state.tsv")).unwrap(), "");
         fs::remove_dir_all(dir).unwrap();
     }
 
@@ -2835,12 +3022,15 @@ Cached:          8000000 kB
         let policy = mem::MemoryPolicy { budget_bytes: 1000 << 20, headroom_bytes: 0 };
         let src = mem::PolicySource::Fixed { policy, live_available: u64::MAX };
         let t = Duration::from_millis(500);
-        let reserve = |est: u64, claim: &mut Option<MemoryReservation>, starving| mem::try_reserve_as(&dir, &src, est << 20, claim, starving, t, t).unwrap();
+        let reserve = |est: u64, claim: &mut Option<MemoryReservation>, starving| {
+            let look = if starving { mem::Look::Claim } else { mem::Look::Full };
+            mem::try_reserve_as(&dir, &src, est << 20, claim, look, t, t).unwrap()
+        };
         let admitted = |outcome: mem::ReserveOutcome| match outcome {
             Reserved(r) => r,
             other => panic!("expected a reservation, got {other:?}"),
         };
-        let claims = || fs::read_to_string(dir.join("mem-state.tsv")).unwrap().lines().filter(|l| l.ends_with("\tclaim")).count();
+        let claims = || fs::read_to_string(dir.join("mem-state.tsv")).unwrap().lines().filter(|l| l.starts_with("claim-")).count();
         // (No job here is heavy: all are under 35% of the budget.)
         let running: Vec<_> = (0..3).map(|_| admitted(reserve(300, &mut None, false))).collect();
         // A large job waits; once it starves, it claims its place.
@@ -2877,42 +3067,104 @@ Cached:          8000000 kB
         fs::remove_dir_all(dir).unwrap();
     }
 
+    /// What a forge from before claims does to `mem-state.tsv` at each look
+    /// at memory, under `mem.lock`: it keeps the first four fields of the
+    /// lines whose marker is locked, and removes the markers that are not.
+    fn look_as_an_older_forge(dir: &Path) {
+        let lock = open(&dir.join("mem.lock")).unwrap();
+        assert!(try_lock(&lock).unwrap());
+        let text = fs::read_to_string(dir.join("mem-state.tsv")).unwrap_or_default();
+        let kept: String = text
+            .lines()
+            .filter_map(|line| {
+                let fields: Vec<&str> = line.split('\t').take(4).collect();
+                if fields.len() < 4 {
+                    return None;
+                }
+                let marker = dir.join("mem-active").join(fields[0]);
+                let file = File::options().read(true).write(true).open(&marker).ok()?;
+                if try_lock(&file).unwrap() {
+                    drop(file);
+                    let _ = fs::remove_file(&marker);
+                    return None;
+                }
+                Some(fields.join("\t") + "\n")
+            })
+            .collect();
+        fs::write(dir.join("mem-state.tsv"), kept).unwrap();
+        lock.unlock().unwrap();
+    }
+
     #[test]
-    fn a_claim_an_older_forge_rewrote_as_running_does_not_wait_for_itself() {
+    fn two_claims_go_in_turn_when_an_older_forge_rewrites_the_table_at_every_look() {
         use mem::ReserveOutcome::{Denied, Reserved};
-        let dir = crate::store::test_dir("scheduler-mem-old-claim");
+        let dir = crate::store::test_dir("scheduler-mem-old-forge-claims");
         fs::create_dir_all(&dir).unwrap();
         let state = dir.join("mem-state.tsv");
         let policy = mem::MemoryPolicy { budget_bytes: 1000 << 20, headroom_bytes: 0 };
         let src = mem::PolicySource::Fixed { policy, live_available: u64::MAX };
         let t = Duration::from_millis(500);
-        let reserve = |claim: &mut Option<MemoryReservation>| mem::try_reserve_as(&dir, &src, 600 << 20, claim, true, t, t).unwrap();
+        // An older forge shares the scheduler, and looks before every look of ours.
+        let reserve = |claim: &mut Option<MemoryReservation>| {
+            look_as_an_older_forge(&dir);
+            mem::try_reserve_as(&dir, &src, 600 << 20, claim, mem::Look::Claim, t, t).unwrap()
+        };
         let admitted = |outcome: mem::ReserveOutcome| match outcome {
             Reserved(r) => r,
             other => panic!("expected a reservation, got {other:?}"),
         };
-        // Two 600 MiB jobs never fit in 1000 MiB together.
+        let claims = || fs::read_to_string(&state).unwrap().lines().filter(|l| l.starts_with("claim-")).count();
+        let markers = || {
+            let mut names: Vec<String> = fs::read_dir(dir.join("mem-active")).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+            names.sort();
+            names
+        };
+        // Two 600 MiB jobs never fit in 1000 MiB together: A, then B, claim
+        // their place behind the running one.
         let running = admitted(reserve(&mut None));
-        let mut older = None;
-        assert!(matches!(reserve(&mut older), Denied(_)) && older.is_some());
-        // An older forge writes four fields a line: the claim reads as a running job.
+        let (mut a, mut b) = (None, None);
+        assert!(matches!(reserve(&mut a), Denied(_)) && a.is_some());
+        assert!(matches!(reserve(&mut b), Denied(_)) && b.is_some());
+        // The older forge writes four fields a line, and each token as it was.
+        look_as_an_older_forge(&dir);
         let text = fs::read_to_string(&state).unwrap();
-        assert_eq!(text.matches("\tclaim").count(), 1, "{text}");
-        fs::write(&state, text.replace("\tclaim", "")).unwrap();
-        // A younger claim, which waits behind it.
-        let mut younger = None;
-        assert!(matches!(reserve(&mut younger), Denied(_)) && younger.is_some());
-        assert!(matches!(reserve(&mut older), Denied(_)), "the running job still runs");
+        assert!(text.lines().all(|l| l.split('\t').count() == 4), "{text}");
+        assert_eq!((text.lines().count(), claims()), (3, 2), "{text}");
+        for _ in 0..3 {
+            assert!(matches!(reserve(&mut a), Denied(_)), "the running job still runs");
+            assert!(matches!(reserve(&mut b), Denied(_)));
+        }
         drop(running);
-        // Neither its own entry nor the younger claim holds the older one back...
-        let older_res = admitted(reserve(&mut older));
-        assert!(older.is_none());
-        // ...and the younger one goes once it ends.
-        assert!(matches!(reserve(&mut younger), Denied(_)));
-        drop(older_res);
-        let younger_res = admitted(reserve(&mut younger));
-        drop(younger_res);
+        // B still waits for A, and A goes at its next look, with a reservation
+        // of its own: its claim and the claim's marker are gone.
+        assert!(matches!(reserve(&mut b), Denied(_)));
+        let a_res = admitted(reserve(&mut a));
+        assert!(a.is_none() && claims() == 1);
+        let (claim_markers, reservation_markers): (Vec<_>, Vec<_>) = markers().into_iter().partition(|m| m.starts_with("claim-"));
+        assert_eq!((claim_markers.len(), reservation_markers.len()), (1, 1), "{claim_markers:?} {reservation_markers:?}");
+        assert!(reservation_markers[0].starts_with(|c: char| c.is_ascii_digit()), "{reservation_markers:?}");
+        for _ in 0..3 {
+            assert!(matches!(reserve(&mut b), Denied(_)), "B went beside A");
+        }
+        // B goes once A ends.
+        drop(a_res);
+        let b_res = admitted(reserve(&mut b));
+        assert!(b.is_none() && claims() == 0);
+        drop(b_res);
+        look_as_an_older_forge(&dir);
         assert_eq!(fs::read_to_string(&state).unwrap(), "");
+        assert!(markers().is_empty(), "{:?}", markers());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn the_stopped_check_looks_at_the_memory_holders_and_the_first_claim_only() {
+        let dir = crate::store::test_dir("scheduler-mem-holders");
+        fs::create_dir_all(&dir).unwrap();
+        // A torn line names nobody, and a claim behind the first holds nothing back.
+        let table = "1-0-0-0\t11\t1\t0\nclaim-2-0-0-0\t22\t1\t0\n3-0-0-0\t33\t1\t1\nclaim-4-0-0-0\t44\t1\t0\n5-0\n";
+        fs::write(dir.join("mem-state.tsv"), table).unwrap();
+        assert_eq!(mem::holders(&dir), [11, 22, 33]);
         fs::remove_dir_all(dir).unwrap();
     }
 
@@ -2925,7 +3177,10 @@ Cached:          8000000 kB
         let policy = mem::MemoryPolicy { budget_bytes: 1000 << 20, headroom_bytes: 0 };
         let src = mem::PolicySource::Fixed { policy, live_available: u64::MAX };
         let t = Duration::from_millis(500);
-        let reserve = |claim: &mut Option<MemoryReservation>, starving| mem::try_reserve_as(&dir, &src, 600 << 20, claim, starving, t, t).unwrap();
+        let reserve = |claim: &mut Option<MemoryReservation>, starving| {
+            let look = if starving { mem::Look::Claim } else { mem::Look::Full };
+            mem::try_reserve_as(&dir, &src, 600 << 20, claim, look, t, t).unwrap()
+        };
         let admitted = |outcome: mem::ReserveOutcome| match outcome {
             Reserved(r) => r,
             other => panic!("expected a reservation, got {other:?}"),
@@ -2934,10 +3189,10 @@ Cached:          8000000 kB
         let mut first = None;
         assert!(matches!(reserve(&mut first, true), Denied(_)) && first.is_some());
         // A claim behind it whose job was killed: its marker is not locked.
-        let dead = "999999-0";
+        let dead = "claim-999999-0";
         fs::write(active_dir.join(dead), b"").unwrap();
         let mut f = File::options().append(true).open(&state).unwrap();
-        writeln!(f, "{dead}\t999999\t{}\t0\tclaim", 600u64 << 20).unwrap();
+        writeln!(f, "{dead}\t999999\t{}\t0", 600u64 << 20).unwrap();
         let long_ago = UNIX_EPOCH + Duration::from_secs(1 << 30);
         f.set_modified(long_ago).unwrap();
         drop(f);
@@ -2976,8 +3231,8 @@ Cached:          8000000 kB
             for _ in 0..jobs {
                 s.spawn(|| {
                     let (permit, reservation, _) = build.scheduler().acquire_with_memory_policy(250 << 20, Some(src)).unwrap();
-                    // No reservation: `mem.lock` timed out and the job went
-                    // ahead without the gate.
+                    // No reservation: the job went ahead without the gate,
+                    // as if a holder kept `mem.lock`.
                     if reservation.is_none() {
                         bypassed.fetch_add(1, Ordering::SeqCst);
                     }
