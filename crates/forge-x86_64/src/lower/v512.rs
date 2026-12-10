@@ -380,7 +380,8 @@ impl<'a> Lower<'a> {
         let s = lane_index(shape);
         let f32s = shape == VecShape::F32x16;
         match op {
-            // ~x: `vpternlogq` with x in both sources (`$0x33` is `~src1`).
+            // ~x: `vpternlogq` with x in both sources: `$0x33` is `~B`, B
+            // being the `vvvv` operand (the old `rd` is ignored).
             UnaryOp::Bnot => return self.evex(&evex::VPTERNLOGQ, rd, rn, rn, 0x33),
             UnaryOp::Ineg if self.has([&evex::VPSUBB, &evex::VPSUBW, &evex::VPSUBD, &evex::VPSUBQ][s]) => {
                 let z = self.const512([0; 8]);

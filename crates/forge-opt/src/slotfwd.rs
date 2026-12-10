@@ -271,7 +271,7 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
             continue;
         }
         for load in &sl.loads {
-            // Offsets are i64 and sizes at most 32 bytes: the ranges are
+            // Offsets are i64 and sizes at most 64 bytes: the ranges are
             // compared exactly in i128 so that an offset near i64::MAX
             // neither overflows nor wraps.
             let lsize = i128::from(load.size);

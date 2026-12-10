@@ -164,7 +164,7 @@ impl<'tcx> ModuleCx<'tcx> {
                 .filter(|f| {
                     matches!(
                         *f,
-                        "avx" | "avx2" | "fma" | "f16c" | "vaes" | "vpclmulqdq" | "avx512f" | "avx512bw" | "avx512vl" | "avx512dq"
+                        "avx" | "avx2" | "fma" | "f16c" | "vaes" | "vpclmulqdq" | "avx512f" | "avx512bw" | "avx512vl" | "avx512dq" | "avx512ifma"
                     )
                 })
                 .map(str::to_string)

@@ -419,30 +419,6 @@ pub(crate) fn fn_has_avx512f(fx: &FunctionCx<'_, '_, '_>) -> bool {
         })
 }
 
-/// Whether the current x86-64 function enables AVX512VL.
-#[allow(dead_code)]
-pub(crate) fn fn_has_avx512vl(fx: &FunctionCx<'_, '_, '_>) -> bool {
-    has_x86_feature(fx, "avx512vl")
-}
-
-/// Whether the current x86-64 function enables AVX512BW.
-#[allow(dead_code)]
-pub(crate) fn fn_has_avx512bw(fx: &FunctionCx<'_, '_, '_>) -> bool {
-    has_x86_feature(fx, "avx512bw")
-}
-
-/// Whether the current x86-64 function enables AVX512DQ.
-#[allow(dead_code)]
-pub(crate) fn fn_has_avx512dq(fx: &FunctionCx<'_, '_, '_>) -> bool {
-    has_x86_feature(fx, "avx512dq")
-}
-
-/// Whether the current x86-64 function enables AVX512IFMA.
-#[allow(dead_code)]
-pub(crate) fn fn_has_avx512ifma(fx: &FunctionCx<'_, '_, '_>) -> bool {
-    has_x86_feature(fx, "avx512ifma")
-}
-
 /// Whether the current function may emit `Type::V512` IR instructions.
 pub(crate) fn v512_enabled(fx: &FunctionCx<'_, '_, '_>) -> bool {
     v512_allowed() && fn_has_avx512f(fx)

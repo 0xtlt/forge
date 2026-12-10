@@ -5,7 +5,9 @@
 // Forge lowers the 256-bit form to one `VEX.256` `vpclmulqdq` in a function
 // that enables `vpclmulqdq`, so it runs when the CPU has VPCLMULQDQ. Elsewhere
 // (`FORGE_NO_V256=1`, the 512-bit form) Forge multiplies each 128-bit lane with
-// PCLMULQDQ: `--run-256` and `--run-512` run those forms whatever the CPU.
+// PCLMULQDQ: `--run-256` and `--run-512` run those forms whatever the CPU has,
+// except that the 512-bit form keeps its vectors in `zmm` registers (AVX-512F)
+// unless `FORGE_NO_V512=1`.
 #[cfg(target_arch = "x86_64")]
 mod x86 {
     use std::{arch::x86_64::*, hint::black_box};
