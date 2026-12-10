@@ -625,18 +625,46 @@ fn wait_for(what: &str, done: impl Fn() -> bool) {
     }
 }
 
+/// Returns once nothing holds the lock of `file`: a collection holds the
+/// store's `gc.lock` while it removes, and an automatic one its `gc.auto`
+/// to its end.
+#[cfg(unix)]
+fn wait_unlocked(file: &Path) {
+    let lock = fs::File::options().read(true).write(true).open(file).unwrap();
+    lock.lock().unwrap();
+    // Not left to the close of the file: a child another test forks
+    // meanwhile has it open, and so its lock, until its `exec`.
+    lock.unlock().unwrap();
+}
+
+/// Waits for the collection that is removing from the store to finish.
+#[cfg(unix)]
+fn gc_done(store_root: &Path) {
+    wait_unlocked(&store_root.join("v2/gc.lock"));
+}
+
+/// The bytes of the files under `path`. A collection may be removing them
+/// meanwhile: what is gone by the time it is read counts for nothing.
+#[cfg(unix)]
+fn tree_bytes(path: &Path) -> u64 {
+    fn unless_gone<T>(result: std::io::Result<T>) -> Option<T> {
+        match result {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            result => Some(result.unwrap()),
+        }
+    }
+    let Some(md) = unless_gone(fs::symlink_metadata(path)) else { return 0 };
+    if !md.is_dir() {
+        return md.len();
+    }
+    let Some(entries) = unless_gone(fs::read_dir(path)) else { return 0 };
+    entries.filter_map(unless_gone).map(|entry| tree_bytes(&entry.path())).sum()
+}
+
 /// The bytes of the store's units and files.
 #[cfg(unix)]
 fn store_bytes(store_root: &Path) -> u64 {
-    let tree = |dir: &str| -> u64 {
-        fs::read_dir(store_root.join("v2").join(dir))
-            .unwrap()
-            .flat_map(|shard| fs::read_dir(shard.unwrap().path()).unwrap())
-            .map(|entry| entry.unwrap().path())
-            .map(|path| if path.is_dir() { fs::read_dir(&path).unwrap().map(|m| m.unwrap().metadata().unwrap().len()).sum() } else { fs::metadata(&path).unwrap().len() })
-            .sum()
-    };
-    tree("units") + tree("blobs")
+    tree_bytes(&store_root.join("v2/units")) + tree_bytes(&store_root.join("v2/blobs"))
 }
 
 #[cfg(unix)]
@@ -679,25 +707,31 @@ fn max_size_is_configured_and_enforced_in_the_background_after_builds() {
     let started = std::time::Instant::now();
     let auto = run_forge(&home, &repo, &["store", "gc", "--auto"], &[]);
     assert!(auto.status.success(), "{}", combined(&auto));
+    let gc_auto = store.join("v2/gc.auto");
+    auto_gc_started(&store, std::time::UNIX_EPOCH);
     let build = run_forge(&home, &repo, &["build", "--llvm"], &env);
     assert!(build.status.success(), "{}", combined(&build));
     assert!(started.elapsed() < std::time::Duration::from_secs(20), "waited {:?} for the store's lock", started.elapsed());
+    // The build's collection gives `gc.auto` a time once it has its lock,
+    // which it holds to its end. Waited for here: still running when the
+    // next build starts one, it would make that one leave, and leave too.
+    // (The time first: with the lock of `gc.auto` taken before it starts,
+    // it would leave without giving one.)
+    wait_for("the collection that finds the lock held", || fs::metadata(&gc_auto).unwrap().modified().unwrap() != std::time::UNIX_EPOCH);
+    wait_unlocked(&gc_auto);
     assert!(old.exists() && older.exists() && newest.exists(), "collected while the lock was held");
     lock.unlock().unwrap();
 
     // Once nothing holds it, the build's collection brings the store under
-    // 20 kB. (Due at once: the background collection of the build above
-    // may have started meanwhile, and leave on the lock just released.)
+    // 20 kB. (Due at once, whatever time the one that left gave it.)
     auto_gc_started(&store, std::time::UNIX_EPOCH);
     let build = run_forge(&home, &repo, &["build", "--llvm"], &env);
     assert!(build.status.success(), "{}", combined(&build));
     wait_for("the collection after the build", || !old.exists() && !older.exists());
+    // The units go first, their files after them.
+    gc_done(&store);
     assert!(newest.exists(), "the most recently used unit must stay");
-    let blobs: u64 = fs::read_dir(store.join("v2/blobs"))
-        .unwrap()
-        .flat_map(|shard| fs::read_dir(shard.unwrap().path()).unwrap())
-        .map(|blob| blob.unwrap().metadata().unwrap().len())
-        .sum();
+    let blobs = tree_bytes(&store.join("v2/blobs"));
     assert!(blobs <= 20_000, "{blobs} bytes of files left");
 
     let unset = run_forge(&home, &repo, &["store", "config", "unset", "--max-size"], &[]);
@@ -729,16 +763,11 @@ fn back_to_back_builds_keep_their_units_below_max_size() {
         let out = run_forge(&home, &repo, &["build", "--llvm"], &env);
         assert!(out.status.success(), "{}", combined(&out));
     };
-    let gc_done = || {
-        // Its lock is free once it is.
-        let lock = fs::File::options().read(true).write(true).open(store.join("v2/gc.lock")).unwrap();
-        lock.lock().unwrap();
-    };
 
     // `forge build`: its collection takes the store to 90 kB, not 100.
     build();
     wait_for("the collection after `forge build`", || store_bytes(&store) <= 90_000);
-    gc_done();
+    gc_done(&store);
     let kept = units.iter().position(|unit| unit.exists()).unwrap();
     assert!(units[kept..].iter().all(|unit| unit.exists()), "evicted out of LRU order");
     assert!(store_bytes(&store) > 80_000, "collected more than to 90%: {} bytes left", store_bytes(&store));
@@ -759,6 +788,7 @@ fn back_to_back_builds_keep_their_units_below_max_size() {
     auto_gc_started(&store, std::time::SystemTime::now() - std::time::Duration::from_secs(6 * 60));
     build();
     wait_for("the collection once the interval is over", || store_bytes(&store) <= 90_000);
+    gc_done(&store);
     assert!(tested.exists() && large.exists(), "the most recently used units must stay");
 }
 
@@ -784,5 +814,6 @@ fn a_build_collects_the_object_cache_when_only_it_is_due() {
     let build = run_forge(&home, &repo, &["build", "--llvm"], &env);
     assert!(build.status.success(), "{}", combined(&build));
     wait_for("the object cache's collection", || !old.exists());
+    gc_done(&cache);
     assert!(newest.exists());
 }
