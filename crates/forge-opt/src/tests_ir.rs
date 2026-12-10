@@ -11887,6 +11887,59 @@ block2:
     check_runs(src, &m, &[("f", vec![Val::i64(0), Val::i64(5)]), ("f", vec![Val::i64(3), Val::i64(5)])]);
 }
 
+/// `&data[16..][..16]` after `data.len() >= 256`: the length left by the
+/// first slice is `len - 16`, and its check against 16 is decided by the
+/// range of `len`. A range that the subtraction wraps decides nothing.
+#[test]
+fn cse_carries_a_range_through_an_added_constant() {
+    use forge_interp::Val;
+    let src = |least: u64, cc: &str, bound: u64| {
+        format!(
+            "func @f(i64, i64) -> i64 export {{
+block0(v0: i64, v1: i64):
+  v2 = iconst.i64 {least}
+  v3 = icmp uge v0, v2
+  brif v3, block1, block3
+block1:
+  v4 = iconst.i64 -16
+  v5 = iadd v0, v4
+  v6 = iconst.i64 {bound}
+  v7 = icmp {cc} v5, v6
+  brif v7, block2, block3
+block2:
+  v8 = iadd v1, v5
+  return v8
+block3:
+  return v1
+}}
+"
+        )
+    };
+    let runs = |m: &Module, src: &str| {
+        let args = [0u64, 7, 8, 15, 16, 17, 31, 32, 33, 255, 256, 257, 271, 272, u64::MAX - 15, u64::MAX];
+        let runs: Vec<_> = args.iter().map(|&a| ("f", vec![Val::u64(a), Val::u64(5)])).collect();
+        check_runs(src, m, &runs);
+    };
+    // Decided: `len >= 256` leaves `len - 16` in `[240, MAX - 16]`.
+    for (cc, bound, taken) in [("ult", 16, false), ("uge", 16, true), ("ult", 240, false), ("uge", 240, true), ("ule", u64::MAX - 16, true), ("eq", 3, false)] {
+        let src = src(256, cc, bound);
+        let m = passes(&src, &["cse", "cfg_simplify", "dce"]);
+        let t = text(&m, "f");
+        assert_eq!(count(&t, "icmp"), 1, "{cc} {bound}:\n{t}");
+        assert_eq!(has(&t, "iadd v1, "), taken, "{cc} {bound}:\n{t}");
+        runs(&m, &src);
+    }
+    // Not decided: the range reaches either side of the bound, or `len`
+    // below 16 wraps `len - 16` around to the top.
+    for (least, cc, bound) in [(256, "ult", 241), (256, "uge", 241), (256, "ugt", u64::MAX - 17), (8, "ult", 16), (8, "uge", 16), (0, "ult", 16), (16, "ult", 1), (16, "eq", 0)] {
+        let src = src(least, cc, bound);
+        let m = passes(&src, &["cse", "cfg_simplify", "dce"]);
+        let t = text(&m, "f");
+        assert_eq!(count(&t, "icmp"), 2, "{least} {cc} {bound}:\n{t}");
+        runs(&m, &src);
+    }
+}
+
 /// More parameters than registers: the copy only gets the ones the rest
 /// reads, and those are plain values there (a by-reference pointer keeps
 /// no promise about parameters that stayed behind); a struct-return
@@ -13872,7 +13925,7 @@ block0(x: i64, n: i64):
 
 #[test]
 fn repeat_max_still_caps_live_copies_of_one_callee() {
-    // Three live calls in a loop: two copies, one call.
+    // Three live calls in a loop, each behind its own branch: two copies, one call.
     let calls = |guard: &str| repeat_mix() + &format!(r#"
 func @middle(i64, i64, i8) -> i64 local {{
 block0(x: i64, n: i64, g: i8):
@@ -13884,8 +13937,13 @@ block1(i: i64, s: i64):
   brif more, block2, block4
 block2:
   a = call @mix(s, i)
+  odd = band n, one
+  brif odd, block6, block7(a)
+block6:
   b = call @mix(a, n)
-  c = call @mix(b, i)
+  jump block7(b)
+block7(t: i64):
+  c = call @mix(t, i)
   brif g, block3, block5
 block3:
   step = iadd i, one
@@ -13907,6 +13965,38 @@ block0(x: i64, n: i64):
         for level in [OptLevel::O2, OptLevel::O3] {
             let m = opt(&calls(guard), level, &repeat_runs());
             assert_eq!(count(&whole(&m, "f"), "call @mix"), 1, "guard {guard} at {level:?}:\n{}", whole(&m, "f"));
+        }
+    }
+}
+
+#[test]
+fn repeat_max_takes_every_site_of_a_run_in_a_loop() {
+    // Three calls that run one after the other on every iteration (in one
+    // block, or in blocks that jumps alone join): a copy for two of them
+    // leaves the iteration with a call, so each gets one.
+    let calls = |split: &str| repeat_mix() + &format!(r#"
+func @f(i64, i64) -> i64 export {{
+block0(x: i64, n: i64):
+  zero = iconst.i64 0
+  one = iconst.i64 1
+  jump block1(zero, x)
+block1(i: i64, s: i64):
+  more = icmp ult i, n
+  brif more, block2, block4
+block2:
+  a = call @mix(s, i)
+{split}  b = call @mix(a, n)
+  c = call @mix(b, i)
+  step = iadd i, one
+  jump block1(step, c)
+block4:
+  return s
+}}
+"#);
+    for split in ["", "  jump block3\nblock3:\n"] {
+        for level in [OptLevel::O2, OptLevel::O3] {
+            let m = opt(&calls(split), level, &repeat_runs());
+            assert_not(&whole(&m, "f"), "call @mix");
         }
     }
 }

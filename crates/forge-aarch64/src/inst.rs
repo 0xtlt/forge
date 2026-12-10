@@ -110,6 +110,8 @@ pub enum CryptoOp {
     Aesimc,
     /// pmull vd.1q, vn.1d, vm.1d
     Pmull64,
+    /// pmull2 vd.1q, vn.2d, vm.2d: the product of the two high lanes
+    Pmull2,
     Sha512h,
     Sha512h2,
     Sha512su1,
@@ -126,7 +128,7 @@ impl CryptoOp {
     /// True if the instruction updates `rd` in place (its first source).
     pub fn destructive(self) -> bool {
         use CryptoOp::*;
-        !matches!(self, Sha1h | Aesmc | Aesimc | Pmull64 | Rax1 | Eor3 | Bcax)
+        !matches!(self, Sha1h | Aesmc | Aesimc | Pmull64 | Pmull2 | Rax1 | Eor3 | Bcax)
     }
     pub fn from_name(name: &str) -> Option<CryptoOp> {
         Some(match name {
@@ -678,6 +680,11 @@ pub enum MInst {
     /// the others ignore `acc`, except `eor3`/`bcax` whose third source it
     /// is. Two-operand forms repeat `rn` as `rm`.
     VecCrypto { op: CryptoOp, rd: Reg, acc: Reg, rn: Reg, rm: Reg },
+    /// rd = rn ^ rm (`eor`, 128 bits), rn being the product of the
+    /// `pmull`/`pmull2` just before: Apple cores run the two as one when the
+    /// `eor` follows its multiplication and overwrites the product, so rd
+    /// prefers rn's register (`INST_REUSE_HINT`).
+    VecEorMul { rd: Reg, rn: Reg, rm: Reg },
     /// rd (early def) = tbl {a}, ia; tbx {b}, ib (two-source byte shuffle).
     VecTbl2 { rd: Reg, a: Reg, b: Reg, ia: Reg, ib: Reg },
     /// 128-bit constant (movi/mvni/fmov, GPR + dup, or literal pool).
@@ -853,6 +860,11 @@ impl MInst {
             MInst::VecCrypto { rd, acc, rn, rm, .. } => {
                 v(rd, EarlyDef);
                 v(acc, Use);
+                v(rn, Use);
+                v(rm, Use)
+            }
+            MInst::VecEorMul { rd, rn, rm } => {
+                v(rd, Def);
                 v(rn, Use);
                 v(rm, Use)
             }
@@ -1075,6 +1087,11 @@ impl MInst {
                 v(rn, Use);
                 v(rm, Use)
             }
+            MInst::VecEorMul { rd, rn, rm } => {
+                v(rd, Def);
+                v(rn, Use);
+                v(rm, Use)
+            }
             MInst::VecTbl2 { rd, a, b, ia, ib } => {
                 v(rd, EarlyDef);
                 v(a, Use);
@@ -1197,7 +1214,7 @@ impl MInst {
     /// Destructive two-address instruction whose first operand (a def)
     /// should share the register of its second (a use).
     pub fn wants_reuse(&self) -> bool {
-        matches!(self, MInst::BfmInsert { .. } | MInst::VecInsGpr { .. } | MInst::VecInsElem { .. } | MInst::VecBsl { .. } | MInst::VecMla { .. })
+        matches!(self, MInst::BfmInsert { .. } | MInst::VecInsGpr { .. } | MInst::VecInsElem { .. } | MInst::VecBsl { .. } | MInst::VecMla { .. } | MInst::VecEorMul { .. })
     }
 
     pub fn clobbers(&self, infos: &[CallInfo]) -> Option<PRegSet> {

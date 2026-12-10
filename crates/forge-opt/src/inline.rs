@@ -401,6 +401,41 @@ fn const_succ(f: &Function, t: Inst) -> Option<Block> {
 }
 
 /// Marks in `live` what the successors of `starts` reach, taking one edge of a branch on a constant.
+/// The blocks reached from another by jumps alone, each the only way into
+/// its target, mapped to the block such a chain starts at.
+fn jump_runs(f: &Function) -> FxHashMap<Block, Block> {
+    let mut preds = vec![0u32; f.blocks.len()];
+    for &b in &f.layout {
+        for s in f.successors(b) {
+            preds[s.index()] += 1;
+        }
+    }
+    let entry = f.entry_block();
+    let next = |b: Block| match f.terminator(b).map(|t| f.inst(t)) {
+        Some(&InstData::Jump { dest }) if preds[dest.block.index()] == 1 && Some(dest.block) != entry => Some(dest.block),
+        _ => None,
+    };
+    let mut inner = vec![false; f.blocks.len()];
+    for &b in &f.layout {
+        if let Some(s) = next(b) {
+            inner[s.index()] = true;
+        }
+    }
+    let mut runs = FxHashMap::default();
+    for &head in &f.layout {
+        // (A cycle of such jumps has no head, and nothing reaches it.)
+        if inner[head.index()] {
+            continue;
+        }
+        let mut b = head;
+        while let Some(s) = next(b) {
+            runs.insert(s, head);
+            b = s;
+        }
+    }
+    runs
+}
+
 fn mark_live(f: &Function, starts: &[Block], live: &mut [bool]) {
     let mut stack: SmallVec<[Block; 16]> = starts.iter().copied().collect();
     for &s in starts {
@@ -485,6 +520,16 @@ const RARE_SHARED_THRESHOLD: usize = 20;
 /// for a path that is no more likely than the others. Smaller callees cost
 /// about what their call does and are always taken; `Always` callees and
 /// dropped results are not counted.
+///
+/// The sites of one block are not alternatives: they all run when the block
+/// does. In a loop (or in a function called from one) a copy taken there
+/// makes the iteration call-free only if the other sites of the block get
+/// theirs, so the limit does not refuse a site that runs with a copy already
+/// taken (the 32 `sha256_digest_round_x2` and 12 schedule steps of a SHA-256
+/// block, each passing `[u32; 4]` through memory when it stays a call: with
+/// 2 of them inlined the block function ran 2.4x LLVM's time, with all of
+/// them 1.1x). Such sites still answer to the caller's size limits, and to
+/// this one outside loops, where the calls of a run are paid once.
 const REPEAT_MAX: u32 = 2;
 /// A callee up to this many times the threshold is walked for what its
 /// constant arguments leave of it (see [`pruned_cost`]).
@@ -4182,6 +4227,13 @@ fn inline_into(
     let mut big: Option<CallerInfo> = None;
     // Copies taken per callee (see `REPEAT_MAX`).
     let mut repeats: FxHashMap<FuncId, u32> = FxHashMap::default();
+    // The first block of the run each block belongs to (itself when absent):
+    // blocks joined by a jump that is the only way in, and what follows an
+    // inlined call. They all run when the first does.
+    let mut runs = jump_runs(f);
+    let run_of = |runs: &FxHashMap<Block, Block>, b: Block| runs.get(&b).copied().unwrap_or(b);
+    // The runs a counted copy of each callee was taken in.
+    let mut run_copies: SmallVec<[(FuncId, Block); 8]> = SmallVec::new();
     // Cost of the shared bodies copied outside loops (see `LARGE_CALLER`).
     let mut copies = 0usize;
     // What the footprint budget has been charged (see `FOOTPRINT_MIN`).
@@ -4397,7 +4449,7 @@ fn inline_into(
                                     || matches!(f.value_inst_data(a), Some(InstData::Vconst { .. } | InstData::TlsAddr { .. }))
                             });
                         choice = match choice {
-                            Some((_, false)) if keep_shared || !dn.fits(limit) => dn.partial.as_ref().filter(|p| p.fast_cost <= limit).map(|p| (p.fast_cost, true)),
+                            Some((cost, false)) if keep_shared || (cost > limit && !dn.fits(limit)) => dn.partial.as_ref().filter(|p| p.fast_cost <= limit).map(|p| (p.fast_cost, true)),
                             c => c.filter(|&(cost, partial)| cost <= limit || (!partial && dn.fits(limit))),
                         };
                     }
@@ -4773,7 +4825,9 @@ fn inline_into(
                     };
                     let counted = cost > rep_cost && !dropped && !feature_leaf && decls.func(callee).inline != InlineHint::Always;
                     let rep_limit = if pgo_site == PgoSite::VeryHot { REPEAT_MAX + 2 } else { REPEAT_MAX };
-                    if counted && repeats.get(&callee).copied().unwrap_or(0) >= rep_limit {
+                    // (See `REPEAT_MAX` for the sites that run with a copy already taken.)
+                    let same_run = rep_cost == REPEAT_COST && run_copies.contains(&(callee, run_of(&runs, b)));
+                    if counted && !same_run && repeats.get(&callee).copied().unwrap_or(0) >= rep_limit {
                         choice = None;
                         if !capped_out.contains(&callee) {
                             capped_out.push(callee);
@@ -4823,8 +4877,14 @@ fn inline_into(
             && decls.func(callee).inline != InlineHint::Always
         {
             *repeats.entry(callee).or_insert(0) += 1;
+            let run = (callee, run_of(&runs, b));
+            if !run_copies.contains(&run) {
+                run_copies.push(run);
+            }
         }
         let (mut blocks, cont) = inline_call_ex(f, b, pos, call, body, slow, Some(decls));
+        // What follows the call runs when the call returns.
+        runs.insert(cont, run_of(&runs, b));
         // The calls of the body that are waiting for `inline_late_calls`
         // wait here now.
         for &g in &dn.late {
@@ -5976,6 +6036,48 @@ block2:
                 }
                 check_run(&orig, &opt, name, &[11, 3]);
             }
+        }
+    }
+
+    /// `sha1_digest_round_x4(abcd, work, 0)`: a `match` on the round's
+    /// index, each arm a round function. The call is charged the arm its
+    /// constant leaves, and a large caller judges it on that charge, not on
+    /// the arms together.
+    #[test]
+    fn big_o3_callers_take_what_a_constant_leaves_of_a_callee() {
+        if crate::options().inline_threshold.is_some() {
+            return;
+        }
+        let caller = work("q", "x", "y");
+        let arms: String = ["a", "b", "c", "d", "e"].iter().enumerate().map(|(k, p)| format!("block{}:\n{}  return {p}24\n", k + 1, chain(p, "x", "y", 24))).collect();
+        let src = format!(
+            r#"func @round(i64, i64, i64) -> i64 local {{
+block0(x: i64, y: i64, i: i64):
+  switch i, block5 [0: block1, 1: block2, 2: block3, 3: block4]
+{arms}}}
+func @large(i64, i64) -> i64 export {{
+block0(x: i64, y: i64):
+{caller}  zero = iconst.i64 0
+  two = iconst.i64 2
+  r = call @round(q80, y, zero)
+  s = call @round(r, y, two)
+  return s
+}}
+func @unknown(i64, i64) -> i64 export {{
+block0(x: i64, y: i64):
+{caller}  r = call @round(q80, x, y)
+  s = call @round(r, x, y)
+  return s
+}}
+"#
+        );
+        let (orig, opt) = optimize_early(&src);
+        assert!(!calls(&opt, "large", "round"), "{opt}");
+        // The five arms together are too much for the same caller.
+        assert!(calls(&opt, "unknown", "round"), "{opt}");
+        for args in [[11, 3], [0, 0], [5, 1], [7, 2]] {
+            check_run(&orig, &opt, "large", &args);
+            check_run(&orig, &opt, "unknown", &args);
         }
     }
 
