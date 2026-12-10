@@ -55,6 +55,23 @@ since (passes are deterministic, so this is exact).
 * Per function: devirtualize, inline, early phase. The callee cost is
   measured on its early-phase body (constants, jumps, returns are free;
   calls cost 2 + args/2).
+* Constant arguments: a call that passes constants is charged what they
+  leave of the body (`pruned_cost`), as the caller's pipeline will leave
+  the copy. The integers they decide are computed (`i & 1`, `i + 1 < 10`),
+  a `brif` or `switch` on one is a jump to its one successor and only the
+  blocks reached that way count, and a stack slot that only loads and
+  stores see is free when only constants are stored to it and each of its
+  loads reads bytes that its own block filled before (the `[u32; 8]` behind
+  a `_mm256_set_epi32`). A fill in another block does not count: after a
+  join it is on some of the paths to the load, and in a loop header the
+  body may have stored something else since. The copies of one callee in one
+  caller are limited only above a cost of 24 (45 in loops), so this decides
+  whether a helper specialized by an index or a mode goes in at every site
+  or at two of them: curve25519-dalek's AVX2 field arithmetic calls
+  `carry(&mut z, i)` eleven times per reduction (64, and 12 with `i`
+  known; 39 when only `brif`s on a parameter were followed) and
+  `shuffle`/`blend` with a constant lane pattern (355 and 95; 15 and 20,
+  from 80 and 50).
 * Never inlined: `noinline`, variadic, signature mismatch, recursion.
   Skipped unless `alwaysinline`: `cold` or `noreturn` callees, call sites in
   cold blocks (flagged cold, ending in `trap`, or calling cold/noreturn).
