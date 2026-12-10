@@ -6310,9 +6310,13 @@ pub struct GcReport {
 
 pub fn human(bytes: u64) -> String {
     let b = bytes as f64;
-    if b >= 1e9 {
+    // The unit follows what is printed (one decimal in kB and MB): a size
+    // that would read as a full "1000.0" of one unit is the next one, so
+    // 999_999 bytes is "1.0 MB", not "1000.0 kB".
+    let prints_full_unit = |v: f64| format!("{v:.1}") == "1000.0";
+    if b >= 1e9 || prints_full_unit(b / 1e6) {
         format!("{:.2} GB", b / 1e9)
-    } else if b >= 1e6 {
+    } else if b >= 1e6 || prints_full_unit(b / 1e3) {
         format!("{:.1} MB", b / 1e6)
     } else if b >= 1e3 {
         format!("{:.1} kB", b / 1e3)
@@ -9237,6 +9241,15 @@ mod tests {
         for bytes in [1, 999, 1_000, 1_500, 2_000_000, 7_000_000_000, 1_234_567_890] {
             assert_eq!(parse_size(&format_size(bytes)), Some(bytes));
         }
+    }
+
+    #[test]
+    fn a_decimal_size_that_rounds_to_a_full_unit_takes_the_next() {
+        assert_eq!(human(999), "999 B");
+        assert_eq!(human(1_000), "1.0 kB");
+        assert_eq!(human(999_949), "999.9 kB");
+        assert_eq!(human(999_999), "1.0 MB");
+        assert_eq!(human(999_999_999), "1.00 GB");
     }
 
     #[test]
