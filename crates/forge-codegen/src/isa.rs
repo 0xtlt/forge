@@ -224,7 +224,10 @@ pub enum UnwindInfo {
         indirect_sigs: Vec<forge_ir::Signature>,
         uses_stack_pointer: bool,
         uses_indirect_table: bool,
-        uses_simd: bool,
+        /// The optional WebAssembly features the function's code uses, as
+        /// [`forge_ir::WasmFeatures::bits`]: the object writer declares
+        /// the union over its functions in the `target_features` section.
+        features_used: u8,
     },
 }
 

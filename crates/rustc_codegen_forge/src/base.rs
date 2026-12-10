@@ -131,9 +131,15 @@ impl<'tcx> ModuleCx<'tcx> {
         };
         let mut module = forge_ir::Module::new();
         module.decls.ptr_32 = tcx.sess.target.pointer_width == 32;
-        // `simd128` in the session's features: what `cfg(target_feature)` sees.
-        module.decls.wasm_simd = tcx.sess.target.arch == rustc_target::spec::Arch::Wasm32
-            && tcx.sess.internal_target_features.contains(&rustc_span::Symbol::intern("simd128"));
+        // The optional wasm features (`simd128`, ...) in the session's
+        // features: what `cfg(target_feature)` sees.
+        if tcx.sess.target.arch == rustc_target::spec::Arch::Wasm32 {
+            for (feature, name, _) in forge_ir::WasmFeatures::ALL {
+                if tcx.sess.internal_target_features.contains(&rustc_span::Symbol::intern(name)) {
+                    module.decls.wasm_features.insert(feature);
+                }
+            }
+        }
         module.decls.unwind = unwind;
         module.decls.no_trap_after_noreturn = true;
         module.decls.unreachable_traps = !crate::env_flag("FORGE_KEEP_UNREACHABLE");

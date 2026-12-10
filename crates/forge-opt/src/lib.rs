@@ -998,7 +998,7 @@ fn run_pipeline(
     let mut noop_at = [u32::MAX; PASSES.len()];
     let mut cached_flags: Option<FuncFlags> = None;
     // wasm32 vectorizes only with `simd128` enabled (`ModuleDecls::wasm_simd`).
-    let vectorize = (!cx.decls.ptr_32 || cx.decls.wasm_simd) && VECTORIZE_OVERRIDE.with(|o| o.get()).unwrap_or(opts.vectorize);
+    let vectorize = (!cx.decls.ptr_32 || cx.decls.wasm_simd()) && VECTORIZE_OVERRIDE.with(|o| o.get()).unwrap_or(opts.vectorize);
     let adaptive = opts.adaptive_pipe;
     if adaptive && initial_clean != 0 {
         let mut bits = initial_clean;

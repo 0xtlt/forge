@@ -2,7 +2,7 @@
 //! compatible with `wasm-ld` and `rust-lld -flavor wasm`.
 
 use forge_codegen::{CompiledFunction, LibCall, RelocKind, RelocTarget, Triple, UnwindInfo};
-use forge_ir::{DataId, DataKind, FuncId, Linkage, ModuleDecls, Symbol};
+use forge_ir::{DataId, DataKind, FuncId, Linkage, ModuleDecls, Symbol, WasmFeatures};
 use rustc_hash::FxHashMap;
 
 use crate::abi::{WasmFuncType, align_up, ir_type_to_wasm, libcall_sig, lower_decl_sig, lower_sig, multivalue_returns};
@@ -226,7 +226,8 @@ pub fn write(
 
     let mut uses_stack_pointer = false;
     let mut uses_indirect_table = false;
-    let mut uses_simd = false;
+    // The optional features any function's code uses.
+    let mut features_used = WasmFeatures::empty();
     let mut uses_umulhi64 = false;
     let mut ref_funcs: Vec<FuncId> = Vec::new();
     let mut ref_funcs_seen: FxHashMap<FuncId, ()> = FxHashMap::default();
@@ -252,10 +253,11 @@ pub fn write(
     };
 
     for &(_, cf) in &funcs {
-        if let UnwindInfo::Wasm { uses_stack_pointer: sp, uses_indirect_table: tbl, uses_simd: simd, .. } = &cf.unwind {
+        if let UnwindInfo::Wasm { uses_stack_pointer: sp, uses_indirect_table: tbl, features_used: used, .. } = &cf.unwind {
             uses_stack_pointer |= *sp;
             uses_indirect_table |= *tbl;
-            uses_simd |= *simd;
+            features_used |= WasmFeatures::from_bits(*used)
+                .ok_or_else(|| format!("unknown WebAssembly feature bits {used:#04x} in a compiled function"))?;
         }
         for r in &cf.relocs {
             match r.target {
@@ -1069,34 +1071,44 @@ pub fn write(
     }
 
     // 16. Custom section: 'target_features'.
-    let mut features: Vec<&str> = vec![
-        "bulk-memory",
-        "call-indirect-overlong",
-        "mutable-globals",
-        "nontrapping-fptoint",
-        "reference-types",
-        "sign-ext",
-    ];
-    if uses_simd {
-        features.push("simd128");
-    }
-    if types.iter().any(|t| t.results.len() > 1) {
-        features.push("multivalue");
-    }
-    let mut tf = Vec::new();
-    uleb32(&mut tf, features.len() as u32 + 2);
-    // Forge lowers atomics to ordinary memory operations on wasm32.
-    for feature in ["atomics", "shared-mem"] {
-        tf.push(b'-');
-        write_str(&mut tf, feature);
-    }
-    for feat in features {
-        tf.push(b'+');
-        write_str(&mut tf, feat);
-    }
+    let tf = target_features_section(features_used, types.iter().any(|t| t.results.len() > 1));
     write_custom_section(&mut out, "target_features", &tf);
 
     Ok(out)
+}
+
+/// The body of the `target_features` custom section of an object whose
+/// functions use `used` together: `+` for a feature the object uses and
+/// `-` for one it must not be linked with.
+///
+/// The features every Forge object uses come first, then the optional ones
+/// in the order of [`WasmFeatures::ALL`], then `multivalue` when a function
+/// type of the object has several results.
+///
+/// Without `atomics` the object is not thread-safe (atomic operations are
+/// ordinary memory operations and thread-locals are plain data), so it
+/// disallows shared memory with `-shared-mem`, as LLVM does. LLVM never
+/// writes `-atomics`, and neither does Forge: such an object still links
+/// with objects that use atomics on an unshared memory.
+fn target_features_section(used: WasmFeatures, multivalue: bool) -> Vec<u8> {
+    const ALWAYS: [&str; 6] =
+        ["bulk-memory", "call-indirect-overlong", "mutable-globals", "nontrapping-fptoint", "reference-types", "sign-ext"];
+    let mut entries: Vec<(u8, &str)> = Vec::with_capacity(ALWAYS.len() + WasmFeatures::ALL.len() + 2);
+    if !used.contains(WasmFeatures::ATOMICS) {
+        entries.push((b'-', "shared-mem"));
+    }
+    entries.extend(ALWAYS.map(|feature| (b'+', feature)));
+    entries.extend(used.names().map(|feature| (b'+', feature)));
+    if multivalue {
+        entries.push((b'+', "multivalue"));
+    }
+    let mut tf = Vec::new();
+    uleb32(&mut tf, entries.len() as u32);
+    for (prefix, feature) in entries {
+        tf.push(prefix);
+        write_str(&mut tf, feature);
+    }
+    tf
 }
 
 /// The body of the sret-convention thunk of `decl` (a function whose

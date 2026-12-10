@@ -330,13 +330,16 @@ impl FunctionCache {
                 | ((d.no_trap_after_noreturn as u8) << 2)
                 | ((d.personality.is_some() as u8) << 3)
                 | ((d.ptr_32 as u8) << 4)
-                | ((d.wasm_simd as u8) << 5)
+                | ((d.wasm_simd() as u8) << 5)
                 | ((d.commute_float_nans as u8) << 6)
                 | ((d.msvc_eh as u8) << 7);
             w.u8(flags);
             if let Some(p) = d.personality {
                 w.varu32(p.0);
             }
+            // Every wasm feature (`simd128` is also bit 5 of the flags): a
+            // body optimized for one set is not another set's.
+            w.u8(d.wasm_features.bits());
             w.u32_slice(&d.home);
             w.len(d.funcs.len());
             for f in &d.funcs {
@@ -800,6 +803,47 @@ mod tests {
                 assert_eq!(restored, vec![i as u8; 16]);
             }
         });
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// The wasm features of the module are part of the body key: a body
+    /// optimized for one set (the vectorizers under `simd128`, say) is not
+    /// restored for a module of another set.
+    #[test]
+    fn function_cache_key_covers_wasm_features() {
+        use crate::WasmFeatures;
+        let dir = std::env::temp_dir().join(format!("forge-body-cache-wasm-features-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("wasm32.bodies");
+        let _ = std::fs::remove_file(&path);
+
+        let mut m = Module::new();
+        m.decls.whole_program = true;
+        m.decls.ptr_32 = true;
+        for i in 0..512 {
+            let name = format!("f{i}");
+            let id = m.declare_func(&name, Signature::default(), Linkage::Local);
+            m.define_func(id, Function::new_with_ptr(name, Signature::default(), true));
+        }
+        let id = FuncId::new(0);
+        m.bodies[0].as_mut().unwrap().insts.resize(32, InstData::Trap { code: crate::TrapCode(1) });
+        let key = |m: &Module| {
+            with_body_cache(Some(path.clone()), || {
+                FunctionCache::open(m, "bodies", || 3u8).unwrap().key(m.body(id).unwrap(), &m.decls).unwrap()
+            })
+        };
+
+        let base = key(&m);
+        assert_eq!(base, key(&m));
+        let mut seen = vec![base];
+        for (feature, name, _) in WasmFeatures::ALL {
+            let mut with = m.clone();
+            with.decls.wasm_features.insert(feature);
+            let k = key(&with);
+            assert!(!seen.contains(&k), "{name} must change the body key");
+            seen.push(k);
+        }
+
         std::fs::remove_dir_all(dir).unwrap();
     }
 

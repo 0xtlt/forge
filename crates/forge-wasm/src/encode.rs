@@ -21,6 +21,22 @@ pub mod sec {
     pub const CODE: u8 = 10;
     pub const DATA: u8 = 11;
     pub const DATA_COUNT: u8 = 12;
+    /// Exception tags (`exception-handling`); between Memory and Global.
+    pub const TAG: u8 = 13;
+}
+
+/// Kinds of the catch clauses of a `try_table` (`exception-handling`).
+/// A clause is its kind, a tag index for the two `catch` kinds, then the
+/// label it branches to, counted from outside the `try_table`.
+pub mod catch {
+    /// `catch <tag> <label>`: the exception's values.
+    pub const CATCH: u8 = 0x00;
+    /// `catch_ref <tag> <label>`: the exception's values and its `exnref`.
+    pub const CATCH_REF: u8 = 0x01;
+    /// `catch_all <label>`: nothing.
+    pub const CATCH_ALL: u8 = 0x02;
+    /// `catch_all_ref <label>`: the `exnref`.
+    pub const CATCH_ALL_REF: u8 = 0x03;
 }
 
 /// WebAssembly instruction opcodes.
@@ -33,6 +49,10 @@ pub mod op {
     pub const LOOP: u8 = 0x03;
     pub const IF: u8 = 0x04;
     pub const ELSE: u8 = 0x05;
+    /// `throw <tag>` (`exception-handling`).
+    pub const THROW: u8 = 0x08;
+    /// `throw_ref` (`exception-handling`): rethrows the `exnref` on the stack.
+    pub const THROW_REF: u8 = 0x0A;
     pub const END: u8 = 0x0B;
     pub const BR: u8 = 0x0C;
     pub const BR_IF: u8 = 0x0D;
@@ -40,6 +60,13 @@ pub mod op {
     pub const RETURN: u8 = 0x0F;
     pub const CALL: u8 = 0x10;
     pub const CALL_INDIRECT: u8 = 0x11;
+    /// `return_call <func>` (`tail-call`).
+    pub const RETURN_CALL: u8 = 0x12;
+    /// `return_call_indirect <type> <table>` (`tail-call`).
+    pub const RETURN_CALL_INDIRECT: u8 = 0x13;
+    /// `try_table <blocktype> <catch clauses>` (`exception-handling`); the
+    /// clause kinds are in [`catch`](super::catch).
+    pub const TRY_TABLE: u8 = 0x1F;
 
     // Parametric
     pub const DROP: u8 = 0x1A;
@@ -225,6 +252,10 @@ pub mod op {
     pub const I64_EXTEND16_S: u8 = 0xC3;
     pub const I64_EXTEND32_S: u8 = 0xC4;
 
+    // Reference
+    /// `ref.null <heaptype>`.
+    pub const REF_NULL: u8 = 0xD0;
+
     // 0xFC prefix: saturating float-to-int & bulk-memory
     pub const PREFIX_FC: u8 = 0xFC;
     pub const FC_I32_TRUNC_SAT_F32_S: u32 = 0;
@@ -273,6 +304,101 @@ pub mod op {
     pub const FD_I64X2_EXTEND_HIGH_I32X4_U: u32 = 202;
     pub const FD_I64X2_EXTMUL_LOW_I32X4_U: u32 = 222;
     pub const FD_I64X2_EXTMUL_HIGH_I32X4_U: u32 = 223;
+
+    // 0xFD prefix, 0x100..=0x113: relaxed SIMD (`relaxed-simd`). The
+    // subopcode is a two-byte ULEB (`0x100` is `80 02`).
+    pub const FD_I8X16_RELAXED_SWIZZLE: u32 = 0x100;
+    pub const FD_I32X4_RELAXED_TRUNC_F32X4_S: u32 = 0x101;
+    pub const FD_I32X4_RELAXED_TRUNC_F32X4_U: u32 = 0x102;
+    pub const FD_I32X4_RELAXED_TRUNC_F64X2_S_ZERO: u32 = 0x103;
+    pub const FD_I32X4_RELAXED_TRUNC_F64X2_U_ZERO: u32 = 0x104;
+    pub const FD_F32X4_RELAXED_MADD: u32 = 0x105;
+    pub const FD_F32X4_RELAXED_NMADD: u32 = 0x106;
+    pub const FD_F64X2_RELAXED_MADD: u32 = 0x107;
+    pub const FD_F64X2_RELAXED_NMADD: u32 = 0x108;
+    pub const FD_I8X16_RELAXED_LANESELECT: u32 = 0x109;
+    pub const FD_I16X8_RELAXED_LANESELECT: u32 = 0x10A;
+    pub const FD_I32X4_RELAXED_LANESELECT: u32 = 0x10B;
+    pub const FD_I64X2_RELAXED_LANESELECT: u32 = 0x10C;
+    pub const FD_F32X4_RELAXED_MIN: u32 = 0x10D;
+    pub const FD_F32X4_RELAXED_MAX: u32 = 0x10E;
+    pub const FD_F64X2_RELAXED_MIN: u32 = 0x10F;
+    pub const FD_F64X2_RELAXED_MAX: u32 = 0x110;
+    pub const FD_I16X8_RELAXED_Q15MULR_S: u32 = 0x111;
+    pub const FD_I16X8_RELAXED_DOT_I8X16_I7X16_S: u32 = 0x112;
+    pub const FD_I32X4_RELAXED_DOT_I8X16_I7X16_ADD_S: u32 = 0x113;
+
+    // 0xFE prefix: threads (`atomics`). The memarg of every access is its
+    // natural alignment; the narrow forms zero-extend.
+    pub const PREFIX_FE: u8 = 0xFE;
+    pub const FE_MEMORY_ATOMIC_NOTIFY: u32 = 0x00;
+    pub const FE_MEMORY_ATOMIC_WAIT32: u32 = 0x01;
+    pub const FE_MEMORY_ATOMIC_WAIT64: u32 = 0x02;
+    /// `atomic.fence`, followed by one zero byte.
+    pub const FE_ATOMIC_FENCE: u32 = 0x03;
+    pub const FE_I32_ATOMIC_LOAD: u32 = 0x10;
+    pub const FE_I64_ATOMIC_LOAD: u32 = 0x11;
+    pub const FE_I32_ATOMIC_LOAD8_U: u32 = 0x12;
+    pub const FE_I32_ATOMIC_LOAD16_U: u32 = 0x13;
+    pub const FE_I64_ATOMIC_LOAD8_U: u32 = 0x14;
+    pub const FE_I64_ATOMIC_LOAD16_U: u32 = 0x15;
+    pub const FE_I64_ATOMIC_LOAD32_U: u32 = 0x16;
+    pub const FE_I32_ATOMIC_STORE: u32 = 0x17;
+    pub const FE_I64_ATOMIC_STORE: u32 = 0x18;
+    pub const FE_I32_ATOMIC_STORE8: u32 = 0x19;
+    pub const FE_I32_ATOMIC_STORE16: u32 = 0x1A;
+    pub const FE_I64_ATOMIC_STORE8: u32 = 0x1B;
+    pub const FE_I64_ATOMIC_STORE16: u32 = 0x1C;
+    pub const FE_I64_ATOMIC_STORE32: u32 = 0x1D;
+    pub const FE_I32_ATOMIC_RMW_ADD: u32 = 0x1E;
+    pub const FE_I64_ATOMIC_RMW_ADD: u32 = 0x1F;
+    pub const FE_I32_ATOMIC_RMW8_ADD_U: u32 = 0x20;
+    pub const FE_I32_ATOMIC_RMW16_ADD_U: u32 = 0x21;
+    pub const FE_I64_ATOMIC_RMW8_ADD_U: u32 = 0x22;
+    pub const FE_I64_ATOMIC_RMW16_ADD_U: u32 = 0x23;
+    pub const FE_I64_ATOMIC_RMW32_ADD_U: u32 = 0x24;
+    pub const FE_I32_ATOMIC_RMW_SUB: u32 = 0x25;
+    pub const FE_I64_ATOMIC_RMW_SUB: u32 = 0x26;
+    pub const FE_I32_ATOMIC_RMW8_SUB_U: u32 = 0x27;
+    pub const FE_I32_ATOMIC_RMW16_SUB_U: u32 = 0x28;
+    pub const FE_I64_ATOMIC_RMW8_SUB_U: u32 = 0x29;
+    pub const FE_I64_ATOMIC_RMW16_SUB_U: u32 = 0x2A;
+    pub const FE_I64_ATOMIC_RMW32_SUB_U: u32 = 0x2B;
+    pub const FE_I32_ATOMIC_RMW_AND: u32 = 0x2C;
+    pub const FE_I64_ATOMIC_RMW_AND: u32 = 0x2D;
+    pub const FE_I32_ATOMIC_RMW8_AND_U: u32 = 0x2E;
+    pub const FE_I32_ATOMIC_RMW16_AND_U: u32 = 0x2F;
+    pub const FE_I64_ATOMIC_RMW8_AND_U: u32 = 0x30;
+    pub const FE_I64_ATOMIC_RMW16_AND_U: u32 = 0x31;
+    pub const FE_I64_ATOMIC_RMW32_AND_U: u32 = 0x32;
+    pub const FE_I32_ATOMIC_RMW_OR: u32 = 0x33;
+    pub const FE_I64_ATOMIC_RMW_OR: u32 = 0x34;
+    pub const FE_I32_ATOMIC_RMW8_OR_U: u32 = 0x35;
+    pub const FE_I32_ATOMIC_RMW16_OR_U: u32 = 0x36;
+    pub const FE_I64_ATOMIC_RMW8_OR_U: u32 = 0x37;
+    pub const FE_I64_ATOMIC_RMW16_OR_U: u32 = 0x38;
+    pub const FE_I64_ATOMIC_RMW32_OR_U: u32 = 0x39;
+    pub const FE_I32_ATOMIC_RMW_XOR: u32 = 0x3A;
+    pub const FE_I64_ATOMIC_RMW_XOR: u32 = 0x3B;
+    pub const FE_I32_ATOMIC_RMW8_XOR_U: u32 = 0x3C;
+    pub const FE_I32_ATOMIC_RMW16_XOR_U: u32 = 0x3D;
+    pub const FE_I64_ATOMIC_RMW8_XOR_U: u32 = 0x3E;
+    pub const FE_I64_ATOMIC_RMW16_XOR_U: u32 = 0x3F;
+    pub const FE_I64_ATOMIC_RMW32_XOR_U: u32 = 0x40;
+    pub const FE_I32_ATOMIC_RMW_XCHG: u32 = 0x41;
+    pub const FE_I64_ATOMIC_RMW_XCHG: u32 = 0x42;
+    pub const FE_I32_ATOMIC_RMW8_XCHG_U: u32 = 0x43;
+    pub const FE_I32_ATOMIC_RMW16_XCHG_U: u32 = 0x44;
+    pub const FE_I64_ATOMIC_RMW8_XCHG_U: u32 = 0x45;
+    pub const FE_I64_ATOMIC_RMW16_XCHG_U: u32 = 0x46;
+    pub const FE_I64_ATOMIC_RMW32_XCHG_U: u32 = 0x47;
+    pub const FE_I32_ATOMIC_RMW_CMPXCHG: u32 = 0x48;
+    pub const FE_I64_ATOMIC_RMW_CMPXCHG: u32 = 0x49;
+    pub const FE_I32_ATOMIC_RMW8_CMPXCHG_U: u32 = 0x4A;
+    pub const FE_I32_ATOMIC_RMW16_CMPXCHG_U: u32 = 0x4B;
+    pub const FE_I64_ATOMIC_RMW8_CMPXCHG_U: u32 = 0x4C;
+    pub const FE_I64_ATOMIC_RMW16_CMPXCHG_U: u32 = 0x4D;
+    pub const FE_I64_ATOMIC_RMW32_CMPXCHG_U: u32 = 0x4E;
 
     /// Empty block type (`[] -> []`).
     pub const BLOCK_VOID: u8 = 0x40;
@@ -388,4 +514,47 @@ pub fn write_custom_section(out: &mut Vec<u8>, name: &str, body: &[u8]) {
     uleb32(out, (name_buf.len() + body.len()) as u32);
     out.extend_from_slice(&name_buf);
     out.extend_from_slice(body);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn relaxed_simd_subopcodes_are_two_byte_ulebs() {
+        let enc = |v: u32| {
+            let mut out = Vec::new();
+            uleb32(&mut out, v);
+            out
+        };
+        assert_eq!(enc(op::FD_I8X16_RELAXED_SWIZZLE), [0x80, 0x02]);
+        assert_eq!(enc(op::FD_F32X4_RELAXED_MADD), [0x85, 0x02]);
+        assert_eq!(enc(op::FD_I32X4_RELAXED_DOT_I8X16_I7X16_ADD_S), [0x93, 0x02]);
+        // The last plain SIMD128 instruction and the first relaxed one.
+        assert_eq!(enc(0xFF), [0xFF, 0x01]);
+    }
+
+    #[test]
+    fn atomic_subopcodes_come_in_families_of_seven() {
+        // i32, i64, i32 8-bit, i32 16-bit, i64 8-bit, i64 16-bit, i64 32-bit.
+        let families = [
+            (op::FE_I32_ATOMIC_LOAD, op::FE_I64_ATOMIC_LOAD32_U),
+            (op::FE_I32_ATOMIC_STORE, op::FE_I64_ATOMIC_STORE32),
+            (op::FE_I32_ATOMIC_RMW_ADD, op::FE_I64_ATOMIC_RMW32_ADD_U),
+            (op::FE_I32_ATOMIC_RMW_SUB, op::FE_I64_ATOMIC_RMW32_SUB_U),
+            (op::FE_I32_ATOMIC_RMW_AND, op::FE_I64_ATOMIC_RMW32_AND_U),
+            (op::FE_I32_ATOMIC_RMW_OR, op::FE_I64_ATOMIC_RMW32_OR_U),
+            (op::FE_I32_ATOMIC_RMW_XOR, op::FE_I64_ATOMIC_RMW32_XOR_U),
+            (op::FE_I32_ATOMIC_RMW_XCHG, op::FE_I64_ATOMIC_RMW32_XCHG_U),
+            (op::FE_I32_ATOMIC_RMW_CMPXCHG, op::FE_I64_ATOMIC_RMW32_CMPXCHG_U),
+        ];
+        for (i, (first, last)) in families.into_iter().enumerate() {
+            assert_eq!(first, 0x10 + 7 * i as u32);
+            assert_eq!(last, first + 6);
+        }
+        assert_eq!(op::FE_I64_ATOMIC_RMW32_CMPXCHG_U, 0x4E);
+        // The encodings LLVM emits for `wait32`, `wait64` and `fence`.
+        assert_eq!((op::FE_MEMORY_ATOMIC_WAIT32, op::FE_MEMORY_ATOMIC_WAIT64, op::FE_ATOMIC_FENCE), (1, 2, 3));
+        assert_eq!((op::FE_I32_ATOMIC_RMW8_XCHG_U, op::FE_I32_ATOMIC_RMW16_CMPXCHG_U), (0x43, 0x4B));
+    }
 }

@@ -18,7 +18,7 @@ use crate::{
     BlockData, CallConv, DataAlias, DataDecl, DataId, DataKind, DataReloc, DebugFunc, DebugInfo, FloatCC,
     FuncDecl, FuncId, Function, InlineHint, Inst, InstData, IntCC, Linkage, MemFlags, MemOpKind,
     ModuleDecls, OverflowOp, Results, SigRef, Signature, StackSlot, StackSlotData, SwitchData,
-    SwitchRef, Symbol, TrapCode, Type, UnaryOp, Value, ValueData, ValueDef, ValueList, VecShape,
+    SwitchRef, Symbol, TrapCode, Type, UnaryOp, Value, ValueData, ValueDef, ValueList, VecShape, WasmFeatures,
 };
 
 #[inline]
@@ -1301,10 +1301,18 @@ pub(crate) fn write_module_decls<const COUNT: bool>(w: &mut Writer<'_, COUNT>, d
         | ((decls.personality.is_some() as u8) << 4)
         | ((decls.debug.is_some() as u8) << 5)
         | ((decls.ptr_32 as u8) << 6)
-        | ((decls.wasm_simd as u8) << 7);
+        | ((decls.wasm_simd() as u8) << 7);
     w.u8(flags);
-    let flags2 = (decls.commute_float_nans as u8) | ((!decls.data_aliases.is_empty() as u8) << 1);
+    // `simd128` is bit 7 above, as it was before the other wasm features
+    // existed: a module without them encodes as it always did.
+    let wasm_ext = decls.wasm_features.bits() & !WasmFeatures::SIMD128.bits();
+    let flags2 = (decls.commute_float_nans as u8)
+        | ((!decls.data_aliases.is_empty() as u8) << 1)
+        | (((wasm_ext != 0) as u8) << 2);
     w.u8(flags2);
+    if wasm_ext != 0 {
+        w.u8(wasm_ext);
+    }
     if !decls.data_aliases.is_empty() {
         w.len(decls.data_aliases.len());
         for a in &decls.data_aliases {
@@ -1348,9 +1356,22 @@ pub(crate) fn read_module_decls(r: &mut Reader<'_>) -> io::Result<ModuleDecls> {
     // Every bit is a flag (0x80: `wasm_simd`).
     let flags = r.u8()?;
     let flags2 = r.u8()?;
-    if flags2 & !0x03 != 0 {
+    if flags2 & !0x07 != 0 {
         return Err(invalid());
     }
+    // 0x04: a byte of the wasm features other than `simd128` follows
+    // ([`WasmFeatures::bits`]). It is written only when one is set, so it
+    // is never zero, and `simd128` stays in `flags`.
+    let mut wasm_features = if (flags2 & 0x04) != 0 {
+        let ext = r.u8()?;
+        if ext == 0 || ext & WasmFeatures::SIMD128.bits() != 0 {
+            return Err(invalid());
+        }
+        WasmFeatures::from_bits(ext).ok_or_else(invalid)?
+    } else {
+        WasmFeatures::empty()
+    };
+    wasm_features.set(WasmFeatures::SIMD128, (flags & 0x80) != 0);
     let data_aliases = if (flags2 & 0x02) != 0 {
         let (na, mut aliases) = r.vec(3)?;
         for _ in 0..na {
@@ -1396,7 +1417,7 @@ pub(crate) fn read_module_decls(r: &mut Reader<'_>) -> io::Result<ModuleDecls> {
     decls.personality = personality;
     decls.whole_program = (flags & 0x08) != 0;
     decls.ptr_32 = (flags & 0x40) != 0;
-    decls.wasm_simd = (flags & 0x80) != 0;
+    decls.wasm_features = wasm_features;
     decls.commute_float_nans = (flags2 & 0x01) != 0;
     decls.home = home;
     decls.debug = debug;

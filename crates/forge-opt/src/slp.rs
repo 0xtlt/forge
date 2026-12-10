@@ -47,14 +47,14 @@ const MAX_HSEEDS: usize = 128;
 
 pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
     // wasm32 without `simd128`: no v128 at all.
-    if f.ptr_32 && !cx.decls.wasm_simd {
+    if f.ptr_32 && !cx.decls.wasm_simd() {
         return false;
     }
     slp(f)
 }
 
 pub fn run_pairs(f: &mut Function, cx: &PassCtx) -> bool {
-    if f.ptr_32 && !cx.decls.wasm_simd {
+    if f.ptr_32 && !cx.decls.wasm_simd() {
         return false;
     }
     slp_pairs(f)

@@ -3,8 +3,9 @@
 use forge_codegen::{CodegenError, CompiledFunction, LibCall, Reloc, RelocKind, RelocTarget, UnwindInfo};
 use forge_ir::{
     ArgExt, ArgPurpose, AtomicRmwOp, BinaryOp, Block, BlockCall, FloatCC, Function, Inst, InstData, IntCC, MemFlags,
-    MemOpKind, ModuleDecls, OverflowOp, Signature, Symbol, Type, UnaryOp, Value, VecShape,
+    MemOpKind, ModuleDecls, OverflowOp, Signature, Symbol, Type, UnaryOp, Value, ValueList, VecShape, WasmFeatures,
 };
+use forge_ir::wasm_intrinsic::WasmIntrinsicKind;
 use smallvec::SmallVec;
 
 use crate::abi::{WasmSig, checked_align_up, ir_type_to_wasm, libcall_sig, lower_decl_sig, lower_sig, varargs_layout};
@@ -144,7 +145,8 @@ struct LowerCx<'a> {
     indirect_sigs: Vec<Signature>,
     uses_stack_pointer: bool,
     uses_indirect_table: bool,
-    uses_simd: bool,
+    /// The optional WebAssembly features the emitted code uses.
+    features_used: WasmFeatures,
 
     /// Active Wasm structured label stack (top = depth 0).
     labels: Vec<Label>,
@@ -286,7 +288,7 @@ pub fn compile_function(decls: &ModuleDecls, func: &Function) -> Result<Compiled
         indirect_sigs: Vec::new(),
         uses_stack_pointer: false,
         uses_indirect_table: false,
-        uses_simd: false,
+        features_used: WasmFeatures::empty(),
         labels: Vec::new(),
         scratch_i32: SmallVec::new(),
         scratch_i64: SmallVec::new(),
@@ -414,7 +416,7 @@ pub fn compile_function(decls: &ModuleDecls, func: &Function) -> Result<Compiled
             indirect_sigs: cx.indirect_sigs,
             uses_stack_pointer: cx.uses_stack_pointer,
             uses_indirect_table: cx.uses_indirect_table,
-            uses_simd: cx.uses_simd,
+            features_used: cx.features_used.bits(),
         },
         num_insts: cx.num_insts,
         lsda: Vec::new(),
@@ -644,7 +646,7 @@ impl<'a> LowerCx<'a> {
         for &v in &entry_params[..fixed_count] {
             let ty = self.func.value_type(v);
             if ty == Type::V128 {
-                self.uses_simd = true;
+                self.features_used.insert(WasmFeatures::SIMD128);
             }
             if ty == Type::I128 {
                 self.value_locals[v.index()] = LocalSlot { lo: param_idx, hi: param_idx + 1 };
@@ -675,7 +677,7 @@ impl<'a> LowerCx<'a> {
                 }
                 let ty = vd.ty;
                 if ty == Type::V128 {
-                    self.uses_simd = true;
+                    self.features_used.insert(WasmFeatures::SIMD128);
                 }
                 let wts = ir_type_to_wasm(ty);
                 if wts[0] != vt {
@@ -1805,9 +1807,26 @@ impl<'a> LowerCx<'a> {
         uleb32(&mut self.code, subop);
     }
 
+    /// Emits the instruction of a `__forge_wasm_*` pseudo-op in place of
+    /// the call `inst` of it (see [`forge_ir::wasm_intrinsic`]).
+    fn emit_wasm_intrinsic(&mut self, kind: WasmIntrinsicKind, inst: Inst, args: ValueList) {
+        match kind {
+            // `core::arch::wasm32::memory_{size,grow}` of memory 0.
+            WasmIntrinsicKind::MemorySize | WasmIntrinsicKind::MemoryGrow => {
+                for &a in self.func.list(args) {
+                    self.emit_local_get(self.slot(a).lo);
+                }
+                self.emit_op(if kind == WasmIntrinsicKind::MemorySize { op::MEMORY_SIZE } else { op::MEMORY_GROW });
+                self.emit_op(0);
+                let dst = self.slot(self.func.first_result(inst));
+                self.emit_local_set(dst.lo);
+            }
+        }
+    }
+
     #[inline]
     fn emit_fd(&mut self, subop: u32) {
-        self.uses_simd = true;
+        self.features_used.insert(WasmFeatures::SIMD128);
         self.emit_op(op::PREFIX_FD);
         uleb32(&mut self.code, subop);
     }
@@ -3180,21 +3199,12 @@ impl<'a> LowerCx<'a> {
                     }
                     return Ok(());
                 }
-                // `core::arch::wasm32::memory_{size,grow}` of memory 0 (the
-                // frontend's imports for the LLVM intrinsics).
-                let memory = match fdecl.name.as_str() {
-                    "__forge_wasm_memory_size" => Some(op::MEMORY_SIZE),
-                    "__forge_wasm_memory_grow" => Some(op::MEMORY_GROW),
-                    _ => None,
-                };
-                if fdecl.linkage == forge_ir::Linkage::Import && let Some(opcode) = memory {
-                    for &a in self.func.list(args) {
-                        self.emit_local_get(self.slot(a).lo);
-                    }
-                    self.emit_op(opcode);
-                    self.emit_op(0);
-                    let dst = self.slot(self.func.first_result(inst));
-                    self.emit_local_set(dst.lo);
+                // A `__forge_wasm_*` pseudo-op (the frontend's import for a
+                // WebAssembly instruction) is that instruction, not a call.
+                if fdecl.linkage == forge_ir::Linkage::Import
+                    && let Some(intrinsic) = forge_ir::wasm_intrinsic::lookup(&fdecl.name)
+                {
+                    self.emit_wasm_intrinsic(intrinsic.kind, inst, args);
                     return Ok(());
                 }
                 let sig = fdecl.sig.clone();
