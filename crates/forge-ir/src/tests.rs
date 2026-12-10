@@ -1442,6 +1442,49 @@ fn v256_builder_uninitialized_var_materializes_valid_zero() {
     crate::verify::verify_function(&f, None).unwrap();
 }
 
+/// A declaration that supersedes a weak definition but brings no body of
+/// its own (a strong reference next to a weak definition) keeps the earlier
+/// body: what describes that body must stay with it. Otherwise the inliner
+/// sees no target features on a body that uses them and may inline it into
+/// a caller that does not have them.
+#[test]
+fn merge_keeps_a_staying_body_declaration_fields() {
+    use crate::parse::parse_module;
+    for linkage in ["export", "hidden"] {
+        let body = parse_module(
+            "func @f() -> i64 weak target_features \"avx2\" align 64 {\nblock0:\n  v0 = iconst.i64 7\n  return v0\n}\n",
+        )
+        .unwrap();
+        let decl = parse_module(&format!("decl @f() -> i64 {linkage}\n")).unwrap();
+        let m = crate::merge_modules(vec![body, decl]);
+        let id = m.decls.func_by_name("f").unwrap();
+        assert!(m.body(id).is_some(), "{linkage}: the body stays");
+        assert_eq!(m.decls.func(id).target_features(), &["avx2"], "{linkage}: features of the staying body");
+        assert_eq!(m.decls.func(id).align, 64, "{linkage}: alignment of the staying body");
+        crate::verify::verify_module(&m).unwrap();
+    }
+    // The order does not decide whether the body survives: a declaration
+    // without one first, the weak definition with the only body second.
+    for linkage in ["export", "hidden"] {
+        let decl = parse_module(&format!("decl @f() -> i64 {linkage}\n")).unwrap();
+        let body = parse_module(
+            "func @f() -> i64 weak target_features \"avx2\" align 64 {\nblock0:\n  v0 = iconst.i64 7\n  return v0\n}\n",
+        )
+        .unwrap();
+        let m = crate::merge_modules(vec![decl, body]);
+        let id = m.decls.func_by_name("f").unwrap();
+        let tag = format!("{linkage} first");
+        assert!(m.body(id).is_some(), "{tag}: the only body was dropped");
+        let f = m.decls.func(id);
+        let want = Linkage::from_name(linkage).unwrap();
+        assert_eq!(f.linkage, want, "{tag}: linkage");
+        assert_eq!(f.target_features(), &["avx2"], "{tag}: features");
+        assert_eq!(f.align, 64, "{tag}: alignment of the body");
+        assert_eq!(m.decls.home[id.index()], 1, "{tag}: home names the body");
+        crate::verify::verify_module(&m).unwrap();
+    }
+}
+
 /// Copies of one mangled local instance are one symbol. When only one copy
 /// has a body it must stay under the shared name: renaming it apart left the
 /// declaration - and every call to it - without a definition.
