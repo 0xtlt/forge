@@ -185,10 +185,15 @@ impl<'tcx> ModuleCx<'tcx> {
 
     #[inline]
     pub fn layout_of(&self, ty: Ty<'tcx>) -> TyAndLayout<'tcx> {
+        self.spanned_layout_of(ty, rustc_span::DUMMY_SP)
+    }
+
+    #[inline]
+    pub fn spanned_layout_of(&self, ty: Ty<'tcx>, span: Span) -> TyAndLayout<'tcx> {
         if let Some(&layout) = self.layouts.borrow().get(&ty) {
             return layout;
         }
-        let layout = FullyMonomorphizedLayoutCx(self.tcx).layout_of(ty);
+        let layout = FullyMonomorphizedLayoutCx(self.tcx).spanned_layout_of(ty, span);
         self.layouts.borrow_mut().insert(ty, layout);
         layout
     }
@@ -473,6 +478,10 @@ impl<'tcx> FunctionCx<'_, '_, 'tcx> {
     #[inline]
     pub fn layout_of(&self, ty: Ty<'tcx>) -> TyAndLayout<'tcx> {
         self.mcx.layout_of(ty)
+    }
+
+    pub fn spanned_layout_of(&self, ty: Ty<'tcx>, span: Span) -> TyAndLayout<'tcx> {
+        self.mcx.spanned_layout_of(ty, span)
     }
 
     #[inline]
@@ -1012,7 +1021,7 @@ pub(crate) fn codegen_fn<'tcx>(mcx: &mut ModuleCx<'tcx>, instance: Instance<'tcx
     }
     mcx.ssa = ssa;
     if tcx.sess.opts.optimize != rustc_session::config::OptLevel::No {
-        mark_pointer_params(&mut func, fn_abi);
+        mark_pointer_params(tcx, &mut func, fn_abi);
     }
 
     if let Some(filter) = &mcx.dump_ir
@@ -1036,6 +1045,7 @@ pub(crate) fn codegen_fn<'tcx>(mcx: &mut ModuleCx<'tcx>, instance: Instance<'tcx
 /// loads through the readonly ones `readonly notrap scoped` (also after
 /// inlining), so LICM can hoist them, e.g. a sort pivot.
 fn mark_pointer_params<'tcx>(
+    tcx: TyCtxt<'tcx>,
     func: &mut forge_ir::Function,
     fn_abi: &rustc_target::callconv::FnAbi<'tcx, rustc_middle::ty::Ty<'tcx>>,
 ) {
@@ -1044,7 +1054,7 @@ fn mark_pointer_params<'tcx>(
     }
     let Some(entry) = func.entry_block() else { return };
     let num_params = func.block_params(entry).len();
-    crate::abi::for_each_pointer_fact(fn_abi, num_params, |idx, facts| {
+    crate::abi::for_each_pointer_fact(tcx, fn_abi, num_params, |idx, facts| {
         if facts.noalias {
             func.noalias_args.push(idx);
         }
@@ -1128,7 +1138,7 @@ fn codegen_fn_body<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, start_block: Block) 
     let mut locals = IndexVec::with_capacity(fx.mir.local_decls.len());
     locals.push(LocalInfo::new(fx.fn_abi.ret.layout));
     for (local, decl) in fx.mir.local_decls.iter_enumerated().skip(1) {
-        let layout = fx.layout_of(fx.monomorphize(decl.ty));
+        let layout = fx.spanned_layout_of(fx.monomorphize(decl.ty), decl.source_info.span);
         if local.index() <= fx.mir.arg_count && layout.is_uninhabited() {
             fx.bcx.trap(1);
             return;
