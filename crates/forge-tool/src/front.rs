@@ -164,9 +164,11 @@ fn expand_short_options(args: &[String]) -> Vec<String> {
                 parts.push(format!("-{c}"));
             } else if matches!(c, 'j' | 'Z' | 'C' | 'm') {
                 parts.push(format!("-{c}"));
-                let value: String = chars[k + 1..].iter().collect();
-                if !value.is_empty() {
-                    parts.push(value);
+                let rest: String = chars[k + 1..].iter().collect();
+                // Cargo drops the `=` between a short option and its value.
+                let value = rest.strip_prefix('=').unwrap_or(&rest);
+                if !value.is_empty() || rest.starts_with('=') {
+                    parts.push(value.to_string());
                 }
                 break;
             } else {
@@ -6769,6 +6771,13 @@ mod tests {
         }
         // A cluster that starts with one that takes a value is its value.
         assert_eq!(parse("build -j4q").jobs.as_deref(), Some("4q"));
+        // Cargo drops the `=` between a short option and its value.
+        let a = parse("build -qj=4");
+        assert_eq!((a.jobs.as_deref(), a.quiet), (Some("4"), true));
+        let a = parse("build -qC=dir");
+        assert_eq!(a.config_args.directory.as_deref(), Some(std::path::Path::new("dir")));
+        let a = parse("build -qZ=unstable-options");
+        assert_eq!(a.config_args.unstable, vec!["unstable-options".to_string()]);
         // Unknown short options are Cargo's.
         let a = parse("build -pfoo");
         assert_eq!((a.profile.as_str(), a.cargo.join(" ").as_str()), ("dev", "build -pfoo"));
