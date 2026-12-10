@@ -103,6 +103,12 @@ emit.rs                     frame layout, prologue/epilogue, edits (moves),
     operand order), ext, rev16/32/64, one-lane `ins`, else `tbl` (single
     source, or a zero-vector operand via out-of-range indices) or
     `tbl` + `tbx` (two sources, no consecutive-register constraint).
+  * pairwise ops: a lane-wise op of the even and the odd lanes of `x:y`
+    (two single-use shuffles, also of one vector with itself in the
+    single-source form the shuffle canonicalization leaves; the odd lanes
+    first for integers) is `addp`, `umaxp/uminp/smaxp/sminp` (8-32-bit
+    lanes) or `faddp` (f32x4/f64x2) of `x, y`: what `vpaddq`/`vpmaxq`
+    become (`umaxp v, v, v` reduces a 64-byte block in `memchr`).
   * reductions: `addv` / `addp d`, `s|u min|max v` (i64x2: scalar `cmp` +
     `csel`), f64x2 `faddp/fminnmp/fmaxnmp d`, f32x4 `fadd` strictly ordered
     (`faddp s` + 2 × `mov s, v.s[i]; fadd`), f32x4 min/max `fminnmv/
@@ -136,8 +142,12 @@ extended-register `cmp` form), division/remainder, right shifts and rotates,
 selectors, narrow overflow ops, call arguments / returns with `ArgExt`
 (Darwin: extended to 32 bits by the caller). `trunc` is free (register
 alias). Values known to be zero-extended (narrow loads, compare results,
-`uext`, masked `and`, constants, atomics) skip the extension. 32-bit
-operations use W registers.
+`uext`, masked `and`, constants, atomics, 32-bit shifts and rotates but by
+a multiple of 32) skip the extension. 32-bit operations use W registers,
+but for an `add`/`sub` of 32 bits of a word, `trunc.i32(ushr.i64 w, k)`
+(the high half of a pair of `u32` packed in a `u64`): the `x` form
+`add x, x, w, lsr #k`, whose low half is the result, and which is not
+known to be zero-extended.
 
 ### ABI (`abi.rs`; Apple arm64 below, the other platforms in the table further down)
 

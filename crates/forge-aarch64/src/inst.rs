@@ -481,6 +481,14 @@ pub enum VecOp3 {
     Fadd,
     /// `faddp vd.T, vn.T, vm.T`: `[n0 + n1, .., m0 + m1, ..]`
     Faddp,
+    /// `addp vd.T, vn.T, vm.T`: `[n0 + n1, .., m0 + m1, ..]` (all lane sizes)
+    Addp,
+    /// `umaxp`/`uminp`/`smaxp`/`sminp`: the pairwise maxima / minima, in the
+    /// order of `addp` (8-, 16- and 32-bit lanes)
+    Umaxp,
+    Uminp,
+    Smaxp,
+    Sminp,
     Fsub,
     Fmul,
     Fdiv,

@@ -49,6 +49,14 @@ const MAX_MEMOP_EXPAND: u64 = 128;
 /// (such as 4-way AVX2 ChaCha20's 256-byte `8 x v256` state) expand up to this
 /// many bytes (at most 8 `v256` loads + 8 `v256` stores).
 const MAX_V256_MEMOP_EXPAND: u64 = 256;
+/// A copy or move of `MAX_MEMOP_EXPAND < len <= MAX_V256_MEMOP_EXPAND`
+/// bytes between two promotable slots without `Type::V256` accesses is
+/// expanded when the fields of both slots cut it into at most this many
+/// loads (and as many stores): a state of words passed by value from one
+/// temporary to the next (the 4-block ChaCha state of `rand_chacha`'s
+/// portable backend, 32 x `i64`, copied in and out of every double round),
+/// not a byte buffer.
+const MAX_WIDE_COPY_PIECES: usize = 32;
 /// Copies and fills of up to this many bytes are expanded on wasm32 even
 /// for slots that are only copied (see [`expand_memops`]): one `i64` load
 /// and store.
@@ -375,7 +383,12 @@ fn analyze_inner<const RESOLVED: bool>(f: &Function, rpo: &[Block], mut derived:
                 }
                 let ok = match kind {
                     MemOpKind::Set => iconst_of(f, f.resolve(src)).is_some() && derived_v256(&a, dst),
-                    MemOpKind::Copy | MemOpKind::Move => derived_v256(&a, dst) || derived_v256(&a, src),
+                    MemOpKind::Copy | MemOpKind::Move => {
+                        derived_v256(&a, dst)
+                            || derived_v256(&a, src)
+                            || wide_copy_pieces(&a, [dst, src].map(|v| a.derived_of::<RESOLVED>(f, v)), k as u64)
+                                .is_some_and(|n| n <= MAX_WIDE_COPY_PIECES)
+                    }
                 };
                 if !ok {
                     drop_ops.push((si, mi));
@@ -388,6 +401,33 @@ fn analyze_inner<const RESOLVED: bool>(f: &Function, rpo: &[Block], mut derived:
         }
     }
     a
+}
+
+/// The loads a copy of `len` bytes between the two promotable slots at
+/// `sides` expands into (see [`expand_memops`]): cut at every field
+/// boundary either slot has inside the copy, each piece moved in 8-, 4-,
+/// 2- and 1-byte chunks. `None` when a side is not a promotable slot.
+fn wide_copy_pieces(a: &Analysis, sides: [Option<(StackSlot, i64)>; 2], len: u64) -> Option<usize> {
+    let len = i64::try_from(len).ok()?;
+    let mut cuts: Vec<i64> = vec![0, len];
+    for side in sides {
+        let (s, o) = side?;
+        let su = &a.slots[s.index()];
+        if su.bad {
+            return None;
+        }
+        for acc in &su.accesses {
+            let rel = acc.off.wrapping_sub(o);
+            for p in [rel, rel.wrapping_add(acc.ty.bytes() as i64)] {
+                if p > 0 && p < len {
+                    cuts.push(p);
+                }
+            }
+        }
+    }
+    cuts.sort_unstable();
+    cuts.dedup();
+    Some(cuts.windows(2).map(|w| (w[1] - w[0]) as usize).map(|n| n / 8 + (n % 8).count_ones() as usize).sum())
 }
 
 /// Caches forward closures for escape roots shared by multiple slots.
@@ -3441,7 +3481,7 @@ block1:
         // ChaCha20 4-way AVX2 pattern: 256-byte (`8 x v256`) state copied
         // between stack slots via `memcpy(..., 256)`. Must expand into `v256`
         // ops and promote completely to SSA `v256` with 0 `MemOp`s and 0 stack
-        // loads/stores. A non-AVX 256-byte copy must stay untouched (no V256).
+        // loads/stores. A non-AVX 256-byte copy must never gain V256.
         let src = r#"
 func @chacha_state_avx2(v256, v256) -> v256 export {
   ss0 = slot 256 align 32
@@ -3518,7 +3558,9 @@ block0(x: i64):
             .layout_insts()
             .filter(|&(_, i)| matches!(f_plain.inst(i), InstData::MemOp { kind: MemOpKind::Copy, .. }))
             .count();
-        assert_eq!(plain_memops, 1, "non-AVX 256-byte MemOp::Copy must remain untouched:\n{f_plain}");
+        // One word and 31 never written: 32 pieces, expanded and promoted as
+        // a state of words (`MAX_WIDE_COPY_PIECES`), in `i64` pieces.
+        assert_eq!(plain_memops, 0, "non-AVX 256-byte copy of 32 pieces must be expanded:\n{f_plain}");
         let plain_has_v256 = f_plain.values.iter().any(|v| v.ty == Type::V256)
             || f_plain.layout_insts().any(|(_, i)| matches!(f_plain.inst(i), InstData::Load { ty: Type::V256, .. } | InstData::VConcat { .. }));
         assert!(!plain_has_v256, "non-AVX function must never gain V256 ops:\n{f_plain}");
@@ -3627,5 +3669,96 @@ block0(v: v256, x: i64):
         let actual = run_outcome(&after, id, &[v, x], 1000).result.unwrap();
         assert_eq!(expected, actual, "intervening partial store must not be overwritten by stale v256 origin");
         assert_ne!(actual, vec![v], "result must reflect x at lane 1, not original v");
+    }
+
+    /// `f(a, b)`: fields of `widths` bytes (`i64`/`i32`) of `ss0` set from
+    /// `a`, the whole slot copied (`op` of `len` bytes) to `ss1`, then folded
+    /// in order with `b`.
+    fn wide_copy(widths: &[u32], op: &str, len: u32) -> String {
+        let size: u32 = widths.iter().sum();
+        let mut s = format!(
+            "func @f(i64, i64) -> i64 export {{\n  ss0 = slot {size} align 8\n  ss1 = slot {size} align 8\nblock0(a: i64, b: i64):\n  p0 = stack_addr ss0\n  p1 = stack_addr ss1\n  s = iconst.i64 0\n"
+        );
+        let mut off = 0;
+        for (i, &w) in widths.iter().enumerate() {
+            let t = if w == 8 { "i64" } else { "i32" };
+            s += &format!("  c{i} = iconst.i64 {}\n  x{i} = bxor a, c{i}\n", 0x9e37_79b9u64 * (i as u64 + 1));
+            if w == 8 {
+                s += &format!("  store x{i}, p0+{off}\n");
+            } else {
+                s += &format!("  t{i} = trunc.{t} x{i}\n  store t{i}, p0+{off}\n");
+            }
+            off += w;
+        }
+        s += &format!("  n = iconst.i64 {len}\n  {op} p1, p0, n\n");
+        let mut acc = "s".to_string();
+        off = 0;
+        for (i, &w) in widths.iter().enumerate() {
+            let t = if w == 8 { "i64" } else { "i32" };
+            s += &format!("  y{i} = load.{t} p1+{off}\n");
+            let y = if w == 8 {
+                format!("y{i}")
+            } else {
+                s += &format!("  z{i} = uext.i64 y{i}\n");
+                format!("z{i}")
+            };
+            s += &format!("  m{i} = imul {acc}, b\n  r{i} = iadd m{i}, {y}\n");
+            acc = format!("r{i}");
+            off += w;
+        }
+        s + &format!("  return {acc}\n}}\n")
+    }
+
+    fn has_memop(f: &Function) -> bool {
+        f.layout_insts().any(|(_, i)| matches!(f.inst(i), InstData::MemOp { .. }))
+    }
+
+    fn same_outcome(before: &Module, after: &Module, id: FuncId) {
+        for (a, b) in [(0, 1), (-1, 3), (0x0123_4567_89ab_cdef, -0x5555_5555_5555_5555), (i64::MIN, 0x10001)] {
+            let args = [Val::i64(a), Val::i64(b)];
+            assert_eq!(run_outcome(before, id, &args, 10_000).result, run_outcome(after, id, &args, 10_000).result);
+        }
+    }
+
+    #[test]
+    fn promotes_word_state_copied_whole_between_slots() {
+        // 32 words (256 bytes), 25 words (200 bytes), and 30 words with a
+        // pair of halves (32 pieces): one load and one store per field.
+        let mut halves = vec![8; 30];
+        halves.extend([4, 4]);
+        for widths in [vec![8; 32], vec![8; 25], halves] {
+            for op in ["memcpy", "memmove"] {
+                let len = widths.iter().sum();
+                let src = wide_copy(&widths, op, len);
+                let (before, after, id) = scalarize(&src);
+                let f = after.body(id).unwrap();
+                assert!(!has_memop(f), "{op} of {len} bytes kept:\n{f}");
+                assert!(
+                    !f.layout_insts().any(|(_, i)| matches!(f.inst(i), InstData::Load { .. } | InstData::Store { .. })),
+                    "slots kept in memory:\n{f}"
+                );
+                same_outcome(&before, &after, id);
+            }
+        }
+    }
+
+    #[test]
+    fn keeps_wide_copies_of_many_small_fields() {
+        // 33 pieces (31 words and two halves), 64 halves: a buffer of small
+        // fields stays one copy.
+        let mut halves = vec![8; 31];
+        halves.extend([4, 4]);
+        for widths in [halves, vec![4; 64]] {
+            let len = widths.iter().sum();
+            let src = wide_copy(&widths, "memcpy", len);
+            let before = forge_ir::parse::parse_module(&src).unwrap();
+            let mut after = before.clone();
+            let id = before.decls.func_by_name("f").unwrap();
+            sroa(after.bodies[id.index()].as_mut().unwrap());
+            forge_ir::verify::verify_module(&after).unwrap();
+            let f = after.body(id).unwrap();
+            assert!(has_memop(f), "copy of {len} bytes expanded:\n{f}");
+            same_outcome(&before, &after, id);
+        }
     }
 }
