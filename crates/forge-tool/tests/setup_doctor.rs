@@ -2,6 +2,8 @@
 //! stand-ins for rustup's toolchains.
 #![cfg(unix)]
 
+mod common;
+
 use std::fs;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -84,9 +86,7 @@ fn a_failed_release_setup_leaves_the_previous_installation_intact() {
 }
 
 fn script(path: &Path, text: &str) {
-    fs::create_dir_all(path.parent().unwrap()).unwrap();
-    fs::write(path, format!("#!/bin/sh\n{text}\n")).unwrap();
-    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+    common::write_executable(path, &format!("#!/bin/sh\n{text}\n"));
 }
 
 impl Fixture {
@@ -647,8 +647,7 @@ fn a_toolchain_without_a_working_cargo_is_not_used() {
     unusable("cargo");
     script(&cargo, "echo hello");
     unusable("cargo");
-    fs::write(&cargo, &text).unwrap();
-    fs::set_permissions(&cargo, fs::Permissions::from_mode(0o755)).unwrap();
+    common::write_executable(&cargo, &text);
     assert_eq!(f.doctor(&[]).code, 0);
     fs::remove_file(f.toolchain_dir(PINNED).join("bin/rustc")).unwrap();
     unusable("rustc");

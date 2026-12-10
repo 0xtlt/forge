@@ -8,6 +8,8 @@
 //! LLVM for `--llvm`; `scripts/linux/docker-native.sh` builds one for real.
 #![cfg(unix)]
 
+mod common;
+
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -281,10 +283,7 @@ fn build_runs_docker_with_buildkit() {
 
     let fake = s.0.join("fake-docker");
     let log = s.0.join("docker-args");
-    fs::write(&fake, format!("#!/bin/sh\necho \"BUILDKIT=$DOCKER_BUILDKIT $*\" > {}\n", log.display())).unwrap();
-    let mut perms = fs::metadata(&fake).unwrap().permissions();
-    std::os::unix::fs::PermissionsExt::set_mode(&mut perms, 0o755);
-    fs::set_permissions(&fake, perms).unwrap();
+    common::write_executable(&fake, &format!("#!/bin/sh\necho \"BUILDKIT=$DOCKER_BUILDKIT $*\" > {}\n", log.display()));
     ok(&s.forge(&project, &["docker", "build", "--", "--no-cache"], &[("FORGE_DOCKER", fake.to_str().unwrap())]));
     let args = fs::read_to_string(&log).unwrap();
     // A virtual workspace: the tag comes from the directory.

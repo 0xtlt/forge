@@ -310,7 +310,6 @@ fn load_workspace(manifest: &Path, with_members: bool) -> Result<Workspace, Stri
     if !with_members {
         return Ok(w);
     }
-    let exclude: Vec<PathBuf> = string_list(ws.get("exclude")).iter().flat_map(|p| glob(root, p)).collect();
     let mut members = Vec::new();
     if doc.get("package").is_some() {
         members.push(manifest.to_path_buf());
@@ -318,7 +317,7 @@ fn load_workspace(manifest: &Path, with_members: bool) -> Result<Workspace, Stri
     for pattern in string_list(ws.get("members")) {
         for dir in glob(root, &pattern) {
             let m = dir.join("Cargo.toml");
-            if m.is_file() && !exclude.contains(&dir) && !members.contains(&m) {
+            if m.is_file() && !is_excluded(root, ws, &m) && !members.contains(&m) {
                 members.push(m);
             }
         }
@@ -331,8 +330,6 @@ fn load_workspace(manifest: &Path, with_members: bool) -> Result<Workspace, Stri
 /// Follow path dependencies not already listed in `members`. An inherited
 /// path is relative to the workspace root, not to the member using it.
 fn add_path_members(members: &mut Vec<PathBuf>, root: &Path, ws: &toml_edit::Item) {
-    // Cargo compares path dependencies against literal exclude paths.
-    let excluded: Vec<_> = string_list(ws.get("exclude")).iter().map(|p| workspace_path(root, Path::new(p))).collect();
     let mut seen: HashSet<_> = members.iter().filter_map(|m| m.canonicalize().ok()).collect();
     let mut next = 0;
     while next < members.len() {
@@ -352,7 +349,7 @@ fn add_path_members(members: &mut Vec<PathBuf>, root: &Path, ws: &toml_edit::Ite
                 let Some(path) = spec.get("path").and_then(|v| v.as_str()) else { continue };
                 let m = workspace_path(base, Path::new(path)).join("Cargo.toml");
                 let Ok(id) = m.canonicalize() else { continue };
-                if seen.contains(&id) || excluded.iter().any(|d| m.starts_with(d)) {
+                if seen.contains(&id) || is_excluded(root, ws, &m) {
                     continue;
                 }
                 if !m.starts_with(root) {
@@ -367,6 +364,14 @@ fn add_path_members(members: &mut Vec<PathBuf>, root: &Path, ws: &toml_edit::Ite
             }
         }
     }
+}
+
+/// Cargo's `WorkspaceRootConfig::is_excluded`: the manifest is under an
+/// `exclude` entry, and not under a `members` entry either. Both lists are
+/// literal path prefixes to Cargo; a glob in either is not expanded here.
+fn is_excluded(root: &Path, ws: &toml_edit::Item, manifest: &Path) -> bool {
+    let under = |key: &str| string_list(ws.get(key)).iter().any(|p| manifest.starts_with(workspace_path(root, Path::new(p))));
+    under("exclude") && !under("members")
 }
 
 fn workspace_path(base: &Path, path: &Path) -> PathBuf {
@@ -659,8 +664,10 @@ pub fn referenced_names(src: &str, into: &mut HashMap<String, usize>) {
         // (Not a turbofish `f::<T>`, a method `.f::<T>`, or a keyword.)
         if b.get(after..after + 2) == Some(b"::") && b.get(skip_ws(after + 2)) != Some(&b'<') && !KEYWORDS.contains(&word) {
             let before = back_ws(i);
-            let root = if before >= 1 && b[before - 1] == b'.' {
-                false
+            // A `.` on an earlier line (`//! Keys.`) or a `..` range (`0..num_cpus::get()`)
+            // is not a field/method access; a single `.` on the same line still is.
+            let root = if before >= 1 && b[before - 1] == b'.' && !b[before..i].contains(&b'\n') {
+                before >= 2 && b[before - 2] == b'.'
             } else if before >= 2 && &b[before - 2..before] == b"::" {
                 let p = back_ws(before - 2);
                 p == 0 || !(is_ident(b[p - 1]) || matches!(b[p - 1], b'>' | b')'))
@@ -1486,6 +1493,21 @@ async fn main() {
     }
 
     #[test]
+    fn a_path_after_a_line_break_or_a_range_is_a_root() {
+        // A doc sentence ends with `.` on its own line: `bitflags` is a crate
+        // root, not a method of `Keys`.
+        assert_eq!(names("//! Keys.\n\nbitflags::bitflags! {}\n"), set(&["bitflags"]));
+        // `0..num_cpus::get()` and `0..=num_cpus::get()` are ranges, not field accesses.
+        assert_eq!(names("for _ in 0..num_cpus::get() {}\n"), set(&["num_cpus"]));
+        assert_eq!(names("for _ in 0..=num_cpus::get() {}\n"), set(&["num_cpus"]));
+        // A single `.` is still a method access.
+        assert_eq!(names("foo.bar::baz();\n"), set(&[]));
+        // A path split across lines at `::` still treats only the first segment as root.
+        assert_eq!(names("foo\n::bar::baz();\n"), set(&["foo"]));
+        assert_eq!(names("a::\n inner::f();\n"), set(&["a"]));
+    }
+
+    #[test]
     fn comments_do_not_count_but_doc_comments_do() {
         let src = "// uses fake_one::x\n/* fake_two::y /* nested */ fake_three::z */\n/// ```\n/// doc_crate::run();\n/// ```\n//! inner_doc::x\n/** block_doc::x */\nfn f() { let c = '\"'; let s = \"a // b\"; real::x(); }\n";
         assert_eq!(names(src), set(&["block_doc", "doc_crate", "inner_doc", "real"]));
@@ -1813,5 +1835,32 @@ other = { version = "1", registry-index = "https://example.com/index" }
         assert_eq!(source("by-sparse"), Source::Registry);
         assert_eq!(source("mirror"), Source::OtherRegistry);
         assert_eq!(source("other"), Source::OtherRegistry);
+    }
+
+    #[test]
+    fn excludes_are_literal_paths_like_cargo() {
+        let dir = crate::private_tmp::PrivateDir::new("exclude-test").unwrap();
+        let root = dir.path();
+        let write = |rel: &str, text: &str| {
+            let p = root.join(rel);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(p, text).unwrap();
+        };
+        for name in ["a", "b", "bb"] {
+            write(&format!("crates/{name}/Cargo.toml"), &format!("[package]\nname = \"p-{name}\"\nversion = \"0.1.0\"\n"));
+        }
+        let members = |ws: &Workspace| ws.members.iter().map(|m| m.parent().unwrap().file_name().unwrap().to_string_lossy().into_owned()).collect::<Vec<_>>();
+        // Cargo does not expand a glob in `exclude`: "crates/b*" excludes nothing.
+        write("Cargo.toml", "[workspace]\nmembers = [\"crates/*\"]\nexclude = [\"crates/b*\"]\n");
+        assert_eq!(members(&load_workspace(&root.join("Cargo.toml"), true).unwrap()), ["a", "b", "bb"]);
+        // An excluded parent directory excludes every glob member below it.
+        write("Cargo.toml", "[workspace]\nmembers = [\"crates/*\"]\nexclude = [\"crates\"]\n");
+        assert!(load_workspace(&root.join("Cargo.toml"), true).unwrap().members.is_empty());
+        // An exact path excludes one member.
+        write("Cargo.toml", "[workspace]\nmembers = [\"crates/*\"]\nexclude = [\"crates/b\"]\n");
+        assert_eq!(members(&load_workspace(&root.join("Cargo.toml"), true).unwrap()), ["a", "bb"]);
+        // A member named by hand stays, as Cargo keeps it.
+        write("Cargo.toml", "[workspace]\nmembers = [\"crates/a\"]\nexclude = [\"crates\"]\n");
+        assert_eq!(members(&load_workspace(&root.join("Cargo.toml"), true).unwrap()), ["a"]);
     }
 }

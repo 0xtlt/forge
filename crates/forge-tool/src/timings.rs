@@ -390,7 +390,9 @@ pub fn secs(us: u64) -> String {
             format!("{}m{:02.0}s", minutes, seconds)
         }
     } else if us >= 10_000_000 {
-        format!("{:.1}s", us as f64 / 1e6)
+        let text = format!("{:.1}s", us as f64 / 1e6);
+        // 59.95 s and up rounds to "60.0s": carry into the minutes like above.
+        if text == "60.0s" { "1m00s".to_string() } else { text }
     } else if us >= 1_000_000 {
         format!("{:.2}s", us as f64 / 1e6)
     } else {
@@ -987,6 +989,9 @@ mod tests {
         assert_eq!(secs(119_499_999), "1m59s");
         assert_eq!(secs(119_500_000), "2m00s");
         assert_eq!(secs(119_999_999), "2m00s");
+        assert_eq!(secs(59_949_999), "59.9s");
+        assert_eq!(secs(59_950_000), "1m00s");
+        assert_eq!(secs(59_999_999), "1m00s");
         assert_eq!(nice_step(0), 1000);
         assert_eq!(nice_step(4_200), 5000);
         assert_eq!(nice_step(1_300_000), 2_000_000);
