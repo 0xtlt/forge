@@ -1987,29 +1987,53 @@ fn same_readonly_hardlink(a: &fs::Metadata, b: &fs::Metadata) -> bool {
         && (b_mode == 0o444 || b_mode == 0o555)
 }
 
+/// A lock on a file of the store, released when this is dropped.
+///
+/// Released, not left to the close: the lock belongs to the open file, and a
+/// child forked by any thread shares that file until its `exec` closes the
+/// descriptor. Closing ours alone leaves the lock held until then, and
+/// whoever asks next without waiting finds the file busy: a collection that
+/// does nothing, a unit that is not stored.
+#[derive(Debug)]
+pub struct FileLock(fs::File);
+
+impl std::ops::Deref for FileLock {
+    type Target = fs::File;
+
+    fn deref(&self) -> &fs::File {
+        &self.0
+    }
+}
+
+impl Drop for FileLock {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
 /// Acquires an exclusive `flock` on a store blob with a bounded wait.
 ///
 /// Any process holding a read-only descriptor to a hardlink of the blob (or a
 /// suspended `forge` process) could otherwise stall restores indefinitely. On
 /// timeout — or on filesystems that reject `LOCK_EX` on `O_RDONLY` descriptors
-/// (such as Linux NFS or illumos/Solaris) — returns `false` so the caller
+/// (such as Linux NFS or illumos/Solaris) — returns `None` so the caller
 /// safely falls back to copying.
 #[cfg(unix)]
-fn try_lock_blob_bounded(file: &fs::File, timeout: Duration) -> bool {
+fn try_lock_blob_bounded(file: fs::File, timeout: Duration) -> Option<FileLock> {
     let deadline = Instant::now() + timeout;
     let mut backoff = Duration::from_millis(1);
     loop {
         match file.try_lock() {
-            Ok(()) => return true,
+            Ok(()) => return Some(FileLock(file)),
             Err(fs::TryLockError::WouldBlock) => {
                 let now = Instant::now();
                 if now >= deadline {
-                    return false;
+                    return None;
                 }
                 std::thread::sleep(backoff.min(deadline - now));
                 backoff = (backoff * 2).min(Duration::from_millis(20));
             }
-            Err(fs::TryLockError::Error(_)) => return false,
+            Err(fs::TryLockError::Error(_)) => return None,
         }
     }
 }
@@ -2959,13 +2983,13 @@ impl Store {
     /// while `gc` holds it, a file no manifest names belongs to no build.
     /// Never waits: `None` while a `gc` holds it, and the writer then stores
     /// nothing, so a build never stalls on a collection.
-    pub fn write_lock(&self) -> io::Result<Option<fs::File>> {
+    pub fn write_lock(&self) -> io::Result<Option<FileLock>> {
         self.lock(false, false)
     }
 
     /// `None` when `wait` is false and another process holds the lock in a
     /// mode that excludes this one.
-    fn lock(&self, exclusive: bool, wait: bool) -> io::Result<Option<fs::File>> {
+    fn lock(&self, exclusive: bool, wait: bool) -> io::Result<Option<FileLock>> {
         let file = self.open_control_file("gc.lock")?;
         let locked = match (exclusive, wait) {
             (true, true) => file.lock(),
@@ -2979,7 +3003,7 @@ impl Store {
                 result => result.map_err(io::Error::from),
             },
         };
-        locked.map(|()| Some(file))
+        locked.map(|()| Some(FileLock(file)))
     }
 
     /// The regular file `name` at the top of the store (`gc.lock`,
@@ -3665,10 +3689,9 @@ impl Store {
             return Ok(false);
         }
 
-        let blob_file = open_regular(blob)?;
-        if !try_lock_blob_bounded(&blob_file, Duration::from_secs(2)) {
+        let Some(blob_file) = try_lock_blob_bounded(open_regular(blob)?, Duration::from_secs(2)) else {
             return Ok(false);
-        }
+        };
         let bmd = blob_file.metadata()?;
         if !bmd.is_file() || bmd.len() != md.len() {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "store file truncated or incorrect size"));
@@ -3729,7 +3752,6 @@ impl Store {
                 Err(_) => return Ok(false),
             }
         };
-        let _ = blob_file.unlock();
         drop(blob_file);
 
         let result = (|| -> io::Result<bool> {
@@ -4374,9 +4396,9 @@ impl Store {
         // and no caller links a still-writable blob before `0444`/`0555` is set.
         // Bounded wait ensures a stalled peer or NFS/illumos `EBADF` safely
         // falls back to copy instead of hanging.
-        if !try_lock_blob_bounded(&blob_file, Duration::from_secs(2)) {
+        let Some(blob_file) = try_lock_blob_bounded(blob_file, Duration::from_secs(2)) else {
             return Ok(None);
-        }
+        };
         let md = blob_file.metadata()?;
         if !md.is_file() || md.len() != output.size {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "store file truncated or incorrect size"));
@@ -4431,7 +4453,6 @@ impl Store {
                 Err(_) => return Ok(None),
             }
         };
-        let _ = blob_file.unlock();
         drop(blob_file);
         let mut staged = StagedOutput {
             tmp,
@@ -5352,6 +5373,7 @@ impl Store {
             Err(fs::TryLockError::WouldBlock) => return Ok(AutoGc::NotDue),
             Err(fs::TryLockError::Error(e)) => return Err(e),
         }
+        let stamp = FileLock(stamp);
         if !created && !self.auto_gc_due() {
             return Ok(AutoGc::NotDue);
         }
@@ -5475,12 +5497,13 @@ impl Store {
             Err(_) => return Ok(None),
         };
         #[cfg(unix)]
-        {
+        let commit_file = {
             // Never race a concurrent reader inside `try_stage_hardlink`.
             if commit_file.try_lock().is_err() {
                 return Ok(None);
             }
-        }
+            FileLock(commit_file)
+        };
         let cur_md = match commit_file.metadata() {
             Ok(md) => md,
             Err(_) => return Ok(None),
@@ -5525,10 +5548,8 @@ impl Store {
             });
             if !still_unshared || fs::remove_file(raw_path).is_err() {
                 let _ = fs::remove_file(&zst_path);
-                let _ = commit_file.unlock();
                 return Ok(None);
             }
-            let _ = commit_file.unlock();
         }
         #[cfg(not(unix))]
         {
@@ -9267,6 +9288,42 @@ mod tests {
 
         let r = store.try_gc(&opts).unwrap().expect("nobody holds the lock");
         assert_eq!((r.units_removed, r.bytes_left), (1, 0));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A lock is free as soon as its holder lets go of it, whoever else
+    /// still has its open file: a child forked meanwhile by another thread
+    /// has it until its `exec`, as the clones have it here.
+    #[cfg(unix)]
+    #[test]
+    fn a_released_lock_is_free_while_its_open_file_is_shared() {
+        let dir = test_dir("gc-lock-shared-file");
+        let store = Store::open(&dir.join("store")).unwrap();
+        put(&store, &dir, &"a".repeat(64), &"1".repeat(64), "unit", &[1; 4096]);
+
+        let gc = store.lock(true, true).unwrap().unwrap();
+        let forked = gc.try_clone().unwrap();
+        assert!(store.write_lock().unwrap().is_none());
+        drop(gc);
+        let writer = store.write_lock().unwrap().expect("the lock of a collection outlived it");
+        drop(forked);
+
+        let forked = writer.try_clone().unwrap();
+        drop(writer);
+        let opts = GcOpts { older_than: None, max_bytes: Some(0), all: false };
+        assert_eq!(store.try_gc(&opts).unwrap().expect("the lock of a writer outlived it").units_removed, 1);
+        drop(forked);
+
+        // `gc.auto`, whose lock an automatic collection holds to its end.
+        assert_eq!(store.auto_gc(u64::MAX).unwrap(), AutoGc::WithinBudget);
+        let stamp = store.open_auto_gc_stamp().unwrap().0;
+        stamp.try_lock().unwrap();
+        let (forked, stamp) = (stamp.try_clone().unwrap(), FileLock(stamp));
+        auto_gc_started(&store, SystemTime::now() - AUTO_GC_INTERVAL);
+        assert_eq!(store.auto_gc(u64::MAX).unwrap(), AutoGc::NotDue);
+        drop(stamp);
+        assert_eq!(store.auto_gc(u64::MAX).unwrap(), AutoGc::WithinBudget);
+        drop(forked);
         let _ = fs::remove_dir_all(&dir);
     }
 
