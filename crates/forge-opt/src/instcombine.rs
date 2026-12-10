@@ -3844,6 +3844,7 @@ fn simplify_vector(c: &mut Cx, d: InstData) -> Act {
             if shape.lane_bits() == 64
                 && let Some(InstData::ExtractLane { shape: s2, lane: 0, arg: v }) = c.def(arg)
                 && s2.lane_bits() == 64
+                && !s2.wide()
                 && halves_equal(c.f, v, 6)
             {
                 return Act::Replace(v);
@@ -4958,6 +4959,37 @@ block0(src: i64, dst: i64):
         verify_module(&mc).unwrap();
         let irc = forge_ir::print::function_to_string(mc.body(idc).unwrap(), Some(&mc.decls));
         assert!(!irc.contains("bitcast") && irc.contains("load.i64") && irc.matches("load.f32").count() == 2, "{irc}");
+    }
+
+    #[test]
+    fn splat_reassembly_ignores_a_wider_extract() {
+        use forge_interp::{check_refines, run_outcome};
+        // A 64-bit lane of a 256-bit integer vector is a scalar; a splat of
+        // it is a 128-bit vector. The equally wide 128-bit shape is only the
+        // low half of the 256-bit value, so the splat is not that value even
+        // when its halves are equal.
+        let src = r#"
+func @f(i16) -> v128 export {
+block0(x: i16):
+  w = splat.i16x16 x
+  e = extractlane.f64x4 w, 0
+  s = splat.f64x2 e
+  return s
+}
+"#;
+        let orig = parse_module(src).unwrap();
+        verify_module(&orig).unwrap();
+        let mut m = orig.clone();
+        let id = m.decls.func_by_name("f").unwrap();
+        let cx = PassCtx { decls: &m.decls, level: crate::OptLevel::O2, attrs: None };
+        crate::run_passes(&["instcombine", "dce"], m.bodies[id.index()].as_mut().unwrap(), &cx);
+        verify_module(&m).unwrap();
+        let ir = forge_ir::print::function_to_string(m.body(id).unwrap(), Some(&m.decls));
+        assert!(ir.contains("splat.f64x2"), "the splat must stay: a wide extract is not its source\n{ir}");
+        for x in [0i16, 1, -1, 0x1234] {
+            let args = [Val::new(Type::I16, x as u16 as u128)];
+            check_refines(&run_outcome(&orig, id, &args, 100), &run_outcome(&m, id, &args, 100)).unwrap();
+        }
     }
 
     #[test]
