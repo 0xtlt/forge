@@ -5673,9 +5673,12 @@ pub fn du_cmd(args: &[String]) -> i32 {
         eprintln!("forge du: {} is not a directory", dir.display());
         return 1;
     }
+    // A file hard-linked into two operands is one file on disk: count it
+    // once across the whole invocation, as `du` does for its arguments.
+    let mut seen = HashSet::new();
     for dir in dirs {
         let mut total = (0, 0, false);
-        walk(&dir, &mut HashSet::new(), &mut total);
+        walk(&dir, &mut seen, &mut total);
         #[cfg(windows)]
         println!("{}: {} across files", dir.display(), human(total.0));
         #[cfg(unix)]
