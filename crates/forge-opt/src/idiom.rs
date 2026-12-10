@@ -93,7 +93,7 @@ fn copy_loops(f: &mut Function, cx: &PassCtx) -> bool {
 }
 
 /// `c` if `v` is `p + c`, through `nonnull` and constant offsets.
-fn step_from(f: &Function, mut v: Value, p: Value) -> Option<i64> {
+pub(crate) fn step_from(f: &Function, mut v: Value, p: Value) -> Option<i64> {
     let mut c = 0i64;
     for _ in 0..8 {
         v = f.resolve(v);
@@ -435,13 +435,15 @@ fn try_copy(f: &mut Function, cx: &PassCtx, cfg: &Cfg, chain: &[Block]) -> bool 
     true
 }
 
-enum FillByte {
+/// The byte a store fills with: one value for every turn of a loop.
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub(crate) enum FillByte {
     Invariant(Value),
     Constant(u8),
 }
 
 impl FillByte {
-    fn from_store(f: &Function, value: Value, invariant: bool) -> Option<Self> {
+    pub(crate) fn from_store(f: &Function, value: Value, invariant: bool) -> Option<Self> {
         let value = f.resolve(value);
         let ty = f.value_type(value);
         if ty == Type::I8 && invariant {
@@ -452,7 +454,7 @@ impl FillByte {
         (1..ty.bytes()).all(|i| (bits >> (8 * i)) as u8 == byte).then_some(Self::Constant(byte))
     }
 
-    fn materialize(self, f: &mut Function, insts: &mut Vec<Inst>) -> Value {
+    pub(crate) fn materialize(self, f: &mut Function, insts: &mut Vec<Inst>) -> Value {
         match self {
             Self::Invariant(v) => v,
             Self::Constant(byte) => {

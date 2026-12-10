@@ -70,6 +70,7 @@ mod switch_lut;
 pub mod vecload;
 pub mod fsched;
 pub mod idiom;
+pub mod loop_fill;
 pub mod sroa;
 pub mod tagphi;
 pub mod tagsplit;
@@ -171,6 +172,7 @@ pub const PASSES: &[Pass] = &[
     Pass { name: "slp", run: slp::run },
     Pass { name: "slp_pairs", run: slp::run_pairs },
     Pass { name: "loop_idiom", run: idiom::run },
+    Pass { name: "loop_fill", run: loop_fill::run },
     Pass { name: "pgo_switch_peel", run: pgo::peel_hot_switches },
     Pass { name: "switch_branches", run: idiom::switch_to_branches },
     Pass { name: "rotate", run: rotate::run },
@@ -310,7 +312,7 @@ impl Requirement {
             "coiv" => Self::ParamPair,
             // Loop-only passes: skipped immediately on acyclic functions.
             "deadloop" | "peel" | "licm" | "loop_loads" | "unroll" | "runroll" | "loop_vectorize" | "loop_unswitch"
-            | "loop_idiom" | "rotate" | "promote" | "bump" | "field_cursor" | "rewalk" | "modiv" => Self::Loop,
+            | "loop_idiom" | "loop_fill" | "rotate" | "promote" | "bump" | "field_cursor" | "rewalk" | "modiv" => Self::Loop,
             "heap2stack" => Self::HasAllocDealloc,
             "heapfwd" => Self::HasAllocMemOp,
             "memcpyopt" | "small_copy" => Self::HasMemOp,
@@ -448,7 +450,7 @@ pub fn pipeline_early(level: OptLevel) -> &'static [&'static str] {
             "compact",
         ],
         OptLevel::O2 | OptLevel::O3 => {
-            &["ro_args", "cfg_simplify", "sroa", "instcombine", "cse", "memcpyopt", "dse", "heap2stack", "eqprop", "dce", "deadloop", "peel", "tagphi", "tagsplit", "heapfwd", "jump_thread", "cfg_simplify", "rewalk", "instcombine", "cse", "dce", "cfg_simplify", "compact"]
+            &["ro_args", "cfg_simplify", "loop_fill", "sroa", "instcombine", "cse", "memcpyopt", "dse", "heap2stack", "eqprop", "dce", "deadloop", "peel", "tagphi", "tagsplit", "heapfwd", "jump_thread", "cfg_simplify", "rewalk", "instcombine", "cse", "dce", "cfg_simplify", "compact"]
         }
     }
 }
@@ -681,7 +683,7 @@ pub(crate) fn options() -> &'static Options {
                 enabled: !disabled.iter().any(|d| d == name),
                 vectorizer: VECTORIZERS.contains(&name),
                 shares_alias: alias::SHARING.contains(&name),
-                adds_memop: matches!(name, "loop_idiom" | "append_copy"),
+                adds_memop: matches!(name, "loop_idiom" | "loop_fill" | "append_copy"),
                 invalidates_flags: name == "instcombine",
                 may_drop_loop: matches!(name, "cfg_simplify" | "deadloop" | "unroll" | "loop_idiom" | "loop_vectorize" | "rewalk"),
                 idempotent: matches!(name, "dce" | "cfg_simplify" | "sroa" | "instcombine"),
