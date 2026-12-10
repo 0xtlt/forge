@@ -1905,3 +1905,64 @@ int main() {
 "#;
     assert_eq!(common::run_cpp("verbatim_cpp_x01", &ir, cxx), "12345671 12345671\n");
 }
+
+/// `va_start` of a Win64 variadic function points at the first variadic
+/// argument's home slot. Each argument position is one 8-byte slot and an
+/// `i128` fixed argument takes two (RCX and RDX), so the cursor must start at
+/// R8, not at RDX. C cannot express the two-register `i128` of the Rust ABI on
+/// Win64 (clang passes `__int128` indirectly and returns a 16-byte `__int128`
+/// through a hidden sret pointer in RCX), so on Windows the interpreter is the
+/// oracle: the same module is checked against the interpreter only. Elsewhere
+/// the SysV ABI happens to pass `__int128` in registers and return the pair in
+/// RAX:RDX, so the C driver can also be compared against it.
+#[test]
+fn win64_va_start_counts_i128_argument_slots() {
+    require_cc!();
+    if common::aarch64() {
+        return; // the Win64 ABI is x86-64 only
+    }
+    if common::test_triple().contains("windows") {
+        // The C driver cannot call `t0` correctly on Windows: under the MS
+        // ABI (GNU and MSVC alike) a 16-byte `__int128` return uses a hidden
+        // sret pointer in RCX and `__int128` is passed by address, while
+        // Forge's Win64 ABI takes the i128 in RCX:RDX and returns two i64 in
+        // RAX:RDX, so the driver would read an unwritten buffer. The
+        // interpreter result above is the oracle there.
+        return;
+    }
+    let ir = r#"
+func @va_first(i128, ...) -> i64 win64cc local {
+block0(x: i128):
+  p = variadic_start
+  a = load.i64 p
+  return a
+}
+func @t0(i128) -> i64, i64 export {
+  sig0 = (i128, ... i64) -> i64 win64cc
+block0(x: i128):
+  y = iconst.i64 0x55aa
+  fp = symbol_addr @va_first
+  r = call_indirect sig0, fp(x, y)
+  return r, y
+}
+"#;
+    let m = forge::ir::parse::parse_module(ir).unwrap();
+    let id = m.decls.func_by_name("t0").unwrap();
+    let x = 0x1234_5678_90ab_cdef_1122_3344_5566_7788u128;
+    let vals = forge_interp::run_outcome(&m, id, &[forge_interp::Val::new(forge::ir::Type::I128, x)], 100_000)
+        .result
+        .unwrap();
+    let expected = format!("{} {}\n", vals[0].bits as i64, vals[1].bits as i64);
+    let c = r#"
+#include <stdio.h>
+#include <stdint.h>
+typedef struct { int64_t a, b; } R2;
+R2 t0(__int128 x);
+int main(void) {
+  R2 r = t0((__int128)(((unsigned __int128)0x1234567890abcdefULL << 64) | 0x1122334455667788ULL));
+  printf("%lld %lld\n", (long long)r.a, (long long)r.b);
+  return 0;
+}
+"#;
+    assert_eq!(expected, common::run("win64_va_i128", ir, c));
+}

@@ -1349,8 +1349,12 @@ impl<'a> Lower<'a> {
         let f = self.f;
         let abi = classify(&f.sig, &[], self.c.win64)?;
         let win64 = crate::abi::uses_win64(&f.sig, self.c.win64);
-        if win64 && let Some(count) = f.sig.variadic_from {
-            for (i, &reg) in crate::abi::WIN_ARGS.iter().enumerate().skip(usize::from(count)) {
+        if win64 && f.sig.variadic_from.is_some() {
+            // The home area holds one 8-byte slot per argument position, and an
+            // i128 takes two: start at the first variadic position, not at the
+            // parameter index.
+            let (_, first) = crate::abi::variadic_home(&f.sig, self.c.win64)?;
+            for (i, &reg) in crate::abi::WIN_ARGS.iter().enumerate().skip(first as usize) {
                 self.emit(MInst::Store { op: StoreOp::Q64, rs: rr(reg), mem: AMode::InArg { off: 8 * i as i32 } });
             }
         }

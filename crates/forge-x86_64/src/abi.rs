@@ -165,6 +165,24 @@ pub fn classify(sig: &Signature, extra_tys: &[Type], windows: bool) -> Result<Ab
     Ok(info)
 }
 
+/// The Win64 home-space location of the first variadic argument of `sig`:
+/// `(byte offset, first home slot)`. Each argument position is one 8-byte
+/// slot and an `i128` takes two, so the positions are counted from the
+/// classified locations rather than from the parameter index. `sig`'s
+/// variadic marker must be at the end of its parameters.
+pub fn variadic_home(sig: &Signature, windows: bool) -> Result<(u32, u32), CodegenError> {
+    let abi = classify(sig, &[Type::I64], windows)?;
+    match abi.args.last() {
+        // A register argument is homed at its position among the four.
+        Some(&ArgLoc::Reg(p)) => {
+            let at = WIN_ARGS.iter().position(|&r| r == p).ok_or_else(|| CodegenError::Abi("invalid variadic function signature".into()))?;
+            Ok((8 * at as u32, at as u32))
+        }
+        Some(&ArgLoc::Stack(off)) => Ok((off, 4)),
+        _ => Err(CodegenError::Abi("invalid variadic function signature".into())),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -204,6 +222,20 @@ mod tests {
             &[ArgLoc::Reg(RCX), ArgLoc::Reg(xmm(1)), ArgLoc::Reg(R8), ArgLoc::Reg(xmm(3)), ArgLoc::Stack(32)]
         );
         assert_eq!(win_mixed.rets.as_slice(), &[ArgLoc::Reg(xmm(0))]);
+    }
+
+    #[test]
+    fn variadic_home_counts_argument_positions() {
+        let home = |tys: &[Type]| variadic_home(&Signature::new(tys, &[]), true).unwrap();
+        // One slot per fixed argument: the first variadic argument follows them.
+        assert_eq!(home(&[]), (0, 0));
+        assert_eq!(home(&[Type::I64, Type::F64]), (16, 2));
+        // An i128 takes two slots (RCX and RDX): the cursor starts in R8.
+        assert_eq!(home(&[Type::I128]), (16, 2));
+        // i128 at position 3: R9 and the first stack slot; the cursor is at 40.
+        assert_eq!(home(&[Type::I64, Type::I64, Type::I64, Type::I128]), (40, 4));
+        // Past the home space the cursor is the stack argument itself.
+        assert_eq!(home(&[Type::I64; 5]), (40, 4));
     }
 
     #[test]
