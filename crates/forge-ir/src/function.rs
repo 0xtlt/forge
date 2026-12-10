@@ -631,6 +631,7 @@ impl Function {
                 lst(normal.args, &mut f);
                 lst(unwind.args, &mut f)
             }
+            InstData::Lifetime { addr, .. } => f(*addr),
         }
     }
 
@@ -725,6 +726,7 @@ impl Function {
                 lst(pool, normal.args, &mut f);
                 lst(pool, unwind.args, &mut f)
             }
+            InstData::Lifetime { addr, .. } => *addr = f(*addr),
         }
     }
 

@@ -521,6 +521,16 @@ impl<'a> FunctionBuilder<'a> {
         self.ins(InstData::Fence { order }, &[]);
     }
 
+    /// Opens the lifetime of the stack object `addr` points into.
+    pub fn lifetime_start(&mut self, addr: Value) {
+        self.ins(InstData::Lifetime { addr, start: true }, &[]);
+    }
+
+    /// Closes the lifetime of the stack object `addr` points into.
+    pub fn lifetime_end(&mut self, addr: Value) {
+        self.ins(InstData::Lifetime { addr, start: false }, &[]);
+    }
+
     // ---------------------------------------------------------- terminators
 
     pub fn jump(&mut self, block: Block, args: &[Value]) {

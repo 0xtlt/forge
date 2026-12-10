@@ -8,7 +8,11 @@
 //!   stored to memory, compared with `icmp`, converted, returned, merged in a
 //!   `select` or block parameter with another origin, etc.) is treated as live
 //!   from its `StackAddr` through every reachable program point (including
-//!   around loops).
+//!   around loops), unless `lifetime_start`/`lifetime_end` markers (lowered
+//!   from MIR `StorageLive`/`StorageDead`) bound its lifetime: then it is live
+//!   only inside the marked ranges, exactly like a non-escaping slot. A slot
+//!   whose markers are malformed (an address use or memory access outside the
+//!   marked range, a nested start) keeps the conservative escaped treatment.
 //! * Non-escaping slots are tracked with exact forward reachability
 //!   (`touched_before`) intersected with backward liveness (`used_after`) over
 //!   the full CFG, respecting loop back-edges and unwind edges.
@@ -286,6 +290,9 @@ pub fn color_stack_slots(
     // Step 2: Inspect all uses to finalize `escaped` and record per-instruction
     // memory accesses for active slots.
     let mut inst_touches: Vec<SmallVec<[SlotTouch; 2]>> = Vec::new();
+    // Lifetime markers per instruction, aligned with `inst_touches`:
+    // `(active slot, start)`.
+    let mut inst_markers: Vec<SmallVec<[(u32, bool); 2]>> = Vec::new();
     let mut block_touch_range: Vec<(u32, u32)> = vec![(0, 0); f.blocks.len()];
     let mut block_invoking_idx: Vec<u32> = vec![u32::MAX; f.blocks.len()];
 
@@ -302,7 +309,14 @@ pub fn color_stack_slots(
                 block_invoking_idx[b.index()] = idx as u32;
             }
             let mut touches: SmallVec<[SlotTouch; 2]> = SmallVec::new();
+            let mut markers: SmallVec<[(u32, bool); 2]> = SmallVec::new();
             let d = *f.inst(inst);
+            if let InstData::Lifetime { addr, start } = d
+                && let Some(s) = orig_of(addr, &origin)
+                && slot_to_act[s as usize] != u32::MAX
+            {
+                markers.push((slot_to_act[s as usize], start));
+            }
             match d {
                 InstData::StackAddr { slot, .. } => {
                     // Tracked as an access only if the slot turns out to be
@@ -441,7 +455,8 @@ pub fn color_stack_slots(
                 | InstData::Binary { op: BinaryOp::Iadd | BinaryOp::Isub, .. }
                 | InstData::Select { .. }
                 | InstData::Jump { .. }
-                | InstData::Invoke { .. } => {}
+                | InstData::Invoke { .. }
+                | InstData::Lifetime { .. } => {}
                 InstData::Brif { cond, .. } => {
                     if let Some(s) = orig_of(cond, &origin) {
                         escaped[s as usize] = true;
@@ -461,6 +476,7 @@ pub fn color_stack_slots(
                 }
             }
             inst_touches.push(touches);
+            inst_markers.push(markers);
         }
         block_touch_range[b.index()] = (start, inst_touches.len() as u32);
     }
@@ -471,9 +487,171 @@ pub fn color_stack_slots(
     let set_bit = |bits: &mut [u64], a: usize| bits[a / 64] |= 1u64 << (a % 64);
     let has_bit = |bits: &[u64], a: usize| (bits[a / 64] >> (a % 64)) & 1 != 0;
 
+    // Step 2b: bound escaped slots by their lifetime markers. A slot is
+    // marker-bounded when its address escaped but every use of that address
+    // and every memory access lies inside a range opened by a start marker and
+    // closed by an end marker. Anything malformed keeps the conservative
+    // "escaped is live forever" treatment for that slot.
+    let mut marker_bounded = vec![false; nslots];
+    let mut mlive_in = vec![0u64; nb * w];
+    {
+        let mut has_start = vec![false; nslots];
+        let mut has_end = vec![false; nslots];
+        for markers in &inst_markers {
+            for &(ai, start) in markers {
+                let s = active_slots[ai as usize];
+                if start {
+                    has_start[s] = true;
+                } else {
+                    has_end[s] = true;
+                }
+            }
+        }
+        let mut cand = vec![false; nslots];
+        let mut any_cand = false;
+        for &s in &active_slots {
+            if escaped[s] && has_start[s] && has_end[s] {
+                cand[s] = true;
+                any_cand = true;
+            }
+        }
+        if any_cand {
+            // Forward dataflow: a start opens the range, an end closes it.
+            let mut mlive_out = vec![0u64; nb * w];
+            let mut settled = false;
+            for _ in 0..64 {
+                let mut changed = false;
+                for &b in order {
+                    let bi = b.index();
+                    for k in 0..w {
+                        let mut lin = 0u64;
+                        for &p in cfg.preds(b) {
+                            lin |= mlive_out[p.index() * w + k];
+                        }
+                        if lin != mlive_in[bi * w + k] {
+                            mlive_in[bi * w + k] = lin;
+                            changed = true;
+                        }
+                        let mut lout = lin;
+                        for markers in &inst_markers[block_touch_range[bi].0 as usize..block_touch_range[bi].1 as usize] {
+                            for &(ai, start) in markers {
+                                if !cand[active_slots[ai as usize]] {
+                                    continue;
+                                }
+                                if start {
+                                    lout |= 1u64 << (ai as usize % 64);
+                                } else {
+                                    lout &= !(1u64 << (ai as usize % 64));
+                                }
+                            }
+                        }
+                        if lout != mlive_out[bi * w + k] {
+                            mlive_out[bi * w + k] = lout;
+                            changed = true;
+                        }
+                    }
+                }
+                if !changed {
+                    settled = true;
+                    break;
+                }
+            }
+            if settled {
+                let mut reachable = vec![false; nb];
+                if let Some(entry) = f.entry_block() {
+                    let mut stack = vec![entry];
+                    reachable[entry.index()] = true;
+                    while let Some(b) = stack.pop() {
+                        for &s in cfg.succs(b) {
+                            if !reachable[s.index()] {
+                                reachable[s.index()] = true;
+                                stack.push(s);
+                            }
+                        }
+                    }
+                }
+                let mut bad = vec![false; nslots];
+                let mut live = vec![0u64; w];
+                for &b in order {
+                    let bi = b.index();
+                    if !reachable[bi] {
+                        continue;
+                    }
+                    live.copy_from_slice(&mlive_in[bi * w..(bi + 1) * w]);
+                    for (rel, &inst) in f.block_insts(b).iter().enumerate() {
+                        for &(ai, start) in &inst_markers[block_touch_range[bi].0 as usize + rel] {
+                            let s = active_slots[ai as usize];
+                            if !cand[s] {
+                                continue;
+                            }
+                            if start {
+                                if has_bit(&live, ai as usize) {
+                                    bad[s] = true;
+                                }
+                                set_bit(&mut live, ai as usize);
+                            } else {
+                                live[ai as usize / 64] &= !(1u64 << (ai as usize % 64));
+                            }
+                        }
+                        for t in &inst_touches[block_touch_range[bi].0 as usize + rel] {
+                            let s = t.slot as usize;
+                            if cand[s] && (t.read || t.write) && !has_bit(&live, slot_to_act[s] as usize) {
+                                bad[s] = true;
+                            }
+                        }
+                        if !matches!(*f.inst(inst), InstData::Lifetime { .. }) {
+                            f.for_each_arg(inst, |v| {
+                                if let Some(o) = orig_of(v, &origin) {
+                                    let s = o as usize;
+                                    if cand[s] && !has_bit(&live, slot_to_act[s] as usize) {
+                                        bad[s] = true;
+                                    }
+                                }
+                            });
+                        }
+                    }
+                }
+                for s in 0..nslots {
+                    marker_bounded[s] = cand[s] && !bad[s];
+                }
+            }
+        }
+    }
+
+    // A marker-bounded slot's address may still be captured (call argument,
+    // store); give every instruction that uses it an explicit read+write
+    // touch so it conflicts with whatever is live there instead of pinning
+    // the slot live for the rest of the function.
+    for &b in order {
+        let ts = block_touch_range[b.index()].0 as usize;
+        for (rel, &inst) in f.block_insts(b).iter().enumerate() {
+            let mut extra: SmallVec<[u32; 2]> = SmallVec::new();
+            f.for_each_arg(inst, |v| {
+                if let Some(o) = orig_of(v, &origin)
+                    && marker_bounded[o as usize]
+                    && !extra.contains(&o)
+                {
+                    extra.push(o);
+                }
+            });
+            for s in extra {
+                inst_touches[ts + rel].push(SlotTouch {
+                    slot: s,
+                    read: true,
+                    write: true,
+                    full_kill: false,
+                    write_range: None,
+                });
+            }
+        }
+    }
+
     let mut escaped_mask = vec![0u64; w];
+    let mut bounded_mask = vec![0u64; w];
     for (ai, &s) in active_slots.iter().enumerate() {
-        if escaped[s] {
+        if marker_bounded[s] {
+            set_bit(&mut bounded_mask, ai);
+        } else if escaped[s] {
             set_bit(&mut escaped_mask, ai);
         }
     }
@@ -505,12 +683,17 @@ pub fn color_stack_slots(
 
         for (rel, touches) in inst_touches[ts as usize..te as usize].iter().enumerate() {
             let before_invoke = (rel as u32) < inv_idx;
+            for &(ai, _) in &inst_markers[ts as usize + rel] {
+                if marker_bounded[active_slots[ai as usize]] {
+                    set_bit(fk, ai as usize);
+                }
+            }
             for t in touches {
                 let ai = slot_to_act[t.slot as usize] as usize;
                 if ai == u32::MAX as usize {
                     continue;
                 }
-                let is_esc = escaped[t.slot as usize];
+                let is_esc = escaped[t.slot as usize] && !marker_bounded[t.slot as usize];
                 if is_esc {
                     // Escaped slot starts being live at StackAddr or any access.
                     set_bit(tg, ai);
@@ -634,6 +817,8 @@ pub fn color_stack_slots(
     let mut live_read = vec![0u64; w];
     let mut live_now = vec![0u64; w];
     let mut cur_touched = vec![0u64; w];
+    let mut cur_mlive = vec![0u64; w];
+    let mut mlive_after: Vec<u64> = Vec::new();
 
     for &b in order {
         let bi = b.index();
@@ -646,15 +831,26 @@ pub fn color_stack_slots(
         // Record `touched_before[rel]` for each instruction in `b` (forward pass).
         fwd_state.clear();
         fwd_state.reserve(ninst * w);
+        mlive_after.clear();
+        mlive_after.reserve(ninst * w);
         cur_touched.copy_from_slice(&touched_in[bi * w..(bi + 1) * w]);
-        for touches in &inst_touches[ts as usize..te as usize] {
+        cur_mlive.copy_from_slice(&mlive_in[bi * w..(bi + 1) * w]);
+        for (rel, touches) in inst_touches[ts as usize..te as usize].iter().enumerate() {
             fwd_state.extend_from_slice(&cur_touched);
+            for &(ai, start) in &inst_markers[ts as usize + rel] {
+                if start {
+                    set_bit(&mut cur_mlive, ai as usize);
+                } else {
+                    cur_mlive[ai as usize / 64] &= !(1u64 << (ai as usize % 64));
+                }
+            }
+            mlive_after.extend_from_slice(&cur_mlive);
             for t in touches {
                 let ai = slot_to_act[t.slot as usize] as usize;
                 if ai == u32::MAX as usize {
                     continue;
                 }
-                if escaped[t.slot as usize] || t.read || t.write {
+                if (escaped[t.slot as usize] && !marker_bounded[t.slot as usize]) || t.read || t.write {
                     set_bit(&mut cur_touched, ai);
                 }
             }
@@ -672,14 +868,28 @@ pub fn color_stack_slots(
 
         for rel in (0..ninst).rev() {
             let touches = &inst_touches[ts as usize + rel];
-            if touches.is_empty() {
+            let markers = &inst_markers[ts as usize + rel];
+            if touches.is_empty() && markers.is_empty() {
                 continue;
             }
             let tb = &fwd_state[rel * w..(rel + 1) * w];
+            let ml = &mlive_after[rel * w..(rel + 1) * w];
             for k in 0..w {
                 // Live right AFTER this instruction (for escaped slots, once
-                // touched before or at this instruction, always live).
-                live_now[k] = (tb[k] & live_read[k]) | (tb[k] & escaped_mask[k]);
+                // touched before or at this instruction, always live, unless
+                // their lifetime markers bound them).
+                live_now[k] = (tb[k] & live_read[k]) | (tb[k] & escaped_mask[k]) | (ml[k] & bounded_mask[k]);
+            }
+            // A start makes the slot live: it conflicts with everything live
+            // right after it.
+            for &(ai, start) in markers {
+                if !start || !marker_bounded[active_slots[ai as usize]] {
+                    continue;
+                }
+                let ai = ai as usize;
+                for k in 0..w {
+                    interfere[ai * w + k] |= live_now[k];
+                }
             }
 
             // Collect active slots touched by this instruction.
@@ -689,7 +899,7 @@ pub fn color_stack_slots(
                 if ai == u32::MAX as usize {
                     continue;
                 }
-                let is_esc = escaped[t.slot as usize];
+                let is_esc = escaped[t.slot as usize] && !marker_bounded[t.slot as usize];
                 if !is_esc && !t.read && !t.write {
                     continue;
                 }
@@ -735,6 +945,14 @@ pub fn color_stack_slots(
                 }
                 if t.read {
                     set_bit(&mut live_read, ai);
+                }
+            }
+            // Both markers end the backward lifetime: reads after a range must
+            // not make the slot live before it.
+            for &(ai, _) in markers {
+                if marker_bounded[active_slots[ai as usize]] {
+                    let ai = ai as usize;
+                    live_read[ai / 64] &= !(1u64 << (ai % 64));
                 }
             }
         }
@@ -1261,5 +1479,275 @@ mod tests {
 
         let c = color_stack_slots(&f, &make_decls(), None, &[8, 8], &[8, 8]);
         assert_ne!(c.group_of[0], c.group_of[1]);
+    }
+    use forge_interp::{Interpreter, Val};
+    use forge_ir::parse::parse_module;
+
+    /// Interprets the function `name` of `m`. Each imported function is served
+    /// by a host that fills the eight bytes at its first pointer argument with
+    /// a pattern derived from a per-import call counter, so bytes left behind
+    /// by a wrongly shared slot change the result.
+    fn run_hosts(m: &Module, name: &str, args: &[Val]) -> Vec<Val> {
+        let mut it = Interpreter::new(m);
+        for d in &m.decls.funcs {
+            if d.linkage != Linkage::Import {
+                continue;
+            }
+            let import = d.name.clone();
+            let mut calls = 0u64;
+            it.register_host(&import, move |mem, args| {
+                calls += 1;
+                if let Some(&p) = args.first() {
+                    let addr = p.as_u64();
+                    if let Ok(bytes) = mem.slice_mut(addr, 8) {
+                        for (i, byte) in bytes.iter_mut().enumerate() {
+                            *byte = (calls.wrapping_mul(37).wrapping_add(i as u64 * 11)) as u8;
+                        }
+                    }
+                }
+                Ok(vec![])
+            });
+        }
+        it.call(name, args).unwrap_or_else(|e| panic!("{e:?}"))
+    }
+
+    /// Colors the parsed function `name` and checks with the interpreter that
+    /// rewriting every stack address to its group's representative slot does
+    /// not change the result: a color group must never be observable.
+    fn check_coloring_sound(m: &Module, name: &str, args: &[Val]) -> SlotColoring {
+        let f = m.defined_funcs().find(|(_, f)| f.name == name).map(|(_, f)| f.clone()).unwrap();
+        let sizes: Vec<u32> = f.slots.iter().map(|s| s.size).collect();
+        let aligns: Vec<u32> = f.slots.iter().map(|s| s.align).collect();
+        let c = color_stack_slots(&f, &m.decls, None, &sizes, &aligns);
+
+        let want = run_hosts(m, name, args);
+
+        let mut aliased = m.clone();
+        let id = aliased.decls.func_by_name(name).unwrap();
+        let mut g = aliased.bodies[id.index()].take().unwrap();
+        let mut rep = vec![u32::MAX; c.groups.len()];
+        for (s, &group) in c.group_of.iter().enumerate() {
+            let gi = group as usize;
+            if rep[gi] == u32::MAX || (s as u32) < rep[gi] {
+                rep[gi] = s as u32;
+            }
+        }
+        for gi in 0..c.groups.len() {
+            let r = rep[gi] as usize;
+            g.slots[r].size = c.groups[gi].0;
+            g.slots[r].align = c.groups[gi].1;
+        }
+        let slot_rep: Vec<usize> = (0..g.slots.len()).map(|s| rep[c.group_of[s] as usize] as usize).collect();
+        for d in &mut g.insts {
+            if let InstData::StackAddr { slot, .. } = d {
+                *slot = StackSlot::new(slot_rep[slot.index()]);
+            }
+        }
+        aliased.bodies[id.index()] = Some(g);
+        assert_eq!(want, run_hosts(&aliased, name, args), "slot coloring changed the interpreted result");
+        c
+    }
+
+    #[test]
+    fn marked_escaped_slots_with_disjoint_ranges_share() {
+        let src = r#"
+decl @use_buf(i64) import
+func @two_ranges() -> i64 export {
+  ss0 = slot 8 align 8
+  ss1 = slot 8 align 8
+block0:
+  v0 = stack_addr ss0
+  lifetime_start v0
+  call @use_buf(v0)
+  v1 = load.i64 v0
+  lifetime_end v0
+  v2 = stack_addr ss1
+  lifetime_start v2
+  call @use_buf(v2)
+  v3 = load.i64 v2
+  lifetime_end v2
+  v4 = iadd v1, v3
+  return v4
+}
+"#;
+        let m = parse_module(src).unwrap();
+        let c = check_coloring_sound(&m, "two_ranges", &[]);
+        assert_eq!(c.groups.len(), 1, "disjoint marked ranges must share one group");
+        assert_eq!(c.group_of[0], c.group_of[1]);
+    }
+
+    #[test]
+    fn issue_189_sequential_4096_byte_buffers_share_one_group() {
+        // The repro from #189: two sequential `[u8; 4096]` buffers whose
+        // pointers are passed to an external function reserve 8192 bytes
+        // without lifetime markers and 4096 with them.
+        let src = r#"
+decl @use_buf(i64) import
+func @sequential_buffers() -> i64 export {
+  ss0 = slot 4096 align 16
+  ss1 = slot 4096 align 16
+block0:
+  v0 = stack_addr ss0
+  lifetime_start v0
+  call @use_buf(v0)
+  v1 = load.i64 v0
+  lifetime_end v0
+  v2 = stack_addr ss1
+  lifetime_start v2
+  call @use_buf(v2)
+  v3 = load.i64 v2
+  lifetime_end v2
+  v4 = iadd v1, v3
+  return v4
+}
+"#;
+        let m = parse_module(src).unwrap();
+        let c = check_coloring_sound(&m, "sequential_buffers", &[]);
+        assert_eq!(c.groups, vec![(4096, 16)], "both buffers must share one 4096-byte group");
+    }
+
+    #[test]
+    fn marked_escaped_slots_with_overlapping_ranges_do_not_share() {
+        let src = r#"
+decl @use_buf(i64) import
+func @overlap() -> i64 export {
+  ss0 = slot 8 align 8
+  ss1 = slot 8 align 8
+block0:
+  v0 = stack_addr ss0
+  lifetime_start v0
+  call @use_buf(v0)
+  v2 = stack_addr ss1
+  lifetime_start v2
+  call @use_buf(v2)
+  v1 = load.i64 v0
+  v3 = load.i64 v2
+  lifetime_end v0
+  lifetime_end v2
+  v4 = iadd v1, v3
+  return v4
+}
+"#;
+        let m = parse_module(src).unwrap();
+        let c = check_coloring_sound(&m, "overlap", &[]);
+        assert_eq!(c.groups.len(), 2, "overlapping marked ranges must not share");
+        assert_ne!(c.group_of[0], c.group_of[1]);
+    }
+
+    #[test]
+    fn marked_loop_carried_slot_does_not_share_with_loop_local() {
+        let src = r#"
+decl @use_buf(i64) import
+func @loop_marked(i64) -> i64 export {
+  ss0 = slot 8 align 8
+  ss1 = slot 8 align 8
+block0(v0: i64):
+  p0 = stack_addr ss0
+  lifetime_start p0
+  zero = iconst.i64 0
+  store zero, p0
+  jump block1(v0)
+block1(v1: i64):
+  p1 = stack_addr ss1
+  lifetime_start p1
+  store v1, p1
+  t = load.i64 p1
+  lifetime_end p1
+  acc = load.i64 p0
+  next = iadd acc, t
+  store next, p0
+  one = iconst.i64 1
+  i2 = isub v1, one
+  cond = icmp ugt i2, zero
+  brif cond, block1(i2), block2
+block2:
+  res = load.i64 p0
+  lifetime_end p0
+  return res
+}
+"#;
+        let m = parse_module(src).unwrap();
+        let c = check_coloring_sound(&m, "loop_marked", &[Val::i64(5)]);
+        assert_eq!(c.groups.len(), 2, "a loop-carried marked slot must not share with a loop-local one");
+        assert_ne!(c.group_of[0], c.group_of[1]);
+    }
+
+    #[test]
+    fn access_outside_marked_range_keeps_escaped_treatment() {
+        let src = r#"
+decl @use_buf(i64) import
+func @outside() -> i64 export {
+  ss0 = slot 8 align 8
+  ss1 = slot 8 align 8
+block0:
+  v0 = stack_addr ss0
+  lifetime_start v0
+  call @use_buf(v0)
+  lifetime_end v0
+  call @use_buf(v0)
+  v1 = load.i64 v0
+  v2 = stack_addr ss1
+  lifetime_start v2
+  call @use_buf(v2)
+  v3 = load.i64 v2
+  lifetime_end v2
+  v4 = iadd v1, v3
+  return v4
+}
+"#;
+        let m = parse_module(src).unwrap();
+        let c = check_coloring_sound(&m, "outside", &[]);
+        assert_eq!(c.groups.len(), 2, "a use outside the marked range must keep the slot live forever");
+        assert_ne!(c.group_of[0], c.group_of[1]);
+    }
+
+    #[test]
+    fn marked_escaped_slot_shares_with_non_escaped_slot() {
+        let src = r#"
+decl @use_buf(i64) import
+func @mixed() -> i64 export {
+  ss0 = slot 8 align 8
+  ss1 = slot 8 align 8
+block0:
+  v0 = stack_addr ss0
+  lifetime_start v0
+  call @use_buf(v0)
+  v1 = load.i64 v0
+  lifetime_end v0
+  v2 = stack_addr ss1
+  c = iconst.i64 5
+  store c, v2
+  v3 = load.i64 v2
+  v4 = iadd v1, v3
+  return v4
+}
+"#;
+        let m = parse_module(src).unwrap();
+        let c = check_coloring_sound(&m, "mixed", &[]);
+        assert_eq!(c.groups.len(), 1);
+    }
+
+    #[test]
+    fn marked_slot_without_end_marker_does_not_share() {
+        let src = r#"
+decl @use_buf(i64) import
+func @open_ended() -> i64 export {
+  ss0 = slot 8 align 8
+  ss1 = slot 8 align 8
+block0:
+  v0 = stack_addr ss0
+  lifetime_start v0
+  call @use_buf(v0)
+  v1 = load.i64 v0
+  v2 = stack_addr ss1
+  call @use_buf(v2)
+  v3 = load.i64 v2
+  v4 = iadd v1, v3
+  return v4
+}
+"#;
+        let m = parse_module(src).unwrap();
+        let c = check_coloring_sound(&m, "open_ended", &[]);
+        assert_eq!(c.groups.len(), 2);
     }
 }

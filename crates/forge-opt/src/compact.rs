@@ -330,7 +330,7 @@ fn remap_fixed(d: &mut InstData, mv: impl Fn(Value) -> Value) {
             args[0] = mv(args[0]);
             args[1] = mv(args[1]);
         }
-        InstData::Load { addr, .. } | InstData::AtomicLoad { addr, .. } => *addr = mv(*addr),
+        InstData::Load { addr, .. } | InstData::AtomicLoad { addr, .. } | InstData::Lifetime { addr, .. } => *addr = mv(*addr),
         InstData::Store { value, addr, .. } | InstData::AtomicStore { value, addr, .. } => {
             *value = mv(*value);
             *addr = mv(*addr);

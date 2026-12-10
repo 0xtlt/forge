@@ -1175,6 +1175,7 @@ impl<'a> TaintWalk<'a> {
             | InstData::TlsAddr { .. }
             | InstData::VariadicStart
             | InstData::Fence { .. }
+            | InstData::Lifetime { .. }
             | InstData::Trap { .. }
             | InstData::Return { .. } => {}
             InstData::Icmp { cc, args: [x, y] } => {

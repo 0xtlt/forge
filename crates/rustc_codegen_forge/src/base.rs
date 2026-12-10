@@ -1522,9 +1522,19 @@ fn codegen_stmt<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, stmt: &Statement<'tcx>)
             let lval = codegen_place(fx, to_place_and_rval.0);
             codegen_rvalue(fx, lval, &to_place_and_rval.1);
         }
-        StatementKind::StorageLive(_)
-        | StatementKind::StorageDead(_)
-        | StatementKind::ConstEvalCounter
+        StatementKind::StorageLive(local) => {
+            let place = fx.get_local_place(*local);
+            if let Some(addr) = place.stack_addr(fx) {
+                fx.bcx.lifetime_start(addr);
+            }
+        }
+        StatementKind::StorageDead(local) => {
+            let place = fx.get_local_place(*local);
+            if let Some(addr) = place.stack_addr(fx) {
+                fx.bcx.lifetime_end(addr);
+            }
+        }
+        StatementKind::ConstEvalCounter
         | StatementKind::Nop
         | StatementKind::FakeRead(..)
         | StatementKind::PlaceMention(..)

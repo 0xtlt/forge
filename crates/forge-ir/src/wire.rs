@@ -1080,6 +1080,11 @@ fn enc_inst(w: &mut Writer<'_>, inst: &InstData) {
             w.bool(hi);
             w.varu32(arg.0);
         }
+        InstData::Lifetime { addr, start } => {
+            w.u8(43);
+            w.varu32(addr.0);
+            w.bool(start);
+        }
     }
 }
 
@@ -1146,6 +1151,7 @@ fn dec_inst(r: &mut Reader<'_>) -> io::Result<InstData> {
         40 => InstData::Invoke { normal: dec_block_call(r)?, unwind: dec_block_call(r)?, catch: r.bool()? },
         41 => InstData::VConcat { args: [Value(r.varu32()?), Value(r.varu32()?)] },
         42 => InstData::VHalf { hi: r.bool()?, arg: Value(r.varu32()?) },
+        43 => InstData::Lifetime { addr: Value(r.varu32()?), start: r.bool()? },
         _ => return Err(invalid()),
     })
 }

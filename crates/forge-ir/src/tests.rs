@@ -849,6 +849,52 @@ fn stack_protector_mode_roundtrips_through_text_and_wire() {
 }
 
 #[test]
+fn lifetime_markers_roundtrip_through_text_and_wire() {
+    let src = "\
+func @f() -> i64 export {
+  ss0 = slot 8 align 8
+block0:
+  v0 = stack_addr ss0
+  lifetime_start v0
+  v1 = iconst.i64 7
+  store v1, v0
+  v2 = load.i64 v0
+  lifetime_end v0
+  return v2
+}
+";
+    let m = parse_module(src).unwrap();
+    verify_module(&m).unwrap();
+    let f = m.bodies[0].as_ref().unwrap();
+    let markers: Vec<InstData> = f.insts.iter().filter(|d| matches!(d, InstData::Lifetime { .. })).copied().collect();
+    assert_eq!(markers.len(), 2);
+    assert!(matches!(markers[0], InstData::Lifetime { start: true, .. }));
+    assert!(matches!(markers[1], InstData::Lifetime { start: false, .. }));
+
+    // Text.
+    let text = module_to_string(&m);
+    assert!(text.contains("lifetime_start"));
+    assert!(text.contains("lifetime_end"));
+    let again = parse_module(&text).unwrap();
+    verify_module(&again).unwrap();
+    assert_eq!(module_to_string(&again), text);
+
+    // Wire.
+    let payload = crate::sidecar::encode_wire_module(&m).unwrap();
+    let decoded = crate::sidecar::decode_wire_module(&payload).unwrap();
+    let g = decoded.bodies[0].as_ref().unwrap();
+    assert_eq!(g.insts.iter().filter(|d| matches!(d, InstData::Lifetime { .. })).count(), 2);
+}
+
+#[test]
+fn lifetime_marker_requires_a_pointer_address() {
+    let src = "func @f() export {\nblock0:\n  v0 = iconst.i32 1\n  lifetime_start v0\n  return\n}\n";
+    let m = parse_module(src).unwrap();
+    let err = verify_module(&m).unwrap_err();
+    assert!(err.msg.contains("lifetime marker address"), "{err}");
+}
+
+#[test]
 fn win64_call_conv_round_trips_through_text_and_wire() {
     let mut sig = Signature::new(&[Type::I64], &[Type::I32]);
     sig.call_conv = CallConv::Win64;

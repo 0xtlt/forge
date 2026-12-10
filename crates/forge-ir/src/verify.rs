@@ -482,6 +482,7 @@ pub fn verify_function(f: &Function, decls: Option<&ModuleDecls>) -> Result<(), 
                         None
                     }
                 }
+                InstData::Lifetime { addr, .. } => (t(addr) != ptr_ty).then(|| "lifetime marker address must be a pointer".into()),
                 InstData::SymbolAddr { .. } => (res(0) != ptr_ty).then(|| "symbol_addr result must be a pointer".into()),
                 InstData::TlsAddr { .. } => (res(0) != ptr_ty).then(|| "tls_addr result must be a pointer".into()),
                 InstData::MemOp { kind, args } => {
@@ -742,7 +743,8 @@ fn result_mismatch(f: &Function, inst: Inst, ptr_ty: Type) -> Option<String> {
         | InstData::Switch { .. }
         | InstData::Return { .. }
         | InstData::Trap { .. }
-        | InstData::Invoke { .. } => &[],
+        | InstData::Invoke { .. }
+        | InstData::Lifetime { .. } => &[],
     };
     let n = f.num_results(inst);
     if n != expected.len() {

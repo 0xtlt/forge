@@ -870,7 +870,7 @@ impl Legalizer<'_> {
             | InstData::SymbolAddr { .. }
             | InstData::TlsAddr { .. }
             | InstData::Fence { .. } => {}
-            InstData::Unary { arg, .. } => m(arg),
+            InstData::Unary { arg, .. } | InstData::Lifetime { addr: arg, .. } => m(arg),
             InstData::Binary { args, .. }
             | InstData::Overflow { args, .. }
             | InstData::Icmp { args, .. }

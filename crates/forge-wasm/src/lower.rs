@@ -3253,6 +3253,8 @@ impl<'a> LowerCx<'a> {
             InstData::Fence { .. } => {
                 // Single-threaded wasm32: memory fence is a no-op.
             }
+            // Stack-slot lifetime markers have no runtime effect.
+            InstData::Lifetime { .. } => {}
             InstData::LandingPad => {
                 let res = self.slot(self.func.first_result(inst));
                 self.emit_i32_const(0);

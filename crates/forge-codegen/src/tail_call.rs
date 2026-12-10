@@ -123,6 +123,7 @@ pub fn stack_addr_escapes_to_tail_call(
                     | InstData::SymbolAddr { .. }
                     | InstData::TlsAddr { .. }
                     | InstData::Fence { .. }
+                    | InstData::Lifetime { .. }
                     | InstData::LandingPad
                     | InstData::Trap { .. }
                     | InstData::Load { .. }

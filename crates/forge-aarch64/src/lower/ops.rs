@@ -253,6 +253,8 @@ impl<'a> Lower<'a> {
                 AtomicOrdering::Acquire => self.emit(MInst::Fence { ld: true }),
                 _ => self.emit(MInst::Fence { ld: false }),
             },
+            // Stack-slot lifetime markers have no machine-level effect.
+            InstData::Lifetime { .. } => {}
             InstData::Vconst { .. }
             | InstData::Splat { .. }
             | InstData::ExtractLane { .. }

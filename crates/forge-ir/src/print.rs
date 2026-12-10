@@ -547,6 +547,9 @@ pub fn write_inst(out: &mut String, f: &Function, decls: Option<&ModuleDecls>, i
             out.push_str(if catch { ", catch " } else { ", unwind " });
             write_bc(out, f, unwind)
         }
+        InstData::Lifetime { addr, start } => {
+            write!(out, "{} {}", if start { "lifetime_start" } else { "lifetime_end" }, r(addr))
+        }
     }
 }
 

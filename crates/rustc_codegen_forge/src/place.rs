@@ -323,6 +323,18 @@ impl<'tcx> CPlace<'tcx> {
         CPlace { inner: CPlaceInner::VarPair(va, vb), layout }
     }
 
+    /// The address of this place when it is backed by a plain stack slot
+    /// (no unsized metadata, no offset indirection).
+    pub fn stack_addr(self, fx: &mut FunctionCx<'_, '_, 'tcx>) -> Option<Value> {
+        match self.inner {
+            CPlaceInner::Addr(ptr, None) => match ptr.base {
+                PointerBase::Stack(_) => Some(ptr.get_addr(fx)),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
     pub fn for_ptr(ptr: Pointer, layout: TyAndLayout<'tcx>) -> Self {
         CPlace { inner: CPlaceInner::Addr(ptr, None), layout }
     }

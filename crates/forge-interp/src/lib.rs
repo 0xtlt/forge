@@ -802,6 +802,7 @@ impl<'m> Interpreter<'m> {
                         set!(0, old)
                     }
                     InstData::Fence { .. } => {}
+                    InstData::Lifetime { .. } => {}
                     InstData::Jump { dest } => {
                         next = Some(self.take_edge(f, &dest, &mut regs, &mut tmp));
                     }

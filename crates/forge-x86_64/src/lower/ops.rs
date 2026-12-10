@@ -233,6 +233,8 @@ impl<'a> Lower<'a> {
                     self.emit(MInst::Mfence);
                 }
             }
+            // Stack-slot lifetime markers have no machine-level effect.
+            InstData::Lifetime { .. } => {}
             InstData::Vconst { .. }
             | InstData::Splat { .. }
             | InstData::ExtractLane { .. }

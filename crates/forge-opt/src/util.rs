@@ -1024,7 +1024,7 @@ pub fn resolve_args(f: &mut Function, inst: Inst) {
             r(a);
             r(b);
         }
-        InstData::Load { addr, .. } | InstData::AtomicLoad { addr, .. } => r(addr),
+        InstData::Load { addr, .. } | InstData::AtomicLoad { addr, .. } | InstData::Lifetime { addr, .. } => r(addr),
         InstData::Store { value, addr, .. } | InstData::AtomicStore { value, addr, .. } => {
             r(value);
             r(addr);
@@ -1122,7 +1122,7 @@ pub fn resolve_args_bloom(f: &mut Function, inst: Inst, bloom: u64) {
             r(a);
             r(b);
         }
-        InstData::Load { addr, .. } | InstData::AtomicLoad { addr, .. } => r(addr),
+        InstData::Load { addr, .. } | InstData::AtomicLoad { addr, .. } | InstData::Lifetime { addr, .. } => r(addr),
         InstData::Store { value, addr, .. } | InstData::AtomicStore { value, addr, .. } => {
             r(value);
             r(addr);

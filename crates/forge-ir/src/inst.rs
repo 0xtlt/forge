@@ -810,6 +810,13 @@ pub enum InstData {
     /// search phase (`catch_unwind`); otherwise it is a cleanup, which must
     /// end by resuming the unwind.
     Invoke { normal: BlockCall, unwind: BlockCall, catch: bool },
+
+    /// Stack-slot lifetime marker lowered from MIR `StorageLive`/`StorageDead`
+    /// (or an inliner slot bracket): `start` opens the lifetime of the stack
+    /// object `addr` points into, else it closes it. Has no runtime effect and
+    /// no results; the stack-slot coloring uses it to bound the lifetime of
+    /// slots whose address escapes, and the backends drop it.
+    Lifetime { addr: Value, start: bool },
 }
 
 impl InstData {
@@ -963,6 +970,7 @@ impl InstData {
             InstData::Return { .. } => "return",
             InstData::Trap { .. } => "trap",
             InstData::Invoke { .. } => "invoke",
+            InstData::Lifetime { start, .. } => if *start { "lifetime_start" } else { "lifetime_end" },
         }
     }
 }

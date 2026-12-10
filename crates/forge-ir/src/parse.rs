@@ -1431,6 +1431,11 @@ fn parse_inst<'a>(p: &mut P<'a>, f: &mut Function, cx: &mut FnCtx<'a>, decls: &M
             let code = if p.at_eol() { 0 } else { p.integer("trap code")? };
             f.make_inst(InstData::Trap { code: TrapCode(code) }, &[])
         }
+        "lifetime_start" | "lifetime_end" => {
+            let start = base == "lifetime_start";
+            let addr = val!();
+            f.make_inst(InstData::Lifetime { addr, start }, &[])
+        }
         _ => {
             if let Some(&op) = UnaryOp::ALL.iter().find(|o| o.name() == base) {
                 let ty = suffix_ty(p)?;
