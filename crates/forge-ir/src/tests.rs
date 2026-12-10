@@ -704,9 +704,10 @@ fn wasm_simd_survives_text_wire_merge_and_cache_keys() {
     assert!(scalar.decls.wasm_features.is_empty());
     let payload = crate::sidecar::encode_wire_module(&scalar).unwrap();
     assert!(!crate::sidecar::decode_wire_module(&payload).unwrap().decls.wasm_simd());
-    // The crate being compiled (first) decides for the link step.
+    // A merged module (the link step) has the features of all its inputs.
     assert!(crate::try_merge_modules(vec![m.clone(), scalar.clone()]).unwrap().decls.wasm_simd());
-    assert!(!crate::try_merge_modules(vec![scalar.clone(), m.clone()]).unwrap().decls.wasm_simd());
+    assert!(crate::try_merge_modules(vec![scalar.clone(), m.clone()]).unwrap().decls.wasm_simd());
+    assert!(!crate::try_merge_modules(vec![scalar.clone(), scalar.clone()]).unwrap().decls.wasm_simd());
     // `+simd128` and `-simd128` modules never share cached results.
     let digest = |m: &crate::Module| crate::body_cache::module_digest(m, "k").unwrap();
     assert_ne!(digest(&m), digest(&scalar));
@@ -740,9 +741,16 @@ fn wasm_features_survive_text_wire_merge_and_cache_keys() {
         // Wire (`forge-lto 7`).
         let payload = crate::sidecar::encode_wire_module(&m).unwrap();
         assert_eq!(crate::sidecar::decode_wire_module(&payload).unwrap().decls.wasm_features, features);
-        // The crate being compiled (first) decides for the link step.
-        assert_eq!(crate::try_merge_modules(vec![m.clone(), scalar.clone()]).unwrap().decls.wasm_features, features);
-        assert!(crate::try_merge_modules(vec![scalar.clone(), m.clone()]).unwrap().decls.wasm_features.is_empty());
+        // A merged module has the features of all its inputs, in whatever
+        // order they come: the link step must not drop `atomics` because
+        // the crate being compiled (first) does not use it.
+        for mods in [vec![m.clone(), scalar.clone()], vec![scalar.clone(), m.clone()], vec![scalar.clone(), m.clone(), scalar.clone()]] {
+            assert_eq!(crate::try_merge_modules(mods).unwrap().decls.wasm_features, features);
+        }
+        let other = WasmFeatures::from_bits(!bits & 0x1F).unwrap();
+        let mut rest = scalar.clone();
+        rest.decls.wasm_features = other;
+        assert_eq!(crate::try_merge_modules(vec![m.clone(), rest]).unwrap().decls.wasm_features, features | other);
         // Modules of different feature sets never share cached results.
         assert!(digests.insert(digest(&m)), "{features:?} shares a digest");
 

@@ -19,6 +19,17 @@ pub enum WasmIntrinsicKind {
     /// `memory.grow` of memory 0: `(i32) -> i32`, the size before in pages
     /// or -1 (`core::arch::wasm32::memory_grow`).
     MemoryGrow,
+    /// `memory.atomic.wait32`: `(addr: i32, expected: i32, timeout_ns: i64)
+    /// -> i32`, 0 woken, 1 not equal, 2 timed out
+    /// (`core::arch::wasm32::memory_atomic_wait32`). Needs the `atomics`
+    /// feature; traps on an unshared memory.
+    MemoryAtomicWait32,
+    /// `memory.atomic.wait64`: `(addr: i32, expected: i64, timeout_ns: i64)
+    /// -> i32` (`core::arch::wasm32::memory_atomic_wait64`).
+    MemoryAtomicWait64,
+    /// `memory.atomic.notify`: `(addr: i32, count: i32) -> i32`, the number
+    /// of waiters woken (`core::arch::wasm32::memory_atomic_notify`).
+    MemoryAtomicNotify,
 }
 
 /// Declarative entry in [`WASM_INTRINSICS`].
@@ -46,6 +57,11 @@ pub const WASM_INTRINSICS: &[WasmIntrinsic] = &[
     // Linear memory size: read by one, changed by the other (not pure).
     spec("memory_size", WasmIntrinsicKind::MemorySize, false),
     spec("memory_grow", WasmIntrinsicKind::MemoryGrow, false),
+    // Threads: they block, wake other threads and read shared memory. Never
+    // pure: no pass may fold, move or remove one.
+    spec("memory_atomic_wait32", WasmIntrinsicKind::MemoryAtomicWait32, false),
+    spec("memory_atomic_wait64", WasmIntrinsicKind::MemoryAtomicWait64, false),
+    spec("memory_atomic_notify", WasmIntrinsicKind::MemoryAtomicNotify, false),
 ];
 
 /// Resolves a `__forge_wasm_*` symbol name against [`WASM_INTRINSICS`].
@@ -87,12 +103,28 @@ mod tests {
     }
 
     #[test]
+    fn thread_intrinsics_keep_their_names_and_are_not_pure() {
+        for (name, kind) in [
+            ("__forge_wasm_memory_atomic_wait32", WasmIntrinsicKind::MemoryAtomicWait32),
+            ("__forge_wasm_memory_atomic_wait64", WasmIntrinsicKind::MemoryAtomicWait64),
+            ("__forge_wasm_memory_atomic_notify", WasmIntrinsicKind::MemoryAtomicNotify),
+        ] {
+            let found = lookup(name).unwrap();
+            assert_eq!((found.kind, found.pure), (kind, false), "{name}");
+            assert!(!is_pure(name), "{name}");
+        }
+    }
+
+    #[test]
     fn other_symbols_are_not_intrinsics() {
         for symbol in [
             "__forge_wasm_",
             "__forge_wasm_unknown",
             "__forge_wasm_memory_size_0",
             "__forge_wasm_memory",
+            "__forge_wasm_memory_atomic",
+            "__forge_wasm_memory_atomic_wait",
+            "__forge_wasm_atomic_fence",
             "__forge_x86_cpuid",
             "memory_size",
             "memcpy",

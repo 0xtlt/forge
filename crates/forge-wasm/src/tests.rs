@@ -157,7 +157,7 @@ fn validate_wasm_object(bytes: &[u8]) -> ParsedWasmObj {
                         j += 1;
                         let off = read_uleb(bytes, &mut j);
                         let idx = read_uleb(bytes, &mut j);
-                        if matches!(rtype, 3..=5) {
+                        if matches!(rtype, 3..=5 | 21) {
                             let _addend = read_sleb32(bytes, &mut j);
                         }
                         if let Some(p) = prev_off {
@@ -4698,5 +4698,1057 @@ block0:
         e.__wasm_call_ctors();
         assert.equal(memory.getInt32(at, true), 7);
     "#,
+    );
+}
+
+// ------------------------------------------------------------------ atomics, shared memory and thread-locals
+
+/// One entry of the `linking` section's symbol table.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum LinkSym {
+    Func,
+    /// `(name, flags)`.
+    Data(String, u32),
+    /// `(flags, global index)`.
+    Global(u32, u32),
+    Table,
+}
+
+/// The symbol table, in order (a relocation names a symbol by its index),
+/// and the segments as `(name, log2 alignment, flags)`.
+fn linking_symbols_and_segments(bytes: &[u8]) -> (Vec<LinkSym>, Vec<(String, u32, u32)>) {
+    let mut syms = Vec::new();
+    let mut segs = Vec::new();
+    let (_, linking) = custom_section_payloads(bytes).into_iter().find(|(name, _)| name == "linking").expect("missing linking section");
+    let mut j = 0;
+    assert_eq!(read_uleb(&linking, &mut j), 2);
+    let string = |j: &mut usize| {
+        let n = read_uleb(&linking, j) as usize;
+        *j += n;
+        std::str::from_utf8(&linking[*j - n..*j]).unwrap().to_string()
+    };
+    while j < linking.len() {
+        let sub = linking[j];
+        j += 1;
+        let sublen = read_uleb(&linking, &mut j) as usize;
+        let subend = j + sublen;
+        if sub == 8 {
+            for _ in 0..read_uleb(&linking, &mut j) {
+                let kind = linking[j];
+                j += 1;
+                let flags = read_uleb(&linking, &mut j);
+                match kind {
+                    0 | 2 | 5 => {
+                        let index = read_uleb(&linking, &mut j);
+                        if (flags & 0x10) == 0 || (flags & 0x40) != 0 {
+                            string(&mut j);
+                        }
+                        syms.push(match kind {
+                            0 => LinkSym::Func,
+                            2 => LinkSym::Global(flags, index),
+                            _ => LinkSym::Table,
+                        });
+                    }
+                    1 => {
+                        let name = string(&mut j);
+                        if (flags & 0x10) == 0 {
+                            for _ in 0..3 {
+                                read_uleb(&linking, &mut j);
+                            }
+                        }
+                        syms.push(LinkSym::Data(name, flags));
+                    }
+                    other => panic!("unexpected symtab kind {other}"),
+                }
+            }
+        } else if sub == 5 {
+            for _ in 0..read_uleb(&linking, &mut j) {
+                let name = string(&mut j);
+                let p2align = read_uleb(&linking, &mut j);
+                let flags = read_uleb(&linking, &mut j);
+                segs.push((name, p2align, flags));
+            }
+        }
+        assert!(j <= subend);
+        j = subend;
+    }
+    (syms, segs)
+}
+
+/// The imports as `(module, name, description)`: a global's description is
+/// `global <valtype byte> <mutability>`.
+fn object_imports(bytes: &[u8]) -> Vec<(String, String, String)> {
+    let mut i = 8;
+    while i < bytes.len() {
+        let sid = bytes[i];
+        i += 1;
+        let slen = read_uleb(bytes, &mut i) as usize;
+        if sid != 2 {
+            i += slen;
+            continue;
+        }
+        let string = |i: &mut usize| {
+            let n = read_uleb(bytes, i) as usize;
+            *i += n;
+            std::str::from_utf8(&bytes[*i - n..*i]).unwrap().to_string()
+        };
+        let limits = |i: &mut usize| {
+            let flags = bytes[*i];
+            *i += 1;
+            let min = read_uleb(bytes, i);
+            let max = (flags & 1 != 0).then(|| read_uleb(bytes, i));
+            format!("flags {flags:#04x} min {min} max {max:?}")
+        };
+        let mut out = Vec::new();
+        for _ in 0..read_uleb(bytes, &mut i) {
+            let (module, name) = (string(&mut i), string(&mut i));
+            let kind = bytes[i];
+            i += 1;
+            let what = match kind {
+                0 => format!("func {}", read_uleb(bytes, &mut i)),
+                1 => {
+                    i += 1;
+                    format!("table {}", limits(&mut i))
+                }
+                2 => format!("memory {}", limits(&mut i)),
+                3 => {
+                    i += 2;
+                    format!("global {:#04x} {}", bytes[i - 2], if bytes[i - 1] == 1 { "mut" } else { "const" })
+                }
+                other => panic!("unexpected import kind {other}"),
+            };
+            out.push((module, name, what));
+        }
+        return out;
+    }
+    Vec::new()
+}
+
+/// The relocations of the code as `(type, symbol index, addend)`.
+fn code_reloc_addends(bytes: &[u8]) -> Vec<(u8, u32, Option<i32>)> {
+    let Some((_, body)) = custom_section_payloads(bytes).into_iter().find(|(name, _)| name == "reloc.CODE") else { return Vec::new() };
+    let mut j = 0;
+    let _section = read_uleb(&body, &mut j);
+    (0..read_uleb(&body, &mut j))
+        .map(|_| {
+            let kind = body[j];
+            j += 1;
+            let _offset = read_uleb(&body, &mut j);
+            let index = read_uleb(&body, &mut j);
+            (kind, index, matches!(kind, 3..=5 | 21).then(|| read_sleb32(&body, &mut j)))
+        })
+        .collect()
+}
+
+/// How many times the threads-proposal instruction `subop` with this
+/// memarg is in `code` (`0xFE subop align offset`).
+fn count_atomic(code: &[u8], subop: u8, align: u8) -> usize {
+    code.windows(4).filter(|w| *w == [0xFE, subop, align, 0x00]).count()
+}
+
+fn lowered_with(prefix: &str, ir: &str) -> Result<forge_codegen::CompiledFunction, forge_codegen::CodegenError> {
+    let m = forge_ir::parse::parse_module(&format!("ptr32\n{prefix}{ir}")).unwrap();
+    forge_ir::verify::verify_module(&m).expect("IR verification failed");
+    crate::lower::compile_function(&m.decls, m.bodies.iter().flatten().next().unwrap())
+}
+
+fn features_used(cf: &forge_codegen::CompiledFunction) -> forge_ir::WasmFeatures {
+    match cf.unwind {
+        forge_codegen::UnwindInfo::Wasm { features_used, .. } => forge_ir::WasmFeatures::from_bits(features_used).unwrap(),
+        _ => panic!("not a wasm function"),
+    }
+}
+
+/// `(IR type, distance from the family's i32 instruction, log2 size)`: the
+/// table of section 6.2 of the WebAssembly threads proposal.
+const ATOMIC_FORMS: [(&str, u8, u8); 4] = [("i32", 0, 2), ("i64", 1, 3), ("i8", 2, 0), ("i16", 3, 1)];
+const ORDERINGS: [&str; 5] = ["relaxed", "acquire", "release", "acqrel", "seqcst"];
+
+#[test]
+fn atomics_are_the_threads_instructions_with_natural_alignment() {
+    use forge_ir::WasmFeatures;
+    for (ty, k, align) in ATOMIC_FORMS {
+        // Every ordering is the same instruction.
+        for order in ORDERINGS {
+            let load = lowered_with("wasm_atomics\n", &format!("func @f(i32) -> {ty} export {{\nblock0(p: i32):\n  v = atomic_load.{ty} {order} p\n  return v\n}}\n")).unwrap();
+            // No locals: the address, the load, the result returned.
+            assert_eq!(load.code, [0x00, 0x20, 0x00, 0xFE, 0x10 + k, align, 0x00, 0x0B], "atomic_load.{ty} {order}");
+            assert_eq!(features_used(&load), WasmFeatures::ATOMICS);
+
+            let store = lowered_with("wasm_atomics\n", &format!("func @f(i32, {ty}) export {{\nblock0(p: i32, x: {ty}):\n  atomic_store {order} x, p\n  return\n}}\n")).unwrap();
+            assert_eq!(store.code, [0x00, 0x20, 0x00, 0x20, 0x01, 0xFE, 0x17 + k, align, 0x00, 0x0B], "atomic_store.{ty} {order}");
+            assert_eq!(features_used(&store), WasmFeatures::ATOMICS);
+
+            let cas = lowered_with(
+                "wasm_atomics\n",
+                &format!("func @f(i32, {ty}, {ty}) -> {ty} export {{\nblock0(p: i32, e: {ty}, r: {ty}):\n  v = atomic_cas.{ty} {order} p, e, r\n  return v\n}}\n"),
+            )
+            .unwrap();
+            // The expected value goes in unmasked: a narrow `cmpxchg` wraps it.
+            assert_eq!(cas.code, [0x00, 0x20, 0x00, 0x20, 0x01, 0x20, 0x02, 0xFE, 0x48 + k, align, 0x00, 0x0B], "atomic_cas.{ty} {order}");
+            assert_eq!(features_used(&cas), WasmFeatures::ATOMICS);
+        }
+        for (rmw, family) in [("add", 0x1E), ("sub", 0x25), ("and", 0x2C), ("or", 0x33), ("xor", 0x3A), ("xchg", 0x41)] {
+            let cf = lowered_with(
+                "wasm_atomics\n",
+                &format!("func @f(i32, {ty}) -> {ty} export {{\nblock0(p: i32, x: {ty}):\n  v = atomic_rmw.{ty} {rmw} seqcst p, x\n  return v\n}}\n"),
+            )
+            .unwrap();
+            assert_eq!(cf.code, [0x00, 0x20, 0x00, 0x20, 0x01, 0xFE, family + k, align, 0x00, 0x0B], "atomic_rmw.{ty} {rmw}");
+            assert_eq!(features_used(&cf), WasmFeatures::ATOMICS);
+        }
+    }
+    // `atomic.fence`, for every ordering: never dropped.
+    for order in ORDERINGS {
+        let fence = lowered_with("wasm_atomics\n", &format!("func @f() export {{\nblock0:\n  fence {order}\n  return\n}}\n")).unwrap();
+        assert_eq!(fence.code, [0x00, 0xFE, 0x03, 0x00, 0x0B], "fence {order}");
+        assert_eq!(features_used(&fence), WasmFeatures::ATOMICS);
+    }
+}
+
+#[test]
+fn atomic_results_of_narrow_types_take_no_mask() {
+    // `i32.atomic.load8_u` and the narrow read-modify-writes zero-extend:
+    // widening their result is the local itself.
+    for ir in [
+        "func @f(i32) -> i32 export {\nblock0(p: i32):\n  v = atomic_load.i8 seqcst p\n  w = uext.i32 v\n  return w\n}\n",
+        "func @f(i32, i8) -> i32 export {\nblock0(p: i32, x: i8):\n  v = atomic_rmw.i8 add seqcst p, x\n  w = uext.i32 v\n  return w\n}\n",
+        "func @f(i32, i8) -> i32 export {\nblock0(p: i32, x: i8):\n  v = atomic_cas.i8 seqcst p, x, x\n  w = uext.i32 v\n  return w\n}\n",
+    ] {
+        let cf = lowered_with("wasm_atomics\n", ir).unwrap();
+        assert!(!contains(&cf.code, &[0x41, 0xFF, 0x01, 0x71]), "{ir}: masked ({:02x?})", cf.code);
+    }
+    // In a compare-exchange loop the one mask is the operand's, for the
+    // comparison: the value loaded and the value the exchange saw take none.
+    let umax = lowered_with("wasm_atomics\n", "func @f(i32, i8) -> i32 export {\nblock0(p: i32, x: i8):\n  v = atomic_rmw.i8 umax seqcst p, x\n  w = uext.i32 v\n  return w\n}\n").unwrap();
+    assert_eq!(umax.code.windows(4).filter(|w| *w == [0x41, 0xFF, 0x01, 0x71]).count(), 1, "{:02x?}", umax.code);
+    // Without the feature nothing changes: the widening masks, as before.
+    let plain = lowered_with("", "func @f(i32) -> i32 export {\nblock0(p: i32):\n  v = atomic_load.i8 seqcst p\n  w = uext.i32 v\n  return w\n}\n").unwrap();
+    assert!(contains(&plain.code, &[0x41, 0xFF, 0x01, 0x71]), "{:02x?}", plain.code);
+}
+
+#[test]
+fn atomic_rmw_without_an_instruction_is_a_compare_exchange_loop() {
+    use forge_ir::WasmFeatures;
+    for (ty, k, align) in ATOMIC_FORMS {
+        for rmw in ["nand", "smin", "smax", "umin", "umax"] {
+            let ir = format!("func @f(i32, {ty}) -> {ty} export {{\nblock0(p: i32, x: {ty}):\n  v = atomic_rmw.{ty} {rmw} seqcst p, x\n  return v\n}}\n");
+            let cf = lowered_with("wasm_atomics\n", &ir).unwrap();
+            let what = format!("atomic_rmw.{ty} {rmw}: {:02x?}", cf.code);
+            // One atomic load before the loop, one `cmpxchg` inside, and
+            // no other instruction of the threads proposal.
+            assert_eq!(count_atomic(&cf.code, 0x10 + k, align), 1, "{what}");
+            assert_eq!(count_atomic(&cf.code, 0x48 + k, align), 1, "{what}");
+            assert_eq!(cf.code.iter().filter(|&&b| b == 0xFE).count(), 2, "{what}");
+            // `loop` ... `br_if 0` `end`: the retry, then the function's `end`.
+            let at = |pat: &[u8]| cf.code.windows(pat.len()).position(|w| w == pat).unwrap_or_else(|| panic!("no {pat:02x?} in {what}"));
+            let (load, start, cmpxchg) = (at(&[0xFE, 0x10 + k, align, 0x00]), at(&[0x03, 0x40]), at(&[0xFE, 0x48 + k, align, 0x00]));
+            assert!(load < start && start < cmpxchg, "{what}");
+            assert_eq!(cf.code[cf.code.len() - 6..cf.code.len() - 3], [0x0D, 0x00, 0x0B], "{what}");
+            // The comparison with the value the exchange saw.
+            let ne = if ty == "i64" { 0x52 } else { 0x47 };
+            assert!(cf.code[cmpxchg..].contains(&ne), "{what}");
+            assert_eq!(features_used(&cf), WasmFeatures::ATOMICS);
+            // The body is well formed (blocks balanced, no branch to an `if`).
+            crate::shrink::check_no_branch_to_if(&cf.code).unwrap();
+        }
+    }
+}
+
+#[test]
+fn atomic_loops_keep_the_label_stack_balanced() {
+    // A compare-exchange loop inside a loop of the function, between a
+    // branch out of it and the back edge, and one in each arm of a branch:
+    // the labels around them are the ones the branches count.
+    let ir = r#"
+func @f(i32, i32, i32) -> i32 export {
+block0(p: i32, n: i32, x: i32):
+  zero = iconst.i32 0
+  jump block1(zero, zero)
+block1(i: i32, acc: i32):
+  done = icmp eq i, n
+  brif done, block4, block2
+block2:
+  a = atomic_rmw.i32 nand seqcst p, x
+  odd = band a, x
+  brif odd, block3(a), block5
+block5:
+  b = atomic_rmw.i32 smax seqcst p, i
+  jump block3(b)
+block3(seen: i32):
+  c = atomic_rmw.i32 umin seqcst p, seen
+  one = iconst.i32 1
+  i2 = iadd i, one
+  acc2 = iadd acc, c
+  jump block1(i2, acc2)
+block4:
+  return acc
+}
+"#;
+    let cf = lowered_with("wasm_atomics\n", ir).unwrap();
+    assert_eq!(count_atomic(&cf.code, 0x48, 2), 3, "{:02x?}", cf.code);
+    crate::shrink::check_no_branch_to_if(&cf.code).unwrap();
+}
+
+#[test]
+fn wide_and_float_atomics_are_unsupported_with_atomics_only() {
+    let cases = [
+        "func @f(i32) -> i128 export {\nblock0(p: i32):\n  v = atomic_load.i128 seqcst p\n  return v\n}\n",
+        "func @f(i32, i128) export {\nblock0(p: i32, x: i128):\n  atomic_store seqcst x, p\n  return\n}\n",
+        "func @f(i32, i128) -> i128 export {\nblock0(p: i32, x: i128):\n  v = atomic_rmw.i128 add seqcst p, x\n  return v\n}\n",
+        "func @f(i32, i128) -> i128 export {\nblock0(p: i32, x: i128):\n  v = atomic_rmw.i128 umax seqcst p, x\n  return v\n}\n",
+        "func @f(i32, i128, i128) -> i128 export {\nblock0(p: i32, e: i128, r: i128):\n  v = atomic_cas.i128 seqcst p, e, r\n  return v\n}\n",
+    ];
+    for ir in cases {
+        // Without the feature: the plain accesses of one thread, as before.
+        let plain = lowered_with("", ir).unwrap();
+        assert!(features_used(&plain).is_empty(), "{ir}");
+        match lowered_with("wasm_atomics\n", ir) {
+            Err(forge_codegen::CodegenError::Unsupported(why)) => {
+                assert!(why.contains("i128") && why.contains("max-atomic-width"), "{why}");
+            }
+            other => panic!("{ir}: {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn without_atomics_the_lowering_is_the_single_threaded_one() {
+    // The exact bytes of each form, as they were before the `atomics`
+    // feature existed: a plain load and store, nothing for a fence, a
+    // thread-local at its link-time address.
+    let cases: [(&str, &[u8]); 7] = [
+        ("func @f(i32) -> i32 export {\nblock0(p: i32):\n  v = atomic_load.i32 seqcst p\n  return v\n}\n", &[0x00, 0x20, 0x00, 0x28, 0x02, 0x00, 0x0B]),
+        ("func @f(i32) -> i64 export {\nblock0(p: i32):\n  v = atomic_load.i64 seqcst p\n  return v\n}\n", &[0x00, 0x20, 0x00, 0x29, 0x03, 0x00, 0x0B]),
+        ("func @f(i32, i32) export {\nblock0(p: i32, x: i32):\n  atomic_store seqcst x, p\n  return\n}\n", &[0x00, 0x20, 0x00, 0x20, 0x01, 0x36, 0x02, 0x00, 0x0B]),
+        ("func @f(i32, i8) export {\nblock0(p: i32, x: i8):\n  atomic_store seqcst x, p\n  return\n}\n", &[0x00, 0x20, 0x00, 0x20, 0x01, 0x3A, 0x00, 0x00, 0x0B]),
+        ("func @f() export {\nblock0:\n  fence seqcst\n  return\n}\n", &[0x00, 0x0B]),
+        (
+            "func @f(i32, i32) -> i32 export {\nblock0(p: i32, x: i32):\n  v = atomic_rmw.i32 add seqcst p, x\n  return v\n}\n",
+            // old = load p; x = old + x; store x, p; old
+            &[0x01, 0x01, 0x7F, 0x20, 0x00, 0x28, 0x02, 0x00, 0x22, 0x02, 0x20, 0x01, 0x6A, 0x21, 0x01, 0x20, 0x00, 0x20, 0x01, 0x36, 0x02, 0x00, 0x20, 0x02, 0x0B],
+        ),
+        (
+            "data @t local tls align 4 = \"\\2a\\00\\00\\00\"\nfunc @f() -> i32 export {\nblock0:\n  p = tls_addr @t\n  return p\n}\n",
+            &[0x00, 0x41, 0x80, 0x80, 0x80, 0x80, 0x00, 0x0B],
+        ),
+    ];
+    for (ir, want) in cases {
+        let cf = lowered_with("", ir).unwrap();
+        assert_eq!(cf.code, want, "{ir}");
+        assert!(features_used(&cf).is_empty(), "{ir}");
+        assert!(!cf.code.contains(&0xFE), "{ir}");
+    }
+    // Compare-exchange and the read-modify-writes without an instruction:
+    // load, compare or compute, store. No loop, no `0xFE`.
+    for ir in [
+        "func @f(i32, i32, i32) -> i32 export {\nblock0(p: i32, e: i32, r: i32):\n  v = atomic_cas.i32 seqcst p, e, r\n  return v\n}\n",
+        "func @f(i32, i32) -> i32 export {\nblock0(p: i32, x: i32):\n  v = atomic_rmw.i32 nand seqcst p, x\n  return v\n}\n",
+        "func @f(i32, i16) -> i16 export {\nblock0(p: i32, x: i16):\n  v = atomic_rmw.i16 smax seqcst p, x\n  return v\n}\n",
+        "func @f(i32, i64) -> i64 export {\nblock0(p: i32, x: i64):\n  v = atomic_rmw.i64 umin seqcst p, x\n  return v\n}\n",
+    ] {
+        let cf = lowered_with("", ir).unwrap();
+        assert!(features_used(&cf).is_empty(), "{ir}");
+        assert!(!cf.code.contains(&0xFE) && !contains(&cf.code, &[0x03, 0x40]), "{ir}: {:02x?}", cf.code);
+    }
+    // The thread-local's relocation is the plain data address.
+    let tls = lowered_with("", "data @t local tls align 4 = \"\\2a\\00\\00\\00\"\nfunc @f() -> i32 export {\nblock0:\n  p = tls_addr @t\n  return p\n}\n").unwrap();
+    assert_eq!(tls.relocs.len(), 1);
+    assert_eq!(tls.relocs[0].kind, forge_codegen::RelocKind::WasmMemoryAddrSleb);
+}
+
+const TLS_MODULE: &str = r#"
+data @counter export tls align 4 = "\2a\00\00\00"
+data @scratch local tls align 8 = "\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00"
+data @shared export data align 4 = "\01\00\00\00"
+data @quiet local bss align 4 zero 4
+data @elsewhere import tls align 4 = ""
+
+func @counter_addr() -> i32 export {
+block0:
+  p = tls_addr @counter
+  return p
+}
+
+func @scratch_high() -> i64 export {
+block0:
+  p = tls_addr @scratch
+  v = load.i64 p+8
+  return v
+}
+
+func @elsewhere_addr() -> i32 export {
+block0:
+  p = tls_addr @elsewhere
+  return p
+}
+
+func @shared_addr() -> i32 export {
+block0:
+  p = symbol_addr @shared
+  q = symbol_addr @quiet
+  r = iadd p, q
+  return r
+}
+"#;
+
+#[test]
+fn thread_locals_go_through_tls_base_with_atomics() {
+    use forge_codegen::{RelocKind, RelocTarget};
+    let m = forge_ir::parse::parse_module(&format!("ptr32\nwasm_atomics\n{TLS_MODULE}")).unwrap();
+    forge_ir::verify::verify_module(&m).unwrap();
+    let body = |name: &str| crate::lower::compile_function(&m.decls, m.body(m.decls.func_by_name(name).unwrap()).unwrap()).unwrap();
+
+    // `global.get __tls_base; i32.const <offset>; i32.add`, the two
+    // immediates padded to five bytes for the linker.
+    let addr = body("counter_addr");
+    assert_eq!(addr.code, [0x00, 0x23, 0x80, 0x80, 0x80, 0x80, 0x00, 0x41, 0x80, 0x80, 0x80, 0x80, 0x00, 0x6A, 0x0B]);
+    let counter = m.decls.data_by_name("counter").unwrap();
+    assert_eq!(addr.relocs.len(), 2);
+    assert_eq!((addr.relocs[0].offset, addr.relocs[0].kind, addr.relocs[0].target), (2, RelocKind::WasmGlobalIndexLeb, RelocTarget::WasmTlsBase));
+    assert_eq!(
+        (addr.relocs[1].offset, addr.relocs[1].kind, addr.relocs[1].target, addr.relocs[1].addend),
+        (8, RelocKind::WasmMemoryAddrTlsSleb, RelocTarget::Data(counter), 0)
+    );
+    // The object does not use an instruction of the threads proposal here:
+    // the module's feature alone makes the thread-local one.
+    assert!(features_used(&addr).is_empty());
+    // An access at an offset: the offset is the relocation's addend.
+    let high = body("scratch_high");
+    let tls: Vec<_> = high.relocs.iter().filter(|r| r.kind == RelocKind::WasmMemoryAddrTlsSleb).collect();
+    assert_eq!(tls.len(), 1);
+    assert_eq!((tls[0].target, tls[0].addend), (RelocTarget::Data(m.decls.data_by_name("scratch").unwrap()), 8));
+    assert!(high.relocs.iter().any(|r| r.target == RelocTarget::WasmTlsBase));
+    // Plain data keeps its address.
+    let shared = body("shared_addr");
+    assert!(shared.relocs.iter().all(|r| r.kind == RelocKind::WasmMemoryAddrSleb));
+
+    let obj = compile_wasm_module(&m);
+    let parsed = validate_wasm_object(&obj);
+    let (syms, segs) = linking_symbols_and_segments(&obj);
+    // Segments: `.tdata.` / `.tbss.` with `WASM_SEG_FLAG_TLS`, the rest as before.
+    assert_eq!(
+        segs,
+        [
+            (".tdata.counter".to_string(), 2, 2),
+            (".tbss.scratch".to_string(), 3, 2),
+            (".data.shared".to_string(), 2, 0),
+            (".bss.quiet".to_string(), 2, 0),
+        ]
+    );
+    // Data symbols: `WASM_SYM_TLS` (0x100) on the thread-locals, defined
+    // or not (`UNDEFINED` is 0x10, `BINDING_LOCAL` 0x02).
+    let data: Vec<(&str, u32)> = syms.iter().filter_map(|s| if let LinkSym::Data(n, f) = s { Some((n.as_str(), *f)) } else { None }).collect();
+    assert_eq!(data, [("counter", 0x100), ("scratch", 0x102), ("shared", 0), ("quiet", 0x02), ("elsewhere", 0x110)]);
+    // The segments are active and their bytes are in the Data section,
+    // the zeros of `.tbss.` included: `wasm-ld` makes them passive.
+    assert!(contains(&obj, &[0x00, 0x41, 0x00, 0x0B, 0x04, 0x2A, 0x00, 0x00, 0x00]));
+    assert!(contains(&obj, &[0x00, 0x41, 0x08, 0x0B, 0x10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]));
+    // `env.__tls_base`: an imported mutable `i32` global, the only one
+    // here (no function has a shadow stack frame).
+    let imports = object_imports(&obj);
+    assert_eq!(imports.iter().filter(|(_, n, _)| n == "__tls_base").collect::<Vec<_>>(), [&("env".to_string(), "__tls_base".to_string(), "global 0x7f mut".to_string())]);
+    assert!(imports.iter().all(|(_, n, _)| n != "__stack_pointer"));
+    // The memory import is unchanged: not shared in the object.
+    assert!(imports.contains(&("env".to_string(), "__linear_memory".to_string(), "memory flags 0x00 min 0 max None".to_string())));
+    let globals: Vec<_> = syms.iter().filter(|s| matches!(s, LinkSym::Global(..))).collect();
+    assert_eq!(globals, [&LinkSym::Global(0x10, 0)]);
+    // Relocations: `R_WASM_GLOBAL_INDEX_LEB` (7) against that global and
+    // `R_WASM_MEMORY_ADDR_TLS_SLEB` (21) against each thread-local, with
+    // its addend; `R_WASM_MEMORY_ADDR_SLEB` (4) for the plain data.
+    let relocs = code_reloc_addends(&obj);
+    let sym_at = |index: u32| &syms[index as usize];
+    let tls: Vec<(&LinkSym, i32)> = relocs.iter().filter(|r| r.0 == 21).map(|r| (sym_at(r.1), r.2.unwrap())).collect();
+    assert_eq!(
+        tls,
+        [
+            (&LinkSym::Data("counter".into(), 0x100), 0),
+            (&LinkSym::Data("scratch".into(), 0x102), 8),
+            (&LinkSym::Data("elsewhere".into(), 0x110), 0),
+        ]
+    );
+    let bases: Vec<&LinkSym> = relocs.iter().filter(|r| r.0 == 7).map(|r| sym_at(r.1)).collect();
+    assert_eq!(bases, [&LinkSym::Global(0x10, 0); 3]);
+    let plain: Vec<&LinkSym> = relocs.iter().filter(|r| r.0 == 4).map(|r| sym_at(r.1)).collect();
+    assert_eq!(plain, [&LinkSym::Data("shared".into(), 0), &LinkSym::Data("quiet".into(), 0x02)]);
+    assert_eq!(parsed.code_relocs.iter().filter(|r| r.0 == 21).count(), 3);
+    // Thread-safe: `+atomics`, and no ban on shared memory.
+    assert!(parsed.features.contains(&"+atomics".to_string()), "{:?}", parsed.features);
+    assert!(parsed.features.iter().all(|f| f != "-shared-mem" && f != "-atomics"), "{:?}", parsed.features);
+}
+
+#[test]
+fn tls_base_follows_the_stack_pointer_in_the_imports() {
+    // A function with a shadow stack frame and a thread-local: two
+    // imported globals, `__stack_pointer` first.
+    let ir = r#"ptr32
+wasm_atomics
+data @t local tls align 4 = "\07\00\00\00"
+decl @sink(i32) import
+func @f() -> i32 export {
+  ss0 = slot 16 align 4
+block0:
+  s = stack_addr ss0
+  call @sink(s)
+  p = tls_addr @t
+  v = load.i32 p
+  return v
+}
+"#;
+    let m = forge_ir::parse::parse_module(ir).unwrap();
+    let obj = compile_wasm_module(&m);
+    validate_wasm_object(&obj);
+    let globals: Vec<(String, String)> =
+        object_imports(&obj).into_iter().filter(|(_, _, what)| what.starts_with("global")).map(|(_, name, what)| (name, what)).collect();
+    assert_eq!(globals, [("__stack_pointer".to_string(), "global 0x7f mut".to_string()), ("__tls_base".to_string(), "global 0x7f mut".to_string())]);
+    let (syms, _) = linking_symbols_and_segments(&obj);
+    let global_syms: Vec<_> = syms.iter().filter(|s| matches!(s, LinkSym::Global(..))).cloned().collect();
+    assert_eq!(global_syms, [LinkSym::Global(0x10, 0), LinkSym::Global(0x10, 1)]);
+    // Each `global.get` / `global.set` names its own global.
+    let relocs = code_reloc_addends(&obj);
+    let named: Vec<&LinkSym> = relocs.iter().filter(|r| r.0 == 7).map(|r| &syms[r.1 as usize]).collect();
+    assert!(named.contains(&&LinkSym::Global(0x10, 0)) && named.contains(&&LinkSym::Global(0x10, 1)), "{named:?}");
+    assert_eq!(named.iter().filter(|s| ***s == LinkSym::Global(0x10, 1)).count(), 1);
+    // The index written in the code is the global's: `global.get 1` for
+    // `__tls_base`, padded.
+    assert!(contains(&obj, &[0x23, 0x81, 0x80, 0x80, 0x80, 0x00, 0x41]));
+}
+
+#[test]
+fn without_atomics_thread_locals_are_plain_data() {
+    let m = forge_ir::parse::parse_module(&format!("ptr32\n{TLS_MODULE}")).unwrap();
+    let obj = compile_wasm_module(&m);
+    let parsed = validate_wasm_object(&obj);
+    let (syms, segs) = linking_symbols_and_segments(&obj);
+    assert_eq!(
+        segs,
+        [
+            (".data.counter".to_string(), 2, 0),
+            (".data.scratch".to_string(), 3, 0),
+            (".data.shared".to_string(), 2, 0),
+            (".bss.quiet".to_string(), 2, 0),
+        ]
+    );
+    let data: Vec<(&str, u32)> = syms.iter().filter_map(|s| if let LinkSym::Data(n, f) = s { Some((n.as_str(), *f)) } else { None }).collect();
+    assert_eq!(data, [("counter", 0), ("scratch", 0x02), ("shared", 0), ("quiet", 0x02), ("elsewhere", 0x10)]);
+    assert!(syms.iter().all(|s| !matches!(s, LinkSym::Global(..))));
+    assert!(object_imports(&obj).iter().all(|(_, name, _)| name != "__tls_base"));
+    assert!(parsed.code_relocs.iter().all(|r| r.0 != 21 && r.0 != 7), "{:?}", parsed.code_relocs);
+    assert_eq!(parsed.features[0], "-shared-mem");
+    assert!(parsed.features.iter().all(|f| f != "+atomics"));
+}
+
+#[test]
+fn an_atomics_module_declares_the_feature_whatever_its_code_holds() {
+    use forge_ir::WasmFeatures;
+    const BASE: [&str; 6] =
+        ["+bulk-memory", "+call-indirect-overlong", "+mutable-globals", "+nontrapping-fptoint", "+reference-types", "+sign-ext"];
+    let with_atomics: Vec<String> = BASE.iter().chain(&["+atomics"]).map(|f| f.to_string()).collect();
+    let without: Vec<String> = ["-shared-mem"].iter().chain(&BASE).map(|f| f.to_string()).collect();
+    // No atomic instruction anywhere, only data, or nothing at all: the
+    // object of an `atomics` module still declares `+atomics` and never
+    // `-shared-mem` (`wasm-ld --shared-memory` refuses one such object).
+    for body in [
+        "func @id(i32) -> i32 export {\nblock0(x: i32):\n  return x\n}\n",
+        "func @sum(i32, i32) -> i32 export {\nblock0(p: i32, n: i32):\n  v = load.i32 p\n  r = iadd v, n\n  store r, p\n  return r\n}\n",
+        "data @table export rodata align 4 = \"\\01\\00\\00\\00\"\n",
+        "",
+    ] {
+        let m = forge_ir::parse::parse_module(&format!("ptr32\nwasm_atomics\n{body}")).unwrap();
+        // Nothing the functions report: the module decides.
+        let triple = Triple::parse("wasm32-unknown-unknown").unwrap();
+        let backend = isa(triple.clone());
+        let mut ctx = CodegenContext::new();
+        let compiled: Vec<_> = m.defined_funcs().map(|(id, f)| (id, backend.compile_function(&m.decls, f, &mut ctx).unwrap())).collect();
+        assert!(compiled.iter().all(|(_, cf)| features_used(cf).is_empty() && !cf.code.contains(&0xFE)), "{body}");
+        let features = validate_wasm_object(&object::write(&triple, &m.decls, &compiled, None).unwrap()).features;
+        assert_eq!(features, with_atomics, "{body}");
+
+        // The same module without the feature: `-shared-mem`, no `+atomics`.
+        let plain = forge_ir::parse::parse_module(&format!("ptr32\n{body}")).unwrap();
+        assert_eq!(validate_wasm_object(&compile_wasm_module(&plain)).features, without, "{body}");
+    }
+    // With other features: in the order of `WasmFeatures::ALL`.
+    let m = forge_ir::parse::parse_module("ptr32\nwasm_simd\nwasm_atomics\nfunc @v(i32) -> v128 export {\nblock0(p: i32):\n  v = load.v128 p\n  return v\n}\n").unwrap();
+    assert_eq!(m.decls.wasm_features, WasmFeatures::SIMD128 | WasmFeatures::ATOMICS);
+    let features = validate_wasm_object(&compile_wasm_module(&m)).features;
+    assert_eq!(features[BASE.len()..], ["+simd128", "+atomics"]);
+    assert!(features.iter().all(|f| f != "-shared-mem"));
+}
+
+#[test]
+fn wait_and_notify_pseudo_ops_are_the_instructions() {
+    use forge_ir::WasmFeatures;
+    const DECLS: &str = "decl @__forge_wasm_memory_atomic_wait32(i32, i32, i64) -> i32 import\n\
+                         decl @__forge_wasm_memory_atomic_wait64(i32, i64, i64) -> i32 import\n\
+                         decl @__forge_wasm_memory_atomic_notify(i32, i32) -> i32 import\n";
+    let cases: [(&str, &[u8]); 3] = [
+        (
+            "func @f(i32, i32, i64) -> i32 export {\nblock0(p: i32, e: i32, t: i64):\n  r = call @__forge_wasm_memory_atomic_wait32(p, e, t)\n  return r\n}\n",
+            &[0x00, 0x20, 0x00, 0x20, 0x01, 0x20, 0x02, 0xFE, 0x01, 0x02, 0x00, 0x0B],
+        ),
+        (
+            "func @f(i32, i64, i64) -> i32 export {\nblock0(p: i32, e: i64, t: i64):\n  r = call @__forge_wasm_memory_atomic_wait64(p, e, t)\n  return r\n}\n",
+            &[0x00, 0x20, 0x00, 0x20, 0x01, 0x20, 0x02, 0xFE, 0x02, 0x03, 0x00, 0x0B],
+        ),
+        (
+            "func @f(i32, i32) -> i32 export {\nblock0(p: i32, n: i32):\n  r = call @__forge_wasm_memory_atomic_notify(p, n)\n  return r\n}\n",
+            &[0x00, 0x20, 0x00, 0x20, 0x01, 0xFE, 0x00, 0x02, 0x00, 0x0B],
+        ),
+    ];
+    for (ir, want) in cases {
+        let cf = lowered_with(&format!("wasm_atomics\n{DECLS}"), ir).unwrap();
+        assert_eq!(cf.code, want, "{ir}");
+        // The instruction, not a call of an import.
+        assert!(cf.relocs.is_empty(), "{ir}");
+        assert_eq!(features_used(&cf), WasmFeatures::ATOMICS);
+        // Without the feature the object would be half thread-safe: refused.
+        match lowered_with(DECLS, ir) {
+            Err(forge_codegen::CodegenError::Unsupported(why)) => assert!(why.contains("`atomics`"), "{why}"),
+            other => panic!("{ir}: {other:?}"),
+        }
+    }
+    // The object imports none of them.
+    let m = forge_ir::parse::parse_module(&format!("ptr32\nwasm_atomics\n{DECLS}{}", cases[0].0)).unwrap();
+    let obj = compile_wasm_module(&m);
+    assert!(object_imports(&obj).iter().all(|(_, name, _)| !name.starts_with("__forge_wasm")));
+    // A declaration with another signature is not lowered blindly.
+    let bad = "decl @__forge_wasm_memory_atomic_notify(i32, i64) -> i32 import\n\
+               func @f(i32, i64) -> i32 export {\nblock0(p: i32, n: i64):\n  r = call @__forge_wasm_memory_atomic_notify(p, n)\n  return r\n}\n";
+    assert!(matches!(lowered_with("wasm_atomics\n", bad), Err(forge_codegen::CodegenError::Invalid(_))));
+}
+
+#[test]
+fn data_cannot_hold_the_address_of_a_thread_local_with_atomics() {
+    let ir = "data @t local tls align 4 = \"\\00\\00\\00\\00\"\n\
+              data @holder export data align 4 = \"\\00\\00\\00\\00\" reloc 0 @t\n";
+    let triple = Triple::parse("wasm32-unknown-unknown").unwrap();
+    let threaded = forge_ir::parse::parse_module(&format!("ptr32\nwasm_atomics\n{ir}")).unwrap();
+    let err = object::write(&triple, &threaded.decls, &[], None).unwrap_err();
+    assert!(err.contains("thread-local `t`") && err.contains("holder"), "{err}");
+    // One thread: the thread-local is plain data with a plain address.
+    let plain = forge_ir::parse::parse_module(&format!("ptr32\n{ir}")).unwrap();
+    let obj = object::write(&triple, &plain.decls, &[], None).unwrap();
+    assert_eq!(validate_wasm_object(&obj).data_relocs.len(), 1);
+}
+
+/// Links `ir`, compiled with the `atomics` feature, for a shared memory
+/// (`wasm-ld --shared-memory --import-memory`) and runs `js` in `node`,
+/// when both tools are installed.
+///
+/// `js` is the body of an async function with: `mod` (the module), `memory`
+/// (the shared `WebAssembly.Memory`), `view` (a `DataView` of it), `e` (the
+/// exports of an instance on the main thread) and `spawn(body, data)`,
+/// which runs the function body `body` (its parameters: `e`, the exports
+/// of its own instance, `view`, `memory`, `data`) on a new thread, an
+/// instance with its own thread-local block, and resolves to what it
+/// returns.
+fn run_threads_in_node(name: &str, ir: &str, js: &str) {
+    use std::process::Command;
+
+    let m = forge_ir::parse::parse_module(&format!("ptr32\nwasm_atomics\n{ir}")).unwrap();
+    let obj = compile_wasm_module(&m);
+    let parsed = validate_wasm_object(&obj);
+    assert!(parsed.features.contains(&"+atomics".to_string()) && !parsed.features.contains(&"-shared-mem".to_string()));
+    let Some(lld) = runtime_linker() else { return };
+    let tmp = std::env::temp_dir().join(format!("forge-wasm-{name}-{}", std::process::id()));
+    std::fs::create_dir(&tmp).unwrap();
+    let obj_path = tmp.join("module.o");
+    let wasm_path = tmp.join("module.wasm");
+    std::fs::write(&obj_path, obj).unwrap();
+    let link = Command::new(lld)
+        .args(["-flavor", "wasm", "--no-entry", "--export-all", "--shared-memory", "--import-memory"])
+        .args(["--initial-memory=1048576", "--max-memory=2097152"])
+        .args(["--export=__wasm_init_tls", "--export=__tls_size", "--export=__tls_align", "--export=__tls_base", "--export=__heap_base"])
+        .arg(&obj_path)
+        .arg("-o")
+        .arg(&wasm_path)
+        .output()
+        .unwrap();
+    if !link.status.success() {
+        std::fs::remove_dir_all(&tmp).unwrap();
+        panic!("rust-lld --shared-memory failed: {}", String::from_utf8_lossy(&link.stderr));
+    }
+    let js = format!(
+        r#"const assert = require("node:assert/strict");
+        const {{ Worker }} = require("node:worker_threads");
+        const mod = new WebAssembly.Module(require("node:fs").readFileSync(process.argv[1]));
+        // The module imports a shared memory: an unshared one is refused.
+        assert.throws(() => new WebAssembly.Instance(mod, {{ env: {{ memory: new WebAssembly.Memory({{ initial: 16, maximum: 32 }}) }} }}), WebAssembly.LinkError);
+        const memory = new WebAssembly.Memory({{ initial: 16, maximum: 32, shared: true }});
+        const view = new DataView(memory.buffer);
+        const e = new WebAssembly.Instance(mod, {{ env: {{ memory }} }}).exports;
+        // Thread-local blocks above the heap base, one per thread.
+        const tlsStep = (e.__tls_size.value + e.__tls_align.value + 63) & ~63;
+        const tlsArea = (e.__heap_base.value + 63) & ~63;
+        let threads = 0;
+        const WORKER = `
+            const {{ workerData, parentPort }} = require("node:worker_threads");
+            const {{ mod, memory, tls, body, data }} = workerData;
+            const e = new WebAssembly.Instance(mod, {{ env: {{ memory }} }}).exports;
+            e.__wasm_init_tls(tls);
+            const run = new Function("e", "view", "memory", "data", body);
+            parentPort.postMessage(run(e, new DataView(memory.buffer), memory, data));
+        `;
+        const spawn = (body, data) => new Promise((resolve, reject) => {{
+            const tls = tlsArea + tlsStep * threads++;
+            const w = new Worker(WORKER, {{ eval: true, workerData: {{ mod, memory, tls, body, data }} }});
+            w.once("message", resolve);
+            w.once("error", reject);
+        }});
+        // Shared cells well above the thread-local blocks.
+        const cells = tlsArea + 65536;
+        (async () => {{
+            {js}
+        }})().then(() => process.exit(0), err => {{ console.error(err); process.exit(1); }});"#
+    );
+    let run = Command::new("node").args(["-e", &js]).arg(&wasm_path).output().unwrap();
+    std::fs::remove_dir_all(&tmp).unwrap();
+    assert!(run.status.success(), "node failed: {}{}", String::from_utf8_lossy(&run.stdout), String::from_utf8_lossy(&run.stderr));
+}
+
+/// One exported function per atomic operation and width. A narrow operand
+/// is an `i32` parameter truncated (its high bits arrive dirty) and a
+/// narrow result is widened to `i32`.
+fn atomic_ops_ir() -> String {
+    let mut ir = String::new();
+    for ty in ["i8", "i16", "i32", "i64"] {
+        let abi = if ty == "i64" { "i64" } else { "i32" };
+        let narrow = matches!(ty, "i8" | "i16");
+        let arg = |raw: &str, name: &str| if narrow { format!("  {name} = trunc.{ty} {raw}\n") } else { String::new() };
+        let val = |raw: &'static str, name: &'static str| if narrow { name } else { raw };
+        let ret = if narrow { "  w = uext.i32 v\n  return w\n" } else { "  return v\n" };
+        ir.push_str(&format!("func @load_{ty}(i32) -> {abi} export {{\nblock0(p: i32):\n  v = atomic_load.{ty} seqcst p\n{ret}}}\n"));
+        ir.push_str(&format!(
+            "func @store_{ty}(i32, {abi}) export {{\nblock0(p: i32, a: {abi}):\n{}  atomic_store seqcst {}, p\n  return\n}}\n",
+            arg("a", "x"),
+            val("a", "x")
+        ));
+        for rmw in ["xchg", "add", "sub", "and", "nand", "or", "xor", "smin", "smax", "umin", "umax"] {
+            ir.push_str(&format!(
+                "func @{rmw}_{ty}(i32, {abi}) -> {abi} export {{\nblock0(p: i32, a: {abi}):\n{}  v = atomic_rmw.{ty} {rmw} seqcst p, {}\n{ret}}}\n",
+                arg("a", "x"),
+                val("a", "x")
+            ));
+        }
+        ir.push_str(&format!(
+            "func @cas_{ty}(i32, {abi}, {abi}) -> {abi} export {{\nblock0(p: i32, a: {abi}, b: {abi}):\n{}{}  v = atomic_cas.{ty} seqcst p, {}, {}\n{ret}}}\n",
+            arg("a", "x"),
+            arg("b", "y"),
+            val("a", "x"),
+            val("b", "y")
+        ));
+    }
+    ir.push_str("func @fence() export {\nblock0:\n  fence seqcst\n  return\n}\n");
+    ir
+}
+
+const WAIT_NOTIFY_IR: &str = r#"
+decl @__forge_wasm_memory_atomic_wait32(i32, i32, i64) -> i32 import
+decl @__forge_wasm_memory_atomic_wait64(i32, i64, i64) -> i32 import
+decl @__forge_wasm_memory_atomic_notify(i32, i32) -> i32 import
+func @wait32(i32, i32, i64) -> i32 export {
+block0(p: i32, e: i32, t: i64):
+  r = call @__forge_wasm_memory_atomic_wait32(p, e, t)
+  return r
+}
+func @wait64(i32, i64, i64) -> i32 export {
+block0(p: i32, e: i64, t: i64):
+  r = call @__forge_wasm_memory_atomic_wait64(p, e, t)
+  return r
+}
+func @notify(i32, i32) -> i32 export {
+block0(p: i32, n: i32):
+  r = call @__forge_wasm_memory_atomic_notify(p, n)
+  return r
+}
+"#;
+
+#[test]
+fn runtime_shared_memory_atomics_compute_what_the_ir_says() {
+    let ir = format!("{}{WAIT_NOTIFY_IR}", atomic_ops_ir());
+    run_threads_in_node(
+        "atomic-ops",
+        &ir,
+        r#"
+        const P = cells;
+        const GUARD = 0xA5C3_5A3C_96E1_1E69n;
+        const model = {
+            xchg: (o, v) => v, add: (o, v) => o + v, sub: (o, v) => o - v, and: (o, v) => o & v, nand: (o, v) => ~(o & v),
+            or: (o, v) => o | v, xor: (o, v) => o ^ v,
+        };
+        for (const bits of [8, 16, 32, 64]) {
+            const ty = `i${bits}`;
+            const mask = (1n << BigInt(bits)) - 1n;
+            const u = x => BigInt.asUintN(bits, BigInt(x));
+            const s = x => BigInt.asIntN(bits, BigInt(x));
+            const sign = 1n << BigInt(bits - 1);
+            const values = [0n, 1n, 2n, mask, mask - 1n, sign, sign - 1n, sign + 1n, 0x5Bn & mask, 0xC3A5_96E1_0F1E_2D3Cn & mask];
+            // A narrow operand arrives with dirty high bits; a 32-bit one as
+            // a signed number; a 64-bit one as a BigInt.
+            const arg = x => bits === 64 ? s(x) : bits === 32 ? Number(s(x)) : Number(BigInt.asIntN(32, x | (0x5A5A_0000n & ~mask) | 0x8000_0000n));
+            // The cell holds `o` and the bytes around it a guard no access
+            // of this width may touch.
+            const set = o => view.setBigUint64(P, (GUARD & ~mask) | o, true);
+            const get = () => view.getBigUint64(P, true);
+            const check = (what, got, want, cell) => {
+                assert.equal(u(got), want, `${what}: result`);
+                assert.equal(get(), (GUARD & ~mask) | cell, `${what}: memory`);
+            };
+            for (const o of values) {
+                set(o);
+                check(`load_${ty}(${o})`, e[`load_${ty}`](P), o, o);
+                for (const v of values) {
+                    set(o);
+                    e[`store_${ty}`](P, arg(v));
+                    assert.equal(get(), (GUARD & ~mask) | v, `store_${ty}(${v})`);
+                    for (const [op, f] of Object.entries(model)) {
+                        set(o);
+                        check(`${op}_${ty}(${o}, ${v})`, e[`${op}_${ty}`](P, arg(v)), o, u(f(o, v)));
+                    }
+                    const minmax = {
+                        smin: s(o) < s(v) ? o : v, smax: s(o) > s(v) ? o : v,
+                        umin: o < v ? o : v, umax: o > v ? o : v,
+                    };
+                    for (const [op, want] of Object.entries(minmax)) {
+                        set(o);
+                        check(`${op}_${ty}(${o}, ${v})`, e[`${op}_${ty}`](P, arg(v)), o, want);
+                    }
+                    // Compare-exchange: stores only when the cell holds the
+                    // expected value, and returns what it held either way.
+                    for (const r of [0n, mask, 0x77n & mask]) {
+                        set(o);
+                        check(`cas_${ty}(${o}, ${v}, ${r})`, e[`cas_${ty}`](P, arg(v), arg(r)), o, o === v ? r : o);
+                    }
+                }
+            }
+        }
+        e.fence();
+        // An unaligned atomic access traps (a plain one would not).
+        assert.throws(() => e.load_i32(P + 1), WebAssembly.RuntimeError);
+        assert.throws(() => e.add_i64(P + 4, 1n), WebAssembly.RuntimeError);
+        assert.throws(() => e.cas_i16(P + 1, 0, 0), WebAssembly.RuntimeError);
+        e.load_i8(P + 3);
+
+        // wait / notify on one thread: nobody to wake, a value that is not
+        // the expected one, a timeout.
+        const answers = await spawn(`
+            const P = data;
+            view.setBigUint64(P, 0n, true);
+            const out = [e.notify(P, 1), e.wait32(P, 1, -1n), e.wait64(P, 1n, -1n)];
+            const before = Date.now();
+            out.push(e.wait32(P, 0, 30_000_000n), e.wait64(P, 0n, 30_000_000n));
+            out.push(Date.now() - before >= 50);
+            return out;
+        `, P + 64);
+        assert.deepEqual(answers, [0, 1, 1, 2, 2, true]);
+        "#,
+    );
+}
+
+#[test]
+fn runtime_threads_contend_on_atomics_wake_each_other_and_keep_their_thread_locals() {
+    let ir = format!(
+        r#"{WAIT_NOTIFY_IR}
+data @hits export tls align 4 = "\2a\00\00\00"
+data @mine local tls align 8 = "\00\00\00\00\00\00\00\00"
+data @everyone export data align 4 = "\00\00\00\00"
+
+func @bump(i32, i32) export {{
+block0(p: i32, n: i32):
+  zero = iconst.i32 0
+  jump block1(zero)
+block1(i: i32):
+  done = icmp eq i, n
+  brif done, block3, block2
+block2:
+  one = iconst.i32 1
+  old = atomic_rmw.i32 add seqcst p, one
+  t = tls_addr @hits
+  h = load.i32 t
+  h2 = iadd h, one
+  store h2, t
+  i2 = iadd i, one
+  jump block1(i2)
+block3:
+  return
+}}
+
+func @bump_cas(i32, i32) export {{
+block0(p: i32, n: i32):
+  zero = iconst.i32 0
+  jump block1(zero)
+block1(i: i32):
+  done = icmp eq i, n
+  brif done, block4, block2
+block2:
+  old = atomic_load.i32 seqcst p
+  one = iconst.i32 1
+  new = iadd old, one
+  seen = atomic_cas.i32 seqcst p, old, new
+  ok = icmp eq seen, old
+  brif ok, block3, block2
+block3:
+  k = iconst.i32 1
+  i2 = iadd i, k
+  jump block1(i2)
+block4:
+  return
+}}
+
+func @bump64(i32, i32) export {{
+block0(p: i32, n: i32):
+  zero = iconst.i32 0
+  jump block1(zero)
+block1(i: i32):
+  done = icmp eq i, n
+  brif done, block3, block2
+block2:
+  both = iconst.i64 4294967297
+  old = atomic_rmw.i64 add seqcst p, both
+  one = iconst.i32 1
+  i2 = iadd i, one
+  jump block1(i2)
+block3:
+  return
+}}
+
+func @flip(i32, i32) export {{
+block0(p: i32, n: i32):
+  zero = iconst.i32 0
+  jump block1(zero)
+block1(i: i32):
+  done = icmp eq i, n
+  brif done, block3, block2
+block2:
+  ones = iconst.i8 -1
+  old = atomic_rmw.i8 nand seqcst p, ones
+  one = iconst.i32 1
+  i2 = iadd i, one
+  jump block1(i2)
+block3:
+  return
+}}
+
+func @raise(i32, i32, i32) export {{
+block0(p: i32, from: i32, n: i32):
+  zero = iconst.i32 0
+  jump block1(zero)
+block1(i: i32):
+  done = icmp eq i, n
+  brif done, block3, block2
+block2:
+  v = iadd from, i
+  old = atomic_rmw.i32 umax seqcst p, v
+  one = iconst.i32 1
+  i2 = iadd i, one
+  jump block1(i2)
+block3:
+  return
+}}
+
+func @lower(i32, i32, i32) export {{
+block0(p: i32, from: i32, n: i32):
+  zero = iconst.i32 0
+  jump block1(zero)
+block1(i: i32):
+  done = icmp eq i, n
+  brif done, block3, block2
+block2:
+  w = isub from, i
+  v = trunc.i16 w
+  old = atomic_rmw.i16 smin seqcst p, v
+  one = iconst.i32 1
+  i2 = iadd i, one
+  jump block1(i2)
+block3:
+  return
+}}
+
+func @hits_now() -> i32 export {{
+block0:
+  t = tls_addr @hits
+  h = load.i32 t
+  return h
+}}
+
+func @hits_addr() -> i32 export {{
+block0:
+  t = tls_addr @hits
+  return t
+}}
+
+func @mine_swap(i64) -> i64 export {{
+block0(v: i64):
+  t = tls_addr @mine
+  old = load.i64 t
+  store v, t
+  return old
+}}
+
+func @everyone_addr() -> i32 export {{
+block0:
+  p = symbol_addr @everyone
+  return p
+}}
+"#
+    );
+    run_threads_in_node(
+        "threads",
+        &ir,
+        r#"
+        // The linker's view of the thread-local block: an `i32` and an
+        // `i64`, as LLVM's object gives for the same statics.
+        assert.equal(e.__tls_size.value, 16);
+        assert.equal(e.__tls_align.value, 8);
+        const THREADS = 4, N = 100_000;
+        const [A, B, C, D, E, F, W] = [0, 8, 16, 24, 32, 40, 48].map(o => cells + o);
+        view.setInt16(F, 0x7FFF, true);
+        const results = await Promise.all(Array.from({ length: THREADS }, (_, t) => spawn(`
+            const { t, N, A, B, C, D, E, F } = data;
+            const out = { t, before: e.hits_now(), at: e.hits_addr(), first: e.mine_swap(BigInt(t) + 1000n) };
+            e.bump(A, N);
+            e.bump_cas(B, N);
+            e.bump64(C, N);
+            e.flip(D, N);
+            e.raise(E, 1000 * t, N);
+            e.lower(F, -100 * t, 1000);
+            out.after = e.hits_now();
+            out.mine = e.mine_swap(0n);
+            out.shared = e.everyone_addr();
+            return out;
+        `, { t, N, A, B, C, D, E, F })));
+        // Contention: every increment counted, on each width.
+        assert.equal(view.getUint32(A, true), THREADS * N);
+        assert.equal(view.getUint32(B, true), THREADS * N);
+        assert.equal(view.getBigUint64(C, true), BigInt(THREADS * N) * 4294967297n);
+        // An even number of toggles in all.
+        assert.equal(view.getUint8(D), 0);
+        assert.equal(view.getUint32(E, true), 1000 * (THREADS - 1) + N - 1);
+        assert.equal(view.getInt16(F, true), -100 * (THREADS - 1) - 999);
+        // Thread-locals: each thread starts from the initial values and
+        // only ever sees its own writes, at its own address.
+        for (const r of results) {
+            assert.equal(r.before, 42, `thread ${r.t}`);
+            assert.equal(r.after, 42 + N, `thread ${r.t}`);
+            assert.equal(r.first, 0n, `thread ${r.t}`);
+            assert.equal(r.mine, BigInt(r.t) + 1000n, `thread ${r.t}`);
+        }
+        assert.equal(new Set(results.map(r => r.at)).size, THREADS);
+        // Plain data is the same for everyone.
+        assert.equal(new Set(results.map(r => r.shared)).size, 1);
+
+        // wait / notify between threads: three threads sleep on a cell that
+        // stays 0, and are woken (0), not timed out (2) nor refused (1).
+        const sleepers = Array.from({ length: 3 }, () => spawn(`return e.wait32(data, 0, -1n);`, W));
+        let woken = 0;
+        while (woken < 3) {
+            woken += e.notify(W, 3);
+            await new Promise(resolve => setTimeout(resolve, 5));
+        }
+        assert.deepEqual(await Promise.all(sleepers), [0, 0, 0]);
+        assert.equal(woken, 3);
+        assert.equal(e.notify(W, 3), 0);
+        "#,
     );
 }

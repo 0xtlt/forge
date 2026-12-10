@@ -279,8 +279,13 @@ impl<'tcx> ModuleCx<'tcx> {
         let decl = &mut self.module.decls.funcs[id.index()];
         if tcx.sess.target.arch == rustc_target::spec::Arch::Wasm32 {
             let def_id = instance.def_id();
+            // `#[target_feature(enable = "atomics")]` on a function this
+            // module defines: the module has the feature, as an LLVM
+            // object has every feature one of its functions enables. Its
+            // atomic operations are then real ones and its thread-locals
+            // per thread, and its object says so.
             if linkage.is_definition() && attrs.target_features.iter().any(|f| f.name.as_str() == "atomics") {
-                tcx.dcx().fatal("rustc_codegen_forge: wasm32 +atomics requires LLVM; Forge only supports unshared memory");
+                self.module.decls.wasm_features.insert(forge_ir::WasmFeatures::ATOMICS);
             }
             if let Some(module) = tcx.wasm_import_module_map(def_id.krate).get(&def_id) {
                 let name = attrs.symbol_name.unwrap_or_else(|| tcx.item_name(def_id));

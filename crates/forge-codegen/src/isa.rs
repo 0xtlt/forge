@@ -110,6 +110,9 @@ pub enum RelocTarget {
     WasmType(u32),
     /// WebAssembly object-local unsigned 64x64->high64 multiply helper.
     WasmUmulhi64,
+    /// WebAssembly `__tls_base` global: the address of the running
+    /// thread's block of thread-local data.
+    WasmTlsBase,
 }
 
 /// Relocation kinds. Names follow the instruction field being patched, not a
@@ -183,6 +186,9 @@ pub enum RelocKind {
     X86TpOff32,
     /// x86-64 ELF initial-exec TLS: RIP-relative GOT entry of the offset (`add r, [rip + sym@GOTTPOFF]`).
     X86GotTpOff32,
+    /// WebAssembly `R_WASM_MEMORY_ADDR_TLS_SLEB` (5-byte padded SLEB128,
+    /// with addend): the offset of a thread-local from `__tls_base`.
+    WasmMemoryAddrTlsSleb,
 }
 
 #[derive(serde::Serialize, serde::Deserialize, Copy, Clone, PartialEq, Eq, Hash, Debug)]
