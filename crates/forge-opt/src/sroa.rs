@@ -720,11 +720,30 @@ fn expand_memops(f: &mut Function, an: &Analysis) -> bool {
                         }
                     }
                     let fl = MemFlags::trusted();
+                    // A chunk starts at a cut, which follows a field
+                    // boundary, and an operand's base is any pointer: it is
+                    // `aligned` only where the base is a stack slot access
+                    // that leaves the sum a multiple of the chunk's width.
+                    let aligned = |der: Option<(StackSlot, i64)>, off: i64, ty: Type| {
+                        der.is_some_and(|(s, o)| {
+                            f.slots[s.index()].align >= ty.bytes()
+                                && o.checked_add(off).is_some_and(|x| x % i64::from(ty.bytes()) == 0)
+                        })
+                    };
+                    let dst_der = an.derived(f, dst);
+                    let dst_aligned: Vec<bool> = chunks.iter().map(|&(off, ty)| aligned(dst_der, off, ty)).collect();
+                    let src_aligned: Vec<bool> = if kind == MemOpKind::Set {
+                        Vec::new()
+                    } else {
+                        let src_der = an.derived(f, src);
+                        chunks.iter().map(|&(off, ty)| aligned(src_der, off, ty)).collect()
+                    };
+                    let flag = |aligned: bool| if aligned { fl } else { MemFlags::NOTRAP };
                     match kind {
                         MemOpKind::Set => {
                             let byte = f.resolve(src);
                             let cb = set_const;
-                            for &(off, ty) in &chunks {
+                            for (k, &(off, ty)) in chunks.iter().enumerate() {
                                 let splat = |n: u32| (0..n).fold(0u128, |acc, _| (acc << 8) | 1);
                                 let v = match (ty, cb) {
                                     (Type::V128, Some(k)) => {
@@ -758,22 +777,19 @@ fn expand_memops(f: &mut Function, an: &Analysis) -> bool {
                                         }
                                     }
                                 };
-                                let flags = if ty.is_vector() { MemFlags::NOTRAP } else { fl };
-                                let si = f.make_inst(InstData::Store { flags, value: v, addr: dst, offset: off as i32 }, &[]);
+                                let si = f.make_inst(InstData::Store { flags: flag(dst_aligned[k]), value: v, addr: dst, offset: off as i32 }, &[]);
                                 out.push(si);
                             }
                         }
                         MemOpKind::Copy | MemOpKind::Move => {
-                            // The bytes of a copy are not known to be vector-aligned.
-                            let flags_of = |ty: Type| if ty.is_vector() { MemFlags::NOTRAP } else { fl };
                             let mut vals = Vec::with_capacity(chunks.len());
-                            for &(off, ty) in &chunks {
-                                let (li, lv) = make1(f, InstData::Load { ty, flags: flags_of(ty), addr: src, offset: off as i32 }, ty);
+                            for (k, &(off, ty)) in chunks.iter().enumerate() {
+                                let (li, lv) = make1(f, InstData::Load { ty, flags: flag(src_aligned[k]), addr: src, offset: off as i32 }, ty);
                                 out.push(li);
                                 vals.push(lv);
                             }
-                            for (&(off, ty), &v) in chunks.iter().zip(&vals) {
-                                let si = f.make_inst(InstData::Store { flags: flags_of(ty), value: v, addr: dst, offset: off as i32 }, &[]);
+                            for (k, &(off, _)) in chunks.iter().enumerate() {
+                                let si = f.make_inst(InstData::Store { flags: flag(dst_aligned[k]), value: vals[k], addr: dst, offset: off as i32 }, &[]);
                                 out.push(si);
                             }
                         }
@@ -2878,6 +2894,107 @@ block0(x: i64, y: i64, at: i64):
             let (a, b) = (run_outcome(&before, id, &args, 1000), run_outcome(&after, id, &args, 1000));
             assert_eq!(a.result.unwrap(), b.result.unwrap(), "{at}\n{f}");
         }
+    }
+
+    #[test]
+    fn expanded_memop_chunks_claim_alignment_only_where_it_holds() {
+        // ss0 holds one byte at +1, so the 16-byte copy out of it is cut
+        // there: its chunks start at +1, +2, +10 and +14 of an 8-aligned
+        // slot. The copy from a plain pointer has no alignment at all.
+        let mut module = forge_ir::parse::parse_module(r#"
+func @f(i64, i64) export {
+  ss0 = slot 16 align 8
+  ss1 = slot 16 align 8
+block0(v0: i64, v1: i64):
+  p = stack_addr ss0
+  b = iconst.i8 7
+  store b, p+1
+  q = stack_addr ss1
+  n = iconst.i64 16
+  memcpy q, p, n
+  memcpy q, v1, n
+  return
+}
+"#).unwrap();
+        let f = module.bodies[0].as_mut().unwrap();
+        let rpo: Vec<Block> = crate::util::analyses_rpo(f).rpo().to_vec();
+        let an = analyze(f, &rpo, Vec::new());
+        assert!(expand_memops(f, &an));
+        let mut seen = Vec::new();
+        for (_, i) in f.layout_insts() {
+            let (ty, flags, offset) = match *f.inst(i) {
+                InstData::Load { ty, flags, offset, .. } => (ty, flags, offset),
+                InstData::Store { flags, offset, value, .. } => (f.value_type(value), flags, offset),
+                _ => continue,
+            };
+            let aligned = flags.contains(MemFlags::ALIGNED);
+            assert!(!aligned || i64::from(offset) % i64::from(ty.bytes()) == 0, "{ty} at {offset} claims aligned:\n{f}");
+            seen.push((ty, aligned, offset));
+        }
+        // The word at the start of the 8-aligned slot stays aligned...
+        assert!(seen.contains(&(Type::I64, true, 0)), "{seen:?}\n{f}");
+        // ... the chunks cut at +1 do not, and neither does the load of `v1`.
+        assert!(seen.contains(&(Type::I64, false, 2)), "{seen:?}\n{f}");
+        assert!(seen.contains(&(Type::I32, false, 10)), "{seen:?}\n{f}");
+        assert!(seen.contains(&(Type::I64, false, 0)), "{seen:?}\n{f}");
+    }
+
+    #[test]
+    fn expanded_v256_chunks_claim_alignment_only_where_it_holds() {
+        // ss0 is accessed as two `v256`, so the 64-byte operations on it move
+        // as `v256` chunks. A chunk is `aligned` only on a 32-aligned slot at
+        // a multiple of 32: not on the 8-aligned ss1, not at +16 of the
+        // 32-aligned ss2, and not through the plain pointer `p`.
+        let mut module = forge_ir::parse::parse_module(r#"
+func @f(v256, i64) export {
+  ss0 = slot 64 align 32
+  ss1 = slot 64 align 8
+  ss2 = slot 96 align 32
+block0(a: v256, p: i64):
+  p0 = stack_addr ss0
+  p1 = stack_addr ss1
+  p2 = stack_addr ss2
+  n = iconst.i64 64
+  z = iconst.i8 0
+  x = load.v256 notrap readonly p0
+  y = load.v256 notrap readonly p0+32
+  memset p0, z, n
+  memcpy p1, p0, n
+  memcpy p0, p, n
+  k = iconst.i64 16
+  q = iadd p2, k
+  memcpy q, p0, n
+  return
+}
+"#).unwrap();
+        let f = module.bodies[0].as_mut().unwrap();
+        let rpo: Vec<Block> = crate::util::analyses_rpo(f).rpo().to_vec();
+        let an = analyze(f, &rpo, Vec::new());
+        assert!(expand_memops(f, &an));
+        let mut p0 = None;
+        let mut aligned_chunks = 0;
+        let mut chunks = 0;
+        for (_, i) in f.layout_insts() {
+            let (ty, flags, addr, offset) = match *f.inst(i) {
+                InstData::Load { ty, flags, addr, offset } => (ty, flags, addr, offset),
+                InstData::Store { flags, value, addr, offset } => (f.value_type(value), flags, addr, offset),
+                _ => continue,
+            };
+            // The two loads the function starts with give ss0's address.
+            if flags.contains(MemFlags::READONLY) {
+                p0 = Some(addr);
+                continue;
+            }
+            assert_eq!(ty, Type::V256, "{f}");
+            assert!(flags.contains(MemFlags::NOTRAP), "{f}");
+            let on_ss0 = Some(addr) == p0;
+            assert_eq!(flags.contains(MemFlags::ALIGNED), on_ss0, "v256 at {addr}+{offset}:\n{f}");
+            chunks += 1;
+            aligned_chunks += usize::from(on_ss0);
+        }
+        // Two stores for the memset, two loads and two stores per copy; the
+        // memset, the loads of two copies and the stores of one are on ss0.
+        assert_eq!((chunks, aligned_chunks), (14, 8), "{f}");
     }
 
     #[test]
