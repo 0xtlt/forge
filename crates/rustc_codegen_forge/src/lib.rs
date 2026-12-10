@@ -233,48 +233,15 @@ impl CodegenBackend for ForgeCodegenBackend {
                 Os::None => vec![],
                 _ => vec![sym::neon, Symbol::intern("fp-armv8")],
             },
-            // The x86-64 baseline. Explicit `-Ctarget-feature=+avx/+avx2/+fma`
-            // flags opt in to wider register ABIs and native AVX/FMA lowering.
+            // The x86-64 baseline plus supported features implied by `-Ctarget-cpu`
+            // and `-Ctarget-feature` (clamped to the unmasked Phase 1 + Phase 2 set).
             Arch::X86_64 => {
-                let mut features = vec![Symbol::intern("x87"), Symbol::intern("fxsr"), Symbol::intern("sse"), sym::sse2];
-                let (mut avx, mut avx2, mut fma) = (false, false, false);
-                for f in sess.opts.cg.target_feature.split(',') {
-                    match f.trim() {
-                        "+avx" => avx = true,
-                        "+avx2" => {
-                            avx = true;
-                            avx2 = true;
-                        }
-                        "+fma" => {
-                            avx = true;
-                            fma = true;
-                        }
-                        "-avx" => {
-                            avx = false;
-                            avx2 = false;
-                            fma = false;
-                        }
-                        "-avx2" => avx2 = false,
-                        "-fma" => fma = false,
-                        _ => {}
-                    }
-                }
-                if avx {
-                    features.extend([
-                        Symbol::intern("sse3"),
-                        Symbol::intern("ssse3"),
-                        Symbol::intern("sse4.1"),
-                        Symbol::intern("sse4.2"),
-                        Symbol::intern("avx"),
-                    ]);
-                }
-                if avx2 {
-                    features.push(Symbol::intern("avx2"));
-                }
-                if fma {
-                    features.push(Symbol::intern("fma"));
-                }
-                features
+                let cpu = sess.opts.cg.target_cpu.as_deref().unwrap_or(sess.target.cpu.as_ref());
+                let host_native = host_x86_native_features();
+                x86_target_config_features(cpu, &sess.opts.cg.target_feature, &host_native)
+                    .into_iter()
+                    .map(Symbol::intern)
+                    .collect()
             }
             Arch::Wasm32 => {
                 let mut features = vec![
@@ -798,6 +765,292 @@ fn hide_rust_symbols_of_executable(sess: &Session, crate_info: &mut CrateInfo) {
 #[unsafe(no_mangle)]
 pub fn __rustc_codegen_backend() -> Box<dyn CodegenBackend> {
     Box::new(ForgeCodegenBackend::new())
+}
+
+#[cfg(target_arch = "x86_64")]
+fn host_x86_native_features() -> Vec<&'static str> {
+    let mut out = Vec::new();
+    if std::is_x86_feature_detected!("sse3") {
+        out.push("sse3");
+    }
+    if std::is_x86_feature_detected!("ssse3") {
+        out.push("ssse3");
+    }
+    if std::is_x86_feature_detected!("sse4.1") {
+        out.push("sse4.1");
+    }
+    if std::is_x86_feature_detected!("sse4.2") {
+        out.push("sse4.2");
+    }
+    if std::is_x86_feature_detected!("popcnt") {
+        out.push("popcnt");
+    }
+    if std::is_x86_feature_detected!("pclmulqdq") {
+        out.push("pclmulqdq");
+    }
+    if std::is_x86_feature_detected!("aes") {
+        out.push("aes");
+    }
+    if std::is_x86_feature_detected!("sha") {
+        out.push("sha");
+    }
+    if std::is_x86_feature_detected!("bmi1") {
+        out.push("bmi1");
+    }
+    if std::is_x86_feature_detected!("bmi2") {
+        out.push("bmi2");
+    }
+    if std::is_x86_feature_detected!("lzcnt") {
+        out.push("lzcnt");
+    }
+    if std::is_x86_feature_detected!("avx") {
+        out.push("avx");
+    }
+    if std::is_x86_feature_detected!("avx2") {
+        out.push("avx2");
+    }
+    if std::is_x86_feature_detected!("fma") {
+        out.push("fma");
+    }
+    out
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+fn host_x86_native_features() -> Vec<&'static str> {
+    Vec::new()
+}
+
+/// Computes `TargetConfig::internal_target_features` for x86-64 from
+/// `-Ctarget-cpu` and `-Ctarget-feature`, clamped to the features Forge
+/// exposes natively (never exposing masked features such as `f16c` or
+/// `avx512*`, while honoring their `avx`/`avx2`/`fma` implications).
+fn x86_target_config_features(cpu: &str, target_feature: &str, host_native: &[&str]) -> Vec<&'static str> {
+    #[derive(Default)]
+    struct Feats {
+        sse3: bool,
+        ssse3: bool,
+        sse41: bool,
+        sse42: bool,
+        popcnt: bool,
+        pclmulqdq: bool,
+        aes: bool,
+        sha: bool,
+        bmi1: bool,
+        bmi2: bool,
+        lzcnt: bool,
+        avx: bool,
+        avx2: bool,
+        fma: bool,
+    }
+    impl Feats {
+        fn enable(&mut self, feat: &str) {
+            match feat {
+                "sse3" => self.sse3 = true,
+                "ssse3" => {
+                    self.sse3 = true;
+                    self.ssse3 = true;
+                }
+                "sse4.1" => {
+                    self.sse3 = true;
+                    self.ssse3 = true;
+                    self.sse41 = true;
+                }
+                "sse4.2" => {
+                    self.sse3 = true;
+                    self.ssse3 = true;
+                    self.sse41 = true;
+                    self.sse42 = true;
+                }
+                "popcnt" => self.popcnt = true,
+                "pclmulqdq" => self.pclmulqdq = true,
+                "aes" => self.aes = true,
+                "sha" => self.sha = true,
+                "bmi1" => self.bmi1 = true,
+                "bmi2" => self.bmi2 = true,
+                "lzcnt" => self.lzcnt = true,
+                "avx" | "f16c" => {
+                    self.enable("sse4.2");
+                    self.avx = true;
+                }
+                "vpclmulqdq" => {
+                    self.enable("avx");
+                    self.pclmulqdq = true;
+                }
+                "avx2" | "avxvnni" => {
+                    self.enable("avx");
+                    self.avx2 = true;
+                }
+                "vaes" => {
+                    self.enable("avx2");
+                    self.aes = true;
+                }
+                "fma" => {
+                    self.enable("avx");
+                    self.fma = true;
+                }
+                f if f.starts_with("avx512") => {
+                    self.enable("avx2");
+                    self.fma = true;
+                }
+                _ => {}
+            }
+        }
+        fn disable(&mut self, feat: &str) {
+            match feat {
+                "sse3" => {
+                    self.sse3 = false;
+                    self.disable("ssse3");
+                }
+                "ssse3" => {
+                    self.ssse3 = false;
+                    self.disable("sse4.1");
+                }
+                "sse4.1" => {
+                    self.sse41 = false;
+                    self.disable("sse4.2");
+                }
+                "sse4.2" => {
+                    self.sse42 = false;
+                    self.disable("avx");
+                }
+                "popcnt" => self.popcnt = false,
+                "pclmulqdq" => self.pclmulqdq = false,
+                "aes" => self.aes = false,
+                "sha" => self.sha = false,
+                "bmi1" => self.bmi1 = false,
+                "bmi2" => self.bmi2 = false,
+                "lzcnt" => self.lzcnt = false,
+                "avx" => {
+                    self.avx = false;
+                    self.avx2 = false;
+                    self.fma = false;
+                }
+                "avx2" => self.avx2 = false,
+                "fma" => self.fma = false,
+                _ => {}
+            }
+        }
+    }
+
+    let mut f = Feats::default();
+    match cpu.trim().to_ascii_lowercase().as_str() {
+        "native" => {
+            for &feat in host_native {
+                f.enable(feat);
+            }
+        }
+        "x86-64-v3"
+        | "x86-64-v4"
+        | "haswell"
+        | "core-avx2"
+        | "broadwell"
+        | "skylake"
+        | "skylake-avx512"
+        | "skx"
+        | "cascadelake"
+        | "cooperlake"
+        | "cannonlake"
+        | "icelake-client"
+        | "icelake-server"
+        | "tigerlake"
+        | "rocketlake"
+        | "alderlake"
+        | "raptorlake"
+        | "meteorlake"
+        | "arrowlake"
+        | "arrowlake-s"
+        | "lunarlake"
+        | "pantherlake"
+        | "sapphirerapids"
+        | "emeraldrapids"
+        | "graniterapids"
+        | "graniterapids-d"
+        | "sierraforest"
+        | "grandridge"
+        | "clearwaterforest"
+        | "znver1"
+        | "znver2"
+        | "znver3"
+        | "znver4"
+        | "znver5"
+        | "bdver4" => {
+            f.enable("avx2");
+            f.fma = true;
+            f.popcnt = true;
+            f.bmi1 = true;
+            f.bmi2 = true;
+            f.lzcnt = true;
+        }
+        "bdver2" | "bdver3" => {
+            f.enable("fma");
+            f.popcnt = true;
+            f.bmi1 = true;
+            f.lzcnt = true;
+        }
+        "sandybridge" | "corei7-avx" | "ivybridge" | "core-avx-i" | "bdver1" | "btver2" => {
+            f.enable("avx");
+            f.popcnt = true;
+        }
+        "x86-64-v2" | "nehalem" | "westmere" | "silvermont" | "goldmont" | "goldmont-plus" | "tremont" | "gracemont" => {
+            f.enable("sse4.2");
+            f.popcnt = true;
+        }
+        _ => {}
+    }
+
+    for token in target_feature.split(',') {
+        let token = token.trim();
+        if let Some(name) = token.strip_prefix('+') {
+            f.enable(name);
+        } else if let Some(name) = token.strip_prefix('-') {
+            f.disable(name);
+        }
+    }
+
+    let mut features = vec!["x87", "fxsr", "sse", "sse2"];
+    if f.sse3 {
+        features.push("sse3");
+    }
+    if f.ssse3 {
+        features.push("ssse3");
+    }
+    if f.sse41 {
+        features.push("sse4.1");
+    }
+    if f.sse42 {
+        features.push("sse4.2");
+    }
+    if f.popcnt {
+        features.push("popcnt");
+    }
+    if f.pclmulqdq {
+        features.push("pclmulqdq");
+    }
+    if f.aes {
+        features.push("aes");
+    }
+    if f.sha {
+        features.push("sha");
+    }
+    if f.bmi1 {
+        features.push("bmi1");
+    }
+    if f.bmi2 {
+        features.push("bmi2");
+    }
+    if f.lzcnt {
+        features.push("lzcnt");
+    }
+    if f.avx {
+        features.push("avx");
+    }
+    if f.avx2 {
+        features.push("avx2");
+    }
+    if f.fma {
+        features.push("fma");
+    }
+    features
 }
 
 /// Whether wasm32 code may use SIMD128: `-Ctarget-feature=+simd128` (or
@@ -2621,5 +2874,40 @@ fn main() {
                 );
             }
         }
+    }
+
+    #[test]
+    fn x86_target_config_parses_cpus_and_feature_implications() {
+        let base = super::x86_target_config_features("x86-64", "", &[]);
+        assert_eq!(base, vec!["x87", "fxsr", "sse", "sse2"]);
+
+        for cpu in ["haswell", "x86-64-v3", "x86-64-v4", "skylake-avx512", "znver4"] {
+            let feats = super::x86_target_config_features(cpu, "", &[]);
+            for req in ["sse3", "ssse3", "sse4.1", "sse4.2", "popcnt", "bmi1", "bmi2", "lzcnt", "avx", "avx2", "fma"] {
+                assert!(feats.contains(&req), "{cpu}: expected {req} in {feats:?}");
+            }
+            for masked in ["f16c", "avx512f", "avx512bw", "avx512vl", "vaes", "vpclmulqdq"] {
+                assert!(!feats.contains(&masked), "{cpu}: must not expose masked {masked}");
+            }
+        }
+
+        let sb = super::x86_target_config_features("sandybridge", "", &[]);
+        assert!(sb.contains(&"avx"));
+        assert!(!sb.contains(&"avx2"));
+        assert!(!sb.contains(&"fma"));
+
+        let no_fma = super::x86_target_config_features("haswell", "-fma", &[]);
+        assert!(no_fma.contains(&"avx") && no_fma.contains(&"avx2") && !no_fma.contains(&"fma"));
+
+        let no_avx = super::x86_target_config_features("haswell", "-avx", &[]);
+        assert!(!no_avx.contains(&"avx") && !no_avx.contains(&"avx2") && !no_avx.contains(&"fma"));
+
+        let avx512 = super::x86_target_config_features("x86-64", "+avx512f", &[]);
+        assert!(avx512.contains(&"avx") && avx512.contains(&"avx2") && avx512.contains(&"fma"));
+        assert!(!avx512.contains(&"avx512f"));
+
+        let native = super::x86_target_config_features("native", "", &["avx", "avx2", "fma", "avx512f", "f16c"]);
+        assert!(native.contains(&"avx") && native.contains(&"avx2") && native.contains(&"fma"));
+        assert!(!native.contains(&"avx512f") && !native.contains(&"f16c"));
     }
 }

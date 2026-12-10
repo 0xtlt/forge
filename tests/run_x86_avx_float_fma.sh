@@ -21,6 +21,12 @@ for opt in ${OPTS:-0 1 2 3}; do
         "$OUT/llvm-$opt" > "$OUT/llvm-$opt.txt"
         "$OUT/forge-$opt" > "$OUT/forge-$opt.txt"
         cmp "$OUT/llvm-$opt.txt" "$OUT/forge-$opt.txt"
+        if [ "$opt" = "2" ]; then
+            FORGE_NO_V256=1 "$RUSTC" "+$TOOLCHAIN" --edition=2021 --target "$TARGET" -Copt-level="$opt" \
+                "-Zcodegen-backend=$PLUGIN" "$ROOT/tests/rust/x86_avx_float_fma.rs" -o "$OUT/forge-nov256-$opt"
+            "$OUT/forge-nov256-$opt" > "$OUT/forge-nov256-$opt.txt"
+            cmp "$OUT/llvm-$opt.txt" "$OUT/forge-nov256-$opt.txt"
+        fi
         echo "x86 AVX Float + FMA $TARGET O$opt: $(cat "$OUT/forge-$opt.txt")"
     else
         echo "x86 AVX Float + FMA $TARGET O$opt: compiled OK"

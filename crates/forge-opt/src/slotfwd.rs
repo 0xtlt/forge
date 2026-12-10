@@ -265,8 +265,9 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
     let mut changed = false;
     let mut alias_bloom = 0u64;
     let mut entry_zero_i64: Option<(Inst, Value)> = None;
-    for sl in &sc.slots[..f.slots.len()] {
-        if sl.bad || sl.loads.is_empty() {
+    let defer_wide = crate::util::defer_wide_slots();
+    for (si, sl) in sc.slots[..f.slots.len()].iter().enumerate() {
+        if sl.bad || sl.loads.is_empty() || (defer_wide && f.slots[si].size >= 32) {
             continue;
         }
         for load in &sl.loads {

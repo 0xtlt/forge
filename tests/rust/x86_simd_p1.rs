@@ -1,8 +1,9 @@
-// End-to-end runtime-detection and execution test for x86-64 SIMD Phase 1B:
-// verifies `is_x86_feature_detected!` and CPUID unmasking for SSE3, PCLMULQDQ,
-// SSSE3, SSE4.1, SSE4.2, BMI1, and BMI2 (while keeping AVX/AVX2/FMA/AVX-512*
-// masked under Forge), and exercises real intrinsics across all 7 features plus
-// SHA-NI combined with SSSE3/SSE4.1.
+// End-to-end runtime-detection and execution test for x86-64 SIMD Phase 1B +
+// Phase 2E unmasking: verifies `is_x86_feature_detected!`, CPUID, and native
+// `xgetbv` for SSE3, PCLMULQDQ, SSSE3, SSE4.1, SSE4.2, BMI1, BMI2, AVX, AVX2,
+// and FMA (while keeping F16C and AVX-512*/VAES/VPCLMULQDQ/GFNI/SHA-512/SM3/SM4
+// masked under Forge), and exercises real intrinsics across all Phase 1
+// features plus SHA-NI combined with SSSE3/SSE4.1.
 
 #[cfg(target_arch = "x86_64")]
 mod x86 {
@@ -448,6 +449,9 @@ mod x86 {
         let has_bmi1 = is_x86_feature_detected!("bmi1");
         let has_bmi2 = is_x86_feature_detected!("bmi2");
         let has_sha = is_x86_feature_detected!("sha");
+        let has_avx = is_x86_feature_detected!("avx");
+        let has_avx2 = is_x86_feature_detected!("avx2");
+        let has_fma = is_x86_feature_detected!("fma");
 
         if require_p1 {
             assert!(has_sse3, "expected sse3");
@@ -460,12 +464,41 @@ mod x86 {
         }
 
         if assert_forge_mask {
-            assert!(!is_x86_feature_detected!("avx"), "avx must remain masked");
-            assert!(!is_x86_feature_detected!("avx2"), "avx2 must remain masked");
-            assert!(!is_x86_feature_detected!("fma"), "fma must remain masked");
+            let l1 = __cpuid(1);
+            let l7_0 = __cpuid_count(7, 0);
+            let osxsave = (l1.ecx & (1 << 27)) != 0;
+            let xcr0_avx = if osxsave {
+                let (lo, _hi): (u32, u32);
+                unsafe {
+                    core::arch::asm!(
+                        "xgetbv",
+                        in("ecx") 0u32,
+                        lateout("eax") lo,
+                        lateout("edx") _hi,
+                        options(nomem, nostack, preserves_flags),
+                    );
+                }
+                (lo & 0b110) == 0b110
+            } else {
+                false
+            };
+            let expect_avx = osxsave && xcr0_avx && (l1.ecx & (1 << 28)) != 0;
+            let expect_avx2 = expect_avx && (l7_0.ebx & (1 << 5)) != 0;
+            let expect_fma = expect_avx && (l1.ecx & (1 << 12)) != 0;
+            assert_eq!(has_avx, expect_avx, "avx std_detect vs cpuid+xgetbv");
+            assert_eq!(has_avx2, expect_avx2, "avx2 std_detect vs cpuid+xgetbv");
+            assert_eq!(has_fma, expect_fma, "fma std_detect vs cpuid+xgetbv");
+            assert_eq!(
+                is_x86_feature_detected!("xsave"),
+                (l1.ecx & (1 << 26)) != 0,
+                "xsave std_detect vs cpuid"
+            );
+            if has_avx {
+                assert_eq!(has_bmi1, (l7_0.ebx & (1 << 3)) != 0, "bmi1 should stay enabled with avx");
+                assert_eq!(has_bmi2, (l7_0.ebx & (1 << 8)) != 0, "bmi2 should stay enabled with avx");
+            }
             assert!(!is_x86_feature_detected!("avx512f"), "avx512f must remain masked");
             assert!(!is_x86_feature_detected!("f16c"), "f16c must remain masked");
-            assert!(!is_x86_feature_detected!("xsave"), "xsave must remain masked");
             assert!(!is_x86_feature_detected!("vaes"), "vaes must remain masked");
             assert!(!is_x86_feature_detected!("vpclmulqdq"), "vpclmulqdq must remain masked");
             assert!(!is_x86_feature_detected!("gfni"), "gfni must remain masked");
@@ -501,7 +534,7 @@ mod x86 {
         }
 
         println!(
-            "x86_simd_p1 sse3={has_sse3} pclmulqdq={has_pclmulqdq} ssse3={has_ssse3} sse4.1={has_sse41} sse4.2={has_sse42} bmi1={has_bmi1} bmi2={has_bmi2} sha={has_sha} hash={:016x}",
+            "x86_simd_p1 sse3={has_sse3} pclmulqdq={has_pclmulqdq} ssse3={has_ssse3} sse4.1={has_sse41} sse4.2={has_sse42} bmi1={has_bmi1} bmi2={has_bmi2} sha={has_sha} avx={has_avx} avx2={has_avx2} fma={has_fma} hash={:016x}",
             h.0
         );
     }

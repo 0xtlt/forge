@@ -1,13 +1,15 @@
 #!/bin/sh
-# Direct execution test for x86-64 CPUID masking (Phase 1 extensions, AES-NI,
-# and SHA-NI unmasked; AVX/AVX2/AVX-512* kept masked) and native AES-NI /
-# SHA-NI / CRC32C codegen.
+# Direct execution test for x86-64 CPUID masking (Phase 1 + Phase 2 AVX/AVX2/FMA
+# unmasked; F16C/AVX-512* kept masked) and native AES-NI / SHA-NI / CRC32C codegen.
 set -eu
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 TOOLCHAIN=${FORGE_TOOLCHAIN:-$(sed -n 's/^channel *= *"\([^"]*\)".*/\1/p' "$ROOT/rust-toolchain.toml")}
 PLUGIN=${PLUGIN:-$ROOT/target-plugin/release/librustc_codegen_forge.dylib}
 OUT=${OUT:-$ROOT/target-tests/x86-cpuid-crypto}
 TARGET=${TARGET:-x86_64-apple-darwin}
+if [ "$(uname -m)" = "arm64" ]; then
+    export ROSETTA_ADVERTISE_AVX=1
+fi
 mkdir -p "$OUT"
 for opt in ${OPTS:-0 1 2 3}; do
     for backend in llvm forge; do

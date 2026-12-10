@@ -243,8 +243,18 @@ mod x86 {
         assert_eq!(has_lzcnt, (ext1.ecx & (1 << 5)) != 0, "lzcnt std_detect vs cpuid");
 
         if assert_forge_mask {
-            let l1_keep = (1 << 0) | (1 << 1) | (1 << 9) | (1 << 19) | (1 << 20) | (1 << 23) | (1 << 25);
-            let l7_ebx_keep = (1 << 3) | (1 << 8) | (1 << 29);
+            let l1_keep = (1 << 0)
+                | (1 << 1)
+                | (1 << 9)
+                | (1 << 12)
+                | (1 << 19)
+                | (1 << 20)
+                | (1 << 23)
+                | (1 << 25)
+                | (1 << 26)
+                | (1 << 27)
+                | (1 << 28);
+            let l7_ebx_keep = (1 << 3) | (1 << 5) | (1 << 8) | (1 << 29);
             assert_eq!(l1.ecx & !l1_keep, 0, "unexpected leaf 1 ecx bits: {:#x}", l1.ecx);
             assert_eq!(l7_0.eax, 0, "leaf 7 subleaf 0 eax must be masked");
             assert_eq!(l7_0.ebx & !l7_ebx_keep, 0, "unexpected leaf 7 subleaf 0 ebx bits: {:#x}", l7_0.ebx);
@@ -252,8 +262,38 @@ mod x86 {
             assert_eq!(l7_0.edx, 0, "leaf 7 subleaf 0 edx must be masked");
             assert_eq!((l7_1.eax, l7_1.ebx, l7_1.ecx, l7_1.edx), (0, 0, 0, 0), "leaf 7 subleaf 1 must be masked");
             assert_eq!(ext1.ecx & !(1 << 5), 0, "unexpected ext1 ecx bits: {:#x}", ext1.ecx);
-            assert!(!is_x86_feature_detected!("avx"));
-            assert!(!is_x86_feature_detected!("avx2"));
+
+            let osxsave = (l1.ecx & (1 << 27)) != 0;
+            let xcr0_avx = if osxsave {
+                let (lo, _hi): (u32, u32);
+                unsafe {
+                    core::arch::asm!(
+                        "xgetbv",
+                        in("ecx") 0u32,
+                        lateout("eax") lo,
+                        lateout("edx") _hi,
+                        options(nomem, nostack, preserves_flags),
+                    );
+                }
+                (lo & 0b110) == 0b110
+            } else {
+                false
+            };
+            let expect_avx = osxsave && xcr0_avx && (l1.ecx & (1 << 28)) != 0;
+            let expect_avx2 = expect_avx && (l7_0.ebx & (1 << 5)) != 0;
+            let expect_fma = expect_avx && (l1.ecx & (1 << 12)) != 0;
+            assert_eq!(is_x86_feature_detected!("avx"), expect_avx, "avx std_detect vs cpuid+xgetbv");
+            assert_eq!(is_x86_feature_detected!("avx2"), expect_avx2, "avx2 std_detect vs cpuid+xgetbv");
+            assert_eq!(is_x86_feature_detected!("fma"), expect_fma, "fma std_detect vs cpuid+xgetbv");
+            assert_eq!(
+                is_x86_feature_detected!("xsave"),
+                (l1.ecx & (1 << 26)) != 0,
+                "xsave std_detect vs cpuid"
+            );
+            if expect_avx {
+                assert_eq!(has_bmi1, (l7_0.ebx & (1 << 3)) != 0, "bmi1 std_detect vs cpuid with avx");
+                assert_eq!(has_bmi2, (l7_0.ebx & (1 << 8)) != 0, "bmi2 std_detect vs cpuid with avx");
+            }
             assert!(!is_x86_feature_detected!("avx512f"));
             assert!(!is_x86_feature_detected!("vaes"));
             assert!(!is_x86_feature_detected!("vpclmulqdq"));
@@ -261,9 +301,7 @@ mod x86 {
             assert!(!is_x86_feature_detected!("sha512"));
             assert!(!is_x86_feature_detected!("sm3"));
             assert!(!is_x86_feature_detected!("sm4"));
-            assert!(!is_x86_feature_detected!("fma"));
             assert!(!is_x86_feature_detected!("f16c"));
-            assert!(!is_x86_feature_detected!("xsave"));
         }
 
         // Keep SHA-NI functions live in codegen even on hosts without SHA-NI.
