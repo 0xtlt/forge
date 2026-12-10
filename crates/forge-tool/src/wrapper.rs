@@ -227,6 +227,13 @@ pub fn host_supported(host: &str) -> bool {
     NATIVE_HOSTS.contains(&host) || is_experimental_windows(host)
 }
 
+/// Can a build with these `FORGE_LTO` and `FORGE_LAZY_LIBS` have libraries
+/// without native code ([`Invocation::deferred_side`])? Otherwise
+/// `FORGE_LAZY_LIBS=0` changes nothing in what is compiled.
+pub(crate) fn defers_native_code(lto: Option<&str>, lazy_libs: Option<&str>) -> bool {
+    (lto == Some("auto") && lazy_libs != Some("0")) || (lto == Some("1") && lazy_libs == Some("1"))
+}
+
 pub fn is_linux_gnu_host(host: &str) -> bool {
     matches!(host, "aarch64-unknown-linux-gnu" | "x86_64-unknown-linux-gnu")
 }
@@ -377,6 +384,45 @@ impl Ctx {
             },
             no_llvm_fallback: var("__FORGE_NO_LLVM_FALLBACK").is_some(),
         })
+    }
+}
+
+/// Which of the front-end's settings a unit's compilation depends on. The
+/// wrapper records the matching configuration id (`front::compilation_config`)
+/// in the unit's dep-info, and cargo compiles the unit again when that id
+/// changes: a unit only depends on the settings of its own scope, so that a
+/// change of the others leaves its fingerprint alone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ConfigScope {
+    /// Target code, and any unit of a build without the Forge backend:
+    /// every setting.
+    Target,
+    /// The host code of a Forge build that LLVM compiles (proc-macros; the
+    /// build scripts and host libraries of a cross or `panic = "abort"`
+    /// build): what decides that it is host code, and what LLVM is told.
+    /// Not the plugin, nor its settings.
+    Host,
+    /// A unit that only writes metadata (`cargo check`): what changes the
+    /// paths rustc writes. No backend sees it.
+    Check,
+}
+
+impl ConfigScope {
+    pub(crate) const ALL: [ConfigScope; 3] = [ConfigScope::Target, ConfigScope::Host, ConfigScope::Check];
+
+    /// The variable that holds this scope's configuration id.
+    pub(crate) fn env(self) -> &'static str {
+        match self {
+            ConfigScope::Target => "__FORGE_CONFIG_ID",
+            ConfigScope::Host => "__FORGE_HOST_CONFIG_ID",
+            ConfigScope::Check => "__FORGE_CHECK_CONFIG_ID",
+        }
+    }
+
+    /// Does this encoded dep-info of cargo's (a fingerprint's `dep-*` file)
+    /// say that `forge` compiled the unit, under any scope?
+    pub(crate) fn recorded_in(dep_info: &[u8]) -> bool {
+        Self::ALL.iter().any(|scope| contains(dep_info, scope.env().as_bytes()))
     }
 }
 
@@ -775,8 +821,7 @@ impl<'a> Invocation<'a> {
 
     /// [`Invocation::deferred_side`], given `FORGE_LTO` and `FORGE_LAZY_LIBS`.
     fn deferred_side_with(&self, lto: Option<&str>, lazy_libs: Option<&str>) -> bool {
-        (self.target.is_some() || self.panic_abort || self.per_unit_dirs())
-            && ((lto == Some("auto") && lazy_libs != Some("0")) || (lto == Some("1") && lazy_libs == Some("1")))
+        (self.target.is_some() || self.panic_abort || self.per_unit_dirs()) && defers_native_code(lto, lazy_libs)
     }
 
     /// Cargo's layout with one output directory per unit
@@ -870,6 +915,24 @@ impl<'a> Invocation<'a> {
             && !(self.crate_name == "proc_macro" && self.target.is_some_and(|t| !t.starts_with("aarch64") && !t.starts_with("arm64")))
             && self.target.is_none_or(supported_target)
             && self.emit.contains(&"link")
+    }
+
+    /// The settings this unit's compilation depends on ([`ConfigScope`]).
+    ///
+    /// Host scope only in a build with the Forge backend, for a unit the
+    /// build's own settings make host code that LLVM compiles: the same
+    /// settings are in that scope's id, so a build that would give the unit
+    /// to Forge has another id. Without the backend nothing tells host
+    /// code from target code (`-C panic=abort` aside), and every unit that
+    /// generates code keeps the whole configuration.
+    pub(crate) fn config_scope(&self, ctx: &Ctx) -> ConfigScope {
+        if self.is_check() {
+            ConfigScope::Check
+        } else if ctx.backend.is_some() && !self.target_code(ctx) && !(ctx.host_macros && self.host_code(ctx)) {
+            ConfigScope::Host
+        } else {
+            ConfigScope::Target
+        }
     }
 
     /// The host code `FORGE_HOST_MACROS` is about: a proc-macro, or a
@@ -5976,12 +6039,15 @@ pub fn run(args: &[String]) -> i32 {
         let target = inv.target.map_or_else(|| ctx.host.clone(), str::to_string);
         (crate::timings::now_us(), inv.crate_name.to_string(), target, inv.crate_types.join(","))
     });
+    let scope = inv.config_scope(&ctx);
     let code = run_invocation(ctx, inv, compiler, rargs, expanded, is_response_file, cargo_incr_dir.as_deref(), warm_cargo_incr);
     if let Some((start, name, target, types)) = timed {
         crate::timings::record_unit(&name, &target, &types, start);
     }
     if code == 0 && let Some(path) = depinfo {
-        let mut deps = vec![("__FORGE_CONFIG_ID", std::env::var("__FORGE_CONFIG_ID").ok())];
+        // The configuration id of the unit's own scope: cargo compiles the
+        // unit again when that one changes, and only then.
+        let mut deps = vec![(scope.env(), std::env::var(scope.env()).ok())];
         if apple {
             deps.extend(APPLE_TOOL_ENV.iter().map(|&k| (k, std::env::var(k).ok())));
         }
@@ -6102,7 +6168,8 @@ fn rewrite_out_dir_arg(args: &[String], rel_out_dir: &str) -> Option<Vec<String>
 /// Cargo reads these comments after the wrapper returns. Add them after
 /// either compilation or restore, and also when the store is disabled.
 /// The store's key already contains these settings; its cached dep-info
-/// need not retain the digest of the invocation that populated it.
+/// need not retain the digest of the invocation that populated it, nor
+/// the id of another scope: a unit depends on one.
 fn record_config_dependencies(path: &Path, deps: &[(&str, Option<String>)]) -> io::Result<()> {
     let text = match fs::read_to_string(path) {
         Ok(text) => text,
@@ -6113,7 +6180,7 @@ fn record_config_dependencies(path: &Path, deps: &[(&str, Option<String>)]) -> i
     for line in text.lines() {
         if let Some(dep) = line.strip_prefix("# env-dep:") {
             let name = dep.split('=').next().unwrap_or(dep);
-            if deps.iter().any(|(k, _)| *k == name) {
+            if deps.iter().any(|(k, _)| *k == name) || ConfigScope::ALL.iter().any(|scope| scope.env() == name) {
                 continue;
             }
         }
@@ -6729,7 +6796,94 @@ mod tests {
             assert_eq!(files, ["src/main.rs"]);
             assert_eq!(env, [("USER_SETTING".into(), Some("value".into())), ("__FORGE_CONFIG_ID".into(), id.map(str::to_owned))]);
         }
+        // A unit depends on one scope: the id another compilation of the
+        // same file recorded for another one goes.
+        for scope in [ConfigScope::Host, ConfigScope::Check, ConfigScope::Target, ConfigScope::Check] {
+            record_config_dependencies(&path, &[(scope.env(), Some("id".into()))]).unwrap();
+            let text = fs::read_to_string(&path).unwrap();
+            assert!(text.starts_with(original));
+            let (_, env) = parse_depinfo(&text);
+            assert_eq!(env, [("USER_SETTING".into(), Some("value".into())), (scope.env().into(), Some("id".into()))]);
+        }
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_unit_depends_on_the_settings_of_its_own_scope() {
+        let f = Fixture::new("config-scope");
+        let mut ctx = f.ctx.clone();
+        let unit = |args: &str| args.split_whitespace().map(str::to_string).collect::<Vec<_>>();
+        // An absolute `--out-dir` on every host: `/t/debug/deps` has no
+        // drive on Windows, and is not a compilation there.
+        let t = &f.paths.target_dir;
+        let scope = |ctx: &Ctx, args: &str| {
+            let args = unit(&format!("--crate-name x src/lib.rs --out-dir {t}/debug/deps {args}"));
+            Invocation::parse(args.iter().map(String::as_str)).unwrap().config_scope(ctx)
+        };
+        let lib = "--crate-type lib --emit=dep-info,metadata,link";
+        let script = "--crate-type bin --emit=dep-info,link";
+        let proc_macro = "--crate-type proc-macro --emit=dep-info,link";
+        let check = "--crate-type lib --emit=dep-info,metadata";
+
+        // An unwinding build for this machine: Forge compiles everything
+        // but proc-macros, and nothing tells a host library from a target
+        // one.
+        ctx.backend = Some("/plugin".into());
+        ctx.unwind = true;
+        assert_eq!(scope(&ctx, lib), ConfigScope::Target);
+        assert_eq!(scope(&ctx, script), ConfigScope::Target);
+        assert_eq!(scope(&ctx, &format!("{lib} --test")), ConfigScope::Target);
+        assert_eq!(scope(&ctx, proc_macro), ConfigScope::Host);
+        assert_eq!(scope(&ctx, &format!("{proc_macro} --test")), ConfigScope::Host);
+        // Metadata only: no backend, whatever the build is.
+        assert_eq!(scope(&ctx, check), ConfigScope::Check);
+        assert_eq!(scope(&ctx, "--crate-type proc-macro --emit=dep-info,metadata"), ConfigScope::Check);
+        // `--host-macros`: Forge compiles the proc-macro.
+        ctx.host_macros = true;
+        assert_eq!(scope(&ctx, proc_macro), ConfigScope::Target);
+        assert_eq!(scope(&ctx, &format!("{proc_macro} --test")), ConfigScope::Host);
+        ctx.host_macros = false;
+
+        // A `panic = "abort"` build: the units that unwind are host code.
+        ctx.unwind = false;
+        assert_eq!(scope(&ctx, lib), ConfigScope::Host);
+        assert_eq!(scope(&ctx, script), ConfigScope::Host);
+        assert_eq!(scope(&ctx, proc_macro), ConfigScope::Host);
+        assert_eq!(scope(&ctx, &format!("{lib} -C panic=abort")), ConfigScope::Target);
+        assert_eq!(scope(&ctx, check), ConfigScope::Check);
+        ctx.host_macros = true;
+        assert_eq!(scope(&ctx, lib), ConfigScope::Target);
+        assert_eq!(scope(&ctx, script), ConfigScope::Host);
+        ctx.host_macros = false;
+
+        // A cross build: the units without `--target` are host code.
+        ctx.unwind = true;
+        ctx.cross = true;
+        assert_eq!(scope(&ctx, lib), ConfigScope::Host);
+        assert_eq!(scope(&ctx, script), ConfigScope::Host);
+        assert_eq!(scope(&ctx, &format!("{lib} --target aarch64-unknown-linux-gnu")), ConfigScope::Target);
+        assert_eq!(scope(&ctx, &format!("{check} --target aarch64-unknown-linux-gnu")), ConfigScope::Check);
+
+        // No Forge backend (`--llvm`, a broken installation): host code
+        // looks like target code, and all of it keeps every setting.
+        ctx.backend = None;
+        ctx.cross = false;
+        ctx.unwind = false;
+        for args in [lib, script, proc_macro] {
+            assert_eq!(scope(&ctx, args), ConfigScope::Target, "{args}");
+        }
+        assert_eq!(scope(&ctx, check), ConfigScope::Check);
+    }
+
+    #[test]
+    fn every_scope_marks_a_fingerprint_as_forge_s() {
+        for scope in ConfigScope::ALL {
+            let dep_info = format!("\u{1}main.rs\0{}\0deadbeef", scope.env());
+            assert!(ConfigScope::recorded_in(dep_info.as_bytes()), "{scope:?}");
+        }
+        assert!(!ConfigScope::recorded_in(b"\x01main.rs\0USER_SETTING\0value"));
+        let names: HashSet<&str> = ConfigScope::ALL.iter().map(|s| s.env()).collect();
+        assert_eq!(names.len(), ConfigScope::ALL.len());
     }
 
     fn args(s: &str) -> Vec<String> {

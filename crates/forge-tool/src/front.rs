@@ -29,7 +29,7 @@ use crate::power::{self, Budget, Host, JobSettings, Jobs, Machine, Mode};
 use crate::scheduler;
 use crate::hash::{self, Hasher};
 use crate::store::{self, GcOpts, Store, human, parse_size};
-use crate::wrapper::{FORGE_TARGETS, HOST_TARGET};
+use crate::wrapper::{ConfigScope, FORGE_TARGETS, HOST_TARGET};
 
 #[cfg(not(any(windows, target_os = "linux")))]
 pub(crate) const PLUGIN: &str = "librustc_codegen_forge.dylib";
@@ -63,8 +63,13 @@ pub enum Kind {
     /// Test and bench harnesses (they catch panics): Forge backend +
     /// store, always unwinding.
     Tests,
-    /// Uses the store without selecting the Forge backend. `package` and
-    /// `publish` still generate target code in their verification builds.
+    /// Generates no target code. `check`, `clippy`, `doc` and `fix` compile
+    /// the host code of the build (build scripts, proc-macros and their
+    /// libraries) as `build` does, with the Forge backend where `build`
+    /// uses it: the units are the same ones in cargo's target directory.
+    /// `package` and `publish` use the store without selecting the Forge
+    /// backend, and still generate target code in their verification
+    /// builds.
     Check,
     /// Does not compile, or is not cargo's own: passed through.
     Plain,
@@ -2260,14 +2265,29 @@ pub(crate) fn host_mismatch(host: &str) -> Option<String> {
 }
 
 /// The backend and effective target list for this build, or why LLVM is used.
+///
+/// A check (`check`, `clippy`, `doc`, `fix`) generates no target code, but
+/// compiles host code: build scripts, proc-macros and their libraries.
+/// Cargo keeps one copy of those units for every command of a profile, so
+/// they are compiled as `build` compiles them, with the same settings: a
+/// check that gave them to LLVM would have cargo compile them again, and
+/// everything that depends on them, each time the user goes from one
+/// command to the other. Where `build` would use LLVM, so does the check,
+/// and says nothing of it.
 fn choose_backend(args: &CargoArgs, kind: Kind, tc: &Toolchain) -> Result<(PathBuf, Vec<String>), Llvm> {
     if args.llvm {
         return Err(Llvm::Expected("--llvm".into()));
     }
     match kind {
-        Kind::Codegen | Kind::Tests => {}
-        _ => return Err(Llvm::NoCode),
+        Kind::Codegen | Kind::Tests => forge_backend(args, tc),
+        Kind::Check if is_frontend_check(args.subcommand.as_deref()) => forge_backend(args, tc).map_err(|_| Llvm::NoCode),
+        _ => Err(Llvm::NoCode),
     }
+}
+
+/// The Forge backend for a build that generates code, or why it cannot be
+/// used.
+fn forge_backend(args: &CargoArgs, tc: &Toolchain) -> Result<(PathBuf, Vec<String>), Llvm> {
     if crate::wrapper::rustc_bootstrap_disabled() {
         return Err(Llvm::Expected("RUSTC_BOOTSTRAP=-1 disables -Zcodegen-backend".into()));
     }
@@ -2826,9 +2846,23 @@ fn linux_gnu_no_lld_env(host: &str, rustc_version: &str, no_lld: bool) -> Option
 }
 
 /// Settings added by the wrapper are invisible to Cargo's command-line
-/// fingerprint. The wrapper records this digest as an environment dependency
-/// in every successful compilation's dep-info, including store hits.
+/// fingerprint. The wrapper records a digest of them as an environment
+/// dependency in every successful compilation's dep-info, including store
+/// hits: the digest of the unit's scope (`wrapper::ConfigScope`), so that
+/// cargo compiles a unit again when a setting it depends on changes, and
+/// only then.
+///
+/// - Target code depends on all of them.
+/// - The host code LLVM compiles in a Forge build (proc-macros; the build
+///   scripts and host libraries of a cross or `panic = "abort"` build)
+///   depends on what makes it host code (`__FORGE_UNWIND`, `__FORGE_CROSS`,
+///   `__FORGE_HOST_MACROS`) and on what LLVM is told: not on the plugin, nor
+///   on its settings (`FORGE_LTO`, `FORGE_LAZY_LIBS`, ...). A new plugin, or
+///   a build that goes on with whole libraries, leaves it alone.
+/// - A unit that only writes metadata depends on what changes the paths in
+///   it, whoever generates the code of the build.
 fn compilation_config<'a>(
+    scope: ConfigScope,
     inherited: impl Iterator<Item = (OsString, OsString)>,
     overrides: impl Iterator<Item = (&'a OsStr, Option<&'a OsStr>)>,
 ) -> String {
@@ -2836,16 +2870,30 @@ fn compilation_config<'a>(
     // front-end threads is as good (the option is UNTRACKED there), and the
     // power mode sets it. A laptop that is unplugged does not build
     // everything again.
-    const SETTINGS: &[&str] = &["__FORGE_BACKEND_ID", "__FORGE_UNWIND", "__FORGE_CROSS"];
-    // Only hashed when the option is on: the id of a build without it is
-    // what it always was.
+    // `settings` are always hashed. `options` only when the option is on:
+    // the id of a build without it is what it always was.
     // `__FORGE_NO_LLVM_FALLBACK`: cargo must compile again what an earlier
     // build may have given to LLVM.
-    const OPTIONS: &[&str] = &["__FORGE_HOST_MACROS", "__FORGE_RELOCATE", "__FORGE_EAGER_CRATES", "__FORGE_NO_LLD", "__FORGE_NO_LLVM_FALLBACK"];
-    let codegen = |name: &str| {
-        (name.starts_with("FORGE_") || name.ends_with("_DEPLOYMENT_TARGET")) && crate::wrapper::tracks_env(name)
+    // `plugin`: the `FORGE_*` settings the plugin reads.
+    let (context, settings, options, plugin): (&str, &[&str], &[&str], bool) = match scope {
+        ConfigScope::Target => (
+            "forge store v2 cargo config",
+            &["__FORGE_BACKEND_ID", "__FORGE_UNWIND", "__FORGE_CROSS"],
+            &["__FORGE_HOST_MACROS", "__FORGE_RELOCATE", "__FORGE_EAGER_CRATES", "__FORGE_NO_LLD", "__FORGE_NO_LLVM_FALLBACK"],
+            true,
+        ),
+        ConfigScope::Host => (
+            "forge store v2 cargo host config",
+            &["__FORGE_UNWIND", "__FORGE_CROSS"],
+            &["__FORGE_HOST_MACROS", "__FORGE_RELOCATE", "__FORGE_NO_LLD"],
+            false,
+        ),
+        ConfigScope::Check => ("forge store v2 cargo check config", &[], &["__FORGE_RELOCATE"], false),
     };
-    let keep = |name: &str| SETTINGS.contains(&name) || OPTIONS.contains(&name) || codegen(name);
+    let codegen = |name: &str| {
+        ((plugin && name.starts_with("FORGE_")) || name.ends_with("_DEPLOYMENT_TARGET")) && crate::wrapper::tracks_env(name)
+    };
+    let keep = |name: &str| settings.contains(&name) || options.contains(&name) || codegen(name);
     let mut vars: BTreeMap<String, OsString> = inherited.filter_map(|(name, value)| {
         let name = name.into_string().ok().filter(|name| keep(name))?;
         Some((name, value))
@@ -2858,12 +2906,12 @@ fn compilation_config<'a>(
             vars.remove(name);
         }
     }
-    let mut h = Hasher::derive_key("forge store v2 cargo config");
-    for &name in SETTINGS {
+    let mut h = Hasher::derive_key(context);
+    for &name in settings {
         h.field(name);
         h.field(vars.get(name).and_then(|v| v.to_str()).unwrap_or_default());
     }
-    for &name in OPTIONS {
+    for &name in options {
         if let Some(value) = vars.get(name).and_then(|v| v.to_str()) {
             h.field(name);
             h.field(value);
@@ -3218,25 +3266,58 @@ fn local_rlib_selection(args: &[String], dir: &Path, manifest: Option<&toml_edit
     Some(implicit)
 }
 
+/// The options of `check`, `clippy`, `doc` and `fix` that `build` does not
+/// take. None has a value, and none selects a package or a target.
+const CHECK_ONLY_FLAGS: &[&str] = &[
+    "--no-deps", "--fix", "--allow-dirty", "--allow-staged", "--allow-no-vcs", "--broken-code", "--edition", "--edition-idioms",
+    "--document-private-items", "--open",
+];
+
+/// The `cargo build` of what a `cargo check`, `clippy`, `doc` or `fix`
+/// command line selects: the same packages and targets, without the options
+/// `build` does not take, and without the arguments after `--`, which are
+/// clippy's.
+fn build_of_check(args: &[String], subcommand_at: usize) -> Vec<String> {
+    let end = args.iter().position(|a| a == "--").unwrap_or(args.len());
+    let mut build = Vec::with_capacity(end);
+    for (i, arg) in args[..end].iter().enumerate() {
+        if i == subcommand_at {
+            build.push("build".to_owned());
+        } else if i < subcommand_at || !CHECK_ONLY_FLAGS.contains(&arg.as_str()) {
+            build.push(arg.clone());
+        }
+    }
+    build
+}
+
 /// Cargo can publish an rlib for use by plain rustc. Its whole dependency
 /// closure needs native objects, including when Cargo reuses a dependency
 /// from a previous executable build. Ask Cargo which targets it selected:
 /// a workspace's default members and explicit package/target selectors can
 /// both change the answer without changing any compiler arguments.
+///
+/// `check`, `clippy`, `doc` and `fix` publish nothing, and are asked what
+/// the build of the same selection publishes: their host code is that
+/// build's, compiled with its settings (see `choose_backend`).
 fn publishes_rlib(parsed: &CargoArgs, toolchain: &Toolchain, dir: &Path, manifest: Option<&toml_edit::Document<String>>) -> bool {
-    match parsed.subcommand.as_deref() {
+    let build;
+    let args = match parsed.subcommand.as_deref() {
         Some("rustc") => return true, // arbitrary trailing rustc arguments
-        Some("b" | "build") => {}
+        Some("b" | "build") => &parsed.cargo,
+        Some("c" | "check" | "clippy" | "d" | "doc" | "fix") => {
+            build = build_of_check(&parsed.cargo, parsed.subcommand_at);
+            &build
+        }
         _ => return false,
-    }
-    if let Some(publishes) = local_rlib_selection(&parsed.cargo, dir, manifest, |all, names, roots| workspace_rlib_selection(toolchain, dir, &parsed.config_args.overrides, all, names, roots)) {
+    };
+    if let Some(publishes) = local_rlib_selection(args, dir, manifest, |all, names, roots| workspace_rlib_selection(toolchain, dir, &parsed.config_args.overrides, all, names, roots)) {
         return publishes;
     }
     let mut query = Command::new(&toolchain.cargo);
     if !toolchain.nightly() {
         query.env("RUSTC_BOOTSTRAP", "1");
     }
-    let graph = query.env("RUSTC", &toolchain.rustc).args(&parsed.cargo).args(["-Zunstable-options", "--unit-graph"]).output();
+    let graph = query.env("RUSTC", &toolchain.rustc).args(args).args(["-Zunstable-options", "--unit-graph"]).output();
     let roots_publish = || -> Option<bool> {
         let output = graph.ok()?;
         if !output.status.success() {
@@ -3266,11 +3347,35 @@ fn eager_note_path(cmd: &Command, store_root: &Path, dir: &Path) -> Option<PathB
     Some(store_root.join(store::STORE_VERSION).join("eager").join(h.hex()))
 }
 
-/// The configuration id of the build `cmd` runs: from the effective
-/// settings, such as the automatic FORGE_LTO value, rather than just the
-/// environment that launched this process.
-fn config_id(cmd: &Command) -> String {
-    compilation_config(std::env::vars_os(), cmd.get_envs())
+/// What the process `cmd` starts will find in the variable `name`.
+fn effective_env(cmd: &Command, name: &str) -> Option<OsString> {
+    match cmd.get_envs().find(|(k, _)| *k == name) {
+        Some((_, value)) => value.map(OsStr::to_owned),
+        None => std::env::var_os(name),
+    }
+}
+
+/// The libraries of the build `cmd` runs keep their native code
+/// (`FORGE_LAZY_LIBS=0`): something links them that cannot make it. Nothing
+/// is set when no library would be without it (`wrapper::defers_native_code`):
+/// the variable is in the configuration id and in the store's keys, and a
+/// build it changes nothing for keeps the units of the other commands.
+fn keep_native_code(cmd: &mut Command) {
+    let var = |name: &str| effective_env(cmd, name).and_then(|v| v.into_string().ok());
+    if crate::wrapper::defers_native_code(var("FORGE_LTO").as_deref(), var("FORGE_LAZY_LIBS").as_deref()) {
+        cmd.env("FORGE_LAZY_LIBS", "0");
+    }
+}
+
+/// Gives `cmd` the configuration ids of the build it runs, one per scope
+/// (`compilation_config`): from the effective settings, such as the
+/// automatic FORGE_LTO value, rather than just the environment that
+/// launched this process.
+fn set_config_ids(cmd: &mut Command) {
+    for scope in ConfigScope::ALL {
+        let id = compilation_config(scope, std::env::vars_os(), cmd.get_envs());
+        cmd.env(scope.env(), id);
+    }
 }
 
 #[cfg(windows)]
@@ -3806,7 +3911,7 @@ fn discover_units_in_fp_dir(
         if dep_stamp.is_none() {
             state.all_settled = false;
         }
-        let has_forge_dep = crate::wrapper::contains(&dep_bytes, b"__FORGE_CONFIG_ID");
+        let has_forge_dep = ConfigScope::recorded_in(&dep_bytes);
         state.units.push(DiscoveredUnit {
             out_dir: out_dir.clone(),
             unit_hash: unit_hash.to_owned(),
@@ -4008,11 +4113,13 @@ fn classify_unit(u: &DiscoveredUnit, classic_depfiles: &HashMap<(bool, String), 
 }
 
 /// Invalidates Cargo fingerprints for target codegen units in `profile_dir`
-/// that were built by plain `cargo` (LLVM, lacking `__FORGE_CONFIG_ID` in their
-/// recorded dep-info), while preserving check-only `.rmeta` units, build
-/// scripts, proc-macros (unless `include_host_macros`), and host-only
-/// dependencies so `cargo check` ↔ `forge check` and `cargo check` ↔ `forge build`
-/// never thrash.
+/// that were built by plain `cargo` (LLVM, lacking any of `forge`'s
+/// configuration ids in their recorded dep-info: see `wrapper::ConfigScope`),
+/// while preserving check-only `.rmeta` units, build scripts, proc-macros
+/// (unless `include_host_macros`), and host-only dependencies so
+/// `cargo check` ↔ `forge check` and `cargo check` ↔ `forge build` never
+/// thrash. A unit `forge` compiled is cargo's to compile again: it depends
+/// on the configuration id of its scope.
 fn invalidate_plain_cargo_units(profile_dir: &Path, include_host_macros: bool, host_macros_only: bool) -> ScanOutcome {
     scan_plain_cargo_units(profile_dir, include_host_macros, host_macros_only, true)
 }
@@ -4623,6 +4730,9 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, install_bins: bool) -> CargoRun
     let mut refresh_after_build = Vec::new();
     match choose_backend(parsed, kind, &tc) {
         Ok((plugin, targets)) => {
+            // A check takes this path for its host code only: what is said
+            // or done about target code is for the commands that have some.
+            let generates_code = kind != Kind::Check;
             // Cargo omits --target for build scripts and their host dependencies.
             if targets.iter().any(|t| t != tc.host()) {
                 cmd.env("__FORGE_CROSS", "1");
@@ -4653,12 +4763,13 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, install_bins: bool) -> CargoRun
             let rustdoc_wrapper = rustdoc.is_file().then(|| std::env::current_exe().ok()).flatten();
             // The target code this build gives to LLVM, known before
             // anything is changed: `--no-llvm-fallback` stops here.
+            // (A check has no target code to give.)
             let mut llvm_units: Vec<&str> = Vec::new();
             // wasm32 code that unwinds is Forge's with exception handling:
             // the wrapper decides for each unit when the flags may enable it.
             let wasm_unwind = wasm_target && (panic != "abort" || kind == Kind::Tests);
             let wasm_eh = wasm_unwind && wasm_exception_handling_possible(&cwd, &parsed.cargo);
-            if wasm_unwind && !wasm_eh {
+            if generates_code && wasm_unwind && !wasm_eh {
                 llvm_units.push("wasm32 units without -Cpanic=abort or -Ctarget-feature=+exception-handling use LLVM");
             }
             if runs_doctests(parsed) {
@@ -4696,6 +4807,7 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, install_bins: bool) -> CargoRun
             // decides either way (`FORGE_LTO=0`: off).
             let user_set_lto = std::env::var_os("FORGE_LTO").is_some();
             if profile.release
+                && generates_code
                 && let Some(warning) = lto_off_warning(&parsed.profile, lto, user_set_lto)
             {
                 eprintln!("{warning}");
@@ -4769,8 +4881,10 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, install_bins: bool) -> CargoRun
             // Invalidate any plain-Cargo LLVM target codegen fingerprints in
             // this profile directory so Forge compiles target units instead of
             // silently reusing LLVM artifacts, without touching `check` `.rmeta`,
-            // build scripts, or host proc-macro fingerprints.
-            if !elsewhere || temp_target.is_none() {
+            // build scripts, or host proc-macro fingerprints. Not for a check:
+            // it needs none of the target code LLVM made, and the next plain
+            // `cargo build` would only compile it again.
+            if generates_code && (!elsewhere || temp_target.is_none()) {
                 refresh_after_build = invalidate_plain_cargo_fingerprints(
                     parsed,
                     &cwd,
@@ -4782,6 +4896,11 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, install_bins: bool) -> CargoRun
                 );
             }
             if let Some(doc_flags) = doc_flags {
+                // Doc tests another backend compiles link the libraries'
+                // own objects. Only a command that runs doc tests pays for
+                // that: `test --no-run`, or a selection without them,
+                // keeps the configuration of `build`.
+                let doctests = runs_doctests(parsed);
                 match doc_flags {
                     Some((flags, added_backend)) => {
                         let mut forward_flags = true;
@@ -4791,7 +4910,9 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, install_bins: bool) -> CargoRun
                         if added_backend && wasm_target {
                             // LLVM doc tests need the native objects even
                             // when some libraries were built with panic=abort.
-                            cmd.env("FORGE_LAZY_LIBS", "0");
+                            if doctests {
+                                keep_native_code(&mut cmd);
+                            }
                             match &rustdoc_wrapper {
                                 Some(exe) => {
                                     cmd.env("RUSTDOC", exe).env("__FORGE_RUSTDOC", &rustdoc);
@@ -4801,8 +4922,8 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, install_bins: bool) -> CargoRun
                         }
                         // Another backend's doc tests link the libraries'
                         // own objects.
-                        if doctest_backend(&flags) != Some(plugin.to_string_lossy().as_ref()) {
-                            cmd.env("FORGE_LAZY_LIBS", "0");
+                        if doctests && doctest_backend(&flags) != Some(plugin.to_string_lossy().as_ref()) {
+                            keep_native_code(&mut cmd);
                         }
                         if forward_flags {
                             cmd.env("CARGO_ENCODED_RUSTDOCFLAGS", flags);
@@ -4810,11 +4931,13 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, install_bins: bool) -> CargoRun
                     }
                     None => {
                         // They link the libraries' own objects.
-                        cmd.env("FORGE_LAZY_LIBS", "0");
+                        if doctests {
+                            keep_native_code(&mut cmd);
+                        }
                     }
                 }
             }
-            if !install_bins && std::env::var("FORGE_BUILD_STD").is_ok_and(|v| !v.is_empty() && v != "0") {
+            if generates_code && !install_bins && std::env::var("FORGE_BUILD_STD").is_ok_and(|v| !v.is_empty() && v != "0") {
                 match build_std_args(parsed, &tc, &targets, wasm_eh && panic != "abort") {
                     Ok(args) => cargo_args = args,
                     Err(why) => note(&format!("FORGE_BUILD_STD: {why}: linking the toolchain's std")),
@@ -4923,8 +5046,7 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, install_bins: bool) -> CargoRun
     if eager_note.as_ref().is_some_and(|p| p.exists()) && std::env::var_os("FORGE_LAZY_LIBS").is_none() {
         cmd.env("FORGE_LAZY_LIBS", "0");
     }
-    let config = config_id(&cmd);
-    cmd.env("__FORGE_CONFIG_ID", config);
+    set_config_ids(&mut cmd);
     match std::env::current_exe() {
         Ok(exe) => {
             if !parsed.quiet && let Some(other) = configured_rustc_wrapper(parsed, &tc) {
@@ -4991,8 +5113,7 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, install_bins: bool) -> CargoRun
                 let _ = p.parent().map(fs::create_dir_all);
                 let _ = fs::write(p, b"");
             }
-            let config = config_id(&cmd);
-            cmd.env("__FORGE_CONFIG_ID", config);
+            set_config_ids(&mut cmd);
         }
         for line in &new {
             let f: Vec<&str> = line.split('\t').collect();
@@ -5004,8 +5125,7 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, install_bins: bool) -> CargoRun
         // compiles it again under another configuration id.
         if let Some((store, rustc_id, backend_id)) = &host_state {
             cmd.env("__FORGE_HOST_MACROS", crate::wrapper::host_generation(store, rustc_id, backend_id));
-            let config = config_id(&cmd);
-            cmd.env("__FORGE_CONFIG_ID", config);
+            set_config_ids(&mut cmd);
         }
         status = spawn(&mut cmd);
         log = read_log();
@@ -6708,7 +6828,7 @@ mod tests {
 
     #[test]
     fn cargo_fingerprint_tracks_backend_contents_and_codegen_settings() {
-        let key = |pairs: &[(&str, &str)]| compilation_config(pairs.iter().map(|(k, v)| (k.into(), v.into())), std::iter::empty());
+        let key = |pairs: &[(&str, &str)]| compilation_config(ConfigScope::Target, pairs.iter().map(|(k, v)| (k.into(), v.into())), std::iter::empty());
         let base = [("__FORGE_BACKEND_ID", "forge:old"), ("FORGE_LTO", "auto")];
         assert_eq!(key(&base), key(&[base[1], base[0]]));
         assert_eq!(key(&base), "ce95a3b88e4b188056a04f4bbbea7238b633b0a5c89090479434e9a0dea4dbe9");
@@ -6776,14 +6896,132 @@ mod tests {
             ("FORGE_LTO", "auto"), ("__FORGE_UNWIND", "1"), ("__FORGE_HOST_MACROS", "1"),
             ("FORGE_VERBOSE", "1"), ("MACOSX_DEPLOYMENT_TARGET", "14.0"), ("PATH", "inherited"),
         ];
-        let mut cmd = Command::new("cargo");
-        cmd.env("FORGE_LTO", "0").env("MACOSX_DEPLOYMENT_TARGET", "15.0").env("PATH", "overridden")
-            .env_remove("__FORGE_UNWIND").env_remove("__FORGE_HOST_MACROS");
         let env = |pairs: &[(&str, &str)]| pairs.iter().map(|(k, v)| (OsString::from(k), OsString::from(v))).collect::<Vec<_>>();
-        let expected = compilation_config(env(&[("FORGE_LTO", "0"), ("MACOSX_DEPLOYMENT_TARGET", "15.0")]).into_iter(), std::iter::empty());
-        assert_eq!(compilation_config(env(&inherited).into_iter(), cmd.get_envs()), expected);
-        cmd.env("MACOSX_DEPLOYMENT_TARGET", "16.0");
-        assert_ne!(compilation_config(env(&inherited).into_iter(), cmd.get_envs()), expected);
+        for scope in ConfigScope::ALL {
+            let mut cmd = Command::new("cargo");
+            cmd.env("FORGE_LTO", "0").env("MACOSX_DEPLOYMENT_TARGET", "15.0").env("PATH", "overridden")
+                .env_remove("__FORGE_UNWIND").env_remove("__FORGE_HOST_MACROS");
+            let expected = compilation_config(scope, env(&[("FORGE_LTO", "0"), ("MACOSX_DEPLOYMENT_TARGET", "15.0")]).into_iter(), std::iter::empty());
+            assert_eq!(compilation_config(scope, env(&inherited).into_iter(), cmd.get_envs()), expected, "{scope:?}");
+            cmd.env("MACOSX_DEPLOYMENT_TARGET", "16.0");
+            assert_ne!(compilation_config(scope, env(&inherited).into_iter(), cmd.get_envs()), expected, "{scope:?}");
+        }
+    }
+
+    #[test]
+    fn cargo_fingerprint_of_host_code_and_metadata_ignores_the_settings_of_target_code() {
+        let key = |scope, pairs: &[(&str, &str)]| compilation_config(scope, pairs.iter().map(|(k, v)| (k.into(), v.into())), std::iter::empty());
+        let base = [("__FORGE_BACKEND_ID", "forge:old"), ("__FORGE_UNWIND", "1"), ("FORGE_LTO", "auto")];
+        let with = |extra| [base[0], base[1], base[2], extra];
+        // One id per scope: a unit depends on the one of its own.
+        let ids: HashSet<String> = ConfigScope::ALL.iter().map(|&scope| key(scope, &base)).collect();
+        assert_eq!(ids.len(), ConfigScope::ALL.len());
+
+        // What the plugin is, and what it is told: target code only.
+        let plugin = [
+            ("__FORGE_BACKEND_ID", "forge:new"), ("__FORGE_EAGER_CRATES", "syn"), ("__FORGE_NO_LLVM_FALLBACK", "1"),
+            ("FORGE_LTO", "0"), ("FORGE_LAZY_LIBS", "0"), ("FORGE_OPT", "0"),
+        ];
+        for extra in plugin {
+            assert_ne!(key(ConfigScope::Target, &base), key(ConfigScope::Target, &with(extra)), "{extra:?}");
+            assert_eq!(key(ConfigScope::Host, &base), key(ConfigScope::Host, &with(extra)), "{extra:?}");
+            assert_eq!(key(ConfigScope::Check, &base), key(ConfigScope::Check, &with(extra)), "{extra:?}");
+        }
+        // What makes a unit host code, and what LLVM is told for it: not
+        // the units that only write metadata.
+        let host = [
+            ("__FORGE_UNWIND", ""), ("__FORGE_CROSS", "1"), ("__FORGE_HOST_MACROS", "1"), ("__FORGE_HOST_MACROS", "1-0123456789abcdef"),
+            ("__FORGE_NO_LLD", "1"), ("__FORGE_NO_LLD", "disable-rustc"),
+        ];
+        for extra in host {
+            assert_ne!(key(ConfigScope::Target, &base), key(ConfigScope::Target, &with(extra)), "{extra:?}");
+            assert_ne!(key(ConfigScope::Host, &base), key(ConfigScope::Host, &with(extra)), "{extra:?}");
+            assert_eq!(key(ConfigScope::Check, &base), key(ConfigScope::Check, &with(extra)), "{extra:?}");
+        }
+        assert_ne!(key(ConfigScope::Host, &with(("__FORGE_HOST_MACROS", "1"))), key(ConfigScope::Host, &with(("__FORGE_HOST_MACROS", "1-0123456789abcdef"))));
+        // What changes the paths rustc writes, and the platform it compiles
+        // for: every unit.
+        for extra in [("__FORGE_RELOCATE", "1"), ("MACOSX_DEPLOYMENT_TARGET", "15.0")] {
+            for scope in ConfigScope::ALL {
+                assert_ne!(key(scope, &base), key(scope, &with(extra)), "{scope:?} {extra:?}");
+            }
+        }
+        // A check and a build of the same project: the same host code, the
+        // same metadata, whatever the commands add for target code.
+        let build = [("__FORGE_BACKEND_ID", "forge:old"), ("__FORGE_UNWIND", "1"), ("__FORGE_RELOCATE", "1"), ("FORGE_LTO", "auto"), ("FORGE_LAZY_LIBS", "0")];
+        let check = [("__FORGE_UNWIND", "1"), ("__FORGE_RELOCATE", "1")];
+        assert_eq!(key(ConfigScope::Host, &build), key(ConfigScope::Host, &check));
+        assert_eq!(key(ConfigScope::Check, &build), key(ConfigScope::Check, &check));
+        assert_ne!(key(ConfigScope::Target, &build), key(ConfigScope::Target, &check));
+    }
+
+    #[test]
+    fn a_check_is_asked_about_the_build_of_the_same_selection() {
+        let args = |s: &str| s.split_whitespace().map(str::to_string).collect::<Vec<_>>();
+        assert_eq!(build_of_check(&args("check --release -p app --lib"), 0), args("build --release -p app --lib"));
+        assert_eq!(build_of_check(&args("-Zunstable-options c --workspace"), 1), args("-Zunstable-options build --workspace"));
+        assert_eq!(build_of_check(&args("clippy --all-targets -- -D warnings"), 0), args("build --all-targets"));
+        // The options `build` does not take go: cargo would refuse the
+        // command, and nothing would be known about the selection.
+        assert_eq!(build_of_check(&args("clippy --release --no-deps"), 0), args("build --release"));
+        assert_eq!(build_of_check(&args("clippy --fix --allow-dirty --allow-staged --allow-no-vcs --broken-code -p app"), 0), args("build -p app"));
+        assert_eq!(build_of_check(&args("fix --edition --edition-idioms --release --allow-dirty"), 0), args("build --release"));
+        assert_eq!(build_of_check(&args("doc --no-deps --document-private-items --open --workspace"), 0), args("build --workspace"));
+        assert_eq!(build_of_check(&args("d --release -p app"), 0), args("build --release -p app"));
+        // Not what comes before the subcommand, nor what looks like one of
+        // them and is not.
+        assert_eq!(build_of_check(&args("--open doc --open --edition=2021"), 1), args("--open build --edition=2021"));
+        // The selections `local_rlib_selection` answers for a build.
+        let roots = |s: &str| local_rlib_selection(&build_of_check(&args(s), 0), Path::new("/nonexistent"), None, |_, _, _| Some(true));
+        assert_eq!(roots("check --bins"), Some(false));
+        assert_eq!(roots("check --workspace"), Some(true));
+        assert_eq!(roots("clippy -p app -- -D warnings"), Some(true));
+        assert_eq!(roots("clippy --release --no-deps --workspace"), Some(true));
+        assert_eq!(roots("fix --allow-dirty --bins"), Some(false));
+        assert_eq!(roots("doc --no-deps --open -p app"), Some(true));
+    }
+
+    #[test]
+    fn config_ids_of_the_command_follow_its_effective_settings() {
+        let id = |cmd: &Command, scope: ConfigScope| {
+            cmd.get_envs().find(|(k, _)| *k == scope.env()).and_then(|(_, v)| v).map(|v| v.to_string_lossy().into_owned())
+        };
+        let mut cmd = Command::new("cargo");
+        cmd.env("__FORGE_BACKEND_ID", "forge:one").env("__FORGE_UNWIND", "1");
+        set_config_ids(&mut cmd);
+        let first: Vec<_> = ConfigScope::ALL.iter().map(|&scope| id(&cmd, scope).unwrap()).collect();
+        // Set again for a build that goes on with whole libraries: only
+        // target code depends on it.
+        cmd.env("FORGE_LAZY_LIBS", "0");
+        set_config_ids(&mut cmd);
+        assert_ne!(id(&cmd, ConfigScope::Target).unwrap(), first[0]);
+        assert_eq!(id(&cmd, ConfigScope::Host).unwrap(), first[1]);
+        assert_eq!(id(&cmd, ConfigScope::Check).unwrap(), first[2]);
+    }
+
+    #[test]
+    fn whole_libraries_are_only_asked_for_when_some_could_be_without_native_code() {
+        let lazy = |cmd: &Command| cmd.get_envs().find(|(k, _)| *k == "FORGE_LAZY_LIBS").and_then(|(_, v)| v).map(|v| v.to_string_lossy().into_owned());
+        // No whole-program mode (a dev build): nothing to turn off, and
+        // the configuration stays the one of the other commands.
+        let mut cmd = Command::new("cargo");
+        cmd.env_remove("FORGE_LTO").env_remove("FORGE_LAZY_LIBS");
+        keep_native_code(&mut cmd);
+        assert_eq!(lazy(&cmd), None);
+        cmd.env("FORGE_LTO", "1");
+        keep_native_code(&mut cmd);
+        assert_eq!(lazy(&cmd), None);
+        // The automatic mode, or the profile's with lazy libraries.
+        cmd.env("FORGE_LTO", "auto");
+        keep_native_code(&mut cmd);
+        assert_eq!(lazy(&cmd).as_deref(), Some("0"));
+        let mut cmd = Command::new("cargo");
+        cmd.env("FORGE_LTO", "1").env("FORGE_LAZY_LIBS", "1");
+        keep_native_code(&mut cmd);
+        assert_eq!(lazy(&cmd).as_deref(), Some("0"));
+        assert_eq!(effective_env(&cmd, "FORGE_LTO").as_deref(), Some(OsStr::new("1")));
+        cmd.env_remove("FORGE_LTO");
+        assert_eq!(effective_env(&cmd, "FORGE_LTO"), None);
     }
 
     #[test]
@@ -7133,6 +7371,57 @@ mod tests {
         assert!(cl_check.exists(), "classic check-only .rmeta must stay intact");
         assert!(!cl_bin.exists() && !cl_bin_dep.exists(), "classic plain-cargo bin hash+dep must be invalidated");
 
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn invalidate_plain_cargo_units_leaves_every_unit_forge_recorded_to_cargo() {
+        // The units of a Forge build, each with the configuration id of its
+        // scope: cargo compiles them again when that id changes. Nothing
+        // here is plain cargo's, even the proc-macro `--host-macros` asks for.
+        let dir = store::test_dir("invalidate-fingerprints-scopes");
+        let profile = dir.join("debug");
+        let add = |pkg: &str, hash: &str, stem: &str, scope: Option<ConfigScope>, files: &[(&str, &[u8])]| -> PathBuf {
+            let unit = profile.join("build").join(pkg).join(hash);
+            let (fp, out) = (unit.join("fingerprint"), unit.join("out"));
+            fs::create_dir_all(&fp).unwrap();
+            fs::create_dir_all(&out).unwrap();
+            fs::write(fp.join(stem), "0100000000000000").unwrap();
+            fs::write(fp.join(format!("{stem}.json")), r#"{"profile":100,"deps":[]}"#).unwrap();
+            let mut dep = b"lib.rs".to_vec();
+            if let Some(scope) = scope {
+                dep.extend_from_slice(format!("\0{}\0deadbeef", scope.env()).as_bytes());
+            }
+            fs::write(fp.join(format!("dep-{stem}")), dep).unwrap();
+            for (name, content) in files {
+                fs::write(out.join(name), content).unwrap();
+            }
+            fp.join(stem)
+        };
+        let proc_macro: &[(&str, &[u8])] = &[("libpm-1.dylib", b"macho__rustc_proc_macro_decls_xyz"), ("pm-1.d", b"")];
+        let units = [
+            add("pm", "1111111111111111", "lib-pm", Some(ConfigScope::Host), proc_macro),
+            add("app", "2222222222222222", "build-script-build-script-build", Some(ConfigScope::Host), &[("build_script_build", b"bin")]),
+            add("helper", "3333333333333333", "lib-helper", Some(ConfigScope::Host), &[("libhelper-3.rlib", b"rlib")]),
+            add("mylib", "4444444444444444", "lib-mylib", Some(ConfigScope::Check), &[("libmylib-4.rmeta", b"meta")]),
+            add("mylib", "5555555555555555", "lib-mylib", Some(ConfigScope::Target), &[("libmylib-5.rlib", b"rlib")]),
+            add("app", "6666666666666666", "bin-app", Some(ConfigScope::Target), &[("app", b"bin")]),
+        ];
+        for (include_host_macros, host_macros_only) in [(false, false), (true, false), (true, true)] {
+            invalidate_plain_cargo_units(&profile, include_host_macros, host_macros_only);
+            for unit in &units {
+                assert!(unit.exists(), "{} ({include_host_macros}, {host_macros_only})", unit.display());
+            }
+        }
+        // The same proc-macro from plain cargo is `--host-macros`'s to
+        // compile again, and a plain bin is always Forge's.
+        let plain_pm = add("pm", "7777777777777777", "lib-pm", None, proc_macro);
+        let plain_bin = add("app", "8888888888888888", "bin-app", None, &[("app", b"bin")]);
+        invalidate_plain_cargo_units(&profile, true, false);
+        assert!(!plain_pm.exists() && !plain_bin.exists());
+        for unit in &units {
+            assert!(unit.exists(), "{}", unit.display());
+        }
         fs::remove_dir_all(dir).unwrap();
     }
 
