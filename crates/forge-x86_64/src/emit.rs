@@ -1510,7 +1510,12 @@ fn is_pure_def(mi: &MInst) -> bool {
         | MInst::VConcat { .. }
         | MInst::VHalfHi { .. }
         | MInst::VexAlu256 { .. }
+        | MInst::VexAluImm256 { .. }
         | MInst::VexUn256 { .. }
+        | MInst::VexUnImm256 { .. }
+        | MInst::VexShiftImm256 { .. }
+        | MInst::VexBlendv256 { .. }
+        | MInst::VexMovmsk256 { .. }
         | MInst::VAlu { .. }
         | MInst::VAluImm { .. }
         | MInst::VAluPool { .. }
@@ -1538,7 +1543,7 @@ fn unsigned_result(mi: MInst, widths: &[u32]) -> Option<(Reg, u32)> {
         MInst::Mov { rd, rm } => (rd, widths[rm.as_vreg()?.index()]),
         MInst::MovImm { sz, rd, value } => (rd, sz.bits().min(64 - value.leading_zeros())),
         MInst::Ext { signed: false, from, rd, .. } => (rd, from.bits()),
-        MInst::Setcc { rd, .. } => (rd, 1),
+        MInst::Setcc { rd, .. } | MInst::VexPtest256 { rd, .. } => (rd, 1),
         MInst::Bit { rd, .. } => (rd, 7),
         MInst::VExtr { rd, size, .. } => (rd, 8 << size),
         MInst::Load { op, rd, .. } | MInst::LoadSymbol { op, rd, .. } | MInst::LoadTable { op, rd, .. } => (rd, match op {
@@ -1553,7 +1558,7 @@ fn unsigned_result(mi: MInst, widths: &[u32]) -> Option<(Reg, u32)> {
         | MInst::Bmi { sz: Sz::L, rd, .. }
         | MInst::Crc32 { rd, .. }
         | MInst::ImulMemImm { sz: Sz::L, rd, .. } | MInst::Un { sz: Sz::L, rd, .. } | MInst::Lea { sz: Sz::L, rd, .. } | MInst::Ext { to: Sz::L, rd, .. }
-        | MInst::XmmToGpr { sz: Sz::L, rd, .. } | MInst::CvtFToSi { isz: Sz::L, rd, .. } | MInst::VMovmsk { rd, .. } => (rd, 32),
+        | MInst::XmmToGpr { sz: Sz::L, rd, .. } | MInst::CvtFToSi { isz: Sz::L, rd, .. } | MInst::VMovmsk { rd, .. } | MInst::VexMovmsk256 { rd, .. } => (rd, 32),
         MInst::ShiftImm { sz: Sz::L, rd, amt, .. } if amt & 31 != 0 => (rd, 32),
         _ => return None,
     };
@@ -2258,7 +2263,6 @@ fn slot_access_of(mi: &MInst) -> Option<(u32, i32)> {
         | MInst::Store { mem, .. }
         | MInst::StoreImm { mem, .. }
         | MInst::Prefetch { mem, .. }
-        | MInst::Avx2Mem { mem, .. }
         | MInst::VAluMem { mem, .. }
         | MInst::LockCmpxchg { mem, .. }
         | MInst::AluMemImm { mem, .. }
@@ -2849,7 +2853,12 @@ fn dead_def_reg(mi: MInst) -> Option<PReg> {
         | MInst::VConcat { rd, .. }
         | MInst::VHalfHi { rd, .. }
         | MInst::VexAlu256 { rd, .. }
+        | MInst::VexAluImm256 { rd, .. }
         | MInst::VexUn256 { rd, .. }
+        | MInst::VexUnImm256 { rd, .. }
+        | MInst::VexShiftImm256 { rd, .. }
+        | MInst::VexBlendv256 { rd, .. }
+        | MInst::VexMovmsk256 { rd, .. }
         | MInst::StackAddr { rd, .. }
         | MInst::SymbolAddr { rd, got: false, .. }
         | MInst::Mov { rd, .. }
@@ -3194,7 +3203,6 @@ fn emit_body(
             }
         }
         let next = post_live.get(pos + 1).map_or(NONE, |&n| lc.mblocks[n].id);
-        let mut packed = None;
         em.xscratch_mask = None;
         for i in mb.start..mb.end {
             em.scratch_busy = false;
@@ -3218,34 +3226,24 @@ fn emit_body(
             if dead_inst.get(i as usize).copied().unwrap_or(false) {
                 continue;
             }
-            if matches!(mi, MInst::Avx2Binary { .. } | MInst::Avx2Mem { .. } | MInst::Avx2Mask { .. }) {
-                // An edit can spill or move either half. At a block boundary
-                // another predecessor can also supply different upper bits.
-                let more = i + 1 < mb.end
-                    && matches!(lc.insts[i as usize + 1], MInst::Avx2Binary { .. } | MInst::Avx2Mem { .. } | MInst::Avx2Mask { .. })
-                    && edits.get(ek).is_none_or(|e| e.gap != i + 1);
-                em.num_insts += 1;
-                packed = em.avx2(mi, packed, more);
-            } else {
-                if i + 1 < mb.end
-                    && edits.get(ek).is_none_or(|e| e.gap != i + 1)
-                    && let Some(d) = setcc_zero_first(mi, lc.insts[i as usize + 1], &lc.call_infos)
-                {
-                    em.grp1_rr(6, Sz::L, d, d);
-                    em.setcc_zeroed = true;
-                }
-                em.emit_inst(&mi, next, forward, &lc.jt_targets, flags_live)?;
-                if em.frame.win64 && matches!(mi, MInst::Call { .. } | MInst::CallInd { .. }) {
-                    // The Windows unwinder classifies a caller by its return PC.
-                    // Keep a byte before an epilogue or a block boundary. These
-                    // instructions always emit body code, even without RA edits.
-                    let body_follows = i + 1 < mb.end && matches!(lc.insts[i as usize + 1],
-                        MInst::Load { .. } | MInst::Store { .. } | MInst::StoreImm { .. }
-                        | MInst::Cmp { .. } | MInst::CmpImm { .. } | MInst::CmpMem { .. } | MInst::CmpMemImm { .. }
-                        | MInst::Test { .. } | MInst::TestImm { .. } | MInst::TestMem { .. } | MInst::TestMemImm { .. }
-                        | MInst::Call { .. } | MInst::CallInd { .. });
-                    if !body_follows { em.b(0x90); }
-                }
+            if i + 1 < mb.end
+                && edits.get(ek).is_none_or(|e| e.gap != i + 1)
+                && let Some(d) = setcc_zero_first(mi, lc.insts[i as usize + 1], &lc.call_infos)
+            {
+                em.grp1_rr(6, Sz::L, d, d);
+                em.setcc_zeroed = true;
+            }
+            em.emit_inst(&mi, next, forward, &lc.jt_targets, flags_live)?;
+            if em.frame.win64 && matches!(mi, MInst::Call { .. } | MInst::CallInd { .. }) {
+                // The Windows unwinder classifies a caller by its return PC.
+                // Keep a byte before an epilogue or a block boundary. These
+                // instructions always emit body code, even without RA edits.
+                let body_follows = i + 1 < mb.end && matches!(lc.insts[i as usize + 1],
+                    MInst::Load { .. } | MInst::Store { .. } | MInst::StoreImm { .. }
+                    | MInst::Cmp { .. } | MInst::CmpImm { .. } | MInst::CmpMem { .. } | MInst::CmpMemImm { .. }
+                    | MInst::Test { .. } | MInst::TestImm { .. } | MInst::TestMem { .. } | MInst::TestMemImm { .. }
+                    | MInst::Call { .. } | MInst::CallInd { .. });
+                if !body_follows { em.b(0x90); }
             }
         }
         if em.code.len() as u32 > block_start {
@@ -3275,10 +3273,13 @@ fn inst_uses_ymm(mi: &MInst, ymm: bool) -> bool {
         | MInst::VConcat { .. }
         | MInst::VHalfHi { .. }
         | MInst::VexAlu256 { .. }
+        | MInst::VexAluImm256 { .. }
         | MInst::VexUn256 { .. }
-        | MInst::Avx2Binary { .. }
-        | MInst::Avx2Mem { .. }
-        | MInst::Avx2Mask { .. } => true,
+        | MInst::VexUnImm256 { .. }
+        | MInst::VexShiftImm256 { .. }
+        | MInst::VexBlendv256 { .. }
+        | MInst::VexMovmsk256 { .. }
+        | MInst::VexPtest256 { .. } => true,
         // VConst256 [0; 4] emits L=0 `vxorps xmm, xmm, xmm`; non-zero emits L=1.
         MInst::VConst256 { bits, .. } => bits != [0, 0, 0, 0],
         MInst::VMov { rd, rn } => ymm && rd != rn,
@@ -3454,6 +3455,11 @@ fn vex128_kind(op: SseOp) -> Option<Vex128Kind> {
         | sse::PSRLQ
         | sse::PSRAW
         | sse::PSRAD
+        | sse::VPSLLVD
+        | sse::VPSLLVQ
+        | sse::VPSRLVD
+        | sse::VPSRLVQ
+        | sse::VPSRAVD
         | sse::PINSRB
         | sse::PINSRW
         | sse::PINSRD
@@ -3540,39 +3546,39 @@ impl Emitter<'_> {
     fn sse(&mut self, op: SseOp, reg: u8, rm: u8) {
         if self.frame.avx
             && let Some(kind) = vex128_kind(op)
-            && let Some((map, pp, opc)) = op.to_vex()
+            && let Some((map, pp, w, opc)) = op.to_vex()
         {
             let vvvv = match kind {
                 Vex128Kind::V2 => 0,
                 Vex128Kind::V3 | Vex128Kind::V2MemOnly => reg,
             };
-            enc::vex_rr(self.code, map, pp, false, false, opc, reg, vvvv, rm);
+            enc::vex_rr(self.code, map, pp, w, false, opc, reg, vvvv, rm);
             return;
         }
         enc::rr(self.code, op.pfx(), false, op.opc(), reg, rm, 0);
     }
     /// Non-destructive 3-operand VEX.128 reg-reg (`op reg, vvvv, rm`).
     fn sse3(&mut self, op: SseOp, reg: u8, vvvv: u8, rm: u8) {
-        let (map, pp, opc) = op.to_vex().expect("allowlisted SSE op has VEX map");
-        enc::vex_rr(self.code, map, pp, false, false, opc, reg, vvvv, rm);
+        let (map, pp, w, opc) = op.to_vex().expect("allowlisted SSE op has VEX map");
+        enc::vex_rr(self.code, map, pp, w, false, opc, reg, vvvv, rm);
     }
     fn sse_m(&mut self, op: SseOp, reg: u8, m: Mem) -> usize {
         if self.frame.avx
             && let Some(kind) = vex128_kind(op)
-            && let Some((map, pp, opc)) = op.to_vex()
+            && let Some((map, pp, w, opc)) = op.to_vex()
         {
             let vvvv = match kind {
                 Vex128Kind::V2 | Vex128Kind::V2MemOnly => 0,
                 Vex128Kind::V3 => reg,
             };
-            return enc::vex_rm(self.code, map, pp, false, false, opc, reg, vvvv, m);
+            return enc::vex_rm(self.code, map, pp, w, false, opc, reg, vvvv, m);
         }
         enc::rm(self.code, op.pfx(), false, op.opc(), reg, m, false)
     }
     /// Non-destructive 3-operand VEX.128 reg-mem (`op reg, vvvv, [m]`).
     fn sse_m3(&mut self, op: SseOp, reg: u8, vvvv: u8, m: Mem) -> usize {
-        let (map, pp, opc) = op.to_vex().expect("allowlisted SSE op has VEX map");
-        enc::vex_rm(self.code, map, pp, false, false, opc, reg, vvvv, m)
+        let (map, pp, w, opc) = op.to_vex().expect("allowlisted SSE op has VEX map");
+        enc::vex_rm(self.code, map, pp, w, false, opc, reg, vvvv, m)
     }
     fn movdq_to_xmm(&mut self, w: bool, d: u8, s: u8) {
         if self.frame.avx {
@@ -3618,8 +3624,8 @@ impl Emitter<'_> {
     }
     fn vshift_imm(&mut self, op: SseOp, ext: u8, d: u8, n: u8, amt: u8) {
         if self.frame.avx {
-            let (map, pp, opc) = op.to_vex().expect("PSHIFT op has VEX map");
-            enc::vex_rr(self.code, map, pp, false, false, opc, ext, d, n);
+            let (map, pp, w, opc) = op.to_vex().expect("PSHIFT op has VEX map");
+            enc::vex_rr(self.code, map, pp, w, false, opc, ext, d, n);
             self.b(amt);
         } else {
             self.two_addr_x(d, n, false, |me, dst| {
@@ -5138,12 +5144,41 @@ impl Emitter<'_> {
                 self.b(1);
             }
             MInst::VexAlu256 { op, rd, rn, rm } => {
-                let (map, pp, opc) = op.to_vex().expect("VexAlu256 op has VEX map");
-                enc::vex_rr(self.code, map, pp, false, true, opc, h(rd), h(rn), h(rm));
+                let (map, pp, w, opc) = op.to_vex().expect("VexAlu256 op has VEX map");
+                enc::vex_rr(self.code, map, pp, w, true, opc, h(rd), h(rn), h(rm));
+            }
+            MInst::VexAluImm256 { op, rd, rn, rm, imm } => {
+                let (map, pp, w, opc) = op.to_vex().expect("VexAluImm256 op has VEX map");
+                enc::vex_rr(self.code, map, pp, w, true, opc, h(rd), h(rn), h(rm));
+                self.b(imm);
             }
             MInst::VexUn256 { op, rd, rn } => {
-                let (map, pp, opc) = op.to_vex().expect("VexUn256 op has VEX map");
-                enc::vex_rr(self.code, map, pp, false, true, opc, h(rd), 0, h(rn));
+                let (map, pp, w, opc) = op.to_vex().expect("VexUn256 op has VEX map");
+                enc::vex_rr(self.code, map, pp, w, true, opc, h(rd), 0, h(rn));
+            }
+            MInst::VexUnImm256 { op, rd, rn, imm } => {
+                let (map, pp, w, opc) = op.to_vex().expect("VexUnImm256 op has VEX map");
+                enc::vex_rr(self.code, map, pp, w, true, opc, h(rd), 0, h(rn));
+                self.b(imm);
+            }
+            MInst::VexShiftImm256 { op, ext, rd, rn, amt } => {
+                let (map, pp, w, opc) = op.to_vex().expect("VexShiftImm256 op has VEX map");
+                enc::vex_rr(self.code, map, pp, w, true, opc, ext, h(rd), h(rn));
+                self.b(amt);
+            }
+            MInst::VexBlendv256 { op, rd, rn, rm, mask } => {
+                let (map, pp, w, opc) = op.to_vex().expect("VexBlendv256 op has VEX map");
+                enc::vex_rr_is4(self.code, map, pp, w, true, opc, h(rd), h(rn), h(rm), h(mask));
+            }
+            MInst::VexMovmsk256 { op, rd, rn } => {
+                let (map, pp, w, opc) = op.to_vex().expect("VexMovmsk256 op has VEX map");
+                enc::vex_rr(self.code, map, pp, w, true, opc, h(rd), 0, h(rn));
+            }
+            MInst::VexPtest256 { cc, rd, rn, rm } => {
+                enc::vex_rr(self.code, VexMap::Of38, VexPp::P66, false, true, 0x17, h(rn), 0, h(rm));
+                let d = h(rd);
+                self.setcc(cc, d);
+                enc::rr(self.code, 0, false, 0x0FB6, d, d, 2);
             }
             MInst::VAlu { op, comm, rd, rn, rm } => {
                 let (d, n, m) = (h(rd), h(rn), h(rm));
@@ -5214,7 +5249,7 @@ impl Emitter<'_> {
                     _ => sse::PINSRD,
                 };
                 if self.frame.avx {
-                    let (map, pp, opc) = op.to_vex().expect("PINSR op has VEX map");
+                    let (map, pp, _, opc) = op.to_vex().expect("PINSR op has VEX map");
                     enc::vex_rr(self.code, map, pp, size == 3, false, opc, d, n, m);
                     self.b(lane);
                 } else {
@@ -5778,66 +5813,9 @@ impl Emitter<'_> {
                 }
                 self.dead_end = self.pos();
             }
-            MInst::Avx2Binary { .. } | MInst::Avx2Mem { .. } | MInst::Avx2Mask { .. } => { self.avx2(*mi, None, false); }
             MInst::MemInline { kind, dst, src, len } => self.mem_inline(kind, h(dst), h(src), len as i32),
         }
         Ok(())
-    }
-
-    /// Two XMM halves also reside in the low register's YMM immediately
-    /// after a binary operation. Reuse it through adjacent AVX2 instructions.
-    fn avx2(&mut self, mi: MInst, packed: Option<(Reg, Reg)>, more: bool) -> Option<(Reg, Reg)> {
-        self.xscratch_mask = None;
-        let hwreg = |r: Reg| hw(r.to_preg());
-        let scratch = self.frame.xscratch;
-        let mut pack = |dst, lo: Reg, hi: Reg| {
-            enc::vex256_rr(self.code, 0x338, 1, dst, hwreg(lo), hwreg(hi));
-            self.b(1);
-        };
-        let result = match mi {
-            MInst::Avx2Binary { opcode, lo, hi, args: [a, b, c, d] } => {
-                let dest = hwreg(lo);
-                let (left, right) = if packed == Some((a, b)) {
-                    if packed == Some((c, d)) { (hwreg(a), hwreg(c)) }
-                    else { pack(scratch, c, d); (hwreg(a), scratch) }
-                } else if packed == Some((c, d)) {
-                    pack(scratch, a, b);
-                    (scratch, hwreg(c))
-                } else {
-                    pack(scratch, a, b);
-                    pack(dest, c, d);
-                    (scratch, dest)
-                };
-                enc::vex256_rr(self.code, opcode, 1, dest, left, right);
-                if let Some(h) = hi {
-                    enc::vex256_rr(self.code, 0x339, 1, dest, 0, hwreg(h));
-                    self.b(1);
-                }
-                hi.filter(|&h| h != lo).map(|h| (lo, h))
-            }
-            MInst::Avx2Mem { opcode, lo, hi, left: [a, b], mem } => {
-                let dest = hwreg(lo);
-                let left = if packed == Some((a, b)) { hwreg(a) } else { pack(dest, a, b); dest };
-                let mem = self.amode(mem);
-                enc::vex256_rm(self.code, opcode, dest, left, mem);
-                if let Some(h) = hi {
-                    enc::vex256_rr(self.code, 0x339, 1, dest, 0, hwreg(h));
-                    self.b(1);
-                }
-                hi.filter(|&h| h != lo).map(|h| (lo, h))
-            }
-            MInst::Avx2Mask { rd, lo, hi } => {
-                let src = if packed == Some((lo, hi)) { hwreg(lo) } else { pack(scratch, lo, hi); scratch };
-                enc::vex256_rr(self.code, 0x1d7, 1, hwreg(rd), 0, src);
-                None
-            }
-            _ => unreachable!(),
-        };
-        if !more {
-            self.code.extend_from_slice(&[0xc5, 0xf8, 0x77]); // vzeroupper
-            return None;
-        }
-        result
     }
 
     fn test_rr(&mut self, sz: Sz, a: u8, b: u8) {

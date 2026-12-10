@@ -228,8 +228,17 @@ impl<'tcx> ModuleCx<'tcx> {
         let fn_abi = self.fn_abi(instance);
         let sig = crate::abi::sig_from_fn_abi(tcx, fn_abi);
         let id = self.module.declare_func(name, sig, linkage);
-        let target_features = if !attrs.target_features.is_empty() {
-            let sess_feats = tcx.asm_target_features(rustc_hir::def_id::CRATE_DEF_ID.to_def_id());
+        let keep_avx = |f: rustc_span::Symbol| {
+            matches!(
+                f.as_str(),
+                "avx" | "avx2" | "fma" | "f16c" | "vaes" | "vpclmulqdq" | "avx512f" | "avx512bw" | "avx512vl" | "avx512dq"
+            )
+        };
+        let sess_feats = tcx.asm_target_features(rustc_hir::def_id::CRATE_DEF_ID.to_def_id());
+        let crate_has_avx = tcx.sess.target.arch == rustc_target::spec::Arch::X86_64
+            && linkage.is_definition()
+            && sess_feats.iter().any(|&f| keep_avx(f));
+        let target_features = if !attrs.target_features.is_empty() || crate_has_avx {
             self.target_feature_defs
                 .entry(instance.def_id())
                 .or_insert_with(|| {
@@ -238,7 +247,7 @@ impl<'tcx> ModuleCx<'tcx> {
                         .iter()
                         .copied()
                         .chain(attrs.target_features.iter().map(|f| f.name))
-                        .filter(|f| !sess_feats.contains(f))
+                        .filter(|f| !sess_feats.contains(f) || (crate_has_avx && keep_avx(*f)))
                         .map(|f| f.as_str().to_string())
                         .collect();
                     forge_ir::TargetFeatures::new(list)

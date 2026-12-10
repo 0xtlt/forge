@@ -262,8 +262,14 @@ pub enum AMode {
 pub struct SseOp(pub u32);
 
 impl SseOp {
+    /// Bit 23 indicates `VEX.W = 1` for VEX-encoded opcodes (e.g. `vpsllvq`, `vpermq`).
+    const VEX_W: u32 = 1 << 23;
+
     pub const fn new(pfx: u8, opc: u32) -> SseOp {
         SseOp((pfx as u32) << 24 | opc)
+    }
+    pub const fn new_w(pfx: u8, opc: u32) -> SseOp {
+        SseOp((pfx as u32) << 24 | Self::VEX_W | opc)
     }
     #[inline]
     pub fn pfx(self) -> u8 {
@@ -271,21 +277,22 @@ impl SseOp {
     }
     #[inline]
     pub fn opc(self) -> u32 {
-        self.0 & 0xff_ffff
+        self.0 & 0x007f_ffff
     }
-    /// Decomposes an SSE opcode into `(VexMap, VexPp, opcode_byte)`.
+    /// Decomposes an SSE/VEX opcode into `(VexMap, VexPp, vex_w, opcode_byte)`.
     #[inline]
-    pub const fn to_vex(self) -> Option<(crate::encode::VexMap, crate::encode::VexPp, u8)> {
+    pub const fn to_vex(self) -> Option<(crate::encode::VexMap, crate::encode::VexPp, bool, u8)> {
         use crate::encode::{VexMap, VexPp};
         let pp = VexPp::from_pfx((self.0 >> 24) as u8);
-        let opc = self.0 & 0xff_ffff;
+        let w = (self.0 & Self::VEX_W) != 0;
+        let opc = self.0 & 0x007f_ffff;
         let map = match opc >> 8 {
             0x0F => VexMap::Of,
             0x0F38 => VexMap::Of38,
             0x0F3A => VexMap::Of3a,
             _ => return None,
         };
-        Some((map, pp, (opc & 0xff) as u8))
+        Some((map, pp, w, (opc & 0xff) as u8))
     }
 }
 
@@ -294,6 +301,9 @@ pub mod sse {
     use super::SseOp;
     const fn p(opc: u32) -> SseOp {
         SseOp::new(0x66, opc)
+    }
+    const fn pw(opc: u32) -> SseOp {
+        SseOp::new_w(0x66, opc)
     }
     const fn n(opc: u32) -> SseOp {
         SseOp::new(0, opc)
@@ -394,9 +404,58 @@ pub mod sse {
     pub const PSUBQ: SseOp = p(0x0FFB);
     pub const PSUBUSB: SseOp = p(0x0FD8);
     pub const PSUBUSW: SseOp = p(0x0FD9);
+    pub const PADDSB: SseOp = p(0x0FEC);
+    pub const PADDSW: SseOp = p(0x0FED);
+    pub const PADDUSB: SseOp = p(0x0FDC);
+    pub const PADDUSW: SseOp = p(0x0FDD);
+    pub const PSUBSB: SseOp = p(0x0FE8);
+    pub const PSUBSW: SseOp = p(0x0FE9);
+    pub const PAVGB: SseOp = p(0x0FE0);
+    pub const PAVGW: SseOp = p(0x0FE3);
+    pub const PABSB: SseOp = p(0x0F381C);
+    pub const PABSW: SseOp = p(0x0F381D);
+    pub const PABSD: SseOp = p(0x0F381E);
     pub const PMULLW: SseOp = p(0x0FD5);
     pub const PMULLD: SseOp = p(0x0F3840);
     pub const PMULUDQ: SseOp = p(0x0FF4);
+    pub const PMULDQ: SseOp = p(0x0F3828);
+    pub const PMADDWD: SseOp = p(0x0FF5);
+    pub const PHADDW: SseOp = p(0x0F3801);
+    pub const PHADDD: SseOp = p(0x0F3802);
+    pub const PHADDSW: SseOp = p(0x0F3803);
+    pub const PHSUBW: SseOp = p(0x0F3805);
+    pub const PHSUBD: SseOp = p(0x0F3806);
+    pub const PHSUBSW: SseOp = p(0x0F3807);
+    pub const VPSLLVD: SseOp = p(0x0F3847);
+    pub const VPSLLVQ: SseOp = pw(0x0F3847);
+    pub const VPSRLVD: SseOp = p(0x0F3845);
+    pub const VPSRLVQ: SseOp = pw(0x0F3845);
+    pub const VPSRAVD: SseOp = p(0x0F3846);
+    pub const PACKSSWB: SseOp = p(0x0F63);
+    pub const PACKSSDW: SseOp = p(0x0F6B);
+    pub const PACKUSWB: SseOp = p(0x0F67);
+    pub const VPBLENDVB: SseOp = p(0x0F3A4C);
+    pub const PBLENDW: SseOp = p(0x0F3A0E);
+    pub const VPBLENDD: SseOp = p(0x0F3A02);
+    pub const VPERMQ: SseOp = pw(0x0F3A00);
+    pub const VPERMD: SseOp = p(0x0F3836);
+    pub const VPERM2I128: SseOp = p(0x0F3A46);
+    pub const VINSERTI128: SseOp = p(0x0F3A38);
+    pub const VPBROADCASTB: SseOp = p(0x0F3878);
+    pub const VPBROADCASTW: SseOp = p(0x0F3879);
+    pub const VPBROADCASTD: SseOp = p(0x0F3858);
+    pub const VPBROADCASTQ: SseOp = p(0x0F3859);
+    pub const PMOVSXBW: SseOp = p(0x0F3820);
+    pub const PMOVSXBD: SseOp = p(0x0F3821);
+    pub const PMOVSXBQ: SseOp = p(0x0F3822);
+    pub const PMOVSXWD: SseOp = p(0x0F3823);
+    pub const PMOVSXWQ: SseOp = p(0x0F3824);
+    pub const PMOVSXDQ: SseOp = p(0x0F3825);
+    pub const PMOVZXBW: SseOp = p(0x0F3830);
+    pub const PMOVZXBD: SseOp = p(0x0F3831);
+    pub const PMOVZXBQ: SseOp = p(0x0F3832);
+    pub const PMOVZXWD: SseOp = p(0x0F3833);
+    pub const PMOVZXWQ: SseOp = p(0x0F3834);
     pub const PMOVZXDQ: SseOp = p(0x0F3835);
     pub const PCMPEQB: SseOp = p(0x0F74);
     pub const PCMPEQW: SseOp = p(0x0F75);
@@ -610,8 +669,20 @@ pub enum MInst {
     VHalfHi { rd: Reg, rn: Reg },
     /// 256-bit non-destructive VEX 3-operand op: `rd = op(rn, rm)` (`L=1`).
     VexAlu256 { op: SseOp, rd: Reg, rn: Reg, rm: Reg },
+    /// 256-bit non-destructive VEX 3-operand op with immediate: `rd = op(rn, rm, imm)` (`L=1`).
+    VexAluImm256 { op: SseOp, rd: Reg, rn: Reg, rm: Reg, imm: u8 },
     /// 256-bit non-destructive VEX 2-operand op: `rd = op(rn)` (`L=1`).
     VexUn256 { op: SseOp, rd: Reg, rn: Reg },
+    /// 256-bit non-destructive VEX 2-operand op with immediate: `rd = op(rn, imm)` (`L=1`).
+    VexUnImm256 { op: SseOp, rd: Reg, rn: Reg, imm: u8 },
+    /// 256-bit non-destructive VEX shift-by-immediate (`VEX.NDD.256`, `op` is PSHIFT group, `ext` is `/n`).
+    VexShiftImm256 { op: SseOp, ext: u8, rd: Reg, rn: Reg, amt: u8 },
+    /// 256-bit non-destructive VEX 4-operand `is4` blend (`vpblendvb`): `rd = op(rn, rm, mask)`.
+    VexBlendv256 { op: SseOp, rd: Reg, rn: Reg, rm: Reg, mask: Reg },
+    /// 256-bit VEX movemask to 32-bit GPR (`vpmovmskb`, `vmovmskps`, `vmovmskpd`).
+    VexMovmsk256 { op: SseOp, rd: Reg, rn: Reg },
+    /// 256-bit AVX `vptest rn, rm` followed by `setcc rd; movzx rd, dl` (modifies flags).
+    VexPtest256 { cc: Cc, rd: Reg, rn: Reg, rm: Reg },
     /// Destructive SSE op: rd = rn op rm.
     VAlu { op: SseOp, comm: bool, rd: Reg, rn: Reg, rm: Reg },
     /// Destructive SSE op with an immediate: rd = op(rn, rm, imm).
@@ -721,10 +792,6 @@ pub enum MInst {
     /// `after_noreturn`: the instruction before it is a call that never
     /// returns; no code is emitted when that call is what precedes it.
     Trap { code: u16, after_noreturn: bool },
-    /// One packed AVX2 operation with the emitter's volatile YMM scratch.
-    Avx2Binary { opcode: u16, lo: Reg, hi: Option<Reg>, args: [Reg; 4] },
-    Avx2Mem { opcode: u16, lo: Reg, hi: Option<Reg>, left: [Reg; 2], mem: AMode },
-    Avx2Mask { rd: Reg, lo: Reg, hi: Reg },
     /// Inline memcpy/memmove/memset of `len` constant bytes. For `Set`,
     /// `src` holds the byte replicated to 64 bits.
     MemInline { kind: MemKind, dst: Reg, src: Reg, len: u32 },
@@ -770,10 +837,16 @@ impl MInst {
             | MInst::SymbolAddr { rd, .. }
             | MInst::TlsExec { rd, .. }
             | MInst::StackAddr { rd, .. } => v(rd, Def),
-            MInst::Alu { rd, rn, rm, .. } | MInst::Bmi { rd, rn, rm, .. } | MInst::Crc32 { rd, rn, rm, .. } | MInst::Cmov { rd, rn, rm, .. } | MInst::FCmov { rd, rn, rm, .. } | MInst::VAlu { rd, rn, rm, .. } | MInst::VAluImm { rd, rn, rm, .. } | MInst::VInsr { rd, rn, rm, .. } | MInst::VexAlu256 { rd, rn, rm, .. } => {
+            MInst::Alu { rd, rn, rm, .. } | MInst::Bmi { rd, rn, rm, .. } | MInst::Crc32 { rd, rn, rm, .. } | MInst::Cmov { rd, rn, rm, .. } | MInst::FCmov { rd, rn, rm, .. } | MInst::VAlu { rd, rn, rm, .. } | MInst::VAluImm { rd, rn, rm, .. } | MInst::VInsr { rd, rn, rm, .. } | MInst::VexAlu256 { rd, rn, rm, .. } | MInst::VexAluImm256 { rd, rn, rm, .. } | MInst::VexPtest256 { rd, rn, rm, .. } => {
                 v(rd, Def);
                 v(rn, Use);
                 v(rm, Use)
+            }
+            MInst::VexBlendv256 { rd, rn, rm, mask, .. } => {
+                v(rd, Def);
+                v(rn, Use);
+                v(rm, Use);
+                v(mask, Use)
             }
             MInst::VConcat { rd, lo, hi } => {
                 v(rd, Def);
@@ -795,6 +868,9 @@ impl MInst {
             | MInst::VMov { rd, rn }
             | MInst::VHalfHi { rd, rn }
             | MInst::VexUn256 { rd, rn, .. }
+            | MInst::VexUnImm256 { rd, rn, .. }
+            | MInst::VexShiftImm256 { rd, rn, .. }
+            | MInst::VexMovmsk256 { rd, rn, .. }
             | MInst::VAluPool { rd, rn, .. }
             | MInst::VUn { rd, rn, .. }
             | MInst::VUnImm { rd, rn, .. }
@@ -924,18 +1000,6 @@ impl MInst {
                 v(rd, Def);
                 v(idx, Use)
             }
-            MInst::Avx2Binary { lo, hi, args, .. } => {
-                v(lo, Def);
-                if let Some(hi) = hi { v(hi, Def); }
-                for reg in args { v(reg, Use); }
-            }
-            MInst::Avx2Mem { lo, hi, left, mem, .. } => {
-                v(lo, Def);
-                if let Some(hi) = hi { v(hi, Def); }
-                for reg in left { v(reg, Use); }
-                amode(mem, &mut v);
-            }
-            MInst::Avx2Mask { rd, lo, hi } => { v(rd, Def); v(lo, Use); v(hi, Use); }
             MInst::MemInline { dst, src, .. } => {
                 v(dst, Use);
                 v(src, Use)
@@ -1050,7 +1114,12 @@ impl MInst {
                 | MInst::VConcat { .. }
                 | MInst::VHalfHi { .. }
                 | MInst::VexAlu256 { .. }
+                | MInst::VexAluImm256 { .. }
                 | MInst::VexUn256 { .. }
+                | MInst::VexUnImm256 { .. }
+                | MInst::VexShiftImm256 { .. }
+                | MInst::VexBlendv256 { .. }
+                | MInst::VexMovmsk256 { .. }
                 | MInst::SymbolAddr { .. }
                 | MInst::TlsExec { initial: false, .. }
                 | MInst::StackAddr { .. }

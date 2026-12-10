@@ -140,10 +140,7 @@ fn rewrite_pre_inst(
         | MInst::LoadFs { .. }
         | MInst::TlsLoad { .. }
         | MInst::TlsStore { .. }
-        | MInst::Trap { .. }
-        | MInst::Avx2Binary { .. }
-        | MInst::Avx2Mem { .. }
-        | MInst::Avx2Mask { .. } => return false,
+        | MInst::Trap { .. } => return false,
         MInst::AluMem { mem, .. }
         | MInst::AluMemImm { mem, .. }
         | MInst::AluMemReg { mem, .. }
@@ -517,10 +514,7 @@ fn block_ret_candidate(lc: &LowerCtx, li: usize, edits: &[Edit], remat_def: &[u3
             | MInst::StackAddr { .. }
             | MInst::JumpTable { .. }
             | MInst::LoadFs { .. }
-            | MInst::Trap { .. }
-            | MInst::Avx2Binary { .. }
-            | MInst::Avx2Mem { .. }
-            | MInst::Avx2Mask { .. } => return false,
+            | MInst::Trap { .. } => return false,
             MInst::AluMem { mem, .. }
             | MInst::AluMemImm { mem, .. }
             | MInst::AluMemReg { mem, .. }

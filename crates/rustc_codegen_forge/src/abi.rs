@@ -32,6 +32,7 @@ fn reg_type(reg: Reg) -> Type {
         // standalone SIMD argument. No floating-point conversion takes place.
         (RegKind::Float, 8) | (RegKind::Vector { .. }, 8) => Type::F64,
         (RegKind::Float, 16) | (RegKind::Vector { .. }, 16) => Type::V128,
+        (RegKind::Vector { .. }, 32) => Type::V256,
         _ => panic!("rustc_codegen_forge: unsupported ABI register {reg:?}"),
     }
 }
@@ -176,6 +177,7 @@ fn direct_simd_plan_for_shape(
     match size_bytes {
         8 => return Some(DirectSimdPlan::Direct(Type::F64)),
         16 => return Some(DirectSimdPlan::Direct(Type::V128)),
+        32 if matches!(arch, Arch::X86_64) => return Some(DirectSimdPlan::Direct(Type::V256)),
         n if n >= 8 => return None,
         _ => {}
     }
@@ -1258,7 +1260,9 @@ pub(crate) fn codegen_terminator_call_to_block<'tcx>(
                 return;
             }
             InstanceKind::Item(_) => {
-                if crate::simd::codegen_x86_std_detect_call(fx, instance, args, ret_place, target) {
+                if crate::simd::codegen_x86_std_detect_call(fx, instance, args, ret_place, target)
+                    || crate::simd::codegen_x86_avx2_helper_call(fx, instance, args, ret_place, target)
+                {
                     return;
                 }
                 Some(instance)
@@ -1461,11 +1465,13 @@ fn direct_simd_plan_matches_llvm_across_targets() {
     use DirectSimdPlan as P;
     use SimdElemKind as E;
 
-    // 8-byte and 16-byte vectors continue to use the pre-existing F64/V128 carrier paths (unchanged by sub-8-byte SIMD lowering).
+    // 8-byte and 16-byte vectors continue to use the pre-existing F64/V128 carrier paths (unchanged by sub-8-byte SIMD lowering);
+    // 32-byte vectors use V256 on x86-64.
     for arch in [Arch::AArch64, Arch::X86_64, Arch::Wasm32] {
         assert_eq!(direct_simd_plan_for_shape(&arch, false, 8, 8, E::Int, 1), Some(P::Direct(Type::F64)));
         assert_eq!(direct_simd_plan_for_shape(&arch, false, 16, 16, E::Int, 1), Some(P::Direct(Type::V128)));
-        assert_eq!(direct_simd_plan_for_shape(&arch, false, 32, 8, E::Int, 4), None);
+        let expected_32 = if arch == Arch::X86_64 { Some(P::Direct(Type::V256)) } else { None };
+        assert_eq!(direct_simd_plan_for_shape(&arch, false, 32, 8, E::Int, 4), expected_32);
     }
 
     // AArch64 (Darwin, Linux, Windows): all 10 sub-8-byte SIMD shapes.

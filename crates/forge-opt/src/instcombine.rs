@@ -3805,7 +3805,6 @@ fn simplify_vector(c: &mut Cx, d: InstData) -> Act {
         | InstData::VIcmp { shape, .. }
         | InstData::VFcmp { shape, .. }
         | InstData::VReduce { shape, .. }
-        | InstData::VBitmask { shape, .. }
             if shape.wide() =>
         {
             return Act::Keep;
@@ -4037,17 +4036,28 @@ fn simplify_vector(c: &mut Cx, d: InstData) -> Act {
             Act::Keep
         }
         InstData::VBitmask { shape, arg } => {
-            if let Some(v) = c.vc(arg) {
+            if !shape.wide()
+                && let Some(v) = c.vc(arg)
+            {
                 let w = shape.lane_bits();
                 let bits = (0..shape.lanes()).fold(0u128, |acc, i| acc | ((v >> (i * w + w - 1)) & 1) << i);
                 return c.konst(Type::I32, bits).map_or(Act::Keep, Act::Replace);
             }
-            // The sign bits of `x < 0` are those of `x` (`_mm_movemask_epi8`).
+            let is_zero = |v: Value| -> bool {
+                match c.def(v) {
+                    Some(InstData::Vconst { bits }) => bits == [0, 0],
+                    Some(InstData::VConcat { args: [lo, hi] }) => c.vc(lo) == Some(0) && c.vc(hi) == Some(0),
+                    Some(InstData::Splat { arg: s, .. }) => const_of(c.f, s).is_some_and(|(_, x)| x == 0),
+                    _ => false,
+                }
+            };
+            // The sign bits of `x < 0` are those of `x` (`_mm_movemask_epi8` / `_mm256_movemask_epi8`).
             if let Some(InstData::VIcmp { cc, shape: s2, args: [a, b] }) = c.def(arg)
+                && s2.wide() == shape.wide()
                 && s2.lane_bits() == shape.lane_bits()
                 && let Some(x) = match cc {
-                    IntCC::Slt if c.vc(b) == Some(0) => Some(a),
-                    IntCC::Sgt if c.vc(a) == Some(0) => Some(b),
+                    IntCC::Slt if is_zero(b) => Some(a),
+                    IntCC::Sgt if is_zero(a) => Some(b),
                     _ => None,
                 }
             {
