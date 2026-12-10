@@ -179,6 +179,16 @@ fn usage() -> ExitCode {
     ExitCode::from(2)
 }
 
+/// The value after an option given as a separate argument, or None when it is
+/// missing or is another option: `-o --verify` names no file, as in clang. `-`
+/// alone is still a value (`-o -` writes to stdout).
+fn separate_value(it: &mut impl Iterator<Item = String>) -> Option<String> {
+    match it.next()? {
+        s if s.len() > 1 && s.starts_with('-') => None,
+        s => Some(s),
+    }
+}
+
 fn parse_args(mut it: impl Iterator<Item = String>) -> Option<Args> {
     let cmd = it.next()?;
     let mut a = Args {
@@ -194,16 +204,16 @@ fn parse_args(mut it: impl Iterator<Item = String>) -> Option<Args> {
     };
     while let Some(s) = it.next() {
         match s.as_str() {
-            "-o" => a.output = Some(it.next()?),
+            "-o" => a.output = Some(separate_value(&mut it)?),
             "-O0" => a.opt = OptLevel::O0,
             "-O1" => a.opt = OptLevel::O1,
             "-O2" => a.opt = OptLevel::O2,
             "-O3" => a.opt = OptLevel::O3,
             "--verify" => a.verify = true,
-            "--target" => a.triple = Some(it.next()?),
+            "--target" => a.triple = Some(separate_value(&mut it)?),
             _ if s.starts_with("--target=") => a.triple = Some(s["--target=".len()..].to_string()),
-            "-j" => a.threads = it.next()?.parse().ok()?,
-            "-n" => a.iters = it.next()?.parse().ok()?,
+            "-j" => a.threads = separate_value(&mut it)?.parse().ok()?,
+            "-n" => a.iters = separate_value(&mut it)?.parse().ok()?,
             "--big" => a.rest.push(s),
             // An option is not a path: `forge gen --help` must not write a
             // file named `--help`.
@@ -225,6 +235,36 @@ fn ir_tool_options_are_not_taken_for_paths() {
     assert_eq!((a.input.as_deref(), a.rest.as_slice()), (Some("out.fir"), &["--big".to_string(), "20".to_string()][..]));
     let a = parse(&["compile", "in.fir", "-o", "-", "-O2", "--target=x86_64-unknown-linux-gnu"]).unwrap();
     assert_eq!((a.input.as_deref(), a.output.as_deref()), (Some("in.fir"), Some("-")));
+}
+
+#[test]
+fn ir_tool_options_do_not_take_an_option_for_a_value() {
+    let parse = |items: &[&str]| parse_args(items.iter().map(|s| s.to_string()));
+    // Every option that takes a separate value refuses another option as one:
+    // `forge compile in.fir -o --verify` must not write a file named --verify.
+    let options = ["-o", "--target", "-j", "-n"];
+    let following = ["--verify", "-O2", "-o", "-j", "-n", "--target=x", "--big", "--bogus"];
+    for opt in options {
+        for next in following {
+            assert!(parse(&["compile", "in.fir", opt, next]).is_none(), "{opt} {next}");
+            assert!(parse(&["bench", "in.fir", opt, next]).is_none(), "bench {opt} {next}");
+        }
+        // A real value still parses.
+        let value = if opt == "-o" { "out.o" } else if opt == "--target" { "x86_64-unknown-linux-gnu" } else { "2" };
+        let a = parse(&["compile", "in.fir", opt, value]).unwrap();
+        let taken = match opt {
+            "-o" => a.output,
+            "--target" => a.triple,
+            "-j" => Some(a.threads.to_string()),
+            _ => Some(a.iters.to_string()),
+        };
+        assert_eq!(taken.as_deref(), Some(value), "{opt} {value}");
+    }
+    // The values reach their fields together, and `-o -` still means stdout.
+    let a = parse(&["compile", "in.fir", "-o", "out.o", "--target", "x86_64-unknown-linux-gnu", "-j", "2", "-n", "7"]).unwrap();
+    assert_eq!((a.output.as_deref(), a.triple.as_deref(), a.threads, a.iters), (Some("out.o"), Some("x86_64-unknown-linux-gnu"), 2, 7));
+    let a = parse(&["compile", "in.fir", "-o", "-"]).unwrap();
+    assert_eq!(a.output.as_deref(), Some("-"));
 }
 
 #[test]
