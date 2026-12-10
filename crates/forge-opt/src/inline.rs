@@ -2366,6 +2366,75 @@ fn inline_calls_of<'a>(
     true
 }
 
+/// All the inlining `OptLevel::O0` does, as LLVM's always-inliner at
+/// `-O0`: every call of an [`InlineHint::Always`] function takes its
+/// unoptimized body (callees first, so a body carries the ones it calls).
+/// `wasm-bindgen` reads the descriptor of a `#[inline(always)]` helper
+/// only in the function it is inlined into. A call within a recursive
+/// cycle of such functions stays.
+pub fn inline_always(m: &mut Module) {
+    let nf = m.decls.funcs.len();
+    m.bodies.resize_with(nf, || None);
+    let always: Vec<bool> = (0..nf)
+        .map(|i| {
+            let d = &m.decls.funcs[i];
+            d.inline == InlineHint::Always && m.bodies[i].as_ref().is_some_and(|b| inline_body_eligible(d, b))
+        })
+        .collect();
+    if !always.contains(&true) {
+        return;
+    }
+    let succ: Vec<Vec<FuncId>> = (0..nf)
+        .map(|i| match &m.bodies[i] {
+            Some(b) if always[i] => {
+                let mut s: Vec<FuncId> = direct_callees(b).filter(|g| always[g.index()]).collect();
+                s.sort_unstable();
+                s.dedup();
+                s
+            }
+            _ => Vec::new(),
+        })
+        .collect();
+    let family = sccs(nf, &succ);
+    let mut family_size = vec![0u32; nf];
+    for &c in &family {
+        family_size[c as usize] += 1;
+    }
+    let target: Vec<bool> = (0..nf)
+        .map(|i| always[i] && family_size[family[i] as usize] == 1 && !succ[i].contains(&FuncId::new(i)))
+        .collect();
+    // Callees before their callers.
+    let mut order: Vec<usize> = Vec::new();
+    let mut seen = vec![false; nf];
+    for root in (0..nf).filter(|&i| target[i]) {
+        if seen[root] {
+            continue;
+        }
+        seen[root] = true;
+        let mut stack = vec![(root, 0usize)];
+        while let Some((f, k)) = stack.pop() {
+            if let Some(&g) = succ[f].get(k) {
+                stack.push((f, k + 1));
+                if target[g.index()] && !seen[g.index()] {
+                    seen[g.index()] = true;
+                    stack.push((g.index(), 0));
+                }
+            } else {
+                order.push(f);
+            }
+        }
+    }
+    order.extend((0..nf).filter(|&i| !target[i] && m.bodies[i].is_some()));
+    for i in order {
+        let Some(mut f) = m.bodies[i].take() else { continue };
+        let bodies = &m.bodies;
+        inline_calls_of(&mut f, FuncId::new(i), &m.decls, 0, false, false, None, &|g, _| {
+            if target[g.index()] { bodies[g.index()].as_ref() } else { None }
+        });
+        m.bodies[i] = Some(f);
+    }
+}
+
 /// The bottom-up worker has finished inlining. Its early passes read the
 /// resulting IR, declarations, and the summaries visible to this caller.
 /// Recheck the summaries actually queried by the previous evaluation.
@@ -5538,6 +5607,57 @@ block0(p: i32, a: i64, b: i64):
             assert!(text.contains("call @div"), "{text}");
         }
         optimize_module_staged(&mut m, OptLevel::O2, None, false, InlinePolicy::MinSize);
+    }
+
+    /// At O0, as LLVM's always-inliner, an `alwaysinline` callee (and the
+    /// `alwaysinline` ones it calls) moves into its callers and nothing else
+    /// changes: other calls stay, and so does an `alwaysinline` recursion.
+    #[test]
+    fn o0_inlines_only_alwaysinline_callees() {
+        let src = r#"
+decl @describe(i32) import
+func @inform(i32) local alwaysinline {
+block0(x: i32):
+  call @describe(x)
+  return
+}
+func @describe_pair(i32) local alwaysinline {
+block0(x: i32):
+  call @inform(x)
+  one = iconst.i32 1
+  y = iadd x, one
+  call @inform(y)
+  return
+}
+func @plain(i32) local {
+block0(x: i32):
+  call @describe(x)
+  return
+}
+func @spin(i32) local alwaysinline {
+block0(x: i32):
+  call @spin(x)
+  return
+}
+func @f(i32) export {
+block0(x: i32):
+  call @describe_pair(x)
+  call @plain(x)
+  call @spin(x)
+  return
+}
+"#;
+        let mut m = parse_module(src).unwrap();
+        crate::optimize_module(&mut m, OptLevel::O0);
+        verify_module(&m).unwrap();
+        let f = m.decls.func_by_name("f").unwrap();
+        let text = forge_ir::print::function_to_string(m.body(f).unwrap(), Some(&m.decls));
+        assert_eq!(text.matches("call @describe(").count(), 2, "{text}");
+        assert!(!text.contains("call @describe_pair") && !text.contains("call @inform"), "{text}");
+        assert!(text.contains("call @plain") && text.contains("call @spin"), "{text}");
+        assert!(text.contains("iadd"), "{text}");
+        let plain = m.decls.func_by_name("plain").unwrap();
+        assert!(m.body(plain).is_some());
     }
 
     /// `-Copt-level=z` copies a body of a few instructions that `-O2` takes
