@@ -546,6 +546,13 @@ pub(crate) fn write(
             return err(format!("{}: malformed Win64 unwind record", d.name));
         }
         if let Some(mut record) = record {
+            if !amd64 && !cf.lsda.is_empty() {
+                // The ARM64 .xdata header's X bit says that an exception handler
+                // RVA (and the handler data) follows the unwind codes.
+                let mut header = u32::from_le_bytes(record[..4].try_into().unwrap());
+                header |= 1 << 20;
+                record.to_mut()[..4].copy_from_slice(&header.to_le_bytes());
+            }
             let own = own_section(d.linkage);
             let section = |obj: &mut Object<'_>, name: &[u8], slot: &mut Option<SectionId>| {
                 *slot.get_or_insert_with(|| {
@@ -1514,6 +1521,31 @@ data @third export rodata align 8 zero 8 reloc 0 @__forge_alloc.e
         let r = xdata(0x0400_0810, 48, false, false, &[]).unwrap().unwrap();
         assert_eq!(r[4..], [0xE2, 4, 0x44, 0xCA, 0x02, 0xDB, 0x85, 0xE4]);
         assert!(xdata(0x0300_0000, 8, false, false, &[]).is_err());
+    }
+
+    #[test]
+    fn arm64_xdata_marks_the_exception_handler() {
+        let mut m = forge_ir::Module::new();
+        let f = m.declare_func("f", Default::default(), Linkage::Export);
+        let cf = CompiledFunction {
+            code: 0xD65F_03C0u32.to_le_bytes().to_vec(),
+            align: 4,
+            unwind: UnwindInfo::WindowsArm64 { frame: 0x0400_0000, varargs_home: false, reset_sp: false, epilogues: Vec::new().into() },
+            lsda: vec![0xff, 0xff, 0x01, 0x00],
+            num_insts: 1,
+            ..Default::default()
+        };
+        // Not MSVC: the Itanium LSDA goes after the handler RVA.
+        let target = Triple::parse("aarch64-pc-windows-gnu").unwrap();
+        let bytes = write(&target, &m.decls, &[(f, cf)], &ObjectOptions { unwind_info: true, ..Default::default() }).unwrap();
+        let obj = object::File::parse(&*bytes).unwrap();
+        let xdata = obj.section_by_name(".xdata").unwrap();
+        let header = u32::from_le_bytes(xdata.data().unwrap()[..4].try_into().unwrap());
+        assert_ne!(header & (1 << 20), 0, "the X bit marks the exception handler RVA");
+        assert!(
+            xdata.relocations().any(|(_, r)| matches!(r.flags(), RF::Coff { typ } if typ == pe::IMAGE_REL_ARM64_ADDR32NB)),
+            "the handler RVA follows the unwind codes"
+        );
     }
 
     #[test]
