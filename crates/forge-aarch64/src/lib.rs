@@ -45,6 +45,10 @@ pub struct Aarch64Isa {
     /// other targets default to ARMv8.0. `FORGE_AARCH64_LSE=0/1` overrides.
     lse: bool,
     crc: bool,
+    /// Dot product instructions (Armv8.2 DotProd, in every Apple Silicon
+    /// core): on by default on Apple Silicon (Macs, simulators, visionOS).
+    /// `FORGE_AARCH64_DOTPROD=0/1` overrides.
+    dotprod: bool,
     fp16: bool,
     fp16_override: Option<bool>,
     /// x18 is free for the program: Linux, but not Android (shadow call
@@ -73,9 +77,13 @@ impl Aarch64Isa {
             // Apple Silicon Macs (including simulators) and Vision Pro have LSE.
             Err(_) => apple_silicon,
         };
+        let dotprod = match std::env::var("FORGE_AARCH64_DOTPROD") {
+            Ok(v) => v != "0",
+            Err(_) => apple_silicon,
+        };
         let x18 = triple.os == forge_codegen::OperatingSystem::Linux && !triple.text.contains("android");
         let fp16_override = std::env::var("FORGE_AARCH64_FP16").ok().map(|v| v != "0");
-        Aarch64Isa { triple, env: regs::reg_env(x18), platform, apple_silicon, lse, crc: apple_silicon, fp16: fp16_override.unwrap_or(apple_silicon), fp16_override, x18 }
+        Aarch64Isa { triple, env: regs::reg_env(x18), platform, apple_silicon, lse, crc: apple_silicon, dotprod, fp16: fp16_override.unwrap_or(apple_silicon), fp16_override, x18 }
     }
 }
 
@@ -87,7 +95,7 @@ impl TargetIsa for Aarch64Isa {
         &self.triple
     }
     fn cache_features(&self) -> Option<u64> {
-        Some(u64::from(self.lse) | u64::from(self.crc) << 1 | u64::from(self.x18) << 2 | u64::from(self.fp16) << 3)
+        Some(u64::from(self.lse) | u64::from(self.crc) << 1 | u64::from(self.x18) << 2 | u64::from(self.fp16) << 3 | u64::from(self.dotprod) << 4)
     }
     fn compile_function(
         &self,
@@ -132,7 +140,7 @@ impl TargetIsa for Aarch64Isa {
             s.lower.ms_frame = self.platform == abi::Platform::Windows;
             s.lower.darwin = self.apple_silicon;
             s.lower.canary_slot = canary_slot;
-            let mut l = lower::Lower { f: func, decls, c: &mut s.lower, platform: self.platform, lse: self.lse, crc: self.crc, fp16: self.fp16_override.unwrap_or_else(|| func.aarch64_fp16.unwrap_or(self.fp16)), x18: self.x18, cur_block: 0 };
+            let mut l = lower::Lower { f: func, decls, c: &mut s.lower, platform: self.platform, lse: self.lse, crc: self.crc, dotprod: self.dotprod, fp16: self.fp16_override.unwrap_or_else(|| func.aarch64_fp16.unwrap_or(self.fp16)), x18: self.x18, cur_block: 0 };
             l.run()?;
             emit::finish(&mut s.lower, &mut s.emit, &self.env, func, decls)
         })();

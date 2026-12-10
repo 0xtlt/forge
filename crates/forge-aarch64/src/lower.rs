@@ -231,6 +231,8 @@ pub struct Lower<'a> {
     pub lse: bool,
     /// Hardware CRC32 is part of the target baseline.
     pub crc: bool,
+    /// The target has the dot product instructions (`udot`/`sdot`, FEAT_DotProd).
+    pub dotprod: bool,
     pub fp16: bool,
     /// x18 is an ordinary caller-saved register (not reserved by the platform).
     pub x18: bool,
@@ -1188,9 +1190,15 @@ impl<'a> Lower<'a> {
     /// (same block, single use, pure or a load with no intervening side
     /// effect), returns that instruction.
     fn fusable(&self, v: Value, user: Inst) -> Option<Inst> {
+        self.fusable_used(v, user, 1)
+    }
+
+    /// [`Lower::fusable`] for a value `user` (with what is fused into it)
+    /// reads `uses` times.
+    fn fusable_used(&self, v: Value, user: Inst, uses: u32) -> Option<Inst> {
         let v = self.f.resolve(v);
         let d = self.f.value_inst(v)?;
-        if self.c.inst_block[d.index()] != self.c.inst_block[user.index()] || self.c.uses[v.index()] != 1 {
+        if self.c.inst_block[d.index()] != self.c.inst_block[user.index()] || self.c.uses[v.index()] != uses {
             return None;
         }
         if self.c.fused[d.index()] {

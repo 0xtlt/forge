@@ -74,6 +74,14 @@ emit.rs                     frame layout, prologue/epilogue, edits (moves),
     for `acc ± x*y` (8-32-bit lanes); i64x2 `imul` is scalarized (2 `mul`),
     i64x2 min/max are `cmgt/cmhi` + `bsl`; `select(x cc y, x, y)` becomes
     `smin/smax/umin/umax`.
+  * long ops: a multiply whose operands are lanes half as wide, both zero-
+    or both sign-extended (a shuffle with zero, a shift pair, a constant
+    that fits; what `vmull`/`vmlal` become), is `umull/smull` (`2` for the
+    high halves), `umlal/smlal` under an add; `band(t, low) + ushr(t, w)`
+    and `sshr(ishl(t, w), w) + sshr(t, w)`, the widening add of the lanes
+    of `t` in pairs, are `uaddlp/saddlp`, `uadalp/sadalp` onto an
+    accumulator, and `udot/sdot` by ones for bytes summed into 32-bit lanes
+    where the target has DotProd (Apple Silicon; `FORGE_AARCH64_DOTPROD=0/1`).
   * shifts: constant splat amounts → `shl/ushr/sshr #imm` (modulo the lane
     width, 0 = move); other constants → `ushl/sshl` by a (negated) constant;
     variable → `and` with lanes-1, `neg` for right shifts, `ushl/sshl`.

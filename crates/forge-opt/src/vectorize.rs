@@ -29,6 +29,17 @@
 //!   width `W`; `VF = 128 / W`, interleaved by 2 (`UF`) when the body is small.
 //!   On x86-64 and wasm32 with SIMD128, load-only loops can widen pairs of
 //!   unsigned 32-bit samples for 64-bit reductions, including widening products.
+//! * A sum may be wider than what it adds (`r + uext(x)`, `r + sext(x)`,
+//!   `x` of `W` bits): each vector of `x` is added to an accumulator of
+//!   the sum's lanes by pairwise widening additions (lanes `2k` and `2k + 1`
+//!   extended and added, the lane width doubling until it is the sum's).
+//!   Which lane of the accumulator an element lands in does not matter to
+//!   the sum of them all. Not on wasm32.
+//! * A loop that only reduces (no store) is as fast as the dependency chain
+//!   through its accumulators allows: at O3 on AArch64 and x86-64 it is
+//!   interleaved by 4 when the vector registers allow, and a second vector
+//!   loop of one vector per iteration takes what is left before the scalar
+//!   loop does.
 //!
 //! A bottom-tested single-block loop is handled too (`slice::Iter::fold`, so
 //! `sum`, `max`, `min`, `for_each` over a slice):
@@ -69,6 +80,11 @@ const MAX_BODY: usize = 96;
 const MAX_CHECKS: usize = 16;
 /// Interleave by 2 when at most this many vector instructions per part.
 const MAX_VEC_FOR_UF2: usize = 24;
+/// Most parts a vector iteration is interleaved by.
+const MAX_UF: usize = 4;
+/// Vector registers a loop interleaved by [`MAX_UF`] may keep live at once:
+/// what x86-64 has without AVX-512 (AArch64 has 32).
+const WIDE_UF_REGS: usize = 16;
 /// Most blocks in a loop chain (header, body blocks and latch).
 const MAX_CHAIN: usize = 16;
 
@@ -88,7 +104,18 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
         changed |= crate::run_pass("instcombine", f, cx);
         changed |= crate::run_pass("dce", f, cx);
     }
-    changed | vectorize_loops(f, (cx.decls.x86_64 || cx.decls.wasm_simd()) && cx.level == crate::OptLevel::O3)
+    let o3 = cx.level == crate::OptLevel::O3;
+    let target = Target { widen_loads: (cx.decls.x86_64 || cx.decls.wasm_simd()) && o3, wide_uf: !f.ptr_32 && o3 };
+    changed | vectorize_loops(f, target)
+}
+
+/// What the target makes worthwhile.
+#[derive(Copy, Clone)]
+struct Target {
+    /// Pairs of unsigned 32-bit loads widen to 64-bit lanes (see the module docs).
+    widen_loads: bool,
+    /// Loops that only reduce are interleaved by [`MAX_UF`].
+    wide_uf: bool,
 }
 
 /// `h` runs what is left of a vector loop: an entry edge comes from the block
@@ -124,10 +151,10 @@ pub(crate) fn is_vector_tail(f: &Function, cfg: &Cfg, h: Block, iv: usize) -> bo
 }
 
 pub fn loop_vectorize(f: &mut Function) -> bool {
-    vectorize_loops(f, false)
+    vectorize_loops(f, Target { widen_loads: false, wide_uf: false })
 }
 
-fn vectorize_loops(f: &mut Function, widen_loads: bool) -> bool {
+fn vectorize_loops(f: &mut Function, target: Target) -> bool {
     let mut cfg = Cfg::compute(f);
     let mut cands = chain_loops(f, &cfg);
     cands.extend(self_loops(f));
@@ -140,7 +167,8 @@ fn vectorize_loops(f: &mut Function, widen_loads: bool) -> bool {
         if chain.iter().any(|b| f.blocks[b.index()].cold) {
             continue;
         }
-        if let Some(plan) = analyze(f, &cfg, &chain, widen_loads && chain.len() == 2) {
+        let target = Target { widen_loads: target.widen_loads && chain.len() == 2, ..target };
+        if let Some(plan) = analyze(f, &cfg, &chain, target) {
             transform(f, &plan);
             changed = true;
             cfg = Cfg::compute(f);
@@ -485,6 +513,31 @@ struct Plan {
     grouped: Option<GroupPlan>,
     /// The exit of a bottom-tested loop and its edge's arguments.
     exit: Option<(Block, SmallVec<[ExitArg; 4]>)>,
+    /// By header param: the sum is wider than what it adds (see [`Widen`]).
+    widen: Vec<Option<Widen>>,
+}
+
+/// A sum of extended values, `r' = r + ext(src)` (or `r - ext(src)`): the
+/// vector loop adds each vector of `src` to an accumulator of `r`'s lanes.
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+struct Widen {
+    src: Value,
+    signed: bool,
+}
+
+/// The value a sum extends, if the reduction `r op x` is a sum that is wider
+/// than what it adds.
+fn widening(f: &Function, op: BinaryOp, x: Value, sum: Type) -> Option<Widen> {
+    if !matches!(op, BinaryOp::Iadd | BinaryOp::Isub) {
+        return None;
+    }
+    let &InstData::Unary { op: ext @ (UnaryOp::Uext | UnaryOp::Sext), arg, .. } = f.value_inst_data(f.resolve(x))? else { return None };
+    let src = f.resolve(arg);
+    let from = f.value_type(src);
+    // A compare is a lane mask, counted by the same-width path.
+    let narrower = matches!(from, Type::I8 | Type::I16 | Type::I32) && matches!(sum, Type::I16 | Type::I32 | Type::I64) && from.bits() < sum.bits();
+    let mask = matches!(f.value_inst_data(src), Some(InstData::Icmp { .. } | InstData::Fcmp { .. }));
+    (narrower && !mask).then_some(Widen { src, signed: ext == UnaryOp::Sext })
 }
 
 /// An argument of the exit edge of a bottom-tested loop.
@@ -501,10 +554,6 @@ impl Plan {
     fn vf(&self) -> u32 {
         (128 / self.w) / self.group
     }
-    /// Scalar iterations per vector-loop iteration.
-    fn vw(&self) -> u32 {
-        self.vf() * self.uf
-    }
 }
 
 struct Analyzer<'a> {
@@ -519,6 +568,8 @@ struct Analyzer<'a> {
     /// Loads walking down (stride `-W/8`): vector-loaded below lane 0's
     /// address and lane-reversed.
     rev: Vec<Inst>,
+    /// Scalars used as vector operands: each is a splat (or a constant) in a register.
+    splats: SmallVec<[Value; 4]>,
 }
 
 impl Analyzer<'_> {
@@ -582,6 +633,10 @@ impl Analyzer<'_> {
                 self.set_width(ty)?;
                 if stride != 0 && !ty.is_int() {
                     return None;
+                }
+                let v = self.f.resolve(v);
+                if !self.splats.contains(&v) {
+                    self.splats.push(v);
                 }
                 Some(())
             }
@@ -1263,7 +1318,8 @@ pub(crate) fn const_addr_diff(
     terms.is_empty().then_some(diff)
 }
 
-fn analyze(f: &Function, cfg: &Cfg, chain: &[Block], widen_loads: bool) -> Option<Plan> {
+fn analyze(f: &Function, cfg: &Cfg, chain: &[Block], target: Target) -> Option<Plan> {
+    let Target { widen_loads, wide_uf } = target;
     let (&h, &b) = (chain.first()?, chain.last()?);
     if chain.len() > MAX_CHAIN {
         return None;
@@ -1465,7 +1521,7 @@ fn analyze(f: &Function, cfg: &Cfg, chain: &[Block], widen_loads: bool) -> Optio
         None
     };
 
-    let mut an = Analyzer { f, h, in_loop, params: &params, kinds: FxHashMap::default(), w: None, nvec: 0, widen_loads, rev: Vec::new() };
+    let mut an = Analyzer { f, h, in_loop, params: &params, kinds: FxHashMap::default(), w: None, nvec: 0, widen_loads, rev: Vec::new(), splats: SmallVec::new() };
     // The bound must be loop invariant.
     match an.cls(bound, 0)? {
         Kind::Uni { stride: 0, hoist: true } => {}
@@ -1522,11 +1578,26 @@ fn analyze(f: &Function, cfg: &Cfg, chain: &[Block], widen_loads: bool) -> Optio
         return analyze_grouped(f, cfg, h, entries, params, iv, bound, cc, body, in_loop, after_h, sides);
     }
     let mut nred = 0;
-    for pk in &params {
+    let mut widen: Vec<Option<Widen>> = vec![None; params.len()];
+    // Vector registers a widening sum needs on the way to its lanes: two
+    // values, and a mask for each doubling of the lane width.
+    let mut nwiden = 0;
+    for (k, pk) in params.iter().enumerate() {
         match *pk {
-            ParamKind::Red { x, upd, .. } => {
-                an.set_width(f.value_type(upd))?;
-                an.vec_operand(x, 0)?;
+            ParamKind::Red { op, x, upd } => {
+                let sum = f.value_type(upd);
+                // 32-bit loads feeding 64-bit lanes are `PackedDwords` where those are made.
+                let packs = an.widen_loads;
+                let packed = |wd: &Widen| packs && sum == Type::I64 && f.value_type(wd.src) == Type::I32 && !wd.signed;
+                if let Some(wd) = widening(f, op, x, sum).filter(|wd| !f.ptr_32 && !packed(wd)) {
+                    an.set_width(f.value_type(wd.src))?;
+                    an.vec_operand(wd.src, 0)?;
+                    widen[k] = Some(wd);
+                    nwiden = nwiden.max(2 + (sum.bits() / f.value_type(wd.src).bits()).trailing_zeros() as usize);
+                } else {
+                    an.set_width(sum)?;
+                    an.vec_operand(x, 0)?;
+                }
                 nred += 1;
             }
             ParamKind::ZeroRed { val, .. } => {
@@ -1566,7 +1637,19 @@ fn analyze(f: &Function, cfg: &Cfg, chain: &[Block], widen_loads: bool) -> Optio
     accesses.retain(|&(i, st)| st || kinds.contains_key(&f.first_result(i)));
     // Keep the smaller body when Wasm has several widened accumulators.
     let many_wasm_accumulators = f.ptr_32 && nred >= 3 && kinds.values().any(|&kind| kind == Kind::PackedDwords);
-    let uf = if an.nvec <= MAX_VEC_FOR_UF2 && !many_wasm_accumulators { 2 } else { 1 };
+    // More accumulators shorten what an iteration waits for when nothing
+    // else bounds it, as long as every part's values stay in registers:
+    // the accumulators and the body's vectors of each part, the temporaries
+    // of a widening sum, and one register per splat or constant.
+    let live = MAX_UF * (nred + an.nvec) + nwiden + an.splats.len();
+    let wide = wide_uf && nstores == 0 && nred > 0 && rev.is_empty() && live <= WIDE_UF_REGS && !kinds.values().any(|&kind| kind == Kind::PackedDwords);
+    let uf = if wide {
+        MAX_UF as u32
+    } else if an.nvec <= MAX_VEC_FOR_UF2 && !many_wasm_accumulators {
+        2
+    } else {
+        1
+    };
     // A v128 part after the first is at `offset + 16` (the parts of a
     // reversed load go down from `offset - (16 - W/8)`): an i32 offset that
     // close to its bounds would wrap to an unrelated address.
@@ -1667,7 +1750,7 @@ fn analyze(f: &Function, cfg: &Cfg, chain: &[Block], widen_loads: bool) -> Optio
             return None;
         }
     }
-    let plan = Plan { h, entries, params, iv, bound, cc, kinds, body, in_loop, checks, w, group: 1, uf, rev, guards, grouped: None, exit };
+    let plan = Plan { h, entries, params, iv, bound, cc, kinds, body, in_loop, checks, w, group: 1, uf, rev, guards, grouped: None, exit, widen };
     // wasm32: only what the SIMD128 lowering supports.
     if f.ptr_32 && !wasm_plan_ok(f, &plan) {
         return None;
@@ -1705,7 +1788,7 @@ fn analyze_grouped(
     if store_count < 2 {
         return None;
     }
-    let mut an = Analyzer { f, h, in_loop, params: &params, kinds: FxHashMap::default(), w: None, nvec: 0, widen_loads: false, rev: Vec::new() };
+    let mut an = Analyzer { f, h, in_loop, params: &params, kinds: FxHashMap::default(), w: None, nvec: 0, widen_loads: false, rev: Vec::new(), splats: SmallVec::new() };
     // Re-classify bound (guaranteed invariant by caller).
     match an.cls(bound, 0)? {
         Kind::Uni { stride: 0, hoist: true } => {}
@@ -2141,6 +2224,7 @@ fn analyze_grouped(
 
     let kinds = an.kinds;
     let in_loop = an.in_loop;
+    let widen = vec![None; params.len()];
     let plan = Plan {
         h,
         entries,
@@ -2159,6 +2243,7 @@ fn analyze_grouped(
         guards,
         grouped: Some(GroupPlan { exprs, stores: gstores }),
         exit: None,
+        widen,
     };
     if f.ptr_32 && !wasm_plan_ok(f, &plan) {
         return None;
@@ -2170,6 +2255,8 @@ fn analyze_grouped(
 
 struct Emitter<'p> {
     plan: &'p Plan,
+    /// Parts of this vector loop (the plan's, or 1 in the loop after a wide one).
+    uf: u32,
     /// Header params' values in the guard block.
     gparams: Vec<Value>,
     /// Vector loop params for inductions (by header param index).
@@ -2184,7 +2271,9 @@ struct Emitter<'p> {
     uni_h: FxHashMap<Value, Value>,
     splat_h: FxHashMap<Value, Value>,
     /// Per-part vector values.
-    vecs: FxHashMap<Value, [Value; 2]>,
+    vecs: FxHashMap<Value, [Value; MAX_UF]>,
+    /// Constants of the vector preheader, by their bits.
+    vconsts: FxHashMap<u128, Value>,
     /// Lane-step constants `[0, s, 2s, ..] + part offset`, by (stride bits, ty, part).
     steps: FxHashMap<(i64, Type, u32), Value>,
 }
@@ -2325,12 +2414,47 @@ impl Emitter<'_> {
         push(f, &mut self.vb_insts, InstData::VBinary { op: BinaryOp::Iadd, shape, args: [s, st] }, Type::V128)
     }
 
+    /// A constant of the vector preheader.
+    fn vconst(&mut self, f: &mut Function, bits: u128) -> Value {
+        if let Some(&c) = self.vconsts.get(&bits) {
+            return c;
+        }
+        let (i, c) = make_vconst(f, bits);
+        self.vph_insts.push(i);
+        self.vconsts.insert(bits, c);
+        c
+    }
+
+    /// The lanes of `v` (of type `from`) added in pairs, lanes `2k` and
+    /// `2k + 1` extended to one lane of twice the width, until the lanes
+    /// are `to`'s. No sum wraps: two `w`-bit values fit `2w` bits.
+    fn widen_pairs(&mut self, f: &mut Function, mut v: Value, from: Type, to: Type, signed: bool) -> Value {
+        let mut w = from.bits();
+        while w < to.bits() {
+            let shape = VecShape::from_lane(Type::int(2 * w).expect("lane type")).expect("lane type");
+            let by = self.vconst(f, crate::fold::vsplat(shape, w as u128));
+            let low = (!signed).then(|| self.vconst(f, crate::fold::vsplat(shape, (1u128 << w) - 1)));
+            let out = &mut self.vb_insts;
+            let mut op = |f: &mut Function, op, a, b| push(f, out, InstData::VBinary { op, shape, args: [a, b] }, Type::V128);
+            let (even, odd) = match low {
+                Some(low) => (op(f, BinaryOp::Band, v, low), op(f, BinaryOp::Ushr, v, by)),
+                None => {
+                    let up = op(f, BinaryOp::Ishl, v, by);
+                    (op(f, BinaryOp::Sshr, up, by), op(f, BinaryOp::Sshr, v, by))
+                }
+            };
+            v = op(f, BinaryOp::Iadd, even, odd);
+            w *= 2;
+        }
+        v
+    }
+
     /// Emits the vector form of a body instruction classified `Vec`/`Mask`.
     fn emit_vec_inst(&mut self, f: &mut Function, i: Inst) {
         let r = f.first_result(i);
         let ty = f.value_type(r);
-        let uf = self.plan.uf;
-        let mut parts = [Value::INVALID; 2];
+        let uf = self.uf;
+        let mut parts = [Value::INVALID; MAX_UF];
         let d = *f.inst(i);
         for u in 0..uf {
             let nv = match d {
@@ -2520,19 +2644,37 @@ fn side_guard_value(f: &mut Function, em: &mut Emitter, g: &SideGuard, kv: Value
 }
 
 fn transform(f: &mut Function, plan: &Plan) {
+    if plan.uf as usize == MAX_UF {
+        // A wide iteration takes `MAX_UF` vectors: the loop after it takes
+        // one at a time, so that fewer than `MAX_UF` do not run as scalars.
+        let tail = vector_loop(f, plan, 1, None);
+        vector_loop(f, plan, plan.uf, Some(tail));
+    } else {
+        vector_loop(f, plan, plan.uf, None);
+    }
+}
+
+/// Puts a vector loop of `uf` parts, with its guard, on the entry edges of
+/// the plan's loop. What it leaves goes to `rest`: the guard of the vector
+/// loop made before this one, which takes the header's params, or the
+/// scalar loop when `None`. Returns the guard block.
+fn vector_loop(f: &mut Function, plan: &Plan, uf: u32, rest: Option<Block>) -> Block {
     let h = plan.h;
     let hparams: Vec<Value> = f.block_params(h).to_vec();
     let ptys: Vec<Type> = hparams.iter().map(|&p| f.value_type(p)).collect();
     let vf = plan.vf();
-    let vw = plan.vw();
-    let uf = plan.uf;
+    let vw = vf * uf;
     let lane_ty_of = |f: &Function, v: Value| f.value_type(v);
+    // Followed by a wider loop: that one's guard and middle block enter this guard.
+    let entered_twice = rest.is_none() && uf != plan.uf;
+    let rest = rest.unwrap_or(h);
 
     // Guard block on the entry edges. With one entry edge it uses the
     // edge's arguments directly (constant starts fold); otherwise it gets
     // the header's params.
     let g = f.create_block();
-    let gparams: Vec<Value> = if let [(t, e)] = plan.entries[..] {
+    let gparams: Vec<Value> = if let ([(t, e)], false) = (&plan.entries[..], entered_twice) {
+        let (t, e) = (*t, *e);
         let args: Vec<Value> = f.list(edge(f, t, e as usize).args).iter().map(|&v| f.resolve(v)).collect();
         let bc = edge_mut(f, t, e as usize);
         bc.block = g;
@@ -2550,7 +2692,7 @@ fn transform(f: &mut Function, plan: &Plan) {
     let mid = f.create_block();
     // Vector loop params: inductions (scalar), reductions (UF vectors each).
     let mut vparams = vec![Value::INVALID; hparams.len()];
-    let mut vacc: Vec<[Value; 2]> = vec![[Value::INVALID; 2]; hparams.len()];
+    let mut vacc: Vec<[Value; MAX_UF]> = vec![[Value::INVALID; MAX_UF]; hparams.len()];
     for (k, pk) in plan.params.iter().enumerate() {
         match pk {
             ParamKind::Ind { .. } => vparams[k] = f.append_block_param(vb, ptys[k]),
@@ -2564,6 +2706,7 @@ fn transform(f: &mut Function, plan: &Plan) {
     }
     let mut em = Emitter {
         plan,
+        uf,
         gparams,
         vparams,
         g_insts: Vec::new(),
@@ -2574,6 +2717,7 @@ fn transform(f: &mut Function, plan: &Plan) {
         uni_h: FxHashMap::default(),
         splat_h: FxHashMap::default(),
         vecs: FxHashMap::default(),
+        vconsts: FxHashMap::default(),
         steps: FxHashMap::default(),
     };
 
@@ -2699,7 +2843,7 @@ fn transform(f: &mut Function, plan: &Plan) {
 
     // ---- vector loop body, in program order.
     if let Some(gp) = &plan.grouped {
-        let mut gvecs: Vec<[Value; 2]> = Vec::with_capacity(gp.exprs.len());
+        let mut gvecs: Vec<[Value; MAX_UF]> = Vec::with_capacity(gp.exprs.len());
         let g = plan.group as usize;
         let wb = (plan.w / 8) as usize;
         let lanes = (128 / plan.w) as usize;
@@ -2749,13 +2893,13 @@ fn transform(f: &mut Function, plan: &Plan) {
                         }
                         v
                     };
-                    [v, v]
+                    [v; MAX_UF]
                 }
                 GroupExpr::Load { inst0, flags } => {
                     let InstData::Load { addr, offset, .. } = *f.inst(*inst0) else { unreachable!() };
                     let a = em.uni(f, addr, Ctx::Body);
                     let flags = flags.widened();
-                    let mut p = [Value::INVALID; 2];
+                    let mut p = [Value::INVALID; MAX_UF];
                     for u in 0..uf {
                         p[u as usize] = push(
                             f,
@@ -2767,7 +2911,7 @@ fn transform(f: &mut Function, plan: &Plan) {
                     p
                 }
                 GroupExpr::Binary { op, shape, lhs, rhs } => {
-                    let mut p = [Value::INVALID; 2];
+                    let mut p = [Value::INVALID; MAX_UF];
                     for u in 0..uf {
                         let (va, vb) = (gvecs[*lhs][u as usize], gvecs[*rhs][u as usize]);
                         p[u as usize] = push(
@@ -2780,7 +2924,7 @@ fn transform(f: &mut Function, plan: &Plan) {
                     p
                 }
                 GroupExpr::Unary { op, shape, arg } => {
-                    let mut p = [Value::INVALID; 2];
+                    let mut p = [Value::INVALID; MAX_UF];
                     for u in 0..uf {
                         let va = gvecs[*arg][u as usize];
                         p[u as usize] = match op {
@@ -2791,7 +2935,7 @@ fn transform(f: &mut Function, plan: &Plan) {
                     p
                 }
                 GroupExpr::Icmp { cc, shape, lhs, rhs } => {
-                    let mut p = [Value::INVALID; 2];
+                    let mut p = [Value::INVALID; MAX_UF];
                     for u in 0..uf {
                         let (va, vb) = (gvecs[*lhs][u as usize], gvecs[*rhs][u as usize]);
                         p[u as usize] = push(
@@ -2804,7 +2948,7 @@ fn transform(f: &mut Function, plan: &Plan) {
                     p
                 }
                 GroupExpr::Fcmp { cc, shape, lhs, rhs } => {
-                    let mut p = [Value::INVALID; 2];
+                    let mut p = [Value::INVALID; MAX_UF];
                     for u in 0..uf {
                         let (va, vb) = (gvecs[*lhs][u as usize], gvecs[*rhs][u as usize]);
                         p[u as usize] = push(
@@ -2817,7 +2961,7 @@ fn transform(f: &mut Function, plan: &Plan) {
                     p
                 }
                 GroupExpr::Select { cond, a, b } => {
-                    let mut p = [Value::INVALID; 2];
+                    let mut p = [Value::INVALID; MAX_UF];
                     for u in 0..uf {
                         let (m, va, vb) = (gvecs[*cond][u as usize], gvecs[*a][u as usize], gvecs[*b][u as usize]);
                         p[u as usize] = push(f, &mut em.vb_insts, InstData::VSelect { args: [m, va, vb] }, Type::V128);
@@ -2861,8 +3005,8 @@ fn transform(f: &mut Function, plan: &Plan) {
         }
     }
     // Reductions.
-    let mut vacc_next: Vec<[Value; 2]> = vec![[Value::INVALID; 2]; hparams.len()];
-    let mut acc_init: Vec<[Value; 2]> = vec![[Value::INVALID; 2]; hparams.len()];
+    let mut vacc_next: Vec<[Value; MAX_UF]> = vec![[Value::INVALID; MAX_UF]; hparams.len()];
+    let mut acc_init: Vec<[Value; MAX_UF]> = vec![[Value::INVALID; MAX_UF]; hparams.len()];
     for (k, pk) in plan.params.iter().enumerate() {
         match *pk {
             ParamKind::Red { op, x, upd } => {
@@ -2878,7 +3022,13 @@ fn transform(f: &mut Function, plan: &Plan) {
                     _ => (op, x),
                 };
                 for u in 0..uf {
-                    let vx = em.vec(f, input, u);
+                    let vx = match plan.widen[k] {
+                        Some(wd) => {
+                            let narrow = em.vec(f, wd.src, u);
+                            em.widen_pairs(f, narrow, f.value_type(wd.src), t, wd.signed)
+                        }
+                        None => em.vec(f, input, u),
+                    };
                     vacc_next[k][u as usize] =
                         push(f, &mut em.vb_insts, InstData::VBinary { op: update_op, shape, args: [vacc[k][u as usize], vx] }, Type::V128);
                 }
@@ -2892,7 +3042,7 @@ fn transform(f: &mut Function, plan: &Plan) {
                     }
                     _ => push(f, &mut em.vph_insts, InstData::Splat { shape, arg: em.gparams[k] }, Type::V128),
                 };
-                acc_init[k] = [init, init];
+                acc_init[k] = [init; MAX_UF];
             }
             ParamKind::ZeroRed { val, .. } => {
                 let vt = f.value_type(val);
@@ -2904,7 +3054,7 @@ fn transform(f: &mut Function, plan: &Plan) {
                 }
                 let (i, z) = make_vconst(f, 0);
                 em.vph_insts.push(i);
-                acc_init[k] = [z, z];
+                acc_init[k] = [z; MAX_UF];
             }
             _ => {}
         }
@@ -2943,6 +3093,17 @@ fn transform(f: &mut Function, plan: &Plan) {
 
     // ---- middle block: reduce, re-enter the scalar loop.
     let mut mid_insts: Vec<Inst> = Vec::new();
+    // The parts' accumulators as one: `(a0 op a1) op (a2 op a3)`.
+    let join = |f: &mut Function, out: &mut Vec<Inst>, op: BinaryOp, shape: VecShape, parts: &[Value; MAX_UF]| {
+        let mut vs: SmallVec<[Value; MAX_UF]> = parts[..uf as usize].iter().copied().collect();
+        while vs.len() > 1 {
+            vs = vs.chunks(2).map(|c| match *c {
+                [a, b] => push(f, out, InstData::VBinary { op, shape, args: [a, b] }, Type::V128),
+                _ => c[0],
+            }).collect();
+        }
+        vs[0]
+    };
     let mut final_args: Vec<Value> = Vec::new();
     for (k, pk) in plan.params.iter().enumerate() {
         match *pk {
@@ -2952,10 +3113,7 @@ fn transform(f: &mut Function, plan: &Plan) {
                 let t = lane_ty_of(f, upd);
                 let shape = VecShape::from_lane(t).unwrap();
                 let comb = if op == BinaryOp::Isub { BinaryOp::Iadd } else { op };
-                let mut v = vacc_next[k][0];
-                if uf == 2 {
-                    v = push(f, &mut mid_insts, InstData::VBinary { op: comb, shape, args: [v, vacc_next[k][1]] }, Type::V128);
-                }
+                let v = join(f, &mut mid_insts, comb, shape, &vacc_next[k]);
                 let r = push(f, &mut mid_insts, InstData::VReduce { op: comb, shape, arg: v }, t);
                 let fin = match op {
                     BinaryOp::Iadd | BinaryOp::Isub => {
@@ -2969,10 +3127,7 @@ fn transform(f: &mut Function, plan: &Plan) {
                 let vt = f.value_type(val);
                 let shape = VecShape::from_lane(vt).unwrap();
                 let pt = ptys[k];
-                let mut v = vacc_next[k][0];
-                if uf == 2 {
-                    v = push(f, &mut mid_insts, InstData::VBinary { op: BinaryOp::Bor, shape, args: [v, vacc_next[k][1]] }, Type::V128);
-                }
+                let v = join(f, &mut mid_insts, BinaryOp::Bor, shape, &vacc_next[k]);
                 let rmax = push(f, &mut mid_insts, InstData::VReduce { op: BinaryOp::Umax, shape, arg: v }, vt);
                 let z = konst(f, &mut mid_insts, vt, 0);
                 let fin = match kind {
@@ -2999,7 +3154,7 @@ fn transform(f: &mut Function, plan: &Plan) {
             }
         }
     }
-    let dest = f.block_call(h, &final_args);
+    let dest = f.block_call(rest, &final_args);
     let j = match &plan.exit {
         None => f.make_inst(InstData::Jump { dest }, &[]),
         // The test of the last vector iteration, on the value its induction reached.
@@ -3020,7 +3175,7 @@ fn transform(f: &mut Function, plan: &Plan) {
     em.vph_insts.push(j);
     // Guard terminator.
     let then_dest = f.block_call(vph, &[]);
-    let else_dest = f.block_call(h, &em.gparams.clone());
+    let else_dest = f.block_call(rest, &em.gparams.clone());
     let t = f.make_inst(InstData::Brif { cond: guard, then_dest, else_dest }, &[]);
     em.g_insts.push(t);
 
@@ -3028,9 +3183,9 @@ fn transform(f: &mut Function, plan: &Plan) {
     f.blocks[vph.index()].insts = std::mem::take(&mut em.vph_insts);
     f.blocks[vb.index()].insts = std::mem::take(&mut em.vb_insts);
     f.blocks[mid.index()].insts = mid_insts;
-    let pos = f.layout.iter().position(|&x| x == h).unwrap();
+    let pos = f.layout.iter().position(|&x| x == rest).unwrap();
     f.layout.splice(pos..pos, [g, vph, vb, mid]);
-    let _ = vf;
+    g
 }
 
 #[cfg(test)]
@@ -5432,8 +5587,8 @@ block0(skip: i64, n: i64):
             let (original, optimized) = o3(&fold_kernel(ty, op, 3));
             let f = optimized.body(optimized.decls.func_by_name("kernel").unwrap()).unwrap();
             let loads = |t: Type| f.layout_insts().filter(|&(_, i)| matches!(*f.inst(i), InstData::Load { ty: lt, .. } if lt == t)).count();
-            // Two vectors per iteration, and one scalar load: the rest is not unrolled.
-            assert_eq!((loads(Type::V128), loads(ty)), (2, 1), "{f}");
+            // Four vectors per iteration, one in the second vector loop, and one scalar load: the rest is not unrolled.
+            assert_eq!((loads(Type::V128), loads(ty)), (5, 1), "{f}");
             let driver = original.decls.func_by_name("drive").unwrap();
             for skip in [0, 8] {
                 for n in FOLD_LENS {
@@ -5443,6 +5598,255 @@ block0(skip: i64, n: i64):
                     check_refines(&before, &run_outcome(&optimized, driver, &args, 100_000)).unwrap_or_else(|e| panic!("{args:?}: {e}"));
                 }
             }
+        }
+    }
+
+    /// `acc op ext(x)` over `from` elements, `acc` of the wider `to`: rustc's
+    /// `iter().map(|&x| x as T).sum()` (a loop tested at its end) or, with
+    /// `counted`, a `for` over the indices (tested at its head).
+    fn widen_kernel(from: Type, to: Type, ext: &str, op: &str, init: u64, counted: bool) -> String {
+        let (sh, data) = (from.bytes().trailing_zeros(), fold_data(from, &fold_values(140)));
+        let body = format!("  off = ishl i, sh\n  at = iadd p, off\n  x = load.{from} notrap at\n  w = {ext}.{to} x\n  next = {op} acc, w\n  one = iconst.i64 1\n  i2 = iadd i, one");
+        let kernel = if counted {
+            format!(
+                r#"
+block0(p: i64, n: i64):
+  sh = iconst.i64 {sh}
+  zero = iconst.i64 0
+  init = iconst.{to} {init}
+  jump block1(zero, init)
+block1(i: i64, acc: {to}):
+  go = icmp ult i, n
+  brif go, block2, block3
+block2:
+{body}
+  jump block1(i2, next)
+block3:
+  return acc
+}}"#
+            )
+        } else {
+            format!(
+                r#"
+block0(p: i64, n: i64):
+  sh = iconst.i64 {sh}
+  zero = iconst.i64 0
+  init = iconst.{to} {init}
+  empty = icmp eq n, zero
+  brif empty, block3(init), block2(zero, init)
+block2(i: i64, acc: {to}):
+{body}
+  done = icmp eq n, i2
+  brif done, block3(next), block2(i2, next)
+block3(r: {to}):
+  return r
+}}"#
+            )
+        };
+        format!(
+            r#"
+data @mem local rodata align 16 = "{data}"
+func @kernel(i64, i64) -> {to} export {{{kernel}
+func @drive(i64, i64) -> {to} export {{
+block0(skip: i64, n: i64):
+  base = symbol_addr @mem
+  p = iadd base, skip
+  r = call @kernel(p, n)
+  return r
+}}
+"#
+        )
+    }
+
+    /// What [`widen_kernel`] returns for the first `n` of `values`.
+    fn widen_sum(from: Type, to: Type, ext: &str, op: &str, init: u64, values: &[u64], n: usize) -> u64 {
+        let m = mask(to, u128::MAX) as u64;
+        values[..n].iter().fold(init, |acc, &x| {
+            let x = if ext == "sext" { sext(from, x as u128) as u64 } else { x & mask(from, u128::MAX) as u64 };
+            (if op == "isub" { acc.wrapping_sub(x) } else { acc.wrapping_add(x) }) & m
+        })
+    }
+
+    /// Every pair of a lane type and a wider sum, signed and unsigned.
+    fn widen_pairs() -> impl Iterator<Item = (Type, Type, &'static str)> {
+        let tys = [Type::I8, Type::I16, Type::I32, Type::I64];
+        tys.into_iter().flat_map(move |from| tys.into_iter().filter(move |to| to.bits() > from.bits()).flat_map(move |to| ["uext", "sext"].map(|ext| (from, to, ext))))
+    }
+
+    /// `drive(skip, n)` for every length up to 130 gives `widen_sum` before and after.
+    fn check_widen(original: &Module, optimized: &Module, (from, to, ext): (Type, Type, &str), op: &str, init: u64) {
+        let driver = original.decls.func_by_name("drive").unwrap();
+        let values = fold_values(140);
+        for skip in [0usize, 1, 5] {
+            for n in 0..=130usize {
+                let args = [Val::i64((skip * from.bytes() as usize) as i64), Val::i64(n as i64)];
+                let before = run_outcome(original, driver, &args, 100_000);
+                let got = before.result.as_ref().unwrap_or_else(|e| panic!("{args:?}: {e:?}"))[0].as_u64();
+                assert_eq!(got, widen_sum(from, to, ext, op, init, &values[skip..], n), "{from} {ext} {to} {op} {args:?}");
+                check_refines(&before, &run_outcome(optimized, driver, &args, 100_000)).unwrap_or_else(|e| panic!("{from} {ext} {to} {op} {args:?}: {e}"));
+            }
+        }
+    }
+
+    #[test]
+    fn widening_sums_vectorize_and_refine() {
+        for pair @ (from, to, ext) in widen_pairs() {
+            // A start the sum wraps from, too.
+            for (op, init) in [("iadd", 0u64), ("iadd", u64::MAX - 300), ("isub", 77)] {
+                let init = init & mask(to, u128::MAX) as u64;
+                for counted in [false, true] {
+                    let source = widen_kernel(from, to, ext, op, init, counted);
+                    let (original, optimized, changed) = vectorize_kernel(&source);
+                    assert!(changed, "{source}");
+                    // Lanes of the element type are loaded, pairs of them added in lanes twice as wide up to the sum's.
+                    let ops = vector_ops(&optimized);
+                    let mut lanes = from;
+                    while lanes != to {
+                        lanes = Type::int(2 * lanes.bits()).unwrap();
+                        let (shape, shift) = (VecShape::from_lane(lanes).unwrap(), if ext == "sext" { BinaryOp::Sshr } else { BinaryOp::Ushr });
+                        assert!(ops.iter().any(|d| matches!(*d, InstData::VBinary { op, shape: s, .. } if op == shift && s == shape)), "{source}\n{ops:?}");
+                    }
+                    let acc = if op == "isub" { BinaryOp::Isub } else { BinaryOp::Iadd };
+                    assert!(ops.iter().any(|d| matches!(*d, InstData::VBinary { op, shape, .. } if op == acc && shape == VecShape::from_lane(to).unwrap())), "{ops:?}");
+                    check_widen(&original, &optimized, pair, op, init);
+                    // Two vectors of the element type a trip.
+                    let trips = 2 * 128 / from.bits() as i64;
+                    for n in [trips - 1, trips, 130] {
+                        let args = [Val::i64(0), Val::i64(n)];
+                        assert_eq!(steps(&optimized, &args) < steps(&original, &args), n >= trips, "{from} {ext} {to} {args:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_sum_of_compares_or_of_wider_values_is_not_a_widening_sum() {
+        // `count += (x as u32) as u64` of `i8` elements is widened from `i8`, not from the `i32` in between.
+        let twice = widen_kernel(Type::I8, Type::I64, "uext", "iadd", 3, true).replace("  w = uext.i64 x\n", "  m = sext.i32 x\n  w = uext.i64 m\n");
+        assert!(twice.contains("m = sext.i32 x"));
+        let (original, optimized, _) = vectorize_kernel(&twice);
+        let driver = original.decls.func_by_name("drive").unwrap();
+        for n in 0..=130 {
+            let args = [Val::i64(1), Val::i64(n)];
+            check_refines(&run_outcome(&original, driver, &args, 100_000), &run_outcome(&optimized, driver, &args, 100_000)).unwrap_or_else(|e| panic!("{args:?}: {e}"));
+        }
+        // A count of matches keeps the lane width of the compare.
+        let count = widen_kernel(Type::I32, Type::I64, "uext", "iadd", 0, true).replace("  w = uext.i64 x\n", "  k = iconst.i32 100\n  c = icmp slt x, k\n  w = uext.i64 c\n");
+        assert!(count.contains("c = icmp slt x, k"));
+        let (original, optimized, _) = vectorize_kernel(&count);
+        assert!(!vector_ops(&optimized).iter().any(|d| matches!(d, InstData::VBinary { op: BinaryOp::Ushr | BinaryOp::Sshr, .. })));
+        let driver = original.decls.func_by_name("drive").unwrap();
+        for n in 0..=40 {
+            let args = [Val::i64(4), Val::i64(n)];
+            check_refines(&run_outcome(&original, driver, &args, 100_000), &run_outcome(&optimized, driver, &args, 100_000)).unwrap_or_else(|e| panic!("{args:?}: {e}"));
+        }
+    }
+
+    /// `(vector loads, element loads)` of `kernel`.
+    fn kernel_loads(m: &Module, elem: Type) -> (usize, usize) {
+        let f = m.body(m.decls.func_by_name("kernel").unwrap()).unwrap();
+        let loads = |t: Type| f.layout_insts().filter(|&(_, i)| matches!(*f.inst(i), InstData::Load { ty, .. } if ty == t)).count();
+        (loads(Type::V128), loads(elem))
+    }
+
+    #[test]
+    fn o3_sums_in_four_accumulators_then_one_vector_at_a_time() {
+        for pair @ (from, to, ext) in widen_pairs() {
+            for counted in [false, true] {
+                let init = 0xffff_ffff_ffff_ff00 & mask(to, u128::MAX) as u64;
+                let (original, optimized) = o3(&widen_kernel(from, to, ext, "iadd", init, counted));
+                // Four vectors a trip, then one a trip, then one element.
+                assert_eq!(kernel_loads(&optimized, from), (5, 1), "{from} {ext} {to}");
+                check_widen(&original, &optimized, pair, "iadd", init);
+            }
+        }
+        // Lengths around every loop's trip: 16 elements a trip, 4 a trip, 1.
+        let (original, optimized) = o3(&fold_kernel(Type::I32, "iadd", 9));
+        let driver = original.decls.func_by_name("drive").unwrap();
+        for n in 0..=70 {
+            let args = [Val::i64(4), Val::i64(n)];
+            let before = run_outcome(&original, driver, &args, 100_000);
+            check_refines(&before, &run_outcome(&optimized, driver, &args, 100_000)).unwrap_or_else(|e| panic!("{args:?}: {e}"));
+            // The second loop already pays with one vector.
+            assert!(n < 4 || steps(&optimized, &args) < steps(&original, &args), "{args:?}");
+        }
+    }
+
+    #[test]
+    fn four_accumulators_only_while_they_fit_the_registers() {
+        // `k` sums of the one load: `4 * (k + 1)` vectors live in a trip of four.
+        let sums = |k: usize| {
+            let params: String = (0..k).map(|j| format!(", a{j}: i32")).collect();
+            let adds: String = (0..k).map(|j| format!("  s{j} = iadd a{j}, x\n")).collect();
+            let (zeros, next): (String, String) = ((0..k).map(|_| ", zero").collect(), (0..k).map(|j| format!(", s{j}")).collect());
+            let fold: String = (1..k).map(|j| format!("  r{j} = bxor r{}, a{j}\n", j - 1)).collect();
+            format!(
+                r#"
+data @mem local rodata align 16 = "{data}"
+func @kernel(i64, i64) -> i32 export {{
+block0(p: i64, n: i64):
+  zero = iconst.i32 0
+  start = iconst.i64 0
+  jump block1(start{zeros})
+block1(i: i64{params}):
+  go = icmp ult i, n
+  brif go, block2, block3
+block2:
+  two = iconst.i64 2
+  off = ishl i, two
+  at = iadd p, off
+  x = load.i32 notrap at
+{adds}  one = iconst.i64 1
+  i2 = iadd i, one
+  jump block1(i2{next})
+block3:
+  r0 = bxor a0, zero
+{fold}  return r{last}
+}}
+func @drive(i64, i64) -> i32 export {{
+block0(skip: i64, n: i64):
+  base = symbol_addr @mem
+  p = iadd base, skip
+  r = call @kernel(p, n)
+  return r
+}}
+"#,
+                data = fold_data(Type::I32, &fold_values(80)),
+                last = k - 1
+            )
+        };
+        for (k, vectors) in [(1, 5), (3, 5), (4, 2)] {
+            let (original, optimized) = o3(&sums(k));
+            assert_eq!(kernel_loads(&optimized, Type::I32), (vectors, 1), "{k} sums");
+            let driver = original.decls.func_by_name("drive").unwrap();
+            for n in FOLD_LENS {
+                let args = [Val::i64(8), Val::i64(n)];
+                check_refines(&run_outcome(&original, driver, &args, 100_000), &run_outcome(&optimized, driver, &args, 100_000)).unwrap_or_else(|e| panic!("{args:?}: {e}"));
+            }
+        }
+        // A loop that stores keeps two vectors a trip, and O2 never takes four.
+        let (_, stores) = o3(&LOOP.replace("local {", "export {"));
+        let f = stores.body(stores.decls.func_by_name("kernel").unwrap()).unwrap();
+        assert_eq!(f.layout_insts().filter(|&(_, i)| matches!(*f.inst(i), InstData::Load { ty: Type::V128, .. })).count(), 2, "{f}");
+        let (_, o2, changed) = vectorize_kernel(&fold_kernel(Type::I32, "iadd", 0));
+        assert!(changed);
+        assert_eq!(kernel_loads(&o2, Type::I32), (2, 1));
+    }
+
+    #[test]
+    fn wasm32_does_not_widen_sums() {
+        let source = wasm32_kernel("iadd", "iadd").replace("-> i32 export", "-> i64 export").replace("acc: i32", "acc: i64").replace("  acc2 = iadd acc, x\n", "  w = uext.i64 x\n  acc2 = iadd acc, w\n").replace("  jump block1(zero, zero)", "  z = iconst.i64 0\n  jump block1(zero, z)");
+        assert!(source.contains("w = uext.i64 x") && source.contains("jump block1(zero, z)"));
+        let mut m = parse_module(&source).unwrap();
+        verify_module(&m).unwrap();
+        let cx = PassCtx { decls: &m.decls, level: crate::OptLevel::O3, attrs: None };
+        let k = m.decls.func_by_name("kernel").unwrap();
+        crate::run_pass("loop_vectorize", m.bodies[k.index()].as_mut().unwrap(), &cx);
+        verify_module(&m).unwrap();
+        let f = m.body(k).unwrap();
+        for (_, i) in f.layout_insts() {
+            assert!(wasm_simd_ok(f.inst(i)), "{:?} does not lower on wasm32:\n{f}", f.inst(i));
         }
     }
 }

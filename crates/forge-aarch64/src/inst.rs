@@ -512,6 +512,14 @@ pub enum VecOp2 {
     Rev16,
     Rev32,
     Rev64,
+    /// `uaddlp`: lanes `2k` and `2k + 1` (of `size`) zero-extended and
+    /// added, as one lane of twice the width.
+    Uaddlp,
+    /// `saddlp`: the same with sign extension.
+    Saddlp,
+    /// `xtn`: the low half of every lane (lanes of `size` out, in the low
+    /// 64 bits of the result; the high 64 bits are zero).
+    Xtn,
     Cmeq0,
     Cmgt0,
     Cmge0,
@@ -534,6 +542,31 @@ pub enum VecOp2 {
     Fcmge0,
     Fcmlt0,
     Fcmle0,
+}
+
+/// NEON ops that add to an accumulator of wider lanes than the ones they
+/// read ([`MInst::VecAccum`]).
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub enum VecAccOp {
+    /// `umlal`: the product of the lanes, zero-extended to twice the width.
+    Umlal,
+    /// `smlal`: the same with sign extension.
+    Smlal,
+    /// `uadalp`: lanes `2k` and `2k + 1` of `rn`, zero-extended and added.
+    Uadalp,
+    /// `sadalp`: the same with sign extension.
+    Sadalp,
+    /// `udot` by ones: bytes `4k .. 4k + 4` of `rn`, zero-extended and
+    /// added, onto 32-bit lanes. `rm` holds the bytes 1.
+    Udot,
+    /// `sdot` by ones: the same with sign extension.
+    Sdot,
+}
+
+impl VecAccOp {
+    pub fn signed(self) -> bool {
+        matches!(self, VecAccOp::Smlal | VecAccOp::Sadalp | VecAccOp::Sdot)
+    }
 }
 
 /// Horizontal ops: the scalar result lands in the low lane of `rd` (upper
@@ -668,6 +701,14 @@ pub enum MInst {
     /// rd = acc + rn * rm (`sub`: acc - rn * rm), lanes of 8-32 bits:
     /// mla/mls when rd shares acc's register, else mov+mla or mul+add/sub.
     VecMla { sub: bool, size: u8, rd: Reg, acc: Reg, rn: Reg, rm: Reg },
+    /// rd = rn * rm, the lanes of `size` in the low halves (`hi`: the high
+    /// halves) extended to twice their width: umull/smull, umull2/smull2.
+    VecMull { signed: bool, size: u8, hi: bool, rd: Reg, rn: Reg, rm: Reg },
+    /// rd = acc + what `op` makes of the `size` lanes of rn (and rm), in
+    /// lanes wider than those. One instruction when rd shares acc's
+    /// register, a `mov` first when it shares none, and the sum computed
+    /// apart and added when it shares rn's or rm's. `hi`: `umlal2`/`smlal2`.
+    VecAccum { op: VecAccOp, size: u8, hi: bool, rd: Reg, acc: Reg, rn: Reg, rm: Reg },
     /// One instruction given by its encoding (register fields zero) with up
     /// to four registers put into fields at `shifts`: `regs[..ndef]` are
     /// written (early defs), `regs[ndef..n]` read. Stands for an instruction
@@ -845,9 +886,14 @@ impl MInst {
                     }
                 }
             }
-            MInst::VecMla { rd, acc, rn, rm, .. } => {
+            MInst::VecMla { rd, acc, rn, rm, .. } | MInst::VecAccum { rd, acc, rn, rm, .. } => {
                 v(rd, Def);
                 v(acc, Use);
+                v(rn, Use);
+                v(rm, Use)
+            }
+            MInst::VecMull { rd, rn, rm, .. } => {
+                v(rd, Def);
                 v(rn, Use);
                 v(rm, Use)
             }
@@ -1069,9 +1115,14 @@ impl MInst {
                     }
                 }
             }
-            MInst::VecMla { rd, acc, rn, rm, .. } => {
+            MInst::VecMla { rd, acc, rn, rm, .. } | MInst::VecAccum { rd, acc, rn, rm, .. } => {
                 v(rd, Def);
                 v(acc, Use);
+                v(rn, Use);
+                v(rm, Use)
+            }
+            MInst::VecMull { rd, rn, rm, .. } => {
+                v(rd, Def);
                 v(rn, Use);
                 v(rm, Use)
             }
@@ -1214,7 +1265,7 @@ impl MInst {
     /// Destructive two-address instruction whose first operand (a def)
     /// should share the register of its second (a use).
     pub fn wants_reuse(&self) -> bool {
-        matches!(self, MInst::BfmInsert { .. } | MInst::VecInsGpr { .. } | MInst::VecInsElem { .. } | MInst::VecBsl { .. } | MInst::VecMla { .. } | MInst::VecEorMul { .. })
+        matches!(self, MInst::BfmInsert { .. } | MInst::VecInsGpr { .. } | MInst::VecInsElem { .. } | MInst::VecBsl { .. } | MInst::VecMla { .. } | MInst::VecEorMul { .. } | MInst::VecAccum { .. })
     }
 
     pub fn clobbers(&self, infos: &[CallInfo]) -> Option<PRegSet> {

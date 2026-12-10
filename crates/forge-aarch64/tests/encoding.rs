@@ -15,7 +15,7 @@ fn assemble(asm: &str) -> Option<Vec<u32>> {
 fn assemble_for(triple: &str, asm: &str) -> Option<Vec<u32>> {
     let compiler = if cfg!(target_os = "macos") { "cc" } else { "clang" };
     let mut child = match Command::new(compiler)
-        .args(["-target", triple, "-c", "-x", "assembler", "-march=armv8.1-a+lse", "-", "-o", "-"])
+        .args(["-target", triple, "-c", "-x", "assembler", "-march=armv8.2-a+lse+dotprod", "-", "-o", "-"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -290,6 +290,23 @@ fn cases() -> Vec<(String, Vec<u32>)> {
             }
         }
         c("rev16 v1.16b, v2.16b", enc_vec_rr(VecOp2::Rev16, 0, 1, 2));
+        // Long ops: lanes of `sz` in, twice as wide out.
+        let half = ["8b", "4h", "2s"];
+        for sz in 0..3u8 {
+            let (h, t, w) = (half[sz as usize], arr[sz as usize], arr[sz as usize + 1]);
+            for (signed, s) in [(false, "u"), (true, "s")] {
+                c(&format!("{s}mull v1.{w}, v2.{h}, v3.{h}"), enc_vec_mull(signed, sz, false, 1, 2, 3));
+                c(&format!("{s}mull2 v31.{w}, v2.{t}, v30.{t}"), enc_vec_mull(signed, sz, true, 31, 2, 30));
+                c(&format!("{s}mlal v1.{w}, v2.{h}, v3.{h}"), enc_vec_mlal(signed, sz, false, 1, 2, 3));
+                c(&format!("{s}mlal2 v31.{w}, v2.{t}, v30.{t}"), enc_vec_mlal(signed, sz, true, 31, 2, 30));
+                c(&format!("{s}adalp v1.{w}, v30.{t}"), enc_vec_adalp(signed, sz, 1, 30));
+            }
+            c(&format!("uaddlp v1.{w}, v2.{t}"), enc_vec_rr(VecOp2::Uaddlp, sz, 1, 2));
+            c(&format!("saddlp v31.{w}, v2.{t}"), enc_vec_rr(VecOp2::Saddlp, sz, 31, 2));
+            c(&format!("xtn v1.{h}, v30.{w}"), enc_vec_rr(VecOp2::Xtn, sz, 1, 30));
+        }
+        c("udot v1.4s, v2.16b, v3.16b", enc_vec_dot(false, 1, 2, 3));
+        c("sdot v31.4s, v2.16b, v30.16b", enc_vec_dot(true, 31, 2, 30));
         c("mla v1.16b, v2.16b, v3.16b", enc_mla(false, 0, 1, 2, 3));
         c("ldp q1, q2, [x3, #-1024]", enc_ldp_stp_q(true, 1, 2, 3, -1024));
         c("stp q1, q2, [sp, #1008]", enc_ldp_stp_q(false, 1, 2, 31, 1008));
@@ -619,7 +636,7 @@ fn masked_shift_selects_a_bitfield_extract() {
         )).unwrap();
         let f = m.body(m.decls.func_by_name("length").unwrap()).unwrap();
         let mut c = LowerCtx::default();
-        Lower { f, decls: &m.decls, c: &mut c, platform: Platform::Darwin, lse: true, crc: true, fp16: true, x18: false, cur_block: 0 }.run().unwrap();
+        Lower { f, decls: &m.decls, c: &mut c, platform: Platform::Darwin, lse: true, crc: true, dotprod: true, fp16: true, x18: false, cur_block: 0 }.run().unwrap();
         assert_eq!(c.insts.iter().any(|i| matches!(i, MInst::Bfm { signed: false, sz: Size::X, immr: 4, imms: 7, .. })), extract);
     }
 }
@@ -1076,7 +1093,7 @@ fn flags_feed_selects_and_increments_without_a_cset() {
         let m = parse_module(&src).unwrap_or_else(|e| panic!("{e}\n{src}"));
         let f = m.body(m.decls.func_by_name("f").unwrap()).unwrap();
         let mut c = LowerCtx::default();
-        Lower { f, decls: &m.decls, c: &mut c, platform: Platform::Darwin, lse: true, crc: true, fp16: true, x18: false, cur_block: 0 }.run().unwrap();
+        Lower { f, decls: &m.decls, c: &mut c, platform: Platform::Darwin, lse: true, crc: true, dotprod: true, fp16: true, x18: false, cur_block: 0 }.run().unwrap();
         std::mem::take(&mut c.insts)
     };
     // `cset` is `csinc rd, zr, zr`; `cinc` is `csinc rd, rn, rn`; `tst` is `ands zr`.
@@ -1148,7 +1165,7 @@ fn small_negative_and_sign_bit_constants_need_no_register() {
         let m = parse_module(&src).unwrap_or_else(|e| panic!("{e}\n{src}"));
         let f = m.body(m.decls.func_by_name("f").unwrap()).unwrap();
         let mut c = LowerCtx::default();
-        Lower { f, decls: &m.decls, c: &mut c, platform: Platform::Darwin, lse: true, crc: true, fp16: true, x18: false, cur_block: 0 }.run().unwrap();
+        Lower { f, decls: &m.decls, c: &mut c, platform: Platform::Darwin, lse: true, crc: true, dotprod: true, fp16: true, x18: false, cur_block: 0 }.run().unwrap();
         std::mem::take(&mut c.insts)
     };
     let size = |ty: &str| if ty == "i64" { Size::X } else { Size::W };
