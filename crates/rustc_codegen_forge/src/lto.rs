@@ -780,14 +780,21 @@ fn self_contained_helpers(bytes: &[u8]) -> bool {
     })
 }
 
+/// Whether `FORGE_LTO=0` explicitly disabled whole-program LTO sidecars.
+fn explicitly_disabled() -> bool {
+    std::env::var("FORGE_LTO").is_ok_and(|v| v == "0")
+}
+
 /// Whether a library writes its module for a dependent that asked for LTO:
 /// cargo builds the dependencies of a `lto = true` profile with
 /// `-C linker-plugin-lto` (only for that dependent) or with bitcode
 /// embedded (for it and others), and every other one with
-/// `-C embed-bitcode=no`.
+/// `-C embed-bitcode=no`. Direct `rustc --crate-type=rlib` invocations
+/// default to `-C embed-bitcode=yes`, matching LLVM so a downstream crate
+/// compiled with `-C lto=thin`/`fat` can inline across the rlib boundary.
 fn bitcode_requested(sess: &rustc_session::Session) -> bool {
     sess.opts.cg.linker_plugin_lto.enabled()
-        || (sess.opts.cg.embed_bitcode && std::env::var_os("CARGO_CRATE_NAME").is_some())
+        || (sess.opts.cg.embed_bitcode && !explicitly_disabled())
 }
 
 /// A module the step cannot use leaves the crate to be built the usual
@@ -1029,8 +1036,12 @@ pub(crate) fn role(tcx: TyCtxt<'_>) -> Role {
             let _ = std::fs::remove_file(sidecar(&p));
         }
     }
-    let asked = enabled() || cli_requested(tcx.sess) || (library && bitcode_requested(tcx.sess));
-    if !asked || tcx.sess.opts.optimize == rustc_session::config::OptLevel::No || tcx.sess.opts.incremental.is_some() {
+    let bitcode_lib = library && bitcode_requested(tcx.sess);
+    let asked = enabled() || cli_requested(tcx.sess) || bitcode_lib;
+    if !asked
+        || (!bitcode_lib && tcx.sess.opts.optimize == rustc_session::config::OptLevel::No)
+        || tcx.sess.opts.incremental.is_some()
+    {
         return Role::None;
     }
     if auto() && !auto_target(&tcx.sess.target) {
@@ -1214,6 +1225,7 @@ fn deferred_library(tcx: TyCtxt<'_>) -> bool {
         && std::env::var_os("__FORGE_LAZY_LIB").is_some()
         && !tcx.sess.opts.cg.save_temps
         && tcx.crate_types() == [CrateType::Rlib]
+        && tcx.sess.opts.optimize != rustc_session::config::OptLevel::No
         && !crate::env_flag("FORGE_LTO_RAW")
         && tcx.sess.opts.output_types.keys().all(|t| matches!(t, OutputType::Exe | OutputType::Metadata | OutputType::DepInfo))
 }

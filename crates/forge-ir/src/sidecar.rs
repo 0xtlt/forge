@@ -232,8 +232,11 @@ pub fn encode_binary_module(module: &Module) -> io::Result<Vec<u8>> {
     if module.defined_funcs().any(|(_, f)| f.opt_size != crate::OptSize::None) {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "forge-lto 3 does not support opt_size"));
     }
-    if module.decls.datas.iter().any(|d| d.used) {
+    if module.decls.datas.iter().any(|d| d.used || d.compiler_used) {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "forge-lto 3 does not support used statics"));
+    }
+    if !module.decls.data_aliases.is_empty() {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "forge-lto 3 does not support data aliases"));
     }
     if module.decls.datas.iter().any(|d| d.section.is_some()) {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "forge-lto 3 does not support link_section"));
@@ -1406,5 +1409,78 @@ block1(v1: i64):
         let m = crate::parse::parse_module(src).unwrap();
         assert!(decode_wire_module(&encode_wire_module(&m).unwrap()).is_ok());
         assert!(decode_binary_module(&encode_binary_module(&m).unwrap()).is_ok());
+    }
+
+    #[test]
+    fn binary_v3_module_decls_bincode_wire_compat() {
+        // Pre-PR `forge-lto 3` bincode layout for `ModuleDecls` (without `data_aliases`).
+        #[derive(serde::Serialize)]
+        struct V3ModuleDecls<'a> {
+            funcs: &'a [crate::FuncDecl],
+            datas: &'a [crate::DataDecl],
+            unwind: bool,
+            no_trap_after_noreturn: bool,
+            unreachable_traps: bool,
+            personality: Option<FuncId>,
+            whole_program: bool,
+            home: &'a [u32],
+            debug: &'a Option<Box<crate::DebugInfo>>,
+        }
+        #[derive(serde::Serialize)]
+        struct V3BinIndex<'a> {
+            decls: V3ModuleDecls<'a>,
+            funcs: &'a [BinFuncEntry],
+        }
+
+        let src = r#"
+unwind
+data @val local rodata align 8 = "\2a\00\00\00\00\00\00\00"
+func @f() -> i64 export {
+block0:
+  v0 = symbol_addr @val
+  v1 = load.i64 v0
+  return v1
+}
+"#;
+        let m = crate::parse::parse_module(src).unwrap();
+        let fid = m.decls.func_by_name("f").unwrap();
+        let body = m.body(fid).unwrap();
+        let body_bytes = bincode::DefaultOptions::new().serialize(body).unwrap();
+        let entry = BinFuncEntry {
+            id: fid,
+            func_refs: Vec::new(),
+            data_refs: vec![m.decls.data_by_name("val").unwrap()],
+            offset: 0,
+            len: body_bytes.len() as u32,
+        };
+        let v3_index = V3BinIndex {
+            decls: V3ModuleDecls {
+                funcs: &m.decls.funcs,
+                datas: &m.decls.datas,
+                unwind: m.decls.unwind,
+                no_trap_after_noreturn: m.decls.no_trap_after_noreturn,
+                unreachable_traps: m.decls.unreachable_traps,
+                personality: m.decls.personality,
+                whole_program: m.decls.whole_program,
+                home: &m.decls.home,
+                debug: &m.decls.debug,
+            },
+            funcs: &[entry],
+        };
+        let index_bytes = bincode::DefaultOptions::new().serialize(&v3_index).unwrap();
+        let mut payload = Vec::with_capacity(4 + index_bytes.len() + body_bytes.len());
+        payload.extend_from_slice(&(index_bytes.len() as u32).to_le_bytes());
+        payload.extend_from_slice(&index_bytes);
+        payload.extend_from_slice(&body_bytes);
+
+        let decoded = decode_binary_module(&payload).expect("legacy forge-lto 3 payload must decode cleanly");
+        assert_eq!(decoded.to_string(), m.to_string());
+        assert_eq!(encode_binary_module(&m).unwrap(), payload);
+
+        // Modules carrying data aliases still use forge-lto 7 and are rejected by forge-lto 3.
+        let mut with_alias = m;
+        let val_id = with_alias.decls.data_by_name("val").unwrap();
+        with_alias.decls.add_data_alias("val_alias", val_id, crate::Linkage::Weak);
+        assert!(encode_binary_module(&with_alias).is_err());
     }
 }

@@ -4236,6 +4236,20 @@ fn heap_clone_is_kept_when_the_source_changes_or_a_call_intervenes() {
 }
 
 #[test]
+fn heap_clone_is_kept_across_a_sync_barrier() {
+    // An acquire load (or a fence) may make the writes of another thread
+    // visible: reads of the copy cannot become reads of the source after it.
+    for barrier in ["atomic_load.i64 acquire", "atomic_load.i64 seqcst"] {
+        let src = CLONE_CMP_DROP.replace(
+            "  v36 = nonnull.i64 v35\n",
+            &format!("  v36 = nonnull.i64 v35\n  v70 = {barrier} v33\n"),
+        );
+        let t = text(&passes(&src, &["heapfwd"]), "f");
+        assert_has(&t, "__rust_alloc");
+    }
+}
+
+#[test]
 fn heap_clone_is_kept_when_source_changes_after_read_in_copy_block() {
     let src = r#"
 decl @__rust_alloc(i64, i64) -> i64 import
@@ -14145,4 +14159,38 @@ fn heap_promoted_survives_the_opt_pipeline_text() {
     let back = forge_ir::parse::parse_function(&text, &m.decls).unwrap();
     assert_eq!(back.heap_promoted, f.heap_promoted);
     assert!(!back.pre_opt);
+}
+
+#[test]
+fn heap2stack_keeps_volatile_accesses() {
+    let src = r#"
+decl @__rust_alloc(i64, i64) -> i64 import
+decl @__rust_dealloc(i64, i64, i64) import
+func @volatile_store(i64) export {
+block0(v0: i64):
+  v1 = iconst.i64 8
+  v2 = iconst.i64 8
+  v3 = call @__rust_alloc(v1, v2)
+  store volatile v0, v3
+  call @__rust_dealloc(v3, v1, v2)
+  return
+}
+func @volatile_load(i64) -> i64 export {
+block0(v0: i64):
+  v1 = iconst.i64 8
+  v2 = iconst.i64 8
+  v3 = call @__rust_alloc(v1, v2)
+  store v0, v3
+  v4 = load.i64 volatile v3
+  call @__rust_dealloc(v3, v1, v2)
+  return v4
+}
+"#;
+    let m = passes(src, &["heap2stack"]);
+    let t = text(&m, "volatile_store");
+    assert_has(&t, "store volatile");
+    assert_has(&t, "call @__rust_alloc");
+    let t = text(&m, "volatile_load");
+    assert_has(&t, "load.i64 volatile");
+    assert_has(&t, "call @__rust_alloc");
 }

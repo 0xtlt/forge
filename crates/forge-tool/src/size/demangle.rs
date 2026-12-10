@@ -184,6 +184,9 @@ fn path_root(path: &str) -> Option<String> {
 /// over either stays mangled).
 const MAX_OUTPUT: usize = 16 * 1024;
 const MAX_STEPS: u32 = 100_000;
+/// Matches `rustc-demangle`'s `SMALL_PUNYCODE_LEN`: bounds `Vec::insert` work
+/// and decoded identifier length against crafted long punycode inputs.
+const MAX_PUNYCODE_LEN: usize = 128;
 
 /// Demangles the part of a v0 symbol after `_R`.
 fn v0(s: &str) -> Option<Demangled> {
@@ -193,8 +196,77 @@ fn v0(s: &str) -> Option<Demangled> {
         return None;
     }
     p.path(true)?;
+    if p.out.len() > MAX_OUTPUT {
+        return None;
+    }
     // An instantiating crate may follow; it is not printed.
     Some(Demangled { name: p.out, krate: p.krate })
+}
+
+/// Decodes a v0 identifier's punycode (`u`-prefixed): the ASCII part is
+/// before the last `_`, and insertion codes after it place the other
+/// characters (RFC 3492). `None`: no valid decoding or over `MAX_PUNYCODE_LEN`.
+fn punycode_decode(text: &str) -> Option<String> {
+    let (ascii, puny) = match text.rfind('_') {
+        Some(i) => (&text[..i], &text[i + 1..]),
+        None => ("", text),
+    };
+    if puny.is_empty() || !ascii.is_ascii() || ascii.len() >= MAX_PUNYCODE_LEN {
+        return None;
+    }
+    let mut out: Vec<char> = ascii.chars().collect();
+    let mut bytes = puny.bytes().peekable();
+    const BASE: u64 = 36;
+    const T_MIN: u64 = 1;
+    const T_MAX: u64 = 26;
+    const SKEW: u64 = 38;
+    let mut damp = 700;
+    let mut bias = 72;
+    let mut i: u64 = 0;
+    let mut n: u64 = 0x80;
+    loop {
+        // One delta: where the next character goes, and which one it is.
+        let mut delta: u64 = 0;
+        let mut w: u64 = 1;
+        let mut k: u64 = 0;
+        loop {
+            k += BASE;
+            let t = k.saturating_sub(bias).clamp(T_MIN, T_MAX);
+            let d = match bytes.next()? {
+                d @ b'a'..=b'z' => d - b'a',
+                d @ b'0'..=b'9' => 26 + (d - b'0'),
+                _ => return None,
+            } as u64;
+            delta = delta.checked_add(d.checked_mul(w)?)?;
+            if d < t {
+                break;
+            }
+            w = w.checked_mul(BASE - t)?;
+        }
+        if out.len() >= MAX_PUNYCODE_LEN {
+            return None;
+        }
+        let len = out.len() as u64 + 1;
+        i = i.checked_add(delta)?;
+        n = n.checked_add(i / len)?;
+        i %= len;
+        out.insert(usize::try_from(i).ok()?, char::from_u32(u32::try_from(n).ok()?)?);
+        i += 1;
+        // No more deltas: the rest of the identifier is ASCII.
+        if bytes.peek().is_none() {
+            return Some(out.into_iter().collect());
+        }
+        // Bias adaptation, as in the RFC.
+        delta /= damp;
+        damp = 2;
+        delta += delta / len;
+        let mut k: u64 = 0;
+        while delta > ((BASE - T_MIN) * T_MAX) / 2 {
+            delta /= BASE - T_MIN;
+            k += BASE;
+        }
+        bias = k + ((BASE - T_MIN + 1) * delta) / (delta + SKEW);
+    }
 }
 
 struct V0<'a> {
@@ -285,8 +357,11 @@ impl V0<'_> {
         let end = self.pos.checked_add(len)?;
         let bytes = self.s.get(self.pos..end)?;
         self.pos = end;
+        if len > MAX_OUTPUT {
+            return None;
+        }
         let text = std::str::from_utf8(bytes).ok()?;
-        Some(if puny { format!("{{punycode:{text}}}") } else { text.to_string() })
+        Some(if puny { punycode_decode(text).unwrap_or_else(|| format!("{{punycode:{text}}}")) } else { text.to_string() })
     }
 
     fn enter(&mut self) -> Option<()> {
@@ -630,7 +705,11 @@ impl V0<'_> {
             let name = self.undisambiguated_ident()?;
             self.out.push_str(&name);
             self.out.push_str(" = ");
-            self.ty()?;
+            if self.eat(b'K') {
+                self.konst()?;
+            } else {
+                self.ty()?;
+            }
         }
         if !first {
             self.out.push('>');
@@ -746,6 +825,11 @@ mod tests {
         // Each bound lifetime gets its own name (`'a` outermost; De Bruijn index 1,
         // the innermost, gets the last letter).
         check("_RINvC1a1fFG0_RL0_hRL1_hEuE", "a::f::<for<'a, 'b> fn(&'b u8, &'a u8)>", Some("a"));
+        // A dyn trait's associated const binding: `dyn ab::Trait<N = 0>`.
+        check("_RINvC1a1fDNtC2ab5Traitp1NKj0_EL_E", "a::f::<dyn ab::Trait<N = 0>>", Some("a"));
+        // A `u` identifier: its ASCII part, then punycode for the rest.
+        check("_RNvCsaypaf2xHbBH_4richu15unicode_caf_lbb", "rich::unicode_café", Some("rich"));
+        check("_RNqCs4fqI2P2rA04_11utf8_identsu30____7hkackfecea1cbdathfdh9hlq6y", "utf8_idents::საჭმელად_გემრიელი_სადილი", Some("utf8_idents"));
         // A truncated symbol stays mangled.
         check("_RNvCs1234_7mycra", "_RNvCs1234_7mycra", None);
         // A length that overflows stays mangled.
@@ -807,6 +891,35 @@ mod tests {
         let d = demangle(&sym);
         assert!(started.elapsed() < std::time::Duration::from_secs(2), "{:?}", started.elapsed());
         assert_eq!(d.name, sym, "over MAX_STEPS: left mangled");
+    }
+
+    /// Long punycode identifiers must not trigger quadratic `Vec::insert` work
+    /// or exceed `MAX_OUTPUT`: decoding stops at `MAX_PUNYCODE_LEN` and falls
+    /// back to the placeholder (or leaves an oversized symbol mangled).
+    #[test]
+    fn v0_punycode_blowup_is_bounded() {
+        // Over MAX_PUNYCODE_LEN (both via ASCII prefix and via deltas), under MAX_OUTPUT:
+        // returns quickly and falls back to the placeholder within MAX_OUTPUT + 1024.
+        let long_ascii = format!("{}_a", "x".repeat(MAX_PUNYCODE_LEN));
+        assert!(punycode_decode(&long_ascii).is_none());
+        let medium = "a".repeat(12_000);
+        let medium_sym = format!("_RNvCs1234_1au{}_{medium}", medium.len());
+        let started = std::time::Instant::now();
+        let d = demangle(&medium_sym);
+        assert!(started.elapsed() < std::time::Duration::from_secs(1), "{:?}", started.elapsed());
+        assert_eq!(d.name, format!("a::{{punycode:{medium}}}"));
+        assert!(d.name.len() <= MAX_OUTPUT + 1024, "{} bytes", d.name.len());
+
+        // Crafted 200k-char punycode identifier: punycode_decode rejects in <1ms
+        // and demangle leaves the oversized symbol mangled within the time bound.
+        let huge = "a".repeat(200_000);
+        let started = std::time::Instant::now();
+        assert!(punycode_decode(&huge).is_none());
+        let huge_sym = format!("_RNvCs1234_1au{}_{huge}", huge.len());
+        let d = demangle(&huge_sym);
+        assert!(started.elapsed() < std::time::Duration::from_secs(1), "{:?}", started.elapsed());
+        assert!(d.name.len() <= MAX_OUTPUT + 1024 || d.name == huge_sym, "{} bytes", d.name.len());
+        assert_eq!(d.name, huge_sym, "over MAX_OUTPUT: left mangled");
     }
 
     fn base62(n: usize) -> String {
