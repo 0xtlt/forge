@@ -412,14 +412,28 @@ fn wasm_shrink_targets(sess: &Session, crate_info: &CrateInfo, outputs: &OutputF
         .collect()
 }
 
+/// Is `bytes` a WebAssembly component, the output of a `wasm32-wasip2`
+/// link (`wasm-component-ld`), and not a core module? Both start with
+/// `\0asm`; the four bytes after it are the version, `0x0d`, and the layer,
+/// `1` (a core module: version `1`, layer `0`).
+#[cfg(any(feature = "backend", test))]
+fn is_wasm_component(bytes: &[u8]) -> bool {
+    bytes.len() >= 8 && bytes[..4] == *b"\0asm" && bytes[4..8] == [0x0d, 0x00, 0x01, 0x00]
+}
+
 /// Re-encode the padded LEB128s `wasm-ld` leaves in each linked module
 /// (`forge_wasm::shrink`). A module that fails to parse, or whose shrunk
 /// copy fails the structural check against it
-/// (`forge_wasm::shrink::check_shrunk`), is left as linked.
+/// (`forge_wasm::shrink::check_shrunk`), is left as linked. So is a
+/// component, without a warning: the shrinker reads core modules, and the
+/// ones a component embeds are not rewritten.
 fn shrink_wasm_outputs(sess: &Session, paths: &[std::path::PathBuf]) {
     #[cfg(feature = "backend")]
     for p in paths {
         let Ok(bytes) = std::fs::read(p) else { continue };
+        if is_wasm_component(&bytes) {
+            continue;
+        }
         match forge_wasm::shrink::shrink_wasm(&bytes) {
             Ok(out) if out.len() < bytes.len() => {
                 if let Err(e) = forge_wasm::shrink::check_shrunk(&bytes, &out) {
@@ -436,6 +450,49 @@ fn shrink_wasm_outputs(sess: &Session, paths: &[std::path::PathBuf]) {
     }
     #[cfg(not(feature = "backend"))]
     let _ = (sess, paths);
+}
+
+#[cfg(test)]
+mod wasm_component_tests {
+    use super::is_wasm_component;
+
+    #[test]
+    fn a_component_header_is_told_from_a_core_module_s() {
+        // What `wasm-component-ld` writes for `wasm32-wasip2`.
+        assert!(is_wasm_component(b"\0asm\x0d\x00\x01\x00"));
+        assert!(is_wasm_component(b"\0asm\x0d\x00\x01\x00\x00\x04name"));
+        // A core module, which is shrunk.
+        assert!(!is_wasm_component(b"\0asm\x01\x00\x00\x00"));
+        assert!(!is_wasm_component(b"\0asm\x01\x00\x00\x00\x01\x04\x01\x60\x00\x00"));
+        // Another version or layer, another file, a short one: the
+        // shrinker's own check reports those.
+        for other in [
+            &b"\0asm\x0d\x00\x00\x00"[..],
+            b"\0asm\x01\x00\x01\x00",
+            b"\0asm\x0c\x00\x01\x00",
+            b"\0asm\x0d\x00\x01",
+            b"\0asm",
+            b"",
+            b"\x7fELF\x0d\x00\x01\x00",
+            b"\x0d\x00\x01\x00\0asm",
+        ] {
+            assert!(!is_wasm_component(other), "{other:?}");
+        }
+    }
+
+    /// The shrinker refuses a component: the reason `shrink_wasm_outputs`
+    /// skips one first, where it would otherwise warn on every
+    /// `wasm32-wasip2` link.
+    #[test]
+    #[cfg(feature = "backend")]
+    fn the_shrinker_only_reads_core_modules() {
+        let component = b"\0asm\x0d\x00\x01\x00";
+        assert!(is_wasm_component(component));
+        assert_eq!(forge_wasm::shrink::shrink_wasm(component).unwrap_err(), "not a WebAssembly 1.0 module");
+        let module = b"\0asm\x01\x00\x00\x00";
+        assert!(!is_wasm_component(module));
+        assert_eq!(forge_wasm::shrink::shrink_wasm(module).unwrap(), module);
+    }
 }
 
 /// The hardening flags of `opts` whose code generation Forge lacks. The

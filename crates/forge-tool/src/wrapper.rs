@@ -140,7 +140,7 @@ pub const FORGE_TARGETS: &[&str] = &[
     "aarch64-apple-tvos", "aarch64-apple-tvos-sim",
     "aarch64-apple-watchos", "aarch64-apple-watchos-sim",
     "aarch64-apple-visionos", "aarch64-apple-visionos-sim",
-    "wasm32-unknown-unknown", "wasm32-wasip1",
+    "wasm32-unknown-unknown", "wasm32-wasip1", "wasm32-wasip2",
 ];
 
 /// Linux musl targets that ship self-contained CRT/libc/libunwind in rustup
@@ -601,6 +601,13 @@ impl<'a> Invocation<'a> {
             return None;
         }
         let forge = ctx.backend.as_deref()?;
+        // A wasm32 unit whose own link arguments ask for a
+        // position-independent link is LLVM's ([`wasm_pic_link_arg`]).
+        if let (None, Some(arg)) = (self.explicit_codegen_backend(), self.wasm_pic_link_arg()) {
+            return Some(format!(
+                "would be compiled with LLVM, as its link arguments ask for a position-independent link (`{arg}`) and Forge compiles wasm32 code only for a static link"
+            ));
+        }
         match self.explicit_codegen_backend() {
             Some(backend) if backend != forge => {
                 Some(format!("would be compiled with the codegen backend its flags select (-Zcodegen-backend={backend})"))
@@ -644,6 +651,13 @@ impl<'a> Invocation<'a> {
         codegen_options(self.hashed.iter().copied()).any(|(key, val)| {
             key == "lto" && !matches!(val, Some("false" | "off" | "no" | "n"))
         })
+    }
+
+    /// The link argument that makes this wasm32 unit's link
+    /// position-independent ([`wasm_pic_link_arg`]). `None` for any other
+    /// target.
+    fn wasm_pic_link_arg(&self) -> Option<&str> {
+        is_wasm32(self.effective_target()).then(|| wasm_pic_link_arg(self.hashed.iter().copied())).flatten()
     }
 
     fn link_cache_blocker(&self, lib: Option<&OsStr>) -> Option<&'static str> {
@@ -796,6 +810,10 @@ impl<'a> Invocation<'a> {
             // `f128` routines from the cfgs of rustc's default backend;
             // wasm32 does not have either type yet.
             && !(self.crate_name == "compiler_builtins" && self.target.is_some_and(|t| t.starts_with("wasm32")))
+            // A position-independent wasm32 link (`-shared`, `--pie`,
+            // `--experimental-pic`) takes position-independent objects,
+            // and Forge's are for a static link: such a unit is LLVM's.
+            && self.wasm_pic_link_arg().is_none()
             // `proc_macro`, which `-Zbuild-std=std` always builds for the
             // target too: `Literal::f16_suffixed` takes an `f16`, which
             // Forge only has on AArch64. Nothing links it into the
@@ -3109,6 +3127,28 @@ fn linker_args<'a>(args: impl Iterator<Item = (&'a str, &'a str)> + 'a) -> impl 
         let one = (single && !val.is_empty()).then_some(val);
         let many = multi.then(|| val.split_whitespace()).into_iter().flatten();
         one.into_iter().chain(many)
+    })
+}
+
+/// The link argument (`-C link-arg(s)`, `-Z pre-link-arg(s)`) that asks
+/// `wasm-ld` for a position-independent output, if any: `-shared`, `-pie`
+/// or `--experimental-pic`, with one dash or two, alone or in a `-Wl,` list
+/// for a compiler driver. Every object of such a link must be
+/// position-independent (`GOT.mem` / `GOT.func` imports,
+/// `R_WASM_MEMORY_ADDR_REL_SLEB`), and Forge's wasm32 objects use the static
+/// relocation model.
+///
+/// The relocation model alone does not ask for one: `wasm32-wasip2` is
+/// `relocation-model=pic` by default and its link is static, so its
+/// position-independent standard library links with Forge's objects. Only
+/// arguments on the unit's own command line are seen: the ones of
+/// `RUSTFLAGS` or a cargo config reach every crate, a build script's
+/// `cargo::rustc-link-arg` only the unit that links.
+fn wasm_pic_link_arg<'a>(args: impl Iterator<Item = (&'a str, &'a str)> + 'a) -> Option<&'a str> {
+    let pic = |arg: &str| matches!(arg.strip_prefix("--").or_else(|| arg.strip_prefix('-')), Some("shared" | "pie" | "experimental-pic"));
+    linker_args(args).find(|arg| match arg.strip_prefix("-Wl,") {
+        Some(list) => list.split(',').any(pic),
+        None => pic(arg),
     })
 }
 
@@ -7171,12 +7211,15 @@ mod tests {
         assert!(!parse_invocation(&base).unwrap().uses_forge(&cross));
         assert!(forge(&format!("{base} --target wasm32-wasip1")));
         assert!(forge(&format!("{base} --target wasm32-unknown-unknown")));
+        assert!(forge(&format!("{base} --target wasm32-wasip2")));
+        assert!(!forge(&format!("{base} --target wasm32-wasip3")));
         assert!(!forge(&format!("{base} --target riscv64gc-unknown-linux-gnu")));
         assert!(forge(&format!("{base} --target aarch64-apple-darwin")));
         let cb = base.replace("--crate-name foo", "--crate-name compiler_builtins");
         assert!(forge(&format!("{cb} --target aarch64-apple-darwin")));
         assert!(forge(&format!("{cb} --target x86_64-unknown-linux-gnu")));
         assert!(!forge(&format!("{cb} --target wasm32-unknown-unknown")));
+        assert!(!forge(&format!("{cb} --target wasm32-wasip2")));
         assert!(is_experimental_windows("x86_64-pc-windows-gnu"));
         assert!(is_experimental_windows("x86_64-pc-windows-msvc"));
         assert!(!is_experimental_windows("aarch64-apple-darwin"));
@@ -7187,7 +7230,7 @@ mod tests {
     fn wasm_unwind_gate_requires_explicit_panic_abort() {
         let f = Fixture::new("wasm-unwind");
         let ctx = Ctx { cross: true, unwind: true, ..f.ctx.clone() };
-        for target in ["wasm32-wasip1", "wasm32-unknown-unknown"] {
+        for target in ["wasm32-wasip1", "wasm32-wasip2", "wasm32-unknown-unknown"] {
             let abort = format!("{} --target {target}", f.cmdline());
             let default = abort.replace("-C panic=abort", "");
             assert!(parse_invocation(&abort).unwrap().uses_forge(&ctx));
@@ -7647,8 +7690,8 @@ mod tests {
         let abort = f.cmdline();
         let refused = |ctx: &Ctx, cmd: &str| parse_invocation(cmd).unwrap().refused(ctx);
         // MSVC only with FORGE_EXPERIMENTAL_WINDOWS=1.
-        assert!(supported_target("wasm32-wasip1") && supported_target("wasm32-unknown-unknown"));
-        for target in ["wasm32-wasip1", "wasm32-unknown-unknown"] {
+        assert!(supported_target("wasm32-wasip1") && supported_target("wasm32-wasip2") && supported_target("wasm32-unknown-unknown"));
+        for target in ["wasm32-wasip1", "wasm32-wasip2", "wasm32-unknown-unknown"] {
             let overridden = format!("{abort} --target={target} -Cpanic=unwind");
             assert!(parse_invocation(&overridden).unwrap().abort_overridden);
             assert!(refused(&strict, &overridden).is_some_and(|why| why.starts_with("would be compiled with LLVM, as it unwinds")), "{target}");
@@ -7695,6 +7738,114 @@ mod tests {
         let builtins = format!("{abort} --target=wasm32-wasip1").replace("--crate-name foo", "--crate-name compiler_builtins");
         assert!(!parse_invocation(&builtins).unwrap().uses_forge(&strict));
         assert_eq!(refused(&strict, &builtins), None);
+    }
+
+    /// `wasm32-wasip2` is position-independent by default (its target's
+    /// relocation model) and links statically: Forge's. A link the unit's
+    /// own arguments make position-independent is LLVM's, on every wasm32
+    /// target and on no other.
+    #[test]
+    fn wasm_position_independent_links_use_llvm() {
+        let f = Fixture::new("wasm-pic-link");
+        let ctx = Ctx { cross: true, ..f.ctx.clone() };
+        let strict = Ctx { no_llvm_fallback: true, ..ctx.clone() };
+        let forge = |cmd: &str| parse_invocation(cmd).unwrap().uses_forge(&ctx);
+        let refused = |cmd: &str| parse_invocation(cmd).unwrap().refused(&strict);
+        // The arguments rustc gets (one option may be two of them, and one
+        // value may hold spaces), and the link argument that is reported.
+        let pic_args: [(&[&str], &str); 9] = [
+            (&["-Clink-arg=-shared"], "-shared"),
+            (&["-C", "link-arg=--shared"], "--shared"),
+            (&["-Clink-arg=--pie"], "--pie"),
+            (&["--codegen", "link-arg=-pie"], "-pie"),
+            (&["-Clink_arg=--experimental-pic"], "--experimental-pic"),
+            (&["-Clink-args=--export=f --experimental-pic"], "--experimental-pic"),
+            (&["-Zpre-link-arg=-shared"], "-shared"),
+            (&["-Zpre-link-args=--no-entry --pie"], "--pie"),
+            (&["-Clink-arg=-Wl,--no-entry,-shared"], "-Wl,--no-entry,-shared"),
+        ];
+        for target in ["wasm32-wasip2", "wasm32-wasip1", "wasm32-unknown-unknown"] {
+            let lib = format!("{} --target {target}", f.cmdline());
+            let bin = lib.replace("--crate-type lib", "--crate-type bin");
+            let cdylib = lib.replace("--crate-type lib", "--crate-type cdylib");
+            for unit in [&lib, &bin, &cdylib] {
+                assert!(forge(unit), "{unit}");
+                assert_eq!(refused(unit), None, "{unit}");
+                // The relocation model is not a link argument.
+                for model in ["-Crelocation-model=pic", "-C relocation-model=static", "-Crelocation-model=pie"] {
+                    assert!(forge(&format!("{unit} {model}")), "{target} {model}");
+                    assert_eq!(refused(&format!("{unit} {model}")), None, "{target} {model}");
+                }
+                for (flags, arg) in pic_args {
+                    let mut a = args(unit);
+                    a.extend(flags.iter().map(|flag| flag.to_string()));
+                    let inv = Invocation::parse(a.iter().map(String::as_str)).unwrap();
+                    assert_eq!(inv.wasm_pic_link_arg(), Some(arg), "{target} {flags:?}");
+                    assert!(!inv.uses_forge(&ctx), "{target} {flags:?}");
+                    let why = format!(
+                        "would be compiled with LLVM, as its link arguments ask for a position-independent link (`{arg}`) and Forge compiles wasm32 code only for a static link"
+                    );
+                    assert_eq!(inv.refused(&strict), Some(why), "{target} {flags:?}");
+                    assert_eq!(inv.refused(&ctx), None, "{target} {flags:?}");
+                }
+                // Other link arguments, and names that only contain one.
+                for other in [
+                    "-Clink-arg=--export=shared",
+                    "-Clink-arg=--no-entry",
+                    "-Clink-arg=--import-memory",
+                    "-Clink-arg=-sharedx",
+                    "-Clink-arg=--pie-off",
+                    "-Clink-arg=-Wl,--export=pie",
+                    "-L native=--pie",
+                    "--cfg shared",
+                ] {
+                    assert!(forge(&format!("{unit} {other}")), "{target} {other}");
+                }
+            }
+            // Another backend the flags select comes first.
+            let named = format!("{bin} -Clink-arg=--pie -Zcodegen-backend=cranelift");
+            assert!(refused(&named).is_some_and(|why| why.contains("-Zcodegen-backend=cranelift")), "{target}");
+        }
+        // No other target: `-shared` and `-pie` are ordinary links there.
+        for target in ["aarch64-apple-darwin", "x86_64-unknown-linux-gnu", "aarch64-unknown-linux-musl"] {
+            let unit = format!("{} --target {target} -Clink-arg=-shared -Clink-arg=-pie", f.cmdline());
+            let inv = parse_invocation(&unit).unwrap();
+            assert_eq!(inv.wasm_pic_link_arg(), None, "{target}");
+            assert!(inv.uses_forge(&ctx), "{target}");
+            assert_eq!(inv.refused(&strict), None, "{target}");
+        }
+    }
+
+    /// `wasm32-wasip2` links with the target's own linker,
+    /// `wasm-component-ld`, which wraps the module `wasm-ld` writes into a
+    /// component: no default of Forge's names another linker for it.
+    #[test]
+    fn wasip2_links_with_the_target_s_component_linker() {
+        let f = Fixture::new("wasip2-linker");
+        let sysroot = f.dir.join("sysroot");
+        for target in ["wasm32-wasip2", "wasm32-wasip1", "wasm32-unknown-unknown"] {
+            let lib = format!("{} --target {target}", f.cmdline());
+            let bin = lib.replace("--crate-type lib", "--crate-type bin");
+            let cdylib = lib.replace("--crate-type lib", "--crate-type cdylib");
+            let test = format!("{lib} --test");
+            for host in ["aarch64-apple-darwin", "x86_64-apple-darwin", "aarch64-unknown-linux-gnu", "x86_64-unknown-linux-gnu", WINDOWS_MSVC] {
+                let gcc_ld = sysroot.join("lib").join("rustlib").join(host).join("bin").join("gcc-ld");
+                fs::create_dir_all(&gcc_ld).unwrap();
+                fs::write(gcc_ld.join("ld.lld"), b"fake ld.lld").unwrap();
+                let ctx = Ctx { cross: true, host: host.into(), sysroot: Some(sysroot.clone()), no_lld: NoLld::Off, ..f.ctx.clone() };
+                for unit in [&lib, &bin, &cdylib, &test] {
+                    let a = args(unit);
+                    let inv = Invocation::parse(a.iter().map(String::as_str)).unwrap();
+                    let mut extra = Vec::new();
+                    assert_eq!(link_step(&ctx, &inv, &a, &mut extra), None, "{host} -> {unit}");
+                    assert!(!default_cross_linker(&ctx, &inv, &mut extra), "{host} -> {unit}");
+                    assert_eq!(default_linux_gnu_linker(&ctx, &inv, None, &mut extra), None, "{host} -> {unit}");
+                    assert_eq!(extra, Vec::<String>::new(), "{host} -> {unit}");
+                }
+                let doctest = ["--test", "--target", target, "-Cpanic=abort"];
+                assert!(rustdoc_linker_flags(host, doctest.into_iter()).is_empty(), "{host} -> {target}");
+            }
+        }
     }
 
     /// A unit `--no-llvm-fallback` refuses stops before the wrapper touches
@@ -10380,7 +10531,7 @@ mod tests {
 
             // Cross targets on a Linux GNU host do not trigger native GNU lld injection.
             let other_gnu = if host.starts_with("aarch64-") { "x86_64-unknown-linux-gnu" } else { "aarch64-unknown-linux-gnu" };
-            for cross_target in [other_gnu, "aarch64-unknown-linux-musl", "x86_64-pc-windows-msvc", "wasm32-unknown-unknown"] {
+            for cross_target in [other_gnu, "aarch64-unknown-linux-musl", "x86_64-pc-windows-msvc", "wasm32-unknown-unknown", "wasm32-wasip2"] {
                 assert_eq!(pick(&base_ctx, None, &format!("{bin} --target {cross_target}")), (None, Vec::new()), "{host} -> {cross_target}");
                 assert_eq!(pick(&disable_rustc, None, &format!("{bin} --target {cross_target}")), (None, Vec::new()), "{host} disable_rustc -> {cross_target}");
             }

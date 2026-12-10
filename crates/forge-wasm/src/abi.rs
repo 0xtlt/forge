@@ -1,5 +1,5 @@
-//! WebAssembly 32-bit calling convention matching LLVM's `wasm32-unknown-unknown`
-//! and `wasm32-wasip1` ABI.
+//! WebAssembly 32-bit calling convention matching LLVM's `wasm32-unknown-unknown`,
+//! `wasm32-wasip1` and `wasm32-wasip2` ABI.
 
 use forge_codegen::{CodegenError, LibCall};
 use forge_ir::{FuncDecl, Linkage, Signature, Type};

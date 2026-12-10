@@ -87,13 +87,99 @@ block0(v0: i32):
   return v4
 }
 "#;
-    for t in ["wasm32-unknown-unknown", "wasm32-wasip1"] {
+    for t in ["wasm32-unknown-unknown", "wasm32-wasip1", "wasm32-wasip2"] {
         let m = forge::ir::parse::parse_module(ir32).unwrap();
         let opts = forge::CompileOptions { triple: t.to_string(), verify: true, threads: 1, ..Default::default() };
         let obj = forge::compile_module(m, &opts).unwrap();
         assert_eq!(&obj[..8], b"\0asm\x01\x00\x00\x00", "{t}");
         let find = |n: &[u8]| obj.windows(n.len()).any(|w| w == n);
         assert!(find(b"linking") && find(b"reloc.CODE") && find(b"target_features"), "{t}");
+    }
+}
+
+/// The custom sections of a WebAssembly module: name and payload, in order.
+fn wasm_custom_sections(module: &[u8]) -> Vec<(String, Vec<u8>)> {
+    fn uleb(b: &[u8], p: &mut usize) -> usize {
+        let (mut x, mut shift) = (0usize, 0);
+        loop {
+            let byte = b[*p];
+            *p += 1;
+            x |= ((byte & 0x7f) as usize) << shift;
+            if byte & 0x80 == 0 {
+                return x;
+            }
+            shift += 7;
+        }
+    }
+    let mut out = Vec::new();
+    let mut p = 8;
+    while p < module.len() {
+        let id = module[p];
+        p += 1;
+        let len = uleb(module, &mut p);
+        let payload = &module[p..p + len];
+        p += len;
+        if id == 0 {
+            let mut q = 0;
+            let name_len = uleb(payload, &mut q);
+            let name = String::from_utf8(payload[q..q + name_len].to_vec()).unwrap();
+            out.push((name, payload[q + name_len..].to_vec()));
+        }
+    }
+    out
+}
+
+/// wit-bindgen describes the world a crate implements in a
+/// `component-type:*` custom section: a `#[link_section]` static of bytes,
+/// without a relocation. `wasm-component-ld` reads it from the module
+/// `wasm-ld` linked to make the component of a `wasm32-wasip2` link, so the
+/// object must carry the bytes as they are, under the same name.
+#[test]
+fn wasm32_wasip2_objects_keep_component_type_custom_sections() {
+    const WORLD: &str = "component-type:wit-bindgen:0.41.0:example:host@0.1.0:greeter:encoded world";
+    const OTHER: &str = "component-type:wit-bindgen:0.41.0:example:host@0.1.0:logger:encoded world";
+    // An encoded world is a component itself: its header, NULs, bytes
+    // above 0x7f and a length that is not a multiple of four.
+    let world: &[u8] = b"\0asm\x0d\0\x01\0\0\x19\x16wit-component-encoding\x04\0\x07\xff\x80\x7f";
+    let (first, second): (&[u8], &[u8]) = (b"\0asm\x0d\0\x01\0\x07", b"\x01\0\0\xfe\"");
+    let bytes = |b: &[u8]| b.iter().map(|byte| format!("\\{byte:02x}")).collect::<String>();
+    let ir = format!(
+        "ptr32\n\
+         data @__WIT_BINDGEN_COMPONENT_TYPE export rodata align 1 = \"{}\" section \"{WORLD}\"\n\
+         data @logger_a local rodata align 4 = \"{}\" section \"{OTHER}\"\n\
+         data @logger_b local rodata align 4 = \"{}\" used section \"{OTHER}\"\n\
+         func @run() -> i32 export {{\nblock0:\n  v0 = iconst.i32 0\n  return v0\n}}\n",
+        bytes(world),
+        bytes(first),
+        bytes(second),
+    );
+    let object = |triple: &str, opt_level: forge::OptLevel| {
+        let m = forge::ir::parse::parse_module(&ir).unwrap();
+        let opts = forge::CompileOptions { triple: triple.to_string(), opt_level, verify: true, threads: 1, ..Default::default() };
+        forge::compile_module(m, &opts).unwrap()
+    };
+    for opt_level in [forge::OptLevel::O0, forge::OptLevel::O3] {
+        let obj = object("wasm32-wasip2", opt_level);
+        // A relocatable core module: the linker makes the component.
+        assert_eq!(&obj[..8], b"\0asm\x01\x00\x00\x00", "{opt_level:?}");
+        let customs = wasm_custom_sections(&obj);
+        let names: Vec<&str> = customs.iter().map(|(name, _)| name.as_str()).collect();
+        let payload = |name: &str| {
+            let mut found = customs.iter().filter(|(n, _)| n == name);
+            let (_, payload) = found.next().unwrap_or_else(|| panic!("{opt_level:?}: no `{name}` in {names:?}"));
+            assert!(found.next().is_none(), "{opt_level:?}: `{name}` twice in {names:?}");
+            payload.as_slice()
+        };
+        assert_eq!(payload(WORLD), world, "{opt_level:?}");
+        // Statics of one section follow each other without padding.
+        assert_eq!(payload(OTHER), [first, second].concat(), "{opt_level:?}");
+        // Ahead of the linking metadata, and with no relocation section of
+        // their own (`reloc.CODE` and `reloc.DATA` are the only kinds).
+        let at = |name: &str| names.iter().position(|n| *n == name).unwrap_or_else(|| panic!("{opt_level:?}: no `{name}` in {names:?}"));
+        assert!(at(WORLD) < at("linking") && at(OTHER) < at("linking"), "{opt_level:?}: {names:?}");
+        assert!(names.iter().all(|n| !n.starts_with("reloc.") || matches!(*n, "reloc.CODE" | "reloc.DATA")), "{opt_level:?}: {names:?}");
+        // WASI 0.1 and 0.2 share the object format.
+        assert_eq!(obj, object("wasm32-wasip1", opt_level), "{opt_level:?}");
     }
 }
 
