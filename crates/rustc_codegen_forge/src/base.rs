@@ -1364,6 +1364,15 @@ fn codegen_terminator<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, bb: BasicBlock, b
     fx.unwind_dest = None;
 }
 
+/// Whether the function being lowered may use `return_call`: the session's
+/// `tail-call` feature (`-Ctarget-feature=+tail-call`,
+/// `-Ctarget-cpu=bleeding-edge`), or its own
+/// `#[target_feature(enable = "tail-call")]`.
+fn wasm_tail_call_enabled(fx: &FunctionCx<'_, '_, '_>) -> bool {
+    fx.mcx.module.decls.wasm_features.contains(forge_ir::WasmFeatures::TAIL_CALL)
+        || fx.tcx.codegen_instance_attrs(fx.instance.def).target_features.iter().any(|f| f.name.as_str() == "tail-call")
+}
+
 fn codegen_terminator_inner<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, bb_data: &'tcx BasicBlockData<'tcx>) {
     let source_info = bb_data.terminator().source_info;
     match &bb_data.terminator().kind {
@@ -1482,7 +1491,21 @@ fn codegen_terminator_inner<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, bb_data: &'
             );
         }
         TerminatorKind::TailCall { func, args, fn_span } => {
-            crate::abi::codegen_tail_call(fx, mir::SourceInfo { span: *fn_span, ..source_info }, func, args);
+            let source_info = mir::SourceInfo { span: *fn_span, ..source_info };
+            // wasm32 has no tail call unless the feature gives it one, and
+            // a call that keeps its caller's frame overflows the stack of a
+            // program written for one that does not: refuse it (LLVM does),
+            // or mark the call for `forge-wasm` to guarantee.
+            if fx.tcx.sess.target.arch == rustc_target::spec::Arch::Wasm32 {
+                if !wasm_tail_call_enabled(fx) {
+                    fx.tcx.dcx().span_fatal(*fn_span, "explicit tail calls need -Ctarget-feature=+tail-call on wasm32");
+                }
+                // No copy of this function elsewhere: its tail calls would
+                // not be in tail position there.
+                let id = fx.mcx.get_func(fx.instance);
+                fx.mcx.module.decls.funcs[id.index()].inline = InlineHint::Never;
+            }
+            crate::abi::codegen_tail_call(fx, source_info, func, args);
         }
         TerminatorKind::InlineAsm { template, operands, options, targets, .. } => {
             codegen_inline_asm(fx, source_info.span, template, operands, *options, targets);

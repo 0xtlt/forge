@@ -1236,7 +1236,8 @@ pub(crate) fn codegen_terminator_call<'tcx>(
     codegen_call(fx, source_info, func, args, destination, CallExit::Jump(target))
 }
 
-/// `become func(args)`: the callee returns for this function.
+/// `become func(args)`: the callee returns for this function. On wasm32 it
+/// is a tail call the backend guarantees ([`emit_guaranteed_tail_call`]).
 pub(crate) fn codegen_tail_call<'tcx>(
     fx: &mut FunctionCx<'_, '_, 'tcx>,
     source_info: mir::SourceInfo,
@@ -1244,6 +1245,104 @@ pub(crate) fn codegen_tail_call<'tcx>(
     args: &[Spanned<Operand<'tcx>>],
 ) {
     codegen_call(fx, source_info, func, args, Place::return_place(), CallExit::Return)
+}
+
+/// A call's argument, before the ABI splits it.
+struct CallArg<'tcx> {
+    value: CValue<'tcx>,
+    is_owned: bool,
+}
+
+/// `become` on wasm32, where `return_call` frees the caller's frame before
+/// the callee runs:
+///
+/// ```text
+/// p = call @__forge_wasm_musttail(callee)
+/// results = call_indirect sig, p(args)
+/// return results
+/// ```
+/// The marker returns the address it is given, so the call cannot be
+/// inlined, given another signature or taken for another call, and
+/// `forge-wasm` lowers the pair to `return_call callee`
+/// (`return_call_indirect` for a function pointer or a method), or refuses
+/// the function when the call is no longer in tail position.
+///
+/// rustc gives the callee the caller's signature, so each argument has the
+/// caller's own incoming parameter to go in:
+///
+/// * the return pointer is the caller's;
+/// * an argument passed by reference would point into the frame that is
+///   about to go, so it is copied to a temporary, then (all arguments
+///   read) into the memory the caller's own parameter points to, which
+///   the caller's caller owns, and that pointer is passed. This is what
+///   rustc does for LLVM.
+fn emit_guaranteed_tail_call<'tcx>(
+    fx: &mut FunctionCx<'_, '_, 'tcx>,
+    span: rustc_span::Span,
+    target: CallTarget,
+    first_arg_override: Option<Value>,
+    fn_abi: &FnAbi<'tcx, Ty<'tcx>>,
+    call_args: SmallVec<[CallArg<'tcx>; 4]>,
+) {
+    let unsupported = |fx: &FunctionCx<'_, '_, 'tcx>, what: &str| -> ! {
+        fx.tcx.dcx().span_fatal(span, format!("rustc_codegen_forge: an explicit tail call {what} is not supported on wasm32"))
+    };
+    let caller = fx.fn_abi;
+    if fn_abi.c_variadic || caller.c_variadic {
+        unsupported(fx, "of or from a C-variadic function");
+    }
+    let indirect = |mode: &PassMode| matches!(mode, PassMode::Indirect { .. });
+    if !returns_like_caller(fx, fn_abi) || fn_abi.args.len() != caller.args.len() {
+        unsupported(fx, "with another signature than its caller's");
+    }
+    let entry = fx.bcx.func.entry_block().expect("a function being lowered has an entry block");
+    let incoming: SmallVec<[Value; 8]> = SmallVec::from_slice(fx.bcx.func.block_params(entry));
+    let mut next = 0;
+    let mut vals: SmallVec<[Value; 8]> = SmallVec::new();
+    if indirect(&fn_abi.ret.mode) {
+        vals.push(incoming[0]);
+        next = 1;
+    }
+    // Every argument is read before any of the caller's parameters is
+    // written: `become f(b, a)` swaps them.
+    let mut by_ref: SmallVec<[(CPlace<'tcx>, Value); 2]> = SmallVec::new();
+    for (i, a) in call_args.into_iter().enumerate() {
+        let arg_abi = &fn_abi.args[i];
+        let mine = &caller.args[i];
+        let at = next;
+        next += arg_abi_param_count(fx.tcx, mine);
+        if i == 0 && let Some(receiver) = first_arg_override {
+            vals.push(receiver);
+        } else if arg_abi.layout.is_unsized() {
+            unsupported(fx, "with an unsized argument");
+        } else if indirect(&arg_abi.mode) {
+            if !indirect(&mine.mode) || mine.layout.is_unsized() || mine.layout.size != arg_abi.layout.size {
+                unsupported(fx, "with another signature than its caller's");
+            }
+            let tmp = CPlace::new_stack_slot(fx, arg_abi.layout);
+            tmp.write_cvalue(fx, a.value);
+            by_ref.push((tmp, incoming[at]));
+            vals.push(incoming[at]);
+        } else {
+            vals.extend(adjust_arg_for_abi(fx, a.value, arg_abi, a.is_owned));
+        }
+    }
+    for (tmp, dst) in by_ref {
+        let v = tmp.to_cvalue(fx);
+        CPlace::for_ptr(Pointer::new(dst), v.layout()).write_cvalue(fx, v);
+    }
+    let callee = match target {
+        CallTarget::Direct(id) => fx.symbol_addr(IrSym::Func(id)),
+        CallTarget::Indirect(v) => v,
+    };
+    let ptr = fx.ptr_ty();
+    let marker = fx.mcx.lib_func(forge_ir::wasm_intrinsic::MUSTTAIL, &[ptr], &[ptr]);
+    let marked = fx.bcx.call(marker, &[callee], &[ptr]);
+    let marked = fx.bcx.func.first_result(marked);
+    let sig = fx.bcx.func.import_signature(sig_from_fn_abi(fx.tcx, fn_abi));
+    let call = fx.bcx.call_indirect(sig, marked, &vals);
+    let results: SmallVec<[Value; 4]> = fx.bcx.func.inst_results(call).collect();
+    fx.bcx.ret(&results);
 }
 
 fn codegen_call<'tcx>(
@@ -1316,10 +1415,6 @@ fn codegen_call<'tcx>(
     }
 
     // Untuple the "rust-call" argument pack.
-    struct CallArg<'tcx> {
-        value: CValue<'tcx>,
-        is_owned: bool,
-    }
     let mut call_args: SmallVec<[CallArg<'tcx>; 4]> = if fn_sig.abi() == ExternAbi::RustCall {
         let (self_arg, pack) = match args {
             [pack] => (None, pack),
@@ -1359,6 +1454,16 @@ fn codegen_call<'tcx>(
             (CallTarget::Indirect(f), None)
         }
     };
+
+    // wasm32: a call followed by a return keeps the caller's frame unless
+    // the backend is told to make it a tail call, so `become` is marked for
+    // `forge-wasm` to guarantee, or refused.
+    if let CallExit::Return = exit
+        && fx.tcx.sess.target.arch == rustc_target::spec::Arch::Wasm32
+    {
+        emit_guaranteed_tail_call(fx, source_info.span, call_target, first_arg_override, fn_abi, call_args);
+        return;
+    }
 
     let call = |fx: &mut FunctionCx<'_, '_, 'tcx>, ret_ptr: Option<Value>| {
         let mut vals: SmallVec<[Value; 8]> = ret_ptr.into_iter().collect();

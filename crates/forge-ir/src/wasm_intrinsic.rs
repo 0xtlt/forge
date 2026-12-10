@@ -30,6 +30,20 @@ pub enum WasmIntrinsicKind {
     /// `memory.atomic.notify`: `(addr: i32, count: i32) -> i32`, the number
     /// of waiters woken (`core::arch::wasm32::memory_atomic_notify`).
     MemoryAtomicNotify,
+    /// The marker of a guaranteed tail call (Rust's `become`): `(ptr) ->
+    /// ptr`, the address of the callee, which it returns. It emits no
+    /// instruction. The indirect call of its result, followed by the
+    /// `return` of exactly that call's results, is a `return_call` of the
+    /// callee (`return_call_indirect` when the address is not that of a
+    /// known function): the caller's frame is gone when the callee runs.
+    ///
+    /// The marker is tied to its call by that value rather than by its
+    /// place, so no pass can hand it to another call: a call through an
+    /// address that an opaque call returns is never inlined, devirtualized
+    /// or given another signature. A marker whose result nothing reads marks
+    /// no call. In every other shape the tail call cannot be guaranteed and
+    /// the backend refuses the function instead of growing the stack.
+    MustTail,
 }
 
 /// Declarative entry in [`WASM_INTRINSICS`].
@@ -62,7 +76,13 @@ pub const WASM_INTRINSICS: &[WasmIntrinsic] = &[
     spec("memory_atomic_wait32", WasmIntrinsicKind::MemoryAtomicWait32, false),
     spec("memory_atomic_wait64", WasmIntrinsicKind::MemoryAtomicWait64, false),
     spec("memory_atomic_notify", WasmIntrinsicKind::MemoryAtomicNotify, false),
+    // Not pure: where it is says where the caller's frame ends, so it is
+    // never moved, merged with another one or removed.
+    spec("musttail", WasmIntrinsicKind::MustTail, false),
 ];
+
+/// Symbol of the [`WasmIntrinsicKind::MustTail`] marker.
+pub const MUSTTAIL: &str = "__forge_wasm_musttail";
 
 /// Resolves a `__forge_wasm_*` symbol name against [`WASM_INTRINSICS`].
 pub fn lookup(symbol: &str) -> Option<WasmIntrinsic> {
@@ -113,6 +133,15 @@ mod tests {
             assert_eq!((found.kind, found.pure), (kind, false), "{name}");
             assert!(!is_pure(name), "{name}");
         }
+    }
+
+    #[test]
+    fn musttail_marker_is_registered_and_never_pure() {
+        let marker = lookup(MUSTTAIL).unwrap();
+        assert_eq!((marker.kind, marker.pure), (WasmIntrinsicKind::MustTail, false));
+        assert!(!is_pure(MUSTTAIL));
+        assert_eq!(MUSTTAIL, format!("{WASM_INTRINSIC_PREFIX}musttail"));
+        assert_eq!(lookup("__forge_wasm_musttail_call"), None);
     }
 
     #[test]
