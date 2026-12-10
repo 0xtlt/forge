@@ -10096,6 +10096,9 @@ mod tests {
             if matches!(flag, "--print" | "--explain" | "-o") {
                 continue;
             }
+            // `parse` declines an `--out-dir` that is not absolute, and the
+            // table's sample is not one on Windows: use the fixture's.
+            let value = if flag == "--out-dir" { f.paths.out_dir.as_str() } else { value };
             let cmd = format!("{base} {flag} {value}");
             let inv = parse_invocation(&cmd).unwrap_or_else(|| panic!("`{flag} {value}` is a compilation"));
             assert!(!inv.hashed.contains(&("input", value)), "`{flag}` reads `{value}` as its value, not as the input: {:?}", inv.hashed);
