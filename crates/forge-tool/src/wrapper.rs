@@ -2254,9 +2254,9 @@ fn key_with_items(
         h.field(flag);
         // Only the source: a path in any other flag may reach the output.
         h.field(if *flag == "input" { paths.norm_workspace(value) } else { paths.norm(value) }.as_bytes());
-        // A linker script, an object file or a PGO profile named by a flag
-        // is an input that no dep-info lists.
-        if matches!(*flag, "-C" | "--codegen" | "-Z") {
+        // A linker script, an object file, a PGO profile or a target
+        // specification named by a flag is an input that no dep-info lists.
+        if matches!(*flag, "-C" | "--codegen" | "-Z" | "--target") {
             let mut hash_argument = |arg, linker| {
                 if linker && let Some(def) = msvc_definition_file(arg) {
                     hash_inputs(&mut h, file_sha(&Path::new(cwd).join(def)));
@@ -6770,6 +6770,20 @@ mod tests {
         let inv = parse_invocation(&check).unwrap();
         assert!(inv.is_check() && inv.uncacheable.is_none());
         assert_eq!(f.key_of(&check), f.key_of(&check.replace("/x/incremental", "/y/incremental")));
+    }
+
+    #[test]
+    fn a_target_specification_file_is_in_the_key() {
+        let f = Fixture::new("target-spec");
+        let spec = f.dir.join("specs/my-target.json");
+        fs::create_dir_all(spec.parent().unwrap()).unwrap();
+        fs::write(&spec, "{\"arch\":\"x86_64\",\"data-layout\":\"e-m:e-p270:32:32\"}").unwrap();
+        let line = format!("{} --target {}", f.cmdline(), spec.display());
+        let key = f.key_of(&line);
+        // The same path with another specification is another target: its
+        // contents are an input no dep-info lists.
+        fs::write(&spec, "{\"arch\":\"aarch64\",\"data-layout\":\"e-m:e-p270:32:32\"}").unwrap();
+        assert_ne!(key, f.key_of(&line));
     }
 
     fn inc_check(f: &Fixture) -> String {
