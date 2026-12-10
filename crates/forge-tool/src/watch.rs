@@ -1299,7 +1299,7 @@ impl<'a> Run<'a> {
                 self.child = None;
                 match status {
                     Ok(status) if status.success() => self.index += 1,
-                    Ok(status) => self.code = Some(status.code().unwrap_or(1)),
+                    Ok(status) => self.code = Some(exit_code(status)),
                     Err(_) => self.code = Some(1),
                 }
                 continue;
@@ -1338,6 +1338,19 @@ impl<'a> Run<'a> {
         }
         child::set_busy(false);
     }
+}
+
+/// The code a command ended with, as the shells report it: its own, or 128
+/// plus the number of the signal that killed it.
+fn exit_code(status: std::process::ExitStatus) -> i32 {
+    if let Some(code) = status.code() {
+        return code;
+    }
+    #[cfg(unix)]
+    if let Some(signal) = std::os::unix::process::ExitStatusExt::signal(&status) {
+        return 128 + signal;
+    }
+    1
 }
 
 fn colors() -> bool {
@@ -1964,6 +1977,17 @@ mod tests {
             (unsafe { libc::kill(left, 0) }) != 0 || fs::read_to_string(format!("/proc/{left}/stat")).is_ok_and(|stat| stat.contains(") Z "))
         }));
         run.stop();
+    }
+
+    /// A command killed by a signal keeps its number in the exit code, as
+    /// the shells report it (and `forge run` does).
+    #[cfg(unix)]
+    #[test]
+    fn a_command_killed_by_a_signal_keeps_its_number() {
+        assert_eq!(run_chain(&[Step::Shell("kill -TERM $$".into())]), 128 + libc::SIGTERM);
+        assert_eq!(run_chain(&[Step::Shell("kill -SEGV $$".into())]), 128 + libc::SIGSEGV);
+        // A command that exits keeps its own code.
+        assert_eq!(run_chain(&[Step::Shell("exit 3".into())]), 3);
     }
 
     /// What is no longer read is no longer watched by the kernel.
