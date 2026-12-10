@@ -212,6 +212,12 @@ fn parse_args(mut it: impl Iterator<Item = String>) -> Option<Args> {
             _ => a.rest.push(s),
         }
     }
+    // A benchmark runs at least once: `-n 0` used to report one iteration
+    // (the loop clamps it) as if it were the count asked for. Like a count
+    // that is not a number, it is a usage error.
+    if a.cmd == "bench" && a.iters == 0 {
+        return None;
+    }
     Some(a)
 }
 
@@ -225,6 +231,13 @@ fn ir_tool_options_are_not_taken_for_paths() {
     assert_eq!((a.input.as_deref(), a.rest.as_slice()), (Some("out.fir"), &["--big".to_string(), "20".to_string()][..]));
     let a = parse(&["compile", "in.fir", "-o", "-", "-O2", "--target=x86_64-unknown-linux-gnu"]).unwrap();
     assert_eq!((a.input.as_deref(), a.output.as_deref()), (Some("in.fir"), Some("-")));
+}
+
+#[test]
+fn bench_rejects_zero_iterations() {
+    let parse = |items: &[&str]| parse_args(items.iter().map(|s| s.to_string()));
+    assert!(parse(&["bench", "x.fir", "-n", "0"]).is_none(), "0 iterations benchmarks nothing");
+    assert_eq!(parse(&["bench", "x.fir", "-n", "2"]).unwrap().iters, 2);
 }
 
 #[test]
