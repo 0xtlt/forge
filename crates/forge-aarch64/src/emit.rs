@@ -3391,6 +3391,7 @@ fn pure_def_vreg(mi: &MInst) -> Option<forge_codegen::VReg> {
         | MInst::VecTbl2 { rd, .. }
         | MInst::VecMla { rd, .. }
         | MInst::VecCrypto { rd, .. }
+        | MInst::VecEorMul { rd, .. }
         | MInst::VecLoadConst { rd, .. }
         | MInst::VecLane0 { rd, .. }
         | MInst::StackAddr { rd, .. }
@@ -7081,6 +7082,7 @@ impl Emitter<'_> {
                 }
                 self.put(enc_crypto(op, d, h(rn), h(rm), a));
             }
+            MInst::VecEorMul { rd, rn, rm } => self.put(enc_vec_rrr(VecOp3::Eor, 0, h(rd), h(rn), h(rm))),
             MInst::VecTbl2 { rd, a, b, ia, ib } => {
                 self.put(enc_vec_rrr(VecOp3::Tbl, 0, h(rd), h(a), h(ia)));
                 self.put(enc_tbx(h(rd), h(b), h(ib)));

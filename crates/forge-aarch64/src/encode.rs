@@ -482,6 +482,7 @@ pub fn enc_crypto(op: CryptoOp, rd: u32, rn: u32, rm: u32, ra: u32) -> u32 {
         CryptoOp::Aesmc => two(0x4E28_6800),
         CryptoOp::Aesimc => two(0x4E28_7800),
         CryptoOp::Pmull64 => 0x0EE0_E000 | (rm << 16) | (rn << 5) | rd,
+        CryptoOp::Pmull2 => 0x4EE0_E000 | (rm << 16) | (rn << 5) | rd,
         CryptoOp::Sha512h => sha512(0),
         CryptoOp::Sha512h2 => sha512(1),
         CryptoOp::Sha512su1 => sha512(2),

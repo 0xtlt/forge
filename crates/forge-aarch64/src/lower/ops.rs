@@ -6,6 +6,9 @@
 
 use super::*;
 
+/// A `pmull64` call and its two operands.
+pub(super) type Pmull = (Inst, [Value; 2]);
+
 impl<'a> Lower<'a> {
     pub(super) fn lower_inst(&mut self, inst: Inst) -> R<()> {
         let f = self.f;
@@ -2469,6 +2472,13 @@ impl<'a> Lower<'a> {
             return Ok(());
         }
         let Some(op) = CryptoOp::from_name(name) else { return unsupported(format!("aarch64 intrinsic {name}")) };
+        if op == CryptoOp::Pmull64 {
+            if tys[..] != [Type::I64, Type::I64] {
+                return unsupported(format!("aarch64 intrinsic {name} with operands {tys:?}"));
+            }
+            self.lower_pmull64(inst, args[0], args[1]);
+            return Ok(());
+        }
         const V: Type = Type::V128;
         use CryptoOp::*;
         let shape: &[Type] = match op {
@@ -2477,7 +2487,8 @@ impl<'a> Lower<'a> {
             Aesmc | Aesimc => &[V],
             Sha1c | Sha1p | Sha1m => &[V, Type::I32, V],
             Sha1h => &[Type::I32],
-            Pmull64 => &[Type::I64, Type::I64],
+            // `pmull64` is lowered above, and makes every `pmull2`.
+            Pmull64 | Pmull2 => unreachable!(),
         };
         if tys[..] != *shape {
             return unsupported(format!("aarch64 intrinsic {name} with operands {tys:?}"));
@@ -2508,13 +2519,115 @@ impl<'a> Lower<'a> {
                 self.emit(MInst::VecCrypto { op, rd: t, acc: e, rn: e, rm: e });
                 self.emit(MInst::MovFromFpu { sz: FSize::S, rd, rn: t });
             }
-            Pmull64 => {
-                let a = to_fpu(self, FSize::D, rs[0]);
-                let b = to_fpu(self, FSize::D, rs[1]);
-                self.emit(MInst::VecCrypto { op, rd, acc: a, rn: a, rm: b });
-            }
+            Pmull64 | Pmull2 => unreachable!(),
         }
         Ok(())
+    }
+
+    /// `v` as a 64-bit lane of a vector that can be read in place: the
+    /// vector and the lane, when `v` is an `extractlane.i64x2` whose vector
+    /// is in a register here. The extract may have other users: it is not
+    /// lowered when all of them read the lane in place.
+    fn lane64_in_place(&self, v: Value, user: Inst) -> Option<(Value, u8)> {
+        let f = self.f;
+        let d = f.value_inst(f.resolve(v))?;
+        let InstData::ExtractLane { shape: VecShape::I64x2, lane, arg: w } = *f.inst(d) else { return None };
+        if self.c.fused[d.index()] {
+            return None;
+        }
+        let w = f.resolve(w);
+        // In another block the extract may be lowered already, with a load
+        // of the vector folded into it: that vector is in no register.
+        if self.c.inst_block[d.index()] != self.c.inst_block[user.index()] && f.value_inst(w).is_some_and(|dw| self.c.fused[dw.index()]) {
+            return None;
+        }
+        Some((w, lane))
+    }
+
+    /// `pmull64(a, b)`: the 128-bit carry-less product of two 64-bit
+    /// values. An operand that is a lane of a vector is multiplied where it
+    /// is (`pmull` reads the low lanes of its operands, `pmull2` the high
+    /// ones) instead of going through a general register and back:
+    /// `vmull_p64(vgetq_lane_u64(a, 0), vgetq_lane_u64(k, 0))` is one
+    /// `pmull`, `vmull_high_p64(a, k)` one `pmull2`.
+    /// The `pmull64` call that computes `v` for `user` alone, in its block:
+    /// the call and its two operands.
+    pub(super) fn pmull_for(&self, v: Value, user: Inst) -> Option<Pmull> {
+        let f = self.f;
+        let v = f.resolve(v);
+        let d = f.value_inst(v)?;
+        if self.c.inst_block[d.index()] != self.c.inst_block[user.index()] || self.c.uses[v.index()] != 1 || self.c.fused[d.index()] {
+            return None;
+        }
+        let InstData::Call { callee, args } = *f.inst(d) else { return None };
+        if forge_codegen::legalize::func_id_libcall(callee).is_some() || self.decls.func(callee).name.strip_prefix(crate::A64_INTRINSIC_PREFIX) != Some("pmull64") {
+            return None;
+        }
+        let &[a, b] = f.list(args) else { return None };
+        (f.value_type(a) == Type::I64 && f.value_type(b) == Type::I64).then_some((d, [a, b]))
+    }
+
+    pub(super) fn lower_pmull64(&mut self, inst: Inst, a: Value, b: Value) {
+        let rd = self.vreg(self.f.first_result(inst));
+        let lanes = [self.lane64_in_place(a, inst), self.lane64_in_place(b, inst)];
+        // The operand in a vector register: the vector of a lane read in
+        // place, else the scalar moved to the low lane (`fmov d, x`).
+        let low = |this: &mut Self, v: Value, lane: Option<(Value, u8)>| match lane {
+            Some((w, lane)) => {
+                this.consume(v);
+                this.c.uses[w.index()] += 1;
+                let rn = this.reg(w);
+                if lane == 0 {
+                    rn
+                } else {
+                    // The high lane next to a low one: `mov d, v.d[1]`.
+                    let t = this.new_vreg(RegClass::Float);
+                    this.emit(MInst::VecDupElem { size: 3, rd: t, rn, lane, scalar: true });
+                    t
+                }
+            }
+            None => {
+                let rn = this.reg(v);
+                let t = this.new_vreg(RegClass::Float);
+                this.emit(MInst::MovToFpu { sz: FSize::D, rd: t, rn });
+                t
+            }
+        };
+        // A high lane in place: the vector's register.
+        let high = |this: &mut Self, v: Value, w: Value| {
+            this.consume(v);
+            this.c.uses[w.index()] += 1;
+            this.reg(w)
+        };
+        // A scalar in both lanes (`dup v.2d, x`), for `pmull2`.
+        let both = |this: &mut Self, v: Value| {
+            let rn = this.reg(v);
+            let t = this.new_vreg(RegClass::Float);
+            this.emit(MInst::VecDupGpr { size: 3, rd: t, rn });
+            t
+        };
+        let (op, rn, rm) = match lanes {
+            [Some((wa, 1)), Some((wb, 1))] => {
+                let rn = high(self, a, wa);
+                (CryptoOp::Pmull2, rn, high(self, b, wb))
+            }
+            // A high lane and a scalar: one move either way, so the
+            // scalar goes where `pmull2` reads it.
+            [Some((wa, 1)), None] => {
+                let rn = high(self, a, wa);
+                (CryptoOp::Pmull2, rn, both(self, b))
+            }
+            [None, Some((wb, 1))] => {
+                let rn = both(self, a);
+                (CryptoOp::Pmull2, rn, high(self, b, wb))
+            }
+            [la, lb] => {
+                let rn = low(self, a, la);
+                let rm = low(self, b, lb);
+                (CryptoOp::Pmull64, rn, rm)
+            }
+        };
+        self.emit(MInst::VecCrypto { op, rd, acc: rn, rn, rm });
     }
 
     /// Lowers a call. `args` are flattened: an `i128` parameter of `sig`

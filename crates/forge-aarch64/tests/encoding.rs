@@ -2803,3 +2803,24 @@ fn vector_umax_sub_fuses_to_neon_uqsub() {
         );
     }
 }
+
+/// `pmull`, `pmull2` and the `eor` that follows them, over every register
+/// in each position.
+#[test]
+fn pmull_encodings_match_the_assembler() {
+    let mut regs: Vec<(u32, u32, u32)> = vec![(0, 0, 0), (31, 31, 31), (17, 0, 2), (18, 16, 1), (5, 5, 9), (9, 5, 9), (7, 3, 3)];
+    for r in 0..32 {
+        regs.extend([(r, (r * 7 + 3) % 32, (r * 13 + 5) % 32), ((r * 11 + 1) % 32, r, (r * 5 + 2) % 32), ((r * 3 + 4) % 32, (r * 9 + 6) % 32, r)]);
+    }
+    let mut asm = String::from(".arch_extension aes\n");
+    let mut want = Vec::new();
+    for &(d, n, m) in &regs {
+        asm += &format!("pmull v{d}.1q, v{n}.1d, v{m}.1d\npmull2 v{d}.1q, v{n}.2d, v{m}.2d\neor v{d}.16b, v{n}.16b, v{m}.16b\n");
+        want.extend([enc_crypto(CryptoOp::Pmull64, d, n, m, 0), enc_crypto(CryptoOp::Pmull2, d, n, m, 0), enc_vec_rrr(VecOp3::Eor, 0, d, n, m)]);
+    }
+    let Some(got) = assemble(&asm) else { return };
+    assert_eq!(got.len(), want.len());
+    for (k, (g, w)) in got.iter().zip(&want).enumerate() {
+        assert_eq!(g, w, "{:?} #{}: assembler {g:08x}, encoder {w:08x}", regs[k / 3], k % 3);
+    }
+}

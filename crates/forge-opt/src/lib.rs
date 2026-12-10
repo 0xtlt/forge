@@ -57,6 +57,7 @@ pub mod pgo;
 pub mod pgo_split;
 pub mod rewalk;
 pub mod promote;
+pub mod reassoc;
 pub mod rotate;
 mod bump;
 pub mod sink;
@@ -184,6 +185,7 @@ pub const PASSES: &[Pass] = &[
     Pass { name: "field_cursor", run: bump::field::run },
     Pass { name: "sink", run: sink::run },
     Pass { name: "fsched", run: fsched::run },
+    Pass { name: "reassoc", run: reassoc::run },
     Pass { name: "chain_resumes", run: cfg_simplify::chain_resumes },
     Pass { name: "merge_ends", run: cfg_simplify::merge_ends },
     Pass { name: "merge_tails", run: tailmerge::run },
@@ -524,6 +526,8 @@ pub fn pipeline_late(level: OptLevel) -> &'static [&'static str] {
             "heap2stack",
             "slice_cmp",
             "small_copy",
+            // After the last pass that looks at the shape of a sum.
+            "reassoc",
             "fsched",
             "append_copy",
             "field_cursor",
@@ -592,6 +596,8 @@ pub fn pipeline_late(level: OptLevel) -> &'static [&'static str] {
             "heap2stack",
             "slice_cmp",
             "small_copy",
+            // After the last pass that looks at the shape of a sum.
+            "reassoc",
             "fsched",
             "append_copy",
             "field_cursor",
@@ -703,21 +709,21 @@ pub(crate) fn options() -> &'static Options {
                 is_heapfwd: name == "heapfwd",
                 dirties_slots: !matches!(
                     name,
-                    "ro_args" | "dse" | "fsched"
+                    "ro_args" | "dse" | "fsched" | "reassoc"
                         | "layout" | "compact" | "coiv" | "modiv" | "hoist" | "sink"
                         | "bump" | "rotate" | "branch_dup" | "slp" | "slp_pairs"
                 ),
                 dirties_thread: !matches!(
                     name,
                     "ro_args" | "dce" | "dse" | "memcpyopt" | "heap2stack" | "heapfwd"
-                        | "fsched" | "layout" | "compact" | "hoist" | "sink"
+                        | "fsched" | "reassoc" | "layout" | "compact" | "hoist" | "sink"
                         | "bump" | "rotate" | "branch_dup" | "slp" | "slp_pairs"
                         | "small_copy" | "slice_cmp"
                 ),
                 dirties_mem: !matches!(
                     name,
                     "ro_args" | "coiv" | "modiv" | "hoist" | "sink" | "bump" | "rotate"
-                        | "branch_dup" | "slp" | "slp_pairs" | "fsched" | "layout"
+                        | "branch_dup" | "slp" | "slp_pairs" | "fsched" | "reassoc" | "layout"
                         | "compact" | "chain_resumes" | "pgo_switch_peel" | "switch_branches" | "merge_ends"
                         | "merge_tails" | "slice_cmp" | "append_copy"
                         | "field_cursor"
@@ -725,7 +731,7 @@ pub(crate) fn options() -> &'static Options {
                 dirties_heap: !matches!(
                     name,
                     "ro_args" | "dse" | "coiv" | "modiv" | "hoist" | "sink" | "bump" | "rotate"
-                        | "branch_dup" | "slp" | "slp_pairs" | "fsched" | "layout"
+                        | "branch_dup" | "slp" | "slp_pairs" | "fsched" | "reassoc" | "layout"
                         | "compact" | "chain_resumes" | "pgo_switch_peel" | "switch_branches" | "merge_ends"
                         | "merge_tails" | "slice_cmp" | "small_copy" | "append_copy"
                         | "field_cursor"
@@ -737,7 +743,7 @@ pub(crate) fn options() -> &'static Options {
                 ),
                 cfg_preserving: matches!(
                     name,
-                    "ro_args" | "dce" | "dse" | "fsched"
+                    "ro_args" | "dce" | "dse" | "fsched" | "reassoc"
                         | "memcpyopt" | "heapfwd" | "eqprop" | "coiv" | "modiv"
                         | "slp" | "slp_pairs" | "hoist" | "sink" | "tagphi"
                         | "sroa" | "instcombine" | "cse" | "licm"
