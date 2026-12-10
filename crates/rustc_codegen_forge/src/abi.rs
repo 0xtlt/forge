@@ -1205,6 +1205,25 @@ fn with_call_return_arg<'tcx>(
     }
 }
 
+/// What follows a call once its result is in the destination.
+#[derive(Copy, Clone)]
+pub(crate) enum CallExit {
+    /// Continue at this block. `None`: the call does not return.
+    Jump(Option<Block>),
+    /// `become`: return from the function.
+    Return,
+}
+
+impl CallExit {
+    pub(crate) fn finish(self, fx: &mut FunctionCx<'_, '_, '_>) {
+        match self {
+            CallExit::Jump(Some(t)) => fx.bcx.jump(t, &[]),
+            CallExit::Jump(None) => fx.bcx.trap(1),
+            CallExit::Return => codegen_return(fx),
+        }
+    }
+}
+
 pub(crate) fn codegen_terminator_call<'tcx>(
     fx: &mut FunctionCx<'_, '_, 'tcx>,
     source_info: mir::SourceInfo,
@@ -1214,16 +1233,26 @@ pub(crate) fn codegen_terminator_call<'tcx>(
     target: Option<BasicBlock>,
 ) {
     let target = target.map(|t| fx.get_block(t));
-    codegen_terminator_call_to_block(fx, source_info, func, args, destination, target)
+    codegen_call(fx, source_info, func, args, destination, CallExit::Jump(target))
 }
 
-pub(crate) fn codegen_terminator_call_to_block<'tcx>(
+/// `become func(args)`: the callee returns for this function.
+pub(crate) fn codegen_tail_call<'tcx>(
+    fx: &mut FunctionCx<'_, '_, 'tcx>,
+    source_info: mir::SourceInfo,
+    func: &Operand<'tcx>,
+    args: &[Spanned<Operand<'tcx>>],
+) {
+    codegen_call(fx, source_info, func, args, Place::return_place(), CallExit::Return)
+}
+
+fn codegen_call<'tcx>(
     fx: &mut FunctionCx<'_, '_, 'tcx>,
     source_info: mir::SourceInfo,
     func: &Operand<'tcx>,
     args: &[Spanned<Operand<'tcx>>],
     destination: Place<'tcx>,
-    target: Option<Block>,
+    exit: CallExit,
 ) {
     let func = codegen_operand(fx, func);
     let fn_sig = func.layout().ty.fn_sig(fx.tcx);
@@ -1238,6 +1267,8 @@ pub(crate) fn codegen_terminator_call_to_block<'tcx>(
         }
         match instance.def {
             InstanceKind::Intrinsic(_) => {
+                // rustc rejects `become` on an intrinsic.
+                let CallExit::Jump(target) = exit else { bug(format_args!("tail call of the intrinsic {instance:?}")) };
                 match crate::intrinsics::codegen_intrinsic_call(fx, instance, args, ret_place, target, source_info) {
                     Ok(()) => return,
                     Err(instance) => Some(instance),
@@ -1246,22 +1277,16 @@ pub(crate) fn codegen_terminator_call_to_block<'tcx>(
             InstanceKind::LlvmIntrinsic(_) => {
                 let name = fx.tcx.symbol_name(instance).name;
                 crate::simd::codegen_llvm_intrinsic_call(fx, name, args, ret_place, source_info.span);
-                match target {
-                    Some(t) => fx.bcx.jump(t, &[]),
-                    None => fx.bcx.trap(1),
-                }
+                exit.finish(fx);
                 return;
             }
             InstanceKind::Shim(ShimKind::DropGlue(_, None)) => {
-                match target {
-                    Some(t) => fx.bcx.jump(t, &[]),
-                    None => fx.bcx.trap(1),
-                }
+                exit.finish(fx);
                 return;
             }
             InstanceKind::Item(_) => {
-                if crate::simd::codegen_x86_std_detect_call(fx, instance, args, ret_place, target)
-                    || crate::simd::codegen_x86_avx2_helper_call(fx, instance, args, ret_place, target)
+                if crate::simd::codegen_x86_std_detect_call(fx, instance, args, ret_place, exit)
+                    || crate::simd::codegen_x86_avx2_helper_call(fx, instance, args, ret_place, exit)
                 {
                     return;
                 }
@@ -1335,7 +1360,7 @@ pub(crate) fn codegen_terminator_call_to_block<'tcx>(
         }
     };
 
-    with_call_return_arg(fx, &fn_abi.ret, ret_place, |fx, ret_ptr| {
+    let call = |fx: &mut FunctionCx<'_, '_, 'tcx>, ret_ptr: Option<Value>| {
         let mut vals: SmallVec<[Value; 8]> = ret_ptr.into_iter().collect();
         vals.extend(first_arg_override);
         let skip = usize::from(first_arg_override.is_some());
@@ -1347,12 +1372,37 @@ pub(crate) fn codegen_terminator_call_to_block<'tcx>(
             fx.tcx.dcx().span_fatal(source_info.span, "variadic call for non-C ABI");
         }
         emit_call(fx, call_target, fn_abi, &vals)
-    });
+    };
 
-    match target {
-        Some(t) => fx.bcx.jump(t, &[]),
-        None => fx.bcx.trap(1),
+    // `become`: the callee's results are this function's, register for
+    // register, and its return slot is this function's. The return follows
+    // the call with nothing in between (no copy through the return place, no
+    // `bool` mask): the shape the backends turn into a jump, at every
+    // optimization level.
+    if let CallExit::Return = exit
+        && returns_like_caller(fx, fn_abi)
+    {
+        let ret_ptr = match fn_abi.ret.mode {
+            PassMode::Indirect { .. } => Some(ret_place.to_ptr().get_addr(fx)),
+            _ => None,
+        };
+        let results = call(fx, ret_ptr);
+        fx.bcx.ret(&results);
+        return;
     }
+
+    with_call_return_arg(fx, &fn_abi.ret, ret_place, call);
+    exit.finish(fx);
+}
+
+/// Whether a callee with `fn_abi` hands its result back the way the function
+/// being compiled does: in the same registers, or in a return slot of the
+/// same size.
+fn returns_like_caller<'tcx>(fx: &FunctionCx<'_, '_, 'tcx>, fn_abi: &FnAbi<'tcx, Ty<'tcx>>) -> bool {
+    let indirect = |abi: &FnAbi<'tcx, Ty<'tcx>>| matches!(abi.ret.mode, PassMode::Indirect { .. });
+    indirect(fn_abi) == indirect(fx.fn_abi)
+        && fn_abi.ret.layout.size == fx.fn_abi.ret.layout.size
+        && sig_from_fn_abi(fx.tcx, fn_abi).returns == fx.bcx.func.sig.returns
 }
 
 /// Splits a `dyn Trait` receiver into `(data pointer, method pointer)`.

@@ -606,6 +606,10 @@ def classify_mode(name):
 def classify_failure(name, stdout):
     if not stdout:
         return "empty stdout"
+    # `known-bug` tests that pass only while the compiler contradicts itself
+    # about the addresses of two locals (rust-lang/rust#107975).
+    if "tests/ui/codegen/equal-pointers-unequal/" in name:
+        return "Expected: upstream known-bug test asserts an LLVM miscompilation (#107975)"
     if "test did not exit with success!" in stdout or "test run failed!" in stdout or "test did not fail as expected" in stdout:
         if "signal: 11" in stdout or "SIGSEGV" in stdout:
             return "Runtime: SIGSEGV"

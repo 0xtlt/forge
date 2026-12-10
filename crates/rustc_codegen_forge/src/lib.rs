@@ -3115,6 +3115,117 @@ fn main() {
         }
     }
 
+    /// `become` is a jump at every optimization level: each chain of
+    /// `tests/rust/explicit_tail_calls.rs` is a million calls deep. Upstream
+    /// `tests/ui/explicit-tail-calls/recursion-etc.rs` overflowed the stack
+    /// at opt-level 0, where the call and its return sat in two blocks.
+    #[cfg(forge_rustc_1_102)]
+    #[test]
+    fn explicit_tail_calls_run_in_constant_stack() {
+        let Some(plugin) = find_plugin_for_tests() else {
+            return;
+        };
+        let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+        if !rustc_is_nightly(&rustc) {
+            return;
+        }
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/rust/explicit_tail_calls.rs");
+        let dir = test_temp_dir("explicit-tail-calls");
+        for opt in ["0", "1", "2", "3"] {
+            let bin = exe_path(&dir.0, &format!("tail_O{opt}"));
+            let out = std::process::Command::new(&rustc)
+                .arg(format!("-Zcodegen-backend={}", plugin.display()))
+                .arg(format!("-Copt-level={opt}"))
+                .arg(&src)
+                .arg("-o")
+                .arg(&bin)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "rustc -O{opt} failed:\n{}", String::from_utf8_lossy(&out.stderr));
+            let run = std::process::Command::new(&bin).output().unwrap();
+            assert!(run.status.success(), "binary -O{opt} failed:\n{}", String::from_utf8_lossy(&run.stderr));
+            assert_eq!(String::from_utf8_lossy(&run.stdout).trim(), "ok", "-O{opt}");
+        }
+    }
+
+    /// The addresses of two locals whose scopes ended are two integers:
+    /// every way of comparing them gives one answer. Upstream
+    /// `tests/ui/codegen/equal-pointers-unequal` (known bug
+    /// rust-lang/rust#107975) passes only when the compiler folds `a == b`
+    /// to `false` and then gives both locals one address.
+    #[test]
+    fn local_addresses_compare_consistently() {
+        let Some(plugin) = find_plugin_for_tests() else {
+            return;
+        };
+        let dir = test_temp_dir("local-addresses");
+        let rs = dir.0.join("t.rs");
+        std::fs::write(
+            &rs,
+            r#"
+use std::hint::black_box;
+use std::ptr;
+
+#[inline(never)]
+fn cmp(a: usize, b: usize) -> bool {
+    a == b
+}
+
+#[inline(always)]
+fn cmp_in(a: usize, b: usize) -> bool {
+    a == b
+}
+
+macro_rules! agree {
+    ($v:ident => $addr:expr) => {{
+        let a: usize = {
+            let $v = 0u8;
+            $addr
+        };
+        let b: usize = {
+            let $v = 0u8;
+            $addr
+        };
+        let equal = cmp(a, b);
+        assert_eq!(a == b, equal);
+        assert_eq!(cmp_in(a, b), equal);
+        assert_eq!(black_box(a) == black_box(b), equal);
+        assert_eq!(format!("{}", a == b), equal.to_string());
+        assert_eq!(format!("{a}") == format!("{b}"), equal);
+        let i = b.wrapping_sub(a);
+        assert_eq!(i == 0, equal);
+        assert_eq!(format!("{i}") == "0", equal);
+        assert_eq!(i == 0, equal);
+        let table = [10u8, 20, 30, 40];
+        assert_eq!(table.get(i).copied() == Some(10), equal);
+    }};
+}
+
+fn main() {
+    agree!(v => &v as *const u8 as usize);
+    agree!(v => ptr::from_ref(&v).addr());
+    agree!(v => ptr::from_ref(&v).expose_provenance());
+}
+"#,
+        )
+        .unwrap();
+        let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+        for opt in ["0", "1", "2", "3"] {
+            let bin = exe_path(&dir.0, &format!("t_O{opt}"));
+            let out = std::process::Command::new(&rustc)
+                .arg(format!("-Zcodegen-backend={}", plugin.display()))
+                .arg(format!("-Copt-level={opt}"))
+                .arg(&rs)
+                .arg("-o")
+                .arg(&bin)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "rustc -O{opt} failed:\n{}", String::from_utf8_lossy(&out.stderr));
+            let run = std::process::Command::new(&bin).output().unwrap();
+            assert!(run.status.success(), "binary -O{opt} failed:\n{}", String::from_utf8_lossy(&run.stderr));
+        }
+    }
+
     #[test]
     fn x86_target_config_parses_cpus_and_feature_implications() {
         let base = super::x86_target_config_features("x86-64", "", &[]);
