@@ -140,7 +140,22 @@ pub fn check_indices(f: &Function, decls: Option<&ModuleDecls>) -> Result<(), St
             ValueDef::Param(b, _) if b.index() >= nb => {
                 return Err(format!("v{k}: parameter of an invalid block"));
             }
-            ValueDef::Alias(t) => value(t)?,
+            ValueDef::Alias(t) => {
+                value(t)?;
+                // An alias renames a value: `replace_uses` (the only way a
+                // pass makes one) asserts that the two types are equal.
+                // Passes read an operand's own type without resolving it
+                // (codegen takes the width of a store from
+                // `value_type(value)`), so a body decoded from disk must
+                // not give the alias another type.
+                if vd.ty != f.values[t.index()].ty {
+                    return Err(format!(
+                        "v{k}: alias of {t} has type {}, but {t} is {}",
+                        vd.ty,
+                        f.values[t.index()].ty
+                    ));
+                }
+            }
             _ => {}
         }
     }
@@ -922,5 +937,29 @@ mod tests {
         let mut f = good;
         f.insts[t.index()] = InstData::Return { args: ValueList::EMPTY };
         assert!(verify_function(&f, None).is_err());
+    }
+
+    #[test]
+    fn an_alias_must_keep_the_type_of_its_target() {
+        // `replace_uses` is the only way a pass makes an alias, and it
+        // asserts that the two types are equal: an alias renames a value.
+        // Codegen reads an operand's own type without resolving it (the
+        // width of a store is `value_type(value)`), so a body decoded from
+        // disk that gives an alias another type would write the wrong
+        // number of bytes.
+        let mut f = Function::new("f", Signature::new(&[Type::I64], &[]));
+        let b = f.append_block();
+        let p = f.append_block_param(b, Type::I64);
+        let c = f.make_inst(InstData::Iconst { ty: Type::I8, imm: 0 }, &[Type::I8]);
+        f.append_inst(b, c);
+        // The builder would have given this the type of the renamed value.
+        let a = f.make_value(Type::I64, ValueDef::Alias(f.first_result(c)));
+        let st = f.make_inst(InstData::Store { flags: MemFlags::trusted(), value: a, addr: p, offset: 0 }, &[]);
+        f.append_inst(b, st);
+        let ret = f.make_inst(InstData::Return { args: ValueList::EMPTY }, &[]);
+        f.append_inst(b, ret);
+        // Only the address of a store is type-checked.
+        let err = verify_function(&f, None).unwrap_err();
+        assert!(err.msg.contains("alias of"), "{}", err.msg);
     }
 }
