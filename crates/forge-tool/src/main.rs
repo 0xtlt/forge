@@ -43,6 +43,7 @@ mod dist;
 mod docker;
 mod doctor;
 mod explain;
+mod file_lock;
 #[cfg(target_os = "macos")]
 mod framework;
 mod front;

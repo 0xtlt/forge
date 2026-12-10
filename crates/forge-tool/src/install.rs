@@ -20,6 +20,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
+use crate::file_lock::LockedFile;
 use crate::front::{self, CargoArgs, Kind};
 
 /// A JSON value. Numbers keep their text.
@@ -717,8 +718,9 @@ fn install(plan: &Plan, root: &Path, messages: &str, rustc_version: &str, parsed
     let mut files = None;
     let mut tracking = None;
     if !plan.no_track {
-        let (mut f1, mut f2) = (open(".crates.toml")?, open(".crates2.json")?);
-        f1.lock().and_then(|_| f2.lock()).map_err(|e| format!("failed to lock `{}`: {e}", root.display()))?;
+        let (f1, f2) = (open(".crates.toml")?, open(".crates2.json")?);
+        let lock = |file| LockedFile::exclusive(file).map_err(|e| format!("failed to lock `{}`: {e}", root.display()));
+        let (mut f1, mut f2) = (lock(f1)?, lock(f2)?);
         let (mut t1, mut t2) = (String::new(), String::new());
         f1.read_to_string(&mut t1).and_then(|_| f2.read_to_string(&mut t2)).map_err(|e| format!("{}: {e}", root.display()))?;
         tracking = Some(Tracking::parse(&t1, &t2).ok_or_else(|| format!("cannot read the installed-package list in `{}`", root.display()))?);
