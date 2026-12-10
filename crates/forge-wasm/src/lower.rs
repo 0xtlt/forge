@@ -6253,15 +6253,17 @@ impl<'a> LowerCx<'a> {
             BinaryOp::Fmin | BinaryOp::Fmax => {
                 // IEEE minNum / maxNum (NaN-ignoring, matches Rust `f32::min` / `f64::max`):
                 // select(a, select(b, wasm_min(a, b), a != a), b != b)
-                let (ne_op, mm_op) = match (ty, bop) {
-                    (Type::F32, BinaryOp::Fmin) => (op::F32_NE, op::F32_MIN),
-                    (Type::F32, BinaryOp::Fmax) => (op::F32_NE, op::F32_MAX),
-                    (Type::F64, BinaryOp::Fmin) => (op::F64_NE, op::F64_MIN),
-                    (Type::F64, BinaryOp::Fmax) => (op::F64_NE, op::F64_MAX),
+                let (ne_op, mm_op, sub_op) = match (ty, bop) {
+                    (Type::F32, BinaryOp::Fmin) => (op::F32_NE, op::F32_MIN, op::F32_SUB),
+                    (Type::F32, BinaryOp::Fmax) => (op::F32_NE, op::F32_MAX, op::F32_SUB),
+                    (Type::F64, BinaryOp::Fmin) => (op::F64_NE, op::F64_MIN, op::F64_SUB),
+                    (Type::F64, BinaryOp::Fmax) => (op::F64_NE, op::F64_MAX, op::F64_SUB),
                     _ => return Err(CodegenError::Unsupported(format!("{bop:?} on {ty}"))),
                 };
-                // Outer select: if b != b (b is NaN) -> a (or quiet(a) if a is also NaN, handled via mm_op(a,a)?)
-                // Actually: if both are NaN, `mm_op(a, a)` quiets sNaN; if only b is NaN, `a` is returned unchanged.
+                // The selects prefer the non-NaN operand and keep the first of
+                // two NaNs as it was: subtracting zero quiets it, as the
+                // reference (`float_minmax_bits`) does. Exact for every other
+                // value, and keeps -0.
                 self.emit_local_get(sa.lo);
                 self.emit_local_get(sb.lo);
                 self.emit_local_get(sa.lo);
@@ -6275,6 +6277,12 @@ impl<'a> LowerCx<'a> {
                 self.emit_local_get(sb.lo);
                 self.emit_op(ne_op);
                 self.emit_op(op::SELECT);
+                if ty == Type::F32 {
+                    self.emit_f32_const(0);
+                } else {
+                    self.emit_f64_const(0);
+                }
+                self.emit_op(sub_op);
                 self.emit_local_set(dst.lo);
             }
             BinaryOp::Sqdmulh | BinaryOp::Sqrdmulh | BinaryOp::Swizzle => {
@@ -7739,6 +7747,15 @@ impl<'a> LowerCx<'a> {
             self.emit_local_get(sb.lo);
             self.emit_fd(ne);
             self.emit_fd(op::FD_V128_BITSELECT);
+            // A lane where both operands are NaN keeps `a` as it was: quiet
+            // it, as the reference (`float_minmax_bits`) does. Subtracting
+            // zero is exact for every other value (and keeps -0).
+            self.emit_i32_const(0);
+            self.emit_fd(op::FD_I32X4_SPLAT);
+            self.emit_fd(match shape {
+                VecShape::F32x4 => 229, // f32x4.sub
+                _ => 241,               // f64x2.sub
+            });
             self.emit_local_set(dst.lo);
             return Ok(());
         }
