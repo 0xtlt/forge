@@ -2535,7 +2535,14 @@ fn inline_calls_of<'a>(
 /// `wasm-bindgen` reads the descriptor of a `#[inline(always)]` helper
 /// only in the function it is inlined into. A call within a recursive
 /// cycle of such functions stays.
-pub fn inline_always(m: &mut Module) {
+///
+/// A local function whose every call took its body goes, as LLVM's
+/// always-inliner removes it (see [`remove_inlined_bodies`]): the module
+/// does not carry both the copies and the original.
+///
+/// Returns whether any call took a body (when none did, the module is
+/// left as it was).
+pub fn inline_always(m: &mut Module) -> bool {
     let nf = m.decls.funcs.len();
     m.bodies.resize_with(nf, || None);
     let always: Vec<bool> = (0..nf)
@@ -2545,7 +2552,7 @@ pub fn inline_always(m: &mut Module) {
         })
         .collect();
     if !always.contains(&true) {
-        return;
+        return false;
     }
     let succ: Vec<Vec<FuncId>> = (0..nf)
         .map(|i| match &m.bodies[i] {
@@ -2588,14 +2595,77 @@ pub fn inline_always(m: &mut Module) {
         }
     }
     order.extend((0..nf).filter(|&i| !target[i] && m.bodies[i].is_some()));
+    let mut inlined = false;
     for i in order {
         let Some(mut f) = m.bodies[i].take() else { continue };
         let bodies = &m.bodies;
-        inline_calls_of(&mut f, FuncId::new(i), &m.decls, 0, false, false, None, &|g, _| {
+        inlined |= inline_calls_of(&mut f, FuncId::new(i), &m.decls, 0, false, false, None, &|g, _| {
             if target[g.index()] { bodies[g.index()].as_ref() } else { None }
         });
         m.bodies[i] = Some(f);
     }
+    if inlined {
+        remove_inlined_bodies(m, &target);
+    }
+    inlined
+}
+
+/// Removes the bodies of the `inlined` functions (the ones
+/// [`inline_always`] copied into their callers) that nothing references
+/// any more. Each of them would be compiled once more for no caller: in a
+/// debug build of `aho-corasick` they were three quarters of the code.
+///
+/// Nothing else goes, reached or not (`O0` removes no function and no
+/// data object of its own). So an inlined function stays when another
+/// object can name it, when it is the personality routine, and when a
+/// body that stays (any function that is not one of them, or one of them
+/// that stays) or a data object still references it: a call that kept
+/// its callee (other target features, another signature), or its address.
+fn remove_inlined_bodies(m: &mut Module, inlined: &[bool]) {
+    let nf = m.decls.funcs.len();
+    let mut live = BitSet::new(nf);
+    let mut work: Vec<usize> = Vec::new();
+    let mut keep = |g: FuncId, work: &mut Vec<usize>| {
+        if inlined[g.index()] && live.insert(g.index()) {
+            work.push(g.index());
+        }
+    };
+    let references = |f: &Function, work: &mut Vec<usize>, keep: &mut dyn FnMut(FuncId, &mut Vec<usize>)| {
+        for (_, inst) in f.layout_insts() {
+            if let InstData::Call { callee: g, .. } | InstData::SymbolAddr { sym: Symbol::Func(g), .. } = *f.inst(inst) {
+                keep(g, work);
+            }
+        }
+    };
+    for (i, d) in m.decls.funcs.iter().enumerate() {
+        if d.linkage != Linkage::Local {
+            keep(FuncId::new(i), &mut work);
+        }
+    }
+    if let Some(p) = m.decls.personality.or_else(|| m.decls.func_by_name("rust_eh_personality")) {
+        keep(p, &mut work);
+    }
+    for d in &m.decls.datas {
+        for r in &d.relocs {
+            if let Symbol::Func(g) = r.target {
+                keep(g, &mut work);
+            }
+        }
+    }
+    for (i, f) in m.bodies.iter().enumerate() {
+        if let Some(f) = f
+            && !inlined[i]
+        {
+            references(f, &mut work, &mut keep);
+        }
+    }
+    while let Some(i) = work.pop() {
+        if let Some(f) = &m.bodies[i] {
+            references(f, &mut work, &mut keep);
+        }
+    }
+    let dead: Vec<Function> = (0..m.bodies.len()).filter(|&i| inlined[i] && !live.contains(i)).filter_map(|i| m.bodies[i].take()).collect();
+    free_later(dead);
 }
 
 /// The bottom-up worker has finished inlining. Its early passes read the
@@ -5834,8 +5904,178 @@ block0(x: i32):
         assert!(!text.contains("call @describe_pair") && !text.contains("call @inform"), "{text}");
         assert!(text.contains("call @plain") && text.contains("call @spin"), "{text}");
         assert!(text.contains("iadd"), "{text}");
-        let plain = m.decls.func_by_name("plain").unwrap();
-        assert!(m.body(plain).is_some());
+        // The two that every call took are gone; the others stay.
+        let has_body = |name: &str| m.body(m.decls.func_by_name(name).unwrap()).is_some();
+        assert!(!has_body("describe_pair") && !has_body("inform"));
+        assert!(has_body("plain") && has_body("spin") && has_body("f"));
+    }
+
+    /// The bodies `O0` removes are those of the `alwaysinline` functions it
+    /// inlined that nothing references any more. One stays when another
+    /// object can name it, when its address is taken (in a body, in a data
+    /// object), when it is the personality routine, and when a call kept it
+    /// (here: the callee needs a target feature its caller lacks). No other
+    /// function goes, reached or not, and no data object.
+    #[test]
+    fn o0_removes_only_the_inlined_bodies_nothing_references() {
+        let src = r#"
+decl @describe(i32) import
+func @exported(i32) export alwaysinline {
+block0(x: i32):
+  call @describe(x)
+  return
+}
+func @in_body(i32) local alwaysinline {
+block0(x: i32):
+  call @describe(x)
+  return
+}
+func @in_data(i32) local alwaysinline {
+block0(x: i32):
+  call @describe(x)
+  return
+}
+func @from_kept(i32) local alwaysinline {
+block0(x: i32):
+  call @describe(x)
+  return
+}
+func @keeps_another(i32) local alwaysinline {
+block0(x: i32):
+  p = symbol_addr @from_kept
+  return
+}
+func @from_unreached(i32) local alwaysinline {
+block0(x: i32):
+  call @describe(x)
+  return
+}
+func @unreached(i32) local {
+block0(x: i32):
+  p = symbol_addr @from_unreached
+  call @leaf(x)
+  return
+}
+func @wide(i32) local alwaysinline target_features "avx2" {
+block0(x: i32):
+  call @describe(x)
+  return
+}
+func @pers(i32) local alwaysinline {
+block0(x: i32):
+  call @describe(x)
+  return
+}
+func @leaf(i32) local alwaysinline {
+block0(x: i32):
+  call @describe(x)
+  return
+}
+func @chain(i32) local alwaysinline {
+block0(x: i32):
+  call @leaf(x)
+  return
+}
+data @table local rodata align 8 zero 8 reloc 0 @in_data
+data @unused local rodata align 8 = "\01\00\00\00\00\00\00\00"
+func @f(i32) export {
+block0(x: i32):
+  call @exported(x)
+  call @in_body(x)
+  p = symbol_addr @in_body
+  call @in_data(x)
+  q = symbol_addr @keeps_another
+  call @wide(x)
+  call @pers(x)
+  call @chain(x)
+  return
+}
+personality @pers
+"#;
+        let mut m = parse_module(src).unwrap();
+        verify_module(&m).unwrap();
+        let f = m.decls.func_by_name("f").unwrap();
+        let before = m.clone();
+        assert!(inline_always(&mut m.clone()), "calls took bodies");
+        crate::optimize_module(&mut m, OptLevel::O0);
+        verify_module(&m).unwrap();
+        let text = forge_ir::print::function_to_string(m.body(f).unwrap(), Some(&m.decls));
+        // Every call but the one that needs `avx2` took its body.
+        assert_eq!(text.matches("call @describe(").count(), 5, "{text}");
+        assert_eq!(text.matches("call @").count() - text.matches("call @describe(").count(), 1, "{text}");
+        assert!(text.contains("call @wide("), "{text}");
+        let has_body = |name: &str| m.body(m.decls.func_by_name(name).unwrap()).is_some();
+        for kept in ["exported", "in_body", "in_data", "from_kept", "keeps_another", "from_unreached", "unreached", "wide", "pers", "f"] {
+            assert!(has_body(kept), "@{kept} lost its body");
+        }
+        // `leaf` went into `chain` and into `unreached`, `chain` into `f`.
+        assert!(!has_body("leaf") && !has_body("chain"));
+        assert_eq!(m.decls.datas.len(), before.decls.datas.len());
+        assert!(m.decls.data_by_name("unused").is_some());
+        // Nothing but the bodies changed hands: same declarations.
+        assert_eq!(m.decls.funcs.len(), before.decls.funcs.len());
+        for (a, b) in m.decls.funcs.iter().zip(&before.decls.funcs) {
+            assert_eq!((&a.name, a.linkage, a.inline), (&b.name, b.linkage, b.inline));
+        }
+    }
+
+    /// Without a call to inline, `O0` leaves the module as it is: an
+    /// `alwaysinline` function nothing calls keeps its body.
+    #[test]
+    fn o0_without_an_inlined_call_removes_nothing() {
+        let src = r#"
+func @lonely(i32) -> i32 local alwaysinline {
+block0(x: i32):
+  return x
+}
+func @f(i32) -> i32 export {
+block0(x: i32):
+  return x
+}
+"#;
+        let mut m = parse_module(src).unwrap();
+        let before = forge_ir::print::module_to_string(&m);
+        assert!(!inline_always(&mut m.clone()), "no call took a body");
+        crate::optimize_module(&mut m, OptLevel::O0);
+        assert_eq!(forge_ir::print::module_to_string(&m), before);
+    }
+
+    /// What `O0` computes does not change: the callers run their copies.
+    #[test]
+    fn o0_inlined_callers_compute_the_same_without_the_removed_bodies() {
+        let src = r#"
+func @twice(i64) -> i64 local alwaysinline {
+block0(x: i64):
+  y = iadd x, x
+  return y
+}
+func @plus_twice(i64, i64) -> i64 local alwaysinline {
+block0(a: i64, b: i64):
+  t = call @twice(b)
+  r = iadd a, t
+  return r
+}
+func @f(i64, i64) -> i64 export {
+block0(a: i64, b: i64):
+  r = call @plus_twice(a, b)
+  s = call @twice(r)
+  return s
+}
+"#;
+        let before = parse_module(src).unwrap();
+        let mut after = before.clone();
+        crate::optimize_module(&mut after, OptLevel::O0);
+        verify_module(&after).unwrap();
+        let f = after.decls.func_by_name("f").unwrap();
+        assert!(after.body(after.decls.func_by_name("twice").unwrap()).is_none());
+        assert!(after.body(after.decls.func_by_name("plus_twice").unwrap()).is_none());
+        for (a, b) in [(1, 2), (-7, 40), (i64::MAX, 3)] {
+            let args = [Val::i64(a), Val::i64(b)];
+            assert_eq!(
+                run_outcome(&after, f, &args, 100).result.unwrap(),
+                run_outcome(&before, f, &args, 100).result.unwrap()
+            );
+        }
     }
 
     /// `-Copt-level=z` copies a body of a few instructions that `-O2` takes
