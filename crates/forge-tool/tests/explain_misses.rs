@@ -55,6 +55,9 @@ impl Sandbox {
         // `FORGE_STORE_INCREMENTAL=1` session is stored (as in
         // `relocatable_workspace.rs`).
         cmd.env_remove("CI");
+        // Rustflags of the user's Cargo config would be in every build but
+        // those that set `RUSTFLAGS`, and then explain a miss too.
+        cmd.env("RUSTFLAGS", "");
         cmd.args(args).current_dir(cwd);
         match std::env::var_os("FORGE_BACKEND") {
             Some(plugin) => drop(cmd.env("FORGE_BACKEND", plugin)),
