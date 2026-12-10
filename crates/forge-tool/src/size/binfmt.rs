@@ -208,6 +208,8 @@ fn elf_machine(m: u16) -> String {
 }
 
 fn elf(data: &[u8]) -> Result<Binary, String> {
+    // SHT_SYMTAB_SHNDX: the extended section indexes of a symbol table.
+    const SHT_SYMTAB_SHNDX: u32 = 18;
     let class = *data.get(4).ok_or("truncated ELF header")?;
     let be = match data.get(5) {
         Some(1) => false,
@@ -299,9 +301,10 @@ fn elf(data: &[u8]) -> Result<Binary, String> {
         sections.push(Section { name, size: h.size, kind });
     }
     // The full symbol table, or the dynamic one of a stripped file.
-    let symtab = headers.iter().find(|h| h.ty == 2).or_else(|| headers.iter().find(|h| h.ty == 11));
+    let symtab = headers.iter().position(|h| h.ty == 2).or_else(|| headers.iter().position(|h| h.ty == 11));
     let mut syms = Vec::new();
-    if let Some(st) = symtab {
+    if let Some(sti) = symtab {
+        let st = &headers[sti];
         let strtab = table_of(st.link as u64);
         let min = if is64 { 24 } else { 16 };
         let ent = if st.entsize != 0 { st.entsize } else { min };
@@ -309,16 +312,36 @@ fn elf(data: &[u8]) -> Result<Binary, String> {
             return Err("ELF: bad symbol size".into());
         }
         let table = r.sub(st.offset, st.size)?;
+        // SHN_XINDEX: a symbol whose section index is 0xffff has the real one,
+        // a u32 per symbol in symbol order, in the SHT_SYMTAB_SHNDX section
+        // linked to this table (`.symtab_shndx` or `.dynsym_shndx`). Without
+        // it (or past its end) such a symbol names no section we can place
+        // it in, and is dropped.
+        let xindex = headers
+            .iter()
+            .find(|h| h.ty == SHT_SYMTAB_SHNDX && h.link as usize == sti)
+            .and_then(|x| r.sub(x.offset, x.size).ok());
         for i in 1..st.size / ent {
             let e = table.sub(mul(i, ent)?, ent)?;
             let (name, info, shndx, value, size) = if is64 {
-                (e.u32(0)?, e.u8(4)?, e.u16(6)?, e.u64(8)?, e.u64(16)?)
+                (e.u32(0)?, e.u8(4)?, e.u16(6)? as u64, e.u64(8)?, e.u64(16)?)
             } else {
-                (e.u32(0)?, e.u8(12)?, e.u16(14)?, e.u32(4)? as u64, e.u32(8)? as u64)
+                (e.u32(0)?, e.u8(12)?, e.u16(14)? as u64, e.u32(4)? as u64, e.u32(8)? as u64)
             };
+            let shndx = match shndx {
+                0xffff => match xindex.and_then(|x| x.u32(mul(i, 4).ok()?).ok()) {
+                    Some(n) => u64::from(n),
+                    None => continue,
+                },
+                n => n,
+            };
+            // Undefined, or absolute, common or processor-specific.
+            if shndx == 0 || shndx >= 0xff00 {
+                continue;
+            }
             let ty = info & 0xf;
             // Functions, objects and TLS objects defined in a section.
-            if !matches!(ty, 1 | 2 | 6) || shndx == 0 || shndx >= 0xff00 {
+            if !matches!(ty, 1 | 2 | 6) {
                 continue;
             }
             let Some(&sec) = map.get(shndx as usize).filter(|&&s| s != usize::MAX) else { continue };
