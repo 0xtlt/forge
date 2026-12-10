@@ -218,6 +218,11 @@ jobs:
           PLUGIN: ${{ github.workspace }}/target-plugin/release/${{ matrix.plugin }}
         run: tests/run_wasm_threads.sh
 
+      - name: tests/run_wasm_relaxed_simd.sh
+        env:
+          PLUGIN: ${{ github.workspace }}/target-plugin/release/${{ matrix.plugin }}
+        run: tests/run_wasm_relaxed_simd.sh
+
       - name: Cache Binaryen 129 wasm-opt
         id: cache-binaryen
         if: matrix.target == 'x86_64-unknown-linux-gnu'

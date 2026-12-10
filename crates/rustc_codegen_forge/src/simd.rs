@@ -214,6 +214,91 @@ fn wasm_memory_index<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, op: &Operand<'tcx>
     }
 }
 
+/// The `__forge_wasm_*` import (`forge_ir::wasm_intrinsic`) of an LLVM
+/// relaxed SIMD intrinsic (`llvm.wasm.relaxed.*`, the `link_name`s of
+/// `core::arch::wasm32`'s `*_relaxed_*` functions): the wasm backend emits
+/// the instruction in place of calls to it, with the operands in the order
+/// of the LLVM intrinsic's.
+pub(crate) fn wasm_relaxed_simd_import(llvm_name: &str) -> Option<&'static str> {
+    Some(match llvm_name.strip_prefix("llvm.wasm.relaxed.")? {
+        "swizzle" => "__forge_wasm_relaxed_swizzle",
+        "trunc.signed" => "__forge_wasm_relaxed_trunc_f32x4_s",
+        "trunc.unsigned" => "__forge_wasm_relaxed_trunc_f32x4_u",
+        "trunc.signed.zero" => "__forge_wasm_relaxed_trunc_f64x2_s_zero",
+        "trunc.unsigned.zero" => "__forge_wasm_relaxed_trunc_f64x2_u_zero",
+        "madd.v4f32" => "__forge_wasm_relaxed_madd_f32x4",
+        "nmadd.v4f32" => "__forge_wasm_relaxed_nmadd_f32x4",
+        "madd.v2f64" => "__forge_wasm_relaxed_madd_f64x2",
+        "nmadd.v2f64" => "__forge_wasm_relaxed_nmadd_f64x2",
+        "laneselect.v16i8" => "__forge_wasm_relaxed_laneselect_i8x16",
+        "laneselect.v8i16" => "__forge_wasm_relaxed_laneselect_i16x8",
+        "laneselect.v4i32" => "__forge_wasm_relaxed_laneselect_i32x4",
+        "laneselect.v2i64" => "__forge_wasm_relaxed_laneselect_i64x2",
+        "min.v4f32" => "__forge_wasm_relaxed_min_f32x4",
+        "max.v4f32" => "__forge_wasm_relaxed_max_f32x4",
+        "min.v2f64" => "__forge_wasm_relaxed_min_f64x2",
+        "max.v2f64" => "__forge_wasm_relaxed_max_f64x2",
+        "q15mulr.signed" => "__forge_wasm_relaxed_q15mulr_s",
+        "dot.i8x16.i7x16.signed" => "__forge_wasm_relaxed_dot_i8x16_i7x16_s",
+        "dot.i8x16.i7x16.add.signed" => "__forge_wasm_relaxed_dot_i8x16_i7x16_add_s",
+        _ => return None,
+    })
+}
+
+#[cfg(test)]
+#[test]
+fn wasm_relaxed_simd_imports_are_the_registered_instructions() {
+    use forge_ir::wasm_intrinsic::{WasmIntrinsicKind, lookup};
+
+    // Every `llvm.wasm.relaxed.*` of `core::arch::wasm32`, with the opcode
+    // (`0xFD` prefix) and the number of operands of its instruction.
+    let table = [
+        ("llvm.wasm.relaxed.swizzle", 0x100, 2),
+        ("llvm.wasm.relaxed.trunc.signed", 0x101, 1),
+        ("llvm.wasm.relaxed.trunc.unsigned", 0x102, 1),
+        ("llvm.wasm.relaxed.trunc.signed.zero", 0x103, 1),
+        ("llvm.wasm.relaxed.trunc.unsigned.zero", 0x104, 1),
+        ("llvm.wasm.relaxed.madd.v4f32", 0x105, 3),
+        ("llvm.wasm.relaxed.nmadd.v4f32", 0x106, 3),
+        ("llvm.wasm.relaxed.madd.v2f64", 0x107, 3),
+        ("llvm.wasm.relaxed.nmadd.v2f64", 0x108, 3),
+        ("llvm.wasm.relaxed.laneselect.v16i8", 0x109, 3),
+        ("llvm.wasm.relaxed.laneselect.v8i16", 0x10A, 3),
+        ("llvm.wasm.relaxed.laneselect.v4i32", 0x10B, 3),
+        ("llvm.wasm.relaxed.laneselect.v2i64", 0x10C, 3),
+        ("llvm.wasm.relaxed.min.v4f32", 0x10D, 2),
+        ("llvm.wasm.relaxed.max.v4f32", 0x10E, 2),
+        ("llvm.wasm.relaxed.min.v2f64", 0x10F, 2),
+        ("llvm.wasm.relaxed.max.v2f64", 0x110, 2),
+        ("llvm.wasm.relaxed.q15mulr.signed", 0x111, 2),
+        ("llvm.wasm.relaxed.dot.i8x16.i7x16.signed", 0x112, 2),
+        ("llvm.wasm.relaxed.dot.i8x16.i7x16.add.signed", 0x113, 3),
+    ];
+    for (llvm, opcode, arity) in table {
+        let import = wasm_relaxed_simd_import(llvm).unwrap_or_else(|| panic!("`{llvm}` has no import"));
+        let intrinsic = lookup(import).unwrap_or_else(|| panic!("`{import}` is not registered"));
+        assert_eq!(intrinsic.kind, WasmIntrinsicKind::RelaxedSimd { opcode, arity }, "{llvm}");
+        assert!(intrinsic.pure, "{llvm}");
+    }
+    // The registry holds no relaxed SIMD instruction the frontend cannot name.
+    let registered = forge_ir::wasm_intrinsic::WASM_INTRINSICS
+        .iter()
+        .filter(|i| matches!(i.kind, WasmIntrinsicKind::RelaxedSimd { .. }))
+        .count();
+    assert_eq!(registered, table.len());
+    for other in [
+        "llvm.wasm.relaxed.madd",
+        "llvm.wasm.relaxed.madd.v8f32",
+        "llvm.wasm.relaxed.laneselect.v4f32",
+        "llvm.wasm.relaxed.",
+        "llvm.wasm.swizzle",
+        "llvm.wasm.memory.size.i32",
+        "relaxed.swizzle",
+    ] {
+        assert_eq!(wasm_relaxed_simd_import(other), None, "{other}");
+    }
+}
+
 /// A SIMD type that maps onto (the low half of) one `v128` register.
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct VecTy {
@@ -472,6 +557,14 @@ fn wasm_simd_enabled(fx: &FunctionCx<'_, '_, '_>) -> bool {
     !is_wasm32(fx)
         || fx.mcx.module.decls.wasm_simd()
         || fx.tcx.asm_target_features(fx.instance.def_id()).iter().any(|f| f.as_str() == "simd128")
+}
+
+/// Whether the function may use relaxed SIMD: the crate's target features
+/// (`-Ctarget-feature=+relaxed-simd`, `-Ctarget-cpu=bleeding-edge`) or its
+/// own `#[target_feature(enable = "relaxed-simd")]`.
+fn wasm_relaxed_simd_enabled(fx: &FunctionCx<'_, '_, '_>) -> bool {
+    fx.mcx.module.decls.wasm_features.contains(forge_ir::WasmFeatures::RELAXED_SIMD)
+        || fx.tcx.asm_target_features(fx.instance.def_id()).iter().any(|f| f.as_str() == "relaxed-simd")
 }
 
 fn wasm_supports_vbinary(op: BinaryOp, shape: VecShape) -> bool {
@@ -4120,6 +4213,40 @@ pub(crate) fn codegen_llvm_intrinsic_call<'tcx>(
         fx.mcx.module.decls.funcs[id.index()].nounwind = false;
         fx.bcx.call(id, &values, &[]);
         crate::base::invoke_after_call(fx, true);
+        return;
+    }
+    // `core::arch::wasm32`'s relaxed SIMD (`f32x4_relaxed_madd`, ...): each
+    // intrinsic is one instruction of whole `v128`s, which the wasm backend
+    // emits in place of the import, operands in the order of the call. Its
+    // result is the engine's where the specification leaves a choice, so
+    // it is an opaque value here: nothing is folded or emulated.
+    if fx.tcx.sess.target.arch == rustc_target::spec::Arch::Wasm32
+        && let Some(lib) = wasm_relaxed_simd_import(name)
+    {
+        // LLVM cannot select the instruction without the feature either.
+        if !wasm_relaxed_simd_enabled(fx) {
+            fx.tcx.dcx().span_fatal(span, format!("`{name}` requires the `relaxed-simd` target feature"));
+        }
+        let arity = match forge_ir::wasm_intrinsic::lookup(lib).map(|i| i.kind) {
+            Some(forge_ir::wasm_intrinsic::WasmIntrinsicKind::RelaxedSimd { arity, .. }) => usize::from(arity),
+            _ => crate::place::bug(format_args!("`{lib}` is not a relaxed SIMD instruction")),
+        };
+        let whole = |fx: &FunctionCx<'_, '_, 'tcx>, ty: Ty<'tcx>| vec_ty(fx, ty).filter(|vt| vt.bytes == 16);
+        let operands: Option<Vec<VecTy>> =
+            args.iter().map(|a| whole(fx, fx.monomorphize(a.node.ty(fx.mir, fx.tcx)))).collect();
+        let (Some(operands), Some(rt)) = (operands.filter(|o| o.len() == arity), whole(fx, ret.layout().ty)) else {
+            fx.tcx.dcx().span_fatal(span, format!("`{name}` takes {arity} 128-bit vectors and returns one"));
+        };
+        let values: Vec<Value> = operands
+            .iter()
+            .enumerate()
+            .map(|(i, &vt)| {
+                let x = op(fx, i);
+                load_v(fx, x, vt)
+            })
+            .collect();
+        let r = fx.lib_call(lib, &vec![Type::V128; arity], &[Type::V128], &values)[0];
+        store_v(fx, ret, r, rt);
         return;
     }
     // x86: spin-loop hint and fences.

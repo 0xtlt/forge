@@ -2845,6 +2845,208 @@ block0(d: i32):
     "#);
 }
 
+/// The relaxed SIMD pseudo-ops (`__forge_wasm_<name>`): the instruction of
+/// each, its encoding spelled out and its number of `v128` operands.
+const RELAXED_SIMD: [(&str, u32, [u8; 3], usize); 20] = {
+    use crate::encode::op;
+    [
+        ("relaxed_swizzle", op::FD_I8X16_RELAXED_SWIZZLE, [0xFD, 0x80, 0x02], 2),
+        ("relaxed_trunc_f32x4_s", op::FD_I32X4_RELAXED_TRUNC_F32X4_S, [0xFD, 0x81, 0x02], 1),
+        ("relaxed_trunc_f32x4_u", op::FD_I32X4_RELAXED_TRUNC_F32X4_U, [0xFD, 0x82, 0x02], 1),
+        ("relaxed_trunc_f64x2_s_zero", op::FD_I32X4_RELAXED_TRUNC_F64X2_S_ZERO, [0xFD, 0x83, 0x02], 1),
+        ("relaxed_trunc_f64x2_u_zero", op::FD_I32X4_RELAXED_TRUNC_F64X2_U_ZERO, [0xFD, 0x84, 0x02], 1),
+        ("relaxed_madd_f32x4", op::FD_F32X4_RELAXED_MADD, [0xFD, 0x85, 0x02], 3),
+        ("relaxed_nmadd_f32x4", op::FD_F32X4_RELAXED_NMADD, [0xFD, 0x86, 0x02], 3),
+        ("relaxed_madd_f64x2", op::FD_F64X2_RELAXED_MADD, [0xFD, 0x87, 0x02], 3),
+        ("relaxed_nmadd_f64x2", op::FD_F64X2_RELAXED_NMADD, [0xFD, 0x88, 0x02], 3),
+        ("relaxed_laneselect_i8x16", op::FD_I8X16_RELAXED_LANESELECT, [0xFD, 0x89, 0x02], 3),
+        ("relaxed_laneselect_i16x8", op::FD_I16X8_RELAXED_LANESELECT, [0xFD, 0x8A, 0x02], 3),
+        ("relaxed_laneselect_i32x4", op::FD_I32X4_RELAXED_LANESELECT, [0xFD, 0x8B, 0x02], 3),
+        ("relaxed_laneselect_i64x2", op::FD_I64X2_RELAXED_LANESELECT, [0xFD, 0x8C, 0x02], 3),
+        ("relaxed_min_f32x4", op::FD_F32X4_RELAXED_MIN, [0xFD, 0x8D, 0x02], 2),
+        ("relaxed_max_f32x4", op::FD_F32X4_RELAXED_MAX, [0xFD, 0x8E, 0x02], 2),
+        ("relaxed_min_f64x2", op::FD_F64X2_RELAXED_MIN, [0xFD, 0x8F, 0x02], 2),
+        ("relaxed_max_f64x2", op::FD_F64X2_RELAXED_MAX, [0xFD, 0x90, 0x02], 2),
+        ("relaxed_q15mulr_s", op::FD_I16X8_RELAXED_Q15MULR_S, [0xFD, 0x91, 0x02], 2),
+        ("relaxed_dot_i8x16_i7x16_s", op::FD_I16X8_RELAXED_DOT_I8X16_I7X16_S, [0xFD, 0x92, 0x02], 2),
+        ("relaxed_dot_i8x16_i7x16_add_s", op::FD_I32X4_RELAXED_DOT_I8X16_I7X16_ADD_S, [0xFD, 0x93, 0x02], 3),
+    ]
+};
+
+#[test]
+fn relaxed_simd_imports_are_the_instructions() {
+    use forge_codegen::UnwindInfo;
+    use forge_ir::WasmFeatures;
+    use forge_ir::wasm_intrinsic::{WASM_INTRINSIC_PREFIX, WASM_INTRINSICS, WasmIntrinsicKind, lookup};
+
+    // Every relaxed SIMD pseudo-op of the registry is in the table.
+    let registered = WASM_INTRINSICS.iter().filter(|i| matches!(i.kind, WasmIntrinsicKind::RelaxedSimd { .. })).count();
+    assert_eq!(registered, RELAXED_SIMD.len());
+
+    let triple = Triple::parse("wasm32-unknown-unknown").unwrap();
+    for (i, (name, opcode, bytes, arity)) in RELAXED_SIMD.into_iter().enumerate() {
+        // The registry, the opcode constant and the bytes agree: opcode
+        // `0x100 + i`, a two-byte ULEB after the `0xFD` prefix.
+        let symbol = format!("{WASM_INTRINSIC_PREFIX}{name}");
+        assert_eq!(opcode, 0x100 + i as u32, "{name}");
+        assert_eq!(lookup(&symbol).unwrap().kind, WasmIntrinsicKind::RelaxedSimd { opcode, arity: arity as u8 }, "{name}");
+        let mut encoded = vec![0xFD];
+        uleb32(&mut encoded, opcode);
+        assert_eq!(encoded, bytes, "{name}");
+
+        let tys = vec!["v128"; arity].join(", ");
+        let params: Vec<String> = (0..arity).map(|k| format!("a{k}: v128")).collect();
+        let args: Vec<String> = (0..arity).map(|k| format!("a{k}")).collect();
+        let ir = format!(
+            "ptr32\ndecl @{symbol}({tys}) -> v128 import\nfunc @f({tys}) -> v128 export {{\nblock0({}):\n  r = call @{symbol}({})\n  return r\n}}\n",
+            params.join(", "),
+            args.join(", "),
+        );
+        let m = forge_ir::parse::parse_module(&ir).unwrap();
+        forge_ir::verify::verify_module(&m).unwrap();
+        let id = m.decls.func_by_name("f").unwrap();
+        let cf = crate::lower::compile_function(&m.decls, m.body(id).unwrap()).unwrap();
+
+        // No local and no call: the operands in order, the instruction, `end`.
+        let mut expected = vec![0x00];
+        for k in 0..arity {
+            expected.extend([0x20, k as u8]);
+        }
+        expected.extend(bytes);
+        expected.push(0x0B);
+        assert_eq!(cf.code, expected, "{name}");
+        assert!(cf.relocs.is_empty(), "{name}");
+
+        // The function reports `relaxed-simd` and the `simd128` it implies,
+        // and the object declares both.
+        let UnwindInfo::Wasm { features_used, .. } = cf.unwind else { panic!("not a wasm function") };
+        assert_eq!(features_used, (WasmFeatures::SIMD128 | WasmFeatures::RELAXED_SIMD).bits(), "{name}");
+        let obj = object::write(&triple, &m.decls, &[(id, cf)], None).unwrap();
+        let parsed = validate_wasm_object(&obj);
+        for feature in ["+simd128", "+relaxed-simd"] {
+            assert_eq!(parsed.features.iter().filter(|f| *f == feature).count(), 1, "{name}: {feature}");
+        }
+        assert!(parsed.code_relocs.is_empty(), "{name}");
+        assert!(!contains(&obj, symbol.as_bytes()), "{name}: the pseudo-op is not an import of the object");
+    }
+}
+
+#[test]
+fn relaxed_simd_operands_keep_their_order_and_shape() {
+    use forge_codegen::UnwindInfo;
+    use forge_ir::WasmFeatures;
+
+    // `madd(c, a, b)`: `local.get 2; local.get 0; local.get 1;
+    // f32x4.relaxed_madd`, then an ordinary SIMD128 instruction on the result.
+    let cf = lowered(
+        "decl @__forge_wasm_relaxed_madd_f32x4(v128, v128, v128) -> v128 import\n\
+         func @f(v128, v128, v128) -> v128 export {\nblock0(a: v128, b: v128, c: v128):\n  \
+         m = call @__forge_wasm_relaxed_madd_f32x4(c, a, b)\n  r = vbxor.i8x16 m, a\n  return r\n}\n",
+    );
+    assert!(contains(&cf.code, &[0x20, 0x02, 0x20, 0x00, 0x20, 0x01, 0xFD, 0x85, 0x02]), "{:02x?}", cf.code);
+    let UnwindInfo::Wasm { features_used, .. } = cf.unwind else { panic!("not a wasm function") };
+    assert_eq!(features_used, (WasmFeatures::SIMD128 | WasmFeatures::RELAXED_SIMD).bits());
+
+    // SIMD128 code without a relaxed instruction does not report the feature.
+    let plain = lowered("func @f(v128, v128) -> v128 export {\nblock0(a: v128, b: v128):\n  r = vbxor.i8x16 a, b\n  return r\n}\n");
+    let UnwindInfo::Wasm { features_used, .. } = plain.unwind else { panic!("not a wasm function") };
+    assert_eq!(features_used, WasmFeatures::SIMD128.bits());
+
+    // A declaration that is not the instruction's `(v128, ...) -> v128`
+    // is an error, not an invalid module.
+    for decl in [
+        "decl @__forge_wasm_relaxed_madd_f32x4(v128, v128) -> v128 import\nfunc @f(v128, v128) -> v128 export {\nblock0(a: v128, b: v128):\n  r = call @__forge_wasm_relaxed_madd_f32x4(a, b)\n  return r\n}\n",
+        "decl @__forge_wasm_relaxed_trunc_f32x4_s(i64) -> v128 import\nfunc @f(i64) -> v128 export {\nblock0(a: i64):\n  r = call @__forge_wasm_relaxed_trunc_f32x4_s(a)\n  return r\n}\n",
+        "decl @__forge_wasm_relaxed_trunc_f32x4_s(v128) -> i64 import\nfunc @f(v128) -> i64 export {\nblock0(a: v128):\n  r = call @__forge_wasm_relaxed_trunc_f32x4_s(a)\n  return r\n}\n",
+        "decl @__forge_wasm_relaxed_trunc_f32x4_s(v128) import\nfunc @f(v128) export {\nblock0(a: v128):\n  call @__forge_wasm_relaxed_trunc_f32x4_s(a)\n  return\n}\n",
+    ] {
+        let m = forge_ir::parse::parse_module(&format!("ptr32\n{decl}")).unwrap();
+        forge_ir::verify::verify_module(&m).unwrap();
+        let err = crate::lower::compile_function(&m.decls, m.bodies.iter().flatten().next().unwrap()).unwrap_err();
+        assert!(err.to_string().contains("relaxed SIMD instruction 0xFD 0x10"), "{err}");
+    }
+}
+
+/// Every relaxed SIMD instruction executed on inputs for which the
+/// specification leaves engines no choice (indices below 16, in-range
+/// conversions, exact products and sums, no NaN and no signed zero, whole
+/// lane masks, 7-bit second dot operands).
+#[test]
+fn runtime_relaxed_simd() {
+    use std::fmt::Write;
+
+    // One export per instruction: operands at `p`, `p+16`, `p+32`, result
+    // at `p+48`.
+    let mut ir = String::new();
+    for (name, _, _, arity) in RELAXED_SIMD {
+        let tys = vec!["v128"; arity].join(", ");
+        writeln!(ir, "decl @__forge_wasm_{name}({tys}) -> v128 import").unwrap();
+        writeln!(ir, "func @{name}(i32) export {{\nblock0(p: i32):").unwrap();
+        for k in 0..arity {
+            writeln!(ir, "  a{k} = load.v128 p+{}", 16 * k).unwrap();
+        }
+        let args: Vec<String> = (0..arity).map(|k| format!("a{k}")).collect();
+        writeln!(ir, "  r = call @__forge_wasm_{name}({})\n  store r, p+48\n  return\n}}", args.join(", ")).unwrap();
+    }
+    run_in_node("relaxed-simd", &ir, r#"
+        const P = 1024 * 40;
+        const bytes = new Uint8Array(e.memory.buffer);
+        const call = (name, ...operands) => {
+            operands.forEach((o, k) => bytes.set(new Uint8Array(o.buffer), P + 16 * k));
+            e[name](P);
+            return bytes.slice(P + 48, P + 64).buffer;
+        };
+        const check = (name, operands, expected) =>
+            assert.deepEqual(new expected.constructor(call(name, ...operands)), expected, name);
+        const i8 = (...v) => Int8Array.from(v), i16 = (...v) => Int16Array.from(v), i32 = (...v) => Int32Array.from(v);
+        const u32 = (...v) => Uint32Array.from(v), i64 = (...v) => BigInt64Array.from(v);
+        const f32 = (...v) => Float32Array.from(v), f64 = (...v) => Float64Array.from(v);
+
+        const a8 = i8(16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31);
+        const s8 = i8(3, 1, 4, 1, 5, 9, 2, 6, 5, 3, 5, 8, 9, 7, 9, 15);
+        check("relaxed_swizzle", [a8, s8], s8.map(k => a8[k]));
+
+        check("relaxed_trunc_f32x4_s", [f32(-1.5, 2.75, -100000.5, 16777216)], i32(-1, 2, -100000, 16777216));
+        check("relaxed_trunc_f32x4_u", [f32(0.5, 1.99, 3000000000, 255.5)], u32(0, 1, 3000000000, 255));
+        check("relaxed_trunc_f64x2_s_zero", [f64(-123456.789, 2147483647)], i32(-123456, 2147483647, 0, 0));
+        check("relaxed_trunc_f64x2_u_zero", [f64(4000000000.75, 7.9)], u32(4000000000, 7, 0, 0));
+
+        // a * b + c and -(a * b) + c, exact whether fused or not.
+        const [fa, fb, fc] = [f32(1.5, -2, 0.25, 3), f32(4, 8, -16, 0.5), f32(0.125, 1, 2, -1)];
+        check("relaxed_madd_f32x4", [fa, fb, fc], f32(6.125, -15, -2, 0.5));
+        check("relaxed_nmadd_f32x4", [fa, fb, fc], f32(-5.875, 17, 6, -2.5));
+        const [da, db, dc] = [f64(1.5, -3), f64(2.25, 7), f64(10, 0.5)];
+        check("relaxed_madd_f64x2", [da, db, dc], f64(13.375, -20.5));
+        check("relaxed_nmadd_f64x2", [da, db, dc], f64(6.625, 21.5));
+
+        // (a, b, mask): a where the mask is set.
+        const b8 = a8.map(x => x + 100);
+        check("relaxed_laneselect_i8x16", [a8, b8, i8(-1, 0, 0, -1, -1, -1, 0, 0, 0, -1, 0, -1, -1, 0, -1, 0)],
+            i8(16, 117, 118, 19, 20, 21, 122, 123, 124, 25, 126, 27, 28, 129, 30, 131));
+        check("relaxed_laneselect_i16x8", [i16(1, 2, 3, 4, 5, 6, 7, 8), i16(-1, -2, -3, -4, -5, -6, -7, -8), i16(-1, 0, 0, -1, 0, -1, -1, 0)],
+            i16(1, -2, -3, 4, -5, 6, 7, -8));
+        check("relaxed_laneselect_i32x4", [i32(10, 20, 30, 40), i32(-10, -20, -30, -40), i32(0, -1, -1, 0)], i32(-10, 20, 30, -40));
+        check("relaxed_laneselect_i64x2", [i64(1n, 2n), i64(-1n, -2n), i64(0n, -1n)], i64(-1n, 2n));
+
+        const [ma, mb] = [f32(1, -2, 3.5, -0.5), f32(2, -3, 3.25, 0.5)];
+        check("relaxed_min_f32x4", [ma, mb], f32(1, -3, 3.25, -0.5));
+        check("relaxed_max_f32x4", [ma, mb], f32(2, -2, 3.5, 0.5));
+        check("relaxed_min_f64x2", [f64(1.5, -7), f64(-1.5, 9)], f64(-1.5, -7));
+        check("relaxed_max_f64x2", [f64(1.5, -7), f64(-1.5, 9)], f64(1.5, 9));
+
+        const [qa, qb] = [i16(16384, -16384, 32767, 1000, -32768, 12345, -1, 0), i16(16384, 8192, 32767, -2000, 32767, -23456, 1, 77)];
+        check("relaxed_q15mulr_s", [qa, qb], qa.map((x, k) => (x * qb[k] + 0x4000) >> 15));
+
+        // The second operand of a dot product holds 7-bit lanes.
+        const x8 = i8(-128, 127, -1, 5, 100, -100, 64, 3, 0, -7, 127, 127, -128, -128, 9, -9);
+        const y8 = i8(127, 127, 1, 0, 99, 98, 2, 126, 55, 11, 127, 126, 127, 1, 7, 8);
+        const pairs = Array.from({ length: 8 }, (_, k) => x8[2 * k] * y8[2 * k] + x8[2 * k + 1] * y8[2 * k + 1]);
+        check("relaxed_dot_i8x16_i7x16_s", [x8, y8], Int16Array.from(pairs));
+        const acc = i32(1000000, -1, 2147483647, -2147483648);
+        check("relaxed_dot_i8x16_i7x16_add_s", [x8, y8, acc], acc.map((c, k) => pairs[2 * k] + pairs[2 * k + 1] + c));
+    "#);
+}
+
 #[test]
 fn runtime_folded_addr_base_not_deferred_into_sibling_arm() {
     let ir = r#"

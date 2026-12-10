@@ -281,6 +281,11 @@ impl CodegenBackend for ForgeCodegenBackend {
                 if wasm_exception_handling_enabled(sess) {
                     features.push(Symbol::intern("exception-handling"));
                 }
+                // `cfg(target_feature = "relaxed-simd")`, and the module's
+                // `WasmFeatures::RELAXED_SIMD` (`base.rs`).
+                if wasm_relaxed_simd_enabled(sess) {
+                    features.push(Symbol::intern("relaxed-simd"));
+                }
                 features
             }
             _ => vec![],
@@ -1326,6 +1331,33 @@ fn wasm_tail_call_follows_the_target_cpu_and_the_last_feature_flag() {
     assert!(on("bleeding-edge", "-atomics"));
     assert!(!on("bleeding-edge", "-tail-call"));
     assert!(on("bleeding-edge", "-tail-call,+tail-call"));
+}
+
+/// Whether wasm32 code may use relaxed SIMD (the `0xFD 0x100..=0x113`
+/// instructions of `core::arch::wasm32`'s `*_relaxed_*` functions):
+/// `-Ctarget-feature=+relaxed-simd` or `-Ctarget-cpu=bleeding-edge`. Never
+/// without SIMD128 ([`wasm_simd_enabled`]), which it needs: `FORGE_WASM_SIMD=0`
+/// turns it off too.
+pub(crate) fn wasm_relaxed_simd_enabled(sess: &InitSession) -> bool {
+    let cpu = sess.opts.cg.target_cpu.as_deref().unwrap_or(sess.target.cpu.as_ref());
+    wasm_relaxed_simd_requested(cpu, sess.target.features.split(',').chain(sess.opts.cg.target_feature.split(',')))
+        && wasm_simd_enabled(sess)
+}
+
+/// What `-Ctarget-cpu` and the target features (the target's, then
+/// `-Ctarget-feature`'s) say of `relaxed-simd`: on with the `bleeding-edge`
+/// CPU, then the last of `+relaxed-simd`, `-relaxed-simd` and `-simd128`
+/// (turning SIMD128 off turns off what implies it) wins, as with LLVM.
+fn wasm_relaxed_simd_requested<'a>(cpu: &str, features: impl Iterator<Item = &'a str>) -> bool {
+    let mut on = cpu == "bleeding-edge";
+    for f in features {
+        match f.trim() {
+            "+relaxed-simd" => on = true,
+            "-relaxed-simd" | "-simd128" => on = false,
+            _ => {}
+        }
+    }
+    on
 }
 
 pub(crate) fn env_flag(name: &str) -> bool {
@@ -3619,6 +3651,35 @@ fn main() {
             let run = std::process::Command::new(&bin).output().unwrap();
             assert!(run.status.success(), "binary -O{opt} failed:\n{}", String::from_utf8_lossy(&run.stderr));
         }
+    }
+
+    #[test]
+    fn wasm_relaxed_simd_follows_the_cpu_and_the_last_feature_flag() {
+        let on = |cpu: &str, target: &str, cli: &str| super::wasm_relaxed_simd_requested(cpu, target.split(',').chain(cli.split(',')));
+        // Off by default, and with SIMD128 alone.
+        assert!(!on("generic", "", ""));
+        assert!(!on("generic", "", "+simd128"));
+        assert!(!on("mvp", "", ""));
+        assert!(!on("lime1", "+bulk-memory,+mutable-globals", "+simd128,+tail-call"));
+        // `+relaxed-simd`, in the target's features or on the command line.
+        assert!(on("generic", "", "+relaxed-simd"));
+        assert!(on("generic", "+relaxed-simd", ""));
+        assert!(on("generic", "", " +relaxed-simd "));
+        assert!(on("generic", "", "+simd128,+relaxed-simd"));
+        // The `bleeding-edge` CPU has it unless it is turned off.
+        assert!(on("bleeding-edge", "", ""));
+        assert!(on("bleeding-edge", "", "-atomics"));
+        assert!(!on("bleeding-edge", "", "-relaxed-simd"));
+        assert!(!on("bleeding-edge", "", "-simd128"));
+        // The last flag wins; without SIMD128 there is no relaxed SIMD.
+        assert!(!on("generic", "", "+relaxed-simd,-relaxed-simd"));
+        assert!(on("generic", "", "-relaxed-simd,+relaxed-simd"));
+        assert!(!on("generic", "", "+relaxed-simd,-simd128"));
+        assert!(on("generic", "", "-simd128,+relaxed-simd"));
+        assert!(!on("generic", "+relaxed-simd", "-relaxed-simd"));
+        assert!(on("generic", "+relaxed-simd", "+simd128"));
+        // Other spellings are other features.
+        assert!(!on("generic", "", "+relaxed_simd,+relaxed-simd128,relaxed-simd"));
     }
 
     #[test]
