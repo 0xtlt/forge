@@ -1278,6 +1278,31 @@ pub(crate) fn win64_compare_exchange_128(fx: &mut FunctionCx<'_, '_, '_>, ptr: V
     fx.lib_call(NAME, &[Type::PTR; 3], &[], &[ptr, expected, desired]);
 }
 
+/// `lock cmpxchg16b` for the System V ABI (Linux, macOS): `*ptr == *expected`
+/// stores `*desired`, and the observed pair goes back to `expected` on both
+/// paths, as in [`win64_compare_exchange_128`]. Rust reaches a 128-bit
+/// compare-exchange on x86-64 only through `core::arch::x86_64::cmpxchg16b`,
+/// whose caller guarantees the instruction (`target_feature(enable =
+/// "cmpxchg16b")`), as LLVM assumes when it emits it inline.
+pub(crate) fn sysv_compare_exchange_128(fx: &mut FunctionCx<'_, '_, '_>, ptr: Value, expected: Value, desired: Value) {
+    const NAME: &str = "__forge_sysv_cmpxchg16b";
+    if !fx.mcx.asm.iter().any(|(name, _)| name == NAME) {
+        let body = "\t.intel_syntax noprefix\n\t.cfi_startproc\n\tpush rbx\n\t.cfi_adjust_cfa_offset 8\n\t.cfi_offset rbx, -16\n\tmov r8, rdx\n\tmov rax, [rsi]\n\tmov rdx, [rsi + 8]\n\tmov rbx, [r8]\n\tmov rcx, [r8 + 8]\n\tlock cmpxchg16b [rdi]\n\tmov [rsi], rax\n\tmov [rsi + 8], rdx\n\tpop rbx\n\t.cfi_adjust_cfa_offset -8\n\t.cfi_restore rbx\n\tret\n\t.cfi_endproc\n\t.att_syntax prefix\n";
+        let text = if fx.tcx.sess.target.is_like_darwin {
+            let sym = format!("_{NAME}");
+            format!(
+                "\t.section __TEXT,__text,regular,pure_instructions\n\t.globl {sym}\n\t.private_extern {sym}\n\t.weak_definition {sym}\n\t.p2align 4\n{sym}:\n{body}"
+            )
+        } else {
+            format!(
+                "\t.section .text.{NAME},\"axG\",@progbits,{NAME},comdat\n\t.weak {NAME}\n\t.hidden {NAME}\n\t.type {NAME},@function\n\t.p2align 4\n{NAME}:\n{body}\t.size {NAME}, .-{NAME}\n"
+            )
+        };
+        fx.mcx.asm.push((NAME.into(), text));
+    }
+    fx.lib_call(NAME, &[Type::PTR; 3], &[], &[ptr, expected, desired]);
+}
+
 /// Conversion of contiguous half/float lanes. Extension needs baseline x86
 /// only; explicit F16C truncation uses packed chunks and a bounded scalar tail.
 fn f16_body(from_half: bool, lanes: u64, rounding: u8, win64: bool) -> String {

@@ -1154,6 +1154,43 @@ fn link_cgus(dcx: rustc_errors::DiagCtxtHandle<'_>, modules: Vec<(String, ForgeM
 }
 
 #[test]
+fn line_comments_go_but_strings_and_block_comments_stay() {
+    assert_eq!(strip_line_comments("mov r11, rax // copy\ncmp r11, 0x1000\n"), "mov r11, rax \ncmp r11, 0x1000\n");
+    assert_eq!(strip_line_comments("// whole line\nret"), "\nret");
+    assert_eq!(strip_line_comments(".ascii \"http://a\" // c"), ".ascii \"http://a\" ");
+    assert_eq!(strip_line_comments(".ascii \"q\\\"//\" // c"), ".ascii \"q\\\"//\" ");
+    assert_eq!(strip_line_comments("/* a // b */ nop // c\nnop"), "/* a // b */ nop \nnop");
+    assert_eq!(strip_line_comments("/* a\n// b */ nop"), "/* a\n// b */ nop");
+    assert_eq!(strip_line_comments("div rcx\n"), "div rcx\n");
+    // `#` comments are GNU as's own: nothing in them opens a block or a string.
+    assert_eq!(strip_line_comments("# /* glob path/*\nnop // c"), "# /* glob path/*\nnop ");
+    assert_eq!(strip_line_comments("# \"path\\\nnop // c"), "# \"path\\\nnop ");
+    // Character literals, closed or not (AT&T).
+    assert_eq!(strip_line_comments("mov al, '\"' // quote"), "mov al, '\"' ");
+    assert_eq!(strip_line_comments("mov $'\", %al // quote"), "mov $'\", %al ");
+    assert_eq!(strip_line_comments("mov $'a, %al // c"), "mov $'a, %al ");
+    assert_eq!(strip_line_comments("mov $'#, %al // c"), "mov $'#, %al ");
+    assert_eq!(strip_line_comments("mov al, '\\'' // c"), "mov al, '\\'' ");
+    // A string over several lines keeps what its later lines hold.
+    let multiline = ".ascii \"line1\nhttp://a\"\n.text // c\nmy_fn:";
+    assert_eq!(strip_line_comments(multiline), ".ascii \"line1\nhttp://a\"\n.text \nmy_fn:");
+    let multiline = ".ascii \"line1\n/* not a comment\"\nnop // c";
+    assert_eq!(strip_line_comments(multiline), ".ascii \"line1\n/* not a comment\"\nnop ");
+    // Text that ends inside a string or after a lone backslash stays whole.
+    assert_eq!(strip_line_comments(".ascii \"a//b"), ".ascii \"a//b");
+    assert_eq!(strip_line_comments(".ascii \"a\\"), ".ascii \"a\\");
+    assert_eq!(strip_line_comments("mov al, '"), "mov al, '");
+    assert_eq!(strip_line_comments("mov al, '\\"), "mov al, '\\");
+    assert_eq!(strip_line_comments("nop /* open // c"), "nop /* open // c");
+    // A lone `\r` ends a line, as in LLVM; `\r\n` stays as it is.
+    assert_eq!(strip_line_comments("nop // c\rnop"), "nop \nnop");
+    assert_eq!(strip_line_comments(".byte 1\r.byte 2"), ".byte 1\n.byte 2");
+    assert_eq!(strip_line_comments("# c\r.byte 2"), "# c\n.byte 2");
+    assert_eq!(strip_line_comments("nop // c\r\nnop"), "nop \r\nnop");
+    assert_eq!(strip_line_comments(".ascii \"a\rb\" /* \r */"), ".ascii \"a\rb\" /* \r */");
+}
+
+#[test]
 fn msvc_assembly_uses_a_targeted_clang_driver() {
     let triple = "x86_64-pc-windows-msvc";
     for (cc, program) in [(None, "clang"), (Some("custom-clang".into()), "custom-clang")] {
@@ -1501,6 +1538,7 @@ fn assemble_text(
         std::fs::write(&object, bytes).map_err(|e| format!("error writing assembly object file: {e}"))?;
         return Ok(Some(object));
     }
+    let text = for_system_assembler(triple, &text);
     let source = output_filenames.temp_path_ext_for_cgu("asm.s", name);
     std::fs::write(&source, text).map_err(|e| format!("error writing assembly file: {e}"))?;
     // Both errors start like a failure of Forge's own code generation, so
@@ -1517,6 +1555,81 @@ fn assemble_text(
     }
     let _ = std::fs::remove_file(&source);
     Ok(Some(object))
+}
+
+/// `text` as the system assembler for `triple` takes it: GNU `as` on x86
+/// Linux takes `#` comments, not the `//` that LLVM's integrated assembler
+/// also accepts and `asm!` templates use (compiler_builtins'
+/// `__rust_probestack`, built with `-Zbuild-std`).
+pub(crate) fn for_system_assembler(triple: &str, text: &str) -> String {
+    if triple.starts_with("x86_64-") && triple.contains("-linux-") {
+        strip_line_comments(text)
+    } else {
+        text.to_owned()
+    }
+}
+
+/// `text` without its `//` comments, which run to the end of the line. A
+/// `//` stays in a string (`.ascii "a//b"`, also over several lines), a `/* ... */` comment, a `#`
+/// comment, or after a character literal (`'"'`, AT&T's `$'"`). A lone `\r`
+/// outside strings and `/* */` becomes the line break LLVM takes it for.
+fn strip_line_comments(text: &str) -> String {
+    let c: Vec<char> = text.chars().collect();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    // The end of the line from `from`: LLVM also ends a statement, and a
+    // comment, at a lone `\r`, which GNU as takes for a space.
+    let eol = |from: usize| c[from..].iter().position(|&x| x == '\n' || x == '\r').map_or(c.len(), |n| from + n);
+    while i < c.len() {
+        match (c[i], c.get(i + 1).copied()) {
+            ('/', Some('/')) => i = eol(i),
+            ('\r', next) if next != Some('\n') => {
+                out.push('\n');
+                i += 1;
+            }
+            ('#', _) => {
+                let end = eol(i);
+                out.extend(&c[i..end]);
+                i = end;
+            }
+            ('/', Some('*')) => {
+                let end = (i + 2..c.len().saturating_sub(1)).find(|&k| c[k] == '*' && c[k + 1] == '/').map_or(c.len(), |k| k + 2);
+                out.extend(&c[i..end]);
+                i = end;
+            }
+            // A string may run over several lines, as both assemblers take.
+            ('"', _) => {
+                let mut k = i + 1;
+                while k < c.len() && c[k] != '"' {
+                    k += if c[k] == '\\' { 2 } else { 1 };
+                }
+                let end = (k + 1).min(c.len());
+                out.extend(&c[i..end]);
+                i = end;
+            }
+            // A character literal: `'`, one character (or an escape), and
+            // an optional closing `'`, which GNU as does not require.
+            ('\'', _) => {
+                let mut k = i + 1;
+                if c.get(k) == Some(&'\\') {
+                    k += 1;
+                }
+                if c.get(k).is_some_and(|&x| x != '\n') {
+                    k += 1;
+                }
+                if c.get(k) == Some(&'\'') {
+                    k += 1;
+                }
+                out.extend(&c[i..k]);
+                i = k;
+            }
+            (x, _) => {
+                out.push(x);
+                i += 1;
+            }
+        }
+    }
+    out
 }
 
 /// rustc publishes the regular object for --emit=obj. Put the assembly in

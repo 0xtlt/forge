@@ -5152,6 +5152,12 @@ const X86_KEPT: &[X86KeptFeature] = &[
     kept(1, 0, CpuidReg::Ecx, 0, Some("sse3"), X86ExposeGroup::Always),
     kept(1, 0, CpuidReg::Ecx, 1, Some("pclmulqdq"), X86ExposeGroup::Always),
     kept(1, 0, CpuidReg::Ecx, 9, Some("ssse3"), X86ExposeGroup::Always),
+    // CMPXCHG16B: a scalar instruction that crates reach through inline
+    // assembly (`portable-atomic`) or `core::arch::x86_64::cmpxchg16b`
+    // (`sysv_compare_exchange_128` / `win64_compare_exchange_128`), both of
+    // which Forge compiles. Hiding it turns lock-free 128-bit atomics into
+    // locks, and `AtomicU128::is_lock_free()` into `false`.
+    kept(1, 0, CpuidReg::Ecx, 13, Some("cmpxchg16b"), X86ExposeGroup::Always),
     kept(1, 0, CpuidReg::Ecx, 19, Some("sse4_1"), X86ExposeGroup::Always),
     kept(1, 0, CpuidReg::Ecx, 20, Some("sse4_2"), X86ExposeGroup::Always),
     kept(1, 0, CpuidReg::Ecx, 23, Some("popcnt"), X86ExposeGroup::Always),
@@ -5200,7 +5206,7 @@ const fn x86_cpuid_keep_mask_for(leaf: u32, subleaf: u32, reg: CpuidReg, expose:
 /// (see `codegen_x86_intrinsic_call`), while hiding wider/unimplemented
 /// features as a hypervisor masks them:
 ///
-/// * leaf 1: `ecx` keeps SSE3, PCLMULQDQ, SSSE3, FMA, SSE4.1, SSE4.2, POPCNT,
+/// * leaf 1: `ecx` keeps SSE3, PCLMULQDQ, SSSE3, FMA, CMPXCHG16B, SSE4.1, SSE4.2, POPCNT,
 ///   AES-NI, XSAVE, OSXSAVE, and AVX (F16C, RDRAND, ... remain hidden; `edx`,
 ///   the x86-64 baseline, is untouched);
 /// * leaf 7: subleaf 0 `ebx` keeps BMI1, AVX2, BMI2, and SHA-NI, and `ecx`
@@ -5208,16 +5214,26 @@ const fn x86_cpuid_keep_mask_for(leaf: u32, subleaf: u32, reg: CpuidReg, expose:
 ///   remain hidden);
 /// * leaf 0x8000_0001: `ecx` keeps LZCNT only.
 ///
+/// The scratch register that receives `ebx` may also be a named one, as in
+/// `portable-atomic`'s `mov r8, rbx; cpuid; xchg r8, rbx` with `out("r8")`:
+/// `code` (the template without whitespace, lowercased) must then be exactly
+/// that save, `cpuid`, restore sequence on the named register.
+///
 /// Returns false, having written nothing, for another operand shape.
-pub(crate) fn codegen_cpuid<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, operands: &[mir::InlineAsmOperand<'tcx>]) -> bool {
+pub(crate) fn codegen_cpuid<'tcx>(
+    fx: &mut FunctionCx<'_, '_, 'tcx>,
+    code: &str,
+    operands: &[mir::InlineAsmOperand<'tcx>],
+) -> bool {
     use mir::InlineAsmOperand as Op;
     use rustc_target::asm::{InlineAsmReg, InlineAsmRegOrRegClass, X86InlineAsmReg};
-    // Index of eax, ebx (the scratch register class operand), ecx, edx.
+    // Index of eax, ebx (the scratch register operand), ecx, edx.
     let index = |reg: &InlineAsmRegOrRegClass| match reg {
         InlineAsmRegOrRegClass::Reg(InlineAsmReg::X86(X86InlineAsmReg::ax)) => Some(0),
         InlineAsmRegOrRegClass::RegClass(_) => Some(1),
         InlineAsmRegOrRegClass::Reg(InlineAsmReg::X86(X86InlineAsmReg::cx)) => Some(2),
         InlineAsmRegOrRegClass::Reg(InlineAsmReg::X86(X86InlineAsmReg::dx)) => Some(3),
+        InlineAsmRegOrRegClass::Reg(InlineAsmReg::X86(r)) if cpuid_saves_rbx_in(code, r.name()) => Some(1),
         _ => None,
     };
     let mut ins: [Option<&Operand<'tcx>>; 4] = [None; 4];
@@ -5282,6 +5298,24 @@ pub(crate) fn codegen_cpuid<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, operands: &
         }
     }
     true
+}
+
+/// Is `code` (an inline `asm!` template without whitespace, lowercased)
+/// `cpuid` with `rbx` saved in the general-purpose register `reg` (its
+/// canonical name, `r8` or `si`) and restored after, so that `reg` ends up
+/// holding the `ebx` that `cpuid` wrote?
+fn cpuid_saves_rbx_in(code: &str, reg: &str) -> bool {
+    let r64 = match reg {
+        "si" => "rsi",
+        "di" => "rdi",
+        "r8" | "r9" | "r10" | "r11" | "r12" | "r13" | "r14" | "r15" => reg,
+        _ => return false,
+    };
+    let Some(rest) = code.strip_prefix("mov").and_then(|c| c.strip_prefix(r64)) else { return false };
+    let Some(rest) = rest.strip_prefix(",rbxcpuidxchg") else { return false };
+    let swapped = format!("{r64},rbx");
+    let swapped_back = format!("rbx,{r64}");
+    rest == swapped || rest == swapped_back
 }
 
 /// Inline `asm!("xgetbv", in("ecx") xcr, lateout("eax") lo, lateout("edx") hi)`:
@@ -8787,6 +8821,23 @@ mod x86_cpuid_tests {
     }
 
     #[test]
+    fn cpuid_save_rbx_templates_name_their_scratch_register() {
+        use super::cpuid_saves_rbx_in;
+        // `portable-atomic`'s detection.
+        assert!(cpuid_saves_rbx_in("movr8,rbxcpuidxchgr8,rbx", "r8"));
+        assert!(cpuid_saves_rbx_in("movrsi,rbxcpuidxchgrbx,rsi", "si"));
+        // Another register than the template's, or another sequence.
+        assert!(cpuid_saves_rbx_in("movrdi,rbxcpuidxchgrdi,rbx", "di"));
+        assert!(!cpuid_saves_rbx_in("movr8,rbxcpuidxchgr8,rbx", "r9"));
+        assert!(!cpuid_saves_rbx_in("movr8,rbxcpuidxchgr9,rbx", "r8"));
+        assert!(!cpuid_saves_rbx_in("movr8,rbxcpuidmovrbx,r8", "r8"));
+        assert!(!cpuid_saves_rbx_in("cpuid", "r8"));
+        assert!(!cpuid_saves_rbx_in("movr8,rbxcpuidxchgr8,rbxnop", "r8"));
+        // Not a 64-bit scratch register.
+        assert!(!cpuid_saves_rbx_in("moveax,rbxcpuidxchgeax,rbx", "ax"));
+    }
+
+    #[test]
     fn cpuid_masks_keep_phase2_and_hide_unsupported() {
         let all = [u32::MAX; 4];
         let def = X86Expose::DEFAULT;
@@ -8796,13 +8847,14 @@ mod x86_cpuid_tests {
         assert_eq!(mask_cpuid(0x8000_0002, 0, all, def), all);
 
         // Leaf 1: ecx keeps SSE3 (0), PCLMULQDQ (1), SSSE3 (9), FMA (12),
-        // SSE4.1 (19), SSE4.2 (20), POPCNT (23), AES-NI (25), XSAVE (26),
+        // CMPXCHG16B (13), SSE4.1 (19), SSE4.2 (20), POPCNT (23), AES-NI (25), XSAVE (26),
         // OSXSAVE (27), and AVX (28); edx untouched.
         let l1 = mask_cpuid(1, 0, all, def);
         let expected_l1_ecx = (1 << 0)
             | (1 << 1)
             | (1 << 9)
             | (1 << 12)
+            | (1 << 13)
             | (1 << 19)
             | (1 << 20)
             | (1 << 23)
