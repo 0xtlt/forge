@@ -372,7 +372,10 @@ pub(crate) fn write(
             size: 0,
             kind: SymbolKind::Data,
             scope: scope_of(d.linkage),
-            weak: false,
+            // A weak definition in a COMDAT is a weak external whose default
+            // symbol holds the data (object writes both): a strong definition
+            // in another object must override it, not collide with it.
+            weak: own && d.linkage == Linkage::Weak,
             section: SymbolSection::Undefined,
             flags: SymbolFlags::None,
         });
@@ -2115,5 +2118,28 @@ block0(v0: i64):
         let hot_sym = obj.symbol_by_name("hot_fn").unwrap();
         let hot_sec = obj.section_by_index(hot_sym.section_index().unwrap()).unwrap();
         assert_eq!(hot_sec.name().unwrap(), ".text");
+    }
+
+    #[test]
+    fn weak_data_in_a_comdat_stays_weak() {
+        let mut m = forge_ir::Module::new();
+        let weak = m.declare_data("weak_data", Linkage::Weak, DataKind::Writable);
+        m.decls.define_data(weak, 4, 1u32.to_le_bytes().to_vec(), Vec::new());
+        let strong = m.declare_data("strong_data", Linkage::Export, DataKind::Writable);
+        m.decls.define_data(strong, 4, 2u32.to_le_bytes().to_vec(), Vec::new());
+        let target = Triple::parse("x86_64-pc-windows-msvc").unwrap();
+        let bytes = write(&target, &m.decls, &[], &ObjectOptions::default()).unwrap();
+        let obj = object::File::parse(&*bytes).unwrap();
+        // The weak definition keeps its COMDAT, but its symbol is a weak
+        // external whose default holds the data: a strong definition in
+        // another object overrides it instead of being a duplicate.
+        let sym = obj.symbol_by_name("weak_data").unwrap();
+        assert!(sym.is_weak(), "a weak definition in a COMDAT must stay a weak external");
+        let default = obj.symbols().find(|s| s.name().unwrap_or("").starts_with(".weak.weak_data")).unwrap();
+        assert!(!default.is_weak() && default.section_index().is_some(), "the default symbol holds the definition");
+        let section = obj.section_by_index(default.section_index().unwrap()).unwrap();
+        let object::SectionFlags::Coff { characteristics } = section.flags() else { panic!() };
+        assert_ne!(characteristics & pe::IMAGE_SCN_LNK_COMDAT, 0, "the data keeps its discardable COMDAT");
+        assert!(!obj.symbol_by_name("strong_data").unwrap().is_weak());
     }
 }
