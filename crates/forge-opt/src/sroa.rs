@@ -904,15 +904,20 @@ fn coalesce_v256_copies(f: &mut Function, an: &Analysis) -> bool {
         src_inst_off: i32,
         dst_addr: Value,
         dst_inst_off: i32,
+        can_copy_src: bool,
+        v256_origin: Option<(Value, i64)>,
+    }
+
+    enum PlanSrc {
+        Direct(Value),
+        Copy { src_addr: Value, src_off: i32, load_flags: MemFlags },
     }
 
     struct Plan {
         store_first: usize,
         store_last: usize,
         store_positions: SmallVec<[usize; 8]>,
-        src_addr: Value,
-        src_off: i32,
-        load_flags: MemFlags,
+        src: PlanSrc,
         dst_addr: Value,
         dst_off: i32,
         store_flags: MemFlags,
@@ -931,13 +936,78 @@ fn coalesce_v256_copies(f: &mut Function, an: &Analysis) -> bool {
             && su.accesses.iter().all(|a| !a.store || a.block == entry)
     };
     let mut load_pos_of: Vec<(Block, usize)> = vec![(Block::INVALID, 0); f.insts.len()];
+    // For each narrow load (`4`/`8`/`16` bytes), if its address lies inside a
+    // live non-volatile `store.v256` / `load.v256` at the load's position in
+    // its block, record `(v256_value, byte_offset_within_v256)`. Because the
+    // `V256` value dominates the load which dominates any store consuming the
+    // loaded value, lanes split across different slots holding the same `V256`
+    // (e.g. after CSE/slotfwd in `blake3::avx2::hash8`) still coalesce directly
+    // into `store.v256 v256_value, dst`.
+    let mut load_v256_origin: Vec<Option<(Value, i64)>> = vec![None; f.insts.len()];
+    let mut live_v256: SmallVec<[(AddrBase, i64, Value); 16]> = SmallVec::new();
     for &b in &f.layout {
+        live_v256.clear();
         for (pos, &i) in f.block_insts(b).iter().enumerate() {
-            if let InstData::Load { ty, flags, .. } = *f.inst(i)
-                && !flags.contains(MemFlags::VOLATILE)
-                && matches!(ty.bytes(), 4 | 8 | 16)
-            {
-                load_pos_of[i.index()] = (b, pos);
+            let d = f.inst(i);
+            match *d {
+                InstData::Load { ty, flags, addr, offset } => {
+                    if !flags.contains(MemFlags::VOLATILE) {
+                        if matches!(ty.bytes(), 4 | 8 | 16) {
+                            load_pos_of[i.index()] = (b, pos);
+                            let (lb, lo) = norm_addr(f, addr, offset);
+                            let len = i64::from(ty.bytes());
+                            if let Some(&(_, v_off, v_val)) = live_v256
+                                .iter()
+                                .rev()
+                                .find(|&&(eb, eo, _)| eb == lb && lo >= eo && lo.checked_add(len).is_some_and(|end| end <= eo + 32))
+                            {
+                                load_v256_origin[i.index()] = Some((v_val, lo - v_off));
+                            }
+                        } else if ty == Type::V256 {
+                            let (lb, lo) = norm_addr(f, addr, offset);
+                            let v_val = f.resolve(f.first_result(i));
+                            if f.value_type(v_val) == Type::V256 && lo.checked_add(32).is_some() {
+                                live_v256.retain(|&mut (eb, eo, _)| !(eb == lb && eo == lo));
+                                if live_v256.len() >= 64 {
+                                    live_v256.remove(0);
+                                }
+                                live_v256.push((lb, lo, v_val));
+                            }
+                        }
+                    }
+                }
+                InstData::Store { flags, value, addr, offset } => {
+                    let (sb, so) = norm_addr(f, addr, offset);
+                    let slen = i64::from(f.value_type(value).bytes());
+                    live_v256.retain(|&mut (eb, eo, _)| disjoint_ranges(sb, so, slen, eb, eo, 32));
+                    let v_val = f.resolve(value);
+                    if !flags.contains(MemFlags::VOLATILE) && f.value_type(v_val) == Type::V256 && so.checked_add(32).is_some() {
+                        if live_v256.len() >= 64 {
+                            live_v256.remove(0);
+                        }
+                        live_v256.push((sb, so, v_val));
+                    }
+                }
+                InstData::MemOp { args: [mdst, _, mlen], .. } => {
+                    let (mb, mo) = norm_addr(f, mdst, 0);
+                    if let Some((_, k)) = iconst_of(f, mlen)
+                        && let Ok(mlen_i64) = i64::try_from(k)
+                    {
+                        live_v256.retain(|&mut (eb, eo, _)| disjoint_ranges(mb, mo, mlen_i64, eb, eo, 32));
+                    } else {
+                        live_v256.retain(|&mut (eb, _, _)| match (mb, eb) {
+                            (AddrBase::Slot(s1), AddrBase::Slot(s2)) => s1 != s2,
+                            (AddrBase::Slot(s), AddrBase::Val(_)) | (AddrBase::Val(_), AddrBase::Slot(s)) => {
+                                an.slots[s.index()].escapes.is_empty()
+                            }
+                            _ => false,
+                        });
+                    }
+                }
+                _ if d.writes_memory() || d.is_sync_barrier() => {
+                    live_v256.retain(|&mut (eb, _, _)| matches!(eb, AddrBase::Slot(s) if an.slots[s.index()].escapes.is_empty()));
+                }
+                _ => {}
             }
         }
     }
@@ -991,7 +1061,9 @@ fn coalesce_v256_copies(f: &mut Function, an: &Analysis) -> bool {
                         })
                     }));
             let readonly_dom = lb != b && lf.contains(MemFlags::READONLY);
-            if !same_block && !entry_immutable && !readonly_dom {
+            let can_copy_src = same_block || entry_immutable || readonly_dom;
+            let v256_origin = load_v256_origin[li.index()];
+            if !can_copy_src && v256_origin.is_none() {
                 continue;
             }
             let (dst_base, dst_off) = norm_addr(f, sa, so);
@@ -1009,6 +1081,8 @@ fn coalesce_v256_copies(f: &mut Function, an: &Analysis) -> bool {
                 src_inst_off: lo,
                 dst_addr: sa,
                 dst_inst_off: so,
+                can_copy_src,
+                v256_origin,
             });
         }
         if chunks.len() < 2 {
@@ -1021,6 +1095,112 @@ fn coalesce_v256_copies(f: &mut Function, an: &Analysis) -> bool {
                 continue;
             }
             let c0 = &chunks[ci];
+            // Direct `V256` provenance path: if contiguous chunks covering all
+            // 32 bytes of `dst` all come from matching byte offsets of the same
+            // SSA `V256` value (even across different source slots), emit a
+            // single `store.v256 v_val, dst` directly.
+            if let Some((v_val, lane_off0)) = c0.v256_origin
+                && let Some(min_dst) = Some(c0.dst_off.wrapping_sub(lane_off0)).filter(|d| d.checked_add(32).is_some())
+            {
+                let byte_mask = |off: i64, len: u32| -> u32 { (((1u64 << len) - 1) << (off as u32)) as u32 };
+                let mut covered = byte_mask(lane_off0, c0.ty.bytes());
+                let mut selected: SmallVec<[usize; 8]> = SmallVec::from_slice(&[ci]);
+                let mut lane0_chunk = (lane_off0 == 0).then_some(ci);
+                for cj in (ci + 1)..chunks.len() {
+                    if covered == u32::MAX {
+                        break;
+                    }
+                    if used_chunk[cj] {
+                        continue;
+                    }
+                    let c = &chunks[cj];
+                    if c.store_pos.saturating_sub(c0.store_pos) > MAX_WINDOW {
+                        break;
+                    }
+                    let Some((cv, clane)) = c.v256_origin else { continue };
+                    if cv != v_val || c.dst_base != c0.dst_base || c.dst_off != min_dst.wrapping_add(clane) {
+                        continue;
+                    }
+                    let m = byte_mask(clane, c.ty.bytes());
+                    if covered & m != 0 {
+                        continue;
+                    }
+                    covered |= m;
+                    selected.push(cj);
+                    if clane == 0 {
+                        lane0_chunk = Some(cj);
+                    }
+                }
+                if covered == u32::MAX
+                    && let Some(l0_idx) = lane0_chunk
+                {
+                    let mut store_first = usize::MAX;
+                    let mut store_last = 0usize;
+                    let mut store_positions: SmallVec<[usize; 8]> = SmallVec::new();
+                    let mut store_flags = MemFlags::default();
+                    for (k, &idx) in selected.iter().enumerate() {
+                        let c = &chunks[idx];
+                        store_first = store_first.min(c.store_pos);
+                        store_last = store_last.max(c.store_pos);
+                        store_positions.push(c.store_pos);
+                        store_flags = if k == 0 { c.store_flags } else { store_flags.common(c.store_flags) };
+                    }
+                    if store_last - store_first <= MAX_WINDOW
+                        && !plans.iter().any(|p| !(store_last < p.store_first || store_first > p.store_last))
+                    {
+                        let mut safe = true;
+                        for (pos, &inst) in insts.iter().enumerate().take(store_last + 1).skip(store_first) {
+                            if store_positions.contains(&pos) {
+                                continue;
+                            }
+                            let d = f.inst(inst);
+                            if d.is_pure() {
+                                continue;
+                            }
+                            match *d {
+                                InstData::Load { ty, flags, addr, offset } if !flags.contains(MemFlags::VOLATILE) => {
+                                    let (lb, lo) = norm_addr(f, addr, offset);
+                                    if disjoint_ranges(lb, lo, i64::from(ty.bytes()), c0.dst_base, min_dst, 32) {
+                                        continue;
+                                    }
+                                }
+                                InstData::Store { flags, value, addr, offset }
+                                    if !flags.contains(MemFlags::VOLATILE)
+                                        && store_flags.contains(MemFlags::NOTRAP)
+                                        && flags.contains(MemFlags::NOTRAP) =>
+                                {
+                                    let (sb, so) = norm_addr(f, addr, offset);
+                                    if disjoint_ranges(sb, so, i64::from(f.value_type(value).bytes()), c0.dst_base, min_dst, 32) {
+                                        continue;
+                                    }
+                                }
+                                _ => {}
+                            }
+                            safe = false;
+                            break;
+                        }
+                        if safe {
+                            for &idx in &selected {
+                                used_chunk[idx] = true;
+                            }
+                            let base_chunk = &chunks[l0_idx];
+                            plans.push(Plan {
+                                store_first,
+                                store_last,
+                                store_positions,
+                                src: PlanSrc::Direct(v_val),
+                                dst_addr: base_chunk.dst_addr,
+                                dst_off: base_chunk.dst_inst_off,
+                                store_flags: store_flags.widened(),
+                            });
+                            continue;
+                        }
+                    }
+                }
+            }
+            if !c0.can_copy_src {
+                continue;
+            }
             let stride = i64::from(c0.ty.bytes());
             let count = (32 / stride) as usize;
             let delta = c0.dst_off.wrapping_sub(c0.src_off);
@@ -1053,6 +1233,9 @@ fn coalesce_v256_copies(f: &mut Function, an: &Analysis) -> bool {
                     continue;
                 }
                 let c = &chunks[cj];
+                if !c.can_copy_src {
+                    continue;
+                }
                 if c.store_pos.saturating_sub(c0.store_pos) > MAX_WINDOW {
                     break;
                 }
@@ -1191,9 +1374,11 @@ fn coalesce_v256_copies(f: &mut Function, an: &Analysis) -> bool {
                 store_first,
                 store_last,
                 store_positions,
-                src_addr: base_chunk.src_addr,
-                src_off: base_chunk.src_inst_off,
-                load_flags: load_flags.widened(),
+                src: PlanSrc::Copy {
+                    src_addr: base_chunk.src_addr,
+                    src_off: base_chunk.src_inst_off,
+                    load_flags: load_flags.widened(),
+                },
                 dst_addr: base_chunk.dst_addr,
                 dst_off: base_chunk.dst_inst_off,
                 store_flags: store_flags.widened(),
@@ -1215,16 +1400,22 @@ fn coalesce_v256_copies(f: &mut Function, an: &Analysis) -> bool {
         for (pos, i) in old.into_iter().enumerate() {
             if let Some(pi) = emit_at[pos] {
                 let p = &plans[pi];
-                let (li, lv) = make1(
-                    f,
-                    InstData::Load { ty: Type::V256, flags: p.load_flags, addr: p.src_addr, offset: p.src_off },
-                    Type::V256,
-                );
+                let lv = match p.src {
+                    PlanSrc::Direct(v) => v,
+                    PlanSrc::Copy { src_addr, src_off, load_flags } => {
+                        let (li, lv) = make1(
+                            f,
+                            InstData::Load { ty: Type::V256, flags: load_flags, addr: src_addr, offset: src_off },
+                            Type::V256,
+                        );
+                        out.push(li);
+                        lv
+                    }
+                };
                 let si = f.make_inst(
                     InstData::Store { flags: p.store_flags, value: lv, addr: p.dst_addr, offset: p.dst_off },
                     &[],
                 );
-                out.push(li);
                 out.push(si);
             } else if !remove[pos] {
                 out.push(i);
@@ -3107,5 +3298,99 @@ block0(x: i64):
             run_outcome(&before, plain_id, &[Val::i64(0x1234_5678_9abc_def0)], 10_000).result.unwrap(),
             run_outcome(&after, plain_id, &[Val::i64(0x1234_5678_9abc_def0)], 10_000).result.unwrap(),
         );
+    }
+
+    #[test]
+    fn coalesces_v256_split_across_two_slots_holding_same_v256() {
+        // Exact `blake3::avx2::hash8` pattern: `v` is stored to temp slot `ss0`
+        // and state slot `ss1+128`; CSE/slotfwd reads lane 0 from `ss1+128` and
+        // lanes 1..3 from `ss0`, then writes all 4 lanes back to `ss0` before
+        // `load.v256 ss0`. Must coalesce directly to `store.v256 v, ss0` and
+        // promote away all `load.i64`/`store.i64` so `load.v256` forwards to `v`.
+        let src = r#"
+func @hash8_split(v256) -> v256 export {
+  ss0 = slot 32 align 32
+  ss1 = slot 192 align 32
+block0(v: v256):
+  p0 = stack_addr ss0
+  p1 = stack_addr ss1
+  store notrap v, p0
+  w1 = load.i64 notrap p0+8
+  w2 = load.i64 notrap p0+16
+  w3 = load.i64 notrap p0+24
+  store notrap v, p1+128
+  w0 = load.i64 notrap p1+128
+  store notrap w0, p0
+  store notrap w1, p0+8
+  store notrap w2, p0+16
+  store notrap w3, p0+24
+  r = load.v256 notrap p0
+  s = load.v256 notrap p1+128
+  out = vbxor.i64x4 r, s
+  return out
+}
+"#;
+        let before = forge_ir::parse::parse_module(src).unwrap();
+        forge_ir::verify::verify_module(&before).unwrap();
+        let mut after = before.clone();
+        let id = before.decls.func_by_name("hash8_split").unwrap();
+        assert!(sroa(after.bodies[id.index()].as_mut().unwrap()));
+        forge_ir::verify::verify_module(&after).unwrap();
+
+        let f = after.bodies[id.index()].as_ref().unwrap();
+        let mem_ops = f
+            .layout_insts()
+            .filter(|&(_, i)| matches!(f.inst(i), InstData::Load { .. } | InstData::Store { .. }))
+            .count();
+        assert_eq!(mem_ops, 0, "all split load.i64/store.i64 and v256 slot traffic must promote:\n{f}");
+        let v = Val::v256(0x0123_4567_89ab_cdef_fedc_ba98_7654_3210, 0x1111_2222_3333_4444_5555_6666_7777_8888);
+        assert_eq!(
+            run_outcome(&before, id, &[v], 1000).result.unwrap(),
+            run_outcome(&after, id, &[v], 1000).result.unwrap(),
+        );
+    }
+
+    #[test]
+    fn v256_origin_invalidated_by_intervening_partial_store() {
+        // An intervening `store.i64` overwriting `ss0+8` between `store.v256 v, ss0`
+        // and `load.i64 ss0+8` must invalidate `ss0`'s `v256` provenance so
+        // `coalesce_v256_copies` never drops the partial overwrite.
+        let src = r#"
+func @partial_overwrite(v256, i64) -> v256 export {
+  ss0 = slot 32 align 32
+  ss1 = slot 32 align 32
+  ss2 = slot 32 align 32
+block0(v: v256, x: i64):
+  p0 = stack_addr ss0
+  p1 = stack_addr ss1
+  p2 = stack_addr ss2
+  store notrap v, p0
+  store notrap v, p1
+  w0 = load.i64 notrap p1
+  store notrap x, p0+8
+  w1 = load.i64 notrap p0+8
+  w2 = load.i64 notrap p0+16
+  w3 = load.i64 notrap p0+24
+  store notrap w0, p2
+  store notrap w1, p2+8
+  store notrap w2, p2+16
+  store notrap w3, p2+24
+  r = load.v256 notrap p2
+  return r
+}
+"#;
+        let before = forge_ir::parse::parse_module(src).unwrap();
+        forge_ir::verify::verify_module(&before).unwrap();
+        let mut after = before.clone();
+        let id = before.decls.func_by_name("partial_overwrite").unwrap();
+        let _ = sroa(after.bodies[id.index()].as_mut().unwrap());
+        forge_ir::verify::verify_module(&after).unwrap();
+
+        let v = Val::v256(0x0102_0304_0506_0708_1112_1314_1516_1718, 0x2122_2324_2526_2728_3132_3334_3536_3738);
+        let x = Val::i64(0xdead_beef_cafe_babe_u64 as i64);
+        let expected = run_outcome(&before, id, &[v, x], 1000).result.unwrap();
+        let actual = run_outcome(&after, id, &[v, x], 1000).result.unwrap();
+        assert_eq!(expected, actual, "intervening partial store must not be overwritten by stale v256 origin");
+        assert_ne!(actual, vec![v], "result must reflect x at lane 1, not original v");
     }
 }

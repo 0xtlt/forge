@@ -589,8 +589,8 @@ struct Done {
     /// feature-unlocking caller can coalesce and promote `V256` slots intact.
     deferred_wide_slots: bool,
     /// Whether the body is an acyclic `#[target_feature]` leaf wrapper (calling
-    /// at most in-place backend intrinsics) that actually uses vector types/ops
-    /// or backend intrinsics.
+    /// at most in-place backend intrinsics) that touches `V256` types/ops,
+    /// backend intrinsics, 32-byte `sret` constructors, or 32-byte copies.
     is_simd_leaf: bool,
     /// Passes clean at the end of `pipeline_early` (bitmask over `PASSES`).
     early_clean: u64,
@@ -618,8 +618,8 @@ impl Done {
 const FEATURE_LEAF_MAX: usize = 64;
 
 /// Whether `b` makes no real calls (only in-place backend instruction
-/// intrinsics such as `vbroadcastf128` or pure vector pseudo-ops).
-fn is_pure_leaf_or_intrinsic(b: &Function, decls: &ModuleDecls) -> bool {
+/// intrinsics, including side-effecting ones such as `maskstore`/`prefetch`).
+fn calls_only_backend_intrinsics(b: &Function, decls: &ModuleDecls) -> bool {
     b.layout_insts().all(|(_, i)| match *b.inst(i) {
         InstData::Call { callee, .. } => crate::util::is_backend_intrinsic(decls.func(callee)),
         InstData::CallIndirect { .. } => false,
@@ -627,12 +627,13 @@ fn is_pure_leaf_or_intrinsic(b: &Function, decls: &ModuleDecls) -> bool {
     })
 }
 
-/// Whether `b` touches vector types/ops, calls in-place backend intrinsics, or
-/// is a 32-byte `sret` vector constructor (such as `_mm256_setr_ps` /
-/// `_mm256_setr_epi8`, which pack scalar lane arguments into a 32-byte `sret`
-/// buffer without creating a `Type::V256` value until inlined).
+/// Whether `b` touches `Type::V256` values/ops, calls in-place backend
+/// intrinsics, is a 32-byte `sret` vector constructor (such as
+/// `_mm256_setr_ps` / `_mm256_setr_epi8`), is a 32-byte `byref` pure store/copy
+/// wrapper (such as `_mm256_storeu_si256` lowered to 4x `load.i64`/`store.i64`
+/// under default SysV ABI), or performs a fixed 32-byte `MemOp::Copy`/`Move`.
 fn has_simd_or_intrinsic(b: &Function, decls: &ModuleDecls) -> bool {
-    if b.sig.params.iter().any(|p| p.ty.is_vector()) || b.sig.returns.iter().any(|r| r.ty.is_vector()) {
+    if b.sig.params.iter().any(|p| p.ty == Type::V256) || b.sig.returns.iter().any(|r| r.ty == Type::V256) {
         return true;
     }
     if b.sig.params.first().is_some_and(|p| p.purpose == ArgPurpose::StructReturn)
@@ -641,13 +642,37 @@ fn has_simd_or_intrinsic(b: &Function, decls: &ModuleDecls) -> bool {
     {
         return true;
     }
+    if b.sig.returns.is_empty()
+        && b.sig
+            .params
+            .iter()
+            .enumerate()
+            .any(|(idx, p)| p.purpose == ArgPurpose::ByRef && b.deref_args.contains(&(idx as u32, 32)))
+        && b.layout_insts().all(|(_, i)| {
+            matches!(
+                *b.inst(i),
+                InstData::Load { .. }
+                    | InstData::Store { .. }
+                    | InstData::MemOp { kind: MemOpKind::Copy | MemOpKind::Move, .. }
+                    | InstData::Unary { op: UnaryOp::NonNull, .. }
+                    | InstData::Iconst { .. }
+                    | InstData::Jump { .. }
+                    | InstData::Return { .. }
+            )
+        })
+    {
+        return true;
+    }
     b.layout_insts().any(|(_, i)| {
-        if b.inst_results(i).any(|v| b.value_type(v).is_vector()) {
+        if b.inst_results(i).any(|v| b.value_type(v) == Type::V256) {
             return true;
         }
         match *b.inst(i) {
-            InstData::Load { ty, .. } => ty.is_vector(),
-            InstData::Store { value, .. } => b.value_type(value).is_vector(),
+            InstData::Load { ty, .. } => ty == Type::V256,
+            InstData::Store { value, .. } => b.value_type(value) == Type::V256,
+            InstData::MemOp { kind: MemOpKind::Copy | MemOpKind::Move, args: [_, _, len] } => {
+                crate::util::iconst_of(b, len).is_some_and(|(_, k)| k == 32)
+            }
             InstData::Call { callee, .. } => crate::util::is_backend_intrinsic(decls.func(callee)),
             _ => false,
         }
@@ -1553,7 +1578,7 @@ pub fn optimize_module_staged(m: &mut Module, level: OptLevel, after_inline: Opt
             };
         let is_simd_leaf = fid_decl.target_features.is_some()
             && !has_loop
-            && is_pure_leaf_or_intrinsic(&body, decls)
+            && calls_only_backend_intrinsics(&body, decls)
             && has_simd_or_intrinsic(&body, decls);
         let deferred_wide_slots = pre_blocked || has_feature_blocked_calls;
         let _ = done[fid.index()].set(Done {
@@ -2028,7 +2053,8 @@ fn tiny_callees(m: &Module) -> Vec<Option<(Function, bool)>> {
             let vanishes = sites[i] != u32::MAX;
             let feature_leaf = d.target_features.is_some()
                 && cost <= FEATURE_LEAF_MAX
-                && is_pure_leaf_or_intrinsic(b, &m.decls)
+                && !crate::util::may_have_loops(b)
+                && calls_only_backend_intrinsics(b, &m.decls)
                 && has_simd_or_intrinsic(b, &m.decls);
             let fits = feature_leaf
                 || (inst_count <= 2 * TINY_MAX
@@ -9927,6 +9953,179 @@ block0(p: i64, f: f32, k: i64):
             assert!(
                 calls(&opt, "big_avx_caller", "scalar_leaf"),
                 "non-SIMD scalar_leaf must NOT bypass REPEAT_MAX/max_size as feature_leaf at {level:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn feature_leaf_inlines_32byte_memop_storeu_wrapper() {
+        // Under default SysV ABI, `_mm256_storeu_si256(dst, src)` lowers either
+        // to `memcpy dst, src, 32` OR to 4x `load.i64` + 4x `store.i64` from a
+        // 32-byte `byref` param (no `V256` type, `StructReturn`, or backend
+        // intrinsic). Both forms must inline past caller size and repeat caps
+        // into a huge `avx` caller.
+        let mut src = String::from(
+            r#"
+func @storeu_memop_wrap(i64, i64) local inlinehint target_features "avx" {
+block0(dst: i64, src: i64):
+  n = iconst.i64 32
+  memcpy dst, src, n
+  return
+}
+func @storeu_byref_wrap(i64, i64 byref) local inlinehint target_features "avx" {
+  deref_args 1 32
+  noalias_args 1
+block0(dst: i64, src: i64):
+  w0 = load.i64 notrap aligned src
+  w1 = load.i64 notrap aligned src+8
+  w2 = load.i64 notrap aligned src+16
+  w3 = load.i64 notrap aligned src+24
+  store notrap w0, dst
+  store notrap w1, dst+8
+  store notrap w2, dst+16
+  store notrap w3, dst+24
+  return
+}
+func @big_avx_store_caller(i64, v256, i64) -> i64 export target_features "avx" {
+  ss0 = slot 32 align 32
+block0(out: i64, v: v256, k: i64):
+  p0 = stack_addr ss0
+  store notrap v, p0
+  call @storeu_memop_wrap(out, p0)
+  o1 = iconst.i64 32
+  p1 = iadd out, o1
+  call @storeu_memop_wrap(p1, p0)
+  o2 = iconst.i64 64
+  p2 = iadd out, o2
+  call @storeu_memop_wrap(p2, p0)
+  o3 = iconst.i64 96
+  p3 = iadd out, o3
+  call @storeu_memop_wrap(p3, p0)
+  o4 = iconst.i64 128
+  p4 = iadd out, o4
+  call @storeu_byref_wrap(p4, p0)
+  o5 = iconst.i64 160
+  p5 = iadd out, o5
+  call @storeu_byref_wrap(p5, p0)
+  o6 = iconst.i64 192
+  p6 = iadd out, o6
+  call @storeu_byref_wrap(p6, p0)
+  o7 = iconst.i64 224
+  p7 = iadd out, o7
+  call @storeu_byref_wrap(p7, p0)
+"#,
+        );
+        let mut pad = String::from("k");
+        for i in 0..1800 {
+            let next = format!("pad{i}");
+            src.push_str(&format!("  {next} = iadd {pad}, k\n"));
+            pad = next;
+        }
+        src.push_str(&format!("  return {pad}\n}}\n"));
+
+        let orig = parse_module(&src).unwrap();
+        verify_module(&orig).unwrap();
+        for level in [OptLevel::O2, OptLevel::O3] {
+            let mut opt = orig.clone();
+            crate::optimize_module(&mut opt, level);
+            verify_module(&opt).unwrap();
+            assert!(
+                !calls(&opt, "big_avx_store_caller", "storeu_memop_wrap"),
+                "32-byte MemOp::Copy storeu_memop_wrap must inline into big_avx_store_caller at {level:?}"
+            );
+            assert!(
+                !calls(&opt, "big_avx_store_caller", "storeu_byref_wrap"),
+                "32-byte byref storeu_byref_wrap must inline into big_avx_store_caller at {level:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn v128_only_leaf_under_all_avx2_does_not_bypass_inline_caps() {
+        // Under `-Ctarget-cpu=x86-64-v3`, every function carries `avx2,fma`
+        // `target_features`. A plain scalar leaf that happens to include an
+        // incidental 16-byte `load.v128`/`store.v128` copy must NOT bypass
+        // `REPEAT_MAX`/`max_size` as a SIMD `feature_leaf`.
+        // Likewise, a looping `target_features` leaf (<= 4 blocks) must not
+        // inline via `tiny_callees`'s `feature_leaf` path.
+        let mut src = String::from(
+            r#"
+func @v128_scalar_leaf(i64, i64, i64) -> i64 local inlinehint target_features "avx2,fma" {
+block0(dst: i64, src: i64, a: i64):
+  tmp = load.v128 notrap src
+  store notrap tmp, dst
+"#,
+        );
+        let mut prev = String::from("a");
+        for k in 0..28 {
+            let next = format!("s{k}");
+            src.push_str(&format!("  {next} = iadd {prev}, a\n"));
+            prev = next;
+        }
+        src.push_str(&format!("  return {prev}\n}}\n"));
+
+        src.push_str(
+            r#"
+func @looping_v256_leaf(v256, v256, i64) -> v256 local inlinehint target_features "avx2,fma" {
+block0(v: v256, w: v256, n: i64):
+  jump block1(v, n)
+block1(acc: v256, i: i64):
+  z = iconst.i64 0
+  done = icmp eq i, z
+  brif done, block3, block2
+block2:
+  one = iconst.i64 1
+  ni = isub i, one
+"#,
+        );
+        let mut lprev = String::from("acc");
+        for k in 0..32 {
+            let next = format!("lv{k}");
+            let (op, rhs) = if k % 2 == 0 { ("viadd.i32x8", "v") } else { ("vbxor.i64x4", "w") };
+            src.push_str(&format!("  {next} = {op} {lprev}, {rhs}\n"));
+            lprev = next;
+        }
+        src.push_str(&format!(
+            "  jump block1({lprev}, ni)\nblock3:\n  return acc\n}}\n"
+        ));
+
+        src.push_str(
+            r#"
+func @big_v3_caller(i64, i64, i64, v256, v256) -> v256 export target_features "avx2,fma" {
+block0(dst: i64, src: i64, k: i64, v: v256, w: v256):
+  t0 = call @v128_scalar_leaf(dst, src, k)
+  t1 = call @v128_scalar_leaf(dst, src, t0)
+  t2 = call @v128_scalar_leaf(dst, src, t1)
+  t3 = call @v128_scalar_leaf(dst, src, t2)
+  r0 = call @looping_v256_leaf(v, w, t3)
+  r1 = call @looping_v256_leaf(r0, w, k)
+  r2 = call @looping_v256_leaf(r1, w, t0)
+  r3 = call @looping_v256_leaf(r2, w, t1)
+"#,
+        );
+        let mut pad = String::from("t3");
+        for i in 0..1800 {
+            let next = format!("pad{i}");
+            src.push_str(&format!("  {next} = iadd {pad}, k\n"));
+            pad = next;
+        }
+        src.push_str(&format!(
+            "  z = iconst.i64 0\n  c = icmp eq {pad}, z\n  brif c, block1, block2\nblock1:\n  return r2\nblock2:\n  return r3\n}}\n"
+        ));
+
+        let orig = parse_module(&src).unwrap();
+        verify_module(&orig).unwrap();
+        for level in [OptLevel::O2, OptLevel::O3] {
+            let mut opt = orig.clone();
+            crate::optimize_module(&mut opt, level);
+            verify_module(&opt).unwrap();
+            assert!(
+                calls(&opt, "big_v3_caller", "v128_scalar_leaf"),
+                "incidental V128-only leaf must NOT bypass REPEAT_MAX/max_size as feature_leaf at {level:?}"
+            );
+            assert!(
+                calls(&opt, "big_v3_caller", "looping_v256_leaf"),
+                "looping target_features leaf must NOT inline as feature_leaf at {level:?}"
             );
         }
     }
