@@ -63,6 +63,9 @@ pub struct CompileOptions {
     /// Static relocation model (`-Crelocation-model=static`): relocated
     /// read-only data on ELF can live in `.rodata` instead of `.data.rel.ro`.
     pub static_reloc: bool,
+    /// `-Zno-unique-section-names`: on ELF, per-function and per-object
+    /// sections are named `.text`, `.rodata`, ... instead of `.text.<name>`.
+    pub no_unique_section_names: bool,
     /// Native Forge PGO mode (`FORGE_PGO_GEN` / `FORGE_PGO_USE`).
     pub pgo: PgoMode,
 }
@@ -96,6 +99,7 @@ impl Default for CompileOptions {
             system_alloc: None,
             tls: TlsOptions::default(),
             static_reloc: false,
+            no_unique_section_names: false,
             pgo: PgoMode::Off,
         }
     }
@@ -355,6 +359,7 @@ pub fn compile_module_hooked(
         unwind_info: true,
         fold_identical: opts.opt_level != OptLevel::O0,
         static_reloc: opts.static_reloc,
+        no_unique_section_names: opts.no_unique_section_names,
     };
     let obj = forge_object::write_object(isa.triple(), &module.decls, &funcs, &object_opts)
         .map_err(|e| Error(e.to_string()))?;
@@ -597,7 +602,8 @@ fn compile_functions_with_layout(
             && let Some(compiled) = c.restore(id, key) {
             return Ok(compiled);
         }
-        let compiled = isa.compile_function(decls, f, ctx)?;
+        let mut compiled = isa.compile_function(decls, f, ctx)?;
+        compiled.align = compiled.align.max(decls.func(id).align);
         if let (Some(c), Some(key)) = (&cache, key) {
             c.record(id, key, &compiled);
         }
@@ -713,6 +719,7 @@ block7:
                     inline_policy: Default::default(),
                     tls: Default::default(),
                     static_reloc: false,
+                    no_unique_section_names: false,
                     pgo: PgoMode::Off,
                 };
                 let object = compile_module(module, &opts).unwrap_or_else(|e| panic!("{triple} {opt_level:?}: {e}"));

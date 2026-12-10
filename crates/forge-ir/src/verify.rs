@@ -43,6 +43,9 @@ pub fn check_decls(d: &ModuleDecls) -> Result<(), String> {
         return Err(format!("symbol name {name:?} contains a NUL byte"));
     }
     for func in &d.funcs {
+        if func.align != 0 && (!func.align.is_power_of_two() || func.align > (1 << 29)) {
+            return Err(format!("@{}: function alignment {} is not a power of two up to 2^29", func.name, func.align));
+        }
         if let Some(tf) = &func.target_features
             && let Some(bad) = tf.as_slice().iter().find(|name| !TargetFeatures::is_valid_name(name))
         {
@@ -145,8 +148,14 @@ pub fn check_indices(f: &Function, decls: Option<&ModuleDecls>) -> Result<(), St
             }
         }
     }
-    for b in &f.blocks {
+    for (bi, b) in f.blocks.iter().enumerate() {
         b.params.iter().try_for_each(|&v| value(v))?;
+        // `ValueDef::Param` numbers parameters with a u16 and
+        // `append_block_param`/`retain_block_params` panic past it: a count
+        // above the last representable index would wrap when compared below.
+        if b.params.len() > u16::MAX as usize + 1 {
+            return Err(format!("block{bi}: parameter count {} exceeds the u16 index range", b.params.len()));
+        }
         if let Some(i) = b.insts.iter().find(|i| i.index() >= ni) {
             return Err(format!("{i} out of range"));
         }
@@ -305,13 +314,18 @@ pub fn verify_function(f: &Function, decls: Option<&ModuleDecls>) -> Result<(), 
     };
     let dominates = |a: Block, b: Block| dt.as_ref().map_or(a == b, |dt| dt.dominates(a, b));
 
-    // Is `v` available at instruction `user` (in block `ub`)?
+    // Is `v` available at instruction `user` (in block `ub`)? The def must
+    // name the actual parameter or result at that index: passes index by that number.
     let available = |v: Value, ub: Block, upos: u32| -> bool {
         match f.value_def(v) {
-            ValueDef::Param(b, _) => in_layout.contains(b.index()) && dominates(b, ub),
-            ValueDef::Result(di, _) => {
+            ValueDef::Param(b, k) => {
+                in_layout.contains(b.index())
+                    && f.blocks[b.index()].params.get(usize::from(k)) == Some(&v)
+                    && dominates(b, ub)
+            }
+            ValueDef::Result(di, k) => {
                 let db = inst_block[di.index()];
-                if !db.is_valid() {
+                if !db.is_valid() || f.inst_results(di).nth(usize::from(k)) != Some(v) {
                     return false;
                 }
                 if db == ub { inst_pos[di.index()] < upos } else { dominates(db, ub) }
@@ -350,7 +364,16 @@ pub fn verify_function(f: &Function, decls: Option<&ModuleDecls>) -> Result<(), 
                 }
             });
             if let Some(v) = bad {
-                return err(format!("{inst} in {b} uses {v} which does not dominate it"));
+                let why = match f.value_def(v) {
+                    ValueDef::Param(pb, k) if f.block_params(pb).get(usize::from(k)) != Some(&v) => {
+                        format!("{v} is not parameter {k} of {pb}")
+                    }
+                    ValueDef::Result(di, k) if f.inst_results(di).nth(usize::from(k)) != Some(v) => {
+                        format!("{v} is not result {k} of {di}")
+                    }
+                    _ => format!("{v} which does not dominate it"),
+                };
+                return err(format!("{inst} in {b} uses {why}"));
             }
             if let Some(msg) = result_mismatch(f, inst, ptr_ty) {
                 return err(format!("{inst}: {msg}"));
@@ -391,17 +414,37 @@ pub fn verify_function(f: &Function, decls: Option<&ModuleDecls>) -> Result<(), 
                     (t(args[0]) != t(args[1]) || !t(cond).is_int() || t(args[0]).is_vector())
                         .then(|| "select operand types".into())
                 }
-                InstData::Load { addr, .. } | InstData::AtomicLoad { addr, .. } => {
-                    (t(addr) != ptr_ty).then(|| "address is not a pointer".into())
+                InstData::Load { addr, .. } => (t(addr) != ptr_ty).then(|| "address is not a pointer".into()),
+                InstData::AtomicLoad { ty, addr, .. } => {
+                    if t(addr) != ptr_ty {
+                        Some("address is not a pointer".into())
+                    } else if ty.is_vector() {
+                        Some("atomic_load does not support vector types".into())
+                    } else {
+                        None
+                    }
                 }
-                InstData::Store { addr, .. } | InstData::AtomicStore { addr, .. } => {
-                    (t(addr) != ptr_ty).then(|| "address is not a pointer".into())
+                InstData::Store { addr, .. } => (t(addr) != ptr_ty).then(|| "address is not a pointer".into()),
+                InstData::AtomicStore { value, addr, .. } => {
+                    if t(addr) != ptr_ty {
+                        Some("address is not a pointer".into())
+                    } else if t(value).is_vector() {
+                        Some("atomic_store does not support vector types".into())
+                    } else {
+                        None
+                    }
                 }
                 InstData::AtomicRmw { ty, addr, value, .. } => {
                     (t(addr) != ptr_ty || t(value) != ty || !ty.is_int()).then(|| "atomic_rmw types".into())
                 }
                 InstData::AtomicCas { ty, addr, expected, replacement, .. } => {
-                    (t(addr) != ptr_ty || t(expected) != ty || t(replacement) != ty).then(|| "atomic_cas types".into())
+                    if t(addr) != ptr_ty || t(expected) != ty || t(replacement) != ty {
+                        Some("atomic_cas types".into())
+                    } else if ty.is_vector() {
+                        Some("atomic_cas does not support vector types".into())
+                    } else {
+                        None
+                    }
                 }
                 InstData::VariadicStart => {
                     if f.sig.variadic_from.map(usize::from) != Some(f.sig.params.len()) {
@@ -456,6 +499,16 @@ pub fn verify_function(f: &Function, decls: Option<&ModuleDecls>) -> Result<(), 
                     let last_call = insts.iter().rposition(|&i| f.inst(i).is_call());
                     if last_call.is_some_and(|p| p + 2 != insts.len()) {
                         Some("instructions between the invoking call and its invoke".into())
+                    } else if let Some(p) = last_call {
+                        // The unwind edge leaves at the call: a value computed
+                        // after it (the call's own results too) never runs
+                        // when the call unwinds, so the pad cannot take it.
+                        f.list(unwind.args)
+                            .iter()
+                            .map(|&a| f.resolve(a))
+                            .find(|&a| !available(a, b, p as u32))
+                            .map(|a| format!("unwind argument {a} is not available before the invoking call"))
+                            .or_else(|| check_bc(normal).err().or_else(|| check_bc(unwind).err()))
                     } else {
                         check_bc(normal).err().or_else(|| check_bc(unwind).err())
                     }
@@ -479,44 +532,47 @@ pub fn verify_function(f: &Function, decls: Option<&ModuleDecls>) -> Result<(), 
                     }
                 }
                 InstData::Vconst { .. } => (res(0) != Type::V128).then(|| "vconst result must be v128".into()),
-                InstData::Splat { shape, arg } => {
-                    (t(arg) != shape.lane_ty() || res(0) != Type::V128).then(|| "splat operand must be the lane type".into())
-                }
-                InstData::ExtractLane { shape, lane, arg } => (t(arg) != Type::V128
+                InstData::Splat { shape, arg } => (t(arg) != shape.lane_ty() || res(0) != shape.vec_type())
+                    .then(|| format!("splat.{shape} operand must be {} and result {}", shape.lane_ty(), shape.vec_type())),
+                InstData::ExtractLane { shape, lane, arg } => (t(arg) != shape.vec_type()
                     || res(0) != shape.lane_ty()
                     || lane as u32 >= shape.lanes())
                 .then(|| "extractlane types or lane".into()),
-                InstData::InsertLane { shape, lane, args } => (t(args[0]) != Type::V128
+                InstData::InsertLane { shape, lane, args } => (t(args[0]) != shape.vec_type()
                     || t(args[1]) != shape.lane_ty()
-                    || res(0) != Type::V128
+                    || res(0) != shape.vec_type()
                     || lane as u32 >= shape.lanes())
                 .then(|| "insertlane types or lane".into()),
                 InstData::VUnary { op, shape, arg } => {
-                    if t(arg) != Type::V128 || res(0) != Type::V128 {
-                        Some("vector unary operand/result must be v128".into())
+                    let vty = shape.vec_type();
+                    if t(arg) != vty || res(0) != vty {
+                        Some(format!("vector unary operand/result must be {vty}"))
                     } else {
                         check_vunary(op, shape)
                     }
                 }
                 InstData::VBinary { op, shape, args } => {
-                    if t(args[0]) != Type::V128 || t(args[1]) != Type::V128 || res(0) != Type::V128 {
-                        Some("vector binary operands/result must be v128".into())
+                    let vty = shape.vec_type();
+                    if t(args[0]) != vty || t(args[1]) != vty || res(0) != vty {
+                        Some(format!("vector binary operands/result must be {vty}"))
                     } else {
                         check_vbinary(op, shape)
                     }
                 }
-                InstData::VIcmp { shape, args, .. } => (t(args[0]) != Type::V128
-                    || t(args[1]) != Type::V128
-                    || res(0) != Type::V128
-                    || shape.is_float())
-                .then(|| "vicmp needs v128 operands and an integer shape".into()),
-                InstData::VFcmp { shape, args, .. } => (t(args[0]) != Type::V128
-                    || t(args[1]) != Type::V128
-                    || res(0) != Type::V128
-                    || !shape.is_float())
-                .then(|| "vfcmp needs v128 operands and a float shape".into()),
+                InstData::VIcmp { shape, args, .. } => {
+                    let vty = shape.vec_type();
+                    (t(args[0]) != vty || t(args[1]) != vty || res(0) != vty || shape.is_float())
+                        .then(|| format!("vicmp.{shape} needs {vty} operands and an integer shape"))
+                }
+                InstData::VFcmp { shape, args, .. } => {
+                    let vty = shape.vec_type();
+                    (t(args[0]) != vty || t(args[1]) != vty || res(0) != vty || !shape.is_float())
+                        .then(|| format!("vfcmp.{shape} needs {vty} operands and a float shape"))
+                }
                 InstData::VSelect { args } => {
-                    (args.iter().any(|&a| t(a) != Type::V128) || res(0) != Type::V128).then(|| "vselect operands must be v128".into())
+                    let vty = t(args[0]);
+                    (!vty.is_vector() || t(args[1]) != vty || t(args[2]) != vty || res(0) != vty)
+                        .then(|| "vselect operands and result must have the same vector type".into())
                 }
                 InstData::Shuffle { args, idx } => {
                     if t(args[0]) != Type::V128 || t(args[1]) != Type::V128 || res(0) != Type::V128 {
@@ -527,9 +583,8 @@ pub fn verify_function(f: &Function, decls: Option<&ModuleDecls>) -> Result<(), 
                         None
                     }
                 }
-                InstData::VBitmask { arg, .. } => {
-                    (t(arg) != Type::V128 || res(0) != Type::I32).then(|| "vbitmask takes a v128 and gives an i32".into())
-                }
+                InstData::VBitmask { shape, arg } => (t(arg) != shape.vec_type() || res(0) != Type::I32)
+                    .then(|| format!("vbitmask.{shape} takes a {} and gives an i32", shape.vec_type())),
                 InstData::VReduce { op, shape, arg } => {
                     use BinaryOp::*;
                     let ok = if shape.is_float() {
@@ -537,14 +592,21 @@ pub fn verify_function(f: &Function, decls: Option<&ModuleDecls>) -> Result<(), 
                     } else {
                         matches!(op, Iadd | Smin | Smax | Umin | Umax)
                     };
-                    if t(arg) != Type::V128 || res(0) != shape.lane_ty() {
-                        Some("vreduce operand must be v128, result the lane type".into())
+                    let vty = shape.vec_type();
+                    if t(arg) != vty || res(0) != shape.lane_ty() {
+                        Some(format!("vreduce operand must be {vty}, result the lane type"))
                     } else if !ok {
                         Some(format!("vreduce_{} on {shape}", op.name()))
                     } else {
                         None
                     }
                 }
+                InstData::VConcat { args } => (t(args[0]) != Type::V128
+                    || t(args[1]) != Type::V128
+                    || res(0) != Type::V256)
+                .then(|| "vconcat takes two v128 operands and produces v256".into()),
+                InstData::VHalf { arg, .. } => (t(arg) != Type::V256 || res(0) != Type::V128)
+                    .then(|| "vhalf takes a v256 operand and produces v128".into()),
                 InstData::Return { args } => {
                     let a = f.list(args);
                     if a.len() != f.sig.returns.len() {
@@ -581,7 +643,9 @@ fn check_unary(op: UnaryOp, from: Type, to: Type) -> Option<String> {
         FDemote => from.is_float() && to.is_float() && from.bits() > to.bits(),
         Bitcast => {
             from.bits() == to.bits()
-                && (from.is_float() != to.is_float() || (from.is_vector() && to == Type::I128) || (to.is_vector() && from == Type::I128))
+                && (from.is_float() != to.is_float()
+                    || (from == Type::V128 && to == Type::I128)
+                    || (to == Type::V128 && from == Type::I128))
         }
         NonNull => from.is_int() && from == to,
     };
@@ -595,7 +659,7 @@ fn check_vunary(op: UnaryOp, shape: VecShape) -> Option<String> {
         Popcnt => shape == VecShape::I8x16,
         Fneg | Fabs | Sqrt | Floor | Ceil | FTrunc | Nearest | Round => shape.is_float(),
         SToF | UToF => shape.is_float(),
-        FToSSat | FToUSat => matches!(shape, VecShape::I32x4 | VecShape::I64x2),
+        FToSSat | FToUSat => matches!(shape.half(), VecShape::I32x4 | VecShape::I64x2),
         _ => false,
     };
     (!ok).then(|| format!("v{}.{shape} is invalid", op.name()))
@@ -629,17 +693,21 @@ fn result_mismatch(f: &Function, inst: Inst, ptr_ty: Type) -> Option<String> {
         | InstData::AtomicRmw { ty, .. }
         | InstData::AtomicCas { ty, .. } => &[ty],
         InstData::Binary { args, .. } | InstData::Select { args, .. } => &[t(args[0])],
+        InstData::VSelect { args } => &[t(args[0])],
         InstData::Overflow { args, .. } => &[t(args[0]), Type::I8],
         InstData::Icmp { .. } | InstData::Fcmp { .. } => &[Type::I8],
-        InstData::Vconst { .. }
-        | InstData::Splat { .. }
-        | InstData::InsertLane { .. }
-        | InstData::VUnary { .. }
-        | InstData::VBinary { .. }
-        | InstData::VIcmp { .. }
-        | InstData::VFcmp { .. }
-        | InstData::VSelect { .. }
-        | InstData::Shuffle { .. } => &[Type::V128],
+        InstData::Vconst { .. } | InstData::Shuffle { .. } | InstData::VHalf { .. } => &[Type::V128],
+        InstData::VConcat { .. } => &[Type::V256],
+        InstData::Splat { shape, .. }
+        | InstData::InsertLane { shape, .. }
+        | InstData::VUnary { shape, .. }
+        | InstData::VBinary { shape, .. }
+        | InstData::VIcmp { shape, .. }
+        | InstData::VFcmp { shape, .. } => match shape.vec_type() {
+            Type::V128 => &[Type::V128],
+            Type::V256 => &[Type::V256],
+            _ => unreachable!(),
+        },
         InstData::ExtractLane { shape, .. } | InstData::VReduce { shape, .. } => &[shape.lane_ty()],
         InstData::VBitmask { .. } => &[Type::I32],
         InstData::VariadicStart
@@ -690,6 +758,103 @@ fn check_call(f: &Function, sig: &Signature, args: &[Value], inst: Inst) -> Opti
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn block_parameters_past_the_u16_index_range_are_rejected() {
+        // `ValueDef::Param` numbers a block's parameters with a u16, and
+        // `append_block_param`/`retain_block_params` panic past that: a body
+        // decoded from disk with more must be rejected before a pass
+        // rebuilds the parameter list.
+        let mut f = Function::default();
+        let b = f.append_block();
+        f.layout.push(b);
+        fn add(f: &mut Function, b: Block, def_index: u16) {
+            let v = f.make_value(Type::I32, ValueDef::Param(b, def_index));
+            f.blocks[b.index()].params.push(v);
+        }
+        // 65536 parameters: the last representable index is u16::MAX.
+        for i in 0..=u16::MAX {
+            add(&mut f, b, i);
+        }
+        check_indices(&f, None).unwrap();
+        // The 65537th wraps to parameter 0 and used to pass.
+        add(&mut f, b, 0);
+        assert!(check_indices(&f, None).is_err());
+    }
+
+    #[test]
+    fn unwind_arguments_must_be_available_before_the_invoking_call() {
+        let parse = |body: &str| {
+            let src = format!("unwind\ndecl @g() -> i64 import\nfunc @f() export {{\nblock0:\n{body}}}\n");
+            let m = crate::parse::parse_module(&src).unwrap_or_else(|e| panic!("{e}\n{src}"));
+            m.bodies.into_iter().flatten().next().unwrap()
+        };
+        let message = |f: &Function| verify_function(f, None).unwrap_err().msg;
+        // A value computed before the call is available on both edges.
+        let good = parse(
+            " v0 = iconst.i64 1\n v1 = call @g()\n invoke block1, unwind block2(v0)\nblock1:\n return\nblock2(v2: i64): cold\n v3 = landingpad\n return\n",
+        );
+        verify_function(&good, None).unwrap();
+        // The call's own result is only there when it returns.
+        let bad = parse(
+            " v0 = call @g()\n invoke block1, unwind block2(v0)\nblock1:\n return\nblock2(v1: i64): cold\n v2 = landingpad\n return\n",
+        );
+        assert!(message(&bad).contains("unwind argument"), "{}", message(&bad));
+    }
+
+    #[test]
+    fn operands_must_name_an_existing_param_or_result() {
+        let message = |f: &Function| verify_function(f, None).unwrap_err().msg;
+        let base = || {
+            let mut f = Function::new("f", Signature::new(&[Type::I32], &[]));
+            let entry = f.append_block();
+            let p = f.append_block_param(entry, Type::I32);
+            let add = f.make_inst(InstData::Binary { op: BinaryOp::Iadd, args: [p, p] }, &[Type::I32]);
+            f.append_inst(entry, add);
+            let ret = f.make_inst(InstData::Return { args: ValueList::EMPTY }, &[]);
+            f.append_inst(entry, ret);
+            (f, entry, add)
+        };
+        verify_function(&base().0, None).unwrap();
+
+        // A value that claims to be a parameter the block does not have.
+        let (mut f, entry, add) = base();
+        let stray = f.make_value(Type::I32, ValueDef::Param(entry, 1));
+        let InstData::Binary { args, .. } = &mut f.insts[add.index()] else { panic!() };
+        args[1] = stray;
+        assert!(message(&f).contains("is not parameter 1"), "{}", message(&f));
+
+        // A stray value that claims an in-bounds parameter slot owned by another value.
+        let (mut f, entry, add) = base();
+        let stray = f.make_value(Type::I32, ValueDef::Param(entry, 0));
+        let InstData::Binary { args, .. } = &mut f.insts[add.index()] else { panic!() };
+        args[1] = stray;
+        assert!(message(&f).contains("is not parameter 0"), "{}", message(&f));
+
+        // A value that claims to be a result the instruction does not have.
+        let (mut f, entry, add) = base();
+        let c = f.make_inst(InstData::Iconst { ty: Type::I32, imm: 1 }, &[Type::I32]);
+        f.blocks[entry.index()].insts.insert(0, c);
+        let stray = f.make_value(Type::I32, ValueDef::Result(c, 1));
+        let InstData::Binary { args, .. } = &mut f.insts[add.index()] else { panic!() };
+        args[1] = stray;
+        assert!(message(&f).contains("is not result 1"), "{}", message(&f));
+
+        // A stray value that claims an in-bounds result slot owned by another value.
+        let (mut f, entry, add) = base();
+        let c = f.make_inst(InstData::Iconst { ty: Type::I32, imm: 1 }, &[Type::I32]);
+        f.blocks[entry.index()].insts.insert(0, c);
+        let stray = f.make_value(Type::I32, ValueDef::Result(c, 0));
+        let InstData::Binary { args, .. } = &mut f.insts[add.index()] else { panic!() };
+        args[1] = stray;
+        assert!(message(&f).contains("is not result 0"), "{}", message(&f));
+
+        // Unused values keep a stale position after a pass removes their
+        // parameter: only operands are checked.
+        let (mut f, entry, _) = base();
+        f.make_value(Type::I32, ValueDef::Param(entry, 7));
+        verify_function(&f, None).unwrap();
+    }
 
     #[test]
     fn a_single_block_is_checked_by_position() {

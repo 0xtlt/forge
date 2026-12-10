@@ -214,11 +214,8 @@ pub struct Function {
     pub opt_cap: u8,
     /// Per-function size optimization level (`-Copt-level=s`/`z`), preserved
     /// across whole-program LTO when a dependency crate was compiled for size.
-    /// Carried by the text and wire (`forge-lto 7`) formats; legacy bincode
-    /// `forge-lto 3` bodies predate it and keep their layout. Because this
-    /// field is `#[serde(skip)]`, `FunctionCache`'s bincode round-trip drops
-    /// it (along with `ptr_32` and `stack_protector`), so callers restoring
-    /// from cache must re-apply those fields from the source body.
+    /// Carried by the text and wire (`forge-lto 7` and `FunctionCache`) formats;
+    /// legacy bincode `forge-lto 3` bodies predate it and keep their layout.
     #[serde(skip)]
     pub opt_size: OptSize,
     /// The body went through inlining and the early pipeline in its own
@@ -295,6 +292,32 @@ impl Function {
     #[inline]
     pub fn ptr_bytes(&self) -> u32 {
         if self.ptr_32 { 4 } else { 8 }
+    }
+
+    /// True if this function's signature, values, or laid-out instructions use
+    /// `Type::V256`, `VConcat`, `VHalf`, or any 256-bit `VecShape`.
+    pub fn uses_v256(&self) -> bool {
+        self.sig.uses_v256()
+            || self.sigs.iter().any(Signature::uses_v256)
+            || self.values.iter().any(|v| v.ty == Type::V256)
+            || self.layout_insts().any(|(_, i)| match *self.inst(i) {
+                InstData::VConcat { .. }
+                | InstData::VHalf { .. }
+                | InstData::Load { ty: Type::V256, .. }
+                | InstData::AtomicLoad { ty: Type::V256, .. }
+                | InstData::AtomicRmw { ty: Type::V256, .. }
+                | InstData::AtomicCas { ty: Type::V256, .. } => true,
+                InstData::Splat { shape, .. }
+                | InstData::ExtractLane { shape, .. }
+                | InstData::InsertLane { shape, .. }
+                | InstData::VUnary { shape, .. }
+                | InstData::VBinary { shape, .. }
+                | InstData::VIcmp { shape, .. }
+                | InstData::VFcmp { shape, .. }
+                | InstData::VReduce { shape, .. }
+                | InstData::VBitmask { shape, .. } => shape.wide(),
+                _ => false,
+            })
     }
 
     // ---------------------------------------------------------------- blocks
@@ -548,7 +571,8 @@ impl Function {
             | InstData::ExtractLane { arg, .. }
             | InstData::VUnary { arg, .. }
             | InstData::VReduce { arg, .. }
-            | InstData::VBitmask { arg, .. } => f(*arg),
+            | InstData::VBitmask { arg, .. }
+            | InstData::VHalf { arg, .. } => f(*arg),
             InstData::VSelect { args } => args.iter().for_each(|&v| f(v)),
             InstData::Binary { args, .. }
             | InstData::Overflow { args, .. }
@@ -558,7 +582,8 @@ impl Function {
             | InstData::VBinary { args, .. }
             | InstData::VIcmp { args, .. }
             | InstData::VFcmp { args, .. }
-            | InstData::Shuffle { args, .. } => {
+            | InstData::Shuffle { args, .. }
+            | InstData::VConcat { args } => {
                 f(args[0]);
                 f(args[1])
             }
@@ -640,7 +665,8 @@ impl Function {
             | InstData::ExtractLane { arg, .. }
             | InstData::VUnary { arg, .. }
             | InstData::VReduce { arg, .. }
-            | InstData::VBitmask { arg, .. } => *arg = f(*arg),
+            | InstData::VBitmask { arg, .. }
+            | InstData::VHalf { arg, .. } => *arg = f(*arg),
             InstData::VSelect { args } => args.iter_mut().for_each(|v| *v = f(*v)),
             InstData::Binary { args, .. }
             | InstData::Overflow { args, .. }
@@ -650,7 +676,8 @@ impl Function {
             | InstData::VBinary { args, .. }
             | InstData::VIcmp { args, .. }
             | InstData::VFcmp { args, .. }
-            | InstData::Shuffle { args, .. } => {
+            | InstData::Shuffle { args, .. }
+            | InstData::VConcat { args } => {
                 args[0] = f(args[0]);
                 args[1] = f(args[1])
             }

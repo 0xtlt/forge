@@ -844,7 +844,7 @@ fn affine(f: &Function, v: Value) -> (AffBase, i64) {
 }
 
 /// `v` without `nonnull` markers (pointer induction variables).
-fn strip_nonnull(f: &Function, v: Value) -> Value {
+pub(crate) fn strip_nonnull(f: &Function, v: Value) -> Value {
     let mut v = f.resolve(v);
     while let Some(&InstData::Unary { op: UnaryOp::NonNull, arg, .. }) = f.value_inst_data(v) {
         v = f.resolve(arg);
@@ -1352,7 +1352,8 @@ fn plans(f: &Function, decls: &ModuleDecls, cfg: &Cfg, dt: &DomTree, li: &LoopIn
 }
 
 /// Cost every [`unroll`] round under `lim` adds to `f`, per loop header:
-/// copies keep what does not fold.
+/// copies keep what does not fold (a guarded copy also keeps its exit test),
+/// plus the last copy, which is the header alone.
 ///
 /// [`run`] unrolls in up to [`ROUNDS`] rounds: a round copies every loop it
 /// can, the folds after it (`cfg_simplify`, `instcombine`, `dce`) make the
@@ -1387,22 +1388,39 @@ pub fn copies_cost(f: &Function, decls: &ModuleDecls, level: OptLevel, lim: &Lim
             }
             let fc = FoldCx::new(work, p.header, &p.blocks, &in_loop, p.iv);
             let test = work.terminator(p.header);
-            let (mut whole, mut kept) = (0usize, 0usize);
+            // A guarded copy keeps the header's exit branch (copies `0..k`),
+            // so the branch and its compare do not fold there.
+            let guarded_cond = if p.guarded {
+                test.and_then(|t| match *work.inst(t) {
+                    InstData::Brif { cond, .. } => work.value_inst(work.resolve(cond)),
+                    _ => None,
+                })
+            } else {
+                None
+            };
+            let (mut whole, mut kept, mut last) = (0usize, 0usize, 0usize);
             for &b in &p.blocks {
                 for &i in work.block_insts(b) {
                     let c = cost(work, i);
                     whole += c;
-                    let folds = (Some(i) == test && !p.guarded)
-                        || match *work.inst(i) {
-                            InstData::Brif { cond, .. } => fc.class(work, cond, false, 0) != Fold::Varies,
-                            _ => work.inst_results(i).next().is_some_and(|r| fc.class(work, r, false, 0) != Fold::Varies),
-                        };
+                    let kept_test = p.guarded && (Some(i) == test || Some(i) == guarded_cond);
+                    let folds = !kept_test
+                        && ((Some(i) == test && !p.guarded)
+                            || match *work.inst(i) {
+                                InstData::Brif { cond, .. } => fc.class(work, cond, false, 0) != Fold::Varies,
+                                _ => work.inst_results(i).next().is_some_and(|r| fc.class(work, r, false, 0) != Fold::Varies),
+                            });
                     if !folds {
                         kept += c;
+                        // Copy `trips` is the header alone and its branch is a
+                        // jump there: do not count its test again.
+                        if b == p.header && Some(i) != test && Some(i) != guarded_cond {
+                            last += c;
+                        }
                     }
                 }
             }
-            let extra = (p.trips as usize * kept).saturating_sub(whole);
+            let extra = (p.trips as usize * kept + last).saturating_sub(whole);
             if extra > 0 {
                 round.push((p.header, extra));
             }

@@ -610,7 +610,7 @@ fn coalesce_slots(f: &mut Function, cx: &PassCtx) -> bool {
                 let &[b] = blocks.as_slice() else { return false };
                 crate::util::stack_addr_stays_local(
                     f, b, f.block_insts(b), StackSlot::new(s), &sc.outside, cx.decls,
-                    |callee, k| crate::fnattr::summary_of(cx, callee).is_some_and(|s| s.arg_nocapture(k)),
+                    |callee| crate::fnattr::summary_of(cx, callee),
                 )
             })
             .collect()

@@ -95,6 +95,12 @@ impl TargetIsa for Aarch64Isa {
         func: &Function,
         ctx: &mut CodegenContext,
     ) -> Result<CompiledFunction, CodegenError> {
+        if func.uses_v256() {
+            return Err(CodegenError::Unsupported(format!(
+                "{}: 256-bit vectors (v256) are not supported on aarch64",
+                func.name
+            )));
+        }
         // Unwind edges in the form the lowering expects (already the case
         // for modules compiled through `forge::compile_module`).
         let split = forge_ir::unwind::needs_unwind_split(func).then(|| {
@@ -143,4 +149,27 @@ pub fn isa(triple: Triple) -> Box<dyn TargetIsa> {
 pub(crate) fn no_tail_calls() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *V.get_or_init(|| std::env::var("FORGE_NO_TAIL_CALLS").is_ok_and(|v| v != "0"))
+}
+
+#[cfg(test)]
+mod v256_tests {
+    use super::*;
+
+    #[test]
+    fn v256_functions_return_unsupported() {
+        let srcs = [
+            "func @v256_param(v256) -> v256 export {\nblock0(v0: v256):\n  return v0\n}\n",
+            "func @v256_concat(v128) -> v128 export {\nblock0(v0: v128):\n  v1 = vconcat v0, v0\n  v2 = vhalf.hi v1\n  return v2\n}\n",
+            "func @v256_wide_op(i32) -> i32 export {\nblock0(v0: i32):\n  v1 = splat.i32x8 v0\n  v2 = viadd.i32x8 v1, v1\n  v3 = extractlane.i32x8 v2, 7\n  return v3\n}\n",
+            "func @v256_mem(i64) export {\nblock0(p: i64):\n  v0 = load.v256 p\n  store v0, p\n  return\n}\n",
+        ];
+        let isa = Aarch64Isa::new(Triple::parse("aarch64-apple-darwin").unwrap());
+        let mut ctx = CodegenContext::default();
+        for src in srcs {
+            let m = forge_ir::parse::parse_module(src).unwrap();
+            let (_, f) = m.defined_funcs().next().unwrap();
+            let err = isa.compile_function(&m.decls, f, &mut ctx).unwrap_err();
+            assert!(matches!(err, CodegenError::Unsupported(_)), "expected Unsupported, got {err:?}");
+        }
+    }
 }

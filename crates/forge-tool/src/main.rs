@@ -3,12 +3,12 @@
 //! Cargo front-end (see `front.rs`, `wrapper.rs`, `store.rs`):
 //!
 //! ```text
-//! forge build | run | test | check | ... [cargo args] [--llvm] [--unwind] [--no-store] [--host-macros]
+//! forge build | run | test | check | ... [cargo args] [--llvm] [--unwind] [--no-store] [--explain-misses] [--host-macros]
 //!             [--no-llvm-fallback] [--power auto|eco|max]
 //! forge <any other cargo command>    # passed to cargo unchanged
 //! forge watch [-x CMD]... [-w PATH]  # run forge commands again when sources change
 //! forge test --fast [-j N] ...       # every test in its own process, in parallel
-//! forge store status | gc | verify | path | config  # the shared build store
+//! forge store status | gc | verify | explain | path | config | s3 check  # the shared build store
 //! forge worktree seed [FROM]         # reuse another worktree's target dir
 //! forge du [DIR]                     # real disk use of a target dir
 //! forge dist [--targets LIST]        # release archives + SHA256SUMS per target
@@ -42,6 +42,7 @@ mod deps;
 mod dist;
 mod docker;
 mod doctor;
+mod explain;
 #[cfg(target_os = "macos")]
 mod framework;
 mod front;
@@ -55,6 +56,7 @@ mod native_cache;
 mod native_objects;
 mod power;
 mod private_tmp;
+mod s3;
 mod scheduler;
 mod self_update;
 mod semver;
@@ -109,6 +111,9 @@ fn usage() -> ExitCode {
          \x20                  unless the profile says panic = \"abort\"; wasm32 units that unwind\n\
          \x20                  stay on LLVM)\n\
          \x20     --no-store   do not read or write the shared store\n\
+         \x20     --explain-misses  record what went into the key of each unit stored or reused, and end\n\
+         \x20                  with why units were compiled instead of taken from the store (also\n\
+         \x20                  FORGE_EXPLAIN_MISSES=1; off by default, and then free)\n\
          \x20     --host-macros  compile proc-macros and host libraries with Forge too (macOS\n\
          \x20                  and Linux glibc hosts; also FORGE_HOST_MACROS=1; one that rustc cannot\n\
          \x20                  load goes back to LLVM)\n\
@@ -124,11 +129,13 @@ fn usage() -> ExitCode {
          \x20             [--filter SUBSTR] [--ignored | --include-ignored] [--list] [--no-capture]\n\
          \x20             [--slow SECS] [--build-jobs N]\n\
          \x20                  every test in its own process, in parallel (forge test --fast --help)\n\
-         \x20 forge store status | gc [--older-than DAYS] [--max-size N[K|M|G]] [--all] | verify [--dry-run] | path\n\
+         \x20 forge store status | gc [--older-than DAYS] [--max-size N[K|M|G]] [--all] | verify [--dry-run] | path | s3 check\n\
+         \x20 forge store explain PACKAGE[@VERSION]   how the stored variants of a package differ (key records\n\
+         \x20                  of --explain-misses builds)\n\
          \x20 forge store config [set [--project [DIR]] PATH | unset [--project [DIR]]]\n\
          \x20 forge store config set --max-size N[K|M|G] | unset --max-size   collect the store after builds\n\
          \x20 forge du [DIR]                     real disk use of a target dir\n\
-         \x20 forge worktree seed [FROM] [--force]   clone another worktree's dependencies into target\n\
+         \x20 forge worktree seed [FROM] [--force]   clone another worktree's dependencies into target (Unix)\n\
          \x20 forge dist [--targets LIST] [--out-dir DIR] [--format auto|tar.gz|zip|none] [--dry-run] [--json]\n\
          \x20                                    build the package for each target (macos-arm64, linux-x64,\n\
          \x20                                    windows-x64, wasi, all-desktop, a triple...) and pack the\n\
@@ -197,11 +204,39 @@ fn parse_args(mut it: impl Iterator<Item = String>) -> Option<Args> {
             _ if s.starts_with("--target=") => a.triple = Some(s["--target=".len()..].to_string()),
             "-j" => a.threads = it.next()?.parse().ok()?,
             "-n" => a.iters = it.next()?.parse().ok()?,
+            "--big" => a.rest.push(s),
+            // An option is not a path: `forge gen --help` must not write a
+            // file named `--help`.
+            _ if s.len() > 1 && s.starts_with('-') => return None,
             _ if a.input.is_none() => a.input = Some(s),
             _ => a.rest.push(s),
         }
     }
     Some(a)
+}
+
+#[test]
+fn ir_tool_options_are_not_taken_for_paths() {
+    let parse = |items: &[&str]| parse_args(items.iter().map(|s| s.to_string()));
+    for argv in [&["gen", "--help"][..], &["opt", "-h"], &["compile", "--bogus", "in.fir"], &["gen", "out.fir", "--size", "5"]] {
+        assert!(parse(argv).is_none(), "{argv:?}");
+    }
+    let a = parse(&["gen", "--big", "out.fir", "20"]).unwrap();
+    assert_eq!((a.input.as_deref(), a.rest.as_slice()), (Some("out.fir"), &["--big".to_string(), "20".to_string()][..]));
+    let a = parse(&["compile", "in.fir", "-o", "-", "-O2", "--target=x86_64-unknown-linux-gnu"]).unwrap();
+    assert_eq!((a.input.as_deref(), a.output.as_deref()), (Some("in.fir"), Some("-")));
+}
+
+#[test]
+fn gen_takes_the_count_after_big() {
+    let dir = store::test_dir("gen-count-after-big");
+    let out = dir.join("out.fir");
+    let a = parse_args(["gen", "--big", out.to_str().unwrap(), "3"].into_iter().map(str::to_string)).unwrap();
+    run(a).unwrap();
+    // One `iconst.i64` per diamond segment: 3, not the default 1000.
+    let text = std::fs::read_to_string(&out).unwrap();
+    assert_eq!(text.matches("iconst.i64").count(), 3);
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 fn load(path: &str) -> Result<forge::ir::Module, String> {
@@ -287,12 +322,12 @@ fn run(a: Args) -> Result<(), String> {
         "bench" => {
             let input = a.input.clone().ok_or("missing input")?;
             let m = load(&input)?;
-            bench(m, &a);
-            Ok(())
+            bench(m, &a)
         }
         "gen" => {
             let out = a.input.clone().ok_or("missing output path")?;
-            let n: usize = a.rest.first().and_then(|s| s.parse().ok()).unwrap_or(1000);
+            // `--big` is one more positional: `gen out.fir --big 20`.
+            let n: usize = a.rest.iter().find_map(|s| s.parse().ok()).unwrap_or(1000);
             let text = if a.rest.iter().any(|s| s == "--big") { gen_big(n) } else { gen_module(n) };
             std::fs::write(&out, text).map_err(|e| e.to_string())
         }
@@ -333,9 +368,9 @@ fn thread_cpu_secs() -> f64 {
     ts.sec as f64 + ts.nsec as f64 * 1e-9
 }
 
-fn bench(m: forge::ir::Module, a: &Args) {
+fn bench(m: forge::ir::Module, a: &Args) -> Result<(), String> {
     let opts = options(a);
-    let isa = forge::lookup_isa(&opts.triple).unwrap();
+    let isa = forge::lookup_isa(&opts.triple).map_err(|e| e.to_string())?;
     // Optimize once (the optimizer is measured separately).
     let mut m2 = m.clone();
     let t0 = Instant::now();
@@ -347,7 +382,7 @@ fn bench(m: forge::ir::Module, a: &Args) {
     for _ in 0..a.iters.max(1) {
         let t = Instant::now();
         let c0 = thread_cpu_secs();
-        let (funcs, st) = forge::compile_functions(&*isa, &m2, opts.threads).unwrap();
+        let (funcs, st) = forge::compile_functions(&*isa, &m2, opts.threads).map_err(|e| e.to_string())?;
         let dt = t.elapsed().as_secs_f64();
         best_cpu = best_cpu.min(thread_cpu_secs() - c0);
         best = best.min(dt);
@@ -356,7 +391,7 @@ fn bench(m: forge::ir::Module, a: &Args) {
     }
     let st = stats.unwrap();
     let t = Instant::now();
-    let (funcs, _) = forge::compile_functions(&*isa, &m2, opts.threads).unwrap();
+    let (funcs, _) = forge::compile_functions(&*isa, &m2, opts.threads).map_err(|e| e.to_string())?;
     let obj = forge::codegen_object(&*isa, &m2, &funcs);
     let obj_time = t.elapsed().as_secs_f64() - best;
     println!(
@@ -378,6 +413,15 @@ fn bench(m: forge::ir::Module, a: &Args) {
         );
     }
     println!("object writing: ~{:.2} ms ({} bytes)", obj_time.max(0.0) * 1e3, obj.len());
+    Ok(())
+}
+
+#[test]
+fn bench_reports_an_unsupported_target() {
+    let m = forge::ir::parse::parse_module("func @f(i64) -> i64 export {\nblock0(v0: i64):\n  return v0\n}\n").unwrap();
+    let a = parse_args(["bench", "f.fir", "--target", "bogus-tgt"].into_iter().map(str::to_string)).unwrap();
+    let err = bench(m, &a).unwrap_err();
+    assert!(err.contains("unsupported architecture"), "{err}");
 }
 
 fn forge_opt_optimize(m: &mut forge::ir::Module, level: OptLevel) {
@@ -591,6 +635,12 @@ fn main() -> ExitCode {
         Some("store") => return child_exit_code(front::store_cmd(&argv[1..])),
         #[cfg(unix)]
         Some("worktree") => return child_exit_code(worktree::cmd(&argv[1..])),
+        // Not cargo's either: cargo would only say it has no such command.
+        #[cfg(not(unix))]
+        Some("worktree") => {
+            eprintln!("forge: `forge worktree seed` is only available on Unix");
+            return ExitCode::FAILURE;
+        }
         Some("du") => return child_exit_code(front::du_cmd(&argv[1..])),
         Some("doctor") => return child_exit_code(doctor::run(&argv[1..])),
         Some("audit") => return child_exit_code(audit::run(&argv[1..])),

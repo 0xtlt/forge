@@ -2,6 +2,8 @@
 //! stand-ins for rustup's toolchains.
 #![cfg(unix)]
 
+mod common;
+
 use std::fs;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -84,9 +86,7 @@ fn a_failed_release_setup_leaves_the_previous_installation_intact() {
 }
 
 fn script(path: &Path, text: &str) {
-    fs::create_dir_all(path.parent().unwrap()).unwrap();
-    fs::write(path, format!("#!/bin/sh\n{text}\n")).unwrap();
-    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+    common::write_executable(path, &format!("#!/bin/sh\n{text}\n"));
 }
 
 impl Fixture {
@@ -128,6 +128,7 @@ impl Fixture {
         script(
             &dir.join("bin/cargo"),
             "if [ \"$1\" = -vV ]; then echo 'cargo 1.102.0-nightly'; exit 0; fi\n\
+             if [ \"$1\" = clean ]; then echo \"cargo=$0 clean\"; exit 0; fi\n\
              echo \"cargo=$0 toolchain=$RUSTUP_TOOLCHAIN backend=$__FORGE_BACKEND threads=$__FORGE_THREADS\"\n\
              exec \"$RUSTC_WRAPPER\" \"$RUSTC\" --crate-name demo --edition=2021 src/lib.rs --crate-type lib --emit=link -C metadata=0 --out-dir \"$PWD/target\"",
         );
@@ -151,11 +152,23 @@ impl Fixture {
         self.run(&self.exe(), args, env)
     }
 
+    fn forge_in(&self, dir: &Path, args: &[&str], env: &[(&str, &str)]) -> Out {
+        self.run_in(dir, &self.exe(), args, env)
+    }
+
     fn run(&self, exe: &Path, args: &[&str], env: &[(&str, &str)]) -> Out {
         self.output(self.command(exe, args, env))
     }
 
+    fn run_in(&self, dir: &Path, exe: &Path, args: &[&str], env: &[(&str, &str)]) -> Out {
+        self.output(self.command_in(dir, exe, args, env))
+    }
+
     fn command(&self, exe: &Path, args: &[&str], env: &[(&str, &str)]) -> Command {
+        self.command_in(&self.0.join("project"), exe, args, env)
+    }
+
+    fn command_in(&self, dir: &Path, exe: &Path, args: &[&str], env: &[(&str, &str)]) -> Command {
         let mut cmd = Command::new(exe);
         for (name, _) in std::env::vars_os() {
             let text = name.to_string_lossy();
@@ -164,7 +177,7 @@ impl Fixture {
             }
         }
         cmd.args(args)
-            .current_dir(self.0.join("project"))
+            .current_dir(dir)
             .env("FORGE_HOME", self.home())
             .env("RUSTUP_HOME", self.0.join("rustup"))
             .env("CARGO_HOME", self.0.join("cargo-home"))
@@ -499,6 +512,49 @@ fn a_newer_nightly_does_not_disable_the_plugin() {
 }
 
 #[test]
+fn different_cargos_are_reported_by_compiling_and_pass_through_commands() {
+    let f = Fixture::new("different-cargos");
+    f.setup();
+    let compiling = f.toolchain_dir(PINNED).join("bin/cargo");
+    let pass_through = f.0.join("cargo-home/bin/cargo");
+    script(&pass_through, "echo 'pass-through clean'; exit 0");
+    let notice = format!(
+        "forge: compiling commands use {}; pass-through commands use {}",
+        compiling.display(),
+        pass_through.display()
+    );
+
+    for args in [&["build", "--no-store"][..], &["clean"][..]] {
+        let out = f.forge(args, &[]);
+        assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+        assert_eq!(out.stderr.matches(&notice).count(), 1, "missing or duplicate notice in:\n{}{}", out.stdout, out.stderr);
+    }
+    // Cargo's quiet flag also silences Forge's notices.
+    for args in [&["build", "--no-store", "--quiet"][..], &["clean", "--quiet"][..]] {
+        let out = f.forge(args, &[]);
+        assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+        assert!(!out.stderr.contains(&notice), "quiet command printed the notice:\n{}", out.stderr);
+    }
+}
+
+#[test]
+fn matching_cargos_are_not_reported_by_compiling_or_pass_through_commands() {
+    let f = Fixture::new("matching-cargos");
+    f.setup();
+    let compiling = f.toolchain_dir(PINNED).join("bin/cargo");
+    let pass_through = f.0.join("cargo-home/bin/cargo");
+    fs::create_dir_all(pass_through.parent().unwrap()).unwrap();
+    fs::hard_link(&compiling, &pass_through).unwrap();
+    let notice = "compiling commands use";
+
+    for args in [&["build", "--no-store"][..], &["clean"][..]] {
+        let out = f.forge(args, &[]);
+        assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+        assert!(!out.stderr.contains(notice), "matching cargos produced a notice:\n{}", out.stderr);
+    }
+}
+
+#[test]
 fn each_choice_of_a_toolchain_comes_before_the_next() {
     let f = Fixture::new("precedence");
     f.setup();
@@ -591,8 +647,7 @@ fn a_toolchain_without_a_working_cargo_is_not_used() {
     unusable("cargo");
     script(&cargo, "echo hello");
     unusable("cargo");
-    fs::write(&cargo, &text).unwrap();
-    fs::set_permissions(&cargo, fs::Permissions::from_mode(0o755)).unwrap();
+    common::write_executable(&cargo, &text);
     assert_eq!(f.doctor(&[]).code, 0);
     fs::remove_file(f.toolchain_dir(PINNED).join("bin/rustc")).unwrap();
     unusable("rustc");
@@ -1836,4 +1891,119 @@ fn no_llvm_fallback_refuses_units_rustflags_take_from_forge() {
     // Forge's own plugin, named in the flags, is Forge: the build succeeds.
     let out = f.forge(&strict, &[("DEMO_FLAGS", &forge_backend)]);
     assert!(out.code == 0 && rustc_ran(&out) && out.stdout.contains(&forge_backend), "{}{}", out.stdout, out.stderr);
+}
+
+#[test]
+fn directory_flag_uses_target_projects_eager_note() {
+    let f = Fixture::new("eager-note-dir");
+    f.setup();
+    let cargo = f.toolchain_dir(PINNED).join("bin/cargo");
+    script(
+        &cargo,
+        "if [ \"$1\" = -vV ]; then echo 'cargo 1.102.0-nightly'; exit 0; fi\n\
+         echo \"lazy=${FORGE_LAZY_LIBS:-unset}\"\n\
+         if [ -z \"$FORGE_LAZY_LIBS\" ] && [ \"${FAIL_ON_UNSET:-0}\" = 1 ]; then\n\
+             printf 'eager\\tdemo\\n' >> \"$__FORGE_SESSION\"\n\
+             exit 1\n\
+         fi",
+    );
+    let other = f.0.join("other");
+    let third = f.0.join("third");
+    for dir in [&other, &third] {
+        fs::create_dir_all(dir.join("src")).unwrap();
+        fs::write(dir.join("Cargo.toml"), "[package]\nname = \"other\"\nversion = \"0.1.0\"\n").unwrap();
+        fs::write(dir.join("src/lib.rs"), "").unwrap();
+    }
+
+    // `-C ../other` records the eager note for `other`, not the caller's cwd.
+    let via_dir = f.forge(&["-Z", "unstable-options", "-C", "../other", "build", "--no-store"], &[("FAIL_ON_UNSET", "1")]);
+    assert_eq!(via_dir.code, 0, "{}{}", via_dir.stdout, via_dir.stderr);
+    assert_eq!(via_dir.stdout.lines().collect::<Vec<_>>(), vec!["lazy=unset", "lazy=0"]);
+
+    let in_other = f.forge_in(&other, &["build", "--no-store"], &[]);
+    assert_eq!(in_other.code, 0, "{}{}", in_other.stdout, in_other.stderr);
+    assert_eq!(in_other.stdout.trim(), "lazy=0");
+
+    let in_caller = f.forge(&["build", "--no-store"], &[]);
+    assert_eq!(in_caller.code, 0, "{}{}", in_caller.stdout, in_caller.stderr);
+    assert_eq!(in_caller.stdout.trim(), "lazy=unset");
+
+    // `--manifest-path ../third/Cargo.toml` records the eager note for `third`, not the caller's cwd.
+    let via_manifest = f.forge(&["build", "--manifest-path", "../third/Cargo.toml", "--no-store"], &[("FAIL_ON_UNSET", "1")]);
+    assert_eq!(via_manifest.code, 0, "{}{}", via_manifest.stdout, via_manifest.stderr);
+    assert_eq!(via_manifest.stdout.lines().collect::<Vec<_>>(), vec!["lazy=unset", "lazy=0"]);
+
+    let in_third = f.forge_in(&third, &["build", "--no-store"], &[]);
+    assert_eq!(in_third.code, 0, "{}{}", in_third.stdout, in_third.stderr);
+    assert_eq!(in_third.stdout.trim(), "lazy=0");
+
+    let in_caller = f.forge(&["build", "--no-store"], &[]);
+    assert_eq!(in_caller.code, 0, "{}{}", in_caller.stdout, in_caller.stderr);
+    assert_eq!(in_caller.stdout.trim(), "lazy=unset");
+}
+
+#[test]
+fn directory_flag_uses_target_projects_toolchain_in_test_fast() {
+    let f = Fixture::new("dir-flag-test-fast");
+    f.setup();
+    let stable_driver = "1122334455667788";
+    let stable_plugin = f.0.join("stable-plugin").join(PLUGIN);
+    fs::create_dir_all(stable_plugin.parent().unwrap()).unwrap();
+    fs::write(&stable_plugin, format!("\0@rpath/librustc_driver-{stable_driver}.{DLL}\0")).unwrap();
+    let stable_dir = f.toolchain_dir("1.100.1");
+    let version = format!("rustc 1.100.1 (20ddd0171 2026-11-25)\\ncommit-hash: 20ddd0171\\nhost: {HOST}\\nrelease: 1.100.1\\n");
+    script(&stable_dir.join("bin/rustc"), &format!("if [ \"$1\" = -vV ]; then printf '{version}'; exit 0; fi\necho \"rustc $*\""));
+    script(
+        &stable_dir.join("bin/cargo"),
+        "if [ \"$1\" = -vV ]; then echo 'cargo 1.100.1'; exit 0; fi\n\
+         prev=\n\
+         for a in \"$@\"; do\n\
+             if [ \"$prev\" = get ]; then echo \"error: config value \\`$a\\` is not set\" >&2; exit 1; fi\n\
+             prev=$a\n\
+         done\n\
+         case \" $* \" in *\" metadata \"*) echo '{\"packages\":[]}'; exit 0;; esac",
+    );
+    fs::create_dir_all(stable_dir.join("lib")).unwrap();
+    fs::write(stable_dir.join("lib").join(format!("librustc_driver-{stable_driver}.{DLL}")), "").unwrap();
+    assert_eq!(f.forge(&["setup", "--backend", stable_plugin.to_str().unwrap()], &[]).code, 0);
+
+    // Caller directory pins 1.100.1; `-C ../other` pins nightly-2026-11-13.
+    fs::write(f.0.join("project/rust-toolchain.toml"), "[toolchain]\nchannel = \"1.100.1\"\n").unwrap();
+    let other = f.0.join("other");
+    fs::create_dir_all(&other).unwrap();
+    let other_manifest = other.join("Cargo.toml");
+    fs::write(&other_manifest, "[package]\nname = \"other\"\nversion = \"0.1.0\"\n").unwrap();
+    fs::write(other.join("rust-toolchain.toml"), format!("[toolchain]\nchannel = \"{PINNED}\"\n")).unwrap();
+
+    let test_bin = f.0.join("other-test");
+    script(
+        &test_bin,
+        "case \"$*\" in\n\
+             \"--list --format terse\") echo 'checks_cargo: test'; exit 0;;\n\
+             \"--list --format terse --ignored\") exit 0;;\n\
+         esac\n\
+         echo \"CARGO=$CARGO\"\n\
+         case \"$CARGO\" in *nightly-2026-11-13*) exit 0;; *) exit 1;; esac",
+    );
+    let expected_cargo = f.toolchain_dir(PINNED).join("bin/cargo");
+    script(
+        &expected_cargo,
+        &format!(
+            "if [ \"$1\" = -vV ]; then echo 'cargo 1.102.0-nightly'; exit 0; fi\n\
+             prev=\n\
+             for a in \"$@\"; do\n\
+                 if [ \"$prev\" = get ]; then echo \"error: config value \\`$a\\` is not set\" >&2; exit 1; fi\n\
+                 prev=$a\n\
+             done\n\
+             case \" $* \" in *\" metadata \"*) echo '{{\"packages\":[]}}'; exit 0;; esac\n\
+             echo '{{\"reason\":\"compiler-artifact\",\"package_id\":\"path+file://{}#0.1.0\",\"manifest_path\":\"{}\",\"target\":{{\"kind\":[\"lib\"],\"name\":\"other\"}},\"profile\":{{\"test\":true}},\"executable\":\"{}\"}}'",
+            other.display(),
+            other_manifest.display(),
+            test_bin.display(),
+        ),
+    );
+
+    let out = f.forge(&["-Z", "unstable-options", "-C", "../other", "test", "--fast", "--no-capture"], &[]);
+    assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+    assert!(out.stdout.contains(&format!("CARGO={}", expected_cargo.display())), "{}{}", out.stdout, out.stderr);
 }

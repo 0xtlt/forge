@@ -93,6 +93,13 @@ fn schedule(f: &mut Function, b: Block) -> bool {
     // Keep the invoking call at the end: values defined before it can
     // be needed by cleanup code, even when the call does not use them.
     let n = f.end_insert_pos(b);
+    // A landingpad reads the exception pointer from the register the
+    // unwinder enters the block with (rax on x86-64, x0 on AArch64): it is
+    // the first instruction of its block, and nothing may run before it or
+    // it could clobber that register. Cleanup blocks are cold; leave them.
+    if insts[..n].iter().any(|&i| matches!(f.inst(i), InstData::LandingPad)) {
+        return false;
+    }
     let pos: FxHashMap<Inst, usize> = insts.iter().enumerate().map(|(k, &i)| (i, k)).collect();
     // preds / users within the block.
     let mut preds: Vec<SmallVec<[usize; 4]>> = vec![SmallVec::new(); n];
@@ -607,4 +614,55 @@ fn sink_constants(f: &mut Function, sc: &mut FschedScratch) -> bool {
         f.blocks[to.index()].insts.insert(at, i);
     }
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use forge_ir::parse::parse_module;
+
+    /// The unwinder enters a pad with the exception pointer in a fixed
+    /// register that only `landingpad` reads: scheduling may not move an
+    /// instruction before it.
+    #[test]
+    fn keeps_the_landingpad_first_in_a_cleanup_block() {
+        let src = r#"
+unwind
+func @f(f64, f64) -> f64 export {
+block0(a: f64, b: f64):
+  invoke block1, catch block2
+block1:
+  return a
+block2: cold
+  v0 = landingpad
+  k = fconst.f64 0x3ff8000000000000
+  d1 = fdiv a, b
+  d2 = fdiv d1, k
+  x = fadd d1, d2
+  y = fsub x, k
+  z = fadd y, d2
+  return z
+}
+"#;
+        let mut m = parse_module(src).unwrap();
+        forge_ir::verify::verify_module(&m).unwrap();
+        let id = m.decls.func_by_name("f").unwrap();
+        let decls = m.decls.clone();
+        let cx = PassCtx { decls: &decls, level: crate::OptLevel::O3, attrs: None };
+        let f = m.bodies[id.index()].as_mut().unwrap();
+        crate::run_pass("fsched", f, &cx);
+        let f = m.body(id).unwrap();
+        let pad = f
+            .layout
+            .iter()
+            .copied()
+            .find(|&b| f.block_insts(b).iter().any(|&i| matches!(f.inst(i), InstData::LandingPad)))
+            .unwrap();
+        assert!(
+            matches!(f.inst(f.block_insts(pad)[0]), InstData::LandingPad),
+            "scheduling moved code before the landingpad:\n{}",
+            forge_ir::print::function_to_string(f, Some(&decls))
+        );
+        forge_ir::verify::verify_function(f, Some(&decls)).unwrap();
+    }
 }

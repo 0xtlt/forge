@@ -260,6 +260,10 @@ pub struct FuncDecl {
     /// by the callee is also enabled on the caller.
     #[serde(skip)]
     pub target_features: Option<Box<TargetFeatures>>,
+    /// Explicit minimum function code alignment in bytes (`#[align(N)]`), or
+    /// `0` when unspecified (use the backend default).
+    #[serde(default)]
+    pub align: u32,
 }
 
 impl FuncDecl {
@@ -596,6 +600,7 @@ impl ModuleDecls {
             nocapture: 0,
             wasm_import: None,
             target_features: None,
+            align: 0,
         });
         self.func_names.insert_unique_with_hash(hash, id.0);
         id
@@ -978,6 +983,7 @@ pub fn try_merge_modules(mods: Vec<Module>) -> Result<Module, String> {
                         ed.nounwind |= d.nounwind;
                         ed.cold |= d.cold;
                         ed.drop_glue |= d.drop_glue;
+                        ed.align = ed.align.max(d.align);
                         if !ed.linkage.is_definition() {
                             if ed.target_features.is_none() {
                                 ed.target_features = d.target_features;
@@ -998,17 +1004,35 @@ pub fn try_merge_modules(mods: Vec<Module>) -> Result<Module, String> {
                             replacement.nounwind |= ed.nounwind;
                             replacement.cold |= ed.cold;
                             replacement.drop_glue |= ed.drop_glue;
-                        } else if let Some(debug) = out.decls.debug.as_deref_mut() {
-                            // The debug entry must describe the prevailing body.
+                            replacement.align = replacement.align.max(ed.align);
+                        } else if defined
+                            && let Some(debug) = out.decls.debug.as_deref_mut()
+                        {
+                            // The debug entry must describe the prevailing body:
+                            // this module brings one. A declaration-only duplicate
+                            // leaves the earlier body (and its entry) in place.
                             debug.funcs.retain(|df| df.func != e);
                         }
                         *ed = replacement;
                         keep[i] = defined;
                         e
                     } else {
-                        // Already defined (weak duplicate): keep the first.
+                        // A duplicate definition: one body stays, the first
+                        // one - unless only this module brought a body.
                         if defined && el == d.linkage {
-                            home[e.index()] = HOME_SHARED;
+                            if edef {
+                                home[e.index()] = HOME_SHARED;
+                            } else {
+                                let ed = &mut out.decls.funcs[e.index()];
+                                let mut replacement = d;
+                                replacement.noreturn |= ed.noreturn;
+                                replacement.nounwind |= ed.nounwind;
+                                replacement.cold |= ed.cold;
+                                replacement.drop_glue |= ed.drop_glue;
+                                replacement.align = replacement.align.max(ed.align);
+                                *ed = replacement;
+                                keep[i] = true;
+                            }
                         }
                         e
                     }
@@ -1248,6 +1272,16 @@ fn is_anon_const(d: &DataDecl) -> bool {
     d.linkage == Linkage::Local && d.kind == DataKind::ReadOnly && d.section.is_none() && d.name.starts_with("__forge_alloc.")
 }
 
+/// True for a named, non-interposable immutable static defined in this module
+/// that an anonymous read-only constant with identical contents can redirect to
+/// (matching LLVM's `ConstantMerge` at `-O`).
+fn is_merge_target_static(d: &DataDecl) -> bool {
+    !is_anon_const(d)
+        && matches!(d.linkage, Linkage::Local | Linkage::Hidden)
+        && d.kind == DataKind::ReadOnly
+        && d.section.is_none()
+}
+
 /// Merges anonymous read-only constants with identical contents (bytes,
 /// alignment and relocations), as LLVM's `ConstantMerge` does for
 /// `unnamed_addr` constants. Every codegen unit of a crate holds its own copy
@@ -1259,18 +1293,41 @@ fn is_anon_const(d: &DataDecl) -> bool {
 /// Besides the size, each pointer in such a table is a rebase the dynamic
 /// loader applies at startup, on a page it has to copy.
 pub fn merge_identical_consts(m: &mut Module) -> usize {
+    merge_identical_consts_inner(m, false)
+}
+
+/// Like [`merge_identical_consts`], and also redirects anonymous read-only
+/// constants to matching non-interposable immutable statics defined in the
+/// module. Named statics themselves are never removed.
+pub fn merge_identical_consts_with_statics(m: &mut Module) -> usize {
+    merge_identical_consts_inner(m, true)
+}
+
+fn merge_identical_consts_inner(m: &mut Module, merge_into_statics: bool) -> usize {
     let n = m.decls.datas.len();
-    // `rep[i]`: the object `i` is merged into (itself when it stays); always
-    // an earlier object.
+    // `rep[i]`: the object `i` is merged into (itself when it stays).
     let mut rep: Vec<u32> = (0..n as u32).collect();
     let mut removed = 0;
 
     // Split candidates into zero-reloc (deduplicated once, zero allocations)
     // and with-relocs (iterated to fixpoint via zero-alloc hash buckets).
     let mut with_relocs: Vec<usize> = Vec::new();
+    let mut static_with_relocs: Vec<usize> = Vec::new();
     {
         let datas = &m.decls.datas;
         let mut zero_seen: FxHashMap<(u32, &[u8]), u32> = FxHashMap::default();
+        if merge_into_statics {
+            for (i, d) in datas.iter().enumerate() {
+                if !is_merge_target_static(d) {
+                    continue;
+                }
+                if d.relocs.is_empty() {
+                    zero_seen.entry((d.align, &d.bytes[..])).or_insert(i as u32);
+                } else {
+                    static_with_relocs.push(i);
+                }
+            }
+        }
         for (i, d) in datas.iter().enumerate() {
             if !is_anon_const(d) {
                 continue;
@@ -1293,7 +1350,7 @@ pub fn merge_identical_consts(m: &mut Module) -> usize {
 
     if !with_relocs.is_empty() {
         let mut by_hash: FxHashMap<u64, SmallVec<[u32; 1]>> =
-            FxHashMap::with_capacity_and_hasher(with_relocs.len(), Default::default());
+            FxHashMap::with_capacity_and_hasher(with_relocs.len() + static_with_relocs.len(), Default::default());
         let map_target = |target: Symbol, rep: &[u32]| match target {
             Symbol::Data(t) => Symbol::Data(DataId::new(rep[t.index()] as usize)),
             s => s,
@@ -1325,6 +1382,10 @@ pub fn merge_identical_consts(m: &mut Module) -> usize {
         loop {
             let mut changed = false;
             by_hash.clear();
+            for &s in &static_with_relocs {
+                let h = hash_reloc_data(&datas[s], &rep);
+                by_hash.entry(h).or_default().push(s as u32);
+            }
             for &i in &with_relocs {
                 if rep[i] != i as u32 {
                     continue;
@@ -1363,15 +1424,19 @@ pub fn merge_identical_consts(m: &mut Module) -> usize {
             m.decls.datas[root].used |= used;
         }
     }
-    // Compact the table and renumber the references.
-    let mut dmap: Vec<DataId> = Vec::with_capacity(n);
+    // Compact the table and renumber the references (two passes so a constant
+    // can redirect to a named static declared later in `datas`).
+    let mut dmap: Vec<DataId> = vec![DataId::new(0); n];
     let mut next = 0;
     for i in 0..n {
         if rep[i] == i as u32 {
-            dmap.push(DataId::new(next));
+            dmap[i] = DataId::new(next);
             next += 1;
-        } else {
-            dmap.push(dmap[rep[i] as usize]);
+        }
+    }
+    for i in 0..n {
+        if rep[i] != i as u32 {
+            dmap[i] = dmap[rep[i] as usize];
         }
     }
     let old = std::mem::take(&mut m.decls.datas);

@@ -486,6 +486,26 @@ fn unused_checks_dependencies_inherited_by_implicit_workspace_members() {
 }
 
 #[test]
+fn unused_and_outdated_show_manifests_without_verbatim_prefixes() {
+    let f = Fixture::new("plain-paths");
+    let manifest = f.write("proj/Cargo.toml", "[package]\nname = \"proj\"\nversion = \"0.1.0\"\n[dependencies]\nanyhow = \"1\"\n");
+    f.write("proj/src/lib.rs", "pub fn f() {}\n");
+    // What the user would type: no `\\?\` (Windows `canonicalize` adds it).
+    let plain = manifest.display().to_string().replace(r"\\?\", "");
+    let out = f.forge("proj", &["unused", "--json"], &[]);
+    let j = json(&out);
+    assert_eq!(j["packages"][0]["manifest"], plain.as_str());
+    assert_eq!(j["packages"][0]["unused"][0]["manifest"], plain.as_str());
+
+    f.write("proj/Cargo.toml", "[package\n");
+    for cmd in ["unused", "outdated"] {
+        let out = f.forge("proj", &[cmd], &[]);
+        assert_eq!(out.code, 2, "{}", out.stderr);
+        assert!(out.stderr.contains(&format!("{plain}: TOML parse error")), "{}", out.stderr);
+    }
+}
+
+#[test]
 fn unused_is_quiet_when_everything_is_used() {
     let f = unused_fixture("clean");
     let out = f.forge("ws", &["unused", "--manifest-path", "crates/lib/Cargo.toml"], &[]);
@@ -493,6 +513,26 @@ fn unused_is_quiet_when_everything_is_used() {
     assert!(out.stdout.contains("ok: no unused dependencies in 1 package"), "{}", out.stdout);
     let out = f.forge("ws", &["unused", "--bogus"], &[]);
     assert_eq!(out.code, 2);
+}
+
+#[test]
+fn unused_follows_the_lib_name_of_path_dependencies() {
+    let f = Fixture::new("unused-path-lib-name");
+    f.write("ws/Cargo.toml", "[workspace]\nmembers = [\"app\"]\n[workspace.dependencies]\nshared = { path = \"shared\" }\n");
+    f.write("ws/app/Cargo.toml", "[package]\nname = \"app\"\nversion = \"0.1.0\"\n[dependencies]\nhelper = { path = \"../helper\" }\nshared.workspace = true\nplain = { path = \"../plain\" }\n");
+    f.write("ws/app/src/lib.rs", "pub fn f() { gee::x(); common::y(); }\n");
+    f.write("ws/helper/Cargo.toml", "[package]\nname = \"helper\"\nversion = \"0.1.0\"\n[lib]\nname = \"gee\"\n");
+    f.write("ws/helper/src/lib.rs", "pub fn x() {}\n");
+    f.write("ws/shared/Cargo.toml", "[package]\nname = \"shared\"\nversion = \"0.1.0\"\n[lib]\nname = \"common\"\n");
+    f.write("ws/shared/src/lib.rs", "pub fn y() {}\n");
+    f.write("ws/plain/Cargo.toml", "[package]\nname = \"plain\"\nversion = \"0.1.0\"\n");
+    f.write("ws/plain/src/lib.rs", "pub fn z() {}\n");
+
+    let out = f.forge("ws/app", &["unused", "--json"], &[]);
+    assert_eq!(out.code, 1, "{}", out.stderr);
+    let j = json(&out);
+    let found: Vec<&str> = j["packages"][0]["unused"].as_array().unwrap().iter().map(|d| d["name"].as_str().unwrap()).collect();
+    assert_eq!(found, ["plain"]);
 }
 
 // ---------------------------------------------------------------- outdated

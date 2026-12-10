@@ -216,36 +216,54 @@ mod x86 {
         let l7_1 = __cpuid_count(7, 1);
         let ext1 = __cpuid(0x8000_0001);
 
+        let has_sse3 = is_x86_feature_detected!("sse3");
+        let has_pclmulqdq = is_x86_feature_detected!("pclmulqdq");
+        let has_ssse3 = is_x86_feature_detected!("ssse3");
+        let has_sse41 = is_x86_feature_detected!("sse4.1");
+        let has_sse42 = is_x86_feature_detected!("sse4.2");
         let has_aes = is_x86_feature_detected!("aes");
+        let has_bmi1 = is_x86_feature_detected!("bmi1");
+        let has_bmi2 = is_x86_feature_detected!("bmi2");
         let has_sha = is_x86_feature_detected!("sha");
         let has_popcnt = is_x86_feature_detected!("popcnt");
         let has_lzcnt = is_x86_feature_detected!("lzcnt");
 
+        assert_eq!(has_sse3, (l1.ecx & (1 << 0)) != 0, "sse3 std_detect vs cpuid");
+        assert_eq!(has_pclmulqdq, (l1.ecx & (1 << 1)) != 0, "pclmulqdq std_detect vs cpuid");
+        assert_eq!(has_ssse3, (l1.ecx & (1 << 9)) != 0, "ssse3 std_detect vs cpuid");
+        assert_eq!(has_sse41, (l1.ecx & (1 << 19)) != 0, "sse4.1 std_detect vs cpuid");
+        assert_eq!(has_sse42, (l1.ecx & (1 << 20)) != 0, "sse4.2 std_detect vs cpuid");
         assert_eq!(has_aes, (l1.ecx & (1 << 25)) != 0, "aes std_detect vs cpuid");
+        // On Intel CPUs without AVX (SKL052), std_detect clears BMI1/BMI2 even
+        // when the raw CPUID bits are set, so assert the one-way implication.
+        assert!(!has_bmi1 || (l7_0.ebx & (1 << 3)) != 0, "bmi1 std_detect implies cpuid");
+        assert!(!has_bmi2 || (l7_0.ebx & (1 << 8)) != 0, "bmi2 std_detect implies cpuid");
         assert_eq!(has_sha, (l7_0.ebx & (1 << 29)) != 0, "sha std_detect vs cpuid");
         assert_eq!(has_popcnt, (l1.ecx & (1 << 23)) != 0, "popcnt std_detect vs cpuid");
         assert_eq!(has_lzcnt, (ext1.ecx & (1 << 5)) != 0, "lzcnt std_detect vs cpuid");
 
         if assert_forge_mask {
-            assert_eq!(l1.ecx & !((1 << 23) | (1 << 25)), 0, "unexpected leaf 1 ecx bits: {:#x}", l1.ecx);
+            let l1_keep = (1 << 0) | (1 << 1) | (1 << 9) | (1 << 19) | (1 << 20) | (1 << 23) | (1 << 25);
+            let l7_ebx_keep = (1 << 3) | (1 << 8) | (1 << 29);
+            assert_eq!(l1.ecx & !l1_keep, 0, "unexpected leaf 1 ecx bits: {:#x}", l1.ecx);
             assert_eq!(l7_0.eax, 0, "leaf 7 subleaf 0 eax must be masked");
-            assert_eq!(l7_0.ebx & !(1 << 29), 0, "unexpected leaf 7 subleaf 0 ebx bits: {:#x}", l7_0.ebx);
+            assert_eq!(l7_0.ebx & !l7_ebx_keep, 0, "unexpected leaf 7 subleaf 0 ebx bits: {:#x}", l7_0.ebx);
             assert_eq!(l7_0.ecx, 0, "leaf 7 subleaf 0 ecx must be masked");
             assert_eq!(l7_0.edx, 0, "leaf 7 subleaf 0 edx must be masked");
             assert_eq!((l7_1.eax, l7_1.ebx, l7_1.ecx, l7_1.edx), (0, 0, 0, 0), "leaf 7 subleaf 1 must be masked");
             assert_eq!(ext1.ecx & !(1 << 5), 0, "unexpected ext1 ecx bits: {:#x}", ext1.ecx);
-            assert!(!is_x86_feature_detected!("sse3"));
-            assert!(!is_x86_feature_detected!("ssse3"));
-            assert!(!is_x86_feature_detected!("sse4.1"));
-            assert!(!is_x86_feature_detected!("sse4.2"));
             assert!(!is_x86_feature_detected!("avx"));
             assert!(!is_x86_feature_detected!("avx2"));
             assert!(!is_x86_feature_detected!("avx512f"));
             assert!(!is_x86_feature_detected!("vaes"));
+            assert!(!is_x86_feature_detected!("vpclmulqdq"));
+            assert!(!is_x86_feature_detected!("gfni"));
             assert!(!is_x86_feature_detected!("sha512"));
-            assert!(!is_x86_feature_detected!("bmi1"));
-            assert!(!is_x86_feature_detected!("bmi2"));
+            assert!(!is_x86_feature_detected!("sm3"));
+            assert!(!is_x86_feature_detected!("sm4"));
             assert!(!is_x86_feature_detected!("fma"));
+            assert!(!is_x86_feature_detected!("f16c"));
+            assert!(!is_x86_feature_detected!("xsave"));
         }
 
         // Keep SHA-NI functions live in codegen even on hosts without SHA-NI.

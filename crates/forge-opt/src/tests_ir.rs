@@ -2403,6 +2403,40 @@ block3(v30: i64):
 }
 
 #[test]
+fn loop_vectorize_clones_both_results_of_an_invariant_overflow_check() {
+    // b[i] = a[i] + (n as u8).saturating_sub(5), the saturating subtraction
+    // computed in the loop as `usub_overflow` + `select` on its flag.
+    let kern = r#"
+func @kern(i64, i64, i64) -> i64 local {
+block0(v0: i64, v1: i64, v2: i64):
+  v3 = iconst.i64 0
+  jump block1(v3)
+block1(v10: i64):
+  v11 = icmp ult v10, v2
+  brif v11, block2, block3(v10)
+block2:
+  v12 = iadd v0, v10
+  v13 = load.i8 notrap v12
+  v14 = trunc.i8 v2
+  v15 = iconst.i8 5
+  v16, v17 = usub_overflow v14, v15
+  v18 = iconst.i8 0
+  v19 = select v17, v18, v16
+  v20 = iadd v13, v19
+  v21 = iadd v1, v10
+  store notrap v20, v21
+  v22 = iconst.i64 1
+  v23 = iadd v10, v22
+  jump block1(v23)
+block3(v30: i64):
+  return v30
+}
+"#;
+    let src = int_driver(kern, 0, "i64");
+    check_vectorized(&src, &["viadd.i8x16"], &trip_offset_cases(4000));
+}
+
+#[test]
 fn loop_vectorize_pointer_induction_and_iv_data() {
     // for (p, q) in zip(src, dst): *q = (*p as f64 bits) ... with pointer IVs
     // `p != end` (step 8), and dst2[i] = i * 3 (induction used as data).
@@ -2720,6 +2754,149 @@ block3:
     check_all(src, &m, "drive", &slp_offset_cases());
 }
 
+#[test]
+fn slp_does_not_move_a_load_above_an_atomic_store() {
+    // The atomic store writes p+4 between the scalar loads, so packing them
+    // into one vector load would move it above the store. p is a private
+    // stack slot, which must not make the atomic look like a call that
+    // cannot touch it.
+    let src = r#"
+func @f(i32) -> i32, i32, i32, i32 export {
+  ss0 = slot 16 align 16
+  ss1 = slot 16 align 16
+block0(c: i32):
+  p = stack_addr ss0
+  q = stack_addr ss1
+  one = iconst.i32 1
+  two = iconst.i32 2
+  three = iconst.i32 3
+  four = iconst.i32 4
+  four64 = iconst.i64 4
+  seven = iconst.i32 7
+  store one, p
+  store two, p+4
+  store three, p+8
+  store four, p+12
+  p4 = iadd p, four64
+  x0 = load.i32 p
+  atomic_store relaxed seven, p4
+  x1 = load.i32 p+4
+  x2 = load.i32 p+8
+  x3 = load.i32 p+12
+  y0 = iadd x0, c
+  y1 = iadd x1, c
+  y2 = iadd x2, c
+  y3 = iadd x3, c
+  store y0, q
+  store y1, q+4
+  store y2, q+8
+  store y3, q+12
+  return y0, y1, y2, y3
+}
+"#;
+    let m = passes(src, &["slp", "dce"]);
+    assert_has(&text(&m, "f"), "atomic_store");
+    check_all(src, &m, "f", &[vec![Val::i32(10)]]);
+}
+
+#[test]
+fn slp_does_not_sink_a_store_below_a_relaxed_atomic_load() {
+    // A relaxed atomic_load is not a sync barrier, yet it can still read a
+    // private stack slot. Treating non-call opaque memory ops as calls would
+    // let SLP sink the packed store past the atomic_load.
+    let src = r#"
+func @f(i32) -> i32 export {
+  ss0 = slot 16 align 16
+  ss1 = slot 16 align 16
+block0(c: i32):
+  p = stack_addr ss0
+  q = stack_addr ss1
+  zero = iconst.i32 0
+  one = iconst.i32 1
+  two = iconst.i32 2
+  three = iconst.i32 3
+  four = iconst.i32 4
+  four64 = iconst.i64 4
+  store one, p
+  store two, p+4
+  store three, p+8
+  store four, p+12
+  store zero, q
+  store zero, q+4
+  store zero, q+8
+  store zero, q+12
+  x0 = load.i32 p
+  x1 = load.i32 p+4
+  x2 = load.i32 p+8
+  x3 = load.i32 p+12
+  y0 = iadd x0, c
+  y1 = iadd x1, c
+  y2 = iadd x2, c
+  y3 = iadd x3, c
+  q4 = iadd q, four64
+  store y0, q
+  store y1, q+4
+  r = atomic_load.i32 relaxed q4
+  store y2, q+8
+  store y3, q+12
+  return r
+}
+"#;
+    let m = passes(src, &["slp", "dce"]);
+    assert_has(&text(&m, "f"), "atomic_load");
+    check_all(src, &m, "f", &[vec![Val::i32(10)]]);
+}
+
+#[test]
+fn slp_does_not_sink_a_store_below_a_memcpy() {
+    // memcpy reads a private stack slot, so SLP must not treat it like a call
+    // that cannot touch non-escaping stack slots and sink packed stores past it.
+    let src = r#"
+func @f(i32) -> i32, i32 export {
+  ss0 = slot 16 align 16
+  ss1 = slot 16 align 16
+  ss2 = slot 16 align 16
+block0(c: i32):
+  p = stack_addr ss0
+  q = stack_addr ss1
+  dst = stack_addr ss2
+  zero = iconst.i32 0
+  one = iconst.i32 1
+  two = iconst.i32 2
+  three = iconst.i32 3
+  four = iconst.i32 4
+  n = iconst.i64 16
+  store one, p
+  store two, p+4
+  store three, p+8
+  store four, p+12
+  store zero, q
+  store zero, q+4
+  store zero, q+8
+  store zero, q+12
+  x0 = load.i32 p
+  x1 = load.i32 p+4
+  x2 = load.i32 p+8
+  x3 = load.i32 p+12
+  y0 = iadd x0, c
+  y1 = iadd x1, c
+  y2 = iadd x2, c
+  y3 = iadd x3, c
+  store y0, q
+  store y1, q+4
+  memcpy dst, q, n
+  store y2, q+8
+  store y3, q+12
+  r0 = load.i32 dst
+  r1 = load.i32 dst+4
+  return r0, r1
+}
+"#;
+    let m = passes(src, &["slp", "dce"]);
+    assert_has(&text(&m, "f"), "memcpy");
+    check_all(src, &m, "f", &[vec![Val::i32(10)]]);
+}
+
 /// An n-body-like time loop whose state lives in loop-carried params:
 /// positions (x, y, z) as i64 bits, velocities as f64, one pairwise force.
 const SLP_LOOP: &str = r#"
@@ -2797,6 +2974,40 @@ fn slp_loop_carried_pairs() {
         assert_has(&text(&o, "sim"), "vreduce_fadd.f64x2");
         check_all(SLP_LOOP, &o, "sim", &cases);
     }
+}
+
+#[test]
+fn slp_pairs_leaves_the_block_when_no_pair_packs() {
+    // Two similar divisions that hoist, with nothing profitable to pack
+    // around them: the pair is formed, `c` moves above `s`, and the cost
+    // model then rejects the pack. A pass that reports no change must leave
+    // the function as it was: `run_pass_indices` skips it later assuming it.
+    let src = r#"
+func @kern(f64, f64) -> f64 export {
+block0(x: f64, y: f64):
+  a = fdiv x, y
+  s = fmul x, x
+  c = fdiv x, y
+  r = fadd a, s
+  t = fadd r, c
+  return t
+}
+"#;
+    let orig = parse(src);
+    let mut m = orig.clone();
+    let id = m.decls.func_by_name("kern").unwrap();
+    let decls = m.decls.clone();
+    let cx = PassCtx { decls: &decls, level: OptLevel::O3, attrs: None };
+    let changed = run_pass("slp_pairs", m.bodies[id.index()].as_mut().unwrap(), &cx);
+    verify_module(&m).unwrap_or_else(|e| panic!("{e}\n{m}"));
+    let ir_changed = text(&m, "kern") != text(&orig, "kern");
+    assert!(
+        changed || !ir_changed,
+        "slp_pairs hoisted code but reported no change:\nbefore:\n{}after:\n{}",
+        text(&orig, "kern"),
+        text(&m, "kern")
+    );
+    check_runs(src, &m, &[("kern", vec![Val::f64(3.0), Val::f64(2.0)]), ("kern", vec![Val::f64(0.0), Val::f64(0.0)])]);
 }
 
 #[test]
@@ -4022,6 +4233,20 @@ fn heap_clone_is_kept_when_the_source_changes_or_a_call_intervenes() {
     let write = CLONE_CMP_DROP.replace("  v36 = nonnull.i64 v35\n", "  v36 = nonnull.i64 v35\n  v71 = iconst.i8 0\n  store v71, v36\n");
     let t = text(&passes(&write, &["heapfwd"]), "f");
     assert_has(&t, "__rust_alloc");
+}
+
+#[test]
+fn heap_clone_is_kept_across_a_sync_barrier() {
+    // An acquire load (or a fence) may make the writes of another thread
+    // visible: reads of the copy cannot become reads of the source after it.
+    for barrier in ["atomic_load.i64 acquire", "atomic_load.i64 seqcst"] {
+        let src = CLONE_CMP_DROP.replace(
+            "  v36 = nonnull.i64 v35\n",
+            &format!("  v36 = nonnull.i64 v35\n  v70 = {barrier} v33\n"),
+        );
+        let t = text(&passes(&src, &["heapfwd"]), "f");
+        assert_has(&t, "__rust_alloc");
+    }
 }
 
 #[test]
@@ -12292,6 +12517,48 @@ block0(count: i64):
 }
 
 #[test]
+fn address_offset_steps_do_not_overflow_i64() {
+    // A step wider than i32 cannot move an i32 offset: it is rejected
+    // before the addition, which used to overflow i64 and panic.
+    let src = r#"
+data @d local rodata align 8 = "0123456789abcdef"
+func @huge(i64) -> i64 export {
+  ss0 = slot 16 align 8
+block0(v0: i64):
+  p = stack_addr ss0+8
+  max = iconst.i64 9223372036854775807
+  q = iadd p, max
+  s = symbol_addr @d
+  r = iadd s, max
+  t = iadd q, r
+  return t
+}
+"#;
+    let t = text(&passes(src, &["instcombine"]), "huge");
+    assert_has(&t, "stack_addr ss0+8");
+    assert_has(&t, "symbol_addr @d");
+    // A step that fits still folds into the offset.
+    let small = r#"
+data @d local rodata align 8 = "0123456789abcdef"
+func @small(i64) -> i64 export {
+  ss0 = slot 16 align 8
+block0(v0: i64):
+  p = stack_addr ss0+8
+  four = iconst.i64 4
+  q = iadd p, four
+  s = symbol_addr @d
+  back = iconst.i64 -12
+  r = iadd s, back
+  t = iadd q, r
+  return t
+}
+"#;
+    let t = text(&passes(small, &["instcombine"]), "small");
+    assert_has(&t, "stack_addr ss0+12");
+    assert_has(&t, "symbol_addr @d-12");
+}
+
+#[test]
 fn same_width_niche_test_uses_only_the_range_check() {
     // On the true edge, tag - 8 ranges from 1 to 3. When the range
     // includes tag 8 instead, zero is a real result of the true arm.
@@ -13843,4 +14110,87 @@ block0(v0: i64):
     let m = passes(src, &["heap2stack"]);
     let t = text(&m, "f");
     assert_has(&t, "__rust_alloc");
+}
+
+#[test]
+fn merge_funcs_keeps_distinct_function_alignment() {
+    let src = r#"
+func @a(i64) -> i64 export align 4096 {
+block0(v0: i64):
+  v1 = iconst.i64 11
+  v2 = iadd v0, v1
+  v3 = iconst.i64 3
+  v4 = imul v2, v3
+  v5 = iconst.i64 7
+  v6 = bxor v4, v5
+  return v6
+}
+func @b(i64) -> i64 export {
+block0(v0: i64):
+  v1 = iconst.i64 11
+  v2 = iadd v0, v1
+  v3 = iconst.i64 3
+  v4 = imul v2, v3
+  v5 = iconst.i64 7
+  v6 = bxor v4, v5
+  return v6
+}
+"#;
+    let mut m = parse(src);
+    crate::optimize_module(&mut m, OptLevel::O2);
+    forge_ir::verify::verify_module(&m).unwrap();
+    let a = m.decls.func_by_name("a").unwrap();
+    let b = m.decls.func_by_name("b").unwrap();
+    assert_eq!(m.decls.func(a).align, 4096);
+    assert_eq!(m.decls.func(b).align, 0);
+}
+
+/// A promoted heap allocation is remembered in `heap_promoted`, which the
+/// text format now writes even when the body is not `pre_opt`: a body read
+/// back must not get a second budget.
+#[test]
+fn heap_promoted_survives_the_opt_pipeline_text() {
+    let m = passes(HEAP_TEMPS, &["heap2stack"]);
+    let id = m.decls.func_by_name("boxed").unwrap();
+    let f = m.body(id).unwrap();
+    assert!(f.heap_promoted > 0, "expected a promotion\n{f}");
+    let text = function_to_string(f, Some(&m.decls));
+    assert!(text.contains("heap_promoted"), "{text}");
+    let back = forge_ir::parse::parse_function(&text, &m.decls).unwrap();
+    assert_eq!(back.heap_promoted, f.heap_promoted);
+    assert!(!back.pre_opt);
+}
+
+#[test]
+fn heap2stack_keeps_volatile_accesses() {
+    let src = r#"
+decl @__rust_alloc(i64, i64) -> i64 import
+decl @__rust_dealloc(i64, i64, i64) import
+func @volatile_store(i64) export {
+block0(v0: i64):
+  v1 = iconst.i64 8
+  v2 = iconst.i64 8
+  v3 = call @__rust_alloc(v1, v2)
+  store volatile v0, v3
+  call @__rust_dealloc(v3, v1, v2)
+  return
+}
+func @volatile_load(i64) -> i64 export {
+block0(v0: i64):
+  v1 = iconst.i64 8
+  v2 = iconst.i64 8
+  v3 = call @__rust_alloc(v1, v2)
+  store v0, v3
+  v4 = load.i64 volatile v3
+  call @__rust_dealloc(v3, v1, v2)
+  return v4
+}
+"#;
+    let m = passes(src, &["heap2stack"]);
+    let t = text(&m, "volatile_store");
+    assert_has(&t, "store volatile");
+    assert_has(&t, "call @__rust_alloc");
+    let t = text(&m, "volatile_load");
+    assert_has(&t, "load.i64 volatile");
+    assert_has(&t, "call @__rust_alloc");
 }

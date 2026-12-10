@@ -426,6 +426,39 @@ fn debug_info_round_trip_and_merge() {
     assert!(!module_to_string(&parse_module(SAMPLE).unwrap()).contains("\n  loc "));
 }
 
+/// A duplicate that supersedes a weak definition changes the symbol: with a
+/// body of its own it replaces the debug entry, without one the earlier body
+/// (and its entry) stays.
+#[test]
+fn merge_supersedes_debug_entries_only_with_a_body() {
+    let weak = |line: u32| {
+        parse_module(&format!(
+            "debug \"forge\" \"unit\" \"/a\"\ndfile \"lib.rs\"\ndfunc @f \"m::f\" 0 {line}\n\n\
+             func @f() -> i64 weak {{\nblock0:\n  v0 = iconst.i64 1\n  return v0\n}}\n"
+        ))
+        .unwrap()
+    };
+    let strong = parse_module("decl @f() -> i64 export\n").unwrap();
+    let m = crate::merge_modules(vec![weak(6), strong]);
+    let id = m.decls.func_by_name("f").unwrap();
+    assert_eq!(m.decls.func(id).linkage, Linkage::Export);
+    assert!(m.body(id).is_some(), "the weak body stays");
+    let d = m.decls.debug.as_ref().unwrap();
+    let entry = d.funcs.iter().find(|df| df.func == id).expect("the entry of the staying body");
+    assert_eq!(entry.line, 6);
+    // With a body, the new definition prevails and so does its entry.
+    let strong = parse_module(
+        "debug \"forge\" \"unit\" \"/b\"\ndfile \"b.rs\"\ndfunc @f \"m::f\" 0 9\n\n\
+         func @f() -> i64 export {\nblock0:\n  v0 = iconst.i64 2\n  return v0\n}\n",
+    )
+    .unwrap();
+    let m = crate::merge_modules(vec![weak(6), strong]);
+    let id = m.decls.func_by_name("f").unwrap();
+    let entries: Vec<_> = m.decls.debug.as_ref().unwrap().funcs.iter().filter(|df| df.func == id).collect();
+    assert_eq!(entries.len(), 1, "one entry for the prevailing body");
+    assert_eq!(entries[0].line, 9);
+}
+
 #[test]
 fn weak_symbol_resolution_is_order_independent() {
     let declaration = |linkage: Linkage, value: u8| {
@@ -874,4 +907,328 @@ block0(v0: i64):
     let no_tf = parse_module(&src.replace(" target_features \"vaes,aes,aes\"", "").replace(" target_features \"avx2, aes\"", "")).unwrap();
     let digest = |m: &crate::Module| crate::body_cache::module_digest(m, "k").unwrap();
     assert_ne!(digest(&m), digest(&no_tf));
+}
+
+#[test]
+fn func_align_roundtrip_wire_merge_and_verify() {
+    use crate::parse::parse_module;
+
+    let src = r#"
+decl @ext_aligned() import align 64
+func @aligned_fn(i64) -> i64 export align 4096 {
+block0(v0: i64):
+  return v0
+}
+func @plain(i64) -> i64 local {
+block0(v0: i64):
+  return v0
+}
+"#;
+    let m = parse_module(src).unwrap();
+    crate::verify::verify_module(&m).unwrap();
+    let ext = m.decls.func_by_name("ext_aligned").unwrap();
+    let aligned = m.decls.func_by_name("aligned_fn").unwrap();
+    let plain = m.decls.func_by_name("plain").unwrap();
+    assert_eq!(m.decls.func(ext).align, 64);
+    assert_eq!(m.decls.func(aligned).align, 4096);
+    assert_eq!(m.decls.func(plain).align, 0);
+
+    let printed = m.to_string();
+    assert!(printed.contains("align 4096"), "{printed}");
+    assert!(printed.contains("align 64"), "{printed}");
+    assert!(!printed.contains("func @plain(i64) -> i64 local align"), "{printed}");
+
+    // Wire (`forge-lto 7`) roundtrip preserves alignment.
+    let wire = crate::sidecar::encode_wire_module(&m).unwrap();
+    let decoded = crate::sidecar::decode_wire_module(&wire).unwrap();
+    assert_eq!(decoded.decls.func(decoded.decls.func_by_name("aligned_fn").unwrap()).align, 4096);
+    assert_eq!(decoded.decls.func(decoded.decls.func_by_name("ext_aligned").unwrap()).align, 64);
+    assert_eq!(decoded.decls.func(decoded.decls.func_by_name("plain").unwrap()).align, 0);
+
+    // Legacy `forge-lto 3` rejects explicit function alignment rather than dropping it.
+    assert!(crate::sidecar::encode_binary_module(&m).is_err());
+
+    // Verifier rejects non-power-of-two and oversized alignments.
+    let mut bad = m.clone();
+    bad.decls.funcs[aligned.index()].align = 3;
+    assert!(crate::verify::verify_module(&bad).is_err());
+    bad.decls.funcs[aligned.index()].align = 1 << 30;
+    assert!(crate::verify::verify_module(&bad).is_err());
+
+    // `merge_modules` preserves alignment across Import + Export in either order.
+    let caller = parse_module("decl @aligned_fn(i64) -> i64 import\n").unwrap();
+    let callee = parse_module(
+        "func @aligned_fn(i64) -> i64 export align 4096 {\nblock0(v0: i64):\n  return v0\n}\n",
+    )
+    .unwrap();
+    for pair in [vec![caller.clone(), callee.clone()], vec![callee, caller]] {
+        let merged = crate::try_merge_modules(pair).unwrap();
+        let id = merged.decls.func_by_name("aligned_fn").unwrap();
+        assert_eq!(merged.decls.func(id).align, 4096);
+    }
+
+    // Body cache digest distinguishes function alignment.
+    let no_align = parse_module(&src.replace(" align 4096", "").replace(" align 64", "")).unwrap();
+    let digest = |m: &crate::Module| crate::body_cache::module_digest(m, "k").unwrap();
+    assert_ne!(digest(&m), digest(&no_align));
+}
+
+#[test]
+fn merge_identical_consts_with_statics_redirects_anon_to_static() {
+    use crate::parse::parse_module;
+
+    let src = r#"
+data @__forge_alloc.0 local rodata align 8 = "\2a\00\00\00\00\00\00\00"
+data @__forge_alloc.1 local rodata align 8 = "\2a\00\00\00\00\00\00\00"
+data @__forge_alloc.2 local rodata align 8 = "\63\00\00\00\00\00\00\00"
+data @__forge_alloc.3 local rodata align 8 = "\77\00\00\00\00\00\00\00"
+data @FOO hidden rodata align 8 = "\2a\00\00\00\00\00\00\00"
+data @PUB export rodata align 8 = "\63\00\00\00\00\00\00\00"
+data @MUT hidden data align 8 = "\77\00\00\00\00\00\00\00"
+func @f() -> i64 export {
+block0:
+  v0 = symbol_addr @__forge_alloc.0
+  v1 = symbol_addr @__forge_alloc.1
+  v2 = symbol_addr @__forge_alloc.2
+  v3 = symbol_addr @__forge_alloc.3
+  v4 = symbol_addr @FOO
+  return v0
+}
+"#;
+    // Without statics (unoptimized): only the two identical anon constants merge.
+    let mut no_stat = parse_module(src).unwrap();
+    assert_eq!(crate::merge_identical_consts(&mut no_stat), 1);
+    crate::verify::verify_module(&no_stat).unwrap();
+    assert!(no_stat.decls.data_by_name("__forge_alloc.0").is_some());
+    assert!(no_stat.decls.data_by_name("FOO").is_some());
+
+    // With statics (optimized): both anon copies of 42 redirect to `@FOO`
+    // (declared *after* them), while exported `@PUB` and writable `@MUT` are not targets.
+    let mut with_stat = parse_module(src).unwrap();
+    assert_eq!(crate::merge_identical_consts_with_statics(&mut with_stat), 2);
+    crate::verify::verify_module(&with_stat).unwrap();
+    assert!(with_stat.decls.data_by_name("__forge_alloc.0").is_none());
+    assert!(with_stat.decls.data_by_name("__forge_alloc.1").is_none());
+    assert!(with_stat.decls.data_by_name("__forge_alloc.2").is_some());
+    assert!(with_stat.decls.data_by_name("__forge_alloc.3").is_some());
+    assert!(with_stat.decls.data_by_name("FOO").is_some());
+    let printed = with_stat.to_string();
+    assert!(printed.contains("v0 = symbol_addr @FOO\n  v1 = symbol_addr @FOO\n"), "{printed}");
+}
+
+/// A duplicate definition whose earlier copy is only a declaration: the
+/// later module's body is the only one, and must not be dropped (nor be
+/// recorded as shared).
+#[test]
+fn merge_keeps_a_body_when_the_earlier_duplicate_has_none() {
+    use crate::parse::parse_module;
+    for linkage in ["export", "weak", "hidden"] {
+        let decl = parse_module(&format!("decl @f() -> i64 {linkage}\n")).unwrap();
+        let body = parse_module(&format!(
+            "func @f() -> i64 {linkage} target_features \"avx2\" {{\nblock0:\n  v0 = iconst.i64 7\n  return v0\n}}\n"
+        ))
+        .unwrap();
+        let m = crate::merge_modules(vec![decl, body]);
+        let id = m.decls.func_by_name("f").unwrap();
+        assert!(m.body(id).is_some(), "{linkage}: the only body was dropped");
+        assert_eq!(m.decls.home[id.index()], 1, "{linkage}: home must name the body's module");
+        assert_eq!(m.decls.func(id).target_features(), &["avx2"], "{linkage}: target_features must be preserved");
+        crate::verify::verify_module(&m).unwrap();
+    }
+    // Two bodies still merge to the first, recorded as shared.
+    let a = parse_module("func @f() -> i64 weak {\nblock0:\n  v0 = iconst.i64 1\n  return v0\n}\n").unwrap();
+    let b = parse_module("func @f() -> i64 weak {\nblock0:\n  v0 = iconst.i64 2\n  return v0\n}\n").unwrap();
+    let m = crate::merge_modules(vec![a, b]);
+    let id = m.decls.func_by_name("f").unwrap();
+    assert!(m.body(id).is_some());
+    assert_eq!(m.decls.home[id.index()], crate::HOME_SHARED);
+}
+
+#[test]
+fn heap_promoted_survives_the_text_format_without_pre_opt() {
+    let mut decls = ModuleDecls::default();
+    decls.declare_func("f", Signature::new(&[], &[]), Linkage::Local);
+    for (pre_opt, heap_promoted) in [(false, 0u32), (false, 7), (true, 0), (true, 9)] {
+        let mut f = Function::new("f", Signature::new(&[], &[]));
+        f.pre_opt = pre_opt;
+        f.heap_promoted = heap_promoted;
+        let b = f.append_block();
+        let t = f.make_inst(InstData::Return { args: ValueList::EMPTY }, &[]);
+        f.append_inst(b, t);
+        let text = crate::print::function_to_string(&f, Some(&decls));
+        let back = crate::parse::parse_function(&text, &decls).unwrap_or_else(|e| panic!("{e}\n{text}"));
+        assert_eq!((back.pre_opt, back.heap_promoted), (pre_opt, heap_promoted), "{text}");
+    }
+}
+
+#[test]
+fn v256_types_shapes_and_text_wire_roundtrips() {
+    assert_eq!(Type::V256.bits(), 256);
+    assert_eq!(Type::V256.bytes(), 32);
+    assert!(Type::V256.is_vector());
+    assert!(Type::V256.uses_fp_regs());
+    assert!(!Type::V256.is_int());
+    assert!(!Type::V256.is_float());
+    assert_eq!(Type::V256.name(), "v256");
+    assert_eq!(Type::from_name("v256"), Some(Type::V256));
+    assert_eq!(Type::V256 as usize, 9);
+    const { assert!(Type::COUNT == 10) };
+    const { assert!(std::mem::size_of::<InstData>() <= 32) };
+
+    // VecShape::ALL stays 128-bit; VecShape::WIRE covers all 12 shapes.
+    assert_eq!(VecShape::ALL.len(), 6);
+    assert!(VecShape::ALL.iter().all(|s| !s.wide() && s.bits() == 128 && s.vec_type() == Type::V128));
+    assert_eq!(VecShape::WIRE.len(), 12);
+
+    let wide_shapes = [
+        (VecShape::I8x32, "i8x32", Type::I8, 32, VecShape::I8x16, false),
+        (VecShape::I16x16, "i16x16", Type::I16, 16, VecShape::I16x8, false),
+        (VecShape::I32x8, "i32x8", Type::I32, 8, VecShape::I32x4, false),
+        (VecShape::I64x4, "i64x4", Type::I64, 4, VecShape::I64x2, false),
+        (VecShape::F32x8, "f32x8", Type::F32, 8, VecShape::F32x4, true),
+        (VecShape::F64x4, "f64x4", Type::F64, 4, VecShape::F64x2, true),
+    ];
+    for (s, name, lane_ty, lanes, half, is_float) in wide_shapes {
+        assert!(s.wide());
+        assert_eq!(s.bits(), 256);
+        assert_eq!(s.vec_type(), Type::V256);
+        assert_eq!(s.lane_ty(), lane_ty);
+        assert_eq!(s.lanes(), lanes);
+        assert_eq!(s.half(), half);
+        assert_eq!(s.is_float(), is_float);
+        assert_eq!(s.name(), name);
+        assert_eq!(VecShape::from_name(name), Some(s));
+    }
+
+    let src = r#"
+func @v256_all(v256, v128, i64) -> v256 export {
+  ss0 = slot 32 align 32
+block0(v0: v256, v1: v128, v2: i64):
+  v3 = vconcat v1, v1
+  v4 = vhalf.lo v0
+  v5 = vhalf.hi v0
+  v6 = vconcat v4, v5
+  v7 = iconst.i8 7
+  v8 = splat.i8x32 v7
+  v9 = viadd.i8x32 v3, v8
+  v10 = vbitmask.i8x32 v9
+  v11 = iconst.i16 11
+  v12 = splat.i16x16 v11
+  v13 = visub.i16x16 v9, v12
+  v14 = iconst.i32 3
+  v15 = splat.i32x8 v14
+  v16 = vimul.i32x8 v13, v15
+  v17 = insertlane.i32x8 v16, v10, 7
+  v18 = extractlane.i32x8 v17, 7
+  v19 = splat.i64x4 v2
+  v20 = vicmp.i64x4 eq v17, v19
+  v21 = vselect v20, v6, v19
+  v22 = fconst.f32 0x3fc00000
+  v23 = splat.f32x8 v22
+  v24 = vfadd.f32x8 v23, v21
+  v25 = vstof.f32x8 v17
+  v26 = vftos_sat.i32x8 v25
+  v27 = fconst.f64 0x3ff8000000000000
+  v28 = splat.f64x4 v27
+  v29 = vfmul.f64x4 v28, v28
+  v30 = vfcmp.f64x4 lt v28, v29
+  v31 = vreduce_iadd.i32x8 v26
+  v32 = iadd v18, v31
+  v33 = insertlane.i32x8 v30, v32, 0
+  v34 = stack_addr ss0
+  store v33, v34
+  v35 = load.v256 v34
+  v36 = vbxor.i64x4 v35, v24
+  return v36
+}
+"#;
+    let m = parse_module(src).unwrap_or_else(|e| panic!("parse failed: {e}"));
+    verify_module(&m).unwrap_or_else(|e| panic!("verify failed: {e}"));
+
+    // Text round-trip.
+    let printed = crate::print::module_to_string(&m);
+    assert!(printed.contains("vconcat"));
+    assert!(printed.contains("vhalf.lo"));
+    assert!(printed.contains("vhalf.hi"));
+    assert!(printed.contains("v256"));
+    let reparsed = parse_module(&printed).unwrap_or_else(|e| panic!("reparse failed: {e}\n{printed}"));
+    verify_module(&reparsed).unwrap_or_else(|e| panic!("reverify failed: {e}"));
+    assert_eq!(crate::print::module_to_string(&reparsed), printed);
+
+    // Wire (sidecar) round-trip.
+    let wire_bytes = crate::sidecar::encode_wire_module(&m).unwrap();
+    let decoded = crate::sidecar::decode_wire_module(&wire_bytes).unwrap_or_else(|e| panic!("wire decode failed: {e}"));
+    verify_module(&decoded).unwrap_or_else(|e| panic!("wire verify failed: {e}"));
+    assert_eq!(crate::print::module_to_string(&decoded), printed);
+}
+
+#[test]
+fn v256_verifier_rejects_invalid_ir() {
+    let cases = [
+        // vconcat needs two v128 operands.
+        ("func @f(v256, v128) -> v256 export {\nblock0(v0: v256, v1: v128):\n  v2 = vconcat v0, v1\n  return v2\n}\n", "vconcat"),
+        ("func @f(i64, v128) -> v256 export {\nblock0(v0: i64, v1: v128):\n  v2 = vconcat v0, v1\n  return v2\n}\n", "vconcat"),
+        // vhalf needs a v256 operand.
+        ("func @f(v128) -> v128 export {\nblock0(v0: v128):\n  v1 = vhalf.lo v0\n  return v1\n}\n", "vhalf"),
+        ("func @f(i64) -> v128 export {\nblock0(v0: i64):\n  v1 = vhalf.hi v0\n  return v1\n}\n", "vhalf"),
+        // 128-bit shape on v256 operand, and 256-bit shape on v128 operand.
+        ("func @f(v256) -> v128 export {\nblock0(v0: v256):\n  v1 = viadd.i32x4 v0, v0\n  return v1\n}\n", "v128"),
+        ("func @f(v128) -> v256 export {\nblock0(v0: v128):\n  v1 = viadd.i32x8 v0, v0\n  return v1\n}\n", "v256"),
+        ("func @f(v128) -> i32 export {\nblock0(v0: v128):\n  v1 = extractlane.i32x8 v0, 0\n  return v1\n}\n", "extractlane"),
+        ("func @f(v128) -> i32 export {\nblock0(v0: v128):\n  v1 = vbitmask.i8x32 v0\n  return v1\n}\n", "vbitmask"),
+        ("func @f(v128) -> i32 export {\nblock0(v0: v128):\n  v1 = vreduce_iadd.i32x8 v0\n  return v1\n}\n", "vreduce"),
+        // vselect mixing v128 and v256.
+        ("func @f(v256, v128) -> v256 export {\nblock0(v0: v256, v1: v128):\n  v2 = vselect v0, v1, v0\n  return v2\n}\n", "vselect"),
+        // shuffle rejects v256.
+        ("func @f(v256) -> v128 export {\nblock0(v0: v256):\n  v1 = shuffle v0, v0, [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]\n  return v1\n}\n", "shuffle"),
+        // 128-bit-only vector ops rejected on wide shapes.
+        ("func @f(v256) -> v256 export {\nblock0(v0: v256):\n  v1 = vpopcnt.i8x32 v0\n  return v1\n}\n", "invalid"),
+        ("func @f(v256) -> v256 export {\nblock0(v0: v256):\n  v1 = vswizzle.i8x32 v0, v0\n  return v1\n}\n", "invalid"),
+        ("func @f(v256) -> v256 export {\nblock0(v0: v256):\n  v1 = vsqdmulh.i16x16 v0, v0\n  return v1\n}\n", "invalid"),
+        // bitcast and scalar select reject v256.
+        ("func @f(v256) -> i128 export {\nblock0(v0: v256):\n  v1 = bitcast.i128 v0\n  return v1\n}\n", "bitcast"),
+        ("func @f(i8, v256) -> v256 export {\nblock0(v0: i8, v1: v256):\n  v2 = select v0, v1, v1\n  return v2\n}\n", "select"),
+        // Atomic ops reject vector types (v256 and v128).
+        ("func @f(i64) -> v256 export {\nblock0(v0: i64):\n  v1 = atomic_load.v256 acquire v0\n  return v1\n}\n", "atomic_load"),
+        ("func @f(i64, v256) export {\nblock0(v0: i64, v1: v256):\n  atomic_store release v1, v0\n  return\n}\n", "atomic_store"),
+        ("func @f(i64, v256) -> v256 export {\nblock0(v0: i64, v1: v256):\n  v2 = atomic_cas.v256 seqcst v0, v1, v1\n  return v2\n}\n", "atomic_cas"),
+        ("func @f(i64) -> v128 export {\nblock0(v0: i64):\n  v1 = atomic_load.v128 acquire v0\n  return v1\n}\n", "atomic_load"),
+        ("func @f(i64, v128) export {\nblock0(v0: i64, v1: v128):\n  atomic_store release v1, v0\n  return\n}\n", "atomic_store"),
+        ("func @f(i64, v128) -> v128 export {\nblock0(v0: i64, v1: v128):\n  v2 = atomic_cas.v128 seqcst v0, v1, v1\n  return v2\n}\n", "atomic_cas"),
+    ];
+    for (src, needle) in cases {
+        let m = parse_module(src).unwrap_or_else(|e| panic!("unexpected parse failure for {src}: {e}"));
+        let err = verify_module(&m).expect_err(&format!("verifier should have rejected:\n{src}"));
+        assert!(err.msg.contains(needle), "expected error mentioning {needle:?}, got: {}", err.msg);
+    }
+
+    // Out-of-range lane index for wide shapes rejected by parser and verifier.
+    assert!(parse_module("func @f(v256) -> i8 export {\nblock0(v0: v256):\n  v1 = extractlane.i8x32 v0, 32\n  return v1\n}\n").is_err());
+    assert!(parse_module("func @f(v256, f64) -> v256 export {\nblock0(v0: v256, v1: f64):\n  v2 = insertlane.f64x4 v0, v1, 4\n  return v2\n}\n").is_err());
+    // Manually construct an out-of-range lane in IR to check verifier too.
+    let mut f = Function::new("bad_lane", Signature::new(&[Type::V256], &[Type::F64]));
+    let b = f.append_block();
+    let p = f.append_block_param(b, Type::V256);
+    let ex = f.make_inst(InstData::ExtractLane { shape: VecShape::F64x4, lane: 4, arg: p }, &[Type::F64]);
+    f.append_inst(b, ex);
+    let r = f.first_result(ex);
+    let args = f.make_list(&[r]);
+    let ret = f.make_inst(InstData::Return { args }, &[]);
+    f.append_inst(b, ret);
+    assert!(crate::verify::verify_function(&f, None).is_err());
+}
+
+#[test]
+fn v256_builder_uninitialized_var_materializes_valid_zero() {
+    let mut f = Function::new("v256_zero", Signature::new(&[], &[Type::V256]));
+    let mut ssa = SsaState::default();
+    let mut b = FunctionBuilder::new(&mut f, &mut ssa);
+    let entry = b.create_block();
+    b.switch_to_block(entry);
+    b.seal_block(entry);
+    let var = b.declare_var(Type::V256);
+    let v = b.use_var(var);
+    b.ret(&[v]);
+    b.finalize();
+    crate::verify::verify_function(&f, None).unwrap();
 }

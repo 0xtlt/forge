@@ -14,6 +14,7 @@ use crate::encode::{
 // Linking section v2 constants (WebAssembly Tool Conventions).
 const LINKING_VERSION: u32 = 2;
 const WASM_SEGMENT_INFO: u8 = 5;
+const WASM_INIT_FUNCS: u8 = 6;
 const WASM_SYMBOL_TABLE: u8 = 8;
 
 const SYMTAB_FUNCTION: u8 = 0;
@@ -70,6 +71,13 @@ fn original_main_name(decls: &ModuleDecls) -> String {
 #[inline]
 fn is_wasm_init_array(name: &str) -> bool {
     name == ".init_array" || name.starts_with(".init_array.")
+}
+
+/// Run priority of an `.init_array` entry, from the section's numeric suffix
+/// (the ELF convention); entries in plain `.init_array` run at LLVM's default.
+#[inline]
+fn init_array_priority(name: &str) -> u32 {
+    name.strip_prefix(".init_array.").and_then(|p| p.parse().ok()).unwrap_or(65535)
 }
 
 /// Custom section names owned by the relocatable object format itself;
@@ -406,6 +414,8 @@ pub fn write(
     let mut data_vaddr_map: FxHashMap<DataId, u32> = FxHashMap::default();
     let mut custom_sections: Vec<(&str, Vec<u8>)> = Vec::new();
     let mut custom_section_idx: FxHashMap<&str, usize> = FxHashMap::default();
+    // `(priority, function)` of every `.init_array` pointer slot, in order.
+    let mut init_funcs: Vec<(u32, FuncId)> = Vec::new();
     let mut cur_vaddr = 0u32;
     for &did in &defined_datas {
         let d = decls.data(did);
@@ -416,7 +426,15 @@ pub fn write(
                     d.name
                 ));
             }
-            if !is_wasm_init_array(sec_name) {
+            if is_wasm_init_array(sec_name) {
+                // `wasm-ld` runs the functions an object lists in the
+                // `WASM_INIT_FUNCS` linking subsection, in priority order.
+                let priority = init_array_priority(sec_name);
+                init_funcs.extend(d.relocs.iter().filter_map(|r| match r.target {
+                    Symbol::Func(fid) => Some((priority, fid)),
+                    Symbol::Data(_) => None,
+                }));
+            } else {
                 if is_reserved_object_custom_section(sec_name) {
                     return Err(format!(
                         "link_section \"{sec_name}\" on `{}`: conflicts with WebAssembly relocatable object metadata section",
@@ -1023,6 +1041,21 @@ pub fn write(
         linking.extend_from_slice(&seginfo);
     }
 
+    // Subsection 6: WASM_INIT_FUNCS. `wasm-ld` builds `__wasm_call_ctors`
+    // from this list, not from the `.init_array` data itself, so an entry
+    // left out here never runs.
+    if !init_funcs.is_empty() {
+        let mut init = Vec::new();
+        uleb32(&mut init, init_funcs.len() as u32);
+        for &(priority, fid) in &init_funcs {
+            uleb32(&mut init, priority);
+            uleb32(&mut init, func_sym_idx[&cfunc(fid)]);
+        }
+        linking.push(WASM_INIT_FUNCS);
+        uleb32(&mut linking, init.len() as u32);
+        linking.extend_from_slice(&init);
+    }
+
     write_custom_section(&mut out, "linking", &linking);
 
     // 15. Custom sections: 'reloc.CODE' and 'reloc.DATA'.
@@ -1129,6 +1162,9 @@ fn sret_thunk(decl: &forge_ir::FuncDecl) -> Result<(Vec<u8>, usize), String> {
                 store(&mut body, op::I64_STORE, false, 3, off + 8);
             }
             forge_ir::Type::V128 => store(&mut body, op::FD_V128_STORE as u8, true, 4, off),
+            forge_ir::Type::V256 => {
+                return Err("256-bit vectors (v256) are not supported on wasm32".into());
+            }
         }
     }
     body.push(op::END);

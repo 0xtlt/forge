@@ -1482,6 +1482,7 @@ fn is_pure_def(mi: &MInst) -> bool {
         MInst::Alu { flags, .. } | MInst::AluImm { flags, .. } => !flags,
         MInst::Mov { .. }
         | MInst::MovImm { .. }
+        | MInst::Bmi { .. }
         | MInst::Crc32 { .. }
         | MInst::Un { .. }
         | MInst::ShiftImm { .. }
@@ -1531,6 +1532,7 @@ fn unsigned_result(mi: MInst, widths: &[u32]) -> Option<(Reg, u32)> {
         MInst::AluImm { op: AluOp::And, sz: Sz::L | Sz::Q, rd, imm, .. } if imm >= 0 => (rd, 32 - imm.leading_zeros()),
         MInst::XmmToGpr { sz: Sz::W, rd, .. } => (rd, 16),
         MInst::Alu { sz: Sz::L, rd, .. } | MInst::AluImm { sz: Sz::L, rd, .. } | MInst::AluMem { sz: Sz::L, rd, .. }
+        | MInst::Bmi { sz: Sz::L, rd, .. }
         | MInst::Crc32 { rd, .. }
         | MInst::ImulMemImm { sz: Sz::L, rd, .. } | MInst::Un { sz: Sz::L, rd, .. } | MInst::Lea { sz: Sz::L, rd, .. } | MInst::Ext { to: Sz::L, rd, .. }
         | MInst::XmmToGpr { sz: Sz::L, rd, .. } | MInst::CvtFToSi { isz: Sz::L, rd, .. } | MInst::VMovmsk { rd, .. } => (rd, 32),
@@ -2465,7 +2467,9 @@ fn layout_frame(lc: &LowerCtx, ec: &mut EmitCtx, f: &Function, decls: &forge_ir:
         ec.slot_off[c] = off;
         off = off.checked_add(8).ok_or_else(|| CodegenError::Abi("stack frame too large".into()))?;
     }
-    let needs_frame = lc.has_calls || off > 0 || !saved.is_empty() || funclet;
+    // An over-aligned slot realigns rsp: that prologue is needed even when
+    // nothing else is kept on the stack (a zero-sized slot alone).
+    let needs_frame = lc.has_calls || off > 0 || !saved.is_empty() || funclet || realign > 0;
     // After `push rbp` the stack is 16-byte aligned; keep it so below the
     // callee-saved pushes.
     let mut locals = align_up(off, 16);
@@ -3348,6 +3352,7 @@ impl Emitter<'_> {
             LoadOp::F32 => enc::rm(c, 0xF3, false, 0x0F10, d, m, false),
             LoadOp::F64 => enc::rm(c, 0xF2, false, 0x0F10, d, m, false),
             LoadOp::V128 => enc::rm(c, 0, false, 0x0F10, d, m, false),
+            LoadOp::Z32x2 => enc::rm(c, sse::PMOVZXDQ.pfx(), false, sse::PMOVZXDQ.opc(), d, m, false),
         }
     }
 
@@ -4418,8 +4423,12 @@ impl Emitter<'_> {
             }
             MInst::Un { op, sz, rd, rn } => {
                 self.two_addr(sz, h(rd), h(rn), false, |me, d| match op {
-                    UnOp::Neg => enc::rr(me.code, 0, sz == Sz::Q, 0xF7, 3, d, 0),
-                    UnOp::Not => enc::rr(me.code, 0, sz == Sz::Q, 0xF7, 2, d, 0),
+                    UnOp::Neg | UnOp::Not => {
+                        // F6 /n is the 8-bit form; a word needs the 0x66 prefix.
+                        let (opc, byte) = if sz == Sz::B { (0xF6, 2) } else { (0xF7, 0) };
+                        let ext = if op == UnOp::Neg { 3 } else { 2 };
+                        enc::rr(me.code, if sz == Sz::W { 0x66 } else { 0 }, sz == Sz::Q, opc, ext, d, byte);
+                    }
                     UnOp::Bswap => enc::op_plus_reg(me.code, sz == Sz::Q, 0x0FC8, d),
                 });
             }
@@ -4615,6 +4624,16 @@ impl Emitter<'_> {
                         self.mov_ri(R11H, bits as u64);
                         self.cmov(Sz::L, Cc::E, d, R11H);
                     }
+                }
+            }
+            MInst::Bmi { op, sz, rd, rn, rm } => {
+                let (d, n, m) = (h(rd), h(rn), h(rm));
+                let w = sz == Sz::Q;
+                match op {
+                    BmiOp::Bextr => enc::vex_gpr_rr(self.code, 0x02F7, 0, w, d, m, n),
+                    BmiOp::Bzhi => enc::vex_gpr_rr(self.code, 0x02F5, 0, w, d, m, n),
+                    BmiOp::Pdep => enc::vex_gpr_rr(self.code, 0x02F5, 3, w, d, n, m),
+                    BmiOp::Pext => enc::vex_gpr_rr(self.code, 0x02F5, 2, w, d, n, m),
                 }
             }
             MInst::Crc32 { sz, rd, rn, rm } => {

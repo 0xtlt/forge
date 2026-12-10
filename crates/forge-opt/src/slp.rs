@@ -481,6 +481,10 @@ struct MemOp {
     loc: Option<Loc>,
     writes: bool,
     reads: bool,
+    /// A synchronizing access (a fence, or an atomic other than a relaxed
+    /// load) or a non-call opaque memory op (such as a relaxed atomic load or
+    /// `memcpy`): plain accesses must not move across it.
+    barrier: bool,
 }
 
 fn mem_ops(f: &Function, blk: Block) -> Vec<MemOp> {
@@ -495,7 +499,8 @@ fn mem_ops(f: &Function, blk: Block) -> Vec<MemOp> {
             _ if d.reads_memory() || d.writes_memory() => (None, d.reads_memory(), d.writes_memory()),
             _ => continue,
         };
-        v.push(MemOp { pos: k as u32, inst: i, loc, writes, reads });
+        let barrier = d.is_sync_barrier() || (loc.is_none() && !d.is_call());
+        v.push(MemOp { pos: k as u32, inst: i, loc, writes, reads, barrier });
     }
     v
 }
@@ -504,6 +509,12 @@ fn mem_ops(f: &Function, blk: Block) -> Vec<MemOp> {
 /// conflicts with moving an access of `loc` (`write`: a store) across it.
 fn no_conflict(mops: &[MemOp], alias: &AliasInfo, lo: u32, hi: u32, loc: &Loc, write: bool, own: &[Inst]) -> bool {
     mops.iter().filter(|m| m.pos > lo && m.pos < hi && !own.contains(&m.inst)).all(|m| {
+        // Synchronizing accesses and non-call opaque memory ops cannot be
+        // checked with `call_may_touch`: a relaxed atomic or `memcpy` can
+        // touch a private stack slot, and a sync barrier orders everything.
+        if m.barrier {
+            return false;
+        }
         if !(m.writes || (write && m.reads)) {
             return true;
         }
@@ -1166,13 +1177,26 @@ pub fn slp_pairs(f: &mut Function) -> bool {
             continue;
         }
         if divs >= 2 {
-            changed |= slp_pairs_block(f, b, false);
+            changed |= pack_block(f, b, false);
         }
         if roots >= 2 {
-            changed |= slp_pairs_block(f, b, true);
+            changed |= pack_block(f, b, true);
         }
     }
     changed
+}
+
+/// [`slp_pairs_block`] that keeps the block as it was when nothing packs:
+/// pairing hoists the second lane's computation before the cost model
+/// decides, and a pass that reports no change must leave the function as it
+/// was (`run_pass_indices` skips it later assuming exactly that).
+fn pack_block(f: &mut Function, b: Block, roots: bool) -> bool {
+    let before: Vec<Inst> = f.block_insts(b).to_vec();
+    if slp_pairs_block(f, b, roots) {
+        return true;
+    }
+    f.blocks[b.index()].insts = before;
+    false
 }
 
 /// Moves the part of `c`'s computation that follows `a` in the block to

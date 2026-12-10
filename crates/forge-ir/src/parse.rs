@@ -561,6 +561,12 @@ impl<'a> P<'a> {
                     return self.err("invalid target feature name");
                 }
                 d.target_features = crate::TargetFeatures::new(feats);
+            } else if self.eat_ident("align") {
+                let align = self.alignment()?;
+                if align > (1 << 29) {
+                    return self.err("function alignment exceeds 2^29");
+                }
+                d.align = align;
             } else if self.eat_ident("wasmimport") {
                 d.wasm_import = Some(Box::new(crate::WasmImport { module: self.string()?, name: self.string()? }));
             } else {
@@ -900,6 +906,10 @@ fn parse_body(p: &mut P<'_>, decls: &ModuleDecls, decl: &FuncDecl) -> R<Function
             f.heap_promoted = p.integer("promoted size")?;
             continue;
         }
+        if first == "heap_promoted" && cur.is_none() {
+            f.heap_promoted = p.integer("promoted size")?;
+            continue;
+        }
         if matches!(first, "ro_args" | "deref_args" | "noalias_args") && cur.is_none() {
             let mut l = Vec::new();
             while !p.at_eol() {
@@ -937,6 +947,11 @@ fn parse_body(p: &mut P<'_>, decls: &ModuleDecls, decl: &FuncDecl) -> R<Function
                     let vn = p.ident()?;
                     p.expect_punct(':')?;
                     let ty = p.ty()?;
+                    // A block parameter's index is a u16: `append_block_param`
+                    // panics past it, and text is untrusted input.
+                    if f.block_params(b).len() > u16::MAX as usize {
+                        return p.err("block has more parameters than the u16 index range");
+                    }
                     let v = f.append_block_param(b, ty);
                     cx.define(&mut f, vn, v).or_else(|e| p.err(e))?;
                     if p.eat_punct(')') {
@@ -1014,6 +1029,7 @@ fn fix_inferred_types(f: &mut Function) {
             let want = match f.insts[i] {
                 InstData::Binary { args, .. } | InstData::Overflow { args, .. } => f.value_type(args[0]),
                 InstData::Select { args, .. } => f.value_type(args[0]),
+                InstData::VSelect { args } => f.value_type(args[0]),
                 _ => continue,
             };
             let r = f.first_result(inst);
@@ -1080,10 +1096,11 @@ fn parse_inst<'a>(p: &mut P<'a>, f: &mut Function, cx: &mut FnCtx<'a>, decls: &M
             let l = p.int()?;
             if !(0..i128::from(shape.lanes())).contains(&l) { p.err("lane index out of range") } else { Ok(l as u8) }
         };
+        let vty = shape.vec_type();
         let inst = match base {
             "splat" => {
                 let arg = val!();
-                f.make_inst(InstData::Splat { shape, arg }, &[Type::V128])
+                f.make_inst(InstData::Splat { shape, arg }, &[vty])
             }
             "vbitmask" => {
                 let arg = val!();
@@ -1101,7 +1118,7 @@ fn parse_inst<'a>(p: &mut P<'a>, f: &mut Function, cx: &mut FnCtx<'a>, decls: &M
                 let b = val!();
                 comma!();
                 let lane = lane_u8(p)?;
-                f.make_inst(InstData::InsertLane { shape, lane, args: [a, b] }, &[Type::V128])
+                f.make_inst(InstData::InsertLane { shape, lane, args: [a, b] }, &[vty])
             }
             "vicmp" | "vfcmp" => {
                 let s = p.ident()?;
@@ -1115,7 +1132,7 @@ fn parse_inst<'a>(p: &mut P<'a>, f: &mut Function, cx: &mut FnCtx<'a>, decls: &M
                     let cc = FloatCC::ALL.iter().copied().find(|c| c.name() == s).map_or_else(|| p.err("bad floatcc"), Ok)?;
                     InstData::VFcmp { cc, shape, args: [a, b] }
                 };
-                f.make_inst(data, &[Type::V128])
+                f.make_inst(data, &[vty])
             }
             _ => {
                 if let Some(&op) = base.strip_prefix("vreduce_").and_then(|n| BinaryOp::ALL.iter().find(|o| o.name() == n)) {
@@ -1123,12 +1140,12 @@ fn parse_inst<'a>(p: &mut P<'a>, f: &mut Function, cx: &mut FnCtx<'a>, decls: &M
                     f.make_inst(InstData::VReduce { op, shape, arg }, &[shape.lane_ty()])
                 } else if let Some(&op) = base.strip_prefix('v').and_then(|n| UnaryOp::ALL.iter().find(|o| o.name() == n)) {
                     let arg = val!();
-                    f.make_inst(InstData::VUnary { op, shape, arg }, &[Type::V128])
+                    f.make_inst(InstData::VUnary { op, shape, arg }, &[vty])
                 } else if let Some(&op) = base.strip_prefix('v').and_then(|n| BinaryOp::ALL.iter().find(|o| o.name() == n)) {
                     let a = val!();
                     comma!();
                     let b = val!();
-                    f.make_inst(InstData::VBinary { op, shape, args: [a, b] }, &[Type::V128])
+                    f.make_inst(InstData::VBinary { op, shape, args: [a, b] }, &[vty])
                 } else {
                     return p.err(format!("unknown vector instruction {opname}"));
                 }
@@ -1149,7 +1166,23 @@ fn parse_inst<'a>(p: &mut P<'a>, f: &mut Function, cx: &mut FnCtx<'a>, decls: &M
             let a = val!();
             comma!();
             let b = val!();
-            return Ok(f.make_inst(InstData::VSelect { args: [m, a, b] }, &[Type::V128]));
+            let ty = f.value_type(m);
+            return Ok(f.make_inst(InstData::VSelect { args: [m, a, b] }, &[ty]));
+        }
+        "vconcat" => {
+            let lo = val!();
+            comma!();
+            let hi = val!();
+            return Ok(f.make_inst(InstData::VConcat { args: [lo, hi] }, &[Type::V256]));
+        }
+        "vhalf" => {
+            let hi = match suffix {
+                Some("lo") => false,
+                Some("hi") => true,
+                _ => return p.err(format!("{opname}: expected vhalf.lo or vhalf.hi")),
+            };
+            let arg = val!();
+            return Ok(f.make_inst(InstData::VHalf { hi, arg }, &[Type::V128]));
         }
         "shuffle" => {
             let a = val!();
@@ -1469,6 +1502,20 @@ mod metadata_tests {
         let half = crate::wire::MAX_DECODE_BYTES / 2 + 1;
         let src = format!("data @a local bss align 1 zero {half}\ndata @b local bss align 1 zero {half}\n");
         assert!(parse_module(&src).is_err());
+    }
+
+    #[test]
+    fn a_block_with_more_parameters_than_u16_indices_is_a_parse_error() {
+        // `append_block_param` panics past the u16 parameter index range: a
+        // text module must fail with a parse error before it gets there.
+        let params = |n: usize| (0..n).map(|i| format!("v{i}: i64, ")).collect::<String>();
+        let parse = |n: usize| {
+            parse_module(&format!("func @f() export {{\nblock0({}last: i64):\n  return\n}}\n", params(n)))
+        };
+        // The last representable parameter index is u16::MAX.
+        assert!(parse(u16::MAX as usize).is_ok());
+        let err = parse(u16::MAX as usize + 1).unwrap_err();
+        assert_eq!(err.msg, "block has more parameters than the u16 index range");
     }
 }
 

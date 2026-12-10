@@ -2,7 +2,7 @@
 //! calls, returns and drops.
 
 use forge_ir::{AbiParam, ArgExt, Block, IntCC, MemFlags, Signature, Symbol as IrSym, Type, Value};
-use rustc_abi::{BackendRepr, CanonAbi, ExternAbi, FieldIdx, Reg, RegKind, Size};
+use rustc_abi::{BackendRepr, CanonAbi, ExternAbi, FieldIdx, Reg, RegKind, Scalar, Size};
 use rustc_index::IndexVec;
 use rustc_middle::mir::{self, BasicBlock, Local, Operand, Place, RETURN_PLACE};
 use rustc_middle::ty::layout::{FnAbiOf, HasTypingEnv, TyAndLayout};
@@ -41,6 +41,17 @@ fn ext_of(attrs: ArgAttributes) -> ArgExt {
         ArgExtension::None => ArgExt::None,
         ArgExtension::Zext => ArgExt::Zext,
         ArgExtension::Sext => ArgExt::Sext,
+    }
+}
+
+/// An ABI `bool` lane is an `i1`: only bit 0 is defined, the rest of the
+/// register is unspecified (a callee may leave any value there). Forge
+/// carries the lane as an `i8`, so mask it back to the two valid values.
+fn abi_bool(fx: &mut FunctionCx<'_, '_, '_>, v: Value, scalar: Scalar) -> Value {
+    if scalar.is_bool() {
+        fx.bcx.band_imm(v, 1)
+    } else {
+        v
     }
 }
 
@@ -473,8 +484,20 @@ fn cvalue_for_param<'tcx>(
     *params = rest;
     Some(match arg_abi.mode {
         PassMode::Ignore => return None,
-        PassMode::Direct(_) => fx.mark_value(CValue::by_val(vals[0], arg_abi.layout)),
-        PassMode::Pair(..) => fx.mark_value(CValue::by_val_pair(vals[0], vals[1], arg_abi.layout)),
+        PassMode::Direct(_) => {
+            let v = match arg_abi.layout.backend_repr {
+                BackendRepr::Scalar(s) => abi_bool(fx, vals[0], s),
+                _ => vals[0],
+            };
+            fx.mark_value(CValue::by_val(v, arg_abi.layout))
+        }
+        PassMode::Pair(..) => {
+            let (a, b) = match arg_abi.layout.backend_repr {
+                BackendRepr::ScalarPair { a, b, .. } => (abi_bool(fx, vals[0], a), abi_bool(fx, vals[1], b)),
+                _ => (vals[0], vals[1]),
+            };
+            fx.mark_value(CValue::by_val_pair(a, b, arg_abi.layout))
+        }
         #[cfg(forge_rustc_1_100)]
         PassMode::Cast { ref cast, pad_i32_count } => {
             from_casted_value(fx, &vals[pad_i32_count as usize..], arg_abi.layout, &cast_target_to_params(cast))
@@ -554,8 +577,15 @@ pub(crate) fn codegen_fn_prelude<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, start_
     if fx.instance.def.requires_caller_location(fx.tcx) {
         let arg_abi = arg_abis.next().unwrap();
         fx.caller_location = cvalue_for_param(fx, arg_abi, &mut params);
+        assert!(arg_abis.next().is_none(), "ArgAbi left behind");
+    } else {
+        // Compiler-generated shims such as `FutureDropPoll` for sync `gen`
+        // coroutines can have trailing ABI arguments that MIR does not bind.
+        for arg_abi in arg_abis {
+            let (_, rest) = params.split_at(arg_param_count(&arg_abi.mode));
+            params = rest;
+        }
     }
-    assert!(arg_abis.next().is_none(), "ArgAbi left behind");
     assert!(params.is_empty(), "param left behind");
 
     for local in fx.mir.vars_and_temps_iter() {
@@ -841,11 +871,19 @@ fn with_call_return_arg<'tcx>(
     match ret_abi.mode {
         PassMode::Ignore => {}
         PassMode::Direct(_) => {
-            let v = fx.mark_value(CValue::by_val(results[0], ret_abi.layout));
+            let v = match ret_abi.layout.backend_repr {
+                BackendRepr::Scalar(s) => abi_bool(fx, results[0], s),
+                _ => results[0],
+            };
+            let v = fx.mark_value(CValue::by_val(v, ret_abi.layout));
             ret_place.write_cvalue(fx, v)
         }
         PassMode::Pair(..) => {
-            let v = fx.mark_value(CValue::by_val_pair(results[0], results[1], ret_abi.layout));
+            let (a, b) = match ret_abi.layout.backend_repr {
+                BackendRepr::ScalarPair { a, b, .. } => (abi_bool(fx, results[0], a), abi_bool(fx, results[1], b)),
+                _ => (results[0], results[1]),
+            };
+            let v = fx.mark_value(CValue::by_val_pair(a, b, ret_abi.layout));
             ret_place.write_cvalue(fx, v)
         }
         PassMode::Cast { ref cast, .. } => {

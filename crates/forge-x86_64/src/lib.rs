@@ -39,39 +39,18 @@
 //! `FORGE_TEST_TRIPLE=x86_64-apple-darwin` (Rosetta 2) or, for Linux,
 //! `FORGE_LINUX_ARCH=amd64 scripts/linux/test-e2e.sh` (a container).
 
-/// Calls to functions with this prefix are single instructions the backend
-/// emits in place of the call. CPUID/XGETBV use System V argument/result
-/// registers and call clobbers; SSE min/max use ordinary vector operands:
+/// Shared registry of `__forge_x86_*` backend pseudo-op intrinsics and the
+/// `__forge_x86_asm_` inline-assembly prefix.
 ///
-/// * `__forge_x86_cpuid(leaf: i32, subleaf: i32) -> (i64, i64)`: `cpuid`;
-///   the results are `eax | ebx << 32` and `ecx | edx << 32`.
-/// * `__forge_x86_xgetbv(xcr: i32) -> i64`: `xgetbv`, `eax | edx << 32`.
-/// * `__forge_x86_{min,max}{ps,ss,pd,sd}(v128, v128) -> v128`: native SSE
-///   semantics, including second-operand NaNs/zeros and scalar upper lanes.
-/// * `__forge_x86_cvt{,t}{ps,pd}2dq(v128) -> v128`: packed float-to-i32
-///   conversions with native rounding, invalid-input and upper-lane behavior.
-/// * `__forge_x86_cvt{,t}{ss,sd}2si{,64}(v128) -> i32|i64`: scalar float-to-int conversions.
-/// * `__forge_x86_{rcp,rsqrt}{ps,ss}(v128) -> v128`: native estimates;
-///   scalar forms preserve the source vector's upper lanes.
-/// * `__forge_x86_cmp{ps,ss,pd,sd}_<predicate>(v128, v128) -> v128`:
-///   native legacy SSE comparisons (predicates 0 through 7).
-/// * `__forge_x86_ps{ll,rl,ra}{w,d,q}(v128, v128) -> v128`: SSE2 packed
-///   shifts using the low 64 bits of the count (no arithmetic qword form).
-/// * `__forge_x86_prefetch(i64, i32, i32, i32) -> ()`: non-faulting cache
-///   hint with LLVM's address, read/write intent, locality and cache type.
-/// * `__forge_x86_pclmulqdq_<imm>(v128, v128) -> v128`: carry-less multiply.
-/// * `__forge_x86_aes{enc,enclast,dec,declast}(v128, v128) -> v128`,
-///   `__forge_x86_aesimc(v128) -> v128`,
-///   `__forge_x86_aeskeygenassist_<imm>(v128) -> v128`: AES-NI instructions.
-/// * `__forge_x86_sha{1nexte,1msg1,1msg2,256msg1,256msg2}(v128, v128) -> v128`,
-///   `__forge_x86_sha1rnds4_<imm>(v128, v128) -> v128`,
-///   `__forge_x86_sha256rnds2(v128, v128, v128) -> v128`: SHA-NI instructions.
-/// * `__forge_x86_crc32_{8,16,32}(i32, i{8,16,32}) -> i32`,
-///   `__forge_x86_crc32_64(i64, i64) -> i64`: SSE4.2 CRC-32C accumulation.
-pub const X86_INTRINSIC_PREFIX: &str = "__forge_x86_";
-
-/// Calls to imports with this prefix are inline `asm!` blocks emitted in place ([`asm`]).
-pub const X86_ASM_PREFIX: &str = "__forge_x86_asm_";
+/// Calls to imported functions matching [`X86_INTRINSICS`] are lowered in place
+/// by [`lower`] to single x86-64 instructions instead of emitting a normal call.
+/// Defining the canonical table in `forge_ir::x86_intrinsic` keeps `forge-opt`
+/// (purity, `no_write`, inline cost) and `forge-x86_64` (instruction selection)
+/// in lockstep.
+pub use forge_ir::x86_intrinsic::{
+    X86_ASM_PREFIX, X86_INTRINSICS, X86_INTRINSIC_PREFIX, X86ImmKind, X86IntrinsicKind,
+    X86IntrinsicSpec, is_pure_x86_intrinsic, lookup_x86_intrinsic,
+};
 
 /// The offset of the `SymbolAddr` of the function itself that a catch
 /// funclet returns: the address of its landing, which the funclet
@@ -141,6 +120,12 @@ impl TargetIsa for X64Isa {
         func: &Function,
         ctx: &mut CodegenContext,
     ) -> Result<CompiledFunction, CodegenError> {
+        if func.uses_v256() {
+            return Err(CodegenError::Unsupported(format!(
+                "{}: 256-bit vectors (v256) are not yet supported on x86-64",
+                func.name
+            )));
+        }
         // Unwind edges in the form the lowering expects (already the case
         // for modules compiled through `forge::compile_module`).
         let split = forge_ir::unwind::needs_unwind_split(func).then(|| {
@@ -283,4 +268,29 @@ pub fn isa_with_tls(triple: Triple, tls: TlsOptions) -> Box<dyn TargetIsa> {
 pub(crate) fn no_tail_calls() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *V.get_or_init(|| std::env::var("FORGE_NO_TAIL_CALLS").is_ok_and(|v| v != "0"))
+}
+
+#[cfg(test)]
+mod v256_tests {
+    use super::*;
+
+    #[test]
+    fn v256_functions_return_unsupported() {
+        let srcs = [
+            "func @v256_param(v256) -> v256 export {\nblock0(v0: v256):\n  return v0\n}\n",
+            "func @v256_concat(v128) -> v128 export {\nblock0(v0: v128):\n  v1 = vconcat v0, v0\n  v2 = vhalf.hi v1\n  return v2\n}\n",
+            "func @v256_wide_op(i32) -> i32 export {\nblock0(v0: i32):\n  v1 = splat.i32x8 v0\n  v2 = viadd.i32x8 v1, v1\n  v3 = extractlane.i32x8 v2, 7\n  return v3\n}\n",
+            "func @v256_mem(i64) export {\nblock0(p: i64):\n  v0 = load.v256 p\n  store v0, p\n  return\n}\n",
+        ];
+        for triple_str in ["x86_64-unknown-linux-gnu", "x86_64-pc-windows-msvc"] {
+            let isa = X64Isa::new(Triple::parse(triple_str).unwrap());
+            let mut ctx = CodegenContext::default();
+            for src in srcs {
+                let m = forge_ir::parse::parse_module(src).unwrap();
+                let (_, f) = m.defined_funcs().next().unwrap();
+                let err = isa.compile_function(&m.decls, f, &mut ctx).unwrap_err();
+                assert!(matches!(err, CodegenError::Unsupported(_)), "{triple_str}: expected Unsupported, got {err:?}");
+            }
+        }
+    }
 }

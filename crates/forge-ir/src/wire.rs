@@ -1,5 +1,5 @@
 //! Compact binary codec for Forge IR (`forge-lto 7` sidecars, module digests,
-//! and `FunctionCache` keys).
+//! and `FunctionCache`).
 //!
 //! Uses a 1-byte-fast-path prefix varint (`0..250` in 1 byte, `251` + u16,
 //! `252` + u32, `253` + u64) with zero bit-shifting, delta encoding for
@@ -362,6 +362,7 @@ fn enc_type(t: Type) -> u8 {
         Type::F64 => 6,
         Type::V128 => 7,
         Type::F16 => 8,
+        Type::V256 => 9,
     }
 }
 
@@ -377,6 +378,7 @@ fn dec_type(b: u8) -> io::Result<Type> {
         6 => Type::F64,
         7 => Type::V128,
         8 => Type::F16,
+        9 => Type::V256,
         _ => return Err(invalid()),
     })
 }
@@ -526,12 +528,18 @@ fn enc_vecshape(s: VecShape) -> u8 {
         VecShape::I64x2 => 3,
         VecShape::F32x4 => 4,
         VecShape::F64x2 => 5,
+        VecShape::I8x32 => 6,
+        VecShape::I16x16 => 7,
+        VecShape::I32x8 => 8,
+        VecShape::I64x4 => 9,
+        VecShape::F32x8 => 10,
+        VecShape::F64x4 => 11,
     }
 }
 
 #[inline]
 fn dec_vecshape(b: u8) -> io::Result<VecShape> {
-    VecShape::ALL.get(b as usize).copied().ok_or_else(invalid)
+    VecShape::WIRE.get(b as usize).copied().ok_or_else(invalid)
 }
 
 #[inline]
@@ -1062,6 +1070,16 @@ fn enc_inst(w: &mut Writer<'_>, inst: &InstData) {
             enc_block_call(w, unwind);
             w.bool(catch);
         }
+        InstData::VConcat { args } => {
+            w.u8(41);
+            w.varu32(args[0].0);
+            w.varu32(args[1].0);
+        }
+        InstData::VHalf { hi, arg } => {
+            w.u8(42);
+            w.bool(hi);
+            w.varu32(arg.0);
+        }
     }
 }
 
@@ -1126,6 +1144,8 @@ fn dec_inst(r: &mut Reader<'_>) -> io::Result<InstData> {
         38 => InstData::Return { args: dec_value_list_tagged(r)? },
         39 => InstData::Trap { code: TrapCode(r.varu16()?) },
         40 => InstData::Invoke { normal: dec_block_call(r)?, unwind: dec_block_call(r)?, catch: r.bool()? },
+        41 => InstData::VConcat { args: [Value(r.varu32()?), Value(r.varu32()?)] },
+        42 => InstData::VHalf { hi: r.bool()?, arg: Value(r.varu32()?) },
         _ => return Err(invalid()),
     })
 }
@@ -1133,7 +1153,9 @@ fn dec_inst(r: &mut Reader<'_>) -> io::Result<InstData> {
 pub(crate) fn write_func_decl<const COUNT: bool>(w: &mut Writer<'_, COUNT>, d: &FuncDecl) {
     w.str(&d.name);
     write_signature(w, &d.sig);
-    w.u8(enc_linkage(d.linkage));
+    // Bit 7 of the linkage byte marks an explicit non-zero function alignment
+    // (encoded as a trailing u32 after the flags/metadata fields).
+    w.u8(enc_linkage(d.linkage) | (((d.align != 0) as u8) << 7));
     let flags = enc_inline(d.inline)
         | ((d.cold as u8) << 2)
         | ((d.noreturn as u8) << 3)
@@ -1153,12 +1175,17 @@ pub(crate) fn write_func_decl<const COUNT: bool>(w: &mut Writer<'_, COUNT>, d: &
         w.str(&import.module);
         w.str(&import.name);
     }
+    if d.align != 0 {
+        w.varu32(d.align);
+    }
 }
 
 pub(crate) fn read_func_decl(r: &mut Reader<'_>) -> io::Result<FuncDecl> {
     let name = r.string()?;
     let sig = read_signature(r)?;
-    let linkage = dec_linkage(r.u8()?)?;
+    let raw_linkage = r.u8()?;
+    let has_align = (raw_linkage & 0x80) != 0;
+    let linkage = dec_linkage(raw_linkage & 0x7f)?;
     let flags = r.u8()?;
     let target_features = if flags & 0x40 != 0 {
         let (n, mut feats) = r.vec(2)?;
@@ -1183,6 +1210,15 @@ pub(crate) fn read_func_decl(r: &mut Reader<'_>) -> io::Result<FuncDecl> {
     } else {
         None
     };
+    let align = if has_align {
+        let a = r.varu32()?;
+        if a == 0 || !a.is_power_of_two() || a > (1 << 29) {
+            return Err(invalid());
+        }
+        a
+    } else {
+        0
+    };
     Ok(FuncDecl {
         name,
         sig,
@@ -1195,6 +1231,7 @@ pub(crate) fn read_func_decl(r: &mut Reader<'_>) -> io::Result<FuncDecl> {
         nocapture: 0,
         wasm_import,
         target_features,
+        align,
     })
 }
 

@@ -263,6 +263,9 @@ impl<'tcx> ModuleCx<'tcx> {
         };
         decl.cold = attrs.flags.contains(CodegenFnAttrFlags::COLD);
         decl.drop_glue = matches!(instance.def, ty::InstanceKind::Shim(ty::ShimKind::DropGlue(..)));
+        if let Some(align) = attrs.alignment {
+            decl.align = decl.align.max(align.bytes() as u32);
+        }
         if target_features.is_some() || linkage.is_definition() {
             decl.target_features = target_features;
         }
@@ -1299,11 +1302,15 @@ fn codegen_terminator<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, bb: BasicBlock, b
         TerminatorKind::Call { unwind: UnwindAction::Terminate(_), .. }
         | TerminatorKind::Drop { unwind: UnwindAction::Terminate(_), .. }
         | TerminatorKind::Assert { unwind: UnwindAction::Terminate(_), .. }
+        | TerminatorKind::InlineAsm { unwind: UnwindAction::Terminate(_), .. }
             if fx.mcx.msvc_eh && bb_data.is_cleanup =>
         {
             None
         }
-        TerminatorKind::Call { unwind, .. } | TerminatorKind::Drop { unwind, .. } | TerminatorKind::Assert { unwind, .. } => {
+        TerminatorKind::Call { unwind, .. }
+        | TerminatorKind::Drop { unwind, .. }
+        | TerminatorKind::Assert { unwind, .. }
+        | TerminatorKind::InlineAsm { unwind, .. } => {
             unwind_block(fx, *unwind, source_info.span)
         }
         _ => None,
@@ -2202,7 +2209,10 @@ fn codegen_inline_asm<'tcx>(
 ) {
     use rustc_ast::InlineAsmTemplatePiece;
     // aarch64: straight-line templates are assembled instruction by instruction.
-    if fx.tcx.sess.target.arch == rustc_target::spec::Arch::AArch64 && crate::asm::try_codegen_aarch64(fx, template, operands) {
+    if fx.tcx.sess.target.arch == rustc_target::spec::Arch::AArch64
+        && !options.contains(rustc_ast::InlineAsmOptions::MAY_UNWIND)
+        && crate::asm::try_codegen_aarch64(fx, template, operands)
+    {
         match targets.first() {
             Some(&t) => {
                 let b = fx.get_block(t);
@@ -2297,7 +2307,7 @@ fn codegen_inline_asm<'tcx>(
         }
         _ if no_features => {}
         // Other supported templates: in place on x86-64, else a wrapper for the system assembler.
-        _ if crate::asm::codegen_x86(fx, template, operands, options, span, true) || crate::asm::codegen_out_of_line(fx, template, operands) => {
+        _ if crate::asm::codegen_x86(fx, template, operands, options, span, true) || crate::asm::codegen_out_of_line(fx, template, operands, options) => {
             match targets.first() {
                 Some(&t) => {
                     let b = fx.get_block(t);

@@ -497,15 +497,8 @@ pub(crate) fn codegen<'tcx>(
                 _ => return false,
             },
             InlineAsmOperand::Const { value } => {
-                let v = crate::constant::codegen_constant_operand(fx, value);
-                if !v.layout().backend_repr.is_scalar() {
-                    return false;
-                }
-                let v = v.load_scalar(fx);
-                let Some(&InstData::Iconst { imm, .. }) = fx.bcx.func.value_inst_data(v) else {
-                    return false;
-                };
-                Op::Text(imm.to_string())
+                let Some(text) = crate::asm::const_operand_text(fx, value) else { return false };
+                Op::Text(text)
             }
             InlineAsmOperand::SymFn { value } => {
                 let ty = fx.monomorphize(value.const_.ty());
@@ -611,8 +604,9 @@ pub(crate) fn codegen<'tcx>(
         fx.mcx.asm_syms.push(s.name.clone());
     }
     let w = wrapper(&body, &ops, &inputs, &outputs, att, win64);
+    let may_unwind = options.contains(InlineAsmOptions::MAY_UNWIND);
     let name = super::out_of_line_wrapper_name(
-        "__forge_asm_x86_",
+        if may_unwind { "__forge_asm_x86_unwind_" } else { "__forge_asm_x86_" },
         &w,
         fx.tcx.stable_crate_id(rustc_hir::def_id::LOCAL_CRATE).as_u64(),
     );
@@ -738,7 +732,12 @@ pub(crate) fn codegen<'tcx>(
         fx.mcx.asm.push((name.clone(), text));
     }
     let addr = buf.get_addr(fx);
-    fx.lib_call(&name, &[Type::I64], &[], &[addr]);
+    let id = fx.mcx.lib_func(&name, &[Type::I64], &[]);
+    if may_unwind {
+        fx.mcx.module.decls.funcs[id.index()].nounwind = false;
+    }
+    fx.bcx.call(id, &[addr], &[]);
+    crate::base::invoke_after_call(fx, may_unwind);
     for (i, out_kind, place) in outs {
         let slot = buf.offset_i64(fx, buf_offs[i] as i64);
         match out_kind {

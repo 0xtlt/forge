@@ -110,7 +110,13 @@ pub struct CargoArgs {
     /// `--no-llvm-fallback`: fail instead of compiling target code with
     /// LLVM (also `FORGE_NO_LLVM_FALLBACK=1`).
     pub no_llvm_fallback: bool,
+    /// `--explain-misses` (also `FORGE_EXPLAIN_MISSES=1`): record what went
+    /// into the key of every unit stored or reused, and say why units were
+    /// compiled instead of taken from the store. Off, no unit pays for it.
+    pub explain_misses: bool,
     pub quiet: bool,
+    /// `--offline` or `--frozen` passed to Cargo (also disables remote S3 cache).
+    pub offline: bool,
     pub profile: String,
     pub targets: Vec<String>,
     /// `--power`.
@@ -168,6 +174,7 @@ pub fn parse_cargo_args(args: &[String]) -> CargoArgs {
             "--no-store" => out.no_store = true,
             "--host-macros" => out.host_macros = true,
             "--no-llvm-fallback" => out.no_llvm_fallback = true,
+            "--explain-misses" => out.explain_misses = true,
             "--power" => {
                 // (A missing value is refused like a wrong one.)
                 out.power = Some(args.get(i).cloned().unwrap_or_default());
@@ -205,6 +212,9 @@ pub fn parse_cargo_args(args: &[String]) -> CargoArgs {
                 }
                 if a == "-q" || a == "--quiet" {
                     out.quiet = true;
+                }
+                if a == "--offline" || a == "--frozen" {
+                    out.offline = true;
                 }
                 out.cargo.push(a.to_string());
                 out.cargo.extend(args[before..i.min(args.len())].iter().cloned());
@@ -316,7 +326,7 @@ fn profile_settings<'a>(manifest: Option<&'a toml_edit::Document<impl AsRef<str>
     settings
 }
 
-fn invocation_dir(parsed: &CargoArgs) -> PathBuf {
+pub(crate) fn invocation_dir(parsed: &CargoArgs) -> PathBuf {
     let mut dir = std::env::current_dir().unwrap_or_default();
     dir.extend(&parsed.config_args.directory);
     fs::canonicalize(&dir).unwrap_or(dir)
@@ -667,6 +677,128 @@ fn seeded_markers_to_clear(parsed: &CargoArgs, cwd: &Path, root: &Path) -> Vec<P
         .collect()
 }
 
+fn dir_is_absent_or_empty(dir: &Path) -> bool {
+    match fs::symlink_metadata(dir) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => true,
+        Ok(md) if md.is_dir() => fs::read_dir(dir).is_ok_and(|mut rd| rd.next().is_none()),
+        _ => false,
+    }
+}
+
+/// True only when `profile_dir` does not exist yet or is a real directory
+/// whose `.fingerprint/`, `deps/`, and `build/` subdirectories are all absent
+/// or empty (covering both classic Cargo and Cargo's `build/<pkg>/<hash>/`
+/// layout). Fails closed on symlinks, non-directories, or IO errors.
+fn profile_dir_is_fresh(profile_dir: &Path) -> bool {
+    match fs::symlink_metadata(profile_dir) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => true,
+        Ok(md) if md.is_dir() => {
+            dir_is_absent_or_empty(&profile_dir.join(".fingerprint"))
+                && dir_is_absent_or_empty(&profile_dir.join("deps"))
+                && dir_is_absent_or_empty(&profile_dir.join("build"))
+        }
+        _ => false,
+    }
+}
+
+/// Every profile directory Cargo can write into for `(target_dir, prof, targets)`:
+/// always includes the host profile directory (`target_dir/<prof>`, where build
+/// scripts and proc-macros are compiled even during `--target` builds) plus
+/// every explicit target triple's profile directory.
+///
+/// Cargo's `"host-tuple"` target alias resolves to `host` (failing closed with
+/// `None` if `host` is unavailable or invalid).
+fn all_profile_dirs(target_dir: &Path, prof: &str, targets: &[String], host: &str) -> Option<Vec<PathBuf>> {
+    let mut dirs = Vec::with_capacity(1 + targets.len());
+    dirs.push(target_dir.join(prof));
+    for t in targets {
+        let triple_dir = if t == "host-tuple" {
+            if host.is_empty() || host.contains(['/', '\\']) || matches!(host, "." | "..") {
+                return None;
+            }
+            OsStr::new(host)
+        } else if t.ends_with(".json") {
+            Path::new(t).file_stem()?
+        } else {
+            OsStr::new(t)
+        };
+        dirs.push(target_dir.join(triple_dir).join(prof));
+    }
+    Some(dirs)
+}
+
+/// Returns `true` ONLY when every profile directory Cargo will write into
+/// during this invocation is verified to have absent or empty `.fingerprint/`,
+/// `deps/`, and `build/` directories before Cargo starts.
+///
+/// Always fails closed (`false`) if Cargo config, unstable flags, env vars,
+/// or manifest resolution leave any ambiguity about where Cargo puts artifacts.
+fn fresh_profile_target(
+    parsed: &CargoArgs,
+    cwd: &Path,
+    project_dir: &Path,
+    tc: &Toolchain,
+    elsewhere: bool,
+    has_temp_target: bool,
+) -> bool {
+    if parsed.no_store {
+        return false;
+    }
+    if elsewhere {
+        return has_temp_target;
+    }
+    let var = |name: &str| std::env::var_os(name).filter(|v| !v.is_empty());
+    if var("CARGO_BUILD_BUILD_DIR").is_some()
+        || std::env::vars_os().any(|(k, v)| {
+            !v.is_empty()
+                && k.to_str()
+                    .is_some_and(|s| s.starts_with("CARGO_PROFILE_") && s.ends_with("_DIR_NAME"))
+        })
+        || parsed.config_args.overrides.iter().any(|o| {
+            o.contains("-dir")
+                || o.contains("dir-name")
+                || o.contains("profile")
+                || o.contains("target")
+                || Path::new(o).is_file()
+        })
+        || parsed.config_args.unstable.iter().any(|z| {
+            z.contains("build-dir") || z.contains("target-applies-to-host")
+        })
+        || cargo_config_mentions_from(cwd, &["target-dir", "build-dir", "dir-name"])
+        || (project_dir != cwd && cargo_config_mentions_from(project_dir, &["target-dir", "build-dir", "dir-name"]))
+    {
+        return false;
+    }
+    let env_target_dir = var("CARGO_TARGET_DIR")
+        .or_else(|| var("CARGO_BUILD_TARGET_DIR"))
+        .map(PathBuf::from);
+    let target_dir = match target_dir_arg(&parsed.cargo).or(env_target_dir) {
+        Some(dir) => cwd.join(dir),
+        None => {
+            let Some(root) = workspace_root(project_dir) else {
+                return false;
+            };
+            root.join("target")
+        }
+    };
+    let project = read_manifest(project_dir);
+    let Some(manifest) = workspace_manifest(project_dir, project.as_ref()) else {
+        return false;
+    };
+    let effective_profile = match (parsed.subcommand.as_deref(), parsed.profile.as_str()) {
+        (Some("test" | "t"), "dev") => "test",
+        _ => parsed.profile.as_str(),
+    };
+    let prof = profile_dir_name(Some(manifest.as_ref()), effective_profile);
+    let Ok(targets) = effective_targets(parsed, tc) else {
+        return false;
+    };
+    let Some(dirs) = all_profile_dirs(&target_dir, prof, &targets, tc.host()) else {
+        return false;
+    };
+    dirs.iter().all(|dir| profile_dir_is_fresh(dir))
+}
+
 /// The value of cargo's `--target-dir`.
 fn target_dir_arg(args: &[String]) -> Option<PathBuf> {
     let mut args = args.iter().take_while(|a| *a != "--");
@@ -832,6 +964,43 @@ pub(super) fn proxy(tool: &str) -> PathBuf {
     if p.exists() { p } else { PathBuf::from(tool) }
 }
 
+/// The cargo that commands without compilation receive.
+fn pass_through_cargo() -> PathBuf {
+    std::env::var_os("FORGE_CARGO")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| proxy("cargo"))
+}
+
+/// Whether `a` and `b` are the same program: one file, or copies of it
+/// (rustup's proxies are hard links or copies of `rustup`).
+pub(crate) fn same_program(a: &Path, b: &Path) -> bool {
+    if let (Ok(ca), Ok(cb)) = (a.canonicalize(), b.canonicalize())
+        && ca == cb
+    {
+        return true;
+    }
+    let (Ok(ma), Ok(mb)) = (std::fs::metadata(a), std::fs::metadata(b)) else { return false };
+    ma.len() == mb.len() && std::fs::read(a).ok().is_some_and(|da| std::fs::read(b).ok().is_some_and(|db| da == db))
+}
+
+/// Whether pass-through selected a real file other than rustup's proxy.
+fn non_proxy_cargo(pass_through: &Path) -> bool {
+    pass_through.is_file() && !same_program(pass_through, &proxy("rustup"))
+}
+
+/// Explain the split without changing which cargo either kind of command runs.
+fn cargo_notice(compiling: &Path, pass_through: &Path) -> Option<String> {
+    if !non_proxy_cargo(pass_through) || same_program(pass_through, compiling) {
+        return None;
+    }
+    Some(format!(
+        "compiling commands use {}; pass-through commands use {}",
+        compiling.display(),
+        pass_through.display()
+    ))
+}
+
 /// One line printed by `xcrun <args>`, an existing absolute path.
 pub(super) fn xcrun(args: &[&str]) -> Option<String> {
     let out = Command::new("/usr/bin/xcrun").args(args).stderr(Stdio::null()).output().ok()?;
@@ -956,7 +1125,7 @@ pub(crate) fn find_toolchain(explicit: Option<&str>) -> Result<Toolchain, String
     find_toolchain_in(explicit, &std::env::current_dir().unwrap_or_default())
 }
 
-fn find_toolchain_in(explicit: Option<&str>, dir: &Path) -> Result<Toolchain, String> {
+pub(crate) fn find_toolchain_in(explicit: Option<&str>, dir: &Path) -> Result<Toolchain, String> {
     let plugins = find_plugins();
     let project = project_toolchain(dir).map(|(_, ch)| ch);
     find_toolchain_for(explicit, &plugins, project.as_deref())
@@ -2206,6 +2375,34 @@ fn exdev_note(text: &str) -> Option<String> {
     ))
 }
 
+fn s3_note(text: &str) -> Option<String> {
+    let mut first_reason: Option<&str> = None;
+    let mut count = 0u64;
+    for line in text.lines() {
+        let mut fields = line.split('\t');
+        let (Some("s3-err"), Some(_), Some(_), Some(_), Some(detail), None) =
+            (fields.next(), fields.next(), fields.next(), fields.next(), fields.next(), fields.next())
+        else {
+            continue;
+        };
+        if first_reason.is_none() && !detail.is_empty() {
+            first_reason = Some(detail);
+        }
+        count += 1;
+    }
+    let reason = first_reason?;
+    if count > 1 {
+        let extra = count - 1;
+        Some(format!(
+            "forge: warning: remote S3 cache error ({reason}; +{extra} more); fell back to local compilation"
+        ))
+    } else {
+        Some(format!(
+            "forge: warning: remote S3 cache error ({reason}); fell back to local compilation"
+        ))
+    }
+}
+
 /// What the Forge backend did on `krate`: it panicked, or does not support
 /// something in it yet.
 fn backend_failure(krate: &str, reason: &str) -> String {
@@ -2266,10 +2463,17 @@ fn whole_build_refusal(llvm: &Llvm) -> Option<String> {
     }
 }
 
+/// `--explain-misses` (or `FORGE_EXPLAIN_MISSES=1`): record key inputs and
+/// explain the misses of this build.
+fn explain_misses(parsed: &CargoArgs) -> bool {
+    parsed.explain_misses || std::env::var_os("FORGE_EXPLAIN_MISSES").is_some_and(|v| !v.is_empty() && v != "0")
+}
+
 fn summarize(text: &str) -> Option<String> {
     let (mut hits, mut hit_bytes, mut hit_ms, mut misses, mut stored) = (0u64, 0u64, 0u64, 0u64, 0u64);
     let (mut cloned, mut hardlinked, mut copied) = (false, false, false);
     let (mut native_hits, mut native_misses) = (0u64, 0u64);
+    let (mut s3_hits, mut s3_puts) = (0u64, 0u64);
     for line in text.lines() {
         let mut fields = line.split('\t');
         let (Some(kind), Some(_), Some(bytes), Some(ms), Some(detail), None) =
@@ -2292,6 +2496,8 @@ fn summarize(text: &str) -> Option<String> {
             }
             "cc-hit" => native_hits += 1,
             "cc-miss" => native_misses += 1,
+            "s3-hit" => s3_hits += 1,
+            "s3-put" => s3_puts += 1,
             _ => {}
         }
     }
@@ -2309,6 +2515,9 @@ fn summarize(text: &str) -> Option<String> {
         s += &format!(" ({} {how}; {:.1} s of rustc skipped)", human(hit_bytes), hit_ms as f64 / 1000.0);
     }
     s += &format!(", {misses} compiled ({stored} added to the store)");
+    if s3_hits + s3_puts > 0 {
+        s += &format!("; remote S3: {s3_hits} hit{}, {s3_puts} uploaded", if s3_hits == 1 { "" } else { "s" });
+    }
     if native_hits + native_misses > 0 {
         s += &format!("; C/C++: {native_hits} objects reused, {native_misses} compiled");
     }
@@ -2384,10 +2593,15 @@ pub fn cargo_with(args: &[String], timings_log: Option<&Path>) -> i32 {
         // Nothing to accelerate: this is exactly `cargo <args>`.
         // (With every argument as given: `--llvm` may mean something to a
         // third-party subcommand.)
-        let cargo_bin = std::env::var_os("FORGE_CARGO")
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
-            .unwrap_or_else(|| proxy("cargo"));
+        let cargo_bin = pass_through_cargo();
+        if !parsed.quiet && non_proxy_cargo(&cargo_bin) {
+            let dir = invocation_dir(&parsed);
+            if let Ok(tc) = find_toolchain_in(parsed.toolchain.as_deref(), &dir)
+                && let Some(notice) = cargo_notice(tc.cargo(), &cargo_bin)
+            {
+                eprintln!("forge: {notice}");
+            }
+        }
         let mut cmd = Command::new(cargo_bin);
         if offline_mode() && std::env::var_os("CARGO_NET_OFFLINE").is_none() {
             cmd.env("CARGO_NET_OFFLINE", "true");
@@ -2876,15 +3090,14 @@ fn publishes_rlib(parsed: &CargoArgs, toolchain: &Toolchain, dir: &Path, manifes
     roots_publish().unwrap_or(true)
 }
 
-/// Where it is noted that the builds of the current directory with this
-/// plugin have a unit LLVM links, and keep the native code of their
-/// libraries (`FORGE_LAZY_LIBS=0`).
-fn eager_note_path(cmd: &Command, store_root: &Path) -> Option<PathBuf> {
+/// Where it is noted that the builds of `dir` with this plugin have a
+/// unit LLVM links, and keep the native code of their libraries
+/// (`FORGE_LAZY_LIBS=0`).
+fn eager_note_path(cmd: &Command, store_root: &Path, dir: &Path) -> Option<PathBuf> {
     let backend = cmd.get_envs().find(|(k, _)| *k == "__FORGE_BACKEND_ID")?.1?.to_owned();
-    let cwd = std::env::current_dir().ok()?;
     let mut h = Hasher::derive_key("forge store v2 eager libs");
     h.field(backend.to_string_lossy().as_bytes());
-    h.field(cwd.to_string_lossy().as_bytes());
+    h.field(dir.to_string_lossy().as_bytes());
     Some(store_root.join(store::STORE_VERSION).join("eager").join(h.hex()))
 }
 
@@ -4110,6 +4323,11 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, install_bins: bool) -> CargoRun
             return CargoRun { code: 101, stdout: String::new(), rustc_version: String::new() };
         }
     };
+    if !parsed.quiet
+        && let Some(notice) = cargo_notice(tc.cargo(), &pass_through_cargo())
+    {
+        note(&notice);
+    }
     let (budget, jobs) = match power_plan(parsed, &tc) {
         Ok(plan) => plan,
         Err(e) => {
@@ -4152,6 +4370,11 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, install_bins: bool) -> CargoRun
         && let Some(name) = bin.parent().and_then(|t| t.file_name())
     {
         cmd.env("RUSTUP_TOOLCHAIN", name);
+    }
+    if parsed.offline || offline_mode() {
+        cmd.env("__FORGE_OFFLINE", "1");
+    } else {
+        cmd.env_remove("__FORGE_OFFLINE");
     }
     if offline_mode() && std::env::var_os("CARGO_NET_OFFLINE").is_none() {
         cmd.env("CARGO_NET_OFFLINE", "true");
@@ -4457,8 +4680,15 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, install_bins: bool) -> CargoRun
     // no incremental cache to lose, so the wrapper does without one there.
     cmd.env_remove("__FORGE_WORKSPACE_ROOT")
         .env_remove("__FORGE_COLD_TARGET")
+        .env_remove("__FORGE_FRESH_PROFILE")
         .env_remove("__FORGE_RELOCATE")
         .env_remove("__FORGE_ALLOW_UNSTABLE_REMAP");
+    if cfg!(unix)
+        && crate::store::link_mode() == crate::store::LinkMode::Hardlink
+        && fresh_profile_target(parsed, &cwd, &project_dir, &tc, elsewhere, temp_target.is_some())
+    {
+        cmd.env("__FORGE_FRESH_PROFILE", "1");
+    }
     let relocate = cfg!(unix) && !elsewhere && std::env::var("FORGE_RELOCATE_WORKSPACE").map_or(true, |v| v != "0");
     if relocate {
         // What rustc writes depends on it: cargo must compile again when it
@@ -4519,7 +4749,8 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, install_bins: bool) -> CargoRun
     }
     // A unit LLVM links was found here by an earlier build (see below):
     // the libraries keep their native code.
-    let eager_note = eager_note_path(&cmd, &store_root);
+    let note_dir = fs::canonicalize(&project_dir).unwrap_or_else(|_| project_dir.clone());
+    let eager_note = eager_note_path(&cmd, &store_root, &note_dir);
     if eager_note.as_ref().is_some_and(|p| p.exists()) && std::env::var_os("FORGE_LAZY_LIBS").is_none() {
         cmd.env("FORGE_LAZY_LIBS", "0");
     }
@@ -4542,6 +4773,13 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, install_bins: bool) -> CargoRun
             }
             if parsed.no_store {
                 cmd.env("__FORGE_NO_STORE", "1");
+            }
+            // The wrapper's own switch: rustc and the plugin never see it.
+            cmd.env_remove("FORGE_EXPLAIN_MISSES");
+            if explain_misses(parsed) {
+                cmd.env("__FORGE_EXPLAIN", "1");
+            } else {
+                cmd.env_remove("__FORGE_EXPLAIN");
             }
         }
         Err(e) => note(&format!("cannot find my own path ({e}): building without the store or the Forge backend")),
@@ -4677,6 +4915,7 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, install_bins: bool) -> CargoRun
     if std::env::var_os("FORGE_VERBOSE").is_some() {
         // One line per rustc invocation: hit / miss, crate, bytes, ms, detail.
         for line in log.lines() {
+            let line = if line.starts_with("explain\t") { crate::explain::readable(line) } else { line.to_owned() };
             eprintln!("forge:   {}", line.replace('\t', " "));
         }
     }
@@ -4686,9 +4925,21 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, install_bins: bool) -> CargoRun
     {
         eprintln!("{s}");
     }
+    // Asked for: even with `--quiet` or `run`.
+    if explain_misses(parsed)
+        && let Some(why) = crate::explain::summary(&log)
+    {
+        eprintln!("{why}");
+    }
     if !parsed.quiet
         && !run
         && let Some(note) = exdev_note(&log)
+    {
+        eprintln!("{note}");
+    }
+    if !parsed.quiet
+        && !run
+        && let Some(note) = s3_note(&log)
     {
         eprintln!("{note}");
     }
@@ -4697,6 +4948,7 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, install_bins: bool) -> CargoRun
     }
     if let Some(path) = session {
         let _ = fs::remove_file(path);
+        let _ = fs::remove_file(crate::s3::breaker_file(path));
         let _ = fs::remove_dir_all(crate::wrapper::memo_dir(path));
     }
     link_tools.remove();
@@ -4741,6 +4993,19 @@ fn store_config_usage(to_stderr: bool) {
     }
 }
 
+/// Refuses to rewrite `config.toml` while `[store.s3]` has a parse error so
+/// `config set`/`unset` never silently drops the user's `[store.s3]` section.
+fn check_s3_preservable(cfg: &store::StoreConfig, cfg_file: &Path) -> Result<(), ()> {
+    if let Some(why) = &cfg.s3_error {
+        eprintln!(
+            "forge: cannot update {}: invalid [store.s3] ({why}); fix or remove [store.s3] first",
+            cfg_file.display()
+        );
+        return Err(());
+    }
+    Ok(())
+}
+
 /// Sets (`Some`) or removes `store.max_size` in `config.toml`.
 fn update_max_size(home: &Path, cfg_file: &Path, max_size: Option<u64>) -> i32 {
     if !home.is_absolute() {
@@ -4758,6 +5023,9 @@ fn update_max_size(home: &Path, cfg_file: &Path, max_size: Option<u64>) -> i32 {
     if max_size.is_none() && cfg.max_size.is_none() {
         println!("no store max_size configured");
         return 0;
+    }
+    if check_s3_preservable(&cfg, cfg_file).is_err() {
+        return 1;
     }
     cfg.max_size = max_size;
     if let Err(e) = store::save_store_config(home, &cfg) {
@@ -4781,6 +5049,10 @@ fn store_config_cmd(args: &[String]) -> i32 {
             let loaded = store::load_trusted_config_strict(&home);
             if let Err(ref why) = loaded {
                 eprintln!("forge: warning: {why}");
+            } else if let Ok(Some((_, ref cfg))) = loaded
+                && let Some(ref why) = cfg.s3_error
+            {
+                eprintln!("forge: warning: invalid [store.s3] in {}: {why}", cfg_file.display());
             }
             let resolved = if let Some(s) = env_store {
                 store::ResolvedStore { path: PathBuf::from(s), source: store::StoreSource::Env }
@@ -4873,6 +5145,9 @@ fn store_config_cmd(args: &[String]) -> i32 {
                 eprintln!("forge: store path is not valid UTF-8: {}", resolved_store.display());
                 return 1;
             };
+            if check_s3_preservable(&cfg, &cfg_file).is_err() {
+                return 1;
+            }
             if let Some(dir_arg) = project_dir {
                 let resolved_dir = store::resolve_cli_path(dir_arg, &cwd);
                 let Some(dir_str) = resolved_dir.to_str() else {
@@ -4943,6 +5218,9 @@ fn store_config_cmd(args: &[String]) -> i32 {
                     println!("no project store override configured for {}", resolved_dir.display());
                     return 0;
                 }
+                if check_s3_preservable(&cfg, &cfg_file).is_err() {
+                    return 1;
+                }
                 if let Err(e) = store::save_store_config(&home, &cfg) {
                     eprintln!("forge: cannot write {}: {e}", cfg_file.display());
                     return 1;
@@ -4952,6 +5230,9 @@ fn store_config_cmd(args: &[String]) -> i32 {
                 if cfg.path.take().is_none() {
                     println!("no global store override configured");
                     return 0;
+                }
+                if check_s3_preservable(&cfg, &cfg_file).is_err() {
+                    return 1;
                 }
                 if let Err(e) = store::save_store_config(&home, &cfg) {
                     eprintln!("forge: cannot write {}: {e}", cfg_file.display());
@@ -4968,16 +5249,143 @@ fn store_config_cmd(args: &[String]) -> i32 {
     }
 }
 
-/// `forge store status | gc | verify | path | config`.
+fn store_s3_cmd(args: &[String]) -> i32 {
+    match args.first().map(String::as_str) {
+        Some("-h" | "--help") => {
+            println!("usage: forge store s3 check");
+            return 0;
+        }
+        Some("check") if args.len() == 1 => {}
+        Some("check") => {
+            eprintln!("usage: forge store s3 check");
+            return 2;
+        }
+        _ => {
+            eprintln!("usage: forge store s3 check");
+            return 2;
+        }
+    }
+    let home = store::forge_home();
+    let cfg = match crate::s3::resolve_active_config(&home) {
+        Ok(Some(cfg)) => cfg,
+        Ok(None) => {
+            eprintln!(
+                "forge: no S3 remote cache configured (set `[store.s3]` in {} or FORGE_STORE_S3_BUCKET)",
+                store::config_path(&home).display()
+            );
+            return 1;
+        }
+        Err(e) => {
+            eprintln!("forge: invalid S3 remote cache config: {e}");
+            return 1;
+        }
+    };
+    let endpoint_label = match &cfg.endpoint_raw {
+        Some(ep) => ep.as_str(),
+        None => "AWS S3 (default)",
+    };
+    let style = if cfg.path_style { "path-style" } else { "virtual-hosted" };
+    let mode = if !cfg.is_read_only() {
+        "read-write"
+    } else if cfg.read_only_configured {
+        "read-only (configured)"
+    } else {
+        "read-only (no credentials)"
+    };
+    let creds = cfg.auth.describe();
+    println!("bucket           {}", cfg.bucket);
+    println!("region           {}", cfg.region);
+    println!("endpoint         {endpoint_label}");
+    println!("style            {style}");
+    println!("prefix           {}", cfg.prefix.as_deref().unwrap_or("(none)"));
+    println!("mode             {mode}");
+    println!("credentials      {creds}");
+    println!("timeout          {}s", cfg.timeout_secs);
+
+    let client = crate::s3::S3Client::new(cfg);
+    match client.check_bucket() {
+        Ok(code @ 200..=299) => {
+            let readiness = if !client.is_read_only() {
+                "read-write ready"
+            } else {
+                "read-only ready (writes disabled)"
+            };
+            println!("connection       ok (HTTP {code}; {readiness})");
+            match client.head_missing_probe() {
+                Ok(404) => {
+                    println!("missing-key      ok (HTTP 404; s3:ListBucket confirmed)");
+                    0
+                }
+                Ok(403) => {
+                    eprintln!(
+                        "forge: warning: S3 HEAD on missing key returned HTTP 403 instead of 404 (grant `s3:ListBucket` on this bucket/prefix so cache misses return 404 rather than 403)"
+                    );
+                    1
+                }
+                Ok(probe_code @ 200..=299) => {
+                    println!("missing-key      ok (HTTP {probe_code})");
+                    0
+                }
+                Ok(probe_code) => {
+                    eprintln!(
+                        "forge: warning: S3 HEAD on missing key returned unexpected HTTP {probe_code}"
+                    );
+                    1
+                }
+                Err(e) => {
+                    eprintln!("forge: warning: S3 missing-key probe failed: {e}");
+                    1
+                }
+            }
+        }
+        Ok(401) => {
+            eprintln!("forge: S3 bucket check returned HTTP 401 Unauthorized (check credentials)");
+            1
+        }
+        Ok(403) => {
+            eprintln!(
+                "forge: S3 bucket check returned HTTP 403 Forbidden (check credentials, region, or s3:ListBucket permission)"
+            );
+            1
+        }
+        Ok(404) => {
+            eprintln!("forge: S3 bucket check returned HTTP 404 Not Found (bucket does not exist)");
+            1
+        }
+        Ok(code @ (301 | 307)) => {
+            eprintln!(
+                "forge: S3 bucket check returned HTTP {code} redirect (check region or custom endpoint)"
+            );
+            1
+        }
+        Ok(code) => {
+            eprintln!("forge: S3 bucket check returned HTTP {code}");
+            1
+        }
+        Err(e) => {
+            eprintln!("forge: S3 connectivity check failed: {e}");
+            1
+        }
+    }
+}
+
+/// `forge store status | gc | verify | explain | path | config | s3 check`.
 pub fn store_cmd(args: &[String]) -> i32 {
     match args.first().map(String::as_str) {
         Some("-h" | "--help") => {
             println!(
-                "usage: forge store status | gc [--older-than DAYS] [--max-size N[K|M|G]] [--all] | verify [--dry-run] | path | config [set [--project [DIR]] PATH | unset [--project [DIR]] | set --max-size N[K|M|G] | unset --max-size]"
+                "usage: forge store status | gc [--older-than DAYS] [--max-size N[K|M|G]] [--all] | verify [--dry-run] | path | config [set [--project [DIR]] PATH | unset [--project [DIR]] | set --max-size N[K|M|G] | unset --max-size] | s3 check"
             );
+            println!("       forge store explain PACKAGE[@VERSION]   {}", crate::explain::STORE_EXPLAIN_HELP);
             return 0;
         }
         Some("config") => return store_config_cmd(&args[1..]),
+        Some("s3") => return store_s3_cmd(&args[1..]),
+        // These take nothing: a typo'd option must not run them.
+        Some(cmd @ ("status" | "path")) if args.len() > 1 => {
+            eprintln!("usage: forge store {cmd}");
+            return 2;
+        }
         _ => {}
     }
     let cwd = std::env::current_dir().unwrap_or_default();
@@ -4986,6 +5394,30 @@ pub fn store_cmd(args: &[String]) -> i32 {
     let open = || Store::open(&root).map_err(|e| eprintln!("forge: cannot open the store at {}: {e}", root.display()));
     match args.first().map(String::as_str) {
         Some("path") => println!("{}", root.display()),
+        Some("explain") => {
+            let usage = format!("usage: forge store explain PACKAGE[@VERSION]   {}", crate::explain::STORE_EXPLAIN_HELP);
+            let spec = match &args[1..] {
+                [flag] if flag == "-h" || flag == "--help" => {
+                    println!("{usage}");
+                    return 0;
+                }
+                [spec] if !spec.starts_with('-') => spec,
+                _ => {
+                    eprintln!("{usage}");
+                    return 2;
+                }
+            };
+            let (package, version) = match spec.split_once('@') {
+                Some((package, version)) => (package, Some(version)),
+                None => (spec.as_str(), None),
+            };
+            let records: Vec<_> = Store::new(&root)
+                .key_records(package, usize::MAX)
+                .into_iter()
+                .filter_map(|(_, time, text)| Some((time, crate::explain::KeyRecord::parse(&text)?)))
+                .collect();
+            print!("{}", crate::explain::report(package, version, &records));
+        }
         Some("status") | None => {
             let Ok(store) = open() else { return 1 };
             let st = store.status();
@@ -5010,11 +5442,48 @@ pub fn store_cmd(args: &[String]) -> i32 {
             }
             println!("                 {} of the store shares its blocks with the target dir that built it", human(st.put_bytes_cloned));
             #[cfg(unix)]
-            {
+            let native_legacy_bytes = {
                 let native = Store::new(&crate::native_objects::default_root()).status();
                 println!(
                     "C/C++ objects    {} ({}), reused {} times, {:.1} s of compilation skipped",
                     native.units, human(native.bytes()), native.hits, native.hit_ms as f64 / 1000.0
+                );
+                native.legacy_bytes
+            };
+            #[cfg(not(unix))]
+            let native_legacy_bytes = 0;
+            let legacy_bytes = st.legacy_bytes + native_legacy_bytes;
+            if legacy_bytes > 0 {
+                println!("legacy v1        {} left by an older Forge (`forge store gc` removes it)", human(legacy_bytes));
+            }
+            match crate::s3::resolve_active_config(&store::forge_home()) {
+                Ok(Some(s3)) => {
+                    let ep = s3.endpoint_raw.as_deref().unwrap_or("AWS S3");
+                    let mode = if s3.is_read_only() { "read-only" } else { "read-write" };
+                    let creds = if s3.has_credentials() { "yes" } else { "no" };
+                    println!(
+                        "remote S3        {} (region {}, {}, {}, credentials: {})",
+                        s3.display_uri(),
+                        s3.region,
+                        ep,
+                        mode,
+                        creds
+                    );
+                }
+                Ok(None) => {}
+                Err(why) => {
+                    println!("remote S3        invalid config ({why})");
+                }
+            }
+            if st.s3_hits + st.s3_misses + st.s3_puts + st.s3_errors > 0 {
+                println!(
+                    "remote stats     {} hits ({}), {} misses, {} uploaded ({}), {} errors",
+                    st.s3_hits,
+                    human(st.s3_hit_bytes),
+                    st.s3_misses,
+                    st.s3_puts,
+                    human(st.s3_put_bytes),
+                    st.s3_errors
                 );
             }
             let target = project_target_dir(&cwd);
@@ -5153,7 +5622,7 @@ pub fn store_cmd(args: &[String]) -> i32 {
 
         }
         Some(other) => {
-            eprintln!("forge store: unknown command `{other}` (status, gc, verify, path, config)");
+            eprintln!("forge store: unknown command `{other}` (status, gc, verify, path, config, s3)");
             return 2;
         }
     }
@@ -5221,7 +5690,20 @@ fn du_walk(dir: &Path, _inodes: &mut HashMap<(u64, u64), DuInode>, total: &mut (
 /// `forge du [DIR]`: what a directory really costs on disk, given that
 /// cloned files share their blocks with the store.
 pub fn du_cmd(args: &[String]) -> i32 {
+    if args.iter().any(|a| a == "-h" || a == "--help") {
+        println!("usage: forge du [DIR]");
+        return 0;
+    }
+    if let Some(opt) = args.iter().find(|a| a.starts_with('-')) {
+        eprintln!("forge du: unknown option {opt}\nusage: forge du [DIR]");
+        return 2;
+    }
     let dirs: Vec<PathBuf> = if args.is_empty() { vec![PathBuf::from("target")] } else { args.iter().map(PathBuf::from).collect() };
+    // A mistyped or missing directory is not an empty one.
+    if let Some(dir) = dirs.iter().find(|d| !d.is_dir()) {
+        eprintln!("forge du: {} is not a directory", dir.display());
+        return 1;
+    }
     for dir in dirs {
         let mut total = (0, 0, false);
         du_walk(&dir, &mut HashMap::new(), &mut total);
@@ -5288,6 +5770,9 @@ pub fn setup_cmd(args: &[String]) -> i32 {
             explicit.push(PathBuf::from(path));
         } else if let Some(path) = arg.strip_prefix("--backend=") {
             explicit.push(PathBuf::from(path));
+        } else if arg == "-h" || arg == "--help" {
+            println!("usage: forge setup [--backend PATH/{PLUGIN}]");
+            return 0;
         } else {
             eprintln!("usage: forge setup [--backend PATH/{PLUGIN}]");
             return 2;
@@ -5519,6 +6004,14 @@ fn install_binary(source: &Path, dest: &Path) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn setup_help_is_not_an_unknown_argument() {
+        for help in ["--help", "-h"] {
+            assert_eq!(setup_cmd(&[help.to_string()]), 0, "{help}");
+        }
+        assert_eq!(setup_cmd(&["--bogus".to_string()]), 2);
+    }
 
     /// A Rust-only build has no C/C++ object cache: once the store's
     /// collection has run, the next build starts none, rather than one for
@@ -6012,6 +6505,21 @@ mod tests {
     }
 
     #[test]
+    fn du_rejects_missing_directories_and_options() {
+        let dir = std::env::temp_dir().join(format!("forge-du-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("a"), b"bytes").unwrap();
+        let arg = |p: &Path| p.display().to_string();
+        assert_eq!(du_cmd(&[arg(&dir)]), 0);
+        assert_eq!(du_cmd(&[arg(&dir.join("missing"))]), 1);
+        assert_eq!(du_cmd(&[arg(&dir), arg(&dir.join("missing"))]), 1);
+        assert_eq!(du_cmd(&[arg(&dir.join("a"))]), 1);
+        assert_eq!(du_cmd(&["--bogus".into()]), 2);
+        assert_eq!(du_cmd(&["--help".into()]), 0);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn gc_limits_reject_invalid_numbers() {
         assert_eq!(parse_size("0"), Some(0));
         assert_eq!(parse_size("1.25M"), Some(1_250_000));
@@ -6087,6 +6595,7 @@ mod tests {
             ("FORGE_NO_LLVM_FALLBACK", "1"),
             // A build unplugged half way goes on where it was.
             ("__FORGE_THREADS", "4"), ("__FORGE_LLVM_THREADS", "4"), ("__FORGE_SYSROOT", "/sysroot"),
+            ("__FORGE_FRESH_PROFILE", "1"),
             ("FORGE_THREADS", "4"),
             ("FORGE_POWER", "eco"), ("FORGE_JOBS", "2"), ("FORGE_SCHEDULER", "0"), ("FORGE_SCHEDULER_MEM", "0"),
             ("FORGE_MAX_MEMORY", "4G"), ("FORGE_SINGLE_FLIGHT", "0"), ("FORGE_CODEGEN_THREADS", "2"),
@@ -6974,5 +7483,102 @@ mod tests {
         assert_eq!(read_rustc_wrapper(dirs(), None, None), Err(()));
 
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn eager_note_path_hashes_given_dir_not_process_cwd() {
+        let mut cmd = Command::new("cargo");
+        cmd.env("__FORGE_BACKEND_ID", "backend-1");
+        let store = Path::new("/tmp/store");
+        let cwd = std::env::current_dir().unwrap();
+        let other = cwd.join("other-project");
+        assert_ne!(eager_note_path(&cmd, store, &other), eager_note_path(&cmd, store, &cwd));
+        assert_eq!(eager_note_path(&cmd, store, &other), eager_note_path(&cmd, store, &other));
+    }
+
+    #[test]
+    fn fresh_profile_detection_fails_closed_on_existing_artifacts_and_covers_host_and_target() {
+        let dir = store::test_dir("fresh-profile");
+        let target = dir.join("target");
+        let release = target.join("release");
+
+        // Absent profile directory is fresh.
+        assert!(profile_dir_is_fresh(&release));
+
+        // Empty profile directory (or empty `.fingerprint`/`deps`/`build`) is fresh.
+        fs::create_dir_all(release.join(".fingerprint")).unwrap();
+        fs::create_dir_all(release.join("deps")).unwrap();
+        fs::create_dir_all(release.join("build")).unwrap();
+        assert!(profile_dir_is_fresh(&release));
+
+        // Any entry in `.fingerprint/`, `deps/`, or `build/` marks it non-fresh.
+        for sub in [".fingerprint", "deps", "build"] {
+            let marker = release.join(sub).join("entry");
+            fs::write(&marker, b"x").unwrap();
+            assert!(!profile_dir_is_fresh(&release), "expected non-fresh with {sub}/entry");
+            fs::remove_file(&marker).unwrap();
+            assert!(profile_dir_is_fresh(&release));
+        }
+
+        // Non-directory profile path fails closed.
+        let file_prof = target.join("not-a-dir");
+        fs::write(&file_prof, b"x").unwrap();
+        assert!(!profile_dir_is_fresh(&file_prof));
+
+        // Symlinked profile directory or subdirectory fails closed on Unix.
+        #[cfg(unix)]
+        {
+            let link_prof = target.join("link-release");
+            std::os::unix::fs::symlink(&release, &link_prof).unwrap();
+            assert!(!profile_dir_is_fresh(&link_prof));
+        }
+
+        // `all_profile_dirs` always includes the host profile dir even when `--target` is set.
+        assert_eq!(
+            all_profile_dirs(&target, "release", &[], "aarch64-apple-darwin").unwrap(),
+            vec![target.join("release")]
+        );
+        assert_eq!(
+            all_profile_dirs(&target, "release", &["x86_64-unknown-linux-gnu".to_string()], "aarch64-apple-darwin").unwrap(),
+            vec![
+                target.join("release"),
+                target.join("x86_64-unknown-linux-gnu/release"),
+            ]
+        );
+        assert_eq!(
+            all_profile_dirs(&target, "custom", &["/specs/my-target.json".to_string()], "aarch64-apple-darwin").unwrap(),
+            vec![
+                target.join("custom"),
+                target.join("my-target/custom"),
+            ]
+        );
+        // `"host-tuple"` resolves to the host triple and fails closed when unavailable.
+        assert_eq!(
+            all_profile_dirs(&target, "release", &["host-tuple".to_string()], "aarch64-apple-darwin").unwrap(),
+            vec![
+                target.join("release"),
+                target.join("aarch64-apple-darwin/release"),
+            ]
+        );
+        assert_eq!(
+            all_profile_dirs(&target, "release", &["host-tuple".to_string()], ""),
+            None
+        );
+
+        // `read_targets` surfaces `"host-tuple"` from both `CARGO_BUILD_TARGET`
+        // and `.cargo/config.toml` so `all_profile_dirs` resolves/fails closed on all paths.
+        assert_eq!(
+            read_targets(std::iter::empty(), Some(OsStr::new("host-tuple"))).unwrap(),
+            Some(vec!["host-tuple".to_string()])
+        );
+        let cfg_dir = dir.join("host-tuple-cfg/.cargo");
+        fs::create_dir_all(&cfg_dir).unwrap();
+        fs::write(cfg_dir.join("config.toml"), "[build]\ntarget = \"host-tuple\"\n").unwrap();
+        assert_eq!(
+            read_targets(std::iter::once(cfg_dir), None).unwrap(),
+            Some(vec!["host-tuple".to_string()])
+        );
+
+        let _ = fs::remove_dir_all(dir);
     }
 }

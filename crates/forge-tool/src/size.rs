@@ -291,7 +291,11 @@ pub fn human(n: u64) -> String {
     }
     let mut v = n as f64 / 1024.0;
     let mut u = 0;
-    while v >= 1024.0 && u + 1 < UNITS.len() {
+    // The unit is picked before the value is rounded to the one decimal
+    // printed, so a size just under a unit boundary would show the next
+    // unit's "1024.0" (1048575 bytes read "1024.0 KiB"). Step up whenever
+    // that is what the rounded text would be.
+    while u + 1 < UNITS.len() && (v >= 1024.0 || format!("{v:.1}") == "1024.0") {
         v /= 1024.0;
         u += 1;
     }

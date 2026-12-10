@@ -570,6 +570,16 @@ fn cases() -> Vec<Case> {
     t.c(un(UnOp::Bswap, Q, rdi, rdi), "bswap rdi");
     t.c(un(UnOp::Bswap, L, r15, r15), "bswap r15d");
     t.c(un(UnOp::Bswap, L, rax, r10), "mov eax, r10d; bswap eax");
+    // 8-bit neg/not use their own opcode (F6 /n); a word needs the 0x66 prefix.
+    t.c(un(UnOp::Neg, B, rax, rax), "neg al");
+    t.c(un(UnOp::Neg, B, r9, r9), "neg r9b");
+    t.c(un(UnOp::Neg, B, rsi, rdi), "mov esi, edi; neg sil");
+    t.c(un(UnOp::Not, B, rbx, rdi), "mov ebx, edi; not bl");
+    t.c(un(UnOp::Not, B, r8, r8), "not r8b");
+    t.c(un(UnOp::Neg, W, rax, rax), "neg ax");
+    t.c(un(UnOp::Neg, W, r10, rcx), "mov r10d, ecx; neg r10w");
+    t.c(un(UnOp::Not, W, rdx, rsi), "mov edx, esi; not dx");
+    t.c(un(UnOp::Not, W, r12, r12), "not r12w");
 
     let sh = |op, sz, rd, rn| MInst::Shift { op, sz, rd, rn };
     t.c(sh(ShOp::Shl, Q, rax, rax), "shl rax, cl");
@@ -951,6 +961,12 @@ fn cases() -> Vec<Case> {
         (PMAXUW, "pmaxuw", true),
         (PMAXUD, "pmaxud", true),
         (PSHUFB, "pshufb", false),
+        (PMADDUBSW, "pmaddubsw", false),
+        (PSIGNB, "psignb", false),
+        (PSIGNW, "psignw", false),
+        (PSIGND, "psignd", false),
+        (PMULHRSW, "pmulhrsw", false),
+        (PACKUSDW, "packusdw", false),
         (PUNPCKLBW, "punpcklbw", false),
         (PUNPCKLWD, "punpcklwd", false),
         (PUNPCKLDQ, "punpckldq", false),
@@ -1026,13 +1042,16 @@ fn cases() -> Vec<Case> {
         (INSERTPS, "insertps"),
         (ROUNDSS, "roundss"),
         (ROUNDSD, "roundsd"),
+        (DPPS, "dpps"),
+        (DPPD, "dppd"),
+        (MPSADBW, "mpsadbw"),
         (PCLMULQDQ, "pclmulqdq"),
         (SHA1RNDS4, "sha1rnds4"),
     ];
     for (k, &(op, m)) in valui.iter().enumerate() {
         let (ra, rb, rc) = (xm(3 * k), xm(3 * k + 4), xm(3 * k + 11));
         let (a, b_, c) = (xn(ra), xn(rb), xn(rc));
-        let imm = [1u8, 2, 5, 7, 0x4e, 3, 8, 0x30, 9, 0x0b, 0x11, 3][k];
+        let imm = [1u8, 2, 5, 7, 0x4e, 3, 8, 0x30, 9, 0x0b, 0xf1, 0x33, 0x05, 0x11, 3][k];
         t.c(MInst::VAluImm { op, rd: ra, rn: ra, rm: rb, imm }, format!("{m} {a}, {b_}, {imm}"));
         t.c(MInst::VAluImm { op, rd: ra, rn: rb, rm: rc, imm }, format!("movaps {a}, {b_}; {m} {a}, {c}, {imm}"));
         t.c(
@@ -1051,6 +1070,7 @@ fn cases() -> Vec<Case> {
         (CVTTPS2DQ, "cvttps2dq"),
         (MOVUPS, "movups"),
         (MOVDDUP, "movddup"),
+        (PHMINPOSUW, "phminposuw"),
         (AESIMC, "aesimc"),
     ];
     for (k, &(op, m)) in vun.iter().enumerate() {
@@ -1139,6 +1159,70 @@ fn cases() -> Vec<Case> {
         MInst::Crc32 { sz: Sz::Q, rd: rax, rn: rcx, rm: rax },
         "mov r11, rcx; crc32 r11, rax; mov rax, r11",
     );
+
+    // --------------------------------------------------------- BMI1 / BMI2
+    for (op, m) in [
+        (BmiOp::Bextr, "bextr"),
+        (BmiOp::Bzhi, "bzhi"),
+        (BmiOp::Pdep, "pdep"),
+        (BmiOp::Pext, "pext"),
+    ] {
+        for sz in [Sz::L, Sz::Q] {
+            for (rd, rn_, rm_) in [
+                (rax, rcx, rdx),
+                (r8, rcx, rdx),
+                (rax, r9, rdx),
+                (rax, rcx, r10),
+                (r12, r13, r14),
+                (r15, r8, r9),
+                (rsi, rsi, rdi),
+                (rdi, rsi, rdi),
+                (r10, r10, r10),
+            ] {
+                t.c(
+                    MInst::Bmi { op, sz, rd, rn: rn_, rm: rm_ },
+                    format!("{m} {}, {}, {}", rn(rd, sz), rn(rn_, sz), rn(rm_, sz)),
+                );
+            }
+        }
+    }
+
+    // Explicit low/high XMM REX coverage for SSSE3/SSE4.1 new opcodes.
+    for (op, m) in [
+        (PSIGNB, "psignb"),
+        (PSIGNW, "psignw"),
+        (PSIGND, "psignd"),
+        (PMADDUBSW, "pmaddubsw"),
+        (PMULHRSW, "pmulhrsw"),
+        (PACKUSDW, "packusdw"),
+    ] {
+        for (rd, rm_) in [(x(0), x(1)), (x(8), x(2)), (x(3), x(11)), (x(12), x(14))] {
+            t.c(MInst::VAlu { op, comm: false, rd, rn: rd, rm: rm_ }, format!("{m} {}, {}", xn(rd), xn(rm_)));
+        }
+    }
+    for (rd, rn_) in [(x(0), x(1)), (x(9), x(2)), (x(3), x(12)), (x(13), x(14))] {
+        t.c(MInst::VUn { op: PHMINPOSUW, rd, rn: rn_ }, format!("phminposuw {}, {}", xn(rd), xn(rn_)));
+    }
+    for (op, m, imm) in [
+        (ROUNDPS, "roundps", 0x0bu8),
+        (ROUNDPD, "roundpd", 0x0cu8),
+    ] {
+        for (rd, rn_) in [(x(0), x(1)), (x(8), x(3)), (x(4), x(11)), (x(12), x(14))] {
+            t.c(MInst::VUnImm { op, rd, rn: rn_, imm }, format!("{m} {}, {}, {imm}", xn(rd), xn(rn_)));
+        }
+    }
+    for (op, m, imm) in [
+        (ROUNDSS, "roundss", 0x09u8),
+        (ROUNDSD, "roundsd", 0x0au8),
+        (INSERTPS, "insertps", 0xd5u8),
+        (DPPS, "dpps", 0xf1u8),
+        (DPPD, "dppd", 0x33u8),
+        (MPSADBW, "mpsadbw", 0x07u8),
+    ] {
+        for (rd, rm_) in [(x(0), x(1)), (x(8), x(3)), (x(4), x(11)), (x(12), x(14))] {
+            t.c(MInst::VAluImm { op, rd, rn: rd, rm: rm_, imm }, format!("{m} {}, {}, {imm}", xn(rd), xn(rm_)));
+        }
+    }
 
     // ---------------------------------------------------------- VShiftImm
     let vsh: &[(SseOp, u8, &str, u8)] = &[
@@ -2125,6 +2209,159 @@ block0(c0: i32, b: i8, w: i16, d: i32, q: i64):
 }
 
 #[test]
+fn bmi_ssse3_sse41_exact_bytes_and_full_pipeline() {
+    use forge_x86_64::emit::encode_inst;
+    use forge_x86_64::regs::{RAX, RCX, RDX, R8, R9, R10, xmm};
+
+    // BMI1/BMI2 3-byte VEX exact bytes (verifying W0/W1, RMV vs RVM, and r8-r15 inverted bits).
+    // bextr eax, ecx, edx: C4 E2 68 F7 C1 (RMV: reg=eax(0), rm=ecx(1), vvvv=edx(2))
+    assert_eq!(
+        encode_inst(&MInst::Bmi { op: BmiOp::Bextr, sz: Sz::L, rd: Reg::preg(RAX), rn: Reg::preg(RCX), rm: Reg::preg(RDX) }, false).unwrap(),
+        [0xc4, 0xe2, 0x68, 0xf7, 0xc1]
+    );
+    // bextr r8, r9, r10: C4 42 A8 F7 C1 (R'=0, X'=1, B'=0 => 0x42; W=1, vvvv'=~10=5 => 0xA8)
+    assert_eq!(
+        encode_inst(&MInst::Bmi { op: BmiOp::Bextr, sz: Sz::Q, rd: Reg::preg(R8), rn: Reg::preg(R9), rm: Reg::preg(R10) }, false).unwrap(),
+        [0xc4, 0x42, 0xa8, 0xf7, 0xc1]
+    );
+    // bzhi eax, ecx, edx: C4 E2 68 F5 C1 (RMV)
+    assert_eq!(
+        encode_inst(&MInst::Bmi { op: BmiOp::Bzhi, sz: Sz::L, rd: Reg::preg(RAX), rn: Reg::preg(RCX), rm: Reg::preg(RDX) }, false).unwrap(),
+        [0xc4, 0xe2, 0x68, 0xf5, 0xc1]
+    );
+    // bzhi r8, r9, r10: C4 42 A8 F5 C1
+    assert_eq!(
+        encode_inst(&MInst::Bmi { op: BmiOp::Bzhi, sz: Sz::Q, rd: Reg::preg(R8), rn: Reg::preg(R9), rm: Reg::preg(R10) }, false).unwrap(),
+        [0xc4, 0x42, 0xa8, 0xf5, 0xc1]
+    );
+    // pdep eax, ecx, edx: C4 E2 73 F5 C2 (RVM: reg=eax(0), vvvv=ecx(1)=>~1=14<<3=0x70, pp=3=>0x73, rm=edx(2))
+    assert_eq!(
+        encode_inst(&MInst::Bmi { op: BmiOp::Pdep, sz: Sz::L, rd: Reg::preg(RAX), rn: Reg::preg(RCX), rm: Reg::preg(RDX) }, false).unwrap(),
+        [0xc4, 0xe2, 0x73, 0xf5, 0xc2]
+    );
+    // pdep r8, r9, r10: C4 42 B3 F5 C2 (R'=0, X'=1, B'=0 => 0x42; W=1, vvvv'=~9=6<<3=0x30, pp=3 => 0xB3; ModRM=0xC2)
+    assert_eq!(
+        encode_inst(&MInst::Bmi { op: BmiOp::Pdep, sz: Sz::Q, rd: Reg::preg(R8), rn: Reg::preg(R9), rm: Reg::preg(R10) }, false).unwrap(),
+        [0xc4, 0x42, 0xb3, 0xf5, 0xc2]
+    );
+    // pext eax, ecx, edx: C4 E2 72 F5 C2 (RVM: pp=2)
+    assert_eq!(
+        encode_inst(&MInst::Bmi { op: BmiOp::Pext, sz: Sz::L, rd: Reg::preg(RAX), rn: Reg::preg(RCX), rm: Reg::preg(RDX) }, false).unwrap(),
+        [0xc4, 0xe2, 0x72, 0xf5, 0xc2]
+    );
+    // pext r8, r9, r10: C4 42 B2 F5 C2
+    assert_eq!(
+        encode_inst(&MInst::Bmi { op: BmiOp::Pext, sz: Sz::Q, rd: Reg::preg(R8), rn: Reg::preg(R9), rm: Reg::preg(R10) }, false).unwrap(),
+        [0xc4, 0x42, 0xb2, 0xf5, 0xc2]
+    );
+
+    // SSSE3 / SSE4.1 exact bytes with high XMM registers.
+    assert_eq!(encode_inst(&MInst::VAlu { op: sse::PMADDUBSW, comm: false, rd: Reg::preg(xmm(8)), rn: Reg::preg(xmm(8)), rm: Reg::preg(xmm(10)) }, false).unwrap(), [0x66, 0x45, 0x0f, 0x38, 0x04, 0xc2]);
+    assert_eq!(encode_inst(&MInst::VAlu { op: sse::PSIGNB, comm: false, rd: Reg::preg(xmm(9)), rn: Reg::preg(xmm(9)), rm: Reg::preg(xmm(11)) }, false).unwrap(), [0x66, 0x45, 0x0f, 0x38, 0x08, 0xcb]);
+    assert_eq!(encode_inst(&MInst::VAlu { op: sse::PSIGNW, comm: false, rd: Reg::preg(xmm(2)), rn: Reg::preg(xmm(2)), rm: Reg::preg(xmm(12)) }, false).unwrap(), [0x66, 0x41, 0x0f, 0x38, 0x09, 0xd4]);
+    assert_eq!(encode_inst(&MInst::VAlu { op: sse::PSIGND, comm: false, rd: Reg::preg(xmm(13)), rn: Reg::preg(xmm(13)), rm: Reg::preg(xmm(3)) }, false).unwrap(), [0x66, 0x44, 0x0f, 0x38, 0x0a, 0xeb]);
+    assert_eq!(encode_inst(&MInst::VAlu { op: sse::PMULHRSW, comm: false, rd: Reg::preg(xmm(14)), rn: Reg::preg(xmm(14)), rm: Reg::preg(xmm(15)) }, false).unwrap(), [0x66, 0x45, 0x0f, 0x38, 0x0b, 0xf7]);
+    assert_eq!(encode_inst(&MInst::VAlu { op: sse::PACKUSDW, comm: false, rd: Reg::preg(xmm(0)), rn: Reg::preg(xmm(0)), rm: Reg::preg(xmm(1)) }, false).unwrap(), [0x66, 0x0f, 0x38, 0x2b, 0xc1]);
+    assert_eq!(encode_inst(&MInst::VUn { op: sse::PHMINPOSUW, rd: Reg::preg(xmm(10)), rn: Reg::preg(xmm(12)) }, false).unwrap(), [0x66, 0x45, 0x0f, 0x38, 0x41, 0xd4]);
+    assert_eq!(encode_inst(&MInst::VUnImm { op: sse::ROUNDPS, rd: Reg::preg(xmm(8)), rn: Reg::preg(xmm(9)), imm: 0x0b }, false).unwrap(), [0x66, 0x45, 0x0f, 0x3a, 0x08, 0xc1, 0x0b]);
+    assert_eq!(encode_inst(&MInst::VUnImm { op: sse::ROUNDPD, rd: Reg::preg(xmm(9)), rn: Reg::preg(xmm(8)), imm: 0x0c }, false).unwrap(), [0x66, 0x45, 0x0f, 0x3a, 0x09, 0xc8, 0x0c]);
+    assert_eq!(encode_inst(&MInst::VAluImm { op: sse::ROUNDSS, rd: Reg::preg(xmm(10)), rn: Reg::preg(xmm(10)), rm: Reg::preg(xmm(11)), imm: 0x09 }, false).unwrap(), [0x66, 0x45, 0x0f, 0x3a, 0x0a, 0xd3, 0x09]);
+    assert_eq!(encode_inst(&MInst::VAluImm { op: sse::ROUNDSD, rd: Reg::preg(xmm(11)), rn: Reg::preg(xmm(11)), rm: Reg::preg(xmm(12)), imm: 0x0a }, false).unwrap(), [0x66, 0x45, 0x0f, 0x3a, 0x0b, 0xdc, 0x0a]);
+    assert_eq!(encode_inst(&MInst::VAluImm { op: sse::INSERTPS, rd: Reg::preg(xmm(12)), rn: Reg::preg(xmm(12)), rm: Reg::preg(xmm(13)), imm: 0xd5 }, false).unwrap(), [0x66, 0x45, 0x0f, 0x3a, 0x21, 0xe5, 0xd5]);
+    assert_eq!(encode_inst(&MInst::VAluImm { op: sse::DPPS, rd: Reg::preg(xmm(13)), rn: Reg::preg(xmm(13)), rm: Reg::preg(xmm(14)), imm: 0xf1 }, false).unwrap(), [0x66, 0x45, 0x0f, 0x3a, 0x40, 0xee, 0xf1]);
+    assert_eq!(encode_inst(&MInst::VAluImm { op: sse::DPPD, rd: Reg::preg(xmm(14)), rn: Reg::preg(xmm(14)), rm: Reg::preg(xmm(15)), imm: 0x33 }, false).unwrap(), [0x66, 0x45, 0x0f, 0x3a, 0x41, 0xf7, 0x33]);
+    assert_eq!(encode_inst(&MInst::VAluImm { op: sse::MPSADBW, rd: Reg::preg(xmm(1)), rn: Reg::preg(xmm(1)), rm: Reg::preg(xmm(9)), imm: 0x07 }, false).unwrap(), [0x66, 0x41, 0x0f, 0x3a, 0x42, 0xc9, 0x07]);
+
+    // Full pipeline (lowering + regalloc + emission) across System V & Win64.
+    let bmi_ir = r#"
+decl @__forge_x86_bextr_32(i32, i32) -> i32 import
+decl @__forge_x86_bextr_64(i64, i64) -> i64 import
+decl @__forge_x86_bzhi_32(i32, i32) -> i32 import
+decl @__forge_x86_bzhi_64(i64, i64) -> i64 import
+decl @__forge_x86_pdep_32(i32, i32) -> i32 import
+decl @__forge_x86_pdep_64(i64, i64) -> i64 import
+decl @__forge_x86_pext_32(i32, i32) -> i32 import
+decl @__forge_x86_pext_64(i64, i64) -> i64 import
+func @bmi_all(i32, i32, i64, i64) -> i64 export {
+block0(a32: i32, b32: i32, a64: i64, b64: i64):
+  x0 = call @__forge_x86_bextr_32(a32, b32)
+  x1 = call @__forge_x86_bzhi_32(x0, b32)
+  x2 = call @__forge_x86_pdep_32(x1, b32)
+  x3 = call @__forge_x86_pext_32(x2, a32)
+  x4 = uext.i64 x3
+  y0 = call @__forge_x86_bextr_64(a64, b64)
+  y1 = call @__forge_x86_bzhi_64(y0, b64)
+  y2 = call @__forge_x86_pdep_64(y1, b64)
+  y3 = call @__forge_x86_pext_64(y2, x4)
+  return y3
+}
+"#;
+    let simd_ir = r#"
+decl @__forge_x86_psignb(v128, v128) -> v128 import
+decl @__forge_x86_psignw(v128, v128) -> v128 import
+decl @__forge_x86_psignd(v128, v128) -> v128 import
+decl @__forge_x86_pmaddubsw(v128, v128) -> v128 import
+decl @__forge_x86_pmulhrsw(v128, v128) -> v128 import
+decl @__forge_x86_packusdw(v128, v128) -> v128 import
+decl @__forge_x86_phminposuw(v128) -> v128 import
+decl @__forge_x86_roundps_9(v128) -> v128 import
+decl @__forge_x86_roundpd_10(v128) -> v128 import
+decl @__forge_x86_roundss_11(v128, v128) -> v128 import
+decl @__forge_x86_roundsd_12(v128, v128) -> v128 import
+decl @__forge_x86_insertps_213(v128, v128) -> v128 import
+decl @__forge_x86_dpps_241(v128, v128) -> v128 import
+decl @__forge_x86_dppd_51(v128, v128) -> v128 import
+decl @__forge_x86_mpsadbw_5(v128, v128) -> v128 import
+func @simd_all(v128, v128) -> v128 export {
+block0(a: v128, b: v128):
+  r0 = call @__forge_x86_psignb(a, b)
+  r1 = call @__forge_x86_psignw(r0, b)
+  r2 = call @__forge_x86_psignd(r1, a)
+  r3 = call @__forge_x86_pmaddubsw(r2, b)
+  r4 = call @__forge_x86_pmulhrsw(r3, a)
+  r5 = call @__forge_x86_packusdw(r4, b)
+  r6 = call @__forge_x86_phminposuw(r5)
+  r7 = call @__forge_x86_roundps_9(r6)
+  r8 = call @__forge_x86_roundpd_10(r7)
+  r9 = call @__forge_x86_roundss_11(r8, a)
+  r10 = call @__forge_x86_roundsd_12(r9, b)
+  r11 = call @__forge_x86_insertps_213(r10, a)
+  r12 = call @__forge_x86_dpps_241(r11, b)
+  r13 = call @__forge_x86_dppd_51(r12, a)
+  r14 = call @__forge_x86_mpsadbw_5(r13, b)
+  return r14
+}
+"#;
+    for triple in ["x86_64-unknown-linux-gnu", "x86_64-apple-darwin", WIN64, WIN64_MSVC] {
+        let bmi_cf = compile(bmi_ir, triple);
+        assert!(bmi_cf.relocs.is_empty(), "{triple}: unexpected bmi relocs: {:?}", bmi_cf.relocs);
+        assert!(bmi_cf.code.iter().filter(|&&b| b == 0xc4).count() >= 8, "{triple}: expected 8 VEX instructions in {:02x?}", bmi_cf.code);
+
+        let simd_cf = compile(simd_ir, triple);
+        assert!(simd_cf.relocs.is_empty(), "{triple}: unexpected simd relocs: {:?}", simd_cf.relocs);
+        for op in [
+            &[0x0f, 0x38, 0x08][..], // psignb
+            &[0x0f, 0x38, 0x09],     // psignw
+            &[0x0f, 0x38, 0x0a],     // psignd
+            &[0x0f, 0x38, 0x04],     // pmaddubsw
+            &[0x0f, 0x38, 0x0b],     // pmulhrsw
+            &[0x0f, 0x38, 0x2b],     // packusdw
+            &[0x0f, 0x38, 0x41],     // phminposuw
+            &[0x0f, 0x3a, 0x08],     // roundps
+            &[0x0f, 0x3a, 0x09],     // roundpd
+            &[0x0f, 0x3a, 0x0a],     // roundss
+            &[0x0f, 0x3a, 0x0b],     // roundsd
+            &[0x0f, 0x3a, 0x21],     // insertps
+            &[0x0f, 0x3a, 0x40],     // dpps
+            &[0x0f, 0x3a, 0x41],     // dppd
+            &[0x0f, 0x3a, 0x42],     // mpsadbw
+        ] {
+            assert!(simd_cf.code.windows(op.len()).any(|w| w == op), "{triple}: missing opcode {op:02x?} in {:02x?}", simd_cf.code);
+        }
+    }
+}
+
+#[test]
 fn vector_umax_sub_fuses_to_sse_psubus() {
     for (shape, op) in [("i8x16", [0x66u8, 0x0f, 0xd8]), ("i16x8", [0x66u8, 0x0f, 0xd9])] {
         let ir = format!(
@@ -2137,4 +2374,181 @@ fn vector_umax_sub_fuses_to_sse_psubus() {
             cf.code
         );
     }
+}
+
+#[test]
+fn vector_sub_umin_fuses_to_sse_psubus() {
+    for (shape, op, min_op) in [
+        ("i8x16", [0x66u8, 0x0f, 0xd8], [0x66u8, 0x0f, 0xda]),
+        ("i16x8", [0x66u8, 0x0f, 0xd9], [0x66u8, 0x0f, 0x38]),
+    ] {
+        for (lhs, rhs) in [("a", "b"), ("b", "a")] {
+            let ir = format!(
+                "func @sat(v128, v128) -> v128 export {{\nblock0(a: v128, b: v128):\n  m = vumin.{shape} {lhs}, {rhs}\n  r = visub.{shape} a, m\n  return r\n}}\n"
+            );
+            let cf = compile(&ir, "x86_64-unknown-linux-gnu");
+            assert!(
+                cf.code.windows(3).any(|w| w == op),
+                "{shape} ({lhs},{rhs}): expected psubusb/psubusw ({op:02x?}) in {:02x?}",
+                cf.code
+            );
+            assert!(
+                !cf.code.windows(3).any(|w| w == min_op),
+                "{shape} ({lhs},{rhs}): unexpected pminub/pminuw ({min_op:02x?}) left in {:02x?}",
+                cf.code
+            );
+        }
+    }
+}
+
+#[test]
+fn vector_shuffle_lowers_to_palignr() {
+    use forge_x86_64::regs::xmm;
+    assert_eq!(
+        encode_inst(&MInst::VAluImm { op: sse::PALIGNR, rd: Reg::preg(xmm(1)), rn: Reg::preg(xmm(1)), rm: Reg::preg(xmm(2)), imm: 15 }, false).unwrap(),
+        [0x66, 0x0f, 0x3a, 0x0f, 0xca, 0x0f]
+    );
+    let palignr_opc = [0x0fu8, 0x3a, 0x0f];
+    let pshufb_opc = [0x0fu8, 0x38, 0x00];
+    // Case 1: idx = [k..16, 16..16+k] (a is low, b is high)
+    for k in [1u8, 7, 13, 14, 15] {
+        let idx: Vec<String> = (0..16u8).map(|i| (k + i).to_string()).collect();
+        let ir = format!(
+            "func @al(v128, v128) -> v128 export {{\nblock0(a: v128, b: v128):\n  r = shuffle a, b, [{}]\n  return r\n}}\n",
+            idx.join(", ")
+        );
+        let cf = compile(&ir, "x86_64-unknown-linux-gnu");
+        assert!(cf.code.windows(3).any(|w| w == palignr_opc), "case1 k={k}: missing palignr in {:02x?}", cf.code);
+        assert!(!cf.code.windows(3).any(|w| w == pshufb_opc), "case1 k={k}: unexpected pshufb in {:02x?}", cf.code);
+    }
+    // Case 2: idx = [16+k..32, 0..k] (b is low, a is high)
+    for k in [1u8, 4, 13, 14, 15] {
+        let idx: Vec<String> = (0..16u8).map(|i| ((16 + k + i) & 31).to_string()).collect();
+        let ir = format!(
+            "func @al(v128, v128) -> v128 export {{\nblock0(a: v128, b: v128):\n  r = shuffle a, b, [{}]\n  return r\n}}\n",
+            idx.join(", ")
+        );
+        let cf = compile(&ir, "x86_64-unknown-linux-gnu");
+        assert!(cf.code.windows(3).any(|w| w == palignr_opc), "case2 k={k}: missing palignr in {:02x?}", cf.code);
+        assert!(!cf.code.windows(3).any(|w| w == pshufb_opc), "case2 k={k}: unexpected pshufb in {:02x?}", cf.code);
+    }
+    // Case 3: single-vector byte rotation (same operand)
+    for k in [1u8, 5, 15] {
+        let idx: Vec<String> = (0..16u8).map(|i| ((k + i) & 15).to_string()).collect();
+        let ir = format!(
+            "func @rot(v128) -> v128 export {{\nblock0(a: v128):\n  r = shuffle a, a, [{}]\n  return r\n}}\n",
+            idx.join(", ")
+        );
+        let cf = compile(&ir, "x86_64-unknown-linux-gnu");
+        assert!(cf.code.windows(3).any(|w| w == palignr_opc), "case3 k={k}: missing palignr in {:02x?}", cf.code);
+        assert!(!cf.code.windows(3).any(|w| w == pshufb_opc), "case3 k={k}: unexpected pshufb in {:02x?}", cf.code);
+    }
+}
+
+/// The memory and packed forms no table above encodes: the ALU
+/// memory-immediate and memory-register updates at every size and
+/// immediate boundary, the memory float compare, the stack-protector guard
+/// load, and the AVX2 forms with the YMM packing the emitter puts around
+/// them.
+#[test]
+fn memory_and_packed_forms_match_the_assembler() {
+    let mut t = Table::default();
+    let [rax, rcx, rbx, rbp, rdi, rsp] = [0, 1, 3, 5, 7, 4].map(g);
+    let [r8, r12, r13] = [8, 12, 13].map(g);
+    let [x0, x1, x2, x3, x4, x5] = [0, 1, 2, 3, 4, 5].map(x);
+    let mems = [(mb(r12, 8), "[r12 + 8]"), (mb(rbp, -8), "[rbp - 8]"), (mx(rcx, r8, 2, 4), "[rcx + r8*4 + 4]")];
+    let ptr = |sz: Sz| match sz {
+        Sz::B => "byte ptr",
+        Sz::W => "word ptr",
+        Sz::L => "dword ptr",
+        Sz::Q => "qword ptr",
+    };
+
+    // AluMemImm: every ALU op and size, immediates at the imm8 boundaries,
+    // with and without LOCK. A +-1 is INC/DEC.
+    for (op, name) in [
+        (AluOp::Add, "add"),
+        (AluOp::Or, "or"),
+        (AluOp::Adc, "adc"),
+        (AluOp::Sbb, "sbb"),
+        (AluOp::And, "and"),
+        (AluOp::Sub, "sub"),
+        (AluOp::Xor, "xor"),
+    ] {
+        for sz in [Sz::B, Sz::W, Sz::L, Sz::Q] {
+            let imms: &[i32] = if sz == Sz::B { &[0, 1, -1, 127, -128] } else { &[0, 1, -1, 127, 128, -128, -129, i32::MIN, i32::MAX] };
+            for (k, &imm) in imms.iter().enumerate() {
+                let (mem, mtext) = mems[k % mems.len()];
+                // The prefix groups may come in any order (SDM 2.1.1); the
+                // assembler puts the operand-size prefix first, Forge LOCK.
+                let locks: &[bool] = if sz == Sz::W { &[false] } else { &[false, true] };
+                for locked in locks {
+                    let lock = if *locked { "lock " } else { "" };
+                    let text = if imm == 1 && matches!(op, AluOp::Add | AluOp::Sub) {
+                        let name = if op == AluOp::Add { "inc" } else { "dec" };
+                        format!("{lock}{name} {} {mtext}", ptr(sz))
+                    } else {
+                        format!("{lock}{name} {} {mtext}, {imm}", ptr(sz))
+                    };
+                    t.c(MInst::AluMemImm { sz, op, mem, imm, locked: *locked }, &text);
+                }
+            }
+        }
+    }
+    t.alt(
+        MInst::AluMemImm { sz: Sz::W, op: AluOp::Xor, mem: mb(rbp, 2), imm: -3, locked: true },
+        "lock xor word ptr [rbp + 2], -3",
+        &[0xf0, 0x66, 0x83, 0x75, 0x02, 0xfd],
+    );
+
+    // AluMemReg: every ALU op and size, sources including the byte registers
+    // that need a REX prefix and the extended registers.
+    for (op, name) in [(AluOp::Add, "add"), (AluOp::And, "and"), (AluOp::Sub, "sub"), (AluOp::Or, "or")] {
+        for sz in [Sz::B, Sz::W, Sz::L, Sz::Q] {
+            for rs in [rax, rsp, rdi, r8, r12] {
+                t.c(MInst::AluMemReg { sz, op, mem: mb(r12, 8), rs }, format!("{name} {} [r12 + 8], {}", ptr(sz), rn(rs, sz)));
+            }
+        }
+    }
+
+    // FCmpMem
+    for (sz, mem, mtext, name) in [
+        (FSz::D, mb(r12, 8), "[r12 + 8]", "ucomisd"),
+        (FSz::S, mx(rbx, r13, 3, -4), "[rbx + r13*8 - 4]", "ucomiss"),
+        (FSz::D, mb(rbp, 0), "[rbp]", "ucomisd"),
+    ] {
+        for (rn, rtext) in [(x1, "xmm1"), (x5, "xmm5"), (x0, "xmm0")] {
+            t.c(MInst::FCmpMem { sz, rn, mem }, format!("{name} {rtext}, {mtext}"));
+        }
+    }
+
+    // LoadFs: the stack protector guard, for low and high GPRs.
+    for (rd, rtext) in [(rax, "rax"), (rdi, "rdi"), (r8, "r8"), (r12, "r12"), (r13, "r13")] {
+        for disp in [0, 40, -8, 0x7fff_ffff] {
+            t.c(MInst::LoadFs { rd, disp }, format!("mov {rtext}, qword ptr fs:[{disp:#x}]"));
+        }
+    }
+
+    // Avx2Binary: the YMM packing of both 128-bit halves, the operation, the
+    // high half when it is used, and vzeroupper.
+    for (opcode, name) in [(0x1feu16, "vpaddd"), (0x1ef, "vpxor"), (0x200, "vpshufb")] {
+        for (hi, extract) in [(None, ""), (Some(x4), "vextracti128 xmm4, ymm3, 1; ")] {
+            t.c(
+                MInst::Avx2Binary { opcode, lo: x3, hi, args: [x0, x1, x2, x5] },
+                format!("vinserti128 ymm15, ymm0, xmm1, 1; vinserti128 ymm3, ymm2, xmm5, 1; {name} ymm3, ymm15, ymm3; {extract}vzeroupper"),
+            );
+        }
+    }
+
+    // Avx2Mask
+    for (lo, hi, ltext, htext) in [(x2, x4, "ymm2", "xmm4"), (x0, x1, "ymm0", "xmm1")] {
+        for (rd, rtext) in [(rax, "eax"), (r8, "r8d")] {
+            t.c(
+                MInst::Avx2Mask { rd, lo, hi },
+                format!("vinserti128 ymm15, {ltext}, {htext}, 1; vpmovmskb {rtext}, ymm15; vzeroupper"),
+            );
+        }
+    }
+
+    check("memory-and-packed", &t.0);
 }

@@ -8,11 +8,20 @@ use forge_ir::*;
 use smallvec::SmallVec;
 
 /// Whether `callee` is an in-place x86-64 inline assembly call
-/// (`forge_x86_64::X86_ASM_PREFIX`), which can depend on its frame/`[rip]`
-/// position and requires literal `SymbolAddr` operands for `sym` relocations.
+/// (`forge_ir::x86_intrinsic::X86_ASM_PREFIX`), which can depend on its
+/// frame/`[rip]` position and requires literal `SymbolAddr` operands for `sym`
+/// relocations.
 #[inline]
 pub(crate) fn is_inline_asm_call(decls: &ModuleDecls, callee: FuncId) -> bool {
-    decls.func(callee).name.starts_with("__forge_x86_asm_")
+    decls.func(callee).name.starts_with(forge_ir::x86_intrinsic::X86_ASM_PREFIX)
+}
+
+/// Whether `d` is a pure register-to-register backend instruction intrinsic
+/// (lowered in place to a single target instruction without memory effects,
+/// control flow, or call-clobber overhead).
+#[inline]
+pub(crate) fn is_pure_backend_intrinsic(d: &FuncDecl) -> bool {
+    d.linkage == Linkage::Import && forge_ir::x86_intrinsic::is_pure_x86_intrinsic(&d.name)
 }
 
 /// Whether every use of a slot address in this block (or outlined suffix)
@@ -25,10 +34,21 @@ pub(crate) fn stack_addr_stays_local(
     slot: StackSlot,
     outside: &[bool],
     decls: &ModuleDecls,
-    nocapture: impl Fn(FuncId, usize) -> bool,
+    summary: impl Fn(FuncId) -> Option<crate::fnattr::Summary>,
 ) -> bool {
     let mut derived = SmallVec::<[Value; 8]>::new();
     let invoking = f.invoking_call(block);
+    let is_unmodified = |mut v: Value| -> bool {
+        v = f.resolve(v);
+        for _ in 0..8 {
+            match f.value_inst_data(v) {
+                Some(&InstData::StackAddr { slot: s, offset }) => return s == slot && offset == 0,
+                Some(&InstData::Unary { op: UnaryOp::NonNull, arg, .. }) => v = f.resolve(arg),
+                _ => return false,
+            }
+        }
+        false
+    };
     for &i in insts {
         let local = |v| derived.contains(&f.resolve(v));
         match *f.inst(i) {
@@ -45,8 +65,13 @@ pub(crate) fn stack_addr_stays_local(
             InstData::Call { callee, args } => {
                 let d = decls.func(callee);
                 let terminal = d.noreturn && d.nounwind && invoking != Some(i);
-                if !terminal && f.list(args).iter().enumerate().any(|(k, &a)| local(a) && !nocapture(callee, k)) {
-                    return false;
+                if !terminal {
+                    let s = summary(callee);
+                    if f.list(args).iter().enumerate().any(|(k, &a)| {
+                        local(a) && !s.is_some_and(|s| s.arg_nocapture(k) && (!s.arg_null_tested(k) || is_unmodified(a)))
+                    }) {
+                        return false;
+                    }
                 }
                 continue;
             }
@@ -166,9 +191,8 @@ pub fn const_data(ty: Type, bits: u128) -> Option<InstData> {
             (imm as i128 as u128 == bits).then_some(InstData::Iconst { ty, imm })
         }
         Type::I64 => Some(InstData::Iconst { ty, imm: bits as u64 as i64 }),
-        // No v128 constants in the IR.
-        Type::V128 => None,
-        _ => Some(InstData::Iconst { ty, imm: mask(ty, bits) as i64 }),
+        Type::I8 | Type::I16 | Type::I32 => Some(InstData::Iconst { ty, imm: mask(ty, bits) as i64 }),
+        Type::V128 | Type::V256 => None,
     }
 }
 
@@ -931,7 +955,8 @@ pub fn resolve_args(f: &mut Function, inst: Inst) {
         | InstData::ExtractLane { arg, .. }
         | InstData::VUnary { arg, .. }
         | InstData::VReduce { arg, .. }
-        | InstData::VBitmask { arg, .. } => r(arg),
+        | InstData::VBitmask { arg, .. }
+        | InstData::VHalf { arg, .. } => r(arg),
         InstData::VSelect { args } => {
             for a in args.iter_mut() {
                 r(a);
@@ -945,7 +970,8 @@ pub fn resolve_args(f: &mut Function, inst: Inst) {
         | InstData::VBinary { args, .. }
         | InstData::VIcmp { args, .. }
         | InstData::VFcmp { args, .. }
-        | InstData::Shuffle { args, .. } => {
+        | InstData::Shuffle { args, .. }
+        | InstData::VConcat { args } => {
             let [a, b] = args;
             r(a);
             r(b);
@@ -1027,7 +1053,8 @@ pub fn resolve_args_bloom(f: &mut Function, inst: Inst, bloom: u64) {
         | InstData::ExtractLane { arg, .. }
         | InstData::VUnary { arg, .. }
         | InstData::VReduce { arg, .. }
-        | InstData::VBitmask { arg, .. } => r(arg),
+        | InstData::VBitmask { arg, .. }
+        | InstData::VHalf { arg, .. } => r(arg),
         InstData::VSelect { args } => {
             for a in args.iter_mut() {
                 r(a);
@@ -1041,7 +1068,8 @@ pub fn resolve_args_bloom(f: &mut Function, inst: Inst, bloom: u64) {
         | InstData::VBinary { args, .. }
         | InstData::VIcmp { args, .. }
         | InstData::VFcmp { args, .. }
-        | InstData::Shuffle { args, .. } => {
+        | InstData::Shuffle { args, .. }
+        | InstData::VConcat { args } => {
             let [a, b] = args;
             r(a);
             r(b);
@@ -1468,6 +1496,39 @@ block2: cold
         assert_eq!(f.list(args), [p]);
         assert_eq!(f.values[c.index()].def, ValueDef::Alias(a));
         assert!(find_aliased_operand(&f).is_none());
+    }
+
+    #[test]
+    fn pure_backend_intrinsic_agrees_with_x86_registry() {
+        use forge_ir::x86_intrinsic::{X86ImmKind, X86_INTRINSICS, X86_INTRINSIC_PREFIX};
+
+        for entry in X86_INTRINSICS {
+            let sym = match entry.imm {
+                X86ImmKind::None => format!("{X86_INTRINSIC_PREFIX}{}", entry.name),
+                X86ImmKind::U8 | X86ImmKind::U8Below(_) => format!("{X86_INTRINSIC_PREFIX}{}_0", entry.name),
+            };
+            let mut decls = ModuleDecls::default();
+            let id = decls.declare_func(&sym, Signature::new(&[], &[]), Linkage::Import);
+            assert_eq!(
+                is_pure_backend_intrinsic(decls.func(id)),
+                entry.pure,
+                "purity mismatch for `{sym}`"
+            );
+
+            let local_id = decls.declare_func(&format!("{sym}_local"), Signature::new(&[], &[]), Linkage::Local);
+            assert!(!is_pure_backend_intrinsic(decls.func(local_id)));
+        }
+
+        // Local/exported definitions with the exact same name are not backend intrinsics.
+        let mut decls = ModuleDecls::default();
+        let exported = decls.declare_func("__forge_x86_pshufb", Signature::new(&[], &[]), Linkage::Export);
+        assert!(!is_pure_backend_intrinsic(decls.func(exported)));
+
+        // Inline asm and out-of-range immediates must never be classified as pure.
+        for sym in ["__forge_x86_asm_90", "__forge_x86_cmpps_8", "__forge_x86_sha1rnds4_4", "__forge_x86_avx2_bogus"] {
+            let id = decls.declare_func(sym, Signature::new(&[], &[]), Linkage::Import);
+            assert!(!is_pure_backend_intrinsic(decls.func(id)), "`{sym}` must not be pure");
+        }
     }
 
     #[test]

@@ -16,3 +16,7 @@ pub struct Large { pub v: [u64; 6], pub tag: char }
 #[inline(never)] pub fn l_many(a: u64, b: u64, c: u64, d: u64, e: u64, f: u64, g: u64, h: u64, i: u8, j: u16, k: f32, l: u64) -> u64 { a ^ b ^ c ^ d ^ e ^ f ^ g ^ h ^ i as u64 ^ j as u64 ^ k as u64 ^ l }
 #[inline(never)] pub fn l_i128(a: i128, b: u128) -> i128 { a.wrapping_mul(3) ^ b as i128 }
 #[inline(never)] pub fn l_callback(f: fn(u32, f32) -> f64, g: &dyn Fn(P2) -> S3) -> (f64, S3) { (f(7, 1.5), g(P2 { x: 1.0, y: 2.0 })) }
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BoolPair { pub on: bool, pub code: u32 }
+#[inline(never)] pub fn l_bool_pair(seed: u64) -> BoolPair { BoolPair { on: seed & 1 == 1, code: seed as u32 } }

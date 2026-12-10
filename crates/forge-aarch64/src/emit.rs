@@ -3840,7 +3840,9 @@ fn layout_frame(lc: &LowerCtx, ec: &mut EmitCtx, f: &Function, decls: &forge_ir:
     }
     let locals = align_up(off, 16);
     let realign = if max_align > 16 && !f.slots.is_empty() { max_align } else { 0 };
-    let needs_frame = lc.has_calls || locals > 0 || cs_size > 0 || lc.uses_incoming_stack;
+    // An over-aligned slot realigns sp: that prologue is needed even when
+    // nothing else is kept on the stack (a zero-sized slot alone).
+    let needs_frame = lc.has_calls || locals > 0 || cs_size > 0 || lc.uses_incoming_stack || realign > 0;
     let probe_page = if lc.darwin { STACK_PROBE_PAGE_DARWIN } else { STACK_PROBE_PAGE };
     Ok(Frame { ms: lc.ms_frame, probe_page, varargs_home: if lc.varargs_home { 64 } else { 0 }, needs_frame, pairs, cs_size, locals, realign, spill_base })
 }

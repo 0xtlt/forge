@@ -194,24 +194,12 @@ fn project(tc: &Toolchain, dir: &Path) -> Option<Check> {
     })
 }
 
-/// Whether `a` and `b` are the same program: one file, or copies of it
-/// (rustup's proxies are hard links or copies of `rustup`).
-fn same_program(a: &Path, b: &Path) -> bool {
-    if let (Ok(ca), Ok(cb)) = (a.canonicalize(), b.canonicalize())
-        && ca == cb
-    {
-        return true;
-    }
-    let (Ok(ma), Ok(mb)) = (std::fs::metadata(a), std::fs::metadata(b)) else { return false };
-    ma.len() == mb.len() && std::fs::read(a).ok().is_some_and(|da| std::fs::read(b).ok().is_some_and(|db| da == db))
-}
-
 /// Compiling commands run the toolchain's `cargo` (`build`); every other
 /// one (`clean`, `metadata`, `tree`, ...) runs `pass_through`, which is
 /// `$CARGO_HOME/bin/cargo`. They only agree when that is rustup's proxy.
 fn cargo(build: &Path, pass_through: &Path, rustup: &Path) -> Option<Check> {
     const WHAT: &str = "cargo";
-    if !pass_through.is_file() || same_program(pass_through, build) || same_program(pass_through, rustup) {
+    if !pass_through.is_file() || front::same_program(pass_through, build) || front::same_program(pass_through, rustup) {
         return None;
     }
     let found = format!(
@@ -410,6 +398,12 @@ fn windows(host: &str, enabled: bool) -> Option<Check> {
 
 /// `forge doctor`. Exits with 1 if the installation is broken.
 pub fn run(args: &[String]) -> i32 {
+    if let [help] = args
+        && (help == "-h" || help == "--help")
+    {
+        println!("usage: forge doctor");
+        return 0;
+    }
     if !args.is_empty() {
         eprintln!("usage: forge doctor");
         return 2;
@@ -467,6 +461,14 @@ mod tests {
     fn checks_print_on_one_line_and_the_fix_below() {
         assert_eq!(Check::new(Level::Pass, "store", "here").to_string(), "store      here");
         assert_eq!(Check::new(Level::Warn, "ccache", "no").fix("do").to_string(), "ccache     no\n           do");
+    }
+
+    #[test]
+    fn help_is_not_an_unknown_argument() {
+        for help in ["--help", "-h"] {
+            assert_eq!(run(&[help.to_string()]), 0, "{help}");
+        }
+        assert_eq!(run(&["--fix".to_string()]), 2);
     }
 
     #[test]

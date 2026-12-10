@@ -223,8 +223,8 @@ pub(crate) fn compact(
     }
 
     // `const 0; local.set $c` where `$c` still holds the zero it starts with.
-    let zero_len = zero_inits(code, ops, &mut actions, ctl, zeros, np, &|x| color[x as usize]);
-    removed += 2 * zero_len.iter().filter(|&&n| n != 0).count() as u32;
+    let (zero_len, zero_copies) = zero_inits(code, ops, &mut actions, ctl, zeros, np, &|x| color[x as usize]);
+    removed += 2 * (zero_copies + zero_len.iter().filter(|&&n| n != 0).count() as u32);
 
     // Re-fold adjacent accesses that `zero_inits` brought together, and drop
     // `local.get $x; drop` (dead read fed straight to an unused `local.set`).
@@ -410,6 +410,7 @@ fn zero_const_len(code: &[u8], off: usize) -> u32 {
         op::I32_CONST | op::I64_CONST => 2,
         op::F32_CONST => 5,
         op::F64_CONST => 9,
+        op::PREFIX_FD if code.get(off + 1) == Some(&(op::FD_V128_CONST as u8)) => 18,
         _ => 0,
     }
 }
@@ -418,11 +419,11 @@ fn zero_const_len(code: &[u8], off: usize) -> u32 {
 /// one, `const 0; local.set $c`, is not needed when no other write of `$c`
 /// can come before it (none earlier in the body, and none later inside a
 /// loop around it). Returns, per access of `ops`, the length of the
-/// `const` that goes with it (0: kept).
-fn zero_inits(code: &[u8], ops: &[LocalOp], actions: &mut [Action], ctl: &[CtlOp], zeros: &[u32], np: usize, color: &dyn Fn(u32) -> u32) -> Vec<u32> {
+/// `const` that goes with it (0: kept), and the number of removed copies.
+fn zero_inits(code: &[u8], ops: &[LocalOp], actions: &mut [Action], ctl: &[CtlOp], zeros: &[u32], np: usize, color: &dyn Fn(u32) -> u32) -> (Vec<u32>, u32) {
     let mut len = vec![0u32; ops.len()];
     if zeros.is_empty() {
-        return len;
+        return (len, 0);
     }
     // The extent of each `loop`: [opcode, its `end`].
     let mut loops: Vec<(u32, u32)> = Vec::new();
@@ -450,6 +451,12 @@ fn zero_inits(code: &[u8], ops: &[LocalOp], actions: &mut [Action], ctl: &[CtlOp
             all_writes.entry(color(ops[k].idx)).or_default().push(ops[k].off);
         }
     }
+    let mut copies = 0;
+    let has_backedge_write = |c: u32, at: u32| {
+        all_writes.get(&c).is_some_and(|w| loops.iter().any(|&(s, e)| {
+            s < at && at < e && w.iter().any(|&x| x > at && x < e)
+        }))
+    };
     for k in 0..ops.len() {
         if !writes[k] {
             continue;
@@ -459,24 +466,33 @@ fn zero_inits(code: &[u8], ops: &[LocalOp], actions: &mut [Action], ctl: &[CtlOp
         if seen.len() <= c as usize {
             seen.resize(c as usize + 1, false);
         }
-        let first = !std::mem::replace(&mut seen[c as usize], true);
-        if !first || (c as usize) < np || o.kind != LocalOpKind::Set || actions[k] != Action::Keep {
+        if seen[c as usize] || (c as usize) < np || o.kind != LocalOpKind::Set || actions[k] != Action::Keep {
+            seen[c as usize] = true;
             continue;
         }
-        // The `const 0` just before.
-        let Some(n) = [2u32, 5, 9].into_iter().find(|&n| {
+        if let Some(n) = [2u32, 5, 9, 18].into_iter().find(|&n| {
             o.off >= n && zeros.binary_search(&(o.off - n)).is_ok() && zero_const_len(code, (o.off - n) as usize) == n
-        }) else {
-            continue;
-        };
-        let w = &all_writes[&c];
-        if loops.iter().any(|&(s, e)| s < o.off && o.off < e && w.iter().any(|&x| x > o.off && x < e)) {
+        }) && !has_backedge_write(c, o.off) {
+            actions[k] = Action::Remove;
+            len[k] = n;
             continue;
         }
-        actions[k] = Action::Remove;
-        len[k] = n;
+        if let Some(j) = k.checked_sub(1) {
+            let get = ops[j];
+            let src = color(get.idx) as usize;
+            if actions[j] == Action::Keep && get.kind == LocalOpKind::Get && get.off + get.len() == o.off
+                && src >= np && !seen.get(src).copied().unwrap_or(false)
+                && !has_backedge_write(c, o.off) && !has_backedge_write(src as u32, get.off)
+            {
+                actions[j] = Action::Remove;
+                actions[k] = Action::Remove;
+                copies += 1;
+                continue;
+            }
+        }
+        seen[c as usize] = true;
     }
-    len
+    (len, copies)
 }
 
 /// What computes the negation of `opcode` (an integer comparison or
@@ -631,12 +647,15 @@ fn fold_ifs(code: Vec<u8>, relocs: &mut [Reloc], ctl: &[CtlOp], cmps: &[u32]) ->
         }
         // `cmp; if; <body>; br $k; end` right before the enclosing void block's `end`:
         // `!cmp; br_if 0; <body>; br $(k - 1)` (dropping `br $(k - 1)` when it falls through).
+        // Restrict to `Ctl::Block` so we never synthesize a branch targeting an `if` label
+        // (Binaryen 129's `IRBuilder` leaves a wrapped `if ... else ... end` with an unset
+        // `end` span, aborting `wasm-opt --debuginfo`).
         if let Ctl::Br(k) = b.kind
             && k >= 1
             && b.off > a.off + 2
             && !open.last().unwrap().1
             && open.len() >= 2
-            && open[open.len() - 2].0 != Ctl::Loop
+            && open[open.len() - 2].0 == Ctl::Block
             && !open[open.len() - 2].1
             && a.off >= 1
             && let Some(&end) = ctl.get(j + 2)
@@ -1051,4 +1070,147 @@ fn assign(ops: &[LocalOp], kept: &[usize], ctl: &[CtlOp], targets: &[u32], np: u
         }
     }
     Some(color)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_later_loop_write_keeps_the_zero_copy() {
+        let code = [0x03, 0x40, 0x20, 0, 0x21, 1, 0x41, 1, 0x21, 0, 0x0c, 0, 0x0b, 0x41, 0, 0x21, 2];
+        let ctl = [CtlOp { off: 0, kind: Ctl::Loop }, CtlOp { off: 10, kind: Ctl::Br(0) }, CtlOp { off: 12, kind: Ctl::End }];
+        let mut ops = [
+            LocalOp { off: 2, idx: 0, kind: LocalOpKind::Get },
+            LocalOp { off: 4, idx: 1, kind: LocalOpKind::Set },
+            LocalOp { off: 8, idx: 0, kind: LocalOpKind::Set },
+            LocalOp { off: 15, idx: 2, kind: LocalOpKind::Set },
+        ];
+        let mut code = code;
+        for color in [0, 1, 2] {
+            ops[2].idx = color;
+            code[9] = color as u8;
+            let mut actions = [Action::Keep; 4];
+            let (_, copies) = zero_inits(&code, &ops, &mut actions, &ctl, &[13], 0, &|x| x);
+            let removable = color == 2;
+            assert_eq!(copies, u32::from(removable), "later write to color {color}");
+            assert_eq!(actions[0] == Action::Remove, removable);
+            assert_eq!(actions[1] == Action::Remove, removable);
+        }
+    }
+
+    #[test]
+    fn a_write_to_a_coalesced_local_keeps_the_zero_copy() {
+        let code = [0x41, 1, 0x21, 0, 0x20, 1, 0x21, 2, 0x41, 0, 0x21, 3];
+        let ops = [
+            LocalOp { off: 2, idx: 0, kind: LocalOpKind::Set },
+            LocalOp { off: 4, idx: 1, kind: LocalOpKind::Get },
+            LocalOp { off: 6, idx: 2, kind: LocalOpKind::Set },
+            LocalOp { off: 10, idx: 3, kind: LocalOpKind::Set },
+        ];
+        for colors in [[0, 0, 2, 3], [0, 1, 0, 3], [0, 1, 2, 3]] {
+            let mut actions = [Action::Keep; 4];
+            let (len, copies) = zero_inits(&code, &ops, &mut actions, &[], &[8], 0, &|x| colors[x as usize]);
+            let removable = colors[0] != colors[1] && colors[0] != colors[2];
+            assert_eq!(copies, u32::from(removable), "{colors:?}");
+            assert_eq!(actions[1] == Action::Remove, removable);
+            assert_eq!(actions[2] == Action::Remove, removable);
+            assert_eq!(len, [0, 0, 0, 2]);
+        }
+    }
+
+    #[test]
+    fn fold_ifs_only_targets_enclosing_block_not_if() {
+        // Enclosing `block`: `cmp; if; <body>; br 1; end` right before `end` folds to `!cmp; br_if 0; <body>`.
+        let block_code = vec![
+            op::BLOCK, op::BLOCK_VOID, // 0..2
+            op::I32_EQ,                // 2
+            op::IF, op::BLOCK_VOID,    // 3..5
+            op::NOP,                   // 5
+            op::BR, 1,                 // 6..8
+            op::END,                   // 8
+            op::END,                   // 9
+            op::END,                   // 10
+        ];
+        let block_ctl = [
+            CtlOp { off: 0, kind: Ctl::Block },
+            CtlOp { off: 3, kind: Ctl::If },
+            CtlOp { off: 6, kind: Ctl::Br(1) },
+            CtlOp { off: 8, kind: Ctl::End },
+            CtlOp { off: 9, kind: Ctl::End },
+            CtlOp { off: 10, kind: Ctl::End },
+        ];
+        let (folded_block, removed) = fold_ifs(block_code, &mut [], &block_ctl, &[2]);
+        assert!(removed > 0, "expected fold inside enclosing `block`: {folded_block:02x?}");
+        assert_eq!(folded_block, [op::BLOCK, op::BLOCK_VOID, op::I32_NE, op::BR_IF, 0, op::NOP, op::END, op::END]);
+        let mut with_locals = vec![0];
+        with_locals.extend_from_slice(&folded_block);
+        crate::shrink::check_no_branch_to_if(&with_locals).unwrap();
+
+        // Enclosing `if ... else ... end`: must NOT fold into `br_if 0` targeting the outer `if`.
+        let if_else_code = vec![
+            op::BLOCK, op::BLOCK_VOID, // 0..2
+            op::IF, op::BLOCK_VOID,    // 2..4
+            op::NOP,                   // 4
+            op::ELSE,                  // 5
+            op::I32_EQ,                // 6
+            op::IF, op::BLOCK_VOID,    // 7..9
+            op::NOP,                   // 9
+            op::BR, 2,                 // 10..12 (jumps past trailing `nop` to outer `block`)
+            op::END,                   // 12
+            op::END,                   // 13
+            op::NOP,                   // 14
+            op::END,                   // 15
+            op::END,                   // 16
+        ];
+        let if_else_ctl = [
+            CtlOp { off: 0, kind: Ctl::Block },
+            CtlOp { off: 2, kind: Ctl::If },
+            CtlOp { off: 5, kind: Ctl::Else },
+            CtlOp { off: 7, kind: Ctl::If },
+            CtlOp { off: 10, kind: Ctl::Br(2) },
+            CtlOp { off: 12, kind: Ctl::End },
+            CtlOp { off: 13, kind: Ctl::End },
+            CtlOp { off: 15, kind: Ctl::End },
+            CtlOp { off: 16, kind: Ctl::End },
+        ];
+        let (out_if_else, removed) = fold_ifs(if_else_code.clone(), &mut [], &if_else_ctl, &[6]);
+        assert_eq!(removed, 0, "must not fold into `br_if 0` targeting enclosing `if ... else`: {out_if_else:02x?}");
+        assert_eq!(out_if_else, if_else_code);
+        let mut with_locals = vec![0];
+        with_locals.extend_from_slice(&out_if_else);
+        crate::shrink::check_no_branch_to_if(&with_locals).unwrap();
+
+        // Enclosing `if ... end` without `else`: must NOT fold into `br_if 0` targeting the outer `if`
+        // (walrus / wasm-bindgen materializes an empty `else` arm on it).
+        let if_only_code = vec![
+            op::BLOCK, op::BLOCK_VOID, // 0..2
+            op::IF, op::BLOCK_VOID,    // 2..4
+            op::I32_EQ,                // 4
+            op::IF, op::BLOCK_VOID,    // 5..7
+            op::NOP,                   // 7
+            op::BR, 2,                 // 8..10 (jumps past trailing `nop` to outer `block`)
+            op::END,                   // 10
+            op::END,                   // 11
+            op::NOP,                   // 12
+            op::END,                   // 13
+            op::END,                   // 14
+        ];
+        let if_only_ctl = [
+            CtlOp { off: 0, kind: Ctl::Block },
+            CtlOp { off: 2, kind: Ctl::If },
+            CtlOp { off: 5, kind: Ctl::If },
+            CtlOp { off: 8, kind: Ctl::Br(2) },
+            CtlOp { off: 10, kind: Ctl::End },
+            CtlOp { off: 11, kind: Ctl::End },
+            CtlOp { off: 13, kind: Ctl::End },
+            CtlOp { off: 14, kind: Ctl::End },
+        ];
+        let (out_if_only, removed) = fold_ifs(if_only_code.clone(), &mut [], &if_only_ctl, &[4]);
+        assert_eq!(removed, 0, "must not fold into `br_if 0` targeting enclosing `if`: {out_if_only:02x?}");
+        assert_eq!(out_if_only, if_only_code);
+        let mut with_locals = vec![0];
+        with_locals.extend_from_slice(&out_if_only);
+        crate::shrink::check_no_branch_to_if(&with_locals).unwrap();
+    }
 }

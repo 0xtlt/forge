@@ -245,9 +245,9 @@ fn int_cc(cc: IntCC) -> Cc {
 /// Register class of a value of type `ty`.
 fn class_of(ty: Type) -> RegClass {
     match ty {
+        Type::I8 | Type::I16 | Type::I32 | Type::I64 | Type::I128 => RegClass::Int,
         Type::F16 | Type::F32 | Type::F64 => RegClass::Float,
-        Type::V128 => RegClass::Vector,
-        _ => RegClass::Int,
+        Type::V128 | Type::V256 => RegClass::Vector,
     }
 }
 
@@ -283,7 +283,7 @@ pub(crate) fn load_op(ty: Type) -> LoadOp {
         Type::F32 => LoadOp::F32,
         Type::F64 => LoadOp::F64,
         Type::V128 => LoadOp::V128,
-        Type::I128 => unreachable!(),
+        Type::I128 | Type::V256 => unreachable!(),
     }
 }
 
@@ -297,7 +297,7 @@ pub(crate) fn store_op(ty: Type) -> StoreOp {
         Type::F32 => StoreOp::F32,
         Type::F64 => StoreOp::F64,
         Type::V128 => StoreOp::V128,
-        Type::I128 => unreachable!(),
+        Type::I128 | Type::V256 => unreachable!(),
     }
 }
 
@@ -313,6 +313,9 @@ impl<'a> Lower<'a> {
 
     pub fn run(&mut self) -> R<()> {
         let f = self.f;
+        if f.uses_v256() {
+            return Err(CodegenError::Unsupported("256-bit vectors (v256) are not yet supported on x86-64".into()));
+        }
         let c = &mut *self.c;
         let nv = f.values.len();
         let ni = f.insts.len();
@@ -440,8 +443,13 @@ impl<'a> Lower<'a> {
                 // The AVX2 pseudo-calls lower to register operations. Loads
                 // can fold into them, including across another packed op.
                 let avx2 = matches!(*d, InstData::Call { callee, .. } if c.win64
-                    && self.decls.funcs.get(callee.index()).is_some_and(|decl|
-                        decl.linkage == Linkage::Import && decl.name.starts_with("__forge_x86_avx2_")));
+                    && self.decls.funcs.get(callee.index()).is_some_and(|decl| {
+                        decl.linkage == Linkage::Import
+                            && matches!(
+                                crate::lookup_x86_intrinsic(&decl.name),
+                                Some((spec, _)) if spec.kind == crate::X86IntrinsicKind::WinAvx2
+                            )
+                    }));
                 if !avx2 && (d.writes_memory() || matches!(d, InstData::Trap { .. })) {
                     color += 1;
                 }

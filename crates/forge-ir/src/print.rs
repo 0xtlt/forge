@@ -241,6 +241,9 @@ fn write_func_attrs(s: &mut String, f: &FuncDecl) {
         s.push_str(" target_features ");
         write_bytes(s, tf.as_slice().join(",").as_bytes());
     }
+    if f.align != 0 {
+        let _ = write!(s, " align {}", f.align);
+    }
     if let Some(import) = &f.wasm_import {
         s.push_str(" wasmimport ");
         write_bytes(s, import.module.as_bytes());
@@ -291,6 +294,8 @@ pub fn write_function(out: &mut String, f: &Function, decls: Option<&ModuleDecls
     }
     if f.pre_opt {
         writeln!(out, "  pre_opt {}", f.heap_promoted)?;
+    } else if f.heap_promoted != 0 {
+        writeln!(out, "  heap_promoted {}", f.heap_promoted)?;
     }
     pairs(out, "ro_args", &f.ro_args)?;
     pairs(out, "deref_args", &f.deref_args)?;
@@ -490,6 +495,8 @@ pub fn write_inst(out: &mut String, f: &Function, decls: Option<&ModuleDecls>, i
         }
         InstData::VBitmask { shape, arg } => write!(out, "vbitmask.{shape} {}", r(arg)),
         InstData::VReduce { op, shape, arg } => write!(out, "vreduce_{}.{shape} {}", op.name(), r(arg)),
+        InstData::VConcat { args } => write!(out, "vconcat {}, {}", r(args[0]), r(args[1])),
+        InstData::VHalf { hi, arg } => write!(out, "vhalf.{} {}", if hi { "hi" } else { "lo" }, r(arg)),
         InstData::Jump { ref dest } => {
             out.push_str("jump ");
             write_bc(out, f, dest)

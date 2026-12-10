@@ -245,6 +245,9 @@ impl<'a> Lower<'a> {
             | InstData::Shuffle { .. }
             | InstData::VReduce { .. }
             | InstData::VBitmask { .. } => self.lower_vector(inst)?,
+            InstData::VConcat { .. } | InstData::VHalf { .. } => {
+                return Err(CodegenError::Unsupported("256-bit vector instructions are not yet supported on x86-64".into()));
+            }
             InstData::Jump { .. }
             | InstData::Invoke { .. }
             | InstData::Brif { .. }
@@ -1874,204 +1877,10 @@ impl<'a> Lower<'a> {
     /// Lowers a call. `args` are flattened: an `i128` parameter of `sig`
     /// takes two consecutive (lo, hi) values; same for `i128` results.
     fn lower_call(&mut self, inst: Inst, sig: &Signature, target: Result<RelocTarget, Value>, args: &[Value]) -> R<()> {
-        if self.c.win64 && let Ok(RelocTarget::Func(id)) = target
-            && self.decls.func(id).linkage == Linkage::Import
-            && let Some(op) = self.decls.func(id).name.strip_prefix("__forge_x86_avx2_")
-        {
-            if op == "mask8" && args.len() == 2 && sig.params.len() == 2
-                && sig.params.iter().all(|p| p.ty == Type::V128)
-                && sig.returns.len() == 1 && sig.returns[0].ty == Type::I32 {
-                let rd = self.vreg(self.f.first_result(inst));
-                let [lo, hi] = [args[0], args[1]].map(|v| self.byte_mask_reg(v, inst));
-                self.emit(MInst::Avx2Mask { rd, lo, hi });
-                return Ok(());
-            }
-            if args.len() != 4 || sig.params.len() != 4 || sig.returns.len() != 2
-                || sig.params.iter().chain(&sig.returns).any(|p| p.ty != Type::V128) {
-                return unsupported("AVX2 binary vector operands");
-            }
-            // High byte is the VEX opcode map (1 = 0F, 2 = 0F38).
-            let opcode = match op {
-                "eq8" => 0x174, "eq16" => 0x175, "eq32" => 0x176, "eq64" => 0x229,
-                "and" => 0x1db, "or" => 0x1eb, "xor" => 0x1ef,
-                "add8" => 0x1fc, "add16" => 0x1fd, "add32" => 0x1fe, "add64" => 0x1d4,
-                "sub8" => 0x1f8, "sub16" => 0x1f9, "sub32" => 0x1fa, "sub64" => 0x1fb,
-                "pshufb" => 0x200, "pmulhuw" => 0x1e4, "pmulhw" => 0x1e5,
-                _ => return unsupported(format!("AVX2 intrinsic {op}")),
-            };
-            let lo = self.vreg(self.f.first_result(inst));
-            let upper = self.f.result(inst, 1);
-            let hi = (self.c.uses[upper.index()] > 0).then(|| self.vreg(upper));
-            let [a, b, c, d] = [args[0], args[1], args[2], args[3]];
-            let commutative = !matches!(op, "sub8" | "sub16" | "sub32" | "sub64" | "pshufb");
-            let folded = self.avx2_mem(c, d, inst).map(|mem| ([a, b], mem)).or_else(|| {
-                if !commutative { return None }
-                self.avx2_mem(a, b, inst).map(|mem| ([c, d], mem))
-            });
-            if let Some((left, mem)) = folded {
-                let left = left.map(|v| self.reg(v));
-                self.emit(MInst::Avx2Mem { opcode, lo, hi, left, mem });
-            } else {
-                let args = [a, b, c, d].map(|v| self.reg(v));
-                self.emit(MInst::Avx2Binary { opcode, lo, hi, args });
-            }
-            return Ok(());
-        }
         if let Ok(RelocTarget::Func(id)) = target
-            && self.decls.func(id).name == "__forge_x86_prefetch"
+            && let Some((spec, imm)) = crate::lookup_x86_intrinsic(&self.decls.func(id).name)
+            && self.lower_x86_intrinsic(inst, sig, id, spec, imm, args)?
         {
-            if args.len() != 4 || sig.params.iter().map(|p| p.ty).collect::<Vec<_>>() != [Type::PTR, Type::I32, Type::I32, Type::I32]
-                || !sig.returns.is_empty()
-            {
-                return unsupported("prefetch intrinsic signature");
-            }
-            // Hint expressions are normally constant after optimization.
-            // At O0 an unresolved hint may conservatively use T0: prefetch
-            // locality, read/write intent, and cache type are advisory.
-            let locality = self.iconst(args[2]).filter(|&k| k < 4).unwrap_or(3) as usize;
-            let instruction_cache = self.iconst(args[3]) == Some(0);
-            for &hint in &args[1..] { self.consume(hint); }
-            if instruction_cache {
-                self.consume(args[0]);
-            } else {
-                let base = self.reg(args[0]);
-                self.emit(MInst::Prefetch { hint: [0, 3, 2, 1][locality], mem: AMode::Base { base, disp: 0 } });
-            }
-            return Ok(());
-        }
-        if let Ok(RelocTarget::Func(id)) = target
-            && let Some((op, imm)) = sse_binary_imm(&self.decls.func(id).name)
-        {
-            if args.len() != 2 || sig.params.len() != 2 || sig.params.iter().any(|p| p.ty != Type::V128)
-                || sig.returns.len() != 1 || sig.returns[0].ty != Type::V128
-            {
-                return unsupported("SSE binary immediate intrinsic signature");
-            }
-            let rd = self.vreg(self.f.first_result(inst));
-            let rn = self.reg(args[0]);
-            let rm = self.reg(args[1]);
-            self.emit(MInst::VAluImm { op, rd, rn, rm, imm });
-            return Ok(());
-        }
-        if let Ok(RelocTarget::Func(id)) = target
-            && let Some((op, scalar)) = sse_estimate(&self.decls.func(id).name)
-        {
-            if args.len() != 1 || sig.params.len() != 1 || sig.params[0].ty != Type::V128
-                || sig.returns.len() != 1 || sig.returns[0].ty != Type::V128
-            {
-                return unsupported("SSE estimate intrinsic signature");
-            }
-            let rd = self.vreg(self.f.first_result(inst));
-            let rn = self.reg(args[0]);
-            if scalar {
-                // RCPSS/RSQRTSS leave the destination's upper lanes alone;
-                // LLVM requires the source's upper lanes in the result.
-                self.emit(MInst::VAlu { op, comm: false, rd, rn, rm: rn });
-            } else {
-                self.emit(MInst::VUn { op, rd, rn });
-            }
-            return Ok(());
-        }
-        if let Ok(RelocTarget::Func(id)) = target
-            && let Some(op) = sse_convert(&self.decls.func(id).name)
-        {
-            if args.len() != 1 || sig.params.len() != 1 || sig.params[0].ty != Type::V128
-                || sig.returns.len() != 1 || sig.returns[0].ty != Type::V128
-            {
-                return unsupported("SSE conversion intrinsic signature");
-            }
-            let rd = self.vreg(self.f.first_result(inst));
-            let rn = self.reg(args[0]);
-            // Native conversion honors MXCSR and returns integer-indefinite
-            // on invalid inputs. The double forms also clear the upper lanes.
-            self.emit(MInst::VUn { op, rd, rn });
-            return Ok(());
-        }
-        if let Ok(RelocTarget::Func(id)) = target
-            && let Some((truncate, isz, fsz)) = sse_scalar_cvt_to_si(&self.decls.func(id).name)
-        {
-            let ret_ty = if isz == Sz::Q { Type::I64 } else { Type::I32 };
-            if args.len() != 1 || sig.params.len() != 1 || sig.params[0].ty != Type::V128
-                || sig.returns.len() != 1 || sig.returns[0].ty != ret_ty
-            {
-                return unsupported("SSE scalar float-to-int intrinsic signature");
-            }
-            let rd = self.vreg(self.f.first_result(inst));
-            let rn = self.reg(args[0]);
-            self.emit(MInst::CvtFToSi { truncate, isz, fsz, rd, rn });
-            return Ok(());
-        }
-        if let Ok(RelocTarget::Func(id)) = target
-            && let Some(op) = sse_binary(&self.decls.func(id).name)
-        {
-            if args.len() != 2 || sig.params.iter().any(|p| p.ty != Type::V128)
-                || sig.params.len() != 2 || sig.returns.len() != 1 || sig.returns[0].ty != Type::V128
-            {
-                return unsupported("SSE binary intrinsic signature");
-            }
-            let rd = self.vreg(self.f.first_result(inst));
-            let rn = self.reg(args[0]);
-            let rm = self.reg(args[1]);
-            // Operand order matters for shifts, NaNs and signed zero. Scalar forms
-            // also retain the upper lanes of the first operand.
-            self.emit(MInst::VAlu { op, comm: false, rd, rn, rm });
-            return Ok(());
-        }
-        if let Ok(RelocTarget::Func(id)) = target
-            && let Some(op) = sse_unary(&self.decls.func(id).name)
-        {
-            if args.len() != 1 || sig.params.len() != 1 || sig.params[0].ty != Type::V128
-                || sig.returns.len() != 1 || sig.returns[0].ty != Type::V128
-            {
-                return unsupported("SSE unary intrinsic signature");
-            }
-            let rd = self.vreg(self.f.first_result(inst));
-            let rn = self.reg(args[0]);
-            self.emit(MInst::VUn { op, rd, rn });
-            return Ok(());
-        }
-        if let Ok(RelocTarget::Func(id)) = target
-            && let Some((op, imm)) = sse_unary_imm(&self.decls.func(id).name)
-        {
-            if args.len() != 1 || sig.params.len() != 1 || sig.params[0].ty != Type::V128
-                || sig.returns.len() != 1 || sig.returns[0].ty != Type::V128
-            {
-                return unsupported("SSE unary immediate intrinsic signature");
-            }
-            let rd = self.vreg(self.f.first_result(inst));
-            let rn = self.reg(args[0]);
-            self.emit(MInst::VUnImm { op, rd, rn, imm });
-            return Ok(());
-        }
-        if let Ok(RelocTarget::Func(id)) = target
-            && self.decls.func(id).name == "__forge_x86_sha256rnds2"
-        {
-            if args.len() != 3 || sig.params.len() != 3 || sig.params.iter().any(|p| p.ty != Type::V128)
-                || sig.returns.len() != 1 || sig.returns[0].ty != Type::V128
-            {
-                return unsupported("SHA256RNDS2 intrinsic signature");
-            }
-            let rd = self.vreg(self.f.first_result(inst));
-            let rn = self.reg(args[0]);
-            let rm = self.reg(args[1]);
-            let rk = self.reg(args[2]);
-            self.emit(MInst::VMov { rd: rr(xmm(0)), rn: rk });
-            self.emit(MInst::Sha256Rnds2 { rd, rn, rm });
-            return Ok(());
-        }
-        if let Ok(RelocTarget::Func(id)) = target
-            && let Some((sz, acc_ty, src_ty)) = crc32_intrinsic(&self.decls.func(id).name)
-        {
-            if args.len() != 2 || sig.params.len() != 2
-                || sig.params[0].ty != acc_ty || sig.params[1].ty != src_ty
-                || sig.returns.len() != 1 || sig.returns[0].ty != acc_ty
-            {
-                return unsupported("SSE4.2 CRC32 intrinsic signature");
-            }
-            let rd = self.vreg(self.f.first_result(inst));
-            let rn = self.reg(args[0]);
-            let rm = self.reg(args[1]);
-            self.emit(MInst::Crc32 { sz, rd, rn, rm });
             return Ok(());
         }
         let nflat: usize = sig.params.iter().map(|p| if p.ty == Type::I128 { 2 } else { 1 }).sum();
@@ -2211,9 +2020,12 @@ impl<'a> Lower<'a> {
         });
         match (target, callee) {
             (Ok(RelocTarget::Func(id)), _) if self.decls.func(id).name.starts_with(crate::X86_INTRINSIC_PREFIX) => {
-                let kind = match &self.decls.func(id).name[crate::X86_INTRINSIC_PREFIX.len()..] {
-                    "cpuid" => 0,
-                    "xgetbv" => 1,
+                let kind = match crate::lookup_x86_intrinsic(&self.decls.func(id).name) {
+                    Some((spec, _)) if spec.kind == crate::X86IntrinsicKind::RawCall => match spec.name {
+                        "cpuid" => 0,
+                        "xgetbv" => 1,
+                        _ => return unsupported("x86 instruction intrinsic"),
+                    },
                     _ => return unsupported("x86 instruction intrinsic"),
                 };
                 self.emit(MInst::RawCall { kind, info });
@@ -2229,6 +2041,356 @@ impl<'a> Lower<'a> {
             self.emit_call_results(inst, &rets);
         }
         Ok(())
+    }
+
+    /// Lowers an inline `__forge_x86_*` pseudo-op resolved via [`crate::X86_INTRINSICS`].
+    /// Returns `Ok(false)` when the op must continue through the ABI call path
+    /// (e.g. `RawCall` ops like `cpuid`/`xgetbv`).
+    fn lower_x86_intrinsic(
+        &mut self,
+        inst: Inst,
+        sig: &Signature,
+        id: FuncId,
+        spec: &crate::X86IntrinsicSpec,
+        imm: Option<u8>,
+        args: &[Value],
+    ) -> R<bool> {
+        use crate::X86IntrinsicKind as K;
+        match spec.kind {
+            K::RawCall => return Ok(false),
+            K::WinAvx2 => {
+                if !self.c.win64 || self.decls.func(id).linkage != Linkage::Import {
+                    return Ok(false);
+                }
+                let op = spec.name.strip_prefix("avx2_").unwrap_or(spec.name);
+                if op == "mask8"
+                    && args.len() == 2
+                    && sig.params.len() == 2
+                    && sig.params.iter().all(|p| p.ty == Type::V128)
+                    && sig.returns.len() == 1
+                    && sig.returns[0].ty == Type::I32
+                {
+                    let rd = self.vreg(self.f.first_result(inst));
+                    let [lo, hi] = [args[0], args[1]].map(|v| self.byte_mask_reg(v, inst));
+                    self.emit(MInst::Avx2Mask { rd, lo, hi });
+                    return Ok(true);
+                }
+                if args.len() != 4
+                    || sig.params.len() != 4
+                    || sig.returns.len() != 2
+                    || sig.params.iter().chain(&sig.returns).any(|p| p.ty != Type::V128)
+                {
+                    return unsupported("AVX2 binary vector operands");
+                }
+                // High byte is the VEX opcode map (1 = 0F, 2 = 0F38).
+                let opcode = match op {
+                    "eq8" => 0x174, "eq16" => 0x175, "eq32" => 0x176, "eq64" => 0x229,
+                    "and" => 0x1db, "or" => 0x1eb, "xor" => 0x1ef,
+                    "add8" => 0x1fc, "add16" => 0x1fd, "add32" => 0x1fe, "add64" => 0x1d4,
+                    "sub8" => 0x1f8, "sub16" => 0x1f9, "sub32" => 0x1fa, "sub64" => 0x1fb,
+                    "pshufb" => 0x200, "pmulhuw" => 0x1e4, "pmulhw" => 0x1e5,
+                    _ => return unsupported(format!("AVX2 intrinsic {op}")),
+                };
+                let lo = self.vreg(self.f.first_result(inst));
+                let upper = self.f.result(inst, 1);
+                let hi = (self.c.uses[upper.index()] > 0).then(|| self.vreg(upper));
+                let [a, b, c, d] = [args[0], args[1], args[2], args[3]];
+                let commutative = !matches!(op, "sub8" | "sub16" | "sub32" | "sub64" | "pshufb");
+                let folded = self.avx2_mem(c, d, inst).map(|mem| ([a, b], mem)).or_else(|| {
+                    if !commutative {
+                        return None;
+                    }
+                    self.avx2_mem(a, b, inst).map(|mem| ([c, d], mem))
+                });
+                if let Some((left, mem)) = folded {
+                    let left = left.map(|v| self.reg(v));
+                    self.emit(MInst::Avx2Mem { opcode, lo, hi, left, mem });
+                } else {
+                    let args = [a, b, c, d].map(|v| self.reg(v));
+                    self.emit(MInst::Avx2Binary { opcode, lo, hi, args });
+                }
+            }
+            K::Prefetch => {
+                if args.len() != 4
+                    || sig.params.iter().map(|p| p.ty).collect::<Vec<_>>() != [Type::PTR, Type::I32, Type::I32, Type::I32]
+                    || !sig.returns.is_empty()
+                {
+                    return unsupported("prefetch intrinsic signature");
+                }
+                // Hint expressions are normally constant after optimization.
+                // At O0 an unresolved hint may conservatively use T0: prefetch
+                // locality, read/write intent, and cache type are advisory.
+                let locality = self.iconst(args[2]).filter(|&k| k < 4).unwrap_or(3) as usize;
+                let instruction_cache = self.iconst(args[3]) == Some(0);
+                for &hint in &args[1..] {
+                    self.consume(hint);
+                }
+                if instruction_cache {
+                    self.consume(args[0]);
+                } else {
+                    let base = self.reg(args[0]);
+                    self.emit(MInst::Prefetch { hint: [0, 3, 2, 1][locality], mem: AMode::Base { base, disp: 0 } });
+                }
+            }
+            K::SseBinaryImm => {
+                if args.len() != 2
+                    || sig.params.len() != 2
+                    || sig.params.iter().any(|p| p.ty != Type::V128)
+                    || sig.returns.len() != 1
+                    || sig.returns[0].ty != Type::V128
+                {
+                    return unsupported("SSE binary immediate intrinsic signature");
+                }
+                let raw_imm = imm.unwrap();
+                let (op, imm) = match spec.name {
+                    "pclmulqdq" => (sse::PCLMULQDQ, raw_imm & 0x11),
+                    "sha1rnds4" => (sse::SHA1RNDS4, raw_imm),
+                    "roundss" => (sse::ROUNDSS, raw_imm),
+                    "roundsd" => (sse::ROUNDSD, raw_imm),
+                    "insertps" => (sse::INSERTPS, raw_imm),
+                    "dpps" => (sse::DPPS, raw_imm),
+                    "dppd" => (sse::DPPD, raw_imm),
+                    "mpsadbw" => (sse::MPSADBW, raw_imm),
+                    "cmpps" => (sse::CMPPS, raw_imm),
+                    "cmpss" => (sse::CMPSS, raw_imm),
+                    "cmppd" => (sse::CMPPD, raw_imm),
+                    "cmpsd" => (sse::CMPSD, raw_imm),
+                    _ => return unsupported(format!("SSE binary immediate intrinsic {}", spec.name)),
+                };
+                let rd = self.vreg(self.f.first_result(inst));
+                let rn = self.reg(args[0]);
+                let rm = self.reg(args[1]);
+                self.emit(MInst::VAluImm { op, rd, rn, rm, imm });
+            }
+            K::SseEstimate => {
+                if args.len() != 1
+                    || sig.params.len() != 1
+                    || sig.params[0].ty != Type::V128
+                    || sig.returns.len() != 1
+                    || sig.returns[0].ty != Type::V128
+                {
+                    return unsupported("SSE estimate intrinsic signature");
+                }
+                let (op, scalar) = match spec.name {
+                    "rcpps" => (sse::RCPPS, false),
+                    "rcpss" => (sse::RCPSS, true),
+                    "rsqrtps" => (sse::RSQRTPS, false),
+                    "rsqrtss" => (sse::RSQRTSS, true),
+                    _ => return unsupported(format!("SSE estimate intrinsic {}", spec.name)),
+                };
+                let rd = self.vreg(self.f.first_result(inst));
+                let rn = self.reg(args[0]);
+                if scalar {
+                    // RCPSS/RSQRTSS leave the destination's upper lanes alone;
+                    // LLVM requires the source's upper lanes in the result.
+                    self.emit(MInst::VAlu { op, comm: false, rd, rn, rm: rn });
+                } else {
+                    self.emit(MInst::VUn { op, rd, rn });
+                }
+            }
+            K::SseConvert => {
+                if args.len() != 1
+                    || sig.params.len() != 1
+                    || sig.params[0].ty != Type::V128
+                    || sig.returns.len() != 1
+                    || sig.returns[0].ty != Type::V128
+                {
+                    return unsupported("SSE conversion intrinsic signature");
+                }
+                let op = match spec.name {
+                    "cvtps2dq" => sse::CVTPS2DQ,
+                    "cvttps2dq" => sse::CVTTPS2DQ,
+                    "cvtpd2dq" => sse::CVTPD2DQ,
+                    "cvttpd2dq" => sse::CVTTPD2DQ,
+                    _ => return unsupported(format!("SSE conversion intrinsic {}", spec.name)),
+                };
+                let rd = self.vreg(self.f.first_result(inst));
+                let rn = self.reg(args[0]);
+                // Native conversion honors MXCSR and returns integer-indefinite
+                // on invalid inputs. The double forms also clear the upper lanes.
+                self.emit(MInst::VUn { op, rd, rn });
+            }
+            K::SseScalarCvtToSi => {
+                let (truncate, isz, fsz) = match spec.name {
+                    "cvtss2si" => (false, Sz::L, FSz::S),
+                    "cvttss2si" => (true, Sz::L, FSz::S),
+                    "cvtss2si64" => (false, Sz::Q, FSz::S),
+                    "cvttss2si64" => (true, Sz::Q, FSz::S),
+                    "cvtsd2si" => (false, Sz::L, FSz::D),
+                    "cvttsd2si" => (true, Sz::L, FSz::D),
+                    "cvtsd2si64" => (false, Sz::Q, FSz::D),
+                    "cvttsd2si64" => (true, Sz::Q, FSz::D),
+                    _ => return unsupported(format!("SSE scalar conversion intrinsic {}", spec.name)),
+                };
+                let ret_ty = if isz == Sz::Q { Type::I64 } else { Type::I32 };
+                if args.len() != 1
+                    || sig.params.len() != 1
+                    || sig.params[0].ty != Type::V128
+                    || sig.returns.len() != 1
+                    || sig.returns[0].ty != ret_ty
+                {
+                    return unsupported("SSE scalar float-to-int intrinsic signature");
+                }
+                let rd = self.vreg(self.f.first_result(inst));
+                let rn = self.reg(args[0]);
+                self.emit(MInst::CvtFToSi { truncate, isz, fsz, rd, rn });
+            }
+            K::SseBinary => {
+                if args.len() != 2
+                    || sig.params.iter().any(|p| p.ty != Type::V128)
+                    || sig.params.len() != 2
+                    || sig.returns.len() != 1
+                    || sig.returns[0].ty != Type::V128
+                {
+                    return unsupported("SSE binary intrinsic signature");
+                }
+                let op = match spec.name {
+                    "pmulhw" => sse::PMULHW,
+                    "pmulhuw" => sse::PMULHUW,
+                    "pmaddubsw" => sse::PMADDUBSW,
+                    "psignb" => sse::PSIGNB,
+                    "psignw" => sse::PSIGNW,
+                    "psignd" => sse::PSIGND,
+                    "pmulhrsw" => sse::PMULHRSW,
+                    "packusdw" => sse::PACKUSDW,
+                    "pshufb" => sse::PSHUFB,
+                    "minps" => sse::MINPS,
+                    "maxps" => sse::MAXPS,
+                    "minss" => sse::MINSS,
+                    "maxss" => sse::MAXSS,
+                    "minpd" => sse::MINPD,
+                    "maxpd" => sse::MAXPD,
+                    "minsd" => sse::MINSD,
+                    "maxsd" => sse::MAXSD,
+                    "psllw" => sse::PSLLW,
+                    "pslld" => sse::PSLLD,
+                    "psllq" => sse::PSLLQ,
+                    "psrlw" => sse::PSRLW,
+                    "psrld" => sse::PSRLD,
+                    "psrlq" => sse::PSRLQ,
+                    "psraw" => sse::PSRAW,
+                    "psrad" => sse::PSRAD,
+                    "aesenc" => sse::AESENC,
+                    "aesenclast" => sse::AESENCLAST,
+                    "aesdec" => sse::AESDEC,
+                    "aesdeclast" => sse::AESDECLAST,
+                    "sha1nexte" => sse::SHA1NEXTE,
+                    "sha1msg1" => sse::SHA1MSG1,
+                    "sha1msg2" => sse::SHA1MSG2,
+                    "sha256msg1" => sse::SHA256MSG1,
+                    "sha256msg2" => sse::SHA256MSG2,
+                    _ => return unsupported(format!("SSE binary intrinsic {}", spec.name)),
+                };
+                let rd = self.vreg(self.f.first_result(inst));
+                let rn = self.reg(args[0]);
+                let rm = self.reg(args[1]);
+                // Operand order matters for shifts, NaNs and signed zero. Scalar forms
+                // also retain the upper lanes of the first operand.
+                self.emit(MInst::VAlu { op, comm: false, rd, rn, rm });
+            }
+            K::SseUnary => {
+                if args.len() != 1
+                    || sig.params.len() != 1
+                    || sig.params[0].ty != Type::V128
+                    || sig.returns.len() != 1
+                    || sig.returns[0].ty != Type::V128
+                {
+                    return unsupported("SSE unary intrinsic signature");
+                }
+                let op = match spec.name {
+                    "aesimc" => sse::AESIMC,
+                    "phminposuw" => sse::PHMINPOSUW,
+                    _ => return unsupported(format!("SSE unary intrinsic {}", spec.name)),
+                };
+                let rd = self.vreg(self.f.first_result(inst));
+                let rn = self.reg(args[0]);
+                self.emit(MInst::VUn { op, rd, rn });
+            }
+            K::SseUnaryImm => {
+                if args.len() != 1
+                    || sig.params.len() != 1
+                    || sig.params[0].ty != Type::V128
+                    || sig.returns.len() != 1
+                    || sig.returns[0].ty != Type::V128
+                {
+                    return unsupported("SSE unary immediate intrinsic signature");
+                }
+                let op = match spec.name {
+                    "aeskeygenassist" => sse::AESKEYGENASSIST,
+                    "roundps" => sse::ROUNDPS,
+                    "roundpd" => sse::ROUNDPD,
+                    _ => return unsupported(format!("SSE unary immediate intrinsic {}", spec.name)),
+                };
+                let rd = self.vreg(self.f.first_result(inst));
+                let rn = self.reg(args[0]);
+                self.emit(MInst::VUnImm { op, rd, rn, imm: imm.unwrap() });
+            }
+            K::Sha256Rnds2 => {
+                if args.len() != 3
+                    || sig.params.len() != 3
+                    || sig.params.iter().any(|p| p.ty != Type::V128)
+                    || sig.returns.len() != 1
+                    || sig.returns[0].ty != Type::V128
+                {
+                    return unsupported("SHA256RNDS2 intrinsic signature");
+                }
+                let rd = self.vreg(self.f.first_result(inst));
+                let rn = self.reg(args[0]);
+                let rm = self.reg(args[1]);
+                let rk = self.reg(args[2]);
+                self.emit(MInst::VMov { rd: rr(xmm(0)), rn: rk });
+                self.emit(MInst::Sha256Rnds2 { rd, rn, rm });
+            }
+            K::Bmi => {
+                let (op, sz, ty) = match spec.name {
+                    "bextr_32" => (BmiOp::Bextr, Sz::L, Type::I32),
+                    "bextr_64" => (BmiOp::Bextr, Sz::Q, Type::I64),
+                    "bzhi_32" => (BmiOp::Bzhi, Sz::L, Type::I32),
+                    "bzhi_64" => (BmiOp::Bzhi, Sz::Q, Type::I64),
+                    "pdep_32" => (BmiOp::Pdep, Sz::L, Type::I32),
+                    "pdep_64" => (BmiOp::Pdep, Sz::Q, Type::I64),
+                    "pext_32" => (BmiOp::Pext, Sz::L, Type::I32),
+                    "pext_64" => (BmiOp::Pext, Sz::Q, Type::I64),
+                    _ => return unsupported(format!("BMI1/BMI2 intrinsic {}", spec.name)),
+                };
+                if args.len() != 2
+                    || sig.params.len() != 2
+                    || sig.params[0].ty != ty
+                    || sig.params[1].ty != ty
+                    || sig.returns.len() != 1
+                    || sig.returns[0].ty != ty
+                {
+                    return unsupported("BMI1/BMI2 intrinsic signature");
+                }
+                let rd = self.vreg(self.f.first_result(inst));
+                let rn = self.reg(args[0]);
+                let rm = self.reg(args[1]);
+                self.emit(MInst::Bmi { op, sz, rd, rn, rm });
+            }
+            K::Crc32 => {
+                let (sz, acc_ty, src_ty) = match spec.name {
+                    "crc32_8" => (Sz::B, Type::I32, Type::I8),
+                    "crc32_16" => (Sz::W, Type::I32, Type::I16),
+                    "crc32_32" => (Sz::L, Type::I32, Type::I32),
+                    "crc32_64" => (Sz::Q, Type::I64, Type::I64),
+                    _ => return unsupported(format!("SSE4.2 CRC32 intrinsic {}", spec.name)),
+                };
+                if args.len() != 2
+                    || sig.params.len() != 2
+                    || sig.params[0].ty != acc_ty
+                    || sig.params[1].ty != src_ty
+                    || sig.returns.len() != 1
+                    || sig.returns[0].ty != acc_ty
+                {
+                    return unsupported("SSE4.2 CRC32 intrinsic signature");
+                }
+                let rd = self.vreg(self.f.first_result(inst));
+                let rn = self.reg(args[0]);
+                let rm = self.reg(args[1]);
+                self.emit(MInst::Crc32 { sz, rd, rn, rm });
+            }
+        }
+        Ok(true)
     }
 
     /// The registers a call's results come back in, flattened.
@@ -2378,120 +2540,6 @@ fn shift_amode(m: AMode, d: i32) -> AMode {
         AMode::OutArg { off } => AMode::OutArg { off: off + d },
         AMode::InArg { off } => AMode::InArg { off: off + d },
     }
-}
-
-fn sse_binary_imm(name: &str) -> Option<(SseOp, u8)> {
-    let (name, predicate) = name.strip_prefix(crate::X86_INTRINSIC_PREFIX)?.rsplit_once('_')?;
-    let imm = predicate.parse::<u8>().ok()?;
-    if name == "pclmulqdq" {
-        return Some((sse::PCLMULQDQ, imm & 0x11));
-    }
-    if name == "sha1rnds4" {
-        return (imm < 4).then_some((sse::SHA1RNDS4, imm));
-    }
-    if imm >= 8 { return None; }
-    let op = match name {
-        "cmpps" => sse::CMPPS,
-        "cmpss" => sse::CMPSS,
-        "cmppd" => sse::CMPPD,
-        "cmpsd" => sse::CMPSD,
-        _ => return None,
-    };
-    Some((op, imm))
-}
-
-fn sse_estimate(name: &str) -> Option<(SseOp, bool)> {
-    Some(match name.strip_prefix(crate::X86_INTRINSIC_PREFIX)? {
-        "rcpps" => (sse::RCPPS, false),
-        "rcpss" => (sse::RCPSS, true),
-        "rsqrtps" => (sse::RSQRTPS, false),
-        "rsqrtss" => (sse::RSQRTSS, true),
-        _ => return None,
-    })
-}
-
-fn sse_convert(name: &str) -> Option<SseOp> {
-    Some(match name.strip_prefix(crate::X86_INTRINSIC_PREFIX)? {
-        "cvtps2dq" => sse::CVTPS2DQ,
-        "cvttps2dq" => sse::CVTTPS2DQ,
-        "cvtpd2dq" => sse::CVTPD2DQ,
-        "cvttpd2dq" => sse::CVTTPD2DQ,
-        _ => return None,
-    })
-}
-
-fn sse_scalar_cvt_to_si(name: &str) -> Option<(bool, Sz, FSz)> {
-    Some(match name.strip_prefix(crate::X86_INTRINSIC_PREFIX)? {
-        "cvtss2si" => (false, Sz::L, FSz::S),
-        "cvttss2si" => (true, Sz::L, FSz::S),
-        "cvtss2si64" => (false, Sz::Q, FSz::S),
-        "cvttss2si64" => (true, Sz::Q, FSz::S),
-        "cvtsd2si" => (false, Sz::L, FSz::D),
-        "cvttsd2si" => (true, Sz::L, FSz::D),
-        "cvtsd2si64" => (false, Sz::Q, FSz::D),
-        "cvttsd2si64" => (true, Sz::Q, FSz::D),
-        _ => return None,
-    })
-}
-
-fn sse_binary(name: &str) -> Option<SseOp> {
-    Some(match name.strip_prefix(crate::X86_INTRINSIC_PREFIX)? {
-        "pmulhw" => sse::PMULHW,
-        "pmulhuw" => sse::PMULHUW,
-        "pshufb" => sse::PSHUFB,
-        "minps" => sse::MINPS,
-        "maxps" => sse::MAXPS,
-        "minss" => sse::MINSS,
-        "maxss" => sse::MAXSS,
-        "minpd" => sse::MINPD,
-        "maxpd" => sse::MAXPD,
-        "minsd" => sse::MINSD,
-        "maxsd" => sse::MAXSD,
-        "psllw" => sse::PSLLW,
-        "pslld" => sse::PSLLD,
-        "psllq" => sse::PSLLQ,
-        "psrlw" => sse::PSRLW,
-        "psrld" => sse::PSRLD,
-        "psrlq" => sse::PSRLQ,
-        "psraw" => sse::PSRAW,
-        "psrad" => sse::PSRAD,
-        "aesenc" => sse::AESENC,
-        "aesenclast" => sse::AESENCLAST,
-        "aesdec" => sse::AESDEC,
-        "aesdeclast" => sse::AESDECLAST,
-        "sha1nexte" => sse::SHA1NEXTE,
-        "sha1msg1" => sse::SHA1MSG1,
-        "sha1msg2" => sse::SHA1MSG2,
-        "sha256msg1" => sse::SHA256MSG1,
-        "sha256msg2" => sse::SHA256MSG2,
-        _ => return None,
-    })
-}
-
-fn sse_unary(name: &str) -> Option<SseOp> {
-    Some(match name.strip_prefix(crate::X86_INTRINSIC_PREFIX)? {
-        "aesimc" => sse::AESIMC,
-        _ => return None,
-    })
-}
-
-fn sse_unary_imm(name: &str) -> Option<(SseOp, u8)> {
-    let (name, imm) = name.strip_prefix(crate::X86_INTRINSIC_PREFIX)?.rsplit_once('_')?;
-    let imm = imm.parse::<u8>().ok()?;
-    match name {
-        "aeskeygenassist" => Some((sse::AESKEYGENASSIST, imm)),
-        _ => None,
-    }
-}
-
-fn crc32_intrinsic(name: &str) -> Option<(Sz, Type, Type)> {
-    Some(match name.strip_prefix(crate::X86_INTRINSIC_PREFIX)? {
-        "crc32_8" => (Sz::B, Type::I32, Type::I8),
-        "crc32_16" => (Sz::W, Type::I32, Type::I16),
-        "crc32_32" => (Sz::L, Type::I32, Type::I32),
-        "crc32_64" => (Sz::Q, Type::I64, Type::I64),
-        _ => return None,
-    })
 }
 
 #[cfg(test)]
@@ -2807,6 +2855,130 @@ mod tests {
         }
     }
 
+    #[test]
+    fn bmi_and_ssse3_sse41_intrinsics_lower_without_call_clobbers() {
+        // BMI1 / BMI2 32-bit and 64-bit helpers.
+        for (name, ty, expected_op, expected_sz, keeps_flags) in [
+            ("bextr_32", Type::I32, BmiOp::Bextr, Sz::L, false),
+            ("bextr_64", Type::I64, BmiOp::Bextr, Sz::Q, false),
+            ("bzhi_32", Type::I32, BmiOp::Bzhi, Sz::L, false),
+            ("bzhi_64", Type::I64, BmiOp::Bzhi, Sz::Q, false),
+            ("pdep_32", Type::I32, BmiOp::Pdep, Sz::L, true),
+            ("pdep_64", Type::I64, BmiOp::Pdep, Sz::Q, true),
+            ("pext_32", Type::I32, BmiOp::Pext, Sz::L, true),
+            ("pext_64", Type::I64, BmiOp::Pext, Sz::Q, true),
+        ] {
+            let sig = Signature::new(&[ty, ty], &[ty]);
+            let mut decls = ModuleDecls::default();
+            let callee = decls.declare_func(&format!("__forge_x86_{name}"), sig.clone(), forge_ir::Linkage::Import);
+            let mut f = Function::new("test", sig);
+            let mut ssa = forge_ir::builder::SsaState::default();
+            let mut b = forge_ir::builder::FunctionBuilder::new(&mut f, &mut ssa);
+            let entry = b.create_block();
+            let a = b.append_block_param(entry, ty);
+            let z = b.append_block_param(entry, ty);
+            b.switch_to_block(entry);
+            let call = b.call(callee, &[a, z], &[ty]);
+            let r = b.func.first_result(call);
+            b.ret(&[r]);
+            b.seal_all_blocks();
+            let mut c = super::super::LowerCtx::default();
+            Lower { f: &f, decls: &decls, c: &mut c, darwin: true, cur_block: 0, cur_pos: 0 }.run().unwrap();
+            assert!(!c.has_calls, "{name} must not impose call clobbers");
+            let bmis: Vec<_> = c.insts.iter().filter(|i| matches!(i, MInst::Bmi { op, sz, .. } if *op == expected_op && *sz == expected_sz)).collect();
+            assert_eq!(bmis.len(), 1, "{name}");
+            assert_eq!(bmis[0].keeps_flags(), keeps_flags, "{name} keeps_flags mismatch");
+        }
+
+        // SSSE3 / SSE4.1 two-operand packed helpers.
+        for (name, expected) in [
+            ("psignb", sse::PSIGNB),
+            ("psignw", sse::PSIGNW),
+            ("psignd", sse::PSIGND),
+            ("pmaddubsw", sse::PMADDUBSW),
+            ("pmulhrsw", sse::PMULHRSW),
+            ("packusdw", sse::PACKUSDW),
+        ] {
+            let sig = Signature::new(&[Type::V128, Type::V128], &[Type::V128]);
+            let mut decls = ModuleDecls::default();
+            let callee = decls.declare_func(&format!("__forge_x86_{name}"), sig.clone(), forge_ir::Linkage::Import);
+            let mut f = Function::new("test", sig);
+            let mut ssa = forge_ir::builder::SsaState::default();
+            let mut b = forge_ir::builder::FunctionBuilder::new(&mut f, &mut ssa);
+            let entry = b.create_block();
+            let a = b.append_block_param(entry, Type::V128);
+            let z = b.append_block_param(entry, Type::V128);
+            b.switch_to_block(entry);
+            let call = b.call(callee, &[a, z], &[Type::V128]);
+            let r = b.func.first_result(call);
+            b.ret(&[r]);
+            b.seal_all_blocks();
+            let mut c = super::super::LowerCtx::default();
+            Lower { f: &f, decls: &decls, c: &mut c, darwin: true, cur_block: 0, cur_pos: 0 }.run().unwrap();
+            assert!(!c.has_calls, "{name} must not impose call clobbers");
+            assert_eq!(c.insts.iter().filter(|i| matches!(i, MInst::VAlu { op, comm: false, .. } if *op == expected)).count(), 1, "{name}");
+        }
+
+        // SSE4.1 unary (phminposuw) and unary-immediate (roundps, roundpd).
+        for (name, expected_op, expected_imm) in [
+            ("phminposuw", sse::PHMINPOSUW, None),
+            ("roundps_11", sse::ROUNDPS, Some(11u8)),
+            ("roundpd_12", sse::ROUNDPD, Some(12u8)),
+        ] {
+            let sig = Signature::new(&[Type::V128], &[Type::V128]);
+            let mut decls = ModuleDecls::default();
+            let callee = decls.declare_func(&format!("__forge_x86_{name}"), sig.clone(), forge_ir::Linkage::Import);
+            let mut f = Function::new("test", sig);
+            let mut ssa = forge_ir::builder::SsaState::default();
+            let mut b = forge_ir::builder::FunctionBuilder::new(&mut f, &mut ssa);
+            let entry = b.create_block();
+            let a = b.append_block_param(entry, Type::V128);
+            b.switch_to_block(entry);
+            let call = b.call(callee, &[a], &[Type::V128]);
+            let r = b.func.first_result(call);
+            b.ret(&[r]);
+            b.seal_all_blocks();
+            let mut c = super::super::LowerCtx::default();
+            Lower { f: &f, decls: &decls, c: &mut c, darwin: true, cur_block: 0, cur_pos: 0 }.run().unwrap();
+            assert!(!c.has_calls, "{name} must not impose call clobbers");
+            let count = c.insts.iter().filter(|i| match (i, expected_imm) {
+                (MInst::VUn { op, .. }, None) => *op == expected_op,
+                (MInst::VUnImm { op, imm, .. }, Some(e)) => *op == expected_op && *imm == e,
+                _ => false,
+            }).count();
+            assert_eq!(count, 1, "{name}");
+        }
+
+        // SSE4.1 binary-immediate (roundss, roundsd, insertps, dpps, dppd, mpsadbw).
+        for (name, expected_op, expected_imm) in [
+            ("roundss_9", sse::ROUNDSS, 9u8),
+            ("roundsd_10", sse::ROUNDSD, 10u8),
+            ("insertps_213", sse::INSERTPS, 213u8),
+            ("dpps_241", sse::DPPS, 241u8),
+            ("dppd_51", sse::DPPD, 51u8),
+            ("mpsadbw_5", sse::MPSADBW, 5u8),
+        ] {
+            let sig = Signature::new(&[Type::V128, Type::V128], &[Type::V128]);
+            let mut decls = ModuleDecls::default();
+            let callee = decls.declare_func(&format!("__forge_x86_{name}"), sig.clone(), forge_ir::Linkage::Import);
+            let mut f = Function::new("test", sig);
+            let mut ssa = forge_ir::builder::SsaState::default();
+            let mut b = forge_ir::builder::FunctionBuilder::new(&mut f, &mut ssa);
+            let entry = b.create_block();
+            let a = b.append_block_param(entry, Type::V128);
+            let z = b.append_block_param(entry, Type::V128);
+            b.switch_to_block(entry);
+            let call = b.call(callee, &[a, z], &[Type::V128]);
+            let r = b.func.first_result(call);
+            b.ret(&[r]);
+            b.seal_all_blocks();
+            let mut c = super::super::LowerCtx::default();
+            Lower { f: &f, decls: &decls, c: &mut c, darwin: true, cur_block: 0, cur_pos: 0 }.run().unwrap();
+            assert!(!c.has_calls, "{name} must not impose call clobbers");
+            assert_eq!(c.insts.iter().filter(|i| matches!(i, MInst::VAluImm { op, imm, .. } if *op == expected_op && *imm == expected_imm)).count(), 1, "{name}");
+        }
+    }
+
     fn lower_ir(ir: &str) -> super::super::LowerCtx {
         let module = forge_ir::parse::parse_module(ir).unwrap_or_else(|e| panic!("{e}\n{ir}"));
         forge_ir::verify::verify_module(&module).unwrap_or_else(|e| panic!("{e}\n{ir}"));
@@ -3001,5 +3173,99 @@ block0(s: f64, v: v128):
         assert_eq!(c.insts.iter().filter(|i| matches!(i, MInst::VUn { op: sse::MOVDDUP, .. })).count(), 1);
         assert_eq!(c.insts.iter().filter(|i| matches!(i, MInst::VExtrHiF64 { .. })).count(), 1);
         assert!(!c.insts.iter().any(|i| matches!(i, MInst::VUnImm { op: sse::PSHUFD, .. })), "{:?}", c.insts);
+    }
+
+    #[test]
+    fn every_registered_x86_intrinsic_lowers_and_matches_purity() {
+        use crate::{X86ImmKind, X86IntrinsicKind as K, X86_INTRINSICS, X86_INTRINSIC_PREFIX};
+
+        for spec in X86_INTRINSICS {
+            let sym = match spec.imm {
+                X86ImmKind::None => format!("{X86_INTRINSIC_PREFIX}{}", spec.name),
+                X86ImmKind::U8 | X86ImmKind::U8Below(_) => format!("{X86_INTRINSIC_PREFIX}{}_0", spec.name),
+            };
+            let (params, returns): (Vec<Type>, Vec<Type>) = match spec.kind {
+                K::RawCall if spec.name == "cpuid" => (vec![Type::I32, Type::I32], vec![Type::I64, Type::I64]),
+                K::RawCall => (vec![Type::I32], vec![Type::I64]),
+                K::Prefetch => (vec![Type::PTR, Type::I32, Type::I32, Type::I32], vec![]),
+                K::SseBinary | K::SseBinaryImm => (vec![Type::V128, Type::V128], vec![Type::V128]),
+                K::SseUnary | K::SseUnaryImm | K::SseEstimate | K::SseConvert => (vec![Type::V128], vec![Type::V128]),
+                K::SseScalarCvtToSi => {
+                    let r = if spec.name.ends_with("64") { Type::I64 } else { Type::I32 };
+                    (vec![Type::V128], vec![r])
+                }
+                K::Sha256Rnds2 => (vec![Type::V128, Type::V128, Type::V128], vec![Type::V128]),
+                K::Bmi => {
+                    let t = if spec.name.ends_with("_64") { Type::I64 } else { Type::I32 };
+                    (vec![t, t], vec![t])
+                }
+                K::Crc32 => match spec.name {
+                    "crc32_8" => (vec![Type::I32, Type::I8], vec![Type::I32]),
+                    "crc32_16" => (vec![Type::I32, Type::I16], vec![Type::I32]),
+                    "crc32_32" => (vec![Type::I32, Type::I32], vec![Type::I32]),
+                    "crc32_64" => (vec![Type::I64, Type::I64], vec![Type::I64]),
+                    other => panic!("unexpected crc32 op {other}"),
+                },
+                K::WinAvx2 if spec.name == "avx2_mask8" => (vec![Type::V128, Type::V128], vec![Type::I32]),
+                K::WinAvx2 => (vec![Type::V128, Type::V128, Type::V128, Type::V128], vec![Type::V128, Type::V128]),
+            };
+
+            let sig = Signature::new(&params, &returns);
+            let mut decls = ModuleDecls::default();
+            let callee = decls.declare_func(&sym, sig.clone(), forge_ir::Linkage::Import);
+            let mut f = Function::new("test", sig);
+            let mut ssa = forge_ir::builder::SsaState::default();
+            let mut b = forge_ir::builder::FunctionBuilder::new(&mut f, &mut ssa);
+            let entry = b.create_block();
+            let call_args: Vec<Value> = if spec.kind == K::Prefetch {
+                let p = b.append_block_param(entry, Type::PTR);
+                let _rw = b.append_block_param(entry, Type::I32);
+                let _loc = b.append_block_param(entry, Type::I32);
+                let _cache = b.append_block_param(entry, Type::I32);
+                b.switch_to_block(entry);
+                let rw = b.iconst(Type::I32, 0);
+                let loc = b.iconst(Type::I32, 3);
+                let cache = b.iconst(Type::I32, 1);
+                vec![p, rw, loc, cache]
+            } else {
+                let ps: Vec<Value> = params.iter().map(|&ty| b.append_block_param(entry, ty)).collect();
+                b.switch_to_block(entry);
+                ps
+            };
+            let call = b.call(callee, &call_args, &returns);
+            let rets: Vec<Value> = (0..returns.len()).map(|i| b.func.result(call, i)).collect();
+            b.ret(&rets);
+            b.seal_all_blocks();
+
+            let win64 = spec.kind == K::WinAvx2;
+            let mut c = super::super::LowerCtx { win64, ..Default::default() };
+            Lower { f: &f, decls: &decls, c: &mut c, darwin: !win64, cur_block: 0, cur_pos: 0 }
+                .run()
+                .unwrap_or_else(|e| panic!("failed to lower `{sym}`: {e}"));
+
+            let has_call_or_prefetch = c.insts.iter().any(|i| {
+                matches!(
+                    i,
+                    MInst::Call { .. } | MInst::CallInd { .. } | MInst::RawCall { .. } | MInst::Prefetch { .. }
+                )
+            });
+            if spec.pure {
+                assert!(!c.has_calls, "pure intrinsic `{sym}` must not mark has_calls");
+                assert!(!has_call_or_prefetch, "pure intrinsic `{sym}` lowered to call/prefetch: {:?}", c.insts);
+                if !c.win64 {
+                    assert!(
+                        !c.insts.iter().any(|i| matches!(i, MInst::Load { .. } | MInst::Store { .. })),
+                        "pure intrinsic `{sym}` unexpectedly emitted memory ops: {:?}",
+                        c.insts
+                    );
+                }
+            } else {
+                assert!(
+                    c.has_calls || has_call_or_prefetch,
+                    "impure intrinsic `{sym}` unexpectedly lowered as pure: {:?}",
+                    c.insts
+                );
+            }
+        }
     }
 }
