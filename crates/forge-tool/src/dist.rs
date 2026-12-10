@@ -153,7 +153,9 @@ fn resolve_spec(spec: &str, resolver: &Resolver) -> Result<Vec<String>, String> 
     }
     if let Some((_, os)) = HOST_ARCH_ALIASES.iter().find(|(alias, _)| *alias == lower) {
         let host = (resolver.host)();
-        let arch = if host.starts_with("aarch64") || host.starts_with("arm64") { "aarch64" } else { "x86_64" };
+        // The architecture is the first component of the host's triple:
+        // `aarch64`, `x86_64`, `i686`, `armv7`, `riscv64gc`...
+        let arch = host.split('-').next().filter(|arch| !arch.is_empty()).unwrap_or("x86_64");
         return Ok(vec![format!("{arch}-{os}")]);
     }
     if !name.is_empty() && (resolver.known)(name) {
@@ -1813,6 +1815,13 @@ mod tests {
         assert_eq!(on(ARM_MAC, &["macos"]).unwrap(), [ARM_MAC]);
         assert_eq!(on("x86_64-unknown-linux-gnu", &["linux-musl"]).unwrap(), ["x86_64-unknown-linux-musl"]);
         assert_eq!(on("x86_64-pc-windows-msvc", &["macos"]).unwrap(), ["x86_64-apple-darwin"]);
+        // The host's architecture, whichever it is: not only the two with a
+        // Forge backend.
+        for host in ["i686-unknown-linux-gnu", "armv7-unknown-linux-gnueabihf", "powerpc64le-unknown-linux-gnu"] {
+            let arch = host.split('-').next().unwrap();
+            assert_eq!(on(host, &["linux"]).unwrap(), [format!("{arch}-unknown-linux-musl")], "{host}");
+            assert_eq!(on(host, &["macos"]).unwrap(), [format!("{arch}-apple-darwin")], "{host}");
+        }
     }
 
     #[test]
