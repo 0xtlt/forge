@@ -2143,12 +2143,26 @@ impl<'a> Lower<'a> {
         let abi = classify(&f.sig, &[], self.platform)?;
         let entry = f.entry_block().unwrap();
         let params = f.block_params(entry);
+        let mismatch = || CodegenError::Invalid("entry block params do not match the signature".into());
         let mut pi = 0;
         for loc in abi.args.iter().copied() {
             let (slots, n): ([(ArgLoc, Value); 2], usize) = match loc {
-                ArgLoc::RegPair(a, b) => ([(ArgLoc::Reg(a), params[pi]), (ArgLoc::Reg(b), params[pi + 1])], 2),
-                ArgLoc::StackPair(off) => ([(ArgLoc::Stack(off), params[pi]), (ArgLoc::Stack(off + 8), params[pi + 1])], 2),
-                l => ([(l, params[pi]), (l, params[pi])], 1),
+                ArgLoc::RegPair(a, b) => {
+                    let [Some(&lo), Some(&hi)] = [params.get(pi), params.get(pi + 1)] else {
+                        return Err(mismatch());
+                    };
+                    ([(ArgLoc::Reg(a), lo), (ArgLoc::Reg(b), hi)], 2)
+                }
+                ArgLoc::StackPair(off) => {
+                    let [Some(&lo), Some(&hi)] = [params.get(pi), params.get(pi + 1)] else {
+                        return Err(mismatch());
+                    };
+                    ([(ArgLoc::Stack(off), lo), (ArgLoc::Stack(off + 8), hi)], 2)
+                }
+                l => {
+                    let Some(&p) = params.get(pi) else { return Err(mismatch()) };
+                    ([(l, p), (l, p)], 1)
+                }
             };
             pi += n;
             for &(l, p) in &slots[..n] {
@@ -2171,7 +2185,7 @@ impl<'a> Lower<'a> {
             }
         }
         if pi != params.len() {
-            return Err(CodegenError::Invalid("entry block params do not match the signature".into()));
+            return Err(mismatch());
         }
         Ok(())
     }
