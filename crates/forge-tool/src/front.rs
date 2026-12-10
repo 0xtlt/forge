@@ -621,13 +621,9 @@ pub(crate) fn project_target_dir(cwd: &Path) -> PathBuf {
 /// crates as cold and restores them from the shared store.
 pub(crate) const SEEDED_MARKER: &str = ".forge-seeded";
 
-/// Profile directories under `target` for `profile` and target `triples`.
-fn profile_dirs(target: &Path, profile: &str, triples: &[String]) -> Option<Vec<PathBuf>> {
-    let name = match profile {
-        "dev" | "test" => "debug",
-        "bench" => "release",
-        name => name,
-    };
+/// Profile directories under `target` for the profile directory `name`
+/// (already resolved through `profile_dir_name`) and target `triples`.
+fn profile_dirs(target: &Path, name: &str, triples: &[String]) -> Option<Vec<PathBuf>> {
     // Cargo prepares the host's directory too when it builds for a target.
     if triples.is_empty() {
         return Some(vec![target.join(name)]);
@@ -650,14 +646,23 @@ fn dirs_are_cold(dirs: &[PathBuf]) -> bool {
 fn target_profile_dirs(parsed: &CargoArgs, cwd: &Path, root: &Path) -> Option<Vec<PathBuf>> {
     let var = |name: &str| std::env::var_os(name).filter(|v| !v.is_empty());
     if var("CARGO_BUILD_BUILD_DIR").is_some()
-        || parsed.config_args.overrides.iter().any(|o| o.contains("-dir") || Path::new(o).is_file())
-        || cargo_config_mentions_from(cwd, &["target-dir", "build-dir"])
+        || std::env::vars_os().any(|(k, v)| {
+            !v.is_empty() && k.to_str().is_some_and(|s| s.starts_with("CARGO_PROFILE_") && s.ends_with("_DIR_NAME"))
+        })
+        || parsed.config_args.overrides.iter().any(|o| o.contains("-dir") || o.contains("dir-name") || Path::new(o).is_file())
+        || cargo_config_mentions_from(cwd, &["target-dir", "build-dir", "dir-name"])
     {
         return None;
     }
     let env = var("CARGO_TARGET_DIR").or_else(|| var("CARGO_BUILD_TARGET_DIR")).map(PathBuf::from);
     let target = target_dir_arg(&parsed.cargo).or(env).map_or_else(|| root.join("target"), |dir| cwd.join(dir));
-    profile_dirs(&target, &parsed.profile, &parsed.targets)
+    let manifest = read_manifest(root);
+    let effective_profile = match (parsed.subcommand.as_deref(), parsed.profile.as_str()) {
+        (Some("test" | "t"), "dev") => "test",
+        _ => parsed.profile.as_str(),
+    };
+    let name = profile_dir_name(manifest.as_ref(), effective_profile);
+    profile_dirs(&target, name, &parsed.targets)
 }
 
 /// Is this the first build of its profile in a target directory cargo has
@@ -7055,19 +7060,60 @@ mod tests {
         let is_cold = |profile: &str, triples: &[String]| {
             profile_dirs(&target, profile, triples).is_some_and(|dirs| dirs_are_cold(&dirs))
         };
-        assert!(is_cold("dev", &[]) && is_cold("release", &[]));
+        assert!(is_cold("debug", &[]) && is_cold("release", &[]));
         fs::create_dir_all(target.join("debug")).unwrap();
-        assert!(!is_cold("dev", &[]) && !is_cold("test", &[]) && is_cold("release", &[]));
+        assert!(!is_cold("debug", &[]) && is_cold("release", &[]));
         fs::write(target.join("debug").join(SEEDED_MARKER), b"").unwrap();
-        assert!(is_cold("dev", &[]));
+        assert!(is_cold("debug", &[]));
         fs::remove_file(target.join("debug").join(SEEDED_MARKER)).unwrap();
-        assert!(is_cold("dev", &triple));
+        assert!(is_cold("debug", &triple));
         fs::create_dir_all(target.join("aarch64-apple-darwin/debug")).unwrap();
-        assert!(!is_cold("dev", &triple));
+        assert!(!is_cold("debug", &triple));
         let args = |s: &str| s.split_whitespace().map(str::to_string).collect::<Vec<_>>();
         assert_eq!(target_dir_arg(&args("build --target-dir a")), Some("a".into()));
         assert_eq!(target_dir_arg(&args("run --target-dir=b -- --target-dir c")), Some("b".into()));
         assert_eq!(target_dir_arg(&args("build")), None);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn cold_targets_honor_profile_dir_name() {
+        let dir = store::test_dir("cold-dir-name");
+        let root = dir.join("ws");
+        fs::create_dir_all(root.join("crates/a/src")).unwrap();
+        fs::write(
+            root.join("Cargo.toml"),
+            "[workspace]\nmembers = [\"crates/a\"]\n\n[profile.dev]\ndir-name = \"custom-dev\"\n",
+        )
+        .unwrap();
+        fs::write(root.join("crates/a/Cargo.toml"), "[package]\nname = \"a\"\n").unwrap();
+        // An explicit --target-dir keeps the test independent of
+        // CARGO_TARGET_DIR in the environment running it.
+        let target = root.join("cargo-target");
+        let parsed = parse("build --target-dir cargo-target");
+        // `[profile.dev] dir-name` moves what Cargo writes: a warm
+        // `target/debug` says nothing about it.
+        fs::create_dir_all(target.join("debug/deps")).unwrap();
+        assert!(cold_target(&parsed, &root, &root));
+        assert!(seeded_markers_to_clear(&parsed, &root, &root).is_empty());
+        // The seeded marker is looked for, and cleared, in Cargo's directory.
+        let marker = target.join("custom-dev").join(SEEDED_MARKER);
+        fs::create_dir_all(marker.parent().unwrap()).unwrap();
+        fs::write(&marker, b"").unwrap();
+        assert!(cold_target(&parsed, &root, &root));
+        assert_eq!(seeded_markers_to_clear(&parsed, &root, &root), vec![marker.clone()]);
+        // Real artifacts there make it warm.
+        fs::remove_file(&marker).unwrap();
+        fs::create_dir_all(target.join("custom-dev/deps")).unwrap();
+        assert!(!cold_target(&parsed, &root, &root));
+        // `cargo test` builds the `test` profile, whose dir-name may differ.
+        fs::write(
+            root.join("Cargo.toml"),
+            "[workspace]\nmembers = [\"crates/a\"]\n\n[profile.test]\ndir-name = \"custom-test\"\n",
+        )
+        .unwrap();
+        let test = parse("test --target-dir cargo-target");
+        assert_eq!(target_profile_dirs(&test, &root, &root), Some(vec![target.join("custom-test")]));
         fs::remove_dir_all(dir).unwrap();
     }
 
