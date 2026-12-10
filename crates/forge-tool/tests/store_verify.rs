@@ -153,3 +153,65 @@ fn status_and_path_reject_extra_arguments() {
     }
     fs::remove_dir_all(home).unwrap();
 }
+
+#[test]
+fn cli_gc_status_and_verify_handle_compressed_cold_blobs() {
+    use std::time::{Duration, SystemTime};
+
+    /// BLAKE3 of 65,536 zero bytes.
+    const ZERO_64K_DIGEST: &str = "3bdeaf8f8e98780b318106aafdc3ca257f73df123d97b69112b26044c91a7d56";
+
+    let home = std::env::temp_dir().join(format!("forge-store-verify-{}-cold-zst", std::process::id()));
+    let _ = fs::remove_dir_all(&home);
+    let v2 = home.join("store/v2");
+
+    let blob = v2.join("blobs").join(&ZERO_64K_DIGEST[..2]).join(ZERO_64K_DIGEST);
+    fs::create_dir_all(blob.parent().unwrap()).unwrap();
+    fs::write(&blob, vec![0u8; 65536]).unwrap();
+    let stderr_blob = v2.join("blobs").join(&DIGEST[..2]).join(DIGEST);
+    fs::create_dir_all(stderr_blob.parent().unwrap()).unwrap();
+    fs::write(&stderr_blob, b"hello").unwrap();
+
+    let k1 = "1".repeat(64);
+    let k2 = "2".repeat(64);
+    let unit_dir = v2.join("units/11").join(&k1);
+    fs::create_dir_all(&unit_dir).unwrap();
+    let manifest_path = unit_dir.join(&k2);
+    let manifest = format!(
+        "forge-manifest\t2\ncrate\tx\ncreated\t0\nms\t1\nout\t{ZERO_64K_DIGEST}\t65536\t0\tlibx.rlib\nstderr\t{DIGEST}\nstdout\t\nend\n"
+    );
+    fs::write(&manifest_path, manifest).unwrap();
+
+    // Age manifest and blob past 24h cold threshold (within 30-day gc window).
+    let cold = SystemTime::now() - Duration::from_secs(48 * 3600);
+    fs::File::options().write(true).open(&blob).unwrap().set_modified(cold).unwrap();
+    fs::File::options().write(true).open(&manifest_path).unwrap().set_modified(cold).unwrap();
+
+    let pre = forge(&home, &["verify"]);
+    assert!(pre.status.success(), "pre-gc verify failed: {}", text(&pre));
+
+    let gc = forge(&home, &["gc"]);
+    assert!(gc.status.success(), "gc failed: {}", text(&gc));
+    assert!(text(&gc).contains("compressed 1 cold files"), "{}", text(&gc));
+    let zst = v2.join("blobs").join(&ZERO_64K_DIGEST[..2]).join(format!("{ZERO_64K_DIGEST}.zst"));
+    assert!(!blob.exists() && zst.is_file());
+
+    let st = forge(&home, &["status"]);
+    assert!(st.status.success(), "status failed: {}", text(&st));
+    assert!(text(&st).contains("1 compressed"), "{}", text(&st));
+
+    let ok = forge(&home, &["verify"]);
+    assert!(ok.status.success(), "verify after gc failed: {}", text(&ok));
+    assert!(text(&ok).contains("2 files verified, 0 damaged; 1 units verified, 0 damaged"), "{}", text(&ok));
+
+    // Corrupting `.zst` is detected and quarantined along with its unit manifest.
+    let mut corrupt = fs::read(&zst).unwrap();
+    corrupt[0] ^= 0xff;
+    fs::write(&zst, &corrupt).unwrap();
+    let bad = forge(&home, &["verify"]);
+    assert_eq!(bad.status.code(), Some(1), "{}", text(&bad));
+    assert!(!zst.exists(), "corrupt .zst must be quarantined");
+    assert!(text(&bad).contains("2 quarantined"), "{}", text(&bad));
+
+    fs::remove_dir_all(home).unwrap();
+}
