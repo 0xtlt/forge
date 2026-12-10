@@ -88,6 +88,11 @@ impl<'a> Lower<'a> {
                 self.vunary(op, shape, rd, rn)?;
             }
             InstData::VBinary { op, shape, args } => {
+                if let Some((x, bits)) = self.byte_rotate(inst, op, shape, args) {
+                    let rn = self.reg(x);
+                    self.emit(MInst::VAluPoolV { op: sse::PSHUFB, rd, rn, bits, wide: shape.wide() });
+                    return Ok(());
+                }
                 if shape.wide() {
                     // Fuse `vaddpd/vsubpd(unpcklpd_256(a, b), unpckhpd_256(a, b))` -> `vhaddpd/vhsubpd(a, b)`
                     // (emitted by stdarch `_mm256_hadd_pd` / `_mm256_hsub_pd`).
@@ -426,6 +431,47 @@ impl<'a> Lower<'a> {
             _ => return unsupported("vector instruction"),
         }
         Ok(())
+    }
+
+    /// A rotation of every lane by whole bytes is one `pshufb` (BLAKE3's
+    /// `rot16` and `rot8`): the shifts of `(x << k) | (x >> (bits - k))`,
+    /// also joined by `^` or `+` (their bits are apart). Fuses the shifts
+    /// and returns `x` with the shuffle control of a 128-bit lane. A
+    /// 256-bit rotation needs AVX2.
+    fn byte_rotate(&mut self, inst: Inst, op: BinaryOp, shape: VecShape, args: [Value; 2]) -> Option<(Value, [u64; 2])> {
+        let f = self.f;
+        if !matches!(op, BinaryOp::Bor | BinaryOp::Bxor | BinaryOp::Iadd) || (shape.wide() && !self.c.avx2) {
+            return None;
+        }
+        let (d0, d1) = (self.fusable(args[0], inst)?, self.fusable(args[1], inst)?);
+        let (InstData::VBinary { op: o0, shape: lanes, args: a0 }, InstData::VBinary { op: o1, shape: s1, args: a1 }) = (*f.inst(d0), *f.inst(d1)) else {
+            return None;
+        };
+        let (shl, shr) = match (o0, o1) {
+            (BinaryOp::Ishl, BinaryOp::Ushr) => (a0, a1),
+            (BinaryOp::Ushr, BinaryOp::Ishl) => (a1, a0),
+            _ => return None,
+        };
+        if d0 == d1 || lanes != s1 || lanes.wide() != shape.wide() || lanes.is_float() || f.resolve(shl[0]) != f.resolve(shr[0]) {
+            return None;
+        }
+        let count = |v: Value| if lanes.wide() { self.splat_const_256(v, lanes) } else { self.splat_const(v, lanes) };
+        let (left, right) = (count(shl[1])?, count(shr[1])?);
+        if left == 0 || right == 0 || left % 8 != 0 || left + right != u64::from(lanes.lane_bits()) {
+            return None;
+        }
+        self.fuse(d0);
+        self.fuse(d1);
+        self.consume(shl[1]);
+        self.consume(shr[0]);
+        self.consume(shr[1]);
+        // Byte `i` of a lane comes from byte `i - left / 8` of it.
+        let (lane, by) = ((lanes.lane_bits() / 8) as usize, (left / 8) as usize);
+        let mut m = [0u8; 16];
+        for (i, b) in m.iter_mut().enumerate() {
+            *b = (i - i % lane + (i % lane + lane - by) % lane) as u8;
+        }
+        Some((shl[0], [u64::from_le_bytes(m[..8].try_into().unwrap()), u64::from_le_bytes(m[8..].try_into().unwrap())]))
     }
 
     fn widens_low_dwords(&self, args: [Value; 2], idx: [u8; 16]) -> bool {

@@ -1521,6 +1521,7 @@ fn is_pure_def(mi: &MInst) -> bool {
         | MInst::VAlu { .. }
         | MInst::VAluImm { .. }
         | MInst::VAluPool { .. }
+        | MInst::VAluPoolV { .. }
         | MInst::VUn { .. }
         | MInst::VUnImm { .. }
         | MInst::VShiftImm { .. }
@@ -3285,6 +3286,7 @@ fn inst_uses_ymm(mi: &MInst, ymm: bool) -> bool {
         | MInst::VexMovmsk256 { .. }
         | MInst::VexPtest256 { .. }
         | MInst::VexBlendv { wide: true, .. }
+        | MInst::VAluPoolV { wide: true, .. }
         | MInst::VTest { wide: true, .. }
         | MInst::VexBroadcastMem { wide: true, .. }
         | MInst::VexMaskLoad { wide: true, .. }
@@ -5311,6 +5313,21 @@ impl Emitter<'_> {
                     self.sse_pool3(op, h(rd), h(rn), u128::from(bits), u32::from(size));
                 } else {
                     self.two_addr_x(h(rd), h(rn), false, |me, d| me.sse_pool(op, d, u128::from(bits), u32::from(size)));
+                }
+            }
+            MInst::VAluPoolV { op, rd, rn, bits, wide } => {
+                let lo = u128::from(bits[0]) | u128::from(bits[1]) << 64;
+                if wide {
+                    let (map, pp, w, opc) = op.to_vex().expect("VAluPoolV op has VEX map");
+                    let idx = intern_literal256(self.pool, lo, lo, 32);
+                    let at = enc::vex_rm(self.code, map, pp, w, true, opc, h(rd), h(rn), Mem::rip());
+                    self.pool_fix.push((at as u32, idx));
+                } else if self.frame.avx && vex128_kind(op) == Some(Vex128Kind::V3) {
+                    self.sse_pool3(op, h(rd), h(rn), lo, 16);
+                } else {
+                    // The legacy encoding faults on an unaligned operand: a
+                    // 16-byte literal is 16-byte aligned (`append_literals`).
+                    self.two_addr_x(h(rd), h(rn), false, |me, d| me.sse_pool(op, d, lo, 16));
                 }
             }
             MInst::VUn { op, rd, rn } => {

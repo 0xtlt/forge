@@ -849,7 +849,7 @@ pub(crate) fn vunary_shape(op: UnaryOp, from: Type, to: Type) -> Option<VecShape
 
 /// Where an address comes from, for the elision of an overlap check.
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
-enum Root {
+pub(crate) enum Root {
     /// Not reached yet (optimistic).
     Top,
     /// Nothing it is computed from is a `noalias` param.
@@ -860,7 +860,7 @@ enum Root {
 }
 
 impl Root {
-    fn proven(self) -> bool {
+    pub(crate) fn proven(self) -> bool {
         matches!(self, Root::Plain | Root::Param(_))
     }
 
@@ -881,7 +881,7 @@ impl Root {
 /// `Param(i)`, the root in `AliasInfo` is none, `i` or mixed, never another
 /// param, so its answer can be trusted. `None`: no fixpoint within the
 /// budget.
-fn noalias_roots(f: &Function, cfg: &Cfg) -> Option<Vec<Root>> {
+pub(crate) fn noalias_roots(f: &Function, cfg: &Cfg) -> Option<Vec<Root>> {
     const MAX_ROUNDS: usize = 64;
     let entry = f.entry_block()?;
     let rpo = forge_ir::analysis::reverse_postorder(f, cfg);
@@ -909,8 +909,11 @@ fn noalias_roots(f: &Function, cfg: &Cfg) -> Option<Vec<Root>> {
                     InstData::Binary { op: BinaryOp::Isub, args: [x, y] } => match (get(x), get(y)) {
                         (Root::Top, _) | (_, Root::Top) => Root::Top,
                         (r, Root::Plain) => r,
-                        // A pointer difference: added to one pointer it may
-                        // give one into the other object.
+                        // Two addresses in one param's object are a plain
+                        // distance apart.
+                        (Root::Param(a), Root::Param(b)) if a == b => Root::Plain,
+                        // Any other pointer difference: added to one
+                        // pointer it may give one into the other object.
                         _ => Root::Mixed,
                     },
                     InstData::Select { args: [x, y], .. } => get(x).join(get(y)),
@@ -1020,7 +1023,7 @@ enum AddrAtom {
 /// when both accesses advance by the exact same per-iteration byte stride
 /// (guaranteed in `analyze`, where every classified access has unit element
 /// stride `±w/8` and `rev.contains(&s) == rev.contains(&a)`).
-fn const_addr_diff(
+pub(crate) fn const_addr_diff(
     f: &Function,
     addr_s: Value,
     off_s: i32,
