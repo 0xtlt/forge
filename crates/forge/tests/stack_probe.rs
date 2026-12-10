@@ -265,3 +265,34 @@ int main(void) {
 "#;
     assert_eq!(common::run("stack_probe_guard", BIG_FRAMES_IR, c), "faulted dirty=0\n");
 }
+
+#[test]
+fn over_aligned_zero_slot_realigns_the_frame() {
+    // A zero-sized slot still hands out its address, aligned to the slot.
+    // Nothing else here needs a frame (no call, no callee-saved register),
+    // so the prologue must realign sp for the slot alone.
+    let ir = "func @zst() -> i64 export {\n  ss0 = slot 0 align 65536\nblock0:\n  v0 = stack_addr ss0\n  return v0\n}\n";
+    // 64 KiB is past every probe interval: the alignment gap is walked page
+    // by page (`csel x16, x16, x17, hi` / `cmovbe r11, rsp`).
+    for t in A64 {
+        let w = a64_words(&compile(ir, t));
+        assert!(w.contains(&0x9a91_8210), "{t}: {w:08x?}");
+    }
+    for t in X86 {
+        assert_eq!(count(&compile(ir, t), &[0x4c, 0x0f, 0x46, 0xdc]), 1, "{t}");
+    }
+    // Executed: the address is a multiple of 64 KiB. At entry sp is 8 mod 16
+    // (the return address is pushed), so a prologue that never realigned
+    // cannot return one.
+    require_cc!();
+    let c = r#"
+#include <stdint.h>
+#include <stdio.h>
+int64_t zst(void);
+int main(void) {
+  printf("%d\n", (int)(zst() & 0xffff));
+  return 0;
+}
+"#;
+    assert_eq!(common::run("stack_probe_zst", ir, c), "0\n");
+}

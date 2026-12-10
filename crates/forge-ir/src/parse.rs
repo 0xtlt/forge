@@ -1029,6 +1029,7 @@ fn fix_inferred_types(f: &mut Function) {
             let want = match f.insts[i] {
                 InstData::Binary { args, .. } | InstData::Overflow { args, .. } => f.value_type(args[0]),
                 InstData::Select { args, .. } => f.value_type(args[0]),
+                InstData::VSelect { args } => f.value_type(args[0]),
                 _ => continue,
             };
             let r = f.first_result(inst);
@@ -1095,10 +1096,11 @@ fn parse_inst<'a>(p: &mut P<'a>, f: &mut Function, cx: &mut FnCtx<'a>, decls: &M
             let l = p.int()?;
             if !(0..i128::from(shape.lanes())).contains(&l) { p.err("lane index out of range") } else { Ok(l as u8) }
         };
+        let vty = shape.vec_type();
         let inst = match base {
             "splat" => {
                 let arg = val!();
-                f.make_inst(InstData::Splat { shape, arg }, &[Type::V128])
+                f.make_inst(InstData::Splat { shape, arg }, &[vty])
             }
             "vbitmask" => {
                 let arg = val!();
@@ -1116,7 +1118,7 @@ fn parse_inst<'a>(p: &mut P<'a>, f: &mut Function, cx: &mut FnCtx<'a>, decls: &M
                 let b = val!();
                 comma!();
                 let lane = lane_u8(p)?;
-                f.make_inst(InstData::InsertLane { shape, lane, args: [a, b] }, &[Type::V128])
+                f.make_inst(InstData::InsertLane { shape, lane, args: [a, b] }, &[vty])
             }
             "vicmp" | "vfcmp" => {
                 let s = p.ident()?;
@@ -1130,7 +1132,7 @@ fn parse_inst<'a>(p: &mut P<'a>, f: &mut Function, cx: &mut FnCtx<'a>, decls: &M
                     let cc = FloatCC::ALL.iter().copied().find(|c| c.name() == s).map_or_else(|| p.err("bad floatcc"), Ok)?;
                     InstData::VFcmp { cc, shape, args: [a, b] }
                 };
-                f.make_inst(data, &[Type::V128])
+                f.make_inst(data, &[vty])
             }
             _ => {
                 if let Some(&op) = base.strip_prefix("vreduce_").and_then(|n| BinaryOp::ALL.iter().find(|o| o.name() == n)) {
@@ -1138,12 +1140,12 @@ fn parse_inst<'a>(p: &mut P<'a>, f: &mut Function, cx: &mut FnCtx<'a>, decls: &M
                     f.make_inst(InstData::VReduce { op, shape, arg }, &[shape.lane_ty()])
                 } else if let Some(&op) = base.strip_prefix('v').and_then(|n| UnaryOp::ALL.iter().find(|o| o.name() == n)) {
                     let arg = val!();
-                    f.make_inst(InstData::VUnary { op, shape, arg }, &[Type::V128])
+                    f.make_inst(InstData::VUnary { op, shape, arg }, &[vty])
                 } else if let Some(&op) = base.strip_prefix('v').and_then(|n| BinaryOp::ALL.iter().find(|o| o.name() == n)) {
                     let a = val!();
                     comma!();
                     let b = val!();
-                    f.make_inst(InstData::VBinary { op, shape, args: [a, b] }, &[Type::V128])
+                    f.make_inst(InstData::VBinary { op, shape, args: [a, b] }, &[vty])
                 } else {
                     return p.err(format!("unknown vector instruction {opname}"));
                 }
@@ -1164,7 +1166,23 @@ fn parse_inst<'a>(p: &mut P<'a>, f: &mut Function, cx: &mut FnCtx<'a>, decls: &M
             let a = val!();
             comma!();
             let b = val!();
-            return Ok(f.make_inst(InstData::VSelect { args: [m, a, b] }, &[Type::V128]));
+            let ty = f.value_type(m);
+            return Ok(f.make_inst(InstData::VSelect { args: [m, a, b] }, &[ty]));
+        }
+        "vconcat" => {
+            let lo = val!();
+            comma!();
+            let hi = val!();
+            return Ok(f.make_inst(InstData::VConcat { args: [lo, hi] }, &[Type::V256]));
+        }
+        "vhalf" => {
+            let hi = match suffix {
+                Some("lo") => false,
+                Some("hi") => true,
+                _ => return p.err(format!("{opname}: expected vhalf.lo or vhalf.hi")),
+            };
+            let arg = val!();
+            return Ok(f.make_inst(InstData::VHalf { hi, arg }, &[Type::V128]));
         }
         "shuffle" => {
             let a = val!();

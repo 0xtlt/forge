@@ -851,6 +851,9 @@ mod tests {
         let root = store::test_dir("self-update-lock");
         let (stage, dest) = (root.join("stage"), root.join("dest"));
         fs::create_dir_all(&stage).unwrap();
+        // PrivateDir rejects a group-writable staging parent, whatever the umask.
+        #[cfg(unix)]
+        fs::set_permissions(&stage, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
         fs::create_dir_all(&dest).unwrap();
         let file = dest.join("forge");
         fs::write(&file, "old").unwrap();

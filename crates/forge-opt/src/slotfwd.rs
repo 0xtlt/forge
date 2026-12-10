@@ -264,12 +264,13 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
     let mut dom: Option<std::rc::Rc<crate::util::Analyses>> = None;
     let mut changed = false;
     let mut alias_bloom = 0u64;
+    let mut entry_zero_i64: Option<(Inst, Value)> = None;
     for sl in &sc.slots[..f.slots.len()] {
         if sl.bad || sl.loads.is_empty() {
             continue;
         }
         for load in &sl.loads {
-            // Offsets are i64 and sizes at most 16 bytes: the ranges are
+            // Offsets are i64 and sizes at most 32 bytes: the ranges are
             // compared exactly in i128 so that an offset near i64::MAX
             // neither overflows nor wraps.
             let lsize = i128::from(load.size);
@@ -279,6 +280,9 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
             let ty = f.value_type(load.value);
             let replacement = match writers.next() {
                 Some(store) => {
+                    if load.size > 16 {
+                        continue;
+                    }
                     let sstart = i128::from(store.offset);
                     if sstart > lstart || lend > sstart + i128::from(store.size) || writers.next().is_some() {
                         continue;
@@ -300,6 +304,10 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
                 }
                 // Unwritten bytes, including padding, can be replaced with zero.
                 None if ty == Type::V128 => Some(vconst_data(0)),
+                None if ty == Type::V256 => {
+                    let (_, z64) = *entry_zero_i64.get_or_insert_with(|| make1(f, InstData::Iconst { ty: Type::I64, imm: 0 }, Type::I64));
+                    Some(InstData::Splat { shape: VecShape::I64x4, arg: z64 })
+                }
                 None => const_data(ty, 0),
             };
             let Some(data) = replacement else { continue };
@@ -309,6 +317,11 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
             alias_bloom |= 1u64 << (load.value.0 & 63);
             changed = true;
         }
+    }
+    if let Some((zi, _)) = entry_zero_i64
+        && let Some(entry) = f.entry_block()
+    {
+        f.blocks[entry.index()].insts.insert(0, zi);
     }
     if sc.slots.capacity() > 512 {
         sc.slots = Vec::new();

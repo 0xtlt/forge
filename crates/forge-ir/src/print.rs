@@ -495,6 +495,8 @@ pub fn write_inst(out: &mut String, f: &Function, decls: Option<&ModuleDecls>, i
         }
         InstData::VBitmask { shape, arg } => write!(out, "vbitmask.{shape} {}", r(arg)),
         InstData::VReduce { op, shape, arg } => write!(out, "vreduce_{}.{shape} {}", op.name(), r(arg)),
+        InstData::VConcat { args } => write!(out, "vconcat {}, {}", r(args[0]), r(args[1])),
+        InstData::VHalf { hi, arg } => write!(out, "vhalf.{} {}", if hi { "hi" } else { "lo" }, r(arg)),
         InstData::Jump { ref dest } => {
             out.push_str("jump ");
             write_bc(out, f, dest)

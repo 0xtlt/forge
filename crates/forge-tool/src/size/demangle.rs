@@ -630,7 +630,11 @@ impl V0<'_> {
             let name = self.undisambiguated_ident()?;
             self.out.push_str(&name);
             self.out.push_str(" = ");
-            self.ty()?;
+            if self.eat(b'K') {
+                self.konst()?;
+            } else {
+                self.ty()?;
+            }
         }
         if !first {
             self.out.push('>');
@@ -746,6 +750,8 @@ mod tests {
         // Each bound lifetime gets its own name (`'a` outermost; De Bruijn index 1,
         // the innermost, gets the last letter).
         check("_RINvC1a1fFG0_RL0_hRL1_hEuE", "a::f::<for<'a, 'b> fn(&'b u8, &'a u8)>", Some("a"));
+        // A dyn trait's associated const binding: `dyn ab::Trait<N = 0>`.
+        check("_RINvC1a1fDNtC2ab5Traitp1NKj0_EL_E", "a::f::<dyn ab::Trait<N = 0>>", Some("a"));
         // A truncated symbol stays mangled.
         check("_RNvCs1234_7mycra", "_RNvCs1234_7mycra", None);
         // A length that overflows stays mangled.

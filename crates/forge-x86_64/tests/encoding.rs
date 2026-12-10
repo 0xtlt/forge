@@ -570,6 +570,16 @@ fn cases() -> Vec<Case> {
     t.c(un(UnOp::Bswap, Q, rdi, rdi), "bswap rdi");
     t.c(un(UnOp::Bswap, L, r15, r15), "bswap r15d");
     t.c(un(UnOp::Bswap, L, rax, r10), "mov eax, r10d; bswap eax");
+    // 8-bit neg/not use their own opcode (F6 /n); a word needs the 0x66 prefix.
+    t.c(un(UnOp::Neg, B, rax, rax), "neg al");
+    t.c(un(UnOp::Neg, B, r9, r9), "neg r9b");
+    t.c(un(UnOp::Neg, B, rsi, rdi), "mov esi, edi; neg sil");
+    t.c(un(UnOp::Not, B, rbx, rdi), "mov ebx, edi; not bl");
+    t.c(un(UnOp::Not, B, r8, r8), "not r8b");
+    t.c(un(UnOp::Neg, W, rax, rax), "neg ax");
+    t.c(un(UnOp::Neg, W, r10, rcx), "mov r10d, ecx; neg r10w");
+    t.c(un(UnOp::Not, W, rdx, rsi), "mov edx, esi; not dx");
+    t.c(un(UnOp::Not, W, r12, r12), "not r12w");
 
     let sh = |op, sz, rd, rn| MInst::Shift { op, sz, rd, rn };
     t.c(sh(ShOp::Shl, Q, rax, rax), "shl rax, cl");

@@ -898,15 +898,14 @@ static DEFAULT_PARTITION: std::sync::OnceLock<PartitionFn> = std::sync::OnceLock
 
 /// rustc's partitioning, except for a library that writes its module for
 /// the whole-program mode (see `lto`) while rustc will not link its CGUs
-/// into one (`-C linker-plugin-lto`, what cargo passes the dependencies of
-/// a `lto = true` profile): its CGUs become one, so that the module holds
-/// the whole crate (and is optimized as one, as without the flag).
+/// into one (`-C linker-plugin-lto`, or `Lto::No` such as `-C opt-level=0`):
+/// its CGUs become one, so that the module holds the whole crate.
 fn partition_mono_items(tcx: TyCtxt<'_>, (): ()) -> rustc_middle::mono::MonoItemPartitions<'_> {
     use rustc_middle::mono::{CodegenUnit, MonoItemPartitions};
     let parts = DEFAULT_PARTITION.get().expect("rustc's partitioning")(tcx, ());
     let sess = tcx.sess;
     if parts.codegen_units.len() <= 1
-        || !sess.opts.cg.linker_plugin_lto.enabled()
+        || !(sess.opts.cg.linker_plugin_lto.enabled() || sess.lto() == rustc_session::config::Lto::No)
         || !matches!(driver::lto_role(tcx), lto::Role::Write(_))
     {
         return parts;
@@ -1504,5 +1503,228 @@ fn main() {{
         assert!(out.status.success(), "asm_may_unwind_cgu compile failed:\n{}", String::from_utf8_lossy(&out.stderr));
         let run = std::process::Command::new(&cgu_bin).output().unwrap();
         assert!(run.status.success(), "asm_may_unwind_cgu run failed:\n{}", String::from_utf8_lossy(&run.stderr));
+    }
+
+    #[test]
+    fn thin_lto_inlines_from_unoptimized_default_bitcode_rlib() {
+        let Some(plugin) = find_plugin_for_tests() else {
+            return;
+        };
+        let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+        let dir = test_temp_dir("thin-lto-o0-rlib");
+        let aux_rs = dir.0.join("aux_dep.rs");
+        let main_rs = dir.0.join("main.rs");
+        std::fs::write(&aux_rs, "pub fn bar() -> u32 { 3 }\n").unwrap();
+        std::fs::write(
+            &main_rs,
+            r#"
+#![allow(function_casts_as_integer)]
+extern crate aux_dep as bar;
+
+pub fn foo() -> u32 {
+    bar::bar()
+}
+
+fn main() {
+    assert_eq!(foo(), 3);
+    assert_eq!(bar::bar(), 3);
+    unsafe {
+        let f = foo as usize as *const u8;
+        let b = bar::bar as usize as *const u8;
+        assert_eq!(*f, *b);
+    }
+}
+"#,
+        )
+        .unwrap();
+
+        let clean_rustc = || {
+            let mut cmd = std::process::Command::new(&rustc);
+            cmd.env_remove("CARGO_CRATE_NAME")
+                .env_remove("FORGE_LTO")
+                .env_remove("RUSTFLAGS")
+                .arg(format!("-Zcodegen-backend={}", plugin.display()));
+            cmd
+        };
+
+        // 1. Default standalone `rustc --crate-type=rlib` (O0, default embed-bitcode=yes)
+        //    emits a `.forge-lto` sidecar so downstream `-O -C lto=thin` inlines across crates.
+        let out = clean_rustc()
+            .args(["--crate-type=rlib", "--crate-name=aux_dep", "-Cprefer-dynamic=no"])
+            .arg(&aux_rs)
+            .arg("--out-dir")
+            .arg(&dir.0)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "aux compile failed:\n{}", String::from_utf8_lossy(&out.stderr));
+        let sidecar = dir.0.join("libaux_dep.forge-lto");
+        assert!(sidecar.is_file(), "expected .forge-lto sidecar for default-bitcode rlib");
+
+        let bin = exe_path(&dir.0, "main");
+        let out = clean_rustc()
+            .args(["-Ccodegen-units=8", "-O", "-Clto=thin", "-Cprefer-dynamic=no"])
+            .arg("-L")
+            .arg(&dir.0)
+            .arg(&main_rs)
+            .arg("-o")
+            .arg(&bin)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "main thin-lto compile failed:\n{}", String::from_utf8_lossy(&out.stderr));
+        let run = std::process::Command::new(&bin).output().unwrap();
+        assert!(run.status.success(), "thin-lto inline check failed:\n{}", String::from_utf8_lossy(&run.stderr));
+
+        // 2. `-C embed-bitcode=no` and `FORGE_LTO=0` still suppress the sidecar.
+        for (tag, extra_arg, env_val) in [
+            ("nobc", Some("-Cembed-bitcode=no"), None),
+            ("lto0", None, Some("0")),
+        ] {
+            let sub = dir.0.join(tag);
+            std::fs::create_dir_all(&sub).unwrap();
+            let mut cmd = clean_rustc();
+            cmd.args(["--crate-type=rlib", "--crate-name=aux_dep", "-Cprefer-dynamic=no"]);
+            if let Some(arg) = extra_arg {
+                cmd.arg(arg);
+            }
+            if let Some(val) = env_val {
+                cmd.env("FORGE_LTO", val);
+            }
+            let out = cmd.arg(&aux_rs).arg("--out-dir").arg(&sub).output().unwrap();
+            assert!(out.status.success(), "{tag} aux compile failed:\n{}", String::from_utf8_lossy(&out.stderr));
+            assert!(!sub.join("libaux_dep.forge-lto").exists(), "{tag} must not emit .forge-lto sidecar");
+        }
+    }
+
+    #[cfg(forge_rustc_1_102)]
+    #[test]
+    fn nightly_simd_and_atomic_e0511_and_ops() {
+        let Some(plugin) = find_plugin_for_tests() else {
+            return;
+        };
+        let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+        if !rustc_is_nightly(&rustc) {
+            return;
+        }
+        let dir = test_temp_dir("simd-atomic-e0511");
+
+        // 1. Invalid SIMD reductions, saturating ops, gather/scatter, masked load/store,
+        //    integer-only ops on floats, and non-integer/non-pointer atomics all emit E0511
+        //    without ICE or IR verifier errors.
+        let bad_rs = dir.0.join("bad_e0511.rs");
+        std::fs::write(
+            &bad_rs,
+            r#"
+#![feature(repr_simd, core_intrinsics)]
+#![allow(warnings)]
+#![crate_type = "rlib"]
+use std::intrinsics::{self, AtomicOrdering::SeqCst};
+use std::intrinsics::simd::*;
+
+#[repr(simd)]
+#[derive(Copy, Clone)]
+pub struct F32x4(pub [f32; 4]);
+
+#[repr(simd)]
+#[derive(Copy, Clone)]
+pub struct I32x4(pub [i32; 4]);
+
+#[repr(simd)]
+#[derive(Copy, Clone)]
+pub struct Ptr4(pub [*mut f32; 4]);
+
+#[derive(Copy, Clone)]
+pub struct Wrapper(i64);
+
+pub unsafe fn check_bad_simd(f: F32x4, i: I32x4, p: Ptr4, ptr: *const u8) {
+    let _: i32 = simd_reduce_add_ordered(f, 0);
+    let _: f32 = simd_reduce_and(f);
+    let _: bool = simd_reduce_all(f);
+    let _ = simd_saturating_add(f, f);
+    let _ = simd_gather(f, i, i);
+    let _ = simd_gather(f, p, f);
+    simd_scatter(f, i, i);
+    simd_masked_store::<_, _, _, { SimdAlign::Element }>(i, ptr, i);
+    let _ = simd_funnel_shl(f, f, f);
+    let _ = simd_and(f, f);
+}
+
+pub unsafe fn check_bad_atomics(b: &mut bool, w: &mut Wrapper, d: &mut &'static dyn Fn()) {
+    let _ = intrinsics::atomic_load::<_, { SeqCst }, false>(b);
+    intrinsics::atomic_store::<_, { SeqCst }, false>(w, *w);
+    let _ = intrinsics::atomic_xchg::<_, { SeqCst }>(d, *d);
+    let _ = intrinsics::atomic_cxchg::<_, { SeqCst }, { SeqCst }>(b, false, true);
+}
+"#,
+        )
+        .unwrap();
+        let out = std::process::Command::new(&rustc)
+            .arg(format!("-Zcodegen-backend={}", plugin.display()))
+            .arg(&bad_rs)
+            .arg("-o")
+            .arg(dir.0.join("libbad_e0511.rlib"))
+            .output()
+            .unwrap();
+        assert!(!out.status.success(), "expected E0511 errors");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let e0511_count = stderr.matches("error[E0511]").count();
+        assert_eq!(e0511_count, 14, "expected 14 E0511 diagnostics, got {e0511_count}:\n{stderr}");
+        assert!(
+            !stderr.contains("panicked at")
+                && !stderr.contains("internal compiler error")
+                && !stderr.contains("verifier error"),
+            "{stderr}"
+        );
+
+        // 2. Runtime correctness of float `simd_rem` and integer `simd_funnel_shl` / `simd_funnel_shr`.
+        let ok_rs = dir.0.join("simd_ops_ok.rs");
+        let ok_bin = exe_path(&dir.0, "simd_ops_ok");
+        std::fs::write(
+            &ok_rs,
+            r#"
+#![feature(repr_simd, core_intrinsics)]
+use std::intrinsics::simd::{simd_funnel_shl, simd_funnel_shr, simd_rem};
+
+#[repr(simd)]
+#[derive(Copy, Clone)]
+struct F32x4([f32; 4]);
+
+#[repr(simd)]
+#[derive(Copy, Clone)]
+struct U32x4([u32; 4]);
+
+fn main() {
+    unsafe {
+        let r: [f32; 4] = std::mem::transmute(simd_rem(
+            F32x4([7.5, -7.5, 10.0, 5.25]),
+            F32x4([2.0, 2.0, 3.0, 2.5]),
+        ));
+        assert_eq!(r, [1.5, -1.5, 1.0, 0.25]);
+
+        let a = U32x4([0x1234_5678, 0xaaaa_0000, 0x0000_0001, 0xdead_beef]);
+        let b = U32x4([0x9abc_def0, 0x0000_5555, 0x8000_0000, 0xcafe_babe]);
+        let sh = U32x4([0, 16, 1, 8]);
+        let shl: [u32; 4] = std::mem::transmute(simd_funnel_shl(a, b, sh));
+        assert_eq!(shl, [0x1234_5678, 0x0000_0000, 0x0000_0003, 0xadbe_efca]);
+        let shr: [u32; 4] = std::mem::transmute(simd_funnel_shr(a, b, sh));
+        assert_eq!(shr, [0x9abc_def0, 0x0000_0000, 0xc000_0000, 0xefca_feba]);
+    }
+}
+"#,
+        )
+        .unwrap();
+        for opt in ["0", "2"] {
+            let out = std::process::Command::new(&rustc)
+                .arg(format!("-Zcodegen-backend={}", plugin.display()))
+                .arg(format!("-Copt-level={opt}"))
+                .arg("-Cprefer-dynamic=no")
+                .arg(&ok_rs)
+                .arg("-o")
+                .arg(&ok_bin)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "simd_ops_ok -O{opt} compile failed:\n{}", String::from_utf8_lossy(&out.stderr));
+            let run = std::process::Command::new(&ok_bin).output().unwrap();
+            assert!(run.status.success(), "simd_ops_ok -O{opt} run failed:\n{}", String::from_utf8_lossy(&run.stderr));
+        }
     }
 }

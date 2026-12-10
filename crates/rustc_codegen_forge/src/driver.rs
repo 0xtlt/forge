@@ -264,6 +264,7 @@ fn compile_options(tcx: TyCtxt<'_>) -> crate::backend::CompileOptions {
         system_alloc: system_alloc(tcx),
         tls: tls_options(tcx),
         static_reloc: tcx.sess.relocation_model() == rustc_target::spec::RelocModel::Static,
+        no_unique_section_names: tcx.sess.opts.unstable_opts.no_unique_section_names,
         pgo: crate::pgo_mode().unwrap_or_default(),
     }
 }
@@ -557,7 +558,7 @@ fn whole_program_key(module: &ForgeModule, name: &str, cache_id: &[u8], lto: &[u
         exports.key_into(&mut k);
     }
     let o = &module.opts;
-    k.field(format!("{:?}", (&o.triple, level_number(o.opt_level), o.verify, o.function_sections, &o.import_redirects, &o.system_alloc, o.inline_policy, o.tls, o.static_reloc)).as_bytes());
+    k.field(format!("{:?}", (&o.triple, level_number(o.opt_level), o.verify, o.function_sections, &o.import_redirects, &o.system_alloc, o.inline_policy, o.tls, o.static_reloc, o.no_unique_section_names)).as_bytes());
     crate::lto::key_pgo_into(&o.pgo, &mut k);
     for list in [&module.crate_private, &module.lto_private, &module.asm_syms] {
         k.field(&(list.len() as u64).to_le_bytes());
@@ -794,8 +795,10 @@ fn whole_program(module: &mut ForgeModule, name: &str, cache: &mut Option<(PathB
             for mut l in loaded {
                 // Each crate keeps its own optimization level and size policy
                 // (e.g. the Forge-built std at O2, or dependency crates built
-                // with `opt-level = "s"` / `"z"`).
-                let cap_level = l.level < level;
+                // with `opt-level = "s"` / `"z"`). Unoptimized bitcode rlibs
+                // (`l.level == 0`) stay uncapped so the LTO link optimizes them
+                // at the root crate's level.
+                let cap_level = l.level > 0 && l.level < level;
                 let set_size = l.opt_size > root_size;
                 if cap_level || set_size {
                     for b in l.module.bodies.iter_mut().flatten() {

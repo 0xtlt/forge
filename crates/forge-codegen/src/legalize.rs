@@ -905,12 +905,14 @@ impl Legalizer<'_> {
             | InstData::ExtractLane { arg, .. }
             | InstData::VUnary { arg, .. }
             | InstData::VReduce { arg, .. }
-            | InstData::VBitmask { arg, .. } => m(arg),
+            | InstData::VBitmask { arg, .. }
+            | InstData::VHalf { arg, .. } => m(arg),
             InstData::InsertLane { args, .. }
             | InstData::VBinary { args, .. }
             | InstData::VIcmp { args, .. }
             | InstData::VFcmp { args, .. }
-            | InstData::Shuffle { args, .. } => args.iter_mut().for_each(m),
+            | InstData::Shuffle { args, .. }
+            | InstData::VConcat { args } => args.iter_mut().for_each(m),
             InstData::VSelect { args } => args.iter_mut().for_each(m),
             _ => return Err(format!("internal: unexpected {}", d.opcode_name())),
         }

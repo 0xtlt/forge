@@ -495,3 +495,175 @@ block0(x: i64, n: i64):
         "expected O1 late inlining to cap wide_driver near O1_MAX_CALLER_SIZE (8_000), got {inst_count} insts"
     );
 }
+
+#[test]
+fn v256_interp_and_opt_differential() {
+    use forge_interp::Val;
+    use forge_ir::parse::parse_module;
+
+    let src = r#"
+data @ro_v256 local rodata align 32 = "\01\02\03\04\05\06\07\08\09\0a\0b\0c\0d\0e\0f\10\11\12\13\14\15\16\17\18\19\1a\1b\1c\1d\1e\1f\20"
+
+func @helper_v256(v256, v256) -> v256 local inlinehint {
+block0(a: v256, b: v256):
+  lo_a = vhalf.lo a
+  hi_a = vhalf.hi a
+  swapped = vconcat hi_a, lo_a
+  s = viadd.i32x8 swapped, b
+  return s
+}
+
+func @sroa_whole_v256(v256, i64) -> v256 export {
+  ss0 = slot 32 align 32
+  ss1 = slot 32 align 32
+block0(v0: v256, n: i64):
+  p0 = stack_addr ss0
+  p1 = stack_addr ss1
+  store v0, p0
+  len = iconst.i64 32
+  memcpy p1, p0, len
+  loaded = load.v256 p1
+  c = iconst.i64 0
+  k = icmp sgt n, c
+  brif k, block1(loaded), block2(v0)
+block1(x: v256):
+  r1 = call @helper_v256(x, v0)
+  jump block3(r1)
+block2(y: v256):
+  r2 = vbxor.i64x4 y, v0
+  jump block3(r2)
+block3(res: v256):
+  return res
+}
+
+func @mixed_slot_and_dse_guard(v256, i64) -> i64 export {
+  ss0 = slot 32 align 32
+  ss1 = slot 32 align 32
+block0(v0: v256, tag: i64):
+  ; Mixed V256 + i64 overlap: SROA must keep ss0 in memory without panicking.
+  p0 = stack_addr ss0
+  store v0, p0
+  store tag, p0+8
+  v1 = load.v256 p0
+  hi_lane = extractlane.i64x4 v1, 1
+
+  ; DSE merge_half_stores guard: storing lanes 0 & 1 of a V256 must NOT widen to 32B store!
+  p1 = stack_addr ss1
+  sentinel = iconst.i64 0x1122334455667788
+  store sentinel, p1+16
+  store sentinel, p1+24
+  l0 = extractlane.i64x4 v1, 0
+  l1 = extractlane.i64x4 v1, 1
+  store l0, p1
+  store l1, p1+8
+  check1 = load.i64 p1+16
+  check2 = load.i64 p1+24
+  r = bxor check1, check2
+  r2 = iadd r, hi_lane
+  r3 = iadd r2, check1
+  return r3
+}
+
+func @slotfwd_unwritten_and_rodata(v256) -> v256 export {
+  ss0 = slot 32 align 32
+block0(v0: v256):
+  ; Unwritten V256 slot -> slotfwd replaces with zero via splat.i64x4(iconst.i64 0).
+  p0 = stack_addr ss0
+  z = load.v256 p0
+  ; Load V256 from read-only local data -> devirt::read_slot must not panic on 32B.
+  dp = symbol_addr @ro_v256
+  ro = load.v256 dp
+  t = viadd.i8x32 z, ro
+  res = vbxor.i64x4 t, v0
+  return res
+}
+
+func @wide_ops_and_loop(v256, i64) -> v256, i32, i64 export {
+block0(v0: v256, n: i64):
+  i0 = iconst.i64 0
+  one = iconst.i64 1
+  jump block1(v0, i0)
+block1(acc: v256, i: i64):
+  cond = icmp slt i, n
+  brif cond, block2, block3
+block2:
+  ; Exercise all 6 wide shapes, vbitmask (32-bit!), vreduce, vselect, float ops, conversions.
+  b8 = iconst.i8 -127
+  s8 = splat.i8x32 b8
+  x8 = viadd.i8x32 acc, s8
+  m32 = vbitmask.i8x32 x8
+  b16 = iconst.i16 3
+  s16 = splat.i16x16 b16
+  x16 = visub.i16x16 x8, s16
+  x32 = insertlane.i32x8 x16, m32, 7
+  f32v = vstof.f32x8 x32
+  c32 = fconst.f32 0x3fc00000
+  sf32 = splat.f32x8 c32
+  f32p = vfadd.f32x8 f32v, sf32
+  f32m = vfcmp.f32x8 gt f32p, sf32
+  i32c = vftos_sat.i32x8 f32p
+  sel = vselect f32m, i32c, x32
+  c64 = fconst.f64 0x3ff4000000000000
+  sf64 = splat.f64x4 c64
+  f64r = vreduce_fadd.f64x4 sf64
+  f64b = bitcast.i64 f64r
+  next_acc = insertlane.i64x4 sel, f64b, 3
+  next_acc2 = call @helper_v256(next_acc, acc)
+  i1 = iadd i, one
+  jump block1(next_acc2, i1)
+block3:
+  mask = vbitmask.i8x32 acc
+  sum = vreduce_iadd.i64x4 acc
+  return acc, mask, sum
+}
+"#;
+
+    let orig = parse_module(src).unwrap_or_else(|e| panic!("parse failed: {e}"));
+    verify_module(&orig).unwrap_or_else(|e| panic!("verify failed: {e}"));
+
+    let v_a = Val::v256(0x8001_8203_8405_8607_8809_8a0b_8c0d_8e0f, 0x9011_9213_9415_9617_9819_9a1b_9c1d_9e1f);
+    let v_b = Val::v256(0x0123_4567_89ab_cdef_fedc_ba98_7654_3210, 0x0f1e_2d3c_4b5a_6978_8796_a5b4_c3d2_e1f0);
+
+    let f_sroa = orig.decls.func_by_name("sroa_whole_v256").unwrap();
+    let f_mixed = orig.decls.func_by_name("mixed_slot_and_dse_guard").unwrap();
+    let f_slotfwd = orig.decls.func_by_name("slotfwd_unwritten_and_rodata").unwrap();
+    let f_loop = orig.decls.func_by_name("wide_ops_and_loop").unwrap();
+
+    let cases = vec![
+        (f_sroa, vec![v_a, Val::i64(1)]),
+        (f_sroa, vec![v_a, Val::i64(0)]),
+        (f_mixed, vec![v_a, Val::i64(0xdead_beef_cafe_babeu64 as i64)]),
+        (f_slotfwd, vec![v_b]),
+        (f_loop, vec![v_a, Val::i64(3)]),
+        (f_loop, vec![v_b, Val::i64(0)]),
+    ];
+
+    let base = outcomes(&orig, &cases);
+    for (idx, o) in base.iter().enumerate() {
+        assert!(o.result.is_ok(), "case {idx} trapped at O0: {:?}", o.result);
+    }
+
+    // Verify the sentinel in mixed_slot_and_dse_guard was preserved (exact check).
+    let expected_mixed = 0x1122334455667788u64.wrapping_add(0xdead_beef_cafe_babeu64);
+    assert_eq!(base[2].result, Ok(vec![Val::i64(expected_mixed as i64)]));
+
+    // Run every pass individually with verification after EVERY pass!
+    let full_passes = pipeline(OptLevel::O3);
+    let step_opt = apply_passes(0, &orig, &full_passes, OptLevel::O3);
+    compare("v256 per-pass O3", 0, &orig, &step_opt, &cases, &base);
+
+    // Run full optimize_module across O0, O1, O2, O3 and check exact interpreter parity.
+    for level in [OptLevel::O0, OptLevel::O1, OptLevel::O2, OptLevel::O3] {
+        let mut m = orig.clone();
+        optimize_module(&mut m, level);
+        compare(&format!("v256 {level:?}"), 0, &orig, &m, &cases, &base);
+        if level >= OptLevel::O2 {
+            // Confirm whole-V256 stack slots were promoted to SSA by SROA!
+            let sroa_fn = m.body(f_sroa).unwrap();
+            let has_mem_v256 = sroa_fn.layout_insts().any(|(_, i)| {
+                matches!(*sroa_fn.inst(i), InstData::Load { ty: Type::V256, .. } | InstData::Store { .. })
+            });
+            assert!(!has_mem_v256, "expected SROA to promote whole-V256 slots at {level:?}:\n{sroa_fn}");
+        }
+    }
+}

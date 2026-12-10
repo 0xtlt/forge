@@ -1,5 +1,8 @@
 //! End-to-end integration tests for the native S3-compatible remote build cache (L2 store).
 
+#[cfg(unix)]
+mod common;
+
 use std::collections::HashMap;
 use std::fs;
 use std::io::{Read, Write};
@@ -544,7 +547,6 @@ fn s3_check_and_status_cli_verify_connection_and_never_leak_secrets() {
 #[cfg(unix)]
 mod e2e_builds {
     use super::*;
-    use std::os::unix::fs::PermissionsExt;
 
     fn write_file(path: &Path, text: &str) {
         fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -580,8 +582,7 @@ mod e2e_builds {
             log = compile_log,
             real = real_rustc,
         );
-        write_file(&script, &body);
-        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        common::write_executable(&script, &body);
         script
     }
 
@@ -1127,8 +1128,7 @@ mod e2e_builds {
             bin = bin_log,
             real = real_rustc,
         );
-        write_file(&script, &body);
-        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        common::write_executable(&script, &body);
 
         let create_pkg = |dir: &Path| {
             write_file(
