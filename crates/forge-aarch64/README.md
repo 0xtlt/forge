@@ -234,7 +234,9 @@ whose baseline lacks them (`-Ctarget-feature` is not plumbed through).
   high multiplication (`smulhi`/`umulhi`) are legalized to 64-bit operations
   before instruction selection.
 * Atomic operations on floats and v128; scalar `select` on v128 (the IR
-  verifier rejects it); variadic v128 arguments.
+  verifier rejects it); variadic v128 arguments on Windows ARM64 (its
+  variadic home area saves only x0-x7; Darwin and AAPCS64 pass them like
+  named ones).
 * No `fmla` (the IR has no fused multiply-add). Scalar and vector `fmul`
   support a `.d[i]` multiplier; other by-element forms, `ld1`/`st1` lane
   loads/stores, and `tbl2` are unsupported.
