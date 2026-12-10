@@ -4467,3 +4467,44 @@ block0:
     "#,
     );
 }
+
+#[test]
+fn runtime_vector_minmax_quiets_a_signaling_nan() {
+    // Both operands NaN: the result is a NaN with the quiet bit set (the
+    // reference `float_minmax_bits` quiets the first NaN), never the
+    // signaling input as it was.
+    let ir = r#"
+func @min_f32() -> i32 export {
+block0:
+  x = iconst.i32 2139095041
+  a = bitcast.f32 x
+  y = iconst.i32 2143289346
+  b = bitcast.f32 y
+  va = splat.f32x4 a
+  vb = splat.f32x4 b
+  m = vfmin.f32x4 va, vb
+  lane = extractlane.f32x4 m, 0
+  bits = bitcast.i32 lane
+  return bits
+}
+func @max_f64() -> i64 export {
+block0:
+  x = iconst.i64 9218868437227405313
+  a = bitcast.f64 x
+  y = iconst.i64 9221120237041090562
+  b = bitcast.f64 y
+  va = splat.f64x2 a
+  vb = splat.f64x2 b
+  m = vfmax.f64x2 va, vb
+  lane = extractlane.f64x2 m, 0
+  bits = bitcast.i64 lane
+  return bits
+}
+"#;
+    run_in_node("v128-minmax-snan", ir, r#"
+        const r32 = e.min_f32();
+        assert.equal(r32 & 0x7fc00000, 0x7fc00000);
+        const r64 = e.max_f64();
+        assert.equal(r64 & 0x7ff8000000000000n, 0x7ff8000000000000n);
+    "#);
+}
