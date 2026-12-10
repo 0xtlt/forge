@@ -6429,3 +6429,1111 @@ block0:
     "#,
     );
 }
+
+// ------------------------------------------------------------------ unwinding
+
+/// The object of `ir` compiled for unwinding with `exception-handling`
+/// (other module flags, as `wasm_tail_call`, start `ir`).
+fn unwinding_object(ir: &str) -> Vec<u8> {
+    let m = forge_ir::parse::parse_module(&format!("ptr32\nunwind\nwasm_exception_handling\n{ir}")).unwrap();
+    let obj = compile_wasm_module(&m);
+    validate_wasm_object(&obj);
+    obj
+}
+
+/// The flags `node` needs to run `try_table` and `exnref`: none since V8
+/// enables them, `--experimental-wasm-exnref` before. `None` when this
+/// `node` has neither (older than Node 22): the runtime tests are skipped.
+fn node_exnref_flags() -> Option<&'static [&'static str]> {
+    // One function: `block (try_table (catch_all 0))`.
+    const PROBE: &str = "process.exit(WebAssembly.validate(new Uint8Array([0,97,115,109,1,0,0,0,1,4,1,96,0,0,3,2,1,0,10,13,1,11,0,2,64,31,64,1,2,0,11,11,11]))?0:1)";
+    const FLAGS: [&[&str]; 2] = [&[], &["--experimental-wasm-exnref"]];
+    static FOUND: std::sync::OnceLock<Option<&'static [&'static str]>> = std::sync::OnceLock::new();
+    *FOUND.get_or_init(|| {
+        FLAGS.into_iter().find(|flags| {
+            std::process::Command::new("node").args(*flags).args(["-e", PROBE]).output().is_ok_and(|run| run.status.success())
+        })
+    })
+}
+
+/// [`run_in_node`] for a module compiled for unwinding: the
+/// `__cpp_exception` tag is the import `env.__cpp_exception`, which `js`
+/// reaches as `tag` (to throw and to read what the module throws), and
+/// `__stack_pointer` is exported as `e.__stack_pointer`.
+fn run_unwinding_in_node(name: &str, ir: &str, js: &str) {
+    use std::process::Command;
+
+    let obj = unwinding_object(ir);
+    let Some(lld) = runtime_linker() else { return };
+    let Some(node_flags) = node_exnref_flags() else { return };
+    let tmp = std::env::temp_dir().join(format!("forge-wasm-{name}-{}", std::process::id()));
+    std::fs::create_dir(&tmp).unwrap();
+    let obj_path = tmp.join("module.o");
+    let wasm_path = tmp.join("module.wasm");
+    std::fs::write(&obj_path, obj).unwrap();
+    let link = Command::new(lld)
+        .args(["-flavor", "wasm", "--no-entry", "--export-all", "--export-memory", "--export-table", "--allow-undefined", "--export=__stack_pointer"])
+        .arg(&obj_path)
+        .arg("-o")
+        .arg(&wasm_path)
+        .output()
+        .unwrap();
+    if !link.status.success() {
+        std::fs::remove_dir_all(&tmp).unwrap();
+        panic!("rust-lld failed: {}", String::from_utf8_lossy(&link.stderr));
+    }
+    let js = format!(
+        r#"const assert = require("node:assert/strict");
+        const mod = new WebAssembly.Module(require("node:fs").readFileSync(process.argv[1]));
+        const tag = new WebAssembly.Tag({{ parameters: ["i32"] }});
+        const host = {{}};
+        const e = new WebAssembly.Instance(mod, {{ env: new Proxy({{ __cpp_exception: tag }}, {{
+            get: (env, name) => env[name] ?? ((...args) => host[name](...args)),
+        }}) }}).exports;
+        const memory = new DataView(e.memory.buffer);
+        const sp = () => e.__stack_pointer.value;
+        {js}"#
+    );
+    let run = Command::new("node").args(node_flags).args(["-e", &js]).arg(&wasm_path).output().unwrap();
+    if std::env::var_os("FORGE_KEEP_WASM").is_none() {
+        std::fs::remove_dir_all(&tmp).unwrap();
+    }
+    assert!(run.status.success(), "node failed ({}): {}", wasm_path.display(), String::from_utf8_lossy(&run.stderr));
+}
+
+#[test]
+fn runtime_cleanups_run_and_catches_stop_the_unwinding() {
+    run_unwinding_in_node(
+        "unwind-basic",
+        r#"
+decl @__forge_wasm_throw(i32, i32) import
+decl @_Unwind_Resume(i32) import
+data @log export bss align 4 zero 4
+func @thrower(i32) export {
+block0(x: i32):
+  brif x, block1, block2
+block1:
+  z = iconst.i32 0
+  call @__forge_wasm_throw(z, x)
+  trap 1
+block2:
+  return
+}
+func @cleanup(i32) -> i32 export {
+block0(x: i32):
+  call @thrower(x)
+  invoke block1, unwind block2
+block1:
+  one = iconst.i32 1
+  return one
+block2:
+  e = landingpad
+  p = symbol_addr @log
+  old = load.i32 p
+  ten = iconst.i32 10
+  new = iadd old, ten
+  store new, p
+  call @_Unwind_Resume(e)
+  trap 1
+}
+func @catcher(i32) -> i32 export {
+block0(x: i32):
+  r = call @cleanup(x)
+  invoke block1(r), unwind block2
+block1(v: i32):
+  return v
+block2:
+  e = landingpad
+  return e
+}
+"#,
+        r#"
+        const log = () => memory.getInt32(e.log.value, true);
+        const base = sp();
+        assert.equal(e.catcher(0), 1);
+        assert.equal(log(), 0);
+        assert.equal(e.catcher(77), 77);
+        assert.equal(log(), 10);
+        assert.equal(sp(), base);
+        assert.throws(() => e.cleanup(5), err => err instanceof WebAssembly.Exception && err.is(tag) && err.getArg(tag, 0) === 5);
+        assert.equal(log(), 20);
+        "#,
+    );
+}
+
+/// What every unwinding test throws with: `@thrower(x)` throws the address
+/// `x` unless it is 0, `@host(x)` is the embedder's.
+const THROWER_IR: &str = r#"
+decl @__forge_wasm_throw(i32, i32) import
+decl @_Unwind_Resume(i32) import
+decl @host(i32) import
+data @log export bss align 4 zero 4
+func @thrower(i32) export {
+block0(x: i32):
+  brif x, block1, block2
+block1:
+  z = iconst.i32 0
+  call @__forge_wasm_throw(z, x)
+  trap 1
+block2:
+  return
+}
+func @note(i32) local {
+block0(x: i32):
+  p = symbol_addr @log
+  old = load.i32 p
+  ten = iconst.i32 10
+  shifted = imul old, ten
+  new = iadd shifted, x
+  store new, p
+  return
+}
+"#;
+
+/// A landing pad starts with the frame of its function: whatever the
+/// frames the exception unwound, with a frame of its own or without.
+#[test]
+fn runtime_landing_pads_restore_the_stack_pointer() {
+    run_unwinding_in_node(
+        "unwind-sp",
+        &format!(
+            r#"{THROWER_IR}
+func @deep(i32, i32) -> i32 export {{
+  ss0 = slot 256 align 16
+block0(x: i32, depth: i32):
+  s = stack_addr ss0
+  store depth, s
+  brif depth, block1, block2
+block1:
+  m = iconst.i32 -1
+  d = iadd depth, m
+  r = call @deep(x, d)
+  v = load.i32 s
+  r2 = iadd r, v
+  return r2
+block2:
+  call @thrower(x)
+  z = iconst.i32 0
+  return z
+}}
+func @frameless(i32, i32) -> i32 export {{
+block0(x: i32, depth: i32):
+  r = call @deep(x, depth)
+  invoke block1(r), unwind block2
+block1(v: i32):
+  return v
+block2:
+  e = landingpad
+  return e
+}}
+func @framed(i32, i32) -> i32 export {{
+  ss0 = slot 64 align 8
+block0(x: i32, depth: i32):
+  s = stack_addr ss0
+  store x, s
+  r = call @deep(x, depth)
+  invoke block1(r), unwind block2
+block1(v: i32):
+  return v
+block2:
+  e = landingpad
+  s2 = stack_addr ss0
+  kept = load.i32 s2
+  both = iadd e, kept
+  return both
+}}
+func @cleans(i32, i32) -> i32 export {{
+  ss0 = slot 48 align 8
+block0(x: i32, depth: i32):
+  s = stack_addr ss0
+  store depth, s
+  r = call @deep(x, depth)
+  invoke block1(r), unwind block2
+block1(v: i32):
+  return v
+block2:
+  e = landingpad
+  s2 = stack_addr ss0
+  kept = load.i32 s2
+  call @note(kept)
+  call @_Unwind_Resume(e)
+  trap 1
+}}
+func @outer(i32, i32) -> i32 export {{
+block0(x: i32, depth: i32):
+  r = call @cleans(x, depth)
+  invoke block1(r), unwind block2
+block1(v: i32):
+  return v
+block2:
+  e = landingpad
+  return e
+}}
+"#
+        ),
+        r#"
+        const log = () => memory.getInt32(e.log.value, true);
+        const base = sp();
+        assert.equal(e.frameless(0, 10), 55);
+        assert.equal(e.framed(0, 10), 55);
+        for (let i = 0; i < 2000; i++) {
+            assert.equal(e.frameless(7, 100), 7);
+            assert.equal(sp(), base);
+            assert.equal(e.framed(9, 100), 18);
+            assert.equal(sp(), base);
+        }
+        // The cleanup reads its own frame, then the exception goes on.
+        assert.equal(e.outer(3, 4), 3);
+        assert.equal(log(), 4);
+        assert.equal(sp(), base);
+        assert.equal(e.outer(0, 4), 10);
+        assert.equal(sp(), base);
+        "#,
+    );
+}
+
+/// An exception that is not of the `__cpp_exception` tag (the embedder's)
+/// runs the cleanups and passes the catches, which only take the tag; a pad
+/// that reads the address and may resume does both.
+#[test]
+fn runtime_foreign_exceptions_run_cleanups_and_pass_catches() {
+    run_unwinding_in_node(
+        "unwind-foreign",
+        &format!(
+            r#"{THROWER_IR}
+func @cleanup(i32) -> i32 export {{
+block0(x: i32):
+  call @host(x)
+  invoke block1, unwind block2
+block1:
+  one = iconst.i32 1
+  return one
+block2:
+  e = landingpad
+  seven = iconst.i32 7
+  call @note(seven)
+  call @_Unwind_Resume(e)
+  trap 1
+}}
+func @catches(i32) -> i32 export {{
+block0(x: i32):
+  r = call @cleanup(x)
+  invoke block1(r), unwind block2
+block1(v: i32):
+  return v
+block2:
+  e = landingpad
+  return e
+}}
+func @opaque(i32) -> i32 export {{
+block0(x: i32):
+  call @host(x)
+  invoke block1, unwind block2
+block1:
+  one = iconst.i32 1
+  return one
+block2:
+  e = landingpad
+  two = iconst.i32 2
+  return two
+}}
+func @either(i32, i32) -> i32 export {{
+block0(x: i32, foreign: i32):
+  brif foreign, block1, block2
+block1:
+  call @host(x)
+  invoke block3, unwind block4
+block2:
+  call @thrower(x)
+  invoke block3, unwind block5
+block3:
+  z = iconst.i32 0
+  return z
+block4:
+  e1 = landingpad
+  jump block6(e1)
+block5:
+  e2 = landingpad
+  jump block6(e2)
+block6(e: i32):
+  five = iconst.i32 5
+  same = icmp eq e, five
+  brif same, block7, block8
+block7:
+  return e
+block8:
+  three = iconst.i32 3
+  call @note(three)
+  call @_Unwind_Resume(e)
+  trap 1
+}}
+func @resumes_into_a_catch(i32) -> i32 export {{
+block0(x: i32):
+  call @thrower(x)
+  invoke block1, unwind block2
+block1:
+  z = iconst.i32 0
+  return z
+block2:
+  e = landingpad
+  nine = iconst.i32 9
+  call @note(nine)
+  call @_Unwind_Resume(e)
+  invoke block3, unwind block4
+block3:
+  trap 1
+block4:
+  caught = landingpad
+  return caught
+}}
+"#
+        ),
+        r#"
+        const log = () => memory.getInt32(e.log.value, true);
+        const thrown = new Error("the embedder's");
+        host.host = x => { if (x) throw thrown; };
+        const base = sp();
+        assert.equal(e.cleanup(0), 1);
+        assert.throws(() => e.cleanup(1), err => err === thrown);
+        assert.equal(log(), 7);
+        // `catch $__cpp_exception` does not take it.
+        assert.throws(() => e.catches(1), err => err === thrown);
+        assert.equal(log(), 77);
+        // A pad that does not look at the exception takes any.
+        assert.equal(e.opaque(1), 2);
+        assert.equal(e.opaque(0), 1);
+        // The address of one of the tag, read and returned or thrown again.
+        assert.equal(e.either(0, 0), 0);
+        assert.equal(e.either(5, 0), 5);
+        assert.equal(log(), 77);
+        assert.throws(() => e.either(6, 0), err => err instanceof WebAssembly.Exception && err.is(tag) && err.getArg(tag, 0) === 6);
+        assert.equal(log(), 773);
+        // One with no address goes on, as LLVM's `catch` of the tag lets it.
+        assert.throws(() => e.either(1, 1), err => err === thrown);
+        assert.equal(e.either(0, 1), 0);
+        // A cleanup inlined under a catch resumes into it.
+        assert.equal(e.resumes_into_a_catch(0), 0);
+        assert.equal(e.resumes_into_a_catch(8), 8);
+        assert.equal(log(), 7739);
+        assert.equal(e.__stack_pointer.value, base);
+        "#,
+    );
+}
+
+/// A pad that catches with the `__forge_wasm_catch` pseudo-op takes the
+/// exceptions of the tag and throws the others again: to the cleanup its
+/// call unwinds to, then out of the function, unchanged.
+#[test]
+fn runtime_catches_leave_foreign_exceptions_to_the_cleanups_around_them() {
+    run_unwinding_in_node(
+        "unwind-catch",
+        &format!(
+            r#"{THROWER_IR}
+decl @__forge_wasm_catch(i32) -> i32 import
+func @throws(i32, i32) local {{
+block0(x: i32, foreign: i32):
+  brif foreign, block1, block2
+block1:
+  call @host(x)
+  return
+block2:
+  call @thrower(x)
+  return
+}}
+func @catches(i32, i32) -> i32 export {{
+block0(x: i32, foreign: i32):
+  call @throws(x, foreign)
+  invoke block1, catch block2
+block1:
+  z = iconst.i32 0
+  return z
+block2:
+  e = landingpad
+  a = call @__forge_wasm_catch(e)
+  return a
+}}
+func @catches_under_a_cleanup(i32, i32) -> i32 export {{
+block0(x: i32, foreign: i32):
+  call @throws(x, foreign)
+  invoke block1, catch block2
+block1:
+  z = iconst.i32 0
+  return z
+block2:
+  e = landingpad
+  a = call @__forge_wasm_catch(e)
+  invoke block3, unwind block4
+block3:
+  return a
+block4:
+  outer = landingpad
+  four = iconst.i32 4
+  call @note(four)
+  call @_Unwind_Resume(outer)
+  trap 1
+}}
+func @cleanup_then_catch(i32, i32) -> i32 export {{
+block0(x: i32, foreign: i32):
+  call @throws(x, foreign)
+  invoke block1, catch block2
+block1:
+  z = iconst.i32 0
+  return z
+block2:
+  inner = landingpad
+  six = iconst.i32 6
+  call @note(six)
+  call @_Unwind_Resume(inner)
+  invoke block3, catch block4
+block3:
+  trap 1
+block4:
+  e = landingpad
+  a = call @__forge_wasm_catch(e)
+  return a
+}}
+func @chained(i32, i32) -> i32 export {{
+block0(x: i32, foreign: i32):
+  brif foreign, block1, block2
+block1:
+  call @host(x)
+  invoke block3, catch block4
+block2:
+  call @thrower(x)
+  invoke block3, catch block5
+block3:
+  z = iconst.i32 0
+  return z
+block4:
+  e1 = landingpad
+  two = iconst.i32 2
+  call @note(two)
+  jump block6(e1)
+block5:
+  e2 = landingpad
+  jump block6(e2)
+block6(e: i32):
+  a = call @__forge_wasm_catch(e)
+  return a
+}}
+"#
+        ),
+        r#"
+        const log = () => memory.getInt32(e.log.value, true);
+        const thrown = new Error("the embedder's");
+        const other = new WebAssembly.Exception(new WebAssembly.Tag({ parameters: ["i32"] }), [5]);
+        let next = thrown;
+        host.host = x => { if (x) throw next; };
+        const base = sp();
+        for (const f of [e.catches, e.catches_under_a_cleanup, e.cleanup_then_catch, e.chained]) {
+            assert.equal(f(0, 0), 0);
+            assert.equal(f(0, 1), 0);
+            assert.equal(f(9, 0), 9);
+        }
+        assert.equal(log(), 6);
+        assert.equal(e.__stack_pointer.value, base);
+        for (next of [thrown, other]) {
+            memory.setInt32(e.log.value, 0, true);
+            // Nothing around the catch: out of the function.
+            assert.throws(() => e.catches(1, 1), err => err === next);
+            assert.equal(log(), 0);
+            // The cleanup around the catch runs.
+            assert.throws(() => e.catches_under_a_cleanup(1, 1), err => err === next);
+            assert.equal(log(), 4);
+            // So does the one that resumes into the catch.
+            assert.throws(() => e.cleanup_then_catch(1, 1), err => err === next);
+            assert.equal(log(), 46);
+            // And the one that continues in it.
+            assert.throws(() => e.chained(1, 1), err => err === next);
+            assert.equal(log(), 462);
+        }
+        "#,
+    );
+}
+
+/// Values that live across an invoke in a loop reach the pad and the
+/// normal path, and an irreducible loop unwinds as a reducible one.
+#[test]
+fn runtime_invokes_in_loops_keep_their_values() {
+    run_unwinding_in_node(
+        "unwind-loops",
+        &format!(
+            r#"{THROWER_IR}
+func @looped(i32) -> i32 export {{
+block0(n: i32):
+  z = iconst.i32 0
+  jump block1(z, z)
+block1(i: i32, acc: i32):
+  more = icmp ult i, n
+  brif more, block2, block6
+block2:
+  one = iconst.i32 1
+  odd = band i, one
+  payload = imul odd, i
+  call @thrower(payload)
+  invoke block3, unwind block4
+block3:
+  one2 = iconst.i32 1
+  acc2 = iadd acc, one2
+  jump block5(acc2)
+block4:
+  e = landingpad
+  hundred = iconst.i32 100
+  scaled = imul e, hundred
+  acc3 = iadd acc, scaled
+  jump block5(acc3)
+block5(next: i32):
+  one3 = iconst.i32 1
+  i2 = iadd i, one3
+  jump block1(i2, next)
+block6:
+  return acc
+}}
+func @throw3(i32) local {{
+block0(a: i32):
+  three = iconst.i32 3
+  is3 = icmp eq a, three
+  brif is3, block1, block2
+block1:
+  z = iconst.i32 0
+  call @__forge_wasm_throw(z, a)
+  trap 1
+block2:
+  return
+}}
+func @irreducible(i32, i32) -> i32 export {{
+block0(x: i32, k: i32):
+  brif x, block1(k), block2(k)
+block1(a: i32):
+  call @throw3(a)
+  invoke block3, unwind block5
+block3:
+  brif a, block4, block6(a)
+block4:
+  m = iconst.i32 -1
+  b = iadd a, m
+  jump block2(b)
+block2(b0: i32):
+  brif b0, block7, block6(b0)
+block7:
+  m2 = iconst.i32 -1
+  a2 = iadd b0, m2
+  jump block1(a2)
+block5:
+  e = landingpad
+  thousand = iconst.i32 1000
+  r = iadd e, thousand
+  r2 = iadd r, a
+  return r2
+block6(v: i32):
+  return v
+}}
+"#
+        ),
+        r#"
+        const base = sp();
+        assert.equal(e.looped(0), 0);
+        assert.equal(e.looped(1), 1);
+        assert.equal(e.looped(6), 903);
+        assert.equal(e.looped(1001), 501 + 100 * 500 * 500);
+        assert.equal(e.irreducible(1, 10), 0);
+        assert.equal(e.irreducible(1, 3), 1006);
+        assert.equal(e.irreducible(0, 4), 1006);
+        assert.equal(e.irreducible(0, 3), 0);
+        assert.equal(e.irreducible(0, 1000), 1006);
+        assert.equal(sp(), base);
+        "#,
+    );
+}
+
+/// A function with landing pads leaves through a tail call, from its
+/// normal path and from a pad, with its frame released.
+#[test]
+fn runtime_tail_calls_leave_functions_with_landing_pads() {
+    run_unwinding_in_node(
+        "unwind-tail",
+        &format!(
+            r#"wasm_tail_call
+decl @__forge_wasm_musttail(i32) -> i32 import nounwind
+{THROWER_IR}
+func @count(i32) -> i32 local {{
+  sig0 = (i32) -> i32
+block0(n: i32):
+  brif n, block1, block2
+block1:
+  m = iconst.i32 -1
+  d = iadd n, m
+  a = symbol_addr @count
+  p = call @__forge_wasm_musttail(a)
+  r = call_indirect sig0, p(d)
+  return r
+block2:
+  forty = iconst.i32 40
+  return forty
+}}
+func @catch_then_tail(i32, i32) -> i32 export {{
+  sig0 = (i32) -> i32
+  ss0 = slot 32 align 8
+block0(x: i32, n: i32):
+  s = stack_addr ss0
+  store n, s
+  call @thrower(x)
+  invoke block1, unwind block2
+block1:
+  kept = load.i32 s
+  a = symbol_addr @count
+  p = call @__forge_wasm_musttail(a)
+  r = call_indirect sig0, p(kept)
+  return r
+block2:
+  e = landingpad
+  a2 = symbol_addr @count
+  p2 = call @__forge_wasm_musttail(a2)
+  r2 = call_indirect sig0, p2(e)
+  return r2
+}}
+"#
+        ),
+        r#"
+        const base = sp();
+        assert.equal(e.catch_then_tail(0, 3), 40);
+        assert.equal(sp(), base);
+        assert.equal(e.catch_then_tail(5, 3), 40);
+        assert.equal(sp(), base);
+        // Deeper than the engine's stack: the calls are `return_call`s.
+        assert.equal(e.catch_then_tail(0, 3000000), 40);
+        assert.equal(e.catch_then_tail(3000000, 1), 40);
+        assert.equal(sp(), base);
+        "#,
+    );
+}
+
+/// The object of a module that unwinds names the `__cpp_exception` tag as
+/// LLVM's objects do: an import of `env`, kind tag (4), attribute 0, of
+/// type `(i32)`; an undefined tag symbol (kind 4, flags 0x10, index 0);
+/// `R_WASM_TAG_INDEX_LEB` (10) at every use; and the `exception-handling`
+/// target feature. A pad that takes any exception needs no tag, and a
+/// module that does not unwind holds none of it.
+#[test]
+fn unwinding_objects_import_the_tag_as_llvm_objects_do() {
+    const TAG_INDEX_LEB: u8 = 10;
+    let catcher = r#"
+decl @may_throw(i32) import
+func @catcher(i32) -> i32 export {
+block0(x: i32):
+  call @may_throw(x)
+  invoke block1, unwind block2
+block1:
+  return x
+block2:
+  e = landingpad
+  return e
+}
+"#;
+    let import = b"\x03env\x0f__cpp_exception\x04\x00";
+    let find = |bytes: &[u8], what: &[u8]| bytes.windows(what.len()).position(|w| w == what);
+    let obj = unwinding_object(catcher);
+    let parsed = validate_wasm_object(&obj);
+    assert!(parsed.features.iter().any(|f| f == "+exception-handling"), "{:?}", parsed.features);
+    // The import, and its type: one `i32`, no result.
+    let at = find(&obj, import).expect("no tag import") + import.len();
+    let ty = obj[at] as usize;
+    assert!(find(&obj, b"\x60\x01\x7f\x00").is_some(), "no (i32) -> () type for type {ty}");
+    // One relocation, at the tag of `catch`: the padded index, and before
+    // it the clause and the `try_table` that holds it.
+    let tags: Vec<_> = parsed.code_relocs.iter().filter(|r| r.0 == TAG_INDEX_LEB).collect();
+    assert_eq!(tags.len(), 1, "{:?}", parsed.code_relocs);
+    let code = obj.iter().enumerate().position(|(i, &b)| b == 10 && parsed.section_ids.contains(&10) && section_starts(&obj).contains(&i)).unwrap();
+    let mut body = code + 1;
+    read_uleb(&obj, &mut body);
+    let site = body + tags[0].1 as usize;
+    assert_eq!(obj[site..site + 5], [0x80, 0x80, 0x80, 0x80, 0x00]);
+    assert_eq!(obj[site - 4..site], [0x1F, 0x40, 0x01, 0x00], "try_table with one `catch` clause");
+    // Its symbol: a tag, undefined, index 0, named by its import.
+    let symbol = tags[0].2 as usize;
+    assert_eq!(symbol + 1, parsed.sym_count, "the tag symbol is the last");
+    assert!(find(&obj, &[0x04, 0x10, 0x00]).is_some(), "no undefined tag symbol");
+
+    // A pad that does not look at the exception is `catch_all`: no tag.
+    let opaque = unwinding_object(&catcher.replace("return e", "return x"));
+    let parsed = validate_wasm_object(&opaque);
+    assert!(find(&opaque, b"__cpp_exception").is_none());
+    assert!(parsed.code_relocs.iter().all(|r| r.0 != TAG_INDEX_LEB));
+    assert!(parsed.features.iter().any(|f| f == "+exception-handling"));
+    assert!(find(&opaque, &[0x1F, 0x40, 0x01, 0x02, 0x00]).is_some(), "try_table with one `catch_all` clause");
+
+    // Without unwinding an invoke is its call: nothing of exceptions.
+    let m = forge_ir::parse::parse_module(&format!("ptr32\n{catcher}")).unwrap();
+    let plain = compile_wasm_module(&m);
+    let parsed = validate_wasm_object(&plain);
+    assert!(find(&plain, b"__cpp_exception").is_none());
+    assert!(parsed.code_relocs.iter().all(|r| r.0 != TAG_INDEX_LEB));
+    assert!(parsed.features.iter().all(|f| f != "+exception-handling"), "{:?}", parsed.features);
+    assert!(!plain.contains(&0x1F));
+}
+
+/// The offsets at which the sections of a wasm binary start (their ids).
+fn section_starts(bytes: &[u8]) -> Vec<usize> {
+    let mut starts = Vec::new();
+    let mut i = 8;
+    while i < bytes.len() {
+        starts.push(i);
+        i += 1;
+        let len = read_uleb(bytes, &mut i) as usize;
+        i += len;
+    }
+    starts
+}
+
+/// Unwinding needs the feature: a module that asks to unwind without it is
+/// refused, as is a `throw`.
+#[test]
+fn unwinding_without_the_feature_is_refused() {
+    let ir = "decl @may_throw(i32) import\nfunc @f(i32) -> i32 export {\nblock0(x: i32):\n  call @may_throw(x)\n  invoke block1, unwind block2\nblock1:\n  return x\nblock2:\n  e = landingpad\n  return e\n}\n";
+    let error = lowered_with("unwind\n", ir).unwrap_err();
+    assert!(error.to_string().contains("exception-handling"), "{error}");
+    assert!(lowered_with("unwind\nwasm_exception_handling\n", ir).is_ok());
+    let throw = "decl @__forge_wasm_throw(i32, i32) import\nfunc @f(i32) export {\nblock0(x: i32):\n  z = iconst.i32 0\n  call @__forge_wasm_throw(z, x)\n  trap 1\n}\n";
+    let error = lowered_with("", throw).unwrap_err();
+    assert!(error.to_string().contains("exception-handling"), "{error}");
+    let cf = lowered_with("wasm_exception_handling\n", throw).unwrap();
+    assert_eq!(features_used(&cf), forge_ir::WasmFeatures::EXCEPTION_HANDLING);
+    // `throw` of tag 0 with a relocation for the index.
+    assert!(cf.code.windows(6).any(|w| w == [0x08, 0x80, 0x80, 0x80, 0x80, 0x00]));
+}
+
+/// Cleanups of a module with `atomics` use the threads instructions, and
+/// its object declares both features.
+#[test]
+fn unwinding_and_atomics_share_a_module() {
+    let obj = unwinding_object(
+        r#"wasm_atomics
+decl @may_throw(i32) import
+decl @_Unwind_Resume(i32) import
+data @count export bss align 4 zero 4
+func @counts(i32) -> i32 export {
+block0(x: i32):
+  call @may_throw(x)
+  invoke block1, unwind block2
+block1:
+  return x
+block2:
+  e = landingpad
+  p = symbol_addr @count
+  one = iconst.i32 1
+  old = atomic_rmw.i32 add seqcst p, one
+  call @_Unwind_Resume(e)
+  trap 1
+}
+"#,
+    );
+    let parsed = validate_wasm_object(&obj);
+    for feature in ["+atomics", "+exception-handling"] {
+        assert!(parsed.features.iter().any(|f| f == feature), "{feature}: {:?}", parsed.features);
+    }
+    // `try_table` with one `catch_all_ref`, `i32.atomic.rmw.add`, `throw_ref`.
+    assert!(obj.windows(5).any(|w| w == [0x1F, 0x40, 0x01, 0x03, 0x00]));
+    assert!(obj.windows(2).any(|w| w == [0xFE, 0x1E]));
+    assert!(obj.contains(&0x0A));
+}
+
+// ------------------------------------------------------------------ tags defined in assembly
+
+/// std's `unwind`: the tag of every Rust panic.
+const CPP_EXCEPTION_ASM: &str = ".globl __cpp_exception\n.tagtype __cpp_exception i32\n__cpp_exception:\n";
+
+/// What an object of [`crate::tag_asm::assemble`] holds: the parameters of
+/// its types, the type of each tag, and the symbols (flags, tag, name).
+#[derive(Debug, PartialEq)]
+struct TagObject {
+    types: Vec<Vec<u8>>,
+    tags: Vec<u32>,
+    symbols: Vec<(u32, u32, String)>,
+}
+
+fn tag_object(text: &str) -> TagObject {
+    let obj = crate::tag_asm::assemble(text).unwrap_or_else(|| panic!("not the assembly of tags: {text:?}"));
+    let parsed = validate_wasm_object(&obj);
+    // Types, the memory import, tags, then the two custom sections.
+    assert_eq!(parsed.section_ids, [1, 2, 13, 0, 0], "{text:?}");
+    assert_eq!(parsed.custom_names, ["linking", "target_features"], "{text:?}");
+    assert_eq!(parsed.features, ["+exception-handling"], "{text:?}");
+    let mut found = TagObject { types: Vec::new(), tags: Vec::new(), symbols: Vec::new() };
+    let mut i = 8;
+    while i < obj.len() {
+        let id = obj[i];
+        i += 1;
+        let size = read_uleb(&obj, &mut i) as usize;
+        let end = i + size;
+        match id {
+            1 => {
+                for _ in 0..read_uleb(&obj, &mut i) {
+                    assert_eq!(obj[i], 0x60);
+                    i += 1;
+                    let params = read_uleb(&obj, &mut i) as usize;
+                    found.types.push(obj[i..i + params].to_vec());
+                    i += params;
+                    assert_eq!(obj[i], 0, "a tag type has no result");
+                    i += 1;
+                }
+            }
+            2 => {
+                assert_eq!(&obj[i..end], b"\x01\x03env\x0f__linear_memory\x02\x00\x00");
+                i = end;
+            }
+            13 => {
+                for _ in 0..read_uleb(&obj, &mut i) {
+                    assert_eq!(obj[i], 0, "the attribute of an exception");
+                    i += 1;
+                    found.tags.push(read_uleb(&obj, &mut i));
+                }
+            }
+            0 if obj[i..].starts_with(b"\x07linking") => {
+                // The version, then one subsection: the symbol table.
+                i += 8;
+                assert_eq!(obj[i..i + 2], [2, 8]);
+                i += 2;
+                let size = read_uleb(&obj, &mut i) as usize;
+                assert_eq!(i + size, end);
+                for _ in 0..read_uleb(&obj, &mut i) {
+                    assert_eq!(obj[i], 4, "SYMTAB_TAG");
+                    i += 1;
+                    let flags = read_uleb(&obj, &mut i);
+                    let tag = read_uleb(&obj, &mut i);
+                    let name = read_uleb(&obj, &mut i) as usize;
+                    found.symbols.push((flags, tag, String::from_utf8(obj[i..i + name].to_vec()).unwrap()));
+                    i += name;
+                }
+            }
+            _ => i = end,
+        }
+        assert_eq!(i, end, "section {id} of {text:?}");
+    }
+    assert_eq!(found.tags.len(), found.symbols.len());
+    found
+}
+
+/// The sizes of `obj` (of its sections, and of the subsections of
+/// `linking`) in as few bytes as they take: LLVM pads each to five.
+fn unpadded_sizes(obj: &[u8]) -> Vec<u8> {
+    let mut out = obj[..8].to_vec();
+    let mut i = 8;
+    while i < obj.len() {
+        let id = obj[i];
+        i += 1;
+        let size = read_uleb(obj, &mut i) as usize;
+        let mut payload = obj[i..i + size].to_vec();
+        if id == 0 && payload.starts_with(b"\x07linking") {
+            payload.truncate(9);
+            let mut j = i + 9;
+            while j < i + size {
+                payload.push(obj[j]);
+                j += 1;
+                let sub = read_uleb(obj, &mut j) as usize;
+                uleb32(&mut payload, sub as u32);
+                payload.extend_from_slice(&obj[j..j + sub]);
+                j += sub;
+            }
+        }
+        i += size;
+        out.push(id);
+        uleb32(&mut out, payload.len() as u32);
+        out.extend_from_slice(&payload);
+    }
+    out
+}
+
+/// The tag of std's `unwind` is assembled as LLVM assembles it.
+#[test]
+fn tag_assembly_is_the_object_llvm_assembles() {
+    // `clang -target wasm32-unknown-unknown -c` (LLVM 21) of the same text.
+    let llvm: &[u8] = b"\0asm\x01\0\0\0\
+        \x01\x85\x80\x80\x80\0\x01\x60\x01\x7f\0\
+        \x02\x98\x80\x80\x80\0\x01\x03env\x0f__linear_memory\x02\0\0\
+        \x0d\x83\x80\x80\x80\0\x01\0\0\
+        \0\xa3\x80\x80\x80\0\x07linking\x02\x08\x94\x80\x80\x80\0\x01\x04\0\0\x0f__cpp_exception";
+    let obj = crate::tag_asm::assemble(CPP_EXCEPTION_ASM).unwrap();
+    let mut want = unpadded_sizes(llvm);
+    // What LLVM's assembler leaves out: a tag section is exception handling.
+    want.extend_from_slice(b"\0\x25\x0ftarget_features\x01+\x12exception-handling");
+    assert_eq!(obj, want);
+
+    // One tag of type `(i32)`, and its symbol: defined (its name follows,
+    // no `WASM_SYM_UNDEFINED`) and global.
+    assert_eq!(
+        tag_object(CPP_EXCEPTION_ASM),
+        TagObject { types: vec![vec![0x7F]], tags: vec![0], symbols: vec![(0, 0, "__cpp_exception".to_string())] }
+    );
+    // As `global_asm!` joins its lines, and as the driver joins the blocks.
+    assert_eq!(crate::tag_asm::assemble(&format!("{CPP_EXCEPTION_ASM}\n\n")).unwrap(), obj);
+}
+
+/// The binding and the visibility of a tag are the flags LLVM gives it.
+#[test]
+fn tag_assembly_symbol_flags() {
+    const WEAK: u32 = 1;
+    const LOCAL: u32 = 2;
+    const HIDDEN: u32 = 4;
+    for (directives, flags) in [
+        (".globl t", 0),
+        (".global t", 0),
+        ("", LOCAL),
+        (".weak t", WEAK),
+        (".globl t\n.weak t", WEAK),
+        (".globl t\n.hidden t", HIDDEN),
+        (".hidden t", LOCAL | HIDDEN),
+        (".weak t\n.hidden t", WEAK | HIDDEN),
+    ] {
+        let found = tag_object(&format!("{directives}\n.tagtype t i32\nt:\n"));
+        assert_eq!(found.symbols, [(flags, 0, "t".to_string())], "{directives:?}");
+        // Whatever the order of the statements.
+        assert_eq!(tag_object(&format!("t:\n.tagtype t i32\n{directives}\n")), found, "{directives:?}");
+    }
+}
+
+#[test]
+fn tag_assembly_of_several_tags_and_types() {
+    // A type is written once; a tag may have any number of parameters.
+    let found = tag_object(
+        ".globl a\n.tagtype a i32, i64\na:\n.globl b\n.tagtype b f32,f64,v128\nb:\n.tagtype c i32, i64\nc:\n.tagtype d\nd:\n",
+    );
+    assert_eq!(found.types, [vec![0x7F, 0x7E], vec![0x7D, 0x7C, 0x7B], vec![]]);
+    assert_eq!(found.tags, [0, 1, 0, 2]);
+    assert_eq!(
+        found.symbols,
+        [(0, 0, "a".to_string()), (0, 1, "b".to_string()), (2, 2, "c".to_string()), (2, 3, "d".to_string())]
+    );
+
+    // A symbol is numbered where it is first bound or defined, not where
+    // its type is given.
+    let found = tag_object(".tagtype b i64\n.tagtype a i32\na:\nb:\n");
+    assert_eq!(found.types, [vec![0x7F], vec![0x7E]]);
+    assert_eq!(found.symbols, [(2, 0, "a".to_string()), (2, 1, "b".to_string())]);
+    let found = tag_object(".globl b, a\n.tagtype a i32\na:\n.tagtype b i32\nb:\n");
+    assert_eq!((found.types, found.tags), (vec![vec![0x7F]], vec![0, 0]));
+    assert_eq!(found.symbols, [(0, 0, "b".to_string()), (0, 1, "a".to_string())]);
+
+    // Reference types, and the last `.tagtype` of a name.
+    assert_eq!(tag_object(".tagtype r externref, funcref, exnref\nr:\n").types, [vec![0x6F, 0x70, 0x69]]);
+    assert_eq!(tag_object(".tagtype a i32\n.tagtype a i64\na:\n").types, [vec![0x7E]]);
+}
+
+#[test]
+fn tag_assembly_comments_and_layout() {
+    let obj = crate::tag_asm::assemble(".globl a\n.tagtype a i32, i64\na:\n").unwrap();
+    for text in [
+        "# c\n  .globl a # x\n// y\n\n.tagtype a i32, i64 // z\na: # w\n",
+        "\t.globl\ta\r\n\t.tagtype\ta\ti32 ,\ti64\r\na :\r\n",
+        ".globl a; .tagtype a i32,i64; a:",
+        ".tagtype a i32,i64\na: .globl a\n",
+        ".text\n.globl a\n.tagtype a i32, i64\na:\n",
+        ".section .text.a,\"\",@\n.globl a\n.tagtype a i32, i64\na:\n",
+        ".section\t.text, \"\", @\n.globl a\n.tagtype a i32, i64\na:\n",
+    ] {
+        assert_eq!(crate::tag_asm::assemble(text).as_ref(), Some(&obj), "{text:?}");
+    }
+}
+
+/// Anything but the definition of tags is left to an assembler.
+#[test]
+fn tag_assembly_leaves_everything_else_to_the_assembler() {
+    for text in [
+        "",
+        "# nothing\n",
+        // A function, data, an instruction.
+        ".globl f\n.type f,@function\nf:\n.functype f () -> ()\nend_function\n",
+        ".globl a\n.tagtype a i32\na:\nnop\n",
+        ".globl a\n.tagtype a i32\na:\n.int32 0\n",
+        ".globl a\n.tagtype a i32\na:\n.globl d\nd:\n",
+        ".globl a\n.tagtype a i32\na:\n.size a, 4\n",
+        ".globl a\n.type a,@object\n.tagtype a i32\na:\n",
+        ".section .data.a,\"\",@\n.globl a\n.tagtype a i32\na:\n",
+        ".section .custom_section.x,\"\",@\n.globl a\n.tagtype a i32\na:\n",
+        ".section .text.a,\"G\",@,a,comdat\n.globl a\n.tagtype a i32\na:\n",
+        ".file \"a.rs\"\n.globl a\n.tagtype a i32\na:\n",
+        "\t.intel_syntax noprefix\n.globl a\n.tagtype a i32\na:\n",
+        // A tag of another object: a type or a binding, and no label.
+        ".globl a\n.tagtype a i32\n",
+        ".tagtype a i32\n",
+        ".globl a\n.tagtype a i32\na:\n.globl b\n",
+        ".globl a\n.tagtype a i32\na:\n.tagtype b i32\n",
+        // What an assembler refuses, or reads otherwise.
+        ".globl a\n.tagtype a i32\na:\na:\n",
+        ".globl a\n.tagtype a i31\na:\n",
+        ".globl a\n.tagtype a i32 i64\na:\n",
+        ".globl a\n.tagtype a i32,\na:\n",
+        ".globl a\n.tagtype a, i32\na:\n",
+        ".globl a\n.tagtype\na:\n",
+        ".globl\n.tagtype a i32\na:\n",
+        ".globl a,\n.tagtype a i32\na:\n",
+        ".globl a /* b */\n.tagtype a i32\na:\n",
+        ".globl \"a\"\n.tagtype \"a\" i32\n\"a\":\n",
+        ".globl .La\n.tagtype .La i32\n.La:\n",
+        ".globl a@b\n.tagtype a@b i32\na@b:\n",
+        ".globl a\n.tagtype a i32\na = 1\n",
+        ".GLOBL a\n.tagtype a i32\na:\n",
+    ] {
+        assert!(crate::tag_asm::assemble(text).is_none(), "{text:?}");
+    }
+}
+
+/// `rust-lld` resolves the tag a Forge object imports with the one the
+/// assembly defines, and the module exports it.
+#[test]
+fn runtime_linked_tag_is_the_tag_of_the_assembly() {
+    use std::process::Command;
+
+    let module = unwinding_object(
+        r#"
+decl @__forge_wasm_throw(i32, i32) import
+func @thrower(i32) export {
+block0(x: i32):
+  z = iconst.i32 0
+  call @__forge_wasm_throw(z, x)
+  trap 1
+}
+func @catcher(i32) -> i32 export {
+block0(x: i32):
+  call @thrower(x)
+  invoke block1, unwind block2
+block1:
+  return x
+block2:
+  e = landingpad
+  return e
+}
+"#,
+    );
+    let tag = crate::tag_asm::assemble(CPP_EXCEPTION_ASM).unwrap();
+    let Some(lld) = runtime_linker() else { return };
+    let Some(node_flags) = node_exnref_flags() else { return };
+    let tmp = std::env::temp_dir().join(format!("forge-wasm-tag-asm-{}", std::process::id()));
+    std::fs::create_dir(&tmp).unwrap();
+    let wasm_path = tmp.join("module.wasm");
+    std::fs::write(tmp.join("module.o"), module).unwrap();
+    std::fs::write(tmp.join("tag.o"), tag).unwrap();
+    // No `--allow-undefined`: the tag must come from `tag.o`.
+    let link = Command::new(lld)
+        .args(["-flavor", "wasm", "--no-entry", "--export=thrower", "--export=catcher", "--export=__cpp_exception"])
+        .arg(tmp.join("module.o"))
+        .arg(tmp.join("tag.o"))
+        .arg("-o")
+        .arg(&wasm_path)
+        .output()
+        .unwrap();
+    if !link.status.success() {
+        std::fs::remove_dir_all(&tmp).unwrap();
+        panic!("rust-lld failed: {}", String::from_utf8_lossy(&link.stderr));
+    }
+    let js = r#"const assert = require("node:assert/strict");
+        const mod = new WebAssembly.Module(require("node:fs").readFileSync(process.argv[1]));
+        assert.deepEqual(WebAssembly.Module.imports(mod), []);
+        const e = new WebAssembly.Instance(mod, {}).exports;
+        const tag = e.__cpp_exception;
+        assert.ok(tag instanceof WebAssembly.Tag);
+        assert.equal(e.catcher(41), 41);
+        assert.throws(() => e.thrower(7), err => err instanceof WebAssembly.Exception && err.is(tag) && err.getArg(tag, 0) === 7);"#;
+    let run = Command::new("node").args(node_flags).args(["-e", js]).arg(&wasm_path).output().unwrap();
+    std::fs::remove_dir_all(&tmp).unwrap();
+    assert!(run.status.success(), "node failed: {}", String::from_utf8_lossy(&run.stderr));
+}

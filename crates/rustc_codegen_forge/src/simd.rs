@@ -4103,6 +4103,25 @@ pub(crate) fn codegen_llvm_intrinsic_call<'tcx>(
         ret.write_cvalue(fx, CValue::by_val(r, ret.layout()));
         return;
     }
+    // `llvm.wasm.throw(tag, exception)` (std's `_Unwind_RaiseException` on
+    // wasm32): the `throw` instruction of tag 0, `__cpp_exception`, which
+    // the wasm backend emits in place of the call. Control leaves for
+    // whatever catches, a landing pad of this function included.
+    if fx.tcx.sess.target.arch == rustc_target::spec::Arch::Wasm32 && name == "llvm.wasm.throw" {
+        if args.len() != 2 {
+            fx.tcx.dcx().span_fatal(span, format!("`{name}` takes 2 arguments"));
+        }
+        if !fx.mcx.module.decls.wasm_features.contains(forge_ir::WasmFeatures::EXCEPTION_HANDLING) {
+            fx.tcx.dcx().span_fatal(span, format!("`{name}` needs -Ctarget-feature=+exception-handling on wasm32"));
+        }
+        let values: Vec<_> = (0..args.len()).map(|i| op(fx, i).load_scalar(fx)).collect();
+        let ptr = fx.ptr_ty();
+        let id = fx.mcx.lib_func(forge_ir::wasm_intrinsic::THROW, &[Type::I32, ptr], &[]);
+        fx.mcx.module.decls.funcs[id.index()].nounwind = false;
+        fx.bcx.call(id, &values, &[]);
+        crate::base::invoke_after_call(fx, true);
+        return;
+    }
     // x86: spin-loop hint and fences.
     match name {
         "llvm.x86.sse2.pause" => return,

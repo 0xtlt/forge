@@ -113,6 +113,10 @@ pub enum RelocTarget {
     /// WebAssembly `__tls_base` global: the address of the running
     /// thread's block of thread-local data.
     WasmTlsBase,
+    /// WebAssembly `__cpp_exception` tag: the exceptions of the Itanium
+    /// C++ ABI, which Rust panics are (one `i32`, the address of the
+    /// `_Unwind_Exception`).
+    WasmCppException,
 }
 
 /// Relocation kinds. Names follow the instruction field being patched, not a
@@ -189,6 +193,8 @@ pub enum RelocKind {
     /// WebAssembly `R_WASM_MEMORY_ADDR_TLS_SLEB` (5-byte padded SLEB128,
     /// with addend): the offset of a thread-local from `__tls_base`.
     WasmMemoryAddrTlsSleb,
+    /// WebAssembly `R_WASM_TAG_INDEX_LEB` (5-byte padded ULEB128).
+    WasmTagIndexLeb,
 }
 
 #[derive(serde::Serialize, serde::Deserialize, Copy, Clone, PartialEq, Eq, Hash, Debug)]

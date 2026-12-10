@@ -159,8 +159,12 @@ fn init_common(sess: &InitSession) {
         sess.dcx().fatal(format!("rustc_codegen_forge: {e}"));
     }
     if sess.target.arch == Arch::Wasm32 {
-        if sess.opts.cg.panic.unwrap_or(sess.target.panic_strategy).unwinds() {
-            sess.dcx().fatal("rustc_codegen_forge: wasm32 panic=unwind requires LLVM; use -Cpanic=abort with Forge");
+        // Unwinding is WebAssembly exception handling (`try_table`,
+        // `throw`); Forge has no other scheme for wasm32.
+        if sess.opts.cg.panic.unwrap_or(sess.target.panic_strategy).unwinds() && !wasm_exception_handling_enabled(sess) {
+            sess.dcx().fatal(
+                "rustc_codegen_forge: wasm32 panic=unwind needs the `exception-handling` target feature; drop -Ctarget-feature=-exception-handling or use -Cpanic=abort",
+            );
         }
         let cli_cpu = sess.opts.cg.target_cpu.as_deref();
         if let Some(e) = wasm1_error(cli_cpu, sess.target.cpu.as_ref(), &sess.target.features, &sess.opts.cg.target_feature) {
@@ -261,6 +265,12 @@ impl CodegenBackend for ForgeCodegenBackend {
                 // `forge-wasm` emit `return_call` (`base.rs` reads it back).
                 if wasm_tail_call_enabled(sess) {
                     features.push(Symbol::intern("tail-call"));
+                }
+                // `cfg(target_feature = "exception-handling")`, and what
+                // lets `forge-wasm` lower landing pads to `try_table`
+                // (`base.rs` reads it back).
+                if wasm_exception_handling_enabled(sess) {
+                    features.push(Symbol::intern("exception-handling"));
                 }
                 features
             }
@@ -1225,6 +1235,52 @@ fn wasm_atomics_follow_the_cpu_and_the_last_feature() {
 pub(crate) fn wasm_tail_call_enabled(sess: &InitSession) -> bool {
     let cpu = sess.opts.cg.target_cpu.as_deref().unwrap_or(sess.target.cpu.as_ref());
     wasm_feature_enabled(cpu, sess.target.features.split(',').chain(sess.opts.cg.target_feature.split(',')), "tail-call")
+}
+
+/// Whether wasm32 code may use WebAssembly exception handling: the
+/// `exception-handling` feature. `-Ctarget-cpu=bleeding-edge` enables it,
+/// and so does a panic strategy that unwinds (rustc implies the feature
+/// there, as unwinding has no other implementation on wasm32); the last of
+/// `+exception-handling`/`-exception-handling` wins, as with LLVM. Landing
+/// pads are then `try_table`s.
+pub(crate) fn wasm_exception_handling_enabled(sess: &InitSession) -> bool {
+    let cpu = sess.opts.cg.target_cpu.as_deref().unwrap_or(sess.target.cpu.as_ref());
+    let unwinds = sess.opts.cg.panic.unwrap_or(sess.target.panic_strategy).unwinds();
+    wasm_exception_handling_feature(cpu, unwinds, sess.target.features.split(',').chain(sess.opts.cg.target_feature.split(',')))
+}
+
+/// [`wasm_exception_handling_enabled`] of a CPU, whether panics unwind, and
+/// the feature flags in order: the target's, then the command line's.
+fn wasm_exception_handling_feature<'a>(cpu: &str, unwinds: bool, flags: impl Iterator<Item = &'a str> + Clone) -> bool {
+    // The flags decide alone when one of them names the feature.
+    let off = wasm_feature_enabled("generic", flags.clone(), "exception-handling");
+    let on = wasm_feature_enabled("bleeding-edge", flags, "exception-handling");
+    if on == off { on } else { unwinds || cpu == "bleeding-edge" }
+}
+
+#[cfg(test)]
+#[test]
+fn wasm_exception_handling_follows_the_cpu_the_panic_strategy_and_the_last_flag() {
+    let on = |cpu: &str, unwinds: bool, flags: &str| wasm_exception_handling_feature(cpu, unwinds, "".split(',').chain(flags.split(',')));
+    for cpu in ["generic", "mvp", "lime1"] {
+        // Off unless asked for, or needed to unwind.
+        assert!(!on(cpu, false, ""));
+        assert!(on(cpu, true, ""));
+        assert!(on(cpu, false, "+exception-handling"));
+        assert!(on(cpu, false, "+simd128, +exception-handling ,-atomics"));
+        // The last flag wins, over the panic strategy too.
+        assert!(!on(cpu, false, "+exception-handling,-exception-handling"));
+        assert!(on(cpu, false, "-exception-handling,+exception-handling"));
+        assert!(!on(cpu, true, "-exception-handling"));
+        assert!(!on(cpu, true, "+exception-handling,-exception-handling"));
+        // Other features do not decide it.
+        assert!(!on(cpu, false, "+tail-call,+exception-handling-x,+xexception-handling"));
+    }
+    assert!(on("bleeding-edge", false, ""));
+    assert!(on("bleeding-edge", true, ""));
+    assert!(!on("bleeding-edge", false, "-exception-handling"));
+    assert!(!on("bleeding-edge", true, "-exception-handling"));
+    assert!(on("bleeding-edge", false, "-exception-handling,+exception-handling"));
 }
 
 /// Whether the optional wasm32 feature `name` is on for `-Ctarget-cpu=cpu`

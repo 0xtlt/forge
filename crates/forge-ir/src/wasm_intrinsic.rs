@@ -44,6 +44,20 @@ pub enum WasmIntrinsicKind {
     /// no call. In every other shape the tail call cannot be guaranteed and
     /// the backend refuses the function instead of growing the stack.
     MustTail,
+    /// `throw` of the `__cpp_exception` tag: `(tag: i32, exception: ptr)`,
+    /// which never returns (`llvm.wasm.throw`, what std's
+    /// `_Unwind_RaiseException` is on `wasm32-unknown-unknown`). The tag
+    /// must be the constant 0, LLVM's number for that tag. Needs the
+    /// `exception-handling` feature.
+    Throw,
+    /// What a landing pad that catches does first with its exception:
+    /// `(exception: ptr) -> ptr`, the address of the `_Unwind_Exception`
+    /// when the exception is of the `__cpp_exception` tag. Any other one
+    /// (the embedder's: a JavaScript `Error`, another tag) has no address
+    /// and is not Rust's to catch: it is thrown again, unchanged, to the
+    /// pad this call unwinds to or out of the function, as it goes past
+    /// LLVM's `catch` of the tag. Needs the `exception-handling` feature.
+    Catch,
 }
 
 /// Declarative entry in [`WASM_INTRINSICS`].
@@ -79,10 +93,20 @@ pub const WASM_INTRINSICS: &[WasmIntrinsic] = &[
     // Not pure: where it is says where the caller's frame ends, so it is
     // never moved, merged with another one or removed.
     spec("musttail", WasmIntrinsicKind::MustTail, false),
+    // Never returns: control goes to whatever catches the exception.
+    spec("throw", WasmIntrinsicKind::Throw, false),
+    // Throws again what it does not catch.
+    spec("catch", WasmIntrinsicKind::Catch, false),
 ];
 
 /// Symbol of the [`WasmIntrinsicKind::MustTail`] marker.
 pub const MUSTTAIL: &str = "__forge_wasm_musttail";
+
+/// Symbol of the [`WasmIntrinsicKind::Throw`] pseudo-op.
+pub const THROW: &str = "__forge_wasm_throw";
+
+/// Symbol of the [`WasmIntrinsicKind::Catch`] pseudo-op.
+pub const CATCH: &str = "__forge_wasm_catch";
 
 /// Resolves a `__forge_wasm_*` symbol name against [`WASM_INTRINSICS`].
 pub fn lookup(symbol: &str) -> Option<WasmIntrinsic> {
@@ -142,6 +166,25 @@ mod tests {
         assert!(!is_pure(MUSTTAIL));
         assert_eq!(MUSTTAIL, format!("{WASM_INTRINSIC_PREFIX}musttail"));
         assert_eq!(lookup("__forge_wasm_musttail_call"), None);
+    }
+
+    #[test]
+    fn throw_is_registered_and_never_pure() {
+        let throw = lookup(THROW).unwrap();
+        assert_eq!((throw.kind, throw.pure), (WasmIntrinsicKind::Throw, false));
+        assert!(!is_pure(THROW));
+        assert_eq!(THROW, format!("{WASM_INTRINSIC_PREFIX}throw"));
+        assert_eq!(lookup("__forge_wasm_throw_ref"), None);
+        assert_eq!(lookup("__forge_wasm_rethrow"), None);
+    }
+
+    #[test]
+    fn catch_is_registered_and_never_pure() {
+        let catch = lookup(CATCH).unwrap();
+        assert_eq!((catch.kind, catch.pure), (WasmIntrinsicKind::Catch, false));
+        assert!(!is_pure(CATCH));
+        assert_eq!(CATCH, format!("{WASM_INTRINSIC_PREFIX}catch"));
+        assert_eq!(lookup("__forge_wasm_catch_all"), None);
     }
 
     #[test]

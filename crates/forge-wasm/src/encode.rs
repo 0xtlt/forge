@@ -9,6 +9,8 @@ pub enum ValType {
     F32 = 0x7D,
     F64 = 0x7C,
     V128 = 0x7B,
+    /// `exnref` (`exception-handling`): a caught exception, or null.
+    ExnRef = 0x69,
 }
 
 /// WebAssembly section IDs (standard binary format).

@@ -163,8 +163,36 @@ pub(super) fn is_wasm32(target: &str) -> bool {
     target.starts_with("wasm32-")
 }
 
-pub(super) fn allows_forge_unwind(target: &str, panic_abort: bool) -> bool {
-    panic_abort || !is_wasm32(target)
+/// May Forge compile a unit for `target` that panics this way? wasm32 code
+/// only unwinds with WebAssembly exception handling (`wasm_eh`,
+/// [`wasm_exception_handling`]): without the feature it is LLVM's.
+pub(super) fn allows_forge_unwind(target: &str, panic_abort: bool, wasm_eh: bool) -> bool {
+    panic_abort || !is_wasm32(target) || wasm_eh
+}
+
+/// Do the `-C target-cpu` and `-C target-feature` among `args` turn the
+/// `exception-handling` feature on for wasm32? `-C target-cpu=bleeding-edge`
+/// has it; the last `+exception-handling` or `-exception-handling` wins, as
+/// with LLVM. Forge then compiles the unit's landing pads to `try_table`s.
+pub(super) fn wasm_exception_handling<'a>(args: impl Iterator<Item = (&'a str, &'a str)>) -> bool {
+    let mut cpu = "generic";
+    let mut flag = None;
+    for (key, value) in codegen_options(args) {
+        match key.as_ref() {
+            "target-cpu" => cpu = value.unwrap_or_default(),
+            "target-feature" => {
+                for feature in value.unwrap_or_default().split(',') {
+                    match feature.trim() {
+                        "+exception-handling" => flag = Some(true),
+                        "-exception-handling" => flag = Some(false),
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    flag.unwrap_or(cpu == "bleeding-edge")
 }
 
 /// The WebAssembly 2.0 feature Forge's wasm32 code always uses that the
@@ -568,7 +596,9 @@ impl<'a> Invocation<'a> {
     }
 
     fn panic_allows_forge(&self) -> bool {
-        allows_forge_unwind(self.effective_target(), self.panic_abort)
+        let target = self.effective_target();
+        let wasm_eh = is_wasm32(target) && wasm_exception_handling(self.hashed.iter().copied());
+        allows_forge_unwind(target, self.panic_abort, wasm_eh)
     }
 
     /// The feature that makes this wasm32 unit WebAssembly 1.0 (MVP) code,
@@ -608,7 +638,8 @@ impl<'a> Invocation<'a> {
     /// compile but for how it panics, the WebAssembly features it turns off
     /// or the backend its flags select, goes to another backend (completes
     /// "`crate` ..."). The front-end refuses a build whose profile unwinds
-    /// on wasm32 before cargo runs; RUSTFLAGS (`-C panic=unwind`,
+    /// on wasm32 before cargo runs, unless its flags may turn
+    /// `exception-handling` on; RUSTFLAGS (`-C panic=unwind`,
     /// `-C target-cpu=mvp`, `-Zcodegen-backend`) only show here.
     /// The standard library's crates that [`Invocation::uses_forge`] leaves
     /// to LLVM under `-Zbuild-std` are not refused: the prebuilt standard
@@ -631,11 +662,12 @@ impl<'a> Invocation<'a> {
             }
             // The user's own `-Zcodegen-backend=<Forge's plugin>`.
             Some(_) => None,
-            // Only wasm32 code that unwinds, or that is not WebAssembly 2.0,
-            // is LLVM's.
-            None if !self.panic_allows_forge() => {
-                Some("would be compiled with LLVM, as it unwinds (-C panic=unwind) and Forge compiles wasm32 code only with -Cpanic=abort".into())
-            }
+            // Only wasm32 code that unwinds without exception handling, or
+            // that is not WebAssembly 2.0, is LLVM's.
+            None if !self.panic_allows_forge() => Some(
+                "would be compiled with LLVM, as it unwinds (-C panic=unwind) and Forge compiles wasm32 code that unwinds only with -Ctarget-feature=+exception-handling"
+                    .into(),
+            ),
             None => self.wasm1_feature().map(|feature| {
                 format!(
                     "would be compiled with LLVM, as its flags turn `{feature}` off (-C target-cpu or -C target-feature) and Forge compiles wasm32 code only for WebAssembly 2.0"
@@ -7681,6 +7713,48 @@ mod tests {
         }
     }
 
+    /// wasm32 code that unwinds is Forge's with WebAssembly exception
+    /// handling (`try_table`), and LLVM's without: the feature as the
+    /// unit's flags leave it, the last mention winning.
+    #[test]
+    fn wasm_unwind_uses_forge_with_exception_handling() {
+        let f = Fixture::new("wasm-unwind-eh");
+        let ctx = Ctx { cross: true, unwind: true, ..f.ctx.clone() };
+        let strict = Ctx { no_llvm_fallback: true, ..ctx.clone() };
+        let eh = |flags: &str| wasm_exception_handling(flags.split_whitespace().map(|option| ("-C", option)));
+        assert!(!eh(""));
+        assert!(eh("target-feature=+exception-handling"));
+        assert!(eh("target_feature=+simd128,+exception-handling"));
+        assert!(eh("target-cpu=bleeding-edge"));
+        assert!(eh("target-cpu=bleeding-edge target-cpu=generic target-feature=+exception-handling"));
+        assert!(!eh("target-cpu=bleeding-edge target-cpu=generic"));
+        assert!(!eh("target-cpu=bleeding-edge target-feature=-exception-handling"));
+        assert!(!eh("target-feature=+exception-handling target-feature=+simd128,-exception-handling"));
+        assert!(eh("target-feature=-exception-handling,+exception-handling"));
+        assert!(!eh("target-feature=+exception-handling-x,+tail-call"));
+        for target in ["wasm32-wasip1", "wasm32-wasip1-threads", "wasm32-wasip2", "wasm32-unknown-unknown"] {
+            let abort = format!("{} --target {target}", f.cmdline());
+            let unwind = abort.replace("-C panic=abort", "");
+            for on in ["-Ctarget-feature=+exception-handling", "-C target-cpu=bleeding-edge", "-Ctarget-feature=-exception-handling,+exception-handling"] {
+                for cmd in [format!("{unwind} {on}"), format!("{abort} -Cpanic=unwind {on}"), format!("{abort} {on}")] {
+                    let inv = parse_invocation(&cmd).unwrap();
+                    assert!(inv.uses_forge(&ctx), "{cmd}");
+                    assert_eq!(inv.refused(&strict), None, "{cmd}");
+                }
+            }
+            for off in ["", "-Ctarget-feature=+exception-handling,-exception-handling", "-Ctarget-cpu=bleeding-edge -Ctarget-feature=-exception-handling"] {
+                let cmd = format!("{abort} -Cpanic=unwind {off}");
+                let inv = parse_invocation(&cmd).unwrap();
+                assert!(!inv.uses_forge(&ctx), "{cmd}");
+                let why = inv.refused(&strict).unwrap();
+                assert!(why.ends_with("only with -Ctarget-feature=+exception-handling"), "{why}");
+            }
+        }
+        // A native target unwinds whatever the feature flags say.
+        let native = format!("{} -Ctarget-feature=-exception-handling", f.cmdline().replace("-C panic=abort", ""));
+        assert!(parse_invocation(&native).unwrap().panic_allows_forge());
+    }
+
     /// Forge compiles wasm32 code for WebAssembly 2.0 only. A unit whose
     /// flags ask for WebAssembly 1.0 (MVP) code goes to LLVM, which honors
     /// them; `--no-llvm-fallback` refuses it.
@@ -7821,7 +7895,8 @@ mod tests {
         assert!(allowed(&unwind, WINDOWS_GNU));
         assert!(allowed(&unwind, WINDOWS_MSVC));
         assert!(allowed(&abort, WINDOWS_MSVC));
-        // wasm32 is the one target that only unwinds with an explicit abort.
+        // wasm32 is the one target that needs an explicit abort (or
+        // exception handling) for Forge to compile it.
         assert!(!allowed(&unwind, "wasm32-wasip1"));
         assert!(allowed(&abort, "wasm32-wasip1"));
         assert!(parse_invocation(&unwind).unwrap().panic_allows_forge());
@@ -8146,7 +8221,8 @@ mod tests {
             assert_eq!(refused(&strict, &format!("{abort} -Cpanic=unwind")), None);
             assert_eq!(refused(&strict, &overridden.replace("dep-info,metadata,link", "dep-info,metadata")), None);
         }
-        // Forge compiles MSVC code that unwinds, as any other but wasm32's.
+        // Forge compiles MSVC code that unwinds, as any other but wasm32's
+        // without exception handling.
         let msvc = format!("{abort} --target={WINDOWS_MSVC} -Cpanic=unwind");
         let msvc = parse_invocation(&msvc).unwrap();
         assert_eq!(msvc.refused(&strict), None);

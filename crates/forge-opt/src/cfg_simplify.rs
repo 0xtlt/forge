@@ -65,6 +65,18 @@ fn cleanup_code(f: &Function) -> Vec<bool> {
 /// cleanups that inlining puts under a catching call are catch handlers
 /// themselves, and still jump.)
 ///
+/// With WebAssembly exception handling
+/// ([`WasmFeatures::EXCEPTION_HANDLING`]) no resume under a catching call
+/// jumps to its pad. A pad is entered there by the catch clause its code
+/// asks for, and a handler may read the address of its exception: that
+/// is `catch $__cpp_exception`, which the exceptions of the embedder (a
+/// JavaScript `Error`, another tag) go past. A cleanup that continued in
+/// such a handler would be entered as it is, and they would skip what the
+/// cleanup drops. It keeps its resume instead: `catch_all_ref`, the
+/// cleanup, `throw_ref`. A cleanup still jumps into the cleanup it
+/// resumes to under a call that does not catch: neither reads the
+/// exception, both throw it again.
+///
 /// A pass of the late pipeline only (`chain_resumes`): a body is judged
 /// for inlining with its `_Unwind_Resume` calls. Without them the bodies
 /// that hold inlined cleanups look smaller and more of them are copied
@@ -88,6 +100,9 @@ pub fn chain_resumes(f: &mut Function, cx: &PassCtx) -> bool {
             continue;
         }
         if catch && cx.decls.msvc_eh && cleanup.get_or_insert_with(|| cleanup_code(f))[b.index()] {
+            continue;
+        }
+        if catch && cx.decls.wasm_features.contains(WasmFeatures::EXCEPTION_HANDLING) {
             continue;
         }
         let &[e] = f.list(args) else { continue };

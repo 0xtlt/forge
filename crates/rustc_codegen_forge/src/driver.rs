@@ -1466,7 +1466,8 @@ fn main() {
 
 /// Assembles the module's assembly text (`global_asm!` and the wrappers of
 /// out-of-line `asm!` blocks, each wrapper once) with the system assembler
-/// into an object next to the module's own.
+/// into an object next to the module's own. wasm32 assembly that only
+/// defines tags is assembled here.
 fn assemble_text(
     output_filenames: &rustc_session::config::OutputFilenames,
     name: &str,
@@ -1492,6 +1493,14 @@ fn assemble_text(
         && module.asm_syms.is_empty() && asm.iter().all(|(sym, _)| sym.starts_with("__forge_asm_x86_"));
     let extension = if generated { crate::lto::GENERATED_ASM_EXT } else { "asm.o" };
     let object = output_filenames.temp_path_ext_for_cgu(extension, name);
+    // Assembly that only defines tags (std's `__cpp_exception`) needs no
+    // assembler, and the host's may not know wasm32 (Apple's clang, MSVC's).
+    if triple.starts_with("wasm32-")
+        && let Some(bytes) = crate::backend::assemble_wasm_tags(&text)
+    {
+        std::fs::write(&object, bytes).map_err(|e| format!("error writing assembly object file: {e}"))?;
+        return Ok(Some(object));
+    }
     let source = output_filenames.temp_path_ext_for_cgu("asm.s", name);
     std::fs::write(&source, text).map_err(|e| format!("error writing assembly file: {e}"))?;
     // Both errors start like a failure of Forge's own code generation, so
