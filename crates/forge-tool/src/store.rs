@@ -5773,17 +5773,37 @@ impl Store {
                 let final_link = m.final_link;
                 let mut blobs = m.into_blob_ids();
                 let mut incr = None;
-                if let Some(ip) = unit_incr_path(&path)
-                    && let Ok(md) = fs::symlink_metadata(&ip)
-                    && md.is_file()
-                {
-                    let ilen = md.len();
-                    if let Some(inc) = read_manifest_text(&ip).ok().and_then(|s| IncrementalSession::parse(&s)) {
-                        blobs.extend(inc.into_blob_ids());
-                        report.bytes_left += ilen;
-                        incr = Some((ip, ilen));
-                    } else if fs::remove_file(&ip).is_ok() {
-                        report.bytes_freed += ilen;
+                if let Some(ip) = unit_incr_path(&path) {
+                    match fs::symlink_metadata(&ip) {
+                        Ok(md) if md.is_file() => {
+                            let ilen = md.len();
+                            if let Some(inc) = read_manifest_text(&ip).ok().and_then(|s| IncrementalSession::parse(&s)) {
+                                blobs.extend(inc.into_blob_ids());
+                                report.bytes_left += ilen;
+                                incr = Some((ip, ilen));
+                            } else {
+                                match fs::remove_file(&ip) {
+                                    Ok(()) => report.bytes_freed += ilen,
+                                    // Gone since it was listed.
+                                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                                    // Left there: the files it names may still be in use.
+                                    Err(e) => {
+                                        return Err(io::Error::new(
+                                            e.kind(),
+                                            format!("cannot read or remove the incremental record {}: {e}", ip.display()),
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+                        Ok(_) => {}
+                        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                        Err(e) => {
+                            return Err(io::Error::new(
+                                e.kind(),
+                                format!("cannot read the incremental record {}: {e}", ip.display()),
+                            ));
+                        }
                     }
                 }
                 kept.push(KeptUnit { path, mtime, final_link, len, incr, blobs });
@@ -9184,6 +9204,39 @@ mod tests {
         let r = gc.join().unwrap();
         assert_eq!((r.units_removed, r.blobs_removed), (1, 1));
         assert!(store.manifests(&"a".repeat(64)).next().is_none());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// An incremental record a collection cannot read may name blobs that
+    /// are still in use. It is not a collection's to sweep.
+    #[cfg(unix)]
+    #[test]
+    fn gc_fails_instead_of_sweeping_blobs_of_an_unreadable_incremental_record() {
+        use std::os::unix::fs::PermissionsExt;
+        if running_as_root() {
+            return; // Permissions do not stop root.
+        }
+        let dir = test_dir("gc-unreadable-incr");
+        let store = Store::open(&dir.join("store")).unwrap();
+        let (k1, k2) = ("a".repeat(64), "1".repeat(64));
+        put(&store, &dir, &k1, &k2, "kept", b"still used");
+        let content = b"incremental object";
+        let sha = store.ingest_bytes(content).unwrap();
+        let session = IncrementalSession {
+            crate_dir: "foo-1abc".into(),
+            session_dir: "s-1000-2000-abcdef".into(),
+            files: vec![IncrementalFile { name: "dep-graph.bin".into(), sha: sha.clone(), size: content.len() as u64 }],
+        };
+        store.write_incremental(&k1, &k2, &session).unwrap();
+        let incr_dir = store.incr_path(&k1, &k2).parent().unwrap().to_path_buf();
+        let set = |mode: u32| fs::set_permissions(&incr_dir, fs::Permissions::from_mode(mode)).unwrap();
+        set(0o000);
+        let gc = store.gc(&GcOpts { older_than: None, max_bytes: None, all: false });
+        set(0o700);
+        let err = gc.expect_err("a collection must not sweep an incremental record it cannot read");
+        assert!(err.to_string().contains(&incr_dir.display().to_string()), "{err}");
+        assert_eq!(store.read_blob(&sha).unwrap(), content, "the record's files are still in use");
+        assert_eq!(store.read_incremental(&k1, &k2), Some(session));
         let _ = fs::remove_dir_all(&dir);
     }
 
