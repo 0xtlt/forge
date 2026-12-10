@@ -8,6 +8,7 @@ mod common;
 use forge_aarch64::abi::Platform;
 use forge_aarch64::inst::*;
 use forge_aarch64::lower::{Lower, LowerCtx};
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 use forge_codegen::{CodegenContext, Triple};
 use forge_ir::parse::parse_module;
 
@@ -22,6 +23,7 @@ fn lower(src: &str) -> Vec<MInst> {
     std::mem::take(&mut c.insts)
 }
 
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 fn compile(src: &str) -> Vec<u32> {
     let m = parse_module(src).unwrap();
     let (_, f) = m.defined_funcs().next().unwrap();
@@ -95,6 +97,7 @@ impl Ty {
 }
 
 /// Lane `i` of `v` (`lb` bytes) as the bits of a `u64`.
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 fn lane(v: &[u8], lb: usize, i: usize) -> u64 {
     let mut b = [0u8; 8];
     b[..lb].copy_from_slice(&v[i * lb..(i + 1) * lb]);
@@ -103,6 +106,7 @@ fn lane(v: &[u8], lb: usize, i: usize) -> u64 {
 
 /// What a pairwise `op` of `x` and `y` computes: lane `i` is `op` of lanes
 /// `2i` and `2i + 1` of `x:y`.
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 fn reference(op: &str, ty: Ty, x: &[u8; 16], y: &[u8; 16]) -> [u8; 16] {
     let lb = ty.bytes();
     let xy = [x.as_slice(), y.as_slice()].concat();
@@ -129,6 +133,7 @@ fn reference(op: &str, ty: Ty, x: &[u8; 16], y: &[u8; 16]) -> [u8; 16] {
 
 /// Inputs: a fixed pattern of bytes around the signed and unsigned edges,
 /// or of floats (no NaN: a pairwise and a lane-wise add pick the same one).
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 fn inputs(ty: Ty, seed: u64) -> [u8; 16] {
     let mut s = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
     let mut next = || {
