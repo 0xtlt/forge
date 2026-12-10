@@ -93,7 +93,15 @@ impl<'a> Lower<'a> {
                 let rd = self.vreg(f.first_result(inst));
                 self.emit(MInst::Lea { sz: Sz::Q, rd, mem: AMode::InArg { off: home as i32 } });
             }
-            InstData::VariadicStart => return unsupported("initializing a native variadic argument list on x86-64"),
+            // System V: the `va_list` that `lower_params` initialized next
+            // to the register save area.
+            InstData::VariadicStart => {
+                let Some(slot) = self.c.va_area else {
+                    return Err(CodegenError::Abi("va_start outside variadic function".into()));
+                };
+                let rd = self.vreg(f.first_result(inst));
+                self.emit(MInst::StackAddr { rd, slot, off: crate::abi::VA_LIST_OFFSET });
+            }
             InstData::StackAddr { slot, offset } => {
                 let rd = self.vreg(f.first_result(inst));
                 self.stack_addr(rd, slot, offset);
@@ -1872,9 +1880,15 @@ impl<'a> Lower<'a> {
         {
             return Ok(());
         }
-        let nflat: usize = sig.params.iter().map(|p| if p.ty == Type::I128 { 2 } else { 1 }).sum();
-        let extra: SmallVec<[Type; 4]> = args[nflat.min(args.len())..].iter().map(|&a| self.ty(a)).collect();
-        let abi = classify(sig, &extra, self.c.win64)?;
+        // A variadic call may omit parameters its signature lists after
+        // `...` (the verifier only requires the fixed ones). Classify the
+        // parameters the flattened arguments cover, and the leftover
+        // arguments as anonymous ones of the types the call passes.
+        let Some((nparams, nflat)) = crate::abi::covered_params(sig, args.len()) else {
+            return Err(CodegenError::Invalid("call arguments do not match the signature".into()));
+        };
+        let extra: SmallVec<[Type; 4]> = args[nflat..].iter().map(|&a| self.ty(a)).collect();
+        let abi = crate::abi::classify_prefix(sig, nparams, &extra, self.c.win64)?;
         let win64 = crate::abi::uses_win64(sig, self.c.win64);
         let tail = self.c.tail_call == Some(inst);
         self.c.has_calls |= !tail;
@@ -1913,7 +1927,7 @@ impl<'a> Lower<'a> {
         }
         let arg_reg = |me: &mut Self, a: Value, k: usize| {
             let ty = me.ty(a);
-            let ext = if k < sig.params.len() { sig.params[k].ext } else { ArgExt::None };
+            let ext = if k < nparams { sig.params[k].ext } else { ArgExt::None };
             if win64 && ty == Type::V128 {
                 let slot = me.scratch_slot(16, 16);
                 let mem = AMode::Slot { slot, off: 0 };
@@ -1953,7 +1967,7 @@ impl<'a> Lower<'a> {
             } else if let ArgLoc::Stack(off) = loc {
                 let ty = self.ty(a);
                 let mem = AMode::OutArg { off: off as i32 };
-                let ext = if k < sig.params.len() { sig.params[k].ext } else { ArgExt::None };
+                let ext = if k < nparams { sig.params[k].ext } else { ArgExt::None };
                 if ty.is_int()
                     && let Some(c) = self.iconst(a)
                     && (ty.bits() >= 32 || ext != ArgExt::Sext)

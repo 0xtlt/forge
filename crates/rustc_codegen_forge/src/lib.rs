@@ -60,6 +60,8 @@ mod num;
 mod place;
 mod shims;
 mod simd;
+#[cfg(all(test, unix))]
+mod source_tests;
 mod timings;
 
 use std::any::Any;

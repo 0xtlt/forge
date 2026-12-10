@@ -811,6 +811,89 @@ pub(crate) fn has_pointer_varargs(tcx: TyCtxt<'_>) -> bool {
         || tcx.sess.target.arch == rustc_target::spec::Arch::Wasm32
 }
 
+/// How the target's `VaList` reaches the anonymous arguments of a
+/// C-variadic definition.
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub(crate) enum VaListKind {
+    /// A pointer that walks the caller's argument slots.
+    Pointer,
+    /// The System V x86-64 `__va_list_tag`: two register save area offsets,
+    /// the stack argument pointer and the register save area pointer.
+    SysV64,
+}
+
+/// `None`: Forge cannot define C-variadic functions for the target yet.
+pub(crate) fn va_list_kind(tcx: TyCtxt<'_>) -> Option<VaListKind> {
+    if has_pointer_varargs(tcx) {
+        Some(VaListKind::Pointer)
+    } else if tcx.sess.target.arch == rustc_target::spec::Arch::X86_64 && tcx.data_layout.pointer_size().bytes() == 8 {
+        Some(VaListKind::SysV64)
+    } else {
+        None
+    }
+}
+
+/// Size of the System V x86-64 `__va_list_tag`.
+const SYSV64_VA_LIST_SIZE: u64 = 24;
+/// End of the integer part of the System V x86-64 register save area
+/// (`rdi`..`r9`), and of the whole area (then `xmm0`..`xmm7`).
+const SYSV64_GP_END: i64 = 48;
+const SYSV64_FP_END: i64 = 176;
+
+/// `va_arg` on a System V x86-64 `__va_list_tag` (AMD64 ABI 3.5.7):
+/// returns the address of the next argument, of `layout`, and steps `list`
+/// past it. Every `VaArgSafe` type is one scalar: an integer or pointer in
+/// one or two general-purpose registers, or a float in one vector register.
+pub(crate) fn sysv64_va_arg<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, list: Value, layout: TyAndLayout<'tcx>, span: rustc_span::Span) -> Value {
+    let BackendRepr::Scalar(scalar) = layout.backend_repr else {
+        fx.tcx.dcx().span_fatal(span, format!("rustc_codegen_forge: `va_arg` of non-scalar type `{}` is not supported", layout.ty));
+    };
+    let size = layout.size.bytes();
+    // The offset field to step, its distance from one register to the
+    // next, and the end of that part of the register save area.
+    let (field, step, end) = match scalar.primitive() {
+        rustc_abi::Primitive::Float(_) => (4, size.next_multiple_of(16) as i64, SYSV64_FP_END),
+        rustc_abi::Primitive::Int(..) | rustc_abi::Primitive::Pointer(_) => (0, size.next_multiple_of(8) as i64, SYSV64_GP_END),
+    };
+    let ptr = fx.ptr_ty();
+    let flags = MemFlags::default();
+    let in_reg = fx.bcx.create_block();
+    let in_mem = fx.bcx.create_block();
+    let done = fx.bcx.create_block();
+    let addr = fx.bcx.append_block_param(done, ptr);
+
+    let offset = fx.bcx.load(Type::I32, flags, list, field);
+    let fits = fx.bcx.icmp_imm(IntCC::Ule, offset, end - step);
+    fx.bcx.brif(fits, in_reg, &[], in_mem, &[]);
+    fx.bcx.seal_block(in_reg);
+    fx.bcx.seal_block(in_mem);
+
+    fx.bcx.switch_to_block(in_reg);
+    let save_area = fx.bcx.load(ptr, flags, list, 16);
+    let wide = fx.bcx.int_cast(offset, ptr, false);
+    let reg_addr = fx.bcx.iadd(save_area, wide);
+    let next = fx.bcx.iadd_imm(offset, step);
+    fx.bcx.store(flags, next, list, field);
+    fx.bcx.jump(done, &[reg_addr]);
+
+    // A stack argument takes whole eightbytes; one aligned to more than
+    // eight bytes (`i128`, `f128`) starts at a multiple of its alignment.
+    fx.bcx.switch_to_block(in_mem);
+    let mut mem_addr = fx.bcx.load(ptr, flags, list, 8);
+    let align = layout.align.bytes() as i64;
+    if align > 8 {
+        let rounded = fx.bcx.iadd_imm(mem_addr, align - 1);
+        mem_addr = fx.bcx.band_imm(rounded, -align);
+    }
+    let after = fx.bcx.iadd_imm(mem_addr, size.next_multiple_of(8) as i64);
+    fx.bcx.store(flags, after, list, 8);
+    fx.bcx.jump(done, &[mem_addr]);
+
+    fx.bcx.seal_block(done);
+    fx.bcx.switch_to_block(done);
+    addr
+}
+
 pub(crate) fn codegen_fn_prelude<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, start_block: Block, locals: IndexVec<Local, LocalInfo<'tcx>>) {
     let block_params: SmallVec<[Value; 8]> = SmallVec::from_slice(fx.bcx.func.block_params(start_block));
     let mut params = block_params.as_slice();
@@ -822,19 +905,48 @@ pub(crate) fn codegen_fn_prelude<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, start_
     };
     assert_eq!(fx.local_map.push(ret_place), RETURN_PLACE);
 
-    if fx.fn_abi.c_variadic && !has_pointer_varargs(fx.tcx) {
-        fx.tcx.dcx().span_fatal(fx.mir.span, "defining C-variadic functions is not supported by rustc_codegen_forge");
-    }
-
     let fn_abi = fx.fn_abi;
+    let va_list = fn_abi.c_variadic.then(|| {
+        let Some(kind) = va_list_kind(fx.tcx) else {
+            fx.tcx.dcx().span_fatal(
+                fx.mir.span,
+                format!(
+                    "defining C-variadic functions is not supported by rustc_codegen_forge for `{}`",
+                    fx.tcx.sess.target.llvm_target
+                ),
+            );
+        };
+        // `VaList` has the layout of the target's C ABI: the arguments of
+        // another calling convention (`win64` off Windows, `sysv64` on it)
+        // do not fit it.
+        if fx.bcx.func.sig.call_conv != forge_ir::CallConv::Default {
+            fx.tcx.dcx().span_fatal(
+                fx.mir.span,
+                format!("defining C-variadic functions with the {:?} ABI is not supported by rustc_codegen_forge", fn_abi.conv),
+            );
+        }
+        kind
+    });
+
     let mut arg_abis = fn_abi.args.iter();
     for local in fx.mir.args_iter() {
         let info = locals[local];
         let place = if fn_abi.c_variadic && local.index() == fn_abi.args.len() + 1 {
             let layout = info.layout;
             let slot = fx.create_stack_slot(layout.size.bytes() as u32, layout.align.bytes() as u32);
-            let first = fx.bcx.variadic_start();
-            slot.store(fx, first, MemFlags::default());
+            let start = fx.bcx.variadic_start();
+            match va_list.unwrap() {
+                // The address of the first anonymous argument.
+                VaListKind::Pointer => slot.store(fx, start, MemFlags::default()),
+                // The address of the `__va_list_tag` the backend built.
+                VaListKind::SysV64 => {
+                    assert_eq!(layout.size.bytes(), SYSV64_VA_LIST_SIZE, "unexpected System V `VaList` layout");
+                    for offset in [0, 8, 16] {
+                        let word = fx.bcx.load(Type::I64, MemFlags::default(), start, offset);
+                        slot.offset_i64(fx, i64::from(offset)).store(fx, word, MemFlags::default());
+                    }
+                }
+            }
             CPlace::for_ptr(slot, layout)
         } else if Some(local) == fx.mir.spread_arg {
             let ty::Tuple(tys) = info.layout.ty.kind() else { bug(format_args!("spread arg isn't a tuple")) };
@@ -1473,8 +1585,12 @@ fn codegen_call<'tcx>(
             let arg_abi = call_arg_abi(fx.tcx, fn_abi.c_variadic, &fn_abi.args[i]);
             vals.extend(adjust_arg_for_abi(fx, a.value, &arg_abi, a.is_owned));
         }
-        if fn_abi.c_variadic && fn_abi.conv != CanonAbi::C {
-            fx.tcx.dcx().span_fatal(source_info.span, "variadic call for non-C ABI");
+        // `sysv64` and `win64` take variable arguments like the C ABI of
+        // their platform; `sig_from_fn_abi` selects the convention.
+        if fn_abi.c_variadic
+            && !matches!(fn_abi.conv, CanonAbi::C | CanonAbi::X86(rustc_abi::X86Call::SysV64 | rustc_abi::X86Call::Win64))
+        {
+            fx.tcx.dcx().span_fatal(source_info.span, format!("variadic call for the {:?} ABI is not supported by rustc_codegen_forge", fn_abi.conv));
         }
         emit_call(fx, call_target, fn_abi, &vals)
     };

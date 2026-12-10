@@ -774,10 +774,20 @@ pub(crate) fn codegen_intrinsic_call<'tcx>(
             fx.bcx.store(MemFlags::default(), after, list, 0);
             ret.write_cvalue(fx, CValue::by_ref(Pointer::new(next), arg));
         }
+        sym::va_arg if crate::abi::va_list_kind(fx.tcx) == Some(crate::abi::VaListKind::SysV64) => {
+            args!(fx, args => (list));
+            let list = list.load_scalar(fx);
+            let arg = ret.layout();
+            let addr = crate::abi::sysv64_va_arg(fx, list, arg, source_info.span);
+            ret.write_cvalue(fx, CValue::by_ref(Pointer::new(addr), arg));
+        }
         // rustc supplies the native semantics for va_copy and va_end in
         // their ordinary Rust bodies (independent copy and no-op).
         sym::va_arg => {
-            fx.tcx.dcx().span_fatal(source_info.span, "C-variadic functions are not supported by rustc_codegen_forge");
+            fx.tcx.dcx().span_fatal(
+                source_info.span,
+                format!("reading C-variadic arguments is not supported by rustc_codegen_forge for `{}`", fx.tcx.sess.target.llvm_target),
+            );
         }
         _ => {
             let def = fx.tcx.intrinsic(instance.def_id()).unwrap();
