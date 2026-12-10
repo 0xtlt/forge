@@ -71,6 +71,8 @@ pub struct LowerCtx {
     pub avx2: bool,
     /// Function target features enable FMA3 (`+fma`).
     pub fma: bool,
+    /// Function target features enable VPCLMULQDQ (`+vpclmulqdq`).
+    pub vpclmulqdq: bool,
     /// Function uses 256-bit `ymm` values (`avx && func.uses_v256()`).
     pub ymm: bool,
     /// Any call in this function returns a `v256` value in `ymm`.

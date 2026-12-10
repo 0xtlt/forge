@@ -2749,6 +2749,11 @@ fn avx_ymm_and_vex128_reencoding_match_clang() {
     push(MInst::VexAluImm256 { op: sse::VPBLENDD, rd: x(8), rn: x(9), rm: x(10), imm: 0x55 }, true, true, "vpblendd ymm8, ymm9, ymm10, 0x55");
     push(MInst::VexAluImm256 { op: sse::VPERM2I128, rd: x(8), rn: x(9), rm: x(10), imm: 0x31 }, true, true, "vperm2i128 ymm8, ymm9, ymm10, 0x31");
     push(MInst::VexAluImm256 { op: sse::MPSADBW, rd: x(1), rn: x(2), rm: x(3), imm: 0x15 }, true, true, "vmpsadbw ymm1, ymm2, ymm3, 0x15");
+    // VPCLMULQDQ (`VEX.256.66.0F3A.WIG 44 /r ib`): every qword selector, low and extended registers.
+    push(MInst::VexAluImm256 { op: sse::PCLMULQDQ, rd: x(1), rn: x(2), rm: x(3), imm: 0x00 }, true, true, "vpclmulqdq ymm1, ymm2, ymm3, 0x00");
+    push(MInst::VexAluImm256 { op: sse::PCLMULQDQ, rd: x(8), rn: x(9), rm: x(10), imm: 0x01 }, true, true, "vpclmulqdq ymm8, ymm9, ymm10, 0x01");
+    push(MInst::VexAluImm256 { op: sse::PCLMULQDQ, rd: x(0), rn: x(14), rm: x(7), imm: 0x10 }, true, true, "vpclmulqdq ymm0, ymm14, ymm7, 0x10");
+    push(MInst::VexAluImm256 { op: sse::PCLMULQDQ, rd: x(13), rn: x(4), rm: x(12), imm: 0x11 }, true, true, "vpclmulqdq ymm13, ymm4, ymm12, 0x11");
     push(MInst::VexAluImm256 { op: sse::VINSERTI128, rd: x(8), rn: x(9), rm: x(10), imm: 0 }, true, true, "vinserti128 ymm8, ymm9, xmm10, 0");
     push(MInst::VexAluImm256 { op: sse::VINSERTI128, rd: x(8), rn: x(9), rm: x(10), imm: 1 }, true, true, "vinserti128 ymm8, ymm9, xmm10, 1");
     push(MInst::VexUn256 { op: sse::SQRTPS, rd: x(8), rn: x(9) }, false, true, "vsqrtps ymm8, ymm9");

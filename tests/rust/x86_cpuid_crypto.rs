@@ -258,7 +258,8 @@ mod x86 {
             assert_eq!(l1.ecx & !l1_keep, 0, "unexpected leaf 1 ecx bits: {:#x}", l1.ecx);
             assert_eq!(l7_0.eax, 0, "leaf 7 subleaf 0 eax must be masked");
             assert_eq!(l7_0.ebx & !l7_ebx_keep, 0, "unexpected leaf 7 subleaf 0 ebx bits: {:#x}", l7_0.ebx);
-            assert_eq!(l7_0.ecx, 0, "leaf 7 subleaf 0 ecx must be masked");
+            // VPCLMULQDQ (10) is the one bit of leaf 7 `ecx` Forge exposes.
+            assert_eq!(l7_0.ecx & !(1 << 10), 0, "unexpected leaf 7 subleaf 0 ecx bits: {:#x}", l7_0.ecx);
             assert_eq!(l7_0.edx, 0, "leaf 7 subleaf 0 edx must be masked");
             assert_eq!((l7_1.eax, l7_1.ebx, l7_1.ecx, l7_1.edx), (0, 0, 0, 0), "leaf 7 subleaf 1 must be masked");
             assert_eq!(ext1.ecx & !(1 << 5), 0, "unexpected ext1 ecx bits: {:#x}", ext1.ecx);
@@ -296,7 +297,11 @@ mod x86 {
             }
             assert!(!is_x86_feature_detected!("avx512f"));
             assert!(!is_x86_feature_detected!("vaes"));
-            assert!(!is_x86_feature_detected!("vpclmulqdq"));
+            assert_eq!(
+                is_x86_feature_detected!("vpclmulqdq"),
+                (l7_0.ecx & (1 << 10)) != 0,
+                "vpclmulqdq std_detect vs cpuid"
+            );
             assert!(!is_x86_feature_detected!("gfni"));
             assert!(!is_x86_feature_detected!("sha512"));
             assert!(!is_x86_feature_detected!("sm3"));
