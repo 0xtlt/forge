@@ -19,6 +19,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use crate::file_lock::LockedFile;
 use crate::front::PLUGIN;
 use crate::install::Json;
 use crate::{private_tmp, sha256, store};
@@ -534,8 +535,7 @@ fn replace_files_atomically(home: &Path, swaps: &[(Option<PathBuf>, PathBuf)]) -
         #[cfg(unix)]
         std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, libc::O_NOFOLLOW);
         let file = options.open(&path).map_err(|e| io(&path, e))?;
-        file.lock().map_err(|e| io(&path, e))?;
-        file
+        LockedFile::exclusive(file).map_err(|e| io(&path, e))?
     };
     #[cfg(windows)]
     remove_old_backups(home);
