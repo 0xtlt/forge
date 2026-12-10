@@ -2011,6 +2011,15 @@ pub fn optimize_module_staged(m: &mut Module, level: OptLevel, after_inline: Opt
         }
         crate::merge_funcs::merge_direct_duplicates_pre_late(m);
     }
+    // The calls are final: a `bool` lane that only code of this module
+    // hands over needs no mask on receipt.
+    if level >= OptLevel::O1 {
+        let mut masks_gone = BitSet::new(nf);
+        crate::boolmask::run(m, &mut masks_gone);
+        for i in masks_gone.iter() {
+            early_clean[i] = 0;
+        }
+    }
     // The calls are final: parameters that always receive a private slot
     // of their caller become `noalias` and dereferenceable.
     if level >= OptLevel::O2 && std::env::var_os("FORGE_NO_ARGFACTS").is_none() {

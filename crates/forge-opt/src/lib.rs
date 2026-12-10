@@ -17,12 +17,14 @@
 //! * `FORGE_VECTORIZE=0`: keep `loop_vectorize`, `slp` and `slp_pairs` out of the pipelines.
 //! * `FORGE_NO_FNATTR=1`: no inferred function attributes ([`fnattr`]): every
 //!   call is opaque again. `FORGE_PRINT_FNATTR=1` prints the summaries.
+//! * `FORGE_NO_BOOLMASK=1`: keep every mask of a `bool` lane ([`boolmask`]).
 //! * `FORGE_NO_SRET_PROMOTE=1`: keep wasm32 `sret` results in memory
 //!   ([`sret_promote`]); `FORGE_SRET_RULE=all` promotes only callees all
 //!   of whose calls gain; `FORGE_PRINT_SRET=1` prints its decisions.
 
 pub mod alias;
 pub mod argfacts;
+pub mod boolmask;
 pub mod cfg_simplify;
 pub mod coiv;
 pub mod compact;
@@ -75,6 +77,7 @@ pub mod loop_fill;
 pub mod sroa;
 pub mod tagphi;
 pub mod tagsplit;
+pub mod taildup;
 pub mod tailmerge;
 pub mod thread;
 pub mod unroll;
@@ -189,6 +192,7 @@ pub const PASSES: &[Pass] = &[
     Pass { name: "chain_resumes", run: cfg_simplify::chain_resumes },
     Pass { name: "merge_ends", run: cfg_simplify::merge_ends },
     Pass { name: "merge_tails", run: tailmerge::run },
+    Pass { name: "tail_dup", run: taildup::run },
     Pass { name: "layout", run: layout::run },
     Pass { name: "compact", run: compact::run },
 ];
@@ -309,7 +313,7 @@ impl Requirement {
                 Self::MultipleBlocks,
             // Distinct branch targets (hoist, sink) or a pair of non-entry
             // blocks to merge.
-            "hoist" | "sink" | "merge_ends" | "merge_tails" => Self::ThreeBlocks,
+            "hoist" | "sink" | "merge_ends" | "merge_tails" | "tail_dup" => Self::ThreeBlocks,
             // coiv also simplifies block parameters on acyclic paths.
             "coiv" => Self::ParamPair,
             // Loop-only passes: skipped immediately on acyclic functions.
@@ -535,6 +539,7 @@ pub fn pipeline_late(level: OptLevel) -> &'static [&'static str] {
             "switch_branches",
             "merge_ends",
             "merge_tails",
+            "tail_dup",
             "layout",
             "compact",
         ],
@@ -605,6 +610,7 @@ pub fn pipeline_late(level: OptLevel) -> &'static [&'static str] {
             "switch_branches",
             "merge_ends",
             "merge_tails",
+            "tail_dup",
             "layout",
             "compact",
         ],
@@ -839,7 +845,7 @@ pub(crate) fn pipeline_indices(level: OptLevel) -> (&'static [usize], &'static [
 /// ([`InlinePolicy::size_level`] above 0), where a smaller binary is the
 /// point (wasm32 modules most of all, whose `memcmp`/`memory.copy` are a
 /// call or one instruction).
-pub const SIZE_SKIPPED: &[&str] = &["peel", "tagsplit", "branch_dup", "slice_cmp", "small_copy", "loop_unswitch"];
+pub const SIZE_SKIPPED: &[&str] = &["peel", "tagsplit", "branch_dup", "slice_cmp", "small_copy", "loop_unswitch", "tail_dup"];
 
 /// [`pipeline_early`] or [`pipeline_late`] for a size level: without
 /// [`SIZE_SKIPPED`] when it is above 0.

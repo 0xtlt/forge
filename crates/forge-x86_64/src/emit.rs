@@ -2886,7 +2886,7 @@ fn is_terminator_inst(mi: MInst) -> bool {
             | MInst::JumpTable { .. }
             | MInst::Ret { .. }
             | MInst::TailCall { .. }
-            | MInst::TailCallInd { .. }
+            | MInst::TailCallInd { .. } | MInst::TailCallIndMem { .. }
             | MInst::Trap { .. }
     )
 }
@@ -5839,6 +5839,28 @@ impl Emitter<'_> {
                 }
                 self.epilogue();
                 enc::rr(self.code, 0, self.frame.win64, 0xFF, 4, r, 0);
+                self.dead_end = self.pos();
+            }
+            MInst::TailCallIndMem { mem, info } => {
+                if self.frame.needs_vzeroupper && !self.infos[info as usize].keeps_ymm {
+                    enc::vzeroupper(self.code);
+                }
+                let m = self.amode(mem);
+                // The epilogue moves rsp and restores rbp and the saved
+                // registers: an address made of those is read before it.
+                let restored = |r: u8| r == RSPH || (self.frame.needs_frame && (r == RBPH || self.frame.saved.iter().any(|&p| hw(p) == r)));
+                // The x64 unwinder takes a `jmp [mem]` ending a framed
+                // epilogue only with ModRM mod=00: no displacement, and no
+                // rbp/r13 base (whose mod=00 encoding means something else).
+                let unwindable = !(self.frame.win64 && self.frame.needs_frame) || (m.disp == 0 && m.base & 7 != 5);
+                if restored(m.base) || restored(m.index) || !unwindable {
+                    enc::rm(self.code, 0, true, 0x8B, R11H, m, false);
+                    self.epilogue();
+                    enc::rr(self.code, 0, self.frame.win64, 0xFF, 4, R11H, 0);
+                } else {
+                    self.epilogue();
+                    enc::rm(self.code, 0, self.frame.win64, 0xFF, 4, m, false);
+                }
                 self.dead_end = self.pos();
             }
             MInst::Jump { target } => {

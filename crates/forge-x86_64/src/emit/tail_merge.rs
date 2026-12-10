@@ -85,7 +85,7 @@ fn same_inst(a: &MInst, b: &MInst, infos: &[CallInfo]) -> bool {
         // (Position-dependent, or the interface of a call without its
         // unwinding: left alone.)
         (MInst::Invoke { .. } | MInst::CondBr { .. } | MInst::CmpBr3 { .. } | MInst::JumpTable { .. } | MInst::LoadTable { .. } | MInst::Jump { .. }, _) => false,
-        (MInst::RawCall { .. } | MInst::Asm { .. } | MInst::TlsAddr { .. } | MInst::Ret { .. } | MInst::TailCall { .. } | MInst::TailCallInd { .. } | MInst::Trap { .. }, _) => false,
+        (MInst::RawCall { .. } | MInst::Asm { .. } | MInst::TlsAddr { .. } | MInst::Ret { .. } | MInst::TailCall { .. } | MInst::TailCallInd { .. } | MInst::TailCallIndMem { .. } | MInst::Trap { .. }, _) => false,
         _ => a == b,
     }
 }
