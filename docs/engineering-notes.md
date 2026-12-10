@@ -1077,6 +1077,17 @@ earlier wrote them all, counts as a library. Those versions read a marked
 manifest as damaged: a miss, which their `gc` drops and their `store
 verify` quarantines.
 
+The target directory has a collector of its own. `forge target gc` removes
+files not modified for 30 days (or `--older-than`), or the least recently
+modified ones above `--max-size`, oldest first, with the directories they
+leave empty. With `max_size = "20G"` under `[target]` in
+`$FORGE_HOME/config.toml`, a build that compiled anything starts
+`forge target gc --auto` in the background: a target directory above that size
+is collected down to 90% of it, at most once every 5 minutes. It takes Cargo's
+advisory lock on every profile directory (`.cargo-lock`) before removing
+anything, so it never races a build, and a build never waits for it: while one
+runs, it leaves the directory alone and tries again after the next build.
+
 **Security.** Every blob is named by the BLAKE3 digest of its bytes, and every
 manifest records the digest and size of each output, so a hit verifies all
 it restores before anything reaches `target/`: a damaged or tampered entry is

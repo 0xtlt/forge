@@ -660,9 +660,9 @@ fn dirs_are_cold(dirs: &[PathBuf]) -> bool {
     dirs.iter().all(|dir| !dir.exists() || dir.join(SEEDED_MARKER).is_file())
 }
 
-/// Profile directories that `parsed` builds into, or `None` when a Cargo
-/// config file selects the target/build directory.
-fn target_profile_dirs(parsed: &CargoArgs, cwd: &Path, root: &Path) -> Option<Vec<PathBuf>> {
+/// The target directory `parsed` builds into, or `None` when a Cargo config
+/// file selects the target/build directory.
+fn resolved_target_dir(parsed: &CargoArgs, cwd: &Path, root: &Path) -> Option<PathBuf> {
     let var = |name: &str| std::env::var_os(name).filter(|v| !v.is_empty());
     if var("CARGO_BUILD_BUILD_DIR").is_some()
         || parsed.config_args.overrides.iter().any(|o| o.contains("-dir") || Path::new(o).is_file())
@@ -671,7 +671,13 @@ fn target_profile_dirs(parsed: &CargoArgs, cwd: &Path, root: &Path) -> Option<Ve
         return None;
     }
     let env = var("CARGO_TARGET_DIR").or_else(|| var("CARGO_BUILD_TARGET_DIR")).map(PathBuf::from);
-    let target = target_dir_arg(&parsed.cargo).or(env).map_or_else(|| root.join("target"), |dir| cwd.join(dir));
+    Some(target_dir_arg(&parsed.cargo).or(env).map_or_else(|| root.join("target"), |dir| cwd.join(dir)))
+}
+
+/// Profile directories that `parsed` builds into, or `None` when a Cargo
+/// config file selects the target/build directory.
+fn target_profile_dirs(parsed: &CargoArgs, cwd: &Path, root: &Path) -> Option<Vec<PathBuf>> {
+    let target = resolved_target_dir(parsed, cwd, root)?;
     profile_dirs(&target, &parsed.profile, &parsed.targets)
 }
 
@@ -2564,6 +2570,25 @@ fn auto_gc_due(roots: &[PathBuf]) -> bool {
     roots.iter().any(|root| Store::new(root).auto_gc_due())
 }
 
+/// Starts `cmd` out of the terminal's process group, without waiting for it,
+/// and reaps it here if this process outlives it.
+fn spawn_detached(mut cmd: Command) {
+    // Out of the terminal's process group: a Ctrl-C meant for the next
+    // command does not stop a collection halfway.
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
+    #[cfg(windows)]
+    {
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        std::os::windows::process::CommandExt::creation_flags(&mut cmd, CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW);
+    }
+    if let Ok(mut child) = cmd.spawn() {
+        // Reaped here when this process outlives it; adopted by init otherwise.
+        std::thread::spawn(move || child.wait());
+    }
+}
+
 /// With `store.max_size` set, starts `forge store gc --auto` on the store
 /// the build used, and returns without waiting for it. Not while each store
 /// it collects is within [`store::AUTO_GC_INTERVAL`] of its last one:
@@ -2580,20 +2605,31 @@ fn collect_after_build(store_root: &Path) {
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
-    // Out of the terminal's process group: a Ctrl-C meant for the next
-    // command does not stop a collection halfway.
-    #[cfg(unix)]
-    std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
-    #[cfg(windows)]
-    {
-        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        std::os::windows::process::CommandExt::creation_flags(&mut cmd, CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW);
+    spawn_detached(cmd);
+}
+
+/// With `[target] max_size` set, starts `forge target gc --auto` on the target
+/// directory the build used, and returns without waiting for it. Not while it
+/// is within [`crate::target_gc::AUTO_GC_INTERVAL`] of the last collection.
+fn collect_target_after_build(parsed: &CargoArgs, cwd: &Path, project_dir: &Path, store_root: &Path) {
+    if !matches!(crate::target_gc::load_target_max_size(), Ok(Some(_))) {
+        return;
     }
-    if let Ok(mut child) = cmd.spawn() {
-        // Reaped here when this process outlives it; adopted by init otherwise.
-        std::thread::spawn(move || child.wait());
+    let Some(root) = workspace_root(project_dir) else { return };
+    let Some(target) = resolved_target_dir(parsed, cwd, &root) else { return };
+    // Never a directory that holds the project or the store.
+    if root.starts_with(&target) || store_root.starts_with(&target) || !crate::target_gc::auto_gc_due(&target) {
+        return;
     }
+    let Ok(exe) = std::env::current_exe() else { return };
+    let mut cmd = Command::new(exe);
+    cmd.args(["target", "gc", "--auto"])
+        .env("FORGE_TARGET_DIR", &target)
+        .env("FORGE_STORE", store_root)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    spawn_detached(cmd);
 }
 
 /// Runs cargo for `args` (everything after `forge`). Returns the exit code.
@@ -5085,6 +5121,9 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, install_bins: bool) -> CargoRun
     if !parsed.no_store && compiled_anything(&log) {
         collect_after_build(&store_root);
     }
+    if compiled_anything(&log) {
+        collect_target_after_build(parsed, &cwd, &project_dir, &store_root);
+    }
     if let Some(path) = session {
         let _ = fs::remove_file(path);
         let _ = fs::remove_file(crate::s3::breaker_file(path));
@@ -5864,6 +5903,149 @@ pub fn du_cmd(args: &[String]) -> i32 {
         }
     }
     0
+}
+
+/// `forge target gc [--older-than DAYS] [--max-size N[K|M|G]] [--all]
+/// [--dry-run]`: prune stale artifacts from the project's Cargo target
+/// directory (see `target_gc.rs`).
+pub fn target_cmd(args: &[String]) -> i32 {
+    const USAGE: &str = "usage: forge target gc [--older-than DAYS] [--max-size N[K|M|G]] [--all] [--dry-run]";
+    match args.first().map(String::as_str) {
+        Some("-h" | "--help") => {
+            println!("{USAGE}");
+            println!("       with `[target] max_size` in $FORGE_HOME/config.toml, a target above it is collected after builds");
+            0
+        }
+        Some("gc") => target_gc_cmd(&args[1..]),
+        Some(other) => {
+            eprintln!("forge target: unknown command `{other}` (gc)");
+            2
+        }
+        None => {
+            eprintln!("{USAGE}");
+            2
+        }
+    }
+}
+
+fn target_gc_cmd(args: &[String]) -> i32 {
+    const USAGE: &str = "usage: forge target gc [--older-than DAYS] [--max-size N[K|M|G]] [--all] [--dry-run]";
+    let root = match target_gc_dir() {
+        Ok(root) => root,
+        Err(why) => {
+            eprintln!("forge target gc: {why}");
+            return 1;
+        }
+    };
+    if args == ["--auto"] {
+        let max = match crate::target_gc::load_target_max_size() {
+            Ok(Some(max)) => max,
+            Ok(None) => return 0,
+            Err(why) => {
+                eprintln!("forge: {why}");
+                return 1;
+            }
+        };
+        return match crate::target_gc::auto_gc(&root, max) {
+            Ok(_) => 0,
+            Err(e) => {
+                eprintln!("forge: cannot collect {}: {e}", root.display());
+                1
+            }
+        };
+    }
+    let mut policy = crate::target_gc::GcPolicy {
+        older_than: Some(crate::target_gc::DEFAULT_MAX_AGE),
+        ..crate::target_gc::GcPolicy::default()
+    };
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        let ok = match a.as_str() {
+            "--all" => {
+                policy.all = true;
+                true
+            }
+            "--dry-run" => {
+                policy.dry_run = true;
+                true
+            }
+            "--older-than" => it.next().and_then(|s| parse_age(s)).map(|age| policy.older_than = Some(age)).is_some(),
+            "--max-size" => it.next().and_then(|s| store::parse_size(s)).map(|b| policy.max_bytes = Some(b)).is_some(),
+            flag if flag.starts_with("--max-size=") => {
+                store::parse_size(&flag["--max-size=".len()..]).map(|b| policy.max_bytes = Some(b)).is_some()
+            }
+            _ => false,
+        };
+        if !ok {
+            eprintln!("{USAGE}");
+            return 2;
+        }
+    }
+    // Without `--max-size`, the configured `target.max_size` bounds it.
+    if policy.max_bytes.is_none() {
+        match crate::target_gc::load_target_max_size() {
+            Ok(Some(max)) => policy.max_bytes = Some(max),
+            Ok(None) => {}
+            Err(why) => {
+                eprintln!("forge: {why}");
+                return 1;
+            }
+        }
+    }
+    // The store may live inside the target directory: never collect it.
+    let store_root = Store::resolve_root(&std::env::current_dir().unwrap_or_default()).path;
+    if store_root.starts_with(&root) {
+        eprintln!(
+            "forge target gc: the store at {} is inside {}; move one of them first",
+            store_root.display(),
+            root.display()
+        );
+        return 1;
+    }
+    match crate::target_gc::gc(&root, &policy) {
+        Ok(crate::target_gc::GcOutcome::Collected(r)) => {
+            for problem in &r.problems {
+                eprintln!("forge: {problem}");
+            }
+            let verb = if policy.dry_run { "would remove" } else { "removed" };
+            println!(
+                "{verb} {} files ({}); {} files left ({})",
+                r.files_removed,
+                store::human(r.bytes_freed),
+                r.files_kept,
+                store::human(r.bytes_kept)
+            );
+            if r.problems.is_empty() { 0 } else { 1 }
+        }
+        Ok(crate::target_gc::GcOutcome::Busy) => {
+            eprintln!("forge target gc: a build is using {}; try again when it finishes", root.display());
+            1
+        }
+        Err(e) => {
+            eprintln!("forge: cannot collect {}: {e}", root.display());
+            1
+        }
+    }
+}
+
+/// The target directory `forge target gc` works on: the one `FORGE_TARGET_DIR`
+/// names (how a background collection is told the exact directory a build
+/// used), or the project's. Never a directory that holds the project.
+fn target_gc_dir() -> Result<PathBuf, String> {
+    let var = |name: &str| std::env::var_os(name).filter(|v| !v.is_empty());
+    let cwd = std::env::current_dir().map_err(|e| format!("cannot read the current directory: {e}"))?;
+    let root = workspace_root(&cwd);
+    let target = if let Some(dir) = var("FORGE_TARGET_DIR") {
+        PathBuf::from(dir)
+    } else {
+        let root = root.as_ref().ok_or_else(|| format!("no Cargo.toml above {}", cwd.display()))?;
+        let env = var("CARGO_TARGET_DIR").or_else(|| var("CARGO_BUILD_TARGET_DIR")).map(PathBuf::from);
+        env.map_or_else(|| root.join("target"), |dir| cwd.join(dir))
+    };
+    if root.is_some_and(|root| root.starts_with(&target)) {
+        return Err(format!("{} holds the project; refusing to prune it", target.display()));
+    }
+    Ok(target)
 }
 
 fn sanitize_slot(name: &str) -> Option<String> {

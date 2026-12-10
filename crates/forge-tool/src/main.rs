@@ -11,6 +11,7 @@
 //! forge store status | gc | verify | explain | path | config | s3 check  # the shared build store
 //! forge worktree seed [FROM]         # reuse another worktree's target dir
 //! forge du [DIR]                     # real disk use of a target dir
+//! forge target gc [--older-than DAYS] [--max-size N] [--all] [--dry-run]  # prune a stale target dir
 //! forge dist [--targets LIST]        # release archives + SHA256SUMS per target
 //! forge cross TARGET [build|test|..] # a cargo command for another target
 //! forge setup [--backend PATH]       # install plugin + binary in ~/.forge
@@ -63,6 +64,7 @@ mod semver;
 mod sha256;
 mod size;
 mod store;
+mod target_gc;
 mod test_runner;
 mod timings;
 #[cfg(unix)]
@@ -135,6 +137,7 @@ fn usage() -> ExitCode {
          \x20 forge store config [set [--project [DIR]] PATH | unset [--project [DIR]]]\n\
          \x20 forge store config set --max-size N[K|M|G] | unset --max-size   collect the store after builds\n\
          \x20 forge du [DIR]                     real disk use of a target dir\n\
+         \x20 forge target gc [--older-than DAYS] [--max-size N] [--all] [--dry-run]  prune a stale target dir\n\
          \x20 forge worktree seed [FROM] [--force]   clone another worktree's dependencies into target (Unix)\n\
          \x20 forge dist [--targets LIST] [--out-dir DIR] [--format auto|tar.gz|zip|none] [--dry-run] [--json]\n\
          \x20                                    build the package for each target (macos-arm64, linux-x64,\n\
@@ -651,6 +654,7 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
         Some("du") => return child_exit_code(front::du_cmd(&argv[1..])),
+        Some("target") => return child_exit_code(front::target_cmd(&argv[1..])),
         Some("doctor") => return child_exit_code(doctor::run(&argv[1..])),
         Some("audit") => return child_exit_code(audit::run(&argv[1..])),
         Some("unused") => return child_exit_code(deps::unused_cmd(&argv[1..])),

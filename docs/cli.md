@@ -398,6 +398,16 @@ forge du [DIR]
 
 Shows the real disk use of a target directory. Plain `du` counts every clone as a full copy. On macOS, `forge du` asks APFS how many bytes each file owns exclusively; on Linux, it uses FIEMAP to distinguish shared extents from private ones. On Unix filesystems that cannot report shared blocks, it says so and counts their allocated blocks as exclusive.
 
+## `forge target gc`
+
+```sh
+forge target gc [--older-than DAYS] [--max-size N[K|M|G]] [--all] [--dry-run]
+```
+
+Prunes a Cargo target directory, which is a cache: files not modified for 30 days (or `DAYS`) are removed, and with `--max-size N` the least recently modified ones are evicted until what is left fits `N` (default: `[target] max_size` from `$FORGE_HOME/config.toml`, if set). `--all` removes everything a collection may remove, and `--dry-run` only reports. Files go oldest first, and the directories they leave empty go with them. It never removes Cargo's `CACHEDIR.TAG`, its `.cargo-lock` files, or Forge's own collection stamp, and it removes nothing while a build holds a profile directory's lock: Cargo holds it for the whole build.
+
+With `max_size = "20G"` under `[target]` in `$FORGE_HOME/config.toml`, a build that compiled anything starts `forge target gc --auto` in the background: a target directory above that size is collected down to 90% of it, at most once every 5 minutes. Like `store.max_size`, this is opt-in, and the collection never waits for a build, nor a build for it.
+
 ## `forge install`
 
 `forge install --path DIR` runs `forge build --release` and copies the binaries into `<root>/bin`. It reuses the project's lockfile, target directory and store, so installing a project that is already built compiles nothing. `.crates.toml` and `.crates2.json` are written exactly as Cargo writes them, so `cargo install --list` and `cargo uninstall` keep working. Any other form (`forge install <crate>`, `--git`, ...) is Cargo's own `install`, run with the Forge backend and the store. `FORGE_CARGO_INSTALL=1` forces that path.
