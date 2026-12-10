@@ -34,6 +34,27 @@ fn lane_of(bits: u128, lane_bits: u32, i: u32) -> u64 {
     ((bits >> (i * lane_bits)) & (u128::MAX >> (128 - lane_bits))) as u64
 }
 
+/// Where a widening multiply finds the lanes it extends.
+#[derive(Copy, Clone)]
+enum LongSrc {
+    /// The low (or the high) half of a register.
+    Half(Value, bool),
+    /// A constant: its lanes, repeated in both halves.
+    Const(u128),
+    /// The low half of every wide lane of a value (`xtn` brings them together).
+    Narrow(Value),
+}
+
+/// An operand of a lane-wise multiply whose lanes are extended from lanes
+/// half as wide (see [`Lower::long_arg`]).
+struct LongArg {
+    src: LongSrc,
+    /// What computed the extension, of no use once the multiply reads `src`.
+    fuse: SmallVec<[Inst; 3]>,
+    /// Operands of the fused instructions that are no longer read.
+    unread: SmallVec<[Value; 3]>,
+}
+
 fn fcc_swap(cc: FloatCC) -> FloatCC {
     match cc {
         FloatCC::Lt => FloatCC::Gt,
@@ -465,11 +486,304 @@ impl<'a> Lower<'a> {
         true
     }
 
+    /// The operands of the `viadd` `add` of `shape` lanes, if they are the
+    /// even and the odd lanes of one vector `t` of lanes half as wide, each
+    /// extended to a lane of `shape`: `band(t, low) + ushr(t, w)`, or
+    /// `sshr(ishl(t, w), w) + sshr(t, w)`. Returns what to fuse, `t` and
+    /// whether the extension is signed.
+    fn pairwise_ext(&self, add: Inst, a: Value, b: Value, shape: VecShape) -> Option<(SmallVec<[Inst; 3]>, Value, bool)> {
+        let lb = shape.lane_bits();
+        if shape.is_float() || lb < 16 {
+            return None;
+        }
+        let w = (lb / 2) as u64;
+        let (da, db) = (self.fusable(a, add)?, self.fusable(b, add)?);
+        let by = |c: Value| self.vconst_bits(c) == Some(splat_bits(lb, w));
+        let bin = |d: Inst| match *self.f.inst(d) {
+            InstData::VBinary { op, shape: s, args } if s == shape => Some((op, args)),
+            _ => None,
+        };
+        for (even, odd) in [(da, db), (db, da)] {
+            let (Some((eop, [e0, e1])), Some((oop, [o0, o1]))) = (bin(even), bin(odd)) else { continue };
+            if !by(o1) {
+                continue;
+            }
+            let t = self.f.resolve(o0);
+            match (eop, oop) {
+                (BinaryOp::Band, BinaryOp::Ushr) => {
+                    let low = Some(splat_bits(lb, (1 << w) - 1));
+                    let (x, m) = if self.f.resolve(e0) == t { (e0, e1) } else { (e1, e0) };
+                    if self.f.resolve(x) == t && self.vconst_bits(m) == low {
+                        return Some((SmallVec::from_slice(&[even, odd]), t, false));
+                    }
+                }
+                (BinaryOp::Sshr, BinaryOp::Sshr) if by(e1) => {
+                    if let Some(up) = self.fusable(e0, even)
+                        && let Some((BinaryOp::Ishl, [s0, s1])) = bin(up)
+                        && self.f.resolve(s0) == t
+                        && by(s1)
+                    {
+                        return Some((SmallVec::from_slice(&[even, odd, up]), t, true));
+                    }
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+
+    /// Fuses what [`Lower::pairwise_ext`] matched: of their operands only
+    /// `t` is read, once.
+    fn fuse_pairwise(&mut self, fused: &[Inst], t: Value) {
+        let mut reads = 0;
+        for &d in fused {
+            self.fuse(d);
+            let InstData::VBinary { args, .. } = *self.f.inst(d) else { unreachable!() };
+            for x in args {
+                // A constant, or `t`; the `ishl` of the signed form is fused.
+                if self.f.resolve(x) == t {
+                    reads += 1;
+                } else if self.vconst_bits(x).is_some() {
+                    self.consume(x);
+                }
+            }
+        }
+        for _ in 1..reads {
+            self.consume(t);
+        }
+    }
+
+    /// `v`, an operand of the lane-wise multiply `user` of `shape` lanes, if
+    /// every lane of it is a lane half as wide, zero-extended (`signed`:
+    /// sign-extended): where a widening multiply reads those lanes.
+    ///
+    /// * A shuffle that puts lanes of `x` next to zeros (the sign-extended
+    ///   form: in the high half of each lane, shifted back down). Its lanes
+    ///   are the low or the high half of `x`, or of `y` when `x` repeats
+    ///   one 64-bit lane of `y`.
+    /// * A constant whose lanes fit.
+    /// * 64-bit lanes only, as a wider multiply is one instruction there:
+    ///   any value with the high halves masked or shifted out.
+    fn long_arg(&self, v: Value, user: Inst, shape: VecShape, signed: bool) -> Option<LongArg> {
+        let f = self.f;
+        let lb = shape.lane_bits();
+        let (w, wb, n) = (lb / 2, (lb / 16) as usize, shape.lanes() as usize);
+        let plain = |src| Some(LongArg { src, fuse: SmallVec::new(), unread: SmallVec::new() });
+        if let Some(c) = self.vconst_bits(v) {
+            let half = |i: u32| lane_of(c, lb, i) & ((1 << w) - 1);
+            let fits = (0..n as u32).all(|i| {
+                let ext = if signed { ((half(i) << (64 - w)) as i64 >> (64 - w)) as u64 & (u64::MAX >> (64 - lb)) } else { half(i) };
+                lane_of(c, lb, i) == ext
+            });
+            if !fits {
+                return None;
+            }
+            let lanes = (0..2 * n as u32).fold(0u128, |a, i| a | (half(i % n as u32) as u128) << (i * w));
+            return Some(LongArg { src: LongSrc::Const(lanes), fuse: SmallVec::new(), unread: SmallVec::from_slice(&[v]) });
+        }
+        let by = |c: Value| self.vconst_bits(c) == Some(splat_bits(lb, w as u64));
+        // The lanes of the low or high half of one operand of a shuffle, at
+        // byte `at` of each wide lane: (operand, high half).
+        let lanes_of = |idx: &[u8; 16], at: usize| {
+            let first = idx[at] as usize;
+            let hi = first % 16 >= 8;
+            let ok = (0..n).all(|j| (0..wb).all(|t| idx[j * 2 * wb + at + t] as usize == (first & !15) + (hi as usize * n + j) * wb + t));
+            ok.then_some((first / 16, hi))
+        };
+        let d = self.fusable(v, user);
+        // The match, and how often its shuffle reads the operand with the lanes.
+        let mut arg = None;
+        match d.map(|d| *f.inst(d)) {
+            Some(InstData::Shuffle { args, idx }) if !signed => {
+                // The other bytes come from a zero operand.
+                let zero = |k: usize| self.vconst_bits(args[k]) == Some(0);
+                let zeros = (0..n).all(|j| (wb..2 * wb).all(|t| zero(idx[j * 2 * wb + t] as usize / 16)));
+                if zeros && let Some((k, hi)) = lanes_of(&idx, 0) && !zero(k) {
+                    arg = Some((LongArg { src: LongSrc::Half(args[k], hi), fuse: SmallVec::from_slice(&[d.unwrap()]), unread: SmallVec::from_slice(&[args[1 - k]]) }, 1));
+                }
+            }
+            Some(InstData::VBinary { op: BinaryOp::Sshr, shape: s, args: [x, c] }) if signed && s == shape && by(c) => {
+                if let Some(ds) = self.fusable(x, d.unwrap())
+                    && let InstData::Shuffle { args, idx } = *f.inst(ds)
+                    && let Some((k, hi)) = lanes_of(&idx, wb)
+                {
+                    let reads = 1 + u32::from(f.resolve(args[0]) == f.resolve(args[1]));
+                    arg = Some((LongArg { src: LongSrc::Half(args[k], hi), fuse: SmallVec::from_slice(&[d.unwrap(), ds]), unread: SmallVec::from_slice(&[c, args[1 - k]]) }, reads));
+                }
+            }
+            _ => {}
+        }
+        if let Some((mut la, reads)) = arg {
+            // Both halves of a splat of a 64-bit lane are that lane.
+            let LongSrc::Half(x, _) = la.src else { unreachable!() };
+            if let Some(dx) = self.fusable_used(x, la.fuse[la.fuse.len() - 1], reads)
+                && let InstData::Splat { shape: sx, arg: s } = *f.inst(dx)
+                && sx.lane_bits() == 64
+            {
+                if let Some(de) = self.fusable(s, dx)
+                    && let InstData::ExtractLane { shape: se, lane, arg: y } = *f.inst(de)
+                    && se.lane_bits() == 64
+                {
+                    la.fuse.extend([dx, de]);
+                    la.src = LongSrc::Half(y, lane == 1);
+                } else if self.ty(s) == Type::F64 && self.scalar_const_bits(s).is_none() {
+                    // A scalar in a vector register: its low half.
+                    la.fuse.push(dx);
+                    la.src = LongSrc::Half(s, false);
+                }
+            }
+            return Some(la);
+        }
+        if shape != VecShape::I64x2 {
+            return None;
+        }
+        match *f.value_inst_data(f.resolve(v))? {
+            InstData::VBinary { op: BinaryOp::Ushr, shape: s, args: [_, c] } if !signed && s == shape && by(c) => plain(LongSrc::Narrow(v)),
+            InstData::VBinary { op: BinaryOp::Sshr, shape: s, args: [_, c] } if signed && s == shape && by(c) => plain(LongSrc::Narrow(v)),
+            InstData::VBinary { op: BinaryOp::Band, shape: s, args: [x, y] } if !signed && s == shape => {
+                let low = |m: Value| self.vconst_bits(m).is_some_and(|c| (0..n as u32).all(|i| lane_of(c, lb, i) >> w == 0));
+                (low(x) || low(y)).then_some(())?;
+                plain(LongSrc::Narrow(v))
+            }
+            InstData::Shuffle { args, idx } if !signed => {
+                let zero = |k: usize| self.vconst_bits(args[k]) == Some(0);
+                (0..n).all(|j| (wb..2 * wb).all(|t| zero(idx[j * 2 * wb + t] as usize / 16))).then_some(())?;
+                plain(LongSrc::Narrow(v))
+            }
+            _ => None,
+        }
+    }
+
+    /// The lane-wise multiply `mul` of `x` and `y` (`shape` lanes), if it
+    /// multiplies lanes half as wide, both zero- or both sign-extended:
+    /// `umull`/`smull` read them where they are. Returns the signedness.
+    fn match_mull(&self, mul: Inst, shape: VecShape, x: Value, y: Value) -> Option<(bool, LongArg, LongArg)> {
+        if shape.is_float() || shape.lane_bits() < 16 {
+            return None;
+        }
+        [false, true].into_iter().find_map(|signed| {
+            let (a, b) = (self.long_arg(x, mul, shape, signed)?, self.long_arg(y, mul, shape, signed)?);
+            // Nothing to gain: a constant product, or two more narrowings
+            // than the multiply the lanes already have.
+            let apart = |l: &LongArg| matches!(l.src, LongSrc::Half(..));
+            let narrow = |l: &LongArg| matches!(l.src, LongSrc::Narrow(_));
+            let gain = if shape == VecShape::I64x2 { apart(&a) || apart(&b) || narrow(&a) || narrow(&b) } else { apart(&a) || apart(&b) };
+            gain.then_some((signed, a, b))
+        })
+    }
+
+    /// Fuses the extensions of a matched widening multiply and returns the
+    /// registers its halves are read from: `(high halves, rn, rm)`.
+    fn mull_regs(&mut self, shape: VecShape, args: [LongArg; 2]) -> (bool, Reg, Reg) {
+        for la in &args {
+            for &d in &la.fuse {
+                self.fuse(d);
+            }
+            for &v in &la.unread {
+                self.consume(v);
+            }
+        }
+        // The high halves when no operand has its lanes in the low half.
+        let hi = args.iter().all(|la| !matches!(la.src, LongSrc::Half(_, false) | LongSrc::Narrow(_)))
+            && args.iter().any(|la| matches!(la.src, LongSrc::Half(_, true)));
+        let mut regs = [zr(); 2];
+        for (r, la) in regs.iter_mut().zip(&args) {
+            *r = match la.src {
+                LongSrc::Half(v, h) => {
+                    let rv = self.reg(v);
+                    if h && !hi {
+                        // The other operand's lanes are in its low half.
+                        let t = self.new_vreg(RegClass::Vector);
+                        self.emit(MInst::VecExt { rd: t, rn: rv, rm: rv, imm: 8 });
+                        t
+                    } else {
+                        rv
+                    }
+                }
+                LongSrc::Const(bits) => self.vec_const_reg(bits),
+                LongSrc::Narrow(v) => {
+                    let rv = self.reg(v);
+                    let t = self.new_vreg(RegClass::Vector);
+                    self.emit(MInst::VecRR { op: VecOp2::Xtn, size: esize(shape) - 1, rd: t, rn: rv });
+                    t
+                }
+            };
+        }
+        (hi, regs[0], regs[1])
+    }
+
+    /// A `viadd` of `shape` lanes that adds lanes half as wide, extended:
+    /// in pairs (`uaddlp`; onto an accumulator `uadalp`, and `udot` by ones
+    /// when the pairs are themselves pairs of bytes), or multiplied onto an
+    /// accumulator (`umlal`). The signed forms likewise.
+    fn lower_long_add(&mut self, inst: Inst, shape: VecShape, a: Value, b: Value, rd: Reg) -> bool {
+        let size = esize(shape);
+        for (acc, p) in [(a, b), (b, a)] {
+            let Some(d) = self.fusable(p, inst) else { continue };
+            match *self.f.inst(d) {
+                InstData::VBinary { op: BinaryOp::Iadd, shape: s, args: [x, y] } if s == shape => {
+                    let Some((fused, t, signed)) = self.pairwise_ext(d, x, y, shape) else { continue };
+                    self.fuse(d);
+                    self.fuse_pairwise(&fused, t);
+                    if shape == VecShape::I32x4
+                        && self.dotprod
+                        && let Some(d2) = self.fusable(t, d)
+                        && let InstData::VBinary { op: BinaryOp::Iadd, shape: VecShape::I16x8, args: [x2, y2] } = *self.f.inst(d2)
+                        && let Some((fused2, bytes, signed2)) = self.pairwise_ext(d2, x2, y2, VecShape::I16x8)
+                        && signed2 == signed
+                    {
+                        self.fuse(d2);
+                        self.fuse_pairwise(&fused2, bytes);
+                        let ones = self.vec_const_reg(splat_bits(8, 1));
+                        let racc = self.reg(acc);
+                        let rn = self.reg(bytes);
+                        let op = if signed { VecAccOp::Sdot } else { VecAccOp::Udot };
+                        self.emit(MInst::VecAccum { op, size: 0, hi: false, rd, acc: racc, rn, rm: ones });
+                        return true;
+                    }
+                    let racc = self.reg(acc);
+                    let rn = self.reg(t);
+                    let op = if signed { VecAccOp::Sadalp } else { VecAccOp::Uadalp };
+                    self.emit(MInst::VecAccum { op, size: size - 1, hi: false, rd, acc: racc, rn, rm: rn });
+                    return true;
+                }
+                InstData::VBinary { op: BinaryOp::Imul, shape: s, args: [x, y] } if s == shape => {
+                    let Some((signed, la, lb)) = self.match_mull(d, shape, x, y) else { continue };
+                    self.fuse(d);
+                    let (hi, rn, rm) = self.mull_regs(shape, [la, lb]);
+                    let racc = self.reg(acc);
+                    let op = if signed { VecAccOp::Smlal } else { VecAccOp::Umlal };
+                    self.emit(MInst::VecAccum { op, size: size - 1, hi, rd, acc: racc, rn, rm });
+                    return true;
+                }
+                _ => {}
+            }
+        }
+        if let Some((fused, t, signed)) = self.pairwise_ext(inst, a, b, shape) {
+            self.fuse_pairwise(&fused, t);
+            let rn = self.reg(t);
+            let op = if signed { VecOp2::Saddlp } else { VecOp2::Uaddlp };
+            self.emit(MInst::VecRR { op, size: size - 1, rd, rn });
+            return true;
+        }
+        false
+    }
+
     fn lower_vbinary(&mut self, inst: Inst, op: BinaryOp, shape: VecShape, a: Value, b: Value, res: Value) -> R<()> {
         use BinaryOp::*;
         let size = esize(shape);
         let rd = self.vreg(res);
         if op == Bxor && self.lower_mul_eor(inst, a, b, rd) {
+            return Ok(());
+        }
+        if op == Iadd && size >= 1 && !shape.is_float() && self.lower_long_add(inst, shape, a, b, rd) {
+            return Ok(());
+        }
+        if op == Imul
+            && let Some((signed, la, lb)) = self.match_mull(inst, shape, a, b)
+        {
+            let (hi, rn, rm) = self.mull_regs(shape, [la, lb]);
+            self.emit(MInst::VecMull { signed, size: size - 1, hi, rd, rn, rm });
             return Ok(());
         }
         // acc +/- x * y: mla / mls.

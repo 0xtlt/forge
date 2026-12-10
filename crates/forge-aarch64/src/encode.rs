@@ -757,6 +757,27 @@ pub fn enc_mla(sub: bool, size: u8, rd: u32, rn: u32, rm: u32) -> u32 {
     0x4E20_9400 | ((sub as u32) << 29) | ((size as u32) << 22) | (rm << 16) | (rn << 5) | rd
 }
 
+/// umull / smull vd, vn, vm: the lanes of `size` in the low halves of the
+/// operands (`hi`: umull2 / smull2, the high halves), to twice the width.
+pub fn enc_vec_mull(signed: bool, size: u8, hi: bool, rd: u32, rn: u32, rm: u32) -> u32 {
+    0x0E20_C000 | ((hi as u32) << 30) | ((!signed as u32) << 29) | ((size as u32) << 22) | (rm << 16) | (rn << 5) | rd
+}
+
+/// umlal / smlal (`hi`: umlal2 / smlal2) vd, vn, vm, operand lanes of `size`.
+pub fn enc_vec_mlal(signed: bool, size: u8, hi: bool, rd: u32, rn: u32, rm: u32) -> u32 {
+    0x0E20_8000 | ((hi as u32) << 30) | ((!signed as u32) << 29) | ((size as u32) << 22) | (rm << 16) | (rn << 5) | rd
+}
+
+/// uadalp / sadalp vd, vn, operand lanes of `size`.
+pub fn enc_vec_adalp(signed: bool, size: u8, rd: u32, rn: u32) -> u32 {
+    0x4E20_6800 | ((!signed as u32) << 29) | ((size as u32) << 22) | (rn << 5) | rd
+}
+
+/// udot / sdot vd.4s, vn.16b, vm.16b (FEAT_DotProd).
+pub fn enc_vec_dot(signed: bool, rd: u32, rn: u32, rm: u32) -> u32 {
+    0x4E80_9400 | ((!signed as u32) << 29) | (rm << 16) | (rn << 5) | rd
+}
+
 /// tbx vd.16b, {vn.16b}, vm.16b
 pub fn enc_tbx(rd: u32, rn: u32, rm: u32) -> u32 {
     0x4E00_1000 | (rm << 16) | (rn << 5) | rd
@@ -777,6 +798,10 @@ pub fn enc_vec_rr(op: VecOp2, size: u8, rd: u32, rn: u32) -> u32 {
         Rev64 => misc(0, sz, 0b00000),
         Rev16 => misc(0, sz, 0b00001),
         Rev32 => misc(1, sz, 0b00000),
+        Saddlp => misc(0, sz, 0b00010),
+        Uaddlp => misc(1, sz, 0b00010),
+        // Q = 0: the result is a 64-bit vector.
+        Xtn => misc(0, sz, 0b10010) & !(1 << 30),
         Cnt => misc(0, 0, 0b00101),
         Not => misc(1, 0, 0b00101),
         Neg => misc(1, sz, 0b01011),
