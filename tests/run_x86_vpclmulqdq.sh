@@ -1,0 +1,90 @@
+#!/bin/sh
+# Carry-less multiplies against a scalar model, and the run-time detection of
+# VPCLMULQDQ: LLVM and Forge must detect it on the same CPUs. Forge's build
+# runs the 256-bit form as one VEX.256 instruction when the CPU has it; its
+# FORGE_NO_V256 build and the 512-bit form multiply each 128-bit lane with
+# PCLMULQDQ, so they run on any CPU with AVX (--run-256, --run-512).
+#
+# RUNNER runs the binaries (an emulator for a CPU the host does not have).
+# REQUIRE_VPCLMULQDQ=1 fails when the 256-bit instruction did not run.
+set -eu
+ROOT=$(cd "$(dirname "$0")/.." && pwd)
+TOOLCHAIN=${FORGE_TOOLCHAIN:-$(sed -n 's/^channel *= *"\([^"]*\)".*/\1/p' "$ROOT/rust-toolchain.toml")}
+PLUGIN=${PLUGIN:-$ROOT/target-plugin/release/librustc_codegen_forge.dylib}
+OUT=${OUT:-$ROOT/target-tests/x86-vpclmulqdq}
+TARGET=${TARGET:-x86_64-apple-darwin}
+RUSTC=${RUSTC:-$(command -v rustc || printf '%s/.cargo/bin/rustc' "$HOME")}
+RUNNER=${RUNNER:-}
+REQUIRE_VPCLMULQDQ=${REQUIRE_VPCLMULQDQ:-0}
+SRC=$ROOT/tests/rust/x86_vpclmulqdq.rs
+if [ "$(uname -m)" = "arm64" ]; then
+    export ROSETTA_ADVERTISE_AVX=1
+fi
+mkdir -p "$OUT"
+
+require=
+if [ "$REQUIRE_VPCLMULQDQ" = "1" ]; then
+    require=--require-vpclmulqdq
+fi
+detected() {
+    sed -n 's/.* vpclmulqdq=\([a-z]*\) .*/\1/p' "$1"
+}
+
+for opt in ${OPTS:-0 1 2 3}; do
+    # shellcheck disable=SC2086
+    "$RUSTC" "+$TOOLCHAIN" --edition=2021 --target "$TARGET" -Copt-level="$opt" ${RUSTFLAGS_EXTRA:-} \
+        "$SRC" -o "$OUT/llvm-$opt"
+    # shellcheck disable=SC2086
+    "$RUSTC" "+$TOOLCHAIN" --edition=2021 --target "$TARGET" -Copt-level="$opt" ${RUSTFLAGS_EXTRA:-} \
+        "-Zcodegen-backend=$PLUGIN" "$SRC" -o "$OUT/forge-$opt"
+    # shellcheck disable=SC2086
+    FORGE_NO_V256=1 "$RUSTC" "+$TOOLCHAIN" --edition=2021 --target "$TARGET" -Copt-level="$opt" ${RUSTFLAGS_EXTRA:-} \
+        "-Zcodegen-backend=$PLUGIN" "$SRC" -o "$OUT/forge-nov256-$opt"
+
+    # shellcheck disable=SC2086
+    $RUNNER "$OUT/llvm-$opt" $require > "$OUT/llvm-$opt.txt"
+    # shellcheck disable=SC2086
+    $RUNNER "$OUT/forge-$opt" --assert-forge-mask --run-512 $require > "$OUT/forge-$opt.txt"
+    # shellcheck disable=SC2086
+    $RUNNER "$OUT/forge-nov256-$opt" --assert-forge-mask --run-256 --run-512 $require > "$OUT/forge-nov256-$opt.txt"
+    for build in forge forge-nov256; do
+        if [ "$(detected "$OUT/llvm-$opt.txt")" != "$(detected "$OUT/$build-$opt.txt")" ]; then
+            echo "VPCLMULQDQ detection differs at O$opt: LLVM $(cat "$OUT/llvm-$opt.txt"), $build $(cat "$OUT/$build-$opt.txt")" >&2
+            exit 1
+        fi
+    done
+    echo "x86 VPCLMULQDQ $TARGET O$opt: LLVM $(cat "$OUT/llvm-$opt.txt")"
+    echo "x86 VPCLMULQDQ $TARGET O$opt: Forge $(cat "$OUT/forge-$opt.txt")"
+    echo "x86 VPCLMULQDQ $TARGET O$opt: Forge without V256 $(cat "$OUT/forge-nov256-$opt.txt")"
+done
+
+# FORGE_X86_EXPOSE=none hides AVX, and VPCLMULQDQ with it.
+# shellcheck disable=SC2086
+FORGE_X86_EXPOSE=none "$RUSTC" "+$TOOLCHAIN" --edition=2021 --target "$TARGET" -Copt-level=2 ${RUSTFLAGS_EXTRA:-} \
+    "-Zcodegen-backend=$PLUGIN" "$SRC" -o "$OUT/forge-masked-2"
+# shellcheck disable=SC2086
+$RUNNER "$OUT/forge-masked-2" --assert-masked > "$OUT/forge-masked-2.txt"
+echo "x86 VPCLMULQDQ $TARGET masked: $(cat "$OUT/forge-masked-2.txt")"
+
+# The 256-bit form is one VEX.256 instruction, unless V256 is off.
+if command -v objdump >/dev/null 2>&1; then
+    for build in forge-2 forge-nov256-2; do
+        objdump -d -M intel "$OUT/$build" > "$OUT/$build.asm" 2>/dev/null \
+            || objdump -d --x86-asm-syntax=intel "$OUT/$build" > "$OUT/$build.asm"
+        if grep -q '<bad>' "$OUT/$build.asm"; then
+            echo "invalid instruction encoding found in $OUT/$build.asm" >&2
+            exit 1
+        fi
+    done
+    # GNU objdump prints alias mnemonics (vpclmullqlqdq..vpclmulhqhqdq) for
+    # immediates 0x00/0x01/0x10/0x11, whereas llvm-objdump prints vpclmulqdq.
+    if ! grep -Eq '[[:space:]]vpclmul(qdq|[lh]q[lh]qdq)[[:space:]].*ymm' "$OUT/forge-2.asm"; then
+        echo "expected a VEX.256 vpclmulqdq in $OUT/forge-2.asm" >&2
+        exit 1
+    fi
+    if grep -Eq '[[:space:]]vpclmul(qdq|[lh]q[lh]qdq)[[:space:]].*ymm' "$OUT/forge-nov256-2.asm"; then
+        echo "unexpected VEX.256 vpclmulqdq in $OUT/forge-nov256-2.asm" >&2
+        exit 1
+    fi
+    echo "x86 VPCLMULQDQ disassembly check: OK"
+fi

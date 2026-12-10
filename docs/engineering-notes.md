@@ -2228,8 +2228,8 @@ YMM registers (`Type::V256`) with VEX encodings across Linux, macOS, and Win64,
 inserting `vzeroupper` at non-AVX call and return boundaries. Win64 functions
 save and describe the low 128 bits of any nonvolatile XMM registers they
 allocate in the unwind record. Runtime feature detection unmasks AVX, AVX2,
-FMA, and XSAVE/OSXSAVE in CPUID and executes native `xgetbv` without masking
-`XCR0`, while keeping F16C and AVX-512*/VAES/VPCLMULQDQ/GFNI/SHA-512/SM3/SM4
+FMA, VPCLMULQDQ, and XSAVE/OSXSAVE in CPUID and executes native `xgetbv`
+without masking `XCR0`, while keeping F16C and AVX-512*/VAES/GFNI/SHA-512/SM3/SM4
 masked identically across Linux, macOS, and Win64 (`FORGE_NO_V256=1` disables
 `Type::V256` inside function bodies while preserving ABI boundaries).
 

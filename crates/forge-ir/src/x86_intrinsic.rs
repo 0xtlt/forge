@@ -69,6 +69,9 @@ pub enum X86IntrinsicKind {
     Avx2Insert128,
     /// 256-bit AVX2 variable byte blend (`vpblendvb`): `(v256, v256, v256) -> v256`.
     Avx2Blendv256,
+    /// 256-bit VPCLMULQDQ carry-less multiply of one qword per 128-bit lane
+    /// (`+vpclmulqdq`, which implies `+avx`): `(v256, v256) -> v256`.
+    Vpclmulqdq256,
     /// 256-bit AVX packed bit test (`vptest` + `setz`/`setc`/`seta`): `(v256, v256) -> i32`.
     AvxPtest256,
     /// Two-operand 128-bit AVX2 variable per-lane shift (`vpsllvd/q`, `vpsrlvd/q`, `vpsravd`): `(v128, v128) -> v128`.
@@ -288,6 +291,9 @@ pub const X86_INTRINSICS: &[X86IntrinsicSpec] = &[
     spec("vpblendd_256", X86IntrinsicKind::Avx2BinaryImm256, X86ImmKind::U8, true),
     spec("vperm2i128_256", X86IntrinsicKind::Avx2BinaryImm256, X86ImmKind::U8, true),
     spec("vmpsadbw_256", X86IntrinsicKind::Avx2BinaryImm256, X86ImmKind::U8, true),
+
+    // VPCLMULQDQ 256-bit carry-less multiply (`+vpclmulqdq`): (v256, v256) -> v256.
+    spec("vpclmulqdq_256", X86IntrinsicKind::Vpclmulqdq256, X86ImmKind::U8, true),
 
     // AVX2 256-bit packed shift by 128-bit count operand: (v256, v128) -> v256.
     spec("vpsllw_256", X86IntrinsicKind::Avx2ShiftCount256, X86ImmKind::None, true),

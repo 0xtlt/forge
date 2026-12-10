@@ -2237,6 +2237,31 @@ impl<'a> Lower<'a> {
                 let rm = self.reg(args[1]);
                 self.emit(MInst::VexAluImm256 { op, rd, rn, rm, imm });
             }
+            K::Vpclmulqdq256 => {
+                // `VEX.256.66.0F3A.WIG 44 /r ib` is its own CPUID bit: AVX2
+                // does not provide it, and it does not need AVX2.
+                if !self.c.vpclmulqdq {
+                    return unsupported(format!(
+                        "VPCLMULQDQ intrinsic `{}` requires the `vpclmulqdq` target feature",
+                        spec.name
+                    ));
+                }
+                if args.len() != 2
+                    || sig.params.len() != 2
+                    || sig.params.iter().any(|p| p.ty != Type::V256)
+                    || sig.returns.len() != 1
+                    || sig.returns[0].ty != Type::V256
+                {
+                    return unsupported("VPCLMULQDQ 256-bit intrinsic signature");
+                }
+                // Bits 0 and 4 select the qword of each operand in every
+                // 128-bit lane; the processor ignores the others.
+                let imm = imm.unwrap() & 0x11;
+                let rd = self.vreg(self.f.first_result(inst));
+                let rn = self.reg(args[0]);
+                let rm = self.reg(args[1]);
+                self.emit(MInst::VexAluImm256 { op: sse::PCLMULQDQ, rd, rn, rm, imm });
+            }
             K::Avx2ShiftCount256 => {
                 if !self.c.avx2 {
                     return unsupported(format!("AVX2 intrinsic `{}` requires the `avx2` target feature", spec.name));
@@ -3998,6 +4023,51 @@ block0(s: f64, v: v128):
     }
 
     #[test]
+    fn vpclmulqdq_256_lowers_to_one_vex256_multiply_per_selector() {
+        // Bits 0 and 4 of the immediate select the qwords; the rest is dropped.
+        for (suffix, selector) in
+            [(0x00u8, 0x00u8), (0x01, 0x01), (0x10, 0x10), (0x11, 0x11), (0xee, 0x00), (0xef, 0x01), (0xfe, 0x10), (0xff, 0x11)]
+        {
+            let sig = Signature::new(&[Type::V256, Type::V256], &[Type::V256]);
+            let mut decls = ModuleDecls::default();
+            let callee =
+                decls.declare_func(&format!("__forge_x86_vpclmulqdq_256_{suffix}"), sig.clone(), forge_ir::Linkage::Import);
+            let mut f = Function::new("test", sig);
+            let mut ssa = forge_ir::builder::SsaState::default();
+            let mut b = forge_ir::builder::FunctionBuilder::new(&mut f, &mut ssa);
+            let entry = b.create_block();
+            let x = b.append_block_param(entry, Type::V256);
+            let y = b.append_block_param(entry, Type::V256);
+            b.switch_to_block(entry);
+            let call = b.call(callee, &[x, y], &[Type::V256]);
+            let r = b.func.first_result(call);
+            b.ret(&[r]);
+            b.seal_all_blocks();
+
+            // The feature implies AVX and nothing of AVX2.
+            let mut c = super::super::LowerCtx { avx: true, vpclmulqdq: true, ymm: true, ..Default::default() };
+            Lower { f: &f, decls: &decls, c: &mut c, darwin: true, cur_block: 0, cur_pos: 0 }.run().unwrap();
+            assert!(!c.has_calls);
+            let multiplies: Vec<(u8, bool)> = c
+                .insts
+                .iter()
+                .filter_map(|i| match i {
+                    MInst::VexAluImm256 { op, rn, rm, imm, .. } if *op == sse::PCLMULQDQ => Some((*imm, rn != rm)),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(multiplies, [(selector, true)], "vpclmulqdq_256_{suffix}");
+
+            // AVX2 does not provide the instruction, and it needs the AVX state.
+            for (avx, avx2) in [(true, true), (true, false), (false, false)] {
+                let mut c = super::super::LowerCtx { avx, avx2, ymm: avx, ..Default::default() };
+                let err = Lower { f: &f, decls: &decls, c: &mut c, darwin: true, cur_block: 0, cur_pos: 0 }.run().unwrap_err();
+                assert!(matches!(err, CodegenError::Unsupported(_)), "avx={avx} avx2={avx2}: {err:?}");
+            }
+        }
+    }
+
+    #[test]
     fn every_registered_x86_intrinsic_lowers_and_matches_purity() {
         use crate::{X86ImmKind, X86IntrinsicKind as K, X86_INTRINSICS, X86_INTRINSIC_PREFIX};
 
@@ -4028,7 +4098,7 @@ block0(s: f64, v: v128):
                     "crc32_64" => (vec![Type::I64, Type::I64], vec![Type::I64]),
                     other => panic!("unexpected crc32 op {other}"),
                 },
-                K::Avx2Binary256 | K::Avx2BinaryImm256 => (vec![Type::V256, Type::V256], vec![Type::V256]),
+                K::Avx2Binary256 | K::Avx2BinaryImm256 | K::Vpclmulqdq256 => (vec![Type::V256, Type::V256], vec![Type::V256]),
                 K::Avx2ShiftCount256 | K::Avx2Insert128 => (vec![Type::V256, Type::V128], vec![Type::V256]),
                 K::Avx2ShiftImm256 | K::Avx2Unary256 | K::Avx2UnaryImm256 => (vec![Type::V256], vec![Type::V256]),
                 K::Avx2Widen128To256 => (vec![Type::V128], vec![Type::V256]),
@@ -4118,10 +4188,12 @@ block0(s: f64, v: v128):
                     | K::Avx2Blendv256
                     | K::Avx2Binary128
             );
+            let needs_vpclmulqdq = spec.kind == K::Vpclmulqdq256;
             let needs_avx = needs_avx2
                 || matches!(
                     spec.kind,
                     K::AvxPtest256
+                        | K::Vpclmulqdq256
                         | K::Fma
                         | K::AvxFloatBinary256
                         | K::AvxFloatBinary128
@@ -4144,12 +4216,28 @@ block0(s: f64, v: v128):
                 avx: needs_avx,
                 avx2: needs_avx2,
                 fma: needs_fma,
+                vpclmulqdq: needs_vpclmulqdq,
                 ymm: needs_avx && uses_v256,
                 ..Default::default()
             };
             Lower { f: &f, decls: &decls, c: &mut c, darwin: true, cur_block: 0, cur_pos: 0 }
                 .run()
                 .unwrap_or_else(|e| panic!("failed to lower `{sym}`: {e}"));
+
+            // VPCLMULQDQ is not part of AVX2: the 256-bit carry-less multiply
+            // must be rejected when only AVX and AVX2 are enabled.
+            if needs_vpclmulqdq {
+                let mut avx2_only = super::super::LowerCtx { avx: true, avx2: true, ymm: uses_v256, ..Default::default() };
+                let err = Lower { f: &f, decls: &decls, c: &mut avx2_only, darwin: true, cur_block: 0, cur_pos: 0 }
+                    .run()
+                    .expect_err(&format!("`{sym}` must be rejected without vpclmulqdq"));
+                assert!(matches!(err, CodegenError::Unsupported(_)), "`{sym}`: expected Unsupported, got {err:?}");
+                assert!(
+                    c.insts.iter().any(|i| matches!(i, MInst::VexAluImm256 { op, imm: 0, .. } if *op == sse::PCLMULQDQ)),
+                    "`{sym}` must lower to one 256-bit vpclmulqdq: {:?}",
+                    c.insts
+                );
+            }
 
             // Strict AVX2 gating: every AVX2-only intrinsic must be rejected under AVX1-only.
             if needs_avx2 {

@@ -1,7 +1,7 @@
 // End-to-end runtime-detection and execution test for x86-64 SIMD Phase 1B +
 // Phase 2E unmasking: verifies `is_x86_feature_detected!`, CPUID, and native
 // `xgetbv` for SSE3, PCLMULQDQ, SSSE3, SSE4.1, SSE4.2, BMI1, BMI2, AVX, AVX2,
-// and FMA (while keeping F16C and AVX-512*/VAES/VPCLMULQDQ/GFNI/SHA-512/SM3/SM4
+// and FMA (while keeping F16C and AVX-512*/VAES/GFNI/SHA-512/SM3/SM4
 // masked under Forge), and exercises real intrinsics across all Phase 1
 // features plus SHA-NI combined with SSSE3/SSE4.1.
 
@@ -500,7 +500,13 @@ mod x86 {
             assert!(!is_x86_feature_detected!("avx512f"), "avx512f must remain masked");
             assert!(!is_x86_feature_detected!("f16c"), "f16c must remain masked");
             assert!(!is_x86_feature_detected!("vaes"), "vaes must remain masked");
-            assert!(!is_x86_feature_detected!("vpclmulqdq"), "vpclmulqdq must remain masked");
+            // VPCLMULQDQ is the one bit of leaf 7 `ecx` Forge exposes.
+            assert_eq!(
+                is_x86_feature_detected!("vpclmulqdq"),
+                (l7_0.ecx & (1 << 10)) != 0,
+                "vpclmulqdq std_detect vs cpuid"
+            );
+            assert_eq!(l7_0.ecx & !(1 << 10), 0, "leaf 7 ecx exposes more than VPCLMULQDQ");
             assert!(!is_x86_feature_detected!("gfni"), "gfni must remain masked");
             assert!(!is_x86_feature_detected!("sha512"), "sha512 must remain masked");
             assert!(!is_x86_feature_detected!("sm3"), "sm3 must remain masked");
