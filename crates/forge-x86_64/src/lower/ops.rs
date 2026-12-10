@@ -84,9 +84,14 @@ impl<'a> Lower<'a> {
                 }
             }
             InstData::VariadicStart if crate::abi::uses_win64(&self.f.sig, self.c.win64) => {
-                let count = self.f.sig.variadic_from.ok_or_else(|| CodegenError::Abi("va_start outside variadic function".into()))?;
+                if self.f.sig.variadic_from.is_none() {
+                    return Err(CodegenError::Abi("va_start outside variadic function".into()));
+                }
+                // The cursor starts at the first variadic argument's home slot:
+                // argument positions, where an i128 takes two slots.
+                let (home, _) = crate::abi::variadic_home(&self.f.sig, self.c.win64)?;
                 let rd = self.vreg(f.first_result(inst));
-                self.emit(MInst::Lea { sz: Sz::Q, rd, mem: AMode::InArg { off: i32::from(count) * 8 } });
+                self.emit(MInst::Lea { sz: Sz::Q, rd, mem: AMode::InArg { off: home as i32 } });
             }
             InstData::VariadicStart => return unsupported("initializing a native variadic argument list on x86-64"),
             InstData::StackAddr { slot, offset } => {
