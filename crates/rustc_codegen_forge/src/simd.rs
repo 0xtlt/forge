@@ -4080,6 +4080,29 @@ pub(crate) fn codegen_llvm_intrinsic_call<'tcx>(
         ret.write_cvalue(fx, CValue::by_val(r, ret.layout()));
         return;
     }
+    // `core::arch::wasm32::memory_atomic_{wait32,wait64,notify}` (std's
+    // futex on a threaded wasm32): imports the wasm backend lowers to the
+    // instructions. They block and wake threads: opaque calls to every
+    // pass, never folded and never moved.
+    if fx.tcx.sess.target.arch == rustc_target::spec::Arch::Wasm32
+        && let Some((lib, params)) = match name {
+            "llvm.wasm.memory.atomic.wait32" => Some((crate::WASM_MEMORY_ATOMIC_WAIT32, &[Type::I32, Type::I32, Type::I64][..])),
+            "llvm.wasm.memory.atomic.wait64" => Some((crate::WASM_MEMORY_ATOMIC_WAIT64, &[Type::I32, Type::I64, Type::I64][..])),
+            "llvm.wasm.memory.atomic.notify" => Some((crate::WASM_MEMORY_ATOMIC_NOTIFY, &[Type::I32, Type::I32][..])),
+            _ => None,
+        }
+    {
+        if args.len() != params.len() {
+            fx.tcx.dcx().span_fatal(span, format!("`{name}` takes {} arguments", params.len()));
+        }
+        // The instructions only exist with `atomics` (the stdarch
+        // functions enable it): the module that holds one has the feature.
+        fx.mcx.module.decls.wasm_features.insert(forge_ir::WasmFeatures::ATOMICS);
+        let values: Vec<_> = (0..args.len()).map(|i| op(fx, i).load_scalar(fx)).collect();
+        let r = fx.lib_call(lib, params, &[Type::I32], &values)[0];
+        ret.write_cvalue(fx, CValue::by_val(r, ret.layout()));
+        return;
+    }
     // x86: spin-loop hint and fences.
     match name {
         "llvm.x86.sse2.pause" => return,

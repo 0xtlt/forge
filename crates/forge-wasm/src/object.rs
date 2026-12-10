@@ -28,6 +28,13 @@ const WASM_SYM_VISIBILITY_HIDDEN: u32 = 0x04;
 const WASM_SYM_UNDEFINED: u32 = 0x10;
 const WASM_SYM_EXPLICIT_NAME: u32 = 0x40;
 const WASM_SYM_NO_STRIP: u32 = 0x80;
+/// The data symbol is a thread-local: its address is an offset from
+/// `__tls_base`.
+const WASM_SYM_TLS: u32 = 0x100;
+
+/// The segment is thread-local data: `wasm-ld` gathers these into the
+/// block each thread gets a copy of (`__wasm_init_tls`).
+const WASM_SEG_FLAG_TLS: u32 = 2;
 
 #[inline]
 fn raw_symbol_name(name: &str) -> &str {
@@ -98,6 +105,7 @@ const R_WASM_MEMORY_ADDR_I32: u8 = 5;
 const R_WASM_TYPE_INDEX_LEB: u8 = 6;
 const R_WASM_GLOBAL_INDEX_LEB: u8 = 7;
 const R_WASM_TABLE_NUMBER_LEB: u8 = 20;
+const R_WASM_MEMORY_ADDR_TLS_SLEB: u8 = 21;
 
 #[derive(Clone)]
 enum SymEntry {
@@ -226,8 +234,15 @@ pub fn write(
 
     let mut uses_stack_pointer = false;
     let mut uses_indirect_table = false;
+    // With `atomics` the object is thread-safe whatever its code holds:
+    // its thread-locals are per thread and it declares the feature (so not
+    // `-shared-mem`), even when no function has an atomic instruction.
+    // `wasm-ld --shared-memory` refuses any object that says otherwise.
+    let atomics = decls.wasm_features.contains(WasmFeatures::ATOMICS);
+    let thread_local = |did: DataId| atomics && decls.data(did).kind == DataKind::ThreadLocal;
+    let mut uses_tls_base = false;
     // The optional features any function's code uses.
-    let mut features_used = WasmFeatures::empty();
+    let mut features_used = if atomics { WasmFeatures::ATOMICS } else { WasmFeatures::empty() };
     let mut uses_umulhi64 = false;
     let mut ref_funcs: Vec<FuncId> = Vec::new();
     let mut ref_funcs_seen: FxHashMap<FuncId, ()> = FxHashMap::default();
@@ -284,6 +299,7 @@ pub fn write(
                 RelocTarget::WasmIndirectTable => uses_indirect_table = true,
                 RelocTarget::WasmType(_) => {}
                 RelocTarget::WasmUmulhi64 => uses_umulhi64 = true,
+                RelocTarget::WasmTlsBase => uses_tls_base = true,
             }
         }
     }
@@ -302,6 +318,15 @@ pub fn write(
                     }
                     Symbol::Data(tdid) => {
                         let tdid = cdata(tdid);
+                        if thread_local(tdid) {
+                            // Each thread has its own: no address to
+                            // write in data that all of them share.
+                            return Err(format!(
+                                "`{}` holds the address of the thread-local `{}`, which is not a constant with wasm32 `atomics`",
+                                d.name,
+                                decls.data(tdid).name
+                            ));
+                        }
                         if ref_datas_seen.insert(tdid, ()).is_none() {
                             ref_datas.push(tdid);
                         }
@@ -470,12 +495,19 @@ pub fn write(
         let seg_index = segs.len() as u32;
         data_seg_idx.insert(did, seg_index);
         data_vaddr_map.insert(did, cur_vaddr);
+        // A thread-local of a threaded object is a TLS segment, named as
+        // LLVM names it: `.tbss.` when it starts as zeros (which stay in
+        // the Data section), `.tdata.` otherwise. Without `atomics` there
+        // is one thread and it is plain data.
+        let tls = thread_local(did);
         let seg_name = match &d.section {
             Some(sec_name) => sec_name.clone(),
             None => {
                 let prefix = match d.kind {
                     DataKind::ReadOnly => ".rodata.",
                     DataKind::Zeroed => ".bss.",
+                    DataKind::ThreadLocal if tls && d.relocs.is_empty() && d.bytes.iter().all(|&b| b == 0) => ".tbss.",
+                    DataKind::ThreadLocal if tls => ".tdata.",
                     DataKind::Writable | DataKind::ThreadLocal | DataKind::MachOInitFuncs | DataKind::MachOConstInitFuncs => ".data.",
                 };
                 format!("{prefix}{}", raw_symbol_name(&d.name))
@@ -484,7 +516,7 @@ pub fn write(
         segs.push(SegInfo {
             name: seg_name,
             p2align: align.trailing_zeros(),
-            flags: 0,
+            flags: if tls { WASM_SEG_FLAG_TLS } else { 0 },
             vaddr: cur_vaddr,
             data_id: did,
         });
@@ -595,6 +627,9 @@ pub fn write(
         if d.used {
             flags |= WASM_SYM_NO_STRIP;
         }
+        if thread_local(did) {
+            flags |= WASM_SYM_TLS;
+        }
         syms.push(SymEntry::DataDefined {
             flags,
             name: raw_symbol_name(&d.name).to_string(),
@@ -611,8 +646,9 @@ pub fn write(
         let d = decls.data(did);
         let sidx = syms.len() as u32;
         data_sym_idx.insert(did, sidx);
+        let tls = if thread_local(did) { WASM_SYM_TLS } else { 0 };
         syms.push(SymEntry::DataUndefined {
-            flags: linkage_flags(d.linkage) | WASM_SYM_UNDEFINED,
+            flags: linkage_flags(d.linkage) | WASM_SYM_UNDEFINED | tls,
             name: raw_symbol_name(&d.name).to_string(),
         });
     }
@@ -620,6 +656,16 @@ pub fn write(
     let sp_sym_idx = if uses_stack_pointer {
         let sidx = syms.len() as u32;
         syms.push(SymEntry::Global { flags: WASM_SYM_UNDEFINED, wasm_index: 0 });
+        Some(sidx)
+    } else {
+        None
+    };
+    // Special global `__tls_base`: the imported global after
+    // `__stack_pointer`, when both are.
+    let tls_base_global = u32::from(uses_stack_pointer);
+    let tls_base_sym_idx = if uses_tls_base {
+        let sidx = syms.len() as u32;
+        syms.push(SymEntry::Global { flags: WASM_SYM_UNDEFINED, wasm_index: tls_base_global });
         Some(sidx)
     } else {
         None
@@ -660,6 +706,7 @@ pub fn write(
     // 7. Encode Import section (id = 2).
     let num_imports = 1 // __linear_memory
         + usize::from(uses_stack_pointer)
+        + usize::from(uses_tls_base)
         + usize::from(uses_indirect_table)
         + imported_funcs.len();
     let mut import_payload = Vec::new();
@@ -675,6 +722,15 @@ pub fn write(
     if uses_stack_pointer {
         write_str(&mut import_payload, "env");
         write_str(&mut import_payload, "__stack_pointer");
+        import_payload.push(0x03); // global
+        import_payload.push(ValType::I32 as u8);
+        import_payload.push(0x01); // mutable
+    }
+
+    if uses_tls_base {
+        // Mutable: `__wasm_init_tls` sets it in each thread's instance.
+        write_str(&mut import_payload, "env");
+        write_str(&mut import_payload, "__tls_base");
         import_payload.push(0x03); // global
         import_payload.push(ValType::I32 as u8);
         import_payload.push(0x01); // mutable
@@ -791,11 +847,16 @@ pub fn write(
                             addend: None,
                         });
                     }
-                    RelocKind::WasmMemoryAddrLeb | RelocKind::WasmMemoryAddrSleb => {
+                    RelocKind::WasmMemoryAddrLeb | RelocKind::WasmMemoryAddrSleb | RelocKind::WasmMemoryAddrTlsSleb => {
                         let RelocTarget::Data(did) = r.target else {
                             return Err(format!("unexpected memory-addr reloc target {:?}", r.target));
                         };
                         let did = cdata(did);
+                        // A thread-local's address is an offset from
+                        // `__tls_base` and nothing else's is.
+                        if thread_local(did) != (r.kind == RelocKind::WasmMemoryAddrTlsSleb) {
+                            return Err(format!("{:?} relocation against `{}` in a wasm32 object {} `atomics`", r.kind, decls.data(did).name, if atomics { "with" } else { "without" }));
+                        }
                         let sidx = data_sym_idx[&did];
                         let base_vaddr = data_vaddr_map.get(&did).copied().unwrap_or(0);
                         let addend = r.addend as i32;
@@ -805,7 +866,7 @@ pub fn write(
                             R_WASM_MEMORY_ADDR_LEB
                         } else {
                             patch_sleb32_padded5(&mut code_payload, abs_off, patched as i32);
-                            R_WASM_MEMORY_ADDR_SLEB
+                            if r.kind == RelocKind::WasmMemoryAddrTlsSleb { R_WASM_MEMORY_ADDR_TLS_SLEB } else { R_WASM_MEMORY_ADDR_SLEB }
                         };
                         code_relocs.push(WasmReloc {
                             kind: wkind,
@@ -829,8 +890,14 @@ pub fn write(
                         });
                     }
                     RelocKind::WasmGlobalIndexLeb => {
-                        let sidx = sp_sym_idx.ok_or_else(|| "missing __stack_pointer symbol".to_string())?;
-                        patch_uleb32_padded5(&mut code_payload, abs_off, 0);
+                        let (sidx, global) = match r.target {
+                            RelocTarget::WasmStackPointer => (sp_sym_idx.ok_or_else(|| "missing __stack_pointer symbol".to_string())?, 0),
+                            RelocTarget::WasmTlsBase => {
+                                (tls_base_sym_idx.ok_or_else(|| "missing __tls_base symbol".to_string())?, tls_base_global)
+                            }
+                            other => return Err(format!("unexpected global reloc target {other:?}")),
+                        };
+                        patch_uleb32_padded5(&mut code_payload, abs_off, global);
                         code_relocs.push(WasmReloc {
                             kind: R_WASM_GLOBAL_INDEX_LEB,
                             offset: abs_off as u32,
@@ -1090,6 +1157,11 @@ pub fn write(
 /// disallows shared memory with `-shared-mem`, as LLVM does. LLVM never
 /// writes `-atomics`, and neither does Forge: such an object still links
 /// with objects that use atomics on an unshared memory.
+///
+/// `used` holds `atomics` for every object of a module with the feature,
+/// whether or not its code has an atomic instruction ([`write`]): one
+/// `-shared-mem` object is enough for `wasm-ld --shared-memory` to refuse
+/// the link.
 fn target_features_section(used: WasmFeatures, multivalue: bool) -> Vec<u8> {
     const ALWAYS: [&str; 6] =
         ["bulk-memory", "call-indirect-overlong", "mutable-globals", "nontrapping-fptoint", "reference-types", "sign-ext"];

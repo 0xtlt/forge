@@ -386,8 +386,9 @@ const MAX_FROZEN_ZEROED: usize = 256;
 /// and what they guarded goes: std's alloc-error `HOOK` (never set: the
 /// default hook is called directly), `Backtrace`'s and `std_detect`'s
 /// caches on wasm. The atomic loads of such a static become plain loads:
-/// no store publishes anything through it. Returns how many statics
-/// changed.
+/// no store publishes anything through it (except in a module with the
+/// wasm32 `atomics` feature, where every atomic access is kept). Returns
+/// how many statics changed.
 pub(crate) fn freeze_unwritten_statics<S: std::hash::BuildHasher>(
     m: &mut ir::Module,
     private: &std::collections::HashSet<String, S>,
@@ -471,6 +472,11 @@ pub(crate) fn freeze_unwritten_statics<S: std::hash::BuildHasher>(
     }
     if count == 0 {
         return 0;
+    }
+    // With wasm32 `atomics` an atomic access stays one, whatever it reads:
+    // the memory may be shared, and no pass decides otherwise there.
+    if m.decls.wasm_features.contains(ir::WasmFeatures::ATOMICS) {
+        return count;
     }
     for f in m.bodies.iter_mut().flatten() {
         let loads: Vec<_> = f
@@ -3128,6 +3134,28 @@ fn statics_nothing_live_writes_become_read_only() {
     // The atomic load of a constant is a plain load.
     let text = ir::print::module_to_string(&m);
     assert!(text.contains("v1 = load.i8 notrap aligned v0"), "{text}");
+}
+
+/// With the wasm32 `atomics` feature the statics are frozen all the same,
+/// but an atomic load stays one: `memory.atomic.wait32` and the other
+/// threads' instances are not in the module.
+#[test]
+fn statics_frozen_with_wasm_atomics_keep_their_atomic_loads() {
+    let text = concat!(
+        "data @used local bss align 4 zero 4\n",
+        "func @main() -> i32 export {\nblock0:\n",
+        "  v0 = symbol_addr @used\n  v1 = atomic_load.i32 seqcst v0\n  return v1\n}\n",
+    );
+    for (atomics, load) in [(false, "v1 = load.i32 notrap aligned v0"), (true, "v1 = atomic_load.i32 seqcst v0")] {
+        let prefix = if atomics { "ptr32\nwasm_atomics\n" } else { "ptr32\n" };
+        let mut m = ir::parse::parse_module(&format!("{prefix}{text}")).unwrap();
+        assert_eq!(m.decls.wasm_features.contains(ir::WasmFeatures::ATOMICS), atomics);
+        let none = std::collections::HashSet::<String>::new();
+        assert_eq!(freeze_unwritten_statics(&mut m, &none, &none, None), 1);
+        assert_eq!(m.decls.data(m.decls.data_by_name("used").unwrap()).kind, ir::DataKind::ReadOnly);
+        let text = ir::print::module_to_string(&m);
+        assert!(text.contains(load), "atomics {atomics}: {text}");
+    }
 }
 
 /// `tests/run_forge_dylib_lto.sh` with the plugin `FORGE_BACKEND` names

@@ -27,6 +27,10 @@ enum Label {
     Stub(u32),
     /// Internal anonymous structured block (e.g. `if`, `switch` arm, or helper block).
     Anon,
+    /// Internal anonymous `loop` inside the lowering of one instruction
+    /// (the compare-exchange retry loop of an atomic operation): branching
+    /// jumps to its start.
+    AnonLoop,
 }
 
 /// Wasm local assignment for a single `forge_ir::Value`.
@@ -147,6 +151,11 @@ struct LowerCx<'a> {
     uses_indirect_table: bool,
     /// The optional WebAssembly features the emitted code uses.
     features_used: WasmFeatures,
+    /// The module has the `atomics` feature: its code may run on several
+    /// threads over one shared memory. Atomic operations are then the
+    /// threads proposal's (`0xFE`) and a thread-local is reached through
+    /// `__tls_base`; without it they are plain accesses of plain data.
+    atomics: bool,
 
     /// Active Wasm structured label stack (top = depth 0).
     labels: Vec<Label>,
@@ -289,6 +298,7 @@ pub fn compile_function(decls: &ModuleDecls, func: &Function) -> Result<Compiled
         uses_stack_pointer: false,
         uses_indirect_table: false,
         features_used: WasmFeatures::empty(),
+        atomics: decls.wasm_features.contains(WasmFeatures::ATOMICS),
         labels: Vec::new(),
         scratch_i32: SmallVec::new(),
         scratch_i64: SmallVec::new(),
@@ -1418,6 +1428,9 @@ impl<'a> LowerCx<'a> {
             InstData::Store { value, addr, offset, flags } => (addr, offset, self.val_ty(value).bytes(), flags),
             InstData::AtomicLoad { ty, addr, .. } | InstData::AtomicCas { ty, addr, .. } => (addr, 0, ty.bytes(), MemFlags::ALIGNED),
             InstData::AtomicStore { value, addr, .. } => (addr, 0, self.val_ty(value).bytes(), MemFlags::ALIGNED),
+            // One instruction on the address with `atomics`; without, the
+            // store that follows the load reads the address itself.
+            InstData::AtomicRmw { ty, addr, .. } if self.atomics => (addr, 0, ty.bytes(), MemFlags::ALIGNED),
             _ => return None,
         };
         let resolved = f.resolve(addr);
@@ -1504,6 +1517,9 @@ impl<'a> LowerCx<'a> {
                     off => 4 + sleb_len(i64::from(off)),
                 }
             }
+            // `global.get __tls_base`, a relocated `i32.const`, `i32.add`.
+            InstData::TlsAddr { .. } if self.atomics => 13,
+            InstData::SymbolAddr { sym: Symbol::Data(data), .. } if self.is_thread_local(data) => 13,
             // A relocated `i32.const` keeps its five-byte immediate.
             InstData::SymbolAddr { sym: Symbol::Data(_), .. } | InstData::TlsAddr { .. } => 6,
             InstData::SymbolAddr { sym: Symbol::Func(_), offset } => {
@@ -1701,6 +1717,9 @@ impl<'a> LowerCx<'a> {
                     let z = |v: Value| zext[f.resolve(v).index()];
                     let ok = match *f.inst(i) {
                         InstData::Icmp { .. } | InstData::Fcmp { .. } | InstData::Load { ty: Type::I8 | Type::I16, .. } => true,
+                        // The narrow instructions of the threads proposal
+                        // (`load8_u`, `rmw8.add_u`, ...) zero-extend.
+                        InstData::AtomicLoad { .. } | InstData::AtomicRmw { .. } | InstData::AtomicCas { .. } if self.atomics => true,
                         InstData::Overflow { .. } => {
                             clear(&mut zext, f.result(i, 0));
                             true
@@ -1809,7 +1828,7 @@ impl<'a> LowerCx<'a> {
 
     /// Emits the instruction of a `__forge_wasm_*` pseudo-op in place of
     /// the call `inst` of it (see [`forge_ir::wasm_intrinsic`]).
-    fn emit_wasm_intrinsic(&mut self, kind: WasmIntrinsicKind, inst: Inst, args: ValueList) {
+    fn emit_wasm_intrinsic(&mut self, kind: WasmIntrinsicKind, inst: Inst, args: ValueList) -> Result<(), CodegenError> {
         match kind {
             // `core::arch::wasm32::memory_{size,grow}` of memory 0.
             WasmIntrinsicKind::MemorySize | WasmIntrinsicKind::MemoryGrow => {
@@ -1821,7 +1840,51 @@ impl<'a> LowerCx<'a> {
                 let dst = self.slot(self.func.first_result(inst));
                 self.emit_local_set(dst.lo);
             }
+            // `core::arch::wasm32::memory_atomic_{wait32,wait64,notify}`:
+            // `(address, expected, timeout)` or `(address, count)`, in
+            // that order on the operand stack, at offset 0 of memory 0.
+            WasmIntrinsicKind::MemoryAtomicWait32 | WasmIntrinsicKind::MemoryAtomicWait64 | WasmIntrinsicKind::MemoryAtomicNotify => {
+                if !self.atomics {
+                    // The object would declare `atomics` while its
+                    // thread-locals and atomic operations are the
+                    // single-threaded ones.
+                    return Err(CodegenError::Unsupported(format!(
+                        "{}: memory.atomic.wait / memory.atomic.notify need the wasm32 `atomics` target feature",
+                        self.func.name
+                    )));
+                }
+                let (subop, operands, align): (u32, &[ValType], u32) = match kind {
+                    WasmIntrinsicKind::MemoryAtomicWait32 => (op::FE_MEMORY_ATOMIC_WAIT32, &[ValType::I32, ValType::I32, ValType::I64], 2),
+                    WasmIntrinsicKind::MemoryAtomicWait64 => (op::FE_MEMORY_ATOMIC_WAIT64, &[ValType::I32, ValType::I64, ValType::I64], 3),
+                    _ => (op::FE_MEMORY_ATOMIC_NOTIFY, &[ValType::I32, ValType::I32], 2),
+                };
+                let args: SmallVec<[Value; 3]> = self.func.list(args).iter().copied().collect();
+                let typed = args.len() == operands.len()
+                    && args.iter().zip(operands).all(|(&a, &want)| ir_type_to_wasm(self.val_ty(a)).as_slice() == [want])
+                    && self.func.num_results(inst) == 1
+                    && self.func.value_type(self.func.first_result(inst)) == Type::I32;
+                if !typed {
+                    return Err(CodegenError::Invalid(format!("{}: wrong signature for a memory.atomic pseudo-op", self.func.name)));
+                }
+                for &a in &args {
+                    self.emit_local_get(self.slot(a).lo);
+                }
+                self.emit_fe(subop);
+                self.emit_memarg(align, 0);
+                let dst = self.slot(self.func.first_result(inst));
+                self.emit_local_set(dst.lo);
+            }
         }
+        Ok(())
+    }
+
+    /// An instruction of the threads proposal (`0xFE` prefix): the object
+    /// then declares the `atomics` feature.
+    #[inline]
+    fn emit_fe(&mut self, subop: u32) {
+        self.features_used.insert(WasmFeatures::ATOMICS);
+        self.emit_op(op::PREFIX_FE);
+        uleb32(&mut self.code, subop);
     }
 
     #[inline]
@@ -1892,7 +1955,7 @@ impl<'a> LowerCx<'a> {
                 }
             }
             InstData::SymbolAddr { sym, offset } => self.emit_symbol_addr(sym, offset),
-            InstData::TlsAddr { data } => self.emit_symbol_addr(Symbol::Data(data), 0),
+            InstData::TlsAddr { data } => self.emit_tls_addr(data, 0),
             ref other => unreachable!("not rematerializable: {other:?}"),
         }
     }
@@ -2024,7 +2087,7 @@ impl<'a> LowerCx<'a> {
     #[inline]
     fn emit_end(&mut self) {
         // `br 0` to the end of the block it closes: falling through does the same.
-        if self.last_op == op::BR && self.last_br == (self.code.len() - 2, 0) && !matches!(self.labels.last(), Some(Label::Loop(_))) {
+        if self.last_op == op::BR && self.last_br == (self.code.len() - 2, 0) && !matches!(self.labels.last(), Some(Label::Loop(_) | Label::AnonLoop)) {
             self.code.truncate(self.code.len() - 2);
             let br = self.ctl_ops.pop();
             debug_assert!(matches!(br, Some(CtlOp { kind: Ctl::Br(0), .. })));
@@ -3184,9 +3247,8 @@ impl<'a> LowerCx<'a> {
                 self.emit_local_set(res.lo);
             }
             InstData::TlsAddr { data } => {
-                // Single-threaded wasm32: TLS statics live in linear memory.
                 let res = self.slot(self.func.first_result(inst));
-                self.emit_symbol_addr(Symbol::Data(data), 0);
+                self.emit_tls_addr(data, 0);
                 self.emit_local_set(res.lo);
             }
             InstData::Call { callee, args } => {
@@ -3204,8 +3266,7 @@ impl<'a> LowerCx<'a> {
                 if fdecl.linkage == forge_ir::Linkage::Import
                     && let Some(intrinsic) = forge_ir::wasm_intrinsic::lookup(&fdecl.name)
                 {
-                    self.emit_wasm_intrinsic(intrinsic.kind, inst, args);
-                    return Ok(());
+                    return self.emit_wasm_intrinsic(intrinsic.kind, inst, args);
                 }
                 let sig = fdecl.sig.clone();
                 let arg_vals: SmallVec<[Value; 8]> = self.func.list(args).iter().copied().collect();
@@ -3235,6 +3296,43 @@ impl<'a> LowerCx<'a> {
                     }
                 }
             }
+            // With `atomics` the memory may be shared: the instructions of
+            // the threads proposal, whatever the ordering asked for (they
+            // are all sequentially consistent).
+            InstData::AtomicLoad { ty, addr, .. } if self.atomics => {
+                let form = Self::atomic_form(ty)?;
+                let dst = self.slot(self.func.first_result(inst));
+                let off = self.push_mem_base(addr, 0, ty.bytes(), MemFlags::ALIGNED);
+                self.emit_atomic_access(op::FE_I32_ATOMIC_LOAD, form, off);
+                self.emit_local_set(dst.lo);
+            }
+            InstData::AtomicStore { value, addr, .. } if self.atomics => {
+                let ty = self.val_ty(value);
+                let form = Self::atomic_form(ty)?;
+                let off = self.push_mem_base(addr, 0, ty.bytes(), MemFlags::ALIGNED);
+                self.emit_local_get(self.slot(value).lo);
+                self.emit_atomic_access(op::FE_I32_ATOMIC_STORE, form, off);
+            }
+            InstData::AtomicRmw { op: rmw_op, ty, addr, value, .. } if self.atomics => {
+                let res = self.func.first_result(inst);
+                self.emit_shared_atomic_rmw(rmw_op, ty, addr, value, res)?;
+            }
+            InstData::AtomicCas { ty, addr, expected, replacement, .. } if self.atomics => {
+                let form = Self::atomic_form(ty)?;
+                let dst = self.slot(self.func.first_result(inst));
+                let off = self.push_mem_base(addr, 0, ty.bytes(), MemFlags::ALIGNED);
+                // A narrow `cmpxchg` wraps the expected value itself.
+                self.emit_local_get(self.slot(expected).lo);
+                self.emit_local_get(self.slot(replacement).lo);
+                self.emit_atomic_access(op::FE_I32_ATOMIC_RMW_CMPXCHG, form, off);
+                self.emit_local_set(dst.lo);
+            }
+            InstData::Fence { .. } if self.atomics => {
+                self.emit_fe(op::FE_ATOMIC_FENCE);
+                self.code.push(0x00);
+            }
+            // Without `atomics` the object cannot be linked into a shared
+            // memory (`-shared-mem`): one thread, plain accesses.
             InstData::AtomicLoad { ty, addr, .. } => {
                 let res = self.func.first_result(inst);
                 self.emit_load(ty, MemFlags::ALIGNED, addr, 0, res)?;
@@ -3696,8 +3794,48 @@ impl<'a> LowerCx<'a> {
         }
     }
 
+    /// Is `data` reached through `__tls_base`: a thread-local of a module
+    /// with `atomics`, which every thread has its own copy of?
+    fn is_thread_local(&self, data: forge_ir::DataId) -> bool {
+        self.atomics && self.decls.data(data).kind == forge_ir::DataKind::ThreadLocal
+    }
+
+    /// Pushes the address of the thread-local `data` plus `offset`.
+    ///
+    /// With `atomics` it is `__tls_base` (the running thread's block) plus
+    /// the offset of `data` in the block, which the linker writes
+    /// (`R_WASM_MEMORY_ADDR_TLS_SLEB`): LLVM's local-exec sequence. Without
+    /// it there is one thread, and the thread-local is plain data.
+    fn emit_tls_addr(&mut self, data: forge_ir::DataId, offset: i32) {
+        if !self.atomics {
+            return self.emit_symbol_addr(Symbol::Data(data), offset);
+        }
+        self.emit_op(op::GLOBAL_GET);
+        let global_off = self.code.len() as u32;
+        uleb32_padded5(&mut self.code, 0);
+        self.relocs.push(Reloc {
+            offset: global_off,
+            kind: RelocKind::WasmGlobalIndexLeb,
+            target: RelocTarget::WasmTlsBase,
+            addend: 0,
+        });
+        self.emit_op(op::I32_CONST);
+        let rel_off = self.code.len() as u32;
+        sleb32_padded5(&mut self.code, 0);
+        self.relocs.push(Reloc {
+            offset: rel_off,
+            kind: RelocKind::WasmMemoryAddrTlsSleb,
+            target: RelocTarget::Data(data),
+            addend: i64::from(offset),
+        });
+        self.emit_op(op::I32_ADD);
+    }
+
     fn emit_symbol_addr(&mut self, sym: Symbol, offset: i32) {
         match sym {
+            // The address of a thread-local is never a link-time constant
+            // in a threaded module, however the IR names it.
+            Symbol::Data(data_id) if self.is_thread_local(data_id) => self.emit_tls_addr(data_id, offset),
             Symbol::Data(data_id) => {
                 self.emit_op(op::I32_CONST);
                 let rel_off = self.code.len() as u32;
@@ -3758,7 +3896,7 @@ impl<'a> LowerCx<'a> {
                     return 0;
                 }
                 InstData::TlsAddr { data } => {
-                    self.emit_symbol_addr(Symbol::Data(data), offset);
+                    self.emit_tls_addr(data, offset);
                     return 0;
                 }
                 _ => {}
@@ -6284,6 +6422,143 @@ impl<'a> LowerCx<'a> {
             }
         }
         self.emit_local_set(dst.lo);
+        Ok(())
+    }
+
+    // ------------------------------------------------------------------ atomics (shared memory: the `atomics` feature)
+
+    /// Which instruction of a family of the threads proposal accesses a
+    /// `ty`, as its distance from the family's `i32` one (the families are
+    /// all laid out alike: `i32`, `i64`, `i32` 8-bit, `i32` 16-bit, then
+    /// the narrow `i64` ones, which Forge does not use), and the log2 of
+    /// the size of the access.
+    ///
+    /// That size is the alignment of the memarg: unlike a plain access, an
+    /// atomic one only validates with its natural alignment, and traps on
+    /// an address that is not a multiple of it.
+    fn atomic_form(ty: Type) -> Result<(u32, u32), CodegenError> {
+        match ty {
+            Type::I32 => Ok((0, 2)),
+            Type::I64 => Ok((1, 3)),
+            Type::I8 => Ok((2, 0)),
+            Type::I16 => Ok((3, 1)),
+            _ => Err(CodegenError::Unsupported(format!(
+                "atomic access of {ty} on wasm32 with `atomics`: only integers of at most 64 bits (`max-atomic-width` is 64)"
+            ))),
+        }
+    }
+
+    /// The instruction `form` ([`Self::atomic_form`]) of the family that
+    /// starts at `family`, at `offset` from the address on the stack.
+    fn emit_atomic_access(&mut self, family: u32, form: (u32, u32), offset: u32) {
+        self.emit_fe(family + form.0);
+        self.emit_memarg(form.1, offset);
+    }
+
+    /// Emits now the deferred instruction whose result `v` is, if it still
+    /// waits for its first read: a lowering that reads `v` inside a `loop`
+    /// must not compute it once per iteration.
+    fn force_pending(&mut self, v: Value) {
+        let local = self.slot(v).lo;
+        if let Some(&LocalSrc::Pending(inst)) = self.local_src.get(local as usize) {
+            self.local_src[local as usize] = LocalSrc::Local;
+            if let Err(e) = self.emit_inst(inst) {
+                self.deferred_err.get_or_insert(e);
+            }
+        }
+    }
+
+    /// `atomic_rmw` on a memory that may be shared.
+    ///
+    /// Exchange, add, sub, and, or and xor are one instruction. Nand and
+    /// the four min/max have none: as LLVM does, load the value, then
+    /// compare-exchange it with the new one until no other thread changed
+    /// it in between.
+    fn emit_shared_atomic_rmw(
+        &mut self,
+        rmw_op: AtomicRmwOp,
+        ty: Type,
+        addr: Value,
+        value: Value,
+        res: Value,
+    ) -> Result<(), CodegenError> {
+        let form = Self::atomic_form(ty)?;
+        let old = self.slot(res).lo;
+        let family = match rmw_op {
+            AtomicRmwOp::Xchg => Some(op::FE_I32_ATOMIC_RMW_XCHG),
+            AtomicRmwOp::Add => Some(op::FE_I32_ATOMIC_RMW_ADD),
+            AtomicRmwOp::Sub => Some(op::FE_I32_ATOMIC_RMW_SUB),
+            AtomicRmwOp::And => Some(op::FE_I32_ATOMIC_RMW_AND),
+            AtomicRmwOp::Or => Some(op::FE_I32_ATOMIC_RMW_OR),
+            AtomicRmwOp::Xor => Some(op::FE_I32_ATOMIC_RMW_XOR),
+            AtomicRmwOp::Nand | AtomicRmwOp::Smin | AtomicRmwOp::Smax | AtomicRmwOp::Umin | AtomicRmwOp::Umax => None,
+        };
+        if let Some(family) = family {
+            let off = self.push_mem_base(addr, 0, ty.bytes(), MemFlags::ALIGNED);
+            self.emit_local_get(self.slot(value).lo);
+            self.emit_atomic_access(family, form, off);
+            self.emit_local_set(old);
+            return Ok(());
+        }
+
+        // old = load
+        // loop {
+        //     seen = cmpxchg(expected: old, replacement: f(old, value))
+        //     changed = seen != old
+        //     old = seen
+        //     br_if 0 (changed)
+        // }
+        // `old` is the result: what the memory held when the exchange
+        // succeeded. It is zero-extended (a narrow load and a narrow
+        // `cmpxchg` both are), so comparing it with `seen` is exact; the
+        // narrow `cmpxchg` wraps its other two operands.
+        let wide = ty == Type::I64;
+        let val = self.slot(value).lo;
+        self.force_pending(value);
+        let base = self.alloc_local(ValType::I32);
+        let seen = self.alloc_local(if wide { ValType::I64 } else { ValType::I32 });
+        let off = self.push_mem_base(addr, 0, ty.bytes(), MemFlags::ALIGNED);
+        self.emit_local_tee(base);
+        self.emit_atomic_access(op::FE_I32_ATOMIC_LOAD, form, off);
+        self.emit_local_set(old);
+        self.emit_loop(Label::AnonLoop);
+        self.emit_local_get(base);
+        self.emit_local_get(old);
+        self.emit_local_get(old);
+        self.emit_local_get(val);
+        match rmw_op {
+            AtomicRmwOp::Nand => {
+                if wide {
+                    self.emit_op(op::I64_AND);
+                    self.emit_i64_const(-1);
+                    self.emit_op(op::I64_XOR);
+                } else {
+                    self.emit_op(op::I32_AND);
+                    self.emit_i32_const(-1);
+                    self.emit_op(op::I32_XOR);
+                }
+            }
+            _ => {
+                // `select` keeps `old` where it already is the minimum
+                // (maximum) of the two.
+                let cc = match rmw_op {
+                    AtomicRmwOp::Smin => IntCC::Slt,
+                    AtomicRmwOp::Smax => IntCC::Sgt,
+                    AtomicRmwOp::Umin => IntCC::Ult,
+                    _ => IntCC::Ugt,
+                };
+                self.push_icmp(cc, res, value)?;
+                self.emit_op(op::SELECT);
+            }
+        }
+        self.emit_atomic_access(op::FE_I32_ATOMIC_RMW_CMPXCHG, form, off);
+        self.emit_local_tee(seen);
+        self.emit_local_get(old);
+        self.emit_op(if wide { op::I64_NE } else { op::I32_NE });
+        self.emit_local_get(seen);
+        self.emit_local_set(old);
+        self.emit_br_if(0);
+        self.emit_end();
         Ok(())
     }
 

@@ -109,6 +109,13 @@ pub(crate) const WASM_MEMORY_SIZE: &str = "__forge_wasm_memory_size";
 /// Import name for `llvm.wasm.memory.grow.i32`. The wasm backend
 /// (`forge_wasm::lower`) emits `memory.grow` in place of calls to it.
 pub(crate) const WASM_MEMORY_GROW: &str = "__forge_wasm_memory_grow";
+/// Import names for `llvm.wasm.memory.atomic.{wait32,wait64,notify}`
+/// (`core::arch::wasm32::memory_atomic_*`, std's futex on a threaded
+/// wasm32). The wasm backend emits the instructions in place of calls to
+/// them; they are in `forge_ir::wasm_intrinsic`, not pure.
+pub(crate) const WASM_MEMORY_ATOMIC_WAIT32: &str = "__forge_wasm_memory_atomic_wait32";
+pub(crate) const WASM_MEMORY_ATOMIC_WAIT64: &str = "__forge_wasm_memory_atomic_wait64";
+pub(crate) const WASM_MEMORY_ATOMIC_NOTIFY: &str = "__forge_wasm_memory_atomic_notify";
 
 /// Whether `target` uses the x86-64 Win64 ABI and COFF format (`x86_64-pc-windows-gnu`
 /// or `x86_64-pc-windows-msvc`).
@@ -156,22 +163,8 @@ fn init_common(sess: &InitSession) {
             sess.dcx().fatal("rustc_codegen_forge: wasm32 panic=unwind requires LLVM; use -Cpanic=abort with Forge");
         }
         let cli_cpu = sess.opts.cg.target_cpu.as_deref();
-        let cpu = cli_cpu.unwrap_or(sess.target.cpu.as_ref());
         if let Some(e) = wasm1_error(cli_cpu, sess.target.cpu.as_ref(), &sess.target.features, &sess.opts.cg.target_feature) {
             sess.dcx().fatal(e);
-        }
-        let atomics = sess.target.features
-            .split(',')
-            .chain(sess.opts.cg.target_feature.split(','))
-            .rev()
-            .find_map(|f| match f {
-                "+atomics" => Some(true),
-                "-atomics" => Some(false),
-                _ => None,
-            })
-            .unwrap_or(cpu == "bleeding-edge");
-        if atomics {
-            sess.dcx().fatal("rustc_codegen_forge: wasm32 +atomics requires LLVM; Forge only supports unshared memory");
         }
     }
     // Exploit mitigations Forge does not implement must not vanish
@@ -257,6 +250,12 @@ impl CodegenBackend for ForgeCodegenBackend {
                 // vectorizers (`base.rs` reads it back from the session).
                 if wasm_simd_enabled(sess) {
                     features.push(Symbol::intern("simd128"));
+                }
+                // Likewise `cfg(target_feature = "atomics")` (std's futex
+                // locks and thread-locals) and the code of every module:
+                // atomic instructions, thread-locals through `__tls_base`.
+                if wasm_atomics_enabled(sess) {
+                    features.push(Symbol::intern("atomics"));
                 }
                 features
             }
@@ -1168,6 +1167,50 @@ pub(crate) fn wasm_simd_enabled(sess: &InitSession) -> bool {
         }
     }
     on
+}
+
+/// Whether wasm32 code may share its memory with other threads: the
+/// `atomics` feature, from the target (`wasm32-wasip1-threads`),
+/// `-Ctarget-feature=+atomics` or `-Ctarget-cpu=bleeding-edge`, the last of
+/// `+atomics`/`-atomics` winning, as with LLVM. Atomic operations are then
+/// the threads proposal's and thread-locals are per thread.
+pub(crate) fn wasm_atomics_enabled(sess: &InitSession) -> bool {
+    let cpu = sess.opts.cg.target_cpu.as_deref().unwrap_or(sess.target.cpu.as_ref());
+    wasm_atomics_feature(cpu, sess.target.features.split(',').chain(sess.opts.cg.target_feature.split(',')))
+}
+
+/// [`wasm_atomics_enabled`] of a CPU and the features in order: the
+/// target's, then the command line's.
+fn wasm_atomics_feature<'a>(cpu: &str, features: impl Iterator<Item = &'a str>) -> bool {
+    let mut on = cpu == "bleeding-edge";
+    for f in features {
+        match f.trim() {
+            "+atomics" => on = true,
+            "-atomics" => on = false,
+            _ => {}
+        }
+    }
+    on
+}
+
+#[cfg(test)]
+#[test]
+fn wasm_atomics_follow_the_cpu_and_the_last_feature() {
+    let on = |cpu: &str, features: &str| wasm_atomics_feature(cpu, features.split(','));
+    assert!(!on("generic", ""));
+    assert!(!on("generic", "+simd128,+bulk-memory"));
+    assert!(!on("mvp", ""));
+    assert!(!on("lime1", ""));
+    assert!(on("generic", "+atomics"));
+    assert!(on("generic", "+bulk-memory, +atomics ,+mutable-globals"));
+    assert!(on("bleeding-edge", ""));
+    assert!(!on("bleeding-edge", "-atomics"));
+    // The target's features come first: the command line overrides them
+    // (`wasm32-wasip1-threads` has `+atomics`).
+    assert!(!on("generic", "+atomics,+bulk-memory,-atomics"));
+    assert!(on("generic", "-atomics,+atomics"));
+    // Only the feature itself.
+    assert!(!on("generic", "+atomics-extra,atomics,+shared-mem"));
 }
 
 pub(crate) fn env_flag(name: &str) -> bool {

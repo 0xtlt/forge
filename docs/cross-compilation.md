@@ -20,6 +20,7 @@ rustup target add --toolchain nightly-2026-11-13 <triple>
 | `x86_64-unknown-linux-gnu` | `linux-x64-gnu` | Native on Linux. From a Mac, a Linux linker (see below) |
 | `wasm32-unknown-unknown` | `wasm`, `wasm32` | `panic = "abort"` (see [WebAssembly](#webassembly)) |
 | `wasm32-wasip1` | `wasi`, `wasip1` | `panic = "abort"` |
+| `wasm32-wasip1-threads` | — | `panic = "abort"`. Threads over a shared memory (see [WebAssembly](#webassembly)) |
 | `wasm32-wasip2` | `wasip2` | `panic = "abort"`. The output is a component (see [WASI 0.2 components](#wasi-02-components)) |
 | `aarch64-linux-android` | — | Android NDK, API level 29 or later |
 | `aarch64-apple-ios` / `aarch64-apple-ios-sim` | — | Xcode's iOS SDK |
@@ -103,7 +104,6 @@ wasmtime run target/wasm32-wasip2/release/app.wasm
 The `forge-wasm` crate compiles Forge IR directly into relocatable WebAssembly objects (Linking Convention v2), which `wasm-ld` / `rust-lld -flavor wasm` link. Limitations:
 
 - Units without `-Cpanic=abort` (including tests) are compiled with LLVM, and `forge` prints a note when that happens.
-- Only unshared memory is supported. `+atomics` is refused, so use `--llvm` for threaded Wasm.
 - Only WebAssembly 2.0 is supported (see below).
 
 ### WebAssembly 2.0 only
@@ -125,6 +125,19 @@ What happens then depends on how Forge runs:
 The error names what asked: `-Ctarget-cpu=lime1`, `-Ctarget-feature=-sign-ext`, or `target cpu mvp` for a target whose own CPU is `mvp` (`wasm32v1-none`).
 
 The default flags, `-Ctarget-cpu=generic`, `-Ctarget-cpu=bleeding-edge` and `-Ctarget-feature=+simd128` / `-simd128` all stay on Forge.
+
+### Threads
+
+With the `atomics` target feature Forge emits the instructions of the WebAssembly threads proposal (`i32.atomic.rmw.add`, `memory.atomic.wait32`, ...), thread-local segments (`.tdata`, `.tbss`) addressed through `__tls_base`, and objects the linker accepts in a shared memory. The feature is on for `wasm32-wasip1-threads`, with `-Ctarget-feature=+atomics`, with `-Ctarget-cpu=bleeding-edge`, and in a crate that holds a `#[target_feature(enable = "atomics")]` function. Without it nothing changes: plain loads and stores, and an object that refuses a shared memory.
+
+```sh
+rustup target add --toolchain nightly-2026-11-13 wasm32-wasip1-threads
+forge build --release --target wasm32-wasip1-threads
+```
+
+- `wasm32-wasip1-threads` needs a runtime with wasi-threads. `wasmtime` no longer has it; `tests/wasm/wasi_threads.mjs` runs such a module in Node, one Worker per thread.
+- The prebuilt std of `wasm32-unknown-unknown` has no `atomics`, and the linker refuses to put it in a shared memory: there `--shared-memory` needs `no_std` or `-Zbuild-std`, as with LLVM.
+- Atomics are at most 64 bits wide (`max-atomic-width`), as with LLVM.
 
 ## Apple platforms
 

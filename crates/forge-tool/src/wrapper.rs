@@ -140,7 +140,7 @@ pub const FORGE_TARGETS: &[&str] = &[
     "aarch64-apple-tvos", "aarch64-apple-tvos-sim",
     "aarch64-apple-watchos", "aarch64-apple-watchos-sim",
     "aarch64-apple-visionos", "aarch64-apple-visionos-sim",
-    "wasm32-unknown-unknown", "wasm32-wasip1", "wasm32-wasip2",
+    "wasm32-unknown-unknown", "wasm32-wasip1", "wasm32-wasip1-threads", "wasm32-wasip2",
 ];
 
 /// Linux musl targets that ship self-contained CRT/libc/libunwind in rustup
@@ -7210,6 +7210,7 @@ mod tests {
         assert!(parse_invocation(&android).unwrap().uses_forge(&cross));
         assert!(!parse_invocation(&base).unwrap().uses_forge(&cross));
         assert!(forge(&format!("{base} --target wasm32-wasip1")));
+        assert!(forge(&format!("{base} --target wasm32-wasip1-threads")));
         assert!(forge(&format!("{base} --target wasm32-unknown-unknown")));
         assert!(forge(&format!("{base} --target wasm32-wasip2")));
         assert!(!forge(&format!("{base} --target wasm32-wasip3")));
@@ -7220,6 +7221,7 @@ mod tests {
         assert!(forge(&format!("{cb} --target x86_64-unknown-linux-gnu")));
         assert!(!forge(&format!("{cb} --target wasm32-unknown-unknown")));
         assert!(!forge(&format!("{cb} --target wasm32-wasip2")));
+        assert!(!forge(&format!("{cb} --target wasm32-wasip1-threads")));
         assert!(is_experimental_windows("x86_64-pc-windows-gnu"));
         assert!(is_experimental_windows("x86_64-pc-windows-msvc"));
         assert!(!is_experimental_windows("aarch64-apple-darwin"));
@@ -7230,7 +7232,7 @@ mod tests {
     fn wasm_unwind_gate_requires_explicit_panic_abort() {
         let f = Fixture::new("wasm-unwind");
         let ctx = Ctx { cross: true, unwind: true, ..f.ctx.clone() };
-        for target in ["wasm32-wasip1", "wasm32-wasip2", "wasm32-unknown-unknown"] {
+        for target in ["wasm32-wasip1", "wasm32-wasip1-threads", "wasm32-wasip2", "wasm32-unknown-unknown"] {
             let abort = format!("{} --target {target}", f.cmdline());
             let default = abort.replace("-C panic=abort", "");
             assert!(parse_invocation(&abort).unwrap().uses_forge(&ctx));
@@ -7691,7 +7693,9 @@ mod tests {
         let refused = |ctx: &Ctx, cmd: &str| parse_invocation(cmd).unwrap().refused(ctx);
         // MSVC only with FORGE_EXPERIMENTAL_WINDOWS=1.
         assert!(supported_target("wasm32-wasip1") && supported_target("wasm32-wasip2") && supported_target("wasm32-unknown-unknown"));
-        for target in ["wasm32-wasip1", "wasm32-wasip2", "wasm32-unknown-unknown"] {
+        // The threaded WASI target: shared memory, `+atomics`.
+        assert!(supported_target("wasm32-wasip1-threads") && is_wasm32("wasm32-wasip1-threads"));
+        for target in ["wasm32-wasip1", "wasm32-wasip1-threads", "wasm32-wasip2", "wasm32-unknown-unknown"] {
             let overridden = format!("{abort} --target={target} -Cpanic=unwind");
             assert!(parse_invocation(&overridden).unwrap().abort_overridden);
             assert!(refused(&strict, &overridden).is_some_and(|why| why.starts_with("would be compiled with LLVM, as it unwinds")), "{target}");
