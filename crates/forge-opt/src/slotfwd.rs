@@ -305,9 +305,10 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
                 }
                 // Unwritten bytes, including padding, can be replaced with zero.
                 None if ty == Type::V128 => Some(vconst_data(0)),
-                None if ty == Type::V256 => {
+                None if ty == Type::V256 || ty == Type::V512 => {
                     let (_, z64) = *entry_zero_i64.get_or_insert_with(|| make1(f, InstData::Iconst { ty: Type::I64, imm: 0 }, Type::I64));
-                    Some(InstData::Splat { shape: VecShape::I64x4, arg: z64 })
+                    let shape = if ty == Type::V256 { VecShape::I64x4 } else { VecShape::I64x8 };
+                    Some(InstData::Splat { shape, arg: z64 })
                 }
                 None => const_data(ty, 0),
             };

@@ -2241,9 +2241,27 @@ interpreter evaluates all of it. `forge-x86_64` has the `EVEX` encoder
 (`src/evex.rs`: one table row per instruction, for `xmm0`-`xmm31`, `ymm`,
 `zmm`, write masks, broadcasts and `disp8*N`) and the `VEX` encodings of the
 opmask instructions; `tests/evex_encoding.rs` builds its cases from that
-table and compares every one with LLVM's assembler and disassembler. No
-backend lowers `v512` yet: a function that uses one is an `Unsupported` error
-on every target, and the AVX-512 CPUID bits stay masked.
+table and compares every one with LLVM's assembler and disassembler.
+
+An x86-64 function with AVX512F keeps `v512` values in `zmm0`-`zmm14`
+(`zmm15` is the vector scratch; the allocator's vector unit is 64 bytes in
+such a function, so spills are 64-byte unaligned `vmovups` on the
+16-byte-aligned stack). Moves, loads, stores and constants are one `EVEX.512`
+instruction each (zero is `vpxord`, all ones `vpternlogd $0xff`, a repeated
+16-byte pattern `vbroadcasti32x4`, anything else a 64-byte literal), and so
+is each lane-wise operation whose instruction the function's features
+enable (AVX512BW for byte and word lanes, AVX512DQ for `vpmullq`, the
+64-bit conversions and the mask moves). The rest runs on the two 256-bit
+halves (`vextracti64x4` / `vinserti64x4`) with the AVX2 lowering. Compares
+go through `k1`, which never outlives the instruction that writes it. SysV
+passes `__m512` in `zmm0`-`zmm7` and 64-byte-aligned stack slots (a variadic
+one is an ABI error), Win64 by reference to a 64-byte-aligned copy; both
+return it in `zmm0`. `vzeroupper` follows the `ymm` rules. A function
+without AVX512F that uses a `v512` is an `Unsupported` error on every
+target, and the AVX-512 CPUID bits stay masked. `FORGE_NO_V512=1` has the
+contract of `FORGE_NO_V256=1`: no `v512` inside function bodies, `zmm` kept
+at ABI boundaries, the same program output (`tests/run_x86_avx512_p1.sh`
+compares LLVM, Forge and Forge with the switch on a host with AVX-512).
 
 From a native Windows GNU PowerShell, select the same nightly for the DLL and
 its clients. The November 13 nightly was used for these tests.

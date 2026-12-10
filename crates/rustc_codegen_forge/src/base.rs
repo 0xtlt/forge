@@ -1784,10 +1784,11 @@ fn codegen_rvalue<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, lval: CPlace<'tcx>, r
             if dest_layout.is_zst() {
                 return;
             }
-            if dest_layout.size.bytes() == 32
-                && crate::simd::v256_avx2_enabled(fx)
-                && operand.layout().backend_repr.is_scalar()
-                && let Some(shape) = crate::simd::v256_splat_shape(operand.layout().ty)
+            if let Some(shape) = match dest_layout.size.bytes() {
+                32 if crate::simd::v256_avx2_enabled(fx) => crate::simd::v256_splat_shape(operand.layout().ty),
+                64 if crate::simd::v512_enabled(fx) => crate::simd::v512_splat_shape(operand.layout().ty),
+                _ => None,
+            } && operand.layout().backend_repr.is_scalar()
                 && times == shape.lanes() as u64
             {
                 let scalar = operand.load_scalar(fx);
@@ -1850,13 +1851,18 @@ fn codegen_rvalue<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, lval: CPlace<'tcx>, r
             lval.write_cvalue(fx, v);
         }
         Rvalue::Aggregate(ref kind, ref operands) => {
-            if dest_layout.size.bytes() == 32
-                && crate::simd::v256_avx2_enabled(fx)
+            let wide = match dest_layout.size.bytes() {
+                32 if crate::simd::v256_avx2_enabled(fx) => Some(256),
+                64 if crate::simd::v512_enabled(fx) => Some(512),
+                _ => None,
+            };
+            if let Some(bits) = wide
                 && (matches!(**kind, mir::AggregateKind::Array(_)) || dest_layout.ty.is_simd())
                 && let Some(first) = operands.raw.first()
                 && let Operand::Copy(p0) | Operand::Move(p0) = first
                 && operands.raw.iter().all(|o| matches!(o, Operand::Copy(p) | Operand::Move(p) if p == p0))
                 && let Some(shape) = crate::simd::v256_splat_shape(fx.monomorphize(first.ty(fx.mir, fx.tcx)))
+                    .and_then(|s| if bits == 512 { s.wider() } else { Some(s) })
                 && operands.raw.len() == shape.lanes() as usize
             {
                 let scalar = codegen_operand(fx, first).load_scalar(fx);

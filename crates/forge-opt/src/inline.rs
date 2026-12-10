@@ -745,13 +745,14 @@ fn calls_only_backend_intrinsics(b: &Function, decls: &ModuleDecls) -> bool {
     })
 }
 
-/// Whether `b` touches `Type::V256` values/ops, calls in-place backend
+/// Whether `b` touches `Type::V256` or `Type::V512` values/ops, calls in-place backend
 /// intrinsics, is a 32-byte `sret` vector constructor (such as
 /// `_mm256_setr_ps` / `_mm256_setr_epi8`), is a 32-byte `byref` pure store/copy
 /// wrapper (such as `_mm256_storeu_si256` lowered to 4x `load.i64`/`store.i64`
 /// under default SysV ABI), or performs a fixed 32-byte `MemOp::Copy`/`Move`.
 fn has_simd_or_intrinsic(b: &Function, decls: &ModuleDecls) -> bool {
-    if b.sig.params.iter().any(|p| p.ty == Type::V256) || b.sig.returns.iter().any(|r| r.ty == Type::V256) {
+    let wide = |ty: Type| matches!(ty, Type::V256 | Type::V512);
+    if b.sig.params.iter().any(|p| wide(p.ty)) || b.sig.returns.iter().any(|r| wide(r.ty)) {
         return true;
     }
     if b.sig.params.first().is_some_and(|p| p.purpose == ArgPurpose::StructReturn)
@@ -782,12 +783,12 @@ fn has_simd_or_intrinsic(b: &Function, decls: &ModuleDecls) -> bool {
         return true;
     }
     b.layout_insts().any(|(_, i)| {
-        if b.inst_results(i).any(|v| b.value_type(v) == Type::V256) {
+        if b.inst_results(i).any(|v| wide(b.value_type(v))) {
             return true;
         }
         match *b.inst(i) {
-            InstData::Load { ty, .. } => ty == Type::V256,
-            InstData::Store { value, .. } => b.value_type(value) == Type::V256,
+            InstData::Load { ty, .. } => wide(ty),
+            InstData::Store { value, .. } => wide(b.value_type(value)),
             InstData::MemOp { kind: MemOpKind::Copy | MemOpKind::Move, args: [_, _, len] } => {
                 crate::util::iconst_of(b, len).is_some_and(|(_, k)| k == 32)
             }
