@@ -2961,6 +2961,16 @@ pub(crate) fn ord_test(f: &Function, t: Value, p: impl Fn(u128) -> bool) -> Opti
     Some(Err(InstData::Icmp { cc: new_cc, args: [x, y] }))
 }
 
+/// `k` holds the most significant bits of `ty` (a run of ones from the top
+/// bit down), so `(x & k) == k` is just `x >= k`.
+fn high_mask(k: u128, ty: Type) -> bool {
+    let width = ty.bits();
+    let all = if width >= 128 { u128::MAX } else { (1u128 << width) - 1 };
+    let m = k & all;
+    let low = all ^ m;
+    m != 0 && low != 0 && low & low.wrapping_add(1) == 0
+}
+
 fn simplify_icmp(c: &mut Cx, cc: IntCC, [a, b]: [Value; 2]) -> Act {
     let ty = c.ty(a);
     let ca = c.ic(a);
@@ -2968,6 +2978,36 @@ fn simplify_icmp(c: &mut Cx, cc: IntCC, [a, b]: [Value; 2]) -> Act {
     let res = |c: &mut Cx, x: bool| c.konst(Type::I8, x as u128).map_or(Act::Keep, Act::Replace);
     if let (Some(x), Some(y)) = (ca, cb) {
         return res(c, fold::icmp(cc, ty, x, y));
+    }
+    // (x & C) == C  =>  x >= C (and != becomes <) when C is a mask of the
+    // high bits: every bit of C sits above every bit outside it, so x has
+    // all of C's bits set exactly when x is at least C. The NaN-boxed tag
+    // tests of the sema VM (`(bits & BOX_MASK) == BOX_MASK`) are the common
+    // case.
+    if matches!(cc, IntCC::Eq | IntCC::Ne) && ty.is_int() {
+        let band = |v: Value| -> Option<(Value, Value)> {
+            let v = c.f.resolve(v);
+            match *c.f.value_inst_data(v)? {
+                InstData::Binary { op: BinaryOp::Band, args: [p, q] } => {
+                    if c.ic(q).is_some() {
+                        Some((p, q))
+                    } else if c.ic(p).is_some() {
+                        Some((q, p))
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            }
+        };
+        if let Some((x, m, k)) = band(a).map(|(x, m)| (x, m, b)).or_else(|| band(b).map(|(x, m)| (x, m, a)))
+            && c.ic(m) == c.ic(k)
+            && let Some(mask) = c.ic(m)
+            && high_mask(mask, ty)
+        {
+            let cc = if cc == IntCC::Eq { IntCC::Uge } else { IntCC::Ult };
+            return Act::Rewrite(InstData::Icmp { cc, args: [x, m] });
+        }
     }
     // (x ^ y) ==/!= 0  =>  x ==/!= y
     if matches!(cc, IntCC::Eq | IntCC::Ne)
@@ -4121,6 +4161,44 @@ mod tests {
             assert_eq!(original, optimized, "{args:?}\n{src}\n{ir}");
         }
         ir
+    }
+
+    #[test]
+    fn top_mask_equality_becomes_an_unsigned_compare() {
+        let src = r#"
+func @f(i64, i8) -> i64 export {
+block0(x: i64, w: i8):
+  m = iconst.i64 -2251799813685248
+  t = band x, m
+  eq = icmp eq t, m
+  ne = icmp ne t, m
+  r = select w, eq, ne
+  lo = iconst.i64 16711680
+  t2 = band x, lo
+  eq2 = icmp eq t2, lo
+  r2 = uext.i64 r
+  r3 = select eq2, lo, r2
+  return r3
+}
+"#;
+        let vals = [
+            0u64,
+            0x0007_ffff_ffff_ffff,
+            0xfff8_0000_0000_0000,
+            0xfff8_0000_0000_0001,
+            u64::MAX,
+        ];
+        let mut cases = Vec::new();
+        for v in vals {
+            for w in [0u8, 1] {
+                cases.push([Val::new(Type::I64, v as u128), Val::new(Type::I8, w as u128)]);
+            }
+        }
+        let ir = check(src, cases);
+        assert!(ir.contains("icmp uge"), "{ir}");
+        assert!(ir.contains("icmp ult"), "{ir}");
+        // A mask that is not at the top of the type is left alone.
+        assert!(ir.contains("band"), "{ir}");
     }
 
     #[test]
