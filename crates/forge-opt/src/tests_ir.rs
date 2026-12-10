@@ -14518,3 +14518,332 @@ block0(v0: i64):
     assert_has(&t, "load.i64 volatile");
     assert_has(&t, "call @__rust_alloc");
 }
+
+/// A `[u64; 4]` state filled word by word, updated two words at a time in
+/// a loop and read back word by word (`xxh3`'s accumulators): `tail` runs
+/// before the words are read back.
+fn mixed_state(entry: &str, tail: &str) -> String {
+    format!(
+        r#"
+func @bump(i64) local noinline {{
+block0(v0: i64):
+  v1 = load.i64 notrap v0+8
+  v2 = iconst.i64 1000
+  v3 = iadd v1, v2
+  store notrap v3, v0+8
+  return
+}}
+func @mix(v128, i64) -> i64 export {{
+  ss0 = slot 32 align 16
+block0(v0: v128, v1: i64):
+  v2 = stack_addr ss0
+  v3 = iconst.i64 11
+  v4 = iconst.i64 22
+  v5 = iconst.i64 33
+  store notrap v3, v2
+  store notrap v4, v2+8
+  store notrap v5, v2+16
+  store notrap v1, v2+24
+{entry}  v7 = iconst.i64 0
+  jump block1(v7)
+block1(v8: i64):
+  v9 = icmp ult v8, v1
+  brif v9, block2, block3
+block2:
+  v14 = load.v128 notrap v2
+  v15 = viadd.i64x2 v0, v14
+  store notrap v15, v2
+  v17 = load.v128 notrap v2+16
+  v18 = viadd.i64x2 v15, v17
+  store notrap v18, v2+16
+  v19 = iconst.i64 1
+  v20 = iadd v8, v19
+  jump block1(v20)
+block3:
+{tail}  v21 = load.i64 notrap v2
+  v22 = load.i64 notrap v2+8
+  v23 = load.i64 notrap v2+16
+  v24 = load.i64 notrap v2+24
+  v25 = bxor v21, v22
+  v26 = isub v25, v23
+  v27 = iadd v26, v24
+  return v27
+}}
+"#
+    )
+}
+
+fn mixed_state_runs() -> Vec<(&'static str, Vec<Val>)> {
+    let step = Val::new(forge_ir::Type::V128, 0x0123_4567_89ab_cdef_fedc_ba98_7654_3210);
+    [0, 1, 2, 7].into_iter().map(|n| ("mix", vec![step, Val::i64(n)])).collect()
+}
+
+/// The text of block `name` of a printed function.
+fn block_text<'a>(t: &'a str, name: &str) -> &'a str {
+    let start = t.find(&format!("\n{name}")).unwrap_or_else(|| panic!("no {name} in:\n{t}")) + 1;
+    let len = t[start..].find("\nblock").map_or(t.len() - start, |n| n + 1);
+    &t[start..start + len]
+}
+
+#[test]
+fn state_written_as_words_and_updated_as_vectors_leaves_the_stack() {
+    let src = mixed_state("", "");
+    let m = passes(&src, &["sroa"]);
+    check_runs(&src, &m, &mixed_state_runs());
+    let t = text(&m, "mix");
+    assert_not(&t, "stack_addr");
+    assert_not(&t, "load");
+    assert_not(&t, "store");
+    // The loop carries two vectors and neither extracts nor inserts.
+    assert_eq!(count(block_text(&t, "block1"), ": v128"), 2, "{t}");
+    assert_not(block_text(&t, "block2"), "lane");
+    assert_eq!(count(block_text(&t, "block0"), "insertlane.i64x2"), 4, "{t}");
+    assert_eq!(count(block_text(&t, "block3"), "extractlane.i64x2"), 4, "{t}");
+    // The constant words fold into the vectors.
+    let m = opt(&src, OptLevel::O2, &mixed_state_runs());
+    let t = text(&m, "mix");
+    assert_not(&t, "stack_addr");
+    assert_has(&t, "vconst 0xb, 0x16");
+}
+
+#[test]
+fn state_escaping_after_its_loop_is_stored_once_on_the_way_out() {
+    let src = mixed_state("", "  call @bump(v2)\n");
+    let m = passes(&src, &["sroa"]);
+    check_runs(&src, &m, &mixed_state_runs());
+    let t = text(&m, "mix");
+    // The loop still runs on values. Both vectors are stored where the
+    // address escapes, and the code after it reads memory.
+    assert_not(block_text(&t, "block2"), "load");
+    assert_not(block_text(&t, "block2"), "store");
+    assert_eq!(count(&t, "store notrap aligned stack"), 2, "{t}");
+    assert_eq!(count(block_text(&t, "block3"), "load.i64"), 4, "{t}");
+}
+
+#[test]
+fn state_that_escapes_first_or_is_volatile_stays_in_memory() {
+    let escaped = mixed_state("  call @bump(v2)\n", "");
+    let m = passes(&escaped, &["sroa"]);
+    check_runs(&escaped, &m, &mixed_state_runs());
+    assert_eq!(count(&text(&m, "mix"), "load.v128"), 2);
+    let volatile = mixed_state("", "").replace("v14 = load.v128 notrap v2", "v14 = load.v128 volatile v2");
+    let m = passes(&volatile, &["sroa"]);
+    let t = text(&m, "mix");
+    assert_has(&t, "load.v128 volatile");
+    assert_eq!(count(&t, "store"), 6, "{t}");
+}
+
+#[test]
+fn a_word_across_two_lanes_keeps_its_vector_in_memory() {
+    // The word at byte 4 is no lane of the vector at byte 0: those 16
+    // bytes stay in the slot. The other vector is independent of them.
+    let src = mixed_state("", "").replace("v21 = load.i64 notrap v2\n", "v21 = load.i64 notrap v2+4\n");
+    let m = passes(&src, &["sroa"]);
+    check_runs(&src, &m, &mixed_state_runs());
+    let t = text(&m, "mix");
+    assert_has(&t, "stack_addr");
+    assert_eq!(count(&t, "load.v128"), 1, "{t}");
+    assert_eq!(count(block_text(&t, "block1"), ": v128"), 1, "{t}");
+}
+
+#[test]
+fn lanes_of_four_bytes_and_floats_are_extracted_and_inserted() {
+    let src = r#"
+func @lanes(i32, i32, f64, v128) -> f64, i32, v128 export {
+  ss0 = slot 32 align 16
+block0(v0: i32, v1: i32, v2: f64, v3: v128):
+  v4 = stack_addr ss0
+  store notrap v3, v4
+  store notrap v0, v4+4
+  store notrap v2, v4+8
+  v5 = load.v128 notrap v4
+  v6 = load.f64 notrap v4+8
+  v7 = load.i32 notrap v4
+  store notrap v1, v4+28
+  v8 = load.v128 notrap v4+16
+  return v6, v7, v8
+}
+"#;
+    let m = passes(src, &["sroa"]);
+    let runs = [("lanes", vec![Val::i32(-7), Val::i32(9), Val::new(forge_ir::Type::F64, 2.5f64.to_bits().into()), Val::new(forge_ir::Type::V128, u128::MAX / 3)])];
+    check_runs(src, &m, &runs);
+    let t = text(&m, "lanes");
+    assert_not(&t, "stack_addr");
+    assert_has(&t, "insertlane.i32x4");
+    assert_has(&t, "insertlane.f64x2");
+    assert_has(&t, "extractlane.f64x2");
+    assert_has(&t, "extractlane.i32x4");
+    // Only one lane of the second vector is ever written: it is inserted
+    // into zeros, not into a value that was never stored.
+    assert_has(&t, "vconst 0x0, 0x0");
+    opt(src, OptLevel::O2, &runs);
+}
+
+#[test]
+fn a_vector_slot_read_as_an_i128_and_as_words_converts_once() {
+    let src = r#"
+func @wide(v128, i64, i128) -> i128, i64, v128 export {
+  ss0 = slot 16 align 16
+block0(v0: v128, v1: i64, v2: i128):
+  v3 = stack_addr ss0
+  store notrap v0, v3
+  store notrap v1, v3+8
+  v4 = load.i128 notrap v3
+  v5 = load.i64 notrap v3
+  store notrap v2, v3
+  v6 = load.v128 notrap v3
+  return v4, v5, v6
+}
+"#;
+    let runs = [("wide", vec![Val::new(forge_ir::Type::V128, u128::MAX / 5), Val::i64(-9), Val::i128(0x0123_4567_89ab_cdef_0fed_cba9_8765_4321)])];
+    let m = passes(src, &["sroa"]);
+    check_runs(src, &m, &runs);
+    let t = text(&m, "wide");
+    assert_not(&t, "stack_addr");
+    assert_has(&t, "insertlane.i64x2 v0, v1, 1");
+    assert_has(&t, "bitcast.i128");
+    assert_has(&t, "bitcast.v128 v2");
+    opt(src, OptLevel::O2, &runs);
+}
+
+#[test]
+fn an_i128_taken_apart_or_built_through_a_slot_is_two_words() {
+    let src = r#"
+func @halves(i128) -> i64 export {
+  ss0 = slot 16 align 16
+block0(v0: i128):
+  v1 = stack_addr ss0
+  store notrap v0, v1
+  v2 = load.i64 notrap v1
+  v3 = load.i64 notrap v1+8
+  v4 = isub v2, v3
+  return v4
+}
+func @pair(i64, i64) -> i128 export {
+  ss0 = slot 16 align 16
+block0(v0: i64, v1: i64):
+  v2 = stack_addr ss0
+  store notrap v0, v2
+  store notrap v1, v2+8
+  v3 = load.i128 notrap v2
+  return v3
+}
+func @quarter(i128) -> i32 export {
+  ss0 = slot 16 align 16
+block0(v0: i128):
+  v1 = stack_addr ss0
+  store notrap v0, v1
+  v2 = load.i32 notrap v1+4
+  return v2
+}
+"#;
+    let x = Val::i128(0x0123_4567_89ab_cdef_0fed_cba9_8765_4321);
+    let runs = [("halves", vec![x]), ("pair", vec![Val::i64(-2), Val::i64(77)]), ("quarter", vec![x])];
+    let m = passes(src, &["sroa", "instcombine", "dce"]);
+    check_runs(src, &m, &runs);
+    for name in ["halves", "pair"] {
+        let t = text(&m, name);
+        assert_not(&t, "stack_addr");
+        assert_not(&t, "load");
+        assert_not(&t, "store");
+    }
+    // A read that is not one of the two words: the `i128` is not split.
+    assert_has(&text(&m, "quarter"), "store notrap v0");
+    opt(src, OptLevel::O2, &runs);
+}
+
+#[test]
+fn two_adjacent_words_joined_for_a_vector_are_one_vector_load() {
+    let src = r#"
+data @bytes local rodata align 1 = "0123456789abcdefghijklmnopqrstuv"
+func @block(i64) -> v128 export {
+block0(v9: i64):
+  v0 = symbol_addr @bytes
+  v1 = load.i64 notrap v0+3
+  v2 = load.i64 notrap v0+11
+  v3 = uext.i128 v1
+  v4 = uext.i128 v2
+  v5 = iconst.i128 64
+  v6 = ishl v4, v5
+  v7 = bor v6, v3
+  v8 = bitcast.v128 v7
+  return v8
+}
+"#;
+    let runs = [("block", vec![Val::i64(0)])];
+    let m = passes(src, &["instcombine", "dce"]);
+    check_runs(src, &m, &runs);
+    let t = text(&m, "block");
+    assert_has(&t, "load.v128 notrap");
+    assert_eq!(count(&t, "load"), 1, "{t}");
+    // Words that are not adjacent, or with a write between their loads.
+    for changed in [
+        src.replace("v0+11", "v0+12"),
+        src.replace("  v2 = load", "  store notrap v9, v9\n  v2 = load"),
+        src.replace("load.i64 notrap v0+11", "load.i64 volatile v0+11"),
+    ] {
+        let m = passes(&changed, &["instcombine", "dce"]);
+        assert_not(&text(&m, "block"), "load.v128");
+    }
+}
+
+/// A `u128` loop state updated by a vector add, as `ahash` keeps its keys.
+const VECTOR_STATE: &str = r#"
+func @keys(i128, v128, i64) -> i64 export {
+block0(v0: i128, v1: v128, v2: i64):
+  v3 = iconst.i64 0
+  jump block1(v0, v3)
+block1(v4: i128, v5: i64):
+  v6 = icmp ult v5, v2
+  brif v6, block2, block3
+block2:
+  v7 = bitcast.v128 v4
+  v8 = viadd.i64x2 v7, v1
+  v9 = bitcast.i128 v8
+  v10 = iconst.i64 1
+  v11 = iadd v5, v10
+  jump block1(v9, v11)
+block3:
+  v12 = trunc.i64 v4
+  v13 = iconst.i128 64
+  v14 = ushr v4, v13
+  v15 = trunc.i64 v14
+  v16 = bxor v12, v15
+  return v16
+}
+"#;
+
+fn vector_state_runs() -> Vec<(&'static str, Vec<Val>)> {
+    let step = Val::new(forge_ir::Type::V128, 0x0000_0000_0000_0003_ffff_ffff_ffff_fff0);
+    [0, 1, 5].into_iter().map(|n| ("keys", vec![Val::i128(0x1111_2222_3333_4444_5555_6666_7777_8888), step, Val::i64(n)])).collect()
+}
+
+#[test]
+fn an_i128_loop_state_used_as_a_vector_is_carried_as_one() {
+    let m = passes(VECTOR_STATE, &["slp", "dce"]);
+    check_runs(VECTOR_STATE, &m, &vector_state_runs());
+    let t = text(&m, "keys");
+    // One conversion on the way in and one on the way out, none in the loop.
+    assert_has(block_text(&t, "block0"), "bitcast.v128 v0");
+    assert_eq!(count(block_text(&t, "block1"), ": v128"), 1, "{t}");
+    assert_not(block_text(&t, "block2"), "bitcast");
+    assert_eq!(count(block_text(&t, "block3"), "bitcast.i128"), 1, "{t}");
+    opt(VECTOR_STATE, OptLevel::O3, &vector_state_runs());
+}
+
+#[test]
+fn an_i128_loop_state_that_comes_around_as_an_integer_stays_one() {
+    // The next state is computed on the integer: retyping the param would
+    // add a conversion on every iteration.
+    let src = VECTOR_STATE.replace("  v9 = bitcast.i128 v8\n", "  v90 = bitcast.i128 v8\n  v9 = iadd v90, v4\n");
+    let m = passes(&src, &["slp", "dce"]);
+    check_runs(&src, &m, &vector_state_runs());
+    assert_has(block_text(&text(&m, "keys"), "block1"), ": i128");
+    // Read as an integer inside the loop too: that read converts back.
+    let src = VECTOR_STATE.replace("  v11 = iadd v5, v10\n", "  v90 = trunc.i64 v4\n  v91 = band v90, v10\n  v11 = iadd v91, v10\n");
+    let m = passes(&src, &["slp", "dce"]);
+    check_runs(&src, &m, &vector_state_runs());
+    let t = text(&m, "keys");
+    assert_eq!(count(block_text(&t, "block1"), ": v128"), 1, "{t}");
+    assert_eq!(count(block_text(&t, "block2"), "bitcast.i128"), 1, "{t}");
+}

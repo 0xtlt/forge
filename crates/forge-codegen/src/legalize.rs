@@ -228,6 +228,17 @@ impl Legalizer<'_> {
         }
         self.new.iconst_value(v)
     }
+    /// `hi` is the sign word of `lo`: `lo >> 63` (arithmetic), what `sext`
+    /// to `i128` makes, or the matching constant.
+    fn is_sign_of(&self, hi: Value, lo: Value) -> bool {
+        if let (Some(h), Some(l)) = (self.k(hi), self.k(lo)) {
+            return h == l >> 63;
+        }
+        matches!(
+            self.new.value_inst_data(hi),
+            Some(&InstData::Binary { op: BinaryOp::Sshr, args: [x, n] }) if self.new.resolve(x) == lo && self.k(n) == Some(63)
+        )
+    }
     fn bin(&mut self, b: Block, op: BinaryOp, x: Value, y: Value) -> Value {
         use BinaryOp::*;
         let ty = self.new.value_type(x);
@@ -1137,6 +1148,14 @@ impl Legalizer<'_> {
                     }
                 }
                 let lo = self.bin(b, Imul, alo, blo);
+                if self.is_sign_of(ahi, alo) && self.is_sign_of(bhi, blo) && (self.k(alo).is_none() || self.k(blo).is_none()) {
+                    // Both factors are sign-extended words: the product is
+                    // the signed widening one, whose high word is one
+                    // `smulhi` and needs no cross terms.
+                    let hi = self.add1(b, InstData::Binary { op: Smulhi, args: [alo, blo] }, Type::I64);
+                    self.set2(res, lo, hi);
+                    return Ok(());
+                }
                 let h0 = self.bin(b, Umulhi, alo, blo);
                 let h1 = self.bin(b, Imul, alo, bhi);
                 let h2 = self.bin(b, Imul, ahi, blo);
@@ -1385,6 +1404,43 @@ block2:
         assert!(g.values.iter().all(|v| v.ty != Type::I128));
         assert_eq!(g.layout, f.layout);
         assert_eq!(g.emit_order, f.emit_order);
+    }
+
+    #[test]
+    fn sign_extended_factors_take_the_high_word_from_one_smulhi() {
+        let multiplies = |ty: &str, x: &str, y: &str| {
+            let f = legalized(&format!("func @f({ty}, {ty}) -> i128 export {{\nblock0(a: {ty}, b: {ty}):\n{x}\n{y}\n r = imul x, y\n return r\n}}"));
+            let count = |op| f.insts.iter().filter(|i| matches!(i, InstData::Binary { op: o, .. } if *o == op)).count();
+            (count(BinaryOp::Imul), count(BinaryOp::Smulhi), count(BinaryOp::Umulhi))
+        };
+        // The signed widening product: low word and signed high word.
+        assert_eq!(multiplies("i64", " x = sext.i128 a", " y = sext.i128 b"), (1, 1, 0));
+        assert_eq!(multiplies("i32", " x = sext.i128 a", " y = sext.i128 b"), (1, 1, 0));
+        // A constant that is its own sign extension is a sign-extended word.
+        assert_eq!(multiplies("i64", " x = sext.i128 a", " y = iconst.i128 -3"), (1, 1, 0));
+        assert_eq!(multiplies("i64", " x = iconst.i128 12345", " y = sext.i128 b"), (1, 1, 0));
+        // The unsigned one keeps `umulhi`, and has no cross terms either.
+        assert_eq!(multiplies("i64", " x = uext.i128 a", " y = uext.i128 b"), (1, 0, 1));
+        // One factor of each kind, or a constant with a high word of its
+        // own: the general expansion, a cross term for each nonzero high word.
+        assert_eq!(multiplies("i64", " x = sext.i128 a", " y = uext.i128 b"), (2, 0, 1));
+        let wide = " h = iconst.i128 3\n n = iconst.i128 64\n s = ishl h, n\n l = iconst.i128 5\n y = bor s, l";
+        assert_eq!(multiplies("i64", " x = sext.i128 a", wide), (3, 0, 1));
+    }
+
+    #[test]
+    fn a_constant_and_its_sign_word_are_recognized() {
+        // The halves of a constant `i128` that fits in a signed word.
+        let old = Function::default();
+        let mut l = Legalizer { old: &old, new: Function::default(), decls: &ModuleDecls::default(), map: Vec::new() };
+        let b = l.new.append_block();
+        for x in [0i64, 1, -1, 7, -7, i64::MAX, i64::MIN] {
+            let lo = l.iconst(b, Type::I64, x);
+            let hi = l.iconst(b, Type::I64, x >> 63);
+            assert!(l.is_sign_of(hi, lo), "{x}");
+            let other = l.iconst(b, Type::I64, !(x >> 63));
+            assert!(!l.is_sign_of(other, lo), "{x}");
+        }
     }
 }
 

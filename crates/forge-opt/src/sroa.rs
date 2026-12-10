@@ -591,6 +591,11 @@ pub fn sroa(f: &mut Function) -> bool {
         an = analyze(f, rpo, an.derived);
         regions = restrict(f, cfg, entry, &mut an, &mut reach);
     }
+    if split_i128_halves(f, &an) {
+        ir_changed = true;
+        an = analyze(f, rpo, an.derived);
+        regions = restrict(f, cfg, entry, &mut an, &mut reach);
+    }
     let dom_ana = crate::util::analyses_dom(f);
     ir_changed |= promote(f, &an, &dom_ana.cfg, dom_ana.dt(), &regions);
     kept_derived = an.derived;
@@ -1816,6 +1821,82 @@ fn split_overlapping_words(f: &mut Function, an: &Analysis, regions: &[Option<Bi
     true
 }
 
+/// An `i128` access to 16 bytes that other accesses read or write one
+/// 8-byte half at a time (a pair of words built or taken apart through
+/// memory) becomes two `i64` accesses, so that the halves are two fields.
+/// Every target moves an `i128` as two words: the split costs nothing where
+/// the slot stays in memory.
+fn split_i128_halves(f: &mut Function, an: &Analysis) -> bool {
+    let mut todo = BitSet::new(f.insts.len());
+    for su in &an.slots {
+        if su.bad || !su.memops.is_empty() || !su.accesses.iter().any(|a| a.ty == Type::I128) {
+            continue;
+        }
+        for a in su.accesses.iter().filter(|a| a.ty == Type::I128) {
+            if matches!(*f.inst(a.inst), InstData::Load { offset, .. } | InstData::Store { offset, .. } if offset.checked_add(8).is_none()) {
+                continue;
+            }
+            let (mut halves, mut other) = (false, false);
+            for b in &su.accesses {
+                let len = i64::from(b.ty.bytes());
+                if b.off + len <= a.off || b.off >= a.off + 16 {
+                    continue;
+                }
+                if len == 8 && (b.off == a.off || b.off == a.off + 8) {
+                    halves = true;
+                } else if !(b.ty == Type::I128 && b.off == a.off) {
+                    other = true;
+                }
+            }
+            if halves && !other {
+                todo.insert(a.inst.index());
+            }
+        }
+    }
+    if todo.is_empty() {
+        return false;
+    }
+    for b in f.layout.clone() {
+        if !f.block_insts(b).iter().any(|i| todo.contains(i.index())) {
+            continue;
+        }
+        let old = std::mem::take(&mut f.blocks[b.index()].insts);
+        let mut out = Vec::with_capacity(old.len());
+        for i in old {
+            if !todo.contains(i.index()) {
+                out.push(i);
+                continue;
+            }
+            match *f.inst(i) {
+                InstData::Load { flags, addr, offset, .. } => {
+                    let flags = flags.widened();
+                    let lo = push1(f, &mut out, InstData::Load { ty: Type::I64, flags, addr, offset }, Type::I64);
+                    let hi = push1(f, &mut out, InstData::Load { ty: Type::I64, flags, addr, offset: offset + 8 }, Type::I64);
+                    let lo = push1(f, &mut out, InstData::Unary { op: UnaryOp::Uext, ty: Type::I128, arg: lo }, Type::I128);
+                    let hi = push1(f, &mut out, InstData::Unary { op: UnaryOp::Uext, ty: Type::I128, arg: hi }, Type::I128);
+                    let (ci, shift) = make_const(f, Type::I128, 64).unwrap();
+                    out.push(ci);
+                    let hi = push1(f, &mut out, InstData::Binary { op: BinaryOp::Ishl, args: [hi, shift] }, Type::I128);
+                    let value = push1(f, &mut out, InstData::Binary { op: BinaryOp::Bor, args: [lo, hi] }, Type::I128);
+                    f.replace_uses(f.first_result(i), value);
+                }
+                InstData::Store { flags, value, addr, offset } => {
+                    let value = f.resolve(value);
+                    for n in [0, 8] {
+                        let word = extract_bits(f, &mut out, value, n as u32 * 8, Type::I64);
+                        let si = f.make_inst(InstData::Store { flags: flags.widened(), value: word, addr, offset: offset + n }, &[]);
+                        out.push(si);
+                    }
+                }
+                _ => unreachable!(),
+            }
+        }
+        f.blocks[b.index()].insts = out;
+    }
+    resolve_aliases(f);
+    true
+}
+
 // ---------------------------------------------------------------- promotion
 
 #[derive(Copy, Clone, Debug)]
@@ -1865,6 +1946,14 @@ fn partition(accs: &[Access], store_back: bool) -> (Vec<Field>, AccessFields) {
             })
         {
             Type::V256
+        } else if end - start == 16
+            && group.iter().any(|&g| accs[g].ty == Type::V128)
+            && group.iter().all(|&g| (accs[g].off == start && accs[g].ty.bytes() == 16) || lane_shape(accs[g].ty, accs[g].off - start).is_some())
+        {
+            // A vector that is also read or written one lane at a time
+            // (`[u64; 8]` state filled word by word and then updated two
+            // words at a time): the lanes are extracted and inserted.
+            Type::V128
         } else {
             let span = (end - start) as u32;
             if span > 8 {
@@ -1885,6 +1974,16 @@ fn partition(accs: &[Access], store_back: bool) -> (Vec<Field>, AccessFields) {
         }
     }
     (fields, map)
+}
+
+/// The shape whose lanes a 4- or 8-byte scalar of type `ty` at byte `rel`
+/// of a `v128` field is one of.
+fn lane_shape(ty: Type, rel: i64) -> Option<VecShape> {
+    let bytes = i64::from(ty.bytes());
+    if !matches!(bytes, 4 | 8) || rel % bytes != 0 {
+        return None;
+    }
+    VecShape::from_lane(ty)
 }
 
 /// Buffers [`promote`] keeps per thread from one function to the next.
@@ -2460,6 +2559,15 @@ fn promote(f: &mut Function, an: &Analysis, cfg: &Cfg, dt: &DomTree, regions: &[
                             let lo = push1(f, out, InstData::VHalf { hi: false, arg: cur[v] }, Type::V128);
                             push1(f, out, InstData::VConcat { args: [lo, value] }, Type::V256)
                         }
+                    } else if fty == Type::V128 {
+                        let shape = lane_shape(a.ty, i64::from(a.shift / 8)).unwrap();
+                        // Like `insert_bits`: when no other lane is ever
+                        // written, the previous contents are not read (the
+                        // variable need not be live here).
+                        let rest = written[v] & !(bits_mask(a.ty) << a.shift);
+                        let old = if rest == 0 { zero_of[Type::V128 as usize].unwrap() } else { cur[v] };
+                        let lane = (a.shift / a.ty.bits()) as u8;
+                        push1(f, out, InstData::InsertLane { shape, lane, args: [old, value] }, Type::V128)
                     } else {
                         insert_bits(f, out, cur[v], value, a.shift, written[v])
                     };
@@ -2468,6 +2576,10 @@ fn promote(f: &mut Function, an: &Analysis, cfg: &Cfg, dt: &DomTree, regions: &[
                 } else {
                     let x = if fty == Type::V256 && a.ty == Type::V128 {
                         push1(f, out, InstData::VHalf { hi: a.shift == 128, arg: cur[v] }, Type::V128)
+                    } else if fty == Type::V128 && a.ty.bytes() < 16 {
+                        let shape = lane_shape(a.ty, i64::from(a.shift / 8)).unwrap();
+                        let lane = (a.shift / a.ty.bits()) as u8;
+                        push1(f, out, InstData::ExtractLane { shape, lane, arg: cur[v] }, a.ty)
                     } else {
                         extract_bits(f, out, cur[v], a.shift, a.ty)
                     };
