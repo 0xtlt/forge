@@ -260,6 +260,11 @@ jobs:
           scripts/ci/forge.sh test --locked -p rustc_codegen_forge --lib -- lto::
           sh tests/run_forge_lto_cli.sh "${FORGE_BACKEND}"
 
+      - name: Run the edit loop fingerprint tests with the release backend
+        env:
+          FORGE_BACKEND: ${{ github.workspace }}/target-plugin/release/${{ matrix.plugin }}
+        run: scripts/ci/forge.sh test --locked -p forge-tool --test edit_loop_fingerprint
+
       - name: Run deferred rlib stub end-to-end tests on Linux
         if: matrix.target == 'x86_64-unknown-linux-gnu' || matrix.target == 'aarch64-unknown-linux-gnu'
         run: |

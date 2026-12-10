@@ -885,6 +885,26 @@ Changing the backend binary, switching `--llvm`, or changing a `FORGE_*`
 code-generation option rebuilds affected artifacts in an existing target
 directory. An unchanged configuration still gives a no-op build; store
 hits and `--no-store` builds record the same dependency.
+
+Each unit depends on the settings that change what it is, and on no other,
+so that the commands of an edit loop (`forge check`, `forge build`,
+`forge test --no-run`) keep the units cargo shares between them:
+
+* target code depends on all of them;
+* the host code LLVM compiles in a Forge build (proc-macros; the build
+  scripts and host libraries of a cross or `panic = "abort"` build) depends
+  on what makes it host code and on what LLVM is told, not on the plugin or
+  on its options: a new plugin leaves it alone;
+* a unit that only writes metadata (`check`, `clippy`) depends on what
+  changes the paths in it, whichever backend the build uses.
+
+`check`, `clippy`, `doc` and `fix` generate no target code, but they compile
+host code: build scripts, proc-macros and their libraries, the same units
+`build` and `test` compile. They are given the configuration of `build`,
+with the Forge backend where `build` uses it. A check that gave that code
+to LLVM would have cargo compile it again, and every crate that depends on
+it, each time the user goes from one command to the other.
+
 After upgrading from a version without this dependency, run `forge clean`
 once in an existing target directory to enable configuration tracking.
 
