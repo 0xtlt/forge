@@ -44,7 +44,9 @@ fn report_ir(v: &str, ty: Type, k: usize, out: &mut String) {
             out.push_str(&format!("  e{k} = bitcast.i64 {v}\n"));
             (3, format!("e{k}"), format!("z{k}"))
         }
-        Type::F16 | Type::V128 | Type::V256 => unreachable!("progen does not generate f16 or vector values"),
+        Type::F16 | Type::V128 | Type::V256 | Type::V512 => {
+            unreachable!("progen does not generate f16 or vector values")
+        }
     };
     out.push_str(&format!("  z{k} = iconst.i64 0\n  kk{k} = iconst.i64 {kind}\n  call @rep(kk{k}, {lo}, {hi})\n"));
 }

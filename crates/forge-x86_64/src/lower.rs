@@ -60,6 +60,18 @@ pub struct AsmBlob {
     pub xmm15_out: Option<(u32, Type)>,
 }
 
+impl LowerCtx {
+    /// Records the target features of the function about to be lowered.
+    /// `ymm` is whether it holds 256-bit values in `ymm` registers.
+    pub fn set_features(&mut self, features: crate::X86Features, ymm: bool) {
+        self.avx = features.avx;
+        self.avx2 = features.avx2;
+        self.fma = features.fma;
+        self.vpclmulqdq = features.vpclmulqdq;
+        self.ymm = ymm;
+    }
+}
+
 /// Reusable lowering state and output.
 #[derive(Default)]
 pub struct LowerCtx {
@@ -69,7 +81,7 @@ pub struct LowerCtx {
     pub avx: bool,
     /// Function target features enable AVX2 (`+avx2` or higher).
     pub avx2: bool,
-    /// Function target features enable FMA3 (`+fma`).
+    /// Function target features enable FMA3 (`+fma`, or `+avx512f` which implies it).
     pub fma: bool,
     /// Function target features enable VPCLMULQDQ (`+vpclmulqdq`).
     pub vpclmulqdq: bool,
@@ -262,7 +274,7 @@ fn class_of(ty: Type) -> RegClass {
     match ty {
         Type::I8 | Type::I16 | Type::I32 | Type::I64 | Type::I128 => RegClass::Int,
         Type::F16 | Type::F32 | Type::F64 => RegClass::Float,
-        Type::V128 | Type::V256 => RegClass::Vector,
+        Type::V128 | Type::V256 | Type::V512 => RegClass::Vector,
     }
 }
 
@@ -299,7 +311,8 @@ pub(crate) fn load_op(ty: Type) -> LoadOp {
         Type::F64 => LoadOp::F64,
         Type::V128 => LoadOp::V128,
         Type::V256 => LoadOp::V256,
-        Type::I128 => unreachable!(),
+        // `Lower::run` rejects every function that uses a `v512`.
+        Type::I128 | Type::V512 => unreachable!(),
     }
 }
 
@@ -314,7 +327,7 @@ pub(crate) fn store_op(ty: Type) -> StoreOp {
         Type::F64 => StoreOp::F64,
         Type::V128 => StoreOp::V128,
         Type::V256 => StoreOp::V256,
-        Type::I128 => unreachable!(),
+        Type::I128 | Type::V512 => unreachable!(),
     }
 }
 
@@ -330,6 +343,9 @@ impl<'a> Lower<'a> {
 
     pub fn run(&mut self) -> R<()> {
         let f = self.f;
+        if f.uses_v512() {
+            return Err(CodegenError::Unsupported("512-bit vectors (v512) are not supported on x86-64 yet".into()));
+        }
         if f.uses_v256() && !self.c.avx {
             return Err(CodegenError::Unsupported("256-bit vectors (v256) require the `avx` target feature on x86-64".into()));
         }

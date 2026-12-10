@@ -3804,7 +3804,7 @@ fn reassembled_vector_source(c: &Cx, shape: VecShape, lane: u8, v: Value, x: Val
         };
         // A wider extract reads the low lanes of a 256-bit value, so a
         // 128-bit chain rebuilt from them is its low half, not the whole.
-        (s2.lane_bits() == bits && l2 == want_lane && !s2.wide()).then(|| c.f.resolve(arg))
+        (s2.lane_bits() == bits && l2 == want_lane && s2.bits() == 128).then(|| c.f.resolve(arg))
     };
     let src = extract_src(x, lane)?;
     let lanes = shape.lanes() as usize;
@@ -3851,11 +3851,11 @@ fn simplify_vector(c: &mut Cx, d: InstData) -> Act {
         | InstData::VIcmp { shape, .. }
         | InstData::VFcmp { shape, .. }
         | InstData::VReduce { shape, .. }
-            if shape.wide() =>
+            if shape.bits() != 128 =>
         {
             return Act::Keep;
         }
-        InstData::VSelect { args: [m, a, b] } if c.f.value_type(m) == Type::V256 => {
+        InstData::VSelect { args: [m, a, b] } if matches!(c.f.value_type(m), Type::V256 | Type::V512) => {
             return if a == b { Act::Replace(a) } else { Act::Keep };
         }
         InstData::VHalf { hi, arg } => {
@@ -3888,7 +3888,7 @@ fn simplify_vector(c: &mut Cx, d: InstData) -> Act {
             if shape.lane_bits() == 64
                 && let Some(InstData::ExtractLane { shape: s2, lane: 0, arg: v }) = c.def(arg)
                 && s2.lane_bits() == 64
-                && !s2.wide()
+                && s2.bits() == 128
                 && halves_equal(c.f, v, 6)
             {
                 return Act::Replace(v);
@@ -4083,7 +4083,7 @@ fn simplify_vector(c: &mut Cx, d: InstData) -> Act {
             Act::Keep
         }
         InstData::VBitmask { shape, arg } => {
-            if !shape.wide()
+            if shape.bits() == 128
                 && let Some(v) = c.vc(arg)
             {
                 let w = shape.lane_bits();
@@ -4100,7 +4100,7 @@ fn simplify_vector(c: &mut Cx, d: InstData) -> Act {
             };
             // The sign bits of `x < 0` are those of `x` (`_mm_movemask_epi8` / `_mm256_movemask_epi8`).
             if let Some(InstData::VIcmp { cc, shape: s2, args: [a, b] }) = c.def(arg)
-                && s2.wide() == shape.wide()
+                && s2.bits() == shape.bits()
                 && s2.lane_bits() == shape.lane_bits()
                 && let Some(x) = match cc {
                     IntCC::Slt if is_zero(b) => Some(a),

@@ -1289,13 +1289,13 @@ fn v256_types_shapes_and_text_wire_roundtrips() {
     assert_eq!(Type::V256.name(), "v256");
     assert_eq!(Type::from_name("v256"), Some(Type::V256));
     assert_eq!(Type::V256 as usize, 9);
-    const { assert!(Type::COUNT == 10) };
+    const { assert!(Type::COUNT == 11) };
     const { assert!(std::mem::size_of::<InstData>() <= 32) };
 
-    // VecShape::ALL stays 128-bit; VecShape::WIRE covers all 12 shapes.
+    // VecShape::ALL stays 128-bit; VecShape::WIRE covers all 18 shapes.
     assert_eq!(VecShape::ALL.len(), 6);
-    assert!(VecShape::ALL.iter().all(|s| !s.wide() && s.bits() == 128 && s.vec_type() == Type::V128));
-    assert_eq!(VecShape::WIRE.len(), 12);
+    assert!(VecShape::ALL.iter().all(|s| s.bits() == 128 && s.vec_type() == Type::V128));
+    assert_eq!(VecShape::WIRE.len(), 18);
 
     let wide_shapes = [
         (VecShape::I8x32, "i8x32", Type::I8, 32, VecShape::I8x16, false),
@@ -1306,7 +1306,6 @@ fn v256_types_shapes_and_text_wire_roundtrips() {
         (VecShape::F64x4, "f64x4", Type::F64, 4, VecShape::F64x2, true),
     ];
     for (s, name, lane_ty, lanes, half, is_float) in wide_shapes {
-        assert!(s.wide());
         assert_eq!(s.bits(), 256);
         assert_eq!(s.vec_type(), Type::V256);
         assert_eq!(s.lane_ty(), lane_ty);
@@ -1448,6 +1447,318 @@ fn v256_builder_uninitialized_var_materializes_valid_zero() {
     b.ret(&[v]);
     b.finalize();
     crate::verify::verify_function(&f, None).unwrap();
+}
+
+#[test]
+fn v512_types_shapes_and_text_wire_roundtrips() {
+    assert_eq!(Type::V512.bits(), 512);
+    assert_eq!(Type::V512.bytes(), 64);
+    assert!(Type::V512.is_vector());
+    assert!(Type::V512.uses_fp_regs());
+    assert!(!Type::V512.is_int());
+    assert!(!Type::V512.is_float());
+    assert_eq!(Type::V512.name(), "v512");
+    assert_eq!(Type::from_name("v512"), Some(Type::V512));
+    assert_eq!(Type::V512 as usize, 10);
+
+    // The three vector types form one chain of halves and doubles.
+    assert_eq!(Type::V128.double_vector(), Some(Type::V256));
+    assert_eq!(Type::V256.double_vector(), Some(Type::V512));
+    assert_eq!(Type::V512.double_vector(), None);
+    assert_eq!(Type::V512.half_vector(), Some(Type::V256));
+    assert_eq!(Type::V256.half_vector(), Some(Type::V128));
+    assert_eq!(Type::V128.half_vector(), None);
+    assert_eq!(Type::I64.double_vector(), None);
+    assert_eq!(Type::I64.half_vector(), None);
+
+    let shapes = [
+        (VecShape::I8x64, "i8x64", Type::I8, 64, VecShape::I8x16, VecShape::I8x32, false),
+        (VecShape::I16x32, "i16x32", Type::I16, 32, VecShape::I16x8, VecShape::I16x16, false),
+        (VecShape::I32x16, "i32x16", Type::I32, 16, VecShape::I32x4, VecShape::I32x8, false),
+        (VecShape::I64x8, "i64x8", Type::I64, 8, VecShape::I64x2, VecShape::I64x4, false),
+        (VecShape::F32x16, "f32x16", Type::F32, 16, VecShape::F32x4, VecShape::F32x8, true),
+        (VecShape::F64x8, "f64x8", Type::F64, 8, VecShape::F64x2, VecShape::F64x4, true),
+    ];
+    for (i, (s, name, lane_ty, lanes, half, narrower, is_float)) in shapes.into_iter().enumerate() {
+        assert_eq!(s.bits(), 512);
+        assert_eq!(s.vec_type(), Type::V512);
+        assert_eq!(s.lane_ty(), lane_ty);
+        assert_eq!(s.lanes(), lanes);
+        assert_eq!(s.lanes() * s.lane_bits(), 512);
+        assert_eq!(s.half(), half);
+        assert_eq!(s.is_float(), is_float);
+        assert_eq!(s.name(), name);
+        assert_eq!(VecShape::from_name(name), Some(s));
+        // The wire tags of the 512-bit shapes follow the 256-bit ones.
+        assert_eq!(VecShape::WIRE[12 + i], s);
+
+        // Same lane type, one width down and back up.
+        assert_eq!(s.narrower(), Some(narrower));
+        assert_eq!(narrower.wider(), Some(s));
+        assert_eq!(narrower.narrower(), Some(half));
+        assert_eq!(half.narrower(), None);
+        assert_eq!(s.wider(), None);
+        for (bits, shape) in [(128, half), (256, narrower), (512, s)] {
+            assert_eq!(VecShape::with_lane(lane_ty, bits), Some(shape));
+        }
+        assert_eq!(VecShape::with_lane(lane_ty, 64), None);
+        assert_eq!(VecShape::from_lane(lane_ty), Some(half));
+
+        // Integer and float views keep the width.
+        assert_eq!(s.as_int().bits(), 512);
+        assert!(!s.as_int().is_float());
+        assert_eq!(s.as_int().lane_bits(), s.lane_bits());
+        if let Some(f) = s.as_float() {
+            assert!(f.is_float());
+            assert_eq!((f.bits(), f.lane_bits()), (512, s.lane_bits()));
+        } else {
+            assert!(s.lane_bits() < 32);
+        }
+    }
+    assert_eq!(VecShape::with_lane(Type::I128, 512), None);
+
+    // One mask bit per lane: only the 64-lane shape needs more than 32.
+    for s in VecShape::WIRE {
+        assert_eq!(s.bitmask_ty(), if *s == VecShape::I8x64 { Type::I64 } else { Type::I32 }, "{}", s.name());
+    }
+
+    let src = r#"
+func @v512_all(v512, v256, i64) -> v512, i32 export {
+  ss0 = slot 64 align 64
+block0(v0: v512, v1: v256, v2: i64):
+  v3 = vconcat v1, v1
+  v4 = vhalf.lo v0
+  v5 = vhalf.hi v0
+  v6 = vconcat v4, v5
+  v7 = iconst.i8 7
+  v8 = splat.i8x64 v7
+  v9 = viadd.i8x64 v3, v8
+  v10 = vbitmask.i8x64 v9
+  v11 = iconst.i16 11
+  v12 = splat.i16x32 v11
+  v13 = visub.i16x32 v9, v12
+  v14 = iconst.i32 3
+  v15 = splat.i32x16 v14
+  v16 = vimul.i32x16 v13, v15
+  v17 = insertlane.i64x8 v16, v10, 7
+  v18 = extractlane.i32x16 v17, 15
+  v19 = splat.i64x8 v2
+  v20 = vicmp.i64x8 eq v17, v19
+  v21 = vselect v20, v6, v19
+  v22 = fconst.f32 0x3fc00000
+  v23 = splat.f32x16 v22
+  v24 = vfadd.f32x16 v23, v21
+  v25 = vstof.f32x16 v17
+  v26 = vftos_sat.i32x16 v25
+  v27 = fconst.f64 0x3ff8000000000000
+  v28 = splat.f64x8 v27
+  v29 = vfmul.f64x8 v28, v28
+  v30 = vfcmp.f64x8 lt v28, v29
+  v31 = vreduce_iadd.i32x16 v26
+  v32 = iadd v18, v31
+  v33 = insertlane.i32x16 v30, v32, 0
+  v34 = stack_addr ss0
+  store v33, v34
+  v35 = load.v512 v34
+  v36 = vbxor.i64x8 v35, v24
+  v37 = vbitmask.i16x32 v36
+  v38 = vbitmask.i32x16 v36
+  v39 = vbitmask.i64x8 v36
+  v40 = iadd v37, v38
+  v41 = iadd v40, v39
+  v42 = vhalf.hi v36
+  v43 = vhalf.lo v42
+  v44 = vconcat v43, v43
+  v45 = vconcat v44, v42
+  v46 = vband.i32x16 v45, v36
+  return v46, v41
+}
+"#;
+    let m = parse_module(src).unwrap_or_else(|e| panic!("parse failed: {e}"));
+    verify_module(&m).unwrap_or_else(|e| panic!("verify failed: {e}"));
+
+    // The parser gives each result the type its operands call for.
+    let (_, f) = m.defined_funcs().next().unwrap();
+    let result_types: Vec<(String, Type)> = f
+        .layout_insts()
+        .filter(|&(_, i)| f.num_results(i) == 1)
+        .map(|(_, i)| (f.inst(i).opcode_name().to_string(), f.value_type(f.first_result(i))))
+        .collect();
+    let types_of = |op: &str| result_types.iter().filter(|(n, _)| n == op).map(|&(_, t)| t).collect::<Vec<_>>();
+    assert_eq!(types_of("vconcat"), [Type::V512, Type::V512, Type::V256, Type::V512]);
+    assert_eq!(types_of("vhalf"), [Type::V256, Type::V256, Type::V256, Type::V128]);
+    assert_eq!(types_of("vbitmask"), [Type::I64, Type::I32, Type::I32, Type::I32]);
+    assert!(f.uses_v512() && f.uses_v256());
+    assert!(f.sig.uses_v512() && f.sig.uses_v256());
+
+    // Text round-trip.
+    let printed = crate::print::module_to_string(&m);
+    for needle in ["v512", "slot 64 align 64", "load.v512", "vbitmask.i8x64", "splat.i16x32", "vimul.i32x16"] {
+        assert!(printed.contains(needle), "{needle} missing from:\n{printed}");
+    }
+    for needle in ["insertlane.i64x8", "vfadd.f32x16", "vfmul.f64x8"] {
+        assert!(printed.contains(needle), "{needle} missing from:\n{printed}");
+    }
+    let reparsed = parse_module(&printed).unwrap_or_else(|e| panic!("reparse failed: {e}\n{printed}"));
+    verify_module(&reparsed).unwrap_or_else(|e| panic!("reverify failed: {e}"));
+    assert_eq!(crate::print::module_to_string(&reparsed), printed);
+
+    // Wire (sidecar) round-trip.
+    let wire_bytes = crate::sidecar::encode_wire_module(&m).unwrap();
+    let decoded = crate::sidecar::decode_wire_module(&wire_bytes).unwrap_or_else(|e| panic!("wire decode failed: {e}"));
+    verify_module(&decoded).unwrap_or_else(|e| panic!("wire verify failed: {e}"));
+    assert_eq!(crate::print::module_to_string(&decoded), printed);
+}
+
+/// `uses_v512` sees a 512-bit value wherever it can appear, and a function
+/// without one stays out: that is what keeps the backends, which do not
+/// lower 512-bit vectors yet, from being asked to.
+#[test]
+fn uses_v512_finds_every_512_bit_use() {
+    let uses = |src: &str| {
+        let m = parse_module(src).unwrap_or_else(|e| panic!("{e}\n{src}"));
+        verify_module(&m).unwrap_or_else(|e| panic!("{e}\n{src}"));
+        let (_, f) = m.defined_funcs().next().unwrap();
+        (f.uses_v256(), f.uses_v512())
+    };
+    // Parameter, return, memory, a call signature, an intermediate value.
+    for src in [
+        "func @f(v512) export {\nblock0(v0: v512):\n  return\n}\n",
+        "func @f(i64) export {\nblock0(v0: i64):\n  v1 = load.v512 v0\n  store v1, v0\n  return\n}\n",
+        "decl @g(v512) import\nfunc @f(i64) export {\nblock0(v0: i64):\n  v1 = load.v512 v0\n  call @g(v1)\n  return\n}\n",
+        "func @f(i64) -> i64 export {\nblock0(v0: i64):\n  v1 = splat.i64x8 v0\n  v2 = vreduce_iadd.i64x8 v1\n  return v2\n}\n",
+        "func @f(i8) -> i64 export {\nblock0(v0: i8):\n  v1 = splat.i8x64 v0\n  v2 = vbitmask.i8x64 v1\n  return v2\n}\n",
+    ] {
+        assert_eq!(uses(src), (false, true), "{src}");
+    }
+    // Joining or splitting crosses both widths.
+    for src in [
+        "func @f(v256) -> v256 export {\nblock0(v0: v256):\n  v1 = vconcat v0, v0\n  v2 = vhalf.hi v1\n  return v2\n}\n",
+        "func @f(i64, i64) export {\nblock0(v0: i64, v1: i64):\n  v2 = load.v512 v0\n  v3 = vhalf.lo v2\n  store v3, v1\n  return\n}\n",
+    ] {
+        assert_eq!(uses(src), (true, true), "{src}");
+    }
+    // Narrower vectors and scalars are neither.
+    assert_eq!(uses("func @f(v128, i64) -> v128 export {\nblock0(v0: v128, v1: i64):\n  return v0\n}\n"), (false, false));
+    assert_eq!(
+        uses("func @f(v128) -> v128 export {\nblock0(v0: v128):\n  v1 = vconcat v0, v0\n  v2 = vhalf.lo v1\n  return v2\n}\n"),
+        (true, false)
+    );
+}
+
+#[test]
+fn v512_verifier_rejects_invalid_ir() {
+    let cases = [
+        // vconcat joins two vectors of the same type, and v512 has no double.
+        ("func @f(v512) -> v512 export {\nblock0(v0: v512):\n  v1 = vconcat v0, v0\n  return v1\n}\n", "vconcat"),
+        ("func @f(v512, v256) -> v512 export {\nblock0(v0: v512, v1: v256):\n  v2 = vconcat v0, v1\n  return v2\n}\n", "vconcat"),
+        ("func @f(v256, v128) -> v512 export {\nblock0(v0: v256, v1: v128):\n  v2 = vconcat v0, v1\n  return v2\n}\n", "vconcat"),
+        ("func @f(v128, v256) -> v256 export {\nblock0(v0: v128, v1: v256):\n  v2 = vconcat v0, v1\n  return v2\n}\n", "vconcat"),
+        // The half of a v512 is a v256, not a v128.
+        ("func @f(v512) -> v128 export {\nblock0(v0: v512):\n  v1 = vhalf.lo v0\n  return v1\n}\n", "v128"),
+        // A shape works on operands of its own width only.
+        ("func @f(v512) -> v256 export {\nblock0(v0: v512):\n  v1 = viadd.i32x8 v0, v0\n  return v1\n}\n", "v256"),
+        ("func @f(v512) -> v128 export {\nblock0(v0: v512):\n  v1 = viadd.i32x4 v0, v0\n  return v1\n}\n", "v128"),
+        ("func @f(v256) -> v512 export {\nblock0(v0: v256):\n  v1 = viadd.i32x16 v0, v0\n  return v1\n}\n", "v512"),
+        ("func @f(v128) -> v512 export {\nblock0(v0: v128):\n  v1 = vfadd.f64x8 v0, v0\n  return v1\n}\n", "v512"),
+        ("func @f(v256) -> i32 export {\nblock0(v0: v256):\n  v1 = extractlane.i32x16 v0, 0\n  return v1\n}\n", "extractlane"),
+        ("func @f(v256) -> i64 export {\nblock0(v0: v256):\n  v1 = vbitmask.i8x64 v0\n  return v1\n}\n", "vbitmask"),
+        ("func @f(v256) -> i32 export {\nblock0(v0: v256):\n  v1 = vreduce_iadd.i32x16 v0\n  return v1\n}\n", "vreduce"),
+        // The mask of 64 lanes is an i64.
+        ("func @f(v512) -> i32 export {\nblock0(v0: v512):\n  v1 = vbitmask.i8x64 v0\n  return v1\n}\n", "return"),
+        // vselect mixing widths.
+        ("func @f(v512, v256) -> v512 export {\nblock0(v0: v512, v1: v256):\n  v2 = vselect v0, v1, v0\n  return v2\n}\n", "vselect"),
+        // shuffle is 128-bit only.
+        ("func @f(v512) -> v128 export {\nblock0(v0: v512):\n  v1 = shuffle v0, v0, [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]\n  return v1\n}\n", "shuffle"),
+        // 128-bit-only vector ops rejected on 512-bit shapes.
+        ("func @f(v512) -> v512 export {\nblock0(v0: v512):\n  v1 = vpopcnt.i8x64 v0\n  return v1\n}\n", "invalid"),
+        ("func @f(v512) -> v512 export {\nblock0(v0: v512):\n  v1 = vswizzle.i8x64 v0, v0\n  return v1\n}\n", "invalid"),
+        ("func @f(v512) -> v512 export {\nblock0(v0: v512):\n  v1 = vsqdmulh.i16x32 v0, v0\n  return v1\n}\n", "invalid"),
+        // bitcast and scalar select reject v512.
+        ("func @f(v512) -> i128 export {\nblock0(v0: v512):\n  v1 = bitcast.i128 v0\n  return v1\n}\n", "bitcast"),
+        ("func @f(i8, v512) -> v512 export {\nblock0(v0: i8, v1: v512):\n  v2 = select v0, v1, v1\n  return v2\n}\n", "select"),
+        // Atomic ops reject v512.
+        ("func @f(i64) -> v512 export {\nblock0(v0: i64):\n  v1 = atomic_load.v512 acquire v0\n  return v1\n}\n", "atomic_load"),
+        ("func @f(i64, v512) export {\nblock0(v0: i64, v1: v512):\n  atomic_store release v1, v0\n  return\n}\n", "atomic_store"),
+        ("func @f(i64, v512) -> v512 export {\nblock0(v0: i64, v1: v512):\n  v2 = atomic_cas.v512 seqcst v0, v1, v1\n  return v2\n}\n", "atomic_cas"),
+    ];
+    for (src, needle) in cases {
+        let m = parse_module(src).unwrap_or_else(|e| panic!("unexpected parse failure for {src}: {e}"));
+        let err = verify_module(&m).expect_err(&format!("verifier should have rejected:\n{src}"));
+        assert!(err.msg.contains(needle), "expected error mentioning {needle:?}, got: {}", err.msg);
+    }
+
+    // Out-of-range lane index rejected by the parser and by the verifier.
+    assert!(parse_module("func @f(v512) -> i8 export {\nblock0(v0: v512):\n  v1 = extractlane.i8x64 v0, 64\n  return v1\n}\n").is_err());
+    assert!(parse_module("func @f(v512, f64) -> v512 export {\nblock0(v0: v512, v1: f64):\n  v2 = insertlane.f64x8 v0, v1, 8\n  return v2\n}\n").is_err());
+    assert!(parse_module("func @f(v512) -> i8 export {\nblock0(v0: v512):\n  v1 = extractlane.i8x64 v0, 63\n  return v1\n}\n").is_ok());
+
+    // Results the parser never builds: each must have the type of its operand.
+    let build = |param: Type, data: fn(Value) -> InstData, result: Type| {
+        let mut f = Function::new("bad", Signature::new(&[param], &[result]));
+        let b = f.append_block();
+        let p = f.append_block_param(b, param);
+        let inst = f.make_inst(data(p), &[result]);
+        f.append_inst(b, inst);
+        let r = f.first_result(inst);
+        let args = f.make_list(&[r]);
+        let ret = f.make_inst(InstData::Return { args }, &[]);
+        f.append_inst(b, ret);
+        crate::verify::verify_function(&f, None)
+    };
+    let extract = |p| InstData::ExtractLane { shape: VecShape::F64x8, lane: 8, arg: p };
+    assert!(build(Type::V512, extract, Type::F64).is_err());
+    let bitmask = |p| InstData::VBitmask { shape: VecShape::I8x64, arg: p };
+    assert!(build(Type::V512, bitmask, Type::I32).is_err());
+    assert!(build(Type::V512, bitmask, Type::I64).is_ok());
+    let narrow_mask = |p| InstData::VBitmask { shape: VecShape::I16x32, arg: p };
+    assert!(build(Type::V512, narrow_mask, Type::I64).is_err());
+    assert!(build(Type::V512, narrow_mask, Type::I32).is_ok());
+    let half = |p| InstData::VHalf { hi: true, arg: p };
+    assert!(build(Type::V512, half, Type::V128).is_err());
+    assert!(build(Type::V512, half, Type::V512).is_err());
+    assert!(build(Type::V512, half, Type::V256).is_ok());
+    assert!(build(Type::V256, half, Type::V256).is_err());
+    assert!(build(Type::V256, half, Type::V128).is_ok());
+    let concat = |p| InstData::VConcat { args: [p, p] };
+    assert!(build(Type::V256, concat, Type::V256).is_err());
+    assert!(build(Type::V256, concat, Type::V512).is_ok());
+    assert!(build(Type::V128, concat, Type::V512).is_err());
+    assert!(build(Type::V128, concat, Type::V256).is_ok());
+}
+
+#[test]
+fn v512_builder_uninitialized_var_materializes_valid_zero() {
+    let mut f = Function::new("v512_zero", Signature::new(&[], &[Type::V512]));
+    let mut ssa = SsaState::default();
+    let mut b = FunctionBuilder::new(&mut f, &mut ssa);
+    let entry = b.create_block();
+    b.switch_to_block(entry);
+    b.seal_block(entry);
+    let var = b.declare_var(Type::V512);
+    let v = b.use_var(var);
+    b.ret(&[v]);
+    b.finalize();
+    crate::verify::verify_function(&f, None).unwrap();
+    assert!(f.uses_v512());
+
+    // The builder's own vector helpers follow the operand's width.
+    let mut f = Function::new("v512_build", Signature::new(&[Type::V256], &[Type::V256, Type::I64]));
+    let mut ssa = SsaState::default();
+    let mut b = FunctionBuilder::new(&mut f, &mut ssa);
+    let entry = b.create_block();
+    let p = b.append_block_param(entry, Type::V256);
+    b.switch_to_block(entry);
+    b.seal_block(entry);
+    let wide = b.vconcat(p, p);
+    let mask = b.vbitmask(VecShape::I8x64, wide);
+    let hi = b.vhalf(true, wide);
+    b.ret(&[hi, mask]);
+    b.finalize();
+    crate::verify::verify_function(&f, None).unwrap();
+    assert_eq!(f.value_type(wide), Type::V512);
+    assert_eq!(f.value_type(mask), Type::I64);
+    assert_eq!(f.value_type(hi), Type::V256);
 }
 
 /// A declaration that supersedes a weak definition but brings no body of

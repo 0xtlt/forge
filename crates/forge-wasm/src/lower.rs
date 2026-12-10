@@ -350,6 +350,12 @@ pub fn compile_function(decls: &ModuleDecls, func: &Function) -> Result<Compiled
             func.name
         )));
     }
+    if func.uses_v512() {
+        return Err(CodegenError::Unsupported(format!(
+            "{}: 512-bit vectors (v512) are not supported on wasm32",
+            func.name
+        )));
+    }
     // Landing pads are `try_table`s. Without `panic=unwind` an `invoke` is
     // a jump to its normal destination, as it always was.
     let has_pads = decls.unwind && func.has_invoke();
@@ -3708,8 +3714,16 @@ impl<'a> LowerCx<'a> {
                     | VecShape::I32x8
                     | VecShape::I64x4
                     | VecShape::F32x8
-                    | VecShape::F64x4 => {
-                        return Err(CodegenError::Unsupported("256-bit vectors (v256) are not supported on wasm32".into()));
+                    | VecShape::F64x4
+                    | VecShape::I8x64
+                    | VecShape::I16x32
+                    | VecShape::I32x16
+                    | VecShape::I64x8
+                    | VecShape::F32x16
+                    | VecShape::F64x8 => {
+                        return Err(CodegenError::Unsupported(
+                            "256-bit and 512-bit vectors (v256, v512) are not supported on wasm32".into(),
+                        ));
                     }
                 };
                 self.emit_fd(subop);
@@ -3730,8 +3744,16 @@ impl<'a> LowerCx<'a> {
                     | VecShape::I32x8
                     | VecShape::I64x4
                     | VecShape::F32x8
-                    | VecShape::F64x4 => {
-                        return Err(CodegenError::Unsupported("256-bit vectors (v256) are not supported on wasm32".into()));
+                    | VecShape::F64x4
+                    | VecShape::I8x64
+                    | VecShape::I16x32
+                    | VecShape::I32x16
+                    | VecShape::I64x8
+                    | VecShape::F32x16
+                    | VecShape::F64x8 => {
+                        return Err(CodegenError::Unsupported(
+                            "256-bit and 512-bit vectors (v256, v512) are not supported on wasm32".into(),
+                        ));
                     }
                 };
                 self.emit_fd(subop);
@@ -3754,8 +3776,16 @@ impl<'a> LowerCx<'a> {
                     | VecShape::I32x8
                     | VecShape::I64x4
                     | VecShape::F32x8
-                    | VecShape::F64x4 => {
-                        return Err(CodegenError::Unsupported("256-bit vectors (v256) are not supported on wasm32".into()));
+                    | VecShape::F64x4
+                    | VecShape::I8x64
+                    | VecShape::I16x32
+                    | VecShape::I32x16
+                    | VecShape::I64x8
+                    | VecShape::F32x16
+                    | VecShape::F64x8 => {
+                        return Err(CodegenError::Unsupported(
+                            "256-bit and 512-bit vectors (v256, v512) are not supported on wasm32".into(),
+                        ));
                     }
                 };
                 self.emit_fd(subop);
@@ -3824,8 +3854,16 @@ impl<'a> LowerCx<'a> {
                     | VecShape::I32x8
                     | VecShape::I64x4
                     | VecShape::F32x8
-                    | VecShape::F64x4 => {
-                        return Err(CodegenError::Unsupported("256-bit vectors (v256) are not supported on wasm32".into()));
+                    | VecShape::F64x4
+                    | VecShape::I8x64
+                    | VecShape::I16x32
+                    | VecShape::I32x16
+                    | VecShape::I64x8
+                    | VecShape::F32x16
+                    | VecShape::F64x8 => {
+                        return Err(CodegenError::Unsupported(
+                            "256-bit and 512-bit vectors (v256, v512) are not supported on wasm32".into(),
+                        ));
                     }
                 };
                 self.emit_fd(subop);
@@ -4245,6 +4283,7 @@ impl<'a> LowerCx<'a> {
             Type::I64 | Type::F64 | Type::I128 => 3,
             Type::V128 => 4,
             Type::V256 => 5,
+            Type::V512 => 6,
         }
     }
 
@@ -4302,7 +4341,7 @@ impl<'a> LowerCx<'a> {
                 self.emit_fd(op::FD_V128_LOAD);
                 self.emit_memarg(align, off);
             }
-            Type::V256 => return Err(CodegenError::Unsupported("v256 load on wasm32".into())),
+            Type::V256 | Type::V512 => return Err(CodegenError::Unsupported(format!("{ty} load on wasm32"))),
             Type::F16 | Type::I128 => unreachable!(),
         }
         self.emit_local_set(dst.lo);
@@ -4378,7 +4417,7 @@ impl<'a> LowerCx<'a> {
                 self.emit_fd(op::FD_V128_STORE);
                 self.emit_memarg(align, off);
             }
-            Type::V256 => return Err(CodegenError::Unsupported("v256 store on wasm32".into())),
+            Type::V256 | Type::V512 => return Err(CodegenError::Unsupported(format!("{ty} store on wasm32"))),
             Type::F16 | Type::I128 => unreachable!(),
         }
         Ok(())
@@ -4428,7 +4467,7 @@ impl<'a> LowerCx<'a> {
                 self.emit_memarg(align, off);
             }
             Type::F16 => return Err(CodegenError::Unsupported("f16 load on wasm32".into())),
-            Type::V256 => return Err(CodegenError::Unsupported("v256 load on wasm32".into())),
+            Type::V256 | Type::V512 => return Err(CodegenError::Unsupported(format!("{ty} load on wasm32"))),
             Type::I128 => unreachable!(),
         }
         self.emit_local_set(dst.lo);
@@ -4485,7 +4524,7 @@ impl<'a> LowerCx<'a> {
                 self.emit_memarg(align, off);
             }
             Type::F16 => return Err(CodegenError::Unsupported("f16 store on wasm32".into())),
-            Type::V256 => return Err(CodegenError::Unsupported("v256 store on wasm32".into())),
+            Type::V256 | Type::V512 => return Err(CodegenError::Unsupported(format!("{ty} store on wasm32"))),
             Type::I128 => unreachable!(),
         }
         Ok(())
@@ -7896,8 +7935,16 @@ impl<'a> LowerCx<'a> {
             | VecShape::I32x8
             | VecShape::I64x4
             | VecShape::F32x8
-            | VecShape::F64x4 => {
-                return Err(CodegenError::Unsupported("256-bit vectors (v256) are not supported on wasm32".into()));
+            | VecShape::F64x4
+            | VecShape::I8x64
+            | VecShape::I16x32
+            | VecShape::I32x16
+            | VecShape::I64x8
+            | VecShape::F32x16
+            | VecShape::F64x8 => {
+                return Err(CodegenError::Unsupported(
+                    "256-bit and 512-bit vectors (v256, v512) are not supported on wasm32".into(),
+                ));
             }
         };
         let lanes = shape.lanes() as u8;

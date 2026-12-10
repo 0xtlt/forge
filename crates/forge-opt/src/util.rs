@@ -258,7 +258,7 @@ pub fn const_data(ty: Type, bits: u128) -> Option<InstData> {
         }
         Type::I64 => Some(InstData::Iconst { ty, imm: bits as u64 as i64 }),
         Type::I8 | Type::I16 | Type::I32 => Some(InstData::Iconst { ty, imm: mask(ty, bits) as i64 }),
-        Type::V128 | Type::V256 => None,
+        Type::V128 | Type::V256 | Type::V512 => None,
     }
 }
 

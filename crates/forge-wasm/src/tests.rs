@@ -4850,6 +4850,32 @@ fn v256_functions_return_unsupported() {
     assert!(matches!(err, forge_codegen::CodegenError::Unsupported(_)));
 }
 
+#[test]
+fn v512_functions_return_unsupported() {
+    let srcs = [
+        "ptr32\nfunc @v512_param(v512) -> v512 export {\nblock0(v0: v512):\n  return v0\n}\n",
+        "ptr32\nfunc @v512_concat(v256) -> v256 export {\nblock0(v0: v256):\n  v1 = vconcat v0, v0\n  v2 = vhalf.hi v1\n  return v2\n}\n",
+        "ptr32\nfunc @v512_wide_op(i32) -> i32 export {\nblock0(v0: i32):\n  v1 = splat.i32x16 v0\n  v2 = viadd.i32x16 v1, v1\n  v3 = extractlane.i32x16 v2, 15\n  return v3\n}\n",
+        "ptr32\nfunc @v512_mask(i8) -> i64 export {\nblock0(v0: i8):\n  v1 = splat.i8x64 v0\n  v2 = vbitmask.i8x64 v1\n  return v2\n}\n",
+        "ptr32\nfunc @v512_mem(i32) export {\nblock0(p: i32):\n  v0 = load.v512 p\n  store v0, p\n  return\n}\n",
+    ];
+    let target = isa(Triple::parse("wasm32-unknown-unknown").unwrap());
+    let mut ctx = CodegenContext::default();
+    for src in srcs {
+        let m = forge_ir::parse::parse_module(src).unwrap();
+        forge_ir::verify::verify_module(&m).unwrap_or_else(|e| panic!("{e}\n{src}"));
+        let (_, f) = m.defined_funcs().next().unwrap();
+        match target.compile_function(&m.decls, f, &mut ctx) {
+            Err(forge_codegen::CodegenError::Unsupported(why)) => assert!(why.contains("v512"), "{why}"),
+            other => panic!("expected Unsupported, got {other:?}\n{src}"),
+        }
+    }
+    for sig in [Signature::new(&[Type::V512], &[]), Signature::new(&[], &[Type::V512])] {
+        let err = lower_sig(&sig).unwrap_err();
+        assert!(matches!(err, forge_codegen::CodegenError::Unsupported(_)));
+    }
+}
+
 /// `(priority, function name)` of every WASM_INIT_FUNCS entry of an object.
 fn linking_init_funcs(bytes: &[u8]) -> Vec<(u32, String)> {
     // Function symbol names by symbol index (empty for other symbols).
