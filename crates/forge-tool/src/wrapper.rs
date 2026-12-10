@@ -167,6 +167,27 @@ pub(super) fn allows_forge_unwind(target: &str, panic_abort: bool) -> bool {
     panic_abort || !is_wasm32(target)
 }
 
+/// The WebAssembly 2.0 feature Forge's wasm32 code always uses that the
+/// `-C target-cpu` and `-C target-feature` among `args` turn off, if any
+/// (`forge::wasm_features`): `-C target-cpu=mvp`, `lime1` or a name LLVM
+/// does not know (`native`), or a `-bulk-memory`, `-sign-ext`, ... that no
+/// later `+` brings back. rustc takes the last
+/// `-C target-cpu`, and the `-C target-feature` lists in order. Such a unit
+/// asks for WebAssembly 1.0 (MVP) code, which only LLVM generates. The
+/// wasm32 targets Forge compiles are `generic` with no features of their own.
+pub(super) fn wasm1_feature<'a>(args: impl Iterator<Item = (&'a str, &'a str)>) -> Option<&'static str> {
+    let mut cpu = "generic";
+    let mut features = Vec::new();
+    for (key, value) in codegen_options(args) {
+        match key.as_ref() {
+            "target-cpu" => cpu = value.unwrap_or_default(),
+            "target-feature" => features.push(value.unwrap_or_default()),
+            _ => {}
+        }
+    }
+    forge::wasm_features::resolve(cpu, features).missing()
+}
+
 /// Hosts the Forge plugin runs on: rustc for that machine loads it.
 /// macOS and glibc Linux (Arm64, x64) natively; x64 Windows behind
 /// `FORGE_EXPERIMENTAL_WINDOWS=1`.
@@ -533,6 +554,12 @@ impl<'a> Invocation<'a> {
         allows_forge_unwind(self.effective_target(), self.panic_abort)
     }
 
+    /// The feature that makes this wasm32 unit WebAssembly 1.0 (MVP) code,
+    /// which is LLVM's ([`wasm1_feature`]). `None` for any other target.
+    fn wasm1_feature(&self) -> Option<&'static str> {
+        is_wasm32(self.effective_target()).then(|| wasm1_feature(self.hashed.iter().copied())).flatten()
+    }
+
     /// Returns `true` when the effective `-C target-cpu` option is `native`.
     /// Such outputs depend on the host CPU model and must never be fetched from
     /// or uploaded to a shared remote S3 cache.
@@ -561,10 +588,11 @@ impl<'a> Invocation<'a> {
     }
 
     /// `--no-llvm-fallback`: why this unit of target code, which Forge would
-    /// compile but for how it panics or the backend its flags select, goes
-    /// to another backend (completes "`crate` ..."). The front-end refuses a
-    /// build whose profile unwinds on wasm32 before cargo runs; RUSTFLAGS
-    /// (`-C panic=unwind`, `-Zcodegen-backend`) only show here.
+    /// compile but for how it panics, the WebAssembly features it turns off
+    /// or the backend its flags select, goes to another backend (completes
+    /// "`crate` ..."). The front-end refuses a build whose profile unwinds
+    /// on wasm32 before cargo runs; RUSTFLAGS (`-C panic=unwind`,
+    /// `-C target-cpu=mvp`, `-Zcodegen-backend`) only show here.
     /// The standard library's crates that [`Invocation::uses_forge`] leaves
     /// to LLVM under `-Zbuild-std` are not refused: the prebuilt standard
     /// library a build without it links is LLVM's too.
@@ -579,9 +607,15 @@ impl<'a> Invocation<'a> {
             }
             // The user's own `-Zcodegen-backend=<Forge's plugin>`.
             Some(_) => None,
-            // Only wasm32 code that unwinds is LLVM's.
-            None => (!self.panic_allows_forge()).then(|| {
-                "would be compiled with LLVM, as it unwinds (-C panic=unwind) and Forge compiles wasm32 code only with -Cpanic=abort".into()
+            // Only wasm32 code that unwinds, or that is not WebAssembly 2.0,
+            // is LLVM's.
+            None if !self.panic_allows_forge() => {
+                Some("would be compiled with LLVM, as it unwinds (-C panic=unwind) and Forge compiles wasm32 code only with -Cpanic=abort".into())
+            }
+            None => self.wasm1_feature().map(|feature| {
+                format!(
+                    "would be compiled with LLVM, as its flags turn `{feature}` off (-C target-cpu or -C target-feature) and Forge compiles wasm32 code only for WebAssembly 2.0"
+                )
             }),
         }
     }
@@ -754,6 +788,9 @@ impl<'a> Invocation<'a> {
             // Respect the unit's existing choice instead of overriding it.
             && !self.has_explicit_codegen_backend()
             && self.panic_allows_forge()
+            // WebAssembly 1.0 (MVP) code is LLVM's: Forge would ignore the
+            // flags and emit WebAssembly 2.0 instructions.
+            && self.wasm1_feature().is_none()
             && (self.target_code(ctx) || (ctx.host_macros && self.host_code(ctx)))
             // With `-Zbuild-std`: its build script enables the `f16` and
             // `f128` routines from the cfgs of rustc's default backend;
@@ -7156,6 +7193,135 @@ mod tests {
             assert!(parse_invocation(&abort).unwrap().uses_forge(&ctx));
             assert!(!parse_invocation(&default).unwrap().uses_forge(&ctx));
             assert!(!parse_invocation(&format!("{abort} -Cpanic=unwind")).unwrap().uses_forge(&ctx));
+        }
+    }
+
+    /// Forge compiles wasm32 code for WebAssembly 2.0 only. A unit whose
+    /// flags ask for WebAssembly 1.0 (MVP) code goes to LLVM, which honors
+    /// them; `--no-llvm-fallback` refuses it.
+    #[test]
+    fn wasm1_flags_fall_back_to_llvm() {
+        let f = Fixture::new("wasm1-flags");
+        let ctx = Ctx { cross: true, ..f.ctx.clone() };
+        let strict = Ctx { no_llvm_fallback: true, ..ctx.clone() };
+        let all_back = "+bulk-memory,+multivalue,+mutable-globals,+nontrapping-fptoint,+reference-types,+sign-ext";
+        for target in ["wasm32-wasip1", "wasm32-unknown-unknown"] {
+            let base = format!("{} --target {target}", f.cmdline());
+            let check = |flags: &str, forge: bool| {
+                let cmd = format!("{base} {flags}");
+                let inv = parse_invocation(&cmd).unwrap();
+                assert_eq!(inv.uses_forge(&ctx), forge, "{cmd}");
+                assert_eq!(inv.uses_forge(&strict), forge, "{cmd}");
+                assert_eq!(inv.refused(&ctx), None, "{cmd}");
+                let refused = inv.refused(&strict);
+                assert_eq!(refused.is_none(), forge, "{cmd}");
+                if let Some(why) = refused {
+                    assert!(why.starts_with("would be compiled with LLVM, as its flags turn `"), "{why}");
+                    assert!(why.ends_with("Forge compiles wasm32 code only for WebAssembly 2.0"), "{why}");
+                }
+            };
+            // WebAssembly 2.0: the default, and what does not touch it.
+            for flags in [
+                "",
+                "-Ctarget-cpu=generic",
+                "-C target-cpu=generic",
+                "-Ctarget-cpu=bleeding-edge",
+                "-Ctarget-feature=+simd128",
+                "-C target-feature=+simd128",
+                "-Ctarget-feature=-simd128",
+                "-C target-feature=-simd128",
+                "-Ctarget-feature=+simd128 -C target-feature=-simd128,+tail-call",
+                "-Ctarget-feature=+bulk-memory,+sign-ext",
+            ] {
+                check(flags, true);
+            }
+            // `-C target-cpu=mvp`, in every spelling.
+            for flags in [
+                "-Ctarget-cpu=mvp",
+                "-C target-cpu=mvp",
+                "-Ctarget_cpu=mvp",
+                "-C target_cpu=mvp",
+                "--codegen=target-cpu=mvp",
+                "--codegen target-cpu=mvp",
+                "-Ctarget-cpu=mvp -Ctarget-feature=+simd128",
+                "-Ctarget-cpu=mvp -Ctarget-feature=+bulk-memory,+sign-ext",
+            ] {
+                check(flags, false);
+            }
+            // rustc takes the last `-C target-cpu`.
+            check("-Ctarget-cpu=generic -C target-cpu=mvp", false);
+            check("-Ctarget-cpu=mvp -C target-cpu=generic", true);
+            // `mvp` with every feature back on is WebAssembly 2.0 again.
+            check(&format!("-Ctarget-cpu=mvp -Ctarget-feature={all_back}"), true);
+            check(&format!("-C target-feature={all_back} -C target-cpu=mvp"), true);
+            check(&format!("-Ctarget-cpu=mvp -Ctarget-feature={}", all_back.replace(",+multivalue", "")), false);
+            // `lime1` has `bulk-memory-opt` and `call-indirect-overlong`,
+            // not `bulk-memory` and `reference-types`.
+            check("-Ctarget-cpu=lime1", false);
+            check("-C target-cpu=lime1 -Ctarget-feature=+simd128", false);
+            check("-Ctarget-cpu=lime1 -Ctarget-feature=+bulk-memory", false);
+            check("-Ctarget-cpu=lime1 -Ctarget-feature=+reference-types", false);
+            check("-Ctarget-cpu=lime1 -Ctarget-feature=+bulk-memory,+reference-types", true);
+            check("-Ctarget-feature=+bulk-memory -C target-feature=+reference-types -Ctarget-cpu=lime1", true);
+            check("-Ctarget-cpu=lime1 -C target-cpu=generic", true);
+            // LLVM enables no feature for a CPU name it does not know.
+            for cpu in ["native", "genric"] {
+                check(&format!("-Ctarget-cpu={cpu}"), false);
+                check(&format!("-C target-cpu={cpu} -Ctarget-feature=+simd128"), false);
+                check(&format!("-Ctarget-cpu={cpu} -Ctarget-feature={all_back}"), true);
+                check(&format!("-Ctarget-cpu={cpu} -C target-cpu=generic"), true);
+            }
+            for cpu in ["mvp", "lime1", "native"] {
+                let why = parse_invocation(&format!("{base} -Ctarget-cpu={cpu}")).unwrap().refused(&strict).unwrap();
+                assert!(why.contains("turn `bulk-memory` off (-C target-cpu or -C target-feature)"), "{why}");
+            }
+            // Each feature Forge's code always uses, turned off.
+            for feature in [
+                "bulk-memory",
+                "bulk-memory-opt",
+                "sign-ext",
+                "nontrapping-fptoint",
+                "mutable-globals",
+                "multivalue",
+                "reference-types",
+                "call-indirect-overlong",
+            ] {
+                for flags in [
+                    format!("-Ctarget-feature=-{feature}"),
+                    format!("-C target-feature=-{feature}"),
+                    format!("-Ctarget_feature=-{feature}"),
+                    format!("-C target_feature=-{feature}"),
+                    format!("--codegen=target-feature=-{feature}"),
+                    format!("--codegen target-feature=-{feature}"),
+                    format!("-Ctarget-feature=+simd128,-{feature}"),
+                    format!("-Ctarget-cpu=bleeding-edge -Ctarget-feature=-{feature}"),
+                    format!("-Ctarget-cpu=lime1 -Ctarget-feature=+bulk-memory,+reference-types,-{feature}"),
+                ] {
+                    check(&flags, false);
+                }
+                let why = parse_invocation(&format!("{base} -Ctarget-feature=-{feature}")).unwrap().refused(&strict).unwrap();
+                assert!(why.contains(&format!("turn `{feature}` off")), "{why}");
+            }
+            check("-Ctarget-feature=-bulk-memory,-bulk-memory-opt", false);
+            // The last mention of a feature wins, within a list and across
+            // options, in either spelling.
+            check("-Ctarget-feature=-bulk-memory,+bulk-memory", true);
+            check("-C target-feature=-bulk-memory,+bulk-memory", true);
+            check("-Ctarget-feature=+bulk-memory,-bulk-memory", false);
+            check("-C target-feature=+bulk-memory,-bulk-memory", false);
+            check("-Ctarget-feature=-sign-ext -C target-feature=+sign-ext", true);
+            check("-C target-feature=-sign-ext -Ctarget_feature=+simd128 --codegen=target-feature=+sign-ext", true);
+            check("-Ctarget-feature=+sign-ext -C target-feature=-sign-ext", false);
+            check("-C target_feature=+multivalue --codegen target-feature=-multivalue", false);
+        }
+        // Another target's flags are not read as WebAssembly's.
+        for flags in ["-Ctarget-cpu=mvp", "-C target-feature=-bulk-memory", "-Ctarget-feature=-sign-ext,-multivalue"] {
+            let host = format!("{} {flags}", f.cmdline());
+            let host = parse_invocation(&host).unwrap();
+            assert!(host.uses_forge(&f.ctx) && host.wasm1_feature().is_none(), "{flags}");
+            let cross = format!("{} --target aarch64-unknown-linux-gnu {flags}", f.cmdline());
+            let cross = parse_invocation(&cross).unwrap();
+            assert!(cross.uses_forge(&ctx) && cross.refused(&strict).is_none(), "{flags}");
         }
     }
 

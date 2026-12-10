@@ -7,6 +7,7 @@
 pub mod abi;
 pub mod cfg;
 pub mod encode;
+pub mod features;
 mod locals;
 pub mod lower;
 pub mod object;

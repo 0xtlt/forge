@@ -155,7 +155,11 @@ fn init_common(sess: &InitSession) {
         if sess.opts.cg.panic.unwrap_or(sess.target.panic_strategy).unwinds() {
             sess.dcx().fatal("rustc_codegen_forge: wasm32 panic=unwind requires LLVM; use -Cpanic=abort with Forge");
         }
-        let cpu = sess.opts.cg.target_cpu.as_deref().unwrap_or(sess.target.cpu.as_ref());
+        let cli_cpu = sess.opts.cg.target_cpu.as_deref();
+        let cpu = cli_cpu.unwrap_or(sess.target.cpu.as_ref());
+        if let Some(e) = wasm1_error(cli_cpu, sess.target.cpu.as_ref(), &sess.target.features, &sess.opts.cg.target_feature) {
+            sess.dcx().fatal(e);
+        }
         let atomics = sess.target.features
             .split(',')
             .chain(sess.opts.cg.target_feature.split(','))
@@ -244,14 +248,11 @@ impl CodegenBackend for ForgeCodegenBackend {
                     .collect()
             }
             Arch::Wasm32 => {
-                let mut features = vec![
-                    Symbol::intern("bulk-memory"),
-                    Symbol::intern("multivalue"),
-                    Symbol::intern("mutable-globals"),
-                    Symbol::intern("nontrapping-fptoint"),
-                    Symbol::intern("reference-types"),
-                    Symbol::intern("sign-ext"),
-                ];
+                let cpu = sess.opts.cg.target_cpu.as_deref().unwrap_or(sess.target.cpu.as_ref());
+                let mut features: Vec<Symbol> = wasm_cfg_features(cpu, &sess.target.features, &sess.opts.cg.target_feature)
+                    .into_iter()
+                    .map(Symbol::intern)
+                    .collect();
                 // One answer for `cfg(target_feature = "simd128")` and the
                 // vectorizers (`base.rs` reads it back from the session).
                 if wasm_simd_enabled(sess) {
@@ -1053,6 +1054,45 @@ fn x86_target_config_features(cpu: &str, target_feature: &str, host_native: &[&s
     features
 }
 
+/// The WebAssembly 2.0 features rustc knows by name (`cfg(target_feature)`)
+/// that Forge's wasm32 code always uses.
+const WASM_CFG_FEATURES: [&str; 6] = ["bulk-memory", "multivalue", "mutable-globals", "nontrapping-fptoint", "reference-types", "sign-ext"];
+
+/// Those of [`WASM_CFG_FEATURES`] that `-Ctarget-cpu=<cpu>`, the target's
+/// own features and `-Ctarget-feature` leave on: all of them in a build
+/// Forge compiles. `init` refuses any other ([`wasm1_error`]), and
+/// `cfg(target_feature)` must not claim a feature the flags turned off
+/// wherever rustc asks before that error stops it.
+fn wasm_cfg_features(cpu: &str, target_features: &str, cli_features: &str) -> Vec<&'static str> {
+    let resolved = backend::wasm_features::resolve(cpu, [target_features, cli_features]);
+    WASM_CFG_FEATURES.into_iter().filter(|feature| resolved.has(feature)).collect()
+}
+
+/// The error for a wasm32 build that asks for less than WebAssembly 2.0:
+/// a CPU without every target feature Forge's code always uses (`mvp`,
+/// `lime1`, a name LLVM does not know), or one of them turned off
+/// (`forge_wasm::features`), the last mention of each winning as with
+/// LLVM. Forge has no WebAssembly 1.0 (MVP) code generation, and compiling
+/// such a build anyway would give a module its engine rejects.
+///
+/// `cli_cpu` is `-Ctarget-cpu`, which replaces `target_cpu`, the target's
+/// own (`mvp` for `wasm32v1-none`): the error only names the flag when the
+/// user passed it.
+fn wasm1_error(cli_cpu: Option<&str>, target_cpu: &str, target_features: &str, cli_features: &str) -> Option<String> {
+    let cpu = cli_cpu.unwrap_or(target_cpu);
+    let missing = backend::wasm_features::resolve(cpu, [target_features, cli_features]).missing()?;
+    let asked = if backend::wasm_features::resolve(cpu, []).has(missing) {
+        format!("-Ctarget-feature=-{missing}")
+    } else if cli_cpu.is_some() {
+        format!("-Ctarget-cpu={cpu}")
+    } else {
+        format!("target cpu {cpu}")
+    };
+    Some(format!(
+        "rustc_codegen_forge: wasm32 without `{missing}` ({asked}) requires LLVM; Forge targets WebAssembly 2.0 and does not support WebAssembly 1.0 (MVP)"
+    ))
+}
+
 /// Whether wasm32 code may use SIMD128: `-Ctarget-feature=+simd128` (or
 /// `+relaxed-simd`, or `-Ctarget-cpu=bleeding-edge`), the last of
 /// `+simd128`/`-simd128` winning, as with LLVM. Off by default, like the
@@ -1209,6 +1249,148 @@ fn partition_mono_items(tcx: TyCtxt<'_>, (): ()) -> rustc_middle::mono::MonoItem
     one.compute_size_estimate();
     one.make_primary();
     MonoItemPartitions { codegen_units: tcx.arena.alloc_from_iter([one]), all_mono_items: parts.all_mono_items }
+}
+
+#[cfg(all(test, feature = "backend"))]
+mod wasm_feature_tests {
+    use super::{WASM_CFG_FEATURES, wasm_cfg_features, wasm1_error};
+
+    /// The error of a build for `wasm32-unknown-unknown` or `wasm32-wasip1`
+    /// (`generic`, no features of their own) with these flags.
+    fn error(cpu: Option<&str>, cli_features: &str) -> Option<String> {
+        wasm1_error(cpu, "generic", "", cli_features)
+    }
+
+    const TAIL: &str = "requires LLVM; Forge targets WebAssembly 2.0 and does not support WebAssembly 1.0 (MVP)";
+
+    #[test]
+    fn webassembly_2_builds_are_accepted() {
+        for cpu in [None, Some("generic"), Some("bleeding-edge")] {
+            for features in ["", "+simd128", "-simd128", "+simd128,-simd128", "+relaxed-simd,+tail-call", "+bulk-memory,+sign-ext"] {
+                assert_eq!(error(cpu, features), None, "{cpu:?} {features}");
+                assert_eq!(wasm_cfg_features(cpu.unwrap_or("generic"), "", features), WASM_CFG_FEATURES, "{cpu:?} {features}");
+            }
+        }
+    }
+
+    #[test]
+    fn target_cpu_mvp_is_refused() {
+        let e = error(Some("mvp"), "").unwrap();
+        assert_eq!(
+            e,
+            "rustc_codegen_forge: wasm32 without `bulk-memory` (-Ctarget-cpu=mvp) requires LLVM; Forge targets WebAssembly 2.0 and does not support WebAssembly 1.0 (MVP)"
+        );
+        assert!(error(Some("mvp"), "+simd128").is_some());
+        assert!(error(Some("mvp"), "+bulk-memory,+sign-ext,+nontrapping-fptoint").is_some());
+        // `cfg(target_feature)` says what the flags say, not what Forge emits.
+        assert!(wasm_cfg_features("mvp", "", "").is_empty());
+        assert_eq!(wasm_cfg_features("mvp", "", "+sign-ext,+bulk-memory"), ["bulk-memory", "sign-ext"]);
+        // Every feature back on is WebAssembly 2.0 again.
+        let back = "+bulk-memory,+multivalue,+mutable-globals,+nontrapping-fptoint,+reference-types,+sign-ext";
+        assert_eq!(error(Some("mvp"), back), None);
+        assert_eq!(wasm_cfg_features("mvp", "", back), WASM_CFG_FEATURES);
+    }
+
+    /// rustc's `wasm32v1-none` is `mvp` with `+mutable-globals`: the error
+    /// does not name a `-Ctarget-cpu` the user never passed.
+    #[test]
+    fn the_target_cpu_mvp_is_refused_without_naming_a_flag() {
+        assert_eq!(
+            wasm1_error(None, "mvp", "+mutable-globals", "").unwrap(),
+            format!("rustc_codegen_forge: wasm32 without `bulk-memory` (target cpu mvp) {TAIL}")
+        );
+        assert_eq!(wasm_cfg_features("mvp", "+mutable-globals", ""), ["mutable-globals"]);
+        // `-Ctarget-cpu` replaces the target's CPU, and is then the one named.
+        assert_eq!(wasm1_error(Some("generic"), "mvp", "+mutable-globals", ""), None);
+        assert_eq!(
+            wasm1_error(Some("mvp"), "mvp", "+mutable-globals", "").unwrap(),
+            format!("rustc_codegen_forge: wasm32 without `bulk-memory` (-Ctarget-cpu=mvp) {TAIL}")
+        );
+        // A feature the target's CPU has, turned off on the command line.
+        assert_eq!(
+            wasm1_error(None, "generic", "", "-sign-ext").unwrap(),
+            format!("rustc_codegen_forge: wasm32 without `sign-ext` (-Ctarget-feature=-sign-ext) {TAIL}")
+        );
+    }
+
+    /// `lime1` has `bulk-memory-opt` and `call-indirect-overlong`, not
+    /// `bulk-memory` and `reference-types`.
+    #[test]
+    fn target_cpu_lime1_is_refused() {
+        assert_eq!(
+            error(Some("lime1"), "").unwrap(),
+            format!("rustc_codegen_forge: wasm32 without `bulk-memory` (-Ctarget-cpu=lime1) {TAIL}")
+        );
+        assert_eq!(
+            error(Some("lime1"), "+simd128,+bulk-memory").unwrap(),
+            format!("rustc_codegen_forge: wasm32 without `reference-types` (-Ctarget-cpu=lime1) {TAIL}")
+        );
+        assert_eq!(wasm_cfg_features("lime1", "", ""), ["multivalue", "mutable-globals", "nontrapping-fptoint", "sign-ext"]);
+        assert_eq!(error(Some("lime1"), "+bulk-memory,+reference-types"), None);
+        assert_eq!(wasm_cfg_features("lime1", "", "+bulk-memory,+reference-types"), WASM_CFG_FEATURES);
+        // A feature `lime1` has, turned off: the feature flag is the one named.
+        assert_eq!(
+            error(Some("lime1"), "+bulk-memory,+reference-types,-sign-ext").unwrap(),
+            format!("rustc_codegen_forge: wasm32 without `sign-ext` (-Ctarget-feature=-sign-ext) {TAIL}")
+        );
+    }
+
+    /// LLVM ignores a CPU name it does not know for WebAssembly and enables
+    /// no feature for it.
+    #[test]
+    fn an_unknown_target_cpu_is_refused() {
+        for cpu in ["native", "genric"] {
+            assert_eq!(
+                error(Some(cpu), "").unwrap(),
+                format!("rustc_codegen_forge: wasm32 without `bulk-memory` (-Ctarget-cpu={cpu}) {TAIL}")
+            );
+            assert!(error(Some(cpu), "+simd128").is_some(), "{cpu}");
+            assert!(wasm_cfg_features(cpu, "", "").is_empty(), "{cpu}");
+            let back = "+bulk-memory,+multivalue,+mutable-globals,+nontrapping-fptoint,+reference-types,+sign-ext";
+            assert_eq!(error(Some(cpu), back), None, "{cpu}");
+            assert_eq!(wasm_cfg_features(cpu, "", back), WASM_CFG_FEATURES, "{cpu}");
+        }
+    }
+
+    #[test]
+    fn a_required_feature_turned_off_is_refused() {
+        for feature in [
+            "bulk-memory",
+            "bulk-memory-opt",
+            "sign-ext",
+            "nontrapping-fptoint",
+            "mutable-globals",
+            "multivalue",
+            "reference-types",
+            "call-indirect-overlong",
+        ] {
+            for cpu in [None, Some("bleeding-edge")] {
+                let e = error(cpu, &format!("+simd128,-{feature}")).unwrap_or_else(|| panic!("-{feature} is accepted"));
+                assert!(e.contains(&format!("wasm32 without `{feature}` (-Ctarget-feature=-{feature}) requires LLVM")), "{e}");
+                assert!(e.ends_with("Forge targets WebAssembly 2.0 and does not support WebAssembly 1.0 (MVP)"), "{e}");
+            }
+            let cfg = wasm_cfg_features("generic", "", &format!("-{feature}"));
+            assert!(!cfg.contains(&feature), "{feature}: {cfg:?}");
+        }
+        // The flags of the report: both halves of bulk memory.
+        assert!(error(None, "-bulk-memory,-bulk-memory-opt").is_some());
+        assert_eq!(
+            wasm_cfg_features("generic", "", "-bulk-memory,-bulk-memory-opt"),
+            ["multivalue", "mutable-globals", "nontrapping-fptoint", "reference-types", "sign-ext"]
+        );
+    }
+
+    #[test]
+    fn the_last_mention_of_a_feature_wins() {
+        assert_eq!(error(None, "-bulk-memory,+bulk-memory"), None);
+        assert!(error(None, "+bulk-memory,-bulk-memory").is_some());
+        assert_eq!(error(None, "-sign-ext,+simd128,+sign-ext"), None);
+        assert!(error(None, "+sign-ext,+simd128,-sign-ext").is_some());
+        // `-Ctarget-feature` applies after the target's own features.
+        assert_eq!(wasm1_error(None, "generic", "-multivalue", "+multivalue"), None);
+        assert!(wasm1_error(None, "generic", "+multivalue", "-multivalue").is_some());
+        assert_eq!(wasm_cfg_features("generic", "-multivalue", "+multivalue"), WASM_CFG_FEATURES);
+    }
 }
 
 #[cfg(test)]

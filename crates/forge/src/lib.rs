@@ -12,6 +12,7 @@ pub use forge_codegen::{CodegenError, CompiledFunction, TargetIsa, TlsModel, Tls
 pub use forge_ir as ir;
 pub use forge_object::neutralize_unlinked_elf_addrsig;
 pub use forge_opt::{InlinePolicy, OptLevel};
+pub use forge_wasm::features as wasm_features;
 
 /// Profile-guided optimization mode for a module compilation.
 #[derive(Clone, Debug, Default)]

@@ -87,6 +87,27 @@ The `forge-wasm` crate compiles Forge IR directly into relocatable WebAssembly o
 
 - Units without `-Cpanic=abort` (including tests) are compiled with LLVM, and `forge` prints a note when that happens.
 - Only unshared memory is supported. `+atomics` is refused, so use `--llvm` for threaded Wasm.
+- Only WebAssembly 2.0 is supported (see below).
+
+### WebAssembly 2.0 only
+
+Forge targets **WebAssembly 2.0**, the default feature set of rustc's `wasm32-unknown-unknown` and `wasm32-wasip1` targets: `bulk-memory`, `sign-ext`, `nontrapping-fptoint`, `multivalue`, `mutable-globals` and `reference-types`. Its code always uses them. `simd128` is opt-in with `-Ctarget-feature=+simd128`.
+
+Legacy **WebAssembly 1.0 (MVP)** is not supported: Forge has no code generation without those features. A unit that asks for less than WebAssembly 2.0 is not compiled by Forge. It asks for it with any of:
+
+- `-Ctarget-cpu=mvp`, unless `-Ctarget-feature` turns every feature above back on;
+- `-Ctarget-cpu=lime1`, which has neither `bulk-memory` nor `reference-types`, unless `-Ctarget-feature=+bulk-memory,+reference-types` turns them on;
+- a `-Ctarget-cpu` LLVM does not know for WebAssembly (`native`, a typo). LLVM ignores the name and enables no feature, so it counts as `mvp`;
+- `-Ctarget-feature` turning off `bulk-memory`, `bulk-memory-opt`, `sign-ext`, `nontrapping-fptoint`, `multivalue`, `mutable-globals`, `reference-types` or `call-indirect-overlong`. The last mention of a feature wins, as with LLVM: `-bulk-memory,+bulk-memory` leaves it on.
+
+What happens then depends on how Forge runs:
+
+- **`forge`** compiles that unit with LLVM, which follows the flags. `--no-llvm-fallback` fails the build instead and names the feature.
+- **`rustc_codegen_forge` loaded directly** (`-Zcodegen-backend=...`) stops with an error: ``wasm32 without `bulk-memory` (-Ctarget-cpu=mvp) requires LLVM; Forge targets WebAssembly 2.0 and does not support WebAssembly 1.0 (MVP)``.
+
+The error names what asked: `-Ctarget-cpu=lime1`, `-Ctarget-feature=-sign-ext`, or `target cpu mvp` for a target whose own CPU is `mvp` (`wasm32v1-none`).
+
+The default flags, `-Ctarget-cpu=generic`, `-Ctarget-cpu=bleeding-edge` and `-Ctarget-feature=+simd128` / `-simd128` all stay on Forge.
 
 ## Apple platforms
 
