@@ -902,7 +902,13 @@ output:
 * the working directory. A crate of the workspace is at the same place in
   every checkout of it (next section); a path crate outside the workspace is
   tied to where it lives;
-* the build script's `OUT_DIR` by content, and what the script printed;
+* the build script's `OUT_DIR` by content, and what the script printed. A
+  file there that spells the directory's own path (the dep-info of a compiler
+  probe, as `anyhow`'s build script leaves one) is hashed around the path,
+  and the wrapper's own records of a probe's artifacts are left out: the same
+  files generated in another checkout give the same key. A source that spells
+  the path is still hashed as it is with the other sources, and an output
+  that holds it is not stored;
 * files named by codegen flags (linker scripts, PGO profiles);
 * the identity of each `--extern`;
 * the hash of every source file rustc read and every `env!` variable it
