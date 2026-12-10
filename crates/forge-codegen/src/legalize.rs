@@ -735,7 +735,15 @@ impl Legalizer<'_> {
             }
             InstData::Call { callee, args } => {
                 let sig = &self.decls.func(callee).sig;
-                if sig.variadic_from.is_some() && old.list(args).iter().any(|&a| self.is128(a)) {
+                // An anonymous variadic i128 has no ABI location once it is
+                // flattened into two i64 values: AAPCS64 starts the pair at
+                // an even register and aligns it to 16 bytes on the stack,
+                // Darwin aligns the stack slot to 16 bytes. A fixed (or
+                // declared) parameter keeps its i128 type in the signature
+                // and is classified normally.
+                if sig.variadic_from.is_some()
+                    && old.list(args).iter().skip(sig.params.len()).any(|&a| self.is128(a))
+                {
                     return Err("variadic i128 arguments are not supported".into());
                 }
                 let mut fa: SmallVec<[Value; 8]> = SmallVec::new();
@@ -748,6 +756,13 @@ impl Legalizer<'_> {
                 self.map_results(i, &res);
             }
             InstData::CallIndirect { sig, callee, args } => {
+                // Same as `Call`: through a function pointer the extra
+                // arguments are only known by their flattened types.
+                if self.new.sigs[sig.index()].variadic_from.is_some()
+                    && old.list(args).iter().skip(self.new.sigs[sig.index()].params.len()).any(|&a| self.is128(a))
+                {
+                    return Err("variadic i128 arguments are not supported".into());
+                }
                 let mut fa: SmallVec<[Value; 8]> = SmallVec::new();
                 for &a in old.list(args) {
                     self.flat(a, &mut fa);

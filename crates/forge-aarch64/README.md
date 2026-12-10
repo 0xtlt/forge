@@ -229,8 +229,9 @@ whose baseline lacks them (`-Ctarget-feature` is not plumbed through).
 
 ## Unsupported / known gaps
 
-* i128: atomics and variadic i128 arguments are rejected with
-  `CodegenError::Unsupported`. Checked multiplication and signed/unsigned
+* i128: atomics and anonymous variadic i128 arguments are rejected with
+  `CodegenError::Unsupported` (a fixed `i128` parameter of a variadic call is
+  an ordinary `i128` argument). Checked multiplication and signed/unsigned
   high multiplication (`smulhi`/`umulhi`) are legalized to 64-bit operations
   before instruction selection.
 * Atomic operations on floats and v128; scalar `select` on v128 (the IR
