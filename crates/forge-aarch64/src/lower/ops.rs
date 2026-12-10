@@ -2520,9 +2520,29 @@ impl<'a> Lower<'a> {
     /// Lowers a call. `args` are flattened: an `i128` parameter of `sig`
     /// takes two consecutive (lo, hi) values; same for `i128` results.
     fn lower_call(&mut self, inst: Inst, sig: &Signature, target: Result<RelocTarget, Value>, args: &[Value]) -> R<()> {
-        let nflat: usize = sig.params.iter().map(|p| if p.ty == Type::I128 { 2 } else { 1 }).sum();
-        let extra: SmallVec<[Type; 4]> = args[nflat.min(args.len())..].iter().map(|&a| self.ty(a)).collect();
-        let abi = classify(sig, &extra, self.platform)?;
+        // A variadic call may omit the parameters a signature lists after
+        // `...`: only the fixed ones are required (the verifier allows any
+        // prefix of the optional ones). Classify just the parameters the
+        // flattened arguments cover, and the leftover arguments as
+        // anonymous ones of the types the call passes, so a short call
+        // neither panics nor reserves slots for arguments it does not pass.
+        let fixed = sig.variadic_from.map_or(sig.params.len(), usize::from);
+        let (mut nparams, mut nargs) = (0, 0);
+        for p in &sig.params {
+            let n = if p.ty == Type::I128 { 2 } else { 1 };
+            if nargs + n > args.len() {
+                break;
+            }
+            nargs += n;
+            nparams += 1;
+        }
+        if nparams < fixed {
+            return Err(CodegenError::Invalid("call arguments do not match the signature".into()));
+        }
+        let mut passed = sig.clone();
+        passed.params.truncate(nparams);
+        let extra: SmallVec<[Type; 4]> = args[nargs..].iter().map(|&a| self.ty(a)).collect();
+        let abi = classify(&passed, &extra, self.platform)?;
         let tail = self.c.tail_call == Some(inst);
         // A tail call leaves through the epilogue with LR intact.
         self.c.has_calls |= !tail;
