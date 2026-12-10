@@ -39,7 +39,14 @@ pub fn check_decls(d: &ModuleDecls) -> Result<(), String> {
         return Err("personality out of range".into());
     }
     // Object string tables are NUL-terminated.
-    if let Some(name) = d.funcs.iter().map(|f| &f.name).chain(d.datas.iter().map(|d| &d.name)).find(|n| n.contains('\0')) {
+    if let Some(name) = d
+        .funcs
+        .iter()
+        .map(|f| &f.name)
+        .chain(d.datas.iter().map(|d| &d.name))
+        .chain(d.data_aliases.iter().map(|a| &a.name))
+        .find(|n| n.contains('\0'))
+    {
         return Err(format!("symbol name {name:?} contains a NUL byte"));
     }
     for func in &d.funcs {
@@ -70,6 +77,17 @@ pub fn check_decls(d: &ModuleDecls) -> Result<(), String> {
             if data.kind == DataKind::Zeroed || data.bytes.len().saturating_sub(r.offset as usize) < ptr {
                 return Err(format!("@{}: relocation has no initialized pointer-sized slot", data.name));
             }
+        }
+    }
+    for alias in &d.data_aliases {
+        if alias.target.index() >= nd {
+            return Err(format!("@{}: data alias target out of range", alias.name));
+        }
+        if !alias.linkage.is_definition() {
+            return Err(format!("@{}: data alias must have a definition linkage", alias.name));
+        }
+        if !d.datas[alias.target.index()].linkage.is_definition() {
+            return Err(format!("@{}: data alias target @{} is not defined", alias.name, d.datas[alias.target.index()].name));
         }
     }
     Ok(())
@@ -148,8 +166,14 @@ pub fn check_indices(f: &Function, decls: Option<&ModuleDecls>) -> Result<(), St
             }
         }
     }
-    for b in &f.blocks {
+    for (bi, b) in f.blocks.iter().enumerate() {
         b.params.iter().try_for_each(|&v| value(v))?;
+        // `ValueDef::Param` numbers parameters with a u16 and
+        // `append_block_param`/`retain_block_params` panic past it: a count
+        // above the last representable index would wrap when compared below.
+        if b.params.len() > u16::MAX as usize + 1 {
+            return Err(format!("block{bi}: parameter count {} exceeds the u16 index range", b.params.len()));
+        }
         if let Some(i) = b.insts.iter().find(|i| i.index() >= ni) {
             return Err(format!("{i} out of range"));
         }
@@ -752,6 +776,29 @@ fn check_call(f: &Function, sig: &Signature, args: &[Value], inst: Inst) -> Opti
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn block_parameters_past_the_u16_index_range_are_rejected() {
+        // `ValueDef::Param` numbers a block's parameters with a u16, and
+        // `append_block_param`/`retain_block_params` panic past that: a body
+        // decoded from disk with more must be rejected before a pass
+        // rebuilds the parameter list.
+        let mut f = Function::default();
+        let b = f.append_block();
+        f.layout.push(b);
+        fn add(f: &mut Function, b: Block, def_index: u16) {
+            let v = f.make_value(Type::I32, ValueDef::Param(b, def_index));
+            f.blocks[b.index()].params.push(v);
+        }
+        // 65536 parameters: the last representable index is u16::MAX.
+        for i in 0..=u16::MAX {
+            add(&mut f, b, i);
+        }
+        check_indices(&f, None).unwrap();
+        // The 65537th wraps to parameter 0 and used to pass.
+        add(&mut f, b, 0);
+        assert!(check_indices(&f, None).is_err());
+    }
 
     #[test]
     fn unwind_arguments_must_be_available_before_the_invoking_call() {

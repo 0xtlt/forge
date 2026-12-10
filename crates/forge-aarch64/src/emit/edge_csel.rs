@@ -171,7 +171,7 @@ pub(super) fn convert(
     edits: &mut Vec<Edit>,
     remat_def: &[u32],
     arg_only: &[bool],
-    slot_off: &[u32],
+    slot_off: &[u64],
     dropped: &mut Vec<(u32, u32)>,
     out: &mut Vec<Select>,
 ) -> u32 {
@@ -185,7 +185,7 @@ pub(super) fn convert_with_live(
     edits: &mut Vec<Edit>,
     remat_def: &[u32],
     arg_only: &[bool],
-    slot_off: &[u32],
+    slot_off: &[u64],
     dropped: &mut Vec<(u32, u32)>,
     out: &mut Vec<Select>,
     cached_live: Option<&[u64]>,
@@ -473,7 +473,7 @@ mod tests {
         dropped: Vec<(u32, u32)>,
     }
 
-    fn run_with(lc: &mut LowerCtx, edits: &mut Vec<Edit>, remat_def: &[u32], slot_off: &[u32]) -> Out {
+    fn run_with(lc: &mut LowerCtx, edits: &mut Vec<Edit>, remat_def: &[u32], slot_off: &[u64]) -> Out {
         // A block that only jumps (not the entry, and with no edit) is
         // skipped, as by `compute_forwarding`.
         let forward: Vec<u32> = lc
