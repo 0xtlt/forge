@@ -397,11 +397,21 @@ pub(crate) fn same_flag_name(actual: &str, canonical_dash: &str) -> bool {
         && actual.bytes().zip(canonical_dash.bytes()).all(|(a, b)| a == b || (a == b'_' && b == b'-'))
 }
 
+/// The long rustc options that take their value as the next argument, from
+/// `rustc_optgroups` in rustc_session's `config.rs`. The regression test
+/// `every_rustc_option_with_a_separate_value_is_read_as_its_option` holds the
+/// same table, so an option missing here fails it. `--env-set` is not in the
+/// pinned rustc's table but stays for versions that have it.
 const LONG_WITH_VALUE: &[&str] = &[
     "--cfg", "--check-cfg", "--crate-name", "--crate-type", "--edition", "--emit", "--print", "--extern", "--sysroot",
-    "--error-format", "--json", "--color", "--diagnostic-width", "--remap-path-prefix", "--cap-lints", "--codegen",
-    "--out-dir", "--explain", "--target", "--allow", "--warn", "--deny", "--forbid", "--force-warn", "--env-set",
+    "--error-format", "--json", "--color", "--diagnostic-width", "--remap-path-prefix", "--remap-path-scope", "--cap-lints",
+    "--codegen", "--out-dir", "--explain", "--target", "--jobs", "--jobs-frontend", "--jobs-backend", "--jobs-linker",
+    "--allow", "--warn", "--deny", "--forbid", "--force-warn", "--env-set",
 ];
+
+/// The short rustc options that take their value as the next argument
+/// (`-j 2`); an attached value (`-j2`) is split off by the flag's own length.
+const SHORT_WITH_VALUE: &[&str] = &["-C", "-Z", "-L", "-l", "-A", "-W", "-D", "-F", "-o", "-j"];
 
 impl<'a> Invocation<'a> {
     /// `None` when `args` is not a compilation the wrapper understands
@@ -428,15 +438,22 @@ impl<'a> Invocation<'a> {
         };
         let mut input = None;
         let mut incremental = false;
+        // getopts: `--` ends the options, every argument after it is a free one.
+        let mut positional_only = false;
         while let Some(a) = args.next() {
             if a.starts_with('@') || a == "-" {
                 return None;
             }
-            if !a.starts_with('-') {
+            if positional_only || !a.starts_with('-') {
                 if input.replace(a).is_some() {
                     return None;
                 }
                 inv.hashed.push(("input", a));
+                continue;
+            }
+            if a == "--" {
+                // Not an option and nothing rustc reads: it is not in the key.
+                positional_only = true;
                 continue;
             }
             let (flag, value) = if a.starts_with("--") {
@@ -449,7 +466,7 @@ impl<'a> Invocation<'a> {
                 let (f, rest) = a.split_at_checked(2)?;
                 if !rest.is_empty() {
                     (f, rest)
-                } else if matches!(f, "-C" | "-Z" | "-L" | "-l" | "-A" | "-W" | "-D" | "-F" | "-o") {
+                } else if SHORT_WITH_VALUE.contains(&f) {
                     (f, args.next()?)
                 } else {
                     (f, "")
@@ -2976,7 +2993,13 @@ const CARGO_LINTS: &str = "clippy::cargo lints read the whole workspace";
 
 fn command(compiler: &[String], args: &[String], extra: &[String], sdkroot: Option<&str>, bootstrap: bool) -> Command {
     let mut cmd = Command::new(&compiler[0]);
-    cmd.args(&compiler[1..]).args(args).args(extra);
+    cmd.args(&compiler[1..]);
+    // After `--` rustc reads only file names: what we add goes before it.
+    if let Some(end) = args.iter().position(|arg| arg == "--") {
+        cmd.args(&args[..end]).args(extra).args(&args[end..]);
+    } else {
+        cmd.args(args).args(extra);
+    }
     if bootstrap {
         debug_assert!(extra.iter().any(|a| a.starts_with("-Zcodegen-backend=")));
         cmd.env("RUSTC_BOOTSTRAP", "1");
@@ -5760,6 +5783,11 @@ pub fn run(args: &[String]) -> i32 {
     } else {
         rargs
     };
+    // A terminator inside a response file: what we add would land after it,
+    // where rustc reads only file names. Run rustc as it is.
+    if !std::ptr::eq(expanded, rargs) && expanded.iter().any(|a| a == "--") {
+        return exec_plain(compiler, rargs, &[], None, false);
+    }
     let Some(mut inv) = Invocation::parse(expanded.iter().map(String::as_str)) else {
         return exec_plain(compiler, rargs, &[], None, false);
     };
@@ -10305,6 +10333,121 @@ mod tests {
             let inv = parse_invocation(&cmd).expect(variant);
             assert_eq!(inv.extra_filename, "-abc", "{variant}");
             assert_eq!(inv.output_stem(), "foo-abc", "{variant}");
+        }
+    }
+
+    /// Every top-level rustc option that takes its value as the next argument
+    /// (`rustc_optgroups` in rustc_session's `config.rs`, rustc
+    /// 1.102.0-nightly 8eb778d04094d3af4b26580cab327e0413eb1e02), with a
+    /// sample value. Both spellings of an option are listed.
+    ///
+    /// `--print`, `--explain` and `-o` are not compilations: `parse` declines
+    /// them whatever their value, so only their presence in the tables is
+    /// checked.
+    const RUSTC_OPTIONS_WITH_VALUE: &[(&str, &str)] = &[
+        ("--cfg", "feature=\"x\""),
+        ("--check-cfg", "cfg(feature)"),
+        ("-L", "native=/x"),
+        ("-l", "foo"),
+        ("--crate-type", "lib"),
+        ("--crate-name", "w"),
+        ("--edition", "2021"),
+        ("--emit", "metadata"),
+        ("--print", "crate-name"),
+        ("-o", "out"),
+        ("--out-dir", "/tmp/out"),
+        ("--explain", "E0001"),
+        ("--target", "x86_64-unknown-linux-gnu"),
+        ("--allow", "warnings"),
+        ("-A", "warnings"),
+        ("--warn", "warnings"),
+        ("-W", "warnings"),
+        ("--force-warn", "warnings"),
+        ("--deny", "warnings"),
+        ("-D", "warnings"),
+        ("--forbid", "warnings"),
+        ("-F", "warnings"),
+        ("--cap-lints", "allow"),
+        ("--codegen", "opt-level=1"),
+        ("-C", "opt-level=1"),
+        ("--extern", "extra=/x/libextra.rlib"),
+        ("--sysroot", "/sysroot"),
+        ("-Z", "unstable-options"),
+        ("--error-format", "json"),
+        ("--json", "artifacts"),
+        ("--color", "always"),
+        ("--diagnostic-width", "80"),
+        ("--remap-path-prefix", "/a=/b"),
+        ("--remap-path-scope", "macro"),
+        ("--jobs", "2"),
+        ("-j", "2"),
+        ("--jobs-frontend", "2"),
+        ("--jobs-backend", "2"),
+        ("--jobs-linker", "2"),
+    ];
+
+    /// The rustc options that take no value (`rustc_optgroups` kinds `Flag`
+    /// and `FlagMulti` at the pinned commit), both spellings.
+    const RUSTC_FLAGS: &[&str] = &["-h", "--help", "-g", "-O", "--test", "-V", "--version", "-v", "--verbose"];
+
+    #[test]
+    fn the_terminator_makes_the_rest_file_names_like_rustc() {
+        let f = Fixture::new("terminator");
+        let input = "/reg/foo-1.2.3/src/lib.rs";
+        let without_input = f.cmdline().replace(input, "");
+        // getopts: after `--` every argument is free, so an option's spelling is
+        // a file name, and no option reads the value that follows it.
+        let spellings = RUSTC_OPTIONS_WITH_VALUE.iter().map(|&(flag, _)| flag).chain(RUSTC_FLAGS.iter().copied());
+        for flag in spellings {
+            let cmd = format!("{without_input} -- {flag}");
+            let inv = parse_invocation(&cmd).unwrap_or_else(|| panic!("`{flag}` after `--` is a file name"));
+            assert_eq!(inv.hashed.last(), Some(&("input", flag)), "`{flag}` after `--` is a file name");
+        }
+        for &(flag, value) in RUSTC_OPTIONS_WITH_VALUE {
+            assert!(parse_invocation(&format!("{without_input} -- {flag} {value}")).is_none(), "`{flag}` reads no value after `--`");
+        }
+        // An option after `--` is not read; without it, the same words are.
+        assert!(parse_invocation(&format!("{without_input} {input} -- -C opt-level=3")).is_none());
+        assert!(parse_invocation(&format!("{without_input} {input} -C opt-level=3")).is_some());
+        // The terminator is nothing rustc reads, so it is not in the key.
+        let cmd = f.cmdline();
+        let plain = parse_invocation(&cmd).unwrap();
+        let ended_cmd = format!("{cmd} --");
+        let ended = parse_invocation(&ended_cmd).unwrap();
+        assert_eq!(plain.hashed, ended.hashed);
+    }
+
+    #[test]
+    fn flags_added_to_a_terminated_command_line_go_before_the_terminator() {
+        let compiler = [String::from("rustc")];
+        let extra = ["-Zcodegen-backend=/plugin.dylib".to_string()];
+        let ran = |args: &[String]| -> Vec<String> {
+            command(&compiler, args, &extra, None, false).get_args().map(|a| a.to_string_lossy().into_owned()).collect()
+        };
+        assert_eq!(ran(&args("a.rs")), ["a.rs", "-Zcodegen-backend=/plugin.dylib"]);
+        assert_eq!(ran(&args("a.rs -- b.rs")), ["a.rs", "-Zcodegen-backend=/plugin.dylib", "--", "b.rs"]);
+    }
+
+    #[test]
+    fn every_rustc_option_with_a_separate_value_is_read_as_its_option() {
+        let f = Fixture::new("value-options");
+        let base = f.cmdline();
+        for &(flag, value) in RUSTC_OPTIONS_WITH_VALUE {
+            let known = if flag.starts_with("--") { LONG_WITH_VALUE.contains(&flag) } else { SHORT_WITH_VALUE.contains(&flag) };
+            assert!(known, "`{flag}` takes the next argument");
+            if matches!(flag, "--print" | "--explain" | "-o") {
+                continue;
+            }
+            // `parse` declines an `--out-dir` that is not absolute, and the
+            // table's sample is not one on Windows: use the fixture's.
+            let value = if flag == "--out-dir" { f.paths.out_dir.as_str() } else { value };
+            let cmd = format!("{base} {flag} {value}");
+            let inv = parse_invocation(&cmd).unwrap_or_else(|| panic!("`{flag} {value}` is a compilation"));
+            assert!(!inv.hashed.contains(&("input", value)), "`{flag}` reads `{value}` as its value, not as the input: {:?}", inv.hashed);
+            let attached = if flag.starts_with("--") { format!("{flag}={value}") } else { format!("{flag}{value}") };
+            let inline_cmd = format!("{base} {attached}");
+            let inline = parse_invocation(&inline_cmd).unwrap_or_else(|| panic!("`{attached}` is a compilation"));
+            assert_eq!(inv.hashed, inline.hashed, "`{flag} {value}` and `{attached}` name the same option");
         }
     }
 
