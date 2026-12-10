@@ -208,6 +208,7 @@ pub enum LoadOp {
     F32,
     F64,
     V128,
+    V256,
     Z32x2,
 }
 
@@ -219,6 +220,7 @@ impl LoadOp {
             LoadOp::U32 | LoadOp::S32Q | LoadOp::F32 => 4,
             LoadOp::Q64 | LoadOp::F64 | LoadOp::Z32x2 => 8,
             LoadOp::V128 => 16,
+            LoadOp::V256 => 32,
         }
     }
 }
@@ -233,6 +235,7 @@ pub enum StoreOp {
     F32,
     F64,
     V128,
+    V256,
 }
 
 /// Addressing modes.
@@ -269,6 +272,20 @@ impl SseOp {
     #[inline]
     pub fn opc(self) -> u32 {
         self.0 & 0xff_ffff
+    }
+    /// Decomposes an SSE opcode into `(VexMap, VexPp, opcode_byte)`.
+    #[inline]
+    pub const fn to_vex(self) -> Option<(crate::encode::VexMap, crate::encode::VexPp, u8)> {
+        use crate::encode::{VexMap, VexPp};
+        let pp = VexPp::from_pfx((self.0 >> 24) as u8);
+        let opc = self.0 & 0xff_ffff;
+        let map = match opc >> 8 {
+            0x0F => VexMap::Of,
+            0x0F38 => VexMap::Of38,
+            0x0F3A => VexMap::Of3a,
+            _ => return None,
+        };
+        Some((map, pp, (opc & 0xff) as u8))
     }
 }
 
@@ -485,6 +502,9 @@ pub struct CallInfo {
     pub vararg_xmm: Option<u8>,
     /// A direct target whose IR declaration rules out unwinding.
     pub nounwind: bool,
+    /// Call passes a `v256` argument in `ymm` or return produces a `v256` in
+    /// `ymm`, so `vzeroupper` must not precede this instruction.
+    pub keeps_ymm: bool,
 }
 
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
@@ -582,6 +602,16 @@ pub enum MInst {
     FConst { sz: FSz, rd: Reg, bits: u64 },
     /// 128-bit constant (literal pool; `xorps` / `pcmpeqd` for 0 / all ones).
     VConst { rd: Reg, bits: [u64; 2] },
+    /// 256-bit constant (32-byte literal pool; `vxorps` / `vpcmpeqd` for 0 / all ones).
+    VConst256 { rd: Reg, bits: [u64; 4] },
+    /// 256-bit concatenation `rd = (hi << 128) | lo` (`vinserti128`/`vinsertf128 ..., 1`).
+    VConcat { rd: Reg, lo: Reg, hi: Reg },
+    /// High 128-bit half `rd = rn[255:128]` (`vextracti128`/`vextractf128 ..., 1`).
+    VHalfHi { rd: Reg, rn: Reg },
+    /// 256-bit non-destructive VEX 3-operand op: `rd = op(rn, rm)` (`L=1`).
+    VexAlu256 { op: SseOp, rd: Reg, rn: Reg, rm: Reg },
+    /// 256-bit non-destructive VEX 2-operand op: `rd = op(rn)` (`L=1`).
+    VexUn256 { op: SseOp, rd: Reg, rn: Reg },
     /// Destructive SSE op: rd = rn op rm.
     VAlu { op: SseOp, comm: bool, rd: Reg, rn: Reg, rm: Reg },
     /// Destructive SSE op with an immediate: rd = op(rn, rm, imm).
@@ -733,16 +763,22 @@ impl MInst {
             | MInst::Setcc { rd, .. }
             | MInst::FConst { rd, .. }
             | MInst::VConst { rd, .. }
+            | MInst::VConst256 { rd, .. }
             | MInst::LoadSymbol { rd, .. }
             | MInst::LoadFs { rd, .. }
             | MInst::TlsLoad { rd, .. }
             | MInst::SymbolAddr { rd, .. }
             | MInst::TlsExec { rd, .. }
             | MInst::StackAddr { rd, .. } => v(rd, Def),
-            MInst::Alu { rd, rn, rm, .. } | MInst::Bmi { rd, rn, rm, .. } | MInst::Crc32 { rd, rn, rm, .. } | MInst::Cmov { rd, rn, rm, .. } | MInst::FCmov { rd, rn, rm, .. } | MInst::VAlu { rd, rn, rm, .. } | MInst::VAluImm { rd, rn, rm, .. } | MInst::VInsr { rd, rn, rm, .. } => {
+            MInst::Alu { rd, rn, rm, .. } | MInst::Bmi { rd, rn, rm, .. } | MInst::Crc32 { rd, rn, rm, .. } | MInst::Cmov { rd, rn, rm, .. } | MInst::FCmov { rd, rn, rm, .. } | MInst::VAlu { rd, rn, rm, .. } | MInst::VAluImm { rd, rn, rm, .. } | MInst::VInsr { rd, rn, rm, .. } | MInst::VexAlu256 { rd, rn, rm, .. } => {
                 v(rd, Def);
                 v(rn, Use);
                 v(rm, Use)
+            }
+            MInst::VConcat { rd, lo, hi } => {
+                v(rd, Def);
+                v(lo, Use);
+                v(hi, Use)
             }
             MInst::Sha256Rnds2 { rd, rn, rm } => {
                 v(rd, Def);
@@ -757,6 +793,8 @@ impl MInst {
             | MInst::Bit { rd, rn, .. }
             | MInst::FMov { rd, rn }
             | MInst::VMov { rd, rn }
+            | MInst::VHalfHi { rd, rn }
+            | MInst::VexUn256 { rd, rn, .. }
             | MInst::VAluPool { rd, rn, .. }
             | MInst::VUn { rd, rn, .. }
             | MInst::VUnImm { rd, rn, .. }
@@ -1008,6 +1046,11 @@ impl MInst {
                 | MInst::VMov { .. }
                 | MInst::FConst { .. }
                 | MInst::VConst { .. }
+                | MInst::VConst256 { .. }
+                | MInst::VConcat { .. }
+                | MInst::VHalfHi { .. }
+                | MInst::VexAlu256 { .. }
+                | MInst::VexUn256 { .. }
                 | MInst::SymbolAddr { .. }
                 | MInst::TlsExec { initial: false, .. }
                 | MInst::StackAddr { .. }

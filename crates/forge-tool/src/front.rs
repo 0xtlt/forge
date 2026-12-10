@@ -4960,6 +4960,10 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, install_bins: bool) -> CargoRun
 
 fn finish(status: std::io::Result<std::process::ExitStatus>) -> i32 {
     match status {
+        // Killed by a signal: 128 + its number, as cargo and the shells say.
+        #[cfg(unix)]
+        Ok(s) => s.code().unwrap_or_else(|| 128 + std::os::unix::process::ExitStatusExt::signal(&s).unwrap_or(1)),
+        #[cfg(not(unix))]
         Ok(s) => s.code().unwrap_or(1),
         Err(e) => {
             eprintln!("forge: cannot run cargo: {e}");
@@ -5423,7 +5427,17 @@ pub fn store_cmd(args: &[String]) -> i32 {
             let st = store.status();
             println!("store            {} ({})", root.display(), resolved.source.label());
             println!("compiled units   {} ({} of manifests)", st.units, human(st.manifest_bytes));
-            println!("files            {} ({})", st.blobs, human(st.blob_bytes));
+            if st.compressed_blobs > 0 {
+                println!(
+                    "files            {} ({}; {} compressed, {})",
+                    st.blobs,
+                    human(st.blob_bytes),
+                    st.compressed_blobs,
+                    human(st.compressed_blob_bytes),
+                );
+            } else {
+                println!("files            {} ({})", st.blobs, human(st.blob_bytes));
+            }
             if st.quarantine_bytes > 0 {
                 println!("quarantined      {} (failed verification; collected with units as old)", human(st.quarantine_bytes));
             }
@@ -5543,14 +5557,27 @@ pub fn store_cmd(args: &[String]) -> i32 {
                     return 1;
                 }
             };
-            println!(
-                "removed {} units and {} files ({}); {} units left ({})",
-                r.units_removed,
-                r.blobs_removed,
-                human(r.bytes_freed),
-                r.units_kept,
-                human(r.bytes_left)
-            );
+            if r.blobs_compressed > 0 {
+                println!(
+                    "removed {} units and {} files ({}); compressed {} cold files ({} saved); {} units left ({})",
+                    r.units_removed,
+                    r.blobs_removed,
+                    human(r.bytes_freed),
+                    r.blobs_compressed,
+                    human(r.bytes_compressed_saved),
+                    r.units_kept,
+                    human(r.bytes_left)
+                );
+            } else {
+                println!(
+                    "removed {} units and {} files ({}); {} units left ({})",
+                    r.units_removed,
+                    r.blobs_removed,
+                    human(r.bytes_freed),
+                    r.units_kept,
+                    human(r.bytes_left)
+                );
+            }
             #[cfg(unix)]
             {
                 let native = crate::native_objects::default_root();
@@ -5561,7 +5588,19 @@ pub fn store_cmd(args: &[String]) -> i32 {
                         return 1;
                     }
                 };
-                println!("removed {} C/C++ objects ({}); {} left ({})", r.units_removed, human(r.bytes_freed), r.units_kept, human(r.bytes_left));
+                if r.blobs_compressed > 0 {
+                    println!(
+                        "removed {} C/C++ objects ({}); compressed {} cold ({} saved); {} left ({})",
+                        r.units_removed,
+                        human(r.bytes_freed),
+                        r.blobs_compressed,
+                        human(r.bytes_compressed_saved),
+                        r.units_kept,
+                        human(r.bytes_left)
+                    );
+                } else {
+                    println!("removed {} C/C++ objects ({}); {} left ({})", r.units_removed, human(r.bytes_freed), r.units_kept, human(r.bytes_left));
+                }
             }
         }
         Some("verify") => {

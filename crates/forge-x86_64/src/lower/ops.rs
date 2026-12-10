@@ -244,10 +244,9 @@ impl<'a> Lower<'a> {
             | InstData::VSelect { .. }
             | InstData::Shuffle { .. }
             | InstData::VReduce { .. }
-            | InstData::VBitmask { .. } => self.lower_vector(inst)?,
-            InstData::VConcat { .. } | InstData::VHalf { .. } => {
-                return Err(CodegenError::Unsupported("256-bit vector instructions are not yet supported on x86-64".into()));
-            }
+            | InstData::VBitmask { .. }
+            | InstData::VConcat { .. }
+            | InstData::VHalf { .. } => self.lower_vector(inst)?,
             InstData::Jump { .. }
             | InstData::Invoke { .. }
             | InstData::Brif { .. }
@@ -778,7 +777,7 @@ impl<'a> Lower<'a> {
             }
             return Ok(());
         }
-        if aty == Type::V128 || ty == Type::V128 {
+        if aty.is_vector() || ty.is_vector() {
             return unsupported(format!("{} from {aty} to {ty}", op.name()));
         }
         let rd = self.vreg(res);
@@ -1093,8 +1092,8 @@ impl<'a> Lower<'a> {
             self.emit(MInst::VInsr { size: 3, rd, rn: t, rm: hi, lane: 1 });
             return Ok(());
         }
-        if ty == Type::V128 {
-            return unsupported(format!("{} on v128", op.name()));
+        if ty.is_vector() {
+            return unsupported(format!("{} on {ty}", op.name()));
         }
         let bits = ty.bits();
         let sz = op_sz(ty);
@@ -1821,8 +1820,8 @@ impl<'a> Lower<'a> {
     fn lower_select(&mut self, inst: Inst, cond: Value, a: Value, b: Value) -> R<()> {
         let f = self.f;
         let ty = self.ty(a);
-        if ty == Type::V128 {
-            return unsupported("select on v128");
+        if ty.is_vector() {
+            return unsupported(format!("select on {ty}"));
         }
         let rd = self.vreg(f.first_result(inst));
         if f.resolve(a) == f.resolve(b) {
@@ -1954,6 +1953,19 @@ impl<'a> Lower<'a> {
                 me.emit(MInst::Lea { sz: Sz::Q, rd: ptr, mem });
                 return ptr;
             }
+            if win64 && ty == Type::V256 {
+                // Win64 frames keep 16-byte stack alignment; allocate 48 bytes
+                // and round `(slot + 16) & -32` for a 32-byte-aligned by-ref
+                // temporary without realigning the frame.
+                let slot = me.scratch_slot(48, 16);
+                let base = me.new_int();
+                me.emit(MInst::StackAddr { rd: base, slot, off: 16 });
+                let ptr = me.new_int();
+                me.emit(MInst::AluImm { op: AluOp::And, sz: Sz::Q, flags: false, rd: ptr, rn: base, imm: -32 });
+                let value = me.reg(a);
+                me.emit(MInst::Store { op: StoreOp::V256, rs: value, mem: AMode::Base { base: ptr, disp: 0 } });
+                return ptr;
+            }
             if ty.is_int() && ty.bits() < 32 && ext != ArgExt::None { me.ext32(a, ext == ArgExt::Sext) } else { me.reg(a) }
         };
         // Stack arguments (8-byte slots; integers are stored whole).
@@ -1982,7 +1994,7 @@ impl<'a> Lower<'a> {
                     continue;
                 }
                 let rs = arg_reg(self, a, k);
-                let op = if ty.is_int() || (win64 && ty == Type::V128) { StoreOp::Q64 } else { store_op(ty) };
+                let op = if ty.is_int() || (win64 && ty.is_vector()) { StoreOp::Q64 } else { store_op(ty) };
                 self.emit(MInst::Store { op, rs, mem });
             }
         }
@@ -2000,7 +2012,7 @@ impl<'a> Lower<'a> {
                 moves.push((rr(gp), bits, Type::I64));
                 uses.insert(gp);
             }
-            let carrier = if win64 && ty == Type::V128 { Type::PTR } else { ty };
+            let carrier = if win64 && ty.is_vector() { Type::PTR } else { ty };
             moves.push((Reg::preg(p), r, carrier));
             uses.insert(p);
         }
@@ -2016,8 +2028,12 @@ impl<'a> Lower<'a> {
         for &p in &rets {
             defs.insert(p);
         }
+        let keeps_ymm = !win64 && locs.iter().any(|&(loc, a, _)| matches!(loc, ArgLoc::Reg(_)) && self.ty(a) == Type::V256);
+        if sig.returns.iter().any(|r| r.ty == Type::V256) {
+            self.c.has_v256_call_ret = true;
+        }
         if tail {
-            let info = self.add_info(CallInfo { uses, ..Default::default() });
+            let info = self.add_info(CallInfo { uses, keeps_ymm, ..Default::default() });
             match (target, callee) {
                 (Ok(t), _) => self.emit(MInst::TailCall { target: t, info }),
                 (Err(_), Some(rn)) => self.emit(MInst::TailCallInd { rn, info }),
@@ -2037,6 +2053,7 @@ impl<'a> Lower<'a> {
             clobbers: call_clobbers(win64 && !unwinder_is_sysv),
             vararg_xmm,
             nounwind,
+            keeps_ymm,
         });
         match (target, callee) {
             (Ok(RelocTarget::Func(id)), _) if self.decls.func(id).name.starts_with(crate::X86_INTRINSIC_PREFIX) => {

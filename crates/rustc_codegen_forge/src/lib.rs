@@ -1892,4 +1892,695 @@ fn main() {}
         let run = std::process::Command::new(&strip_bin).output().unwrap();
         assert!(run.status.success(), "strip run failed:\n{}", String::from_utf8_lossy(&run.stderr));
     }
+
+    #[cfg(forge_rustc_1_102)]
+    #[test]
+    fn nightly_sub_8byte_simd_gather_and_e0511_parity() {
+        let Some(plugin) = find_plugin_for_tests() else {
+            return;
+        };
+        let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+        if !rustc_is_nightly(&rustc) {
+            return;
+        }
+        let dir = test_temp_dir("simd-sub8-e0511");
+
+        // 1. Sub-8-byte SIMD vectors (1-, 2-, and 4-byte, including 3-lane padded
+        //    vectors and 4-byte masks in `simd_gather`/`simd_scatter`) across ABI
+        //    boundaries at -O0 and -O2.
+        let simd_rs = dir.0.join("sub8_simd.rs");
+        let simd_bin = exe_path(&dir.0, "sub8_simd");
+        std::fs::write(
+            &simd_rs,
+            r#"
+#![feature(repr_simd, core_intrinsics)]
+use std::intrinsics::simd::*;
+
+#[repr(simd)]
+#[derive(Copy, Clone)]
+struct U8x1([u8; 1]);
+
+#[repr(simd)]
+#[derive(Copy, Clone)]
+struct U8x2([u8; 2]);
+
+#[repr(simd)]
+#[derive(Copy, Clone)]
+struct I8x3([i8; 3]);
+
+#[repr(simd)]
+#[derive(Copy, Clone)]
+struct I16x3([i16; 3]);
+
+#[repr(simd)]
+#[derive(Copy, Clone)]
+struct I8x4([i8; 4]);
+
+#[repr(simd)]
+#[derive(Copy, Clone)]
+struct U16x2([u16; 2]);
+
+#[repr(simd)]
+#[derive(Copy, Clone)]
+struct U32x1([u32; 1]);
+
+#[repr(simd)]
+#[derive(Copy, Clone)]
+struct Usize4([usize; 4]);
+
+#[repr(simd)]
+#[derive(Copy, Clone)]
+struct Ptr4([*const usize; 4]);
+
+#[repr(simd)]
+#[derive(Copy, Clone)]
+struct MutPtr4([*mut usize; 4]);
+
+#[repr(simd)]
+#[derive(Copy, Clone)]
+struct Idx2([u32; 2]);
+
+#[repr(simd)]
+#[derive(Copy, Clone)]
+struct Idx4([u32; 4]);
+
+#[inline(never)]
+unsafe fn roundtrip_1(a: U8x1) -> U8x1 {
+    simd_add(a, simd_splat(7u8))
+}
+
+#[inline(never)]
+unsafe fn roundtrip_2(a: U8x2, b: U8x2) -> U8x2 {
+    const IDX: Idx2 = Idx2([0, 3]);
+    simd_shuffle(a, b, IDX)
+}
+
+#[inline(never)]
+unsafe fn roundtrip_4(mask: I8x4, a: I8x4, b: I8x4) -> I8x4 {
+    let sel = simd_select(mask, a, b);
+    const IDX: Idx4 = Idx4([3, 2, 1, 0]);
+    simd_shuffle(sel, b, IDX)
+}
+
+fn main() {
+    unsafe {
+        let r1: [u8; 1] = std::mem::transmute(roundtrip_1(U8x1([35])));
+        assert_eq!(r1, [42]);
+
+        let r2: [u8; 2] = std::mem::transmute(roundtrip_2(U8x2([10, 11]), U8x2([12, 13])));
+        assert_eq!(r2, [10, 13]);
+
+        let c3: I16x3 = simd_cast(I8x3([10, -3, -9]));
+        let c3_lanes = [
+            simd_extract::<_, i16>(c3, 0),
+            simd_extract::<_, i16>(c3, 1),
+            simd_extract::<_, i16>(c3, 2),
+        ];
+        assert_eq!(c3_lanes, [10, -3, -9]);
+
+        let mask = I8x4([-1, 0, -1, 0]);
+        let r4 = roundtrip_4(mask, I8x4([1, 2, 3, 4]), I8x4([10, 20, 30, 40]));
+        let r4_arr: [i8; 4] = std::mem::transmute(r4);
+        assert_eq!(r4_arr, [40, 3, 20, 1]);
+        assert_eq!(simd_reduce_min::<_, i8>(r4), 1);
+        assert_eq!(simd_reduce_max::<_, i8>(r4), 40);
+
+        let sp1: U32x1 = simd_splat(123u32);
+        let sp1_c: U32x1 = const { simd_splat(123u32) };
+        assert_eq!(simd_extract::<_, u32>(sp1, 0), simd_extract::<_, u32>(sp1_c, 0));
+
+        let sw: [u16; 2] = std::mem::transmute(simd_bswap(U16x2([0x1234, 0xabcd])));
+        assert_eq!(sw, [0x3412, 0xcdab]);
+
+        // simd_gather / simd_scatter with 4-byte mask (`I8x4`) and usize lanes.
+        let src: [usize; 4] = [10, 11, 12, 13];
+        let ptrs = Ptr4(std::array::from_fn(|i| src.as_ptr().add(i)));
+        let def = Usize4([90, 91, 92, 93]);
+        let g: [usize; 4] = std::mem::transmute(simd_gather(def, ptrs, mask));
+        assert_eq!(g, [10, 91, 12, 93]);
+
+        let mut dst: [usize; 4] = [0; 4];
+        let mptrs = MutPtr4(std::array::from_fn(|i| dst.as_mut_ptr().add(i)));
+        simd_scatter(Usize4([100, 101, 102, 103]), mptrs, mask);
+        assert_eq!(dst, [100, 0, 102, 0]);
+    }
+}
+"#,
+        )
+        .unwrap();
+        for opt in ["0", "2"] {
+            let out = std::process::Command::new(&rustc)
+                .arg(format!("-Zcodegen-backend={}", plugin.display()))
+                .arg(format!("-Copt-level={opt}"))
+                .arg("-Cprefer-dynamic=no")
+                .arg(&simd_rs)
+                .arg("-o")
+                .arg(&simd_bin)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "sub8_simd -O{opt} compile failed:\n{}", String::from_utf8_lossy(&out.stderr));
+            let run = std::process::Command::new(&simd_bin).output().unwrap();
+            assert!(run.status.success(), "sub8_simd -O{opt} run failed:\n{}", String::from_utf8_lossy(&run.stderr));
+        }
+
+        // 2. Atomic RMW mismatched rhs, atomic_{max,min,umax,umin} signedness, and
+        //    float simd_reduce_{min,max} all emit E0511 cleanly.
+        let bad_rs = dir.0.join("bad_e0511_parity.rs");
+        std::fs::write(
+            &bad_rs,
+            r#"
+#![feature(repr_simd, core_intrinsics)]
+#![allow(warnings)]
+#![crate_type = "rlib"]
+use std::intrinsics::{self, AtomicOrdering::Relaxed};
+use std::intrinsics::simd::{simd_reduce_max, simd_reduce_min};
+
+#[repr(simd)]
+#[derive(Copy, Clone)]
+pub struct F32x4(pub [f32; 4]);
+
+pub unsafe fn check_e0511_parity(
+    u: *mut u32,
+    i: *mut i32,
+    p: *mut *mut u8,
+    f: F32x4,
+) {
+    let _ = intrinsics::atomic_xadd::<u32, u8, { Relaxed }>(u, 1);
+    let _ = intrinsics::atomic_xsub::<*mut u8, u32, { Relaxed }>(p, 1);
+    let _ = intrinsics::atomic_and::<u32, u16, { Relaxed }>(u, 1);
+    let _ = intrinsics::atomic_nand::<*mut u8, isize, { Relaxed }>(p, 1);
+    let _ = intrinsics::atomic_or::<u32, i32, { Relaxed }>(u, 1);
+    let _ = intrinsics::atomic_xor::<*mut u8, *mut u8, { Relaxed }>(p, core::ptr::null_mut());
+    let _ = intrinsics::atomic_max::<u32, { Relaxed }>(u, 1);
+    let _ = intrinsics::atomic_min::<*mut u8, { Relaxed }>(p, core::ptr::null_mut());
+    let _ = intrinsics::atomic_umax::<i32, { Relaxed }>(i, 1);
+    let _ = intrinsics::atomic_umin::<*mut u8, { Relaxed }>(p, core::ptr::null_mut());
+    let _: f32 = simd_reduce_min(f);
+    let _: f32 = simd_reduce_max(f);
+}
+"#,
+        )
+        .unwrap();
+        let out = std::process::Command::new(&rustc)
+            .arg(format!("-Zcodegen-backend={}", plugin.display()))
+            .arg(&bad_rs)
+            .arg("-o")
+            .arg(dir.0.join("libbad_e0511_parity.rlib"))
+            .output()
+            .unwrap();
+        assert!(!out.status.success(), "expected E0511 errors");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let e0511_count = stderr.matches("error[E0511]").count();
+        assert_eq!(e0511_count, 12, "expected 12 E0511 diagnostics, got {e0511_count}:\n{stderr}");
+        assert!(
+            !stderr.contains("panicked at")
+                && !stderr.contains("internal compiler error")
+                && !stderr.contains("bitcast between differently sized types")
+                && !stderr.contains("verifier error"),
+            "{stderr}"
+        );
+
+        // 3. `simd_rem` on `f128` lanes fails cleanly with a span_fatal instead of
+        //    falling through to integer `Urem` on `V128`.
+        let f128_rs = dir.0.join("bad_f128_rem.rs");
+        std::fs::write(
+            &f128_rs,
+            r#"
+#![feature(repr_simd, core_intrinsics, f128)]
+#![allow(warnings)]
+#![crate_type = "rlib"]
+use std::intrinsics::simd::simd_rem;
+
+#[repr(simd)]
+#[derive(Copy, Clone)]
+pub struct F128x2(pub [f128; 2]);
+
+pub unsafe fn rem_f128(a: F128x2, b: F128x2) -> F128x2 {
+    simd_rem(a, b)
+}
+"#,
+        )
+        .unwrap();
+        let out = std::process::Command::new(&rustc)
+            .arg(format!("-Zcodegen-backend={}", plugin.display()))
+            .arg(&f128_rs)
+            .arg("-o")
+            .arg(dir.0.join("libbad_f128_rem.rlib"))
+            .output()
+            .unwrap();
+        assert!(!out.status.success(), "expected clean error for f128 simd_rem");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains("simd_rem on f128 lanes is not supported"), "{stderr}");
+        assert!(
+            !stderr.contains("panicked at")
+                && !stderr.contains("internal compiler error")
+                && !stderr.contains("verifier error"),
+            "{stderr}"
+        );
+
+        // 4. Invalid SIMD local layouts preserve the local declaration span.
+        let zero_rs = dir.0.join("zero_simd.rs");
+        std::fs::write(
+            &zero_rs,
+            r#"
+#![feature(repr_simd)]
+#![allow(warnings)]
+#[repr(simd)]
+struct Simd<T, const N: usize>([T; N]);
+fn main() {
+    let _empty = Simd([1.0_f64; 0]);
+}
+"#,
+        )
+        .unwrap();
+        let out = std::process::Command::new(&rustc)
+            .arg(format!("-Zcodegen-backend={}", plugin.display()))
+            .arg("-Cprefer-dynamic=no")
+            .arg(&zero_rs)
+            .arg("-o")
+            .arg(exe_path(&dir.0, "zero_simd"))
+            .output()
+            .unwrap();
+        assert!(!out.status.success(), "expected zero-length SIMD layout error");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains("has zero elements"), "{stderr}");
+        assert!(stderr.contains("zero_simd.rs:7:9"), "expected local span in error:\n{stderr}");
+    }
+
+    #[cfg(forge_rustc_1_102)]
+    #[test]
+    fn nightly_sub_8byte_simd_cross_backend_abi() {
+        let Some(plugin) = find_plugin_for_tests() else {
+            return;
+        };
+        let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+        if !rustc_is_nightly(&rustc) {
+            return;
+        }
+        let dir = test_temp_dir("simd-sub8-cross-abi");
+        let lib_rs = dir.0.join("simd_abi_lib.rs");
+        let bin_rs = dir.0.join("simd_abi_bin.rs");
+
+        std::fs::write(
+            &lib_rs,
+            r#"
+#![crate_type = "rlib"]
+#![feature(repr_simd, core_intrinsics, simd_ffi, f16)]
+#![allow(warnings)]
+
+use std::intrinsics::simd::simd_add;
+use std::mem::transmute;
+
+#[repr(simd)] #[derive(Copy, Clone)] pub struct U8x1(pub [u8; 1]);
+#[repr(simd)] #[derive(Copy, Clone)] pub struct U8x2(pub [u8; 2]);
+#[repr(simd)] #[derive(Copy, Clone)] pub struct I8x3(pub [i8; 3]);
+#[repr(simd)] #[derive(Copy, Clone)] pub struct I8x4(pub [i8; 4]);
+#[repr(simd)] #[derive(Copy, Clone)] pub struct U16x1(pub [u16; 1]);
+#[repr(simd)] #[derive(Copy, Clone)] pub struct U16x2(pub [u16; 2]);
+#[repr(simd)] #[derive(Copy, Clone)] pub struct I32x1(pub [i32; 1]);
+#[repr(simd)] #[derive(Copy, Clone)] pub struct F32x1(pub [f32; 1]);
+#[repr(simd)] #[derive(Copy, Clone)] pub struct F16x1(pub [f16; 1]);
+#[repr(simd)] #[derive(Copy, Clone)] pub struct F16x2(pub [f16; 2]);
+#[repr(transparent)] #[derive(Copy, Clone)] pub struct WrapI8x4(pub I8x4);
+#[repr(transparent)] #[derive(Copy, Clone)] pub struct WrapI8x3(pub I8x3);
+
+#[inline(never)] pub fn rust_u8x1(a: U8x1, b: U8x1) -> U8x1 { unsafe { simd_add(a, b) } }
+#[inline(never)] pub fn rust_u8x2(a: U8x2, b: U8x2) -> U8x2 { unsafe { simd_add(a, b) } }
+#[inline(never)] pub fn rust_i8x3(a: I8x3, b: I8x3) -> I8x3 { unsafe { simd_add(a, b) } }
+#[inline(never)] pub fn rust_i8x4(a: I8x4, b: I8x4) -> I8x4 { unsafe { simd_add(a, b) } }
+#[inline(never)] pub fn rust_u16x1(a: U16x1, b: U16x1) -> U16x1 { unsafe { simd_add(a, b) } }
+#[inline(never)] pub fn rust_u16x2(a: U16x2, b: U16x2) -> U16x2 { unsafe { simd_add(a, b) } }
+#[inline(never)] pub fn rust_i32x1(a: I32x1, b: I32x1) -> I32x1 { unsafe { simd_add(a, b) } }
+#[inline(never)] pub fn rust_f32x1(a: F32x1, b: F32x1) -> F32x1 { unsafe { simd_add(a, b) } }
+#[inline(never)] pub fn rust_f16x1(a: F16x1, b: F16x1) -> F16x1 {
+    let x: [u16; 1] = unsafe { transmute(a) };
+    let y: [u16; 1] = unsafe { transmute(b) };
+    unsafe { transmute([x[0] ^ y[0]]) }
+}
+#[inline(never)] pub fn rust_f16x2(a: F16x2, b: F16x2) -> F16x2 {
+    let x: [u16; 2] = unsafe { transmute(a) };
+    let y: [u16; 2] = unsafe { transmute(b) };
+    unsafe { transmute([x[0] ^ y[0], x[1] ^ y[1]]) }
+}
+#[inline(never)] pub fn rust_wrap(a: WrapI8x4, b: WrapI8x3) -> (WrapI8x4, WrapI8x3) {
+    (
+        WrapI8x4(unsafe { simd_add(a.0, I8x4([1, 2, 3, 4])) }),
+        WrapI8x3(unsafe { simd_add(b.0, I8x3([5, 6, 7])) }),
+    )
+}
+#[inline(never)] pub fn rust_i8x3_with_ref(a: I8x3, r: &[u64; 2], out: &mut [i8; 3]) -> u64 {
+    let raw: [i8; 4] = unsafe { transmute(a) };
+    *out = [raw[0].wrapping_add(1), raw[1].wrapping_add(2), raw[2].wrapping_add(3)];
+    r[0] + r[1]
+}
+
+#[inline(never)] pub extern "C" fn c_u8x1(a: U8x1, b: U8x1) -> U8x1 { unsafe { simd_add(a, b) } }
+#[inline(never)] pub extern "C" fn c_u8x2(a: U8x2, b: U8x2) -> U8x2 { unsafe { simd_add(a, b) } }
+#[inline(never)] pub extern "C" fn c_i8x3(a: I8x3, b: I8x3) -> I8x3 { unsafe { simd_add(a, b) } }
+#[inline(never)] pub extern "C" fn c_i8x4(a: I8x4, b: I8x4) -> I8x4 { unsafe { simd_add(a, b) } }
+#[inline(never)] pub extern "C" fn c_u16x1(a: U16x1, b: U16x1) -> U16x1 { unsafe { simd_add(a, b) } }
+#[inline(never)] pub extern "C" fn c_u16x2(a: U16x2, b: U16x2) -> U16x2 { unsafe { simd_add(a, b) } }
+#[inline(never)] pub extern "C" fn c_i32x1(a: I32x1, b: I32x1) -> I32x1 { unsafe { simd_add(a, b) } }
+#[inline(never)] pub extern "C" fn c_f32x1(a: F32x1, b: F32x1) -> F32x1 { unsafe { simd_add(a, b) } }
+#[inline(never)] pub extern "C" fn c_f16x1(a: F16x1, b: F16x1) -> F16x1 { rust_f16x1(a, b) }
+#[inline(never)] pub extern "C" fn c_f16x2(a: F16x2, b: F16x2) -> F16x2 { rust_f16x2(a, b) }
+
+#[inline(never)] pub fn stack_u8x1(
+    a0: U8x1, _a1: U8x1, _a2: U8x1, _a3: U8x1, _a4: U8x1, _a5: U8x1, _a6: U8x1, a7: U8x1, s0: U8x1, s1: U8x1,
+) -> U8x1 { unsafe { simd_add(simd_add(simd_add(a0, a7), s0), s1) } }
+#[inline(never)] pub fn stack_u8x2(
+    a0: U8x2, _a1: U8x2, _a2: U8x2, _a3: U8x2, _a4: U8x2, _a5: U8x2, _a6: U8x2, a7: U8x2, s0: U8x2, s1: U8x2,
+) -> U8x2 { unsafe { simd_add(simd_add(simd_add(a0, a7), s0), s1) } }
+#[inline(never)] pub fn stack_i8x3(
+    a0: I8x3, _a1: I8x3, a2: I8x3, s0: I8x3, s1: I8x3,
+) -> I8x3 { unsafe { simd_add(simd_add(simd_add(a0, a2), s0), s1) } }
+#[inline(never)] pub fn stack_i8x4(
+    a0: I8x4, _a1: I8x4, _a2: I8x4, _a3: I8x4, _a4: I8x4, _a5: I8x4, _a6: I8x4, a7: I8x4, s0: I8x4, s1: I8x4,
+) -> I8x4 { unsafe { simd_add(simd_add(simd_add(a0, a7), s0), s1) } }
+#[inline(never)] pub fn stack_u16x1(
+    a0: U16x1, _a1: U16x1, _a2: U16x1, _a3: U16x1, _a4: U16x1, _a5: U16x1, _a6: U16x1, a7: U16x1, s0: U16x1, s1: U16x1,
+) -> U16x1 { unsafe { simd_add(simd_add(simd_add(a0, a7), s0), s1) } }
+#[inline(never)] pub fn stack_u16x2(
+    a0: U16x2, _a1: U16x2, _a2: U16x2, _a3: U16x2, _a4: U16x2, _a5: U16x2, _a6: U16x2, a7: U16x2, s0: U16x2, s1: U16x2,
+) -> U16x2 { unsafe { simd_add(simd_add(simd_add(a0, a7), s0), s1) } }
+#[inline(never)] pub fn stack_i32x1(
+    a0: I32x1, _a1: I32x1, _a2: I32x1, _a3: I32x1, _a4: I32x1, _a5: I32x1, _a6: I32x1, a7: I32x1, s0: I32x1, s1: I32x1,
+) -> I32x1 { unsafe { simd_add(simd_add(simd_add(a0, a7), s0), s1) } }
+#[inline(never)] pub fn stack_f32x1(
+    a0: F32x1, _a1: F32x1, _a2: F32x1, _a3: F32x1, _a4: F32x1, _a5: F32x1, _a6: F32x1, a7: F32x1, s0: F32x1, s1: F32x1,
+) -> F32x1 { unsafe { simd_add(simd_add(simd_add(a0, a7), s0), s1) } }
+#[inline(never)] pub fn stack_f16x1(
+    a0: F16x1, _a1: F16x1, _a2: F16x1, _a3: F16x1, _a4: F16x1, _a5: F16x1, _a6: F16x1, a7: F16x1, s0: F16x1, s1: F16x1,
+) -> F16x1 { rust_f16x1(rust_f16x1(rust_f16x1(a0, a7), s0), s1) }
+#[inline(never)] pub fn stack_f16x2(
+    a0: F16x2, _a1: F16x2, _a2: F16x2, _a3: F16x2, _a4: F16x2, _a5: F16x2, _a6: F16x2, a7: F16x2, s0: F16x2, s1: F16x2,
+) -> F16x2 { rust_f16x2(rust_f16x2(rust_f16x2(a0, a7), s0), s1) }
+
+#[inline(never)] pub extern "C" fn mixed_stack(
+    _g0: u64, _g1: u64, _g2: u64, _g3: u64, _g4: u64, _g5: u64, _g6: u64, _g7: u64,
+    _v0: F32x1, _v1: F32x1, _v2: F32x1, _v3: F32x1, _v4: F32x1, _v5: F32x1, _v6: F32x1, _v7: F32x1,
+    tag0: u8, s_u8x1: U8x1, tag1: u8, s_f16x1: F16x1, tag2: u8, s_i8x4: I8x4, tag3: u8, s_u8x2: U8x2,
+) -> u64 {
+    let b1: [u8; 1] = unsafe { transmute(s_u8x1) };
+    let h1: [u16; 1] = unsafe { transmute(s_f16x1) };
+    let b4: [u8; 4] = unsafe { transmute(s_i8x4) };
+    let b2: [u8; 2] = unsafe { transmute(s_u8x2) };
+    (tag0 as u64)
+        + ((b1[0] as u64) << 8)
+        + ((tag1 as u64) << 16)
+        + ((h1[0] as u64) << 24)
+        + ((tag2 as u64) << 40)
+        + ((b4[0] as u64 + b4[1] as u64 + b4[2] as u64 + b4[3] as u64) << 48)
+        + ((tag3 as u64 + b2[0] as u64 + b2[1] as u64) << 56)
+}
+
+#[inline(never)] pub fn invoke_rust_cb(
+    cb_u8x2: fn(U8x2, U8x2) -> U8x2,
+    cb_i8x3: fn(I8x3, I8x3) -> I8x3,
+    cb_i8x4: fn(I8x4, I8x4) -> I8x4,
+    cb_u16x2: fn(U16x2, U16x2) -> U16x2,
+    cb_f32x1: fn(F32x1, F32x1) -> F32x1,
+    cb_f16x1: fn(F16x1, F16x1) -> F16x1,
+    cb_f16x2: fn(F16x2, F16x2) -> F16x2,
+    a2: U8x2, b2: U8x2,
+    a3: I8x3, b3: I8x3,
+    a4: I8x4, b4: I8x4,
+    au16: U16x2, bu16: U16x2,
+    af32: F32x1, bf32: F32x1,
+    af16: F16x1, bf16: F16x1,
+    af16_2: F16x2, bf16_2: F16x2,
+) -> (U8x2, I8x3, I8x4, U16x2, F32x1, F16x1, F16x2) {
+    (
+        cb_u8x2(a2, b2),
+        cb_i8x3(a3, b3),
+        cb_i8x4(a4, b4),
+        cb_u16x2(au16, bu16),
+        cb_f32x1(af32, bf32),
+        cb_f16x1(af16, bf16),
+        cb_f16x2(af16_2, bf16_2),
+    )
+}
+
+#[inline(never)] pub extern "C" fn invoke_c_cb(
+    cb_i8x4: extern "C" fn(I8x4, I8x4) -> I8x4,
+    cb_i8x3: extern "C" fn(I8x3, I8x3) -> I8x3,
+    a4: I8x4, b4: I8x4,
+    a3: I8x3, b3: I8x3,
+    out4: *mut I8x4,
+    out3: *mut I8x3,
+) {
+    unsafe {
+        *out4 = cb_i8x4(a4, b4);
+        *out3 = cb_i8x3(a3, b3);
+    }
+}
+"#,
+        )
+        .unwrap();
+
+        std::fs::write(
+            &bin_rs,
+            r#"
+#![feature(repr_simd, core_intrinsics, simd_ffi, f16)]
+#![allow(warnings)]
+
+extern crate simd_abi_lib;
+use simd_abi_lib::*;
+use std::intrinsics::simd::simd_add;
+use std::mem::transmute;
+
+fn cb_u8x2(a: U8x2, b: U8x2) -> U8x2 { unsafe { simd_add(a, b) } }
+fn cb_i8x3(a: I8x3, b: I8x3) -> I8x3 { unsafe { simd_add(a, b) } }
+fn cb_i8x4(a: I8x4, b: I8x4) -> I8x4 { unsafe { simd_add(a, b) } }
+fn cb_u16x2(a: U16x2, b: U16x2) -> U16x2 { unsafe { simd_add(a, b) } }
+fn cb_f32x1(a: F32x1, b: F32x1) -> F32x1 { unsafe { simd_add(a, b) } }
+fn cb_f16x1(a: F16x1, b: F16x1) -> F16x1 {
+    let x: [u16; 1] = unsafe { transmute(a) };
+    let y: [u16; 1] = unsafe { transmute(b) };
+    unsafe { transmute([x[0] ^ y[0]]) }
+}
+fn cb_f16x2(a: F16x2, b: F16x2) -> F16x2 {
+    let x: [u16; 2] = unsafe { transmute(a) };
+    let y: [u16; 2] = unsafe { transmute(b) };
+    unsafe { transmute([x[0] ^ y[0], x[1] ^ y[1]]) }
+}
+extern "C" fn c_cb_i8x4(a: I8x4, b: I8x4) -> I8x4 { unsafe { simd_add(a, b) } }
+extern "C" fn c_cb_i8x3(a: I8x3, b: I8x3) -> I8x3 { unsafe { simd_add(a, b) } }
+
+fn i8x3_lanes(v: I8x3) -> [i8; 3] {
+    let raw: [i8; 4] = unsafe { transmute(v) };
+    [raw[0], raw[1], raw[2]]
+}
+
+fn main() {
+    unsafe {
+        assert_eq!(transmute::<U8x1, [u8; 1]>(rust_u8x1(U8x1([10]), U8x1([32]))), [42]);
+        assert_eq!(transmute::<U8x2, [u8; 2]>(rust_u8x2(U8x2([10, 200]), U8x2([3, 50]))), [13, 250]);
+        assert_eq!(i8x3_lanes(rust_i8x3(I8x3([10, -20, 30]), I8x3([1, 2, 3]))), [11, -18, 33]);
+        assert_eq!(transmute::<I8x4, [i8; 4]>(rust_i8x4(I8x4([10, 20, 30, 40]), I8x4([1, 2, 3, 4]))), [11, 22, 33, 44]);
+        assert_eq!(transmute::<U16x1, [u16; 1]>(rust_u16x1(U16x1([0x1234]), U16x1([0x1111]))), [0x2345]);
+        assert_eq!(transmute::<U16x2, [u16; 2]>(rust_u16x2(U16x2([0x1234, 0x5678]), U16x2([1, 2]))), [0x1235, 0x567a]);
+        assert_eq!(transmute::<I32x1, [i32; 1]>(rust_i32x1(I32x1([0x1234_5678]), I32x1([-8]))), [0x1234_5670]);
+        assert_eq!(transmute::<F32x1, [f32; 1]>(rust_f32x1(F32x1([1.5]), F32x1([2.25]))), [3.75]);
+        assert_eq!(
+            transmute::<F16x1, [u16; 1]>(rust_f16x1(transmute([0x3c00u16]), transmute([0x0f0fu16]))),
+            [0x3c00 ^ 0x0f0f]
+        );
+        assert_eq!(
+            transmute::<F16x2, [u16; 2]>(rust_f16x2(transmute([0x3c00u16, 0x4000u16]), transmute([0x0f0fu16, 0x00ffu16]))),
+            [0x3c00 ^ 0x0f0f, 0x4000 ^ 0x00ff]
+        );
+
+        let (w4, w3) = rust_wrap(WrapI8x4(I8x4([10, 20, 30, 40])), WrapI8x3(I8x3([1, 2, 3])));
+        assert_eq!(transmute::<WrapI8x4, [i8; 4]>(w4), [11, 22, 33, 44]);
+        assert_eq!(i8x3_lanes(w3.0), [6, 8, 10]);
+
+        let mut out3 = [0i8; 3];
+        assert_eq!(rust_i8x3_with_ref(I8x3([5, -10, 20]), &[1000, 234], &mut out3), 1234);
+        assert_eq!(out3, [6, -8, 23]);
+
+        assert_eq!(transmute::<U8x1, [u8; 1]>(c_u8x1(U8x1([10]), U8x1([32]))), [42]);
+        assert_eq!(transmute::<U8x2, [u8; 2]>(c_u8x2(U8x2([10, 200]), U8x2([3, 50]))), [13, 250]);
+        assert_eq!(i8x3_lanes(c_i8x3(I8x3([10, -20, 30]), I8x3([1, 2, 3]))), [11, -18, 33]);
+        assert_eq!(transmute::<I8x4, [i8; 4]>(c_i8x4(I8x4([10, 20, 30, 40]), I8x4([1, 2, 3, 4]))), [11, 22, 33, 44]);
+        assert_eq!(transmute::<U16x1, [u16; 1]>(c_u16x1(U16x1([0x1234]), U16x1([0x1111]))), [0x2345]);
+        assert_eq!(transmute::<U16x2, [u16; 2]>(c_u16x2(U16x2([0x1234, 0x5678]), U16x2([1, 2]))), [0x1235, 0x567a]);
+        assert_eq!(transmute::<I32x1, [i32; 1]>(c_i32x1(I32x1([0x1234_5678]), I32x1([-8]))), [0x1234_5670]);
+        assert_eq!(transmute::<F32x1, [f32; 1]>(c_f32x1(F32x1([1.5]), F32x1([2.25]))), [3.75]);
+        assert_eq!(
+            transmute::<F16x1, [u16; 1]>(c_f16x1(transmute([0x3c00u16]), transmute([0x0f0fu16]))),
+            [0x3c00 ^ 0x0f0f]
+        );
+        assert_eq!(
+            transmute::<F16x2, [u16; 2]>(c_f16x2(transmute([0x3c00u16, 0x4000u16]), transmute([0x0f0fu16, 0x00ffu16]))),
+            [0x3c00 ^ 0x0f0f, 0x4000 ^ 0x00ff]
+        );
+
+        assert_eq!(
+            transmute::<U8x1, [u8; 1]>(stack_u8x1(
+                U8x1([1]), U8x1([0]), U8x1([0]), U8x1([0]), U8x1([0]), U8x1([0]), U8x1([0]), U8x1([2]),
+                U8x1([30]), U8x1([40]),
+            )),
+            [73]
+        );
+        assert_eq!(
+            transmute::<U8x2, [u8; 2]>(stack_u8x2(
+                U8x2([1, 2]), U8x2([0, 0]), U8x2([0, 0]), U8x2([0, 0]), U8x2([0, 0]), U8x2([0, 0]), U8x2([0, 0]), U8x2([3, 4]),
+                U8x2([10, 20]), U8x2([30, 40]),
+            )),
+            [44, 66]
+        );
+        assert_eq!(
+            i8x3_lanes(stack_i8x3(
+                I8x3([1, 2, 3]), I8x3([99, 99, 99]), I8x3([4, 5, 6]), I8x3([10, 20, 30]), I8x3([40, 50, 60]),
+            )),
+            [55, 77, 99]
+        );
+        assert_eq!(
+            transmute::<I8x4, [i8; 4]>(stack_i8x4(
+                I8x4([1, 2, 3, 4]), I8x4([0; 4]), I8x4([0; 4]), I8x4([0; 4]), I8x4([0; 4]), I8x4([0; 4]), I8x4([0; 4]), I8x4([5, 6, 7, 8]),
+                I8x4([10, 20, 30, 40]), I8x4([10, 10, 10, 10]),
+            )),
+            [26, 38, 50, 62]
+        );
+        assert_eq!(
+            transmute::<U16x1, [u16; 1]>(stack_u16x1(
+                U16x1([1]), U16x1([0]), U16x1([0]), U16x1([0]), U16x1([0]), U16x1([0]), U16x1([0]), U16x1([2]),
+                U16x1([300]), U16x1([400]),
+            )),
+            [703]
+        );
+        assert_eq!(
+            transmute::<U16x2, [u16; 2]>(stack_u16x2(
+                U16x2([1, 2]), U16x2([0, 0]), U16x2([0, 0]), U16x2([0, 0]), U16x2([0, 0]), U16x2([0, 0]), U16x2([0, 0]), U16x2([3, 4]),
+                U16x2([100, 200]), U16x2([300, 400]),
+            )),
+            [404, 606]
+        );
+        assert_eq!(
+            transmute::<I32x1, [i32; 1]>(stack_i32x1(
+                I32x1([1]), I32x1([0]), I32x1([0]), I32x1([0]), I32x1([0]), I32x1([0]), I32x1([0]), I32x1([2]),
+                I32x1([1000]), I32x1([2000]),
+            )),
+            [3003]
+        );
+        assert_eq!(
+            transmute::<F32x1, [f32; 1]>(stack_f32x1(
+                F32x1([1.0]), F32x1([0.0]), F32x1([0.0]), F32x1([0.0]), F32x1([0.0]), F32x1([0.0]), F32x1([0.0]), F32x1([2.5]),
+                F32x1([10.0]), F32x1([20.25]),
+            )),
+            [33.75]
+        );
+        assert_eq!(
+            transmute::<F16x1, [u16; 1]>(stack_f16x1(
+                transmute([0x0001u16]), transmute([0u16]), transmute([0u16]), transmute([0u16]),
+                transmute([0u16]), transmute([0u16]), transmute([0u16]), transmute([0x0020u16]),
+                transmute([0x0300u16]), transmute([0x4000u16]),
+            )),
+            [0x4321]
+        );
+        assert_eq!(
+            transmute::<F16x2, [u16; 2]>(stack_f16x2(
+                transmute([0x0001u16, 0x0002u16]), transmute([0u16, 0]), transmute([0u16, 0]), transmute([0u16, 0]),
+                transmute([0u16, 0]), transmute([0u16, 0]), transmute([0u16, 0]), transmute([0x0010u16, 0x0020u16]),
+                transmute([0x0100u16, 0x0200u16]), transmute([0x1000u16, 0x2000u16]),
+            )),
+            [0x1111, 0x2222]
+        );
+
+        let mixed = mixed_stack(
+            0, 1, 2, 3, 4, 5, 6, 7,
+            F32x1([0.0]), F32x1([0.0]), F32x1([0.0]), F32x1([0.0]), F32x1([0.0]), F32x1([0.0]), F32x1([0.0]), F32x1([0.0]),
+            0x11, U8x1([0x22]), 0x33, transmute([0x5544u16]), 0x66, I8x4([1, 2, 3, 4]), 0x07, U8x2([0x10, 0x20]),
+        );
+        let expected_mixed = 0x11u64
+            + (0x22u64 << 8)
+            + (0x33u64 << 16)
+            + (0x5544u64 << 24)
+            + (0x66u64 << 40)
+            + (10u64 << 48)
+            + ((0x07u64 + 0x10 + 0x20) << 56);
+        assert_eq!(mixed, expected_mixed);
+
+        let (r2, r3, r4, ru16, rf32, rf16, rf16_2) = invoke_rust_cb(
+            cb_u8x2, cb_i8x3, cb_i8x4, cb_u16x2, cb_f32x1, cb_f16x1, cb_f16x2,
+            U8x2([5, 6]), U8x2([7, 8]),
+            I8x3([1, -2, 3]), I8x3([10, 20, 30]),
+            I8x4([10, 20, 30, 40]), I8x4([1, 2, 3, 4]),
+            U16x2([100, 200]), U16x2([5, 6]),
+            F32x1([2.5]), F32x1([4.25]),
+            transmute([0x1234u16]), transmute([0x00ffu16]),
+            transmute([0x1234u16, 0x5678u16]), transmute([0x00ffu16, 0xff00u16]),
+        );
+        assert_eq!(transmute::<U8x2, [u8; 2]>(r2), [12, 14]);
+        assert_eq!(i8x3_lanes(r3), [11, 18, 33]);
+        assert_eq!(transmute::<I8x4, [i8; 4]>(r4), [11, 22, 33, 44]);
+        assert_eq!(transmute::<U16x2, [u16; 2]>(ru16), [105, 206]);
+        assert_eq!(transmute::<F32x1, [f32; 1]>(rf32), [6.75]);
+        assert_eq!(transmute::<F16x1, [u16; 1]>(rf16), [0x1234 ^ 0x00ff]);
+        assert_eq!(transmute::<F16x2, [u16; 2]>(rf16_2), [0x1234 ^ 0x00ff, 0x5678 ^ 0xff00]);
+
+        let mut c_out4 = I8x4([0; 4]);
+        let mut c_out3 = I8x3([0; 3]);
+        invoke_c_cb(
+            c_cb_i8x4, c_cb_i8x3,
+            I8x4([1, 2, 3, 4]), I8x4([10, 20, 30, 40]),
+            I8x3([5, 6, 7]), I8x3([1, 2, 3]),
+            &mut c_out4, &mut c_out3,
+        );
+        assert_eq!(transmute::<I8x4, [i8; 4]>(c_out4), [11, 22, 33, 44]);
+        assert_eq!(i8x3_lanes(c_out3), [6, 8, 10]);
+    }
+}
+"#,
+        )
+        .unwrap();
+
+        for opt in ["0", "2"] {
+            for forge_is_bin in [true, false] {
+                let tag = format!("o{opt}_{}", if forge_is_bin { "llvm_lib_forge_bin" } else { "forge_lib_llvm_bin" });
+                let rlib = dir.0.join(format!("libsimd_abi_lib_{tag}.rlib"));
+                let bin = exe_path(&dir.0, &format!("simd_abi_bin_{tag}"));
+
+                let mut lib_cmd = std::process::Command::new(&rustc);
+                if !forge_is_bin {
+                    lib_cmd.arg(format!("-Zcodegen-backend={}", plugin.display()));
+                }
+                let out = lib_cmd
+                    .arg("--edition=2021")
+                    .arg(format!("-Copt-level={opt}"))
+                    .arg(&lib_rs)
+                    .arg("-o")
+                    .arg(&rlib)
+                    .output()
+                    .unwrap();
+                assert!(out.status.success(), "{tag} lib compile failed:\n{}", String::from_utf8_lossy(&out.stderr));
+
+                let mut bin_cmd = std::process::Command::new(&rustc);
+                if forge_is_bin {
+                    bin_cmd.arg(format!("-Zcodegen-backend={}", plugin.display()));
+                }
+                let out = bin_cmd
+                    .arg("--edition=2021")
+                    .arg(format!("-Copt-level={opt}"))
+                    .arg("-Cprefer-dynamic=no")
+                    .arg("--extern")
+                    .arg(format!("simd_abi_lib={}", rlib.display()))
+                    .arg(&bin_rs)
+                    .arg("-o")
+                    .arg(&bin)
+                    .output()
+                    .unwrap();
+                assert!(out.status.success(), "{tag} bin compile failed:\n{}", String::from_utf8_lossy(&out.stderr));
+
+                let run = std::process::Command::new(&bin).output().unwrap();
+                assert!(
+                    run.status.success(),
+                    "{tag} run failed:\nstdout:\n{}\nstderr:\n{}",
+                    String::from_utf8_lossy(&run.stdout),
+                    String::from_utf8_lossy(&run.stderr)
+                );
+            }
+        }
+    }
 }

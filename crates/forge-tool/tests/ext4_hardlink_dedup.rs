@@ -1337,3 +1337,175 @@ fn cargo_clean_package_split_build_host_tuple_does_not_clamp_rmeta_stale() {
         );
     }
 }
+
+/// Full multi-worktree lifecycle for cold `.zst` compression:
+/// 1. Build `wt1` with hardlink dedup (`nlink == 2` for `.rlib`, `nlink == 1` for `.rmeta`).
+/// 2. Age store entries past 24h and run `forge store gc`:
+///    - Active hardlinked `.rlib` (`nlink == 2`) stays RAW.
+///    - Unshared `.rmeta` (`nlink == 1`, > 4 KiB) is compressed to `.zst`.
+/// 3. Delete `wt1/target` (`nlink` drops to 1) and run `forge store gc`:
+///    - Cold unshared `.rlib` blobs are now compressed to `.zst`.
+/// 4. Build `wt2` -> hits cold `.zst` blobs, transparently promotes them back
+///    to raw, and immediately hardlinks `.rlib` into `wt2` (`nlink == 2`, `0444`).
+/// 5. Build `wt3` -> shares the exact promoted raw `.rlib` inode (`nlink == 3`).
+/// 6. `forge store verify` passes with zero problems.
+#[test]
+fn cold_zstd_compression_skips_active_hardlinks_and_promotes_on_hit() {
+    if running_as_root() {
+        return;
+    }
+    let sb = Sandbox::new("cold-zstd-e2e");
+    let force_hardlink = supports_reflink(&sb.dir);
+    let past = SystemTime::now() - Duration::from_secs(120);
+    // Use realistic compressible Rust functions/strings in `corelib` so its `.rlib`
+    // compresses well with zstd (unlike `corelib_source()`'s high-entropy random table).
+    let compressible_corelib = {
+        let mut s = String::new();
+        for i in 0..256u64 {
+            s.push_str(&format!(
+                "#[inline(never)]\npub fn handler_{i}(x: u64) -> u64 {{ x.wrapping_mul(3).wrapping_add({i}) ^ 0x55aa }}\n"
+            ));
+        }
+        s.push_str("#[inline(never)]\npub fn checksum(seed: u64) -> u64 {\n    let mut acc = seed;\n");
+        for i in 0..256u64 {
+            s.push_str(&format!("    acc = acc.wrapping_add(handler_{i}(acc));\n"));
+        }
+        s.push_str("    acc\n}\n");
+        s
+    };
+    let make_wt = |name: &str| {
+        let root = sb.create_checkout(name, Some(past));
+        let lib = root.join("crates/corelib/src/lib.rs");
+        write_file(&lib, &compressible_corelib);
+        fs::File::options().write(true).open(&lib).unwrap().set_modified(past).unwrap();
+        root
+    };
+    let wt1 = make_wt("wt1");
+    let wt2 = make_wt("wt2");
+    let wt3 = make_wt("wt3");
+
+    // 1. Build wt1 -> populates store with hardlinked `.rlib`s (`nlink == 2`) and copied `.rmeta`s (`nlink == 1`).
+    let out1 = sb.forge(&wt1, &["build"], force_hardlink);
+    assert!(out1.status.success(), "wt1 build failed:\n{}", String::from_utf8_lossy(&out1.stderr));
+
+    let wt1_rlibs = collect_ext_files(&wt1.join("target/debug"), "rlib");
+    assert!(wt1_rlibs.len() >= 2);
+    let store_inodes = store_blob_inodes(&sb.store_root);
+    let mut rlib_blob_paths = Vec::new();
+    for (rel, path) in &wt1_rlibs {
+        let md = fs::symlink_metadata(path).unwrap();
+        let blob = store_inodes
+            .get(&(md.dev(), md.ino()))
+            .unwrap_or_else(|| panic!("wt1 {} must share inode with store", rel.display()));
+        assert_eq!(md.nlink(), 2);
+        rlib_blob_paths.push(blob.clone());
+    }
+
+    // Helper: age all manifests and blobs under `store/v2` to 48 hours ago.
+    let age_store = |store_root: &Path| {
+        let cold = SystemTime::now() - Duration::from_secs(48 * 3600);
+        fn touch_rec(dir: &Path, ts: SystemTime) {
+            let Ok(rd) = fs::read_dir(dir) else { return };
+            for entry in rd.flatten() {
+                let p = entry.path();
+                let Ok(md) = fs::symlink_metadata(&p) else { continue };
+                if md.is_dir() {
+                    touch_rec(&p, ts);
+                } else if md.is_file() {
+                    let orig = md.permissions().mode() & 0o777;
+                    if orig & 0o200 == 0 {
+                        fs::set_permissions(&p, fs::Permissions::from_mode(orig | 0o200)).unwrap();
+                        fs::File::options().write(true).open(&p).unwrap().set_modified(ts).unwrap();
+                        fs::set_permissions(&p, fs::Permissions::from_mode(orig)).unwrap();
+                    } else {
+                        fs::File::options().write(true).open(&p).unwrap().set_modified(ts).unwrap();
+                    }
+                }
+            }
+        }
+        touch_rec(&store_root.join("v2/units"), cold);
+        touch_rec(&store_root.join("v2/blobs"), cold);
+    };
+
+    // 2. Age store and run `forge store gc` while `wt1` still holds hardlinks to `.rlib`s.
+    age_store(&sb.store_root);
+    let gc1 = sb.forge(&wt1, &["store", "gc"], force_hardlink);
+    assert!(gc1.status.success(), "gc1 failed:\n{}", String::from_utf8_lossy(&gc1.stderr));
+    for blob in &rlib_blob_paths {
+        assert!(blob.is_file(), "active hardlinked .rlib {} must stay raw", blob.display());
+        assert_eq!(fs::symlink_metadata(blob).unwrap().nlink(), 2);
+        let zst = blob.with_file_name(format!("{}.zst", blob.file_name().unwrap().to_str().unwrap()));
+        assert!(!zst.exists(), "active hardlinked .rlib must not have .zst");
+    }
+
+    // 3. Remove `wt1/target` -> `.rlib` blobs drop to `nlink == 1` -> `gc` compresses them!
+    fs::remove_dir_all(wt1.join("target")).unwrap();
+    for blob in &rlib_blob_paths {
+        assert_eq!(fs::symlink_metadata(blob).unwrap().nlink(), 1);
+    }
+    let gc2 = sb.forge(&wt2, &["store", "gc"], force_hardlink);
+    let gc2_stdout = String::from_utf8_lossy(&gc2.stdout);
+    assert!(gc2.status.success(), "gc2 failed:\n{}", String::from_utf8_lossy(&gc2.stderr));
+    assert!(gc2_stdout.contains("compressed "), "expected cold compression summary:\n{gc2_stdout}");
+
+    let mut compressed_rlibs = 0usize;
+    for blob in &rlib_blob_paths {
+        let zst = blob.with_file_name(format!("{}.zst", blob.file_name().unwrap().to_str().unwrap()));
+        if zst.is_file() {
+            assert!(!blob.exists(), "raw .rlib should be replaced by .zst");
+            compressed_rlibs += 1;
+        }
+    }
+    assert!(compressed_rlibs >= 1, "expected at least corelib's large .rlib to be compressed");
+
+    // `forge store status` and `forge store verify` both succeed on the compressed store.
+    let status = sb.forge(&wt2, &["store", "status"], force_hardlink);
+    assert!(status.status.success());
+    assert!(
+        String::from_utf8_lossy(&status.stdout).contains("compressed"),
+        "status should report compressed blobs:\n{}",
+        String::from_utf8_lossy(&status.stdout)
+    );
+    let verify1 = sb.forge(&wt2, &["store", "verify"], force_hardlink);
+    assert!(
+        verify1.status.success(),
+        "verify on compressed store failed:\n{}{}",
+        String::from_utf8_lossy(&verify1.stdout),
+        String::from_utf8_lossy(&verify1.stderr)
+    );
+
+    // 4. Build `wt2`: cache hit on cold `.zst` blobs promotes them back to raw and
+    //    immediately resumes read-only (`0444`) hardlinking!
+    let out2 = sb.forge(&wt2, &["build"], force_hardlink);
+    let err2 = String::from_utf8_lossy(&out2.stderr);
+    assert!(out2.status.success(), "wt2 build failed:\n{err2}");
+    assert!(err2.contains("forge:   hit corelib"), "expected corelib hit in wt2:\n{err2}");
+    assert!(err2.contains("forge:   hit midlib"), "expected midlib hit in wt2:\n{err2}");
+
+    for blob in &rlib_blob_paths {
+        assert!(blob.is_file(), "promoted .rlib {} must exist as raw again", blob.display());
+        let zst = blob.with_file_name(format!("{}.zst", blob.file_name().unwrap().to_str().unwrap()));
+        assert!(!zst.exists(), "promoted .zst {} should be removed", zst.display());
+        let md = fs::symlink_metadata(blob).unwrap();
+        assert_eq!(md.nlink(), 2, "promoted .rlib must be hardlinked into wt2 (nlink=2)");
+        assert_eq!(md.permissions().mode() & 0o777, 0o444);
+    }
+
+    // 5. Build `wt3`: shares the exact promoted raw `.rlib` inodes (`nlink == 3`).
+    let out3 = sb.forge(&wt3, &["build"], force_hardlink);
+    let err3 = String::from_utf8_lossy(&out3.stderr);
+    assert!(out3.status.success(), "wt3 build failed:\n{err3}");
+    assert!(err3.contains("forge:   hit corelib"), "expected corelib hit in wt3:\n{err3}");
+    for blob in &rlib_blob_paths {
+        assert_eq!(fs::symlink_metadata(blob).unwrap().nlink(), 3, "wt3 must share promoted inode (nlink=3)");
+    }
+
+    // 6. Final `forge store verify` is completely clean.
+    let verify2 = sb.forge(&wt3, &["store", "verify"], force_hardlink);
+    assert!(
+        verify2.status.success(),
+        "final verify failed:\n{}{}",
+        String::from_utf8_lossy(&verify2.stdout),
+        String::from_utf8_lossy(&verify2.stderr)
+    );
+}

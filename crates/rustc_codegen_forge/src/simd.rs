@@ -19,9 +19,13 @@ use rustc_span::{Span, Spanned, Symbol};
 use crate::base::{FunctionCx, codegen_operand};
 use crate::place::{CPlace, CValue, Pointer};
 
-/// IR type used to pass a SIMD vector of this layout in a register.
-pub(crate) fn simd_abi_type(tcx: ty::TyCtxt<'_>, layout: TyAndLayout<'_>) -> Type {
+/// IR type used for packed in-body copies of a SIMD vector (stack-to-stack /
+/// `CValue::load_scalar`). Cross-function ABI lowering lives in `crate::abi`.
+pub(crate) fn simd_copy_type(tcx: ty::TyCtxt<'_>, layout: TyAndLayout<'_>) -> Type {
     match layout.size.bytes() {
+        1 => Type::I8,
+        2 => Type::I16,
+        4 => Type::I32,
         8 => Type::F64,
         16 => Type::V128,
         n => tcx.dcx().fatal(format!(
@@ -1782,9 +1786,7 @@ fn validate_simd_intrinsic<'tcx>(
         "simd_reduce_add_ordered"
         | "simd_reduce_mul_ordered"
         | "simd_reduce_add_unordered"
-        | "simd_reduce_mul_unordered"
-        | "simd_reduce_min"
-        | "simd_reduce_max" => {
+        | "simd_reduce_mul_unordered" => {
             if ret_ty != in_elem {
                 err(
                     fx,
@@ -1804,7 +1806,7 @@ fn validate_simd_intrinsic<'tcx>(
                 return false;
             }
         }
-        "simd_reduce_and" | "simd_reduce_or" | "simd_reduce_xor" => {
+        "simd_reduce_and" | "simd_reduce_or" | "simd_reduce_xor" | "simd_reduce_min" | "simd_reduce_max" => {
             if ret_ty != in_elem {
                 err(
                     fx,
@@ -1953,6 +1955,9 @@ pub(crate) fn codegen_simd_intrinsic_call<'tcx>(
         | "simd_saturating_add" | "simd_saturating_sub" => {
             let (x, y) = (op(fx, 0), op(fx, 1));
             let l = lanes(fx, x.layout().ty);
+            if matches!(l.layout.ty.kind(), ty::Float(ty::FloatTy::F128)) {
+                fx.tcx.dcx().span_fatal(span, format!("{n} on f128 lanes is not supported"));
+            }
             let signed = is_signed(l.layout.ty);
             let (px, py) = (mem(fx, x), mem(fx, y));
             let d = dest(fx, ret);

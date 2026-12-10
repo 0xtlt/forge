@@ -20,6 +20,29 @@ impl<'a> Lower<'a> {
         let rd = self.vreg(f.first_result(inst));
         match *f.inst(inst) {
             InstData::Vconst { bits } => self.emit(MInst::VConst { rd, bits }),
+            InstData::VConcat { args: [lo, hi] } => {
+                if let (Some(InstData::Vconst { bits: lo_bits }), Some(InstData::Vconst { bits: hi_bits })) = (
+                    f.value_inst_data(f.resolve(lo)),
+                    f.value_inst_data(f.resolve(hi)),
+                ) {
+                    let bits = [lo_bits[0], lo_bits[1], hi_bits[0], hi_bits[1]];
+                    self.consume(lo);
+                    self.consume(hi);
+                    self.emit(MInst::VConst256 { rd, bits });
+                } else {
+                    let lo = self.reg(lo);
+                    let hi = self.reg(hi);
+                    self.emit(MInst::VConcat { rd, lo, hi });
+                }
+            }
+            InstData::VHalf { hi, arg } => {
+                let rn = self.reg(arg);
+                if hi {
+                    self.emit(MInst::VHalfHi { rd, rn });
+                } else {
+                    self.emit(MInst::VMov { rd, rn });
+                }
+            }
             InstData::Splat { shape, arg } => {
                 let rn = self.reg(arg);
                 self.splat(shape, rd, rn);
@@ -52,6 +75,12 @@ impl<'a> Lower<'a> {
                 self.vunary(op, shape, rd, rn)?;
             }
             InstData::VBinary { op, shape, args } => {
+                if shape.wide() {
+                    let rn = self.reg(args[0]);
+                    let rm = self.reg(args[1]);
+                    self.vbinary256(op, shape, rd, rn, rm)?;
+                    return Ok(());
+                }
                 if op == BinaryOp::Imul && shape == VecShape::I64x2 && args.iter().all(|&v| self.fits_u32_lanes(v)) {
                     let rn = self.reg(args[0]);
                     let rm = self.reg(args[1]);
@@ -167,6 +196,18 @@ impl<'a> Lower<'a> {
                 self.vbinary(op, shape, fp_comm, rd, rn, rm)?;
             }
             InstData::VIcmp { cc, shape, args } => {
+                if shape.wide() {
+                    let rn = self.reg(args[0]);
+                    let rm = self.reg(args[1]);
+                    let (a_hi, b_hi) = (self.new_vec(), self.new_vec());
+                    self.emit(MInst::VHalfHi { rd: a_hi, rn });
+                    self.emit(MInst::VHalfHi { rd: b_hi, rn: rm });
+                    let (r_lo, r_hi) = (self.new_vec(), self.new_vec());
+                    self.vicmp(cc, shape.half(), r_lo, rn, rm);
+                    self.vicmp(cc, shape.half(), r_hi, a_hi, b_hi);
+                    self.emit(MInst::VConcat { rd, lo: r_lo, hi: r_hi });
+                    return Ok(());
+                }
                 let cc = if shape == VecShape::I64x2 && args.iter().all(|&v| self.fits_u32_lanes(v)) {
                     match cc {
                         IntCC::Ult => IntCC::Slt,
@@ -194,24 +235,30 @@ impl<'a> Lower<'a> {
             InstData::VFcmp { cc, shape, args } => {
                 let ra = self.reg(args[0]);
                 let rb = self.reg(args[1]);
-                let op = if shape == VecShape::F32x4 { sse::CMPPS } else { sse::CMPPD };
-                let (rn, rm, imm) = match cc {
-                    FloatCC::Eq => (ra, rb, 0),
-                    FloatCC::Lt => (ra, rb, 1),
-                    FloatCC::Le => (ra, rb, 2),
-                    FloatCC::Uno => (ra, rb, 3),
-                    FloatCC::Ne => (ra, rb, 4),
-                    FloatCC::Ord => (ra, rb, 7),
-                    FloatCC::Gt => (rb, ra, 1),
-                    FloatCC::Ge => (rb, ra, 2),
-                };
-                self.emit(MInst::VAluImm { op, rd, rn, rm, imm });
+                if shape.wide() {
+                    let (a_hi, b_hi) = (self.new_vec(), self.new_vec());
+                    self.emit(MInst::VHalfHi { rd: a_hi, rn: ra });
+                    self.emit(MInst::VHalfHi { rd: b_hi, rn: rb });
+                    let (r_lo, r_hi) = (self.new_vec(), self.new_vec());
+                    self.vfcmp128(cc, shape.half(), r_lo, ra, rb);
+                    self.vfcmp128(cc, shape.half(), r_hi, a_hi, b_hi);
+                    self.emit(MInst::VConcat { rd, lo: r_lo, hi: r_hi });
+                    return Ok(());
+                }
+                self.vfcmp128(cc, shape, rd, ra, rb);
             }
             InstData::VSelect { args } => {
                 let m = self.reg(args[0]);
                 let a = self.reg(args[1]);
                 let b = self.reg(args[2]);
-                self.vselect(rd, m, a, b);
+                if self.ty(args[0]) == Type::V256 {
+                    let (t1, t2) = (self.new_vec(), self.new_vec());
+                    self.emit(MInst::VexAlu256 { op: sse::ANDPS, rd: t1, rn: a, rm: m });
+                    self.emit(MInst::VexAlu256 { op: sse::ANDNPS, rd: t2, rn: m, rm: b });
+                    self.emit(MInst::VexAlu256 { op: sse::ORPS, rd, rn: t1, rm: t2 });
+                } else {
+                    self.vselect(rd, m, a, b);
+                }
             }
             InstData::Shuffle { args, idx } => {
                 if self.widens_low_dwords(args, idx) {
@@ -300,24 +347,18 @@ impl<'a> Lower<'a> {
             }
             InstData::VBitmask { shape, arg } => {
                 let rn = self.reg(arg);
-                match shape {
-                    VecShape::I8x16 => self.emit(MInst::VMovmsk { op: sse::PMOVMSKB, rd, rn }),
-                    VecShape::I32x4 | VecShape::F32x4 => self.emit(MInst::VMovmsk { op: sse::MOVMSKPS, rd, rn }),
-                    VecShape::I64x2 | VecShape::F64x2 => self.emit(MInst::VMovmsk { op: sse::MOVMSKPD, rd, rn }),
-                    VecShape::I16x8 => {
-                        // The high byte of every lane to the low 8 bytes, the rest zero.
-                        let c = self.vconst([0x0F0D_0B09_0705_0301, 0x8080_8080_8080_8080]);
-                        let t = self.new_vec();
-                        self.emit(MInst::VAlu { op: sse::PSHUFB, comm: false, rd: t, rn, rm: c });
-                        self.emit(MInst::VMovmsk { op: sse::PMOVMSKB, rd, rn: t });
-                    }
-                    VecShape::I8x32
-                    | VecShape::I16x16
-                    | VecShape::I32x8
-                    | VecShape::I64x4
-                    | VecShape::F32x8
-                    | VecShape::F64x4 => return unsupported("256-bit vbitmask"),
+                if shape.wide() {
+                    let half = shape.half();
+                    let hi = self.new_vec();
+                    self.emit(MInst::VHalfHi { rd: hi, rn });
+                    let (mlo, mhi, mhi_shifted) = (self.new_int(), self.new_int(), self.new_int());
+                    self.vbitmask128(half, mlo, rn);
+                    self.vbitmask128(half, mhi, hi);
+                    self.emit(MInst::ShiftImm { op: ShOp::Shl, sz: Sz::L, rd: mhi_shifted, rn: mhi, amt: half.lanes() as u8 });
+                    self.emit(MInst::Alu { op: AluOp::Or, sz: Sz::L, flags: false, rd, rn: mlo, rm: mhi_shifted });
+                    return Ok(());
                 }
+                self.vbitmask128(shape, rd, rn);
             }
             InstData::VReduce { op, shape, arg } => {
                 // Fold the lanes in order with the scalar operation.
@@ -416,6 +457,12 @@ impl<'a> Lower<'a> {
     }
 
     fn splat(&mut self, shape: VecShape, rd: Reg, rn: Reg) {
+        if shape.wide() {
+            let half = self.new_vec();
+            self.splat(shape.half(), half, rn);
+            self.emit(MInst::VConcat { rd, lo: half, hi: half });
+            return;
+        }
         match shape {
             VecShape::I8x16 => {
                 let (t, z) = (self.new_vec(), self.new_vec());
@@ -441,17 +488,24 @@ impl<'a> Lower<'a> {
             }
             VecShape::F32x4 => self.emit(MInst::VUnImm { op: sse::PSHUFD, rd, rn, imm: 0 }),
             VecShape::F64x2 => self.emit(MInst::VUn { op: sse::MOVDDUP, rd, rn }),
-            VecShape::I8x32
-            | VecShape::I16x16
-            | VecShape::I32x8
-            | VecShape::I64x4
-            | VecShape::F32x8
-            | VecShape::F64x4 => unreachable!("256-bit vectors are rejected before lowering"),
+            _ => unreachable!("handled above"),
         }
     }
 
     /// `rd` (scalar of the lane type) = lane `lane` of the vector `rn`.
     fn extract_lane(&mut self, shape: VecShape, lane: u8, rd: Reg, rn: Reg) {
+        if shape.wide() {
+            let half = shape.half();
+            let half_lanes = half.lanes() as u8;
+            if lane < half_lanes {
+                self.extract_lane(half, lane, rd, rn);
+            } else {
+                let hi = self.new_vec();
+                self.emit(MInst::VHalfHi { rd: hi, rn });
+                self.extract_lane(half, lane - half_lanes, rd, hi);
+            }
+            return;
+        }
         match shape {
             VecShape::F32x4 => {
                 if lane == 0 {
@@ -472,6 +526,22 @@ impl<'a> Lower<'a> {
     }
 
     fn insert_lane(&mut self, shape: VecShape, lane: u8, rd: Reg, rn: Reg, rm: Reg) {
+        if shape.wide() {
+            let half = shape.half();
+            let half_lanes = half.lanes() as u8;
+            let hi = self.new_vec();
+            self.emit(MInst::VHalfHi { rd: hi, rn });
+            if lane < half_lanes {
+                let new_lo = self.new_vec();
+                self.insert_lane(half, lane, new_lo, rn, rm);
+                self.emit(MInst::VConcat { rd, lo: new_lo, hi });
+            } else {
+                let new_hi = self.new_vec();
+                self.insert_lane(half, lane - half_lanes, new_hi, hi, rm);
+                self.emit(MInst::VConcat { rd, lo: rn, hi: new_hi });
+            }
+            return;
+        }
         match shape {
             VecShape::F32x4 => self.emit(MInst::VAluImm { op: sse::INSERTPS, rd, rn, rm, imm: lane << 4 }),
             VecShape::F64x2 => {
@@ -479,6 +549,37 @@ impl<'a> Lower<'a> {
                 self.emit(MInst::VAlu { op, comm: false, rd, rn, rm });
             }
             _ => self.emit(MInst::VInsr { size: size_of(shape), rd, rn, rm, lane }),
+        }
+    }
+
+    fn vfcmp128(&mut self, cc: FloatCC, shape: VecShape, rd: Reg, ra: Reg, rb: Reg) {
+        let op = if shape == VecShape::F32x4 { sse::CMPPS } else { sse::CMPPD };
+        let (rn, rm, imm) = match cc {
+            FloatCC::Eq => (ra, rb, 0),
+            FloatCC::Lt => (ra, rb, 1),
+            FloatCC::Le => (ra, rb, 2),
+            FloatCC::Uno => (ra, rb, 3),
+            FloatCC::Ne => (ra, rb, 4),
+            FloatCC::Ord => (ra, rb, 7),
+            FloatCC::Gt => (rb, ra, 1),
+            FloatCC::Ge => (rb, ra, 2),
+        };
+        self.emit(MInst::VAluImm { op, rd, rn, rm, imm });
+    }
+
+    fn vbitmask128(&mut self, shape: VecShape, rd: Reg, rn: Reg) {
+        match shape {
+            VecShape::I8x16 => self.emit(MInst::VMovmsk { op: sse::PMOVMSKB, rd, rn }),
+            VecShape::I32x4 | VecShape::F32x4 => self.emit(MInst::VMovmsk { op: sse::MOVMSKPS, rd, rn }),
+            VecShape::I64x2 | VecShape::F64x2 => self.emit(MInst::VMovmsk { op: sse::MOVMSKPD, rd, rn }),
+            VecShape::I16x8 => {
+                // The high byte of every lane to the low 8 bytes, the rest zero.
+                let c = self.vconst([0x0F0D_0B09_0705_0301, 0x8080_8080_8080_8080]);
+                let t = self.new_vec();
+                self.emit(MInst::VAlu { op: sse::PSHUFB, comm: false, rd: t, rn, rm: c });
+                self.emit(MInst::VMovmsk { op: sse::PMOVMSKB, rd, rn: t });
+            }
+            _ => unreachable!("128-bit shape expected"),
         }
     }
 
@@ -545,6 +646,30 @@ impl<'a> Lower<'a> {
     }
 
     fn vunary(&mut self, op: UnaryOp, shape: VecShape, rd: Reg, rn: Reg) -> R<()> {
+        if shape.wide() {
+            match op {
+                UnaryOp::Bnot => {
+                    let ones = self.new_vec();
+                    self.emit(MInst::VConst256 { rd: ones, bits: [u64::MAX; 4] });
+                    self.emit(MInst::VexAlu256 { op: sse::XORPS, rd, rn, rm: ones });
+                    return Ok(());
+                }
+                UnaryOp::Sqrt => {
+                    let o = if shape == VecShape::F32x8 { sse::SQRTPS } else { sse::SQRTPD };
+                    self.emit(MInst::VexUn256 { op: o, rd, rn });
+                    return Ok(());
+                }
+                _ => {
+                    let hi = self.new_vec();
+                    self.emit(MInst::VHalfHi { rd: hi, rn });
+                    let (r_lo, r_hi) = (self.new_vec(), self.new_vec());
+                    self.vunary(op, shape.half(), r_lo, rn)?;
+                    self.vunary(op, shape.half(), r_hi, hi)?;
+                    self.emit(MInst::VConcat { rd, lo: r_lo, hi: r_hi });
+                    return Ok(());
+                }
+            }
+        }
         let s = size_of(shape) as usize;
         let f32s = shape == VecShape::F32x4;
         match op {
@@ -584,6 +709,41 @@ impl<'a> Lower<'a> {
                 self.lanewise(shape, shape, rd, rn, None, &mut |me, r, x, _| me.unary_rr(op, lt, lt, r, x))?;
             }
         }
+        Ok(())
+    }
+
+    fn vbinary256(&mut self, op: BinaryOp, shape: VecShape, rd: Reg, rn: Reg, rm: Reg) -> R<()> {
+        let s = size_of(shape) as usize;
+        let f32s = shape == VecShape::F32x8;
+        let native = match op {
+            BinaryOp::Band => Some(if self.c.avx2 { sse::PAND } else { sse::ANDPS }),
+            BinaryOp::Bor => Some(if self.c.avx2 { sse::POR } else { sse::ORPS }),
+            BinaryOp::Bxor => Some(if self.c.avx2 { sse::PXOR } else { sse::XORPS }),
+            BinaryOp::Fadd => Some(if f32s { sse::ADDPS } else { sse::ADDPD }),
+            BinaryOp::Fsub => Some(if f32s { sse::SUBPS } else { sse::SUBPD }),
+            BinaryOp::Fmul => Some(if f32s { sse::MULPS } else { sse::MULPD }),
+            BinaryOp::Fdiv => Some(if f32s { sse::DIVPS } else { sse::DIVPD }),
+            BinaryOp::Iadd if self.c.avx2 => Some([sse::PADDB, sse::PADDW, sse::PADDD, sse::PADDQ][s]),
+            BinaryOp::Isub if self.c.avx2 => Some([sse::PSUBB, sse::PSUBW, sse::PSUBD, sse::PSUBQ][s]),
+            BinaryOp::Imul if self.c.avx2 && shape == VecShape::I16x16 => Some(sse::PMULLW),
+            BinaryOp::Imul if self.c.avx2 && shape == VecShape::I32x8 => Some(sse::PMULLD),
+            BinaryOp::Smin if self.c.avx2 && s < 3 => Some([sse::PMINSB, sse::PMINSW, sse::PMINSD][s]),
+            BinaryOp::Smax if self.c.avx2 && s < 3 => Some([sse::PMAXSB, sse::PMAXSW, sse::PMAXSD][s]),
+            BinaryOp::Umin if self.c.avx2 && s < 3 => Some([sse::PMINUB, sse::PMINUW, sse::PMINUD][s]),
+            BinaryOp::Umax if self.c.avx2 && s < 3 => Some([sse::PMAXUB, sse::PMAXUW, sse::PMAXUD][s]),
+            _ => None,
+        };
+        if let Some(o) = native {
+            self.emit(MInst::VexAlu256 { op: o, rd, rn, rm });
+            return Ok(());
+        }
+        let (a_hi, b_hi) = (self.new_vec(), self.new_vec());
+        self.emit(MInst::VHalfHi { rd: a_hi, rn });
+        self.emit(MInst::VHalfHi { rd: b_hi, rn: rm });
+        let (r_lo, r_hi) = (self.new_vec(), self.new_vec());
+        self.vbinary(op, shape.half(), false, r_lo, rn, rm)?;
+        self.vbinary(op, shape.half(), false, r_hi, a_hi, b_hi)?;
+        self.emit(MInst::VConcat { rd, lo: r_lo, hi: r_hi });
         Ok(())
     }
 

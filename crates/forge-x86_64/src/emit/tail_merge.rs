@@ -98,6 +98,7 @@ fn remat_key(insts: &[MInst], remat_def: &[u32], v: u32) -> Option<MInst> {
         MInst::MovImm { sz, value, .. } => Some(MInst::MovImm { sz, rd: zero, value: if sz == Sz::L { value & 0xffff_ffff } else { value } }),
         MInst::FConst { sz, bits, .. } => Some(MInst::FConst { sz, rd: zero, bits }),
         MInst::VConst { bits, .. } => Some(MInst::VConst { rd: zero, bits }),
+        MInst::VConst256 { bits, .. } => Some(MInst::VConst256 { rd: zero, bits }),
         MInst::StackAddr { slot, off, .. } => Some(MInst::StackAddr { rd: zero, slot, off }),
         MInst::Lea { sz, mem: AMode::Base { disp, .. }, .. } => Some(MInst::Lea { sz, rd: zero, mem: AMode::Base { base: zero, disp } }),
         MInst::AluImm { op: op @ (AluOp::Add | AluOp::Sub), sz, flags: false, imm, .. } => {
@@ -287,7 +288,7 @@ pub(super) fn merge(lc: &mut LowerCtx, forward: &mut Vec<u32>, edits: &mut Vec<E
             }
             if matches!(
                 lc.insts[(be - l) as usize],
-                MInst::MovImm { .. } | MInst::FConst { .. } | MInst::VConst { .. } | MInst::StackAddr { .. } | MInst::SymbolAddr { got: false, .. }
+                MInst::MovImm { .. } | MInst::FConst { .. } | MInst::VConst { .. } | MInst::VConst256 { .. } | MInst::StackAddr { .. } | MInst::SymbolAddr { got: false, .. }
             ) {
                 moved_defs.push((be - l, lc.mblocks[s].start));
             }

@@ -65,6 +65,14 @@ pub struct AsmBlob {
 pub struct LowerCtx {
     pub win64: bool,
     pub msvc: bool,
+    /// Function target features enable AVX (`+avx` or higher).
+    pub avx: bool,
+    /// Function target features enable AVX2 (`+avx2` or higher).
+    pub avx2: bool,
+    /// Function uses 256-bit `ymm` values (`avx && func.uses_v256()`).
+    pub ymm: bool,
+    /// Any call in this function returns a `v256` value in `ymm`.
+    pub has_v256_call_ret: bool,
     /// ELF thread-local options (`None` on other formats).
     pub tls: Option<forge_codegen::TlsOptions>,
     // per value
@@ -283,7 +291,8 @@ pub(crate) fn load_op(ty: Type) -> LoadOp {
         Type::F32 => LoadOp::F32,
         Type::F64 => LoadOp::F64,
         Type::V128 => LoadOp::V128,
-        Type::I128 | Type::V256 => unreachable!(),
+        Type::V256 => LoadOp::V256,
+        Type::I128 => unreachable!(),
     }
 }
 
@@ -297,7 +306,8 @@ pub(crate) fn store_op(ty: Type) -> StoreOp {
         Type::F32 => StoreOp::F32,
         Type::F64 => StoreOp::F64,
         Type::V128 => StoreOp::V128,
-        Type::I128 | Type::V256 => unreachable!(),
+        Type::V256 => StoreOp::V256,
+        Type::I128 => unreachable!(),
     }
 }
 
@@ -313,8 +323,8 @@ impl<'a> Lower<'a> {
 
     pub fn run(&mut self) -> R<()> {
         let f = self.f;
-        if f.uses_v256() {
-            return Err(CodegenError::Unsupported("256-bit vectors (v256) are not yet supported on x86-64".into()));
+        if f.uses_v256() && !self.c.avx {
+            return Err(CodegenError::Unsupported("256-bit vectors (v256) require the `avx` target feature on x86-64".into()));
         }
         let c = &mut *self.c;
         let nv = f.values.len();
@@ -386,6 +396,7 @@ impl<'a> Lower<'a> {
         c.outgoing_align = 16;
         c.volatile_imm_store = false;
         c.has_calls = false;
+        c.has_v256_call_ret = false;
         c.tail_call = None;
         c.invoke_call = None;
         c.sret = None;
@@ -1365,7 +1376,7 @@ impl<'a> Lower<'a> {
                 }
                 let ty = self.ty(p);
                 let rd = if used { self.vreg(p) } else { sret.unwrap() };
-                if win64 && ty == Type::V128 {
+                if win64 && ty.is_vector() {
                     let ptr = match l {
                         ArgLoc::Reg(p) => rr(p),
                         ArgLoc::Stack(off) => {
@@ -1570,7 +1581,8 @@ impl<'a> Lower<'a> {
         for (p, r, ty) in moves {
             self.emit(copy_inst(ty, p, r));
         }
-        let info = self.add_info(CallInfo { uses, ..Default::default() });
+        let keeps_ymm = f.sig.returns.iter().any(|r| r.ty == Type::V256);
+        let info = self.add_info(CallInfo { uses, keeps_ymm, ..Default::default() });
         self.emit(MInst::Ret { info });
         Ok(())
     }
@@ -1674,7 +1686,7 @@ impl<'a> Lower<'a> {
         // A Win64 tail call inherits the caller's 32-byte home area. A vector
         // argument would point into a temporary in the departing frame.
         let home_size = if win64 { 32 } else { 0 };
-        if win64 && sig.params.iter().any(|p| p.ty == Type::V128) {
+        if win64 && sig.params.iter().any(|p| p.ty.is_vector()) {
             return None;
         }
         if abi.stack_size != home_size || !abi.args.iter().all(in_regs) || !abi.rets.iter().all(in_regs) {

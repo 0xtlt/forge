@@ -118,13 +118,41 @@ fn ordering_targets(f: &Function, after: &[Inst], cmp: Value, uses: &[u32]) -> O
     Some(outcomes.map(|v| table.cases.iter().find(|(k, _)| *k as u128 == v).map_or(table.default, |c| c.1)))
 }
 
-fn expand(f: &mut Function, b: Block, call: Inst, [a, rhs, len]: [Value; 3], uses: &[u32], short: bool) {
+/// Whether every use of `v` reads at most its sign: an `icmp` of it against
+/// zero. (A branch on it tests zero as well, but is left out: a use in a
+/// terminator is not worth the extra matching.)
+fn sign_compared(f: &Function, v: Value) -> bool {
+    let v = f.resolve(v);
+    for (_, i) in f.layout_insts() {
+        let InstData::Icmp { args: [x, y], .. } = *f.inst(i) else {
+            let mut uses = false;
+            f.for_each_arg(i, |a| uses |= f.resolve(a) == v);
+            if uses {
+                return false;
+            }
+            continue;
+        };
+        for (a, b) in [(x, y), (y, x)] {
+            if f.resolve(a) == v && !matches!(f.iconst_value(f.resolve(b)), Some(0)) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn expand(f: &mut Function, b: Block, call: Inst, [a, rhs, len]: [Value; 3], uses: &[u32], can_short: bool) {
     let pos = f.block_insts(b).iter().position(|&i| i == call).unwrap();
     let tie = tie_break(f, &f.block_insts(b)[pos + 1..], f.first_result(call), uses);
     let last = tie.map_or(call, |t| t.select);
     let old = f.first_result(last);
     let after = pos + if tie.is_some() { 3 } else { 1 };
     let targets = ordering_targets(f, &f.block_insts(b)[after..], old, uses);
+    // The short expansion computes memcmp's sign, not its value: it may stand
+    // in for the result only where every use reads it as a sign. The ordering
+    // pattern above proved that for its two compares; otherwise every use of
+    // the replaced value must be an `icmp` against zero.
+    let short = can_short && (targets.is_some() || sign_compared(f, old));
     let ty = f.value_type(old);
     let tail = f.blocks[b.index()].insts.split_off(after);
     f.blocks[b.index()].insts.truncate(pos);

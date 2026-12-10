@@ -913,6 +913,14 @@ pub fn switch_to_branches(f: &mut Function, cx: &PassCtx) -> bool {
             continue;
         }
         let mut cases = data.cases.clone();
+        // Case values are compared against the selector's bit pattern
+        // zero-extended to u64 ([`SwitchData`]): one past the selector's
+        // width can never match, and the tests below would fold it into the
+        // type (`2^32 + 1` of an i32 selector is not `1`).
+        cases.retain(|c| c.0 <= ty.mask());
+        if cases.is_empty() {
+            continue;
+        }
         cases.sort_by_key(|c| c.0);
         let same = |f: &Function, a: &BlockCall, b: &BlockCall| a.block == b.block && f.list(a.args) == f.list(b.args);
         let mut clusters: Vec<(u64, u64, BlockCall)> = Vec::new();
@@ -1080,6 +1088,26 @@ block1(result: i8):
         for x in [0u64, 1, 2, 3, u64::MAX - 1, u64::MAX] {
             let got = vm.call("class", &[Val::new(Type::I64, x.into())]).unwrap();
             assert_eq!(got[0].as_u64(), u64::from(matches!(x, 1 | 2 | u64::MAX)), "selector {x}");
+        }
+    }
+
+    #[test]
+    fn a_case_past_the_selector_width_never_matches() {
+        // Case values are compared against the selector's bit pattern
+        // zero-extended to u64 ([`SwitchData`]): `2^32 + 1` of an i32 selector
+        // can never match, and it must not be folded into `1`, nor extend a
+        // cluster past the width.
+        for (keys, hits) in [
+            (&[5u64, 6, 7, (1 << 32) + 1][..], &[5u64, 6, 7][..]),
+            (&[250, 251, 252, u32::MAX as u64, 1 << 32][..], &[250, 251, 252, u32::MAX as u64][..]),
+        ] {
+            let (m, changed) = classify(Type::I32, keys, false);
+            assert!(changed);
+            let mut vm = Interpreter::new(&m);
+            for x in 0..=260u32 {
+                let got = vm.call("class", &[Val::i32(x as i32)]).unwrap();
+                assert_eq!(got[0].as_u64(), u64::from(hits.contains(&(x as u64))), "selector {x}");
+            }
         }
     }
 }

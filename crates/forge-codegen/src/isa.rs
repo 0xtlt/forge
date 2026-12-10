@@ -308,6 +308,7 @@ pub struct CxxHandler {
 /// A literal shared by all loads of its low bits, at their widest width.
 pub struct Literal {
     pub bits: u128,
+    pub hi: u128,
     pub size: u32,
     pub offset: u32,
 }
@@ -317,10 +318,15 @@ pub fn append_literals(code: &mut Vec<u8>, pool: &mut [Literal], padding: u8) ->
     let align = pool.iter().map(|c| c.size).max().unwrap_or(4);
     code.resize(code.len().next_multiple_of(align as usize), padding);
     // Widest first keeps every narrower entry naturally aligned.
-    for size in [16, 8, 4] {
+    for size in [32, 16, 8, 4] {
         for c in pool.iter_mut().filter(|c| c.size == size) {
             c.offset = code.len() as u32;
-            code.extend_from_slice(&c.bits.to_le_bytes()[..size as usize]);
+            if size == 32 {
+                code.extend_from_slice(&c.bits.to_le_bytes());
+                code.extend_from_slice(&c.hi.to_le_bytes());
+            } else {
+                code.extend_from_slice(&c.bits.to_le_bytes()[..size as usize]);
+            }
         }
     }
     align
@@ -328,13 +334,18 @@ pub fn append_literals(code: &mut Vec<u8>, pool: &mut [Literal], padding: u8) ->
 
 /// Reuse a literal loaded at multiple widths, retaining its widest load.
 pub fn intern_literal(pool: &mut Vec<Literal>, bits: u128, size: u32) -> u32 {
-    let index = match pool.iter().position(|c| c.bits == bits) {
+    intern_literal256(pool, bits, 0, size)
+}
+
+/// Intern a literal up to 32 bytes wide (`lo` in bytes `0..16`, `hi` in bytes `16..32`).
+pub fn intern_literal256(pool: &mut Vec<Literal>, lo: u128, hi: u128, size: u32) -> u32 {
+    let index = match pool.iter().position(|c| c.bits == lo && c.hi == hi) {
         Some(i) => {
             pool[i].size = pool[i].size.max(size);
             i
         }
         None => {
-            pool.push(Literal { bits, size, offset: 0 });
+            pool.push(Literal { bits: lo, hi, size, offset: 0 });
             pool.len() - 1
         }
     };
@@ -556,4 +567,35 @@ pub trait TargetIsa: Send + Sync {
         func: &Function,
         ctx: &mut CodegenContext,
     ) -> Result<CompiledFunction, CodegenError>;
+}
+
+#[cfg(test)]
+mod literal256_tests {
+    use super::*;
+
+    #[test]
+    fn literal256_intern_and_append_aligns_to_32_bytes() {
+        let mut pool = Vec::new();
+        let i0 = intern_literal(&mut pool, 0x1122_3344, 4);
+        let i1 = intern_literal256(&mut pool, 0x0102_0304_0506_0708_090a_0b0c_0d0e_0f10, 0x1112_1314_1516_1718_191a_1b1c_1d1e_1f20, 32);
+        let i2 = intern_literal(&mut pool, 0xaabb_ccdd_eeff_0011, 16);
+        // Re-interning the same 32-byte literal reuses the entry.
+        assert_eq!(
+            intern_literal256(&mut pool, 0x0102_0304_0506_0708_090a_0b0c_0d0e_0f10, 0x1112_1314_1516_1718_191a_1b1c_1d1e_1f20, 32),
+            i1
+        );
+        // Same low 128 bits with different high 128 bits does not collide.
+        let i3 = intern_literal(&mut pool, 0x0102_0304_0506_0708_090a_0b0c_0d0e_0f10, 16);
+        assert_ne!(i3, i1);
+
+        let mut code = vec![0x90; 13];
+        let align = append_literals(&mut code, &mut pool, 0xCC);
+        assert_eq!(align, 32);
+        assert_eq!(pool[i1 as usize].offset, 32);
+        assert_eq!(pool[i2 as usize].offset, 64);
+        assert_eq!(pool[i3 as usize].offset, 80);
+        assert_eq!(pool[i0 as usize].offset, 96);
+        assert_eq!(&code[32..48], &0x0102_0304_0506_0708_090a_0b0c_0d0e_0f10u128.to_le_bytes());
+        assert_eq!(&code[48..64], &0x1112_1314_1516_1718_191a_1b1c_1d1e_1f20u128.to_le_bytes());
+    }
 }

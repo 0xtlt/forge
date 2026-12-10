@@ -532,9 +532,33 @@ pub(crate) fn codegen_intrinsic_call<'tcx>(
                 finish(fx, target);
                 return Ok(());
             };
+            if matches!(
+                intrinsic,
+                sym::atomic_xadd
+                    | sym::atomic_xsub
+                    | sym::atomic_and
+                    | sym::atomic_nand
+                    | sym::atomic_or
+                    | sym::atomic_xor
+            ) {
+                let rhs_ty = generic_args.type_at(1);
+                let rhs_ok = match elem_ty.kind() {
+                    ty::RawPtr(..) => matches!(rhs_ty.kind(), ty::Uint(ty::UintTy::Usize)),
+                    _ => rhs_ty == elem_ty,
+                };
+                if !rhs_ok {
+                    emit_invalid_monomorphization(
+                        fx,
+                        source_info.span,
+                        intrinsic,
+                        format_args!("expected basic integer or pointer type, found `{elem_ty}`"),
+                    );
+                    finish(fx, target);
+                    return Ok(());
+                }
+            }
             args!(fx, args => (ptr, val));
             let p = ptr.load_scalar(fx);
-            let layout = val.layout();
             let v = val.load_scalar(fx);
             if ty == Type::I128 {
                 let old = wide_atomic_rmw(fx, intrinsic, p, v);
@@ -556,7 +580,6 @@ pub(crate) fn codegen_intrinsic_call<'tcx>(
                 _ => AtomicRmwOp::Umin,
             };
             let old = fx.bcx.atomic_rmw(op, atomic_order(generic_args, generic_args.len() - 1), p, v);
-            let _ = layout;
             ret.write_cvalue(fx, CValue::by_val(old, elem_layout));
         }
         sym::atomic_cxchg | sym::atomic_cxchgweak => {
@@ -839,17 +862,24 @@ fn atomic_ty<'tcx>(
     layout: rustc_middle::ty::layout::TyAndLayout<'tcx>,
     source_info: mir::SourceInfo,
 ) -> Option<Type> {
-    let valid_kind = match layout.ty.kind() {
-        ty::Int(_) | ty::Uint(_) => true,
-        ty::RawPtr(..) => matches!(layout.backend_repr, BackendRepr::Scalar(_)),
-        _ => false,
+    let (valid_kind, expected_desc) = match intrinsic {
+        sym::atomic_max | sym::atomic_min => (matches!(layout.ty.kind(), ty::Int(_)), "basic integer type"),
+        sym::atomic_umax | sym::atomic_umin => (matches!(layout.ty.kind(), ty::Uint(_)), "basic integer type"),
+        _ => (
+            match layout.ty.kind() {
+                ty::Int(_) | ty::Uint(_) => true,
+                ty::RawPtr(..) => matches!(layout.backend_repr, BackendRepr::Scalar(_)),
+                _ => false,
+            },
+            "basic integer or pointer type",
+        ),
     };
     if !valid_kind {
         emit_invalid_monomorphization(
             fx,
             source_info.span,
             intrinsic,
-            format_args!("expected basic integer or pointer type, found `{}`", layout.ty),
+            format_args!("expected {expected_desc}, found `{}`", layout.ty),
         );
         return None;
     }
@@ -866,7 +896,7 @@ fn atomic_ty<'tcx>(
                 fx,
                 source_info.span,
                 intrinsic,
-                format_args!("expected basic integer or pointer type, found `{}`", layout.ty),
+                format_args!("expected {expected_desc}, found `{}`", layout.ty),
             );
             None
         }
