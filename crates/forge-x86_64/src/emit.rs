@@ -4936,7 +4936,10 @@ impl Emitter<'_> {
                 let opcode = if left { 0x0fa4 } else { 0x0fac } + u32::from(amt.is_none());
                 let conflict = d == h(rm) || (amt.is_none() && d == hw(RCX));
                 self.two_addr(sz, d, h(rn), conflict, |me, dest| {
-                    enc::rr(me.code, 0, sz == Sz::Q, opcode, h(rm), dest, 0);
+                    // A word operand needs its operand-size prefix: without it
+                    // `shld ax, dx, n` would be the 32-bit shift, which reads
+                    // bits of the source above 15 and writes the upper half.
+                    enc::rr(me.code, if sz == Sz::W { 0x66 } else { 0 }, sz == Sz::Q, opcode, h(rm), dest, 0);
                     if let Some(count) = amt { me.b(count); }
                 });
             }

@@ -1712,6 +1712,12 @@ fn cases() -> Vec<Case> {
     t.c(double(true, Q, r9, r9, rdi, None), "shld r9, rdi, cl");
     t.c(double(false, Q, rcx, rax, rdi, None), "mov r11, rax; shrd r11, rdi, cl; mov rcx, r11");
     t.c(double(true, Q, rsi, rdx, rsi, None), "mov r11, rdx; shld r11, rsi, cl; mov rsi, r11");
+    // 16-bit forms carry the 0x66 operand-size prefix, in both the immediate
+    // and the cl forms and through the conflict scratch.
+    t.c(double(true, W, rax, rcx, rdx, Some(5)), "mov eax, ecx; shld ax, dx, 5");
+    t.c(double(false, W, r8, r9, r10, Some(7)), "mov r8d, r9d; shrd r8w, r10w, 7");
+    t.c(double(true, W, r12, r12, r13, None), "shld r12w, r13w, cl");
+    t.c(double(false, W, rcx, rax, rdi, None), "mov r11d, eax; shrd r11w, di, cl; mov rcx, r11");
 
     alt_cases(&mut t);
     t.0
