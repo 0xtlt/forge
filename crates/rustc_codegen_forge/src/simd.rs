@@ -5256,7 +5256,7 @@ pub(crate) fn codegen_x86_avx2_helper_call<'tcx>(
     instance: rustc_middle::ty::Instance<'tcx>,
     args: &[Spanned<Operand<'tcx>>],
     ret_place: CPlace<'tcx>,
-    target: Option<forge_ir::Block>,
+    exit: crate::abi::CallExit,
 ) -> bool {
     if !v256_avx2_enabled(fx) || args.len() != 2 {
         return false;
@@ -5307,10 +5307,7 @@ pub(crate) fn codegen_x86_avx2_helper_call<'tcx>(
         fx.bcx.vselect(m, a, b)
     };
     store_v256(fx, ret_place, r);
-    match target {
-        Some(t) => fx.bcx.jump(t, &[]),
-        None => fx.bcx.trap(1),
-    }
+    exit.finish(fx);
     true
 }
 
@@ -5320,7 +5317,7 @@ pub(crate) fn codegen_x86_std_detect_call<'tcx>(
     instance: rustc_middle::ty::Instance<'tcx>,
     args: &[Spanned<Operand<'tcx>>],
     ret_place: CPlace<'tcx>,
-    target: Option<forge_ir::Block>,
+    exit: crate::abi::CallExit,
 ) -> bool {
     if fx.tcx.sess.target.arch != rustc_target::spec::Arch::X86_64 {
         return false;
@@ -5332,10 +5329,7 @@ pub(crate) fn codegen_x86_std_detect_call<'tcx>(
     let finish_false = |fx: &mut FunctionCx<'_, '_, 'tcx>| {
         let z = fx.bcx.iconst(Type::I8, 0);
         ret_place.write_cvalue(fx, CValue::by_val(z, ret_place.layout()));
-        match target {
-            Some(t) => fx.bcx.jump(t, &[]),
-            None => fx.bcx.trap(1),
-        }
+        exit.finish(fx);
     };
     let parent = fx.tcx.parent(did);
     let parent_path = fx.tcx.def_path(parent).to_string_no_crate_verbose();

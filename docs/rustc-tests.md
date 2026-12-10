@@ -64,8 +64,8 @@ Per-mode breakdown of the 22,136 executed `tests/ui` tests (22,954 total minus 8
    - **28** — Externally implementable items (`tests/ui/eii/`) symbol linkage / version-script errors.
    - **22** — Unsupported SIMD widths/intrinsics (`4-byte SIMD vectors`, `simd_gather`) and invalid-monomorphization SIMD tests.
    - **18** — Runtime execution failures across all 4,235 executed tests (4,805 codegen+exec tests including 570 `build-pass`; zero `SIGSEGV`, zero `SIGILL`, zero timeouts):
-     - **12** in `tests/ui/codegen/equal-pointers-unequal/*` (LLVM pointer-provenance optimization tests).
-     - **1** `SIGABRT` stack overflow in `tests/ui/explicit-tail-calls/recursion-etc.rs` (unstable guaranteed tail-call elimination).
+     - **12** in `tests/ui/codegen/equal-pointers-unequal/*`, expected: these `known-bug` tests (rust-lang/rust#107975) record what LLVM does with the addresses of two locals whose scopes ended. 9 of them pass only when the compiler contradicts itself (`a == b` folded to `false`, then both locals given one address); Forge gives every comparison the same answer. The 3 `inline2.rs` tests assert that both locals share one address, and Forge gives each local its own stack slot.
+     - **1** `SIGABRT` stack overflow in `tests/ui/explicit-tail-calls/recursion-etc.rs`, fixed since this measurement: `become` left its call and return in two blocks at opt-level 0, which kept the backends from emitting the jump.
      - **5** individual runtime assertion/panic mismatches: `asm/x86_64/may_unwind.rs`, `attributes/fn-align-dyn.rs`, `lto/thin-lto-inlines2.rs`, `mir/mir_raw_fat_ptr.rs`, `statics/const_generics.rs#opt`.
    - **12** — C-variadic function definitions (`c-variadic/`, `abi/variadic-ffi.rs`), explicitly unsupported by Forge.
    - **8** — Explicit LLVM-only CLI/remark tests (`-Cllvm-args`, `-Zremark`, `--emit=llvm-ir`).

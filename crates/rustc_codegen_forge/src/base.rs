@@ -1477,22 +1477,7 @@ fn codegen_terminator_inner<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, bb_data: &'
             );
         }
         TerminatorKind::TailCall { func, args, fn_span } => {
-            // Lower as a normal call followed by a return.
-            let ret = fx.get_local_place(RETURN_PLACE);
-            let dest_local_place = Place::return_place();
-            let _ = ret;
-            let tmp_block = fx.bcx.create_block();
-            crate::abi::codegen_terminator_call_to_block(
-                fx,
-                mir::SourceInfo { span: *fn_span, ..source_info },
-                func,
-                args,
-                dest_local_place,
-                Some(tmp_block),
-            );
-            fx.bcx.switch_to_block(tmp_block);
-            fx.bcx.seal_block(tmp_block);
-            crate::abi::codegen_return(fx);
+            crate::abi::codegen_tail_call(fx, mir::SourceInfo { span: *fn_span, ..source_info }, func, args);
         }
         TerminatorKind::InlineAsm { template, operands, options, targets, .. } => {
             codegen_inline_asm(fx, source_info.span, template, operands, *options, targets);
