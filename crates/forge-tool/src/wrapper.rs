@@ -1028,14 +1028,20 @@ impl<'a> Invocation<'a> {
         self.is_exec_hardlink_eligible_output_with_bin_name(o, std::env::var_os("CARGO_BIN_NAME").is_some())
     }
 
+    /// The unit's last `-C opt-level` (rustc's own default is `0`), as
+    /// rustc reads it: the last one wins.
+    fn opt_level(&self) -> &str {
+        codegen_options(self.hashed.iter().copied())
+            .filter_map(|(k, v)| (k.as_ref() == "opt-level").then_some(v.unwrap_or("0")))
+            .last()
+            .unwrap_or("0")
+    }
+
     fn job_profile(&self) -> crate::scheduler::JobProfile {
         let tag = if self.is_check() {
             "check".to_string()
         } else {
-            let opt = codegen_options(self.hashed.iter().copied())
-                .filter_map(|(k, v)| (k.as_ref() == "opt-level").then_some(v.unwrap_or("0")))
-                .last()
-                .unwrap_or("0");
+            let opt = self.opt_level();
             if self.is_link() {
                 format!("opt{opt}-link")
             } else {
@@ -6038,6 +6044,15 @@ fn run_invocation(
     code
 }
 
+/// Whether this unit gets rustc's parallel front-end. It costs about a
+/// tenth more CPU for the same work, and on a 4-core x86-64 host measured
+/// no less wall time even with `-j 1` and idle cores, when the code is
+/// unoptimized; optimized builds keep it (see `front::run_cargo`).
+/// `asked`: `FORGE_THREADS` named a number.
+fn wants_parallel_frontend(opt_level: &str, asked: bool) -> bool {
+    asked || opt_level != "0"
+}
+
 /// The `-Zthreads` to add for the front-end's `threads`, given the unit's own
 /// arguments. rustc refuses `-Zthreads` next to `--jobs-frontend` (the user's
 /// choice then stands) and above `--jobs` / `-j` (it is lowered to that).
@@ -6136,8 +6151,17 @@ fn run_unit(
     let codegen = inv.emit.iter().any(|e| !matches!(*e, "dep-info" | "metadata"));
     let threads = if uses_forge || !codegen { &ctx.threads } else { &ctx.llvm_threads };
     let clippy = is_clippy_driver(&compiler[0]);
-    // Clippy is not tested with the parallel frontend.
-    if let Some(n) = threads.as_deref().filter(|_| !clippy).and_then(|n| frontend_threads_arg(n, expanded)) {
+    // Clippy is not tested with the parallel frontend. Nor is it given to
+    // unoptimized code unless FORGE_THREADS asks: measured on a 4-core x86-64
+    // host, four threads cost 10-17% more CPU and never less wall time than
+    // one (13.0 vs 12.0 s even with -j 1 and idle cores), for 1-1.5% more
+    // instructions. Optimized code keeps it (see `front::run_cargo`).
+    let parallel_frontend = wants_parallel_frontend(inv.opt_level(), std::env::var_os("__FORGE_THREADS_ASKED").is_some());
+    if let Some(n) = threads
+        .as_deref()
+        .filter(|_| !clippy && parallel_frontend)
+        .and_then(|n| frontend_threads_arg(n, expanded))
+    {
         extra.push(n);
     }
     let cwd_path = std::env::current_dir().unwrap_or_default();
@@ -6544,6 +6568,32 @@ mod tests {
         assert_eq!(threads("-Zunstable-options --jobs=auto"), None);
         // Other options that only start alike.
         assert_eq!(threads("-C link-arg=-j2 --jobs-backend=1"), Some("-Zthreads=4".into()));
+    }
+
+    #[test]
+    fn the_parallel_frontend_is_for_optimized_code_or_when_asked() {
+        // The dev profile: rustc's default opt-level, and the profile
+        // every unoptimized unit carries.
+        assert!(!wants_parallel_frontend("0", false));
+        // FORGE_THREADS, for the user who measured it on their machine.
+        assert!(wants_parallel_frontend("0", true));
+        for opt in ["1", "2", "3", "s", "z"] {
+            assert!(wants_parallel_frontend(opt, false), "opt-level={opt}");
+        }
+    }
+
+    #[test]
+    fn opt_level_is_the_last_codegen_option_rustc_reads() {
+        let base = "--crate-name a --emit=dep-info,metadata,link --out-dir /t src/lib.rs";
+        let opt = |cmd: &str| parse_invocation(cmd).unwrap().opt_level().to_string();
+        // No flag: rustc assumes 0, the dev profile.
+        assert_eq!(opt(base), "0");
+        assert_eq!(opt(&format!("{base} -C opt-level=3")), "3");
+        // The last one wins, in either spelling and with either flag.
+        assert_eq!(opt(&format!("{base} -C opt-level=3 --codegen opt-level=2")), "2");
+        assert_eq!(opt(&format!("{base} --codegen opt-level=2 -Copt-level=1")), "1");
+        // Codegen option names take underscores as hyphens.
+        assert_eq!(opt(&format!("{base} -C opt-level=3 -C opt_level=0")), "0");
     }
 
     #[test]

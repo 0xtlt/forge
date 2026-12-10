@@ -4854,8 +4854,15 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, install_bins: bool) -> CargoRun
     // 19-26% less wall time for 13-24% more CPU with 4 threads, which is why
     // only `max` has 4 (see `power.rs`). rustc takes the extra threads from
     // its jobserver, so the machine is not oversubscribed.
+    //
+    // Unoptimized units do not get it (the wrapper drops it at opt-level 0)
+    // unless FORGE_THREADS asks: on a 4-core x86-64 host it measured 10-17%
+    // more CPU and no less wall time for dev-profile builds, at -j 1 too.
     let asked = std::env::var("FORGE_THREADS").is_ok_and(|v| !v.is_empty());
     let allow_nightly_flags = tc.nightly() && !crate::wrapper::rustc_bootstrap_disabled();
+    if asked {
+        cmd.env("__FORGE_THREADS_ASKED", "1");
+    }
     for (name, threads) in [("__FORGE_THREADS", budget.threads), ("__FORGE_LLVM_THREADS", budget.llvm_threads)] {
         match frontend_threads(threads, asked, broken).filter(|_| allow_nightly_flags) {
             Some(threads) => cmd.env(name, threads.to_string()),
