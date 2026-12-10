@@ -441,6 +441,7 @@ fn env(nregs: usize) -> RegEnv {
         allocatable: [(0..nregs as u8).map(PReg).collect(), vec![PReg(100), PReg(101)]],
         callee_saved: callee,
         partially_saved: PRegSet::EMPTY,
+        vector_units: 2,
     }
 }
 
@@ -631,6 +632,7 @@ fn split_value_matches_most_switch_edges() {
         allocatable: [vec![PReg(0), PReg(1), PReg(2)], vec![]],
         callee_saved: PRegSet::EMPTY,
         partially_saved: PRegSet::EMPTY,
+        vector_units: 2,
     };
 
     // All three arms read the same value after calls. Layout puts the
@@ -671,6 +673,7 @@ fn merge_coalesces_three_of_four_predecessors() {
         allocatable: [vec![PReg(0), PReg(1)], vec![]],
         callee_saved: PRegSet::EMPTY,
         partially_saved: PRegSet::EMPTY,
+        vector_units: 2,
     };
 
     f.begin_block();
@@ -730,6 +733,7 @@ fn vector_recolor_respects_partial_call_clobbers() {
         allocatable: [vec![], vec![caller, partial, full]],
         callee_saved: PRegSet::EMPTY.with(partial).with(full),
         partially_saved: PRegSet::EMPTY.with(partial),
+        vector_units: 2,
     };
     let call = f.add_clobber_set(PRegSet::EMPTY.with(caller));
 
@@ -762,6 +766,7 @@ fn recoloring_does_not_add_vector_cycle_spills() {
         allocatable: [vec![], vec![r0, r1, r2]],
         callee_saved: PRegSet::EMPTY,
         partially_saved: PRegSet::EMPTY,
+        vector_units: 2,
     };
     f.begin_block();
     copy_test_inst(&mut f, &[(a.into(), Def)], 0, NO_CLOBBER);
@@ -1085,7 +1090,7 @@ fn venv(nf: usize) -> (RegEnv, PRegSet, PRegSet) {
             clob.insert(*r);
         }
     }
-    (RegEnv { allocatable: [ints, floats], callee_saved: callee, partially_saved: partial }, clob, partial)
+    (RegEnv { allocatable: [ints, floats], callee_saved: callee, partially_saved: partial, vector_units: 2 }, clob, partial)
 }
 
 fn gen_vec_prog(seed: u64, nf: usize) -> VProg {
@@ -1465,6 +1470,234 @@ fn random_vector_programs() {
     assert!(vector_cycle_slots > 10, "only {vector_cycle_slots} programs broke a 128-bit cycle");
 }
 
+fn vconst4(c: RegClass, x: u64) -> [u64; 4] {
+    if c == RegClass::Vector {
+        [
+            x,
+            x.rotate_left(17) ^ 0x0123_4567_89ab_cdef,
+            x.rotate_left(33) ^ 0xfedc_ba98_7654_3210,
+            x.rotate_left(49) ^ 0xa5a5_5a5a_f0f0_0f0f,
+        ]
+    } else {
+        [x, 0, 0, 0]
+    }
+}
+
+fn vcall4(x: [u64; 4]) -> [u64; 4] {
+    [
+        x[0].wrapping_mul(3) ^ 7,
+        x[1].rotate_left(9) ^ 0x55,
+        x[2].wrapping_mul(5) ^ 0xaa,
+        x[3].rotate_left(13) ^ 0x33,
+    ]
+}
+
+fn run_vec4_ref(p: &VProg) -> Vec<u64> {
+    let f = &p.f;
+    let cls = |v: VReg| f.vreg_class[v.index()];
+    let mut vals = vec![[0u64; 4]; f.vreg_class.len()];
+    let mut out = Vec::new();
+    let mut b = 0usize;
+    let mut abi = [0u64; 4];
+    for _step in 0..100_000 {
+        let bl = f.blocks[b];
+        let mut next = None;
+        for i in bl.inst_start..bl.inst_end {
+            match p.insts[i as usize] {
+                VI::Const(d, c) => vals[d.index()] = vconst4(cls(d), c),
+                VI::Op(d, a, x, k) => {
+                    let (va, vx) = (vals[a.index()], vals[x.index()]);
+                    vals[d.index()] = if cls(d) == RegClass::Vector {
+                        [op(va[0], vx[0], k), op(va[1], vx[1], k), op(va[2], vx[2], k), op(va[3], vx[3], k)]
+                    } else {
+                        [op(va[0], vx[0], k), 0, 0, 0]
+                    };
+                }
+                VI::Mov(d, a) => vals[d.index()] = vals[a.index()],
+                VI::Out(a) => {
+                    out.push(vals[a.index()][0]);
+                    if cls(a) == RegClass::Vector {
+                        out.extend_from_slice(&vals[a.index()][1..4]);
+                    }
+                }
+                VI::Call => {}
+                VI::ToPreg(_, v) => abi = vals[v.index()],
+                VI::CallP(..) => abi = vcall4(abi),
+                VI::FromPreg(v, _) => {
+                    vals[v.index()] = if cls(v) == RegClass::Vector { abi } else { [abi[0], 0, 0, 0] };
+                }
+                VI::CondBr(a) => {
+                    let s = f.block_succs(b);
+                    next = Some(if vals[a.index()][0] != 0 { s[0] } else { s[1] } as usize);
+                }
+                VI::Jump => next = Some(f.block_succs(b)[0] as usize),
+                VI::Ret => return out,
+            }
+        }
+        let nb = next.unwrap();
+        let args: Vec<[u64; 4]> = f.block_args(b).iter().map(|a| vals[a.index()]).collect();
+        for (p, v) in f.block_params(nb).iter().zip(args) {
+            vals[p.index()] = v;
+        }
+        b = nb;
+    }
+    panic!("reference run did not terminate");
+}
+
+fn run_vec4_alloc(p: &VProg, o: &RaOutput, nf: usize, seed: u64) -> Vec<u64> {
+    let f = &p.f;
+    let (_, clob, partial) = venv(nf);
+    let cls = |v: VReg| f.vreg_class[v.index()];
+    let mut rng = Rng(seed | 1);
+    let mut regs = [[0xdead_beef_u64, 0xfeed_u64, 0xcafe_u64, 0xbabe_u64]; 128];
+    let mut stack = vec![0xbad_u64; o.num_spill_slots as usize];
+    let mut scratch = 0u64;
+    let mut out = Vec::new();
+    let mut b = 0usize;
+    let consts: std::collections::HashMap<u32, u64> =
+        p.insts.iter().filter_map(|t| if let VI::Const(d, c) = t { Some((d.0, *c)) } else { None }).collect();
+    for _step in 0..100_000 {
+        let bl = f.blocks[b];
+        let mut next = None;
+        for i in bl.inst_start..bl.inst_end {
+            let mut ei = o.edits.partition_point(|e| e.gap < i);
+            while ei < o.edits.len() && o.edits[ei].gap == i {
+                let e = o.edits[ei];
+                let wide = e.class == RegClass::Vector;
+                let slot = |s: u32| {
+                    assert!(!wide || s.is_multiple_of(2), "256-bit spill slot {s} not 16-byte aligned");
+                    let end = s + if wide { 4 } else { 1 };
+                    assert!(end <= o.num_spill_slots, "slot {s}..{end} out of spill area {}", o.num_spill_slots);
+                    s as usize
+                };
+                let v = match e.from {
+                    Loc::Reg(r) => regs[r.index()],
+                    Loc::Stack(s) => {
+                        let s = slot(s);
+                        if wide {
+                            [stack[s], stack[s + 1], stack[s + 2], stack[s + 3]]
+                        } else {
+                            [stack[s], 0, 0, 0]
+                        }
+                    }
+                    Loc::Scratch => {
+                        assert!(!wide, "256-bit value moved through the 64-bit scratch");
+                        [scratch, 0, 0, 0]
+                    }
+                    Loc::Remat(v) => [consts[&v], 0, 0, 0],
+                    Loc::RematBase(_, _) => panic!("unexpected RematBase in vector test"),
+                };
+                match e.to {
+                    Loc::Reg(r) => {
+                        regs[r.index()] = if wide { v } else { [v[0], rng.next(), rng.next(), rng.next()] };
+                    }
+                    Loc::Stack(s) => {
+                        let s = slot(s);
+                        stack[s] = v[0];
+                        if wide {
+                            stack[s + 1] = v[1];
+                            stack[s + 2] = v[2];
+                            stack[s + 3] = v[3];
+                        }
+                    }
+                    Loc::Scratch => {
+                        assert!(!wide, "256-bit value moved through the 64-bit scratch");
+                        scratch = v[0];
+                    }
+                    Loc::Remat(_) | Loc::RematBase(_, _) => panic!("move into a remat location"),
+                }
+                ei += 1;
+            }
+            let ri = f.insts[i as usize];
+            let al = |k: usize| o.allocs[ri.op_start as usize + k].index();
+            let clobber = |regs: &mut [[u64; 4]; 128], rng: &mut Rng| {
+                for r in clob.iter() {
+                    regs[r.index()] = [rng.next(), rng.next(), rng.next(), rng.next()];
+                }
+                // Win64 preserves the low 128 bits of xmm6..15 and clobbers the upper 128 bits.
+                for r in partial.iter() {
+                    regs[r.index()][2] = rng.next();
+                    regs[r.index()][3] = rng.next();
+                }
+            };
+            match p.insts[i as usize] {
+                VI::Const(d, c) => {
+                    let v = vconst4(cls(d), c);
+                    regs[al(0)] = if cls(d) == RegClass::Vector { v } else { [v[0], rng.next(), rng.next(), rng.next()] };
+                }
+                VI::Op(d, _, _, k) => {
+                    let (va, vx) = (regs[al(1)], regs[al(2)]);
+                    regs[al(0)] = if cls(d) == RegClass::Vector {
+                        [op(va[0], vx[0], k), op(va[1], vx[1], k), op(va[2], vx[2], k), op(va[3], vx[3], k)]
+                    } else {
+                        [op(va[0], vx[0], k), rng.next(), rng.next(), rng.next()]
+                    };
+                }
+                VI::Mov(d, _) | VI::FromPreg(d, _) => {
+                    let v = regs[al(1)];
+                    regs[al(0)] = if cls(d) == RegClass::Vector { v } else { [v[0], rng.next(), rng.next(), rng.next()] };
+                }
+                VI::ToPreg(_, a) => {
+                    let v = regs[al(1)];
+                    regs[al(0)] = if cls(a) == RegClass::Vector { v } else { [v[0], rng.next(), rng.next(), rng.next()] };
+                }
+                VI::Out(a) => {
+                    out.push(regs[al(0)][0]);
+                    if cls(a) == RegClass::Vector {
+                        out.extend_from_slice(&regs[al(0)][1..4]);
+                    }
+                }
+                VI::Call => clobber(&mut regs, &mut rng),
+                VI::CallP(..) => {
+                    let v = vcall4(regs[al(1)]);
+                    clobber(&mut regs, &mut rng);
+                    regs[al(0)] = v;
+                }
+                VI::CondBr(_) => {
+                    let s = f.block_succs(b);
+                    next = Some(if regs[al(0)][0] != 0 { s[0] } else { s[1] } as usize);
+                }
+                VI::Jump => next = Some(f.block_succs(b)[0] as usize),
+                VI::Ret => return out,
+            }
+        }
+        b = next.unwrap();
+    }
+    panic!("allocated run did not terminate");
+}
+
+#[test]
+fn random_vector_256_programs() {
+    let mut ra = RegAllocator::new();
+    let mut o = RaOutput::default();
+    let mut vector_cycle_slots = 0;
+    for seed in 1..seeds(2000) {
+        let nf = 3 + (seed % 6) as usize;
+        let p = gen_vec_prog(seed, nf);
+        let (mut e, _, _) = venv(nf);
+        e.vector_units = 4;
+        if let Err(err) = ra.run(&p.f, &e, &mut o) {
+            let listing: Vec<String> = p.insts.iter().enumerate().map(|(i, t)| format!("{i}: {t:?}")).collect();
+            panic!("seed {seed}: {err}\n{}\n{}", listing.join("\n"), ra.dump());
+        }
+        if ra.vector_scratch_slot != NONE {
+            vector_cycle_slots += 1;
+        }
+        let want = run_vec4_ref(&p);
+        let got = run_vec4_alloc(&p, &o, nf, seed);
+        assert_eq!(
+            want,
+            got,
+            "seed {seed} nf {nf}\nprog {:?}\nclasses {:?}\nallocs {:?}\nedits {:?}",
+            p.insts,
+            p.f.vreg_class,
+            o.allocs,
+            o.edits
+        );
+    }
+    assert!(vector_cycle_slots > 10, "only {vector_cycle_slots} programs broke a 256-bit cycle");
+}
+
 #[test]
 fn loop_counter_that_crosses_a_call_stays_in_one_register() {
     // The counter i is passed around the loop as j = i op n, which lives
@@ -1761,7 +1994,7 @@ fn unsettled_forward_reloads_do_not_cross_unwind_edge() {
 /// `color_spill_slots` on `edits` (of a function with `slots` slots).
 fn colored(f: &RaFunc, allocs: &[PReg], edits: Vec<Edit>, slots: u32) -> RaOutput {
     let mut o = RaOutput { allocs: allocs.to_vec(), edits, num_spill_slots: slots, ..Default::default() };
-    color_spill_slots(f, &[], &mut o);
+    color_spill_slots(f, &env(4), &[], &mut o);
     o
 }
 
@@ -1861,7 +2094,12 @@ fn slots_of_calls_in_a_row_share_the_frame() {
     // Each call finds two values live, and no two calls the same ones:
     // two places do for all six.
     let mut f = RaFunc::default();
-    let e = RegEnv { allocatable: [(0..4).map(PReg).collect(), vec![]], callee_saved: PRegSet::EMPTY, partially_saved: PRegSet::EMPTY };
+    let e = RegEnv {
+        allocatable: [(0..4).map(PReg).collect(), vec![]],
+        callee_saved: PRegSet::EMPTY,
+        partially_saved: PRegSet::EMPTY,
+        vector_units: 2,
+    };
     let c = f.add_clobber_set((0..4).fold(PRegSet::EMPTY, |s, r| s.with(PReg(r))));
     f.begin_block();
     for _ in 0..3 {

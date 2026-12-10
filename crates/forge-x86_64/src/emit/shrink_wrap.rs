@@ -401,6 +401,7 @@ fn analyze_guard_block(
             MInst::MovImm { rd, .. }
             | MInst::FConst { rd, .. }
             | MInst::VConst { rd, .. }
+            | MInst::VConst256 { rd, .. }
             | MInst::SymbolAddr { rd, .. }
             | MInst::Load { rd, mem: AMode::InArg { .. }, .. }
                 if !rd.is_virtual() && callee_saved.contains(rd.to_preg()) =>
@@ -1073,6 +1074,10 @@ mod tests {
             win64: false,
             win64_abi: false,
             msvc: false,
+            avx: false,
+            avx2: false,
+            ymm: false,
+            needs_vzeroupper: false,
             xscratch: 15,
             needs_frame: true,
             saved: vec![regs::RBX],

@@ -74,6 +74,8 @@ pub struct X64Isa {
     triple: Triple,
     sysv_env: RegEnv,
     win64_env: RegEnv,
+    sysv_avx_env: RegEnv,
+    win64_avx_env: RegEnv,
     darwin: bool,
     tls: TlsOptions,
 }
@@ -84,12 +86,44 @@ struct Scratch {
     emit: emit::EmitCtx,
 }
 
+/// True when `func`'s declaration enables AVX (or a feature that implies AVX).
+pub(crate) fn func_has_avx(decls: &ModuleDecls, func: &Function) -> bool {
+    decls.func_by_name(&func.name).is_some_and(|id| {
+        decls.func(id).target_features().iter().any(|feat| {
+            matches!(
+                feat.as_str(),
+                "avx" | "avx2" | "fma" | "f16c" | "vaes" | "vpclmulqdq" | "avx512f" | "avx512bw" | "avx512vl" | "avx512dq"
+            )
+        })
+    })
+}
+
+/// True when `func`'s declaration enables AVX2 (or a feature that implies AVX2).
+pub(crate) fn func_has_avx2(decls: &ModuleDecls, func: &Function) -> bool {
+    decls.func_by_name(&func.name).is_some_and(|id| {
+        decls.func(id).target_features().iter().any(|feat| {
+            matches!(feat.as_str(), "avx2" | "vaes" | "avx512f" | "avx512bw" | "avx512vl" | "avx512dq")
+        })
+    })
+}
+
 impl X64Isa {
     pub fn new(triple: Triple) -> Self {
         let darwin = triple.is_darwin();
         let sysv_env = regs::reg_env();
         let win64_env = regs::win64_reg_env();
-        X64Isa { triple, sysv_env, win64_env, darwin, tls: TlsOptions::default() }
+        let sysv_avx_env = regs::avx_reg_env();
+        let win64_avx_env = regs::win64_avx_reg_env();
+        X64Isa { triple, sysv_env, win64_env, sysv_avx_env, win64_avx_env, darwin, tls: TlsOptions::default() }
+    }
+
+    fn select_env(&self, win64: bool, ymm: bool) -> &RegEnv {
+        match (win64, ymm) {
+            (false, false) => &self.sysv_env,
+            (true, false) => &self.win64_env,
+            (false, true) => &self.sysv_avx_env,
+            (true, true) => &self.win64_avx_env,
+        }
     }
 
     /// What thread-local accesses may assume about the output (ELF only).
@@ -120,9 +154,12 @@ impl TargetIsa for X64Isa {
         func: &Function,
         ctx: &mut CodegenContext,
     ) -> Result<CompiledFunction, CodegenError> {
-        if func.uses_v256() {
+        let avx = func_has_avx(decls, func);
+        let avx2 = func_has_avx2(decls, func);
+        let ymm = avx && func.uses_v256();
+        if func.uses_v256() && !avx {
             return Err(CodegenError::Unsupported(format!(
-                "{}: 256-bit vectors (v256) are not yet supported on x86-64",
+                "{}: 256-bit vectors (v256) require the `avx` target feature on x86-64",
                 func.name
             )));
         }
@@ -160,11 +197,14 @@ impl TargetIsa for X64Isa {
         let r = (|| {
             s.lower.win64 = self.triple.format == forge_codegen::BinaryFormat::Coff;
             s.lower.msvc = self.triple.is_msvc();
+            s.lower.avx = avx;
+            s.lower.avx2 = avx2;
+            s.lower.ymm = ymm;
             s.lower.canary_slot = canary_slot;
             s.lower.tls = if self.elf() { Some(self.tls) } else { None };
             let mut l = lower::Lower { f: func, decls, c: &mut s.lower, darwin: self.darwin, cur_block: 0, cur_pos: 0 };
             l.run()?;
-            let env = if abi::uses_win64(&func.sig, s.lower.win64) { &self.win64_env } else { &self.sysv_env };
+            let env = self.select_env(abi::uses_win64(&func.sig, s.lower.win64), ymm);
             emit::finish(&mut s.lower, &mut s.emit, env, func, decls, self.darwin)
         })();
         ctx.put_isa_scratch(s);
@@ -200,14 +240,19 @@ impl X64Isa {
         let protected = forge_codegen::stack_protect::protect(parent, forge_codegen::stack_protect::FailHandler::SecurityCheckCookie);
         let canary = protected.as_ref().map(|(_, slot)| slot.0);
         let parent = protected.as_ref().map_or(parent, |(f, _)| f);
+        let avx = func_has_avx(decls, func);
+        let avx2 = func_has_avx2(decls, func);
+        let ymm = avx && func.uses_v256();
         let mut pieces = Vec::with_capacity(o.funclets.len());
-        pieces.push(self.compile_piece(decls, parent, canary, emit::EhFrame::Parent, None, ctx)?);
+        pieces.push(self.compile_piece(decls, parent, canary, emit::EhFrame::Parent, None, (avx, avx2, ymm), ctx)?);
         let parent_slot_off = pieces[0].1.slot_off.clone();
         for fl in &o.funclets[1..] {
             let landing = matches!(fl.kind, forge_codegen::wineh::FuncletKind::Catch { .. }).then_some(id);
             let eh = emit::EhFrame::Funclet { parent_slot_off: parent_slot_off[..o.funclets[0].func.slots.len()].to_vec() };
             let legal = forge_codegen::legalize::legalize_i128(&fl.func, decls, &mut ctx.legalize)?;
-            pieces.push(self.compile_piece(decls, legal.as_ref().unwrap_or(&fl.func), None, eh, landing, ctx)?);
+            let fl_func = legal.as_ref().unwrap_or(&fl.func);
+            let fl_ymm = avx && fl_func.uses_v256();
+            pieces.push(self.compile_piece(decls, fl_func, None, eh, landing, (avx, avx2, fl_ymm), ctx)?);
         }
         funclets::assemble(o, pieces, id, typeinfo).map_err(|e| match e {
             CodegenError::Invalid(m) => CodegenError::Invalid(format!("{}: {m}", func.name)),
@@ -216,6 +261,7 @@ impl X64Isa {
     }
 
     /// Lowers and emits one piece of a function with funclets.
+    #[allow(clippy::too_many_arguments)]
     fn compile_piece(
         &self,
         decls: &ModuleDecls,
@@ -223,13 +269,18 @@ impl X64Isa {
         canary_slot: Option<u32>,
         eh: emit::EhFrame,
         landing_of: Option<forge_ir::FuncId>,
+        features: (bool, bool, bool),
         ctx: &mut CodegenContext,
     ) -> Result<(CompiledFunction, emit::EhOut), CodegenError> {
+        let (avx, avx2, ymm) = features;
         let mut s = ctx.take_isa_scratch::<Scratch>();
         let funclet = matches!(eh, emit::EhFrame::Funclet { .. });
         let r = (|| {
             s.lower.win64 = true;
             s.lower.msvc = true;
+            s.lower.avx = avx;
+            s.lower.avx2 = avx2;
+            s.lower.ymm = ymm;
             s.lower.canary_slot = canary_slot;
             s.lower.tls = None;
             s.lower.funclet = funclet;
@@ -237,7 +288,7 @@ impl X64Isa {
             s.emit.eh = Some(eh);
             let mut l = lower::Lower { f, decls, c: &mut s.lower, darwin: self.darwin, cur_block: 0, cur_pos: 0 };
             l.run()?;
-            let env = if abi::uses_win64(&f.sig, true) { &self.win64_env } else { &self.sysv_env };
+            let env = self.select_env(abi::uses_win64(&f.sig, true), ymm);
             let cf = emit::finish(&mut s.lower, &mut s.emit, env, f, decls, self.darwin)?;
             Ok((cf, std::mem::take(&mut s.emit.eh_out)))
         })();

@@ -23,7 +23,8 @@ use std::path::Path;
 use std::process::Command;
 
 use forge_codegen::{PReg, Reg};
-use forge_x86_64::emit::encode_inst;
+use forge_x86_64::emit::{encode_inst, encode_inst_avx};
+use forge_x86_64::encode::{self as enc, Mem, VexMap, VexPp};
 use forge_x86_64::inst::*;
 use object::{Object, ObjectSection, ObjectSymbol};
 
@@ -2551,4 +2552,219 @@ fn memory_and_packed_forms_match_the_assembler() {
     }
 
     check("memory-and-packed", &t.0);
+}
+
+fn check_bytes(tag: &str, cases: &[(Vec<u8>, String)]) {
+    let dummy: Vec<Case> = cases
+        .iter()
+        .map(|(_, asm)| Case { mi: MInst::Mfence, flags_live: false, asm: asm.clone(), alt: None })
+        .collect();
+    let Some(expected) = assemble(tag, &dummy) else {
+        eprintln!("clang cannot assemble x86-64 here; skipping the x86-64 encoding test ({tag})");
+        return;
+    };
+    let mut report = String::new();
+    let mut failed = 0;
+    for (i, ((got, asm), want)) in cases.iter().zip(&expected).enumerate() {
+        if got != want {
+            failed += 1;
+            writeln!(report, "case {i}:\n  asm:   {asm}\n  forge: {}\n  clang: {}", hex(got), hex(want)).unwrap();
+        }
+    }
+    if failed != 0 {
+        panic!("{failed} of {} encodings differ in {tag}:\n{report}", cases.len());
+    }
+    eprintln!("x86-64 encoding ({tag}): {} cases match the assembler", cases.len());
+}
+
+#[test]
+fn vex_encoder_primitives_match_clang() {
+    let mut cases: Vec<(Vec<u8>, String)> = Vec::new();
+    let mut push = |asm: &str, f: &dyn Fn(&mut Vec<u8>)| {
+        let mut buf = Vec::new();
+        f(&mut buf);
+        cases.push((buf, asm.to_string()));
+    };
+
+    // vzeroupper
+    push("vzeroupper", &|c| enc::vzeroupper(c));
+
+    // 2-byte vs 3-byte VEX: low vs high YMM regs, W=0 vs W=1, maps 0F/0F38/0F3A.
+    push("vaddps ymm0, ymm1, ymm2", &|c| enc::vex_rr(c, VexMap::Of, VexPp::None, false, true, 0x58, 0, 1, 2));
+    push("vaddps ymm8, ymm1, ymm2", &|c| enc::vex_rr(c, VexMap::Of, VexPp::None, false, true, 0x58, 8, 1, 2));
+    push("vaddps ymm0, ymm9, ymm2", &|c| enc::vex_rr(c, VexMap::Of, VexPp::None, false, true, 0x58, 0, 9, 2));
+    push("vaddps ymm8, ymm9, ymm10", &|c| enc::vex_rr(c, VexMap::Of, VexPp::None, false, true, 0x58, 8, 9, 10));
+    push("vaddpd ymm12, ymm13, ymm14", &|c| enc::vex_rr(c, VexMap::Of, VexPp::P66, false, true, 0x58, 12, 13, 14));
+    push("vpaddd ymm11, ymm12, ymm13", &|c| enc::vex_rr(c, VexMap::Of, VexPp::P66, false, true, 0xFE, 11, 12, 13));
+    push("vpmulld ymm8, ymm9, ymm10", &|c| enc::vex_rr(c, VexMap::Of38, VexPp::P66, false, true, 0x40, 8, 9, 10));
+    push("vpshufb ymm0, ymm1, ymm2", &|c| enc::vex_rr(c, VexMap::Of38, VexPp::P66, false, true, 0x00, 0, 1, 2));
+
+    // W=1 forms (force 3-byte VEX even for low regs on map 0F).
+    push("vmovq rax, xmm0", &|c| enc::vex_rr(c, VexMap::Of, VexPp::P66, true, false, 0x7E, 0, 0, 0));
+    push("vmovq r8, xmm10", &|c| enc::vex_rr(c, VexMap::Of, VexPp::P66, true, false, 0x7E, 10, 0, 8));
+    push("vmovq xmm11, r12", &|c| enc::vex_rr(c, VexMap::Of, VexPp::P66, true, false, 0x6E, 11, 0, 12));
+    push("vpinsrq xmm8, xmm9, r13, 1", &|c| {
+        enc::vex_rr(c, VexMap::Of3a, VexPp::P66, true, false, 0x22, 8, 9, 13);
+        enc::imm8(c, 1);
+    });
+    push("vpextrq r14, xmm9, 1", &|c| {
+        enc::vex_rr(c, VexMap::Of3a, VexPp::P66, true, false, 0x16, 9, 0, 14);
+        enc::imm8(c, 1);
+    });
+    push("vfmadd213pd ymm8, ymm9, ymm10", &|c| enc::vex_rr(c, VexMap::Of38, VexPp::P66, true, true, 0xA8, 8, 9, 10));
+
+    // is4 immediate register operands (4-operand VEX instructions).
+    push("vblendvps ymm0, ymm1, ymm2, ymm3", &|c| enc::vex_rr_is4(c, VexMap::Of3a, VexPp::P66, false, true, 0x4A, 0, 1, 2, 3));
+    push("vblendvps ymm8, ymm9, ymm10, ymm11", &|c| enc::vex_rr_is4(c, VexMap::Of3a, VexPp::P66, false, true, 0x4A, 8, 9, 10, 11));
+    push("vblendvpd ymm12, ymm13, ymm14, ymm15", &|c| enc::vex_rr_is4(c, VexMap::Of3a, VexPp::P66, false, true, 0x4B, 12, 13, 14, 15));
+    push("vpblendvb ymm8, ymm9, ymm10, ymm14", &|c| enc::vex_rr_is4(c, VexMap::Of3a, VexPp::P66, false, true, 0x4C, 8, 9, 10, 14));
+    push("vblendvps ymm8, ymm9, ymmword ptr [r12 + r13*4 + 32], ymm11", &|c| {
+        enc::vex_rm_is4(c, VexMap::Of3a, VexPp::P66, false, true, 0x4A, 8, 9, Mem { base: 12, index: 13, shift: 2, disp: 32 }, 11);
+    });
+
+    // RIP-relative operands (base = NONE) MUST use 2-byte VEX on map 0F with W=0.
+    push("vmovups ymm0, ymmword ptr [rip]", &|c| {
+        let at = enc::vex_rm(c, VexMap::Of, VexPp::None, false, true, 0x10, 0, 0, Mem::rip());
+        assert_eq!(at, 4, "2-byte VEX + opc + ModRM = 4 bytes before disp32");
+        assert_eq!(&c[..2], &[0xC5, 0xFC], "vmovups ymm0, [rip] must use 2-byte VEX");
+    });
+    push("vmovups ymm8, ymmword ptr [rip]", &|c| {
+        let at = enc::vex_rm(c, VexMap::Of, VexPp::None, false, true, 0x10, 8, 0, Mem::rip());
+        assert_eq!(at, 4);
+        assert_eq!(&c[..2], &[0xC5, 0x7C], "vmovups ymm8, [rip] must use 2-byte VEX");
+    });
+
+    // SIB with r12, r13, rsp, rbp, and disp8/disp32 boundaries.
+    push("vmovups ymm8, ymmword ptr [r12]", &|c| {
+        enc::vex_rm(c, VexMap::Of, VexPp::None, false, true, 0x10, 8, 0, Mem::base(12, 0));
+    });
+    push("vmovups ymmword ptr [r13], ymm9", &|c| {
+        enc::vex_rm(c, VexMap::Of, VexPp::None, false, true, 0x11, 9, 0, Mem::base(13, 0));
+    });
+    push("vmovdqu ymm8, ymmword ptr [rsp + 32]", &|c| {
+        enc::vex_rm(c, VexMap::Of, VexPp::PF3, false, true, 0x6F, 8, 0, Mem::base(4, 32));
+    });
+    push("vmovdqu ymmword ptr [rbp - 64], ymm10", &|c| {
+        enc::vex_rm(c, VexMap::Of, VexPp::PF3, false, true, 0x7F, 10, 0, Mem::base(5, -64));
+    });
+    push("vmovups ymm11, ymmword ptr [r12 + r13*8 + 0x100]", &|c| {
+        enc::vex_rm(c, VexMap::Of, VexPp::None, false, true, 0x10, 11, 0, Mem { base: 12, index: 13, shift: 3, disp: 0x100 });
+    });
+    push("vmovups ymm0, ymmword ptr [rax + r8*4 - 16]", &|c| {
+        enc::vex_rm(c, VexMap::Of, VexPp::None, false, true, 0x10, 0, 0, Mem { base: 0, index: 8, shift: 2, disp: -16 });
+    });
+
+    check_bytes("vex-primitives", &cases);
+}
+
+#[test]
+fn avx_ymm_and_vex128_reencoding_match_clang() {
+    let [rax, rcx, rdx, _, _, _, _, _] = [0, 1, 2, 3, 4, 5, 6, 7].map(g);
+    let [r8, _, r10, r12, r13, _, _] = [8, 9, 10, 12, 13, 14, 15].map(g);
+    let xm = |k: usize| x((k % 15) as u8);
+    let yn = |r: Reg| format!("ymm{}", hwn(r));
+    let ams = amodes();
+
+    let mut cases: Vec<(Vec<u8>, String)> = Vec::new();
+    let mut push = |mi: MInst, avx2: bool, ymm: bool, asm: &str| {
+        let got = encode_inst_avx(&mi, false, avx2, ymm).unwrap();
+        cases.push((got, asm.to_string()));
+    };
+
+    // 32-byte unaligned loads & stores across all addressing modes (SIB, r12, r13, rsp, rbp, disp8/disp32).
+    for (k, &(mem, text)) in ams.iter().enumerate() {
+        let r = xm(k);
+        push(MInst::Load { op: LoadOp::V256, rd: r, mem }, true, true, &format!("vmovups {}, ymmword ptr {text}", yn(r)));
+        let s = xm(k + 7);
+        push(MInst::Store { op: StoreOp::V256, rs: s, mem }, true, true, &format!("vmovups ymmword ptr {text}, {}", yn(s)));
+    }
+
+    // YMM vs XMM VMov / FMov
+    push(MInst::VMov { rd: x(8), rn: x(9) }, false, true, "vmovaps ymm8, ymm9");
+    push(MInst::VMov { rd: x(0), rn: x(1) }, false, true, "vmovaps ymm0, ymm1");
+    push(MInst::VMov { rd: x(8), rn: x(9) }, false, false, "vmovaps xmm8, xmm9");
+    push(MInst::FMov { rd: x(8), rn: x(9) }, false, true, "vmovaps xmm8, xmm9");
+
+    // VConst256: zero, all-ones (AVX2), literal pool (RIP-relative)
+    push(MInst::VConst256 { rd: x(8), bits: [0; 4] }, false, true, "vxorps xmm8, xmm8, xmm8");
+    push(MInst::VConst256 { rd: x(9), bits: [u64::MAX; 4] }, true, true, "vpcmpeqd ymm9, ymm9, ymm9");
+    push(MInst::VConst256 { rd: x(10), bits: [1, 2, 3, 4] }, false, true, "vmovups ymm10, ymmword ptr [rip]");
+
+    // VConcat & VHalfHi: AVX1 (vinsertf128/vextractf128) and AVX2 (vinserti128/vextracti128)
+    push(MInst::VConcat { rd: x(8), lo: x(9), hi: x(10) }, false, true, "vinsertf128 ymm8, ymm9, xmm10, 1");
+    push(MInst::VConcat { rd: x(8), lo: x(9), hi: x(10) }, true, true, "vinserti128 ymm8, ymm9, xmm10, 1");
+    push(MInst::VHalfHi { rd: x(10), rn: x(8) }, false, true, "vextractf128 xmm10, ymm8, 1");
+    push(MInst::VHalfHi { rd: x(10), rn: x(8) }, true, true, "vextracti128 xmm10, ymm8, 1");
+
+    // VexAlu256 & VexUn256
+    push(MInst::VexAlu256 { op: sse::ADDPS, rd: x(8), rn: x(9), rm: x(10) }, false, true, "vaddps ymm8, ymm9, ymm10");
+    push(MInst::VexAlu256 { op: sse::ADDPD, rd: x(0), rn: x(1), rm: x(2) }, false, true, "vaddpd ymm0, ymm1, ymm2");
+    push(MInst::VexAlu256 { op: sse::XORPS, rd: x(11), rn: x(12), rm: x(13) }, false, true, "vxorps ymm11, ymm12, ymm13");
+    push(MInst::VexAlu256 { op: sse::PADDD, rd: x(8), rn: x(9), rm: x(10) }, true, true, "vpaddd ymm8, ymm9, ymm10");
+    push(MInst::VexAlu256 { op: sse::PMULLD, rd: x(8), rn: x(9), rm: x(10) }, true, true, "vpmulld ymm8, ymm9, ymm10");
+    push(MInst::VexUn256 { op: sse::SQRTPS, rd: x(8), rn: x(9) }, false, true, "vsqrtps ymm8, ymm9");
+    push(MInst::VexUn256 { op: sse::SQRTPD, rd: x(0), rn: x(1) }, false, true, "vsqrtpd ymm0, ymm1");
+
+    // VEX.128 re-encoded SSE ops (non-destructive 3-operand VEX.128, VMI shifts, scalar ops, etc.)
+    push(MInst::VAlu { op: sse::ADDSS, comm: false, rd: x(8), rn: x(9), rm: x(10) }, false, false, "vaddss xmm8, xmm9, xmm10");
+    push(MInst::VAlu { op: sse::ADDSD, comm: false, rd: x(0), rn: x(1), rm: x(2) }, false, false, "vaddsd xmm0, xmm1, xmm2");
+    push(MInst::VAlu { op: sse::PADDD, comm: true, rd: x(8), rn: x(9), rm: x(10) }, false, false, "vpaddd xmm8, xmm9, xmm10");
+    push(MInst::VAlu { op: sse::PMULLD, comm: true, rd: x(8), rn: x(9), rm: x(10) }, false, false, "vpmulld xmm8, xmm9, xmm10");
+    push(MInst::VAlu { op: sse::MOVSD, comm: false, rd: x(8), rn: x(9), rm: x(10) }, false, false, "vmovsd xmm8, xmm9, xmm10");
+    push(MInst::VAluImm { op: sse::CMPPS, rd: x(8), rn: x(9), rm: x(10), imm: 1 }, false, false, "vcmpps xmm8, xmm9, xmm10, 1");
+    push(MInst::VAluImm { op: sse::PALIGNR, rd: x(8), rn: x(9), rm: x(10), imm: 4 }, false, false, "vpalignr xmm8, xmm9, xmm10, 4");
+    push(MInst::VAluImm { op: sse::ROUNDSS, rd: x(8), rn: x(9), rm: x(10), imm: 9 }, false, false, "vroundss xmm8, xmm9, xmm10, 9");
+    push(MInst::VAluMem { op: sse::ADDSD, rd: x(8), rn: x(9), mem: mb(r12, 16) }, false, false, "vaddsd xmm8, xmm9, qword ptr [r12 + 16]");
+    push(MInst::VUn { op: sse::SQRTPS, rd: x(8), rn: x(9) }, false, false, "vsqrtps xmm8, xmm9");
+    push(MInst::VUn { op: sse::SQRTSS, rd: x(8), rn: x(9) }, false, false, "vsqrtss xmm8, xmm9, xmm9");
+    push(MInst::VUn { op: sse::CVTSS2SD, rd: x(8), rn: x(9) }, false, false, "vcvtss2sd xmm8, xmm9, xmm9");
+    push(MInst::VUn { op: sse::MOVDDUP, rd: x(8), rn: x(9) }, false, false, "vmovddup xmm8, xmm9");
+    push(MInst::VUnImm { op: sse::PSHUFD, rd: x(8), rn: x(9), imm: 0x44 }, false, false, "vpshufd xmm8, xmm9, 0x44");
+    push(MInst::VUnImm { op: sse::ROUNDPS, rd: x(8), rn: x(9), imm: 10 }, false, false, "vroundps xmm8, xmm9, 10");
+    push(MInst::VUnImm { op: sse::ROUNDSD, rd: x(8), rn: x(9), imm: 11 }, false, false, "vroundsd xmm8, xmm9, xmm9, 11");
+    push(MInst::VShiftImm { op: sse::PSHIFTD, ext: 6, rd: x(8), rn: x(9), amt: 5 }, false, false, "vpslld xmm8, xmm9, 5");
+    push(MInst::VShiftImm { op: sse::PSHIFTQ, ext: 2, rd: x(0), rn: x(1), amt: 7 }, false, false, "vpsrlq xmm0, xmm1, 7");
+    push(MInst::VInsr { size: 0, rd: x(8), rn: x(9), rm: r10, lane: 3 }, false, false, "vpinsrb xmm8, xmm9, r10d, 3");
+    push(MInst::VInsr { size: 1, rd: x(8), rn: x(9), rm: r10, lane: 2 }, false, false, "vpinsrw xmm8, xmm9, r10d, 2");
+    push(MInst::VInsr { size: 2, rd: x(8), rn: x(9), rm: r10, lane: 1 }, false, false, "vpinsrd xmm8, xmm9, r10d, 1");
+    push(MInst::VInsr { size: 3, rd: x(8), rn: x(9), rm: r10, lane: 1 }, false, false, "vpinsrq xmm8, xmm9, r10, 1");
+    push(MInst::VExtr { size: 0, rd: r10, rn: x(8), lane: 3 }, false, false, "vpextrb r10d, xmm8, 3");
+    push(MInst::VExtr { size: 1, rd: r10, rn: x(8), lane: 3 }, false, false, "vpextrw r10d, xmm8, 3");
+    push(MInst::VExtr { size: 2, rd: r10, rn: x(8), lane: 3 }, false, false, "vpextrd r10d, xmm8, 3");
+    push(MInst::VExtr { size: 3, rd: r10, rn: x(8), lane: 1 }, false, false, "vpextrq r10, xmm8, 1");
+    push(MInst::VExtr { size: 2, rd: rax, rn: x(8), lane: 0 }, false, false, "vmovd eax, xmm8");
+    push(MInst::VExtr { size: 3, rd: r8, rn: x(9), lane: 0 }, false, false, "vmovq r8, xmm9");
+    push(MInst::VExtrHiF64 { rd: x(8), rn: x(9) }, false, false, "vmovhlps xmm8, xmm9, xmm9");
+    push(MInst::VExtrHiF64 { rd: x(8), rn: x(8) }, false, false, "vunpckhpd xmm8, xmm8, xmm8");
+    push(MInst::VMovmsk { op: sse::PMOVMSKB, rd: r10, rn: x(8) }, false, false, "vpmovmskb r10d, xmm8");
+    push(MInst::VMovmsk { op: sse::MOVMSKPS, rd: rax, rn: x(1) }, false, false, "vmovmskps eax, xmm1");
+    push(MInst::VMovmsk { op: sse::MOVMSKPD, rd: r8, rn: x(9) }, false, false, "vmovmskpd r8d, xmm9");
+    push(MInst::FCmp { sz: FSz::S, rn: x(8), rm: x(9) }, false, false, "vucomiss xmm8, xmm9");
+    push(MInst::FCmp { sz: FSz::D, rn: x(0), rm: x(1) }, false, false, "vucomisd xmm0, xmm1");
+    push(MInst::FCmpMem { sz: FSz::D, rn: x(8), mem: mb(r13, 8) }, false, false, "vucomisd xmm8, qword ptr [r13 + 8]");
+    push(MInst::IntToF { isz: Sz::Q, fsz: FSz::D, rd: x(8), rn: r10 }, false, false, "vxorps xmm8, xmm8, xmm8; vcvtsi2sd xmm8, xmm8, r10");
+    push(MInst::CvtFToSi { truncate: true, isz: Sz::Q, fsz: FSz::S, rd: r10, rn: x(8) }, false, false, "vcvttss2si r10, xmm8");
+    push(MInst::CvtFToSi { truncate: false, isz: Sz::L, fsz: FSz::D, rd: rcx, rn: x(9) }, false, false, "vcvtsd2si ecx, xmm9");
+    push(MInst::GprToXmm { sz: Sz::L, rd: x(8), rn: rdx }, false, false, "vmovd xmm8, edx");
+    push(MInst::GprToXmm { sz: Sz::Q, rd: x(8), rn: r12 }, false, false, "vmovq xmm8, r12");
+    push(MInst::XmmToGpr { sz: Sz::L, rd: rdx, rn: x(8) }, false, false, "vmovd edx, xmm8");
+    push(MInst::XmmToGpr { sz: Sz::Q, rd: r12, rn: x(8) }, false, false, "vmovq r12, xmm8");
+    push(MInst::Load { op: LoadOp::F32, rd: x(8), mem: mb(r12, 0) }, false, false, "vmovss xmm8, dword ptr [r12]");
+    push(MInst::Load { op: LoadOp::F64, rd: x(8), mem: mb(r13, 8) }, false, false, "vmovsd xmm8, qword ptr [r13 + 8]");
+    push(MInst::Load { op: LoadOp::V128, rd: x(8), mem: mb(r12, 16) }, false, false, "vmovups xmm8, xmmword ptr [r12 + 16]");
+    push(MInst::Load { op: LoadOp::Z32x2, rd: x(8), mem: mb(rax, 0) }, false, false, "vpmovzxdq xmm8, qword ptr [rax]");
+    push(MInst::Store { op: StoreOp::F32, rs: x(8), mem: mb(r12, 0) }, false, false, "vmovss dword ptr [r12], xmm8");
+    push(MInst::Store { op: StoreOp::F64, rs: x(8), mem: mb(r13, 8) }, false, false, "vmovsd qword ptr [r13 + 8], xmm8");
+    push(MInst::Store { op: StoreOp::V128, rs: x(8), mem: mb(r12, 16) }, false, false, "vmovups xmmword ptr [r12 + 16], xmm8");
+    push(MInst::FConst { sz: FSz::D, rd: x(8), bits: 0 }, false, false, "vxorps xmm8, xmm8, xmm8");
+    push(MInst::VConst { rd: x(8), bits: [0, 0] }, false, false, "vxorps xmm8, xmm8, xmm8");
+    push(MInst::VConst { rd: x(8), bits: [u64::MAX, u64::MAX] }, false, false, "vpcmpeqd xmm8, xmm8, xmm8");
+
+    // SHA-NI MUST stay legacy SSE even in AVX functions (no VEX encoding exists).
+    push(MInst::VAlu { op: sse::SHA1NEXTE, comm: false, rd: x(8), rn: x(8), rm: x(9) }, false, false, "sha1nexte xmm8, xmm9");
+    push(MInst::VAlu { op: sse::SHA256MSG1, comm: false, rd: x(8), rn: x(8), rm: x(9) }, false, false, "sha256msg1 xmm8, xmm9");
+    push(MInst::VAluImm { op: sse::SHA1RNDS4, rd: x(8), rn: x(8), rm: x(9), imm: 1 }, false, false, "sha1rnds4 xmm8, xmm9, 1");
+    push(MInst::Sha256Rnds2 { rd: x(8), rn: x(8), rm: x(9) }, false, false, "sha256rnds2 xmm8, xmm9, xmm0");
+
+    check_bytes("avx-ymm-vex128", &cases);
 }
