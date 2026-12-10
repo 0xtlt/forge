@@ -14194,3 +14194,49 @@ block0(v0: i64):
     assert_has(&t, "load.i64 volatile");
     assert_has(&t, "call @__rust_alloc");
 }
+
+/// A body shared by an `#[inline(always)]` and an `#[inline(never)]`
+/// declaration must not be merged into one function: the call sites of the
+/// `never` one would be retargeted to the `always` one and inlined by the
+/// late/tiny pass, defeating the hint (and the other way around, an
+/// `always` call site could lose its guarantee).
+#[test]
+fn whole_program_merge_keeps_inline_hints_apart() {
+    let mut m = parse(r#"
+func @always_callee(i64) -> i64 local alwaysinline {
+block0(x: i64):
+  y = iadd x, x
+  return y
+}
+func @never_callee(i64) -> i64 local noinline {
+block0(x: i64):
+  y = iadd x, x
+  return y
+}
+func @hold() -> ptr export {
+block0:
+  a = symbol_addr @always_callee
+  return a
+}
+func @caller(i64) -> i64 export {
+block0(x: i64):
+  r = call @never_callee(x)
+  return r
+}
+"#);
+    m.decls.whole_program = true;
+    let orig = m.clone();
+    crate::inline::optimize_module_staged(&mut m, OptLevel::O3, None, false, InlinePolicy::Default);
+    verify_module(&m).unwrap();
+    let caller = m.body(m.decls.func_by_name("caller").unwrap()).unwrap();
+    assert!(
+        !caller.insts.iter().any(|i| matches!(i, InstData::Binary { .. })),
+        "the #[inline(never)] body was copied into its caller:\n{}",
+        function_to_string(caller, Some(&m.decls))
+    );
+    let id = orig.decls.func_by_name("caller").unwrap();
+    let args = [Val::u64(7)];
+    let before = run_outcome(&orig, id, &args, 10_000);
+    assert!(before.result.is_ok(), "{before:?}");
+    check_refines(&before, &run_outcome(&m, id, &args, 10_000)).unwrap();
+}
