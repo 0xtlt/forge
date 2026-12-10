@@ -132,85 +132,145 @@ fn inst_cost(f: &Function, i: Inst) -> usize {
     }
 }
 
-/// [`callee_cost`] of the part of `f` that is reached when its params
-/// `consts` (`(index, value)`) have these values: a `brif` or `switch` on
-/// such a param (or on its compare with a constant) has one successor.
-/// serde_json's `skip_to_escape(validate)` holds a `memchr2` and a
-/// word-at-a-time scan; every caller picks one with a constant.
+/// The stack slots of `f` that only its own loads and stores see: every use
+/// of their address is the address operand of a `load` or a `store` that is
+/// not volatile. Slots wider than the 64 bytes [`pruned_cost`] tracks are
+/// left out.
+fn private_slots(f: &Function) -> Vec<bool> {
+    let mut private: Vec<bool> = f.slots.iter().map(|s| s.size <= 64).collect();
+    let slot_of = |v: Value| match f.value_inst_data(f.resolve(v)) {
+        Some(&InstData::StackAddr { slot, .. }) => Some(slot.index()),
+        _ => None,
+    };
+    for (_, i) in f.layout_insts() {
+        let (addr, volatile) = match *f.inst(i) {
+            InstData::Load { flags, addr, .. } => (Some(addr), flags.contains(MemFlags::VOLATILE)),
+            InstData::Store { flags, addr, .. } => (Some(addr), flags.contains(MemFlags::VOLATILE)),
+            _ => (None, false),
+        };
+        let mut addr_uses = 0;
+        f.for_each_arg(i, |v| {
+            if let Some(s) = slot_of(v) {
+                // (A store of the address to the slot itself names it twice.)
+                if volatile || addr != Some(v) || addr_uses > 0 {
+                    private[s] = false;
+                }
+                addr_uses += 1;
+            }
+        });
+    }
+    private
+}
+
+/// [`callee_cost`] of what is left of `f` when its params `consts`
+/// (`(index, value)`) have these values, as the caller's pipeline leaves the
+/// copy:
+///
+/// * The integers that the constants decide are computed (`i & 1`,
+///   `i + 1 < 10`). A `brif` or `switch` on one has one successor and is a
+///   jump itself, and only the blocks reached that way count. serde_json's
+///   `skip_to_escape(validate)` holds a `memchr2` and a word-at-a-time scan,
+///   and every caller picks one with a constant; curve25519-dalek's
+///   `carry(&mut z, i)` picks the 25- or the 26-bit limb with `i % 2` and
+///   checks `i + 1` against the length of `z`.
+/// * A load from a private stack slot (see [`private_slots`]) is a constant
+///   when its own block stored constants to every byte it reads, and
+///   nothing else to them since. A slot whose loads all are, and that only
+///   constants are stored to, is a constant itself: its stores, its loads
+///   and its address are free. That is the `[u32; 8]` behind a
+///   `_mm256_set_epi32`, written as four words and loaded as one `v256`.
+///   A fill counts in its own block alone: after a join it is on some of
+///   the paths to the load, and in a loop header the body may have stored
+///   something else since. The cost then does not depend on the order the
+///   blocks are walked in either.
 fn pruned_cost(f: &Function, consts: &[(usize, u128)], decls: &ModuleDecls, unrolled: &[(Block, usize)]) -> usize {
     let Some(entry) = f.entry_block() else { return usize::MAX };
     let params = f.block_params(entry);
-    let known = |v: Value| -> Option<u128> {
-        let v = f.resolve(v);
-        consts.iter().find(|&&(i, _)| params.get(i) == Some(&v)).map(|&(_, c)| crate::util::mask(f.value_type(v), c))
-    };
-    let cond_val = |v: Value| -> Option<u128> {
-        if let Some(c) = known(v) {
-            return Some(c);
+    // The integers the constants decide.
+    let mut vals: FxHashMap<Value, u128> = FxHashMap::default();
+    // The values that fold, these and the vectors and floats made of
+    // constants: helpers that pack constant arguments into scalars or
+    // vectors (e.g. `_mm_setr_epi8` lookup tables) are charged their
+    // post-folding cost rather than their unfolded lane-assembly IR.
+    let mut const_vals = vec![false; f.values.len()];
+    for &(idx, c) in consts {
+        if let Some(&p) = params.get(idx) {
+            vals.insert(p, crate::util::mask(f.value_type(p), c));
+            const_vals[p.index()] = true;
         }
-        match *f.value_inst_data(f.resolve(v))? {
-            InstData::Icmp { cc, args: [a, b] } => {
-                let x = known(a)?;
-                let k = f.iconst_value(b)? as u128;
-                Some(crate::fold::icmp(cc, f.value_type(f.resolve(a)), x, k) as u128)
-            }
-            _ => None,
+    }
+    let private = if f.slots.is_empty() { Vec::new() } else { private_slots(f) };
+    // Per private slot: the bytes that hold constants stored in the block
+    // being walked, whether an access was not one of a constant, and what
+    // its accesses cost if so.
+    let mut filled = vec![0u64; private.len()];
+    let mut opaque = vec![false; private.len()];
+    let mut pending = vec![0usize; private.len()];
+    // The private slot and the bytes of it that an access of `size` bytes at
+    // `addr + offset` covers; no bytes when it leaves the slot.
+    let slot_bytes = |addr: Value, offset: i32, size: u32| -> Option<(usize, u64)> {
+        let &InstData::StackAddr { slot, offset: base } = f.value_inst_data(f.resolve(addr))? else { return None };
+        let s = slot.index();
+        if !private[s] {
+            return None;
         }
+        let start = i64::from(base) + i64::from(offset);
+        let fits = size > 0 && start >= 0 && start + i64::from(size) <= i64::from(f.slots[s].size);
+        Some((s, if fits { (u64::MAX >> (64 - size)) << start } else { 0 }))
     };
     let mut seen = vec![false; f.blocks.len()];
     let mut stack = vec![entry];
     seen[entry.index()] = true;
-    while let Some(b) = stack.pop() {
-        let Some(t) = f.terminator(b) else { continue };
-        let only = match *f.inst(t) {
-            InstData::Brif { cond, then_dest, else_dest } => cond_val(cond).map(|c| if c != 0 { then_dest.block } else { else_dest.block }),
-            InstData::Switch { arg, table } => known(arg).map(|c| {
-                let d = &f.switches[table.index()];
-                d.cases.iter().find(|x| x.0 as u128 == c).map_or(d.default.block, |x| x.1.block)
-            }),
-            _ => None,
-        };
-        let mut reach = |s: Block| {
-            if !seen[s.index()] {
-                seen[s.index()] = true;
-                stack.push(s);
-            }
-        };
-        match only {
-            Some(s) => reach(s),
-            None => (0..crate::util::num_edges(f, t)).for_each(|k| reach(crate::util::edge(f, t, k).block)),
-        }
-    }
-    // Track pure instructions whose operands are all compile-time constants so
-    // helpers that pack constant arguments into scalars or vectors (e.g.
-    // `_mm_setr_epi8` lookup tables) are charged their post-folding cost
-    // rather than their unfolded lane-assembly IR.
-    let mut const_vals = vec![false; f.values.len()];
-    for &(idx, _) in consts {
-        if let Some(&p) = params.get(idx) {
-            const_vals[p.index()] = true;
-        }
-    }
     let mut cost = 0;
     let mut folded_v128 = false;
     let per_call = unwind_call_cost();
-    for &b in &f.layout {
-        if !seen[b.index()] {
-            continue;
-        }
+    // A block is walked after its dominators: every path to it that the
+    // constants leave goes through them.
+    while let Some(b) = stack.pop() {
+        // What another block stored is not known here: that block is on
+        // some of the paths to this one, or this one runs again after it.
+        filled.fill(0);
+        let mut only = None;
         for &i in f.block_insts(b) {
-            let folds = match *f.inst(i) {
-                InstData::Iconst { .. } | InstData::Fconst { .. } | InstData::Vconst { .. } => true,
-                InstData::Binary { op, args: [a, b] } if !op.can_trap() => {
-                    const_vals[f.resolve(a).index()] && const_vals[f.resolve(b).index()]
+            let known = |v: Value| -> Option<u128> {
+                let v = f.resolve(v);
+                vals.get(&v).copied().or_else(|| Some(crate::util::mask(f.value_type(v), f.iconst_value(v)? as u128)))
+            };
+            let konst = |v: Value| const_vals[f.resolve(v).index()];
+            let val = match *f.inst(i) {
+                InstData::Binary { op, args: [x, y] } if !op.is_float() => {
+                    known(x).zip(known(y)).and_then(|(x, y)| crate::fold::binary(op, f.value_type(f.first_result(i)), x, y))
                 }
-                InstData::Unary { op, arg, .. } if op != UnaryOp::NonNull => const_vals[f.resolve(arg).index()],
+                InstData::Unary { op, ty, arg } if op != UnaryOp::NonNull && ty.is_int() && f.value_type(arg).is_int() => {
+                    known(arg).and_then(|x| crate::fold::unary(op, f.value_type(arg), ty, x))
+                }
+                InstData::Icmp { cc, args: [x, y] } if f.value_type(x).is_int() => {
+                    known(x).zip(known(y)).map(|(p, q)| crate::fold::icmp(cc, f.value_type(x), p, q) as u128)
+                }
+                InstData::Select { cond, args: [x, y] } => known(cond).and_then(|c| known(if c != 0 { x } else { y })),
+                _ => None,
+            };
+            // Whether the instruction costs nothing, and whether its result is a constant.
+            let (free, folds) = match *f.inst(i) {
+                _ if val.is_some() => (true, true),
+                InstData::Iconst { .. } | InstData::Fconst { .. } | InstData::Vconst { .. } => (true, true),
+                InstData::Binary { op, args: [a, b] } if !op.can_trap() => {
+                    let c = konst(a) && konst(b);
+                    (c, c)
+                }
+                InstData::Unary { op, arg, .. } if op != UnaryOp::NonNull => {
+                    let c = konst(arg);
+                    (c, c)
+                }
                 InstData::Splat { arg, .. }
                 | InstData::ExtractLane { arg, .. }
                 | InstData::VUnary { arg, .. }
                 | InstData::VBitmask { arg, .. }
                 | InstData::VReduce { arg, .. }
-                | InstData::VHalf { arg, .. } => const_vals[f.resolve(arg).index()],
+                | InstData::VHalf { arg, .. } => {
+                    let c = konst(arg);
+                    (c, c)
+                }
                 InstData::Icmp { args: [a, b], .. }
                 | InstData::Fcmp { args: [a, b], .. }
                 | InstData::Overflow { args: [a, b], .. }
@@ -220,35 +280,92 @@ fn pruned_cost(f: &Function, consts: &[(usize, u128)], decls: &ModuleDecls, unro
                 | InstData::VFcmp { args: [a, b], .. }
                 | InstData::Shuffle { args: [a, b], .. }
                 | InstData::VConcat { args: [a, b] } => {
-                    const_vals[f.resolve(a).index()] && const_vals[f.resolve(b).index()]
+                    let c = konst(a) && konst(b);
+                    (c, c)
                 }
-                InstData::Select { cond, args: [a, b] } => {
-                    const_vals[f.resolve(cond).index()]
-                        && const_vals[f.resolve(a).index()]
-                        && const_vals[f.resolve(b).index()]
-                }
+                // The arm a known condition picks, a constant or not.
+                InstData::Select { cond, args: [a, b] } => match known(cond) {
+                    Some(c) => (true, konst(if c != 0 { a } else { b })),
+                    None => {
+                        let c = konst(cond) && konst(a) && konst(b);
+                        (c, c)
+                    }
+                },
                 InstData::VSelect { args: [m, a, b] } => {
-                    const_vals[f.resolve(m).index()]
-                        && const_vals[f.resolve(a).index()]
-                        && const_vals[f.resolve(b).index()]
+                    let c = konst(m) && konst(a) && konst(b);
+                    (c, c)
                 }
-                _ => false,
+                InstData::StackAddr { slot, .. } if private[slot.index()] => {
+                    pending[slot.index()] += inst_cost(f, i);
+                    (true, false)
+                }
+                InstData::Store { value, addr, offset, .. } => match slot_bytes(addr, offset, f.value_type(value).bytes()) {
+                    Some((s, bytes)) => {
+                        if bytes != 0 && konst(value) {
+                            filled[s] |= bytes;
+                        } else {
+                            // Its bytes are no constants any more (all of
+                            // them when it leaves the slot).
+                            filled[s] &= if bytes != 0 { !bytes } else { 0 };
+                            opaque[s] = true;
+                        }
+                        pending[s] += inst_cost(f, i);
+                        (true, false)
+                    }
+                    None => (false, false),
+                },
+                InstData::Load { ty, addr, offset, .. } => match slot_bytes(addr, offset, ty.bytes()) {
+                    Some((s, bytes)) => {
+                        let c = bytes != 0 && filled[s] & bytes == bytes;
+                        opaque[s] |= !c;
+                        pending[s] += inst_cost(f, i);
+                        (true, c)
+                    }
+                    None => (false, false),
+                },
+                InstData::Brif { cond, then_dest, else_dest } => {
+                    only = known(cond).map(|c| if c != 0 { then_dest.block } else { else_dest.block });
+                    (only.is_some(), false)
+                }
+                InstData::Switch { arg, table } => {
+                    only = known(arg).map(|c| {
+                        let d = &f.switches[table.index()];
+                        d.cases.iter().find(|x| x.0 as u128 == c).map_or(d.default.block, |x| x.1.block)
+                    });
+                    (only.is_some(), false)
+                }
+                _ => (false, false),
             };
+            if let Some(x) = val {
+                vals.insert(f.first_result(i), x);
+            }
             if folds {
                 for r in f.inst_results(i) {
                     const_vals[r.index()] = true;
-                    if f.value_type(r).is_vector() {
-                        folded_v128 = true;
-                    }
+                    folded_v128 |= f.value_type(r).is_vector();
                 }
-            } else {
+            }
+            if !free {
                 cost += inst_cost_with_decls(f, decls, i);
             }
         }
         if per_call != 0 {
             cost += per_call * unwind_calls(f, b, decls);
         }
+        let mut reach = |s: Block| {
+            if !seen[s.index()] {
+                seen[s.index()] = true;
+                stack.push(s);
+            }
+        };
+        match (only, f.terminator(b)) {
+            (Some(s), _) => reach(s),
+            (None, Some(t)) => (0..crate::util::num_edges(f, t)).for_each(|k| reach(crate::util::edge(f, t, k).block)),
+            (None, None) => {}
+        }
     }
+    // A slot that something else than constants went through stays.
+    cost += pending.iter().zip(&opaque).filter(|&(_, &o)| o).map(|(&c, _)| c).sum::<usize>();
     if cost == 0 && folded_v128 {
         cost = 1;
     }
@@ -10291,6 +10408,449 @@ block0(dst: i64, src: i64, k: i64, v: v256, w: v256):
                 calls(&opt, "big_v3_caller", "looping_v256_leaf"),
                 "looping target_features leaf must NOT inline as feature_leaf at {level:?}"
             );
+        }
+    }
+
+    /// `pruned_cost` of `name` in `src` when its params `consts` are known.
+    fn pruned(src: &str, name: &str, consts: &[(usize, u128)]) -> usize {
+        let m = parse_module(src).unwrap();
+        verify_module(&m).unwrap();
+        pruned_cost(m.body(m.decls.func_by_name(name).unwrap()).unwrap(), consts, &m.decls, &[])
+    }
+
+    /// A carry of limb `i` of `z` into limb `i + 1`: 26 bits stay in an even
+    /// limb and 25 in an odd one, which mixes its carry in another way.
+    /// `i + 1` is checked against the ten limbs.
+    const CARRY: &str = r#"func @carry(i64, i64) local {
+block0(z: i64, i: i64):
+  one = iconst.i64 1
+  three = iconst.i64 3
+  ten = iconst.i64 10
+  n = iadd i, one
+  ok = icmp ult n, ten
+  brif ok, block1, block5
+block1:
+  ioff = ishl i, three
+  ip = iadd z, ioff
+  noff = ishl n, three
+  np = iadd z, noff
+  x = load.i64 notrap ip
+  y = load.i64 notrap np
+  par = band i, one
+  brif par, block3, block2
+block2:
+  k26 = iconst.i64 26
+  m26 = iconst.i64 67108863
+  c26 = ushr x, k26
+  s26 = iadd y, c26
+  e1 = rotl s26, one
+  e2 = bxor e1, x
+  e3 = isub e2, y
+  e4 = bor e3, c26
+  store notrap e4, np
+  l26 = band x, m26
+  store notrap l26, ip
+  return
+block3:
+  k25 = iconst.i64 25
+  m25 = iconst.i64 33554431
+  k19 = iconst.i64 19
+  c25 = ushr x, k25
+  w25 = imul c25, k19
+  t25 = bxor y, w25
+  s25 = iadd t25, c25
+  o1 = rotr s25, three
+  o2 = isub o1, x
+  o3 = band o2, y
+  o4 = iadd o3, w25
+  store notrap o4, np
+  l25 = band x, m25
+  r25 = rotl l25, one
+  store notrap r25, ip
+  return
+block5: cold
+  trap 1
+}
+"#;
+
+    #[test]
+    fn pruned_cost_computes_the_integers_that_constants_decide() {
+        let whole = {
+            let m = parse_module(CARRY).unwrap();
+            inline_cost(m.body(m.decls.func_by_name("carry").unwrap()).unwrap())
+        };
+        // Nothing known: every block, and both branches.
+        assert_eq!(pruned(CARRY, "carry", &[]), whole);
+        assert!(whole > REPEAT_NOLOOP_COST, "{whole}");
+        // The limb pointer is not an index: nothing is decided.
+        assert_eq!(pruned(CARRY, "carry", &[(0, 4096)]), whole);
+        // An even limb: `i + 1 < 10` and `i & 1` are computed, both branches
+        // are jumps, the offsets are constants. Two address additions, two
+        // loads, the shift, the sum, its four mixing steps, the mask and
+        // two stores are left.
+        assert_eq!(pruned(CARRY, "carry", &[(1, 4)]), 13);
+        // An odd limb: the multiplication, the xor and the rotation as well.
+        assert_eq!(pruned(CARRY, "carry", &[(1, 7)]), 16);
+        const { assert!(REPEAT_NOLOOP_COST >= 16) };
+        // The last limb has no successor: the trap alone.
+        assert_eq!(pruned(CARRY, "carry", &[(1, 9)]), 1);
+        // `u64::MAX + 1` wraps to limb 0, which is in bounds, and
+        // `u64::MAX & 1` is odd.
+        assert_eq!(pruned(CARRY, "carry", &[(1, u64::MAX as u128)]), 16);
+        // Bits above the parameter's type are not part of its value.
+        assert_eq!(pruned(CARRY, "carry", &[(1, (1u128 << 64) | 4)]), 13);
+    }
+
+    #[test]
+    fn pruned_cost_leaves_undefined_integer_operations_alone() {
+        // A division by a known zero is not computed: its trap stays, and
+        // the branch on its result keeps both sides. A known divisor that
+        // is not zero decides it.
+        let src = r#"func @f(i64, i64) -> i64 local {
+block0(x: i64, d: i64):
+  hundred = iconst.i64 100
+  q = udiv hundred, d
+  five = iconst.i64 5
+  small = icmp ult q, five
+  brif small, block1, block2
+block1:
+  a = imul x, x
+  b = iadd a, x
+  return b
+block2:
+  c = bxor x, hundred
+  return c
+}
+"#;
+        // udiv, icmp, brif, two blocks of 2 and 1.
+        assert_eq!(pruned(src, "f", &[(1, 0)]), 6);
+        // 100 / 50 = 2 < 5: block1 alone.
+        assert_eq!(pruned(src, "f", &[(1, 50)]), 2);
+        // 100 / 3 = 33: block2 alone.
+        assert_eq!(pruned(src, "f", &[(1, 3)]), 1);
+        // A signed comparison sees the sign of a narrow constant.
+        let signed = r#"func @g(i32, i64) -> i64 local {
+block0(k: i32, x: i64):
+  zero = iconst.i32 0
+  neg = icmp slt k, zero
+  w = sext.i64 k
+  brif neg, block1, block2
+block1:
+  a = isub x, w
+  return a
+block2:
+  b = imul x, w
+  c = iadd b, x
+  return c
+}
+"#;
+        assert_eq!(pruned(signed, "g", &[(0, 0xffff_ffff)]), 1);
+        assert_eq!(pruned(signed, "g", &[(0, 0x7fff_ffff)]), 2);
+        assert_eq!(pruned(signed, "g", &[(0, 0)]), 2);
+    }
+
+    #[test]
+    fn pruned_cost_charges_nothing_for_a_decided_switch_or_select() {
+        let src = r#"func @pick(i64, i64, i8) -> i64 local {
+block0(x: i64, y: i64, c: i8):
+  switch c, block9 [0: block1, 1: block2, 2: block3, 3: block4, 4: block5, 5: block6]
+block1:
+  a = iadd x, y
+  return a
+block2:
+  b = isub x, y
+  return b
+block3:
+  d = imul x, y
+  return d
+block4:
+  e = bxor x, y
+  return e
+block5:
+  g = band x, y
+  return g
+block6:
+  one = iconst.i8 1
+  odd = band c, one
+  s = select odd, x, y
+  h = iadd s, x
+  return h
+block9: cold
+  trap 1
+}
+"#;
+        // The switch (2 + 6 / 2), six arms and the trap.
+        assert_eq!(pruned(src, "pick", &[]), 5 + 5 + 3 + 1);
+        // One arm: the switch is a jump.
+        assert_eq!(pruned(src, "pick", &[(2, 3)]), 1);
+        // The select of a known condition is its operand.
+        assert_eq!(pruned(src, "pick", &[(2, 5)]), 1);
+        // No case: the default.
+        assert_eq!(pruned(src, "pick", &[(2, 200)]), 1);
+    }
+
+    #[test]
+    fn pruned_cost_frees_private_slots_filled_with_constants() {
+        // A `[u32; 8]` written as four words and read back as one vector,
+        // per `control`: what a caller that knows `control` keeps is the
+        // load of `x`, the permutation and the store.
+        let body = |fill: &str, extra: &str, after: &str| {
+            format!(
+                r#"decl @__forge_x86_vpermd_256(v256, v256) -> v256 import nounwind
+decl @sink(i64) import
+func @shuffle(i64, i64, i8, i64) local {{
+  ss0 = slot 32 align 32
+  ss1 = slot 32 align 32
+block0(out: i64, x: i64, control: i8, w: i64):
+  v = load.v256 notrap x
+  switch control, block9 [0: block1, 1: block2]
+block1:
+  p0 = stack_addr ss0
+  a0 = iconst.i64 4294967296
+  a1 = iconst.i64 12884901890
+  store notrap a0, p0
+  store notrap a1, p0+8
+  store notrap a0, p0+16
+{fill}{extra}  i0 = load.v256 notrap stack p0
+{after}  jump block3(i0)
+block2:
+  p1 = stack_addr ss1
+  b0 = iconst.i64 1
+  store notrap b0, p1
+  store notrap b0, p1+8
+  store notrap b0, p1+16
+  store notrap b0, p1+24
+  i1 = load.v256 notrap stack p1
+  jump block3(i1)
+block3(idx: v256):
+  r = call @__forge_x86_vpermd_256(v, idx)
+  store notrap r, out
+  return
+block9: cold
+  trap 1
+}}
+"#
+            )
+        };
+        let whole = "  store notrap a1, p0+24\n";
+        assert_eq!(pruned(&body(whole, "", ""), "shuffle", &[(2, 0)]), 3);
+        assert_eq!(pruned(&body(whole, "", ""), "shuffle", &[(2, 1)]), 3);
+        // The address, four stores and the load stay when:
+        // one of the words is not a constant,
+        assert_eq!(pruned(&body("  store notrap w, p0+24\n", "", ""), "shuffle", &[(2, 0)]), 3 + 6);
+        // the last word is never written (three stores),
+        assert_eq!(pruned(&body("", "", ""), "shuffle", &[(2, 0)]), 3 + 5);
+        // it is written after the load,
+        assert_eq!(pruned(&body("", "", whole), "shuffle", &[(2, 0)]), 3 + 6);
+        // a store leaves the slot,
+        assert_eq!(pruned(&body("  store notrap a1, p0+28\n", "", ""), "shuffle", &[(2, 0)]), 3 + 6);
+        // a store is volatile,
+        assert_eq!(pruned(&body("  store notrap volatile a1, p0+24\n", "", ""), "shuffle", &[(2, 0)]), 3 + 6);
+        // or something else than a load or a store sees the address: a call
+        // (2 for it),
+        assert_eq!(pruned(&body(whole, "  call @sink(p0)\n", ""), "shuffle", &[(2, 0)]), 3 + 6 + 2);
+        // an addition, or a store of the address itself.
+        assert_eq!(pruned(&body(whole, "  q = iadd p0, w\n", ""), "shuffle", &[(2, 0)]), 3 + 6 + 1);
+        assert_eq!(pruned(&body(whole, "  store notrap p0, out\n", ""), "shuffle", &[(2, 0)]), 3 + 6 + 1);
+        // The other slot is judged alone.
+        assert_eq!(pruned(&body("  store notrap w, p0+24\n", "", ""), "shuffle", &[(2, 1)]), 3);
+    }
+
+    /// Four words on the stack that the entry fills with `seed` and a loop
+    /// stirs `steps` times per turn: read as one vector at the top of the
+    /// loop, the low word written back at its end and read once more after
+    /// it.
+    fn stir(steps: usize) -> String {
+        let mut work = String::new();
+        let mut last = String::from("s");
+        for n in 0..steps {
+            writeln!(work, "  t{n} = {} {last}, k", ["imul", "rotl", "bxor"][n % 3]).unwrap();
+            last = format!("t{n}");
+        }
+        format!(
+            r#"func @stir(i64, i64, i64) -> i64 local {{
+  ss0 = slot 32 align 32
+block0(x: i64, n: i64, seed: i64):
+  p = stack_addr ss0
+  store notrap seed, p
+  store notrap seed, p+8
+  store notrap seed, p+16
+  store notrap seed, p+24
+  jump block1(n)
+block1(left: i64):
+  v = load.v256 notrap stack p
+  s = extractlane.i64x4 v, 0
+  k = iconst.i64 31
+{work}  store notrap {last}, p
+  one = iconst.i64 1
+  next = isub left, one
+  zero = iconst.i64 0
+  more = icmp ne next, zero
+  brif more, block1(next), block2
+block2:
+  r = load.i64 notrap stack p
+  q = bxor r, x
+  return q
+}}
+"#
+        )
+    }
+
+    #[test]
+    fn pruned_cost_keeps_a_slot_that_a_loop_reads_before_it_writes() {
+        let src = stir(20);
+        let whole = {
+            let m = parse_module(&src).unwrap();
+            inline_cost(m.body(m.decls.func_by_name("stir").unwrap()).unwrap())
+        };
+        // The address and the four words; per turn the load, its low lane,
+        // twenty steps, the store, the count, its test and the branch; the
+        // last load and the xor.
+        assert_eq!(whole, 5 + 26 + 2);
+        // A known `seed` is what the first turn reads. The next ones read
+        // what the turn before stored: the load at the top of the loop is no
+        // constant, and neither are the steps, the store or the load after
+        // the loop.
+        assert_eq!(pruned(&src, "stir", &[(2, 5)]), whole);
+        assert_eq!(pruned(&src, "stir", &[(1, 3), (2, 5)]), whole);
+        // Nor when the turn fills the slot after it has read it.
+        let late = src.replace("  store notrap t19, p\n", "  store notrap seed, p\n");
+        assert_ne!(late, src);
+        assert_eq!(pruned(&late, "stir", &[(2, 5)]), whole);
+        // A turn that fills the slot itself before it reads it does read a
+        // constant: the count, its test, the branch and the xor are left.
+        let fill = "  store notrap seed, p\n  store notrap seed, p+8\n  store notrap seed, p+16\n  store notrap seed, p+24\n";
+        let refilled = src
+            .replace("  v = load.v256", &format!("{fill}  v = load.v256"))
+            .replace("  r = load.i64 notrap stack p\n  q = bxor r, x\n", "  q = bxor next, x\n");
+        assert_ne!(refilled, src);
+        assert_eq!(pruned(&refilled, "stir", &[(2, 5)]), 4);
+        // With the load after the loop, which the fill of the last turn does
+        // not reach, the slot stays: its address, nine stores and two loads.
+        let read_after = src.replace("  v = load.v256", &format!("{fill}  v = load.v256"));
+        assert_eq!(pruned(&read_after, "stir", &[(2, 5)]), 4 + 12);
+    }
+
+    #[test]
+    fn pruned_cost_of_a_slot_does_not_depend_on_the_order_of_the_arms() {
+        let steps = |from: &str| {
+            let mut s = format!("  k = iconst.i64 31\n  t0 = imul {from}, k\n");
+            for n in 1..10 {
+                writeln!(s, "  t{n} = {} t{}, k", ["imul", "rotl", "bxor"][n % 3], n - 1).unwrap();
+            }
+            s
+        };
+        let pick = |arms: &str, then: &str, other: &str, join: &str| {
+            format!(
+                "func @pick(i64, i64, i64) -> i64 local {{\n  ss0 = slot 8 align 8\nblock0(x: i64, c: i64, seed: i64):\n  p = stack_addr ss0\n  brif c, {arms}\nblock1:\n{then}block2:\n{other}{join}}}\n"
+            )
+        };
+        // The cost of `pick` with `seed` known, for both orders of the arms
+        // of its `brif` (the order the blocks are walked in).
+        let both = |then: &str, other: &str, join: &str| {
+            let cost = |arms| pruned(&pick(arms, then, other, join), "pick", &[(2, 5)]);
+            let (a, b) = (cost("block1, block2"), cost("block2, block1"));
+            assert_eq!(a, b, "{}", pick("block1, block2", then, other, join));
+            a
+        };
+        // The join reads the slot and works on it.
+        let read = format!("block3:\n  s = load.i64 notrap stack p\n{}  return t9\n", steps("s"));
+        let fill = "  store notrap seed, p\n  jump block3\n";
+        // One arm stores `seed` and the other `x`: the load after the join
+        // is no constant. The address, the branch, two stores, the load and
+        // ten steps.
+        assert_eq!(both(fill, "  store notrap x, p\n  jump block3\n", &read), 15);
+        // Nor when the other arm stores nothing: the fill is on one of the
+        // two paths to the load.
+        assert_eq!(both(fill, "  jump block3\n", &read), 14);
+        // An arm that fills the slot and reads it back itself reads a
+        // constant, whatever the other one stores: its ten steps fold. The
+        // address, the branch, two stores and the load are left.
+        let own = format!("  store notrap seed, p\n  s = load.i64 notrap stack p\n{}  jump block3(t9)\n", steps("s"));
+        assert_eq!(both(&own, "  store notrap x, p\n  jump block3(x)\n", "block3(v: i64):\n  return v\n"), 5);
+        // A store of something else between the fill and the load takes its
+        // bytes back, and those alone: the low word is still `seed` after a
+        // store to the high one.
+        let over = |at: &str| {
+            let then = format!(
+                "  lo = trunc.i32 x\n  store notrap seed, p\n  store notrap lo, p{at}\n  s = load.i32 notrap stack p\n  w = uext.i64 s\n{}  jump block3(t9)\n",
+                steps("w")
+            );
+            both(&then, "  jump block3(x)\n", "block3(v: i64):\n  return v\n")
+        };
+        assert_eq!(over("+4"), 5);
+        assert_eq!(over(""), 15);
+    }
+
+    #[test]
+    fn a_slot_carried_round_a_loop_does_not_hide_copies_from_the_caller_limit() {
+        if crate::options().inline_threshold.is_some() {
+            return;
+        }
+        // 4 000 calls of a helper of 53 instructions, each with a constant
+        // `seed`. Charged the 4 that a constant slot would leave, a copy is
+        // below `REPEAT_NOLOOP_COST` and every one of them went in: 204 000
+        // instructions.
+        const SITES: usize = 4000;
+        let mut body = String::new();
+        for k in 0..SITES {
+            writeln!(body, "  c{k} = iconst.i64 {}\n  a{} = call @stir(a{k}, n, c{k})", k + 1, k + 1).unwrap();
+        }
+        let src = format!("{}func @user(i64, i64) -> i64 export {{\nblock0(a0: i64, n: i64):\n{body}  return a{SITES}\n}}\n", stir(40));
+        let (_, opt) = optimize_early(&src);
+        let user = opt.body(opt.decls.func_by_name("user").unwrap()).unwrap();
+        let stir = opt.decls.func_by_name("stir").unwrap();
+        let left = user.layout_insts().filter(|&(_, i)| matches!(*user.inst(i), InstData::Call { callee, .. } if callee == stir)).count();
+        let size = inline_cost(user);
+        assert!(size <= MAX_CALLER_SIZE, "{size} instructions, {left} calls left");
+        // A body above `REPEAT_NOLOOP_COST` goes in `REPEAT_MAX` times.
+        assert_eq!(left, SITES - REPEAT_MAX as usize, "{size} instructions");
+    }
+
+    #[test]
+    fn constant_limb_carries_inline_at_every_site() {
+        if crate::options().inline_threshold.is_some() {
+            return;
+        }
+        // Ten limbs on the stack, a carry chain over them: each `carry` is
+        // a handful of instructions once its limb index is known, however
+        // many sites there are (`REPEAT_MAX` counts larger copies only).
+        let chain = |index: &dyn Fn(usize) -> String| {
+            let mut s = String::new();
+            for (k, i) in [0, 4, 1, 5, 2, 6, 3, 7, 8].into_iter().enumerate() {
+                writeln!(s, "  i{k} = {}\n  call @carry(z, i{k})", index(i)).unwrap();
+            }
+            s
+        };
+        let caller = |name: &str, calls: &str| {
+            let mut fill = String::new();
+            let mut sum = String::from("  s0 = iconst.i64 0\n");
+            for k in 0..10 {
+                writeln!(fill, "  m{k} = iconst.i64 {}\n  f{k} = imul x, m{k}\n  store notrap f{k}, z+{}", 0x9E37_79B9u64 + 2 * k, 8 * k).unwrap();
+                writeln!(sum, "  l{k} = load.i64 notrap z+{}\n  r{k} = rotl s{k}, seven\n  s{} = bxor r{k}, l{k}", 8 * k, k + 1).unwrap();
+            }
+            format!(
+                "func @{name}(i64, i64) -> i64 export {{\n  ss0 = slot 80 align 8\nblock0(x: i64, d: i64):\n  z = stack_addr ss0\n  seven = iconst.i64 7\n{fill}{calls}{sum}  return s10\n}}\n"
+            )
+        };
+        let known = caller("known", &chain(&|i| format!("iconst.i64 {i}")));
+        // The same chain with indices that only run time knows.
+        let unknown = caller("unknown", &chain(&|i| format!("iadd d, m{i}")));
+        let src = format!("{CARRY}{known}{unknown}");
+        let orig = parse_module(&src).unwrap();
+        verify_module(&orig).unwrap();
+        let mut opt = orig.clone();
+        crate::optimize_module(&mut opt, OptLevel::O3);
+        verify_module(&opt).unwrap();
+        assert!(!calls(&opt, "known", "carry"), "every constant limb must be inlined:\n{opt}");
+        let left = |m: &Module, name: &str| {
+            let f = m.body(m.decls.func_by_name(name).unwrap()).unwrap();
+            let carry = m.decls.func_by_name("carry").unwrap();
+            f.layout_insts().filter(|&(_, i)| matches!(*f.inst(i), InstData::Call { callee, .. } if callee == carry)).count()
+        };
+        assert_eq!(left(&opt, "unknown"), 9 - REPEAT_MAX as usize, "unknown limbs keep the copy limit:\n{opt}");
+        for x in [0, 1, 0x1234_5678_9abc_def0, u64::MAX, 1 << 63, (1 << 51) - 1] {
+            check_run(&orig, &opt, "known", &[x, 0]);
         }
     }
 }
