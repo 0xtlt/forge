@@ -164,7 +164,7 @@ fn edges_to(f: &Function, t: Inst, to: Block) -> usize {
     (0..num_edges(f, t)).filter(|&e| edge(f, t, e).block == to).count()
 }
 
-/// Innermost loops `[H, B1, .., Bk]`: `Bk` jumps to `H`, each `Bi` has one predecessor, the rest branch once to the next block.
+/// Innermost loops `[H, B1, .., Bk]`: `Bk` jumps to `H`, each `Bi` has one predecessor, the rest branch once to the next block. A header that branches back to itself is the one-block loop `[H]`.
 pub(crate) fn chain_loops(f: &Function, cfg: &Cfg) -> Vec<Vec<Block>> {
     let mut npreds = vec![0u32; f.blocks.len()];
     for &b in &f.layout {
@@ -175,6 +175,14 @@ pub(crate) fn chain_loops(f: &Function, cfg: &Cfg) -> Vec<Vec<Block>> {
     let mut out = Vec::new();
     'latches: for &latch in &f.layout {
         let Some(t) = f.terminator(latch) else { continue };
+        // A single-block loop: the header branches back to itself, and its
+        // other edge leaves it.
+        if let InstData::Brif { then_dest, else_dest, .. } = *f.inst(t)
+            && ((then_dest.block == latch) != (else_dest.block == latch))
+        {
+            out.push(vec![latch]);
+            continue;
+        }
         let InstData::Jump { dest } = *f.inst(t) else { continue };
         let h = dest.block;
         if h == latch {
@@ -1222,9 +1230,11 @@ fn const_addr_diff(
 
 fn analyze(f: &Function, cfg: &Cfg, chain: &[Block], widen_loads: bool) -> Option<Plan> {
     let (&h, &b) = (chain.first()?, chain.last()?);
-    if chain.len() < 2 || chain.len() > MAX_CHAIN {
+    if chain.len() > MAX_CHAIN {
         return None;
     }
+    // A single-block loop: the header is its own latch.
+    let single = chain.len() == 1;
     for (k, &x) in chain.iter().enumerate().skip(1) {
         if x == h || !f.blocks[x.index()].params.is_empty() || cfg.preds(x) != [chain[k - 1]] {
             return None;
@@ -1234,16 +1244,21 @@ fn analyze(f: &Function, cfg: &Cfg, chain: &[Block], widen_loads: bool) -> Optio
     if nb > MAX_BODY {
         return None;
     }
-    // Latch: the last block jumps to H.
+    // Latch: the last block jumps to H, or H itself is the latch.
     let bt = f.terminator(b)?;
-    let InstData::Jump { dest: latch } = *f.inst(bt) else { return None };
-    if latch.block != h {
-        return None;
+    let mut back_args = ValueList::EMPTY;
+    if !single {
+        let InstData::Jump { dest: latch } = *f.inst(bt) else { return None };
+        if latch.block != h {
+            return None;
+        }
+        back_args = latch.args;
     }
-    // Exit: H's brif, one edge to the next block.
+    // Exit: H's brif, one edge to the next block (or back to H).
     let ht = f.terminator(h)?;
     let InstData::Brif { cond, then_dest, else_dest } = *f.inst(ht) else { return None };
-    let stay_then = match (then_dest.block == chain[1], else_dest.block == chain[1]) {
+    let stay = if single { h } else { chain[1] };
+    let stay_then = match (then_dest.block == stay, else_dest.block == stay) {
         (true, false) => true,
         (false, true) => false,
         _ => return None,
@@ -1270,7 +1285,9 @@ fn analyze(f: &Function, cfg: &Cfg, chain: &[Block], widen_loads: bool) -> Optio
         }
     }
     let stay_args = if stay_then { then_dest.args } else { else_dest.args };
-    if !stay_args.is_empty() {
+    if single {
+        back_args = stay_args;
+    } else if !stay_args.is_empty() {
         return None;
     }
     // Entry edges.
@@ -1314,7 +1331,13 @@ fn analyze(f: &Function, cfg: &Cfg, chain: &[Block], widen_loads: bool) -> Optio
     for &i in &body {
         f.for_each_arg(i, |v| *uses.entry(f.resolve(v)).or_default() += 1);
     }
-    f.for_each_arg(bt, |v| *uses.entry(f.resolve(v)).or_default() += 1);
+    if single {
+        for &v in f.list(stay_args) {
+            *uses.entry(f.resolve(v)).or_default() += 1;
+        }
+    } else {
+        f.for_each_arg(bt, |v| *uses.entry(f.resolve(v)).or_default() += 1);
+    }
     for t in std::iter::once(ht).chain(sides.iter().map(|&(t, _)| t)) {
         // Branch conditions count; exit args don't.
         if let InstData::Brif { cond: c, .. } | InstData::Switch { arg: c, .. } = *f.inst(t) {
@@ -1335,7 +1358,7 @@ fn analyze(f: &Function, cfg: &Cfg, chain: &[Block], widen_loads: bool) -> Optio
             _ => f.resolve(v),
         }
     };
-    let largs: SmallVec<[Value; 8]> = f.list(latch.args).iter().map(|&v| f.resolve(v)).collect();
+    let largs: SmallVec<[Value; 8]> = f.list(back_args).iter().map(|&v| f.resolve(v)).collect();
     let mut params: Vec<ParamKind> = Vec::with_capacity(hparams.len());
     for (k, &p) in hparams.iter().enumerate() {
         let a = largs[k];
@@ -2986,6 +3009,74 @@ block0(displacement: i64, n: i64):
   return
 }
 "#;
+
+    /// The `LOOP` kernel with the body in the header itself: a single-block
+    /// loop, `brif` back to its own block. The chain finder used to skip it.
+    const ONE_BLOCK: &str = r#"
+data @bytes local data align 16 zero 192
+func @kernel(i64, i64, i64, i64) -> i32 local {
+block0(dst: i64, src: i64, n: i64, start: i64):
+  zero32 = iconst.i32 0
+  jump block1(start, zero32)
+block1(i: i64, acc: i32):
+  go = icmp ult i, n
+  shift = iconst.i64 2
+  offset = ishl i, shift
+  from = iadd src, offset
+  to = iadd dst, offset
+  x = load.i32 aligned from
+  seven = iconst.i32 7
+  y = iadd x, seven
+  store aligned y, to
+  sum = iadd acc, y
+  one = iconst.i64 1
+  next = iadd i, one
+  brif go, block1(next, sum), block2(acc)
+block2(out: i32):
+  return out
+}
+func @drive(i64, i64, i64) -> i32 export {
+block0(displacement: i64, n: i64, start: i64):
+  src = symbol_addr @bytes
+  dst = iadd src, displacement
+  r = call @kernel(dst, src, n, start)
+  return r
+}
+"#;
+
+    fn check_one_block(source: &str) {
+        let (original, optimized, changed) = optimize(source);
+        assert!(changed, "a single-block loop was not vectorized:\n{source}");
+        let f = optimized.body(optimized.decls.func_by_name("kernel").unwrap()).unwrap();
+        assert!(
+            f.layout_insts().any(|(_, i)| matches!(*f.inst(i), InstData::Load { ty: Type::V128, .. })),
+            "{f}"
+        );
+        let driver = original.decls.func_by_name("drive").unwrap();
+        for displacement in [0, 4, 64] {
+            // The header runs its body once before the test, so the loop does
+            // one iteration past `n`; `start` covers an entry above and below.
+            for n in [0, 1, 7, 8, 9, 16] {
+                for start in [0, 3, 8, 20] {
+                    let args = [Val::i64(displacement), Val::i64(n), Val::i64(start)];
+                    let before = run_outcome(&original, driver, &args, 1000);
+                    assert!(before.result.is_ok());
+                    check_refines(&before, &run_outcome(&optimized, driver, &args, 1000)).unwrap();
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_single_block_loop_is_vectorized() {
+        check_one_block(ONE_BLOCK);
+        // The exit on the true edge: the stay edge is the else edge, so the
+        // vectorizer inverts the exit condition.
+        check_one_block(&ONE_BLOCK.replace(
+            "  brif go, block1(next, sum), block2(acc)\n",
+            "  done = icmp uge i, n\n  brif done, block2(acc), block1(next, sum)\n",
+        ));
+    }
 
     fn optimize(source: &str) -> (Module, Module, bool) {
         let original = parse_module(source).unwrap();
