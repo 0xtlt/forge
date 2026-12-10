@@ -60,6 +60,14 @@ fn align_up(v: u32, a: u32) -> u32 {
     (v + a - 1) & !(a - 1)
 }
 
+/// Win64 argument positions taken by a signature's named parameters: an
+/// `i128` covers two consecutive positions. The home area and `va_start`
+/// address the optional arguments by these positions, not by parameter index.
+pub(crate) fn win64_named_slots(sig: &Signature) -> usize {
+    let n = sig.variadic_from.map_or(sig.params.len(), usize::from).min(sig.params.len());
+    sig.params[..n].iter().map(|p| if p.ty == Type::I128 { 2 } else { 1 }).sum()
+}
+
 pub(crate) fn uses_win64(sig: &Signature, windows: bool) -> bool {
     sig.call_conv == forge_ir::CallConv::Win64 || (windows && sig.call_conv != forge_ir::CallConv::SysV64)
 }

@@ -84,9 +84,14 @@ impl<'a> Lower<'a> {
                 }
             }
             InstData::VariadicStart if crate::abi::uses_win64(&self.f.sig, self.c.win64) => {
-                let count = self.f.sig.variadic_from.ok_or_else(|| CodegenError::Abi("va_start outside variadic function".into()))?;
+                if self.f.sig.variadic_from.is_none() {
+                    return Err(CodegenError::Abi("va_start outside variadic function".into()));
+                }
+                // The first optional slot, by position: an i128 parameter
+                // takes two Win64 positions.
+                let off = 8 * crate::abi::win64_named_slots(&self.f.sig) as i32;
                 let rd = self.vreg(f.first_result(inst));
-                self.emit(MInst::Lea { sz: Sz::Q, rd, mem: AMode::InArg { off: i32::from(count) * 8 } });
+                self.emit(MInst::Lea { sz: Sz::Q, rd, mem: AMode::InArg { off } });
             }
             InstData::VariadicStart => return unsupported("initializing a native variadic argument list on x86-64"),
             InstData::StackAddr { slot, offset } => {
@@ -3267,5 +3272,53 @@ block0(s: f64, v: v128):
                 );
             }
         }
+    }
+
+    /// The Win64 home spill and `va_start` address the optional arguments by
+    /// their *positional* slots: a named `i128` occupies two positions.
+    #[test]
+    fn win64_variadic_start_and_home_count_i128_positions() {
+        // func @test(i128, i64, ...) -> i64: the named parameters take
+        // positions 0..3 (the i128 two of them), so the first optional
+        // argument is in R9, whose home slot is at 24.
+        let mut sig = Signature::new(&[Type::I128, Type::I64], &[Type::I64]);
+        sig.variadic_from = Some(2);
+        let mut f = Function::new("test", sig);
+        let mut ssa = forge_ir::builder::SsaState::default();
+        let mut b = forge_ir::builder::FunctionBuilder::new(&mut f, &mut ssa);
+        let entry = b.create_block();
+        let a = b.append_block_param(entry, Type::I128);
+        let n = b.append_block_param(entry, Type::I64);
+        b.switch_to_block(entry);
+        let start = b.variadic_start();
+        let lo = b.unary(forge_ir::UnaryOp::Trunc, Type::I64, a);
+        let r = b.iadd(lo, n);
+        let sp = b.unary(forge_ir::UnaryOp::Trunc, Type::I64, start);
+        let r = b.iadd(r, sp);
+        b.ret(&[r]);
+        b.seal_all_blocks();
+        let decls = forge_ir::ModuleDecls::default();
+        let mut scratch = forge_codegen::legalize::LegalizeScratch::default();
+        let legal = forge_codegen::legalize::legalize_i128(&f, &decls, &mut scratch).unwrap().unwrap();
+        let mut c = super::super::LowerCtx { win64: true, ..Default::default() };
+        Lower { f: &legal, decls: &decls, c: &mut c, darwin: false, cur_block: 0, cur_pos: 0 }.run().unwrap();
+        let homes: Vec<(i32, Reg)> = c
+            .insts
+            .iter()
+            .filter_map(|i| match i {
+                MInst::Store { rs, mem: AMode::InArg { off }, .. } => Some((*off, *rs)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(homes, [(24, rr(R9))]);
+        let starts: Vec<i32> = c
+            .insts
+            .iter()
+            .filter_map(|i| match i {
+                MInst::Lea { mem: AMode::InArg { off }, .. } => Some(*off),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(starts, [24]);
     }
 }

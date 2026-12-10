@@ -1340,8 +1340,10 @@ impl<'a> Lower<'a> {
         let f = self.f;
         let abi = classify(&f.sig, &[], self.c.win64)?;
         let win64 = crate::abi::uses_win64(&f.sig, self.c.win64);
-        if win64 && let Some(count) = f.sig.variadic_from {
-            for (i, &reg) in crate::abi::WIN_ARGS.iter().enumerate().skip(usize::from(count)) {
+        if win64 && f.sig.variadic_from.is_some() {
+            // The optional arguments start after every named parameter's
+            // positional slot: an i128 takes two of them.
+            for (i, &reg) in crate::abi::WIN_ARGS.iter().enumerate().skip(crate::abi::win64_named_slots(&f.sig)) {
                 self.emit(MInst::Store { op: StoreOp::Q64, rs: rr(reg), mem: AMode::InArg { off: 8 * i as i32 } });
             }
         }
