@@ -3299,6 +3299,20 @@ impl<'a> Lower<'a> {
                 let mem = self.amode(args[0], 0, inst);
                 self.emit(MInst::VexMaskStore { pd, wide, rs, mask, mem });
             }
+            K::EvexBinary
+            | K::EvexBinaryImm
+            | K::EvexUnaryImm
+            | K::EvexInsert
+            | K::EvexTernary
+            | K::EvexTernaryImm
+            | K::EvexShiftCount
+            | K::EvexCmpMask
+            | K::EvexBlendMask
+            | K::EvexCompress
+            | K::EvexExpand
+            | K::EvexNarrow
+            | K::EvexMaskLoad
+            | K::EvexMaskStore => self.lower_evex_intrinsic(inst, sig, spec, imm, args)?,
         }
         Ok(true)
     }
@@ -4209,6 +4223,9 @@ block0(s: f64, v: v128):
                     let t = if spec.name.ends_with("_256") { Type::V256 } else { Type::V128 };
                     (vec![Type::PTR, t, t], vec![])
                 }
+                // Covered, with their features, by `lower::evex`'s tests.
+                _ if spec.req != crate::X86Req::NONE => continue,
+                _ => unreachable!("x86 intrinsic kind without a signature: `{}`", spec.name),
             };
 
             let sig = Signature::new(&params, &returns);

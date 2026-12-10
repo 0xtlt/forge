@@ -449,6 +449,7 @@ fn well_known(d: &FuncDecl) -> Option<Summary> {
             spec.kind,
             forge_ir::x86_intrinsic::X86IntrinsicKind::AvxBroadcastMem
                 | forge_ir::x86_intrinsic::X86IntrinsicKind::AvxMaskLoad
+                | forge_ir::x86_intrinsic::X86IntrinsicKind::EvexMaskLoad
         )
     {
         let ptrs = all & 0b1;

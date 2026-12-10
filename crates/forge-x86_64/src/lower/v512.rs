@@ -175,6 +175,9 @@ impl<'a> Lower<'a> {
                 self.ternary(rd, rm, ra, rb, 0xCA)?;
             }
             InstData::VBitmask { shape, arg } => {
+                if self.fuse_compare_bitmask(shape, arg, inst, rd) || self.fuse_blend_bitmask(shape, arg, inst, rd) {
+                    return Ok(());
+                }
                 let rn = self.reg(arg);
                 self.vbitmask512(shape, rd, rn)?;
             }
@@ -554,6 +557,48 @@ impl<'a> Lower<'a> {
         }
     }
 
+    /// The bitmask of a compare whose lanes are as wide as the mask's,
+    /// used by nothing else: one `vpcmp`/`vcmpp*` into `k1`, and `kmov` to
+    /// `rd`, with no mask vector in between (`simd_bitmask(simd_lt(a, b))`,
+    /// what the AVX-512 `_mm512_cmp*_mask` intrinsics are).
+    fn fuse_compare_bitmask(&mut self, shape: VecShape, arg: Value, user: Inst, rd: Reg) -> bool {
+        let Some(d) = self.fusable(arg, user) else { return false };
+        let (cmp, imm, a, b): (&'static EvexOp, u8, Value, Value) = match *self.f.inst(d) {
+            InstData::VIcmp { cc, shape: cs, args } if cs.lane_bits() == shape.lane_bits() => {
+                let (imm, unsigned) = icmp_predicate(cc);
+                let s = lane_index(cs);
+                let cmp: &'static EvexOp = if unsigned {
+                    [&evex::VPCMPUB, &evex::VPCMPUW, &evex::VPCMPUD, &evex::VPCMPUQ][s]
+                } else {
+                    [&evex::VPCMPB, &evex::VPCMPW, &evex::VPCMPD, &evex::VPCMPQ][s]
+                };
+                (cmp, imm, args[0], args[1])
+            }
+            InstData::VFcmp { cc, shape: cs, args } if cs.lane_bits() == shape.lane_bits() => {
+                let (imm, swap) = fcmp_predicate(cc);
+                let cmp: &'static EvexOp = if cs == VecShape::F32x16 { &evex::VCMPPS } else { &evex::VCMPPD };
+                let (a, b) = if swap { (args[1], args[0]) } else { (args[0], args[1]) };
+                (cmp, imm, a, b)
+            }
+            _ => return false,
+        };
+        // 32 and 64 lanes are bytes and words, whose compares need
+        // AVX512BW, which `kmovd`/`kmovq` need too.
+        let kw = match shape.lanes() {
+            64 => KWidth::Q,
+            32 => KWidth::D,
+            _ => KWidth::W,
+        };
+        if !self.has(cmp) {
+            return false;
+        }
+        self.fuse(d);
+        let rn = self.reg(a);
+        let rm = self.reg(b);
+        self.emit(MInst::EvexToGpr { op: cmp, ll: L512, kw, rd, rn, rm, imm });
+        true
+    }
+
     /// `rd` (a general register) = the sign bit of every lane of `rn`.
     fn vbitmask512(&mut self, shape: VecShape, rd: Reg, rn: Reg) -> R<()> {
         let s = lane_index(shape);
@@ -564,14 +609,14 @@ impl<'a> Lower<'a> {
         };
         let to_k: &'static EvexOp = [&evex::VPMOVB2M, &evex::VPMOVW2M, &evex::VPMOVD2M, &evex::VPMOVQ2M][s];
         if k_ok && self.has(to_k) {
-            self.emit(MInst::EvexToGpr { op: to_k, kw, rd, rn, rm: rn, imm: 0 });
+            self.emit(MInst::EvexToGpr { op: to_k, ll: VecLen::L512, kw, rd, rn, rm: rn, imm: 0 });
             return Ok(());
         }
         if s >= 2 {
             // AVX512F alone: the lanes below zero (`vpcmp{d,q} $1`).
             let z = self.const512([0; 8]);
             let op = if s == 2 { &evex::VPCMPD } else { &evex::VPCMPQ };
-            self.emit(MInst::EvexToGpr { op, kw, rd, rn, rm: z, imm: 1 });
+            self.emit(MInst::EvexToGpr { op, ll: VecLen::L512, kw, rd, rn, rm: z, imm: 1 });
             return Ok(());
         }
         // Bytes and words without AVX512BW: each 128-bit quarter, shifted

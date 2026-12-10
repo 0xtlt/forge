@@ -542,3 +542,199 @@ fn v512_through_blocks_and_slots() {
         expect("blocks", &cf, &[("vpaddq", "zmm"), ("vmovdqu64", "zmmword ptr")]);
     }
 }
+
+/// The AVX-512 pseudo-ops that take or produce an opmask: the mask goes
+/// through `k1` only (`kmov` in, the masked instruction, `kmov` out), a
+/// constant zero source is the `{z}` form, a register source the merge
+/// form, and masked loads and stores are the fault-suppressing `vmovdqu*`.
+#[test]
+fn evex_mask_pseudo_ops_use_k1_and_their_masked_forms() {
+    let ir = format!(
+        r#"decl @__forge_x86_vpcompressd_512(v512, v512, i16) -> v512 import
+decl @__forge_x86_vpexpandq_512(v512, v512, i8) -> v512 import
+decl @__forge_x86_vpblendmb_512(i64, v512, v512) -> v512 import
+decl @__forge_x86_vpcmpub_mask_512_6(v512, v512) -> i64 import
+decl @__forge_x86_vpcmpd_mask_512_1(v512, v512) -> i16 import
+decl @__forge_x86_vpmovsdb_512(v512, v128, i16) -> v128 import
+decl @__forge_x86_vpmovqw_512(v512, v128, i8) -> v128 import
+decl @__forge_x86_maskload_epi32_512(i64, i16, v512) -> v512 import
+decl @__forge_x86_maskload_epi8_512(i64, i64, v512) -> v512 import
+decl @__forge_x86_maskstore_epi16_512(i64, i32, v512) import
+decl @__forge_x86_vpternlogq_512_150(v512, v512, v512) -> v512 import
+decl @__forge_x86_vpermi2d_512(v512, v512, v512) -> v512 import
+decl @__forge_x86_vpermvarw_512(v512, v512) -> v512 import
+func @masks(i64, i64, i16, i8) -> i64 export {FULL} {{
+block0(p: i64, m64: i64, m16: i16, m8: i8):
+  a = load.v512 p
+  b = load.v512 p+64
+  z128 = vconst 0, 0
+  z256 = vconcat z128, z128
+  zero = vconcat z256, z256
+  c0 = call @__forge_x86_vpcompressd_512(a, b, m16)
+  c1 = call @__forge_x86_vpcompressd_512(b, zero, m16)
+  e0 = call @__forge_x86_vpexpandq_512(c0, c1, m8)
+  bl = call @__forge_x86_vpblendmb_512(m64, e0, a)
+  k = call @__forge_x86_vpcmpub_mask_512_6(bl, b)
+  kd = call @__forge_x86_vpcmpd_mask_512_1(a, bl)
+  n0 = call @__forge_x86_vpmovsdb_512(bl, z128, kd)
+  x = load.v128 p+128
+  n1 = call @__forge_x86_vpmovqw_512(a, x, m8)
+  store n0, p+192
+  store n1, p+208
+  l0 = call @__forge_x86_maskload_epi32_512(p, m16, zero)
+  l1 = call @__forge_x86_maskload_epi8_512(p, m64, a)
+  t = call @__forge_x86_vpternlogq_512_150(l0, l1, bl)
+  pi = call @__forge_x86_vpermi2d_512(t, b, a)
+  pw = call @__forge_x86_vpermvarw_512(pi, b)
+  m32 = trunc.i32 m64
+  call @__forge_x86_maskstore_epi16_512(p, m32, pw)
+  r = iadd k, m64
+  return r
+}}
+"#
+    );
+    let cf = ok(SYSV, &ir);
+    let Some(lines) = expect(
+        "masks",
+        &cf,
+        &[
+            ("kmovw", "k1, "),
+            ("kmovq", "k1, "),
+            ("kmovd", "k1, "),
+            ("kmovq", ", k1"),
+            ("kmovw", ", k1"),
+            ("vpcompressd", "{k1}, zmm"),
+            ("vpcompressd", "{k1} {z}, zmm"),
+            ("vpexpandq", "{k1}, zmm"),
+            ("vpblendmb", "{k1}, zmm"),
+            ("vpcmpnleub", "k1, zmm"),
+            ("vpcmpltd", "k1, zmm"),
+            ("vpmovsdb", "{k1} {z}, zmm"),
+            ("vpmovqw", "{k1}, zmm"),
+            ("vmovdqu32", "{k1} {z}, zmmword ptr"),
+            ("vmovdqu8", "{k1}, zmmword ptr"),
+            ("vmovdqu16", "zmmword ptr [rdi] {k1}, zmm"),
+            ("vpternlogq", ", 0x96"),
+            ("vpermi2d", "zmm"),
+            ("vpermw", "zmm"),
+        ],
+    ) else {
+        return;
+    };
+    // `k1` is the only opmask: no other is named, and every masked
+    // instruction is preceded by the `kmov` that sets it.
+    for l in &lines {
+        for k in ["k0", "k2", "k3", "k4", "k5", "k6", "k7"] {
+            assert!(!l.text.split([' ', ',', '{', '}']).any(|w| w == k), "masks: {k} in `{}`:\n{}", l.text, listing(&lines));
+        }
+    }
+
+    // Without AVX512BW the byte and word forms are rejected, never emitted.
+    let f_only = ir.replace(FULL, F);
+    match compile(SYSV, &f_only) {
+        Err(CodegenError::Unsupported(_)) => {}
+        other => panic!("expected Unsupported without avx512bw, got {other:?}"),
+    }
+}
+
+/// The 128- and 256-bit forms need AVX512VL, and are EVEX.128 / EVEX.256.
+#[test]
+fn evex_vl_pseudo_ops_need_avx512vl() {
+    let ir = |feat: &str| {
+        format!(
+            r#"decl @__forge_x86_vpermi2w_256(v256, v256, v256) -> v256 import
+decl @__forge_x86_vprolq_128_13(v128) -> v128 import
+decl @__forge_x86_vpcmpq_mask_256_4(v256, v256) -> i8 import
+func @vl(i64) -> i8 export {feat} {{
+block0(p: i64):
+  a = load.v256 p
+  b = load.v256 p+32
+  c = call @__forge_x86_vpermi2w_256(a, b, a)
+  store c, p+64
+  x = load.v128 p
+  y = call @__forge_x86_vprolq_128_13(x)
+  store y, p+96
+  k = call @__forge_x86_vpcmpq_mask_256_4(a, b)
+  return k
+}}
+"#
+        )
+    };
+    match compile(SYSV, &ir("target_features \"avx512f,avx512bw,avx512dq\"")) {
+        Err(CodegenError::Unsupported(_)) => {}
+        other => panic!("expected Unsupported without avx512vl, got {other:?}"),
+    }
+    let cf = ok(SYSV, &ir(FULL));
+    let Some(lines) = disasm("vl", &cf) else { return };
+    for (m, opd) in [("vpermi2w", "ymm"), ("vprolq", "xmm"), ("vpcmpneqq", "k1, ymm"), ("kmovb", ", k1")] {
+        assert!(has(&lines, m, opd), "vl: expected `{m} ..{opd}..` in:\n{}", listing(&lines));
+    }
+}
+
+/// The bitmask of a 512-bit compare is the compare's opmask: `vpcmp` or
+/// `vcmpp*` into `k1`, then `kmov`, with no mask vector in between.
+#[test]
+fn bitmask_of_a_compare_is_one_masked_compare() {
+    let ir = format!(
+        "func @c(i64) -> i64 export {FULL} {{\nblock0(p: i64):\n  a = load.v512 p\n  b = load.v512 p+64\n  m = vicmp.i8x64 ugt a, b\n  k = vbitmask.i8x64 m\n  f = vfcmp.f32x16 ge a, b\n  kf = vbitmask.i32x16 f\n  kf64 = uext.i64 kf\n  q = vicmp.i64x8 ne a, b\n  kq = vbitmask.i64x8 q\n  kq64 = uext.i64 kq\n  r0 = iadd k, kf64\n  r = iadd r0, kq64\n  return r\n}}\n"
+    );
+    let cf = ok(SYSV, &ir);
+    let Some(lines) = expect(
+        "cmpmask",
+        &cf,
+        &[("vpcmpnleub", "k1, zmm"), ("kmovq", ", k1"), ("vcmpleps", "k1, zmm"), ("vpcmpneqq", "k1, zmm"), ("kmovw", ", k1")],
+    ) else {
+        return;
+    };
+    for l in &lines {
+        assert!(!l.text.contains("2m ") && !l.text.starts_with("vpmovm2"), "cmpmask: no mask vector: {}\n{}", l.text, listing(&lines));
+    }
+}
+
+/// A masked load or store whose lane mask is `vpblendm*(k, 0, !0)` (what
+/// `simd_select_bitmask(k, !0, 0)` is, the way `stdarch` builds the masks
+/// of `_mm512_mask_loadu_*`) reads `k` itself: no blend and no `vpmov*2m`,
+/// just `kmov k1, k` and the fault-suppressing masked move.
+#[test]
+fn masked_moves_read_the_integer_mask_of_a_blended_lane_mask() {
+    let ir = format!(
+        r#"decl @__forge_x86_vpblendmd_512(i16, v512, v512) -> v512 import
+decl @__forge_x86_vpblendmb_512(i64, v512, v512) -> v512 import
+decl @__forge_x86_maskload_epi32_512(i64, i32, v512) -> v512 import
+decl @__forge_x86_maskstore_epi8_512(i64, i64, v512) import
+func @ml(i64, i16, i64) export {FULL} {{
+block0(p: i64, k: i16, kb: i64):
+  z128 = vconst 0, 0
+  z256 = vconcat z128, z128
+  zero = vconcat z256, z256
+  o128 = vconst -1, -1
+  o256 = vconcat o128, o128
+  ones = vconcat o256, o256
+  md = call @__forge_x86_vpblendmd_512(k, zero, ones)
+  kd = vbitmask.i32x16 md
+  src = load.v512 p+64
+  v = call @__forge_x86_maskload_epi32_512(p, kd, src)
+  mb = call @__forge_x86_vpblendmb_512(kb, zero, ones)
+  kq = vbitmask.i8x64 mb
+  call @__forge_x86_maskstore_epi8_512(p, kq, v)
+  return
+}}
+"#
+    );
+    let cf = ok(SYSV, &ir);
+    let Some(lines) = expect(
+        "blendmask",
+        &cf,
+        &[("kmovw", "k1, "), ("vmovdqu32", "{k1}, zmmword ptr"), ("kmovq", "k1, "), ("vmovdqu8", "zmmword ptr [rdi] {k1}, zmm")],
+    ) else {
+        return;
+    };
+    for l in &lines {
+        assert!(
+            !l.text.starts_with("vpblendm") && !l.text.contains("2m ") && !l.text.starts_with("vpmovm2"),
+            "blendmask: the lane mask vector is never built: {}\n{}",
+            l.text,
+            listing(&lines)
+        );
+    }
+}

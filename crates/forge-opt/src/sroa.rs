@@ -233,9 +233,7 @@ fn analyze_inner<const RESOLVED: bool>(f: &Function, rpo: &[Block], mut derived:
                 InstData::Load { ty, flags, addr, offset } => {
                     if let Some((s, o)) = a.derived_of::<RESOLVED>(f, addr) {
                         let su = &mut a.slots[s.index()];
-                        // A `v512` access keeps its slot in memory: 64-byte
-                        // slots are not promoted.
-                        if flags.contains(MemFlags::VOLATILE) || ty == Type::V512 {
+                        if flags.contains(MemFlags::VOLATILE) {
                             su.bad = true;
                         } else {
                             su.accesses.push(Access { inst: i, block: b, off: o.wrapping_add(offset as i64), ty, store: false });
@@ -247,7 +245,7 @@ fn analyze_inner<const RESOLVED: bool>(f: &Function, rpo: &[Block], mut derived:
                     if let Some((s, o)) = a.derived_of::<RESOLVED>(f, addr) {
                         let ty = f.value_type(value);
                         let su = &mut a.slots[s.index()];
-                        if flags.contains(MemFlags::VOLATILE) || ty == Type::V512 {
+                        if flags.contains(MemFlags::VOLATILE) {
                             su.bad = true;
                         } else {
                             su.accesses.push(Access { inst: i, block: b, off: o.wrapping_add(offset as i64), ty, store: true });
@@ -593,7 +591,11 @@ pub fn sroa(f: &mut Function) -> bool {
     // Keep the declared alignment wherever the address itself is observable.
     let mut relaxed = false;
     for (slot, uses) in f.slots.iter_mut().zip(&an.slots) {
-        let max_align = if uses.accesses.iter().any(|x| x.ty == Type::V256) { 32 } else { 16 };
+        let max_align = match uses.accesses.iter().map(|x| x.ty.bytes()).max() {
+            Some(64) => 64,
+            Some(32) => 32,
+            _ => 16,
+        };
         if slot.align > max_align && !uses.bad && uses.escapes.is_empty() {
             slot.align = max_align;
             relaxed = true;
@@ -2384,6 +2386,17 @@ fn promote(f: &mut Function, an: &Analysis, cfg: &Cfg, dt: &DomTree, regions: &[
         let slot = &mut zero_of[ty as usize];
         if slot.is_none() {
             let z = match ty {
+                // A 64-byte slot is promoted only where every access to it
+                // is the whole `v512` (`partition`'s exact groups).
+                Type::V512 => {
+                    let (zi, zv) = make_vconst(f, 0);
+                    entry_prefix.push(zi);
+                    let (hi, hv) = make1(f, InstData::VConcat { args: [zv, zv] }, Type::V256);
+                    entry_prefix.push(hi);
+                    let (ci, cv) = make1(f, InstData::VConcat { args: [hv, hv] }, Type::V512);
+                    entry_prefix.push(ci);
+                    cv
+                }
                 Type::V256 => {
                     let (zi, zv) = make_vconst(f, 0);
                     entry_prefix.push(zi);
@@ -2877,6 +2890,51 @@ mod tests {
         assert!(sroa(after.bodies[id.index()].as_mut().unwrap()));
         forge_ir::verify::verify_module(&after).unwrap();
         (before, after, id)
+    }
+
+    /// A 64-byte slot accessed only as whole `v512` values becomes an SSA
+    /// `v512` (a block parameter where two stores meet); one also read in
+    /// 16-byte parts keeps that group in memory.
+    #[test]
+    fn promotes_whole_v512_slots_only() {
+        let (before, after, id) = scalarize(r#"
+func @f(v512, v512, i8) -> v512, v128 export {
+  ss0 = slot 64 align 64
+  ss1 = slot 64 align 64
+block0(a: v512, b: v512, which: i8):
+  q = stack_addr ss0
+  store a, q
+  brif which, block1, block2
+block1:
+  store b, q
+  jump block2
+block2:
+  r = load.v512 q
+  s = stack_addr ss1
+  store r, s
+  part = load.v128 s+16
+  t = load.v512 s
+  return t, part
+}
+"#);
+        let f = after.body(id).unwrap();
+        let on_slots: Vec<(Type, i32)> = f
+            .layout_insts()
+            .filter_map(|(_, i)| match *f.inst(i) {
+                InstData::Load { ty, offset, .. } => Some((ty, offset)),
+                InstData::Store { value, offset, .. } => Some((f.value_type(value), offset)),
+                _ => None,
+            })
+            .collect();
+        // ss0 is gone; ss1, also read as a `v128`, stays in memory.
+        assert_eq!(on_slots, [(Type::V512, 0), (Type::V128, 16), (Type::V512, 0)], "{f}");
+        assert_eq!(f.block_params(f.layout[2]).iter().filter(|&&v| f.value_type(v) == Type::V512).count(), 1, "{f}");
+        let a = Val::v512([0x0123_4567_89ab_cdef_0011_2233_4455_6677, 1, 2, 3]);
+        let b = Val::v512([4, 5, 0xfeed_face_cafe_f00d_dead_beef_0bad_f00d, 7]);
+        for which in [0i8, 1] {
+            let args = [a, b, Val::i8(which)];
+            assert_eq!(run_outcome(&before, id, &args, 100), run_outcome(&after, id, &args, 100));
+        }
     }
 
     #[test]
