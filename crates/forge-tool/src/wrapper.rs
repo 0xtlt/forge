@@ -1554,42 +1554,145 @@ fn memoized_tree_hash(dir: &Path, memo: Option<&Path>) -> Option<String> {
 /// asks for another one. Only where files have an identity and a change
 /// time: a size and a modification time alone do not tell a file from another.
 fn memoized_tree_state(dir: &Path, memo: Option<&Path>) -> Option<(String, bool)> {
+    tree_state(dir, memo, None)
+}
+
+/// [`memoized_tree_state`] of a build script's `OUT_DIR` (`out_dir`, as cargo
+/// spells it), the same in every checkout that generated the same files.
+/// Two things in it name the checkout without being generated code:
+///
+/// - what a probe leaves there. `anyhow` 1.0.87 asks rustc (this wrapper)
+///   for `--emit=dep-info,metadata --out-dir $OUT_DIR`: the dep-info's rules
+///   spell `OUT_DIR` in full, so a file's content is hashed with every
+///   occurrence of `out_dir` cut out of it ([`out_dir_relative_digest`]);
+/// - the records the wrapper writes next to the probe's artifacts
+///   (`.forge-ids`), which hold the times and inode of a file: left out
+///   ([`is_artifact_record`]).
+///
+/// Every file is still hashed whole, under its name. Only for an `OUT_DIR`
+/// below the target directory: whatever writes that path into an output is
+/// then caught by the check for the target directory's path, and the unit is
+/// not stored at all. A generated source that spells the path differs from
+/// one checkout to the next by its own bytes, in the second-level key.
+fn memoized_out_dir_state(out_dir: &str, memo: Option<&Path>) -> Option<(String, bool)> {
+    tree_state(Path::new(out_dir), memo, Some(out_dir))
+}
+
+/// `out_dir`: see [`memoized_out_dir_state`]. One pass answers for the plain
+/// tree too (the same directory is usually a `-L native=` of the unit), so
+/// a build still reads the files once.
+fn tree_state(dir: &Path, memo: Option<&Path>, out_dir: Option<&str>) -> Option<(String, bool)> {
     let dir = fs::canonicalize(dir).ok()?;
     let started = SystemTime::now();
     let entries = tree_entries(&dir)?;
-    let memo = memo.filter(|_| cfg!(unix)).map(|memo| memo.join(format!("tree-{}", tree_stamp(&dir, &entries))));
-    if let Some(text) = memo.as_ref().and_then(|file| fs::read_to_string(file).ok())
+    let memo = memo.filter(|_| cfg!(unix));
+    // The answer for an `OUT_DIR` also depends on how its path is spelled.
+    let names = |entries: &[(String, TreeEntry)]| {
+        let stamp = tree_stamp(&dir, entries);
+        let relative = out_dir.map(|spelled| {
+            let mut h = Hasher::derive_key("forge store v2 out-dir stamp");
+            h.field(&stamp);
+            h.field(spelled);
+            format!("out-dir-{}", h.hex())
+        });
+        (format!("tree-{stamp}"), relative)
+    };
+    let (plain_name, relative_name) = names(&entries);
+    if let Some(text) = memo.and_then(|memo| fs::read_to_string(memo.join(relative_name.as_ref().unwrap_or(&plain_name))).ok())
         && text.len() == 64
     {
         return Some((text, true));
     }
-    let mut h = Hasher::derive_key("forge store v2 tree content");
+    let mut plain = Hasher::derive_key("forge store v2 tree content");
+    // The same key: a directory with no record and no mention of its own
+    // path has the digest it always had.
+    let mut relative = out_dir.map(|_| Hasher::derive_key("forge store v2 tree content"));
     let mut complete = true;
     for (name, entry) in &entries {
-        h.field(name);
+        plain.field(name);
         match entry {
             TreeEntry::File(path, _) => {
                 let bytes = fs::read(path).ok()?;
                 if is_linker_script_or_thin_archive(path, name, &bytes) {
                     complete = false;
                 }
-                h.field(hash::hex_of(&bytes));
+                let digest = hash::hex_of(&bytes);
+                if let (Some(h), Some(spelled)) = (&mut relative, out_dir)
+                    && !is_artifact_record(name, &bytes)
+                {
+                    h.field(name);
+                    h.field(out_dir_relative_digest(&bytes, spelled).as_ref().unwrap_or(&digest));
+                }
+                plain.field(digest);
             }
-            TreeEntry::Link(target) => h.field(target),
+            TreeEntry::Link(target) => {
+                plain.field(target);
+                if let Some(h) = &mut relative {
+                    h.field(name);
+                    h.field(target);
+                }
+            }
         }
     }
-    let digest = h.hex();
+    let (plain, relative) = (plain.hex(), relative.map(Hasher::hex));
     // A file written while it was read, or so recently that another write
     // could leave the same times, has no answer to remember yet.
     let settled = entries.iter().all(|(_, e)| !matches!(e, TreeEntry::File(_, md) if !store::settled(md, started)));
-    if let Some(file) = memo
+    if let Some(memo) = memo
         && complete
         && settled
-        && tree_entries(&dir).is_some_and(|now| file.ends_with(format!("tree-{}", tree_stamp(&dir, &now))))
+        && tree_entries(&dir).is_some_and(|now| names(&now) == (plain_name.clone(), relative_name.clone()))
     {
-        let _ = write_artifact_record(&file, &digest);
+        let _ = write_artifact_record(&memo.join(plain_name), &plain);
+        if let (Some(name), Some(digest)) = (relative_name, &relative) {
+            let _ = write_artifact_record(&memo.join(name), digest);
+        }
     }
-    Some((digest, complete))
+    Some((relative.unwrap_or(plain), complete))
+}
+
+/// The digest of a file of a build script's `OUT_DIR` that spells the
+/// directory's own path (`out_dir`): of what is around each occurrence, so
+/// the same file generated in another checkout has the same one. `None` for
+/// a file that does not name it (hashed as it is).
+///
+/// What is between the occurrences is hashed piece by piece, each with its
+/// length, and under a key of its own: two files only share a digest if one
+/// is the other with the path replaced, and no file hashed as it is shares
+/// one with them (not even one that spells a placeholder).
+fn out_dir_relative_digest(bytes: &[u8], out_dir: &str) -> Option<String> {
+    let finder = memchr::memmem::Finder::new(out_dir.as_bytes());
+    let mut at = finder.find(bytes).filter(|_| !out_dir.is_empty())?;
+    let mut h = Hasher::derive_key("forge store v2 out-dir relative file");
+    let mut rest = bytes;
+    loop {
+        h.field(&rest[..at]);
+        rest = &rest[at + out_dir.len()..];
+        match finder.find(rest) {
+            Some(next) => at = next,
+            None => break,
+        }
+    }
+    h.field(rest);
+    Some(h.hex())
+}
+
+/// Is the file `name` of a tree (`/dir/.forge-ids/libfoo.rmeta`) a record
+/// the wrapper wrote next to an artifact ([`write_id_with_stamp`],
+/// [`write_manifest_reader_with_stamp`], [`dylib_reads_manifest`])? Only what
+/// reads exactly like one: a version, then up to four fields of digests,
+/// flags and stamps, on one line.
+fn is_artifact_record(name: &str, bytes: &[u8]) -> bool {
+    let in_ids = name.rsplit_once('/').is_some_and(|(dir, _)| dir.rsplit('/').next() == Some(".forge-ids"));
+    let Some(line) = std::str::from_utf8(bytes).ok().filter(|_| in_ids && bytes.len() <= 512).and_then(|text| text.strip_suffix('\n')) else {
+        return false;
+    };
+    let mut fields = line.split('\t');
+    let version = fields.next();
+    let fields: Vec<_> = fields.collect();
+    matches!(version, Some("1" | "2" | "3"))
+        && (2..=4).contains(&fields.len())
+        && fields.iter().all(|f| f.bytes().all(|b| b.is_ascii_hexdigit() || b == b':'))
 }
 
 fn is_linker_script_or_thin_archive(path: &Path, name: &str, bytes: &[u8]) -> bool {
@@ -2338,6 +2441,15 @@ fn key_with_items(
         }
     }
     let memo = ctx.session.as_deref().map(memo_dir);
+    // Before the search directories: its one pass over the files answers
+    // for a `-L native=` of the same directory too.
+    let build_out = env.get("OUT_DIR").map(|out| {
+        // Below the target directory, as the unit spells it: an output that
+        // holds the path is then never stored (`compile_with_outcome`).
+        let below_target = !paths.target_dir.is_empty()
+            && out.strip_prefix(paths.target_dir.as_str()).is_some_and(|rest| rest.starts_with(std::path::is_separator));
+        if below_target { memoized_out_dir_state(out, memo.as_deref()) } else { memoized_tree_state(Path::new(out), memo.as_deref()) }
+    });
     input(&h, &section);
     h.field("search");
     for (kind, path) in &inv.search_dirs {
@@ -2371,7 +2483,8 @@ fn key_with_items(
             // (`cargo:rustc-env=...` reaches rustc as an environment
             // variable that only this output identifies). If rustc consumes
             // a transcript as a source file, dep-info tracks its raw bytes.
-            match memoized_tree_state(Path::new(v), memo.as_deref()) {
+            // By content, not by path: see `memoized_out_dir_state`.
+            match build_out.clone().flatten() {
                 Some((digest, ok)) => {
                     hash_inputs(&mut h, Some(digest));
                     if !ok {
@@ -6625,6 +6738,300 @@ mod tests {
         fs::write(&stdout, script).unwrap();
         fs::write(output.join("generated.rs"), "const ANSWER: u32 = 42;").unwrap();
         assert_ne!(key, f.key_of(&f.cmdline()));
+    }
+
+    /// The dep-info rustc writes for a probe compiled into `out`.
+    fn probe_depinfo(out: &Path, source: &str) -> String {
+        let out = out.display();
+        format!("{out}/probe.d: {source}\n\n{out}/libprobe.rmeta: {source}\n\n{source}:\n\n# env-dep:RUSTC_BOOTSTRAP\n")
+    }
+
+    /// The `OUT_DIR` of `f`'s unit as the build script of `anyhow` 1.0.87
+    /// leaves it, in `f`'s target directory: the dep-info and metadata of
+    /// its probe (compiled by this wrapper into `OUT_DIR`), the wrapper's
+    /// records of that metadata (for the file numbered `inode`), and
+    /// `generated` code.
+    fn probed_out_dir(f: &mut Fixture, inode: u32, generated: &str) -> PathBuf {
+        let out = Path::new(&f.paths.target_dir).join("release/build/foo/caa5da4c52bfe0f3/out");
+        fs::create_dir_all(&out).unwrap();
+        fs::write(out.join("probe.d"), probe_depinfo(&out, "build/probe.rs")).unwrap();
+        let rmeta = out.join("libprobe.rmeta");
+        fs::write(&rmeta, b"probe metadata").unwrap();
+        let (sha, stamp) = (hash::hex_of(b"probe metadata"), format!("16777234:{inode}:14:1796887409:520383954:1796887409:520451913"));
+        write_id_with_stamp(&rmeta, &"9".repeat(64), &sha, true, Some(&stamp));
+        write_manifest_reader_with_stamp(&rmeta, false, &sha, Some(&stamp), None);
+        fs::write(out.join("generated.rs"), generated).unwrap();
+        f.env.insert("OUT_DIR".into(), out.to_str().unwrap().into());
+        out
+    }
+
+    /// What every new worktree compiled again (`anyhow`, then `rg` above
+    /// it, in ripgrep 14.1.1): `OUT_DIR` held the same files, but two of
+    /// them spelled the checkout.
+    #[test]
+    fn out_dir_key_is_shared_by_checkouts_that_generated_the_same_files() {
+        let (mut a, mut b) = (Fixture::new("out-dir-same-a"), Fixture::new("out-dir-same-b"));
+        let out_a = probed_out_dir(&mut a, 410697468, "pub fn generated() {}");
+        let out_b = probed_out_dir(&mut b, 410699818, "pub fn generated() {}");
+        assert_ne!(out_a, out_b);
+        // Their bytes differ: the dep-info names its directory, a record
+        // the file it is about.
+        let record = |out: &Path| fs::read(id_file(&out.join("libprobe.rmeta"))).unwrap();
+        assert_ne!(fs::read(out_a.join("probe.d")).unwrap(), fs::read(out_b.join("probe.d")).unwrap());
+        assert_ne!(record(&out_a), record(&out_b));
+        assert!(is_artifact_record("/.forge-ids/libprobe.rmeta", &record(&out_a)));
+        assert!(is_artifact_record("/.forge-ids/libprobe.rmeta.manifest-reader", &fs::read(manifest_reader_file(&out_a.join("libprobe.rmeta"))).unwrap()));
+        assert_ne!(memoized_tree_state(&out_a, None), memoized_tree_state(&out_b, None));
+        // The key is the same.
+        let (spelled_a, spelled_b) = (out_a.to_str().unwrap(), out_b.to_str().unwrap());
+        assert_eq!(memoized_out_dir_state(spelled_a, None), memoized_out_dir_state(spelled_b, None));
+        assert!(memoized_out_dir_state(spelled_a, None).unwrap().1);
+        assert_eq!(a.key_of(&a.cmdline()), b.key_of(&b.cmdline()));
+        // Whatever the script's directory is called: cargo's hash of the
+        // unit is in the key by its `-C metadata`, not by this path.
+        let moved = out_b.parent().unwrap().with_file_name("0123456789abcdef");
+        fs::rename(out_b.parent().unwrap(), &moved).unwrap();
+        fs::write(moved.join("out/probe.d"), probe_depinfo(&moved.join("out"), "build/probe.rs")).unwrap();
+        b.env.insert("OUT_DIR".into(), moved.join("out").to_str().unwrap().into());
+        assert_eq!(a.key_of(&a.cmdline()), b.key_of(&b.cmdline()));
+    }
+
+    /// A directory with no record and no mention of its own path keeps the
+    /// digest it had: what is stored for it is still found.
+    #[test]
+    fn out_dir_without_its_own_path_is_hashed_as_any_tree() {
+        let mut f = Fixture::new("out-dir-plain");
+        let out = probed_out_dir(&mut f, 1, "pub fn generated() {}");
+        fs::remove_dir_all(out.join(".forge-ids")).unwrap();
+        fs::remove_file(out.join("probe.d")).unwrap();
+        fs::create_dir(out.join("sub")).unwrap();
+        fs::write(out.join("sub/bindings.rs"), "pub const N: usize = 4;").unwrap();
+        let plain = memoized_tree_state(&out, None);
+        assert!(plain.is_some());
+        assert_eq!(memoized_out_dir_state(out.to_str().unwrap(), None), plain);
+    }
+
+    #[test]
+    fn out_dir_key_follows_every_file_of_the_directory() {
+        let (mut a, mut b) = (Fixture::new("out-dir-files-a"), Fixture::new("out-dir-files-b"));
+        let out_a = probed_out_dir(&mut a, 1, "pub fn generated() {}");
+        let out = probed_out_dir(&mut b, 2, "pub fn generated() {}");
+        let shared = a.key_of(&a.cmdline());
+        assert_eq!(shared, b.key_of(&b.cmdline()));
+        let mut seen = vec![shared.clone()];
+        let mut differs = |what: &str, b: &Fixture| {
+            let key = b.key_of(&b.cmdline());
+            assert!(!seen.contains(&key), "{what} is not in the key");
+            seen.push(key);
+        };
+        // Generated code, by content.
+        fs::write(out.join("generated.rs"), "pub fn generated() -> u8 { 1 }").unwrap();
+        differs("generated code", &b);
+        fs::write(out.join("generated.rs"), "pub fn generated() {}").unwrap();
+        assert_eq!(shared, b.key_of(&b.cmdline()));
+        // What surrounds the path, in a file that names it.
+        fs::write(out.join("probe.d"), probe_depinfo(&out, "build/other.rs")).unwrap();
+        differs("the rest of a file that names OUT_DIR", &b);
+        // Another directory's path is not this one's: the file of the other
+        // checkout, byte for byte.
+        fs::copy(out_a.join("probe.d"), out.join("probe.d")).unwrap();
+        differs("the path of another OUT_DIR", &b);
+        fs::write(out.join("probe.d"), probe_depinfo(&out, "build/probe.rs")).unwrap();
+        assert_eq!(shared, b.key_of(&b.cmdline()));
+        // A file's name, a new file, a file further down.
+        fs::rename(out.join("generated.rs"), out.join("renamed.rs")).unwrap();
+        differs("a file's name", &b);
+        fs::write(out.join("generated.rs"), "pub fn generated() {}").unwrap();
+        differs("a new file", &b);
+        fs::create_dir_all(out.join("sub/dir")).unwrap();
+        fs::write(out.join("sub/dir/table.bin"), [0u8, 159, 146, 150]).unwrap();
+        differs("a file in a subdirectory", &b);
+        fs::write(out.join("sub/dir/table.bin"), [0u8, 159, 146, 151]).unwrap();
+        differs("a binary file's content", &b);
+        // The artifact a record is about.
+        fs::write(out.join("libprobe.rmeta"), b"other metadata").unwrap();
+        differs("the probe's metadata", &b);
+        // Only the wrapper's records are left out: not a record anywhere
+        // else, nor anything else where the records are.
+        fs::copy(id_file(&out.join("libprobe.rmeta")), out.join("libprobe.rmeta.id")).unwrap();
+        differs("a record outside .forge-ids", &b);
+        fs::write(out.join(".forge-ids/generated.rs"), "pub fn generated() {}").unwrap();
+        differs("generated code in .forge-ids", &b);
+        fs::write(id_file(&out.join("libprobe.rmeta")), "3\tnot a record\n").unwrap();
+        differs("what is not a record", &b);
+    }
+
+    #[test]
+    fn out_dir_relative_digest_only_matches_the_same_file_elsewhere() {
+        let (a, b) = ("/work/a/target/release/build/foo/1/out", "/work/b/target/release/build/foo/1/out");
+        let digest = |text: &str, out: &str| out_dir_relative_digest(text.as_bytes(), out);
+        // A file that does not name the directory is hashed as it is.
+        assert_eq!(digest("pub fn generated() {}", a), None);
+        assert_eq!(digest("", a), None);
+        assert_eq!(digest("/work/a/target/release/build/foo/1", a), None);
+        assert_eq!(digest("anything", ""), None);
+        let file = |out: &str| format!("{out}/probe.d: build/probe.rs\n\n{out}/libprobe.rmeta: build/probe.rs\n");
+        assert!(digest(&file(a), a).is_some());
+        assert_eq!(digest(&file(a), a), digest(&file(b), b));
+        // The file of another checkout is not this one's.
+        assert_eq!(digest(&file(a), b), None);
+        assert_ne!(digest(&format!("{}{b}", file(a)), a), digest(&format!("{}{a}", file(b)), b));
+        // Only the same text around the same occurrences: a placeholder
+        // written out, a path more or less, or text moved across a path
+        // is another file.
+        for (in_a, in_b) in [
+            (format!("{a} $OUT_DIR"), format!("$OUT_DIR {b}")),
+            (format!("{a}{a}"), b.to_owned()),
+            (format!("{a}{a}"), format!("{b} {b}")),
+            (format!("x{a}"), format!("{b}x")),
+            (format!("ab{a}c"), format!("a{b}bc")),
+            (format!("{a}/x"), format!("{b}/y")),
+            (a.to_owned(), format!("{b}\n")),
+        ] {
+            assert!(digest(&in_a, a).is_some() && digest(&in_b, b).is_some());
+            assert_ne!(digest(&in_a, a), digest(&in_b, b), "{in_a:?} and {in_b:?}");
+        }
+        // And never the digest of a file hashed as it is.
+        assert_ne!(digest(a, a), Some(hash::hex_of(b"")));
+        assert_ne!(digest(a, a), Some(hash::hex_of(a.as_bytes())));
+    }
+
+    #[test]
+    fn only_the_wrappers_own_records_are_left_out_of_an_out_dir() {
+        let sha = "a".repeat(64);
+        let stamp = "16777234:410697468:6551:1796887409:520383954:1796887409:520451913";
+        let id = format!("3\t{sha}\t{sha}\t1\t{stamp}\n");
+        for record in [id.clone(), format!("2\t{sha}\t{sha}\t0\n"), format!("3\t{sha}\t\t0\t{stamp}\n"), format!("2\t0\t{sha}\t{stamp}\n"), format!("2\t1\t{sha}\n"), format!("1\t0\t{stamp}\n")] {
+            assert!(is_artifact_record("/.forge-ids/libprobe.rmeta", record.as_bytes()), "{record:?}");
+            assert!(is_artifact_record("/probe/.forge-ids/libprobe.rmeta.manifest-reader", record.as_bytes()), "{record:?}");
+        }
+        // Not anywhere else.
+        for name in ["/libprobe.rmeta", "/.forge-ids", "/.forge-ids/sub/libprobe.rmeta", "/.forge-ids-2/libprobe.rmeta", "/x.forge-ids/libprobe.rmeta"] {
+            assert!(!is_artifact_record(name, id.as_bytes()), "{name}");
+        }
+        // And nothing else.
+        let long = format!("3\t{}\t{sha}\n", "a".repeat(600));
+        for text in [
+            "", "\n", "3\n", "3\t1\n", "pub fn generated() {}\n", "3\tpub fn generated() {}\t1\n", "4\t0\t1:2:3\n", "0\t0\t1:2:3\n",
+            "3\t0\t1:2:3", "3\t0\t1:2:3\n3\t0\t1:2:3\n", "3\t0\t1:2:3\r\n", "3\t0\t1\t2\t3\t4\n", "3\t0\t/work/target\n", long.as_str(),
+        ] {
+            assert!(!is_artifact_record("/.forge-ids/libprobe.rmeta", text.as_bytes()), "{text:?}");
+        }
+        assert!(!is_artifact_record("/.forge-ids/libprobe.rmeta", b"3\t0\t\xff\n"));
+    }
+
+    /// One pass over the files of an `OUT_DIR` answers for the plain tree
+    /// too, and the answers are found again.
+    #[test]
+    #[cfg(unix)]
+    fn out_dir_state_is_remembered_with_the_plain_tree() {
+        let mut f = Fixture::new("out-dir-memo");
+        let out = probed_out_dir(&mut f, 1, "pub fn generated() {}");
+        let spelled = out.to_str().unwrap();
+        let memo = f.dir.join("memo");
+        let answers = || fs::read_dir(&memo).map_or(0, |rd| rd.count());
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        let (plain, relative) = (memoized_tree_state(&out, None).unwrap(), memoized_out_dir_state(spelled, None).unwrap());
+        assert_ne!(plain, relative);
+        assert_eq!(memoized_out_dir_state(spelled, Some(&memo)).unwrap(), relative);
+        assert_eq!(answers(), 2);
+        // Neither lookup reads a file again, and each takes its own answer.
+        for e in fs::read_dir(&memo).unwrap() {
+            let path = e.unwrap().path();
+            let planted = if path.file_name().unwrap().to_str().unwrap().starts_with("out-dir-") { "1" } else { "0" };
+            fs::write(path, planted.repeat(64)).unwrap();
+        }
+        assert_eq!(memoized_out_dir_state(spelled, Some(&memo)).unwrap().0, "1".repeat(64));
+        assert_eq!(memoized_tree_state(&out, Some(&memo)).unwrap().0, "0".repeat(64));
+        // The answer is for one spelling of the path.
+        let other = f.dir.join("elsewhere");
+        std::os::unix::fs::symlink(&out, &other).unwrap();
+        let respelled = memoized_out_dir_state(other.to_str().unwrap(), Some(&memo)).unwrap();
+        assert_ne!(respelled.0, "1".repeat(64));
+        assert_eq!(respelled, memoized_out_dir_state(other.to_str().unwrap(), None).unwrap());
+        assert_eq!(memoized_tree_state(&out, Some(&memo)).unwrap(), plain);
+        // A change asks for another one.
+        fs::write(out.join("generated.rs"), "pub fn generated() -> u8 { 1 }").unwrap();
+        let changed = memoized_out_dir_state(spelled, Some(&memo)).unwrap();
+        assert_ne!(changed.0, "1".repeat(64));
+        assert_ne!(changed, relative);
+        assert_eq!(changed, memoized_out_dir_state(spelled, None).unwrap());
+        // The whole key, with the build's memo.
+        f.ctx.session = Some(f.dir.join("session"));
+        let with_memo = f.key_of(&f.cmdline());
+        f.ctx.session = None;
+        assert_eq!(with_memo, f.key_of(&f.cmdline()));
+    }
+
+    /// An `OUT_DIR` outside the target directory is hashed as it is: no
+    /// check would catch its path in an output.
+    #[test]
+    fn out_dir_outside_the_target_directory_is_keyed_by_its_raw_bytes() {
+        let (mut a, mut b) = (Fixture::new("out-dir-outside-a"), Fixture::new("out-dir-outside-b"));
+        for f in [&mut a, &mut b] {
+            let out = f.dir.join("elsewhere/out");
+            fs::create_dir_all(&out).unwrap();
+            fs::write(out.join("probe.d"), probe_depinfo(&out, "build/probe.rs")).unwrap();
+            f.env.insert("OUT_DIR".into(), out.to_str().unwrap().into());
+        }
+        assert_ne!(a.key_of(&a.cmdline()), b.key_of(&b.cmdline()));
+        // Nor one whose name merely starts like the target directory's.
+        for f in [&mut a, &mut b] {
+            let out = PathBuf::from(format!("{}-2/out", f.paths.target_dir));
+            fs::create_dir_all(&out).unwrap();
+            fs::write(out.join("probe.d"), probe_depinfo(&out, "build/probe.rs")).unwrap();
+            f.env.insert("OUT_DIR".into(), out.to_str().unwrap().into());
+        }
+        assert_ne!(a.key_of(&a.cmdline()), b.key_of(&b.cmdline()));
+    }
+
+    /// A unit that holds the path of its `OUT_DIR` is not given to another
+    /// checkout, by its first-level key or not: generated code that spells
+    /// the path is in the second-level key by its bytes.
+    #[test]
+    fn generated_code_that_spells_out_dir_stays_in_the_second_level_key() {
+        let (mut a, mut b) = (Fixture::new("out-dir-literal-a"), Fixture::new("out-dir-literal-b"));
+        let second_level = |f: &mut Fixture, inode| {
+            let out = probed_out_dir(f, inode, "");
+            fs::write(out.join("generated.rs"), format!("pub const DIR: &str = \"{}\";\n", out.display())).unwrap();
+            let k1 = f.key_of(&f.cmdline());
+            // As `Unit::put` hashes what dep-info lists.
+            let paths = Paths {
+                target_dir: f.paths.target_dir.clone(),
+                out_dir: f.paths.out_dir.clone(),
+                build_out: Some((out.to_str().unwrap().to_owned(), "/forge-out-dir/foo".into())),
+                workspace: None,
+            };
+            let listed = out.join("generated.rs");
+            let stored = paths.norm_input(listed.to_str().unwrap()).into_owned();
+            let sha = file_sha(&paths.resolve_input(&stored).unwrap()).unwrap();
+            let k2 = level2_key(&k1, &[(stored.clone(), sha.clone())], &[]);
+            (k1, stored, sha, k2)
+        };
+        let (k1_a, stored_a, sha_a, k2_a) = second_level(&mut a, 1);
+        let (k1_b, stored_b, sha_b, k2_b) = second_level(&mut b, 2);
+        // The same file but for the path: one first-level key, one name.
+        assert_eq!(k1_a, k1_b);
+        assert_eq!(stored_a, stored_b);
+        assert!(stored_a.starts_with("$OUT_DIR") && stored_a.ends_with("generated.rs"), "{stored_a}");
+        // But not the same bytes: no unit of the one is found from the other.
+        assert_ne!(sha_a, sha_b);
+        assert_ne!(k2_a, k2_b);
+    }
+
+    /// And an output that holds the path (`env!("OUT_DIR")` in a string, a
+    /// generated constant) is not stored at all.
+    #[test]
+    #[cfg(unix)]
+    fn output_that_holds_the_path_of_out_dir_is_not_stored() {
+        let mut c = Checkout::new("out-dir-baked");
+        let out = probed_out_dir(&mut c.f, 1, "pub fn generated() {}");
+        assert!(out.starts_with(&c.f.paths.target_dir));
+        assert_eq!(c.compile(&format!("const DIR: &str = \"{}\";", out.display()), ""), "output embeds the target directory");
+        let store = Store::new(&c.f.ctx.store_root);
+        assert_eq!(store.manifests(&c.key_in(&c.cmd, &c.root)).count(), 0);
+        assert_eq!(c.compile("no path", ""), "stored");
+        assert_eq!(store.manifests(&c.key_in(&c.cmd, &c.root)).count(), 1);
     }
 
     #[cfg(windows)]
