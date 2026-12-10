@@ -721,6 +721,47 @@ impl<'a> Lower<'a> {
         self.indexed_amode(x, y, 0, disp)
     }
 
+    /// The address of the load that reads `callee` (through `nonnull`),
+    /// folded into the indirect call `call`: the load's one use, in its
+    /// block, with no write to memory between them but the call's own.
+    fn loaded_target(&mut self, callee: Value, call: Inst) -> Option<AMode> {
+        // The jump reads its target after the epilogue frees the frame. A
+        // slot's address held in a plain register (a block parameter, a
+        // select, a Win64 slot aligned above 16) is no register the
+        // emitter knows to read before it: such a function loads first.
+        if self.c.has_stack_addr {
+            return None;
+        }
+        let f = self.f;
+        let mut v = f.resolve(callee);
+        let mut marker = None;
+        if let Some(&InstData::Unary { op: UnaryOp::NonNull, arg, .. }) = f.value_inst_data(v) {
+            if self.c.uses[v.index()] != 1 {
+                return None;
+            }
+            marker = Some(v);
+            v = f.resolve(arg);
+        }
+        let d = f.value_inst(v)?;
+        let InstData::Load { ty: Type::I64, flags, addr, offset } = *f.inst(d) else { return None };
+        // A call starts a color of its own: the load's is the one before.
+        let color = self.c.inst_color[call.index()] - u32::from(f.inst(call).writes_memory());
+        if flags.contains(MemFlags::VOLATILE)
+            || self.c.uses[v.index()] != 1
+            || self.c.inst_block[d.index()] != self.c.inst_block[call.index()]
+            || self.c.inst_color[d.index()] != color
+            || self.c.fused[d.index()]
+            || self.c.hoist_to[d.index()] != NONE
+        {
+            return None;
+        }
+        self.fuse(d);
+        if let Some(m) = marker {
+            self.consume(m);
+        }
+        Some(self.amode(addr, offset as i64, d))
+    }
+
     /// A single-use load of type `ty` that can be folded into `user` as a
     /// memory operand.
     pub(super) fn mem_operand(&mut self, v: Value, user: Inst, ty: Type) -> Option<AMode> {
@@ -2064,9 +2105,14 @@ impl<'a> Lower<'a> {
             moves.push((Reg::preg(p), r, carrier));
             uses.insert(p);
         }
+        // A tail call to what a load just read jumps through memory.
+        let callee_mem = match target {
+            Err(v) if tail => self.loaded_target(v, inst),
+            _ => None,
+        };
         let callee = match target {
-            Err(v) => Some(self.reg(v)),
-            Ok(_) => None,
+            Err(v) if callee_mem.is_none() => Some(self.reg(v)),
+            _ => None,
         };
         for (p, r, ty) in moves {
             self.emit(copy_inst(ty, p, r));
@@ -2082,9 +2128,10 @@ impl<'a> Lower<'a> {
         }
         if tail {
             let info = self.add_info(CallInfo { uses, keeps_ymm, ..Default::default() });
-            match (target, callee) {
-                (Ok(t), _) => self.emit(MInst::TailCall { target: t, info }),
-                (Err(_), Some(rn)) => self.emit(MInst::TailCallInd { rn, info }),
+            match (target, callee, callee_mem) {
+                (Ok(t), ..) => self.emit(MInst::TailCall { target: t, info }),
+                (Err(_), _, Some(mem)) => self.emit(MInst::TailCallIndMem { mem, info }),
+                (Err(_), Some(rn), None) => self.emit(MInst::TailCallInd { rn, info }),
                 _ => unreachable!(),
             }
             return Ok(());

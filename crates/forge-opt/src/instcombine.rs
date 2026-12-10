@@ -100,7 +100,9 @@ fn replace_uses(f: &mut Function, uses: &mut [u32], from: Value, to: Value) {
 }
 
 pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
-    combine_inner(f, cx.decls, true)
+    // First, so that the folds below see the value behind a redundant mask.
+    let stripped = crate::boolmask::strip(f);
+    combine_inner(f, cx.decls, true) | stripped
 }
 
 #[derive(Default)]

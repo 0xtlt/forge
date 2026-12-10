@@ -133,7 +133,7 @@ fn rewrite_pre_inst(
         | MInst::Asm { .. }
         | MInst::Invoke { .. }
         | MInst::TailCall { .. }
-        | MInst::TailCallInd { .. }
+        | MInst::TailCallInd { .. } | MInst::TailCallIndMem { .. }
         | MInst::TlsAddr { .. }
         | MInst::StackAddr { .. }
         | MInst::JumpTable { .. }
@@ -509,7 +509,7 @@ fn block_ret_candidate(lc: &LowerCtx, li: usize, edits: &[Edit], remat_def: &[u3
             | MInst::Asm { .. }
             | MInst::Invoke { .. }
             | MInst::TailCall { .. }
-            | MInst::TailCallInd { .. }
+            | MInst::TailCallInd { .. } | MInst::TailCallIndMem { .. }
             | MInst::TlsAddr { .. }
             | MInst::StackAddr { .. }
             | MInst::JumpTable { .. }
@@ -608,7 +608,7 @@ pub(super) fn plan(
                 | MInst::Asm { .. }
                 | MInst::Invoke { .. }
                 | MInst::TailCall { .. }
-                | MInst::TailCallInd { .. }
+                | MInst::TailCallInd { .. } | MInst::TailCallIndMem { .. }
                 | MInst::TlsAddr { .. }
                 | MInst::JumpTable { .. }
                 | MInst::LoadFs { .. }
@@ -702,7 +702,7 @@ pub(super) fn plan(
                     }
                     has_term = true;
                 }
-                MInst::Ret { .. } | MInst::TailCall { .. } | MInst::TailCallInd { .. } | MInst::Trap { .. } => {
+                MInst::Ret { .. } | MInst::TailCall { .. } | MInst::TailCallInd { .. } | MInst::TailCallIndMem { .. } | MInst::Trap { .. } => {
                     has_term = true;
                 }
                 _ => {}

@@ -844,6 +844,10 @@ pub enum MInst {
     TailCall { target: RelocTarget, info: u32 },
     /// Epilogue, then `jmp *rn`: an indirect call in tail position.
     TailCallInd { rn: Reg, info: u32 },
+    /// Epilogue, then `jmp [mem]`: an indirect call in tail position to
+    /// the target a load reads, the load's one use (`jmp qword ptr [rdi]`
+    /// instead of `mov rax, [rdi]; jmp rax`).
+    TailCallIndMem { mem: AMode, info: u32 },
     Jump { target: u32 },
     /// Ends a block right after its call: the call returns to `normal`
     /// (a block holding the result moves) or unwinds to the landing pad
@@ -1075,6 +1079,16 @@ impl MInst {
             }
             MInst::CallInd { rn, info } | MInst::TailCallInd { rn, info } => {
                 v(rn, Use);
+                let ci = infos[*info as usize];
+                for p in ci.uses.iter() {
+                    v(&mut Reg::preg(p), Use)
+                }
+                for p in ci.defs.iter() {
+                    v(&mut Reg::preg(p), Def)
+                }
+            }
+            MInst::TailCallIndMem { mem, info } => {
+                amode(mem, &mut v);
                 let ci = infos[*info as usize];
                 for p in ci.uses.iter() {
                     v(&mut Reg::preg(p), Use)
