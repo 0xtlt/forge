@@ -150,6 +150,13 @@ jobs:
           TARGET: ${{ matrix.target }}
         run: tests/run_x86_avx512_bf16.sh
 
+      - name: Test C-variadic definitions and calls against C
+        if: matrix.target != 'aarch64-unknown-linux-gnu'
+        env:
+          PLUGIN: ${{ github.workspace }}/target-plugin/release/${{ matrix.plugin }}
+          TARGET: ${{ matrix.target }}
+        run: tests/run_c_variadic.sh
+
       - name: Test portable SIMD gathers, scatters, and pointer vectors
         env:
           PLUGIN: ${{ github.workspace }}/target-plugin/release/${{ matrix.plugin }}
