@@ -29,7 +29,7 @@ rustup target add --toolchain nightly-2026-11-13 <triple>
 | `aarch64-apple-watchos` / `aarch64-apple-watchos-sim` | — | Xcode's watchOS SDK. The device target needs watchOS 26 or later |
 | `aarch64-apple-visionos` / `aarch64-apple-visionos-sim` | — | Xcode's visionOS SDK |
 
-That is 19 targets. Two more are **experimental** and need `FORGE_EXPERIMENTAL_WINDOWS=1`:
+That is 20 targets. Two more are **experimental** and need `FORGE_EXPERIMENTAL_WINDOWS=1`:
 
 | Target | Short name | What else you need |
 |---|---|---|
@@ -85,6 +85,15 @@ forge build --release --target wasm32-wasip1
 forge dist --targets wasm,wasi
 ```
 
+Four WebAssembly targets are supported:
+
+| Target | Output | Notes |
+|---|---|---|
+| `wasm32-unknown-unknown` | Core module | No system interface |
+| `wasm32-wasip1` | Core module | WASI 0.1 |
+| `wasm32-wasip1-threads` | Core module with a shared memory | WASI 0.1 with wasi-threads: threads and atomics (see [Threads](#threads)) |
+| `wasm32-wasip2` | Component | WASI 0.2 and the Component Model (see [WASI 0.2 components](#wasi-02-components)) |
+
 ### WASI 0.2 components
 
 `wasm32-wasip2` builds a WebAssembly **component** (WASI 0.2), not a core module:
@@ -104,7 +113,7 @@ wasmtime run target/wasm32-wasip2/release/app.wasm
 The `forge-wasm` crate compiles Forge IR directly into relocatable WebAssembly objects (Linking Convention v2), which `wasm-ld` / `rust-lld -flavor wasm` link. Limitations:
 
 - Units without `-Cpanic=abort` (including tests) are compiled with LLVM unless the `exception-handling` feature is on (see [Unwinding](#unwinding)), and `forge` prints a note when that happens.
-- Only WebAssembly 2.0 is supported (see below).
+- WebAssembly 2.0 is the minimum (see below). Four [WebAssembly 3.0 features](#webassembly-30-features) are supported on top of it.
 
 ### WebAssembly 2.0 only
 
@@ -125,6 +134,19 @@ What happens then depends on how Forge runs:
 The error names what asked: `-Ctarget-cpu=lime1`, `-Ctarget-feature=-sign-ext`, or `target cpu mvp` for a target whose own CPU is `mvp` (`wasm32v1-none`).
 
 The default flags, `-Ctarget-cpu=generic`, `-Ctarget-cpu=bleeding-edge` and `-Ctarget-feature=+simd128` / `-simd128` all stay on Forge.
+
+### WebAssembly 3.0 features
+
+On top of the WebAssembly 2.0 baseline, Forge generates code for four features of WebAssembly 3.0. Each one is off until a flag, a target or a `#[target_feature]` attribute turns it on, as with LLVM:
+
+| Feature | What Forge emits | Turned on by | Test script |
+|---|---|---|---|
+| `relaxed-simd` | The 20 relaxed SIMD instructions of `core::arch::wasm32` | `-Ctarget-feature=+relaxed-simd`, `-Ctarget-cpu=bleeding-edge`, or `#[target_feature(enable = "relaxed-simd")]` | `tests/run_wasm_relaxed_simd.sh` |
+| `tail-call` | `return_call` and `return_call_indirect`, which `become` needs | `-Ctarget-feature=+tail-call`, `-Ctarget-cpu=bleeding-edge`, or `#[target_feature(enable = "tail-call")]` | `tests/run_wasm_tail.sh` |
+| `atomics` | The threads instructions, a shared memory and thread-local segments (see [Threads](#threads)) | `wasm32-wasip1-threads`, `-Ctarget-feature=+atomics`, `-Ctarget-cpu=bleeding-edge`, or `#[target_feature(enable = "atomics")]` | `tests/run_wasm_threads.sh` |
+| `exception-handling` | `try_table`, `throw` and `throw_ref` with `exnref`, for `-Cpanic=unwind` (see [Unwinding](#unwinding)) | `-Ctarget-feature=+exception-handling` or `-Ctarget-cpu=bleeding-edge` | `tests/run_wasm_eh.sh` |
+
+Without `tail-call`, a `become` on wasm32 is an error: Forge does not compile it as a call that grows the stack. Each script compares Forge's build with LLVM's in Node.
 
 ### Threads
 
