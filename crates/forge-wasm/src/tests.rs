@@ -4508,3 +4508,37 @@ block0:
         assert.equal(r64 & 0x7ff8000000000000n, 0x7ff8000000000000n);
     "#);
 }
+
+#[test]
+fn runtime_scalar_minmax_quiets_a_signaling_nan() {
+    // The scalar form of the vector test above: the selects keep the first of
+    // two NaNs, and it must come back quiet, as `float_minmax_bits` has it.
+    let ir = r#"
+func @min_f32() -> i32 export {
+block0:
+  x = iconst.i32 2139095041
+  a = bitcast.f32 x
+  y = iconst.i32 2143289346
+  b = bitcast.f32 y
+  m = fmin a, b
+  bits = bitcast.i32 m
+  return bits
+}
+func @max_f64() -> i64 export {
+block0:
+  x = iconst.i64 9218868437227405313
+  a = bitcast.f64 x
+  y = iconst.i64 9221120237041090562
+  b = bitcast.f64 y
+  m = fmax a, b
+  bits = bitcast.i64 m
+  return bits
+}
+"#;
+    run_in_node("scalar-minmax-snan", ir, r#"
+        const r32 = e.min_f32();
+        assert.equal(r32 & 0x7fc00000, 0x7fc00000);
+        const r64 = e.max_f64();
+        assert.equal(r64 & 0x7ff8000000000000n, 0x7ff8000000000000n);
+    "#);
+}
