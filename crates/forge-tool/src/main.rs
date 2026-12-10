@@ -227,6 +227,18 @@ fn ir_tool_options_are_not_taken_for_paths() {
     assert_eq!((a.input.as_deref(), a.output.as_deref()), (Some("in.fir"), Some("-")));
 }
 
+#[test]
+fn gen_takes_the_count_after_big() {
+    let dir = store::test_dir("gen-count-after-big");
+    let out = dir.join("out.fir");
+    let a = parse_args(["gen", "--big", out.to_str().unwrap(), "3"].into_iter().map(str::to_string)).unwrap();
+    run(a).unwrap();
+    // One `iconst.i64` per diamond segment: 3, not the default 1000.
+    let text = std::fs::read_to_string(&out).unwrap();
+    assert_eq!(text.matches("iconst.i64").count(), 3);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 fn load(path: &str) -> Result<forge::ir::Module, String> {
     let src = std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
     forge::ir::parse::parse_module(&src).map_err(|e| format!("{path}:{e}"))
@@ -314,7 +326,8 @@ fn run(a: Args) -> Result<(), String> {
         }
         "gen" => {
             let out = a.input.clone().ok_or("missing output path")?;
-            let n: usize = a.rest.first().and_then(|s| s.parse().ok()).unwrap_or(1000);
+            // `--big` is one more positional: `gen out.fir --big 20`.
+            let n: usize = a.rest.iter().find_map(|s| s.parse().ok()).unwrap_or(1000);
             let text = if a.rest.iter().any(|s| s == "--big") { gen_big(n) } else { gen_module(n) };
             std::fs::write(&out, text).map_err(|e| e.to_string())
         }
