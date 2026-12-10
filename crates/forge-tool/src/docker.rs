@@ -1701,7 +1701,7 @@ fn image_name(name: &str) -> String {
 
 /// `docker build` arguments for `forge docker build <args>`.
 fn docker_build_args(args: &[String], default_tag: impl FnOnce(&Path) -> String) -> Result<Vec<String>, String> {
-    let (mut tag, mut file, mut platform, mut context, mut forge_src) = (None, None, None, None, None);
+    let (mut tags, mut file, mut platform, mut context, mut forge_src) = (Vec::new(), None, None, None, None);
     let mut passthrough = Vec::new();
     let mut i = 0;
     while i < args.len() {
@@ -1711,9 +1711,9 @@ fn docker_build_args(args: &[String], default_tag: impl FnOnce(&Path) -> String)
             break;
         }
         if let Some(v) = take_value(args, &mut i, "--tag")? {
-            tag = Some(v);
+            tags.push(v);
         } else if let Some(v) = take_value(args, &mut i, "-t")? {
-            tag = Some(v);
+            tags.push(v);
         } else if let Some(v) = take_value(args, &mut i, "--file")? {
             file = Some(v);
         } else if let Some(v) = take_value(args, &mut i, "-f")? {
@@ -1734,8 +1734,13 @@ fn docker_build_args(args: &[String], default_tag: impl FnOnce(&Path) -> String)
     if !Path::new(&file).is_file() {
         return Err(format!("{file} not found: run `forge docker init` first"));
     }
-    let tag = tag.unwrap_or_else(|| default_tag(Path::new(&context)));
-    let mut out = vec!["build".to_string(), "--file".into(), file, "--tag".into(), tag];
+    if tags.is_empty() {
+        tags.push(default_tag(Path::new(&context)));
+    }
+    let mut out = vec!["build".to_string(), "--file".into(), file];
+    for tag in tags {
+        out.extend(["--tag".into(), tag]);
+    }
     if let Some(p) = platform {
         out.extend(["--platform".into(), p]);
     }
@@ -2432,6 +2437,10 @@ mod tests {
         assert_eq!(args, s(&expected));
         let args = docker_build_args(&s(&[&ctx]), |_| "x:latest".into()).unwrap();
         assert_eq!(args[4], "x:latest");
+        // `docker build --tag` is a list: every tag is kept, in order.
+        let args = docker_build_args(&s(&["-t", "me/app:1", "--tag=me/app:2", &ctx]), |_| unreachable!()).unwrap();
+        let expected = ["build", "--file", &file, "--tag", "me/app:1", "--tag", "me/app:2", &ctx];
+        assert_eq!(args, s(&expected));
         assert!(docker_build_args(&s(&["/nonexistent-forge-dir"]), |_| String::new()).unwrap_err().contains("forge docker init"));
         assert_eq!(image_name("My_Crate!"), "my_crate");
         assert_eq!(image_name("--"), "app");
