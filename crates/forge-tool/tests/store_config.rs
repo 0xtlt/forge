@@ -1,6 +1,9 @@
 //! Persistent store configuration (`$FORGE_HOME/config.toml`), CLI management
 //! (`forge store config`), security boundaries, and cross-filesystem diagnostics.
 
+#[cfg(unix)]
+mod common;
+
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -381,8 +384,6 @@ fn cross_filesystem_warning_in_doctor_and_store_status() {
 #[cfg(unix)]
 #[test]
 fn build_passes_configured_project_store_and_ignores_repo_dot_forge() {
-    use std::os::unix::fs::PermissionsExt;
-
     let tmp = TempDir::new("build-store");
     let home = tmp.path().join("forge-home");
     let repo_a = tmp.path().join("repo-a");
@@ -407,19 +408,14 @@ fn build_passes_configured_project_store_and_ignores_repo_dot_forge() {
 
     let fake_rustc = tmp.path().join("fake-rustc");
     let fake_cargo = tmp.path().join("fake-cargo");
-    fs::write(
+    common::write_executable(
         &fake_rustc,
         "#!/bin/sh\nprintf 'rustc 1.102.0-nightly (deadbeef)\\ncommit-hash: deadbeef\\nhost: aarch64-apple-darwin\\nrelease: 1.102.0-nightly\\n'\n",
-    )
-    .unwrap();
-    fs::write(
+    );
+    common::write_executable(
         &fake_cargo,
         "#!/bin/sh\nif [ \"$1\" = \"-vV\" ]; then echo 'cargo 1.102.0-nightly (deadbeef)'; exit 0; fi\nprintf 'FORGE_STORE_RESOLVED=%s\\n' \"$__FORGE_STORE\"\n",
-    )
-    .unwrap();
-    for script in [&fake_rustc, &fake_cargo] {
-        fs::set_permissions(script, fs::Permissions::from_mode(0o755)).unwrap();
-    }
+    );
 
     let env = [
         ("FORGE_RUSTC", fake_rustc.to_str().unwrap()),
@@ -449,8 +445,6 @@ fn build_passes_configured_project_store_and_ignores_repo_dot_forge() {
 #[cfg(unix)]
 #[test]
 fn exdev_session_note_printed_once_by_front_and_suppressed_by_quiet() {
-    use std::os::unix::fs::PermissionsExt;
-
     let tmp = TempDir::new("exdev-front");
     let home = tmp.path().join("forge-home");
     let repo = tmp.path().join("repo");
@@ -458,14 +452,13 @@ fn exdev_session_note_printed_once_by_front_and_suppressed_by_quiet() {
 
     let fake_rustc = tmp.path().join("fake-rustc");
     let fake_cargo = tmp.path().join("fake-cargo");
-    fs::write(
+    common::write_executable(
         &fake_rustc,
         "#!/bin/sh\nprintf 'rustc 1.102.0-nightly (deadbeef)\\ncommit-hash: deadbeef\\nhost: aarch64-apple-darwin\\nrelease: 1.102.0-nightly\\n'\n",
-    )
-    .unwrap();
+    );
     // Simulate two parallel wrapper processes hitting EXDEV and appending to
     // $__FORGE_SESSION while emitting nothing on stderr.
-    fs::write(
+    common::write_executable(
         &fake_cargo,
         "#!/bin/sh\nif [ \"$1\" = \"-vV\" ]; then echo 'cargo 1.102.0-nightly (deadbeef)'; exit 0; fi\n\
          printf 'QUIET_ENV=%s\\n' \"${__FORGE_QUIET:-unset}\"\n\
@@ -473,11 +466,7 @@ fn exdev_session_note_printed_once_by_front_and_suppressed_by_quiet() {
            printf 'exdev\\t%s\\n' \"$__FORGE_STORE\" >> \"$__FORGE_SESSION\"\n\
            printf 'exdev\\t%s\\n' \"$__FORGE_STORE\" >> \"$__FORGE_SESSION\"\n\
          fi\n",
-    )
-    .unwrap();
-    for script in [&fake_rustc, &fake_cargo] {
-        fs::set_permissions(script, fs::Permissions::from_mode(0o755)).unwrap();
-    }
+    );
 
     let env = [
         ("FORGE_RUSTC", fake_rustc.to_str().unwrap()),
@@ -606,25 +595,18 @@ fn legacy_v1_directories_are_reported_and_collected() {
 /// the wrapper logs it.
 #[cfg(unix)]
 fn fake_toolchain(dir: &Path) -> (PathBuf, PathBuf) {
-    use std::os::unix::fs::PermissionsExt;
-
     let fake_rustc = dir.join("fake-rustc");
     let fake_cargo = dir.join("fake-cargo");
-    fs::write(
+    common::write_executable(
         &fake_rustc,
         "#!/bin/sh\nprintf 'rustc 1.102.0-nightly (deadbeef)\\ncommit-hash: deadbeef\\nhost: aarch64-apple-darwin\\nrelease: 1.102.0-nightly\\n'\n",
-    )
-    .unwrap();
-    fs::write(
+    );
+    common::write_executable(
         &fake_cargo,
         "#!/bin/sh\nif [ \"$1\" = \"-vV\" ]; then echo 'cargo 1.102.0-nightly (deadbeef)'; exit 0; fi\n\
          [ -n \"$__FORGE_SESSION\" ] && printf 'miss\\tdemo\\t16000\\t5\\tstored\\n' >> \"$__FORGE_SESSION\"\n\
          exit 0\n",
-    )
-    .unwrap();
-    for script in [&fake_rustc, &fake_cargo] {
-        fs::set_permissions(script, fs::Permissions::from_mode(0o755)).unwrap();
-    }
+    );
     (fake_rustc, fake_cargo)
 }
 

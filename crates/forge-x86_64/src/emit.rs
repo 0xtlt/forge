@@ -110,7 +110,7 @@ pub struct EmitCtx {
     fixups: Vec<Fixup>,
     relocs: Vec<Reloc>,
     code: Vec<u8>,
-    slot_off: Vec<u32>,
+    slot_off: Vec<u64>,
     dce_uses: Vec<u32>,
     remat_def: Vec<u32>,
     /// Blocks with this id or a later one are the shared tails of
@@ -246,10 +246,10 @@ struct Frame {
     /// Nonvolatile XMM registers and their offsets above the final rsp.
     saved_xmm: Vec<(u8, u32)>,
     /// Bytes below the callee-saved area.
-    locals: u32,
+    locals: u64,
     realign: u32,
     /// Offset of each 8-byte spill unit above the final rsp.
-    spill_off: Vec<u32>,
+    spill_off: Vec<u64>,
     /// An MSVC funclet: rbp holds the parent's establisher frame, and the
     /// function's IR stack slots are the parent's, at these offsets from
     /// it. Everything else of the funclet is addressed from rsp.
@@ -299,7 +299,7 @@ struct Emitter<'a> {
     unwind_barriers: &'a mut Vec<u32>,
     asm_pads: &'a mut Vec<(u32, u32, u32)>,
     frame: &'a Frame,
-    slot_off: &'a [u32],
+    slot_off: &'a [u64],
     /// Offsets of the labels bound so far (NONE otherwise).
     bound: Vec<u32>,
     scratch_busy: bool,
@@ -368,6 +368,9 @@ const STACK_PROBE_PAGE: u32 = 4096;
 const STACK_PROBE_MAX_UNPROBED: u32 = 1024;
 /// Largest frame: rsp/rbp displacements are i32.
 const X86_FRAME_MAX: u64 = 0x7fff_0000;
+/// Upper bound for non-Win64 frames with multi-gigabyte stack slots whose
+/// accessed base offsets still fit within `i32` displacements from `rsp`/`rbp`.
+const X86_HUGE_FRAME_MAX: u64 = 1u64 << 40;
 
 type R<T> = Result<T, CodegenError>;
 
@@ -504,8 +507,8 @@ pub fn finish(lc: &mut LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function, d
             out.call_sites.push((start, len, block));
         }
         out.block_off = lc.mblock_of.iter().map(|&m| if m == NONE { NONE } else { ec.label_off[ec.forward[m as usize] as usize] }).collect();
-        out.slot_off = ec.slot_off.clone();
-        out.frame_size = 8 + 8 * frame.saved.len() as u32 + frame.locals;
+        out.slot_off = ec.slot_off.iter().map(|&o| o as u32).collect();
+        out.frame_size = 8 + 8 * frame.saved.len() as u32 + frame.locals as u32;
         out.unwind_help = frame.unwind_help.unwrap_or(0);
     } else if !call_sites.is_empty() {
         let mut sites = Vec::with_capacity(call_sites.len());
@@ -627,7 +630,7 @@ fn emit_relaxed(
     lc: &LowerCtx,
     ec: &mut EmitCtx,
     frame: &Frame,
-    slot_off: &[u32],
+    slot_off: &[u64],
     short_br: &mut Vec<bool>,
     darwin: bool,
     shrink: Option<&shrink_wrap::ShrinkWrapPlan>,
@@ -694,7 +697,7 @@ fn emit_once(
     lc: &LowerCtx,
     ec: &mut EmitCtx,
     frame: &Frame,
-    slot_off: &[u32],
+    slot_off: &[u64],
     short_br: &[bool],
     darwin: bool,
     shrink: Option<&shrink_wrap::ShrinkWrapPlan>,
@@ -2224,8 +2227,8 @@ fn build_ra_func(lc: &mut LowerCtx, ec: &mut EmitCtx) -> R<()> {
     Ok(())
 }
 
-/// The stack slot an instruction addresses, if any.
-fn slot_of(mi: &MInst) -> Option<u32> {
+/// The stack slot and static byte offset an instruction addresses, if any.
+fn slot_access_of(mi: &MInst) -> Option<(u32, i32)> {
     match *mi {
         MInst::AluMem { mem, .. }
         | MInst::TestMemImm { mem, .. }
@@ -2247,12 +2250,17 @@ fn slot_of(mi: &MInst) -> Option<u32> {
         | MInst::LockXadd { mem, .. }
         | MInst::Xchg { mem, .. }
         | MInst::AtomicRmwLoop { mem, .. } => match mem {
-            AMode::Slot { slot, .. } | AMode::SlotIndex { slot, .. } => Some(slot),
+            AMode::Slot { slot, off } | AMode::SlotIndex { slot, off, .. } => Some((slot, off)),
             _ => None,
         },
-        MInst::StackAddr { slot, .. } => Some(slot),
+        MInst::StackAddr { slot, off, .. } => Some((slot, off)),
         _ => None,
     }
+}
+
+/// The stack slot an instruction addresses, if any.
+fn slot_of(mi: &MInst) -> Option<u32> {
+    slot_access_of(mi).map(|(slot, _)| slot)
 }
 
 /// Frame layout, from the final rsp up: outgoing arguments, the spill
@@ -2380,27 +2388,28 @@ fn layout_frame(lc: &LowerCtx, ec: &mut EmitCtx, f: &Function, decls: &forge_ir:
     let canary_bytes = if canary.is_some() { 8 } else { 0 };
     let max_align = slots.iter().map(|s| s.1.max(1)).fold(lc.outgoing_align, u32::max);
     let realign = if max_align > 16 { max_align } else { 0 };
+    let frame_max = if lc.win64 || funclet { X86_FRAME_MAX } else { X86_HUGE_FRAME_MAX };
     let too_big = || CodegenError::Abi(format!("stack frame of `{}` exceeds 2 GiB", f.name));
     let raw_sum = items.iter().try_fold(outgoing as u64, |o, &(_, size, align, _)| {
         if u64::from(align) > X86_FRAME_MAX {
             return None;
         }
         let next = o.checked_add(u64::from(size))?;
-        (next <= X86_FRAME_MAX).then_some(next)
+        (next <= frame_max).then_some(next)
     });
-    if raw_sum.is_none_or(|t| t + canary_bytes as u64 + 8 * saved.len() as u64 + u64::from(realign) > X86_FRAME_MAX) {
+    if raw_sum.is_none_or(|t| t + canary_bytes as u64 + 8 * saved.len() as u64 + u64::from(realign) > frame_max) {
         return Err(too_big());
     }
     // 0: bottom window, 1: middle, 2: top window.
+    let align_up_u64 = |v: u64, a: u64| v.div_ceil(a) * a;
     let mut place = vec![1u8; items.len()];
     if !env_flag_frame_order() {
         let mut order: Vec<usize> = (0..items.len()).filter(|&i| items[i].0 > 0).collect();
         // Accesses per byte of window taken (8-byte units).
-        order.sort_by_key(|&i| std::cmp::Reverse((items[i].0 as u64 * 64 / align_up(items[i].1.max(8), 8) as u64, items[i].0)));
+        order.sort_by_key(|&i| std::cmp::Reverse((items[i].0 as u64 * 64 / align_up_u64(u64::from(items[i].1).max(8), 8), items[i].0)));
         // The top window loses the callee-saved pushes and the padding
         // that aligns the frame (as estimated from the sizes; alignment
         // gaps may push the last items out).
-        let align_up_u64 = |v: u64, a: u64| v.div_ceil(a) * a;
         let est = align_up_u64(items.iter().fold(outgoing as u64, |o, it| align_up_u64(o, it.2 as u64) + it.1 as u64), 8) + canary_bytes as u64;
         let pad = align_up_u64(est, 16) - est + if saved.len() % 2 == 1 { 8 } else { 0 };
         let mut top_cap: i64 = if realign == 0 { 128 - 8 * saved.len() as i64 - pad as i64 - canary_bytes as i64 } else { 0 };
@@ -2420,39 +2429,45 @@ fn layout_frame(lc: &LowerCtx, ec: &mut EmitCtx, f: &Function, decls: &forge_ir:
     let mut bottom: Vec<usize> = (0..items.len()).filter(|&i| place[i] == 0).collect();
     bottom.sort_by_key(|&i| std::cmp::Reverse(items[i].0));
     seq.extend(bottom);
-    seq.extend((0..items.len()).filter(|&i| place[i] == 1));
+    let mut middle: Vec<usize> = (0..items.len()).filter(|&i| place[i] == 1).collect();
+    if raw_sum.is_some_and(|t| t > X86_FRAME_MAX) {
+        // Place small slots and spills before multi-gigabyte slots so every
+        // slot's base offset stays within the 2 GiB rsp-relative window.
+        middle.sort_by_key(|&i| items[i].1);
+    }
+    seq.extend(middle);
     let mut top: Vec<usize> = (0..items.len()).filter(|&i| place[i] == 2).collect();
     top.sort_by_key(|&i| items[i].0);
     seq.extend(top);
-    let mut spill_off = vec![0u32; nunits];
+    let mut spill_off = vec![0u64; nunits];
     ec.slot_off.clear();
     ec.slot_off.resize(slots.len(), 0);
-    // Every rsp/rbp-relative access takes an i32 displacement: a frame past
-    // 2 GiB (or one whose layout overflows u32) is refused instead of
-    // wrapping into a frame smaller than its slots.
+    // Every rsp/rbp-relative access takes an i32 displacement: reject frames
+    // past `frame_max` and (for multi-gigabyte non-Win64 frames) verify every
+    // accessed offset stays within an i32 displacement from rsp or rbp.
     let total = seq.iter().try_fold(outgoing as u64, |o, &i| {
         let (_, size, align, _) = items[i];
-        let end = (o.div_ceil(align as u64) * align as u64) + size as u64;
-        (end <= X86_FRAME_MAX).then_some(end)
+        let end = align_up_u64(o, align as u64) + size as u64;
+        (end <= frame_max).then_some(end)
     });
-    if total.is_none_or(|t| t + 8 + 16 + 8 * saved.len() as u64 + u64::from(realign) > X86_FRAME_MAX) {
+    if total.is_none_or(|t| t + 8 + 16 + 8 * saved.len() as u64 + u64::from(realign) > frame_max) {
         return Err(too_big());
     }
-    let mut off = outgoing;
-    let mut group_off = vec![0u32; coloring.groups.len()];
+    let mut off = outgoing as u64;
+    let mut group_off = vec![0u64; coloring.groups.len()];
     for i in seq {
         let (_, size, align, ref it) = items[i];
-        off = align_up(off, align);
+        off = align_up_u64(off, align as u64);
         match *it {
             It::Spill(a, b) => {
                 for (k, s) in (a..b).enumerate() {
-                    spill_off[s] = off + 8 * k as u32;
+                    spill_off[s] = off + 8 * k as u64;
                 }
             }
             It::SlotGroup(g) => group_off[g] = off,
             It::Slot(sl) => ec.slot_off[sl] = off,
         }
-        off += size;
+        off += size as u64;
     }
     for i in 0..nir {
         if Some(i) != canary {
@@ -2463,7 +2478,7 @@ fn layout_frame(lc: &LowerCtx, ec: &mut EmitCtx, f: &Function, decls: &forge_ir:
         // Highest slot, right below the callee-saved pushes, the saved rbp
         // and the return address: a buffer overflowing upward reaches it
         // first.
-        off = align_up(off, 8);
+        off = align_up_u64(off, 8);
         ec.slot_off[c] = off;
         off = off.checked_add(8).ok_or_else(|| CodegenError::Abi("stack frame too large".into()))?;
     }
@@ -2472,15 +2487,48 @@ fn layout_frame(lc: &LowerCtx, ec: &mut EmitCtx, f: &Function, decls: &forge_ir:
     let needs_frame = lc.has_calls || off > 0 || !saved.is_empty() || funclet || realign > 0;
     // After `push rbp` the stack is 16-byte aligned; keep it so below the
     // callee-saved pushes.
-    let mut locals = align_up(off, 16);
+    let mut locals = align_up_u64(off, 16);
     if needs_frame && saved.len() % 2 == 1 {
         locals += 8;
+    }
+    if locals > X86_FRAME_MAX {
+        let can_address = |o: i64| -> bool {
+            let from_rsp = o >= 0 && o <= X86_FRAME_MAX as i64;
+            let from_rbp = needs_frame && realign == 0 && !funclet && {
+                let d = o - (locals as i64 + 8 * saved.len() as i64);
+                (-(X86_FRAME_MAX as i64)..=0).contains(&d)
+            };
+            from_rsp || from_rbp
+        };
+        for &o in &spill_off {
+            if !can_address(o as i64) || !can_address(o as i64 + 16) {
+                return Err(too_big());
+            }
+        }
+        for &(_, o) in &saved_xmm {
+            if !can_address(i64::from(o)) {
+                return Err(too_big());
+            }
+        }
+        for &o in &ec.slot_off {
+            if !can_address(o as i64) {
+                return Err(too_big());
+            }
+        }
+        for mi in &lc.insts {
+            if let Some((slot, disp)) = slot_access_of(mi) {
+                let target = ec.slot_off[slot as usize] as i64 + i64::from(disp);
+                if !can_address(target) {
+                    return Err(too_big());
+                }
+            }
+        }
     }
     let (funclet, parent_slots) = match &ec.eh {
         Some(EhFrame::Funclet { parent_slot_off }) => (true, parent_slot_off.clone()),
         _ => (false, Vec::new()),
     };
-    let unwind_help = ec.eh_out.unwind_help_slot.map(|k| ec.slot_off[k as usize]);
+    let unwind_help = ec.eh_out.unwind_help_slot.map(|k| ec.slot_off[k as usize] as u32);
     Ok(Frame {
         win64: lc.win64,
         win64_abi: win64,
@@ -2554,10 +2602,10 @@ fn cfi_advance(out: &mut Vec<u8>, last_pc: &mut u32, cur_pc: u32) {
     *last_pc = cur_pc;
 }
 
-fn cfi_offset(out: &mut Vec<u8>, dwarf_reg: u8, cfa_off: u32) {
+fn cfi_offset(out: &mut Vec<u8>, dwarf_reg: u8, cfa_off: u64) {
     debug_assert!(dwarf_reg < 64 && cfa_off % 8 == 0);
     out.push(0x80 | dwarf_reg); // DW_CFA_offset
-    cfi_uleb(out, u64::from(cfa_off / 8));
+    cfi_uleb(out, cfa_off / 8);
 }
 
 /// `FORGE_X86_FRAME_ORDER=1` keeps spill units and slots in their order (for A/B checks).
@@ -3493,7 +3541,7 @@ impl Emitter<'_> {
         let f = self.frame;
         if f.needs_frame && f.realign == 0 && !f.funclet {
             let d = off - (f.locals as i64 + 8 * f.saved.len() as i64);
-            if (-128..=127).contains(&d) || off > 127 {
+            if (-128..=127).contains(&d) || (off > 127 && i32::try_from(d).is_ok()) {
                 return Mem::base(RBPH, d as i32);
             }
         }
@@ -3572,7 +3620,7 @@ impl Emitter<'_> {
                     _ => unreachable!("unexpected saved GPR {p:?}"),
                 };
                 cfi_advance(self.dwarf_cfi, &mut last_pc, self.pos());
-                cfi_offset(self.dwarf_cfi, dw, 16 + 8 * (j as u32 + 1));
+                cfi_offset(self.dwarf_cfi, dw, 16 + 8 * (j as u64 + 1));
             }
         }
         let mut n = fr.locals;
@@ -3581,29 +3629,31 @@ impl Emitter<'_> {
         // guard page into another mapping. The `push`es above and every
         // `call` touch the stack; the probes keep at most
         // `STACK_PROBE_MAX_UNPROBED` bytes untouched when the prologue ends.
-        if n >= STACK_PROBE_PAGE {
-            let pages = n / STACK_PROBE_PAGE;
+        let page = u64::from(STACK_PROBE_PAGE);
+        if n >= page {
+            let pages = n / page;
             if pages <= 4 {
                 for _ in 0..pages {
                     self.grp1_ri(5, Sz::Q, RSPH, STACK_PROBE_PAGE as i32);
                     self.probe_rsp();
                 }
             } else {
-                self.mov_ri(R11H, pages as u64);
+                self.mov_ri(R11H, pages);
                 let top = self.code.len();
                 self.grp1_ri(5, Sz::Q, RSPH, STACK_PROBE_PAGE as i32);
                 self.probe_rsp();
-                self.grp1_ri(5, Sz::L, R11H, 1);
+                let cnt_sz = if pages > u64::from(u32::MAX) { Sz::Q } else { Sz::L };
+                self.grp1_ri(5, cnt_sz, R11H, 1);
                 self.jcc8_back(Cc::Ne, top);
             }
-            n -= pages * STACK_PROBE_PAGE;
+            n -= pages * page;
         }
         if n > 0 {
             self.grp1_ri(5, Sz::Q, RSPH, n as i32);
         }
         // Realigning drops rsp by up to `realign - 16` more bytes.
-        let slack = fr.realign.saturating_sub(16);
-        if n > 0 && n + slack > STACK_PROBE_MAX_UNPROBED {
+        let slack = u64::from(fr.realign.saturating_sub(16));
+        if n > 0 && n + slack > u64::from(STACK_PROBE_MAX_UNPROBED) {
             self.probe_rsp();
             n = 0;
         }
@@ -3624,7 +3674,7 @@ impl Emitter<'_> {
                 self.jcc8_back(Cc::Ne, top);
             } else {
                 self.grp1_ri(4, Sz::Q, RSPH, -(fr.realign as i32));
-                if n + slack > STACK_PROBE_MAX_UNPROBED {
+                if n + slack > u64::from(STACK_PROBE_MAX_UNPROBED) {
                     self.probe_rsp();
                 }
             }
@@ -3637,7 +3687,7 @@ impl Emitter<'_> {
                 cfi_advance(self.dwarf_cfi, &mut last_pc, self.pos());
                 let dw = 17 + reg; // xmm0..15 = DWARF 17..32
                 if fr.realign == 0 {
-                    let cfa_off = 16 + fr.locals + 8 * fr.saved.len() as u32 - off;
+                    let cfa_off = 16 + fr.locals + 8 * fr.saved.len() as u64 - u64::from(off);
                     cfi_offset(self.dwarf_cfi, dw, cfa_off);
                 } else {
                     // DW_CFA_expression: location is `[rsp + off]`.
@@ -3681,7 +3731,7 @@ impl Emitter<'_> {
             self.push(hw(reg));
             pushes.push([self.pos() as u8, hw(reg) << 4]);
         }
-        let size = fr.locals;
+        let size = fr.locals as u32;
         if size >= 4096 {
             self.mov_ri(hw(RAX), u64::from(size));
             self.unwind_barriers.push(self.pos());
@@ -4423,8 +4473,12 @@ impl Emitter<'_> {
             }
             MInst::Un { op, sz, rd, rn } => {
                 self.two_addr(sz, h(rd), h(rn), false, |me, d| match op {
-                    UnOp::Neg => enc::rr(me.code, 0, sz == Sz::Q, 0xF7, 3, d, 0),
-                    UnOp::Not => enc::rr(me.code, 0, sz == Sz::Q, 0xF7, 2, d, 0),
+                    UnOp::Neg | UnOp::Not => {
+                        // F6 /n is the 8-bit form; a word needs the 0x66 prefix.
+                        let (opc, byte) = if sz == Sz::B { (0xF6, 2) } else { (0xF7, 0) };
+                        let ext = if op == UnOp::Neg { 3 } else { 2 };
+                        enc::rr(me.code, if sz == Sz::W { 0x66 } else { 0 }, sz == Sz::Q, opc, ext, d, byte);
+                    }
                     UnOp::Bswap => enc::op_plus_reg(me.code, sz == Sz::Q, 0x0FC8, d),
                 });
             }
@@ -6500,5 +6554,38 @@ mod tests {
         let fr = layout_frame(&lc, &mut ec, &f, &decls).unwrap();
         assert_eq!(ec.slot_off[0], ec.slot_off[1]);
         assert_eq!(fr.locals, 64);
+    }
+
+    #[test]
+    fn huge_stack_slot_places_small_slots_in_rsp_window_and_rejects_unreachable() {
+        let mut f = Function::new("huge_stack_x86", forge_ir::Signature::new(&[], &[forge_ir::Type::I8]));
+        let huge = f.create_stack_slot(u32::MAX, 1);
+        let small = f.create_stack_slot(16, 8);
+        let mut ssa = forge_ir::builder::SsaState::default();
+        let mut b = forge_ir::builder::FunctionBuilder::new(&mut f, &mut ssa);
+        let entry = b.create_block();
+        b.switch_to_block(entry);
+        let p_huge = b.stack_addr(huge, 0);
+        let c = b.iconst(forge_ir::Type::I8, 123);
+        b.store(forge_ir::MemFlags::trusted(), c, p_huge, 2);
+        let p_small = b.stack_addr(small, 0);
+        b.store(forge_ir::MemFlags::trusted(), c, p_small, 0);
+        let v = b.load(forge_ir::Type::I8, forge_ir::MemFlags::trusted(), p_huge, 2);
+        b.ret(&[v]);
+
+        let lc = LowerCtx::default();
+        let mut ec = EmitCtx::default();
+        let decls = forge_ir::ModuleDecls::default();
+        let fr = layout_frame(&lc, &mut ec, &f, &decls).unwrap();
+        assert!(fr.locals >= 1u64 << 32);
+        assert!(ec.slot_off[small.index()] < ec.slot_off[huge.index()]);
+        assert!(ec.slot_off[huge.index()] <= X86_FRAME_MAX);
+
+        // Two 4 GiB slots make the second slot's base unreachable from both rsp and rbp.
+        let mut f2 = Function::new("too_huge_x86", forge_ir::Signature::new(&[], &[]));
+        f2.create_stack_slot(u32::MAX, 1);
+        f2.create_stack_slot(u32::MAX, 1);
+        let mut ec2 = EmitCtx::default();
+        assert!(layout_frame(&lc, &mut ec2, &f2, &decls).is_err());
     }
 }

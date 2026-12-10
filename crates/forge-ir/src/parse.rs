@@ -602,6 +602,7 @@ pub fn parse_module(src: &str) -> Result<Module, ParseError> {
     // Pass 1: declare all symbols, remember function body positions.
     let mut bodies: Vec<(FuncId, usize, usize)> = Vec::new();
     let mut datas: Vec<(DataId, usize, usize)> = Vec::new();
+    let mut data_aliases: Vec<(String, Linkage, String)> = Vec::new();
     let mut personality: Option<String> = None;
     let mut dfuncs: Vec<(String, DebugFunc)> = Vec::new();
     for (ci, chunk) in chunks.iter().enumerate() {
@@ -662,6 +663,16 @@ pub fn parse_module(src: &str) -> Result<Module, ParseError> {
                     while !p.at_eol() {
                         p.pos += 1
                     }
+                }
+                "data_alias" => {
+                    let name = p.sym()?.to_string();
+                    let linkage_s = p.ident()?;
+                    let linkage = Linkage::from_name(linkage_s).map_or_else(|| p.err("bad linkage"), Ok)?;
+                    let target = p.sym()?.to_string();
+                    if !p.at_eol() {
+                        return p.err("unexpected token after data_alias");
+                    }
+                    data_aliases.push((name, linkage, target));
                 }
                 _ => return p.err(format!("unknown top-level item {kw}")),
             }
@@ -725,6 +736,9 @@ pub fn parse_module(src: &str) -> Result<Module, ParseError> {
         if p.eat_ident("used") {
             m.decls.datas[id.index()].used = true;
         }
+        if p.eat_ident("compiler_used") {
+            m.decls.datas[id.index()].compiler_used = true;
+        }
         if p.eat_ident("section") {
             let s = p.string()?;
             m.decls.datas[id.index()].section = Some(s);
@@ -733,6 +747,12 @@ pub fn parse_module(src: &str) -> Result<Module, ParseError> {
             return p.err("unexpected token after data contents");
         }
         m.decls.define_data(id, align, bytes, relocs);
+    }
+    for (name, linkage, target) in data_aliases {
+        let Some(target_id) = m.decls.data_by_name(&target) else {
+            return Err(ParseError { line: 0, msg: format!("unknown data alias target @{target}") });
+        };
+        m.decls.add_data_alias(&name, target_id, linkage);
     }
     // Pass 3: function bodies.
     let parse_one = |&(id, ci, pos): &(FuncId, usize, usize)| {
