@@ -135,6 +135,54 @@ pub struct CargoArgs {
     pub timings_log: Option<PathBuf>,
 }
 
+/// Cargo lets short options cluster: `-qr` is `-q -r`, and the value of one
+/// that takes a value ends the cluster (`-qj4` is `-q -j 4`). A cluster that
+/// starts with one of the flags `forge` reads itself (`-v`, `-q`, `-r`) is
+/// expanded into the arguments it stands for; others (`-j4`, `-pfoo`) are
+/// already read as they are, or left to Cargo.
+fn expand_short_options(args: &[String]) -> Vec<String> {
+    let mut out = Vec::with_capacity(args.len());
+    let mut rest = args;
+    while let Some((arg, tail)) = rest.split_first() {
+        rest = tail;
+        if arg == "--" {
+            out.push(arg.clone());
+            out.extend(tail.iter().cloned());
+            break;
+        }
+        let Some(cluster) = arg.strip_prefix('-').filter(|c| !c.is_empty() && !arg.starts_with("--")) else {
+            out.push(arg.clone());
+            continue;
+        };
+        let chars: Vec<char> = cluster.chars().collect();
+        // Only a real cluster, and only one that starts with a flag: `-j4`
+        // is `-j`'s value, not `-j -4`.
+        let mut known = chars.len() > 1 && matches!(chars[0], 'v' | 'q' | 'r');
+        let mut parts = Vec::new();
+        for (k, &c) in chars.iter().enumerate() {
+            if matches!(c, 'v' | 'q' | 'r') {
+                parts.push(format!("-{c}"));
+            } else if matches!(c, 'j' | 'Z' | 'C' | 'm') {
+                parts.push(format!("-{c}"));
+                let value: String = chars[k + 1..].iter().collect();
+                if !value.is_empty() {
+                    parts.push(value);
+                }
+                break;
+            } else {
+                known = false;
+                break;
+            }
+        }
+        if known {
+            out.extend(parts);
+        } else {
+            out.push(arg.clone());
+        }
+    }
+    out
+}
+
 pub fn parse_cargo_args(args: &[String]) -> CargoArgs {
     let mut out = CargoArgs { profile: "dev".into(), ..CargoArgs::default() };
     let mut args = args;
@@ -143,6 +191,10 @@ pub fn parse_cargo_args(args: &[String]) -> CargoArgs {
         out.toolchain = Some(t.to_string());
         args = &args[1..];
     }
+    // Cargo clusters short options (`-qr`, `-qj4`): read them as the
+    // separate arguments they stand for.
+    let expanded = expand_short_options(args);
+    let args = expanded.as_slice();
     let mut i = 0;
     while i < args.len() {
         let a = args[i].as_str();
@@ -6701,6 +6753,25 @@ mod tests {
             assert_eq!(parse(&format!("build {flag}")).project.as_deref(), Some(Path::new("sub")), "{flag}");
         }
         assert_eq!(parse("build --path x").project, None);
+    }
+
+    #[test]
+    fn clustered_short_options_mean_what_they_mean_in_cargo() {
+        // Cargo clusters short options: `-qr` is `-q -r`.
+        for argv in ["build -qr", "build -rq", "-q build -r"] {
+            let a = parse(argv);
+            assert_eq!((a.profile.as_str(), a.quiet), ("release", true), "{argv}");
+        }
+        // The value of one that takes a value ends the cluster.
+        for argv in ["build -qj4", "build -qj 4"] {
+            let a = parse(argv);
+            assert_eq!((a.jobs.as_deref(), a.quiet), (Some("4"), true), "{argv}");
+        }
+        // A cluster that starts with one that takes a value is its value.
+        assert_eq!(parse("build -j4q").jobs.as_deref(), Some("4q"));
+        // Unknown short options are Cargo's.
+        let a = parse("build -pfoo");
+        assert_eq!((a.profile.as_str(), a.cargo.join(" ").as_str()), ("dev", "build -pfoo"));
     }
 
     #[test]
