@@ -957,10 +957,14 @@ fn pax_record(key: &str, value: &str) -> Vec<u8> {
     }
 }
 
+/// The largest time a ustar header holds: its 12-byte time field is 11
+/// octal digits (2242-03-16 12:56:31 UTC).
+const USTAR_MAX_TIME: u64 = (1 << 33) - 1;
+
 /// A ustar archive: no owner, one time stamp. A path ustar has no room for
-/// (a file name over 100 bytes, or directories over 155) is in a PAX
-/// extended header in front of its entry, which GNU tar, bsdtar and the
-/// others read.
+/// (a file name over 100 bytes, or directories over 155), or a time past what
+/// its octal field holds, is in a PAX extended header in front of its entry,
+/// which GNU tar, bsdtar and the others read.
 fn tar(entries: &[Entry], mtime: u64) -> Result<Vec<u8>, String> {
     /// `value` in octal, in all of the field but its last byte (a NUL).
     fn octal(field: &mut [u8], value: u64) -> Option<()> {
@@ -988,22 +992,32 @@ fn tar(entries: &[Entry], mtime: u64) -> Result<Vec<u8>, String> {
         out.resize(out.len().next_multiple_of(512), 0);
         Some(())
     }
+    // A time past the 11 octal digits of a header's field (SOURCE_DATE_EPOCH
+    // is any u64) stays exact in a PAX record; the header keeps the largest
+    // time it holds, as GNU tar writes it.
+    let header_time = mtime.min(USTAR_MAX_TIME);
+    let time_record = (header_time != mtime).then(|| pax_record("mtime", &mtime.to_string()));
     let mut out = Vec::new();
     for entry in entries {
         let path = if entry.dir { format!("{}/", entry.path) } else { entry.path.clone() };
         let too_large = || format!("{path}: too large for a tar archive");
-        let split = match split_tar_path(&path) {
-            Some(split) => split,
-            None => {
-                // The whole path, then what fits of it for a tar that does
-                // not read PAX.
-                let base = entry.path.rsplit('/').next().unwrap_or_default();
-                let name = format!("PaxHeaders/{}", cut(base, 100 - "PaxHeaders/".len()));
-                member(&mut out, ("", &name), b'x', 0o644, &pax_record("path", &path), mtime).ok_or_else(too_large)?;
-                ("", cut(&path, 100))
-            }
-        };
-        member(&mut out, split, if entry.dir { b'5' } else { b'0' }, entry.mode, &entry.data, mtime).ok_or_else(too_large)?;
+        let split = split_tar_path(&path);
+        let mut records = Vec::new();
+        if split.is_none() {
+            records.extend_from_slice(&pax_record("path", &path));
+        }
+        if let Some(record) = &time_record {
+            records.extend_from_slice(record);
+        }
+        if !records.is_empty() {
+            let base = entry.path.rsplit('/').next().unwrap_or_default();
+            let name = format!("PaxHeaders/{}", cut(base, 100 - "PaxHeaders/".len()));
+            member(&mut out, ("", &name), b'x', 0o644, &records, header_time).ok_or_else(too_large)?;
+        }
+        // The whole path, then what fits of it for a tar that does not read
+        // PAX.
+        let split = split.unwrap_or(("", cut(&path, 100)));
+        member(&mut out, split, if entry.dir { b'5' } else { b'0' }, entry.mode, &entry.data, header_time).ok_or_else(too_large)?;
     }
     out.resize(out.len() + 1024, 0);
     Ok(out)
@@ -2323,7 +2337,7 @@ mod tests {
     fn read_tar(tar: &[u8]) -> Vec<(String, u8, u64, u64, Vec<u8>)> {
         let text = |field: &[u8]| String::from_utf8(field.iter().copied().take_while(|b| *b != 0).collect()).unwrap();
         let number = |field: &[u8]| u64::from_str_radix(text(field).trim(), 8).unwrap();
-        let (mut at, mut found, mut pax_path) = (0, Vec::new(), None);
+        let (mut at, mut found, mut pax_path, mut pax_time) = (0, Vec::new(), None, None);
         while tar[at..at + 512].iter().any(|b| *b != 0) {
             let header = &tar[at..at + 512];
             assert_eq!(&header[257..265], b"ustar\x0000");
@@ -2335,19 +2349,29 @@ mod tests {
             let data = tar[at + 512..at + 512 + size].to_vec();
             at += 512 + size.next_multiple_of(512);
             if header[156] == b'x' {
-                // One record: its length, which counts all of it.
-                let record = String::from_utf8(data).unwrap();
-                let (len, rest) = record.split_once(' ').unwrap();
-                assert_eq!(len.parse::<usize>().unwrap(), record.len(), "{record}");
+                // Records: each starts with its length, which counts all of it.
                 assert!(name.starts_with("PaxHeaders/") && name.len() <= 100, "{name}");
-                pax_path = Some(rest.strip_prefix("path=").unwrap().strip_suffix('\n').unwrap().to_string());
+                let mut rest = String::from_utf8(data).unwrap();
+                while !rest.is_empty() {
+                    let (len, _) = rest.split_once(' ').unwrap();
+                    let len: usize = len.parse().unwrap();
+                    let record = rest[..len].to_string();
+                    let body = record.split_once(' ').unwrap().1.strip_suffix('\n').unwrap();
+                    match body.split_once('=').unwrap() {
+                        ("path", value) => pax_path = Some(value.to_string()),
+                        ("mtime", value) => pax_time = Some(value.parse().unwrap()),
+                        (key, _) => panic!("unexpected PAX record {key}"),
+                    }
+                    rest = rest[len..].to_string();
+                }
                 continue;
             }
             let short = if prefix.is_empty() { name } else { format!("{prefix}/{name}") };
             let path = pax_path.take().inspect(|long: &String| assert!(long.starts_with(&short), "{short}")).unwrap_or(short);
-            found.push((path, header[156], number(&header[100..108]), number(&header[136..148]), data));
+            let mtime = pax_time.take().unwrap_or_else(|| number(&header[136..148]));
+            found.push((path, header[156], number(&header[100..108]), mtime, data));
         }
-        assert!(pax_path.is_none(), "a PAX header without its entry");
+        assert!(pax_path.is_none() && pax_time.is_none(), "a PAX header without its entry");
         assert!(tar[at..].len() >= 1024 && tar[at..].iter().all(|b| *b == 0), "two empty blocks at the end");
         found
     }
@@ -2461,6 +2485,40 @@ mod tests {
             assert_eq!(fs::read(dir.join(&deep)).unwrap(), b"deep");
             assert_eq!(fs::read(dir.join(&accents)).unwrap(), b"accents");
             assert!(dir.join(&long_dir).is_dir());
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A time ustar cannot hold (its 11 octal digits end at 2242) stays
+    /// exact in a PAX record, as GNU tar writes it.
+    #[test]
+    fn tar_times_past_ustar_are_in_a_pax_header() {
+        assert_eq!(USTAR_MAX_TIME, 8_589_934_591);
+        // The largest time ustar holds, like an ordinary one, needs no PAX
+        // header: the archive is the same size whatever the time is.
+        assert_eq!(tar(&entries(), USTAR_MAX_TIME).unwrap().len(), tar(&entries(), 1).unwrap().len());
+        // One second later, and the largest u64: a PAX record, exact.
+        for late in [1 << 33, u64::MAX] {
+            let archive = tar(&entries(), late).unwrap();
+            assert_eq!(archive, tar(&entries(), late).unwrap());
+            let read = read_tar(&archive);
+            assert_eq!(read.len(), 4);
+            assert!(read.iter().all(|e| e.3 == late), "{read:?}");
+            // The headers keep the largest time they hold, the record the real one.
+            for block in archive.chunks(512).filter(|b| &b[257..265] == b"ustar\x0000") {
+                let field = String::from_utf8(block[136..147].to_vec()).unwrap();
+                assert_eq!(u64::from_str_radix(&field, 8).unwrap(), USTAR_MAX_TIME);
+            }
+        }
+        // The system's tar reads the time.
+        let late = 1 << 33;
+        let dir = crate::store::test_dir("dist-pax-time");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("a.tar"), tar(&entries(), late).unwrap()).unwrap();
+        if system(&dir, "tar", &["-xf", "a.tar"]).is_some() {
+            let stamp = fs::metadata(dir.join("demo-1.0.0-x/EMPTY")).unwrap().modified().unwrap();
+            assert_eq!(stamp, std::time::UNIX_EPOCH + std::time::Duration::from_secs(late));
         }
         let _ = fs::remove_dir_all(&dir);
     }
