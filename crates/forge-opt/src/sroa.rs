@@ -2940,6 +2940,64 @@ block0(v0: i64, v1: i64):
     }
 
     #[test]
+    fn expanded_v256_chunks_claim_alignment_only_where_it_holds() {
+        // ss0 is accessed as two `v256`, so the 64-byte operations on it move
+        // as `v256` chunks. A chunk is `aligned` only on a 32-aligned slot at
+        // a multiple of 32: not on the 8-aligned ss1, not at +16 of the
+        // 32-aligned ss2, and not through the plain pointer `p`.
+        let mut module = forge_ir::parse::parse_module(r#"
+func @f(v256, i64) export {
+  ss0 = slot 64 align 32
+  ss1 = slot 64 align 8
+  ss2 = slot 96 align 32
+block0(a: v256, p: i64):
+  p0 = stack_addr ss0
+  p1 = stack_addr ss1
+  p2 = stack_addr ss2
+  n = iconst.i64 64
+  z = iconst.i8 0
+  x = load.v256 notrap readonly p0
+  y = load.v256 notrap readonly p0+32
+  memset p0, z, n
+  memcpy p1, p0, n
+  memcpy p0, p, n
+  k = iconst.i64 16
+  q = iadd p2, k
+  memcpy q, p0, n
+  return
+}
+"#).unwrap();
+        let f = module.bodies[0].as_mut().unwrap();
+        let rpo: Vec<Block> = crate::util::analyses_rpo(f).rpo().to_vec();
+        let an = analyze(f, &rpo, Vec::new());
+        assert!(expand_memops(f, &an));
+        let mut p0 = None;
+        let mut aligned_chunks = 0;
+        let mut chunks = 0;
+        for (_, i) in f.layout_insts() {
+            let (ty, flags, addr, offset) = match *f.inst(i) {
+                InstData::Load { ty, flags, addr, offset } => (ty, flags, addr, offset),
+                InstData::Store { flags, value, addr, offset } => (f.value_type(value), flags, addr, offset),
+                _ => continue,
+            };
+            // The two loads the function starts with give ss0's address.
+            if flags.contains(MemFlags::READONLY) {
+                p0 = Some(addr);
+                continue;
+            }
+            assert_eq!(ty, Type::V256, "{f}");
+            assert!(flags.contains(MemFlags::NOTRAP), "{f}");
+            let on_ss0 = Some(addr) == p0;
+            assert_eq!(flags.contains(MemFlags::ALIGNED), on_ss0, "v256 at {addr}+{offset}:\n{f}");
+            chunks += 1;
+            aligned_chunks += usize::from(on_ss0);
+        }
+        // Two stores for the memset, two loads and two stores per copy; the
+        // memset, the loads of two copies and the stores of one are on ss0.
+        assert_eq!((chunks, aligned_chunks), (14, 8), "{f}");
+    }
+
+    #[test]
     fn removes_unreachable_predecessor_with_slots() {
         let mut module = forge_ir::parse::parse_module(
             r#"
