@@ -96,6 +96,29 @@ pub(crate) fn write(
         }
         let rep = fcanon[k] as usize;
         if rep != k && d.linkage == Linkage::Local {
+            // A reference to a private function must not become a reference
+            // to a global symbol another shared object can interpose at load
+            // time (calls to an exported function go through the PLT). When
+            // the representative is exported, keep a local symbol at the same
+            // address, as the linker's ICF does; otherwise the
+            // representative's symbol is private too and can be reused.
+            if decls.func(funcs[rep].0).linkage == Linkage::Export {
+                let raw_name = crate::parse_symbol_name(&d.name).0;
+                let sym = obj.add_symbol(Symbol {
+                    name: raw_name.as_bytes().to_vec(),
+                    value: 0,
+                    size: 0,
+                    kind: SymbolKind::Text,
+                    scope: SymbolScope::Compilation,
+                    weak: false,
+                    section: SymbolSection::Undefined,
+                    flags: SymbolFlags::None,
+                });
+                syms.funcs[id.index()] = Some(sym);
+                obj.set_symbol_data(sym, func_sec[rep], 0, cf.code.len() as u64);
+                func_sec.push(func_sec[rep]);
+                continue;
+            }
             // Folded: references go to the representative.
             syms.funcs[id.index()] = syms.funcs[funcs[rep].0.index()];
             func_sec.push(func_sec[rep]);
@@ -1187,6 +1210,64 @@ block0(v0: i64):
         // One FDE per emitted function: a CIE, then two FDEs.
         let eh = obj.section_by_name(".eh_frame").unwrap();
         assert_eq!(eh.relocations().count(), 2);
+    }
+
+    /// A local function folded into an exported one keeps its own local
+    /// symbol: references to a private function must not become references to
+    /// a global symbol another shared object can interpose at load time.
+    #[test]
+    fn a_folded_local_function_keeps_a_local_symbol() {
+        let m = forge_ir::parse::parse_module(
+            r#"
+func @exp(i64) -> i64 export {
+block0(v0: i64):
+  return v0
+}
+func @loc(i64) -> i64 local {
+block0(v0: i64):
+  return v0
+}
+func @caller(i64) -> i64 local {
+block0(v0: i64):
+  r = call @loc(v0)
+  return r
+}
+"#,
+        )
+        .unwrap();
+        let d = &m.decls;
+        let func = |n: &str| d.func_by_name(n).unwrap();
+        let leaf = || CompiledFunction {
+            code: code(&[0xD65F_03C0]),
+            relocs: vec![],
+            align: 4,
+            unwind: UnwindInfo::CompactUnwind(0x0200_0000),
+            num_insts: 1,
+            lsda: Vec::new(),
+            lines: Vec::new(),
+            cold: false,
+        };
+        let caller = CompiledFunction {
+            code: code(&[0x9400_0000, 0xD65F_03C0]),
+            relocs: vec![Reloc { offset: 0, kind: K::Arm64Call26, target: RelocTarget::Func(func("loc")), addend: 0 }],
+            align: 4,
+            unwind: UnwindInfo::CompactUnwind(0x0200_0000),
+            num_insts: 2,
+            lsda: Vec::new(),
+            lines: Vec::new(),
+            cold: false,
+        };
+        let funcs = vec![(func("exp"), leaf()), (func("loc"), leaf()), (func("caller"), caller)];
+        let triple = Triple::parse("aarch64-unknown-linux-gnu").unwrap();
+        let bytes = write(&triple, d, &funcs, &ObjectOptions { unwind_info: true, fold_identical: true, ..Default::default() }).unwrap();
+        let obj = ElfFile64::<object::Endianness>::parse(&*bytes).unwrap();
+        let sym = |n: &str| obj.symbols().find(|s| s.name() == Ok(n));
+        let loc = sym("loc").expect("the folded local function keeps a symbol");
+        assert_eq!(loc.scope(), object::SymbolScope::Compilation, "a private function must stay locally bound");
+        let text = obj.section_by_name(".text.caller").unwrap();
+        let (_, r) = text.relocations().next().unwrap();
+        let object::RelocationTarget::Symbol(t) = r.target() else { panic!("{r:?}") };
+        assert_eq!(obj.symbol_by_index(t).unwrap().name(), Ok("loc"));
     }
 
     #[test]
