@@ -149,17 +149,20 @@ impl<'a> StrTab<'a> {
 
 /// Symbols without a size of their own: each extends to the next symbol of
 /// its section, or to the section's end. Aliases (same address) keep one
-/// entry.
-fn sizes_from_addresses(mut syms: Vec<(String, u64, usize)>, section_end: impl Fn(usize) -> Option<u64>) -> Vec<Symbol> {
+/// entry. A symbol outside its section (a Mach-O executable's
+/// `__mh_execute_header` sits at the image base, before `__text`) is not in
+/// it and gets no size.
+fn sizes_from_addresses(mut syms: Vec<(String, u64, usize)>, section_range: impl Fn(usize) -> Option<(u64, u64)>) -> Vec<Symbol> {
     syms.sort_by_key(|s| (s.2, s.1, prefer(&s.0)));
     syms.dedup_by(|b, a| a.2 == b.2 && a.1 == b.1);
+    syms.retain(|s| section_range(s.2).is_some_and(|(start, end)| (start..end).contains(&s.1)));
     let mut out = Vec::with_capacity(syms.len());
     for i in 0..syms.len() {
         let (name, addr, sec) = &syms[i];
         let end = match syms.get(i + 1) {
             Some(next) if next.2 == *sec => next.1,
-            _ => match section_end(*sec) {
-                Some(e) => e,
+            _ => match section_range(*sec) {
+                Some((_, e)) => e,
                 None => continue,
             },
         };
@@ -466,7 +469,7 @@ fn macho(data: &[u8]) -> Result<Binary, String> {
             syms.push((name.into_owned(), value, sect - 1));
         }
     }
-    let symbols = sizes_from_addresses(syms, |s| sect_range.get(s).map(|r| r.1));
+    let symbols = sizes_from_addresses(syms, |s| sect_range.get(s).copied());
     let kind = match filetype {
         1 => "object",
         2 => "executable",
@@ -582,7 +585,7 @@ fn coff(data: &[u8], hdr: u64, image: bool, format: &str) -> Result<Binary, Stri
         arch: coff_machine(machine).map_or_else(|| format!("machine {machine:#x}"), str::to_string),
         file_size: 0,
         sections,
-        symbols: sizes_from_addresses(syms, |s| ends.get(s).copied()),
+        symbols: sizes_from_addresses(syms, |s| ends.get(s).map(|&end| (0, end))),
         note,
     })
 }

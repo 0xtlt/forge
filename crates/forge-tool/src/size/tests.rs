@@ -69,6 +69,60 @@ fn macho_objects() {
     }
 }
 
+/// A Mach-O executable's `__mh_execute_header` is an `N_SECT` symbol of
+/// `__TEXT,__text` whose address is the image base, before the section:
+/// not a function, and with no size to give. Sized from the next symbol's
+/// address, it took the whole gap before the section.
+#[test]
+fn macho_header_symbol_is_not_given_the_space_before_text() {
+    let names = b"\0__mh_execute_header\0_first\0_second\0";
+    let mut f = vec![0u8; 0x220];
+    put32(&mut f, 0, 0xfeed_facf); // MH_MAGIC_64
+    put32(&mut f, 4, 0x0100_0007); // CPU_TYPE_X86_64
+    put32(&mut f, 8, 3);
+    put32(&mut f, 12, 2); // MH_EXECUTE
+    put32(&mut f, 16, 2); // ncmds
+    put32(&mut f, 20, 176); // sizeofcmds
+    // LC_SEGMENT_64 __TEXT, one section: __text at 0x1000, 0x20 bytes.
+    let seg = 0x20;
+    put32(&mut f, seg, 0x19);
+    put32(&mut f, seg + 4, 152);
+    f[seg + 8..seg + 14].copy_from_slice(b"__TEXT");
+    put64(&mut f, seg + 24, 0x1000);
+    put64(&mut f, seg + 32, 0x100);
+    put64(&mut f, seg + 48, 0x120);
+    put32(&mut f, seg + 64, 1); // nsects
+    let sc = seg + 72;
+    f[sc..sc + 6].copy_from_slice(b"__text");
+    f[sc + 16..sc + 22].copy_from_slice(b"__TEXT");
+    put64(&mut f, sc + 32, 0x1000);
+    put64(&mut f, sc + 40, 0x20);
+    put32(&mut f, sc + 48, 0x200);
+    put32(&mut f, sc + 64, 0x8000_0400); // S_ATTR_PURE_INSTRUCTIONS
+    // LC_SYMTAB: three nlist64 entries, then their string table.
+    let st = seg + 152;
+    put32(&mut f, st, 2);
+    put32(&mut f, st + 4, 24);
+    put32(&mut f, st + 8, 0xd0); // symoff
+    put32(&mut f, st + 12, 3); // nsyms
+    put32(&mut f, st + 16, 0x100); // stroff
+    put32(&mut f, st + 20, names.len() as u32);
+    let nlist = |f: &mut [u8], i: usize, strx: u32, value: u64| {
+        let o = 0xd0 + i * 16;
+        put32(f, o, strx);
+        f[o + 4] = 0x0f; // N_SECT | N_EXT
+        f[o + 5] = 1; // __text
+        put64(f, o + 8, value);
+    };
+    nlist(&mut f, 0, 1, 0); // the image base, before __text
+    nlist(&mut f, 1, 21, 0x1000);
+    nlist(&mut f, 2, 28, 0x1010);
+    f[0x100..0x100 + names.len()].copy_from_slice(names);
+    let bin = parse(&f).unwrap();
+    let syms: Vec<(&str, u64)> = bin.symbols.iter().map(|s| (s.name.as_str(), s.size)).collect();
+    assert_eq!(syms, [("_first", 0x10), ("_second", 0x10)]);
+}
+
 #[test]
 fn coff_objects() {
     let triple = forge::Triple::parse("x86_64-pc-windows-msvc").unwrap();
