@@ -2441,8 +2441,10 @@ fn exdev_note(text: &str) -> Option<String> {
 
 /// Once per build: the scheduler held compilations back for memory (its
 /// `memwait` lines), why, and how to turn that off. Silent parallelism
-/// drops read as a slow machine.
+/// drops read as a slow machine. Sizes are in GiB, the unit of
+/// `FORGE_MAX_MEMORY` (`8G` is 8 GiB).
 fn memory_note(text: &str) -> Option<String> {
+    use crate::size::human;
     let (mut units, mut ms, mut low, mut budget) = (0u64, 0u64, None::<u64>, None::<u64>);
     for line in text.lines() {
         let mut fields = line.split('\t');
@@ -2461,7 +2463,12 @@ fn memory_note(text: &str) -> Option<String> {
     }
     let secs = ms as f64 / 1000.0;
     match (low, budget) {
-        (Some(available), _) => Some(format!(
+        (Some(available), Some(budget)) => Some(format!(
+            "forge: note: memory ran low ({} available) and the scheduler's memory budget ({}) was full, so fewer rustc ran at once: {units} waited {secs:.1} s in all. FORGE_MAX_MEMORY sets the budget, FORGE_SCHEDULER_MEM=0 turns the memory limit off",
+            human(available),
+            human(budget)
+        )),
+        (Some(available), None) => Some(format!(
             "forge: note: memory ran low ({} available), so fewer rustc ran at once: {units} waited {secs:.1} s for it in all. FORGE_SCHEDULER_MEM=0 turns the memory limit off",
             human(available)
         )),
@@ -7901,21 +7908,31 @@ mod tests {
     fn memory_note_says_once_why_rustc_waited_and_how_to_turn_it_off() {
         assert_eq!(memory_note(""), None);
         assert_eq!(memory_note("hit\tfoo\t1024\t10\tcloned\nmemwait\tbad\tx\t1\tlow\nmemwait\tshort\t1\t2\n"), None);
-        let log = "memwait\ta\t3000000000\t1500\tlow\nmiss\tb\t0\t5\tstored\nmemwait\tc\t2000000000\t2500\tlow\nmemwait\td\t40000000000\t1000\tbudget\n";
+        let log = "memwait\ta\t3221225472\t1500\tlow\nmiss\tb\t0\t5\tstored\nmemwait\tc\t2147483648\t2500\tlow\n";
         assert_eq!(
             memory_note(log).as_deref(),
             Some(
-                "forge: note: memory ran low (2.00 GB available), so fewer rustc ran at once: 3 waited 5.0 s for it in all. FORGE_SCHEDULER_MEM=0 turns the memory limit off"
+                "forge: note: memory ran low (2.0 GiB available), so fewer rustc ran at once: 2 waited 4.0 s for it in all. FORGE_SCHEDULER_MEM=0 turns the memory limit off"
             )
         );
+        // `FORGE_MAX_MEMORY=8G` reads back as 8 GiB.
+        let budget = "memwait\td\t8589934592\t1300\tbudget\n";
         assert_eq!(
-            memory_note("memwait\td\t40000000000\t1300\tbudget\n").as_deref(),
+            memory_note(budget).as_deref(),
             Some(
-                "forge: note: 1 rustc waited 1.3 s in all to fit the scheduler's memory budget (40.00 GB). FORGE_MAX_MEMORY sets it, FORGE_SCHEDULER_MEM=0 turns the limit off"
+                "forge: note: 1 rustc waited 1.3 s in all to fit the scheduler's memory budget (8.0 GiB). FORGE_MAX_MEMORY sets it, FORGE_SCHEDULER_MEM=0 turns the limit off"
+            )
+        );
+        // Both: the note names both limits.
+        let log = format!("{log}{budget}");
+        assert_eq!(
+            memory_note(&log).as_deref(),
+            Some(
+                "forge: note: memory ran low (2.0 GiB available) and the scheduler's memory budget (8.0 GiB) was full, so fewer rustc ran at once: 3 waited 5.3 s in all. FORGE_MAX_MEMORY sets the budget, FORGE_SCHEDULER_MEM=0 turns the memory limit off"
             )
         );
         // The store's summary does not count them.
-        assert!(summarize(log).is_some_and(|s| s.contains("1 compiled")), "{:?}", summarize(log));
+        assert!(summarize(&log).is_some_and(|s| s.contains("1 compiled")), "{:?}", summarize(&log));
     }
 
     #[test]

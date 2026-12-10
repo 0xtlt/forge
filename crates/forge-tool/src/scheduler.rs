@@ -1289,8 +1289,7 @@ mod mem {
                 && try_lock_with_timeout(&lock, self.drop_lock_timeout).unwrap_or(false)
             {
                 let active_dir = self.root.join("mem-active");
-                let mut entries = load_live_reservations(&self.root, &active_dir, Some(&self.token));
-                entries.retain(|e| e.token != self.token);
+                let (entries, _) = load_live_reservations(&self.root, &active_dir, Some(&self.token), false);
                 let _ = save_reservations(&self.root, &entries);
                 let _ = fs::remove_file(&self.marker_path);
                 let _ = lock.unlock();
@@ -1340,35 +1339,44 @@ mod mem {
         }
     }
 
-    fn load_live_reservations(root: &Path, active_dir: &Path, skip_token: Option<&str>) -> Vec<ActiveEntry> {
-        let mut live = Vec::new();
+    /// The entries of `mem-state.tsv` whose job still holds its marker, in
+    /// order, and whether any line was left out. Every running entry is
+    /// checked, but without `every_claim` only the claims up to the first
+    /// live one: only that one counts ([`try_reserve_as`]), and the next is
+    /// checked once it comes first. A look at memory then costs the running
+    /// jobs, not every job that waits, under `mem.lock`.
+    fn load_live_reservations(root: &Path, active_dir: &Path, skip_token: Option<&str>, every_claim: bool) -> (Vec<ActiveEntry>, bool) {
+        let (mut live, mut left_out) = (Vec::new(), false);
         let Ok(mut file) = File::open(root.join("mem-state.tsv")) else {
-            return live;
+            return (live, left_out);
         };
         let mut text = String::new();
         if file.read_to_string(&mut text).is_err() {
-            return live;
+            return (live, left_out);
         }
+        let mut first_claim = false;
         for line in text.lines() {
             let mut fields = line.split('\t');
             let (Some(token), Some(pid), Some(est_rss), Some(heavy)) =
                 (fields.next(), fields.next(), fields.next(), fields.next())
             else {
+                left_out = true;
                 continue;
             };
-            if skip_token == Some(token) {
-                continue;
-            }
-            let (Ok(pid), Ok(est_rss)) = (pid.parse::<u32>(), est_rss.parse::<u64>()) else {
+            let (false, Ok(pid), Ok(est_rss)) = (skip_token == Some(token), pid.parse::<u32>(), est_rss.parse::<u64>()) else {
+                left_out = true;
                 continue;
             };
             let heavy = heavy == "1";
             let claim = fields.next() == Some("claim");
-            if marker_is_alive(&active_dir.join(token)) {
+            if (claim && first_claim && !every_claim) || marker_is_alive(&active_dir.join(token)) {
+                first_claim |= claim;
                 live.push(ActiveEntry { token: token.to_owned(), pid, est_rss, heavy, claim });
+            } else {
+                left_out = true;
             }
         }
-        live
+        (live, left_out)
     }
 
     fn save_reservations(root: &Path, entries: &[ActiveEntry]) -> io::Result<()> {
@@ -1402,7 +1410,7 @@ mod mem {
             let path = entry.path();
             let _ = marker_is_alive(&path);
         }
-        let live = load_live_reservations(root, &active_dir, None);
+        let (live, _) = load_live_reservations(root, &active_dir, None, true);
         let _ = save_reservations(root, &live);
         let _ = lock.unlock();
     }
@@ -1431,7 +1439,8 @@ mod mem {
     /// The oldest claim goes first: the other jobs count it as running, so
     /// that they are only admitted alongside it, and they do not have the
     /// forward-progress guarantee while it waits. (Entries keep their
-    /// order: the first claim is the oldest.)
+    /// order: the first claim is the oldest, and the claims after the
+    /// caller's own entry are younger than it.)
     pub(super) fn try_reserve_as(
         root: &Path,
         source: &PolicySource,
@@ -1455,11 +1464,16 @@ mod mem {
             return Ok(ReserveOutcome::AdmitBypass);
         }
         let result = (|| {
-            let mut live = load_live_reservations(root, &active_dir, None);
+            let (mut live, mut changed) = load_live_reservations(root, &active_dir, None, false);
             let own = claim.as_ref().map(|c| c.token.as_str());
-            let first = live.iter().find(|e| e.claim).filter(|e| Some(e.token.as_str()) != own);
+            let ahead = live.iter().position(|e| Some(e.token.as_str()) == own).unwrap_or(live.len());
+            let first = live[..ahead].iter().find(|e| e.claim);
+            // Never its own entry, even read as running: an older forge
+            // writes four fields a line and drops `claim`, and a claimant
+            // that counted itself would wait for itself.
+            let running = live.iter().filter(|e| !e.claim && Some(e.token.as_str()) != own);
             let (mut active_jobs, mut reserved_rss, mut active_heavy) = (0, 0u64, 0);
-            for e in live.iter().filter(|e| !e.claim).chain(first) {
+            for e in running.chain(first) {
                 active_jobs += 1;
                 reserved_rss = reserved_rss.saturating_add(e.est_rss);
                 active_heavy += usize::from(e.heavy);
@@ -1468,8 +1482,13 @@ mod mem {
             if let Some(why) = policy.refusal(active_jobs, reserved_rss, active_heavy, est_rss, live_available) {
                 if starving && claim.is_none() {
                     *claim = register(root, &active_dir, &mut live, est_rss, heavy, true, drop_timeout).ok();
+                    changed |= claim.is_some();
                 }
-                let _ = save_reservations(root, &live);
+                // The jobs that wait look every `POLL`: a table they read
+                // as it is is not written again.
+                if changed {
+                    let _ = save_reservations(root, &live);
+                }
                 return Ok(ReserveOutcome::Denied(why));
             }
             let reservation = match claim.take() {
@@ -2798,7 +2817,8 @@ Cached:          8000000 kB
             drop((p1, m1));
             let (p2, m2, held) = waiter.join().unwrap();
             let held = held.expect("memory held the job back");
-            assert!(held.waited >= Duration::from_millis(200), "{held:?}");
+            // It slept at least once between its first look and the last.
+            assert!(held.waited >= WAIT.0, "{held:?}");
             assert_eq!(held.why, mem::Refusal::Budget(1024 << 20));
             drop((p2, m2));
         });
@@ -2854,6 +2874,127 @@ Cached:          8000000 kB
         assert_eq!(claims(), 0);
         drop((tiny, second_res));
         assert_eq!(fs::read_to_string(dir.join("mem-state.tsv")).unwrap(), "");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_claim_an_older_forge_rewrote_as_running_does_not_wait_for_itself() {
+        use mem::ReserveOutcome::{Denied, Reserved};
+        let dir = crate::store::test_dir("scheduler-mem-old-claim");
+        fs::create_dir_all(&dir).unwrap();
+        let state = dir.join("mem-state.tsv");
+        let policy = mem::MemoryPolicy { budget_bytes: 1000 << 20, headroom_bytes: 0 };
+        let src = mem::PolicySource::Fixed { policy, live_available: u64::MAX };
+        let t = Duration::from_millis(500);
+        let reserve = |claim: &mut Option<MemoryReservation>| mem::try_reserve_as(&dir, &src, 600 << 20, claim, true, t, t).unwrap();
+        let admitted = |outcome: mem::ReserveOutcome| match outcome {
+            Reserved(r) => r,
+            other => panic!("expected a reservation, got {other:?}"),
+        };
+        // Two 600 MiB jobs never fit in 1000 MiB together.
+        let running = admitted(reserve(&mut None));
+        let mut older = None;
+        assert!(matches!(reserve(&mut older), Denied(_)) && older.is_some());
+        // An older forge writes four fields a line: the claim reads as a running job.
+        let text = fs::read_to_string(&state).unwrap();
+        assert_eq!(text.matches("\tclaim").count(), 1, "{text}");
+        fs::write(&state, text.replace("\tclaim", "")).unwrap();
+        // A younger claim, which waits behind it.
+        let mut younger = None;
+        assert!(matches!(reserve(&mut younger), Denied(_)) && younger.is_some());
+        assert!(matches!(reserve(&mut older), Denied(_)), "the running job still runs");
+        drop(running);
+        // Neither its own entry nor the younger claim holds the older one back...
+        let older_res = admitted(reserve(&mut older));
+        assert!(older.is_none());
+        // ...and the younger one goes once it ends.
+        assert!(matches!(reserve(&mut younger), Denied(_)));
+        drop(older_res);
+        let younger_res = admitted(reserve(&mut younger));
+        drop(younger_res);
+        assert_eq!(fs::read_to_string(&state).unwrap(), "");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_job_memory_holds_back_rewrites_nothing_and_checks_only_the_first_claim() {
+        use mem::ReserveOutcome::{Denied, Reserved};
+        let dir = crate::store::test_dir("scheduler-mem-quiet-wait");
+        fs::create_dir_all(&dir).unwrap();
+        let (state, active_dir) = (dir.join("mem-state.tsv"), dir.join("mem-active"));
+        let policy = mem::MemoryPolicy { budget_bytes: 1000 << 20, headroom_bytes: 0 };
+        let src = mem::PolicySource::Fixed { policy, live_available: u64::MAX };
+        let t = Duration::from_millis(500);
+        let reserve = |claim: &mut Option<MemoryReservation>, starving| mem::try_reserve_as(&dir, &src, 600 << 20, claim, starving, t, t).unwrap();
+        let admitted = |outcome: mem::ReserveOutcome| match outcome {
+            Reserved(r) => r,
+            other => panic!("expected a reservation, got {other:?}"),
+        };
+        let running = admitted(reserve(&mut None, false));
+        let mut first = None;
+        assert!(matches!(reserve(&mut first, true), Denied(_)) && first.is_some());
+        // A claim behind it whose job was killed: its marker is not locked.
+        let dead = "999999-0";
+        fs::write(active_dir.join(dead), b"").unwrap();
+        let mut f = File::options().append(true).open(&state).unwrap();
+        writeln!(f, "{dead}\t999999\t{}\t0\tclaim", 600u64 << 20).unwrap();
+        let long_ago = UNIX_EPOCH + Duration::from_secs(1 << 30);
+        f.set_modified(long_ago).unwrap();
+        drop(f);
+        // The jobs that wait leave the table as it is, and do not look at
+        // the claims behind the first.
+        for _ in 0..3 {
+            assert!(matches!(reserve(&mut None, false), Denied(_)));
+            assert!(matches!(reserve(&mut first, true), Denied(_)));
+        }
+        assert_eq!(fs::metadata(&state).unwrap().modified().unwrap(), long_ago, "a denial rewrote mem-state.tsv");
+        assert!(active_dir.join(dead).exists());
+        // Once the dead claim comes first, the next look removes it.
+        drop(running);
+        let first_res = admitted(reserve(&mut first, true));
+        assert!(fs::read_to_string(&state).unwrap().contains(dead));
+        assert!(matches!(reserve(&mut None, false), Denied(_)));
+        assert!(!fs::read_to_string(&state).unwrap().contains(dead));
+        assert!(!active_dir.join(dead).exists());
+        drop(first_res);
+        assert_eq!(fs::read_to_string(&state).unwrap(), "");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn many_jobs_memory_holds_back_neither_bypass_the_gate_nor_stall() {
+        let dir = crate::store::test_dir("scheduler-mem-many-waiters");
+        let build = Build::start(&dir, 8, 8).unwrap();
+        // Four of these 250 MiB jobs fit in the budget at once, and 48 want
+        // to run: most of them wait past `STARVING` and claim their place.
+        let (jobs, fit, run) = (48, 4, Duration::from_millis(400));
+        let policy = mem::MemoryPolicy { budget_bytes: 1000 << 20, headroom_bytes: 0 };
+        let src = mem::PolicySource::Fixed { policy, live_available: u64::MAX };
+        let (active, peak, bypassed) = (AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(0));
+        let started = Instant::now();
+        std::thread::scope(|s| {
+            for _ in 0..jobs {
+                s.spawn(|| {
+                    let (permit, reservation, _) = build.scheduler().acquire_with_memory_policy(250 << 20, Some(src)).unwrap();
+                    // No reservation: `mem.lock` timed out and the job went
+                    // ahead without the gate.
+                    if reservation.is_none() {
+                        bypassed.fetch_add(1, Ordering::SeqCst);
+                    }
+                    peak.fetch_max(active.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+                    std::thread::sleep(run);
+                    active.fetch_sub(1, Ordering::SeqCst);
+                    drop((permit, reservation));
+                });
+            }
+        });
+        let took = started.elapsed();
+        assert_eq!(bypassed.into_inner(), 0, "jobs went past the memory gate");
+        assert!(peak.into_inner() <= fit);
+        // 12 rounds of 400 ms: 4.8 s if every job ran as soon as memory let it.
+        assert!(took < Duration::from_secs(20), "{jobs} jobs took {took:?}");
+        assert_eq!(fs::read_to_string(dir.join("mem-state.tsv")).unwrap(), "");
+        drop(build);
         fs::remove_dir_all(dir).unwrap();
     }
 
