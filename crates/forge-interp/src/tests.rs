@@ -211,3 +211,37 @@ block0(tag: i32):
     assert_eq!(run(&text, "sum", &[Val::i32(42), Val::i32(7), Val::i64(11)]).unwrap(), vec![Val::i64(18)]);
     assert!(verify_module(&parse_module(&src.replace("i32, ...", "i32")).unwrap()).is_err());
 }
+
+#[test]
+fn byval_argument_of_an_import_is_a_copy() {
+    // `byval` is "the address of a private copy" (see `ArgPurpose`): a host
+    // that writes through it must not change the caller's object, exactly
+    // as a defined callee only modifies the copy `run` makes.
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    let src = r#"
+decl @mutate(i64 byval 16 8) import
+data @g local data align 8 = "\01\00\00\00\00\00\00\00\02\00\00\00\00\00\00\00"
+func @main() -> i64 export {
+block0:
+  v0 = symbol_addr @g
+  call @mutate(v0)
+  v1 = load.i64 v0
+  return v1
+}
+"#;
+    let m = parse_module(src).unwrap();
+    verify_module(&m).unwrap();
+    let mut it = Interpreter::new(&m);
+    let seen = Rc::new(RefCell::new(Vec::new()));
+    let seen_in = Rc::clone(&seen);
+    it.register_host("mutate", move |mem, args| {
+        let p = args[0].bits as u64;
+        assert_eq!(p % 8, 0, "the copy is aligned like the parameter");
+        seen_in.borrow_mut().extend_from_slice(mem.slice(p, 16)?);
+        mem.write_uint(p, 8, 0xdead_beef)?;
+        Ok(vec![])
+    });
+    assert_eq!(it.call("main", &[]).unwrap(), vec![Val::i64(1)]);
+    assert_eq!(*seen.borrow(), [1, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0]);
+}

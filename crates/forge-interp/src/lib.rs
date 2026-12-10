@@ -434,9 +434,36 @@ impl<'m> Interpreter<'m> {
         }
     }
 
+    /// Calls a host function. A `byval` argument is the address of a private
+    /// copy (see [`ArgPurpose::ByVal`]): the copy lives in the stack region
+    /// for the duration of the call, so a host writing through it does not
+    /// change the caller's object, as with a defined callee (`run` copies
+    /// there too).
     fn call_host(&mut self, id: FuncId, args: &[Val]) -> Result<Vec<Val>, Trap> {
+        let frame_base = self.mem.stack.len();
+        let r = self.call_host_args(id, args);
+        self.mem.stack.truncate(frame_base);
+        r
+    }
+
+    fn call_host_args(&mut self, id: FuncId, args: &[Val]) -> Result<Vec<Val>, Trap> {
         let decl = &self.module.decls.funcs[id.index()];
         let name = decl.name.as_str();
+        let orig = args;
+        let mut copies: Option<Vec<Val>> = None;
+        for (i, p) in decl.sig.params.iter().enumerate() {
+            if let ArgPurpose::ByVal { size, align } = p.purpose
+                && let Some(arg) = args.get(i)
+            {
+                let at = align_up(self.mem.stack.len(), align as usize);
+                let end = at.checked_add(size as usize).filter(|&end| end <= MAX_STACK).ok_or(Trap::StackOverflow)?;
+                let bytes = self.mem.slice(arg.bits as u64, u64::from(size))?.to_vec();
+                self.mem.stack.resize(end, 0);
+                self.mem.stack[at..end].copy_from_slice(&bytes);
+                copies.get_or_insert_with(|| args.to_vec())[i] = Val::new(p.ty, (STACK_BASE + at as u64) as u128);
+            }
+        }
+        let args = copies.as_deref().unwrap_or(args);
         if let Some(h) = self.hosts.get_mut(name) {
             return h(&mut self.mem, args);
         }
@@ -490,7 +517,7 @@ impl<'m> Interpreter<'m> {
             _ => {}
         }
         // Unknown import: log it and return deterministic values.
-        self.log.push(LogEntry { name: name.into(), args: args.to_vec(), mem: vec![] });
+        self.log.push(LogEntry { name: name.into(), args: orig.to_vec(), mem: vec![] });
         let mut out = Vec::new();
         for r in &decl.sig.returns {
             self.import_counter += 1;
