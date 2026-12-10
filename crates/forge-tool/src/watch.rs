@@ -192,8 +192,17 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
         let mut value = || match attached.clone() {
             Some(value) => Ok(value),
             None => {
-                i += 1;
-                args.get(i - 1).cloned().ok_or_else(|| format!("{flag} needs a value"))
+                // A following option is not a value: `-w --once` names no root
+                // and must not turn --once off. The attached form
+                // (`-w=--once`, `-w--once`) still names one that starts with `-`.
+                match args.get(i) {
+                    Some(next) if !next.starts_with('-') || next.as_str() == "-" => {
+                        i += 1;
+                        Ok(next.clone())
+                    }
+                    Some(next) => Err(format!("{flag} needs a value: `{next}` is an option")),
+                    None => Err(format!("{flag} needs a value")),
+                }
             }
         };
         match flag {
@@ -1528,6 +1537,28 @@ mod tests {
             assert!(parse(&args(bad)).is_err(), "{bad:?}");
         }
         assert!(options(&["--help"]).help);
+    }
+
+    #[test]
+    fn an_option_is_not_a_value() {
+        // `-i --once` must not ignore `--once` and leave --once off.
+        for bad in [
+            &["-x", "--once"][..],
+            &["-s", "--once"],
+            &["-w", "--once"],
+            &["-i", "--once"],
+            &["--debounce-ms", "--once"],
+        ] {
+            assert!(parse(&args(bad)).is_err(), "{bad:?}");
+        }
+        // The attached form still names a value that starts with `-`.
+        let o = options(&["--exec=--once", "--shell=--once", "--watch=--once", "--ignore=--once"]);
+        assert_eq!(o.steps, [forge(&["--once"]), Step::Shell("--once".into())]);
+        assert_eq!(o.roots, [PathBuf::from("--once")]);
+        assert_eq!(o.ignores, ["--once"]);
+        let o = options(&["-w--once", "-i--once"]);
+        assert_eq!(o.roots, [PathBuf::from("--once")]);
+        assert_eq!(o.ignores, ["--once"]);
     }
 
     #[test]
