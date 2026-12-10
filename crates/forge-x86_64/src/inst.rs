@@ -763,6 +763,10 @@ pub enum MInst {
     /// Destructive scalar SSE op with a literal-pool memory operand:
     /// `rd = op(rn, [rip + disp32])` (`size` is 4 for f32 or 8 for f64).
     VAluPool { op: SseOp, rd: Reg, rn: Reg, bits: u64, size: u8 },
+    /// Packed SSE op with a 16-byte literal-pool memory operand:
+    /// `rd = op(rn, [rip + disp32])`. `wide` is the VEX.256 form, whose
+    /// 32-byte literal holds `bits` in both 128-bit halves.
+    VAluPoolV { op: SseOp, rd: Reg, rn: Reg, bits: [u64; 2], wide: bool },
     /// Non-destructive: rd = op(rn).
     VUn { op: SseOp, rd: Reg, rn: Reg },
     /// Non-destructive with immediate: rd = op(rn, imm) (`pshufd`, `roundsd`).
@@ -945,6 +949,7 @@ impl MInst {
             | MInst::VexShiftImm256 { rd, rn, .. }
             | MInst::VexMovmsk256 { rd, rn, .. }
             | MInst::VAluPool { rd, rn, .. }
+            | MInst::VAluPoolV { rd, rn, .. }
             | MInst::VUn { rd, rn, .. }
             | MInst::VUnImm { rd, rn, .. }
             | MInst::VShiftImm { rd, rn, .. }
@@ -1122,6 +1127,7 @@ impl MInst {
                 | MInst::Sha256Rnds2 { .. }
                 | MInst::VAluMem { .. }
                 | MInst::VAluPool { .. }
+                | MInst::VAluPoolV { wide: false, .. }
                 | MInst::VShiftImm { .. }
                 | MInst::VInsr { .. }
                 | MInst::FNegAbs { .. }
