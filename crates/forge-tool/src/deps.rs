@@ -294,7 +294,6 @@ fn load_workspace(manifest: &Path, with_members: bool) -> Result<Workspace, Stri
     if !with_members {
         return Ok(w);
     }
-    let exclude: Vec<PathBuf> = string_list(ws.get("exclude")).iter().flat_map(|p| glob(root, p)).collect();
     let mut members = Vec::new();
     if doc.get("package").is_some() {
         members.push(manifest.to_path_buf());
@@ -302,7 +301,7 @@ fn load_workspace(manifest: &Path, with_members: bool) -> Result<Workspace, Stri
     for pattern in string_list(ws.get("members")) {
         for dir in glob(root, &pattern) {
             let m = dir.join("Cargo.toml");
-            if m.is_file() && !exclude.contains(&dir) && !members.contains(&m) {
+            if m.is_file() && !is_excluded(root, ws, &m) && !members.contains(&m) {
                 members.push(m);
             }
         }
@@ -315,8 +314,6 @@ fn load_workspace(manifest: &Path, with_members: bool) -> Result<Workspace, Stri
 /// Follow path dependencies not already listed in `members`. An inherited
 /// path is relative to the workspace root, not to the member using it.
 fn add_path_members(members: &mut Vec<PathBuf>, root: &Path, ws: &toml_edit::Item) {
-    // Cargo compares path dependencies against literal exclude paths.
-    let excluded: Vec<_> = string_list(ws.get("exclude")).iter().map(|p| workspace_path(root, Path::new(p))).collect();
     let mut seen: HashSet<_> = members.iter().filter_map(|m| m.canonicalize().ok()).collect();
     let mut next = 0;
     while next < members.len() {
@@ -336,7 +333,7 @@ fn add_path_members(members: &mut Vec<PathBuf>, root: &Path, ws: &toml_edit::Ite
                 let Some(path) = spec.get("path").and_then(|v| v.as_str()) else { continue };
                 let m = workspace_path(base, Path::new(path)).join("Cargo.toml");
                 let Ok(id) = m.canonicalize() else { continue };
-                if seen.contains(&id) || excluded.iter().any(|d| m.starts_with(d)) {
+                if seen.contains(&id) || is_excluded(root, ws, &m) {
                     continue;
                 }
                 if !m.starts_with(root) {
@@ -351,6 +348,14 @@ fn add_path_members(members: &mut Vec<PathBuf>, root: &Path, ws: &toml_edit::Ite
             }
         }
     }
+}
+
+/// Cargo's `WorkspaceRootConfig::is_excluded`: the manifest is under an
+/// `exclude` entry, and not under a `members` entry either. Both lists are
+/// literal path prefixes to Cargo; a glob in either is not expanded here.
+fn is_excluded(root: &Path, ws: &toml_edit::Item, manifest: &Path) -> bool {
+    let under = |key: &str| string_list(ws.get(key)).iter().any(|p| manifest.starts_with(workspace_path(root, Path::new(p))));
+    under("exclude") && !under("members")
 }
 
 fn workspace_path(base: &Path, path: &Path) -> PathBuf {
@@ -1785,5 +1790,31 @@ serde = { workspace = true }
             std::os::unix::fs::symlink(dir.path().join("tools/x"), dir.path().join("crates/linked")).unwrap();
             assert_eq!(rel(glob(dir.path(), "crates/*")), ["crates/a", "crates/b", "crates/bb", "crates/linked"]);
         }
+    }
+    #[test]
+    fn excludes_are_literal_paths_like_cargo() {
+        let dir = crate::private_tmp::PrivateDir::new("exclude-test").unwrap();
+        let root = dir.path();
+        let write = |rel: &str, text: &str| {
+            let p = root.join(rel);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(p, text).unwrap();
+        };
+        for name in ["a", "b", "bb"] {
+            write(&format!("crates/{name}/Cargo.toml"), &format!("[package]\nname = \"p-{name}\"\nversion = \"0.1.0\"\n"));
+        }
+        let members = |ws: &Workspace| ws.members.iter().map(|m| m.parent().unwrap().file_name().unwrap().to_string_lossy().into_owned()).collect::<Vec<_>>();
+        // Cargo does not expand a glob in `exclude`: "crates/b*" excludes nothing.
+        write("Cargo.toml", "[workspace]\nmembers = [\"crates/*\"]\nexclude = [\"crates/b*\"]\n");
+        assert_eq!(members(&load_workspace(&root.join("Cargo.toml"), true).unwrap()), ["a", "b", "bb"]);
+        // An excluded parent directory excludes every glob member below it.
+        write("Cargo.toml", "[workspace]\nmembers = [\"crates/*\"]\nexclude = [\"crates\"]\n");
+        assert!(load_workspace(&root.join("Cargo.toml"), true).unwrap().members.is_empty());
+        // An exact path excludes one member.
+        write("Cargo.toml", "[workspace]\nmembers = [\"crates/*\"]\nexclude = [\"crates/b\"]\n");
+        assert_eq!(members(&load_workspace(&root.join("Cargo.toml"), true).unwrap()), ["a", "bb"]);
+        // A member named by hand stays, as Cargo keeps it.
+        write("Cargo.toml", "[workspace]\nmembers = [\"crates/a\"]\nexclude = [\"crates\"]\n");
+        assert_eq!(members(&load_workspace(&root.join("Cargo.toml"), true).unwrap()), ["a"]);
     }
 }
