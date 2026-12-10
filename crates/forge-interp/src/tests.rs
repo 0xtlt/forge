@@ -77,6 +77,42 @@ fn oversized_allocation_returns_a_trap() {
 }
 
 #[test]
+fn effective_addr_wraps_at_the_pointer_width() {
+    // A ptr32 pointer is an i32: base + offset wraps there. 0xffff_fff8 + 8
+    // is 0, not the 64-bit 0x1_0000_0000 that leaves the 32-bit address
+    // space.
+    let (base, off) = (0xffff_fff8u64, 8i32);
+    assert_eq!(effective_addr(base, off, true), 0);
+    assert_eq!(effective_addr(base, off, false), 0x1_0000_0000);
+    // Ordinary addresses agree.
+    assert_eq!(effective_addr(0x1000_0010, 0x20, true), 0x1000_0030);
+    assert_eq!(effective_addr(0x1000_0010, 0x20, false), 0x1000_0030);
+    // In 64 bits the offset is sign-extended.
+    assert_eq!(effective_addr(0x1_0000_0010, -0x10, false), 0x1_0000_0000);
+}
+
+#[test]
+fn a_ptr32_load_offset_wraps_in_32_bits() {
+    // `-16 + 16` is 0 as an i32, which no region holds, so the load traps at
+    // 0. Adding the base and offset in 64-bit arithmetic instead gives
+    // 0x1_0000_0000, which lands at offset 0 of the data region (or past the
+    // 32-bit region layout), and the load wrongly succeeds.
+    let src = r#"
+ptr32
+func @main(i32) -> i32 export {
+block0(v0: i32):
+  v1 = load.i32 notrap v0+16
+  return v1
+}
+"#;
+    let m = parse_module(src).unwrap();
+    verify_module(&m).unwrap();
+    let mut it = Interpreter::new(&m);
+    let err = it.call("main", &[Val::i32(-16)]).unwrap_err();
+    assert_eq!(err, Trap::OutOfBounds { addr: 0, size: 4 }, "the wrapped address is 0");
+}
+
+#[test]
 fn semantics_edge_cases() {
     use eval::*;
     use forge_ir::{BinaryOp::*, Type::*, UnaryOp::*};

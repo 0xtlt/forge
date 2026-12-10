@@ -341,6 +341,22 @@ fn align_up(x: usize, a: usize) -> usize {
     x.div_ceil(a) * a
 }
 
+/// The address of an access at `base + offset`.
+///
+/// `base` is a pointer value, already masked to the pointer width (a
+/// `ptr32` pointer is an `i32`), and the IR offset wraps in that width:
+/// `i32` arithmetic for `ptr32`, 64-bit otherwise. Adding a sign-extended
+/// offset to the zero-extended base in 64-bit arithmetic instead would
+/// leave the address space on a carry, where the wrapped address names a
+/// different region.
+fn effective_addr(base: u64, offset: i32, ptr_32: bool) -> u64 {
+    if ptr_32 {
+        u64::from((base as u32).wrapping_add(offset as u32))
+    } else {
+        base.wrapping_add(offset as i64 as u64)
+    }
+}
+
 impl<'m> Interpreter<'m> {
     pub fn new(module: &'m Module) -> Self {
         let mut mem = Memory::default();
@@ -608,8 +624,9 @@ impl<'m> Interpreter<'m> {
                         regs[r.index()] = [v.bits, v.hi];
                     }};
                 }
+                let ptr_32 = f.ptr_32;
                 let addr_of = |regs: &[[u128; 2]], a: Value, off: i32| -> u64 {
-                    (regs[f.resolve(a).index()][0] as u64).wrapping_add(off as i64 as u64)
+                    effective_addr(regs[f.resolve(a).index()][0] as u64, off, ptr_32)
                 };
                 match *f.inst(inst) {
                     ref d @ (InstData::Iconst { .. } | InstData::Fconst { .. } | InstData::Vconst { .. }) => {
