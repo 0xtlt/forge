@@ -2181,6 +2181,22 @@ fn simplify_binary(c: &mut Cx, _inst: Inst, op: BinaryOp, [a, b]: [Value; 2]) ->
         }
     }
     match (op, da, db) {
+        // Two addresses in one stack slot, or off one symbol, are apart by
+        // the difference of their offsets wherever the slot or the symbol
+        // is (the length of `slice::IterMut` over a local array, which
+        // `rewalk` leaves as `end - start`).
+        (Isub, Some(InstData::StackAddr { slot: s1, offset: o1 }), Some(InstData::StackAddr { slot: s2, offset: o2 }))
+            if s1 == s2 =>
+        {
+            let d = i64::from(o1) - i64::from(o2);
+            return c.konst(ty, mask(ty, d as u128)).map_or(Act::Keep, Act::Replace);
+        }
+        (Isub, Some(InstData::SymbolAddr { sym: s1, offset: o1 }), Some(InstData::SymbolAddr { sym: s2, offset: o2 }))
+            if s1 == s2 =>
+        {
+            let d = i64::from(o1) - i64::from(o2);
+            return c.konst(ty, mask(ty, d as u128)).map_or(Act::Keep, Act::Replace);
+        }
         (Iadd, _, Some(InstData::Unary { op: UnaryOp::Ineg, arg: y, .. })) => {
             return Act::Rewrite(InstData::Binary { op: Isub, args: [a, y] });
         }
@@ -4124,6 +4140,75 @@ mod tests {
             assert_eq!(original, optimized, "{args:?}\n{src}\n{ir}");
         }
         ir
+    }
+
+    #[test]
+    fn addresses_in_one_slot_or_symbol_are_a_constant_apart() {
+        // The length of `slice::IterMut` over a local array: `end - start`.
+        let ir = check(
+            "func @f(i64) -> i64 export {
+  ss0 = slot 72 align 8
+block0(x: i64):
+  a = stack_addr ss0
+  b = stack_addr ss0+64
+  d = isub b, a
+  e = isub a, b
+  t = iadd d, d
+  u = iadd t, e
+  r = imul u, x
+  return r
+}",
+            [[Val::u64(3)], [Val::u64(u64::MAX)]],
+        );
+        assert!(!ir.contains("isub") && !ir.contains("stack_addr"), "{ir}");
+        let ir = check(
+            "data @pair local data align 16 zero 16
+func @f(i64) -> i64 export {
+block0(x: i64):
+  a = symbol_addr @pair
+  b = symbol_addr @pair+12
+  d = isub a, b
+  r = imul d, x
+  return r
+}",
+            [[Val::u64(5)]],
+        );
+        assert!(!ir.contains("isub") && !ir.contains("symbol_addr"), "{ir}");
+        // The difference wraps at the width of a pointer.
+        let ir = check(
+            "ptr32
+func @f(i32) -> i32 export {
+  ss0 = slot 16 align 4
+block0(x: i32):
+  a = stack_addr ss0+4
+  b = stack_addr ss0+12
+  d = isub a, b
+  r = imul d, x
+  return r
+}",
+            [[Val::i32(7)]],
+        );
+        assert!(!ir.contains("isub") && !ir.contains("stack_addr"), "{ir}");
+        // Two slots, or two symbols, are wherever they were put.
+        let ir = check(
+            "data @one local data align 8 zero 8
+data @two local data align 8 zero 8
+func @f(i64) -> i64 export {
+  ss0 = slot 8 align 8
+  ss1 = slot 8 align 8
+block0(x: i64):
+  a = stack_addr ss0
+  b = stack_addr ss1
+  c = symbol_addr @one
+  d = symbol_addr @two
+  e = isub b, a
+  g = isub d, c
+  r = bxor e, g
+  return r
+}",
+            [[Val::u64(0)]],
+        );
+        assert_eq!(ir.matches("isub").count(), 2, "{ir}");
     }
 
     #[test]

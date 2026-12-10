@@ -18,7 +18,9 @@
 //!   around a large `value`, `Some(x)`, `Ok(x)`: the value is copied into
 //!   the temporary, a header is stored next to it, and the whole is copied
 //!   out). It moves to the final copy like the stores. A copy reads its
-//!   source there when nothing on the way can write that source.
+//!   source there when nothing on the way can write that source. A store
+//!   to bytes of the slot outside the copy (the count that an array builder
+//!   keeps next to its elements) is read by nothing and is removed.
 //! * **Slot merging.** A temporary slot `S` that is written, then copied
 //!   whole into a range of another slot `D` (`memcpy D+k, S, n`), and not
 //!   used again, is that range of `D` from the start when nothing reads or
@@ -417,7 +419,11 @@ fn build_in_place(f: &mut Function, cx: &PassCtx, alias: &AliasInfo, ana: &Analy
         // `d` directly: the same bytes at the same moment as the copy. (A
         // copy in a loop whose slot was filled before it repeats the
         // stores on every turn, with the same values.)
+        // A store to bytes of the slot that the copy leaves behind is read
+        // by nothing (the count of the elements written so far, next to
+        // the array that is moved out of its builder): it goes.
         let mut stores: Vec<(u32, usize, Inst, Block)> = Vec::new();
+        let mut unread: SmallVec<[(Inst, Block); 2]> = SmallVec::new();
         let mut ok = true;
         for &ob in &f.layout {
             for (k, &i) in f.block_insts(ob).iter().enumerate() {
@@ -428,6 +434,8 @@ fn build_in_place(f: &mut Function, cx: &PassCtx, alias: &AliasInfo, ana: &Analy
                     let before = if ob == b { k < mpos } else { dt.is_reachable(ob) && dt.dominates(ob, b) };
                     if before && sl.covers(&l) {
                         stores.push((dt.rpo_index[ob.index()], k, i, ob));
+                    } else if matches!(sl.base, Base::Slot(_)) && l.base == sl.base && !l.overlaps(&sl, f.ptr_32) {
+                        unread.push((i, ob));
                     } else {
                         ok = false;
                     }
@@ -472,6 +480,9 @@ fn build_in_place(f: &mut Function, cx: &PassCtx, alias: &AliasInfo, ana: &Analy
             // (`[MaybeUninit::uninit(); N]` moved into the struct that holds
             // it: the 4 KB of stack scratch of every stable sort).
             f.blocks[b.index()].insts.retain(|&x| x != mc);
+            for &(i, ob) in &unread {
+                f.blocks[ob.index()].insts.retain(|&x| x != i);
+            }
             changed = true;
             fresh = None;
             fresh_stale = true;
@@ -493,7 +504,7 @@ fn build_in_place(f: &mut Function, cx: &PassCtx, alias: &AliasInfo, ana: &Analy
         if new.len() != stores.len() {
             continue;
         }
-        for &(_, _, i, ob) in &stores {
+        for (i, ob) in stores.iter().map(|&(_, _, i, ob)| (i, ob)).chain(unread.iter().copied()) {
             f.blocks[ob.index()].insts.retain(|&x| x != i);
         }
         let mut order: Vec<Inst> = Vec::with_capacity(new.len() + 2);
@@ -1112,6 +1123,47 @@ block0(byte: i8, path: i64):
                 assert!(before.result.is_ok());
                 check_refines(&before, &run_outcome(&optimized, driver, &args, 1000)).unwrap();
             }
+        }
+    }
+
+    #[test]
+    fn a_store_the_copy_leaves_behind_goes_and_the_slot_is_built_in_place() {
+        // `[x; 64]` in its builder, next to the count of elements written.
+        let builder = FILL
+            .replace("middle = stack_addr ss0+8", "middle = stack_addr ss0")
+            .replace("  store marker, tmp\n", "")
+            .replace("  store marker, tmp+8\n", "")
+            .replace("size = iconst.i64 80", "size = iconst.i64 64");
+        let counts = |m: &Module| {
+            let f = m.body(m.decls.func_by_name("fill").unwrap()).unwrap();
+            let n = |op| f.layout_insts().filter(|&(_, i)| f.inst(i).opcode_name() == op).count();
+            (n("memset"), n("memcpy"), n("store"))
+        };
+        let same = |original: &Module, optimized: &Module| {
+            let driver = original.decls.func_by_name("drive").unwrap();
+            for path in [0, 1] {
+                let args = [Val::new(Type::I8, 0x6b), Val::i64(path)];
+                let before = run_outcome(original, driver, &args, 1000);
+                assert!(before.result.is_ok());
+                check_refines(&before, &run_outcome(optimized, driver, &args, 1000)).unwrap();
+            }
+        };
+        let (original, optimized, changed) = optimize(&builder);
+        assert!(changed);
+        // The fill writes `out`; the store to `tmp+72` is gone with the slot.
+        assert_eq!(counts(&optimized), (1, 0, 1));
+        same(&original, &optimized);
+        // Stores only: the one in the copy moves, the other goes.
+        let stores = builder.replace("  memset middle, byte, len\n", "  store marker, tmp+8\n");
+        let (original, optimized, changed) = optimize(&stores);
+        assert!(changed);
+        assert_eq!(counts(&optimized), (0, 0, 2));
+        same(&original, &optimized);
+        // A store across the end of the copy, a load of what is left behind.
+        for kept in [builder.replace("store marker, tmp+72", "store marker, tmp+60"), builder.replace("new = load.i64 out+8", "new = load.i64 tmp+72")] {
+            let (original, optimized, _) = optimize(&kept);
+            assert_eq!(counts(&optimized), (1, 1, 2));
+            same(&original, &optimized);
         }
     }
 
