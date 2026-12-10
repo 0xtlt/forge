@@ -3436,6 +3436,7 @@ fn vex128_kind(op: SseOp) -> Option<Vex128Kind> {
         | sse::PMULLW
         | sse::PMULLD
         | sse::PMULUDQ
+        | sse::PMULDQ
         | sse::PCMPEQB
         | sse::PCMPEQW
         | sse::PCMPEQD
