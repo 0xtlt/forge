@@ -30,6 +30,19 @@
 //!   On x86-64 and wasm32 with SIMD128, load-only loops can widen pairs of
 //!   unsigned 32-bit samples for 64-bit reductions, including widening products.
 //!
+//! A bottom-tested single-block loop is handled too (`slice::Iter::fold`, so
+//! `sum`, `max`, `min`, `for_each` over a slice):
+//!
+//! ```text
+//! B(p, r, ..):  ... ; p' = p + 1 ; c = icmp ne p', n ; brif c, B(p', r + x, ..), E(r + x, ..)
+//! ```
+//!
+//! Its test is on the induction's next value, and its values reach the
+//! outside only as arguments of the exit edge, each loop invariant or the
+//! next value of a param. It runs at least once, so the block after the
+//! vector loop makes the last vector iteration's test itself and leaves
+//! without the scalar loop when that was the last one.
+//!
 //! The loop itself becomes the scalar epilogue. Every entry edge goes to a
 //! new guard block that computes the trip count `T` and `K = T & -(VF*UF)`,
 //! and checks overlap for ranges whose disjointness is unknown. Accesses
@@ -81,14 +94,20 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
 /// `h` runs what is left of a vector loop: an entry edge comes from the block
 /// after a SIMD loop, which hands over the value its induction reached as the
 /// header's param `iv`. (The fallback of a failed overlap check is the same
-/// loop.)
+/// loop.) After a bottom-tested loop that block ends in the exit test.
 pub(crate) fn is_vector_tail(f: &Function, cfg: &Cfg, h: Block, iv: usize) -> bool {
     cfg.preds(h).iter().any(|&mid| {
         let &[v] = cfg.preds(mid) else { return false };
         if v == mid || !cfg.preds(v).contains(&v) {
             return false;
         }
-        let Some(InstData::Jump { dest }) = f.terminator(mid).map(|t| *f.inst(t)) else { return false };
+        let dest = match f.terminator(mid).map(|t| *f.inst(t)) {
+            Some(InstData::Jump { dest }) => dest,
+            Some(InstData::Brif { then_dest, else_dest, .. }) if (then_dest.block == h) != (else_dest.block == h) => {
+                if then_dest.block == h { then_dest } else { else_dest }
+            }
+            _ => return false,
+        };
         let from_v = |x: Value| match f.value_def(x) {
             ValueDef::Param(b, _) => b == v,
             ValueDef::Result(i, _) => f.block_insts(v).contains(&i),
@@ -110,7 +129,8 @@ pub fn loop_vectorize(f: &mut Function) -> bool {
 
 fn vectorize_loops(f: &mut Function, widen_loads: bool) -> bool {
     let mut cfg = Cfg::compute(f);
-    let cands = chain_loops(f, &cfg);
+    let mut cands = chain_loops(f, &cfg);
+    cands.extend(self_loops(f));
     if cands.is_empty() {
         return false;
     }
@@ -213,6 +233,15 @@ pub(crate) fn chain_loops(f: &Function, cfg: &Cfg) -> Vec<Vec<Block>> {
         }
     }
     out
+}
+
+/// Bottom-tested loops of one block `B`, which ends in a `brif` with one
+/// edge back to `B`: each a chain of that block alone.
+fn self_loops(f: &Function) -> impl Iterator<Item = Vec<Block>> + '_ {
+    f.layout.iter().filter_map(move |&b| {
+        let t = f.terminator(b)?;
+        (matches!(f.inst(t), InstData::Brif { .. }) && edges_to(f, t, b) == 1).then(|| vec![b])
+    })
 }
 
 /// What must hold on the hot path at a side exit, for every vector iteration.
@@ -454,6 +483,17 @@ struct Plan {
     guards: Vec<SideGuard>,
     /// Present iff `group > 1`.
     grouped: Option<GroupPlan>,
+    /// The exit of a bottom-tested loop and its edge's arguments.
+    exit: Option<(Block, SmallVec<[ExitArg; 4]>)>,
+}
+
+/// An argument of the exit edge of a bottom-tested loop.
+#[derive(Copy, Clone, Debug)]
+enum ExitArg {
+    /// A value from outside the loop.
+    Inv(Value),
+    /// What the header param of this index is in the next iteration.
+    Next(usize),
 }
 
 impl Plan {
@@ -1225,9 +1265,11 @@ pub(crate) fn const_addr_diff(
 
 fn analyze(f: &Function, cfg: &Cfg, chain: &[Block], widen_loads: bool) -> Option<Plan> {
     let (&h, &b) = (chain.first()?, chain.last()?);
-    if chain.len() < 2 || chain.len() > MAX_CHAIN {
+    if chain.len() > MAX_CHAIN {
         return None;
     }
+    // One block: bottom-tested, its `brif` is the latch and the exit.
+    let bottom = chain.len() == 1;
     for (k, &x) in chain.iter().enumerate().skip(1) {
         if x == h || !f.blocks[x.index()].params.is_empty() || cfg.preds(x) != [chain[k - 1]] {
             return None;
@@ -1237,24 +1279,30 @@ fn analyze(f: &Function, cfg: &Cfg, chain: &[Block], widen_loads: bool) -> Optio
     if nb > MAX_BODY {
         return None;
     }
-    // Latch: the last block jumps to H.
-    let bt = f.terminator(b)?;
-    let InstData::Jump { dest: latch } = *f.inst(bt) else { return None };
-    if latch.block != h {
-        return None;
-    }
-    // Exit: H's brif, one edge to the next block.
+    // Exit: H's brif, one edge to the next block (to H itself when bottom-tested).
     let ht = f.terminator(h)?;
     let InstData::Brif { cond, then_dest, else_dest } = *f.inst(ht) else { return None };
-    let stay_then = match (then_dest.block == chain[1], else_dest.block == chain[1]) {
+    let next = if bottom { h } else { chain[1] };
+    let stay_then = match (then_dest.block == next, else_dest.block == next) {
         (true, false) => true,
         (false, true) => false,
         _ => return None,
     };
-    let exit = if stay_then { else_dest.block } else { then_dest.block };
+    let (stay, leave) = if stay_then { (then_dest, else_dest) } else { (else_dest, then_dest) };
+    let exit = leave.block;
     if chain.contains(&exit) {
         return None;
     }
+    // Latch: the last block jumps to H.
+    let latch = if bottom {
+        stay
+    } else {
+        let InstData::Jump { dest } = *f.inst(f.terminator(b)?) else { return None };
+        if dest.block != h || !stay.args.is_empty() {
+            return None;
+        }
+        dest
+    };
     // Side exits: one edge to the next block, the others leave the chain.
     let mut sides: SmallVec<[(Inst, Block); 8]> = SmallVec::new();
     for k in 1..chain.len() - 1 {
@@ -1271,10 +1319,6 @@ fn analyze(f: &Function, cfg: &Cfg, chain: &[Block], widen_loads: bool) -> Optio
         if !matches!(f.inst(t), InstData::Jump { .. }) {
             sides.push((t, chain[k + 1]));
         }
-    }
-    let stay_args = if stay_then { then_dest.args } else { else_dest.args };
-    if !stay_args.is_empty() {
-        return None;
     }
     // Entry edges.
     let mut entries: Vec<(Inst, u32)> = Vec::new();
@@ -1300,7 +1344,7 @@ fn analyze(f: &Function, cfg: &Cfg, chain: &[Block], widen_loads: bool) -> Optio
         let insts = f.block_insts(blk);
         for &i in &insts[..insts.len() - 1] {
             in_loop.insert(i, ());
-            if blk != h {
+            if blk != h || bottom {
                 after_h.insert(i, ());
             }
             body.push(i);
@@ -1317,7 +1361,9 @@ fn analyze(f: &Function, cfg: &Cfg, chain: &[Block], widen_loads: bool) -> Optio
     for &i in &body {
         f.for_each_arg(i, |v| *uses.entry(f.resolve(v)).or_default() += 1);
     }
-    f.for_each_arg(bt, |v| *uses.entry(f.resolve(v)).or_default() += 1);
+    for &v in f.list(latch.args) {
+        *uses.entry(f.resolve(v)).or_default() += 1;
+    }
     for t in std::iter::once(ht).chain(sides.iter().map(|&(t, _)| t)) {
         // Branch conditions count; exit args don't.
         if let InstData::Brif { cond: c, .. } | InstData::Switch { arg: c, .. } = *f.inst(t) {
@@ -1390,11 +1436,12 @@ fn analyze(f: &Function, cfg: &Cfg, chain: &[Block], widen_loads: bool) -> Optio
         params.push(ParamKind::Red { op, upd, x: other });
     }
 
-    // Exit condition: `p cc n` with p an induction param.
+    // Exit condition: `p cc n` with p an induction param (its next value when bottom-tested).
     let cond = f.resolve(cond);
     let &InstData::Icmp { cc, args: [ca, cb] } = f.value_inst_data(cond)? else { return None };
     let (ca, cb) = (f.resolve(ca), f.resolve(cb));
-    let pidx = |v: Value| hparams.iter().position(|&p| p == v);
+    let tested: &[Value] = if bottom { &largs } else { hparams };
+    let pidx = |v: Value| tested.iter().position(|&p| p == v);
     let (iv, bound, mut cc) = match (pidx(thru(ca)), pidx(thru(cb))) {
         (Some(i), _) if matches!(params[i], ParamKind::Ind { .. }) => (i, cb, cc),
         (_, Some(i)) if matches!(params[i], ParamKind::Ind { .. }) => (i, ca, cc.swap()),
@@ -1407,6 +1454,16 @@ fn analyze(f: &Function, cfg: &Cfg, chain: &[Block], widen_loads: bool) -> Optio
     if !matches!(cc, IntCC::Ult | IntCC::Slt | IntCC::Ne) || step <= 0 || !(step as u64).is_power_of_two() || step > 64 {
         return None;
     }
+    // The exit edge of a bottom-tested loop gets the values of the last iteration.
+    let exit = if bottom {
+        let arg = |&v: &Value| {
+            let v = f.resolve(v);
+            if defined_in_loop(v) { largs.iter().position(|&a| a == v).map(ExitArg::Next) } else { Some(ExitArg::Inv(v)) }
+        };
+        Some((exit, f.list(leave.args).iter().map(arg).collect::<Option<SmallVec<[ExitArg; 4]>>>()?))
+    } else {
+        None
+    };
 
     let mut an = Analyzer { f, h, in_loop, params: &params, kinds: FxHashMap::default(), w: None, nvec: 0, widen_loads, rev: Vec::new() };
     // The bound must be loop invariant.
@@ -1458,6 +1515,9 @@ fn analyze(f: &Function, cfg: &Cfg, chain: &[Block], widen_loads: bool) -> Optio
         }
     }
     if non_unit_store {
+        if bottom {
+            return None;
+        }
         let in_loop = an.in_loop;
         return analyze_grouped(f, cfg, h, entries, params, iv, bound, cc, body, in_loop, after_h, sides);
     }
@@ -1598,7 +1658,16 @@ fn analyze(f: &Function, cfg: &Cfg, chain: &[Block], widen_loads: bool) -> Optio
             }
         }
     }
-    let plan = Plan { h, entries, params, iv, bound, cc, kinds, body, in_loop, checks, w, group: 1, uf, rev, guards, grouped: None };
+    // The block after the vector loop is a second way out of a bottom-tested
+    // loop: nothing outside may use the loop's values but through the exit edge.
+    if bottom {
+        let mut blocks = BitSet::new(f.blocks.len());
+        blocks.insert(h.index());
+        if crate::unroll::loop_values_used_outside(f, &[h], &blocks) {
+            return None;
+        }
+    }
+    let plan = Plan { h, entries, params, iv, bound, cc, kinds, body, in_loop, checks, w, group: 1, uf, rev, guards, grouped: None, exit };
     // wasm32: only what the SIMD128 lowering supports.
     if f.ptr_32 && !wasm_plan_ok(f, &plan) {
         return None;
@@ -2089,6 +2158,7 @@ fn analyze_grouped(
         rev: Vec::new(),
         guards,
         grouped: Some(GroupPlan { exprs, stores: gstores }),
+        exit: None,
     };
     if f.ptr_32 && !wasm_plan_ok(f, &plan) {
         return None;
@@ -2930,7 +3000,19 @@ fn transform(f: &mut Function, plan: &Plan) {
         }
     }
     let dest = f.block_call(h, &final_args);
-    let j = f.make_inst(InstData::Jump { dest }, &[]);
+    let j = match &plan.exit {
+        None => f.make_inst(InstData::Jump { dest }, &[]),
+        // The test of the last vector iteration, on the value its induction reached.
+        Some((exit, args)) => {
+            let stay = push(f, &mut mid_insts, InstData::Icmp { cc: plan.cc, args: [next_iv[plan.iv], n] }, Type::I8);
+            let args: SmallVec<[Value; 4]> = args.iter().map(|a| match *a {
+                ExitArg::Inv(v) => v,
+                ExitArg::Next(k) => final_args[k],
+            }).collect();
+            let leave = f.block_call(*exit, &args);
+            f.make_inst(InstData::Brif { cond: stay, then_dest: dest, else_dest: leave }, &[])
+        }
+    };
     mid_insts.push(j);
     // Vector preheader.
     let dest = f.block_call(vb, &init_args);
@@ -5033,5 +5115,334 @@ block3:
 "#;
         assert!(!vectorize_kernel(source).2);
         assert!(vectorize_kernel(&source.replace("+2147483647", "")).2);
+    }
+
+    /// Element values for the bottom-tested kernels: pseudo-random, with the extremes of every lane width among them.
+    fn fold_values(n: usize) -> Vec<u64> {
+        let mut x = 0x9e37_79b9_7f4a_7c15u64;
+        (0..n)
+            .map(|i| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                match i % 13 {
+                    3 => u64::MAX,
+                    5 => 0x8000_0000_8000_8080,
+                    8 => 0,
+                    11 => 0x7fff_ffff_7fff_7f7f,
+                    _ => x,
+                }
+            })
+            .collect()
+    }
+
+    fn fold_data(ty: Type, values: &[u64]) -> String {
+        values.iter().flat_map(|v| v.to_le_bytes().into_iter().take(ty.bytes() as usize)).map(|b| format!("\\{b:02x}")).collect()
+    }
+
+    /// `acc op x` on lanes of `ty`.
+    fn fold_step(ty: Type, op: &str, acc: u64, x: u64) -> u64 {
+        let (m, s) = (mask(ty, u128::MAX) as u64, |v: u64| sext(ty, v as u128) as i64);
+        let (acc, x) = (acc & m, x & m);
+        match op {
+            "iadd" => acc.wrapping_add(x) & m,
+            "umax" => acc.max(x),
+            "umin" => acc.min(x),
+            "smax" => if s(acc) >= s(x) { acc } else { x },
+            "smin" => if s(acc) <= s(x) { acc } else { x },
+            _ => unreachable!(),
+        }
+    }
+
+    const FOLD_LENS: [i64; 20] = [0, 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 31, 32, 33, 47, 63, 64, 65, 70];
+
+    /// rustc's `slice.iter().fold(init, op)`: an emptiness test, then a loop of one block tested at its end.
+    fn fold_kernel(ty: Type, op: &str, init: u64) -> String {
+        let (sh, data) = (ty.bytes().trailing_zeros(), fold_data(ty, &fold_values(80)));
+        format!(
+            r#"
+data @mem local rodata align 16 = "{data}"
+func @kernel(i64, i64) -> {ty} export {{
+block0(p: i64, n: i64):
+  sh = iconst.i64 {sh}
+  len = ishl n, sh
+  end = iadd p, len
+  init = iconst.{ty} {init}
+  empty = icmp eq p, end
+  brif empty, block3(init), block1
+block1:
+  zero = iconst.i64 0
+  jump block2(zero, init)
+block2(i: i64, acc: {ty}):
+  off = ishl i, sh
+  at = iadd p, off
+  x = load.{ty} notrap at
+  next = {op} acc, x
+  one = iconst.i64 1
+  i2 = iadd i, one
+  done = icmp eq n, i2
+  brif done, block3(next), block2(i2, next)
+block3(r: {ty}):
+  return r
+}}
+func @drive(i64, i64) -> {ty} export {{
+block0(skip: i64, n: i64):
+  base = symbol_addr @mem
+  p = iadd base, skip
+  r = call @kernel(p, n)
+  return r
+}}
+"#
+        )
+    }
+
+    /// Runs `drive(skip, n)` before and after: the same results, those of `expect`, in fewer steps once a vector iteration fits.
+    fn check_fold(source: &str, ty: Type, vector_trips: i64, expect: impl Fn(&[u64], i64) -> Vec<u64>) {
+        let (original, optimized, changed) = vectorize_kernel(source);
+        assert!(changed, "{source}");
+        let driver = original.decls.func_by_name("drive").unwrap();
+        let values = fold_values(80);
+        for skip in [0, 1, 3] {
+            for n in FOLD_LENS {
+                let args = [Val::i64(skip * ty.bytes() as i64), Val::i64(n)];
+                let before = run_outcome(&original, driver, &args, 100_000);
+                let want: Vec<u64> = expect(&values[skip as usize..], n);
+                let got: Vec<u64> = before.result.as_ref().unwrap_or_else(|e| panic!("{args:?}: {e:?}")).iter().map(|v| v.as_u64()).collect();
+                assert_eq!(got, want, "{args:?}");
+                check_refines(&before, &run_outcome(&optimized, driver, &args, 100_000)).unwrap_or_else(|e| panic!("{args:?}: {e}"));
+                assert_eq!(steps(&optimized, &args) < steps(&original, &args), n >= vector_trips, "{args:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn bottom_tested_folds_vectorize_and_refine() {
+        for ty in [Type::I8, Type::I16, Type::I32, Type::I64] {
+            let shape = VecShape::from_lane(ty).unwrap();
+            // Two vectors per iteration.
+            let trips = 2 * 128 / ty.bits() as i64;
+            for (op, bop, init) in [
+                ("iadd", BinaryOp::Iadd, 0u64),
+                ("iadd", BinaryOp::Iadd, 0x1234_5678_9abc_def1),
+                ("umax", BinaryOp::Umax, 0),
+                ("umin", BinaryOp::Umin, u64::MAX),
+                ("smax", BinaryOp::Smax, 1 << (ty.bits() - 1)),
+                ("smin", BinaryOp::Smin, (1 << (ty.bits() - 1)) - 1),
+            ] {
+                let init = init & mask(ty, u128::MAX) as u64;
+                let source = fold_kernel(ty, op, init);
+                let (_, optimized, changed) = vectorize_kernel(&source);
+                assert!(changed, "{source}");
+                let ops = vector_ops(&optimized);
+                assert!(ops.iter().any(|d| matches!(*d, InstData::VBinary { op: o, shape: s, .. } if o == bop && s == shape)), "{ops:?}");
+                check_fold(&source, ty, trips, |v, n| vec![v[..n as usize].iter().fold(init, |acc, &x| fold_step(ty, op, acc, x))]);
+            }
+        }
+    }
+
+    #[test]
+    fn bottom_tested_fold_variants_vectorize_and_refine() {
+        let (ty, sum) = (Type::I32, |v: &[u64], n: i64| vec![v[..n as usize].iter().fold(7, |acc, &x| fold_step(Type::I32, "iadd", acc, x))]);
+        let base = fold_kernel(ty, "iadd", 7);
+        // The loop on the false edge.
+        let swapped = base.replace("done = icmp eq n, i2", "done = icmp ne n, i2").replace("brif done, block3(next), block2(i2, next)", "brif done, block2(i2, next), block3(next)");
+        assert_ne!(swapped, base);
+        check_fold(&swapped, ty, 8, sum);
+        // An unsigned and a signed bound.
+        for cc in ["ult", "slt"] {
+            let bounded = swapped.replace("done = icmp ne n, i2", &format!("done = icmp {cc} i2, n"));
+            assert_ne!(bounded, swapped);
+            check_fold(&bounded, ty, 8, sum);
+            // Entered whatever the length is, the body runs once.
+            let unguarded = bounded.replace("brif empty, block3(init), block1", "jump block1");
+            assert_ne!(unguarded, bounded);
+            check_fold(&unguarded, ty, 8, |v, n| sum(v, n.max(1)));
+        }
+        // A pointer for induction, tested against the end.
+        let pointer = base
+            .replace("  jump block2(zero, init)", "  jump block2(p, init)")
+            .replace("  off = ishl i, sh\n  at = iadd p, off\n", "")
+            .replace("block2(i: i64, acc: i32):", "block2(at: i64, acc: i32):")
+            .replace("  one = iconst.i64 1\n  i2 = iadd i, one\n  done = icmp eq n, i2", "  four = iconst.i64 4\n  i2 = iadd at, four\n  done = icmp eq i2, end");
+        assert!(pointer.contains("done = icmp eq i2, end") && !pointer.contains("off"), "{pointer}");
+        check_fold(&pointer, ty, 8, sum);
+    }
+
+    /// rustc's `slice.iter().copied().max()` and `min()`: the first element apart, then the fold of the rest.
+    #[test]
+    fn bottom_tested_option_reductions_vectorize_and_refine() {
+        for ty in [Type::I8, Type::I16, Type::I32, Type::I64] {
+            for op in ["umax", "umin", "smax", "smin"] {
+                let (sh, size, data) = (ty.bytes().trailing_zeros(), ty.bytes(), fold_data(ty, &fold_values(80)));
+                let source = format!(
+                    r#"
+data @mem local rodata align 16 = "{data}"
+func @kernel(i64, i64) -> i8, {ty} export {{
+block0(p: i64, n: i64):
+  sh = iconst.i64 {sh}
+  len = ishl n, sh
+  end = iadd p, len
+  none = iconst.i8 0
+  nothing = iconst.{ty} 0
+  empty = icmp eq p, end
+  brif empty, block4(none, nothing), block1
+block1:
+  first = load.{ty} notrap p
+  some = iconst.i8 1
+  size = iconst.i64 {size}
+  second = iadd p, size
+  q = nonnull.i64 second
+  single = icmp eq end, q
+  brif single, block4(some, first), block2
+block2:
+  zero = iconst.i64 0
+  bytes = isub end, q
+  rest = ushr bytes, sh
+  jump block3(zero, first)
+block3(i: i64, acc: {ty}):
+  off = ishl i, sh
+  at = iadd q, off
+  x = load.{ty} notrap at
+  next = {op} acc, x
+  one = iconst.i64 1
+  i2 = iadd i, one
+  done = icmp eq rest, i2
+  brif done, block4(some, next), block3(i2, next)
+block4(tag: i8, r: {ty}):
+  return tag, r
+}}
+func @drive(i64, i64) -> i8, {ty} export {{
+block0(skip: i64, n: i64):
+  base = symbol_addr @mem
+  p = iadd base, skip
+  tag, r = call @kernel(p, n)
+  return tag, r
+}}
+"#
+                );
+                // The loop starts at the second element.
+                check_fold(&source, ty, 2 * 128 / ty.bits() as i64 + 1, |v, n| match n {
+                    0 => vec![0, 0],
+                    _ => vec![1, v[1..n as usize].iter().fold(v[0] & mask(ty, u128::MAX) as u64, |acc, &x| fold_step(ty, op, acc, x))],
+                });
+            }
+        }
+    }
+
+    #[test]
+    fn bottom_tested_exit_arguments_get_the_last_values() {
+        // The sum, the induction's last value, an unchanged param and an outside value all leave by the exit edge.
+        let source = fold_kernel(Type::I64, "iadd", 5)
+            .replace("jump block2(zero, init)", "jump block2(zero, init, end)")
+            .replace("block2(i: i64, acc: i64):", "block2(i: i64, acc: i64, keep: i64):")
+            .replace("brif done, block3(next), block2(i2, next)", "brif done, block3(next, i2, keep, len), block2(i2, next, keep)")
+            .replace("brif empty, block3(init), block1", "brif empty, block3(init, n, p, len), block1")
+            .replace("block3(r: i64):\n  return r", "block3(r: i64, count: i64, e: i64, l: i64):\n  d = isub e, p\n  t = bxor r, count\n  u = bxor t, d\n  w = iadd u, l\n  return w");
+        assert!(source.contains("return w") && source.contains("keep: i64") && source.contains("block3(next, i2, keep, len)"), "{source}");
+        check_fold(&source, Type::I64, 4, |v, n| {
+            let sum = v[..n as usize].iter().fold(5u64, |acc, &x| acc.wrapping_add(x));
+            let n = n as u64;
+            vec![(sum ^ n ^ (8 * n)).wrapping_add(8 * n)]
+        });
+    }
+
+    #[test]
+    fn bottom_tested_loops_the_exit_cannot_follow_stay_scalar() {
+        let base = fold_kernel(Type::I32, "iadd", 0);
+        assert!(vectorize_kernel(&base).2);
+        for (from, to) in [
+            // The sum before the last element.
+            ("brif done, block3(next), block2(i2, next)", "brif done, block3(acc), block2(i2, next)"),
+            // The last element.
+            ("brif done, block3(next), block2(i2, next)", "brif done, block3(x), block2(i2, next)"),
+            // A loop value the exit block takes without an argument.
+            ("brif done, block3(next), block2(i2, next)", "brif done, block4, block2(i2, next)\nblock4:\n  jump block3(next)"),
+            // The test on the induction itself: one more iteration.
+            ("done = icmp eq n, i2", "done = icmp eq n, i"),
+            // A bound that changes.
+            ("done = icmp eq n, i2", "done = icmp eq at, i2"),
+            // A step that is no power of two.
+            ("one = iconst.i64 1", "one = iconst.i64 3"),
+            // The loop on both edges.
+            ("brif done, block3(next), block2(i2, next)", "brif done, block2(i2, next), block2(i2, next)"),
+            ("block2(i: i64, acc: i32):", "block2(i: i64, acc: i32): cold"),
+        ] {
+            let source = base.replace(from, to);
+            assert_ne!(source, base);
+            assert!(!vectorize_kernel(&source).2, "{source}");
+        }
+        // Float sums keep their order.
+        let float = base.replace("i32", "f32").replace("iconst.f32 0", "fconst.f32 0x0").replace("iadd acc, x", "fadd acc, x");
+        assert!(float.contains("fadd acc, x") && !vectorize_kernel(&float).2, "{float}");
+    }
+
+    /// rustc's `slice.iter_mut().for_each(|x| *x += k)`.
+    #[test]
+    fn bottom_tested_store_loops_vectorize_and_refine() {
+        let source = format!(
+            r#"
+data @mem local data align 16 = "{}"
+func @kernel(i64, i64, i32) export {{
+block0(p: i64, n: i64, k: i32):
+  zero = iconst.i64 0
+  empty = icmp eq n, zero
+  brif empty, block2, block1(zero)
+block1(i: i64):
+  two = iconst.i64 2
+  off = ishl i, two
+  at = iadd p, off
+  x = load.i32 notrap at
+  y = iadd x, k
+  store notrap y, at
+  one = iconst.i64 1
+  i2 = iadd i, one
+  done = icmp eq n, i2
+  brif done, block2, block1(i2)
+block2:
+  return
+}}
+func @drive(i64, i64) export {{
+block0(skip: i64, n: i64):
+  base = symbol_addr @mem
+  p = iadd base, skip
+  k = iconst.i32 0x01020304
+  call @kernel(p, n, k)
+  return
+}}
+"#,
+            fold_data(Type::I32, &fold_values(80))
+        );
+        let (original, optimized, changed) = vectorize_kernel(&source);
+        assert!(changed);
+        let driver = original.decls.func_by_name("drive").unwrap();
+        for skip in [0, 4, 12] {
+            for n in FOLD_LENS {
+                let args = [Val::i64(skip), Val::i64(n)];
+                let before = run_outcome(&original, driver, &args, 100_000);
+                assert!(before.result.is_ok());
+                check_refines(&before, &run_outcome(&optimized, driver, &args, 100_000)).unwrap_or_else(|e| panic!("{args:?}: {e}"));
+                assert_eq!(steps(&optimized, &args) < steps(&original, &args), n >= 8, "{args:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn o3_leaves_the_tail_of_a_bottom_tested_fold_alone() {
+        for (ty, op) in [(Type::I32, "iadd"), (Type::I32, "umax"), (Type::I64, "smin")] {
+            let (original, optimized) = o3(&fold_kernel(ty, op, 3));
+            let f = optimized.body(optimized.decls.func_by_name("kernel").unwrap()).unwrap();
+            let loads = |t: Type| f.layout_insts().filter(|&(_, i)| matches!(*f.inst(i), InstData::Load { ty: lt, .. } if lt == t)).count();
+            // Two vectors per iteration, and one scalar load: the rest is not unrolled.
+            assert_eq!((loads(Type::V128), loads(ty)), (2, 1), "{f}");
+            let driver = original.decls.func_by_name("drive").unwrap();
+            for skip in [0, 8] {
+                for n in FOLD_LENS {
+                    let args = [Val::i64(skip), Val::i64(n)];
+                    let before = run_outcome(&original, driver, &args, 100_000);
+                    assert!(before.result.is_ok());
+                    check_refines(&before, &run_outcome(&optimized, driver, &args, 100_000)).unwrap_or_else(|e| panic!("{args:?}: {e}"));
+                }
+            }
+        }
     }
 }
