@@ -25,4 +25,7 @@ for opt in ${OPTS:-0 1 2 3}; do
     done
     cmp "$OUT/llvm-$opt.txt" "$OUT/forge-$opt.txt"
     echo "x86-64 CPUID + crypto $TARGET O$opt: LLVM and Forge match ($(cat "$OUT/forge-$opt.txt"))"
+    "$HOME/.cargo/bin/rustc" "+$TOOLCHAIN" --edition=2021 --target "$TARGET" -Copt-level="$opt" "-Zcodegen-backend=$PLUGIN" \
+        "$ROOT/tests/rust/x86_cmpxchg16b.rs" -o "$OUT/cmpxchg16b-$opt"
+    echo "x86-64 core::arch cmpxchg16b $TARGET O$opt: $("$OUT/cmpxchg16b-$opt")"
 done

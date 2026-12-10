@@ -2379,7 +2379,7 @@ fn codegen_inline_asm<'tcx>(
     // macOS, and Win64.
     if fx.tcx.sess.target.arch == rustc_target::spec::Arch::X86_64
         && code.contains("cpuid")
-        && crate::simd::codegen_cpuid(fx, operands)
+        && crate::simd::codegen_cpuid(fx, &code, operands)
     {
         leave_inline_asm(fx, operands, options, targets, None);
         return;

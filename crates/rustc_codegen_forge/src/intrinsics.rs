@@ -603,7 +603,13 @@ pub(crate) fn codegen_intrinsic_call<'tcx>(
                 let (exp, new) = (wide_slot(fx), wide_slot(fx));
                 fx.bcx.store(MemFlags::NOTRAP, t, exp, 0);
                 fx.bcx.store(MemFlags::NOTRAP, n, new, 0);
-                wide_atomic_cas(fx, p, exp, new);
+                // No libatomic on x86-64 (rustc links none, macOS has none):
+                // `core::arch::x86_64::cmpxchg16b` is the instruction.
+                if fx.tcx.sess.target.arch == rustc_target::spec::Arch::X86_64 {
+                    crate::asm::sysv_compare_exchange_128(fx, p, exp, new);
+                } else {
+                    wide_atomic_cas(fx, p, exp, new);
+                }
                 fx.bcx.load(Type::I128, MemFlags::NOTRAP, exp, 0)
             } else {
                 fx.bcx.atomic_cas(cas_order(atomic_order(generic_args, 1), atomic_order(generic_args, 2)), p, t, n)
