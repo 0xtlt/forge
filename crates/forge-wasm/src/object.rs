@@ -36,6 +36,10 @@ const WASM_SYM_TLS: u32 = 0x100;
 /// block each thread gets a copy of (`__wasm_init_tls`).
 const WASM_SEG_FLAG_TLS: u32 = 2;
 
+/// `WASM_SEGMENT_INFO` flag: keep the segment even when nothing references it
+/// (`#[used]` statics).
+const WASM_SEG_FLAG_RETAIN: u32 = 4;
+
 #[inline]
 fn raw_symbol_name(name: &str) -> &str {
     name.strip_prefix('\x01').unwrap_or(name)
@@ -523,7 +527,9 @@ pub fn write(
         segs.push(SegInfo {
             name: seg_name,
             p2align: align.trailing_zeros(),
-            flags: if tls { WASM_SEG_FLAG_TLS } else { 0 },
+            // A `#[used]` static has no IR reference but must survive
+            // `wasm-ld --gc-sections`, which keeps retained segments.
+            flags: if tls { WASM_SEG_FLAG_TLS } else { 0 } | if d.used { WASM_SEG_FLAG_RETAIN } else { 0 },
             vaddr: cur_vaddr,
             data_id: did,
         });
