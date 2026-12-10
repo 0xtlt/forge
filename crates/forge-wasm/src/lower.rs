@@ -7715,6 +7715,15 @@ impl<'a> LowerCx<'a> {
             self.emit_local_get(sb.lo);
             self.emit_fd(ne);
             self.emit_fd(op::FD_V128_BITSELECT);
+            // A lane where both operands are NaN keeps `a` as it was: quiet
+            // it, as the reference (`float_minmax_bits`) does. Subtracting
+            // zero is exact for every other value (and keeps -0).
+            self.emit_i32_const(0);
+            self.emit_fd(op::FD_I32X4_SPLAT);
+            self.emit_fd(match shape {
+                VecShape::F32x4 => 229, // f32x4.sub
+                _ => 241,               // f64x2.sub
+            });
             self.emit_local_set(dst.lo);
             return Ok(());
         }
