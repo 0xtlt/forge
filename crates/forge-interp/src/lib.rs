@@ -472,7 +472,10 @@ impl<'m> Interpreter<'m> {
             "abort" => return Err(Trap::Abort),
             "_Unwind_Resume" | "__forge_test_throw" => return Err(Trap::Unwind(arg(0))),
             "sink_mem" => {
-                let bytes = self.mem.slice(arg(0), arg(1))?.to_vec();
+                // A zero length touches no memory, so the pointer need not
+                // name a region (as for memcpy, memmove, memset and memcmp).
+                let len = arg(1);
+                let bytes = if len == 0 { Vec::new() } else { self.mem.slice(arg(0), len)?.to_vec() };
                 self.log.push(LogEntry { name: name.into(), args: vec![args[1]], mem: bytes });
                 return Ok(vec![]);
             }
@@ -480,9 +483,12 @@ impl<'m> Interpreter<'m> {
                 // Writes a deterministic pattern derived from the call count.
                 self.import_counter += 1;
                 let seed = self.import_counter;
-                let s = self.mem.slice_mut(arg(0), arg(1))?;
-                for (i, b) in s.iter_mut().enumerate() {
-                    *b = (seed.wrapping_mul(31).wrapping_add(i as u64 * 7)) as u8;
+                let len = arg(1);
+                if len != 0 {
+                    let s = self.mem.slice_mut(arg(0), len)?;
+                    for (i, b) in s.iter_mut().enumerate() {
+                        *b = (seed.wrapping_mul(31).wrapping_add(i as u64 * 7)) as u8;
+                    }
                 }
                 self.log.push(LogEntry { name: name.into(), args: vec![args[1]], mem: vec![] });
                 return Ok(vec![]);

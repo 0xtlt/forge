@@ -211,3 +211,38 @@ block0(tag: i32):
     assert_eq!(run(&text, "sum", &[Val::i32(42), Val::i32(7), Val::i64(11)]).unwrap(), vec![Val::i64(18)]);
     assert!(verify_module(&parse_module(&src.replace("i32, ...", "i32")).unwrap()).is_err());
 }
+
+#[test]
+fn zero_length_host_memory_calls_do_not_require_a_pointer() {
+    // A zero length touches no memory: like memcpy/memmove/memset (and
+    // memcmp), the host shims must not look the pointer up in a region.
+    let src = r#"
+decl @sink_mem(i64, i64) import
+decl @clobber(i64, i64) import
+func @main() export {
+block0:
+  z = iconst.i64 0
+  call @sink_mem(z, z)
+  call @clobber(z, z)
+  return
+}
+func @bad() export {
+block0:
+  z = iconst.i64 0
+  one = iconst.i64 1
+  call @sink_mem(z, one)
+  return
+}
+"#;
+    let m = parse_module(src).unwrap_or_else(|e| panic!("{e}"));
+    verify_module(&m).unwrap();
+    let mut it = Interpreter::new(&m);
+    it.call("main", &[]).unwrap();
+    assert_eq!(it.log.len(), 2);
+    assert_eq!(it.log[0].name, "sink_mem");
+    assert!(it.log[0].mem.is_empty());
+    assert_eq!(it.log[1].name, "clobber");
+    assert!(it.log[1].mem.is_empty());
+    // A nonzero length still has to name mapped memory.
+    assert!(matches!(it.call("bad", &[]), Err(Trap::OutOfBounds { .. })));
+}
