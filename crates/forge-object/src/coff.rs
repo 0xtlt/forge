@@ -310,7 +310,9 @@ pub(crate) fn write(
                 size: 0,
                 kind: SymbolKind::Data,
                 scope: scope_of(d.linkage),
-                weak: false,
+                // No COMDAT for a link_section object: a weak one stays a weak
+                // external (object writes its default) instead of a strong copy.
+                weak: d.linkage == Linkage::Weak,
                 section: SymbolSection::Undefined,
                 flags: SymbolFlags::None,
             });
@@ -372,7 +374,9 @@ pub(crate) fn write(
             size: 0,
             kind: SymbolKind::Data,
             scope: scope_of(d.linkage),
-            weak: false,
+            // Thread-locals have no COMDAT either, so a weak one stays a weak
+            // external instead of a strong copy.
+            weak: tls && d.linkage == Linkage::Weak,
             section: SymbolSection::Undefined,
             flags: SymbolFlags::None,
         });
@@ -2088,5 +2092,30 @@ block0(v0: i64):
         let hot_sym = obj.symbol_by_name("hot_fn").unwrap();
         let hot_sec = obj.section_by_index(hot_sym.section_index().unwrap()).unwrap();
         assert_eq!(hot_sec.name().unwrap(), ".text");
+    }
+
+    #[test]
+    fn weak_tls_and_link_section_data_stay_weak() {
+        let mut m = forge_ir::Module::new();
+        let tls = m.declare_data("weak_tls", Linkage::Weak, DataKind::ThreadLocal);
+        m.decls.define_data(tls, 4, 7u32.to_le_bytes().to_vec(), vec![]);
+        let sec = m.declare_data("weak_sec", Linkage::Weak, DataKind::Writable);
+        m.decls.define_data(sec, 4, 9u32.to_le_bytes().to_vec(), vec![]);
+        m.decls.datas[sec.index()].section = Some(".mysec".into());
+        let strong = m.declare_data("strong_tls", Linkage::Local, DataKind::ThreadLocal);
+        m.decls.define_data(strong, 4, 5u32.to_le_bytes().to_vec(), vec![]);
+        let target = Triple::parse("x86_64-pc-windows-msvc").unwrap();
+        let bytes = write(&target, &m.decls, &[], &ObjectOptions::default()).unwrap();
+        let obj = object::File::parse(&*bytes).unwrap();
+        // A weak definition outside a COMDAT is a weak external whose default
+        // symbol holds the definition, as LLVM writes it (not a strong copy).
+        for (name, section) in [("weak_tls", ".tls$"), ("weak_sec", ".mysec")] {
+            let sym = obj.symbol_by_name(name).unwrap();
+            assert!(sym.is_weak(), "{name} must stay a weak external");
+            let default = obj.symbols().find(|s| s.name().unwrap_or("").starts_with(&format!(".weak.{name}"))).unwrap();
+            assert_eq!(obj.section_by_index(default.section_index().unwrap()).unwrap().name().unwrap(), section, "{name}");
+        }
+        // Strong thread-locals keep their ordinary symbol.
+        assert!(!obj.symbol_by_name("strong_tls").unwrap().is_weak());
     }
 }
