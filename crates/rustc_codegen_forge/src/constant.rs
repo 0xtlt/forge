@@ -246,7 +246,8 @@ fn static_linkage(tcx: ty::TyCtxt<'_>, def_id: DefId) -> Linkage {
         match linkage {
             RLinkage::External => Linkage::Export,
             RLinkage::Internal => Linkage::Local,
-            RLinkage::ExternalWeak | RLinkage::WeakAny | RLinkage::WeakODR => Linkage::Weak,
+            // `linkonce` is a weak definition the linker may also drop when nothing refers to it: as for functions, keeping it is one way to honor it.
+            RLinkage::ExternalWeak | RLinkage::WeakAny | RLinkage::WeakODR | RLinkage::LinkOnceAny | RLinkage::LinkOnceODR => Linkage::Weak,
             l => tcx.dcx().fatal(format!("unsupported static linkage {l:?}")),
         }
     } else if tcx.is_reachable_non_generic(def_id) {

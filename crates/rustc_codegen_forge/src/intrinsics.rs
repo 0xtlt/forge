@@ -200,7 +200,8 @@ pub(crate) fn codegen_intrinsic_call<'tcx>(
         }
         sym::size_of_val | sym::align_of_val => {
             args!(fx, args => (ptr));
-            let layout = fx.layout_of(generic_args.type_at(0));
+            // The call is what needs the layout: a type too big for the target is reported there.
+            let layout = fx.spanned_layout_of(generic_args.type_at(0), source_info.span);
             let meta =
                 if let BackendRepr::ScalarPair { .. } = ptr.layout().backend_repr { Some(ptr.load_scalar_pair(fx).1) } else { None };
             let (size, align) = crate::base::size_and_align_of(fx, layout, meta);
