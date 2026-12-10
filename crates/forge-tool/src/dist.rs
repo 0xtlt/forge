@@ -1030,15 +1030,21 @@ fn civil_from_days(days: i64) -> (i64, u32, u32) {
     (yoe + era * 400 + (month <= 2) as i64, month, day)
 }
 
-/// The time and date of a zip entry (UTC), which start in 1980.
+/// The first and last time stamp a zip entry holds (UTC): 1980-01-01
+/// 00:00:00 and 2107-12-31 23:59:58, the ends of its seven bits of years from
+/// 1980 and its seconds in twos.
+const ZIP_FIRST: u64 = 315_532_800;
+const ZIP_LAST: u64 = 4_354_819_198;
+
+/// The time and date of a zip entry (UTC), which start in 1980 and end in
+/// 2107: a time stamp outside is clamped to the range, as reproducible builds
+/// clamp to what the format holds.
 fn dos_time(epoch: u64) -> (u16, u16) {
+    let epoch = epoch.clamp(ZIP_FIRST, ZIP_LAST);
     let (year, month, day) = civil_from_days((epoch / 86_400) as i64);
-    if year < 1980 {
-        return (0, 1 << 5 | 1);
-    }
     let secs = epoch % 86_400;
     let time = (secs / 3600) << 11 | (secs % 3600 / 60) << 5 | (secs % 60 / 2);
-    (time as u16, (((year - 1980).min(127) as u32) << 9 | month << 5 | day) as u16)
+    (time as u16, (((year - 1980) as u32) << 9 | month << 5 | day) as u16)
 }
 
 const NO_ZIP64: &str = "it would need ZIP64, which forge dist does not write: use --format tar.gz";
@@ -2306,6 +2312,19 @@ mod tests {
         assert_eq!((time >> 11, time >> 5 & 63, (time & 31) * 2), (1, 21, 28));
         // Zip has no date before 1980.
         assert_eq!(dos_time(0), (0, 1 << 5 | 1));
+    }
+
+    #[test]
+    fn dos_times_clamp_to_the_zip_range() {
+        // 2108 is a leap year and 2107 is not: clamping only the year names a
+        // 29 February that never was.
+        let (_, date) = dos_time(4_359_916_800); // 2108-02-29 00:00:00 UTC
+        assert_eq!(((date >> 9) + 1980, date >> 5 & 15, date & 31), (2107, 12, 31));
+        // Zip holds 1980-01-01 00:00:00 to 2107-12-31 23:59:58: seven bits of
+        // years from 1980, five of days, and seconds in twos.
+        let last = 4_354_819_198;
+        assert_eq!(dos_time(last), (23 << 11 | 59 << 5 | 29, 127 << 9 | 12 << 5 | 31));
+        assert_eq!(dos_time(u64::MAX), dos_time(last));
     }
 
     fn entries() -> Vec<Entry> {
