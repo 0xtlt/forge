@@ -158,9 +158,11 @@ fn expand_short_options(args: &[String]) -> Vec<String> {
                 parts.push(format!("-{c}"));
             } else if VALUES.contains(&c) {
                 parts.push(format!("-{c}"));
-                let value: String = chars[k + 1..].iter().collect();
-                if !value.is_empty() {
-                    parts.push(value);
+                let rest: String = chars[k + 1..].iter().collect();
+                // Cargo drops the `=` between a short option and its value.
+                let value = rest.strip_prefix('=').unwrap_or(&rest);
+                if !value.is_empty() || rest.starts_with('=') {
+                    parts.push(value.to_string());
                 }
                 break;
             } else {
@@ -1564,6 +1566,9 @@ mod tests {
             // this runner's (test threads), like a leading -j4.
             (&["-qj4"], &["test", "-q"], &[], Some(4)),
             (&["-qj", "4"], &["test", "-q"], &[], Some(4)),
+            (&["-qj=4"], &["test", "-q"], &[], Some(4)),
+            (&["-qp=app"], &["test", "-q", "-p", "app"], &[], None),
+            (&["-qF=serde"], &["test", "-q", "-F", "serde"], &[], None),
             // A cluster that starts with one that takes a value is its value.
             (&["-papp"], &["test", "-papp"], &[], None),
             (&["-pqv"], &["test", "-pqv"], &[], None),
