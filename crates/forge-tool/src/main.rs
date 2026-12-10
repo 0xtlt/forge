@@ -233,6 +233,18 @@ fn ir_tool_options_are_not_taken_for_paths() {
 }
 
 #[test]
+fn gen_takes_the_count_after_big() {
+    let dir = store::test_dir("gen-count-after-big");
+    let out = dir.join("out.fir");
+    let a = parse_args(["gen", "--big", out.to_str().unwrap(), "3"].into_iter().map(str::to_string)).unwrap();
+    run(a).unwrap();
+    // One `iconst.i64` per diamond segment: 3, not the default 1000.
+    let text = std::fs::read_to_string(&out).unwrap();
+    assert_eq!(text.matches("iconst.i64").count(), 3);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn gen_rejects_a_count_that_is_not_a_number() {
     let parse = |items: &[&str]| parse_args(items.iter().map(|s| s.to_string()));
     for argv in [&["gen", "out.fir", "abc"][..], &["gen", "out.fir", "--big", "1O00"], &["gen", "out.fir", "18446744073709551616"]] {
@@ -331,7 +343,8 @@ fn run(a: Args) -> Result<(), String> {
         }
         "gen" => {
             let out = a.input.clone().ok_or("missing output path")?;
-            let n: usize = a.rest.first().and_then(|s| s.parse().ok()).unwrap_or(1000);
+            // `--big` is one more positional: `gen out.fir --big 20`.
+            let n: usize = a.rest.iter().find_map(|s| s.parse().ok()).unwrap_or(1000);
             let text = if a.rest.iter().any(|s| s == "--big") { gen_big(n) } else { gen_module(n) };
             std::fs::write(&out, text).map_err(|e| e.to_string())
         }
