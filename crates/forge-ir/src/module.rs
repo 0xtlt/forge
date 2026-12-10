@@ -410,19 +410,38 @@ pub struct DataDecl {
     #[serde(with = "serde_bytes")]
     pub bytes: Vec<u8>,
     pub relocs: Vec<DataReloc>,
-    /// Keep this definition even when no IR reference reaches it (`#[used]`).
+    /// Keep this definition in the object file and ask the linker to retain it
+    /// (`#[used(linker)]` / ELF `SHF_GNU_RETAIN`).
     #[serde(skip)]
     pub used: bool,
+    /// Keep this definition through IR optimization into the object file, while
+    /// allowing the linker to garbage-collect it (`#[used(compiler)]`).
+    #[serde(skip)]
+    pub compiler_used: bool,
     /// Object section from `#[link_section]`, in the target's own syntax.
     #[serde(skip)]
     pub section: Option<String>,
+}
+
+/// An alternate symbol name pointing to the same storage as `target` (used for
+/// externally implementable statics, where the foreign symbol must share the
+/// exact address of the implementing static).
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct DataAlias {
+    pub name: String,
+    pub target: DataId,
+    pub linkage: Linkage,
 }
 
 impl DataDecl {
     /// Does something outside the IR use this object (an exported symbol, a
     /// loader table, a section a linker or runtime walks)?
     pub fn is_root(&self) -> bool {
-        self.linkage != Linkage::Local || self.used || self.kind.is_macho_initializer() || self.section.is_some()
+        self.linkage != Linkage::Local
+            || self.used
+            || self.compiler_used
+            || self.kind.is_macho_initializer()
+            || self.section.is_some()
     }
 }
 
@@ -492,6 +511,9 @@ pub fn unpack_loc(loc: u64) -> (u32, u32, u32) {
 pub struct ModuleDecls {
     pub funcs: Vec<FuncDecl>,
     pub datas: Vec<DataDecl>,
+    /// Alternate symbols aliasing an existing data definition.
+    #[serde(skip)]
+    pub data_aliases: Vec<DataAlias>,
     /// Panics unwind (`panic=unwind`): a call may leave its caller through
     /// an unwind edge ([`InstData::Invoke`](crate::InstData::Invoke)) or,
     /// without one, straight out of the function, unless the callee is
@@ -626,10 +648,24 @@ impl ModuleDecls {
             bytes: Vec::new(),
             relocs: Vec::new(),
             used: false,
+            compiler_used: false,
             section: None,
         });
         self.data_names.insert_unique_with_hash(hash, id.0);
         id
+    }
+
+    /// Adds a symbol alias targeting `target`, or upgrades an existing alias
+    /// with the same name when `linkage` has higher linker precedence.
+    pub fn add_data_alias(&mut self, name: &str, target: DataId, linkage: Linkage) {
+        if let Some(existing) = self.data_aliases.iter_mut().find(|a| a.name == name) {
+            if linkage.supersedes(existing.linkage) {
+                existing.target = target;
+                existing.linkage = linkage;
+            }
+            return;
+        }
+        self.data_aliases.push(DataAlias { name: name.to_string(), target, linkage });
     }
 
     /// Defines (or redefines) the contents of a data object.
@@ -1018,21 +1054,24 @@ pub fn try_merge_modules(mods: Vec<Module>) -> Result<Module, String> {
                         e
                     } else {
                         // A duplicate definition: one body stays, the first
-                        // one - unless only this module brought a body.
-                        if defined && el == d.linkage {
-                            if edef {
-                                home[e.index()] = HOME_SHARED;
-                            } else {
-                                let ed = &mut out.decls.funcs[e.index()];
-                                let mut replacement = d;
-                                replacement.noreturn |= ed.noreturn;
-                                replacement.nounwind |= ed.nounwind;
-                                replacement.cold |= ed.cold;
-                                replacement.drop_glue |= ed.drop_glue;
-                                replacement.align = replacement.align.max(ed.align);
-                                *ed = replacement;
-                                keep[i] = true;
+                        // one - unless only this module brought a body. The
+                        // linkages need not match: a declaration of one
+                        // linkage and the body under another name one symbol.
+                        if defined && !edef {
+                            let ed = &mut out.decls.funcs[e.index()];
+                            let mut replacement = d;
+                            replacement.noreturn |= ed.noreturn;
+                            replacement.nounwind |= ed.nounwind;
+                            replacement.cold |= ed.cold;
+                            replacement.drop_glue |= ed.drop_glue;
+                            replacement.align = replacement.align.max(ed.align);
+                            if el.supersedes(replacement.linkage) {
+                                replacement.linkage = el;
                             }
+                            *ed = replacement;
+                            keep[i] = true;
+                        } else if defined && el == d.linkage {
+                            home[e.index()] = HOME_SHARED;
                         }
                         e
                     }
@@ -1085,6 +1124,7 @@ pub fn try_merge_modules(mods: Vec<Module>) -> Result<Module, String> {
                     } else {
                         let ed = &mut out.decls.datas[e.index()];
                         ed.used |= d.used;
+                        ed.compiler_used |= d.compiler_used;
                         if d.linkage.supersedes(el) {
                             ed.linkage = d.linkage;
                             ed.kind = d.kind;
@@ -1112,6 +1152,9 @@ pub fn try_merge_modules(mods: Vec<Module>) -> Result<Module, String> {
                 for r in &mut relocs { r.target = map_sym(r.target); }
             }
             out.decls.define_data(id, align, bytes, relocs);
+        }
+        for a in decls.data_aliases {
+            out.decls.add_data_alias(&a.name, dmap[a.target.index()], a.linkage);
         }
         if out.bodies.len() < out.decls.funcs.len() {
             out.bodies.resize_with(out.decls.funcs.len(), || None);
@@ -1251,6 +1294,13 @@ pub fn remove_datas(m: &mut Module, dead: &BitSet) -> usize {
         }
         m.decls.push_data_unique(d);
     }
+    m.decls.data_aliases.retain_mut(|a| {
+        if dead.contains(a.target.index()) {
+            return false;
+        }
+        a.target = dmap[a.target.index()];
+        true
+    });
     let last = next.saturating_sub(1);
     for body in m.bodies.iter_mut().flatten() {
         for inst in body.insts.iter_mut() {
@@ -1421,7 +1471,9 @@ fn merge_identical_consts_inner(m: &mut Module, merge_into_statics: bool) -> usi
         let root = rep[i] as usize;
         if root != i {
             let used = m.decls.datas[i].used;
+            let compiler_used = m.decls.datas[i].compiler_used;
             m.decls.datas[root].used |= used;
+            m.decls.datas[root].compiler_used |= compiler_used;
         }
     }
     // Compact the table and renumber the references (two passes so a constant
@@ -1453,6 +1505,9 @@ fn merge_identical_consts_inner(m: &mut Module, merge_into_statics: bool) -> usi
             }
         }
         m.decls.push_data_unique(d);
+    }
+    for a in &mut m.decls.data_aliases {
+        a.target = dmap[a.target.index()];
     }
     let rewrite_body = |body: &mut Function| {
         for inst in body.insts.iter_mut() {

@@ -209,11 +209,17 @@ fn write_decls(out: &mut String, d: &ModuleDecls, has_body: impl Fn(FuncId) -> b
         if dd.used {
             out.push_str(" used");
         }
+        if dd.compiler_used {
+            out.push_str(" compiler_used");
+        }
         if let Some(s) = &dd.section {
             out.push_str(" section ");
             write_bytes(out, s.as_bytes());
         }
         writeln!(out)?;
+    }
+    for a in &d.data_aliases {
+        writeln!(out, "data_alias @{} {} @{}", a.name, a.linkage.name(), d.datas[a.target.index()].name)?;
     }
     Ok(())
 }

@@ -413,7 +413,7 @@ fn try_one(f: &mut Function, cx: &PassCtx, ix: &Index, ab: Block, ai: Inst) -> b
             InstData::MemOp { args: [dst, _, _], .. } => alias.may_alias(&loc(f, dst, 0, u64::MAX), &sl),
             // A `no_write` callee neither changes nor frees `src`.
             InstData::Call { .. } | InstData::CallIndirect { .. } => !is_read(i) && crate::fnattr::inst_clobbers(cx, d),
-            ref d => d.writes_memory(),
+            ref d => d.writes_memory() || d.is_sync_barrier(),
         }
     };
     for &b in &f.layout {
