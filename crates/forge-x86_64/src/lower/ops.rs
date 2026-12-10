@@ -1110,6 +1110,9 @@ impl<'a> Lower<'a> {
         }
         let bits = ty.bits();
         let sz = op_sz(ty);
+        if bits >= 32 && matches!(op, BinaryOp::Imul | BinaryOp::Smulhi | BinaryOp::Umulhi) && self.mul_both_words(op, a, b, rd) {
+            return Ok(());
+        }
         match op {
             BinaryOp::Iadd | BinaryOp::Isub | BinaryOp::Band | BinaryOp::Bor | BinaryOp::Bxor => {
                 if bits == 64 && matches!(op, BinaryOp::Iadd | BinaryOp::Isub) && self.add_with_carry(inst, op, a, b, rd) {
@@ -1488,6 +1491,67 @@ impl<'a> Lower<'a> {
             }
         }
         Ok(())
+    }
+
+    /// Both words of a product from one `mul`/`imul`: this multiply and one
+    /// of the same two operands just before it in the block, one the low
+    /// word (`imul`) and the other the high word (`umulhi`/`smulhi`), as
+    /// i128 legalization leaves them. The one-operand form writes the low
+    /// word to RAX and the high word to RDX, and the low word is the same
+    /// signed or unsigned.
+    fn mul_both_words(&mut self, op: BinaryOp, a: Value, b: Value, rd: Reg) -> bool {
+        /// Instructions before this one that are searched for its partner.
+        const WINDOW: usize = 8;
+        let f = self.f;
+        let preceding = &f.block_insts(Block(self.cur_block))[..self.cur_pos];
+        let (ra, rb) = (f.resolve(a), f.resolve(b));
+        let low = op == BinaryOp::Imul;
+        let mut found = None;
+        for (at, &pi) in preceding.iter().enumerate().rev().take(WINDOW) {
+            let d = f.inst(pi);
+            if !d.is_pure() {
+                break;
+            }
+            if self.c.fused[pi.index()] || self.c.hoist_to[pi.index()] != NONE {
+                continue;
+            }
+            if let InstData::Binary { op: pop, args: [pa, pb] } = *d
+                && (if low { matches!(pop, BinaryOp::Smulhi | BinaryOp::Umulhi) } else { pop == BinaryOp::Imul })
+                && ((f.resolve(pa), f.resolve(pb)) == (ra, rb) || (f.resolve(pa), f.resolve(pb)) == (rb, ra))
+            {
+                found = Some((at, pi, pop));
+                break;
+            }
+        }
+        let Some((at, pi, pop)) = found else { return false };
+        let pr = f.first_result(pi);
+        if self.c.uses[pr.index()] == 0 {
+            return false;
+        }
+        // The partner is computed here, at this multiply: nothing in between may
+        // read it.
+        let mut read = false;
+        for &mid in &preceding[at + 1..] {
+            if !self.c.fused[mid.index()] {
+                f.for_each_arg(mid, |v| read |= f.resolve(v) == pr);
+            }
+        }
+        if read {
+            return false;
+        }
+        let prd = self.vreg(pr);
+        self.c.fused[pi.index()] = true;
+        self.consume(a);
+        self.consume(b);
+        let high_op = if low { pop } else { op };
+        let (lo, hi) = if low { (rd, prd) } else { (prd, rd) };
+        let rn = self.reg(a);
+        let rm = self.reg(b);
+        self.emit(MInst::Mov { rd: rr(RAX), rm: rn });
+        self.emit(MInst::Mul1 { signed: high_op == BinaryOp::Smulhi, sz: op_sz(self.ty(a)), rm });
+        self.emit(MInst::Mov { rd: lo, rm: rr(RAX) });
+        self.emit(MInst::Mov { rd: hi, rm: rr(RDX) });
+        true
     }
 
     /// Combine complementary constant shifts, or the zero-count-safe
