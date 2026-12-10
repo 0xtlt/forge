@@ -118,7 +118,7 @@ User-facing variables (`FORGE_HOME`, `FORGE_STORE`, `FORGE_POWER`, `FORGE_THREAD
 | `FORGE_UNWIND_CALL_COST=<n>` | Extra inlining cost per call that may unwind |
 | `FORGE_NO_UNWIND=1` | Compile without unwinding: no cleanup pads or LSDAs |
 | `FORGE_NO_DEBUGINFO=1` | No DWARF even with `-Cdebuginfo` |
-| `FORGE_NO_ICF=1` | No identical-code folding in the object writer |
+| `FORGE_NO_ICF=1` | No identical-code folding in the object writer (as `-Z merge-functions=disabled`) |
 | `FORGE_NO_DEVIRT=1`, `FORGE_NO_ARGFACTS=1`, `FORGE_NO_FASTPATH=1`, `FORGE_NO_PARAM_MERGE=1` | Turn off individual optimizations (see [`forge-opt`](../crates/forge-opt/README.md)) |
 | `FORGE_NO_ALLOC_REDIRECT=1`, `FORGE_NO_ALLOC_FAST_PATH=1` | Executables call the `__rust_alloc` shim, and no direct `malloc` / `free` (64-bit Apple and Linux GNU/musl) |
 | `FORGE_AARCH64_FP16=0` | Promote `f16` arithmetic to `f32` on AArch64 (see [`f16`](f16.md)) |

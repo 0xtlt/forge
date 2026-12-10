@@ -250,6 +250,16 @@ fn opt_size_of(policy: crate::backend::InlinePolicy) -> crate::backend::ir::OptS
     }
 }
 
+/// Whether identical function bodies may share code: `-Z merge-functions`
+/// (the target's setting when not given), off only when it is `disabled`.
+fn merge_functions_enabled(tcx: TyCtxt<'_>) -> bool {
+    #[cfg(forge_rustc_1_100)]
+    let merge = tcx.sess.merge_functions();
+    #[cfg(not(forge_rustc_1_100))]
+    let merge = tcx.sess.opts.unstable_opts.merge_functions.unwrap_or(tcx.sess.target.merge_functions);
+    merge != rustc_target::spec::MergeFunctions::Disabled
+}
+
 fn compile_options(tcx: TyCtxt<'_>) -> crate::backend::CompileOptions {
     crate::backend::CompileOptions {
         triple: rustc_codegen_ssa::back::versioned_llvm_target(tcx.sess).into_owned(),
@@ -265,6 +275,7 @@ fn compile_options(tcx: TyCtxt<'_>) -> crate::backend::CompileOptions {
         tls: tls_options(tcx),
         static_reloc: tcx.sess.relocation_model() == rustc_target::spec::RelocModel::Static,
         no_unique_section_names: tcx.sess.opts.unstable_opts.no_unique_section_names,
+        fold_identical: merge_functions_enabled(tcx),
         pgo: crate::pgo_mode().unwrap_or_default(),
     }
 }
@@ -558,7 +569,7 @@ fn whole_program_key(module: &ForgeModule, name: &str, cache_id: &[u8], lto: &[u
         exports.key_into(&mut k);
     }
     let o = &module.opts;
-    k.field(format!("{:?}", (&o.triple, level_number(o.opt_level), o.verify, o.function_sections, &o.import_redirects, &o.system_alloc, o.inline_policy, o.tls, o.static_reloc, o.no_unique_section_names)).as_bytes());
+    k.field(format!("{:?}", (&o.triple, level_number(o.opt_level), o.verify, o.function_sections, &o.import_redirects, &o.system_alloc, o.inline_policy, o.tls, o.static_reloc, o.no_unique_section_names, o.fold_identical)).as_bytes());
     crate::lto::key_pgo_into(&o.pgo, &mut k);
     for list in [&module.crate_private, &module.lto_private, &module.asm_syms] {
         k.field(&(list.len() as u64).to_le_bytes());
@@ -1435,6 +1446,96 @@ fn main() {
             String::from_utf8_lossy(&out.stderr),
         );
         assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "sum=136:64");
+    }
+}
+
+/// `-Z merge-functions=disabled` stops identical code folding: two functions
+/// with the same machine code keep distinct addresses, as they do with
+/// LLVM's MergeFunctions pass off. Without it they are folded, as LLVM folds
+/// them by default.
+#[test]
+fn merge_functions_disabled_keeps_function_addresses_distinct() {
+    use std::process::Command;
+
+    let lib_name = if cfg!(target_os = "windows") {
+        "rustc_codegen_forge.dll"
+    } else if cfg!(target_os = "macos") {
+        "librustc_codegen_forge.dylib"
+    } else {
+        "librustc_codegen_forge.so"
+    };
+    let plugin = std::env::var_os("FORGE_BACKEND").map(PathBuf::from).or_else(|| {
+        let exe = std::env::current_exe().ok()?;
+        exe.ancestors().take(6).map(|d| d.join(lib_name)).find(|p| p.is_file())
+    });
+    let Some(plugin) = plugin.filter(|p| p.is_file()) else {
+        eprintln!("skipped: {lib_name} not built yet");
+        return;
+    };
+    let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+
+    struct Cleanup(PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let dir = Cleanup(std::env::temp_dir().join(format!("forge-merge-functions-{}", std::process::id())));
+    let _ = std::fs::remove_dir_all(&dir.0);
+    std::fs::create_dir_all(&dir.0).unwrap();
+    let rs_path = dir.0.join("merge_functions.rs");
+    std::fs::write(
+        &rs_path,
+        r#"
+use std::hint::black_box;
+
+#[inline(never)]
+#[no_mangle]
+pub fn fold_a(x: u64) -> u64 {
+    x.wrapping_mul(0x9e3779b97f4a7c15).rotate_left(17) ^ 0xdead_beef
+}
+#[inline(never)]
+#[no_mangle]
+pub fn fold_b(x: u64) -> u64 {
+    x.wrapping_mul(0x9e3779b97f4a7c15).rotate_left(17) ^ 0xdead_beef
+}
+
+fn main() {
+    // `black_box`: the addresses are compared at run time, not folded.
+    let a = black_box(fold_a as usize);
+    let b = black_box(fold_b as usize);
+    println!("{}", a == b);
+}
+"#,
+    )
+    .unwrap();
+
+    for (flag, folded) in [(None, true), (Some("-Zmerge-functions=disabled"), false)] {
+        let exe = dir.0.join(if folded { "folded" } else { "distinct" });
+        let mut cmd = Command::new(&rustc);
+        cmd.arg(format!("-Zcodegen-backend={}", plugin.display()))
+            .args(["--edition=2021", "--crate-name=merge_functions", "-Copt-level=2", "-Ccodegen-units=1"])
+            .arg(&rs_path)
+            .arg("-o")
+            .arg(&exe);
+        if let Some(flag) = flag {
+            cmd.arg(flag);
+        }
+        let compile = cmd.output().unwrap();
+        assert!(
+            compile.status.success(),
+            "rustc {flag:?} failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&compile.stdout),
+            String::from_utf8_lossy(&compile.stderr),
+        );
+        let run = Command::new(&exe).output().unwrap();
+        assert!(run.status.success(), "running the {flag:?} binary failed");
+        assert_eq!(
+            String::from_utf8_lossy(&run.stdout).trim(),
+            folded.to_string(),
+            "with {flag:?}, two identical functions {} share one address",
+            if folded { "must" } else { "must not" },
+        );
     }
 }
 

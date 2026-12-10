@@ -66,6 +66,10 @@ pub struct CompileOptions {
     /// `-Zno-unique-section-names`: on ELF, per-function and per-object
     /// sections are named `.text`, `.rodata`, ... instead of `.text.<name>`.
     pub no_unique_section_names: bool,
+    /// Identical code folding (`-Z merge-functions`, on unless rustc's
+    /// MergeFunctions option is `disabled`): functions with the same machine
+    /// code share one body, and identical anonymous constants one copy.
+    pub fold_identical: bool,
     /// Native Forge PGO mode (`FORGE_PGO_GEN` / `FORGE_PGO_USE`).
     pub pgo: PgoMode,
 }
@@ -100,6 +104,7 @@ impl Default for CompileOptions {
             tls: TlsOptions::default(),
             static_reloc: false,
             no_unique_section_names: false,
+            fold_identical: true,
             pgo: PgoMode::Off,
         }
     }
@@ -357,7 +362,7 @@ pub fn compile_module_hooked(
     lap("codegen");
     let object_opts = forge_object::ObjectOptions {
         unwind_info: true,
-        fold_identical: opts.opt_level != OptLevel::O0,
+        fold_identical: opts.opt_level != OptLevel::O0 && opts.fold_identical,
         static_reloc: opts.static_reloc,
         no_unique_section_names: opts.no_unique_section_names,
     };
@@ -720,6 +725,7 @@ block7:
                     tls: Default::default(),
                     static_reloc: false,
                     no_unique_section_names: false,
+                    fold_identical: true,
                     pgo: PgoMode::Off,
                 };
                 let object = compile_module(module, &opts).unwrap_or_else(|e| panic!("{triple} {opt_level:?}: {e}"));
