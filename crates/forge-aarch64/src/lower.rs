@@ -1221,6 +1221,23 @@ impl<'a> Lower<'a> {
         }
     }
 
+    /// `v = trunc.i32 (ushr.i64 w, k)` with a constant `0 < k < 64`, all in
+    /// `at`'s block: 32 bits of a word from bit `k` (its high half
+    /// `(w >> 32) as u32` for `k = 32`), the `lsr #k` operand of an `x`-form
+    /// `add`/`sub` at `at` (see `word_bits_operand`): `w` and `k`. Static, so
+    /// that `known_zext_base` agrees with what is lowered.
+    fn word_bits(&self, v: Value, at: Inst) -> Option<(Value, u8)> {
+        let v = self.f.resolve(v);
+        let block = self.c.inst_block[at.index()];
+        let def = |v: Value| self.f.value_inst(v).filter(|d| self.c.inst_block[d.index()] == block);
+        let InstData::Unary { op: UnaryOp::Trunc, ty: Type::I32, arg } = *self.f.inst(def(v)?) else { return None };
+        let InstData::Binary { op: BinaryOp::Ushr, args: [w, k] } = *self.f.inst(def(self.f.resolve(arg))?) else {
+            return None;
+        };
+        let k = self.iconst(k).filter(|k| (1..64).contains(k))?;
+        (self.ty(w) == Type::I64).then_some((w, k as u8))
+    }
+
     /// True if the 64-bit register of `v` is known to hold the zero-extended value.
     fn known_zext(&self, v: Value) -> bool {
         if self.known_zext_base(v) {
@@ -1262,10 +1279,22 @@ impl<'a> Lower<'a> {
                     Some(k) => ty.bits() <= 32 && k & (ty.bits() as u64 - 1) != 0,
                     None => ty.bits() == 32,
                 },
+                // The other 32-bit shifts and rotates are `lsl/asr/ror w`
+                // (`ubfm/sbfm/extr w`, `lslv/asrv/rorv w`), unless a
+                // constant amount is 0 modulo 32 (a plain `mov`).
+                InstData::Binary { op: BinaryOp::Ishl | BinaryOp::Sshr | BinaryOp::Rotl | BinaryOp::Rotr, args } => {
+                    ty == Type::I32 && self.iconst(args[1]).is_none_or(|k| k & 31 != 0)
+                }
+                // An addition or subtraction of bits of a word may be the
+                // `x` form (`add x, x, x, lsr #32`, see `word_bits`).
+                InstData::Binary { op: BinaryOp::Iadd, args } if ty == Type::I32 => {
+                    !args.iter().any(|&a| self.word_bits(a, i).is_some())
+                }
+                InstData::Binary { op: BinaryOp::Isub, args } if ty == Type::I32 => self.word_bits(args[1], i).is_none(),
                 // 32-bit arithmetic / unary ops emit a `w` instruction, which
                 // clears the upper half of its register.
                 InstData::Binary {
-                    op: BinaryOp::Iadd | BinaryOp::Isub | BinaryOp::Imul | BinaryOp::Bor | BinaryOp::Bxor
+                    op: BinaryOp::Imul | BinaryOp::Bor | BinaryOp::Bxor
                         | BinaryOp::Sdiv | BinaryOp::Udiv | BinaryOp::Srem | BinaryOp::Urem,
                     ..
                 } => ty == Type::I32,

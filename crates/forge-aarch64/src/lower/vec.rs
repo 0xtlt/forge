@@ -20,6 +20,22 @@ pub(super) fn esize(shape: VecShape) -> u8 {
     }
 }
 
+/// The pairwise instruction for a lane-wise `op` of `shape`: `addp` for any
+/// integer lanes, `umaxp`/`uminp`/`smaxp`/`sminp` for lanes of up to 32
+/// bits, `faddp` (whose first operand of each pair is the even lane).
+fn pairwise_op(op: BinaryOp, shape: VecShape) -> Option<VecOp3> {
+    let narrow = !shape.is_float() && shape.lane_bits() <= 32;
+    Some(match op {
+        BinaryOp::Iadd if !shape.is_float() => VecOp3::Addp,
+        BinaryOp::Umax if narrow => VecOp3::Umaxp,
+        BinaryOp::Umin if narrow => VecOp3::Uminp,
+        BinaryOp::Smax if narrow => VecOp3::Smaxp,
+        BinaryOp::Smin if narrow => VecOp3::Sminp,
+        BinaryOp::Fadd if matches!(shape, VecShape::F32x4 | VecShape::F64x2) => VecOp3::Faddp,
+        _ => return None,
+    })
+}
+
 fn splat_bits(lane_bits: u32, x: u64) -> u128 {
     let m = u128::MAX >> (128 - lane_bits);
     let e = x as u128 & m;
@@ -769,6 +785,40 @@ impl<'a> Lower<'a> {
         false
     }
 
+    /// The two operands `[x, y]` when `a` and `b` are single-use shuffles
+    /// in this block that take the even and the odd lanes of `shape` from
+    /// the concatenation `x:y` (`uzp1` and `uzp2`): `a` the even ones, or
+    /// either one when `commutes`. Also returns the shuffles.
+    fn pairwise_halves(&self, inst: Inst, a: Value, b: Value, shape: VecShape, commutes: bool) -> Option<([Inst; 2], Value, Value)> {
+        let lb = (shape.lane_bits() / 8) as usize;
+        let shuffle = |v: Value| {
+            let d = self.fusable(v, inst)?;
+            let InstData::Shuffle { args: [p, q], idx } = *self.f.inst(d) else { return None };
+            Some((d, [self.f.resolve(p), self.f.resolve(q)], idx))
+        };
+        let (da, aa, ia) = shuffle(a)?;
+        let (db, ab, ib) = shuffle(b)?;
+        if da == db {
+            return None;
+        }
+        // The source register and byte of output byte `k` of a shuffle.
+        let src = |args: [Value; 2], idx: [u8; 16], k: usize| (idx[k] < 32).then(|| (args[usize::from(idx[k] >= 16)], idx[k] % 16));
+        // `x` supplies the low half of each result, `y` the high half.
+        let x = src(aa, ia, 0)?.0;
+        let y = src(aa, ia, 8)?.0;
+        // Byte `k` of the even (`odd` = 0) or odd (1) lanes of `x:y`.
+        let want = |odd: usize, k: usize| {
+            let c = (2 * (k / lb) + odd) * lb + k % lb;
+            (if c < 16 { x } else { y }, (c % 16) as u8)
+        };
+        let is = |args, idx, odd| (0..16).all(|k| src(args, idx, k) == Some(want(odd, k)));
+        if is(aa, ia, 0) && is(ab, ib, 1) || commutes && is(aa, ia, 1) && is(ab, ib, 0) {
+            Some(([da, db], x, y))
+        } else {
+            None
+        }
+    }
+
     fn lower_vbinary(&mut self, inst: Inst, op: BinaryOp, shape: VecShape, a: Value, b: Value, res: Value) -> R<()> {
         use BinaryOp::*;
         let size = esize(shape);
@@ -808,24 +858,24 @@ impl<'a> Lower<'a> {
                 }
             }
         }
-        // zip1(x, y) + zip2(x, y) = [x0 + x1, y0 + y1]: pairwise add.
-        if op == Fadd && shape == VecShape::F64x2
-            && let (Some(d1), Some(d2)) = (self.fusable(a, inst), self.fusable(b, inst))
-            && d1 != d2
-            && let (InstData::Shuffle { args: [x, y], idx: i1 }, InstData::Shuffle { args: [x2, y2], idx: i2 }) = (*self.f.inst(d1), *self.f.inst(d2))
-            && self.f.resolve(x) == self.f.resolve(x2)
-            && self.f.resolve(y) == self.f.resolve(y2)
-            && self.f.resolve(x) != self.f.resolve(y)
-            && i1.iter().enumerate().all(|(k, &i)| i as usize == if k < 8 { k } else { 8 + k })
-            && i2.iter().enumerate().all(|(k, &i)| i as usize == if k < 8 { 8 + k } else { 16 + k })
+        // op(uzp1(x, y), uzp2(x, y)) = [x0 op x1, x2 op x3, .., y0 op y1, ..]:
+        // one pairwise instruction (`addp`, `umaxp`, ..., `faddp`), what the
+        // `vpaddq`/`vpmaxq`/`vpminq` intrinsics become (`vpmaxq_u8(v, v)`:
+        // `x == y`, both shuffles read one operand).
+        if let Some(pop) = pairwise_op(op, shape)
+            && let Some((fused, x, y)) = self.pairwise_halves(inst, a, b, shape, op != Fadd)
         {
-            self.fuse(d1);
-            self.fuse(d2);
+            for d in fused {
+                let InstData::Shuffle { args: [p, q], .. } = *self.f.inst(d) else { unreachable!() };
+                self.fuse(d);
+                self.consume(p);
+                self.consume(q);
+            }
+            self.c.uses[x.index()] += 1;
+            self.c.uses[y.index()] += 1;
             let rn = self.reg(x);
             let rm = self.reg(y);
-            self.consume(x2);
-            self.consume(y2);
-            self.emit(MInst::VecRRR { op: VecOp3::Faddp, size, rd, rn, rm });
+            self.emit(MInst::VecRRR { op: pop, size, rd, rn, rm });
             return Ok(());
         }
         // x * splat(s): fmul by element (one uop, no dup). Only a splat of

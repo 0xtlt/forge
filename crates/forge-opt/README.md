@@ -310,7 +310,9 @@ captured variable to a register across a loop yet.
 A slot is promoted when every use of its address (through `stack_addr` +
 constant `iadd`/`isub` chains) is the address of a non-volatile load or store
 (not the stored value), or an operand of a memcpy/memmove/memset with a
-constant length ≤ 128. If the address does escape (passed to a call, stored,
+constant length ≤ 128 (≤ 256 for a copy between two promotable slots that
+their fields cut into at most 32 pieces: a state of words passed by value
+from one temporary to the next, or for `v256` slots). If the address does escape (passed to a call, stored,
 used as a block argument, ...), the blocks reachable from the escaping uses
 keep memory semantics and everything else is still promoted: on every edge
 entering that escaped region the promoted fields are stored back to the slot.

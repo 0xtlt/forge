@@ -237,6 +237,7 @@ fn cases() -> Vec<(String, Vec<u32>)> {
             let t = arr[sz as usize];
             c(&format!("add v1.{t}, v2.{t}, v3.{t}"), enc_vec_rrr(O3::Add, sz, 1, 2, 3));
             c(&format!("sub v1.{t}, v2.{t}, v30.{t}"), enc_vec_rrr(O3::Sub, sz, 1, 2, 30));
+            c(&format!("addp v1.{t}, v2.{t}, v3.{t}"), enc_vec_rrr(O3::Addp, sz, 1, 2, 3));
             c(&format!("cmeq v1.{t}, v2.{t}, v3.{t}"), enc_vec_rrr(O3::Cmeq, sz, 1, 2, 3));
             c(&format!("cmgt v1.{t}, v2.{t}, v3.{t}"), enc_vec_rrr(O3::Cmgt, sz, 1, 2, 3));
             c(&format!("cmge v1.{t}, v2.{t}, v3.{t}"), enc_vec_rrr(O3::Cmge, sz, 1, 2, 3));
@@ -278,6 +279,10 @@ fn cases() -> Vec<(String, Vec<u32>)> {
                 c(&format!("smax v1.{t}, v2.{t}, v3.{t}"), enc_vec_rrr(O3::Smax, sz, 1, 2, 3));
                 c(&format!("umin v1.{t}, v2.{t}, v3.{t}"), enc_vec_rrr(O3::Umin, sz, 1, 2, 3));
                 c(&format!("umax v1.{t}, v2.{t}, v3.{t}"), enc_vec_rrr(O3::Umax, sz, 1, 2, 3));
+                c(&format!("smaxp v1.{t}, v2.{t}, v3.{t}"), enc_vec_rrr(O3::Smaxp, sz, 1, 2, 3));
+                c(&format!("sminp v1.{t}, v2.{t}, v3.{t}"), enc_vec_rrr(O3::Sminp, sz, 1, 2, 3));
+                c(&format!("umaxp v1.{t}, v2.{t}, v30.{t}"), enc_vec_rrr(O3::Umaxp, sz, 1, 2, 30));
+                c(&format!("uminp v31.{t}, v2.{t}, v3.{t}"), enc_vec_rrr(O3::Uminp, sz, 31, 2, 3));
                 c(&format!("addv {sc}1, v2.{t}"), enc_vec_reduce(VecRedOp::Addv, sz, 1, 2));
                 c(&format!("sminv {sc}1, v2.{t}"), enc_vec_reduce(VecRedOp::Sminv, sz, 1, 2));
                 c(&format!("smaxv {sc}1, v2.{t}"), enc_vec_reduce(VecRedOp::Smaxv, sz, 1, 2));
@@ -343,7 +348,7 @@ fn cases() -> Vec<(String, Vec<u32>)> {
         c("fmaxnmv s1, v2.4s", enc_vec_reduce(VecRedOp::Fmaxnmv, 2, 1, 2));
         for sz in [2u8, 3] {
             let t = farr(sz);
-            for (o, n) in [(O3::Fadd, "fadd"), (O3::Fsub, "fsub"), (O3::Fmul, "fmul"), (O3::Fdiv, "fdiv"), (O3::Fminnm, "fminnm"), (O3::Fmaxnm, "fmaxnm"), (O3::Fcmeq, "fcmeq"), (O3::Fcmgt, "fcmgt"), (O3::Fcmge, "fcmge")] {
+            for (o, n) in [(O3::Fadd, "fadd"), (O3::Fsub, "fsub"), (O3::Fmul, "fmul"), (O3::Fdiv, "fdiv"), (O3::Fminnm, "fminnm"), (O3::Fmaxnm, "fmaxnm"), (O3::Fcmeq, "fcmeq"), (O3::Fcmgt, "fcmgt"), (O3::Fcmge, "fcmge"), (O3::Faddp, "faddp")] {
                 c(&format!("{n} v1.{t}, v2.{t}, v3.{t}"), enc_vec_rrr(o, sz, 1, 2, 3));
             }
             for (o, n) in [

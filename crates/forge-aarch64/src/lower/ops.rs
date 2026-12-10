@@ -388,6 +388,21 @@ impl<'a> Lower<'a> {
         Some((r, sh, k as u8))
     }
 
+    /// A single-use `trunc.i32 (ushr.i64 w, k)` (see [`Lower::word_bits`])
+    /// fused into `user`: the register of `w` and `k`, the `lsr #k`
+    /// operand of an `x`-form instruction whose low 32 bits are the result.
+    pub(super) fn word_bits_operand(&mut self, v: Value, user: Inst) -> Option<(Reg, u8)> {
+        let (w, k) = self.word_bits(v, user)?;
+        let t = self.fusable(v, user)?;
+        let InstData::Unary { arg, .. } = *self.f.inst(t) else { unreachable!() };
+        let d = self.fusable(arg, t)?;
+        let InstData::Binary { args: [_, amount], .. } = *self.f.inst(d) else { unreachable!() };
+        self.fuse(t);
+        self.fuse(d);
+        self.consume(amount);
+        Some((self.reg(w), k))
+    }
+
     /// The factors of the multiplication `mul`, with the negation of one
     /// of them taken off when it has no other use (`(-x) * y`): the
     /// factors, and whether the product is the opposite of theirs.
@@ -1477,6 +1492,16 @@ impl<'a> Lower<'a> {
             if let Some((rm, shift, amt)) = self.shifted_operand(y, inst, ty) {
                 let rn = self.reg(x);
                 self.emit(MInst::AluRRRShift { op, sz, rd, rn, rm, shift, amt });
+                return;
+            }
+            // Bits of a 64-bit word (`(w >> 32) as u32`): the `x` form,
+            // whose low 32 bits are the 32-bit result (the bits above an
+            // `i32` are undefined; see `known_zext_base`).
+            if bits == 32
+                && let Some((rm, amt)) = self.word_bits_operand(y, inst)
+            {
+                let rn = self.reg(x);
+                self.emit(MInst::AluRRRShift { op, sz: Size::X, rd, rn, rm, shift: ShiftOp::Lsr, amt });
                 return;
             }
         }
