@@ -3758,7 +3758,9 @@ fn reassembled_vector_source(c: &Cx, shape: VecShape, lane: u8, v: Value, x: Val
         let Some(InstData::ExtractLane { shape: s2, lane: l2, arg }) = c.def(cur) else {
             return None;
         };
-        (s2.lane_bits() == bits && l2 == want_lane).then(|| c.f.resolve(arg))
+        // A wider extract reads the low lanes of a 256-bit value, so a
+        // 128-bit chain rebuilt from them is its low half, not the whole.
+        (s2.lane_bits() == bits && l2 == want_lane && !s2.wide()).then(|| c.f.resolve(arg))
     };
     let src = extract_src(x, lane)?;
     let lanes = shape.lanes() as usize;
@@ -5016,6 +5018,37 @@ block0(v: v128):
                 let id = orig.decls.func_by_name(name).unwrap();
                 check_refines(&run_outcome(&orig, id, &args, 100), &run_outcome(&m, id, &args, 100)).unwrap();
             }
+        }
+    }
+
+    #[test]
+    fn lane_reassembly_ignores_a_wider_extract() {
+        use forge_interp::{check_refines, run_outcome};
+        // extractlane.i64x4 of a 256-bit value reads the same bits as the
+        // low v128 half, so a chain rebuilding an i64x2 from two of its
+        // lanes rebuilds vhalf.lo(src), not src.
+        let src = r#"
+func @f(v128, v128) -> v128 export {
+block0(v0: v128, v1: v128):
+  w = vconcat v0, v1
+  lo = extractlane.i64x4 w, 0
+  hi = extractlane.i64x4 w, 1
+  s = splat.i64x2 lo
+  r = insertlane.i64x2 s, hi, 1
+  return r
+}
+"#;
+        let orig = parse_module(src).unwrap();
+        let mut m = orig.clone();
+        let id = m.decls.func_by_name("f").unwrap();
+        let cx = PassCtx { decls: &m.decls, level: crate::OptLevel::O2, attrs: None };
+        crate::run_passes(&["instcombine", "dce"], m.bodies[id.index()].as_mut().unwrap(), &cx);
+        verify_module(&m).unwrap();
+        let ir = forge_ir::print::function_to_string(m.body(id).unwrap(), Some(&m.decls));
+        assert!(ir.contains("insertlane.i64x2"), "the chain must stay: it is not the v256 source\n{ir}");
+        for bits in [0x0123_4567_89ab_cdef_fedc_ba98_7654_3210u128, 0u128, u128::MAX] {
+            let args = [Val::new(Type::V128, bits), Val::new(Type::V128, !bits)];
+            check_refines(&run_outcome(&orig, id, &args, 100), &run_outcome(&m, id, &args, 100)).unwrap();
         }
     }
 }
