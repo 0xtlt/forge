@@ -27,6 +27,7 @@ use crate::inst::*;
 use crate::regs::*;
 
 mod asm;
+mod evex;
 mod ops;
 mod switch;
 mod v512;

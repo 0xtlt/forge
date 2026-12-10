@@ -35,6 +35,10 @@ impl VecWidth {
 enum RegKind {
     Gpr { byte: bool },
     Vec(VecWidth),
+    /// AVX-512 opmask `k1..k7`, staged with `kmovq` when the function has
+    /// AVX-512BW (`wide`: rustc admits 32- and 64-bit `kreg` values only then)
+    /// and `kmovw` otherwise. Volatile on SysV and Win64.
+    Mask { wide: bool },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -46,6 +50,17 @@ impl Reg {
     fn is_vector(self) -> bool {
         matches!(self.kind, RegKind::Vec(_))
     }
+    fn is_gpr(self) -> bool {
+        matches!(self.kind, RegKind::Gpr { .. })
+    }
+    /// The allocation bank (vector or not) and bit: opmasks take bits `16..23`
+    /// of the general register bank.
+    fn bit(self) -> (bool, u32) {
+        match self.kind {
+            RegKind::Mask { .. } => (false, 16 + self.n),
+            _ => (self.is_vector(), self.n),
+        }
+    }
     /// True for YMM/ZMM registers and upper AVX-512 registers (`16..31`).
     fn is_wide_vector(self) -> bool {
         matches!(self.kind, RegKind::Vec(VecWidth::Ymm | VecWidth::Zmm))
@@ -55,9 +70,17 @@ impl Reg {
     /// Upper registers `16..31` use 512-bit `vmovdqu64` (AVX-512F baseline, no AVX-512VL needed).
     fn transfer_width(self) -> Option<VecWidth> {
         match self.kind {
-            RegKind::Gpr { .. } => None,
+            RegKind::Gpr { .. } | RegKind::Mask { .. } => None,
             RegKind::Vec(_) if self.n >= 16 => Some(VecWidth::Zmm),
             RegKind::Vec(w) => Some(w),
+        }
+    }
+    /// The `kmov` suffix and memory size that stage an opmask operand.
+    fn kmov(self) -> Option<(char, &'static str)> {
+        match self.kind {
+            RegKind::Mask { wide: true } => Some(('q', "qword")),
+            RegKind::Mask { wide: false } => Some(('w', "word")),
+            _ => None,
         }
     }
     fn transfer_bytes(self) -> usize {
@@ -71,6 +94,7 @@ impl Reg {
     }
     fn name(self, modifier: Option<char>) -> Option<String> {
         match self.kind {
+            RegKind::Mask { .. } => modifier.is_none().then(|| format!("k{}", self.n)),
             RegKind::Vec(width) => {
                 let prefix = match modifier {
                     None => match width {
@@ -113,6 +137,10 @@ fn explicit(name: &str) -> Option<Reg> {
             });
         }
     }
+    // `k0` is not an operand register (rustc's `kreg0`): only a clobber.
+    if let Some(n) = name.strip_prefix('k').and_then(|s| parse_reg_index(s, 8)) {
+        return (n != 0).then_some(Reg { kind: RegKind::Mask { wide: false }, n });
+    }
     for n in 0..16 {
         let r = Reg {
             kind: RegKind::Gpr { byte: false },
@@ -140,13 +168,19 @@ enum Clobber {
     /// Upper vector register `16..31`: volatile on SysV & Win64 (not tracked in `ops`),
     /// but still occupies bit `n` in the vector `used` masks during allocation.
     UpperVec(u32),
-    /// Volatile register not tracked by Forge's x86-64 allocator (`st(0..7)`, `mm0..7`, `k0..7`, `tmm0..7`).
+    /// Opmask `k0..7`: volatile and never live across a Forge instruction, so
+    /// only `kreg` operands of the same block must avoid it.
+    Mask(u32),
+    /// Volatile register not tracked by Forge's x86-64 allocator (`st(0..7)`, `mm0..7`, `tmm0..7`).
     Ignored,
 }
 /// Resolve an explicit register name for a clobber (`Out { place: None }`).
 /// Wide vector clobbers on `0..15` (including from `clobber_abi`) alias `xmm0..15`
 /// without forcing AVX/AVX-512 save/restore or `vzeroupper`.
 fn explicit_clobber(name: &str) -> Option<Clobber> {
+    if let Some(n) = name.strip_prefix('k').and_then(|s| parse_reg_index(s, 8)) {
+        return Some(Clobber::Mask(n));
+    }
     if let Some(r) = explicit(name) {
         return Some(match r.kind {
             RegKind::Vec(_) if r.n < 16 => Clobber::Tracked(Reg {
@@ -155,6 +189,7 @@ fn explicit_clobber(name: &str) -> Option<Clobber> {
             }),
             RegKind::Vec(_) => Clobber::UpperVec(r.n),
             RegKind::Gpr { .. } => Clobber::Tracked(r),
+            RegKind::Mask { .. } => Clobber::Mask(r.n),
         });
     }
     if let Some(n) = ["ah", "ch", "dh", "bh"].iter().position(|&r| r == name) {
@@ -171,7 +206,7 @@ fn explicit_clobber(name: &str) -> Option<Clobber> {
     {
         return Some(Clobber::Ignored);
     }
-    if ["mm", "k", "tmm"]
+    if ["mm", "tmm"]
         .iter()
         .any(|p| name.strip_prefix(p).and_then(|s| parse_reg_index(s, 8)).is_some())
     {
@@ -203,7 +238,8 @@ fn mark_used_idx(vector: bool, n: u32, early: bool, late: bool, early_used: &mut
     }
 }
 fn mark_used(reg: Reg, early: bool, late: bool, early_used: &mut [u32; 2], late_used: &mut [u32; 2]) {
-    mark_used_idx(reg.is_vector(), reg.n, early, late, early_used, late_used);
+    let (vector, n) = reg.bit();
+    mark_used_idx(vector, n, early, late, early_used, late_used);
 }
 fn allocate_pending(
     ops: &mut [Op],
@@ -220,6 +256,7 @@ fn allocate_pending(
             RegKind::Vec(VecWidth::Ymm) => (0..16).collect(),
             RegKind::Vec(VecWidth::Xmm) => (0..16).collect(),
             RegKind::Gpr { .. } => POOL.into_iter().filter(|n| !p.abcd || *n < 4).collect(),
+            RegKind::Mask { .. } => (17..24).collect(),
         };
         let v = matches!(p.kind, RegKind::Vec(_)) as usize;
         let conflict = (if p.early { early_used[v] } else { 0 })
@@ -233,6 +270,7 @@ fn allocate_pending(
         else {
             return false;
         };
+        let n = if matches!(p.kind, RegKind::Mask { .. }) { n - 16 } else { n };
         let reg = Reg { kind: p.kind, n };
         mark_used(reg, p.early, p.late, &mut early_used, &mut late_used);
         ops[p.idx] = Op::Reg(reg);
@@ -285,7 +323,7 @@ fn wrapper(body: &str, ops: &[Op], inputs: &[bool], outputs: &[bool], att: bool,
     let saved: Vec<u32> = preserved.iter().copied()
         .filter(|n| {
             ops.iter()
-                .any(|o| matches!(o, Op::Reg(r) if !r.is_vector() && r.n == *n))
+                .any(|o| matches!(o, Op::Reg(r) if r.is_gpr() && r.n == *n))
         })
         .collect();
     // Buffer pointer at -8, callee saves from -16, then output staging.
@@ -336,10 +374,14 @@ fn wrapper(body: &str, ops: &[Op], inputs: &[bool], outputs: &[bool], att: bool,
     for last in [false, true] {
         for (i, op) in ops.iter().enumerate() {
             let Op::Reg(r) = op else { continue };
-            if !inputs[i] || (!r.is_vector() && GPRS[r.n as usize] == buffer) != last {
+            if !inputs[i] || (r.is_gpr() && GPRS[r.n as usize] == buffer) != last {
                 continue;
             }
             let off = buf_offs[i];
+            if let Some((k, size)) = r.kmov() {
+                let _ = writeln!(w, "\tkmov{k} k{}, {size} ptr [{buffer} + {off}]", r.n);
+                continue;
+            }
             match r.transfer_width() {
                 None => {
                     let _ = writeln!(w, "\tmov {}, qword ptr [{buffer} + {off}]", GPRS[r.n as usize]);
@@ -371,6 +413,10 @@ fn wrapper(body: &str, ops: &[Op], inputs: &[bool], outputs: &[bool], att: bool,
             continue;
         }
         let off = stage_offs[i];
+        if let Some((k, size)) = r.kmov() {
+            let _ = writeln!(w, "\tkmov{k} {size} ptr [rbp - {off}], k{}", r.n);
+            continue;
+        }
         match r.transfer_width() {
             None => {
                 let _ = writeln!(w, "\tmov qword ptr [rbp - {off}], {}", GPRS[r.n as usize]);
@@ -490,6 +536,7 @@ pub(crate) fn codegen<'tcx>(
                         X86InlineAsmRegClass::xmm_reg => (RegKind::Vec(VecWidth::Xmm), false),
                         X86InlineAsmRegClass::ymm_reg => (RegKind::Vec(VecWidth::Ymm), false),
                         X86InlineAsmRegClass::zmm_reg => (RegKind::Vec(VecWidth::Zmm), false),
+                        X86InlineAsmRegClass::kreg => (RegKind::Mask { wide: false }, false),
                         _ => return None,
                     };
                     pending.push(Pending {
@@ -510,6 +557,10 @@ pub(crate) fn codegen<'tcx>(
                             }
                             Some(Clobber::UpperVec(n)) => {
                                 mark_used_idx(true, n, early, late, &mut early_used, &mut late_used);
+                                Op::Ignored
+                            }
+                            Some(Clobber::Mask(n)) => {
+                                mark_used_idx(false, 16 + n, early, late, &mut early_used, &mut late_used);
                                 Op::Ignored
                             }
                             Some(Clobber::Ignored) => Op::Ignored,
@@ -563,6 +614,12 @@ pub(crate) fn codegen<'tcx>(
     }
     if !allocate_pending(&mut ops, pending, early_used, late_used) {
         return None;
+    }
+    let wide_masks = crate::simd::has_x86_feature(fx, "avx512bw");
+    for op in &mut ops {
+        if let Op::Reg(Reg { kind: RegKind::Mask { wide }, .. }) = op {
+            *wide = wide_masks;
+        }
     }
     let att = options.contains(InlineAsmOptions::ATT_SYNTAX);
     let mut body = String::new();
@@ -915,12 +972,16 @@ mod tests {
                 assert_eq!(explicit_clobber(&name), Some(Clobber::UpperVec(n)));
             }
         }
-        // x87, MMX, mask and tile clobbers are non-aliasing caller-saved.
+        // x87, MMX and tile clobbers are non-aliasing caller-saved.
         for n in 0..8u32 {
-            for name in [format!("st({n})"), format!("mm{n}"), format!("k{n}"), format!("tmm{n}")] {
+            for name in [format!("st({n})"), format!("mm{n}"), format!("tmm{n}")] {
                 assert!(explicit(&name).is_none());
                 assert_eq!(explicit_clobber(&name), Some(Clobber::Ignored));
             }
+            // Opmasks are caller-saved too; `k1..k7` are also `kreg` operands, `k0` never.
+            let k = format!("k{n}");
+            assert_eq!(explicit(&k), (n != 0).then_some(Reg { kind: RegKind::Mask { wide: false }, n }));
+            assert_eq!(explicit_clobber(&k), Some(Clobber::Mask(n)));
         }
         // Frame registers and out-of-range / invalid names are rejected.
         for bad in [
@@ -1013,6 +1074,47 @@ mod tests {
                 let parsed = object::File::parse(&*bytes).unwrap_or_else(|e| panic!("invalid object for {triple}: {e}"));
                 assert_eq!(parsed.architecture(), object::Architecture::X86_64);
             }
+        }
+    }
+    #[test]
+    fn kreg_operands_take_k1_to_k7_and_stage_through_kmov() {
+        use super::super::label_tests::clang;
+        use object::Object;
+        // `kreg` never gets k0, avoids an early `k1` clobber, and shares no
+        // bit with the general registers of the same number.
+        let mut early = [0u32; 2];
+        let mut late = [0u32; 2];
+        let Some(Clobber::Mask(1)) = explicit_clobber("k1") else { panic!("k1 is a mask clobber") };
+        mark_used_idx(false, 16 + 1, true, true, &mut early, &mut late);
+        mark_used(explicit("rcx").unwrap(), true, true, &mut early, &mut late);
+        let mask = |idx| Pending { idx, kind: RegKind::Mask { wide: false }, abcd: false, early: true, late: true };
+        let mut ops = vec![Op::Ignored; 6];
+        assert!(allocate_pending(&mut ops, (0..6).map(mask).collect(), early, late));
+        let ks: Vec<u32> = ops.iter().map(|op| match op { Op::Reg(r) => r.n, _ => panic!("{op:?}") }).collect();
+        assert_eq!(ks, [2, 3, 4, 5, 6, 7]);
+        let mut ops = vec![Op::Ignored; 8];
+        assert!(!allocate_pending(&mut ops, (0..8).map(mask).collect(), [0; 2], [0; 2]), "only seven kreg registers");
+        assert_eq!(Reg { kind: RegKind::Mask { wide: true }, n: 3 }.name(Some('r')), None, "kreg takes no modifier");
+
+        // inout(kreg) k3 (a 64-bit mask: AVX-512BW) + in("k1") (16-bit) + in(reg) rbx-free GPRs.
+        let k3 = Reg { kind: RegKind::Mask { wide: true }, n: 3 };
+        let k1 = Reg { kind: RegKind::Mask { wide: false }, n: 1 };
+        let ops = [Op::Reg(k3), Op::Reg(k1), Op::Reg(explicit("rcx").unwrap())];
+        let body = "kandq k3, k3, k1\n\tkmovq rax, k3";
+        for win64 in [false, true] {
+            let w = wrapper(body, &ops, &[true, true, true], &[true, false, false], false, win64, Exits::NONE);
+            let buffer = if win64 { "rcx" } else { "rdi" };
+            assert!(w.contains(&format!("kmovq k3, qword ptr [{buffer} + 0]")), "{w}");
+            assert!(w.contains(&format!("kmovw k1, word ptr [{buffer} + 16]")), "{w}");
+            assert!(w.contains("kmovq qword ptr [rbp - "), "{w}");
+            assert!(w.find("kmovw k1").unwrap() < w.find("mov rcx, qword ptr").unwrap(), "the buffer register loads last: {w}");
+            // Opmasks are volatile: k3 and k1 save neither rbx nor rcx, and need no vzeroupper.
+            assert!(!w.contains("], rbx"), "{w}");
+            assert!(!w.contains("vzeroupper"), "{w}");
+            let triple = if win64 { "x86_64-pc-windows-msvc" } else { "x86_64-unknown-linux-gnu" };
+            let text = if win64 { coff_wrapper("__forge_test_kreg", &w, true) } else { format!("\t.text\n\t.globl f\nf:\n{w}") };
+            let Some(object) = clang(triple, &text) else { continue };
+            assert_eq!(object::File::parse(&*object).unwrap().architecture(), object::Architecture::X86_64);
         }
     }
     #[test]
@@ -1150,9 +1252,9 @@ mod tests {
             inputs.push(is_in);
             outputs.push(is_out);
         }
-        // Full `clobber_abi("C")` non-GPR clobbers on x86-64 SysV.
-        for n in 0..32 {
-            let name = format!("xmm{n}");
+        // Full `clobber_abi("C")` non-GPR clobbers on x86-64 SysV, as rustc names them.
+        let vectors = (0..16).map(|n| format!("xmm{n}")).chain((16..32).map(|n| format!("zmm{n}")));
+        for name in vectors.chain((0..8).map(|n| format!("k{n}"))) {
             match explicit_clobber(&name).unwrap() {
                 Clobber::Tracked(reg) => {
                     mark_used(reg, false, true, &mut early, &mut late);
@@ -1162,13 +1264,17 @@ mod tests {
                     mark_used_idx(true, v, false, true, &mut early, &mut late);
                     ops.push(Op::Ignored);
                 }
+                Clobber::Mask(k) => {
+                    mark_used_idx(false, 16 + k, false, true, &mut early, &mut late);
+                    ops.push(Op::Ignored);
+                }
                 Clobber::Ignored => ops.push(Op::Ignored),
             }
             inputs.push(false);
             outputs.push(false);
         }
         for n in 0..8 {
-            for name in [format!("st({n})"), format!("mm{n}"), format!("k{n}"), format!("tmm{n}")] {
+            for name in [format!("st({n})"), format!("mm{n}"), format!("tmm{n}")] {
                 assert_eq!(explicit_clobber(&name), Some(Clobber::Ignored));
                 ops.push(Op::Ignored);
                 inputs.push(false);

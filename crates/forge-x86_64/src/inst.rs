@@ -17,6 +17,20 @@ use crate::encode::{KWidth, VecLen};
 use crate::evex::EvexOp;
 use crate::regs::*;
 
+/// What a masked `EVEX` instruction (`MInst::EvexK`,
+/// `MInst::EvexMaskLoad`) leaves in the lanes its mask clears.
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub enum KMode {
+    /// `{k1}`: the lanes of `src`. The emitter copies `src` into `rd`
+    /// first, so `rd` wants `src`'s register.
+    Merge,
+    /// `{k1}{z}`: zero.
+    Zero,
+    /// `{k1}` on an instruction that does not read its destination: a
+    /// blend (`vpblendm*`) picks its first source there.
+    Blend,
+}
+
 /// Operand size of an integer instruction.
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 pub enum Sz {
@@ -774,9 +788,21 @@ pub enum MInst {
     EvexCmpVec { cmp: &'static EvexOp, to_vec: &'static EvexOp, rd: Reg, rn: Reg, rm: Reg, imm: u8 },
     /// An `EVEX` instruction that writes the opmask scratch `k1` (a compare
     /// `op k1, rn, rm, imm`, or `vpmov{b,w,d,q}2m k1, rn` which ignores
-    /// `rm`), then `kmov{kw} rd, k1`: the lane mask in a general register,
-    /// zero-extended. 512-bit.
-    EvexToGpr { op: &'static EvexOp, kw: KWidth, rd: Reg, rn: Reg, rm: Reg, imm: u8 },
+    /// `rm`) at vector length `ll`, then `kmov{kw} rd, k1`: the lane mask
+    /// in a general register, zero-extended.
+    EvexToGpr { op: &'static EvexOp, ll: VecLen, kw: KWidth, rd: Reg, rn: Reg, rm: Reg, imm: u8 },
+    /// `kmov{kw} k1, k` (`k` a general register holding the lane mask),
+    /// then `op rd{k1}, rn, rm, imm` at `ll`, the operands by role as in
+    /// `MInst::Evex`; `mode` says what the lanes `k1` clears hold (`src`
+    /// is read only for `KMode::Merge`). `k1` is dead after it.
+    EvexK { op: &'static EvexOp, ll: VecLen, kw: KWidth, mode: KMode, k: Reg, rd: Reg, src: Reg, rn: Reg, rm: Reg, imm: u8 },
+    /// `kmov{kw} k1, k`, then the masked load `op rd{k1}, [mem]`
+    /// (`vmovdqu{8,16,32,64}`): the lanes `k1` clears are neither read nor
+    /// able to fault, and hold `src` (`merge`) or zero (`{z}`).
+    EvexMaskLoad { op: &'static EvexOp, ll: VecLen, kw: KWidth, merge: bool, k: Reg, rd: Reg, src: Reg, mem: AMode },
+    /// `kmov{kw} k1, k`, then the masked store `op [mem]{k1}, rs`: the
+    /// lanes `k1` clears are neither written nor able to fault.
+    EvexMaskStore { op: &'static EvexOp, ll: VecLen, kw: KWidth, k: Reg, rs: Reg, mem: AMode },
     /// FMA3 ternary operation (`+fma`): `rd = op(ra, rb, rc)` (`±(ra * rb) ± rc`).
     Fma { op: FmaOp, kind: FmaKind, rd: Reg, ra: Reg, rb: Reg, rc: Reg },
     /// Destructive SSE op: rd = rn op rm.
@@ -957,6 +983,28 @@ impl MInst {
                 v(ra, Use);
                 v(rb, Use);
                 v(rc, Use)
+            }
+            MInst::EvexK { mode, k, rd, src, rn, rm, .. } => {
+                v(rd, Def);
+                if *mode == KMode::Merge {
+                    v(src, Use);
+                }
+                v(k, Use);
+                v(rn, Use);
+                v(rm, Use)
+            }
+            MInst::EvexMaskLoad { merge, k, rd, src, mem, .. } => {
+                v(rd, Def);
+                if *merge {
+                    v(src, Use);
+                }
+                v(k, Use);
+                amode(mem, &mut v)
+            }
+            MInst::EvexMaskStore { k, rs, mem, .. } => {
+                v(rs, Use);
+                v(k, Use);
+                amode(mem, &mut v)
             }
             MInst::VexBlendv256 { rd, rn, rm, mask, .. } | MInst::VexBlendv { rd, rn, rm, mask, .. } => {
                 v(rd, Def);
@@ -1188,6 +1236,8 @@ impl MInst {
                 | MInst::FNegAbs { .. }
                 | MInst::Fma { .. }
                 | MInst::EvexTern { .. }
+                | MInst::EvexK { mode: KMode::Merge, .. }
+                | MInst::EvexMaskLoad { merge: true, .. }
         )
     }
 
@@ -1262,6 +1312,9 @@ impl MInst {
                 | MInst::EvexTern { .. }
                 | MInst::EvexCmpVec { .. }
                 | MInst::EvexToGpr { .. }
+                | MInst::EvexK { .. }
+                | MInst::EvexMaskLoad { .. }
+                | MInst::EvexMaskStore { .. }
                 | MInst::VConcat { .. }
                 | MInst::VHalfHi { .. }
                 | MInst::VexAlu256 { .. }

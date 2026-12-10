@@ -1523,6 +1523,7 @@ fn is_pure_def(mi: &MInst) -> bool {
         | MInst::EvexTern { .. }
         | MInst::EvexCmpVec { .. }
         | MInst::EvexToGpr { .. }
+        | MInst::EvexK { .. }
         | MInst::VConcat { .. }
         | MInst::VHalfHi { .. }
         | MInst::VexAlu256 { .. }
@@ -2883,6 +2884,7 @@ fn dead_def_reg(mi: MInst) -> Option<PReg> {
         | MInst::EvexTern { rd, .. }
         | MInst::EvexCmpVec { rd, .. }
         | MInst::EvexToGpr { rd, .. }
+        | MInst::EvexK { rd, .. }
         | MInst::VConcat { rd, .. }
         | MInst::VHalfHi { rd, .. }
         | MInst::VexAlu256 { rd, .. }
@@ -3310,7 +3312,6 @@ fn inst_uses_ymm(mi: &MInst, wide: bool) -> bool {
         | MInst::VConst512 { .. }
         | MInst::EvexTern { .. }
         | MInst::EvexCmpVec { .. }
-        | MInst::EvexToGpr { .. }
         | MInst::VConcat { .. }
         | MInst::VHalfHi { .. }
         | MInst::VexAlu256 { .. }
@@ -3330,7 +3331,11 @@ fn inst_uses_ymm(mi: &MInst, wide: bool) -> bool {
         | MInst::Fma { kind: FmaKind::Ps256 | FmaKind::Pd256, .. } => true,
         // VConst256 [0; 4] emits L=0 `vxorps xmm, xmm, xmm`; non-zero emits L=1.
         MInst::VConst256 { bits, .. } => bits != [0, 0, 0, 0],
-        MInst::Evex { ll, .. } => ll != VecLen::L128,
+        MInst::Evex { ll, .. }
+        | MInst::EvexToGpr { ll, .. }
+        | MInst::EvexK { ll, .. }
+        | MInst::EvexMaskLoad { ll, .. }
+        | MInst::EvexMaskStore { ll, .. } => ll != VecLen::L128,
         MInst::VMov { rd, rn } => wide && rd != rn,
         _ => false,
     }
@@ -3683,16 +3688,25 @@ impl Emitter<'_> {
             self.pool_fix.push((at as u32, idx));
         }
     }
-    /// `kmov{kw} gpr, k1` after a compare or sign-bit move into `k1`.
-    fn kmov_from_k1(&mut self, kw: KWidth, gpr: u8) {
+    /// Whether the function's features enable `kmov` at width `kw`.
+    fn kmov_ok(&self, kw: KWidth) -> bool {
         let f = &self.frame.features;
-        let ok = match kw {
+        match kw {
             KWidth::W => f.avx512f,
             KWidth::B => f.avx512dq,
             KWidth::D | KWidth::Q => f.avx512bw,
-        };
-        assert!(ok, "kmov{kw:?} selected in a function whose target features do not enable it");
+        }
+    }
+    /// `kmov{kw} gpr, k1` after a compare or sign-bit move into `k1`.
+    fn kmov_from_k1(&mut self, kw: KWidth, gpr: u8) {
+        assert!(self.kmov_ok(kw), "kmov{kw:?} selected in a function whose target features do not enable it");
         enc::kmov_gk(self.code, kw, gpr, 1);
+    }
+    /// `kmov{kw} k1, gpr`: the lane mask of the masked instruction that
+    /// follows. `k1` is written here and read by that one instruction only.
+    fn kmov_to_k1(&mut self, kw: KWidth, gpr: u8) {
+        assert!(self.kmov_ok(kw), "kmov{kw:?} selected in a function whose target features do not enable it");
+        enc::kmov_kg(self.code, kw, 1, gpr);
     }
     /// SSE reg-reg: `op reg, rm` (re-encoded as VEX.128 when `frame.avx` and allowlisted).
     fn sse(&mut self, op: SseOp, reg: u8, rm: u8) {
@@ -5360,8 +5374,7 @@ impl Emitter<'_> {
                     self.evex_enc(to_vec, EvexArgs { ll, reg: d, vvvv: d, rm: RegMem::Reg(d), mask: Mask::zero(1), bcst: false, imm: 0xFF });
                 }
             }
-            MInst::EvexToGpr { op, kw, rd, rn, rm, imm } => {
-                let ll = VecLen::L512;
+            MInst::EvexToGpr { op, ll, kw, rd, rn, rm, imm } => {
                 let a = if op.form.vvvv.is_some() {
                     EvexArgs { ll, reg: 1, vvvv: h(rn), rm: RegMem::Reg(h(rm)), mask: Mask::NONE, bcst: false, imm }
                 } else {
@@ -5369,6 +5382,52 @@ impl Emitter<'_> {
                 };
                 self.evex_enc(op, a);
                 self.kmov_from_k1(kw, h(rd));
+            }
+            MInst::EvexK { op, ll, kw, mode, k, rd, src, rn, rm, imm } => {
+                let (d, n, m) = (h(rd), h(rn), h(rm));
+                // `src` is an operand of the merge form only: the register
+                // allocator leaves it alone otherwise.
+                let s = if mode == KMode::Merge { h(src) } else { d };
+                let copy = |me: &mut Self, d: u8, s: u8| {
+                    if d != s {
+                        me.evex_rr(&evex::VMOVDQA64, ll, d, s, s, 0, Mask::NONE);
+                    }
+                };
+                self.kmov_to_k1(kw, h(k));
+                match mode {
+                    KMode::Zero => self.evex_rr(op, ll, d, n, m, imm, Mask::zero(1)),
+                    KMode::Blend => self.evex_rr(op, ll, d, n, m, imm, Mask::merge(1)),
+                    // The lanes `k1` clears keep `src`: start from it.
+                    KMode::Merge if d == s || (d != n && d != m) => {
+                        copy(self, d, s);
+                        self.evex_rr(op, ll, d, n, m, imm, Mask::merge(1));
+                    }
+                    KMode::Merge => {
+                        // `rd` holds another input: work in the scratch register.
+                        self.xscratch_mask = None;
+                        let x = self.frame.xscratch;
+                        copy(self, x, s);
+                        self.evex_rr(op, ll, x, n, m, imm, Mask::merge(1));
+                        copy(self, d, x);
+                    }
+                }
+            }
+            MInst::EvexMaskLoad { op, ll, kw, merge, k, rd, src, mem } => {
+                let m = self.amode(mem);
+                let d = h(rd);
+                // The address and the mask are general registers, so `rd`
+                // can only share its register with `src`.
+                if merge && d != h(src) {
+                    self.evex_rr(&evex::VMOVDQA64, ll, d, h(src), h(src), 0, Mask::NONE);
+                }
+                self.kmov_to_k1(kw, h(k));
+                let mask = if merge { Mask::merge(1) } else { Mask::zero(1) };
+                self.evex_enc(op, EvexArgs { ll, reg: d, vvvv: 0, rm: RegMem::Mem(m), mask, bcst: false, imm: 0 });
+            }
+            MInst::EvexMaskStore { op, ll, kw, k, rs, mem } => {
+                let m = self.amode(mem);
+                self.kmov_to_k1(kw, h(k));
+                self.evex_enc(op, EvexArgs { ll, reg: h(rs), vvvv: 0, rm: RegMem::Mem(m), mask: Mask::merge(1), bcst: false, imm: 0 });
             }
             MInst::VConcat { rd, lo, hi } => {
                 let opc = if self.frame.avx2 { 0x38 } else { 0x18 };

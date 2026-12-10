@@ -19,6 +19,8 @@ use rustc_span::{Span, Spanned, Symbol};
 use crate::base::{FunctionCx, codegen_operand};
 use crate::place::{CPlace, CValue, Pointer};
 
+mod avx512;
+
 /// IR type used for packed in-body copies of a SIMD vector (stack-to-stack /
 /// `CValue::load_scalar`). Cross-function ABI lowering lives in `crate::abi`.
 pub(crate) fn simd_copy_type(tcx: ty::TyCtxt<'_>, layout: TyAndLayout<'_>) -> Type {
@@ -1582,6 +1584,7 @@ fn try_v512_vector_intrinsic<'tcx>(
             }
             ret.write_cvalue(fx, CValue::by_val(r, ret.layout()));
         }
+        "simd_shuffle" => return avx512::try_v512_shuffle(fx, args, ret),
         _ => return false,
     }
     true
@@ -2827,6 +2830,9 @@ fn try_vector_intrinsic<'tcx>(
     }
     if args.is_empty() {
         return false;
+    }
+    if avx512::try_evex_generic(fx, n, args, ret) {
+        return true;
     }
     if v512_enabled(fx) && try_v512_vector_intrinsic(fx, n, args, ret) {
         return true;
@@ -5369,6 +5375,11 @@ enum X86ExposeGroup {
     Avx2,
     /// Exposed when FMA is enabled (on by default).
     Fma,
+    /// AVX-512 F, DQ, IFMA, BW, VL and F16C, exposed together or not at
+    /// all (a crate that checks one of them runs code that uses the
+    /// others). Opt-in only (`FORGE_X86_EXPOSE=...,avx512`), masked by
+    /// default.
+    Avx512,
 }
 
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
@@ -5376,15 +5387,16 @@ struct X86Expose {
     avx: bool,
     avx2: bool,
     fma: bool,
+    avx512: bool,
 }
 
 impl X86Expose {
     /// Phase 1 baseline only (AVX/AVX2/FMA masked).
-    const PHASE1: Self = Self { avx: false, avx2: false, fma: false };
+    const PHASE1: Self = Self { avx: false, avx2: false, fma: false, avx512: false };
     /// Default Phase 2 exposure: AVX (with VPCLMULQDQ, its 256-bit carry-less
     /// multiply), AVX2, FMA, and XSAVE/OSXSAVE unmasked while F16C and
     /// AVX-512*/VAES/GFNI/SHA-512/SM3/SM4 stay masked.
-    const DEFAULT: Self = Self { avx: true, avx2: true, fma: true };
+    const DEFAULT: Self = Self { avx: true, avx2: true, fma: true, avx512: false };
 
     fn parse(raw: &str) -> Self {
         let mut out = Self::PHASE1;
@@ -5397,6 +5409,12 @@ impl X86Expose {
             } else if token.eq_ignore_ascii_case("fma") {
                 out.avx = true;
                 out.fma = true;
+            } else if token.eq_ignore_ascii_case("avx512") {
+                // AVX512F implies AVX2 and FMA (and F16C, in the group).
+                out.avx = true;
+                out.avx2 = true;
+                out.fma = true;
+                out.avx512 = true;
             }
         }
         out
@@ -5408,6 +5426,7 @@ impl X86Expose {
             X86ExposeGroup::Avx => self.avx,
             X86ExposeGroup::Avx2 => self.avx2,
             X86ExposeGroup::Fma => self.fma,
+            X86ExposeGroup::Avx512 => self.avx512,
         }
     }
 }
@@ -5485,6 +5504,14 @@ const X86_KEPT: &[X86KeptFeature] = &[
     // which needs the AVX state and nothing of AVX2. Its `EVEX` forms also
     // need AVX512F or AVX512VL, which stay hidden.
     kept(7, 0, CpuidReg::Ecx, 10, Some("vpclmulqdq"), X86ExposeGroup::Avx),
+    // Opt-in only: `FORGE_X86_EXPOSE=...,avx512`. CD, VBMI, VBMI2, VNNI,
+    // BITALG, VPOPCNTDQ, BF16, FP16, VAES and GFNI stay masked either way.
+    kept(1, 0, CpuidReg::Ecx, 29, Some("f16c"), X86ExposeGroup::Avx512),
+    kept(7, 0, CpuidReg::Ebx, 16, Some("avx512f"), X86ExposeGroup::Avx512),
+    kept(7, 0, CpuidReg::Ebx, 17, Some("avx512dq"), X86ExposeGroup::Avx512),
+    kept(7, 0, CpuidReg::Ebx, 21, Some("avx512ifma"), X86ExposeGroup::Avx512),
+    kept(7, 0, CpuidReg::Ebx, 30, Some("avx512bw"), X86ExposeGroup::Avx512),
+    kept(7, 0, CpuidReg::Ebx, 31, Some("avx512vl"), X86ExposeGroup::Avx512),
 ];
 
 /// Computes the CPUID keep bitmask for `(leaf, subleaf, reg)` from [`X86_KEPT`].
@@ -7291,6 +7318,12 @@ fn x86_family_exposed(rest: &str) -> bool {
 }
 
 fn x86_family_exposed_with(rest: &str, expose: X86Expose) -> bool {
+    // With AVX-512 exposed, every 512-bit or `avx512.` name is reachable:
+    // a crate may guard an intrinsic of a still-masked sub-feature (CD,
+    // VBMI) by `avx512f` alone, so none of them may be an `abort()`.
+    if expose.avx512 && (rest.starts_with("avx512.") || rest.ends_with(".512")) {
+        return true;
+    }
     if rest.ends_with(".512") {
         return false;
     }
@@ -7392,6 +7425,10 @@ fn codegen_x86_intrinsic_call<'tcx>(
     }
     if let Some(width) = rest.strip_prefix("avx512.vpmadd52h.uq.") {
         codegen_x86_madd52(fx, true, width, args, ret);
+        return;
+    }
+    // AVX-512 tier 1: native `EVEX` pseudo-ops, or their exact models.
+    if avx512::codegen_x86_avx512(fx, rest, args, ret) {
         return;
     }
     if rest.starts_with("avx512.pternlog.") {
@@ -9206,9 +9243,14 @@ mod x86_cpuid_tests {
                     is_always,
                     "phase1 std_detect disagreement for `{name}`"
                 );
-                assert!(
+                assert_eq!(
                     x86_cpuid_kept_feature_with(name, def),
-                    "default std_detect should keep `{name}`"
+                    entry.group != X86ExposeGroup::Avx512,
+                    "default std_detect keeps every group but the AVX-512 opt-in: `{name}`"
+                );
+                assert!(
+                    x86_cpuid_kept_feature_with(name, X86Expose::parse("avx512")),
+                    "the AVX-512 opt-in keeps `{name}`"
                 );
             }
 
@@ -9226,10 +9268,10 @@ mod x86_cpuid_tests {
                     entry
                 );
                 let def_reg = mask_cpuid(entry.leaf, entry.subleaf, all, def)[reg_idx];
-                assert_ne!(
-                    def_reg & bit_mask,
-                    0,
-                    "default CPUID mask should expose {:?}",
+                assert_eq!(
+                    def_reg & bit_mask != 0,
+                    entry.group != X86ExposeGroup::Avx512,
+                    "default CPUID mask disagreement for {:?}",
                     entry
                 );
             }
@@ -9311,6 +9353,44 @@ mod x86_cpuid_tests {
         assert!(x86_cpuid_kept_feature_with("avx", fma_opt));
         assert!(x86_cpuid_kept_feature_with("fma", fma_opt));
         assert!(!x86_cpuid_kept_feature_with("avx2", fma_opt));
+    }
+
+    /// `FORGE_X86_EXPOSE=avx512` is an explicit opt-in: it unmasks AVX512F,
+    /// DQ, IFMA, BW, VL and F16C together (with AVX, AVX2 and FMA, which
+    /// AVX512F implies), and nothing else; the default keeps them masked.
+    #[test]
+    fn forge_x86_expose_avx512_is_an_opt_in_group() {
+        let all = [u32::MAX; 4];
+        let def = X86Expose::DEFAULT;
+        assert!(!def.avx512, "AVX-512 stays masked by default");
+        let opt = X86Expose::parse("avx512");
+        assert_eq!(opt, X86Expose::parse("avx,avx2,fma,avx512"));
+        assert!(opt.avx && opt.avx2 && opt.fma && opt.avx512);
+
+        let group_l1 = 1u32 << 29;
+        let group_l7 = (1u32 << 16) | (1 << 17) | (1 << 21) | (1 << 30) | (1 << 31);
+        assert_eq!(mask_cpuid(1, 0, all, opt)[2] ^ mask_cpuid(1, 0, all, def)[2], group_l1);
+        assert_eq!(mask_cpuid(7, 0, all, opt)[1] ^ mask_cpuid(7, 0, all, def)[1], group_l7);
+        assert_eq!(mask_cpuid(7, 0, all, opt)[2], mask_cpuid(7, 0, all, def)[2], "leaf 7 ecx (VBMI, VAES, GFNI, ...) unchanged");
+        // CD (28), RDSEED (18), ADX (19) stay masked; subleaf 1 stays zero.
+        for bit in [18u32, 19, 28] {
+            assert_eq!(mask_cpuid(7, 0, all, opt)[1] & (1 << bit), 0, "leaf 7 ebx bit {bit}");
+        }
+        assert_eq!(mask_cpuid(7, 1, all, opt), [0, 0, 0, 0]);
+        for f in ["avx512f", "avx512dq", "avx512ifma", "avx512bw", "avx512vl", "f16c"] {
+            assert!(x86_cpuid_kept_feature_with(f, opt), "{f} with the opt-in");
+            assert!(!x86_cpuid_kept_feature_with(f, def), "{f} by default");
+        }
+        for f in ["avx512cd", "avx512vbmi", "avx512vbmi2", "avx512vnni", "avx512bitalg", "avx512vpopcntdq", "vaes", "gfni"] {
+            assert!(!x86_cpuid_kept_feature_with(f, opt), "{f} stays masked with the opt-in");
+        }
+
+        // Once exposed, no AVX-512 intrinsic may lower to `abort()`.
+        for name in ["avx512.mask.add.ps.512", "avx512.pshuf.b.512", "avx512.pternlog.d.128", "pclmulqdq.512", "avx512.conflict.d.512"] {
+            assert!(x86_family_exposed_with(name, opt), "`{name}` is exposed with the opt-in");
+            assert!(!x86_family_exposed_with(name, def), "`{name}` stays hidden by default");
+        }
+        assert!(x86_family_exposed_with("avx2.pshuf.b", opt));
     }
 
     #[test]

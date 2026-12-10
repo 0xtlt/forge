@@ -49,7 +49,7 @@
 /// in lockstep.
 pub use forge_ir::x86_intrinsic::{
     X86_ASM_PREFIX, X86_INTRINSICS, X86_INTRINSIC_PREFIX, X86ImmKind, X86IntrinsicKind,
-    X86IntrinsicSpec, is_pure_x86_intrinsic, lookup_x86_intrinsic,
+    X86IntrinsicSpec, X86Req, is_pure_x86_intrinsic, lookup_x86_intrinsic,
 };
 
 /// The offset of the `SymbolAddr` of the function itself that a catch

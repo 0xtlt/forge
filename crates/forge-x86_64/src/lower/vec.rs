@@ -387,6 +387,9 @@ impl<'a> Lower<'a> {
                 }
             }
             InstData::VBitmask { shape, arg } => {
+                if self.fuse_blend_bitmask(shape, arg, inst, rd) {
+                    return Ok(());
+                }
                 if shape.bits() == 256 {
                     match shape {
                         VecShape::I8x32 if self.c.avx2 => {

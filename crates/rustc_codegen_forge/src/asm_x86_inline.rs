@@ -302,6 +302,9 @@ pub(super) fn codegen<'tcx>(
         if matches!(op, Op::Reg(r) if r.is_wide_vector()) {
             return Outcome::OutOfLine("a wide vector operand");
         }
+        if matches!(op, Op::Reg(Reg { kind: RegKind::Mask { .. }, .. })) {
+            return Outcome::OutOfLine("an opmask operand");
+        }
     }
     if statements(body).iter().any(|s| tokens(s).any(|t| t == ".org")) {
         return Outcome::OutOfLine("the template sets its location counter");
@@ -417,7 +420,7 @@ pub(super) fn codegen<'tcx>(
 
 /// A general register no operand of the block is in, caller-saved first.
 fn selector_register(ops: &[Op]) -> Option<Reg> {
-    let taken = |n: u32| ops.iter().any(|op| matches!(op, Op::Reg(r) if !r.is_vector() && r.n == n));
+    let taken = |n: u32| ops.iter().any(|op| matches!(op, Op::Reg(r) if r.is_gpr() && r.n == n));
     POOL.into_iter().find(|n| !taken(*n)).map(|n| Reg { kind: RegKind::Gpr { byte: false }, n })
 }
 
