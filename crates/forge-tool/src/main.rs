@@ -212,6 +212,11 @@ fn parse_args(mut it: impl Iterator<Item = String>) -> Option<Args> {
             _ => a.rest.push(s),
         }
     }
+    // gen's count is a number: `forge gen out.fir [N] [--big]`. Anything else
+    // left over is a mistake, not a request for the default size.
+    if a.cmd == "gen" && a.rest.iter().any(|s| s != "--big" && s.parse::<usize>().is_err()) {
+        return None;
+    }
     Some(a)
 }
 
@@ -225,6 +230,18 @@ fn ir_tool_options_are_not_taken_for_paths() {
     assert_eq!((a.input.as_deref(), a.rest.as_slice()), (Some("out.fir"), &["--big".to_string(), "20".to_string()][..]));
     let a = parse(&["compile", "in.fir", "-o", "-", "-O2", "--target=x86_64-unknown-linux-gnu"]).unwrap();
     assert_eq!((a.input.as_deref(), a.output.as_deref()), (Some("in.fir"), Some("-")));
+}
+
+#[test]
+fn gen_rejects_a_count_that_is_not_a_number() {
+    let parse = |items: &[&str]| parse_args(items.iter().map(|s| s.to_string()));
+    for argv in [&["gen", "out.fir", "abc"][..], &["gen", "out.fir", "--big", "1O00"], &["gen", "out.fir", "18446744073709551616"]] {
+        assert!(parse(argv).is_none(), "{argv:?}");
+    }
+    // No count, --big alone, and a count before --big still parse.
+    for argv in [&["gen", "out.fir"][..], &["gen", "out.fir", "--big"], &["gen", "--big", "out.fir", "20"], &["gen", "out.fir", "5", "10"]] {
+        assert!(parse(argv).is_some(), "{argv:?}");
+    }
 }
 
 fn load(path: &str) -> Result<forge::ir::Module, String> {
