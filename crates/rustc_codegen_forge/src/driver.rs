@@ -1464,6 +1464,121 @@ fn main() {
     }
 }
 
+/// `-Zfunction-sections=no` reaches the object writer: a crate's object
+/// holds one `.text` section instead of one per function, and the merged
+/// code still links and runs.
+#[test]
+fn function_sections_disabled_shares_the_text_section() {
+    use std::process::Command;
+
+    let lib_name = if cfg!(target_os = "windows") {
+        "rustc_codegen_forge.dll"
+    } else if cfg!(target_os = "macos") {
+        "librustc_codegen_forge.dylib"
+    } else {
+        "librustc_codegen_forge.so"
+    };
+    let plugin = std::env::var_os("FORGE_BACKEND").map(PathBuf::from).or_else(|| {
+        let exe = std::env::current_exe().ok()?;
+        exe.ancestors().take(6).map(|d| d.join(lib_name)).find(|p| p.is_file())
+    });
+    let Some(plugin) = plugin.filter(|p| p.is_file()) else {
+        eprintln!("skipped: {lib_name} not built yet");
+        return;
+    };
+    if cfg!(target_os = "macos") {
+        // Mach-O functions share one `__text` (subsections via symbols) with
+        // or without the flag: there is no per-function section to split.
+        eprintln!("skipped: function sections are a no-op on Mach-O");
+        return;
+    }
+    let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+
+    struct Cleanup(PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let dir = Cleanup(std::env::temp_dir().join(format!("forge-function-sections-{}", std::process::id())));
+    let _ = std::fs::remove_dir_all(&dir.0);
+    std::fs::create_dir_all(&dir.0).unwrap();
+    let rs_path = dir.0.join("function_sections.rs");
+    std::fs::write(
+        &rs_path,
+        r#"
+#[inline(never)]
+#[no_mangle]
+pub fn alpha(x: u64) -> u64 {
+    x.wrapping_mul(0x9e3779b97f4a7c15).rotate_left(17) ^ 0xdead_beef
+}
+#[inline(never)]
+#[no_mangle]
+pub fn beta(x: u64) -> u64 {
+    x.wrapping_mul(0x94d049bb133111eb).rotate_left(31) + 7
+}
+
+fn main() {
+    println!("{} {}", alpha(2), beta(3));
+}
+"#,
+    )
+    .unwrap();
+
+    // The object's text sections, for a compile with `flag` and `emit`.
+    let compile = |flag: Option<&str>, emit: &str, out: &std::path::Path| {
+        let mut cmd = Command::new(&rustc);
+        cmd.arg(format!("-Zcodegen-backend={}", plugin.display()))
+            .args(["--edition=2021", "--crate-name=function_sections", "-Copt-level=2", "-Ccodegen-units=1"])
+            .arg(format!("--emit={emit}"))
+            .arg(&rs_path)
+            .arg("-o")
+            .arg(out);
+        if let Some(flag) = flag {
+            cmd.arg(flag);
+        }
+        let compile = cmd.output().unwrap();
+        assert!(
+            compile.status.success(),
+            "rustc {flag:?} --emit={emit} failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&compile.stdout),
+            String::from_utf8_lossy(&compile.stderr),
+        );
+    };
+    let text_sections = |path: &std::path::Path| -> Vec<String> {
+        use object::{Object as _, ObjectSection as _};
+        let bytes = std::fs::read(path).unwrap();
+        let file = object::File::parse(&*bytes).unwrap();
+        file.sections()
+            .filter_map(|s| s.name().ok())
+            .filter(|n| n.starts_with(".text"))
+            .map(str::to_string)
+            .collect()
+    };
+
+    // `.text.unlikely.` holds cold code in both modes; count the rest.
+    let hot = |v: &[String]| v.iter().filter(|n| !n.starts_with(".text.unlikely")).count();
+    let split = dir.0.join("split.o");
+    compile(None, "obj", &split);
+    let split = text_sections(&split);
+    assert!(hot(&split) > 1, "without the flag every function has its own section: {split:?}");
+
+    let shared = dir.0.join("shared.o");
+    compile(Some("-Zfunction-sections=no"), "obj", &shared);
+    let shared = text_sections(&shared);
+    assert_eq!(hot(&shared), 1, "with the flag all functions share one `.text`: {shared:?}");
+
+    // The merged sections still link and run.
+    let exe = dir.0.join("shared");
+    compile(Some("-Zfunction-sections=no"), "link", &exe);
+    let run = Command::new(&exe).output().unwrap();
+    assert!(run.status.success(), "running the merged binary failed: {}", String::from_utf8_lossy(&run.stderr));
+    assert_eq!(
+        String::from_utf8_lossy(&run.stdout).trim(),
+        "16637982751713773106 11297731430843969183",
+    );
+}
+
 /// Assembles the module's assembly text (`global_asm!` and the wrappers of
 /// out-of-line `asm!` blocks, each wrapper once) with the system assembler
 /// into an object next to the module's own.
