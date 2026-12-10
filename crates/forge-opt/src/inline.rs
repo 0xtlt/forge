@@ -274,9 +274,10 @@ fn const_succ(f: &Function, t: Inst) -> Option<Block> {
         InstData::Brif { cond, then_dest, else_dest } => const_cond(f, cond).map(|c| if c != 0 { then_dest.block } else { else_dest.block }),
         InstData::Switch { arg, table } => {
             let c = const_cond(f, arg)?;
-            let ty = f.value_type(f.resolve(arg));
             let d = &f.switches[table.index()];
-            Some(d.cases.iter().find(|x| crate::util::mask(ty, x.0 as u128) == c).map_or(d.default.block, |x| x.1.block))
+            // The selector is masked to its type, a case key is not: a key
+            // wider than the selector can never match (see `SwitchData`).
+            Some(d.cases.iter().find(|x| x.0 as u128 == c).map_or(d.default.block, |x| x.1.block))
         }
         _ => None,
     }
@@ -7953,6 +7954,49 @@ block0(x: i64, y: i64):
         let def_calls_push = f.block_insts(sw_def).iter().any(|&i| matches!(*f.inst(i), InstData::Call { callee, .. } if callee == push_id));
         assert!(!def_calls_push, "switch default arm should get inline copy before explicit rare cases:\n{opt}");
         check_run(&orig, &opt, "scan", &[9, 5]);
+    }
+
+    /// A `switch` case key wider than the selector can never match: the
+    /// selector is masked to its type and compared against the raw key (see
+    /// [`SwitchData::cases`]). A constant selector must not follow such a
+    /// case, nor make the blocks it guards look live.
+    #[test]
+    fn a_switch_case_wider_than_the_selector_is_not_a_constant_successor() {
+        let m = parse_module(
+            r#"
+func @f() -> i32 local {
+block0:
+  x = iconst.i8 1
+  switch x, block1 [257: block2, 1: block3]
+block1:
+  v0 = iconst.i32 10
+  return v0
+block2:
+  v1 = iconst.i32 20
+  return v1
+block3:
+  v2 = iconst.i32 30
+  return v2
+}
+"#,
+        )
+        .unwrap();
+        verify_module(&m).unwrap();
+        let f = m.body(m.decls.func_by_name("f").unwrap()).unwrap();
+        let entry = f.entry_block().unwrap();
+        let t = f.terminator(entry).unwrap();
+        let InstData::Switch { table, .. } = *f.inst(t) else {
+            panic!("expected a switch")
+        };
+        let sw = &f.switches[table.index()];
+        let case = |k: u64| sw.cases.iter().find(|x| x.0 == k).unwrap().1.block;
+        // `mask(i8, 257) == 1`, but 257 never matches an i8 selector.
+        assert_eq!(const_succ(f, t), Some(case(1)));
+        let mut live = vec![false; f.blocks.len()];
+        mark_live(f, &[entry], &mut live);
+        assert!(live[case(1).index()]);
+        assert!(!live[case(257).index()]);
+        assert!(!live[sw.default.block.index()]);
     }
 
     #[test]
