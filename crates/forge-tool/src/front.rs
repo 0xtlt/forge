@@ -542,10 +542,13 @@ fn doctest_backend_flag(flag: &str) -> Option<&str> {
 }
 
 /// Drop the backend flag Forge added if this rustdoc invocation unwinds for
-/// wasm32. Cargo's rustdoc flags apply to every selected target.
+/// wasm32, or asks for WebAssembly 1.0 (MVP) code
+/// ([`crate::wrapper::wasm1_feature`]). Cargo's rustdoc flags apply to
+/// every selected target.
 pub(super) fn gate_doctest_backend(args: &mut Vec<OsString>, backend_flag: &OsStr, host: &str) {
     let mut target = host;
     let mut panic_abort = false;
+    let mut codegen_options = Vec::new();
     let mut iter = args.iter();
     while let Some(arg) = iter.next() {
         let Some(arg) = arg.to_str() else { continue };
@@ -561,11 +564,15 @@ pub(super) fn gate_doctest_backend(args: &mut Vec<OsString>, backend_flag: &OsSt
             "-C" | "--codegen" => iter.next().and_then(|value| value.to_str()),
             _ => arg.strip_prefix("-C").or_else(|| arg.strip_prefix("--codegen=")),
         };
-        if let Some(value) = codegen.and_then(|option| option.strip_prefix("panic=")) {
-            panic_abort = value == "abort";
+        if let Some(option) = codegen {
+            codegen_options.push(("-C", option));
+            if let Some(value) = option.strip_prefix("panic=") {
+                panic_abort = value == "abort";
+            }
         }
     }
-    if !crate::wrapper::allows_forge_unwind(target, panic_abort)
+    let wasm1 = crate::wrapper::is_wasm32(target) && crate::wrapper::wasm1_feature(codegen_options.into_iter()).is_some();
+    if (wasm1 || !crate::wrapper::allows_forge_unwind(target, panic_abort))
         && let Some(index) = args.iter().rposition(|arg| arg == backend_flag)
     {
         args.remove(index);
@@ -6824,6 +6831,26 @@ mod tests {
         assert!(!keeps_backend(gnu, &["--target=wasm32-unknown-unknown"]));
         assert!(keeps_backend(gnu, &["--target=wasm32-wasip1", "-Cpanic=abort"]));
         assert!(!keeps_backend(gnu, &["--target=wasm32-wasip1", "-Cpanic=abort", "--codegen=panic=unwind"]));
+        // So are the ones that ask for WebAssembly 1.0 (MVP) code.
+        let wasm = |flags: &[&str]| keeps_backend(gnu, &[&["--target=wasm32-wasip1", "-Cpanic=abort"], flags].concat());
+        assert!(wasm(&["-Ctarget-cpu=generic", "-Ctarget-feature=+simd128"]));
+        assert!(wasm(&["-C", "target-feature=-simd128"]));
+        assert!(!wasm(&["-Ctarget-cpu=mvp"]));
+        assert!(!wasm(&["-C", "target-cpu=mvp"]));
+        assert!(!wasm(&["--codegen=target_cpu=mvp"]));
+        assert!(wasm(&["-Ctarget-cpu=mvp", "-C", "target-cpu=generic"]));
+        assert!(!wasm(&["-Ctarget-cpu=lime1"]));
+        assert!(wasm(&["-Ctarget-cpu=lime1", "-Ctarget-feature=+bulk-memory,+reference-types"]));
+        assert!(!wasm(&["-C", "target-cpu=native"]));
+        for feature in ["bulk-memory", "bulk-memory-opt", "sign-ext", "nontrapping-fptoint", "mutable-globals", "multivalue"] {
+            assert!(!wasm(&[&format!("-Ctarget-feature=-{feature}")]), "{feature}");
+            assert!(!wasm(&["-C", &format!("target-feature=+simd128,-{feature}")]), "{feature}");
+            assert!(wasm(&[&format!("-Ctarget-feature=-{feature}"), "--codegen", &format!("target_feature=+{feature}")]), "{feature}");
+        }
+        assert!(wasm(&["-Ctarget-feature=-bulk-memory,+bulk-memory"]));
+        assert!(!wasm(&["-Ctarget-feature=+bulk-memory,-bulk-memory"]));
+        // Another target's flags are not read as WebAssembly's.
+        assert!(keeps_backend(msvc, &["-Ctarget-cpu=mvp", "-Ctarget-feature=-sign-ext"]));
     }
 
     #[test]
