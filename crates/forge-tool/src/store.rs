@@ -959,6 +959,98 @@ pub(crate) fn valid_replay(reference: &str) -> bool {
     valid_blob_id(reference) || inline_parts(reference).is_some()
 }
 
+const BLOB_TRANSITION_ATTEMPTS: usize = 3;
+
+/// Returns `true` when `err` indicates that a blob representation is absent or
+/// (when `allow_delete_pending` is true, i.e. on Windows NTFS) in
+/// `STATUS_DELETE_PENDING` while a concurrent `gc` compression or promotion
+/// unlinks it after publishing the alternate representation (`<sha>` <->
+/// `<sha>.zst`).
+///
+/// NTFS reports `ERROR_ACCESS_DENIED` (`PermissionDenied`, OS error 5) when
+/// opening a path that has been unlinked while another reader still holds an
+/// open handle. Callers falling through on this predicate must preserve any
+/// non-`NotFound` error if all retries and both representations fail.
+fn is_missing_or_delete_pending(err: &io::Error, allow_delete_pending: bool) -> bool {
+    err.kind() == io::ErrorKind::NotFound
+        || (allow_delete_pending && err.kind() == io::ErrorKind::PermissionDenied)
+}
+
+fn is_missing_or_win_delete_pending(err: &io::Error) -> bool {
+    is_missing_or_delete_pending(err, cfg!(windows))
+}
+
+/// Combines retryable raw/`.zst` lookup errors from a single attempt,
+/// preserving any non-`NotFound` error (such as Windows `PermissionDenied`)
+/// over `NotFound` so genuine access errors are never overwritten with
+/// `NotFound`.
+fn merge_retryable_blob_err(slot: &mut Option<io::Error>, err: io::Error) {
+    if slot.as_ref().is_none_or(|prev| prev.kind() == io::ErrorKind::NotFound) {
+        *slot = Some(err);
+    }
+}
+
+fn backoff_blob_retry(last_err: Option<&io::Error>, allow_delete_pending: bool) {
+    if allow_delete_pending && last_err.is_some_and(|e| e.kind() == io::ErrorKind::PermissionDenied) {
+        std::thread::sleep(Duration::from_millis(1));
+    } else {
+        std::thread::yield_now();
+    }
+}
+
+/// Tries `try_raw` then `try_zst` across concurrent `<sha>` <-> `<sha>.zst`
+/// transitions.
+///
+/// On Windows (`allow_delete_pending == true`), `PermissionDenied` on one
+/// representation falls through to the alternate representation (and retries)
+/// to tolerate NTFS `STATUS_DELETE_PENDING`. If every attempt fails, any
+/// non-`NotFound` error from the final pass is preserved rather than being
+/// overwritten by `NotFound`.
+///
+/// On Unix (`allow_delete_pending == false`), only `NotFound` falls through or
+/// retries; `PermissionDenied` fails immediately on the first attempt.
+fn retry_raw_or_compressed<T>(
+    mut try_raw: impl FnMut() -> io::Result<T>,
+    mut try_zst: impl FnMut() -> io::Result<T>,
+    allow_delete_pending: bool,
+) -> io::Result<T> {
+    let mut last_err = None;
+    for attempt in 0..BLOB_TRANSITION_ATTEMPTS {
+        let mut iter_err = None;
+        match try_raw() {
+            Ok(val) => return Ok(val),
+            Err(e) if is_missing_or_delete_pending(&e, allow_delete_pending) => {
+                merge_retryable_blob_err(&mut iter_err, e);
+            }
+            Err(e) => return Err(e),
+        }
+        match try_zst() {
+            Ok(val) => return Ok(val),
+            Err(e) if is_missing_or_delete_pending(&e, allow_delete_pending) => {
+                merge_retryable_blob_err(&mut iter_err, e);
+            }
+            Err(e) => return Err(e),
+        }
+        last_err = iter_err;
+        if attempt + 1 < BLOB_TRANSITION_ATTEMPTS {
+            backoff_blob_retry(last_err.as_ref(), allow_delete_pending);
+        }
+    }
+    Err(last_err.unwrap_or_else(|| io::Error::new(io::ErrorKind::NotFound, "blob not found")))
+}
+
+/// Checks whether a raw `<sha>` blob is genuinely live (not a Windows NTFS
+/// delete-pending directory entry whose metadata is still visible via
+/// `FindFirstFileW` while `CreateFileW` fails with `ERROR_ACCESS_DENIED`).
+fn raw_blob_live(raw: &Path, expected_size: Option<u64>) -> bool {
+    let md = if cfg!(windows) {
+        open_regular(raw).and_then(|f| f.metadata())
+    } else {
+        fs::symlink_metadata(raw)
+    };
+    md.is_ok_and(|md| md.is_file() && expected_size.is_none_or(|sz| md.len() == sz))
+}
+
 fn store_file_metadata(path: &Path, size: Option<u64>) -> io::Result<fs::Metadata> {
     let md = fs::symlink_metadata(path)?;
     if !md.is_file() {
@@ -3783,43 +3875,27 @@ impl Store {
         }
         let zst = self.compressed_blob_path(sha);
         let verify = self.verify_reads || self.saw_invalid_data.load(Ordering::Relaxed);
-        for _ in 0..2 {
-            match fs::symlink_metadata(&blob) {
-                Ok(md) => {
-                    if !md.is_file() || expected_size.is_some_and(|sz| md.len() != sz) {
-                        return false;
-                    }
-                    if !verify {
-                        return true;
-                    }
-                    match verified_bytes(&blob, sha) {
-                        Ok(_) => return true,
-                        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-                        Err(_) => return false,
-                    }
-                }
-                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-                Err(_) => return false,
+        let check_raw = || -> io::Result<()> {
+            let md = fs::symlink_metadata(&blob)?;
+            if !md.is_file() || expected_size.is_some_and(|sz| md.len() != sz) {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "blob metadata mismatch"));
             }
-            match fs::symlink_metadata(&zst) {
-                Ok(md) => {
-                    if !md.is_file() || md.len() == 0 {
-                        return false;
-                    }
-                    if !verify {
-                        return true;
-                    }
-                    match verify_compressed_blob(&zst, sha, expected_size, &mut Vec::new()) {
-                        Ok(_) => return true,
-                        Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
-                        Err(_) => return false,
-                    }
-                }
-                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
-                Err(_) => return false,
+            if verify {
+                verified_bytes(&blob, sha)?;
             }
-        }
-        false
+            Ok(())
+        };
+        let check_zst = || -> io::Result<()> {
+            let md = fs::symlink_metadata(&zst)?;
+            if !md.is_file() || md.len() == 0 {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "compressed blob metadata mismatch"));
+            }
+            if verify {
+                verify_compressed_blob(&zst, sha, expected_size, &mut Vec::new())?;
+            }
+            Ok(())
+        };
+        retry_raw_or_compressed(check_raw, check_zst, cfg!(windows)).is_ok()
     }
 
     /// Returns the uncompressed byte length of blob `sha` in local L1 if it
@@ -3833,19 +3909,19 @@ impl Store {
             return None;
         }
         let zst = self.compressed_blob_path(sha);
-        for _ in 0..2 {
-            match fs::symlink_metadata(&blob) {
-                Ok(md) => return md.is_file().then_some(md.len()),
-                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-                Err(_) => return None,
-            }
-            match compressed_blob_size(&zst, sha) {
-                Ok(size) => return Some(size),
-                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
-                Err(_) => return None,
-            }
-        }
-        None
+        retry_raw_or_compressed(
+            || {
+                let md = fs::symlink_metadata(&blob)?;
+                if md.is_file() {
+                    Ok(md.len())
+                } else {
+                    Err(io::Error::new(io::ErrorKind::InvalidData, "not a regular store file"))
+                }
+            },
+            || compressed_blob_size(&zst, sha),
+            cfg!(windows),
+        )
+        .ok()
     }
 
     pub fn ingest_replay(&self, bytes: &[u8]) -> io::Result<String> {
@@ -3872,28 +3948,18 @@ impl Store {
         let blob = self.blob_path(sha);
         self.check_parent(&blob)?;
         let zst = self.compressed_blob_path(sha);
-        let mut last_not_found = None;
-        for _ in 0..3 {
-            match verified_bytes(&blob, sha) {
-                Ok(data) => return Ok(data),
-                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-                Err(e) => {
-                    self.on_read_failure(sha, &e);
-                    return Err(e);
-                }
-            }
-            match read_verified_compressed_bytes(&zst, sha, None) {
-                Ok(data) => return Ok(data),
-                Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                    last_not_found = Some(e);
-                }
-                Err(e) => {
-                    self.on_read_failure(sha, &e);
-                    return Err(e);
-                }
-            }
+        let err = match retry_raw_or_compressed(
+            || verified_bytes(&blob, sha),
+            || read_verified_compressed_bytes(&zst, sha, None),
+            cfg!(windows),
+        ) {
+            Ok(data) => return Ok(data),
+            Err(e) => e,
+        };
+        if err.kind() != io::ErrorKind::NotFound {
+            self.on_read_failure(sha, &err);
         }
-        Err(last_not_found.unwrap_or_else(|| io::Error::new(io::ErrorKind::NotFound, "blob not found")))
+        Err(err)
     }
 
     /// If blob `sha` is stored locally only as a compressed `.zst` file (no raw
@@ -3913,13 +3979,21 @@ impl Store {
         }
         let raw = self.blob_path(sha);
         self.check_parent(&raw)?;
-        if fs::symlink_metadata(&raw).is_ok() {
+        let raw_present = if cfg!(windows) {
+            raw_blob_live(&raw, None)
+        } else {
+            fs::symlink_metadata(&raw).is_ok()
+        };
+        if raw_present {
             return Ok(None);
         }
         let zst = self.compressed_blob_path(sha);
         let file = match open_regular(&zst) {
             Ok(f) => f,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) if is_missing_or_win_delete_pending(&e) && raw_blob_live(&raw, None) => {
+                return Ok(None);
+            }
             Err(e) => {
                 self.on_read_failure(sha, &e);
                 return Err(e);
@@ -3967,22 +4041,32 @@ impl Store {
         let zst = self.compressed_blob_path(sha);
         self.check_parent(&zst)?;
         let mut saw_zst = false;
-        for _ in 0..2 {
+        let mut last_zst_err = None;
+        for attempt in 0..BLOB_TRANSITION_ATTEMPTS {
             match fs::symlink_metadata(&zst) {
                 Ok(md) if md.is_file() => {
                     saw_zst = true;
                     break;
                 }
                 Ok(_) => return Err(io::Error::new(io::ErrorKind::InvalidData, "not a regular store file")),
-                Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                    if fs::symlink_metadata(&raw).is_ok() {
+                Err(e) if is_missing_or_win_delete_pending(&e) => {
+                    if raw_blob_live(&raw, None) {
                         return Ok(PromoteResult::Promoted);
+                    }
+                    last_zst_err = Some(e);
+                    if attempt + 1 < BLOB_TRANSITION_ATTEMPTS {
+                        backoff_blob_retry(last_zst_err.as_ref(), cfg!(windows));
                     }
                 }
                 Err(e) => return Err(e),
             }
         }
         if !saw_zst {
+            if let Some(e) = last_zst_err
+                && e.kind() != io::ErrorKind::NotFound
+            {
+                return Err(e);
+            }
             return Ok(PromoteResult::NotFound);
         }
         // Hold shared `gc.lock` while publishing raw and unlinking `.zst` so
@@ -3992,18 +4076,18 @@ impl Store {
         let Some(_lock) = self.write_lock()? else {
             return Ok(PromoteResult::GcBusy);
         };
-        if let Ok(md) = fs::symlink_metadata(&raw)
-            && md.is_file()
-            && expected_size.is_none_or(|sz| md.len() == sz)
-        {
+        if raw_blob_live(&raw, expected_size) {
             let _ = fs::remove_file(&zst);
             return Ok(PromoteResult::Promoted);
         }
         let zst_file = match open_regular(&zst) {
             Ok(f) => f,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                if fs::symlink_metadata(&raw).is_ok() {
+            Err(e) if is_missing_or_win_delete_pending(&e) => {
+                if raw_blob_live(&raw, None) {
                     return Ok(PromoteResult::Promoted);
+                }
+                if e.kind() != io::ErrorKind::NotFound {
+                    return Err(e);
                 }
                 return Ok(PromoteResult::NotFound);
             }
@@ -4036,9 +4120,7 @@ impl Store {
         let publish_res = match self.with_store_parent(&raw, || fs::hard_link(&tmp, &raw)) {
             Ok(()) => Ok(()),
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-                let valid_existing = fs::symlink_metadata(&raw)
-                    .is_ok_and(|md| md.is_file() && expected_size.is_none_or(|sz| md.len() == sz));
-                if valid_existing {
+                if raw_blob_live(&raw, expected_size) {
                     Ok(())
                 } else {
                     self.with_store_parent(&raw, || fs::rename(&tmp, &raw))
@@ -4047,6 +4129,17 @@ impl Store {
             Err(_) => self.with_store_parent(&raw, || fs::rename(&tmp, &raw)),
         };
         let _ = fs::remove_file(&tmp);
+        if let Err(e) = &publish_res
+            && cfg!(windows)
+            && e.kind() == io::ErrorKind::PermissionDenied
+        {
+            // On Windows NTFS, `raw` can still be in `STATUS_DELETE_PENDING`
+            // while another reader holds an open handle on the just-compressed
+            // raw file, causing `hard_link`/`rename` onto `raw` to fail with
+            // `ERROR_ACCESS_DENIED`. Leave `<sha>.zst` intact and let the
+            // caller stream directly from `<sha>.zst`.
+            return Ok(PromoteResult::GcBusy);
+        }
         publish_res?;
         let _ = fs::remove_file(&zst);
         Ok(PromoteResult::Promoted)
@@ -4219,44 +4312,40 @@ impl Store {
         bytes: &mut Vec<u8>,
     ) -> io::Result<()> {
         let zst = self.compressed_blob_path(sha);
-        let mut last_not_found = None;
-        for _ in 0..3 {
-            match open_regular(blob) {
-                Ok(mut from) => {
-                    if from.metadata()?.len() != expected_size {
-                        return Err(io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            "store file truncated or incorrect size",
-                        ));
-                    }
-                    return copy_and_verify(&mut from, to, sha, expected_size, bytes);
+        enum OpenedBlob {
+            Raw(fs::File),
+            Compressed(fs::File),
+        }
+        match retry_raw_or_compressed(
+            || open_regular(blob).map(OpenedBlob::Raw),
+            || open_regular(&zst).map(OpenedBlob::Compressed),
+            cfg!(windows),
+        )? {
+            OpenedBlob::Raw(mut from) => {
+                if from.metadata()?.len() != expected_size {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "store file truncated or incorrect size",
+                    ));
                 }
-                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-                Err(e) => return Err(e),
+                copy_and_verify(&mut from, to, sha, expected_size, bytes)
             }
-            match open_regular(&zst) {
-                Ok(zst_file) => {
-                    if zst_file.metadata()?.len() == 0 {
-                        return Err(io::Error::new(io::ErrorKind::InvalidData, "empty compressed blob"));
-                    }
-                    let mut writer = io::BufWriter::new(&mut *to);
-                    decompress_and_verify(
-                        zst_file,
-                        sha,
-                        Some(expected_size),
-                        MAX_LOCAL_BLOB_DECOMPRESSED,
-                        bytes,
-                        |chunk| writer.write_all(chunk),
-                    )?;
-                    return writer.flush();
+            OpenedBlob::Compressed(zst_file) => {
+                if zst_file.metadata()?.len() == 0 {
+                    return Err(io::Error::new(io::ErrorKind::InvalidData, "empty compressed blob"));
                 }
-                Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                    last_not_found = Some(e);
-                }
-                Err(e) => return Err(e),
+                let mut writer = io::BufWriter::new(&mut *to);
+                decompress_and_verify(
+                    zst_file,
+                    sha,
+                    Some(expected_size),
+                    MAX_LOCAL_BLOB_DECOMPRESSED,
+                    bytes,
+                    |chunk| writer.write_all(chunk),
+                )?;
+                writer.flush()
             }
         }
-        Err(last_not_found.unwrap_or_else(|| io::Error::new(io::ErrorKind::NotFound, "blob not found")))
     }
 
     #[cfg(unix)]
@@ -4555,11 +4644,11 @@ impl Store {
         self.check_parent(&blob)?;
         let have_raw = match store_file_metadata(&blob, Some(output.size)) {
             Ok(_) => true,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            Err(e) if is_missing_or_win_delete_pending(&e) => {
                 match self.promote_compressed_blob(&output.sha, Some(output.size))? {
                     PromoteResult::Promoted => match store_file_metadata(&blob, Some(output.size)) {
                         Ok(_) => true,
-                        Err(e) if e.kind() == io::ErrorKind::NotFound => false,
+                        Err(e) if is_missing_or_win_delete_pending(&e) => false,
                         Err(e) => return Err(e),
                     },
                     PromoteResult::GcBusy => false,
@@ -10969,5 +11058,157 @@ mod tests {
         assert!(audit.problems.is_empty(), "{:?}", audit.problems);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn raw_or_compressed_fallback_handles_win_delete_pending_and_preserves_permission_denied() {
+        let not_found = || io::Error::new(io::ErrorKind::NotFound, "missing");
+        let perm_denied = || io::Error::new(io::ErrorKind::PermissionDenied, "access denied");
+        let invalid_data = || io::Error::new(io::ErrorKind::InvalidData, "corrupt");
+
+        assert!(is_missing_or_delete_pending(&not_found(), false));
+        assert!(is_missing_or_delete_pending(&not_found(), true));
+        assert!(!is_missing_or_delete_pending(&perm_denied(), false));
+        assert!(is_missing_or_delete_pending(&perm_denied(), true));
+        assert!(!is_missing_or_delete_pending(&invalid_data(), false));
+        assert!(!is_missing_or_delete_pending(&invalid_data(), true));
+        assert_eq!(is_missing_or_win_delete_pending(&perm_denied()), cfg!(windows));
+
+        // Windows mode: raw `PermissionDenied` (NTFS delete-pending) falls through to `.zst`
+        // immediately on attempt 0 without retrying.
+        let (mut raw_calls, mut zst_calls) = (0usize, 0usize);
+        let res = retry_raw_or_compressed(
+            || {
+                raw_calls += 1;
+                Err(perm_denied())
+            },
+            || {
+                zst_calls += 1;
+                Ok("from-zst")
+            },
+            true,
+        );
+        assert_eq!(res.unwrap(), "from-zst");
+        assert_eq!((raw_calls, zst_calls), (1, 1));
+
+        // Windows mode: raw `NotFound` then `.zst` `PermissionDenied` (delete-pending during
+        // promotion) retries and succeeds when raw becomes readable.
+        let (mut raw_calls, mut zst_calls) = (0usize, 0usize);
+        let res = retry_raw_or_compressed(
+            || {
+                raw_calls += 1;
+                if raw_calls == 1 { Err(not_found()) } else { Ok("from-raw") }
+            },
+            || {
+                zst_calls += 1;
+                Err(perm_denied())
+            },
+            true,
+        );
+        assert_eq!(res.unwrap(), "from-raw");
+        assert_eq!((raw_calls, zst_calls), (2, 1));
+
+        // Windows mode soundness: genuine `PermissionDenied` on raw with missing `.zst`
+        // MUST preserve `PermissionDenied` (never overwritten by `NotFound`).
+        let (mut raw_calls, mut zst_calls) = (0usize, 0usize);
+        let err = retry_raw_or_compressed::<()>(
+            || {
+                raw_calls += 1;
+                Err(perm_denied())
+            },
+            || {
+                zst_calls += 1;
+                Err(not_found())
+            },
+            true,
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!((raw_calls, zst_calls), (BLOB_TRANSITION_ATTEMPTS, BLOB_TRANSITION_ATTEMPTS));
+
+        // Windows mode soundness: missing raw with genuine `PermissionDenied` on `.zst`
+        // MUST preserve `PermissionDenied`.
+        let err = retry_raw_or_compressed::<()>(|| Err(not_found()), || Err(perm_denied()), true).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+
+        // Windows mode soundness: non-retryable corruption on `.zst` fails immediately.
+        let (mut raw_calls, mut zst_calls) = (0usize, 0usize);
+        let err = retry_raw_or_compressed::<()>(
+            || {
+                raw_calls += 1;
+                Err(perm_denied())
+            },
+            || {
+                zst_calls += 1;
+                Err(invalid_data())
+            },
+            true,
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert_eq!((raw_calls, zst_calls), (1, 1));
+
+        // Windows mode: transient delete-pending on raw that completes deletion into `NotFound`
+        // on subsequent retries surfaces `NotFound`.
+        let mut raw_calls = 0usize;
+        let err = retry_raw_or_compressed::<()>(
+            || {
+                raw_calls += 1;
+                if raw_calls == 1 { Err(perm_denied()) } else { Err(not_found()) }
+            },
+            || Err(not_found()),
+            true,
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::NotFound);
+
+        // Unix mode: genuine `PermissionDenied` on raw fails immediately without falling
+        // through to `.zst` or retrying.
+        let (mut raw_calls, mut zst_calls) = (0usize, 0usize);
+        let err = retry_raw_or_compressed(
+            || {
+                raw_calls += 1;
+                Err(perm_denied())
+            },
+            || {
+                zst_calls += 1;
+                Ok("should-not-fallback-on-unix")
+            },
+            false,
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!((raw_calls, zst_calls), (1, 0));
+
+        // Unix mode: `NotFound` on raw and `PermissionDenied` on `.zst` fails immediately.
+        let (mut raw_calls, mut zst_calls) = (0usize, 0usize);
+        let err = retry_raw_or_compressed::<()>(
+            || {
+                raw_calls += 1;
+                Err(not_found())
+            },
+            || {
+                zst_calls += 1;
+                Err(perm_denied())
+            },
+            false,
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!((raw_calls, zst_calls), (1, 1));
+
+        // Unix end-to-end check: unreadable raw blob surfaces `PermissionDenied` immediately.
+        #[cfg(unix)]
+        if !running_as_root() {
+            let dir = test_dir("blob-perm-denied-unix");
+            let store = Store::open(&dir.join("store")).unwrap();
+            let sha = store.ingest_bytes(b"permission-check-payload").unwrap();
+            let raw = store.blob_path(&sha);
+            fs::set_permissions(&raw, fs::Permissions::from_mode(0o000)).unwrap();
+            let err = store.read_blob(&sha).unwrap_err();
+            fs::set_permissions(&raw, fs::Permissions::from_mode(0o600)).unwrap();
+            assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+            let _ = fs::remove_dir_all(&dir);
+        }
     }
 }
