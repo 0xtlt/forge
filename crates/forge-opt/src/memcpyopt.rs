@@ -547,7 +547,7 @@ fn narrow_copies(f: &mut Function, escaped: &BitSet, slots: &[StackSlot]) -> boo
     // Per slot, the byte ranges written anywhere in the function; `None`
     // when a write has no constant place or size. (The address of a slot
     // that does not escape is only used by this function's accesses.)
-    let mut written: Vec<Option<Vec<(i64, i64)>>> = vec![Some(Vec::new()); f.slots.len()];
+    let mut written: Vec<Option<Vec<(i128, i128)>>> = vec![Some(Vec::new()); f.slots.len()];
     let mut copies: Vec<(Block, Inst)> = Vec::new();
     for &b in &f.layout {
         for &i in f.block_insts(b) {
@@ -577,7 +577,7 @@ fn narrow_copies(f: &mut Function, escaped: &BitSet, slots: &[StackSlot]) -> boo
             match (decompose(f, addr, offset), size) {
                 ((Base::Slot(x), off), Some(n)) if x == s => {
                     if let Some(w) = &mut written[s.index()] {
-                        w.push((off, off + n as i64));
+                        w.push((i128::from(off), i128::from(off) + i128::from(n)));
                     }
                 }
                 _ => written[s.index()] = None,
@@ -594,8 +594,17 @@ fn narrow_copies(f: &mut Function, escaped: &BitSet, slots: &[StackSlot]) -> boo
         if x != s {
             continue;
         }
-        // The written bytes of the copied range, from its start.
-        let mut parts: Vec<(i64, i64)> = w.iter().map(|&(a, e)| (a.max(k) - k, e.min(k + len) - k)).filter(|&(a, e)| a < e).collect();
+        // The written bytes of the copied range, from its start. i128: a
+        // derived address may sit near either end of i64, outside the slot.
+        let (start, end) = (i128::from(k), i128::from(k) + i128::from(len));
+        let mut parts: Vec<(i64, i64)> = w
+            .iter()
+            .filter_map(|&(a, e)| {
+                let a = a.clamp(start, end) - start;
+                let e = e.clamp(start, end) - start;
+                (a < e).then_some((a as i64, e as i64))
+            })
+            .collect();
         parts.sort_unstable();
         let mut merged: SmallVec<[(i64, i64); 4]> = SmallVec::new();
         for (a, e) in parts {
@@ -869,7 +878,8 @@ fn merge_scan(f: &mut Function, untouched: bool) -> bool {
         }
         // What each access becomes; reads must see bytes written before
         // them on the chain (not what an earlier run of the chain left).
-        let rel = |l: &Loc| i32::try_from(dl.off + (l.off - sl.off)).ok();
+        // i128: a derived address may sit near either end of i64.
+        let rel = |l: &Loc| i32::try_from(i128::from(dl.off) + (i128::from(l.off) - i128::from(sl.off))).ok();
         // The other operand of a copy into or out of the source.
         let other_ok = |l: Loc| match l.base {
             Base::Slot(x) => x != ss && !(x == ds && l.overlaps(&dl, f.ptr_32)),
