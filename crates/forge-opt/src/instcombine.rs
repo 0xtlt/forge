@@ -190,6 +190,9 @@ fn combine_inner(f: &mut Function, decls: &ModuleDecls, run_vecload: bool) -> bo
                         if check_pre && op == UnaryOp::Bitcast && matches!(ty, Type::F32 | Type::F64) {
                             *has_float_bitcast = true;
                         }
+                        if check_pre && run_vecload && op == UnaryOp::Bitcast && ty == Type::V128 {
+                            *has_v128_cand = true;
+                        }
                         bump!(arg);
                     }
                     InstData::Splat { arg, .. } => bump!(arg),
