@@ -1966,3 +1966,117 @@ int main(void) {
 "#;
     assert_eq!(expected, common::run("win64_va_i128", ir, c));
 }
+
+/// A System V x86-64 variadic definition: `variadic_start` is the address
+/// of a `va_list` whose offsets skip the registers of the named parameters,
+/// with every free argument register in the register save area and the
+/// stack arguments behind the named ones (AMD64 ABI 3.5.7). C passes
+/// integers and doubles through the registers and past them.
+#[test]
+fn sysv_variadic_definition_reads_registers_and_stack() {
+    require_cc!();
+    let triple = common::test_triple();
+    if !triple.starts_with("x86_64") || triple.contains("-windows-") {
+        eprintln!("skipping: not a System V x86-64 target");
+        return;
+    }
+    // `va_arg` for one class: the offset field at `field` steps by `step`
+    // through the save area up to `limit`, then the stack takes over.
+    let next = |name: &str, ty: &str, field: u32, step: u32, limit: u32| {
+        format!(
+            "func @{name}(i64) -> {ty} local {{
+block0(l: i64):
+  off = load.i32 l+{field}
+  lim = iconst.i32 {limit}
+  fits = icmp ule off, lim
+  brif fits, block1, block2
+block1:
+  area = load.i64 l+16
+  wide = uext.i64 off
+  reg = iadd area, wide
+  step = iconst.i32 {step}
+  after = iadd off, step
+  store after, l+{field}
+  jump block3(reg)
+block2:
+  mem = load.i64 l+8
+  eight = iconst.i64 8
+  rest = iadd mem, eight
+  store rest, l+8
+  jump block3(mem)
+block3(p: i64):
+  x = load.{ty} p
+  return x
+}}
+"
+        )
+    };
+    // acc = acc * 3 + next, over `count` integers.
+    let ints = |name: &str, params: &str, names: &str, start: &str, count: usize| {
+        let entry = if names.is_empty() { "block0".to_string() } else { format!("block0({names})") };
+        let mut body = format!("func @{name}({params}...) -> i64 export {{\n{entry}:\n  l = variadic_start\n  three = iconst.i64 3\n");
+        let mut acc = start.to_string();
+        for k in 0..count {
+            body += &format!("  x{k} = call @next_int(l)\n  m{k} = imul {acc}, three\n  a{k} = iadd m{k}, x{k}\n");
+            acc = format!("a{k}");
+        }
+        body + &format!("  return {acc}\n}}\n")
+    };
+    // acc = acc * 0.5 + next over ten doubles, with one integer added
+    // after the fourth: the two halves of the save area advance on
+    // their own.
+    let mut doubles = "func @ir_doubles(f64, ...) -> f64 export {\nblock0(first: f64):\n  l = variadic_start\n  half = fconst.f64 0x3fe0000000000000\n".to_string();
+    let mut acc = "first".to_string();
+    for k in 0..10 {
+        if k == 4 {
+            doubles += &format!("  i = call @next_int(l)\n  fi = stof.f64 i\n  ai = fadd {acc}, fi\n");
+            acc = "ai".into();
+        }
+        doubles += &format!("  x{k} = call @next_f64(l)\n  m{k} = fmul {acc}, half\n  a{k} = fadd m{k}, x{k}\n");
+        acc = format!("a{k}");
+    }
+    doubles += &format!("  return {acc}\n}}\n");
+    let ir = [
+        next("next_int", "i64", 0, 8, 40),
+        next("next_f64", "f64", 4, 16, 160),
+        ints("ir_ints", "i64, ", "first: i64", "first", 8),
+        ints("ir_seven", "i64, i64, i64, i64, i64, i64, i64, ", "a: i64, b: i64, c: i64, d: i64, e: i64, f: i64, g: i64", "g", 3),
+        ints("ir_none", "", "", "three", 7),
+        doubles,
+    ]
+    .concat();
+    let c = r#"
+#include <stdio.h>
+#include <stdint.h>
+int64_t ir_ints(int64_t, ...);
+int64_t ir_seven(int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, ...);
+int64_t ir_none(int, ...);
+double ir_doubles(double, ...);
+int main(void) {
+  printf("%lld\n", (long long)ir_ints(1, 2LL, 3LL, 4LL, 5LL, 6LL, 7LL, 8LL, 9LL));
+  printf("%lld\n", (long long)ir_seven(1, 2, 3, 4, 5, 6, 7, 8LL, 9LL, 10LL));
+  printf("%lld\n", (long long)ir_none(11, 12LL, 13LL, 14LL, 15LL, 16LL, 17LL));
+  printf("%.6f\n", ir_doubles(1.0, 2.0, 3.0, 4.0, 5.0, 100LL, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0));
+  return 0;
+}
+"#;
+    let fold = |start: i64, xs: &[i64]| xs.iter().fold(start, |acc, x| acc * 3 + x);
+    let mut d = 1.0f64;
+    for x in [2.0, 3.0, 4.0, 5.0] {
+        d = d * 0.5 + x;
+    }
+    d += 100.0;
+    for x in [6.0, 7.0, 8.0, 9.0, 10.0, 11.0] {
+        d = d * 0.5 + x;
+    }
+    let want = format!(
+        "{}\n{}\n{}\n{d:.6}\n",
+        fold(1, &[2, 3, 4, 5, 6, 7, 8, 9]),
+        fold(7, &[8, 9, 10]),
+        // `ir_none` has no named parameter: C's `int` is its first anonymous one.
+        fold(3, &[11, 12, 13, 14, 15, 16, 17]),
+    );
+    for opt in [forge::OptLevel::O0, forge::OptLevel::O2] {
+        assert_eq!(common::run_opt("sysv_va_def", &ir, c, opt), want, "{opt:?}");
+    }
+}

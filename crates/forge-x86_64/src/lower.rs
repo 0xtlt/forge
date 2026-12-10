@@ -148,6 +148,9 @@ pub struct LowerCtx {
     pub outgoing_align: u32,
     pub has_calls: bool,
     pub has_stack_addr: bool,
+    /// System V variadic definition that reads its arguments: the scratch
+    /// slot holding the register save area and the initial `va_list`.
+    pub va_area: Option<u32>,
     /// A volatile store was lowered to `StoreImm`: the emitter must leave
     /// the width and order of this function's immediate stores alone.
     pub volatile_imm_store: bool,
@@ -402,6 +405,16 @@ impl<'a> Lower<'a> {
         c.tail_call = None;
         c.invoke_call = None;
         c.sret = None;
+        // Blocks are lowered before the entry parameters, so the slot of a
+        // System V variadic definition is allocated up front.
+        c.va_area = None;
+        if f.sig.variadic_from.is_some()
+            && !crate::abi::uses_win64(&f.sig, c.win64)
+            && f.layout_insts().any(|(_, i)| matches!(f.inst(i), InstData::VariadicStart))
+        {
+            c.extra_slots.push((crate::abi::VA_LIST_OFFSET as u32 + 24, 16));
+            c.va_area = Some((f.slots.len() + c.extra_slots.len() - 1) as u32);
+        }
         c.has_stack_addr = f.layout_insts().any(|(_, i)| matches!(f.inst(i), InstData::StackAddr { .. } | InstData::VariadicStart))
             || f.sig.params.iter().any(|p| matches!(p.purpose, ArgPurpose::ByVal { .. }));
         c.aux.clear();
@@ -1357,16 +1370,27 @@ impl<'a> Lower<'a> {
             for (i, &reg) in crate::abi::WIN_ARGS.iter().enumerate().skip(first as usize) {
                 self.emit(MInst::Store { op: StoreOp::Q64, rs: rr(reg), mem: AMode::InArg { off: 8 * i as i32 } });
             }
+        } else if let Some(slot) = self.c.va_area {
+            self.save_sysv_varargs(&abi, slot);
         }
         let entry = f.entry_block().unwrap();
         let params = f.block_params(entry);
+        let mismatch = || CodegenError::Invalid("entry block params do not match the signature".into());
         let mut pi = 0;
         for (k, loc) in abi.args.iter().copied().enumerate() {
+            let Some(&lo) = params.get(pi) else { return Err(mismatch()) };
             let (slots, n): ([(ArgLoc, Value); 2], usize) = match loc {
-                ArgLoc::RegPair(a, b) => ([(ArgLoc::Reg(a), params[pi]), (ArgLoc::Reg(b), params[pi + 1])], 2),
-                ArgLoc::RegStack(a, off) => ([(ArgLoc::Reg(a), params[pi]), (ArgLoc::Stack(off), params[pi + 1])], 2),
-                ArgLoc::StackPair(off) => ([(ArgLoc::Stack(off), params[pi]), (ArgLoc::Stack(off + 8), params[pi + 1])], 2),
-                l => ([(l, params[pi]), (l, params[pi])], 1),
+                ArgLoc::RegPair(..) | ArgLoc::RegStack(..) | ArgLoc::StackPair(_) => {
+                    let Some(&hi) = params.get(pi + 1) else { return Err(mismatch()) };
+                    let (first, second) = match loc {
+                        ArgLoc::RegPair(a, b) => (ArgLoc::Reg(a), ArgLoc::Reg(b)),
+                        ArgLoc::RegStack(a, off) => (ArgLoc::Reg(a), ArgLoc::Stack(off)),
+                        ArgLoc::StackPair(off) => (ArgLoc::Stack(off), ArgLoc::Stack(off + 8)),
+                        _ => unreachable!(),
+                    };
+                    ([(first, lo), (second, hi)], 2)
+                }
+                l => ([(l, lo), (l, lo)], 1),
             };
             pi += n;
             let is_sret = f.sig.params[k].purpose == ArgPurpose::StructReturn;
@@ -1409,9 +1433,43 @@ impl<'a> Lower<'a> {
             }
         }
         if pi != params.len() {
-            return Err(CodegenError::Invalid("entry block params do not match the signature".into()));
+            return Err(mismatch());
         }
         Ok(())
+    }
+
+    /// System V variadic definition: spills the argument registers the
+    /// named parameters leave free to the register save area and builds
+    /// the `va_list` that `variadic_start` hands out (AMD64 ABI 3.5.7):
+    ///
+    /// ```text
+    /// slot +   0  rdi, rsi, rdx, rcx, r8, r9        (reg_save_area)
+    /// slot +  48  xmm0 .. xmm7, 16 bytes each
+    /// slot + 176  gp_offset: u32, fp_offset: u32    (va_list)
+    /// slot + 184  overflow_arg_area
+    /// slot + 192  reg_save_area
+    /// ```
+    ///
+    /// The vector registers are saved whatever `al` says: reading it would
+    /// need a branch here, and the registers always exist.
+    fn save_sysv_varargs(&mut self, abi: &crate::abi::AbiInfo, slot: u32) {
+        use crate::abi::{INT_ARGS, VA_LIST_OFFSET, VA_XMM_OFFSET};
+        let at = |off: i32| AMode::Slot { slot, off };
+        let (ni, nf) = (i32::from(abi.num_gpr), i32::from(abi.num_xmm));
+        for (i, &reg) in INT_ARGS.iter().enumerate().skip(ni as usize) {
+            self.emit(MInst::Store { op: StoreOp::Q64, rs: rr(reg), mem: at(8 * i as i32) });
+        }
+        for i in nf..8 {
+            self.emit(MInst::Store { op: StoreOp::V128, rs: Reg::preg(xmm(i as u8)), mem: at(VA_XMM_OFFSET + 16 * i) });
+        }
+        self.emit(MInst::StoreImm { sz: Sz::L, imm: 8 * ni, mem: at(VA_LIST_OFFSET) });
+        self.emit(MInst::StoreImm { sz: Sz::L, imm: VA_XMM_OFFSET + 16 * nf, mem: at(VA_LIST_OFFSET + 4) });
+        let overflow = self.new_int();
+        self.emit(MInst::Lea { sz: Sz::Q, rd: overflow, mem: AMode::InArg { off: abi.stack_used.next_multiple_of(8) as i32 } });
+        self.emit(MInst::Store { op: StoreOp::Q64, rs: overflow, mem: at(VA_LIST_OFFSET + 8) });
+        let save_area = self.new_int();
+        self.emit(MInst::StackAddr { rd: save_area, slot, off: 0 });
+        self.emit(MInst::Store { op: StoreOp::Q64, rs: save_area, mem: at(VA_LIST_OFFSET + 16) });
     }
 
     // ------------------------------------------------------- terminators
