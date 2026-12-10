@@ -13,6 +13,8 @@
 
 use forge_codegen::{OperandKind, PRegSet, Reg, RelocTarget};
 
+use crate::encode::{KWidth, VecLen};
+use crate::evex::EvexOp;
 use crate::regs::*;
 
 /// Operand size of an integer instruction.
@@ -209,6 +211,7 @@ pub enum LoadOp {
     F64,
     V128,
     V256,
+    V512,
     Z32x2,
 }
 
@@ -221,6 +224,7 @@ impl LoadOp {
             LoadOp::Q64 | LoadOp::F64 | LoadOp::Z32x2 => 8,
             LoadOp::V128 => 16,
             LoadOp::V256 => 32,
+            LoadOp::V512 => 64,
         }
     }
 }
@@ -236,6 +240,7 @@ pub enum StoreOp {
     F64,
     V128,
     V256,
+    V512,
 }
 
 /// Addressing modes.
@@ -585,8 +590,8 @@ pub struct CallInfo {
     pub vararg_xmm: Option<u8>,
     /// A direct target whose IR declaration rules out unwinding.
     pub nounwind: bool,
-    /// Call passes a `v256` argument in `ymm` or return produces a `v256` in
-    /// `ymm`, so `vzeroupper` must not precede this instruction.
+    /// Call passes a `v256` or `v512` argument in `ymm`/`zmm`, or the return
+    /// produces one, so `vzeroupper` must not precede this instruction.
     pub keeps_ymm: bool,
 }
 
@@ -748,6 +753,30 @@ pub enum MInst {
     VexMaskLoad { pd: bool, wide: bool, rd: Reg, mask: Reg, mem: AMode },
     /// AVX masked float store (`vmaskmovps`/`pd`): `maskstore([mem], mask, rs)`.
     VexMaskStore { pd: bool, wide: bool, rs: Reg, mask: Reg, mem: AMode },
+    /// 512-bit constant. The eight words would not fit in an `MInst`:
+    /// `idx` indexes `LowerCtx::consts512`. `vpxord` for zero, `vpternlogd
+    /// $0xff` for all ones, a 64-byte literal otherwise.
+    VConst512 { rd: Reg, idx: u32 },
+    /// An `EVEX` instruction on vector registers, without a write mask: `rd`
+    /// is the destination, `rm` the ModRM.rm source (the ModRM.reg source
+    /// of a form that writes ModRM.rm, such as `vextracti64x4`) and `rn`
+    /// the `EVEX.vvvv` source. A form without `vvvv` ignores `rn`, which
+    /// the lowering sets to `rm`.
+    Evex { op: &'static EvexOp, ll: VecLen, rd: Reg, rn: Reg, rm: Reg, imm: u8 },
+    /// An `EVEX` instruction that also reads its destination
+    /// (`vpternlog`): `rd = op(ra, rb, rc, imm)`, `rd` in `ra`'s register
+    /// when the allocator can (the emitter copies `ra` otherwise).
+    EvexTern { op: &'static EvexOp, ll: VecLen, rd: Reg, ra: Reg, rb: Reg, rc: Reg, imm: u8 },
+    /// A compare into the opmask scratch `k1` (`cmp k1, rn, rm, imm`), then
+    /// each lane of `rd` all ones where `k1` is set and zero elsewhere:
+    /// `to_vec` is `vpmovm2{b,w,d,q}`, or `vpternlog{d,q}` with `{k1}{z}`
+    /// and `$0xff` when the function has no AVX512BW/DQ. 512-bit.
+    EvexCmpVec { cmp: &'static EvexOp, to_vec: &'static EvexOp, rd: Reg, rn: Reg, rm: Reg, imm: u8 },
+    /// An `EVEX` instruction that writes the opmask scratch `k1` (a compare
+    /// `op k1, rn, rm, imm`, or `vpmov{b,w,d,q}2m k1, rn` which ignores
+    /// `rm`), then `kmov{kw} rd, k1`: the lane mask in a general register,
+    /// zero-extended. 512-bit.
+    EvexToGpr { op: &'static EvexOp, kw: KWidth, rd: Reg, rn: Reg, rm: Reg, imm: u8 },
     /// FMA3 ternary operation (`+fma`): `rd = op(ra, rb, rc)` (`±(ra * rb) ± rc`).
     Fma { op: FmaOp, kind: FmaKind, rd: Reg, ra: Reg, rb: Reg, rc: Reg },
     /// Destructive SSE op: rd = rn op rm.
@@ -902,6 +931,7 @@ impl MInst {
             | MInst::FConst { rd, .. }
             | MInst::VConst { rd, .. }
             | MInst::VConst256 { rd, .. }
+            | MInst::VConst512 { rd, .. }
             | MInst::LoadSymbol { rd, .. }
             | MInst::LoadFs { rd, .. }
             | MInst::TlsLoad { rd, .. }
@@ -912,6 +942,17 @@ impl MInst {
                 v(rd, Def);
                 v(rn, Use);
                 v(rm, Use)
+            }
+            MInst::Evex { rd, rn, rm, .. } | MInst::EvexCmpVec { rd, rn, rm, .. } | MInst::EvexToGpr { rd, rn, rm, .. } => {
+                v(rd, Def);
+                v(rn, Use);
+                v(rm, Use)
+            }
+            MInst::EvexTern { rd, ra, rb, rc, .. } => {
+                v(rd, Def);
+                v(ra, Use);
+                v(rb, Use);
+                v(rc, Use)
             }
             MInst::VexBlendv256 { rd, rn, rm, mask, .. } | MInst::VexBlendv { rd, rn, rm, mask, .. } => {
                 v(rd, Def);
@@ -1132,6 +1173,7 @@ impl MInst {
                 | MInst::VInsr { .. }
                 | MInst::FNegAbs { .. }
                 | MInst::Fma { .. }
+                | MInst::EvexTern { .. }
         )
     }
 
@@ -1201,6 +1243,11 @@ impl MInst {
                 | MInst::FConst { .. }
                 | MInst::VConst { .. }
                 | MInst::VConst256 { .. }
+                | MInst::VConst512 { .. }
+                | MInst::Evex { .. }
+                | MInst::EvexTern { .. }
+                | MInst::EvexCmpVec { .. }
+                | MInst::EvexToGpr { .. }
                 | MInst::VConcat { .. }
                 | MInst::VHalfHi { .. }
                 | MInst::VexAlu256 { .. }

@@ -170,6 +170,28 @@ pub fn win64_avx_reg_env() -> RegEnv {
     env
 }
 
+/// Register environment for System V functions using 512-bit `zmm` vectors:
+/// [`avx_reg_env`] with 64-byte (8-unit) vector spill slots. The allocator
+/// still sees `xmm0..xmm14` only (`zmm16..zmm31` need operand constraints
+/// it does not have, `xmm15` is the scratch register). A `win64cc` callee
+/// keeps only the low 128 bits of `xmm6..xmm15`, so a `v512` live across
+/// such a call spills.
+pub fn avx512_reg_env() -> RegEnv {
+    let mut env = avx_reg_env();
+    env.vector_units = 8;
+    env
+}
+
+/// Register environment for Microsoft x64 functions using 512-bit `zmm`
+/// vectors: [`win64_avx_reg_env`] with 64-byte vector spill slots. The
+/// prologue saves the low 128 bits of `xmm6..xmm15`, all the convention
+/// asks; a vector wider than that is spilled across every call.
+pub fn win64_avx512_reg_env() -> RegEnv {
+    let mut env = win64_avx_reg_env();
+    env.vector_units = 8;
+    env
+}
+
 /// Allocatable-or-ABI register (appears as an allocator operand).
 #[inline]
 pub fn is_ra_preg(p: PReg) -> bool {

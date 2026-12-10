@@ -1470,61 +1470,67 @@ fn random_vector_programs() {
     assert!(vector_cycle_slots > 10, "only {vector_cycle_slots} programs broke a 128-bit cycle");
 }
 
-fn vconst4(c: RegClass, x: u64) -> [u64; 4] {
+/// The `N` words of a `vconst` in a vector of `N` 64-bit words (an integer
+/// constant has only the low one).
+fn vconst_n<const N: usize>(c: RegClass, x: u64) -> [u64; N] {
+    let mut v = [0u64; N];
+    v[0] = x;
     if c == RegClass::Vector {
-        [
-            x,
-            x.rotate_left(17) ^ 0x0123_4567_89ab_cdef,
-            x.rotate_left(33) ^ 0xfedc_ba98_7654_3210,
-            x.rotate_left(49) ^ 0xa5a5_5a5a_f0f0_0f0f,
-        ]
-    } else {
-        [x, 0, 0, 0]
+        const MIX: [u64; 7] = [
+            0x0123_4567_89ab_cdef,
+            0xfedc_ba98_7654_3210,
+            0xa5a5_5a5a_f0f0_0f0f,
+            0x0f1e_2d3c_4b5a_6978,
+            0x8796_a5b4_c3d2_e1f0,
+            0x1357_9bdf_0246_8ace,
+            0xeca8_6420_fdb9_7531,
+        ];
+        for k in 1..N {
+            v[k] = x.rotate_left(16 * k as u32 + 1) ^ MIX[k - 1];
+        }
     }
+    v
 }
 
-fn vcall4(x: [u64; 4]) -> [u64; 4] {
-    [
-        x[0].wrapping_mul(3) ^ 7,
-        x[1].rotate_left(9) ^ 0x55,
-        x[2].wrapping_mul(5) ^ 0xaa,
-        x[3].rotate_left(13) ^ 0x33,
-    ]
+fn vcall_n<const N: usize>(x: [u64; N]) -> [u64; N] {
+    std::array::from_fn(|k| if k % 2 == 0 { x[k].wrapping_mul(3 + 2 * k as u64) ^ (7 + k as u64) } else { x[k].rotate_left(9 + 4 * k as u32) ^ 0x55 })
 }
 
-fn run_vec4_ref(p: &VProg) -> Vec<u64> {
+/// A vector of `N` words holding `x` in its low word, the rest from `fill`.
+fn low_n<const N: usize>(x: u64, mut fill: impl FnMut() -> u64) -> [u64; N] {
+    std::array::from_fn(|k| if k == 0 { x } else { fill() })
+}
+
+fn run_wide_ref<const N: usize>(p: &VProg) -> Vec<u64> {
     let f = &p.f;
     let cls = |v: VReg| f.vreg_class[v.index()];
-    let mut vals = vec![[0u64; 4]; f.vreg_class.len()];
+    let mut vals = vec![[0u64; N]; f.vreg_class.len()];
     let mut out = Vec::new();
     let mut b = 0usize;
-    let mut abi = [0u64; 4];
+    let mut abi = [0u64; N];
     for _step in 0..100_000 {
         let bl = f.blocks[b];
         let mut next = None;
         for i in bl.inst_start..bl.inst_end {
             match p.insts[i as usize] {
-                VI::Const(d, c) => vals[d.index()] = vconst4(cls(d), c),
+                VI::Const(d, c) => vals[d.index()] = vconst_n(cls(d), c),
                 VI::Op(d, a, x, k) => {
                     let (va, vx) = (vals[a.index()], vals[x.index()]);
-                    vals[d.index()] = if cls(d) == RegClass::Vector {
-                        [op(va[0], vx[0], k), op(va[1], vx[1], k), op(va[2], vx[2], k), op(va[3], vx[3], k)]
-                    } else {
-                        [op(va[0], vx[0], k), 0, 0, 0]
-                    };
+                    vals[d.index()] =
+                        if cls(d) == RegClass::Vector { std::array::from_fn(|w| op(va[w], vx[w], k)) } else { low_n(op(va[0], vx[0], k), || 0) };
                 }
                 VI::Mov(d, a) => vals[d.index()] = vals[a.index()],
                 VI::Out(a) => {
                     out.push(vals[a.index()][0]);
                     if cls(a) == RegClass::Vector {
-                        out.extend_from_slice(&vals[a.index()][1..4]);
+                        out.extend_from_slice(&vals[a.index()][1..]);
                     }
                 }
                 VI::Call => {}
                 VI::ToPreg(_, v) => abi = vals[v.index()],
-                VI::CallP(..) => abi = vcall4(abi),
+                VI::CallP(..) => abi = vcall_n(abi),
                 VI::FromPreg(v, _) => {
-                    vals[v.index()] = if cls(v) == RegClass::Vector { abi } else { [abi[0], 0, 0, 0] };
+                    vals[v.index()] = if cls(v) == RegClass::Vector { abi } else { low_n(abi[0], || 0) };
                 }
                 VI::CondBr(a) => {
                     let s = f.block_succs(b);
@@ -1535,7 +1541,7 @@ fn run_vec4_ref(p: &VProg) -> Vec<u64> {
             }
         }
         let nb = next.unwrap();
-        let args: Vec<[u64; 4]> = f.block_args(b).iter().map(|a| vals[a.index()]).collect();
+        let args: Vec<[u64; N]> = f.block_args(b).iter().map(|a| vals[a.index()]).collect();
         for (p, v) in f.block_params(nb).iter().zip(args) {
             vals[p.index()] = v;
         }
@@ -1544,12 +1550,12 @@ fn run_vec4_ref(p: &VProg) -> Vec<u64> {
     panic!("reference run did not terminate");
 }
 
-fn run_vec4_alloc(p: &VProg, o: &RaOutput, nf: usize, seed: u64) -> Vec<u64> {
+fn run_wide_alloc<const N: usize>(p: &VProg, o: &RaOutput, nf: usize, seed: u64) -> Vec<u64> {
     let f = &p.f;
     let (_, clob, partial) = venv(nf);
     let cls = |v: VReg| f.vreg_class[v.index()];
     let mut rng = Rng(seed | 1);
-    let mut regs = [[0xdead_beef_u64, 0xfeed_u64, 0xcafe_u64, 0xbabe_u64]; 128];
+    let mut regs = [low_n::<N>(0xdead_beef_u64, || 0xfeed_u64); 128];
     let mut stack = vec![0xbad_u64; o.num_spill_slots as usize];
     let mut scratch = 0u64;
     let mut out = Vec::new();
@@ -1565,43 +1571,35 @@ fn run_vec4_alloc(p: &VProg, o: &RaOutput, nf: usize, seed: u64) -> Vec<u64> {
                 let e = o.edits[ei];
                 let wide = e.class == RegClass::Vector;
                 let slot = |s: u32| {
-                    assert!(!wide || s.is_multiple_of(2), "256-bit spill slot {s} not 16-byte aligned");
-                    let end = s + if wide { 4 } else { 1 };
+                    assert!(!wide || s.is_multiple_of(2), "{}-bit spill slot {s} not 16-byte aligned", 64 * N);
+                    let end = s + if wide { N as u32 } else { 1 };
                     assert!(end <= o.num_spill_slots, "slot {s}..{end} out of spill area {}", o.num_spill_slots);
                     s as usize
                 };
-                let v = match e.from {
+                let v: [u64; N] = match e.from {
                     Loc::Reg(r) => regs[r.index()],
                     Loc::Stack(s) => {
                         let s = slot(s);
-                        if wide {
-                            [stack[s], stack[s + 1], stack[s + 2], stack[s + 3]]
-                        } else {
-                            [stack[s], 0, 0, 0]
-                        }
+                        if wide { std::array::from_fn(|k| stack[s + k]) } else { low_n(stack[s], || 0) }
                     }
                     Loc::Scratch => {
-                        assert!(!wide, "256-bit value moved through the 64-bit scratch");
-                        [scratch, 0, 0, 0]
+                        assert!(!wide, "{}-bit value moved through the 64-bit scratch", 64 * N);
+                        low_n(scratch, || 0)
                     }
-                    Loc::Remat(v) => [consts[&v], 0, 0, 0],
+                    Loc::Remat(v) => low_n(consts[&v], || 0),
                     Loc::RematBase(_, _) => panic!("unexpected RematBase in vector test"),
                 };
                 match e.to {
                     Loc::Reg(r) => {
-                        regs[r.index()] = if wide { v } else { [v[0], rng.next(), rng.next(), rng.next()] };
+                        regs[r.index()] = if wide { v } else { low_n(v[0], || rng.next()) };
                     }
                     Loc::Stack(s) => {
                         let s = slot(s);
-                        stack[s] = v[0];
-                        if wide {
-                            stack[s + 1] = v[1];
-                            stack[s + 2] = v[2];
-                            stack[s + 3] = v[3];
-                        }
+                        let n = if wide { N } else { 1 };
+                        stack[s..s + n].copy_from_slice(&v[..n]);
                     }
                     Loc::Scratch => {
-                        assert!(!wide, "256-bit value moved through the 64-bit scratch");
+                        assert!(!wide, "{}-bit value moved through the 64-bit scratch", 64 * N);
                         scratch = v[0];
                     }
                     Loc::Remat(_) | Loc::RematBase(_, _) => panic!("move into a remat location"),
@@ -1610,46 +1608,47 @@ fn run_vec4_alloc(p: &VProg, o: &RaOutput, nf: usize, seed: u64) -> Vec<u64> {
             }
             let ri = f.insts[i as usize];
             let al = |k: usize| o.allocs[ri.op_start as usize + k].index();
-            let clobber = |regs: &mut [[u64; 4]; 128], rng: &mut Rng| {
+            let clobber = |regs: &mut [[u64; N]; 128], rng: &mut Rng| {
                 for r in clob.iter() {
-                    regs[r.index()] = [rng.next(), rng.next(), rng.next(), rng.next()];
+                    regs[r.index()] = std::array::from_fn(|_| rng.next());
                 }
-                // Win64 preserves the low 128 bits of xmm6..15 and clobbers the upper 128 bits.
+                // Win64 preserves the low 128 bits of xmm6..15 and clobbers the rest.
                 for r in partial.iter() {
-                    regs[r.index()][2] = rng.next();
-                    regs[r.index()][3] = rng.next();
+                    for w in &mut regs[r.index()][2..] {
+                        *w = rng.next();
+                    }
                 }
             };
             match p.insts[i as usize] {
                 VI::Const(d, c) => {
-                    let v = vconst4(cls(d), c);
-                    regs[al(0)] = if cls(d) == RegClass::Vector { v } else { [v[0], rng.next(), rng.next(), rng.next()] };
+                    let v = vconst_n::<N>(cls(d), c);
+                    regs[al(0)] = if cls(d) == RegClass::Vector { v } else { low_n(v[0], || rng.next()) };
                 }
                 VI::Op(d, _, _, k) => {
                     let (va, vx) = (regs[al(1)], regs[al(2)]);
                     regs[al(0)] = if cls(d) == RegClass::Vector {
-                        [op(va[0], vx[0], k), op(va[1], vx[1], k), op(va[2], vx[2], k), op(va[3], vx[3], k)]
+                        std::array::from_fn(|w| op(va[w], vx[w], k))
                     } else {
-                        [op(va[0], vx[0], k), rng.next(), rng.next(), rng.next()]
+                        low_n(op(va[0], vx[0], k), || rng.next())
                     };
                 }
                 VI::Mov(d, _) | VI::FromPreg(d, _) => {
                     let v = regs[al(1)];
-                    regs[al(0)] = if cls(d) == RegClass::Vector { v } else { [v[0], rng.next(), rng.next(), rng.next()] };
+                    regs[al(0)] = if cls(d) == RegClass::Vector { v } else { low_n(v[0], || rng.next()) };
                 }
                 VI::ToPreg(_, a) => {
                     let v = regs[al(1)];
-                    regs[al(0)] = if cls(a) == RegClass::Vector { v } else { [v[0], rng.next(), rng.next(), rng.next()] };
+                    regs[al(0)] = if cls(a) == RegClass::Vector { v } else { low_n(v[0], || rng.next()) };
                 }
                 VI::Out(a) => {
                     out.push(regs[al(0)][0]);
                     if cls(a) == RegClass::Vector {
-                        out.extend_from_slice(&regs[al(0)][1..4]);
+                        out.extend_from_slice(&regs[al(0)][1..]);
                     }
                 }
                 VI::Call => clobber(&mut regs, &mut rng),
                 VI::CallP(..) => {
-                    let v = vcall4(regs[al(1)]);
+                    let v = vcall_n(regs[al(1)]);
                     clobber(&mut regs, &mut rng);
                     regs[al(0)] = v;
                 }
@@ -1666,8 +1665,9 @@ fn run_vec4_alloc(p: &VProg, o: &RaOutput, nf: usize, seed: u64) -> Vec<u64> {
     panic!("allocated run did not terminate");
 }
 
-#[test]
-fn random_vector_256_programs() {
+/// Random programs over vectors of `N` 64-bit words (`vector_units = N`)
+/// allocate to code that computes what the program does.
+fn random_wide_vector_programs<const N: usize>() {
     let mut ra = RegAllocator::new();
     let mut o = RaOutput::default();
     let mut vector_cycle_slots = 0;
@@ -1675,7 +1675,7 @@ fn random_vector_256_programs() {
         let nf = 3 + (seed % 6) as usize;
         let p = gen_vec_prog(seed, nf);
         let (mut e, _, _) = venv(nf);
-        e.vector_units = 4;
+        e.vector_units = N as u32;
         if let Err(err) = ra.run(&p.f, &e, &mut o) {
             let listing: Vec<String> = p.insts.iter().enumerate().map(|(i, t)| format!("{i}: {t:?}")).collect();
             panic!("seed {seed}: {err}\n{}\n{}", listing.join("\n"), ra.dump());
@@ -1683,8 +1683,8 @@ fn random_vector_256_programs() {
         if ra.vector_scratch_slot != NONE {
             vector_cycle_slots += 1;
         }
-        let want = run_vec4_ref(&p);
-        let got = run_vec4_alloc(&p, &o, nf, seed);
+        let want = run_wide_ref::<N>(&p);
+        let got = run_wide_alloc::<N>(&p, &o, nf, seed);
         assert_eq!(
             want,
             got,
@@ -1695,7 +1695,18 @@ fn random_vector_256_programs() {
             o.edits
         );
     }
-    assert!(vector_cycle_slots > 10, "only {vector_cycle_slots} programs broke a 256-bit cycle");
+    assert!(vector_cycle_slots > 10, "only {vector_cycle_slots} programs broke a {}-bit cycle", 64 * N);
+}
+
+#[test]
+fn random_vector_256_programs() {
+    random_wide_vector_programs::<4>();
+}
+
+/// The same with `zmm` registers: 8-unit spill slots and 512-bit cycles.
+#[test]
+fn random_vector_512_programs() {
+    random_wide_vector_programs::<8>();
 }
 
 #[test]

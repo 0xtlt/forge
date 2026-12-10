@@ -8,8 +8,13 @@
 //! System V (Linux, macOS, BSDs):
 //!
 //! * Integer/pointer arguments in rdi, rsi, rdx, rcx, r8, r9; floats and
-//!   16-byte vectors in xmm0-xmm7; the rest on the stack in 8-byte slots
-//!   (16-byte aligned 16-byte slots for `i128` and `v128`).
+//!   vectors in xmm0-xmm7 (`ymm` for a `v256`, `zmm` for a `v512`); the
+//!   rest on the stack in 8-byte slots (16-byte aligned 16-byte slots for
+//!   `i128` and `v128`, 32 and 64 bytes aligned to their size for `v256`
+//!   and `v512`). An anonymous variadic `v512` is an ABI error.
+//!
+//! Win64 passes every vector by reference, returns one in `xmm0` (`ymm0`,
+//! `zmm0`), and keeps only the low 128 bits of `xmm6`-`xmm15` across calls.
 //! * `ArgPurpose::StructReturn` is an ordinary first integer argument; the
 //!   callee also returns the pointer in rax.
 //! * `i128` takes two consecutive GPRs when two are left, otherwise a
@@ -119,7 +124,14 @@ pub fn classify_prefix(sig: &Signature, nparams: usize, extra_tys: &[Type], wind
     // including the r9/stack boundary. C's indirect i128 parameter is a
     // pointer here: the frontend applies rustc's FnAbi before classification.
     let mut position = 0;
+    let fixed = sig.variadic_from.map_or(usize::MAX, usize::from);
     for (i, ty) in tys.enumerate() {
+        // An anonymous `__m512` goes on the System V stack, where `va_arg`
+        // would have to find it 64-byte aligned. Not implemented: refuse it
+        // rather than guess.
+        if ty == Type::V512 && i >= fixed && !win64 {
+            return Err(CodegenError::Abi("a variadic 512-bit vector argument is not supported".into()));
+        }
         if win64 {
             if params.get(i).is_some_and(|p| matches!(p.purpose, forge_ir::ArgPurpose::ByVal { .. })) {
                 return Err(CodegenError::Abi("SysV byval parameter on Win64".into()));
@@ -171,6 +183,7 @@ pub fn classify_prefix(sig: &Signature, nparams: usize, extra_tys: &[Type], wind
             continue;
         }
         let size = match ty {
+            Type::V512 => 64,
             Type::V256 => 32,
             Type::V128 => 16,
             _ => 8,

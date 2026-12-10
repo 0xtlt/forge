@@ -77,6 +77,8 @@ pub struct X64Isa {
     win64_env: RegEnv,
     sysv_avx_env: RegEnv,
     win64_avx_env: RegEnv,
+    sysv_avx512_env: RegEnv,
+    win64_avx512_env: RegEnv,
     darwin: bool,
     tls: TlsOptions,
 }
@@ -156,15 +158,34 @@ impl X86Features {
     }
 }
 
-/// `func` uses 512-bit vectors, which the backend does not lower yet.
-fn reject_v512(func: &Function) -> Result<(), CodegenError> {
-    if func.uses_v512() {
-        return Err(CodegenError::Unsupported(format!(
-            "{}: 512-bit vectors (v512) are not supported on x86-64 yet",
-            func.name
-        )));
+/// The widest vector registers a function keeps values in.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) struct VecRegs {
+    /// 256-bit values in `ymm` registers.
+    pub ymm: bool,
+    /// 512-bit values in `zmm` registers.
+    pub zmm: bool,
+}
+
+impl VecRegs {
+    /// What `func` needs, or why the features do not allow it: a `v256`
+    /// needs AVX, a `v512` AVX512F. A function without either is never given
+    /// a `zmm` register or an `EVEX` instruction.
+    fn of(func: &Function, features: X86Features) -> Result<Self, CodegenError> {
+        if func.uses_v256() && !features.avx {
+            return Err(CodegenError::Unsupported(format!(
+                "{}: 256-bit vectors (v256) require the `avx` target feature on x86-64",
+                func.name
+            )));
+        }
+        if func.uses_v512() && !features.avx512f {
+            return Err(CodegenError::Unsupported(format!(
+                "{}: 512-bit vectors (v512) require the `avx512f` target feature on x86-64",
+                func.name
+            )));
+        }
+        Ok(VecRegs { ymm: func.uses_v256(), zmm: func.uses_v512() })
     }
-    Ok(())
 }
 
 impl X64Isa {
@@ -174,15 +195,31 @@ impl X64Isa {
         let win64_env = regs::win64_reg_env();
         let sysv_avx_env = regs::avx_reg_env();
         let win64_avx_env = regs::win64_avx_reg_env();
-        X64Isa { triple, sysv_env, win64_env, sysv_avx_env, win64_avx_env, darwin, tls: TlsOptions::default() }
+        let sysv_avx512_env = regs::avx512_reg_env();
+        let win64_avx512_env = regs::win64_avx512_reg_env();
+        X64Isa {
+            triple,
+            sysv_env,
+            win64_env,
+            sysv_avx_env,
+            win64_avx_env,
+            sysv_avx512_env,
+            win64_avx512_env,
+            darwin,
+            tls: TlsOptions::default(),
+        }
     }
 
-    fn select_env(&self, win64: bool, ymm: bool) -> &RegEnv {
-        match (win64, ymm) {
-            (false, false) => &self.sysv_env,
-            (true, false) => &self.win64_env,
-            (false, true) => &self.sysv_avx_env,
-            (true, true) => &self.win64_avx_env,
+    /// The register environment of a function: its convention and the
+    /// width of its vector spill slots (16, 32 or 64 bytes).
+    fn select_env(&self, win64: bool, regs: VecRegs) -> &RegEnv {
+        match (win64, regs.ymm, regs.zmm) {
+            (false, _, true) => &self.sysv_avx512_env,
+            (true, _, true) => &self.win64_avx512_env,
+            (false, false, false) => &self.sysv_env,
+            (true, false, false) => &self.win64_env,
+            (false, true, false) => &self.sysv_avx_env,
+            (true, true, false) => &self.win64_avx_env,
         }
     }
 
@@ -214,15 +251,8 @@ impl TargetIsa for X64Isa {
         func: &Function,
         ctx: &mut CodegenContext,
     ) -> Result<CompiledFunction, CodegenError> {
-        reject_v512(func)?;
         let features = X86Features::of(decls, func);
-        let ymm = features.avx && func.uses_v256();
-        if func.uses_v256() && !features.avx {
-            return Err(CodegenError::Unsupported(format!(
-                "{}: 256-bit vectors (v256) require the `avx` target feature on x86-64",
-                func.name
-            )));
-        }
+        let vregs = VecRegs::of(func, features)?;
         // Unwind edges in the form the lowering expects (already the case
         // for modules compiled through `forge::compile_module`).
         let split = forge_ir::unwind::needs_unwind_split(func).then(|| {
@@ -257,12 +287,12 @@ impl TargetIsa for X64Isa {
         let r = (|| {
             s.lower.win64 = self.triple.format == forge_codegen::BinaryFormat::Coff;
             s.lower.msvc = self.triple.is_msvc();
-            s.lower.set_features(features, ymm);
+            s.lower.set_features(features, vregs.ymm, vregs.zmm);
             s.lower.canary_slot = canary_slot;
             s.lower.tls = if self.elf() { Some(self.tls) } else { None };
             let mut l = lower::Lower { f: func, decls, c: &mut s.lower, darwin: self.darwin, cur_block: 0, cur_pos: 0 };
             l.run()?;
-            let env = self.select_env(abi::uses_win64(&func.sig, s.lower.win64), ymm);
+            let env = self.select_env(abi::uses_win64(&func.sig, s.lower.win64), vregs);
             emit::finish(&mut s.lower, &mut s.emit, env, func, decls, self.darwin)
         })();
         ctx.put_isa_scratch(s);
@@ -299,17 +329,17 @@ impl X64Isa {
         let canary = protected.as_ref().map(|(_, slot)| slot.0);
         let parent = protected.as_ref().map_or(parent, |(f, _)| f);
         let features = X86Features::of(decls, func);
-        let ymm = features.avx && func.uses_v256();
+        let vregs = VecRegs::of(func, features)?;
         let mut pieces = Vec::with_capacity(o.funclets.len());
-        pieces.push(self.compile_piece(decls, parent, canary, emit::EhFrame::Parent, None, (features, ymm), ctx)?);
+        pieces.push(self.compile_piece(decls, parent, canary, emit::EhFrame::Parent, None, (features, vregs), ctx)?);
         let parent_slot_off = pieces[0].1.slot_off.clone();
         for fl in &o.funclets[1..] {
             let landing = matches!(fl.kind, forge_codegen::wineh::FuncletKind::Catch { .. }).then_some(id);
             let eh = emit::EhFrame::Funclet { parent_slot_off: parent_slot_off[..o.funclets[0].func.slots.len()].to_vec() };
             let legal = forge_codegen::legalize::legalize_i128(&fl.func, decls, &mut ctx.legalize)?;
             let fl_func = legal.as_ref().unwrap_or(&fl.func);
-            let fl_ymm = features.avx && fl_func.uses_v256();
-            pieces.push(self.compile_piece(decls, fl_func, None, eh, landing, (features, fl_ymm), ctx)?);
+            let fl_vregs = VecRegs::of(fl_func, features)?;
+            pieces.push(self.compile_piece(decls, fl_func, None, eh, landing, (features, fl_vregs), ctx)?);
         }
         funclets::assemble(o, pieces, id, typeinfo).map_err(|e| match e {
             CodegenError::Invalid(m) => CodegenError::Invalid(format!("{}: {m}", func.name)),
@@ -326,7 +356,7 @@ impl X64Isa {
         canary_slot: Option<u32>,
         eh: emit::EhFrame,
         landing_of: Option<forge_ir::FuncId>,
-        (features, ymm): (X86Features, bool),
+        (features, vregs): (X86Features, VecRegs),
         ctx: &mut CodegenContext,
     ) -> Result<(CompiledFunction, emit::EhOut), CodegenError> {
         let mut s = ctx.take_isa_scratch::<Scratch>();
@@ -334,7 +364,7 @@ impl X64Isa {
         let r = (|| {
             s.lower.win64 = true;
             s.lower.msvc = true;
-            s.lower.set_features(features, ymm);
+            s.lower.set_features(features, vregs.ymm, vregs.zmm);
             s.lower.canary_slot = canary_slot;
             s.lower.tls = None;
             s.lower.funclet = funclet;
@@ -342,7 +372,7 @@ impl X64Isa {
             s.emit.eh = Some(eh);
             let mut l = lower::Lower { f, decls, c: &mut s.lower, darwin: self.darwin, cur_block: 0, cur_pos: 0 };
             l.run()?;
-            let env = self.select_env(abi::uses_win64(&f.sig, true), ymm);
+            let env = self.select_env(abi::uses_win64(&f.sig, true), vregs);
             let cf = emit::finish(&mut s.lower, &mut s.emit, env, f, decls, self.darwin)?;
             Ok((cf, std::mem::take(&mut s.emit.eh_out)))
         })();
@@ -399,10 +429,11 @@ mod wide_vector_tests {
         }
     }
 
-    /// 512-bit vectors are not lowered yet, whatever the function enables:
-    /// a clean error, on both ABIs.
+    /// A function with 512-bit vectors compiles when it enables `avx512f`
+    /// (byte and word lanes too, through the 256-bit halves without
+    /// AVX512BW), and is a clean error naming the feature when it does not.
     #[test]
-    fn v512_functions_return_unsupported() {
+    fn v512_functions_need_avx512f() {
         let templates = [
             "func @v512_param(v512) -> v512 export{feat} {\nblock0(v0: v512):\n  return v0\n}\n",
             "func @v512_concat(v256) -> v256 export{feat} {\nblock0(v0: v256):\n  v1 = vconcat v0, v0\n  v2 = vhalf.hi v1\n  return v2\n}\n",
@@ -410,19 +441,29 @@ mod wide_vector_tests {
             "func @v512_mask(i8) -> i64 export{feat} {\nblock0(v0: i8):\n  v1 = splat.i8x64 v0\n  v2 = vbitmask.i8x64 v1\n  return v2\n}\n",
             "func @v512_mem(i64) export{feat} {\nblock0(p: i64):\n  v0 = load.v512 p\n  store v0, p\n  return\n}\n",
         ];
-        let features = ["", " target_features \"avx2\"", " target_features \"avx512f\"", " target_features \"avx512f,avx512vl,avx512bw,avx512dq\""];
+        let without = ["", " target_features \"avx2\"", " target_features \"avx2,fma,f16c\""];
+        let with = [" target_features \"avx512f\"", " target_features \"avx512f,avx512vl,avx512bw,avx512dq\""];
         for triple_str in ["x86_64-unknown-linux-gnu", "x86_64-apple-darwin", "x86_64-pc-windows-msvc"] {
             let isa = X64Isa::new(Triple::parse(triple_str).unwrap());
             let mut ctx = CodegenContext::default();
             for template in templates {
-                for feat in features {
+                for feat in without.iter().chain(&with) {
                     let src = template.replace("{feat}", feat);
                     let m = forge_ir::parse::parse_module(&src).unwrap_or_else(|e| panic!("{e}\n{src}"));
                     forge_ir::verify::verify_module(&m).unwrap_or_else(|e| panic!("{e}\n{src}"));
                     let (_, f) = m.defined_funcs().next().unwrap();
-                    match isa.compile_function(&m.decls, f, &mut ctx) {
-                        Err(CodegenError::Unsupported(why)) => assert!(why.contains("v512"), "{triple_str}{feat}: {why}"),
-                        other => panic!("{triple_str}{feat}: expected Unsupported, got {other:?}\n{src}"),
+                    let res = isa.compile_function(&m.decls, f, &mut ctx);
+                    if with.contains(feat) {
+                        res.unwrap_or_else(|e| panic!("{triple_str}{feat}: {e:?}\n{src}"));
+                    } else {
+                        match res {
+                            // Without `avx` the `v256` of `v512_concat` is refused first.
+                            Err(CodegenError::Unsupported(why)) => assert!(
+                                why.contains("v512") && why.contains("avx512f") || feat.is_empty() && why.contains("v256"),
+                                "{triple_str}{feat}: {why}"
+                            ),
+                            other => panic!("{triple_str}{feat}: expected Unsupported, got {other:?}\n{src}"),
+                        }
                     }
                 }
             }
