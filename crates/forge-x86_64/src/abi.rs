@@ -77,8 +77,14 @@ pub fn classify(sig: &Signature, extra_tys: &[Type], windows: bool) -> Result<Ab
     let mut position = 0;
     for (i, ty) in tys.enumerate() {
         if win64 {
-            if sig.params.get(i).is_some_and(|p| matches!(p.purpose, forge_ir::ArgPurpose::ByVal { .. })) {
-                return Err(CodegenError::Abi("SysV byval parameter on Win64".into()));
+            // Win64 passes a by-value aggregate as a pointer to a private
+            // copy in the argument position, which is what LLVM lowers
+            // `byval` to on this target; the caller makes the copy. A `v128`
+            // is passed the same way.
+            if let Some(forge_ir::ArgPurpose::ByVal { size, align }) = sig.params.get(i).map(|p| p.purpose)
+                && (ty != Type::PTR || !align.is_power_of_two() || size == 0)
+            {
+                return Err(CodegenError::Abi("invalid byval parameter".into()));
             }
             let loc = match (ty, position) {
                 (Type::I128, 0..=2) => ArgLoc::RegPair(WIN_ARGS[position], WIN_ARGS[position + 1]),
@@ -197,6 +203,27 @@ mod tests {
             &[ArgLoc::Reg(RCX), ArgLoc::Reg(xmm(1)), ArgLoc::Reg(R8), ArgLoc::Reg(xmm(3)), ArgLoc::Stack(32)]
         );
         assert_eq!(win_mixed.rets.as_slice(), &[ArgLoc::Reg(xmm(0))]);
+    }
+
+    #[test]
+    fn win64_byval_takes_one_argument_position() {
+        // A by-value aggregate travels as a pointer in the next argument
+        // position, in a register or on the stack, like any pointer.
+        let byval = |ty| forge_ir::AbiParam {
+            ty,
+            ext: forge_ir::ArgExt::None,
+            purpose: forge_ir::ArgPurpose::ByVal { size: 16, align: 16 },
+        };
+        let mut sig = Signature::new(&[Type::PTR, Type::I64, Type::PTR, Type::I64, Type::PTR], &[]);
+        sig.params[0] = byval(Type::PTR);
+        sig.params[2] = byval(Type::PTR);
+        sig.params[4] = byval(Type::PTR);
+        let abi = classify(&sig, &[], true).unwrap();
+        assert_eq!(
+            abi.args.as_slice(),
+            &[ArgLoc::Reg(RCX), ArgLoc::Reg(RDX), ArgLoc::Reg(R8), ArgLoc::Reg(R9), ArgLoc::Stack(32)]
+        );
+        assert_eq!(abi.stack_size, 48);
     }
 
     #[test]

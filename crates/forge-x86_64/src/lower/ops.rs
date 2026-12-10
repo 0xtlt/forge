@@ -1925,6 +1925,26 @@ impl<'a> Lower<'a> {
         let arg_reg = |me: &mut Self, a: Value, k: usize| {
             let ty = me.ty(a);
             let ext = if k < sig.params.len() { sig.params[k].ext } else { ArgExt::None };
+            if win64
+                && let Some(ArgPurpose::ByVal { size, align }) = sig.params.get(k).map(|p| p.purpose)
+            {
+                // The callee reads and may write a private copy, so hand it the
+                // address of one. Win64 has no byval stack slot of its own: the
+                // pointer travels in the argument position like any pointer.
+                let slot = me.scratch_slot(size, align.max(1));
+                let dst = me.new_int();
+                me.emit(MInst::Lea { sz: Sz::Q, rd: dst, mem: AMode::Slot { slot, off: 0 } });
+                let src = me.reg(a);
+                if size <= 64 {
+                    me.emit(MInst::MemInline { kind: MemKind::Copy, dst, src, len: size });
+                } else {
+                    let len = me.load_const(Sz::Q, u64::from(size));
+                    me.mem_libcall(LibCall::Memcpy, dst, src, len);
+                }
+                let ptr = me.new_int();
+                me.emit(MInst::Lea { sz: Sz::Q, rd: ptr, mem: AMode::Slot { slot, off: 0 } });
+                return ptr;
+            }
             if win64 && ty == Type::V128 {
                 let slot = me.scratch_slot(16, 16);
                 let mem = AMode::Slot { slot, off: 0 };
@@ -3267,5 +3287,74 @@ block0(s: f64, v: v128):
                 );
             }
         }
+    }
+
+    /// On Win64 a by-value aggregate is passed as a pointer to a private copy
+    /// in the argument position (LLVM's `byval` lowering); the caller makes
+    /// the copy instead of placing the object in the outgoing stack slot.
+    #[test]
+    fn win64_byval_aggregate_is_copied_and_passed_by_pointer() {
+        let mut decls = ModuleDecls::default();
+        let mut sig = Signature::new(&[Type::PTR, Type::I64], &[Type::I64]);
+        sig.params[0] = AbiParam { ty: Type::PTR, ext: ArgExt::None, purpose: ArgPurpose::ByVal { size: 16, align: 16 } };
+        let callee = decls.declare_func("fill", sig, forge_ir::Linkage::Import);
+        let mut f = Function::new("wrap", Signature::new(&[Type::I64], &[Type::I64]));
+        let mut ssa = forge_ir::builder::SsaState::default();
+        let mut b = forge_ir::builder::FunctionBuilder::new(&mut f, &mut ssa);
+        let entry = b.create_block();
+        let p = b.append_block_param(entry, Type::I64);
+        b.switch_to_block(entry);
+        let call = b.call(callee, &[p, p], &[Type::I64]);
+        let r = b.func.result(call, 0);
+        let one = b.iconst(Type::I64, 1);
+        let s = b.iadd(r, one);
+        b.ret(&[s]);
+        b.seal_all_blocks();
+        let mut c = super::super::LowerCtx { win64: true, ..Default::default() };
+        Lower { f: &f, decls: &decls, c: &mut c, darwin: false, cur_block: 0, cur_pos: 0 }.run().unwrap();
+        let (dst, src, len) = c
+            .insts
+            .iter()
+            .find_map(|i| match i {
+                MInst::MemInline { kind: MemKind::Copy, dst, src, len } => Some((*dst, *src, *len)),
+                _ => None,
+            })
+            .expect("the aggregate is copied");
+        assert_eq!(len, 16);
+        assert!(
+            c.insts.iter().any(|i| matches!(i, MInst::Lea { rd, mem: AMode::Slot { slot: 0, off: 0 }, .. } if *rd == dst)),
+            "the copy target is a scratch slot: {:?}",
+            c.insts
+        );
+        let mov = |preg| c.insts.iter().find_map(|i| match i { MInst::Mov { rd, rm } if *rd == rr(preg) => Some(*rm), _ => None });
+        let lea_slot = |r: Reg| {
+            c.insts.iter().any(|i| matches!(i, MInst::Lea { rd, mem: AMode::Slot { slot: 0, off: 0 }, .. } if *rd == r))
+        };
+        assert!(lea_slot(dst), "the copy target is a scratch slot: {:?}", c.insts);
+        assert!(lea_slot(mov(RCX).expect("rcx is set")), "rcx points at the copy, not at the argument: {:?}", c.insts);
+        assert_eq!(mov(RDX), Some(src), "rdx carries the second argument: {:?}", c.insts);
+    }
+
+    /// The copy lives in the caller's frame, so a sibling call cannot pass it.
+    #[test]
+    fn win64_byval_call_is_not_a_tail_call() {
+        let mut decls = ModuleDecls::default();
+        let mut sig = Signature::new(&[Type::PTR], &[Type::I64]);
+        sig.params[0] = AbiParam { ty: Type::PTR, ext: ArgExt::None, purpose: ArgPurpose::ByVal { size: 8, align: 8 } };
+        let callee = decls.declare_func("fill", sig, forge_ir::Linkage::Import);
+        let mut f = Function::new("wrap", Signature::new(&[Type::I64], &[Type::I64]));
+        let mut ssa = forge_ir::builder::SsaState::default();
+        let mut b = forge_ir::builder::FunctionBuilder::new(&mut f, &mut ssa);
+        let entry = b.create_block();
+        let p = b.append_block_param(entry, Type::I64);
+        b.switch_to_block(entry);
+        let call = b.call(callee, &[p], &[Type::I64]);
+        let r = b.func.result(call, 0);
+        b.ret(&[r]);
+        b.seal_all_blocks();
+        let mut c = super::super::LowerCtx { win64: true, ..Default::default() };
+        Lower { f: &f, decls: &decls, c: &mut c, darwin: false, cur_block: 0, cur_pos: 0 }.run().unwrap();
+        assert!(!c.insts.iter().any(|i| matches!(i, MInst::TailCall { .. } | MInst::TailCallInd { .. })), "{:?}", c.insts);
+        assert!(c.insts.iter().any(|i| matches!(i, MInst::Call { .. })), "{:?}", c.insts);
     }
 }
