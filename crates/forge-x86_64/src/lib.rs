@@ -61,6 +61,7 @@ pub mod abi;
 pub mod asm;
 pub mod emit;
 pub mod encode;
+pub mod evex;
 mod funclets;
 pub mod inst;
 pub mod lower;
@@ -86,40 +87,84 @@ struct Scratch {
     emit: emit::EmitCtx,
 }
 
-/// True when `func`'s declaration enables AVX (or a feature that implies AVX).
-pub(crate) fn func_has_avx(decls: &ModuleDecls, func: &Function) -> bool {
-    decls.func_by_name(&func.name).is_some_and(|id| {
-        decls.func(id).target_features().iter().any(|feat| {
-            matches!(
-                feat.as_str(),
-                "avx" | "avx2" | "fma" | "f16c" | "vaes" | "vpclmulqdq" | "avx512f" | "avx512bw" | "avx512vl" | "avx512dq"
-            )
-        })
-    })
+/// The target features of one function, as the backend reads them from its
+/// declaration.
+///
+/// The list on a declaration is not trusted to be closed under implication:
+/// each flag is also set by every listed feature that implies it in rustc
+/// (`avx512f` implies `avx2`, `fma` and `f16c`; every other AVX-512 feature
+/// implies `avx512f`).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct X86Features {
+    /// AVX, or a feature that implies it.
+    pub avx: bool,
+    /// AVX2, or a feature that implies it.
+    pub avx2: bool,
+    /// FMA3.
+    pub fma: bool,
+    /// F16C.
+    pub f16c: bool,
+    /// VPCLMULQDQ: the `VEX`/`EVEX`-encoded wide carry-less multiply.
+    pub vpclmulqdq: bool,
+    /// AVX-512 Foundation: `zmm` registers, `EVEX` encodings, opmasks.
+    pub avx512f: bool,
+    /// AVX-512 at 128 and 256 bits.
+    pub avx512vl: bool,
+    /// AVX-512 byte and word lanes.
+    pub avx512bw: bool,
+    /// AVX-512 doubleword and quadword extras.
+    pub avx512dq: bool,
+    /// AVX-512 52-bit integer fused multiply-add.
+    pub avx512ifma: bool,
 }
 
-/// True when `func`'s declaration enables AVX2 (or a feature that implies AVX2).
-pub(crate) fn func_has_avx2(decls: &ModuleDecls, func: &Function) -> bool {
-    decls.func_by_name(&func.name).is_some_and(|id| {
-        decls.func(id).target_features().iter().any(|feat| {
-            matches!(feat.as_str(), "avx2" | "vaes" | "avx512f" | "avx512bw" | "avx512vl" | "avx512dq")
-        })
-    })
+impl X86Features {
+    /// The features a list of target feature names enables.
+    pub fn from_names<'a>(names: impl IntoIterator<Item = &'a str>) -> Self {
+        let mut f = X86Features::default();
+        for name in names {
+            match name {
+                "avx" => f.avx = true,
+                "avx2" => f.avx2 = true,
+                "fma" => f.fma = true,
+                "f16c" => f.f16c = true,
+                "vpclmulqdq" => f.vpclmulqdq = true,
+                // VAES implies AVX2.
+                "vaes" => f.avx2 = true,
+                "avx512f" => f.avx512f = true,
+                "avx512vl" => f.avx512vl = true,
+                "avx512bw" => f.avx512bw = true,
+                "avx512dq" => f.avx512dq = true,
+                "avx512ifma" => f.avx512ifma = true,
+                _ => {}
+            }
+        }
+        f.avx512f |= f.avx512vl | f.avx512bw | f.avx512dq | f.avx512ifma;
+        f.avx2 |= f.avx512f;
+        f.fma |= f.avx512f;
+        f.f16c |= f.avx512f;
+        f.avx |= f.avx2 | f.fma | f.f16c | f.vpclmulqdq;
+        f
+    }
+
+    /// The features `func`'s declaration enables (none if it is not declared).
+    pub fn of(decls: &ModuleDecls, func: &Function) -> Self {
+        decls
+            .func_by_name(&func.name)
+            .map(|id| Self::from_names(decls.func(id).target_features().iter().map(String::as_str)))
+            .unwrap_or_default()
+    }
 }
 
-/// True when `func`'s declaration enables FMA3 (`+fma`).
-pub(crate) fn func_has_fma(decls: &ModuleDecls, func: &Function) -> bool {
-    decls.func_by_name(&func.name).is_some_and(|id| {
-        decls.func(id).target_features().iter().any(|feat| feat.as_str() == "fma")
-    })
-}
-
-/// True when `func`'s declaration enables VPCLMULQDQ (`+vpclmulqdq`, which
-/// implies `+avx`), the 256-bit `VEX`-encoded carry-less multiply.
-pub(crate) fn func_has_vpclmulqdq(decls: &ModuleDecls, func: &Function) -> bool {
-    decls.func_by_name(&func.name).is_some_and(|id| {
-        decls.func(id).target_features().iter().any(|feat| feat.as_str() == "vpclmulqdq")
-    })
+/// `func` uses 512-bit vectors, which the backend does not lower yet.
+fn reject_v512(func: &Function) -> Result<(), CodegenError> {
+    if func.uses_v512() {
+        return Err(CodegenError::Unsupported(format!(
+            "{}: 512-bit vectors (v512) are not supported on x86-64 yet",
+            func.name
+        )));
+    }
+    Ok(())
 }
 
 impl X64Isa {
@@ -169,12 +214,10 @@ impl TargetIsa for X64Isa {
         func: &Function,
         ctx: &mut CodegenContext,
     ) -> Result<CompiledFunction, CodegenError> {
-        let avx = func_has_avx(decls, func);
-        let avx2 = func_has_avx2(decls, func);
-        let fma = func_has_fma(decls, func);
-        let vpclmulqdq = func_has_vpclmulqdq(decls, func);
-        let ymm = avx && func.uses_v256();
-        if func.uses_v256() && !avx {
+        reject_v512(func)?;
+        let features = X86Features::of(decls, func);
+        let ymm = features.avx && func.uses_v256();
+        if func.uses_v256() && !features.avx {
             return Err(CodegenError::Unsupported(format!(
                 "{}: 256-bit vectors (v256) require the `avx` target feature on x86-64",
                 func.name
@@ -214,11 +257,7 @@ impl TargetIsa for X64Isa {
         let r = (|| {
             s.lower.win64 = self.triple.format == forge_codegen::BinaryFormat::Coff;
             s.lower.msvc = self.triple.is_msvc();
-            s.lower.avx = avx;
-            s.lower.avx2 = avx2;
-            s.lower.fma = fma;
-            s.lower.vpclmulqdq = vpclmulqdq;
-            s.lower.ymm = ymm;
+            s.lower.set_features(features, ymm);
             s.lower.canary_slot = canary_slot;
             s.lower.tls = if self.elf() { Some(self.tls) } else { None };
             let mut l = lower::Lower { f: func, decls, c: &mut s.lower, darwin: self.darwin, cur_block: 0, cur_pos: 0 };
@@ -259,21 +298,18 @@ impl X64Isa {
         let protected = forge_codegen::stack_protect::protect(parent, forge_codegen::stack_protect::FailHandler::SecurityCheckCookie);
         let canary = protected.as_ref().map(|(_, slot)| slot.0);
         let parent = protected.as_ref().map_or(parent, |(f, _)| f);
-        let avx = func_has_avx(decls, func);
-        let avx2 = func_has_avx2(decls, func);
-        let fma = func_has_fma(decls, func);
-        let vpclmulqdq = func_has_vpclmulqdq(decls, func);
-        let ymm = avx && func.uses_v256();
+        let features = X86Features::of(decls, func);
+        let ymm = features.avx && func.uses_v256();
         let mut pieces = Vec::with_capacity(o.funclets.len());
-        pieces.push(self.compile_piece(decls, parent, canary, emit::EhFrame::Parent, None, (avx, avx2, fma, vpclmulqdq, ymm), ctx)?);
+        pieces.push(self.compile_piece(decls, parent, canary, emit::EhFrame::Parent, None, (features, ymm), ctx)?);
         let parent_slot_off = pieces[0].1.slot_off.clone();
         for fl in &o.funclets[1..] {
             let landing = matches!(fl.kind, forge_codegen::wineh::FuncletKind::Catch { .. }).then_some(id);
             let eh = emit::EhFrame::Funclet { parent_slot_off: parent_slot_off[..o.funclets[0].func.slots.len()].to_vec() };
             let legal = forge_codegen::legalize::legalize_i128(&fl.func, decls, &mut ctx.legalize)?;
             let fl_func = legal.as_ref().unwrap_or(&fl.func);
-            let fl_ymm = avx && fl_func.uses_v256();
-            pieces.push(self.compile_piece(decls, fl_func, None, eh, landing, (avx, avx2, fma, vpclmulqdq, fl_ymm), ctx)?);
+            let fl_ymm = features.avx && fl_func.uses_v256();
+            pieces.push(self.compile_piece(decls, fl_func, None, eh, landing, (features, fl_ymm), ctx)?);
         }
         funclets::assemble(o, pieces, id, typeinfo).map_err(|e| match e {
             CodegenError::Invalid(m) => CodegenError::Invalid(format!("{}: {m}", func.name)),
@@ -290,20 +326,15 @@ impl X64Isa {
         canary_slot: Option<u32>,
         eh: emit::EhFrame,
         landing_of: Option<forge_ir::FuncId>,
-        features: (bool, bool, bool, bool, bool),
+        (features, ymm): (X86Features, bool),
         ctx: &mut CodegenContext,
     ) -> Result<(CompiledFunction, emit::EhOut), CodegenError> {
-        let (avx, avx2, fma, vpclmulqdq, ymm) = features;
         let mut s = ctx.take_isa_scratch::<Scratch>();
         let funclet = matches!(eh, emit::EhFrame::Funclet { .. });
         let r = (|| {
             s.lower.win64 = true;
             s.lower.msvc = true;
-            s.lower.avx = avx;
-            s.lower.avx2 = avx2;
-            s.lower.fma = fma;
-            s.lower.vpclmulqdq = vpclmulqdq;
-            s.lower.ymm = ymm;
+            s.lower.set_features(features, ymm);
             s.lower.canary_slot = canary_slot;
             s.lower.tls = None;
             s.lower.funclet = funclet;
@@ -345,7 +376,7 @@ pub(crate) fn no_tail_calls() -> bool {
 }
 
 #[cfg(test)]
-mod v256_tests {
+mod wide_vector_tests {
     use super::*;
 
     #[test]
@@ -366,5 +397,105 @@ mod v256_tests {
                 assert!(matches!(err, CodegenError::Unsupported(_)), "{triple_str}: expected Unsupported, got {err:?}");
             }
         }
+    }
+
+    /// 512-bit vectors are not lowered yet, whatever the function enables:
+    /// a clean error, on both ABIs.
+    #[test]
+    fn v512_functions_return_unsupported() {
+        let templates = [
+            "func @v512_param(v512) -> v512 export{feat} {\nblock0(v0: v512):\n  return v0\n}\n",
+            "func @v512_concat(v256) -> v256 export{feat} {\nblock0(v0: v256):\n  v1 = vconcat v0, v0\n  v2 = vhalf.hi v1\n  return v2\n}\n",
+            "func @v512_wide_op(i32) -> i32 export{feat} {\nblock0(v0: i32):\n  v1 = splat.i32x16 v0\n  v2 = viadd.i32x16 v1, v1\n  v3 = extractlane.i32x16 v2, 15\n  return v3\n}\n",
+            "func @v512_mask(i8) -> i64 export{feat} {\nblock0(v0: i8):\n  v1 = splat.i8x64 v0\n  v2 = vbitmask.i8x64 v1\n  return v2\n}\n",
+            "func @v512_mem(i64) export{feat} {\nblock0(p: i64):\n  v0 = load.v512 p\n  store v0, p\n  return\n}\n",
+        ];
+        let features = ["", " target_features \"avx2\"", " target_features \"avx512f\"", " target_features \"avx512f,avx512vl,avx512bw,avx512dq\""];
+        for triple_str in ["x86_64-unknown-linux-gnu", "x86_64-apple-darwin", "x86_64-pc-windows-msvc"] {
+            let isa = X64Isa::new(Triple::parse(triple_str).unwrap());
+            let mut ctx = CodegenContext::default();
+            for template in templates {
+                for feat in features {
+                    let src = template.replace("{feat}", feat);
+                    let m = forge_ir::parse::parse_module(&src).unwrap_or_else(|e| panic!("{e}\n{src}"));
+                    forge_ir::verify::verify_module(&m).unwrap_or_else(|e| panic!("{e}\n{src}"));
+                    let (_, f) = m.defined_funcs().next().unwrap();
+                    match isa.compile_function(&m.decls, f, &mut ctx) {
+                        Err(CodegenError::Unsupported(why)) => assert!(why.contains("v512"), "{triple_str}{feat}: {why}"),
+                        other => panic!("{triple_str}{feat}: expected Unsupported, got {other:?}\n{src}"),
+                    }
+                }
+            }
+        }
+    }
+
+    fn features(names: &[&str]) -> X86Features {
+        X86Features::from_names(names.iter().copied())
+    }
+
+    /// A declaration that lists only `avx512f` has what rustc implies from
+    /// it: the backend does not depend on the frontend expanding the list.
+    #[test]
+    fn avx512f_alone_implies_avx_avx2_fma_and_f16c() {
+        let f = features(&["avx512f"]);
+        assert!(f.avx && f.avx2 && f.fma && f.f16c && f.avx512f);
+        assert!(!f.avx512vl && !f.avx512bw && !f.avx512dq && !f.avx512ifma && !f.vpclmulqdq);
+
+        // Every other AVX-512 feature implies the foundation, and no other.
+        for name in ["avx512vl", "avx512bw", "avx512dq", "avx512ifma"] {
+            let f = features(&[name]);
+            assert!(f.avx512f && f.avx && f.avx2 && f.fma && f.f16c, "{name}");
+            let own = [f.avx512vl, f.avx512bw, f.avx512dq, f.avx512ifma];
+            assert_eq!(own.iter().filter(|&&b| b).count(), 1, "{name}");
+            assert!(!f.vpclmulqdq, "{name}");
+        }
+        let f = features(&["avx512ifma", "avx512vl", "vpclmulqdq"]);
+        assert!(f.avx512f && f.avx512ifma && f.avx512vl && f.vpclmulqdq && !f.avx512bw && !f.avx512dq);
+    }
+
+    /// The flags that select code before AVX-512 (`avx`, `avx2`, `fma`,
+    /// `vpclmulqdq`) read the feature names they read before the struct
+    /// existed, so no function without an AVX-512 feature compiles
+    /// differently.
+    #[test]
+    fn features_without_avx512_are_what_they_were() {
+        // (name, avx, avx2, fma, f16c, vpclmulqdq)
+        let table = [
+            ("avx", true, false, false, false, false),
+            ("avx2", true, true, false, false, false),
+            ("fma", true, false, true, false, false),
+            ("f16c", true, false, false, true, false),
+            ("vaes", true, true, false, false, false),
+            ("vpclmulqdq", true, false, false, false, true),
+            ("sse4.2", false, false, false, false, false),
+            ("pclmulqdq", false, false, false, false, false),
+            ("bmi2", false, false, false, false, false),
+        ];
+        for (name, avx, avx2, fma, f16c, vpclmulqdq) in table {
+            let want = X86Features { avx, avx2, fma, f16c, vpclmulqdq, ..X86Features::default() };
+            assert_eq!(features(&[name]), want, "{name}");
+        }
+        assert_eq!(features(&[]), X86Features::default());
+        assert_eq!(
+            features(&["sse2", "avx", "fma", "vpclmulqdq"]),
+            X86Features { avx: true, fma: true, vpclmulqdq: true, ..X86Features::default() }
+        );
+        // The AVX-512 names already enabled `avx` and `avx2`.
+        for name in ["avx512f", "avx512bw", "avx512vl", "avx512dq"] {
+            let f = features(&[name]);
+            assert!(f.avx && f.avx2 && !f.vpclmulqdq, "{name}");
+        }
+
+        // A function reads the list of its own declaration, and one that
+        // is not declared has no feature.
+        let m = forge_ir::parse::parse_module(
+            "func @a() export target_features \"avx2,fma\" {\nblock0:\n  return\n}\nfunc @b() export {\nblock0:\n  return\n}\n",
+        )
+        .unwrap();
+        let of = |name: &str| X86Features::of(&m.decls, m.defined_funcs().find(|(_, f)| f.name == name).unwrap().1);
+        assert_eq!(of("a"), X86Features { avx: true, avx2: true, fma: true, ..X86Features::default() });
+        assert_eq!(of("b"), X86Features::default());
+        let stray = Function::new("stray", forge_ir::Signature::new(&[], &[]));
+        assert_eq!(X86Features::of(&m.decls, &stray), X86Features::default());
     }
 }

@@ -386,7 +386,7 @@ impl FloatCC {
     }
 }
 
-/// Lane layout of a `v128` or `v256` value, used by the lane-wise vector instructions.
+/// Lane layout of a `v128`, `v256` or `v512` value, used by the lane-wise vector instructions.
 /// Lane 0 is the least significant lane (the lowest address in memory).
 ///
 /// Ops allowed per shape (checked by the verifier):
@@ -419,6 +419,12 @@ pub enum VecShape {
     I64x4,
     F32x8,
     F64x4,
+    I8x64,
+    I16x32,
+    I32x16,
+    I64x8,
+    F32x16,
+    F64x8,
 }
 
 impl VecShape {
@@ -430,46 +436,101 @@ impl VecShape {
     /// All 128-bit vector shapes.
     pub const ALL: &'static [VecShape] =
         &[VecShape::I8x16, VecShape::I16x8, VecShape::I32x4, VecShape::I64x2, VecShape::F32x4, VecShape::F64x2];
-    /// All vector shapes in wire-tag order (128-bit `0..6`, 256-bit `6..12`).
+    /// All vector shapes in wire-tag order (128-bit `0..6`, 256-bit `6..12`,
+    /// 512-bit `12..18`).
     pub const WIRE: &'static [VecShape] = &[
         VecShape::I8x16, VecShape::I16x8, VecShape::I32x4, VecShape::I64x2, VecShape::F32x4, VecShape::F64x2,
         VecShape::I8x32, VecShape::I16x16, VecShape::I32x8, VecShape::I64x4, VecShape::F32x8, VecShape::F64x4,
+        VecShape::I8x64, VecShape::I16x32, VecShape::I32x16, VecShape::I64x8, VecShape::F32x16, VecShape::F64x8,
     ];
-    #[inline]
-    pub fn wide(self) -> bool {
-        matches!(
-            self,
-            VecShape::I8x32 | VecShape::I16x16 | VecShape::I32x8 | VecShape::I64x4 | VecShape::F32x8 | VecShape::F64x4
-        )
-    }
+    /// Total width of the vector: 128, 256 or 512.
     #[inline]
     pub fn bits(self) -> u32 {
-        if self.wide() { 256 } else { 128 }
+        match self {
+            VecShape::I8x16
+            | VecShape::I16x8
+            | VecShape::I32x4
+            | VecShape::I64x2
+            | VecShape::F32x4
+            | VecShape::F64x2 => 128,
+            VecShape::I8x32
+            | VecShape::I16x16
+            | VecShape::I32x8
+            | VecShape::I64x4
+            | VecShape::F32x8
+            | VecShape::F64x4 => 256,
+            VecShape::I8x64
+            | VecShape::I16x32
+            | VecShape::I32x16
+            | VecShape::I64x8
+            | VecShape::F32x16
+            | VecShape::F64x8 => 512,
+        }
     }
     #[inline]
     pub fn vec_type(self) -> Type {
-        if self.wide() { Type::V256 } else { Type::V128 }
+        match self.bits() {
+            128 => Type::V128,
+            256 => Type::V256,
+            _ => Type::V512,
+        }
+    }
+    /// The shape of `bits` total width (128, 256 or 512) whose lanes are `lane`.
+    pub fn with_lane(lane: Type, bits: u32) -> Option<VecShape> {
+        Some(match (lane, bits) {
+            (Type::I8, 128) => VecShape::I8x16,
+            (Type::I16, 128) => VecShape::I16x8,
+            (Type::I32, 128) => VecShape::I32x4,
+            (Type::I64, 128) => VecShape::I64x2,
+            (Type::F32, 128) => VecShape::F32x4,
+            (Type::F64, 128) => VecShape::F64x2,
+            (Type::I8, 256) => VecShape::I8x32,
+            (Type::I16, 256) => VecShape::I16x16,
+            (Type::I32, 256) => VecShape::I32x8,
+            (Type::I64, 256) => VecShape::I64x4,
+            (Type::F32, 256) => VecShape::F32x8,
+            (Type::F64, 256) => VecShape::F64x4,
+            (Type::I8, 512) => VecShape::I8x64,
+            (Type::I16, 512) => VecShape::I16x32,
+            (Type::I32, 512) => VecShape::I32x16,
+            (Type::I64, 512) => VecShape::I64x8,
+            (Type::F32, 512) => VecShape::F32x16,
+            (Type::F64, 512) => VecShape::F64x8,
+            _ => return None,
+        })
     }
     /// The 128-bit shape with the same lane type (identity for 128-bit shapes).
     #[inline]
     pub fn half(self) -> VecShape {
-        match self {
-            VecShape::I8x16 | VecShape::I8x32 => VecShape::I8x16,
-            VecShape::I16x8 | VecShape::I16x16 => VecShape::I16x8,
-            VecShape::I32x4 | VecShape::I32x8 => VecShape::I32x4,
-            VecShape::I64x2 | VecShape::I64x4 => VecShape::I64x2,
-            VecShape::F32x4 | VecShape::F32x8 => VecShape::F32x4,
-            VecShape::F64x2 | VecShape::F64x4 => VecShape::F64x2,
+        match self.lane_ty() {
+            Type::I8 => VecShape::I8x16,
+            Type::I16 => VecShape::I16x8,
+            Type::I32 => VecShape::I32x4,
+            Type::I64 => VecShape::I64x2,
+            Type::F32 => VecShape::F32x4,
+            _ => VecShape::F64x2,
         }
+    }
+    /// The shape one width step down with the same lane type (512 to 256,
+    /// 256 to 128), or `None` for a 128-bit shape.
+    #[inline]
+    pub fn narrower(self) -> Option<VecShape> {
+        VecShape::with_lane(self.lane_ty(), self.bits() / 2)
+    }
+    /// The shape one width step up with the same lane type (128 to 256,
+    /// 256 to 512), or `None` for a 512-bit shape.
+    #[inline]
+    pub fn wider(self) -> Option<VecShape> {
+        VecShape::with_lane(self.lane_ty(), self.bits() * 2)
     }
     pub fn lane_ty(self) -> Type {
         match self {
-            VecShape::I8x16 | VecShape::I8x32 => Type::I8,
-            VecShape::I16x8 | VecShape::I16x16 => Type::I16,
-            VecShape::I32x4 | VecShape::I32x8 => Type::I32,
-            VecShape::I64x2 | VecShape::I64x4 => Type::I64,
-            VecShape::F32x4 | VecShape::F32x8 => Type::F32,
-            VecShape::F64x2 | VecShape::F64x4 => Type::F64,
+            VecShape::I8x16 | VecShape::I8x32 | VecShape::I8x64 => Type::I8,
+            VecShape::I16x8 | VecShape::I16x16 | VecShape::I16x32 => Type::I16,
+            VecShape::I32x4 | VecShape::I32x8 | VecShape::I32x16 => Type::I32,
+            VecShape::I64x2 | VecShape::I64x4 | VecShape::I64x8 => Type::I64,
+            VecShape::F32x4 | VecShape::F32x8 | VecShape::F32x16 => Type::F32,
+            VecShape::F64x2 | VecShape::F64x4 | VecShape::F64x8 => Type::F64,
         }
     }
     #[inline]
@@ -482,19 +543,11 @@ impl VecShape {
     }
     #[inline]
     pub fn is_float(self) -> bool {
-        matches!(self, VecShape::F32x4 | VecShape::F64x2 | VecShape::F32x8 | VecShape::F64x4)
+        self.lane_ty().is_float()
     }
     /// The shape whose lanes are `lane` (128 / lane bits of them).
     pub fn from_lane(lane: Type) -> Option<VecShape> {
-        Some(match lane {
-            Type::I8 => VecShape::I8x16,
-            Type::I16 => VecShape::I16x8,
-            Type::I32 => VecShape::I32x4,
-            Type::I64 => VecShape::I64x2,
-            Type::F32 => VecShape::F32x4,
-            Type::F64 => VecShape::F64x2,
-            _ => return None,
-        })
+        VecShape::with_lane(lane, 128)
     }
     /// Integer lanes of the same width (identity for integer shapes).
     pub fn as_int(self) -> VecShape {
@@ -503,6 +556,8 @@ impl VecShape {
             VecShape::F64x2 => VecShape::I64x2,
             VecShape::F32x8 => VecShape::I32x8,
             VecShape::F64x4 => VecShape::I64x4,
+            VecShape::F32x16 => VecShape::I32x16,
+            VecShape::F64x8 => VecShape::I64x8,
             s => s,
         }
     }
@@ -513,6 +568,8 @@ impl VecShape {
             VecShape::I64x2 | VecShape::F64x2 => Some(VecShape::F64x2),
             VecShape::I32x8 | VecShape::F32x8 => Some(VecShape::F32x8),
             VecShape::I64x4 | VecShape::F64x4 => Some(VecShape::F64x4),
+            VecShape::I32x16 | VecShape::F32x16 => Some(VecShape::F32x16),
+            VecShape::I64x8 | VecShape::F64x8 => Some(VecShape::F64x8),
             _ => None,
         }
     }
@@ -530,10 +587,22 @@ impl VecShape {
             VecShape::I64x4 => "i64x4",
             VecShape::F32x8 => "f32x8",
             VecShape::F64x4 => "f64x4",
+            VecShape::I8x64 => "i8x64",
+            VecShape::I16x32 => "i16x32",
+            VecShape::I32x16 => "i32x16",
+            VecShape::I64x8 => "i64x8",
+            VecShape::F32x16 => "f32x16",
+            VecShape::F64x8 => "f64x8",
         }
     }
     pub fn from_name(s: &str) -> Option<VecShape> {
         VecShape::WIRE.iter().copied().find(|v| v.name() == s)
+    }
+    /// The integer type `VBitmask` gives for this shape: `i64` for the 64
+    /// lanes of `i8x64`, `i32` for every other shape.
+    #[inline]
+    pub fn bitmask_ty(self) -> Type {
+        if self.lanes() > 32 { Type::I64 } else { Type::I32 }
     }
 }
 
@@ -781,13 +850,17 @@ pub enum InstData {
     Shuffle { args: [Value; 2], idx: [u8; 16] },
     /// Horizontal reduction of all lanes to a scalar of the lane type.
     VReduce { op: BinaryOp, shape: VecShape, arg: Value },
-    /// Sign bits of the lanes as an `i32`: bit `i` = most significant bit
-    /// of lane `i`, the other bits zero (`pmovmskb`/`movmskps`/`movmskpd`).
+    /// Sign bits of the lanes as an integer of [`VecShape::bitmask_ty`]
+    /// (`i32`, or `i64` for the 64 lanes of `i8x64`): bit `i` = most
+    /// significant bit of lane `i`, the other bits zero
+    /// (`pmovmskb`/`movmskps`/`movmskpd`).
     VBitmask { shape: VecShape, arg: Value },
-    /// Concatenate two `v128` halves (`args[0]` = low 128 bits, `args[1]` = high 128 bits)
-    /// into a `v256`.
+    /// Concatenate two halves of the same type (`args[0]` = low half,
+    /// `args[1]` = high half): two `v128` into a `v256`, or two `v256` into
+    /// a `v512`.
     VConcat { args: [Value; 2] },
-    /// Extract the low (`hi == false`) or high (`hi == true`) `v128` half of a `v256`.
+    /// Extract the low (`hi == false`) or high (`hi == true`) half: a `v128`
+    /// of a `v256`, or a `v256` of a `v512`.
     VHalf { hi: bool, arg: Value },
     /// The exception pointer of the unwind edge the block was entered
     /// through (see [`InstData::Invoke`]). Only valid in a block reached by

@@ -225,7 +225,9 @@ fn analyze_inner<const RESOLVED: bool>(f: &Function, rpo: &[Block], mut derived:
                 InstData::Load { ty, flags, addr, offset } => {
                     if let Some((s, o)) = a.derived_of::<RESOLVED>(f, addr) {
                         let su = &mut a.slots[s.index()];
-                        if flags.contains(MemFlags::VOLATILE) {
+                        // A `v512` access keeps its slot in memory: 64-byte
+                        // slots are not promoted.
+                        if flags.contains(MemFlags::VOLATILE) || ty == Type::V512 {
                             su.bad = true;
                         } else {
                             su.accesses.push(Access { inst: i, block: b, off: o.wrapping_add(offset as i64), ty, store: false });
@@ -237,7 +239,7 @@ fn analyze_inner<const RESOLVED: bool>(f: &Function, rpo: &[Block], mut derived:
                     if let Some((s, o)) = a.derived_of::<RESOLVED>(f, addr) {
                         let ty = f.value_type(value);
                         let su = &mut a.slots[s.index()];
-                        if flags.contains(MemFlags::VOLATILE) {
+                        if flags.contains(MemFlags::VOLATILE) || ty == Type::V512 {
                             su.bad = true;
                         } else {
                             su.accesses.push(Access { inst: i, block: b, off: o.wrapping_add(offset as i64), ty, store: true });

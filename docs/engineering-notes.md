@@ -2233,6 +2233,18 @@ without masking `XCR0`, while keeping F16C and AVX-512*/VAES/GFNI/SHA-512/SM3/SM
 masked identically across Linux, macOS, and Win64 (`FORGE_NO_V256=1` disables
 `Type::V256` inside function bodies while preserving ABI boundaries).
 
+The IR also has a 512-bit vector type (`Type::V512`, with the lane shapes
+`i8x64`, `i16x32`, `i32x16`, `i64x8`, `f32x16` and `f64x8`). `vconcat` joins
+two `v256` into a `v512` and `vhalf` splits one, the way they do between
+`v128` and `v256`, and `vbitmask.i8x64` returns an `i64`. The reference
+interpreter evaluates all of it. `forge-x86_64` has the `EVEX` encoder
+(`src/evex.rs`: one table row per instruction, for `xmm0`-`xmm31`, `ymm`,
+`zmm`, write masks, broadcasts and `disp8*N`) and the `VEX` encodings of the
+opmask instructions; `tests/evex_encoding.rs` builds its cases from that
+table and compares every one with LLVM's assembler and disassembler. No
+backend lowers `v512` yet: a function that uses one is an `Unsupported` error
+on every target, and the AVX-512 CPUID bits stay masked.
+
 From a native Windows GNU PowerShell, select the same nightly for the DLL and
 its clients. The November 13 nightly was used for these tests.
 

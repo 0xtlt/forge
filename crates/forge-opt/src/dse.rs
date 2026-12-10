@@ -45,7 +45,7 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
                         if !may_half
                             && matches!(
                                 f.value_inst_data(v),
-                                Some(InstData::ExtractLane { lane: 0 | 1, shape, .. }) if !shape.wide() && shape.lane_bits() == 64
+                                Some(InstData::ExtractLane { lane: 0 | 1, shape, .. }) if shape.bits() == 128 && shape.lane_bits() == 64
                             )
                         {
                             may_half = true;
@@ -341,11 +341,11 @@ fn may_need_full_dse(f: &Function, block: Block, written_slots: &mut BitSet) -> 
 /// a 16-byte copy out of a vector's stack slot, once its loads were
 /// forwarded. Nothing between the two stores may touch memory.
 fn merge_half_stores(f: &mut Function) -> bool {
-    if !f.insts.iter().any(|i| matches!(i, InstData::ExtractLane { lane: 0, shape, .. } if !shape.wide() && shape.lane_bits() == 64)) {
+    if !f.insts.iter().any(|i| matches!(i, InstData::ExtractLane { lane: 0, shape, .. } if shape.bits() == 128 && shape.lane_bits() == 64)) {
         return false;
     }
     let half = |f: &Function, v: Value| match f.value_inst_data(f.resolve(v)) {
-        Some(&InstData::ExtractLane { shape, lane, arg }) if !shape.wide() && shape.lane_bits() == 64 => Some((f.resolve(arg), lane)),
+        Some(&InstData::ExtractLane { shape, lane, arg }) if shape.bits() == 128 && shape.lane_bits() == 64 => Some((f.resolve(arg), lane)),
         _ => None,
     };
     let mut changed = false;

@@ -90,10 +90,10 @@ impl<'a> Lower<'a> {
             InstData::VBinary { op, shape, args } => {
                 if let Some((x, bits)) = self.byte_rotate(inst, op, shape, args) {
                     let rn = self.reg(x);
-                    self.emit(MInst::VAluPoolV { op: sse::PSHUFB, rd, rn, bits, wide: shape.wide() });
+                    self.emit(MInst::VAluPoolV { op: sse::PSHUFB, rd, rn, bits, wide: shape.bits() == 256 });
                     return Ok(());
                 }
-                if shape.wide() {
+                if shape.bits() == 256 {
                     // Fuse `vaddpd/vsubpd(unpcklpd_256(a, b), unpckhpd_256(a, b))` -> `vhaddpd/vhsubpd(a, b)`
                     // (emitted by stdarch `_mm256_hadd_pd` / `_mm256_hsub_pd`).
                     if matches!(op, BinaryOp::Fadd | BinaryOp::Fsub)
@@ -236,7 +236,7 @@ impl<'a> Lower<'a> {
                 self.vbinary(op, shape, fp_comm, rd, rn, rm)?;
             }
             InstData::VIcmp { cc, shape, args } => {
-                if shape.wide() {
+                if shape.bits() == 256 {
                     let rn = self.reg(args[0]);
                     let rm = self.reg(args[1]);
                     if self.c.avx2 {
@@ -279,7 +279,7 @@ impl<'a> Lower<'a> {
             InstData::VFcmp { cc, shape, args } => {
                 let ra = self.reg(args[0]);
                 let rb = self.reg(args[1]);
-                if shape.wide() {
+                if shape.bits() == 256 {
                     self.vfcmp256(cc, shape, rd, ra, rb);
                     return Ok(());
                 }
@@ -381,7 +381,7 @@ impl<'a> Lower<'a> {
                 }
             }
             InstData::VBitmask { shape, arg } => {
-                if shape.wide() {
+                if shape.bits() == 256 {
                     match shape {
                         VecShape::I8x32 if self.c.avx2 => {
                             let rn = self.byte_mask_reg_256(arg, inst);
@@ -440,7 +440,7 @@ impl<'a> Lower<'a> {
     /// 256-bit rotation needs AVX2.
     fn byte_rotate(&mut self, inst: Inst, op: BinaryOp, shape: VecShape, args: [Value; 2]) -> Option<(Value, [u64; 2])> {
         let f = self.f;
-        if !matches!(op, BinaryOp::Bor | BinaryOp::Bxor | BinaryOp::Iadd) || (shape.wide() && !self.c.avx2) {
+        if !matches!(op, BinaryOp::Bor | BinaryOp::Bxor | BinaryOp::Iadd) || (shape.bits() == 256 && !self.c.avx2) {
             return None;
         }
         let (d0, d1) = (self.fusable(args[0], inst)?, self.fusable(args[1], inst)?);
@@ -452,10 +452,10 @@ impl<'a> Lower<'a> {
             (BinaryOp::Ushr, BinaryOp::Ishl) => (a1, a0),
             _ => return None,
         };
-        if d0 == d1 || lanes != s1 || lanes.wide() != shape.wide() || lanes.is_float() || f.resolve(shl[0]) != f.resolve(shr[0]) {
+        if d0 == d1 || lanes != s1 || lanes.bits() != shape.bits() || lanes.is_float() || f.resolve(shl[0]) != f.resolve(shr[0]) {
             return None;
         }
-        let count = |v: Value| if lanes.wide() { self.splat_const_256(v, lanes) } else { self.splat_const(v, lanes) };
+        let count = |v: Value| if lanes.bits() == 256 { self.splat_const_256(v, lanes) } else { self.splat_const(v, lanes) };
         let (left, right) = (count(shl[1])?, count(shr[1])?);
         if left == 0 || right == 0 || left % 8 != 0 || left + right != u64::from(lanes.lane_bits()) {
             return None;
@@ -529,11 +529,11 @@ impl<'a> Lower<'a> {
     fn const_qwords(&self, v: Value) -> Option<SmallVec<[u64; 4]>> {
         let half = |h: Value| match *self.f.value_inst_data(self.f.resolve(h))? {
             InstData::Vconst { bits } => Some(bits),
-            InstData::Splat { shape, arg } if !shape.wide() => Some(Self::lane_splat(shape, self.iconst(arg)?)),
+            InstData::Splat { shape, arg } if shape.bits() == 128 => Some(Self::lane_splat(shape, self.iconst(arg)?)),
             _ => None,
         };
         match *self.f.value_inst_data(self.f.resolve(v))? {
-            InstData::Splat { shape, arg } if shape.wide() => Some(SmallVec::from_elem(Self::lane_splat(shape, self.iconst(arg)?)[0], 4)),
+            InstData::Splat { shape, arg } if shape.bits() == 256 => Some(SmallVec::from_elem(Self::lane_splat(shape, self.iconst(arg)?)[0], 4)),
             InstData::VConcat { args: [lo, hi] } => {
                 let (lo, hi) = (half(lo)?, half(hi)?);
                 Some(SmallVec::from_slice(&[lo[0], lo[1], hi[0], hi[1]]))
@@ -543,7 +543,7 @@ impl<'a> Lower<'a> {
     }
 
     fn splat_const_of(&self, v: Value, shape: VecShape) -> Option<u64> {
-        if shape.wide() { self.splat_const_256(v, shape) } else { self.splat_const(v, shape) }
+        if shape.bits() == 256 { self.splat_const_256(v, shape) } else { self.splat_const(v, shape) }
     }
 
     /// `pmuludq` or `pmuldq` when it computes the 64-bit lane product of
@@ -637,7 +637,7 @@ impl<'a> Lower<'a> {
             self.consume(n);
             let rn = self.reg(x);
             let rd = self.new_vec();
-            if shape.wide() {
+            if shape.bits() == 256 {
                 self.emit(MInst::VexShiftImm256 { op: sse::PSHIFTQ, ext: 2, rd, rn, amt: 32 });
             } else {
                 self.emit(MInst::VShiftImm { op: sse::PSHIFTQ, ext: 2, rd, rn, amt: 32 });
@@ -797,7 +797,7 @@ impl<'a> Lower<'a> {
     }
 
     fn splat(&mut self, shape: VecShape, rd: Reg, rn: Reg) {
-        if shape.wide() {
+        if shape.bits() == 256 {
             if self.c.avx2 {
                 match shape {
                     VecShape::I8x32 | VecShape::I16x16 | VecShape::I32x8 | VecShape::I64x4 => {
@@ -860,7 +860,7 @@ impl<'a> Lower<'a> {
 
     /// `rd` (scalar of the lane type) = lane `lane` of the vector `rn`.
     fn extract_lane(&mut self, shape: VecShape, lane: u8, rd: Reg, rn: Reg) {
-        if shape.wide() {
+        if shape.bits() == 256 {
             let half = shape.half();
             let half_lanes = half.lanes() as u8;
             if lane < half_lanes {
@@ -892,7 +892,7 @@ impl<'a> Lower<'a> {
     }
 
     fn insert_lane(&mut self, shape: VecShape, lane: u8, rd: Reg, rn: Reg, rm: Reg) {
-        if shape.wide() {
+        if shape.bits() == 256 {
             let half = shape.half();
             let half_lanes = half.lanes() as u8;
             let hi = self.new_vec();
@@ -1038,7 +1038,7 @@ impl<'a> Lower<'a> {
     }
 
     fn vicmp256(&mut self, cc: IntCC, shape: VecShape, rd: Reg, rn: Reg, rm: Reg) {
-        debug_assert!(self.c.avx2 && shape.wide());
+        debug_assert!(self.c.avx2 && shape.bits() == 256);
         let s = size_of(shape) as usize;
         let eq = [sse::PCMPEQB, sse::PCMPEQW, sse::PCMPEQD, sse::PCMPEQQ][s];
         let gt = [sse::PCMPGTB, sse::PCMPGTW, sse::PCMPGTD, sse::PCMPGTQ][s];
@@ -1074,7 +1074,7 @@ impl<'a> Lower<'a> {
             // 1. Fuse `vselect(vicmp(..), a, b)` into `vpabs*`, `vpmin*`/`vpmax*`, or `vpblendvb`.
             if let Some(cmp_i) = self.fusable(m_val, inst)
                 && let InstData::VIcmp { cc, shape, args: [x, y] } = *self.f.inst(cmp_i)
-                && shape.wide()
+                && shape.bits() == 256
             {
                 let (ar, br) = (self.f.resolve(a_val), self.f.resolve(b_val));
                 let (xr, yr) = (self.f.resolve(x), self.f.resolve(y));
@@ -1267,7 +1267,7 @@ impl<'a> Lower<'a> {
     }
 
     fn vunary(&mut self, op: UnaryOp, shape: VecShape, rd: Reg, rn: Reg) -> R<()> {
-        if shape.wide() {
+        if shape.bits() == 256 {
             let f32s = shape == VecShape::F32x8;
             match op {
                 UnaryOp::Bnot => {

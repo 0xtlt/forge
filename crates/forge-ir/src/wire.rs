@@ -363,6 +363,7 @@ fn enc_type(t: Type) -> u8 {
         Type::V128 => 7,
         Type::F16 => 8,
         Type::V256 => 9,
+        Type::V512 => 10,
     }
 }
 
@@ -379,6 +380,7 @@ fn dec_type(b: u8) -> io::Result<Type> {
         7 => Type::V128,
         8 => Type::F16,
         9 => Type::V256,
+        10 => Type::V512,
         _ => return Err(invalid()),
     })
 }
@@ -534,6 +536,12 @@ fn enc_vecshape(s: VecShape) -> u8 {
         VecShape::I64x4 => 9,
         VecShape::F32x8 => 10,
         VecShape::F64x4 => 11,
+        VecShape::I8x64 => 12,
+        VecShape::I16x32 => 13,
+        VecShape::I32x16 => 14,
+        VecShape::I64x8 => 15,
+        VecShape::F32x16 => 16,
+        VecShape::F64x8 => 17,
     }
 }
 

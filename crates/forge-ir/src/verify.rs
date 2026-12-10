@@ -601,8 +601,10 @@ pub fn verify_function(f: &Function, decls: Option<&ModuleDecls>) -> Result<(), 
                         None
                     }
                 }
-                InstData::VBitmask { shape, arg } => (t(arg) != shape.vec_type() || res(0) != Type::I32)
-                    .then(|| format!("vbitmask.{shape} takes a {} and gives an i32", shape.vec_type())),
+                InstData::VBitmask { shape, arg } => (t(arg) != shape.vec_type() || res(0) != shape.bitmask_ty())
+                    .then(|| {
+                        format!("vbitmask.{shape} takes a {} and gives an {}", shape.vec_type(), shape.bitmask_ty())
+                    }),
                 InstData::VReduce { op, shape, arg } => {
                     use BinaryOp::*;
                     let ok = if shape.is_float() {
@@ -619,12 +621,17 @@ pub fn verify_function(f: &Function, decls: Option<&ModuleDecls>) -> Result<(), 
                         None
                     }
                 }
-                InstData::VConcat { args } => (t(args[0]) != Type::V128
-                    || t(args[1]) != Type::V128
-                    || res(0) != Type::V256)
-                .then(|| "vconcat takes two v128 operands and produces v256".into()),
-                InstData::VHalf { arg, .. } => (t(arg) != Type::V256 || res(0) != Type::V128)
-                    .then(|| "vhalf takes a v256 operand and produces v128".into()),
+                InstData::VConcat { args } => {
+                    let wide = t(args[0]).double_vector();
+                    (wide.is_none() || t(args[1]) != t(args[0]) || Some(res(0)) != wide).then(|| {
+                        "vconcat takes two v128 operands and produces v256, or two v256 and produces v512".into()
+                    })
+                }
+                InstData::VHalf { arg, .. } => {
+                    let half = t(arg).half_vector();
+                    (half.is_none() || Some(res(0)) != half)
+                        .then(|| "vhalf takes a v256 operand and produces v128, or a v512 and produces v256".into())
+                }
                 InstData::Return { args } => {
                     let a = f.list(args);
                     if a.len() != f.sig.returns.len() {
@@ -714,8 +721,16 @@ fn result_mismatch(f: &Function, inst: Inst, ptr_ty: Type) -> Option<String> {
         InstData::VSelect { args } => &[t(args[0])],
         InstData::Overflow { args, .. } => &[t(args[0]), Type::I8],
         InstData::Icmp { .. } | InstData::Fcmp { .. } => &[Type::I8],
-        InstData::Vconst { .. } | InstData::Shuffle { .. } | InstData::VHalf { .. } => &[Type::V128],
-        InstData::VConcat { .. } => &[Type::V256],
+        InstData::Vconst { .. } | InstData::Shuffle { .. } => &[Type::V128],
+        // An operand of the wrong type is reported by the operand checks.
+        InstData::VHalf { arg, .. } => match t(arg) {
+            Type::V512 => &[Type::V256],
+            _ => &[Type::V128],
+        },
+        InstData::VConcat { args } => match t(args[0]) {
+            Type::V256 => &[Type::V512],
+            _ => &[Type::V256],
+        },
         InstData::Splat { shape, .. }
         | InstData::InsertLane { shape, .. }
         | InstData::VUnary { shape, .. }
@@ -724,10 +739,13 @@ fn result_mismatch(f: &Function, inst: Inst, ptr_ty: Type) -> Option<String> {
         | InstData::VFcmp { shape, .. } => match shape.vec_type() {
             Type::V128 => &[Type::V128],
             Type::V256 => &[Type::V256],
-            _ => unreachable!(),
+            _ => &[Type::V512],
         },
         InstData::ExtractLane { shape, .. } | InstData::VReduce { shape, .. } => &[shape.lane_ty()],
-        InstData::VBitmask { .. } => &[Type::I32],
+        InstData::VBitmask { shape, .. } => match shape.bitmask_ty() {
+            Type::I64 => &[Type::I64],
+            _ => &[Type::I32],
+        },
         InstData::VariadicStart
         | InstData::StackAddr { .. }
         | InstData::SymbolAddr { .. }

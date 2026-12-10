@@ -1125,7 +1125,7 @@ fn parse_inst<'a>(p: &mut P<'a>, f: &mut Function, cx: &mut FnCtx<'a>, decls: &M
             }
             "vbitmask" => {
                 let arg = val!();
-                f.make_inst(InstData::VBitmask { shape, arg }, &[Type::I32])
+                f.make_inst(InstData::VBitmask { shape, arg }, &[shape.bitmask_ty()])
             }
             "extractlane" => {
                 let arg = val!();
@@ -1194,7 +1194,9 @@ fn parse_inst<'a>(p: &mut P<'a>, f: &mut Function, cx: &mut FnCtx<'a>, decls: &M
             let lo = val!();
             comma!();
             let hi = val!();
-            return Ok(f.make_inst(InstData::VConcat { args: [lo, hi] }, &[Type::V256]));
+            // A badly typed operand is left to the verifier.
+            let ty = f.value_type(lo).double_vector().unwrap_or(Type::V256);
+            return Ok(f.make_inst(InstData::VConcat { args: [lo, hi] }, &[ty]));
         }
         "vhalf" => {
             let hi = match suffix {
@@ -1203,7 +1205,8 @@ fn parse_inst<'a>(p: &mut P<'a>, f: &mut Function, cx: &mut FnCtx<'a>, decls: &M
                 _ => return p.err(format!("{opname}: expected vhalf.lo or vhalf.hi")),
             };
             let arg = val!();
-            return Ok(f.make_inst(InstData::VHalf { hi, arg }, &[Type::V128]));
+            let ty = f.value_type(arg).half_vector().unwrap_or(Type::V128);
+            return Ok(f.make_inst(InstData::VHalf { hi, arg }, &[ty]));
         }
         "shuffle" => {
             let a = val!();

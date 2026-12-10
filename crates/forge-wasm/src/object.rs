@@ -1315,8 +1315,8 @@ fn sret_thunk(decl: &forge_ir::FuncDecl) -> Result<(Vec<u8>, usize), String> {
                 store(&mut body, op::I64_STORE, false, 3, off + 8);
             }
             forge_ir::Type::V128 => store(&mut body, op::FD_V128_STORE as u8, true, 4, off),
-            forge_ir::Type::V256 => {
-                return Err("256-bit vectors (v256) are not supported on wasm32".into());
+            forge_ir::Type::V256 | forge_ir::Type::V512 => {
+                return Err("256-bit and 512-bit vectors (v256, v512) are not supported on wasm32".into());
             }
         }
     }

@@ -3,6 +3,10 @@
 //! Physical register numbers: `0..=15` are the GPRs in hardware encoding
 //! order (rax, rcx, rdx, rbx, rsp, rbp, rsi, rdi, r8-r15), `16..=31` are
 //! xmm0-xmm15.
+//!
+//! `32..=47` are reserved for xmm16-xmm31 (`EVEX` only) and `48..=55` for the
+//! opmask registers k0-k7. The allocator never sees them ([`is_ra_preg`]):
+//! only the `EVEX` encoder and its tests name them.
 
 use forge_codegen::{PReg, PRegSet, Reg, RegEnv};
 
@@ -35,14 +39,42 @@ pub const fn xmm(n: u8) -> PReg {
 pub fn rr(p: PReg) -> Reg {
     Reg::preg(p)
 }
+/// The SIMD register `n` (0-31): xmm0-xmm15 are allocator-visible,
+/// xmm16-xmm31 are reserved numbers that only `EVEX` can encode.
+#[inline]
+pub const fn simd(n: u8) -> PReg {
+    assert!(n < 32);
+    PReg(16 + n)
+}
+/// The opmask register `k<n>` (0-7).
+#[inline]
+pub const fn k(n: u8) -> PReg {
+    assert!(n < 8);
+    PReg(48 + n)
+}
 #[inline]
 pub fn is_xmm(p: PReg) -> bool {
-    p.0 >= 16
+    p.0 >= 16 && p.0 < 48
 }
-/// Hardware register number (0-15).
+#[inline]
+pub fn is_k(p: PReg) -> bool {
+    p.0 >= 48 && p.0 < 56
+}
+/// Hardware register number (0-15) of an allocator-visible register.
 #[inline]
 pub const fn hw(p: PReg) -> u8 {
     p.0 & 15
+}
+/// Full hardware register number: 0-15 for a GPR, 0-31 for a SIMD register,
+/// 0-7 for an opmask register. For the `EVEX` encoder, which takes five-bit
+/// register numbers.
+#[inline]
+pub const fn hw5(p: PReg) -> u8 {
+    match p.0 {
+        0..=15 => p.0,
+        16..=47 => p.0 - 16,
+        _ => p.0 - 48,
+    }
 }
 
 /// Registers a System V call may clobber.

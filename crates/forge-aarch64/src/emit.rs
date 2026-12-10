@@ -8554,7 +8554,7 @@ block0(p: ptr):
 
     #[test]
     fn scalar_and_vector_literals_keep_their_width_and_alignment() {
-        let entry = |size| Literal { bits: u128::MAX, hi: 0, size, offset: 0 };
+        let entry = |size| Literal { bits: u128::MAX, hi: 0, upper: [0; 2], size, offset: 0 };
         let mut entries = [entry(4), entry(16), entry(8), entry(4)];
         let mut code = vec![0; 12];
         assert_eq!(append_literals(&mut code, &mut entries, 0), 16);
@@ -8829,7 +8829,7 @@ mod loop_align_and_large_fn_tests {
             Fixup { at: 40, label: 1, kind: FixKind::Jt8 { base: 40, table: 0 }, src: NONE, src_block: NONE },
         ];
         ec.relocs.push(Reloc { offset: 16, kind: RelocKind::Arm64Call26, target: RelocTarget::LibCall(forge_codegen::LibCall::Memcpy), addend: 0 });
-        ec.pool.push(Literal { bits: 0x1122_3344_5566_7788, hi: 0, size: 8, offset: 0 });
+        ec.pool.push(Literal { bits: 0x1122_3344_5566_7788, hi: 0, upper: [0; 2], size: 8, offset: 0 });
         ec.pool_fix.push((20, 0));
         ec.call_sites.push((16, 2, false));
         ec.lines.push((4, 100));
@@ -8943,7 +8943,7 @@ mod loop_align_and_large_fn_tests {
         ec.code[20..24].copy_from_slice(&enc_bcond(Cond::Ne, 0).to_le_bytes());
         ec.label_off = vec![12];
         ec.fixups = vec![Fixup { at: 20, label: 0, kind: FixKind::B19, src: NONE, src_block: 0 }];
-        ec.pool.push(Literal { bits: 0x1234, hi: 0, size: 4, offset: 0 });
+        ec.pool.push(Literal { bits: 0x1234, hi: 0, upper: [0; 2], size: 4, offset: 0 });
         ec.pool_fix.push((0, 0));
         assert_eq!(align_loops(&lc, &mut ec, 0), (0, 0));
         assert_eq!(ec.label_off[0], 12);

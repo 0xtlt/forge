@@ -101,6 +101,12 @@ impl TargetIsa for Aarch64Isa {
                 func.name
             )));
         }
+        if func.uses_v512() {
+            return Err(CodegenError::Unsupported(format!(
+                "{}: 512-bit vectors (v512) are not supported on aarch64",
+                func.name
+            )));
+        }
         // Unwind edges in the form the lowering expects (already the case
         // for modules compiled through `forge::compile_module`).
         let split = forge_ir::unwind::needs_unwind_split(func).then(|| {
@@ -152,7 +158,7 @@ pub(crate) fn no_tail_calls() -> bool {
 }
 
 #[cfg(test)]
-mod v256_tests {
+mod wide_vector_tests {
     use super::*;
 
     #[test]
@@ -170,6 +176,28 @@ mod v256_tests {
             let (_, f) = m.defined_funcs().next().unwrap();
             let err = isa.compile_function(&m.decls, f, &mut ctx).unwrap_err();
             assert!(matches!(err, CodegenError::Unsupported(_)), "expected Unsupported, got {err:?}");
+        }
+    }
+
+    #[test]
+    fn v512_functions_return_unsupported() {
+        let srcs = [
+            "func @v512_param(v512) -> v512 export {\nblock0(v0: v512):\n  return v0\n}\n",
+            "func @v512_concat(v256) -> v256 export {\nblock0(v0: v256):\n  v1 = vconcat v0, v0\n  v2 = vhalf.hi v1\n  return v2\n}\n",
+            "func @v512_wide_op(i32) -> i32 export {\nblock0(v0: i32):\n  v1 = splat.i32x16 v0\n  v2 = viadd.i32x16 v1, v1\n  v3 = extractlane.i32x16 v2, 15\n  return v3\n}\n",
+            "func @v512_mask(i8) -> i64 export {\nblock0(v0: i8):\n  v1 = splat.i8x64 v0\n  v2 = vbitmask.i8x64 v1\n  return v2\n}\n",
+            "func @v512_mem(i64) export {\nblock0(p: i64):\n  v0 = load.v512 p\n  store v0, p\n  return\n}\n",
+        ];
+        let isa = Aarch64Isa::new(Triple::parse("aarch64-apple-darwin").unwrap());
+        let mut ctx = CodegenContext::default();
+        for src in srcs {
+            let m = forge_ir::parse::parse_module(src).unwrap();
+            forge_ir::verify::verify_module(&m).unwrap_or_else(|e| panic!("{e}\n{src}"));
+            let (_, f) = m.defined_funcs().next().unwrap();
+            match isa.compile_function(&m.decls, f, &mut ctx) {
+                Err(CodegenError::Unsupported(why)) => assert!(why.contains("v512"), "{why}"),
+                other => panic!("expected Unsupported, got {other:?}\n{src}"),
+            }
         }
     }
 }

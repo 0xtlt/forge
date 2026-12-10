@@ -704,6 +704,15 @@ fn zero(f: &mut Function, ty: Type, out: &mut Vec<Inst>) -> Value {
             out.push(ci);
             cv
         }
+        Type::V512 => {
+            let (zi, zv) = make_vconst(f, 0);
+            out.push(zi);
+            let (hi, hv) = make1(f, InstData::VConcat { args: [zv, zv] }, Type::V256);
+            out.push(hi);
+            let (ci, cv) = make1(f, InstData::VConcat { args: [hv, hv] }, Type::V512);
+            out.push(ci);
+            cv
+        }
         Type::V128 => {
             let (i, v) = make_vconst(f, 0);
             out.push(i);

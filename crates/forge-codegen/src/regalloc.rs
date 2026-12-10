@@ -78,8 +78,9 @@ pub struct RegEnv {
     /// bits): for [`RegClass::Vector`] values they count as clobbered by
     /// every instruction with a clobber set.
     pub partially_saved: PRegSet,
-    /// Spill-slot width of [`RegClass::Vector`] values in 8-byte units
-    /// (`2` for 128-bit `xmm`/`v`, `4` for 256-bit `ymm` in AVX functions).
+    /// Spill-slot width of [`RegClass::Vector`] values in 8-byte units:
+    /// `2` for 128-bit `xmm`/`v`, `4` for 256-bit `ymm` in AVX functions,
+    /// `8` for 512-bit `zmm` in AVX-512 functions. No other value is valid.
     pub vector_units: u32,
 }
 
@@ -88,7 +89,7 @@ impl RegEnv {
     #[inline]
     pub fn slot_units(&self, class: RegClass) -> u32 {
         if class == RegClass::Vector {
-            debug_assert!(self.vector_units >= 2 && self.vector_units.is_multiple_of(2));
+            debug_assert!(matches!(self.vector_units, 2 | 4 | 8));
             self.vector_units
         } else {
             1
@@ -2337,7 +2338,7 @@ impl RegAllocator {
         let nv = f.vreg_class.len();
         self.allocatable = PRegSet::EMPTY;
         self.vector_units = env.vector_units;
-        debug_assert!(self.vector_units >= 2 && self.vector_units.is_multiple_of(2));
+        debug_assert!(matches!(self.vector_units, 2 | 4 | 8));
         for c in &env.allocatable {
             for &p in c {
                 self.allocatable.insert(p);
