@@ -4862,13 +4862,17 @@ impl Store {
         #[cfg(unix)]
         {
             std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-            std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, libc::O_NOFOLLOW);
+            std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, libc::O_NOFOLLOW | libc::O_NONBLOCK);
         }
         if self.check_dirs(&self.root).is_err() {
             return;
         }
         if let Ok(mut f) = options.open(self.root.join("stats.log")) {
-
+            // A FIFO or device planted here must neither hang the open nor
+            // absorb the line: the stats log is a regular file or nothing.
+            if !f.metadata().is_ok_and(|md| md.is_file()) {
+                return;
+            }
             let _ = f.write_all(line.as_bytes());
         }
     }
@@ -5173,6 +5177,14 @@ impl Store {
         found
     }
 
+    /// `v2/stats.log`'s text, read as a regular file: a link, a FIFO or a
+    /// device planted there is no log, and must not hang the read.
+    fn read_stats_log(&self) -> Option<String> {
+        let mut text = String::new();
+        open_regular(&self.root.join("stats.log")).ok()?.read_to_string(&mut text).ok()?;
+        Some(text)
+    }
+
     pub fn status(&self) -> Status {
         let mut st = Status::default();
         if self.check_dirs(&self.root).is_err() {
@@ -5215,7 +5227,7 @@ impl Store {
             st.blob_bytes += len;
         }
         st.legacy_bytes = legacy_v1_bytes(&self.legacy_dir());
-        if let Ok(text) = fs::read_to_string(self.root.join("stats.log")) {
+        if let Some(text) = self.read_stats_log() {
             for line in text.lines() {
                 let f: Vec<&str> = line.split('\t').collect();
                 if f.len() != 4 {
@@ -6794,6 +6806,48 @@ mod tests {
         fs::File::options().write(true).open(&regular).unwrap().set_modified(UNIX_EPOCH).unwrap();
         store.touch(&regular);
         assert!(fs::metadata(&regular).unwrap().modified().unwrap() > UNIX_EPOCH);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A FIFO where the stats log belongs neither hangs a build logging a
+    /// hit nor `forge store status`.
+    #[cfg(unix)]
+    #[test]
+    fn a_fifo_at_the_stats_log_does_not_hang() {
+        use std::os::unix::ffi::OsStrExt as _;
+        use std::sync::mpsc;
+        let dir = test_dir("store-stats-fifo");
+        let store = Store::open(&dir.join("store")).unwrap();
+        let stats = store.root.join("stats.log");
+        let c = std::ffi::CString::new(stats.as_os_str().as_bytes()).unwrap();
+        // SAFETY: `c` is a valid NUL-terminated path.
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+        let (tx, rx) = mpsc::channel();
+        let worker = {
+            let root = dir.join("store");
+            std::thread::spawn(move || {
+                let store = Store::new(&root);
+                store.log_stat("hit", 1, 1, Method::Copy);
+                let status = store.status();
+                tx.send((status.hits, status.blobs)).unwrap();
+            })
+        };
+        let result = rx.recv_timeout(Duration::from_secs(10));
+        if let Err(mpsc::RecvTimeoutError::Timeout) = result {
+            // Hold both ends so whichever open is blocked returns, then fail.
+            let open = |read: bool| {
+                let mut options = fs::File::options();
+                options.read(read).write(!read);
+                std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, libc::O_NONBLOCK);
+                options.open(&stats).ok()
+            };
+            let (reader, writer) = (open(true), open(false));
+            let _ = rx.recv_timeout(Duration::from_secs(10));
+            drop((reader, writer));
+            panic!("a FIFO at stats.log hung");
+        }
+        worker.join().unwrap();
+        assert_eq!(result.unwrap(), (0, 0));
         fs::remove_dir_all(dir).unwrap();
     }
 
