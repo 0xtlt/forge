@@ -476,10 +476,14 @@ pub(crate) fn codegen_intrinsic_call<'tcx>(
             fx.bcx.fence(AtomicOrdering::SeqCst);
         }
         sym::atomic_load => {
+            let elem_ty = generic_args.type_at(0);
+            let layout = fx.layout_of(elem_ty);
+            let Some(ty) = atomic_ty(fx, intrinsic, layout, source_info) else {
+                finish(fx, target);
+                return Ok(());
+            };
             args!(fx, args => (ptr));
             let p = ptr.load_scalar(fx);
-            let layout = fx.layout_of(generic_args.type_at(0));
-            let ty = atomic_ty(fx, layout, source_info);
             let v = if ty == Type::I128 && outlined_atomics(fx) {
                 outlined_update(fx, p, |_, old| old)
             } else if ty == Type::I128 {
@@ -492,9 +496,14 @@ pub(crate) fn codegen_intrinsic_call<'tcx>(
             ret.write_cvalue(fx, CValue::by_val(v, layout));
         }
         sym::atomic_store => {
+            let elem_ty = generic_args.type_at(0);
+            let layout = fx.layout_of(elem_ty);
+            let Some(ty) = atomic_ty(fx, intrinsic, layout, source_info) else {
+                finish(fx, target);
+                return Ok(());
+            };
             args!(fx, args => (ptr, val));
             let p = ptr.load_scalar(fx);
-            let ty = atomic_ty(fx, val.layout(), source_info);
             let v = val.load_scalar(fx);
             if ty == Type::I128 && outlined_atomics(fx) {
                 outlined_update(fx, p, |_, _| v);
@@ -517,14 +526,19 @@ pub(crate) fn codegen_intrinsic_call<'tcx>(
         | sym::atomic_min
         | sym::atomic_umax
         | sym::atomic_umin => {
+            let elem_ty = generic_args.type_at(0);
+            let elem_layout = fx.layout_of(elem_ty);
+            let Some(ty) = atomic_ty(fx, intrinsic, elem_layout, source_info) else {
+                finish(fx, target);
+                return Ok(());
+            };
             args!(fx, args => (ptr, val));
             let p = ptr.load_scalar(fx);
             let layout = val.layout();
-            let ty = atomic_ty(fx, layout, source_info);
             let v = val.load_scalar(fx);
             if ty == Type::I128 {
                 let old = wide_atomic_rmw(fx, intrinsic, p, v);
-                ret.write_cvalue(fx, CValue::by_val(old, layout));
+                ret.write_cvalue(fx, CValue::by_val(old, elem_layout));
                 finish(fx, target);
                 return Ok(());
             }
@@ -542,12 +556,18 @@ pub(crate) fn codegen_intrinsic_call<'tcx>(
                 _ => AtomicRmwOp::Umin,
             };
             let old = fx.bcx.atomic_rmw(op, atomic_order(generic_args, generic_args.len() - 1), p, v);
-            ret.write_cvalue(fx, CValue::by_val(old, layout));
+            let _ = layout;
+            ret.write_cvalue(fx, CValue::by_val(old, elem_layout));
         }
         sym::atomic_cxchg | sym::atomic_cxchgweak => {
+            let elem_ty = generic_args.type_at(0);
+            let layout = fx.layout_of(elem_ty);
+            let Some(ty) = atomic_ty(fx, intrinsic, layout, source_info) else {
+                finish(fx, target);
+                return Ok(());
+            };
             args!(fx, args => (ptr, test_old, new));
             let p = ptr.load_scalar(fx);
-            let ty = atomic_ty(fx, new.layout(), source_info);
             let t = test_old.load_scalar(fx);
             let n = new.load_scalar(fx);
             let old = if ty == Type::I128 && outlined_atomics(fx) {
@@ -815,18 +835,41 @@ fn escape_and_reload<'tcx>(
 
 fn atomic_ty<'tcx>(
     fx: &mut FunctionCx<'_, '_, 'tcx>,
+    intrinsic: rustc_span::Symbol,
     layout: rustc_middle::ty::layout::TyAndLayout<'tcx>,
     source_info: mir::SourceInfo,
-) -> Type {
+) -> Option<Type> {
+    let valid_kind = match layout.ty.kind() {
+        ty::Int(_) | ty::Uint(_) => true,
+        ty::RawPtr(..) => matches!(layout.backend_repr, BackendRepr::Scalar(_)),
+        _ => false,
+    };
+    if !valid_kind {
+        emit_invalid_monomorphization(
+            fx,
+            source_info.span,
+            intrinsic,
+            format_args!("expected basic integer or pointer type, found `{}`", layout.ty),
+        );
+        return None;
+    }
     match layout.backend_repr {
         BackendRepr::Scalar(s) => {
             let t = fx.scalar_ty(s);
             if t.is_float() || t == Type::V128 {
                 fx.tcx.dcx().span_fatal(source_info.span, "float atomics are not supported by rustc_codegen_forge");
             }
-            t
+            Some(t)
         }
-        _ => fx.tcx.dcx().span_fatal(source_info.span, "unsupported atomic type"),
+        _ => {
+            emit_invalid_monomorphization(
+                fx,
+                source_info.span,
+                intrinsic,
+                format_args!("expected basic integer or pointer type, found `{}`", layout.ty),
+            );
+            None
+        }
     }
 }
 

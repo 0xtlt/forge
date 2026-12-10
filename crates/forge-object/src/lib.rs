@@ -60,6 +60,11 @@ pub struct ObjectOptions {
     /// read-only data on ELF lives in `.rodata` rather than `.data.rel.ro`,
     /// since no dynamic relocations are applied at load time.
     pub static_reloc: bool,
+    /// `-Zno-unique-section-names` (ELF): functions and data objects keep
+    /// one section each, but the sections take the plain names (`.text`,
+    /// `.rodata`, ...) rather than `.text.<name>`, which shrinks the section
+    /// name table. Cold functions go to `.text.unlikely.`, as with LLVM.
+    pub no_unique_section_names: bool,
 }
 
 /// Cleanup-only tables contain a byte header and ULEB128 fields. Keep the

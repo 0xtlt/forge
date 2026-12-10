@@ -367,7 +367,12 @@ fn try_one(f: &mut Function, cx: &PassCtx, us: &Users, incoming: &mut crate::uti
         }
         match *f.inst(i) {
             InstData::Unary { op: UnaryOp::NonNull, .. } | InstData::Binary { op: BinaryOp::Iadd, .. } => {}
-            InstData::Load { ty, addr, offset, .. } => {
+            InstData::Load { flags, ty, addr, offset, .. } => {
+                // A volatile access is observable however private the
+                // allocation is: promoting it would drop or reorder it.
+                if flags.contains(MemFlags::VOLATILE) {
+                    return false;
+                }
                 // A derived offset can be near i64::MAX: a sum that does not
                 // fit is outside every allocation, but must not wrap.
                 let Some(o) = off_of(f, addr).and_then(|o| o.checked_add(offset as i64)) else {
@@ -378,8 +383,10 @@ fn try_one(f: &mut Function, cx: &PassCtx, us: &Users, incoming: &mut crate::uti
                 }
                 read = true;
             }
-            InstData::Store { value, addr, offset, .. } => {
-                if in_set(f, value) {
+            InstData::Store { flags, value, addr, offset } => {
+                // Same for a volatile store, even one that is never read:
+                // the never-read case below removes the writes.
+                if flags.contains(MemFlags::VOLATILE) || in_set(f, value) {
                     return false;
                 }
                 let Some(o) = off_of(f, addr).and_then(|o| o.checked_add(offset as i64)) else {

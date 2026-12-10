@@ -153,9 +153,17 @@ impl Drop for Slot {
     }
 }
 
-/// How many files of a pool are kept open for one rustc's extra threads, at
-/// most: it inherits the descriptors.
-const KEPT_OPEN: usize = 64;
+fn is_fd_limit(err: &io::Error) -> bool {
+    #[cfg(unix)]
+    {
+        matches!(err.raw_os_error(), Some(libc::EMFILE | libc::ENFILE))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = err;
+        false
+    }
+}
 
 /// A set of `n` locks: the files `0..n` of a directory.
 #[derive(Clone, Debug)]
@@ -175,10 +183,24 @@ impl Pool {
         Ok(Handle::new(open(&self.dir.join(k.to_string()))?))
     }
 
-    /// The same files, kept open ([`KEPT_OPEN`] of them).
+    /// The same files, kept open so children can inherit their locks.
+    /// If opening hits the process open-file limit, degrades gracefully to the
+    /// slots already opened (leaving descriptor headroom for the broker FIFO
+    /// and child spawn).
     fn kept_open(&self) -> io::Result<Pool> {
-        let open: io::Result<_> = (0..self.n).rev().take(KEPT_OPEN).map(|k| self.handle(k)).collect();
-        Ok(Pool { open: Some(open?), ..self.clone() })
+        const HEADROOM: usize = 32;
+        let mut open = Vec::with_capacity(self.n);
+        for k in (0..self.n).rev() {
+            match self.handle(k) {
+                Ok(h) => open.push(h),
+                Err(e) if is_fd_limit(&e) && open.len() > HEADROOM => {
+                    open.truncate(open.len() - HEADROOM);
+                    break;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(Pool { open: Some(open.into()), ..self.clone() })
     }
 
     /// Does not wait.
@@ -2094,6 +2116,28 @@ mod tests {
         #[cfg(unix)]
         assert_eq!(scheduler.machine.holders(), [std::process::id()]);
         drop((_slot, build));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_pool_kept_open_uses_every_slot() {
+        let dir = crate::store::test_dir("scheduler-open-all");
+        fs::create_dir_all(dir.join("slots")).unwrap();
+        // More than the previous 64-file cap: every slot is pre-opened so
+        // children inherit all of them and try_acquire does not open per tick.
+        let n = 80;
+        let scheduler = Scheduler::new(&dir, n, None).kept_open().unwrap();
+        let open = scheduler.machine.open.as_ref().expect("kept_open populates open handles");
+        assert_eq!(open.len(), n, "kept_open only opened {} of {n} slots", open.len());
+        let held: Vec<_> = std::iter::from_fn(|| scheduler.try_acquire().unwrap()).collect();
+        assert_eq!(held.len(), n, "a kept-open pool stopped at {} of {n} slots", held.len());
+        for permit in &held {
+            assert!(
+                open.iter().any(|h| Arc::ptr_eq(h, &permit.machine.0)),
+                "acquired slot was opened outside Pool::open and would not be inherited",
+            );
+        }
+        drop(held);
         fs::remove_dir_all(dir).unwrap();
     }
 

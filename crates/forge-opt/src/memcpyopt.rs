@@ -239,7 +239,10 @@ fn forward(f: &mut Function, cx: &PassCtx, alias: &AliasInfo, ana: &Analyses) ->
                         facts.retain(|fa| !alias.call_may_touch(&fa.dst) && !alias.call_may_touch(&fa.src_loc));
                     }
                 }
-                ref d if d.writes_memory() => facts.clear(),
+                // A synchronizing atomic (an acquire load, a fence) may make
+                // the writes of another thread visible: what the copy holds need
+                // not be what its source reads after it.
+                ref d if d.writes_memory() || d.is_sync_barrier() => facts.clear(),
                 _ => {}
             }
             idx += 1;
@@ -284,7 +287,7 @@ fn source_kept(
                     alias.call_may_touch(src)
                 }
             }
-            ref d => d.writes_memory(),
+            ref d => d.writes_memory() || d.is_sync_barrier(),
         }
     };
     let ((ob, k), (b, mpos)) = (from, to);
@@ -1131,5 +1134,70 @@ block0(byte: i8, path: i64):
             assert!(before.result.is_ok());
             check_refines(&before, &run_outcome(&optimized, driver, &args, 1000)).unwrap();
         }
+    }
+
+    #[test]
+    fn forwarding_stops_at_a_sync_barrier() {
+        // Another thread may write `src` and release it to us: after the
+        // acquire load (or a fence), `src` can read a newer value than the
+        // copy made before it holds.
+        for barrier in ["a = atomic_load.i64 acquire v0", "a = atomic_load.i64 seqcst v0", "fence acquire"] {
+            let src = format!(r#"
+func @f(i64, i64) -> i64 export {{
+  ss0 = slot 8 align 8
+block0(v0: i64, v1: i64):
+  p = stack_addr ss0
+  eight = iconst.i64 8
+  memcpy p, v0, eight
+  {barrier}
+  v = load.i64 p
+  r = iadd v, v1
+  return r
+}}
+"#);
+            let mut m = parse_module(&src).unwrap();
+            verify_module(&m).unwrap();
+            let id = m.decls.func_by_name("f").unwrap();
+            let cx = PassCtx { decls: &m.decls, level: crate::OptLevel::O2, attrs: None };
+            crate::run_pass("memcpyopt", m.bodies[id.index()].as_mut().unwrap(), &cx);
+            let f = m.body(id).unwrap();
+            let slot = f.layout_insts().find_map(|(_, i)| matches!(f.inst(i), InstData::StackAddr { .. }).then_some(f.first_result(i))).unwrap();
+            let load = f.layout_insts().find_map(|(_, i)| matches!(f.inst(i), InstData::Load { .. }).then_some(i)).unwrap();
+            let InstData::Load { addr, .. } = *f.inst(load) else { unreachable!() };
+            assert_eq!(f.resolve(addr), slot, "{barrier}: the load reads the copy, not its source:\n{f}");
+        }
+    }
+
+    #[test]
+    fn in_place_build_stops_at_a_sync_barrier() {
+        // The copy into the slot cannot move past the acquire: the source may
+        // hold a value another thread released to us after it.
+        let src = r#"
+func @f(i64) -> i64 local {
+  ss0 = slot 8 align 8
+block0(src: i64):
+  p = stack_addr ss0
+  eight = iconst.i64 8
+  k = iconst.i64 1024
+  out = iadd src, k
+  memcpy p, src, eight
+  a = atomic_load.i64 acquire src
+  memcpy out, p, eight
+  v = load.i64 out
+  r = iadd v, a
+  return r
+}
+"#;
+        let mut m = parse_module(src).unwrap();
+        verify_module(&m).unwrap();
+        let id = m.decls.func_by_name("f").unwrap();
+        let cx = PassCtx { decls: &m.decls, level: crate::OptLevel::O2, attrs: None };
+        crate::run_pass("memcpyopt", m.bodies[id.index()].as_mut().unwrap(), &cx);
+        let f = m.body(id).unwrap();
+        let order: Vec<Inst> = f.layout_insts().map(|(_, i)| i).collect();
+        let copies: Vec<usize> = order.iter().enumerate().filter(|&(_, &i)| matches!(f.inst(i), InstData::MemOp { kind: MemOpKind::Copy, .. })).map(|(k, _)| k).collect();
+        let atomic = order.iter().position(|&i| matches!(f.inst(i), InstData::AtomicLoad { .. })).unwrap();
+        assert_eq!(copies.len(), 2, "the copy into the slot stays before the acquire:\n{f}");
+        assert!(copies[0] < atomic, "the copy into the slot stays before the acquire:\n{f}");
     }
 }
