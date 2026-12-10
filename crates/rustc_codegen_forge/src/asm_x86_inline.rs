@@ -99,7 +99,7 @@ fn run_assembler(triple: &str, text: &str) -> Result<Vec<u8>, &'static str> {
     let dir = TempDir::new()?;
     let src = dir.0.join("in.s");
     let out = dir.0.join("out.o");
-    std::fs::write(&src, text).map_err(|_| "cannot write temporary assembly file")?;
+    std::fs::write(&src, crate::driver::for_system_assembler(triple, text)).map_err(|_| "cannot write temporary assembly file")?;
     let ok = crate::driver::run_assembler(triple, &src, &out).map_err(|_| "no system assembler")?.status.success();
     let bytes = std::fs::read(&out);
     match bytes {
