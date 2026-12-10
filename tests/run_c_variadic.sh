@@ -11,6 +11,7 @@ PLUGIN=${PLUGIN:-$ROOT/target-plugin/release/librustc_codegen_forge.dylib}
 OUT=${OUT:-$ROOT/target-tests/c-variadic}
 TARGET=${TARGET:-x86_64-apple-darwin}
 OPTS=${OPTS:-0 1 2 3}
+RUSTC_BIN=${RUSTC_BIN:-$([ -x "$HOME/.cargo/bin/rustc" ] && echo "$HOME/.cargo/bin/rustc" || command -v rustc)}
 mkdir -p "$OUT"
 case "$TARGET" in
     *-apple-*) set -- -target "$TARGET" ;;
@@ -22,7 +23,7 @@ for opt in $OPTS; do
         set --
         [ "$backend" = llvm ] || set -- "-Zcodegen-backend=$PLUGIN"
         [ -z "${LINKER:-}" ] || set -- "$@" "-Clinker=$LINKER"
-        "$HOME/.cargo/bin/rustc" +$TOOLCHAIN --edition=2021 --target "$TARGET" -Copt-level="$opt" "$@" \
+        "$RUSTC_BIN" "+$TOOLCHAIN" --edition=2021 --target "$TARGET" -Copt-level="$opt" "$@" \
             -Clink-arg="$OUT/helper.o" "$ROOT/tests/interop/c_variadic.rs" -o "$OUT/$backend-$opt"
         ${RUNNER:-} "$OUT/$backend-$opt" > "$OUT/$backend-$opt.txt"
     done

@@ -78,13 +78,13 @@ fn c_variadic_definitions_match_llvm_and_c() {
             .env("OUT", &dir)
             .output()
             .unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
         assert!(
             out.status.success(),
             "{target}:\nstdout: {}\nstderr: {}",
             String::from_utf8_lossy(&out.stdout),
             String::from_utf8_lossy(&out.stderr)
         );
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 
