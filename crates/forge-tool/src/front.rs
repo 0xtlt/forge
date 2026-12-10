@@ -5160,40 +5160,71 @@ pub fn store_cmd(args: &[String]) -> i32 {
     0
 }
 
-/// `forge du [DIR]`: what a directory really costs on disk, given that
-/// cloned files share their blocks with the store.
-pub fn du_cmd(args: &[String]) -> i32 {
-    fn walk(dir: &Path, seen: &mut HashSet<(u64, u64)>, total: &mut (u64, u64, bool)) {
-        // Windows has no inode to tell hard links apart.
-        #[cfg(not(unix))]
-        let _ = &seen;
-        let Ok(rd) = fs::read_dir(dir) else { return };
-        for e in rd.flatten() {
-            let Ok(md) = fs::symlink_metadata(e.path()) else { continue };
-            if md.is_dir() {
-                walk(&e.path(), seen, total);
-            } else if md.is_file() {
-                #[cfg(unix)]
-                if !seen.insert((md.dev(), md.ino())) { continue; }
-                #[cfg(windows)]
-                let allocated = md.len();
-                #[cfg(unix)]
-                let allocated = md.blocks() * 512;
+/// One inode met by the `du` walk: the bytes the OS reports private to it,
+/// and how many of its links the walk has seen.
+#[cfg_attr(not(unix), allow(dead_code))]
+#[derive(Clone, Copy)]
+struct DuInode {
+    private: u64,
+    links_seen: u64,
+}
+
+/// Adds `dir`'s regular files to `total` (`allocated`, `exclusive`, and
+/// whether the filesystem cannot tell them apart). `private_size` only knows
+/// about blocks shared by clones (APFS reports the same private size for every
+/// hard link to an inode), so hard links are handled here: each inode is
+/// counted once, and its private blocks count as exclusive only once every
+/// one of its `nlink` links has been seen in the walk. A link left outside
+/// keeps them alive, so deleting the directory would free nothing.
+#[cfg(unix)]
+fn du_walk(dir: &Path, inodes: &mut HashMap<(u64, u64), DuInode>, total: &mut (u64, u64, bool)) {
+    let Ok(rd) = fs::read_dir(dir) else { return };
+    for e in rd.flatten() {
+        let Ok(md) = fs::symlink_metadata(e.path()) else { continue };
+        if md.is_dir() {
+            du_walk(&e.path(), inodes, total);
+        } else if md.is_file() {
+            let allocated = md.blocks() * 512;
+            let entry = inodes.entry((md.dev(), md.ino())).or_insert_with(|| {
                 total.0 += allocated;
-                match store::private_size(&e.path()) {
-                    Some(p) => total.1 += p.min(allocated),
+                let private = match store::private_size(&e.path()) {
+                    Some(p) => p.min(allocated),
                     None => {
-                        total.1 += allocated;
                         total.2 = true;
+                        allocated
                     }
-                }
+                };
+                DuInode { private, links_seen: 0 }
+            });
+            entry.links_seen += 1;
+            if entry.links_seen == md.nlink() {
+                total.1 += entry.private;
             }
         }
     }
+}
+
+/// Windows has no inode to tell hard links apart.
+#[cfg(not(unix))]
+fn du_walk(dir: &Path, _inodes: &mut HashMap<(u64, u64), DuInode>, total: &mut (u64, u64, bool)) {
+    let Ok(rd) = fs::read_dir(dir) else { return };
+    for e in rd.flatten() {
+        let Ok(md) = fs::symlink_metadata(e.path()) else { continue };
+        if md.is_dir() {
+            du_walk(&e.path(), _inodes, total);
+        } else if md.is_file() {
+            total.0 += md.len();
+        }
+    }
+}
+
+/// `forge du [DIR]`: what a directory really costs on disk, given that
+/// cloned files share their blocks with the store.
+pub fn du_cmd(args: &[String]) -> i32 {
     let dirs: Vec<PathBuf> = if args.is_empty() { vec![PathBuf::from("target")] } else { args.iter().map(PathBuf::from).collect() };
     for dir in dirs {
         let mut total = (0, 0, false);
-        walk(&dir, &mut HashSet::new(), &mut total);
+        du_walk(&dir, &mut HashMap::new(), &mut total);
         #[cfg(windows)]
         println!("{}: {} across files", dir.display(), human(total.0));
         #[cfg(unix)]
@@ -5937,6 +5968,47 @@ mod tests {
         fs::write(dir.join("Cargo.toml"), "[package]\n[workspace]\ndefault-members=['member']\n").unwrap();
         assert_eq!(selection("build"), None);
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// `du` counts one inode once, and calls its blocks exclusive only when
+    /// every link is inside the directory: a hard link kept elsewhere still
+    /// holds the blocks, so deleting the directory frees nothing.
+    #[cfg(unix)]
+    #[test]
+    fn du_counts_hard_links_once_and_only_exclusive_when_all_links_are_inside() {
+        let dir = store::test_dir("du-hardlinks");
+        let walk = |root: &Path| {
+            let mut total = (0, 0, false);
+            du_walk(root, &mut HashMap::new(), &mut total);
+            total
+        };
+        let allocated = |path: &Path| fs::symlink_metadata(path).unwrap().blocks() * 512;
+        let write = |path: &Path, byte: u8| fs::write(path, vec![byte; 256 * 1024]).unwrap();
+
+        // All links inside: one inode, counted once, all of it exclusive.
+        let inside = dir.join("inside");
+        fs::create_dir(&inside).unwrap();
+        write(&inside.join("a"), 11);
+        fs::hard_link(inside.join("a"), inside.join("b")).unwrap();
+        let blocks = allocated(&inside.join("a"));
+        let (total, exclusive, _) = walk(&inside);
+        assert_eq!((total, exclusive), (blocks, blocks));
+
+        // One link left outside: the blocks survive the directory, so shared.
+        let outside = dir.join("outside");
+        fs::create_dir(&outside).unwrap();
+        write(&outside.join("a"), 12);
+        let blocks = allocated(&outside.join("a"));
+        fs::hard_link(outside.join("a"), dir.join("kept")).unwrap();
+        let (total, exclusive, _) = walk(&outside);
+        assert_eq!((total, exclusive), (blocks, 0));
+
+        // Both links inside the same walk: exclusive again.
+        fs::remove_file(dir.join("kept")).unwrap();
+        fs::hard_link(outside.join("a"), outside.join("b")).unwrap();
+        let (total, exclusive, _) = walk(&outside);
+        assert_eq!((total, exclusive), (blocks, blocks));
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
