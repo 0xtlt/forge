@@ -417,15 +417,22 @@ impl<'a> Invocation<'a> {
         };
         let mut input = None;
         let mut incremental = false;
+        // getopts: `--` ends the options, every argument after it is a free one.
+        let mut positional_only = false;
         while let Some(a) = args.next() {
             if a.starts_with('@') || a == "-" {
                 return None;
             }
-            if !a.starts_with('-') {
+            if positional_only || !a.starts_with('-') {
                 if input.replace(a).is_some() {
                     return None;
                 }
                 inv.hashed.push(("input", a));
+                continue;
+            }
+            if a == "--" {
+                // Not an option and nothing rustc reads: it is not in the key.
+                positional_only = true;
                 continue;
             }
             let (flag, value) = if a.starts_with("--") {
@@ -2931,7 +2938,13 @@ const CARGO_LINTS: &str = "clippy::cargo lints read the whole workspace";
 
 fn command(compiler: &[String], args: &[String], extra: &[String], sdkroot: Option<&str>, bootstrap: bool) -> Command {
     let mut cmd = Command::new(&compiler[0]);
-    cmd.args(&compiler[1..]).args(args).args(extra);
+    cmd.args(&compiler[1..]);
+    // After `--` rustc reads only file names: what we add goes before it.
+    if let Some(end) = args.iter().position(|arg| arg == "--") {
+        cmd.args(&args[..end]).args(extra).args(&args[end..]);
+    } else {
+        cmd.args(args).args(extra);
+    }
     if bootstrap {
         debug_assert!(extra.iter().any(|a| a.starts_with("-Zcodegen-backend=")));
         cmd.env("RUSTC_BOOTSTRAP", "1");
@@ -5688,6 +5701,11 @@ pub fn run(args: &[String]) -> i32 {
     } else {
         rargs
     };
+    // A terminator inside a response file: what we add would land after it,
+    // where rustc reads only file names. Run rustc as it is.
+    if !std::ptr::eq(expanded, rargs) && expanded.iter().any(|a| a == "--") {
+        return exec_plain(compiler, rargs, &[], None, false);
+    }
     let Some(mut inv) = Invocation::parse(expanded.iter().map(String::as_str)) else {
         return exec_plain(compiler, rargs, &[], None, false);
     };
@@ -10025,6 +10043,48 @@ mod tests {
         ("--jobs-backend", "2"),
         ("--jobs-linker", "2"),
     ];
+
+    /// The rustc options that take no value (`rustc_optgroups` kinds `Flag`
+    /// and `FlagMulti` at the pinned commit), both spellings.
+    const RUSTC_FLAGS: &[&str] = &["-h", "--help", "-g", "-O", "--test", "-V", "--version", "-v", "--verbose"];
+
+    #[test]
+    fn the_terminator_makes_the_rest_file_names_like_rustc() {
+        let f = Fixture::new("terminator");
+        let input = "/reg/foo-1.2.3/src/lib.rs";
+        let without_input = f.cmdline().replace(input, "");
+        // getopts: after `--` every argument is free, so an option's spelling is
+        // a file name, and no option reads the value that follows it.
+        let spellings = RUSTC_OPTIONS_WITH_VALUE.iter().map(|&(flag, _)| flag).chain(RUSTC_FLAGS.iter().copied());
+        for flag in spellings {
+            let cmd = format!("{without_input} -- {flag}");
+            let inv = parse_invocation(&cmd).unwrap_or_else(|| panic!("`{flag}` after `--` is a file name"));
+            assert_eq!(inv.hashed.last(), Some(&("input", flag)), "`{flag}` after `--` is a file name");
+        }
+        for &(flag, value) in RUSTC_OPTIONS_WITH_VALUE {
+            assert!(parse_invocation(&format!("{without_input} -- {flag} {value}")).is_none(), "`{flag}` reads no value after `--`");
+        }
+        // An option after `--` is not read; without it, the same words are.
+        assert!(parse_invocation(&format!("{without_input} {input} -- -C opt-level=3")).is_none());
+        assert!(parse_invocation(&format!("{without_input} {input} -C opt-level=3")).is_some());
+        // The terminator is nothing rustc reads, so it is not in the key.
+        let cmd = f.cmdline();
+        let plain = parse_invocation(&cmd).unwrap();
+        let ended_cmd = format!("{cmd} --");
+        let ended = parse_invocation(&ended_cmd).unwrap();
+        assert_eq!(plain.hashed, ended.hashed);
+    }
+
+    #[test]
+    fn flags_added_to_a_terminated_command_line_go_before_the_terminator() {
+        let compiler = [String::from("rustc")];
+        let extra = ["-Zcodegen-backend=/plugin.dylib".to_string()];
+        let ran = |args: &[String]| -> Vec<String> {
+            command(&compiler, args, &extra, None, false).get_args().map(|a| a.to_string_lossy().into_owned()).collect()
+        };
+        assert_eq!(ran(&args("a.rs")), ["a.rs", "-Zcodegen-backend=/plugin.dylib"]);
+        assert_eq!(ran(&args("a.rs -- b.rs")), ["a.rs", "-Zcodegen-backend=/plugin.dylib", "--", "b.rs"]);
+    }
 
     #[test]
     fn every_rustc_option_with_a_separate_value_is_read_as_its_option() {
