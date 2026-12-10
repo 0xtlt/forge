@@ -10,12 +10,58 @@
 use std::io;
 use std::process::{Child, Command, ExitStatus};
 use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(unix)]
+use std::sync::atomic::AtomicI32;
 use std::time::Duration;
 #[cfg(unix)]
 use std::time::Instant;
 
 static INTERRUPTED: AtomicBool = AtomicBool::new(false);
 static BUSY: AtomicBool = AtomicBool::new(false);
+
+/// How many process groups may run at once (one per parallel
+/// `forge test --fast` job), kept for a second interrupt to end.
+#[cfg(unix)]
+const RUNNING_GROUPS: usize = 128;
+
+/// The process groups running now, by leader id (0: free). A slot is taken
+/// when a group starts and freed just before its leader is reaped, while
+/// the id is still the group's.
+#[cfg(unix)]
+static RUNNING: [AtomicI32; RUNNING_GROUPS] = [const { AtomicI32::new(0) }; RUNNING_GROUPS];
+
+/// Notes that the group `pid` leads runs, for [`end_groups`].
+#[cfg(unix)]
+fn keep_group(pid: i32) {
+    for slot in &RUNNING {
+        if slot.compare_exchange(0, pid, Ordering::SeqCst, Ordering::SeqCst).is_ok() {
+            return;
+        }
+    }
+}
+
+/// The group `pid` led is about to be reaped: nothing signals it again.
+#[cfg(unix)]
+fn release_group(pid: i32) {
+    for slot in &RUNNING {
+        let _ = slot.compare_exchange(pid, 0, Ordering::SeqCst, Ordering::SeqCst);
+    }
+}
+
+/// Ends every running group with SIGKILL. For a second interrupt, which
+/// ends this process: nothing else would stop them afterwards.
+#[cfg(unix)]
+fn end_groups() {
+    for slot in &RUNNING {
+        let pid = slot.load(Ordering::SeqCst);
+        // (Not init's group, which is every process's.)
+        if pid > 1 {
+            // SAFETY: a group of one of our children, which is not reaped
+            // while its id is in `RUNNING`.
+            unsafe { libc::kill(-pid, libc::SIGKILL) };
+        }
+    }
+}
 
 /// Makes `cmd` the leader of a new process group (Unix).
 fn own_group(cmd: &mut Command) {
@@ -27,18 +73,26 @@ fn own_group(cmd: &mut Command) {
 
 /// From now on SIGINT and SIGTERM only raise [`interrupted`] while
 /// [`set_busy`] is on, so that the caller stops its children first. They
-/// end the process as usual otherwise, and the second one always does.
+/// end the process as usual otherwise, and the second one always does:
+/// it ends what still runs (see [`end_groups`]) before it.
 pub fn catch_interrupts() {
     #[cfg(unix)]
     {
         extern "C" fn on_signal(signal: libc::c_int) {
-            if !BUSY.load(Ordering::SeqCst) || INTERRUPTED.swap(true, Ordering::SeqCst) {
+            if !BUSY.load(Ordering::SeqCst) {
                 // SAFETY: `_exit` is async-signal-safe.
+                unsafe { libc::_exit(128 + signal) };
+            }
+            if INTERRUPTED.swap(true, Ordering::SeqCst) {
+                // The second one: the caller was told to stop the children,
+                // and gets no more time. End them here, then the process.
+                end_groups();
+                // SAFETY: `kill` and `_exit` are async-signal-safe.
                 unsafe { libc::_exit(128 + signal) };
             }
         }
         let handler = on_signal as extern "C" fn(libc::c_int) as libc::sighandler_t;
-        // SAFETY: the handler only touches atomics and calls `_exit`.
+        // SAFETY: the handler only touches atomics and calls `kill` and `_exit`.
         unsafe {
             libc::signal(libc::SIGINT, handler);
             libc::signal(libc::SIGTERM, handler);
@@ -113,7 +167,12 @@ impl Group {
     /// Starts `cmd` as the leader of a new process group.
     pub fn spawn(cmd: &mut Command) -> io::Result<Group> {
         own_group(cmd);
-        Ok(Group { child: cmd.spawn()?, status: None })
+        let child = cmd.spawn()?;
+        #[cfg(unix)]
+        if let Ok(pid) = i32::try_from(child.id()) {
+            keep_group(pid);
+        }
+        Ok(Group { child, status: None })
     }
 
     /// Whether the leader ended. It stays a zombie until [`Group::stop`],
@@ -208,6 +267,12 @@ impl Group {
         {
             let _ = grace;
             let _ = self.child.kill();
+        }
+        // From here on nothing signals it: once the leader is reaped, the
+        // id may be another group's (see `Group`).
+        #[cfg(unix)]
+        if let Ok(pid) = i32::try_from(self.child.id()) {
+            release_group(pid);
         }
         let status = self.child.wait()?;
         self.status = Some(status);

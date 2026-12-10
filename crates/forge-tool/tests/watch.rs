@@ -253,6 +253,23 @@ fn a_change_restarts_and_an_interrupt_stops() {
     wait_for("the second run to be gone", || !alive(pids[2]) && !alive(pids[3]));
 }
 
+/// A second interrupt ends the run at once: the first one only asked the
+/// command to stop, and one that ignores SIGTERM would outlive it.
+#[test]
+fn a_second_interrupt_ends_the_command() {
+    let project = Project::new("second");
+    // (The command and what it started ignore SIGTERM.)
+    let watch = project.watch(&["-i", "/log", "-s", "trap '' TERM; echo $$ >> log; sleep 300 & echo $! >> log; wait"]);
+    wait_for("the first run", || project.log().lines().count() == 2);
+    let pids: Vec<String> = project.log().lines().map(str::to_owned).collect();
+    watch.signal("-INT");
+    std::thread::sleep(Duration::from_millis(300));
+    watch.signal("-INT");
+    let (code, _, stderr) = watch.finish();
+    assert_eq!(code, Some(130), "{stderr}");
+    wait_for("the command to be gone", || pids.iter().all(|pid| !alive(pid)));
+}
+
 /// What a command writes while it is being stopped is part of the same
 /// restart: the next run starts once, on the tree as it is then.
 #[test]
