@@ -396,6 +396,53 @@ fn windows(host: &str, enabled: bool) -> Option<Check> {
     })
 }
 
+/// The wasm32 targets whose standard library the toolchain in `sysroot`
+/// has (`rustup target add`), by name.
+fn wasm_stds(sysroot: &Path) -> Vec<String> {
+    let rustlib = sysroot.join("lib/rustlib");
+    let mut found: Vec<String> = std::fs::read_dir(&rustlib)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|entry| entry.file_name().into_string().ok())
+        .filter(|target| wrapper::is_wasm32(target) && rustlib.join(target).join("lib").is_dir())
+        .collect();
+    found.sort();
+    found
+}
+
+/// WASI 0.2 (`wasm32-wasip2`): its standard library is installed apart
+/// from the other wasm32 targets', and what it links is a component, which
+/// Node's WASI (the runner of `wasm32-wasip1` modules) refuses. `stds` are
+/// the wasm32 standard libraries of the toolchain rustup names `toolchain`.
+/// Not reported when nothing shows that WebAssembly is built here: no
+/// wasm32 standard library and no `wasmtime`.
+fn wasip2(toolchain: Option<&str>, stds: &[String], wasmtime: Option<&Path>) -> Option<Check> {
+    const WHAT: &str = "wasip2";
+    const TARGET: &str = "wasm32-wasip2";
+    let installed = stds.iter().any(|target| target == TARGET);
+    Some(match (installed, wasmtime) {
+        (true, Some(wasmtime)) => Check::new(Level::Pass, WHAT, format!("{TARGET} standard library installed; {} runs its components", wasmtime.display())),
+        (true, None) => Check::new(
+            Level::Warn,
+            WHAT,
+            format!("{TARGET} standard library installed, but no `wasmtime` on PATH: its components are built and cannot be run here (Node's WASI only runs wasm32-wasip1 modules)"),
+        )
+        .fix("install wasmtime (https://wasmtime.dev), or set `target.wasm32-wasip2.runner` in a cargo config"),
+        (false, None) if stds.is_empty() => return None,
+        (false, _) => {
+            let seen = match (stds.is_empty(), wasmtime) {
+                (false, _) => format!("the toolchain has {}", stds.join(", ")),
+                (true, Some(wasmtime)) => format!("`wasmtime` is {}", wasmtime.display()),
+                (true, None) => unreachable!("handled above"),
+            };
+            let toolchain = toolchain.map(|name| format!(" --toolchain {name}")).unwrap_or_default();
+            Check::new(Level::Pass, WHAT, format!("no {TARGET} standard library ({seen}): `--target {TARGET}` does not build until it is installed"))
+                .fix(format!("rustup target add{toolchain} {TARGET}"))
+        }
+    })
+}
+
 /// `forge doctor`. Exits with 1 if the installation is broken.
 pub fn run(args: &[String]) -> i32 {
     if let [help] = args
@@ -430,6 +477,9 @@ pub fn run(args: &[String]) -> i32 {
     checks.push(plugin(&tc, found.as_deref(), marker.as_ref(), &others));
     checks.extend(windows(HOST_TARGET, wrapper::supported_target(HOST_TARGET)));
     checks.extend(linux_linker(HOST_TARGET, on_path("cc").as_deref()));
+    if let Ok(tc) = &tc {
+        checks.extend(wasip2(tc.name().as_deref(), &wasm_stds(tc.sysroot()), on_path("wasmtime").as_deref()));
+    }
     checks.extend(ccache());
     let cwd = std::env::current_dir().unwrap_or_default();
     let resolved = Store::resolve_root(&cwd);
@@ -508,6 +558,62 @@ mod tests {
             assert!(check.to_string().contains("aarch64-unknown-linux-gnu"), "{check}");
             assert!(linux_linker(other, None).is_none());
         }
+    }
+
+    #[test]
+    fn wasip2_reports_a_missing_standard_library_and_a_missing_wasmtime() {
+        let stds = |names: &[&str]| names.iter().map(|name| name.to_string()).collect::<Vec<_>>();
+        let wasmtime = Path::new("/usr/local/bin/wasmtime");
+        // Nothing of WebAssembly here: not a line.
+        assert!(wasip2(Some("nightly-2026-11-13"), &[], None).is_none());
+        assert!(wasip2(None, &[], None).is_none());
+
+        // Installed, with something to run its components.
+        let ready = wasip2(Some("nightly-2026-11-13"), &stds(&["wasm32-unknown-unknown", "wasm32-wasip1", "wasm32-wasip2"]), Some(wasmtime)).unwrap();
+        assert_eq!(ready.level, Level::Pass);
+        assert_eq!(ready.to_string(), "wasip2     wasm32-wasip2 standard library installed; /usr/local/bin/wasmtime runs its components");
+
+        // Installed, nothing to run them.
+        let no_runner = wasip2(Some("nightly-2026-11-13"), &stds(&["wasm32-wasip2"]), None).unwrap();
+        assert_eq!(no_runner.level, Level::Warn);
+        let text = no_runner.to_string();
+        assert!(text.starts_with("wasip2     wasm32-wasip2 standard library installed, but no `wasmtime` on PATH"), "{text}");
+        assert!(text.ends_with("\n           install wasmtime (https://wasmtime.dev), or set `target.wasm32-wasip2.runner` in a cargo config"), "{text}");
+
+        // Not installed where the other wasm32 targets are, or where
+        // `wasmtime` is: how to install it, and not a warning.
+        let other_stds = wasip2(Some("nightly-2026-11-13"), &stds(&["wasm32-unknown-unknown", "wasm32-wasip1"]), None).unwrap();
+        assert_eq!(other_stds.level, Level::Pass);
+        assert_eq!(
+            other_stds.to_string(),
+            "wasip2     no wasm32-wasip2 standard library (the toolchain has wasm32-unknown-unknown, wasm32-wasip1): `--target wasm32-wasip2` does not build until it is installed\n           \
+             rustup target add --toolchain nightly-2026-11-13 wasm32-wasip2"
+        );
+        let only_wasmtime = wasip2(None, &[], Some(wasmtime)).unwrap();
+        assert_eq!(only_wasmtime.level, Level::Pass);
+        assert_eq!(
+            only_wasmtime.to_string(),
+            "wasip2     no wasm32-wasip2 standard library (`wasmtime` is /usr/local/bin/wasmtime): `--target wasm32-wasip2` does not build until it is installed\n           \
+             rustup target add wasm32-wasip2"
+        );
+        // WASI 0.3 is another target.
+        let p3 = wasip2(None, &stds(&["wasm32-wasip3"]), Some(wasmtime)).unwrap();
+        assert!(p3.to_string().contains("no wasm32-wasip2 standard library (the toolchain has wasm32-wasip3)"), "{p3}");
+    }
+
+    #[test]
+    fn the_wasm32_standard_libraries_of_a_toolchain_are_listed() {
+        let dir = store::test_dir("doctor-wasm-stds");
+        assert!(wasm_stds(&dir).is_empty());
+        let rustlib = dir.join("lib/rustlib");
+        for target in ["wasm32-wasip2", "wasm32-unknown-unknown", "aarch64-apple-darwin", "wasm64-unknown-unknown"] {
+            fs::create_dir_all(rustlib.join(target).join("lib")).unwrap();
+        }
+        // A directory rustup left without a library, and a file.
+        fs::create_dir_all(rustlib.join("wasm32-wasip1")).unwrap();
+        fs::write(rustlib.join("wasm32-wasip3"), "").unwrap();
+        assert_eq!(wasm_stds(&dir), ["wasm32-unknown-unknown", "wasm32-wasip2"]);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -1,5 +1,6 @@
 //! Sections and symbols of ELF (32/64-bit), Mach-O (64-bit), PE/COFF and
-//! WebAssembly files, read directly: what `forge size` measures.
+//! WebAssembly files (modules, and the components of `wasm32-wasip2`), read
+//! directly: what `forge size` measures.
 
 use std::borrow::Cow;
 
@@ -44,7 +45,8 @@ pub struct Symbol {
 
 #[derive(Debug, Clone)]
 pub struct Binary {
-    /// `ELF 64-bit`, `Mach-O 64-bit`, `PE32+`, `COFF`, `WebAssembly`...
+    /// `ELF 64-bit`, `Mach-O 64-bit`, `PE32+`, `COFF`, `WebAssembly`,
+    /// `WebAssembly component`...
     pub format: String,
     pub arch: String,
     pub file_size: u64,
@@ -58,7 +60,7 @@ pub fn parse(data: &[u8]) -> Result<Binary, String> {
     let mut bin = if data.starts_with(b"\x7fELF") {
         elf(data)
     } else if data.starts_with(b"\0asm") {
-        wasm(data)
+        if wasm_layer(data) == Some(0) { wasm(data) } else { wasm_component(data) }
     } else if data.starts_with(b"MZ") {
         pe(data)
     } else if data.len() >= 4 && matches!(u32::from_le_bytes(data[..4].try_into().unwrap()), 0xfeed_facf | 0xfeed_face) {
@@ -664,7 +666,144 @@ fn wasm_section_name(id: u8) -> &'static str {
     }
 }
 
+/// The layer of a WebAssembly binary, the last two bytes of its header:
+/// `0` for a core module, `1` for a component. `None` without a whole
+/// header.
+fn wasm_layer(data: &[u8]) -> Option<u16> {
+    data.get(6..8).map(|layer| u16::from_le_bytes([layer[0], layer[1]]))
+}
+
+/// The header of a core module: version 1, layer 0.
+const WASM_MODULE_HEADER: &[u8; 8] = b"\0asm\x01\0\0\0";
+/// The header of a component: version 0x0d, layer 1 (`wasm-component-ld`,
+/// the linker of `wasm32-wasip2`).
+const WASM_COMPONENT_HEADER: &[u8; 8] = b"\0asm\x0d\0\x01\0";
+/// How many components may be nested in one another.
+const WASM_COMPONENT_DEPTH: u32 = 64;
+
+fn wasm_component_section_name(id: u8) -> Option<&'static str> {
+    Some(match id {
+        2 => "core instance",
+        3 => "core type",
+        5 => "instance",
+        6 => "alias",
+        7 => "type",
+        8 => "canon",
+        9 => "start",
+        10 => "import",
+        11 => "export",
+        12 => "value",
+        _ => return None,
+    })
+}
+
+/// What a component holds: its own sections and the ones of the core
+/// modules in it, each name once with the sizes added up, and the symbols
+/// of every module.
+#[derive(Default)]
+struct WasmComponent {
+    sections: Vec<Section>,
+    by_name: std::collections::HashMap<String, usize>,
+    symbols: Vec<Symbol>,
+    modules: u64,
+    /// The modules whose functions have no name.
+    unnamed: u64,
+}
+
+impl WasmComponent {
+    /// Adds `size` bytes to the section `name`; its index.
+    fn add(&mut self, name: String, kind: SectionKind, size: u64) -> usize {
+        let index = *self.by_name.entry(name).or_insert_with_key(|name| {
+            self.sections.push(Section { name: name.clone(), size: 0, kind });
+            self.sections.len() - 1
+        });
+        self.sections[index].size = self.sections[index].size.saturating_add(size);
+        index
+    }
+
+    /// The sections of the component `data` (its header was checked), and
+    /// of what is nested in it. Every byte after the header is counted
+    /// once: a core module as its own sections plus `core module header`
+    /// (the component section's id and length, and the module's header), a
+    /// nested component likewise.
+    fn read(&mut self, data: &[u8], depth: u32) -> Result<(), String> {
+        let mut p = Leb { d: data, pos: 8 };
+        while p.pos < data.len() {
+            let start = p.pos;
+            let id = p.u8()?;
+            let len = p.uleb()?;
+            let payload = p.bytes(len)?;
+            let total = (p.pos - start) as u64;
+            // What wraps a nested module or component: all but its sections.
+            let wrapper = total - (payload.len() as u64).saturating_sub(8);
+            match id {
+                0 => {
+                    let n = Leb { d: payload, pos: 0 }.name()?;
+                    let kind = if n == "component-name" { SectionKind::Debug } else { SectionKind::Other };
+                    self.add(format!("component custom {n}"), kind, total);
+                }
+                1 => {
+                    let k = self.modules;
+                    self.modules += 1;
+                    if !payload.starts_with(WASM_MODULE_HEADER) {
+                        return Err(format!("wasm: core module {k} of the component has no module header"));
+                    }
+                    let module = wasm_module(payload, &format!("module[{k}].")).map_err(|e| format!("{e} (core module {k} of the component)"))?;
+                    self.unnamed += module.note.is_some() as u64;
+                    self.add("core module header".into(), SectionKind::Other, wrapper);
+                    let sections: Vec<usize> = module.sections.into_iter().map(|s| self.add(s.name, s.kind, s.size)).collect();
+                    self.symbols.extend(module.symbols.into_iter().map(|s| Symbol { section: sections[s.section], ..s }));
+                }
+                4 => {
+                    if !payload.starts_with(WASM_COMPONENT_HEADER) {
+                        return Err("wasm: a nested component has no component header".into());
+                    }
+                    if depth >= WASM_COMPONENT_DEPTH {
+                        return Err(format!("wasm: more than {WASM_COMPONENT_DEPTH} components nested in one another"));
+                    }
+                    self.add("component header".into(), SectionKind::Other, wrapper);
+                    self.read(payload, depth + 1)?;
+                }
+                _ => {
+                    let name = wasm_component_section_name(id).map_or_else(|| format!("component section {id}"), |name| format!("component {name}"));
+                    self.add(name, SectionKind::Other, total);
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// A WebAssembly component (`wasm32-wasip2`): sections of its own (types,
+/// imports, exports, canonical functions...) around core modules, the
+/// program and the adapters the linker adds, and nested components. The
+/// code is in the core modules: each is read as a module of its own
+/// ([`wasm_module`]).
+fn wasm_component(data: &[u8]) -> Result<Binary, String> {
+    if data.len() < 8 {
+        return Err("wasm: truncated header".into());
+    }
+    if !data.starts_with(WASM_COMPONENT_HEADER) {
+        let (version, layer) = (u16::from_le_bytes([data[4], data[5]]), u16::from_le_bytes([data[6], data[7]]));
+        return Err(format!("wasm: unsupported version {version:#x} of layer {layer} (a component is version 0xd of layer 1)"));
+    }
+    let mut c = WasmComponent::default();
+    c.read(data, 0)?;
+    let note = if c.modules == 0 {
+        Some("no core module in the component".to_string())
+    } else {
+        (c.unnamed > 0).then(|| format!("no `name` section in {} of {} core modules: their functions are numbered", c.unnamed, c.modules))
+    };
+    Ok(Binary { format: "WebAssembly component".into(), arch: "wasm32".into(), file_size: 0, sections: c.sections, symbols: c.symbols, note })
+}
+
 fn wasm(data: &[u8]) -> Result<Binary, String> {
+    wasm_module(data, "")
+}
+
+/// A core module. `unnamed` starts the name of a function that has none
+/// (`func[3]`): the module it is in, for the modules of a component.
+fn wasm_module(data: &[u8], unnamed: &str) -> Result<Binary, String> {
     if data.len() < 8 {
         return Err("wasm: truncated header".into());
     }
@@ -767,7 +906,7 @@ fn wasm(data: &[u8]) -> Result<Binary, String> {
     if let Some(code) = code_section {
         for (i, size) in bodies.iter().enumerate() {
             let idx = imported_funcs + i as u64;
-            let name = names.get(&idx).or_else(|| export_names.get(&idx)).cloned().unwrap_or_else(|| format!("func[{idx}]"));
+            let name = names.get(&idx).or_else(|| export_names.get(&idx)).cloned().unwrap_or_else(|| format!("{unnamed}func[{idx}]"));
             symbols.push(Symbol { name, size: *size, section: code });
         }
     }

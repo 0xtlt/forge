@@ -20,6 +20,7 @@ rustup target add --toolchain nightly-2026-11-13 <triple>
 | `x86_64-unknown-linux-gnu` | `linux-x64-gnu` | Native on Linux. From a Mac, a Linux linker (see below) |
 | `wasm32-unknown-unknown` | `wasm`, `wasm32` | `panic = "abort"` (see [WebAssembly](#webassembly)) |
 | `wasm32-wasip1` | `wasi`, `wasip1` | `panic = "abort"` |
+| `wasm32-wasip2` | `wasip2` | `panic = "abort"`. The output is a component (see [WASI 0.2 components](#wasi-02-components)) |
 | `aarch64-linux-android` | — | Android NDK, API level 29 or later |
 | `aarch64-apple-ios` / `aarch64-apple-ios-sim` | — | Xcode's iOS SDK |
 | `aarch64-apple-ios-macabi` | — | Xcode's macOS SDK (Mac Catalyst) |
@@ -27,7 +28,7 @@ rustup target add --toolchain nightly-2026-11-13 <triple>
 | `aarch64-apple-watchos` / `aarch64-apple-watchos-sim` | — | Xcode's watchOS SDK. The device target needs watchOS 26 or later |
 | `aarch64-apple-visionos` / `aarch64-apple-visionos-sim` | — | Xcode's visionOS SDK |
 
-That is 18 targets. Two more are **experimental** and need `FORGE_EXPERIMENTAL_WINDOWS=1`:
+That is 19 targets. Two more are **experimental** and need `FORGE_EXPERIMENTAL_WINDOWS=1`:
 
 | Target | Short name | What else you need |
 |---|---|---|
@@ -82,6 +83,22 @@ rustup target add --toolchain nightly-2026-11-13 wasm32-unknown-unknown wasm32-w
 forge build --release --target wasm32-wasip1
 forge dist --targets wasm,wasi
 ```
+
+### WASI 0.2 components
+
+`wasm32-wasip2` builds a WebAssembly **component** (WASI 0.2), not a core module:
+
+```sh
+rustup target add --toolchain nightly-2026-11-13 wasm32-wasip2
+forge build --release --target wasm32-wasip2
+wasmtime run target/wasm32-wasip2/release/app.wasm
+```
+
+- **Linker.** The toolchain's own `wasm-component-ld` links the objects with `wasm-ld` and wraps the module into the component. Nothing to install, and `forge` adds no linker flag.
+- **Running.** A component needs a runtime with the component model, such as [`wasmtime`](https://wasmtime.dev). Node's WASI only runs `wasm32-wasip1` modules. `forge doctor` reports a missing standard library and a missing `wasmtime`.
+- **Static links only.** The target is `relocation-model=pic` by default and still links statically, which is what Forge's objects are for. A unit whose link arguments ask for a position-independent link (`-shared`, `--pie` or `--experimental-pic` in `-C link-arg`) is compiled with LLVM. `--no-llvm-fallback` fails the build instead and names the argument.
+- **Size.** `forge size` reads a component as the core modules in it. The post-link shrinking of `wasm32-wasip1` and `wasm32-unknown-unknown` modules is not applied to a component.
+- `tests/run_wasip2.sh` builds the `wasm32-wasip1` test programs as components with LLVM and with Forge and compares their output under `wasmtime`.
 
 The `forge-wasm` crate compiles Forge IR directly into relocatable WebAssembly objects (Linking Convention v2), which `wasm-ld` / `rust-lld -flavor wasm` link. Limitations:
 
