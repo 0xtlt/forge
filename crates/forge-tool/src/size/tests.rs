@@ -436,6 +436,19 @@ fn filters_and_sizes() {
     assert_eq!(built_executables(msgs), [("app".to_string(), PathBuf::from("/t/debug/app"))]);
 }
 
+/// A size that rounds to a full unit is shown as the next unit, never as
+/// its "1024.0": 1048575 bytes is 1023.999 KiB, which rounds to "1024.0".
+#[test]
+fn a_size_rounding_to_a_full_unit_steps_into_the_next() {
+    assert_eq!(human(1023), "1023 B");
+    assert_eq!(human(1024), "1.0 KiB");
+    assert_eq!(human(1024 * 1024 - 1024), "1023.0 KiB");
+    assert_eq!(human(1024 * 1024 - 1), "1.0 MiB");
+    assert_eq!(human(1024 * 1024), "1.0 MiB");
+    assert_eq!(human(1024 * 1024 * 1024 - 1), "1.0 GiB");
+    assert_eq!(signed_human(-(1024 * 1024 - 1)), "-1.0 MiB");
+}
+
 /// An active data segment whose offset is `i32.const 11`: the immediate
 /// is the byte 0x0b, as `end` is. Only the section's size and its number of
 /// segments are read.

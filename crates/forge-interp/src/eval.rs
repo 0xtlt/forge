@@ -104,6 +104,24 @@ fn f32_of(bits: u128) -> f32 {
 fn f64_of(bits: u128) -> f64 {
     f64::from_bits(bits as u64)
 }
+
+/// True if `bits` is a NaN of the float type `ty`.
+fn is_nan(ty: Type, bits: u128) -> bool {
+    match ty {
+        Type::F16 => f16_of(bits).is_nan(),
+        Type::F32 => f32_of(bits).is_nan(),
+        _ => f64_of(bits).is_nan(),
+    }
+}
+
+/// The NaN `bits` quieted: the quiet bit set, sign and payload kept.
+fn quiet(ty: Type, bits: u128) -> u128 {
+    bits | match ty {
+        Type::F16 => 0x0200,
+        Type::F32 => 1 << 22,
+        _ => 1 << 51,
+    }
+}
 /// A float of type `ty` as an `f64`: exact for f16 and f32.
 #[inline]
 fn float_as_f64(ty: Type, bits: u128) -> f64 {
@@ -174,7 +192,13 @@ pub fn unary(op: UnaryOp, from: Type, to: Type, x: u128) -> u128 {
             // Forge's x86 `round` is `addsd` + `roundsd`, which quiet a
             // signaling NaN. The host's `round` need not: glibc's does, the
             // Windows UCRT's does not.
-            let quiet_x86 = x86_nans() && matches!(op, Sqrt | Floor | Ceil | FTrunc | Nearest | Round);
+            let rounds = matches!(op, Sqrt | Floor | Ceil | FTrunc | Nearest | Round);
+            let quiet_x86 = x86_nans() && rounds;
+            // A rounding operation returns a NaN operand quieted on every
+            // target (`frintp`, `roundss`). The host's may keep the
+            // signaling encoding, and which lowering it gets is not stable
+            // even between two crates of one binary, so do it here.
+            let x = if rounds && is_nan(from, x) { quiet(from, x) } else { x };
             if from == Type::F16 {
                 let a = f16_of(x);
                 let r = match op {
@@ -534,32 +558,37 @@ pub fn atomic_rmw(op: AtomicRmwOp, ty: Type, old: u128, v: u128) -> u128 {
     )
 }
 
-// ---- 128-bit vectors ----
+// ---- vectors (128-bit and 256-bit) ----
 
-/// Lane `i` of `v` viewed as `shape` (zero-extended bits).
+/// Lane `i` of 128-bit `v` viewed as `shape` (zero-extended bits).
 pub fn lane(shape: VecShape, v: u128, i: u32) -> u128 {
+    debug_assert!(!shape.wide());
     let w = shape.lane_bits();
     (v >> (i * w)) & ty_mask(shape.lane_ty())
 }
 
-/// `v` with lane `i` replaced by `x`.
+/// 128-bit `v` with lane `i` replaced by `x`.
 pub fn set_lane(shape: VecShape, v: u128, i: u32, x: u128) -> u128 {
+    debug_assert!(!shape.wide());
     let w = shape.lane_bits();
     let m = ty_mask(shape.lane_ty()) << (i * w);
     (v & !m) | ((x << (i * w)) & m)
 }
 
 pub fn splat(shape: VecShape, x: u128) -> u128 {
+    debug_assert!(!shape.wide());
     (0..shape.lanes()).fold(0, |v, i| set_lane(shape, v, i, x))
 }
 
 fn lanewise(shape: VecShape, f: impl Fn(u32) -> u128) -> u128 {
+    debug_assert!(!shape.wide());
     (0..shape.lanes()).fold(0, |v, i| set_lane(shape, v, i, f(i)))
 }
 
 /// Lane-wise unary op; for conversions `shape` is the result shape and the
 /// operand has same-width lanes of the other kind.
 pub fn vunary(op: UnaryOp, shape: VecShape, x: u128) -> u128 {
+    debug_assert!(!shape.wide());
     let from = match op {
         UnaryOp::SToF | UnaryOp::UToF => shape.as_int(),
         UnaryOp::FToSSat | UnaryOp::FToUSat => shape.as_float().expect("ftos on a shape without float lanes"),
@@ -569,6 +598,7 @@ pub fn vunary(op: UnaryOp, shape: VecShape, x: u128) -> u128 {
 }
 
 pub fn vbinary(op: BinaryOp, shape: VecShape, a: u128, b: u128) -> u128 {
+    debug_assert!(!shape.wide());
     if op == BinaryOp::Swizzle {
         return lanewise(shape, |i| {
             let k = lane(shape, b, i);
@@ -581,11 +611,13 @@ pub fn vbinary(op: BinaryOp, shape: VecShape, a: u128, b: u128) -> u128 {
 }
 
 pub fn vicmp(cc: IntCC, shape: VecShape, a: u128, b: u128) -> u128 {
+    debug_assert!(!shape.wide());
     let t = shape.lane_ty();
     lanewise(shape, |i| if icmp(cc, t, lane(shape, a, i), lane(shape, b, i)) { ty_mask(t) } else { 0 })
 }
 
 pub fn vfcmp(cc: FloatCC, shape: VecShape, a: u128, b: u128) -> u128 {
+    debug_assert!(!shape.wide());
     let t = shape.lane_ty();
     lanewise(shape, |i| if fcmp(cc, t, lane(shape, a, i), lane(shape, b, i)) { ty_mask(t) } else { 0 })
 }
@@ -603,17 +635,88 @@ pub fn shuffle(a: u128, b: u128, idx: &[u8; 16]) -> u128 {
     r
 }
 
-/// Sequential left fold over the lanes: `op(op(l0, l1), l2) ...`.
 /// Bit `i` = most significant bit of lane `i`.
 pub fn vbitmask(shape: VecShape, v: u128) -> u128 {
+    debug_assert!(!shape.wide());
     let w = shape.lane_bits();
     (0..shape.lanes()).fold(0, |acc, i| acc | ((v >> (i * w + w - 1)) & 1) << i)
 }
 
+/// Sequential left fold over the lanes: `op(op(l0, l1), l2) ...`.
 pub fn vreduce(op: BinaryOp, shape: VecShape, v: u128) -> u128 {
+    debug_assert!(!shape.wide());
     let t = shape.lane_ty();
     (1..shape.lanes()).fold(lane(shape, v, 0), |acc, i| {
         binary(op, t, acc, lane(shape, v, i)).expect("trapping vector reduction")
+    })
+}
+
+pub fn splat_256(shape: VecShape, x: u128) -> [u128; 2] {
+    debug_assert!(shape.wide());
+    let half = splat(shape.half(), x);
+    [half, half]
+}
+
+pub fn lane_256(shape: VecShape, v: [u128; 2], i: u32) -> u128 {
+    debug_assert!(shape.wide());
+    let h = shape.half();
+    let half_lanes = h.lanes();
+    if i < half_lanes { lane(h, v[0], i) } else { lane(h, v[1], i - half_lanes) }
+}
+
+pub fn set_lane_256(shape: VecShape, mut v: [u128; 2], i: u32, x: u128) -> [u128; 2] {
+    debug_assert!(shape.wide());
+    let h = shape.half();
+    let half_lanes = h.lanes();
+    if i < half_lanes {
+        v[0] = set_lane(h, v[0], i, x);
+    } else {
+        v[1] = set_lane(h, v[1], i - half_lanes, x);
+    }
+    v
+}
+
+pub fn vunary_256(op: UnaryOp, shape: VecShape, x: [u128; 2]) -> [u128; 2] {
+    debug_assert!(shape.wide());
+    let h = shape.half();
+    [vunary(op, h, x[0]), vunary(op, h, x[1])]
+}
+
+pub fn vbinary_256(op: BinaryOp, shape: VecShape, a: [u128; 2], b: [u128; 2]) -> [u128; 2] {
+    debug_assert!(shape.wide());
+    let h = shape.half();
+    [vbinary(op, h, a[0], b[0]), vbinary(op, h, a[1], b[1])]
+}
+
+pub fn vicmp_256(cc: IntCC, shape: VecShape, a: [u128; 2], b: [u128; 2]) -> [u128; 2] {
+    debug_assert!(shape.wide());
+    let h = shape.half();
+    [vicmp(cc, h, a[0], b[0]), vicmp(cc, h, a[1], b[1])]
+}
+
+pub fn vfcmp_256(cc: FloatCC, shape: VecShape, a: [u128; 2], b: [u128; 2]) -> [u128; 2] {
+    debug_assert!(shape.wide());
+    let h = shape.half();
+    [vfcmp(cc, h, a[0], b[0]), vfcmp(cc, h, a[1], b[1])]
+}
+
+pub fn vselect_256(m: [u128; 2], a: [u128; 2], b: [u128; 2]) -> [u128; 2] {
+    [vselect(m[0], a[0], b[0]), vselect(m[1], a[1], b[1])]
+}
+
+pub fn vbitmask_256(shape: VecShape, v: [u128; 2]) -> u128 {
+    debug_assert!(shape.wide());
+    let h = shape.half();
+    vbitmask(h, v[0]) | (vbitmask(h, v[1]) << h.lanes())
+}
+
+pub fn vreduce_256(op: BinaryOp, shape: VecShape, v: [u128; 2]) -> u128 {
+    debug_assert!(shape.wide());
+    let h = shape.half();
+    let t = shape.lane_ty();
+    let acc = vreduce(op, h, v[0]);
+    (0..h.lanes()).fold(acc, |acc, i| {
+        binary(op, t, acc, lane(h, v[1], i)).expect("trapping vector reduction")
     })
 }
 
@@ -669,6 +772,36 @@ mod nan_tests {
         assert_eq!(signed(-65520), 0xfc00);
         assert_eq!(unsigned(u128::MAX), 0x7c00);
         assert_eq!(signed(i128::MIN), 0xfc00);
+    }
+
+    #[test]
+    fn rounding_a_nan_operand_quiets_it() {
+        use UnaryOp::*;
+        // Both targets' rounding operations (`frintp`, `roundss`) return a
+        // NaN operand quieted; the host library may keep the signaling
+        // encoding, and which lowering it gets is not stable even between
+        // two crates of one binary.
+        let cases = [
+            (Type::F16, 0x7c01u128, 0x7e01u128), // signaling, positive
+            (Type::F16, 0xfc02, 0xfe02),         // signaling, negative
+            (Type::F16, 0x7e03, 0x7e03),         // quiet: unchanged
+            (Type::F32, 0x7f80_0001, 0x7fc0_0001),
+            (Type::F32, 0xffa2_800c, 0xffe2_800c),
+            (Type::F32, 0x7fc0_0003, 0x7fc0_0003),
+            (Type::F64, 0x7ff0_0000_0000_0001, 0x7ff8_0000_0000_0001),
+            (Type::F64, 0xfff0_0000_0000_0002, 0xfff8_0000_0000_0002),
+            (Type::F64, 0x7ff8_0000_0000_0003, 0x7ff8_0000_0000_0003),
+        ];
+        for op in [Sqrt, Floor, Ceil, FTrunc, Nearest, Round] {
+            for (ty, input, want) in cases {
+                // Not constants the compiler could fold with its own rules.
+                let got = unary(std::hint::black_box(op), ty, ty, std::hint::black_box(input));
+                assert_eq!(got, want, "{op:?} {ty} {input:#x}");
+            }
+        }
+        // The bit operations keep the encoding as it is.
+        assert_eq!(unary(Fneg, Type::F32, Type::F32, 0x7f80_0001), 0xff80_0001);
+        assert_eq!(unary(Fabs, Type::F32, Type::F32, 0xff80_0001), 0x7f80_0001);
     }
 
     #[test]

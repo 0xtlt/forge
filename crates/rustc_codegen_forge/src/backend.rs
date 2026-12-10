@@ -52,6 +52,7 @@ mod stub {
         pub system_alloc: Option<SystemAlloc>,
         pub tls: TlsOptions,
         pub static_reloc: bool,
+        pub no_unique_section_names: bool,
         pub pgo: PgoMode,
     }
 

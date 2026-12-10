@@ -326,7 +326,7 @@ fn profile_settings<'a>(manifest: Option<&'a toml_edit::Document<impl AsRef<str>
     settings
 }
 
-fn invocation_dir(parsed: &CargoArgs) -> PathBuf {
+pub(crate) fn invocation_dir(parsed: &CargoArgs) -> PathBuf {
     let mut dir = std::env::current_dir().unwrap_or_default();
     dir.extend(&parsed.config_args.directory);
     fs::canonicalize(&dir).unwrap_or(dir)
@@ -677,6 +677,128 @@ fn seeded_markers_to_clear(parsed: &CargoArgs, cwd: &Path, root: &Path) -> Vec<P
         .collect()
 }
 
+fn dir_is_absent_or_empty(dir: &Path) -> bool {
+    match fs::symlink_metadata(dir) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => true,
+        Ok(md) if md.is_dir() => fs::read_dir(dir).is_ok_and(|mut rd| rd.next().is_none()),
+        _ => false,
+    }
+}
+
+/// True only when `profile_dir` does not exist yet or is a real directory
+/// whose `.fingerprint/`, `deps/`, and `build/` subdirectories are all absent
+/// or empty (covering both classic Cargo and Cargo's `build/<pkg>/<hash>/`
+/// layout). Fails closed on symlinks, non-directories, or IO errors.
+fn profile_dir_is_fresh(profile_dir: &Path) -> bool {
+    match fs::symlink_metadata(profile_dir) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => true,
+        Ok(md) if md.is_dir() => {
+            dir_is_absent_or_empty(&profile_dir.join(".fingerprint"))
+                && dir_is_absent_or_empty(&profile_dir.join("deps"))
+                && dir_is_absent_or_empty(&profile_dir.join("build"))
+        }
+        _ => false,
+    }
+}
+
+/// Every profile directory Cargo can write into for `(target_dir, prof, targets)`:
+/// always includes the host profile directory (`target_dir/<prof>`, where build
+/// scripts and proc-macros are compiled even during `--target` builds) plus
+/// every explicit target triple's profile directory.
+///
+/// Cargo's `"host-tuple"` target alias resolves to `host` (failing closed with
+/// `None` if `host` is unavailable or invalid).
+fn all_profile_dirs(target_dir: &Path, prof: &str, targets: &[String], host: &str) -> Option<Vec<PathBuf>> {
+    let mut dirs = Vec::with_capacity(1 + targets.len());
+    dirs.push(target_dir.join(prof));
+    for t in targets {
+        let triple_dir = if t == "host-tuple" {
+            if host.is_empty() || host.contains(['/', '\\']) || matches!(host, "." | "..") {
+                return None;
+            }
+            OsStr::new(host)
+        } else if t.ends_with(".json") {
+            Path::new(t).file_stem()?
+        } else {
+            OsStr::new(t)
+        };
+        dirs.push(target_dir.join(triple_dir).join(prof));
+    }
+    Some(dirs)
+}
+
+/// Returns `true` ONLY when every profile directory Cargo will write into
+/// during this invocation is verified to have absent or empty `.fingerprint/`,
+/// `deps/`, and `build/` directories before Cargo starts.
+///
+/// Always fails closed (`false`) if Cargo config, unstable flags, env vars,
+/// or manifest resolution leave any ambiguity about where Cargo puts artifacts.
+fn fresh_profile_target(
+    parsed: &CargoArgs,
+    cwd: &Path,
+    project_dir: &Path,
+    tc: &Toolchain,
+    elsewhere: bool,
+    has_temp_target: bool,
+) -> bool {
+    if parsed.no_store {
+        return false;
+    }
+    if elsewhere {
+        return has_temp_target;
+    }
+    let var = |name: &str| std::env::var_os(name).filter(|v| !v.is_empty());
+    if var("CARGO_BUILD_BUILD_DIR").is_some()
+        || std::env::vars_os().any(|(k, v)| {
+            !v.is_empty()
+                && k.to_str()
+                    .is_some_and(|s| s.starts_with("CARGO_PROFILE_") && s.ends_with("_DIR_NAME"))
+        })
+        || parsed.config_args.overrides.iter().any(|o| {
+            o.contains("-dir")
+                || o.contains("dir-name")
+                || o.contains("profile")
+                || o.contains("target")
+                || Path::new(o).is_file()
+        })
+        || parsed.config_args.unstable.iter().any(|z| {
+            z.contains("build-dir") || z.contains("target-applies-to-host")
+        })
+        || cargo_config_mentions_from(cwd, &["target-dir", "build-dir", "dir-name"])
+        || (project_dir != cwd && cargo_config_mentions_from(project_dir, &["target-dir", "build-dir", "dir-name"]))
+    {
+        return false;
+    }
+    let env_target_dir = var("CARGO_TARGET_DIR")
+        .or_else(|| var("CARGO_BUILD_TARGET_DIR"))
+        .map(PathBuf::from);
+    let target_dir = match target_dir_arg(&parsed.cargo).or(env_target_dir) {
+        Some(dir) => cwd.join(dir),
+        None => {
+            let Some(root) = workspace_root(project_dir) else {
+                return false;
+            };
+            root.join("target")
+        }
+    };
+    let project = read_manifest(project_dir);
+    let Some(manifest) = workspace_manifest(project_dir, project.as_ref()) else {
+        return false;
+    };
+    let effective_profile = match (parsed.subcommand.as_deref(), parsed.profile.as_str()) {
+        (Some("test" | "t"), "dev") => "test",
+        _ => parsed.profile.as_str(),
+    };
+    let prof = profile_dir_name(Some(manifest.as_ref()), effective_profile);
+    let Ok(targets) = effective_targets(parsed, tc) else {
+        return false;
+    };
+    let Some(dirs) = all_profile_dirs(&target_dir, prof, &targets, tc.host()) else {
+        return false;
+    };
+    dirs.iter().all(|dir| profile_dir_is_fresh(dir))
+}
+
 /// The value of cargo's `--target-dir`.
 fn target_dir_arg(args: &[String]) -> Option<PathBuf> {
     let mut args = args.iter().take_while(|a| *a != "--");
@@ -1003,7 +1125,7 @@ pub(crate) fn find_toolchain(explicit: Option<&str>) -> Result<Toolchain, String
     find_toolchain_in(explicit, &std::env::current_dir().unwrap_or_default())
 }
 
-fn find_toolchain_in(explicit: Option<&str>, dir: &Path) -> Result<Toolchain, String> {
+pub(crate) fn find_toolchain_in(explicit: Option<&str>, dir: &Path) -> Result<Toolchain, String> {
     let plugins = find_plugins();
     let project = project_toolchain(dir).map(|(_, ch)| ch);
     find_toolchain_for(explicit, &plugins, project.as_deref())
@@ -4558,8 +4680,15 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, install_bins: bool) -> CargoRun
     // no incremental cache to lose, so the wrapper does without one there.
     cmd.env_remove("__FORGE_WORKSPACE_ROOT")
         .env_remove("__FORGE_COLD_TARGET")
+        .env_remove("__FORGE_FRESH_PROFILE")
         .env_remove("__FORGE_RELOCATE")
         .env_remove("__FORGE_ALLOW_UNSTABLE_REMAP");
+    if cfg!(unix)
+        && crate::store::link_mode() == crate::store::LinkMode::Hardlink
+        && fresh_profile_target(parsed, &cwd, &project_dir, &tc, elsewhere, temp_target.is_some())
+    {
+        cmd.env("__FORGE_FRESH_PROFILE", "1");
+    }
     let relocate = cfg!(unix) && !elsewhere && std::env::var("FORGE_RELOCATE_WORKSPACE").map_or(true, |v| v != "0");
     if relocate {
         // What rustc writes depends on it: cargo must compile again when it
@@ -6394,6 +6523,7 @@ mod tests {
             ("FORGE_NO_LLVM_FALLBACK", "1"),
             // A build unplugged half way goes on where it was.
             ("__FORGE_THREADS", "4"), ("__FORGE_LLVM_THREADS", "4"), ("__FORGE_SYSROOT", "/sysroot"),
+            ("__FORGE_FRESH_PROFILE", "1"),
             ("FORGE_THREADS", "4"),
             ("FORGE_POWER", "eco"), ("FORGE_JOBS", "2"), ("FORGE_SCHEDULER", "0"), ("FORGE_SCHEDULER_MEM", "0"),
             ("FORGE_MAX_MEMORY", "4G"), ("FORGE_SINGLE_FLIGHT", "0"), ("FORGE_CODEGEN_THREADS", "2"),
@@ -7292,5 +7422,91 @@ mod tests {
         let other = cwd.join("other-project");
         assert_ne!(eager_note_path(&cmd, store, &other), eager_note_path(&cmd, store, &cwd));
         assert_eq!(eager_note_path(&cmd, store, &other), eager_note_path(&cmd, store, &other));
+    }
+
+    #[test]
+    fn fresh_profile_detection_fails_closed_on_existing_artifacts_and_covers_host_and_target() {
+        let dir = store::test_dir("fresh-profile");
+        let target = dir.join("target");
+        let release = target.join("release");
+
+        // Absent profile directory is fresh.
+        assert!(profile_dir_is_fresh(&release));
+
+        // Empty profile directory (or empty `.fingerprint`/`deps`/`build`) is fresh.
+        fs::create_dir_all(release.join(".fingerprint")).unwrap();
+        fs::create_dir_all(release.join("deps")).unwrap();
+        fs::create_dir_all(release.join("build")).unwrap();
+        assert!(profile_dir_is_fresh(&release));
+
+        // Any entry in `.fingerprint/`, `deps/`, or `build/` marks it non-fresh.
+        for sub in [".fingerprint", "deps", "build"] {
+            let marker = release.join(sub).join("entry");
+            fs::write(&marker, b"x").unwrap();
+            assert!(!profile_dir_is_fresh(&release), "expected non-fresh with {sub}/entry");
+            fs::remove_file(&marker).unwrap();
+            assert!(profile_dir_is_fresh(&release));
+        }
+
+        // Non-directory profile path fails closed.
+        let file_prof = target.join("not-a-dir");
+        fs::write(&file_prof, b"x").unwrap();
+        assert!(!profile_dir_is_fresh(&file_prof));
+
+        // Symlinked profile directory or subdirectory fails closed on Unix.
+        #[cfg(unix)]
+        {
+            let link_prof = target.join("link-release");
+            std::os::unix::fs::symlink(&release, &link_prof).unwrap();
+            assert!(!profile_dir_is_fresh(&link_prof));
+        }
+
+        // `all_profile_dirs` always includes the host profile dir even when `--target` is set.
+        assert_eq!(
+            all_profile_dirs(&target, "release", &[], "aarch64-apple-darwin").unwrap(),
+            vec![target.join("release")]
+        );
+        assert_eq!(
+            all_profile_dirs(&target, "release", &["x86_64-unknown-linux-gnu".to_string()], "aarch64-apple-darwin").unwrap(),
+            vec![
+                target.join("release"),
+                target.join("x86_64-unknown-linux-gnu/release"),
+            ]
+        );
+        assert_eq!(
+            all_profile_dirs(&target, "custom", &["/specs/my-target.json".to_string()], "aarch64-apple-darwin").unwrap(),
+            vec![
+                target.join("custom"),
+                target.join("my-target/custom"),
+            ]
+        );
+        // `"host-tuple"` resolves to the host triple and fails closed when unavailable.
+        assert_eq!(
+            all_profile_dirs(&target, "release", &["host-tuple".to_string()], "aarch64-apple-darwin").unwrap(),
+            vec![
+                target.join("release"),
+                target.join("aarch64-apple-darwin/release"),
+            ]
+        );
+        assert_eq!(
+            all_profile_dirs(&target, "release", &["host-tuple".to_string()], ""),
+            None
+        );
+
+        // `read_targets` surfaces `"host-tuple"` from both `CARGO_BUILD_TARGET`
+        // and `.cargo/config.toml` so `all_profile_dirs` resolves/fails closed on all paths.
+        assert_eq!(
+            read_targets(std::iter::empty(), Some(OsStr::new("host-tuple"))).unwrap(),
+            Some(vec!["host-tuple".to_string()])
+        );
+        let cfg_dir = dir.join("host-tuple-cfg/.cargo");
+        fs::create_dir_all(&cfg_dir).unwrap();
+        fs::write(cfg_dir.join("config.toml"), "[build]\ntarget = \"host-tuple\"\n").unwrap();
+        assert_eq!(
+            read_targets(std::iter::once(cfg_dir), None).unwrap(),
+            Some(vec!["host-tuple".to_string()])
+        );
+
+        let _ = fs::remove_dir_all(dir);
     }
 }

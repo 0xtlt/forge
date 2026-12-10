@@ -1350,7 +1350,7 @@ fn count_func_refs(body: &[u8], num_imports: u32, freq: &mut [u32]) -> Option<()
 /// when wrapping it in a labeled block, aborting `wasm-opt --debuginfo` once
 /// two such `if`s exist in a module (and `walrus` / `wasm-bindgen --keep-debug`
 /// materializes empty `else` arms on `if ... end`).
-#[cfg(test)]
+#[cfg(any(debug_assertions, test))]
 pub(crate) fn check_no_branch_to_if(body: &[u8]) -> Result<(), String> {
     let mut r = Reader { b: body, p: 0 };
     let groups = r.u32()?;

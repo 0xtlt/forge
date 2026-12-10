@@ -294,6 +294,32 @@ impl Function {
         if self.ptr_32 { 4 } else { 8 }
     }
 
+    /// True if this function's signature, values, or laid-out instructions use
+    /// `Type::V256`, `VConcat`, `VHalf`, or any 256-bit `VecShape`.
+    pub fn uses_v256(&self) -> bool {
+        self.sig.uses_v256()
+            || self.sigs.iter().any(Signature::uses_v256)
+            || self.values.iter().any(|v| v.ty == Type::V256)
+            || self.layout_insts().any(|(_, i)| match *self.inst(i) {
+                InstData::VConcat { .. }
+                | InstData::VHalf { .. }
+                | InstData::Load { ty: Type::V256, .. }
+                | InstData::AtomicLoad { ty: Type::V256, .. }
+                | InstData::AtomicRmw { ty: Type::V256, .. }
+                | InstData::AtomicCas { ty: Type::V256, .. } => true,
+                InstData::Splat { shape, .. }
+                | InstData::ExtractLane { shape, .. }
+                | InstData::InsertLane { shape, .. }
+                | InstData::VUnary { shape, .. }
+                | InstData::VBinary { shape, .. }
+                | InstData::VIcmp { shape, .. }
+                | InstData::VFcmp { shape, .. }
+                | InstData::VReduce { shape, .. }
+                | InstData::VBitmask { shape, .. } => shape.wide(),
+                _ => false,
+            })
+    }
+
     // ---------------------------------------------------------------- blocks
 
     pub fn create_block(&mut self) -> Block {
@@ -545,7 +571,8 @@ impl Function {
             | InstData::ExtractLane { arg, .. }
             | InstData::VUnary { arg, .. }
             | InstData::VReduce { arg, .. }
-            | InstData::VBitmask { arg, .. } => f(*arg),
+            | InstData::VBitmask { arg, .. }
+            | InstData::VHalf { arg, .. } => f(*arg),
             InstData::VSelect { args } => args.iter().for_each(|&v| f(v)),
             InstData::Binary { args, .. }
             | InstData::Overflow { args, .. }
@@ -555,7 +582,8 @@ impl Function {
             | InstData::VBinary { args, .. }
             | InstData::VIcmp { args, .. }
             | InstData::VFcmp { args, .. }
-            | InstData::Shuffle { args, .. } => {
+            | InstData::Shuffle { args, .. }
+            | InstData::VConcat { args } => {
                 f(args[0]);
                 f(args[1])
             }
@@ -637,7 +665,8 @@ impl Function {
             | InstData::ExtractLane { arg, .. }
             | InstData::VUnary { arg, .. }
             | InstData::VReduce { arg, .. }
-            | InstData::VBitmask { arg, .. } => *arg = f(*arg),
+            | InstData::VBitmask { arg, .. }
+            | InstData::VHalf { arg, .. } => *arg = f(*arg),
             InstData::VSelect { args } => args.iter_mut().for_each(|v| *v = f(*v)),
             InstData::Binary { args, .. }
             | InstData::Overflow { args, .. }
@@ -647,7 +676,8 @@ impl Function {
             | InstData::VBinary { args, .. }
             | InstData::VIcmp { args, .. }
             | InstData::VFcmp { args, .. }
-            | InstData::Shuffle { args, .. } => {
+            | InstData::Shuffle { args, .. }
+            | InstData::VConcat { args } => {
                 args[0] = f(args[0]);
                 args[1] = f(args[1])
             }

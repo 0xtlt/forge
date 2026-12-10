@@ -311,6 +311,12 @@ impl<'a> Lower<'a> {
                         self.emit(MInst::VAlu { op: sse::PSHUFB, comm: false, rd: t, rn, rm: c });
                         self.emit(MInst::VMovmsk { op: sse::PMOVMSKB, rd, rn: t });
                     }
+                    VecShape::I8x32
+                    | VecShape::I16x16
+                    | VecShape::I32x8
+                    | VecShape::I64x4
+                    | VecShape::F32x8
+                    | VecShape::F64x4 => return unsupported("256-bit vbitmask"),
                 }
             }
             InstData::VReduce { op, shape, arg } => {
@@ -435,6 +441,12 @@ impl<'a> Lower<'a> {
             }
             VecShape::F32x4 => self.emit(MInst::VUnImm { op: sse::PSHUFD, rd, rn, imm: 0 }),
             VecShape::F64x2 => self.emit(MInst::VUn { op: sse::MOVDDUP, rd, rn }),
+            VecShape::I8x32
+            | VecShape::I16x16
+            | VecShape::I32x8
+            | VecShape::I64x4
+            | VecShape::F32x8
+            | VecShape::F64x4 => unreachable!("256-bit vectors are rejected before lowering"),
         }
     }
 

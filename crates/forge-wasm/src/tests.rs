@@ -2068,6 +2068,107 @@ block0(base: i32, a: i32, b: i32):
   store w, base+2147483646
   return
 }
+func @pack_shifted_halves(i32, i32, i32, i32) export {
+block0(p: i32, a: i32, b: i32, n: i32):
+  s = iconst.i64 32
+  la = ishl a, n
+  lb = ishl b, n
+  a64 = uext.i64 la
+  b64 = uext.i64 lb
+  bhi = ishl b64, s
+  w = bor a64, bhi
+  store w, p
+  return
+}
+func @pack_stored_twice(i32, i32, i32) export {
+block0(p: i32, a: i32, n: i32):
+  la = ishl a, n
+  lb = ushr a, n
+  s = iconst.i64 32
+  a64 = uext.i64 la
+  b64 = uext.i64 lb
+  bhi = ishl b64, s
+  w = bor a64, bhi
+  store w, p
+  one = iconst.i32 1
+  store one, p+16
+  store w, p+8
+  return
+}
+func @pack_stored_in_a_branch(i32, i32, i32, i32) export {
+block0(p: i32, a: i32, n: i32, c: i32):
+  la = ishl a, n
+  lb = ushr a, n
+  s = iconst.i64 32
+  a64 = uext.i64 la
+  b64 = uext.i64 lb
+  bhi = ishl b64, s
+  w = bor a64, bhi
+  brif c, block1, block2
+block1:
+  store w, p
+  return
+block2:
+  store w, p+8
+  return
+}
+func @pack_halves_read_in_a_branch(i32, i32, i32, i32) -> i32 export {
+block0(p: i32, a: i32, n: i32, c: i32):
+  s = iconst.i64 32
+  la = ishl a, n
+  lb = ushr a, n
+  a64 = uext.i64 la
+  b64 = uext.i64 lb
+  bhi = ishl b64, s
+  w = bor a64, bhi
+  store w, p
+  brif c, block1, block2
+block1:
+  lo = trunc.i32 w
+  return lo
+block2:
+  t = ushr w, s
+  hi = trunc.i32 t
+  return hi
+}
+func @pack_in_a_loop(i32, i32, i32) export {
+block0(p: i32, a: i32, n: i32):
+  zero = iconst.i32 0
+  jump block1(zero)
+block1(i: i32):
+  s = iconst.i64 32
+  la = ishl a, i
+  lb = iadd a, i
+  a64 = uext.i64 la
+  b64 = uext.i64 lb
+  bhi = ishl b64, s
+  w = bor a64, bhi
+  eight = iconst.i32 8
+  off = imul i, eight
+  q = iadd p, off
+  store w, q
+  one = iconst.i32 1
+  i2 = iadd i, one
+  done = icmp eq i2, n
+  brif done, block2, block1(i2)
+block2:
+  return
+}
+func @pack_shifted_lanes(i32, i32, i32) export {
+block0(p: i32, q: i32, n: i32):
+  v = load.v128 p
+  a = extractlane.i32x4 v, 0
+  b = extractlane.i32x4 v, 1
+  la = ishl a, n
+  lb = sshr b, n
+  s = iconst.i64 32
+  a64 = uext.i64 la
+  b64 = uext.i64 lb
+  bhi = ishl b64, s
+  w = bor a64, bhi
+  store w, q
+  return
+}
 "#;
     run_in_node("defer_and_pack_soundness", ir, r#"
         const p = 1024 * 60;
@@ -2087,6 +2188,41 @@ block0(base: i32, a: i32, b: i32):
         e.pack_large_offset(base, 0x12345678, 0x9abcdef0 | 0);
         assert.equal(memory.getUint32(p, true), 0x12345678);
         assert.equal(memory.getUint32(p + 4, true), 0x9abcdef0);
+
+        e.pack_shifted_halves(p, -2, 1, 3);
+        assert.equal(memory.getInt32(p, true), -16);
+        assert.equal(memory.getInt32(p + 4, true), 8);
+
+        e.pack_stored_twice(p, -2, 3);
+        for (const o of [0, 8]) {
+            assert.equal(memory.getInt32(p + o, true), -16);
+            assert.equal(memory.getInt32(p + o + 4, true), 0x1fffffff);
+        }
+
+        for (const c of [1, 0]) {
+            const at = c ? p : p + 8;
+            memory.setBigInt64(at, 0n, true);
+            e.pack_stored_in_a_branch(p, -2, 3, c);
+            assert.equal(memory.getInt32(at, true), -16);
+            assert.equal(memory.getInt32(at + 4, true), 0x1fffffff);
+        }
+
+        assert.equal(e.pack_halves_read_in_a_branch(p, 0x81, 4, 1), 0x810);
+        assert.equal(e.pack_halves_read_in_a_branch(p, 0x81, 4, 0), 0x8);
+        assert.equal(memory.getInt32(p, true), 0x810);
+        assert.equal(memory.getInt32(p + 4, true), 0x8);
+
+        e.pack_in_a_loop(p, 3, 3);
+        for (let i = 0; i < 3; i++) {
+            assert.equal(memory.getInt32(p + 8 * i, true), 3 << i);
+            assert.equal(memory.getInt32(p + 8 * i + 4, true), 3 + i);
+        }
+
+        memory.setInt32(p, -2, true);
+        memory.setInt32(p + 4, -64, true);
+        e.pack_shifted_lanes(p, q, 3);
+        assert.equal(memory.getInt32(q, true), -16);
+        assert.equal(memory.getInt32(q + 4, true), -8);
     "#);
     // Volatile store of a packed i64 must stay a single `i64.store` (0x37),
     // never split into two `i32.store`s.
@@ -4191,11 +4327,14 @@ fn no_branches_target_if_labels() {
     assert!(crate::shrink::check_no_branch_to_if(&[0x00, 0x41, 0x01, 0x04, 0x40, 0x03, 0x40, 0x0C, 0x01, 0x0B, 0x0B, 0x0B]).is_err());
     assert!(crate::shrink::check_no_branch_to_if(&[0x00, 0x02, 0x40, 0x41, 0x00, 0x0D, 0x00, 0x03, 0x40, 0x0C, 0x01, 0x0B, 0x0B, 0x0B]).is_ok());
 
-    // 2. End-to-end IR cases that previously emitted branches targeting `if`:
-    //    - rotated loop with 2 latches (`stays = true` and `stays = false`);
-    //    - rotated loop with 1 latch inside an `if` (early return in other arm);
-    //    - nested rotated loops;
-    //    - `if ... else ...` whose arm ends with `cmp; if { <body>; br $merge } end`.
+    // 2. End-to-end IR cases covering rotated loops and nested `if`/`else`
+    //    guards (the first three previously emitted branches targeting `if`):
+    //    - `rot_two_latches_true`: rotated loop (`stays = true`) with 2 latches;
+    //    - `rot_nested_single_latch`: rotated loop (`stays = false`) with 1 latch inside an `if`
+    //      and an early return in the other arm;
+    //    - `nested_rot_loops`: nested rotated loops (outer 1-latch, inner 2-latch);
+    //    - `nested_if_else_guard`: `if ... else ...` whose `else` arm ends with
+    //      `cmp; if { <body>; br $merge } end` right before the enclosing `if`'s `end`.
     let ir = r#"
 func @rot_two_latches_true(i32) -> i32 export {
 block0(n: i32):
@@ -4320,4 +4459,147 @@ block5(res: i32):
         assert.equal(e.nested_if_else_guard(1, 5, 1), 5);
         assert.equal(e.nested_if_else_guard(1, 5, 3), 2);
     "#);
+}
+
+#[test]
+fn v256_functions_return_unsupported() {
+    let srcs = [
+        "ptr32\nfunc @v256_param(v256) -> v256 export {\nblock0(v0: v256):\n  return v0\n}\n",
+        "ptr32\nfunc @v256_concat(v128) -> v128 export {\nblock0(v0: v128):\n  v1 = vconcat v0, v0\n  v2 = vhalf.hi v1\n  return v2\n}\n",
+        "ptr32\nfunc @v256_wide_op(i32) -> i32 export {\nblock0(v0: i32):\n  v1 = splat.i32x8 v0\n  v2 = viadd.i32x8 v1, v1\n  v3 = extractlane.i32x8 v2, 7\n  return v3\n}\n",
+        "ptr32\nfunc @v256_mem(i32) export {\nblock0(p: i32):\n  v0 = load.v256 p\n  store v0, p\n  return\n}\n",
+    ];
+    let target = isa(Triple::parse("wasm32-unknown-unknown").unwrap());
+    let mut ctx = CodegenContext::default();
+    for src in srcs {
+        let m = forge_ir::parse::parse_module(src).unwrap();
+        let (_, f) = m.defined_funcs().next().unwrap();
+        let err = target.compile_function(&m.decls, f, &mut ctx).unwrap_err();
+        assert!(matches!(err, forge_codegen::CodegenError::Unsupported(_)), "expected Unsupported, got {err:?}");
+    }
+    let err = lower_sig(&Signature::new(&[Type::V256], &[])).unwrap_err();
+    assert!(matches!(err, forge_codegen::CodegenError::Unsupported(_)));
+}
+
+/// `(priority, function name)` of every WASM_INIT_FUNCS entry of an object.
+fn linking_init_funcs(bytes: &[u8]) -> Vec<(u32, String)> {
+    // Function symbol names by symbol index (empty for other symbols).
+    let mut funcs: Vec<Option<String>> = Vec::new();
+    let mut inits: Vec<(u32, u32)> = Vec::new();
+    let (_, linking) = custom_section_payloads(bytes)
+        .into_iter()
+        .find(|(name, _)| name == "linking")
+        .expect("missing linking section");
+    let mut j = 0;
+    assert_eq!(read_uleb(&linking, &mut j), 2);
+    while j < linking.len() {
+        let sub = linking[j];
+        j += 1;
+        let sublen = read_uleb(&linking, &mut j) as usize;
+        let subend = j + sublen;
+        if sub == 8 {
+            let count = read_uleb(&linking, &mut j);
+            for _ in 0..count {
+                let kind = linking[j];
+                j += 1;
+                let flags = read_uleb(&linking, &mut j);
+                match kind {
+                    0 | 2 | 5 => {
+                        let _idx = read_uleb(&linking, &mut j);
+                        let is_undef = (flags & 0x10) != 0;
+                        let explicit = (flags & 0x40) != 0;
+                        let name = if !is_undef || explicit {
+                            let nlen = read_uleb(&linking, &mut j) as usize;
+                            let name = std::str::from_utf8(&linking[j..j + nlen]).unwrap().to_string();
+                            j += nlen;
+                            Some(name)
+                        } else {
+                            None
+                        };
+                        funcs.push(if kind == 0 { name } else { None });
+                    }
+                    1 => {
+                        let nlen = read_uleb(&linking, &mut j) as usize;
+                        j += nlen;
+                        if (flags & 0x10) == 0 {
+                            let _seg = read_uleb(&linking, &mut j);
+                            let _off = read_uleb(&linking, &mut j);
+                            let _size = read_uleb(&linking, &mut j);
+                        }
+                        funcs.push(None);
+                    }
+                    other => panic!("unexpected symtab kind {other}"),
+                }
+            }
+        } else if sub == 6 {
+            let count = read_uleb(&linking, &mut j);
+            for _ in 0..count {
+                let priority = read_uleb(&linking, &mut j);
+                let sym = read_uleb(&linking, &mut j);
+                inits.push((priority, sym));
+            }
+        }
+        j = subend;
+    }
+    inits
+        .into_iter()
+        .map(|(priority, sym)| {
+            let name = funcs[sym as usize].clone().expect("init func is not a named function symbol");
+            (priority, name)
+        })
+        .collect()
+}
+
+#[test]
+fn init_array_entries_are_recorded_as_init_funcs() {
+    // `wasm-ld` builds `__wasm_call_ctors` from WASM_INIT_FUNCS, not from the
+    // `.init_array` data, so every entry must be listed with its priority.
+    let ir = r#"ptr32
+data @ia0 local rodata align 4 = "\00\00\00\00" reloc 0 @first used section ".init_array"
+data @ia1 local rodata align 4 = "\00\00\00\00" reloc 0 @second used section ".init_array.200"
+func @first() -> i32 export {
+block0:
+  a = iconst.i32 1
+  return a
+}
+func @second() -> i32 export {
+block0:
+  b = iconst.i32 2
+  return b
+}
+"#;
+    let m = forge_ir::parse::parse_module(ir).unwrap();
+    let obj = compile_wasm_module(&m);
+    assert_eq!(linking_init_funcs(&obj), vec![(65535, "first".to_string()), (200, "second".to_string())]);
+}
+
+#[test]
+fn runtime_init_array_entries_run_from_call_ctors() {
+    let ir = r#"
+data @init_fn local rodata align 4 = "\00\00\00\00" reloc 0 @set_it used section ".init_array"
+data @flag local data align 4 = "\00\00\00\00"
+func @set_it() local {
+block0:
+  one = iconst.i32 7
+  p = symbol_addr @flag
+  store one, p
+  return
+}
+func @flag_addr() -> i32 export {
+block0:
+  p = symbol_addr @flag
+  return p
+}
+"#;
+    run_in_node(
+        "init-array",
+        ir,
+        r#"
+        assert.equal(typeof e.__wasm_call_ctors, "function");
+        const at = e.flag_addr();
+        assert.equal(memory.getInt32(at, true), 0);
+        e.__wasm_call_ctors();
+        assert.equal(memory.getInt32(at, true), 7);
+    "#,
+    );
 }

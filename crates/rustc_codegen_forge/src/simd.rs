@@ -1369,6 +1369,7 @@ fn validate_simd_intrinsic<'tcx>(
     let n = name.as_str();
     let arg_ty = |fx: &FunctionCx<'_, '_, 'tcx>, i: usize| fx.monomorphize(args[i].node.ty(fx.mir, fx.tcx));
     let is_int = |t: Ty<'tcx>| matches!(t.kind(), ty::Int(_) | ty::Uint(_));
+    let is_float = |t: Ty<'tcx>| matches!(t.kind(), ty::Float(_));
     let check_scalar_lane = |fx: &FunctionCx<'_, '_, 'tcx>, vec_ty: Ty<'tcx>, elem: Ty<'tcx>| {
         if matches!(fx.layout_of(elem).backend_repr, BackendRepr::Scalar(_)) {
             true
@@ -1637,8 +1638,9 @@ fn validate_simd_intrinsic<'tcx>(
             }
         }
         "simd_masked_load" => {
+            let ptr_ty = arg_ty(fx, 1);
             let values_ty = arg_ty(fx, 2);
-            let Some((values_len, _)) = require_simd(fx, values_ty, "third") else { return false };
+            let Some((values_len, values_elem)) = require_simd(fx, values_ty, "third") else { return false };
             if require_simd(fx, ret_ty, "return").is_none() {
                 return false;
             }
@@ -1657,10 +1659,22 @@ fn validate_simd_intrinsic<'tcx>(
                 err(fx, span, name, format_args!("expected mask element type to be an integer, found `{in_elem}`"));
                 return false;
             }
+            if !matches!(ptr_ty.kind(), ty::RawPtr(pointee, _) if *pointee == values_elem) {
+                err(
+                    fx,
+                    span,
+                    name,
+                    format_args!(
+                        "expected element type `{values_elem}` of second argument `{ptr_ty}` to be a pointer to the element type `{values_elem}` of the first argument `{values_ty}`, found `{values_elem}` != `*_ {values_elem}`"
+                    ),
+                );
+                return false;
+            }
         }
         "simd_masked_store" => {
+            let ptr_ty = arg_ty(fx, 1);
             let values_ty = arg_ty(fx, 2);
-            let Some((values_len, _)) = require_simd(fx, values_ty, "third") else { return false };
+            let Some((values_len, values_elem)) = require_simd(fx, values_ty, "third") else { return false };
             if values_len != in_len {
                 err(
                     fx,
@@ -1676,8 +1690,166 @@ fn validate_simd_intrinsic<'tcx>(
                 err(fx, span, name, format_args!("expected mask element type to be an integer, found `{in_elem}`"));
                 return false;
             }
+            if !matches!(ptr_ty.kind(), ty::RawPtr(pointee, mir::Mutability::Mut) if *pointee == values_elem) {
+                err(
+                    fx,
+                    span,
+                    name,
+                    format_args!(
+                        "expected element type `{values_elem}` of second argument `{ptr_ty}` to be a pointer to the element type `{values_elem}` of the first argument `{values_ty}`, found `{values_elem}` != `*mut {values_elem}`"
+                    ),
+                );
+                return false;
+            }
         }
-        _ if n.starts_with("simd_reduce_") => {}
+        "simd_gather" | "simd_scatter" => {
+            let is_scatter = n == "simd_scatter";
+            let ptrs_ty = arg_ty(fx, 1);
+            let Some((ptrs_len, ptr_elem)) = require_simd(fx, ptrs_ty, "second") else { return false };
+            if ptrs_len != in_len {
+                err(
+                    fx,
+                    span,
+                    name,
+                    format_args!(
+                        "expected second argument with length {in_len} (same as input type `{in_ty}`), found `{ptrs_ty}` with length {ptrs_len}"
+                    ),
+                );
+                return false;
+            }
+            let ptr_ok = if is_scatter {
+                matches!(ptr_elem.kind(), ty::RawPtr(pointee, mir::Mutability::Mut) if *pointee == in_elem)
+            } else {
+                matches!(ptr_elem.kind(), ty::RawPtr(pointee, _) if *pointee == in_elem)
+            };
+            if !ptr_ok {
+                let expected_ptr = if is_scatter { "*mut" } else { "*_" };
+                err(
+                    fx,
+                    span,
+                    name,
+                    format_args!(
+                        "expected element type `{ptr_elem}` of second argument `{ptrs_ty}` to be a pointer to the element type `{in_elem}` of the first argument `{in_ty}`, found `{ptr_elem}` != `{expected_ptr} {in_elem}`"
+                    ),
+                );
+                return false;
+            }
+            let mask_ty = arg_ty(fx, 2);
+            let Some((mask_len, mask_elem)) = require_simd(fx, mask_ty, "third") else { return false };
+            if mask_len != in_len {
+                err(
+                    fx,
+                    span,
+                    name,
+                    format_args!(
+                        "expected third argument with length {in_len} (same as input type `{in_ty}`), found `{mask_ty}` with length {mask_len}"
+                    ),
+                );
+                return false;
+            }
+            if !is_int(mask_elem) {
+                err(fx, span, name, format_args!("expected mask element type to be an integer, found `{mask_elem}`"));
+                return false;
+            }
+            if !is_scatter && require_simd(fx, ret_ty, "return").is_none() {
+                return false;
+            }
+        }
+        "simd_saturating_add" | "simd_saturating_sub" => {
+            if !is_int(in_elem) {
+                err(
+                    fx,
+                    span,
+                    name,
+                    format_args!("expected element type `{in_elem}` of vector type `{in_ty}` to be a signed or unsigned integer type"),
+                );
+                return false;
+            }
+            if require_simd(fx, ret_ty, "return").is_none() {
+                return false;
+            }
+        }
+        "simd_shl" | "simd_shr" | "simd_funnel_shl" | "simd_funnel_shr" | "simd_and" | "simd_or" | "simd_xor"
+        | "simd_bswap" | "simd_bitreverse" | "simd_ctlz" | "simd_cttz" | "simd_ctpop" => {
+            if !is_int(in_elem) {
+                err(fx, span, name, format_args!("unsupported operation on `{in_ty}` with element `{in_elem}`"));
+                return false;
+            }
+            if require_simd(fx, ret_ty, "return").is_none() {
+                return false;
+            }
+        }
+        "simd_reduce_add_ordered"
+        | "simd_reduce_mul_ordered"
+        | "simd_reduce_add_unordered"
+        | "simd_reduce_mul_unordered"
+        | "simd_reduce_min"
+        | "simd_reduce_max" => {
+            if ret_ty != in_elem {
+                err(
+                    fx,
+                    span,
+                    name,
+                    format_args!("expected return type `{in_elem}` (element of input `{in_ty}`), found `{ret_ty}`"),
+                );
+                return false;
+            }
+            if !(is_int(in_elem) || is_float(in_elem)) {
+                err(
+                    fx,
+                    span,
+                    name,
+                    format_args!("unsupported {n} from `{in_ty}` with element `{in_elem}` to `{ret_ty}`"),
+                );
+                return false;
+            }
+        }
+        "simd_reduce_and" | "simd_reduce_or" | "simd_reduce_xor" => {
+            if ret_ty != in_elem {
+                err(
+                    fx,
+                    span,
+                    name,
+                    format_args!("expected return type `{in_elem}` (element of input `{in_ty}`), found `{ret_ty}`"),
+                );
+                return false;
+            }
+            if !is_int(in_elem) {
+                err(
+                    fx,
+                    span,
+                    name,
+                    format_args!("unsupported {n} from `{in_ty}` with element `{in_elem}` to `{ret_ty}`"),
+                );
+                return false;
+            }
+        }
+        "simd_reduce_all" | "simd_reduce_any" => {
+            if !ret_ty.is_bool() {
+                err(fx, span, name, format_args!("expected return type `bool`, found `{ret_ty}`"));
+                return false;
+            }
+            if !is_int(in_elem) {
+                err(
+                    fx,
+                    span,
+                    name,
+                    format_args!("unsupported {n} from `{in_ty}` with element `{in_elem}` to `{ret_ty}`"),
+                );
+                return false;
+            }
+        }
+        _ if n.starts_with("simd_reduce_") => {
+            if ret_ty != in_elem {
+                err(
+                    fx,
+                    span,
+                    name,
+                    format_args!("expected return type `{in_elem}` (element of input `{in_ty}`), found `{ret_ty}`"),
+                );
+                return false;
+            }
+        }
         _ => {
             if !ret_ty.is_unit() && require_simd(fx, ret_ty, "return").is_none() {
                 return false;
@@ -1792,6 +1964,16 @@ pub(crate) fn codegen_simd_intrinsic_call<'tcx>(
                     let lb = CValue::by_val(b, l.layout);
                     let bop = if n == "simd_saturating_add" { mir::BinOp::Add } else { mir::BinOp::Sub };
                     crate::num::codegen_saturating_int_binop(fx, bop, la, lb).load_scalar(fx)
+                } else if n == "simd_rem" && l.ty.is_float() {
+                    if l.ty == Type::F16 {
+                        let a = fx.bcx.unary(UnaryOp::FPromote, Type::F32, a);
+                        let b = fx.bcx.unary(UnaryOp::FPromote, Type::F32, b);
+                        let r = fx.lib_call("fmodf", &[Type::F32, Type::F32], &[Type::F32], &[a, b])[0];
+                        fx.bcx.unary(UnaryOp::FDemote, Type::F16, r)
+                    } else {
+                        let name = if l.ty == Type::F32 { "fmodf" } else { "fmod" };
+                        fx.lib_call(name, &[l.ty, l.ty], &[l.ty], &[a, b])[0]
+                    }
                 } else {
                     let bop = if l.ty.is_float() {
                         match n {
@@ -1857,6 +2039,38 @@ pub(crate) fn codegen_simd_intrinsic_call<'tcx>(
                     _ => UnaryOp::Popcnt,
                 };
                 let v = if uop == UnaryOp::Bswap && l.ty == Type::I8 { a } else { fx.bcx.unary(uop, l.ty, a) };
+                write_lane(fx, d.ptr, &l, i, v);
+            }
+            finish_dest(fx, d);
+        }
+        "simd_funnel_shl" | "simd_funnel_shr" => {
+            let (x, y, z) = (op(fx, 0), op(fx, 1), op(fx, 2));
+            let l = lanes(fx, x.layout().ty);
+            let bits = l.ty.bits() as i64;
+            let mask = fx.bcx.iconst(l.ty, bits - 1);
+            let width = fx.bcx.iconst(l.ty, bits);
+            let zero = fx.bcx.iconst(l.ty, 0);
+            let (px, py, pz) = (mem(fx, x), mem(fx, y), mem(fx, z));
+            let d = dest(fx, ret);
+            for i in 0..l.count {
+                let a = read_lane(fx, px, &l, i);
+                let b = read_lane(fx, py, &l, i);
+                let s = read_lane(fx, pz, &l, i);
+                let k = fx.bcx.binary(BinaryOp::Band, s, mask);
+                let diff = fx.bcx.binary(BinaryOp::Isub, width, k);
+                let inv = fx.bcx.binary(BinaryOp::Band, diff, mask);
+                let is_zero = fx.bcx.icmp(IntCC::Eq, k, zero);
+                let v = if n == "simd_funnel_shl" {
+                    let hi = fx.bcx.binary(BinaryOp::Ishl, a, k);
+                    let lo = fx.bcx.binary(BinaryOp::Ushr, b, inv);
+                    let combined = fx.bcx.binary(BinaryOp::Bor, hi, lo);
+                    fx.bcx.select(is_zero, a, combined)
+                } else {
+                    let hi = fx.bcx.binary(BinaryOp::Ishl, a, inv);
+                    let lo = fx.bcx.binary(BinaryOp::Ushr, b, k);
+                    let combined = fx.bcx.binary(BinaryOp::Bor, hi, lo);
+                    fx.bcx.select(is_zero, b, combined)
+                };
                 write_lane(fx, d.ptr, &l, i, v);
             }
             finish_dest(fx, d);
@@ -3174,8 +3388,10 @@ impl X86Expose {
             if token.eq_ignore_ascii_case("avx") {
                 out.avx = true;
             } else if token.eq_ignore_ascii_case("avx2") {
+                out.avx = true;
                 out.avx2 = true;
             } else if token.eq_ignore_ascii_case("fma") {
+                out.avx = true;
                 out.fma = true;
             }
         }
@@ -4844,9 +5060,25 @@ fn avx_compare<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, x: CValue<'tcx>, y: CVal
 /// Any unhandled intrinsic in an exposed family must fail compilation with
 /// `span_fatal` rather than silently lowering to a runtime `abort()`.
 fn x86_family_exposed(rest: &str) -> bool {
-    // 256-bit / 512-bit variants (e.g. VPCLMULQDQ, VAES) belong to wider
-    // families that remain hidden behind CPUID masking.
-    if rest.ends_with(".256") || rest.ends_with(".512") {
+    x86_family_exposed_with(rest, x86_expose())
+}
+
+fn x86_family_exposed_with(rest: &str, expose: X86Expose) -> bool {
+    if rest.ends_with(".512") {
+        return false;
+    }
+    if expose.avx && rest.starts_with("avx.") {
+        return true;
+    }
+    if expose.avx2 && rest.starts_with("avx2.") {
+        return true;
+    }
+    if expose.fma && rest.starts_with("fma.") {
+        return true;
+    }
+    // 256-bit variants of non-AVX families (e.g. VPCLMULQDQ, VAES) remain
+    // hidden behind CPUID masking.
+    if rest.ends_with(".256") {
         return false;
     }
     rest.starts_with("sse.")
@@ -6344,7 +6576,7 @@ fn codegen_x86_pcmpstr<'tcx>(
 mod x86_cpuid_tests {
     use super::{
         CpuidReg, X86_KEPT, X86Expose, X86ExposeGroup, x86_cpuid_keep_mask_for,
-        x86_cpuid_kept_feature_with, x86_family_exposed,
+        x86_cpuid_kept_feature_with, x86_family_exposed_with,
     };
 
     /// Pure reference of the masking applied by `codegen_cpuid` to `(eax, ebx, ecx, edx)`.
@@ -6534,13 +6766,29 @@ mod x86_cpuid_tests {
             assert!(!x86_cpuid_kept_feature_with(still_masked, expose), "{still_masked} must stay masked");
         }
 
-        // Individual opt-ins only toggle their own family.
+        // Individual opt-ins toggle their own family; avx2 and fma imply avx.
         let avx_only = X86Expose::parse("avx");
         assert_eq!(mask_cpuid(1, 0, all, avx_only)[2] ^ def_l1, (1 << 26) | (1 << 27) | (1 << 28));
         assert_eq!(mask_cpuid(7, 0, all, avx_only)[1], def_l7);
         assert!(x86_cpuid_kept_feature_with("avx", avx_only));
         assert!(!x86_cpuid_kept_feature_with("avx2", avx_only));
         assert!(!x86_cpuid_kept_feature_with("fma", avx_only));
+
+        let avx2_opt = X86Expose::parse("avx2");
+        assert!(avx2_opt.avx && avx2_opt.avx2 && !avx2_opt.fma);
+        assert_eq!(mask_cpuid(1, 0, all, avx2_opt)[2] ^ def_l1, (1 << 26) | (1 << 27) | (1 << 28));
+        assert_eq!(mask_cpuid(7, 0, all, avx2_opt)[1] ^ def_l7, 1 << 5);
+        assert!(x86_cpuid_kept_feature_with("avx", avx2_opt));
+        assert!(x86_cpuid_kept_feature_with("avx2", avx2_opt));
+        assert!(!x86_cpuid_kept_feature_with("fma", avx2_opt));
+
+        let fma_opt = X86Expose::parse("fma");
+        assert!(fma_opt.avx && fma_opt.fma && !fma_opt.avx2);
+        assert_eq!(mask_cpuid(1, 0, all, fma_opt)[2] ^ def_l1, (1 << 12) | (1 << 26) | (1 << 27) | (1 << 28));
+        assert_eq!(mask_cpuid(7, 0, all, fma_opt)[1], def_l7);
+        assert!(x86_cpuid_kept_feature_with("avx", fma_opt));
+        assert!(x86_cpuid_kept_feature_with("fma", fma_opt));
+        assert!(!x86_cpuid_kept_feature_with("avx2", fma_opt));
     }
 
     #[test]
@@ -6563,7 +6811,10 @@ mod x86_cpuid_tests {
             "bmi.bextr.32",
             "bmi2.pdep.64",
         ] {
-            assert!(x86_family_exposed(exposed), "`{exposed}` should be treated as exposed");
+            assert!(
+                x86_family_exposed_with(exposed, X86Expose::DEFAULT),
+                "`{exposed}` should be treated as exposed"
+            );
         }
         for hidden in [
             "avx.hadd.ps.256",
@@ -6584,7 +6835,39 @@ mod x86_cpuid_tests {
             "vcvtps2ph.128",
             "sse4a.extrq",
         ] {
-            assert!(!x86_family_exposed(hidden), "`{hidden}` should remain hidden");
+            assert!(
+                !x86_family_exposed_with(hidden, X86Expose::DEFAULT),
+                "`{hidden}` should remain hidden"
+            );
+        }
+
+        // FORGE_X86_EXPOSE exposes matching avx/avx2/fma families to span_fatal
+        // while keeping AVX-512, VPCLMULQDQ, VAES, and F16C hidden.
+        let avx_only = X86Expose::parse("avx");
+        assert!(x86_family_exposed_with("avx.hadd.ps.256", avx_only));
+        assert!(!x86_family_exposed_with("avx2.pshuf.b", avx_only));
+        assert!(!x86_family_exposed_with("fma.vfmadd.ps", avx_only));
+
+        let avx2 = X86Expose::parse("avx2");
+        assert!(x86_family_exposed_with("avx.hadd.ps.256", avx2));
+        assert!(x86_family_exposed_with("avx2.pshuf.b", avx2));
+        assert!(!x86_family_exposed_with("fma.vfmadd.ps", avx2));
+
+        let all = X86Expose::parse("avx,avx2,fma");
+        assert!(x86_family_exposed_with("avx.hadd.ps.256", all));
+        assert!(x86_family_exposed_with("avx2.pshuf.b", all));
+        assert!(x86_family_exposed_with("fma.vfmadd.ps", all));
+        assert!(x86_family_exposed_with("fma.vfmadd.ps.256", all));
+        for still_hidden in [
+            "avx512.mask.add.ps.512",
+            "pclmulqdq.256",
+            "pclmulqdq.512",
+            "aesni.aesenc.256",
+            "aesni.aesenc.512",
+            "vcvtps2ph.128",
+            "vcvtps2ph.256",
+        ] {
+            assert!(!x86_family_exposed_with(still_hidden, all), "`{still_hidden}` must stay hidden");
         }
     }
 

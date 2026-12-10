@@ -106,7 +106,9 @@ fn swap_loads(f: &mut Function) -> bool {
                 k += 1;
                 continue;
             }
-            let (Ok(op), Ok(oq)) = (i32::try_from(offset as i64 + p.1), i32::try_from(offset as i64 + q.1)) else {
+            let op = (offset as i64).checked_add(p.1).and_then(|o| i32::try_from(o).ok());
+            let oq = (offset as i64).checked_add(q.1).and_then(|o| i32::try_from(o).ok());
+            let (Some(op), Some(oq)) = (op, oq) else {
                 k += 1;
                 continue;
             };
@@ -203,6 +205,12 @@ fn dereferenceable_load(f: &Function, i: Inst) -> bool {
     })
 }
 
+/// Whether `[off, off + size)` stays inside `[base, base + len)` without
+/// wrapping the offset arithmetic: a wrapped end must not look in range.
+fn within(off: i64, size: i64, base: i64, len: i64) -> bool {
+    base <= off && off.checked_add(size).zip(base.checked_add(len)).is_some_and(|(end, limit)| end <= limit)
+}
+
 /// A load that may run early: the join block loads a range covering it
 /// before any side effect, so if it could fault the program faults anyway
 /// (e.g. `(a.0, a.1) < (b.0, b.1)` on slice elements that are then copied
@@ -220,7 +228,7 @@ fn covered_load(f: &Function, i: Inst, join: Block) -> bool {
     let s1 = ty.bytes() as i64;
     // In-bounds loads from this function's stack slots cannot fault.
     if let Base::Slot(s) = b1 {
-        return o1 >= 0 && o1 + s1 <= f.slots[s.index()].size as i64;
+        return within(o1, s1, 0, f.slots[s.index()].size as i64);
     }
     // Follow unconditional jumps from the join (inlined comparators end in
     // a block that jumps on to the code using the result).
@@ -232,7 +240,7 @@ fn covered_load(f: &Function, i: Inst, join: Block) -> bool {
             match *f.inst(j) {
                 InstData::Load { ty: t2, flags: fl2, addr: a2, offset: off2 } if !fl2.contains(MemFlags::VOLATILE) => {
                     let (b2, o2) = decompose(f, a2, off2 as i64);
-                    if b2 == b1 && o2 <= o1 && o1 + s1 <= o2 + t2.bytes() as i64 {
+                    if b2 == b1 && within(o1, s1, o2, t2.bytes() as i64) {
                         return true;
                     }
                 }
@@ -240,7 +248,9 @@ fn covered_load(f: &Function, i: Inst, join: Block) -> bool {
                 // element moved into the scratch buffer of a partition).
                 InstData::MemOp { kind: MemOpKind::Copy | MemOpKind::Move, args: [_, src, n] } => {
                     let (b2, o2) = decompose(f, src, 0);
-                    return crate::util::iconst_of(f, n).is_some_and(|(_, len)| b2 == b1 && o2 <= o1 && o1 + s1 <= o2 + len as i64);
+                    return crate::util::iconst_of(f, n)
+                        .and_then(|(_, len)| i64::try_from(len).ok())
+                        .is_some_and(|len| b2 == b1 && within(o1, s1, o2, len));
                 }
                 ref d if d.is_pure() => {}
                 _ => return false,
@@ -298,7 +308,7 @@ pub(crate) fn loaded_before_in(f: &Function, cfg: &forge_ir::analysis::Cfg, dt: 
         let cover = ins.iter().rposition(|&j| match *f.inst(j) {
             InstData::Load { ty: t2, flags: fl2, addr: a2, offset: off2 } if !fl2.contains(MemFlags::VOLATILE) => {
                 let (b2, o2) = decompose(f, a2, off2 as i64);
-                b2 == b1 && o2 <= o1 && o1 + s1 <= o2 + t2.bytes() as i64
+                b2 == b1 && within(o1, s1, o2, t2.bytes() as i64)
             }
             _ => false,
         });
@@ -834,4 +844,77 @@ block0(v0: i8, v1: i64, v2: i64):
             forge_ir::verify::verify_function(f, Some(&module.decls)).unwrap();
         }
     }
+
+    /// A wrapped offset must not look like it stays inside the join's load:
+    /// `p + 2^63 - 8` names memory far away, so the join's 8 bytes at `p` do
+    /// not prove the side load readable. Same for a stack slot.
+    #[test]
+    fn a_wrapped_side_load_offset_is_not_covered_by_the_join_load() {
+        let mut m = forge_ir::parse::parse_module(
+            r#"
+func @f(i8, i64) -> i64 export {
+block0(c: i8, p: i64):
+  brif c, block1, block2
+block1:
+  big = iconst.i64 9223372036854775800
+  at = iadd p, big
+  v = load.i64 at
+  jump block3
+block2:
+  jump block3
+block3:
+  j = load.i64 notrap p
+  return j
+}
+func @g(i8) -> i64 export {
+  ss0 = slot 8 align 8
+block0(c: i8):
+  s = stack_addr ss0
+  brif c, block1, block2
+block1:
+  big = iconst.i64 9223372036854775800
+  at = iadd s, big
+  v = load.i64 at
+  jump block3
+block2:
+  jump block3
+block3:
+  j = load.i64 notrap s
+  return j
+}
+"#,
+        )
+        .unwrap();
+        for f in m.bodies.iter_mut().flatten() {
+            assert!(!ifconv(f), "{}", forge_ir::print::function_to_string(f, Some(&m.decls)));
+        }
+    }
+
+    /// `1 + i64::MAX` wraps i64: the load offsets are not the ones the select
+    /// arms name, so the pair is left alone.
+    #[test]
+    fn a_swap_offset_that_overflows_i64_is_not_swapped() {
+        let mut m = forge_ir::parse::parse_module(
+            r#"
+func @f(i8, i64) -> i64 export {
+block0(c: i8, p: i64):
+  big = iconst.i64 9223372036854775807
+  zero = iconst.i64 0
+  s = select c, big, zero
+  a = iadd p, s
+  x = load.i64 notrap a+1
+  t = select c, zero, big
+  b = iadd p, t
+  y = load.i64 notrap b+1
+  r = iadd x, y
+  return r
+}
+"#,
+        )
+        .unwrap();
+        let f = m.bodies[0].as_mut().unwrap();
+        assert!(!swap_loads(f));
+        forge_ir::verify::verify_function(f, Some(&m.decls)).unwrap();
+    }
+
 }

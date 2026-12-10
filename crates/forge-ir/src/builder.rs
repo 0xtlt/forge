@@ -246,11 +246,7 @@ impl<'a> FunctionBuilder<'a> {
             val
         } else if no_preds {
             // Undefined (or entry block): materialize a zero.
-            let inst = self.zero_inst(ty);
-            let entry_like = b;
-            let insts = &mut self.func.blocks[entry_like.index()].insts;
-            insts.insert(0, inst);
-            self.func.first_result(inst)
+            self.materialize_zero(b, ty)
         } else {
             let p = self.func.append_block_param(b, ty);
             self.ssa.record_def(var, b, p);
@@ -261,13 +257,32 @@ impl<'a> FunctionBuilder<'a> {
         val
     }
 
-    fn zero_inst(&mut self, ty: Type) -> Inst {
-        if ty == Type::V128 {
-            self.func.make_inst(InstData::Vconst { bits: [0, 0] }, &[ty])
-        } else if ty.is_float() {
-            self.func.make_inst(InstData::Fconst { ty, bits: 0 }, &[ty])
-        } else {
-            self.func.make_inst(InstData::Iconst { ty, imm: 0 }, &[ty])
+    fn materialize_zero(&mut self, b: Block, ty: Type) -> Value {
+        match ty {
+            Type::V256 => {
+                let lo = self.func.make_inst(InstData::Vconst { bits: [0, 0] }, &[Type::V128]);
+                let lo_val = self.func.first_result(lo);
+                let wide = self.func.make_inst(InstData::VConcat { args: [lo_val, lo_val] }, &[Type::V256]);
+                let insts = &mut self.func.blocks[b.index()].insts;
+                insts.insert(0, lo);
+                insts.insert(1, wide);
+                self.func.first_result(wide)
+            }
+            Type::V128 => {
+                let inst = self.func.make_inst(InstData::Vconst { bits: [0, 0] }, &[ty]);
+                self.func.blocks[b.index()].insts.insert(0, inst);
+                self.func.first_result(inst)
+            }
+            Type::F16 | Type::F32 | Type::F64 => {
+                let inst = self.func.make_inst(InstData::Fconst { ty, bits: 0 }, &[ty]);
+                self.func.blocks[b.index()].insts.insert(0, inst);
+                self.func.first_result(inst)
+            }
+            Type::I8 | Type::I16 | Type::I32 | Type::I64 | Type::I128 => {
+                let inst = self.func.make_inst(InstData::Iconst { ty, imm: 0 }, &[ty]);
+                self.func.blocks[b.index()].insts.insert(0, inst);
+                self.func.first_result(inst)
+            }
         }
     }
 
@@ -399,33 +414,34 @@ impl<'a> FunctionBuilder<'a> {
         let ty = self.ty(a);
         self.ins1(InstData::Select { cond, args: [a, b] }, ty)
     }
-    // ---- 128-bit vectors (see `VecShape` for the ops allowed per shape) ----
+    // ---- vectors (see `VecShape` for the ops allowed per shape) ----
     pub fn vconst(&mut self, bits: u128) -> Value {
         self.ins1(InstData::Vconst { bits: [bits as u64, (bits >> 64) as u64] }, Type::V128)
     }
     pub fn splat(&mut self, shape: VecShape, arg: Value) -> Value {
-        self.ins1(InstData::Splat { shape, arg }, Type::V128)
+        self.ins1(InstData::Splat { shape, arg }, shape.vec_type())
     }
     pub fn extract_lane(&mut self, shape: VecShape, v: Value, lane: u8) -> Value {
         self.ins1(InstData::ExtractLane { shape, lane, arg: v }, shape.lane_ty())
     }
     pub fn insert_lane(&mut self, shape: VecShape, v: Value, lane: u8, x: Value) -> Value {
-        self.ins1(InstData::InsertLane { shape, lane, args: [v, x] }, Type::V128)
+        self.ins1(InstData::InsertLane { shape, lane, args: [v, x] }, shape.vec_type())
     }
     pub fn vunary(&mut self, op: UnaryOp, shape: VecShape, arg: Value) -> Value {
-        self.ins1(InstData::VUnary { op, shape, arg }, Type::V128)
+        self.ins1(InstData::VUnary { op, shape, arg }, shape.vec_type())
     }
     pub fn vbinary(&mut self, op: BinaryOp, shape: VecShape, a: Value, b: Value) -> Value {
-        self.ins1(InstData::VBinary { op, shape, args: [a, b] }, Type::V128)
+        self.ins1(InstData::VBinary { op, shape, args: [a, b] }, shape.vec_type())
     }
     pub fn vicmp(&mut self, cc: IntCC, shape: VecShape, a: Value, b: Value) -> Value {
-        self.ins1(InstData::VIcmp { cc, shape, args: [a, b] }, Type::V128)
+        self.ins1(InstData::VIcmp { cc, shape, args: [a, b] }, shape.vec_type())
     }
     pub fn vfcmp(&mut self, cc: FloatCC, shape: VecShape, a: Value, b: Value) -> Value {
-        self.ins1(InstData::VFcmp { cc, shape, args: [a, b] }, Type::V128)
+        self.ins1(InstData::VFcmp { cc, shape, args: [a, b] }, shape.vec_type())
     }
     pub fn vselect(&mut self, mask: Value, a: Value, b: Value) -> Value {
-        self.ins1(InstData::VSelect { args: [mask, a, b] }, Type::V128)
+        let ty = self.ty(mask);
+        self.ins1(InstData::VSelect { args: [mask, a, b] }, ty)
     }
     pub fn shuffle(&mut self, a: Value, b: Value, idx: [u8; 16]) -> Value {
         self.ins1(InstData::Shuffle { args: [a, b], idx }, Type::V128)
@@ -436,6 +452,12 @@ impl<'a> FunctionBuilder<'a> {
     }
     pub fn vreduce(&mut self, op: BinaryOp, shape: VecShape, v: Value) -> Value {
         self.ins1(InstData::VReduce { op, shape, arg: v }, shape.lane_ty())
+    }
+    pub fn vconcat(&mut self, lo: Value, hi: Value) -> Value {
+        self.ins1(InstData::VConcat { args: [lo, hi] }, Type::V256)
+    }
+    pub fn vhalf(&mut self, hi: bool, v: Value) -> Value {
+        self.ins1(InstData::VHalf { hi, arg: v }, Type::V128)
     }
     /// Converts an integer to `ty` by sign/zero extension or truncation.
     pub fn int_cast(&mut self, v: Value, ty: Type, signed: bool) -> Value {

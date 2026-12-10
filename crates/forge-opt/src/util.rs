@@ -191,9 +191,8 @@ pub fn const_data(ty: Type, bits: u128) -> Option<InstData> {
             (imm as i128 as u128 == bits).then_some(InstData::Iconst { ty, imm })
         }
         Type::I64 => Some(InstData::Iconst { ty, imm: bits as u64 as i64 }),
-        // No v128 constants in the IR.
-        Type::V128 => None,
-        _ => Some(InstData::Iconst { ty, imm: mask(ty, bits) as i64 }),
+        Type::I8 | Type::I16 | Type::I32 => Some(InstData::Iconst { ty, imm: mask(ty, bits) as i64 }),
+        Type::V128 | Type::V256 => None,
     }
 }
 
@@ -956,7 +955,8 @@ pub fn resolve_args(f: &mut Function, inst: Inst) {
         | InstData::ExtractLane { arg, .. }
         | InstData::VUnary { arg, .. }
         | InstData::VReduce { arg, .. }
-        | InstData::VBitmask { arg, .. } => r(arg),
+        | InstData::VBitmask { arg, .. }
+        | InstData::VHalf { arg, .. } => r(arg),
         InstData::VSelect { args } => {
             for a in args.iter_mut() {
                 r(a);
@@ -970,7 +970,8 @@ pub fn resolve_args(f: &mut Function, inst: Inst) {
         | InstData::VBinary { args, .. }
         | InstData::VIcmp { args, .. }
         | InstData::VFcmp { args, .. }
-        | InstData::Shuffle { args, .. } => {
+        | InstData::Shuffle { args, .. }
+        | InstData::VConcat { args } => {
             let [a, b] = args;
             r(a);
             r(b);
@@ -1052,7 +1053,8 @@ pub fn resolve_args_bloom(f: &mut Function, inst: Inst, bloom: u64) {
         | InstData::ExtractLane { arg, .. }
         | InstData::VUnary { arg, .. }
         | InstData::VReduce { arg, .. }
-        | InstData::VBitmask { arg, .. } => r(arg),
+        | InstData::VBitmask { arg, .. }
+        | InstData::VHalf { arg, .. } => r(arg),
         InstData::VSelect { args } => {
             for a in args.iter_mut() {
                 r(a);
@@ -1066,7 +1068,8 @@ pub fn resolve_args_bloom(f: &mut Function, inst: Inst, bloom: u64) {
         | InstData::VBinary { args, .. }
         | InstData::VIcmp { args, .. }
         | InstData::VFcmp { args, .. }
-        | InstData::Shuffle { args, .. } => {
+        | InstData::Shuffle { args, .. }
+        | InstData::VConcat { args } => {
             let [a, b] = args;
             r(a);
             r(b);
