@@ -3531,7 +3531,7 @@ data @bad local rodata align 4 = "\00\00\00\00" reloc 0 @target section "__wasm_
     assert!(err.contains("link_section") && err.contains("relocations"), "unexpected error: {err}");
 
     // 2. Reserved object-format custom section names are rejected cleanly.
-    for reserved in ["linking", "target_features", "reloc.CODE", "reloc.DATA"] {
+    for reserved in ["linking", "name", "producers", "target_features", "dylink.0", "reloc.CODE", "reloc.DATA"] {
         let ir = format!("ptr32\ndata @bad local rodata align 1 = \"x\" section \"{reserved}\"\n");
         let m = forge_ir::parse::parse_module(&ir).unwrap();
         let err = object::write(&triple, &m.decls, &[], None).unwrap_err();
