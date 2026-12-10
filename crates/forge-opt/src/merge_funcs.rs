@@ -131,6 +131,7 @@ fn same_tables(f: &Function, g: &Function) -> bool {
 fn same_pre_late_facts(f: &Function, g: &Function) -> bool {
     f.opt_cap == g.opt_cap
         && f.opt_size == g.opt_size
+        && f.pre_opt == g.pre_opt
         && f.ro_args == g.ro_args
         && f.noalias_args == g.noalias_args
         && f.deref_args == g.deref_args
@@ -2864,5 +2865,54 @@ block0(n: i64):
         run_sized(&mut m, 0);
         forge_ir::verify::verify_module(&m).unwrap();
         println!("===BEGIN===\n{m}\n===END===");
+    }
+
+    /// A body its producing crate already optimized (`pre_opt`) and a fresh
+    /// one make different inlining decisions in the late pipeline: the
+    /// inliner judges a callee once in the first and afresh in the second.
+    /// The pre-late merge keeps `opt_cap`, `opt_size`, argument facts and
+    /// PGO counts apart for the same reason; `pre_opt`, which the late
+    /// inliner reads, was not in that list.
+    #[test]
+    fn pre_late_merge_keeps_pre_opt_apart() {
+        let mut m = forge_ir::parse::parse_module(r#"
+func @a(i64) -> i64 local {
+block0(x: i64):
+  y = iadd x, x
+  z = imul y, x
+  return z
+}
+func @b(i64) -> i64 local {
+block0(x: i64):
+  y = iadd x, x
+  z = imul y, x
+  return z
+}
+func @driver(i64) -> i64 export {
+block0(x: i64):
+  p = call @a(x)
+  q = call @b(p)
+  return q
+}
+"#).unwrap();
+        m.decls.whole_program = true;
+        let a = m.decls.func_by_name("a").unwrap();
+        let b = m.decls.func_by_name("b").unwrap();
+        m.bodies[a.index()].as_mut().unwrap().pre_opt = true;
+        let orig = m.clone();
+        let driver = orig.decls.func_by_name("driver").unwrap();
+        let args = [forge_interp::Val::i64(7)];
+        let before = forge_interp::run_outcome(&orig, driver, &args, 10_000);
+
+        merge_direct_duplicates_pre_late(&mut m);
+        forge_ir::verify::verify_module(&m).unwrap();
+        assert!(m.body(b).is_some(), "a pre_opt body must not share with a fresh one:\n{m}");
+        forge_interp::check_refines(&before, &forge_interp::run_outcome(&m, driver, &args, 10_000)).unwrap();
+
+        // After the late pipeline the policy has no consumer left, so the
+        // post-late merge may still share identical bodies.
+        merge_direct_duplicates(&mut m);
+        assert!(m.body(b).is_none(), "{m}");
+        forge_interp::check_refines(&before, &forge_interp::run_outcome(&m, driver, &args, 10_000)).unwrap();
     }
 }
