@@ -80,8 +80,10 @@ A value is never an option: `--out-dir --dry-run` is refused. `--flag=<value>`
 passes a value that starts with `-`.
 
 targets:
-  macos-arm64, macos-x64, linux-x64 (musl), linux-arm64 (musl), linux-x64-gnu, linux-arm64-gnu,
-  windows-x64 (msvc), windows-gnu, wasm (wasm32-unknown-unknown), wasi (wasm32-wasip1),
+  macos-arm64, macos-x64, linux-x64 / linux-x64-musl (musl), linux-arm64 / linux-arm64-musl (musl),
+  linux-x64-gnu, linux-arm64-gnu,
+  windows / windows-x64 / windows-msvc (msvc), windows-gnu,
+  wasm / wasm32 (wasm32-unknown-unknown), wasi / wasip1 (wasm32-wasip1),
   macos / linux / linux-musl / linux-gnu (the host's architecture), host,
   all-desktop (macos-arm64, macos-x64, linux-x64, linux-arm64, windows-x64)
 
@@ -1802,6 +1804,18 @@ mod tests {
         }
         // Each alias of the table above is in ALIASES, and the other way.
         assert_eq!(expected.len(), ALIASES.len());
+    }
+
+    #[test]
+    fn the_help_names_every_target() {
+        // A name resolve_spec takes and --help does not show is a name only
+        // the source knows: `windows` is MSVC, not the GNU target a Windows
+        // user with MinGW might expect.
+        let named = |name: &str| HELP.split(|c: char| !(c.is_ascii_alphanumeric() || c == '-')).any(|word| word == name);
+        for name in ALIASES.iter().map(|(alias, _)| *alias).chain(HOST_ARCH_ALIASES.iter().map(|(alias, _)| *alias)) {
+            assert!(named(name), "`{name}` is a target name but not in --help");
+        }
+        assert!(named("host"));
     }
 
     #[test]
