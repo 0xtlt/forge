@@ -304,69 +304,63 @@ impl Scheduler {
 
     #[cfg(test)]
     fn acquire(&self) -> io::Result<Permit> {
-        let (permit, _) = self.acquire_with_memory_policy(0, None)?;
+        let (permit, _, _) = self.acquire_with_memory_policy(0, None)?;
         Ok(permit)
     }
 
-    fn acquire_with_memory(
-        &self,
-        est_rss: u64,
-        explicit_cap: Option<u64>,
-        mem_enabled: bool,
-    ) -> io::Result<(Permit, Option<MemoryReservation>)> {
-        let policy = mem_enabled.then(|| mem::active_policy(explicit_cap)).flatten();
-        self.acquire_with_memory_policy(est_rss, policy)
-    }
-
+    /// Waits for memory, then for a CPU slot. A job that memory holds back
+    /// takes no slot, not even to look, and does not ask the brokers for
+    /// one ([`Scheduler::contended`]): the jobs that run keep every core,
+    /// finish sooner and free the memory. Once admitted, the job keeps its
+    /// reservation while it waits for a slot, so that the jobs behind it do
+    /// not take its memory. Also says how long memory held it back, and why.
     fn acquire_with_memory_policy(
         &self,
         est_rss: u64,
         policy: Option<mem::PolicySource>,
-    ) -> io::Result<(Permit, Option<MemoryReservation>)> {
-        let started = Instant::now();
-        let mut checked = started;
+    ) -> io::Result<(Permit, Option<MemoryReservation>, Option<mem::Held>)> {
+        let mut gate = policy.map(|source| mem::Gate::new(&self.root, source, est_rss));
+        let mut admitted = gate.is_none();
+        let mut reservation = None;
+        let mut checked = Instant::now();
         let mut waiting = None;
         let mut pause = WAIT.0;
         loop {
-            if let Some(permit) = self.try_acquire()? {
-                if let Some(ref src) = policy {
-                    // Acquire the cheap CPU slot FIRST, then check memory
-                    // reservation so CPU-contended waiters do not hammer
-                    // `mem.lock`, `/proc`, and `mem-state.tsv`.
-                    match mem::try_reserve(&self.root, src, est_rss) {
-                        Ok(mem::ReserveOutcome::Reserved(reservation)) => {
-                            return Ok((permit, Some(reservation)));
-                        }
-                        Ok(mem::ReserveOutcome::AdmitBypass) => {
-                            return Ok((permit, None));
-                        }
-                        Ok(mem::ReserveOutcome::Denied) => {
-                            // Memory refused: release the CPU slot immediately
-                            // and drop `waiting` so active heavy jobs keep all
-                            // idle cores to finish faster and free RAM.
-                            drop(permit);
-                            waiting = None;
-                        }
-                        Err(_) => {
-                            // Memory-subsystem I/O error: disable only memory
-                            // gating while keeping CPU scheduling active.
-                            return Ok((permit, None));
-                        }
+            if !admitted && let Some(g) = &mut gate {
+                admitted = match g.poll() {
+                    mem::Admit::Reserved(r) => {
+                        reservation = Some(r);
+                        true
                     }
-                } else {
-                    return Ok((permit, None));
+                    mem::Admit::Bypass => true,
+                    mem::Admit::Wait => false,
+                };
+                if admitted {
+                    pause = WAIT.0;
                 }
-            } else if waiting.is_none() {
-                // Seen by the brokers ([`Scheduler::contended`]).
-                waiting = Some(Handle::new(open(&self.root.join("waiting"))?).lock_shared()?);
+            }
+            if admitted {
+                if let Some(permit) = self.try_acquire()? {
+                    return Ok((permit, reservation, gate.as_ref().and_then(mem::Gate::held)));
+                }
+                if waiting.is_none() {
+                    // Seen by the brokers ([`Scheduler::contended`]).
+                    waiting = Some(Handle::new(open(&self.root.join("waiting"))?).lock_shared()?);
+                }
             }
             std::thread::sleep(pause);
-            pause = (pause * 2).min(WAIT.1);
-            // A build stopped from its terminal keeps its slots for as
-            // long as it is stopped, and uses no CPU.
+            // Memory comes back when a rustc ends: polling it less often
+            // keeps the waiters off `mem.lock`.
+            pause = (pause * 2).min(if admitted { WAIT.1 } else { mem::POLL });
+            // A build stopped from its terminal keeps its slots and its
+            // memory for as long as it is stopped, and uses no CPU.
             if checked.elapsed() >= SUSPICION {
                 checked = Instant::now();
-                if stopped(&self.machine.holders()) {
+                let mut holders = self.machine.holders();
+                if !admitted {
+                    holders.extend(mem::holders(&self.root));
+                }
+                if stopped(&holders) {
                     return Err(io::Error::other("a holder of a slot is stopped"));
                 }
             }
@@ -465,13 +459,14 @@ impl Lease {
             Some((scheduler, alive)) => {
                 let jobserver = std::env::var_os(JOBSERVER).is_some();
                 let mem_enabled = mem::memory_gating_enabled();
-                let explicit_cap = mem::max_memory_from_env();
-                let est_rss = if mem_enabled {
-                    job.as_ref().map_or(mem::DEFAULT_ESTIMATED_RSS, |j| mem::lookup_crate_rss(&scheduler.root, j))
+                let (est_rss, policy) = if mem_enabled {
+                    let est_rss = job.as_ref().map_or(mem::DEFAULT_ESTIMATED_RSS, |j| mem::lookup_crate_rss(&scheduler.root, j));
+                    (est_rss, mem::active_policy(mem::max_memory_from_env()))
                 } else {
-                    mem::DEFAULT_ESTIMATED_RSS
+                    (mem::DEFAULT_ESTIMATED_RSS, None)
                 };
-                Lease::of_with_memory(&scheduler, alive, jobserver, job, est_rss, explicit_cap, mem_enabled)
+                let session = std::env::var_os("__FORGE_SESSION").map(PathBuf::from);
+                Lease::of_with_memory(&scheduler, alive, jobserver, job, est_rss, policy, mem_enabled, session.as_deref())
             }
             None => Lease::default(),
         }
@@ -480,21 +475,30 @@ impl Lease {
     /// `jobserver`: rustc has one that is not cargo's own.
     #[cfg_attr(not(test), allow(dead_code))]
     fn of(scheduler: &Scheduler, alive: Option<Slot>, jobserver: bool) -> Lease {
-        Lease::of_with_memory(scheduler, alive, jobserver, None, mem::DEFAULT_ESTIMATED_RSS, None, false)
+        Lease::of_with_memory(scheduler, alive, jobserver, None, mem::DEFAULT_ESTIMATED_RSS, None, false, None)
     }
 
+    /// `policy`: memory gates the job (`None`: `FORGE_SCHEDULER_MEM=0`).
+    /// `session`: the front-end's log, told when memory held the job back.
+    #[allow(clippy::too_many_arguments)]
     fn of_with_memory(
         scheduler: &Scheduler,
         alive: Option<Slot>,
         jobserver: bool,
         job: Option<JobProfile>,
         est_rss: u64,
-        explicit_cap: Option<u64>,
-        mem_enabled: bool,
+        policy: Option<mem::PolicySource>,
+        record_rss: bool,
+        session: Option<&Path>,
     ) -> Lease {
-        let Ok((permit, mem)) = scheduler.acquire_with_memory(est_rss, explicit_cap, mem_enabled) else {
+        let Ok((permit, mem, held)) = scheduler.acquire_with_memory_policy(est_rss, policy) else {
             return Lease::default();
         };
+        if let (Some(held), Some(session)) = (held, session)
+            && held.waited >= mem::NOTICE
+        {
+            mem::log_wait(session, job.as_ref().map_or("", |j| &j.crate_name), held);
+        }
         // Targets where rustc's FIFO is known to behave; elsewhere, rustc
         // keeps the jobserver of cargo.
         #[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android"))]
@@ -509,7 +513,7 @@ impl Lease {
             alive,
             scheduler_root: Some(scheduler.root.clone()),
             job,
-            record_rss: mem_enabled,
+            record_rss,
             #[cfg(windows)]
             job_obj: None,
         }
@@ -570,6 +574,8 @@ impl Lease {
 }
 
 use mem::MemoryReservation;
+/// The front-end's way to find, in its session log, the jobs memory held back.
+pub(crate) use mem::SESSION_KIND as MEMORY_WAIT;
 
 mod mem {
     use super::*;
@@ -595,6 +601,17 @@ mod mem {
     const MEM_LOCK_ACQUIRE_TIMEOUT: Duration = Duration::from_millis(750);
     /// Max time to spin on `mem.lock` during `Drop` or weight recording.
     const MEM_LOCK_DROP_TIMEOUT: Duration = Duration::from_millis(250);
+    /// How long a job memory holds back sleeps between two looks, at most.
+    pub(super) const POLL: Duration = Duration::from_millis(50);
+    /// How long a job waits for memory before it goes ahead of the jobs that
+    /// came after it, so that small ones cannot keep a large one out.
+    const STARVING: Duration = Duration::from_secs(3);
+    /// How long memory must hold a job back for the build to say so.
+    pub(super) const NOTICE: Duration = Duration::from_secs(1);
+    /// The session log's lines of jobs memory held back for `NOTICE` or more:
+    /// `memwait <crate> <bytes> <ms> low|budget`, where the bytes are what was
+    /// available (`low`) or the budget (`budget`).
+    pub(crate) const SESSION_KIND: &str = "memwait";
 
     static MEM_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -692,6 +709,23 @@ mod mem {
         pub headroom_bytes: u64,
     }
 
+    /// Why memory holds a job back.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(super) enum Refusal {
+        /// Little memory is available (these bytes), whoever uses the rest.
+        Low(u64),
+        /// The estimated peaks of the jobs would not fit in the budget (these
+        /// bytes), or heavy crates run one or two at a time.
+        Budget(u64),
+    }
+
+    /// How long memory held a job back, and why it last did.
+    #[derive(Clone, Copy, Debug)]
+    pub(super) struct Held {
+        pub waited: Duration,
+        pub why: Refusal,
+    }
+
     impl MemoryPolicy {
         pub(super) fn from_snapshot(snap: MemorySnapshot, explicit_cap: Option<u64>) -> Self {
             let pct_headroom = (snap.total_bytes / 100).saturating_mul(HEADROOM_PERCENT);
@@ -717,31 +751,49 @@ mod mem {
             }
         }
 
-        /// Admission check for a new compilation job.
+        /// Below this much available memory, one job runs at a time: a
+        /// third of the headroom (5% of RAM on most machines).
+        pub(super) fn critical_bytes(&self) -> u64 {
+            self.headroom_bytes / 3
+        }
+
+        /// Why a new compilation job must wait, if it must.
         ///
-        /// **Forward-progress guarantee**: whenever `active_jobs == 0`, always
-        /// returns `true` so a large crate on a small machine can never deadlock.
-        pub(super) fn can_admit(
+        /// **Forward-progress guarantee**: whenever `active_jobs == 0`, the
+        /// job is admitted, so a large crate on a small machine can never
+        /// deadlock.
+        ///
+        /// With `headroom_bytes` or more available, only the budget limits
+        /// the jobs. Below that, the jobs already admitted may not have
+        /// reached their peak (what is available only shows what they use
+        /// now), so each counts at its estimate: a job is admitted while it
+        /// and they fit above [`MemoryPolicy::critical_bytes`]. The number of
+        /// jobs then falls smoothly with available memory, down to one below
+        /// the critical floor, instead of dropping to one at the headroom.
+        pub(super) fn refusal(
             &self,
             active_jobs: usize,
             reserved_rss: u64,
             active_heavy: usize,
             est_rss: u64,
             live_available: u64,
-        ) -> bool {
+        ) -> Option<Refusal> {
             if active_jobs == 0 {
-                return true;
+                return None;
             }
-            if live_available < self.headroom_bytes {
-                return false;
+            let committed = reserved_rss.saturating_add(est_rss);
+            if live_available < self.headroom_bytes && committed > live_available.saturating_sub(self.critical_bytes()) {
+                return Some(Refusal::Low(live_available));
             }
-            if reserved_rss.saturating_add(est_rss) > self.budget_bytes {
-                return false;
+            if committed > self.budget_bytes || (self.is_heavy(est_rss) && active_heavy >= self.max_concurrent_heavy(est_rss)) {
+                return Some(Refusal::Budget(self.budget_bytes));
             }
-            if self.is_heavy(est_rss) && active_heavy >= self.max_concurrent_heavy(est_rss) {
-                return false;
-            }
-            true
+            None
+        }
+
+        #[cfg(test)]
+        pub(super) fn can_admit(&self, active_jobs: usize, reserved_rss: u64, active_heavy: usize, est_rss: u64, live_available: u64) -> bool {
+            self.refusal(active_jobs, reserved_rss, active_heavy, est_rss, live_available).is_none()
         }
     }
 
@@ -996,13 +1048,31 @@ mod mem {
         if kr != libc::KERN_SUCCESS {
             return None;
         }
-        // On XNU, `vm.free_count` already includes `vm.speculative_count`.
-        // Reclaimable memory is free + inactive + purgeable pages.
-        let avail_pages = u64::from(vm.free_count)
-            .saturating_add(u64::from(vm.inactive_count))
-            .saturating_add(u64::from(vm.purgeable_count));
+        let avail_pages = xnu_available_pages(
+            vm.free_count.into(),
+            vm.speculative_count.into(),
+            vm.inactive_count.into(),
+            vm.external_page_count.into(),
+            vm.purgeable_count.into(),
+        );
         let available_bytes = avail_pages.saturating_mul(page_size).min(total);
         Some(MemorySnapshot { total_bytes: total, available_bytes })
+    }
+
+    /// Available memory on XNU, in pages, from `vm_statistics64`. Free pages,
+    /// and two sets of pages the kernel reclaims: the inactive and speculative
+    /// ones (idle: dropped if they cache a file, compressed if not), and the
+    /// file-backed and purgeable ones (dropped). The cache of the files a
+    /// build writes stays active a while: counting only the inactive pages
+    /// took it for memory in use, and a Mac with plenty of RAM for low on it.
+    /// The kernel does not say how much the two sets overlap: the larger is
+    /// counted.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub(super) fn xnu_available_pages(free: u64, speculative: u64, inactive: u64, external: u64, purgeable: u64) -> u64 {
+        // `free_count` already includes the speculative pages.
+        let idle = inactive.saturating_add(speculative);
+        let droppable = external.saturating_add(purgeable);
+        free.saturating_sub(speculative).saturating_add(idle.max(droppable))
     }
 
     #[cfg(windows)]
@@ -1230,7 +1300,7 @@ mod mem {
         }
     }
 
-    /// Outcome of [`try_reserve`].
+    /// Outcome of [`try_reserve_as`].
     #[derive(Debug)]
     pub(super) enum ReserveOutcome {
         /// Admitted with a tracked cross-process memory reservation.
@@ -1238,15 +1308,20 @@ mod mem {
         /// Admitted without a reservation (unavailable memory snapshot or
         /// `mem.lock` contention timeout).
         AdmitBypass,
-        /// Denied by memory policy; caller should release CPU slot and back off.
-        Denied,
+        /// Denied by memory policy; the caller waits, without a CPU slot.
+        Denied(Refusal),
     }
 
+    /// A line of `mem-state.tsv`: `<token> <pid> <est_rss> <heavy>`, and
+    /// `claim` after them for a job that waits.
     struct ActiveEntry {
         token: String,
         pid: u32,
         est_rss: u64,
         heavy: bool,
+        /// Not running yet: a job that has waited [`STARVING`] for memory
+        /// and goes before the ones that came after it.
+        claim: bool,
     }
 
     fn marker_is_alive(path: &Path) -> bool {
@@ -1288,8 +1363,9 @@ mod mem {
                 continue;
             };
             let heavy = heavy == "1";
+            let claim = fields.next() == Some("claim");
             if marker_is_alive(&active_dir.join(token)) {
-                live.push(ActiveEntry { token: token.to_owned(), pid, est_rss, heavy });
+                live.push(ActiveEntry { token: token.to_owned(), pid, est_rss, heavy, claim });
             }
         }
         live
@@ -1302,9 +1378,16 @@ mod mem {
         let mut buf = String::with_capacity(entries.len() * 40);
         for e in entries {
             use std::fmt::Write as _;
-            let _ = writeln!(buf, "{}\t{}\t{}\t{}", e.token, e.pid, e.est_rss, u8::from(e.heavy));
+            let _ = writeln!(buf, "{}\t{}\t{}\t{}{}", e.token, e.pid, e.est_rss, u8::from(e.heavy), if e.claim { "\tclaim" } else { "" });
         }
         file.write_all(buf.as_bytes())
+    }
+
+    /// The processes that hold memory, or wait for it with a claim. Read
+    /// without `mem.lock`: a torn or stale line names no stopped process.
+    pub(super) fn holders(root: &Path) -> Vec<u32> {
+        let text = fs::read_to_string(root.join("mem-state.tsv")).unwrap_or_default();
+        text.lines().filter_map(|line| line.split('\t').nth(1)?.parse().ok()).collect()
     }
 
     /// Sweeps any unlocked stale files in `<root>/mem-active/`.
@@ -1324,21 +1407,37 @@ mod mem {
         let _ = lock.unlock();
     }
 
-    /// Atomically checks memory policy against live active jobs and reserves
-    /// `est_rss` if permitted. Returns [`ReserveOutcome::Denied`] when the
-    /// caller should release its CPU slot and wait.
-    pub(super) fn try_reserve(
-        root: &Path,
-        source: &PolicySource,
-        est_rss: u64,
-    ) -> io::Result<ReserveOutcome> {
-        try_reserve_with_timeouts(root, source, est_rss, MEM_LOCK_ACQUIRE_TIMEOUT, MEM_LOCK_DROP_TIMEOUT)
+    #[cfg(test)]
+    pub(super) fn try_reserve(root: &Path, source: &PolicySource, est_rss: u64) -> io::Result<ReserveOutcome> {
+        try_reserve_as(root, source, est_rss, &mut None, false, MEM_LOCK_ACQUIRE_TIMEOUT, MEM_LOCK_DROP_TIMEOUT)
     }
 
+    #[cfg(test)]
     pub(super) fn try_reserve_with_timeouts(
         root: &Path,
         source: &PolicySource,
         est_rss: u64,
+        acquire_timeout: Duration,
+        drop_timeout: Duration,
+    ) -> io::Result<ReserveOutcome> {
+        try_reserve_as(root, source, est_rss, &mut None, false, acquire_timeout, drop_timeout)
+    }
+
+    /// Atomically checks memory policy against live active jobs and reserves
+    /// `est_rss` if permitted. `claim`: the caller's claim, if it has one; a
+    /// `starving` caller that memory denies gets one, and an admitted one
+    /// turns its claim into its reservation.
+    ///
+    /// The oldest claim goes first: the other jobs count it as running, so
+    /// that they are only admitted alongside it, and they do not have the
+    /// forward-progress guarantee while it waits. (Entries keep their
+    /// order: the first claim is the oldest.)
+    pub(super) fn try_reserve_as(
+        root: &Path,
+        source: &PolicySource,
+        est_rss: u64,
+        claim: &mut Option<MemoryReservation>,
+        starving: bool,
         acquire_timeout: Duration,
         drop_timeout: Duration,
     ) -> io::Result<ReserveOutcome> {
@@ -1357,33 +1456,126 @@ mod mem {
         }
         let result = (|| {
             let mut live = load_live_reservations(root, &active_dir, None);
-            let active_jobs = live.len();
-            let reserved_rss: u64 = live.iter().fold(0u64, |acc, e| acc.saturating_add(e.est_rss));
-            let active_heavy = live.iter().filter(|e| e.heavy).count();
-            if !policy.can_admit(active_jobs, reserved_rss, active_heavy, est_rss, live_available) {
-                let _ = save_reservations(root, &live);
-                return Ok(ReserveOutcome::Denied);
-            }
-            let pid = std::process::id();
-            let token = unique_marker_token();
-            let marker_path = active_dir.join(&token);
-            let marker = open(&marker_path)?;
-            if !try_lock(&marker)? {
-                return Ok(ReserveOutcome::Denied);
+            let own = claim.as_ref().map(|c| c.token.as_str());
+            let first = live.iter().find(|e| e.claim).filter(|e| Some(e.token.as_str()) != own);
+            let (mut active_jobs, mut reserved_rss, mut active_heavy) = (0, 0u64, 0);
+            for e in live.iter().filter(|e| !e.claim).chain(first) {
+                active_jobs += 1;
+                reserved_rss = reserved_rss.saturating_add(e.est_rss);
+                active_heavy += usize::from(e.heavy);
             }
             let heavy = policy.is_heavy(est_rss);
-            live.push(ActiveEntry { token: token.clone(), pid, est_rss, heavy });
+            if let Some(why) = policy.refusal(active_jobs, reserved_rss, active_heavy, est_rss, live_available) {
+                if starving && claim.is_none() {
+                    *claim = register(root, &active_dir, &mut live, est_rss, heavy, true, drop_timeout).ok();
+                }
+                let _ = save_reservations(root, &live);
+                return Ok(ReserveOutcome::Denied(why));
+            }
+            let reservation = match claim.take() {
+                Some(own) => {
+                    match live.iter_mut().find(|e| e.token == own.token) {
+                        Some(e) => e.claim = false,
+                        None => live.push(ActiveEntry { token: own.token.clone(), pid: std::process::id(), est_rss, heavy, claim: false }),
+                    }
+                    own
+                }
+                None => register(root, &active_dir, &mut live, est_rss, heavy, false, drop_timeout)?,
+            };
             save_reservations(root, &live)?;
-            Ok(ReserveOutcome::Reserved(MemoryReservation {
-                root: root.to_path_buf(),
-                token,
-                marker_path,
-                marker: Some(marker),
-                drop_lock_timeout: drop_timeout,
-            }))
+            Ok(ReserveOutcome::Reserved(reservation))
         })();
         let _ = lock.unlock();
         result
+    }
+
+    /// A new entry of `live`, held by its locked marker. Under `mem.lock`.
+    fn register(
+        root: &Path,
+        active_dir: &Path,
+        live: &mut Vec<ActiveEntry>,
+        est_rss: u64,
+        heavy: bool,
+        claim: bool,
+        drop_timeout: Duration,
+    ) -> io::Result<MemoryReservation> {
+        let token = unique_marker_token();
+        let marker_path = active_dir.join(&token);
+        let marker = open(&marker_path)?;
+        if !try_lock(&marker)? {
+            return Err(io::Error::other("a new memory marker is locked"));
+        }
+        live.push(ActiveEntry { token: token.clone(), pid: std::process::id(), est_rss, heavy, claim });
+        Ok(MemoryReservation { root: root.to_path_buf(), token, marker_path, marker: Some(marker), drop_lock_timeout: drop_timeout })
+    }
+
+    /// What [`Gate::poll`] found.
+    pub(super) enum Admit {
+        Reserved(MemoryReservation),
+        /// Admitted without a reservation: memory is not gated for this job.
+        Bypass,
+        Wait,
+    }
+
+    /// One job's way through the memory gate.
+    pub(super) struct Gate<'a> {
+        root: &'a Path,
+        source: PolicySource,
+        est_rss: u64,
+        /// Since when memory holds it back.
+        since: Option<Instant>,
+        held: Option<Held>,
+        /// Its place before the jobs that came after it, once it starves.
+        claim: Option<MemoryReservation>,
+    }
+
+    impl<'a> Gate<'a> {
+        pub(super) fn new(root: &'a Path, source: PolicySource, est_rss: u64) -> Gate<'a> {
+            Gate { root, source, est_rss, since: None, held: None, claim: None }
+        }
+
+        pub(super) fn poll(&mut self) -> Admit {
+            let starving = self.since.is_some_and(|since| since.elapsed() >= STARVING);
+            let outcome = try_reserve_as(self.root, &self.source, self.est_rss, &mut self.claim, starving, MEM_LOCK_ACQUIRE_TIMEOUT, MEM_LOCK_DROP_TIMEOUT);
+            let admit = match outcome {
+                Ok(ReserveOutcome::Reserved(reservation)) => Admit::Reserved(reservation),
+                Ok(ReserveOutcome::Denied(why)) => {
+                    self.held = Some(Held { waited: Duration::ZERO, why });
+                    self.since.get_or_insert_with(Instant::now);
+                    Admit::Wait
+                }
+                // A memory-subsystem I/O error disables only memory gating,
+                // and CPU scheduling stays.
+                Ok(ReserveOutcome::AdmitBypass) | Err(_) => {
+                    self.claim = None;
+                    Admit::Bypass
+                }
+            };
+            if let (Some(held), Some(since)) = (&mut self.held, self.since) {
+                held.waited = since.elapsed();
+            }
+            admit
+        }
+
+        /// How long memory held the job back, if it did, and why it last did.
+        pub(super) fn held(&self) -> Option<Held> {
+            self.held
+        }
+    }
+
+    /// Tells the front-end that memory held a job back, in the session log
+    /// ([`SESSION_KIND`]): the build says so once, at its end. Not on
+    /// stderr: cargo would replay it with the crate's output on every build
+    /// that finds the crate fresh.
+    pub(super) fn log_wait(session: &Path, crate_name: &str, held: Held) {
+        let (bytes, why) = match held.why {
+            Refusal::Low(available) => (available, "low"),
+            Refusal::Budget(budget) => (budget, "budget"),
+        };
+        let line = format!("{SESSION_KIND}\t{crate_name}\t{bytes}\t{}\t{why}\n", held.waited.as_millis());
+        if let Ok(mut f) = File::options().create(!cfg!(windows)).append(true).open(session) {
+            let _ = f.write_all(line.as_bytes());
+        }
     }
 }
 
@@ -2262,9 +2454,17 @@ Cached:          8000000 kB
         // est_rss > budget AND live_available == 0!
         assert!(policy.can_admit(0, 0, 0, 10 << 30, 0));
 
-        // Live available below headroom blocks a 2nd concurrent job.
-        assert!(!policy.can_admit(1, 256 << 20, 0, 256 << 20, policy.headroom_bytes - 1));
+        // Below the headroom, a 2nd job is admitted while it and the running
+        // one fit above the critical floor, at their estimates; below the
+        // floor, only one job runs.
+        let floor = policy.critical_bytes();
         assert!(policy.can_admit(1, 256 << 20, 0, 256 << 20, policy.headroom_bytes));
+        assert!(policy.can_admit(1, 256 << 20, 0, 256 << 20, policy.headroom_bytes - 1));
+        assert!(policy.can_admit(1, 256 << 20, 0, 256 << 20, floor + (512 << 20)));
+        assert!(!policy.can_admit(1, 256 << 20, 0, 256 << 20, floor + (512 << 20) - 1));
+        assert!(!policy.can_admit(1, 16 << 20, 0, 16 << 20, floor));
+        assert_eq!(policy.refusal(1, 256 << 20, 0, 256 << 20, floor), Some(mem::Refusal::Low(floor)));
+        assert_eq!(policy.refusal(2, 3500 << 20, 0, 700 << 20, 12 << 30), Some(mem::Refusal::Budget(4 << 30)));
 
         // Reserved RSS + est_rss exceeding budget blocks admission.
         assert!(!policy.can_admit(2, 3500 << 20, 0, 700 << 20, 12 << 30));
@@ -2327,7 +2527,7 @@ Cached:          8000000 kB
             for _ in 0..4 {
                 s.spawn(|| {
                     let sched = build.scheduler();
-                    let (permit, mem_res) = sched.acquire_with_memory_policy(600 << 20, Some(src)).unwrap();
+                    let (permit, mem_res, _) = sched.acquire_with_memory_policy(600 << 20, Some(src)).unwrap();
                     peak.fetch_max(active.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
                     std::thread::sleep(Duration::from_millis(25));
                     active.fetch_sub(1, Ordering::SeqCst);
@@ -2338,7 +2538,7 @@ Cached:          8000000 kB
         assert_eq!(peak.into_inner(), 1, "600 MiB jobs under 1 GiB budget must serialize");
 
         // Forward progress: a 2 GiB crate under a 1 GiB budget still acquires when idle.
-        let (permit, mem_res) = build.scheduler().acquire_with_memory_policy(2048 << 20, Some(src)).unwrap();
+        let (permit, mem_res, _) = build.scheduler().acquire_with_memory_policy(2048 << 20, Some(src)).unwrap();
         drop((permit, mem_res));
 
         // Simulate a crashed/SIGKILLed holder: an unlocked stale marker in mem-state.tsv.
@@ -2367,7 +2567,7 @@ Cached:          8000000 kB
         assert!(t.elapsed() < Duration::from_secs(2));
 
         let t = Instant::now();
-        let (permit, mem_res) = build.scheduler().acquire_with_memory_policy(600 << 20, Some(src)).unwrap();
+        let (permit, mem_res, _) = build.scheduler().acquire_with_memory_policy(600 << 20, Some(src)).unwrap();
         assert!(mem_res.is_none());
         assert!(t.elapsed() < Duration::from_secs(2));
         drop((permit, build));
@@ -2443,8 +2643,9 @@ Cached:          8000000 kB
             true,
             Some(JobProfile::new("demo", "dev")),
             256 << 20,
-            Some(4 << 30),
+            Some(mem::PolicySource::Live { explicit_cap: Some(4 << 30) }),
             true,
+            None,
         );
         assert!(lease.permit.is_some(), "CPU scheduling must remain active on memory I/O error");
         assert!(lease.mem.is_none(), "memory reservation should be disabled on I/O error");
@@ -2466,6 +2667,7 @@ Cached:          8000000 kB
             256 << 20,
             None,
             false,
+            None,
         );
         let child = lease.spawn(&mut Command::new("true")).unwrap();
         let status = lease.wait_and_record(child).unwrap();
@@ -2477,25 +2679,23 @@ Cached:          8000000 kB
     }
 
     #[test]
-    fn cpu_first_wait_loop_leaves_no_waiting_contention_or_slot_leaks() {
-        let dir = crate::store::test_dir("scheduler-cpu-first");
+    fn memory_first_wait_loop_leaves_no_waiting_contention_or_slot_leaks() {
+        let dir = crate::store::test_dir("scheduler-memory-first");
         let build = Build::start(&dir, 2, 2).unwrap();
         let sched = build.scheduler();
         let policy = mem::MemoryPolicy { budget_bytes: 1024 << 20, headroom_bytes: 256 << 20 };
         let src = mem::PolicySource::Fixed { policy, live_available: 4096 << 20 };
 
-        // Hold 1 CPU slot + 800 MiB memory reservation so a 2nd job can get a
-        // CPU slot, gets denied by memory, and must release both CPU slot and `waiting`.
-        let (p1, m1) = sched.acquire_with_memory_policy(800 << 20, Some(src)).unwrap();
+        // Hold 1 CPU slot + 800 MiB memory reservation: a 2nd 800 MiB job
+        // waits on memory, with neither the free CPU slot nor `waiting`.
+        let (p1, m1, _) = sched.acquire_with_memory_policy(800 << 20, Some(src)).unwrap();
         std::thread::scope(|s| {
             let waiter = s.spawn(|| {
-                let (p2, m2) = sched.acquire_with_memory_policy(800 << 20, Some(src)).unwrap();
+                let (p2, m2, _) = sched.acquire_with_memory_policy(800 << 20, Some(src)).unwrap();
                 drop((p2, m2));
             });
             std::thread::sleep(Duration::from_millis(60));
             assert!(!waiter.is_finished(), "second 800 MiB job should wait on memory");
-            // While waiting on memory, the second CPU slot must NOT stay locked,
-            // and `waiting` must NOT stay contended.
             assert!(!sched.contended(), "memory-blocked waiter must not signal CPU contention");
             drop((p1, m1));
             waiter.join().unwrap();
@@ -2522,5 +2722,222 @@ Cached:          8000000 kB
         let (status, rss) = mem::wait_with_rusage(child).unwrap();
         assert!(status.success());
         assert!(rss.is_some_and(|bytes| bytes > 0), "expected nonzero child peak RSS: {rss:?}");
+    }
+
+    #[test]
+    fn memory_gate_degrades_gradually_instead_of_dropping_to_one_rustc() {
+        // An M4 Pro: 48 GiB and 14 slots, building 512 MiB crates.
+        let total = 48u64 << 30;
+        let policy = mem::MemoryPolicy::from_snapshot(mem::MemorySnapshot { total_bytes: total, available_bytes: total }, None);
+        let (slots, est) = (14, 512u64 << 20);
+        let jobs = |k: usize| k as u64 * est;
+        // How many rustc run at once when `free` is available without them,
+        // once each uses its estimate...
+        let steady = |free: u64| (0..slots).take_while(|&k| policy.can_admit(k, jobs(k), 0, est, free.saturating_sub(jobs(k)))).count();
+        // ...and how many are admitted at once, before any of them allocates.
+        let burst = |free: u64| (0..slots).take_while(|&k| policy.can_admit(k, jobs(k), 0, est, free)).count();
+        let gib = |g: u64| g << 30;
+        let tiers = [gib(24), gib(9), gib(6), gib(4), gib(2)];
+        let counts: Vec<usize> = tiers.iter().map(|&free| steady(free)).collect();
+        // Plenty, moderate, tight, low, critical. The old gate ran one rustc
+        // as soon as less than the headroom (7.2 GiB) was left: [14, 4, 1, 1, 1].
+        assert_eq!(counts, [14, 7, 4, 2, 1]);
+        for free in (0..=24).map(gib) {
+            // Never 0: with nothing running, a job always is admitted.
+            assert!(steady(free) >= 1 && burst(free) >= 1);
+            assert!(steady(free + gib(1)) >= steady(free), "more memory never means fewer jobs");
+            // Below the headroom, the jobs admitted at once fit above the
+            // critical floor even when they all reach their estimate.
+            let k = burst(free);
+            assert!(k == 1 || free >= policy.headroom_bytes || free - jobs(k) >= policy.critical_bytes(), "{k} jobs with {free} available");
+        }
+    }
+
+    #[test]
+    fn xnu_available_memory_counts_the_file_cache_a_build_leaves_active() {
+        let page = 16u64 << 10;
+        let pages = |mib: u64| (mib << 20) / page;
+        let headroom = mem::MemoryPolicy::from_snapshot(mem::MemorySnapshot { total_bytes: 48 << 30, available_bytes: 0 }, None).headroom_bytes;
+        // A 48 GiB Mac after a build: 18 GiB of file cache, most of it still
+        // active, and little free or inactive memory.
+        let (free, speculative, inactive, external, purgeable) = (pages(1024), pages(16), pages(3072), pages(18 << 10), pages(64));
+        let before = free + inactive + purgeable;
+        assert!(before * page < headroom, "the old reading: one rustc at a time");
+        let now = mem::xnu_available_pages(free, speculative, inactive, external, purgeable);
+        assert_eq!(now, free - speculative + external + purgeable);
+        assert!(now * page > headroom);
+        // Idle anonymous memory counts when it is the larger set.
+        assert_eq!(mem::xnu_available_pages(free, 0, pages(10 << 10), pages(2048), 0), free + pages(10 << 10));
+        // Speculative pages are in `free_count` and cache files: counted once.
+        assert_eq!(mem::xnu_available_pages(100, 100, 0, 100, 0), 100);
+        assert_eq!(mem::xnu_available_pages(0, 0, 0, 0, 0), 0);
+    }
+
+    #[test]
+    fn a_job_memory_holds_back_leaves_the_cpu_slots_to_other_work() {
+        let dir = crate::store::test_dir("scheduler-mem-no-slot");
+        let build = Build::start(&dir, 2, 2).unwrap();
+        let sched = build.scheduler();
+        let policy = mem::MemoryPolicy { budget_bytes: 1024 << 20, headroom_bytes: 256 << 20 };
+        let src = mem::PolicySource::Fixed { policy, live_available: 4096 << 20 };
+        let (p1, m1, held) = sched.acquire_with_memory_policy(800 << 20, Some(src)).unwrap();
+        assert!(held.is_none());
+        std::thread::scope(|s| {
+            let waiter = s.spawn(|| sched.acquire_with_memory_policy(800 << 20, Some(src)).unwrap());
+            // The other slot stays free for work that memory admits, and the
+            // waiter does not ask the brokers for theirs (it used to, every
+            // time it found the slot taken between two looks at memory).
+            for _ in 0..5 {
+                let other = sched.try_acquire().unwrap().expect("a job memory holds back took a CPU slot");
+                std::thread::sleep(Duration::from_millis(40));
+                assert!(!sched.contended(), "a job memory holds back asked the brokers for a slot");
+                drop(other);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert!(!waiter.is_finished());
+            drop((p1, m1));
+            let (p2, m2, held) = waiter.join().unwrap();
+            let held = held.expect("memory held the job back");
+            assert!(held.waited >= Duration::from_millis(200), "{held:?}");
+            assert_eq!(held.why, mem::Refusal::Budget(1024 << 20));
+            drop((p2, m2));
+        });
+        let both = [sched.try_acquire().unwrap().unwrap(), sched.try_acquire().unwrap().unwrap()];
+        drop((both, build));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_job_starving_for_memory_goes_before_the_later_ones() {
+        use mem::ReserveOutcome::{Denied, Reserved};
+        let dir = crate::store::test_dir("scheduler-mem-starving");
+        fs::create_dir_all(&dir).unwrap();
+        let policy = mem::MemoryPolicy { budget_bytes: 1000 << 20, headroom_bytes: 0 };
+        let src = mem::PolicySource::Fixed { policy, live_available: u64::MAX };
+        let t = Duration::from_millis(500);
+        let reserve = |est: u64, claim: &mut Option<MemoryReservation>, starving| mem::try_reserve_as(&dir, &src, est << 20, claim, starving, t, t).unwrap();
+        let admitted = |outcome: mem::ReserveOutcome| match outcome {
+            Reserved(r) => r,
+            other => panic!("expected a reservation, got {other:?}"),
+        };
+        let claims = || fs::read_to_string(dir.join("mem-state.tsv")).unwrap().lines().filter(|l| l.ends_with("\tclaim")).count();
+        // (No job here is heavy: all are under 35% of the budget.)
+        let running: Vec<_> = (0..3).map(|_| admitted(reserve(300, &mut None, false))).collect();
+        // A large job waits; once it starves, it claims its place.
+        let mut large = None;
+        assert!(matches!(reserve(340, &mut large, false), Denied(mem::Refusal::Budget(_))) && large.is_none());
+        assert!(matches!(reserve(340, &mut large, true), Denied(_)) && large.is_some());
+        assert_eq!(claims(), 1);
+        // A later job that would fit beside the running ones waits behind
+        // it, unless it fits beside both.
+        let mut running = running.into_iter();
+        drop(running.next());
+        assert!(matches!(reserve(100, &mut None, false), Denied(_)));
+        let small = admitted(reserve(60, &mut None, false));
+        // A second starving job queues behind the first, without blocking it.
+        let mut second = None;
+        assert!(matches!(reserve(300, &mut second, true), Denied(_)) && claims() == 2);
+        // The oldest claim goes first, and becomes its reservation.
+        let large_res = admitted(reserve(340, &mut large, true));
+        assert!(large.is_none() && claims() == 1);
+        // With nothing running, a job still waits for an older claim it does
+        // not fit beside, and the claim needs no room for the younger jobs.
+        drop((running, small, large_res));
+        assert!(matches!(reserve(750, &mut None, false), Denied(_)));
+        let tiny = admitted(reserve(340, &mut None, false));
+        let second_res = admitted(reserve(300, &mut second, true));
+        assert_eq!(claims(), 0);
+        // A claimant that gives up takes its claim with it.
+        let mut quitter = None;
+        assert!(matches!(reserve(900, &mut quitter, true), Denied(_)) && claims() == 1);
+        drop(quitter);
+        assert_eq!(claims(), 0);
+        drop((tiny, second_res));
+        assert_eq!(fs::read_to_string(dir.join("mem-state.tsv")).unwrap(), "");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn plenty_of_memory_or_no_gating_logs_nothing() {
+        let dir = crate::store::test_dir("scheduler-mem-quiet");
+        let build = Build::start(&dir, 4, 4).unwrap();
+        let session = dir.join("session");
+        fs::write(&session, "").unwrap();
+        let policy = mem::MemoryPolicy { budget_bytes: 8 << 30, headroom_bytes: 1 << 30 };
+        let plenty = Some(mem::PolicySource::Fixed { policy, live_available: 16 << 30 });
+        let job = || Some(JobProfile::new("demo", "dev"));
+        let leases: Vec<Lease> = [(plenty, true), (plenty, true), (None, false), (None, false)]
+            .into_iter()
+            .map(|(policy, gated)| {
+                let t = Instant::now();
+                let lease = Lease::of_with_memory(&build.scheduler(), keep(&build.dir), true, job(), 512 << 20, policy, gated, Some(&session));
+                assert!(lease.permit.is_some() && t.elapsed() < Duration::from_secs(2));
+                assert_eq!(lease.mem.is_some(), gated);
+                lease
+            })
+            .collect();
+        assert_eq!(fs::read_to_string(&session).unwrap(), "");
+        drop((leases, build));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    const MEMWAIT: &str = "FORGE_TEST_SCHEDULER_MEMWAIT";
+
+    /// Not a test of its own: a wrapper whose second rustc memory holds back
+    /// (`FORGE_MAX_MEMORY=1`), unless `FORGE_SCHEDULER_MEM=0`.
+    #[test]
+    fn helper_waits_for_memory() {
+        let Ok(mode) = std::env::var(MEMWAIT) else { return };
+        let job = || Some(JobProfile::new("demo", "dev"));
+        let first = Lease::acquire_for(job());
+        assert!(first.permit.is_some(), "no scheduler in the helper");
+        let t = Instant::now();
+        std::thread::scope(|s| {
+            s.spawn(move || {
+                std::thread::sleep(Duration::from_millis(1500));
+                drop(first);
+            });
+            let second = Lease::acquire_for(job());
+            assert!(second.permit.is_some());
+            match mode.as_str() {
+                "gated" => assert!(t.elapsed() >= mem::NOTICE, "{:?}", t.elapsed()),
+                _ => assert!(t.elapsed() < Duration::from_millis(1000), "{:?}", t.elapsed()),
+            }
+        });
+    }
+
+    #[test]
+    fn a_memory_wait_reaches_the_session_log_and_never_the_wrapper_s_stderr() {
+        for (mode, switch) in [("gated", None), ("off", Some("0"))] {
+            let dir = crate::store::test_dir(&format!("scheduler-memwait-{mode}"));
+            let build = Build::start(&dir, 2, 2).unwrap();
+            let session = dir.join("session");
+            fs::write(&session, "").unwrap();
+            let mut cmd = this_test_binary("helper_waits_for_memory");
+            build.configure(&mut cmd);
+            cmd.env(MEMWAIT, mode).env("__FORGE_SESSION", &session).env("FORGE_MAX_MEMORY", "1").env_remove(HELD).env_remove(JOBSERVER);
+            match switch {
+                Some(v) => cmd.env("FORGE_SCHEDULER_MEM", v),
+                None => cmd.env_remove("FORGE_SCHEDULER_MEM"),
+            };
+            let out = cmd.stderr(std::process::Stdio::piped()).spawn().unwrap().wait_with_output().unwrap();
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(out.status.success(), "{mode}: {stderr}");
+            // Cargo parses the wrapper's stderr, and replays it on fresh builds.
+            assert!(stderr.is_empty(), "{mode}: the wrapper wrote to stderr: {stderr}");
+            let log = fs::read_to_string(&session).unwrap();
+            let waits: Vec<Vec<&str>> = log.lines().map(|l| l.split('\t').collect()).filter(|f: &Vec<&str>| f[0] == MEMORY_WAIT).collect();
+            if mode == "gated" {
+                assert_eq!(waits.len(), 1, "{log}");
+                let f = &waits[0];
+                assert_eq!((f.len(), f[1]), (5, "demo"), "{log}");
+                assert!(f[3].parse::<u64>().unwrap() >= 1000 && ["low", "budget"].contains(&f[4]), "{log}");
+            } else {
+                assert!(waits.is_empty(), "{log}");
+                assert!(!dir.join("mem-state.tsv").exists(), "FORGE_SCHEDULER_MEM=0 must not reserve memory");
+            }
+            drop(build);
+            fs::remove_dir_all(dir).unwrap();
+        }
     }
 }
