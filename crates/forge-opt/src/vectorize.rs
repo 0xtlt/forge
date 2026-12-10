@@ -61,7 +61,7 @@ const MAX_CHAIN: usize = 16;
 
 pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
     // wasm32 without `simd128`: no v128 at all.
-    if f.ptr_32 && !cx.decls.wasm_simd {
+    if f.ptr_32 && !cx.decls.wasm_simd() {
         return false;
     }
     let mut changed = false;
@@ -75,7 +75,7 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
         changed |= crate::run_pass("instcombine", f, cx);
         changed |= crate::run_pass("dce", f, cx);
     }
-    changed | vectorize_loops(f, (cx.decls.x86_64 || cx.decls.wasm_simd) && cx.level == crate::OptLevel::O3)
+    changed | vectorize_loops(f, (cx.decls.x86_64 || cx.decls.wasm_simd()) && cx.level == crate::OptLevel::O3)
 }
 
 /// `h` runs what is left of a vector loop: an entry edge comes from the block

@@ -7,6 +7,7 @@ use smallvec::SmallVec;
 use crate::entity::*;
 use crate::function::Function;
 use crate::types::*;
+use crate::wasm_features::WasmFeatures;
 
 /// Compact open-addressed string -> index map backed by the names already
 /// stored in `ModuleDecls::{funcs, datas}`, avoiding duplicate `String` clones.
@@ -550,11 +551,12 @@ pub struct ModuleDecls {
     /// Whether pointers in this module are 32-bit (`Type::I32`) instead of 64-bit (`Type::I64`).
     #[serde(skip)]
     pub ptr_32: bool,
-    /// wasm32: the module may use SIMD128 beyond what its source asked for
-    /// (the vectorizers run). Set when `simd128` is an enabled target
-    /// feature, so it agrees with `cfg(target_feature = "simd128")`.
+    /// wasm32: the optional WebAssembly features the module may use, the
+    /// enabled target features among [`WasmFeatures::ALL`]. They agree with
+    /// `cfg(target_feature)`. See [`ModuleDecls::wasm_simd`] for
+    /// [`WasmFeatures::SIMD128`].
     #[serde(skip)]
-    pub wasm_simd: bool,
+    pub wasm_features: WasmFeatures,
     /// Enables x86-64-specific cost decisions in the optimizer.
     #[serde(skip)]
     pub x86_64: bool,
@@ -579,6 +581,16 @@ impl ModuleDecls {
     #[inline]
     pub fn ptr_ty(&self) -> Type {
         if self.ptr_32 { Type::I32 } else { Type::I64 }
+    }
+
+    /// wasm32: the module may use SIMD128 beyond what its source asked for
+    /// (the vectorizers run). True when `simd128` is an enabled target
+    /// feature ([`WasmFeatures::SIMD128`] of
+    /// [`wasm_features`](Self::wasm_features)), so it agrees with
+    /// `cfg(target_feature = "simd128")`.
+    #[inline]
+    pub fn wasm_simd(&self) -> bool {
+        self.wasm_features.contains(WasmFeatures::SIMD128)
     }
 
     #[inline]
@@ -929,7 +941,7 @@ pub fn try_merge_modules(mods: Vec<Module>) -> Result<Module, String> {
     let mut out = Module::new();
     out.decls.ptr_32 = mods.first().is_some_and(|m| m.decls.ptr_32);
     // The first module's (the crate being compiled, for the link step).
-    out.decls.wasm_simd = mods.first().is_some_and(|m| m.decls.wasm_simd);
+    out.decls.wasm_features = mods.first().map(|m| m.decls.wasm_features).unwrap_or_default();
     // Conservative AND: only allow commuting NaN payloads when every input
     // module opts in, so a strict module cannot lose NaN operand ordering.
     out.decls.commute_float_nans = !mods.is_empty() && mods.iter().all(|m| m.decls.commute_float_nans);

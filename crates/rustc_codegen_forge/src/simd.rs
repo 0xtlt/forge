@@ -470,7 +470,7 @@ fn is_wasm32(fx: &FunctionCx<'_, '_, '_>) -> bool {
 
 fn wasm_simd_enabled(fx: &FunctionCx<'_, '_, '_>) -> bool {
     !is_wasm32(fx)
-        || fx.mcx.module.decls.wasm_simd
+        || fx.mcx.module.decls.wasm_simd()
         || fx.tcx.asm_target_features(fx.instance.def_id()).iter().any(|f| f.as_str() == "simd128")
 }
 
@@ -784,7 +784,7 @@ fn wasm_simd_ops_compile_and_reject_unsupported() {
 
     let mut m = Module::new();
     m.decls.ptr_32 = true;
-    m.decls.wasm_simd = true;
+    m.decls.wasm_features.insert(forge_ir::WasmFeatures::SIMD128);
     for shape in [VecShape::I8x16, VecShape::I16x8, VecShape::I32x4] {
         for (add, signed) in [(false, false), (false, true), (true, false), (true, true)] {
             let name = format!("sat_{}_{add}_{signed}", shape.name());
@@ -832,7 +832,7 @@ fn wasm_simd_ops_compile_and_reject_unsupported() {
     let compile_one = |ret_ty: Type, build: &dyn Fn(&mut FunctionBuilder<'_>, Value, Value) -> Value| {
         let mut m = Module::new();
         m.decls.ptr_32 = true;
-        m.decls.wasm_simd = true;
+        m.decls.wasm_features.insert(forge_ir::WasmFeatures::SIMD128);
         let sig = Signature::new(&[Type::V128, Type::V128], &[ret_ty]);
         let id = m.declare_func("bad", sig.clone(), Linkage::Export);
         let mut f = Function::new_with_ptr("bad", sig, true);

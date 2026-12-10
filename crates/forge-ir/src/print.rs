@@ -148,8 +148,8 @@ fn write_decls(out: &mut String, d: &ModuleDecls, has_body: impl Fn(FuncId) -> b
     if d.ptr_32 {
         writeln!(out, "ptr32")?;
     }
-    if d.wasm_simd {
-        writeln!(out, "wasm_simd")?;
+    for keyword in d.wasm_features.keywords() {
+        writeln!(out, "{keyword}")?;
     }
     if d.unwind {
         writeln!(out, "unwind")?;

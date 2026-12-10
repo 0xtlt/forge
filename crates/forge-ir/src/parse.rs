@@ -617,7 +617,6 @@ pub fn parse_module(src: &str) -> Result<Module, ParseError> {
             let kw = chunk.word(at, len);
             match kw {
                 "ptr32" => m.decls.ptr_32 = true,
-                "wasm_simd" => m.decls.wasm_simd = true,
                 "unwind" => m.decls.unwind = true,
                 "no_trap_after_noreturn" => m.decls.no_trap_after_noreturn = true,
                 "unreachable_traps" => m.decls.unreachable_traps = true,
@@ -674,6 +673,8 @@ pub fn parse_module(src: &str) -> Result<Module, ParseError> {
                     }
                     data_aliases.push((name, linkage, target));
                 }
+                // `wasm_simd` and the other wasm feature keywords.
+                _ if let Some(feature) = crate::WasmFeatures::from_keyword(kw) => m.decls.wasm_features.insert(feature),
                 _ => return p.err(format!("unknown top-level item {kw}")),
             }
         }

@@ -673,8 +673,13 @@ fn legacy_binary_sidecar_rejects_metadata_it_cannot_carry() {
     m.decls.commute_float_nans = true;
     assert!(crate::sidecar::encode_binary_module(&m).unwrap_err().to_string().contains("commute_float_nans"));
     let mut m = parse_module(source).unwrap();
-    m.decls.wasm_simd = true;
+    m.decls.wasm_features.insert(crate::WasmFeatures::SIMD128);
     assert!(crate::sidecar::encode_binary_module(&m).unwrap_err().to_string().contains("wasm_simd"));
+    for (feature, name, _) in crate::WasmFeatures::ALL {
+        let mut m = parse_module(source).unwrap();
+        m.decls.wasm_features.insert(feature);
+        assert!(crate::sidecar::encode_binary_module(&m).unwrap_err().to_string().contains("wasm_"), "{name}");
+    }
     let mut m = parse_module("decl @host() import\nfunc @f() export {\nblock0:\n  return\n}\n").unwrap();
     m.decls.funcs[0].wasm_import = Some(Box::new(crate::WasmImport { module: "env".into(), name: "host".into() }));
     assert!(crate::sidecar::encode_binary_module(&m).unwrap_err().to_string().contains("wasm imports"));
@@ -690,19 +695,115 @@ fn legacy_binary_sidecar_rejects_metadata_it_cannot_carry() {
 fn wasm_simd_survives_text_wire_merge_and_cache_keys() {
     let source = "ptr32\nwasm_simd\nfunc @f() export {\nblock0:\n  return\n}\n";
     let m = parse_module(source).unwrap();
-    assert!(m.decls.wasm_simd);
+    assert!(m.decls.wasm_simd());
+    assert_eq!(m.decls.wasm_features, crate::WasmFeatures::SIMD128);
     assert!(module_to_string(&m).starts_with("ptr32\nwasm_simd\n"));
     let payload = crate::sidecar::encode_wire_module(&m).unwrap();
-    assert!(crate::sidecar::decode_wire_module(&payload).unwrap().decls.wasm_simd);
+    assert!(crate::sidecar::decode_wire_module(&payload).unwrap().decls.wasm_simd());
     let scalar = parse_module(&source.replace("wasm_simd\n", "")).unwrap();
+    assert!(scalar.decls.wasm_features.is_empty());
     let payload = crate::sidecar::encode_wire_module(&scalar).unwrap();
-    assert!(!crate::sidecar::decode_wire_module(&payload).unwrap().decls.wasm_simd);
+    assert!(!crate::sidecar::decode_wire_module(&payload).unwrap().decls.wasm_simd());
     // The crate being compiled (first) decides for the link step.
-    assert!(crate::try_merge_modules(vec![m.clone(), scalar.clone()]).unwrap().decls.wasm_simd);
-    assert!(!crate::try_merge_modules(vec![scalar.clone(), m.clone()]).unwrap().decls.wasm_simd);
+    assert!(crate::try_merge_modules(vec![m.clone(), scalar.clone()]).unwrap().decls.wasm_simd());
+    assert!(!crate::try_merge_modules(vec![scalar.clone(), m.clone()]).unwrap().decls.wasm_simd());
     // `+simd128` and `-simd128` modules never share cached results.
     let digest = |m: &crate::Module| crate::body_cache::module_digest(m, "k").unwrap();
     assert_ne!(digest(&m), digest(&scalar));
+}
+
+#[test]
+fn wasm_features_survive_text_wire_merge_and_cache_keys() {
+    use crate::WasmFeatures;
+    let body = "func @f() export {\nblock0:\n  return\n}\n";
+    let scalar = parse_module(&format!("ptr32\n{body}")).unwrap();
+    let digest = |m: &crate::Module| crate::body_cache::module_digest(m, "k").unwrap();
+    let decl_bytes = |m: &crate::Module| {
+        let mut bytes = Vec::new();
+        crate::wire::write_module_decls(&mut crate::wire::Writer::new(&mut bytes), &m.decls);
+        bytes
+    };
+    // Every subset of the features, alone and combined.
+    let mut digests = std::collections::HashSet::new();
+    for bits in 0..=0x1Fu8 {
+        let features = WasmFeatures::from_bits(bits).unwrap();
+        let keywords: String = features.keywords().map(|k| format!("{k}\n")).collect();
+        let source = format!("ptr32\n{keywords}{body}");
+        // Text.
+        let m = parse_module(&source).unwrap();
+        assert_eq!(m.decls.wasm_features, features, "{source}");
+        assert_eq!(m.decls.wasm_simd(), features.contains(WasmFeatures::SIMD128));
+        let text = module_to_string(&m);
+        assert!(text.starts_with(&format!("ptr32\n{keywords}\n")), "{text}");
+        assert_eq!(text.matches("wasm_").count(), features.keywords().count(), "{text}");
+        assert_eq!(parse_module(&text).unwrap().decls.wasm_features, features);
+        // Wire (`forge-lto 7`).
+        let payload = crate::sidecar::encode_wire_module(&m).unwrap();
+        assert_eq!(crate::sidecar::decode_wire_module(&payload).unwrap().decls.wasm_features, features);
+        // The crate being compiled (first) decides for the link step.
+        assert_eq!(crate::try_merge_modules(vec![m.clone(), scalar.clone()]).unwrap().decls.wasm_features, features);
+        assert!(crate::try_merge_modules(vec![scalar.clone(), m.clone()]).unwrap().decls.wasm_features.is_empty());
+        // Modules of different feature sets never share cached results.
+        assert!(digests.insert(digest(&m)), "{features:?} shares a digest");
+
+        // The declarations of a module with `simd128` at most are the bytes
+        // they were before the other features existed: no third flag, no
+        // feature byte. Last byte is the `home` length, then `flags2`.
+        let bytes = decl_bytes(&m);
+        let ext = bits & !WasmFeatures::SIMD128.bits();
+        if ext == 0 {
+            assert_eq!(bytes.len(), decl_bytes(&scalar).len());
+            assert_eq!(bytes[bytes.len() - 2], 0, "flags2 of {features:?}");
+        } else {
+            assert_eq!(bytes.len(), decl_bytes(&scalar).len() + 1);
+            assert_eq!(bytes[bytes.len() - 3..], [0x04, ext, 0], "flags2, features and home of {features:?}");
+        }
+        // `simd128` stays bit 7 of the first flags byte.
+        let flags = bytes[bytes.len() - if ext == 0 { 3 } else { 4 }];
+        assert_eq!(flags & 0x80 != 0, features.contains(WasmFeatures::SIMD128));
+        assert_eq!(flags & 0x40, 0x40, "ptr32");
+    }
+    assert_eq!(digests.len(), 32);
+    assert!(parse_module(&format!("ptr32\nwasm_gc\n{body}")).is_err());
+}
+
+#[test]
+fn wire_module_decls_reject_malformed_wasm_features() {
+    use crate::WasmFeatures;
+    let mut m = parse_module("ptr32\nwasm_tail_call\nfunc @f() export {\nblock0:\n  return\n}\n").unwrap();
+    let read = |bytes: &[u8]| crate::wire::read_module_decls(&mut crate::wire::Reader::new(bytes)).map(|d| d.wasm_features);
+    let mut bytes = Vec::new();
+    crate::wire::write_module_decls(&mut crate::wire::Writer::new(&mut bytes), &m.decls);
+    assert_eq!(read(&bytes).unwrap(), WasmFeatures::TAIL_CALL);
+    // `[.., flags2 = 0x04, features, home length = 0]`.
+    let at = bytes.len() - 2;
+    assert_eq!(bytes[at - 1..], [0x04, WasmFeatures::TAIL_CALL.bits(), 0]);
+    let with = |features: u8| {
+        let mut bytes = bytes.clone();
+        bytes[at] = features;
+        bytes
+    };
+    assert_eq!(read(&with(0x1E)).unwrap().bits(), 0x1E);
+    // The byte is there only for a feature other than `simd128`...
+    assert!(read(&with(0)).is_err());
+    // ...`simd128` has its own flag...
+    assert!(read(&with(WasmFeatures::TAIL_CALL.bits() | WasmFeatures::SIMD128.bits())).is_err());
+    // ...and a bit no feature owns is not skipped.
+    assert!(read(&with(0x20)).is_err());
+    assert!(read(&with(0x80 | WasmFeatures::TAIL_CALL.bits())).is_err());
+    // Truncated before the byte.
+    assert!(read(&bytes[..at]).is_err());
+    // A reserved bit of `flags2` is still rejected.
+    let mut reserved = bytes.clone();
+    reserved[at - 1] |= 0x08;
+    assert!(read(&reserved).is_err());
+
+    // With `simd128` too: one bit in each place.
+    m.decls.wasm_features.insert(WasmFeatures::SIMD128);
+    let mut both = Vec::new();
+    crate::wire::write_module_decls(&mut crate::wire::Writer::new(&mut both), &m.decls);
+    assert_eq!(both[at], WasmFeatures::TAIL_CALL.bits());
+    assert_eq!(read(&both).unwrap(), WasmFeatures::SIMD128 | WasmFeatures::TAIL_CALL);
 }
 
 #[test]

@@ -1062,9 +1062,106 @@ block0(x: i32):
     assert!(obj.windows(import.len()).any(|bytes| bytes == import));
     let symbol = b"\x00\x50\x00\x0blinked_name"; // function, undefined + explicit name, index 0
     assert!(obj.windows(symbol.len()).any(|bytes| bytes == symbol));
+    // No atomics in the code: the object disallows shared memory. It never
+    // disallows `atomics` itself (LLVM does not either), so it links with
+    // objects that use them.
     let features = validate_wasm_object(&obj).features;
-    assert!(features.iter().any(|f| f == "-atomics"));
-    assert!(features.iter().any(|f| f == "-shared-mem"));
+    assert_eq!(features, [
+        "-shared-mem",
+        "+bulk-memory",
+        "+call-indirect-overlong",
+        "+mutable-globals",
+        "+nontrapping-fptoint",
+        "+reference-types",
+        "+sign-ext",
+    ]);
+}
+
+#[test]
+fn target_features_are_the_union_of_what_the_functions_use() {
+    use forge_codegen::UnwindInfo;
+    use forge_ir::WasmFeatures;
+    let ir = r#"
+ptr32
+func @scalar(i32) -> i32 export {
+block0(x: i32):
+  return x
+}
+
+func @vector(i32) -> v128 export {
+block0(p: i32):
+  v = load.v128 p
+  return v
+}
+"#;
+    let m = forge_ir::parse::parse_module(ir).unwrap();
+    forge_ir::verify::verify_module(&m).unwrap();
+    let triple = Triple::parse("wasm32-unknown-unknown").unwrap();
+    let backend = isa(triple.clone());
+    let mut ctx = CodegenContext::new();
+    let compile = |name: &str, ctx: &mut CodegenContext| {
+        let id = m.decls.func_by_name(name).unwrap();
+        (id, backend.compile_function(&m.decls, m.body(id).unwrap(), ctx).unwrap())
+    };
+    let used = |cf: &forge_codegen::CompiledFunction| match cf.unwind {
+        UnwindInfo::Wasm { features_used, .. } => features_used,
+        _ => panic!("not a wasm function"),
+    };
+    let features = |funcs: &[(forge_ir::FuncId, forge_codegen::CompiledFunction)]| {
+        validate_wasm_object(&object::write(&triple, &m.decls, funcs, None).unwrap()).features
+    };
+    const BASE: [&str; 6] =
+        ["+bulk-memory", "+call-indirect-overlong", "+mutable-globals", "+nontrapping-fptoint", "+reference-types", "+sign-ext"];
+    let expect = |optional: &[&str]| {
+        let mut all: Vec<String> = BASE.iter().map(|f| f.to_string()).collect();
+        all.extend(optional.iter().map(|f| f.to_string()));
+        all
+    };
+
+    // What the lowering records: `simd128` for vector code, nothing else.
+    let scalar = compile("scalar", &mut ctx);
+    let vector = compile("vector", &mut ctx);
+    assert_eq!(used(&scalar.1), 0);
+    assert_eq!(used(&vector.1), WasmFeatures::SIMD128.bits());
+    let with_shared_mem = |optional: &[&str]| {
+        let mut all = vec!["-shared-mem".to_string()];
+        all.extend(expect(optional));
+        all
+    };
+    assert_eq!(features(std::slice::from_ref(&scalar)), with_shared_mem(&[]));
+    assert_eq!(features(std::slice::from_ref(&vector)), with_shared_mem(&["+simd128"]));
+    assert_eq!(features(&[scalar.clone(), vector.clone()]), with_shared_mem(&["+simd128"]));
+
+    // Each optional feature a function reports is declared, whichever
+    // function reports it; `atomics` also lifts the ban on shared memory.
+    let with_used = |(id, cf): &(forge_ir::FuncId, forge_codegen::CompiledFunction), bits: WasmFeatures| {
+        let mut cf = cf.clone();
+        let UnwindInfo::Wasm { features_used, .. } = &mut cf.unwind else { panic!("not a wasm function") };
+        *features_used |= bits.bits();
+        (*id, cf)
+    };
+    for (feature, name, _) in WasmFeatures::ALL {
+        let got = features(&[scalar.clone(), with_used(&scalar, feature)]);
+        let plus = format!("+{name}");
+        if feature == WasmFeatures::ATOMICS {
+            assert_eq!(got, expect(&[&plus]), "{name}");
+        } else {
+            assert_eq!(got, with_shared_mem(&[&plus]), "{name}");
+        }
+        assert!(got.iter().all(|f| f != "-atomics"), "{name}");
+    }
+    let got = features(&[
+        with_used(&scalar, WasmFeatures::TAIL_CALL | WasmFeatures::EXCEPTION_HANDLING),
+        with_used(&vector, WasmFeatures::RELAXED_SIMD),
+        with_used(&scalar, WasmFeatures::ATOMICS),
+    ]);
+    assert_eq!(got, expect(&["+simd128", "+relaxed-simd", "+tail-call", "+atomics", "+exception-handling"]));
+
+    // Bits no feature owns are a broken function, not a silent default.
+    let mut bad = scalar.clone();
+    let UnwindInfo::Wasm { features_used, .. } = &mut bad.1.unwind else { panic!("not a wasm function") };
+    *features_used = 0x80;
+    assert!(object::write(&triple, &m.decls, &[bad], None).unwrap_err().contains("feature bits 0x80"));
 }
 
 #[test]

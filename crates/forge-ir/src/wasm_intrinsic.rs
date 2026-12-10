@@ -1,0 +1,105 @@
+//! Shared registry of `__forge_wasm_*` backend pseudo-op intrinsics.
+//!
+//! Calls to imported functions whose names start with
+//! [`WASM_INTRINSIC_PREFIX`] are lowered in place by `forge-wasm` instead of
+//! emitting a call of an import. Keeping the canonical table in `forge-ir`
+//! lets the frontend (the names it declares), `forge-opt` (purity) and
+//! `forge-wasm` (instruction selection) share one source of truth with zero
+//! drift.
+
+/// Prefix for backend-lowered WebAssembly instruction pseudo-ops.
+pub const WASM_INTRINSIC_PREFIX: &str = "__forge_wasm_";
+
+/// The instruction a WebAssembly backend pseudo-op lowers to.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum WasmIntrinsicKind {
+    /// `memory.size` of memory 0: `() -> i32`, in pages
+    /// (`core::arch::wasm32::memory_size`).
+    MemorySize,
+    /// `memory.grow` of memory 0: `(i32) -> i32`, the size before in pages
+    /// or -1 (`core::arch::wasm32::memory_grow`).
+    MemoryGrow,
+}
+
+/// Declarative entry in [`WASM_INTRINSICS`].
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct WasmIntrinsic {
+    /// Suffix after [`WASM_INTRINSIC_PREFIX`].
+    pub name: &'static str,
+    /// The instruction it lowers to.
+    pub kind: WasmIntrinsicKind,
+    /// Whether the lowered instruction only computes its results from its
+    /// operands: it reads and writes no memory or other state, never traps
+    /// and never transfers control.
+    pub pure: bool,
+}
+
+const fn spec(name: &'static str, kind: WasmIntrinsicKind, pure: bool) -> WasmIntrinsic {
+    WasmIntrinsic { name, kind, pure }
+}
+
+/// Canonical table of all `__forge_wasm_*` backend pseudo-ops.
+///
+/// Extending Forge with a new pseudo-op starts by adding an entry here;
+/// `forge-wasm`'s lowering matches on its [`WasmIntrinsicKind`].
+pub const WASM_INTRINSICS: &[WasmIntrinsic] = &[
+    // Linear memory size: read by one, changed by the other (not pure).
+    spec("memory_size", WasmIntrinsicKind::MemorySize, false),
+    spec("memory_grow", WasmIntrinsicKind::MemoryGrow, false),
+];
+
+/// Resolves a `__forge_wasm_*` symbol name against [`WASM_INTRINSICS`].
+pub fn lookup(symbol: &str) -> Option<WasmIntrinsic> {
+    let rest = symbol.strip_prefix(WASM_INTRINSIC_PREFIX)?;
+    WASM_INTRINSICS.iter().find(|s| s.name == rest).copied()
+}
+
+/// Whether `symbol` names a pure `__forge_wasm_*` pseudo-op.
+#[inline]
+pub fn is_pure(symbol: &str) -> bool {
+    lookup(symbol).is_some_and(|s| s.pure)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashSet;
+
+    #[test]
+    fn registry_has_unique_names_and_roundtrips() {
+        let mut seen = HashSet::new();
+        for entry in WASM_INTRINSICS {
+            assert!(seen.insert(entry.name), "duplicate wasm intrinsic name `{}`", entry.name);
+            let symbol = format!("{WASM_INTRINSIC_PREFIX}{}", entry.name);
+            assert_eq!(lookup(&symbol), Some(*entry), "failed to resolve `{symbol}`");
+            assert_eq!(is_pure(&symbol), entry.pure);
+            // The bare suffix is another symbol.
+            assert_eq!(lookup(entry.name), None);
+        }
+    }
+
+    #[test]
+    fn memory_intrinsics_keep_their_names_and_are_not_pure() {
+        let size = lookup("__forge_wasm_memory_size").unwrap();
+        assert_eq!((size.kind, size.pure), (WasmIntrinsicKind::MemorySize, false));
+        let grow = lookup("__forge_wasm_memory_grow").unwrap();
+        assert_eq!((grow.kind, grow.pure), (WasmIntrinsicKind::MemoryGrow, false));
+    }
+
+    #[test]
+    fn other_symbols_are_not_intrinsics() {
+        for symbol in [
+            "__forge_wasm_",
+            "__forge_wasm_unknown",
+            "__forge_wasm_memory_size_0",
+            "__forge_wasm_memory",
+            "__forge_x86_cpuid",
+            "memory_size",
+            "memcpy",
+            "",
+        ] {
+            assert_eq!(lookup(symbol), None, "`{symbol}`");
+            assert!(!is_pure(symbol), "`{symbol}`");
+        }
+    }
+}
