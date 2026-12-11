@@ -758,28 +758,19 @@ fn configured_targets(parsed: &CargoArgs) -> Option<Vec<String>> {
 }
 
 /// Profile directories that `parsed` builds into, or `None` when a Cargo
-/// config file selects the target/build directory or the targets cannot be
-/// resolved in-process.
+/// config file selects the target/build directory, or the profile or the
+/// targets cannot be resolved in-process.
 fn target_profile_dirs(parsed: &CargoArgs, cwd: &Path, root: &Path) -> Option<Vec<PathBuf>> {
     let var = |name: &str| std::env::var_os(name).filter(|v| !v.is_empty());
     if var("CARGO_BUILD_BUILD_DIR").is_some()
-        || std::env::vars_os().any(|(k, v)| {
-            !v.is_empty() && k.to_str().is_some_and(|s| s.starts_with("CARGO_PROFILE_") && s.ends_with("_DIR_NAME"))
-        })
-        || parsed.config_args.overrides.iter().any(|o| o.contains("-dir") || o.contains("dir-name") || Path::new(o).is_file())
-        || cargo_config_mentions_from(cwd, &["target-dir", "build-dir", "dir-name"])
+        || parsed.config_args.overrides.iter().any(|o| o.contains("-dir") || Path::new(o).is_file())
+        || cargo_config_mentions_from(cwd, &["target-dir", "build-dir"])
     {
         return None;
     }
     let env = var("CARGO_TARGET_DIR").or_else(|| var("CARGO_BUILD_TARGET_DIR")).map(PathBuf::from);
     let target = target_dir_arg(&parsed.cargo).or(env).map_or_else(|| root.join("target"), |dir| cwd.join(dir));
-    let manifest = read_manifest(root);
-    let effective_profile = match (parsed.subcommand.as_deref(), parsed.profile.as_str()) {
-        (Some("test" | "t"), "dev") => "test",
-        _ => parsed.profile.as_str(),
-    };
-    let name = profile_dir_name(manifest.as_ref(), effective_profile);
-    profile_dirs(&target, name, &configured_targets(parsed)?)
+    profile_dirs(&target, profile_dir_name(&parsed.profile)?, &configured_targets(parsed)?)
 }
 
 /// Is this the first build of its profile in a target directory cargo has
@@ -903,15 +894,12 @@ fn fresh_profile_target(
             root.join("target")
         }
     };
-    let project = read_manifest(project_dir);
-    let Some(manifest) = workspace_manifest(project_dir, project.as_ref()) else {
+    if workspace_manifest(project_dir, read_manifest(project_dir).as_ref()).is_none() {
+        return false;
+    }
+    let Some(prof) = profile_dir_name(&parsed.profile) else {
         return false;
     };
-    let effective_profile = match (parsed.subcommand.as_deref(), parsed.profile.as_str()) {
-        (Some("test" | "t"), "dev") => "test",
-        _ => parsed.profile.as_str(),
-    };
-    let prof = profile_dir_name(Some(manifest.as_ref()), effective_profile);
     let Ok(targets) = effective_targets(parsed, tc) else {
         return false;
     };
@@ -3563,19 +3551,20 @@ fn resolve_build_dir(parsed: &CargoArgs, cwd: &Path, project_dir: &Path, tc: &To
     workspace_root(project_dir).unwrap_or_else(|| project_dir.to_path_buf()).join("target")
 }
 
-fn profile_dir_name<'a>(manifest: Option<&'a toml_edit::Document<String>>, profile: &'a str) -> &'a str {
-    if let Some(name) = manifest
-        .and_then(|doc| doc.get("profile"))
-        .and_then(|p| p.get(profile))
-        .and_then(|p| p.get("dir-name"))
-        .and_then(|v| v.as_str())
-    {
-        return name;
-    }
+/// The directory Cargo writes `profile` into under a target directory:
+/// `debug` for `dev` and `test`, `release` for `bench`, the profile's own
+/// name otherwise. Cargo refuses `dir-name` in every profile ("not currently
+/// allowed"), whether a manifest, a config file, `--config` or
+/// `CARGO_PROFILE_<NAME>_DIR_NAME` sets it, so it is not read: a manifest
+/// cannot point Forge outside the target directory. `None` for a name Cargo
+/// refuses too, so callers leave the decision to it.
+fn profile_dir_name(profile: &str) -> Option<&str> {
     match profile {
-        "dev" | "test" => "debug",
-        "bench" => "release",
-        name => name,
+        "dev" | "test" => Some("debug"),
+        "bench" => Some("release"),
+        // Cargo's rule for profile names: letters, numbers, `_` and `-`.
+        name if !name.is_empty() && name.chars().all(|c| c.is_alphanumeric() || c == '_' || c == '-') => Some(name),
+        _ => None,
     }
 }
 
@@ -4661,12 +4650,14 @@ fn invalidate_plain_cargo_fingerprints(
     cwd: &Path,
     project_dir: &Path,
     tc: &Toolchain,
-    manifest: Option<&toml_edit::Document<String>>,
     targets: &[String],
     include_host_macros: bool,
 ) -> Vec<(PathBuf, bool, bool)> {
+    // Cargo refuses the profile name: it builds nothing to invalidate.
+    let Some(prof) = profile_dir_name(&parsed.profile) else {
+        return Vec::new();
+    };
     let build_dir = resolve_build_dir(parsed, cwd, project_dir, tc);
-    let prof = profile_dir_name(manifest, &parsed.profile);
     let mut refresh = Vec::new();
     let mut run_one = |dir: PathBuf, inc_host: bool, host_only: bool| {
         if invalidate_plain_cargo_units(&dir, inc_host, host_only) != ScanOutcome::CacheHit {
@@ -5007,7 +4998,6 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, install_bins: bool) -> CargoRun
                     &cwd,
                     &dir,
                     &tc,
-                    manifest.as_deref(),
                     &targets,
                     host_state.is_some(),
                 );
@@ -7831,43 +7821,54 @@ mod tests {
     }
 
     #[test]
-    fn cold_targets_honor_profile_dir_name() {
+    fn profile_dirs_are_named_like_cargo_names_them() {
+        assert_eq!(profile_dir_name("dev"), Some("debug"));
+        assert_eq!(profile_dir_name("test"), Some("debug"));
+        assert_eq!(profile_dir_name("bench"), Some("release"));
+        assert_eq!(profile_dir_name("release"), Some("release"));
+        assert_eq!(profile_dir_name("fast-2_x"), Some("fast-2_x"));
+        assert_eq!(profile_dir_name("prüfung"), Some("prüfung"));
+        // Cargo refuses these names: none of them leaves the target directory.
+        for name in ["", ".", "..", "../x", "a/b", "a\\b", "a.b", "/abs"] {
+            assert_eq!(profile_dir_name(name), None, "{name:?}");
+        }
+
         let dir = store::test_dir("cold-dir-name");
         let root = dir.join("ws");
         fs::create_dir_all(root.join("crates/a/src")).unwrap();
+        fs::write(root.join("crates/a/Cargo.toml"), "[package]\nname = \"a\"\n").unwrap();
+        // Cargo refuses `dir-name` in any profile ("not currently allowed"):
+        // it moves no directory, out of the target directory least of all.
         fs::write(
             root.join("Cargo.toml"),
-            "[workspace]\nmembers = [\"crates/a\"]\n\n[profile.dev]\ndir-name = \"custom-dev\"\n",
+            "[workspace]\nmembers = [\"crates/a\"]\n\n[profile.dev]\ndir-name = \"../escape\"\n\n\
+             [profile.test]\ndir-name = \"custom-test\"\n",
         )
         .unwrap();
-        fs::write(root.join("crates/a/Cargo.toml"), "[package]\nname = \"a\"\n").unwrap();
         // An explicit --target-dir keeps the test independent of
         // CARGO_TARGET_DIR in the environment running it.
         let target = root.join("cargo-target");
         let parsed = parse("build --target-dir cargo-target");
-        // `[profile.dev] dir-name` moves what Cargo writes: a warm
-        // `target/debug` says nothing about it.
-        fs::create_dir_all(target.join("debug/deps")).unwrap();
-        assert!(cold_target(&parsed, &root, &root));
-        assert!(seeded_markers_to_clear(&parsed, &root, &root).is_empty());
-        // The seeded marker is looked for, and cleared, in Cargo's directory.
-        let marker = target.join("custom-dev").join(SEEDED_MARKER);
+        assert_eq!(target_profile_dirs(&parsed, &root, &root), Some(vec![target.join("debug")]));
+        let test = parse("test --target-dir cargo-target");
+        assert_eq!(target_profile_dirs(&test, &root, &root), Some(vec![target.join("debug")]));
+        // The seeded marker is looked for, and cleared, in that directory.
+        let marker = target.join("debug").join(SEEDED_MARKER);
         fs::create_dir_all(marker.parent().unwrap()).unwrap();
         fs::write(&marker, b"").unwrap();
         assert!(cold_target(&parsed, &root, &root));
         assert_eq!(seeded_markers_to_clear(&parsed, &root, &root), vec![marker.clone()]);
-        // Real artifacts there make it warm.
         fs::remove_file(&marker).unwrap();
-        fs::create_dir_all(target.join("custom-dev/deps")).unwrap();
         assert!(!cold_target(&parsed, &root, &root));
-        // `cargo test` builds the `test` profile, whose dir-name may differ.
-        fs::write(
-            root.join("Cargo.toml"),
-            "[workspace]\nmembers = [\"crates/a\"]\n\n[profile.test]\ndir-name = \"custom-test\"\n",
-        )
-        .unwrap();
-        let test = parse("test --target-dir cargo-target");
-        assert_eq!(target_profile_dirs(&test, &root, &root), Some(vec![target.join("custom-test")]));
+        // A custom profile writes under its own name; a name Cargo refuses
+        // is left to Cargo.
+        let fast = parse("build --target-dir cargo-target --profile fast");
+        assert_eq!(target_profile_dirs(&fast, &root, &root), Some(vec![target.join("fast")]));
+        for name in ["../escape", "a/b", ""] {
+            let parsed = parse(&format!("build --target-dir cargo-target --profile={name}"));
+            assert_eq!(target_profile_dirs(&parsed, &root, &root), None, "{name:?}");
+            assert!(!cold_target(&parsed, &root, &root));
+        }
         fs::remove_dir_all(dir).unwrap();
     }
 
