@@ -3011,6 +3011,20 @@ pub(crate) fn ord_test(f: &Function, t: Value, p: impl Fn(u128) -> bool) -> Opti
     Some(Err(InstData::Icmp { cc: new_cc, args: [x, y] }))
 }
 
+/// `k` holds the most significant bits of the integer type `ty` (a run of
+/// ones from the top bit down, neither empty nor all of `ty`), so
+/// `(x & k) == k` is just `x >= k`.
+fn high_mask(k: u128, ty: Type) -> bool {
+    if !ty.is_int() {
+        return false;
+    }
+    let width = ty.bits();
+    let all = if width >= 128 { u128::MAX } else { (1u128 << width) - 1 };
+    let m = k & all;
+    let low = all ^ m;
+    m != 0 && low != 0 && low & low.wrapping_add(1) == 0
+}
+
 fn simplify_icmp(c: &mut Cx, cc: IntCC, [a, b]: [Value; 2]) -> Act {
     let ty = c.ty(a);
     let ca = c.ic(a);
@@ -3018,6 +3032,35 @@ fn simplify_icmp(c: &mut Cx, cc: IntCC, [a, b]: [Value; 2]) -> Act {
     let res = |c: &mut Cx, x: bool| c.konst(Type::I8, x as u128).map_or(Act::Keep, Act::Replace);
     if let (Some(x), Some(y)) = (ca, cb) {
         return res(c, fold::icmp(cc, ty, x, y));
+    }
+    // (x & C) == C  =>  x >= C (and != becomes <) when C is a mask of the
+    // high bits: every bit of C sits above every bit outside it, so x has
+    // all of the bits of C set exactly when x is at least C. NaN-boxing tag
+    // tests (`(bits & BOX_MASK) == BOX_MASK`) are the common case.
+    if matches!(cc, IntCC::Eq | IntCC::Ne) {
+        let band = |v: Value| -> Option<(Value, Value)> {
+            let v = c.f.resolve(v);
+            match *c.f.value_inst_data(v)? {
+                InstData::Binary { op: BinaryOp::Band, args: [p, q] } => {
+                    if c.ic(q).is_some() {
+                        Some((p, q))
+                    } else if c.ic(p).is_some() {
+                        Some((q, p))
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            }
+        };
+        if let Some((x, m, k)) = band(a).map(|(x, m)| (x, m, b)).or_else(|| band(b).map(|(x, m)| (x, m, a)))
+            && let Some(mask) = c.ic(m)
+            && c.ic(k) == Some(mask)
+            && high_mask(mask, ty)
+        {
+            let cc = if cc == IntCC::Eq { IntCC::Uge } else { IntCC::Ult };
+            return Act::Rewrite(InstData::Icmp { cc, args: [x, m] });
+        }
     }
     // (x ^ y) ==/!= 0  =>  x ==/!= y
     if matches!(cc, IntCC::Eq | IntCC::Ne)
@@ -4334,6 +4377,111 @@ block0(x: i64):
             [[Val::u64(0)]],
         );
         assert_eq!(ir.matches("isub").count(), 2, "{ir}");
+    }
+
+    #[test]
+    fn high_mask_accepts_only_a_run_of_the_top_bits_of_an_integer() {
+        assert!(high_mask(0x80, Type::I8));
+        assert!(high_mask(0xf0, Type::I8));
+        assert!(high_mask(0xfe, Type::I8));
+        assert!(high_mask(0xffff_0000, Type::I32));
+        assert!(high_mask(0xfff8_0000_0000_0000, Type::I64));
+        assert!(high_mask(1 << 127, Type::I128));
+        assert!(high_mask(u128::MAX << 64, Type::I128));
+        // Bits above the type are ignored: `iconst` sign-extends its immediate.
+        assert!(high_mask(u128::MAX << 51, Type::I64));
+        // An empty mask, or one that covers the whole type.
+        assert!(!high_mask(0, Type::I8));
+        assert!(!high_mask(0xff, Type::I8));
+        assert!(!high_mask(u64::MAX.into(), Type::I64));
+        assert!(!high_mask(u128::MAX, Type::I128));
+        // Runs that do not start at the top bit, and masks with holes.
+        assert!(!high_mask(0x7f, Type::I8));
+        assert!(!high_mask(0x70, Type::I8));
+        assert!(!high_mask(0xa0, Type::I8));
+        assert!(!high_mask(0xff00_ff00_0000_0000, Type::I64));
+        assert!(!high_mask(0xc0, Type::I16));
+        // Vectors and floats are not integers, whatever their bits.
+        for ty in [Type::V128, Type::V256, Type::V512, Type::F16, Type::F32, Type::F64] {
+            assert!(!high_mask(u128::MAX << 64, ty), "{ty}");
+            assert!(!high_mask(1 << (ty.bits().min(128) - 1), ty), "{ty}");
+        }
+    }
+
+    #[test]
+    fn top_mask_equality_becomes_an_unsigned_compare() {
+        // Both predicates, with the mask on either side of the `band` and of
+        // the `icmp`.
+        let src = "func @f(i64, i8) -> i8 export {
+block0(x: i64, w: i8):
+  m = iconst.i64 -2251799813685248
+  t = band x, m
+  eq = icmp eq t, m
+  u = band m, x
+  ne = icmp ne m, u
+  r = select w, eq, ne
+  return r
+}";
+        let vals = [
+            0u64,
+            0x0007_ffff_ffff_ffff,
+            0x7ff8_0000_0000_0000,
+            0xfff7_ffff_ffff_ffff,
+            0xfff8_0000_0000_0000,
+            0xfff8_0000_0000_0001,
+            u64::MAX,
+        ];
+        let cases = vals.into_iter().flat_map(|v| [0, 1].map(|w| [Val::u64(v), Val::new(Type::I8, w)]));
+        let ir = check(src, cases);
+        // `x` is v0 and `m` v2.
+        assert!(ir.contains("= icmp uge v0, v2\n"), "{ir}");
+        assert!(ir.contains("= icmp ult v0, v2\n"), "{ir}");
+        assert!(!ir.contains("band") && !ir.contains("icmp eq") && !ir.contains("icmp ne"), "{ir}");
+
+        // Every integer width, including pointer-width `i32` under `ptr32`.
+        for (header, ty, k, vals) in [
+            ("", Type::I8, -64i64, vec![0, 0x3f, 0xbf, 0xc0, 0xc1, 0xff]),
+            ("", Type::I32, -65536, vec![0, 0xfffe_ffff, 0xffff_0000, 0xffff_0001, 0xffff_ffff]),
+            ("ptr32\n", Type::I32, -2147483648, vec![0, 0x7fff_ffff, 0x8000_0000, 0xffff_ffff]),
+            ("", Type::I128, -1152921504606846976, vec![0, (1 << 124) - 1, u128::MAX << 60, u128::MAX]),
+        ] {
+            let src = format!(
+                "{header}func @f({ty}) -> i8 export {{\nblock0(x: {ty}):\n  m = iconst.{ty} {k}\n  \
+                 t = band x, m\n  r = icmp eq t, m\n  return r\n}}"
+            );
+            let ir = check(&src, vals.into_iter().map(|v| [Val::new(ty, v)]));
+            assert!(ir.contains("= icmp uge v0, v1\n") && !ir.contains("band"), "{ir}");
+        }
+    }
+
+    #[test]
+    fn mask_equality_without_a_top_bit_mask_is_left_alone() {
+        let vals = [0u64, 0x00ff_0000, 0x00ff_00ff, 0xff00_ff00_0000_0000, 0xfff8_0000_0000_0000, u64::MAX];
+        let run = |k: i64, rhs: &str| {
+            let src = format!(
+                "func @f(i64, i64) -> i8 export {{\nblock0(x: i64, y: i64):\n  m = iconst.i64 {k}\n  \
+                 n = iconst.i64 9221120237041090560\n  t = band x, m\n  r = icmp eq t, {rhs}\n  return r\n}}"
+            );
+            let ir = check(&src, vals.into_iter().map(|v| [Val::u64(v), Val::u64(v ^ 1)]));
+            assert!(!ir.contains("icmp uge") && !ir.contains("icmp ult"), "{ir}");
+            ir
+        };
+        // `x` is v0, `y` v1, `m` v2, `n` v3 and `t` v4.
+        // A run of bits below the top, and top bits with a hole in them.
+        for k in [0x00ff_0000, 0xff00_ff00_0000_0000u64 as i64] {
+            let ir = run(k, "m");
+            assert!(ir.contains("v4 = band v0, v2\n") && ir.contains("= icmp eq v4, v2\n"), "{ir}");
+        }
+        // A top-bit mask compared with something other than itself.
+        for (rhs, v) in [("n", "v3"), ("y", "v1")] {
+            let ir = run(-2251799813685248, rhs);
+            assert!(ir.contains("v4 = band v0, v2\n") && ir.contains(&format!("= icmp eq v4, {v}\n")), "{ir}");
+        }
+        // An all-ones mask is no mask at all, and a zero mask a constant.
+        let ir = run(-1, "m");
+        assert!(!ir.contains("band") && ir.contains("= icmp eq v0, v2\n"), "{ir}");
+        let ir = run(0, "m");
+        assert!(!ir.contains("band") && !ir.contains("icmp"), "{ir}");
     }
 
     #[test]
