@@ -485,12 +485,16 @@ The stable channel compares release tags, the nightly channel compares the commi
 These tools work on Forge IR text files (`.fir`), like LLVM's `llc` and `opt`.
 
 ```sh
-forge compile in.fir -o out.o [-O0..-O3] [--verify] [--target TRIPLE] [-j N]
-forge disasm  in.fir [-O..]            # compile, then print llvm-objdump output
+forge compile in.fir [-o out.o] [-O0..-O3] [--verify] [--target TRIPLE] [-j N]
+forge disasm  in.fir [-O..] [--verify] [--target TRIPLE] [-j N]   # compile, then print llvm-objdump output
 forge opt     in.fir [-O..]            # print the optimized IR
-forge bench   in.fir [-O..] [-n ITERS] [-j N]   # time the optimizer and code generator
+forge bench   in.fir [-O..] [--target TRIPLE] [-j N] [-n ITERS]   # time the optimizer and code generator
 forge gen     out.fir [N] [--big]              # synthetic benchmark module
 ```
+
+`forge compile` writes `in.o` without `-o`. The output `-` (`-o -`, `forge gen - N`) is stdout; `./-` is a file named `-`.
+
+Each tool takes only the options listed for it. Another option, or one more argument (`forge compile in.fir out.o`), is a usage error (exit 2) that writes nothing.
 
 Without `--big`, `forge gen` writes `N` functions. With `--big`, it instead writes one function containing `N` diamond segments. `N` defaults to `1000` in both modes.
 

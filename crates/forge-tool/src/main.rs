@@ -29,12 +29,15 @@
 //! Forge IR tools (like llc/opt):
 //!
 //! ```text
-//! forge compile in.fir -o out.o [-O0|-O1|-O2|-O3] [--verify] [--target TRIPLE] [-j N]
-//! forge disasm  in.fir [-O..]        # compile and print llvm-objdump output
-//! forge opt     in.fir -O2           # print optimized IR
-//! forge bench   in.fir [-O..] [-n ITERS] [-j N]
-//! forge gen     out.fir [N] [--big] # N functions, or N diamond segments in one function with --big
+//! forge compile in.fir [-o out.o|-] [-O0|-O1|-O2|-O3] [--verify] [--target TRIPLE] [-j N]
+//! forge disasm  in.fir [-O..] [--verify] [--target TRIPLE] [-j N]  # compile and print llvm-objdump output
+//! forge opt     in.fir [-O..]        # print optimized IR
+//! forge bench   in.fir [-O..] [--target TRIPLE] [-j N] [-n ITERS]
+//! forge gen     out.fir|- [N] [--big] # N functions, or N diamond segments in one function with --big
 //! ```
+//!
+//! Each refuses an option or an argument it does not read, and `-` as the
+//! output is stdout.
 
 mod audit;
 mod child;
@@ -100,7 +103,9 @@ struct Args {
     triple: Option<String>,
     threads: usize,
     iters: usize,
-    rest: Vec<String>,
+    /// `forge gen`'s count of functions (or of segments with `--big`).
+    count: Option<usize>,
+    big: bool,
 }
 
 fn usage_text() -> &'static str {
@@ -175,7 +180,10 @@ fn usage_text() -> &'static str {
          \x20 FORGE_NATIVE_CACHE=0 (do not cache C/C++ objects; 1: use the built-in cache even when ccache is installed),\n\
          \x20 FORGE_STORE_VERIFY=1 (quarantine store entries that fail verification, and say so),\n\
          \x20 FORGE_ALLOW_UNTRUSTED_BACKEND=1 (load a plugin that other users could have replaced)\n\n\
-         IR tools:\n  forge compile in.fir -o out.o [-O0..-O3] [--verify] [--target T] [-j N]\n  forge disasm in.fir [-O..]\n  forge opt in.fir [-O..]          (print optimized IR)\n  forge bench in.fir [-O..] [-n ITERS] [-j N]\n  forge gen out.fir [N] [--big]  (N functions; --big: N diamond segments in one function)"
+         IR tools (`-` as the output: stdout):\n  forge compile in.fir [-o out.o] [-O0..-O3] [--verify] [--target T] [-j N]\n\
+         \x20 forge disasm in.fir [-O0..-O3] [--verify] [--target T] [-j N]\n  forge opt in.fir [-O0..-O3]   (print optimized IR)\n\
+         \x20 forge bench in.fir [-O0..-O3] [--target T] [-j N] [-n ITERS]\n\
+         \x20 forge gen out.fir [N] [--big]  (N functions; --big: N diamond segments in one function)"
 }
 
 fn usage() -> ExitCode {
@@ -189,29 +197,61 @@ fn help() -> ExitCode {
     ExitCode::SUCCESS
 }
 
-/// One occurrence of an option that takes a value: rustc refuses a second
-/// one (`Option 'o' given more than once`), and Cargo does too. `-O2 -O3` is
-/// not an error: the optimization level is one setting, and the last wins.
-fn once(given: &mut Vec<&'static str>, flag: &'static str) -> Option<()> {
-    if given.contains(&flag) {
-        return None;
+/// What each IR tool reads besides its file: the options, and its usage line.
+/// The tools share one parser, but each refuses an option that it does not
+/// read: they used to be dropped, so `forge opt f.fir -o out.opt` printed the
+/// IR and wrote no file, and `forge gen g.fir --verify` verified nothing.
+fn ir_tool(cmd: &str) -> (&'static [&'static str], &'static str) {
+    match cmd {
+        "compile" => (&["-o", "-O", "--verify", "--target", "-j"], "forge compile in.fir [-o out.o|-] [-O0..-O3] [--verify] [--target T] [-j N]"),
+        "disasm" => (&["-O", "--verify", "--target", "-j"], "forge disasm in.fir [-O0..-O3] [--verify] [--target T] [-j N]"),
+        "opt" => (&["-O"], "forge opt in.fir [-O0..-O3]"),
+        "bench" => (&["-O", "--target", "-j", "-n"], "forge bench in.fir [-O0..-O3] [--target T] [-j N] [-n ITERS]"),
+        "gen" => (&["--big"], "forge gen out.fir|- [N] [--big]"),
+        _ => (&[], "forge --help"),
+    }
+}
+
+/// An IR tool's usage error: what is wrong, and the tool's usage line.
+fn ir_tool_usage(cmd: &str, why: &str) -> ExitCode {
+    eprintln!("forge: {why}\nusage: {}", ir_tool(cmd).1);
+    ExitCode::from(2)
+}
+
+/// Notes an option given to `cmd`: an error when `cmd` does not read it, or
+/// when `once` and it was given already. rustc refuses a second value option
+/// (`Option 'o' given more than once`), and Cargo does too. `-O2 -O3` is not
+/// an error: the optimization level is one setting, and the last wins.
+fn take(given: &mut Vec<&'static str>, cmd: &str, flag: &'static str, once: bool) -> Result<(), String> {
+    if !ir_tool(cmd).0.contains(&flag) {
+        return Err(format!("{flag} is not an option of `forge {cmd}`"));
+    }
+    if once && given.contains(&flag) {
+        return Err(format!("{flag} given more than once"));
     }
     given.push(flag);
-    Some(())
+    Ok(())
 }
 
-/// The value after an option given as a separate argument, or None when it is
-/// missing or is another option: `-o --verify` names no file, as in clang. `-`
-/// alone is still a value (`-o -` writes to stdout).
-fn separate_value(it: &mut impl Iterator<Item = String>) -> Option<String> {
-    match it.next()? {
-        s if s.len() > 1 && s.starts_with('-') => None,
-        s => Some(s),
+/// The value after an option given as a separate argument: an error when it
+/// is missing or is another option: `-o --verify` names no file, as in clang.
+/// `-` alone is still a value (`-o -` writes to stdout).
+fn separate_value(it: &mut impl Iterator<Item = String>, flag: &str) -> Result<String, String> {
+    match it.next() {
+        Some(s) if s.len() > 1 && s.starts_with('-') => Err(format!("{flag} needs a value, not `{s}`")),
+        Some(s) => Ok(s),
+        None => Err(format!("{flag} needs a value")),
     }
 }
 
-fn parse_args(mut it: impl Iterator<Item = String>) -> Option<Args> {
-    let cmd = it.next()?;
+/// The number after `-j` or `-n`.
+fn number_value(it: &mut impl Iterator<Item = String>, flag: &str) -> Result<usize, String> {
+    let s = separate_value(it, flag)?;
+    s.parse().map_err(|_| format!("{flag} needs a number, not `{s}`"))
+}
+
+fn parse_args(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
+    let cmd = it.next().ok_or("no command")?;
     let mut a = Args {
         cmd,
         input: None,
@@ -221,67 +261,82 @@ fn parse_args(mut it: impl Iterator<Item = String>) -> Option<Args> {
         triple: None,
         threads: 1,
         iters: 5,
-        rest: Vec::new(),
+        count: None,
+        big: false,
     };
-    // The options that take a value, each at most once.
+    // The options given, to refuse a second value option (or `--big`).
     let mut given: Vec<&'static str> = Vec::new();
     while let Some(s) = it.next() {
         match s.as_str() {
             "-o" => {
-                once(&mut given, "-o")?;
-                a.output = Some(separate_value(&mut it)?);
+                take(&mut given, &a.cmd, "-o", true)?;
+                a.output = Some(separate_value(&mut it, "-o")?);
             }
-            "-O0" => a.opt = OptLevel::O0,
-            "-O1" => a.opt = OptLevel::O1,
-            "-O2" => a.opt = OptLevel::O2,
-            "-O3" => a.opt = OptLevel::O3,
-            "--verify" => a.verify = true,
+            "-O0" | "-O1" | "-O2" | "-O3" => {
+                take(&mut given, &a.cmd, "-O", false)?;
+                a.opt = match s.as_str() {
+                    "-O0" => OptLevel::O0,
+                    "-O1" => OptLevel::O1,
+                    "-O2" => OptLevel::O2,
+                    _ => OptLevel::O3,
+                };
+            }
+            "--verify" => {
+                take(&mut given, &a.cmd, "--verify", false)?;
+                a.verify = true;
+            }
             "--target" => {
-                once(&mut given, "--target")?;
-                a.triple = Some(separate_value(&mut it)?);
+                take(&mut given, &a.cmd, "--target", true)?;
+                a.triple = Some(separate_value(&mut it, "--target")?);
             }
             _ if s.starts_with("--target=") => {
-                once(&mut given, "--target")?;
+                take(&mut given, &a.cmd, "--target", true)?;
                 a.triple = Some(s["--target=".len()..].to_string());
             }
             "-j" => {
-                once(&mut given, "-j")?;
-                a.threads = separate_value(&mut it)?.parse().ok()?;
+                take(&mut given, &a.cmd, "-j", true)?;
+                a.threads = number_value(&mut it, "-j")?;
             }
             "-n" => {
-                once(&mut given, "-n")?;
-                a.iters = separate_value(&mut it)?.parse().ok()?;
+                take(&mut given, &a.cmd, "-n", true)?;
+                a.iters = number_value(&mut it, "-n")?;
             }
-            "--big" => a.rest.push(s),
+            // `--big` goes anywhere: `gen out.fir --big 20`.
+            "--big" => {
+                take(&mut given, &a.cmd, "--big", true)?;
+                a.big = true;
+            }
             // An option is not a path: `forge gen --help` must not write a
             // file named `--help`.
-            _ if s.len() > 1 && s.starts_with('-') => return None,
+            _ if s.len() > 1 && s.starts_with('-') => return Err(format!("unknown option `{s}`")),
             _ if a.input.is_none() => a.input = Some(s),
-            _ => a.rest.push(s),
+            // gen's count is a number, given once: `forge gen out.fir [N]
+            // [--big]`. Anything else left over is a mistake, not a request
+            // for the default size, nor an output path: `forge compile f.fir
+            // out.o` used to write `f.o`.
+            _ if a.cmd == "gen" && a.count.is_none() => {
+                a.count = Some(s.parse().map_err(|_| format!("the count `{s}` is not a number"))?);
+            }
+            _ => return Err(format!("unexpected argument `{s}`")),
         }
-    }
-    // gen's count is a number: `forge gen out.fir [N] [--big]`. Anything else
-    // left over is a mistake, not a request for the default size.
-    if a.cmd == "gen" && a.rest.iter().any(|s| s != "--big" && s.parse::<usize>().is_err()) {
-        return None;
     }
     // A benchmark runs at least once: `-n 0` used to report one iteration
     // (the loop clamps it) as if it were the count asked for. Like a count
     // that is not a number, it is a usage error.
-    if a.cmd == "bench" && a.iters == 0 {
-        return None;
+    if a.iters == 0 {
+        return Err("-n needs at least 1 iteration".into());
     }
-    Some(a)
+    Ok(a)
 }
 
 #[test]
 fn ir_tool_options_are_not_taken_for_paths() {
     let parse = |items: &[&str]| parse_args(items.iter().map(|s| s.to_string()));
     for argv in [&["gen", "--help"][..], &["opt", "-h"], &["compile", "--bogus", "in.fir"], &["gen", "out.fir", "--size", "5"]] {
-        assert!(parse(argv).is_none(), "{argv:?}");
+        assert!(parse(argv).is_err(), "{argv:?}");
     }
     let a = parse(&["gen", "--big", "out.fir", "20"]).unwrap();
-    assert_eq!((a.input.as_deref(), a.rest.as_slice()), (Some("out.fir"), &["--big".to_string(), "20".to_string()][..]));
+    assert_eq!((a.input.as_deref(), a.count, a.big), (Some("out.fir"), Some(20), true));
     let a = parse(&["compile", "in.fir", "-o", "-", "-O2", "--target=x86_64-unknown-linux-gnu"]).unwrap();
     assert_eq!((a.input.as_deref(), a.output.as_deref()), (Some("in.fir"), Some("-")));
 }
@@ -291,16 +346,15 @@ fn ir_tool_options_do_not_take_an_option_for_a_value() {
     let parse = |items: &[&str]| parse_args(items.iter().map(|s| s.to_string()));
     // Every option that takes a separate value refuses another option as one:
     // `forge compile in.fir -o --verify` must not write a file named --verify.
-    let options = ["-o", "--target", "-j", "-n"];
     let following = ["--verify", "-O2", "-o", "-j", "-n", "--target=x", "--big", "--bogus"];
-    for opt in options {
+    for (cmd, opt, value) in [("compile", "-o", "out.o"), ("compile", "--target", "x86_64-unknown-linux-gnu"), ("bench", "-j", "2"), ("bench", "-n", "2")] {
         for next in following {
-            assert!(parse(&["compile", "in.fir", opt, next]).is_none(), "{opt} {next}");
-            assert!(parse(&["bench", "in.fir", opt, next]).is_none(), "bench {opt} {next}");
+            let err = parse(&[cmd, "in.fir", opt, next]).err();
+            assert_eq!(err, Some(format!("{opt} needs a value, not `{next}`")), "{cmd} {opt} {next}");
         }
+        assert_eq!(parse(&[cmd, "in.fir", opt]).err(), Some(format!("{opt} needs a value")));
         // A real value still parses.
-        let value = if opt == "-o" { "out.o" } else if opt == "--target" { "x86_64-unknown-linux-gnu" } else { "2" };
-        let a = parse(&["compile", "in.fir", opt, value]).unwrap();
+        let a = parse(&[cmd, "in.fir", opt, value]).unwrap();
         let taken = match opt {
             "-o" => a.output,
             "--target" => a.triple,
@@ -310,35 +364,81 @@ fn ir_tool_options_do_not_take_an_option_for_a_value() {
         assert_eq!(taken.as_deref(), Some(value), "{opt} {value}");
     }
     // The values reach their fields together, and `-o -` still means stdout.
-    let a = parse(&["compile", "in.fir", "-o", "out.o", "--target", "x86_64-unknown-linux-gnu", "-j", "2", "-n", "7"]).unwrap();
-    assert_eq!((a.output.as_deref(), a.triple.as_deref(), a.threads, a.iters), (Some("out.o"), Some("x86_64-unknown-linux-gnu"), 2, 7));
+    let a = parse(&["compile", "in.fir", "-o", "out.o", "--target", "x86_64-unknown-linux-gnu", "-j", "2"]).unwrap();
+    assert_eq!((a.output.as_deref(), a.triple.as_deref(), a.threads), (Some("out.o"), Some("x86_64-unknown-linux-gnu"), 2));
+    let a = parse(&["bench", "in.fir", "--target", "x86_64-unknown-linux-gnu", "-j", "2", "-n", "7"]).unwrap();
+    assert_eq!((a.triple.as_deref(), a.threads, a.iters), (Some("x86_64-unknown-linux-gnu"), 2, 7));
     let a = parse(&["compile", "in.fir", "-o", "-"]).unwrap();
     assert_eq!(a.output.as_deref(), Some("-"));
+    assert_eq!(parse(&["bench", "in.fir", "-j", "two"]).err().as_deref(), Some("-j needs a number, not `two`"));
 }
 
 #[test]
 fn an_ir_tool_option_is_given_once() {
     let parse = |items: &[&str]| parse_args(items.iter().map(|s| s.to_string()));
-    for argv in [
-        &["compile", "in.fir", "-o", "a.o", "-o", "b.o"][..],
-        &["compile", "in.fir", "-j", "1", "-j", "2"],
-        &["compile", "in.fir", "--target", "x", "--target=y"],
-        &["bench", "in.fir", "-n", "1", "-n", "2"],
+    for (argv, flag) in [
+        (&["compile", "in.fir", "-o", "a.o", "-o", "b.o"][..], "-o"),
+        (&["compile", "in.fir", "-j", "1", "-j", "2"], "-j"),
+        (&["compile", "in.fir", "--target", "x", "--target=y"], "--target"),
+        (&["bench", "in.fir", "-n", "1", "-n", "2"], "-n"),
+        (&["gen", "out.fir", "--big", "--big"], "--big"),
     ] {
-        assert!(parse(argv).is_none(), "{argv:?}");
+        assert_eq!(parse(argv).err(), Some(format!("{flag} given more than once")), "{argv:?}");
     }
     // Each once, together; -O may repeat, and the last level wins.
-    let a = parse(&["compile", "in.fir", "-o", "out.o", "--target=x86_64-unknown-linux-gnu", "-j", "2", "-n", "7", "-O2", "-O3"]).unwrap();
+    let a = parse(&["compile", "in.fir", "-o", "out.o", "--target=x86_64-unknown-linux-gnu", "-j", "2", "-O2", "--verify", "-O3", "--verify"]).unwrap();
     assert_eq!(
-        (a.output.as_deref(), a.triple.as_deref(), a.threads, a.iters, a.opt),
-        (Some("out.o"), Some("x86_64-unknown-linux-gnu"), 2, 7, OptLevel::O3)
+        (a.output.as_deref(), a.triple.as_deref(), a.threads, a.opt, a.verify),
+        (Some("out.o"), Some("x86_64-unknown-linux-gnu"), 2, OptLevel::O3, true)
     );
+}
+
+/// Each IR tool takes the options it reads, and refuses the others rather
+/// than dropping them: `forge opt f.fir -o out.opt` printed the IR and wrote
+/// no file, `forge gen g.fir -O2` and `forge bench f.fir --verify` did
+/// nothing with theirs, and `forge compile f.fir out.o` wrote `f.o`.
+#[test]
+fn an_ir_tool_takes_only_what_it_reads() {
+    let parse = |items: &[&str]| parse_args(items.iter().map(|s| s.to_string()));
+    // Each option as given, the option it is, and the tools that read it.
+    let options: [(&[&str], &str, &[&str]); 10] = [
+        (&["-o", "out.o"], "-o", &["compile"]),
+        (&["-o", "-"], "-o", &["compile"]),
+        (&["-O2"], "-O", &["compile", "disasm", "opt", "bench"]),
+        (&["--verify"], "--verify", &["compile", "disasm"]),
+        (&["--target", "x86_64-unknown-linux-gnu"], "--target", &["compile", "disasm", "bench"]),
+        (&["--target=x86_64-unknown-linux-gnu"], "--target", &["compile", "disasm", "bench"]),
+        (&["-j", "2"], "-j", &["compile", "disasm", "bench"]),
+        (&["-n", "2"], "-n", &["bench"]),
+        (&["--big"], "--big", &["gen"]),
+        // A second argument: only gen's count.
+        (&["3"], "3", &["gen"]),
+    ];
+    for cmd in ["compile", "disasm", "opt", "bench", "gen"] {
+        assert!(parse(&[cmd, "x.fir"]).is_ok(), "{cmd}");
+        for (option, flag, readers) in options {
+            let argv = [&[cmd, "x.fir"][..], option].concat();
+            match parse(&argv) {
+                Ok(_) => assert!(readers.contains(&cmd), "{argv:?} was taken"),
+                Err(why) => {
+                    assert!(!readers.contains(&cmd), "{argv:?}: {why}");
+                    let expected =
+                        if flag == "3" { "unexpected argument `3`".to_string() } else { format!("{flag} is not an option of `forge {cmd}`") };
+                    assert_eq!(why, expected, "{argv:?}");
+                }
+            }
+        }
+    }
+    // One more argument is refused, even after gen's count.
+    for argv in [&["compile", "f.fir", "out.o"][..], &["compile", "f.fir", "-o", "out.o", "g.o"], &["opt", "f.fir", "g.fir"], &["gen", "g.fir", "3", "--big", "4"]] {
+        assert!(parse(argv).err().is_some_and(|why| why.starts_with("unexpected argument")), "{argv:?}");
+    }
 }
 
 #[test]
 fn bench_rejects_zero_iterations() {
     let parse = |items: &[&str]| parse_args(items.iter().map(|s| s.to_string()));
-    assert!(parse(&["bench", "x.fir", "-n", "0"]).is_none(), "0 iterations benchmarks nothing");
+    assert!(parse(&["bench", "x.fir", "-n", "0"]).is_err(), "0 iterations benchmarks nothing");
     assert_eq!(parse(&["bench", "x.fir", "-n", "2"]).unwrap().iters, 2);
 }
 
@@ -370,11 +470,13 @@ fn gen_takes_the_count_after_big() {
 fn gen_rejects_a_count_that_is_not_a_number() {
     let parse = |items: &[&str]| parse_args(items.iter().map(|s| s.to_string()));
     for argv in [&["gen", "out.fir", "abc"][..], &["gen", "out.fir", "--big", "1O00"], &["gen", "out.fir", "18446744073709551616"]] {
-        assert!(parse(argv).is_none(), "{argv:?}");
+        assert!(parse(argv).is_err(), "{argv:?}");
     }
-    // No count, --big alone, and a count before --big still parse.
-    for argv in [&["gen", "out.fir"][..], &["gen", "out.fir", "--big"], &["gen", "--big", "out.fir", "20"], &["gen", "out.fir", "5", "10"]] {
-        assert!(parse(argv).is_some(), "{argv:?}");
+    // One count: `gen out.fir 5 10` used to take the 5 and drop the 10.
+    assert_eq!(parse(&["gen", "out.fir", "5", "10"]).err().as_deref(), Some("unexpected argument `10`"));
+    // No count, --big alone, and a count before or after --big still parse.
+    for argv in [&["gen", "out.fir"][..], &["gen", "out.fir", "--big"], &["gen", "--big", "out.fir", "20"], &["gen", "out.fir", "5", "--big"]] {
+        assert!(parse(argv).is_ok(), "{argv:?}");
     }
 }
 
@@ -432,7 +534,7 @@ fn run(a: Args) -> Result<(), String> {
             let out = a.output.clone().unwrap_or_else(|| format!("{}.o", input.strip_suffix(".fir").unwrap_or(&input)));
             let m = load(&input)?;
             let obj = forge::compile_module(m, &options(&a)).map_err(|e| e.to_string())?;
-            std::fs::write(&out, obj).map_err(|e| format!("{out}: {e}"))
+            write_output(&out, &obj)
         }
         "disasm" => {
             let input = a.input.clone().ok_or("missing input")?;
@@ -465,13 +567,25 @@ fn run(a: Args) -> Result<(), String> {
         }
         "gen" => {
             let out = a.input.clone().ok_or("missing output path")?;
-            // `--big` is one more positional: `gen out.fir --big 20`.
-            let n: usize = a.rest.iter().find_map(|s| s.parse().ok()).unwrap_or(1000);
-            let text = if a.rest.iter().any(|s| s == "--big") { gen_big(n) } else { gen_module(n) };
-            std::fs::write(&out, text).map_err(|e| e.to_string())
+            let n = a.count.unwrap_or(1000);
+            let text = if a.big { gen_big(n) } else { gen_module(n) };
+            write_output(&out, text.as_bytes())
         }
         _ => Err(format!("unknown command {}", a.cmd)),
     }
+}
+
+/// Writes what an IR tool made to `path`, or to stdout when it is `-`, as
+/// `-o -` says: `forge compile f.fir -o -` used to write a file named `-`
+/// (`-o ./-` is that file).
+fn write_output(path: &str, bytes: &[u8]) -> Result<(), String> {
+    if path != "-" {
+        return std::fs::write(path, bytes).map_err(|e| format!("{path}: {e}"));
+    }
+    let mut stdout = std::io::stdout().lock();
+    std::io::Write::write_all(&mut stdout, bytes)
+        .and_then(|()| std::io::Write::flush(&mut stdout))
+        .map_err(|e| format!("cannot write to stdout: {e}"))
 }
 
 /// CPU time of the calling thread (robust against machine load).
@@ -848,7 +962,11 @@ fn main() -> ExitCode {
         Some(_) if test_runner::wanted(&argv) => return child_exit_code(test_runner::run(&argv)),
         Some(_) => return child_exit_code(front::cargo(&argv)),
     }
-    let Some(a) = parse_args(argv.into_iter()) else { return usage() };
+    let cmd = argv[0].clone();
+    let a = match parse_args(argv.into_iter()) {
+        Ok(a) => a,
+        Err(why) => return ir_tool_usage(&cmd, &why),
+    };
     match run(a) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
