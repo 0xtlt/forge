@@ -266,12 +266,16 @@ impl CodegenBackend for ForgeCodegenBackend {
                 Os::None => vec![],
                 _ => vec![sym::neon, Symbol::intern("fp-armv8")],
             },
-            // The x86-64 baseline plus supported features implied by `-Ctarget-cpu`
-            // and `-Ctarget-feature` (clamped to the unmasked Phase 1 + Phase 2 set).
+            // The features of `-Ctarget-cpu` and `-Ctarget-feature`, with rustc's
+            // implications, that Forge implements (`X86_CFG_FEATURES`).
             Arch::X86_64 => {
                 let cpu = sess.opts.cg.target_cpu.as_deref().unwrap_or(sess.target.cpu.as_ref());
                 let host_native = host_x86_native_features();
-                x86_target_config_features(cpu, &sess.opts.cg.target_feature, &host_native)
+                let rust_features = sess.target.rust_target_features();
+                let implied = |feature: &str| {
+                    rust_features.iter().find(|&&(name, ..)| name == feature).map_or(&[][..], |&(_, _, implied)| implied)
+                };
+                x86_target_config_features(cpu, &sess.opts.cg.target_feature, &host_native, &implied)
                     .into_iter()
                     .map(Symbol::intern)
                     .collect()
@@ -898,47 +902,26 @@ pub fn __rustc_codegen_backend() -> Box<dyn CodegenBackend> {
 #[cfg(target_arch = "x86_64")]
 fn host_x86_native_features() -> Vec<&'static str> {
     let mut out = Vec::new();
-    if std::is_x86_feature_detected!("sse3") {
-        out.push("sse3");
+    macro_rules! detect {
+        ($($feature:tt),*) => {
+            $(if std::is_x86_feature_detected!($feature) {
+                out.push($feature);
+            })*
+        };
     }
-    if std::is_x86_feature_detected!("ssse3") {
-        out.push("ssse3");
-    }
-    if std::is_x86_feature_detected!("sse4.1") {
-        out.push("sse4.1");
-    }
-    if std::is_x86_feature_detected!("sse4.2") {
-        out.push("sse4.2");
-    }
-    if std::is_x86_feature_detected!("popcnt") {
-        out.push("popcnt");
-    }
-    if std::is_x86_feature_detected!("pclmulqdq") {
-        out.push("pclmulqdq");
-    }
-    if std::is_x86_feature_detected!("aes") {
-        out.push("aes");
-    }
-    if std::is_x86_feature_detected!("sha") {
-        out.push("sha");
-    }
-    if std::is_x86_feature_detected!("bmi1") {
-        out.push("bmi1");
-    }
-    if std::is_x86_feature_detected!("bmi2") {
-        out.push("bmi2");
-    }
-    if std::is_x86_feature_detected!("lzcnt") {
-        out.push("lzcnt");
-    }
-    if std::is_x86_feature_detected!("avx") {
-        out.push("avx");
-    }
-    if std::is_x86_feature_detected!("avx2") {
-        out.push("avx2");
-    }
-    if std::is_x86_feature_detected!("fma") {
-        out.push("fma");
+    detect!(
+        "sse3", "ssse3", "sse4.1", "sse4.2", "popcnt", "pclmulqdq", "aes", "sha", "bmi1", "bmi2", "lzcnt", "avx", "avx2",
+        "fma", "f16c", "cmpxchg16b", "movbe", "xsave", "xsaveopt", "xsavec", "xsaves"
+    );
+    // `std_detect` has no `lahfsahf`: LAHF/SAHF in 64-bit mode is CPUID
+    // 0x8000_0001 ECX bit 0.
+    #[allow(unused_unsafe)] // `__cpuid` is safe on newer toolchains.
+    let lahfsahf = unsafe {
+        use std::arch::x86_64::__cpuid;
+        __cpuid(0x8000_0000).eax >= 0x8000_0001 && __cpuid(0x8000_0001).ecx & 1 != 0
+    };
+    if lahfsahf {
+        out.push("lahfsahf");
     }
     out
 }
@@ -948,136 +931,47 @@ fn host_x86_native_features() -> Vec<&'static str> {
     Vec::new()
 }
 
-/// Computes `TargetConfig::internal_target_features` for x86-64 from
-/// `-Ctarget-cpu` and `-Ctarget-feature`, clamped to the features Forge
-/// exposes natively (never exposing masked features such as `f16c` or
-/// `avx512*`, while honoring their `avx`/`avx2`/`fma` implications).
-fn x86_target_config_features(cpu: &str, target_feature: &str, host_native: &[&str]) -> Vec<&'static str> {
-    #[derive(Default)]
-    struct Feats {
-        sse3: bool,
-        ssse3: bool,
-        sse41: bool,
-        sse42: bool,
-        popcnt: bool,
-        pclmulqdq: bool,
-        aes: bool,
-        sha: bool,
-        bmi1: bool,
-        bmi2: bool,
-        lzcnt: bool,
-        avx: bool,
-        avx2: bool,
-        fma: bool,
-    }
-    impl Feats {
-        fn enable(&mut self, feat: &str) {
-            match feat {
-                "sse3" => self.sse3 = true,
-                "ssse3" => {
-                    self.sse3 = true;
-                    self.ssse3 = true;
-                }
-                "sse4.1" => {
-                    self.sse3 = true;
-                    self.ssse3 = true;
-                    self.sse41 = true;
-                }
-                "sse4.2" => {
-                    self.sse3 = true;
-                    self.ssse3 = true;
-                    self.sse41 = true;
-                    self.sse42 = true;
-                }
-                "popcnt" => self.popcnt = true,
-                "pclmulqdq" => self.pclmulqdq = true,
-                "aes" => self.aes = true,
-                "sha" => self.sha = true,
-                "bmi1" => self.bmi1 = true,
-                "bmi2" => self.bmi2 = true,
-                "lzcnt" => self.lzcnt = true,
-                "avx" | "f16c" => {
-                    self.enable("sse4.2");
-                    self.avx = true;
-                }
-                "vpclmulqdq" => {
-                    self.enable("avx");
-                    self.pclmulqdq = true;
-                }
-                "avx2" | "avxvnni" => {
-                    self.enable("avx");
-                    self.avx2 = true;
-                }
-                "vaes" => {
-                    self.enable("avx2");
-                    self.aes = true;
-                }
-                "fma" => {
-                    self.enable("avx");
-                    self.fma = true;
-                }
-                f if f.starts_with("avx512") => {
-                    self.enable("avx2");
-                    self.fma = true;
-                }
-                _ => {}
-            }
-        }
-        fn disable(&mut self, feat: &str) {
-            match feat {
-                "sse3" => {
-                    self.sse3 = false;
-                    self.disable("ssse3");
-                }
-                "ssse3" => {
-                    self.ssse3 = false;
-                    self.disable("sse4.1");
-                }
-                "sse4.1" => {
-                    self.sse41 = false;
-                    self.disable("sse4.2");
-                }
-                "sse4.2" => {
-                    self.sse42 = false;
-                    self.disable("avx");
-                }
-                "popcnt" => self.popcnt = false,
-                "pclmulqdq" => self.pclmulqdq = false,
-                "aes" => self.aes = false,
-                "sha" => self.sha = false,
-                "bmi1" => self.bmi1 = false,
-                "bmi2" => self.bmi2 = false,
-                "lzcnt" => self.lzcnt = false,
-                "avx" => {
-                    self.avx = false;
-                    self.avx2 = false;
-                    self.fma = false;
-                }
-                "avx2" => self.avx2 = false,
-                "fma" => self.fma = false,
-                _ => {}
-            }
-        }
-    }
+/// The x86-64 target features Forge can report in `cfg(target_feature)`, in
+/// the order it lists them: the baseline, then the extensions whose
+/// intrinsics Forge lowers natively (`codegen_x86_intrinsic_call`) or that
+/// have none to lower (`cmpxchg16b`'s is a 128-bit atomic; `lahfsahf` and
+/// `movbe` only gate instructions in inline assembly). VAES, VPCLMULQDQ,
+/// AVX-512 and the rest stay out, though enabling one of them still enables
+/// the features it implies (`avx512f` implies `avx2`, `fma` and `f16c`).
+const X86_CFG_FEATURES: [&str; 26] = [
+    "x87", "fxsr", "sse", "sse2", "sse3", "ssse3", "sse4.1", "sse4.2", "popcnt", "pclmulqdq", "aes", "sha", "bmi1",
+    "bmi2", "lzcnt", "avx", "avx2", "fma", "f16c", "cmpxchg16b", "lahfsahf", "movbe", "xsave", "xsaveopt", "xsavec",
+    "xsaves",
+];
 
-    let mut f = Feats::default();
-    match cpu.trim().to_ascii_lowercase().as_str() {
-        "native" => {
-            for &feat in host_native {
-                f.enable(feat);
-            }
+/// The features of `-Ctarget-cpu=<cpu>` as LLVM defines the CPU, limited to
+/// [`X86_CFG_FEATURES`] and given as its x86-64 level and the rest; the
+/// features each one implies come with it. Every CPU has the baseline.
+fn x86_cpu_features(cpu: &str) -> [&'static [&'static str]; 2] {
+    const V2: &[&str] = &["cmpxchg16b", "lahfsahf", "popcnt", "sse4.2"];
+    const V3: &[&str] = &[
+        "cmpxchg16b", "lahfsahf", "popcnt", "sse4.2", "avx2", "bmi1", "bmi2", "f16c", "fma", "lzcnt", "movbe", "xsave",
+    ];
+    match cpu {
+        "x86-64-v2" | "nehalem" => [V2, &[]],
+        "westmere" => [V2, &["pclmulqdq"]],
+        "silvermont" => [V2, &["movbe", "pclmulqdq"]],
+        "goldmont" | "goldmont-plus" | "tremont" => {
+            [V2, &["aes", "movbe", "pclmulqdq", "sha", "xsave", "xsavec", "xsaveopt", "xsaves"]]
         }
-        "x86-64-v3"
-        | "x86-64-v4"
-        | "haswell"
-        | "core-avx2"
-        | "broadwell"
-        | "skylake"
-        | "skylake-avx512"
-        | "skx"
-        | "cascadelake"
-        | "cooperlake"
-        | "cannonlake"
+        "sandybridge" | "corei7-avx" => [V2, &["avx", "pclmulqdq", "xsave", "xsaveopt"]],
+        "ivybridge" | "core-avx-i" => [V2, &["avx", "f16c", "pclmulqdq", "xsave", "xsaveopt"]],
+        "bdver1" => [V2, &["aes", "avx", "lzcnt", "pclmulqdq", "xsave"]],
+        "bdver2" => [V2, &["aes", "bmi1", "f16c", "fma", "lzcnt", "pclmulqdq", "xsave"]],
+        "bdver3" => [V2, &["aes", "bmi1", "f16c", "fma", "lzcnt", "pclmulqdq", "xsave", "xsaveopt"]],
+        "btver2" => [V2, &["aes", "avx", "bmi1", "f16c", "lzcnt", "movbe", "pclmulqdq", "xsave", "xsaveopt"]],
+        "x86-64-v3" | "x86-64-v4" => [V3, &[]],
+        "haswell" | "core-avx2" | "broadwell" => [V3, &["pclmulqdq", "xsaveopt"]],
+        "bdver4" => [V3, &["aes", "pclmulqdq", "xsaveopt"]],
+        "skylake" | "skylake-avx512" | "skx" | "cascadelake" | "cooperlake" => {
+            [V3, &["aes", "pclmulqdq", "xsavec", "xsaveopt", "xsaves"]]
+        }
+        "cannonlake"
         | "icelake-client"
         | "icelake-server"
         | "tigerlake"
@@ -1089,6 +983,7 @@ fn x86_target_config_features(cpu: &str, target_feature: &str, host_native: &[&s
         | "arrowlake-s"
         | "lunarlake"
         | "pantherlake"
+        | "gracemont"
         | "sapphirerapids"
         | "emeraldrapids"
         | "graniterapids"
@@ -1100,85 +995,72 @@ fn x86_target_config_features(cpu: &str, target_feature: &str, host_native: &[&s
         | "znver2"
         | "znver3"
         | "znver4"
-        | "znver5"
-        | "bdver4" => {
-            f.enable("avx2");
-            f.fma = true;
-            f.popcnt = true;
-            f.bmi1 = true;
-            f.bmi2 = true;
-            f.lzcnt = true;
-        }
-        "bdver2" | "bdver3" => {
-            f.enable("fma");
-            f.popcnt = true;
-            f.bmi1 = true;
-            f.lzcnt = true;
-        }
-        "sandybridge" | "corei7-avx" | "ivybridge" | "core-avx-i" | "bdver1" | "btver2" => {
-            f.enable("avx");
-            f.popcnt = true;
-        }
-        "x86-64-v2" | "nehalem" | "westmere" | "silvermont" | "goldmont" | "goldmont-plus" | "tremont" | "gracemont" => {
-            f.enable("sse4.2");
-            f.popcnt = true;
-        }
-        _ => {}
+        | "znver5" => [V3, &["aes", "pclmulqdq", "sha", "xsavec", "xsaveopt", "xsaves"]],
+        _ => [&[], &[]],
     }
+}
 
+/// `feature` and every feature it implies, transitively, by `implied` (the
+/// features a Rust target feature implies directly, as rustc lists them).
+fn x86_implied_closure<'a>(feature: &'a str, implied: &dyn Fn(&str) -> &'static [&'static str]) -> Vec<&'a str> {
+    let mut out = vec![feature];
+    let mut next = 0;
+    while let Some(&f) = out.get(next) {
+        for &g in implied(f) {
+            if !out.contains(&g) {
+                out.push(g);
+            }
+        }
+        next += 1;
+    }
+    out
+}
+
+/// Computes `TargetConfig::internal_target_features` for x86-64 from
+/// `-Ctarget-cpu` and `-Ctarget-feature` as rustc computes it for LLVM: the
+/// CPU's features, then each `+feature` with every feature it implies and
+/// each `-feature` with every feature that implies it, in order. Only
+/// [`X86_CFG_FEATURES`] are reported. `implied` gives the features a Rust
+/// target feature implies directly (`Target::rust_target_features`).
+fn x86_target_config_features(
+    cpu: &str,
+    target_feature: &str,
+    host_native: &[&str],
+    implied: &dyn Fn(&str) -> &'static [&'static str],
+) -> Vec<&'static str> {
+    let mut on = [false; X86_CFG_FEATURES.len()];
+    // `+feature` turns on what it implies (itself included), `-feature`
+    // turns off what implies it.
+    let mut set = |feature: &str, enable: bool| {
+        let implied_by_feature = x86_implied_closure(feature, implied);
+        for (on, cfg) in on.iter_mut().zip(X86_CFG_FEATURES) {
+            let hit = if enable {
+                implied_by_feature.contains(&cfg)
+            } else {
+                x86_implied_closure(cfg, implied).contains(&feature)
+            };
+            if hit {
+                *on = enable;
+            }
+        }
+    };
+    let cpu = cpu.trim().to_ascii_lowercase();
+    let cpu_features = match cpu.as_str() {
+        "native" => [host_native, &[][..]],
+        cpu => x86_cpu_features(cpu),
+    };
+    for feature in ["x87", "fxsr", "sse2"].into_iter().chain(cpu_features.into_iter().flatten().copied()) {
+        set(feature, true);
+    }
     for token in target_feature.split(',') {
         let token = token.trim();
         if let Some(name) = token.strip_prefix('+') {
-            f.enable(name);
+            set(name, true);
         } else if let Some(name) = token.strip_prefix('-') {
-            f.disable(name);
+            set(name, false);
         }
     }
-
-    let mut features = vec!["x87", "fxsr", "sse", "sse2"];
-    if f.sse3 {
-        features.push("sse3");
-    }
-    if f.ssse3 {
-        features.push("ssse3");
-    }
-    if f.sse41 {
-        features.push("sse4.1");
-    }
-    if f.sse42 {
-        features.push("sse4.2");
-    }
-    if f.popcnt {
-        features.push("popcnt");
-    }
-    if f.pclmulqdq {
-        features.push("pclmulqdq");
-    }
-    if f.aes {
-        features.push("aes");
-    }
-    if f.sha {
-        features.push("sha");
-    }
-    if f.bmi1 {
-        features.push("bmi1");
-    }
-    if f.bmi2 {
-        features.push("bmi2");
-    }
-    if f.lzcnt {
-        features.push("lzcnt");
-    }
-    if f.avx {
-        features.push("avx");
-    }
-    if f.avx2 {
-        features.push("avx2");
-    }
-    if f.fma {
-        features.push("fma");
-    }
-    features
+    X86_CFG_FEATURES.into_iter().zip(on).filter_map(|(feature, on)| on.then_some(feature)).collect()
 }
 
 /// The WebAssembly 2.0 features rustc knows by name (`cfg(target_feature)`)
@@ -3724,38 +3606,104 @@ fn main() {
         assert!(!on("generic", "", "+relaxed_simd,+relaxed-simd128,relaxed-simd"));
     }
 
-    #[test]
-    fn x86_target_config_parses_cpus_and_feature_implications() {
-        let base = super::x86_target_config_features("x86-64", "", &[]);
-        assert_eq!(base, vec!["x87", "fxsr", "sse", "sse2"]);
+    /// `x86_target_config_features` with rustc's x86-64 feature implications.
+    fn x86_cfg(cpu: &str, target_feature: &str, host_native: &[&str]) -> Vec<&'static str> {
+        use rustc_target::spec::{Target, TargetTuple};
+        let target = Target::expect_builtin(&TargetTuple::from_tuple("x86_64-unknown-linux-gnu"));
+        let rust_features = target.rust_target_features();
+        let implied = |feature: &str| {
+            rust_features.iter().find(|&&(name, ..)| name == feature).map_or(&[][..], |&(_, _, implied)| implied)
+        };
+        super::x86_target_config_features(cpu, target_feature, host_native, &implied)
+    }
 
-        for cpu in ["haswell", "x86-64-v3", "x86-64-v4", "skylake-avx512", "znver4"] {
-            let feats = super::x86_target_config_features(cpu, "", &[]);
-            for req in ["sse3", "ssse3", "sse4.1", "sse4.2", "popcnt", "bmi1", "bmi2", "lzcnt", "avx", "avx2", "fma"] {
-                assert!(feats.contains(&req), "{cpu}: expected {req} in {feats:?}");
-            }
-            for masked in ["f16c", "avx512f", "avx512bw", "avx512vl", "vaes", "vpclmulqdq"] {
-                assert!(!feats.contains(&masked), "{cpu}: must not expose masked {masked}");
+    /// What `rustc --print=cfg -Ctarget-cpu=<cpu> -Ctarget-feature=<features>`
+    /// reports with LLVM (nightly, so `x87` and `lahfsahf` included), limited to
+    /// the features Forge reports.
+    #[test]
+    fn x86_target_config_matches_llvm() {
+        let cases = [
+            ("x86-64", "", "x87 fxsr sse sse2"),
+            ("x86-64-v2", "", "x87 fxsr sse sse2 sse3 ssse3 sse4.1 sse4.2 popcnt cmpxchg16b lahfsahf"),
+            ("x86-64-v3", "", "x87 fxsr sse sse2 sse3 ssse3 sse4.1 sse4.2 popcnt bmi1 bmi2 lzcnt avx avx2 fma f16c cmpxchg16b lahfsahf movbe xsave"),
+            ("x86-64-v4", "", "x87 fxsr sse sse2 sse3 ssse3 sse4.1 sse4.2 popcnt bmi1 bmi2 lzcnt avx avx2 fma f16c cmpxchg16b lahfsahf movbe xsave"),
+            ("x86-64", "+cmpxchg16b,+movbe,+f16c,+xsave", "x87 fxsr sse sse2 sse3 ssse3 sse4.1 sse4.2 avx f16c cmpxchg16b movbe xsave"),
+            ("x86-64-v3", "-f16c,-movbe,-cmpxchg16b,-xsave", "x87 fxsr sse sse2 sse3 ssse3 sse4.1 sse4.2 popcnt bmi1 bmi2 lzcnt avx avx2 fma lahfsahf"),
+            ("x86-64-v3", "-avx", "x87 fxsr sse sse2 sse3 ssse3 sse4.1 sse4.2 popcnt bmi1 bmi2 lzcnt cmpxchg16b lahfsahf movbe xsave"),
+            ("x86-64-v3", "-sse4.2", "x87 fxsr sse sse2 sse3 ssse3 sse4.1 popcnt bmi1 bmi2 lzcnt cmpxchg16b lahfsahf movbe xsave"),
+            ("x86-64-v3", "-sse3", "x87 fxsr sse sse2 popcnt bmi1 bmi2 lzcnt cmpxchg16b lahfsahf movbe xsave"),
+            ("x86-64-v3", "-xsave", "x87 fxsr sse sse2 sse3 ssse3 sse4.1 sse4.2 popcnt bmi1 bmi2 lzcnt avx avx2 fma f16c cmpxchg16b lahfsahf movbe"),
+            ("x86-64-v2", "+avx2", "x87 fxsr sse sse2 sse3 ssse3 sse4.1 sse4.2 popcnt avx avx2 cmpxchg16b lahfsahf"),
+            ("x86-64", "+f16c", "x87 fxsr sse sse2 sse3 ssse3 sse4.1 sse4.2 avx f16c"),
+            ("x86-64", "+fma", "x87 fxsr sse sse2 sse3 ssse3 sse4.1 sse4.2 avx fma"),
+            ("x86-64", "+avx512f", "x87 fxsr sse sse2 sse3 ssse3 sse4.1 sse4.2 avx avx2 fma f16c"),
+            ("x86-64", "+avx512bw", "x87 fxsr sse sse2 sse3 ssse3 sse4.1 sse4.2 avx avx2 fma f16c"),
+            ("x86-64", "+vaes", "x87 fxsr sse sse2 sse3 ssse3 sse4.1 sse4.2 aes avx avx2"),
+            ("x86-64", "+vpclmulqdq", "x87 fxsr sse sse2 sse3 ssse3 sse4.1 sse4.2 pclmulqdq avx"),
+            ("x86-64", "+xsavec", "x87 fxsr sse sse2 xsave xsavec"),
+            ("x86-64", "+lahfsahf", "x87 fxsr sse sse2 lahfsahf"),
+            ("x86-64", "+avx2,-avx", "x87 fxsr sse sse2 sse3 ssse3 sse4.1 sse4.2"),
+            ("x86-64", "-avx,+avx2", "x87 fxsr sse sse2 sse3 ssse3 sse4.1 sse4.2 avx avx2"),
+            ("x86-64", "-fxsr", "x87 sse sse2"),
+            ("haswell", "-fma", "x87 fxsr sse sse2 sse3 ssse3 sse4.1 sse4.2 popcnt pclmulqdq bmi1 bmi2 lzcnt avx avx2 f16c cmpxchg16b lahfsahf movbe xsave xsaveopt"),
+            ("skylake", "-xsave", "x87 fxsr sse sse2 sse3 ssse3 sse4.1 sse4.2 popcnt pclmulqdq aes bmi1 bmi2 lzcnt avx avx2 fma f16c cmpxchg16b lahfsahf movbe"),
+            ("haswell", "", "x87 fxsr sse sse2 sse3 ssse3 sse4.1 sse4.2 popcnt pclmulqdq bmi1 bmi2 lzcnt avx avx2 fma f16c cmpxchg16b lahfsahf movbe xsave xsaveopt"),
+            ("skylake", "", "x87 fxsr sse sse2 sse3 ssse3 sse4.1 sse4.2 popcnt pclmulqdq aes bmi1 bmi2 lzcnt avx avx2 fma f16c cmpxchg16b lahfsahf movbe xsave xsaveopt xsavec xsaves"),
+            ("skylake-avx512", "", "x87 fxsr sse sse2 sse3 ssse3 sse4.1 sse4.2 popcnt pclmulqdq aes bmi1 bmi2 lzcnt avx avx2 fma f16c cmpxchg16b lahfsahf movbe xsave xsaveopt xsavec xsaves"),
+            ("znver4", "", "x87 fxsr sse sse2 sse3 ssse3 sse4.1 sse4.2 popcnt pclmulqdq aes sha bmi1 bmi2 lzcnt avx avx2 fma f16c cmpxchg16b lahfsahf movbe xsave xsaveopt xsavec xsaves"),
+            ("gracemont", "", "x87 fxsr sse sse2 sse3 ssse3 sse4.1 sse4.2 popcnt pclmulqdq aes sha bmi1 bmi2 lzcnt avx avx2 fma f16c cmpxchg16b lahfsahf movbe xsave xsaveopt xsavec xsaves"),
+            ("bdver2", "", "x87 fxsr sse sse2 sse3 ssse3 sse4.1 sse4.2 popcnt pclmulqdq aes bmi1 lzcnt avx fma f16c cmpxchg16b lahfsahf xsave"),
+            ("bdver3", "", "x87 fxsr sse sse2 sse3 ssse3 sse4.1 sse4.2 popcnt pclmulqdq aes bmi1 lzcnt avx fma f16c cmpxchg16b lahfsahf xsave xsaveopt"),
+            ("bdver4", "", "x87 fxsr sse sse2 sse3 ssse3 sse4.1 sse4.2 popcnt pclmulqdq aes bmi1 bmi2 lzcnt avx avx2 fma f16c cmpxchg16b lahfsahf movbe xsave xsaveopt"),
+            ("btver2", "", "x87 fxsr sse sse2 sse3 ssse3 sse4.1 sse4.2 popcnt pclmulqdq aes bmi1 lzcnt avx f16c cmpxchg16b lahfsahf movbe xsave xsaveopt"),
+            ("sandybridge", "", "x87 fxsr sse sse2 sse3 ssse3 sse4.1 sse4.2 popcnt pclmulqdq avx cmpxchg16b lahfsahf xsave xsaveopt"),
+            ("ivybridge", "", "x87 fxsr sse sse2 sse3 ssse3 sse4.1 sse4.2 popcnt pclmulqdq avx f16c cmpxchg16b lahfsahf xsave xsaveopt"),
+            ("bdver1", "", "x87 fxsr sse sse2 sse3 ssse3 sse4.1 sse4.2 popcnt pclmulqdq aes lzcnt avx cmpxchg16b lahfsahf xsave"),
+            ("nehalem", "", "x87 fxsr sse sse2 sse3 ssse3 sse4.1 sse4.2 popcnt cmpxchg16b lahfsahf"),
+            ("westmere", "", "x87 fxsr sse sse2 sse3 ssse3 sse4.1 sse4.2 popcnt pclmulqdq cmpxchg16b lahfsahf"),
+            ("silvermont", "", "x87 fxsr sse sse2 sse3 ssse3 sse4.1 sse4.2 popcnt pclmulqdq cmpxchg16b lahfsahf movbe"),
+            ("goldmont", "", "x87 fxsr sse sse2 sse3 ssse3 sse4.1 sse4.2 popcnt pclmulqdq aes sha cmpxchg16b lahfsahf movbe xsave xsaveopt xsavec xsaves"),
+        ];
+        for (cpu, target_feature, want) in cases {
+            let want: Vec<&str> = want.split_whitespace().collect();
+            assert_eq!(x86_cfg(cpu, target_feature, &[]), want, "-Ctarget-cpu={cpu} -Ctarget-feature={target_feature}");
+        }
+    }
+
+    #[test]
+    fn x86_target_config_keeps_what_forge_does_not_lower_out_of_cfg() {
+        let unlowered = ["avx512f", "avx512cd", "avx512bw", "avx512dq", "avx512vl", "vaes", "vpclmulqdq", "gfni", "rdrand", "adx"];
+        for (cpu, target_feature) in [
+            ("x86-64-v4", ""),
+            ("skylake-avx512", ""),
+            ("znver4", ""),
+            ("x86-64", "+avx512f,+avx512cd,+avx512bw,+avx512dq,+avx512vl,+vaes,+vpclmulqdq,+gfni,+rdrand,+adx"),
+        ] {
+            let cfg = x86_cfg(cpu, target_feature, &[]);
+            for feature in unlowered {
+                assert!(!cfg.contains(&feature), "{cpu} {target_feature}: {feature} in {cfg:?}");
             }
         }
+        // CPU names are matched trimmed and case-insensitively; unknown CPUs
+        // keep the baseline; names without `+` or `-` (rustc warns about
+        // them) and unknown features change nothing.
+        assert_eq!(x86_cfg(" X86-64-V3", "", &[]), x86_cfg("x86-64-v3", "", &[]));
+        assert_eq!(x86_cfg("not-a-cpu", "avx2,+not-a-feature,-not-a-feature", &[]), ["x87", "fxsr", "sse", "sse2"]);
+    }
 
-        let sb = super::x86_target_config_features("sandybridge", "", &[]);
-        assert!(sb.contains(&"avx"));
-        assert!(!sb.contains(&"avx2"));
-        assert!(!sb.contains(&"fma"));
-
-        let no_fma = super::x86_target_config_features("haswell", "-fma", &[]);
-        assert!(no_fma.contains(&"avx") && no_fma.contains(&"avx2") && !no_fma.contains(&"fma"));
-
-        let no_avx = super::x86_target_config_features("haswell", "-avx", &[]);
-        assert!(!no_avx.contains(&"avx") && !no_avx.contains(&"avx2") && !no_avx.contains(&"fma"));
-
-        let avx512 = super::x86_target_config_features("x86-64", "+avx512f", &[]);
-        assert!(avx512.contains(&"avx") && avx512.contains(&"avx2") && avx512.contains(&"fma"));
-        assert!(!avx512.contains(&"avx512f"));
-
-        let native = super::x86_target_config_features("native", "", &["avx", "avx2", "fma", "avx512f", "f16c"]);
-        assert!(native.contains(&"avx") && native.contains(&"avx2") && native.contains(&"fma"));
-        assert!(!native.contains(&"avx512f") && !native.contains(&"f16c"));
+    #[test]
+    fn x86_target_config_native_reports_the_host_features_forge_lowers() {
+        let host = ["avx512f", "avx512bw", "vaes", "f16c", "cmpxchg16b", "movbe", "xsave", "xsavec", "lahfsahf", "bmi2"];
+        assert_eq!(
+            x86_cfg("native", "", &host),
+            [
+                "x87", "fxsr", "sse", "sse2", "sse3", "ssse3", "sse4.1", "sse4.2", "aes", "bmi2", "avx", "avx2", "fma", "f16c",
+                "cmpxchg16b", "lahfsahf", "movbe", "xsave", "xsavec"
+            ]
+        );
+        assert_eq!(x86_cfg("native", "-avx,-xsave", &host), [
+            "x87", "fxsr", "sse", "sse2", "sse3", "ssse3", "sse4.1", "sse4.2", "aes", "bmi2", "cmpxchg16b", "lahfsahf", "movbe"
+        ]);
+        assert_eq!(x86_cfg("native", "", &[]), ["x87", "fxsr", "sse", "sse2"]);
     }
 }

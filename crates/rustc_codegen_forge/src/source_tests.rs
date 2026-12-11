@@ -233,3 +233,121 @@ pub fn plain(acc: core::arch::aarch64::uint32x4_t, a: core::arch::aarch64::uint8
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// `cfg(target_feature)` for the x86-64 levels, with and without
+/// `-Ctarget-feature`, is LLVM's, but for the AVX-512 features of
+/// `x86-64-v4` that Forge does not report.
+#[test]
+fn x86_64_level_target_features_match_llvm() {
+    let Some(plugin) = plugin() else { return };
+    let features = |backend: Option<&Path>, cpu: &str, flags: &str| {
+        let mut cmd = rustc();
+        if let Some(plugin) = backend {
+            cmd.arg(format!("-Zcodegen-backend={}", plugin.display()));
+        }
+        cmd.args(["--print=cfg", "--target=x86_64-unknown-linux-gnu"]).arg(format!("-Ctarget-cpu={cpu}"));
+        if !flags.is_empty() {
+            cmd.arg(format!("-Ctarget-feature={flags}"));
+        }
+        let out = cmd.env("RUSTC_BOOTSTRAP", "1").output().unwrap();
+        assert!(out.status.success(), "{cpu} {flags}: {}", String::from_utf8_lossy(&out.stderr));
+        let mut features: Vec<String> = String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .filter_map(|l| l.strip_prefix("target_feature=\"")?.strip_suffix('"').map(str::to_owned))
+            .collect();
+        features.sort();
+        features
+    };
+    for (cpu, flags) in [
+        ("x86-64", ""),
+        ("x86-64-v2", ""),
+        ("x86-64-v3", ""),
+        ("x86-64-v4", ""),
+        ("x86-64", "+cmpxchg16b,+movbe,+f16c,+xsave"),
+        ("x86-64-v3", "-f16c,-movbe,-cmpxchg16b,-xsave"),
+        ("x86-64-v3", "-avx"),
+    ] {
+        let mut llvm = features(None, cpu, flags);
+        llvm.retain(|f| !f.starts_with("avx512"));
+        assert_eq!(features(Some(&plugin), cpu, flags), llvm, "-Ctarget-cpu={cpu} -Ctarget-feature={flags}");
+    }
+}
+
+/// `core::arch::x86_64::cmpxchg16b` is `lock cmpxchg16b`, not a call to
+/// libatomic (which Rust programs do not link): in the intrinsic's own
+/// function, and inlined where `-Ctarget-cpu=x86-64-v3` enables the feature
+/// for the whole crate.
+#[test]
+fn x86_64_cmpxchg16b_links_and_is_atomic() {
+    let Some(plugin) = plugin() else { return };
+    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+    let supported = std::is_x86_feature_detected!("cmpxchg16b");
+    #[cfg(not(all(target_arch = "x86_64", target_os = "linux")))]
+    let supported = false;
+    if !supported {
+        eprintln!("skipped: not an x86-64 Linux host with CMPXCHG16B");
+        return;
+    }
+    let dir = scratch("cmpxchg16b");
+    let src = dir.join("cmpxchg16b.rs");
+    std::fs::write(
+        &src,
+        r#"
+use core::arch::x86_64::cmpxchg16b;
+use core::sync::atomic::Ordering::{AcqRel, Acquire, Relaxed, SeqCst};
+
+#[repr(align(16))]
+struct Pair(core::cell::UnsafeCell<u128>);
+unsafe impl Sync for Pair {}
+
+static COUNTER: Pair = Pair(core::cell::UnsafeCell::new(0));
+
+fn main() {
+    let slot = Pair(core::cell::UnsafeCell::new(7));
+    let hit = unsafe { cmpxchg16b(slot.0.get(), 7, u128::MAX - 1, SeqCst, SeqCst) };
+    let miss = unsafe { cmpxchg16b(slot.0.get(), 7, 3, AcqRel, Acquire) };
+    let threads: Vec<_> = (0..4)
+        .map(|_| {
+            std::thread::spawn(|| {
+                for _ in 0..20_000 {
+                    let mut old = 0;
+                    loop {
+                        let seen = unsafe { cmpxchg16b(COUNTER.0.get(), old, old + (1 << 64) + 1, SeqCst, Relaxed) };
+                        if seen == old {
+                            break;
+                        }
+                        old = seen;
+                    }
+                }
+            })
+        })
+        .collect();
+    for t in threads {
+        t.join().unwrap();
+    }
+    let counter = unsafe { cmpxchg16b(COUNTER.0.get(), 0, 0, SeqCst, SeqCst) };
+    println!("{hit:x} {miss:x} {:x} {counter:x} {}", unsafe { *slot.0.get() }, cfg!(target_feature = "cmpxchg16b"));
+}
+"#,
+    )
+    .unwrap();
+    for (cpu, cfg) in [("x86-64", false), ("x86-64-v3", true)] {
+        let bin = dir.join(format!("cmpxchg16b-{cpu}"));
+        let out = rustc()
+            .arg(format!("-Zcodegen-backend={}", plugin.display()))
+            .args(["--edition=2024", "-O"])
+            .arg(format!("-Ctarget-cpu={cpu}"))
+            .arg("-o")
+            .arg(&bin)
+            .arg(&src)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{cpu}: {}", String::from_utf8_lossy(&out.stderr));
+        let run = Command::new(&bin).output().unwrap();
+        assert!(run.status.success(), "{cpu}: {}", String::from_utf8_lossy(&run.stderr));
+        let max = u128::MAX - 1;
+        let counter = (80_000u128 << 64) + 80_000;
+        assert_eq!(String::from_utf8_lossy(&run.stdout).trim(), format!("7 {max:x} {max:x} {counter:x} {cfg}"), "{cpu}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
