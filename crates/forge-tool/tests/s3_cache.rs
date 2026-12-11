@@ -780,7 +780,7 @@ mod e2e_builds {
             .unwrap();
         let status_text = combined(&status_out);
         assert!(status_out.status.success(), "{status_text}");
-        assert!(status_text.contains("remote stats     1 hits"), "{status_text}");
+        assert!(status_text.contains("remote stats     1 hit ("), "{status_text}");
         assert!(!status_text.contains(TEST_SECRET), "{status_text}");
 
         // -------------------------------------------------------------------

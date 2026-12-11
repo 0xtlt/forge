@@ -131,6 +131,13 @@ pub fn is_crates_io(source: &str) -> bool {
     matches!(source, "registry+https://github.com/rust-lang/crates.io-index" | "sparse+https://index.crates.io/")
 }
 
+/// Whether a directory of Cargo's registry caches is crates.io's: Cargo
+/// names it after the index, `index.crates.io-...` for the sparse one and
+/// `github.com-...` for the git one (the protocol before it).
+pub fn is_crates_io_registry_dir(name: &str) -> bool {
+    name.starts_with("index.crates.io-") || name.starts_with("github.com-")
+}
+
 fn purl_escape(s: &str) -> String {
     let mut out = String::new();
     for b in s.bytes() {
@@ -804,7 +811,7 @@ pub fn package_metas(lock: &Lockfile, root: &Path) -> HashMap<PackageKey, Packag
             // Cargo unpacks crates.io sources under `registry/src`; other
             // registries are not told apart there, so they are left out.
             Some(src) if is_crates_io(src) && valid_crate_name(&p.name) && Version::parse(&p.version).is_some() => {
-                registries.iter().filter(|r| r.file_name().is_some_and(|n| n.to_string_lossy().starts_with("index.crates.io-") || n.to_string_lossy().starts_with("github.com-"))).map(|r| r.join(format!("{}-{}", p.name, p.version))).find_map(|dir| package_meta(&dir).map(|(_, _, meta)| meta))
+                registries.iter().filter(|r| r.file_name().is_some_and(|n| is_crates_io_registry_dir(&n.to_string_lossy()))).map(|r| r.join(format!("{}-{}", p.name, p.version))).find_map(|dir| package_meta(&dir).map(|(_, _, meta)| meta))
             }
             Some(_) => None,
         };

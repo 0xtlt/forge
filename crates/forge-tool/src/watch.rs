@@ -19,6 +19,7 @@
 //! A command that ends takes what it left running with it, in the same
 //! way, before the next one starts.
 
+use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::io::IsTerminal;
@@ -289,8 +290,11 @@ fn has_multiple_wildcard_runs(pattern: &[u8]) -> bool {
 }
 
 /// Matches `text` against a glob: `?`, `*` (within a path component),
-/// `**` (across them) and `[a-z]` / `[!a-z]` classes.
+/// `**` (across them, as a whole path component, like a .gitignore) and
+/// `[a-z]` / `[!a-z]` classes.
 pub fn glob(pattern: &[u8], text: &[u8]) -> bool {
+    let pattern = collapse_stars(pattern);
+    let pattern = pattern.as_ref();
     // Patterns with at most one wildcard run never backtrack exponentially;
     // skip memoization overhead on common globs like `*.rs`.
     if !has_multiple_wildcard_runs(pattern) {
@@ -298,6 +302,46 @@ pub fn glob(pattern: &[u8], text: &[u8]) -> bool {
     }
     let mut failed = FailedMemo::new(pattern.len(), text.len());
     glob_in(pattern, text, &mut failed)
+}
+
+/// A run of stars is `**` only where a .gitignore makes it one: as a whole
+/// path component (at the start or after a `/`, and at the end or before
+/// one). Anywhere else it matches like one `*`, so `a**b` stays within a
+/// component and `***` is not `**` followed by `*`.
+fn collapse_stars(pattern: &[u8]) -> Cow<'_, [u8]> {
+    let mut out: Option<Vec<u8>> = None;
+    let mut i = 0;
+    while i < pattern.len() {
+        if pattern[i] == b'\\' {
+            if let Some(out) = &mut out {
+                out.extend_from_slice(&pattern[i..(i + 2).min(pattern.len())]);
+            }
+            i += 2;
+            continue;
+        }
+        if pattern[i] != b'*' {
+            if let Some(out) = &mut out {
+                out.push(pattern[i]);
+            }
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < pattern.len() && pattern[i] == b'*' {
+            i += 1;
+        }
+        let component = (start == 0 || pattern[start - 1] == b'/') && (i == pattern.len() || pattern[i] == b'/');
+        let kept = if component { (i - start).min(2) } else { 1 };
+        if kept == i - start {
+            if let Some(out) = &mut out {
+                out.extend_from_slice(&pattern[start..i]);
+            }
+        } else {
+            let out = out.get_or_insert_with(|| pattern[..start].to_vec());
+            out.extend(std::iter::repeat_n(b'*', kept));
+        }
+    }
+    out.map_or(Cow::Borrowed(pattern), Cow::Owned)
 }
 
 fn glob_plain(pattern: &[u8], text: &[u8]) -> bool {
@@ -1555,6 +1599,36 @@ mod tests {
         }
     }
 
+    /// As a .gitignore: a run of stars is `**` only as a whole path
+    /// component, and matches like one `*` anywhere else.
+    #[test]
+    fn star_runs_match_like_a_gitignore() {
+        // (Each expectation was checked against `git ls-files -o --exclude-standard`.)
+        let ignored = [
+            ("****/.rs", "x/.rs"),
+            ("src/**.rs", "src/a.rs"),
+            ("a/**/b", "a/b"),
+            ("a/**", "a/x/y"),
+            ("**/b.rs", "a/b.rs"),
+            ("***/x", "a/b/x"),
+            ("a/***/x", "a/b/c/x"),
+            ("x/***.rs", "x/a.rs"),
+        ];
+        for (pattern, text) in ignored {
+            assert!(glob(pattern.as_bytes(), text.as_bytes()), "{pattern} should match {text}");
+        }
+        let kept = [
+            ("****/.rs", "a.rs"),
+            ("src/**.rs", "src/a/b.rs"),
+            ("a**b/c", "a/x/b/c"),
+            ("a/**b", "a/x/yb"),
+            ("x/***.rs", "x/a/b.rs"),
+        ];
+        for (pattern, text) in kept {
+            assert!(!glob(pattern.as_bytes(), text.as_bytes()), "{pattern} should not match {text}");
+        }
+    }
+
     /// `glob` before it was memoized: the reference it is checked against.
     fn glob_reference(pattern: &[u8], text: &[u8]) -> bool {
         match pattern {
@@ -1615,6 +1689,9 @@ mod tests {
         let parts: [&[u8]; 9] = [b"a", b"b", b"/", b"*", b"**", b"**/", b"?", b"[ab]", b"[!a]"];
         for _ in 0..20000 {
             let pattern: Vec<u8> = (0..next(7)).flat_map(|_| parts[next(parts.len())].iter().copied()).collect();
+            // `glob` matches the pattern with its star runs settled (see
+            // `collapse_stars`); the memoized matcher must match that exactly.
+            let pattern = collapse_stars(&pattern).into_owned();
             let text: Vec<u8> = (0..next(9)).map(|_| b"ab/"[next(3)]).collect();
             assert_eq!(glob(&pattern, &text), glob_reference(&pattern, &text), "{:?} {:?}", String::from_utf8_lossy(&pattern), String::from_utf8_lossy(&text));
         }

@@ -716,3 +716,25 @@ fn help_goes_to_stdout_and_exits_zero() {
         assert!(out.stderr.is_empty(), "{args:?}: {}", out.stderr);
     }
 }
+
+#[test]
+fn outdated_reads_cargos_cache_of_the_git_index() {
+    // Before the sparse protocol, Cargo cached the index under
+    // `github.com-...`; the cache file format is the same.
+    let f = outdated_fixture("git-index-cache");
+    let cargo = "cargo-home/registry/index/github.com-1ecc6299db9ec823/.cache";
+    let rand = index_lines("rand", &[("0.8.4", false), ("0.8.5", false), ("0.9.1", false)]);
+    fs::create_dir_all(f.0.join(cargo).join("ra/nd")).unwrap();
+    fs::write(f.0.join(cargo).join("ra/nd/rand"), cargo_cache(&rand)).unwrap();
+    let out = f.forge("proj", &["outdated", "--offline", "--root-deps-only", "--json"], &[]);
+    assert_eq!(out.code, 0, "{}", out.stderr);
+    let j = json(&out);
+    let rows: Vec<String> = j["dependencies"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|d| format!("{} {} {} {}", d["name"].as_str().unwrap(), d["project"].as_str().unwrap(), d["compat"].as_str().unwrap(), d["latest"].as_str().unwrap()))
+        .collect();
+    assert_eq!(rows, ["rand 0.8.4 0.8.5 0.9.1"]);
+    assert_eq!(j["outdated_count"], 1);
+}
