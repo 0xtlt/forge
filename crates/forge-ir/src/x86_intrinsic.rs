@@ -147,8 +147,9 @@ pub enum X86IntrinsicKind {
     /// clears keep `src`'s.
     EvexNarrow,
     /// AVX-512 one-source lane-wise op under an integer mask (`vrcp14*`,
-    /// `vrsqrt14*`): `(a, src, mask) -> v`, lane `i` is the op on `a[i]`
-    /// where bit `i` of `mask` is set and `src[i]` elsewhere.
+    /// `vrsqrt14*`, and `vrndscale*` with its immediate byte):
+    /// `(a, src, mask) -> v`, lane `i` is the op on `a[i]` where bit `i` of
+    /// `mask` is set and `src[i]` elsewhere.
     EvexUnaryMask,
     /// AVX-512 masked load (`vmovdqu{8,16,32,64}` with `{k}`):
     /// `(ptr, mask, src) -> v`. The processor suppresses faults on the lanes
@@ -879,6 +880,14 @@ pub const X86_INTRINSICS: &[X86IntrinsicSpec] = &[
     evex("vrsqrt14pd_256", X86IntrinsicKind::EvexUnaryMask, X86ImmKind::None, X86Req::F.with(X86Req::VL)),
     evex("vrsqrt14pd_512", X86IntrinsicKind::EvexUnaryMask, X86ImmKind::None, X86Req::F),
 
+    // AVX-512 round to a multiple of 2^-imm[7:4] under an integer mask: (a, src, mask) -> v, the immediate says how.
+    evex("vrndscaleps_128", X86IntrinsicKind::EvexUnaryMask, X86ImmKind::U8, X86Req::F.with(X86Req::VL)),
+    evex("vrndscaleps_256", X86IntrinsicKind::EvexUnaryMask, X86ImmKind::U8, X86Req::F.with(X86Req::VL)),
+    evex("vrndscaleps_512", X86IntrinsicKind::EvexUnaryMask, X86ImmKind::U8, X86Req::F),
+    evex("vrndscalepd_128", X86IntrinsicKind::EvexUnaryMask, X86ImmKind::U8, X86Req::F.with(X86Req::VL)),
+    evex("vrndscalepd_256", X86IntrinsicKind::EvexUnaryMask, X86ImmKind::U8, X86Req::F.with(X86Req::VL)),
+    evex("vrndscalepd_512", X86IntrinsicKind::EvexUnaryMask, X86ImmKind::U8, X86Req::F),
+
     // AVX-512 narrowing moves (truncating, signed and unsigned saturating) under an integer mask: (a, src, mask) -> v128|v256.
     evex("vpmovqb_128", X86IntrinsicKind::EvexNarrow, X86ImmKind::None, X86Req::F.with(X86Req::VL)),
     evex("vpmovqb_256", X86IntrinsicKind::EvexNarrow, X86ImmKind::None, X86Req::F.with(X86Req::VL)),
@@ -1067,6 +1076,10 @@ mod tests {
         assert!(lookup_x86_intrinsic("__forge_x86_vinserti32x4_512_4").is_none());
         assert!(!is_pure_x86_intrinsic("__forge_x86_maskload_epi32_512"));
         assert!(is_pure_x86_intrinsic("__forge_x86_vpternlogq_512_150"));
+        let (spec, imm) = lookup_x86_intrinsic("__forge_x86_vrndscaleps_512_255").unwrap();
+        assert_eq!((spec.kind, spec.req, imm), (X86IntrinsicKind::EvexUnaryMask, X86Req::F, Some(255)));
+        assert!(is_pure_x86_intrinsic("__forge_x86_vrndscalepd_128_4"));
+        assert!(lookup_x86_intrinsic("__forge_x86_vrndscaleps_512").is_none(), "`vrndscale` takes its immediate");
         assert!(X86Req::IFMA.avx512f() && X86Req::IFMA.avx512ifma() && !X86Req::IFMA.vpclmulqdq());
         assert!(X86Req::VPCLMULQDQ.avx512f() && X86Req::VPCLMULQDQ.vpclmulqdq() && !X86Req::VPCLMULQDQ.avx512vl());
         for (sym, req) in [

@@ -546,6 +546,8 @@ evex_ops! {
     VRCP14PD = "vrcp14pd", Of38, P66, W1, 0x4C, RM, Full, F, ANY, MZ, BC;
     VRSQRT14PS = "vrsqrt14ps", Of38, P66, W0, 0x4E, RM, Full, F, ANY, MZ, BC;
     VRSQRT14PD = "vrsqrt14pd", Of38, P66, W1, 0x4E, RM, Full, F, ANY, MZ, BC;
+    VRNDSCALEPS = "vrndscaleps", Of3a, P66, W0, 0x08, RMI, Full, F, ANY, MZ, BC;
+    VRNDSCALEPD = "vrndscalepd", Of3a, P66, W1, 0x09, RMI, Full, F, ANY, MZ, BC;
 
     // ---- conversions between integer and float lanes
     VCVTDQ2PS = "vcvtdq2ps", Of, NP, W0, 0x5B, RM, Full, F, ANY, MZ, BC;
