@@ -744,8 +744,26 @@ fn dirs_are_cold(dirs: &[PathBuf]) -> bool {
     dirs.iter().all(|dir| !dir.exists() || dir.join(SEEDED_MARKER).is_file())
 }
 
+/// The targets Cargo builds for, as far as they can be told in-process the
+/// way [`effective_targets`] tells them: explicit `--target` first, then
+/// `CARGO_BUILD_TARGET` and Cargo configuration. `None` when only Cargo can
+/// resolve them (`--config` overrides, `include`s, or configuration that is
+/// unreadable or ambiguous), so callers leave the decision to Cargo.
+fn configured_targets(parsed: &CargoArgs) -> Option<Vec<String>> {
+    if !parsed.targets.is_empty() {
+        return Some(parsed.targets.clone());
+    }
+    if !parsed.config_args.overrides.is_empty() {
+        return None;
+    }
+    let place = ConfigPlace::of(parsed).ok()?;
+    let env_target = std::env::var_os("CARGO_BUILD_TARGET");
+    read_targets(place.dirs(), env_target.as_deref()).ok().flatten()
+}
+
 /// Profile directories that `parsed` builds into, or `None` when a Cargo
-/// config file selects the target/build directory.
+/// config file selects the target/build directory or the targets cannot be
+/// resolved in-process.
 fn target_profile_dirs(parsed: &CargoArgs, cwd: &Path, root: &Path) -> Option<Vec<PathBuf>> {
     let var = |name: &str| std::env::var_os(name).filter(|v| !v.is_empty());
     if var("CARGO_BUILD_BUILD_DIR").is_some()
@@ -756,7 +774,7 @@ fn target_profile_dirs(parsed: &CargoArgs, cwd: &Path, root: &Path) -> Option<Ve
     }
     let env = var("CARGO_TARGET_DIR").or_else(|| var("CARGO_BUILD_TARGET_DIR")).map(PathBuf::from);
     let target = target_dir_arg(&parsed.cargo).or(env).map_or_else(|| root.join("target"), |dir| cwd.join(dir));
-    profile_dirs(&target, &parsed.profile, &parsed.targets)
+    profile_dirs(&target, &parsed.profile, &configured_targets(parsed)?)
 }
 
 /// Is this the first build of its profile in a target directory cargo has
@@ -2677,7 +2695,7 @@ fn summarize(text: &str) -> Option<String> {
         s += &format!("; remote S3: {s3_hits} hit{}, {s3_puts} uploaded", if s3_hits == 1 { "" } else { "s" });
     }
     if native_hits + native_misses > 0 {
-        s += &format!("; C/C++: {native_hits} objects reused, {native_misses} compiled");
+        s += &format!("; C/C++: {native_hits} object{} reused, {native_misses} compiled", if native_hits == 1 { "" } else { "s" });
     }
     Some(s)
 }
@@ -5361,13 +5379,20 @@ fn finish(status: std::io::Result<std::process::ExitStatus>) -> i32 {
     }
 }
 
+/// `N[h|d|w]` (hours, days, weeks; days without a unit, fractions allowed).
 fn parse_age(s: &str) -> Option<Duration> {
     let s = s.trim();
-    let days: f64 = s.strip_suffix('d').unwrap_or(s).parse().ok()?;
-    if days.is_sign_negative() {
+    let (num, secs) = match s.chars().last()? {
+        'h' => (&s[..s.len() - 1], 3600.0),
+        'd' => (&s[..s.len() - 1], 86400.0),
+        'w' => (&s[..s.len() - 1], 7.0 * 86400.0),
+        _ => (s, 86400.0),
+    };
+    let n: f64 = num.parse().ok()?;
+    if n.is_sign_negative() {
         return None;
     }
-    Duration::try_from_secs_f64(days * 86400.0).ok()
+    Duration::try_from_secs_f64(n * secs).ok()
 }
 
 fn store_config_usage(to_stderr: bool) {
@@ -5771,7 +5796,9 @@ fn store_s3_cmd(args: &[String]) -> i32 {
 /// The usage line of `forge store status`, `path`, `gc` or `verify`.
 fn store_usage(cmd: &str) -> &'static str {
     match cmd {
-        "gc" => "usage: forge store gc [--older-than DAYS] [--max-size N[K|M|G]] [--all]",
+        "gc" => {
+            "usage: forge store gc [--older-than AGE] [--max-size N[K|M|G]] [--all]\n       AGE: a number of days, or 12h / 2w / 1.5d (default: 30 days)"
+        }
         "verify" => "usage: forge store verify [--dry-run]",
         "path" => "usage: forge store path",
         _ => "usage: forge store status",
@@ -5788,8 +5815,9 @@ pub fn store_cmd(args: &[String]) -> i32 {
     match args.first().map(String::as_str) {
         Some("-h" | "--help") => {
             println!(
-                "usage: forge store status | gc [--older-than DAYS] [--max-size N[K|M|G]] [--all] | verify [--dry-run] | path | config [set [--project [DIR]] PATH | unset [--project [DIR]] | set --max-size N[K|M|G] | unset --max-size] | s3 check"
+                "usage: forge store status | gc [--older-than AGE] [--max-size N[K|M|G]] [--all] | verify [--dry-run] | path | config [set [--project [DIR]] PATH | unset [--project [DIR]] | set --max-size N[K|M|G] | unset --max-size] | s3 check"
             );
+            println!("       AGE: a number of days, or 12h / 2w / 1.5d (default: 30 days)");
             println!("       forge store explain PACKAGE[@VERSION]   {}", crate::explain::STORE_EXPLAIN_HELP);
             return 0;
         }
@@ -6929,7 +6957,10 @@ mod tests {
         }
         assert_eq!(parse_age("0"), Some(Duration::ZERO));
         assert_eq!(parse_age("0.5d"), Some(Duration::from_secs(43200)));
-        for invalid in ["-1", "-1e-999", "NaN", "inf", "1e99", "1dd"] {
+        assert_eq!(parse_age("7"), Some(Duration::from_secs(7 * 86400)));
+        assert_eq!(parse_age("12h"), Some(Duration::from_secs(12 * 3600)));
+        assert_eq!(parse_age("2w"), Some(Duration::from_secs(14 * 86400)));
+        for invalid in ["-1", "-1e-999", "NaN", "inf", "1e99", "1dd", "1hd", "h", "-2h", "1e99w", "3m"] {
             assert_eq!(parse_age(invalid), None, "{invalid}");
         }
     }
@@ -7768,6 +7799,33 @@ mod tests {
     }
 
     #[test]
+    fn cold_targets_follow_the_target_cargo_builds_for() {
+        let dir = store::test_dir("cold-target-config");
+        let ws = dir.join("ws");
+        fs::create_dir_all(ws.join(".cargo")).unwrap();
+        fs::write(ws.join("Cargo.toml"), "[workspace]\nmembers = []\n").unwrap();
+        fs::write(ws.join(".cargo/config.toml"), "[build]\ntarget = \"aarch64-apple-darwin\"\n").unwrap();
+        let target = ws.join("target");
+        let parsed = parse(&format!(
+            "-Z unstable-options -C {} build --target-dir {}",
+            ws.display(),
+            target.display()
+        ));
+        // Cargo writes the cross profile, not only the host one.
+        let cross = target.join("aarch64-apple-darwin/debug");
+        fs::create_dir_all(&cross).unwrap();
+        assert!(!cold_target(&parsed, &ws, &ws));
+        fs::write(cross.join(SEEDED_MARKER), b"").unwrap();
+        assert!(cold_target(&parsed, &ws, &ws));
+        assert_eq!(seeded_markers_to_clear(&parsed, &ws, &ws), vec![cross.join(SEEDED_MARKER)]);
+        // Only Cargo can resolve these: leave the decision to it.
+        fs::write(ws.join(".cargo/config.toml"), "include = [\"targets.toml\"]\n").unwrap();
+        assert_eq!(configured_targets(&parsed), None);
+        assert!(!cold_target(&parsed, &ws, &ws));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn panic_strategy_comes_from_the_profile() {
         let manifest = toml_edit::Document::parse("\
             [profile.release]\npanic = 'abort' # no unwinding\nlto = true\n\
@@ -8072,6 +8130,16 @@ mod tests {
         let summary = summarize(log).expect("expected summary");
         assert!(summary.contains("1 unit from the store"), "{summary}");
         assert!(summary.contains("1 compiled (1 added to the store)"), "{summary}");
+    }
+
+    #[test]
+    fn a_single_reused_native_object_is_singular() {
+        let log = "hit\tfoo\t1024\t10\tclone\ncc-hit\tx.c\t0\t0\t\n";
+        let summary = summarize(log).expect("expected summary");
+        assert!(summary.contains("C/C++: 1 object reused, 0 compiled"), "{summary}");
+        let log = "hit\tfoo\t1024\t10\tclone\ncc-hit\tx.c\t0\t0\t\ncc-hit\ty.c\t0\t0\t\ncc-miss\tz.c\t0\t0\t\n";
+        let summary = summarize(log).expect("expected summary");
+        assert!(summary.contains("C/C++: 2 objects reused, 1 compiled"), "{summary}");
     }
 
     #[test]

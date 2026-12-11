@@ -211,7 +211,7 @@ forge doctor                      # is the installation sound?
 forge build --release             # in any Rust project, instead of cargo
 forge run / test / check / clippy / doc / install / bench ...
 forge store status                # size, units, space saved
-forge store gc [--older-than DAYS] [--max-size 5G] [--all]
+forge store gc [--older-than AGE] [--max-size 5G] [--all]
 forge store verify [--dry-run]    # rehash every file, quarantine what is damaged or tampered
 forge du                          # what ./target really costs on disk
 forge worktree seed [FROM]        # start a git worktree with the dependencies built in another

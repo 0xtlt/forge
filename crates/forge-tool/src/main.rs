@@ -129,7 +129,8 @@ fn usage_text() -> &'static str {
          \x20             [--filter SUBSTR] [--ignored | --include-ignored] [--list] [--no-capture]\n\
          \x20             [--slow SECS] [--build-jobs N]\n\
          \x20                  every test in its own process, in parallel (forge test --fast --help)\n\
-         \x20 forge store status | gc [--older-than DAYS] [--max-size N[K|M|G]] [--all] | verify [--dry-run] | path | s3 check\n\
+         \x20 forge store status | gc [--older-than AGE] [--max-size N[K|M|G]] [--all] | verify [--dry-run] | path | s3 check\n\
+         \x20                  AGE: a number of days, or 12h / 2w / 1.5d (default: 30 days)\n\
          \x20 forge store explain PACKAGE[@VERSION]   how the stored variants of a package differ (key records\n\
          \x20                  of --explain-misses builds)\n\
          \x20 forge store config [set [--project [DIR]] PATH | unset [--project [DIR]]]\n\
@@ -676,8 +677,9 @@ fn main() -> ExitCode {
         Some("help") if argv.len() == 1 => return help(),
         Some("compile" | "disasm" | "opt" | "gen") => {}
         // `forge bench x.fir` benchmarks the code generator; `forge bench`
-        // is `cargo bench`.
-        Some("bench") if argv.get(1).is_some_and(|a| a.ends_with(".fir")) => {}
+        // is `cargo bench`. The file can come after flags (`bench -O2 x.fir`),
+        // but not after `--`, which hands the rest to Cargo.
+        Some("bench") if argv.iter().skip(1).take_while(|a| *a != "--").any(|a| a.ends_with(".fir")) => {}
         Some("store") => return child_exit_code(front::store_cmd(&argv[1..])),
         #[cfg(unix)]
         Some("worktree") => return child_exit_code(worktree::cmd(&argv[1..])),

@@ -754,6 +754,12 @@ fn parse_opts(args: &[String]) -> Result<Opts, String> {
             }
         };
         let key = if a.starts_with("--") { a.split_once('=').map_or(a.as_str(), |(k, _)| k) } else { a.as_str() };
+        // A flag takes no value: `--json=false` must not turn it on.
+        if let Some((flag, _)) = a.split_once('=')
+            && matches!(flag, "--release" | "-r" | "--json")
+        {
+            return Err(format!("{flag} does not take a value"));
+        }
         match key {
             "--" => {
                 o.cargo.extend(it.by_ref().cloned());
@@ -1007,6 +1013,19 @@ mod tests {
         assert_eq!((o.html.as_deref(), o.top), (Some("t.html"), 5));
         assert_eq!(o.cargo, a("-p foo --features x"));
         assert!(parse_opts(&a("--top")).is_err());
+    }
+
+    /// A flag takes no value: an attached one is a usage error, not ignored.
+    #[test]
+    fn boolean_options_reject_attached_values() {
+        let a = |s: &str| s.split_whitespace().map(String::from).collect::<Vec<_>>();
+        for option in ["--release=false", "-r=false", "--json=false", "--json=1"] {
+            assert!(parse_opts(&a(option)).is_err(), "{option}");
+        }
+        assert_eq!(cmd(&a("--json=false")), 2);
+        // Options that take a value still accept one after `=`.
+        let o = parse_opts(&a("--top=5 --html=t.html")).unwrap();
+        assert_eq!((o.top, o.html.as_deref()), (5, Some("t.html")));
     }
 
     #[test]

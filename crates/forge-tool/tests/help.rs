@@ -103,8 +103,8 @@ fn store_subcommands_print_their_usage_for_help() {
     fs::create_dir_all(blob.parent().unwrap()).unwrap();
     fs::write(&blob, b"keep").unwrap();
     for (args, usage) in [
-        (&["gc", "--help"][..], "usage: forge store gc [--older-than DAYS]"),
-        (&["gc", "--all", "-h"], "usage: forge store gc [--older-than DAYS]"),
+        (&["gc", "--help"][..], "usage: forge store gc [--older-than AGE]"),
+        (&["gc", "--all", "-h"], "usage: forge store gc [--older-than AGE]"),
         (&["verify", "--help"], "usage: forge store verify [--dry-run]"),
         (&["status", "-h"], "usage: forge store status"),
         (&["path", "--help"], "usage: forge store path"),
