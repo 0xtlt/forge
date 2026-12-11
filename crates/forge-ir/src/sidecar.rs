@@ -1338,6 +1338,17 @@ block0:
             arg: crate::Value(valid.values.len() as u32),
         };
         assert!(decode(&bad).is_err());
+
+        // Range validation also covers switch tables not referenced by an instruction.
+        let mut bad = valid.clone();
+        bad.switches.push(crate::SwitchData {
+            cases: Vec::new(),
+            default: crate::BlockCall {
+                block: valid.layout[0],
+                args: ValueList { start: u32::MAX, len: 1 },
+            },
+        });
+        assert!(decode(&bad).is_err());
     }
 
     #[test]
