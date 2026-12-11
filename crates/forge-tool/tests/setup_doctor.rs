@@ -1189,7 +1189,7 @@ fn forge_offline_blocks_self_update_without_invoking_network_tools() {
     // `--help` still succeeds offline.
     let help = f.forge(&["self-update", "--help"], &[("FORGE_OFFLINE", "1")]);
     assert_eq!(help.code, 0, "{}", help.stderr);
-    assert!(help.stderr.contains("FORGE_OFFLINE"), "{}", help.stderr);
+    assert!(help.stdout.contains("FORGE_OFFLINE"), "{}", help.stdout);
 }
 
 #[test]

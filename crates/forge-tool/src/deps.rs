@@ -868,7 +868,7 @@ pub fn unused_cmd(args: &[String]) -> i32 {
             "--workspace" | "--all" => o.workspace = true,
             "--json" => o.json = true,
             "-h" | "--help" => {
-                eprintln!("{UNUSED_USAGE}");
+                println!("{UNUSED_USAGE}");
                 return 0;
             }
             _ => return usage_error(UNUSED_USAGE, &format!("unknown option {a}")),
@@ -1267,7 +1267,7 @@ pub fn outdated_cmd(args: &[String]) -> i32 {
             "--offline" | "-o" => o.offline = true,
             "--json" => o.json = true,
             "-h" | "--help" => {
-                eprintln!("{OUTDATED_USAGE}");
+                println!("{OUTDATED_USAGE}");
                 return 0;
             }
             _ => return usage_error(OUTDATED_USAGE, &format!("unknown option {a}")),

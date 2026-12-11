@@ -1104,12 +1104,14 @@ struct LicenseIssue {
 pub fn run(args: &[String]) -> i32 {
     let o = match parse_opts(args) {
         Ok(o) => o,
+        Err(e) if e.is_empty() => {
+            println!("{USAGE}");
+            return 0;
+        }
         Err(e) => {
-            if !e.is_empty() {
-                eprintln!("forge audit: {e}");
-            }
+            eprintln!("forge audit: {e}");
             eprintln!("{USAGE}");
-            return if e.is_empty() { 0 } else { 2 };
+            return 2;
         }
     };
     match audit(&o) {
