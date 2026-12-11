@@ -79,6 +79,7 @@ pub mod tagphi;
 pub mod tagsplit;
 pub mod taildup;
 pub mod tailmerge;
+pub mod tre;
 pub mod thread;
 pub mod unroll;
 pub mod unswitch;
@@ -189,6 +190,7 @@ pub const PASSES: &[Pass] = &[
     Pass { name: "sink", run: sink::run },
     Pass { name: "fsched", run: fsched::run },
     Pass { name: "reassoc", run: reassoc::run },
+    Pass { name: "tre", run: tre::run },
     Pass { name: "chain_resumes", run: cfg_simplify::chain_resumes },
     Pass { name: "merge_ends", run: cfg_simplify::merge_ends },
     Pass { name: "merge_tails", run: tailmerge::run },
@@ -396,6 +398,8 @@ struct PipelineStep {
     vectorizer: bool,
     shares_alias: bool,
     adds_memop: bool,
+    /// Turns calls into a loop: the function has one afterwards.
+    adds_loop: bool,
     invalidates_flags: bool,
     may_drop_loop: bool,
     idempotent: bool,
@@ -453,11 +457,12 @@ pub fn pipeline_early(level: OptLevel) -> &'static [&'static str] {
             "dse",
             "dce",
             "jump_thread",
+            "tre",
             "cfg_simplify",
             "compact",
         ],
         OptLevel::O2 | OptLevel::O3 => {
-            &["ro_args", "cfg_simplify", "loop_fill", "sroa", "instcombine", "cse", "memcpyopt", "dse", "heap2stack", "eqprop", "dce", "deadloop", "peel", "tagphi", "tagsplit", "heapfwd", "jump_thread", "cfg_simplify", "rewalk", "instcombine", "cse", "dce", "cfg_simplify", "compact"]
+            &["ro_args", "cfg_simplify", "loop_fill", "sroa", "instcombine", "cse", "memcpyopt", "dse", "heap2stack", "eqprop", "dce", "deadloop", "peel", "tagphi", "tagsplit", "heapfwd", "jump_thread", "cfg_simplify", "rewalk", "instcombine", "cse", "dce", "tre", "cfg_simplify", "compact"]
         }
     }
 }
@@ -699,6 +704,7 @@ pub(crate) fn options() -> &'static Options {
                 vectorizer: VECTORIZERS.contains(&name),
                 shares_alias: alias::SHARING.contains(&name),
                 adds_memop: matches!(name, "loop_idiom" | "loop_fill" | "append_copy"),
+                adds_loop: name == "tre",
                 invalidates_flags: name == "instcombine",
                 may_drop_loop: matches!(name, "cfg_simplify" | "deadloop" | "unroll" | "loop_idiom" | "loop_vectorize" | "rewalk"),
                 idempotent: matches!(name, "dce" | "cfg_simplify" | "sroa" | "instcombine"),
@@ -1256,6 +1262,9 @@ fn run_pipeline(
                 } else if let Some(fl) = &mut cached_flags {
                     if step.adds_memop {
                         fl.0 |= FuncFlags::MEMOP | FuncFlags::MEMCOPY | FuncFlags::STORE;
+                    }
+                    if step.adds_loop {
+                        fl.0 |= FuncFlags::LOOP;
                     }
                     if step.may_drop_loop && fl.has(FuncFlags::LOOP) && (func.layout.len() < 2 || !util::may_have_loops(func)) {
                         fl.0 &= !FuncFlags::LOOP;
