@@ -475,8 +475,8 @@ fn scan_comments(src: &str) -> (String, Vec<std::ops::Range<usize>>) {
                 blank(&mut out, &b[i..j]);
             }
             i = j;
-        } else if c == b'"' || (c == b'r' && matches!(b.get(i + 1), Some(b'"' | b'#')) && (i == 0 || !is_ident(b[i - 1]))) {
-            // String literal (raw strings: r"..", r#".."#).
+        } else if c == b'"' || (c == b'r' && matches!(b.get(i + 1), Some(b'"' | b'#')) && (i == 0 || !is_ident(b[i - 1]) || (matches!(b[i - 1], b'b' | b'c') && (i == 1 || !is_ident(b[i - 2]))))) {
+            // String literal (raw strings: r"..", r#".."#, br"..", cr"..").
             let start = i;
             if c == b'r' {
                 let hashes = b[i + 1..].iter().take_while(|&&c| c == b'#').count();
@@ -499,7 +499,7 @@ fn scan_comments(src: &str) -> (String, Vec<std::ops::Range<usize>>) {
         } else if c == b'\'' {
             // A char literal ('x', '\n', '\u{..}'), or a lifetime.
             let end = if b.get(i + 1) == Some(&b'\\') {
-                b[i + 2..].iter().position(|&c| c == b'\'').map(|p| i + 3 + p)
+                b[i + 2..].iter().skip(1).position(|&c| c == b'\'').map(|p| i + 4 + p)
             } else {
                 let ch_len = src[i + 1..].chars().next().map_or(1, char::len_utf8);
                 (b.get(i + 1 + ch_len) == Some(&b'\'')).then_some(i + 2 + ch_len)
@@ -1489,6 +1489,13 @@ async fn main() {
         // A path split across lines at `::` still treats only the first segment as root.
         assert_eq!(names("foo\n::bar::baz();\n"), set(&["foo"]));
         assert_eq!(names("a::\n inner::f();\n"), set(&["a"]));
+    }
+
+    #[test]
+    fn byte_raw_strings_and_escaped_quotes_do_not_hide_code() {
+        assert_eq!(names("let a = br#\"<a href=\"http://x\">\"#; dep_b::f();\n"), set(&["dep_b"]));
+        assert_eq!(names("let a = cr\"C:\\\"; let u = \"http://x\"; dep_c::f();\n"), set(&["dep_c"]));
+        assert_eq!(names("let q = ['\\'','\"'];\nlet u = \"http://x\"; dep_q::f();\n"), set(&["dep_q"]));
     }
 
     #[test]
