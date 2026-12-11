@@ -641,3 +641,202 @@ fn v512_values_keep_their_width() {
     assert_eq!(mem.read_uint(p + 48, 8).unwrap(), 4);
     assert!(mem.load(Type::V512, p + 1).is_err(), "a load past the end of the allocation traps");
 }
+
+#[test]
+fn effective_addr_wraps_at_the_pointer_width() {
+    // A ptr32 pointer is an i32: base + offset wraps there. 0xffff_fff8 + 8
+    // is 0, not the 64-bit 0x1_0000_0000 that leaves the 32-bit address
+    // space.
+    let (base, off) = (0xffff_fff8u64, 8i32);
+    assert_eq!(effective_addr(base, off, true), 0);
+    assert_eq!(effective_addr(base, off, false), 0x1_0000_0000);
+    // Ordinary addresses agree.
+    assert_eq!(effective_addr(0x1000_0010, 0x20, true), 0x1000_0030);
+    assert_eq!(effective_addr(0x1000_0010, 0x20, false), 0x1000_0030);
+    // In 64 bits the offset is sign-extended.
+    assert_eq!(effective_addr(0x1_0000_0010, -0x10, false), 0x1_0000_0000);
+}
+
+#[test]
+fn a_ptr32_load_offset_wraps_in_32_bits() {
+    // `-16 + 16` is 0 as an i32, which no region holds, so the load traps at
+    // 0. Adding the base and offset in 64-bit arithmetic instead gives
+    // 0x1_0000_0000, outside the 32-bit address space: the load faults at
+    // that address (and with 64-bit-wide regions it would wrongly read the
+    // data region).
+    let src = r#"
+ptr32
+func @main(i32) -> i32 export {
+block0(v0: i32):
+  v1 = load.i32 notrap v0+16
+  return v1
+}
+"#;
+    let m = parse_module(src).unwrap();
+    verify_module(&m).unwrap();
+    let mut it = Interpreter::new(&m);
+    let err = it.call("main", &[Val::i32(-16)]).unwrap_err();
+    assert_eq!(err, Trap::OutOfBounds { addr: 0, size: 4 }, "the wrapped address is 0");
+}
+
+#[test]
+fn zero_length_host_memory_calls_do_not_require_a_pointer() {
+    // A zero length touches no memory: like memcpy/memmove/memset (and
+    // memcmp), the host shims must not look the pointer up in a region.
+    let src = r#"
+decl @sink_mem(i64, i64) import
+decl @clobber(i64, i64) import
+func @main() export {
+block0:
+  z = iconst.i64 0
+  call @sink_mem(z, z)
+  call @clobber(z, z)
+  return
+}
+func @bad() export {
+block0:
+  z = iconst.i64 0
+  one = iconst.i64 1
+  call @sink_mem(z, one)
+  return
+}
+"#;
+    let m = parse_module(src).unwrap_or_else(|e| panic!("{e}"));
+    verify_module(&m).unwrap();
+    let mut it = Interpreter::new(&m);
+    it.call("main", &[]).unwrap();
+    assert_eq!(it.log.len(), 2);
+    assert_eq!(it.log[0].name, "sink_mem");
+    assert!(it.log[0].mem.is_empty());
+    assert_eq!(it.log[1].name, "clobber");
+    assert!(it.log[1].mem.is_empty());
+    // A nonzero length still has to name mapped memory.
+    assert!(matches!(it.call("bad", &[]), Err(Trap::OutOfBounds { .. })));
+}
+
+#[test]
+fn byval_argument_of_an_import_is_a_copy() {
+    // `byval` is "the address of a private copy" (see `ArgPurpose`): a host
+    // that writes through it must not change the caller's object, exactly
+    // as a defined callee only modifies the copy `run` makes.
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    let src = r#"
+decl @mutate(i64 byval 16 8) import
+data @g local data align 8 = "\01\00\00\00\00\00\00\00\02\00\00\00\00\00\00\00"
+func @main() -> i64 export {
+block0:
+  v0 = symbol_addr @g
+  call @mutate(v0)
+  v1 = load.i64 v0
+  return v1
+}
+"#;
+    let m = parse_module(src).unwrap();
+    verify_module(&m).unwrap();
+    let mut it = Interpreter::new(&m);
+    let seen = Rc::new(RefCell::new(Vec::new()));
+    let seen_in = Rc::clone(&seen);
+    it.register_host("mutate", move |mem, args| {
+        let p = args[0].bits as u64;
+        assert_eq!(p % 8, 0, "the copy is aligned like the parameter");
+        seen_in.borrow_mut().extend_from_slice(mem.slice(p, 16)?);
+        mem.write_uint(p, 8, 0xdead_beef)?;
+        Ok(vec![])
+    });
+    assert_eq!(it.call("main", &[]).unwrap(), vec![Val::i64(1)]);
+    assert_eq!(*seen.borrow(), [1, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0]);
+}
+
+#[test]
+fn byval_argument_of_a_ptr32_import_is_a_copy_in_the_stack_region() {
+    // A `ptr32` module's stack region sits below 2^32, so the copy's address
+    // comes from `Memory::stack_base`: the 64-bit `STACK_BASE` truncated to
+    // an `i32` is 0, which names no region.
+    let src = r#"
+ptr32
+decl @mutate(i32 byval 8 4) import
+data @g local data align 4 = "\01\00\00\00\02\00\00\00"
+func @main() -> i32 export {
+block0:
+  v0 = symbol_addr @g
+  call @mutate(v0)
+  v1 = load.i32 v0
+  return v1
+}
+"#;
+    let m = parse_module(src).unwrap();
+    verify_module(&m).unwrap();
+    let mut it = Interpreter::new(&m);
+    let stack_base = it.mem.stack_base();
+    it.register_host("mutate", move |mem, args| {
+        let p = args[0].bits as u64;
+        assert!(
+            p >= stack_base && p + 8 <= stack_base + mem.stack.len() as u64,
+            "the copy lives in the stack region, got {p:#x}"
+        );
+        assert_eq!(mem.slice(p, 8)?, &[1, 0, 0, 0, 2, 0, 0, 0][..]);
+        mem.write_uint(p, 4, 0xdead_beef)?;
+        Ok(vec![])
+    });
+    let stack_len = it.mem.stack.len();
+    assert_eq!(it.call("main", &[]).unwrap(), vec![Val::i32(1)]);
+    assert_eq!(it.mem.stack.len(), stack_len, "the copy is released after the call");
+}
+
+#[test]
+fn realloc_of_a_live_block_to_zero_returns_null() {
+    let src = r#"
+decl @malloc(i64) -> i64 import
+decl @realloc(i64, i64) -> i64 import
+func @shrink(i64) -> i64 export {
+block0(v0: i64):
+  p = call @malloc(v0)
+  z = iconst.i64 0
+  q = call @realloc(p, z)
+  return q
+}
+func @from_null() -> i64 export {
+block0:
+  z = iconst.i64 0
+  q = call @realloc(z, z)
+  return q
+}
+func @grow(i64) -> i64 export {
+block0(v0: i64):
+  p = call @malloc(v0)
+  v = iconst.i64 42
+  store v, p
+  n = iconst.i64 64
+  q = call @realloc(p, n)
+  r = load.i64 q
+  return r
+}
+"#;
+    // glibc frees the block and returns NULL for realloc(p, 0) of a live p.
+    assert_eq!(run(src, "shrink", &[Val::i64(8)]).unwrap(), vec![Val::i64(0)]);
+    // realloc(NULL, 0) is malloc(0): a unique non-null pointer.
+    assert_ne!(run(src, "from_null", &[]).unwrap(), vec![Val::i64(0)]);
+    // A nonzero size still keeps the contents.
+    assert_eq!(run(src, "grow", &[Val::i64(8)]).unwrap(), vec![Val::i64(42)]);
+}
+
+#[test]
+fn memcmp_of_zero_length_needs_no_valid_pointer() {
+    let src = "decl @memcmp(i64, i64, i64) -> i32 import\ndecl @bcmp(i64, i64, i64) -> i32 import";
+    let m = parse_module(src).unwrap();
+    verify_module(&m).unwrap();
+    let mut it = Interpreter::new(&m);
+    // Comparing nothing reads nothing: glibc returns 0 for a zero length, and
+    // LLVM folds `memcmp(p, q, 0)` to 0, whatever the pointers are. `&[]`'s
+    // pointer is dangling, not in any region.
+    let dangling = Val::i64(1);
+    let zero = Val::i64(0);
+    assert_eq!(it.call("memcmp", &[dangling, dangling, zero]).unwrap(), vec![Val::i32(0)]);
+    assert_eq!(it.call("bcmp", &[dangling, dangling, zero]).unwrap(), vec![Val::i32(0)]);
+    // A real comparison still reads its operands.
+    assert_eq!(
+        it.call("memcmp", &[dangling, dangling, Val::i64(1)]),
+        Err(Trap::OutOfBounds { addr: 1, size: 1 })
+    );
+}
