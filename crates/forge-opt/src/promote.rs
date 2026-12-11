@@ -42,12 +42,26 @@
 //! store), the loads alone may still go: the stores stay where they are,
 //! so memory holds the value at every point as before, and each load
 //! becomes the value of the store before it, or of the load in the
-//! preheader. That needs only that nothing else in the loop may write the
-//! location (another store or copy that may touch its bytes); reads and
-//! exits are fine. A loop with a call keeps its loads: across the call,
-//! the value would take a callee-saved register or a spill, whose reload
-//! is the load it saved (`str::split`'s cursor around its `memchr`). A
-//! loop keeps at most [`MAX_KEPT`] such values.
+//! preheader. That needs only that whatever else in the loop may write the
+//! location (a store or copy through another pointer, a call) is followed
+//! by a store of it before any load: `Vec::push` writes the element and
+//! may call `grow_one` before it stores `len + 1`. Reads and exits are
+//! fine. A loop with a call on every turn keeps its loads:
+//! across the call, the value would take a callee-saved register or a
+//! spill, whose reload is the load it saved (`str::split`'s cursor around
+//! its `memchr`). A call off the path to the latches (the `grow_one` of a
+//! `Vec::push`) runs only on the turns that take it, except on x86-64: with
+//! six callee-saved registers (eight on Windows, ten on arm64), a value
+//! live across any call of the loop tends to live in a stack slot, whose
+//! reload is the load it saved (`miniz_oxide`'s `decompress_fast`). A loop
+//! keeps at most [`MAX_KEPT`] such values.
+//!
+//! The value entering such a loop may also be loaded when the header only
+//! tests whether to run the body (pure instructions and a `brif` that
+//! leaves on one side), and every path into the body reaches an access of
+//! the location before it can leave, call anything, trap or come back: the
+//! test is copied to the end of the preheader, and the load goes on the
+//! edge that enters, where the first turn would make it anyway.
 //!
 //! ```text
 //! h(i): n = load a+8                 p: v0 = load a+8
@@ -59,7 +73,16 @@
 //! ```
 //! A decoder's input cursor (`in_iter.len`, refilled in a branch of the
 //! loop, tested at its top, left as is on the way out) then no longer
-//! waits on its own store at every turn.
+//! waits on its own store at every turn, nor does the `len` of a `Vec`
+//! that `for &x in data { v.push(..) }` grows (`postcard` writing varints).
+//!
+//! ```text
+//! p: jump h(a)                       p: c' = icmp eq a, end
+//! h(i): c = icmp eq i, end              brif c', x, q
+//!       brif c, x, s           =>    q: n0 = load v+16
+//! s:    n = load v+16                   jump h(a, n0)
+//!       ...                          h(i, n): c = icmp eq i, end
+//! ```
 
 use forge_ir::analysis::{Cfg, DomTree, Loop, LoopInfo};
 use forge_ir::*;
@@ -74,6 +97,8 @@ use crate::util::*;
 const MAX_PROMOTIONS: usize = 8;
 /// Memory instructions of a loop that are checked against a location.
 const MAX_MEM: usize = 256;
+/// Instructions of a header copied in front of its loop as a guard.
+const MAX_GUARD: usize = 8;
 /// Locations a loop keeps in registers with their stores kept: SHA-512's
 /// eight state words, loaded at the top of each block and stored at its
 /// end, took 53 more stack accesses on x86-64 that way (+1.2% on Zen 4).
@@ -84,11 +109,18 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
         return false;
     }
     let mut changed = false;
+    let mut guarded = false;
     for _ in 0..MAX_PROMOTIONS {
-        if !promote_one(f, cx) {
-            break;
+        match promote_one(f, cx) {
+            Some(g) => guarded |= g,
+            None => break,
         }
         changed = true;
+    }
+    // A loop entered behind a copy of its test now has the test decided on
+    // entry: it rotates, with the test at the end of its latch only.
+    if guarded {
+        crate::run_pass("rotate", f, cx);
     }
     changed
 }
@@ -109,13 +141,17 @@ struct Plan {
     store_flags: MemFlags,
     /// Only the loads go: the stores stay, and the exits store nothing.
     keep_stores: bool,
+    /// The init load is safe only once the header's test enters the body:
+    /// the test is copied in front of the loop ([`guard`]).
+    guard: bool,
 }
 
-fn promote_one(f: &mut Function, cx: &PassCtx) -> bool {
+/// Promotes one location, if any: whether its loop was guarded.
+fn promote_one(f: &mut Function, cx: &PassCtx) -> Option<bool> {
     let ana = analyses_loops(f);
     let (cfg, dt, li) = (&ana.cfg, ana.dt(), ana.li());
     if li.loops.is_empty() {
-        return false;
+        return None;
     }
     let mut alias: Option<AliasInfo> = None;
     let iblock = inst_blocks(f);
@@ -135,8 +171,10 @@ fn promote_one(f: &mut Function, cx: &PassCtx) -> bool {
             let Some(ph) = preheader(f, cfg, l, &in_loop) else { continue };
             let Some((mem, unwinds)) = memory_insts(f, cx, l) else { continue };
             // An unwind edge would leave without the store on exit; with
-            // the stores kept, a call would cost what the loads save.
-            if (unwinds && !keep_stores) || (keep_stores && mem.iter().any(|&i| matches!(f.inst(i), InstData::Call { .. } | InstData::CallIndirect { .. }))) {
+            // the stores kept, a call on every turn (on x86-64, any call)
+            // would cost what the loads save.
+            let on_every_turn = |i: Inst| cfg.preds(l.header).iter().any(|&p| in_loop.contains(p.index()) && dt.dominates(iblock[i.index()], p));
+            if (unwinds && !keep_stores) || (keep_stores && mem.iter().any(|&i| matches!(f.inst(i), InstData::Call { .. } | InstData::CallIndirect { .. }) && (cx.decls.x86_64 || on_every_turn(i)))) {
                 continue;
             }
             // Candidates: the locations stored with an address made outside.
@@ -165,11 +203,12 @@ fn promote_one(f: &mut Function, cx: &PassCtx) -> bool {
             if keep_stores && plans.count() >= MAX_KEPT {
                 continue;
             }
+            let ph = if plan.guard { guard(f, l, ph) } else { ph };
             apply(f, cfg, dt, l, &in_loop, ph, &plan);
-            return true;
+            return Some(plan.guard);
         }
     }
-    false
+    None
 }
 
 /// The loop's only predecessor outside it, if it ends in a jump to the
@@ -255,6 +294,8 @@ fn check(
     let mut load_flags = MemFlags(!0);
     let mut store_flags = MemFlags(!0);
     let mut any_load = false;
+    // What else may write the location, with the stores kept.
+    let mut clobbers: SmallVec<[Inst; 4]> = SmallVec::new();
     for &i in mem {
         if let Some((l2, t2)) = mem_loc(f, i) {
             if l2 == target && t2 == ty {
@@ -271,8 +312,12 @@ fn check(
                 }
                 accesses.push(i);
             } else if (!keep_stores || matches!(f.inst(i), InstData::Store { .. })) && a.may_alias_at(iblock[i.index()], i, &l2, &target) {
-                // With the stores kept, memory is up to date for what reads it.
-                return None;
+                // With the stores kept, memory is up to date for what reads
+                // it, and what writes it is checked below.
+                if !keep_stores {
+                    return None;
+                }
+                clobbers.push(i);
             }
             continue;
         }
@@ -280,15 +325,20 @@ fn check(
             InstData::MemOp { kind, args: [d, s, n] } => {
                 let len = iconst_of(f, n).map_or(u64::MAX, |(_, k)| k as u64);
                 let ib = iblock[i.index()];
-                if a.may_alias_at(ib, i, &loc(f, d, 0, len), &target)
-                    || (!keep_stores && kind != MemOpKind::Set && a.may_alias_at(ib, i, &loc(f, s, 0, len), &target))
-                {
+                let writes = a.may_alias_at(ib, i, &loc(f, d, 0, len), &target);
+                if !keep_stores && (writes || (kind != MemOpKind::Set && a.may_alias_at(ib, i, &loc(f, s, 0, len), &target))) {
                     return None;
+                }
+                if writes {
+                    clobbers.push(i);
                 }
             }
             _ => {
-                if (!keep_stores && a.call_may_read(f, cx, i, &target)) || a.call_may_write(f, cx, i, &target) {
+                if !keep_stores && (a.call_may_read(f, cx, i, &target) || a.call_may_write(f, cx, i, &target)) {
                     return None;
+                }
+                if keep_stores && a.call_may_write(f, cx, i, &target) {
+                    clobbers.push(i);
                 }
             }
         }
@@ -326,11 +376,15 @@ fn check(
             break;
         }
     }
+    if !stored_before_read(f, cfg, in_loop, &blocks, &accesses, &clobbers) {
+        return None;
+    }
     let exiting: SmallVec<[Block; 4]> = blocks.iter().copied().filter(|&b| f.successors(b).iter().any(|s| !in_loop.contains(s.index()))).collect();
     if exiting.is_empty() || (!keep_stores && exiting.iter().any(|e| out_init[e])) {
         return None;
     }
     let mut init_notrap = false;
+    let mut guard = false;
     if load_init {
         debug_assert!(any_load);
         let in_bounds = |n: i64| off >= 0 && off + size as i64 <= n;
@@ -345,11 +399,13 @@ fn check(
         let safe = init_notrap
             || accesses.iter().any(|&i| matches!(f.inst(i), InstData::Load { .. }) && crate::ifconv::loaded_before_in(f, cfg, dt, i, ph))
             || accessed_every_turn(f, cfg, dt, li, l, in_loop, &exiting, &accesses);
-        if !safe {
+        // The stores kept, the exits need nothing from the loop's values.
+        guard = !safe && keep_stores && guardable(f, l, in_loop, &accesses);
+        if !safe && !guard {
             return None;
         }
     }
-    Some(Plan { base, off: off as i32, ty, accesses, load_init, init_notrap, load_flags, store_flags, keep_stores })
+    Some(Plan { base, off: off as i32, ty, accesses, load_init, init_notrap, load_flags, store_flags, keep_stores, guard })
 }
 
 /// Whether the loop, once entered, reaches one of `accesses` before it can
@@ -362,11 +418,7 @@ fn accessed_every_turn(f: &Function, cfg: &Cfg, dt: &DomTree, li: &LoopInfo, l: 
         return false;
     }
     let latches: SmallVec<[Block; 2]> = cfg.preds(l.header).iter().copied().filter(|p| in_loop.contains(p.index())).collect();
-    let stops = |i: Inst| match *f.inst(i) {
-        InstData::Call { .. } | InstData::CallIndirect { .. } | InstData::Trap { .. } => true,
-        InstData::Binary { op, .. } => op.can_trap(),
-        _ => false,
-    };
+    let stops = |i: Inst| stops(f, i);
     for &b in &l.blocks {
         let insts = f.block_insts(b);
         let Some(k) = insts.iter().position(|i| accesses.contains(i)) else { continue };
@@ -382,6 +434,173 @@ fn accessed_every_turn(f: &Function, cfg: &Cfg, dt: &DomTree, li: &LoopInfo, l: 
         }
     }
     false
+}
+
+/// Whether every load of `accesses` that one of `clobbers` (which may write
+/// the location) can reach in the loop, around its back edges too,
+/// is behind a store of the location: the value the loop carries is then
+/// never stale where it is read. `blocks` are the loop's, in RPO.
+fn stored_before_read(f: &Function, cfg: &Cfg, in_loop: &BitSet, blocks: &[Block], accesses: &[Inst], clobbers: &[Inst]) -> bool {
+    if clobbers.is_empty() {
+        return true;
+    }
+    // Whether a block may end with the location written by a clobber since
+    // its last store.
+    let mut out: FxHashMap<Block, bool> = blocks.iter().map(|&b| (b, false)).collect();
+    loop {
+        let mut grew = false;
+        for &b in blocks {
+            let mut dirty = cfg.preds(b).iter().any(|p| in_loop.contains(p.index()) && out[p]);
+            for &i in f.block_insts(b) {
+                if clobbers.contains(&i) {
+                    dirty = true;
+                } else if accesses.contains(&i) {
+                    match f.inst(i) {
+                        InstData::Load { .. } if dirty => return false,
+                        InstData::Store { .. } => dirty = false,
+                        _ => {}
+                    }
+                }
+            }
+            if dirty && !out[&b] {
+                out.insert(b, true);
+                grew = true;
+            }
+        }
+        if !grew {
+            return true;
+        }
+    }
+}
+
+/// An instruction that may not go on to the next one: a call (which may not
+/// return), a trap or an operation that may trap.
+fn stops(f: &Function, i: Inst) -> bool {
+    match *f.inst(i) {
+        InstData::Call { .. } | InstData::CallIndirect { .. } | InstData::Trap { .. } => true,
+        InstData::Binary { op, .. } => op.can_trap(),
+        _ => false,
+    }
+}
+
+/// Whether the header only tests whether to run the body (at most
+/// [`MAX_GUARD`] pure instructions, then a `brif` with one side in the loop
+/// and the other out, none of its values used outside the loop), and every
+/// path from the side in the loop reaches one of `accesses` before it can
+/// leave, call anything, trap or come back to the header. A path that never
+/// reaches one (a cycle of the loop without an access) does not count.
+fn guardable(f: &Function, l: &Loop, in_loop: &BitSet, accesses: &[Inst]) -> bool {
+    let h = l.header;
+    let Some((&t, test)) = f.block_insts(h).split_last() else { return false };
+    if test.len() > MAX_GUARD || !test.iter().all(|&i| f.inst(i).is_pure()) {
+        return false;
+    }
+    let InstData::Brif { then_dest, else_dest, .. } = *f.inst(t) else { return false };
+    let body = match (in_loop.contains(then_dest.block.index()), in_loop.contains(else_dest.block.index())) {
+        (true, false) => then_dest.block,
+        (false, true) => else_dest.block,
+        _ => return false,
+    };
+    if body == h {
+        return false;
+    }
+    // The exit gains the preheader as a predecessor: nothing past the loop
+    // may use a value of the header but through the exit's arguments.
+    let of_header = |v: Value| match f.value_def(f.resolve(v)) {
+        ValueDef::Param(b, _) => b == h,
+        ValueDef::Result(i, _) => test.contains(&i),
+        ValueDef::Alias(_) => false,
+    };
+    for &b in f.layout.iter().filter(|b| !in_loop.contains(b.index())) {
+        for &i in f.block_insts(b) {
+            let mut uses = false;
+            f.for_each_arg(i, |v| uses |= of_header(v));
+            if uses {
+                return false;
+            }
+        }
+    }
+    // Least fixpoint: `first` holds the blocks from whose start every path
+    // reaches an access before a stop, an exit or the header.
+    let mut first = BitSet::new(f.blocks.len());
+    loop {
+        let mut grew = false;
+        for &b in &l.blocks {
+            if b == h || first.contains(b.index()) {
+                continue;
+            }
+            let ok = f.block_insts(b).iter().find_map(|&i| {
+                if accesses.contains(&i) {
+                    Some(true)
+                } else if stops(f, i) {
+                    Some(false)
+                } else {
+                    None
+                }
+            });
+            let ok = ok.unwrap_or_else(|| {
+                let succs = f.successors(b);
+                !succs.is_empty() && succs.iter().all(|&s| s != h && in_loop.contains(s.index()) && first.contains(s.index()))
+            });
+            if ok {
+                first.insert(b.index());
+                grew = true;
+            }
+        }
+        if !grew {
+            break;
+        }
+    }
+    first.contains(body.index())
+}
+
+/// Copies the header's test ([`guardable`]) to the end of `ph`, whose jump
+/// to the header becomes a `brif` to the exit or to a new block that jumps
+/// to the header, returned as the loop's preheader: what it holds runs only
+/// when the loop's first turn enters the body.
+fn guard(f: &mut Function, l: &Loop, ph: Block) -> Block {
+    let h = l.header;
+    let t = f.terminator(ph).unwrap();
+    let InstData::Jump { dest } = *f.inst(t) else { unreachable!() };
+    let entry: SmallVec<[Value; 8]> = f.list(dest.args).iter().copied().collect();
+    let mut map: FxHashMap<Value, Value> = f.block_params(h).iter().copied().zip(entry.iter().copied()).collect();
+    let insts: SmallVec<[Inst; 9]> = f.block_insts(h).iter().copied().collect();
+    let (&ht, test) = insts.split_last().unwrap();
+    let mut copies: SmallVec<[Inst; 9]> = SmallVec::new();
+    for &i in test {
+        let tys: SmallVec<[Type; 2]> = f.inst_results(i).map(|v| f.value_type(v)).collect();
+        let n = f.make_inst(*f.inst(i), &tys);
+        let args = f.inst_args(n);
+        let sub: SmallVec<[(Value, Value); 4]> = args.iter().filter_map(|&a| map.get(&f.resolve(a)).map(|&m| (a, m))).collect();
+        f.map_args(n, |v| sub.iter().find(|&&(a, _)| a == v).map_or(v, |&(_, m)| m));
+        let pairs: SmallVec<[(Value, Value); 2]> = f.inst_results(i).zip(f.inst_results(n)).collect();
+        map.extend(pairs);
+        copies.push(n);
+    }
+    let InstData::Brif { cond, then_dest, else_dest } = *f.inst(ht) else { unreachable!() };
+    let q = f.create_block();
+    let jump_dest = f.block_call(h, &entry);
+    let j = f.make_inst(InstData::Jump { dest: jump_dest }, &[]);
+    f.append_inst(q, j);
+    let redirect = |f: &mut Function, bc: BlockCall| {
+        if bc.block == h || l.blocks.contains(&bc.block) {
+            return f.block_call(q, &[]);
+        }
+        let args: SmallVec<[Value; 4]> = f.list(bc.args).iter().map(|&a| map.get(&f.resolve(a)).copied().unwrap_or(a)).collect();
+        f.block_call(bc.block, &args)
+    };
+    let then_dest = redirect(f, then_dest);
+    let else_dest = redirect(f, else_dest);
+    let cond = map.get(&f.resolve(cond)).copied().unwrap_or(cond);
+    let br = f.make_inst(InstData::Brif { cond, then_dest, else_dest }, &[]);
+    let insts = &mut f.blocks[ph.index()].insts;
+    insts.pop();
+    insts.extend(copies);
+    insts.push(br);
+    let at = f.layout.iter().position(|&o| o == ph).map_or(f.layout.len(), |p| p + 1);
+    f.layout.insert(at, q);
+    pipe_fast_mark_cfg_dirty();
+    q
 }
 
 fn apply(f: &mut Function, cfg: &Cfg, dt: &DomTree, l: &Loop, in_loop: &BitSet, ph: Block, plan: &Plan) {
@@ -576,11 +795,16 @@ mod tests {
     /// Runs `promote` on `@f` of `src` and checks `@main` against the
     /// original for each argument. Returns `@f`'s text and whether it changed.
     fn promote(src: &str, mains: &[i64]) -> (String, bool) {
+        promote_for(src, mains, false)
+    }
+
+    fn promote_for(src: &str, mains: &[i64], x86_64: bool) -> (String, bool) {
         let orig = forge_ir::parse::parse_module(src).unwrap_or_else(|e| panic!("{e:?}\n{src}"));
         forge_ir::verify::verify_module(&orig).unwrap();
         let mut m = orig.clone();
         let id = m.decls.func_by_name("f").unwrap();
-        let decls = m.decls.clone();
+        let mut decls = m.decls.clone();
+        decls.x86_64 = x86_64;
         let cx = PassCtx { decls: &decls, level: crate::OptLevel::O3, attrs: None };
         let f = m.bodies[id.index()].as_mut().unwrap();
         let changed = run(f, &cx);
@@ -786,6 +1010,109 @@ block7:
         let call = src.replace("  v4 = load.i64 v0\n", "  call @sink(v3)\n  v4 = load.i64 v0\n");
         let (t, changed) = promote(&call, &[0, 1, 7]);
         assert!(!changed, "{t}");
+    }
+
+    /// `for x in 0..n { v.push(x as u8) }` through a `&mut Vec` (`cap`,
+    /// `ptr`, `len`) whose `grow` may write all of it: `len` is stored after
+    /// the call and after the element (which may be `len` too, for all it is
+    /// known) before it is loaded again, so it stays in a register. Its
+    /// first value is loaded only once the header's test enters the body:
+    /// `@main(0)` hands `@f` a null vector it never touches.
+    const PUSH: &str = r#"
+func @grow(i64) local {
+block0(v0: i64):
+  v1 = load.i64 v0
+  v2 = iadd v1, v1
+  store v2, v0
+  v3 = iconst.i64 77
+  store v3, v0+16
+  return
+}
+func @f(i64, i64) -> i64 local {
+block0(v0: i64, v1: i64):
+  v2 = iconst.i64 0
+  jump block1(v2)
+block1(v3: i64):
+  v4 = icmp eq v3, v1
+  brif v4, block2(v3), block3
+block2(v20: i64):
+  return v20
+block3:
+  v5 = load.i64 v0+16
+  v6 = load.i64 v0
+  v7 = icmp eq v5, v6
+  brif v7, block4, block5
+block4:
+  call @grow(v0)
+  jump block5
+block5:
+  v8 = load.i64 v0+8
+  v9 = iadd v8, v5
+  v10 = trunc.i8 v3
+  store v10, v9
+  v11 = iconst.i64 1
+  v12 = iadd v5, v11
+  store v12, v0+16
+  v13 = iadd v3, v11
+  jump block1(v13)
+}
+func @main(i64) -> i64 export {
+  ss0 = slot 24 align 8
+  ss1 = slot 64 align 8
+block0(v0: i64):
+  v1 = stack_addr ss0
+  v2 = stack_addr ss1
+  v3 = iconst.i64 2
+  store v3, v1
+  store v2, v1+8
+  v4 = iconst.i64 0
+  store v4, v1+16
+  v5 = icmp eq v0, v4
+  v6 = select v5, v4, v1
+  v7 = call @f(v6, v0)
+  v8 = load.i64 v1+16
+  v9 = load.i64 v1
+  v10 = load.i64 v2
+  v11 = load.i64 v2+8
+  v12 = bxor v8, v9
+  v13 = bxor v12, v10
+  v14 = bxor v13, v11
+  v15 = bxor v14, v7
+  return v15
+}
+"#;
+
+    #[test]
+    fn a_vec_len_stays_in_a_register_across_its_push() {
+        let (t, changed) = promote(PUSH, &[0, 1, 2, 3, 9, 40]);
+        assert!(changed, "{t}");
+        // One load of `len`, in front of the loop, behind a copy of its test.
+        assert_eq!(t.matches("load.i64 v0+16").count(), 1, "{t}");
+        let guard = &t[t.find("block0").unwrap()..t.find("block1(").unwrap()];
+        assert!(guard.contains("icmp eq") && guard.contains("brif"), "{t}");
+        assert_eq!(t.matches("store v").count(), 2, "{t}");
+    }
+
+    /// What keeps `len` in memory in [`PUSH`]: a write that a load may see
+    /// (`grow` after the store of `len`, so on the next turn before its
+    /// load), a call on every turn, a header that does more than test (a
+    /// load, here of the bound), a value of the header used past the loop
+    /// (which the guard's exit would not define), or, on x86-64, the call
+    /// to `grow` itself.
+    #[test]
+    fn what_keeps_a_vec_len_in_memory() {
+        let after = PUSH.replace("  store v12, v0+16\n", "  store v12, v0+16\n  call @grow(v0)\n");
+        let every = PUSH.replace("  v8 = load.i64 v0+8\n", "  call @grow(v0)\n  v8 = load.i64 v0+8\n");
+        let header = PUSH
+            .replace("func @f(i64, i64) -> i64 local {\nblock0(v0: i64, v1: i64):", "func @f(i64, i64) -> i64 local {\n  ss0 = slot 8 align 8\nblock0(v0: i64, v31: i64):\n  v30 = stack_addr ss0\n  store v31, v30")
+            .replace("  v4 = icmp eq v3, v1\n", "  v1 = load.i64 v30\n  v4 = icmp eq v3, v1\n");
+        let used = PUSH.replace("  brif v4, block2(v3), block3\nblock2(v20: i64):\n  return v20\n", "  brif v4, block2, block3\nblock2:\n  return v3\n");
+        for (what, src) in [("after", after), ("every", every), ("header", header), ("used", used)] {
+            let (t, changed) = promote(&src, &[0, 1, 2, 3, 9]);
+            assert!(!changed, "{what}\n{t}");
+        }
+        let (t, changed) = promote_for(PUSH, &[0, 1, 2, 3, 9], true);
+        assert!(!changed, "x86-64\n{t}");
     }
 
     /// A `while` loop tests before its body: the store does not run on

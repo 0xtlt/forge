@@ -50,7 +50,258 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
     if f.ptr_32 && !cx.decls.wasm_simd() {
         return false;
     }
-    slp(f)
+    let packed = slp(f);
+    packed | (avx2(cx, f) && wide_pairs(f))
+}
+
+/// Whether `f` may use 256-bit integer operations: an x86-64 function
+/// whose target features include AVX2 (or imply it).
+fn avx2(cx: &PassCtx, f: &Function) -> bool {
+    cx.decls.x86_64
+        && cx.decls.func_by_name(&f.name).is_some_and(|id| {
+            cx.decls.func(id).target_features().iter().any(|t| {
+                matches!(t.as_str(), "avx2" | "vaes" | "avx512f" | "avx512vl" | "avx512bw" | "avx512dq" | "avx512ifma")
+            })
+        })
+}
+
+/// A node of two 128-bit trees paired into one 256-bit tree.
+#[derive(Copy, Clone)]
+enum Wide {
+    /// Loads of `lo`'s address and 16 bytes after it.
+    Load { lo: Inst, hi: Inst },
+    /// The same lane-wise operation on both sides, on the pairs `args`.
+    Op { lo: Inst, hi: Inst, args: [usize; 2] },
+    /// Any other two values side by side.
+    Concat { lo: Value, hi: Value },
+}
+
+/// Paired nodes below a pair of stores.
+const WIDE_DEPTH: u32 = 4;
+
+/// Lane-wise operations whose 256-bit form AVX2 has.
+fn wide_op(op: BinaryOp) -> bool {
+    matches!(op, BinaryOp::Iadd | BinaryOp::Isub | BinaryOp::Band | BinaryOp::Bor | BinaryOp::Bxor)
+}
+
+/// With AVX2, two 16-byte stores side by side, `store op(x0, load p), q`
+/// and `store op(x1, load p+16), q+16`, are one 32-byte store of one
+/// 256-bit operation, `store op(vconcat(x0, x1), load.v256 p), q`. A
+/// cipher's 256-bit rounds produce two keystream blocks per register,
+/// which the data is xored with 16 bytes at a time: chacha20's AVX2 path
+/// takes 16 loads, xors and stores and 8 `vextracti128` for 256 bytes,
+/// where LLVM pairs the halves (8 `vinserti128` or `vperm2i128`) and takes
+/// 8 of each.
+///
+/// The trees under the two stores pair node by node: the same lane-wise
+/// operation of one shape, loads of one base 16 bytes apart, and any other
+/// two values joined by a `vconcat`. Each node but the stores has its one
+/// use in its tree, in the stores' block. The later load is read with the
+/// earlier one, the operations run where the later of each pair ran, and
+/// the earlier store is written with the later one: nothing in between may
+/// write what the loads read, nor touch what the stores write. Pairs that
+/// save fewer than two instructions are left alone.
+fn wide_pairs(f: &mut Function) -> bool {
+    let uses = f.use_counts();
+    let mut changed = false;
+    for bi in 0..f.layout.len() {
+        let b = f.layout[bi];
+        let insts = f.block_insts(b).to_vec();
+        let pos: FxHashMap<Inst, usize> = insts.iter().enumerate().map(|(k, &i)| (i, k)).collect();
+        // 16-byte stores by base and offset.
+        let mut stores: Vec<(Base, i64, usize)> = Vec::new();
+        for (k, &i) in insts.iter().enumerate() {
+            if let InstData::Store { flags, value, addr, offset } = *f.inst(i)
+                && !flags.contains(MemFlags::VOLATILE)
+                && f.value_type(value) == Type::V128
+            {
+                let (base, off) = decompose(f, addr, i64::from(offset));
+                if base != Base::Unknown {
+                    stores.push((base, off, k));
+                }
+            }
+        }
+        if stores.len() < 2 {
+            continue;
+        }
+        // By base (in order of first store), then offset.
+        let mut group: FxHashMap<Base, usize> = FxHashMap::default();
+        for &(base, _, _) in &stores {
+            let n = group.len();
+            group.entry(base).or_insert(n);
+        }
+        stores.sort_by_key(|&(base, off, k)| (group[&base], off, k));
+        // What each pair replaces: instructions dropped, and those put
+        // before the instruction at a position.
+        let mut drop: FxHashSet<Inst> = FxHashSet::default();
+        let mut before: FxHashMap<usize, Vec<Inst>> = FxHashMap::default();
+        let mut taken = vec![false; insts.len()];
+        for w in 0..stores.len() - 1 {
+            let ((base, off, k0), (base1, off1, k1)) = (stores[w], stores[w + 1]);
+            if base != base1 || off1 != off + 16 || taken[k0] || taken[k1] {
+                continue;
+            }
+            let (first, last) = (k0.min(k1), k0.max(k1));
+            // Nothing between the stores touches memory, but stores beside them.
+            let clear = insts[first + 1..last].iter().all(|&i| match *f.inst(i) {
+                InstData::Store { flags, value, addr, offset } => {
+                    let (b2, o2) = decompose(f, addr, i64::from(offset));
+                    !flags.contains(MemFlags::VOLATILE)
+                        && b2 == base
+                        && (o2 + i64::from(f.value_type(value).bytes()) <= off || o2 >= off + 32)
+                }
+                ref d => !d.reads_memory() && !d.writes_memory() && !d.is_sync_barrier(),
+            });
+            if !clear {
+                continue;
+            }
+            let (InstData::Store { flags: fl, value: vl, addr, offset }, InstData::Store { flags: fh, value: vh, .. }) =
+                (*f.inst(insts[k0]), *f.inst(insts[k1]))
+            else {
+                unreachable!()
+            };
+            let mut nodes: Vec<Wide> = Vec::new();
+            let in_block = |i: Inst| pos.get(&i).copied();
+            let Some(root) = pair_wide(f, &uses, &insts, &in_block, vl, vh, 0, &mut nodes) else { continue };
+            let merged = nodes.iter().filter(|n| !matches!(n, Wide::Concat { .. })).count() + 1;
+            let joins = nodes.iter().filter(|n| matches!(n, Wide::Concat { .. })).count();
+            if merged < joins + 2 {
+                continue;
+            }
+            if nodes.iter().any(|n| match *n {
+                Wide::Load { lo, hi } | Wide::Op { lo, hi, .. } => taken[pos[&lo]] || taken[pos[&hi]],
+                Wide::Concat { .. } => false,
+            }) {
+                continue;
+            }
+            // Build the 256-bit tree: loads where the earlier load was, the
+            // operations where the later of the paired ones was (next to the
+            // loads they read, which may then fold into them), and the store
+            // where the later store was.
+            let ops_at = nodes
+                .iter()
+                .filter_map(|n| match *n {
+                    Wide::Op { lo, hi, .. } => Some(pos[&lo].max(pos[&hi]) + 1),
+                    _ => None,
+                })
+                .max()
+                .unwrap_or(last);
+            let mut vals: Vec<Value> = Vec::with_capacity(nodes.len());
+            let mut tail: Vec<Inst> = Vec::new();
+            for n in &nodes {
+                let v = match *n {
+                    Wide::Load { lo, hi } => {
+                        let (InstData::Load { flags: f0, addr, offset, .. }, InstData::Load { flags: f1, .. }) =
+                            (*f.inst(lo), *f.inst(hi))
+                        else {
+                            unreachable!()
+                        };
+                        let flags = f0.common(f1).widened();
+                        let (i, v) = make1(f, InstData::Load { ty: Type::V256, flags, addr, offset }, Type::V256);
+                        before.entry(pos[&lo].min(pos[&hi])).or_default().push(i);
+                        for x in [lo, hi] {
+                            drop.insert(x);
+                            taken[pos[&x]] = true;
+                        }
+                        v
+                    }
+                    Wide::Op { lo, hi, args: [a0, a1] } => {
+                        let InstData::VBinary { op, shape, .. } = *f.inst(lo) else { unreachable!() };
+                        let shape = shape.wider().unwrap();
+                        let (i, v) = make1(f, InstData::VBinary { op, shape, args: [vals[a0], vals[a1]] }, Type::V256);
+                        tail.push(i);
+                        for x in [lo, hi] {
+                            drop.insert(x);
+                            taken[pos[&x]] = true;
+                        }
+                        v
+                    }
+                    Wide::Concat { lo, hi } => {
+                        let (i, v) = make1(f, InstData::VConcat { args: [lo, hi] }, Type::V256);
+                        tail.push(i);
+                        v
+                    }
+                };
+                vals.push(v);
+            }
+            let st = f.make_inst(
+                InstData::Store { flags: fl.common(fh).widened(), value: vals[root], addr, offset },
+                &[],
+            );
+            before.entry(ops_at).or_default().extend(tail);
+            before.entry(last).or_default().push(st);
+            for k in [k0, k1] {
+                drop.insert(insts[k]);
+                taken[k] = true;
+            }
+            changed = true;
+        }
+        if drop.is_empty() {
+            continue;
+        }
+        let mut out: Vec<Inst> = Vec::with_capacity(insts.len());
+        for (k, &i) in insts.iter().enumerate() {
+            if let Some(new) = before.remove(&k) {
+                out.extend(new);
+            }
+            if !drop.contains(&i) {
+                out.push(i);
+            }
+        }
+        f.blocks[b.index()].insts = out;
+    }
+    changed
+}
+
+/// Pairs the 128-bit values `a` (low) and `b` (high) into `nodes` (children
+/// first); returns the index of their node.
+#[allow(clippy::too_many_arguments)]
+fn pair_wide(
+    f: &Function,
+    uses: &[u32],
+    insts: &[Inst],
+    in_block: &dyn Fn(Inst) -> Option<usize>,
+    a: Value,
+    b: Value,
+    depth: u32,
+    nodes: &mut Vec<Wide>,
+) -> Option<usize> {
+    let (a, b) = (f.resolve(a), f.resolve(b));
+    let push = |n: Wide, nodes: &mut Vec<Wide>| {
+        nodes.push(n);
+        Some(nodes.len() - 1)
+    };
+    let concat = Wide::Concat { lo: a, hi: b };
+    if depth == WIDE_DEPTH || a == b || uses[a.index()] != 1 || uses[b.index()] != 1 {
+        return push(concat, nodes);
+    }
+    let (Some(ia), Some(ib)) = (f.value_inst(a), f.value_inst(b)) else { return push(concat, nodes) };
+    let (Some(ka), Some(kb)) = (in_block(ia), in_block(ib)) else { return push(concat, nodes) };
+    match (*f.inst(ia), *f.inst(ib)) {
+        (InstData::VBinary { op, shape, args: [a0, a1] }, InstData::VBinary { op: op1, shape: shape1, args: [b0, b1] })
+            if op == op1 && shape == shape1 && shape.bits() == 128 && wide_op(op) =>
+        {
+            let l = pair_wide(f, uses, insts, in_block, a0, b0, depth + 1, nodes)?;
+            let r = pair_wide(f, uses, insts, in_block, a1, b1, depth + 1, nodes)?;
+            push(Wide::Op { lo: ia, hi: ib, args: [l, r] }, nodes)
+        }
+        (
+            InstData::Load { ty: Type::V128, flags: fa, addr: pa, offset: oa },
+            InstData::Load { ty: Type::V128, flags: fb, addr: pb, offset: ob },
+        ) if !fa.contains(MemFlags::VOLATILE) && !fb.contains(MemFlags::VOLATILE) => {
+            let (ba, xa) = decompose(f, pa, i64::from(oa));
+            let (bb, xb) = decompose(f, pb, i64::from(ob));
+            // Read both where the earlier load is: nothing in between writes.
+            let (first, last) = (ka.min(kb), ka.max(kb));
+            let still = insts[first + 1..last].iter().all(|&i| !f.inst(i).writes_memory() && !f.inst(i).is_sync_barrier());
+            if ba == bb && ba != Base::Unknown && xb == xa + 16 && still {
+                push(Wide::Load { lo: ia, hi: ib }, nodes)
+            } else {
+                push(concat, nodes)
+            }
+        }
+        _ => push(concat, nodes),
+    }
 }
 
 pub fn run_pairs(f: &mut Function, cx: &PassCtx) -> bool {
@@ -1913,6 +2164,102 @@ fn as_type(f: &mut Function, out: &mut Vec<Inst>, v: Value, ty: Type) -> Value {
 mod tests {
     use forge_interp::{Val, check_refines, run_outcome};
     use forge_ir::{InstData, Type, parse::parse_module, verify::verify_module};
+
+    /// `dst[0..32] = key ^ src[0..32]` with the 256-bit key xored in two
+    /// halves (a cipher's keystream): with AVX2 on x86-64, one 32-byte load,
+    /// xor and store, the halves joined again.
+    const HALVES: &str = r#"
+decl @g() import nounwind
+func @f(i64, i64, i64) export target_features "avx2" {
+  noalias_args 0 1 2
+block0(dst: i64, src: i64, key: i64):
+  a = load.v256 notrap key
+  alo = vhalf.lo a
+  ahi = vhalf.hi a
+  x0 = load.v128 notrap src
+  x1 = load.v128 notrap src+16
+  y0 = vbxor.i8x16 alo, x0
+  y1 = vbxor.i8x16 ahi, x1
+  store notrap y0, dst
+  store notrap y1, dst+16
+  return
+}
+func @main(i64) -> i64 export {
+  ss0 = slot 32 align 32
+  ss1 = slot 32 align 32
+  ss2 = slot 32 align 32
+block0(n: i64):
+  d = stack_addr ss0
+  s = stack_addr ss1
+  k = stack_addr ss2
+  m = iconst.i64 0x9e3779b97f4a7c15
+  s0 = imul n, m
+  s1 = iadd s0, m
+  s2 = imul s1, m
+  s3 = bxor s2, n
+  store s0, s
+  store s1, s+8
+  store s2, s+16
+  store s3, s+24
+  store s3, k
+  store s1, k+8
+  store s0, k+16
+  store s2, k+24
+  call @f(d, s, k)
+  r0 = load.i64 d
+  r1 = load.i64 d+8
+  r2 = load.i64 d+16
+  r3 = load.i64 d+24
+  t0 = imul r0, m
+  t1 = iadd t0, r1
+  t2 = imul t1, m
+  t3 = iadd t2, r2
+  t4 = imul t3, m
+  t5 = iadd t4, r3
+  return t5
+}
+"#;
+
+    #[test]
+    fn halves_stored_side_by_side_pair_into_one_avx2_operation() {
+        let run = |src: &str, x86: bool| {
+            let orig = parse_module(src).unwrap();
+            verify_module(&orig).unwrap();
+            let mut m = orig.clone();
+            m.decls.x86_64 = x86;
+            let decls = m.decls.clone();
+            let id = m.decls.func_by_name("f").unwrap();
+            let cx = crate::PassCtx { decls: &decls, level: crate::OptLevel::O3, attrs: None };
+            crate::run_pass("slp", m.bodies[id.index()].as_mut().unwrap(), &cx);
+            verify_module(&m).unwrap();
+            let main = orig.decls.func_by_name("main").unwrap();
+            for n in [0, 1, 7, -3] {
+                check_refines(&run_outcome(&orig, main, &[Val::i64(n)], 1000), &run_outcome(&m, main, &[Val::i64(n)], 1000)).unwrap();
+            }
+            let f = m.body(id).unwrap();
+            let count = |ty: Type, store: bool| {
+                f.layout_insts()
+                    .filter(|&(_, i)| match *f.inst(i) {
+                        InstData::Load { ty: t, .. } => !store && t == ty,
+                        InstData::Store { value, .. } => store && f.value_type(value) == ty,
+                        _ => false,
+                    })
+                    .count()
+            };
+            (count(Type::V256, false), count(Type::V256, true), count(Type::V128, true), format!("{f}"))
+        };
+        let (loads, stores, halves, t) = run(HALVES, true);
+        assert_eq!((loads, stores, halves), (2, 1, 0), "{t}");
+        assert!(t.contains("vbxor.i8x32") && t.contains("vconcat"), "{t}");
+        // Not on another target, nor without AVX2, nor across a call that
+        // may read what the first store wrote.
+        let no_avx2 = HALVES.replace(" target_features \"avx2\"", "");
+        let call = HALVES.replace("  store notrap y0, dst\n", "  store notrap y0, dst\n  call @g()\n");
+        for (src, x86) in [(HALVES, false), (no_avx2.as_str(), true), (call.as_str(), true)] {
+            let (loads, stores, halves, t) = run(src, x86);
+            assert_eq!((loads, stores, halves), (1, 0, 2), "{t}");
+        }
+    }
 
     #[test]
     fn slp_vectorizes_interleaved_rmw_f32x4_on_disjoint_slots() {
