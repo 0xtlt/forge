@@ -23,7 +23,7 @@
 //! binary to list, and are not run here.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::io::{IsTerminal, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
@@ -433,7 +433,18 @@ pub fn parse_artifacts(stdout: &str) -> Vec<Binary> {
         let core = version.split('+').next().unwrap_or("");
         let (numbers, pre) = core.split_once('-').unwrap_or((core, ""));
         let mut parts = numbers.splitn(3, '.');
-        let mut env: Vec<(OsString, OsString)> = vec![
+        let profile_dir = profile_dir_of_exe(&exe);
+        // Cargo applies a build script's environment first, then sets its own
+        // variables: a script cannot override them (`fill_env`).
+        let mut env: Vec<(OsString, OsString)> = Vec::new();
+        let vars = script_env
+            .get(&(package_id.to_string(), profile_dir.clone()))
+            .or_else(|| script_env.get(&(package_id.to_string(), None)));
+        env.extend(vars.into_iter().flatten().cloned());
+        if matches!(kind, "test" | "bench") {
+            env.extend(bin_exes.get(&(package_id.to_string(), profile_dir)).into_iter().flatten().map(|(k, v)| (k.clone(), v.clone())));
+        }
+        env.extend([
             ("CARGO_MANIFEST_DIR".into(), cwd.clone().into_os_string()),
             ("CARGO_PKG_NAME".into(), package.into()),
             ("CARGO_PKG_VERSION_MAJOR".into(), parts.next().unwrap_or("").into()),
@@ -441,18 +452,10 @@ pub fn parse_artifacts(stdout: &str) -> Vec<Binary> {
             ("CARGO_PKG_VERSION_PATCH".into(), parts.next().unwrap_or("").into()),
             ("CARGO_PKG_VERSION_PRE".into(), pre.into()),
             ("CARGO_PKG_VERSION".into(), version.into()),
-        ];
+        ]);
         if !manifest.as_os_str().is_empty() {
             env.push(("CARGO_MANIFEST_PATH".into(), manifest.as_os_str().to_owned()));
         }
-        let profile_dir = profile_dir_of_exe(&exe);
-        if matches!(kind, "test" | "bench") {
-            env.extend(bin_exes.get(&(package_id.to_string(), profile_dir.clone())).into_iter().flatten().map(|(k, v)| (k.clone(), v.clone())));
-        }
-        let vars = script_env
-            .get(&(package_id.to_string(), profile_dir))
-            .or_else(|| script_env.get(&(package_id.to_string(), None)));
-        env.extend(vars.into_iter().flatten().cloned());
         let proc_macro = kind == "proc-macro";
         binaries.push(Binary { id, manifest: manifest.to_path_buf(), exe, proc_macro, custom_harness, cwd, env, runner: Vec::new() });
     }
@@ -483,7 +486,19 @@ pub fn parse_linked_paths(stdout: &str) -> Vec<PathBuf> {
     paths
 }
 
-/// Cargo puts the profile directory directly below the target triple.
+/// What Cargo calls a target: its triple, or the stem of a target
+/// specification (`specs/board.json` is `board`) - the name of its
+/// directory (`target/board`) and of its configuration tables
+/// (`[target.board]`).
+fn target_name(target: &str) -> &str {
+    if target.ends_with(".json") {
+        Path::new(target).file_stem().and_then(OsStr::to_str).unwrap_or(target)
+    } else {
+        target
+    }
+}
+
+/// Cargo puts the profile directory directly below the target's name.
 fn triple_of<'a>(binary: &Binary, targets: &'a [String], host: &'a str) -> &'a str {
     if binary.proc_macro || targets.is_empty() {
         return host;
@@ -496,7 +511,7 @@ fn triple_of<'a>(binary: &Binary, targets: &'a [String], host: &'a str) -> &'a s
         Some(dir).filter(|p| p.ends_with("deps") || p.ends_with("examples"))
     };
     let triple = artifacts.and_then(Path::parent).and_then(Path::parent).and_then(Path::file_name);
-    targets.iter().find(|t| triple == Some(t.as_ref())).map_or(host, String::as_str)
+    targets.iter().map(|target| target_name(target)).find(|name| triple == Some(OsStr::new(name))).unwrap_or(host)
 }
 
 /// Where the dynamic linker looks for libraries, as with cargo: what the
@@ -1536,7 +1551,7 @@ mod tests {
             artifact("test", "it", true, Some("it-1")),
             artifact("bin", "my-app", false, Some("my-app")),
             // Build scripts: this package's (after its tests: order does not matter), and another's.
-            format!(r#"{{"reason":"build-script-executed","package_id":"path+file://{root}#app@0.3.0","linked_libs":[],"linked_paths":[],"cfgs":[],"env":[["FROM_SCRIPT","yes"],["EMPTY",""]],"out_dir":"/t/out"}}"#),
+            format!(r#"{{"reason":"build-script-executed","package_id":"path+file://{root}#app@0.3.0","linked_libs":[],"linked_paths":[],"cfgs":[],"env":[["FROM_SCRIPT","yes"],["EMPTY",""],["CARGO_PKG_NAME","from-script"],["CARGO_MANIFEST_DIR","from-script"]],"out_dir":"/t/out"}}"#),
             r#"{"reason":"build-script-executed","package_id":"path+file:///other#dep@1.0.0","env":[["OTHER","no"]]}"#.to_string(),
             "{not json either".to_string(),
             r#"{"reason":"build-finished","success":true}"#.to_string(),
@@ -1548,7 +1563,8 @@ mod tests {
         assert_eq!(ids, [("app", "app-1"), ("app", "derive-1"), ("app::bench/speed", "speed-1"), ("app::bin/app", "app-2"), ("app::example/demo", "demo-1"), ("app::it", "it-1")]);
         let it = binaries.last().unwrap();
         assert_eq!(it.cwd, Path::new(&root));
-        let env = |name: &str| it.env.iter().find(|(k, _)| k == name).map(|(_, v)| v.to_str().unwrap().to_string());
+        // The last value of a variable is the one the test runs with.
+        let env = |name: &str| it.env.iter().rev().find(|(k, _)| k == name).map(|(_, v)| v.to_str().unwrap().to_string());
         assert_eq!((env("CARGO_PKG_NAME").as_deref(), env("CARGO_PKG_VERSION").as_deref(), env("CARGO_MANIFEST_DIR")), (Some("app"), Some("0.3.0"), Some(root.clone())));
         let parts = ["CARGO_PKG_VERSION_MAJOR", "CARGO_PKG_VERSION_MINOR", "CARGO_PKG_VERSION_PATCH", "CARGO_PKG_VERSION_PRE"].map(|k| env(k).unwrap());
         assert_eq!(parts, ["0", "3", "0", ""]);
@@ -1557,6 +1573,8 @@ mod tests {
         assert_eq!((env("FROM_SCRIPT").as_deref(), env("EMPTY").as_deref(), env("OTHER")), (Some("yes"), Some(""), None));
         // And, as cargo does, where that script wrote its files.
         assert_eq!(env("OUT_DIR").as_deref(), Some("/t/out"));
+        // But not over the variables cargo sets itself: they come after it.
+        assert_eq!((env("CARGO_PKG_NAME").as_deref(), env("CARGO_MANIFEST_DIR")), (Some("app"), Some(root.clone())));
         // The package's binaries, for its integration tests and benchmarks only, as with cargo.
         let bin_exe = |id: &str| {
             let binary = binaries.iter().find(|b| b.id == id).unwrap();
@@ -1664,6 +1682,10 @@ mod tests {
         // what the host's build scripts made is in the same target directory.
         let cross = dirs("/t/wasm32-wasip1/debug/deps/app-1.wasm", target, &["/t/debug/build/z-1/out", "/t/wasm32-wasip1/debug/build/y-1/out", "/opt/lib"], Some(Path::new("/rust")), "wasm32-wasip1");
         assert_eq!(cross[..5], paths(&["/t/debug/build/z-1/out", "/t/wasm32-wasip1/debug/build/y-1/out", "/t/wasm32-wasip1/debug/deps", "/t/wasm32-wasip1/debug", "/rust/lib/rustlib/wasm32-wasip1/lib"]));
+        // A target specification is named by its stem: its profile directory
+        // is below that name, and so is its rustlib.
+        let spec = dirs("/t/board/debug/deps/app-1", target, &[], Some(Path::new("/rust")), "board");
+        assert_eq!(spec[..3], paths(&["/t/board/debug/deps", "/t/board/debug", "/rust/lib/rustlib/board/lib"]));
         // Not in a target directory: the binary's own directory.
         assert_eq!(dirs("/t/app", None, &["/t/lib"], None, "host")[0], PathBuf::from("/t"));
         assert!(!dirs("/t/app", None, &["/t/lib"], None, "host").contains(&PathBuf::from("/t/lib")));
@@ -1691,6 +1713,12 @@ mod tests {
         assert_eq!(triple_of(&proc_macro, &targets, "host"), "host");
         assert_eq!(triple_of(&binary_at("/t/debug/deps/app-1"), &targets, "host"), "host");
         assert_eq!(triple_of(&binary_at("/t/debug/deps/app-1"), &[], "host"), "host");
+        // A target specification is named by its file stem, as Cargo names
+        // it for the directory and the configuration tables.
+        let specs = args(&["specs/board.json", "/abs/path/wasm32-wasip1.json"]);
+        assert_eq!(triple_of(&binary_at("/t/board/debug/deps/app-1"), &specs, "host"), "board");
+        assert_eq!(triple_of(&binary_at("/t/wasm32-wasip1/debug/build/probe/abcd/out/probe-abcd"), &specs, "host"), "wasm32-wasip1");
+        assert_eq!(triple_of(&binary_at("/t/boardish/debug/deps/app-1"), &specs, "host"), "host");
     }
 
     #[cfg(unix)]

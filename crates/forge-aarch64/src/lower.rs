@@ -231,6 +231,8 @@ pub struct Lower<'a> {
     pub lse: bool,
     /// Hardware CRC32 is part of the target baseline.
     pub crc: bool,
+    /// The target has the dot product instructions (`udot`/`sdot`, FEAT_DotProd).
+    pub dotprod: bool,
     pub fp16: bool,
     /// x18 is an ordinary caller-saved register (not reserved by the platform).
     pub x18: bool,
@@ -290,9 +292,9 @@ fn float_cond(cc: FloatCC) -> Cond {
 /// Register class of a value of type `ty`.
 fn class_of(ty: Type) -> RegClass {
     match ty {
+        Type::I8 | Type::I16 | Type::I32 | Type::I64 | Type::I128 => RegClass::Int,
         Type::F16 | Type::F32 | Type::F64 => RegClass::Float,
-        Type::V128 => RegClass::Vector,
-        _ => RegClass::Int,
+        Type::V128 | Type::V256 | Type::V512 => RegClass::Vector,
     }
 }
 
@@ -315,6 +317,12 @@ impl<'a> Lower<'a> {
 
     pub fn run(&mut self) -> R<()> {
         let f = self.f;
+        if f.uses_v256() {
+            return Err(CodegenError::Unsupported("256-bit vectors (v256) are not supported on aarch64".into()));
+        }
+        if f.uses_v512() {
+            return Err(CodegenError::Unsupported("512-bit vectors (v512) are not supported on aarch64".into()));
+        }
         let c = &mut *self.c;
         let nv = f.values.len();
         let ni = f.insts.len();
@@ -1182,9 +1190,15 @@ impl<'a> Lower<'a> {
     /// (same block, single use, pure or a load with no intervening side
     /// effect), returns that instruction.
     fn fusable(&self, v: Value, user: Inst) -> Option<Inst> {
+        self.fusable_used(v, user, 1)
+    }
+
+    /// [`Lower::fusable`] for a value `user` (with what is fused into it)
+    /// reads `uses` times.
+    fn fusable_used(&self, v: Value, user: Inst, uses: u32) -> Option<Inst> {
         let v = self.f.resolve(v);
         let d = self.f.value_inst(v)?;
-        if self.c.inst_block[d.index()] != self.c.inst_block[user.index()] || self.c.uses[v.index()] != 1 {
+        if self.c.inst_block[d.index()] != self.c.inst_block[user.index()] || self.c.uses[v.index()] != uses {
             return None;
         }
         if self.c.fused[d.index()] {
@@ -1205,6 +1219,23 @@ impl<'a> Lower<'a> {
         for r in self.f.inst_results(d) {
             self.c.uses[r.index()] = 0;
         }
+    }
+
+    /// `v = trunc.i32 (ushr.i64 w, k)` with a constant `0 < k < 64`, all in
+    /// `at`'s block: 32 bits of a word from bit `k` (its high half
+    /// `(w >> 32) as u32` for `k = 32`), the `lsr #k` operand of an `x`-form
+    /// `add`/`sub` at `at` (see `word_bits_operand`): `w` and `k`. Static, so
+    /// that `known_zext_base` agrees with what is lowered.
+    fn word_bits(&self, v: Value, at: Inst) -> Option<(Value, u8)> {
+        let v = self.f.resolve(v);
+        let block = self.c.inst_block[at.index()];
+        let def = |v: Value| self.f.value_inst(v).filter(|d| self.c.inst_block[d.index()] == block);
+        let InstData::Unary { op: UnaryOp::Trunc, ty: Type::I32, arg } = *self.f.inst(def(v)?) else { return None };
+        let InstData::Binary { op: BinaryOp::Ushr, args: [w, k] } = *self.f.inst(def(self.f.resolve(arg))?) else {
+            return None;
+        };
+        let k = self.iconst(k).filter(|k| (1..64).contains(k))?;
+        (self.ty(w) == Type::I64).then_some((w, k as u8))
     }
 
     /// True if the 64-bit register of `v` is known to hold the zero-extended value.
@@ -1248,10 +1279,22 @@ impl<'a> Lower<'a> {
                     Some(k) => ty.bits() <= 32 && k & (ty.bits() as u64 - 1) != 0,
                     None => ty.bits() == 32,
                 },
+                // The other 32-bit shifts and rotates are `lsl/asr/ror w`
+                // (`ubfm/sbfm/extr w`, `lslv/asrv/rorv w`), unless a
+                // constant amount is 0 modulo 32 (a plain `mov`).
+                InstData::Binary { op: BinaryOp::Ishl | BinaryOp::Sshr | BinaryOp::Rotl | BinaryOp::Rotr, args } => {
+                    ty == Type::I32 && self.iconst(args[1]).is_none_or(|k| k & 31 != 0)
+                }
+                // An addition or subtraction of bits of a word may be the
+                // `x` form (`add x, x, x, lsr #32`, see `word_bits`).
+                InstData::Binary { op: BinaryOp::Iadd, args } if ty == Type::I32 => {
+                    !args.iter().any(|&a| self.word_bits(a, i).is_some())
+                }
+                InstData::Binary { op: BinaryOp::Isub, args } if ty == Type::I32 => self.word_bits(args[1], i).is_none(),
                 // 32-bit arithmetic / unary ops emit a `w` instruction, which
                 // clears the upper half of its register.
                 InstData::Binary {
-                    op: BinaryOp::Iadd | BinaryOp::Isub | BinaryOp::Imul | BinaryOp::Bor | BinaryOp::Bxor
+                    op: BinaryOp::Imul | BinaryOp::Bor | BinaryOp::Bxor
                         | BinaryOp::Sdiv | BinaryOp::Udiv | BinaryOp::Srem | BinaryOp::Urem,
                     ..
                 } => ty == Type::I32,
@@ -2140,12 +2183,26 @@ impl<'a> Lower<'a> {
         let abi = classify(&f.sig, &[], self.platform)?;
         let entry = f.entry_block().unwrap();
         let params = f.block_params(entry);
+        let mismatch = || CodegenError::Invalid("entry block params do not match the signature".into());
         let mut pi = 0;
         for loc in abi.args.iter().copied() {
             let (slots, n): ([(ArgLoc, Value); 2], usize) = match loc {
-                ArgLoc::RegPair(a, b) => ([(ArgLoc::Reg(a), params[pi]), (ArgLoc::Reg(b), params[pi + 1])], 2),
-                ArgLoc::StackPair(off) => ([(ArgLoc::Stack(off), params[pi]), (ArgLoc::Stack(off + 8), params[pi + 1])], 2),
-                l => ([(l, params[pi]), (l, params[pi])], 1),
+                ArgLoc::RegPair(a, b) => {
+                    let [Some(&lo), Some(&hi)] = [params.get(pi), params.get(pi + 1)] else {
+                        return Err(mismatch());
+                    };
+                    ([(ArgLoc::Reg(a), lo), (ArgLoc::Reg(b), hi)], 2)
+                }
+                ArgLoc::StackPair(off) => {
+                    let [Some(&lo), Some(&hi)] = [params.get(pi), params.get(pi + 1)] else {
+                        return Err(mismatch());
+                    };
+                    ([(ArgLoc::Stack(off), lo), (ArgLoc::Stack(off + 8), hi)], 2)
+                }
+                l => {
+                    let Some(&p) = params.get(pi) else { return Err(mismatch()) };
+                    ([(l, p), (l, p)], 1)
+                }
             };
             pi += n;
             for &(l, p) in &slots[..n] {
@@ -2168,7 +2225,7 @@ impl<'a> Lower<'a> {
             }
         }
         if pi != params.len() {
-            return Err(CodegenError::Invalid("entry block params do not match the signature".into()));
+            return Err(mismatch());
         }
         Ok(())
     }
@@ -3313,11 +3370,35 @@ impl<'a> Lower<'a> {
             })
         {
             self.switch_bitmap(sel, sz, &ranges, second, default, exhaustive);
-        } else if ranges.len() >= 4 && span < 3 * n && span < 1 << 16 {
+        } else if ranges.len() >= 4
+            && (ranges.len() >= MIN_JUMP_TABLE_RANGES || self.value_arms(&ranges))
+            && span < 3 * n
+            && span < 1 << 16
+        {
             self.switch_jump_table(sel, sz, &ranges, n, default, exhaustive);
         } else {
             self.switch_tree(sel, sz, &ranges, default);
         }
+    }
+
+    /// Does every case only produce values: pass arguments to its
+    /// destination, or run a block that writes no memory, calls nothing
+    /// and leaves by a jump or a return? Emission folds a jump table over
+    /// such arms into a lookup of the values ([`emit::value_tables`]), with
+    /// no indirect branch left.
+    fn value_arms(&self, ranges: &[SwitchRange]) -> bool {
+        let f = self.f;
+        ranges.iter().all(|r| {
+            if !r.dest.args.is_empty() {
+                return true;
+            }
+            let Some((&last, body)) = f.block_insts(r.dest.block).split_last() else { return false };
+            matches!(f.inst(last), InstData::Jump { .. } | InstData::Return { .. })
+                && body.iter().all(|&i| {
+                    let d = f.inst(i);
+                    !d.writes_memory() && !d.is_terminator() && !matches!(d, InstData::Load { flags, .. } if flags.contains(MemFlags::VOLATILE))
+                })
+        })
     }
 
     /// A switch whose keys inside the type are all powers of two can go
@@ -4870,7 +4951,7 @@ pub(crate) fn load_op(ty: Type) -> LoadOp {
         Type::F32 => LoadOp::F32,
         Type::F64 => LoadOp::F64,
         Type::V128 => LoadOp::Q128,
-        Type::I128 => unreachable!(),
+        Type::I128 | Type::V256 | Type::V512 => unreachable!(),
     }
 }
 
@@ -4884,7 +4965,7 @@ pub(crate) fn store_op(ty: Type) -> StoreOp {
         Type::F32 => StoreOp::F32,
         Type::F64 => StoreOp::F64,
         Type::V128 => StoreOp::Q128,
-        Type::I128 => unreachable!(),
+        Type::I128 | Type::V256 | Type::V512 => unreachable!(),
     }
 }
 
@@ -5416,6 +5497,18 @@ fn pow2_ctz_min() -> usize {
     static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *V.get_or_init(|| std::env::var("FORGE_POW2_CTZ_MIN").ok().and_then(|v| v.parse().ok()).unwrap_or(6))
 }
+
+/// Fewest ranges a switch whose cases do work of their own needs before it
+/// goes through a jump table rather than a tree of compares (LLVM's AArch64
+/// lowering starts tables at the same count of clusters, on Apple and
+/// generic CPUs alike). The table's indirect branch waits for the load of
+/// its entry, so a misprediction costs more than one of the tree's
+/// compares on a register: `miniz_oxide`'s `match match_len & 3` after
+/// each LZ77 copy (one, two or three more bytes to store) spent a third of
+/// inflate's time at the targets of its four-entry table. A smaller table
+/// stays where its cases only produce values, which emission turns into
+/// a branchless lookup ([`Lower::value_arms`]).
+const MIN_JUMP_TABLE_RANGES: usize = 10;
 
 /// `FORGE_NO_POW2_SWITCH=1`: no switch on the exponents of powers of two.
 fn pow2_switch_off() -> bool {

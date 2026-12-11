@@ -14,7 +14,8 @@ Every file in the store is named by the BLAKE3 digest of its bytes (`v2/blobs/<b
 ### Permissions and paths
 
 - Store directories are created private to their owner (`0700`).
-- Manifests and logs are written `0600`, through fresh temporary files that are renamed into place.
+- Manifests, logs and LLVM fallback markers are written `0600`, through fresh temporary files that are renamed into place.
+- `$FORGE_HOME`, when Forge creates it, is private to its owner (`0700`), and so are the `scheduler/` and `cache/` directories Forge creates in it. The scheduler's lock and state files (CPU slots, `mem.lock`, `mem.mark`, `mem-state.tsv`, `mem-active/`) are created `0600`, so no other account can hold a build's slot or rewrite the memory table. An existing `$FORGE_HOME` keeps its mode; an existing `scheduler/` of yours that others can enter, as earlier versions created it, is made `0700`.
 - Store files are opened without following symbolic links (`O_NOFOLLOW`). On macOS, clones are made with `CLONE_NOFOLLOW`.
 - Only lowercase hex BLAKE3 keys and blob names are accepted, so no entry can name a path outside the store.
 - Temporary files for IR tools (`forge disasm`) go in a fresh private directory, never in a path in a shared `/tmp` that another user could plant.

@@ -1,3 +1,5 @@
+use std::fmt::Write as _;
+
 use forge_ir::parse::parse_module;
 use forge_ir::verify::verify_module;
 
@@ -74,6 +76,28 @@ fn oversized_allocation_returns_a_trap() {
     );
     assert!(memory.heap.is_empty());
     assert!(memory.heap_sizes.is_empty());
+}
+
+#[test]
+fn calloc_rejects_a_count_size_overflow() {
+    let src = "decl @calloc(i64, i64) -> i64 import";
+    let m = parse_module(src).unwrap();
+    verify_module(&m).unwrap();
+    let mut it = Interpreter::new(&m);
+    // The product wraps to 0 in u64; libc's calloc returns NULL on an overflow.
+    let r = it.call("calloc", &[Val::i64(1 << 32), Val::i64(1 << 32)]).unwrap();
+    assert_eq!(r.len(), 1);
+    assert_eq!(r[0].bits, 0);
+    assert!(it.mem.heap.is_empty());
+    assert!(it.mem.heap_sizes.is_empty());
+    // u64::MAX * 2 overflows too: NULL, not a trap.
+    let r = it.call("calloc", &[Val::i64(-1), Val::i64(2)]).unwrap();
+    assert_eq!(r[0].bits, 0);
+    // A product that fits still allocates zeroed memory.
+    let r = it.call("calloc", &[Val::i64(4), Val::i64(8)]).unwrap();
+    let addr = r[0].bits as u64;
+    assert_ne!(addr, 0);
+    assert_eq!(it.mem.slice(addr, 32).unwrap(), &[0u8; 32][..]);
 }
 
 #[test]
@@ -210,4 +234,368 @@ block0(tag: i32):
     let text = forge_ir::print::module_to_string(&m);
     assert_eq!(run(&text, "sum", &[Val::i32(42), Val::i32(7), Val::i64(11)]).unwrap(), vec![Val::i64(18)]);
     assert!(verify_module(&parse_module(&src.replace("i32, ...", "i32")).unwrap()).is_err());
+}
+
+// ------------------------------------------------------- 512-bit vectors
+
+/// A `v512` from its 64 bytes, lowest address first.
+fn v512_from_bytes(bytes: [u8; 64]) -> Val {
+    Val::v512(std::array::from_fn(|i| u128::from_le_bytes(bytes[16 * i..16 * i + 16].try_into().unwrap())))
+}
+
+fn v512_bytes(v: Val) -> [u8; 64] {
+    assert_eq!(v.ty, Type::V512);
+    let words = v.as_v512();
+    std::array::from_fn(|i| words[i / 16].to_le_bytes()[i % 16])
+}
+
+/// The lanes of `n` bytes each, zero-extended.
+fn lanes_of(bytes: &[u8; 64], n: usize) -> Vec<u64> {
+    bytes
+        .chunks(n)
+        .map(|c| {
+            let mut wide = [0u8; 8];
+            wide[..n].copy_from_slice(c);
+            u64::from_le_bytes(wide)
+        })
+        .collect()
+}
+
+fn bytes_of_lanes(lanes: &[u64], n: usize) -> [u8; 64] {
+    assert_eq!(lanes.len() * n, 64);
+    std::array::from_fn(|i| lanes[i / n].to_le_bytes()[i % n])
+}
+
+/// Deterministic test bytes.
+fn xorshift(seed: &mut u64) -> u64 {
+    *seed ^= *seed << 13;
+    *seed ^= *seed >> 7;
+    *seed ^= *seed << 17;
+    *seed
+}
+
+const INT_SHAPES_512: [(&str, &str, Type, usize); 4] =
+    [("i8x64", "i8", Type::I8, 1), ("i16x32", "i16", Type::I16, 2), ("i32x16", "i32", Type::I32, 4), ("i64x8", "i64", Type::I64, 8)];
+
+/// Every lane-wise integer operation on the 512-bit shapes, against the
+/// same operation done lane by lane on plain integers.
+#[test]
+fn v512_integer_lanes_match_a_scalar_model() {
+    type Model = fn(u64, u64, u32) -> u64;
+    let sx = |x: u64, bits: u32| ((x << (64 - bits)) as i64) >> (64 - bits);
+    let binary: [(&str, Model); 10] = [
+        ("iadd", |x, y, _| x.wrapping_add(y)),
+        ("isub", |x, y, _| x.wrapping_sub(y)),
+        ("imul", |x, y, _| x.wrapping_mul(y)),
+        ("band", |x, y, _| x & y),
+        ("bor", |x, y, _| x | y),
+        ("bxor", |x, y, _| x ^ y),
+        ("umin", |x, y, _| x.min(y)),
+        ("umax", |x, y, _| x.max(y)),
+        ("smin", |x, y, b| if (((x << (64 - b)) as i64) >> (64 - b)) <= (((y << (64 - b)) as i64) >> (64 - b)) { x } else { y }),
+        ("smax", |x, y, b| if (((x << (64 - b)) as i64) >> (64 - b)) >= (((y << (64 - b)) as i64) >> (64 - b)) { x } else { y }),
+    ];
+    let compare: [(&str, Model); 6] = [
+        ("eq", |x, y, _| u64::from(x == y)),
+        ("ne", |x, y, _| u64::from(x != y)),
+        ("ult", |x, y, _| u64::from(x < y)),
+        ("uge", |x, y, _| u64::from(x >= y)),
+        ("slt", |x, y, b| u64::from((((x << (64 - b)) as i64) >> (64 - b)) < (((y << (64 - b)) as i64) >> (64 - b)))),
+        ("sgt", |x, y, b| u64::from((((x << (64 - b)) as i64) >> (64 - b)) > (((y << (64 - b)) as i64) >> (64 - b)))),
+    ];
+
+    let mut seed = 0x9e37_79b9_7f4a_7c15;
+    for (shape, lane, lane_ty, n) in INT_SHAPES_512 {
+        let bits = 8 * n as u32;
+        let lane_mask = u64::MAX >> (64 - bits);
+        let mask_ty = if n == 1 { "i64" } else { "i32" };
+
+        let mut src = format!("func @ops(v512, v512) -> {}", ["v512"; 19].join(", "));
+        write!(src, ", {mask_ty}, {lane}, {lane}, {lane} export {{\nblock0(a: v512, b: v512):\n").unwrap();
+        let mut rets = Vec::new();
+        for (op, _) in binary {
+            writeln!(src, "  {op} = v{op}.{shape} a, b").unwrap();
+            rets.push(op.to_string());
+        }
+        for (cc, _) in compare {
+            writeln!(src, "  {cc} = vicmp.{shape} {cc} a, b").unwrap();
+            rets.push(cc.to_string());
+        }
+        writeln!(src, "  neg = vineg.{shape} a\n  not = vbnot.{shape} a\n  sel = vselect slt, a, b").unwrap();
+        writeln!(src, "  mask = vbitmask.{shape} a").unwrap();
+        writeln!(src, "  sum = vreduce_iadd.{shape} a\n  top = vreduce_umax.{shape} a\n  low = vreduce_smin.{shape} a").unwrap();
+        writeln!(src, "  return {}, neg, not, sel, mask, sum, top, low\n}}", rets.join(", ")).unwrap();
+
+        for round in 0..16 {
+            let mut a: [u8; 64] = std::array::from_fn(|_| xorshift(&mut seed) as u8);
+            let mut b: [u8; 64] = std::array::from_fn(|_| xorshift(&mut seed) as u8);
+            // Equal lanes, and lanes at the ends of the signed range.
+            b[..16].copy_from_slice(&a[..16]);
+            if round % 2 == 1 {
+                a[16..32].fill(0x80);
+                b[32..48].fill(0x7f);
+                a[48..].fill(0xff);
+            }
+            let (la, lb) = (lanes_of(&a, n), lanes_of(&b, n));
+            let r = run(&src, "ops", &[v512_from_bytes(a), v512_from_bytes(b)]).unwrap();
+            assert_eq!(r.len(), 23);
+
+            let lanewise = |f: &dyn Fn(u64, u64) -> u64| {
+                bytes_of_lanes(&la.iter().zip(&lb).map(|(&x, &y)| f(x, y) & lane_mask).collect::<Vec<_>>(), n)
+            };
+            for (i, (op, model)) in binary.into_iter().enumerate() {
+                assert_eq!(v512_bytes(r[i]), lanewise(&|x, y| model(x, y, bits)), "v{op}.{shape} round {round}");
+            }
+            for (i, (cc, model)) in compare.into_iter().enumerate() {
+                // A true lane is all ones.
+                let want = lanewise(&|x, y| model(x, y, bits).wrapping_neg());
+                assert_eq!(v512_bytes(r[10 + i]), want, "vicmp.{shape} {cc} round {round}");
+            }
+            assert_eq!(v512_bytes(r[16]), lanewise(&|x, _| x.wrapping_neg()), "vineg.{shape}");
+            assert_eq!(v512_bytes(r[17]), lanewise(&|x, _| !x), "vbnot.{shape}");
+            assert_eq!(v512_bytes(r[18]), lanewise(&|x, y| if sx(x, bits) < sx(y, bits) { x } else { y }), "vselect {shape}");
+
+            // One mask bit per lane, lane 0 in bit 0: the lane's sign bit.
+            let mask = la.iter().enumerate().fold(0u64, |m, (i, &x)| m | ((x >> (bits - 1)) << i));
+            assert_eq!(r[19], Val::new(if n == 1 { Type::I64 } else { Type::I32 }, mask.into()), "vbitmask.{shape}");
+            let sum = la.iter().fold(0u64, |s, &x| s.wrapping_add(x)) & lane_mask;
+            assert_eq!(r[20], Val::new(lane_ty, sum.into()), "vreduce_iadd.{shape}");
+            assert_eq!(r[21], Val::new(lane_ty, (*la.iter().max().unwrap()).into()), "vreduce_umax.{shape}");
+            let low = *la.iter().min_by_key(|&&x| sx(x, bits)).unwrap();
+            assert_eq!(r[22], Val::new(lane_ty, low.into()), "vreduce_smin.{shape}");
+        }
+    }
+}
+
+/// `splat`, `extractlane` and `insertlane` reach every lane of a 512-bit
+/// vector, and only that lane.
+#[test]
+fn v512_lane_access_reaches_every_lane() {
+    let mut seed = 0x0123_4567_89ab_cdef;
+    for (shape, lane, lane_ty, n) in INT_SHAPES_512.into_iter().chain([("f32x16", "f32", Type::F32, 4), ("f64x8", "f64", Type::F64, 8)]) {
+        let lanes = 64 / n;
+        let bytes: [u8; 64] = std::array::from_fn(|_| xorshift(&mut seed) as u8);
+        let v = v512_from_bytes(bytes);
+        let scalar = xorshift(&mut seed) & (u64::MAX >> (64 - 8 * n));
+        let x = Val::new(lane_ty, scalar.into());
+        for k in 0..lanes {
+            let src = format!(
+                "func @f(v512, {lane}) -> {lane}, v512, v512 export {{\nblock0(a: v512, x: {lane}):\n  \
+                 e = extractlane.{shape} a, {k}\n  i = insertlane.{shape} a, x, {k}\n  s = splat.{shape} x\n  \
+                 return e, i, s\n}}\n"
+            );
+            let r = run(&src, "f", &[v, x]).unwrap();
+            assert_eq!(r[0], Val::new(lane_ty, lanes_of(&bytes, n)[k].into()), "extractlane.{shape} {k}");
+            let mut want = bytes;
+            want[k * n..(k + 1) * n].copy_from_slice(&scalar.to_le_bytes()[..n]);
+            assert_eq!(v512_bytes(r[1]), want, "insertlane.{shape} {k}");
+            assert_eq!(v512_bytes(r[2]), bytes_of_lanes(&vec![scalar; lanes], n), "splat.{shape}");
+        }
+    }
+}
+
+/// Lane-wise float arithmetic, compares and conversions on `f32x16` and
+/// `f64x8`, against the scalar operations of the host.
+#[test]
+fn v512_float_lanes_match_a_scalar_model() {
+    let src = r#"
+func @f32(v512, v512) -> v512, v512, v512, v512, v512, v512, v512, v512, v512, v512, i32, f32 export {
+block0(a: v512, b: v512):
+  add = vfadd.f32x16 a, b
+  sub = vfsub.f32x16 a, b
+  mul = vfmul.f32x16 a, b
+  div = vfdiv.f32x16 a, b
+  neg = vfneg.f32x16 a
+  abs = vfabs.f32x16 a
+  root = vsqrt.f32x16 abs
+  lt = vfcmp.f32x16 lt a, b
+  ints = vftos_sat.i32x16 mul
+  back = vstof.f32x16 ints
+  mask = vbitmask.i32x16 lt
+  sum = vreduce_fadd.f32x16 back
+  return add, sub, mul, div, neg, abs, root, lt, ints, back, mask, sum
+}
+func @f64(v512, v512) -> v512, v512, v512, v512, v512, v512, v512, v512, v512, v512, i32, f64 export {
+block0(a: v512, b: v512):
+  add = vfadd.f64x8 a, b
+  sub = vfsub.f64x8 a, b
+  mul = vfmul.f64x8 a, b
+  div = vfdiv.f64x8 a, b
+  neg = vfneg.f64x8 a
+  abs = vfabs.f64x8 a
+  root = vsqrt.f64x8 abs
+  lt = vfcmp.f64x8 lt a, b
+  ints = vftos_sat.i64x8 mul
+  back = vstof.f64x8 ints
+  mask = vbitmask.i64x8 lt
+  sum = vreduce_fadd.f64x8 back
+  return add, sub, mul, div, neg, abs, root, lt, ints, back, mask, sum
+}
+"#;
+    // Sixteen values with fractions, both signs, and equal lanes.
+    let xs: [f32; 16] = std::array::from_fn(|i| (i as f32 - 7.5) * 1.25);
+    let ys: [f32; 16] = std::array::from_fn(|i| if i % 5 == 0 { xs[i] } else { 3.0 - (i as f32) * 0.75 });
+
+    let a32 = bytes_of_lanes(&xs.map(|x| x.to_bits().into()), 4);
+    let b32 = bytes_of_lanes(&ys.map(|y| y.to_bits().into()), 4);
+    let r = run(src, "f32", &[v512_from_bytes(a32), v512_from_bytes(b32)]).unwrap();
+    let f32s = |f: &dyn Fn(f32, f32) -> f32| bytes_of_lanes(&std::array::from_fn::<u64, 16, _>(|i| f(xs[i], ys[i]).to_bits().into()), 4);
+    assert_eq!(v512_bytes(r[0]), f32s(&|x, y| x + y), "vfadd.f32x16");
+    assert_eq!(v512_bytes(r[1]), f32s(&|x, y| x - y), "vfsub.f32x16");
+    assert_eq!(v512_bytes(r[2]), f32s(&|x, y| x * y), "vfmul.f32x16");
+    assert_eq!(v512_bytes(r[3]), f32s(&|x, y| x / y), "vfdiv.f32x16");
+    assert_eq!(v512_bytes(r[4]), f32s(&|x, _| -x), "vfneg.f32x16");
+    assert_eq!(v512_bytes(r[5]), f32s(&|x, _| x.abs()), "vfabs.f32x16");
+    assert_eq!(v512_bytes(r[6]), f32s(&|x, _| x.abs().sqrt()), "vsqrt.f32x16");
+    let lt: [u64; 16] = std::array::from_fn(|i| if xs[i] < ys[i] { 0xffff_ffff } else { 0 });
+    assert_eq!(v512_bytes(r[7]), bytes_of_lanes(&lt, 4), "vfcmp.f32x16 lt");
+    let ints: [i32; 16] = std::array::from_fn(|i| (xs[i] * ys[i]) as i32);
+    assert_eq!(v512_bytes(r[8]), bytes_of_lanes(&ints.map(|x| u64::from(x as u32)), 4), "vftos_sat.i32x16");
+    assert_eq!(v512_bytes(r[9]), bytes_of_lanes(&ints.map(|x| (x as f32).to_bits().into()), 4), "vstof.f32x16");
+    let mask = (0..16).fold(0u32, |m, i| m | (u32::from(xs[i] < ys[i]) << i));
+    assert_eq!(r[10], Val::i32(mask as i32), "vbitmask.i32x16");
+    // Whole numbers of this size add exactly in any order.
+    assert_eq!(r[11], Val::f32(ints.iter().map(|&x| x as f32).sum()), "vreduce_fadd.f32x16");
+
+    let xd: [f64; 8] = std::array::from_fn(|i| f64::from(xs[2 * i]) * 1.5);
+    let yd: [f64; 8] = std::array::from_fn(|i| f64::from(ys[2 * i + 1]) - 0.5);
+    let a64 = bytes_of_lanes(&xd.map(f64::to_bits), 8);
+    let b64 = bytes_of_lanes(&yd.map(f64::to_bits), 8);
+    let r = run(src, "f64", &[v512_from_bytes(a64), v512_from_bytes(b64)]).unwrap();
+    let f64s = |f: &dyn Fn(f64, f64) -> f64| bytes_of_lanes(&std::array::from_fn::<u64, 8, _>(|i| f(xd[i], yd[i]).to_bits()), 8);
+    assert_eq!(v512_bytes(r[0]), f64s(&|x, y| x + y), "vfadd.f64x8");
+    assert_eq!(v512_bytes(r[1]), f64s(&|x, y| x - y), "vfsub.f64x8");
+    assert_eq!(v512_bytes(r[2]), f64s(&|x, y| x * y), "vfmul.f64x8");
+    assert_eq!(v512_bytes(r[3]), f64s(&|x, y| x / y), "vfdiv.f64x8");
+    assert_eq!(v512_bytes(r[4]), f64s(&|x, _| -x), "vfneg.f64x8");
+    assert_eq!(v512_bytes(r[5]), f64s(&|x, _| x.abs()), "vfabs.f64x8");
+    assert_eq!(v512_bytes(r[6]), f64s(&|x, _| x.abs().sqrt()), "vsqrt.f64x8");
+    let lt: [u64; 8] = std::array::from_fn(|i| if xd[i] < yd[i] { u64::MAX } else { 0 });
+    assert_eq!(v512_bytes(r[7]), bytes_of_lanes(&lt, 8), "vfcmp.f64x8 lt");
+    let ints: [i64; 8] = std::array::from_fn(|i| (xd[i] * yd[i]) as i64);
+    assert_eq!(v512_bytes(r[8]), bytes_of_lanes(&ints.map(|x| x as u64), 8), "vftos_sat.i64x8");
+    assert_eq!(v512_bytes(r[9]), bytes_of_lanes(&ints.map(|x| (x as f64).to_bits()), 8), "vstof.f64x8");
+    let mask = (0..8).fold(0u32, |m, i| m | (u32::from(xd[i] < yd[i]) << i));
+    assert_eq!(r[10], Val::i32(mask as i32), "vbitmask.i64x8");
+    assert_eq!(r[11], Val::f64(ints.iter().map(|&x| x as f64).sum()), "vreduce_fadd.f64x8");
+}
+
+/// `vconcat` and `vhalf` at both widths, and `v512` through memory: the
+/// low half is the low addresses.
+#[test]
+fn v512_halves_and_memory() {
+    let src = r#"
+data @bytes local rodata align 64 = "\00\01\02\03\04\05\06\07\08\09\0a\0b\0c\0d\0e\0f\10\11\12\13\14\15\16\17\18\19\1a\1b\1c\1d\1e\1f\20\21\22\23\24\25\26\27\28\29\2a\2b\2c\2d\2e\2f\30\31\32\33\34\35\36\37\38\39\3a\3b\3c\3d\3e\3f"
+
+func @halves(v512) -> v256, v256, v128, v128, v512, v512 export {
+block0(a: v512):
+  lo = vhalf.lo a
+  hi = vhalf.hi a
+  q1 = vhalf.hi lo
+  q2 = vhalf.lo hi
+  swapped = vconcat hi, lo
+  mid = vconcat q1, q2
+  wide = vconcat mid, mid
+  return lo, hi, q1, q2, swapped, wide
+}
+
+func @memory(v512) -> v512, i8, i8, i64, v128, v256, v512 export {
+  ss0 = slot 128 align 64
+block0(a: v512):
+  p = stack_addr ss0
+  store a, p
+  first = load.i8 p
+  last = load.i8 p+63
+  word = load.i64 p+32
+  quarter = load.v128 p+16
+  half = load.v256 p+32
+  ; Rebuild the vector eight bytes at a time, in reverse order.
+  w0 = load.i64 p
+  w1 = load.i64 p+8
+  w2 = load.i64 p+16
+  w3 = load.i64 p+24
+  w4 = load.i64 p+32
+  w5 = load.i64 p+40
+  w6 = load.i64 p+48
+  w7 = load.i64 p+56
+  store w7, p+64
+  store w6, p+72
+  store w5, p+80
+  store w4, p+88
+  store w3, p+96
+  store w2, p+104
+  store w1, p+112
+  store w0, p+120
+  reversed = load.v512 p+64
+  d = symbol_addr @bytes
+  ro = load.v512 d
+  return reversed, first, last, word, quarter, half, ro
+}
+
+func @unaligned(i64) -> v512 export {
+  ss0 = slot 80 align 8
+block0(x: i64):
+  p = stack_addr ss0
+  s = splat.i64x8 x
+  store s, p+3
+  r = load.v512 p+3
+  return r
+}
+"#;
+    let bytes: [u8; 64] = std::array::from_fn(|i| 0xc0 ^ (i as u8).wrapping_mul(7));
+    let word = |i: usize| u128::from_le_bytes(bytes[16 * i..16 * i + 16].try_into().unwrap());
+    let v = v512_from_bytes(bytes);
+    assert_eq!(v.words(), [word(0), word(1), word(2), word(3)]);
+
+    let r = run(src, "halves", &[v]).unwrap();
+    assert_eq!(r[0], Val::v256(word(0), word(1)));
+    assert_eq!(r[1], Val::v256(word(2), word(3)));
+    assert_eq!(r[2], Val::new(Type::V128, word(1)));
+    assert_eq!(r[3], Val::new(Type::V128, word(2)));
+    assert_eq!(r[4], Val::v512([word(2), word(3), word(0), word(1)]));
+    assert_eq!(r[5], Val::v512([word(1), word(2), word(1), word(2)]));
+
+    let r = run(src, "memory", &[v]).unwrap();
+    let mut reversed = [0u8; 64];
+    for (dst, src) in reversed.chunks_mut(8).zip(bytes.chunks(8).rev()) {
+        dst.copy_from_slice(src);
+    }
+    assert_eq!(v512_bytes(r[0]), reversed);
+    assert_eq!(r[1], Val::i8(bytes[0] as i8));
+    assert_eq!(r[2], Val::i8(bytes[63] as i8));
+    assert_eq!(r[3], Val::u64(u64::from_le_bytes(bytes[32..40].try_into().unwrap())));
+    assert_eq!(r[4], Val::new(Type::V128, word(1)));
+    assert_eq!(r[5], Val::v256(word(2), word(3)));
+    assert_eq!(v512_bytes(r[6]), std::array::from_fn(|i| i as u8));
+
+    let r = run(src, "unaligned", &[Val::i64(0x0102_0304_0506_0708)]).unwrap();
+    assert_eq!(v512_bytes(r[0]), bytes_of_lanes(&[0x0102_0304_0506_0708; 8], 8));
+}
+
+/// The program generator's `v512` arguments are 512 bits of data, and a
+/// value keeps its type's width: narrower values have no upper words.
+#[test]
+fn v512_values_keep_their_width() {
+    let words = [1, 2, 3, 4];
+    assert_eq!(Val::v512(words).as_v512(), words);
+    assert_eq!(Val::from_words(Type::V512, words), Val::v512(words));
+    assert_eq!(Val::from_words(Type::V256, words), Val::v256(1, 2));
+    assert_eq!(Val::from_words(Type::V128, words), Val::new(Type::V128, 1));
+    assert_eq!(Val::from_words(Type::I64, words), Val::i64(1));
+    assert_eq!(Val::v256(1, 2).words(), [1, 2, 0, 0]);
+    assert_eq!(Val::zero(Type::V512).words(), [0; 4]);
+    assert_ne!(Val::v512([1, 2, 3, 4]), Val::v512([1, 2, 3, 5]));
+    assert_eq!(
+        format!("{:?}", Val::v512(words)),
+        format!("v512:0x{:032x}_{:032x}_{:032x}_{:032x}", 4, 3, 2, 1),
+        "the most significant word prints first"
+    );
+
+    let mut mem = Memory::default();
+    let p = mem.malloc(64).unwrap();
+    mem.store(Val::v512(words), p).unwrap();
+    assert_eq!(mem.load(Type::V512, p).unwrap(), Val::v512(words));
+    assert_eq!(mem.load(Type::V256, p + 32).unwrap(), Val::v256(3, 4));
+    assert_eq!(mem.read_uint(p + 48, 8).unwrap(), 4);
+    assert!(mem.load(Type::V512, p + 1).is_err(), "a load past the end of the allocation traps");
 }

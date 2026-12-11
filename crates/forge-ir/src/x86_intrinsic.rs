@@ -51,8 +51,179 @@ pub enum X86IntrinsicKind {
     Bmi,
     /// SSE4.2 CRC-32C accumulation (8/16/32/64-bit source).
     Crc32,
-    /// Win64 split-pair 256-bit AVX2 helper (`__forge_x86_avx2_*`).
-    WinAvx2,
+    /// Two-operand 256-bit AVX2 integer vector op: `(v256, v256) -> v256`.
+    Avx2Binary256,
+    /// Two-operand 256-bit AVX2 integer vector op with an immediate byte: `(v256, v256) -> v256`.
+    Avx2BinaryImm256,
+    /// 256-bit AVX2 packed shift by 128-bit count operand: `(v256, v128) -> v256`.
+    Avx2ShiftCount256,
+    /// 256-bit AVX2 immediate byte shift (`vpslldq`/`vpsrldq`): `(v256) -> v256`.
+    Avx2ShiftImm256,
+    /// One-operand 256-bit AVX2 integer vector op (`vpabsb/w/d`): `(v256) -> v256`.
+    Avx2Unary256,
+    /// One-operand 256-bit AVX2 immediate shuffle/permute (`vpshufd/hw/lw`, `vpermq`): `(v256) -> v256`.
+    Avx2UnaryImm256,
+    /// 128-bit to 256-bit AVX2 broadcast or sign/zero-extension (`vpbroadcast*`, `vpmovsx/zx*`): `(v128) -> v256`.
+    Avx2Widen128To256,
+    /// 256-bit AVX2 128-bit lane insert (`vinserti128`): `(v256, v128) -> v256`.
+    Avx2Insert128,
+    /// 256-bit AVX2 variable byte blend (`vpblendvb`): `(v256, v256, v256) -> v256`.
+    Avx2Blendv256,
+    /// 256-bit VPCLMULQDQ carry-less multiply of one qword per 128-bit lane
+    /// (`+vpclmulqdq`, which implies `+avx`): `(v256, v256) -> v256`.
+    Vpclmulqdq256,
+    /// 256-bit AVX packed bit test (`vptest` + `setz`/`setc`/`seta`): `(v256, v256) -> i32`.
+    AvxPtest256,
+    /// Two-operand 128-bit AVX2 variable per-lane shift (`vpsllvd/q`, `vpsrlvd/q`, `vpsravd`): `(v128, v128) -> v128`.
+    Avx2Binary128,
+    /// FMA3 ternary op (`+fma`): scalar `f32`/`f64`, 128-bit `v128`, or 256-bit `v256`.
+    Fma,
+    /// 256-bit AVX float two-operand op: `(v256, v256) -> v256`.
+    AvxFloatBinary256,
+    /// 128-bit AVX float two-operand op: `(v128, v128) -> v128`.
+    AvxFloatBinary128,
+    /// 256-bit AVX float two-operand immediate op: `(v256, v256) -> v256`.
+    AvxFloatBinaryImm256,
+    /// 128-bit AVX float two-operand immediate op (e.g. `vcmp*` 0..32): `(v128, v128) -> v128`.
+    AvxFloatBinaryImm128,
+    /// 256-bit AVX float unary op: `(v256) -> v256`.
+    AvxFloatUnary256,
+    /// 256-bit AVX float unary immediate op: `(v256) -> v256`.
+    AvxFloatUnaryImm256,
+    /// 128-bit AVX float unary immediate op (`vpermilps`/`pd`): `(v128) -> v128`.
+    AvxFloatUnaryImm128,
+    /// Width-changing AVX float conversion (`v128 -> v256` or `v256 -> v128`).
+    AvxFloatConvert,
+    /// 128-bit or 256-bit AVX variable float blend (`vblendvps`/`vblendvpd`).
+    AvxBlendv,
+    /// 128-bit or 256-bit AVX sign-bit test (`vtestps`/`vtestpd`): `(v, v) -> i32`.
+    AvxVtest,
+    /// 256-bit AVX float sign-bit mask extraction (`vmovmskps`/`vmovmskpd`): `(v256) -> i32`.
+    AvxMovmsk256,
+    /// AVX memory broadcast (`vbroadcastss`/`sd`/`f128`): `(ptr) -> v128|v256`.
+    AvxBroadcastMem,
+    /// AVX masked float load (`vmaskmovps`/`pd`): `(ptr, mask) -> v128|v256`.
+    AvxMaskLoad,
+    /// AVX masked float store (`vmaskmovps`/`pd`): `(ptr, mask, val) -> ()`.
+    AvxMaskStore,
+    /// AVX-512 two-operand op at the width of the name's suffix
+    /// (`_128`, `_256`, `_512`): `(v, v) -> v`.
+    EvexBinary,
+    /// AVX-512 two-operand op with an immediate byte: `(v, v) -> v`.
+    EvexBinaryImm,
+    /// AVX-512 one-operand op with an immediate byte: `(v) -> v`.
+    EvexUnaryImm,
+    /// AVX-512 `vinserti32x4`: `(v512, v128) -> v512`, the immediate picks
+    /// the 128-bit block.
+    EvexInsert,
+    /// AVX-512 `vpermi2*`: `(a, idx, b) -> v`, each lane of the result is
+    /// the lane of `a:b` its index selects.
+    EvexTernary,
+    /// AVX-512 `vpternlog{d,q}`: `(a, b, c) -> v`, the immediate is the
+    /// truth table.
+    EvexTernaryImm,
+    /// AVX512-IFMA `vpmadd52{l,h}uq`: `(acc, b, c) -> v`, per qword `acc`
+    /// plus the low or high 52 bits of the 104-bit product of the low 52
+    /// bits of `b` and `c`.
+    EvexMadd52,
+    /// AVX-512 shift by the count in the low quadword of an `xmm`:
+    /// `(v, v128) -> v`.
+    EvexShiftCount,
+    /// AVX-512 compare into an opmask, read back as an integer:
+    /// `(v, v) -> iN` (`N` = lanes, at least 8), the immediate is the
+    /// predicate.
+    EvexCmpMask,
+    /// AVX-512 blend by an integer mask: `(mask, a, b) -> v`, lane `i` is
+    /// `b`'s where bit `i` of `mask` is set and `a`'s elsewhere.
+    EvexBlendMask,
+    /// AVX-512 compress under an integer mask: `(a, src, mask) -> v`, the
+    /// lanes of `a` the mask selects packed at the bottom, the rest `src`.
+    EvexCompress,
+    /// AVX-512 expand under an integer mask: `(a, src, mask) -> v`, the low
+    /// lanes of `a` spread to the lanes the mask selects, the rest `src`.
+    EvexExpand,
+    /// AVX-512 narrowing move (`vpmov*`, truncating or saturating) under an
+    /// integer mask: `(a, src, mask) -> v128|v256`, the lanes the mask
+    /// clears keep `src`'s.
+    EvexNarrow,
+    /// AVX-512 one-source lane-wise op under an integer mask (`vrcp14*`,
+    /// `vrsqrt14*`): `(a, src, mask) -> v`, lane `i` is the op on `a[i]`
+    /// where bit `i` of `mask` is set and `src[i]` elsewhere.
+    EvexUnaryMask,
+    /// AVX-512 masked load (`vmovdqu{8,16,32,64}` with `{k}`):
+    /// `(ptr, mask, src) -> v`. The processor suppresses faults on the lanes
+    /// the mask clears and never reads them; they keep `src`'s.
+    EvexMaskLoad,
+    /// AVX-512 masked store (`vmovdqu{8,16,32,64}` with `{k}`):
+    /// `(ptr, mask, v) -> ()`. Lanes the mask clears are never written and
+    /// never fault.
+    EvexMaskStore,
+}
+
+/// CPU features an x86-64 pseudo-op needs beyond what its kind implies.
+///
+/// The backend rejects a pseudo-op whose features the function does not
+/// enable (`CodegenError::Unsupported`), so an `EVEX` instruction can never
+/// reach a function that may run on a CPU without it.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Default)]
+pub struct X86Req(u8);
+
+impl X86Req {
+    /// Nothing beyond the kind's own gate.
+    pub const NONE: Self = Self(0);
+    /// AVX512F.
+    pub const F: Self = Self(1);
+    /// AVX512F and AVX512BW (byte and word lanes).
+    pub const BW: Self = Self(1 | 2);
+    /// AVX512F and AVX512DQ.
+    pub const DQ: Self = Self(1 | 4);
+    /// AVX512VL: the 128- and 256-bit `EVEX` forms.
+    pub const VL: Self = Self(8);
+    /// AVX512F and AVX512IFMA.
+    pub const IFMA: Self = Self(1 | 16);
+    /// AVX512F and VPCLMULQDQ: the `EVEX` carry-less multiply.
+    pub const VPCLMULQDQ: Self = Self(1 | 32);
+
+    /// Both sets of features.
+    #[must_use]
+    pub const fn with(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+
+    /// Whether every feature of `other` is in `self`.
+    pub const fn contains(self, other: Self) -> bool {
+        self.0 & other.0 == other.0
+    }
+
+    /// Whether this needs AVX512F.
+    pub const fn avx512f(self) -> bool {
+        self.0 & 1 != 0
+    }
+
+    /// Whether this needs AVX512BW.
+    pub const fn avx512bw(self) -> bool {
+        self.0 & 2 != 0
+    }
+
+    /// Whether this needs AVX512DQ.
+    pub const fn avx512dq(self) -> bool {
+        self.0 & 4 != 0
+    }
+
+    /// Whether this needs AVX512VL.
+    pub const fn avx512vl(self) -> bool {
+        self.0 & 8 != 0
+    }
+
+    /// Whether this needs AVX512IFMA.
+    pub const fn avx512ifma(self) -> bool {
+        self.0 & 16 != 0
+    }
+
+    /// Whether this needs VPCLMULQDQ.
+    pub const fn vpclmulqdq(self) -> bool {
+        self.0 & 32 != 0
+    }
 }
 
 /// Declarative entry in [`X86_INTRINSICS`].
@@ -67,10 +238,39 @@ pub struct X86IntrinsicSpec {
     /// Whether the lowered instruction is pure register-to-register with no
     /// memory effects, control flow, or call-clobber overhead.
     pub pure: bool,
+    /// Features the function must enable, beyond the kind's own gate.
+    pub req: X86Req,
 }
 
 const fn spec(name: &'static str, kind: X86IntrinsicKind, imm: X86ImmKind, pure: bool) -> X86IntrinsicSpec {
-    X86IntrinsicSpec { name, kind, imm, pure }
+    X86IntrinsicSpec { name, kind, imm, pure, req: X86Req::NONE }
+}
+
+/// A pure AVX-512 entry: one `EVEX` instruction (after a `kmov` into the
+/// opmask scratch when it takes a mask) on registers.
+const fn evex(name: &'static str, kind: X86IntrinsicKind, imm: X86ImmKind, req: X86Req) -> X86IntrinsicSpec {
+    X86IntrinsicSpec { name, kind, imm, pure: true, req }
+}
+
+/// An AVX-512 entry that reads or writes memory.
+const fn evex_mem(name: &'static str, kind: X86IntrinsicKind, imm: X86ImmKind, req: X86Req) -> X86IntrinsicSpec {
+    X86IntrinsicSpec { name, kind, imm, pure: false, req }
+}
+
+impl X86IntrinsicSpec {
+    /// The vector width in bits of an AVX-512 entry, from its `_128`,
+    /// `_256` or `_512` suffix (`None` for the other kinds).
+    pub fn evex_bits(&self) -> Option<u32> {
+        if self.req == X86Req::NONE {
+            return None;
+        }
+        match self.name.rsplit_once('_')?.1 {
+            "128" => Some(128),
+            "256" => Some(256),
+            "512" => Some(512),
+            _ => None,
+        }
+    }
 }
 
 /// Canonical table of all `__forge_x86_*` backend pseudo-ops.
@@ -184,26 +384,585 @@ pub const X86_INTRINSICS: &[X86IntrinsicSpec] = &[
     spec("crc32_32", X86IntrinsicKind::Crc32, X86ImmKind::None, true),
     spec("crc32_64", X86IntrinsicKind::Crc32, X86ImmKind::None, true),
 
-    // Win64 split-pair AVX2 helpers: (v128 x 2) -> i32 or (v128 x 4) -> (v128, v128).
-    spec("avx2_mask8", X86IntrinsicKind::WinAvx2, X86ImmKind::None, true),
-    spec("avx2_eq8", X86IntrinsicKind::WinAvx2, X86ImmKind::None, true),
-    spec("avx2_eq16", X86IntrinsicKind::WinAvx2, X86ImmKind::None, true),
-    spec("avx2_eq32", X86IntrinsicKind::WinAvx2, X86ImmKind::None, true),
-    spec("avx2_eq64", X86IntrinsicKind::WinAvx2, X86ImmKind::None, true),
-    spec("avx2_and", X86IntrinsicKind::WinAvx2, X86ImmKind::None, true),
-    spec("avx2_or", X86IntrinsicKind::WinAvx2, X86ImmKind::None, true),
-    spec("avx2_xor", X86IntrinsicKind::WinAvx2, X86ImmKind::None, true),
-    spec("avx2_add8", X86IntrinsicKind::WinAvx2, X86ImmKind::None, true),
-    spec("avx2_add16", X86IntrinsicKind::WinAvx2, X86ImmKind::None, true),
-    spec("avx2_add32", X86IntrinsicKind::WinAvx2, X86ImmKind::None, true),
-    spec("avx2_add64", X86IntrinsicKind::WinAvx2, X86ImmKind::None, true),
-    spec("avx2_sub8", X86IntrinsicKind::WinAvx2, X86ImmKind::None, true),
-    spec("avx2_sub16", X86IntrinsicKind::WinAvx2, X86ImmKind::None, true),
-    spec("avx2_sub32", X86IntrinsicKind::WinAvx2, X86ImmKind::None, true),
-    spec("avx2_sub64", X86IntrinsicKind::WinAvx2, X86ImmKind::None, true),
-    spec("avx2_pshufb", X86IntrinsicKind::WinAvx2, X86ImmKind::None, true),
-    spec("avx2_pmulhuw", X86IntrinsicKind::WinAvx2, X86ImmKind::None, true),
-    spec("avx2_pmulhw", X86IntrinsicKind::WinAvx2, X86ImmKind::None, true),
+    // AVX2 256-bit integer binary ops: (v256, v256) -> v256.
+    spec("vpaddsb_256", X86IntrinsicKind::Avx2Binary256, X86ImmKind::None, true),
+    spec("vpaddsw_256", X86IntrinsicKind::Avx2Binary256, X86ImmKind::None, true),
+    spec("vpaddusb_256", X86IntrinsicKind::Avx2Binary256, X86ImmKind::None, true),
+    spec("vpaddusw_256", X86IntrinsicKind::Avx2Binary256, X86ImmKind::None, true),
+    spec("vpsubsb_256", X86IntrinsicKind::Avx2Binary256, X86ImmKind::None, true),
+    spec("vpsubsw_256", X86IntrinsicKind::Avx2Binary256, X86ImmKind::None, true),
+    spec("vpsubusb_256", X86IntrinsicKind::Avx2Binary256, X86ImmKind::None, true),
+    spec("vpsubusw_256", X86IntrinsicKind::Avx2Binary256, X86ImmKind::None, true),
+    spec("vpavgb_256", X86IntrinsicKind::Avx2Binary256, X86ImmKind::None, true),
+    spec("vpavgw_256", X86IntrinsicKind::Avx2Binary256, X86ImmKind::None, true),
+    spec("vpsignb_256", X86IntrinsicKind::Avx2Binary256, X86ImmKind::None, true),
+    spec("vpsignw_256", X86IntrinsicKind::Avx2Binary256, X86ImmKind::None, true),
+    spec("vpsignd_256", X86IntrinsicKind::Avx2Binary256, X86ImmKind::None, true),
+    spec("vpmulhw_256", X86IntrinsicKind::Avx2Binary256, X86ImmKind::None, true),
+    spec("vpmulhuw_256", X86IntrinsicKind::Avx2Binary256, X86ImmKind::None, true),
+    spec("vpmulhrsw_256", X86IntrinsicKind::Avx2Binary256, X86ImmKind::None, true),
+    spec("vpmuludq_256", X86IntrinsicKind::Avx2Binary256, X86ImmKind::None, true),
+    spec("vpmuldq_256", X86IntrinsicKind::Avx2Binary256, X86ImmKind::None, true),
+    spec("vpmaddwd_256", X86IntrinsicKind::Avx2Binary256, X86ImmKind::None, true),
+    spec("vpmaddubsw_256", X86IntrinsicKind::Avx2Binary256, X86ImmKind::None, true),
+    spec("vpsadbw_256", X86IntrinsicKind::Avx2Binary256, X86ImmKind::None, true),
+    spec("vphaddw_256", X86IntrinsicKind::Avx2Binary256, X86ImmKind::None, true),
+    spec("vphaddd_256", X86IntrinsicKind::Avx2Binary256, X86ImmKind::None, true),
+    spec("vphaddsw_256", X86IntrinsicKind::Avx2Binary256, X86ImmKind::None, true),
+    spec("vphsubw_256", X86IntrinsicKind::Avx2Binary256, X86ImmKind::None, true),
+    spec("vphsubd_256", X86IntrinsicKind::Avx2Binary256, X86ImmKind::None, true),
+    spec("vphsubsw_256", X86IntrinsicKind::Avx2Binary256, X86ImmKind::None, true),
+    spec("vpsllvd_256", X86IntrinsicKind::Avx2Binary256, X86ImmKind::None, true),
+    spec("vpsllvq_256", X86IntrinsicKind::Avx2Binary256, X86ImmKind::None, true),
+    spec("vpsrlvd_256", X86IntrinsicKind::Avx2Binary256, X86ImmKind::None, true),
+    spec("vpsrlvq_256", X86IntrinsicKind::Avx2Binary256, X86ImmKind::None, true),
+    spec("vpsravd_256", X86IntrinsicKind::Avx2Binary256, X86ImmKind::None, true),
+    spec("vpshufb_256", X86IntrinsicKind::Avx2Binary256, X86ImmKind::None, true),
+    spec("vpacksswb_256", X86IntrinsicKind::Avx2Binary256, X86ImmKind::None, true),
+    spec("vpackssdw_256", X86IntrinsicKind::Avx2Binary256, X86ImmKind::None, true),
+    spec("vpackuswb_256", X86IntrinsicKind::Avx2Binary256, X86ImmKind::None, true),
+    spec("vpackusdw_256", X86IntrinsicKind::Avx2Binary256, X86ImmKind::None, true),
+    spec("vpunpcklbw_256", X86IntrinsicKind::Avx2Binary256, X86ImmKind::None, true),
+    spec("vpunpcklwd_256", X86IntrinsicKind::Avx2Binary256, X86ImmKind::None, true),
+    spec("vpunpckldq_256", X86IntrinsicKind::Avx2Binary256, X86ImmKind::None, true),
+    spec("vpunpcklqdq_256", X86IntrinsicKind::Avx2Binary256, X86ImmKind::None, true),
+    spec("vpunpckhbw_256", X86IntrinsicKind::Avx2Binary256, X86ImmKind::None, true),
+    spec("vpunpckhwd_256", X86IntrinsicKind::Avx2Binary256, X86ImmKind::None, true),
+    spec("vpunpckhdq_256", X86IntrinsicKind::Avx2Binary256, X86ImmKind::None, true),
+    spec("vpunpckhqdq_256", X86IntrinsicKind::Avx2Binary256, X86ImmKind::None, true),
+    spec("vpermd_256", X86IntrinsicKind::Avx2Binary256, X86ImmKind::None, true),
+
+    // AVX2 256-bit integer binary immediate ops: (v256, v256) -> v256.
+    spec("vpalignr_256", X86IntrinsicKind::Avx2BinaryImm256, X86ImmKind::U8, true),
+    spec("vpblendw_256", X86IntrinsicKind::Avx2BinaryImm256, X86ImmKind::U8, true),
+    spec("vpblendd_256", X86IntrinsicKind::Avx2BinaryImm256, X86ImmKind::U8, true),
+    spec("vperm2i128_256", X86IntrinsicKind::Avx2BinaryImm256, X86ImmKind::U8, true),
+    spec("vmpsadbw_256", X86IntrinsicKind::Avx2BinaryImm256, X86ImmKind::U8, true),
+
+    // VPCLMULQDQ 256-bit carry-less multiply (`+vpclmulqdq`): (v256, v256) -> v256.
+    spec("vpclmulqdq_256", X86IntrinsicKind::Vpclmulqdq256, X86ImmKind::U8, true),
+
+    // AVX2 256-bit packed shift by 128-bit count operand: (v256, v128) -> v256.
+    spec("vpsllw_256", X86IntrinsicKind::Avx2ShiftCount256, X86ImmKind::None, true),
+    spec("vpslld_256", X86IntrinsicKind::Avx2ShiftCount256, X86ImmKind::None, true),
+    spec("vpsllq_256", X86IntrinsicKind::Avx2ShiftCount256, X86ImmKind::None, true),
+    spec("vpsrlw_256", X86IntrinsicKind::Avx2ShiftCount256, X86ImmKind::None, true),
+    spec("vpsrld_256", X86IntrinsicKind::Avx2ShiftCount256, X86ImmKind::None, true),
+    spec("vpsrlq_256", X86IntrinsicKind::Avx2ShiftCount256, X86ImmKind::None, true),
+    spec("vpsraw_256", X86IntrinsicKind::Avx2ShiftCount256, X86ImmKind::None, true),
+    spec("vpsrad_256", X86IntrinsicKind::Avx2ShiftCount256, X86ImmKind::None, true),
+
+    // AVX2 256-bit in-lane byte shifts by immediate: (v256) -> v256.
+    spec("vpslldq_256", X86IntrinsicKind::Avx2ShiftImm256, X86ImmKind::U8, true),
+    spec("vpsrldq_256", X86IntrinsicKind::Avx2ShiftImm256, X86ImmKind::U8, true),
+
+    // AVX2 256-bit unary integer ops: (v256) -> v256.
+    spec("vpabsb_256", X86IntrinsicKind::Avx2Unary256, X86ImmKind::None, true),
+    spec("vpabsw_256", X86IntrinsicKind::Avx2Unary256, X86ImmKind::None, true),
+    spec("vpabsd_256", X86IntrinsicKind::Avx2Unary256, X86ImmKind::None, true),
+
+    // AVX2 256-bit unary immediate ops: (v256) -> v256.
+    spec("vpshufd_256", X86IntrinsicKind::Avx2UnaryImm256, X86ImmKind::U8, true),
+    spec("vpshufhw_256", X86IntrinsicKind::Avx2UnaryImm256, X86ImmKind::U8, true),
+    spec("vpshuflw_256", X86IntrinsicKind::Avx2UnaryImm256, X86ImmKind::U8, true),
+    spec("vpermq_256", X86IntrinsicKind::Avx2UnaryImm256, X86ImmKind::U8, true),
+
+    // AVX2 128-bit -> 256-bit broadcasts & sign/zero-extensions: (v128) -> v256.
+    spec("vpbroadcastb_256", X86IntrinsicKind::Avx2Widen128To256, X86ImmKind::None, true),
+    spec("vpbroadcastw_256", X86IntrinsicKind::Avx2Widen128To256, X86ImmKind::None, true),
+    spec("vpbroadcastd_256", X86IntrinsicKind::Avx2Widen128To256, X86ImmKind::None, true),
+    spec("vpbroadcastq_256", X86IntrinsicKind::Avx2Widen128To256, X86ImmKind::None, true),
+    spec("vpmovsxbw_256", X86IntrinsicKind::Avx2Widen128To256, X86ImmKind::None, true),
+    spec("vpmovsxbd_256", X86IntrinsicKind::Avx2Widen128To256, X86ImmKind::None, true),
+    spec("vpmovsxbq_256", X86IntrinsicKind::Avx2Widen128To256, X86ImmKind::None, true),
+    spec("vpmovsxwd_256", X86IntrinsicKind::Avx2Widen128To256, X86ImmKind::None, true),
+    spec("vpmovsxwq_256", X86IntrinsicKind::Avx2Widen128To256, X86ImmKind::None, true),
+    spec("vpmovsxdq_256", X86IntrinsicKind::Avx2Widen128To256, X86ImmKind::None, true),
+    spec("vpmovzxbw_256", X86IntrinsicKind::Avx2Widen128To256, X86ImmKind::None, true),
+    spec("vpmovzxbd_256", X86IntrinsicKind::Avx2Widen128To256, X86ImmKind::None, true),
+    spec("vpmovzxbq_256", X86IntrinsicKind::Avx2Widen128To256, X86ImmKind::None, true),
+    spec("vpmovzxwd_256", X86IntrinsicKind::Avx2Widen128To256, X86ImmKind::None, true),
+    spec("vpmovzxwq_256", X86IntrinsicKind::Avx2Widen128To256, X86ImmKind::None, true),
+    spec("vpmovzxdq_256", X86IntrinsicKind::Avx2Widen128To256, X86ImmKind::None, true),
+
+    // AVX2 128-bit lane insert into 256-bit vector: (v256, v128) -> v256.
+    spec("vinserti128_256", X86IntrinsicKind::Avx2Insert128, X86ImmKind::U8Below(2), true),
+
+    // AVX2 256-bit variable byte blend: (v256, v256, v256) -> v256.
+    spec("vpblendvb_256", X86IntrinsicKind::Avx2Blendv256, X86ImmKind::None, true),
+
+    // AVX 256-bit packed bit test: (v256, v256) -> i32.
+    spec("vptestz_256", X86IntrinsicKind::AvxPtest256, X86ImmKind::None, true),
+    spec("vptestc_256", X86IntrinsicKind::AvxPtest256, X86ImmKind::None, true),
+    spec("vptestnzc_256", X86IntrinsicKind::AvxPtest256, X86ImmKind::None, true),
+
+    // AVX2 128-bit variable per-lane shifts: (v128, v128) -> v128.
+    spec("vpsllvd_128", X86IntrinsicKind::Avx2Binary128, X86ImmKind::None, true),
+    spec("vpsllvq_128", X86IntrinsicKind::Avx2Binary128, X86ImmKind::None, true),
+    spec("vpsrlvd_128", X86IntrinsicKind::Avx2Binary128, X86ImmKind::None, true),
+    spec("vpsrlvq_128", X86IntrinsicKind::Avx2Binary128, X86ImmKind::None, true),
+    spec("vpsravd_128", X86IntrinsicKind::Avx2Binary128, X86ImmKind::None, true),
+
+    // FMA3 (`+fma`): scalar (f32/f64 x 3) -> f32/f64, 128-bit (v128 x 3) -> v128, 256-bit (v256 x 3) -> v256.
+    spec("vfmadd_ss", X86IntrinsicKind::Fma, X86ImmKind::None, true),
+    spec("vfmadd_sd", X86IntrinsicKind::Fma, X86ImmKind::None, true),
+    spec("vfmsub_ss", X86IntrinsicKind::Fma, X86ImmKind::None, true),
+    spec("vfmsub_sd", X86IntrinsicKind::Fma, X86ImmKind::None, true),
+    spec("vfnmadd_ss", X86IntrinsicKind::Fma, X86ImmKind::None, true),
+    spec("vfnmadd_sd", X86IntrinsicKind::Fma, X86ImmKind::None, true),
+    spec("vfnmsub_ss", X86IntrinsicKind::Fma, X86ImmKind::None, true),
+    spec("vfnmsub_sd", X86IntrinsicKind::Fma, X86ImmKind::None, true),
+    spec("vfmadd_ps_128", X86IntrinsicKind::Fma, X86ImmKind::None, true),
+    spec("vfmadd_pd_128", X86IntrinsicKind::Fma, X86ImmKind::None, true),
+    spec("vfmsub_ps_128", X86IntrinsicKind::Fma, X86ImmKind::None, true),
+    spec("vfmsub_pd_128", X86IntrinsicKind::Fma, X86ImmKind::None, true),
+    spec("vfnmadd_ps_128", X86IntrinsicKind::Fma, X86ImmKind::None, true),
+    spec("vfnmadd_pd_128", X86IntrinsicKind::Fma, X86ImmKind::None, true),
+    spec("vfnmsub_ps_128", X86IntrinsicKind::Fma, X86ImmKind::None, true),
+    spec("vfnmsub_pd_128", X86IntrinsicKind::Fma, X86ImmKind::None, true),
+    spec("vfmaddsub_ps_128", X86IntrinsicKind::Fma, X86ImmKind::None, true),
+    spec("vfmaddsub_pd_128", X86IntrinsicKind::Fma, X86ImmKind::None, true),
+    spec("vfmsubadd_ps_128", X86IntrinsicKind::Fma, X86ImmKind::None, true),
+    spec("vfmsubadd_pd_128", X86IntrinsicKind::Fma, X86ImmKind::None, true),
+    spec("vfmadd_ps_256", X86IntrinsicKind::Fma, X86ImmKind::None, true),
+    spec("vfmadd_pd_256", X86IntrinsicKind::Fma, X86ImmKind::None, true),
+    spec("vfmsub_ps_256", X86IntrinsicKind::Fma, X86ImmKind::None, true),
+    spec("vfmsub_pd_256", X86IntrinsicKind::Fma, X86ImmKind::None, true),
+    spec("vfnmadd_ps_256", X86IntrinsicKind::Fma, X86ImmKind::None, true),
+    spec("vfnmadd_pd_256", X86IntrinsicKind::Fma, X86ImmKind::None, true),
+    spec("vfnmsub_ps_256", X86IntrinsicKind::Fma, X86ImmKind::None, true),
+    spec("vfnmsub_pd_256", X86IntrinsicKind::Fma, X86ImmKind::None, true),
+    spec("vfmaddsub_ps_256", X86IntrinsicKind::Fma, X86ImmKind::None, true),
+    spec("vfmaddsub_pd_256", X86IntrinsicKind::Fma, X86ImmKind::None, true),
+    spec("vfmsubadd_ps_256", X86IntrinsicKind::Fma, X86ImmKind::None, true),
+    spec("vfmsubadd_pd_256", X86IntrinsicKind::Fma, X86ImmKind::None, true),
+
+    // AVX 256-bit float binary ops (`+avx`): (v256, v256) -> v256.
+    spec("minps_256", X86IntrinsicKind::AvxFloatBinary256, X86ImmKind::None, true),
+    spec("maxps_256", X86IntrinsicKind::AvxFloatBinary256, X86ImmKind::None, true),
+    spec("minpd_256", X86IntrinsicKind::AvxFloatBinary256, X86ImmKind::None, true),
+    spec("maxpd_256", X86IntrinsicKind::AvxFloatBinary256, X86ImmKind::None, true),
+    spec("haddps_256", X86IntrinsicKind::AvxFloatBinary256, X86ImmKind::None, true),
+    spec("haddpd_256", X86IntrinsicKind::AvxFloatBinary256, X86ImmKind::None, true),
+    spec("hsubps_256", X86IntrinsicKind::AvxFloatBinary256, X86ImmKind::None, true),
+    spec("hsubpd_256", X86IntrinsicKind::AvxFloatBinary256, X86ImmKind::None, true),
+    spec("addsubps_256", X86IntrinsicKind::AvxFloatBinary256, X86ImmKind::None, true),
+    spec("addsubpd_256", X86IntrinsicKind::AvxFloatBinary256, X86ImmKind::None, true),
+    spec("unpcklps_256", X86IntrinsicKind::AvxFloatBinary256, X86ImmKind::None, true),
+    spec("unpckhps_256", X86IntrinsicKind::AvxFloatBinary256, X86ImmKind::None, true),
+    spec("unpcklpd_256", X86IntrinsicKind::AvxFloatBinary256, X86ImmKind::None, true),
+    spec("unpckhpd_256", X86IntrinsicKind::AvxFloatBinary256, X86ImmKind::None, true),
+    spec("permilvar_ps_256", X86IntrinsicKind::AvxFloatBinary256, X86ImmKind::None, true),
+    spec("permilvar_pd_256", X86IntrinsicKind::AvxFloatBinary256, X86ImmKind::None, true),
+
+    // AVX 128-bit float binary ops (`+avx`): (v128, v128) -> v128.
+    spec("permilvar_ps_128", X86IntrinsicKind::AvxFloatBinary128, X86ImmKind::None, true),
+    spec("permilvar_pd_128", X86IntrinsicKind::AvxFloatBinary128, X86ImmKind::None, true),
+
+    // AVX 256-bit float binary immediate ops (`+avx`): (v256, v256) -> v256.
+    spec("cmpps_256", X86IntrinsicKind::AvxFloatBinaryImm256, X86ImmKind::U8Below(32), true),
+    spec("cmppd_256", X86IntrinsicKind::AvxFloatBinaryImm256, X86ImmKind::U8Below(32), true),
+    spec("dpps_256", X86IntrinsicKind::AvxFloatBinaryImm256, X86ImmKind::U8, true),
+    spec("blendps_256", X86IntrinsicKind::AvxFloatBinaryImm256, X86ImmKind::U8, true),
+    spec("blendpd_256", X86IntrinsicKind::AvxFloatBinaryImm256, X86ImmKind::U8, true),
+    spec("shufps_256", X86IntrinsicKind::AvxFloatBinaryImm256, X86ImmKind::U8, true),
+    spec("shufpd_256", X86IntrinsicKind::AvxFloatBinaryImm256, X86ImmKind::U8, true),
+    spec("perm2f128_256", X86IntrinsicKind::AvxFloatBinaryImm256, X86ImmKind::U8, true),
+
+    // AVX 128-bit float binary immediate ops (`+avx`, 0..32 predicates): (v128, v128) -> v128.
+    spec("vcmpps_128", X86IntrinsicKind::AvxFloatBinaryImm128, X86ImmKind::U8Below(32), true),
+    spec("vcmppd_128", X86IntrinsicKind::AvxFloatBinaryImm128, X86ImmKind::U8Below(32), true),
+    spec("vcmpss", X86IntrinsicKind::AvxFloatBinaryImm128, X86ImmKind::U8Below(32), true),
+    spec("vcmpsd", X86IntrinsicKind::AvxFloatBinaryImm128, X86ImmKind::U8Below(32), true),
+
+    // AVX 256-bit float unary ops (`+avx`): (v256) -> v256.
+    spec("rcpps_256", X86IntrinsicKind::AvxFloatUnary256, X86ImmKind::None, true),
+    spec("rsqrtps_256", X86IntrinsicKind::AvxFloatUnary256, X86ImmKind::None, true),
+    spec("movsldup_256", X86IntrinsicKind::AvxFloatUnary256, X86ImmKind::None, true),
+    spec("movshdup_256", X86IntrinsicKind::AvxFloatUnary256, X86ImmKind::None, true),
+    spec("movddup_256", X86IntrinsicKind::AvxFloatUnary256, X86ImmKind::None, true),
+    spec("cvtdq2ps_256", X86IntrinsicKind::AvxFloatUnary256, X86ImmKind::None, true),
+    spec("cvtps2dq_256", X86IntrinsicKind::AvxFloatUnary256, X86ImmKind::None, true),
+    spec("cvttps2dq_256", X86IntrinsicKind::AvxFloatUnary256, X86ImmKind::None, true),
+
+    // AVX 256-bit float unary immediate ops (`+avx`): (v256) -> v256.
+    spec("roundps_256", X86IntrinsicKind::AvxFloatUnaryImm256, X86ImmKind::U8, true),
+    spec("roundpd_256", X86IntrinsicKind::AvxFloatUnaryImm256, X86ImmKind::U8, true),
+    spec("permilps_256", X86IntrinsicKind::AvxFloatUnaryImm256, X86ImmKind::U8, true),
+    spec("permilpd_256", X86IntrinsicKind::AvxFloatUnaryImm256, X86ImmKind::U8, true),
+
+    // AVX 128-bit float unary immediate ops (`+avx`): (v128) -> v128.
+    spec("permilps_128", X86IntrinsicKind::AvxFloatUnaryImm128, X86ImmKind::U8, true),
+    spec("permilpd_128", X86IntrinsicKind::AvxFloatUnaryImm128, X86ImmKind::U8, true),
+
+    // AVX width-changing float conversions (`+avx`).
+    spec("cvtdq2pd_256", X86IntrinsicKind::AvxFloatConvert, X86ImmKind::None, true),
+    spec("cvtps2pd_256", X86IntrinsicKind::AvxFloatConvert, X86ImmKind::None, true),
+    spec("cvtpd2dq_256", X86IntrinsicKind::AvxFloatConvert, X86ImmKind::None, true),
+    spec("cvttpd2dq_256", X86IntrinsicKind::AvxFloatConvert, X86ImmKind::None, true),
+    spec("cvtpd2ps_256", X86IntrinsicKind::AvxFloatConvert, X86ImmKind::None, true),
+
+    // AVX variable float blends (`+avx`, `is4`): (v, v, mask) -> v.
+    spec("blendvps_128", X86IntrinsicKind::AvxBlendv, X86ImmKind::None, true),
+    spec("blendvpd_128", X86IntrinsicKind::AvxBlendv, X86ImmKind::None, true),
+    spec("blendvps_256", X86IntrinsicKind::AvxBlendv, X86ImmKind::None, true),
+    spec("blendvpd_256", X86IntrinsicKind::AvxBlendv, X86ImmKind::None, true),
+
+    // AVX sign-bit tests (`+avx`): (v, v) -> i32.
+    spec("vtestz_ps_128", X86IntrinsicKind::AvxVtest, X86ImmKind::None, true),
+    spec("vtestc_ps_128", X86IntrinsicKind::AvxVtest, X86ImmKind::None, true),
+    spec("vtestnzc_ps_128", X86IntrinsicKind::AvxVtest, X86ImmKind::None, true),
+    spec("vtestz_pd_128", X86IntrinsicKind::AvxVtest, X86ImmKind::None, true),
+    spec("vtestc_pd_128", X86IntrinsicKind::AvxVtest, X86ImmKind::None, true),
+    spec("vtestnzc_pd_128", X86IntrinsicKind::AvxVtest, X86ImmKind::None, true),
+    spec("vtestz_ps_256", X86IntrinsicKind::AvxVtest, X86ImmKind::None, true),
+    spec("vtestc_ps_256", X86IntrinsicKind::AvxVtest, X86ImmKind::None, true),
+    spec("vtestnzc_ps_256", X86IntrinsicKind::AvxVtest, X86ImmKind::None, true),
+    spec("vtestz_pd_256", X86IntrinsicKind::AvxVtest, X86ImmKind::None, true),
+    spec("vtestc_pd_256", X86IntrinsicKind::AvxVtest, X86ImmKind::None, true),
+    spec("vtestnzc_pd_256", X86IntrinsicKind::AvxVtest, X86ImmKind::None, true),
+
+    // AVX 256-bit float sign-bit mask extraction (`+avx`): (v256) -> i32.
+    spec("movmskps_256", X86IntrinsicKind::AvxMovmsk256, X86ImmKind::None, true),
+    spec("movmskpd_256", X86IntrinsicKind::AvxMovmsk256, X86ImmKind::None, true),
+
+    // AVX memory broadcasts (`+avx`, read memory -> not pure): (ptr) -> v128|v256.
+    spec("broadcastss_128", X86IntrinsicKind::AvxBroadcastMem, X86ImmKind::None, false),
+    spec("broadcastss_256", X86IntrinsicKind::AvxBroadcastMem, X86ImmKind::None, false),
+    spec("broadcastsd_256", X86IntrinsicKind::AvxBroadcastMem, X86ImmKind::None, false),
+    spec("broadcastf128_256", X86IntrinsicKind::AvxBroadcastMem, X86ImmKind::None, false),
+
+    // AVX masked float loads (`+avx`, read memory -> not pure): (ptr, mask) -> v128|v256.
+    spec("maskload_ps_128", X86IntrinsicKind::AvxMaskLoad, X86ImmKind::None, false),
+    spec("maskload_pd_128", X86IntrinsicKind::AvxMaskLoad, X86ImmKind::None, false),
+    spec("maskload_ps_256", X86IntrinsicKind::AvxMaskLoad, X86ImmKind::None, false),
+    spec("maskload_pd_256", X86IntrinsicKind::AvxMaskLoad, X86ImmKind::None, false),
+
+    // AVX masked float stores (`+avx`, write memory -> not pure): (ptr, mask, val) -> ().
+    spec("maskstore_ps_128", X86IntrinsicKind::AvxMaskStore, X86ImmKind::None, false),
+    spec("maskstore_pd_128", X86IntrinsicKind::AvxMaskStore, X86ImmKind::None, false),
+    spec("maskstore_ps_256", X86IntrinsicKind::AvxMaskStore, X86ImmKind::None, false),
+    spec("maskstore_pd_256", X86IntrinsicKind::AvxMaskStore, X86ImmKind::None, false),
+
+    // AVX-512 two-operand ops: (v, v) -> v at the width of the suffix.
+    evex("vpshufb_512", X86IntrinsicKind::EvexBinary, X86ImmKind::None, X86Req::BW),
+    evex("vpsadbw_512", X86IntrinsicKind::EvexBinary, X86ImmKind::None, X86Req::BW),
+    evex("vpmaddubsw_512", X86IntrinsicKind::EvexBinary, X86ImmKind::None, X86Req::BW),
+    evex("vpmaddwd_512", X86IntrinsicKind::EvexBinary, X86ImmKind::None, X86Req::BW),
+    evex("vpacksswb_512", X86IntrinsicKind::EvexBinary, X86ImmKind::None, X86Req::BW),
+    evex("vpackssdw_512", X86IntrinsicKind::EvexBinary, X86ImmKind::None, X86Req::BW),
+    evex("vpackuswb_512", X86IntrinsicKind::EvexBinary, X86ImmKind::None, X86Req::BW),
+    evex("vpackusdw_512", X86IntrinsicKind::EvexBinary, X86ImmKind::None, X86Req::BW),
+    evex("vpavgb_512", X86IntrinsicKind::EvexBinary, X86ImmKind::None, X86Req::BW),
+    evex("vpavgw_512", X86IntrinsicKind::EvexBinary, X86ImmKind::None, X86Req::BW),
+    evex("vpmulhw_512", X86IntrinsicKind::EvexBinary, X86ImmKind::None, X86Req::BW),
+    evex("vpmulhuw_512", X86IntrinsicKind::EvexBinary, X86ImmKind::None, X86Req::BW),
+    evex("vpmulhrsw_512", X86IntrinsicKind::EvexBinary, X86ImmKind::None, X86Req::BW),
+    evex("vpunpcklbw_512", X86IntrinsicKind::EvexBinary, X86ImmKind::None, X86Req::BW),
+    evex("vpunpcklwd_512", X86IntrinsicKind::EvexBinary, X86ImmKind::None, X86Req::BW),
+    evex("vpunpckhbw_512", X86IntrinsicKind::EvexBinary, X86ImmKind::None, X86Req::BW),
+    evex("vpunpckhwd_512", X86IntrinsicKind::EvexBinary, X86ImmKind::None, X86Req::BW),
+    evex("vpunpckldq_512", X86IntrinsicKind::EvexBinary, X86ImmKind::None, X86Req::F),
+    evex("vpunpcklqdq_512", X86IntrinsicKind::EvexBinary, X86ImmKind::None, X86Req::F),
+    evex("vpunpckhdq_512", X86IntrinsicKind::EvexBinary, X86ImmKind::None, X86Req::F),
+    evex("vpunpckhqdq_512", X86IntrinsicKind::EvexBinary, X86ImmKind::None, X86Req::F),
+    evex("vpsllvd_512", X86IntrinsicKind::EvexBinary, X86ImmKind::None, X86Req::F),
+    evex("vpsllvq_512", X86IntrinsicKind::EvexBinary, X86ImmKind::None, X86Req::F),
+    evex("vpsrlvd_512", X86IntrinsicKind::EvexBinary, X86ImmKind::None, X86Req::F),
+    evex("vpsrlvq_512", X86IntrinsicKind::EvexBinary, X86ImmKind::None, X86Req::F),
+    evex("vpsravd_512", X86IntrinsicKind::EvexBinary, X86ImmKind::None, X86Req::F),
+    evex("vpermvard_512", X86IntrinsicKind::EvexBinary, X86ImmKind::None, X86Req::F),
+    evex("vpermvarps_512", X86IntrinsicKind::EvexBinary, X86ImmKind::None, X86Req::F),
+    evex("vpermvarq_256", X86IntrinsicKind::EvexBinary, X86ImmKind::None, X86Req::F.with(X86Req::VL)),
+    evex("vpermvarq_512", X86IntrinsicKind::EvexBinary, X86ImmKind::None, X86Req::F),
+    evex("vpermvarpd_256", X86IntrinsicKind::EvexBinary, X86ImmKind::None, X86Req::F.with(X86Req::VL)),
+    evex("vpermvarpd_512", X86IntrinsicKind::EvexBinary, X86ImmKind::None, X86Req::F),
+    evex("vpermvarw_128", X86IntrinsicKind::EvexBinary, X86ImmKind::None, X86Req::BW.with(X86Req::VL)),
+    evex("vpermvarw_256", X86IntrinsicKind::EvexBinary, X86ImmKind::None, X86Req::BW.with(X86Req::VL)),
+    evex("vpermvarw_512", X86IntrinsicKind::EvexBinary, X86ImmKind::None, X86Req::BW),
+    evex("vpsravq_128", X86IntrinsicKind::EvexBinary, X86ImmKind::None, X86Req::F.with(X86Req::VL)),
+    evex("vpsravq_256", X86IntrinsicKind::EvexBinary, X86ImmKind::None, X86Req::F.with(X86Req::VL)),
+    evex("vpsravq_512", X86IntrinsicKind::EvexBinary, X86ImmKind::None, X86Req::F),
+    evex("vprolvd_128", X86IntrinsicKind::EvexBinary, X86ImmKind::None, X86Req::F.with(X86Req::VL)),
+    evex("vprolvd_256", X86IntrinsicKind::EvexBinary, X86ImmKind::None, X86Req::F.with(X86Req::VL)),
+    evex("vprolvd_512", X86IntrinsicKind::EvexBinary, X86ImmKind::None, X86Req::F),
+    evex("vprolvq_128", X86IntrinsicKind::EvexBinary, X86ImmKind::None, X86Req::F.with(X86Req::VL)),
+    evex("vprolvq_256", X86IntrinsicKind::EvexBinary, X86ImmKind::None, X86Req::F.with(X86Req::VL)),
+    evex("vprolvq_512", X86IntrinsicKind::EvexBinary, X86ImmKind::None, X86Req::F),
+    evex("vprorvd_128", X86IntrinsicKind::EvexBinary, X86ImmKind::None, X86Req::F.with(X86Req::VL)),
+    evex("vprorvd_256", X86IntrinsicKind::EvexBinary, X86ImmKind::None, X86Req::F.with(X86Req::VL)),
+    evex("vprorvd_512", X86IntrinsicKind::EvexBinary, X86ImmKind::None, X86Req::F),
+    evex("vprorvq_128", X86IntrinsicKind::EvexBinary, X86ImmKind::None, X86Req::F.with(X86Req::VL)),
+    evex("vprorvq_256", X86IntrinsicKind::EvexBinary, X86ImmKind::None, X86Req::F.with(X86Req::VL)),
+    evex("vprorvq_512", X86IntrinsicKind::EvexBinary, X86ImmKind::None, X86Req::F),
+    evex("vpsllvw_128", X86IntrinsicKind::EvexBinary, X86ImmKind::None, X86Req::BW.with(X86Req::VL)),
+    evex("vpsllvw_256", X86IntrinsicKind::EvexBinary, X86ImmKind::None, X86Req::BW.with(X86Req::VL)),
+    evex("vpsllvw_512", X86IntrinsicKind::EvexBinary, X86ImmKind::None, X86Req::BW),
+    evex("vpsrlvw_128", X86IntrinsicKind::EvexBinary, X86ImmKind::None, X86Req::BW.with(X86Req::VL)),
+    evex("vpsrlvw_256", X86IntrinsicKind::EvexBinary, X86ImmKind::None, X86Req::BW.with(X86Req::VL)),
+    evex("vpsrlvw_512", X86IntrinsicKind::EvexBinary, X86ImmKind::None, X86Req::BW),
+    evex("vpsravw_128", X86IntrinsicKind::EvexBinary, X86ImmKind::None, X86Req::BW.with(X86Req::VL)),
+    evex("vpsravw_256", X86IntrinsicKind::EvexBinary, X86ImmKind::None, X86Req::BW.with(X86Req::VL)),
+    evex("vpsravw_512", X86IntrinsicKind::EvexBinary, X86ImmKind::None, X86Req::BW),
+    // `vmaxp*`/`vminp*`: lane `i` is `a[i] > b[i] ? a[i] : b[i]` (`<` for
+    // min), so `b`'s where either is a NaN or both are zeros. Not commutative.
+    evex("vmaxps_512", X86IntrinsicKind::EvexBinary, X86ImmKind::None, X86Req::F),
+    evex("vmaxpd_512", X86IntrinsicKind::EvexBinary, X86ImmKind::None, X86Req::F),
+    evex("vminps_512", X86IntrinsicKind::EvexBinary, X86ImmKind::None, X86Req::F),
+    evex("vminpd_512", X86IntrinsicKind::EvexBinary, X86ImmKind::None, X86Req::F),
+    // `vpermilps`/`vpermilpd` with a variable control `(a, control)`, inside
+    // each 128-bit lane.
+    evex("vpermilvarps_512", X86IntrinsicKind::EvexBinary, X86ImmKind::None, X86Req::F),
+    evex("vpermilvarpd_512", X86IntrinsicKind::EvexBinary, X86ImmKind::None, X86Req::F),
+
+    // AVX-512 two-operand ops with an immediate byte: (v, v) -> v.
+    evex("vshufi32x4_512", X86IntrinsicKind::EvexBinaryImm, X86ImmKind::U8, X86Req::F),
+    evex("vshufi64x2_512", X86IntrinsicKind::EvexBinaryImm, X86ImmKind::U8, X86Req::F),
+    evex("vshufps_512", X86IntrinsicKind::EvexBinaryImm, X86ImmKind::U8, X86Req::F),
+    evex("vshufpd_512", X86IntrinsicKind::EvexBinaryImm, X86ImmKind::U8, X86Req::F),
+    evex("vpalignr_512", X86IntrinsicKind::EvexBinaryImm, X86ImmKind::U8, X86Req::BW),
+
+    // AVX-512 one-operand ops with an immediate byte: (v) -> v.
+    evex("vpshufd_512", X86IntrinsicKind::EvexUnaryImm, X86ImmKind::U8, X86Req::F),
+    evex("vpermqi_512", X86IntrinsicKind::EvexUnaryImm, X86ImmKind::U8, X86Req::F),
+    evex("vpermpdi_512", X86IntrinsicKind::EvexUnaryImm, X86ImmKind::U8, X86Req::F),
+    evex("vpshufhw_512", X86IntrinsicKind::EvexUnaryImm, X86ImmKind::U8, X86Req::BW),
+    evex("vpshuflw_512", X86IntrinsicKind::EvexUnaryImm, X86ImmKind::U8, X86Req::BW),
+    evex("vprold_128", X86IntrinsicKind::EvexUnaryImm, X86ImmKind::U8, X86Req::F.with(X86Req::VL)),
+    evex("vprold_256", X86IntrinsicKind::EvexUnaryImm, X86ImmKind::U8, X86Req::F.with(X86Req::VL)),
+    evex("vprold_512", X86IntrinsicKind::EvexUnaryImm, X86ImmKind::U8, X86Req::F),
+    evex("vprolq_128", X86IntrinsicKind::EvexUnaryImm, X86ImmKind::U8, X86Req::F.with(X86Req::VL)),
+    evex("vprolq_256", X86IntrinsicKind::EvexUnaryImm, X86ImmKind::U8, X86Req::F.with(X86Req::VL)),
+    evex("vprolq_512", X86IntrinsicKind::EvexUnaryImm, X86ImmKind::U8, X86Req::F),
+    evex("vprord_128", X86IntrinsicKind::EvexUnaryImm, X86ImmKind::U8, X86Req::F.with(X86Req::VL)),
+    evex("vprord_256", X86IntrinsicKind::EvexUnaryImm, X86ImmKind::U8, X86Req::F.with(X86Req::VL)),
+    evex("vprord_512", X86IntrinsicKind::EvexUnaryImm, X86ImmKind::U8, X86Req::F),
+    evex("vprorq_128", X86IntrinsicKind::EvexUnaryImm, X86ImmKind::U8, X86Req::F.with(X86Req::VL)),
+    evex("vprorq_256", X86IntrinsicKind::EvexUnaryImm, X86ImmKind::U8, X86Req::F.with(X86Req::VL)),
+    evex("vprorq_512", X86IntrinsicKind::EvexUnaryImm, X86ImmKind::U8, X86Req::F),
+
+    // AVX-512 128-bit block insert: (v512, v128) -> v512.
+    evex("vinserti32x4_512", X86IntrinsicKind::EvexInsert, X86ImmKind::U8Below(4), X86Req::F),
+
+    // AVX-512 three-operand permutes `vpermi2*`: (a, idx, b) -> v.
+    evex("vpermi2d_128", X86IntrinsicKind::EvexTernary, X86ImmKind::None, X86Req::F.with(X86Req::VL)),
+    evex("vpermi2d_256", X86IntrinsicKind::EvexTernary, X86ImmKind::None, X86Req::F.with(X86Req::VL)),
+    evex("vpermi2d_512", X86IntrinsicKind::EvexTernary, X86ImmKind::None, X86Req::F),
+    evex("vpermi2q_128", X86IntrinsicKind::EvexTernary, X86ImmKind::None, X86Req::F.with(X86Req::VL)),
+    evex("vpermi2q_256", X86IntrinsicKind::EvexTernary, X86ImmKind::None, X86Req::F.with(X86Req::VL)),
+    evex("vpermi2q_512", X86IntrinsicKind::EvexTernary, X86ImmKind::None, X86Req::F),
+    evex("vpermi2ps_128", X86IntrinsicKind::EvexTernary, X86ImmKind::None, X86Req::F.with(X86Req::VL)),
+    evex("vpermi2ps_256", X86IntrinsicKind::EvexTernary, X86ImmKind::None, X86Req::F.with(X86Req::VL)),
+    evex("vpermi2ps_512", X86IntrinsicKind::EvexTernary, X86ImmKind::None, X86Req::F),
+    evex("vpermi2pd_128", X86IntrinsicKind::EvexTernary, X86ImmKind::None, X86Req::F.with(X86Req::VL)),
+    evex("vpermi2pd_256", X86IntrinsicKind::EvexTernary, X86ImmKind::None, X86Req::F.with(X86Req::VL)),
+    evex("vpermi2pd_512", X86IntrinsicKind::EvexTernary, X86ImmKind::None, X86Req::F),
+    evex("vpermi2w_128", X86IntrinsicKind::EvexTernary, X86ImmKind::None, X86Req::BW.with(X86Req::VL)),
+    evex("vpermi2w_256", X86IntrinsicKind::EvexTernary, X86ImmKind::None, X86Req::BW.with(X86Req::VL)),
+    evex("vpermi2w_512", X86IntrinsicKind::EvexTernary, X86ImmKind::None, X86Req::BW),
+
+    // AVX-512 ternary logic: (v, v, v) -> v, the immediate is the truth table.
+    evex("vpternlogd_128", X86IntrinsicKind::EvexTernaryImm, X86ImmKind::U8, X86Req::F.with(X86Req::VL)),
+    evex("vpternlogd_256", X86IntrinsicKind::EvexTernaryImm, X86ImmKind::U8, X86Req::F.with(X86Req::VL)),
+    evex("vpternlogd_512", X86IntrinsicKind::EvexTernaryImm, X86ImmKind::U8, X86Req::F),
+    evex("vpternlogq_128", X86IntrinsicKind::EvexTernaryImm, X86ImmKind::U8, X86Req::F.with(X86Req::VL)),
+    evex("vpternlogq_256", X86IntrinsicKind::EvexTernaryImm, X86ImmKind::U8, X86Req::F.with(X86Req::VL)),
+    evex("vpternlogq_512", X86IntrinsicKind::EvexTernaryImm, X86ImmKind::U8, X86Req::F),
+
+    // AVX512-IFMA 52-bit multiply-adds: (acc, b, c) -> v.
+    evex("vpmadd52luq_128", X86IntrinsicKind::EvexMadd52, X86ImmKind::None, X86Req::IFMA.with(X86Req::VL)),
+    evex("vpmadd52luq_256", X86IntrinsicKind::EvexMadd52, X86ImmKind::None, X86Req::IFMA.with(X86Req::VL)),
+    evex("vpmadd52luq_512", X86IntrinsicKind::EvexMadd52, X86ImmKind::None, X86Req::IFMA),
+    evex("vpmadd52huq_128", X86IntrinsicKind::EvexMadd52, X86ImmKind::None, X86Req::IFMA.with(X86Req::VL)),
+    evex("vpmadd52huq_256", X86IntrinsicKind::EvexMadd52, X86ImmKind::None, X86Req::IFMA.with(X86Req::VL)),
+    evex("vpmadd52huq_512", X86IntrinsicKind::EvexMadd52, X86ImmKind::None, X86Req::IFMA),
+
+    // VPCLMULQDQ `EVEX.512` carry-less multiply of one qword per 128-bit lane: (v512, v512) -> v512.
+    evex("vpclmulqdq_512", X86IntrinsicKind::EvexBinaryImm, X86ImmKind::U8, X86Req::VPCLMULQDQ),
+
+    // AVX-512 shifts by the count in the low quadword of an xmm: (v, v128) -> v.
+    evex("vpsllw_512", X86IntrinsicKind::EvexShiftCount, X86ImmKind::None, X86Req::BW),
+    evex("vpsrlw_512", X86IntrinsicKind::EvexShiftCount, X86ImmKind::None, X86Req::BW),
+    evex("vpsraw_512", X86IntrinsicKind::EvexShiftCount, X86ImmKind::None, X86Req::BW),
+    evex("vpslld_512", X86IntrinsicKind::EvexShiftCount, X86ImmKind::None, X86Req::F),
+    evex("vpsllq_512", X86IntrinsicKind::EvexShiftCount, X86ImmKind::None, X86Req::F),
+    evex("vpsrld_512", X86IntrinsicKind::EvexShiftCount, X86ImmKind::None, X86Req::F),
+    evex("vpsrlq_512", X86IntrinsicKind::EvexShiftCount, X86ImmKind::None, X86Req::F),
+    evex("vpsrad_512", X86IntrinsicKind::EvexShiftCount, X86ImmKind::None, X86Req::F),
+    evex("vpsraq_128", X86IntrinsicKind::EvexShiftCount, X86ImmKind::None, X86Req::F.with(X86Req::VL)),
+    evex("vpsraq_256", X86IntrinsicKind::EvexShiftCount, X86ImmKind::None, X86Req::F.with(X86Req::VL)),
+    evex("vpsraq_512", X86IntrinsicKind::EvexShiftCount, X86ImmKind::None, X86Req::F),
+
+    // AVX-512 compares into an opmask, then a general register: (v, v) -> iN, the immediate is the predicate.
+    evex("vpcmpb_mask_128", X86IntrinsicKind::EvexCmpMask, X86ImmKind::U8Below(8), X86Req::BW.with(X86Req::VL)),
+    evex("vpcmpb_mask_256", X86IntrinsicKind::EvexCmpMask, X86ImmKind::U8Below(8), X86Req::BW.with(X86Req::VL)),
+    evex("vpcmpb_mask_512", X86IntrinsicKind::EvexCmpMask, X86ImmKind::U8Below(8), X86Req::BW),
+    evex("vpcmpub_mask_128", X86IntrinsicKind::EvexCmpMask, X86ImmKind::U8Below(8), X86Req::BW.with(X86Req::VL)),
+    evex("vpcmpub_mask_256", X86IntrinsicKind::EvexCmpMask, X86ImmKind::U8Below(8), X86Req::BW.with(X86Req::VL)),
+    evex("vpcmpub_mask_512", X86IntrinsicKind::EvexCmpMask, X86ImmKind::U8Below(8), X86Req::BW),
+    evex("vpcmpw_mask_128", X86IntrinsicKind::EvexCmpMask, X86ImmKind::U8Below(8), X86Req::BW.with(X86Req::VL)),
+    evex("vpcmpw_mask_256", X86IntrinsicKind::EvexCmpMask, X86ImmKind::U8Below(8), X86Req::BW.with(X86Req::VL)),
+    evex("vpcmpw_mask_512", X86IntrinsicKind::EvexCmpMask, X86ImmKind::U8Below(8), X86Req::BW),
+    evex("vpcmpuw_mask_128", X86IntrinsicKind::EvexCmpMask, X86ImmKind::U8Below(8), X86Req::BW.with(X86Req::VL)),
+    evex("vpcmpuw_mask_256", X86IntrinsicKind::EvexCmpMask, X86ImmKind::U8Below(8), X86Req::BW.with(X86Req::VL)),
+    evex("vpcmpuw_mask_512", X86IntrinsicKind::EvexCmpMask, X86ImmKind::U8Below(8), X86Req::BW),
+    evex("vpcmpd_mask_128", X86IntrinsicKind::EvexCmpMask, X86ImmKind::U8Below(8), X86Req::F.with(X86Req::VL)),
+    evex("vpcmpd_mask_256", X86IntrinsicKind::EvexCmpMask, X86ImmKind::U8Below(8), X86Req::F.with(X86Req::VL)),
+    evex("vpcmpd_mask_512", X86IntrinsicKind::EvexCmpMask, X86ImmKind::U8Below(8), X86Req::F),
+    evex("vpcmpud_mask_128", X86IntrinsicKind::EvexCmpMask, X86ImmKind::U8Below(8), X86Req::F.with(X86Req::VL)),
+    evex("vpcmpud_mask_256", X86IntrinsicKind::EvexCmpMask, X86ImmKind::U8Below(8), X86Req::F.with(X86Req::VL)),
+    evex("vpcmpud_mask_512", X86IntrinsicKind::EvexCmpMask, X86ImmKind::U8Below(8), X86Req::F),
+    evex("vpcmpq_mask_128", X86IntrinsicKind::EvexCmpMask, X86ImmKind::U8Below(8), X86Req::F.with(X86Req::VL)),
+    evex("vpcmpq_mask_256", X86IntrinsicKind::EvexCmpMask, X86ImmKind::U8Below(8), X86Req::F.with(X86Req::VL)),
+    evex("vpcmpq_mask_512", X86IntrinsicKind::EvexCmpMask, X86ImmKind::U8Below(8), X86Req::F),
+    evex("vpcmpuq_mask_128", X86IntrinsicKind::EvexCmpMask, X86ImmKind::U8Below(8), X86Req::F.with(X86Req::VL)),
+    evex("vpcmpuq_mask_256", X86IntrinsicKind::EvexCmpMask, X86ImmKind::U8Below(8), X86Req::F.with(X86Req::VL)),
+    evex("vpcmpuq_mask_512", X86IntrinsicKind::EvexCmpMask, X86ImmKind::U8Below(8), X86Req::F),
+    evex("vcmpps_mask_128", X86IntrinsicKind::EvexCmpMask, X86ImmKind::U8Below(32), X86Req::F.with(X86Req::VL)),
+    evex("vcmpps_mask_256", X86IntrinsicKind::EvexCmpMask, X86ImmKind::U8Below(32), X86Req::F.with(X86Req::VL)),
+    evex("vcmpps_mask_512", X86IntrinsicKind::EvexCmpMask, X86ImmKind::U8Below(32), X86Req::F),
+    evex("vcmppd_mask_128", X86IntrinsicKind::EvexCmpMask, X86ImmKind::U8Below(32), X86Req::F.with(X86Req::VL)),
+    evex("vcmppd_mask_256", X86IntrinsicKind::EvexCmpMask, X86ImmKind::U8Below(32), X86Req::F.with(X86Req::VL)),
+    evex("vcmppd_mask_512", X86IntrinsicKind::EvexCmpMask, X86ImmKind::U8Below(32), X86Req::F),
+
+    // AVX-512 blends by an integer mask: (mask, a, b) -> v, lane i is b where bit i is set.
+    evex("vpblendmb_128", X86IntrinsicKind::EvexBlendMask, X86ImmKind::None, X86Req::BW.with(X86Req::VL)),
+    evex("vpblendmb_256", X86IntrinsicKind::EvexBlendMask, X86ImmKind::None, X86Req::BW.with(X86Req::VL)),
+    evex("vpblendmb_512", X86IntrinsicKind::EvexBlendMask, X86ImmKind::None, X86Req::BW),
+    evex("vpblendmw_128", X86IntrinsicKind::EvexBlendMask, X86ImmKind::None, X86Req::BW.with(X86Req::VL)),
+    evex("vpblendmw_256", X86IntrinsicKind::EvexBlendMask, X86ImmKind::None, X86Req::BW.with(X86Req::VL)),
+    evex("vpblendmw_512", X86IntrinsicKind::EvexBlendMask, X86ImmKind::None, X86Req::BW),
+    evex("vpblendmd_128", X86IntrinsicKind::EvexBlendMask, X86ImmKind::None, X86Req::F.with(X86Req::VL)),
+    evex("vpblendmd_256", X86IntrinsicKind::EvexBlendMask, X86ImmKind::None, X86Req::F.with(X86Req::VL)),
+    evex("vpblendmd_512", X86IntrinsicKind::EvexBlendMask, X86ImmKind::None, X86Req::F),
+    evex("vpblendmq_128", X86IntrinsicKind::EvexBlendMask, X86ImmKind::None, X86Req::F.with(X86Req::VL)),
+    evex("vpblendmq_256", X86IntrinsicKind::EvexBlendMask, X86ImmKind::None, X86Req::F.with(X86Req::VL)),
+    evex("vpblendmq_512", X86IntrinsicKind::EvexBlendMask, X86ImmKind::None, X86Req::F),
+
+    // AVX-512 compress and expand under an integer mask: (a, src, mask) -> v.
+    evex("vpcompressd_128", X86IntrinsicKind::EvexCompress, X86ImmKind::None, X86Req::F.with(X86Req::VL)),
+    evex("vpcompressd_256", X86IntrinsicKind::EvexCompress, X86ImmKind::None, X86Req::F.with(X86Req::VL)),
+    evex("vpcompressd_512", X86IntrinsicKind::EvexCompress, X86ImmKind::None, X86Req::F),
+    evex("vpcompressq_128", X86IntrinsicKind::EvexCompress, X86ImmKind::None, X86Req::F.with(X86Req::VL)),
+    evex("vpcompressq_256", X86IntrinsicKind::EvexCompress, X86ImmKind::None, X86Req::F.with(X86Req::VL)),
+    evex("vpcompressq_512", X86IntrinsicKind::EvexCompress, X86ImmKind::None, X86Req::F),
+    evex("vcompressps_128", X86IntrinsicKind::EvexCompress, X86ImmKind::None, X86Req::F.with(X86Req::VL)),
+    evex("vcompressps_256", X86IntrinsicKind::EvexCompress, X86ImmKind::None, X86Req::F.with(X86Req::VL)),
+    evex("vcompressps_512", X86IntrinsicKind::EvexCompress, X86ImmKind::None, X86Req::F),
+    evex("vcompresspd_128", X86IntrinsicKind::EvexCompress, X86ImmKind::None, X86Req::F.with(X86Req::VL)),
+    evex("vcompresspd_256", X86IntrinsicKind::EvexCompress, X86ImmKind::None, X86Req::F.with(X86Req::VL)),
+    evex("vcompresspd_512", X86IntrinsicKind::EvexCompress, X86ImmKind::None, X86Req::F),
+    evex("vpexpandd_128", X86IntrinsicKind::EvexExpand, X86ImmKind::None, X86Req::F.with(X86Req::VL)),
+    evex("vpexpandd_256", X86IntrinsicKind::EvexExpand, X86ImmKind::None, X86Req::F.with(X86Req::VL)),
+    evex("vpexpandd_512", X86IntrinsicKind::EvexExpand, X86ImmKind::None, X86Req::F),
+    evex("vpexpandq_128", X86IntrinsicKind::EvexExpand, X86ImmKind::None, X86Req::F.with(X86Req::VL)),
+    evex("vpexpandq_256", X86IntrinsicKind::EvexExpand, X86ImmKind::None, X86Req::F.with(X86Req::VL)),
+    evex("vpexpandq_512", X86IntrinsicKind::EvexExpand, X86ImmKind::None, X86Req::F),
+    evex("vexpandps_128", X86IntrinsicKind::EvexExpand, X86ImmKind::None, X86Req::F.with(X86Req::VL)),
+    evex("vexpandps_256", X86IntrinsicKind::EvexExpand, X86ImmKind::None, X86Req::F.with(X86Req::VL)),
+    evex("vexpandps_512", X86IntrinsicKind::EvexExpand, X86ImmKind::None, X86Req::F),
+    evex("vexpandpd_128", X86IntrinsicKind::EvexExpand, X86ImmKind::None, X86Req::F.with(X86Req::VL)),
+    evex("vexpandpd_256", X86IntrinsicKind::EvexExpand, X86ImmKind::None, X86Req::F.with(X86Req::VL)),
+    evex("vexpandpd_512", X86IntrinsicKind::EvexExpand, X86ImmKind::None, X86Req::F),
+
+    // AVX-512 14-bit reciprocal and reciprocal square root estimates under an integer mask: (a, src, mask) -> v.
+    evex("vrcp14ps_128", X86IntrinsicKind::EvexUnaryMask, X86ImmKind::None, X86Req::F.with(X86Req::VL)),
+    evex("vrcp14ps_256", X86IntrinsicKind::EvexUnaryMask, X86ImmKind::None, X86Req::F.with(X86Req::VL)),
+    evex("vrcp14ps_512", X86IntrinsicKind::EvexUnaryMask, X86ImmKind::None, X86Req::F),
+    evex("vrcp14pd_128", X86IntrinsicKind::EvexUnaryMask, X86ImmKind::None, X86Req::F.with(X86Req::VL)),
+    evex("vrcp14pd_256", X86IntrinsicKind::EvexUnaryMask, X86ImmKind::None, X86Req::F.with(X86Req::VL)),
+    evex("vrcp14pd_512", X86IntrinsicKind::EvexUnaryMask, X86ImmKind::None, X86Req::F),
+    evex("vrsqrt14ps_128", X86IntrinsicKind::EvexUnaryMask, X86ImmKind::None, X86Req::F.with(X86Req::VL)),
+    evex("vrsqrt14ps_256", X86IntrinsicKind::EvexUnaryMask, X86ImmKind::None, X86Req::F.with(X86Req::VL)),
+    evex("vrsqrt14ps_512", X86IntrinsicKind::EvexUnaryMask, X86ImmKind::None, X86Req::F),
+    evex("vrsqrt14pd_128", X86IntrinsicKind::EvexUnaryMask, X86ImmKind::None, X86Req::F.with(X86Req::VL)),
+    evex("vrsqrt14pd_256", X86IntrinsicKind::EvexUnaryMask, X86ImmKind::None, X86Req::F.with(X86Req::VL)),
+    evex("vrsqrt14pd_512", X86IntrinsicKind::EvexUnaryMask, X86ImmKind::None, X86Req::F),
+
+    // AVX-512 narrowing moves (truncating, signed and unsigned saturating) under an integer mask: (a, src, mask) -> v128|v256.
+    evex("vpmovqb_128", X86IntrinsicKind::EvexNarrow, X86ImmKind::None, X86Req::F.with(X86Req::VL)),
+    evex("vpmovqb_256", X86IntrinsicKind::EvexNarrow, X86ImmKind::None, X86Req::F.with(X86Req::VL)),
+    evex("vpmovqb_512", X86IntrinsicKind::EvexNarrow, X86ImmKind::None, X86Req::F),
+    evex("vpmovqw_128", X86IntrinsicKind::EvexNarrow, X86ImmKind::None, X86Req::F.with(X86Req::VL)),
+    evex("vpmovqw_256", X86IntrinsicKind::EvexNarrow, X86ImmKind::None, X86Req::F.with(X86Req::VL)),
+    evex("vpmovqw_512", X86IntrinsicKind::EvexNarrow, X86ImmKind::None, X86Req::F),
+    evex("vpmovqd_128", X86IntrinsicKind::EvexNarrow, X86ImmKind::None, X86Req::F.with(X86Req::VL)),
+    evex("vpmovqd_256", X86IntrinsicKind::EvexNarrow, X86ImmKind::None, X86Req::F.with(X86Req::VL)),
+    evex("vpmovqd_512", X86IntrinsicKind::EvexNarrow, X86ImmKind::None, X86Req::F),
+    evex("vpmovdb_128", X86IntrinsicKind::EvexNarrow, X86ImmKind::None, X86Req::F.with(X86Req::VL)),
+    evex("vpmovdb_256", X86IntrinsicKind::EvexNarrow, X86ImmKind::None, X86Req::F.with(X86Req::VL)),
+    evex("vpmovdb_512", X86IntrinsicKind::EvexNarrow, X86ImmKind::None, X86Req::F),
+    evex("vpmovdw_128", X86IntrinsicKind::EvexNarrow, X86ImmKind::None, X86Req::F.with(X86Req::VL)),
+    evex("vpmovdw_256", X86IntrinsicKind::EvexNarrow, X86ImmKind::None, X86Req::F.with(X86Req::VL)),
+    evex("vpmovdw_512", X86IntrinsicKind::EvexNarrow, X86ImmKind::None, X86Req::F),
+    evex("vpmovwb_128", X86IntrinsicKind::EvexNarrow, X86ImmKind::None, X86Req::BW.with(X86Req::VL)),
+    evex("vpmovwb_256", X86IntrinsicKind::EvexNarrow, X86ImmKind::None, X86Req::BW.with(X86Req::VL)),
+    evex("vpmovwb_512", X86IntrinsicKind::EvexNarrow, X86ImmKind::None, X86Req::BW),
+    evex("vpmovsqb_128", X86IntrinsicKind::EvexNarrow, X86ImmKind::None, X86Req::F.with(X86Req::VL)),
+    evex("vpmovsqb_256", X86IntrinsicKind::EvexNarrow, X86ImmKind::None, X86Req::F.with(X86Req::VL)),
+    evex("vpmovsqb_512", X86IntrinsicKind::EvexNarrow, X86ImmKind::None, X86Req::F),
+    evex("vpmovsqw_128", X86IntrinsicKind::EvexNarrow, X86ImmKind::None, X86Req::F.with(X86Req::VL)),
+    evex("vpmovsqw_256", X86IntrinsicKind::EvexNarrow, X86ImmKind::None, X86Req::F.with(X86Req::VL)),
+    evex("vpmovsqw_512", X86IntrinsicKind::EvexNarrow, X86ImmKind::None, X86Req::F),
+    evex("vpmovsqd_128", X86IntrinsicKind::EvexNarrow, X86ImmKind::None, X86Req::F.with(X86Req::VL)),
+    evex("vpmovsqd_256", X86IntrinsicKind::EvexNarrow, X86ImmKind::None, X86Req::F.with(X86Req::VL)),
+    evex("vpmovsqd_512", X86IntrinsicKind::EvexNarrow, X86ImmKind::None, X86Req::F),
+    evex("vpmovsdb_128", X86IntrinsicKind::EvexNarrow, X86ImmKind::None, X86Req::F.with(X86Req::VL)),
+    evex("vpmovsdb_256", X86IntrinsicKind::EvexNarrow, X86ImmKind::None, X86Req::F.with(X86Req::VL)),
+    evex("vpmovsdb_512", X86IntrinsicKind::EvexNarrow, X86ImmKind::None, X86Req::F),
+    evex("vpmovsdw_128", X86IntrinsicKind::EvexNarrow, X86ImmKind::None, X86Req::F.with(X86Req::VL)),
+    evex("vpmovsdw_256", X86IntrinsicKind::EvexNarrow, X86ImmKind::None, X86Req::F.with(X86Req::VL)),
+    evex("vpmovsdw_512", X86IntrinsicKind::EvexNarrow, X86ImmKind::None, X86Req::F),
+    evex("vpmovswb_128", X86IntrinsicKind::EvexNarrow, X86ImmKind::None, X86Req::BW.with(X86Req::VL)),
+    evex("vpmovswb_256", X86IntrinsicKind::EvexNarrow, X86ImmKind::None, X86Req::BW.with(X86Req::VL)),
+    evex("vpmovswb_512", X86IntrinsicKind::EvexNarrow, X86ImmKind::None, X86Req::BW),
+    evex("vpmovusqb_128", X86IntrinsicKind::EvexNarrow, X86ImmKind::None, X86Req::F.with(X86Req::VL)),
+    evex("vpmovusqb_256", X86IntrinsicKind::EvexNarrow, X86ImmKind::None, X86Req::F.with(X86Req::VL)),
+    evex("vpmovusqb_512", X86IntrinsicKind::EvexNarrow, X86ImmKind::None, X86Req::F),
+    evex("vpmovusqw_128", X86IntrinsicKind::EvexNarrow, X86ImmKind::None, X86Req::F.with(X86Req::VL)),
+    evex("vpmovusqw_256", X86IntrinsicKind::EvexNarrow, X86ImmKind::None, X86Req::F.with(X86Req::VL)),
+    evex("vpmovusqw_512", X86IntrinsicKind::EvexNarrow, X86ImmKind::None, X86Req::F),
+    evex("vpmovusqd_128", X86IntrinsicKind::EvexNarrow, X86ImmKind::None, X86Req::F.with(X86Req::VL)),
+    evex("vpmovusqd_256", X86IntrinsicKind::EvexNarrow, X86ImmKind::None, X86Req::F.with(X86Req::VL)),
+    evex("vpmovusqd_512", X86IntrinsicKind::EvexNarrow, X86ImmKind::None, X86Req::F),
+    evex("vpmovusdb_128", X86IntrinsicKind::EvexNarrow, X86ImmKind::None, X86Req::F.with(X86Req::VL)),
+    evex("vpmovusdb_256", X86IntrinsicKind::EvexNarrow, X86ImmKind::None, X86Req::F.with(X86Req::VL)),
+    evex("vpmovusdb_512", X86IntrinsicKind::EvexNarrow, X86ImmKind::None, X86Req::F),
+    evex("vpmovusdw_128", X86IntrinsicKind::EvexNarrow, X86ImmKind::None, X86Req::F.with(X86Req::VL)),
+    evex("vpmovusdw_256", X86IntrinsicKind::EvexNarrow, X86ImmKind::None, X86Req::F.with(X86Req::VL)),
+    evex("vpmovusdw_512", X86IntrinsicKind::EvexNarrow, X86ImmKind::None, X86Req::F),
+    evex("vpmovuswb_128", X86IntrinsicKind::EvexNarrow, X86ImmKind::None, X86Req::BW.with(X86Req::VL)),
+    evex("vpmovuswb_256", X86IntrinsicKind::EvexNarrow, X86ImmKind::None, X86Req::BW.with(X86Req::VL)),
+    evex("vpmovuswb_512", X86IntrinsicKind::EvexNarrow, X86ImmKind::None, X86Req::BW),
+
+    // AVX-512 masked loads (fault-suppressing, read memory, not pure): (ptr, mask, src) -> v.
+    evex_mem("maskload_epi8_128", X86IntrinsicKind::EvexMaskLoad, X86ImmKind::None, X86Req::BW.with(X86Req::VL)),
+    evex_mem("maskload_epi8_256", X86IntrinsicKind::EvexMaskLoad, X86ImmKind::None, X86Req::BW.with(X86Req::VL)),
+    evex_mem("maskload_epi8_512", X86IntrinsicKind::EvexMaskLoad, X86ImmKind::None, X86Req::BW),
+    evex_mem("maskload_epi16_128", X86IntrinsicKind::EvexMaskLoad, X86ImmKind::None, X86Req::BW.with(X86Req::VL)),
+    evex_mem("maskload_epi16_256", X86IntrinsicKind::EvexMaskLoad, X86ImmKind::None, X86Req::BW.with(X86Req::VL)),
+    evex_mem("maskload_epi16_512", X86IntrinsicKind::EvexMaskLoad, X86ImmKind::None, X86Req::BW),
+    evex_mem("maskload_epi32_128", X86IntrinsicKind::EvexMaskLoad, X86ImmKind::None, X86Req::F.with(X86Req::VL)),
+    evex_mem("maskload_epi32_256", X86IntrinsicKind::EvexMaskLoad, X86ImmKind::None, X86Req::F.with(X86Req::VL)),
+    evex_mem("maskload_epi32_512", X86IntrinsicKind::EvexMaskLoad, X86ImmKind::None, X86Req::F),
+    evex_mem("maskload_epi64_128", X86IntrinsicKind::EvexMaskLoad, X86ImmKind::None, X86Req::F.with(X86Req::VL)),
+    evex_mem("maskload_epi64_256", X86IntrinsicKind::EvexMaskLoad, X86ImmKind::None, X86Req::F.with(X86Req::VL)),
+    evex_mem("maskload_epi64_512", X86IntrinsicKind::EvexMaskLoad, X86ImmKind::None, X86Req::F),
+
+    // AVX-512 masked stores (fault-suppressing, write memory, not pure): (ptr, mask, v) -> ().
+    evex_mem("maskstore_epi8_128", X86IntrinsicKind::EvexMaskStore, X86ImmKind::None, X86Req::BW.with(X86Req::VL)),
+    evex_mem("maskstore_epi8_256", X86IntrinsicKind::EvexMaskStore, X86ImmKind::None, X86Req::BW.with(X86Req::VL)),
+    evex_mem("maskstore_epi8_512", X86IntrinsicKind::EvexMaskStore, X86ImmKind::None, X86Req::BW),
+    evex_mem("maskstore_epi16_128", X86IntrinsicKind::EvexMaskStore, X86ImmKind::None, X86Req::BW.with(X86Req::VL)),
+    evex_mem("maskstore_epi16_256", X86IntrinsicKind::EvexMaskStore, X86ImmKind::None, X86Req::BW.with(X86Req::VL)),
+    evex_mem("maskstore_epi16_512", X86IntrinsicKind::EvexMaskStore, X86ImmKind::None, X86Req::BW),
+    evex_mem("maskstore_epi32_128", X86IntrinsicKind::EvexMaskStore, X86ImmKind::None, X86Req::F.with(X86Req::VL)),
+    evex_mem("maskstore_epi32_256", X86IntrinsicKind::EvexMaskStore, X86ImmKind::None, X86Req::F.with(X86Req::VL)),
+    evex_mem("maskstore_epi32_512", X86IntrinsicKind::EvexMaskStore, X86ImmKind::None, X86Req::F),
+    evex_mem("maskstore_epi64_128", X86IntrinsicKind::EvexMaskStore, X86ImmKind::None, X86Req::F.with(X86Req::VL)),
+    evex_mem("maskstore_epi64_256", X86IntrinsicKind::EvexMaskStore, X86ImmKind::None, X86Req::F.with(X86Req::VL)),
+    evex_mem("maskstore_epi64_512", X86IntrinsicKind::EvexMaskStore, X86ImmKind::None, X86Req::F),
+
 ];
 
 /// Resolves a `__forge_x86_*` symbol name against [`X86_INTRINSICS`].
@@ -260,6 +1019,64 @@ mod tests {
                 let invalid = format!("{X86_INTRINSIC_PREFIX}{}_{max}", entry.name);
                 assert!(lookup_x86_intrinsic(&invalid).is_none(), "`{invalid}` should be rejected");
             }
+        }
+    }
+
+    #[test]
+    fn evex_entries_name_their_width_and_features() {
+        let evex_kinds = [
+            X86IntrinsicKind::EvexBinary,
+            X86IntrinsicKind::EvexBinaryImm,
+            X86IntrinsicKind::EvexUnaryImm,
+            X86IntrinsicKind::EvexInsert,
+            X86IntrinsicKind::EvexTernary,
+            X86IntrinsicKind::EvexTernaryImm,
+            X86IntrinsicKind::EvexMadd52,
+            X86IntrinsicKind::EvexShiftCount,
+            X86IntrinsicKind::EvexCmpMask,
+            X86IntrinsicKind::EvexBlendMask,
+            X86IntrinsicKind::EvexCompress,
+            X86IntrinsicKind::EvexExpand,
+            X86IntrinsicKind::EvexNarrow,
+            X86IntrinsicKind::EvexUnaryMask,
+            X86IntrinsicKind::EvexMaskLoad,
+            X86IntrinsicKind::EvexMaskStore,
+        ];
+        let mut count = 0;
+        for entry in X86_INTRINSICS {
+            let is_evex = evex_kinds.contains(&entry.kind);
+            assert_eq!(is_evex, entry.req != X86Req::NONE, "`{}`: an AVX-512 kind and its features go together", entry.name);
+            if !is_evex {
+                assert_eq!(entry.evex_bits(), None);
+                continue;
+            }
+            count += 1;
+            let bits = entry.evex_bits().unwrap_or_else(|| panic!("`{}` has no width suffix", entry.name));
+            assert!(entry.req.avx512f(), "`{}` needs AVX512F", entry.name);
+            // Below 512 bits an EVEX instruction needs AVX512VL; at 512 it must not ask for it.
+            assert_eq!(entry.req.avx512vl(), bits < 512, "`{}`", entry.name);
+            let memory = matches!(entry.kind, X86IntrinsicKind::EvexMaskLoad | X86IntrinsicKind::EvexMaskStore);
+            assert_eq!(entry.pure, !memory, "`{}`: register forms are pure, memory forms are not", entry.name);
+        }
+        assert!(count > 200, "{count} AVX-512 entries");
+        assert!(X86Req::BW.contains(X86Req::F) && X86Req::DQ.contains(X86Req::F));
+        assert!(!X86Req::F.contains(X86Req::BW) && X86Req::BW.with(X86Req::VL).avx512vl());
+        let (spec, imm) = lookup_x86_intrinsic("__forge_x86_vpcmpub_mask_512_6").unwrap();
+        assert_eq!((spec.kind, imm), (X86IntrinsicKind::EvexCmpMask, Some(6)));
+        assert!(lookup_x86_intrinsic("__forge_x86_vpcmpub_mask_512_8").is_none(), "integer predicates are 0..8");
+        assert!(lookup_x86_intrinsic("__forge_x86_vinserti32x4_512_4").is_none());
+        assert!(!is_pure_x86_intrinsic("__forge_x86_maskload_epi32_512"));
+        assert!(is_pure_x86_intrinsic("__forge_x86_vpternlogq_512_150"));
+        assert!(X86Req::IFMA.avx512f() && X86Req::IFMA.avx512ifma() && !X86Req::IFMA.vpclmulqdq());
+        assert!(X86Req::VPCLMULQDQ.avx512f() && X86Req::VPCLMULQDQ.vpclmulqdq() && !X86Req::VPCLMULQDQ.avx512vl());
+        for (sym, req) in [
+            ("__forge_x86_vpmadd52luq_256", X86Req::IFMA.with(X86Req::VL)),
+            ("__forge_x86_vpmadd52huq_512", X86Req::IFMA),
+            ("__forge_x86_vpclmulqdq_512_17", X86Req::VPCLMULQDQ),
+        ] {
+            let (spec, _) = lookup_x86_intrinsic(sym).unwrap();
+            assert_eq!(spec.req, req, "`{sym}`");
+            assert!(spec.pure, "`{sym}`");
         }
     }
 

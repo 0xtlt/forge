@@ -1826,9 +1826,23 @@ mod tests {
         }
         // Events from before the watch can still arrive.
         while watcher.notifier.wait(Duration::from_millis(300)) {}
+        // The system reports a change when it gets to it. While its daemon is
+        // busy (the other tests writing files are enough), FSEvents reports
+        // one late or not at all, and no flag says which. `watch` scans on a
+        // timer for that; here the file is written until a change is
+        // reported, more often than the wait for a silence below, so that
+        // no report of one file is left for the next.
+        let deadline = Instant::now() + Duration::from_secs(300);
         let woken_by = |watcher: &mut Watcher, file: &str| {
-            write(d, file, "more text");
-            let woken = watcher.notifier.wait(Duration::from_secs(20));
+            let woken = loop {
+                write(d, file, "more text");
+                if watcher.notifier.wait(Duration::from_millis(200)) {
+                    break true;
+                }
+                if Instant::now() >= deadline {
+                    break false;
+                }
+            };
             let changed = if woken { next_change(watcher, &opts) } else { Vec::new() };
             while watcher.notifier.wait(Duration::from_millis(300)) {}
             (woken, names(d, &changed))

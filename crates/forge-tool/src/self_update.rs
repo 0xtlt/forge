@@ -19,6 +19,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use crate::file_lock::LockedFile;
 use crate::front::PLUGIN;
 use crate::install::Json;
 use crate::{private_tmp, sha256, store};
@@ -534,8 +535,7 @@ fn replace_files_atomically(home: &Path, swaps: &[(Option<PathBuf>, PathBuf)]) -
         #[cfg(unix)]
         std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, libc::O_NOFOLLOW);
         let file = options.open(&path).map_err(|e| io(&path, e))?;
-        file.lock().map_err(|e| io(&path, e))?;
-        file
+        LockedFile::exclusive(file).map_err(|e| io(&path, e))?
     };
     #[cfg(windows)]
     remove_old_backups(home);
@@ -851,6 +851,9 @@ mod tests {
         let root = store::test_dir("self-update-lock");
         let (stage, dest) = (root.join("stage"), root.join("dest"));
         fs::create_dir_all(&stage).unwrap();
+        // PrivateDir rejects a group-writable staging parent, whatever the umask.
+        #[cfg(unix)]
+        fs::set_permissions(&stage, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
         fs::create_dir_all(&dest).unwrap();
         let file = dest.join("forge");
         fs::write(&file, "old").unwrap();

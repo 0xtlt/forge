@@ -31,8 +31,10 @@ struct Cx<'a> {
     f: &'a mut Function,
     out: &'a mut Vec<Inst>,
     decls: &'a ModuleDecls,
-    /// `memcmp` calls whose result is only compared with zero.
+    /// `memcmp` calls whose result is only compared with zero for (in)equality.
     memcmp_eq: &'a [Inst],
+    /// `memcmp` calls whose result is only compared with zero (any order).
+    memcmp_sign: &'a [Inst],
     uses: &'a mut [u32],
 }
 
@@ -98,7 +100,9 @@ fn replace_uses(f: &mut Function, uses: &mut [u32], from: Value, to: Value) {
 }
 
 pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
-    combine_inner(f, cx.decls, true)
+    // First, so that the folds below see the value behind a redundant mask.
+    let stripped = crate::boolmask::strip(f);
+    combine_inner(f, cx.decls, true) | stripped
 }
 
 #[derive(Default)]
@@ -106,6 +110,7 @@ struct CombineScratch {
     out: Vec<Inst>,
     uses: Vec<u32>,
     memcmp_eq: Vec<Inst>,
+    memcmp_sign: Vec<Inst>,
     memcmp_calls: Vec<(Value, Inst, bool)>,
 }
 
@@ -150,6 +155,7 @@ fn combine_inner(f: &mut Function, decls: &ModuleDecls, run_vecload: bool) -> bo
         sc.uses.clear();
         sc.uses.resize(f.values.len(), 0);
         sc.memcmp_eq.clear();
+        sc.memcmp_sign.clear();
         sc.memcmp_calls.clear();
         macro_rules! bump {
             ($v:expr) => {{
@@ -185,6 +191,9 @@ fn combine_inner(f: &mut Function, decls: &ModuleDecls, run_vecload: bool) -> bo
                     InstData::Unary { op, ty, arg } => {
                         if check_pre && op == UnaryOp::Bitcast && matches!(ty, Type::F32 | Type::F64) {
                             *has_float_bitcast = true;
+                        }
+                        if check_pre && run_vecload && op == UnaryOp::Bitcast && ty == Type::V128 {
+                            *has_v128_cand = true;
                         }
                         bump!(arg);
                     }
@@ -348,12 +357,12 @@ fn combine_inner(f: &mut Function, decls: &ModuleDecls, run_vecload: bool) -> bo
         scan_uses(f, &mut sc, false, false, &mut d1, &mut d2, &mut d3, &mut d4, &mut d5);
     }
     if !sc.memcmp_calls.is_empty() {
-        finish_memcmp_eq_only(f, &mut sc.memcmp_calls, &mut sc.memcmp_eq);
+        finish_memcmp_use_sets(f, &mut sc.memcmp_calls, &mut sc.memcmp_eq, &mut sc.memcmp_sign);
     }
     // Operands only need resolving once something has been replaced (passes
     // leave no aliased operands behind).
     let mut alias_bloom = 0u64;
-    let CombineScratch { mut out, mut uses, memcmp_eq, memcmp_calls } = sc;
+    let CombineScratch { mut out, mut uses, memcmp_eq, memcmp_sign, memcmp_calls } = sc;
     for &b in order {
         let mut old = std::mem::take(&mut f.blocks[b.index()].insts);
         let mut dirty_out = false;
@@ -412,7 +421,7 @@ fn combine_inner(f: &mut Function, decls: &ModuleDecls, run_vecload: bool) -> bo
             loop {
                 let prev_len = out.len();
                 let act = {
-                    let mut c = Cx { f, out: &mut out, decls, memcmp_eq: &memcmp_eq, uses: &mut uses };
+                    let mut c = Cx { f, out: &mut out, decls, memcmp_eq: &memcmp_eq, memcmp_sign: &memcmp_sign, uses: &mut uses };
                     simplify(&mut c, inst)
                 };
                 if !dirty_out && (out.len() != prev_len || !matches!(act, Act::Keep)) {
@@ -479,8 +488,12 @@ fn combine_inner(f: &mut Function, decls: &ModuleDecls, run_vecload: bool) -> bo
             out = Vec::new();
         }
     }
-    if uses.capacity() <= 1 << 16 && memcmp_eq.capacity() <= 1 << 16 && memcmp_calls.capacity() <= 1 << 16 {
-        let _ = COMBINE_SCRATCH.try_with(|s| *s.borrow_mut() = CombineScratch { out, uses, memcmp_eq, memcmp_calls });
+    if uses.capacity() <= 1 << 16
+        && memcmp_eq.capacity() <= 1 << 16
+        && memcmp_sign.capacity() <= 1 << 16
+        && memcmp_calls.capacity() <= 1 << 16
+    {
+        let _ = COMBINE_SCRATCH.try_with(|s| *s.borrow_mut() = CombineScratch { out, uses, memcmp_eq, memcmp_sign, memcmp_calls });
     }
     changed
 }
@@ -1427,7 +1440,9 @@ fn simplify(c: &mut Cx, inst: Inst) -> Act {
         | InstData::VSelect { .. }
         | InstData::Shuffle { .. }
         | InstData::VReduce { .. }
-        | InstData::VBitmask { .. } => simplify_vector(c, d),
+        | InstData::VBitmask { .. }
+        | InstData::VConcat { .. }
+        | InstData::VHalf { .. } => simplify_vector(c, d),
         InstData::Store { flags, value, addr, offset } => {
             if let Some((base, off)) = fold_addr(c, addr, offset) {
                 return Act::Rewrite(InstData::Store { flags, value, addr: base, offset: off });
@@ -1535,10 +1550,16 @@ fn simplify_call(c: &mut Cx, inst: Inst, callee: FuncId, args: ValueList) -> Act
     if n == 0 {
         return c.konst(rty, 0).map_or(Act::Keep, Act::Replace);
     }
-    // memcmp's sign carries the ordering: only expand when every use asks
-    // for (in)equality.
+    // memcmp's sign carries the ordering, but not its value: the three-way
+    // form computes the sign (-1, 0 or 1), not memcmp's exact result (the
+    // difference of the first differing bytes), so it may stand in for the
+    // call only where every use reads the result as a sign.
     if !is_bcmp && !c.memcmp_eq.contains(&inst) {
-        return if n <= MAX_MEMCMP_ORDER_INLINE { memcmp_order(c, a, b, n as u32, rty) } else { Act::Keep };
+        return if n <= MAX_MEMCMP_ORDER_INLINE && c.memcmp_sign.contains(&inst) {
+            memcmp_order(c, a, b, n as u32, rty)
+        } else {
+            Act::Keep
+        };
     }
     let n = n as u32;
     let size = [8u32, 4, 2, 1].into_iter().find(|&s| s <= n).unwrap();
@@ -1606,22 +1627,27 @@ fn memcmp_order(c: &mut Cx, a: Value, b: Value, n: u32, rty: Type) -> Act {
     Act::Replace(c.bin(BinaryOp::Isub, gt, lt))
 }
 
-/// Filters `memcmp` calls (collected during the use-count pass) to those whose
-/// result is only used by `icmp eq/ne` against zero or as a branch condition.
-fn finish_memcmp_eq_only(f: &Function, calls: &mut [(Value, Inst, bool)], out: &mut Vec<Inst>) {
+/// Filters `memcmp` calls (collected during the use-count pass) into those
+/// whose result is only used by `icmp eq/ne` against zero or as a branch
+/// condition (`eq`), and those whose every use reads at most its sign, an
+/// `icmp` against zero (`sign`: the three-way expansion returns -1, 0 or 1,
+/// not memcmp's exact result).
+fn finish_memcmp_use_sets(f: &Function, calls: &mut [(Value, Inst, bool)], eq: &mut Vec<Inst>, sign: &mut Vec<Inst>) {
     let is_zero = |v: Value| iconst_of(f, v).is_some_and(|(_, k)| k == 0);
+    let mut sign_ok = vec![true; calls.len()];
     for (_, i) in f.layout_insts() {
-        let ok_use = match *f.inst(i) {
-            InstData::Icmp { cc: IntCC::Eq | IntCC::Ne, args: [x, y] } => {
-                if is_zero(y) { Some(f.resolve(x)) } else if is_zero(x) { Some(f.resolve(y)) } else { None }
+        let (ok_use, sign_use) = match *f.inst(i) {
+            InstData::Icmp { cc, args: [x, y] } => {
+                let zero_side = if is_zero(y) { Some(f.resolve(x)) } else if is_zero(x) { Some(f.resolve(y)) } else { None };
+                (matches!(cc, IntCC::Eq | IntCC::Ne).then_some(zero_side).flatten(), zero_side)
             }
             // Branch on truthiness (`brif (icmp ne r, 0)` is folded to this).
             InstData::Brif { cond, then_dest, else_dest } => {
                 let c = f.resolve(cond);
                 let in_args = [then_dest, else_dest].iter().any(|d| f.list(d.args).iter().any(|&a| f.resolve(a) == c));
-                (!in_args).then_some(c)
+                ((!in_args).then_some(c), None)
             }
-            _ => None,
+            _ => (None, None),
         };
         f.for_each_arg(i, |v| {
             let v = f.resolve(v);
@@ -1630,9 +1656,15 @@ fn finish_memcmp_eq_only(f: &Function, calls: &mut [(Value, Inst, bool)], out: &
                     c.2 = false;
                 }
             }
+            if Some(v) != sign_use {
+                for (k, _) in calls.iter().enumerate().filter(|(_, c)| c.0 == v) {
+                    sign_ok[k] = false;
+                }
+            }
         });
     }
-    out.extend(calls.iter().filter(|c| c.2).map(|c| c.1));
+    eq.extend(calls.iter().filter(|c| c.2).map(|c| c.1));
+    sign.extend(calls.iter().zip(&sign_ok).filter(|&(_, &ok)| ok).map(|(c, _)| c.1));
 }
 
 /// Constant-length memory operations up to this size become loads/stores.
@@ -1688,10 +1720,26 @@ fn expand_memop(c: &mut Cx, kind: MemOpKind, dst: Value, src: Value, len: u64) -
 }
 
 /// Loads from defined read-only data at a constant offset fold to the bytes
-/// (or to a `symbol_addr` for a pointer-sized load of a relocation).
+/// (or to a `symbol_addr` for a pointer-sized load of a relocation). A
+/// vector folds only to zero or all-ones, which need no memory of their
+/// own; a 256- or 512-bit one to a `splat` of that 64-bit constant.
 fn fold_const_load(c: &mut Cx, ty: Type, addr: Value, offset: i32) -> Option<Value> {
     let (base, off) = crate::alias::decompose(c.f, addr, offset as i64);
     let crate::alias::Base::Sym(Symbol::Data(d)) = base else { return None };
+    if matches!(ty, Type::V256 | Type::V512) {
+        let bytes = crate::devirt::read_plain_bytes(c.decls, c.f.ptr_32, d, off, ty.bytes() as usize)?;
+        let word = match bytes {
+            [0, ..] => 0,
+            [0xFF, ..] => u128::from(u64::MAX),
+            _ => return None,
+        };
+        if bytes.iter().any(|&b| b != bytes[0]) {
+            return None;
+        }
+        let shape = VecShape::with_lane(Type::I64, ty.bits())?;
+        let arg = c.konst(Type::I64, word)?;
+        return Some(c.ins(InstData::Splat { shape, arg }, ty));
+    }
     match crate::devirt::read_slot(c.decls, c.f.ptr_32, d, off, ty)? {
         crate::devirt::Slot::Addr(sym, offset) => Some(c.ins(InstData::SymbolAddr { sym, offset }, ty)),
         crate::devirt::Slot::Bits(bits) if ty == Type::V128 => (bits == 0 || bits == u128::MAX).then(|| c.vkonst(bits)),
@@ -2151,6 +2199,22 @@ fn simplify_binary(c: &mut Cx, _inst: Inst, op: BinaryOp, [a, b]: [Value; 2]) ->
         }
     }
     match (op, da, db) {
+        // Two addresses in one stack slot, or off one symbol, are apart by
+        // the difference of their offsets wherever the slot or the symbol
+        // is (the length of `slice::IterMut` over a local array, which
+        // `rewalk` leaves as `end - start`).
+        (Isub, Some(InstData::StackAddr { slot: s1, offset: o1 }), Some(InstData::StackAddr { slot: s2, offset: o2 }))
+            if s1 == s2 =>
+        {
+            let d = i64::from(o1) - i64::from(o2);
+            return c.konst(ty, mask(ty, d as u128)).map_or(Act::Keep, Act::Replace);
+        }
+        (Isub, Some(InstData::SymbolAddr { sym: s1, offset: o1 }), Some(InstData::SymbolAddr { sym: s2, offset: o2 }))
+            if s1 == s2 =>
+        {
+            let d = i64::from(o1) - i64::from(o2);
+            return c.konst(ty, mask(ty, d as u128)).map_or(Act::Keep, Act::Replace);
+        }
         (Iadd, _, Some(InstData::Unary { op: UnaryOp::Ineg, arg: y, .. })) => {
             return Act::Rewrite(InstData::Binary { op: Isub, args: [a, y] });
         }
@@ -3756,7 +3820,9 @@ fn reassembled_vector_source(c: &Cx, shape: VecShape, lane: u8, v: Value, x: Val
         let Some(InstData::ExtractLane { shape: s2, lane: l2, arg }) = c.def(cur) else {
             return None;
         };
-        (s2.lane_bits() == bits && l2 == want_lane).then(|| c.f.resolve(arg))
+        // A wider extract reads the low lanes of a 256-bit value, so a
+        // 128-bit chain rebuilt from them is its low half, not the whole.
+        (s2.lane_bits() == bits && l2 == want_lane && s2.bits() == 128).then(|| c.f.resolve(arg))
     };
     let src = extract_src(x, lane)?;
     let lanes = shape.lanes() as usize;
@@ -3790,10 +3856,97 @@ fn reassembled_vector_source(c: &Cx, shape: VecShape, lane: u8, v: Value, x: Val
     None
 }
 
+/// The identities of a 256- or 512-bit integer operation with a constant,
+/// which is a `splat` there (no constant folding): `x + 0`, `x & !0`,
+/// `x * 1`, `x | !0`, `x ^ !0`, `x - x`, ..., as for 128 bits.
+fn wide_identity(c: &mut Cx, op: BinaryOp, shape: VecShape, a: Value, b: Value) -> Act {
+    use BinaryOp::*;
+    // The lane value of a `splat` of an integer constant, read as
+    // `shape`'s lanes: any splat of zero or all-ones, else one of the
+    // same lane width.
+    let splat_k = |c: &Cx, v: Value| -> Option<u128> {
+        let Some(InstData::Splat { shape: s, arg }) = c.def(v) else { return None };
+        let (_, x) = const_of(c.f, arg)?;
+        let ones = mask(s.lane_ty(), u128::MAX);
+        match x & ones {
+            x if s.lane_bits() == shape.lane_bits() => Some(x),
+            0 => Some(0),
+            x if x == ones => Some(mask(shape.lane_ty(), u128::MAX)),
+            _ => None,
+        }
+    };
+    let (ka, kb) = (splat_k(c, a), splat_k(c, b));
+    if op.is_commutative() && ka.is_some() && kb.is_none() {
+        return Act::Rewrite(InstData::VBinary { op, shape, args: [b, a] });
+    }
+    if a == b {
+        match op {
+            Isub | Bxor => {
+                let ty = c.f.value_type(a);
+                let Some(zero) = c.konst(shape.lane_ty(), 0) else { return Act::Keep };
+                return Act::Replace(c.ins(InstData::Splat { shape, arg: zero }, ty));
+            }
+            Band | Bor | Smin | Smax | Umin | Umax => return Act::Replace(a),
+            _ => {}
+        }
+    }
+    let Some(k) = kb else { return Act::Keep };
+    let all = mask(shape.lane_ty(), u128::MAX);
+    let lane_amt = k % shape.lane_bits() as u128;
+    match op {
+        Iadd | Isub | Bor | Bxor if k == 0 => Act::Replace(a),
+        Ishl | Ushr | Sshr if lane_amt == 0 => Act::Replace(a),
+        Imul if k == 1 => Act::Replace(a),
+        Imul | Band if k == 0 => Act::Replace(b),
+        Band if k == all => Act::Replace(a),
+        Bor if k == all => Act::Replace(b),
+        Bxor if k == all => Act::Rewrite(InstData::VUnary { op: UnaryOp::Bnot, shape, arg: a }),
+        _ => Act::Keep,
+    }
+}
+
 /// Constant folding and identities of the vector instructions. Float lanes
 /// only get bit-exact constant folding (as for scalars).
 fn simplify_vector(c: &mut Cx, d: InstData) -> Act {
     use BinaryOp::*;
+    match d {
+        InstData::VBinary { op, shape, args: [a, b] } if shape.bits() != 128 && !shape.is_float() => {
+            return wide_identity(c, op, shape, a, b);
+        }
+        InstData::Splat { shape, .. }
+        | InstData::ExtractLane { shape, .. }
+        | InstData::InsertLane { shape, .. }
+        | InstData::VUnary { shape, .. }
+        | InstData::VBinary { shape, .. }
+        | InstData::VIcmp { shape, .. }
+        | InstData::VFcmp { shape, .. }
+        | InstData::VReduce { shape, .. }
+            if shape.bits() != 128 =>
+        {
+            return Act::Keep;
+        }
+        InstData::VSelect { args: [m, a, b] } if matches!(c.f.value_type(m), Type::V256 | Type::V512) => {
+            return if a == b { Act::Replace(a) } else { Act::Keep };
+        }
+        InstData::VHalf { hi, arg } => {
+            if let Some(InstData::VConcat { args }) = c.def(arg) {
+                return Act::Replace(args[usize::from(hi)]);
+            }
+            return Act::Keep;
+        }
+        InstData::VConcat { args: [lo, hi] } => {
+            if let (
+                Some(InstData::VHalf { hi: false, arg: a }),
+                Some(InstData::VHalf { hi: true, arg: b }),
+            ) = (c.def(lo), c.def(hi))
+                && c.f.resolve(a) == c.f.resolve(b)
+            {
+                return Act::Replace(c.f.resolve(a));
+            }
+            return Act::Keep;
+        }
+        _ => {}
+    }
     match d {
         InstData::Splat { shape, arg } => {
             if let Some((_, x)) = const_of(c.f, arg) {
@@ -3805,6 +3958,7 @@ fn simplify_vector(c: &mut Cx, d: InstData) -> Act {
             if shape.lane_bits() == 64
                 && let Some(InstData::ExtractLane { shape: s2, lane: 0, arg: v }) = c.def(arg)
                 && s2.lane_bits() == 64
+                && s2.bits() == 128
                 && halves_equal(c.f, v, 6)
             {
                 return Act::Replace(v);
@@ -3999,17 +4153,28 @@ fn simplify_vector(c: &mut Cx, d: InstData) -> Act {
             Act::Keep
         }
         InstData::VBitmask { shape, arg } => {
-            if let Some(v) = c.vc(arg) {
+            if shape.bits() == 128
+                && let Some(v) = c.vc(arg)
+            {
                 let w = shape.lane_bits();
                 let bits = (0..shape.lanes()).fold(0u128, |acc, i| acc | ((v >> (i * w + w - 1)) & 1) << i);
                 return c.konst(Type::I32, bits).map_or(Act::Keep, Act::Replace);
             }
-            // The sign bits of `x < 0` are those of `x` (`_mm_movemask_epi8`).
+            let is_zero = |v: Value| -> bool {
+                match c.def(v) {
+                    Some(InstData::Vconst { bits }) => bits == [0, 0],
+                    Some(InstData::VConcat { args: [lo, hi] }) => c.vc(lo) == Some(0) && c.vc(hi) == Some(0),
+                    Some(InstData::Splat { arg: s, .. }) => const_of(c.f, s).is_some_and(|(_, x)| x == 0),
+                    _ => false,
+                }
+            };
+            // The sign bits of `x < 0` are those of `x` (`_mm_movemask_epi8` / `_mm256_movemask_epi8`).
             if let Some(InstData::VIcmp { cc, shape: s2, args: [a, b] }) = c.def(arg)
+                && s2.bits() == shape.bits()
                 && s2.lane_bits() == shape.lane_bits()
                 && let Some(x) = match cc {
-                    IntCC::Slt if c.vc(b) == Some(0) => Some(a),
-                    IntCC::Sgt if c.vc(a) == Some(0) => Some(b),
+                    IntCC::Slt if is_zero(b) => Some(a),
+                    IntCC::Sgt if is_zero(a) => Some(b),
                     _ => None,
                 }
             {
@@ -4045,6 +4210,75 @@ mod tests {
             assert_eq!(original, optimized, "{args:?}\n{src}\n{ir}");
         }
         ir
+    }
+
+    #[test]
+    fn addresses_in_one_slot_or_symbol_are_a_constant_apart() {
+        // The length of `slice::IterMut` over a local array: `end - start`.
+        let ir = check(
+            "func @f(i64) -> i64 export {
+  ss0 = slot 72 align 8
+block0(x: i64):
+  a = stack_addr ss0
+  b = stack_addr ss0+64
+  d = isub b, a
+  e = isub a, b
+  t = iadd d, d
+  u = iadd t, e
+  r = imul u, x
+  return r
+}",
+            [[Val::u64(3)], [Val::u64(u64::MAX)]],
+        );
+        assert!(!ir.contains("isub") && !ir.contains("stack_addr"), "{ir}");
+        let ir = check(
+            "data @pair local data align 16 zero 16
+func @f(i64) -> i64 export {
+block0(x: i64):
+  a = symbol_addr @pair
+  b = symbol_addr @pair+12
+  d = isub a, b
+  r = imul d, x
+  return r
+}",
+            [[Val::u64(5)]],
+        );
+        assert!(!ir.contains("isub") && !ir.contains("symbol_addr"), "{ir}");
+        // The difference wraps at the width of a pointer.
+        let ir = check(
+            "ptr32
+func @f(i32) -> i32 export {
+  ss0 = slot 16 align 4
+block0(x: i32):
+  a = stack_addr ss0+4
+  b = stack_addr ss0+12
+  d = isub a, b
+  r = imul d, x
+  return r
+}",
+            [[Val::i32(7)]],
+        );
+        assert!(!ir.contains("isub") && !ir.contains("stack_addr"), "{ir}");
+        // Two slots, or two symbols, are wherever they were put.
+        let ir = check(
+            "data @one local data align 8 zero 8
+data @two local data align 8 zero 8
+func @f(i64) -> i64 export {
+  ss0 = slot 8 align 8
+  ss1 = slot 8 align 8
+block0(x: i64):
+  a = stack_addr ss0
+  b = stack_addr ss1
+  c = symbol_addr @one
+  d = symbol_addr @two
+  e = isub b, a
+  g = isub d, c
+  r = bxor e, g
+  return r
+}",
+            [[Val::u64(0)]],
+        );
+        assert_eq!(ir.matches("isub").count(), 2, "{ir}");
     }
 
     #[test]
@@ -4911,6 +5145,37 @@ block0(src: i64, dst: i64):
     }
 
     #[test]
+    fn splat_reassembly_ignores_a_wider_extract() {
+        use forge_interp::{check_refines, run_outcome};
+        // A 64-bit lane of a 256-bit integer vector is a scalar; a splat of
+        // it is a 128-bit vector. The equally wide 128-bit shape is only the
+        // low half of the 256-bit value, so the splat is not that value even
+        // when its halves are equal.
+        let src = r#"
+func @f(i16) -> v128 export {
+block0(x: i16):
+  w = splat.i16x16 x
+  e = extractlane.f64x4 w, 0
+  s = splat.f64x2 e
+  return s
+}
+"#;
+        let orig = parse_module(src).unwrap();
+        verify_module(&orig).unwrap();
+        let mut m = orig.clone();
+        let id = m.decls.func_by_name("f").unwrap();
+        let cx = PassCtx { decls: &m.decls, level: crate::OptLevel::O2, attrs: None };
+        crate::run_passes(&["instcombine", "dce"], m.bodies[id.index()].as_mut().unwrap(), &cx);
+        verify_module(&m).unwrap();
+        let ir = forge_ir::print::function_to_string(m.body(id).unwrap(), Some(&m.decls));
+        assert!(ir.contains("splat.f64x2"), "the splat must stay: a wide extract is not its source\n{ir}");
+        for x in [0i16, 1, -1, 0x1234] {
+            let args = [Val::new(Type::I16, x as u16 as u128)];
+            check_refines(&run_outcome(&orig, id, &args, 100), &run_outcome(&m, id, &args, 100)).unwrap();
+        }
+    }
+
+    #[test]
     fn elides_vector_lane_reassembly_from_same_source() {
         use forge_interp::{check_refines, run_outcome};
         let src = r#"
@@ -4978,6 +5243,37 @@ block0(v: v128):
                 let id = orig.decls.func_by_name(name).unwrap();
                 check_refines(&run_outcome(&orig, id, &args, 100), &run_outcome(&m, id, &args, 100)).unwrap();
             }
+        }
+    }
+
+    #[test]
+    fn lane_reassembly_ignores_a_wider_extract() {
+        use forge_interp::{check_refines, run_outcome};
+        // extractlane.i64x4 of a 256-bit value reads the same bits as the
+        // low v128 half, so a chain rebuilding an i64x2 from two of its
+        // lanes rebuilds vhalf.lo(src), not src.
+        let src = r#"
+func @f(v128, v128) -> v128 export {
+block0(v0: v128, v1: v128):
+  w = vconcat v0, v1
+  lo = extractlane.i64x4 w, 0
+  hi = extractlane.i64x4 w, 1
+  s = splat.i64x2 lo
+  r = insertlane.i64x2 s, hi, 1
+  return r
+}
+"#;
+        let orig = parse_module(src).unwrap();
+        let mut m = orig.clone();
+        let id = m.decls.func_by_name("f").unwrap();
+        let cx = PassCtx { decls: &m.decls, level: crate::OptLevel::O2, attrs: None };
+        crate::run_passes(&["instcombine", "dce"], m.bodies[id.index()].as_mut().unwrap(), &cx);
+        verify_module(&m).unwrap();
+        let ir = forge_ir::print::function_to_string(m.body(id).unwrap(), Some(&m.decls));
+        assert!(ir.contains("insertlane.i64x2"), "the chain must stay: it is not the v256 source\n{ir}");
+        for bits in [0x0123_4567_89ab_cdef_fedc_ba98_7654_3210u128, 0u128, u128::MAX] {
+            let args = [Val::new(Type::V128, bits), Val::new(Type::V128, !bits)];
+            check_refines(&run_outcome(&orig, id, &args, 100), &run_outcome(&m, id, &args, 100)).unwrap();
         }
     }
 }

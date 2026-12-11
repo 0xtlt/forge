@@ -57,6 +57,9 @@ pub(crate) fn read_slot(decls: &ModuleDecls, ptr_32: bool, d: DataId, off: i64, 
         return None;
     }
     let size = ty.bytes() as i64;
+    if size > 16 {
+        return None;
+    }
     let end = off.checked_add(size)?;
     if off < 0 || end > dd.bytes.len() as i64 {
         return None;
@@ -83,6 +86,24 @@ pub(crate) fn read_slot(decls: &ModuleDecls, ptr_32: bool, d: DataId, off: i64, 
     let mut buf = [0u8; 16];
     buf[..size as usize].copy_from_slice(&dd.bytes[off as usize..end as usize]);
     Some(Slot::Bits(u128::from_le_bytes(buf)))
+}
+
+/// The `len` bytes at `off` in the read-only data `d`, if the definition
+/// is final (as for [`read_slot`]) and no relocation writes any of them.
+pub(crate) fn read_plain_bytes(decls: &ModuleDecls, ptr_32: bool, d: DataId, off: i64, len: usize) -> Option<&[u8]> {
+    let dd = decls.datas.get(d.index())?;
+    if dd.kind != DataKind::ReadOnly || !matches!(dd.linkage, Linkage::Local | Linkage::Hidden) {
+        return None;
+    }
+    let end = off.checked_add(len as i64)?;
+    if off < 0 || end > dd.bytes.len() as i64 {
+        return None;
+    }
+    let ptr_size = if ptr_32 { 4 } else { 8 };
+    if dd.relocs.iter().any(|r| (r.offset as i64) < end && off < r.offset as i64 + ptr_size) {
+        return None;
+    }
+    Some(&dd.bytes[off as usize..end as usize])
 }
 
 /// A symbol's address plus a constant.

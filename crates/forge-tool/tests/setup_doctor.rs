@@ -2,6 +2,8 @@
 //! stand-ins for rustup's toolchains.
 #![cfg(unix)]
 
+mod common;
+
 use std::fs;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -84,9 +86,7 @@ fn a_failed_release_setup_leaves_the_previous_installation_intact() {
 }
 
 fn script(path: &Path, text: &str) {
-    fs::create_dir_all(path.parent().unwrap()).unwrap();
-    fs::write(path, format!("#!/bin/sh\n{text}\n")).unwrap();
-    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+    common::write_executable(path, &format!("#!/bin/sh\n{text}\n"));
 }
 
 impl Fixture {
@@ -95,6 +95,13 @@ impl Fixture {
     fn new(name: &str) -> Fixture {
         let dir = std::env::temp_dir().join(format!("forge-doctor-{}-{name}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        // On macOS a new file takes its directory's group: under
+        // `/private/tmp`, `wheel` (gid 0), which every trust check accepts
+        // and the user may not `chown` back to. The fixture's files are in
+        // the user's primary group, as in a home directory.
+        let primary = String::from_utf8(Command::new("id").arg("-g").output().unwrap().stdout).unwrap().trim().parse().unwrap();
+        std::os::unix::fs::chown(&dir, None, Some(primary)).unwrap();
         fs::create_dir_all(dir.join("project/src")).unwrap();
         let f = Fixture(dir.canonicalize().unwrap());
         fs::write(f.0.join("project/Cargo.toml"), "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n").unwrap();
@@ -647,8 +654,7 @@ fn a_toolchain_without_a_working_cargo_is_not_used() {
     unusable("cargo");
     script(&cargo, "echo hello");
     unusable("cargo");
-    fs::write(&cargo, &text).unwrap();
-    fs::set_permissions(&cargo, fs::Permissions::from_mode(0o755)).unwrap();
+    common::write_executable(&cargo, &text);
     assert_eq!(f.doctor(&[]).code, 0);
     fs::remove_file(f.toolchain_dir(PINNED).join("bin/rustc")).unwrap();
     unusable("rustc");
@@ -1728,8 +1734,11 @@ fn no_llvm_fallback_refuses_units_llvm_would_compile() {
 
     // wasm32 unwinds by default; with panic = "abort" its units are Forge's.
     let wasm = ["build", "--target", "wasm32-unknown-unknown"];
-    refused(&run(&wasm, &[]), "wasm32 units without -Cpanic=abort use LLVM");
+    refused(&run(&wasm, &[]), "wasm32 units without -Cpanic=abort or -Ctarget-feature=+exception-handling use LLVM");
     built(&run(&wasm, &[("CARGO_PROFILE_DEV_PANIC", "abort")]));
+    // With exception handling they are Forge's when they unwind too.
+    built(&run(&wasm, &[("RUSTFLAGS", "-Ctarget-feature=+exception-handling")]));
+    refused(&run(&wasm, &[("RUSTFLAGS", "-Ctarget-feature=-exception-handling")]), "wasm32 units without -Cpanic=abort or -Ctarget-feature=+exception-handling use LLVM");
 
     // Doc tests whose rustdocflags select another backend; Forge's own is Forge.
     let cranelift = ("RUSTDOCFLAGS", "-Zcodegen-backend=cranelift");
@@ -1877,7 +1886,7 @@ fn no_llvm_fallback_refuses_units_rustflags_take_from_forge() {
     refused(
         &["build", "--target", "wasm32-unknown-unknown", "--no-llvm-fallback"],
         &[("CARGO_PROFILE_DEV_PANIC", "abort"), ("DEMO_FLAGS", "--target wasm32-unknown-unknown -C panic=abort -C panic=unwind")],
-        "would be compiled with LLVM, as it unwinds (-C panic=unwind) and Forge compiles wasm32 code only with -Cpanic=abort",
+        "would be compiled with LLVM, as it unwinds (-C panic=unwind) and Forge compiles wasm32 code that unwinds only with -Ctarget-feature=+exception-handling",
     );
     // Without the option: the backend the flags select.
     let out = f.forge(&["build"], &[cranelift]);

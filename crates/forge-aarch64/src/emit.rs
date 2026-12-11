@@ -144,7 +144,7 @@ pub struct EmitCtx {
     fixups: Vec<Fixup>,
     relocs: Vec<Reloc>,
     code: Vec<u8>,
-    slot_off: Vec<u32>,
+    slot_off: Vec<u64>,
     dce_uses: Vec<u32>,
     /// Scratch of the pre-allocation scheduler.
     sched: sched::Scratch,
@@ -208,7 +208,7 @@ struct Frame {
     pairs: Vec<(PReg, PReg)>,
     cs_size: u32,
     /// Bytes below the callee-saved area.
-    locals: u32,
+    locals: u64,
     realign: u32,
     spill_base: u32,
 }
@@ -303,7 +303,7 @@ struct Emitter<'a> {
     fixups: &'a mut Vec<Fixup>,
     relocs: &'a mut Vec<Reloc>,
     frame: &'a Frame,
-    slot_off: &'a [u32],
+    slot_off: &'a [u64],
     /// Selects emitted before conditional branches, by gap.
     selects: &'a [edge_csel::Select],
     /// Every conditional branch hops over a `b` to its target.
@@ -768,6 +768,15 @@ pub fn finish(lc: &mut LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function, d
             }
             continue;
         }
+        // A function with a call-free loop that spans fetch lines starts on
+        // a 64-byte line (`align_loops` asks for it): where that loop and its
+        // branches fall in the front end's fetch lines is then its own,
+        // rather than shifted by the size of whatever code the object puts
+        // before it (all of a program's code often shares one section). On
+        // an M4 the same `miniz_oxide` inflate loop ran 0.98x to 1.10x LLVM's
+        // time depending on that phase alone. A loop that calls, or that
+        // fits in the 16 or 32 bytes it is aligned to, keeps the function at
+        // the loop's alignment: 64 would only add padding.
         let mut align = 4u32.max(loop_align);
         if ok && !ec.pool.is_empty() {
             align = align.max(append_literals(&mut ec.code, &mut ec.pool, 0));
@@ -2833,12 +2842,19 @@ fn block_in_loop(lc: &LowerCtx, ir_block: u32, target_loop: u32) -> bool {
     false
 }
 
+/// Alignment of a function with a call-free aligned loop longer than the
+/// alignment it got (see [`finish`]).
+const FN_LOOP_ALIGN: u32 = 64;
+
 /// Aligns genuine non-cold loop headers by inserting AArch64 `nop`
 /// (`0xd503201f`) padding after post-emission optimizations and before final
 /// fixup patching: tight call-free inner loops (`<= 32 B`) to 32 bytes, and
 /// other non-cold loops to 16 bytes, only when every `B14`, `B19`, `B26`,
 /// `Jt8`, `Jt16`, literal-pool `ldr`, and value-pool `adr` remains strictly
-/// within range. Returns `(max_align, added_nops)`.
+/// within range. Returns `(fn_align, added_nops)`: the alignment the
+/// function needs for its loops ([`FN_LOOP_ALIGN`] when a call-free aligned
+/// loop is longer than the alignment it got, the largest loop alignment
+/// otherwise; 0 without aligned loops).
 fn align_loops(lc: &LowerCtx, ec: &mut EmitCtx, min_off: u32) -> (u32, u32) {
     if lc.loop_parent.is_empty() || ec.code.len() % 4 != 0 || lc.pgo_entry_count == Some(0) {
         return (0, 0);
@@ -2957,13 +2973,18 @@ fn align_loops(lc: &LowerCtx, ec: &mut EmitCtx, min_off: u32) -> (u32, u32) {
     }
     raw_headers.sort_unstable_by_key(|&(t, _, _)| t);
     let mut merged: Vec<(u32, u32, bool)> = Vec::with_capacity(raw_headers.len());
+    // Per merged header: one of its loops makes no call.
+    let mut call_free: Vec<bool> = Vec::with_capacity(raw_headers.len());
     for (t, end, loop_id) in raw_headers {
-        let tight = !has_child[loop_id as usize] && !lc.loop_has_call.get(loop_id as usize).copied().unwrap_or(false);
+        let no_call = !lc.loop_has_call.get(loop_id as usize).copied().unwrap_or(false);
+        let tight = !has_child[loop_id as usize] && no_call;
         if let Some(last) = merged.last_mut() && last.0 == t {
             last.1 = last.1.max(end);
             last.2 &= tight;
+            *call_free.last_mut().unwrap() |= no_call;
         } else {
             merged.push((t, end, tight));
+            call_free.push(no_call);
         }
     }
 
@@ -3165,6 +3186,7 @@ fn align_loops(lc: &LowerCtx, ec: &mut EmitCtx, min_off: u32) -> (u32, u32) {
     let total = prefix[n];
     let final_len = ec.code.len() + total as usize;
     let mut max_align = 0u32;
+    let mut line = false;
     let mut positions: Vec<u32> = Vec::new();
     let mut cum: Vec<u32> = Vec::new();
     for i in 0..n {
@@ -3172,11 +3194,18 @@ fn align_loops(lc: &LowerCtx, ec: &mut EmitCtx, min_off: u32) -> (u32, u32) {
         if w != 0 {
             let eff = if merged[i].0 == 0 && final_len <= 16 { w.min(16) } else { w };
             max_align = max_align.max(eff);
+            // Where the loop falls in the 64-byte fetch lines depends on
+            // where the function starts, unless it makes calls (their cost
+            // hides the phase) or it fits in the block it is aligned to.
+            line |= call_free[i] && merged[i].1 - merged[i].0 > eff;
         }
         if pads[i] > 0 {
             positions.push(merged[i].0);
             cum.push(prefix[i + 1]);
         }
+    }
+    if line {
+        max_align = FN_LOOP_ALIGN;
     }
     if total == 0 {
         return (max_align, 0);
@@ -3390,7 +3419,10 @@ fn pure_def_vreg(mi: &MInst) -> Option<forge_codegen::VReg> {
         | MInst::VecBsl { rd, .. }
         | MInst::VecTbl2 { rd, .. }
         | MInst::VecMla { rd, .. }
+        | MInst::VecMull { rd, .. }
+        | MInst::VecAccum { rd, .. }
         | MInst::VecCrypto { rd, .. }
+        | MInst::VecEorMul { rd, .. }
         | MInst::VecLoadConst { rd, .. }
         | MInst::VecLane0 { rd, .. }
         | MInst::StackAddr { rd, .. }
@@ -3674,14 +3706,15 @@ fn layout_frame(lc: &LowerCtx, ec: &mut EmitCtx, f: &Function, decls: &forge_ir:
     let outgoing = align_up(lc.outgoing_size, 16);
     // 16-byte aligned (sp is): even spill units hold 16-byte vector slots.
     let spill_base = outgoing;
-    // Placed in u64: frames past u32 are rejected rather than wrapped.
-    const FRAME_MAX: u64 = u32::MAX as u64;
-    let too_big = || err(format!("stack frame of `{}` exceeds 4 GiB", f.name));
+    // Placed in u64: Windows ARM64 SEH caps frames at 4 GiB, while Unix/Darwin
+    // frames support multi-gigabyte stack slots (e.g. `[u8; u32::MAX]`) up to 1 TiB.
+    let frame_max: u64 = if lc.ms_frame { u32::MAX as u64 } else { 1u64 << 40 };
+    let too_big = || err(format!("stack frame of `{}` exceeds target stack limit", f.name));
     let spill_end = outgoing as u64 + 8 * ec.ra_out.num_spill_slots as u64;
-    if spill_end > FRAME_MAX {
+    if spill_end > frame_max {
         return too_big();
     }
-    let mut off = spill_end as u32;
+    let mut off = spill_end;
     let mut max_align = 16;
     ec.slot_off.clear();
     let slots_at = off;
@@ -3724,20 +3757,20 @@ fn layout_frame(lc: &LowerCtx, ec: &mut EmitCtx, f: &Function, decls: &forge_ir:
     let coloring = forge_codegen::stack_slots::color_stack_slots(f, decls, lc.canary_slot, &slot_size, &slot_align);
     let ng = coloring.groups.len();
     let canary_group = canary.map(|c| coloring.group_of[c] as usize);
-    let mut group_off = vec![0u32; ng];
+    let mut group_off = vec![0u64; ng];
     for (g, &(sz, a)) in coloring.groups.iter().enumerate() {
         if Some(g) == canary_group {
             continue;
         }
         let a = a.max(1);
         max_align = max_align.max(a);
-        let at = (off as u64).next_multiple_of(a as u64);
+        let at = off.next_multiple_of(a as u64);
         let end = at + sz as u64;
-        if end > FRAME_MAX {
+        if end > frame_max {
             return too_big();
         }
-        group_off[g] = at as u32;
-        off = end as u32;
+        group_off[g] = at;
+        off = end;
     }
     ec.slot_off.reserve(f.slots.len());
     for i in 0..f.slots.len() {
@@ -3745,15 +3778,15 @@ fn layout_frame(lc: &LowerCtx, ec: &mut EmitCtx, f: &Function, decls: &forge_ir:
     }
     // The prologue reserves FP/LR, the varargs home, the callee-saved
     // pairs, the locals and, when realigning, up to `realign - 1` more
-    // bytes: all of it must fit u32.
+    // bytes: all of it must fit `frame_max`.
     let varargs_home: u64 = if lc.varargs_home { 64 } else { 0 };
     let realign_pad: u64 = if max_align > 16 && !f.slots.is_empty() { max_align as u64 - 1 } else { 0 };
-    let fits = |end: u64| end.next_multiple_of(16) + cs_size as u64 + 16 + varargs_home + realign_pad <= FRAME_MAX;
+    let fits = |end: u64| end.next_multiple_of(16) + cs_size as u64 + 16 + varargs_home + realign_pad <= frame_max;
     // Too big in this order: the reordered placement below may still fit.
-    if !fits(off as u64) && !(off > PAIR_REACH && ng > 1) {
+    if !fits(off) && !(off > PAIR_REACH as u64 && ng > 1) {
         return too_big();
     }
-    if off > PAIR_REACH && ng > 1 {
+    if off > PAIR_REACH as u64 && ng > 1 {
         // `ldp`/`stp` reach 504 bytes above sp (a pair further away is two
         // accesses): the slot groups with most pair accesses per byte go lowest.
         let weight = &mut ec.scratch_u32;
@@ -3788,15 +3821,14 @@ fn layout_frame(lc: &LowerCtx, ec: &mut EmitCtx, f: &Function, decls: &forge_ir:
                 std::cmp::Reverse(weight[g as usize] as u64 * 1024 / window)
             });
             // Placed in u64 first: the new order can need more padding than
-            // the old one, past what `locals` (rounded to 16) holds in u32.
-            // Then the old order stays.
-            let mut new_group_off = vec![0u32; ng];
-            let mut cand = slots_at as u64;
+            // the old one, past `frame_max`. Then the old order stays.
+            let mut new_group_off = vec![0u64; ng];
+            let mut cand = slots_at;
             let align_u64 = |v: u64, a: u64| v.div_ceil(a) * a;
             let mut place = |g: u32, off: &mut u64| {
                 let (sz, al) = coloring.groups[g as usize];
                 *off = align_u64(*off, al.max(1) as u64);
-                new_group_off[g as usize] = *off as u32;
+                new_group_off[g as usize] = *off;
                 *off += sz as u64;
             };
             // The densest fill the window above sp; the next ones go to
@@ -3820,27 +3852,29 @@ fn layout_frame(lc: &LowerCtx, ec: &mut EmitCtx, f: &Function, decls: &forge_ir:
                 for i in 0..f.slots.len() {
                     ec.slot_off[i] = new_group_off[coloring.group_of[i] as usize];
                 }
-                off = cand as u32;
+                off = cand;
             }
         }
     }
     if let Some(c) = canary {
         // Highest slot, right below the callee-saved registers and the
         // frame record: a buffer overflowing upward reaches it first.
-        let at = (off as u64).next_multiple_of(8);
+        let at = off.next_multiple_of(8);
         let end = at + 8;
-        if end > FRAME_MAX {
+        if end > frame_max {
             return too_big();
         }
-        ec.slot_off[c] = at as u32;
-        off = end as u32;
+        ec.slot_off[c] = at;
+        off = end;
     }
-    if !fits(off as u64) {
+    if !fits(off) {
         return too_big();
     }
-    let locals = align_up(off, 16);
+    let locals = off.next_multiple_of(16);
     let realign = if max_align > 16 && !f.slots.is_empty() { max_align } else { 0 };
-    let needs_frame = lc.has_calls || locals > 0 || cs_size > 0 || lc.uses_incoming_stack;
+    // An over-aligned slot realigns sp: that prologue is needed even when
+    // nothing else is kept on the stack (a zero-sized slot alone).
+    let needs_frame = lc.has_calls || locals > 0 || cs_size > 0 || lc.uses_incoming_stack || realign > 0;
     let probe_page = if lc.darwin { STACK_PROBE_PAGE_DARWIN } else { STACK_PROBE_PAGE };
     Ok(Frame { ms: lc.ms_frame, probe_page, varargs_home: if lc.varargs_home { 64 } else { 0 }, needs_frame, pairs, cs_size, locals, realign, spill_base })
 }
@@ -5619,7 +5653,7 @@ fn alu_compare_at(lc: &LowerCtx, edits: &[Edit], i: u32, end: u32) -> Option<(u3
             let (fused, exact) = alu_with_compare(alu, next, &lc.insts[j as usize + 1..end as usize])?;
             return Some((j, fused, exact));
         }
-        if !keeps_flags(&next) || matches!(next, MInst::CSel { .. } | MInst::FpuCsel { .. } | MInst::CondBr { .. } | MInst::CmpBr3 { .. } | MInst::Jump { .. }) {
+        if !keeps_flags(&next) || reads_flags(&next) || matches!(next, MInst::Jump { .. }) {
             break;
         }
         let mut changed = false;
@@ -5669,6 +5703,8 @@ fn alu_with_compare(mut alu: MInst, cmp: MInst, after: &[MInst]) -> Option<(MIns
             MInst::CCmp { cond, .. } | MInst::CCmpImm { cond, .. } | MInst::CondBr { kind: CondBrKind::Cond(cond), .. } =>
                 return nz(cond).then_some((alu, false)),
             MInst::CmpBr3 { .. } => return None,
+            // `adc` / `sbc` read C, which `cmp r, #0` sets.
+            MInst::AluRRR { op, .. } if op.reads_flags() => return None,
             MInst::Ret { .. } | MInst::TailCall { .. } | MInst::TailCallInd { .. } | MInst::Jump { .. } | MInst::CondBr { .. }
             | MInst::Call { .. } | MInst::CallInd { .. } | MInst::FpuCmp { .. } => return Some((alu, false)),
             _ if keeps_flags(&mi) => continue,
@@ -5726,6 +5762,15 @@ fn is_compare(mi: &MInst) -> bool {
         | MInst::AluRRImm12 { op, rd, .. }
         | MInst::AluRRImmLogic { op, rd, .. } => s(op, rd),
         MInst::FpuCmp { .. } => true,
+        _ => false,
+    }
+}
+
+/// Instructions that leave the flags alone and read them.
+fn reads_flags(mi: &MInst) -> bool {
+    match *mi {
+        MInst::AluRRR { op, .. } => op.reads_flags(),
+        MInst::CSel { .. } | MInst::FpuCsel { .. } | MInst::CondBr { .. } | MInst::CmpBr3 { .. } => true,
         _ => false,
     }
 }
@@ -6025,8 +6070,8 @@ impl Emitter<'_> {
         // untouched below it, so the next callee's `stp` (at most 16 + 160 +
         // 64 bytes further down) stays within a page of a touched address.
         // Darwin uses 16 KiB hardware guard pages; Linux and Windows use 4 KiB.
-        let probe_page = fr.probe_page;
-        let probe_step = (probe_page >> 12) as u16;
+        let probe_page = u64::from(fr.probe_page);
+        let probe_step = (fr.probe_page >> 12) as u16;
         let mut l = fr.locals;
         if l > 0 {
             if l >= probe_page {
@@ -6037,7 +6082,7 @@ impl Emitter<'_> {
                         self.put(STR_XZR_SP);
                     }
                 } else {
-                    materialize_const(17, pages as u64, Size::X, |w| self.put(w));
+                    materialize_const(17, pages, Size::X, |w| self.put(w));
                     let top = self.pos();
                     self.put(enc_alu_imm12(AluOp::Sub, Size::X, 31, 31, probe_step, true));
                     self.put(STR_XZR_SP);
@@ -6055,8 +6100,8 @@ impl Emitter<'_> {
             }
         }
         // Realigning drops sp by up to `realign - 16` more bytes.
-        let slack = fr.realign.saturating_sub(16);
-        if l > 0 && l + slack > STACK_PROBE_MAX_UNPROBED {
+        let slack = u64::from(fr.realign.saturating_sub(16));
+        if l > 0 && l + slack > u64::from(STACK_PROBE_MAX_UNPROBED) {
             self.put(STR_XZR_SP);
             l = 0;
         }
@@ -6065,7 +6110,7 @@ impl Emitter<'_> {
             self.put(enc_alu_imm12(AluOp::Add, Size::X, 16, 31, 0, false));
             let bits = logical_imm(!(fr.realign as u64 - 1), 64).unwrap();
             self.put(enc_logic_imm(AluOp::And, Size::X, 31, 16, bits));
-            if fr.realign > probe_page {
+            if u64::from(fr.realign) > probe_page {
                 // Touch every page from the old sp (x16) down to the new one
                 // with a non-destructive load (if locals == 0 and sp was
                 // already aligned, sp still points at the saved frame record):
@@ -6080,7 +6125,7 @@ impl Emitter<'_> {
                 self.put(enc_ldst_uimm(ldst_base_load(LoadOp::X64), 31, 16, 0));
                 let off = top as i64 - self.pos() as i64;
                 self.put(enc_bcond(Cond::Hi, off));
-            } else if l + slack > STACK_PROBE_MAX_UNPROBED {
+            } else if l + slack > u64::from(STACK_PROBE_MAX_UNPROBED) {
                 self.put(LDR_XZR_SP);
             }
         }
@@ -7056,6 +7101,34 @@ impl Emitter<'_> {
                     self.put(enc_mla(sub, size, d, n, m));
                 }
             }
+            MInst::VecMull { signed, size, hi, rd, rn, rm } => self.put(enc_vec_mull(signed, size, hi, h(rd), h(rn), h(rm))),
+            MInst::VecAccum { op, size, hi, rd, acc, rn, rm } => {
+                let (d, a, n, m) = (h(rd), h(acc), h(rn), h(rm));
+                let signed = op.signed();
+                if d != a && (d == n || d == m) {
+                    // rd holds an operand: the sum on its own, then the accumulator.
+                    let addlp = if signed { VecOp2::Saddlp } else { VecOp2::Uaddlp };
+                    match op {
+                        VecAccOp::Umlal | VecAccOp::Smlal => self.put(enc_vec_mull(signed, size, hi, d, n, m)),
+                        VecAccOp::Uadalp | VecAccOp::Sadalp => self.put(enc_vec_rr(addlp, size, d, n)),
+                        VecAccOp::Udot | VecAccOp::Sdot => {
+                            self.put(enc_vec_rr(addlp, 0, d, n));
+                            self.put(enc_vec_rr(addlp, 1, d, d));
+                        }
+                    }
+                    let wide = if matches!(op, VecAccOp::Udot | VecAccOp::Sdot) { 2 } else { size + 1 };
+                    self.put(enc_vec_rrr(VecOp3::Add, wide, d, d, a));
+                } else {
+                    if d != a {
+                        self.put(enc_vmov16b(d, a));
+                    }
+                    self.put(match op {
+                        VecAccOp::Umlal | VecAccOp::Smlal => enc_vec_mlal(signed, size, hi, d, n, m),
+                        VecAccOp::Uadalp | VecAccOp::Sadalp => enc_vec_adalp(signed, size, d, n),
+                        VecAccOp::Udot | VecAccOp::Sdot => enc_vec_dot(signed, d, n, m),
+                    });
+                }
+            }
             MInst::Raw { enc, regs, shifts, n, tied, .. } => {
                 if tied != 0 {
                     let (d, s) = (h(regs[0]), h(regs[n as usize]));
@@ -7079,6 +7152,7 @@ impl Emitter<'_> {
                 }
                 self.put(enc_crypto(op, d, h(rn), h(rm), a));
             }
+            MInst::VecEorMul { rd, rn, rm } => self.put(enc_vec_rrr(VecOp3::Eor, 0, h(rd), h(rn), h(rm))),
             MInst::VecTbl2 { rd, a, b, ia, ib } => {
                 self.put(enc_vec_rrr(VecOp3::Tbl, 0, h(rd), h(a), h(ia)));
                 self.put(enc_tbx(h(rd), h(b), h(ib)));
@@ -7471,7 +7545,7 @@ impl Emitter<'_> {
     fn mem_inline(&mut self, kind: MemKind, dst: Place, src: Place, len: u32) -> R<()> {
         let base = |p: Place| match p {
             Place::Reg(r) => (hw(r.to_preg()), 0),
-            Place::Slot { slot, off } => (31, i64::from(self.slot_off[slot as usize]) + i64::from(off)),
+            Place::Slot { slot, off } => (31, self.slot_off[slot as usize] as i64 + i64::from(off)),
         };
         let dst_place = dst;
         let ((dst, dst_off), (src, src_off)) = (base(dst), base(src));
@@ -7599,12 +7673,19 @@ mod post_alloc_tests {
         let fused = |c: &LowerCtx, edits: &[Edit]| alu_compare_at(c, edits, 0, c.insts.len() as u32).is_some();
         assert!(fused(&lc, &[edit(2, Loc::Reg(x(9)), Loc::Stack(0))]));
         assert!(!fused(&lc, &[edit(2, Loc::Stack(0), Loc::Reg(x(9)))]));
-        for gap in [mov(9, 3), sel(Cond::Eq), MInst::CallInd { rn: xr(3), info: 0 }] {
+        // `adc` reads C: setting the flags at the `add` would change its carry.
+        let adc = MInst::AluRRR { op: AluOp::Adc, sz: Size::X, rd: xr(5), rn: xr(6), rm: xr(7) };
+        for gap in [mov(9, 3), sel(Cond::Eq), MInst::CallInd { rn: xr(3), info: 0 }, adc] {
             assert!(!fused(&block(&[alu, gap, cmp, sel(Cond::Eq), ret]), &[]));
         }
         for cond in [Cond::Hs, Cond::Vs, Cond::Gt] {
             assert!(!fused(&block(&[alu, cmp, sel(Cond::Eq), sel(cond), ret]), &[]));
         }
+        // `cmp r, #0` sets C; `adds` sets it from the sum: an `adc` after
+        // the compare keeps it.
+        assert!(!fused(&block(&[alu, cmp, sel(Cond::Eq), adc, ret]), &[]));
+        let sbc = MInst::AluRRR { op: AluOp::Sbc, sz: Size::X, rd: xr(5), rn: xr(6), rm: zr() };
+        assert!(!fused(&block(&[alu, cmp, sbc, sel(Cond::Ne), ret]), &[]));
         let ccmp = |cond| MInst::CCmp { sz: Size::X, rn: xr(1), rm: xr(2), nzcv: 4, cond };
         assert!(fused(&block(&[alu, cmp, ccmp(Cond::Ne), sel(Cond::Vs), ret]), &[]));
         assert!(!fused(&block(&[alu, cmp, ccmp(Cond::Hi), ret]), &[]));
@@ -7995,7 +8076,7 @@ mod post_alloc_tests {
         lc: &LowerCtx,
         frame: &Frame,
         remat_def: &[u32],
-        slot_off: &[u32],
+        slot_off: &[u64],
         f: impl FnOnce(&mut Emitter) -> T,
     ) -> (T, Vec<u32>) {
         let (mut lines, mut win_epilogues, mut code, mut fixups, mut relocs) = Default::default();
@@ -8100,11 +8181,12 @@ mod post_alloc_tests {
     #[test]
     fn reordered_slots_that_overflow_the_frame_keep_their_order() {
         // Slot 0: Q pairs (align 16); slot 1: X pairs; slot 2 fills the
-        // rest of a 0xFFFFFFE0-byte frame (FP/LR take the last 16 bytes).
+        // rest of a 0xFFFFFFE0-byte Windows SEH frame (FP/LR take the last 16 bytes).
         // Moving slot 1 first pads slot 0 past u32.
         let qpair = MInst::LoadPair { op: LoadOp::Q128, rd1: vr(0), rd2: vr(1), mem: AMode::Slot { slot: 0, off: 0 } };
         let xpair = MInst::LoadPair { op: LoadOp::X64, rd1: xr(9), rd2: xr(10), mem: AMode::Slot { slot: 1, off: 0 } };
-        let lc = build_blocks(&[&[qpair, xpair, MInst::Ret { info: 0 }]]);
+        let mut lc = build_blocks(&[&[qpair, xpair, MInst::Ret { info: 0 }]]);
+        lc.ms_frame = true;
         let f = Function {
             slots: vec![
                 forge_ir::StackSlotData { size: 32, align: 16 },
@@ -8122,8 +8204,9 @@ mod post_alloc_tests {
 
     #[test]
     fn frames_past_u32_are_rejected() {
-        // Two 3 GiB slots: 6 GiB of locals used to wrap to 2 GiB.
-        let lc = LowerCtx::default();
+        // Windows ARM64 SEH caps frames at 4 GiB: two 3 GiB slots are rejected.
+        let mut lc = LowerCtx::default();
+        lc.ms_frame = true;
         let mut f = Function { slots: vec![forge_ir::StackSlotData { size: 3 << 30, align: 8 }; 2], ..Default::default() };
         let mut ec = EmitCtx::default();
         let decls = forge_ir::ModuleDecls::default();
@@ -8131,9 +8214,13 @@ mod post_alloc_tests {
         // One 3 GiB slot still fits.
         f.slots.pop();
         assert_eq!(layout_frame(&lc, &mut ec, &f, &decls).unwrap().locals, 3 << 30);
-        // Locals that fit u32 alone but not with the FP/LR pair.
+        // Locals that fit u32 alone but not with the FP/LR pair on Windows SEH.
         f.slots = vec![forge_ir::StackSlotData { size: 0xFFFF_FFF0, align: 8 }];
         assert!(layout_frame(&lc, &mut ec, &f, &decls).is_err());
+        // Unix/Darwin frames support 4 GiB stack slots (e.g. `[u8; u32::MAX]`).
+        lc.ms_frame = false;
+        f.slots = vec![forge_ir::StackSlotData { size: u32::MAX, align: 1 }];
+        assert_eq!(layout_frame(&lc, &mut ec, &f, &decls).unwrap().locals, 1u64 << 32);
     }
 
     #[test]
@@ -8141,7 +8228,7 @@ mod post_alloc_tests {
         let q = |off| MInst::LoadPair { op: LoadOp::Q128, rd1: vr(0), rd2: vr(1), mem: AMode::Slot { slot: 0, off } };
         let lc = build_blocks(&[&[q(0), q(32), q(64), MInst::Ret { info: 0 }]]);
         let base = (1i64 << 24) + 16;
-        let (r, words) = with_emitter(&lc, &no_frame(), &[], &[base as u32], |em| {
+        let (r, words) = with_emitter(&lc, &no_frame(), &[], &[base as u64], |em| {
             let mut r = Vec::new();
             for k in 0..3 {
                 em.at = k;
@@ -8192,7 +8279,7 @@ mod post_alloc_tests {
         let insts = [ld(0), st(0), ld(32), st(32), lt, tt, MInst::Ret { info: 0 }];
         let lc = build_blocks(&[&insts]);
         let frame = Frame { locals: 0x4000, ..no_frame() };
-        let emit = |slot_off: &[u32]| {
+        let emit = |slot_off: &[u64]| {
             with_emitter(&lc, &frame, &[], slot_off, |em| {
                 for (k, mi) in insts[..6].iter().enumerate() {
                     em.at = k as u32;
@@ -8546,7 +8633,7 @@ block0(p: ptr):
 
     #[test]
     fn scalar_and_vector_literals_keep_their_width_and_alignment() {
-        let entry = |size| Literal { bits: u128::MAX, size, offset: 0 };
+        let entry = |size| Literal { bits: u128::MAX, hi: 0, upper: [0; 2], size, offset: 0 };
         let mut entries = [entry(4), entry(16), entry(8), entry(4)];
         let mut code = vec![0; 12];
         assert_eq!(append_literals(&mut code, &mut entries, 0), 16);
@@ -8821,7 +8908,7 @@ mod loop_align_and_large_fn_tests {
             Fixup { at: 40, label: 1, kind: FixKind::Jt8 { base: 40, table: 0 }, src: NONE, src_block: NONE },
         ];
         ec.relocs.push(Reloc { offset: 16, kind: RelocKind::Arm64Call26, target: RelocTarget::LibCall(forge_codegen::LibCall::Memcpy), addend: 0 });
-        ec.pool.push(Literal { bits: 0x1122_3344_5566_7788, size: 8, offset: 0 });
+        ec.pool.push(Literal { bits: 0x1122_3344_5566_7788, hi: 0, upper: [0; 2], size: 8, offset: 0 });
         ec.pool_fix.push((20, 0));
         ec.call_sites.push((16, 2, false));
         ec.lines.push((4, 100));
@@ -8935,7 +9022,7 @@ mod loop_align_and_large_fn_tests {
         ec.code[20..24].copy_from_slice(&enc_bcond(Cond::Ne, 0).to_le_bytes());
         ec.label_off = vec![12];
         ec.fixups = vec![Fixup { at: 20, label: 0, kind: FixKind::B19, src: NONE, src_block: 0 }];
-        ec.pool.push(Literal { bits: 0x1234, size: 4, offset: 0 });
+        ec.pool.push(Literal { bits: 0x1234, hi: 0, upper: [0; 2], size: 4, offset: 0 });
         ec.pool_fix.push((0, 0));
         assert_eq!(align_loops(&lc, &mut ec, 0), (0, 0));
         assert_eq!(ec.label_off[0], 12);
@@ -9014,6 +9101,50 @@ block1(acc: i64, i: i64):
 block2(res: i64):
   return res
 }
+func @long_loop(i64, i64) -> i64 export {
+block0(n: i64, k: i64):
+  z = iconst.i64 0
+  jump block1(z, n)
+block1(acc: i64, i: i64):
+  a1 = imul acc, k
+  a2 = bxor a1, i
+  a3 = iadd a2, k
+  a4 = imul a3, i
+  a5 = bxor a4, acc
+  a6 = iadd a5, a1
+  a7 = imul a6, a2
+  a8 = bxor a7, a3
+  a9 = iadd a8, a4
+  a10 = bxor a9, a5
+  one = iconst.i64 1
+  i2 = isub i, one
+  brif i2, block1(a10, i2), block2(a10)
+block2(res: i64):
+  return res
+}
+decl @g(i64) -> i64 import
+func @calling_loop(i64, i64) -> i64 export {
+block0(n: i64, k: i64):
+  z = iconst.i64 0
+  jump block1(z, n)
+block1(acc: i64, i: i64):
+  a1 = imul acc, k
+  a2 = bxor a1, i
+  a3 = iadd a2, k
+  a4 = imul a3, i
+  a5 = bxor a4, acc
+  a6 = iadd a5, a1
+  a7 = imul a6, a2
+  a8 = bxor a7, a3
+  a9 = iadd a8, a4
+  c = call @g(a9)
+  a10 = bxor c, a5
+  one = iconst.i64 1
+  i2 = isub i, one
+  brif i2, block1(a10, i2), block2(a10)
+block2(res: i64):
+  return res
+}
 "#;
         let m = forge_ir::parse::parse_module(ir).unwrap();
         let isa = crate::isa(forge_codegen::Triple::parse("aarch64-apple-darwin").unwrap());
@@ -9030,8 +9161,21 @@ block2(res: i64):
         assert!(straight.code.len() >= 16);
         assert_eq!(straight.align, 4);
 
+        // Its loop fits in the 32 bytes it is aligned to: the function
+        // needs that alignment, not a 64-byte line.
         let tight = compile("tight_loop", &mut ctx);
-        assert!(tight.align == 16 || tight.align == 32);
+        assert!(tight.align == 16 || tight.align == 32, "{}", tight.align);
+
+        // A call-free loop longer than its alignment: where it falls in the
+        // fetch lines depends on where the function starts, which is then
+        // the start of a 64-byte line.
+        let long = compile("long_loop", &mut ctx);
+        assert!(long.code.len() > 48);
+        assert_eq!(long.align, FN_LOOP_ALIGN);
+
+        // The same loop with a call keeps the loop's alignment.
+        let calling = compile("calling_loop", &mut ctx);
+        assert!(calling.align == 16 || calling.align == 32, "{}", calling.align);
 
         let cold = compile("cold_loop", &mut ctx);
         assert_eq!(cold.align, 4);
@@ -9157,6 +9301,7 @@ block2(res: i64):
             allocatable: [vec![x(0), x(1), x(19), x(20)], vec![v(0)]],
             callee_saved,
             partially_saved: PRegSet::EMPTY,
+            vector_units: 2,
         };
         let mut lc = LowerCtx::default();
         let mk_vreg = |lc: &mut LowerCtx| {

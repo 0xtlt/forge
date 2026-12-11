@@ -602,6 +602,7 @@ pub fn parse_module(src: &str) -> Result<Module, ParseError> {
     // Pass 1: declare all symbols, remember function body positions.
     let mut bodies: Vec<(FuncId, usize, usize)> = Vec::new();
     let mut datas: Vec<(DataId, usize, usize)> = Vec::new();
+    let mut data_aliases: Vec<(String, Linkage, String)> = Vec::new();
     let mut personality: Option<String> = None;
     let mut dfuncs: Vec<(String, DebugFunc)> = Vec::new();
     for (ci, chunk) in chunks.iter().enumerate() {
@@ -616,7 +617,6 @@ pub fn parse_module(src: &str) -> Result<Module, ParseError> {
             let kw = chunk.word(at, len);
             match kw {
                 "ptr32" => m.decls.ptr_32 = true,
-                "wasm_simd" => m.decls.wasm_simd = true,
                 "unwind" => m.decls.unwind = true,
                 "no_trap_after_noreturn" => m.decls.no_trap_after_noreturn = true,
                 "unreachable_traps" => m.decls.unreachable_traps = true,
@@ -663,6 +663,18 @@ pub fn parse_module(src: &str) -> Result<Module, ParseError> {
                         p.pos += 1
                     }
                 }
+                "data_alias" => {
+                    let name = p.sym()?.to_string();
+                    let linkage_s = p.ident()?;
+                    let linkage = Linkage::from_name(linkage_s).map_or_else(|| p.err("bad linkage"), Ok)?;
+                    let target = p.sym()?.to_string();
+                    if !p.at_eol() {
+                        return p.err("unexpected token after data_alias");
+                    }
+                    data_aliases.push((name, linkage, target));
+                }
+                // `wasm_simd` and the other wasm feature keywords.
+                _ if let Some(feature) = crate::WasmFeatures::from_keyword(kw) => m.decls.wasm_features.insert(feature),
                 _ => return p.err(format!("unknown top-level item {kw}")),
             }
         }
@@ -725,6 +737,9 @@ pub fn parse_module(src: &str) -> Result<Module, ParseError> {
         if p.eat_ident("used") {
             m.decls.datas[id.index()].used = true;
         }
+        if p.eat_ident("compiler_used") {
+            m.decls.datas[id.index()].compiler_used = true;
+        }
         if p.eat_ident("section") {
             let s = p.string()?;
             m.decls.datas[id.index()].section = Some(s);
@@ -733,6 +748,12 @@ pub fn parse_module(src: &str) -> Result<Module, ParseError> {
             return p.err("unexpected token after data contents");
         }
         m.decls.define_data(id, align, bytes, relocs);
+    }
+    for (name, linkage, target) in data_aliases {
+        let Some(target_id) = m.decls.data_by_name(&target) else {
+            return Err(ParseError { line: 0, msg: format!("unknown data alias target @{target}") });
+        };
+        m.decls.add_data_alias(&name, target_id, linkage);
     }
     // Pass 3: function bodies.
     let parse_one = |&(id, ci, pos): &(FuncId, usize, usize)| {
@@ -1029,6 +1050,7 @@ fn fix_inferred_types(f: &mut Function) {
             let want = match f.insts[i] {
                 InstData::Binary { args, .. } | InstData::Overflow { args, .. } => f.value_type(args[0]),
                 InstData::Select { args, .. } => f.value_type(args[0]),
+                InstData::VSelect { args } => f.value_type(args[0]),
                 _ => continue,
             };
             let r = f.first_result(inst);
@@ -1095,14 +1117,15 @@ fn parse_inst<'a>(p: &mut P<'a>, f: &mut Function, cx: &mut FnCtx<'a>, decls: &M
             let l = p.int()?;
             if !(0..i128::from(shape.lanes())).contains(&l) { p.err("lane index out of range") } else { Ok(l as u8) }
         };
+        let vty = shape.vec_type();
         let inst = match base {
             "splat" => {
                 let arg = val!();
-                f.make_inst(InstData::Splat { shape, arg }, &[Type::V128])
+                f.make_inst(InstData::Splat { shape, arg }, &[vty])
             }
             "vbitmask" => {
                 let arg = val!();
-                f.make_inst(InstData::VBitmask { shape, arg }, &[Type::I32])
+                f.make_inst(InstData::VBitmask { shape, arg }, &[shape.bitmask_ty()])
             }
             "extractlane" => {
                 let arg = val!();
@@ -1116,7 +1139,7 @@ fn parse_inst<'a>(p: &mut P<'a>, f: &mut Function, cx: &mut FnCtx<'a>, decls: &M
                 let b = val!();
                 comma!();
                 let lane = lane_u8(p)?;
-                f.make_inst(InstData::InsertLane { shape, lane, args: [a, b] }, &[Type::V128])
+                f.make_inst(InstData::InsertLane { shape, lane, args: [a, b] }, &[vty])
             }
             "vicmp" | "vfcmp" => {
                 let s = p.ident()?;
@@ -1130,7 +1153,7 @@ fn parse_inst<'a>(p: &mut P<'a>, f: &mut Function, cx: &mut FnCtx<'a>, decls: &M
                     let cc = FloatCC::ALL.iter().copied().find(|c| c.name() == s).map_or_else(|| p.err("bad floatcc"), Ok)?;
                     InstData::VFcmp { cc, shape, args: [a, b] }
                 };
-                f.make_inst(data, &[Type::V128])
+                f.make_inst(data, &[vty])
             }
             _ => {
                 if let Some(&op) = base.strip_prefix("vreduce_").and_then(|n| BinaryOp::ALL.iter().find(|o| o.name() == n)) {
@@ -1138,12 +1161,12 @@ fn parse_inst<'a>(p: &mut P<'a>, f: &mut Function, cx: &mut FnCtx<'a>, decls: &M
                     f.make_inst(InstData::VReduce { op, shape, arg }, &[shape.lane_ty()])
                 } else if let Some(&op) = base.strip_prefix('v').and_then(|n| UnaryOp::ALL.iter().find(|o| o.name() == n)) {
                     let arg = val!();
-                    f.make_inst(InstData::VUnary { op, shape, arg }, &[Type::V128])
+                    f.make_inst(InstData::VUnary { op, shape, arg }, &[vty])
                 } else if let Some(&op) = base.strip_prefix('v').and_then(|n| BinaryOp::ALL.iter().find(|o| o.name() == n)) {
                     let a = val!();
                     comma!();
                     let b = val!();
-                    f.make_inst(InstData::VBinary { op, shape, args: [a, b] }, &[Type::V128])
+                    f.make_inst(InstData::VBinary { op, shape, args: [a, b] }, &[vty])
                 } else {
                     return p.err(format!("unknown vector instruction {opname}"));
                 }
@@ -1164,7 +1187,26 @@ fn parse_inst<'a>(p: &mut P<'a>, f: &mut Function, cx: &mut FnCtx<'a>, decls: &M
             let a = val!();
             comma!();
             let b = val!();
-            return Ok(f.make_inst(InstData::VSelect { args: [m, a, b] }, &[Type::V128]));
+            let ty = f.value_type(m);
+            return Ok(f.make_inst(InstData::VSelect { args: [m, a, b] }, &[ty]));
+        }
+        "vconcat" => {
+            let lo = val!();
+            comma!();
+            let hi = val!();
+            // A badly typed operand is left to the verifier.
+            let ty = f.value_type(lo).double_vector().unwrap_or(Type::V256);
+            return Ok(f.make_inst(InstData::VConcat { args: [lo, hi] }, &[ty]));
+        }
+        "vhalf" => {
+            let hi = match suffix {
+                Some("lo") => false,
+                Some("hi") => true,
+                _ => return p.err(format!("{opname}: expected vhalf.lo or vhalf.hi")),
+            };
+            let arg = val!();
+            let ty = f.value_type(arg).half_vector().unwrap_or(Type::V128);
+            return Ok(f.make_inst(InstData::VHalf { hi, arg }, &[ty]));
         }
         "shuffle" => {
             let a = val!();

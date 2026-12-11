@@ -47,14 +47,14 @@ const MAX_HSEEDS: usize = 128;
 
 pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
     // wasm32 without `simd128`: no v128 at all.
-    if f.ptr_32 && !cx.decls.wasm_simd {
+    if f.ptr_32 && !cx.decls.wasm_simd() {
         return false;
     }
     slp(f)
 }
 
 pub fn run_pairs(f: &mut Function, cx: &PassCtx) -> bool {
-    if f.ptr_32 && !cx.decls.wasm_simd {
+    if f.ptr_32 && !cx.decls.wasm_simd() {
         return false;
     }
     slp_pairs(f)
@@ -481,6 +481,10 @@ struct MemOp {
     loc: Option<Loc>,
     writes: bool,
     reads: bool,
+    /// A synchronizing access (a fence, or an atomic other than a relaxed
+    /// load) or a non-call opaque memory op (such as a relaxed atomic load or
+    /// `memcpy`): plain accesses must not move across it.
+    barrier: bool,
 }
 
 fn mem_ops(f: &Function, blk: Block) -> Vec<MemOp> {
@@ -495,7 +499,8 @@ fn mem_ops(f: &Function, blk: Block) -> Vec<MemOp> {
             _ if d.reads_memory() || d.writes_memory() => (None, d.reads_memory(), d.writes_memory()),
             _ => continue,
         };
-        v.push(MemOp { pos: k as u32, inst: i, loc, writes, reads });
+        let barrier = d.is_sync_barrier() || (loc.is_none() && !d.is_call());
+        v.push(MemOp { pos: k as u32, inst: i, loc, writes, reads, barrier });
     }
     v
 }
@@ -504,6 +509,12 @@ fn mem_ops(f: &Function, blk: Block) -> Vec<MemOp> {
 /// conflicts with moving an access of `loc` (`write`: a store) across it.
 fn no_conflict(mops: &[MemOp], alias: &AliasInfo, lo: u32, hi: u32, loc: &Loc, write: bool, own: &[Inst]) -> bool {
     mops.iter().filter(|m| m.pos > lo && m.pos < hi && !own.contains(&m.inst)).all(|m| {
+        // Synchronizing accesses and non-call opaque memory ops cannot be
+        // checked with `call_may_touch`: a relaxed atomic or `memcpy` can
+        // touch a private stack slot, and a sync barrier orders everything.
+        if m.barrier {
+            return false;
+        }
         if !(m.writes || (write && m.reads)) {
             return true;
         }
@@ -1349,6 +1360,10 @@ fn slp_loops(f: &mut Function) -> bool {
         matches!(f.inst(i), InstData::Unary { op: UnaryOp::Bitcast, ty, .. } if matches!(ty, Type::F32 | Type::F64))
     });
     let mut changed = has_fp_bitcast && retype_float_params(f, &loops);
+    let has_vector_bitcast = f.layout_insts().any(|(_, i)| {
+        matches!(*f.inst(i), InstData::Unary { op: UnaryOp::Bitcast, ty: Type::V128, arg } if f.value_type(arg) == Type::I128)
+    });
+    changed |= has_vector_bitcast && retype_vector_params(f, &loops);
     for (h, b) in loops {
         if f.block_params(h).len() >= 2 && slp_loop(f, h, b) {
             changed = true;
@@ -1488,6 +1503,103 @@ fn retype_float_params(f: &mut Function, loops: &[(Block, Block)]) -> bool {
         for bi in 0..f.layout.len() {
             let b = f.layout[bi];
             f.blocks[b.index()].insts.retain(|i| !dead_casts.contains(i));
+        }
+    }
+    if changed {
+        resolve_aliases(f);
+    }
+    changed
+}
+
+/// A loop-carried `i128` that the loop uses as a vector and that comes
+/// around the loop as one (`u128` state updated with vector intrinsics)
+/// becomes a `v128` param: the value stays in a vector register instead of
+/// moving to two general registers and back on every iteration. Whatever
+/// else reads it gets a `bitcast` back, in the block that reads it.
+fn retype_vector_params(f: &mut Function, loops: &[(Block, Block)]) -> bool {
+    let vector_of = |f: &Function, v: Value| match f.value_inst_data(v) {
+        Some(&InstData::Unary { op: UnaryOp::Bitcast, arg, .. }) if f.value_type(arg) == Type::V128 => Some(f.resolve(arg)),
+        _ => None,
+    };
+    let mut changed = false;
+    for &(h, b) in loops {
+        for k in 0..f.block_params(h).len() {
+            let p = f.block_params(h)[k];
+            if f.value_type(p) != Type::I128 {
+                continue;
+            }
+            let cast_of_p = |f: &Function, i: Inst| matches!(*f.inst(i), InstData::Unary { op: UnaryOp::Bitcast, ty: Type::V128, arg } if f.resolve(arg) == p);
+            if ![h, b].iter().any(|&x| f.block_insts(x).iter().any(|&i| cast_of_p(f, i))) {
+                continue;
+            }
+            // Every edge into the header: (source block, terminator, edge).
+            let mut edges: Vec<(Block, Inst, usize)> = Vec::new();
+            for &src in &f.layout {
+                if let Some(t) = f.terminator(src) {
+                    for e in 0..num_edges(f, t) {
+                        if edge(f, t, e).block == h {
+                            edges.push((src, t, e));
+                        }
+                    }
+                }
+            }
+            let incoming = |f: &Function, t: Inst, e: usize| f.resolve(f.list(edge(f, t, e).args)[k]);
+            if !edges.iter().all(|&(src, t, e)| {
+                let a = incoming(f, t, e);
+                (src != b && src != h) || a == p || vector_of(f, a).is_some()
+            }) {
+                continue;
+            }
+            resolve_aliases(f);
+            let np = f.make_value(Type::V128, ValueDef::Param(h, k as u16));
+            f.blocks[h.index()].params[k] = np;
+            for (src, t, e) in edges {
+                let a = incoming(f, t, e);
+                let na = if a == p {
+                    np
+                } else if let Some(x) = vector_of(f, a) {
+                    x
+                } else {
+                    let (ci, cv) = match iconst_of(f, a) {
+                        Some((_, bits)) => make_vconst(f, bits),
+                        None => make1(f, InstData::Unary { op: UnaryOp::Bitcast, ty: Type::V128, arg: a }, Type::V128),
+                    };
+                    let at = f.end_insert_pos(src);
+                    f.blocks[src.index()].insts.insert(at, ci);
+                    cv
+                };
+                let mut args: SmallVec<[Value; 8]> = SmallVec::from_slice(f.list(edge(f, t, e).args));
+                args[k] = na;
+                let l = f.make_list(&args);
+                edge_mut(f, t, e).args = l;
+            }
+            for bi in 0..f.layout.len() {
+                let x = f.layout[bi];
+                let mut insts = std::mem::take(&mut f.blocks[x.index()].insts);
+                // The vector uses read the param itself.
+                insts.retain(|&i| {
+                    let cast = cast_of_p(f, i);
+                    if cast {
+                        f.replace_uses(f.first_result(i), np);
+                    }
+                    !cast
+                });
+                // The others read it as an integer again, from the first one on.
+                let reads = |f: &Function, i: Inst| {
+                    let mut found = false;
+                    f.for_each_arg(i, |v| found |= v == p);
+                    found
+                };
+                if let Some(first) = insts.iter().position(|&i| reads(f, i)) {
+                    let (ci, cv) = make1(f, InstData::Unary { op: UnaryOp::Bitcast, ty: Type::I128, arg: np }, Type::I128);
+                    for &i in &insts[first..] {
+                        f.map_args(i, |v| if v == p { cv } else { v });
+                    }
+                    insts.insert(first, ci);
+                }
+                f.blocks[x.index()].insts = insts;
+            }
+            changed = true;
         }
     }
     if changed {

@@ -1,5 +1,6 @@
 //! Sections and symbols of ELF (32/64-bit), Mach-O (64-bit), PE/COFF and
-//! WebAssembly files, read directly: what `forge size` measures.
+//! WebAssembly files (modules, and the components of `wasm32-wasip2`), read
+//! directly: what `forge size` measures.
 
 use std::borrow::Cow;
 
@@ -44,7 +45,8 @@ pub struct Symbol {
 
 #[derive(Debug, Clone)]
 pub struct Binary {
-    /// `ELF 64-bit`, `Mach-O 64-bit`, `PE32+`, `COFF`, `WebAssembly`...
+    /// `ELF 64-bit`, `Mach-O 64-bit`, `PE32+`, `COFF`, `WebAssembly`,
+    /// `WebAssembly component`...
     pub format: String,
     pub arch: String,
     pub file_size: u64,
@@ -58,7 +60,7 @@ pub fn parse(data: &[u8]) -> Result<Binary, String> {
     let mut bin = if data.starts_with(b"\x7fELF") {
         elf(data)
     } else if data.starts_with(b"\0asm") {
-        wasm(data)
+        if wasm_layer(data) == Some(0) { wasm(data) } else { wasm_component(data) }
     } else if data.starts_with(b"MZ") {
         pe(data)
     } else if data.len() >= 4 && matches!(u32::from_le_bytes(data[..4].try_into().unwrap()), 0xfeed_facf | 0xfeed_face) {
@@ -635,6 +637,14 @@ impl<'a> Leb<'a> {
         }
         Ok(())
     }
+    /// A value or reference type: one byte, except `(ref null? ht)`, whose
+    /// heap type follows as an s33.
+    fn valtype(&mut self) -> Result<(), String> {
+        if matches!(self.u8()?, 0x63 | 0x64) {
+            self.uleb()?;
+        }
+        Ok(())
+    }
 }
 
 fn wasm_section_name(id: u8) -> &'static str {
@@ -656,7 +666,144 @@ fn wasm_section_name(id: u8) -> &'static str {
     }
 }
 
+/// The layer of a WebAssembly binary, the last two bytes of its header:
+/// `0` for a core module, `1` for a component. `None` without a whole
+/// header.
+fn wasm_layer(data: &[u8]) -> Option<u16> {
+    data.get(6..8).map(|layer| u16::from_le_bytes([layer[0], layer[1]]))
+}
+
+/// The header of a core module: version 1, layer 0.
+const WASM_MODULE_HEADER: &[u8; 8] = b"\0asm\x01\0\0\0";
+/// The header of a component: version 0x0d, layer 1 (`wasm-component-ld`,
+/// the linker of `wasm32-wasip2`).
+const WASM_COMPONENT_HEADER: &[u8; 8] = b"\0asm\x0d\0\x01\0";
+/// How many components may be nested in one another.
+const WASM_COMPONENT_DEPTH: u32 = 64;
+
+fn wasm_component_section_name(id: u8) -> Option<&'static str> {
+    Some(match id {
+        2 => "core instance",
+        3 => "core type",
+        5 => "instance",
+        6 => "alias",
+        7 => "type",
+        8 => "canon",
+        9 => "start",
+        10 => "import",
+        11 => "export",
+        12 => "value",
+        _ => return None,
+    })
+}
+
+/// What a component holds: its own sections and the ones of the core
+/// modules in it, each name once with the sizes added up, and the symbols
+/// of every module.
+#[derive(Default)]
+struct WasmComponent {
+    sections: Vec<Section>,
+    by_name: std::collections::HashMap<String, usize>,
+    symbols: Vec<Symbol>,
+    modules: u64,
+    /// The modules whose functions have no name.
+    unnamed: u64,
+}
+
+impl WasmComponent {
+    /// Adds `size` bytes to the section `name`; its index.
+    fn add(&mut self, name: String, kind: SectionKind, size: u64) -> usize {
+        let index = *self.by_name.entry(name).or_insert_with_key(|name| {
+            self.sections.push(Section { name: name.clone(), size: 0, kind });
+            self.sections.len() - 1
+        });
+        self.sections[index].size = self.sections[index].size.saturating_add(size);
+        index
+    }
+
+    /// The sections of the component `data` (its header was checked), and
+    /// of what is nested in it. Every byte after the header is counted
+    /// once: a core module as its own sections plus `core module header`
+    /// (the component section's id and length, and the module's header), a
+    /// nested component likewise.
+    fn read(&mut self, data: &[u8], depth: u32) -> Result<(), String> {
+        let mut p = Leb { d: data, pos: 8 };
+        while p.pos < data.len() {
+            let start = p.pos;
+            let id = p.u8()?;
+            let len = p.uleb()?;
+            let payload = p.bytes(len)?;
+            let total = (p.pos - start) as u64;
+            // What wraps a nested module or component: all but its sections.
+            let wrapper = total - (payload.len() as u64).saturating_sub(8);
+            match id {
+                0 => {
+                    let n = Leb { d: payload, pos: 0 }.name()?;
+                    let kind = if n == "component-name" { SectionKind::Debug } else { SectionKind::Other };
+                    self.add(format!("component custom {n}"), kind, total);
+                }
+                1 => {
+                    let k = self.modules;
+                    self.modules += 1;
+                    if !payload.starts_with(WASM_MODULE_HEADER) {
+                        return Err(format!("wasm: core module {k} of the component has no module header"));
+                    }
+                    let module = wasm_module(payload, &format!("module[{k}].")).map_err(|e| format!("{e} (core module {k} of the component)"))?;
+                    self.unnamed += module.note.is_some() as u64;
+                    self.add("core module header".into(), SectionKind::Other, wrapper);
+                    let sections: Vec<usize> = module.sections.into_iter().map(|s| self.add(s.name, s.kind, s.size)).collect();
+                    self.symbols.extend(module.symbols.into_iter().map(|s| Symbol { section: sections[s.section], ..s }));
+                }
+                4 => {
+                    if !payload.starts_with(WASM_COMPONENT_HEADER) {
+                        return Err("wasm: a nested component has no component header".into());
+                    }
+                    if depth >= WASM_COMPONENT_DEPTH {
+                        return Err(format!("wasm: more than {WASM_COMPONENT_DEPTH} components nested in one another"));
+                    }
+                    self.add("component header".into(), SectionKind::Other, wrapper);
+                    self.read(payload, depth + 1)?;
+                }
+                _ => {
+                    let name = wasm_component_section_name(id).map_or_else(|| format!("component section {id}"), |name| format!("component {name}"));
+                    self.add(name, SectionKind::Other, total);
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// A WebAssembly component (`wasm32-wasip2`): sections of its own (types,
+/// imports, exports, canonical functions...) around core modules, the
+/// program and the adapters the linker adds, and nested components. The
+/// code is in the core modules: each is read as a module of its own
+/// ([`wasm_module`]).
+fn wasm_component(data: &[u8]) -> Result<Binary, String> {
+    if data.len() < 8 {
+        return Err("wasm: truncated header".into());
+    }
+    if !data.starts_with(WASM_COMPONENT_HEADER) {
+        let (version, layer) = (u16::from_le_bytes([data[4], data[5]]), u16::from_le_bytes([data[6], data[7]]));
+        return Err(format!("wasm: unsupported version {version:#x} of layer {layer} (a component is version 0xd of layer 1)"));
+    }
+    let mut c = WasmComponent::default();
+    c.read(data, 0)?;
+    let note = if c.modules == 0 {
+        Some("no core module in the component".to_string())
+    } else {
+        (c.unnamed > 0).then(|| format!("no `name` section in {} of {} core modules: their functions are numbered", c.unnamed, c.modules))
+    };
+    Ok(Binary { format: "WebAssembly component".into(), arch: "wasm32".into(), file_size: 0, sections: c.sections, symbols: c.symbols, note })
+}
+
 fn wasm(data: &[u8]) -> Result<Binary, String> {
+    wasm_module(data, "")
+}
+
+/// A core module. `unnamed` starts the name of a function that has none
+/// (`func[3]`): the module it is in, for the modules of a component.
+fn wasm_module(data: &[u8], unnamed: &str) -> Result<Binary, String> {
     if data.len() < 8 {
         return Err("wasm: truncated header".into());
     }
@@ -703,12 +850,12 @@ fn wasm(data: &[u8]) -> Result<Binary, String> {
                             imported_funcs += 1;
                         }
                         1 => {
-                            s.u8()?;
+                            s.valtype()?;
                             s.limits()?;
                         }
                         2 => s.limits()?,
                         3 => {
-                            s.u8()?;
+                            s.valtype()?;
                             s.u8()?;
                         }
                         4 => {
@@ -759,7 +906,7 @@ fn wasm(data: &[u8]) -> Result<Binary, String> {
     if let Some(code) = code_section {
         for (i, size) in bodies.iter().enumerate() {
             let idx = imported_funcs + i as u64;
-            let name = names.get(&idx).or_else(|| export_names.get(&idx)).cloned().unwrap_or_else(|| format!("func[{idx}]"));
+            let name = names.get(&idx).or_else(|| export_names.get(&idx)).cloned().unwrap_or_else(|| format!("{unnamed}func[{idx}]"));
             symbols.push(Symbol { name, size: *size, section: code });
         }
     }
@@ -827,10 +974,17 @@ fn wasm_linking(
                 1 => {
                     let n = t.name()?;
                     if flags & UNDEFINED == 0 {
-                        let seg = t.uleb()?;
-                        t.uleb()?;
-                        let size = t.uleb()?;
-                        data_syms.push((n, seg, size));
+                        if flags & 0x3 == 0x3 {
+                            // Common (WASM_SYM_BINDING_COMMON): no segment,
+                            // a size and a one-byte alignment.
+                            t.uleb()?;
+                            t.u8()?;
+                        } else {
+                            let seg = t.uleb()?;
+                            t.uleb()?;
+                            let size = t.uleb()?;
+                            data_syms.push((n, seg, size));
+                        }
                     }
                 }
                 3 => {
@@ -887,5 +1041,73 @@ mod tests {
         let sizes: Vec<u64> = bin.symbols.iter().map(|s| s.size).collect();
         assert_eq!(sizes, [2, 130]);
         assert_eq!(bin.sections.last().unwrap().kind, SectionKind::Code);
+    }
+
+    #[test]
+    fn wasm_imports_of_a_reference_type_are_read_whole() {
+        // A global and a table of `(ref null 0)`: 0x63 is followed by the
+        // heap type, an s33. Read as one byte, it becomes the next import.
+        let mut w = b"\0asm\x01\0\0\0".to_vec();
+        w.extend_from_slice(&[1, 4, 1, 0x60, 0, 0]); // type: 1 type, () -> ()
+        let imports: [&[u8]; 3] = [
+            &[3, b'e', b'n', b'v', 1, b'g', 3, 0x63, 0, 0], // global (ref null 0), immutable
+            &[3, b'e', b'n', b'v', 1, b't', 1, 0x63, 0, 0, 1], // table (ref null 0), min 1
+            &[3, b'e', b'n', b'v', 1, b'f', 0, 0], // function, type 0
+        ];
+        let mut import = vec![imports.len() as u8];
+        for i in imports {
+            import.extend_from_slice(i);
+        }
+        w.push(2); // import section
+        w.extend_from_slice(&leb(import.len()));
+        w.extend_from_slice(&import);
+        w.extend_from_slice(&[3, 2, 1, 0]); // function: 1 function of type 0
+        w.extend_from_slice(&[10, 4, 1, 2, 0, 0x0b]); // code: 1 body (no locals, end)
+        // name: the defined function (index 1) is "named"
+        let mut name = vec![4];
+        name.extend_from_slice(b"name");
+        name.push(1); // subsection: function names
+        let mut sub = vec![1, 1, 5];
+        sub.extend_from_slice(b"named");
+        name.extend_from_slice(&leb(sub.len()));
+        name.extend_from_slice(&sub);
+        w.push(0);
+        w.extend_from_slice(&leb(name.len()));
+        w.extend_from_slice(&name);
+        let bin = parse(&w).unwrap();
+        let syms: Vec<(&str, u64)> = bin.symbols.iter().map(|s| (s.name.as_str(), s.size)).collect();
+        assert_eq!(syms, [("named", 2)]);
+    }
+
+    #[test]
+    fn wasm_common_data_symbols_keep_the_rest_of_the_symbol_table() {
+        // The linking symbol table: a function, a common data symbol (no
+        // segment: a size and a one-byte alignment), then another function.
+        // Read as segment/offset/size, the common symbol takes the next
+        // symbol kind, and the second function loses its name.
+        let mut w = b"\0asm\x01\0\0\0".to_vec();
+        w.extend_from_slice(&[1, 4, 1, 0x60, 0, 0]); // type: 1 type, () -> ()
+        w.extend_from_slice(&[3, 3, 2, 0, 0]); // function: 2 functions of type 0
+        w.extend_from_slice(&[10, 7, 2, 2, 0, 0x0b, 2, 0, 0x0b]); // code: 2 bodies
+        let mut syms = vec![3]; // 3 symbols
+        syms.extend_from_slice(&[0, 0, 0, 5]); // function 0, defined
+        syms.extend_from_slice(b"first");
+        syms.extend_from_slice(&[1, 3, 6]); // data symbol, common
+        syms.extend_from_slice(b"common");
+        syms.extend_from_slice(&[4, 2]); // size 4, alignment 2
+        syms.extend_from_slice(&[0, 0, 1, 6]); // function 1, defined
+        syms.extend_from_slice(b"second");
+        let mut linking = vec![2, 8]; // version 2, symbol table
+        linking.extend_from_slice(&leb(syms.len()));
+        linking.extend_from_slice(&syms);
+        let mut payload = leb(7);
+        payload.extend_from_slice(b"linking");
+        payload.extend_from_slice(&linking);
+        w.push(0); // custom section
+        w.extend_from_slice(&leb(payload.len()));
+        w.extend_from_slice(&payload);
+        let bin = parse(&w).unwrap();
+        let syms: Vec<(&str, u64)> = bin.symbols.iter().map(|s| (s.name.as_str(), s.size)).collect();
+        assert_eq!(syms, [("first", 2), ("second", 2)]);
     }
 }

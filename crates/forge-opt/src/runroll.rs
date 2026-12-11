@@ -130,7 +130,7 @@ fn find(f: &Function, done: &[Block]) -> Option<Plan> {
         }
         let h = l.header;
         if l.blocks.len() == 1 {
-            if let Some(p) = find_self_loop(f, h) {
+            if let Some(p) = find_self_loop(f, cfg, h) {
                 return Some(p);
             }
             continue;
@@ -227,7 +227,7 @@ fn find(f: &Function, done: &[Block]) -> Option<Plan> {
 
 /// `H(..): ...; brif c, H(back..), E(..)` with `c` = `p' != end` (or the
 /// `==` form exiting), `p'` = `p + k` the back-edge value of param `p`.
-fn find_self_loop(f: &Function, h: Block) -> Option<Plan> {
+fn find_self_loop(f: &Function, cfg: &forge_ir::analysis::Cfg, h: Block) -> Option<Plan> {
     if f.blocks[h.index()].cold || f.block_insts(h).len() > MAX_BODY {
         return None;
     }
@@ -274,7 +274,7 @@ fn find_self_loop(f: &Function, h: Block) -> Option<Plan> {
     let &InstData::Binary { op: BinaryOp::Iadd, args: [a, c] } = f.value_inst_data(args[iv])? else { return None };
     let step = if strip(a) == pv { iconst_of(f, c) } else if strip(c) == pv { iconst_of(f, a) } else { None };
     let (ty, step) = step?;
-    if step == 0 || ty != f.value_type(pv) || guard_distance(ty, step).is_none() {
+    if step == 0 || ty != f.value_type(pv) || guard_distance(ty, step).is_none() || crate::vectorize::is_vector_tail(f, cfg, h, iv) {
         return None;
     }
     // H's values reach the outside only through the exit edge's arguments.

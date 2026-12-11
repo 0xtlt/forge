@@ -82,6 +82,7 @@ passes a value that starts with `-`.
 targets:
   macos-arm64, macos-x64, linux-x64 (musl), linux-arm64 (musl), linux-x64-gnu, linux-arm64-gnu,
   windows-x64 (msvc), windows-gnu, wasm (wasm32-unknown-unknown), wasi (wasm32-wasip1),
+  wasip2 (wasm32-wasip2, a component),
   macos / linux / linux-musl / linux-gnu (the host's architecture), host,
   all-desktop (macos-arm64, macos-x64, linux-x64, linux-arm64, windows-x64)
 
@@ -103,6 +104,9 @@ const LINUX_ARM64_GNU: &str = "aarch64-unknown-linux-gnu";
 const LINUX_X64_GNU: &str = "x86_64-unknown-linux-gnu";
 const WASM: &str = "wasm32-unknown-unknown";
 const WASI: &str = "wasm32-wasip1";
+/// WASI 0.2: the output is a component, not a core module. `wasi` stays
+/// the name of WASI 0.1, as in rustc's `wasm32-wasi` before it.
+const WASIP2: &str = "wasm32-wasip2";
 
 /// Short names of targets.
 const ALIASES: &[(&str, &[&str])] = &[
@@ -122,6 +126,7 @@ const ALIASES: &[(&str, &[&str])] = &[
     ("wasm32", &[WASM]),
     ("wasi", &[WASI]),
     ("wasip1", &[WASI]),
+    ("wasip2", &[WASIP2]),
     ("all-desktop", &[MACOS_ARM64, MACOS_X64, LINUX_X64_MUSL, LINUX_ARM64_MUSL, wrapper::WINDOWS_MSVC]),
 ];
 
@@ -189,10 +194,17 @@ fn target_label(triple: &str) -> String {
 /// order they were first named.
 fn resolve_targets(specs: &[String], resolver: &Resolver) -> Result<Vec<Target>, String> {
     let mut targets: Vec<Target> = Vec::new();
-    for spec in specs.iter().flat_map(|list| list.split(',')).map(str::trim).filter(|s| !s.is_empty()) {
-        for triple in resolve_spec(spec, resolver)? {
-            if !targets.iter().any(|t| t.triple == triple) {
-                targets.push(Target { label: target_label(&triple), triple, requested: spec.to_string() });
+    for spec in specs {
+        // A target specification is a path, and a path can have a comma: a
+        // value that names one is not a list.
+        let whole = spec.trim();
+        let one = whole.contains(',') && (whole.contains('/') || whole.ends_with(".json")) && resolve_spec(whole, resolver).is_ok();
+        let names: Vec<&str> = if one { vec![whole] } else { spec.split(',').map(str::trim).filter(|s| !s.is_empty()).collect() };
+        for name in names {
+            for triple in resolve_spec(name, resolver)? {
+                if !targets.iter().any(|t| t.triple == triple) {
+                    targets.push(Target { label: target_label(&triple), triple, requested: name.to_string() });
+                }
             }
         }
     }
@@ -1784,6 +1796,7 @@ mod tests {
             ("wasm32", &["wasm32-unknown-unknown"]),
             ("wasi", &["wasm32-wasip1"]),
             ("wasip1", &["wasm32-wasip1"]),
+            ("wasip2", &["wasm32-wasip2"]),
             (
                 "all-desktop",
                 &["aarch64-apple-darwin", "x86_64-apple-darwin", "x86_64-unknown-linux-musl", "aarch64-unknown-linux-musl", "x86_64-pc-windows-msvc"],
@@ -1872,6 +1885,26 @@ mod tests {
     }
 
     #[test]
+    fn a_target_specification_path_may_have_a_comma() {
+        let dir = crate::store::test_dir("dist-spec-comma");
+        let spec = dir.join("board,rev2.json");
+        fs::write(&spec, "{}").unwrap();
+        let spec = spec.display().to_string();
+        let resolver = Resolver { host: &|| ARM_MAC.to_string(), known: &|triple| known(triple) || Path::new(triple).is_file() };
+        // The whole path is one specification, not a list `.../board` and
+        // `rev2.json`.
+        let targets = resolve_targets(&strings(&[spec.as_str()]), &resolver).unwrap();
+        assert_eq!(targets.len(), 1);
+        assert_eq!((targets[0].label.as_str(), targets[0].triple.as_str()), ("board,rev2", spec.as_str()));
+        // A list without a path is still a list.
+        assert_eq!(on(ARM_MAC, &["wasi,linux-x64"]).unwrap(), [WASI, LINUX_X64_MUSL]);
+        // `wasi` is WASI 0.1; WASI 0.2 has its own name.
+        assert_eq!(on(ARM_MAC, &["wasi,wasip1,wasip2,wasm32-wasip2"]).unwrap(), [WASI, WASIP2]);
+        assert!(wrapper::supported_target(WASIP2));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn names_of_artifacts_stay_in_the_output_directory() {
         for wrong in ["", "..", "1..2", "../1.0", "1/2", "1\\2", "1 2", "1\n2", "..\\x"] {
             let err = name_component("version", wrong).unwrap_err();
@@ -1914,6 +1947,7 @@ mod tests {
         assert_eq!(Format::Auto.for_target(wrapper::WINDOWS_GNU), Format::Zip);
         assert_eq!(Format::Auto.for_target(WASM), Format::Raw);
         assert_eq!(Format::Auto.for_target(WASI), Format::Raw);
+        assert_eq!(Format::Auto.for_target(WASIP2), Format::Raw);
         assert_eq!(Format::TarGz.for_target(WASI), Format::TarGz);
         assert_eq!(Format::Zip.for_target(MACOS_ARM64), Format::Zip);
         for name in ["auto", "tar.gz", "zip", "none"] {
@@ -1922,6 +1956,7 @@ mod tests {
         assert_eq!(Format::parse("tgz"), Some(Format::TarGz));
         assert!(parse_format("7z").unwrap_err().contains("unknown format `7z`"));
         assert_eq!([exe_suffix(MACOS_ARM64), exe_suffix(wrapper::WINDOWS_MSVC), exe_suffix(WASI)], ["", ".exe", ".wasm"]);
+        assert_eq!(exe_suffix(WASIP2), ".wasm");
         assert_eq!(exe_suffix("x86_64-unknown-uefi"), ".efi");
     }
 
@@ -2361,7 +2396,8 @@ mod tests {
         let dir = crate::store::test_dir("dist-tar");
         fs::create_dir_all(&dir).unwrap();
         fs::write(dir.join("a.tar.gz"), &archive).unwrap();
-        if system(&dir, "tar", &["-xzf", "a.tar.gz"]).is_some() {
+        // `-p`: the modes of the archive, not those the umask leaves.
+        if system(&dir, "tar", &["-xpzf", "a.tar.gz"]).is_some() {
             assert_eq!(fs::read(dir.join("demo-1.0.0-x/demo")).unwrap(), entries[1].data);
             assert_eq!(fs::read(dir.join("demo-1.0.0-x/README.md")).unwrap(), b"# demo\n");
             #[cfg(unix)]

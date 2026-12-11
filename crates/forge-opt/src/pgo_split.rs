@@ -74,7 +74,7 @@ fn is_rejoin_returnable_type(ty: Type) -> bool {
 
 #[inline]
 fn is_outline_param_type(ty: Type) -> bool {
-    ty != Type::V128
+    !ty.is_vector()
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

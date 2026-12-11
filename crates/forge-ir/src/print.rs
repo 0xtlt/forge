@@ -148,8 +148,8 @@ fn write_decls(out: &mut String, d: &ModuleDecls, has_body: impl Fn(FuncId) -> b
     if d.ptr_32 {
         writeln!(out, "ptr32")?;
     }
-    if d.wasm_simd {
-        writeln!(out, "wasm_simd")?;
+    for keyword in d.wasm_features.keywords() {
+        writeln!(out, "{keyword}")?;
     }
     if d.unwind {
         writeln!(out, "unwind")?;
@@ -209,11 +209,17 @@ fn write_decls(out: &mut String, d: &ModuleDecls, has_body: impl Fn(FuncId) -> b
         if dd.used {
             out.push_str(" used");
         }
+        if dd.compiler_used {
+            out.push_str(" compiler_used");
+        }
         if let Some(s) = &dd.section {
             out.push_str(" section ");
             write_bytes(out, s.as_bytes());
         }
         writeln!(out)?;
+    }
+    for a in &d.data_aliases {
+        writeln!(out, "data_alias @{} {} @{}", a.name, a.linkage.name(), d.datas[a.target.index()].name)?;
     }
     Ok(())
 }
@@ -495,6 +501,8 @@ pub fn write_inst(out: &mut String, f: &Function, decls: Option<&ModuleDecls>, i
         }
         InstData::VBitmask { shape, arg } => write!(out, "vbitmask.{shape} {}", r(arg)),
         InstData::VReduce { op, shape, arg } => write!(out, "vreduce_{}.{shape} {}", op.name(), r(arg)),
+        InstData::VConcat { args } => write!(out, "vconcat {}, {}", r(args[0]), r(args[1])),
+        InstData::VHalf { hi, arg } => write!(out, "vhalf.{} {}", if hi { "hi" } else { "lo" }, r(arg)),
         InstData::Jump { ref dest } => {
             out.push_str("jump ");
             write_bc(out, f, dest)

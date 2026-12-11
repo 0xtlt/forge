@@ -4,7 +4,7 @@ The headline numbers below are the ones published on [forge.prismsdk.dev](https:
 
 ## Method
 
-- **Machine:** Apple M4 Pro (14 cores).
+- **Machine:** Apple M4 Pro (14 cores) for the headline results and the detailed measurements. The [Linux x86-64 section](#linux-x86-64-amd-ryzen-7-pro-8700ge-zen-4-16-threads) was measured on an AMD Ryzen 7 PRO 8700GE and states its own method.
 - **Toolchain:** `nightly-2026-11-13` (`rustc 1.102.0-nightly (8eb778d04 2026-11-12)`). Its LLVM is **23.1.5**, so "LLVM" below means the same rustc with its default backend.
 - **Runs:** interleaved (Cargo, then Forge, then Cargo, and so on), so machine load affects both sides equally. The headline numbers are medians. The in-repo tables give the minimum of N runs, as noted.
 - **Workloads:**
@@ -13,7 +13,7 @@ The headline numbers below are the ones published on [forge.prismsdk.dev](https:
   - The single-file programs in [`bench/programs`](../bench/programs).
 - **Correctness:** every benchmark program prints the same output with both backends.
 
-## Headline results
+## Headline results (Apple M4 Pro)
 
 ### Build times: Cargo vs MBX vs Forge
 
@@ -54,7 +54,7 @@ Forge has compiled `rustc` itself:
 | `libLLVM` linked | yes | **0 MB** |
 | Startup | 22 ms | **10 ms** |
 
-## Detailed measurements
+## Detailed measurements (Apple M4 Pro)
 
 These tables come from the [engineering notes](engineering-notes.md), which have the full context. Each was measured on its own date, so results move between tables as the backend improves.
 
@@ -107,17 +107,120 @@ An earlier run of the ten programs in `bench/programs`. Each range covers two ru
 
 Results depend on the workload. On `syn` (parsing 11 MB of Rust), the same measurement series had Forge executing 15% fewer instructions than LLVM, at 0.89–0.92× LLVM's cycles. The [engineering notes](engineering-notes.md#runtime-on-real-crates--o3) trace each change.
 
-### Linux
+### Linux containers on the M4 Pro
 
 From containers on the same M4 Pro, minimum of 7 interleaved runs:
 
 - **aarch64 Linux:** the ten benchmarks run at 0.97× LLVM's time (geometric mean). `syn` runs 1.14× faster and compiles with 3.5× less CPU.
 - **x86-64 Linux** (emulated, so indicative only): `syn` compiles with 3.3× less CPU and runs 1.10× faster.
 
+## Linux x86-64 (AMD Ryzen 7 PRO 8700GE, Zen 4, 16 threads)
+
+Measured on **2026-12-10** on the `v0.2.0` release candidate (`main` at `1b063eb`, #1123), built with `cargo build --workspace --release --locked` and installed with `forge setup --backend`.
+
+- **Machine:** AMD Ryzen 7 PRO 8700GE (Zen 4, 16 threads), Linux 6.12, in an Ubuntu 24.04 container (`podman`) with no network during builds and runs.
+- **Toolchain:** `nightly-2026-11-13` (`rustc 1.102.0-nightly (8eb778d04 2026-11-12)`, LLVM 23.1.5), target `x86_64-unknown-linux-gnu`, default target CPU.
+- **Runs:** interleaved between the two sides. The tables give medians, with the number of samples.
+- **Correctness:** every program and kernel below prints the same output with both backends.
+
+### Run time on single-file programs
+
+The 13 programs in [`bench/programs`](../bench/programs), each compiled once per backend with `rustc -Copt-level=3 -Cpanic=abort -Cdebuginfo=0` (the flags of `bench/run.py --opt 3`), then run 7 times. Median wall time:
+
+| Program | LLVM | Forge | Forge / LLVM |
+|---|---:|---:|---:|
+| `fannkuch` | 153.29 ms | 128.82 ms | 0.84× |
+| `binary_trees` | 881.96 ms | 802.87 ms | 0.91× |
+| `push_bytes` | 370.07 ms | 354.49 ms | 0.96× |
+| `spectral_norm` | 153.61 ms | 148.39 ms | 0.97× |
+| `hashmap` | 108.04 ms | 105.20 ms | 0.97× |
+| `strings` | 54.09 ms | 53.21 ms | 0.98× |
+| `sieve` | 180.06 ms | 177.88 ms | 0.99× |
+| `dyn_dispatch` | 348.57 ms | 344.62 ms | 0.99× |
+| `sort` | 340.15 ms | 337.60 ms | 0.99× |
+| `matmul` | 71.56 ms | 71.75 ms | 1.00× |
+| `threaded_interp` | 51.72 ms | 54.78 ms | 1.06× |
+| `mandelbrot` | 669.24 ms | 712.81 ms | 1.07× |
+| `nbody` | 146.58 ms | 161.11 ms | 1.10× |
+| **geometric mean** | | | **0.985×** |
+
+Forge's binaries take 1.5% less time than LLVM 23.1.5's (geometric mean, 0.983× on the minimum of the 7 runs). Compiling each file took LLVM 1.42× as long as Forge (geometric mean, one compilation per program and backend).
+
+### Build time on `ripgrep`
+
+`ripgrep` 14.1.1 (`4649aa9`), built with `-j16 --locked`. `cargo` is the same nightly with its LLVM backend. Wall time, and CPU time (user + sys of the command and its children) where given.
+
+Cold builds, with `target/` removed before each one and `forge` run with `--no-store` (median of 2):
+
+| Command | cargo: wall / CPU | forge: wall / CPU | forge vs cargo (wall) |
+|---|---:|---:|---:|
+| `build` | 4.158 s / 18.4 s | 2.806 s / 17.4 s | **1.48×** |
+| `build --release` | 6.973 s / 63.8 s | 3.771 s / 25.2 s | **1.85×** |
+| `check` | 2.306 s / 7.3 s | 1.549 s / 10.2 s | **1.49×** |
+
+`forge check` finishes sooner but uses more CPU than `cargo check`.
+
+A fresh copy of the sources in another directory, with the store on:
+
+| Checkout | `forge build` | `forge build --release` |
+|---|---:|---:|
+| First, empty store (1 sample) | 2.440 s (40 units compiled) | 3.694 s (40 units compiled) |
+| Second and later, warm store (median of 3) | **0.111 s** (40 of 40 units from the store) | **0.093 s** (40 of 40 units from the store) |
+| Cold `cargo`, from the table above | 4.158 s | 6.973 s |
+
+A second checkout builds 37× (dev) and 75× (release) faster than a cold Cargo build, and compiles nothing. This filesystem cannot clone files, so the store hardlinked and copied its files into `target/` (98.0 MB for dev, 49.7 MB for release).
+
+Edit loop in one checkout, store on, one line appended to `crates/core/main.rs` before each edit step (median of 7, release median of 3):
+
+| Step | cargo | forge | forge vs cargo |
+|---|---:|---:|---:|
+| No-op `build` | 0.024 s | 0.024 s | 1.0× |
+| Edit, `build` | 0.300 s | 0.276 s | 1.09× |
+| Edit, `build --release` | 2.150 s | 0.639 s | **3.4×** |
+| Edit, `check` | 0.118 s | 0.124 s | 0.95× |
+| `build` after that `check` | 0.297 s | 0.269 s | 1.10× |
+| `check` again, no edit | 0.024 s | 0.024 s | 1.0× |
+
+Alternating `build` and `check` recompiles no dependency with either tool: each step after an edit compiles the edited crate only. The four `rg` binaries (dev and release, both tools) return the same counts for `rg -c 'fn ' crates`.
+
+### Crypto, hash and auto-vectorization kernels
+
+20 kernels over published crates (`sha2` 0.10.9, `sha1` 0.10.7, `blake3` 1.8.9 with its `pure` feature, `memchr` 2.8.4, `rand_chacha` 0.3.1, `chacha20` 0.9.1, `xxhash-rust` 0.8.21, `ahash` 0.8.17, `crc32fast` 1.5.6, `curve25519-dalek` 4.1.3, `miniz_oxide` 0.8.9) and seven iterator loops over a slice. `cargo build --release` against `forge build --release --no-store --no-llvm-fallback`, with the prebuilt standard library in both. One process pinned to one core, 4 interleaved runs of 7 repetitions, median. The checksums of every kernel are the same with both backends.
+
+This harness was written for this measurement and is self-contained. It is not in the repository, so these numbers have no script here to reproduce them.
+
+| Kernel | Forge / LLVM |
+|---|---:|
+| `av_min_u32` (`iter().copied().min()`) | 0.30× |
+| `av_max_u32` (`iter().copied().max()`) | 0.39× |
+| `av_fold_u32` (`fold(0, u32::wrapping_add)`) | 0.51× |
+| `av_sum_u32` (`iter().sum()`) | 0.51× |
+| `av_sum_u8` (`iter().sum()`) | 0.52× |
+| `blake3` | 0.94× |
+| `ahash` | 0.95× |
+| `sha256` | 1.00× |
+| `av_for_sum_u32` (a `for` loop) | 1.00× |
+| `memchr` | 1.00× |
+| `xxh3_128` | 1.00× |
+| `sha1` | 1.00× |
+| `xxh3_64` | 1.01× |
+| `sha512` | 1.02× |
+| `chacha20_rng_fill` (`rand_chacha`) | 1.11× |
+| `inflate` (`miniz_oxide`) | 1.55× |
+| `av_sum_u8_widen_u32` (`map(\|&x\| x as u32).sum()`) | 2.58× |
+| `ed25519_mul` (`curve25519-dalek`) | 2.77× |
+| `crc32` (`crc32fast`) | 3.92× |
+| `chacha20_cipher` (`chacha20`) | 4.37× |
+| **geometric mean** | **1.06×** |
+
+The SHA-1, SHA-2, BLAKE3, `memchr`, XXH3 and `ahash` kernels are at parity with LLVM or faster, and the integer `sum`, `min` and `max` iterator folds run in 0.30–0.52× of LLVM's time. Six kernels are slower than with LLVM: `chacha20_cipher` (4.37×), `crc32` (3.92×), `ed25519_mul` (2.77×), the widening `u8` to `u32` sum (2.58×), `inflate` (1.55×) and `chacha20_rng_fill` (1.11×).
+
+The same harness on the two commits before this tree gives a geometric mean of 2.00× before #1122 (`efadc75`) and 1.16× with #1122 (`10b3363`). #1122 brought five of the iterator folds from 2.8–11.4× to 0.30–0.52×, and #1123 brought `xxh3` from 1.70–1.72× and `ahash` from 1.87× to parity.
+
 ## Reproduce
 
 ```sh
-bench/run.py --opt 3                       # run time + compile time, 10 programs
+bench/run.py --opt 3                       # run time + compile time, 13 programs
 bench/compile.py                           # syn, dev + release, both backends
 bench/compile.py --crate bench/realworld --run-args
 bench/forge_cargo.py --forge target/release/forge --plugin target/release/librustc_codegen_forge.dylib

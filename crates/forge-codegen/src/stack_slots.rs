@@ -146,12 +146,23 @@ pub fn color_stack_slots(
     // Fixed-point provenance propagation across blocks (usually 1-2 rounds).
     let cfg = Cfg::compute(f);
     let rpo = reverse_postorder(f, &cfg);
-    let order: &[Block] = if rpo.len() == f.layout.len() { &rpo } else { &f.layout };
+    let in_rpo = rpo.len() == f.layout.len();
+    let order: &[Block] = if in_rpo { &rpo } else { &f.layout };
 
+    // In reverse postorder, a function without a retreating edge (no loop)
+    // sees every predecessor of a block, and so (SSA) every definition,
+    // before the uses: the first round reaches the fixed point and a second
+    // one would only confirm it. Debug builds still run it, and check.
+    let mut visited = vec![false; if in_rpo { f.blocks.len() } else { 0 }];
+    let mut acyclic = false;
     let mut prov_settled = false;
-    for _round in 0..8 {
+    for round in 0..8 {
         let mut changed = false;
+        let mut retreats = false;
         for &b in order {
+            if round == 0 && in_rpo {
+                visited[b.index()] = true;
+            }
             for &inst in f.block_insts(b) {
                 let d = *f.inst(inst);
                 match d {
@@ -248,6 +259,9 @@ pub fn color_stack_slots(
             }
             if let Some(term) = f.terminator(b) {
                 f.for_each_dest(term, |dest| {
+                    if round == 0 && in_rpo && visited[dest.block.index()] {
+                        retreats = true;
+                    }
                     let params = f.block_params(dest.block);
                     for (&arg, &param) in f.list(dest.args).iter().zip(params) {
                         let a = origin[f.resolve(arg).index()];
@@ -259,7 +273,11 @@ pub fn color_stack_slots(
                 });
             }
         }
-        if !changed {
+        debug_assert!(!(round == 1 && acyclic && changed), "stack slot provenance of loop-free {} moved after one round", f.name);
+        if round == 0 {
+            acyclic = in_rpo && !retreats;
+        }
+        if !changed || (acyclic && !cfg!(debug_assertions)) {
             prov_settled = true;
             break;
         }
@@ -490,15 +508,22 @@ pub fn color_stack_slots(
     let mut read_gen = vec![0u64; nb * w];
     let mut full_kill = vec![0u64; nb * w];
     let mut block_first_kill: Vec<SmallVec<[(u32, u32); 4]>> = vec![SmallVec::new(); nb];
+    // Per slot, within the current block: the bytes its stores cover so far
+    // and where its first write is. `written` lists the slots that have
+    // them set, so a block resets only those (a function of hundreds of
+    // slots has thousands of blocks that write one or two).
     let mut byte_mask = vec![0u64; na];
     let mut first_write_idx = vec![u32::MAX; na];
+    let mut written: Vec<u32> = Vec::new();
 
     for &b in order {
         let bi = b.index();
         let (ts, te) = block_touch_range[bi];
         let inv_idx = block_invoking_idx[bi];
-        byte_mask.fill(0);
-        first_write_idx.fill(u32::MAX);
+        for ai in written.drain(..) {
+            byte_mask[ai as usize] = 0;
+            first_write_idx[ai as usize] = u32::MAX;
+        }
         let tg = &mut touch_gen[bi * w..(bi + 1) * w];
         let rg = &mut read_gen[bi * w..(bi + 1) * w];
         let fk = &mut full_kill[bi * w..(bi + 1) * w];
@@ -531,6 +556,7 @@ pub fn color_stack_slots(
                 if t.write && before_invoke {
                     if first_write_idx[ai] == u32::MAX {
                         first_write_idx[ai] = rel as u32;
+                        written.push(ai as u32);
                     }
                     let mut killed = t.full_kill;
                     if !killed
@@ -564,11 +590,21 @@ pub fn color_stack_slots(
             touched_out[bi * w + k] = touch_gen[bi * w + k];
         }
     }
+    // A round looks again only at the blocks a predecessor of which changed
+    // since their last visit: any other one would compute what it has. The
+    // rounds are those of a visit of every block (same sets after each, as
+    // many of them), without walking thousands of blocks again for the few
+    // that still move.
+    let mut dirty = vec![true; nb];
     let mut fwd_settled = false;
     for _ in 0..32 {
         let mut changed = false;
         for &b in order {
             let bi = b.index();
+            if !std::mem::take(&mut dirty[bi]) {
+                continue;
+            }
+            let mut out_changed = false;
             for k in 0..w {
                 let mut tin = touched_in[bi * w + k];
                 for &p in cfg.preds(b) {
@@ -581,7 +617,13 @@ pub fn color_stack_slots(
                 let tout = tin | touch_gen[bi * w + k];
                 if tout != touched_out[bi * w + k] {
                     touched_out[bi * w + k] = tout;
-                    changed = true;
+                    out_changed = true;
+                }
+            }
+            if out_changed {
+                changed = true;
+                for &s in cfg.succs(b) {
+                    dirty[s.index()] = true;
                 }
             }
         }
@@ -602,11 +644,18 @@ pub fn color_stack_slots(
             read_in[bi * w + k] = read_gen[bi * w + k];
         }
     }
+    // As above, the other way: a block is looked at again when one of its
+    // successors changed.
+    dirty.fill(true);
     let mut settled = false;
     for _ in 0..32 {
         let mut changed = false;
         for &b in order.iter().rev() {
             let bi = b.index();
+            if !std::mem::take(&mut dirty[bi]) {
+                continue;
+            }
+            let mut in_changed = false;
             for k in 0..w {
                 let mut rout = 0u64;
                 for &s in cfg.succs(b) {
@@ -615,7 +664,13 @@ pub fn color_stack_slots(
                 let rin = read_gen[bi * w + k] | (rout & !full_kill[bi * w + k]);
                 if rin != read_in[bi * w + k] {
                     read_in[bi * w + k] = rin;
-                    changed = true;
+                    in_changed = true;
+                }
+            }
+            if in_changed {
+                changed = true;
+                for &p in cfg.preds(b) {
+                    dirty[p.index()] = true;
                 }
             }
         }
@@ -669,6 +724,11 @@ pub fn color_stack_slots(
             }
         }
         let inv_idx = block_invoking_idx[bi];
+        // The block's first kills by position, met from the last one on the
+        // way back (rather than all of them looked at for each instruction).
+        block_first_kill[bi].sort_unstable_by_key(|&(_, kill_rel)| kill_rel);
+        let kills = &block_first_kill[bi];
+        let mut kc = kills.len();
 
         for rel in (0..ninst).rev() {
             let touches = &inst_touches[ts as usize + rel];
@@ -723,10 +783,13 @@ pub fn color_stack_slots(
                     live_read[ai / 64] &= !(1u64 << (ai % 64));
                 }
             }
-            for &(ai, kill_rel) in &block_first_kill[bi] {
-                if kill_rel == rel as u32 {
-                    live_read[ai as usize / 64] &= !(1u64 << (ai as usize % 64));
-                }
+            while kc > 0 && kills[kc - 1].1 > rel as u32 {
+                kc -= 1;
+            }
+            while kc > 0 && kills[kc - 1].1 == rel as u32 {
+                let ai = kills[kc - 1].0 as usize;
+                live_read[ai / 64] &= !(1u64 << (ai % 64));
+                kc -= 1;
             }
             for t in touches {
                 let ai = slot_to_act[t.slot as usize] as usize;
@@ -1261,5 +1324,206 @@ mod tests {
 
         let c = color_stack_slots(&f, &make_decls(), None, &[8, 8], &[8, 8]);
         assert_ne!(c.group_of[0], c.group_of[1]);
+    }
+
+    /// The dataflow rounds look again only at the blocks next to one that
+    /// changed. Here the blocks are walked in layout order (an unreachable
+    /// block keeps the reverse postorder from covering the layout), against
+    /// the flow, so the sets take a round per block to cross the chain and
+    /// then go around the loop: `a` is live across it and keeps apart from
+    /// `b`; `c`, written once `a` is read for the last time, shares with one
+    /// of them.
+    #[test]
+    fn dirty_block_rounds_carry_liveness_through_a_reversed_chain_and_a_loop() {
+        let mut f = Function::new("reversed_loop", Signature::new(&[Type::I64], &[Type::I64]));
+        let s_a = f.create_stack_slot(8, 8);
+        let s_b = f.create_stack_slot(8, 8);
+        let s_c = f.create_stack_slot(8, 8);
+        let mut ssa = SsaState::default();
+        let mut b = FunctionBuilder::new(&mut f, &mut ssa);
+        let entry = b.create_block();
+        let n = b.append_block_param(entry, Type::I64);
+        let dead = b.create_block();
+        let chain: Vec<Block> = (0..12).map(|_| b.create_block()).collect();
+        let header = b.create_block();
+        let i = b.append_block_param(header, Type::I64);
+        let body = b.create_block();
+        let exit = b.create_block();
+
+        b.switch_to_block(entry);
+        let p_a = b.stack_addr(s_a, 0);
+        let k7 = b.iconst(Type::I64, 7);
+        b.store(MemFlags::trusted(), k7, p_a, 0);
+        b.jump(chain[11], &[]);
+
+        b.switch_to_block(dead);
+        let zero = b.iconst(Type::I64, 0);
+        b.ret(&[zero]);
+
+        for k in (1..12).rev() {
+            b.switch_to_block(chain[k]);
+            b.jump(chain[k - 1], &[]);
+        }
+        b.switch_to_block(chain[0]);
+        let z = b.iconst(Type::I64, 0);
+        b.jump(header, &[z]);
+
+        b.switch_to_block(header);
+        let more = b.icmp(IntCC::Ult, i, n);
+        b.brif(more, body, &[], exit, &[]);
+
+        b.switch_to_block(body);
+        let p_b = b.stack_addr(s_b, 0);
+        b.store(MemFlags::trusted(), i, p_b, 0);
+        let v_b = b.load(Type::I64, MemFlags::trusted(), p_b, 0);
+        let one = b.iconst(Type::I64, 1);
+        let next = b.iadd(v_b, one);
+        b.jump(header, &[next]);
+
+        b.switch_to_block(exit);
+        let v_a = b.load(Type::I64, MemFlags::trusted(), p_a, 0);
+        let p_c = b.stack_addr(s_c, 0);
+        b.store(MemFlags::trusted(), v_a, p_c, 0);
+        let v_c = b.load(Type::I64, MemFlags::trusted(), p_c, 0);
+        b.ret(&[v_c]);
+
+        let c = color_stack_slots(&f, &make_decls(), None, &[8, 8, 8], &[8, 8, 8]);
+        assert_ne!(c.group_of[0], c.group_of[1], "a is live across the loop that uses b");
+        assert_eq!(c.groups.len(), 2, "{:?}", c.group_of);
+    }
+
+    /// The bytes a block's stores cover are counted per block: a slot that
+    /// one block overwrites in full with two halves, and the next one with
+    /// one half only, is still read there through the other half, so it
+    /// stays live from the first block into the second and keeps apart from
+    /// `b`, which lives in between.
+    #[test]
+    fn covered_bytes_of_one_block_do_not_complete_a_store_of_the_next() {
+        let mut f = Function::new("halves", Signature::new(&[], &[Type::I64]));
+        let s_a = f.create_stack_slot(8, 8);
+        let s_b = f.create_stack_slot(8, 8);
+        let mut ssa = SsaState::default();
+        let mut b = FunctionBuilder::new(&mut f, &mut ssa);
+        let first = b.create_block();
+        let second = b.create_block();
+
+        b.switch_to_block(first);
+        let p_a = b.stack_addr(s_a, 0);
+        let lo = b.iconst(Type::I32, 1);
+        let hi = b.iconst(Type::I32, 2);
+        b.store(MemFlags::trusted(), lo, p_a, 0);
+        b.store(MemFlags::trusted(), hi, p_a, 4);
+        let whole = b.load(Type::I64, MemFlags::trusted(), p_a, 0);
+        let p_b = b.stack_addr(s_b, 0);
+        b.store(MemFlags::trusted(), whole, p_b, 0);
+        let v_b = b.load(Type::I64, MemFlags::trusted(), p_b, 0);
+        b.jump(second, &[]);
+
+        b.switch_to_block(second);
+        let lo2 = b.iconst(Type::I32, 3);
+        b.store(MemFlags::trusted(), lo2, p_a, 0);
+        let again = b.load(Type::I64, MemFlags::trusted(), p_a, 0);
+        let sum = b.iadd(again, v_b);
+        b.ret(&[sum]);
+
+        let c = color_stack_slots(&f, &make_decls(), None, &[8, 8], &[8, 8]);
+        assert_ne!(c.group_of[0], c.group_of[1]);
+    }
+
+    /// One block that overwrites, then reads, forty slots one after the
+    /// other (half of them in two halves): the first kills are met from the
+    /// last one on the way back, and the forty share one group.
+    #[test]
+    fn many_slots_killed_in_turn_in_one_block_share_one_group() {
+        let n = 40;
+        let mut f = Function::new("in_turn", Signature::new(&[], &[Type::I64]));
+        let slots: Vec<StackSlot> = (0..n).map(|_| f.create_stack_slot(8, 8)).collect();
+        let mut ssa = SsaState::default();
+        let mut b = FunctionBuilder::new(&mut f, &mut ssa);
+        let entry = b.create_block();
+        b.switch_to_block(entry);
+        let mut acc = b.iconst(Type::I64, 0);
+        for (k, &s) in slots.iter().enumerate() {
+            let p = b.stack_addr(s, 0);
+            if k % 2 == 0 {
+                let v = b.iconst(Type::I64, k as i64);
+                b.store(MemFlags::trusted(), v, p, 0);
+            } else {
+                let lo = b.iconst(Type::I32, k as i64);
+                b.store(MemFlags::trusted(), lo, p, 4);
+                b.store(MemFlags::trusted(), lo, p, 0);
+            }
+            let v = b.load(Type::I64, MemFlags::trusted(), p, 0);
+            acc = b.iadd(acc, v);
+        }
+        b.ret(&[acc]);
+
+        let c = color_stack_slots(&f, &make_decls(), None, &vec![8; n], &vec![8; n]);
+        assert_eq!(c.groups.len(), 1, "{:?}", c.group_of);
+    }
+
+    /// A function without a loop settles its pointer origins in one round
+    /// (debug builds run the second one and check it changes nothing): a
+    /// pointer to `a` merged with itself at a join stays `a`'s and lets `a`
+    /// share with `c`, while a join of pointers to `b` and `d` lets both
+    /// escape: written through the join, they stay live to the end and
+    /// keep apart from `e`, used after it.
+    #[test]
+    fn loop_free_pointer_origins_settle_in_one_round() {
+        let mut f = Function::new("diamonds", Signature::new(&[Type::I64], &[Type::I64]));
+        let s_a = f.create_stack_slot(8, 8);
+        let s_b = f.create_stack_slot(8, 8);
+        let s_c = f.create_stack_slot(8, 8);
+        let s_d = f.create_stack_slot(8, 8);
+        let s_e = f.create_stack_slot(8, 8);
+        let mut ssa = SsaState::default();
+        let mut b = FunctionBuilder::new(&mut f, &mut ssa);
+        let entry = b.create_block();
+        let x = b.append_block_param(entry, Type::I64);
+        let left = b.create_block();
+        let right = b.create_block();
+        let join = b.create_block();
+        let q = b.append_block_param(join, Type::I64);
+        let left2 = b.create_block();
+        let right2 = b.create_block();
+        let join2 = b.create_block();
+        let r = b.append_block_param(join2, Type::I64);
+
+        b.switch_to_block(entry);
+        let p_a = b.stack_addr(s_a, 0);
+        b.brif(x, left, &[], right, &[]);
+        b.switch_to_block(left);
+        b.jump(join, &[p_a]);
+        b.switch_to_block(right);
+        b.jump(join, &[p_a]);
+
+        b.switch_to_block(join);
+        b.store(MemFlags::trusted(), x, q, 0);
+        let v_a = b.load(Type::I64, MemFlags::trusted(), q, 0);
+        let p_c = b.stack_addr(s_c, 0);
+        b.store(MemFlags::trusted(), v_a, p_c, 0);
+        let v_c = b.load(Type::I64, MemFlags::trusted(), p_c, 0);
+        b.brif(v_c, left2, &[], right2, &[]);
+
+        b.switch_to_block(left2);
+        let p_b = b.stack_addr(s_b, 0);
+        b.jump(join2, &[p_b]);
+        b.switch_to_block(right2);
+        let p_d = b.stack_addr(s_d, 0);
+        b.jump(join2, &[p_d]);
+
+        b.switch_to_block(join2);
+        b.store(MemFlags::trusted(), v_c, r, 0);
+        let p_e = b.stack_addr(s_e, 0);
+        b.store(MemFlags::trusted(), x, p_e, 0);
+        let v_e = b.load(Type::I64, MemFlags::trusted(), p_e, 0);
+        let v_r = b.load(Type::I64, MemFlags::trusted(), r, 0);
+        let sum = b.iadd(v_e, v_r);
+        b.ret(&[sum]);
+
+        let c = color_stack_slots(&f, &make_decls(), None, &[8; 5], &[8; 5]);
+        assert_eq!(c.group_of[0], c.group_of[2], "a and c are live one after the other");
+        assert_ne!(c.group_of[1], c.group_of[4], "b escapes and is live where e is");
+        assert_ne!(c.group_of[3], c.group_of[4], "d escapes and is live where e is");
     }
 }

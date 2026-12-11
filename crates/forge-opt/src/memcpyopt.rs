@@ -18,7 +18,9 @@
 //!   around a large `value`, `Some(x)`, `Ok(x)`: the value is copied into
 //!   the temporary, a header is stored next to it, and the whole is copied
 //!   out). It moves to the final copy like the stores. A copy reads its
-//!   source there when nothing on the way can write that source.
+//!   source there when nothing on the way can write that source. A store
+//!   to bytes of the slot outside the copy (the count that an array builder
+//!   keeps next to its elements) is read by nothing and is removed.
 //! * **Slot merging.** A temporary slot `S` that is written, then copied
 //!   whole into a range of another slot `D` (`memcpy D+k, S, n`), and not
 //!   used again, is that range of `D` from the start when nothing reads or
@@ -239,7 +241,10 @@ fn forward(f: &mut Function, cx: &PassCtx, alias: &AliasInfo, ana: &Analyses) ->
                         facts.retain(|fa| !alias.call_may_touch(&fa.dst) && !alias.call_may_touch(&fa.src_loc));
                     }
                 }
-                ref d if d.writes_memory() => facts.clear(),
+                // A synchronizing atomic (an acquire load, a fence) may make
+                // the writes of another thread visible: what the copy holds need
+                // not be what its source reads after it.
+                ref d if d.writes_memory() || d.is_sync_barrier() => facts.clear(),
                 _ => {}
             }
             idx += 1;
@@ -284,7 +289,7 @@ fn source_kept(
                     alias.call_may_touch(src)
                 }
             }
-            ref d => d.writes_memory(),
+            ref d => d.writes_memory() || d.is_sync_barrier(),
         }
     };
     let ((ob, k), (b, mpos)) = (from, to);
@@ -414,7 +419,11 @@ fn build_in_place(f: &mut Function, cx: &PassCtx, alias: &AliasInfo, ana: &Analy
         // `d` directly: the same bytes at the same moment as the copy. (A
         // copy in a loop whose slot was filled before it repeats the
         // stores on every turn, with the same values.)
+        // A store to bytes of the slot that the copy leaves behind is read
+        // by nothing (the count of the elements written so far, next to
+        // the array that is moved out of its builder): it goes.
         let mut stores: Vec<(u32, usize, Inst, Block)> = Vec::new();
+        let mut unread: SmallVec<[(Inst, Block); 2]> = SmallVec::new();
         let mut ok = true;
         for &ob in &f.layout {
             for (k, &i) in f.block_insts(ob).iter().enumerate() {
@@ -425,6 +434,8 @@ fn build_in_place(f: &mut Function, cx: &PassCtx, alias: &AliasInfo, ana: &Analy
                     let before = if ob == b { k < mpos } else { dt.is_reachable(ob) && dt.dominates(ob, b) };
                     if before && sl.covers(&l) {
                         stores.push((dt.rpo_index[ob.index()], k, i, ob));
+                    } else if matches!(sl.base, Base::Slot(_)) && l.base == sl.base && !l.overlaps(&sl, f.ptr_32) {
+                        unread.push((i, ob));
                     } else {
                         ok = false;
                     }
@@ -469,6 +480,9 @@ fn build_in_place(f: &mut Function, cx: &PassCtx, alias: &AliasInfo, ana: &Analy
             // (`[MaybeUninit::uninit(); N]` moved into the struct that holds
             // it: the 4 KB of stack scratch of every stable sort).
             f.blocks[b.index()].insts.retain(|&x| x != mc);
+            for &(i, ob) in &unread {
+                f.blocks[ob.index()].insts.retain(|&x| x != i);
+            }
             changed = true;
             fresh = None;
             fresh_stale = true;
@@ -490,7 +504,7 @@ fn build_in_place(f: &mut Function, cx: &PassCtx, alias: &AliasInfo, ana: &Analy
         if new.len() != stores.len() {
             continue;
         }
-        for &(_, _, i, ob) in &stores {
+        for (i, ob) in stores.iter().map(|&(_, _, i, ob)| (i, ob)).chain(unread.iter().copied()) {
             f.blocks[ob.index()].insts.retain(|&x| x != i);
         }
         let mut order: Vec<Inst> = Vec::with_capacity(new.len() + 2);
@@ -544,7 +558,7 @@ fn narrow_copies(f: &mut Function, escaped: &BitSet, slots: &[StackSlot]) -> boo
     // Per slot, the byte ranges written anywhere in the function; `None`
     // when a write has no constant place or size. (The address of a slot
     // that does not escape is only used by this function's accesses.)
-    let mut written: Vec<Option<Vec<(i64, i64)>>> = vec![Some(Vec::new()); f.slots.len()];
+    let mut written: Vec<Option<Vec<(i128, i128)>>> = vec![Some(Vec::new()); f.slots.len()];
     let mut copies: Vec<(Block, Inst)> = Vec::new();
     for &b in &f.layout {
         for &i in f.block_insts(b) {
@@ -574,7 +588,7 @@ fn narrow_copies(f: &mut Function, escaped: &BitSet, slots: &[StackSlot]) -> boo
             match (decompose(f, addr, offset), size) {
                 ((Base::Slot(x), off), Some(n)) if x == s => {
                     if let Some(w) = &mut written[s.index()] {
-                        w.push((off, off + n as i64));
+                        w.push((i128::from(off), i128::from(off) + i128::from(n)));
                     }
                 }
                 _ => written[s.index()] = None,
@@ -591,8 +605,17 @@ fn narrow_copies(f: &mut Function, escaped: &BitSet, slots: &[StackSlot]) -> boo
         if x != s {
             continue;
         }
-        // The written bytes of the copied range, from its start.
-        let mut parts: Vec<(i64, i64)> = w.iter().map(|&(a, e)| (a.max(k) - k, e.min(k + len) - k)).filter(|&(a, e)| a < e).collect();
+        // The written bytes of the copied range, from its start. i128: a
+        // derived address may sit near either end of i64, outside the slot.
+        let (start, end) = (i128::from(k), i128::from(k) + i128::from(len));
+        let mut parts: Vec<(i64, i64)> = w
+            .iter()
+            .filter_map(|&(a, e)| {
+                let a = a.clamp(start, end) - start;
+                let e = e.clamp(start, end) - start;
+                (a < e).then_some((a as i64, e as i64))
+            })
+            .collect();
         parts.sort_unstable();
         let mut merged: SmallVec<[(i64, i64); 4]> = SmallVec::new();
         for (a, e) in parts {
@@ -866,7 +889,8 @@ fn merge_scan(f: &mut Function, untouched: bool) -> bool {
         }
         // What each access becomes; reads must see bytes written before
         // them on the chain (not what an earlier run of the chain left).
-        let rel = |l: &Loc| i32::try_from(dl.off + (l.off - sl.off)).ok();
+        // i128: a derived address may sit near either end of i64.
+        let rel = |l: &Loc| i32::try_from(i128::from(dl.off) + (i128::from(l.off) - i128::from(sl.off))).ok();
         // The other operand of a copy into or out of the source.
         let other_ok = |l: Loc| match l.base {
             Base::Slot(x) => x != ss && !(x == ds && l.overlaps(&dl, f.ptr_32)),
@@ -1103,6 +1127,47 @@ block0(byte: i8, path: i64):
     }
 
     #[test]
+    fn a_store_the_copy_leaves_behind_goes_and_the_slot_is_built_in_place() {
+        // `[x; 64]` in its builder, next to the count of elements written.
+        let builder = FILL
+            .replace("middle = stack_addr ss0+8", "middle = stack_addr ss0")
+            .replace("  store marker, tmp\n", "")
+            .replace("  store marker, tmp+8\n", "")
+            .replace("size = iconst.i64 80", "size = iconst.i64 64");
+        let counts = |m: &Module| {
+            let f = m.body(m.decls.func_by_name("fill").unwrap()).unwrap();
+            let n = |op| f.layout_insts().filter(|&(_, i)| f.inst(i).opcode_name() == op).count();
+            (n("memset"), n("memcpy"), n("store"))
+        };
+        let same = |original: &Module, optimized: &Module| {
+            let driver = original.decls.func_by_name("drive").unwrap();
+            for path in [0, 1] {
+                let args = [Val::new(Type::I8, 0x6b), Val::i64(path)];
+                let before = run_outcome(original, driver, &args, 1000);
+                assert!(before.result.is_ok());
+                check_refines(&before, &run_outcome(optimized, driver, &args, 1000)).unwrap();
+            }
+        };
+        let (original, optimized, changed) = optimize(&builder);
+        assert!(changed);
+        // The fill writes `out`; the store to `tmp+72` is gone with the slot.
+        assert_eq!(counts(&optimized), (1, 0, 1));
+        same(&original, &optimized);
+        // Stores only: the one in the copy moves, the other goes.
+        let stores = builder.replace("  memset middle, byte, len\n", "  store marker, tmp+8\n");
+        let (original, optimized, changed) = optimize(&stores);
+        assert!(changed);
+        assert_eq!(counts(&optimized), (0, 0, 2));
+        same(&original, &optimized);
+        // A store across the end of the copy, a load of what is left behind.
+        for kept in [builder.replace("store marker, tmp+72", "store marker, tmp+60"), builder.replace("new = load.i64 out+8", "new = load.i64 tmp+72")] {
+            let (original, optimized, _) = optimize(&kept);
+            assert_eq!(counts(&optimized), (1, 1, 2));
+            same(&original, &optimized);
+        }
+    }
+
+    #[test]
     fn fill_keeps_copy_with_extra_reads_partial_ranges_or_ordered_accesses() {
         for (index, source) in [
             FILL.replace("old = load.i64 out+8", "old = load.i64 tmp+8"),
@@ -1121,5 +1186,70 @@ block0(byte: i8, path: i64):
             assert!(before.result.is_ok());
             check_refines(&before, &run_outcome(&optimized, driver, &args, 1000)).unwrap();
         }
+    }
+
+    #[test]
+    fn forwarding_stops_at_a_sync_barrier() {
+        // Another thread may write `src` and release it to us: after the
+        // acquire load (or a fence), `src` can read a newer value than the
+        // copy made before it holds.
+        for barrier in ["a = atomic_load.i64 acquire v0", "a = atomic_load.i64 seqcst v0", "fence acquire"] {
+            let src = format!(r#"
+func @f(i64, i64) -> i64 export {{
+  ss0 = slot 8 align 8
+block0(v0: i64, v1: i64):
+  p = stack_addr ss0
+  eight = iconst.i64 8
+  memcpy p, v0, eight
+  {barrier}
+  v = load.i64 p
+  r = iadd v, v1
+  return r
+}}
+"#);
+            let mut m = parse_module(&src).unwrap();
+            verify_module(&m).unwrap();
+            let id = m.decls.func_by_name("f").unwrap();
+            let cx = PassCtx { decls: &m.decls, level: crate::OptLevel::O2, attrs: None };
+            crate::run_pass("memcpyopt", m.bodies[id.index()].as_mut().unwrap(), &cx);
+            let f = m.body(id).unwrap();
+            let slot = f.layout_insts().find_map(|(_, i)| matches!(f.inst(i), InstData::StackAddr { .. }).then_some(f.first_result(i))).unwrap();
+            let load = f.layout_insts().find_map(|(_, i)| matches!(f.inst(i), InstData::Load { .. }).then_some(i)).unwrap();
+            let InstData::Load { addr, .. } = *f.inst(load) else { unreachable!() };
+            assert_eq!(f.resolve(addr), slot, "{barrier}: the load reads the copy, not its source:\n{f}");
+        }
+    }
+
+    #[test]
+    fn in_place_build_stops_at_a_sync_barrier() {
+        // The copy into the slot cannot move past the acquire: the source may
+        // hold a value another thread released to us after it.
+        let src = r#"
+func @f(i64) -> i64 local {
+  ss0 = slot 8 align 8
+block0(src: i64):
+  p = stack_addr ss0
+  eight = iconst.i64 8
+  k = iconst.i64 1024
+  out = iadd src, k
+  memcpy p, src, eight
+  a = atomic_load.i64 acquire src
+  memcpy out, p, eight
+  v = load.i64 out
+  r = iadd v, a
+  return r
+}
+"#;
+        let mut m = parse_module(src).unwrap();
+        verify_module(&m).unwrap();
+        let id = m.decls.func_by_name("f").unwrap();
+        let cx = PassCtx { decls: &m.decls, level: crate::OptLevel::O2, attrs: None };
+        crate::run_pass("memcpyopt", m.bodies[id.index()].as_mut().unwrap(), &cx);
+        let f = m.body(id).unwrap();
+        let order: Vec<Inst> = f.layout_insts().map(|(_, i)| i).collect();
+        let copies: Vec<usize> = order.iter().enumerate().filter(|&(_, &i)| matches!(f.inst(i), InstData::MemOp { kind: MemOpKind::Copy, .. })).map(|(k, _)| k).collect();
+        let atomic = order.iter().position(|&i| matches!(f.inst(i), InstData::AtomicLoad { .. })).unwrap();
+        assert_eq!(copies.len(), 2, "the copy into the slot stays before the acquire:\n{f}");
+        assert!(copies[0] < atomic, "the copy into the slot stays before the acquire:\n{f}");
     }
 }

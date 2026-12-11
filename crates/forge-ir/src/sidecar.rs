@@ -232,14 +232,29 @@ pub fn encode_binary_module(module: &Module) -> io::Result<Vec<u8>> {
     if module.defined_funcs().any(|(_, f)| f.opt_size != crate::OptSize::None) {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "forge-lto 3 does not support opt_size"));
     }
-    if module.decls.datas.iter().any(|d| d.used) {
+    if module.decls.datas.iter().any(|d| d.used || d.compiler_used) {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "forge-lto 3 does not support used statics"));
+    }
+    if !module.decls.data_aliases.is_empty() {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "forge-lto 3 does not support data aliases"));
     }
     if module.decls.datas.iter().any(|d| d.section.is_some()) {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "forge-lto 3 does not support link_section"));
     }
     if module.decls.funcs.iter().any(|f| f.target_features.is_some()) {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "forge-lto 3 does not support target_features"));
+    }
+    if module.decls.commute_float_nans {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "forge-lto 3 does not support commute_float_nans"));
+    }
+    if module.decls.wasm_simd() {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "forge-lto 3 does not support wasm_simd"));
+    }
+    if !module.decls.wasm_features.is_empty() {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "forge-lto 3 does not support wasm_features"));
+    }
+    if module.decls.funcs.iter().any(|f| f.wasm_import.is_some()) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "forge-lto 3 does not support wasm imports"));
     }
     if module.decls.funcs.iter().any(|f| f.align != 0) {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "forge-lto 3 does not support function alignment"));
@@ -314,6 +329,17 @@ fn body_range(entry: &BinFuncEntry) -> io::Result<std::ops::Range<usize>> {
     let start = entry.offset as usize;
     let end = start.checked_add(entry.len as usize).ok_or_else(invalid)?;
     Ok(start..end)
+}
+
+/// Bound the per-function body array a module decode allocates: one
+/// `Option<Function>` per declared function. A 256 MiB index can declare tens
+/// of millions of functions (a minimal `FuncDecl` is a few bytes), far more
+/// than the decode budget holds.
+fn check_body_slots(num_funcs: usize) -> io::Result<()> {
+    if num_funcs > crate::wire::MAX_DECODE_BYTES / std::mem::size_of::<Option<Function>>() {
+        return Err(invalid());
+    }
+    Ok(())
 }
 
 /// Decode and validate the index before any bodies are deserialized.
@@ -441,6 +467,7 @@ pub fn decode_indexed_module(mut index: BinIndex, bodies: &[u8], keep: Option<&[
     if keep.is_some_and(|keep| keep.len() != index.funcs.len()) {
         return Err(invalid());
     }
+    check_body_slots(index.decls.funcs.len())?;
     index.decls.rebuild_indices();
     let mut module_bodies: Vec<Option<Function>> = vec![None; index.decls.funcs.len()];
     for (i, entry) in index.funcs.iter().enumerate() {
@@ -804,9 +831,7 @@ pub fn decode_wire_indexed_module(
         return Err(invalid());
     }
     let num_funcs = index.decls.funcs.len();
-    if num_funcs > crate::wire::MAX_DECODE_BYTES / std::mem::size_of::<Option<Function>>() {
-        return Err(invalid());
-    }
+    check_body_slots(num_funcs)?;
     if rebuild_indices {
         index.decls.rebuild_indices();
     }
@@ -998,6 +1023,35 @@ block0:
             addend: 0,
         }]);
         assert!(decode_binary_index(&encode_binary_module(&bad_decls).unwrap()).is_err());
+    }
+
+    #[test]
+    fn decoded_body_arrays_are_bounded_by_the_decode_budget() {
+        // One `Option<Function>` per declared function: a forge-lto 3 index
+        // may declare far more functions than it has bodies, so the count is
+        // bounded before the array is allocated (as the wire decoder does).
+        let limit = crate::wire::MAX_DECODE_BYTES / std::mem::size_of::<Option<Function>>();
+        assert!(check_body_slots(limit).is_ok());
+        assert!(check_body_slots(limit + 1).is_err());
+        let decl = crate::FuncDecl {
+            name: String::new(),
+            sig: crate::Signature::default(),
+            linkage: crate::Linkage::Import,
+            inline: crate::InlineHint::None,
+            cold: false,
+            noreturn: false,
+            nounwind: false,
+            drop_glue: false,
+            nocapture: 0,
+            wasm_import: None,
+            target_features: None,
+            align: 0,
+        };
+        let mut index = BinIndex { decls: ModuleDecls::default(), funcs: Vec::new() };
+        index.decls.funcs = vec![decl; limit + 1];
+        // Before the bound this allocated the whole body array and returned
+        // a module of empty bodies.
+        assert!(decode_indexed_module(index, &[], None).is_err());
     }
 
     #[test]
@@ -1326,5 +1380,78 @@ block0(v0: i64):
             let entry = BinFuncEntry { id: f_none, offset: 0, len: bad.len() as u32, func_refs: Vec::new(), data_refs: Vec::new() };
             assert!(decode_wire_func(&bad, &entry, &m.decls, &mut WireDecodeScratch::default()).is_err(), "{bad_opt_byte:#x}");
         }
+    }
+
+    #[test]
+    fn binary_v3_module_decls_bincode_wire_compat() {
+        // Pre-PR `forge-lto 3` bincode layout for `ModuleDecls` (without `data_aliases`).
+        #[derive(serde::Serialize)]
+        struct V3ModuleDecls<'a> {
+            funcs: &'a [crate::FuncDecl],
+            datas: &'a [crate::DataDecl],
+            unwind: bool,
+            no_trap_after_noreturn: bool,
+            unreachable_traps: bool,
+            personality: Option<FuncId>,
+            whole_program: bool,
+            home: &'a [u32],
+            debug: &'a Option<Box<crate::DebugInfo>>,
+        }
+        #[derive(serde::Serialize)]
+        struct V3BinIndex<'a> {
+            decls: V3ModuleDecls<'a>,
+            funcs: &'a [BinFuncEntry],
+        }
+
+        let src = r#"
+unwind
+data @val local rodata align 8 = "\2a\00\00\00\00\00\00\00"
+func @f() -> i64 export {
+block0:
+  v0 = symbol_addr @val
+  v1 = load.i64 v0
+  return v1
+}
+"#;
+        let m = crate::parse::parse_module(src).unwrap();
+        let fid = m.decls.func_by_name("f").unwrap();
+        let body = m.body(fid).unwrap();
+        let body_bytes = bincode::DefaultOptions::new().serialize(body).unwrap();
+        let entry = BinFuncEntry {
+            id: fid,
+            func_refs: Vec::new(),
+            data_refs: vec![m.decls.data_by_name("val").unwrap()],
+            offset: 0,
+            len: body_bytes.len() as u32,
+        };
+        let v3_index = V3BinIndex {
+            decls: V3ModuleDecls {
+                funcs: &m.decls.funcs,
+                datas: &m.decls.datas,
+                unwind: m.decls.unwind,
+                no_trap_after_noreturn: m.decls.no_trap_after_noreturn,
+                unreachable_traps: m.decls.unreachable_traps,
+                personality: m.decls.personality,
+                whole_program: m.decls.whole_program,
+                home: &m.decls.home,
+                debug: &m.decls.debug,
+            },
+            funcs: &[entry],
+        };
+        let index_bytes = bincode::DefaultOptions::new().serialize(&v3_index).unwrap();
+        let mut payload = Vec::with_capacity(4 + index_bytes.len() + body_bytes.len());
+        payload.extend_from_slice(&(index_bytes.len() as u32).to_le_bytes());
+        payload.extend_from_slice(&index_bytes);
+        payload.extend_from_slice(&body_bytes);
+
+        let decoded = decode_binary_module(&payload).expect("legacy forge-lto 3 payload must decode cleanly");
+        assert_eq!(decoded.to_string(), m.to_string());
+        assert_eq!(encode_binary_module(&m).unwrap(), payload);
+
+        // Modules carrying data aliases still use forge-lto 7 and are rejected by forge-lto 3.
+        let mut with_alias = m;
+        let val_id = with_alias.decls.data_by_name("val").unwrap();
+        with_alias.decls.add_data_alias("val_alias", val_id, crate::Linkage::Weak);
+        assert!(encode_binary_module(&with_alias).is_err());
     }
 }

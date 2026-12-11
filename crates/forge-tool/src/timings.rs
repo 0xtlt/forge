@@ -360,12 +360,18 @@ fn critical_path(units: &[Unit]) -> Vec<usize> {
     path
 }
 
+/// Sums times that can be as extreme as a saved log's timestamps: the
+/// total saturates at `u64::MAX` instead of overflowing.
+fn sum_saturating(times: impl Iterator<Item = u64>) -> u64 {
+    times.fold(0, u64::saturating_add)
+}
+
 pub fn summarize(t: &Timeline, cpus: usize) -> Summary {
     let count = |s: &str| t.units.iter().filter(|u| u.status == s).count();
-    let phases = PHASES.map(|p| (p, t.units.iter().filter_map(|u| u.phase(p)).sum())).to_vec();
+    let phases = PHASES.map(|p| (p, sum_saturating(t.units.iter().filter_map(|u| u.phase(p))))).to_vec();
     Summary {
         wall: t.wall,
-        busy: t.units.iter().map(Unit::duration).sum(),
+        busy: sum_saturating(t.units.iter().map(Unit::duration)),
         cpus,
         hits: count("hit"),
         misses: count("miss"),
@@ -390,7 +396,9 @@ pub fn secs(us: u64) -> String {
             format!("{}m{:02.0}s", minutes, seconds)
         }
     } else if us >= 10_000_000 {
-        format!("{:.1}s", us as f64 / 1e6)
+        let text = format!("{:.1}s", us as f64 / 1e6);
+        // 59.95 s and up rounds to "60.0s": carry into the minutes like above.
+        if text == "60.0s" { "1m00s".to_string() } else { text }
     } else if us >= 1_000_000 {
         format!("{:.2}s", us as f64 / 1e6)
     } else {
@@ -483,7 +491,7 @@ pub fn render(t: &Timeline, s: &Summary, top: usize) -> String {
     let pmax = s.phases.iter().map(|p| p.1).max().unwrap_or(0);
     if pmax > 0 {
         let _ = writeln!(out, "\nPhases (summed over crates; opt and codegen over the backend's threads)");
-        let hit_time: u64 = t.units.iter().filter(|u| u.status == "hit").map(Unit::duration).sum();
+        let hit_time = sum_saturating(t.units.iter().filter(|u| u.status == "hit").map(Unit::duration));
         for (name, us) in s.phases.iter().copied().chain([("store hits", hit_time)]) {
             let _ = writeln!(out, "  {name:<10} {:>8}  {}", secs(us), bar(us, pmax.max(hit_time), 32));
         }
@@ -987,6 +995,9 @@ mod tests {
         assert_eq!(secs(119_499_999), "1m59s");
         assert_eq!(secs(119_500_000), "2m00s");
         assert_eq!(secs(119_999_999), "2m00s");
+        assert_eq!(secs(59_949_999), "59.9s");
+        assert_eq!(secs(59_950_000), "1m00s");
+        assert_eq!(secs(59_999_999), "1m00s");
         assert_eq!(nice_step(0), 1000);
         assert_eq!(nice_step(4_200), 5000);
         assert_eq!(nice_step(1_300_000), 2_000_000);
@@ -1083,6 +1094,30 @@ mod tests {
         assert_eq!(cmd(&["--from-log".into(), s(&log_path), "--save-log".into(), s(&dir)]), 1);
         assert_eq!(cmd(&["--from-log".into(), s(&dir.join("missing"))]), 1);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The same extreme times, but long enough that their totals do not fit
+    /// in a `u64` either: the sums saturate like the timestamps do.
+    #[test]
+    fn extreme_timestamps_do_not_overflow_the_summary() {
+        let max = u64::MAX;
+        let log = format!(
+            "build\t0\t{max}\t0\n\
+             unit\ta\tt\tlib\t0\t{max}\thit\tstore\t\t1\n\
+             unit\tb\tt\tlib\t0\t{max}\thit\tstore\t\t2\n\
+             phase\ta\tbackend\t0\t{max}\t1\n\
+             phase\tb\tbackend\t0\t{max}\t2\n"
+        );
+        let t = parse_log(&log);
+        let s = summarize(&t, 4);
+        assert_eq!(s.busy, max);
+        assert_eq!(s.phases.iter().find(|p| p.0 == "backend").unwrap().1, max);
+        assert_eq!(s.critical_time(&t), max);
+        let j = to_json(&t, &s);
+        assert_eq!(j["busy_us"], max);
+        assert_eq!(j["phases_us"]["backend"], max);
+        // The terminal report sums the store hits too, next to the phases.
+        assert!(render(&t, &s, 3).contains("store hits"));
     }
 
     #[test]

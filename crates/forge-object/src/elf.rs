@@ -41,11 +41,13 @@ fn scope_of(l: Linkage) -> (SymbolScope, bool) {
     }
 }
 
-/// The section type the linker and loader expect of the `.init_array`
-/// family, as LLVM gives it.
+/// The section type the linker and loader expect of a `.note*` section or
+/// the `.init_array` family, as LLVM gives it.
 fn elf_array_type(name: &str) -> Option<u32> {
     let is = |base: &str| name == base || name.strip_prefix(base).is_some_and(|rest| rest.starts_with('.'));
-    if is(".init_array") {
+    if name.starts_with(".note") {
+        Some(elf::SHT_NOTE)
+    } else if is(".init_array") {
         Some(elf::SHT_INIT_ARRAY)
     } else if is(".fini_array") {
         Some(elf::SHT_FINI_ARRAY)
@@ -82,6 +84,9 @@ pub(crate) fn write(
     let fold_tags: Vec<u32> = funcs.iter().map(|(_, cf)| u32::from(cf.cold)).collect();
     let (fcanon, dcanon) = fold_identical_tagged(decls, funcs, opts.fold_identical, &fold_tags);
     let local_names = crate::local_names::local_names(decls, funcs, &fcanon);
+    // The suffix of a per-symbol section name (`.text.<name>`); empty names
+    // the section after its kind alone (`.text`).
+    let unique = |name: &[u8]| -> Vec<u8> { if opts.no_unique_section_names { Vec::new() } else { name.to_vec() } };
 
     // Functions: one section each (`.text.<name>` for hot, `.text.unlikely.<name>`
     // for cold) so `--gc-sections` and `lld --icf` operate per function.
@@ -93,6 +98,29 @@ pub(crate) fn write(
         }
         let rep = fcanon[k] as usize;
         if rep != k && d.linkage == Linkage::Local {
+            // A reference to a private function must not become a reference
+            // to a global symbol another shared object can interpose at load
+            // time (calls to an exported function go through the PLT). When
+            // the representative is exported, keep a local symbol at the same
+            // address, as the linker's ICF does; otherwise the
+            // representative's symbol is private too and can be reused.
+            if decls.func(funcs[rep].0).linkage == Linkage::Export {
+                let raw_name = crate::parse_symbol_name(&d.name).0;
+                let sym = obj.add_symbol(Symbol {
+                    name: raw_name.as_bytes().to_vec(),
+                    value: 0,
+                    size: 0,
+                    kind: SymbolKind::Text,
+                    scope: SymbolScope::Compilation,
+                    weak: false,
+                    section: SymbolSection::Undefined,
+                    flags: SymbolFlags::None,
+                });
+                syms.funcs[id.index()] = Some(sym);
+                obj.set_symbol_data(sym, func_sec[rep], 0, cf.code.len() as u64);
+                func_sec.push(func_sec[rep]);
+                continue;
+            }
             // Folded: references go to the representative.
             syms.funcs[id.index()] = syms.funcs[funcs[rep].0.index()];
             func_sec.push(func_sec[rep]);
@@ -119,14 +147,14 @@ pub(crate) fn write(
         }
         let sec = if cf.cold {
             let mut name = b".text.unlikely.".to_vec();
-            name.extend_from_slice(crate::parse_symbol_name(&d.name).0.as_bytes());
+            name.extend_from_slice(&unique(crate::parse_symbol_name(&d.name).0.as_bytes()));
             let sec = obj.add_section(Vec::new(), name, SectionKind::Text);
             obj.section_mut(sec).flags = object::SectionFlags::Elf {
                 sh_flags: u64::from(elf::SHF_ALLOC | elf::SHF_EXECINSTR),
             };
             sec
         } else {
-            obj.add_subsection(StandardSection::Text, crate::parse_symbol_name(&d.name).0.as_bytes())
+            obj.add_subsection(StandardSection::Text, &unique(crate::parse_symbol_name(&d.name).0.as_bytes()))
         };
         obj.set_section_data(sec, cf.code.as_slice(), cf.align.max(4) as u64);
         obj.set_symbol_data(sym, sec, 0, cf.code.len() as u64);
@@ -171,7 +199,7 @@ pub(crate) fn write(
                 DataKind::ReadOnly => StandardSection::ReadOnlyDataWithRel,
                 _ => StandardSection::Data,
             };
-            let sec = obj.add_subsection(std, d.name.as_bytes());
+            let sec = obj.add_subsection(std, &unique(d.name.as_bytes()));
             obj.set_section_data(sec, d.bytes.as_slice(), align);
             syms.datas[i] = Some(obj.section_symbol(sec));
             data_sec[i] = Some(sec);
@@ -232,7 +260,7 @@ pub(crate) fn write(
             DataKind::ThreadLocal if all_zero => StandardSection::UninitializedTls,
             DataKind::ThreadLocal => StandardSection::Tls,
         };
-        let sec = obj.add_subsection(std, raw_name.as_bytes());
+        let sec = obj.add_subsection(std, &unique(raw_name.as_bytes()));
         if matches!(std, StandardSection::UninitializedData | StandardSection::UninitializedTls) {
             obj.add_symbol_bss(sym, sec, d.bytes.len() as u64, align);
         } else {
@@ -244,6 +272,36 @@ pub(crate) fn write(
             *sh_flags |= u64::from(elf::SHF_GNU_RETAIN);
         }
         data_sec[i] = Some(sec);
+    }
+
+    // Data symbol aliases (e.g. externally implementable statics).
+    for alias in &decls.data_aliases {
+        let target_idx = dcanon[alias.target.index()] as usize;
+        let Some(sec) = data_sec[target_idx] else {
+            return Err(ObjectError(format!(
+                "data alias `{}` targets undefined data `{}`",
+                alias.name, decls.datas[target_idx].name
+            )));
+        };
+        let target = &decls.datas[target_idx];
+        let tls = target.kind == DataKind::ThreadLocal;
+        let (scope, weak) = scope_of(alias.linkage);
+        let raw_name = crate::parse_symbol_name(&alias.name).0;
+        let sym = obj.add_symbol(Symbol {
+            name: raw_name.as_bytes().to_vec(),
+            value: data_base[target_idx],
+            size: target.bytes.len() as u64,
+            kind: if tls { SymbolKind::Tls } else { SymbolKind::Data },
+            scope,
+            weak,
+            section: SymbolSection::Section(sec),
+            flags: SymbolFlags::None,
+        });
+        if let Some(import_id) = decls.data_by_name(&alias.name)
+            && !decls.datas[import_id.index()].linkage.is_definition()
+        {
+            syms.datas[import_id.index()] = Some(sym);
+        }
     }
 
     // Symbols whose address is observed by non-call code relocations or
@@ -312,7 +370,7 @@ pub(crate) fn write(
     }
 
     if opts.unwind_info && !funcs.is_empty() {
-        eh_frame(&mut obj, decls, &mut syms, funcs, &func_sec, &fcanon, x86)?;
+        eh_frame(&mut obj, decls, &mut syms, funcs, &func_sec, &fcanon, x86, !opts.no_unique_section_names)?;
     }
 
     if let Some(dbg) = &decls.debug {
@@ -857,6 +915,7 @@ fn cie(data: &mut Vec<u8>, personality: bool, x86: bool) -> Option<u64> {
 /// GCC and LLVM emit, so the read-only `.eh_frame` needs no dynamic
 /// relocation), and each FDE points to the function's LSDA, which lives in
 /// a garbage-collectable section shared by functions with identical tables.
+#[allow(clippy::too_many_arguments)]
 fn eh_frame<'a>(
     obj: &mut Object<'a>,
     decls: &ModuleDecls,
@@ -865,6 +924,7 @@ fn eh_frame<'a>(
     func_sec: &[SectionId],
     fcanon: &[u32],
     x86: bool,
+    unique_names: bool,
 ) -> Result<(), ObjectError> {
     let mut data: Vec<u8> = Vec::with_capacity(32 + 40 * funcs.len());
     cie(&mut data, false, x86);
@@ -903,8 +963,11 @@ fn eh_frame<'a>(
             // Forge encodes call sites relative to their function. Equal tables
             // have no function-specific relocation and can share one section.
             let et = *tables.entry(cf.lsda.as_slice()).or_insert_with(|| {
-                let mut name = b".gcc_except_table.".to_vec();
-                name.extend_from_slice(decls.func(*id).name.as_bytes());
+                let mut name = b".gcc_except_table".to_vec();
+                if unique_names {
+                    name.push(b'.');
+                    name.extend_from_slice(decls.func(*id).name.as_bytes());
+                }
                 let et = obj.add_section(Vec::new(), name, SectionKind::ReadOnlyData);
                 obj.set_section_data(et, cf.lsda.as_slice(), crate::lsda_align(&cf.lsda));
                 et
@@ -920,7 +983,12 @@ fn eh_frame<'a>(
         let len = (data.len() - start - 4) as u32;
         data[start..start + 4].copy_from_slice(&len.to_le_bytes());
     }
-    let sec = obj.add_section(Vec::new(), b".eh_frame".to_vec(), SectionKind::ReadOnlyData);
+    // The x86-64 psABI types `.eh_frame` as `SHT_X86_64_UNWIND` (as LLVM and
+    // `object`'s own `StandardSection::EhFrame` do); GNU as still uses
+    // `SHT_PROGBITS`, and AArch64 has no such type, so it keeps that.
+    let kind = if x86 { SectionKind::Elf(elf::SHT_X86_64_UNWIND) } else { SectionKind::ReadOnlyData };
+    let sec = obj.add_section(Vec::new(), b".eh_frame".to_vec(), kind);
+    obj.section_mut(sec).flags = object::SectionFlags::Elf { sh_flags: u64::from(elf::SHF_ALLOC) };
     obj.set_section_data(sec, data, 8);
     let prel32 = RelocationFlags::Elf { r_type: if x86 { elf::R_X86_64_PC32 } else { elf::R_AARCH64_PREL32 } };
     let abs64 = RelocationFlags::Elf { r_type: if x86 { elf::R_X86_64_64 } else { elf::R_AARCH64_ABS64 } };
@@ -1151,6 +1219,64 @@ block0(v0: i64):
         assert_eq!(eh.relocations().count(), 2);
     }
 
+    /// A local function folded into an exported one keeps its own local
+    /// symbol: references to a private function must not become references to
+    /// a global symbol another shared object can interpose at load time.
+    #[test]
+    fn a_folded_local_function_keeps_a_local_symbol() {
+        let m = forge_ir::parse::parse_module(
+            r#"
+func @exp(i64) -> i64 export {
+block0(v0: i64):
+  return v0
+}
+func @loc(i64) -> i64 local {
+block0(v0: i64):
+  return v0
+}
+func @caller(i64) -> i64 local {
+block0(v0: i64):
+  r = call @loc(v0)
+  return r
+}
+"#,
+        )
+        .unwrap();
+        let d = &m.decls;
+        let func = |n: &str| d.func_by_name(n).unwrap();
+        let leaf = || CompiledFunction {
+            code: code(&[0xD65F_03C0]),
+            relocs: vec![],
+            align: 4,
+            unwind: UnwindInfo::CompactUnwind(0x0200_0000),
+            num_insts: 1,
+            lsda: Vec::new(),
+            lines: Vec::new(),
+            cold: false,
+        };
+        let caller = CompiledFunction {
+            code: code(&[0x9400_0000, 0xD65F_03C0]),
+            relocs: vec![Reloc { offset: 0, kind: K::Arm64Call26, target: RelocTarget::Func(func("loc")), addend: 0 }],
+            align: 4,
+            unwind: UnwindInfo::CompactUnwind(0x0200_0000),
+            num_insts: 2,
+            lsda: Vec::new(),
+            lines: Vec::new(),
+            cold: false,
+        };
+        let funcs = vec![(func("exp"), leaf()), (func("loc"), leaf()), (func("caller"), caller)];
+        let triple = Triple::parse("aarch64-unknown-linux-gnu").unwrap();
+        let bytes = write(&triple, d, &funcs, &ObjectOptions { unwind_info: true, fold_identical: true, ..Default::default() }).unwrap();
+        let obj = ElfFile64::<object::Endianness>::parse(&*bytes).unwrap();
+        let sym = |n: &str| obj.symbols().find(|s| s.name() == Ok(n));
+        let loc = sym("loc").expect("the folded local function keeps a symbol");
+        assert_eq!(loc.scope(), object::SymbolScope::Compilation, "a private function must stay locally bound");
+        let text = obj.section_by_name(".text.caller").unwrap();
+        let (_, r) = text.relocations().next().unwrap();
+        let object::RelocationTarget::Symbol(t) = r.target() else { panic!("{r:?}") };
+        assert_eq!(obj.symbol_by_index(t).unwrap().name(), Ok("loc"));
+    }
+
     #[test]
     fn sections_symbols_relocations() {
         let bytes = build();
@@ -1202,6 +1328,54 @@ block0(v0: i64):
         let have = relocs(".text.f");
         assert_eq!(have.iter().map(|(o, t, n, a)| (*o, *t, n.as_str(), *a)).collect::<Vec<_>>(), got);
         assert_eq!(relocs(".data.rel.ro.tab"), vec![(0, elf::R_AARCH64_ABS64, "g".to_string(), 0)]);
+    }
+
+    /// `-Zno-unique-section-names`: every function and data object still has
+    /// its own section, but the sections share the plain names.
+    #[test]
+    fn no_unique_section_names() {
+        let m = forge_ir::parse::parse_module(IR).unwrap();
+        let d = &m.decls;
+        let func = |n: &str| d.func_by_name(n).unwrap();
+        let leaf = |lsda: &[u8], cold| CompiledFunction {
+            code: code(&[0xD65F_03C0]),
+            align: 4,
+            unwind: UnwindInfo::CompactUnwind(0x0200_0000),
+            num_insts: 1,
+            lsda: lsda.to_vec(),
+            cold,
+            ..Default::default()
+        };
+        let table = [0xff, 0xff, 0x01, 0x04, 0x00, 0x04, 0x00, 0x00];
+        let funcs = vec![(func("f"), leaf(&[], false)), (func("g"), leaf(&table, false)), (func("w"), leaf(&[], false)), (func("l"), leaf(&[], true))];
+        let triple = Triple::parse("aarch64-unknown-linux-gnu").unwrap();
+        let section_of = |bytes: &[u8]| -> Vec<(String, String)> {
+            let obj = ElfFile64::<object::Endianness>::parse(bytes).unwrap();
+            let mut v: Vec<_> = ["f", "g", "w", "l", "msg", "tl", "tz", "tab"]
+                .iter()
+                .map(|n| {
+                    let s = obj.symbols().find(|s| s.name() == Ok(n)).unwrap();
+                    (n.to_string(), obj.section_by_index(s.section_index().unwrap()).unwrap().name().unwrap().to_string())
+                })
+                .collect();
+            v.extend(obj.sections().filter_map(|s| s.name().ok().filter(|n| n.starts_with(".gcc_except_table")).map(|n| ("lsda".to_string(), n.to_string()))));
+            v
+        };
+        let unique = write(&triple, d, &funcs, &ObjectOptions { unwind_info: true, ..Default::default() }).unwrap();
+        let plain = write(&triple, d, &funcs, &ObjectOptions { unwind_info: true, no_unique_section_names: true, ..Default::default() }).unwrap();
+        let pairs = |v: &[(&str, &str)]| v.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect::<Vec<_>>();
+        assert_eq!(
+            section_of(&unique),
+            pairs(&[("f", ".text.f"), ("g", ".text.g"), ("w", ".text.w"), ("l", ".text.unlikely.l"), ("msg", ".rodata.msg"), ("tl", ".tdata.tl"), ("tz", ".tbss.tz"), ("tab", ".data.rel.ro.tab"), ("lsda", ".gcc_except_table.g")])
+        );
+        assert_eq!(
+            section_of(&plain),
+            pairs(&[("f", ".text"), ("g", ".text"), ("w", ".text"), ("l", ".text.unlikely."), ("msg", ".rodata"), ("tl", ".tdata"), ("tz", ".tbss"), ("tab", ".data.rel.ro"), ("lsda", ".gcc_except_table")])
+        );
+        // Still one section per function, so `--gc-sections` can drop each.
+        let obj = ElfFile64::<object::Endianness>::parse(&*plain).unwrap();
+        let text: Vec<_> = obj.sections().filter(|s| s.name() == Ok(".text")).map(|s| s.index()).collect();
+        assert_eq!(text.len(), 3, "{:?}", obj.sections().map(|s| s.name().unwrap().to_string()).collect::<Vec<_>>());
     }
 
     fn sectioned(section: &str, kind: &str, relocs: bool) -> Vec<u8> {
@@ -1278,6 +1452,43 @@ block0(v0: i64):
     }
 
     #[test]
+    fn compiler_used_statics_omit_gnu_retain_and_osabi() {
+        let src = "data @reg local rodata align 1 = \"x\" compiler_used\n";
+        let m = forge_ir::parse::parse_module(src).unwrap();
+        let triple = Triple::parse("x86_64-unknown-linux-gnu").unwrap();
+        let bytes = write(&triple, &m.decls, &[], &ObjectOptions { unwind_info: false, ..Default::default() }).unwrap();
+        assert_eq!(bytes[7], elf::ELFOSABI_NONE);
+        let obj = ElfFile64::<object::Endianness>::parse(&*bytes).unwrap();
+        let sec = obj.section_by_name(".rodata.reg").unwrap();
+        let flags = sec.elf_section_header().sh_flags(object::Endianness::Little);
+        assert_eq!(flags & u64::from(elf::SHF_GNU_RETAIN), 0);
+    }
+
+    #[test]
+    fn data_aliases_share_section_and_bind_same_name_imports() {
+        let src = concat!(
+            "data @impl_s local rodata align 8 = \"\\05\\00\\00\\00\\00\\00\\00\\00\"\n",
+            "data @eii_s import rodata align 8 = \"\"\n",
+            "data @ptr_table export rodata align 8 = \"\\00\\00\\00\\00\\00\\00\\00\\00\" reloc 0 @eii_s\n",
+            "data_alias @eii_s weak @impl_s\n",
+        );
+        let m = forge_ir::parse::parse_module(src).unwrap();
+        let triple = Triple::parse("x86_64-unknown-linux-gnu").unwrap();
+        let bytes = write(&triple, &m.decls, &[], &ObjectOptions { unwind_info: false, ..Default::default() }).unwrap();
+        let obj = ElfFile64::<object::Endianness>::parse(&*bytes).unwrap();
+        let impl_sym = obj.symbols().find(|s| s.name() == Ok("impl_s")).unwrap();
+        let eii_syms: Vec<_> = obj.symbols().filter(|s| s.name() == Ok("eii_s")).collect();
+        // Exactly one `eii_s` symbol (defined weak alias, no duplicate undefined import).
+        assert_eq!(eii_syms.len(), 1);
+        let eii_sym = &eii_syms[0];
+        assert!(eii_sym.is_definition());
+        assert!(eii_sym.is_weak());
+        assert_eq!(eii_sym.section_index(), impl_sym.section_index());
+        assert_eq!(eii_sym.address(), impl_sym.address());
+        assert_eq!(eii_sym.size(), 8);
+    }
+
+    #[test]
     fn init_array_sections_get_their_type() {
         let e = object::Endianness::Little;
         for (name, sh_type) in [
@@ -1292,6 +1503,20 @@ block0(v0: i64):
             let header = obj.section_by_name(name).unwrap().elf_section_header();
             assert_eq!(header.sh_type(e), sh_type, "{name}");
             assert_eq!(header.sh_flags(e), u64::from(elf::SHF_ALLOC | elf::SHF_WRITE), "{name}");
+        }
+    }
+
+    /// A `#[link_section = ".note..."]` static is an ELF note: the linker
+    /// only gathers `SHT_NOTE` sections into a `PT_NOTE` segment.
+    #[test]
+    fn note_sections_get_their_type() {
+        let e = object::Endianness::Little;
+        for (name, sh_type) in [(".note.forge", elf::SHT_NOTE), (".note", elf::SHT_NOTE), (".notes", elf::SHT_NOTE), (".nota", elf::SHT_PROGBITS)] {
+            let bytes = sectioned(name, "rodata", false);
+            let obj = ElfFile64::<object::Endianness>::parse(&*bytes).unwrap();
+            let header = obj.section_by_name(name).unwrap().elf_section_header();
+            assert_eq!(header.sh_type(e), sh_type, "{name}");
+            assert_eq!(header.sh_flags(e), u64::from(elf::SHF_ALLOC), "{name}");
         }
     }
 
@@ -1544,6 +1769,28 @@ data @cells local data align 8 = "\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\
         assert!(strip(&fdes[1].2).is_empty());
         // w: stp x29, x30, [sp, #-16]! / mov x29, sp
         assert_eq!(strip(&fdes[2].2), [0x41, 0x0e, 16, 0x9d, 2, 0x9e, 1, 0x41, 0x0c, 29, 16]);
+    }
+
+    /// The x86-64 psABI types `.eh_frame` as `SHT_X86_64_UNWIND` (LLVM does
+    /// the same); AArch64 has no such type and keeps `SHT_PROGBITS`.
+    #[test]
+    fn eh_frame_has_the_target_unwind_type() {
+        let e = object::Endianness::Little;
+        let m = forge_ir::parse::parse_module("func @f() export {\nblock0:\n  return\n}\n").unwrap();
+        for (target, x86) in [("x86_64-unknown-linux-gnu", true), ("aarch64-unknown-linux-gnu", false)] {
+            let triple = Triple::parse(target).unwrap();
+            let body = if x86 { vec![0xC3] } else { code(&[0xD65F_03C0]) };
+            let funcs = [(m.decls.func_by_name("f").unwrap(), CompiledFunction { code: body, align: 4, ..Default::default() })];
+            let bytes = write(&triple, &m.decls, &funcs, &ObjectOptions { unwind_info: true, ..Default::default() }).unwrap();
+            let obj = ElfFile64::<object::Endianness>::parse(&*bytes).unwrap();
+            let hdr = obj.section_by_name(".eh_frame").unwrap().elf_section_header();
+            let want = if x86 { elf::SHT_X86_64_UNWIND } else { elf::SHT_PROGBITS };
+            assert_eq!(hdr.sh_type(e), want, "{target}");
+            assert_eq!(hdr.sh_flags(e), u64::from(elf::SHF_ALLOC), "{target}");
+            assert_eq!(hdr.sh_addralign(e), 8, "{target}");
+            assert_eq!(hdr.sh_link(e), 0, "{target}");
+            assert_eq!(hdr.sh_info(e), 0, "{target}");
+        }
     }
 
     /// A function with landing pads: LSDA section, "zPLR" CIE, personality slot.
@@ -1852,7 +2099,7 @@ block0:
                 (func("vtable_fn"), ret_fn(ret_bytes.clone())),
                 (func("table_fn"), ret_fn(ret_bytes)),
             ];
-            let bytes = write(&triple, d, &funcs, &ObjectOptions { unwind_info: false, fold_identical: false, static_reloc: false }).unwrap();
+            let bytes = write(&triple, d, &funcs, &ObjectOptions { unwind_info: false, fold_identical: false, static_reloc: false, ..Default::default() }).unwrap();
             let obj = ElfFile64::<object::Endianness>::parse(&*bytes).unwrap();
             let addrsig = obj.section_by_name(".llvm_addrsig").expect("missing .llvm_addrsig");
             let hdr = addrsig.elf_section_header();
@@ -2029,7 +2276,7 @@ block0:
                 funcs.push((func(name), CompiledFunction { code: imm_body(imm), align: 16, ..Default::default() }));
             }
             let triple = Triple::parse("x86_64-unknown-linux-gnu").unwrap();
-            write(&triple, d, &funcs, &ObjectOptions { unwind_info: false, fold_identical: false, static_reloc: true }).unwrap()
+            write(&triple, d, &funcs, &ObjectOptions { unwind_info: false, fold_identical: false, static_reloc: true, ..Default::default() }).unwrap()
         };
 
         let ir_a = r#"

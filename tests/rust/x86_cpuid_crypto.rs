@@ -207,6 +207,8 @@ mod x86 {
     pub fn run() {
         let args: Vec<String> = std::env::args().collect();
         let assert_forge_mask = args.iter().any(|a| a == "--assert-forge-mask");
+        // Built with `FORGE_X86_EXPOSE` without `avx512` (e.g. avx,avx2,fma).
+        let avx512_hidden = args.iter().any(|a| a == "--avx512-hidden");
         let require_aes = args.iter().any(|a| a == "--require-aes");
         let require_sha = args.iter().any(|a| a == "--require-sha");
         let run_crc32c = args.iter().any(|a| a == "--run-crc32c");
@@ -243,27 +245,96 @@ mod x86 {
         assert_eq!(has_lzcnt, (ext1.ecx & (1 << 5)) != 0, "lzcnt std_detect vs cpuid");
 
         if assert_forge_mask {
-            let l1_keep = (1 << 0) | (1 << 1) | (1 << 9) | (1 << 19) | (1 << 20) | (1 << 23) | (1 << 25);
-            let l7_ebx_keep = (1 << 3) | (1 << 8) | (1 << 29);
+            let osxsave = (l1.ecx & (1 << 27)) != 0;
+            let xcr0 = if osxsave {
+                let (lo, _hi): (u32, u32);
+                unsafe {
+                    core::arch::asm!(
+                        "xgetbv",
+                        in("ecx") 0u32,
+                        lateout("eax") lo,
+                        lateout("edx") _hi,
+                        options(nomem, nostack, preserves_flags),
+                    );
+                }
+                lo
+            } else {
+                0
+            };
+            let xcr0_avx = (xcr0 & 0b110) == 0b110;
+            // F16C (leaf 1) and AVX-512 F, DQ, IFMA, BW, VL (leaf 7): kept
+            // together by default, only where the OS saves the opmask and
+            // ZMM state (OSXSAVE and XCR0 & 0xE6 == 0xE6).
+            let avx512_l1 = 1 << 29;
+            let avx512_l7_ebx = (1 << 16) | (1 << 17) | (1 << 21) | (1 << 30) | (1 << 31);
+            let os_avx512 = !avx512_hidden && osxsave && (xcr0 & 0xE6) == 0xE6;
+            let l1_keep = (1 << 0)
+                | (1 << 1)
+                | (1 << 9)
+                | (1 << 12)
+                | (1 << 19)
+                | (1 << 20)
+                | (1 << 23)
+                | (1 << 25)
+                | (1 << 26)
+                | (1 << 27)
+                | (1 << 28)
+                | if os_avx512 { avx512_l1 } else { 0 };
+            let l7_ebx_keep = (1 << 3) | (1 << 5) | (1 << 8) | (1 << 29) | if os_avx512 { avx512_l7_ebx } else { 0 };
             assert_eq!(l1.ecx & !l1_keep, 0, "unexpected leaf 1 ecx bits: {:#x}", l1.ecx);
             assert_eq!(l7_0.eax, 0, "leaf 7 subleaf 0 eax must be masked");
             assert_eq!(l7_0.ebx & !l7_ebx_keep, 0, "unexpected leaf 7 subleaf 0 ebx bits: {:#x}", l7_0.ebx);
-            assert_eq!(l7_0.ecx, 0, "leaf 7 subleaf 0 ecx must be masked");
+            // VPCLMULQDQ (10) is the one bit of leaf 7 `ecx` Forge exposes.
+            assert_eq!(l7_0.ecx & !(1 << 10), 0, "unexpected leaf 7 subleaf 0 ecx bits: {:#x}", l7_0.ecx);
             assert_eq!(l7_0.edx, 0, "leaf 7 subleaf 0 edx must be masked");
             assert_eq!((l7_1.eax, l7_1.ebx, l7_1.ecx, l7_1.edx), (0, 0, 0, 0), "leaf 7 subleaf 1 must be masked");
             assert_eq!(ext1.ecx & !(1 << 5), 0, "unexpected ext1 ecx bits: {:#x}", ext1.ecx);
-            assert!(!is_x86_feature_detected!("avx"));
-            assert!(!is_x86_feature_detected!("avx2"));
-            assert!(!is_x86_feature_detected!("avx512f"));
+
+            let expect_avx = osxsave && xcr0_avx && (l1.ecx & (1 << 28)) != 0;
+            let expect_avx2 = expect_avx && (l7_0.ebx & (1 << 5)) != 0;
+            let expect_fma = expect_avx && (l1.ecx & (1 << 12)) != 0;
+            assert_eq!(is_x86_feature_detected!("avx"), expect_avx, "avx std_detect vs cpuid+xgetbv");
+            assert_eq!(is_x86_feature_detected!("avx2"), expect_avx2, "avx2 std_detect vs cpuid+xgetbv");
+            assert_eq!(is_x86_feature_detected!("fma"), expect_fma, "fma std_detect vs cpuid+xgetbv");
+            assert_eq!(
+                is_x86_feature_detected!("xsave"),
+                (l1.ecx & (1 << 26)) != 0,
+                "xsave std_detect vs cpuid"
+            );
+            if expect_avx {
+                assert_eq!(has_bmi1, (l7_0.ebx & (1 << 3)) != 0, "bmi1 std_detect vs cpuid with avx");
+                assert_eq!(has_bmi2, (l7_0.ebx & (1 << 8)) != 0, "bmi2 std_detect vs cpuid with avx");
+            }
+            // std_detect reports AVX-512 F, DQ, IFMA, BW and VL with the same
+            // OS state and with F16C and FMA, so it agrees with masked CPUID.
+            let avx512f = (l7_0.ebx & (1 << 16)) != 0 && (l1.ecx & avx512_l1) != 0 && expect_fma;
+            assert_eq!(is_x86_feature_detected!("avx512f"), avx512f, "avx512f std_detect vs cpuid");
+            assert_eq!(is_x86_feature_detected!("avx512dq"), avx512f && (l7_0.ebx & (1 << 17)) != 0, "avx512dq");
+            assert_eq!(is_x86_feature_detected!("avx512ifma"), avx512f && (l7_0.ebx & (1 << 21)) != 0, "avx512ifma");
+            assert_eq!(is_x86_feature_detected!("avx512bw"), avx512f && (l7_0.ebx & (1 << 30)) != 0, "avx512bw");
+            assert_eq!(is_x86_feature_detected!("avx512vl"), avx512f && (l7_0.ebx & (1 << 31)) != 0, "avx512vl");
+            // std_detect reads F16C without an OS check, so it may report it
+            // where CPUID hides it, never the reverse; never with the rollback.
+            let f16c = is_x86_feature_detected!("f16c");
+            assert!(f16c || (l1.ecx & avx512_l1) == 0, "f16c std_detect vs cpuid");
+            assert!(!(avx512_hidden && f16c), "f16c must be masked");
+            assert!(!is_x86_feature_detected!("avx512cd"));
+            assert!(!is_x86_feature_detected!("avx512vbmi"));
+            assert!(!is_x86_feature_detected!("avx512vbmi2"));
+            assert!(!is_x86_feature_detected!("avx512vnni"));
+            assert!(!is_x86_feature_detected!("avx512bitalg"));
+            assert!(!is_x86_feature_detected!("avx512vpopcntdq"));
+            assert!(!is_x86_feature_detected!("avx512fp16"));
             assert!(!is_x86_feature_detected!("vaes"));
-            assert!(!is_x86_feature_detected!("vpclmulqdq"));
+            assert_eq!(
+                is_x86_feature_detected!("vpclmulqdq"),
+                (l7_0.ecx & (1 << 10)) != 0,
+                "vpclmulqdq std_detect vs cpuid"
+            );
             assert!(!is_x86_feature_detected!("gfni"));
             assert!(!is_x86_feature_detected!("sha512"));
             assert!(!is_x86_feature_detected!("sm3"));
             assert!(!is_x86_feature_detected!("sm4"));
-            assert!(!is_x86_feature_detected!("fma"));
-            assert!(!is_x86_feature_detected!("f16c"));
-            assert!(!is_x86_feature_detected!("xsave"));
         }
 
         // Keep SHA-NI functions live in codegen even on hosts without SHA-NI.
