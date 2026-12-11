@@ -3737,6 +3737,13 @@ fn panic_message(stderr: &str) -> Option<String> {
     Some(format!("{} {msg}", at.trim()).trim_end().to_string())
 }
 
+/// The store of `ctx`'s LLVM-only markers, and of the notes kept next to
+/// them. They are written as the store writes its own files: private, in
+/// private directories, and never through a symbolic link.
+fn marker_store(ctx: &Ctx) -> store::Store {
+    store::Store::new(&ctx.store_root)
+}
+
 /// The reason recorded in an LLVM-only marker (`<crate>: <reason>`).
 fn marker_reason(marker: &Path) -> String {
     let text = fs::read_to_string(marker).unwrap_or_default();
@@ -3751,8 +3758,7 @@ fn marker_reason(marker: &Path) -> String {
 /// happen here, behind cargo's back.
 fn note_backend_failure(ctx: &Ctx, inv: &Invocation, marker: &Path, code: Option<i32>, stderr: &[u8]) {
     let Some(reason) = backend_failure_reason(code, stderr) else { return };
-    let _ = fs::create_dir_all(marker.parent().unwrap());
-    if fs::write(marker, format!("{}: {reason}\n", inv.crate_name)).is_ok() {
+    if marker_store(ctx).write_file(marker, format!("{}: {reason}\n", inv.crate_name).as_bytes()).is_ok() {
         session_log(ctx, "fallback", inv, 0, 0, &reason);
         // LLVM will link this unit: the build the front-end runs next
         // compiles the libraries whole (see `run_invocation`).
@@ -3921,9 +3927,7 @@ fn host_log(store_root: &Path, rustc_id: &str, backend_id: &str) -> PathBuf {
 }
 
 fn host_log_append(ctx: &Ctx, lines: &str) {
-    if let Ok(mut f) = fs::File::options().create(true).append(true).open(host_log(&ctx.store_root, &ctx.rustc_id, &ctx.backend_id)) {
-        let _ = f.write_all(lines.as_bytes());
-    }
+    let _ = marker_store(ctx).append_private(&host_log(&ctx.store_root, &ctx.rustc_id, &ctx.backend_id), lines.as_bytes());
 }
 
 /// The value of `__FORGE_HOST_MACROS` for a build: it changes when host
@@ -3961,12 +3965,14 @@ struct Demotion {
 /// Gives the proc-macros `macros`, and every host library Forge compiled
 /// for them, back to LLVM.
 fn demote_host_macros(ctx: &Ctx, macros: &[HostRecord], reason: &str) -> Demotion {
+    let markers = marker_store(ctx);
     let dir = ctx.store_root.join(store::STORE_VERSION).join("llvm-only");
-    let _ = fs::create_dir_all(&dir);
     let mut done = Demotion::default();
     let mut mark = |r: &HostRecord, reason: &str| {
         let marker = dir.join(&r.marker);
-        let new = !marker.exists() && fs::write(&marker, format!("{}: {reason}\n", r.crate_name)).is_ok();
+        // A marker is a regular file: whatever else is there is replaced.
+        let new = !fs::symlink_metadata(&marker).is_ok_and(|md| md.is_file())
+            && markers.write_file(&marker, format!("{}: {reason}\n", r.crate_name).as_bytes()).is_ok();
         if new {
             done.markers.push(r.marker.clone());
         }
@@ -4148,7 +4154,7 @@ fn note_host_failure(ctx: &Ctx, inv: &Invocation, own_marker: Option<&Path>, exi
             }
             host_log_append(ctx, &log);
             let _ = fs::remove_file(&pending);
-            let _ = fs::write(&cleared, "");
+            let _ = marker_store(ctx).write_file(&cleared, b"");
             session_log(ctx, "hostclear", inv, 0, 0, "");
         }
         return false;
@@ -4162,7 +4168,7 @@ fn note_host_failure(ctx: &Ctx, inv: &Invocation, own_marker: Option<&Path>, exi
         // The failure, then the markers it wrote; a later one adds its own.
         let mut text = fs::read_to_string(&pending).ok().filter(|t| t.contains('\n')).unwrap_or_else(|| format!("{kind}\n"));
         text += &(done.markers.join("\n") + "\n");
-        let _ = fs::write(&pending, text);
+        let _ = marker_store(ctx).write_file(&pending, text.as_bytes());
     }
     for name in &done.macros {
         session_line(ctx, "fallback", name, 0, 0, &reason);
@@ -5958,7 +5964,7 @@ fn probe(ctx: &Ctx, rustc: &str, args: &[String]) -> Option<i32> {
         data.extend_from_slice(&out.stdout);
         data.extend_from_slice(&out.stderr);
         let tmp = dir.join(format!("probe-{}.tmp{}", &key[..32], std::process::id()));
-        if fs::create_dir_all(&dir).is_ok() && fs::write(&tmp, data).is_ok() {
+        if store::create_private_dir_all(&dir).is_ok() && fs::write(&tmp, data).is_ok() {
             let _ = fs::rename(&tmp, &file);
         }
     }
@@ -7318,6 +7324,68 @@ mod tests {
         let marker = llvm_only_marker(&other.ctx, &inv);
         note_backend_failure(&other.ctx, &inv, &marker, Some(1), b"{\"message\":\"mismatched types\"}\n");
         assert!(!marker.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn llvm_only_markers_are_private_and_never_written_through_a_link() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let stderr = b"{\"message\":\"forge failed to compile foo.abc-cgu.0: unsupported\"}\n";
+        let reason = "forge failed to compile foo.abc-cgu.0: unsupported";
+        let mode = |p: &Path| fs::symlink_metadata(p).unwrap().permissions().mode() & 0o777;
+        let f = Fixture::new("private-markers");
+        let cmd = f.cmdline();
+        let inv = parse_invocation(&cmd).unwrap();
+        let marker = llvm_only_marker(&f.ctx, &inv);
+        let llvm_only = marker.parent().unwrap();
+
+        // A fresh store's: in a private directory, private itself.
+        note_backend_failure(&f.ctx, &inv, &marker, Some(101), stderr);
+        assert_eq!(marker_reason(&marker), reason);
+        assert_eq!(mode(llvm_only), 0o700);
+        assert_eq!(mode(&marker), 0o600);
+
+        // A link planted where the marker goes is replaced: neither the file
+        // it names nor a missing one is written.
+        let victim = f.dir.join("victim");
+        fs::write(&victim, "kept").unwrap();
+        let missing = f.dir.join("missing");
+        for target in [&victim, &missing] {
+            fs::remove_file(&marker).unwrap();
+            symlink(target, &marker).unwrap();
+            note_backend_failure(&f.ctx, &inv, &marker, Some(101), stderr);
+            assert!(fs::symlink_metadata(&marker).unwrap().is_file(), "{}", target.display());
+            assert_eq!(mode(&marker), 0o600);
+            assert_eq!(marker_reason(&marker), reason);
+        }
+
+        // The same for the markers of proc-macros given back to LLVM...
+        fs::remove_file(&marker).unwrap();
+        symlink(&missing, &marker).unwrap();
+        let done = demote_host_macros(&f.ctx, &[HostRecord::of(&inv, &marker)], "why");
+        assert_eq!(done.markers, [marker.file_name().unwrap().to_string_lossy()]);
+        assert!(fs::symlink_metadata(&marker).unwrap().is_file());
+        assert_eq!(mode(&marker), 0o600);
+        assert_eq!(marker_reason(&marker), "why");
+
+        // ... and their log, which is appended to, never through a link.
+        let log = host_log(&f.ctx.store_root, &f.ctx.rustc_id, &f.ctx.backend_id);
+        assert_eq!(fs::read_to_string(&log).unwrap(), "foo\twhy\n");
+        assert_eq!(mode(&log), 0o600);
+        fs::remove_file(&log).unwrap();
+        symlink(&victim, &log).unwrap();
+        host_log_append(&f.ctx, "foo\twhy\n");
+        assert_eq!(fs::read_to_string(&victim).unwrap(), "kept");
+        assert!(!missing.exists());
+
+        // Nor through a link to a directory in place of the markers'.
+        let elsewhere = f.dir.join("elsewhere");
+        fs::create_dir(&elsewhere).unwrap();
+        fs::remove_dir_all(llvm_only).unwrap();
+        symlink(&elsewhere, llvm_only).unwrap();
+        note_backend_failure(&f.ctx, &inv, &marker, Some(101), stderr);
+        host_log_append(&f.ctx, "foo\twhy\n");
+        assert_eq!(fs::read_dir(&elsewhere).unwrap().count(), 0);
     }
 
     #[test]

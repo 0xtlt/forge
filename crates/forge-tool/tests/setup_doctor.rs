@@ -95,6 +95,13 @@ impl Fixture {
     fn new(name: &str) -> Fixture {
         let dir = std::env::temp_dir().join(format!("forge-doctor-{}-{name}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        // On macOS a new file takes its directory's group: under
+        // `/private/tmp`, `wheel` (gid 0), which every trust check accepts
+        // and the user may not `chown` back to. The fixture's files are in
+        // the user's primary group, as in a home directory.
+        let primary = String::from_utf8(Command::new("id").arg("-g").output().unwrap().stdout).unwrap().trim().parse().unwrap();
+        std::os::unix::fs::chown(&dir, None, Some(primary)).unwrap();
         fs::create_dir_all(dir.join("project/src")).unwrap();
         let f = Fixture(dir.canonicalize().unwrap());
         fs::write(f.0.join("project/Cargo.toml"), "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n").unwrap();

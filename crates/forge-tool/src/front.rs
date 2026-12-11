@@ -1136,8 +1136,7 @@ fn tool_version(tool: &Path, name: &str, valid: fn(&str) -> bool) -> Option<Stri
     }
     let out = Command::new(tool).arg("-vV").output().ok()?;
     let v = String::from_utf8(out.stdout).ok().filter(|v| out.status.success() && valid(v))?;
-    let _ = fs::create_dir_all(cache.parent().unwrap());
-    let _ = fs::write(&cache, &v);
+    let _ = store::with_private_parent(&cache, || fs::write(&cache, &v));
     Some(v)
 }
 
@@ -1582,7 +1581,7 @@ fn plugin_info(plugin: &Path) -> std::io::Result<(Option<String>, String)> {
         CACHE.lock().unwrap().get_or_insert_with(HashMap::new).insert(key.clone(), (driver.clone(), digest.clone()));
         let cache_path = cache_file(&key);
         let driver_str = driver.as_deref().unwrap_or("");
-        if !driver_str.contains(['\t', '\n', '\r']) {
+        if !driver_str.contains(['\t', '\n', '\r']) && store::create_private_dir_all(cache_path.parent().unwrap()).is_ok() {
             let _ = crate::wrapper::write_artifact_record(&cache_path, &format!("v1\t{key}\t{digest}\t{driver_str}\n"));
         }
     }
@@ -6495,6 +6494,11 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         let dir = store::test_dir("plugin-trust").canonicalize().unwrap();
         fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+        // On macOS a new file takes its directory's group: under
+        // `/private/tmp`, `wheel` (gid 0), which every check trusts. The
+        // test's files are in this user's group instead.
+        // SAFETY: `getegid` cannot fail.
+        std::os::unix::fs::chown(&dir, None, Some(unsafe { libc::getegid() })).unwrap();
         let md = fs::metadata(&dir).unwrap();
         let (uid, gid) = (md.uid(), md.gid());
         // The test's group stands for this user's private group.

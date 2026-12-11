@@ -2784,6 +2784,19 @@ pub(super) fn with_parent<T>(path: &Path, mut op: impl FnMut() -> io::Result<T>)
     }
 }
 
+/// [`with_parent`] for a path of Forge's own under `$FORGE_HOME`: the
+/// missing directories, `$FORGE_HOME` included, are created private to
+/// their owner ([`create_private_dir_all`]).
+pub(crate) fn with_private_parent<T>(path: &Path, mut op: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+    match op() {
+        Err(e) if e.kind() == io::ErrorKind::NotFound && let Some(parent) = path.parent() => {
+            create_private_dir_all(parent)?;
+            op()
+        }
+        result => result,
+    }
+}
+
 impl Store {
     pub fn resolve_root(cwd: &Path) -> ResolvedStore {
         resolve_root_with_env(&forge_home(), cwd, std::env::var_os("FORGE_STORE").as_deref())
@@ -3053,8 +3066,14 @@ impl Store {
     /// (`what` in errors), created private as `create` says: never through a
     /// link or a reparse point, nor into a FIFO.
     fn open_private_file(&self, path: &Path, create: Create, what: &str) -> io::Result<fs::File> {
+        self.open_private_file_with(path, create, false, what)
+    }
+
+    /// [`Store::open_private_file`], with every write at the end of the
+    /// file when `append`.
+    fn open_private_file_with(&self, path: &Path, create: Create, append: bool, what: &str) -> io::Result<fs::File> {
         let mut options = fs::File::options();
-        options.read(true).write(true);
+        options.read(true).write(true).append(append);
         match create {
             Create::No => {}
             Create::IfMissing => {
@@ -4876,9 +4895,18 @@ impl Store {
         valid_single_component(&crate_dir).then_some(crate_dir)
     }
 
+    /// Appends `data` to the file `path` of the store, created private to its
+    /// owner if missing, in private directories of the store created as
+    /// needed: never through a symbolic link, nor into a FIFO.
+    pub(crate) fn append_private(&self, path: &Path, data: &[u8]) -> io::Result<()> {
+        self.open_private_file_with(path, Create::IfMissing, true, "a log of the store")?.write_all(data)
+    }
+
     /// Writes `data` to a fresh private temporary file, then renames it over
-    /// `dest`: readers see the old file or the whole new one.
-    fn write_file(&self, dest: &Path, data: &[u8]) -> io::Result<()> {
+    /// `dest`: readers see the old file or the whole new one. Missing
+    /// directories of the store are created private, and whatever was at
+    /// `dest`, a symbolic link included, is replaced, never written through.
+    pub(crate) fn write_file(&self, dest: &Path, data: &[u8]) -> io::Result<()> {
         let tmp = self.tmp_path();
         let result = self.with_store_parent(&tmp, || create_private_file(&tmp))
             .and_then(|mut file| file.write_all(data))

@@ -246,12 +246,16 @@ fn untrusted_forge_home_config_is_refused_with_warning() {
     let cfg = home.join("config.toml");
     let content = format!("[store]\npath = \"{}\"\n", evil_store.display());
 
+    // The user's primary group, from `id -g` rather than from a new file:
+    // on macOS and the BSDs a file takes the group of its directory, and
+    // one under `/private/tmp` is in `wheel` (gid 0), which the user may not
+    // be in, and could then not `chown` the file back to.
+    let id = |flag| String::from_utf8(Command::new("id").arg(flag).output().unwrap().stdout).unwrap();
+    let primary: u32 = id("-g").trim().parse().unwrap();
+
     // World-writable (0666) configs, and group-writable (0664) ones in a
     // group other users can be in (a supplementary group of the user), are
     // ignored with a warning.
-    fs::write(&cfg, &content).unwrap();
-    let primary = fs::metadata(&cfg).unwrap().gid();
-    let id = |flag| String::from_utf8(Command::new("id").arg(flag).output().unwrap().stdout).unwrap();
     let shared = id("-G").split_whitespace().filter_map(|g| g.parse::<u32>().ok()).find(|&g| g != primary && g != 0);
     let mut cases = vec![(0o666, primary)];
     cases.extend(shared.map(|gid| (0o664, gid)));
@@ -259,6 +263,7 @@ fn untrusted_forge_home_config_is_refused_with_warning() {
         fs::write(&cfg, &content).unwrap();
         std::os::unix::fs::chown(&cfg, None, Some(gid)).unwrap();
         fs::set_permissions(&cfg, fs::Permissions::from_mode(mode)).unwrap();
+        assert_eq!(fs::metadata(&cfg).unwrap().gid(), gid);
         let out = run_forge(&home, &repo, &["store", "path"], &[]);
         assert!(out.status.success(), "{}", combined(&out));
         assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), home.join("store").to_str().unwrap());
