@@ -768,13 +768,16 @@ pub fn finish(lc: &mut LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function, d
             }
             continue;
         }
-        // A function whose loops got aligned starts on a 64-byte line: where
-        // its loops and branches fall in the front end's fetch lines is
-        // then its own, rather than shifted by the size of whatever code
-        // the object puts before it (all of a program's code often shares
-        // one section). On an M4 the same `miniz_oxide` inflate loop ran
-        // 0.98x to 1.10x LLVM's time depending on that phase alone.
-        let mut align = if loop_align > 0 { FN_LOOP_ALIGN } else { 4 };
+        // A function with a call-free loop that spans fetch lines starts on
+        // a 64-byte line (`align_loops` asks for it): where that loop and its
+        // branches fall in the front end's fetch lines is then its own,
+        // rather than shifted by the size of whatever code the object puts
+        // before it (all of a program's code often shares one section). On
+        // an M4 the same `miniz_oxide` inflate loop ran 0.98x to 1.10x LLVM's
+        // time depending on that phase alone. A loop that calls, or that
+        // fits in the 16 or 32 bytes it is aligned to, keeps the function at
+        // the loop's alignment: 64 would only add padding.
+        let mut align = 4u32.max(loop_align);
         if ok && !ec.pool.is_empty() {
             align = align.max(append_literals(&mut ec.code, &mut ec.pool, 0));
             for &(at, idx) in ec.pool_fix.iter() {
@@ -2839,7 +2842,8 @@ fn block_in_loop(lc: &LowerCtx, ir_block: u32, target_loop: u32) -> bool {
     false
 }
 
-/// Alignment of a function with an aligned loop (see [`finish`]).
+/// Alignment of a function with a call-free aligned loop longer than the
+/// alignment it got (see [`finish`]).
 const FN_LOOP_ALIGN: u32 = 64;
 
 /// Aligns genuine non-cold loop headers by inserting AArch64 `nop`
@@ -2847,7 +2851,10 @@ const FN_LOOP_ALIGN: u32 = 64;
 /// fixup patching: tight call-free inner loops (`<= 32 B`) to 32 bytes, and
 /// other non-cold loops to 16 bytes, only when every `B14`, `B19`, `B26`,
 /// `Jt8`, `Jt16`, literal-pool `ldr`, and value-pool `adr` remains strictly
-/// within range. Returns `(max_align, added_nops)`.
+/// within range. Returns `(fn_align, added_nops)`: the alignment the
+/// function needs for its loops ([`FN_LOOP_ALIGN`] when a call-free aligned
+/// loop is longer than the alignment it got, the largest loop alignment
+/// otherwise; 0 without aligned loops).
 fn align_loops(lc: &LowerCtx, ec: &mut EmitCtx, min_off: u32) -> (u32, u32) {
     if lc.loop_parent.is_empty() || ec.code.len() % 4 != 0 || lc.pgo_entry_count == Some(0) {
         return (0, 0);
@@ -2966,13 +2973,18 @@ fn align_loops(lc: &LowerCtx, ec: &mut EmitCtx, min_off: u32) -> (u32, u32) {
     }
     raw_headers.sort_unstable_by_key(|&(t, _, _)| t);
     let mut merged: Vec<(u32, u32, bool)> = Vec::with_capacity(raw_headers.len());
+    // Per merged header: one of its loops makes no call.
+    let mut call_free: Vec<bool> = Vec::with_capacity(raw_headers.len());
     for (t, end, loop_id) in raw_headers {
-        let tight = !has_child[loop_id as usize] && !lc.loop_has_call.get(loop_id as usize).copied().unwrap_or(false);
+        let no_call = !lc.loop_has_call.get(loop_id as usize).copied().unwrap_or(false);
+        let tight = !has_child[loop_id as usize] && no_call;
         if let Some(last) = merged.last_mut() && last.0 == t {
             last.1 = last.1.max(end);
             last.2 &= tight;
+            *call_free.last_mut().unwrap() |= no_call;
         } else {
             merged.push((t, end, tight));
+            call_free.push(no_call);
         }
     }
 
@@ -3174,6 +3186,7 @@ fn align_loops(lc: &LowerCtx, ec: &mut EmitCtx, min_off: u32) -> (u32, u32) {
     let total = prefix[n];
     let final_len = ec.code.len() + total as usize;
     let mut max_align = 0u32;
+    let mut line = false;
     let mut positions: Vec<u32> = Vec::new();
     let mut cum: Vec<u32> = Vec::new();
     for i in 0..n {
@@ -3181,11 +3194,18 @@ fn align_loops(lc: &LowerCtx, ec: &mut EmitCtx, min_off: u32) -> (u32, u32) {
         if w != 0 {
             let eff = if merged[i].0 == 0 && final_len <= 16 { w.min(16) } else { w };
             max_align = max_align.max(eff);
+            // Where the loop falls in the 64-byte fetch lines depends on
+            // where the function starts, unless it makes calls (their cost
+            // hides the phase) or it fits in the block it is aligned to.
+            line |= call_free[i] && merged[i].1 - merged[i].0 > eff;
         }
         if pads[i] > 0 {
             positions.push(merged[i].0);
             cum.push(prefix[i + 1]);
         }
+    }
+    if line {
+        max_align = FN_LOOP_ALIGN;
     }
     if total == 0 {
         return (max_align, 0);
@@ -9063,6 +9083,50 @@ block1(acc: i64, i: i64):
 block2(res: i64):
   return res
 }
+func @long_loop(i64, i64) -> i64 export {
+block0(n: i64, k: i64):
+  z = iconst.i64 0
+  jump block1(z, n)
+block1(acc: i64, i: i64):
+  a1 = imul acc, k
+  a2 = bxor a1, i
+  a3 = iadd a2, k
+  a4 = imul a3, i
+  a5 = bxor a4, acc
+  a6 = iadd a5, a1
+  a7 = imul a6, a2
+  a8 = bxor a7, a3
+  a9 = iadd a8, a4
+  a10 = bxor a9, a5
+  one = iconst.i64 1
+  i2 = isub i, one
+  brif i2, block1(a10, i2), block2(a10)
+block2(res: i64):
+  return res
+}
+decl @g(i64) -> i64 import
+func @calling_loop(i64, i64) -> i64 export {
+block0(n: i64, k: i64):
+  z = iconst.i64 0
+  jump block1(z, n)
+block1(acc: i64, i: i64):
+  a1 = imul acc, k
+  a2 = bxor a1, i
+  a3 = iadd a2, k
+  a4 = imul a3, i
+  a5 = bxor a4, acc
+  a6 = iadd a5, a1
+  a7 = imul a6, a2
+  a8 = bxor a7, a3
+  a9 = iadd a8, a4
+  c = call @g(a9)
+  a10 = bxor c, a5
+  one = iconst.i64 1
+  i2 = isub i, one
+  brif i2, block1(a10, i2), block2(a10)
+block2(res: i64):
+  return res
+}
 "#;
         let m = forge_ir::parse::parse_module(ir).unwrap();
         let isa = crate::isa(forge_codegen::Triple::parse("aarch64-apple-darwin").unwrap());
@@ -9079,9 +9143,21 @@ block2(res: i64):
         assert!(straight.code.len() >= 16);
         assert_eq!(straight.align, 4);
 
-        // Its loop is aligned, so the function starts on a 64-byte line.
+        // Its loop fits in the 32 bytes it is aligned to: the function
+        // needs that alignment, not a 64-byte line.
         let tight = compile("tight_loop", &mut ctx);
-        assert_eq!(tight.align, FN_LOOP_ALIGN);
+        assert!(tight.align == 16 || tight.align == 32, "{}", tight.align);
+
+        // A call-free loop longer than its alignment: where it falls in the
+        // fetch lines depends on where the function starts, which is then
+        // the start of a 64-byte line.
+        let long = compile("long_loop", &mut ctx);
+        assert!(long.code.len() > 48);
+        assert_eq!(long.align, FN_LOOP_ALIGN);
+
+        // The same loop with a call keeps the loop's alignment.
+        let calling = compile("calling_loop", &mut ctx);
+        assert!(calling.align == 16 || calling.align == 32, "{}", calling.align);
 
         let cold = compile("cold_loop", &mut ctx);
         assert_eq!(cold.align, 4);

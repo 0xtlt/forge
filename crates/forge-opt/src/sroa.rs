@@ -47,11 +47,14 @@ const MAX_MEMOP_EXPAND: u64 = 128;
 const MAX_V256_MEMOP_EXPAND: u64 = 256;
 /// A copy or move of `MAX_MEMOP_EXPAND < len <= MAX_V256_MEMOP_EXPAND`
 /// bytes between two promotable slots without `Type::V256` accesses is
-/// expanded when the fields of both slots cut it into at most this many
-/// loads (and as many stores): a state of words passed by value from one
-/// temporary to the next (the 4-block ChaCha state of `rand_chacha`'s
-/// portable backend, 32 x `i64`, copied in and out of every double round),
-/// not a byte buffer.
+/// expanded when it runs in a loop and the fields of both slots cut it into
+/// at most this many loads (and as many stores): a state of words passed by
+/// value from one temporary to the next (the 4-block ChaCha state of
+/// `rand_chacha`'s portable backend, 32 x `i64`, copied in and out of every
+/// double round), not a byte buffer. Outside a loop such a copy is a move
+/// of a large value (`syn`'s `Expr` from one temporary to the next): as
+/// pieces it would only go through 32 registers on its way to memory (and
+/// their spills), where the whole copy is a few 32-byte vector moves.
 const MAX_WIDE_COPY_PIECES: usize = 32;
 /// Copies and fills of up to this many bytes are expanded on wasm32 even
 /// for slots that are only copied (see [`expand_memops`]): one `i64` load
@@ -365,11 +368,12 @@ fn analyze_inner<const RESOLVED: bool>(f: &Function, rpo: &[Block], mut derived:
                 .is_some_and(|(s, _)| !a.slots[s.index()].bad && a.v256_slots.contains(s.index()))
         };
         let mut drop_ops: SmallVec<[(usize, usize); 8]> = SmallVec::new();
+        let mut loops: Option<std::rc::Rc<crate::util::Analyses>> = None;
         for (si, su) in a.slots.iter().enumerate() {
             if su.bad || su.memops.is_empty() {
                 continue;
             }
-            for (mi, &(m, _)) in su.memops.iter().enumerate() {
+            for (mi, &(m, mb)) in su.memops.iter().enumerate() {
                 let InstData::MemOp { kind, args: [dst, src, len] } = *f.inst(m) else { continue };
                 let Some((_, k)) = iconst_of(f, len) else { continue };
                 if (k as u64) <= MAX_MEMOP_EXPAND {
@@ -382,6 +386,11 @@ fn analyze_inner<const RESOLVED: bool>(f: &Function, rpo: &[Block], mut derived:
                             || derived_v256(&a, src)
                             || wide_copy_pieces(&a, [dst, src].map(|v| a.derived_of::<RESOLVED>(f, v)), k as u64)
                                 .is_some_and(|n| n <= MAX_WIDE_COPY_PIECES)
+                                && loops
+                                    .get_or_insert_with(|| crate::util::analyses_loops(f))
+                                    .li()
+                                    .block_loop[mb.index()]
+                                    .is_some()
                     }
                 };
                 if !ok {
@@ -4061,9 +4070,9 @@ block0(x: i64):
             .layout_insts()
             .filter(|&(_, i)| matches!(f_plain.inst(i), InstData::MemOp { kind: MemOpKind::Copy, .. }))
             .count();
-        // One word and 31 never written: 32 pieces, expanded and promoted as
-        // a state of words (`MAX_WIDE_COPY_PIECES`), in `i64` pieces.
-        assert_eq!(plain_memops, 0, "non-AVX 256-byte copy of 32 pieces must be expanded:\n{f_plain}");
+        // One word and 31 never written: 32 pieces, but a copy outside a
+        // loop stays whole (`MAX_WIDE_COPY_PIECES`).
+        assert_eq!(plain_memops, 1, "non-AVX 256-byte copy outside a loop must stay whole:\n{f_plain}");
         let plain_has_v256 = f_plain.values.iter().any(|v| v.ty == Type::V256)
             || f_plain.layout_insts().any(|(_, i)| matches!(f_plain.inst(i), InstData::Load { ty: Type::V256, .. } | InstData::VConcat { .. }));
         assert!(!plain_has_v256, "non-AVX function must never gain V256 ops:\n{f_plain}");
@@ -4175,9 +4184,9 @@ block0(v: v256, x: i64):
     }
 
     /// `f(a, b)`: fields of `widths` bytes (`i64`/`i32`) of `ss0` set from
-    /// `a`, the whole slot copied (`op` of `len` bytes) to `ss1`, then folded
-    /// in order with `b`.
-    fn wide_copy(widths: &[u32], op: &str, len: u32) -> String {
+    /// `a`, the whole slot copied (`op` of `len` bytes) to `ss1` (twice, in
+    /// a loop, with `in_loop`), then folded in order with `b`.
+    fn wide_copy(widths: &[u32], op: &str, len: u32, in_loop: bool) -> String {
         let size: u32 = widths.iter().sum();
         let mut s = format!(
             "func @f(i64, i64) -> i64 export {{\n  ss0 = slot {size} align 8\n  ss1 = slot {size} align 8\nblock0(a: i64, b: i64):\n  p0 = stack_addr ss0\n  p1 = stack_addr ss1\n  s = iconst.i64 0\n"
@@ -4193,7 +4202,14 @@ block0(v: v256, x: i64):
             }
             off += w;
         }
-        s += &format!("  n = iconst.i64 {len}\n  {op} p1, p0, n\n");
+        s += &format!("  n = iconst.i64 {len}\n");
+        if in_loop {
+            s += &format!(
+                "  jump block1(s)\nblock1(k: i64):\n  {op} p1, p0, n\n  one = iconst.i64 1\n  k1 = iadd k, one\n  two = iconst.i64 2\n  more = icmp ult k1, two\n  brif more, block1(k1), block2\nblock2:\n"
+            );
+        } else {
+            s += &format!("  {op} p1, p0, n\n");
+        }
         let mut acc = "s".to_string();
         off = 0;
         for (i, &w) in widths.iter().enumerate() {
@@ -4226,13 +4242,14 @@ block0(v: v256, x: i64):
     #[test]
     fn promotes_word_state_copied_whole_between_slots() {
         // 32 words (256 bytes), 25 words (200 bytes), and 30 words with a
-        // pair of halves (32 pieces): one load and one store per field.
+        // pair of halves (32 pieces), copied in a loop: one load and one
+        // store per field.
         let mut halves = vec![8; 30];
         halves.extend([4, 4]);
         for widths in [vec![8; 32], vec![8; 25], halves] {
             for op in ["memcpy", "memmove"] {
                 let len = widths.iter().sum();
-                let src = wide_copy(&widths, op, len);
+                let src = wide_copy(&widths, op, len, true);
                 let (before, after, id) = scalarize(&src);
                 let f = after.body(id).unwrap();
                 assert!(!has_memop(f), "{op} of {len} bytes kept:\n{f}");
@@ -4253,7 +4270,7 @@ block0(v: v256, x: i64):
         halves.extend([4, 4]);
         for widths in [halves, vec![4; 64]] {
             let len = widths.iter().sum();
-            let src = wide_copy(&widths, "memcpy", len);
+            let src = wide_copy(&widths, "memcpy", len, true);
             let before = forge_ir::parse::parse_module(&src).unwrap();
             let mut after = before.clone();
             let id = before.decls.func_by_name("f").unwrap();
@@ -4424,5 +4441,27 @@ block0(a: i64, b: i64):
         let f = after.body(id).unwrap();
         assert_eq!(count_insts(f, |d| matches!(d, InstData::Load { .. } | InstData::Store { .. } | InstData::StackAddr { .. })), 0, "{f}");
         same_outcome(&before, &after, id);
+    }
+
+    #[test]
+    fn keeps_straight_line_wide_copies_whole() {
+        // The same states moved once, outside a loop (a large value going
+        // from one temporary to the next): one copy, not 32 registers.
+        let mut halves = vec![8; 30];
+        halves.extend([4, 4]);
+        for widths in [vec![8; 32], vec![8; 25], halves] {
+            for op in ["memcpy", "memmove"] {
+                let len = widths.iter().sum();
+                let src = wide_copy(&widths, op, len, false);
+                let before = forge_ir::parse::parse_module(&src).unwrap();
+                let mut after = before.clone();
+                let id = before.decls.func_by_name("f").unwrap();
+                sroa(after.bodies[id.index()].as_mut().unwrap());
+                forge_ir::verify::verify_module(&after).unwrap();
+                let f = after.body(id).unwrap();
+                assert!(has_memop(f), "{op} of {len} bytes expanded:\n{f}");
+                same_outcome(&before, &after, id);
+            }
+        }
     }
 }
