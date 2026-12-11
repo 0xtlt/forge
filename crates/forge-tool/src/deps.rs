@@ -30,7 +30,7 @@ use std::process::Command;
 
 use serde_json::{Value, json};
 
-use crate::audit::{Lockfile, Paint, cargo_home, find_upwards, pad, parse_lockfile, valid_crate_name};
+use crate::audit::{Lockfile, Paint, cargo_home, find_upwards, is_crates_io_registry_dir, pad, parse_lockfile, valid_crate_name};
 use crate::semver::{Version, VersionReq};
 
 // ---------------------------------------------------------------- manifests
@@ -1060,7 +1060,7 @@ pub fn parse_cargo_cache(data: &[u8]) -> Option<String> {
 fn cargo_cache_files(name: &str) -> Vec<PathBuf> {
     let Some(rel) = index_path(name) else { return Vec::new() };
     fs::read_dir(cargo_home().join("registry/index"))
-        .map(|d| d.flatten().filter(|e| e.file_name().to_string_lossy().starts_with("index.crates.io-")).map(|e| e.path().join(".cache").join(&rel)).filter(|p| p.is_file()).collect())
+        .map(|d| d.flatten().filter(|e| is_crates_io_registry_dir(&e.file_name().to_string_lossy())).map(|e| e.path().join(".cache").join(&rel)).filter(|p| p.is_file()).collect())
         .unwrap_or_default()
 }
 

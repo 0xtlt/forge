@@ -6290,10 +6290,36 @@ fn run_invocation(
     code
 }
 
+/// Does one of the unit's arguments name rustc's `-Zthreads`, as
+/// `-Zthreads=...` or as `-Z threads=...`?
+fn names_threads(args: &[String]) -> bool {
+    let threads = |flag: &str| flag == "threads" || flag.starts_with("threads=");
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        match arg.as_str() {
+            "-Z" => {
+                if iter.next().is_some_and(|next| threads(next)) {
+                    return true;
+                }
+            }
+            a => {
+                if a.strip_prefix("-Z").is_some_and(threads) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 /// The `-Zthreads` to add for the front-end's `threads`, given the unit's own
 /// arguments. rustc refuses `-Zthreads` next to `--jobs-frontend` (the user's
 /// choice then stands) and above `--jobs` / `-j` (it is lowered to that).
+/// The user's own `-Zthreads` stands too: rustc takes the last one.
 fn frontend_threads_arg(threads: &str, args: &[String]) -> Option<String> {
+    if names_threads(args) {
+        return None;
+    }
     let mut limit = None;
     let mut iter = args.iter();
     while let Some(arg) = iter.next() {
@@ -6787,6 +6813,9 @@ mod tests {
         // rustc: "cannot use both `--jobs-frontend` and `-Zthreads`".
         assert_eq!(threads("-Zunstable-options --jobs-frontend=6 src/lib.rs"), None);
         assert_eq!(threads("-Zunstable-options --jobs-frontend 2 src/lib.rs"), None);
+        // The user's own -Zthreads stands, in either spelling.
+        assert_eq!(threads("-Zunstable-options -Zthreads=2 src/lib.rs"), None);
+        assert_eq!(threads("-Zunstable-options -Z threads=2 src/lib.rs"), None);
         // rustc: "`-Zthreads` cannot be larger than `--jobs`".
         assert_eq!(threads("-Zunstable-options --jobs=2 src/lib.rs"), Some("-Zthreads=2".into()));
         assert_eq!(threads("-Zunstable-options --jobs 8 src/lib.rs"), Some("-Zthreads=4".into()));

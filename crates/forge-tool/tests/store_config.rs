@@ -797,6 +797,28 @@ fn back_to_back_builds_keep_their_units_below_max_size() {
     assert!(tested.exists() && large.exists(), "the most recently used units must stay");
 }
 
+/// The counts in `forge store status` read as singulars at one: the rustc
+/// store, the remote S3 stats and the C/C++ object cache.
+#[cfg(unix)]
+#[test]
+fn store_status_counts_at_one_read_as_singulars() {
+    let tmp = TempDir::new("status-counts");
+    let home = tmp.path().join("forge-home");
+    let store = home.join("store");
+    seed_unit(&store);
+    // One hit of each kind: rustc, S3 (hit, miss, put and error), C/C++.
+    fs::write(store.join("v2/stats.log"), "hit\t4096\t120\tclone\ns3-hit\t100\t5\tclone\ns3-miss\t0\t0\t\ns3-put\t200\t7\tclone\ns3-err\t0\t1\t\n").unwrap();
+    let cache = home.join("native-cache/v2");
+    fs::create_dir_all(&cache).unwrap();
+    fs::write(cache.join("stats.log"), "hit\t8192\t230\thardlink\n").unwrap();
+    let out = run_forge(&home, tmp.path(), &["store", "status"], &[]);
+    assert!(out.status.success(), "{}", combined(&out));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("1 time, 0.1 s of rustc skipped"), "{stdout}");
+    assert!(stdout.contains("reused 1 time, 0.2 s of compilation skipped"), "{stdout}");
+    assert!(stdout.contains("1 hit (100 B), 1 miss, 1 uploaded (200 B), 1 error"), "{stdout}");
+}
+
 /// The C/C++ object cache keeps its own `v2/gc.auto`: a build starts the
 /// collection when the cache is due, even though the store is not.
 #[cfg(unix)]
