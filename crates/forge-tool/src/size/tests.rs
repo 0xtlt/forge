@@ -1043,3 +1043,129 @@ fn huge_counts_and_offsets_are_refused() {
         assert!(no_panic("size::binfmt::parse", &input, || parse(&input)).is_err(), "{input:02x?}");
     }
 }
+/// An ELF64 with more than 0xff00 sections: the section indexes of its
+/// symbols do not fit in `st_shndx`, so they are 0xffff (SHN_XINDEX) and the
+/// real ones live in a SHT_SYMTAB_SHNDX table linked to the symbol table.
+/// `symtab_name` names the symbol table (`.symtab` or `.dynsym`); `shndx`
+/// is the extended table's link and size in bytes (`None`: no table).
+fn many_section_elf64(symtab_name: &str, shndx: Option<(u32, u64)>) -> Vec<u8> {
+    let nsec = 0x10020; // more than 0xff00
+    let shstr = [b"\0.text\0.shstrtab\0".as_slice(), symtab_name.as_bytes(), b"\0.strtab\0", symtab_name.as_bytes(), b"_shndx\0"].concat();
+    let strtab = [b"\0".as_slice(), BIG.as_bytes(), b"\0", SMALL.as_bytes(), b"\0", V0.as_bytes(), b"\0"].concat();
+    let sym_name = 17;
+    let str_name = 17 + symtab_name.len() as u32 + 1;
+    let shndx_name = str_name + b".strtab\0".len() as u32;
+    let text_size = 0x200u64;
+    let text_off = 0x40;
+    let nsyms = 4;
+    let ent = 24;
+    let sym_off = text_off + text_size as usize;
+    let str_off = sym_off + nsyms * ent;
+    let shndx_off = str_off + strtab.len();
+    let shndx_len = nsyms * 4;
+    let shstr_off = shndx_off + shndx_len;
+    let sh_off = (shstr_off + shstr.len() + 7) & !7;
+    let sh = 64;
+    let mut f = vec![0u8; sh_off + (nsec + 1) * sh];
+    f[..4].copy_from_slice(b"\x7fELF");
+    f[4] = 2;
+    f[5] = 1;
+    f[6] = 1;
+    put16(&mut f, 16, 1);
+    put16(&mut f, 18, 62);
+    put32(&mut f, 20, 1);
+    put64(&mut f, 0x28, sh_off as u64);
+    put16(&mut f, 0x34, 64);
+    put16(&mut f, 0x3a, sh as u16);
+    // Extended numbering: the real count and name table index in header 0.
+    put16(&mut f, 0x3c, 0);
+    put16(&mut f, 0x3e, 2);
+    f[text_off..text_off + text_size as usize].fill(0x90);
+    let sym = |f: &mut [u8], i: usize, name: u32, value: u64, size: u64, info: u8| {
+        let o = sym_off + i * ent;
+        put32(f, o, name);
+        f[o + 4] = info;
+        put16(f, o + 6, 0xffff);
+        put64(f, o + 8, value);
+        put64(f, o + 16, size);
+    };
+    // Two functions and an object: all with st_shndx = SHN_XINDEX.
+    sym(&mut f, 1, 1, 0x1000, 0x40, 0x12);
+    sym(&mut f, 2, BIG.len() as u32 + 2, 0x1040, 0x20, 0x12);
+    sym(&mut f, 3, BIG.len() as u32 + SMALL.len() as u32 + 3, 0x1080, 8, 0x11);
+    f[str_off..str_off + strtab.len()].copy_from_slice(&strtab);
+    // The extended indexes, one u32 per symbol: section 1 (.text) for the
+    // functions, section 6 (a data section) for the object.
+    for (i, sec) in [0u32, 1, 1, 6].into_iter().enumerate() {
+        put32(&mut f, shndx_off + i * 4, sec);
+    }
+    f[shstr_off..shstr_off + shstr.len()].copy_from_slice(&shstr);
+    let h = |f: &mut [u8], i: usize, name: u32, ty: u32, flags: u64, off: usize, size: usize, link: u32, info: u32, entsize: usize| {
+        let o = sh_off + i * sh;
+        put32(f, o, name);
+        put32(f, o + 4, ty);
+        put64(f, o + 8, flags);
+        put64(f, o + 0x18, off as u64);
+        put64(f, o + 0x20, size as u64);
+        put32(f, o + 0x28, link);
+        put32(f, o + 0x2c, info);
+        put64(f, o + 0x30, 1);
+        put64(f, o + 0x38, entsize as u64);
+    };
+    put64(&mut f, sh_off + 0x20, (nsec + 1) as u64);
+    put32(&mut f, sh_off + 0x28, 2);
+    h(&mut f, 1, 1, 1, 6, text_off, text_size as usize, 0, 0, 0);
+    h(&mut f, 2, 7, 3, 0, shstr_off, shstr.len(), 0, 0, 0);
+    let sym_ty = if symtab_name == ".symtab" { 2 } else { 11 };
+    h(&mut f, 3, sym_name, sym_ty, 0, sym_off, nsyms * ent, 4, 1, ent);
+    h(&mut f, 4, str_name, 3, 0, str_off, strtab.len(), 0, 0, 0);
+    if let Some((link, size)) = shndx {
+        h(&mut f, 5, shndx_name, 18, 0, shndx_off, size as usize, link, 0, 4);
+    }
+    for i in 6..=nsec {
+        // Section 6 is data; the rest are code.
+        h(&mut f, i, 0, 1, if i == 6 { 3 } else { 6 }, text_off, 0x10, 0, 0, 0);
+    }
+    f
+}
+
+/// A symbol's section index of 0xffff (SHN_XINDEX) is read from the
+/// SHT_SYMTAB_SHNDX table linked to its symbol table, for `.symtab` and
+/// `.dynsym` alike (readelf resolves them the same way): each symbol keeps
+/// the section the extended table names for it. Without that table (or with
+/// one linked to another table, or one cut short) the symbol cannot be
+/// placed, and is dropped rather than put in a bogus section.
+#[test]
+fn shn_xindex_symbols_keep_their_section() {
+    let full = 4 * 4; // one u32 per symbol, the null one included
+    for (name, shndx) in [(".symtab", Some((3, full))), (".dynsym", Some((3, full))), (".symtab", Some((4, full))), (".symtab", Some((3, 4))), (".symtab", None)] {
+        let f = many_section_elf64(name, shndx);
+        let bin = parse(&f).unwrap();
+        let names: Vec<(&str, u64)> = bin.symbols.iter().map(|s| (s.name.as_str(), s.size)).collect();
+        if shndx != Some((3, full)) {
+            assert!(names.is_empty(), "{name} {shndx:?}: {names:?}");
+            continue;
+        }
+        assert_eq!(names, [(BIG, 0x40), (SMALL, 0x20), (V0, 8)], "{name}");
+        let text = bin.sections.iter().position(|s| s.name == ".text").unwrap();
+        assert_eq!(bin.symbols[0].section, text, "{name}");
+        assert_eq!(bin.symbols[1].section, text, "{name}");
+        // The object is in the data section the extended table names for it.
+        let data = bin.sections.iter().position(|s| s.kind == SectionKind::Data).unwrap();
+        assert_eq!(bin.sections[data].size, 0x10, "{name}");
+        assert_eq!(bin.symbols[2].section, data, "{name}");
+        let r = Report::of("t.o", &bin);
+        assert_eq!(r.functions.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(), ["my_app::big", "other::small"], "{name}");
+    }
+    // An extended index of 0xff00 or more is what SHN_XINDEX is for (an
+    // assembler uses it only then): a real section, not a reserved value.
+    let mut f = many_section_elf64(".symtab", Some((3, full)));
+    let sh_off = u64::from_le_bytes(f[0x28..0x30].try_into().unwrap()) as usize;
+    let shndx_off = u64::from_le_bytes(f[sh_off + 5 * 64 + 0x18..][..8].try_into().unwrap()) as usize;
+    put32(&mut f, shndx_off + 2 * 4, 0xff10);
+    let bin = parse(&f).unwrap();
+    let small = bin.symbols.iter().find(|s| s.name == SMALL).expect("the symbol in section 0xff10 is kept");
+    // Ours are ELF's minus header 0 (SHT_NULL, no section).
+    assert_eq!(small.section, 0xff10 - 1);
+    assert_eq!(bin.sections[small.section].kind, SectionKind::Code);
+}

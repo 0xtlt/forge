@@ -305,6 +305,18 @@ fn a_step_that_ends_takes_its_children_with_it() {
     assert_eq!(fs::read_to_string(project.0.join("seen")).unwrap(), "gone\n", "{stderr}");
 }
 
+/// A signal that stops a running command keeps its number in the exit
+/// code, as it does when nothing runs.
+#[test]
+fn a_busy_watch_ends_on_sigterm_with_its_number() {
+    let project = Project::new("busy-term");
+    let watch = project.watch(&["-i", "/log", "-s", "echo run >> log; sleep 300 & wait"]);
+    wait_for("the first run", || project.log().lines().count() >= 1);
+    watch.signal("-TERM");
+    let (code, _, stderr) = watch.finish();
+    assert_eq!(code, Some(128 + 15), "{stderr}");
+}
+
 /// With nothing running, an interrupt is the default one.
 #[test]
 fn an_idle_watch_ends_on_sigterm() {

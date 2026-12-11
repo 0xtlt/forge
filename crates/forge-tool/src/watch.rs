@@ -161,6 +161,25 @@ pub fn split_words(text: &str) -> Result<Vec<String>, String> {
     Ok(words)
 }
 
+/// The option an argument names and the value attached to it:
+/// `--flag value`, `--flag=value`, `-f value` and `-fvalue`.
+fn split_flag(arg: &str) -> (&str, Option<&str>) {
+    match arg.split_once('=') {
+        Some((flag, value)) if flag.starts_with("--") => (flag, Some(value)),
+        _ if arg.len() > 2 && arg.is_char_boundary(2) && arg.starts_with('-') && !arg.starts_with("--") => (&arg[..2], Some(&arg[2..])),
+        _ => (arg, None),
+    }
+}
+
+/// Whether `parse` reads `arg` as one of its own options, or as the `--`
+/// that ends them.
+fn is_watch_option(arg: &str) -> bool {
+    matches!(
+        split_flag(arg).0,
+        "--" | "-x" | "--exec" | "-s" | "--shell" | "-w" | "--watch" | "-i" | "--ignore" | "--debounce-ms" | "-c" | "--clear" | "--postpone" | "--once" | "--poll" | "--no-vcs-ignores" | "-h" | "--help"
+    )
+}
+
 pub fn parse(args: &[String]) -> Result<Options, String> {
     let mut o = Options {
         steps: Vec::new(),
@@ -184,17 +203,24 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
             }
             break;
         }
-        // `--flag value`, `--flag=value`, `-f value` and `-fvalue`.
-        let (flag, attached) = match arg.split_once('=') {
-            Some((flag, value)) if flag.starts_with("--") => (flag, Some(value.to_string())),
-            _ if arg.len() > 2 && arg.is_char_boundary(2) && arg.starts_with('-') && !arg.starts_with("--") => (&arg[..2], Some(arg[2..].to_string())),
-            _ => (arg, None),
-        };
+        let (flag, attached) = split_flag(arg);
+        let attached = attached.map(str::to_string);
         let mut value = || match attached.clone() {
             Some(value) => Ok(value),
             None => {
-                i += 1;
-                args.get(i - 1).cloned().ok_or_else(|| format!("{flag} needs a value"))
+                // An option of forge watch is not a value: `-w --once` names
+                // no root and must not turn --once off. Anything else is,
+                // even when it starts with `-` (`-x --version` runs
+                // `forge --version`), and the attached form (`-w=--once`,
+                // `-w--once`) names any value.
+                match args.get(i) {
+                    Some(next) if is_watch_option(next) => Err(format!("{flag} needs a value: `{next}` is an option of forge watch")),
+                    Some(next) => {
+                        i += 1;
+                        Ok(next.clone())
+                    }
+                    None => Err(format!("{flag} needs a value")),
+                }
             }
         };
         match flag {
@@ -291,7 +317,8 @@ fn has_multiple_wildcard_runs(pattern: &[u8]) -> bool {
 
 /// Matches `text` against a glob: `?`, `*` (within a path component),
 /// `**` (across them, as a whole path component, like a .gitignore) and
-/// `[a-z]` / `[!a-z]` classes.
+/// `[...]` classes with ranges, `[!...]` negation, `\` escapes and
+/// `[:name:]` classes, as a .gitignore reads them.
 pub fn glob(pattern: &[u8], text: &[u8]) -> bool {
     let pattern = collapse_stars(pattern);
     let pattern = pattern.as_ref();
@@ -344,6 +371,87 @@ fn collapse_stars(pattern: &[u8]) -> Cow<'_, [u8]> {
     out.map_or(Cow::Borrowed(pattern), Cow::Owned)
 }
 
+/// One `[...]` class as git's wildmatch reads it: whether `c` is in it and
+/// the pattern after its closing `]`. `None` for a class git cannot read (one
+/// that never ends, or ends inside a `\` escape or a `[:name:]`): git matches
+/// nothing with it, not a literal `[`.
+fn class(rest: &[u8], c: u8) -> Option<(bool, &[u8])> {
+    let (mut rest, negated) = match rest {
+        [b'!' | b'^', rest @ ..] => (rest, true),
+        rest => (rest, false),
+    };
+    let mut prev = 0;
+    let mut found = false;
+    loop {
+        let (&one, after) = rest.split_first()?;
+        rest = after;
+        match one {
+            // `\` quotes the next character, even a `]` or a `-`.
+            b'\\' => {
+                let (&literal, after) = rest.split_first()?;
+                rest = after;
+                found |= literal == c;
+                prev = literal;
+            }
+            // A range: `a-z`, and its end may be quoted (`a-\]`).
+            b'-' if prev != 0 && rest.first().is_some_and(|&b| b != b']') => {
+                let (&first, after) = rest.split_first().unwrap();
+                let (end, after) = if first == b'\\' { after.split_first().map(|(&end, after)| (end, after))? } else { (first, after) };
+                rest = after;
+                found |= prev <= c && c <= end;
+                prev = 0;
+            }
+            // `[:name:]`: a named class. `[` then `:` without a closing `:]`
+            // is an ordinary set holding `[`.
+            b'[' if rest.first() == Some(&b':') => {
+                let scan = &rest[1..];
+                let close = scan.iter().position(|&b| b == b']')?;
+                match scan[..close].strip_suffix(b":") {
+                    Some(name) => {
+                        rest = &scan[close + 1..];
+                        found |= named_class(name, c)?;
+                        prev = 0;
+                    }
+                    None => {
+                        found |= c == b'[';
+                        prev = b'[';
+                    }
+                }
+            }
+            _ => {
+                found |= one == c;
+                prev = one;
+            }
+        }
+        match rest.first() {
+            Some(b']') => return Some((found != negated, &rest[1..])),
+            Some(_) => {}
+            None => return None,
+        }
+    }
+}
+
+/// A `[:name:]` class, ASCII-only as in git's C locale. `None` for a name git
+/// does not know: it makes the whole class match nothing.
+fn named_class(name: &[u8], c: u8) -> Option<bool> {
+    Some(match name {
+        b"alnum" => c.is_ascii_alphanumeric(),
+        b"alpha" => c.is_ascii_alphabetic(),
+        b"blank" => c == b' ' || c == b'\t',
+        b"cntrl" => c.is_ascii_control(),
+        b"digit" => c.is_ascii_digit(),
+        b"graph" => c.is_ascii_graphic(),
+        b"lower" => c.is_ascii_lowercase(),
+        b"print" => c.is_ascii_graphic() || c == b' ',
+        b"punct" => c.is_ascii_punctuation(),
+        // Git's own ASCII table: unlike C `isspace`, it leaves out \v and \f.
+        b"space" => matches!(c, b' ' | b'\t' | b'\n' | b'\r'),
+        b"upper" => c.is_ascii_uppercase(),
+        b"xdigit" => c.is_ascii_hexdigit(),
+        _ => return None,
+    })
+}
+
 fn glob_plain(pattern: &[u8], text: &[u8]) -> bool {
     match pattern {
         [] => text.is_empty(),
@@ -351,29 +459,9 @@ fn glob_plain(pattern: &[u8], text: &[u8]) -> bool {
         [b'*', b'*', rest @ ..] => (0..=text.len()).any(|i| glob_plain(rest, &text[i..])),
         [b'*', rest @ ..] => (0..=text.len()).take_while(|&i| i == 0 || text[i - 1] != b'/').any(|i| glob_plain(rest, &text[i..])),
         [b'?', rest @ ..] => text.first().is_some_and(|&c| c != b'/') && glob_plain(rest, &text[1..]),
-        [b'[', rest @ ..] if rest.iter().skip(1).any(|&c| c == b']') => {
+        [b'[', rest @ ..] => {
             let Some((&c, text)) = text.split_first() else { return false };
-            let (negated, mut class) = match rest {
-                [b'!' | b'^', class @ ..] => (true, class),
-                class => (false, class),
-            };
-            let mut found = false;
-            let mut first = true;
-            loop {
-                match class {
-                    [b']', after @ ..] if !first => return found != negated && c != b'/' && glob_plain(after, text),
-                    [low, b'-', high, after @ ..] if *high != b']' => {
-                        found |= (*low..=*high).contains(&c);
-                        class = after;
-                    }
-                    [one, after @ ..] => {
-                        found |= *one == c;
-                        class = after;
-                    }
-                    [] => return false,
-                }
-                first = false;
-            }
+            class(rest, c).is_some_and(|(found, after)| found && c != b'/' && glob_plain(after, text))
         }
         [b'\\', literal, rest @ ..] | [literal, rest @ ..] => text.first() == Some(literal) && glob_plain(rest, &text[1..]),
     }
@@ -391,35 +479,10 @@ fn glob_in(pattern: &[u8], text: &[u8], failed: &mut FailedMemo) -> bool {
         [b'*', b'*', rest @ ..] => (0..=text.len()).any(|i| glob_in(rest, &text[i..], failed)),
         [b'*', rest @ ..] => (0..=text.len()).take_while(|&i| i == 0 || text[i - 1] != b'/').any(|i| glob_in(rest, &text[i..], failed)),
         [b'?', rest @ ..] => text.first().is_some_and(|&c| c != b'/') && glob_in(rest, &text[1..], failed),
-        [b'[', rest @ ..] if rest.iter().skip(1).any(|&c| c == b']') => {
-            if let Some((&c, rest_text)) = text.split_first() {
-                let (negated, mut class) = match rest {
-                    [b'!' | b'^', class @ ..] => (true, class),
-                    class => (false, class),
-                };
-                let mut found = false;
-                let mut first = true;
-                loop {
-                    match class {
-                        [b']', after @ ..] if !first => {
-                            break found != negated && c != b'/' && glob_in(after, rest_text, failed);
-                        }
-                        [low, b'-', high, after @ ..] if *high != b']' => {
-                            found |= (*low..=*high).contains(&c);
-                            class = after;
-                        }
-                        [one, after @ ..] => {
-                            found |= *one == c;
-                            class = after;
-                        }
-                        [] => break false,
-                    }
-                    first = false;
-                }
-            } else {
-                false
-            }
-        }
+        [b'[', rest @ ..] => match text.split_first() {
+            Some((&c, rest_text)) => class(rest, c).is_some_and(|(found, after)| found && c != b'/' && glob_in(after, rest_text, failed)),
+            None => false,
+        },
         [b'\\', literal, rest @ ..] | [literal, rest @ ..] => text.first() == Some(literal) && glob_in(rest, &text[1..], failed),
     };
     if !matched {
@@ -1446,7 +1509,7 @@ fn watch(opts: &Options, forge: &Path, cwd: &Path, default_root: &Path) -> Resul
             if let Some(run) = run.take() {
                 run.stop();
             }
-            return Ok(child::INTERRUPTED_CODE);
+            return Ok(child::interrupted_code());
         }
         if let Some(current) = &mut run
             && let Some(code) = current.poll()
@@ -1585,6 +1648,36 @@ mod tests {
             assert!(parse(&args(bad)).is_err(), "{bad:?}");
         }
         assert!(options(&["--help"]).help);
+    }
+
+    #[test]
+    fn an_option_is_not_a_value() {
+        // `-i --once` must not ignore `--once` and leave --once off.
+        for bad in [
+            &["-x", "--once"][..],
+            &["-s", "--once"],
+            &["-w", "--once"],
+            &["-i", "--once"],
+            &["--debounce-ms", "--once"],
+        ] {
+            assert!(parse(&args(bad)).is_err(), "{bad:?}");
+        }
+        // The attached form still names a value that starts with `-`.
+        let o = options(&["--exec=--once", "--shell=--once", "--watch=--once", "--ignore=--once"]);
+        assert_eq!(o.steps, [forge(&["--once"]), Step::Shell("--once".into())]);
+        assert_eq!(o.roots, [PathBuf::from("--once")]);
+        assert_eq!(o.ignores, ["--once"]);
+        let o = options(&["-w--once", "-i--once"]);
+        assert_eq!(o.roots, [PathBuf::from("--once")]);
+        assert_eq!(o.ignores, ["--once"]);
+        // Only an option of forge watch is refused: `-x --version` runs
+        // `forge --version`, and `-i -x` and `-s --` are errors.
+        let o = options(&["-x", "--version", "-i", "-generated", "--once"]);
+        assert_eq!(o.steps, [forge(&["--version"])]);
+        assert_eq!(o.ignores, ["-generated"]);
+        assert!(o.once);
+        assert!(parse(&args(&["-i", "-x"])).is_err());
+        assert!(parse(&args(&["-s", "--"])).is_err());
     }
 
     #[test]
@@ -1737,6 +1830,84 @@ mod tests {
         assert!(ignored("plain") && !ignored("plain   "));
         assert!(ignored("#hash") && ignored("!bang"));
         assert!(ignored(" custom") && !ignored("custom"));
+    }
+
+    /// `[...]` classes as a .gitignore reads them: `\` quotes the next
+    /// character even a `]` or a `-`, `[[:name:]]` is a named class, and a
+    /// class git cannot read matches nothing.
+    #[test]
+    fn ignore_classes_follow_gitignore() {
+        // Each expectation was checked against `git check-ignore`.
+        let ignored = |pattern: &str, name: &str| Rule::parse(pattern).is_some_and(|rule| rule.matches(name, name, false));
+        let yes = [
+            // A range, and a quoted `-` that is not one.
+            ("[a-c]", "b"),
+            ("[a\\-c]", "a"),
+            ("[a\\-c]", "-"),
+            ("[a\\-c]", "c"),
+            // `\` quotes `]` and `\`; a quoted `]` does not close the class.
+            ("[\\]]", "]"),
+            ("[\\]a]", "]"),
+            ("[\\]a]", "a"),
+            ("[\\\\]", "\\"),
+            // A quoted character can start a range, and end one.
+            ("[\\a-c]", "b"),
+            ("[a-\\c]", "b"),
+            ("[a-\\c]", "c"),
+            // Named classes, alone and with a set or a range.
+            ("[[:alpha:]]", "a"),
+            ("[[:alpha:]]", "Z"),
+            ("[![:alpha:]]", "1"),
+            ("[[:alpha:][:digit:]]", "5"),
+            ("[[:alpha:]0-9]", "7"),
+            ("[a[:digit:]]", "5"),
+            ("[[:space:]]", " "),
+            ("[[:space:]]", "\t"),
+            ("[[:punct:]]", "!"),
+            ("[[:xdigit:]]", "f"),
+            ("[[:upper:]]", "A"),
+            // `]` first is a member, and `[!...]` negates.
+            ("[]]", "]"),
+            ("[!]]", "a"),
+            ("[a/]", "a"),
+        ];
+        for (pattern, name) in yes {
+            assert!(ignored(pattern, name), "{pattern} should ignore {name:?}");
+        }
+        let no = [
+            ("[a-c]", "d"),
+            // A quoted `-` is a member, not a range: b is not in [a\-c].
+            ("[a\\-c]", "b"),
+            ("[\\]]", "\\"),
+            ("[\\]a]", "\\"),
+            ("[\\a-c]", "\\"),
+            // A class that never ends, or ends inside an escape, matches nothing.
+            ("[a\\]", "a"),
+            ("[a", "a"),
+            ("[[:alpha:]", "a"),
+            // An unknown named class matches nothing, and `[[:]]` is the set
+            // `[` `:` closed by its first `]`, then a literal `]`.
+            ("[[:foo:]]", "a"),
+            ("[[:]]", "["),
+            ("[[:]]", ":"),
+            ("[[:alpha:]]", "1"),
+            ("[[:alpha:]]", "_"),
+            ("[![:alpha:]]", "a"),
+            // Git's own ASCII table leaves \v out of [:space:].
+            ("[[:space:]]", "\x0b"),
+            ("[[:punct:]]", "a"),
+            ("[[:xdigit:]]", "g"),
+            ("[[:upper:]]", "a"),
+            ("[]]", "a"),
+            ("[!]]", "]"),
+        ];
+        for (pattern, name) in no {
+            assert!(!ignored(pattern, name), "{pattern} should not ignore {name:?}");
+        }
+        // The same through a loaded .gitignore.
+        let ignore = Ignore::new("[[:alpha:]].txt\n[\\]].log\n", &[]);
+        assert!(ignore.matches("a.txt", "a.txt", false) && ignore.matches("].log", "].log", false));
+        assert!(!ignore.matches("1.txt", "1.txt", false) && !ignore.matches("a.log", "a.log", false));
     }
 
     #[test]

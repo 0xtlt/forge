@@ -185,6 +185,14 @@ struct Target {
     requested: String,
 }
 
+impl Target {
+    /// The target for what the archive depends on (its format, the `.exe` of
+    /// its binaries): what the target is, not what its file is called.
+    fn kind(&self) -> String {
+        target_kind(&self.triple, &self.label)
+    }
+}
+
 /// The name of a target in file names. `specs/board.json` is `board`: a
 /// path never goes into the name of an artifact.
 fn target_label(triple: &str) -> String {
@@ -192,6 +200,25 @@ fn target_label(triple: &str) -> String {
         return triple.to_string();
     }
     Path::new(triple).file_stem().map(|stem| stem.to_string_lossy().into_owned()).unwrap_or_default()
+}
+
+/// The target for what the archive depends on: the triple itself, or for a
+/// target specification what its file says (`llvm-target`, or `arch` and
+/// `os`), since the name of the file says nothing. A specification that does
+/// not say falls back to its label.
+fn target_kind(triple: &str, label: &str) -> String {
+    if !triple.ends_with(".json") {
+        return triple.to_string();
+    }
+    let spec = fs::read_to_string(triple).ok().and_then(|text| serde_json::from_str::<Value>(&text).ok());
+    spec.and_then(|spec| {
+        spec.get("llvm-target").and_then(Value::as_str).map(str::to_string).or_else(|| {
+            let arch = spec.get("arch").and_then(Value::as_str)?;
+            let os = spec.get("os").and_then(Value::as_str)?;
+            Some(format!("{arch}-unknown-{os}"))
+        })
+    })
+    .unwrap_or_else(|| label.to_string())
 }
 
 /// The targets of lists like `macos-arm64,linux-x64`, each once, in the
@@ -218,8 +245,8 @@ fn resolve_targets(specs: &[String], resolver: &Resolver) -> Result<Vec<Target>,
     Ok(targets)
 }
 
-// What follows reads the target's label: the path of a specification says
-// nothing.
+// What follows reads the target itself: a triple, or for a specification
+// what its file says. The name of the file says nothing.
 
 fn is_windows(triple: &str) -> bool {
     triple.contains("-windows")
@@ -691,7 +718,7 @@ fn products(project: &Project, bins: &[String], target: &Target) -> Result<Vec<P
     if !project.bins.is_empty() {
         return Ok(of(&project.bins, Kind::Bin, true));
     }
-    if is_wasm(&target.label) && !project.cdylibs.is_empty() {
+    if is_wasm(&target.kind()) && !project.cdylibs.is_empty() {
         return Ok(of(&project.cdylibs, Kind::Cdylib, false));
     }
     Err(format!("package `{}` has no binary target to pack for {} (--package names another member of the workspace)", project.name, target.triple))
@@ -779,6 +806,7 @@ impl Plan {
         };
         let mut written: BTreeMap<String, String> = BTreeMap::new();
         for target in targets {
+            let kind = target.kind();
             let packed = products(project, &opts.bins, &target)?;
             let Target { triple, label, requested } = target;
             name_component("target", &label)?;
@@ -788,10 +816,10 @@ impl Plan {
                     plan.bins.push(name.clone());
                 }
             }
-            let format = format.for_target(&label);
+            let format = format.for_target(&kind);
             let stem = |name: &str| format!("{name}-{}-{label}", plan.version);
             let outputs: Vec<String> = match format {
-                Format::Raw => packed.iter().map(|p| stem(&p.name) + exe_suffix(&label)).collect(),
+                Format::Raw => packed.iter().map(|p| stem(&p.name) + exe_suffix(&kind)).collect(),
                 format => vec![format!("{}.{}", stem(&plan.name), format.name())],
             };
             for output in &outputs {
@@ -804,7 +832,7 @@ impl Plan {
             }
             if format != Format::Raw {
                 for product in &packed {
-                    let file = format!("{}{}", product.name, exe_suffix(&label));
+                    let file = format!("{}{}", product.name, exe_suffix(&kind));
                     if let Some(doc) = plan.docs.iter().find(|d| d.name.eq_ignore_ascii_case(&file)) {
                         return Err(format!("{}: `{}` is the name of a binary of the archive for {triple}: it cannot be packed next to it", doc.path.display(), doc.name));
                     }
@@ -1472,7 +1500,7 @@ fn dist_target(plan: &Plan, target: &TargetPlan, forge: &Path, stripper: &Stripp
         let hint = if target.std_missing { format!("; the toolchain has no standard library for it: rustup target add {}", target.triple) } else { String::new() };
         return Err(format!("build failed ({code}){hint}"));
     }
-    let built = built_products(&messages, &plan.manifest, &target.products, exe_suffix(&target.label))?;
+    let built = built_products(&messages, &plan.manifest, &target.products, exe_suffix(&target_kind(&target.triple, &target.label)))?;
     let mut files = Vec::new();
     for (i, path) in &built {
         let read = || fs::read(path).map_err(|e| format!("{}: {e}", path.display()));
@@ -1928,6 +1956,36 @@ mod tests {
         let err = plan(&format!("{board},{other}")).unwrap_err();
         assert!(err.contains("would both write `demo-1.0.0-board.tar.gz`"), "{err}");
         assert!(plan(&dots).unwrap_err().contains("cannot be the target in a file name"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_target_specification_is_read_for_the_archive_it_gets() {
+        let dir = crate::store::test_dir("dist-spec-kind");
+        fs::create_dir_all(&dir).unwrap();
+        let spec = |name: &str, json: &str| {
+            fs::write(dir.join(name), json).unwrap();
+            dir.join(name).display().to_string()
+        };
+        let win = spec("win.json", "{\"llvm-target\":\"x86_64-pc-windows-msvc\"}");
+        let wasm = spec("wasm.json", "{\"arch\":\"wasm32\",\"os\":\"unknown\"}");
+        // A specification that does not say keeps being read by its name.
+        let quiet = spec("wasm32-quiet.json", "{}");
+        let project = Project { name: "demo".into(), version: "1.0.0".into(), bins: strings(&["demo"]), ..Project::default() };
+        let resolver = Resolver { host: &|| ARM_MAC.to_string(), known: &|triple| known(triple) || Path::new(triple).is_file() };
+        let planned = |targets: &str| {
+            Plan::new(&parse_opts(&strings(&["--targets", targets])).unwrap(), &project, Path::new("/work"), &resolver, &|_| true).unwrap()
+        };
+        // The archive follows the target, not what its file is called.
+        let windows = planned(&win);
+        assert_eq!(windows.targets[0].format, Format::Zip);
+        assert_eq!(windows.targets[0].outputs, ["demo-1.0.0-win.zip"]);
+        let web = planned(&wasm);
+        assert_eq!(web.targets[0].format, Format::Raw);
+        assert_eq!(web.targets[0].outputs, ["demo-1.0.0-wasm.wasm"]);
+        let silent = planned(&quiet);
+        assert_eq!(silent.targets[0].format, Format::Raw);
+        assert_eq!(silent.targets[0].outputs, ["demo-1.0.0-wasm32-quiet.wasm"]);
         let _ = fs::remove_dir_all(&dir);
     }
 

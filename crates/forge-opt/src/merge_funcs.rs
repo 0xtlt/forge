@@ -410,7 +410,11 @@ fn merge_direct_duplicates_impl(m: &mut Module, pre_late: bool) {
             let rep = groups[gid as usize][0];
             let d = m.decls.func(rep);
             let g = m.body(rep).unwrap();
-            (decl.nounwind, decl.noreturn, decl.cold, decl.drop_glue, decl.align) == (d.nounwind, d.noreturn, d.cold, d.drop_glue, d.align)
+            // A body merged across different inline hints would hand the
+            // call sites of a `never` function to an `always` one (inlined
+            // by the late/tiny pass that runs after this merge), or lose an
+            // `always` one to a `never` representative.
+            (decl.nounwind, decl.noreturn, decl.cold, decl.drop_glue, decl.align, decl.inline) == (d.nounwind, d.noreturn, d.cold, d.drop_glue, d.align, d.inline)
                 && decl.target_features == d.target_features
                 && same_tables(f, g)
                 && (!pre_late || same_pre_late_facts(f, g))

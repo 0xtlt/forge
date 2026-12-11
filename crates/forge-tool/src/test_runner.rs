@@ -1433,7 +1433,7 @@ pub fn run(args: &[String]) -> i32 {
         }
     }
     if child::interrupted() {
-        return child::INTERRUPTED_CODE;
+        return child::interrupted_code();
     }
     if discovery_failed {
         return 101;
@@ -1501,7 +1501,7 @@ pub fn run(args: &[String]) -> i32 {
         }
     }
     if child::interrupted() {
-        child::INTERRUPTED_CODE
+        child::interrupted_code()
     } else if tally.failed > 0 {
         FAILED_CODE
     } else {
