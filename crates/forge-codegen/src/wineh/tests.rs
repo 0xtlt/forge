@@ -608,6 +608,44 @@ block6: cold
 }
 
 #[test]
+fn a_call_that_unwinds_shared_with_normal_code_is_refused() {
+    // One block holds the throwing call of normal code and of the cleanup
+    // (what tail merging made of two `unwrap` failures before it kept
+    // cleanup code apart under MSVC C++ EH): it unwinds, so it is no dead
+    // end that each funclet could copy, and the cleanup would continue in
+    // the function's normal code.
+    let m = module(
+        "func @f(i64) export {
+block0(a: i64):
+  call @side(a)
+  invoke block1, unwind block5
+block1:
+  brif a, block2, block3
+block2: cold
+  call @side(a)
+  invoke block4, unwind block6
+block3:
+  return
+block4: cold
+  trap 1
+block5: cold
+  e = landingpad
+  call @drop(a)
+  brif a, block2, block7(e)
+block6: cold
+  e2 = landingpad
+  jump block7(e2)
+block7(e3: i64): cold
+  call @_Unwind_Resume(e3)
+  trap 1
+}",
+    );
+    let f = func(&m, "f");
+    let e = colors(f, &m.decls).unwrap_err();
+    assert_eq!(e, format!("{}: cleanup code continues in the function's normal code", block(f, 2)));
+}
+
+#[test]
 fn shapes_without_a_funclet_form_are_refused() {
     let cases = [
         // A cleanup that returns.

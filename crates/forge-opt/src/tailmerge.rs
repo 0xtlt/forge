@@ -1673,9 +1673,13 @@ struct TailMergeScratch {
     tail_pos: Vec<(u32, u16, u8)>,
     tail_gen: u32,
     /// The blocks of each tail shape, and the shapes in layout order.
-    groups: FxHashMap<(End, InstData, u32), SmallVec<[Block; 4]>>,
-    keys: Vec<(End, InstData, u32)>,
+    groups: FxHashMap<TailKey, SmallVec<[Block; 4]>>,
+    keys: Vec<TailKey>,
 }
+
+/// A tail shape: how it ends, its last instruction that is not a constant,
+/// its loop class, and whether it is landing-pad code under MSVC C++ EH.
+type TailKey = (End, InstData, u32, bool);
 
 /// A larger table of tail shapes is freed after its round: emptying it
 /// costs its capacity, whatever the next function's size.
@@ -1702,6 +1706,11 @@ fn round(f: &mut Function, decls: &ModuleDecls) -> bool {
     } else {
         None
     };
+    // With MSVC C++ EH, code that landing pads reach runs in funclets of its
+    // own: a tail shared with the function's normal code would make a
+    // cleanup continue in it, which a cleanup funclet cannot do
+    // (`forge_codegen::wineh`). Such blocks only merge among themselves.
+    let pad_code = if decls.msvc_eh { forge_ir::unwind::cleanup_blocks(f) } else { Vec::new() };
     for &b in &f.layout {
         let Some(t) = f.terminator(b) else { continue };
         let end = match *f.inst(t) {
@@ -1742,7 +1751,7 @@ fn round(f: &mut Function, decls: &ModuleDecls) -> bool {
                 None => u32::MAX,
             },
         };
-        let key = (end, prev, lc);
+        let key = (end, prev, lc, pad_code.get(b.index()).copied().unwrap_or(false));
         let g = groups.entry(key).or_default();
         if g.is_empty() {
             keys.push(key);
