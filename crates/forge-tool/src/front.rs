@@ -1702,11 +1702,11 @@ pub(crate) fn allow_untrusted_plugin() -> bool {
 /// must belong to this user or to root, and must not be writable by others:
 /// by every user (a sticky directory like `/tmp` excepted, where only an
 /// entry's owner can rename it) or by a group other users can be in (only
-/// root's group and this user's private group are trusted). Inside a user
-/// namespace, the directories above the home directory may belong to the
-/// owner unmapped files show as (see `trust.rs`). Anything that cannot be
-/// inspected is untrusted. Load the returned path, not `path`: no one else
-/// can change what it leads to.
+/// root's group and this user's private group are trusted, and in a Linux
+/// user namespace none). Inside a user namespace, the directories above the
+/// home directory may belong to the owner unmapped files show as (see
+/// `trust.rs`). Anything that cannot be inspected is untrusted. Load the
+/// returned path, not `path`: no one else can change what it leads to.
 #[cfg(unix)]
 pub(crate) fn trusted_plugin(path: &Path) -> Result<PathBuf, String> {
     resolve_trusted(path, false, crate::trust::Writers::current())
