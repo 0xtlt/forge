@@ -188,6 +188,27 @@ fn help() -> ExitCode {
     ExitCode::SUCCESS
 }
 
+/// One occurrence of an option that takes a value: rustc refuses a second
+/// one (`Option 'o' given more than once`), and Cargo does too. `-O2 -O3` is
+/// not an error: the optimization level is one setting, and the last wins.
+fn once(given: &mut Vec<&'static str>, flag: &'static str) -> Option<()> {
+    if given.contains(&flag) {
+        return None;
+    }
+    given.push(flag);
+    Some(())
+}
+
+/// The value after an option given as a separate argument, or None when it is
+/// missing or is another option: `-o --verify` names no file, as in clang. `-`
+/// alone is still a value (`-o -` writes to stdout).
+fn separate_value(it: &mut impl Iterator<Item = String>) -> Option<String> {
+    match it.next()? {
+        s if s.len() > 1 && s.starts_with('-') => None,
+        s => Some(s),
+    }
+}
+
 fn parse_args(mut it: impl Iterator<Item = String>) -> Option<Args> {
     let cmd = it.next()?;
     let mut a = Args {
@@ -201,18 +222,35 @@ fn parse_args(mut it: impl Iterator<Item = String>) -> Option<Args> {
         iters: 5,
         rest: Vec::new(),
     };
+    // The options that take a value, each at most once.
+    let mut given: Vec<&'static str> = Vec::new();
     while let Some(s) = it.next() {
         match s.as_str() {
-            "-o" => a.output = Some(it.next()?),
+            "-o" => {
+                once(&mut given, "-o")?;
+                a.output = Some(separate_value(&mut it)?);
+            }
             "-O0" => a.opt = OptLevel::O0,
             "-O1" => a.opt = OptLevel::O1,
             "-O2" => a.opt = OptLevel::O2,
             "-O3" => a.opt = OptLevel::O3,
             "--verify" => a.verify = true,
-            "--target" => a.triple = Some(it.next()?),
-            _ if s.starts_with("--target=") => a.triple = Some(s["--target=".len()..].to_string()),
-            "-j" => a.threads = it.next()?.parse().ok()?,
-            "-n" => a.iters = it.next()?.parse().ok()?,
+            "--target" => {
+                once(&mut given, "--target")?;
+                a.triple = Some(separate_value(&mut it)?);
+            }
+            _ if s.starts_with("--target=") => {
+                once(&mut given, "--target")?;
+                a.triple = Some(s["--target=".len()..].to_string());
+            }
+            "-j" => {
+                once(&mut given, "-j")?;
+                a.threads = separate_value(&mut it)?.parse().ok()?;
+            }
+            "-n" => {
+                once(&mut given, "-n")?;
+                a.iters = separate_value(&mut it)?.parse().ok()?;
+            }
             "--big" => a.rest.push(s),
             // An option is not a path: `forge gen --help` must not write a
             // file named `--help`.
@@ -220,6 +258,17 @@ fn parse_args(mut it: impl Iterator<Item = String>) -> Option<Args> {
             _ if a.input.is_none() => a.input = Some(s),
             _ => a.rest.push(s),
         }
+    }
+    // gen's count is a number: `forge gen out.fir [N] [--big]`. Anything else
+    // left over is a mistake, not a request for the default size.
+    if a.cmd == "gen" && a.rest.iter().any(|s| s != "--big" && s.parse::<usize>().is_err()) {
+        return None;
+    }
+    // A benchmark runs at least once: `-n 0` used to report one iteration
+    // (the loop clamps it) as if it were the count asked for. Like a count
+    // that is not a number, it is a usage error.
+    if a.cmd == "bench" && a.iters == 0 {
+        return None;
     }
     Some(a)
 }
@@ -234,6 +283,62 @@ fn ir_tool_options_are_not_taken_for_paths() {
     assert_eq!((a.input.as_deref(), a.rest.as_slice()), (Some("out.fir"), &["--big".to_string(), "20".to_string()][..]));
     let a = parse(&["compile", "in.fir", "-o", "-", "-O2", "--target=x86_64-unknown-linux-gnu"]).unwrap();
     assert_eq!((a.input.as_deref(), a.output.as_deref()), (Some("in.fir"), Some("-")));
+}
+
+#[test]
+fn ir_tool_options_do_not_take_an_option_for_a_value() {
+    let parse = |items: &[&str]| parse_args(items.iter().map(|s| s.to_string()));
+    // Every option that takes a separate value refuses another option as one:
+    // `forge compile in.fir -o --verify` must not write a file named --verify.
+    let options = ["-o", "--target", "-j", "-n"];
+    let following = ["--verify", "-O2", "-o", "-j", "-n", "--target=x", "--big", "--bogus"];
+    for opt in options {
+        for next in following {
+            assert!(parse(&["compile", "in.fir", opt, next]).is_none(), "{opt} {next}");
+            assert!(parse(&["bench", "in.fir", opt, next]).is_none(), "bench {opt} {next}");
+        }
+        // A real value still parses.
+        let value = if opt == "-o" { "out.o" } else if opt == "--target" { "x86_64-unknown-linux-gnu" } else { "2" };
+        let a = parse(&["compile", "in.fir", opt, value]).unwrap();
+        let taken = match opt {
+            "-o" => a.output,
+            "--target" => a.triple,
+            "-j" => Some(a.threads.to_string()),
+            _ => Some(a.iters.to_string()),
+        };
+        assert_eq!(taken.as_deref(), Some(value), "{opt} {value}");
+    }
+    // The values reach their fields together, and `-o -` still means stdout.
+    let a = parse(&["compile", "in.fir", "-o", "out.o", "--target", "x86_64-unknown-linux-gnu", "-j", "2", "-n", "7"]).unwrap();
+    assert_eq!((a.output.as_deref(), a.triple.as_deref(), a.threads, a.iters), (Some("out.o"), Some("x86_64-unknown-linux-gnu"), 2, 7));
+    let a = parse(&["compile", "in.fir", "-o", "-"]).unwrap();
+    assert_eq!(a.output.as_deref(), Some("-"));
+}
+
+#[test]
+fn an_ir_tool_option_is_given_once() {
+    let parse = |items: &[&str]| parse_args(items.iter().map(|s| s.to_string()));
+    for argv in [
+        &["compile", "in.fir", "-o", "a.o", "-o", "b.o"][..],
+        &["compile", "in.fir", "-j", "1", "-j", "2"],
+        &["compile", "in.fir", "--target", "x", "--target=y"],
+        &["bench", "in.fir", "-n", "1", "-n", "2"],
+    ] {
+        assert!(parse(argv).is_none(), "{argv:?}");
+    }
+    // Each once, together; -O may repeat, and the last level wins.
+    let a = parse(&["compile", "in.fir", "-o", "out.o", "--target=x86_64-unknown-linux-gnu", "-j", "2", "-n", "7", "-O2", "-O3"]).unwrap();
+    assert_eq!(
+        (a.output.as_deref(), a.triple.as_deref(), a.threads, a.iters, a.opt),
+        (Some("out.o"), Some("x86_64-unknown-linux-gnu"), 2, 7, OptLevel::O3)
+    );
+}
+
+#[test]
+fn bench_rejects_zero_iterations() {
+    let parse = |items: &[&str]| parse_args(items.iter().map(|s| s.to_string()));
+    assert!(parse(&["bench", "x.fir", "-n", "0"]).is_none(), "0 iterations benchmarks nothing");
+    assert_eq!(parse(&["bench", "x.fir", "-n", "2"]).unwrap().iters, 2);
 }
 
 #[test]
@@ -258,6 +363,18 @@ fn gen_takes_the_count_after_big() {
     let text = std::fs::read_to_string(&out).unwrap();
     assert_eq!(text.matches("iconst.i64").count(), 3);
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn gen_rejects_a_count_that_is_not_a_number() {
+    let parse = |items: &[&str]| parse_args(items.iter().map(|s| s.to_string()));
+    for argv in [&["gen", "out.fir", "abc"][..], &["gen", "out.fir", "--big", "1O00"], &["gen", "out.fir", "18446744073709551616"]] {
+        assert!(parse(argv).is_none(), "{argv:?}");
+    }
+    // No count, --big alone, and a count before --big still parse.
+    for argv in [&["gen", "out.fir"][..], &["gen", "out.fir", "--big"], &["gen", "--big", "out.fir", "20"], &["gen", "out.fir", "5", "10"]] {
+        assert!(parse(argv).is_some(), "{argv:?}");
+    }
 }
 
 fn load(path: &str) -> Result<forge::ir::Module, String> {
