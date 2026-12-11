@@ -618,6 +618,50 @@ fn used_data_survives_text_wire_and_merge() {
 }
 
 #[test]
+fn home_survives_text_wire_and_binary() {
+    // Which module each body came from after the whole-program merge: the
+    // inliner's `from_another_module` reads it (see `XCRATE_THRESHOLD`).
+    let m = parse_module("func @f() export {\nblock0:\n  return\n}\n").unwrap();
+    assert!(m.decls.home.is_empty());
+    assert!(!module_to_string(&m).contains("home"));
+    let mut m = m;
+    m.decls.home = vec![0, 2, crate::HOME_SHARED, u32::MAX];
+    let text = module_to_string(&m);
+    assert!(text.contains("home 0 2 4294967294 4294967295\n"), "{text}");
+    assert_eq!(parse_module(&text).unwrap().decls.home, m.decls.home);
+    let payload = crate::sidecar::encode_wire_module(&m).unwrap();
+    assert_eq!(crate::sidecar::decode_wire_module(&payload).unwrap().decls.home, m.decls.home);
+    let payload = crate::sidecar::encode_binary_module(&m).unwrap();
+    assert_eq!(crate::sidecar::decode_binary_module(&payload).unwrap().decls.home, m.decls.home);
+}
+
+#[test]
+fn symbol_references_name_the_kind_when_a_function_and_data_share_a_name() {
+    // Functions and data have separate name spaces: a merged whole program
+    // can hold a static and a function with one linker name. A bare `@x`
+    // means the function, so a text round trip must say `data @x` for the
+    // static instead of silently retargeting its relocations.
+    let mut m = Module::new();
+    let f = m.declare_func("x", Signature::new(&[Type::I64], &[]), Linkage::Local);
+    let d = m.declare_data("x", Linkage::Local, DataKind::ReadOnly);
+    m.decls.define_data(
+        d,
+        8,
+        vec![0; 16],
+        vec![
+            DataReloc { offset: 0, target: Symbol::Data(d), addend: 3 },
+            DataReloc { offset: 8, target: Symbol::Func(f), addend: -4 },
+        ],
+    );
+    verify_module(&m).unwrap();
+    let text = module_to_string(&m);
+    assert!(text.contains("reloc 0 data @x+3"), "{text}");
+    assert!(text.contains("reloc 8 func @x-4"), "{text}");
+    let back = parse_module(&text).unwrap();
+    assert_eq!(back.decls.data(back.decls.data_by_name("x").unwrap()).relocs, m.decls.data(d).relocs);
+}
+
+#[test]
 fn compiler_used_and_data_aliases_survive_text_wire_merge_and_compaction() {
     let source = concat!(
         "data @__forge_alloc.0 local rodata align 1 = \"dup\"\n",

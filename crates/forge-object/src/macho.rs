@@ -75,6 +75,7 @@ fn parse_section(spec: &str, data: &str) -> Result<SectionSpec, ObjectError> {
         "zerofill" => macho::S_ZEROFILL,
         "cstring_literals" => macho::S_CSTRING_LITERALS,
         "mod_init_funcs" => macho::S_MOD_INIT_FUNC_POINTERS,
+        "interposing" => macho::S_INTERPOSING,
         t if t.starts_with("thread_local") => {
             return Err(err(format!("section type `{t}` is not supported for statics (use #[thread_local])")));
         }
@@ -1222,6 +1223,19 @@ block0(v0: i64):
         assert_eq!(relocs[0].0, 0);
         let object::RelocationTarget::Symbol(target) = relocs[0].1.target() else { panic!("{:?}", relocs[0].1) };
         assert_eq!(obj.symbol_by_index(target).unwrap().name(), Ok("_f"));
+    }
+
+    /// The DYLD interposing tuples (`__DATA,__interpose,interposing`):
+    /// pairs of function pointers dyld swaps when the image is loaded.
+    #[test]
+    fn link_section_interposing_sections_get_their_type() {
+        let bytes = sectioned("__DATA,__interpose,interposing", true).unwrap();
+        let obj = object::File::parse(&*bytes).unwrap();
+        let sec = obj.section_by_name("__interpose").unwrap();
+        assert_eq!(sec.segment_name().unwrap(), Some("__DATA"));
+        let object::SectionFlags::MachO { flags } = sec.flags() else { panic!("{:?}", sec.flags()) };
+        assert_eq!(flags, macho::S_INTERPOSING);
+        assert_eq!(sec.relocations().count(), 1);
     }
 
     #[test]

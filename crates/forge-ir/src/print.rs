@@ -166,6 +166,13 @@ fn write_decls(out: &mut String, d: &ModuleDecls, has_body: impl Fn(FuncId) -> b
     if let Some(p) = d.personality {
         writeln!(out, "personality @{}", d.funcs[p.index()].name)?;
     }
+    if !d.home.is_empty() {
+        write!(out, "home")?;
+        for h in &d.home {
+            write!(out, " {h}")?;
+        }
+        writeln!(out)?;
+    }
     if let Some(dbg) = &d.debug {
         let esc = |s: &str| escape_bytes(s.as_bytes());
         writeln!(out, "debug {} {} {}", esc(&dbg.producer), esc(&dbg.name), esc(&dbg.comp_dir))?;
@@ -200,7 +207,7 @@ fn write_decls(out: &mut String, d: &ModuleDecls, has_body: impl Fn(FuncId) -> b
             out.push_str(" = ");
             write_bytes(out, &dd.bytes);
             for r in &dd.relocs {
-                write!(out, " reloc {} @{}", r.offset, d.symbol_name(r.target))?;
+                write!(out, " reloc {} {}", r.offset, sym_name(Some(d), r.target))?;
                 if r.addend != 0 {
                     write!(out, "{:+}", r.addend)?;
                 }
@@ -365,6 +372,18 @@ pub fn write_function(out: &mut String, f: &Function, decls: Option<&ModuleDecls
 
 fn sym_name(decls: Option<&ModuleDecls>, s: Symbol) -> impl fmt::Display {
     fmt::from_fn(move |out| {
+        if let Some(d) = decls {
+            let name = d.symbol_name(s);
+            // Functions and data have separate name spaces, so one name can
+            // be both: say which is meant (a bare `@name` is the function).
+            let shared = match s {
+                Symbol::Func(_) => d.data_by_name(name).is_some(),
+                Symbol::Data(_) => d.func_by_name(name).is_some(),
+            };
+            if shared {
+                out.write_str(if matches!(s, Symbol::Func(_)) { "func " } else { "data " })?;
+            }
+        }
         out.write_char('@')?;
         match (decls, s) {
             (Some(d), _) => out.write_str(d.symbol_name(s)),
