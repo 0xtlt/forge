@@ -812,9 +812,9 @@ const MERGE_ENDS_MAX: usize = 12;
 /// run one cleanup of the caller. Such a block has successors: it only
 /// goes when nothing it defines is used elsewhere.
 ///
-/// With MSVC C++ EH ([`ModuleDecls::msvc_eh`]), a block that landing pads
-/// reach does not merge with one of the function's normal code: the
-/// cleanup would continue in the parent's code, which its funclet cannot
+/// With MSVC C++ EH ([`ModuleDecls::msvc_eh`]), blocks only merge within
+/// one funclet ([`forge_ir::unwind::funclet_classes`]): a cleanup cannot
+/// continue in the parent's code or in that of a catch handler
 /// (`forge_codegen::wineh`).
 pub fn merge_ends(f: &mut Function, cx: &PassCtx) -> bool {
     let Some(entry) = f.entry_block() else { return false };
@@ -884,9 +884,9 @@ pub fn merge_ends(f: &mut Function, cx: &PassCtx) -> bool {
         };
         f.terminator(a).zip(f.terminator(b)).is_some_and(|(s, t)| same_end(f, s, t)) && calls(f, a).zip(calls(f, b)).all(|(x, y)| same_call(x, y))
     }
-    let mut seen: rustc_hash::FxHashMap<(u32, u32, bool), SmallVec<[Block; 2]>> = Default::default();
+    let mut seen: rustc_hash::FxHashMap<(u32, u32, u32), SmallVec<[Block; 2]>> = Default::default();
     let mut to: Vec<(Block, Block)> = Vec::new();
-    let pad_code = if cx.decls.msvc_eh { forge_ir::unwind::cleanup_blocks(f) } else { Vec::new() };
+    let funclet = if cx.decls.msvc_eh { forge_ir::unwind::funclet_classes(f) } else { Vec::new() };
     // Some candidate unwinds.
     let mut unwinds = false;
     for &b in &f.layout {
@@ -917,7 +917,7 @@ pub fn merge_ends(f: &mut Function, cx: &PassCtx) -> bool {
         if !ok || calls == 0 {
             continue;
         }
-        let list = seen.entry((key, calls, pad_code.get(b.index()).copied().unwrap_or(false))).or_default();
+        let list = seen.entry((key, calls, funclet.get(b.index()).copied().unwrap_or(0))).or_default();
         match list.iter().find(|&&a| same_block(f, a, b)) {
             Some(&a) => to.push((b, a)),
             None => list.push(b),

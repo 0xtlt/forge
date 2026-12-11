@@ -309,6 +309,11 @@ pub fn colors(f: &Function, decls: &ModuleDecls) -> Result<Colors, String> {
                 continue;
             }
             if b != start && stop.iter().any(|s| colors.contains(s)) && !copied {
+                // A cleanup in a catch handler ends by resuming, as any
+                // other: it cannot continue in the handler's code.
+                if color == Color::Cleanup {
+                    return Err(format!("{b}: cleanup code continues in the code of the catch handler it runs in"));
+                }
                 continue;
             }
             let at = colors.partition_point(|&c| c < color);

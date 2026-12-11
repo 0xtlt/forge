@@ -313,6 +313,83 @@ block11: cold
     }
 }
 
+/// MSVC C++ EH: the same panicking call in a catch handler and in a
+/// cleanup of a call in that handler, each unwinding to a pad that jumps
+/// to the outer cleanup (std's `Packet::drop`: `catch_unwind` around the
+/// drop of a thread's result, with an `unreachable!` of the inlined drop
+/// of an `io::Error` in both). Landing pads reach both blocks, but they
+/// run in different funclets: tail merging must not give them one block,
+/// or the outlined cleanup branches into the handler's code.
+#[test]
+fn x86_64_windows_msvc_handler_and_its_cleanup_keep_their_own_panics() {
+    let test = "x86_64_windows_msvc_handler_and_its_cleanup_keep_their_own_panics";
+    if std::env::var("FORGE_EXPERIMENTAL_WINDOWS").as_deref() != Ok("1") {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", test])
+            .env("FORGE_EXPERIMENTAL_WINDOWS", "1")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
+    let ir = r#"
+unwind
+decl @fail(ptr) import cold noreturn
+decl @_Unwind_Resume(ptr) import cold
+decl @note(i64) import nounwind
+decl @opaque(i64) -> i64 import
+data @msg local rodata align 1 = "where"
+func @f(i64, i64) -> i64 export {
+block0(v0: i64, v1: i64):
+  v2 = call @opaque(v0)
+  invoke block1(v2), catch block2
+block1(v3: i64):
+  return v3
+block2: cold
+  v4 = landingpad
+  call @note(v1)
+  brif v1, block3, block4
+block3: cold
+  m0 = symbol_addr @msg
+  call @fail(m0)
+  invoke block5, unwind block6
+block4: cold
+  v5 = call @opaque(v1)
+  invoke block12(v5), unwind block7
+block5: cold
+  trap 1
+block6: cold
+  v6 = landingpad
+  jump block10(v6)
+block7: cold
+  v7 = landingpad
+  call @note(v0)
+  brif v0, block8, block10(v7)
+block8: cold
+  m1 = symbol_addr @msg
+  call @fail(m1)
+  invoke block9, unwind block11
+block9: cold
+  trap 1
+block10(v8: i64): cold
+  call @note(v1)
+  call @_Unwind_Resume(v8)
+  trap 1
+block11: cold
+  v9 = landingpad
+  jump block10(v9)
+block12(v10: i64): cold
+  return v10
+}
+"#;
+    for opt_level in [forge::OptLevel::O1, forge::OptLevel::O2, forge::OptLevel::O3] {
+        let m = forge::ir::parse::parse_module(ir).unwrap();
+        let opts = forge::CompileOptions { triple: "x86_64-pc-windows-msvc".to_string(), opt_level, verify: true, threads: 1, ..Default::default() };
+        let obj = forge::compile_module(m, &opts).unwrap_or_else(|e| panic!("{opt_level:?}: {e}"));
+        assert_eq!(&obj[..2], &0x8664u16.to_le_bytes());
+    }
+}
+
 #[test]
 fn aarch64_relaxed_atomic_stores_keep_their_access_width() {
     use std::fmt::Write;

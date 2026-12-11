@@ -646,6 +646,54 @@ block7(e3: i64): cold
 }
 
 #[test]
+fn a_call_that_unwinds_shared_by_a_handler_and_its_cleanup_is_refused() {
+    // The same shape inside a catch handler: one throwing block for the
+    // handler's code and for a cleanup of a call in the handler (std's
+    // `Packet::drop` on MSVC, after tail merging). The cleanup would
+    // continue in the handler's funclet; the outlined cleanup function
+    // branched to a block it does not hold.
+    let m = module(
+        "func @f(i64) -> i8 export {
+block0(a: i64):
+  call @side(a)
+  invoke block1, catch block2
+block1:
+  ok = iconst.i8 1
+  return ok
+block2: cold
+  e = landingpad
+  call @catch_fn(a, e)
+  brif a, block3, block5
+block3: cold
+  call @side(a)
+  invoke block4, unwind block6
+block4: cold
+  caught = iconst.i8 0
+  return caught
+block5: cold
+  call @side(a)
+  invoke block7, unwind block8
+block6: cold
+  e2 = landingpad
+  call @drop(a)
+  brif a, block5, block9(e2)
+block7: cold
+  trap 1
+block8: cold
+  e3 = landingpad
+  jump block9(e3)
+block9(x: i64): cold
+  call @_Unwind_Resume(x)
+  trap 1
+}",
+    );
+    let f = func(&m, "f");
+    let want = format!("{}: cleanup code continues in the code of the catch handler it runs in", block(f, 5));
+    assert_eq!(colors(f, &m.decls).unwrap_err(), want);
+    assert_eq!(outline(f, &m.decls).unwrap_err(), want);
+}
+
+#[test]
 fn shapes_without_a_funclet_form_are_refused() {
     let cases = [
         // A cleanup that returns.

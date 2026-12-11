@@ -1678,8 +1678,8 @@ struct TailMergeScratch {
 }
 
 /// A tail shape: how it ends, its last instruction that is not a constant,
-/// its loop class, and whether it is landing-pad code under MSVC C++ EH.
-type TailKey = (End, InstData, u32, bool);
+/// its loop class, and its funclet class under MSVC C++ EH.
+type TailKey = (End, InstData, u32, u32);
 
 /// A larger table of tail shapes is freed after its round: emptying it
 /// costs its capacity, whatever the next function's size.
@@ -1707,10 +1707,11 @@ fn round(f: &mut Function, decls: &ModuleDecls) -> bool {
         None
     };
     // With MSVC C++ EH, code that landing pads reach runs in funclets of its
-    // own: a tail shared with the function's normal code would make a
-    // cleanup continue in it, which a cleanup funclet cannot do
-    // (`forge_codegen::wineh`). Such blocks only merge among themselves.
-    let pad_code = if decls.msvc_eh { forge_ir::unwind::cleanup_blocks(f) } else { Vec::new() };
+    // own: a tail shared with the function's normal code, or by a cleanup
+    // and a catch handler, would make one funclet continue in another's
+    // code, which `forge_codegen::wineh` refuses. Blocks only merge within
+    // one funclet.
+    let funclet = if decls.msvc_eh { forge_ir::unwind::funclet_classes(f) } else { Vec::new() };
     for &b in &f.layout {
         let Some(t) = f.terminator(b) else { continue };
         let end = match *f.inst(t) {
@@ -1751,7 +1752,7 @@ fn round(f: &mut Function, decls: &ModuleDecls) -> bool {
                 None => u32::MAX,
             },
         };
-        let key = (end, prev, lc, pad_code.get(b.index()).copied().unwrap_or(false));
+        let key = (end, prev, lc, funclet.get(b.index()).copied().unwrap_or(0));
         let g = groups.entry(key).or_default();
         if g.is_empty() {
             keys.push(key);

@@ -62,6 +62,64 @@ pub fn cleanup_blocks(f: &Function) -> Vec<bool> {
     pad
 }
 
+/// The funclets each block of `f` would run in under MSVC C++ EH, as a
+/// class per block: blocks of one class run in the same funclets, so
+/// merging two of them changes no block's funclets. 0 is the function's
+/// normal code (reached from the entry without unwind edges). The other
+/// blocks are told apart by the code that reaches them: from the cleanup
+/// pads (all cleanups share one funclet), or from each catch pad (a
+/// funclet of its own), not counting the normal code where a handler
+/// continues. Empty for a function without `invoke`.
+///
+/// `forge_codegen::wineh` colors blocks the same way. A block shared by
+/// two classes would make one funclet continue in another's code, which it
+/// refuses for a cleanup unless the block only ends in a `trap`.
+pub fn funclet_classes(f: &Function) -> Vec<u32> {
+    let pad_code = cleanup_blocks(f);
+    if pad_code.is_empty() {
+        return Vec::new();
+    }
+    // The pads, cleanups first (one root), then each catch pad.
+    let mut cleanups: Vec<Block> = Vec::new();
+    let mut catches: Vec<Block> = Vec::new();
+    for &b in &f.layout {
+        if let Some(&t) = f.blocks[b.index()].insts.last()
+            && let InstData::Invoke { unwind, catch, .. } = f.insts[t.index()]
+        {
+            (if catch { &mut catches } else { &mut cleanups }).push(unwind.block);
+        }
+    }
+    catches.sort_unstable();
+    catches.dedup();
+    let mut roots: Vec<Vec<u32>> = vec![Vec::new(); f.blocks.len()];
+    let mut seen = vec![u32::MAX; f.blocks.len()];
+    let starts = std::iter::once(cleanups).chain(catches.into_iter().map(|p| vec![p]));
+    for (k, mut stack) in starts.enumerate() {
+        let k = k as u32;
+        while let Some(x) = stack.pop() {
+            if !pad_code[x.index()] || std::mem::replace(&mut seen[x.index()], k) == k {
+                continue;
+            }
+            roots[x.index()].push(k);
+            let Some(t) = f.terminator(x) else { continue };
+            match *f.inst(t) {
+                InstData::Invoke { normal, .. } => stack.push(normal.block),
+                _ => f.for_each_dest(t, |bc| stack.push(bc.block)),
+            }
+        }
+    }
+    let mut ids: rustc_hash::FxHashMap<Vec<u32>, u32> = Default::default();
+    (0..f.blocks.len())
+        .map(|b| {
+            if !pad_code[b] {
+                return 0;
+            }
+            let n = ids.len() as u32 + 1;
+            *ids.entry(std::mem::take(&mut roots[b])).or_insert(n)
+        })
+        .collect()
+}
+
 /// MSVC C++ EH: the data object that a `catch (rust_panic&)` handler names,
 /// a copy of std's `TypeDescriptor` for Rust panics (`__CxxFrameHandler3`
 /// matches type descriptors by name). A module that catches Rust panics on
@@ -267,6 +325,57 @@ mod tests {
     use super::*;
     use crate::builder::{FunctionBuilder, SsaState};
     use crate::{FuncId, Signature, Type};
+
+    #[test]
+    fn funclet_classes_tell_a_catch_handler_from_its_cleanups() {
+        let m = crate::parse::parse_module(
+            "unwind
+decl @throw(i64) import
+decl @_Unwind_Resume(i64) import
+func @f(i64) -> i64 export {
+block0(v0: i64):
+  call @throw(v0)
+  invoke block1, catch block2
+block1:
+  return v0
+block2: cold
+  v1 = landingpad
+  brif v0, block3, block5
+block3: cold
+  call @throw(v0)
+  invoke block4, unwind block6
+block4: cold
+  jump block1
+block5: cold
+  call @throw(v0)
+  invoke block1, unwind block7
+block6: cold
+  v2 = landingpad
+  jump block8(v2)
+block7: cold
+  v3 = landingpad
+  jump block8(v3)
+block8(v4: i64): cold
+  call @_Unwind_Resume(v4)
+  trap 1
+}",
+        )
+        .unwrap();
+        let f = m.bodies.iter().flatten().next().unwrap();
+        let class = funclet_classes(f);
+        let of = |n: usize| class[f.layout[n].index()];
+        // The normal code, where the handler also continues.
+        assert_eq!((of(0), of(1)), (0, 0));
+        // The handler's code.
+        let handler = of(2);
+        assert_ne!(handler, 0);
+        assert!([3, 4, 5].iter().all(|&n| of(n) == handler), "{class:?}");
+        // The cleanups of two calls in the handler: one funclet, not the
+        // handler's.
+        let cleanup = of(6);
+        assert!(cleanup != 0 && cleanup != handler, "{class:?}");
+        assert!([7, 8].iter().all(|&n| of(n) == cleanup), "{class:?}");
+    }
 
     #[test]
     fn splitting_a_tail_visits_the_blocks_shifted_behind_it() {

@@ -1455,6 +1455,88 @@ fn cleanup_code_shares_no_block_with_normal_code_under_msvc_eh() {
     }
 }
 
+/// A catch handler that throws (`block3`) and a cleanup of a call in the
+/// handler (`block7`) that throws the same way (`block8`), each through a
+/// landing pad that only jumps to the outer cleanup (`block10`), as std's
+/// `Packet::drop` is on MSVC: `catch_unwind` around the drop of the result,
+/// and an `unreachable!` in the inlined drop of an `io::Error` in both.
+const PANICS_IN_HANDLER_AND_ITS_CLEANUP: &str = r#"
+unwind
+decl @__forge_test_throw(i64) import cold
+decl @_Unwind_Resume(i64) import cold
+decl @sink(i64) import nounwind
+
+func @f(i64, i64) -> i64 export {
+block0(v0: i64, v1: i64):
+  v2 = iconst.i64 7
+  call @__forge_test_throw(v2)
+  invoke block1, catch block2
+block1:
+  return v0
+block2: cold
+  v3 = landingpad
+  call @sink(v3)
+  brif v1, block3, block4
+block3: cold
+  call @__forge_test_throw(v0)
+  invoke block5, unwind block6
+block4: cold
+  v4 = iconst.i64 9
+  call @__forge_test_throw(v4)
+  invoke block12, unwind block7
+block5: cold
+  trap 1
+block6: cold
+  v5 = landingpad
+  jump block10(v5)
+block7: cold
+  v6 = landingpad
+  call @sink(v0)
+  brif v0, block8, block10(v6)
+block8: cold
+  call @__forge_test_throw(v0)
+  invoke block9, unwind block11
+block9: cold
+  trap 1
+block10(v7: i64): cold
+  call @sink(v1)
+  call @_Unwind_Resume(v7)
+  trap 1
+block11: cold
+  v8 = landingpad
+  jump block10(v8)
+block12: cold
+  return v1
+}
+"#;
+
+/// With MSVC C++ EH, `merge_ends` and `merge_tails` keep a catch handler's
+/// code and the code of the cleanups in it apart, though landing pads
+/// reach both: they run in different funclets, and a cleanup cannot
+/// continue in the handler's (`forge_codegen::wineh` refuses it).
+/// Elsewhere the two throwing blocks are one.
+#[test]
+fn a_catch_handler_shares_no_block_with_its_cleanups_under_msvc_eh() {
+    let src = PANICS_IN_HANDLER_AND_ITS_CLEANUP;
+    let runs: Vec<(&str, Vec<Val>)> = [(0, 0), (2, 0), (0, 1), (2, 1)].iter().map(|&(a, b)| ("f", vals(&[a, b]))).collect();
+    for pass in ["merge_ends", "merge_tails"] {
+        for msvc in [false, true] {
+            let mut orig = parse(src);
+            orig.decls.msvc_eh = msvc;
+            let mut m = orig.clone();
+            let decls = m.decls.clone();
+            let cx = PassCtx { decls: &decls, level: OptLevel::O2, attrs: None };
+            let id = m.decls.func_by_name("f").unwrap();
+            let f = m.bodies[id.index()].as_mut().unwrap();
+            let changed = run_pass(pass, f, &cx);
+            check(&orig, &m, &runs);
+            let t = text(&m, "f");
+            assert_eq!(t.matches("call @__forge_test_throw(v0)").count(), if msvc { 2 } else { 1 }, "{pass}, msvc_eh {msvc}:\n{t}");
+            assert!(changed || msvc, "{pass}:\n{t}");
+        }
+    }
+}
+
 /// Three arms of `f` that throw, in split form as `handle_alloc_error`
 /// calls are in serde's `deserialize`: each with a `trap` of its own on its
 /// normal edge and a landing pad of its own that only jumps to the one
