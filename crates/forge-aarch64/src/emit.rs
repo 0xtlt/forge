@@ -5653,7 +5653,7 @@ fn alu_compare_at(lc: &LowerCtx, edits: &[Edit], i: u32, end: u32) -> Option<(u3
             let (fused, exact) = alu_with_compare(alu, next, &lc.insts[j as usize + 1..end as usize])?;
             return Some((j, fused, exact));
         }
-        if !keeps_flags(&next) || matches!(next, MInst::CSel { .. } | MInst::FpuCsel { .. } | MInst::CondBr { .. } | MInst::CmpBr3 { .. } | MInst::Jump { .. }) {
+        if !keeps_flags(&next) || reads_flags(&next) || matches!(next, MInst::Jump { .. }) {
             break;
         }
         let mut changed = false;
@@ -5703,6 +5703,8 @@ fn alu_with_compare(mut alu: MInst, cmp: MInst, after: &[MInst]) -> Option<(MIns
             MInst::CCmp { cond, .. } | MInst::CCmpImm { cond, .. } | MInst::CondBr { kind: CondBrKind::Cond(cond), .. } =>
                 return nz(cond).then_some((alu, false)),
             MInst::CmpBr3 { .. } => return None,
+            // `adc` / `sbc` read C, which `cmp r, #0` sets.
+            MInst::AluRRR { op, .. } if op.reads_flags() => return None,
             MInst::Ret { .. } | MInst::TailCall { .. } | MInst::TailCallInd { .. } | MInst::Jump { .. } | MInst::CondBr { .. }
             | MInst::Call { .. } | MInst::CallInd { .. } | MInst::FpuCmp { .. } => return Some((alu, false)),
             _ if keeps_flags(&mi) => continue,
@@ -5760,6 +5762,15 @@ fn is_compare(mi: &MInst) -> bool {
         | MInst::AluRRImm12 { op, rd, .. }
         | MInst::AluRRImmLogic { op, rd, .. } => s(op, rd),
         MInst::FpuCmp { .. } => true,
+        _ => false,
+    }
+}
+
+/// Instructions that leave the flags alone and read them.
+fn reads_flags(mi: &MInst) -> bool {
+    match *mi {
+        MInst::AluRRR { op, .. } => op.reads_flags(),
+        MInst::CSel { .. } | MInst::FpuCsel { .. } | MInst::CondBr { .. } | MInst::CmpBr3 { .. } => true,
         _ => false,
     }
 }
@@ -7662,12 +7673,19 @@ mod post_alloc_tests {
         let fused = |c: &LowerCtx, edits: &[Edit]| alu_compare_at(c, edits, 0, c.insts.len() as u32).is_some();
         assert!(fused(&lc, &[edit(2, Loc::Reg(x(9)), Loc::Stack(0))]));
         assert!(!fused(&lc, &[edit(2, Loc::Stack(0), Loc::Reg(x(9)))]));
-        for gap in [mov(9, 3), sel(Cond::Eq), MInst::CallInd { rn: xr(3), info: 0 }] {
+        // `adc` reads C: setting the flags at the `add` would change its carry.
+        let adc = MInst::AluRRR { op: AluOp::Adc, sz: Size::X, rd: xr(5), rn: xr(6), rm: xr(7) };
+        for gap in [mov(9, 3), sel(Cond::Eq), MInst::CallInd { rn: xr(3), info: 0 }, adc] {
             assert!(!fused(&block(&[alu, gap, cmp, sel(Cond::Eq), ret]), &[]));
         }
         for cond in [Cond::Hs, Cond::Vs, Cond::Gt] {
             assert!(!fused(&block(&[alu, cmp, sel(Cond::Eq), sel(cond), ret]), &[]));
         }
+        // `cmp r, #0` sets C; `adds` sets it from the sum: an `adc` after
+        // the compare keeps it.
+        assert!(!fused(&block(&[alu, cmp, sel(Cond::Eq), adc, ret]), &[]));
+        let sbc = MInst::AluRRR { op: AluOp::Sbc, sz: Size::X, rd: xr(5), rn: xr(6), rm: zr() };
+        assert!(!fused(&block(&[alu, cmp, sbc, sel(Cond::Ne), ret]), &[]));
         let ccmp = |cond| MInst::CCmp { sz: Size::X, rn: xr(1), rm: xr(2), nzcv: 4, cond };
         assert!(fused(&block(&[alu, cmp, ccmp(Cond::Ne), sel(Cond::Vs), ret]), &[]));
         assert!(!fused(&block(&[alu, cmp, ccmp(Cond::Hi), ret]), &[]));

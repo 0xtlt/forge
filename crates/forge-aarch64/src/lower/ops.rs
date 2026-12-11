@@ -919,6 +919,9 @@ impl<'a> Lower<'a> {
                 if sz == Size::X && self.lower_mul_wide32(inst, rd, a, b) {
                     return Ok(());
                 }
+                if self.lower_mul_plus_one(inst, rd, a, b, sz) {
+                    return Ok(());
+                }
                 let rn = self.reg(a);
                 let rm = self.reg(b);
                 self.emit(MInst::AluRRRR { op: Alu3Op::Madd, sz, rd, rn, rm, ra: zr() });
@@ -1298,6 +1301,24 @@ impl<'a> Lower<'a> {
         false
     }
 
+    /// `x + uext(c)` (either way round) or `x - uext(c)` at `inst`, where
+    /// `c` is the carry of a 32- or 64-bit unsigned add (the borrow of an
+    /// unsigned subtract, for `x - uext(c)`) that can move to `inst`
+    /// (`overflow_flag_at`): its C flag is then the carry (`adc`) or the
+    /// inverted borrow (`sbc`). Returns the extension, `x` and the
+    /// overflow operation.
+    fn carry_operand(&self, inst: Inst, is_add: bool, a: Value, b: Value) -> Option<(Inst, Value, Inst)> {
+        let want = if is_add { OverflowOp::Uadd } else { OverflowOp::Usub };
+        let ways: &[(Value, Value)] = if is_add { &[(a, b), (b, a)] } else { &[(a, b)] };
+        ways.iter().find_map(|&(x, y)| {
+            let d = self.fusable(y, inst)?;
+            let InstData::Unary { op: UnaryOp::Uext, arg, .. } = *self.f.inst(d) else { return None };
+            let o = self.overflow_flag_at(arg, inst)?;
+            let InstData::Overflow { op, args } = *self.f.inst(o) else { return None };
+            (op == want && matches!(self.ty(args[0]).bits(), 32 | 64)).then_some((d, x, o))
+        })
+    }
+
     fn lower_addsub(&mut self, inst: Inst, is_add: bool, rd: Reg, a: Value, b: Value, ty: Type) {
         let bits = ty.bits();
         let sz = size_of(ty);
@@ -1352,6 +1373,53 @@ impl<'a> Lower<'a> {
                 self.consume(b);
                 let rn = self.reg(a);
                 self.emit(MInst::AluRRImmLogic { op: AluOp::Eor, sz, rd, rn, bits: m });
+                return;
+            }
+        }
+        // Add / subtract with carry: `(p + q) + carry` is `adc p, q` and
+        // `(p - q) - borrow` is `sbc p, q`, with the `adds` / `subs` that
+        // makes the carry moved right before it (the high half of an `i128`
+        // sum or difference: `adds; adc`, not `add; adds; cinc`). Without a
+        // difference to fold, `x - borrow` is `sbc x, xzr`. A sum that adds
+        // a 0/1 value itself (`c1 += c0 >> 51` on an `i128` that just took
+        // a carry) stays whole: it is a `cinc` / `adc` of its own, where the
+        // 0/1 value would take a `cset` and a register.
+        if let Some((d, x, o)) = self.carry_operand(inst, is_add, a, b) {
+            let fold = if is_add { BinaryOp::Iadd } else { BinaryOp::Isub };
+            let f = self.f;
+            // A 0/1 value: the extension of a carry, a borrow or a compare.
+            let bit = |v: Value| {
+                f.value_inst(f.resolve(v)).is_some_and(|e| match *f.inst(e) {
+                    InstData::Unary { op: UnaryOp::Uext, arg, .. } => match f.value_def(f.resolve(arg)) {
+                        ValueDef::Result(c, 1) => matches!(f.inst(c), InstData::Overflow { .. }),
+                        ValueDef::Result(c, 0) => matches!(f.inst(c), InstData::Icmp { .. } | InstData::Fcmp { .. }),
+                        _ => false,
+                    },
+                    _ => false,
+                })
+            };
+            let plain = |v: Value| self.iconst(v).is_none() && !bit(v);
+            let pair = self.fusable(x, inst).and_then(|t| match *self.f.inst(t) {
+                InstData::Binary { op, args: [p, q] } if op == fold && plain(p) && plain(q) => Some((t, p, q)),
+                _ => None,
+            });
+            if pair.is_some() || !is_add {
+                self.fuse(d);
+                let (rn, rm) = match pair {
+                    Some((t, p, q)) => {
+                        self.fuse(t);
+                        (self.reg(p), self.reg(q))
+                    }
+                    None if self.iconst(x) == Some(0) => {
+                        self.consume(x);
+                        (zr(), zr())
+                    }
+                    None => (self.reg(x), zr()),
+                };
+                let cond = self.overflow_flags(o);
+                debug_assert_eq!(cond, if is_add { Cond::Hs } else { Cond::Lo });
+                let op = if is_add { AluOp::Adc } else { AluOp::Sbc };
+                self.emit(MInst::AluRRR { op, sz, rd, rn, rm });
                 return;
             }
         }
@@ -1589,6 +1657,29 @@ impl<'a> Lower<'a> {
             }
             _ => None,
         }
+    }
+
+    /// `x * (y + 1)` is `x * y + x`: one `madd`, not `add; mul` (the
+    /// triangular numbers `s * (s + 1) / 2`).
+    fn lower_mul_plus_one(&mut self, inst: Inst, rd: Reg, a: Value, b: Value, sz: Size) -> bool {
+        for (x, t) in [(a, b), (b, a)] {
+            let Some(d) = self.fusable(t, inst) else { continue };
+            let InstData::Binary { op: BinaryOp::Iadd, args: [p, q] } = *self.f.inst(d) else { continue };
+            let (y, one) = if self.iconst(q) == Some(1) {
+                (p, q)
+            } else if self.iconst(p) == Some(1) {
+                (q, p)
+            } else {
+                continue;
+            };
+            self.fuse(d);
+            self.consume(one);
+            let rn = self.reg(x);
+            let rm = self.reg(y);
+            self.emit(MInst::AluRRRR { op: Alu3Op::Madd, sz, rd, rn, rm, ra: rn });
+            return true;
+        }
+        false
     }
 
     fn lower_logic(&mut self, inst: Inst, op: BinaryOp, rd: Reg, a: Value, b: Value, ty: Type) {

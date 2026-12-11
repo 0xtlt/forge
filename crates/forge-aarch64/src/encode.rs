@@ -269,6 +269,8 @@ pub fn enc_alu_rrr(op: AluOp, sz: Size, rd: u32, rn: u32, rm: u32) -> u32 {
         AluOp::Crc32ch => 0x1AC0_5400 | (rm << 16) | (rn << 5) | rd,
         AluOp::Crc32cw => 0x1AC0_5800 | (rm << 16) | (rn << 5) | rd,
         AluOp::Crc32cx => 0x9AC0_5C00 | (rm << 16) | (rn << 5) | rd,
+        AluOp::Adc => sf | 0x1A00_0000 | (rm << 16) | (rn << 5) | rd,
+        AluOp::Sbc => sf | 0x5A00_0000 | (rm << 16) | (rn << 5) | rd,
         _ => enc_alu_rrr_shift(op, sz, rd, rn, rm, ShiftOp::Lsl, 0),
     }
 }
