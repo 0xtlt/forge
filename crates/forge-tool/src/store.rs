@@ -709,8 +709,10 @@ pub fn settled(md: &fs::Metadata, at: SystemTime) -> bool {
     changed + margin < at
 }
 
-/// Bytes that deleting `path` would free: 0 for a file whose blocks are all
-/// shared with a clone. `None` where the OS cannot tell.
+/// Bytes of `path` that no clone shares: 0 for a file whose blocks are all
+/// shared with a clone. APFS reports the same private size for every hard
+/// link to an inode, so `du` accounts for the link count. `None` where the
+/// OS cannot tell.
 #[cfg(target_os = "macos")]
 pub fn private_size(path: &Path) -> Option<u64> {
     use std::os::fd::AsRawFd;
@@ -857,7 +859,7 @@ pub fn private_size(path: &Path) -> Option<u64> {
     })
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "linux"))))]
 pub fn private_size(_path: &Path) -> Option<u64> {
     None
 }
