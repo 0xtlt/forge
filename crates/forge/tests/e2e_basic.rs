@@ -617,7 +617,7 @@ int main(void) {
 ///   `cmp; csel; b.cc`, the repeated compare dropped, no `cset`;
 /// - a select on an overflow flag (`saturating_sub`, `saturating_add`):
 ///   `subs; csel`, not `subs; cset; tst; csel`;
-/// - the carry into the high half of an `i128` sum: `adds; cinc`.
+/// - the carry into the high half of an `i128` sum: `adds; adc`.
 #[test]
 fn flags_feed_selects_and_increments_without_a_cset() {
     require_cc!();
@@ -710,7 +710,8 @@ int main(void) {
         assert!(!dis.contains("cset\t"), "no 0/1 value is made:\n{dis}");
         assert!(!dis.contains("tst\t"), "no 0/1 value is tested:\n{dis}");
         let n = |a: &str, b: &str| dis.matches(a).count() + dis.matches(b).count();
-        assert_eq!(n("cinc\t", "csinc\t"), 2, "part and carry:\n{dis}");
+        assert_eq!(n("cinc\t", "csinc\t"), 1, "part:\n{dis}");
+        assert_eq!(dis.matches("adc\t").count(), 1, "carry:\n{dis}");
         // One compare each in `part` and `selbr`: the repeated one is dropped.
         assert_eq!(dis.matches("cmp\t").count(), 2, "{dis}");
         assert_eq!(dis.matches("subs\t").count(), 2, "satsub, satsub3:\n{dis}");
