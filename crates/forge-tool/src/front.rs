@@ -6030,36 +6030,82 @@ pub fn store_cmd(args: &[String]) -> i32 {
     0
 }
 
-/// `forge du [DIR]`: what a directory really costs on disk, given that
-/// cloned files share their blocks with the store.
-pub fn du_cmd(args: &[String]) -> i32 {
-    fn walk(dir: &Path, seen: &mut HashSet<(u64, u64)>, total: &mut (u64, u64, bool)) {
-        // Windows has no inode to tell hard links apart.
-        #[cfg(not(unix))]
-        let _ = &seen;
+/// One inode met by a `forge du` invocation. The first operand to reach it
+/// owns it and alone counts it: `private` is the part the OS reports no clone
+/// shares, and its blocks turn exclusive once all of the inode's links have
+/// been seen inside that operand.
+#[cfg_attr(not(unix), allow(dead_code))]
+#[derive(Clone, Copy)]
+struct DuInode {
+    owner: usize,
+    private: u64,
+    links_in_owner: u64,
+    exclusive: bool,
+}
+
+/// Adds the regular files under `dir`, operand `op` of the invocation, to
+/// `total` (`allocated`, `exclusive`, and whether the filesystem cannot tell
+/// shared blocks apart). `inodes` is shared by every operand, so a file
+/// hard-linked into several of them is counted once, by the first. Its
+/// private blocks are exclusive only once all of its `nlink` links are inside
+/// that operand: a link left outside keeps them alive, so deleting the
+/// directory would free nothing. `private_size` cannot see this itself, as
+/// APFS reports the same private size for every link to an inode.
+#[cfg(unix)]
+fn du_walk(dir: &Path, op: usize, inodes: &mut HashMap<(u64, u64), DuInode>, total: &mut (u64, u64, bool)) {
+    let Ok(rd) = fs::read_dir(dir) else { return };
+    for e in rd.flatten() {
+        let Ok(md) = fs::symlink_metadata(e.path()) else { continue };
+        if md.is_dir() {
+            du_walk(&e.path(), op, inodes, total);
+        } else if md.is_file() {
+            let allocated = md.blocks() * 512;
+            let entry = inodes.entry((md.dev(), md.ino())).or_insert_with(|| {
+                total.0 += allocated;
+                let private = match store::private_size(&e.path()) {
+                    Some(p) => p.min(allocated),
+                    None => {
+                        total.2 = true;
+                        allocated
+                    }
+                };
+                DuInode { owner: op, private, links_in_owner: 0, exclusive: false }
+            });
+            // Another operand already counted this file.
+            if entry.owner != op {
+                continue;
+            }
+            entry.links_in_owner += 1;
+            // `>=` and the flag: a link made during the walk raises `nlink`
+            // after some links were seen, and must not count the blocks twice.
+            if !entry.exclusive && entry.links_in_owner >= md.nlink() {
+                entry.exclusive = true;
+                total.1 += entry.private;
+            }
+        }
+    }
+}
+
+/// Windows has no inode to tell hard links apart.
+#[cfg(not(unix))]
+fn du_walk(dir: &Path, _op: usize, _inodes: &mut HashMap<(u64, u64), DuInode>, total: &mut (u64, u64, bool)) {
+    fn walk(dir: &Path, total: &mut (u64, u64, bool)) {
         let Ok(rd) = fs::read_dir(dir) else { return };
         for e in rd.flatten() {
             let Ok(md) = fs::symlink_metadata(e.path()) else { continue };
             if md.is_dir() {
-                walk(&e.path(), seen, total);
+                walk(&e.path(), total);
             } else if md.is_file() {
-                #[cfg(unix)]
-                if !seen.insert((md.dev(), md.ino())) { continue; }
-                #[cfg(windows)]
-                let allocated = md.len();
-                #[cfg(unix)]
-                let allocated = md.blocks() * 512;
-                total.0 += allocated;
-                match store::private_size(&e.path()) {
-                    Some(p) => total.1 += p.min(allocated),
-                    None => {
-                        total.1 += allocated;
-                        total.2 = true;
-                    }
-                }
+                total.0 += md.len();
             }
         }
     }
+    walk(dir, total);
+}
+
+/// `forge du [DIR]`: what a directory really costs on disk, given that
+/// cloned files share their blocks with the store.
+pub fn du_cmd(args: &[String]) -> i32 {
     if args.iter().any(|a| a == "-h" || a == "--help") {
         println!("usage: forge du [DIR]");
         return 0;
@@ -6074,13 +6120,16 @@ pub fn du_cmd(args: &[String]) -> i32 {
         eprintln!("forge du: {} is not a directory", dir.display());
         return 1;
     }
-    for dir in dirs {
+    // A file hard-linked into two operands is one file on disk: count it
+    // once across the whole invocation, as `du` does for its arguments.
+    let mut inodes = HashMap::new();
+    for (op, dir) in dirs.iter().enumerate() {
         let mut total = (0, 0, false);
-        walk(&dir, &mut HashSet::new(), &mut total);
+        du_walk(dir, op, &mut inodes, &mut total);
         #[cfg(windows)]
         println!("{}: {} across files", dir.display(), human(total.0));
         #[cfg(unix)]
-        println!("{}: {} allocated across files, {} shared with clones, {} exclusive to individual files", dir.display(), human(total.0), human(total.0 - total.1), human(total.1));
+        println!("{}: {} allocated across files, {} shared with clones, {} exclusive to individual files", dir.display(), human(total.0), human(total.0.saturating_sub(total.1)), human(total.1));
         #[cfg(unix)]
         if total.2 {
             println!("  (this filesystem does not report shared blocks)");
@@ -6836,6 +6885,94 @@ mod tests {
         fs::write(dir.join("Cargo.toml"), "[package]\n[workspace]\ndefault-members=['member']\n").unwrap();
         assert_eq!(selection("build"), None);
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// `du` counts one inode once, and calls its blocks exclusive only when
+    /// every link is inside the directory: a hard link kept elsewhere still
+    /// holds the blocks, so deleting the directory frees nothing.
+    #[cfg(unix)]
+    #[test]
+    fn du_counts_hard_links_once_and_only_exclusive_when_all_links_are_inside() {
+        let dir = store::test_dir("du-hardlinks");
+        let walk = |root: &Path| {
+            let mut total = (0, 0, false);
+            du_walk(root, 0, &mut HashMap::new(), &mut total);
+            total
+        };
+        let allocated = |path: &Path| fs::symlink_metadata(path).unwrap().blocks() * 512;
+        let write = |path: &Path, byte: u8| fs::write(path, vec![byte; 256 * 1024]).unwrap();
+
+        // All links inside: one inode, counted once, all of it exclusive.
+        let inside = dir.join("inside");
+        fs::create_dir(&inside).unwrap();
+        write(&inside.join("a"), 11);
+        fs::hard_link(inside.join("a"), inside.join("b")).unwrap();
+        let blocks = allocated(&inside.join("a"));
+        let (total, exclusive, _) = walk(&inside);
+        assert_eq!((total, exclusive), (blocks, blocks));
+
+        // One link left outside: the blocks survive the directory, so shared.
+        let outside = dir.join("outside");
+        fs::create_dir(&outside).unwrap();
+        write(&outside.join("a"), 12);
+        let blocks = allocated(&outside.join("a"));
+        fs::hard_link(outside.join("a"), dir.join("kept")).unwrap();
+        let (total, exclusive, _) = walk(&outside);
+        assert_eq!((total, exclusive), (blocks, 0));
+
+        // Both links inside the same walk: exclusive again.
+        fs::remove_file(dir.join("kept")).unwrap();
+        fs::hard_link(outside.join("a"), outside.join("b")).unwrap();
+        let (total, exclusive, _) = walk(&outside);
+        assert_eq!((total, exclusive), (blocks, blocks));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A link made while the walk runs raises `nlink` after the file's first
+    /// link was seen. Its blocks still count as exclusive at most once, so the
+    /// exclusive bytes never exceed the allocated ones.
+    #[cfg(unix)]
+    #[test]
+    fn du_counts_exclusive_blocks_once_when_a_link_appears_mid_walk() {
+        let dir = store::test_dir("du-link-mid-walk");
+        let (first, second) = (dir.join("first"), dir.join("second"));
+        fs::create_dir(&first).unwrap();
+        fs::create_dir(&second).unwrap();
+        fs::write(first.join("a"), vec![13u8; 256 * 1024]).unwrap();
+        let blocks = fs::symlink_metadata(first.join("a")).unwrap().blocks() * 512;
+        let (mut inodes, mut total) = (HashMap::new(), (0, 0, false));
+        // One operand, walked in two parts, with a link made in between.
+        du_walk(&first, 0, &mut inodes, &mut total);
+        assert_eq!((total.0, total.1), (blocks, blocks));
+        fs::hard_link(first.join("a"), second.join("a")).unwrap();
+        du_walk(&second, 0, &mut inodes, &mut total);
+        assert_eq!((total.0, total.1), (blocks, blocks));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Operands share one inode map: the first one to reach a file owns it,
+    /// and later ones neither count its blocks nor call them exclusive.
+    #[cfg(unix)]
+    #[test]
+    fn du_counts_a_file_linked_into_two_operands_in_the_first_only() {
+        let dir = store::test_dir("du-operands");
+        let (a, b) = (dir.join("a"), dir.join("b"));
+        fs::create_dir(&a).unwrap();
+        fs::create_dir(&b).unwrap();
+        fs::write(a.join("f"), vec![14u8; 256 * 1024]).unwrap();
+        fs::hard_link(a.join("f"), b.join("f")).unwrap();
+        let blocks = fs::symlink_metadata(a.join("f")).unwrap().blocks() * 512;
+        let mut inodes = HashMap::new();
+        let mut walk = |op: usize, root: &Path| {
+            let mut total = (0, 0, false);
+            du_walk(root, op, &mut inodes, &mut total);
+            (total.0, total.1)
+        };
+        // `a` holds one of two links: allocated there, but not exclusive.
+        assert_eq!(walk(0, &a), (blocks, 0));
+        // `b` reports nothing, rather than exclusive bytes it never allocated.
+        assert_eq!(walk(1, &b), (0, 0));
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
