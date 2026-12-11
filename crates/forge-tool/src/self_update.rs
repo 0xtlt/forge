@@ -141,12 +141,12 @@ pub fn normalize_tag(raw: &str) -> Result<Request, String> {
 
 pub fn parse_args(args: &[String]) -> Result<Options, String> {
     let mut o = Options { request: Request::Latest, check: false, force: false };
-    let mut chosen: Option<Request> = None;
-    let mut choose = |r: Request| -> Result<(), String> {
+    let mut chosen: Option<(&str, Request)> = None;
+    let mut choose = |flag: &'static str, r: Request| -> Result<(), String> {
         match &chosen {
-            Some(prev) if *prev != r => Err("--version and --nightly name different releases".into()),
+            Some((prev, req)) if *req != r => Err(format!("{prev} and {flag} name different releases")),
             _ => {
-                chosen = Some(r);
+                chosen = Some((flag, r));
                 Ok(())
             }
         }
@@ -156,15 +156,15 @@ pub fn parse_args(args: &[String]) -> Result<Options, String> {
         match a.as_str() {
             "--check" => o.check = true,
             "--force" | "-f" => o.force = true,
-            "--nightly" => choose(Request::Nightly)?,
-            "--stable" => choose(Request::Latest)?,
-            "--version" | "-V" => choose(normalize_tag(it.next().ok_or("--version needs a tag")?)?)?,
-            _ if a.starts_with("--version=") => choose(normalize_tag(&a["--version=".len()..])?)?,
+            "--nightly" => choose("--nightly", Request::Nightly)?,
+            "--stable" => choose("--stable", Request::Latest)?,
+            "--version" | "-V" => choose("--version", normalize_tag(it.next().ok_or("--version needs a tag")?)?)?,
+            _ if a.starts_with("--version=") => choose("--version", normalize_tag(&a["--version=".len()..])?)?,
             "-h" | "--help" => return Err(String::new()),
             _ => return Err(format!("unknown argument: {a}")),
         }
     }
-    o.request = chosen.unwrap_or(Request::Latest);
+    o.request = chosen.map_or(Request::Latest, |(_, r)| r);
     Ok(o)
 }
 
@@ -693,6 +693,11 @@ mod tests {
         assert!(o.check && o.force && o.request == Request::Nightly);
         assert!(parse_args(&args(&["--version"])).is_err());
         assert!(parse_args(&args(&["--nightly", "--version", "v0.1.0"])).is_err());
+        assert_eq!(parse_args(&args(&["--stable", "--nightly"])), Err("--stable and --nightly name different releases".into()));
+        assert_eq!(parse_args(&args(&["--nightly", "--stable"])), Err("--nightly and --stable name different releases".into()));
+        assert_eq!(parse_args(&args(&["--version=v0.1.0", "--stable"])), Err("--version and --stable name different releases".into()));
+        assert_eq!(parse_args(&args(&["--nightly", "--version", "v0.1.0"])), Err("--nightly and --version name different releases".into()));
+        assert_eq!(parse_args(&args(&["--stable", "--version", "latest"])).unwrap().request, Request::Latest);
         assert!(parse_args(&args(&["--bogus"])).is_err());
         assert_eq!(parse_args(&args(&["--help"])), Err(String::new()));
     }
