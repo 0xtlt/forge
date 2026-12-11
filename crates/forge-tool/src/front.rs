@@ -5662,8 +5662,10 @@ fn store_s3_cmd(args: &[String]) -> i32 {
                     1
                 }
                 Ok(probe_code @ 200..=299) => {
-                    println!("missing-key      ok (HTTP {probe_code})");
-                    0
+                    eprintln!(
+                        "forge: warning: S3 HEAD on missing key returned HTTP {probe_code} instead of 404 (the probe key exists, so cache misses cannot be told from hits)"
+                    );
+                    1
                 }
                 Ok(probe_code) => {
                     eprintln!(
