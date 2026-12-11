@@ -3564,24 +3564,84 @@ fn rustdoc_linker_flags<'a>(host: &str, args: impl Iterator<Item = &'a str>) -> 
     }
 }
 
+/// Rustdoc's arguments as it reads them: each `@path` is replaced by the
+/// lines of that file, which are not expanded again. Cargo passes a doc
+/// test's arguments that way when they would make the command line too long
+/// (32 KiB on Windows). None without an argfile, or with one Forge cannot
+/// read: rustdoc then says why.
+fn expand_rustdoc_argfiles(args: &[OsString]) -> Option<Vec<OsString>> {
+    if !args.iter().any(|arg| arg.as_encoded_bytes().starts_with(b"@")) {
+        return None;
+    }
+    let mut expanded = Vec::with_capacity(args.len());
+    for arg in args {
+        match arg.to_str().and_then(|arg| arg.strip_prefix('@')) {
+            Some(path) => expanded.extend(fs::read_to_string(path).ok()?.lines().map(OsString::from)),
+            None => expanded.push(arg.clone()),
+        }
+    }
+    Some(expanded)
+}
+
+/// Writes rustdoc's arguments to a new argfile, one a line, and returns the
+/// `@path` argument that names it. The file goes with the directory.
+fn write_rustdoc_argfile(args: &[OsString]) -> io::Result<(crate::private_tmp::PrivateDir, OsString)> {
+    let mut text = String::new();
+    for arg in args {
+        // Rustdoc reads lines, without their final `\r`.
+        let Some(line) = arg.to_str().filter(|line| !line.contains('\n') && !line.ends_with('\r')) else {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("argument `{}` is not one line", arg.to_string_lossy())));
+        };
+        text.push_str(line);
+        text.push('\n');
+    }
+    let dir = crate::private_tmp::PrivateDir::new("rustdoc-args")?;
+    dir.create_file("args")?.write_all(text.as_bytes())?;
+    let mut arg = OsString::from("@");
+    arg.push(dir.path().join("args"));
+    Ok((dir, arg))
+}
+
 pub fn run_rustdoc(rustdoc: &OsStr, mut args: Vec<OsString>) -> i32 {
     let host = std::env::var("__FORGE_HOST").unwrap_or_else(|_| HOST_TARGET.to_owned());
     let bootstrap_disabled = rustc_bootstrap_disabled();
+    // With an argfile, the options Forge reads and the backend flag it may
+    // drop are in it.
+    let mut expanded = expand_rustdoc_argfiles(&args);
+    let read = expanded.as_mut().unwrap_or(&mut args);
+    let count = read.len();
     if let Some(flag) = std::env::var_os("__FORGE_RUSTDOC_BACKEND_FLAG") {
         if bootstrap_disabled {
-            args.retain(|arg| arg != &flag);
+            read.retain(|arg| arg != &flag);
         } else {
-            crate::front::gate_doctest_backend(&mut args, &flag, &host);
+            crate::front::gate_doctest_backend(read, &flag, &host);
         }
     }
-    let extra = rustdoc_linker_flags(&host, args.iter().map(|arg| arg.to_str().unwrap_or_default()));
+    // Forge only drops arguments.
+    let edited = read.len() != count;
+    let extra = rustdoc_linker_flags(&host, read.iter().map(|arg| arg.to_str().unwrap_or_default()));
     let needs_bootstrap = !bootstrap_disabled
         && std::env::var_os("__FORGE_RUSTC_BOOTSTRAP").is_some()
-        && args.iter().any(|a| a.to_str().is_some_and(|s| s.starts_with("-Zcodegen-backend=")));
+        && read.iter().any(|a| a.to_str().is_some_and(|s| s.starts_with("-Zcodegen-backend=")));
+    // The command line stays short: Cargo's argfile goes on as it is, after
+    // the flags Forge adds, and edited arguments go in a file of their own.
+    let argfile = match expanded {
+        Some(expanded) if edited => match write_rustdoc_argfile(&expanded) {
+            Ok(argfile) => Some(argfile),
+            Err(e) => {
+                eprintln!("forge: cannot write rustdoc's arguments to a file: {e}");
+                return 1;
+            }
+        },
+        _ => None,
+    };
     let mut cmd = Command::new(rustdoc);
-    cmd.args(extra)
-        .args(args)
-        .env_remove("__FORGE_RUSTDOC")
+    cmd.args(extra);
+    match &argfile {
+        Some((_, arg)) => cmd.arg(arg),
+        None => cmd.args(args),
+    };
+    cmd.env_remove("__FORGE_RUSTDOC")
         .env_remove("__FORGE_RUSTDOC_BACKEND_FLAG")
         .env_remove("__FORGE_RUSTC_BOOTSTRAP");
     if needs_bootstrap {
@@ -11139,6 +11199,42 @@ mod tests {
             "--codegen linker_flavor=msvc",
         ] {
             assert!(flags(host, &format!("{doctest} {option}")).is_empty(), "{option}");
+        }
+    }
+
+    #[test]
+    fn rustdoc_argfiles_are_read_as_rustdoc_reads_them() {
+        let dir = crate::private_tmp::PrivateDir::new("rustdoc-argfile-test").unwrap();
+        let at = |name: &str| OsString::from(format!("@{}", dir.path().join(name).display()));
+        let os = |args: &[&str]| args.iter().map(OsString::from).collect::<Vec<_>>();
+        // As Cargo writes it: one argument a line, here with Windows line
+        // ends, an empty argument, and a line that is not expanded again.
+        fs::write(dir.path().join("cargo"), "--test\r\nsrc/lib.rs\n--target\nx86_64-pc-windows-msvc\n\n@nested\n").unwrap();
+        fs::write(dir.path().join("more"), "--cfg\ndocsrs").unwrap();
+        let cargo = ["--test", "src/lib.rs", "--target", "x86_64-pc-windows-msvc", "", "@nested"];
+        assert_eq!(expand_rustdoc_argfiles(&[at("cargo")]), Some(os(&cargo)));
+        // Each one, in place, among other arguments.
+        let mixed = [os(&["-Zunstable-options"]), vec![at("more")], os(&["--edition=2021"]), vec![at("cargo")]].concat();
+        let expanded = [&["-Zunstable-options", "--cfg", "docsrs", "--edition=2021"][..], &cargo].concat();
+        assert_eq!(expand_rustdoc_argfiles(&mixed), Some(os(&expanded)));
+        // No argfile, or one rustdoc will report.
+        assert_eq!(expand_rustdoc_argfiles(&os(&["--test", "src/lib.rs"])), None);
+        assert_eq!(expand_rustdoc_argfiles(&[at("missing")]), None);
+        // The options Forge reads are in the file.
+        let args = expand_rustdoc_argfiles(&[at("cargo")]).unwrap();
+        let host = "aarch64-apple-darwin";
+        assert_eq!(rustdoc_linker_flags(host, args.iter().map(|arg| arg.to_str().unwrap())), ["-Clinker=rust-lld"]);
+
+        // A file Forge writes reads back the same.
+        let (written, arg) = write_rustdoc_argfile(&args).unwrap();
+        assert!(arg.to_str().unwrap().starts_with('@'));
+        assert_eq!(expand_rustdoc_argfiles(std::slice::from_ref(&arg)), Some(args));
+        let path = written.path().to_path_buf();
+        drop(written);
+        assert!(!path.exists());
+        // What a line cannot hold is refused, not changed.
+        for arg in ["two\nlines", "carriage return\r"] {
+            assert_eq!(write_rustdoc_argfile(&os(&[arg])).unwrap_err().kind(), io::ErrorKind::InvalidInput, "{arg:?}");
         }
     }
 
