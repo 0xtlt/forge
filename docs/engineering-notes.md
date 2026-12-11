@@ -2276,16 +2276,20 @@ inside function bodies, `zmm` kept at ABI boundaries, the same program
 output (`tests/run_x86_avx512_p1.sh` compares LLVM, Forge and Forge with the
 switch on a host with AVX-512).
 
-Runtime feature detection exposes AVX512F, AVX512VL, AVX512BW, AVX512DQ,
-AVX512IFMA and F16C by default, together or not at all, and only where the
-OS saves the opmask and `zmm` state: `codegen_cpuid` keeps their CPUID bits
-when `cpuid(1).ecx` has OSXSAVE and `xgetbv(0) & 0xE6 == 0xE6` (`xgetbv`
-runs only behind the OSXSAVE test). The prebuilt `std_detect` applies the
-same `XCR0` test to the AVX-512 features but reports `f16c` from its CPUID
-bit alone, with no `XCR0` test; that is safe, because Forge lowers F16C (the
-masked AVX-512 forms included) with `VEX` instructions or in software, never
-with `EVEX`. AVX-512 CD, VBMI, VBMI2, VNNI, BITALG, VPOPCNTDQ, BF16, FP16
-and VP2INTERSECT, VAES and GFNI stay masked; with AVX512CD masked,
+Runtime feature detection exposes AVX512F, AVX512VL, AVX512BW, AVX512DQ and
+AVX512IFMA by default, together or not at all, and only where the OS saves
+the opmask and `zmm` state: `codegen_cpuid` keeps their CPUID bits when
+`cpuid(1).ecx` has OSXSAVE and `xgetbv(0) & 0xE6 == 0xE6` (`xgetbv` runs
+only behind the OSXSAVE test). The prebuilt `std_detect` applies the same
+`XCR0` test to them. F16C follows AVX instead, with no `XCR0` test, as
+`std_detect` reports it from its CPUID bit alone, so that the raw bit and
+`is_x86_feature_detected!("f16c")` agree whatever the OS saves; Forge lowers
+F16C with `VEX` instructions or in software, never with `EVEX`. The
+extensions CMPXCHG16B, MOVBE, RDRAND, RDSEED, ADX, ERMSB, GFNI, VAES and
+AVX-VNNI are exposed too (#1158; see
+[x86-64 CPU features](x86-64-cpu-features.md)). AVX-512 CD, VBMI, VBMI2,
+VNNI, BITALG, VPOPCNTDQ, BF16, FP16 and VP2INTERSECT stay masked; with
+AVX512CD masked,
 `x86-64-v4` code is not selected at run time for now. Every `llvm.x86.*`
 intrinsic of the exposed features is lowered natively, by an exact model,
 or rejected at compile time; none falls back to `abort()`. An unhandled
@@ -2301,7 +2305,8 @@ clears never touching memory (`tests/run_x86_avx512_common.sh`). The
 14-bit estimates `vrcp14p{s,d}` and `vrsqrt14p{s,d}` are always the
 instruction, `FORGE_NO_V512=1` included: their results are the CPU's own
 (Zen 4's depend on every mantissa bit), so no model could match them.
-`FORGE_X86_EXPOSE=avx,avx2,fma` masks the AVX-512 group again for one build.
+`FORGE_X86_EXPOSE=avx,avx2,fma,ext` masks the AVX-512 group again for one
+build (`avx,avx2,fma,avx512` masks the extensions instead).
 `FORGE_NO_V512=1` keeps it exposed but removes Forge's own `zmm` and `EVEX`
 code with the same program output, which tells a wrong instruction from a
 wrong dispatch path when triaging.

@@ -112,6 +112,7 @@ User-facing variables (`FORGE_HOME`, `FORGE_STORE`, `FORGE_POWER`, `FORGE_THREAD
 | `FORGE_WASM_SIMD=1` / `0` | wasm32: `simd128` on / off whatever `-Ctarget-feature` says (`cfg` and vectorizers alike); off also turns `relaxed-simd` off |
 | `FORGE_NO_VECTOR_SIMD=1` | Emulate portable SIMD / NEON intrinsics lane by lane |
 | `FORGE_NO_WIDE_SIMD=1` | Emulate vectors wider than 128 bits lane by lane |
+| `FORGE_X86_EXPOSE=<groups>` | x86-64: expose only these groups of CPU features to run-time detection (`avx`, `avx2`, `fma`, `avx512`, `ext`, or `none`); unset exposes all of them. See [x86-64 CPU features](x86-64-cpu-features.md) |
 | `FORGE_NO_V256=1` / `FORGE_NO_V512=1` | x86-64: no `v256` / `v512` instructions inside function bodies (128-bit, resp. 128/256-bit, lowering instead); the `ymm` / `zmm` ABI is kept |
 | `FORGE_NO_CRATE_OPT=1` | Optimize each CGU alone |
 | `FORGE_NO_TAIL_CALLS=1` | No tail calls |

@@ -89,11 +89,14 @@ only asks rustc's `FnAbi` how values are passed and maps it onto IR signatures.
   half of a `v128`. Otherwise, lane-wise operations on 32-byte and larger
   SIMD types run as one `v128` operation per 16-byte chunk, and the rest is
   emulated lane by lane.
-* x86-64 run-time feature detection reports AVX512F, VL, BW, DQ and IFMA,
-  with F16C, by default (#1148): together, and only where the OS saves the
-  `zmm` and opmask state (`cpuid` OSXSAVE, then `XCR0 & 0xE6 == 0xE6`). The
-  other AVX-512 extensions, VAES and GFNI stay masked.
-  `FORGE_X86_EXPOSE=avx,avx2,fma` masks the AVX-512 group again for one
-  build.
+* x86-64 run-time feature detection reports AVX512F, VL, BW, DQ and IFMA
+  by default (#1148): together, and only where the OS saves the `zmm` and
+  opmask state (`cpuid` OSXSAVE, then `XCR0 & 0xE6 == 0xE6`). It also
+  reports F16C with AVX, and CMPXCHG16B, MOVBE, RDRAND, RDSEED, ADX, ERMSB,
+  GFNI, VAES and AVX-VNNI (#1158), whose every intrinsic Forge lowers. The
+  other AVX-512 extensions stay masked. `FORGE_X86_EXPOSE=avx,avx2,fma,ext`
+  masks the AVX-512 group again for one build, and
+  `FORGE_X86_EXPOSE=avx,avx2,fma,avx512` the extensions
+  ([x86-64 CPU features](docs/x86-64-cpu-features.md)).
 * Scalar f128 arithmetic and casts are available on Windows x64 GNU.
   Debug information is target-dependent (see README). LTO is Forge's own whole-program mode (`forge`'s default for the executables of a release profile, `FORGE_LTO=1` elsewhere; the libraries hand over their bodies after inlining and the early pipeline): see `crates/rustc_codegen_forge/src/lto.rs`. Under `forge`, a library whose object no link will load stops after writing that module (a stub object; the crates that link it without the whole-program step compile the module: "libraries without native code" in the same file).

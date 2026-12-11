@@ -1,8 +1,8 @@
 // End-to-end runtime-detection and execution test for x86-64 SIMD Phase 1B +
 // Phase 2E unmasking: verifies `is_x86_feature_detected!`, CPUID, and native
 // `xgetbv` for SSE3, PCLMULQDQ, SSSE3, SSE4.1, SSE4.2, BMI1, BMI2, AVX, AVX2,
-// and FMA (while keeping F16C and AVX-512*/VAES/GFNI/SHA-512/SM3/SM4
-// masked under Forge), and exercises real intrinsics across all Phase 1
+// and FMA (while keeping the AVX-512 extensions beyond the default group,
+// SHA-512, SM3 and SM4 masked under Forge), and exercises real intrinsics across all Phase 1
 // features plus SHA-NI combined with SSSE3/SSE4.1.
 
 #[cfg(target_arch = "x86_64")]
@@ -498,24 +498,26 @@ mod x86 {
                 assert_eq!(has_bmi1, (l7_0.ebx & (1 << 3)) != 0, "bmi1 should stay enabled with avx");
                 assert_eq!(has_bmi2, (l7_0.ebx & (1 << 8)) != 0, "bmi2 should stay enabled with avx");
             }
-            // AVX-512 F and F16C are exposed by default, only where the OS
-            // saves the opmask and ZMM state (OSXSAVE, XCR0 & 0xE6 == 0xE6).
+            // AVX-512 F is exposed by default, only where the OS saves the
+            // opmask and ZMM state (OSXSAVE, XCR0 & 0xE6 == 0xE6); F16C,
+            // GFNI and VAES whatever it saves, as `std_detect` reports them.
             let has_avx512f = is_x86_feature_detected!("avx512f");
             let cpuid_avx512f = (l7_0.ebx & (1 << 16)) != 0 && (l1.ecx & (1 << 29)) != 0;
             assert!(!cpuid_avx512f || (osxsave && (xcr0 & 0xE6) == 0xE6), "AVX-512 without the OS state");
             assert_eq!(has_avx512f, cpuid_avx512f && expect_fma, "avx512f std_detect vs cpuid");
-            assert!(is_x86_feature_detected!("f16c") || (l1.ecx & (1 << 29)) == 0, "f16c std_detect vs cpuid");
+            assert_eq!(is_x86_feature_detected!("f16c"), (l1.ecx & (1 << 29)) != 0, "f16c std_detect vs cpuid");
             assert!(!is_x86_feature_detected!("avx512cd"), "avx512cd must remain masked");
             assert!(!is_x86_feature_detected!("avx512vbmi"), "avx512vbmi must remain masked");
-            assert!(!is_x86_feature_detected!("vaes"), "vaes must remain masked");
-            // VPCLMULQDQ is the one bit of leaf 7 `ecx` Forge exposes.
+            assert_eq!(is_x86_feature_detected!("vaes"), (l7_0.ecx & (1 << 9)) != 0, "vaes std_detect vs cpuid");
+            // GFNI, VAES and VPCLMULQDQ are the bits of leaf 7 `ecx` Forge
+            // exposes.
             assert_eq!(
                 is_x86_feature_detected!("vpclmulqdq"),
                 (l7_0.ecx & (1 << 10)) != 0,
                 "vpclmulqdq std_detect vs cpuid"
             );
-            assert_eq!(l7_0.ecx & !(1 << 10), 0, "leaf 7 ecx exposes more than VPCLMULQDQ");
-            assert!(!is_x86_feature_detected!("gfni"), "gfni must remain masked");
+            assert_eq!(l7_0.ecx & !0x700, 0, "leaf 7 ecx exposes more than GFNI, VAES and VPCLMULQDQ");
+            assert_eq!(is_x86_feature_detected!("gfni"), (l7_0.ecx & (1 << 8)) != 0, "gfni std_detect vs cpuid");
             assert!(!is_x86_feature_detected!("sha512"), "sha512 must remain masked");
             assert!(!is_x86_feature_detected!("sm3"), "sm3 must remain masked");
             assert!(!is_x86_feature_detected!("sm4"), "sm4 must remain masked");

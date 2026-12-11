@@ -1908,4 +1908,6 @@ mod naked_tests {
 
 #[path = "asm_x86.rs"]
 mod x86;
-pub(crate) use x86::{codegen as codegen_x86, f16_convert as x86_f16_convert, win64_compare_exchange_128};
+pub(crate) use x86::{
+    codegen as codegen_x86, f16_convert as x86_f16_convert, sysv_compare_exchange_128, win64_compare_exchange_128,
+};
