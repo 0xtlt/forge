@@ -24,7 +24,7 @@ callees never pay for it). `optimize_function` runs both phases.
 | level | inlining | early phase | late phase |
 |---|---|---|---|
 | O0 | none (identity) | – | – |
-| O1 | `alwaysinline`; threshold 16 (28 for leaf callees), 55 (95 for leaf and single-call `#[inline]` helpers), 250 for single-call-site local callees, +25% in loops, +4 per constant argument | `ro_args cfg_simplify sroa instcombine cse memcpyopt dse dce tre cfg_simplify compact` | `ro_args licm instcombine cse memcpyopt dse ifconv dce cfg_simplify loop_idiom rotate promote dce slice_cmp small_copy chain_resumes layout compact` |
+| O1 | `alwaysinline`; threshold 16 (28 for leaf callees), 55 (95 for leaf and single-call `#[inline]` helpers), 250 for single-call-site local callees, +25% in loops, +4 per constant argument | `ro_args cfg_simplify sroa instcombine cse memcpyopt dse dce tre cfg_simplify compact` | `ro_args licm instcombine loop_loads cse memcpyopt dse ifconv eqprop jump_thread dce cfg_simplify loop_idiom rotate promote dce cfg_simplify slice_cmp small_copy fsched chain_resumes layout compact` (`fsched` only reorders blocks at O1: no sinking) |
 | O2 | threshold 45 (×2 `inlinehint`, ≥1000 for single-call-site local, +50% in loops, +4 per constant argument) | `ro_args cfg_simplify loop_fill sroa instcombine cse memcpyopt dse heap2stack eqprop dce deadloop peel tagphi tagsplit heapfwd jump_thread cfg_simplify rewalk instcombine cse dce tre cfg_simplify compact` | `ro_args licm coiv modiv instcombine loop_loads cse memcpyopt dse heap2stack heapfwd jump_thread loop_unswitch ifconv dce cfg_simplify loop_idiom loop_vectorize slp instcombine dce jump_thread branch_dup rotate promote hoist bump sink dce chain_resumes cfg_simplify heap2stack slice_cmp small_copy reassoc fsched append_copy field_cursor pgo_switch_peel switch_branches merge_ends merge_tails tail_dup layout compact` |
 | O2, size (`-Copt-level=s` / `z`) | as O2, threshold 20 / 6 (`InlinePolicy::Size` / `MinSize`) | as O2 without `peel tagsplit branch_dup slice_cmp small_copy` | as O2 without `peel tagsplit loop_unswitch branch_dup slice_cmp small_copy tail_dup` (the vectorizers too on wasm32) |
 | O3 | as O2, threshold 110 | as O2 | `ro_args licm coiv modiv unroll cfg_simplify sroa instcombine cse memcpyopt dse heap2stack heapfwd jump_thread loop_unswitch ifconv dce cfg_simplify loop_idiom loop_vectorize runroll sroa instcombine loop_loads cse memcpyopt dse heapfwd slp dce slp_pairs jump_thread branch_dup rotate promote hoist bump sink dce chain_resumes cfg_simplify heap2stack slice_cmp small_copy reassoc fsched append_copy field_cursor pgo_switch_peel switch_branches merge_ends merge_tails tail_dup layout compact` |
@@ -224,7 +224,7 @@ the ones whose vtable is known only through something else.
   becomes that word (two vtables of types sharing a method); a
   `call_indirect` with one possible callee of the same signature becomes a
   `call`. The call keeps its arguments, its `invoke` edges and its place.
-* Across calls (`ipcp`, at O2 and O3): a pointer parameter of a `local`
+* Across calls (`ipcp`, at O1, O2 and O3): a pointer parameter of a `local`
   function whose address is not taken, given the same symbol address by
   every caller (directly or through a caller's own such parameter), and a
   pointer result of a `local` or `hidden` function that is the same symbol
