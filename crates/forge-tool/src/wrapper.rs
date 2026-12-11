@@ -8178,6 +8178,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     const UNSUPPORTED: &str = r#"{"$message_type":"diagnostic","message":"forge failed to compile foo.abc-cgu.0: unsupported","code":null,"level":"error"}"#;
 
     #[cfg(unix)]
