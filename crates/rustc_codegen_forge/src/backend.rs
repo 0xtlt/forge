@@ -63,6 +63,7 @@ mod stub {
         pub tls: TlsOptions,
         pub static_reloc: bool,
         pub no_unique_section_names: bool,
+        pub fold_identical: bool,
         pub pgo: PgoMode,
     }
 

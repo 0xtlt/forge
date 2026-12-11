@@ -57,7 +57,9 @@ see `crates/forge-opt/README.md`),
 caller hands a private stack slot is no longer made `noalias` and
 dereferenceable, see `crates/forge-opt/src/argfacts.rs`),
 `FORGE_NO_ICF=1` (no folding of identical functions and constants in the
-object writer), `FORGE_NO_PARAM_MERGE=1` (local functions that differ only
+object writer, as with `-Z merge-functions=disabled`; unlike that option it
+also stops the merging of duplicate function bodies in the IR, see
+`crates/forge-opt/src/merge_funcs.rs`), `FORGE_NO_PARAM_MERGE=1` (local functions that differ only
 in a few constants, symbol addresses or callees no longer share one body
 taking them as arguments, see `merge_parameterized` and
 `merge_shared_callees_with_uses` in
