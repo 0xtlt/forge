@@ -320,7 +320,10 @@ fn elf(data: &[u8]) -> Result<Binary, String> {
             };
             let ty = info & 0xf;
             // Functions, objects and TLS objects defined in a section.
-            if !matches!(ty, 1 | 2 | 6) || shndx == 0 || shndx >= 0xff00 {
+            // STT_GNU_IFUNC (10, the first OS-specific type, STT_LOOS) is a
+            // function too: glibc's indirect functions (`memcpy`, `strlen`,
+            // ...) are IFUNCs.
+            if !matches!(ty, 1 | 2 | 6 | 10) || shndx == 0 || shndx >= 0xff00 {
                 continue;
             }
             let Some(&sec) = map.get(shndx as usize).filter(|&&s| s != usize::MAX) else { continue };
