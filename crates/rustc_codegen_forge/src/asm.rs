@@ -1150,6 +1150,148 @@ fn zero(fx: &mut FunctionCx<'_, '_, '_>, ty: Type) -> Value {
     }
 }
 
+// ================================================== aarch64 target features
+//
+// LLVM assembles an `asm!` block with the target features of its function
+// (`#[target_feature(enable = "i8mm")]`, `-Ctarget-feature`), and module
+// assembly with those of the crate. The system assembler starts from its
+// default (Apple's clang: an M1; GNU `as` and LLVM elsewhere: armv8-a) and
+// knows only what the text enables. Text that may use more gets an
+// `.arch_extension` per feature first (#1198).
+//
+// Directives only add features: a later block of the same file may be
+// assembled with more than its function enables, never with less. Turning
+// them off again (`.arch_extension no...`) would take away what the
+// assembler's default has and rustc's baseline does not name (`dotprod` on
+// macOS), and LLVM's assembler turns off with a feature every feature that
+// implies it.
+
+/// The `.arch_extension` names of rustc's aarch64 target features, for the
+/// features whose name both LLVM's assembler (Apple's clang too) and GNU
+/// `as` take: an extension the assembler does not know fails the whole
+/// file, even when no instruction needs it. Not here: `fcma`, `flagm2`,
+/// `frintts`, `jsconv`, `rcpc2`, `wfxt` (GNU `as` names only), `dpb`,
+/// `dpb2`, `sme-fa64` (LLVM names only), and the features with no extension
+/// of their own (`bti`, `dit`, `lse2`, `pauth-lr`, `v8.2a`, ...).
+///
+/// Before binutils 2.41, GNU `as` also wants an architecture version for
+/// some of them (armv8.2-a for `dotprod`, `i8mm`, `sha3`; armv8.5-a for
+/// `memtag`), and fails these instructions after `.arch_extension` alone,
+/// as it does after GCC's own `.arch armv8-a+i8mm`.
+const AARCH64_ARCH_EXTENSIONS: &[(&str, &str)] = &[
+    ("aes", "aes"),
+    ("bf16", "bf16"),
+    ("crc", "crc"),
+    ("cssc", "cssc"),
+    ("dotprod", "dotprod"),
+    ("f32mm", "f32mm"),
+    ("f64mm", "f64mm"),
+    ("faminmax", "faminmax"),
+    ("fhm", "fp16fml"),
+    ("flagm", "flagm"),
+    ("fp16", "fp16"),
+    ("fp8", "fp8"),
+    ("fp8dot2", "fp8dot2"),
+    ("fp8dot4", "fp8dot4"),
+    ("fp8fma", "fp8fma"),
+    ("hbc", "hbc"),
+    ("i8mm", "i8mm"),
+    ("lor", "lor"),
+    ("lse", "lse"),
+    ("lse128", "lse128"),
+    ("lut", "lut"),
+    ("mops", "mops"),
+    ("mte", "memtag"),
+    ("neon", "simd"),
+    ("paca", "pauth"),
+    ("pacg", "pauth"),
+    ("pan", "pan"),
+    ("rand", "rng"),
+    ("ras", "ras"),
+    ("rcpc", "rcpc"),
+    ("rcpc3", "rcpc3"),
+    ("rdm", "rdm"),
+    ("sb", "sb"),
+    ("sha2", "sha2"),
+    ("sha3", "sha3"),
+    ("sm4", "sm4"),
+    ("sme", "sme"),
+    ("sme-b16b16", "sme-b16b16"),
+    ("sme-f16f16", "sme-f16f16"),
+    ("sme-f64f64", "sme-f64f64"),
+    ("sme-f8f16", "sme-f8f16"),
+    ("sme-f8f32", "sme-f8f32"),
+    ("sme-i16i64", "sme-i16i64"),
+    ("sme-lutv2", "sme-lutv2"),
+    ("sme2", "sme2"),
+    ("sme2p1", "sme2p1"),
+    ("spe", "profile"),
+    ("ssbs", "ssbs"),
+    ("ssve-fp8dot2", "ssve-fp8dot2"),
+    ("ssve-fp8dot4", "ssve-fp8dot4"),
+    ("ssve-fp8fma", "ssve-fp8fma"),
+    ("sve", "sve"),
+    ("sve-b16b16", "sve-b16b16"),
+    ("sve2", "sve2"),
+    ("sve2-aes", "sve2-aes"),
+    ("sve2-bitperm", "sve2-bitperm"),
+    ("sve2-sha3", "sve2-sha3"),
+    ("sve2-sm4", "sve2-sm4"),
+    ("sve2p1", "sve2p1"),
+    ("tme", "tme"),
+];
+
+/// `.arch_extension` lines for the rustc features in `features` that are not
+/// in `baseline` and have an extension: each extension once, in order.
+fn arch_extension_lines<'a>(features: impl IntoIterator<Item = &'a str>, baseline: &[&str]) -> String {
+    let mut seen: Vec<&str> = Vec::new();
+    let mut lines = String::new();
+    for feature in features {
+        if baseline.contains(&feature) {
+            continue;
+        }
+        let Some(&(_, ext)) = AARCH64_ARCH_EXTENSIONS.iter().find(|(f, _)| *f == feature) else { continue };
+        if !seen.contains(&ext) {
+            seen.push(ext);
+            lines.push_str("\t.arch_extension ");
+            lines.push_str(ext);
+            lines.push('\n');
+        }
+    }
+    lines
+}
+
+/// The features `-Ctarget-feature` turns on, in order: a later `-x` turns
+/// an earlier `+x` off.
+fn cli_enabled_features(flags: &str) -> Vec<&str> {
+    let mut on: Vec<&str> = Vec::new();
+    for flag in flags.split(',').map(str::trim) {
+        if let Some(name) = flag.strip_prefix('+') {
+            if !on.contains(&name) {
+                on.push(name);
+            }
+        } else if let Some(name) = flag.strip_prefix('-') {
+            on.retain(|f| *f != name);
+        }
+    }
+    on
+}
+
+/// The `.arch_extension` lines that text assembled for `def_id` (or, with
+/// `None`, for the crate) needs on aarch64: its `#[target_feature]`s and
+/// `-Ctarget-feature`, less the session's own features, which the
+/// assembler's default has. Empty on other targets.
+pub(crate) fn aarch64_feature_directives(tcx: rustc_middle::ty::TyCtxt<'_>, def_id: Option<rustc_hir::def_id::DefId>) -> String {
+    if tcx.sess.target.arch != rustc_target::spec::Arch::AArch64 {
+        return String::new();
+    }
+    let baseline: Vec<&str> =
+        tcx.asm_target_features(rustc_hir::def_id::CRATE_DEF_ID.to_def_id()).iter().map(|f| f.as_str()).collect();
+    let function = def_id.map(|d| tcx.asm_target_features(d));
+    let features = function.into_iter().flatten().map(|f| f.as_str()).chain(cli_enabled_features(&tcx.sess.opts.cg.target_feature));
+    arch_extension_lines(features, &baseline)
+}
+
 // ===================================================== out-of-line assembly
 //
 // Templates the instruction-by-instruction path cannot take (labels and
@@ -1167,6 +1309,9 @@ fn zero(fx: &mut FunctionCx<'_, '_, '_>, ty: Type) -> Value {
 //     <template>
 //     <store the outputs to the buffer, through x0, with x30 as scratch>
 //     <restore>; mov sp, x29; ldp x29, x30, [sp], #F; ret
+//
+// The wrapper starts with the `.arch_extension`s of its function's target
+// features (see `aarch64_feature_directives`).
 //
 // Explicit registers are honored as written; `reg`/`vreg` operands get
 // registers no explicit operand names (each its own). Wrappers are named by
@@ -1320,7 +1465,9 @@ pub(crate) fn codegen_out_of_line<'tcx>(
     // Past the saved registers: which label the code jumped to.
     let selector = 32 + 8 * (saved_g.len() + saved_v.len());
     let frame = (selector + if labels > 0 { 8 } else { 0 } + 15) & !15;
-    let mut w = String::new();
+    // The function's target features first: they are part of the text the
+    // name hashes, so a block assembled with other features is another wrapper.
+    let mut w = aarch64_feature_directives(fx.tcx, Some(fx.instance.def_id()));
     let saves: Vec<String> = saved_g.iter().map(|n| format!("x{n}")).chain(saved_v.iter().map(|n| format!("d{n}"))).collect();
     let seh_save = |r: &str| if r.starts_with('d') { ".seh_save_freg" } else { ".seh_save_reg" };
     if coff {
@@ -1501,7 +1648,8 @@ pub(crate) fn codegen_global_asm<'tcx>(mcx: &mut crate::base::ModuleCx<'tcx>, it
     let rustc_hir::ItemKind::GlobalAsm { asm, .. } = item.kind else { unreachable!() };
     let darwin = tcx.sess.target.is_like_darwin;
     let x86_64 = tcx.sess.target.arch == rustc_target::spec::Arch::X86_64;
-    let mut text = String::new();
+    // `-Ctarget-feature` (#1198).
+    let mut text = aarch64_feature_directives(tcx, None);
     if x86_64 {
         text.push_str("\t.text\n");
         if !asm.options.contains(rustc_ast::InlineAsmOptions::ATT_SYNTAX) {
@@ -1615,7 +1763,8 @@ pub(crate) fn codegen_naked_fn<'tcx>(
         weak,
         win64,
     );
-    let mut text = String::new();
+    // The function's target features, as LLVM gives them to its naked body (#1198).
+    let mut text = aarch64_feature_directives(tcx, Some(instance.def_id()));
     if darwin {
         let _ = writeln!(text, "{section_dir}\n\t.globl {sym}");
         if hidden {
@@ -1739,6 +1888,11 @@ pub(crate) mod label_tests {
     /// `text` assembled by clang for `triple`; `None` on a host whose clang
     /// is missing or lacks the target.
     pub(crate) fn clang(triple: &str, text: &str) -> Option<Vec<u8>> {
+        clang_result(triple, text).map(|r| r.unwrap_or_else(|stderr| panic!("clang rejects this for {triple}:\n{text}\n{stderr}")))
+    }
+
+    /// Like [`clang`], with clang's errors when it rejects `text`.
+    pub(crate) fn clang_result(triple: &str, text: &str) -> Option<Result<Vec<u8>, String>> {
         use std::process::Command;
         if !Command::new("clang").arg("--version").output().is_ok_and(|o| o.status.success()) {
             return None;
@@ -1751,8 +1905,7 @@ pub(crate) mod label_tests {
         if !out.status.success() && (stderr.contains("unable to create target") || stderr.contains("No available targets")) {
             return None;
         }
-        assert!(out.status.success(), "clang rejects this for {triple}:\n{text}\n{stderr}");
-        Some(std::fs::read(&obj).unwrap())
+        Some(if out.status.success() { Ok(std::fs::read(&obj).unwrap()) } else { Err(stderr.into_owned()) })
     }
 
     /// The assembler resolved every branch to an exit label and kept the
@@ -1825,6 +1978,88 @@ pub(crate) mod label_tests {
             let mut expected = names.map(|n| crate::asm_symbol_name(n, darwin));
             expected.sort_unstable();
             assert_eq!(undefined, expected, "{triple}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod feature_tests {
+    use super::label_tests::clang_result;
+    use super::{AARCH64_ARCH_EXTENSIONS, arch_extension_lines, cli_enabled_features};
+
+    #[test]
+    fn features_beyond_the_baseline_get_an_arch_extension() {
+        // rten-gemm's int8 kernels (#1198).
+        assert_eq!(arch_extension_lines(["i8mm"], &[]), "\t.arch_extension i8mm\n");
+        // The assemblers' names, each once, none for the session's features.
+        assert_eq!(
+            arch_extension_lines(["neon", "fp16", "fhm", "paca", "pacg", "rand", "mte", "spe", "dotprod"], &["neon", "fp-armv8", "fp16"]),
+            "\t.arch_extension fp16fml\n\t.arch_extension pauth\n\t.arch_extension rng\n\t.arch_extension memtag\n\t.arch_extension profile\n\t.arch_extension dotprod\n"
+        );
+        // No name both assemblers take, or no extension at all.
+        assert_eq!(arch_extension_lines(["fcma", "jsconv", "frintts", "rcpc2", "dpb", "bti", "v8.2a", "outline-atomics"], &[]), "");
+        for (feature, ext) in AARCH64_ARCH_EXTENSIONS {
+            assert!(!ext.is_empty() && !ext.starts_with("no"), "{feature}: {ext}");
+        }
+    }
+
+    #[test]
+    fn the_last_target_feature_flag_wins() {
+        assert_eq!(cli_enabled_features("+i8mm, +sve2,-i8mm,+bf16,+bf16"), ["sve2", "bf16"]);
+        assert_eq!(cli_enabled_features("-neon,+lse"), ["lse"]);
+        assert!(cli_enabled_features("").is_empty());
+    }
+
+    /// An instruction of each stable feature in the table.
+    const PROBES: &[(&str, &str)] = &[
+        ("aes", "aese v0.16b, v1.16b"),
+        ("bf16", "bfdot v0.4s, v1.8h, v2.8h"),
+        ("crc", "crc32cx w0, w1, x2"),
+        ("dotprod", "udot v0.4s, v1.16b, v2.16b"),
+        ("f32mm", "fmmla z0.s, z1.s, z2.s"),
+        ("f64mm", "fmmla z0.d, z1.d, z2.d"),
+        ("fhm", "fmlal v0.4s, v1.4h, v2.4h"),
+        ("flagm", "cfinv"),
+        ("fp16", "fadd v0.8h, v1.8h, v2.8h"),
+        ("i8mm", "ummla v16.4s, v17.16b, v18.16b"),
+        ("lor", "ldlarb w0, [x1]"),
+        ("lse", "ldadd x0, x1, [x2]"),
+        ("mte", "irg x0, x1"),
+        ("paca", "pacia x0, x1"),
+        ("pacg", "pacga x0, x1, x2"),
+        ("pan", "msr PAN, #1"),
+        ("rand", "mrs x0, RNDR"),
+        ("ras", "esb"),
+        ("rcpc", "ldapr x0, [x1]"),
+        ("rdm", "sqrdmlah v0.4s, v1.4s, v2.4s"),
+        ("sb", "sb"),
+        ("sha2", "sha256h q0, q1, v2.4s"),
+        ("sha3", "eor3 v0.16b, v1.16b, v2.16b, v3.16b"),
+        ("sm4", "sm4e v0.4s, v1.4s"),
+        ("spe", "psb csync"),
+        ("ssbs", "msr SSBS, #1"),
+        ("sve", "add z0.s, z1.s, z2.s"),
+        ("sve2", "sqdmlalb z0.s, z1.h, z2.h"),
+        ("sve2-aes", "aese z0.b, z0.b, z1.b"),
+        ("sve2-bitperm", "bdep z0.s, z1.s, z2.s"),
+        ("sve2-sha3", "rax1 z0.d, z1.d, z2.d"),
+        ("sve2-sm4", "sm4e z0.s, z0.s, z1.s"),
+        ("tme", "tstart x0"),
+    ];
+
+    #[test]
+    fn arch_extensions_enable_their_instructions() {
+        for triple in ["aarch64-apple-darwin", "aarch64-unknown-linux-gnu"] {
+            // Not even Apple's default (an M1) has i8mm.
+            let ummla = "\t.text\n\tummla v16.4s, v17.16b, v18.16b\n";
+            let Some(without) = clang_result(triple, ummla) else { return };
+            assert!(without.is_err_and(|e| e.contains("i8mm")), "{triple}: ummla assembled without i8mm");
+            for (feature, instruction) in PROBES {
+                let text = format!("\t.text\n{}\t{instruction}\n", arch_extension_lines([*feature], &[]));
+                if let Some(Err(e)) = clang_result(triple, &text) {
+                    panic!("{triple}: {feature}:\n{text}{e}");
+                }
+            }
         }
     }
 }

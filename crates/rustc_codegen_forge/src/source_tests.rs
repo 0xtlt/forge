@@ -154,3 +154,82 @@ pub mod after {
     assert!(dir.join("libclashing.rlib").is_file());
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// GNU `as` before 2.41 also wants an architecture version for some
+/// extensions (`dotprod`, `i8mm`, `sha3`, ...): `.arch_extension` is not enough.
+fn gnu_as_before_2_41() -> bool {
+    let Ok(out) = Command::new("as").arg("--version").output() else { return false };
+    let text = String::from_utf8_lossy(&out.stdout);
+    let Some(line) = text.lines().next().filter(|l| l.starts_with("GNU assembler")) else { return false };
+    // "GNU assembler (GNU Binutils for Ubuntu) 2.42", "GNU assembler version 2.30-123.el8"
+    let number = |part: &str| part.chars().take_while(char::is_ascii_digit).collect::<String>().parse::<u32>().ok();
+    let mut parts = line.split_whitespace().last().unwrap_or("").split('.').map(number);
+    matches!((parts.next().flatten(), parts.next().flatten()), (Some(2), Some(minor)) if minor < 41)
+}
+
+/// `asm!` blocks in functions whose target features the assembler's default
+/// lacks (`tests/rust/aarch64_feature_asm.rs`, with rten-gemm's `ummla`)
+/// assemble and print what LLVM's build prints; naked functions get their
+/// features too, and `-Ctarget-feature` reaches `global_asm!` and every
+/// function (#1198).
+#[test]
+fn aarch64_asm_is_assembled_with_its_target_features() {
+    if !cfg!(target_arch = "aarch64") {
+        eprintln!("skipped: not an aarch64 host");
+        return;
+    }
+    let Some(plugin) = plugin() else { return };
+    if cfg!(target_os = "linux") && gnu_as_before_2_41() {
+        eprintln!("skipped: GNU as before 2.41");
+        return;
+    }
+    let dir = scratch("aarch64-feature-asm");
+    let compile = |forge: bool, args: &[&str]| {
+        let mut cmd = rustc();
+        if forge {
+            cmd.arg(format!("-Zcodegen-backend={}", plugin.display()));
+        }
+        let out = cmd.arg("--edition=2021").args(args).output().unwrap();
+        assert!(out.status.success(), "forge: {forge}, {args:?}:\n{}", String::from_utf8_lossy(&out.stderr));
+    };
+    let src = workspace_root().join("tests/rust/aarch64_feature_asm.rs");
+    for opt in ["0", "2"] {
+        let run = |forge: bool| {
+            let exe = dir.join(format!("{}-{opt}", if forge { "forge" } else { "llvm" }));
+            compile(forge, &[&format!("-Copt-level={opt}"), src.to_str().unwrap(), "-o", exe.to_str().unwrap()]);
+            let out = Command::new(&exe).output().unwrap();
+            assert!(out.status.success(), "{}: {}", exe.display(), String::from_utf8_lossy(&out.stderr));
+            String::from_utf8(out.stdout).unwrap()
+        };
+        let (llvm, forge) = (run(false), run(true));
+        assert!(!llvm.is_empty());
+        assert_eq!(forge, llvm, "-Copt-level={opt}");
+    }
+    // Before 1.100, rustc's LLVM build lacks a naked function's features.
+    let naked = r#"
+#![feature(naked_functions_target_feature)]
+
+#[target_feature(enable = "i8mm")]
+#[unsafe(naked)]
+pub unsafe extern "C" fn usmmla(acc: *mut u32, a: *const u8, b: *const u8) {
+    core::arch::naked_asm!("ldr q0, [x0]", "ldr q1, [x1]", "ldr q2, [x2]", "usmmla v0.4s, v1.16b, v2.16b", "str q0, [x0]", "ret")
+}
+"#;
+    let cli = r#"
+core::arch::global_asm!(".text", "cli_features_ummla:", "ummla v0.4s, v1.16b, v2.16b", "ret");
+
+pub fn plain(acc: core::arch::aarch64::uint32x4_t, a: core::arch::aarch64::uint8x16_t) -> core::arch::aarch64::uint32x4_t {
+    let mut r = acc;
+    unsafe { core::arch::asm!("ummla {r:v}.4s, {a:v}.16b, {a:v}.16b", r = inout(vreg) r, a = in(vreg) a, options(pure, nomem, nostack)) };
+    r
+}
+"#;
+    for (name, text, flag) in [("naked_features", naked, None), ("cli_features", cli, Some("-Ctarget-feature=+i8mm"))] {
+        let (lib, obj) = (dir.join(format!("{name}.rs")), dir.join(format!("{name}.o")));
+        std::fs::write(&lib, text).unwrap();
+        let mut args = vec!["--crate-type=lib", "--emit=obj", lib.to_str().unwrap(), "-o", obj.to_str().unwrap()];
+        args.extend(flag);
+        compile(true, &args);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
