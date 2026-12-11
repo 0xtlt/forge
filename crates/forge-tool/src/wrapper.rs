@@ -2075,6 +2075,23 @@ fn external_archive_dir(dir: &Path) -> Option<String> {
     Some(h.hex())
 }
 
+/// Hash a library search directory into `h`: false when the linker may read
+/// something there that the digest does not pin.
+fn hash_search_dir(h: &mut Hasher, dir: &Path, paths: &Paths, inv: &Invocation, memo: Option<&Path>) -> bool {
+    let state = if dir.starts_with(&paths.target_dir) {
+        memoized_tree_state(dir, memo)
+    } else {
+        system_lib_dir_key(dir, inv).or_else(|| external_archive_dir(dir)).map(|digest| (digest, true))
+    };
+    match state {
+        Some((digest, complete)) => {
+            h.field(digest);
+            complete
+        }
+        None => false,
+    }
+}
+
 fn build_script_directives(text: &str) -> String {
     let mut directives = String::new();
     for line in text.lines() {
@@ -2098,18 +2115,18 @@ fn mentioned_files<'a>(value: &'a str, cwd: &'a Path) -> impl Iterator<Item = Pa
     value
         .split([',', '='])
         .flat_map(|piece| piece.split_whitespace().chain(piece.contains(char::is_whitespace).then_some(piece)))
-        .flat_map(|piece| [Some(piece), piece.strip_prefix("-T"), piece.strip_prefix("-L")])
+        .flat_map(|piece| [Some(piece), piece.strip_prefix("-T")])
         .flatten()
-        .filter(|piece| piece.contains(['/', '.']) && !piece.starts_with('-'))
+        .filter(|piece| piece.contains(['/', '\\', '.']) && !piece.starts_with('-'))
         .map(move |p| cwd.join(p))
         .filter(|p| p.is_file())
 }
 
-fn msvc_definition_file(arg: &str) -> Option<&str> {
-    fn unquote(arg: &str) -> &str {
-        arg.strip_prefix('"').and_then(|s| s.strip_suffix('"')).unwrap_or(arg)
-    }
+fn unquote(arg: &str) -> &str {
+    arg.strip_prefix('"').and_then(|s| s.strip_suffix('"')).unwrap_or(arg)
+}
 
+fn msvc_definition_file(arg: &str) -> Option<&str> {
     let arg = unquote(arg);
     let prefix = arg.get(..5)?;
     (prefix.eq_ignore_ascii_case("/def:") || prefix.eq_ignore_ascii_case("-def:"))
@@ -2517,6 +2534,18 @@ fn key_with_items(
     }
     input(&h, &|| named("package directory", "rustc's directory"));
     h.field(paths.norm_workspace(cwd).as_bytes());
+    let memo = ctx.session.as_deref().map(memo_dir);
+    #[derive(Clone, Copy)]
+    enum LinkerNext {
+        SearchDir,
+        SkipDyld,
+    }
+    let is_dyld_token = |s: &str| {
+        ["@rpath", "@loader_path", "@executable_path"]
+            .iter()
+            .any(|p| s.strip_prefix(p).is_some_and(|rest| rest.is_empty() || rest.starts_with('/')))
+    };
+    let mut linker_next = None;
     input(&h, &section);
     h.field("args");
     for (flag, value) in &inv.hashed {
@@ -2527,13 +2556,58 @@ fn key_with_items(
         // A linker script, an object file, a PGO profile or a target
         // specification named by a flag is an input that no dep-info lists.
         if matches!(*flag, "-C" | "--codegen" | "-Z" | "--target") {
-            let mut hash_argument = |arg, linker| {
+            let mut hash_argument = |arg: &str, linker: bool| {
                 if linker && let Some(def) = msvc_definition_file(arg) {
+                    linker_next = None;
                     hash_inputs(&mut h, file_sha(&Path::new(cwd).join(def)));
-                } else {
-                    for file in mentioned_files(arg, Path::new(cwd)) {
-                        hash_inputs(&mut h, file_sha(&file));
+                    return;
+                }
+                for file in mentioned_files(arg, Path::new(cwd)) {
+                    hash_inputs(&mut h, file_sha(&file));
+                }
+                // Search directories and response files only reach the linker.
+                if !linker || !inv.is_link() {
+                    return;
+                }
+                let mut handle_token = |piece: &str| {
+                    let search_dir = match linker_next.take() {
+                        Some(LinkerNext::SearchDir) => Some(piece),
+                        Some(LinkerNext::SkipDyld) => return,
+                        None if piece == "-L" => {
+                            linker_next = Some(LinkerNext::SearchDir);
+                            return;
+                        }
+                        None => piece.strip_prefix("-L"),
+                    };
+                    if let Some(dir) = search_dir {
+                        let dir = unquote(dir);
+                        if !dir.is_empty() && !hash_search_dir(&mut h, &Path::new(cwd).join(dir), paths, inv, memo.as_deref()) {
+                            hash_inputs(&mut h, None);
+                        }
+                    } else if matches!(piece, "-rpath" | "-install_name" | "-id") {
+                        linker_next = Some(LinkerNext::SkipDyld);
+                    } else if let Some(rsp) = piece.strip_prefix('@')
+                        && !is_dyld_token(piece)
+                    {
+                        let rsp = unquote(rsp);
+                        if !rsp.is_empty() {
+                            // Not `@/dev/stdin` or a FIFO, whose reader could wait forever.
+                            let rsp = Path::new(cwd).join(rsp);
+                            if rsp.is_file()
+                                && let Some(sha) = file_sha(&rsp)
+                            {
+                                h.field(sha);
+                            }
+                            hash_inputs(&mut h, None);
+                        }
                     }
+                };
+                if let Some(wl) = arg.strip_prefix("-Wl,") {
+                    for piece in wl.split(',') {
+                        handle_token(piece);
+                    }
+                } else {
+                    handle_token(arg);
                 }
             };
             let (option, arg) = value.split_once('=').unwrap_or((value, ""));
@@ -2570,7 +2644,6 @@ fn key_with_items(
             None => h.field("-"),
         }
     }
-    let memo = ctx.session.as_deref().map(memo_dir);
     // Before the search directories: its one pass over the files answers
     // for a `-L native=` of the same directory too.
     let build_out = env.get("OUT_DIR").map(|out| {
@@ -2587,20 +2660,8 @@ fn key_with_items(
         h.field(kind);
         h.field(paths.norm(path).as_bytes());
         let dir = Path::new(cwd).join(path);
-        if dir.starts_with(&paths.target_dir) {
-            match memoized_tree_state(&dir, memo.as_deref()) {
-                Some((digest, ok)) => {
-                    hash_inputs(&mut h, Some(digest));
-                    if !ok {
-                        hash_inputs(&mut h, None);
-                    }
-                }
-                None => hash_inputs(&mut h, None),
-            }
-        } else if let Some(digest) = system_lib_dir_key(&dir, inv) {
-            hash_inputs(&mut h, Some(digest));
-        } else {
-            hash_inputs(&mut h, external_archive_dir(&dir));
+        if !hash_search_dir(&mut h, &dir, paths, inv, memo.as_deref()) {
+            hash_inputs(&mut h, None);
         }
     }
     input(&h, &section);
@@ -8810,6 +8871,17 @@ mod tests {
         file.set_modified(mtime).unwrap();
         assert_ne!(key(), original);
         drop(file);
+        #[cfg(windows)]
+        {
+            let noext = dir.join("noext");
+            fs::write(&noext, b"first").unwrap();
+            let cmd = format!("{} -C link-arg=objects\\noext", f.cmdline());
+            let inv = parse_invocation(&cmd).unwrap();
+            let key = || level1_key(&f.ctx, &inv, f.dir.to_str().unwrap(), &f.paths, &f.env, &[], true).0;
+            let before = key();
+            fs::write(&noext, b"second").unwrap();
+            assert_ne!(key(), before);
+        }
     }
 
     /// The inputs `--explain-misses` records come from the hashing of the
@@ -8962,6 +9034,96 @@ mod tests {
         assert_ne!(key().0, first);
         fs::write(&archive, b"!<thin>\n").unwrap();
         assert!(key().2.is_some());
+    }
+
+    #[test]
+    fn linker_search_dirs_track_external_archives_and_reject_thin_or_plain_files() {
+        let f = Fixture::new("linker-search-dirs");
+        let dir = f.dir.join("ext-libs");
+        fs::create_dir(&dir).unwrap();
+        let archive = dir.join("libext.a");
+        let base: Vec<String> = args(&f.cmdline().replace("--crate-type lib", "--crate-type bin"));
+        let d = dir.display().to_string();
+        let forms: Vec<Vec<String>> = vec![
+            vec!["-C".into(), format!("link-arg=-L{d}")],
+            vec!["-C".into(), format!("link-arg=-Wl,-L,{d}")],
+            vec!["-C".into(), format!("link-arg=-Wl,-L{d}")],
+            vec!["-C".into(), format!("link-args=-L {d}")],
+            vec!["-C".into(), "link-arg=-L".into(), "-C".into(), format!("link-arg={d}")],
+            vec!["-Z".into(), format!("pre-link-arg=-L{d}")],
+        ];
+        for extra in forms {
+            let argv: Vec<String> = base.iter().cloned().chain(extra.clone()).collect();
+            let inv = Invocation::parse(argv.iter().map(String::as_str)).unwrap();
+            let key = || level1_key(&f.ctx, &inv, f.dir.to_str().unwrap(), &f.paths, &f.env, &[], true);
+            fs::write(&archive, b"!<arch>\nfirst").unwrap();
+            let (first, _, reason) = key();
+            assert_eq!(reason, None, "{extra:?}");
+            fs::write(&archive, b"!<arch>\nsecond").unwrap();
+            assert_ne!(key().0, first, "{extra:?}");
+            fs::write(&archive, b"!<thin>\n").unwrap();
+            assert_eq!(key().2, Some("untracked build input"), "{extra:?}");
+            fs::write(&archive, b"plain").unwrap();
+            assert_eq!(key().2, Some("untracked build input"), "{extra:?}");
+        }
+        // A library does not link: the directory cannot make it uncacheable.
+        let argv: Vec<String> = args(&f.cmdline()).into_iter().chain(["-C".into(), format!("link-arg=-L{d}")]).collect();
+        let inv = Invocation::parse(argv.iter().map(String::as_str)).unwrap();
+        assert_eq!(level1_key(&f.ctx, &inv, f.dir.to_str().unwrap(), &f.paths, &f.env, &[], true).2, None);
+    }
+
+    #[test]
+    fn linker_response_files_invalidate_keys_while_dyld_tokens_stay_cacheable() {
+        let f = Fixture::new("linker-rsp");
+        let base = args(&f.cmdline().replace("--crate-type lib", "--crate-type bin"));
+        let rsp = f.dir.join("link.rsp");
+        for extra in [
+            vec!["-C", "link-arg=@link.rsp"],
+            vec!["-C", "link-arg=-Wl,@link.rsp"],
+            vec!["-Z", "pre-link-arg=@link.rsp"],
+        ] {
+            let argv: Vec<&str> = base.iter().map(String::as_str).chain(extra.iter().copied()).collect();
+            let inv = Invocation::parse(argv).unwrap();
+            let key = || level1_key(&f.ctx, &inv, f.dir.to_str().unwrap(), &f.paths, &f.env, &[], true);
+            fs::write(&rsp, b"a.o\n").unwrap();
+            let (first, _, reason) = key();
+            assert_eq!(reason, Some("untracked build input"), "{extra:?}");
+            fs::write(&rsp, b"b.o\n").unwrap();
+            let (second, _, reason2) = key();
+            assert_eq!(reason2, Some("untracked build input"), "{extra:?}");
+            assert_ne!(second, first, "{extra:?}");
+        }
+        for dyld in [
+            vec!["-C", "link-arg=-Wl,-rpath,@loader_path/../lib"],
+            vec!["-C", "link-arg=-Wl,-install_name,@rpath/libfoo.dylib"],
+            vec!["-C", "link-arg=-Wl,-id,@rpath/libfoo.dylib"],
+            vec!["-C", "link-arg=@executable_path/helper"],
+            vec!["-C", "link-arg=-rpath", "-C", "link-arg=@custom_token"],
+        ] {
+            let argv: Vec<&str> = base.iter().map(String::as_str).chain(dyld.iter().copied()).collect();
+            let inv = Invocation::parse(argv).unwrap();
+            let (_, _, reason) = level1_key(&f.ctx, &inv, f.dir.to_str().unwrap(), &f.paths, &f.env, &[], true);
+            assert!(reason.is_none(), "{dyld:?}");
+        }
+    }
+
+    #[test]
+    fn link_args_keeps_literal_single_quotes_around_multiple_inputs() {
+        let f = Fixture::new("link-args-quotes");
+        let base = args(&f.cmdline());
+        let one = f.dir.join("'one.o'");
+        let two = f.dir.join("'two.o'");
+        fs::write(&one, b"one-a").unwrap();
+        fs::write(&two, b"two-a").unwrap();
+        let argv: Vec<&str> = base.iter().map(String::as_str).chain(["-C", "link-args='one.o' 'two.o'"]).collect();
+        let inv = Invocation::parse(argv).unwrap();
+        let key = || level1_key(&f.ctx, &inv, f.dir.to_str().unwrap(), &f.paths, &f.env, &[], true).0;
+        let first = key();
+        fs::write(&one, b"one-b").unwrap();
+        let second = key();
+        assert_ne!(second, first);
+        fs::write(&two, b"two-b").unwrap();
+        assert_ne!(key(), second);
     }
 
     #[test]
