@@ -453,6 +453,16 @@ pub fn stub_object(isa: &dyn TargetIsa, marker: &str) -> Result<Vec<u8>, Error> 
     forge_object::write_object(isa.triple(), &stub.decls, &[], &object_opts).map_err(|e| Error(e.to_string()))
 }
 
+/// Is `x << shift`, for an `x` of `bits` bits, a multiple of `align` (a
+/// power of two) whenever it is not zero? Forge IR shifts by the amount
+/// masked to the operand's width (`shift & (bits - 1)`), as the machines
+/// do: an `i32` shifted by 32 is not shifted at all, so the amount must be
+/// masked by the width of the value, not always by 63.
+fn shift_meets_align(bits: u32, shift: u64, align: u64) -> bool {
+    debug_assert!(bits.is_power_of_two() && align.is_power_of_two());
+    (shift & u64::from(bits - 1)) >= u64::from(align.trailing_zeros())
+}
+
 /// See [`CompileOptions::system_alloc`].
 fn call_system_allocator(module: &mut ir::Module, sa: &SystemAlloc) {
     use ir::{InstData, Linkage, Signature, Type};
@@ -504,7 +514,7 @@ fn call_system_allocator(module: &mut ir::Module, sa: &SystemAlloc) {
                 // divisible by its alignment therefore meets glibc's size test.
                 match body.value_inst_data(size) {
                     Some(&InstData::Binary { op: ir::BinaryOp::Ishl, args: [_, bits] }) =>
-                        cst(bits).is_some_and(|b| (b & 63) >= u64::from(al.trailing_zeros())),
+                        cst(bits).is_some_and(|b| shift_meets_align(body.value_type(size).bits(), b, al)),
                     Some(&InstData::Binary { op: ir::BinaryOp::Imul | ir::BinaryOp::Band, args }) =>
                         args.into_iter().any(|v| cst(v).is_some_and(|k| k.is_multiple_of(al))),
                     _ => false,
@@ -761,6 +771,38 @@ block0:
             }).collect();
             assert_eq!(calls, expected);
         }
+    }
+
+    /// An array's byte count `x << k` is a multiple of 16 only if the
+    /// shift, masked to the width of `x`, is at least 4: an `i64` shifted by
+    /// 64, or an `i32` by 32, is not shifted at all.
+    #[test]
+    fn allocator_fast_path_masks_shifts_by_value_width() {
+        for (bits, shifts) in [
+            (32, [(3, false), (4, true), (31, true), (32, false), (36, true), (64, false), (u64::MAX, true)]),
+            (64, [(3, false), (4, true), (32, true), (63, true), (64, false), (68, true), (u64::MAX, true)]),
+        ] {
+            for (shift, meets) in shifts {
+                assert_eq!(shift_meets_align(bits, shift, 16), meets, "i{bits} << {shift}");
+                assert!(shift_meets_align(bits, shift, 1), "i{bits} << {shift}");
+            }
+        }
+        // The calls a system allocator may take, with the size `16 << k`.
+        let mut source = String::from("decl @alloc(i64, i64) -> i64 import\nfunc @f() export {\nblock0:\n  a = iconst.i64 16\n");
+        for (k, shift) in [4, 32, 64].into_iter().enumerate() {
+            source += &format!("  s{k} = iconst.i64 {shift}\n  z{k} = ishl a, s{k}\n  c{k} = call @alloc(z{k}, a)\n");
+        }
+        source += "  return\n}\n";
+        let sa = SystemAlloc { names: ["alloc", "dealloc", "resize"].map(str::to_owned), malloc_align: 1 };
+        let mut m = ir::parse::parse_module(&source).unwrap();
+        call_system_allocator(&mut m, &sa);
+        ir::verify::verify_module(&m).unwrap();
+        let f = m.body(m.decls.func_by_name("f").unwrap()).unwrap();
+        let calls: Vec<_> = f.layout_insts().filter_map(|(_, inst)| match *f.inst(inst) {
+            ir::InstData::Call { callee, .. } => Some(m.decls.func(callee).name.as_str()),
+            _ => None,
+        }).collect();
+        assert_eq!(calls, ["malloc", "malloc", "alloc"]);
     }
 
     #[test]
