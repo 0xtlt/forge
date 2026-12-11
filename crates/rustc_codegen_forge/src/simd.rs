@@ -7713,10 +7713,10 @@ fn x86_family_exposed(rest: &str) -> bool {
 fn x86_family_exposed_with(rest: &str, expose: X86Expose) -> bool {
     // With AVX-512 exposed, every name of the exposed sub-features (F, VL,
     // BW, DQ, IFMA, VPCLMULQDQ) is reachable. A name of a sub-feature that
-    // stays masked (CD, VBMI, FP16, ...: [`x86_avx512_masked_feature`]) is
+    // stays masked (CD, VBMI2, FP16, ...: [`x86_avx512_masked_feature`]) is
     // only reachable from a function that enables that feature, which
-    // run-time detection never selects: it stays an `abort()`, so that a
-    // crate with such a function still compiles.
+    // run-time detection never selects: one Forge does not lower stays an
+    // `abort()`, so that a crate with such a function still compiles.
     if expose.avx512
         && x86_avx512_family(rest)
         && x86_avx512_masked_feature(rest).is_none_or(|feature| x86_cpuid_kept_feature_with(feature, expose))
@@ -10432,6 +10432,12 @@ mod x86_avx512_tier_tests {
             ("avx512.rsqrt14.pd.512", X86Tier::Native),
             ("avx512.mask.rndscale.ps.512", X86Tier::Native),
             ("avx512.mask.rndscale.pd.128", X86Tier::Native),
+            // AVX512-VBMI stays masked, but its intrinsics are lowered: code
+            // that reaches them anyway (a dispatcher forced to its AVX-512
+            // level) runs instead of calling `abort()`.
+            ("avx512.permvar.qi.512", X86Tier::Native),
+            ("avx512.vpermi2var.qi.256", X86Tier::Native),
+            ("avx512.pmultishift.qb.128", X86Tier::Native),
             ("avx512.mask.cvtps2dq.512", X86Tier::Exact),
             ("avx512.mask.cvttpd2uqq.256", X86Tier::Exact),
             ("avx512.mask.cvtpd2ps", X86Tier::Exact),
@@ -10462,9 +10468,9 @@ mod x86_avx512_tier_tests {
         }
     }
 
-    const TIER1: usize = 174;
+    const TIER1: usize = 183;
     const TIER2: usize = 175;
-    const TIER3: usize = 412;
+    const TIER3: usize = 403;
     /// Names of the features that stay masked, the 8 AVX-VNNI forms that
     /// `avx512vnni.rs` declares (for AVX512-VNNI too) included.
     const MASKED: usize = 257;

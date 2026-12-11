@@ -29,6 +29,8 @@ pub enum Feature {
     Ifma,
     /// VPCLMULQDQ, with AVX512F for the EVEX form.
     Vpclmulqdq,
+    /// AVX512VBMI: byte permutes and `vpmultishiftqb`.
+    Vbmi,
 }
 
 /// Register class of one operand.
@@ -226,6 +228,7 @@ impl EvexOp {
             Feature::Dq => features.avx512dq,
             Feature::Ifma => features.avx512ifma,
             Feature::Vpclmulqdq => features.vpclmulqdq,
+            Feature::Vbmi => features.avx512vbmi,
         };
         features.avx512f && own && (matches!(ll, VecLen::L512) || features.avx512vl) && self.has_len(ll)
     }
@@ -373,7 +376,7 @@ const ANY: u8 = L128 | L256 | L512;
 /// 256 and 512 bits: the forms that move whole 128-bit lanes.
 const WIDE: u8 = L256 | L512;
 
-use Feature::{Bw, Dq, F, Ifma, Vpclmulqdq};
+use Feature::{Bw, Dq, F, Ifma, Vbmi, Vpclmulqdq};
 use Masking::{Merge as MK, None as M0, Zero as MZ};
 use Tuple::{EighthMem, Full, FullMem, Half, HalfMem, Mem128, QuarterMem, Scalar, Tuple2, Tuple4, Tuple8};
 use VexMap::{Of, Of3a, Of38};
@@ -657,6 +660,9 @@ evex_ops! {
     VPERMT2Q = "vpermt2q", Of38, P66, W1, 0x7E, RVM, Full, F, ANY, MZ, BC;
     VPERMT2PS = "vpermt2ps", Of38, P66, W0, 0x7F, RVM, Full, F, ANY, MZ, BC;
     VPERMT2PD = "vpermt2pd", Of38, P66, W1, 0x7F, RVM, Full, F, ANY, MZ, BC;
+    VPERMB = "vpermb", Of38, P66, W0, 0x8D, RVM, FullMem, Vbmi, ANY, MZ, NB;
+    VPERMI2B = "vpermi2b", Of38, P66, W0, 0x75, RVM, FullMem, Vbmi, ANY, MZ, NB;
+    VPERMT2B = "vpermt2b", Of38, P66, W0, 0x7D, RVM, FullMem, Vbmi, ANY, MZ, NB;
 
     // ---- compress and expand under an opmask
     VPCOMPRESSD = "vpcompressd", Of38, P66, W0, 0x8B, MR, Scalar(4), F, ANY, MZ, NB;
@@ -706,6 +712,9 @@ evex_ops! {
     VPMADD52LUQ = "vpmadd52luq", Of38, P66, W1, 0xB4, RVM, Full, Ifma, ANY, MZ, BC;
     VPMADD52HUQ = "vpmadd52huq", Of38, P66, W1, 0xB5, RVM, Full, Ifma, ANY, MZ, BC;
     VPCLMULQDQ = "vpclmulqdq", Of3a, P66, W0, 0x44, RVMI, FullMem, Vpclmulqdq, ANY, M0, NB;
+
+    // ---- unaligned byte select from each quadword
+    VPMULTISHIFTQB = "vpmultishiftqb", Of38, P66, W1, 0x83, RVM, Full, Vbmi, ANY, MZ, BC;
 }
 
 #[cfg(test)]
@@ -740,6 +749,13 @@ mod tests {
             [0x62, 0xF3, 0xF5, 0x48, 0x25, 0xC2, 0x96]
         );
         assert_eq!(bytes(&VPMADD52LUQ, rr(L256, 0, 1, 2)), [0x62, 0xF2, 0xF5, 0x28, 0xB4, 0xC2]);
+        assert_eq!(bytes(&VPERMB, rr(L512, 0, 1, 2)), [0x62, 0xF2, 0x75, 0x48, 0x8D, 0xC2]);
+        assert_eq!(bytes(&VPERMI2B, rr(L256, 0, 1, 2)), [0x62, 0xF2, 0x75, 0x28, 0x75, 0xC2]);
+        assert_eq!(bytes(&VPMULTISHIFTQB, rr(L512, 0, 1, 2)), [0x62, 0xF2, 0xF5, 0x48, 0x83, 0xC2]);
+        assert_eq!(
+            bytes(&VPMULTISHIFTQB, EvexArgs { rm: RegMem::Mem(Mem::base(0, 0)), bcst: true, ..rr(L512, 0, 1, 0) }),
+            [0x62, 0xF2, 0xF5, 0x58, 0x83, 0x00]
+        );
         assert_eq!(
             bytes(&VPBLENDMD, EvexArgs { mask: Mask::merge(1), ..rr(L512, 0, 1, 2) }),
             [0x62, 0xF2, 0x75, 0x49, 0x64, 0xC2]
@@ -867,7 +883,10 @@ mod tests {
         assert!(!VPMULLQ.enabled(VecLen::L512, &f));
         assert!(!VPMADD52LUQ.enabled(VecLen::L512, &f));
         assert!(!VPCLMULQDQ.enabled(VecLen::L512, &f));
-        let all = X86Features::from_names(["avx512vl", "avx512bw", "avx512dq", "avx512ifma", "vpclmulqdq"]);
+        assert!(!VPERMB.enabled(VecLen::L512, &X86Features::from_names(["avx512bw"])), "byte permutes need avx512vbmi");
+        assert!(VPERMB.enabled(VecLen::L512, &X86Features::from_names(["avx512vbmi"])));
+        assert!(!VPMULTISHIFTQB.enabled(VecLen::L128, &X86Features::from_names(["avx512vbmi"])));
+        let all = X86Features::from_names(["avx512vl", "avx512bw", "avx512dq", "avx512ifma", "vpclmulqdq", "avx512vbmi"]);
         for op in ALL {
             for ll in VecLen::ALL {
                 assert_eq!(op.enabled(ll, &all), op.has_len(ll), "{} {ll:?}", op.name);

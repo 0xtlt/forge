@@ -184,6 +184,8 @@ impl X86Req {
     pub const IFMA: Self = Self(1 | 16);
     /// AVX512F and VPCLMULQDQ: the `EVEX` carry-less multiply.
     pub const VPCLMULQDQ: Self = Self(1 | 32);
+    /// AVX512F and AVX512VBMI: byte permutes and `vpmultishiftqb`.
+    pub const VBMI: Self = Self(1 | 64);
 
     /// Both sets of features.
     #[must_use]
@@ -224,6 +226,11 @@ impl X86Req {
     /// Whether this needs VPCLMULQDQ.
     pub const fn vpclmulqdq(self) -> bool {
         self.0 & 32 != 0
+    }
+
+    /// Whether this needs AVX512VBMI.
+    pub const fn avx512vbmi(self) -> bool {
+        self.0 & 64 != 0
     }
 }
 
@@ -681,6 +688,14 @@ pub const X86_INTRINSICS: &[X86IntrinsicSpec] = &[
     evex("vpermvarw_128", X86IntrinsicKind::EvexBinary, X86ImmKind::None, X86Req::BW.with(X86Req::VL)),
     evex("vpermvarw_256", X86IntrinsicKind::EvexBinary, X86ImmKind::None, X86Req::BW.with(X86Req::VL)),
     evex("vpermvarw_512", X86IntrinsicKind::EvexBinary, X86ImmKind::None, X86Req::BW),
+    // AVX512-VBMI `vpermb` (`(a, idx)`, LLVM's order) and `vpmultishiftqb`
+    // (`(control, data)`).
+    evex("vpermvarb_128", X86IntrinsicKind::EvexBinary, X86ImmKind::None, X86Req::VBMI.with(X86Req::VL)),
+    evex("vpermvarb_256", X86IntrinsicKind::EvexBinary, X86ImmKind::None, X86Req::VBMI.with(X86Req::VL)),
+    evex("vpermvarb_512", X86IntrinsicKind::EvexBinary, X86ImmKind::None, X86Req::VBMI),
+    evex("vpmultishiftqb_128", X86IntrinsicKind::EvexBinary, X86ImmKind::None, X86Req::VBMI.with(X86Req::VL)),
+    evex("vpmultishiftqb_256", X86IntrinsicKind::EvexBinary, X86ImmKind::None, X86Req::VBMI.with(X86Req::VL)),
+    evex("vpmultishiftqb_512", X86IntrinsicKind::EvexBinary, X86ImmKind::None, X86Req::VBMI),
     evex("vpsravq_128", X86IntrinsicKind::EvexBinary, X86ImmKind::None, X86Req::F.with(X86Req::VL)),
     evex("vpsravq_256", X86IntrinsicKind::EvexBinary, X86ImmKind::None, X86Req::F.with(X86Req::VL)),
     evex("vpsravq_512", X86IntrinsicKind::EvexBinary, X86ImmKind::None, X86Req::F),
@@ -761,6 +776,9 @@ pub const X86_INTRINSICS: &[X86IntrinsicSpec] = &[
     evex("vpermi2w_128", X86IntrinsicKind::EvexTernary, X86ImmKind::None, X86Req::BW.with(X86Req::VL)),
     evex("vpermi2w_256", X86IntrinsicKind::EvexTernary, X86ImmKind::None, X86Req::BW.with(X86Req::VL)),
     evex("vpermi2w_512", X86IntrinsicKind::EvexTernary, X86ImmKind::None, X86Req::BW),
+    evex("vpermi2b_128", X86IntrinsicKind::EvexTernary, X86ImmKind::None, X86Req::VBMI.with(X86Req::VL)),
+    evex("vpermi2b_256", X86IntrinsicKind::EvexTernary, X86ImmKind::None, X86Req::VBMI.with(X86Req::VL)),
+    evex("vpermi2b_512", X86IntrinsicKind::EvexTernary, X86ImmKind::None, X86Req::VBMI),
 
     // AVX-512 ternary logic: (v, v, v) -> v, the immediate is the truth table.
     evex("vpternlogd_128", X86IntrinsicKind::EvexTernaryImm, X86ImmKind::U8, X86Req::F.with(X86Req::VL)),
@@ -1082,10 +1100,14 @@ mod tests {
         assert!(lookup_x86_intrinsic("__forge_x86_vrndscaleps_512").is_none(), "`vrndscale` takes its immediate");
         assert!(X86Req::IFMA.avx512f() && X86Req::IFMA.avx512ifma() && !X86Req::IFMA.vpclmulqdq());
         assert!(X86Req::VPCLMULQDQ.avx512f() && X86Req::VPCLMULQDQ.vpclmulqdq() && !X86Req::VPCLMULQDQ.avx512vl());
+        assert!(X86Req::VBMI.avx512f() && X86Req::VBMI.avx512vbmi() && !X86Req::VBMI.avx512ifma() && !X86Req::IFMA.avx512vbmi());
         for (sym, req) in [
             ("__forge_x86_vpmadd52luq_256", X86Req::IFMA.with(X86Req::VL)),
             ("__forge_x86_vpmadd52huq_512", X86Req::IFMA),
             ("__forge_x86_vpclmulqdq_512_17", X86Req::VPCLMULQDQ),
+            ("__forge_x86_vpermvarb_512", X86Req::VBMI),
+            ("__forge_x86_vpermi2b_256", X86Req::VBMI.with(X86Req::VL)),
+            ("__forge_x86_vpmultishiftqb_128", X86Req::VBMI.with(X86Req::VL)),
         ] {
             let (spec, _) = lookup_x86_intrinsic(sym).unwrap();
             assert_eq!(spec.req, req, "`{sym}`");

@@ -2298,7 +2298,11 @@ intrinsic of the exposed features is lowered natively, by an exact model,
 or rejected at compile time; none falls back to `abort()`. An unhandled
 intrinsic that only a still-masked feature uses keeps that fallback, which
 run-time detection never reaches, so a crate with such a function still
-compiles. The common AVX512F, VL and DQ intrinsics are lowered:
+compiles. Code can still reach a masked feature without detection, such as
+`fearless_simd` with its level forced to AVX-512 (#1188), so AVX512-VBMI's
+byte permutes and `vpmultishiftqb` are lowered although VBMI stays masked:
+one `EVEX` instruction in a function with VBMI (and VL below 512 bits), an
+exact model otherwise (`tests/run_x86_avx512_vbmi.sh`). The common AVX512F, VL and DQ intrinsics are lowered:
 `_mm512_{max,min}_{ps,pd}` and `_mm512_permutevar_{ps,pd}` natively; the
 float/integer and `f32`/`f64` conversions (`_mm512_cvtps_epi32`,
 `_mm512_cvttpd_epu32`, `_mm256_cvtpd_epi64`, `_mm512_cvt_roundepi64_ps`,

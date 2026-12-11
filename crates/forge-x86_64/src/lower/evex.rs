@@ -130,6 +130,9 @@ fn select(kind: K, base: &str) -> Option<Sel> {
             "vpermvarps" => swapped(&VPERMPS, 32),
             "vpermvarpd" => swapped(&VPERMPD, 64),
             "vpermvarw" => swapped(&VPERMW, 16),
+            "vpermvarb" => swapped(&VPERMB, 8),
+            // `(control, data)`: the instruction takes the control in `vvvv`.
+            "vpmultishiftqb" => sel(&VPMULTISHIFTQB, 8),
             _ => None,
         },
         K::EvexBinaryImm => match base {
@@ -158,6 +161,7 @@ fn select(kind: K, base: &str) -> Option<Sel> {
             _ => None,
         },
         K::EvexTernary => match base {
+            "vpermi2b" => sel(&VPERMI2B, 8),
             "vpermi2w" => sel(&VPERMI2W, 16),
             "vpermi2d" => sel(&VPERMI2D, 32),
             "vpermi2q" => sel(&VPERMI2Q, 64),
@@ -335,6 +339,7 @@ impl<'a> Lower<'a> {
             && (!req.avx512vl() || f.avx512vl)
             && (!req.avx512ifma() || f.avx512ifma)
             && (!req.vpclmulqdq() || f.vpclmulqdq)
+            && (!req.avx512vbmi() || f.avx512vbmi)
     }
 
     /// `a ^ b ^ c`: an `xor` of `bits`-bit vectors one of whose operands is
@@ -581,6 +586,7 @@ mod tests {
             avx512vl: req.avx512vl(),
             avx512ifma: req.avx512ifma(),
             vpclmulqdq: req.vpclmulqdq(),
+            avx512vbmi: req.avx512vbmi(),
         }
     }
 
@@ -667,6 +673,9 @@ mod tests {
             }
             if spec.req.vpclmulqdq() {
                 missing.push(crate::X86Features { vpclmulqdq: false, ..all });
+            }
+            if spec.req.avx512vbmi() {
+                missing.push(crate::X86Features { avx512vbmi: false, ..all });
             }
             for feat in missing {
                 let err = lower_with(&f, &decls, feat).map(|_| ()).expect_err(&sym);
@@ -794,6 +803,44 @@ mod tests {
         let plain = |i: &MInst| matches!(i, MInst::Evex { op, ll: VecLen::L256, imm: 9, .. } if op.name == "vrndscalepd");
         assert!(c.insts.iter().any(plain), "{:?}", c.insts);
         assert!(!c.insts.iter().any(|i| matches!(i, MInst::EvexK { .. })), "{:?}", c.insts);
+    }
+
+    /// The AVX512-VBMI forms put their operands where their word or
+    /// unswapped siblings do: `vpermb` the index (the pseudo-op's second
+    /// operand) in `vvvv` like `vpermw`, `vpermi2b` the index in the
+    /// destination like `vpermi2w`, and `vpmultishiftqb` the control (its
+    /// first operand) in `vvvv` like `vpshufb` its table (`vpsllvw` its
+    /// data at 256 bits).
+    #[test]
+    fn vbmi_forms_take_their_operands_like_their_siblings() {
+        let vbmi = X86Req::VBMI.with(X86Req::BW);
+        let lower = |sym: &str, ty: Type, n: usize, req: X86Req| {
+            let (f, decls) = one_call(sym, &vec![ty; n], &[ty]);
+            let c = lower_with(&f, &decls, features(req)).unwrap_or_else(|e| panic!("`{sym}`: {e:?}"));
+            let ops: Vec<_> = c
+                .insts
+                .iter()
+                .filter_map(|i| match i {
+                    MInst::Evex { op, ll, rd, rn, rm, .. } => Some((op.name, *ll, vec![*rd, *rn, *rm])),
+                    MInst::EvexTern { op, ll, rd, ra, rb, rc, .. } => Some((op.name, *ll, vec![*rd, *ra, *rb, *rc])),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(ops.len(), 1, "`{sym}`: {:?}", c.insts);
+            ops.into_iter().next().unwrap()
+        };
+        for (byte, sibling, ty, n, op, req) in [
+            ("vpermvarb_512", "vpermvarw_512", Type::V512, 2, "vpermb", vbmi),
+            ("vpermvarb_128", "vpermvarw_128", Type::V128, 2, "vpermb", vbmi.with(X86Req::VL)),
+            ("vpermi2b_256", "vpermi2w_256", Type::V256, 3, "vpermi2b", vbmi.with(X86Req::VL)),
+            ("vpmultishiftqb_512", "vpshufb_512", Type::V512, 2, "vpmultishiftqb", vbmi),
+            ("vpmultishiftqb_256", "vpsllvw_256", Type::V256, 2, "vpmultishiftqb", vbmi.with(X86Req::VL)),
+        ] {
+            let (name, ll, regs) = lower(&format!("__forge_x86_{byte}"), ty, n, req);
+            let (_, sibling_ll, sibling_regs) = lower(&format!("__forge_x86_{sibling}"), ty, n, req);
+            assert_eq!(name, op, "`{byte}`");
+            assert_eq!((ll, regs), (sibling_ll, sibling_regs), "`{byte}` and `{sibling}`");
+        }
     }
 
     #[test]

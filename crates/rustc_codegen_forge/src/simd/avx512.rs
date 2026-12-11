@@ -25,6 +25,7 @@ struct Evex {
     vl: bool,
     ifma: bool,
     vpclmulqdq: bool,
+    vbmi: bool,
 }
 
 fn evex(fx: &FunctionCx<'_, '_, '_>) -> Evex {
@@ -36,6 +37,7 @@ fn evex(fx: &FunctionCx<'_, '_, '_>) -> Evex {
         vl: f && has_x86_feature(fx, "avx512vl"),
         ifma: f && has_x86_feature(fx, "avx512ifma"),
         vpclmulqdq: f && fn_has_vpclmulqdq(fx),
+        vbmi: f && has_x86_feature(fx, "avx512vbmi"),
     }
 }
 
@@ -47,6 +49,7 @@ impl Evex {
             && (!req.avx512vl() || self.vl)
             && (!req.avx512ifma() || self.ifma)
             && (!req.vpclmulqdq() || self.vpclmulqdq)
+            && (!req.avx512vbmi() || self.vbmi)
     }
 
     /// The registry name `__forge_x86_<base>_<bits>[_<imm>]` if it exists
@@ -297,11 +300,15 @@ fn tier1(rest: &str) -> Option<(String, Form, u32)> {
         "permvar.sf" => ("vpermvarps".to_string(), Form::Bin),
         "permvar.df" => ("vpermvarpd".to_string(), Form::Bin),
         "permvar.hi" => ("vpermvarw".to_string(), Form::Bin),
+        // AVX512-VBMI: `(a, idx)` like the wider lanes, and `(control, data)`.
+        "permvar.qi" => ("vpermvarb".to_string(), Form::Bin),
+        "pmultishift.qb" => ("vpmultishiftqb".to_string(), Form::Bin),
         "vpermi2var.d" => ("vpermi2d".to_string(), Form::Permi2),
         "vpermi2var.q" => ("vpermi2q".to_string(), Form::Permi2),
         "vpermi2var.ps" => ("vpermi2ps".to_string(), Form::Permi2),
         "vpermi2var.pd" => ("vpermi2pd".to_string(), Form::Permi2),
         "vpermi2var.hi" => ("vpermi2w".to_string(), Form::Permi2),
+        "vpermi2var.qi" => ("vpermi2b".to_string(), Form::Permi2),
         "pternlog.d" => ("vpternlogd".to_string(), Form::TernLog),
         "pternlog.q" => ("vpternlogq".to_string(), Form::TernLog),
         "mask.cmp.ps" => ("vcmpps_mask".to_string(), Form::CmpMask),
@@ -769,6 +776,21 @@ fn emulate<'tcx>(
                         let j = fx.bcx.band_imm(c, (per - 1) as i64);
                         let j = fx.bcx.iadd_imm(j, (i & !(per - 1)) as i64);
                         out.push(rd_dyn(fx, pa, it, j));
+                    }
+                }
+                "vpmultishiftqb" => {
+                    // `(control, data)`: byte `i` of each quadword is the
+                    // eight bits of the data quadword from bit
+                    // `control[i] mod 64` up, wrapping around (a rotate).
+                    for q in 0..u64::from(bits / 64) {
+                        let data = rd(fx, pb, Type::I64, q);
+                        for i in 0..8 {
+                            let c = rd(fx, pa, Type::I8, 8 * q + i);
+                            let c = ext(fx, c, Type::I64, false);
+                            let c = fx.bcx.band_imm(c, 63);
+                            let r = fx.bcx.binary(BinaryOp::Rotr, data, c);
+                            out.push(ext(fx, r, Type::I8, false));
+                        }
                     }
                 }
                 _ if base.starts_with("vpermvar") => {
@@ -1792,6 +1814,11 @@ mod tests {
             ("permvar.hi.128", "vpermvarw", Form::Bin, 128),
             ("vpermi2var.q.256", "vpermi2q", Form::Permi2, 256),
             ("vpermi2var.hi.512", "vpermi2w", Form::Permi2, 512),
+            ("permvar.qi.512", "vpermvarb", Form::Bin, 512),
+            ("permvar.qi.128", "vpermvarb", Form::Bin, 128),
+            ("vpermi2var.qi.256", "vpermi2b", Form::Permi2, 256),
+            ("pmultishift.qb.512", "vpmultishiftqb", Form::Bin, 512),
+            ("pmultishift.qb.256", "vpmultishiftqb", Form::Bin, 256),
             ("pternlog.q.128", "vpternlogq", Form::TernLog, 128),
             ("psll.w.512", "vpsllw", Form::ShiftCount, 512),
             ("psra.q.128", "vpsraq", Form::ShiftCount, 128),
@@ -1811,7 +1838,7 @@ mod tests {
             assert_eq!(tier1(rest), Some((base.to_string(), form, bits)), "`{rest}`");
         }
         for other in [
-            "permvar.qi.512",
+            "vpshufbitqmb.512",
             "psllv.d.256",
             "mask.pmov.qd.mem.512",
             "conflict.d.512",
