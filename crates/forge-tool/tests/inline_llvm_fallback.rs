@@ -11,6 +11,7 @@
 mod common;
 
 use std::fs;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
@@ -70,6 +71,10 @@ impl Sandbox {
         )
         .unwrap();
         let calls = dir.join("calls");
+        // With `INLINE_FALLBACK_SYNC` (a directory): the retry of `dep` waits until `mid`,
+        // compiled against the metadata of its first attempt, is done, and
+        // leaves a hard link to that metadata (`dep.rmeta.before`) and its
+        // path (`dep.rmeta.path`).
         common::write_executable(
             &dir.join("bin/rustc"),
             &format!(
@@ -78,6 +83,14 @@ impl Sandbox {
                  case \" $* \" in *codegen-backend=*) be=forge ;; *) be=llvm ;; esac\n\
                  [ \"${{__FORGE_LLVM_CODEGEN:-0}}\" = 1 ] && be=forge+llvm\n\
                  [ -n \"$crate\" ] && echo \"$crate $be\" >> {calls:?}\n\
+                 if [ -n \"${{INLINE_FALLBACK_SYNC:-}}\" ] && [ \"$crate $be\" = 'mid forge' ]; then\n\
+                 \x20   {rustc:?} \"$@\"; code=$?; : > \"$INLINE_FALLBACK_SYNC/mid-done\"; exit $code\n\
+                 fi\n\
+                 if [ -n \"${{INLINE_FALLBACK_SYNC:-}}\" ] && [ \"$crate $be\" = 'dep forge+llvm' ]; then\n\
+                 \x20   i=0; while [ ! -e \"$INLINE_FALLBACK_SYNC/mid-done\" ] && [ $i -lt 600 ]; do sleep 0.1; i=$((i + 1)); done\n\
+                 \x20   out=$(printf '%s\\n' \"$@\" | grep -A1 -x -- --out-dir | tail -1)\n\
+                 \x20   for f in \"$out\"/libdep-*.rmeta; do ln \"$f\" \"$INLINE_FALLBACK_SYNC/dep.rmeta.before\" && printf '%s' \"$f\" > \"$INLINE_FALLBACK_SYNC/dep.rmeta.path\"; done\n\
+                 fi\n\
                  exec {rustc:?} \"$@\"\n",
                 rustc = toolchain_rustc(),
             ),
@@ -215,4 +228,45 @@ fn a_build_forge_compiles_runs_each_rustc_once() {
     }
     assert!(!stderr.contains("forge: warning:"), "{stderr}");
     assert_eq!(count(&stderr, "unused variable: `unused`"), 1, "{stderr}");
+}
+
+/// Cargo starts `mid` on the metadata of `dep`'s first attempt, and `mid`
+/// is done before the retry of `dep` is. The retry must leave that
+/// metadata as it is: a new `.rmeta`, even with the same bytes, is newer
+/// than `mid`, and the next build would compile `mid` and `app` again (on
+/// Windows, replacing a file another rustc has mapped fails).
+#[test]
+fn a_retry_leaves_the_metadata_cargo_used_and_the_next_build_does_nothing() {
+    let Some(plugin) = backend() else { return };
+    let sb = Sandbox::new("metadata", "");
+    let sync = sb.0.join("sync");
+    fs::create_dir_all(&sync).unwrap();
+    let sync_env = sync.to_str().unwrap();
+    let env = [("FORGE_TEST_PANIC", "dep"), ("FORGE_SCHEDULER", "0"), ("INLINE_FALLBACK_SYNC", sync_env)];
+    let out = sb.forge(&["build"], &plugin, &env);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stderr}");
+    assert_eq!(count(&stderr, "Finished `"), 1, "{stderr}");
+    assert_eq!(sb.calls("dep"), ["forge", "forge+llvm"], "{stderr}");
+    assert_eq!(sb.calls("mid"), ["forge"], "{stderr}");
+    assert!(sync.join("mid-done").exists(), "{stderr}");
+    // The file cargo announced, and `mid` read: not replaced, not written.
+    let rmeta = PathBuf::from(fs::read_to_string(sync.join("dep.rmeta.path")).expect("the retry of `dep` ran"));
+    let (before, after) = (fs::metadata(sync.join("dep.rmeta.before")).unwrap(), fs::metadata(&rmeta).unwrap());
+    assert_eq!((after.ino(), after.modified().unwrap(), after.len()), (before.ino(), before.modified().unwrap(), before.len()), "{}", rmeta.display());
+    assert_eq!(after.nlink(), 2, "{}", rmeta.display());
+    // Nothing left of where the retry wrote its own.
+    let dir = rmeta.parent().unwrap();
+    let left: Vec<_> = fs::read_dir(dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).filter(|n| n.contains("llvm-retry")).collect();
+    assert!(left.is_empty(), "{left:?}");
+    // The next build compiles nothing: cargo finds every unit fresh.
+    let out = sb.forge(&["build"], &plugin, &env);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stderr}");
+    assert_eq!(count(&stderr, "Compiling "), 0, "{stderr}");
+    for krate in ["dep", "mid", "app"] {
+        assert!(sb.calls(krate).is_empty(), "{krate}:\n{stderr}");
+    }
+    let run = Command::new(sb.0.join("ws/target/debug/app")).output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&run.stdout), "43 \"x\"\n");
 }

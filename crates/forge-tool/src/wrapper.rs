@@ -3276,6 +3276,9 @@ fn command(compiler: &[String], args: &[String], extra: &[String], sdkroot: Opti
     if let Some(sdk) = sdkroot {
         cmd.env("SDKROOT", sdk);
     }
+    // The plugin's LLVM switch is for a retry only (`run_rustc` sets it):
+    // with it, LLVM's code would be stored under the keys of Forge's.
+    cmd.env_remove(LLVM_CODEGEN_ENV);
     // `forge timings`: the plugin tags its lines with this wrapper's id.
     if crate::timings::enabled() {
         cmd.env(crate::timings::ID_ENV, crate::timings::invocation_id());
@@ -3713,11 +3716,47 @@ struct Forward<'a> {
     /// metadata's notification, which cargo must not get twice, and the
     /// warnings), counted, and not passed on again.
     seen: HashMap<&'a [u8], usize>,
-    /// Set by `run_rustc`: where, in the stderr it returns, the lines it
-    /// held back start.
-    held_from: Option<usize>,
+    /// A retry's: the directory it writes the metadata and the dep-info to
+    /// ([`retry_with_llvm`]). Their notifications are not passed on.
+    hidden: Option<&'a Path>,
+    /// Set by `run_rustc`: what it held back.
+    held: Option<Held>,
     /// A retry's: LLVM generates the code ([`LLVM_CODEGEN_ENV`]).
     llvm_codegen: bool,
+}
+
+/// What [`run_rustc`] held back of the stderr it returns: from `from` on,
+/// but the metadata's notifications (`passed`), which went to cargo as
+/// they came, for it to start the crates that depend on this one.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct Held {
+    from: usize,
+    passed: Vec<std::ops::Range<usize>>,
+}
+
+impl Held {
+    /// The lines of `stderr` cargo got.
+    fn told<'s>(&self, stderr: &'s [u8]) -> impl Iterator<Item = &'s [u8]> {
+        let before = stderr.get(..self.from).unwrap_or(stderr);
+        before.split_inclusive(|&b| b == b'\n').chain(self.passed.iter().filter_map(|r| stderr.get(r.clone())))
+    }
+
+    /// What cargo did not get of `stderr`, in order.
+    fn kept(&self, stderr: &[u8]) -> Vec<u8> {
+        let mut kept = Vec::new();
+        let mut at = self.from.min(stderr.len());
+        for r in &self.passed {
+            kept.extend_from_slice(stderr.get(at..r.start).unwrap_or_default());
+            at = r.end.max(at);
+        }
+        kept.extend_from_slice(stderr.get(at..).unwrap_or_default());
+        kept
+    }
+}
+
+/// Is this line of rustc's stderr the notification of the crate's metadata?
+fn announces_metadata(line: &[u8]) -> bool {
+    line.starts_with(b"{\"$message_type\":\"artifact\"") && contains(line, b"\"emit\":\"metadata\"")
 }
 
 /// Does this line of rustc's stderr start its failure: a JSON error (the
@@ -3735,12 +3774,11 @@ fn starts_failure(line: &[u8]) -> bool {
     line.starts_with(b"error") || (line.starts_with(b"thread '") && contains(line, b" panicked at "))
 }
 
-/// Writes the lines [`run_rustc`] held back (from `held_from` on in
-/// `stderr`) to cargo, after all.
-fn release_held(stderr: &[u8], held_from: Option<usize>) {
-    if let Some(held) = held_from.and_then(|at| stderr.get(at..)).filter(|held| !held.is_empty()) {
+/// Writes the lines [`run_rustc`] held back of `stderr` to cargo, after all.
+fn release_held(stderr: &[u8], held: Option<&Held>) {
+    if let Some(kept) = held.map(|held| held.kept(stderr)).filter(|kept| !kept.is_empty()) {
         let mut err = io::stderr();
-        let _ = err.write_all(held);
+        let _ = err.write_all(&kept);
         let _ = err.flush();
     }
 }
@@ -3789,7 +3827,7 @@ fn run_rustc<T>(
     let mut line = Vec::new();
     // Where the empty lines that wait for the next one start.
     let mut blank_from: Option<usize> = None;
-    forward.held_from = None;
+    forward.held = None;
     loop {
         line.clear();
         match reader.read_until(b'\n', &mut line) {
@@ -3808,9 +3846,9 @@ fn run_rustc<T>(
         {
             line = text.into_bytes();
         }
-        if forward.hold_failure && forward.held_from.is_none() {
+        if forward.hold_failure && forward.held.is_none() {
             if starts_failure(&line) {
-                forward.held_from = Some(blank_from.take().unwrap_or(stderr_all.len()));
+                forward.held = Some(Held { from: blank_from.take().unwrap_or(stderr_all.len()), passed: Vec::new() });
             } else if line.iter().all(u8::is_ascii_whitespace) {
                 // rustc writes an empty line before a panic: it waits for
                 // the next one.
@@ -3832,7 +3870,26 @@ fn run_rustc<T>(
                 forward.seen.remove(line.as_slice());
             }
         }
-        if forward.held_from.is_none() && !seen {
+        // A retry's metadata and dep-info, which cargo does not use.
+        if let Some(dir) = forward.hidden
+            && line.starts_with(b"{\"$message_type\":\"artifact\"")
+            && std::str::from_utf8(&line).ok().and_then(reported_artifact).is_some_and(|path| path.starts_with(dir))
+        {
+            seen = true;
+        }
+        let pass = !seen
+            && match forward.held.as_mut() {
+                None => true,
+                // Held back or not, the metadata goes on right away: cargo
+                // starts the dependents with it (a proc-macro may print
+                // `error` and compile all the same).
+                Some(held) if announces_metadata(&line) => {
+                    held.passed.push(stderr_all.len()..stderr_all.len() + line.len());
+                    true
+                }
+                Some(_) => false,
+            };
+        if pass {
             let deferred = before_line(&line);
             let mut err = io::stderr();
             let _ = err.write_all(&line);
@@ -4410,8 +4467,8 @@ struct Rerun<'a> {
     rel_out_dir: Option<(&'a str, &'a str)>,
 }
 
-/// rustc failed on a unit (`stderr`; [`run_rustc`] held back what follows
-/// `held_from`). With `retry`, a unit the backend is to blame for is
+/// rustc failed on a unit (`stderr`; [`run_rustc`] held back what `held`
+/// says). With `retry`, a unit the backend is to blame for is
 /// recorded as LLVM's, as before, and compiled again with LLVM right away
 /// ([`retry_with_llvm`]). Otherwise, or when that does not work either,
 /// the failure is noted as before ([`note_failure`]: the front-end runs
@@ -4425,7 +4482,7 @@ fn after_failure(
     marker: Option<&Path>,
     exit: Exit,
     stderr: &[u8],
-    held_from: Option<usize>,
+    held: Option<&Held>,
     started: SystemTime,
     retry: Option<&Rerun<'_>>,
 ) -> bool {
@@ -4439,12 +4496,13 @@ fn after_failure(
         // Before the retry, as without it: the next builds, and the other
         // units of this one, give the unit to LLVM without trying Forge.
         let _ = marker_store(ctx).write_file(marker, format!("{}: {reason}\n", inv.crate_name).as_bytes());
-        let held_from = held_from.unwrap_or(stderr.len());
-        match retry_with_llvm(inv, rerun, stderr, held_from) {
+        let all_told = Held { from: stderr.len(), passed: Vec::new() };
+        let held_back = held.unwrap_or(&all_told);
+        match retry_with_llvm(inv, rerun, stderr, held_back) {
             Retry::Compiled => {
                 // The panic's report is moot, and was not shown: the
                 // warning has its message.
-                if let Some(report) = ice_report(&stderr[held_from..]) {
+                if let Some(report) = ice_report(&held_back.kept(stderr)) {
                     let _ = fs::remove_file(report);
                 }
                 session_log(ctx, LLVM_RETRY, inv, 0, 0, &reason);
@@ -4455,7 +4513,7 @@ fn after_failure(
         }
     }
     if !shown {
-        release_held(stderr, held_from);
+        release_held(stderr, held);
     }
     note_failure(ctx, inv, marker, exit, stderr, started);
     false
@@ -4472,10 +4530,10 @@ enum Retry {
 }
 
 /// The backend failed on a unit; `first` is what rustc printed, and cargo
-/// got the part of it before `held_from`. Runs the same rustc command
-/// again, with LLVM generating the code ([`LLVM_CODEGEN_ENV`]), so that
-/// cargo sees one slower unit instead of a failed build the front-end runs
-/// it again for.
+/// got what `held` does not keep of it. Runs the same rustc command again,
+/// with LLVM generating the code ([`LLVM_CODEGEN_ENV`]), so that cargo
+/// sees one slower unit instead of a failed build the front-end runs it
+/// again for.
 ///
 /// The command is the same, `-Zcodegen-backend` included: the option is
 /// part of the crate's hash (its SVH), and cargo may have started the
@@ -4487,39 +4545,57 @@ enum Retry {
 /// the retry). What cargo already has of the first attempt (that
 /// notification, the warnings) is not passed on again, and what the
 /// failed attempt left is removed first.
-fn retry_with_llvm(inv: &Invocation, rerun: &Rerun<'_>, first: &[u8], held_from: usize) -> Retry {
-    let told = &first[..held_from.min(first.len())];
-    let mut forward = Forward { llvm_codegen: true, ..Forward::default() };
-    for line in told.split_inclusive(|&b| b == b'\n') {
-        *forward.seen.entry(line).or_default() += 1;
-    }
-    let announced = told
-        .split_inclusive(|&b| b == b'\n')
-        .filter(|line| contains(line, b"\"emit\":\"metadata\""))
-        .filter_map(|line| std::str::from_utf8(line).ok().and_then(reported_artifact))
-        .next_back();
-    let metadata = match &announced {
-        Some(path) => match fs::read(path) {
-            Ok(bytes) => Some((path, bytes)),
-            Err(_) => return Retry::NotRun,
-        },
+///
+/// The metadata cargo was told about stays as it is: those dependents may
+/// be reading it (on Windows, a file another process has mapped cannot be
+/// replaced), and one newer than they are would have cargo compile them
+/// again in the next build. The retry writes its metadata, and its
+/// dep-info, to a directory of its own (a second `--emit` gives the paths;
+/// they are not part of the crate's hash), which is removed once the
+/// metadata is compared.
+fn retry_with_llvm(inv: &Invocation, rerun: &Rerun<'_>, first: &[u8], held: &Held) -> Retry {
+    let told: Vec<&[u8]> = held.told(first).collect();
+    let announced = told.iter().rev().find(|line| announces_metadata(line)).and_then(|line| std::str::from_utf8(line).ok().and_then(reported_artifact));
+    let mut extra = rerun.extra.to_vec();
+    let own = match &announced {
+        Some(metadata) => {
+            let Ok(dir) = crate::private_tmp::PrivateDir::new("llvm-retry") else { return Retry::NotRun };
+            let path = dir.path().join(metadata.file_name().unwrap_or(OsStr::new("lib.rmeta")));
+            let mut emit = format!("--emit=metadata={}", path.display());
+            if inv.emit.contains(&"dep-info") {
+                emit.push_str(&format!(",dep-info={}", dir.path().join(format!("{}.d", inv.output_stem())).display()));
+            }
+            // rustc splits `--emit` at commas, and needs the path as it is.
+            if dir.path().to_str().is_none_or(|d| d.contains(',')) {
+                return Retry::NotRun;
+            }
+            extra.push(emit);
+            Some((dir, path, metadata))
+        }
         None => None,
     };
+    let mut forward = Forward { llvm_codegen: true, hidden: own.as_ref().map(|(dir, ..)| dir.path()), ..Forward::default() };
+    for line in told {
+        *forward.seen.entry(line).or_default() += 1;
+    }
     remove_partial_outputs(inv);
     // The unit's incremental directory holds what Forge compiled in earlier
-    // builds, which the same options would have rustc reuse: a new one.
-    // (Its path is not part of the crate's hash.)
-    let mut extra = rerun.extra.to_vec();
-    let incremental = if sets_incremental(rerun.args) || sets_incremental(rerun.extra) {
-        match crate::private_tmp::PrivateDir::new("llvm-retry") {
-            Ok(dir) => Some(dir),
-            Err(_) => return Retry::NotRun,
+    // builds, which the same options would have rustc reuse: a new one, in
+    // cargo's incremental directory (the same file system), as Forge's own
+    // fresh ones are. (Its path is not part of the crate's hash.)
+    let incremental = match incremental_dir(rerun.extra).or_else(|| incremental_dir(rerun.args)) {
+        Some(dir) => {
+            let forge_s = dir.file_name().is_some_and(|name| name.to_string_lossy().starts_with(FRESH_INCREMENTAL_PREFIX));
+            let cargo_s = if forge_s { dir.parent().map_or(dir.clone(), Path::to_path_buf) } else { dir };
+            match FreshIncrementalDir::create(&cargo_s) {
+                Ok(fresh) => Some(fresh),
+                Err(_) => return Retry::NotRun,
+            }
         }
-    } else {
-        None
+        None => None,
     };
-    if let Some(dir) = &incremental {
-        extra.push(format!("-Cincremental={}", dir.path().display()));
+    if let Some(fresh) = &incremental {
+        extra.push(format!("-Cincremental={}", fresh.tmp.display()));
     }
     let run = run_rustc(
         rerun.compiler,
@@ -4540,13 +4616,17 @@ fn retry_with_llvm(inv: &Invocation, rerun: &Rerun<'_>, first: &[u8], held_from:
         Ok(_) => return Retry::Failed,
         Err(_) => return Retry::NotRun,
     }
-    match metadata {
-        Some((path, before)) if fs::read(path).ok().as_deref() != Some(before.as_slice()) => {
+    if let Some((_dir, ours, metadata)) = &own {
+        let same = matches!((fs::read(metadata), fs::read(ours)), (Ok(a), Ok(b)) if a == b);
+        if !same {
             eprintln!("forge: `{}` compiled with LLVM, but its metadata is not the one cargo already used: compiling it again in a new cargo run", inv.crate_name);
-            Retry::NotRun
+            return Retry::NotRun;
         }
-        _ => Retry::Compiled,
+        // Its id says Forge compiled the crate: the keys of the crates
+        // compiled against it from now on take its bytes instead.
+        let _ = fs::remove_file(id_file(metadata));
     }
+    Retry::Compiled
 }
 
 /// Removes what a failed attempt on a unit may have left in its output
@@ -4576,20 +4656,24 @@ fn ice_report(stderr: &[u8]) -> Option<PathBuf> {
     (name.starts_with("rustc-ice-") && name.ends_with(".txt")).then_some(path)
 }
 
-/// Do these rustc arguments (or the ones of cargo's response file, when
-/// they are one `@path`) set `-C incremental`?
-fn sets_incremental(args: &[String]) -> bool {
+/// The directory of the last `-C incremental` of these rustc arguments (or
+/// of cargo's response file, when they are one `@path`): rustc's.
+fn incremental_dir(args: &[String]) -> Option<PathBuf> {
     if let [arg] = args
         && let Some(path) = arg.strip_prefix('@')
     {
-        return fs::read_to_string(path).is_ok_and(|text| sets_incremental(&text.lines().map(str::to_owned).collect::<Vec<_>>()));
+        return incremental_dir(&fs::read_to_string(path).ok()?.lines().map(str::to_owned).collect::<Vec<_>>());
     }
     let mut after_flag = false;
-    args.iter().any(|arg| {
+    let mut dir = None;
+    for arg in args {
         let option = if after_flag { Some(arg.as_str()) } else { arg.strip_prefix("-C").or_else(|| arg.strip_prefix("--codegen=")) };
         after_flag = arg == "-C" || arg == "--codegen";
-        option.is_some_and(|o| o.starts_with("incremental="))
-    })
+        if let Some(path) = option.and_then(|o| o.strip_prefix("incremental=")) {
+            dir = Some(PathBuf::from(path));
+        }
+    }
+    dir
 }
 
 /// `--no-llvm-fallback` keeps this unit on Forge: target code. Host code
@@ -4744,6 +4828,10 @@ fn materialize_pending_incremental(store: &Store, incr_dir: &Path, stem: &str) -
     store.restore_incremental_session(&session, incr_dir).unwrap_or(false)
 }
 
+/// The name of the incremental directories Forge gives rustc in cargo's
+/// ([`FreshIncrementalDir`]) starts with this.
+const FRESH_INCREMENTAL_PREFIX: &str = ".forge-fresh-";
+
 struct FreshIncrementalDir {
     tmp: PathBuf,
     real_incr_dir: PathBuf,
@@ -4753,10 +4841,10 @@ impl FreshIncrementalDir {
     fn create(real_incr_dir: &Path) -> io::Result<Self> {
         static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         fs::create_dir_all(real_incr_dir)?;
-        store::cleanup_stale_temp_dirs(real_incr_dir, ".forge-fresh-", std::time::Duration::from_secs(3600));
+        store::cleanup_stale_temp_dirs(real_incr_dir, FRESH_INCREMENTAL_PREFIX, std::time::Duration::from_secs(3600));
         let tmp = loop {
             let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let candidate = real_incr_dir.join(format!(".forge-fresh-{}-{n}", std::process::id()));
+            let candidate = real_incr_dir.join(format!("{FRESH_INCREMENTAL_PREFIX}{}-{n}", std::process::id()));
             match fs::create_dir(&candidate) {
                 Ok(()) => break candidate,
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
@@ -5510,12 +5598,12 @@ impl Unit<'_> {
                 rel_out_dir: self.incr.rel_out_dir,
             };
             let retry = self.inline_retry.then_some(&rerun);
-            if !after_failure(self.ctx, self.inv, self.llvm_only_marker, exit, &stderr_all, forward.held_from, started, retry) {
+            if !after_failure(self.ctx, self.inv, self.llvm_only_marker, exit, &stderr_all, forward.held.as_ref(), started, retry) {
                 return (exit.code.unwrap_or(1), store::InflightOutcome::Failed);
             }
             retried = true;
         } else {
-            release_held(&stderr_all, forward.held_from);
+            release_held(&stderr_all, forward.held.as_ref());
         }
         let ms = clock.elapsed().as_millis() as u64;
         if self.paths.remapped().next().is_some() || self.incr.rel_out_dir.is_some() {
@@ -6996,13 +7084,13 @@ fn run_unit(
         }
         return match run {
             Ok((Exit { code: Some(0), .. }, stderr, _)) => {
-                release_held(&stderr, forward.held_from);
+                release_held(&stderr, forward.held.as_ref());
                 0
             }
             Ok((exit, stderr, _)) => {
                 let rerun = Rerun { compiler, args: rargs, extra: &extra, sdkroot, bootstrap, paths: None, job: Some(job), rel_out_dir: None };
                 let retry = inline_retry.then_some(&rerun);
-                if after_failure(ctx, inv, marker, exit, &stderr, forward.held_from, started, retry) { 0 } else { exit.code.unwrap_or(1) }
+                if after_failure(ctx, inv, marker, exit, &stderr, forward.held.as_ref(), started, retry) { 0 } else { exit.code.unwrap_or(1) }
             }
             Err(_) => exec_plain_with_job(compiler, rargs, &extra, sdkroot, bootstrap, Some(job)),
         };
@@ -7944,18 +8032,46 @@ mod tests {
         let mut forward = Forward { hold_failure: true, ..Forward::default() };
         let (exit, stderr, _) = run(&mut forward);
         assert_eq!(exit.code, Some(101));
-        let at = forward.held_from.unwrap();
-        assert_eq!(&stderr[..at], format!("{artifact}\n{warning}\n").as_bytes());
-        assert_eq!(&stderr[at..], b"\nthread 'rustc' (7) panicked at a.rs:1:2:\nboom\n");
+        let held = forward.held.clone().unwrap();
+        assert_eq!(held, Held { from: artifact.len() + warning.len() + 2, passed: vec![] });
+        assert_eq!(held.told(&stderr).collect::<Vec<_>>(), [format!("{artifact}\n").as_bytes(), format!("{warning}\n").as_bytes()]);
+        assert_eq!(held.kept(&stderr), b"\nthread 'rustc' (7) panicked at a.rs:1:2:\nboom\n");
         // A unit that is not retried holds nothing back.
         let mut forward = Forward::default();
         assert_eq!(run(&mut forward).1, stderr);
-        assert_eq!(forward.held_from, None);
+        assert_eq!(forward.held, None);
         // An empty line not followed by a failure goes on.
         let (compiler, args) = sh("printf '%s\\n' a '' b >&2");
         let mut forward = Forward { hold_failure: true, ..Forward::default() };
         let (exit, stderr, _) = run_rustc(&compiler, &args, &[], None, false, None, None, None, &mut forward, |_| {}, |_| {}).unwrap();
-        assert_eq!((exit.code, forward.held_from, stderr.as_slice()), (Some(0), None, b"a\n\nb\n".as_slice()));
+        assert_eq!((exit.code, forward.held.clone(), stderr.as_slice()), (Some(0), None, b"a\n\nb\n".as_slice()));
+        // Held back or not, the metadata goes on as it comes: a proc-macro
+        // that prints `error` does not keep cargo from starting the
+        // dependents. What follows it waits, as the line before it does.
+        let noisy = "error: printed by a proc-macro";
+        let (compiler, args) = sh(&format!("printf '%s\\n' '{noisy}' '{artifact}' '{warning}' >&2"));
+        let mut forward = Forward { hold_failure: true, ..Forward::default() };
+        let mut passed = Vec::new();
+        let (exit, stderr, _) = run_rustc(&compiler, &args, &[], None, false, None, None, None, &mut forward, |line| passed.push(line.to_vec()), |_| {}).unwrap();
+        assert_eq!(exit.code, Some(0));
+        assert_eq!(passed, [format!("{artifact}\n").into_bytes()]);
+        let held = forward.held.clone().unwrap();
+        let at = noisy.len() + 1;
+        assert_eq!((held.from, held.passed.len()), (0, 1));
+        assert_eq!(held.passed[0], at..at + artifact.len() + 1);
+        assert_eq!(held.told(&stderr).collect::<Vec<_>>(), [format!("{artifact}\n").as_bytes()]);
+        assert_eq!(held.kept(&stderr), format!("{noisy}\n{warning}\n").into_bytes());
+        // A retry's metadata and dep-info, in a directory of its own, do not
+        // go on: cargo has the metadata it started the dependents with.
+        let own = r#"{"$message_type":"artifact","artifact":"/own/x.rmeta","emit":"metadata"}"#;
+        let own_d = r#"{"$message_type":"artifact","artifact":"/own/x.d","emit":"dep-info"}"#;
+        let rlib = r#"{"$message_type":"artifact","artifact":"/out/x.rlib","emit":"link"}"#;
+        let (compiler, args) = sh(&format!("printf '%s\\n' '{own_d}' '{own}' '{rlib}' >&2"));
+        let mut forward = Forward { hidden: Some(Path::new("/own")), ..Forward::default() };
+        let mut passed = Vec::new();
+        let (_, stderr, _) = run_rustc(&compiler, &args, &[], None, false, None, None, None, &mut forward, |line| passed.push(line.to_vec()), |_| {}).unwrap();
+        assert_eq!(passed, [format!("{rlib}\n").into_bytes()]);
+        assert_eq!(stderr, format!("{own_d}\n{own}\n{rlib}\n").into_bytes());
         // A retry's: the lines cargo has are counted off, once each.
         let first = format!("{artifact}\n{warning}\n{warning}\n");
         let mut forward = Forward::default();
@@ -7991,14 +8107,19 @@ mod tests {
         }
 
         /// The script: writes the metadata (`meta`, `retry_meta` when LLVM
-        /// compiles), then fails as `failure` says unless LLVM compiles.
+        /// compiles) where `--emit` says, then fails as `failure` says unless
+        /// LLVM compiles. A retry leaves a hard link to the metadata of the
+        /// first attempt (`before`), and its arguments (`retry-args`).
         fn script(&self, failure: &str, retry_meta: &str) -> String {
-            let (out, calls) = (&self.out, self.calls.display());
+            let (out, calls, dir) = (&self.out, self.calls.display(), self.f.dir.display());
             format!(
                 r#"echo "${{__FORGE_LLVM_CODEGEN:-0}}" >> {calls}
                 if [ "${{__FORGE_LLVM_CODEGEN:-0}}" = 1 ]; then meta='{retry_meta}'; else meta=meta; fi
-                printf '%s' "$meta" > {out}/libfoo-abc.rmeta
-                printf '%s\n' '{{"$message_type":"artifact","artifact":"{out}/libfoo-abc.rmeta","emit":"metadata"}}' >&2
+                rmeta={out}/libfoo-abc.rmeta
+                for arg in "$0" "$@"; do case $arg in --emit=metadata=*) rmeta=${{arg#--emit=metadata=}}; rmeta=${{rmeta%%,*}} ;; esac; done
+                if [ "${{__FORGE_LLVM_CODEGEN:-0}}" = 1 ]; then ln -f {out}/libfoo-abc.rmeta {dir}/before; printf '%s\n' "$0" "$@" > {dir}/retry-args; fi
+                printf '%s' "$meta" > "$rmeta"
+                printf '{{"$message_type":"artifact","artifact":"%s","emit":"metadata"}}\n' "$rmeta" >&2
                 printf '%s\n' '{{"$message_type":"diagnostic","message":"unused variable","code":null,"level":"warning"}}' >&2
                 if [ "${{__FORGE_LLVM_CODEGEN:-0}}" != 1 ] && [ -n '{failure}' ]; then printf '%s\n' '{failure}' >&2; exit 101; fi
                 printf rlib > {out}/libfoo-abc.rlib
@@ -8009,6 +8130,11 @@ mod tests {
         /// Compiles the unit with `ctx`'s settings: its exit code, and the
         /// value of `__FORGE_LLVM_CODEGEN` in each rustc it ran.
         fn compile(&self, ctx: &Ctx, script: &str) -> (i32, String) {
+            self.compile_with(ctx, script, &[])
+        }
+
+        /// [`RetryCase::compile`], with these arguments after the script's.
+        fn compile_with(&self, ctx: &Ctx, script: &str, extra: &[String]) -> (i32, String) {
             let _ = fs::remove_file(&self.calls);
             let cmd = self.f.cmdline();
             let inv = parse_invocation(&cmd).unwrap();
@@ -8030,8 +8156,17 @@ mod tests {
                 key_parts: None,
             };
             let (compiler, args) = sh(script);
-            let code = unit.compile(&compiler, &args, &[], None, &HashMap::new());
+            let code = unit.compile(&compiler, &args, extra, None, &HashMap::new());
             (code, fs::read_to_string(&self.calls).unwrap_or_default())
+        }
+
+        /// The arguments the retry was given after the script's.
+        fn retry_args(&self) -> Vec<String> {
+            fs::read_to_string(self.f.dir.join("retry-args")).unwrap().lines().map(str::to_owned).collect()
+        }
+
+        fn rmeta(&self) -> PathBuf {
+            Path::new(&self.out).join("libfoo-abc.rmeta")
         }
 
         fn marker(&self, ctx: &Ctx) -> PathBuf {
@@ -8048,6 +8183,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_unit_the_backend_fails_on_is_compiled_with_llvm_in_the_same_call() {
+        use std::os::unix::fs::MetadataExt;
         let c = RetryCase::new("llvm-retry");
         let (code, calls) = c.compile(&c.f.ctx, &c.script(UNSUPPORTED, "meta"));
         assert_eq!((code, calls.as_str()), (0, "0\n1\n"), "{}", c.log());
@@ -8061,6 +8197,44 @@ mod tests {
         assert_eq!(fs::read(format!("{}/libfoo-abc.rlib", c.out)).unwrap(), b"rlib");
         // LLVM's outputs are not stored under the key of Forge's.
         assert!(Store::new(&c.f.ctx.store_root).manifests("k1-of-foo").next().is_none());
+        // The metadata cargo was told about is the first attempt's file, as
+        // it was: the retry wrote its own somewhere else, now removed.
+        let (rmeta, before) = (fs::metadata(c.rmeta()).unwrap(), fs::metadata(c.f.dir.join("before")).unwrap());
+        assert_eq!((rmeta.ino(), rmeta.mtime(), rmeta.mtime_nsec(), rmeta.nlink()), (before.ino(), before.mtime(), before.mtime_nsec(), 2));
+        assert_eq!(fs::read(c.rmeta()).unwrap(), b"meta");
+        let args = c.retry_args();
+        let emit = args.iter().find_map(|a| a.strip_prefix("--emit=metadata=")).expect("the retry's metadata goes elsewhere");
+        let (own, depinfo) = emit.split_once(",dep-info=").unwrap();
+        assert_eq!(Path::new(own).file_name().unwrap(), "libfoo-abc.rmeta");
+        assert_eq!(Path::new(depinfo).file_name().unwrap(), "foo-abc.d");
+        assert_eq!(Path::new(own).parent(), Path::new(depinfo).parent());
+        assert!(!Path::new(own).parent().unwrap().exists(), "{own}");
+        // Nor does its id say that Forge compiled it: the crates compiled
+        // against it from now on take its bytes.
+        assert!(!id_file(&c.rmeta()).exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_retry_s_incremental_directory_is_a_new_one_in_cargo_s() {
+        let c = RetryCase::new("llvm-retry-incremental");
+        let cargo_s = c.f.dir.join("proj/target/release/incremental");
+        let (code, _) = c.compile_with(&c.f.ctx, &c.script(UNSUPPORTED, "meta"), &[format!("-Cincremental={}", cargo_s.display())]);
+        assert_eq!(code, 0, "{}", c.log());
+        let args = c.retry_args();
+        let ours = args.iter().filter_map(|a| a.strip_prefix("-Cincremental=")).next_back().unwrap();
+        let ours = Path::new(ours);
+        assert_eq!(ours.parent(), Some(cargo_s.as_path()));
+        assert!(ours.file_name().unwrap().to_str().unwrap().starts_with(FRESH_INCREMENTAL_PREFIX), "{}", ours.display());
+        assert!(!ours.exists() && cargo_s.is_dir());
+        // Forge's own fresh directory in it: the new one is next to it.
+        let fresh = cargo_s.join(format!("{FRESH_INCREMENTAL_PREFIX}1-0"));
+        let (code, _) = c.compile_with(&c.f.ctx, &c.script(UNSUPPORTED, "meta"), &["-C".into(), format!("incremental={}", fresh.display())]);
+        assert_eq!(code, 0, "{}", c.log());
+        let args = c.retry_args();
+        let ours = args.iter().filter_map(|a| a.strip_prefix("-Cincremental=")).next_back().unwrap();
+        assert_eq!(Path::new(ours).parent(), Some(cargo_s.as_path()));
+        assert_ne!(Path::new(ours), fresh);
     }
 
     #[cfg(unix)]
@@ -8069,6 +8243,7 @@ mod tests {
         let c = RetryCase::new("llvm-retry-other-meta");
         let (code, calls) = c.compile(&c.f.ctx, &c.script(UNSUPPORTED, "other"));
         assert_eq!((code, calls.as_str()), (101, "0\n1\n"));
+        assert_eq!(fs::read(c.rmeta()).unwrap(), b"meta");
         // As without the retry: the front-end runs cargo again.
         let log = c.log();
         assert!(log.starts_with("fallback\tfoo\t0\t0\tforge failed to compile foo.abc-cgu.0: unsupported\n"), "{log}");
@@ -8110,6 +8285,15 @@ mod tests {
         assert!(!c.marker(&c.f.ctx).exists());
         let log = c.log();
         assert!(log.starts_with("miss\tfoo\t") && !log.contains(LLVM_RETRY), "{log}");
+        assert!(id_file(&c.rmeta()).exists());
+    }
+
+    #[test]
+    fn only_a_retry_gives_the_plugin_its_llvm_switch() {
+        // Not passed on from the environment: LLVM's code would be stored
+        // under the keys of Forge's.
+        let cmd = command(&["rustc".into()], &[], &[], None, false);
+        assert!(cmd.get_envs().any(|(name, value)| name == LLVM_CODEGEN_ENV && value.is_none()));
     }
 
     #[test]
@@ -8131,18 +8315,21 @@ mod tests {
             assert!(out.join(name).exists(), "{name}");
         }
         let args = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let i = Some(PathBuf::from("/i"));
         for set in [&["-C", "incremental=/i"][..], &["-Cincremental=/i"], &["--codegen", "incremental=/i"], &["--codegen=incremental=/i"]] {
-            assert!(sets_incremental(&args(set)), "{set:?}");
+            assert_eq!(incremental_dir(&args(set)), i, "{set:?}");
         }
         for unset in [&["-C", "opt-level=3"][..], &["-Copt-level=3", "incremental=/i"], &[]] {
-            assert!(!sets_incremental(&args(unset)), "{unset:?}");
+            assert_eq!(incremental_dir(&args(unset)), None, "{unset:?}");
         }
+        // The last one is rustc's.
+        assert_eq!(incremental_dir(&args(&["-Cincremental=/x", "-C", "incremental=/i"])), i);
         // Cargo's response file.
         let file = f.dir.join("args");
         fs::write(&file, "--crate-name\nfoo\n-C\nincremental=/i\n").unwrap();
-        assert!(sets_incremental(&[format!("@{}", file.display())]));
+        assert_eq!(incremental_dir(&[format!("@{}", file.display())]), i);
         fs::write(&file, "--crate-name\nfoo\n").unwrap();
-        assert!(!sets_incremental(&[format!("@{}", file.display())]));
+        assert_eq!(incremental_dir(&[format!("@{}", file.display())]), None);
         // The report of a panic, as rustc names it.
         let said = b"error: the compiler unexpectedly panicked. This is a bug\n\n\
             note: please attach the file at `/w/dep/rustc-ice-2026-12-11T17_55_01-34159.txt` to your bug report\n";
