@@ -6147,9 +6147,9 @@ impl Emitter<'_> {
                 self.finish_call(start, self.infos[info as usize].nounwind);
             }
             // rbx is callee-saved and `cpuid` writes it: r8 keeps it.
-            MInst::RawCall { kind: 0, .. } => {
+            MInst::RawCall { kind: 0, win64_args, .. } => {
                 self.unwind_barriers.push(self.pos());
-                let (leaf, subleaf) = if self.frame.win64 { (RCX, RDX) } else { (RDI, RSI) };
+                let (leaf, subleaf) = if win64_args { (RCX, RDX) } else { (RDI, RSI) };
                 self.mov_rr(Sz::L, hw(RAX), hw(leaf));
                 self.mov_rr(Sz::L, hw(RCX), hw(subleaf));
                 self.code.extend_from_slice(&[
@@ -6164,9 +6164,9 @@ impl Emitter<'_> {
                 0x4C, 0x89, 0xC3, // mov rbx, r8
                 ]);
             }
-            MInst::RawCall { .. } => {
+            MInst::RawCall { win64_args, .. } => {
                 self.unwind_barriers.push(self.pos());
-                if !self.frame.win64 { self.mov_rr(Sz::L, hw(RCX), hw(RDI)); }
+                if !win64_args { self.mov_rr(Sz::L, hw(RCX), hw(RDI)); }
                 self.code.extend_from_slice(&[
                 0x0F, 0x01, 0xD0, // xgetbv
                 0x89, 0xC0, // mov eax, eax

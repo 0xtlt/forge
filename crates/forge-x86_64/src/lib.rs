@@ -42,6 +42,12 @@
 /// Shared registry of `__forge_x86_*` backend pseudo-op intrinsics and the
 /// `__forge_x86_asm_` inline-assembly prefix.
 ///
+/// Calls to functions with this prefix are single instructions the backend
+/// emits in place of the call. CPUID/XGETBV take their arguments in the
+/// call ABI registers, use eax/ecx for the instruction, and return in the
+/// Forge result registers (System V-style: rax/rdx); SSE min/max use
+/// ordinary vector operands:
+///
 /// Calls to imported functions matching [`X86_INTRINSICS`] are lowered in place
 /// by [`lower`] to single x86-64 instructions instead of emitting a normal call.
 /// Defining the canonical table in `forge_ir::x86_intrinsic` keeps `forge-opt`
