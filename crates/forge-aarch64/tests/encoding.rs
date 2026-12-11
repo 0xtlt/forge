@@ -67,6 +67,10 @@ fn cases() -> Vec<(String, Vec<u32>)> {
     c("ror w1, w2, w3", enc_alu_rrr(Rorv, Size::W, 1, 2, 3));
     c("smulh x1, x2, x3", enc_alu_rrr(Smulh, Size::X, 1, 2, 3));
     c("umulh x1, x2, x3", enc_alu_rrr(Umulh, Size::X, 1, 2, 3));
+    c("adc x1, x2, x3", enc_alu_rrr(Adc, Size::X, 1, 2, 3));
+    c("adc w1, w2, w3", enc_alu_rrr(Adc, Size::W, 1, 2, 3));
+    c("sbc x9, x10, xzr", enc_alu_rrr(Sbc, Size::X, 9, 10, 31));
+    c("sbc w1, wzr, w30", enc_alu_rrr(Sbc, Size::W, 1, 31, 30));
     // shifted
     c("add x1, x2, x3, lsl #5", enc_alu_rrr_shift(Add, Size::X, 1, 2, 3, ShiftOp::Lsl, 5));
     c("sub w1, w2, w3, lsr #31", enc_alu_rrr_shift(Sub, Size::W, 1, 2, 3, ShiftOp::Lsr, 31));
@@ -1115,6 +1119,31 @@ fn boolean_comparisons_use_conditional_compare() {
 
 
 #[test]
+fn multiplies_by_a_successor_are_one_madd() {
+    use forge_aarch64::abi::Platform;
+    use forge_aarch64::lower::{Lower, LowerCtx};
+    use forge_ir::parse::parse_module;
+
+    let lower = |body: &str| -> Vec<MInst> {
+        let src = format!("func @f(i32, i32) -> i32 export {{\nblock0(x: i32, y: i32):\n{body}}}\n");
+        let m = parse_module(&src).unwrap_or_else(|e| panic!("{e}\n{src}"));
+        let f = m.body(m.decls.func_by_name("f").unwrap()).unwrap();
+        let mut c = LowerCtx::default();
+        Lower { f, decls: &m.decls, c: &mut c, platform: Platform::Darwin, lse: true, crc: true, dotprod: true, fp16: true, x18: false, cur_block: 0 }.run().unwrap();
+        std::mem::take(&mut c.insts)
+    };
+    // `s * (s + 1)`: `madd s, s, s`, no `add #1`; `x * (1 + y)` too.
+    let madd = |v: &[MInst]| v.iter().filter(|i| matches!(**i, MInst::AluRRRR { op: Alu3Op::Madd, rn, ra, .. } if rn == ra)).count();
+    for body in ["  o = iconst.i32 1\n  t = iadd x, o\n  r = imul x, t\n  return r\n", "  o = iconst.i32 1\n  t = iadd o, y\n  r = imul t, x\n  return r\n"] {
+        let v = lower(body);
+        assert_eq!((madd(&v), v.iter().filter(|i| matches!(i, MInst::AluRRImm12 { .. })).count()), (1, 0), "{v:?}");
+    }
+    // `x + 1` is read again: `add; mul`.
+    let v = lower("  o = iconst.i32 1\n  t = iadd y, o\n  r0 = imul x, t\n  r = bxor r0, t\n  return r\n");
+    assert_eq!(madd(&v), 0, "{v:?}");
+}
+
+#[test]
 fn flags_feed_selects_and_increments_without_a_cset() {
     use forge_aarch64::abi::Platform;
     use forge_aarch64::lower::{Lower, LowerCtx};
@@ -1163,10 +1192,64 @@ fn flags_feed_selects_and_increments_without_a_cset() {
     let v = lower("a: i64, b: i64", satsub);
     assert_eq!((count(&v, &cset), count(&v, &tst), count(&v, &arith(AluOp::Subs)), count(&v, &csel)), (0, 0, 1, 1), "{v:?}");
 
-    // The carry into the high half of a 128-bit sum: `adds; cinc`.
+    // The carry into the high half of a 128-bit sum: `adds; adc`, the
+    // `adc` right after the `adds` (nothing between them touches NZCV).
     let carry = "  lo, c = uadd_overflow alo, blo\n  cx = uext.i64 c\n  t = iadd ahi, bhi\n  hi = iadd t, cx\n  r = bxor hi, lo\n  return r\n";
     let v = lower("alo: i64, ahi: i64, blo: i64, bhi: i64", carry);
-    assert_eq!((count(&v, &cset), count(&v, &cinc), count(&v, &arith(AluOp::Adds))), (0, 1, 1), "{v:?}");
+    let adc = |op: AluOp| move |i: &MInst| matches!(*i, MInst::AluRRR { op: o, .. } if o == op);
+    assert_eq!(
+        (count(&v, &cset), count(&v, &cinc), count(&v, &arith(AluOp::Add)), count(&v, &arith(AluOp::Adds)), count(&v, &adc(AluOp::Adc))),
+        (0, 0, 0, 1, 1),
+        "{v:?}"
+    );
+    let at = v.iter().position(|i| adc(AluOp::Adc)(i)).unwrap();
+    assert!(arith(AluOp::Adds)(&v[at - 1]), "{v:?}");
+    // The other way round, and with a sum whose operands are both read.
+    let swapped = carry.replace("hi = iadd t, cx", "hi = iadd cx, t");
+    let v = lower("alo: i64, ahi: i64, blo: i64, bhi: i64", &swapped);
+    assert_eq!((count(&v, &cinc), count(&v, &adc(AluOp::Adc))), (0, 1), "{v:?}");
+    // The sum of the high halves is used elsewhere too: it stays, `cinc`.
+    let shared = carry.replace("r = bxor hi, lo", "r0 = bxor hi, lo\n  r = bxor r0, t");
+    let v = lower("alo: i64, ahi: i64, blo: i64, bhi: i64", &shared);
+    assert_eq!((count(&v, &cinc), count(&v, &adc(AluOp::Adc)), count(&v, &arith(AluOp::Add))), (1, 0, 1), "{v:?}");
+    // Two carries into one high half (`c1 += c0 >> 51` after `c1`'s own
+    // last product): `adc` for the first, `cinc` for the second; no 0/1
+    // value in a register.
+    let two = "  lo, c = uadd_overflow alo, blo\n  cx = uext.i64 c\n  t = iadd ahi, bhi\n  hi = iadd t, cx\n  lo2, c2 = uadd_overflow lo, k\n  cx2 = uext.i64 c2\n  hi2 = iadd hi, cx2\n  r = bxor hi2, lo2\n  return r\n";
+    let v = lower("alo: i64, ahi: i64, blo: i64, bhi: i64, k: i64", two);
+    assert_eq!(
+        (count(&v, &cset), count(&v, &cinc), count(&v, &arith(AluOp::Add)), count(&v, &adc(AluOp::Adc)), count(&v, &arith(AluOp::Adds))),
+        (0, 1, 0, 1, 2),
+        "{v:?}"
+    );
+    // A widened word is no 0/1 value: `adc` takes it.
+    let wide = "  lo, c = uadd_overflow alo, blo\n  cx = uext.i64 c\n  w = trunc.i32 bhi\n  wx = uext.i64 w\n  t = iadd ahi, wx\n  hi = iadd t, cx\n  r = bxor hi, lo\n  return r\n";
+    let v = lower("alo: i64, ahi: i64, blo: i64, bhi: i64", wide);
+    assert_eq!((count(&v, &cinc), count(&v, &adc(AluOp::Adc))), (0, 1), "{v:?}");
+    // A borrow is no carry: `x + borrow` stays `subs; cinc lo`.
+    let borrow_add = "  lo, c = usub_overflow alo, blo\n  cx = uext.i64 c\n  t = iadd ahi, bhi\n  hi = iadd t, cx\n  r = bxor hi, lo\n  return r\n";
+    let v = lower("alo: i64, ahi: i64, blo: i64, bhi: i64", borrow_add);
+    assert_eq!((count(&v, &cinc), count(&v, &adc(AluOp::Adc)), count(&v, &adc(AluOp::Sbc))), (1, 0, 0), "{v:?}");
+    // The borrow out of the low half of a 128-bit difference: `subs; sbc`.
+    let borrow = "  lo, c = usub_overflow alo, blo\n  cx = uext.i64 c\n  t = isub ahi, bhi\n  hi = isub t, cx\n  r = bxor hi, lo\n  return r\n";
+    let v = lower("alo: i64, ahi: i64, blo: i64, bhi: i64", borrow);
+    assert_eq!(
+        (count(&v, &cset), count(&v, &arith(AluOp::Sub)), count(&v, &arith(AluOp::Subs)), count(&v, &adc(AluOp::Sbc))),
+        (0, 0, 1, 1),
+        "{v:?}"
+    );
+    let at = v.iter().position(|i| adc(AluOp::Sbc)(i)).unwrap();
+    assert!(arith(AluOp::Subs)(&v[at - 1]), "{v:?}");
+    // `x - borrow` alone: `sbc x, xzr`; `0 - borrow`: `sbc xzr, xzr`.
+    let minus = "  lo, c = usub_overflow a, b\n  cx = uext.i64 c\n  hi = isub x, cx\n  r = bxor hi, lo\n  return r\n";
+    let v = lower("a: i64, b: i64, x: i64", minus);
+    assert!(v.iter().any(|i| matches!(*i, MInst::AluRRR { op: AluOp::Sbc, rm, rn, .. } if rm == zr() && rn != zr())), "{v:?}");
+    assert_eq!(count(&v, &cset), 0, "{v:?}");
+    let v = lower("a: i64, b: i64, x: i64", &minus.replace("hi = isub x, cx", "z = iconst.i64 0\n  hi = isub z, cx"));
+    assert!(v.iter().any(|i| matches!(*i, MInst::AluRRR { op: AluOp::Sbc, rm, rn, .. } if rm == zr() && rn == zr())), "{v:?}");
+    // A carry is no borrow: `x - carry` takes the 0/1 value.
+    let v = lower("a: i64, b: i64, x: i64", &minus.replace("usub_overflow", "uadd_overflow"));
+    assert_eq!(count(&v, &adc(AluOp::Sbc)), 0, "{v:?}");
 
     // A select sunk into the jump that passes it on: the subtraction must
     // stay before `w`, which reads its value, so its flag is made and tested.

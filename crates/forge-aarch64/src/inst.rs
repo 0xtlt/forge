@@ -88,6 +88,17 @@ pub enum AluOp {
     Crc32ch,
     Crc32cw,
     Crc32cx,
+    // Add / subtract with carry: rd = rn + rm + C, rd = rn - rm - !C. They
+    // read NZCV (and leave it alone).
+    Adc,
+    Sbc,
+}
+
+impl AluOp {
+    /// Reads NZCV (`adc` / `sbc`).
+    pub fn reads_flags(self) -> bool {
+        matches!(self, AluOp::Adc | AluOp::Sbc)
+    }
 }
 
 /// Crypto extension instructions (AES, SHA-1, SHA-256, SHA-512, SHA-3,
