@@ -369,6 +369,58 @@ fn small_switch(f: &mut Function, b: Block, t: Inst, arg: Value, table: SwitchRe
     true
 }
 
+/// The largest value `v` may hold, from its definition: a mask by a
+/// constant, or a zero extension of a narrower value.
+fn max_value(f: &Function, v: Value) -> u64 {
+    let ty_mask = f.value_type(v).mask();
+    match f.value_inst_data(v) {
+        Some(&InstData::Binary { op: BinaryOp::Band, args }) => {
+            args.iter().filter_map(|&a| iconst_of(f, a)).map(|(_, c)| c as u64 & ty_mask).min().unwrap_or(ty_mask)
+        }
+        Some(&InstData::Unary { op: UnaryOp::Uext, arg, .. }) => f.value_type(arg).mask() & ty_mask,
+        _ => ty_mask,
+    }
+}
+
+/// Values a switch covers before its default is known to be dead.
+const MAX_COVERED: u64 = 1024;
+
+/// A switch whose cases cover every value its selector may hold never
+/// takes its default (`match len & 3 { 0 => .., 1 => .., 2 => .., 3 => .. }`
+/// keeps a panic there): the edge most cases share becomes the default,
+/// and those cases go. One compare less on the way to each arm, and the
+/// panic is unreachable.
+fn covered_default(f: &mut Function, arg: Value, table: SwitchRef) -> bool {
+    let max = max_value(f, arg);
+    let sw = &f.switches[table.index()];
+    if max >= MAX_COVERED || (sw.cases.len() as u64) <= max {
+        return false;
+    }
+    let mut seen = vec![false; max as usize + 1];
+    for &(k, _) in &sw.cases {
+        if let Some(s) = seen.get_mut(k as usize) {
+            *s = true;
+        }
+    }
+    if !seen.iter().all(|&s| s) {
+        return false;
+    }
+    // The first case of each key decides; the most shared edge wins.
+    let mut firsts: SmallVec<[(u64, BlockCall); 8]> = SmallVec::new();
+    for &(k, bc) in &sw.cases {
+        if k <= max && !firsts.iter().any(|&(o, _)| o == k) {
+            firsts.push((k, bc));
+        }
+    }
+    let count = |bc: &BlockCall| firsts.iter().filter(|(_, o)| same_args(f, o, bc)).count();
+    let Some(&(_, new_default)) = firsts.iter().max_by_key(|(k, bc)| (count(bc), *k)) else { return false };
+    firsts.retain(|(_, bc)| !same_args(f, bc, &new_default));
+    let sw = &mut f.switches[table.index()];
+    sw.cases = firsts.into_iter().collect();
+    sw.default = new_default;
+    true
+}
+
 /// Folds terminators whose outcome is known.
 pub fn fold_branches(f: &mut Function) -> bool {
     fold_branches_inner(f, None)
@@ -429,8 +481,11 @@ fn fold_branches_inner(f: &mut Function, cx: Option<&PassCtx>) -> bool {
                 });
                 changed |= cases.len() != n0;
                 f.switches[table.index()].cases = cases;
+                changed |= covered_default(f, arg, table);
                 if f.switches[table.index()].cases.is_empty() {
-                    f.insts[t.index()] = InstData::Jump { dest: default };
+                    // The default may be a case's edge now.
+                    let dest = f.switches[table.index()].default;
+                    f.insts[t.index()] = InstData::Jump { dest };
                     changed = true;
                 } else {
                     changed |= small_switch(f, b, t, arg, table);
@@ -1635,6 +1690,50 @@ block3:
         for (lo0, hi0) in [(0i32, 0), (0, 5), (3, 7), (10, 4)] {
             let args = [Val::i32(lo0), Val::i32(hi0)];
             check_refines(&run_outcome(&orig, id, &args, 500), &run_outcome(&m, id, &args, 500)).unwrap();
+        }
+    }
+
+    /// `match len & 3` with all four arms: the default (a panic) can never
+    /// run, so the edge most cases share takes its place and the panic
+    /// goes. A mask that leaves a value uncovered keeps the default.
+    #[test]
+    fn a_switch_that_covers_its_selector_drops_its_default() {
+        let src = |mask: u64, cases: &str| format!(r#"
+decl @panic() import noreturn
+func @f(i64) -> i64 export {{
+block0(x: i64):
+  k = iconst.i64 {mask}
+  m = band x, k
+  switch m, block9 [{cases}]
+block1:
+  a = iconst.i64 10
+  return a
+block2:
+  b = iconst.i64 20
+  return b
+block3:
+  c = iconst.i64 30
+  return c
+block9:
+  call @panic()
+  trap 1
+}}
+"#);
+        let four = "0: block1, 1: block2, 2: block3, 3: block2";
+        let eight = format!("{four}, 4: block1, 5: block1, 6: block3, 7: block1");
+        // Mask 1 with both values to block2: the switch becomes a jump there.
+        for (mask, cases, dropped) in [(3, four, true), (7, four, false), (7, &eight, true), (1, "0: block2, 1: block2", true)] {
+            let orig = parse_module(&src(mask, cases)).unwrap();
+            let mut m = orig.clone();
+            let id = m.decls.func_by_name("f").unwrap();
+            let f = m.bodies[id.index()].as_mut().unwrap();
+            simplify(f);
+            let text = forge_ir::print::function_to_string(f, Some(&m.decls));
+            verify_module(&m).unwrap_or_else(|e| panic!("{e}\n{text}"));
+            assert_eq!(!text.contains("@panic"), dropped, "mask {mask} [{cases}]\n{text}");
+            for x in 0..16 {
+                check_refines(&run_outcome(&orig, id, &[Val::i64(x)], 100), &run_outcome(&m, id, &[Val::i64(x)], 100)).unwrap();
+            }
         }
     }
 }

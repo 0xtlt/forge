@@ -65,6 +65,7 @@ pub mod evex;
 mod funclets;
 pub mod inst;
 pub mod lower;
+mod rebase;
 pub mod regs;
 
 use forge_codegen::{CodegenContext, CodegenError, CompiledFunction, RegEnv, TargetIsa, TlsOptions, Triple};
@@ -283,6 +284,8 @@ impl TargetIsa for X64Isa {
         let protected = forge_codegen::stack_protect::protect(func, fail);
         let canary_slot = protected.as_ref().map(|(_, slot)| slot.0);
         let func = protected.as_ref().map_or(func, |(f, _)| f);
+        let rebased = rebase::rebase(func);
+        let func = rebased.as_ref().unwrap_or(func);
         let mut s = ctx.take_isa_scratch::<Scratch>();
         let r = (|| {
             s.lower.win64 = self.triple.format == forge_codegen::BinaryFormat::Coff;

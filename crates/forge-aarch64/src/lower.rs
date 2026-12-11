@@ -3370,11 +3370,35 @@ impl<'a> Lower<'a> {
             })
         {
             self.switch_bitmap(sel, sz, &ranges, second, default, exhaustive);
-        } else if ranges.len() >= 4 && span < 3 * n && span < 1 << 16 {
+        } else if ranges.len() >= 4
+            && (ranges.len() >= MIN_JUMP_TABLE_RANGES || self.value_arms(&ranges))
+            && span < 3 * n
+            && span < 1 << 16
+        {
             self.switch_jump_table(sel, sz, &ranges, n, default, exhaustive);
         } else {
             self.switch_tree(sel, sz, &ranges, default);
         }
+    }
+
+    /// Does every case only produce values: pass arguments to its
+    /// destination, or run a block that writes no memory, calls nothing
+    /// and leaves by a jump or a return? Emission folds a jump table over
+    /// such arms into a lookup of the values ([`emit::value_tables`]), with
+    /// no indirect branch left.
+    fn value_arms(&self, ranges: &[SwitchRange]) -> bool {
+        let f = self.f;
+        ranges.iter().all(|r| {
+            if !r.dest.args.is_empty() {
+                return true;
+            }
+            let Some((&last, body)) = f.block_insts(r.dest.block).split_last() else { return false };
+            matches!(f.inst(last), InstData::Jump { .. } | InstData::Return { .. })
+                && body.iter().all(|&i| {
+                    let d = f.inst(i);
+                    !d.writes_memory() && !d.is_terminator() && !matches!(d, InstData::Load { flags, .. } if flags.contains(MemFlags::VOLATILE))
+                })
+        })
     }
 
     /// A switch whose keys inside the type are all powers of two can go
@@ -5473,6 +5497,18 @@ fn pow2_ctz_min() -> usize {
     static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *V.get_or_init(|| std::env::var("FORGE_POW2_CTZ_MIN").ok().and_then(|v| v.parse().ok()).unwrap_or(6))
 }
+
+/// Fewest ranges a switch whose cases do work of their own needs before it
+/// goes through a jump table rather than a tree of compares (LLVM's AArch64
+/// lowering starts tables at the same count of clusters, on Apple and
+/// generic CPUs alike). The table's indirect branch waits for the load of
+/// its entry, so a misprediction costs more than one of the tree's
+/// compares on a register: `miniz_oxide`'s `match match_len & 3` after
+/// each LZ77 copy (one, two or three more bytes to store) spent a third of
+/// inflate's time at the targets of its four-entry table. A smaller table
+/// stays where its cases only produce values, which emission turns into
+/// a branchless lookup ([`Lower::value_arms`]).
+const MIN_JUMP_TABLE_RANGES: usize = 10;
 
 /// `FORGE_NO_POW2_SWITCH=1`: no switch on the exponents of powers of two.
 fn pow2_switch_off() -> bool {

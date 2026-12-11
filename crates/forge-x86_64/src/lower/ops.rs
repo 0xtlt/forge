@@ -1952,7 +1952,7 @@ impl<'a> Lower<'a> {
         if ty.is_float() {
             let rn = self.reg(a);
             let rm = self.reg(b);
-            let cc = self.cond_flags(cond, inst);
+            let cc = self.lower_cond(cond, inst);
             self.emit(MInst::FCmov { cc, rd, rn, rm });
             return Ok(());
         }
@@ -1961,13 +1961,13 @@ impl<'a> Lower<'a> {
                 let one_first = self.iconst(a) == Some(1);
                 self.consume(a);
                 self.consume(b);
-                let cc = self.cond_flags(cond, inst);
+                let cc = self.lower_cond(cond, inst);
                 self.emit(MInst::Setcc { cc: if one_first { cc } else { cc.invert() }, rd });
             }
             _ => {
                 let rn = self.reg(a);
                 let rm = self.reg(b);
-                let cc = self.cond_flags(cond, inst);
+                let cc = self.lower_cond(cond, inst);
                 self.emit(MInst::Cmov { sz: op_sz(ty), cc, rd, rn, rm });
             }
         }
@@ -3470,6 +3470,31 @@ fn shift_amode(m: AMode, d: i32) -> AMode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `x.saturating_sub(1)` on a byte: the select reads the borrow of the
+    /// subtraction from the flags (`sub; cmovae`), with no `setb` and test
+    /// of a byte in between.
+    #[test]
+    fn a_select_on_an_overflow_flag_reads_the_flags() {
+        let m = forge_ir::parse::parse_module(
+            r#"
+func @f(i8) -> i8 export {
+block0(v0: i8):
+  v1 = iconst.i8 1
+  v2, v3 = usub_overflow v0, v1
+  v4 = iconst.i8 0
+  v5 = select v3, v4, v2
+  return v5
+}
+"#,
+        )
+        .unwrap();
+        let (_, f) = m.defined_funcs().next().unwrap();
+        let mut c = super::super::LowerCtx::default();
+        Lower { f, decls: &m.decls, c: &mut c, darwin: false, cur_block: 0, cur_pos: 0 }.run().unwrap();
+        assert!(!c.insts.iter().any(|i| matches!(i, MInst::Setcc { .. })), "{:?}", c.insts);
+        assert_eq!(c.insts.iter().filter(|i| matches!(i, MInst::Cmov { .. })).count(), 1, "{:?}", c.insts);
+    }
 
     #[test]
     fn prefetch_is_a_native_hint_without_call_or_flag_clobbers() {
