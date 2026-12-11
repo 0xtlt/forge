@@ -1384,6 +1384,33 @@ pub(crate) fn win64_compare_exchange_128(fx: &mut FunctionCx<'_, '_, '_>, ptr: V
     fx.lib_call(NAME, &[Type::PTR; 3], &[], &[ptr, expected, desired]);
 }
 
+/// `lock cmpxchg16b` for the System V ABI (Linux, macOS): `*ptr == *expected`
+/// stores `*desired`, and the observed pair goes back to `expected` on both
+/// paths, as in [`win64_compare_exchange_128`]. Rust reaches a 128-bit
+/// compare-exchange on x86-64 through `core::arch::x86_64::cmpxchg16b`, whose
+/// caller guarantees the instruction (`target_feature(enable =
+/// "cmpxchg16b")`, selected at run time by `is_x86_feature_detected!`), as
+/// LLVM assumes when it emits it inline. Neither Linux nor macOS links a
+/// `libatomic` for `__atomic_compare_exchange`.
+pub(crate) fn sysv_compare_exchange_128(fx: &mut FunctionCx<'_, '_, '_>, ptr: Value, expected: Value, desired: Value) {
+    const NAME: &str = "__forge_sysv_cmpxchg16b";
+    if !fx.mcx.asm.iter().any(|(name, _)| name == NAME) {
+        let body = "\t.intel_syntax noprefix\n\t.cfi_startproc\n\tpush rbx\n\t.cfi_adjust_cfa_offset 8\n\t.cfi_offset rbx, -16\n\tmov r8, rdx\n\tmov rax, [rsi]\n\tmov rdx, [rsi + 8]\n\tmov rbx, [r8]\n\tmov rcx, [r8 + 8]\n\tlock cmpxchg16b [rdi]\n\tmov [rsi], rax\n\tmov [rsi + 8], rdx\n\tpop rbx\n\t.cfi_adjust_cfa_offset -8\n\t.cfi_restore rbx\n\tret\n\t.cfi_endproc\n\t.att_syntax prefix\n";
+        let text = if fx.tcx.sess.target.is_like_darwin {
+            let sym = format!("_{NAME}");
+            format!(
+                "\t.section __TEXT,__text,regular,pure_instructions\n\t.globl {sym}\n\t.private_extern {sym}\n\t.weak_definition {sym}\n\t.p2align 4\n{sym}:\n{body}"
+            )
+        } else {
+            format!(
+                "\t.section .text.{NAME},\"axG\",@progbits,{NAME},comdat\n\t.weak {NAME}\n\t.hidden {NAME}\n\t.type {NAME},@function\n\t.p2align 4\n{NAME}:\n{body}\t.size {NAME}, .-{NAME}\n"
+            )
+        };
+        fx.mcx.asm.push((NAME.into(), text));
+    }
+    fx.lib_call(NAME, &[Type::PTR; 3], &[], &[ptr, expected, desired]);
+}
+
 /// Conversion of contiguous half/float lanes. Extension needs baseline x86
 /// only; explicit F16C truncation uses packed chunks and a bounded scalar tail.
 fn f16_body(from_half: bool, lanes: u64, rounding: u8, win64: bool) -> String {
@@ -1398,10 +1425,13 @@ fn f16_body(from_half: bool, lanes: u64, rounding: u8, win64: bool) -> String {
     if from_half {
         // Baseline x86-64: simd_cast does not itself promise F16C. Every
         // binary16 value is exactly representable in f32; normalize the
-        // ten-bit subnormal significand with BSR and preserve NaN payloads.
+        // ten-bit subnormal significand with BSR, keep NaN payloads and
+        // quiet a signaling NaN as `vcvtph2ps` does (label 4: a nonzero
+        // payload gets bit 9, `((payload + 1023) >> 1) & 512`, which the
+        // shift makes the f32 quiet bit).
         let _ = writeln!(
             s,
-            "\txor r9d, r9d\n2:\n\tmovzx eax, word ptr [{src} + r9*2]\n\tmov edx, eax\n\tand edx, 32768\n\tshl edx, 16\n\tand eax, 32767\n\tcmp eax, 31744\n\tjae 4f\n\tcmp eax, 1024\n\tjb 3f\n\tshl eax, 13\n\tadd eax, 939524096\n\tjmp 6f\n3:\n\ttest eax, eax\n\tjz 6f\n\tbsr ecx, eax\n\tlea r8d, [rcx + 103]\n\tshl r8d, 23\n\tneg ecx\n\tadd ecx, 23\n\tshl eax, cl\n\tand eax, 8388607\n\tor eax, r8d\n\tjmp 6f\n4:\n\tand eax, 1023\n\tshl eax, 13\n\tor eax, 2139095040\n6:\n\tor eax, edx\n\tmov dword ptr [{dst} + r9*4], eax\n\tinc r9\n\tcmp r9, {lanes}\n\tjb 2b\n\tret\n{end}\t.att_syntax prefix"
+            "\txor r9d, r9d\n2:\n\tmovzx eax, word ptr [{src} + r9*2]\n\tmov edx, eax\n\tand edx, 32768\n\tshl edx, 16\n\tand eax, 32767\n\tcmp eax, 31744\n\tjae 4f\n\tcmp eax, 1024\n\tjb 3f\n\tshl eax, 13\n\tadd eax, 939524096\n\tjmp 6f\n3:\n\ttest eax, eax\n\tjz 6f\n\tbsr ecx, eax\n\tlea r8d, [rcx + 103]\n\tshl r8d, 23\n\tneg ecx\n\tadd ecx, 23\n\tshl eax, cl\n\tand eax, 8388607\n\tor eax, r8d\n\tjmp 6f\n4:\n\tand eax, 1023\n\tlea ecx, [rax + 1023]\n\tshr ecx, 1\n\tand ecx, 512\n\tor eax, ecx\n\tshl eax, 13\n\tor eax, 2139095040\n6:\n\tor eax, edx\n\tmov dword ptr [{dst} + r9*4], eax\n\tinc r9\n\tcmp r9, {lanes}\n\tjb 2b\n\tret\n{end}\t.att_syntax prefix"
         );
         return s;
     }
@@ -1464,6 +1494,7 @@ mod half_tests {
         for lanes in 1..=9 {
             let s = f16_body(true, lanes, 0, false);
             assert!(!s.contains("vcvtph2ps"));
+            assert!(s.contains("lea ecx, [rax + 1023]\n\tshr ecx, 1\n\tand ecx, 512\n\tor eax, ecx\n\tshl eax, 13"), "signaling NaNs are quieted");
             assert!(s.contains("word ptr [rdi + r9*2]"));
             assert!(s.contains(&format!("cmp r9, {lanes}")));
             let s = f16_body(false, lanes, 3, false);

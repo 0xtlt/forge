@@ -208,16 +208,17 @@ mod x86 {
         let leaf7 = unsafe { __cpuid_count(7, 0) };
         let leaf7_ecx = leaf7.ecx;
         if flag("--assert-forge-mask") {
-            // `std_detect` and CPUID agree, and VPCLMULQDQ is the one bit of
-            // leaf 7 `ecx` that Forge exposes.
+            // `std_detect` and CPUID agree, and GFNI (8), VAES (9) and
+            // VPCLMULQDQ (10) are the bits of leaf 7 `ecx` that Forge exposes.
             assert_eq!(has_vpclmulqdq, leaf7_ecx & (1 << 10) != 0, "vpclmulqdq std_detect vs cpuid");
-            assert_eq!(leaf7_ecx & !(1 << 10), 0, "leaf 7 ecx exposes more than VPCLMULQDQ: {leaf7_ecx:#x}");
+            let exposed = (1 << 8) | (1 << 9) | (1 << 10);
+            assert_eq!(leaf7_ecx & !exposed, 0, "leaf 7 ecx exposes more than GFNI, VAES and VPCLMULQDQ: {leaf7_ecx:#x}");
             // AVX-512 F and VL are exposed by default where the OS saves their
             // state, and `std_detect` agrees with CPUID.
             assert!(!has_avx512f || leaf7.ebx & (1 << 16) != 0, "avx512f std_detect vs cpuid");
             assert_eq!(has_avx512vl, has_avx512f && leaf7.ebx & (1 << 31) != 0, "avx512vl std_detect vs cpuid");
-            assert!(!is_x86_feature_detected!("vaes"), "vaes must remain masked");
-            assert!(!is_x86_feature_detected!("gfni"), "gfni must remain masked");
+            assert_eq!(is_x86_feature_detected!("vaes"), leaf7_ecx & (1 << 9) != 0, "vaes std_detect vs cpuid");
+            assert_eq!(is_x86_feature_detected!("gfni"), leaf7_ecx & (1 << 8) != 0, "gfni std_detect vs cpuid");
         }
         if flag("--avx512-hidden") {
             assert!(!has_avx512f && !has_avx512vl, "FORGE_X86_EXPOSE without avx512 must mask AVX-512");

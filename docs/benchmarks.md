@@ -279,7 +279,7 @@ The dev and release binaries of all three tools print the same output.
 
 ### Crypto, hash and auto-vectorization kernels
 
-20 kernels over published crates (`sha2` 0.10.9, `sha1` 0.10.7, `blake3` 1.8.9 with its `pure` feature, `memchr` 2.8.4, `rand_chacha` 0.3.1, `chacha20` 0.9.1, `xxhash-rust` 0.8.21, `ahash` 0.8.17, `crc32fast` 1.5.6, `curve25519-dalek` 4.1.3, `miniz_oxide` 0.8.9) and seven iterator loops over a slice. `cargo build --release` against `forge build --release --no-store --no-llvm-fallback`, with the prebuilt standard library in both. One process pinned to one core, 12 interleaved runs (rotating order) of 7 repetitions, median. *Without AVX-512* is the same Forge build with `FORGE_X86_EXPOSE=avx,avx2,fma`. The checksums of every kernel are the same in every build.
+20 kernels over published crates (`sha2` 0.10.9, `sha1` 0.10.7, `blake3` 1.8.9 with its `pure` feature, `memchr` 2.8.4, `rand_chacha` 0.3.1, `chacha20` 0.9.1, `xxhash-rust` 0.8.21, `ahash` 0.8.17, `crc32fast` 1.5.6, `curve25519-dalek` 4.1.3, `miniz_oxide` 0.8.9) and seven iterator loops over a slice. `cargo build --release` against `forge build --release --no-store --no-llvm-fallback`, with the prebuilt standard library in both. One process pinned to one core, 12 interleaved runs (rotating order) of 7 repetitions, median. *Without AVX-512* is the same Forge build with `FORGE_X86_EXPOSE=avx,avx2,fma` (before #1158; the same setting is now `avx,avx2,fma,ext`). The checksums of every kernel are the same in every build.
 
 This harness was written for these measurements and is self-contained. It is not in the repository, so these numbers have no script here to reproduce them.
 

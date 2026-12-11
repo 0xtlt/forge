@@ -462,13 +462,14 @@ mod x86 {
             assert_eq!(has_avx, expect_avx, "avx std_detect vs cpuid+xgetbv");
             assert_eq!(has_avx2, expect_avx2, "avx2 std_detect vs cpuid+xgetbv");
             assert_eq!(has_fma, expect_fma, "fma std_detect vs cpuid+xgetbv");
-            // AVX-512 F and F16C are exposed by default, only where the OS
-            // saves the opmask and ZMM state (OSXSAVE, XCR0 & 0xE6 == 0xE6).
+            // AVX-512 F is exposed by default, only where the OS saves the
+            // opmask and ZMM state (OSXSAVE, XCR0 & 0xE6 == 0xE6); F16C with
+            // AVX, from its CPUID bit alone, as `std_detect` reads it.
             let has_avx512f = is_x86_feature_detected!("avx512f");
             let cpuid_avx512f = (l7.ebx & (1 << 16)) != 0 && (l1.ecx & (1 << 29)) != 0;
             assert!(!cpuid_avx512f || (osxsave && (xcr0 & 0xE6) == 0xE6), "AVX-512 without the OS state");
             assert_eq!(has_avx512f, cpuid_avx512f && expect_fma, "avx512f std_detect vs cpuid");
-            assert!(is_x86_feature_detected!("f16c") || (l1.ecx & (1 << 29)) == 0, "f16c std_detect vs cpuid");
+            assert_eq!(is_x86_feature_detected!("f16c"), (l1.ecx & (1 << 29)) != 0, "f16c std_detect vs cpuid");
             assert!(!is_x86_feature_detected!("avx512cd"), "avx512cd must remain masked");
         }
         if require_avx2 {

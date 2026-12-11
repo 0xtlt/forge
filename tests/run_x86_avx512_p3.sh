@@ -14,7 +14,7 @@
 # the FORGE_NO_V512=1 build runs and the others are only built.
 #
 # Also checked: a default Forge build shows the host's AVX-512 to std_detect
-# while FORGE_X86_EXPOSE=avx,avx2,fma hides it; the Forge builds decode
+# while FORGE_X86_EXPOSE=avx,avx2,fma,ext hides it; the Forge builds decode
 # cleanly; the FORGE_NO_V512=1 builds have no zmm, opmask or `{k}`
 # instruction; and the Forge builds at O2 use the native EVEX forms.
 set -eu
@@ -29,7 +29,7 @@ OUT=${OUT:-$ROOT/target-tests/x86-avx512-p3}
 TARGET=${TARGET:-$DEFAULT_TARGET}
 RUSTC=${RUSTC:-$(command -v rustc || printf '%s/.cargo/bin/rustc' "$HOME")}
 REQUIRE_AVX512=${REQUIRE_AVX512:-0}
-ROLLBACK=avx,avx2,fma
+ROLLBACK=avx,avx2,fma,ext
 . "$ROOT/tests/x86_host.sh"
 mkdir -p "$OUT"
 
@@ -158,7 +158,7 @@ for prog in shuffle mask narrow compress ternlog; do
 done
 
 # A default build shows the host's AVX-512 in CPUID and std_detect;
-# FORGE_X86_EXPOSE=avx,avx2,fma masks it again.
+# FORGE_X86_EXPOSE=avx,avx2,fma,ext masks it again.
 build forge-hidden-mask-2 "$ROOT/tests/rust/x86_avx512_mask.rs" 2 FORGE_X86_EXPOSE=$ROLLBACK
 hidden=$("$OUT/forge-hidden-mask-2" --detect)
 exposed=$("$OUT/forge-mask-2" --detect)
