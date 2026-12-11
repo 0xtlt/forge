@@ -1720,10 +1720,26 @@ fn expand_memop(c: &mut Cx, kind: MemOpKind, dst: Value, src: Value, len: u64) -
 }
 
 /// Loads from defined read-only data at a constant offset fold to the bytes
-/// (or to a `symbol_addr` for a pointer-sized load of a relocation).
+/// (or to a `symbol_addr` for a pointer-sized load of a relocation). A
+/// vector folds only to zero or all-ones, which need no memory of their
+/// own; a 256- or 512-bit one to a `splat` of that 64-bit constant.
 fn fold_const_load(c: &mut Cx, ty: Type, addr: Value, offset: i32) -> Option<Value> {
     let (base, off) = crate::alias::decompose(c.f, addr, offset as i64);
     let crate::alias::Base::Sym(Symbol::Data(d)) = base else { return None };
+    if matches!(ty, Type::V256 | Type::V512) {
+        let bytes = crate::devirt::read_plain_bytes(c.decls, c.f.ptr_32, d, off, ty.bytes() as usize)?;
+        let word = match bytes {
+            [0, ..] => 0,
+            [0xFF, ..] => u128::from(u64::MAX),
+            _ => return None,
+        };
+        if bytes.iter().any(|&b| b != bytes[0]) {
+            return None;
+        }
+        let shape = VecShape::with_lane(Type::I64, ty.bits())?;
+        let arg = c.konst(Type::I64, word)?;
+        return Some(c.ins(InstData::Splat { shape, arg }, ty));
+    }
     match crate::devirt::read_slot(c.decls, c.f.ptr_32, d, off, ty)? {
         crate::devirt::Slot::Addr(sym, offset) => Some(c.ins(InstData::SymbolAddr { sym, offset }, ty)),
         crate::devirt::Slot::Bits(bits) if ty == Type::V128 => (bits == 0 || bits == u128::MAX).then(|| c.vkonst(bits)),
@@ -3840,11 +3856,63 @@ fn reassembled_vector_source(c: &Cx, shape: VecShape, lane: u8, v: Value, x: Val
     None
 }
 
+/// The identities of a 256- or 512-bit integer operation with a constant,
+/// which is a `splat` there (no constant folding): `x + 0`, `x & !0`,
+/// `x * 1`, `x | !0`, `x ^ !0`, `x - x`, ..., as for 128 bits.
+fn wide_identity(c: &mut Cx, op: BinaryOp, shape: VecShape, a: Value, b: Value) -> Act {
+    use BinaryOp::*;
+    // The lane value of a `splat` of an integer constant, read as
+    // `shape`'s lanes: any splat of zero or all-ones, else one of the
+    // same lane width.
+    let splat_k = |c: &Cx, v: Value| -> Option<u128> {
+        let Some(InstData::Splat { shape: s, arg }) = c.def(v) else { return None };
+        let (_, x) = const_of(c.f, arg)?;
+        let ones = mask(s.lane_ty(), u128::MAX);
+        match x & ones {
+            x if s.lane_bits() == shape.lane_bits() => Some(x),
+            0 => Some(0),
+            x if x == ones => Some(mask(shape.lane_ty(), u128::MAX)),
+            _ => None,
+        }
+    };
+    let (ka, kb) = (splat_k(c, a), splat_k(c, b));
+    if op.is_commutative() && ka.is_some() && kb.is_none() {
+        return Act::Rewrite(InstData::VBinary { op, shape, args: [b, a] });
+    }
+    if a == b {
+        match op {
+            Isub | Bxor => {
+                let ty = c.f.value_type(a);
+                let Some(zero) = c.konst(shape.lane_ty(), 0) else { return Act::Keep };
+                return Act::Replace(c.ins(InstData::Splat { shape, arg: zero }, ty));
+            }
+            Band | Bor | Smin | Smax | Umin | Umax => return Act::Replace(a),
+            _ => {}
+        }
+    }
+    let Some(k) = kb else { return Act::Keep };
+    let all = mask(shape.lane_ty(), u128::MAX);
+    let lane_amt = k % shape.lane_bits() as u128;
+    match op {
+        Iadd | Isub | Bor | Bxor if k == 0 => Act::Replace(a),
+        Ishl | Ushr | Sshr if lane_amt == 0 => Act::Replace(a),
+        Imul if k == 1 => Act::Replace(a),
+        Imul | Band if k == 0 => Act::Replace(b),
+        Band if k == all => Act::Replace(a),
+        Bor if k == all => Act::Replace(b),
+        Bxor if k == all => Act::Rewrite(InstData::VUnary { op: UnaryOp::Bnot, shape, arg: a }),
+        _ => Act::Keep,
+    }
+}
+
 /// Constant folding and identities of the vector instructions. Float lanes
 /// only get bit-exact constant folding (as for scalars).
 fn simplify_vector(c: &mut Cx, d: InstData) -> Act {
     use BinaryOp::*;
     match d {
+        InstData::VBinary { op, shape, args: [a, b] } if shape.bits() != 128 && !shape.is_float() => {
+            return wide_identity(c, op, shape, a, b);
+        }
         InstData::Splat { shape, .. }
         | InstData::ExtractLane { shape, .. }
         | InstData::InsertLane { shape, .. }

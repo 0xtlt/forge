@@ -577,13 +577,15 @@ impl State<'_> {
         let facts = if self.const_rel_bloom & bit != 0 { self.const_rel.get(&x) } else { None };
         let truth = if self.fact_conditions & bit != 0 { self.fact(x, cur) } else { None };
         let tight = self.tight_umax(f, x);
-        // `y + c`, with facts on `y`.
+        // `y + c` or `c + y`, with facts on `y`.
         let turned = match f.value_inst_data(x) {
-            Some(&InstData::Binary { op: BinaryOp::Iadd, args: [y, c] }) => iconst_of(f, c).and_then(|(_, c)| {
-                let y = f.resolve(y);
-                let facts = if self.const_rel_bloom & condition_bit(y) != 0 { self.const_rel.get(&y) } else { None };
-                Some((facts?, c))
-            }),
+            Some(&InstData::Binary { op: BinaryOp::Iadd, args: [a, b] }) => {
+                iconst_of(f, b).map(|(_, c)| (a, c)).or_else(|| iconst_of(f, a).map(|(_, c)| (b, c))).and_then(|(y, c)| {
+                    let y = f.resolve(y);
+                    let facts = if self.const_rel_bloom & condition_bit(y) != 0 { self.const_rel.get(&y) } else { None };
+                    Some((facts?, c))
+                })
+            }
             _ => None,
         };
         if facts.is_none() && truth.is_none() && tight.is_none() && turned.is_none() {
