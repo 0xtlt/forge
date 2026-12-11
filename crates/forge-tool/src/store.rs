@@ -11192,26 +11192,50 @@ mod tests {
                 })
             };
 
+            // Restores run until GC has compressed blobs under them, not for a
+            // fixed count, which a starved GC thread can outlast.
+            const MIN_RACE_COMPRESSIONS: u64 = 4;
             let iters = 300usize;
+            let deadline = Instant::now() + Duration::from_secs(60);
+            let racing = move |i: usize, compressions: &AtomicU64| {
+                let n = compressions.load(Ordering::Relaxed);
+                assert!(Instant::now() < deadline, "GC compressed {n} blobs in 60s of racing restores");
+                i < iters || n < MIN_RACE_COMPRESSIONS
+            };
+            // A hardlink restore of an unshared blob refreshes its mtime and
+            // links it, so GC rightly skips that blob if the restore lands
+            // between GC's scan and its commit. On a fast filesystem reader1
+            // touches every blob within one GC pass, so restore the last blob
+            // by copy only: GC then always has a blob it can compress.
+            let copy_only = items.len() - 1;
             let reader1 = {
                 let root = root.clone();
                 let dir = dir.clone();
-                let items: Vec<(Output, Vec<u8>)> = items
+                let compressions = compressions.clone();
+                let items: Vec<(Output, Vec<u8>, RestorePolicy)> = items
                     .iter()
-                    .map(|(_, _, out, data)| (out.clone(), data.clone()))
+                    .enumerate()
+                    .map(|(idx, (_, _, out, data))| {
+                        let policy = if idx == copy_only {
+                            RestorePolicy::NoHardlink
+                        } else {
+                            RestorePolicy::AllowSharedHardlink
+                        };
+                        (out.clone(), data.clone(), policy)
+                    })
                     .collect();
                 std::thread::spawn(move || {
                     let store = Store::new(&root);
                     let mut scratch = Vec::new();
-                    for i in 0..iters {
-                        let (out, data) = &items[i % items.len()];
+                    for i in (0..).take_while(|&i| racing(i, &compressions)) {
+                        let (out, data, policy) = &items[i % items.len()];
                         let dest = dir.join(format!("r1-{i}/{}", out.rel));
                         let staged = store
                             .stage_output_with_policy(
                                 out,
                                 dest.clone(),
                                 &mut scratch,
-                                RestorePolicy::AllowSharedHardlink,
+                                *policy,
                                 None,
                             )
                             .unwrap_or_else(|e| panic!("reader1 iter {i} failed: {e} (kind={:?})", e.kind()));
@@ -11225,6 +11249,7 @@ mod tests {
             let reader2 = {
                 let root = root.clone();
                 let dir = dir.clone();
+                let compressions = compressions.clone();
                 let items: Vec<(String, Output, Vec<u8>)> = items
                     .iter()
                     .map(|(_, sha, out, data)| (sha.clone(), out.clone(), data.clone()))
@@ -11232,7 +11257,7 @@ mod tests {
                 std::thread::spawn(move || {
                     let store = Store::new(&root);
                     let mut scratch = Vec::new();
-                    for i in 0..iters {
+                    for i in (0..).take_while(|&i| racing(i, &compressions)) {
                         let (sha, out, data) = &items[i % items.len()];
                         let dest = dir.join(format!("r2-{i}/{}", out.rel));
                         let staged = store
@@ -11266,8 +11291,8 @@ mod tests {
                 assert!(manifest.is_file(), "valid unit manifest must remain intact");
             }
             assert!(
-                compressions.load(Ordering::Relaxed) >= 1,
-                "expected GC to compress cold blob at least once during race stress"
+                compressions.load(Ordering::Relaxed) >= MIN_RACE_COMPRESSIONS,
+                "expected GC to compress cold blobs during race stress"
             );
             let audit = store.verify(true);
             assert!(audit.problems.is_empty(), "{:?}", audit.problems);
