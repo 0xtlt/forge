@@ -279,12 +279,27 @@ mod tests {
 
     #[test]
     fn stop_kills_what_ignores_sigterm() {
-        let mut group = sh("trap '' TERM; while :; do sleep 1; done");
-        std::thread::sleep(Duration::from_millis(100));
-        let start = Instant::now();
-        let status = group.stop(Duration::from_millis(150)).unwrap();
-        assert_eq!(std::os::unix::process::ExitStatusExt::signal(&status), Some(libc::SIGKILL));
-        assert!(start.elapsed() < Duration::from_secs(5));
+        // A shell takes its time to ignore SIGTERM, more on a loaded machine.
+        // Wait until it says so instead of sleeping a guessed while: a signal
+        // sent before the trap is in place ends it, and the test with it.
+        for delay_ms in [0, 50, 150, 300] {
+            let dir = crate::private_tmp::PrivateDir::new("child-term").unwrap();
+            let ready = dir.path().join("ready");
+            let mut group = sh(&format!(
+                "sleep {}; trap '' TERM; touch '{}'; while :; do sleep 1; done",
+                delay_ms as f64 / 1000.0,
+                ready.display()
+            ));
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !ready.exists() {
+                assert!(Instant::now() < deadline, "the shell never ignored SIGTERM ({delay_ms} ms)");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            let start = Instant::now();
+            let status = group.stop(Duration::from_millis(150)).unwrap();
+            assert_eq!(std::os::unix::process::ExitStatusExt::signal(&status), Some(libc::SIGKILL), "{delay_ms} ms");
+            assert!(start.elapsed() < Duration::from_secs(5));
+        }
     }
 
     /// A leader that ended is seen without being reaped, and its group is
