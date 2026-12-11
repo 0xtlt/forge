@@ -33,7 +33,7 @@ use forge_ir::*;
 use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
 
-use crate::PassCtx;
+use crate::{OptLevel, PassCtx};
 
 #[derive(Default)]
 struct FschedScratch {
@@ -105,11 +105,26 @@ const MAX_LOOP_INSTS: usize = 64;
 /// reorders for: two dependent floating-point operations or more.
 const MIN_RECURRENCE: i64 = 6;
 
-pub fn run(f: &mut Function, _cx: &PassCtx) -> bool {
+pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
+    // At O1, only the reordering of the blocks that qualify: the sinking
+    // walks every value of every function, for less.
+    if cx.level < OptLevel::O2 {
+        return schedule_blocks(f);
+    }
     let mut sc = FSCHED_SCRATCH.try_with(|s| std::mem::take(&mut *s.borrow_mut())).unwrap_or_default();
     let mut changed = sink_constants(f, &mut sc);
     changed |= sink_increments(f, &mut sc);
-    let mut incoming: Option<crate::util::IncomingEdges> = None;
+    changed |= schedule_blocks(f);
+    recycle_scratch(sc);
+    changed
+}
+
+/// [`schedule`] on the blocks with divisions or square roots to start
+/// early, [`schedule_recurrence`] on the loop headers bound by a
+/// floating-point recurrence.
+fn schedule_blocks(f: &mut Function) -> bool {
+    let mut changed = false;
+    let mut incoming: Option<(crate::util::IncomingEdges, FxHashMap<Inst, Block>)> = None;
     for bi in 0..f.layout.len() {
         let b = f.layout[bi];
         let insts = f.block_insts(b);
@@ -122,11 +137,13 @@ pub fn run(f: &mut Function, _cx: &PassCtx) -> bool {
             && !f.block_params(b).is_empty()
             && insts.iter().filter(|&&i| fp_arith(f.inst(i))).count() >= 3
         {
-            let inc = incoming.get_or_insert_with(|| crate::util::incoming_edges(f));
-            changed |= schedule_recurrence(f, b, inc);
+            let (inc, tb) = incoming.get_or_insert_with(|| {
+                let tb: FxHashMap<Inst, Block> = f.layout.iter().filter_map(|&x| Some((f.terminator(x)?, x))).collect();
+                (crate::util::incoming_edges(f), tb)
+            });
+            changed |= schedule_recurrence(f, b, inc, tb);
         }
     }
-    recycle_scratch(sc);
     changed
 }
 
@@ -146,14 +163,14 @@ pub fn run(f: &mut Function, _cx: &PassCtx) -> bool {
 /// times (among equals, an operation using the one just placed first, so a
 /// chain stays together, then the original order); everything else stays
 /// where it is. Only the order changes, never an operation.
-fn schedule_recurrence(f: &mut Function, b: Block, inc: &crate::util::IncomingEdges) -> bool {
+fn schedule_recurrence(f: &mut Function, b: Block, inc: &crate::util::IncomingEdges, tb: &FxHashMap<Inst, Block>) -> bool {
     let Some(term) = f.terminator(b) else { return false };
     // The back edge: from the block itself, or from a block entered only
     // from it.
     let mut back: Option<ValueList> = None;
     for &(t, k) in &inc[b.index()] {
         let is_back = t == term
-            || f.layout.iter().find(|&&x| f.terminator(x) == Some(t)).is_some_and(|&l| {
+            || tb.get(&t).is_some_and(|&l| {
                 let into = &inc[l.index()];
                 !into.is_empty() && into.iter().all(|&(u, _)| u == term)
             });
@@ -804,6 +821,74 @@ fn sink_constants(f: &mut Function, sc: &mut FschedScratch) -> bool {
 mod tests {
     use super::*;
     use forge_ir::parse::parse_module;
+
+    /// `fsched` at `level` on `@f` of `src`.
+    fn sched(src: &str, level: OptLevel) -> Module {
+        let mut m = parse_module(src).unwrap();
+        forge_ir::verify::verify_module(&m).unwrap();
+        let id = m.decls.func_by_name("f").unwrap();
+        let decls = m.decls.clone();
+        let cx = PassCtx { decls: &decls, level, attrs: None };
+        crate::run_pass("fsched", m.bodies[id.index()].as_mut().unwrap(), &cx);
+        forge_ir::verify::verify_module(&m).unwrap();
+        m
+    }
+
+    /// At O1 the pass only reorders blocks: the loop header bound by
+    /// Mandelbrot's recurrence takes the order it takes at O2, and the
+    /// constant only the exit uses stays where it is (O2 sinks it there).
+    #[test]
+    fn o1_orders_a_recurrence_and_sinks_nothing() {
+        use forge_interp::{Val, check_refines, run_outcome};
+        let src = r#"
+func @f(f64, f64, i64) -> f64 export {
+block0(cr: f64, ci: f64, k: i64):
+  z = fconst.f64 0x0
+  n0 = iconst.i32 0
+  big = iconst.i64 99
+  jump block1(n0, z, z, z, z)
+block1(i: i32, tr: f64, ti: f64, zr: f64, zi: f64):
+  a = fadd zr, zr
+  b = fmul a, zi
+  zi2 = fadd b, ci
+  c = fsub tr, ti
+  zr2 = fadd c, cr
+  tr2 = fmul zr2, zr2
+  ti2 = fmul zi2, zi2
+  one = iconst.i32 1
+  i2 = iadd i, one
+  lim = iconst.i32 50
+  more = icmp slt i2, lim
+  brif more, block2, block3
+block2:
+  s = fadd tr2, ti2
+  four = fconst.f64 0x4010000000000000
+  inside = fcmp le s, four
+  brif inside, block1(i2, tr2, ti2, zr2, zi2), block3
+block3:
+  r = fadd tr2, ti2
+  wide = icmp ugt k, big
+  out = select wide, r, cr
+  return out
+}
+"#;
+        let orig = parse_module(src).unwrap();
+        let (o1, o2) = (sched(src, OptLevel::O1), sched(src, OptLevel::O2));
+        let id = orig.decls.func_by_name("f").unwrap();
+        let fp_order = |m: &Module| -> Vec<Inst> {
+            let f = m.body(id).unwrap();
+            f.block_insts(f.layout[1]).iter().copied().filter(|&i| fp_arith(f.inst(i))).collect()
+        };
+        let o1_text = forge_ir::print::function_to_string(o1.body(id).unwrap(), Some(&o1.decls));
+        assert_ne!(fp_order(&o1), fp_order(&orig), "O1 should order the recurrence:\n{o1_text}");
+        assert_eq!(fp_order(&o1), fp_order(&o2), "O1 should order the recurrence as O2 does:\n{o1_text}");
+        let entry = |m: &Module| m.body(id).unwrap().block_insts(m.body(id).unwrap().layout[0]).to_vec();
+        assert_eq!(entry(&o1), entry(&orig), "O1 should sink no constant:\n{o1_text}");
+        assert_ne!(entry(&o2), entry(&orig), "O2 sinks the constant the exit uses");
+        for args in [[Val::f64(-0.5), Val::f64(0.25), Val::u64(7)], [Val::f64(0.3), Val::f64(0.6), Val::u64(100)], [Val::f64(-2.0), Val::f64(1.0), Val::u64(0)]] {
+            check_refines(&run_outcome(&orig, id, &args, 100_000), &run_outcome(&o1, id, &args, 100_000)).unwrap();
+        }
+    }
 
     /// The unwinder enters a pad with the exception pointer in a fixed
     /// register that only `landingpad` reads: scheduling may not move an

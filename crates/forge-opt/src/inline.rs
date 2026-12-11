@@ -2037,7 +2037,9 @@ pub fn optimize_module_staged(m: &mut Module, level: OptLevel, after_inline: Opt
         }
     }
     let devirt = crate::options().devirt;
-    if level >= OptLevel::O2 && (m.decls.whole_program || devirt) && std::env::var_os("FORGE_NO_IPCP").is_none() {
+    // One walk of the module, then only the bodies it changed: worth it at
+    // O1 too (a `&dyn` helper's calls, a function pointer argument).
+    if level >= OptLevel::O1 && (m.decls.whole_program || devirt) && std::env::var_os("FORGE_NO_IPCP").is_none() {
         let mut ipcp_touched = BitSet::new(nf);
         // The calls a known function pointer made direct, by caller.
         let mut direct: Vec<(FuncId, FuncId)> = Vec::new();

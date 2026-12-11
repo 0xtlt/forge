@@ -476,6 +476,7 @@ pub fn pipeline_late(level: OptLevel) -> &'static [&'static str] {
             "ro_args",
             "licm",
             "instcombine",
+            "loop_loads",
             "cse",
             "memcpyopt",
             "dse",
@@ -488,8 +489,10 @@ pub fn pipeline_late(level: OptLevel) -> &'static [&'static str] {
             "rotate",
             "promote",
             "dce",
+            "cfg_simplify",
             "slice_cmp",
             "small_copy",
+            "fsched",
             // Even O1 may inline an alwaysinline cleanup under a catch.
             "chain_resumes",
             "layout",

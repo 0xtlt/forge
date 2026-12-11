@@ -259,10 +259,10 @@ fn o1_pipeline_runs_licm_dse_memcpyopt_and_skips_expensive_passes() {
     use forge_ir::parse::parse_module;
 
     let o1_all = crate::pipeline(OptLevel::O1);
-    for required in ["ro_args", "memcpyopt", "dse", "licm", "ifconv", "loop_idiom", "rotate", "promote", "slice_cmp", "small_copy"] {
+    for required in ["ro_args", "memcpyopt", "dse", "licm", "ifconv", "loop_idiom", "loop_loads", "rotate", "promote", "slice_cmp", "small_copy", "fsched"] {
         assert!(o1_all.contains(&required), "expected `{required}` in O1 pipeline: {o1_all:?}");
     }
-    for excluded in ["unroll", "runroll", "loop_vectorize", "slp", "peel", "tagsplit", "branch_dup", "heap2stack", "heapfwd", "fsched"] {
+    for excluded in ["unroll", "runroll", "loop_vectorize", "slp", "peel", "tagsplit", "branch_dup", "heap2stack", "heapfwd"] {
         assert!(!o1_all.contains(&excluded), "expensive pass `{excluded}` must stay out of O1: {o1_all:?}");
     }
 
@@ -335,6 +335,72 @@ block0(src: i64, dst: i64):
     let memops = f.layout_insts().filter(|(_, i)| matches!(f.inst(*i), InstData::MemOp { .. })).count();
     let uses_slot = f.layout_insts().any(|(_, i)| matches!(f.inst(i), InstData::StackAddr { .. }));
     assert!(!uses_slot && memops <= 1, "expected O1 memcpyopt to forward copy past stack slot:\n{}", print::function_to_string(f, Some(&opt.decls)));
+}
+
+/// A `while` loop whose body starts by loading a location it stores last
+/// (`*b += i & 7; acc += *b * *b` through a `Box`) is rotated at O1 too
+/// (`loop_loads`), and `promote` then keeps the location in a register for
+/// the whole loop: no turn waits on the store of the turn before.
+#[test]
+fn o1_keeps_a_location_a_while_loop_carries_in_a_register() {
+    use forge_ir::analysis::{Cfg, DomTree, LoopInfo};
+    use forge_ir::parse::parse_module;
+
+    let src = r#"
+func @bump(i64, i64) -> i64 local noinline {
+block0(p: i64, n: i64):
+  zero = iconst.i64 0
+  jump block1(zero, zero)
+block1(i: i64, acc: i64):
+  more = icmp ult i, n
+  brif more, block2, block3
+block2:
+  seven = iconst.i64 7
+  k = band i, seven
+  x = load.i64 notrap p
+  y = iadd x, k
+  store notrap y, p
+  sq = imul y, y
+  acc2 = iadd acc, sq
+  one = iconst.i64 1
+  i2 = iadd i, one
+  jump block1(i2, acc2)
+block3:
+  return acc
+}
+func @f(i64, i64) -> i64 export {
+  ss0 = slot 8 align 8
+block0(x: i64, n: i64):
+  p = stack_addr ss0
+  store x, p
+  r = call @bump(p, n)
+  y = load.i64 p
+  s = iadd r, y
+  return s
+}
+"#;
+    let orig = parse_module(src).unwrap();
+    verify_module(&orig).unwrap();
+    let mut opt = orig.clone();
+    optimize_module(&mut opt, OptLevel::O1);
+    verify_module(&opt).unwrap();
+    let f = opt.body(opt.decls.func_by_name("bump").unwrap()).unwrap();
+    let text = print::function_to_string(f, Some(&opt.decls));
+    let cfg = Cfg::compute(f);
+    let dt = DomTree::compute(f, &cfg);
+    let li = LoopInfo::compute(f, &cfg, &dt);
+    assert!(!li.loops.is_empty(), "{text}");
+    for l in &li.loops {
+        for &b in &l.blocks {
+            let mem = f.block_insts(b).iter().any(|&i| matches!(f.inst(i), InstData::Load { .. } | InstData::Store { .. }));
+            assert!(!mem, "expected O1 to keep *p in a register in the loop:\n{text}");
+        }
+    }
+    let id = orig.decls.func_by_name("f").unwrap();
+    for (x, n) in [(3u64, 0u64), (3, 1), (5, 9), (u64::MAX, 4)] {
+        let args = [forge_interp::Val::u64(x), forge_interp::Val::u64(n)];
+        check_refines(&run_outcome(&orig, id, &args, STEPS), &run_outcome(&opt, id, &args, STEPS)).unwrap_or_else(|e| panic!("f({x}, {n}): {e}\n{text}"));
+    }
 }
 
 #[test]
