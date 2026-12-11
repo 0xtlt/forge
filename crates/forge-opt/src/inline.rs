@@ -754,7 +754,8 @@ struct Done {
     /// Whether the body is an acyclic `#[target_feature]` leaf wrapper (calling
     /// at most in-place backend intrinsics, plus panics from cold blocks) that
     /// touches `V256`/`V512` types/ops, backend intrinsics, 32- or 64-byte
-    /// `sret` constructors, or 32- or 64-byte copies.
+    /// `sret` constructors, or 32- or 64-byte copies, or computes a vector on
+    /// lanes (see [`has_simd_or_intrinsic`]).
     is_simd_leaf: bool,
     /// Passes clean at the end of `pipeline_early` (bitmask over `PASSES`).
     early_clean: u64,
@@ -772,7 +773,27 @@ impl Done {
 
     #[inline]
     fn is_simd_feature_leaf(&self, d: &FuncDecl) -> bool {
-        d.inline != InlineHint::Never && self.is_simd_leaf && !self.has_loop && self.cost <= FEATURE_LEAF_MAX
+        self.is_simd_feature_leaf_at(d, self.cost)
+    }
+
+    /// [`Done::is_simd_feature_leaf`] for a call site that keeps `cost` of
+    /// the body. Constant arguments can leave one arm of a large one:
+    /// `fearless_simd`'s `cross_block_alignr_256x1` kernel costs 126 for its
+    /// 16 `alignr` arms and bounds checks, and 16 at a `slide_f32x8::<N>`
+    /// call that knows the shift.
+    #[inline]
+    fn is_simd_feature_leaf_at(&self, d: &FuncDecl, cost: usize) -> bool {
+        d.inline != InlineHint::Never && self.is_simd_leaf && !self.has_loop && cost <= FEATURE_LEAF_MAX
+    }
+
+    /// Whether a call site that takes `cost` of the body (`partial`: its
+    /// fast side only) inlines a SIMD feature leaf. The site copies the whole
+    /// body before its constants prune it, so the body may cost at most
+    /// `PRUNED_MAX` leaves.
+    #[inline]
+    fn is_simd_feature_leaf_site(&self, d: &FuncDecl, cost: usize, partial: bool) -> bool {
+        self.is_simd_feature_leaf(d)
+            || (!partial && self.cost <= PRUNED_MAX * FEATURE_LEAF_MAX && self.is_simd_feature_leaf_at(d, cost))
     }
 }
 
@@ -815,7 +836,8 @@ fn calls_only_backend_intrinsics_or_panics(b: &Function, decls: &ModuleDecls) ->
 /// whose `ptr::read_unaligned::<__m512i>` copies 8x `i64` into the `sret`),
 /// is a 32- or 64-byte `byref` pure store/copy wrapper (such as
 /// `_mm256_storeu_si256` lowered to 4x `load.i64`/`store.i64` under default
-/// SysV ABI), or performs a fixed 32- or 64-byte `MemOp::Copy`/`Move`.
+/// SysV ABI), performs a fixed 32- or 64-byte `MemOp::Copy`/`Move`, or
+/// computes a vector on lanes of any width (see [`makes_lane_vector`]).
 fn has_simd_or_intrinsic(b: &Function, decls: &ModuleDecls) -> bool {
     let wide = |ty: Type| matches!(ty, Type::V256 | Type::V512);
     let vector_bytes = |n: u32| matches!(n, 32 | 64);
@@ -862,6 +884,37 @@ fn has_simd_or_intrinsic(b: &Function, decls: &ModuleDecls) -> bool {
             InstData::Call { callee, .. } => crate::util::is_backend_intrinsic(decls.func(callee)),
             _ => false,
         }
+    }) || makes_lane_vector(b)
+}
+
+/// Whether lane arithmetic, compares or shuffles in `b` make a vector that
+/// leaves them: returned, stored, or passed to a call or another block.
+/// That is SIMD work on a `v128` as well (`fearless_simd`'s
+/// `dyn_alignr_128` kernel is one shuffle per arm), where a 16-byte load
+/// and store is a copy. Lanes only reduced to a scalar (`vbitmask`,
+/// `vreduce`, `extractlane`) are not: the frontend compares 33 to 64 bytes
+/// so (`raw_eq` of a `[u8; 32]`), in code of any kind. Nor are splats and
+/// lane inserts, what a copy can fold to.
+fn makes_lane_vector(b: &Function) -> bool {
+    let lanes = |d: &InstData| {
+        matches!(
+            d,
+            InstData::VUnary { .. }
+                | InstData::VBinary { .. }
+                | InstData::VIcmp { .. }
+                | InstData::VFcmp { .. }
+                | InstData::VSelect { .. }
+                | InstData::Shuffle { .. }
+        )
+    };
+    b.layout_insts().any(|(_, i)| {
+        let d = b.inst(i);
+        if lanes(d) || matches!(d, InstData::VBitmask { .. } | InstData::VReduce { .. } | InstData::ExtractLane { .. }) {
+            return false;
+        }
+        let mut takes = false;
+        b.for_each_arg(i, |v| takes |= b.value_inst_data(b.resolve(v)).is_some_and(lanes));
+        takes
     })
 }
 
@@ -4421,6 +4474,9 @@ fn inline_into(
                         && (candidate.has_loop || candidate.cost > SIZE_THRESHOLD));
                 let resolved_callback = resolves_callback(f, f.list(args), &candidate.specializes);
                 let mut choice = if only { None } else { should_inline(fid, callee, decls, info, candidate, level, caller_size, orig_size, cold && !pad, lvl_depth, nconst, &consts, ponly, false, pgo_site, resolved_callback) };
+                // Whether `choice` takes a SIMD feature leaf: judged by what
+                // this site keeps of the body (see `Done::is_simd_feature_leaf_at`).
+                let feature_leaf_site = |choice: Option<(usize, bool)>| choice.is_some_and(|(cost, partial)| candidate.is_simd_feature_leaf_site(d, cost, partial));
                 // The partial plan in `choice` is the callee's `cold_tail`.
                 let mut cold_tail = false;
                 if choice.is_none() && pgo_site != PgoSite::Cold && !only && !ponly && lvl_depth == 0 && nonhot_few && !cold && !pad
@@ -4623,7 +4679,7 @@ fn inline_into(
                 if choice.is_some()
                     && xcrate(callee)
                     && decls.func(callee).inline != InlineHint::Always
-                    && !candidate.is_simd_feature_leaf(decls.func(callee))
+                    && !feature_leaf_site(choice)
                 {
                     let d = decls.func(callee);
                     let single = d.linkage == Linkage::Local && info.call_sites[callee.index()] == 1 && !info.addr_taken.contains(callee.index());
@@ -4668,7 +4724,7 @@ fn inline_into(
                     && !pgo_hot
                     && info.call_sites[callee.index()] >= MANY_SITES
                     && decls.func(callee).inline != InlineHint::Always
-                    && !candidate.is_simd_feature_leaf(decls.func(callee))
+                    && !feature_leaf_site(choice)
                 {
                     let d = decls.func(callee);
                     let dn = done[callee.index()].get();
@@ -4918,7 +4974,7 @@ fn inline_into(
                         }
                     }
                 }
-                let feature_leaf = candidate.is_simd_feature_leaf(decls.func(callee));
+                let feature_leaf = feature_leaf_site(choice);
                 if let Some((cost, _)) = choice {
                     let rep_cost = if (lvl_depth == 0 && !info.loop_called.contains(fid.index())) || (decls.ptr_32 && candidate.has_loop) {
                         REPEAT_NOLOOP_COST
@@ -4975,7 +5031,7 @@ fn inline_into(
         };
         if cost > rep_cost
             && !dropped
-            && !dn.is_simd_feature_leaf(decls.func(callee))
+            && !dn.is_simd_feature_leaf_site(decls.func(callee), cost, partial)
             && decls.func(callee).inline != InlineHint::Always
         {
             *repeats.entry(callee).or_insert(0) += 1;
@@ -10782,6 +10838,336 @@ block0(dst: i64, src: i64, k: i64, v: v256, w: v256):
                 calls(&opt, "big_v3_caller", "looping_v256_leaf"),
                 "looping target_features leaf must NOT inline as feature_leaf at {level:?}"
             );
+        }
+    }
+
+    /// A leaf of scalar work under `-Ctarget-cpu=x86-64-v3` that compares the
+    /// 32 bytes at `p` and `q` as the frontend's `raw_eq` does (`vector_eq`):
+    /// two `v128` compares, a `vband`, and `reduce` to a scalar
+    /// (`vbitmask.i8x16` on x86-64, `vreduce_umin.i32x4` on AArch64).
+    fn eq32_leaf(name: &str, reduce: &str) -> String {
+        let mut s = format!(
+            "func @{name}(i64, i64, i64) -> i64 local inlinehint target_features \"avx2,fma\" {{\nblock0(p: i64, q: i64, a: i64):\n  a0 = load.v128 notrap p\n  b0 = load.v128 notrap q\n  a1 = load.v128 notrap p+16\n  b1 = load.v128 notrap q+16\n  e0 = vicmp.i8x16 eq a0, b0\n  e1 = vicmp.i8x16 eq a1, b1\n  e = vband.i8x16 e0, e1\n  m = {reduce} e\n  mm = uext.i64 m\n"
+        );
+        let mut prev = String::from("mm");
+        for k in 0..24 {
+            writeln!(s, "  s{k} = iadd {prev}, a").unwrap();
+            prev = format!("s{k}");
+        }
+        writeln!(s, "  return {prev}\n}}").unwrap();
+        s
+    }
+
+    #[test]
+    fn v128_compare_to_mask_leaf_under_all_avx2_does_not_bypass_inline_caps() {
+        // Under `-Ctarget-cpu=x86-64-v3`, every function carries
+        // `target_features`, and `[u8; 32] == [u8; 32]` compares on `v128`
+        // lanes. Lanes only reduced to a scalar are not SIMD work: such a
+        // leaf answers to `REPEAT_MAX` and `max_size` like any other, where
+        // a kernel that makes a vector of its lanes is a SIMD leaf (see
+        // `v128_lane_kernel_is_a_simd_leaf`).
+        let mut src = eq32_leaf("eq32_x86", "vbitmask.i8x16");
+        src.push_str(&eq32_leaf("eq32_arm64", "vreduce_umin.i32x4"));
+        src.push_str(&alignr128_kernel("alignr128", AVX2_FEATURES));
+        src.push_str(
+            "func @big_v3_caller(i64, i64, i64) -> i64 export target_features \"avx2,fma\" {\nblock0(p: i64, q: i64, k: i64):\n",
+        );
+        let mut prev = String::from("k");
+        for (i, leaf) in ["eq32_x86", "eq32_arm64"].iter().flat_map(|l| [l; 6]).enumerate() {
+            writeln!(src, "  t{i} = call @{leaf}(p, q, {prev})").unwrap();
+            prev = format!("t{i}");
+        }
+        // Past the caller's size limit.
+        for i in 0..1800 {
+            writeln!(src, "  pad{i} = iadd {prev}, k").unwrap();
+            prev = format!("pad{i}");
+        }
+        writeln!(src, "  return {prev}\n}}").unwrap();
+        let orig = parse_module(&src).unwrap();
+        verify_module(&orig).unwrap();
+        for (name, simd) in [("eq32_x86", false), ("eq32_arm64", false), ("alignr128", true)] {
+            let b = orig.body(orig.decls.func_by_name(name).unwrap()).unwrap();
+            assert_eq!(has_simd_or_intrinsic(b, &orig.decls), simd, "{name} must {}count as SIMD work", if simd { "" } else { "not " });
+        }
+        for leaf in ["eq32_x86", "eq32_arm64"] {
+            let b = orig.body(orig.decls.func_by_name(leaf).unwrap()).unwrap();
+            assert!(inline_cost(b) <= FEATURE_LEAF_MAX, "{leaf} must be small enough for a feature leaf");
+        }
+        for level in [OptLevel::O1, OptLevel::O2, OptLevel::O3] {
+            let mut opt = orig.clone();
+            crate::optimize_module(&mut opt, level);
+            verify_module(&opt).unwrap();
+            for leaf in ["eq32_x86", "eq32_arm64"] {
+                assert!(calls(&opt, "big_v3_caller", leaf), "{leaf} must NOT bypass REPEAT_MAX/max_size as a feature leaf at {level:?}");
+            }
+        }
+    }
+
+    /// The target features of `#[target_feature(enable = "avx2")]`,
+    /// `"avx"` and `"sse4.2"` past the x86-64 baseline, as the frontend
+    /// records them: rustc's `asm_target_features`, which closes each set
+    /// under the features it implies.
+    const AVX2_FEATURES: &str = "avx,avx2,sse3,sse4.1,sse4.2,ssse3";
+    const AVX_FEATURES: &str = "avx,sse3,sse4.1,sse4.2,ssse3";
+    const FMA_FEATURES: &str = "avx,fma,sse3,sse4.1,sse4.2,ssse3";
+    const SSE42_FEATURES: &str = "sse3,sse4.1,sse4.2,ssse3";
+
+    /// A `fearless_simd`-style `alignr` kernel: an `#[inline]`
+    /// `#[target_feature]` function that matches on a shift its callers
+    /// know, with a different vector operation chain in each of 16 arms.
+    fn alignr_kernel(name: &str, features: &str) -> String {
+        alignr_kernel_of(name, features, 16)
+    }
+
+    /// [`alignr_kernel`] with `arms` arms, each 16 past the first one more
+    /// operation long.
+    fn alignr_kernel_of(name: &str, features: &str, arms: usize) -> String {
+        const OPS: [&str; 4] = ["viadd.i32x8", "vbxor.i64x4", "vimul.i32x8", "viadd.i8x32"];
+        let cases: Vec<String> = (0..arms).map(|k| format!("{k}: block{}", k + 1)).collect();
+        let mut s = format!(
+            "func @{name}(v256, v256, i64) -> v256 local inlinehint target_features \"{features}\" {{\nblock0(a: v256, b: v256, shift: i64):\n  switch shift, block{} [{}]\n",
+            arms + 1,
+            cases.join(", ")
+        );
+        for k in 0..arms {
+            let (x, y) = if k / 4 % 2 == 0 { ("a", "b") } else { ("b", "a") };
+            let z = if k / 8 % 2 == 0 { "b" } else { "a" };
+            writeln!(s, "block{}:", k + 1).unwrap();
+            writeln!(s, "  t{k}a = {} {x}, {y}", OPS[k % 4]).unwrap();
+            writeln!(s, "  t{k}b = {} t{k}a, {y}", OPS[(k + 1) % 4]).unwrap();
+            writeln!(s, "  t{k}c = {} t{k}b, {z}", OPS[(k + 2) % 4]).unwrap();
+            let mut last = format!("t{k}d");
+            writeln!(s, "  {last} = {} t{k}c, t{k}a", OPS[(k + 3) % 4]).unwrap();
+            for j in 0..k / 16 {
+                writeln!(s, "  t{k}e{j} = {} {last}, {x}", OPS[(k + j) % 4]).unwrap();
+                last = format!("t{k}e{j}");
+            }
+            writeln!(s, "  return {last}").unwrap();
+        }
+        writeln!(s, "block{}:\n  return a\n}}", arms + 1).unwrap();
+        s
+    }
+
+    /// A `fearless_simd`-style `alignr` kernel on `v128`s: one shuffle per
+    /// arm, as `dyn_alignr_128` is once `_mm_alignr_epi8` is inlined.
+    fn alignr128_kernel(name: &str, features: &str) -> String {
+        let cases: Vec<String> = (0..16).map(|k| format!("{k}: block{}", k + 1)).collect();
+        let mut s = format!(
+            "func @{name}(v128, v128, i64) -> v128 local inlinehint target_features \"{features}\" {{\nblock0(a: v128, b: v128, shift: i64):\n  switch shift, block17 [{}]\n",
+            cases.join(", ")
+        );
+        for k in 0..16 {
+            let idx: Vec<String> = (k..k + 16).map(|i| i.to_string()).collect();
+            writeln!(s, "block{}:\n  t{k} = shuffle b, a, [{}]\n  return t{k}", k + 1, idx.join(", ")).unwrap();
+        }
+        s.push_str("block17:\n  return a\n}\n");
+        s
+    }
+
+    /// `kernel` (of `ty` vectors and a shift) behind `fearless_simd`'s
+    /// layers: `#[inline(always)]` `slide` methods that know the shift, a
+    /// large `#[inline(always)]` `run_strips` that calls them, and its
+    /// `vectorize_*` dispatch for `avx2`, `sse4.2` and the baseline.
+    fn simd_dispatch(kernel: &str, ty: &str) -> String {
+        let mut src = String::new();
+        for (name, shift) in [("slide1", 4), ("slide7", 12)] {
+            writeln!(
+                src,
+                "func @{name}({ty}, {ty}) -> {ty} local alwaysinline {{\nblock0(a: {ty}, b: {ty}):\n  s = iconst.i64 {shift}\n  r = call @{kernel}(a, b, s)\n  return r\n}}"
+            )
+            .unwrap();
+        }
+        writeln!(
+            src,
+            "func @run_strips(i64, {ty}, {ty}) -> {ty} local alwaysinline {{\nblock0(n: i64, a: {ty}, b: {ty}):\n  r0 = call @slide1(a, b)\n  r1 = call @slide7(r0, b)\n  r2 = call @slide1(r1, a)\n  r3 = call @slide7(r2, a)"
+        )
+        .unwrap();
+        // Past the size limit of the `vectorize_*` that takes it.
+        let mut pad = String::from("n");
+        for k in 0..3200 {
+            let next = format!("pad{k}");
+            writeln!(src, "  {next} = iadd {pad}, n").unwrap();
+            pad = next;
+        }
+        writeln!(src, "  z = iconst.i64 0\n  c = icmp eq {pad}, z\n  brif c, block1, block2\nblock1:\n  return r3\nblock2:\n  return r2\n}}").unwrap();
+        for (name, features) in [("vectorize_avx2", Some(AVX2_FEATURES)), ("vectorize_sse4_2", Some(SSE42_FEATURES)), ("vectorize_fallback", None)] {
+            let tf = features.map(|f| format!(" target_features \"{f}\"")).unwrap_or_default();
+            writeln!(
+                src,
+                "func @{name}(i64, {ty}, {ty}) -> {ty} export{tf} {{\nblock0(n: i64, a: {ty}, b: {ty}):\n  r = call @run_strips(n, a, b)\n  return r\n}}"
+            )
+            .unwrap();
+        }
+        src
+    }
+
+    /// Optimizes [`simd_dispatch`] at O2 and O3: `vectorize_avx2` must take
+    /// every call of `kernel`, the callers without `avx2` none, and each
+    /// must compute what it did.
+    fn check_simd_dispatch(src: &str, kernel: &str, args: &[forge_interp::Val]) {
+        let orig = parse_module(src).unwrap();
+        verify_module(&orig).unwrap();
+        for level in [OptLevel::O2, OptLevel::O3] {
+            let mut opt = orig.clone();
+            crate::optimize_module(&mut opt, level);
+            verify_module(&opt).unwrap();
+            assert!(!calls(&opt, "vectorize_avx2", kernel), "vectorize_avx2 must inline every {kernel} call at {level:?}:\n{opt}");
+            assert!(calls(&opt, "vectorize_sse4_2", kernel), "an sse4.2 caller must not inline the avx2 {kernel} at {level:?}");
+            assert!(calls(&opt, "vectorize_fallback", kernel), "a baseline caller must not inline the avx2 {kernel} at {level:?}");
+            for name in ["vectorize_avx2", "vectorize_sse4_2", "vectorize_fallback"] {
+                let expected = forge_interp::run_outcome(&orig, orig.decls.func_by_name(name).unwrap(), args, 100_000);
+                let got = forge_interp::run_outcome(&opt, opt.decls.func_by_name(name).unwrap(), args, 100_000);
+                forge_interp::check_refines(&expected, &got).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn feature_leaf_is_judged_by_what_constant_arguments_leave_of_it() {
+        // `fearless_simd`'s `slide_f32x8::<N>` calls the `#[inline]`
+        // `#[target_feature]` `cross_block_alignr_256x1` kernel with a
+        // constant shift. Its 16 `alignr` arms cost more than
+        // `FEATURE_LEAF_MAX`; the shift leaves one. `run_strips` grows its
+        // `vectorize_avx2` past its size limit before the kernel calls it
+        // carries are looked at again there: they must inline all the same.
+        let mut src = alignr_kernel("alignr", AVX2_FEATURES);
+        src.push_str(&simd_dispatch("alignr", "v256"));
+        let m = parse_module(&src).unwrap();
+        let cost = inline_cost(m.body(m.decls.func_by_name("alignr").unwrap()).unwrap());
+        assert!(cost > FEATURE_LEAF_MAX, "the kernel must be too large for a feature leaf by itself");
+        assert!(cost <= PRUNED_MAX * FEATURE_LEAF_MAX, "a call site may copy the whole kernel");
+        for shift in [4, 12] {
+            assert!(pruned(&src, "alignr", &[(2, shift)]) <= FEATURE_LEAF_MAX, "a known shift must leave a feature leaf");
+        }
+        let a = forge_interp::Val::v256(0x0102_0304_0506_0708_090a_0b0c_0d0e_0f10, 0x1112_1314_1516_1718_191a_1b1c_1d1e_1f20);
+        let b = forge_interp::Val::v256(0x2122_2324_2526_2728_292a_2b2c_2d2e_2f30, 0x3132_3334_3536_3738_393a_3b3c_3d3e_3f40);
+        check_simd_dispatch(&src, "alignr", &[forge_interp::Val::new(Type::I64, 3), a, b]);
+    }
+
+    #[test]
+    fn feature_leaf_site_copies_at_most_pruned_max_leaves() {
+        // A call site that knows the shift copies the whole kernel before
+        // the shift prunes it: past `PRUNED_MAX` leaves of body, the arm it
+        // leaves does not make the kernel a feature leaf there, and a caller
+        // past its size limit keeps the call.
+        let mut src = alignr_kernel_of("alignr", AVX2_FEATURES, 64);
+        src.push_str(&simd_dispatch("alignr", "v256"));
+        let m = parse_module(&src).unwrap();
+        verify_module(&m).unwrap();
+        assert!(inline_cost(m.body(m.decls.func_by_name("alignr").unwrap()).unwrap()) > PRUNED_MAX * FEATURE_LEAF_MAX, "the kernel must be too large to copy whole");
+        for shift in [4, 12] {
+            assert!(pruned(&src, "alignr", &[(2, shift)]) <= FEATURE_LEAF_MAX, "a known shift must leave a feature leaf");
+        }
+        for level in [OptLevel::O2, OptLevel::O3] {
+            let mut opt = m.clone();
+            crate::optimize_module(&mut opt, level);
+            verify_module(&opt).unwrap();
+            assert!(calls(&opt, "vectorize_avx2", "alignr"), "vectorize_avx2 must keep its calls of a kernel too large to copy at {level:?}");
+        }
+    }
+
+    #[test]
+    fn v128_lane_kernel_is_a_simd_leaf() {
+        // `dyn_alignr_128`: a kernel that only shuffles `v128`s is SIMD
+        // work, unlike a 16-byte copy (see
+        // `v128_only_leaf_under_all_avx2_does_not_bypass_inline_caps`).
+        let mut src = alignr128_kernel("alignr128", AVX2_FEATURES);
+        src.push_str(&simd_dispatch("alignr128", "v128"));
+        let a = forge_interp::Val::new(Type::V128, 0x0102_0304_0506_0708_090a_0b0c_0d0e_0f10);
+        let b = forge_interp::Val::new(Type::V128, 0x2122_2324_2526_2728_292a_2b2c_2d2e_2f30);
+        check_simd_dispatch(&src, "alignr128", &[forge_interp::Val::new(Type::I64, 3), a, b]);
+    }
+
+    #[test]
+    fn nested_inline_always_simd_helpers_inline_only_into_callers_with_their_features() {
+        // A caller with `avx2` takes callees that need what `avx2` implies
+        // (`avx`, `sse4.2`) or `avx2` itself, through two levels of
+        // `#[inline(always)]` wrappers without target features and a
+        // kernel calling kernels. A caller without the features a callee
+        // needs keeps the call: its instructions could fault there.
+        let src = format!(
+            r#"
+func @sse42_op(v128, v128) -> v128 local inlinehint target_features "{SSE42_FEATURES}" {{
+block0(a: v128, b: v128):
+  c = viadd.i64x2 a, b
+  return c
+}}
+func @avx_op(v256, v256) -> v256 local inlinehint target_features "{AVX_FEATURES}" {{
+block0(a: v256, b: v256):
+  c = vfadd.f64x4 a, b
+  return c
+}}
+func @avx2_op(v256, v256) -> v256 local inlinehint target_features "{AVX2_FEATURES}" {{
+block0(a: v256, b: v256):
+  c = viadd.i32x8 a, b
+  return c
+}}
+func @avx2_nested(v256, v256) -> v256 local inlinehint target_features "{AVX2_FEATURES}" {{
+block0(a: v256, b: v256):
+  x = call @avx_op(a, b)
+  y = call @avx2_op(x, b)
+  return y
+}}
+func @kernel_wrap(v256, v256) -> v256 local alwaysinline {{
+block0(a: v256, b: v256):
+  r = call @avx2_nested(a, b)
+  return r
+}}
+func @slide_wrap(v256, v256) -> v256 local alwaysinline {{
+block0(a: v256, b: v256):
+  r = call @kernel_wrap(a, b)
+  s = call @kernel_wrap(r, a)
+  return s
+}}
+func @all(i64, v128, v128, v256, v256) -> v256 local alwaysinline {{
+block0(p: i64, x: v128, y: v128, a: v256, b: v256):
+  w = call @sse42_op(x, y)
+  store notrap w, p
+  c = call @avx_op(a, b)
+  d = call @avx2_op(c, b)
+  e = call @slide_wrap(d, a)
+  return e
+}}
+"#
+        );
+        let mut src = src;
+        for (name, features) in [
+            ("caller_avx2", Some(AVX2_FEATURES)),
+            ("caller_fma", Some(FMA_FEATURES)),
+            ("caller_sse42", Some(SSE42_FEATURES)),
+            ("caller_baseline", None),
+        ] {
+            let tf = features.map(|f| format!(" target_features \"{f}\"")).unwrap_or_default();
+            writeln!(
+                src,
+                "func @{name}(i64, v128, v128, v256, v256) -> v256 export{tf} {{\nblock0(p: i64, x: v128, y: v128, a: v256, b: v256):\n  r = call @all(p, x, y, a, b)\n  return r\n}}"
+            )
+            .unwrap();
+        }
+        let orig = parse_module(&src).unwrap();
+        verify_module(&orig).unwrap();
+        let kernels = ["sse42_op", "avx_op", "avx2_op", "avx2_nested"];
+        // What each caller may take: its features cover the callee's.
+        let takes: [(&str, &[&str]); 4] = [
+            ("caller_avx2", &kernels),
+            ("caller_fma", &["sse42_op", "avx_op"]),
+            ("caller_sse42", &["sse42_op"]),
+            ("caller_baseline", &[]),
+        ];
+        for level in [OptLevel::O0, OptLevel::O1, OptLevel::O2, OptLevel::O3] {
+            let mut opt = orig.clone();
+            crate::optimize_module(&mut opt, level);
+            verify_module(&opt).unwrap();
+            for (caller, inlined) in takes {
+                for callee in kernels {
+                    let kept = calls(&opt, caller, callee);
+                    if !inlined.contains(&callee) {
+                        assert!(kept, "{caller} must keep its call of {callee} at {level:?}:\n{opt}");
+                    } else if level > OptLevel::O0 {
+                        assert!(!kept, "{caller} must inline {callee} at {level:?}:\n{opt}");
+                    }
+                }
+            }
         }
     }
 
