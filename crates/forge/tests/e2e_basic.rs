@@ -719,6 +719,115 @@ int main(void) {
     }
 }
 
+/// `x.saturating_add(1)` passed to a jump (the start of a range loop) while
+/// the wrapped sum `x + 1` is also read before the jump. The select is sunk
+/// to the jump; the add it reads the carry of must not move there with it
+/// when an instruction before the jump reads the sum: the sum would be
+/// read before it is defined ("vreg used before its definition").
+/// - `between`: the sum read by an instruction of its own;
+/// - `sibling`: by another jump argument, sunk to the jump ahead of the select;
+/// - `onlyjump`: by the jump itself only (the add may move: no read before it);
+/// - `range`: a loop from the saturated start, the sum read in its body.
+#[test]
+fn saturating_add_sunk_into_a_jump_keeps_its_sum_defined_before_its_reads() {
+    require_cc!();
+    let ir = r#"
+func @between(i32, i32) -> i32 export {
+block0(a: i32, n: i32):
+  one = iconst.i32 1
+  v, o = uadd_overflow a, one
+  m = iconst.i32 -1
+  s = select o, m, v
+  d = isub n, v
+  jump block1(s)
+block1(x: i32):
+  r = bxor x, d
+  return r
+}
+func @sibling(i32, i32) -> i32 export {
+block0(a: i32, n: i32):
+  one = iconst.i32 1
+  v, o = uadd_overflow a, one
+  m = iconst.i32 -1
+  s = select o, m, v
+  d = isub n, v
+  jump block1(d, s)
+block1(x: i32, y: i32):
+  k = iconst.i32 3
+  y3 = imul y, k
+  r = bxor x, y3
+  return r
+}
+func @onlyjump(i32, i32) -> i32 export {
+block0(a: i32, n: i32):
+  one = iconst.i32 1
+  v, o = uadd_overflow a, one
+  m = iconst.i32 -1
+  s = select o, m, v
+  jump block1(s, v)
+block1(x: i32, y: i32):
+  k = iconst.i32 3
+  y3 = imul y, k
+  r = bxor x, y3
+  r2 = iadd r, n
+  return r2
+}
+func @range(i32, i32) -> i32 export {
+block0(a: i32, n: i32):
+  one = iconst.i32 1
+  v, o = uadd_overflow a, one
+  m = iconst.i32 -1
+  s = select o, m, v
+  d = isub n, v
+  z = iconst.i32 0
+  jump block1(s, z)
+block1(i: i32, acc: i32):
+  c = icmp ult i, n
+  brif c, block2, block3
+block2:
+  t = iadd acc, d
+  u = bxor t, i
+  i2 = iadd i, one
+  jump block1(i2, u)
+block3:
+  return acc
+}
+"#;
+    let c = r#"
+#include <stdio.h>
+#include <stdint.h>
+uint32_t between(uint32_t, uint32_t);
+uint32_t sibling(uint32_t, uint32_t);
+uint32_t onlyjump(uint32_t, uint32_t);
+uint32_t range(uint32_t, uint32_t);
+static uint32_t sat(uint32_t a) { return a == 0xffffffffu ? a : a + 1; }
+static uint32_t r_between(uint32_t a, uint32_t n) { return sat(a) ^ (n - (a + 1)); }
+static uint32_t r_sibling(uint32_t a, uint32_t n) { return (n - (a + 1)) ^ (sat(a) * 3); }
+static uint32_t r_onlyjump(uint32_t a, uint32_t n) { return (sat(a) ^ ((a + 1) * 3)) + n; }
+static uint32_t r_range(uint32_t a, uint32_t n) {
+  uint32_t d = n - (a + 1), acc = 0;
+  for (uint32_t i = sat(a); i < n; i++) acc = (acc + d) ^ i;
+  return acc;
+}
+int main(void) {
+  static const uint32_t in[][2] = {{1, 10}, {0xffffffffu, 5}, {0xfffffffeu, 0}, {7, 40}, {0, 0}, {0x7fffffffu, 3}, {0xfffffffeu, 0xffffffffu}};
+  int bad = 0;
+  for (unsigned k = 0; k < sizeof in / sizeof in[0]; k++) {
+    uint32_t a = in[k][0], n = in[k][1];
+    if (between(a, n) != r_between(a, n)) { printf("between %x %x: %x\n", a, n, between(a, n)); bad = 1; }
+    if (sibling(a, n) != r_sibling(a, n)) { printf("sibling %x %x: %x\n", a, n, sibling(a, n)); bad = 1; }
+    if (onlyjump(a, n) != r_onlyjump(a, n)) { printf("onlyjump %x %x: %x\n", a, n, onlyjump(a, n)); bad = 1; }
+    if (range(a, n) != r_range(a, n)) { printf("range %x %x: %x\n", a, n, range(a, n)); bad = 1; }
+  }
+  printf(bad ? "bad\n" : "ok\n");
+  return 0;
+}
+"#;
+    for opt in [forge::OptLevel::O0, forge::OptLevel::O2] {
+        assert_eq!(common::run_opt("satjump", ir, c, opt), "ok\n", "{opt:?}");
+    }
+}
+
 /// A loop entered at its test copied ahead of it (see `rotate_loops`), with
 /// an index that starts at zero, compares with the zero just moved into the
 /// index: the copy is one `cbz` (`mov x9, #0; cbz x0, exit`), not `mov x9,

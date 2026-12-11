@@ -1860,27 +1860,39 @@ impl<'a> Lower<'a> {
         self.cond_flags(cond, user)
     }
 
-    /// `brif (overflow flag)`: compute the overflow op at the branch and
-    /// branch on the flags directly, when the op's value result is not used
-    /// between the op and the branch.
+    /// `brif` or `select` on an overflow flag: compute the overflow op where
+    /// the flags are read and use them directly, when the op's value result
+    /// is not used between the op and that place.
+    ///
+    /// The flags are read where the instruction being lowered (`cur_pos`)
+    /// is emitted: `user` itself, or the `jump` that `user` (a `select`)
+    /// was sunk into, which emits it right before the jump. The op defines
+    /// its value result there too, so every instruction up to that place
+    /// is checked, not only those up to `user`: they are all emitted before
+    /// the value would be defined.
     fn fuse_overflow_flag(&mut self, cond: Value, user: Inst) -> Option<Cc> {
         let f = self.f;
         let cond = f.resolve(cond);
         let ValueDef::Result(d, 1) = f.value_def(cond) else { return None };
         let InstData::Overflow { op, args } = *f.inst(d) else { return None };
-        if self.c.inst_block[d.index()] != self.c.inst_block[user.index()] || self.c.uses[cond.index()] != 1 || self.c.fused[d.index()] {
+        let block = self.c.inst_block[d.index()];
+        if block != self.c.inst_block[user.index()] || block != self.cur_block || self.c.uses[cond.index()] != 1 || self.c.fused[d.index()] {
             return None;
         }
         let val = f.result(d, 0);
-        let insts = f.block_insts(Block(self.c.inst_block[d.index()]));
+        let insts = f.block_insts(Block(block));
         let pos = insts.iter().position(|&i| i == d)?;
-        let mut used_between = false;
-        for &i in &insts[pos + 1..] {
+        let at = self.cur_pos;
+        if at <= pos || at >= insts.len() || (insts[at] != user && !self.c.fused[user.index()]) {
+            return None;
+        }
+        for &i in &insts[pos + 1..at] {
             if i == user {
-                break;
+                continue;
             }
-            f.for_each_arg(i, |v| used_between |= f.resolve(v) == val);
-            if used_between {
+            let mut used = false;
+            f.for_each_arg(i, |v| used |= f.resolve(v) == val);
+            if used {
                 return None;
             }
         }
