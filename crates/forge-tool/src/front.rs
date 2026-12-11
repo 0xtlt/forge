@@ -2486,6 +2486,22 @@ fn fallback_warning(krate: &str, reason: &str, earlier: bool) -> String {
     }
 }
 
+/// The units LLVM compiled after the backend failed on them, within the
+/// build (the wrapper's `LLVM_RETRY` lines): said as a fallback that ran
+/// cargo again is, once for each crate not in `warned`, which gets it.
+fn retry_warnings(log: &str, warned: &mut Vec<String>) -> Vec<String> {
+    let mut out = Vec::new();
+    for line in log.lines() {
+        let f: Vec<&str> = line.split('\t').collect();
+        if f[0] != crate::wrapper::LLVM_RETRY || f.len() < 2 || warned.iter().any(|w| w == f[1]) {
+            continue;
+        }
+        out.push(fallback_warning(f[1], f.get(4).unwrap_or(&""), false));
+        warned.push(f[1].to_string());
+    }
+    out
+}
+
 /// A profile with `lto = "off"` passes `-C lto=off` to rustc, which then
 /// does not hand an optimized crate's codegen units back to be linked into
 /// one module: Forge optimizes each codegen unit alone (no inlining across
@@ -4837,6 +4853,8 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, install_bins: bool) -> CargoRun
     // LLVM is a note, or with the option, an error that stops the build.
     let strict = no_llvm_fallback(parsed);
     cmd.env_remove("FORGE_NO_LLVM_FALLBACK").env_remove("__FORGE_NO_LLVM_FALLBACK");
+    // The wrapper sets the plugin's LLVM switch for one rustc only.
+    cmd.env_remove(crate::wrapper::LLVM_CODEGEN_ENV);
     if strict {
         cmd.env("__FORGE_NO_LLVM_FALLBACK", "1");
     }
@@ -5191,8 +5209,11 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, install_bins: bool) -> CargoRun
         }
         Err(e) => note(&format!("cannot find my own path ({e}): building without the store or the Forge backend")),
     }
-    // A crate the Forge backend cannot compile yet fails the build once; the
-    // wrapper records it, and cargo is run again with LLVM for that crate.
+    // A crate the Forge backend cannot compile yet is recorded by the
+    // wrapper, which compiles it with LLVM right away (`LLVM_RETRY` lines).
+    // When it cannot (an executable LLVM links needs whole libraries, the
+    // retry failed), the unit fails the build once, and cargo is run again
+    // with LLVM for that crate.
     let mut stdout = String::new();
     let mut spawn = |cmd: &mut Command| -> std::io::Result<std::process::ExitStatus> {
         let mut clamped = None;
@@ -5250,6 +5271,9 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, install_bins: bool) -> CargoRun
         for marker in seeded_markers {
             let _ = fs::remove_file(marker);
         }
+    }
+    for warning in retry_warnings(&log, &mut warned) {
+        eprintln!("{warning}");
     }
     // The units an earlier build gave up on are compiled with LLVM without
     // another attempt: say it in every build that has them.
@@ -7556,6 +7580,24 @@ mod tests {
         assert_eq!(metadata_publishes_rlib(&metadata, false, &["lib", "app", "lib"], RlibRoots::Library), Some(true));
         assert_eq!(metadata_publishes_rlib(&metadata, false, &["lib", "absent"], RlibRoots::Library), None);
         assert_eq!(metadata_publishes_rlib(&metadata, false, &["demo"], RlibRoots::Examples), None);
+    }
+
+    #[test]
+    fn a_unit_llvm_compiled_within_the_build_is_said_once() {
+        let log = "miss\tfoo\t0\t5\tstored\n\
+                   llvm-retry\tcrc\t0\t0\tinline assembly\n\
+                   miss\tcrc\t0\t9\tcompiled with LLVM: the Forge backend failed\n\
+                   llvm-retry\tcrc\t0\t0\tinline assembly\n\
+                   llvm-retry\tseen\t0\t0\tx\n\
+                   fallback\tother\t0\t0\ty\n";
+        let mut warned = vec!["seen".to_string()];
+        assert_eq!(
+            retry_warnings(log, &mut warned),
+            ["forge: warning: the Forge backend cannot compile `crc` yet (inline assembly): using LLVM for that crate and continuing the build"]
+        );
+        assert_eq!(warned, ["seen", "crc"]);
+        // The same build's next run of cargo, or a later line: said already.
+        assert!(retry_warnings(log, &mut warned).is_empty());
     }
 
     #[test]

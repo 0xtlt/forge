@@ -95,7 +95,7 @@ fn note_state(kind: &str, detail: &str) {
                 s.detail = detail.to_string();
             }
         }
-        "llvm" | "fallback" => {
+        "llvm" | "fallback" | crate::wrapper::LLVM_RETRY => {
             s.backend = Some("llvm");
             s.detail = detail.to_string();
         }
