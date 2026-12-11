@@ -505,7 +505,8 @@ block2:
   v3 = iconst.i64 1
   v4 = isub v0, v3
   v5 = call @rec(v4)
-  return v5
+  v6 = isub v0, v5
+  return v6
 }
 func @never(i64) -> i64 local noinline {
 block0(v0: i64):
@@ -15493,4 +15494,114 @@ fn an_i128_loop_state_that_comes_around_as_an_integer_stays_one() {
     let t = text(&m, "keys");
     assert_eq!(count(block_text(&t, "block1"), ": v128"), 1, "{t}");
     assert_eq!(count(block_text(&t, "block2"), "bitcast.i128"), 1, "{t}");
+}
+
+const TRE_FIB: &str = r#"
+func @fib(i64) -> i64 export {
+block0(v0: i64):
+  v1 = iconst.i64 2
+  v2 = icmp ult v0, v1
+  brif v2, block1, block2
+block1:
+  return v0
+block2:
+  v3 = iconst.i64 1
+  v4 = isub v0, v3
+  v5 = call @fib(v4)
+  v6 = isub v0, v1
+  v7 = call @fib(v6)
+  v8 = iadd v5, v7
+  return v8
+}
+"#;
+
+fn tre_runs(name: &'static str, xs: &[i64]) -> Vec<(&'static str, Vec<Val>)> {
+    xs.iter().map(|&x| (name, vec![Val::i64(x)])).collect()
+}
+
+#[test]
+fn tre_turns_the_last_call_of_a_sum_into_a_loop() {
+    // `fib(n - 1) + fib(n - 2)`: the second call becomes a jump back with
+    // `acc + fib(n - 1)`, the base case returns `acc + n`.
+    let m = passes(TRE_FIB, &["tre"]);
+    check_runs(TRE_FIB, &m, &tre_runs("fib", &[0, 1, 2, 3, 7, 12, 20]));
+    let t = text(&m, "fib");
+    assert_eq!(count(&t, "call @fib"), 1, "{t}");
+    assert_eq!(count(&t, "iadd"), 2, "{t}");
+    assert_has(&t, "iconst.i64 0");
+    let m = opt(TRE_FIB, OptLevel::O1, &tre_runs("fib", &[0, 1, 5, 15]));
+    assert_eq!(count(&text(&m, "fib"), "call @fib"), 1);
+    let m = opt(TRE_FIB, OptLevel::O3, &tre_runs("fib", &[0, 1, 5, 15]));
+    assert_eq!(count(&text(&m, "fib"), "call @fib"), 1);
+}
+
+#[test]
+fn tre_loops_a_plain_tail_call_and_a_product() {
+    // gcd: the call's result is returned as it is.
+    let gcd = r#"
+func @gcd(i64, i64) -> i64 export {
+block0(v0: i64, v1: i64):
+  v2 = iconst.i64 0
+  v3 = icmp eq v1, v2
+  brif v3, block1, block2
+block1:
+  return v0
+block2:
+  v4 = urem v0, v1
+  v5 = call @gcd(v1, v4)
+  return v5
+}
+"#;
+    let m = passes(gcd, &["tre"]);
+    let runs: Vec<(&str, Vec<Val>)> = [(48, 18), (17, 5), (0, 9), (9, 0), (1071, 462)].iter().map(|&(a, b)| ("gcd", vec![Val::i64(a), Val::i64(b)])).collect();
+    check_runs(gcd, &m, &runs);
+    assert_not(&text(&m, "gcd"), "call");
+    // factorial: `n * fact(n - 1)` (the operand first), one multiply per return.
+    let fact = r#"
+func @fact(i32) -> i32 export {
+block0(v0: i32):
+  v1 = iconst.i32 1
+  v2 = icmp ule v0, v1
+  brif v2, block1, block2
+block1:
+  return v1
+block2:
+  v3 = isub v0, v1
+  v4 = call @fact(v3)
+  v5 = imul v0, v4
+  return v5
+}
+"#;
+    let m = passes(fact, &["tre"]);
+    check_runs(fact, &m, &[0, 1, 2, 5, 12, 13, 40].iter().map(|&x| ("fact", vec![Val::new(forge_ir::Type::I32, x)])).collect::<Vec<_>>());
+    let t = text(&m, "fact");
+    assert_not(&t, "call");
+    assert_has(&t, "iconst.i32 1");
+}
+
+#[test]
+fn tre_leaves_what_it_cannot_reorder() {
+    let shapes = [
+        // Not associative.
+        ("isub", "v8 = isub v5, v7"),
+        // The result is used twice.
+        ("twice", "v8 = iadd v7, v7"),
+    ];
+    for (what, line) in shapes {
+        let src = TRE_FIB.replace("v8 = iadd v5, v7", line);
+        let m = passes(&src, &["tre"]);
+        assert_eq!(count(&text(&m, "fib"), "call @fib"), 2, "{what}: {}", text(&m, "fib"));
+    }
+    // A store after the call would run before the recursion's own.
+    let store = TRE_FIB.replace("  v8 = iadd v5, v7\n", "  store v0, v0+0\n  v8 = iadd v5, v7\n");
+    let m = passes(&store, &["tre"]);
+    assert_eq!(count(&text(&m, "fib"), "call @fib"), 2);
+    // A stack slot of the frame could be reachable from the callee.
+    let slot = TRE_FIB.replace("block0(v0: i64):\n", "  ss0 = slot 8 align 8\nblock0(v0: i64):\n  v10 = stack_addr ss0\n  store v0, v10+0\n");
+    let m = passes(&slot, &["tre"]);
+    assert_eq!(count(&text(&m, "fib"), "call @fib"), 2);
+    // Another definition may replace a weak one, its calls included.
+    let weak = TRE_FIB.replace("export {", "weak {");
+    let m = passes(&weak, &["tre"]);
+    assert_eq!(count(&text(&m, "fib"), "call @fib"), 2);
 }
