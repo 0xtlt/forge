@@ -3700,12 +3700,57 @@ struct Exit {
     signal: Option<i32>,
 }
 
-/// Runs rustc, passing its output through as it comes; `on_line` sees each
+/// What [`run_rustc`] does with rustc's stderr besides passing it to cargo
+/// as it comes.
+#[derive(Default)]
+struct Forward<'a> {
+    /// The unit is compiled again with LLVM if the backend fails on it
+    /// ([`retry_with_llvm`]): from the first line that says rustc failed
+    /// ([`starts_failure`]) on, nothing goes to cargo until the wrapper
+    /// knows whether it retries. A unit that compiles holds nothing back.
+    hold_failure: bool,
+    /// A retry's: the lines of the first attempt cargo already has (the
+    /// metadata's notification, which cargo must not get twice, and the
+    /// warnings), counted, and not passed on again.
+    seen: HashMap<&'a [u8], usize>,
+    /// Set by `run_rustc`: where, in the stderr it returns, the lines it
+    /// held back start.
+    held_from: Option<usize>,
+    /// A retry's: LLVM generates the code ([`LLVM_CODEGEN_ENV`]).
+    llvm_codegen: bool,
+}
+
+/// Does this line of rustc's stderr start its failure: a JSON error (the
+/// first `"level"` of a diagnostic is its own, its children's come after
+/// it), an error in rustc's human-readable format, or a panic?
+fn starts_failure(line: &[u8]) -> bool {
+    if line.starts_with(b"{") {
+        if !line.starts_with(b"{\"$message_type\":\"diagnostic\"") {
+            return false;
+        }
+        const LEVEL: &[u8] = b"\"level\":\"";
+        return memchr::memmem::find(line, LEVEL).is_some_and(|at| line[at + LEVEL.len()..].starts_with(b"error"));
+    }
+    // `thread 'rustc' panicked at`, or with the thread's id after its name.
+    line.starts_with(b"error") || (line.starts_with(b"thread '") && contains(line, b" panicked at "))
+}
+
+/// Writes the lines [`run_rustc`] held back (from `held_from` on in
+/// `stderr`) to cargo, after all.
+fn release_held(stderr: &[u8], held_from: Option<usize>) {
+    if let Some(held) = held_from.and_then(|at| stderr.get(at..)).filter(|held| !held.is_empty()) {
+        let mut err = io::stderr();
+        let _ = err.write_all(held);
+        let _ = err.flush();
+    }
+}
+
 /// Runs `compiler`, forwarding its stdout and stderr and calling `before_line`
 /// before forwarding a stderr line to cargo and `after_line` after forwarding
 /// it (so non-blocking post-processing like leak scanning does not stall
 /// cargo's pipelined compilation of dependent crates). The directories of
 /// `paths` that are remapped in the outputs are real in the messages.
+/// `forward` says which lines wait or are not passed on at all.
 #[allow(clippy::too_many_arguments)]
 fn run_rustc<T>(
     compiler: &[String],
@@ -3716,11 +3761,16 @@ fn run_rustc<T>(
     paths: Option<&Paths>,
     job: Option<crate::scheduler::JobProfile>,
     rel_out_dir: Option<(&str, &str)>,
+    forward: &mut Forward<'_>,
     mut before_line: impl FnMut(&[u8]) -> T,
     mut after_line: impl FnMut(T),
 ) -> io::Result<(Exit, Vec<u8>, Vec<u8>)> {
     let mut lease = crate::scheduler::Lease::acquire_for(job);
-    let mut child = lease.spawn(command(compiler, args, extra, sdkroot, bootstrap).stdout(Stdio::piped()).stderr(Stdio::piped()))?;
+    let mut cmd = command(compiler, args, extra, sdkroot, bootstrap);
+    if forward.llvm_codegen {
+        cmd.env(LLVM_CODEGEN_ENV, "1");
+    }
+    let mut child = lease.spawn(cmd.stdout(Stdio::piped()).stderr(Stdio::piped()))?;
     let mut child_out = child.stdout.take().unwrap();
     let out_thread = std::thread::spawn(move || {
         let mut all = Vec::new();
@@ -3737,6 +3787,9 @@ fn run_rustc<T>(
     let mut stderr_all = Vec::new();
     let mut reader = BufReader::new(child.stderr.take().unwrap());
     let mut line = Vec::new();
+    // Where the empty lines that wait for the next one start.
+    let mut blank_from: Option<usize> = None;
+    forward.held_from = None;
     loop {
         line.clear();
         match reader.read_until(b'\n', &mut line) {
@@ -3755,12 +3808,41 @@ fn run_rustc<T>(
         {
             line = text.into_bytes();
         }
-        let deferred = before_line(&line);
-        let mut err = io::stderr();
-        let _ = err.write_all(&line);
-        let _ = err.flush();
-        after_line(deferred);
+        if forward.hold_failure && forward.held_from.is_none() {
+            if starts_failure(&line) {
+                forward.held_from = Some(blank_from.take().unwrap_or(stderr_all.len()));
+            } else if line.iter().all(u8::is_ascii_whitespace) {
+                // rustc writes an empty line before a panic: it waits for
+                // the next one.
+                blank_from.get_or_insert(stderr_all.len());
+                stderr_all.extend_from_slice(&line);
+                continue;
+            } else if let Some(at) = blank_from.take() {
+                let _ = io::stderr().write_all(&stderr_all[at..]);
+            }
+        }
+        // (Empty but in a retry.)
+        let mut seen = false;
+        if !forward.seen.is_empty()
+            && let Some(n) = forward.seen.get_mut(line.as_slice())
+        {
+            seen = true;
+            *n -= 1;
+            if *n == 0 {
+                forward.seen.remove(line.as_slice());
+            }
+        }
+        if forward.held_from.is_none() && !seen {
+            let deferred = before_line(&line);
+            let mut err = io::stderr();
+            let _ = err.write_all(&line);
+            let _ = err.flush();
+            after_line(deferred);
+        }
         stderr_all.extend_from_slice(&line);
+    }
+    if let Some(at) = blank_from {
+        let _ = io::stderr().write_all(&stderr_all[at..]);
     }
     let status = lease.wait_and_record(child)?;
     #[cfg(unix)]
@@ -4299,6 +4381,217 @@ fn note_failure(ctx: &Ctx, inv: &Invocation, marker: Option<&Path>, exit: Exit, 
     }
 }
 
+/// The plugin's switch: with it, LLVM generates the code of the crate the
+/// plugin was loaded for (see `rustc_codegen_forge`'s `ForgeCodegenBackend`).
+pub(crate) const LLVM_CODEGEN_ENV: &str = "__FORGE_LLVM_CODEGEN";
+
+/// The session log's kind for a unit the backend failed on and LLVM then
+/// compiled within the same call of the wrapper ([`retry_with_llvm`]): the
+/// front-end says so, and does not run cargo again for it.
+pub(crate) const LLVM_RETRY: &str = "llvm-retry";
+
+/// If the backend fails on a unit it compiles, LLVM compiles it within
+/// the same call ([`retry_with_llvm`]) rather than the front-end running
+/// cargo again. Not with `--no-llvm-fallback`, nor with `--host-macros`,
+/// whose failures the front-end sorts out over two builds.
+fn retries_inline(ctx: &Ctx, inv: &Invocation, uses_forge: bool) -> bool {
+    uses_forge && !refuses_llvm(ctx, inv) && !ctx.host_macros
+}
+
+/// A rustc command, as [`run_rustc`] ran it, to run again.
+struct Rerun<'a> {
+    compiler: &'a [String],
+    args: &'a [String],
+    extra: &'a [String],
+    sdkroot: Option<&'a str>,
+    bootstrap: bool,
+    paths: Option<&'a Paths>,
+    job: Option<crate::scheduler::JobProfile>,
+    rel_out_dir: Option<(&'a str, &'a str)>,
+}
+
+/// rustc failed on a unit (`stderr`; [`run_rustc`] held back what follows
+/// `held_from`). With `retry`, a unit the backend is to blame for is
+/// recorded as LLVM's, as before, and compiled again with LLVM right away
+/// ([`retry_with_llvm`]). Otherwise, or when that does not work either,
+/// the failure is noted as before ([`note_failure`]: the front-end runs
+/// cargo again for a backend failure) and cargo gets what was held back.
+/// Returns whether the retry compiled the unit. Nothing here runs for a
+/// unit that compiles.
+#[allow(clippy::too_many_arguments)]
+fn after_failure(
+    ctx: &Ctx,
+    inv: &Invocation,
+    marker: Option<&Path>,
+    exit: Exit,
+    stderr: &[u8],
+    held_from: Option<usize>,
+    started: SystemTime,
+    retry: Option<&Rerun<'_>>,
+) -> bool {
+    let mut shown = false;
+    if let (Some(rerun), Some(marker)) = (retry, marker)
+        // LLVM cannot link a unit whose libraries left their native code
+        // to the link: the front-end runs cargo again with whole libraries.
+        && !inv.llvm_link_needs_whole_libraries(true)
+        && let Some(reason) = backend_failure_reason(exit.code, stderr)
+    {
+        // Before the retry, as without it: the next builds, and the other
+        // units of this one, give the unit to LLVM without trying Forge.
+        let _ = marker_store(ctx).write_file(marker, format!("{}: {reason}\n", inv.crate_name).as_bytes());
+        let held_from = held_from.unwrap_or(stderr.len());
+        match retry_with_llvm(inv, rerun, stderr, held_from) {
+            Retry::Compiled => {
+                // The panic's report is moot, and was not shown: the
+                // warning has its message.
+                if let Some(report) = ice_report(&stderr[held_from..]) {
+                    let _ = fs::remove_file(report);
+                }
+                session_log(ctx, LLVM_RETRY, inv, 0, 0, &reason);
+                return true;
+            }
+            Retry::Failed => shown = true,
+            Retry::NotRun => {}
+        }
+    }
+    if !shown {
+        release_held(stderr, held_from);
+    }
+    note_failure(ctx, inv, marker, exit, stderr, started);
+    false
+}
+
+/// How [`retry_with_llvm`] went.
+#[derive(Debug, PartialEq, Eq)]
+enum Retry {
+    Compiled,
+    /// rustc failed again, and said why.
+    Failed,
+    /// Not run, or not to be used: the first attempt's failure stands.
+    NotRun,
+}
+
+/// The backend failed on a unit; `first` is what rustc printed, and cargo
+/// got the part of it before `held_from`. Runs the same rustc command
+/// again, with LLVM generating the code ([`LLVM_CODEGEN_ENV`]), so that
+/// cargo sees one slower unit instead of a failed build the front-end runs
+/// it again for.
+///
+/// The command is the same, `-Zcodegen-backend` included: the option is
+/// part of the crate's hash (its SVH), and cargo may have started the
+/// crates that depend on this one when the first attempt announced its
+/// metadata (pipelining); they are compiled against that hash. The plugin
+/// still answers what decides the crate rustc compiles, so the retry
+/// writes the same metadata. That is checked: a retry that writes other
+/// metadata is not used (the front-end then runs cargo again, as without
+/// the retry). What cargo already has of the first attempt (that
+/// notification, the warnings) is not passed on again, and what the
+/// failed attempt left is removed first.
+fn retry_with_llvm(inv: &Invocation, rerun: &Rerun<'_>, first: &[u8], held_from: usize) -> Retry {
+    let told = &first[..held_from.min(first.len())];
+    let mut forward = Forward { llvm_codegen: true, ..Forward::default() };
+    for line in told.split_inclusive(|&b| b == b'\n') {
+        *forward.seen.entry(line).or_default() += 1;
+    }
+    let announced = told
+        .split_inclusive(|&b| b == b'\n')
+        .filter(|line| contains(line, b"\"emit\":\"metadata\""))
+        .filter_map(|line| std::str::from_utf8(line).ok().and_then(reported_artifact))
+        .next_back();
+    let metadata = match &announced {
+        Some(path) => match fs::read(path) {
+            Ok(bytes) => Some((path, bytes)),
+            Err(_) => return Retry::NotRun,
+        },
+        None => None,
+    };
+    remove_partial_outputs(inv);
+    // The unit's incremental directory holds what Forge compiled in earlier
+    // builds, which the same options would have rustc reuse: a new one.
+    // (Its path is not part of the crate's hash.)
+    let mut extra = rerun.extra.to_vec();
+    let incremental = if sets_incremental(rerun.args) || sets_incremental(rerun.extra) {
+        match crate::private_tmp::PrivateDir::new("llvm-retry") {
+            Ok(dir) => Some(dir),
+            Err(_) => return Retry::NotRun,
+        }
+    } else {
+        None
+    };
+    if let Some(dir) = &incremental {
+        extra.push(format!("-Cincremental={}", dir.path().display()));
+    }
+    let run = run_rustc(
+        rerun.compiler,
+        rerun.args,
+        &extra,
+        rerun.sdkroot,
+        rerun.bootstrap,
+        rerun.paths,
+        rerun.job.clone(),
+        rerun.rel_out_dir,
+        &mut forward,
+        |_| {},
+        |_| {},
+    );
+    drop(incremental);
+    match run {
+        Ok((Exit { code: Some(0), .. }, ..)) => {}
+        Ok(_) => return Retry::Failed,
+        Err(_) => return Retry::NotRun,
+    }
+    match metadata {
+        Some((path, before)) if fs::read(path).ok().as_deref() != Some(before.as_slice()) => {
+            eprintln!("forge: `{}` compiled with LLVM, but its metadata is not the one cargo already used: compiling it again in a new cargo run", inv.crate_name);
+            Retry::NotRun
+        }
+        _ => Retry::Compiled,
+    }
+}
+
+/// Removes what a failed attempt on a unit may have left in its output
+/// directory: the Forge IR the backend writes next to a library, and
+/// rustc's temporary objects (`<stem>.<codegen unit>.rcgu.o`).
+fn remove_partial_outputs(inv: &Invocation) {
+    let stem = inv.output_stem();
+    let _ = fs::remove_file(inv.out_dir.join(format!("lib{stem}.forge-lto")));
+    let Ok(dir) = fs::read_dir(inv.out_dir) else { return };
+    let prefix = format!("{stem}.");
+    for entry in dir.flatten() {
+        if entry.file_name().to_str().is_some_and(|name| name.starts_with(&prefix) && name.contains(".rcgu.")) {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+}
+
+/// The report rustc writes when it panics (`rustc-ice-<time>-<pid>.txt`),
+/// as what it printed names it.
+fn ice_report(stderr: &[u8]) -> Option<PathBuf> {
+    let text = String::from_utf8_lossy(stderr);
+    let at = text.find("rustc-ice-")?;
+    let start = text[..at].rfind('`')? + 1;
+    let end = at + text[at..].find('`')?;
+    let path = PathBuf::from(&text[start..end]);
+    let name = path.file_name()?.to_str()?;
+    (name.starts_with("rustc-ice-") && name.ends_with(".txt")).then_some(path)
+}
+
+/// Do these rustc arguments (or the ones of cargo's response file, when
+/// they are one `@path`) set `-C incremental`?
+fn sets_incremental(args: &[String]) -> bool {
+    if let [arg] = args
+        && let Some(path) = arg.strip_prefix('@')
+    {
+        return fs::read_to_string(path).is_ok_and(|text| sets_incremental(&text.lines().map(str::to_owned).collect::<Vec<_>>()));
+    }
+    let mut after_flag = false;
+    args.iter().any(|arg| {
+        let option = if after_flag { Some(arg.as_str()) } else { arg.strip_prefix("-C").or_else(|| arg.strip_prefix("--codegen=")) };
+        after_flag = arg == "-C" || arg == "--codegen";
+        option.is_some_and(|o| o.starts_with("incremental="))
+    })
+}
+
 /// `--no-llvm-fallback` keeps this unit on Forge: target code. Host code
 /// Forge compiles with `--host-macros` (proc-macros and their libraries)
 /// still goes back to LLVM when it fails, as it is LLVM's without the
@@ -4673,6 +4966,9 @@ struct Unit<'a> {
     /// Set when this unit is being compiled by Forge.
     llvm_only_marker: Option<&'a Path>,
     uses_forge: bool,
+    /// A failure of the backend is retried with LLVM within this call
+    /// ([`retry_with_llvm`]).
+    inline_retry: bool,
     ctx: &'a Ctx,
     inv: &'a Invocation<'a>,
     paths: &'a Paths,
@@ -5153,6 +5449,7 @@ impl Unit<'_> {
         };
         let bootstrap = self.uses_forge && self.ctx.rustc_bootstrap;
         let job = self.inv.job_profile();
+        let mut forward = Forward { hold_failure: self.inline_retry, ..Forward::default() };
         let mut run = run_rustc(
             compiler,
             args,
@@ -5162,6 +5459,7 @@ impl Unit<'_> {
             Some(self.paths),
             Some(job.clone()),
             self.incr.rel_out_dir,
+            &mut forward,
             &before_line,
             &after_line,
         );
@@ -5182,6 +5480,7 @@ impl Unit<'_> {
                 Some(self.paths),
                 Some(job),
                 self.incr.rel_out_dir,
+                &mut forward,
                 &before_line,
                 &after_line,
             );
@@ -5196,9 +5495,27 @@ impl Unit<'_> {
                 return (1, store::InflightOutcome::Failed);
             }
         };
+        // The backend failed on the unit, and LLVM compiled it: nothing of
+        // it is stored (see `retry_with_llvm`).
+        let mut retried = false;
         if exit.code != Some(0) {
-            note_failure(self.ctx, self.inv, self.llvm_only_marker, exit, &stderr_all, started);
-            return (exit.code.unwrap_or(1), store::InflightOutcome::Failed);
+            let rerun = Rerun {
+                compiler,
+                args,
+                extra: compile_extra,
+                sdkroot: self.sdkroot,
+                bootstrap,
+                paths: Some(self.paths),
+                job: Some(self.inv.job_profile()),
+                rel_out_dir: self.incr.rel_out_dir,
+            };
+            let retry = self.inline_retry.then_some(&rerun);
+            if !after_failure(self.ctx, self.inv, self.llvm_only_marker, exit, &stderr_all, forward.held_from, started, retry) {
+                return (exit.code.unwrap_or(1), store::InflightOutcome::Failed);
+            }
+            retried = true;
+        } else {
+            release_held(&stderr_all, forward.held_from);
         }
         let ms = clock.elapsed().as_millis() as u64;
         if self.paths.remapped().next().is_some() || self.incr.rel_out_dir.is_some() {
@@ -5220,6 +5537,10 @@ impl Unit<'_> {
                     return (1, store::InflightOutcome::Failed);
                 }
             }
+        }
+        if retried {
+            session_log(self.ctx, "miss", self.inv, 0, ms, "compiled with LLVM: the Forge backend failed");
+            return (0, store::InflightOutcome::Unshareable);
         }
         let located_session = fresh_incr.as_ref().and_then(|fresh| locate_finalized_session(&fresh.tmp));
         if let Some(reason) = why_not && skip_outputs {
@@ -6454,6 +6775,7 @@ fn run_unit(
     warm_cargo_incr: bool,
 ) -> i32 {
     let uses_forge = marker.is_some();
+    let inline_retry = retries_inline(ctx, inv, uses_forge);
     let env: BTreeMap<_, _> = if ctx.no_store {
         BTreeMap::new()
     } else {
@@ -6661,21 +6983,26 @@ fn run_unit(
             return exec_plain_with_job(compiler, rargs, &extra, sdkroot, bootstrap, Some(job));
         }
         let started = SystemTime::now();
-        let mut run = run_rustc(compiler, rargs, &extra, sdkroot, bootstrap, None, Some(job.clone()), None, |_| {}, |_| {});
+        let mut forward = Forward { hold_failure: inline_retry, ..Forward::default() };
+        let mut run = run_rustc(compiler, rargs, &extra, sdkroot, bootstrap, None, Some(job.clone()), None, &mut forward, |_| {}, |_| {});
         if let Ok((exit, stderr, _)) = &run
             && crash_to_confirm(ctx, inv, *exit, stderr, started)
         {
             let first = *exit;
-            run = run_rustc(compiler, rargs, &extra, sdkroot, bootstrap, None, Some(job.clone()), None, |_| {}, |_| {});
+            run = run_rustc(compiler, rargs, &extra, sdkroot, bootstrap, None, Some(job.clone()), None, &mut forward, |_| {}, |_| {});
             if run.as_ref().is_ok_and(|r| r.0.code == Some(0)) {
                 session_log(ctx, "hostretry", inv, 0, 0, &how_it_died(first));
             }
         }
         return match run {
-            Ok((Exit { code: Some(0), .. }, ..)) => 0,
+            Ok((Exit { code: Some(0), .. }, stderr, _)) => {
+                release_held(&stderr, forward.held_from);
+                0
+            }
             Ok((exit, stderr, _)) => {
-                note_failure(ctx, inv, marker, exit, &stderr, started);
-                exit.code.unwrap_or(1)
+                let rerun = Rerun { compiler, args: rargs, extra: &extra, sdkroot, bootstrap, paths: None, job: Some(job), rel_out_dir: None };
+                let retry = inline_retry.then_some(&rerun);
+                if after_failure(ctx, inv, marker, exit, &stderr, forward.held_from, started, retry) { 0 } else { exit.code.unwrap_or(1) }
             }
             Err(_) => exec_plain_with_job(compiler, rargs, &extra, sdkroot, bootstrap, Some(job)),
         };
@@ -6744,7 +7071,7 @@ fn run_unit(
     // Only with `--explain-misses`: without it, no unit hashes its key again
     // or writes a key record.
     let key_parts = ctx.explain.then(|| KeyParts { cwd: &cwd, env: &env, extra: &hashed_extra, key_known: AtomicBool::new(false) });
-    let unit = Unit { llvm_only_marker: marker, uses_forge, ctx, inv, paths: &paths, store: &store, k1, complete, sdkroot, clippy, incr, key_parts };
+    let unit = Unit { llvm_only_marker: marker, uses_forge, inline_retry, ctx, inv, paths: &paths, store: &store, k1, complete, sdkroot, clippy, incr, key_parts };
     let check_static_link = needs_static_native_link_check(inv, &paths);
     let mut hashes = HashMap::new();
     let compiler_cmd = resolved.as_deref().unwrap_or(compiler);
@@ -7571,6 +7898,260 @@ mod tests {
     }
 
     #[test]
+    fn failures_are_told_from_what_rustc_prints() {
+        let failing: [&[u8]; 6] = [
+            br#"{"$message_type":"diagnostic","message":"mismatched types","code":{"code":"E0308","explanation":null},"level":"error","spans":[]}"#,
+            br#"{"$message_type":"diagnostic","message":"forge failed to compile foo.abc-cgu.0: unsupported","code":null,"level":"error","spans":[]}"#,
+            br#"{"$message_type":"diagnostic","message":"the compiler unexpectedly panicked","code":null,"level":"error: internal compiler error","spans":[]}"#,
+            b"error[E0308]: mismatched types\n",
+            b"thread 'rustc' (256330168) panicked at crates/rustc_codegen_forge/src/lib.rs:366:13:\n",
+            b"thread '<unnamed>' panicked at src/lib.rs:1:1:\n",
+        ];
+        for line in failing {
+            assert!(starts_failure(line), "{}", String::from_utf8_lossy(line));
+        }
+        let passing: [&[u8]; 7] = [
+            br#"{"$message_type":"artifact","artifact":"/t/libfoo-abc.rmeta","emit":"metadata"}"#,
+            // A warning: its children's levels come after its own.
+            br#"{"$message_type":"diagnostic","message":"unused variable","code":null,"level":"warning","spans":[],"children":[{"message":"x","code":null,"level":"error","spans":[]}]}"#,
+            // What a message says is escaped.
+            br#"{"$message_type":"diagnostic","message":"say \"level\":\"error\"","code":null,"level":"warning","spans":[]}"#,
+            br#"{"$message_type":"future_incompat","future_incompat_report":[]}"#,
+            b"warning: unused variable: `x`\n",
+            b"  thread 'rustc' panicked at a.rs:1:1:\n",
+            b"\n",
+        ];
+        for line in passing {
+            assert!(!starts_failure(line), "{}", String::from_utf8_lossy(line));
+        }
+    }
+
+    /// The fake rustc of the tests below: `/bin/sh -c <script>`.
+    #[cfg(unix)]
+    fn sh(script: &str) -> (Vec<String>, Vec<String>) {
+        (vec!["/bin/sh".into()], vec!["-c".into(), script.into()])
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn what_follows_a_failure_waits_and_what_cargo_has_is_not_passed_on_again() {
+        let artifact = r#"{"$message_type":"artifact","artifact":"x.rmeta","emit":"metadata"}"#;
+        let warning = r#"{"$message_type":"diagnostic","message":"w","code":null,"level":"warning"}"#;
+        let script = format!("printf '%s\\n' '{artifact}' '{warning}' '' \"thread 'rustc' (7) panicked at a.rs:1:2:\" boom >&2; exit 101");
+        let (compiler, args) = sh(&script);
+        let run = |forward: &mut Forward| run_rustc(&compiler, &args, &[], None, false, None, None, None, forward, |_| {}, |_| {}).unwrap();
+        // From the empty line before the panic on.
+        let mut forward = Forward { hold_failure: true, ..Forward::default() };
+        let (exit, stderr, _) = run(&mut forward);
+        assert_eq!(exit.code, Some(101));
+        let at = forward.held_from.unwrap();
+        assert_eq!(&stderr[..at], format!("{artifact}\n{warning}\n").as_bytes());
+        assert_eq!(&stderr[at..], b"\nthread 'rustc' (7) panicked at a.rs:1:2:\nboom\n");
+        // A unit that is not retried holds nothing back.
+        let mut forward = Forward::default();
+        assert_eq!(run(&mut forward).1, stderr);
+        assert_eq!(forward.held_from, None);
+        // An empty line not followed by a failure goes on.
+        let (compiler, args) = sh("printf '%s\\n' a '' b >&2");
+        let mut forward = Forward { hold_failure: true, ..Forward::default() };
+        let (exit, stderr, _) = run_rustc(&compiler, &args, &[], None, false, None, None, None, &mut forward, |_| {}, |_| {}).unwrap();
+        assert_eq!((exit.code, forward.held_from, stderr.as_slice()), (Some(0), None, b"a\n\nb\n".as_slice()));
+        // A retry's: the lines cargo has are counted off, once each.
+        let first = format!("{artifact}\n{warning}\n{warning}\n");
+        let mut forward = Forward::default();
+        for line in first.as_bytes().split_inclusive(|&b| b == b'\n') {
+            *forward.seen.entry(line).or_default() += 1;
+        }
+        let (compiler, args) = sh(&format!("printf '%s\\n' '{artifact}' '{warning}' new >&2"));
+        run_rustc(&compiler, &args, &[], None, false, None, None, None, &mut forward, |_| {}, |_| {}).unwrap();
+        let left = format!("{warning}\n");
+        assert_eq!(forward.seen, HashMap::from([(left.as_bytes(), 1)]));
+    }
+
+    /// A unit Forge compiles, with a fake rustc whose script `script` is
+    /// run; what it did is in `calls` (`__FORGE_LLVM_CODEGEN` on each run).
+    #[cfg(unix)]
+    struct RetryCase {
+        f: Fixture,
+        calls: PathBuf,
+        session: PathBuf,
+        out: String,
+    }
+
+    #[cfg(unix)]
+    impl RetryCase {
+        fn new(name: &str) -> RetryCase {
+            let mut f = Fixture::new(name);
+            let session = f.dir.join("session");
+            fs::File::create_new(&session).unwrap();
+            f.ctx.session = Some(session.clone());
+            let calls = f.dir.join("calls");
+            let out = f.paths.out_dir.clone();
+            RetryCase { f, calls, session, out }
+        }
+
+        /// The script: writes the metadata (`meta`, `retry_meta` when LLVM
+        /// compiles), then fails as `failure` says unless LLVM compiles.
+        fn script(&self, failure: &str, retry_meta: &str) -> String {
+            let (out, calls) = (&self.out, self.calls.display());
+            format!(
+                r#"echo "${{__FORGE_LLVM_CODEGEN:-0}}" >> {calls}
+                if [ "${{__FORGE_LLVM_CODEGEN:-0}}" = 1 ]; then meta='{retry_meta}'; else meta=meta; fi
+                printf '%s' "$meta" > {out}/libfoo-abc.rmeta
+                printf '%s\n' '{{"$message_type":"artifact","artifact":"{out}/libfoo-abc.rmeta","emit":"metadata"}}' >&2
+                printf '%s\n' '{{"$message_type":"diagnostic","message":"unused variable","code":null,"level":"warning"}}' >&2
+                if [ "${{__FORGE_LLVM_CODEGEN:-0}}" != 1 ] && [ -n '{failure}' ]; then printf '%s\n' '{failure}' >&2; exit 101; fi
+                printf rlib > {out}/libfoo-abc.rlib
+                printf '%s\n' '{{"$message_type":"artifact","artifact":"{out}/libfoo-abc.rlib","emit":"link"}}' >&2"#
+            )
+        }
+
+        /// Compiles the unit with `ctx`'s settings: its exit code, and the
+        /// value of `__FORGE_LLVM_CODEGEN` in each rustc it ran.
+        fn compile(&self, ctx: &Ctx, script: &str) -> (i32, String) {
+            let _ = fs::remove_file(&self.calls);
+            let cmd = self.f.cmdline();
+            let inv = parse_invocation(&cmd).unwrap();
+            let marker = llvm_only_marker(ctx, &inv);
+            let store = Store::new(&ctx.store_root);
+            let unit = Unit {
+                llvm_only_marker: Some(&marker),
+                uses_forge: true,
+                inline_retry: retries_inline(ctx, &inv, true),
+                ctx,
+                inv: &inv,
+                paths: &self.f.paths,
+                store: &store,
+                k1: "k1-of-foo".into(),
+                complete: true,
+                sdkroot: None,
+                clippy: false,
+                incr: IncrementalPlan::default(),
+                key_parts: None,
+            };
+            let (compiler, args) = sh(script);
+            let code = unit.compile(&compiler, &args, &[], None, &HashMap::new());
+            (code, fs::read_to_string(&self.calls).unwrap_or_default())
+        }
+
+        fn marker(&self, ctx: &Ctx) -> PathBuf {
+            llvm_only_marker(ctx, &parse_invocation(&self.f.cmdline()).unwrap())
+        }
+
+        fn log(&self) -> String {
+            fs::read_to_string(&self.session).unwrap()
+        }
+    }
+
+    const UNSUPPORTED: &str = r#"{"$message_type":"diagnostic","message":"forge failed to compile foo.abc-cgu.0: unsupported","code":null,"level":"error"}"#;
+
+    #[cfg(unix)]
+    #[test]
+    fn a_unit_the_backend_fails_on_is_compiled_with_llvm_in_the_same_call() {
+        let c = RetryCase::new("llvm-retry");
+        let (code, calls) = c.compile(&c.f.ctx, &c.script(UNSUPPORTED, "meta"));
+        assert_eq!((code, calls.as_str()), (0, "0\n1\n"), "{}", c.log());
+        // Recorded as before: the next builds give the unit to LLVM.
+        let reason = "forge failed to compile foo.abc-cgu.0: unsupported";
+        assert_eq!(marker_reason(&c.marker(&c.f.ctx)), reason);
+        // The front-end says so, and runs cargo once: no `fallback` line.
+        let log = c.log();
+        assert!(log.starts_with(&format!("{LLVM_RETRY}\tfoo\t0\t0\t{reason}\nmiss\tfoo\t0\t")), "{log}");
+        assert!(!log.contains("fallback"), "{log}");
+        assert_eq!(fs::read(format!("{}/libfoo-abc.rlib", c.out)).unwrap(), b"rlib");
+        // LLVM's outputs are not stored under the key of Forge's.
+        assert!(Store::new(&c.f.ctx.store_root).manifests("k1-of-foo").next().is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_retry_that_writes_other_metadata_is_not_used() {
+        let c = RetryCase::new("llvm-retry-other-meta");
+        let (code, calls) = c.compile(&c.f.ctx, &c.script(UNSUPPORTED, "other"));
+        assert_eq!((code, calls.as_str()), (101, "0\n1\n"));
+        // As without the retry: the front-end runs cargo again.
+        let log = c.log();
+        assert!(log.starts_with("fallback\tfoo\t0\t0\tforge failed to compile foo.abc-cgu.0: unsupported\n"), "{log}");
+        assert!(!log.contains(LLVM_RETRY), "{log}");
+        assert!(c.marker(&c.f.ctx).exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_crate_s_own_errors_are_not_retried() {
+        let c = RetryCase::new("llvm-retry-user-error");
+        let error = r#"{"$message_type":"diagnostic","message":"mismatched types","code":{"code":"E0308","explanation":null},"level":"error"}"#;
+        let (code, calls) = c.compile(&c.f.ctx, &c.script(error, "meta"));
+        assert_eq!((code, calls.as_str()), (101, "0\n"));
+        assert!(!c.marker(&c.f.ctx).exists());
+        assert_eq!(c.log(), "");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn no_llvm_fallback_fails_without_a_retry() {
+        let c = RetryCase::new("llvm-retry-refused");
+        let strict = Ctx { no_llvm_fallback: true, ..c.f.ctx.clone() };
+        let (code, calls) = c.compile(&strict, &c.script(UNSUPPORTED, "meta"));
+        assert_eq!((code, calls.as_str()), (101, "0\n"));
+        assert!(!c.marker(&strict).exists());
+        assert_eq!(c.log(), "refused\tfoo\t0\t0\tforge failed to compile foo.abc-cgu.0: unsupported\n");
+        // Nor with `--host-macros`, whose failures take two builds to sort out.
+        let host = Ctx { host_macros: true, ..c.f.ctx.clone() };
+        assert!(!retries_inline(&host, &parse_invocation(&c.f.cmdline()).unwrap(), true));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_unit_forge_compiles_runs_rustc_once() {
+        let c = RetryCase::new("llvm-retry-happy");
+        let (code, calls) = c.compile(&c.f.ctx, &c.script("", "meta"));
+        assert_eq!((code, calls.as_str()), (0, "0\n"));
+        assert!(!c.marker(&c.f.ctx).exists());
+        let log = c.log();
+        assert!(log.starts_with("miss\tfoo\t") && !log.contains(LLVM_RETRY), "{log}");
+    }
+
+    #[test]
+    fn a_retry_starts_from_clean_outputs_and_a_new_incremental_directory() {
+        let f = Fixture::new("llvm-retry-cleanup");
+        let cmd = f.cmdline();
+        let inv = parse_invocation(&cmd).unwrap();
+        let out = Path::new(&f.paths.out_dir);
+        let left = ["libfoo-abc.forge-lto", "foo-abc.foo.1a2b3c-cgu.0.rcgu.o", "foo-abc.foo.1a2b3c-cgu.1.rcgu.bc"];
+        let kept = ["foo-abc.d", "libfoo-abc.rlib", "libfoo-abc.rmeta", "foo-abcd.x.rcgu.o", "libdep-1.rmeta"];
+        for name in left.iter().chain(&kept) {
+            fs::write(out.join(name), b"x").unwrap();
+        }
+        remove_partial_outputs(&inv);
+        for name in left {
+            assert!(!out.join(name).exists(), "{name}");
+        }
+        for name in kept {
+            assert!(out.join(name).exists(), "{name}");
+        }
+        let args = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        for set in [&["-C", "incremental=/i"][..], &["-Cincremental=/i"], &["--codegen", "incremental=/i"], &["--codegen=incremental=/i"]] {
+            assert!(sets_incremental(&args(set)), "{set:?}");
+        }
+        for unset in [&["-C", "opt-level=3"][..], &["-Copt-level=3", "incremental=/i"], &[]] {
+            assert!(!sets_incremental(&args(unset)), "{unset:?}");
+        }
+        // Cargo's response file.
+        let file = f.dir.join("args");
+        fs::write(&file, "--crate-name\nfoo\n-C\nincremental=/i\n").unwrap();
+        assert!(sets_incremental(&[format!("@{}", file.display())]));
+        fs::write(&file, "--crate-name\nfoo\n").unwrap();
+        assert!(!sets_incremental(&[format!("@{}", file.display())]));
+        // The report of a panic, as rustc names it.
+        let said = b"error: the compiler unexpectedly panicked. This is a bug\n\n\
+            note: please attach the file at `/w/dep/rustc-ice-2026-12-11T17_55_01-34159.txt` to your bug report\n";
+        assert_eq!(ice_report(said), Some(PathBuf::from("/w/dep/rustc-ice-2026-12-11T17_55_01-34159.txt")));
+        assert_eq!(ice_report(b"note: see `/w/notes.txt` and rustc-ice-x\n"), None);
+        assert_eq!(ice_report(b"warning: unused\n"), None);
+    }
+
+    #[test]
     fn only_libraries_no_host_code_links_go_without_native_code() {
         let out = if cfg!(windows) { "C:/t/deps" } else { "/t/deps" };
         let base = format!("--crate-name foo --edition=2021 src/lib.rs --emit=dep-info,metadata,link -C opt-level=3 -C metadata=abc -C extra-filename=-abc --out-dir {out}");
@@ -7923,7 +8504,7 @@ mod tests {
         let inv = parse_invocation(&line).unwrap();
         let store = Store::new(&f.ctx.store_root);
         let k1 = "a".repeat(64);
-        let unit = Unit { llvm_only_marker: None, uses_forge: false, ctx: &f.ctx, inv: &inv, paths: &f.paths, store: &store, k1: k1.clone(), complete: true, sdkroot: None, clippy: false, incr: IncrementalPlan::default(), key_parts: None };
+        let unit = Unit { llvm_only_marker: None, uses_forge: false, inline_retry: false, ctx: &f.ctx, inv: &inv, paths: &f.paths, store: &store, k1: k1.clone(), complete: true, sdkroot: None, clippy: false, incr: IncrementalPlan::default(), key_parts: None };
         let compiler = [rustc.to_str().unwrap().to_string()];
 
         // One that is not there makes the unit incomplete.
@@ -9497,6 +10078,7 @@ mod tests {
         let unit = Unit {
             llvm_only_marker: None,
             uses_forge: false,
+            inline_retry: false,
             ctx: &f.ctx,
             inv: &inv,
             paths: &f.paths,
@@ -9543,6 +10125,7 @@ mod tests {
         let unit = Unit {
             llvm_only_marker: None,
             uses_forge: false,
+            inline_retry: false,
             ctx: &c.f.ctx,
             inv: &inv,
             paths: &c.f.paths,
@@ -9588,6 +10171,7 @@ mod tests {
         let u_unit = Unit {
             llvm_only_marker: None,
             uses_forge: false,
+            inline_retry: false,
             ctx: &unsettled.f.ctx,
             inv: &u_inv,
             paths: &unsettled.f.paths,
@@ -9632,6 +10216,7 @@ mod tests {
         let make_unit = |s| Unit {
             llvm_only_marker: None,
             uses_forge: false,
+            inline_retry: false,
             ctx: &c.f.ctx,
             inv: &inv,
             paths: &c.f.paths,
@@ -9767,7 +10352,7 @@ mod tests {
             fs::File::create_new(&session).unwrap();
             let ctx = Ctx { session: Some(session.clone()), ..self.f.ctx.clone() };
             let store = Store::new(&ctx.store_root);
-            let unit = Unit { llvm_only_marker: None, uses_forge: false, ctx: &ctx, inv: &inv, paths: &self.f.paths, store: &store, k1: self.key_in(&self.cmd, &self.root), complete: true, sdkroot: None, clippy: false, incr: IncrementalPlan::default(), key_parts: None };
+            let unit = Unit { llvm_only_marker: None, uses_forge: false, inline_retry: false, ctx: &ctx, inv: &inv, paths: &self.f.paths, store: &store, k1: self.key_in(&self.cmd, &self.root), complete: true, sdkroot: None, clippy: false, incr: IncrementalPlan::default(), key_parts: None };
             assert_eq!(unit.compile(&["/bin/sh".into()], &["-c".into(), script], &[], None, &HashMap::new()), 0);
             fs::read_to_string(session).unwrap().trim().rsplit('\t').next().unwrap().to_owned()
         }
@@ -9791,7 +10376,7 @@ mod tests {
             let cwd = self.root.to_str().unwrap();
             let key_parts = key_known.map(|known| KeyParts { cwd, env: &self.f.env, extra: &[], key_known: AtomicBool::new(known) });
             let k1 = self.key_in(&self.cmd, &self.root);
-            let unit = Unit { llvm_only_marker: None, uses_forge: false, ctx: &ctx, inv: &inv, paths: &self.f.paths, store: &store, k1, complete: true, sdkroot: None, clippy: false, incr: IncrementalPlan::default(), key_parts };
+            let unit = Unit { llvm_only_marker: None, uses_forge: false, inline_retry: false, ctx: &ctx, inv: &inv, paths: &self.f.paths, store: &store, k1, complete: true, sdkroot: None, clippy: false, incr: IncrementalPlan::default(), key_parts };
             assert_eq!(unit.compile(&["/bin/sh".into()], &["-c".into(), script], &[], None, &HashMap::new()), 0);
             let log = fs::read_to_string(session).unwrap();
             assert!(log.lines().any(|l| l.starts_with("miss\t") && l.ends_with("\tstored")), "{log}");
@@ -9837,7 +10422,7 @@ mod tests {
         let inv = parse_invocation(&c.cmd).unwrap();
         let ctx = Ctx { explain: true, ..c.f.ctx.clone() };
         let key_parts = Some(KeyParts { cwd: c.root.to_str().unwrap(), env: &c.f.env, extra: &[], key_known: AtomicBool::new(true) });
-        let unit = Unit { llvm_only_marker: None, uses_forge: false, ctx: &ctx, inv: &inv, paths: &c.f.paths, store: &store, k1: k1.clone(), complete: true, sdkroot: None, clippy: false, incr: IncrementalPlan::default(), key_parts };
+        let unit = Unit { llvm_only_marker: None, uses_forge: false, inline_retry: false, ctx: &ctx, inv: &inv, paths: &c.f.paths, store: &store, k1: k1.clone(), complete: true, sdkroot: None, clippy: false, incr: IncrementalPlan::default(), key_parts };
 
         // What `forge store gc` holds while it collects: the unit does not
         // wait for it, and records nothing.
@@ -10045,7 +10630,7 @@ mod tests {
         let inv = parse_invocation(&inv_line).unwrap();
         let store = Store::open(&f.ctx.store_root).unwrap();
         let k1 = "a".repeat(64);
-        let unit = Unit { llvm_only_marker: None, uses_forge: false, ctx: &f.ctx, inv: &inv, paths: &f.paths, store: &store, k1: k1.clone(), complete: true, sdkroot: None, clippy: false, incr: IncrementalPlan::default(), key_parts: None };
+        let unit = Unit { llvm_only_marker: None, uses_forge: false, inline_retry: false, ctx: &f.ctx, inv: &inv, paths: &f.paths, store: &store, k1: k1.clone(), complete: true, sdkroot: None, clippy: false, incr: IncrementalPlan::default(), key_parts: None };
         let (out, source) = (inv.out_dir.display(), source.display());
         let compiler = vec!["/bin/sh".to_string()];
         let args = vec!["-c".into(), format!("printf 'ok' > '{out}/libfoo-abc.rlib'; printf 'libfoo-abc.rlib: {source}\\n\\n{source}:\\n' > '{out}/foo-abc.d'")];
@@ -10149,6 +10734,7 @@ mod tests {
         let unit = Unit {
             llvm_only_marker: None,
             uses_forge: false,
+            inline_retry: false,
             ctx: &f.ctx,
             inv: &inv,
             paths: &f.paths,
@@ -10270,6 +10856,7 @@ mod tests {
         let unit_a = Unit {
             llvm_only_marker: None,
             uses_forge: false,
+            inline_retry: false,
             ctx: &a.ctx,
             inv: &inv_a,
             paths: &a.paths,
@@ -10291,6 +10878,7 @@ mod tests {
         let unit_b = Unit {
             llvm_only_marker: None,
             uses_forge: false,
+            inline_retry: false,
             ctx: &b.ctx,
             inv: &inv_b,
             paths: &b.paths,
@@ -10427,7 +11015,7 @@ mod tests {
         assert_eq!(a.compile("code", "'# env-dep:CARGO_PKG_FORGE_UNSET'"), "stored");
         let (path, m) = found(&b).expect("a hit in the other checkout");
         let inv = parse_invocation(&b.cmd).unwrap();
-        let unit = Unit { llvm_only_marker: None, uses_forge: false, ctx: &b.f.ctx, inv: &inv, paths: &b.f.paths, store: &store, k1: k1.clone(), complete: true, sdkroot: None, clippy: false, incr: IncrementalPlan::default(), key_parts: None };
+        let unit = Unit { llvm_only_marker: None, uses_forge: false, inline_retry: false, ctx: &b.f.ctx, inv: &inv, paths: &b.f.paths, store: &store, k1: k1.clone(), complete: true, sdkroot: None, clippy: false, incr: IncrementalPlan::default(), key_parts: None };
         unit.restore(&unit.k1, &path, &m).unwrap();
         let dep = fs::read_to_string(Path::new(&b.f.paths.out_dir).join("foo-abc.d")).unwrap();
         assert!(dep.contains(&format!("\n{}:\n", b.root.join("crates/foo/src/lib.rs").display())), "{dep}");
@@ -11272,7 +11860,7 @@ mod tests {
         let cmd = f.cmdline();
         let inv = parse_invocation(&cmd).unwrap();
         let store = Store::new(&f.ctx.store_root);
-        let unit = Unit { llvm_only_marker: None, uses_forge: false, ctx: &f.ctx, inv: &inv, paths: &f.paths, store: &store, k1: "k1".into(), complete: true, sdkroot: None, clippy: false, incr: IncrementalPlan::default(), key_parts: None };
+        let unit = Unit { llvm_only_marker: None, uses_forge: false, inline_retry: false, ctx: &f.ctx, inv: &inv, paths: &f.paths, store: &store, k1: "k1".into(), complete: true, sdkroot: None, clippy: false, incr: IncrementalPlan::default(), key_parts: None };
         let mut m = Manifest { stderr: store.ingest_replay(b"").unwrap(), ..Manifest::default() };
         let name = "libfoo-abc.rlib";
         let old = inv.out_dir.join(name);
@@ -11978,6 +12566,7 @@ mod tests {
         let unit = Unit {
             llvm_only_marker: None,
             uses_forge: false,
+            inline_retry: false,
             ctx: &f.ctx,
             inv: &inv,
             paths: &f.paths,

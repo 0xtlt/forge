@@ -20,6 +20,7 @@
 //! * `FORGE_PGO_GEN=<dir>`          instrument compiled modules with MST edge counters writing `.fprof` profiles into `<dir>`
 //! * `FORGE_PGO_ATOMIC=1`           use atomic counter increments during `FORGE_PGO_GEN`
 //! * `FORGE_PGO_USE=<file-or-dir>`  consume merged `.fprof` profile(s) for C³/HFSort hot/cold layout
+//! * `__FORGE_LLVM_CODEGEN=1`       LLVM generates the code (see [`ForgeCodegenBackend::llvm`])
 
 #![feature(rustc_private)]
 #![allow(clippy::too_many_arguments)]
@@ -27,6 +28,7 @@
 extern crate rustc_abi;
 extern crate rustc_ast;
 extern crate rustc_attr_ir;
+extern crate rustc_codegen_llvm;
 extern crate rustc_codegen_ssa;
 extern crate rustc_const_eval;
 extern crate rustc_data_structures;
@@ -95,6 +97,15 @@ pub(crate) type InitSession = Session;
 pub struct ForgeCodegenBackend {
     #[cfg(not(forge_rustc_1_100))]
     thin_lto: std::sync::atomic::AtomicBool,
+    /// `__FORGE_LLVM_CODEGEN`: LLVM generates this crate's code, and Forge
+    /// still answers what decides the crate rustc compiles (the
+    /// `cfg(target_feature)` set, the intrinsics whose fallback bodies MIR
+    /// inlines). `forge`'s wrapper runs the same rustc command again this
+    /// way when the backend fails on a library whose metadata cargo has
+    /// already handed to the crates that depend on it: the option string
+    /// `-Zcodegen-backend` is part of the crate hash (SVH), so a retry
+    /// without it would give them a crate they were not compiled against.
+    llvm: Option<Box<dyn CodegenBackend>>,
 }
 
 impl ForgeCodegenBackend {
@@ -102,6 +113,7 @@ impl ForgeCodegenBackend {
         ForgeCodegenBackend {
             #[cfg(not(forge_rustc_1_100))]
             thin_lto: std::sync::atomic::AtomicBool::new(driver::crate_wide_opt(false)),
+            llvm: None,
         }
     }
 }
@@ -198,9 +210,17 @@ impl CodegenBackend for ForgeCodegenBackend {
 
     #[cfg(forge_rustc_1_100)]
     fn init(&mut self, sess: &EarlySession) -> CodegenBackendInit {
-        init_common(sess);
+        // LLVM's target machine features; the rest is what Forge says, so
+        // that the MIR rustc writes in the metadata is the same.
+        let global_backend_features = match self.llvm.as_mut() {
+            Some(llvm) => llvm.init(sess).global_backend_features,
+            None => {
+                init_common(sess);
+                vec![]
+            }
+        };
         CodegenBackendInit {
-            global_backend_features: vec![],
+            global_backend_features,
             replaced_intrinsics: vec![],
             fallback_intrinsics: vec![sym::type_id_eq],
             thin_lto_supported: driver::crate_wide_opt(sess.opts.incremental.is_some()),
@@ -209,7 +229,10 @@ impl CodegenBackend for ForgeCodegenBackend {
 
     #[cfg(not(forge_rustc_1_100))]
     fn init(&self, sess: &Session) {
-        init_common(sess);
+        match &self.llvm {
+            Some(llvm) => llvm.init(sess),
+            None => init_common(sess),
+        }
         self.thin_lto.store(driver::crate_wide_opt(sess.opts.incremental.is_some()), std::sync::atomic::Ordering::Relaxed);
     }
 
@@ -310,11 +333,17 @@ impl CodegenBackend for ForgeCodegenBackend {
     }
 
     fn provide(&self, providers: &mut rustc_middle::util::Providers) {
+        if let Some(llvm) = &self.llvm {
+            return llvm.provide(providers);
+        }
         let _ = DEFAULT_PARTITION.set(providers.queries.collect_and_partition_mono_items);
         providers.queries.collect_and_partition_mono_items = partition_mono_items;
     }
 
     fn target_cpu(&self, sess: &Session) -> String {
+        if let Some(llvm) = &self.llvm {
+            return llvm.target_cpu(sess);
+        }
         match sess.opts.cg.target_cpu {
             Some(ref name) => name,
             None => sess.target.cpu.as_ref(),
@@ -323,6 +352,9 @@ impl CodegenBackend for ForgeCodegenBackend {
     }
 
     fn codegen_crate(&self, tcx: TyCtxt<'_>) -> Box<dyn Any> {
+        if let Some(llvm) = &self.llvm {
+            return llvm.codegen_crate(tcx);
+        }
         if let Err(e) = lto::check_cli_crate_types(tcx.sess, tcx.crate_types()) {
             tcx.dcx().fatal(e);
         }
@@ -360,6 +392,9 @@ impl CodegenBackend for ForgeCodegenBackend {
         outputs: &OutputFilenames,
         crate_info: &CrateInfo,
     ) -> (CompiledModules, WorkProductMap) {
+        if let Some(llvm) = &self.llvm {
+            return llvm.join_codegen(ongoing_codegen, sess, incr_comp_session, outputs, crate_info);
+        }
         let (mut modules, products) = ongoing_codegen
             .downcast::<rustc_codegen_ssa::back::write::OngoingCodegen<driver::ForgeDriver>>()
             .unwrap()
@@ -385,6 +420,9 @@ impl CodegenBackend for ForgeCodegenBackend {
         metadata: rustc_metadata::EncodedMetadata,
         outputs: &OutputFilenames,
     ) {
+        if let Some(llvm) = &self.llvm {
+            return llvm.link(sess, compiled_modules, crate_info, metadata, outputs);
+        }
         let link_started = timings::enabled().then(|| (crate_info.local_crate_name.to_string(), timings::now_us()));
         hide_rust_symbols_of_executable(sess, &mut crate_info);
         let linked_drop_sidecars = lto::filter_dylib_link_exports(sess, &mut crate_info, &compiled_modules);
@@ -850,7 +888,11 @@ fn hide_rust_symbols_of_executable(sess: &Session, crate_info: &mut CrateInfo) {
 /// Entry point for a hot-plugged codegen backend (`-Zcodegen-backend=...`).
 #[unsafe(no_mangle)]
 pub fn __rustc_codegen_backend() -> Box<dyn CodegenBackend> {
-    Box::new(ForgeCodegenBackend::new())
+    let mut backend = ForgeCodegenBackend::new();
+    if std::env::var_os("__FORGE_LLVM_CODEGEN").is_some_and(|v| v == "1") {
+        backend.llvm = Some(rustc_codegen_llvm::LlvmCodegenBackend::new());
+    }
+    Box::new(backend)
 }
 
 #[cfg(target_arch = "x86_64")]
