@@ -5858,6 +5858,10 @@ impl Emitter<'_> {
                 } else if self.frame.avx {
                     self.sse3(sse::MOVHLPS, d, n, n);
                 } else {
+                    // `movhlps` keeps the high half of `d`: zero it first, or
+                    // the extract waits for whatever last wrote `d` (in a
+                    // loop, often the previous iteration's `divsd`).
+                    self.sse(sse::XORPS, d, d);
                     self.sse(sse::MOVHLPS, d, n);
                 }
             }

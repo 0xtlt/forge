@@ -1094,10 +1094,10 @@ fn cases() -> Vec<Case> {
     t.c(MInst::VUn { op: MOVDDUP, rd: x(11), rn: x(13) }, "movddup xmm11, xmm13");
     t.c(MInst::VExtrHiF64 { rd: x(0), rn: x(0) }, "unpckhpd xmm0, xmm0");
     t.c(MInst::VExtrHiF64 { rd: x(13), rn: x(13) }, "unpckhpd xmm13, xmm13");
-    t.c(MInst::VExtrHiF64 { rd: x(4), rn: x(0) }, "movhlps xmm4, xmm0");
-    t.c(MInst::VExtrHiF64 { rd: x(4), rn: x(13) }, "movhlps xmm4, xmm13");
-    t.c(MInst::VExtrHiF64 { rd: x(12), rn: x(0) }, "movhlps xmm12, xmm0");
-    t.c(MInst::VExtrHiF64 { rd: x(12), rn: x(13) }, "movhlps xmm12, xmm13");
+    t.c(MInst::VExtrHiF64 { rd: x(4), rn: x(0) }, "xorps xmm4, xmm4; movhlps xmm4, xmm0");
+    t.c(MInst::VExtrHiF64 { rd: x(4), rn: x(13) }, "xorps xmm4, xmm4; movhlps xmm4, xmm13");
+    t.c(MInst::VExtrHiF64 { rd: x(12), rn: x(0) }, "xorps xmm12, xmm12; movhlps xmm12, xmm0");
+    t.c(MInst::VExtrHiF64 { rd: x(12), rn: x(13) }, "xorps xmm12, xmm12; movhlps xmm12, xmm13");
     let vuni: &[(SseOp, &str)] = &[
         (PSHUFD, "pshufd"),
         (PSHUFLW, "pshuflw"),
