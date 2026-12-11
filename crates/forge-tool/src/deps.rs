@@ -723,25 +723,33 @@ pub fn referenced_names(src: &str, into: &mut HashMap<String, usize>) {
 
 /// The `.rs` files of a package, nested packages and `target` left out.
 fn rust_files(dir: &Path) -> Vec<PathBuf> {
-    let mut out = Vec::new();
-    let mut stack = vec![dir.to_path_buf()];
-    while let Some(d) = stack.pop() {
-        let Ok(entries) = fs::read_dir(&d) else { continue };
-        for e in entries.flatten() {
-            let path = e.path();
-            let name = e.file_name();
-            let name = name.to_string_lossy();
-            let Ok(ty) = e.file_type() else { continue };
-            if ty.is_dir() {
-                if name.starts_with('.') || name == "target" || path.join("Cargo.toml").is_file() {
-                    continue;
+    /// Walks `d`, following links as rustc does, but never back into a
+    /// directory already on this path (a link cycle).
+    fn walk(d: &Path, ancestors: &mut Vec<PathBuf>, out: &mut Vec<PathBuf>) {
+        let id = d.canonicalize().unwrap_or_else(|_| d.to_path_buf());
+        if ancestors.contains(&id) {
+            return;
+        }
+        ancestors.push(id);
+        if let Ok(entries) = fs::read_dir(d) {
+            for e in entries.flatten() {
+                let path = e.path();
+                let name = e.file_name();
+                let name = name.to_string_lossy();
+                if path.is_dir() {
+                    if name.starts_with('.') || name == "target" || path.join("Cargo.toml").is_file() {
+                        continue;
+                    }
+                    walk(&path, ancestors, out);
+                } else if name.ends_with(".rs") {
+                    out.push(path);
                 }
-                stack.push(path);
-            } else if name.ends_with(".rs") {
-                out.push(path);
             }
         }
+        ancestors.pop();
     }
+    let mut out = Vec::new();
+    walk(dir, &mut Vec::new(), &mut out);
     out.sort();
     out
 }
@@ -1877,5 +1885,26 @@ plain = { workspace = true, git = "https://example.com/plain.git", package = "ot
         assert_eq!(plain.package, "plain");
         assert_eq!(plain.source, Source::Registry);
         assert_eq!(plain.req.as_deref(), Some("1"));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn follows_a_symlinked_source_directory() {
+        let dir = crate::private_tmp::PrivateDir::new("symlink-src-test").unwrap();
+        let root = dir.path();
+        let write = |rel: &str, text: &str| {
+            let p = root.join(rel);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(p, text).unwrap();
+        };
+        write("pkg/Cargo.toml", "[package]\nname = \"pkg\"\nversion = \"0.1.0\"\n\n[dependencies]\nfx-linked = \"1\"\n");
+        write("pkg/src/lib.rs", "mod shared;\n");
+        write("shared/mod.rs", "pub fn f() { fx_linked::x(); }\n");
+        std::os::unix::fs::symlink(root.join("shared"), root.join("pkg/src/shared")).unwrap();
+        // A link back to an ancestor is not walked again.
+        std::os::unix::fs::symlink(root.join("pkg/src"), root.join("pkg/src/loop")).unwrap();
+        let pkg = load_package(&root.join("pkg/Cargo.toml"), None).unwrap();
+        let unused: Vec<&str> = find_unused(&pkg).iter().map(|d| d.key.as_str()).collect();
+        assert!(unused.is_empty(), "a dependency used behind a symlinked directory is used: {unused:?}");
     }
 }
