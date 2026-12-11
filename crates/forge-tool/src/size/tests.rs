@@ -708,6 +708,13 @@ fn options() {
     assert_eq!((o.filter.as_deref(), o.diff.as_deref(), o.save_baseline.as_deref()), (Some("serde"), Some("b.json"), Some("n.json")));
     assert_eq!(parse_opts(&a("")).unwrap().top, 20);
     assert!(parse_opts(&a("-n x")).is_err());
+    assert_eq!(parse_opts(&a("--top 7")).unwrap().top, 7);
+    assert_eq!(parse_opts(&a("--top=0")).unwrap().top, 0);
+    assert_eq!(parse_opts(&a("-n x")), Err("-n needs a number".into()));
+    assert_eq!(parse_opts(&a("--top x")), Err("--top needs a number".into()));
+    assert_eq!(parse_opts(&a("--top=x")), Err("--top needs a number".into()));
+    assert_eq!(parse_opts(&a("--top")), Err("--top needs a value".into()));
+    assert_eq!(parse_opts(&a("-n")), Err("-n needs a value".into()));
     assert!(parse_opts(&a("a b")).is_err());
     let tc = parse_opts(&a("+nightly-2026-11-13 --release -p foo")).unwrap();
     assert_eq!(tc.path, None);

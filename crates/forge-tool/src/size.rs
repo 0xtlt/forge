@@ -481,7 +481,7 @@ fn parse_opts_with(toolchain: Option<&str>, args: &[String]) -> Result<Opts, Str
             "--target" => o.target = Some(value("--target")?),
             "--crates" => o.crates = true,
             "--sections" => o.sections = true,
-            "-n" | "--top" => o.top = value("-n")?.parse().map_err(|_| "-n needs a number".to_string())?,
+            "-n" | "--top" => o.top = value(key)?.parse().map_err(|_| format!("{key} needs a number"))?,
             "--filter" => o.filter = Some(value("--filter")?),
             "--diff" => o.diff = Some(value("--diff")?),
             "--save-baseline" => o.save_baseline = Some(value("--save-baseline")?),
