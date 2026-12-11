@@ -1227,3 +1227,42 @@ fn inline_copies_move_the_widest_vector_the_function_holds() {
         }
     }
 }
+
+/// Inline `asm!` clobbers `xmm16..xmm31` too, so values live across a
+/// `clobber_abi`-style asm block cannot hide in the upper vector bank.
+#[test]
+fn inline_asm_clobbers_upper_xmm_registers() {
+    let ir = format!(
+        r#"decl @__forge_x86_asm_90_kx0_kx1_kx2_kx3_kx4_kx5_kx6_kx7_kx8_kx9_kx10_kx11_kx12_kx13_kx14_kx15() import
+func @asm_upper(i64) export {FULL} {{
+block0(p: i64):
+  a = load.v256 p
+  b = load.v256 p+32
+  c = load.v256 p+64
+  d = load.v256 p+96
+  e = load.v256 p+128
+  s0 = viadd.i64x4 a, b
+  s1 = viadd.i64x4 b, c
+  s2 = viadd.i64x4 c, d
+  s3 = viadd.i64x4 d, e
+  call @__forge_x86_asm_90_kx0_kx1_kx2_kx3_kx4_kx5_kx6_kx7_kx8_kx9_kx10_kx11_kx12_kx13_kx14_kx15()
+  store s0, p+256
+  store s1, p+288
+  store s2, p+320
+  store s3, p+352
+  return
+}}
+"#
+    );
+    let cf = ok(SYSV, &ir);
+    let Some(lines) = disasm("asm-upper", &cf) else { return };
+    let nop = lines.iter().position(|l| l.text == "nop").unwrap_or_else(|| panic!("missing nop:\n{}", listing(&lines)));
+    // Every vector stored after the asm must be reloaded from a spill slot
+    // after the `nop`, never kept live across it in ymm16..ymm31.
+    let reloads_after = lines[nop + 1..]
+        .iter()
+        .filter(|l| l.text.contains("rsp") || l.text.contains("rbp"))
+        .filter(|l| l.text.starts_with("vmov") && l.text.contains("ptr"))
+        .count();
+    assert!(reloads_after >= 4, "expected 4 reloads after asm:\n{}", listing(&lines));
+}
