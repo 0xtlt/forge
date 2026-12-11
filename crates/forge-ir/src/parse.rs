@@ -1233,7 +1233,12 @@ fn parse_inst<'a>(p: &mut P<'a>, f: &mut Function, cx: &mut FnCtx<'a>, decls: &M
     let inst = match base {
         "iconst" => {
             let ty = suffix_ty(p)?;
-            let v = p.int()? as i64;
+            let v = p.int()?;
+            // Wider than 64 bits the immediate is sign-extended, so it must fit an i64.
+            if i64::try_from(v).is_err() && (ty.bits() > 64 || u64::try_from(v).is_err()) {
+                return p.err("iconst immediate out of range");
+            }
+            let v = v as i64;
             let imm = if ty.bits() < 64 { (v as u64 & ty.mask()) as i64 } else { v };
             f.make_inst(InstData::Iconst { ty, imm }, &[ty])
         }
@@ -1512,6 +1517,17 @@ mod metadata_tests {
                 format!("func @f(i64) export {{\nblock0(v0: i64):\n  {item}\n  return\n}}\n")
             } else { src };
             assert!(parse_module(&src).is_err(), "{item}");
+        }
+    }
+
+    #[test]
+    fn iconst_immediates_must_fit_their_type() {
+        let parse = |c: &str| parse_module(&format!("func @f() export {{\nblock0:\n  v0 = {c}\n  return\n}}\n"));
+        for c in ["iconst.i128 18446744073709551615", "iconst.i128 0x10000000000000000", "iconst.i64 18446744073709551616"] {
+            assert!(parse(c).is_err(), "{c}");
+        }
+        for c in ["iconst.i128 -1", "iconst.i64 0x8000000000000000", "iconst.i64 -9223372036854775808"] {
+            assert!(parse(c).is_ok(), "{c}");
         }
     }
 
