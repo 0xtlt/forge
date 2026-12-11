@@ -129,6 +129,8 @@ pub struct X86Features {
     pub avx512dq: bool,
     /// AVX-512 52-bit integer fused multiply-add.
     pub avx512ifma: bool,
+    /// AVX-512 byte permutes (`vpermb`, `vpermi2b`) and `vpmultishiftqb`.
+    pub avx512vbmi: bool,
 }
 
 impl X86Features {
@@ -149,10 +151,15 @@ impl X86Features {
                 "avx512bw" => f.avx512bw = true,
                 "avx512dq" => f.avx512dq = true,
                 "avx512ifma" => f.avx512ifma = true,
+                // AVX512VBMI implies AVX512BW.
+                "avx512vbmi" => {
+                    f.avx512vbmi = true;
+                    f.avx512bw = true;
+                }
                 _ => {}
             }
         }
-        f.avx512f |= f.avx512vl | f.avx512bw | f.avx512dq | f.avx512ifma;
+        f.avx512f |= f.avx512vl | f.avx512bw | f.avx512dq | f.avx512ifma | f.avx512vbmi;
         f.avx2 |= f.avx512f;
         f.fma |= f.avx512f;
         f.f16c |= f.avx512f;
@@ -519,6 +526,10 @@ mod wide_vector_tests {
         }
         let f = features(&["avx512ifma", "avx512vl", "vpclmulqdq"]);
         assert!(f.avx512f && f.avx512ifma && f.avx512vl && f.vpclmulqdq && !f.avx512bw && !f.avx512dq);
+        // AVX512VBMI implies AVX512BW as well as the foundation.
+        let f = features(&["avx512vbmi"]);
+        assert!(f.avx512vbmi && f.avx512bw && f.avx512f && f.avx2 && !f.avx512vl && !f.avx512dq && !f.avx512ifma);
+        assert!(!features(&["avx512bw", "avx512vl"]).avx512vbmi);
     }
 
     /// The flags that select code before AVX-512 (`avx`, `avx2`, `fma`,
