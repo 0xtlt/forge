@@ -841,7 +841,8 @@ pub enum MInst {
     /// rd (GPR, zero-extended) = lane `lane` of rn.
     VExtr { size: u8, rd: Reg, rn: Reg, lane: u8 },
     /// rd (scalar f64) = high 64-bit lane of f64x2 vector rn
-    /// (`unpckhpd rd, rd` when `rd == rn`, `movhlps rd, rn` otherwise).
+    /// (`unpckhpd rd, rd` when `rd == rn`, `xorps rd, rd; movhlps rd, rn`
+    /// otherwise, so that it does not depend on the old `rd`).
     VExtrHiF64 { rd: Reg, rn: Reg },
     /// rd (GPR) = sign-bit mask of rn (`pmovmskb`, `movmskps`, `movmskpd`).
     VMovmsk { op: SseOp, rd: Reg, rn: Reg },
