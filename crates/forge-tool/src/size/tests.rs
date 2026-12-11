@@ -484,6 +484,59 @@ fn pe_images() {
     assert!(bare.note.as_deref().is_some_and(|n| n.contains("PDB")), "{:?}", bare.note);
 }
 
+/// A bigobj COFF object (`ANON_OBJECT_HEADER_BIGOBJ`): no COFF header, a
+/// 32-bit section count, and 20-byte symbol entries with 32-bit section
+/// numbers.
+#[test]
+fn bigobj_coff() {
+    let symptr = 56 + 2 * 40;
+    let names = b"a_very_long_function_name\0";
+    let mut f = vec![0u8; 56];
+    put16(&mut f, 2, 0xffff);
+    put16(&mut f, 4, 2);
+    put16(&mut f, 6, 0x8664);
+    f[12..28].copy_from_slice(&[0xc7, 0xa1, 0xba, 0xd1, 0xee, 0xba, 0xa9, 0x4b, 0xaf, 0x20, 0xfa, 0xf6, 0x6a, 0xa4, 0xdc, 0xb8]);
+    put32(&mut f, 44, 2); // sections
+    put32(&mut f, 48, symptr as u32);
+    put32(&mut f, 52, 5); // symbol entries, the section symbol's aux record included
+    f.resize(symptr + 5 * 20, 0);
+    for (i, (name, raw, flags)) in [(".text", 0x40u32, 0x6050_0020u32), (".data", 0x10, 0xC030_0040)].iter().enumerate() {
+        let o = 56 + i * 40;
+        f[o..o + name.len()].copy_from_slice(name.as_bytes());
+        put32(&mut f, o + 16, *raw);
+        put32(&mut f, o + 36, *flags);
+    }
+    f.extend_from_slice(&((4 + names.len()) as u32).to_le_bytes());
+    f.extend_from_slice(names);
+    let sym = |f: &mut [u8], i: usize, name: &[u8], value: u32, sec: u32, class: u8, aux: u8| {
+        let o = symptr + i * 20;
+        if name.len() > 8 {
+            put32(f, o + 4, 4);
+        } else {
+            f[o..o + name.len()].copy_from_slice(name);
+        }
+        put32(f, o + 8, value);
+        put32(f, o + 12, sec);
+        f[o + 18] = class;
+        f[o + 19] = aux;
+    };
+    sym(&mut f, 0, b".text", 0, 1, 3, 1);
+    sym(&mut f, 2, b"main", 0, 1, 2, 0);
+    sym(&mut f, 3, b"a_very_long_function_name", 0x10, 1, 2, 0);
+    sym(&mut f, 4, b"helper", 0x20, 1, 3, 0);
+    let bin = parse(&f).unwrap();
+    assert_eq!((bin.format.as_str(), bin.arch.as_str()), ("COFF object", "x86_64"));
+    let r = Report::of("t.obj", &bin);
+    let s: Vec<(&str, u64, &str)> = r.sections.iter().map(|s| (s.name.as_str(), s.size, s.kind.as_str())).collect();
+    assert_eq!(s, [(".text", 0x40, "code"), (".data", 0x10, "data")]);
+    let funcs: Vec<(&str, u64)> = r.functions.iter().map(|f| (f.name.as_str(), f.size)).collect();
+    assert_eq!(funcs, [("helper", 0x20), ("a_very_long_function_name", 0x10), ("main", 0x10)]);
+    // A symbol table cut in the middle of an entry.
+    let mut cut = f.clone();
+    cut.truncate(symptr + 3 * 20 + 5);
+    assert!(parse(&cut).is_err());
+}
+
 /// This test executable: a real linked program, with std in it.
 #[test]
 #[cfg_attr(target_env = "msvc", ignore = "MSVC keeps function symbols in the PDB, which `forge size` does not read")]

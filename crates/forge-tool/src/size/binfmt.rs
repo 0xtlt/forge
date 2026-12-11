@@ -67,7 +67,7 @@ pub fn parse(data: &[u8]) -> Result<Binary, String> {
         macho(data)
     } else if data.len() >= 4 && matches!(u32::from_be_bytes(data[..4].try_into().unwrap()), 0xcafe_babe | 0xcafe_babf) {
         fat_macho(data)
-    } else if data.len() >= 20 && coff_machine(u16::from_le_bytes([data[0], data[1]])).is_some() {
+    } else if is_bigobj(data) || data.len() >= 20 && coff_machine(u16::from_le_bytes([data[0], data[1]])).is_some() {
         coff(data, 0, false, "COFF object")
     } else {
         Err("not an ELF, Mach-O, PE/COFF or WebAssembly file".to_string())
@@ -491,6 +491,14 @@ fn coff_machine(m: u16) -> Option<&'static str> {
     })
 }
 
+/// `ANON_OBJECT_HEADER_BIGOBJ` (bigobj): what MSVC and LLVM write past
+/// 65279 sections. It stands in for the COFF header, with 32-bit section
+/// counts and section numbers and 20-byte symbol entries.
+fn is_bigobj(data: &[u8]) -> bool {
+    const MAGIC: [u8; 16] = [0xc7, 0xa1, 0xba, 0xd1, 0xee, 0xba, 0xa9, 0x4b, 0xaf, 0x20, 0xfa, 0xf6, 0x6a, 0xa4, 0xdc, 0xb8];
+    data.len() >= 56 && data[..4] == [0, 0, 0xff, 0xff] && u16::from_le_bytes([data[4], data[5]]) >= 2 && data[12..28] == MAGIC
+}
+
 fn pe(data: &[u8]) -> Result<Binary, String> {
     let r = Reader { d: data, be: false };
     let lfanew = r.u32(0x3c)? as u64;
@@ -504,23 +512,26 @@ fn pe(data: &[u8]) -> Result<Binary, String> {
 
 fn coff(data: &[u8], hdr: u64, image: bool, format: &str) -> Result<Binary, String> {
     let r = Reader { d: data, be: false };
-    let machine = r.u16(hdr)?;
-    let nsections = r.u16(hdr + 2)? as u64;
-    let symptr = r.u32(hdr + 8)? as u64;
-    let nsyms = r.u32(hdr + 12)? as u64;
-    let opt_size = r.u16(hdr + 16)? as u64;
+    // bigobj replaces the COFF header (see `is_bigobj`).
+    let big = !image && is_bigobj(data);
+    let machine = if big { r.u16(6)? } else { r.u16(hdr)? };
+    let nsections = if big { r.u32(44)? as u64 } else { r.u16(hdr + 2)? as u64 };
+    let symptr = if big { r.u32(48)? as u64 } else { r.u32(hdr + 8)? as u64 };
+    let nsyms = if big { r.u32(52)? as u64 } else { r.u32(hdr + 12)? as u64 };
+    let opt_size = if big { 0 } else { r.u16(hdr + 16)? as u64 };
+    let sym_size = if big { 20 } else { 18 };
     // The string table follows the symbols; its size (first 4 bytes)
     // counts itself. No symbols, no table.
     let strtab = if symptr == 0 {
         StrTab::default()
     } else {
-        let at = add(symptr, mul(nsyms, 18)?)?;
+        let at = add(symptr, mul(nsyms, sym_size)?)?;
         r.u32(at).map_or_else(|_| StrTab::default(), |size| r.strtab(at, size as u64))
     };
     let long_name = |off: u64| strtab.get(off).into_owned();
     let mut sections = Vec::new();
     let mut ends = Vec::new();
-    let table = add(hdr + 20, opt_size)?;
+    let table = if big { 56 } else { add(hdr + 20, opt_size)? };
     for i in 0..nsections {
         let sh = r.sub(add(table, i * 40)?, 40)?;
         let raw = sh.bytes(0, 8)?;
@@ -555,7 +566,7 @@ fn coff(data: &[u8], hdr: u64, image: bool, format: &str) -> Result<Binary, Stri
     let mut syms = Vec::new();
     let mut i = 0;
     while symptr != 0 && i < nsyms {
-        let e = r.sub(add(symptr, i * 18)?, 18)?;
+        let e = r.sub(add(symptr, i * sym_size)?, sym_size)?;
         let raw = e.bytes(0, 8)?;
         let name = if raw[..4] == [0, 0, 0, 0] {
             long_name(u32::from_le_bytes(raw[4..8].try_into().unwrap()) as u64)
@@ -563,9 +574,11 @@ fn coff(data: &[u8], hdr: u64, image: bool, format: &str) -> Result<Binary, Stri
             String::from_utf8_lossy(raw).trim_end_matches('\0').to_string()
         };
         let value = e.u32(8)? as u64;
-        let secnum = e.u16(12)? as i16;
-        let class = e.u8(16)?;
-        let aux = e.u8(17)? as u64;
+        let (secnum, class, aux) = if big {
+            (e.u32(12)? as i32 as i64, e.u8(18)?, e.u8(19)? as u64)
+        } else {
+            (e.u16(12)? as i16 as i64, e.u8(16)?, e.u8(17)? as u64)
+        };
         i += 1 + aux;
         // External (2) or static (3) symbols in a section; not the
         // section symbols themselves.
