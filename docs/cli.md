@@ -405,10 +405,16 @@ Shows the real disk use of a target directory. Plain `du` counts every clone as 
 ## `forge setup`
 
 ```sh
-target/release/forge setup [--backend PATH]...
+forge setup                    # the plugin it finds, or else this release's backend from GitHub
+forge setup --backend PATH...  # these plugins (never downloads)
+forge setup --download         # this release's backend from GitHub, even if a plugin is installed
+forge setup --version v0.2.0   # that release's backend (`nightly` for the nightly release)
+forge setup --no-download      # never download (also --offline, or FORGE_OFFLINE=1)
 ```
 
 Installs one or more plugins and the `forge` binary under `~/.forge` (or `FORGE_HOME`) and records the rustc toolchain each plugin was built for. Additional plugins for other toolchains are stored under `~/.forge/backend/<toolchain>/`. It refuses to install a plugin that other users could replace, unless `FORGE_ALLOW_UNTRUSTED_BACKEND=1` is set.
+
+Without `--backend`, it installs the plugin built next to `forge`, the ones in its release's `backend/` directory, or the ones already in `~/.forge`. When there is none, as after a tool manager (`mise`, `ubi`, ...) installed the `forge` binary alone, it downloads the backend of the release `forge` was built from (`forge --forge-version`). That is the archive `install.sh` downloads, `forge-<tag>-<target>.tar.gz`. Before downloading the archive, `forge setup` checks the release's OpenSSH signature of `SHA256SUMS.txt` (`SHA256SUMS.txt.sig`, made with the key in [`keys/allowed_signers`](../keys/allowed_signers), see [SECURITY.md](../SECURITY.md)), then checks the archive against the SHA-256 that file lists. It refuses a release without a good signature. The rolling `nightly` release is not signed, so only its SHA-256 is checked, and a nightly `forge` only takes the backend of the nightly built from its own commit. If the rustc toolchain of the primary plugin is missing, `forge setup` installs it with rustup, as `install.sh` does. The archive is unpacked in a private directory of `FORGE_HOME` that is removed afterwards. Only its plugins and `manifest.json` are installed, never its `forge`. A build from source (the `dev` channel) has no release to match: build the plugin, or name a release with `--version`. `FORGE_REPO` (default `0xtlt/forge`) points at another repository.
 
 ## `forge doctor`
 

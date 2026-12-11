@@ -13,7 +13,7 @@
 //! forge du [DIR]                     # real disk use of a target dir
 //! forge dist [--targets LIST]        # release archives + SHA256SUMS per target
 //! forge cross TARGET [build|test|..] # a cargo command for another target
-//! forge setup [--backend PATH]       # install plugin + binary in ~/.forge
+//! forge setup [--backend PATH]       # install plugin + binary in ~/.forge (downloads a release's plugin if none)
 //! forge doctor                       # check that installation
 //! forge self-update [--version V | --nightly] [--check]  # install a GitHub release
 //! forge --forge-version              # Forge's version, commit and channel
@@ -63,6 +63,7 @@ mod self_update;
 mod semver;
 mod sha256;
 mod size;
+mod sshsig;
 mod store;
 mod test_runner;
 mod timings;
@@ -142,7 +143,9 @@ fn usage_text() -> &'static str {
          \x20                                    windows-x64, wasi, all-desktop, a triple...) and pack the\n\
          \x20                                    release archives with SHA256SUMS (forge dist --help)\n\
          \x20 forge cross TARGET [build|check|test|...]   that cargo command for the target (linux-x64, wasm32...)\n\
-         \x20 forge setup [--backend PATH]       install the plugin and forge under ~/.forge\n\
+         \x20 forge setup [--backend PATH | --download | --version TAG | --no-download]\n\
+         \x20                                    install the plugin and forge under ~/.forge; with no plugin,\n\
+         \x20                                    download this release's backend and check its signature\n\
          \x20 forge doctor                       check the installation (exits with 1 if it is broken)\n\
          \x20 forge self-update [--version vX.Y.Z | --nightly] [--check] [--force]\n\
          \x20                                    install the latest (or that) release from GitHub in ~/.forge\n\
