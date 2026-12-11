@@ -958,8 +958,8 @@ pub fn sbom(format: SbomFormat, lock: &Lockfile, lock_text: &str, metas: &HashMa
                 .iter()
                 .map(|&i| {
                     let p = &lock.packages[i];
-                    // A `DocumentRef-` needs an external document we cannot name.
-                    let declared = meta(i).and_then(|m| m.license.as_deref()).and_then(spdx_expression).filter(|e| !e.contains("DocumentRef-")).unwrap_or_else(|| "NOASSERTION".into());
+                    // A `DocumentRef-x:` term needs an external document we cannot name.
+                    let declared = meta(i).and_then(|m| m.license.as_deref()).and_then(spdx_expression).filter(|e| !e.contains(':')).unwrap_or_else(|| "NOASSERTION".into());
                     let download = if p.is_crates_io() { format!("https://crates.io/api/v1/crates/{}/{}/download", p.name, p.version) } else { "NOASSERTION".into() };
                     let mut pkg = json!({
                         "SPDXID": ids[i],
@@ -1721,11 +1721,11 @@ A bug in `insert_many` ...
     fn spdx_sbom_defines_its_license_refs() {
         let l = parse_lockfile(LOCK_V4).unwrap();
         let mut m = metas();
-        m.values_mut().for_each(|p| p.license = Some("LicenseRef-Custom AND (MIT OR LicenseRef-Other)".into()));
+        m.values_mut().for_each(|p| p.license = Some("LicenseRef-Custom AND (MIT OR LicenseRef-DocumentRef-Other)".into()));
         m.insert(("app".into(), "0.1.0".into(), None), PackageMeta { license: Some("DocumentRef-x:LicenseRef-y".into()), ..Default::default() });
         let d = sbom(SbomFormat::Spdx, &l, LOCK_V4, &m, Some(0));
         let ids: Vec<&str> = d["hasExtractedLicensingInfos"].as_array().unwrap().iter().map(|e| e["licenseId"].as_str().unwrap()).collect();
-        assert_eq!(ids, ["LicenseRef-Custom", "LicenseRef-Other"]);
+        assert_eq!(ids, ["LicenseRef-Custom", "LicenseRef-DocumentRef-Other"]);
         let app = d["packages"].as_array().unwrap().iter().find(|p| p["name"] == "app").unwrap();
         assert_eq!(app["licenseDeclared"], "NOASSERTION");
         assert!(sbom(SbomFormat::Spdx, &l, LOCK_V4, &metas(), Some(0)).get("hasExtractedLicensingInfos").is_none());
