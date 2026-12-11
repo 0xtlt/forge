@@ -828,6 +828,106 @@ int main(void) {
     }
 }
 
+/// Both words of a 64-bit product passed to a jump, one of them also read
+/// by a jump argument sunk ahead of the other. Both words come from one
+/// `mul` only when that does not define a word after a read of it ("vreg
+/// used before its definition").
+/// - `hifirst`/`lofirst`: the high/low word read by `w + 1`, sunk first;
+/// - `shifirst`/`slofirst`: the same with the signed high word;
+/// - `onlyjump`: both words read by the jump only (one `mul`).
+#[test]
+fn product_words_sunk_into_a_jump_are_defined_before_their_reads() {
+    require_cc!();
+    let ir = r#"
+func @hifirst(i64, i64) -> i64 export {
+block0(a: i64, b: i64):
+  hi = umulhi a, b
+  one = iconst.i64 1
+  s = iadd hi, one
+  lo = imul a, b
+  jump block1(s, lo)
+block1(x: i64, y: i64):
+  r = bxor x, y
+  return r
+}
+func @lofirst(i64, i64) -> i64 export {
+block0(a: i64, b: i64):
+  lo = imul a, b
+  one = iconst.i64 1
+  s = iadd lo, one
+  hi = umulhi a, b
+  jump block1(s, hi)
+block1(x: i64, y: i64):
+  r = bxor x, y
+  return r
+}
+func @shifirst(i64, i64) -> i64 export {
+block0(a: i64, b: i64):
+  hi = smulhi a, b
+  one = iconst.i64 1
+  s = iadd hi, one
+  lo = imul a, b
+  jump block1(s, lo)
+block1(x: i64, y: i64):
+  r = bxor x, y
+  return r
+}
+func @slofirst(i64, i64) -> i64 export {
+block0(a: i64, b: i64):
+  lo = imul a, b
+  one = iconst.i64 1
+  s = iadd lo, one
+  hi = smulhi a, b
+  jump block1(s, hi)
+block1(x: i64, y: i64):
+  r = bxor x, y
+  return r
+}
+func @onlyjump(i64, i64) -> i64 export {
+block0(a: i64, b: i64):
+  hi = umulhi a, b
+  lo = imul a, b
+  jump block1(lo, hi)
+block1(x: i64, y: i64):
+  k = iconst.i64 3
+  y3 = imul y, k
+  r = bxor x, y3
+  return r
+}
+"#;
+    let c = r#"
+#include <stdio.h>
+#include <stdint.h>
+uint64_t hifirst(uint64_t, uint64_t);
+uint64_t lofirst(uint64_t, uint64_t);
+uint64_t shifirst(uint64_t, uint64_t);
+uint64_t slofirst(uint64_t, uint64_t);
+uint64_t onlyjump(uint64_t, uint64_t);
+static uint64_t uhi(uint64_t a, uint64_t b) { return (uint64_t)(((unsigned __int128)a * b) >> 64); }
+static uint64_t shi(uint64_t a, uint64_t b) { return (uint64_t)(((__int128)(int64_t)a * (int64_t)b) >> 64); }
+int main(void) {
+  static const uint64_t in[][2] = {
+    {3, 5}, {0xffffffffffffffffu, 0xffffffffffffffffu}, {0x8000000000000000u, 2}, {0x123456789abcdef0u, 0xfedcba9876543210u},
+    {0, 7}, {0xffffffffffffffffu, 3}, {0x7fffffffffffffffu, 0x7fffffffffffffffu}, {0x8000000000000000u, 0x8000000000000000u},
+  };
+  int bad = 0;
+  for (unsigned k = 0; k < sizeof in / sizeof in[0]; k++) {
+    uint64_t a = in[k][0], b = in[k][1], lo = a * b;
+    if (hifirst(a, b) != ((uhi(a, b) + 1) ^ lo)) { printf("hifirst %llx %llx\n", (unsigned long long)a, (unsigned long long)b); bad = 1; }
+    if (lofirst(a, b) != ((lo + 1) ^ uhi(a, b))) { printf("lofirst %llx %llx\n", (unsigned long long)a, (unsigned long long)b); bad = 1; }
+    if (shifirst(a, b) != ((shi(a, b) + 1) ^ lo)) { printf("shifirst %llx %llx\n", (unsigned long long)a, (unsigned long long)b); bad = 1; }
+    if (slofirst(a, b) != ((lo + 1) ^ shi(a, b))) { printf("slofirst %llx %llx\n", (unsigned long long)a, (unsigned long long)b); bad = 1; }
+    if (onlyjump(a, b) != (lo ^ (uhi(a, b) * 3))) { printf("onlyjump %llx %llx\n", (unsigned long long)a, (unsigned long long)b); bad = 1; }
+  }
+  printf(bad ? "bad\n" : "ok\n");
+  return 0;
+}
+"#;
+    for opt in [forge::OptLevel::O0, forge::OptLevel::O2] {
+        assert_eq!(common::run_opt("mulwordsjump", ir, c, opt), "ok\n", "{opt:?}");
+    }
+}
+
 /// A loop entered at its test copied ahead of it (see `rotate_loops`), with
 /// an index that starts at zero, compares with the zero just moved into the
 /// index: the copy is one `cbz` (`mov x9, #0; cbz x0, exit`), not `mov x9,
