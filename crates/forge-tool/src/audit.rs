@@ -958,7 +958,8 @@ pub fn sbom(format: SbomFormat, lock: &Lockfile, lock_text: &str, metas: &HashMa
                 .iter()
                 .map(|&i| {
                     let p = &lock.packages[i];
-                    let declared = meta(i).and_then(|m| m.license.as_deref()).and_then(spdx_expression).unwrap_or_else(|| "NOASSERTION".into());
+                    // A `DocumentRef-` needs an external document we cannot name.
+                    let declared = meta(i).and_then(|m| m.license.as_deref()).and_then(spdx_expression).filter(|e| !e.contains("DocumentRef-")).unwrap_or_else(|| "NOASSERTION".into());
                     let download = if p.is_crates_io() { format!("https://crates.io/api/v1/crates/{}/{}/download", p.name, p.version) } else { "NOASSERTION".into() };
                     let mut pkg = json!({
                         "SPDXID": ids[i],
@@ -993,8 +994,13 @@ pub fn sbom(format: SbomFormat, lock: &Lockfile, lock_text: &str, metas: &HashMa
                     relationships.push(json!({ "spdxElementId": ids[i], "relationshipType": "DEPENDS_ON", "relatedSpdxElement": ids[d] }));
                 }
             }
+            // Every `LicenseRef-` used must be defined (SPDX 2.3, clause 10).
+            let mut license_refs: Vec<&str> = packages.iter().filter_map(|p| p["licenseDeclared"].as_str()).flat_map(|e| e.split([' ', '(', ')'])).filter(|t| t.starts_with("LicenseRef-")).collect();
+            license_refs.sort_unstable();
+            license_refs.dedup();
+            let extracted: Vec<Value> = license_refs.iter().map(|id| json!({ "licenseId": id, "extractedText": "NOASSERTION" })).collect();
             let name = root.map(|r| lock.packages[r].name.clone()).unwrap_or_else(|| "cargo-workspace".into());
-            json!({
+            let mut doc = json!({
                 "spdxVersion": "SPDX-2.3",
                 "dataLicense": "CC0-1.0",
                 "SPDXID": "SPDXRef-DOCUMENT",
@@ -1003,7 +1009,11 @@ pub fn sbom(format: SbomFormat, lock: &Lockfile, lock_text: &str, metas: &HashMa
                 "creationInfo": { "created": sbom_time(), "creators": [format!("Tool: forge-{tool_version}")] },
                 "packages": packages,
                 "relationships": relationships,
-            })
+            });
+            if !extracted.is_empty() {
+                doc["hasExtractedLicensingInfos"] = json!(extracted);
+            }
+            doc
         }
     }
 }
@@ -1705,6 +1715,20 @@ A bug in `insert_many` ...
         assert_eq!(rels.iter().filter(|r| r["relationshipType"] == "DEPENDS_ON").count(), 2);
         assert!(rels.iter().all(|r| r["spdxElementId"] == "SPDXRef-DOCUMENT" || ids.contains(r["spdxElementId"].as_str().unwrap())));
         assert!(rels.iter().all(|r| ids.contains(r["relatedSpdxElement"].as_str().unwrap())));
+    }
+
+    #[test]
+    fn spdx_sbom_defines_its_license_refs() {
+        let l = parse_lockfile(LOCK_V4).unwrap();
+        let mut m = metas();
+        m.values_mut().for_each(|p| p.license = Some("LicenseRef-Custom AND (MIT OR LicenseRef-Other)".into()));
+        m.insert(("app".into(), "0.1.0".into(), None), PackageMeta { license: Some("DocumentRef-x:LicenseRef-y".into()), ..Default::default() });
+        let d = sbom(SbomFormat::Spdx, &l, LOCK_V4, &m, Some(0));
+        let ids: Vec<&str> = d["hasExtractedLicensingInfos"].as_array().unwrap().iter().map(|e| e["licenseId"].as_str().unwrap()).collect();
+        assert_eq!(ids, ["LicenseRef-Custom", "LicenseRef-Other"]);
+        let app = d["packages"].as_array().unwrap().iter().find(|p| p["name"] == "app").unwrap();
+        assert_eq!(app["licenseDeclared"], "NOASSERTION");
+        assert!(sbom(SbomFormat::Spdx, &l, LOCK_V4, &metas(), Some(0)).get("hasExtractedLicensingInfos").is_none());
     }
 
     #[test]
