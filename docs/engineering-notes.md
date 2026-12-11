@@ -58,8 +58,9 @@ caller hands a private stack slot is no longer made `noalias` and
 dereferenceable, see `crates/forge-opt/src/argfacts.rs`),
 `FORGE_NO_ICF=1` (no folding of identical functions and constants in the
 object writer), `FORGE_NO_PARAM_MERGE=1` (local functions that differ only
-in a few constants or symbol addresses no longer share one body taking them
-as arguments, see `merge_parameterized` in
+in a few constants, symbol addresses or callees no longer share one body
+taking them as arguments, see `merge_parameterized` and
+`merge_shared_callees_with_uses` in
 `crates/forge-opt/src/merge_funcs.rs`), `FORGE_NO_CONST_KEYS=1` (Mach-O: a crate's anonymous
 constants keep local names, so the linker no longer merges them with the
 identical ones of other crates), `FORGE_NO_ALLOC_REDIRECT=1` (an executable's allocations go

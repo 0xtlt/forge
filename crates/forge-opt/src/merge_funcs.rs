@@ -6,10 +6,12 @@
 //! again after that pipeline, where those facts no longer block a match.
 //! `FORGE_NO_ICF` turns both off. Direct-only duplicates can share an entry
 //! point. A body specialized on one callee can also be shared through
-//! wrappers that bind that callee to an extra pointer argument. Bodies that
+//! wrappers that bind that callee to an extra pointer argument (on wasm32
+//! only a callee the module defines: [`bindable_callee`]). Bodies that
 //! differ in a few constants or symbol addresses share one that takes them as
-//! arguments (`FORGE_NO_PARAM_MERGE=1` turns this off). A function that
-//! leaves with a guaranteed tail call keeps its body ([`MustTail`]).
+//! arguments. `FORGE_NO_PARAM_MERGE=1` turns off both kinds of shared body.
+//! A function that leaves with a guaranteed tail call keeps its body
+//! ([`MustTail`]).
 use std::hash::{Hash, Hasher};
 use std::sync::{OnceLock, atomic::{AtomicUsize, Ordering}};
 
@@ -594,8 +596,9 @@ pub fn run_sized(m: &mut Module, size_level: u8) {
     let allow_warm_param = size_level >= 1;
     let allow_warm_shared = size_level >= 2;
     let mut cached_uses = None;
+    let param_merge = std::env::var_os("FORGE_NO_PARAM_MERGE").is_none();
     let t1 = timing.then(std::time::Instant::now);
-    if std::env::var_os("FORGE_NO_PARAM_MERGE").is_none() {
+    if param_merge {
         // Run constant-parameterized merging first so callers of a merged
         // group stay direct calls rather than becoming indirect through a
         // callee-parameterized helper.
@@ -609,7 +612,9 @@ pub fn run_sized(m: &mut Module, size_level: u8) {
     }
     let param_ms = t1.map(|t| t.elapsed().as_secs_f64() * 1e3);
     let t2 = timing.then(std::time::Instant::now);
-    merge_shared_callees_with_uses(m, cached_uses, allow_warm_shared);
+    if param_merge {
+        merge_shared_callees_with_uses(m, cached_uses, allow_warm_shared);
+    }
     let shared_ms = t2.map(|t| t.elapsed().as_secs_f64() * 1e3);
     if timing && let (Some(d), Some(p), Some(s)) = (direct_ms, param_ms, shared_ms) {
         eprintln!("  merge_funcs breakdown: direct={d:.1}ms param={p:.1}ms shared={s:.1}ms");
@@ -627,10 +632,11 @@ fn merge_parameterized(m: &mut Module) -> bool {
 }
 
 /// Share cold / drop-glue / non-warm local bodies that have the same
-/// non-constant skeleton and differ in up to two direct callees (and
-/// optionally a few integer constants or symbol addresses). Each member
-/// becomes a small tail-call thunk binding its callees and constants into
-/// trailing arguments of one `forge.shared.*` helper.
+/// non-constant skeleton and differ in up to two direct callees that
+/// [`bindable_callee`] allows (and optionally a few integer constants or
+/// symbol addresses). Each member becomes a small tail-call thunk binding
+/// its callees and constants into trailing arguments of one
+/// `forge.shared.*` helper.
 fn merge_shared_callees_with_uses(m: &mut Module, cached_uses: Option<Uses>, allow_warm: bool) {
     let uses = cached_uses.unwrap_or_else(|| Uses::new(m));
     let musttail = MustTail::new(&m.decls);
@@ -979,6 +985,23 @@ fn variant_slot(d: InstData) -> bool {
     }
 }
 
+/// Whether a shared body may take `callee`, the callee of one of its direct
+/// calls, from its callers as a pointer argument, and call it indirectly.
+///
+/// Not a variadic function, nor a backend pseudo-op (`__forge_*`), which
+/// only a direct call reaches. Nor, on wasm32, a function the module does
+/// not define (#1183): its address is a slot in the function table holding
+/// the import itself, and tools change an import's type after the link
+/// while fixing only the direct calls of it. wasm-bindgen gives a `JsValue`
+/// parameter the type `externref` and moves those calls to a shim, so a
+/// `call_indirect` that still passes an `i32` traps (`function signature
+/// mismatch`). Such a call stays direct, as it is in the source: functions
+/// that differ in it are no longer alike.
+fn bindable_callee(decls: &ModuleDecls, callee: FuncId) -> bool {
+    let cd = decls.func(callee);
+    cd.sig.variadic_from.is_none() && !cd.name.starts_with("__forge_") && (cd.linkage.is_definition() || !decls.ptr_32)
+}
+
 /// Blank `d`'s value operands and remap block targets to layout indices so
 /// two functions with identical non-constant skeletons compare equal even when
 /// CSE merged equal constants in one of them.
@@ -992,11 +1015,8 @@ fn skel_op(f: &Function, i: Inst, block_idx: &[u32], blank_calls: Option<&Module
     };
     match &mut d {
         InstData::Call { callee, args } => {
-            if let Some(decls) = blank_calls {
-                let cd = decls.func(*callee);
-                if cd.sig.variadic_from.is_none() && !cd.name.starts_with("__forge_") {
-                    *callee = FuncId::INVALID;
-                }
+            if blank_calls.is_some_and(|decls| bindable_callee(decls, *callee)) {
+                *callee = FuncId::INVALID;
             }
             *args = blank_list(*args);
         }
@@ -1122,12 +1142,12 @@ impl Skeleton {
             let rtys: SmallVec<[Type; 2]> = f.inst_results(i).map(|v| f.value_type(v)).collect();
             match *f.inst(i) {
                 InstData::Call { callee, .. } => {
-                    if let Some(decls) = blank_calls {
+                    if let Some(decls) = blank_calls
+                        && bindable_callee(decls, callee)
+                    {
                         let cd = decls.func(callee);
-                        if cd.sig.variadic_from.is_none() && !cd.name.starts_with("__forge_") {
-                            call_meta.push((cd.sig.clone(), cd.nounwind, cd.noreturn));
-                            calls.push((si as u32, callee));
-                        }
+                        call_meta.push((cd.sig.clone(), cd.nounwind, cd.noreturn));
+                        calls.push((si as u32, callee));
                     }
                 }
                 InstData::CallIndirect { sig, .. } => sigs.push(f.sigs[sig.index()].clone()),
@@ -2340,6 +2360,99 @@ block0:
         for x in [0, 1, 5] {
             assert_eq!(run(&m, x), run(&orig, x));
         }
+    }
+
+    /// `clear0` and `clear1` as wasm-bindgen imports them (`#[wasm_bindgen]
+    /// extern "C"` items such as `js_sys::Map::clear`).
+    const BINDGEN_CLEARS: &str = "decl @clear{k}(i32) import nounwind wasmimport \"__wbindgen_placeholder__\" \"__wbg_clear_{k}\"\n";
+    /// `clear0` and `clear1` as plain `extern "C"` functions.
+    const IMPORTED_CLEARS: &str = "decl @clear{k}(i32) import nounwind\n";
+    /// `clear0` and `clear1` defined by the module.
+    const LOCAL_CLEARS: &str = "func @clear{k}(i32) local noinline {\nblock0(h: i32):\n  c = iconst.i32 {k}\n  x = iadd h, c\n  call @release(x)\n  return\n}\n";
+
+    /// Two drop glues alike but for the function they hand a handle to:
+    /// `drop0` calls `clear0`, `drop1` calls `clear1`, which `clears`
+    /// declares (`{k}` stands for the index).
+    fn drop_glue_source(ptr32: bool, clears: &str) -> String {
+        let (mut src, ptr) = if ptr32 { (String::from("ptr32\n"), "i32") } else { (String::new(), "i64") };
+        src += "decl @release(i32) import nounwind\n";
+        for k in 0..2 {
+            src += &clears.replace("{k}", &k.to_string());
+        }
+        for k in 0..2 {
+            src += &format!("func @drop{k}({ptr}) local dropglue noinline {{\nblock0(p: {ptr}):\n  v0 = load.i32 p\n");
+            for j in 1..10 {
+                src += &format!("  t{j} = imul v{}, v{}\n  v{j} = iadd t{j}, v0\n", j - 1, j - 1);
+            }
+            src += &format!("  call @clear{k}(v9)\n  return\n}}\n");
+        }
+        src += &format!("func @driver({ptr}) export {{\nblock0(p: {ptr}):\n  call @drop0(p)\n  call @drop1(p)\n  return\n}}\n");
+        src
+    }
+
+    fn shared_callee_helpers(m: &Module) -> usize {
+        m.defined_funcs().filter(|(id, _)| m.decls.func(*id).name.starts_with("forge.shared.")).count()
+    }
+
+    #[test]
+    fn wasm_shared_bodies_never_bind_an_imported_callee() {
+        // Bound, `clear0` and `clear1` would be called through the function
+        // table, which would then hold both imports. wasm-bindgen gives an
+        // import that takes a `JsValue` an `externref` parameter after the
+        // link and moves only the direct calls to a shim: the table entry
+        // keeps the import, and the `call_indirect` that still passes an
+        // `i32` traps (`function signature mismatch`, #1183).
+        for clears in [BINDGEN_CLEARS, IMPORTED_CLEARS] {
+            for size_level in 0..=2 {
+                let mut m = forge_ir::parse::parse_module(&drop_glue_source(true, clears)).unwrap();
+                let before = m.to_string();
+                run_sized(&mut m, size_level);
+                forge_ir::verify::verify_module(&m).unwrap();
+                assert_eq!(m.to_string(), before, "size_level={size_level}");
+            }
+        }
+        // A callee the module defines can still be bound: its table entry
+        // is a function of this module, with the type it was compiled with.
+        let mut m = forge_ir::parse::parse_module(&drop_glue_source(true, LOCAL_CLEARS)).unwrap();
+        run_sized(&mut m, 0);
+        forge_ir::verify::verify_module(&m).unwrap();
+        assert_eq!(shared_callee_helpers(&m), 1, "{m}");
+        for k in 0..2 {
+            let thunk = m.body(m.decls.func_by_name(&format!("drop{k}")).unwrap()).unwrap();
+            let bound = m.decls.func_by_name(&format!("clear{k}")).unwrap();
+            assert!(
+                thunk.layout_insts().any(|(_, i)| matches!(*thunk.inst(i), InstData::SymbolAddr { sym: Symbol::Func(f), .. } if f == bound)),
+                "{m}"
+            );
+        }
+        // On other targets an imported function's address is an ordinary
+        // one, and the same drop glues share a body.
+        let mut m = forge_ir::parse::parse_module(&drop_glue_source(false, IMPORTED_CLEARS)).unwrap();
+        run_sized(&mut m, 0);
+        forge_ir::verify::verify_module(&m).unwrap();
+        assert_eq!(shared_callee_helpers(&m), 1, "{m}");
+    }
+
+    #[test]
+    fn shared_callee_merge_honors_no_param_merge() {
+        const CHILD: &str = "FORGE_TEST_NO_PARAM_MERGE_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            for (flag, expected) in [(Some("1"), "0"), (None, "1")] {
+                let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+                child.args(["--exact", "merge_funcs::tests::shared_callee_merge_honors_no_param_merge"]).env(CHILD, expected);
+                match flag {
+                    Some(flag) => child.env("FORGE_NO_PARAM_MERGE", flag),
+                    None => child.env_remove("FORGE_NO_PARAM_MERGE"),
+                };
+                let out = child.output().unwrap();
+                assert!(out.status.success() && String::from_utf8_lossy(&out.stdout).contains("1 passed"), "{flag:?}: {out:?}");
+            }
+            return;
+        }
+        let mut m = forge_ir::parse::parse_module(&drop_glue_source(false, IMPORTED_CLEARS)).unwrap();
+        run_sized(&mut m, 0);
+        forge_ir::verify::verify_module(&m).unwrap();
+        assert_eq!(shared_callee_helpers(&m).to_string(), std::env::var(CHILD).unwrap(), "{m}");
     }
 
     #[test]
