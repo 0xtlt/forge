@@ -5595,6 +5595,10 @@ fn store_s3_cmd(args: &[String]) -> i32 {
             return 0;
         }
         Some("check") if args.len() == 1 => {}
+        Some("check") if args[1..].iter().any(|a| a == "-h" || a == "--help") => {
+            println!("usage: forge store s3 check");
+            return 0;
+        }
         Some("check") => {
             eprintln!("usage: forge store s3 check");
             return 2;
@@ -5710,6 +5714,16 @@ fn store_s3_cmd(args: &[String]) -> i32 {
     }
 }
 
+/// The usage line of `forge store status`, `path`, `gc` or `verify`.
+fn store_usage(cmd: &str) -> &'static str {
+    match cmd {
+        "gc" => "usage: forge store gc [--older-than DAYS] [--max-size N[K|M|G]] [--all]",
+        "verify" => "usage: forge store verify [--dry-run]",
+        "path" => "usage: forge store path",
+        _ => "usage: forge store status",
+    }
+}
+
 /// `forge store status | gc | verify | explain | path | config | s3 check`.
 pub fn store_cmd(args: &[String]) -> i32 {
     match args.first().map(String::as_str) {
@@ -5722,9 +5736,15 @@ pub fn store_cmd(args: &[String]) -> i32 {
         }
         Some("config") => return store_config_cmd(&args[1..]),
         Some("s3") => return store_s3_cmd(&args[1..]),
+        // Asked for, the usage goes to stdout and runs nothing, even after
+        // other options (`forge store gc --all --help`).
+        Some(cmd @ ("status" | "path" | "gc" | "verify")) if args[1..].iter().any(|a| a == "-h" || a == "--help") => {
+            println!("{}", store_usage(cmd));
+            return 0;
+        }
         // These take nothing: a typo'd option must not run them.
         Some(cmd @ ("status" | "path")) if args.len() > 1 => {
-            eprintln!("usage: forge store {cmd}");
+            eprintln!("{}", store_usage(cmd));
             return 2;
         }
         _ => {}
@@ -5752,6 +5772,11 @@ pub fn store_cmd(args: &[String]) -> i32 {
                 Some((package, version)) => (package, Some(version)),
                 None => (spec.as_str(), None),
             };
+            // `""`, `serde@`, `@1.0`: no package, or an empty version.
+            if package.is_empty() || version == Some("") {
+                eprintln!("{usage}");
+                return 2;
+            }
             let records: Vec<_> = Store::new(&root)
                 .key_records(package, usize::MAX)
                 .into_iter()
@@ -5876,7 +5901,7 @@ pub fn store_cmd(args: &[String]) -> i32 {
                     _ => false,
                 };
                 if !ok {
-                    eprintln!("usage: forge store gc [--older-than DAYS] [--max-size N[K|M|G]] [--all]");
+                    eprintln!("{}", store_usage("gc"));
                     return 2;
                 }
             }
@@ -5945,7 +5970,7 @@ pub fn store_cmd(args: &[String]) -> i32 {
                 [] => false,
                 [flag] if flag == "--dry-run" => true,
                 _ => {
-                    eprintln!("usage: forge store verify [--dry-run]");
+                    eprintln!("{}", store_usage("verify"));
                     return 2;
                 }
             };

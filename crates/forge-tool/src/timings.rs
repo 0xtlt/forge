@@ -805,7 +805,7 @@ fn timed_build(o: &Opts) -> Result<(String, i32), String> {
 
 pub fn cmd(args: &[String]) -> i32 {
     if args.iter().take_while(|a| *a != "--").any(|a| a == "-h" || a == "--help") {
-        eprintln!(
+        println!(
             "usage: forge timings [--release] [--html PATH] [--json] [--top N] [-- <cargo build args...>]\n\n\
              Builds with `forge build`, timing every rustc invocation: store hits and misses,\n\
              the Forge backend's phases, the C/C++ object cache, and the critical path.\n\

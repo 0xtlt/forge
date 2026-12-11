@@ -703,3 +703,16 @@ fn outdated_reports_up_to_date_and_missing() {
     assert!(out.stderr.contains("no index data for ab, rand, rand_core, serde"), "{}", out.stderr);
     assert!(out.stdout.contains("ok: all 0 dependencies are up to date"), "{}", out.stdout);
 }
+
+/// `--help` is output, not a diagnostic: stdout and exit 0, as for the other
+/// forge commands, whether or not another option came first.
+#[test]
+fn help_goes_to_stdout_and_exits_zero() {
+    let f = Fixture::new("help");
+    for args in [&["unused", "--help"][..], &["unused", "-h"], &["unused", "--json", "--help"], &["outdated", "--help"], &["outdated", "-h"]] {
+        let out = f.forge(".", args, &[]);
+        assert_eq!(out.code, 0, "{args:?}: {}", out.stderr);
+        assert!(out.stdout.starts_with("usage: forge "), "{args:?}: {}", out.stdout);
+        assert!(out.stderr.is_empty(), "{args:?}: {}", out.stderr);
+    }
+}
