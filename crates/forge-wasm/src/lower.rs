@@ -2089,6 +2089,28 @@ impl<'a> LowerCx<'a> {
                     self.emit_local_set(dst.lo);
                 }
             }
+            // A baseline SIMD128 instruction (`core::arch::wasm32`): the
+            // `v128` operands in argument order, then `0xFD opcode` with no
+            // immediate, producing `i32` (`ret_i32`) or `v128`.
+            WasmIntrinsicKind::Simd128 { opcode, arity, ret_i32 } => {
+                let ret_ty = if ret_i32 { Type::I32 } else { Type::V128 };
+                let operands = self.func.list(args);
+                if operands.len() != usize::from(arity)
+                    || operands.iter().any(|&a| self.val_ty(a) != Type::V128)
+                    || self.func.num_results(inst) != 1
+                    || self.func.value_type(self.func.first_result(inst)) != ret_ty
+                {
+                    return Err(CodegenError::Invalid(format!(
+                        "SIMD128 instruction 0xFD {opcode:#x} takes {arity} v128 operands and returns one {ret_ty}"
+                    )));
+                }
+                for &a in operands {
+                    self.emit_local_get(self.slot(a).lo);
+                }
+                self.emit_fd(opcode);
+                let dst = self.slot(self.func.first_result(inst));
+                self.emit_local_set(dst.lo);
+            }
             // A relaxed SIMD instruction (`core::arch::wasm32`'s
             // `*_relaxed_*`): the `v128` operands in argument order, then
             // `0xFD opcode` with no immediate. The opcodes start at 0x100,

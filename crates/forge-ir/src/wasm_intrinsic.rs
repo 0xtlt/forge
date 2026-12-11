@@ -58,6 +58,11 @@ pub enum WasmIntrinsicKind {
     /// pad this call unwinds to or out of the function, as it goes past
     /// LLVM's `catch` of the tag. Needs the `exception-handling` feature.
     Catch,
+    /// A baseline WebAssembly SIMD128 instruction (`simd128`): `0xFD opcode`,
+    /// which pops `arity` `v128` operands, pushed in argument order, and pushes
+    /// either one `i32` (`ret_i32 = true`) or one `v128` (`ret_i32 = false`).
+    /// It has no immediate.
+    Simd128 { opcode: u32, arity: u8, ret_i32: bool },
     /// A relaxed SIMD instruction (`relaxed-simd`): `0xFD opcode`, which
     /// pops `arity` `v128` operands, pushed in argument order, and pushes
     /// one `v128`. It has no immediate.
@@ -87,6 +92,12 @@ const fn spec(name: &'static str, kind: WasmIntrinsicKind, pure: bool) -> WasmIn
     WasmIntrinsic { name, kind, pure }
 }
 
+/// A baseline SIMD128 instruction: pure, as it only computes its result from
+/// its operands.
+const fn simd128(name: &'static str, opcode: u32, arity: u8, ret_i32: bool) -> WasmIntrinsic {
+    spec(name, WasmIntrinsicKind::Simd128 { opcode, arity, ret_i32 }, true)
+}
+
 /// A relaxed SIMD instruction: pure, as it only computes its result from
 /// its operands (the same result for the same operands on one engine).
 const fn relaxed(name: &'static str, opcode: u32, arity: u8) -> WasmIntrinsic {
@@ -113,6 +124,21 @@ pub const WASM_INTRINSICS: &[WasmIntrinsic] = &[
     spec("throw", WasmIntrinsicKind::Throw, false),
     // Throws again what it does not catch.
     spec("catch", WasmIntrinsicKind::Catch, false),
+    // Baseline SIMD128, in opcode order: the instructions of
+    // `core::arch::wasm32` (LLVM's `llvm.wasm.*`) that have no
+    // target-independent IR op, with the operand order of both.
+    simd128("v128_any_true", 0x53, 1, true),
+    simd128("i8x16_all_true", 0x63, 1, true),
+    simd128("i8x16_avgr_u", 0x7B, 2, false),
+    simd128("i16x8_extadd_pairwise_i8x16_s", 0x7C, 1, false),
+    simd128("i16x8_extadd_pairwise_i8x16_u", 0x7D, 1, false),
+    simd128("i32x4_extadd_pairwise_i16x8_s", 0x7E, 1, false),
+    simd128("i32x4_extadd_pairwise_i16x8_u", 0x7F, 1, false),
+    simd128("i16x8_all_true", 0x83, 1, true),
+    simd128("i16x8_avgr_u", 0x9B, 2, false),
+    simd128("i32x4_all_true", 0xA3, 1, true),
+    simd128("i32x4_dot_i16x8_s", 0xBA, 2, false),
+    simd128("i64x2_all_true", 0xC3, 1, true),
     // Relaxed SIMD, in opcode order: the instructions of
     // `core::arch::wasm32`'s `*_relaxed_*` functions (LLVM's
     // `llvm.wasm.relaxed.*`), with the operand order of both.
@@ -227,6 +253,38 @@ mod tests {
         assert!(!is_pure(CATCH));
         assert_eq!(CATCH, format!("{WASM_INTRINSIC_PREFIX}catch"));
         assert_eq!(lookup("__forge_wasm_catch_all"), None);
+    }
+
+    #[test]
+    fn simd128_intrinsics_match_their_opcodes_in_order() {
+        let simd: Vec<(&str, u32, u8, bool)> = WASM_INTRINSICS
+            .iter()
+            .filter_map(|entry| match entry.kind {
+                WasmIntrinsicKind::Simd128 { opcode, arity, ret_i32 } => {
+                    assert!(entry.pure, "`{}` is pure", entry.name);
+                    assert!(is_pure(&format!("{WASM_INTRINSIC_PREFIX}{}", entry.name)));
+                    Some((entry.name, opcode, arity, ret_i32))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            simd,
+            vec![
+                ("v128_any_true", 0x53, 1, true),
+                ("i8x16_all_true", 0x63, 1, true),
+                ("i8x16_avgr_u", 0x7B, 2, false),
+                ("i16x8_extadd_pairwise_i8x16_s", 0x7C, 1, false),
+                ("i16x8_extadd_pairwise_i8x16_u", 0x7D, 1, false),
+                ("i32x4_extadd_pairwise_i16x8_s", 0x7E, 1, false),
+                ("i32x4_extadd_pairwise_i16x8_u", 0x7F, 1, false),
+                ("i16x8_all_true", 0x83, 1, true),
+                ("i16x8_avgr_u", 0x9B, 2, false),
+                ("i32x4_all_true", 0xA3, 1, true),
+                ("i32x4_dot_i16x8_s", 0xBA, 2, false),
+                ("i64x2_all_true", 0xC3, 1, true),
+            ]
+        );
     }
 
     #[test]

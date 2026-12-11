@@ -2845,6 +2845,71 @@ block0(d: i32):
     "#);
 }
 
+#[test]
+fn simd128_imports_are_the_instructions() {
+    use crate::encode::op;
+    use forge_codegen::UnwindInfo;
+    use forge_ir::WasmFeatures;
+    use forge_ir::wasm_intrinsic::{WASM_INTRINSIC_PREFIX, WASM_INTRINSICS, WasmIntrinsicKind, lookup};
+
+    let table: [(&str, u32, &[u8], usize, bool); 12] = [
+        ("v128_any_true", op::FD_V128_ANY_TRUE, &[0xFD, 0x53], 1, true),
+        ("i8x16_all_true", op::FD_I8X16_ALL_TRUE, &[0xFD, 0x63], 1, true),
+        ("i8x16_avgr_u", op::FD_I8X16_AVGR_U, &[0xFD, 0x7B], 2, false),
+        ("i16x8_extadd_pairwise_i8x16_s", op::FD_I16X8_EXTADD_PAIRWISE_I8X16_S, &[0xFD, 0x7C], 1, false),
+        ("i16x8_extadd_pairwise_i8x16_u", op::FD_I16X8_EXTADD_PAIRWISE_I8X16_U, &[0xFD, 0x7D], 1, false),
+        ("i32x4_extadd_pairwise_i16x8_s", op::FD_I32X4_EXTADD_PAIRWISE_I16X8_S, &[0xFD, 0x7E], 1, false),
+        ("i32x4_extadd_pairwise_i16x8_u", op::FD_I32X4_EXTADD_PAIRWISE_I16X8_U, &[0xFD, 0x7F], 1, false),
+        ("i16x8_all_true", op::FD_I16X8_ALL_TRUE, &[0xFD, 0x83, 0x01], 1, true),
+        ("i16x8_avgr_u", op::FD_I16X8_AVGR_U, &[0xFD, 0x9B, 0x01], 2, false),
+        ("i32x4_all_true", op::FD_I32X4_ALL_TRUE, &[0xFD, 0xA3, 0x01], 1, true),
+        ("i32x4_dot_i16x8_s", op::FD_I32X4_DOT_I16X8_S, &[0xFD, 0xBA, 0x01], 2, false),
+        ("i64x2_all_true", op::FD_I64X2_ALL_TRUE, &[0xFD, 0xC3, 0x01], 1, true),
+    ];
+    let registered = WASM_INTRINSICS.iter().filter(|i| matches!(i.kind, WasmIntrinsicKind::Simd128 { .. })).count();
+    assert_eq!(registered, table.len());
+
+    let triple = Triple::parse("wasm32-unknown-unknown").unwrap();
+    for (name, opcode, bytes, arity, ret_i32) in table {
+        let symbol = format!("{WASM_INTRINSIC_PREFIX}{name}");
+        assert_eq!(
+            lookup(&symbol).unwrap().kind,
+            WasmIntrinsicKind::Simd128 { opcode, arity: arity as u8, ret_i32 },
+            "{name}",
+        );
+        let ret = if ret_i32 { "i32" } else { "v128" };
+        let tys = vec!["v128"; arity].join(", ");
+        let params: Vec<String> = (0..arity).map(|k| format!("a{k}: v128")).collect();
+        let args: Vec<String> = (0..arity).map(|k| format!("a{k}")).collect();
+        let ir = format!(
+            "ptr32\ndecl @{symbol}({tys}) -> {ret} import\nfunc @f({tys}) -> {ret} export {{\nblock0({}):\n  r = call @{symbol}({})\n  return r\n}}\n",
+            params.join(", "),
+            args.join(", "),
+        );
+        let m = forge_ir::parse::parse_module(&ir).unwrap();
+        forge_ir::verify::verify_module(&m).unwrap();
+        let id = m.decls.func_by_name("f").unwrap();
+        let cf = crate::lower::compile_function(&m.decls, m.body(id).unwrap()).unwrap();
+
+        let mut expected = vec![0x00];
+        for k in 0..arity {
+            expected.extend([0x20, k as u8]);
+        }
+        expected.extend_from_slice(bytes);
+        expected.push(0x0B);
+        assert_eq!(cf.code, expected, "{name}");
+        assert!(cf.relocs.is_empty(), "{name}");
+
+        let UnwindInfo::Wasm { features_used, .. } = cf.unwind else { panic!("not a wasm function") };
+        assert_eq!(features_used, WasmFeatures::SIMD128.bits(), "{name}");
+        let obj = object::write(&triple, &m.decls, &[(id, cf)], None).unwrap();
+        let parsed = validate_wasm_object(&obj);
+        assert_eq!(parsed.features.iter().filter(|f| *f == "+simd128").count(), 1, "{name}");
+        assert!(!parsed.features.iter().any(|f| f == "+relaxed-simd"), "{name}");
+        assert!(!contains(&obj, symbol.as_bytes()), "{name}");
+    }
+}
+
 /// The relaxed SIMD pseudo-ops (`__forge_wasm_<name>`): the instruction of
 /// each, its encoding spelled out and its number of `v128` operands.
 const RELAXED_SIMD: [(&str, u32, [u8; 3], usize); 20] = {

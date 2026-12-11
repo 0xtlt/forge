@@ -217,6 +217,72 @@ fn wasm_memory_index<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, op: &Operand<'tcx>
     }
 }
 
+/// The `__forge_wasm_*` import (`forge_ir::wasm_intrinsic`) of a baseline
+/// WebAssembly SIMD128 LLVM intrinsic (`llvm.wasm.*`, the `link_name`s of
+/// `core::arch::wasm32` functions without a target-independent IR op): the
+/// wasm backend emits the instruction in place of calls to it, with the
+/// operands in the order of the LLVM intrinsic's.
+pub(crate) fn wasm_simd128_import(llvm_name: &str) -> Option<&'static str> {
+    Some(match llvm_name.strip_prefix("llvm.wasm.")? {
+        "anytrue.v16i8" => "__forge_wasm_v128_any_true",
+        "alltrue.v16i8" => "__forge_wasm_i8x16_all_true",
+        "alltrue.v8i16" => "__forge_wasm_i16x8_all_true",
+        "alltrue.v4i32" => "__forge_wasm_i32x4_all_true",
+        "alltrue.v2i64" => "__forge_wasm_i64x2_all_true",
+        "dot" => "__forge_wasm_i32x4_dot_i16x8_s",
+        "avgr.unsigned.v16i8" => "__forge_wasm_i8x16_avgr_u",
+        "avgr.unsigned.v8i16" => "__forge_wasm_i16x8_avgr_u",
+        "extadd.pairwise.signed.v8i16" => "__forge_wasm_i16x8_extadd_pairwise_i8x16_s",
+        "extadd.pairwise.unsigned.v8i16" => "__forge_wasm_i16x8_extadd_pairwise_i8x16_u",
+        "extadd.pairwise.signed.v4i32" => "__forge_wasm_i32x4_extadd_pairwise_i16x8_s",
+        "extadd.pairwise.unsigned.v4i32" => "__forge_wasm_i32x4_extadd_pairwise_i16x8_u",
+        _ => return None,
+    })
+}
+
+#[cfg(test)]
+#[test]
+fn wasm_simd128_imports_are_the_registered_instructions() {
+    use forge_ir::wasm_intrinsic::{WasmIntrinsicKind, lookup};
+
+    let table = [
+        ("llvm.wasm.anytrue.v16i8", 0x53, 1, true),
+        ("llvm.wasm.alltrue.v16i8", 0x63, 1, true),
+        ("llvm.wasm.avgr.unsigned.v16i8", 0x7B, 2, false),
+        ("llvm.wasm.extadd.pairwise.signed.v8i16", 0x7C, 1, false),
+        ("llvm.wasm.extadd.pairwise.unsigned.v8i16", 0x7D, 1, false),
+        ("llvm.wasm.extadd.pairwise.signed.v4i32", 0x7E, 1, false),
+        ("llvm.wasm.extadd.pairwise.unsigned.v4i32", 0x7F, 1, false),
+        ("llvm.wasm.alltrue.v8i16", 0x83, 1, true),
+        ("llvm.wasm.avgr.unsigned.v8i16", 0x9B, 2, false),
+        ("llvm.wasm.alltrue.v4i32", 0xA3, 1, true),
+        ("llvm.wasm.dot", 0xBA, 2, false),
+        ("llvm.wasm.alltrue.v2i64", 0xC3, 1, true),
+    ];
+    for (llvm, opcode, arity, ret_i32) in table {
+        let import = wasm_simd128_import(llvm).unwrap_or_else(|| panic!("`{llvm}` has no import"));
+        let intrinsic = lookup(import).unwrap_or_else(|| panic!("`{import}` is not registered"));
+        assert_eq!(intrinsic.kind, WasmIntrinsicKind::Simd128 { opcode, arity, ret_i32 }, "{llvm}");
+        assert!(intrinsic.pure, "{llvm}");
+    }
+    let registered = forge_ir::wasm_intrinsic::WASM_INTRINSICS
+        .iter()
+        .filter(|i| matches!(i.kind, WasmIntrinsicKind::Simd128 { .. }))
+        .count();
+    assert_eq!(registered, table.len());
+    for other in [
+        "llvm.wasm.bitmask.v16i8",
+        "llvm.wasm.bitselect.v16i8",
+        "llvm.wasm.swizzle",
+        "llvm.wasm.q15mulr.sat.signed",
+        "llvm.wasm.relaxed.swizzle",
+        "llvm.wasm.memory.size.i32",
+        "llvm.wasm.",
+    ] {
+        assert_eq!(wasm_simd128_import(other), None, "{other}");
+    }
+}
+
 /// The `__forge_wasm_*` import (`forge_ir::wasm_intrinsic`) of an LLVM
 /// relaxed SIMD intrinsic (`llvm.wasm.relaxed.*`, the `link_name`s of
 /// `core::arch::wasm32`'s `*_relaxed_*` functions): the wasm backend emits
@@ -4536,6 +4602,124 @@ pub(crate) fn codegen_llvm_intrinsic_call<'tcx>(
         fx.bcx.call(id, &values, &[]);
         crate::base::invoke_after_call(fx, true);
         return;
+    }
+    // `core::arch::wasm32`'s baseline SIMD128 intrinsics that map onto
+    // target-independent Forge IR ops: bitmask, bitselect, swizzle, and
+    // saturating rounding Q15 multiply.
+    if fx.tcx.sess.target.arch == rustc_target::spec::Arch::Wasm32 {
+        let whole = |fx: &FunctionCx<'_, '_, 'tcx>, ty: Ty<'tcx>| vec_ty(fx, ty).filter(|vt| vt.bytes == 16);
+        let require_simd = |fx: &FunctionCx<'_, '_, 'tcx>| {
+            if !wasm_simd_enabled(fx) {
+                fx.tcx.dcx().span_fatal(span, format!("`{name}` requires the `simd128` target feature"));
+            }
+        };
+        match name {
+            "llvm.wasm.bitmask.v16i8"
+            | "llvm.wasm.bitmask.v8i16"
+            | "llvm.wasm.bitmask.v4i32"
+            | "llvm.wasm.bitmask.v2i64" => {
+                require_simd(fx);
+                let shape = match name {
+                    "llvm.wasm.bitmask.v16i8" => VecShape::I8x16,
+                    "llvm.wasm.bitmask.v8i16" => VecShape::I16x8,
+                    "llvm.wasm.bitmask.v4i32" => VecShape::I32x4,
+                    _ => VecShape::I64x2,
+                };
+                let (Some(vt), BackendRepr::Scalar(s)) = (
+                    (args.len() == 1).then(|| whole(fx, fx.monomorphize(args[0].node.ty(fx.mir, fx.tcx)))).flatten(),
+                    ret.layout().backend_repr,
+                ) else {
+                    fx.tcx.dcx().span_fatal(span, format!("`{name}` takes one 128-bit vector and returns an integer"));
+                };
+                let rty = fx.scalar_ty(s);
+                if !rty.is_int() {
+                    fx.tcx.dcx().span_fatal(span, format!("`{name}` takes one 128-bit vector and returns an integer"));
+                }
+                let x = op(fx, 0);
+                let v = load_v(fx, x, vt);
+                let m = fx.bcx.vbitmask(shape, v);
+                let m = fx.bcx.int_cast(m, rty, false);
+                ret.write_cvalue(fx, CValue::by_val(m, ret.layout()));
+                return;
+            }
+            "llvm.wasm.bitselect.v16i8" => {
+                require_simd(fx);
+                let operands: Option<Vec<VecTy>> =
+                    args.iter().map(|a| whole(fx, fx.monomorphize(a.node.ty(fx.mir, fx.tcx)))).collect();
+                let (Some(operands), Some(rt)) = (operands.filter(|o| o.len() == 3), whole(fx, ret.layout().ty)) else {
+                    fx.tcx.dcx().span_fatal(span, format!("`{name}` takes 3 128-bit vectors and returns one"));
+                };
+                let (x0, x1, x2) = (op(fx, 0), op(fx, 1), op(fx, 2));
+                let (v1, v2, c) = (load_v(fx, x0, operands[0]), load_v(fx, x1, operands[1]), load_v(fx, x2, operands[2]));
+                // `llvm.wasm.bitselect(v1, v2, c)` = `(v1 & c) | (v2 & !c)`;
+                // Forge IR `vselect(mask, a, b)` = `(mask & a) | (!mask & b)`.
+                let r = fx.bcx.vselect(c, v1, v2);
+                store_v(fx, ret, r, rt);
+                return;
+            }
+            "llvm.wasm.swizzle" | "llvm.wasm.q15mulr.sat.signed" => {
+                require_simd(fx);
+                let (bop, shape) = if name == "llvm.wasm.swizzle" {
+                    (BinaryOp::Swizzle, VecShape::I8x16)
+                } else {
+                    (BinaryOp::Sqrdmulh, VecShape::I16x8)
+                };
+                let operands: Option<Vec<VecTy>> =
+                    args.iter().map(|a| whole(fx, fx.monomorphize(a.node.ty(fx.mir, fx.tcx)))).collect();
+                let (Some(operands), Some(rt)) = (operands.filter(|o| o.len() == 2), whole(fx, ret.layout().ty)) else {
+                    fx.tcx.dcx().span_fatal(span, format!("`{name}` takes 2 128-bit vectors and returns one"));
+                };
+                let (x0, x1) = (op(fx, 0), op(fx, 1));
+                let (a, b) = (load_v(fx, x0, operands[0]), load_v(fx, x1, operands[1]));
+                let r = fx.bcx.vbinary(bop, shape, a, b);
+                store_v(fx, ret, r, rt);
+                return;
+            }
+            _ => {}
+        }
+        // `core::arch::wasm32`'s remaining baseline SIMD128 intrinsics: each
+        // lowers in `forge-wasm` to a single `0xFD` instruction.
+        if let Some(lib) = wasm_simd128_import(name) {
+            require_simd(fx);
+            let (arity, ret_i32) = match forge_ir::wasm_intrinsic::lookup(lib).map(|i| i.kind) {
+                Some(forge_ir::wasm_intrinsic::WasmIntrinsicKind::Simd128 { arity, ret_i32, .. }) => {
+                    (usize::from(arity), ret_i32)
+                }
+                _ => crate::place::bug(format_args!("`{lib}` is not a SIMD128 instruction")),
+            };
+            let operands: Option<Vec<VecTy>> =
+                args.iter().map(|a| whole(fx, fx.monomorphize(a.node.ty(fx.mir, fx.tcx)))).collect();
+            let Some(operands) = operands.filter(|o| o.len() == arity) else {
+                fx.tcx.dcx().span_fatal(span, format!("`{name}` takes {arity} 128-bit vectors"));
+            };
+            let values: Vec<Value> = operands
+                .iter()
+                .enumerate()
+                .map(|(i, &vt)| {
+                    let x = op(fx, i);
+                    load_v(fx, x, vt)
+                })
+                .collect();
+            if ret_i32 {
+                let BackendRepr::Scalar(s) = ret.layout().backend_repr else {
+                    fx.tcx.dcx().span_fatal(span, format!("`{name}` returns a scalar integer"));
+                };
+                let rty = fx.scalar_ty(s);
+                if !rty.is_int() {
+                    fx.tcx.dcx().span_fatal(span, format!("`{name}` returns a scalar integer"));
+                }
+                let r = fx.lib_call(lib, &vec![Type::V128; arity], &[Type::I32], &values)[0];
+                let r = fx.bcx.int_cast(r, rty, false);
+                ret.write_cvalue(fx, CValue::by_val(r, ret.layout()));
+            } else {
+                let Some(rt) = whole(fx, ret.layout().ty) else {
+                    fx.tcx.dcx().span_fatal(span, format!("`{name}` returns a 128-bit vector"));
+                };
+                let r = fx.lib_call(lib, &vec![Type::V128; arity], &[Type::V128], &values)[0];
+                store_v(fx, ret, r, rt);
+            }
+            return;
+        }
     }
     // `core::arch::wasm32`'s relaxed SIMD (`f32x4_relaxed_madd`, ...): each
     // intrinsic is one instruction of whole `v128`s, which the wasm backend
