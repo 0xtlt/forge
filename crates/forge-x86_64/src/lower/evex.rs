@@ -230,6 +230,8 @@ fn select(kind: K, base: &str) -> Option<Sel> {
             "vrcp14pd" => sel(&VRCP14PD, 64),
             "vrsqrt14ps" => sel(&VRSQRT14PS, 32),
             "vrsqrt14pd" => sel(&VRSQRT14PD, 64),
+            "vrndscaleps" => sel(&VRNDSCALEPS, 32),
+            "vrndscalepd" => sel(&VRNDSCALEPD, 64),
             _ => None,
         },
         K::EvexNarrow => {
@@ -492,7 +494,7 @@ impl<'a> Lower<'a> {
                     // Every lane: the plain instruction.
                     self.consume(args[1]);
                     self.consume(args[2]);
-                    self.emit(MInst::Evex { op: s.op, ll, rd, rn: a, rm: a, imm: 0 });
+                    self.emit(MInst::Evex { op: s.op, ll, rd, rn: a, rm: a, imm });
                     return Ok(());
                 }
                 let zero_src = self.const_words(args[1]).is_some_and(|w| w.iter().all(|&w| w == 0));
@@ -503,7 +505,8 @@ impl<'a> Lower<'a> {
                     (KMode::Merge, self.reg(args[1]))
                 };
                 let k = self.reg(args[2]);
-                self.emit(MInst::EvexK { op: s.op, ll, kw, mode, k, rd, src, rn: a, rm: a, imm: 0 });
+                // `vrndscale*` takes its immediate; the others have none.
+                self.emit(MInst::EvexK { op: s.op, ll, kw, mode, k, rd, src, rn: a, rm: a, imm });
             }
             K::EvexMaskLoad => {
                 let rd = self.vreg(self.f.first_result(inst));
@@ -759,6 +762,38 @@ mod tests {
             assert!(o.name == op.name && imm == 0, "`{sym}`: {} {imm}", o.name);
             assert!(ra != rb && rb != rc && ra != rc, "`{sym}`: three distinct operands");
         }
+    }
+
+    /// `vrndscale*` keeps its immediate (rounding and fraction bits) in its
+    /// merge-masked form and in the plain form a constant all-ones mask
+    /// gives.
+    #[test]
+    fn rndscale_keeps_its_immediate() {
+        let sig = [Type::V512, Type::V512, Type::I16];
+        let (f, decls) = one_call("__forge_x86_vrndscaleps_512_33", &sig, &[Type::V512]);
+        let c = lower_with(&f, &decls, features(X86Req::F)).unwrap();
+        let masked = |i: &MInst| matches!(i, MInst::EvexK { op, mode: KMode::Merge, imm: 33, .. } if op.name == "vrndscaleps");
+        assert!(c.insts.iter().any(masked), "{:?}", c.insts);
+
+        let mut decls = ModuleDecls::default();
+        let sig = Signature::new(&[Type::V256, Type::V256, Type::I8], &[Type::V256]);
+        let callee = decls.declare_func("__forge_x86_vrndscalepd_256_9", sig, forge_ir::Linkage::Import);
+        let mut f = Function::new("test", Signature::new(&[Type::V256, Type::V256], &[Type::V256]));
+        let mut ssa = forge_ir::builder::SsaState::default();
+        let mut b = forge_ir::builder::FunctionBuilder::new(&mut f, &mut ssa);
+        let entry = b.create_block();
+        let a = b.append_block_param(entry, Type::V256);
+        let src = b.append_block_param(entry, Type::V256);
+        b.switch_to_block(entry);
+        let k = b.iconst(Type::I8, 0x0f);
+        let call = b.call(callee, &[a, src, k], &[Type::V256]);
+        let r = b.func.first_result(call);
+        b.ret(&[r]);
+        b.seal_all_blocks();
+        let c = lower_with(&f, &decls, features(X86Req::F.with(X86Req::VL))).unwrap();
+        let plain = |i: &MInst| matches!(i, MInst::Evex { op, ll: VecLen::L256, imm: 9, .. } if op.name == "vrndscalepd");
+        assert!(c.insts.iter().any(plain), "{:?}", c.insts);
+        assert!(!c.insts.iter().any(|i| matches!(i, MInst::EvexK { .. })), "{:?}", c.insts);
     }
 
     #[test]

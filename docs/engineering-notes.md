@@ -2305,6 +2305,11 @@ clears never touching memory (`tests/run_x86_avx512_common.sh`). The
 14-bit estimates `vrcp14p{s,d}` and `vrsqrt14p{s,d}` are always the
 instruction, `FORGE_NO_V512=1` included: their results are the CPU's own
 (Zen 4's depend on every mantissa bit), so no model could match them.
+`_mm{,256,512}_roundscale_{ps,pd}` and their masked forms are one
+`vrndscalep{s,d}` (an exact model of it under `FORGE_NO_V512=1`), and the
+scalar `_mm_roundscale_{ss,sd}` that model always: `x` rounded to a
+multiple of `2^-M`, `M = imm[7:4]`, as `imm[2:0]` says, a NaN quieted with
+its payload kept (`tests/run_x86_avx512_rndscale.sh`).
 `FORGE_X86_EXPOSE=avx,avx2,fma,ext` masks the AVX-512 group again for one
 build (`avx,avx2,fma,avx512` masks the extensions instead).
 `FORGE_NO_V512=1` keeps it exposed but removes Forge's own `zmm` and `EVEX`

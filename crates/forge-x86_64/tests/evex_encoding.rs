@@ -705,6 +705,13 @@ fn reference_vectors() {
         [0x62, 0xF2, 0x75, 0x49, 0x64, 0xC2]
     );
     assert_eq!(enc_op(&evex::VPADDD, rr(L512, 16, 17, 18)), [0x62, 0xA1, 0x75, 0x40, 0xFE, 0xC2]);
+    // `vrndscalep{s,d}`: map 0F3A, no `vvvv`, the immediate last.
+    assert_eq!(enc_op(&evex::VRNDSCALEPS, EvexArgs { imm: 0x11, ..rr(L512, 0, 0, 1) }), [0x62, 0xF3, 0x7D, 0x48, 0x08, 0xC1, 0x11]);
+    assert_eq!(enc_op(&evex::VRNDSCALEPD, EvexArgs { imm: 0x11, ..rr(L512, 0, 0, 1) }), [0x62, 0xF3, 0xFD, 0x48, 0x09, 0xC1, 0x11]);
+    assert_eq!(
+        enc_op(&evex::VRNDSCALEPS, EvexArgs { mask: Mask::zero(1), imm: 4, ..rr(VecLen::L128, 3, 0, 17) }),
+        [0x62, 0xB3, 0x7D, 0x89, 0x08, 0xD9, 0x04]
+    );
 
     let k = |f: &dyn Fn(&mut Vec<u8>)| {
         let mut code = Vec::new();

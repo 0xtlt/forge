@@ -10246,6 +10246,8 @@ mod x86_avx512_tier_tests {
             ("avx512.vpermilvar.pd.512", X86Tier::Native),
             ("avx512.rcp14.ps.128", X86Tier::Native),
             ("avx512.rsqrt14.pd.512", X86Tier::Native),
+            ("avx512.mask.rndscale.ps.512", X86Tier::Native),
+            ("avx512.mask.rndscale.pd.128", X86Tier::Native),
             ("avx512.mask.cvtps2dq.512", X86Tier::Exact),
             ("avx512.mask.cvttpd2uqq.256", X86Tier::Exact),
             ("avx512.mask.cvtpd2ps", X86Tier::Exact),
@@ -10257,6 +10259,8 @@ mod x86_avx512_tier_tests {
             ("avx512.scatterdiv8.si", X86Tier::Exact),
             ("avx512.mask.vcvtph2ps.512", X86Tier::Exact),
             ("avx512.mask.vcvtps2ph.256", X86Tier::Exact),
+            ("avx512.mask.rndscale.ss", X86Tier::Exact),
+            ("avx512.mask.rndscale.sd", X86Tier::Exact),
             ("avx512.vpdpbusd.512", X86Tier::Exact),
             ("avx2.vpdpbusd.256", X86Tier::Exact),
             ("vgf2p8affineqb.512", X86Tier::Exact),
@@ -10265,6 +10269,7 @@ mod x86_avx512_tier_tests {
             ("avx512.sitofp.round.v8f16.v8i64", X86Tier::Fatal),
             ("avx512.mask.cvtss2sd.round", X86Tier::Fatal),
             ("avx512.rcp14.ss", X86Tier::Fatal),
+            ("avx512fp16.mask.rndscale.ph.512", X86Tier::Fatal),
         ] {
             assert_eq!(x86_avx512_tier(name), Some(tier), "{name}");
         }
@@ -10273,15 +10278,15 @@ mod x86_avx512_tier_tests {
         }
     }
 
-    const TIER1: usize = 168;
-    const TIER2: usize = 173;
-    const TIER3: usize = 420;
+    const TIER1: usize = 174;
+    const TIER2: usize = 175;
+    const TIER3: usize = 412;
     /// Names of the features that stay masked, the 8 AVX-VNNI forms that
     /// `avx512vnni.rs` declares (for AVX512-VNNI too) included.
     const MASKED: usize = 257;
     /// Names exposed with the extensions: GFNI (9), VAES (8) and AVX-VNNI (8).
     const EXT: usize = 25;
-    const FATAL: usize = 208;
+    const FATAL: usize = 200;
 
     /// The fixture matches the `core::arch` sources of the toolchain it
     /// names. Skipped when that toolchain or its `rust-src` is absent.

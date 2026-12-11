@@ -265,6 +265,9 @@ enum Form {
     CmpMask,
     /// `(a, src, mask) -> v`: a one-source op on each lane the mask selects.
     UnaryMask,
+    /// `vrndscalep{s,d}`: `(a, imm, src, mask[, sae]) -> v`, `a` rounded
+    /// as the constant `imm` says on each lane the mask selects.
+    RoundScale,
 }
 
 /// The registry base name and operand layout of a tier-1 `llvm.x86.avx512.`
@@ -311,6 +314,10 @@ fn tier1(rest: &str) -> Option<(String, Form, u32)> {
         "vpermilvar.ps" => ("vpermilvarps".to_string(), Form::Bin),
         "vpermilvar.pd" => ("vpermilvarpd".to_string(), Form::Bin),
         "rcp14.ps" | "rcp14.pd" | "rsqrt14.ps" | "rsqrt14.pd" => (format!("v{}", name.replace('.', "")), Form::UnaryMask),
+        // `sae` (`(a, imm, src, mask, sae)` at 512 bits) only suppresses
+        // exceptions.
+        "mask.rndscale.ps" => ("vrndscaleps".to_string(), Form::RoundScale),
+        "mask.rndscale.pd" => ("vrndscalepd".to_string(), Form::RoundScale),
         _ => {
             if let Some(rest) = name.strip_prefix("mask.compress.") {
                 let base = match rest {
@@ -403,6 +410,21 @@ pub(super) fn codegen_x86_avx512<'tcx>(
             write_vec(fx, ret, r);
             true
         }
+        Form::RoundScale => {
+            let Some(imm) = const_arg(fx, args, 1).and_then(|i| u8::try_from(i).ok()) else { return false };
+            if let Some(name) = e.pseudo(&base, bits, Some(imm)) {
+                let v = vty(bits);
+                let (x, src, m) = (op(fx, 0), op(fx, 2), op(fx, 3));
+                let (a, s) = (load_vec(fx, x, bits), load_vec(fx, src, bits));
+                let k = m.load_scalar(fx);
+                let kt = fx.bcx.ty(k);
+                let r = fx.lib_call(&name, &[v, v, kt], &[v], &[a, s, k])[0];
+                write_vec(fx, ret, r);
+            } else {
+                round_scale_packed(fx, imm, args, ret);
+            }
+            true
+        }
         Form::CmpMask => {
             let Some(pred) = const_arg(fx, args, 2).filter(|p| (0..32).contains(p)) else { return false };
             let BackendRepr::Scalar(s) = ret.layout().backend_repr else { return false };
@@ -467,7 +489,7 @@ fn native<'tcx>(
             let kt = fx.bcx.ty(k);
             fx.lib_call(name, &[v, out, kt], &[out], &[a, src, k])[0]
         }
-        Form::TernLog | Form::CmpMask => unreachable!(),
+        Form::TernLog | Form::CmpMask | Form::RoundScale => unreachable!(),
     };
     write_vec(fx, ret, r);
 }
@@ -853,7 +875,74 @@ fn emulate<'tcx>(
                 out.push(fx.bcx.iconst(ot, 0));
             }
         }
-        Form::TernLog | Form::CmpMask | Form::UnaryMask => unreachable!(),
+        Form::TernLog | Form::CmpMask | Form::UnaryMask | Form::RoundScale => unreachable!(),
+    }
+    finish(fx, ret, out);
+}
+
+/// `vrndscale{p,s}{s,d}` on one `f32` or `f64` lane `x` with the immediate
+/// `imm`, exactly: `x` rounded to a multiple of `2^-M`, `M` being
+/// `imm[7:4]`, as `2^-M * round(2^M * x)`, in the direction of `imm[1:0]`
+/// (to nearest even, down, up, toward zero), or of `MXCSR` when `imm[2]`
+/// is set (to nearest in Rust's floating-point environment). `imm[3]` only
+/// suppresses the precision exception. A rounded zero keeps the sign of
+/// `x`; a NaN comes back quieted, its payload kept; and `x` itself where
+/// it is a multiple of `2^-M` already: every float of magnitude `2^(p -
+/// M)` or more (`p` the stored mantissa bits) and the infinities, which
+/// is also where `2^M * x` could overflow.
+fn round_scale(fx: &mut FunctionCx<'_, '_, '_>, x: Value, imm: u8) -> Value {
+    let ft = fx.bcx.ty(x);
+    let (it, mant, bias, abs_mask) = if ft == Type::F32 {
+        (Type::I32, 23, 127, i64::from(i32::MAX))
+    } else {
+        (Type::I64, 52, 1023, i64::MAX)
+    };
+    let op = if imm & 4 != 0 {
+        UnaryOp::Nearest
+    } else {
+        [UnaryOp::Nearest, UnaryOp::Floor, UnaryOp::Ceil, UnaryOp::FTrunc][usize::from(imm & 3)]
+    };
+    let m = i64::from(imm >> 4);
+    // `2^e` as a float of type `ft`, for `|e| <= 52`.
+    let pow2 = |fx: &mut FunctionCx<'_, '_, '_>, e: i64| fx.bcx.fconst_bits(ft, ((bias + e) << mant) as u64);
+    let bits = fx.bitcast_to(x, it);
+    let abs = fx.bcx.band_imm(bits, abs_mask);
+    let whole = fx.bcx.icmp_imm(IntCC::Uge, abs, (bias + mant - m) << mant);
+    // Below `2^(p - M)` the products are exact: `2^M * x` is below `2^p`
+    // and the rounded integer times `2^-M` is a float again.
+    let r = if m == 0 {
+        fx.bcx.unary(op, ft, x)
+    } else {
+        let up = pow2(fx, m);
+        let y = fx.bcx.binary(BinaryOp::Fmul, x, up);
+        let y = fx.bcx.unary(op, ft, y);
+        let down = pow2(fx, -m);
+        fx.bcx.binary(BinaryOp::Fmul, y, down)
+    };
+    let r = fx.bcx.select(whole, x, r);
+    let nan = fx.bcx.icmp_imm(IntCC::Ugt, abs, (2 * bias + 1) << mant);
+    let quiet = fx.bcx.iconst(it, 1 << (mant - 1));
+    let q = fx.bcx.bor(bits, quiet);
+    let q = fx.bitcast_to(q, ft);
+    fx.bcx.select(nan, q, r)
+}
+
+/// The model of `vrndscalep{s,d}` `(a, imm, src, mask[, sae])` with the
+/// constant `imm`: lane `i` is [`round_scale`] of `a[i]` where bit `i` of
+/// the mask is set and `src[i]` elsewhere.
+fn round_scale_packed<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, imm: u8, args: &[Spanned<Operand<'tcx>>], ret: CPlace<'tcx>) {
+    let (x, src, m) = (codegen_operand(fx, &args[0].node), codegen_operand(fx, &args[2].node), codegen_operand(fx, &args[3].node));
+    let l = lanes(fx, x.layout().ty);
+    let (pa, ps) = (mem(fx, x), mem(fx, src));
+    let k = m.load_scalar(fx);
+    let k = ext(fx, k, Type::I64, false);
+    let mut out = Vec::new();
+    for i in 0..l.count {
+        let a = rd(fx, pa, l.ty, i);
+        let r = round_scale(fx, a, imm);
+        let s = rd(fx, ps, l.ty, i);
+        let b = mask_bit(fx, k, i);
+        out.push(fx.bcx.select(b, r, s));
     }
     finish(fx, ret, out);
 }
@@ -975,11 +1064,17 @@ fn gather_form(rest: &str) -> Option<bool> {
     }
 }
 
-/// Whether `llvm.x86.<rest>` is one of the conversions, gathers or scatters
-/// of [`codegen_x86_avx512_exact`].
+/// Whether `llvm.x86.<rest>` is `vrndscales{s,d}`
+/// (`avx512.mask.rndscale.{ss,sd}`).
+fn is_round_scale_scalar(rest: &str) -> bool {
+    matches!(rest, "avx512.mask.rndscale.ss" | "avx512.mask.rndscale.sd")
+}
+
+/// Whether `llvm.x86.<rest>` is one of the conversions, gathers, scatters
+/// or scalar roundings of [`codegen_x86_avx512_exact`].
 #[cfg(test)]
 pub(super) fn is_exact(rest: &str) -> bool {
-    cvt_form(rest).is_some() || gather_form(rest).is_some()
+    cvt_form(rest).is_some() || gather_form(rest).is_some() || is_round_scale_scalar(rest)
 }
 
 /// A rounding direction.
@@ -1103,8 +1198,8 @@ fn demote(fx: &mut FunctionCx<'_, '_, '_>, x: Value, rnd: Rnd) -> Value {
     round_toward(fx, r, greater, less, rnd)
 }
 
-/// The conversions, gathers and scatters of `llvm.x86.avx512.*` (tier 2),
-/// exactly:
+/// The conversions, gathers, scatters and scalar roundings of
+/// `llvm.x86.avx512.*` (tier 2), exactly:
 ///
 /// * conversions ([`cvt_form`]): lane `i` below the lane count of the
 ///   narrower side is the converted lane where bit `i` of the mask is set
@@ -1119,7 +1214,11 @@ fn demote(fx: &mut FunctionCx<'_, '_, '_>, x: Value, rnd: Rnd) -> Value {
 ///   in order behind a branch on its mask bit, so that a lane the mask
 ///   clears never touches memory (it cannot fault, as with the
 ///   instructions); a gather reads every input before its first load, and
-///   zeroes the lanes above the index count.
+///   zeroes the lanes above the index count;
+/// * `vrndscales{s,d}` `(a, b, src, mask, imm, sae)`: the low lane is
+///   [`round_scale`] of `b[0]` where bit 0 of the mask is set and
+///   `src[0]` elsewhere, the others `a`'s (`sae` only suppresses
+///   exceptions).
 ///
 /// Returns false, having emitted nothing, for another intrinsic.
 pub(super) fn codegen_x86_avx512_exact<'tcx>(
@@ -1131,6 +1230,27 @@ pub(super) fn codegen_x86_avx512_exact<'tcx>(
 ) -> bool {
     if let Some(scatter) = gather_form(rest) {
         codegen_gather_scatter(fx, scatter, args, ret);
+        return true;
+    }
+    if is_round_scale_scalar(rest) {
+        let Some(imm) = const_arg(fx, args, 4).and_then(|i| u8::try_from(i).ok()) else {
+            fx.tcx.dcx().span_fatal(span, format!("`llvm.x86.{rest}`: the immediate must be a constant byte"));
+        };
+        let ops: Vec<CValue<'tcx>> = args.iter().take(4).map(|a| codegen_operand(fx, &a.node)).collect();
+        let l = lanes(fx, ops[0].layout().ty);
+        let ft = l.ty;
+        let (pa, pb, ps) = (mem(fx, ops[0]), mem(fx, ops[1]), mem(fx, ops[2]));
+        let k = ops[3].load_scalar(fx);
+        let k = ext(fx, k, Type::I64, false);
+        let x = rd(fx, pb, ft, 0);
+        let r = round_scale(fx, x, imm);
+        let s = rd(fx, ps, ft, 0);
+        let b = mask_bit(fx, k, 0);
+        let mut out = vec![fx.bcx.select(b, r, s)];
+        for i in 1..l.count {
+            out.push(rd(fx, pa, ft, i));
+        }
+        finish(fx, ret, out);
         return true;
     }
     let Some(c) = cvt_form(rest) else { return false };
@@ -1684,6 +1804,9 @@ mod tests {
             ("mask.pmovus.wb.128", "vpmovuswb", Form::Narrow, 128),
             ("mask.cmp.ps.512", "vcmpps_mask", Form::CmpMask, 512),
             ("mask.cmp.pd.128", "vcmppd_mask", Form::CmpMask, 128),
+            ("mask.rndscale.ps.512", "vrndscaleps", Form::RoundScale, 512),
+            ("mask.rndscale.ps.128", "vrndscaleps", Form::RoundScale, 128),
+            ("mask.rndscale.pd.256", "vrndscalepd", Form::RoundScale, 256),
         ] {
             assert_eq!(tier1(rest), Some((base.to_string(), form, bits)), "`{rest}`");
         }
@@ -1696,6 +1819,8 @@ mod tests {
             "pshuf.b.256",
             "pternlog.d",
             "mask.compress.b.512",
+            "mask.rndscale.ss",
+            "mask.rndscale.sd",
         ] {
             assert_eq!(tier1(other), None, "`{other}` is not tier 1");
         }
