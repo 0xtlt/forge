@@ -1824,11 +1824,14 @@ block9: cold
     forge_ir::verify::verify_function(&f, Some(&m.decls)).unwrap();
     let eh = analyze(&f, &m.decls).unwrap().unwrap();
     let handler = Color::Catch(block(&f, 2));
-    let copy = f.successors(block(&f, 5))[0];
-    assert_eq!(eh.color[copy.index()], Some(Color::Cleanup));
-    let own = f.successors(block(&f, 3))[0];
-    assert_ne!(own, copy);
-    assert_eq!(eh.color[own.index()], Some(handler));
+    // block4 runs in the cleanup first (`Cleanup` orders before `Catch`):
+    // the cleanup keeps it, and the handler continues in a copy.
+    let in_cleanup = f.successors(block(&f, 5))[0];
+    assert_eq!(in_cleanup, block(&f, 4));
+    assert_eq!(eh.color[in_cleanup.index()], Some(Color::Cleanup));
+    let in_handler = f.successors(block(&f, 3))[0];
+    assert_ne!(in_handler, in_cleanup);
+    assert_eq!(eh.color[in_handler.index()], Some(handler));
     same_behavior(&m, "f", &f, &[0, 1, 2]);
     let (_, runs) = outline_alike(&m, "f", &[0, 1, 2]);
     assert_eq!(runs, ["0: side 0 -> Ok([i64:0])", "1: side 1, drop 99, side 2 -> Err(User(1))", "2: side 2 -> Ok([i64:2])"]);
@@ -1861,4 +1864,339 @@ block5(x: i64): cold
     );
     let e = colors(func(&m, "f"), &m.decls).unwrap_err();
     assert!(e.contains("cleanup code continues in the code of catch handler"), "{e}");
+}
+
+#[test]
+fn a_pad_left_with_the_original_reads_its_values() {
+    // The call of the code copied into the cleanup is a plain call in the
+    // copy, so its pad stays with the normal code. The pad reads a value of
+    // the block copied (`unwrap_failed(&e)` whose pad drops `e`): it keeps
+    // reading the original's, which dominates it.
+    let m = module(
+        "func @f(i64) export {
+block0(a: i64):
+  call @side(a)
+  invoke block1, unwind block4
+block1:
+  brif a, block2, block3
+block2: cold
+  k = iconst.i64 5
+  v = iadd a, k
+  call @drop(v)
+  invoke block6, unwind block7
+block3:
+  return
+block4: cold
+  e = landingpad
+  brif a, block2, block5(e)
+block5(x: i64): cold
+  call @_Unwind_Resume(x)
+  trap 1
+block6: cold
+  trap 1
+block7: cold
+  e2 = landingpad
+  call @side(v)
+  jump block5(e2)
+}",
+    );
+    let mut f = func(&m, "f").clone();
+    assert!(split_colors(&mut f, &m.decls).unwrap());
+    forge_ir::verify::verify_function(&f, Some(&m.decls)).unwrap();
+    assert_eq!(f.layout.len(), 10);
+    let eh = analyze(&f, &m.decls).unwrap().unwrap();
+    assert_ne!(f.successors(block(&f, 4))[0], block(&f, 2));
+    assert_eq!(eh.pad(block(&f, 7)).unwrap().invoker, block(&f, 2));
+    assert_eq!(tables(&f, &eh), (vec![(-1, Some(4)), (-1, Some(7))], vec![]));
+    same_behavior(&m, "f", &f, &[0, 1, -4, 94]);
+    let (_, runs) = outline_alike(&m, "f", &[0, 1, 94]);
+    assert_eq!(runs, ["0: side 0 -> Ok([])", "1: side 1, drop 6 -> Err(User(1))", "94: side 94, drop 99, side 99 -> Err(Unwind(7))"]);
+}
+
+#[test]
+fn a_pad_left_with_the_original_continues_in_a_copy_of_its_own() {
+    // The pad continues in the successor of the block copied, which reads a
+    // value of that block. The cleanup's copy of the successor reads the
+    // copy's value, which does not dominate the pad: the pad keeps the
+    // original successor, and the next round copies it for the pad, reading
+    // the original's value.
+    let m = module(
+        "func @f(i64) export {
+block0(a: i64):
+  call @side(a)
+  invoke block1, unwind block4
+block1:
+  brif a, block2, block3
+block2: cold
+  k = iconst.i64 5
+  v = iadd a, k
+  call @drop(v)
+  invoke block6, unwind block7
+block3:
+  return
+block4: cold
+  e = landingpad
+  brif a, block2, block5(e)
+block5(x: i64): cold
+  call @_Unwind_Resume(x)
+  trap 1
+block6: cold
+  call @cannot_unwind()
+  call @side(v)
+  trap 1
+block7: cold
+  e2 = landingpad
+  jump block6
+}",
+    );
+    let mut f = func(&m, "f").clone();
+    assert!(split_colors(&mut f, &m.decls).unwrap());
+    forge_ir::verify::verify_function(&f, Some(&m.decls)).unwrap();
+    assert_eq!(f.layout.len(), 11);
+    let eh = analyze(&f, &m.decls).unwrap().unwrap();
+    let copy = f.successors(block(&f, 4))[0];
+    let after_pad = f.successors(block(&f, 7))[0];
+    assert_ne!(after_pad, block(&f, 6));
+    assert_ne!(after_pad, f.successors(copy)[0]);
+    assert_eq!(eh.color[after_pad.index()], Some(Color::Cleanup));
+    same_behavior(&m, "f", &f, &[0, 1, -4, 94]);
+    let (_, runs) = outline_alike(&m, "f", &[0, 1, 94]);
+    assert_eq!(runs, ["0: side 0 -> Ok([])", "1: side 1, drop 6, side 6 -> Err(User(1))", "94: side 94, drop 99, side 99 -> Err(User(1))"]);
+}
+
+#[test]
+fn a_pad_left_with_the_original_may_continue_in_the_copy() {
+    // The pad of the block copied retries it: no other block copied
+    // dominates the block, so the pad continues in the cleanup's copy,
+    // with values of the original.
+    let m = module(
+        "func @f(i64) export {
+block0(a: i64):
+  call @side(a)
+  invoke block1, unwind block4
+block1:
+  brif a, block2(a), block3
+block2(n: i64): cold
+  k = iconst.i64 5
+  v = iadd n, k
+  call @drop(v)
+  invoke block6, unwind block7
+block3:
+  return
+block4: cold
+  e = landingpad
+  brif a, block2(a), block5(e)
+block5(x: i64): cold
+  call @_Unwind_Resume(x)
+  trap 1
+block6: cold
+  trap 1
+block7: cold
+  e2 = landingpad
+  call @side(v)
+  one = iconst.i64 1
+  n2 = iadd n, one
+  jump block2(n2)
+}",
+    );
+    let mut f = func(&m, "f").clone();
+    assert!(split_colors(&mut f, &m.decls).unwrap());
+    forge_ir::verify::verify_function(&f, Some(&m.decls)).unwrap();
+    assert_eq!(f.layout.len(), 10);
+    let copy = f.successors(block(&f, 4))[0];
+    assert_ne!(copy, block(&f, 2));
+    assert_eq!(f.successors(block(&f, 7))[0], copy);
+    same_behavior(&m, "f", &f, &[0, 1, -4, 2]);
+    let (_, runs) = outline_alike(&m, "f", &[0, 1, 94]);
+    assert_eq!(runs, ["0: side 0 -> Ok([])", "1: side 1, drop 6 -> Err(User(1))", "94: side 94, drop 99, side 99, drop 100 -> Err(User(1))"]);
+}
+
+#[test]
+fn catch_code_shared_with_a_cleanup_gets_its_copy_first() {
+    // The catch handler's code (block3) also runs in a cleanup, and both
+    // continue in normal code (block4) whose call unwinds to a cleanup.
+    // The handler gets its own copy of block3 before the cleanup's copy of
+    // block4 is made: that copy's call is a plain call, and a handler
+    // continuing there would skip the cleanup of block7.
+    let m = module(
+        "func @f(i64) -> i64 export {
+block0(a: i64):
+  call @side(a)
+  invoke block1, catch block2
+block1:
+  brif a, block4, block5
+block2: cold
+  e = landingpad
+  jump block3
+block3: cold
+  call @cannot_unwind()
+  jump block4
+block4: cold
+  k = iconst.i64 99
+  call @drop(k)
+  invoke block6, unwind block7
+block5:
+  k2 = iconst.i64 2
+  call @side(k2)
+  invoke block8, unwind block9
+block6: cold
+  trap 1
+block7: cold
+  e7 = landingpad
+  k7 = iconst.i64 77
+  call @side(k7)
+  jump block10(e7)
+block8:
+  return a
+block9: cold
+  e9 = landingpad
+  brif a, block3, block10(e9)
+block10(x: i64): cold
+  call @_Unwind_Resume(x)
+  trap 1
+}",
+    );
+    let c = colors(func(&m, "f"), &m.decls).unwrap();
+    use Color::*;
+    assert_eq!(c.of[block(func(&m, "f"), 3).index()].as_slice(), [Cleanup, Catch(block(func(&m, "f"), 2))]);
+    assert_eq!(c.of[block(func(&m, "f"), 4).index()].as_slice(), [Parent, Cleanup]);
+    let mut f = func(&m, "f").clone();
+    assert!(split_colors(&mut f, &m.decls).unwrap());
+    forge_ir::verify::verify_function(&f, Some(&m.decls)).unwrap();
+    let eh = analyze(&f, &m.decls).unwrap().unwrap();
+    let handler = f.successors(block(&f, 2))[0];
+    assert_ne!(handler, block(&f, 3));
+    assert_eq!(eh.color[handler.index()], Some(Catch(block(&f, 2))));
+    assert_eq!(f.successors(handler)[0], block(&f, 4));
+    assert_ne!(f.successors(block(&f, 3))[0], block(&f, 4));
+    same_behavior(&m, "f", &f, &[0, 1, 5]);
+    let (_, runs) = outline_alike(&m, "f", &[0, 1, 5]);
+    assert_eq!(
+        runs,
+        ["0: side 0, side 2 -> Ok([i64:0])", "1: side 1, drop 99, side 77 -> Err(Unwind(7))", "5: side 5, drop 99, side 77 -> Err(Unwind(7))"]
+    );
+}
+
+#[test]
+fn catch_code_inside_a_handler_shared_with_a_cleanup_gets_its_copy_first() {
+    // As above, for a catch handler (block4) inside another (block2): its
+    // code (block11) also runs in a cleanup inside the outer handler
+    // (block6), and both continue in the function's normal code (block5).
+    let m = module(
+        "func @f(i64) -> i64 export {
+block0(a: i64):
+  call @catch_fn(a, a)
+  invoke block1, catch block2
+block1:
+  brif a, block5, block8
+block2: cold
+  e = landingpad
+  call @side(a)
+  invoke block3, catch block4
+block3: cold
+  call @drop(a)
+  invoke block12, unwind block6
+block4: cold
+  e2 = landingpad
+  jump block11
+block5: cold
+  k = iconst.i64 98
+  b = iadd a, k
+  call @drop(b)
+  invoke block9, unwind block10
+block6: cold
+  e3 = landingpad
+  brif a, block11, block7(e3)
+block7(x: i64): cold
+  call @_Unwind_Resume(x)
+  trap 1
+block8:
+  return a
+block9: cold
+  trap 1
+block10: cold
+  e4 = landingpad
+  k3 = iconst.i64 77
+  call @side(k3)
+  jump block7(e4)
+block11: cold
+  call @cannot_unwind()
+  jump block5
+block12: cold
+  jump block8
+}",
+    );
+    let mut f = func(&m, "f").clone();
+    assert!(split_colors(&mut f, &m.decls).unwrap());
+    forge_ir::verify::verify_function(&f, Some(&m.decls)).unwrap();
+    let eh = analyze(&f, &m.decls).unwrap().unwrap();
+    let inner = f.successors(block(&f, 4))[0];
+    assert_ne!(inner, block(&f, 11));
+    assert_eq!(eh.color[inner.index()], Some(Color::Catch(block(&f, 4))));
+    assert_eq!(f.successors(inner)[0], block(&f, 5));
+    same_behavior(&m, "f", &f, &[0, 1, 2, 7, 99]);
+    let (_, runs) = outline_alike(&m, "f", &[0, 1, 2, 7, 99]);
+    assert_eq!(
+        runs,
+        [
+            "0: catch_fn 0 0, side 0, drop 0 -> Ok([i64:0])",
+            "1: catch_fn 1 1, side 1, drop 99, side 77 -> Err(Unwind(7))",
+            "2: catch_fn 2 2, side 2, drop 2 -> Ok([i64:2])",
+            "7: catch_fn 7 7, drop 105 -> Err(User(1))",
+            "99: catch_fn 99 99, side 99, drop 99, drop 197 -> Err(User(1))",
+        ]
+    );
+}
+
+#[test]
+fn nested_diamonds_are_copied_into_a_cleanup_once() {
+    // Normal code that a cleanup reaches: a chain of diamonds whose left
+    // arms invoke a call. Each block is copied once, not once per path,
+    // and the pads of the calls stay with the originals.
+    let depth = 12;
+    let mut ir = String::from(
+        "func @f(i64) export {
+block0(a: i64):
+  call @side(a)
+  invoke block1, unwind block2
+block1:
+  brif a, block4, block3
+block2: cold
+  e = landingpad
+  brif a, block4, block5(e)
+block3:
+  return
+block5(x: i64): cold
+  call @_Unwind_Resume(x)
+  trap 1
+",
+    );
+    // Diamond `d` (from `block4`): head, left (with its pad), right, and
+    // the head of the next.
+    let mut head = 4;
+    for d in 0..depth {
+        let (l, r, j, pad) = (6 + 3 * d, 7 + 3 * d, 8 + 3 * d, 1000 + d);
+        ir += &format!(
+            "block{head}: cold
+  brif a, block{l}, block{r}
+block{l}: cold
+  call @drop(a)
+  invoke block{j}, unwind block{pad}
+block{pad}: cold
+  e{pad} = landingpad
+  jump block5(e{pad})
+block{r}: cold
+  jump block{j}
+"
+        );
+        head = j;
+    }
+    ir += &format!("block{head}: cold\n  trap 1\n}}");
+    let m = module(&ir);
+    let mut f = func(&m, "f").clone();
+    let before = f.layout.len();
+    assert!(split_colors(&mut f, &m.decls).unwrap());
+    forge_ir::verify::verify_function(&f, Some(&m.decls)).unwrap();
+    assert_eq!(f.layout.len(), before + 3 * depth + 1);
+    same_behavior(&m, "f", &f, &[0, 1, 2]);
 }

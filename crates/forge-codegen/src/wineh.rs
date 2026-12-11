@@ -31,6 +31,7 @@
 //!   cleanup code become functions of their own, which share the parent's
 //!   frame; see the [`outline`](mod@outline) module.
 
+use forge_ir::analysis::{Cfg, DomTree};
 use forge_ir::{Block, BlockCall, Function, Inst, InstData, ModuleDecls, Value};
 
 pub mod outline;
@@ -421,7 +422,8 @@ pub fn colors(f: &Function, decls: &ModuleDecls) -> Result<Colors, String> {
 /// unwind to (each pad keeps a single unwind edge). In copies made for
 /// cleanup code, invokes other than resumes are plain calls, as
 /// [`outline()`] makes those of [`Colors::dropped`]: their pads stay with
-/// the code copied. Returns whether `f` changed.
+/// the code copied, and so does the code those pads reach. Returns whether
+/// `f` changed.
 pub fn split_colors(f: &mut Function, decls: &ModuleDecls) -> Result<bool, String> {
     let mut changed = false;
     // Each round clones the code shared with one color, then colors again:
@@ -446,7 +448,11 @@ pub fn split_colors(f: &mut Function, decls: &ModuleDecls) -> Result<bool, Strin
             .map(|(pad, c)| (pad, if let Some(c @ Color::Catch(_)) = c { c } else { Color::Parent }))
             .collect();
         let mut extra: Vec<Color> = shared.iter().flat_map(|b| c.of[b.index()][1..].iter().copied()).collect();
-        extra.sort_unstable();
+        // The cleanup round last: its copies turn invokes into plain calls,
+        // and code whose first color is the cleanup's continues in them. A
+        // catch funclet that shares such code gets its own copy first, or it
+        // would continue in the cleanup's copy and lose its unwind edges.
+        extra.sort_unstable_by_key(|&c| (c == Color::Cleanup, c));
         extra.dedup();
         for color in extra.into_iter().take(1) {
             // The blocks to copy for `color`.
@@ -468,6 +474,27 @@ pub fn split_colors(f: &mut Function, decls: &ModuleDecls) -> Result<bool, Strin
                 }
                 set.push(b);
                 stack.extend(f.successors(b));
+            }
+            // The pads of the invokes that become plain calls stay with the
+            // originals, and so does the code they reach before the copied
+            // code: it runs after an original and keeps reading its values.
+            // It continues in a copy only where no other copied block
+            // dominates the block it enters, so no value of the copies is
+            // live there. Elsewhere it keeps the original, which the next
+            // round copies with the values of the originals.
+            let mut after: rustc_hash::FxHashSet<Block> = rustc_hash::FxHashSet::default();
+            let mut entries: rustc_hash::FxHashSet<Block> = rustc_hash::FxHashSet::default();
+            if color == Color::Cleanup {
+                let mut stack: Vec<Block> = set.iter().filter_map(|&b| invoke(f, b).filter(|i| !kept(i)).map(|i| i.2)).collect();
+                while let Some(b) = stack.pop() {
+                    if !seen.contains(&b) && after.insert(b) {
+                        stack.extend(f.successors(b));
+                    }
+                }
+                if !after.is_empty() {
+                    let dt = DomTree::compute(f, &Cfg::compute(f));
+                    entries = set.iter().copied().filter(|&s| !set.iter().any(|&d| d != s && dt.dominates(d, s))).collect();
+                }
             }
             let (bmap, vmap) = clone_blocks(f, &set);
             if color == Color::Cleanup {
@@ -494,15 +521,21 @@ pub fn split_colors(f: &mut Function, decls: &ModuleDecls) -> Result<bool, Strin
             let users: Vec<Block> = f.layout.iter().copied().filter(|&b| b.index() < c.of.len() && stays(b)).collect();
             for b in users {
                 let own = c.of[b.index()].first().copied();
+                let after = after.contains(&b);
                 let insts = f.block_insts(b).to_vec();
                 for i in insts {
-                    f.map_args(i, |v| vmap.get(&v).copied().unwrap_or(v));
+                    if !after {
+                        f.map_args(i, |v| vmap.get(&v).copied().unwrap_or(v));
+                    }
                     if f.inst(i).is_terminator() {
                         f.for_each_dest_mut(i, |bc| {
                             // A block included only because its catch funclet returns to
                             // `color` keeps edges to blocks that belong to its own color
                             // (e.g., shared dead-end code ending in a `trap`).
                             if own != Some(color) && own.is_some_and(|o| c.of.get(bc.block.index()).is_some_and(|cs| cs.contains(&o))) {
+                                return;
+                            }
+                            if after && !entries.contains(&bc.block) {
                                 return;
                             }
                             if let Some(&to) = bmap.get(&bc.block) {
