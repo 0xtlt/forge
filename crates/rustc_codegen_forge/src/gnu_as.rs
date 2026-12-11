@@ -7,7 +7,8 @@
 //!   `C:\msys64\mingw64\bin\as.exe`.
 //! * Dialect ([`dialect`]): LLVM names a section's COMDAT in its
 //!   `.section` directive (`.section .text$f,"xr",discard,f`), GNU as takes
-//!   `.linkonce discard` after the directive instead.
+//!   `.linkonce discard` after the directive instead; GNU as has no
+//!   `.pushsection` for PE-COFF, and no `@IMGREL` on local labels.
 //! * Unwind tables ([`associate_unwind_sections`]): GNU as gives the
 //!   `.pdata$f` and `.xdata$f` of a `.text$f` COMDAT COMDATs of their own
 //!   without a symbol, which link.exe refuses (LNK1143) and lld-link drops.
@@ -97,26 +98,85 @@ pub(crate) fn command(path: &Path) -> Command {
 /// The selections that GNU as's `.linkonce` takes.
 const LINKONCE: [&str; 4] = ["discard", "one_only", "same_size", "same_contents"];
 
-/// `text` with LLVM's COMDAT sections in GNU as's spelling:
-/// `.section <name>,"<flags>",<selection>,<symbol>` is `.section
-/// <name>,"<flags>"` and `.linkonce <selection>`. GNU as makes the first
-/// symbol the section defines its COMDAT symbol, which is `<symbol>` in what
-/// Forge writes. A selection `.linkonce` has no word for (`associative`,
-/// `largest`, `newest`) stays as it is, and GNU as refuses it.
+/// `text` in the spelling GNU as for PE-COFF takes, where LLVM's differs:
+///
+/// * COMDAT sections: `.section <name>,"<flags>",<selection>,<symbol>` is
+///   `.section <name>,"<flags>"` and `.linkonce <selection>`. GNU as makes
+///   the first symbol the section defines its COMDAT symbol, which is
+///   `<symbol>` in what Forge writes. A selection `.linkonce` has no word for
+///   (`associative`, `largest`, `newest`) stays as it is, and GNU as refuses
+///   it.
+/// * `.pushsection` / `.popsection`, which GNU as only has for ELF (std's
+///   `panic_unwind` on MSVC writes its throw info so): `.section` into the
+///   pushed section, then `.section` back into the one it left (`.text` at
+///   the start; `.text`, `.data`, `.bss` and `.section` change it).
+/// * `.long <e>@IMGREL` (32-bit image-relative, std's `panic_unwind`): GNU
+///   as takes `@IMGREL` on symbols but not on local labels (`3f@IMGREL`);
+///   `.rva <e>` is the same relocation (`IMAGE_REL_AMD64_ADDR32NB`) for both.
+///
+/// What it cannot say stays as it is, and GNU as refuses it.
 pub(crate) fn dialect(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
+    // A directive that enters the section GNU as assembles into, and those
+    // `.pushsection` left.
+    let mut current = String::from(".text");
+    let mut saved: Vec<String> = Vec::new();
     for line in text.split_inclusive('\n') {
         let body = line.strip_suffix('\n').unwrap_or(line);
         let body = body.strip_suffix('\r').unwrap_or(body);
-        match linkonce(body) {
-            Some((indent, section, selection)) => {
-                let eol = &line[body.len()..];
-                out.push_str(&format!("{indent}.section {section}\n{indent}.linkonce {selection}{eol}"));
+        let eol = &line[body.len()..];
+        let rest = body.trim_start();
+        let indent = &body[..body.len() - rest.len()];
+        let (word, args) = rest.split_once([' ', '\t']).map_or((rest, ""), |(w, a)| (w, a.trim()));
+        match word {
+            ".section" if !args.is_empty() => current = section(&mut out, line, args, eol),
+            ".pushsection" if !args.is_empty() => {
+                let entered = section(&mut out, &format!("{indent}.section {args}{eol}"), args, eol);
+                saved.push(std::mem::replace(&mut current, entered));
             }
-            None => out.push_str(line),
+            ".popsection" if args.is_empty() && !saved.is_empty() => {
+                current = saved.pop().unwrap_or_default();
+                out.push_str(&format!("{indent}{current}{eol}"));
+            }
+            ".text" | ".data" | ".bss" if args.is_empty() => {
+                current = word.to_owned();
+                out.push_str(line);
+            }
+            ".long" => match image_relative(args) {
+                Some(values) => out.push_str(&format!("{indent}.rva {}{eol}", values.join(", "))),
+                None => out.push_str(line),
+            },
+            _ => out.push_str(line),
         }
     }
     out
+}
+
+/// Writes `.section <args>` (`line`) to `out`, a COMDAT one in GNU as's
+/// spelling, and returns the directive that enters that section again.
+fn section(out: &mut String, line: &str, args: &str, eol: &str) -> String {
+    let body = line.strip_suffix(eol).unwrap_or(line);
+    match linkonce(body) {
+        Some((indent, section, selection)) => {
+            out.push_str(&format!("{indent}.section {section}\n{indent}.linkonce {selection}{eol}"));
+            format!(".section {section}")
+        }
+        None => {
+            out.push_str(line);
+            format!(".section {args}")
+        }
+    }
+}
+
+/// The expressions of `.long <e>@IMGREL, ...` when each value is one.
+fn image_relative(args: &str) -> Option<Vec<&str>> {
+    args.split(',')
+        .map(|v| {
+            let v = v.trim();
+            let e = v.get(..v.len().checked_sub(7)?).filter(|_| v[v.len() - 7..].eq_ignore_ascii_case("@IMGREL"))?;
+            (!e.is_empty() && !e.contains([' ', '\t', '"', '#', ';', '@'])).then_some(e)
+        })
+        .collect()
 }
 
 /// `(indent, <name>,"<flags>", selection)` of an LLVM COMDAT `.section`
@@ -302,6 +362,64 @@ mod tests {
         ] {
             assert_eq!(dialect(same), same);
         }
+    }
+
+    #[test]
+    fn section_stack_and_image_relative_values() {
+        // `.popsection` enters again the section `.pushsection` left, a COMDAT one by name.
+        assert_eq!(
+            dialect("\t.section .text$f,\"xr\",discard,f\nlea r10, [rip + 2f]\n.pushsection .rdata,\"dr\"\n2:\n.long 3f@IMGREL\n3:\n.popsection\n\tret\n"),
+            "\t.section .text$f,\"xr\"\n\t.linkonce discard\nlea r10, [rip + 2f]\n.section .rdata,\"dr\"\n2:\n.rva 3f\n3:\n.section .text$f,\"xr\"\n\tret\n"
+        );
+        // Nested; `.text` at the start, `.data` and a plain `.section` change it.
+        assert_eq!(
+            dialect(".pushsection .rdata,\"dr\"\n.pushsection .data$x,\"dw\",discard,x\n.popsection\n.popsection\n.data\n.pushsection .bss\n.popsection\n"),
+            ".section .rdata,\"dr\"\n.section .data$x,\"dw\"\n.linkonce discard\n.section .rdata,\"dr\"\n.text\n.data\n.section .bss\n.data\n"
+        );
+        assert_eq!(dialect(".section .y,\"dr\"\n.pushsection .z\n.popsection\r\n"), ".section .y,\"dr\"\n.section .z\n.section .y,\"dr\"\r\n");
+        assert_eq!(dialect("  .long f@IMGREL, 4f@imgrel\n"), "  .rva f, 4f\n");
+        // What it cannot say stays, and GNU as refuses it.
+        for same in [".popsection\n", ".long f@IMGREL+4\n", ".long f@IMGREL, 0\n", ".long @IMGREL\n", ".long 5\n", ".quad f@IMGREL\n"] {
+            assert_eq!(dialect(same), same);
+        }
+    }
+
+    /// std's `panic_unwind` on MSVC: its throw info in `.rdata` from inside a
+    /// COMDAT helper, with image-relative values against symbols and local labels.
+    #[test]
+    fn panic_unwind_throw_info_assembles_with_gnu_as() {
+        use object::{Object as _, ObjectSection as _, ObjectSymbol as _, RelocationFlags, RelocationTarget};
+        let Some(gas) = installed() else {
+            eprintln!("skipping: no GNU as for PE-COFF (FORGE_AS, x86_64-w64-mingw32-as)");
+            return;
+        };
+        let text = "\t.section .text$h,\"xr\",discard,h\n\t.globl h\nh:\n\t.intel_syntax noprefix\nlea r10, [rip + 2f]\n\
+                    .pushsection .rdata,\"dr\"\n.p2align 2\n2:\n.long 0\n.long cleanup@IMGREL\n.long 3f@IMGREL\n3:\n.long 1\n.popsection\n\
+                    \tmov rax, r10\n\tret\n";
+        let dir = std::env::temp_dir().join(format!("forge-gnu-as-throw-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (src, obj) = (dir.join("t.s"), dir.join("t.o"));
+        std::fs::write(&src, dialect(text)).unwrap();
+        let out = command(gas).arg("-o").arg(&obj).arg(&src).output().unwrap();
+        let bytes = std::fs::read(&obj);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        let bytes = bytes.unwrap();
+        let file = object::File::parse(&*bytes).unwrap();
+        let rdata = file.section_by_name(".rdata").unwrap();
+        let mut relocs = Vec::new();
+        for (offset, r) in rdata.relocations() {
+            let RelocationFlags::Coff { typ } = r.flags() else { panic!() };
+            let RelocationTarget::Symbol(i) = r.target() else { panic!() };
+            relocs.push((offset, typ, file.symbol_by_index(i).unwrap().name().unwrap().to_string()));
+        }
+        // `IMAGE_REL_AMD64_ADDR32NB`, as LLVM's `@IMGREL`: the symbol, and `3f` against `.rdata` (+12 in place).
+        let nb = object::pe::IMAGE_REL_AMD64_ADDR32NB;
+        assert_eq!(relocs, [(4, nb, "cleanup".to_string()), (8, nb, ".rdata".to_string())]);
+        assert_eq!(rdata.data().unwrap()[8..12], 12u32.to_le_bytes());
+        // The code after `.popsection` is back in the COMDAT function (zeros pad it to 16 bytes).
+        let h = file.section_by_name(".text$h").unwrap().data().unwrap().to_vec();
+        assert_eq!(h.iter().rposition(|&b| b != 0).map(|i| h[i]), Some(0xC3), "{h:02x?}");
     }
 
     /// A COFF object in GNU as's shape: `.text$f` (COMDAT, any), `.xdata$f`
