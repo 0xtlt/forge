@@ -542,6 +542,10 @@ evex_ops! {
     VMAXPD = "vmaxpd", Of, P66, W1, 0x5F, RVM, Full, F, ANY, MZ, BC;
     VSQRTPS = "vsqrtps", Of, NP, W0, 0x51, RM, Full, F, ANY, MZ, BC;
     VSQRTPD = "vsqrtpd", Of, P66, W1, 0x51, RM, Full, F, ANY, MZ, BC;
+    VRCP14PS = "vrcp14ps", Of38, P66, W0, 0x4C, RM, Full, F, ANY, MZ, BC;
+    VRCP14PD = "vrcp14pd", Of38, P66, W1, 0x4C, RM, Full, F, ANY, MZ, BC;
+    VRSQRT14PS = "vrsqrt14ps", Of38, P66, W0, 0x4E, RM, Full, F, ANY, MZ, BC;
+    VRSQRT14PD = "vrsqrt14pd", Of38, P66, W1, 0x4E, RM, Full, F, ANY, MZ, BC;
 
     // ---- conversions between integer and float lanes
     VCVTDQ2PS = "vcvtdq2ps", Of, NP, W0, 0x5B, RM, Full, F, ANY, MZ, BC;
@@ -613,6 +617,8 @@ evex_ops! {
     VPSHUFD = "vpshufd", Of, P66, W0, 0x70, RMI, Full, F, ANY, MZ, BC;
     VPSHUFHW = "vpshufhw", Of, PF3, W0, 0x70, RMI, FullMem, Bw, ANY, MZ, NB;
     VPSHUFLW = "vpshuflw", Of, PF2, W0, 0x70, RMI, FullMem, Bw, ANY, MZ, NB;
+    VPERMILPS_V = "vpermilps", Of38, P66, W0, 0x0C, RVM, Full, F, ANY, MZ, BC;
+    VPERMILPD_V = "vpermilpd", Of38, P66, W1, 0x0D, RVM, Full, F, ANY, MZ, BC;
     VSHUFPS = "vshufps", Of, NP, W0, 0xC6, RVMI, Full, F, ANY, MZ, BC;
     VSHUFPD = "vshufpd", Of, P66, W1, 0xC6, RVMI, Full, F, ANY, MZ, BC;
     VPALIGNR = "vpalignr", Of3a, P66, W0, 0x0F, RVMI, FullMem, Bw, ANY, MZ, NB;

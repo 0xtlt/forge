@@ -3,8 +3,8 @@
 // arithmetic, compares, reductions, more live vectors than registers, and
 // `__m512` across a C ABI boundary (SysV `zmm0..zmm7` plus the stack).
 //
-// Every function enables AVX-512 itself: CPUID stays masked under Forge,
-// so the program never asks. `run_x86_avx512_p1.sh` runs it only on a host
+// Every function enables AVX-512 itself, so the program never asks the
+// CPU. `run_x86_avx512_p1.sh` runs it only on a host
 // with AVX-512 and compares LLVM, Forge and Forge with `FORGE_NO_V512=1`.
 // The `avx512p1_*` symbols are what the script disassembles.
 

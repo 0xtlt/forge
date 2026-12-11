@@ -146,6 +146,10 @@ pub enum X86IntrinsicKind {
     /// integer mask: `(a, src, mask) -> v128|v256`, the lanes the mask
     /// clears keep `src`'s.
     EvexNarrow,
+    /// AVX-512 one-source lane-wise op under an integer mask (`vrcp14*`,
+    /// `vrsqrt14*`): `(a, src, mask) -> v`, lane `i` is the op on `a[i]`
+    /// where bit `i` of `mask` is set and `src[i]` elsewhere.
+    EvexUnaryMask,
     /// AVX-512 masked load (`vmovdqu{8,16,32,64}` with `{k}`):
     /// `(ptr, mask, src) -> v`. The processor suppresses faults on the lanes
     /// the mask clears and never reads them; they keep `src`'s.
@@ -700,6 +704,16 @@ pub const X86_INTRINSICS: &[X86IntrinsicSpec] = &[
     evex("vpsravw_128", X86IntrinsicKind::EvexBinary, X86ImmKind::None, X86Req::BW.with(X86Req::VL)),
     evex("vpsravw_256", X86IntrinsicKind::EvexBinary, X86ImmKind::None, X86Req::BW.with(X86Req::VL)),
     evex("vpsravw_512", X86IntrinsicKind::EvexBinary, X86ImmKind::None, X86Req::BW),
+    // `vmaxp*`/`vminp*`: lane `i` is `a[i] > b[i] ? a[i] : b[i]` (`<` for
+    // min), so `b`'s where either is a NaN or both are zeros. Not commutative.
+    evex("vmaxps_512", X86IntrinsicKind::EvexBinary, X86ImmKind::None, X86Req::F),
+    evex("vmaxpd_512", X86IntrinsicKind::EvexBinary, X86ImmKind::None, X86Req::F),
+    evex("vminps_512", X86IntrinsicKind::EvexBinary, X86ImmKind::None, X86Req::F),
+    evex("vminpd_512", X86IntrinsicKind::EvexBinary, X86ImmKind::None, X86Req::F),
+    // `vpermilps`/`vpermilpd` with a variable control `(a, control)`, inside
+    // each 128-bit lane.
+    evex("vpermilvarps_512", X86IntrinsicKind::EvexBinary, X86ImmKind::None, X86Req::F),
+    evex("vpermilvarpd_512", X86IntrinsicKind::EvexBinary, X86ImmKind::None, X86Req::F),
 
     // AVX-512 two-operand ops with an immediate byte: (v, v) -> v.
     evex("vshufi32x4_512", X86IntrinsicKind::EvexBinaryImm, X86ImmKind::U8, X86Req::F),
@@ -850,6 +864,20 @@ pub const X86_INTRINSICS: &[X86IntrinsicSpec] = &[
     evex("vexpandpd_128", X86IntrinsicKind::EvexExpand, X86ImmKind::None, X86Req::F.with(X86Req::VL)),
     evex("vexpandpd_256", X86IntrinsicKind::EvexExpand, X86ImmKind::None, X86Req::F.with(X86Req::VL)),
     evex("vexpandpd_512", X86IntrinsicKind::EvexExpand, X86ImmKind::None, X86Req::F),
+
+    // AVX-512 14-bit reciprocal and reciprocal square root estimates under an integer mask: (a, src, mask) -> v.
+    evex("vrcp14ps_128", X86IntrinsicKind::EvexUnaryMask, X86ImmKind::None, X86Req::F.with(X86Req::VL)),
+    evex("vrcp14ps_256", X86IntrinsicKind::EvexUnaryMask, X86ImmKind::None, X86Req::F.with(X86Req::VL)),
+    evex("vrcp14ps_512", X86IntrinsicKind::EvexUnaryMask, X86ImmKind::None, X86Req::F),
+    evex("vrcp14pd_128", X86IntrinsicKind::EvexUnaryMask, X86ImmKind::None, X86Req::F.with(X86Req::VL)),
+    evex("vrcp14pd_256", X86IntrinsicKind::EvexUnaryMask, X86ImmKind::None, X86Req::F.with(X86Req::VL)),
+    evex("vrcp14pd_512", X86IntrinsicKind::EvexUnaryMask, X86ImmKind::None, X86Req::F),
+    evex("vrsqrt14ps_128", X86IntrinsicKind::EvexUnaryMask, X86ImmKind::None, X86Req::F.with(X86Req::VL)),
+    evex("vrsqrt14ps_256", X86IntrinsicKind::EvexUnaryMask, X86ImmKind::None, X86Req::F.with(X86Req::VL)),
+    evex("vrsqrt14ps_512", X86IntrinsicKind::EvexUnaryMask, X86ImmKind::None, X86Req::F),
+    evex("vrsqrt14pd_128", X86IntrinsicKind::EvexUnaryMask, X86ImmKind::None, X86Req::F.with(X86Req::VL)),
+    evex("vrsqrt14pd_256", X86IntrinsicKind::EvexUnaryMask, X86ImmKind::None, X86Req::F.with(X86Req::VL)),
+    evex("vrsqrt14pd_512", X86IntrinsicKind::EvexUnaryMask, X86ImmKind::None, X86Req::F),
 
     // AVX-512 narrowing moves (truncating, signed and unsigned saturating) under an integer mask: (a, src, mask) -> v128|v256.
     evex("vpmovqb_128", X86IntrinsicKind::EvexNarrow, X86ImmKind::None, X86Req::F.with(X86Req::VL)),
@@ -1010,6 +1038,7 @@ mod tests {
             X86IntrinsicKind::EvexCompress,
             X86IntrinsicKind::EvexExpand,
             X86IntrinsicKind::EvexNarrow,
+            X86IntrinsicKind::EvexUnaryMask,
             X86IntrinsicKind::EvexMaskLoad,
             X86IntrinsicKind::EvexMaskStore,
         ];

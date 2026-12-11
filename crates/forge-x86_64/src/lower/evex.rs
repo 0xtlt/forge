@@ -117,6 +117,13 @@ fn select(kind: K, base: &str) -> Option<Sel> {
             "vprolvq" => sel(&VPROLVQ, 64),
             "vprorvd" => sel(&VPRORVD, 32),
             "vprorvq" => sel(&VPRORVQ, 64),
+            "vmaxps" => sel(&VMAXPS, 32),
+            "vmaxpd" => sel(&VMAXPD, 64),
+            "vminps" => sel(&VMINPS, 32),
+            "vminpd" => sel(&VMINPD, 64),
+            // `(a, control)`: the instruction takes `a` in `vvvv`.
+            "vpermilvarps" => sel(&VPERMILPS_V, 32),
+            "vpermilvarpd" => sel(&VPERMILPD_V, 64),
             // `(a, idx)`, LLVM's order; the instruction takes `idx` in `vvvv`.
             "vpermvard" => swapped(&VPERMD, 32),
             "vpermvarq" => swapped(&VPERMQ, 64),
@@ -216,6 +223,13 @@ fn select(kind: K, base: &str) -> Option<Sel> {
             "vpexpandq" => sel(&VPEXPANDQ, 64),
             "vexpandps" => sel(&VEXPANDPS, 32),
             "vexpandpd" => sel(&VEXPANDPD, 64),
+            _ => None,
+        },
+        K::EvexUnaryMask => match base {
+            "vrcp14ps" => sel(&VRCP14PS, 32),
+            "vrcp14pd" => sel(&VRCP14PD, 64),
+            "vrsqrt14ps" => sel(&VRSQRT14PS, 32),
+            "vrsqrt14pd" => sel(&VRSQRT14PD, 64),
             _ => None,
         },
         K::EvexNarrow => {
@@ -409,7 +423,7 @@ impl<'a> Lower<'a> {
                 K::EvexShiftCount => params[..] == [vty, Type::V128] && rets[..] == [vty],
                 K::EvexCmpMask => params[..] == [vty, vty] && rets.len() == 1 && is_mask(rets[0]),
                 K::EvexBlendMask => params.len() == 3 && is_mask(params[0]) && params[1..] == [vty, vty] && rets[..] == [vty],
-                K::EvexCompress | K::EvexExpand => {
+                K::EvexCompress | K::EvexExpand | K::EvexUnaryMask => {
                     params.len() == 3 && params[..2] == [vty, vty] && is_mask(params[2]) && rets[..] == [vty]
                 }
                 K::EvexNarrow => {
@@ -469,11 +483,12 @@ impl<'a> Lower<'a> {
                 let (a, b) = (self.reg(args[1]), self.reg(args[2]));
                 self.emit(MInst::EvexK { op: s.op, ll, kw, mode: KMode::Blend, k, rd, src: a, rn: a, rm: b, imm: 0 });
             }
-            K::EvexCompress | K::EvexExpand | K::EvexNarrow => {
+            K::EvexCompress | K::EvexExpand | K::EvexNarrow | K::EvexUnaryMask => {
                 let rd = self.vreg(self.f.first_result(inst));
                 let a = self.reg(args[0]);
                 let all = if lanes >= 64 { u64::MAX } else { (1u64 << lanes) - 1 };
-                if spec.kind == K::EvexNarrow && self.iconst(args[2]).is_some_and(|m| m & all == all) {
+                let lane_wise = matches!(spec.kind, K::EvexNarrow | K::EvexUnaryMask);
+                if lane_wise && self.iconst(args[2]).is_some_and(|m| m & all == all) {
                     // Every lane: the plain instruction.
                     self.consume(args[1]);
                     self.consume(args[2]);
@@ -540,7 +555,7 @@ mod tests {
             K::EvexTernary | K::EvexTernaryImm | K::EvexMadd52 => (vec![v, v, v], vec![v]),
             K::EvexCmpMask => (vec![v, v], vec![m]),
             K::EvexBlendMask => (vec![m, v, v], vec![v]),
-            K::EvexCompress | K::EvexExpand => (vec![v, v, m], vec![v]),
+            K::EvexCompress | K::EvexExpand | K::EvexUnaryMask => (vec![v, v, m], vec![v]),
             K::EvexNarrow => {
                 let out = vec_type((lanes * narrow_out_bits(base)).max(128));
                 (vec![v, out, m], vec![out])
