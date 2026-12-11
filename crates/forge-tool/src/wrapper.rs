@@ -1541,15 +1541,16 @@ fn untagged_target(out: &Path, cwd: &Path, manifest: &Path) -> Option<PathBuf> {
         return None;
     }
     // Both Cargo layouts put rustc outputs in profile/deps or under
-    // profile/build. Identify the profile with Cargo's own bookkeeping.
+    // profile/build. Identify the profile with Cargo's own bookkeeping:
+    // split build-dirs only place `.cargo-build-lock` in the build profile.
     let profile = out.ancestors().take(6).find_map(|dir| {
         let name = dir.file_name()?;
         if name != "build" && name != "deps" {
             return None;
         }
         let profile = dir.parent()?;
-        (profile.join(".cargo-lock").is_file()
-            && (profile.join(".cargo-build-lock").is_file() || profile.join(".fingerprint").is_dir()))
+        (profile.join(".cargo-build-lock").is_file()
+            || (profile.join(".cargo-lock").is_file() && profile.join(".fingerprint").is_dir()))
             .then_some(profile)
     })?;
     let root = profile.parent()?;
@@ -6814,8 +6815,13 @@ mod tests {
         assert!(untagged_target(&out, &dir, &source).is_none());
         assert!(untagged_target(&out, &source, &dir).is_none());
         assert!(untagged_target(&root.join("release/src"), &dir, &dir).is_none());
+        fs::remove_file(root.join("release/.cargo-lock")).unwrap();
+        assert_eq!(untagged_target(&out, &dir, &dir), Some(root.clone()));
+        assert_eq!(untagged_target(&root.join("release/deps"), &dir, &dir), Some(root.clone()));
         fs::remove_file(root.join("release/.cargo-build-lock")).unwrap();
         fs::create_dir(root.join("release/.fingerprint")).unwrap();
+        assert!(untagged_target(&root.join("release/deps"), &dir, &dir).is_none());
+        fs::write(root.join("release/.cargo-lock"), []).unwrap();
         assert_eq!(untagged_target(&root.join("release/deps"), &dir, &dir), Some(root));
         fs::remove_dir_all(dir).unwrap();
     }
