@@ -3,6 +3,8 @@ use super::*;
 const BIG: &str = "_ZN6my_app3big17h0123456789abcdefE";
 const SMALL: &str = "_ZN5other5small17h0123456789abcdefE";
 const V0: &str = "_RNvCs1234_6my_app2v0";
+/// An indirect function, as glibc defines `memcpy` and friends.
+const IFUNC: &str = "_ZN5other5ifunc17h0123456789abcdefE";
 
 /// A module with a big and a small function (legacy Rust names), one with a
 /// v0 name and a read-only string.
@@ -410,13 +412,13 @@ fn put32(v: &mut [u8], o: usize, x: u32) {
 #[test]
 fn elf32_files() {
     let shstr = b"\0.text\0.data\0.bss\0.symtab\0.strtab\0.shstrtab\0";
-    let strtab = [b"\0".as_slice(), BIG.as_bytes(), b"\0", SMALL.as_bytes(), b"\0", V0.as_bytes(), b"\0counter\0"].concat();
+    let strtab = [b"\0".as_slice(), BIG.as_bytes(), b"\0", SMALL.as_bytes(), b"\0", V0.as_bytes(), b"\0", IFUNC.as_bytes(), b"\0counter\0"].concat();
     let text_off = 0x34;
-    let text = vec![0x90u8; 0x60];
+    let text = vec![0x90u8; 0x68];
     let data_off = text_off + text.len();
     let data = vec![1u8; 0x10];
     let sym_off = data_off + data.len();
-    let mut syms = vec![0u8; 16 * 5];
+    let mut syms = vec![0u8; 16 * 6];
     let sym = |s: &mut [u8], i: usize, name: u32, value: u32, size: u32, info: u8, shndx: u16| {
         let o = i * 16;
         put32(s, o, name);
@@ -431,6 +433,8 @@ fn elf32_files() {
     sym(&mut syms, 2, small + SMALL.len() as u32 + 1, 0x1040, 0, 0x12, 1);
     sym(&mut syms, 3, small, 0x1040, 0x20, 0x12, 1);
     sym(&mut syms, 4, (strtab.len() - 8) as u32, 0x2000, 4, 0x11, 2);
+    // STT_GNU_IFUNC: a function, not a plain object.
+    sym(&mut syms, 5, small + SMALL.len() as u32 + V0.len() as u32 + 2, 0x1060, 8, 0x1a, 1);
     let str_off = sym_off + syms.len();
     let shstr_off = str_off + strtab.len();
     let sh_off = (shstr_off + shstr.len() + 3) & !3;
@@ -471,10 +475,10 @@ fn elf32_files() {
     assert_eq!(bin.arch, "x86");
     let r = Report::of("t", &bin);
     let s: Vec<(&str, u64, &str)> = r.sections.iter().map(|s| (s.name.as_str(), s.size, s.kind.as_str())).collect();
-    assert_eq!(&s[..3], [(".text", 0x60, "code"), (".data", 0x10, "data"), (".bss", 0x100, "bss")]);
+    assert_eq!(&s[..3], [(".text", 0x68, "code"), (".data", 0x10, "data"), (".bss", 0x100, "bss")]);
     let f: Vec<(&str, u64)> = r.functions.iter().map(|f| (f.name.as_str(), f.size)).collect();
-    // `counter` is data: not among the functions.
-    assert_eq!(f, [("my_app::big", 0x40), ("other::small", 0x20)]);
+    // `counter` is data: not among the functions. The IFUNC is one.
+    assert_eq!(f, [("my_app::big", 0x40), ("other::small", 0x20), ("other::ifunc", 8)]);
 }
 
 /// A PE32+ image with a COFF symbol table (as MinGW leaves it), and the
