@@ -136,8 +136,16 @@ fn group_alive(pid: i32) -> bool {
 /// it cannot be read).
 #[cfg(target_os = "linux")]
 fn group_runs(group: i32) -> Option<bool> {
+    #[cfg(test)]
+    tests::SCANS.with(|scans| scans.set(scans.get() + 1));
     for entry in std::fs::read_dir("/proc").ok()?.flatten() {
-        if !entry.file_name().as_encoded_bytes().first().is_some_and(u8::is_ascii_digit) {
+        let Some(pid) = entry.file_name().to_str().and_then(|name| name.parse::<i32>().ok()) else { continue };
+        // Only the group's own `stat` is read: `getpgid` is one system
+        // call, where a `stat` is opened, written out by the kernel, read
+        // and closed, and this goes over every process of the system once
+        // per test.
+        // SAFETY: `getpgid` only reads.
+        if unsafe { libc::getpgid(pid) } != group {
             continue;
         }
         let Ok(stat) = std::fs::read(entry.path().join("stat")) else { continue };
@@ -251,18 +259,23 @@ impl Group {
             // not hit by it: once the leader is gone, what is left is told
             // again, once.
             let mut again = self.leader_exited();
-            while self.alive() && Instant::now() < deadline {
+            let mut alive = self.alive();
+            while alive && Instant::now() < deadline {
                 if !again && self.leader_exited() {
                     again = true;
                     self.signal(libc::SIGTERM);
                 }
                 std::thread::sleep(pause);
                 pause = (pause * 2).min(Duration::from_millis(10));
+                alive = self.alive();
             }
+            // (What was seen last still holds unless something was told
+            // again since: a group that ended is not looked at twice.)
             if !again && self.leader_exited() {
                 self.signal(libc::SIGTERM);
+                alive = self.alive();
             }
-            if self.alive() {
+            if alive {
                 self.signal(libc::SIGKILL);
             }
         }
@@ -293,6 +306,12 @@ impl Drop for Group {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+
+    thread_local! {
+        /// How many times this thread looked through `/proc` for a group.
+        #[cfg(target_os = "linux")]
+        pub(super) static SCANS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    }
 
     fn sh(script: &str) -> Group {
         let mut cmd = Command::new("sh");
@@ -383,6 +402,22 @@ mod tests {
         assert!(group.alive(), "the group outlives its leader");
         assert_eq!(group.stop(Duration::from_secs(5)).unwrap().code(), Some(3));
         assert!(goes_away(left));
+    }
+
+    /// The common end of a test: the leader exited alone. Its group is
+    /// looked for once, and `/proc` tells the zombie leader from what runs.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_group_that_ended_is_looked_for_once() {
+        let mut group = sh("exit 5");
+        wait_for_the_leader(&mut group);
+        let leader = group.id().unwrap();
+        assert_eq!(group_runs(leader), Some(false), "a zombie leader runs nothing");
+        // SAFETY: `getpgrp` only reads.
+        assert_eq!(group_runs(unsafe { libc::getpgrp() }), Some(true), "this thread runs in its group");
+        SCANS.with(|scans| scans.set(0));
+        assert_eq!(group.stop(Duration::from_secs(5)).unwrap().code(), Some(5));
+        assert_eq!(SCANS.with(std::cell::Cell::get), 1);
     }
 
     #[test]
