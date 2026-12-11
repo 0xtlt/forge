@@ -55,6 +55,7 @@ mod backend;
 mod base;
 mod constant;
 mod driver;
+mod gnu_as;
 mod intrinsics;
 mod lto;
 mod num;

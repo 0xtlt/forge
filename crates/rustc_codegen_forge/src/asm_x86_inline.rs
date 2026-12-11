@@ -46,7 +46,8 @@ fn assemble(triple: &str, text: &str) -> Result<Arc<Assembled>, &'static str> {
     if let Some(r) = CACHE.get_or_init(Default::default).lock().unwrap().get(&key) {
         return r.clone();
     }
-    let r = run_assembler(triple, text).and_then(|o| extract(&o)).map(Arc::new);
+    let end = (triple == crate::gnu_as::MSVC).then_some(crate::gnu_as::END_LABEL);
+    let r = run_assembler(triple, text, end).and_then(|o| extract(&o, end)).map(Arc::new);
     CACHE.get_or_init(Default::default).lock().unwrap().insert(key, r.clone());
     r
 }
@@ -95,11 +96,16 @@ impl Drop for TempDir {
     }
 }
 
-fn run_assembler(triple: &str, text: &str) -> Result<Vec<u8>, &'static str> {
+/// `end`: a label that marks the end of the template, after it.
+fn run_assembler(triple: &str, text: &str, end: Option<&str>) -> Result<Vec<u8>, &'static str> {
     let dir = TempDir::new()?;
     let src = dir.0.join("in.s");
     let out = dir.0.join("out.o");
-    std::fs::write(&src, crate::driver::for_system_assembler(triple, text)).map_err(|_| "cannot write temporary assembly file")?;
+    let mut text = crate::driver::for_system_assembler(triple, text);
+    if let Some(end) = end {
+        text = format!("{text}\n{end}:\n");
+    }
+    std::fs::write(&src, text).map_err(|_| "cannot write temporary assembly file")?;
     let ok = crate::driver::run_assembler(triple, &src, &out).map_err(|_| "no system assembler")?.status.success();
     let bytes = std::fs::read(&out);
     match bytes {
@@ -109,7 +115,9 @@ fn run_assembler(triple: &str, text: &str) -> Result<Vec<u8>, &'static str> {
 }
 
 /// One non-empty text section, no data, no symbol definitions, relocations only against undefined symbols.
-fn extract(obj: &[u8]) -> Result<Assembled, &'static str> {
+/// `end`: the label after the template (`gnu_as::END_LABEL`). GNU as for PE-COFF pads a section up to its
+/// alignment (with zeros under `--no-pad-sections`): the code ends at the label, not with the section.
+fn extract(obj: &[u8], end: Option<&str>) -> Result<Assembled, &'static str> {
     use object::{Object, ObjectSection, ObjectSymbol, RelocationFlags, RelocationTarget, SectionKind, SymbolKind};
     let file = object::File::parse(obj).map_err(|_| "unreadable assembler output")?;
     let mut text = None;
@@ -121,12 +129,26 @@ fn extract(obj: &[u8]) -> Result<Assembled, &'static str> {
             _ => return Err("the template emits data or a second section"),
         }
     }
-    if file.symbols().any(|s| s.section_index().is_some() && !matches!(s.kind(), SymbolKind::Section | SymbolKind::File)) {
+    let mut end_at = None;
+    for s in file.symbols() {
+        if s.section_index().is_none() || matches!(s.kind(), SymbolKind::Section | SymbolKind::File) {
+            continue;
+        }
+        match end {
+            Some(end) if end_at.is_none() && s.name() == Ok(end) => end_at = Some((s.section_index(), s.address())),
+            _ => return Err("the template defines a symbol"),
+        }
+    }
+    if end.is_some() && end_at.is_none() {
         return Err("the template defines a symbol");
     }
     let Some(text) = text else { return Ok(Assembled { code: Vec::new(), align: 1, relocs: Vec::new() }) };
     let align = text.align().max(1);
     let mut code = text.data().map_err(|_| "unreadable assembler output")?.to_vec();
+    if let Some((section, at)) = end_at {
+        let at = usize::try_from(at).ok().filter(|&at| section == Some(text.index()) && at <= code.len());
+        code.truncate(at.ok_or("the template ends in another section")?);
+    }
     let mut relocs = Vec::new();
     for (offset, r) in text.relocations() {
         let RelocationTarget::Symbol(idx) = r.target() else { return Err("a relocation that is not against a symbol") };
@@ -565,7 +587,8 @@ mod tests {
     #[test]
     fn coff_templates_keep_symbol_relocations_with_elf_addends() {
         let triple = "x86_64-pc-windows-msvc";
-        if !cfg!(all(windows, target_arch = "x86_64")) {
+        // A Windows host's assembler, or GNU as for PE-COFF on any host.
+        if !cfg!(all(windows, target_arch = "x86_64")) && crate::gnu_as::installed().is_none() {
             return;
         }
         let a = match assemble(triple, ".intel_syntax noprefix\nlea rax, [rip + VALUE]\ncmp dword ptr [rip + VALUE], 5\ncall f\n") {
@@ -578,6 +601,28 @@ mod tests {
         let a = assemble(triple, ".intel_syntax noprefix\nlea rax, [rip + VALUE + 8]\n").unwrap();
         assert_eq!(a.relocs, [(3, 'p', "VALUE".into(), 4)]);
         assert_eq!(a.code[3..7], [0, 0, 0, 0]);
+    }
+
+    /// GNU as for PE-COFF rounds `.text` up to 16 bytes (`nop`s, or zeros
+    /// with `--no-pad-sections`): the template ends at its label.
+    #[test]
+    fn gnu_as_templates_end_at_their_label() {
+        let triple = "x86_64-pc-windows-msvc";
+        if crate::gnu_as::installed().is_none() {
+            eprintln!("skipping: no GNU as for PE-COFF (FORGE_AS, x86_64-w64-mingw32-as)");
+            return;
+        }
+        let a = assemble(triple, ".intel_syntax noprefix\nint 0x29\n").unwrap();
+        assert_eq!(a.code, [0xCD, 0x29]);
+        let a = assemble(triple, ".intel_syntax noprefix\nmov eax, 1\n.byte 0, 0\n").unwrap();
+        assert_eq!(a.code, [0xB8, 1, 0, 0, 0, 0, 0]);
+        let a = assemble(triple, ".intel_syntax noprefix\ncall f\n").unwrap();
+        assert_eq!((a.code.len(), &a.relocs[..]), (5, &[(1, 'p', "f".into(), -4)][..]));
+        // A template that defines a symbol, or ends in another section, goes out of line.
+        assert_eq!(assemble(triple, "f:\nret\n"), Err("the template defines a symbol"));
+        assert_eq!(assemble(triple, "ret\n.section .rdata,\"dr\"\n"), Err("the template ends in another section"));
+        // The label is the assembler's, so a template cannot take it.
+        assert!(assemble(triple, &format!("{}:\nret\n", crate::gnu_as::END_LABEL)).is_err());
     }
 
     #[test]

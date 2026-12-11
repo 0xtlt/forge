@@ -980,8 +980,25 @@ pub(crate) fn assembler_command(triple: &str, cc: Option<OsString>) -> Command {
 }
 
 /// Assembles `source` (AT&T syntax at the start, like `as`) into `object` with
-/// the assembler for `triple`.
+/// the assembler for `triple`. For `x86_64-pc-windows-msvc`, GNU as when
+/// there is one; without it, the C compiler set for it, clang or rustc,
+/// which `--no-llvm-fallback` refuses ([`crate::gnu_as::choose`]).
 pub(crate) fn run_assembler(triple: &str, source: &Path, object: &Path) -> std::io::Result<std::process::Output> {
+    use crate::gnu_as::Assembler;
+    match crate::gnu_as::choose(triple, crate::gnu_as::installed(), crate::gnu_as::no_llvm()) {
+        Assembler::Gnu(gas) => {
+            let out = run_object_tool(&mut crate::gnu_as::command(gas), &[source], object)?;
+            if out.status.success() {
+                let mut bytes = std::fs::read(object)?;
+                if crate::gnu_as::associate_unwind_sections(&mut bytes).map_err(std::io::Error::other)? > 0 {
+                    std::fs::write(object, bytes)?;
+                }
+            }
+            return Ok(out);
+        }
+        Assembler::Refused => return Err(std::io::Error::other(crate::gnu_as::MISSING)),
+        Assembler::Usual => {}
+    }
     let cc = target_cc(triple, |v| std::env::var_os(v));
     if triple == "x86_64-pc-windows-msvc"
         && cc.is_none()
@@ -1198,6 +1215,61 @@ fn msvc_assembly_uses_a_targeted_clang_driver() {
         assert_eq!(cmd.get_program(), program);
         assert_eq!(cmd.get_args().collect::<Vec<_>>(), ["-target", triple]);
     }
+}
+
+/// GNU as for PE-COFF assembles a Win64 helper as LLVM does: its own
+/// `.text$<sym>` COMDAT (any) led by the helper's symbol, and unwind tables
+/// associative to it.
+#[test]
+fn msvc_helpers_assemble_with_gnu_as_like_llvm() {
+    use object::read::coff::{CoffFile, ImageSymbol as _};
+    use object::{Object as _, ObjectSection as _, SectionIndex};
+    let triple = crate::gnu_as::MSVC;
+    if crate::gnu_as::installed().is_none() {
+        eprintln!("skipping: no GNU as for PE-COFF (FORGE_AS, x86_64-w64-mingw32-as)");
+        return;
+    }
+    let sym = "__forge_win64_test_helper";
+    let text = format!(
+        "\t.section .text${sym},\"xr\",discard,{sym}\n\t.globl {sym}\n\t.p2align 4\n\t.seh_proc {sym}\n{sym}:\n\
+         \t.intel_syntax noprefix\n\tpush rbx\n\t.seh_pushreg rbx\n\tsub rsp, 32\n\t.seh_stackalloc 32\n\t.seh_endprologue\n\
+         \tmov rax, rcx // a comment GNU as does not take\n\tadd rsp, 32\n\tpop rbx\n\tret\n\t.att_syntax prefix\n\t.seh_endproc\n"
+    );
+    let dir = std::env::temp_dir().join(format!("forge-gnu-as-helper-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (src, obj) = (dir.join("h.s"), dir.join("h.o"));
+    std::fs::write(&src, for_system_assembler(triple, &text)).unwrap();
+    let out = run_assembler(triple, &src, &obj).unwrap();
+    let bytes = std::fs::read(&obj);
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let bytes = bytes.unwrap();
+    let file: CoffFile<'_> = CoffFile::parse(&*bytes).unwrap();
+    let table = file.coff_symbol_table();
+    let name_of = |n: i32| file.section_by_index(SectionIndex(n as usize)).unwrap().name().unwrap().to_string();
+    let text_index = file.section_by_name(&format!(".text${sym}")).unwrap().index().0 as u16;
+    let mut defs = Vec::new();
+    for (index, s) in table.iter() {
+        if s.has_aux_section() && s.section_number() > 0 {
+            let def = table.aux_section(index).unwrap();
+            defs.push((name_of(s.section_number()), def.selection, def.number.get(object::LittleEndian)));
+        }
+    }
+    let def = |name: &str| defs.iter().find(|d| d.0 == name).map(|d| (d.1, d.2));
+    assert_eq!(def(&format!(".text${sym}")).map(|d| d.0), Some(object::pe::IMAGE_COMDAT_SELECT_ANY), "{defs:?}");
+    for unwind in [".pdata", ".xdata"] {
+        assert_eq!(def(&format!("{unwind}${sym}")), Some((object::pe::IMAGE_COMDAT_SELECT_ASSOCIATIVE, text_index)), "{defs:?}");
+    }
+    // The COMDAT's symbol (the first one in its section after the section's own) is the helper, external.
+    let leader = table
+        .iter()
+        .filter(|(_, s)| s.section_number() == i32::from(text_index) && !s.has_aux_section())
+        .map(|(_, s)| (s.name(table.strings()).unwrap().to_vec(), s.storage_class()))
+        .next();
+    assert_eq!(leader, Some((sym.as_bytes().to_vec(), object::pe::IMAGE_SYM_CLASS_EXTERNAL)));
+    // `.seh_*`: the unwind codes of `push rbx` and `sub rsp, 32`.
+    let xdata = file.section_by_name(&format!(".xdata${sym}")).unwrap().data().unwrap().to_vec();
+    assert_eq!(xdata, [0x01, 0x05, 0x02, 0x00, 0x05, 0x32, 0x01, 0x30]);
 }
 
 #[test]
@@ -1560,10 +1632,14 @@ fn assemble_text(
 /// `text` as the system assembler for `triple` takes it: GNU `as` on x86
 /// Linux takes `#` comments, not the `//` that LLVM's integrated assembler
 /// also accepts and `asm!` templates use (compiler_builtins'
-/// `__rust_probestack`, built with `-Zbuild-std`).
+/// `__rust_probestack`, built with `-Zbuild-std`). So does GNU as for
+/// `x86_64-pc-windows-msvc`, which also takes COMDAT sections in its own
+/// spelling ([`crate::gnu_as::dialect`]).
 pub(crate) fn for_system_assembler(triple: &str, text: &str) -> String {
     if triple.starts_with("x86_64-") && triple.contains("-linux-") {
         strip_line_comments(text)
+    } else if triple == crate::gnu_as::MSVC && crate::gnu_as::installed().is_some() {
+        crate::gnu_as::dialect(&strip_line_comments(text))
     } else {
         text.to_owned()
     }
