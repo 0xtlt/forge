@@ -23,3 +23,9 @@ host_has() {
         esac
     done
 }
+
+# `own_asm FILE NAME` prints the functions of the disassembly FILE whose
+# symbol contains NAME: the test program's own, not those of std.
+own_asm() {
+    awk -v name="$2" '/^[0-9a-f]+ <.*>:$/ { keep = index($0, name) > 0 } keep' "$1"
+}

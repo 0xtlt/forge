@@ -97,7 +97,7 @@ fn disasm(tag: &str, cf: &CompiledFunction) -> Option<Vec<Line>> {
         return None;
     }
     let out = Command::new(objdump)
-        .args(["-d", "--x86-asm-syntax=intel", "--mattr=+avx512f,+avx512vl,+avx512bw,+avx512dq"])
+        .args(["-d", "--x86-asm-syntax=intel", "--mattr=+avx512f,+avx512vl,+avx512bw,+avx512dq,+avx512ifma,+vpclmulqdq"])
         .arg(&o)
         .output()
         .expect("llvm-objdump ran a moment ago");
@@ -433,7 +433,7 @@ fn sysv_m512_in_zmm0_to_7_and_on_the_stack() {
     );
     let cf = ok(SYSV, &callee);
     assert_eq!(count_vzeroupper(&cf.code), 0);
-    expect("sysv-callee", &cf, &[("vpxorq", "zmm0")]);
+    expect("sysv-callee", &cf, &[("vpxorq", "zmm0"), ("vpternlogq", "0x96")]);
 }
 
 /// Win64: an `__m512` argument goes by reference to a 64-byte aligned
@@ -736,5 +736,145 @@ block0(p: i64, k: i16, kb: i64):
             l.text,
             listing(&lines)
         );
+    }
+}
+
+/// `a ^ b ^ c` is one `vpternlogq $0x96` at 512 bits, and at 128 and 256
+/// bits with AVX512VL (the fold loop of `crc32fast` and `crc-fast`). An
+/// inner `xor` with another use stays a `vpxorq`, and without AVX512VL the
+/// narrower forms stay `VEX` `vpxor`s.
+#[test]
+fn three_way_xor_is_one_vpternlogq() {
+    let ir = |feat: &str| {
+        format!(
+            "func @x3(i64) export {feat} {{\nblock0(p: i64):\n  a = load.v512 p\n  b = load.v512 p+64\n  c = load.v512 p+128\n  t = vbxor.i64x8 a, b\n  r = vbxor.i64x8 c, t\n  store r, p\n  return\n}}\n"
+        )
+    };
+    for feat in [F, FULL] {
+        let cf = ok(SYSV, &ir(feat));
+        if let Some(lines) = expect("xor3-512", &cf, &[("vpternlogq", "0x96")]) {
+            assert!(!has(&lines, "vpxorq", "zmm"), "xor3-512: one instruction:\n{}", listing(&lines));
+        }
+    }
+
+    // The inner xor is used twice: it is computed once, the outer one too.
+    let shared = format!(
+        "func @x2(i64) export {F} {{\nblock0(p: i64):\n  a = load.v512 p\n  b = load.v512 p+64\n  c = load.v512 p+128\n  t = vbxor.i32x16 a, b\n  r = vbxor.i32x16 t, c\n  store r, p\n  store t, p+64\n  return\n}}\n"
+    );
+    let cf = ok(SYSV, &shared);
+    if let Some(lines) = expect("xor3-shared", &cf, &[("vpxorq", "zmm")]) {
+        assert!(!has(&lines, "vpternlogq", "zmm"), "xor3-shared:\n{}", listing(&lines));
+        assert_eq!(lines.iter().filter(|l| l.text.starts_with("vpxorq")).count(), 2, "xor3-shared:\n{}", listing(&lines));
+    }
+
+    // 128 and 256 bits: EVEX with AVX512VL, two VEX xors without.
+    let narrow = |feat: &str| {
+        format!(
+            "func @n(i64) export {feat} {{\nblock0(p: i64):\n  a = load.v256 p\n  b = load.v256 p+32\n  c = load.v256 p+64\n  t = vbxor.i64x4 a, b\n  r = vbxor.i64x4 t, c\n  store r, p\n  x = load.v128 p+96\n  y = load.v128 p+112\n  z = load.v128 p+128\n  u = vbxor.i32x4 x, y\n  w = vbxor.i32x4 z, u\n  store w, p+96\n  return\n}}\n"
+        )
+    };
+    let cf = ok(SYSV, &narrow(FULL));
+    if let Some(lines) = disasm("xor3-vl", &cf) {
+        for opd in ["ymm", "xmm"] {
+            assert!(has(&lines, "vpternlogq", opd), "xor3-vl: `vpternlogq {opd}` in:\n{}", listing(&lines));
+        }
+        assert!(!lines.iter().any(|l| l.text.starts_with("vpxor")), "xor3-vl:\n{}", listing(&lines));
+    }
+    for feat in [F, "target_features \"avx2\""] {
+        let cf = ok(SYSV, &narrow(feat));
+        if let Some(lines) = disasm("xor3-novl", &cf) {
+            assert!(!lines.iter().any(|l| l.bytes.first() == Some(&0x62)), "xor3-novl {feat}: no EVEX:\n{}", listing(&lines));
+            assert_eq!(lines.iter().filter(|l| l.text.starts_with("vpxor")).count(), 4, "xor3-novl {feat}:\n{}", listing(&lines));
+        }
+    }
+}
+
+/// `vpmadd52{l,h}uq` is one EVEX instruction at every width with
+/// AVX512IFMA (and AVX512VL below 512 bits), `vpclmulqdq zmm` one with
+/// VPCLMULQDQ and AVX512F; each is a clean error without its features.
+#[test]
+fn ifma_and_vpclmulqdq_zmm_need_their_features() {
+    let wide = |feat: &str| {
+        format!(
+            r#"decl @__forge_x86_vpmadd52luq_512(v512, v512, v512) -> v512 import
+decl @__forge_x86_vpmadd52huq_512(v512, v512, v512) -> v512 import
+func @ifma512(i64) export {feat} {{
+block0(p: i64):
+  a = load.v512 p
+  b = load.v512 p+64
+  c = load.v512 p+128
+  l = call @__forge_x86_vpmadd52luq_512(a, b, c)
+  h = call @__forge_x86_vpmadd52huq_512(l, b, c)
+  store h, p
+  return
+}}
+"#
+        )
+    };
+    let cf = ok(SYSV, &wide("target_features \"avx512ifma\""));
+    expect("ifma512", &cf, &[("vpmadd52luq", "zmm"), ("vpmadd52huq", "zmm")]);
+    for feat in ["target_features \"avx512f,avx512vl,avx512bw,avx512dq\"", F] {
+        match compile(SYSV, &wide(feat)) {
+            Err(CodegenError::Unsupported(why)) => assert!(why.contains("vpmadd52"), "{feat}: {why}"),
+            other => panic!("{feat}: expected Unsupported without avx512ifma, got {other:?}"),
+        }
+    }
+
+    let vl = |feat: &str| {
+        format!(
+            r#"decl @__forge_x86_vpmadd52luq_256(v256, v256, v256) -> v256 import
+decl @__forge_x86_vpmadd52huq_128(v128, v128, v128) -> v128 import
+func @ifmavl(i64) export {feat} {{
+block0(p: i64):
+  a = load.v256 p
+  b = load.v256 p+32
+  c = load.v256 p+64
+  l = call @__forge_x86_vpmadd52luq_256(a, b, c)
+  store l, p
+  x = load.v128 p+96
+  y = load.v128 p+112
+  z = load.v128 p+128
+  h = call @__forge_x86_vpmadd52huq_128(x, y, z)
+  store h, p+96
+  return
+}}
+"#
+        )
+    };
+    let cf = ok(SYSV, &vl("target_features \"avx512ifma,avx512vl\""));
+    if let Some(lines) = disasm("ifmavl", &cf) {
+        assert!(has(&lines, "vpmadd52luq", "ymm") && has(&lines, "vpmadd52huq", "xmm"), "ifmavl:\n{}", listing(&lines));
+        assert!(!lines.iter().any(|l| l.text.contains("zmm") || l.text.contains(" k")), "ifmavl: no zmm, no opmask:\n{}", listing(&lines));
+    }
+    for feat in ["target_features \"avx512ifma\"", FULL, "target_features \"avx2,avxifma\""] {
+        assert!(matches!(compile(SYSV, &vl(feat)), Err(CodegenError::Unsupported(_))), "{feat}: needs avx512ifma and avx512vl");
+    }
+
+    let clmul = |feat: &str| {
+        format!(
+            r#"decl @__forge_x86_vpclmulqdq_512_0(v512, v512) -> v512 import
+decl @__forge_x86_vpclmulqdq_512_17(v512, v512) -> v512 import
+func @clmul(i64) export {feat} {{
+block0(p: i64):
+  a = load.v512 p
+  b = load.v512 p+64
+  lo = call @__forge_x86_vpclmulqdq_512_0(a, b)
+  hi = call @__forge_x86_vpclmulqdq_512_17(a, b)
+  r = vbxor.i64x8 lo, hi
+  store r, p
+  return
+}}
+"#
+        )
+    };
+    let cf = ok(SYSV, &clmul("target_features \"avx512f,vpclmulqdq\""));
+    if let Some(lines) = expect("clmul512", &cf, &[("vpxorq", "zmm")]) {
+        let ops: Vec<&str> = lines.iter().filter(|l| l.text.starts_with("vpclmulqdq zmm")).map(|l| l.text.as_str()).collect();
+        assert_eq!(ops.len(), 2, "clmul512:\n{}", listing(&lines));
+        assert!(ops.iter().any(|t| t.ends_with(", 0x0")) && ops.iter().any(|t| t.ends_with(", 0x11")), "{ops:?}");
+    }
+    match compile(SYSV, &clmul(FULL)) {
+        Err(CodegenError::Unsupported(why)) => assert!(why.contains("vpclmulqdq"), "{why}"),
+        other => panic!("expected Unsupported without vpclmulqdq, got {other:?}"),
     }
 }

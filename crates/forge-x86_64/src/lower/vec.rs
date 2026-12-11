@@ -99,6 +99,10 @@ impl<'a> Lower<'a> {
                     self.emit(MInst::VAluPoolV { op: sse::PSHUFB, rd, rn, bits, wide: shape.bits() == 256 });
                     return Ok(());
                 }
+                // a ^ b ^ c with AVX512VL: `vpternlogq $0x96`.
+                if op == BinaryOp::Bxor && self.fuse_xor3(inst, shape.bits(), args, rd) {
+                    return Ok(());
+                }
                 if shape.bits() == 256 {
                     // Fuse `vaddpd/vsubpd(unpcklpd_256(a, b), unpckhpd_256(a, b))` -> `vhaddpd/vhsubpd(a, b)`
                     // (emitted by stdarch `_mm256_hadd_pd` / `_mm256_hsub_pd`).

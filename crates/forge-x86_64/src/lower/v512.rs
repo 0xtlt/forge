@@ -421,6 +421,10 @@ impl<'a> Lower<'a> {
     }
 
     fn lower_vbinary512(&mut self, inst: Inst, op: BinaryOp, shape: VecShape, args: [Value; 2], rd: Reg) -> R<()> {
+        // a ^ b ^ c: `vpternlogq $0x96`.
+        if op == BinaryOp::Bxor && self.fuse_xor3(inst, 512, args, rd) {
+            return Ok(());
+        }
         let s = lane_index(shape);
         // (~a) & b, a & (~b): `vpandnq`.
         if op == BinaryOp::Band {

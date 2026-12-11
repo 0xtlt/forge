@@ -3,11 +3,13 @@
 // detection of VPCLMULQDQ.
 //
 // Forge lowers the 256-bit form to one `VEX.256` `vpclmulqdq` in a function
-// that enables `vpclmulqdq`, so it runs when the CPU has VPCLMULQDQ. Elsewhere
-// (`FORGE_NO_V256=1`, the 512-bit form) Forge multiplies each 128-bit lane with
-// PCLMULQDQ: `--run-256` and `--run-512` run those forms whatever the CPU has,
-// except that the 512-bit form keeps its vectors in `zmm` registers (AVX-512F)
-// unless `FORGE_NO_V512=1`.
+// that enables `vpclmulqdq`, so it runs when the CPU has VPCLMULQDQ, and the
+// 512-bit form to one `EVEX.512` `vpclmulqdq` in a function that enables
+// `vpclmulqdq` and `avx512f`. With `FORGE_NO_V256=1` and `FORGE_NO_V512=1`
+// Forge multiplies each 128-bit lane with PCLMULQDQ: `--run-256` and
+// `--run-512` run those forms whatever the CPU has, except that Forge's
+// default build keeps 512-bit vectors in `zmm` registers and uses `EVEX`
+// (AVX-512F, AVX512VL, VPCLMULQDQ) in the AVX-512 functions.
 #[cfg(target_arch = "x86_64")]
 mod x86 {
     use std::{arch::x86_64::*, hint::black_box};
@@ -92,38 +94,85 @@ mod x86 {
     }
 
     /// A CRC-style fold of `data` by 256 bits: four accumulators, two
-    /// multiplies and two XORs each, as a checksum kernel has them.
-    #[target_feature(enable = "avx2,vpclmulqdq")]
-    unsafe fn fold256(data: &[u64], keys: &[u64]) -> [u64; 16] {
-        let k = _mm256_loadu_si256(keys.as_ptr().cast());
-        let mut chunks = data.chunks_exact(16);
-        let first = chunks.next().unwrap();
-        let mut v: [__m256i; 4] = std::array::from_fn(|i| _mm256_loadu_si256(first[4 * i..].as_ptr().cast()));
-        for c in chunks {
-            for (i, v) in v.iter_mut().enumerate() {
-                let lo = _mm256_clmulepi64_epi128::<0x00>(*v, k);
-                let hi = _mm256_clmulepi64_epi128::<0x11>(*v, k);
-                let next = _mm256_loadu_si256(c[4 * i..].as_ptr().cast());
-                *v = _mm256_xor_si256(_mm256_xor_si256(next, lo), hi);
+    /// multiplies and two XORs each, as a checksum kernel has them. With
+    /// AVX512VL (`fold256vl`) Forge fuses the two XORs into one `vpternlogq`.
+    macro_rules! fold256 {
+        ($name:ident, $features:literal) => {
+            #[target_feature(enable = $features)]
+            unsafe fn $name(data: &[u64], keys: &[u64]) -> [u64; 16] {
+                let k = _mm256_loadu_si256(keys.as_ptr().cast());
+                let mut chunks = data.chunks_exact(16);
+                let first = chunks.next().unwrap();
+                let mut v: [__m256i; 4] = std::array::from_fn(|i| _mm256_loadu_si256(first[4 * i..].as_ptr().cast()));
+                for c in chunks {
+                    for (i, v) in v.iter_mut().enumerate() {
+                        let lo = _mm256_clmulepi64_epi128::<0x00>(*v, k);
+                        let hi = _mm256_clmulepi64_epi128::<0x11>(*v, k);
+                        let next = _mm256_loadu_si256(c[4 * i..].as_ptr().cast());
+                        *v = _mm256_xor_si256(_mm256_xor_si256(next, lo), hi);
+                    }
+                }
+                let mut out = [0u64; 16];
+                for (i, v) in v.into_iter().enumerate() {
+                    _mm256_storeu_si256(out[4 * i..].as_mut_ptr().cast(), v);
+                }
+                out
             }
+        };
+    }
+
+    fold256!(fold256, "avx2,vpclmulqdq");
+    fold256!(fold256vl, "avx2,vpclmulqdq,avx512f,avx512vl");
+
+    #[target_feature(enable = "avx512f,vpclmulqdq")]
+    #[inline]
+    unsafe fn reduce512(a: __m512i, b: __m512i, k: __m512i) -> __m512i {
+        let t1 = _mm512_clmulepi64_epi128::<0x00>(a, k);
+        let t2 = _mm512_clmulepi64_epi128::<0x11>(a, k);
+        _mm512_xor_si512(_mm512_xor_si512(b, t1), t2)
+    }
+
+    #[target_feature(enable = "avx512f")]
+    #[inline]
+    unsafe fn get512(a: &mut &[u64]) -> __m512i {
+        let r = _mm512_loadu_si512(a[..8].as_ptr().cast());
+        *a = &a[8..];
+        r
+    }
+
+    /// The fold by 512 bits of crc32fast's AVX-512 kernel, in its shape: one
+    /// `EVEX.512` `vpclmulqdq` per multiply.
+    #[target_feature(enable = "avx512f,vpclmulqdq")]
+    unsafe fn fold512(mut data: &[u64], keys: &[u64]) -> [u64; 32] {
+        let k = _mm512_loadu_si512(keys.as_ptr().cast());
+        let mut v0 = get512(&mut data);
+        let mut v1 = get512(&mut data);
+        let mut v2 = get512(&mut data);
+        let mut v3 = get512(&mut data);
+        while data.len() >= 32 {
+            v0 = reduce512(v0, get512(&mut data), k);
+            v1 = reduce512(v1, get512(&mut data), k);
+            v2 = reduce512(v2, get512(&mut data), k);
+            v3 = reduce512(v3, get512(&mut data), k);
         }
-        let mut out = [0u64; 16];
-        for (i, v) in v.into_iter().enumerate() {
-            _mm256_storeu_si256(out[4 * i..].as_mut_ptr().cast(), v);
+        let mut out = [0u64; 32];
+        for (i, v) in [v0, v1, v2, v3].into_iter().enumerate() {
+            _mm512_storeu_si512(out[8 * i..].as_mut_ptr().cast(), v);
         }
         out
     }
 
-    fn fold256_model(data: &[u64], keys: &[u64]) -> Vec<u64> {
-        let mut chunks = data.chunks_exact(16);
+    /// The fold of four `w`-qword accumulators.
+    fn fold_model(data: &[u64], keys: &[u64], w: usize) -> Vec<u64> {
+        let mut chunks = data.chunks_exact(4 * w);
         let mut v = chunks.next().unwrap().to_vec();
         for c in chunks {
             let (mut lo, mut hi) = (Vec::new(), Vec::new());
             for i in 0..4 {
-                lo.extend(model(&v[4 * i..4 * i + 4], keys, 0x00));
-                hi.extend(model(&v[4 * i..4 * i + 4], keys, 0x11));
+                lo.extend(model(&v[w * i..w * (i + 1)], keys, 0x00));
+                hi.extend(model(&v[w * i..w * (i + 1)], keys, 0x11));
             }
-            v = (0..16).map(|i| c[i] ^ lo[i] ^ hi[i]).collect();
+            v = (0..4 * w).map(|i| c[i] ^ lo[i] ^ hi[i]).collect();
         }
         v
     }
@@ -153,6 +202,7 @@ mod x86 {
         let has_avx2 = is_x86_feature_detected!("avx2");
         let has_vpclmulqdq = is_x86_feature_detected!("vpclmulqdq");
         let has_avx512f = is_x86_feature_detected!("avx512f");
+        let has_avx512vl = is_x86_feature_detected!("avx512vl");
 
         #[allow(unused_unsafe)]
         let leaf7_ecx = unsafe { __cpuid_count(7, 0) }.ecx;
@@ -178,7 +228,7 @@ mod x86 {
         let run512 = flag("--run-512");
         assert!(!(run256 || run512) || has_avx, "--run-256 and --run-512 need AVX");
 
-        let (mut n128, mut n256, mut nfold, mut n512) = (0, 0, 0, 0);
+        let (mut n128, mut n256, mut nfold, mut n512, mut nfold512) = (0, 0, 0, 0, 0);
         for seed in 1..=64u64 {
             let a = black_box(data(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15), 8));
             let b = black_box(data(seed.wrapping_mul(0xc2b2_ae3d_27d4_eb4f) | 1, 8));
@@ -200,7 +250,14 @@ mod x86 {
                 let buf = black_box(data(seed ^ 0x5151_5151, 16 * (1 + seed as usize % 9)));
                 let keys = black_box([0x1_5444_2bd4u64, 0x1_c6e4_1596, 0x1_7519_97d0, 0x0_ccaa_009e]);
                 let r = unsafe { fold256(&buf, &keys) };
-                assert_eq!(r[..], fold256_model(&buf, &keys)[..], "fold256 seed {seed}");
+                assert_eq!(r[..], fold_model(&buf, &keys, 4)[..], "fold256 seed {seed}");
+                nfold += 1;
+            }
+            if has_avx2 && ((has_avx512vl && has_vpclmulqdq) || run512) {
+                let buf = black_box(data(seed ^ 0x7373_7373, 16 * (1 + seed as usize % 9)));
+                let keys = black_box([0x1_5444_2bd4u64, 0x1_c6e4_1596, 0x1_7519_97d0, 0x0_ccaa_009e]);
+                let r = unsafe { fold256vl(&buf, &keys) };
+                assert_eq!(r[..], fold_model(&buf, &keys, 4)[..], "fold256vl seed {seed}");
                 nfold += 1;
             }
             if has_avx && ((has_avx512f && has_vpclmulqdq) || run512) {
@@ -209,13 +266,29 @@ mod x86 {
                     assert_eq!(r[..], model(&a, &b, imm)[..], "512 seed {seed} imm {imm:#04x}");
                     n512 += 1;
                 }
+                let buf = black_box(data(seed ^ 0x2929_2929, 32 * (1 + seed as usize % 9)));
+                let keys = black_box([
+                    0x1_5444_2bd4u64,
+                    0x1_c6e4_1596,
+                    0x1_7519_97d0,
+                    0x0_ccaa_009e,
+                    0x1_63cd_6124,
+                    0x0_ccaa_009e,
+                    0x1_f701_1641,
+                    0x1_db71_0641,
+                ]);
+                let r = unsafe { fold512(&buf, &keys) };
+                assert_eq!(r[..], fold_model(&buf, &keys, 8)[..], "fold512 seed {seed}");
+                nfold512 += 1;
             }
         }
         // Known answers: x * x spreads the bits of x, and the CRC-32 fold
         // constant times x^63 is that constant shifted.
         assert_eq!(clmul(0xffff_ffff_ffff_ffff, 0xffff_ffff_ffff_ffff), [0x5555_5555_5555_5555, 0x5555_5555_5555_5555]);
         assert_eq!(clmul(0x1_5444_2bd4, 1 << 63), [0, 0x0_aa22_15ea]);
-        println!("x86_vpclmulqdq vpclmulqdq={has_vpclmulqdq} mul128={n128} mul256={n256} fold256={nfold} mul512={n512}");
+        println!(
+            "x86_vpclmulqdq vpclmulqdq={has_vpclmulqdq} mul128={n128} mul256={n256} fold256={nfold} mul512={n512} fold512={nfold512}"
+        );
     }
 }
 

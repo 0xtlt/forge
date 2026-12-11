@@ -195,6 +195,13 @@ jobs:
           TARGET: ${{ matrix.target }}
         run: tests/run_x86_avx512_p3.sh
 
+      - name: Test x86-64 AVX-512 F16C and VAES models on Linux x86-64
+        if: matrix.target == 'x86_64-unknown-linux-gnu'
+        env:
+          PLUGIN: ${{ github.workspace }}/target-plugin/release/${{ matrix.plugin }}
+          TARGET: ${{ matrix.target }}
+        run: tests/run_x86_avx512_tier2.sh
+
       - name: Test C-variadic definitions and calls against C
         if: matrix.target != 'aarch64-unknown-linux-gnu'
         env:

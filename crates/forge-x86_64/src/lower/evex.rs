@@ -131,6 +131,7 @@ fn select(kind: K, base: &str) -> Option<Sel> {
             "vshufps" => sel(&VSHUFPS, 32),
             "vshufpd" => sel(&VSHUFPD, 64),
             "vpalignr" => sel(&VPALIGNR, 8),
+            "vpclmulqdq" => sel(&VPCLMULQDQ, 64),
             _ => None,
         },
         K::EvexUnaryImm => match base {
@@ -160,6 +161,11 @@ fn select(kind: K, base: &str) -> Option<Sel> {
         K::EvexTernaryImm => match base {
             "vpternlogd" => sel(&VPTERNLOGD, 32),
             "vpternlogq" => sel(&VPTERNLOGQ, 64),
+            _ => None,
+        },
+        K::EvexMadd52 => match base {
+            "vpmadd52luq" => sel(&VPMADD52LUQ, 64),
+            "vpmadd52huq" => sel(&VPMADD52HUQ, 64),
             _ => None,
         },
         K::EvexShiftCount => match base {
@@ -311,6 +317,33 @@ impl<'a> Lower<'a> {
             && (!req.avx512bw() || f.avx512bw)
             && (!req.avx512dq() || f.avx512dq)
             && (!req.avx512vl() || f.avx512vl)
+            && (!req.avx512ifma() || f.avx512ifma)
+            && (!req.vpclmulqdq() || f.vpclmulqdq)
+    }
+
+    /// `a ^ b ^ c`: an `xor` of `bits`-bit vectors one of whose operands is
+    /// a single-use `xor` of the same width, as one `vpternlogq $0x96`
+    /// (three-input parity), the form LLVM gives the fold loops of CRC
+    /// kernels. 512 bits need AVX512F, 128 and 256 bits AVX512VL too, and
+    /// none under `FORGE_NO_V512=1`. Returns false, having emitted nothing,
+    /// otherwise.
+    pub(super) fn fuse_xor3(&mut self, inst: Inst, bits: u32, args: [Value; 2], rd: Reg) -> bool {
+        let f = &self.c.features;
+        if !f.avx512f || (bits != 512 && !f.avx512vl) || crate::no_v512() {
+            return false;
+        }
+        for (k, other) in [(0, 1), (1, 0)] {
+            let Some(d) = self.fusable(args[k], inst) else { continue };
+            let InstData::VBinary { op: BinaryOp::Bxor, shape, args: [x, y] } = *self.f.inst(d) else { continue };
+            if shape.bits() != bits {
+                continue;
+            }
+            self.fuse(d);
+            let (ra, rb, rc) = (self.reg(x), self.reg(y), self.reg(args[other]));
+            self.emit(MInst::EvexTern { op: &evex::VPTERNLOGQ, ll: vec_len(bits), rd, ra, rb, rc, imm: 0x96 });
+            return true;
+        }
+        false
     }
 
     /// Lowers an `Evex*` pseudo-op.
@@ -346,7 +379,7 @@ impl<'a> Lower<'a> {
                 K::EvexBinary | K::EvexBinaryImm => params[..] == [vty, vty] && rets[..] == [vty],
                 K::EvexUnaryImm => params[..] == [vty] && rets[..] == [vty],
                 K::EvexInsert => params[..] == [vty, Type::V128] && rets[..] == [vty],
-                K::EvexTernary | K::EvexTernaryImm => params[..] == [vty, vty, vty] && rets[..] == [vty],
+                K::EvexTernary | K::EvexTernaryImm | K::EvexMadd52 => params[..] == [vty, vty, vty] && rets[..] == [vty],
                 K::EvexShiftCount => params[..] == [vty, Type::V128] && rets[..] == [vty],
                 K::EvexCmpMask => params[..] == [vty, vty] && rets.len() == 1 && is_mask(rets[0]),
                 K::EvexBlendMask => params.len() == 3 && is_mask(params[0]) && params[1..] == [vty, vty] && rets[..] == [vty],
@@ -389,7 +422,9 @@ impl<'a> Lower<'a> {
                 let (a, idx, b) = (self.reg(args[0]), self.reg(args[1]), self.reg(args[2]));
                 self.emit(MInst::EvexTern { op: s.op, ll, rd, ra: idx, rb: a, rc: b, imm: 0 });
             }
-            K::EvexTernaryImm => {
+            K::EvexTernaryImm | K::EvexMadd52 => {
+                // `vpternlog` and `vpmadd52*` read their destination: the
+                // first operand (the accumulator of `vpmadd52*`).
                 let rd = self.vreg(self.f.first_result(inst));
                 let (a, b, c) = (self.reg(args[0]), self.reg(args[1]), self.reg(args[2]));
                 self.emit(MInst::EvexTern { op: s.op, ll, rd, ra: a, rb: b, rc: c, imm });
@@ -476,7 +511,7 @@ mod tests {
             K::EvexBinary | K::EvexBinaryImm => (vec![v, v], vec![v]),
             K::EvexUnaryImm => (vec![v], vec![v]),
             K::EvexInsert | K::EvexShiftCount => (vec![v, Type::V128], vec![v]),
-            K::EvexTernary | K::EvexTernaryImm => (vec![v, v, v], vec![v]),
+            K::EvexTernary | K::EvexTernaryImm | K::EvexMadd52 => (vec![v, v, v], vec![v]),
             K::EvexCmpMask => (vec![v, v], vec![m]),
             K::EvexBlendMask => (vec![m, v, v], vec![v]),
             K::EvexCompress | K::EvexExpand => (vec![v, v, m], vec![v]),
@@ -500,7 +535,8 @@ mod tests {
             avx512bw: req.avx512bw(),
             avx512dq: req.avx512dq(),
             avx512vl: req.avx512vl(),
-            ..Default::default()
+            avx512ifma: req.avx512ifma(),
+            vpclmulqdq: req.vpclmulqdq(),
         }
     }
 
@@ -582,6 +618,12 @@ mod tests {
             if spec.req.avx512vl() {
                 missing.push(crate::X86Features { avx512vl: false, ..all });
             }
+            if spec.req.avx512ifma() {
+                missing.push(crate::X86Features { avx512ifma: false, ..all });
+            }
+            if spec.req.vpclmulqdq() {
+                missing.push(crate::X86Features { vpclmulqdq: false, ..all });
+            }
             for feat in missing {
                 let err = lower_with(&f, &decls, feat).map(|_| ()).expect_err(&sym);
                 assert!(matches!(err, CodegenError::Unsupported(_)), "`{sym}` without {feat:?}: {err:?}");
@@ -640,6 +682,42 @@ mod tests {
         let c = lower_with(&f, &decls, features(X86Req::F)).unwrap();
         assert!(c.insts.iter().any(|i| matches!(i, MInst::EvexK { mode: KMode::Zero, .. })), "{:?}", c.insts);
         assert!(!c.insts.iter().any(|i| matches!(i, MInst::VConst512 { .. })), "the zero source is folded: {:?}", c.insts);
+    }
+
+    /// Up to eight lanes a compare reads `k1` back with `kmovb` only with
+    /// AVX512DQ, `kmovw` without it (the compare clears the bits above its
+    /// lanes, so both are exact).
+    #[test]
+    fn compare_masks_of_eight_lanes_use_kmovb_only_with_dq() {
+        let (f, decls) = one_call("__forge_x86_vpcmpq_mask_256_4", &[Type::V256, Type::V256], &[Type::I8]);
+        let vl = X86Req::F.with(X86Req::VL);
+        let c = lower_with(&f, &decls, features(vl)).unwrap();
+        assert!(c.insts.iter().any(|i| matches!(i, MInst::EvexToGpr { kw: KWidth::W, ll: VecLen::L256, .. })), "{:?}", c.insts);
+        assert!(!c.insts.iter().any(|i| matches!(i, MInst::EvexToGpr { kw: KWidth::B, .. })), "{:?}", c.insts);
+        let c = lower_with(&f, &decls, features(vl.with(X86Req::DQ))).unwrap();
+        assert!(c.insts.iter().any(|i| matches!(i, MInst::EvexToGpr { kw: KWidth::B, ll: VecLen::L256, .. })), "{:?}", c.insts);
+    }
+
+    /// `vpmadd52{l,h}uq` accumulates into its first operand: one
+    /// `EvexTern` with the instruction of the name and no immediate.
+    #[test]
+    fn madd52_accumulates_into_its_first_operand() {
+        for (sym, ty, op, req) in [
+            ("__forge_x86_vpmadd52luq_512", Type::V512, &evex::VPMADD52LUQ, X86Req::IFMA),
+            ("__forge_x86_vpmadd52huq_256", Type::V256, &evex::VPMADD52HUQ, X86Req::IFMA.with(X86Req::VL)),
+            ("__forge_x86_vpmadd52luq_128", Type::V128, &evex::VPMADD52LUQ, X86Req::IFMA.with(X86Req::VL)),
+        ] {
+            let (f, decls) = one_call(sym, &[ty, ty, ty], &[ty]);
+            let c = lower_with(&f, &decls, features(req)).unwrap();
+            let tern: Vec<_> = c.insts.iter().filter_map(|i| match i {
+                MInst::EvexTern { op: o, imm, ra, rb, rc, .. } => Some((*o, *imm, *ra, *rb, *rc)),
+                _ => None,
+            }).collect();
+            assert_eq!(tern.len(), 1, "`{sym}`: {:?}", c.insts);
+            let (o, imm, ra, rb, rc) = tern[0];
+            assert!(o.name == op.name && imm == 0, "`{sym}`: {} {imm}", o.name);
+            assert!(ra != rb && rb != rc && ra != rc, "`{sym}`: three distinct operands");
+        }
     }
 
     #[test]
