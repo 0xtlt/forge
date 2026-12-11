@@ -49,6 +49,7 @@ curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/0xtlt/fo
 forge self-update            # the latest stable release
 forge self-update --nightly  # or the nightly channel, or --version v0.1.1
 forge self-update --check    # what is installed and what is available
+forge --version              # Forge's version, then the version of the cargo it wraps
 ```
 
 ### Tool managers (mise, ubi, ...)

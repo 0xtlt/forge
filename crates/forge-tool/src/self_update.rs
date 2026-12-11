@@ -80,14 +80,18 @@ impl BuildInfo {
         }
     }
 
-    pub fn describe(&self) -> String {
-        let mut s = format!("forge {}", self.version);
+    /// The first line of [`BuildInfo::describe`]: `forge v0.2.0 (<commit>, stable channel)`.
+    pub fn headline(&self) -> String {
         let mut extra = Vec::new();
         if let Some(sha) = &self.git_sha {
             extra.push(sha.chars().take(12).collect::<String>());
         }
         extra.push(format!("{} channel", self.channel));
-        s += &format!(" ({})", extra.join(", "));
+        format!("forge {} ({})", self.version, extra.join(", "))
+    }
+
+    pub fn describe(&self) -> String {
+        let mut s = self.headline();
         if let Some(tc) = &self.toolchain {
             s += &format!("\ntoolchain {} (stable), {tc}", STABLE_TOOLCHAINS.join(", "));
         }
@@ -372,7 +376,7 @@ fn run(opts: &Options) -> Result<(), String> {
     };
     let fresh = up_to_date(&current, &opts.request, &tag, remote_sha.as_deref());
     if opts.check {
-        println!("installed  {}", current.describe().lines().next().unwrap_or(""));
+        println!("installed  {}", current.headline());
         let short = remote_sha.as_deref().map(|s| format!(" ({})", s.chars().take(12).collect::<String>())).unwrap_or_default();
         println!("available  {tag}{short} for {target}");
         println!("{}", if fresh { "up to date" } else { "update available: forge self-update" });
@@ -1162,6 +1166,11 @@ mod tests {
         assert!(info.toolchain.is_some());
         let desc = info.describe();
         assert!(desc.starts_with("forge "));
+        assert_eq!(desc.lines().next(), Some(info.headline().as_str()));
+        let full = BuildInfo { version: "v0.2.0".into(), git_sha: Some("0123456789abcdef".into()), channel: "stable".into(), toolchain: None };
+        assert_eq!(full.headline(), "forge v0.2.0 (0123456789ab, stable channel)");
+        let dev = BuildInfo { git_sha: None, channel: "dev".into(), ..full };
+        assert_eq!(dev.headline(), "forge v0.2.0 (dev channel)");
         assert!(desc.contains("1.100.1") && desc.contains("1.99.1"), "{desc}");
         assert_eq!(manifest_sha(r#"{"version":"nightly","git_sha":"abc123"}"#).as_deref(), Some("abc123"));
     }

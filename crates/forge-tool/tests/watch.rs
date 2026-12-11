@@ -186,6 +186,8 @@ fn commands_run_through_forge() {
     let project = Project::new("forge");
     let (code, stdout, stderr) = project.watch(&["--once", "-x", "--version", "--", "--version", "--verbose"]).finish();
     assert_eq!(code, Some(0), "{stderr}");
+    // Forge's version, then cargo's, each time.
+    assert_eq!(stdout.lines().filter(|line| line.starts_with("forge ")).count(), 2, "{stdout}");
     assert_eq!(stdout.matches("cargo ").count(), 2, "{stdout}");
     assert!(stdout.contains("release: "), "{stdout}");
     assert!(stderr.contains("[1/2] forge --version") && stderr.contains("[2/2] forge --version --verbose"), "{stderr}");

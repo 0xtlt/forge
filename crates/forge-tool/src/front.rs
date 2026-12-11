@@ -1082,6 +1082,15 @@ fn pass_through_cargo() -> PathBuf {
         .unwrap_or_else(|| proxy("cargo"))
 }
 
+/// What the cargo other commands pass through to prints for `args`
+/// (`--version`, `+nightly -vV`...), without the last newline. None when that
+/// cargo is missing or fails; its errors go to our stderr.
+pub(crate) fn cargo_version(args: &[String]) -> Option<String> {
+    let out = Command::new(pass_through_cargo()).args(args).stdin(Stdio::null()).stderr(Stdio::inherit()).output().ok()?;
+    let text = String::from_utf8(out.stdout).ok().filter(|text| out.status.success() && !text.trim().is_empty())?;
+    Some(text.trim_end().to_string())
+}
+
 /// Whether `a` and `b` are the same program: one file, or copies of it
 /// (rustup's proxies are hard links or copies of `rustup`).
 pub(crate) fn same_program(a: &Path, b: &Path) -> bool {

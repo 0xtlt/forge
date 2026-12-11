@@ -16,7 +16,8 @@
 //! forge setup [--backend PATH]       # install plugin + binary in ~/.forge (downloads a release's plugin if none)
 //! forge doctor                       # check that installation
 //! forge self-update [--version V | --nightly] [--check]  # install a GitHub release
-//! forge --forge-version              # Forge's version, commit and channel
+//! forge --version | -V               # Forge's version, then the wrapped cargo's (-vV: both in full)
+//! forge --forge-version              # Forge's version, commit, channel, toolchains and host
 //! forge audit [--licenses] [--sbom cyclonedx|spdx]   # RustSec advisories, licenses, SBOM
 //! forge unused [--workspace]         # dependencies no source file names
 //! forge outdated [--root-deps-only]  # newer releases on crates.io
@@ -149,7 +150,9 @@ fn usage_text() -> &'static str {
          \x20 forge doctor                       check the installation (exits with 1 if it is broken)\n\
          \x20 forge self-update [--version vX.Y.Z | --nightly] [--check] [--force]\n\
          \x20                                    install the latest (or that) release from GitHub in ~/.forge\n\
-         \x20 forge --forge-version              Forge's version, commit and release channel\n\
+         \x20 forge --version | -V               Forge's version, then the version of the cargo it wraps\n\
+         \x20                                    (-vV: both in full, Forge's with its toolchains and host)\n\
+         \x20 forge --forge-version              Forge's version, commit, release channel, toolchains and host\n\
          \x20 forge audit [--lockfile P] [--db DIR] [--no-fetch] [--ignore ID].. [--deny-warnings]\n\
          \x20             [--licenses] [--sbom cyclonedx|spdx] [--sbom-out P] [--json]\n\
          \x20                                  RustSec advisories, licenses and SBOMs for Cargo.lock\n\
@@ -758,6 +761,59 @@ fn rustdoc_starts_with_options_or_an_argfile() {
     }
 }
 
+/// Whether `argv` asks for the version as cargo takes it: `[+TOOLCHAIN]`,
+/// then only `-V` / `--version`, with `-v` / `--verbose` (`-vV`) for the long
+/// form, which `Some` holds. Anything else on the line goes to cargo.
+fn version_request(argv: &[String]) -> Option<bool> {
+    let flags = match argv {
+        [tc, rest @ ..] if tc.len() > 1 && tc.starts_with('+') => rest,
+        _ => argv,
+    };
+    let (mut version, mut verbose) = (false, false);
+    for flag in flags {
+        match flag.as_str() {
+            "--version" => version = true,
+            "--verbose" => verbose = true,
+            short if short.len() > 1 && short.starts_with('-') && short[1..].bytes().all(|b| matches!(b, b'v' | b'V')) => {
+                version |= short.contains('V');
+                verbose |= short.contains('v');
+            }
+            _ => return None,
+        }
+    }
+    version.then_some(verbose)
+}
+
+#[test]
+fn version_requests_are_cargos_version_flags() {
+    let req = |items: &[&str]| version_request(&items.iter().map(|s| (*s).to_string()).collect::<Vec<_>>());
+    for short in [&["--version"][..], &["-V"], &["+nightly", "-V"], &["+1.100.1", "--version"]] {
+        assert_eq!(req(short), Some(false), "{short:?}");
+    }
+    for long in [&["-vV"][..], &["-Vv"], &["--version", "--verbose"], &["--verbose", "-V"], &["-v", "--version"], &["+nightly", "-vvV"]] {
+        assert_eq!(req(long), Some(true), "{long:?}");
+    }
+    // Not only the version: cargo's, as before.
+    for other in [
+        &[][..], &["+nightly"], &["-v"], &["--verbose"], &["+", "-V"], &["-V", "build"], &["build", "-V"], &["-V", "+nightly"],
+        &["--version", "--color", "never"], &["-qV"], &["-"], &["--forge-version"], &["version"], &["-V", "--"],
+    ] {
+        assert_eq!(req(other), None, "{other:?}");
+    }
+}
+
+/// `forge --version`: Forge's version on the first line, the one tool
+/// managers, scripts and bug reports read, then the version of the cargo
+/// Forge wraps, left out when that cargo does not run. Both in full with `-v`.
+fn version(argv: &[String], verbose: bool) -> ExitCode {
+    let info = self_update::BuildInfo::current();
+    println!("{}", if verbose { info.describe() } else { info.headline() });
+    if let Some(cargo) = front::cargo_version(argv) {
+        println!("{cargo}");
+    }
+    ExitCode::SUCCESS
+}
+
 fn help_for_forge_command(argv: &[String]) -> Option<Vec<String>> {
     match argv {
         [help, cmd] if help == "help" && FORGE_COMMANDS.contains(&cmd.as_str()) => Some(vec![cmd.clone(), "--help".into()]),
@@ -807,6 +863,9 @@ fn main() -> ExitCode {
             "cross" => dist::cross_cmd(&args),
             _ => unreachable!(),
         });
+    }
+    if let Some(verbose) = version_request(&argv) {
+        return version(&argv, verbose);
     }
     match argv.first().map(String::as_str) {
         None => return usage(),
