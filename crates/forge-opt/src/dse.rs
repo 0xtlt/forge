@@ -155,7 +155,8 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
         // Only writes to globally unread, non-escaping slots (or private slots at exits) could be dead.
         if let Some(alias) = AliasInfo::try_shared(f, !merged) {
             let exit_hit = !exit_slots.is_empty()
-                && exit_slots.iter().any(|s| alias.is_private(Base::Slot(StackSlot::new(s))));
+                && exit_slots.iter().any(|s| alias.is_private(Base::Slot(StackSlot::new(s))))
+                && may_have_dead_exit_write(f, cx, |s| alias.is_private(Base::Slot(s)), |v| alias.private_slot_of(f, v));
             if !exit_hit {
                 if written_slots.iter().all(|s| alias.escaped.contains(s)) {
                     return merged;
@@ -165,14 +166,23 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
                     return merged;
                 }
             }
-        } else if exit_slots.is_empty() {
+        } else {
             let (escaped, slot_of) = AliasInfo::slots(f);
-            if written_slots.iter().all(|s| escaped.contains(s)) {
-                return merged;
-            }
-            let read = read_slots(f, &slot_of);
-            if written_slots.iter().all(|s| escaped.contains(s) || read.contains(s)) {
-                return merged;
+            // Without the capture facts every slot may be private, and a read
+            // is only seen through an address `slot_of` knows.
+            let exit_hit = !exit_slots.is_empty()
+                && may_have_dead_exit_write(f, cx, |_| true, |v| match slot_of.get(f.resolve(v).index()) {
+                    Some(&s) if s.is_valid() => Ok(Some(s)),
+                    _ => Ok(None),
+                });
+            if !exit_hit {
+                if written_slots.iter().all(|s| escaped.contains(s)) {
+                    return merged;
+                }
+                let read = read_slots(f, &slot_of);
+                if written_slots.iter().all(|s| escaped.contains(s) || read.contains(s)) {
+                    return merged;
+                }
             }
         }
     }
@@ -516,6 +526,68 @@ fn dse(f: &mut Function, cx: &PassCtx, untouched: bool) -> bool {
         }
     }
     changed
+}
+
+/// Whether `dse` may find a write to a private slot at the end of a block
+/// that returns or traps that nothing after it in the block reads
+/// (`dead_at_exit`). `private` and `slot_read` may answer for more slots
+/// and see fewer reads than the alias facts `dse` uses: this only says no
+/// when `dse` finds none.
+fn may_have_dead_exit_write(
+    f: &Function,
+    cx: &PassCtx,
+    private: impl Fn(StackSlot) -> bool,
+    slot_read: impl Fn(Value) -> Result<Option<StackSlot>, ()>,
+) -> bool {
+    let nslots = f.slots.len();
+    let mut read_after = BitSet::new(nslots);
+    let mark = |l: &Loc, read_after: &mut BitSet| {
+        let slot = match l.base {
+            Base::Slot(s) => Ok(Some(s)),
+            Base::Unknown => Err(()),
+            Base::Val(v) => slot_read(v),
+            _ => Ok(None),
+        };
+        mark_slot(slot, read_after, nslots);
+    };
+    let dead = |l: &Loc, read_after: &BitSet| matches!(l.base, Base::Slot(s) if private(s) && !read_after.contains(s.index()));
+    for &b in &f.layout {
+        let insts = f.block_insts(b);
+        if !matches!(insts.last().map(|&i| f.inst(i)), Some(InstData::Return { .. } | InstData::Trap { .. })) {
+            continue;
+        }
+        read_after.clear();
+        for &i in insts.iter().rev() {
+            match *f.inst(i) {
+                InstData::Store { flags, value, addr, offset } => {
+                    if flags.contains(MemFlags::VOLATILE) {
+                        continue;
+                    }
+                    if dead(&loc(f, addr, offset as i64, f.value_type(value).bytes() as u64), &read_after) {
+                        return true;
+                    }
+                }
+                InstData::Load { ty, addr, offset, .. } => mark(&loc(f, addr, offset as i64, ty.bytes() as u64), &mut read_after),
+                InstData::MemOp { kind, args: [dst, src, len] } => {
+                    let size = memop_size(f, len);
+                    if dead(&loc(f, dst, 0, size), &read_after) {
+                        return true;
+                    }
+                    if kind != MemOpKind::Set {
+                        mark(&loc(f, src, 0, size), &mut read_after);
+                    }
+                }
+                InstData::AtomicLoad { addr, ty, .. } | InstData::AtomicRmw { addr, ty, .. } | InstData::AtomicCas { addr, ty, .. } => {
+                    mark(&loc(f, addr, 0, ty.bytes() as u64), &mut read_after);
+                }
+                InstData::Call { .. } | InstData::CallIndirect { .. } if cx.attrs.is_some() => {
+                    f.for_each_arg(i, |a| mark_slot(slot_read(a), &mut read_after, nslots));
+                }
+                _ => {}
+            }
+        }
+    }
+    false
 }
 
 /// The later writes `dse` remembers in a block: as many as the 16-byte
