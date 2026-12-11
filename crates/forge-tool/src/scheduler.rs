@@ -63,8 +63,48 @@ const WAIT: (Duration, Duration) = (Duration::from_millis(1), Duration::from_mil
 /// How long it waits before it looks at who holds the slots.
 const SUSPICION: Duration = Duration::from_secs(3);
 
+/// Opens a lock or state file of the scheduler, created if missing. A new
+/// one is private to its owner (`0600` on Unix): no other account may lock a
+/// slot, which builds would wait for, or rewrite the memory table.
 fn open(path: &Path) -> io::Result<File> {
-    File::options().create(true).truncate(false).read(true).write(true).open(path)
+    let mut options = File::options();
+    options.create(true).truncate(false).read(true).write(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    options.open(path)
+}
+
+/// Replaces the content of the scheduler's file `path`, created private
+/// like the ones [`open`] creates.
+fn write_private(path: &Path, data: &[u8]) -> io::Result<()> {
+    let mut options = File::options();
+    options.create(true).truncate(true).write(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    options.open(path)?.write_all(data)
+}
+
+/// Creates the scheduler's directory `root` private to its owner (`0700`),
+/// and `$FORGE_HOME` above it the same way when it is missing. An existing
+/// `$FORGE_HOME` keeps its mode: it is the user's. The scheduler's own
+/// directory, which earlier versions created `0755`, is made `0700` again
+/// when it is the user's: its files were created readable by everybody, and
+/// whoever can open a slot file can lock it.
+fn create_root(root: &Path) -> io::Result<()> {
+    crate::store::create_private_dir_all(root)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+        if let Ok(dir) = File::options().read(true).custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW).open(root)
+            && let Ok(md) = dir.metadata()
+            // SAFETY: `geteuid` cannot fail.
+            && md.uid() == unsafe { libc::geteuid() }
+            && md.mode() & 0o077 != 0
+        {
+            let _ = dir.set_permissions(fs::Permissions::from_mode(0o700));
+        }
+    }
+    Ok(())
 }
 
 /// `Ok(false)`: somebody else has it.
@@ -682,7 +722,7 @@ mod mem {
         if !try_lock_with_timeout(&lock, timeout)? {
             return Ok(None);
         }
-        let _ = fs::write(root.join("mem.mark"), unique_marker_token());
+        let _ = write_private(&root.join("mem.mark"), unique_marker_token().as_bytes());
         Ok(Some(lock))
     }
 
@@ -1252,7 +1292,7 @@ mod mem {
         if measured_bytes == 0 || job.crate_name.is_empty() {
             return;
         }
-        if fs::create_dir_all(root).is_err() {
+        if crate::store::create_private_dir_all(root).is_err() {
             return;
         }
         let Ok(lock) = open(&root.join("rss-weights.lock")) else { return };
@@ -1289,7 +1329,7 @@ mod mem {
             let _ = writeln!(out, "{krate}\t{profile}\t{bytes}\t{ts}");
         }
         let tmp = root.join(format!(".rss-weights-{}.tmp", unique_marker_token()));
-        if fs::write(&tmp, out).is_ok() {
+        if crate::store::create_private_file(&tmp).and_then(|mut file| file.write_all(out.as_bytes())).is_ok() {
             if fs::rename(&tmp, &path).is_err() {
                 let _ = fs::remove_file(&tmp);
             }
@@ -1553,7 +1593,7 @@ mod mem {
         }
         let active_dir = root.join("mem-active");
         if !active_dir.is_dir() {
-            fs::create_dir_all(&active_dir)?;
+            crate::store::create_private_dir_all(&active_dir)?;
         }
         let Some(lock) = lock_mem(root, acquire_timeout)? else {
             return Ok(ReserveOutcome::Busy(mem_mark(root)));
@@ -2165,8 +2205,9 @@ impl Build {
     /// `root`: the scheduler's directory.
     pub fn start(root: &Path, slots: usize, jobs: usize) -> io::Result<Build> {
         let builds = root.join("builds");
-        fs::create_dir_all(root.join("slots"))?;
-        fs::create_dir_all(&builds)?;
+        create_root(root)?;
+        crate::store::create_private_dir_all(&root.join("slots"))?;
+        crate::store::create_private_dir_all(&builds)?;
         // A directory whose owner nobody has locked is a dead build's: not
         // one that is just being made, under this lock.
         let making = open(&root.join("builds.lock"))?;
@@ -2184,7 +2225,11 @@ impl Build {
         }
         let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos());
         let dir = builds.join(format!("{}-{nanos}", std::process::id()));
-        fs::create_dir(&dir)?;
+        #[cfg_attr(not(unix), allow(unused_mut))]
+        let mut private = fs::DirBuilder::new();
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut private, 0o700);
+        private.create(&dir)?;
         let owner = Handle::new(open(&dir.join("owner"))?).lock_shared()?;
         if mem::memory_gating_enabled() {
             mem::sweep_stale_markers(root);
@@ -2692,6 +2737,60 @@ Cached:          8000000 kB
         assert!(matches!(res, mem::ReserveOutcome::Reserved(_)), "dead reservation must be pruned automatically");
         assert!(!active_dir.join("999999-0").exists(), "stale marker file should be removed");
         drop((res, build));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_scheduler_and_a_forge_home_it_creates_are_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |p: &Path| fs::symlink_metadata(p).unwrap().permissions().mode() & 0o777;
+        let dir = crate::store::test_dir("scheduler-private");
+        let home = dir.join("forge-home");
+        let root = home.join("scheduler");
+        let build = Build::start(&root, 2, 2).unwrap();
+        let scheduler = build.scheduler().kept_open().unwrap();
+        let permit = scheduler.acquire().unwrap();
+        let policy = mem::MemoryPolicy { budget_bytes: 2048 << 20, headroom_bytes: 256 << 20 };
+        let src = mem::PolicySource::Fixed { policy, live_available: 4096 << 20 };
+        let reserved = mem::try_reserve(&root, &src, 256 << 20).unwrap();
+        assert!(matches!(reserved, mem::ReserveOutcome::Reserved(_)));
+        mem::record_crate_rss(&root, &JobProfile::new("foo", "dev"), 512 << 20);
+
+        // No other account can lock a slot, or rewrite the memory table.
+        assert_eq!(mode(&home), 0o700);
+        assert_eq!(mode(&root), 0o700);
+        let mut seen = Vec::new();
+        let mut todo = vec![root.clone()];
+        while let Some(d) = todo.pop() {
+            for entry in fs::read_dir(&d).unwrap().flatten() {
+                let path = entry.path();
+                if entry.file_type().unwrap().is_dir() {
+                    assert_eq!(mode(&path), 0o700, "{}", path.display());
+                    todo.push(path.clone());
+                } else {
+                    assert_eq!(mode(&path), 0o600, "{}", path.display());
+                }
+                seen.push(path.strip_prefix(&root).unwrap().to_path_buf());
+            }
+        }
+        for name in ["slots/0", "slots/1", "waiting", "builds.lock", "mem.lock", "mem.mark", "mem-state.tsv", "rss-weights.lock", "rss-weights.tsv"] {
+            assert!(seen.contains(&PathBuf::from(name)), "{name} not in {seen:?}");
+        }
+        assert!(seen.iter().any(|p| p.starts_with("mem-active") && p != Path::new("mem-active")), "{seen:?}");
+        assert!(seen.iter().any(|p| p.starts_with("builds") && p.ends_with("owner")), "{seen:?}");
+        drop((reserved, permit, scheduler, build));
+
+        // An existing `$FORGE_HOME` keeps its mode, but the scheduler's
+        // directory an older version left open to others is made private.
+        let home = dir.join("existing-home");
+        let root = home.join("scheduler");
+        fs::create_dir_all(&root).unwrap();
+        fs::set_permissions(&home, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o755)).unwrap();
+        drop(Build::start(&root, 2, 2).unwrap());
+        assert_eq!(mode(&home), 0o755);
+        assert_eq!(mode(&root), 0o700);
         fs::remove_dir_all(dir).unwrap();
     }
 

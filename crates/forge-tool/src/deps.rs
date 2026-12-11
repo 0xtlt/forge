@@ -1170,7 +1170,7 @@ fn fetch_index(names: &[String]) -> Result<(), String> {
         }
         let Some(dest) = forge_cache(n) else { continue };
         if let Some(p) = dest.parent() {
-            let _ = fs::create_dir_all(p);
+            let _ = crate::store::create_private_dir_all(p);
         }
         let staged = dest.with_extension(format!("tmp-{}", std::process::id()));
         if fs::write(&staged, &text).is_ok() && fs::rename(&staged, &dest).is_err() {
