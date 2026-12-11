@@ -1481,6 +1481,126 @@ block0(v0: i64, v1: i8):
     assert_not(&t, "store");
 }
 
+/// `let mut l = *p; for _ in 0..n { ... } *p = l;` for `LocalVars {
+/// bit_buf: u64, num_bits: u32, dist: u32, counter: u32, num_extra: u8 }`
+/// (miniz_oxide's inflate state), copied in and out a word at a time.
+const WORD_COPIED_STRUCT: &str = r#"
+func @step(i64, i32, i64) export {
+  ss0 = slot 24 align 8
+block0(v0: i64, v1: i32, v20: i64):
+  v2 = load.i64 notrap aligned v0
+  v3 = stack_addr ss0
+  store notrap aligned stack v2, v3
+  v4 = load.i64 notrap aligned v0+8
+  store notrap aligned stack v4, v3+8
+  v5 = load.i64 notrap aligned v0+16
+  store notrap aligned stack v5, v3+16
+  v21 = iconst.i64 0
+  jump block1(v21)
+block1(v22: i64):
+  v6 = load.i32 notrap stack v3+8
+  v7 = iadd v6, v1
+  store notrap stack v7, v3+8
+  v8 = load.i32 notrap stack v3+12
+  v9 = load.i32 notrap stack v3+16
+  v10 = iadd v8, v9
+  store notrap stack v10, v3+12
+  v11 = load.i8 notrap stack v3+20
+  v12 = iconst.i8 1
+  v13 = iadd v11, v12
+  store notrap stack v13, v3+20
+  v23 = iconst.i64 1
+  v24 = iadd v22, v23
+  v25 = icmp ult v24, v20
+  brif v25, block1(v24), block2
+block2:
+  v14 = load.i64 notrap aligned stack v3
+  store notrap aligned v14, v0
+  v15 = load.i64 notrap aligned stack v3+8
+  store notrap aligned v15, v0+8
+  v16 = load.i64 notrap aligned stack v3+16
+  store notrap aligned v16, v0+16
+  return
+}
+func @main(i64, i64, i64, i32, i64) -> i64, i64, i64 export {
+  ss0 = slot 24 align 8
+block0(v0: i64, v1: i64, v2: i64, v3: i32, v8: i64):
+  v4 = stack_addr ss0
+  store v0, v4
+  store v1, v4+8
+  store v2, v4+16
+  call @step(v4, v3, v8)
+  v5 = load.i64 v4
+  v6 = load.i64 v4+8
+  v7 = load.i64 v4+16
+  return v5, v6, v7
+}
+"#;
+
+fn word_copied_struct_runs() -> Vec<(&'static str, Vec<Val>)> {
+    vec![
+        ("main", vec![Val::i64(1), Val::i64(0x0000_0007_0000_0005), Val::i64(0x7766_55fe_0000_0009), Val::i32(3), Val::i64(1)]),
+        ("main", vec![Val::i64(-1), Val::i64(-1), Val::i64(-1), Val::i32(-1), Val::i64(3)]),
+    ]
+}
+
+/// [`WORD_COPIED_STRUCT`] with the fields updated once, as often as the
+/// copies run.
+fn word_copied_struct_once() -> String {
+    WORD_COPIED_STRUCT
+        .replace("  v21 = iconst.i64 0\n  jump block1(v21)\nblock1(v22: i64):\n", "")
+        .replace("  v23 = iconst.i64 1\n  v24 = iadd v22, v23\n  v25 = icmp ult v24, v20\n  brif v25, block1(v24), block2\nblock2:\n", "")
+}
+
+#[test]
+fn sroa_splits_a_word_copy_at_the_fields_a_loop_uses() {
+    let m = passes(WORD_COPIED_STRUCT, &["sroa"]);
+    check_runs(WORD_COPIED_STRUCT, &m, &word_copied_struct_runs());
+    let t = text(&m, "step");
+    // Each u32 field is its own value, with no shifts.
+    assert_not(&t, "stack_addr");
+    assert_not(&t, "ishl");
+    assert_not(&t, "ushr");
+    assert_has(&t, "load.i32 notrap aligned v0+8");
+    assert_has(&t, "load.i32 notrap aligned v0+12");
+    assert_eq!(t.lines().filter(|l| l.trim_start().starts_with("store") && l.ends_with(", v0+12")).count(), 1, "{t}");
+    // `num_extra` is a byte of its own; the padding after it moves apart.
+    assert_has(&t, "load.i8 notrap aligned v0+20");
+    assert_has(&t, "load.i8 notrap aligned v0+21");
+    assert_has(&t, "load.i16 notrap aligned v0+22");
+    assert_not(&t, "load.i32 notrap aligned v0+20");
+    assert_eq!(count(&t, "load."), 7, "{t}");
+    let m = opt(WORD_COPIED_STRUCT, OptLevel::O2, &word_copied_struct_runs());
+    assert_not(&text(&m, "step"), "ishl");
+}
+
+#[test]
+fn sroa_keeps_a_word_copy_its_fields_use_no_more_often() {
+    // Without the loop the fields run once per copy: splitting would only
+    // add loads and stores (and, inlined, cut the copied memory into more
+    // fields than it has).
+    let src = word_copied_struct_once();
+    assert!(!src.contains("block1"), "{src}");
+    let m = passes(&src, &["sroa"]);
+    check_runs(&src, &m, &word_copied_struct_runs());
+    let t = text(&m, "step");
+    assert_has(&t, "load.i64 notrap aligned v0+8");
+    assert_not(&t, "load.i32 notrap aligned v0+12");
+}
+
+#[test]
+fn sroa_keeps_a_word_copy_whose_value_has_other_uses() {
+    // The loaded word is also returned: the copy stays one word.
+    let src = WORD_COPIED_STRUCT
+        .replace("func @step(i64, i32, i64) export {", "func @step(i64, i32, i64) -> i64 export {")
+        .replace("  store notrap aligned v16, v0+16\n  return\n", "  store notrap aligned v16, v0+16\n  return v4\n")
+        .replace("  call @step(v4, v3, v8)\n", "  v9 = call @step(v4, v3, v8)\n");
+    assert!(src.contains("return v4"), "{src}");
+    let m = passes(&src, &["sroa"]);
+    check_runs(&src, &m, &word_copied_struct_runs());
+    assert_has(&text(&m, "step"), "load.i64 notrap aligned v0+8");
+}
+
 #[test]
 fn sroa_promotes_across_loops_and_diamonds() {
     // let mut s = (0, 0); for i in 0..n { if i & 1 { s.0 += i } else { s.1 += i } }
@@ -5474,6 +5594,142 @@ block0(v0: i64, v1: f64, v2: f64):
     let (s1, l, s2, s3) = (t.find("store v7").unwrap(), t.find("load.f64").unwrap(), t.find("store v9").unwrap(), t.find("store v15").unwrap());
     assert!(s1 < l && l < s2 && s2 < s3, "{t}");
     let _ = Val::u64(0);
+}
+
+#[test]
+fn fsched_starts_every_division_chain_before_the_updates() {
+    // Three n-body pairs: each pair's differences stay live until its
+    // velocity updates. Past the pressure cap the third pair used to wait
+    // for the first pairs' updates; a ready chain to the divider now goes
+    // first.
+    use forge_interp::Val;
+    let src = r#"
+func @f(i64, f64, f64, f64, f64, f64, f64, f64, f64, f64, f64, f64, f64, f64) -> f64 export {
+block0(v0: i64, v1: f64, v2: f64, v3: f64, v4: f64, v5: f64, v6: f64, v7: f64, v8: f64, v9: f64, v10: f64, v11: f64, v12: f64, v13: f64):
+  v14 = fsub v1, v2
+  v15 = fsub v2, v3
+  v16 = fsub v3, v1
+  v17 = fmul v14, v14
+  v18 = fmul v15, v15
+  v19 = fadd v17, v18
+  v20 = fmul v16, v16
+  v21 = fadd v19, v20
+  v22 = sqrt.f64 v21
+  v23 = fmul v21, v22
+  v24 = fdiv v7, v23
+  v25 = fmul v14, v24
+  v26 = fsub v8, v25
+  v27 = fmul v15, v24
+  v28 = fsub v9, v27
+  v29 = fmul v16, v24
+  v30 = fsub v10, v29
+  v31 = fsub v1, v4
+  v32 = fsub v4, v6
+  v33 = fsub v6, v1
+  v34 = fmul v31, v31
+  v35 = fmul v32, v32
+  v36 = fadd v34, v35
+  v37 = fmul v33, v33
+  v38 = fadd v36, v37
+  v39 = sqrt.f64 v38
+  v40 = fmul v38, v39
+  v41 = fdiv v7, v40
+  v42 = fmul v31, v41
+  v43 = fsub v11, v42
+  v44 = fmul v32, v41
+  v45 = fsub v12, v44
+  v46 = fmul v33, v41
+  v47 = fsub v13, v46
+  v48 = fsub v4, v5
+  v49 = fsub v5, v6
+  v50 = fsub v6, v4
+  v51 = fmul v48, v48
+  v52 = fmul v49, v49
+  v53 = fadd v51, v52
+  v54 = fmul v50, v50
+  v55 = fadd v53, v54
+  v56 = sqrt.f64 v55
+  v57 = fmul v55, v56
+  v58 = fdiv v7, v57
+  v59 = fmul v48, v58
+  v60 = fsub v26, v59
+  v61 = fmul v49, v58
+  v62 = fsub v28, v61
+  v63 = fmul v50, v58
+  v64 = fsub v30, v63
+  store v60, v0
+  store v62, v0+8
+  store v64, v0+16
+  store v43, v0+24
+  store v45, v0+32
+  store v47, v0+40
+  return v58
+}
+func @main(f64, f64, f64, f64, f64, f64, f64) -> f64, f64, f64, f64 export {
+  ss0 = slot 48 align 8
+block0(v0: f64, v1: f64, v2: f64, v3: f64, v4: f64, v5: f64, v6: f64):
+  v7 = stack_addr ss0
+  v8 = call @f(v7, v0, v1, v2, v3, v4, v5, v6, v1, v2, v3, v4, v5, v0)
+  v9 = load.f64 v7
+  v10 = load.f64 v7+16
+  v11 = load.f64 v7+40
+  return v8, v9, v10, v11
+}
+"#;
+    let m = passes(src, &["fsched"]);
+    let t = text(&m, "f");
+    let first_update = t.find("fsub v8,").unwrap();
+    let roots: Vec<usize> = t.match_indices("= sqrt").map(|(at, _)| at).collect();
+    assert_eq!(roots.len(), 3, "{t}");
+    assert!(roots.iter().all(|&at| at < first_update), "a square root after the first update:\n{t}");
+    let args = [1.5, -0.25, 3.0, 0.75, 2.0, -1.0, 0.01].map(Val::f64).to_vec();
+    check_runs(src, &m, &[("main", args)]);
+}
+
+#[test]
+fn fsched_orders_a_recurrence_by_its_steady_state() {
+    // Mandelbrot's inner loop as written: the escape test's sum and
+    // `tr - ti` come before `zr * zi`, which starts the longest chain to
+    // the next turn (`zi`, then its square). In the steady state it starts
+    // first.
+    use forge_interp::Val;
+    let src = r#"
+func @f(f64, f64) -> i32 export {
+block0(v0: f64, v1: f64):
+  v2 = fconst.f64 0x0000000000000000
+  v3 = iconst.i32 0
+  jump block1(v2, v2, v2, v2, v3)
+block1(v10: f64, v11: f64, v12: f64, v13: f64, v14: i32):
+  v15 = fadd v12, v13
+  v16 = fsub v12, v13
+  v17 = fmul v10, v11
+  v18 = fadd v17, v17
+  v19 = fadd v18, v1
+  v20 = fadd v16, v0
+  v21 = fmul v20, v20
+  v22 = fmul v19, v19
+  v23 = iconst.i32 1
+  v24 = iadd v14, v23
+  v25 = fconst.f64 0x4010000000000000
+  v26 = fcmp le v15, v25
+  v27 = iconst.i32 50
+  v28 = icmp ult v24, v27
+  v29 = band v26, v28
+  brif v29, block1(v20, v19, v21, v22, v24), block2
+block2:
+  return v24
+}
+"#;
+    let m = passes(src, &["fsched"]);
+    let t = text(&m, "f");
+    // The printer numbers the values in their order in the source: the
+    // block's params are v4 to v8.
+    let at = |s: &str| t.find(s).unwrap_or_else(|| panic!("{s}:\n{t}"));
+    let first = t[at("\nblock1(") + 1..].lines().nth(1).unwrap();
+    assert!(first.ends_with("= fmul v4, v5"), "{t}");
+    assert!(at("= fmul v4, v5") < at("= fadd v6, v7") && at("= fmul v4, v5") < at("= fsub v6, v7"), "{t}");
+    let runs: Vec<_> = [(-0.5, 0.5), (0.3, 0.6), (-1.5, 0.0), (2.0, 2.0)].iter().map(|&(x, y)| ("f", vec![Val::f64(x), Val::f64(y)])).collect();
+    check_runs(src, &m, &runs);
 }
 
 #[test]
@@ -13237,7 +13493,10 @@ fn wide_readonly_predicate_inlines_without_charging_for_every_arm() {
 fn late_readonly_match_predicate_inlines_in_probe_loops() {
     use std::fmt::Write;
     for (cases, volatile, inlined, extra) in [(24, "", true, 0), (24, "", false, 64), (24, "", false, 100), (24, "volatile ", false, 0), (96, "", false, 0)] {
-        let mut predicate = String::from("func @eq(i64, i64) -> i8 local {\nblock0(env: i64, index: i64):\n  key = load.i64 env\n  mask = iconst.i64 31\n  tag = band index, mask\n  switch tag, block999 [");
+        // The mask leaves the switch a default to take: a switch that
+        // covers its selector loses its dead cases.
+        let mask = format!("  mask = iconst.i64 {}", (cases + 1usize).next_power_of_two() - 1);
+        let mut predicate = format!("func @eq(i64, i64) -> i8 local {{\nblock0(env: i64, index: i64):\n  key = load.i64 env\n{mask}\n  tag = band index, mask\n  switch tag, block999 [");
         for i in 0..cases {
             if i != 0 { predicate.push_str(", "); }
             write!(predicate, "{i}: block{}", i + 1).unwrap();
@@ -13250,7 +13509,7 @@ fn late_readonly_match_predicate_inlines_in_probe_loops() {
         let mut prefix = String::from("  mix0 = bxor env, index\n");
         for i in 1..=extra { writeln!(prefix, "  mix{i} = imul mix{}, index", i - 1).unwrap(); }
         if extra != 0 {
-            predicate = predicate.replace("  mask = iconst.i64 31", &(prefix + "  mask = iconst.i64 31"));
+            predicate = predicate.replace(&mask, &(prefix + &mask));
             for i in 0..cases {
                 predicate = predicate.replace(&format!("  x{i} = bxor a{i}, k{i}"), &format!("  mixa{i} = bxor a{i}, mix{extra}\n  x{i} = bxor mixa{i}, k{i}"));
             }

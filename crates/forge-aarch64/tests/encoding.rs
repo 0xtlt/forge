@@ -1069,6 +1069,35 @@ fn identical_jump_table_targets_collapse_after_tail_merging() {
     assert_eq!(indirect, 0, "{code:02x?}");
 }
 
+/// `match len & 3 { 0 => {}, 1 => .., 2 => .., 3 => .. }` storing the bytes
+/// left after a copy, as `miniz_oxide`'s `transfer` does, with `cases`
+/// arms (the last ones store at further offsets).
+fn storing_switch(cases: u32) -> String {
+    use std::fmt::Write as _;
+    let list = (0..cases).map(|k| format!("{k}: block{}", k + 1)).collect::<Vec<_>>().join(", ");
+    let mut ir = format!("func @tail(i64, i64, i8) export {{\nblock0(n: i64, p: i64, b: i8):\n  switch n, block{} [{list}]\n", cases + 1);
+    for k in 0..cases {
+        writeln!(ir, "block{}:", k + 1).unwrap();
+        for at in 0..k {
+            writeln!(ir, "  store b, p+{at}").unwrap();
+        }
+        ir.push_str("  return\n");
+    }
+    write!(ir, "block{}:\n  return\n}}\n", cases + 1).unwrap();
+    ir
+}
+
+#[test]
+fn small_switches_over_stores_branch_on_compares() {
+    let indirect = |w: &[u32]| w.iter().filter(|&&w| w & 0xffff_fc1f == 0xd61f_0000).count();
+    for triple in AARCH64_TARGETS {
+        let few = code_words(&compile_one(triple, &storing_switch(4), "tail").code);
+        assert_eq!(indirect(&few), 0, "{triple}: {few:08x?}");
+        let many = code_words(&compile_one(triple, &storing_switch(10), "tail").code);
+        assert_eq!(indirect(&many), 1, "{triple}: {many:08x?}");
+    }
+}
+
 #[test]
 fn boolean_comparisons_use_conditional_compare() {
     use forge_codegen::{CodegenContext, Triple};

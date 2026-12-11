@@ -32,14 +32,10 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
     if f.slots.is_empty() {
         return false;
     }
-    // Only a copy from a data symbol can initialize a slot to constant
-    // data. Other copies need no whole-function constant-copy analysis.
-    let c = f.layout_insts().any(|(_, i)| match *f.inst(i) {
-        InstData::MemOp { kind: MemOpKind::Copy, args: [_, src, _] } => {
-            matches!(f.value_inst_data(src), Some(InstData::SymbolAddr { sym: Symbol::Data(_), .. }))
-        }
-        _ => false,
-    }) && crate::slotfwd::const_copies(f, cx);
+    // Only a copy from a data symbol (whole, or a store of a piece loaded
+    // from one) can initialize a slot to constant data. Other copies need
+    // no whole-function constant-copy analysis.
+    let c = f.layout_insts().any(|(_, i)| crate::slotfwd::is_const_copy_candidate(f, i)) && crate::slotfwd::const_copies(f, cx);
     let a = crate::slotfwd::run(f, cx);
     sroa(f) | a | c
 }
@@ -621,6 +617,11 @@ pub fn sroa(f: &mut Function) -> bool {
             break;
         }
         crate::dce::dce(f);
+        ir_changed = true;
+        an = analyze(f, rpo, an.derived);
+        regions = restrict(f, cfg, entry, &mut an, &mut reach);
+    }
+    if split_wide_copies(f, &an, &regions) {
         ir_changed = true;
         an = analyze(f, rpo, an.derived);
         regions = restrict(f, cfg, entry, &mut an, &mut reach);
@@ -1805,6 +1806,188 @@ fn split_wide_const_stores(f: &mut Function, an: &Analysis, regions: &[Option<Bi
                 out.push(ci);
                 let si = f.make_inst(InstData::Store { flags, value: cv, addr, offset: offset + rel as i32 }, &[]);
                 out.push(si);
+            }
+        }
+        f.blocks[b.index()].insts = out;
+    }
+    true
+}
+
+/// Where a wide integer access `a` of a slot is cut by the narrower
+/// accesses overlapping it (relative to `a`, with `0` and its size).
+/// `None` unless one of those accesses is `oftener` than `a`.
+fn narrower_cuts(su: &SlotUses, a: &Access, oftener: impl Fn(Inst) -> bool) -> Option<SmallVec<[i64; 8]>> {
+    let len = i64::from(a.ty.bytes());
+    let mut cuts: SmallVec<[i64; 8]> = SmallVec::from_slice(&[0, len]);
+    let mut hot = false;
+    for b in &su.accesses {
+        let b_len = i64::from(b.ty.bytes());
+        if b_len >= len || b.off + b_len <= a.off || b.off >= a.off + len {
+            continue;
+        }
+        cuts.extend([(b.off - a.off).max(0), (b.off + b_len - a.off).min(len)]);
+        hot |= oftener(b.inst);
+    }
+    hot.then_some(cuts)
+}
+
+/// A copy's pieces: (offset relative to the copy, type).
+type Pieces = SmallVec<[(i64, Type); 8]>;
+
+/// The pieces a copy is split into at `cuts`: naturally aligned integer
+/// chunks. Bytes no narrower access covers (padding) are pieces of their
+/// own: joined to a field, they would make it wider, merged into with a
+/// mask at each of its stores.
+fn copy_pieces(mut cuts: SmallVec<[i64; 8]>) -> Pieces {
+    cuts.sort_unstable();
+    cuts.dedup();
+    let mut pieces = SmallVec::new();
+    for w in cuts.windows(2) {
+        let (mut p, end) = (w[0], w[1]);
+        while p < end {
+            let sz = [8i64, 4, 2, 1].into_iter().find(|&s| s <= end - p && p % s == 0).unwrap();
+            pieces.push((p, Type::int(sz as u32 * 8).unwrap()));
+            p += sz;
+        }
+    }
+    pieces
+}
+
+/// A wide integer copy between a slot and other memory, either way
+/// (`t = load.i64 p; store t, ss+8` or `t = load.i64 ss+8; store t, p`, `t`
+/// used by nothing else), where other accesses read or write narrower parts
+/// of the range: `let mut l = *local_vars;` and `*local_vars = l;` move
+/// `miniz_oxide`'s `LocalVars { bit_buf: u64, num_bits: u32, dist: u32,
+/// counter: u32, num_extra: u8 }` a word at a time, which would make
+/// `num_bits` and `dist` one 64-bit field reached with shifts and masks on
+/// every access in the decoding loop. The copy is split at the narrower
+/// accesses' edges instead (as [`expand_memops`] splits a `memcpy`): the
+/// same bytes move, loaded where the load was and stored where the store
+/// was, and each field keeps its own width.
+///
+/// That pays where a narrower access runs in a loop the copy is not in
+/// (the fields of the decoding loop, copied in before it and out after).
+/// A copy run as often as the fields stays whole, and so does one between
+/// two slots: `ppv_lite86`'s `u32x4` lanes are copied a word at a time
+/// from `rand_chacha`'s state, which once inlined is a slot of 32 words
+/// whose copies [`expand_memops`] cuts at those words.
+fn split_wide_copies(f: &mut Function, an: &Analysis, regions: &[Option<BitSet>]) -> bool {
+    let ana = analyses_loops(f);
+    let li = ana.li();
+    let mut iblock: Option<Vec<Block>> = None;
+    // (load, store) of each copy to split, with the cuts of the slot sides
+    // (relative to the copy).
+    type Plan = (Inst, Inst, SmallVec<[i64; 8]>);
+    let mut plans: Vec<Plan> = Vec::new();
+    let mut uses: Option<Vec<u32>> = None;
+    let mut store_of: Option<std::collections::HashMap<Value, Inst>> = None;
+    for (si, su) in an.slots.iter().enumerate() {
+        if su.bad || regions[si].is_some() || !su.memops.is_empty() || f.slots[si].size > 128 || su.accesses.len() < 2 {
+            continue;
+        }
+        for a in &su.accesses {
+            if !matches!(a.ty, Type::I16 | Type::I32 | Type::I64) {
+                continue;
+            }
+            if li.loops.is_empty() {
+                return false;
+            }
+            let iblock = iblock.get_or_insert_with(|| inst_blocks(f));
+            let block_of = |i: Inst| iblock.get(i.index()).copied().filter(|b| b.is_valid());
+            let Some(at) = block_of(a.inst) else { continue };
+            let oftener = |i: Inst| {
+                block_of(i).and_then(|b| li.block_loop[b.index()]).is_some_and(|k| !li.loops[k as usize].blocks.contains(&at))
+            };
+            let Some(cuts) = narrower_cuts(su, a, oftener) else { continue };
+            let uses = uses.get_or_insert_with(|| use_counts(f));
+            let pair = if a.store {
+                let InstData::Store { flags, value, .. } = *f.inst(a.inst) else { continue };
+                let v = f.resolve(value);
+                match f.value_inst(v) {
+                    Some(l) if !flags.contains(MemFlags::VOLATILE)
+                        && uses[v.index()] == 1
+                        && matches!(*f.inst(l), InstData::Load { ty, flags, .. } if ty == a.ty && !flags.contains(MemFlags::VOLATILE)) =>
+                    {
+                        (l, a.inst)
+                    }
+                    _ => continue,
+                }
+            } else {
+                let InstData::Load { flags, .. } = *f.inst(a.inst) else { continue };
+                let r = f.first_result(a.inst);
+                if flags.contains(MemFlags::VOLATILE) || uses[r.index()] != 1 {
+                    continue;
+                }
+                let store_of = store_of.get_or_insert_with(|| {
+                    let mut m = std::collections::HashMap::new();
+                    for (_, i) in f.layout_insts() {
+                        if let InstData::Store { flags, value, .. } = *f.inst(i)
+                            && !flags.contains(MemFlags::VOLATILE)
+                        {
+                            m.insert(f.resolve(value), i);
+                        }
+                    }
+                    m
+                });
+                match store_of.get(&r) {
+                    Some(&st) => (a.inst, st),
+                    None => continue,
+                }
+            };
+            match plans.iter_mut().find(|p| p.0 == pair.0) {
+                Some(p) => p.2.extend(cuts),
+                None => plans.push((pair.0, pair.1, cuts)),
+            }
+        }
+    }
+    // Pieces per plan; a copy that stays whole is dropped.
+    let mut todo: Vec<(Inst, Inst, Pieces)> = Vec::new();
+    for (l, st, cuts) in plans {
+        let pieces = copy_pieces(cuts);
+        let (InstData::Load { addr: la, offset: lo, .. }, InstData::Store { addr: sa, offset: so, .. }) = (*f.inst(l), *f.inst(st)) else { continue };
+        // Between two slots, the other one keeps its own fields: its wide
+        // copies are what `expand_memops` cuts a `memcpy` of it by.
+        if an.derived(f, la).is_some() && an.derived(f, sa).is_some() {
+            continue;
+        }
+        let last = pieces.last().map_or(0, |&(p, _)| p as i32);
+        if pieces.len() > 1 && lo.checked_add(last).is_some() && so.checked_add(last).is_some() {
+            todo.push((l, st, pieces));
+        }
+    }
+    if todo.is_empty() {
+        return false;
+    }
+    // The narrower loads go where the load was and the stores where the
+    // store was; make every piece first (the store's block may come
+    // before the load's in the layout).
+    let mut at: std::collections::HashMap<Inst, Vec<Inst>> = std::collections::HashMap::new();
+    for (l, st, pieces) in todo {
+        let InstData::Load { flags: lf, addr: la, offset: lo, .. } = *f.inst(l) else { unreachable!() };
+        let InstData::Store { flags: sf, addr: sa, offset: so, .. } = *f.inst(st) else { unreachable!() };
+        // Each piece sits at a multiple of its width from the start of the
+        // wider access: an aligned access stays aligned.
+        let (lf, sf) = (lf.without(MemFlags::BOOL), sf.without(MemFlags::BOOL));
+        let mut loads = Vec::with_capacity(pieces.len());
+        let mut stores = Vec::with_capacity(pieces.len());
+        for &(p, ty) in &pieces {
+            let (li, lv) = make1(f, InstData::Load { ty, flags: lf, addr: la, offset: lo + p as i32 }, ty);
+            loads.push(li);
+            stores.push(f.make_inst(InstData::Store { flags: sf, value: lv, addr: sa, offset: so + p as i32 }, &[]));
+        }
+        at.insert(l, loads);
+        at.insert(st, stores);
+    }
+    for b in f.layout.clone() {
+        if !f.block_insts(b).iter().any(|i| at.contains_key(i)) {
+            continue;
+        }
+        let old = std::mem::take(&mut f.blocks[b.index()].insts);
+        let mut out = Vec::with_capacity(old.len() + 8);
+        for i in old {
+            match at.get(&i) {
+                Some(new) => out.extend_from_slice(new),
+                None => out.push(i),
             }
         }
         f.blocks[b.index()].insts = out;

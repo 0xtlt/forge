@@ -768,7 +768,13 @@ pub fn finish(lc: &mut LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function, d
             }
             continue;
         }
-        let mut align = 4u32.max(loop_align);
+        // A function whose loops got aligned starts on a 64-byte line: where
+        // its loops and branches fall in the front end's fetch lines is
+        // then its own, rather than shifted by the size of whatever code
+        // the object puts before it (all of a program's code often shares
+        // one section). On an M4 the same `miniz_oxide` inflate loop ran
+        // 0.98x to 1.10x LLVM's time depending on that phase alone.
+        let mut align = if loop_align > 0 { FN_LOOP_ALIGN } else { 4 };
         if ok && !ec.pool.is_empty() {
             align = align.max(append_literals(&mut ec.code, &mut ec.pool, 0));
             for &(at, idx) in ec.pool_fix.iter() {
@@ -2832,6 +2838,9 @@ fn block_in_loop(lc: &LowerCtx, ir_block: u32, target_loop: u32) -> bool {
     }
     false
 }
+
+/// Alignment of a function with an aligned loop (see [`finish`]).
+const FN_LOOP_ALIGN: u32 = 64;
 
 /// Aligns genuine non-cold loop headers by inserting AArch64 `nop`
 /// (`0xd503201f`) padding after post-emission optimizations and before final
@@ -9070,8 +9079,9 @@ block2(res: i64):
         assert!(straight.code.len() >= 16);
         assert_eq!(straight.align, 4);
 
+        // Its loop is aligned, so the function starts on a 64-byte line.
         let tight = compile("tight_loop", &mut ctx);
-        assert!(tight.align == 16 || tight.align == 32);
+        assert_eq!(tight.align, FN_LOOP_ALIGN);
 
         let cold = compile("cold_loop", &mut ctx);
         assert_eq!(cold.align, 4);
