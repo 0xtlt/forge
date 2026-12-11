@@ -3544,6 +3544,105 @@ block0(v0: i8):
         assert_eq!(c.insts.iter().filter(|i| matches!(i, MInst::Cmov { .. })).count(), 1, "{:?}", c.insts);
     }
 
+    /// Lowers the only function of `ir` and checks what the register
+    /// allocator requires of the result: no register is read before an
+    /// instruction of the same block defines it.
+    fn lower_defs_first(ir: &str) -> super::super::LowerCtx {
+        let m = forge_ir::parse::parse_module(ir).unwrap();
+        forge_ir::verify::verify_module(&m).unwrap();
+        let (_, f) = m.defined_funcs().next().unwrap();
+        let mut c = super::super::LowerCtx::default();
+        Lower { f, decls: &m.decls, c: &mut c, darwin: false, cur_block: 0, cur_pos: 0 }.run().unwrap();
+        for mb in &c.mblocks {
+            let (start, end) = (mb.start as usize, mb.end as usize);
+            let mut def_at = std::collections::HashMap::new();
+            for i in start..end {
+                let mut mi = c.insts[i];
+                mi.visit_operands(&c.call_infos, &mut |r, k| {
+                    if let (Some(v), forge_codegen::OperandKind::Def | forge_codegen::OperandKind::EarlyDef) = (r.as_vreg(), k) {
+                        def_at.entry(v.index()).or_insert(i);
+                    }
+                });
+            }
+            for i in start..end {
+                let mut mi = c.insts[i];
+                mi.visit_operands(&c.call_infos, &mut |r, k| {
+                    if let (Some(v), forge_codegen::OperandKind::Use) = (r.as_vreg(), k)
+                        && let Some(&d) = def_at.get(&v.index())
+                    {
+                        assert!(d < i, "%{} read by {i} and defined by {d}: {:?}", v.index(), &c.insts[start..end]);
+                    }
+                });
+            }
+        }
+        c
+    }
+
+    /// `x.saturating_add(1)` passed to a jump: the select is sunk to the
+    /// jump, and the add moves there with it to set the carry it reads
+    /// (`add; cmovb`, no `setb`), its sum read by the jump after it.
+    #[test]
+    fn a_select_sunk_into_a_jump_reads_the_overflow_flags() {
+        let c = lower_defs_first(
+            r#"
+func @f(i32) -> i32 export {
+block0(v0: i32):
+  v1 = iconst.i32 1
+  v2, v3 = uadd_overflow v0, v1
+  v4 = iconst.i32 -1
+  v5 = select v3, v4, v2
+  jump block1(v5, v2)
+block1(v6: i32, v7: i32):
+  v8 = bxor v6, v7
+  return v8
+}
+"#,
+        );
+        assert!(!c.insts.iter().any(|i| matches!(i, MInst::Setcc { .. })), "{:?}", c.insts);
+        assert_eq!(c.insts.iter().filter(|i| matches!(i, MInst::Cmov { .. })).count(), 1, "{:?}", c.insts);
+    }
+
+    /// The same select, the sum also read before the jump: by an
+    /// instruction of its own, or by a jump argument sunk ahead of the
+    /// select. The add cannot move to the jump (it would define the sum
+    /// after those reads: "vreg used before its definition").
+    #[test]
+    fn an_overflow_sum_read_before_a_sunk_select_is_defined_first() {
+        for ir in [
+            r#"
+func @f(i32, i32) -> i32 export {
+block0(v0: i32, v1: i32):
+  v2 = iconst.i32 1
+  v3, v4 = uadd_overflow v0, v2
+  v5 = iconst.i32 -1
+  v6 = select v4, v5, v3
+  v7 = isub v1, v3
+  jump block1(v6)
+block1(v8: i32):
+  v9 = bxor v8, v7
+  return v9
+}
+"#,
+            r#"
+func @f(i32, i32) -> i32 export {
+block0(v0: i32, v1: i32):
+  v2 = iconst.i32 1
+  v3, v4 = uadd_overflow v0, v2
+  v5 = iconst.i32 -1
+  v6 = select v4, v5, v3
+  v7 = isub v1, v3
+  jump block1(v7, v6)
+block1(v8: i32, v9: i32):
+  v10 = bxor v8, v9
+  return v10
+}
+"#,
+        ] {
+            let c = lower_defs_first(ir);
+            assert_eq!(c.insts.iter().filter(|i| matches!(i, MInst::Cmov { .. })).count(), 1, "{:?}", c.insts);
+        }
+    }
+
     #[test]
     fn prefetch_is_a_native_hint_without_call_or_flag_clobbers() {
         for (locality, expected) in [(0, 0), (1, 3), (2, 2), (3, 1)] {
