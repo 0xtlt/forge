@@ -124,7 +124,7 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
 /// floating-point recurrence.
 fn schedule_blocks(f: &mut Function) -> bool {
     let mut changed = false;
-    let mut incoming: Option<crate::util::IncomingEdges> = None;
+    let mut incoming: Option<(crate::util::IncomingEdges, FxHashMap<Inst, Block>)> = None;
     for bi in 0..f.layout.len() {
         let b = f.layout[bi];
         let insts = f.block_insts(b);
@@ -137,8 +137,11 @@ fn schedule_blocks(f: &mut Function) -> bool {
             && !f.block_params(b).is_empty()
             && insts.iter().filter(|&&i| fp_arith(f.inst(i))).count() >= 3
         {
-            let inc = incoming.get_or_insert_with(|| crate::util::incoming_edges(f));
-            changed |= schedule_recurrence(f, b, inc);
+            let (inc, tb) = incoming.get_or_insert_with(|| {
+                let tb: FxHashMap<Inst, Block> = f.layout.iter().filter_map(|&x| Some((f.terminator(x)?, x))).collect();
+                (crate::util::incoming_edges(f), tb)
+            });
+            changed |= schedule_recurrence(f, b, inc, tb);
         }
     }
     changed
@@ -160,14 +163,14 @@ fn schedule_blocks(f: &mut Function) -> bool {
 /// times (among equals, an operation using the one just placed first, so a
 /// chain stays together, then the original order); everything else stays
 /// where it is. Only the order changes, never an operation.
-fn schedule_recurrence(f: &mut Function, b: Block, inc: &crate::util::IncomingEdges) -> bool {
+fn schedule_recurrence(f: &mut Function, b: Block, inc: &crate::util::IncomingEdges, tb: &FxHashMap<Inst, Block>) -> bool {
     let Some(term) = f.terminator(b) else { return false };
     // The back edge: from the block itself, or from a block entered only
     // from it.
     let mut back: Option<ValueList> = None;
     for &(t, k) in &inc[b.index()] {
         let is_back = t == term
-            || f.layout.iter().find(|&&x| f.terminator(x) == Some(t)).is_some_and(|&l| {
+            || tb.get(&t).is_some_and(|&l| {
                 let into = &inc[l.index()];
                 !into.is_empty() && into.iter().all(|&(u, _)| u == term)
             });
