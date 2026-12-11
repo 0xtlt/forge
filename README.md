@@ -159,7 +159,7 @@ Every other Cargo command works too (`forge run`, `forge clippy`, `forge doc`, `
 - **Native hosts.** macOS on Apple Silicon, and on Intel from source (no prebuilt release). Linux on arm64 and x86-64 (glibc). Windows x64 is experimental (`FORGE_EXPERIMENTAL_WINDOWS=1`).
 - **20 targets out of the box, plus 2 experimental.** macOS, static `linux-musl` (cross-linked with the bundled `rust-lld`, nothing to install), Linux glibc, iOS, tvOS, watchOS, visionOS, Mac Catalyst, Android, `wasm32-unknown-unknown`, `wasm32-wasip1`, `wasm32-wasip1-threads` (threads and atomics) and `wasm32-wasip2` (WASI 0.2 components). WebAssembly 2.0 is the baseline, with the Wasm 3.0 features `relaxed-simd`, `tail-call`, `atomics` and `exception-handling` (`panic=unwind`) on request; legacy Wasm 1.0/MVP builds fall back to LLVM. Windows MSVC and GNU need `FORGE_EXPERIMENTAL_WINDOWS=1`. See [Cross-compilation](docs/cross-compilation.md).
 
-The headline numbers come from [forge.prismsdk.dev](https://forge.prismsdk.dev/) (Apple M4 Pro, `nightly-2026-11-13`, interleaved medians). [Benchmarks](docs/benchmarks.md) covers the method and the full tables.
+The headline numbers come from [forge.prismsdk.dev](https://forge.prismsdk.dev/) (Apple M4 Pro, `nightly-2026-11-13`, interleaved medians). [Benchmarks](docs/benchmarks.md) covers the method and the full tables. On the `v0.2.0` release candidate (`79eb21bc`, 2026-12-11), the 13 single-file programs of `bench/programs` run at 0.955× LLVM's time on an Apple M4 Pro and 0.964× on a Zen 4 Ryzen, and 20 crypto, hash and auto-vectorization kernels at 0.991× and 0.761×. On x86-64, AVX-512 (F, VL, BW, DQ, IFMA) is now exposed to run-time feature detection by default.
 
 ## Built-in tools
 
@@ -188,8 +188,8 @@ These ship inside the one `forge` binary, so there is nothing else to install or
 | [Cross-compilation](docs/cross-compilation.md) | The supported targets, zero-setup musl, Windows, WebAssembly, Apple and Android, `forge dist` / `forge cross` |
 | [Security](docs/security.md) | Store integrity and permissions, backend trust checks, stack protector, `forge audit` |
 | [Architecture](docs/architecture.md) | Crate map, the compilation pipeline, whole-program LTO, environment variables |
-| [Benchmarks](docs/benchmarks.md) | Method and results: Cargo vs MBX vs Forge, LLVM 23.1.5, `rustc` built by Forge |
-| [Official rustc tests](docs/rustc-tests.md) | Upstream `core`, `alloc`, `std`, and `rust-lang/rust` `tests/ui` pass rates and runner |
+| [Benchmarks](docs/benchmarks.md) | Method and results: Cargo vs MBX vs Forge, LLVM 23.1.5, `rustc` built by Forge, the `v0.2.0` release candidate on Apple M4 Pro, Zen 4 and GitHub Actions |
+| [Official rustc tests](docs/rustc-tests.md) | Upstream `core`, `alloc`, `std`, and `rust-lang/rust` `tests/ui` pass rates on Linux x86-64 and macOS arm64, and the runner |
 | [Engineering notes](docs/engineering-notes.md) | The detailed design and measurement log (unwinding, debug info, Linux, Windows, store internals) |
 | [Scalar `f16`](docs/f16.md) | Half-precision support and how to validate it |
 
