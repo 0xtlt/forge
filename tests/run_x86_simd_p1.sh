@@ -1,8 +1,8 @@
 #!/bin/sh
 # Differential runtime-detection and execution test for x86-64 SIMD Phase 1B +
 # Phase 2E: verifies SSE3, PCLMULQDQ, SSSE3, SSE4.1, SSE4.2, BMI1, BMI2, AVX,
-# AVX2, and FMA are unmasked (while F16C/AVX-512* stay masked) and match LLVM
-# at O0-O3.
+# AVX2, and FMA are unmasked (AVX-512 F and F16C only where the OS saves the
+# ZMM state, the rest of AVX-512 masked) and match LLVM at O0-O3.
 set -eu
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 TOOLCHAIN=${FORGE_TOOLCHAIN:-$(sed -n 's/^channel *= *"\([^"]*\)".*/\1/p' "$ROOT/rust-toolchain.toml")}

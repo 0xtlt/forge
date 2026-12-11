@@ -1,10 +1,12 @@
 # The `llvm.x86.*` link names (without `llvm.x86.`) declared by the AVX-512,
-# VPCLMULQDQ, VAES and GFNI files of `core::arch` in
+# VPCLMULQDQ, VAES and GFNI files of `core::arch` (`x86/` and `x86_64/`) in
 # rustc 1.102.0-nightly (8eb778d04 2026-11-12), one per line, sorted.
-# `x86_cpuid_tests::every_avx512_link_name_is_classified_and_never_aborts`
-# checks each is tier 1, 2 or 3. Regenerate when the toolchain moves, in
+# `x86_avx512_tier_tests::every_avx512_link_name_is_classified` checks each
+# is tier 1, 2 or 3, and exposed unless its CPU feature stays masked.
+# Regenerate when the toolchain moves, in
 # $(rustc --print sysroot)/lib/rustlib/src/rust/library/stdarch/crates/core_arch/src/x86:
-#   cat avx512*.rs vpclmulqdq.rs vaes.rs gfni.rs | grep -o 'link_name = "llvm\.x86\.[^"]*"' \
+#   cat avx512*.rs vpclmulqdq.rs vaes.rs gfni.rs ../x86_64/avx512*.rs \
+#     | grep -o 'link_name = "llvm\.x86\.[^"]*"' \
 #     | sed 's/^link_name = "llvm\.x86\.//; s/"$//' | LC_ALL=C sort -u
 aesni.aesdec.256
 aesni.aesdec.512
@@ -46,12 +48,20 @@ avx512.conflict.d.512
 avx512.conflict.q.128
 avx512.conflict.q.256
 avx512.conflict.q.512
+avx512.cvtsi2sd64
 avx512.cvtsi2ss32
+avx512.cvtsi2ss64
 avx512.cvttsd2si
+avx512.cvttsd2si64
 avx512.cvttsd2usi
+avx512.cvttsd2usi64
 avx512.cvttss2si
+avx512.cvttss2si64
 avx512.cvttss2usi
+avx512.cvttss2usi64
 avx512.cvtusi2ss
+avx512.cvtusi642sd
+avx512.cvtusi642ss
 avx512.dbpsadbw.128
 avx512.dbpsadbw.256
 avx512.dbpsadbw.512
@@ -527,9 +537,13 @@ avx512.uitofp.round.v8f64.v8i64
 avx512.vcomi.sd
 avx512.vcomi.ss
 avx512.vcvtsd2si32
+avx512.vcvtsd2si64
 avx512.vcvtsd2usi32
+avx512.vcvtsd2usi64
 avx512.vcvtss2si32
+avx512.vcvtss2si64
 avx512.vcvtss2usi32
+avx512.vcvtss2usi64
 avx512.vfmadd.f32
 avx512.vfmadd.f64
 avx512.vfmadd.pd.512
@@ -730,11 +744,17 @@ avx512fp16.sqrt.ph.512
 avx512fp16.sub.ph.512
 avx512fp16.vcomi.sh
 avx512fp16.vcvtsh2si32
+avx512fp16.vcvtsh2si64
 avx512fp16.vcvtsh2usi32
+avx512fp16.vcvtsh2usi64
 avx512fp16.vcvtsi2sh
+avx512fp16.vcvtsi642sh
 avx512fp16.vcvttsh2si32
+avx512fp16.vcvttsh2si64
 avx512fp16.vcvttsh2usi32
+avx512fp16.vcvttsh2usi64
 avx512fp16.vcvtusi2sh
+avx512fp16.vcvtusi642sh
 avx512fp16.vfmadd.f16
 avx512fp16.vfmadd.ph.512
 avx512fp16.vfmaddsub.ph.512

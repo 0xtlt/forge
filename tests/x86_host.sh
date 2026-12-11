@@ -1,11 +1,12 @@
 # Sourced by the x86 test scripts.
 #
-# Forge masks the AVX-512 (and GFNI, VNNI, ...) bits of CPUID, so a Forge
-# program never detects them, and its `--emulated` runs call the functions
-# that enable them whatever the CPU. Forge emulates their instructions, but
-# keeps 512-bit vectors in `zmm` registers in AVX-512 functions, so those
-# runs need a CPU with AVX-512; its `FORGE_NO_V512=1` builds have no AVX-512
-# instruction and run on any CPU.
+# Forge exposes AVX-512 F, DQ, IFMA, BW and VL where the OS saves their
+# state, but masks the other AVX-512 bits of CPUID (CD, VBMI, VNNI, BF16,
+# ..., and GFNI, VAES), so a Forge program never detects those, and its
+# `--emulated` runs call the functions that enable them whatever the CPU.
+# Forge emulates their instructions, but keeps 512-bit vectors in `zmm`
+# registers in AVX-512 functions, so those runs need a CPU with AVX-512; its
+# `FORGE_NO_V512=1` builds have no AVX-512 instruction and run on any CPU.
 #
 # `host_has FEATURE...` reads the host's features from the OS instead (the
 # Linux /proc/cpuinfo names; macOS has sysctls for AVX-512 F, VL and IFMA

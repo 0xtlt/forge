@@ -2240,10 +2240,11 @@ YMM registers (`Type::V256`) with VEX encodings across Linux, macOS, and Win64,
 inserting `vzeroupper` at non-AVX call and return boundaries. Win64 functions
 save and describe the low 128 bits of any nonvolatile XMM registers they
 allocate in the unwind record. Runtime feature detection unmasks AVX, AVX2,
-FMA, VPCLMULQDQ, and XSAVE/OSXSAVE in CPUID and executes native `xgetbv`
-without masking `XCR0`, while keeping F16C and AVX-512*/VAES/GFNI/SHA-512/SM3/SM4
-masked identically across Linux, macOS, and Win64 (`FORGE_NO_V256=1` disables
-`Type::V256` inside function bodies while preserving ABI boundaries).
+FMA, VPCLMULQDQ, XSAVE/OSXSAVE and the AVX-512 group below in CPUID and
+executes native `xgetbv` without masking `XCR0`, while keeping the other
+AVX-512 features, VAES, GFNI, SHA-512 and SM3/SM4 masked identically across
+Linux, macOS, and Win64 (`FORGE_NO_V256=1` disables `Type::V256` inside
+function bodies while preserving ABI boundaries).
 
 The IR also has a 512-bit vector type (`Type::V512`, with the lane shapes
 `i8x64`, `i16x32`, `i32x16`, `i64x8`, `f32x16` and `f64x8`). `vconcat` joins
@@ -2270,10 +2271,40 @@ passes `__m512` in `zmm0`-`zmm7` and 64-byte-aligned stack slots (a variadic
 one is an ABI error), Win64 by reference to a 64-byte-aligned copy; both
 return it in `zmm0`. `vzeroupper` follows the `ymm` rules. A function
 without AVX512F that uses a `v512` is an `Unsupported` error on every
-target, and the AVX-512 CPUID bits stay masked. `FORGE_NO_V512=1` has the
-contract of `FORGE_NO_V256=1`: no `v512` inside function bodies, `zmm` kept
-at ABI boundaries, the same program output (`tests/run_x86_avx512_p1.sh`
-compares LLVM, Forge and Forge with the switch on a host with AVX-512).
+target. `FORGE_NO_V512=1` has the contract of `FORGE_NO_V256=1`: no `v512`
+inside function bodies, `zmm` kept at ABI boundaries, the same program
+output (`tests/run_x86_avx512_p1.sh` compares LLVM, Forge and Forge with the
+switch on a host with AVX-512).
+
+Runtime feature detection exposes AVX512F, AVX512VL, AVX512BW, AVX512DQ,
+AVX512IFMA and F16C by default, together or not at all, and only where the
+OS saves the opmask and `zmm` state: `codegen_cpuid` keeps their CPUID bits
+when `cpuid(1).ecx` has OSXSAVE and `xgetbv(0) & 0xE6 == 0xE6` (`xgetbv`
+runs only behind the OSXSAVE test). The prebuilt `std_detect` applies the
+same `XCR0` test to the AVX-512 features but reports `f16c` from its CPUID
+bit alone, with no `XCR0` test; that is safe, because Forge lowers F16C (the
+masked AVX-512 forms included) with `VEX` instructions or in software, never
+with `EVEX`. AVX-512 CD, VBMI, VBMI2, VNNI, BITALG, VPOPCNTDQ, BF16, FP16
+and VP2INTERSECT, VAES and GFNI stay masked; with AVX512CD masked,
+`x86-64-v4` code is not selected at run time for now. Every `llvm.x86.*`
+intrinsic of the exposed features is lowered natively, by an exact model,
+or rejected at compile time; none falls back to `abort()`. An unhandled
+intrinsic that only a still-masked feature uses keeps that fallback, which
+run-time detection never reaches, so a crate with such a function still
+compiles. The common AVX512F, VL and DQ intrinsics are lowered:
+`_mm512_{max,min}_{ps,pd}` and `_mm512_permutevar_{ps,pd}` natively; the
+float/integer and `f32`/`f64` conversions (`_mm512_cvtps_epi32`,
+`_mm512_cvttpd_epu32`, `_mm256_cvtpd_epi64`, `_mm512_cvt_roundepi64_ps`,
+...) with an exact model, or each 256-bit half with the `VEX` instruction
+when it has one; every gather and scatter lane by lane, a lane the mask
+clears never touching memory (`tests/run_x86_avx512_common.sh`). The
+14-bit estimates `vrcp14p{s,d}` and `vrsqrt14p{s,d}` are always the
+instruction, `FORGE_NO_V512=1` included: their results are the CPU's own
+(Zen 4's depend on every mantissa bit), so no model could match them.
+`FORGE_X86_EXPOSE=avx,avx2,fma` masks the AVX-512 group again for one build.
+`FORGE_NO_V512=1` keeps it exposed but removes Forge's own `zmm` and `EVEX`
+code with the same program output, which tells a wrong instruction from a
+wrong dispatch path when triaging.
 
 From a native Windows GNU PowerShell, select the same nightly for the DLL and
 its clients. The November 13 nightly was used for these tests.

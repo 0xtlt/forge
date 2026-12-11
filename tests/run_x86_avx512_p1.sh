@@ -1,8 +1,8 @@
 #!/bin/sh
 # Differential compilation, disassembly, and execution test for the AVX-512
 # `zmm` data path (PR 2: moves, spills, constants, lane-wise operations, the
-# `__m512` C ABI, `FORGE_NO_V512` parity). CPUID stays masked under Forge,
-# so the program enables AVX-512 per function and never asks the CPU.
+# `__m512` C ABI, `FORGE_NO_V512` parity). The program enables AVX-512 per
+# function and never asks the CPU.
 #
 # Every opt level is built three ways (LLVM, Forge, Forge with
 # `FORGE_NO_V512=1`) and disassembled:
@@ -142,7 +142,7 @@ done
 
 # The single-instruction `zmm` forms at O2.
 if [ -n "$OBJDUMP" ]; then
-    for mnem in vmovdqu64 vpaddd vpsubq vpmulld vpmuludq vpminsd vpmaxuq vpsravd vaddps vdivpd vsqrtps vcvtdq2ps vcvtudq2ps vpaddb vpmullw vpmullq vpternlogq vpcmpltd vpcmpeqb; do
+    for mnem in vmovdqu64 vpaddd vpsubq vpmulld vpmuludq vpminsd vpmaxuq vpsrad vpsraq vaddps vdivpd vsqrtps vcvtdq2ps vcvtudq2ps vpaddb vpmullw vpmullq vpternlogq vpcmpltd vpcmpeqb; do
         if ! funcs "$OUT/forge-2.asm" . | grep -Eq "[[:space:]]${mnem}[[:space:]].*zmm"; then
             echo "expected '$mnem' on zmm in $OUT/forge-2.asm" >&2
             exit 1

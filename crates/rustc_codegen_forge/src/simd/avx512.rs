@@ -263,6 +263,8 @@ enum Form {
     Narrow,
     /// `(a, b, pred, mask[, sae]) -> iN`.
     CmpMask,
+    /// `(a, src, mask) -> v`: a one-source op on each lane the mask selects.
+    UnaryMask,
 }
 
 /// The registry base name and operand layout of a tier-1 `llvm.x86.avx512.`
@@ -301,6 +303,14 @@ fn tier1(rest: &str) -> Option<(String, Form, u32)> {
         "pternlog.q" => ("vpternlogq".to_string(), Form::TernLog),
         "mask.cmp.ps" => ("vcmpps_mask".to_string(), Form::CmpMask),
         "mask.cmp.pd" => ("vcmppd_mask".to_string(), Form::CmpMask),
+        // `(a, b, sae)`: `sae` only suppresses exceptions.
+        "max.ps" => ("vmaxps".to_string(), Form::Bin),
+        "max.pd" => ("vmaxpd".to_string(), Form::Bin),
+        "min.ps" => ("vminps".to_string(), Form::Bin),
+        "min.pd" => ("vminpd".to_string(), Form::Bin),
+        "vpermilvar.ps" => ("vpermilvarps".to_string(), Form::Bin),
+        "vpermilvar.pd" => ("vpermilvarpd".to_string(), Form::Bin),
+        "rcp14.ps" | "rcp14.pd" | "rsqrt14.ps" | "rsqrt14.pd" => (format!("v{}", name.replace('.', "")), Form::UnaryMask),
         _ => {
             if let Some(rest) = name.strip_prefix("mask.compress.") {
                 let base = match rest {
@@ -373,6 +383,18 @@ pub(super) fn codegen_x86_avx512<'tcx>(
     let e = evex(fx);
     let op = |fx: &mut FunctionCx<'_, '_, 'tcx>, i: usize| codegen_operand(fx, &args[i].node);
     match form {
+        Form::UnaryMask => {
+            // The 14-bit estimates are the CPU's own (Zen 4's depend on
+            // every mantissa bit of the input), so no model can match them:
+            // always the instruction, `FORGE_NO_V512=1` included, in a
+            // function that enables its features (as every `core::arch`
+            // caller does).
+            let f = fn_has_avx512f(fx);
+            let any = Evex { f, vl: f && has_x86_feature(fx, "avx512vl"), ..e };
+            let Some(name) = any.pseudo(&base, bits, None) else { return false };
+            native(fx, form, &name, bits, args, ret);
+            true
+        }
         Form::TernLog => {
             let Some(imm) = const_arg(fx, args, 3) else { return false };
             let Some(name) = e.pseudo(&base, bits, Some(imm as u8)) else { return false };
@@ -436,7 +458,7 @@ fn native<'tcx>(
             let b = load_vec(fx, ops[2], bits);
             fx.lib_call(name, &[v; 3], &[v], &[a, idx, b])[0]
         }
-        Form::Compress | Form::Expand | Form::Narrow => {
+        Form::Compress | Form::Expand | Form::Narrow | Form::UnaryMask => {
             let out_bits = (ret.layout().size.bytes() * 8) as u32;
             let out = vty(out_bits);
             let a = load_vec(fx, ops[0], bits);
@@ -697,6 +719,36 @@ fn emulate<'tcx>(
                         out.push(ext(fx, r, Type::I16, false));
                     }
                 }
+                "vmaxps" | "vmaxpd" | "vminps" | "vminpd" => {
+                    // `a > b ? a : b` (`<` for min): `b` where either is a
+                    // NaN or both are zeros, whatever their signs.
+                    let ft = if base.ends_with("ps") { Type::F32 } else { Type::F64 };
+                    let cc = if base.starts_with("vmax") { FloatCC::Gt } else { FloatCC::Lt };
+                    for i in 0..n {
+                        let x = rd(fx, pa, ft, i);
+                        let y = rd(fx, pb, ft, i);
+                        let take = fx.bcx.fcmp(cc, x, y);
+                        out.push(fx.bcx.select(take, x, y));
+                    }
+                }
+                "vpermilvarps" | "vpermilvarpd" => {
+                    // Lane `i` is the lane of its own 128-bit block that
+                    // bits 1:0 (ps) or bit 1 (pd) of `b[i]` pick.
+                    let per = u64::from(128 / in_w);
+                    for i in 0..n {
+                        let c = rd(fx, pb, it, i);
+                        let c = ext(fx, c, Type::I64, false);
+                        let c = if per == 2 {
+                            let one = fx.bcx.iconst(Type::I64, 1);
+                            fx.bcx.ushr(c, one)
+                        } else {
+                            c
+                        };
+                        let j = fx.bcx.band_imm(c, (per - 1) as i64);
+                        let j = fx.bcx.iadd_imm(j, (i & !(per - 1)) as i64);
+                        out.push(rd_dyn(fx, pa, it, j));
+                    }
+                }
                 _ if base.starts_with("vpermvar") => {
                     // `(a, idx)`: lane `i` is `a[idx[i] mod n]`.
                     for i in 0..n {
@@ -801,9 +853,436 @@ fn emulate<'tcx>(
                 out.push(fx.bcx.iconst(ot, 0));
             }
         }
-        Form::TernLog | Form::CmpMask => unreachable!(),
+        Form::TernLog | Form::CmpMask | Form::UnaryMask => unreachable!(),
     }
     finish(fx, ret, out);
+}
+
+// ------------------------------------ conversions, gathers and scatters
+
+/// The lane kind of one side of a conversion.
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+enum Num {
+    F32,
+    F64,
+    I32,
+    U32,
+    I64,
+    U64,
+}
+
+impl Num {
+    fn of(s: &str) -> Option<Self> {
+        Some(match s {
+            "ps" => Num::F32,
+            "pd" => Num::F64,
+            "dq" => Num::I32,
+            "udq" => Num::U32,
+            "qq" => Num::I64,
+            "uqq" => Num::U64,
+            _ => return None,
+        })
+    }
+
+    fn ty(self) -> Type {
+        match self {
+            Num::F32 => Type::F32,
+            Num::F64 => Type::F64,
+            Num::I32 | Num::U32 => Type::I32,
+            Num::I64 | Num::U64 => Type::I64,
+        }
+    }
+
+    fn bits(self) -> u32 {
+        match self {
+            Num::F32 | Num::I32 | Num::U32 => 32,
+            Num::F64 | Num::I64 | Num::U64 => 64,
+        }
+    }
+
+    fn is_float(self) -> bool {
+        matches!(self, Num::F32 | Num::F64)
+    }
+
+    fn signed(self) -> bool {
+        matches!(self, Num::I32 | Num::I64)
+    }
+}
+
+/// A conversion of `llvm.x86.avx512.*` between float and integer lanes, or
+/// between `f32` and `f64`.
+#[derive(Copy, Clone, Debug)]
+struct Cvt {
+    from: Num,
+    to: Num,
+    /// `cvtt*`: toward zero, whatever the rounding operand says.
+    trunc: bool,
+    /// `mask.cvt*`: `(a, src, mask[, rounding])`; the others are
+    /// `(a, rounding)`.
+    masked: bool,
+}
+
+/// The conversion `llvm.x86.<rest>` is, if any: `avx512.mask.cvt{,t}<from>2<to>[.<width>]`
+/// with `<from>`/`<to>` among `ps`, `pd`, `dq`, `udq`, `qq` and `uqq`, and
+/// `avx512.{s,u}itofp.round.<float vector>.<integer vector>` to `f32` or
+/// `f64` (the half-precision ones are AVX512-FP16's).
+fn cvt_form(rest: &str) -> Option<Cvt> {
+    let rest = rest.strip_prefix("avx512.")?;
+    if let Some(name) = rest.strip_prefix("mask.cvt") {
+        let name = [".128", ".256", ".512"].iter().find_map(|w| name.strip_suffix(w)).unwrap_or(name);
+        let (trunc, name) = name.strip_prefix('t').map_or((false, name), |n| (true, n));
+        let (from, to) = name.split_once('2')?;
+        let (from, to) = (Num::of(from)?, Num::of(to)?);
+        if from == to || (!from.is_float() && (trunc || !to.is_float())) {
+            return None;
+        }
+        return Some(Cvt { from, to, trunc, masked: true });
+    }
+    let (signed, tys) = match rest.strip_prefix("sitofp.round.") {
+        Some(t) => (true, t),
+        None => (false, rest.strip_prefix("uitofp.round.")?),
+    };
+    let (to, from) = tys.split_once('.')?;
+    fn lane(t: &str) -> &str {
+        t.trim_start_matches(|c: char| c == 'v' || c.is_ascii_digit())
+    }
+    let to = match lane(to) {
+        "f32" => Num::F32,
+        "f64" => Num::F64,
+        _ => return None,
+    };
+    let from = match (lane(from), signed) {
+        ("i32", true) => Num::I32,
+        ("i32", false) => Num::U32,
+        ("i64", true) => Num::I64,
+        ("i64", false) => Num::U64,
+        _ => return None,
+    };
+    Some(Cvt { from, to, trunc: false, masked: false })
+}
+
+/// Whether `llvm.x86.<rest>` is a scatter (`Some(true)`) or a gather
+/// (`Some(false)`) of AVX512F (`avx512.{gather,scatter}.*.512`) or
+/// AVX512VL (`avx512.gather3{div,siv}*`, `avx512.scatter{div,siv}*`).
+fn gather_form(rest: &str) -> Option<bool> {
+    let r = rest.strip_prefix("avx512.")?;
+    if r.starts_with("gather.") || r.starts_with("gather3") {
+        Some(false)
+    } else if r.starts_with("scatter.") || r.starts_with("scatterdiv") || r.starts_with("scattersiv") {
+        Some(true)
+    } else {
+        None
+    }
+}
+
+/// Whether `llvm.x86.<rest>` is one of the conversions, gathers or scatters
+/// of [`codegen_x86_avx512_exact`].
+#[cfg(test)]
+pub(super) fn is_exact(rest: &str) -> bool {
+    cvt_form(rest).is_some() || gather_form(rest).is_some()
+}
+
+/// A rounding direction.
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+enum Rnd {
+    Nearest,
+    Down,
+    Up,
+    Zero,
+}
+
+/// The rounding of an `EVEX` rounding operand: 4 is `MXCSR.RC`, which is
+/// to nearest in Rust's floating-point environment; 8 to 11 are embedded
+/// (to nearest, down, up, toward zero) with exceptions suppressed. The
+/// `sae` operands are 4 or 8.
+fn rounding(v: i64) -> Option<Rnd> {
+    Some(match v {
+        4 | 8 => Rnd::Nearest,
+        9 => Rnd::Down,
+        10 => Rnd::Up,
+        11 => Rnd::Zero,
+        _ => return None,
+    })
+}
+
+/// The float `x` rounded with `rnd` to the integer lane `to`, or the
+/// integer indefinite (`0x80..0` signed, all ones unsigned) for a NaN or a
+/// value out of range, as `vcvt{,t}p{s,d}2{,u}{dq,qq}` give.
+fn f2i(fx: &mut FunctionCx<'_, '_, '_>, x: Value, to: Num, rnd: Rnd) -> Value {
+    let ft = fx.bcx.ty(x);
+    let op = match rnd {
+        Rnd::Nearest => UnaryOp::Nearest,
+        Rnd::Down => UnaryOp::Floor,
+        Rnd::Up => UnaryOp::Ceil,
+        Rnd::Zero => UnaryOp::FTrunc,
+    };
+    let r = fx.bcx.unary(op, ft, x);
+    let bits = to.bits() as i32;
+    let (lo, hi) = if to.signed() { (-(2f64.powi(bits - 1)), 2f64.powi(bits - 1)) } else { (0.0, 2f64.powi(bits)) };
+    let fc = |fx: &mut FunctionCx<'_, '_, '_>, v: f64| if ft == Type::F32 { fx.bcx.f32const(v as f32) } else { fx.bcx.f64const(v) };
+    let (lo, hi) = (fc(fx, lo), fc(fx, hi));
+    let it = to.ty();
+    let v = fx.bcx.unary(if to.signed() { UnaryOp::FToSSat } else { UnaryOp::FToUSat }, it, r);
+    let bad = fx.bcx.iconst(it, if to.signed() { i64::MIN >> (64 - bits) } else { -1 });
+    // `-0.0 >= 0.0`: a negative value that rounds to zero converts to 0.
+    let above_lo = fx.bcx.fcmp(FloatCC::Ge, r, lo);
+    let v = fx.bcx.select(above_lo, v, bad);
+    let below_hi = fx.bcx.fcmp(FloatCC::Lt, r, hi);
+    fx.bcx.select(below_hi, v, bad)
+}
+
+/// `r`, the nearest float to an exact value, one unit in the last place
+/// toward the rounding `rnd` where it is above the value (`greater`) or
+/// below it (`less`): `+1` on the bits moves away from zero, `-1` toward
+/// it, from a zero too (to the smallest subnormal), and from an infinity to
+/// the largest finite float.
+fn round_toward(fx: &mut FunctionCx<'_, '_, '_>, r: Value, greater: Value, less: Value, rnd: Rnd) -> Value {
+    let ft = fx.bcx.ty(r);
+    let it = if ft == Type::F32 { Type::I32 } else { Type::I64 };
+    let bits = fx.bitcast_to(r, it);
+    let zero = fx.bcx.iconst(it, 0);
+    let neg = fx.bcx.icmp(IntCC::Slt, bits, zero);
+    let (one, minus) = (fx.bcx.iconst(it, 1), fx.bcx.iconst(it, -1));
+    let delta = match rnd {
+        Rnd::Nearest => return r,
+        Rnd::Down => {
+            let d = fx.bcx.select(neg, one, minus);
+            fx.bcx.select(greater, d, zero)
+        }
+        Rnd::Up => {
+            let d = fx.bcx.select(neg, minus, one);
+            fx.bcx.select(less, d, zero)
+        }
+        Rnd::Zero => {
+            let off = fx.bcx.select(neg, less, greater);
+            fx.bcx.select(off, minus, zero)
+        }
+    };
+    let bits = fx.bcx.iadd(bits, delta);
+    fx.bitcast_to(bits, ft)
+}
+
+/// The integer `x` (lane kind `from`) to the float lane `to`, rounded with
+/// `rnd`.
+fn i2f(fx: &mut FunctionCx<'_, '_, '_>, x: Value, from: Num, to: Num, rnd: Rnd) -> Value {
+    let ft = to.ty();
+    let r = fx.bcx.unary(if from.signed() { UnaryOp::SToF } else { UnaryOp::UToF }, ft, x);
+    if rnd == Rnd::Nearest {
+        return r;
+    }
+    // `r` is an integer of magnitude at most 2^64: compare it with `x`
+    // exactly, in 64 bits, but for 2^63 (signed) and 2^64 (unsigned), which
+    // are above every `x`.
+    let xw = ext(fx, x, Type::I64, from.signed());
+    let unsigned64 = from == Num::U64;
+    let ri = fx.bcx.unary(if unsigned64 { UnaryOp::FToUSat } else { UnaryOp::FToSSat }, Type::I64, r);
+    let (gt, lt) = if unsigned64 { (IntCC::Ugt, IntCC::Ult) } else { (IntCC::Sgt, IntCC::Slt) };
+    let mut greater = fx.bcx.icmp(gt, ri, xw);
+    let mut less = fx.bcx.icmp(lt, ri, xw);
+    if from.bits() == 64 {
+        let limit = if from.signed() { 2f64.powi(63) } else { 2f64.powi(64) };
+        let limit = if ft == Type::F32 { fx.bcx.f32const(limit as f32) } else { fx.bcx.f64const(limit) };
+        let big = fx.bcx.fcmp(FloatCC::Ge, r, limit);
+        let (t, f) = (fx.bcx.iconst(Type::I8, 1), fx.bcx.iconst(Type::I8, 0));
+        greater = fx.bcx.select(big, t, greater);
+        less = fx.bcx.select(big, f, less);
+    }
+    round_toward(fx, r, greater, less, rnd)
+}
+
+/// The `f64` `x` to `f32`, rounded with `rnd` (a NaN quieted, its payload
+/// truncated, as `vcvtpd2ps` does).
+fn demote(fx: &mut FunctionCx<'_, '_, '_>, x: Value, rnd: Rnd) -> Value {
+    let r = fx.bcx.unary(UnaryOp::FDemote, Type::F32, x);
+    if rnd == Rnd::Nearest {
+        return r;
+    }
+    let rp = fx.bcx.unary(UnaryOp::FPromote, Type::F64, r);
+    let greater = fx.bcx.fcmp(FloatCC::Gt, rp, x);
+    let less = fx.bcx.fcmp(FloatCC::Lt, rp, x);
+    round_toward(fx, r, greater, less, rnd)
+}
+
+/// The conversions, gathers and scatters of `llvm.x86.avx512.*` (tier 2),
+/// exactly:
+///
+/// * conversions ([`cvt_form`]): lane `i` below the lane count of the
+///   narrower side is the converted lane where bit `i` of the mask is set
+///   and `src`'s elsewhere, the lanes above it zero. Float to integer gives
+///   the integer indefinite for a NaN or a value out of range; the rounding
+///   operand (4: `MXCSR`, nearest in Rust; 8 to 11: nearest, down, up,
+///   toward zero) is a constant, as `core::arch` passes it. The unmasked
+///   `zmm` forms the `VEX` instructions have run on each 256-bit half with
+///   them (`vcvt{,t}ps2dq`, `vcvt{,t}pd2dq`, `vcvtps2pd`, `vcvtpd2ps`);
+/// * gathers `(src, base, offsets, mask, scale)` and scatters `(base, mask,
+///   offsets, src, scale)` at `base + sext(offset) * scale`, lane by lane
+///   in order behind a branch on its mask bit, so that a lane the mask
+///   clears never touches memory (it cannot fault, as with the
+///   instructions); a gather reads every input before its first load, and
+///   zeroes the lanes above the index count.
+///
+/// Returns false, having emitted nothing, for another intrinsic.
+pub(super) fn codegen_x86_avx512_exact<'tcx>(
+    fx: &mut FunctionCx<'_, '_, 'tcx>,
+    rest: &str,
+    args: &[Spanned<Operand<'tcx>>],
+    ret: CPlace<'tcx>,
+    span: Span,
+) -> bool {
+    if let Some(scatter) = gather_form(rest) {
+        codegen_gather_scatter(fx, scatter, args, ret);
+        return true;
+    }
+    let Some(c) = cvt_form(rest) else { return false };
+    let rnd_arg = if c.masked { (args.len() == 4).then_some(3) } else { Some(1) };
+    let rnd = match rnd_arg {
+        // The 128- and 256-bit masked forms: `MXCSR`.
+        None => Rnd::Nearest,
+        Some(i) => match const_arg(fx, args, i).and_then(rounding) {
+            Some(r) => r,
+            None => fx.tcx.dcx().span_fatal(span, format!("`llvm.x86.{rest}`: the rounding must be a constant 4, 8, 9, 10 or 11")),
+        },
+    };
+    let rnd = if c.trunc { Rnd::Zero } else { rnd };
+    if c.masked && cvt_vex(fx, rest, rnd, args, ret) {
+        return true;
+    }
+    let ops: Vec<CValue<'tcx>> = args.iter().map(|a| codegen_operand(fx, &a.node)).collect();
+    let pa = mem(fx, ops[0]);
+    let n_in = lanes(fx, ops[0].layout().ty).count;
+    let n_out = lanes(fx, ret.layout().ty).count;
+    let n = n_in.min(n_out);
+    let masked = if c.masked {
+        let ps = mem(fx, ops[1]);
+        let k = ops[2].load_scalar(fx);
+        Some((ps, ext(fx, k, Type::I64, false)))
+    } else {
+        None
+    };
+    let mut out = Vec::new();
+    for i in 0..n {
+        let x = rd(fx, pa, c.from.ty(), i);
+        let v = match (c.from.is_float(), c.to.is_float()) {
+            (true, false) => f2i(fx, x, c.to, rnd),
+            (false, _) => i2f(fx, x, c.from, c.to, rnd),
+            // `vcvtps2pd` is exact (a NaN quieted, its payload kept).
+            _ if c.to == Num::F64 => fx.bcx.unary(UnaryOp::FPromote, Type::F64, x),
+            _ => demote(fx, x, rnd),
+        };
+        out.push(match masked {
+            Some((ps, k)) => {
+                let s = rd(fx, ps, c.to.ty(), i);
+                let b = mask_bit(fx, k, i);
+                fx.bcx.select(b, v, s)
+            }
+            None => v,
+        });
+    }
+    for _ in n..n_out {
+        out.push(fx.bcx.iconst(int_ty(c.to.bits()), 0));
+    }
+    finish(fx, ret, out);
+    true
+}
+
+/// A masked 512-bit conversion whose mask is constant and selects every
+/// lane, and whose rounding is the `VEX` instruction's (`MXCSR`, or toward
+/// zero for `cvtt*`): that instruction on each 256-bit half, in a function
+/// with AVX. Returns false, having emitted nothing, otherwise.
+fn cvt_vex<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, rest: &str, rnd: Rnd, args: &[Spanned<Operand<'tcx>>], ret: CPlace<'tcx>) -> bool {
+    let (helper, lanes_n) = match (rest, rnd) {
+        ("avx512.mask.cvtps2dq.512", Rnd::Nearest) => ("cvtps2dq_256", 16),
+        ("avx512.mask.cvttps2dq.512", _) => ("cvttps2dq_256", 16),
+        ("avx512.mask.cvtpd2dq.512", Rnd::Nearest) => ("cvtpd2dq_256", 8),
+        ("avx512.mask.cvttpd2dq.512", _) => ("cvttpd2dq_256", 8),
+        ("avx512.mask.cvtps2pd.512", _) => ("cvtps2pd_256", 8),
+        ("avx512.mask.cvtpd2ps.512", Rnd::Nearest) => ("cvtpd2ps_256", 8),
+        _ => return false,
+    };
+    if !v256_allowed() || !has_x86_feature(fx, "avx") {
+        return false;
+    }
+    let all: i64 = (1 << lanes_n) - 1;
+    if const_arg(fx, args, 2).is_none_or(|k| k & all != all) {
+        return false;
+    }
+    let a = codegen_operand(fx, &args[0].node);
+    let pa = mem(fx, a);
+    let (in_half, out_half) = (a.layout().size.bytes() / 2, ret.layout().size.bytes() / 2);
+    let vt = |bytes: u64| if bytes == 32 { Type::V256 } else { Type::V128 };
+    let name = format!("__forge_x86_{helper}");
+    let halves: Vec<Value> = (0..2)
+        .map(|h| {
+            let x = pa.offset_i64(fx, (h * in_half) as i64).load(fx, vt(in_half), MemFlags::default());
+            fx.lib_call(&name, &[vt(in_half)], &[vt(out_half)], &[x])[0]
+        })
+        .collect();
+    let d = dest(fx, ret);
+    for (h, v) in halves.into_iter().enumerate() {
+        d.ptr.offset_i64(fx, (h as u64 * out_half) as i64).store(fx, v, MemFlags::default());
+    }
+    finish_dest(fx, d);
+    true
+}
+
+/// A gather (`scatter` false) or scatter of [`codegen_x86_avx512_exact`].
+fn codegen_gather_scatter<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, scatter: bool, args: &[Spanned<Operand<'tcx>>], ret: CPlace<'tcx>) {
+    let op = |fx: &mut FunctionCx<'_, '_, 'tcx>, i: usize| codegen_operand(fx, &args[i].node);
+    let (base_i, mask_i, data_i) = if scatter { (0, 1, 3) } else { (1, 3, 0) };
+    let base = op(fx, base_i).load_scalar(fx);
+    let k = op(fx, mask_i).load_scalar(fx);
+    let k = ext(fx, k, Type::I64, false);
+    let (offsets, data) = (op(fx, 2), op(fx, data_i));
+    let scale = op(fx, 4).load_scalar(fx);
+    let ptr_ty = fx.ptr_ty();
+    let scale = ext(fx, scale, ptr_ty, false);
+    let dl = lanes(fx, data.layout().ty);
+    let il = lanes(fx, offsets.layout().ty);
+    let n = dl.count.min(il.count);
+    let et = int_ty((dl.layout.size.bytes() * 8) as u32);
+    let (pd, po) = (mem(fx, data), mem(fx, offsets));
+    // Every input before the first access to memory.
+    let mut todo = Vec::new();
+    for i in 0..n {
+        let off = rd(fx, po, il.ty, i);
+        let off = ext(fx, off, ptr_ty, true);
+        let off = fx.bcx.imul(off, scale);
+        let addr = fx.bcx.iadd(base, off);
+        let take = mask_bit(fx, k, i);
+        let v = rd(fx, pd, et, i);
+        todo.push((addr, take, v));
+    }
+    let d = (!scatter).then(|| dest(fx, ret));
+    if let Some(d) = &d {
+        let zero = fx.bcx.iconst(et, 0);
+        for i in n..dl.count {
+            d.ptr.offset_i64(fx, (i * u64::from(et.bytes())) as i64).store(fx, zero, MemFlags::default());
+        }
+    }
+    for (i, (addr, take, v)) in todo.into_iter().enumerate() {
+        let at = (i as u64 * u64::from(et.bytes())) as i64;
+        if let Some(d) = &d {
+            d.ptr.offset_i64(fx, at).store(fx, v, MemFlags::default());
+        }
+        let access = fx.bcx.create_block();
+        let next = fx.bcx.create_block();
+        fx.bcx.brif(take, access, &[], next, &[]);
+        fx.bcx.seal_block(access);
+        fx.bcx.switch_to_block(access);
+        match &d {
+            Some(d) => {
+                let x = fx.bcx.load(et, MemFlags::default(), addr, 0);
+                d.ptr.offset_i64(fx, at).store(fx, x, MemFlags::default());
+            }
+            None => fx.bcx.store(MemFlags::default(), v, addr, 0),
+        }
+        fx.bcx.jump(next, &[]);
+        fx.bcx.seal_block(next);
+        fx.bcx.switch_to_block(next);
+    }
+    if let Some(d) = d {
+        finish_dest(fx, d);
+    }
 }
 
 // ----------------------------------------------- generic intrinsics, masked

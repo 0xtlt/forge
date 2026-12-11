@@ -467,7 +467,7 @@ mod x86 {
             let l1 = __cpuid(1);
             let l7_0 = __cpuid_count(7, 0);
             let osxsave = (l1.ecx & (1 << 27)) != 0;
-            let xcr0_avx = if osxsave {
+            let xcr0 = if osxsave {
                 let (lo, _hi): (u32, u32);
                 unsafe {
                     core::arch::asm!(
@@ -478,10 +478,11 @@ mod x86 {
                         options(nomem, nostack, preserves_flags),
                     );
                 }
-                (lo & 0b110) == 0b110
+                lo
             } else {
-                false
+                0
             };
+            let xcr0_avx = (xcr0 & 0b110) == 0b110;
             let expect_avx = osxsave && xcr0_avx && (l1.ecx & (1 << 28)) != 0;
             let expect_avx2 = expect_avx && (l7_0.ebx & (1 << 5)) != 0;
             let expect_fma = expect_avx && (l1.ecx & (1 << 12)) != 0;
@@ -497,8 +498,15 @@ mod x86 {
                 assert_eq!(has_bmi1, (l7_0.ebx & (1 << 3)) != 0, "bmi1 should stay enabled with avx");
                 assert_eq!(has_bmi2, (l7_0.ebx & (1 << 8)) != 0, "bmi2 should stay enabled with avx");
             }
-            assert!(!is_x86_feature_detected!("avx512f"), "avx512f must remain masked");
-            assert!(!is_x86_feature_detected!("f16c"), "f16c must remain masked");
+            // AVX-512 F and F16C are exposed by default, only where the OS
+            // saves the opmask and ZMM state (OSXSAVE, XCR0 & 0xE6 == 0xE6).
+            let has_avx512f = is_x86_feature_detected!("avx512f");
+            let cpuid_avx512f = (l7_0.ebx & (1 << 16)) != 0 && (l1.ecx & (1 << 29)) != 0;
+            assert!(!cpuid_avx512f || (osxsave && (xcr0 & 0xE6) == 0xE6), "AVX-512 without the OS state");
+            assert_eq!(has_avx512f, cpuid_avx512f && expect_fma, "avx512f std_detect vs cpuid");
+            assert!(is_x86_feature_detected!("f16c") || (l1.ecx & (1 << 29)) == 0, "f16c std_detect vs cpuid");
+            assert!(!is_x86_feature_detected!("avx512cd"), "avx512cd must remain masked");
+            assert!(!is_x86_feature_detected!("avx512vbmi"), "avx512vbmi must remain masked");
             assert!(!is_x86_feature_detected!("vaes"), "vaes must remain masked");
             // VPCLMULQDQ is the one bit of leaf 7 `ecx` Forge exposes.
             assert_eq!(

@@ -68,6 +68,18 @@ for opt in ${OPTS:-0 1 2 3}; do
     echo "x86 VPCLMULQDQ $TARGET O$opt: Forge without V256 $(cat "$OUT/forge-nov256-$opt.txt")"
 done
 
+# FORGE_X86_EXPOSE=avx,avx2,fma hides AVX-512 again; VPCLMULQDQ stays.
+# shellcheck disable=SC2086
+FORGE_X86_EXPOSE=avx,avx2,fma "$RUSTC" "+$TOOLCHAIN" --edition=2021 --target "$TARGET" -Copt-level=2 ${RUSTFLAGS_EXTRA:-} \
+    "-Zcodegen-backend=$PLUGIN" "$SRC" -o "$OUT/forge-rollback-2"
+# shellcheck disable=SC2086
+$RUNNER "$OUT/forge-rollback-2" --assert-forge-mask --avx512-hidden $require > "$OUT/forge-rollback-2.txt"
+if [ "$(detected "$OUT/llvm-2.txt")" != "$(detected "$OUT/forge-rollback-2.txt")" ]; then
+    echo "VPCLMULQDQ detection differs with FORGE_X86_EXPOSE=avx,avx2,fma: $(cat "$OUT/forge-rollback-2.txt")" >&2
+    exit 1
+fi
+echo "x86 VPCLMULQDQ $TARGET FORGE_X86_EXPOSE=avx,avx2,fma: $(cat "$OUT/forge-rollback-2.txt")"
+
 # FORGE_X86_EXPOSE=none hides AVX, and VPCLMULQDQ with it.
 # shellcheck disable=SC2086
 FORGE_X86_EXPOSE=none "$RUSTC" "+$TOOLCHAIN" --edition=2021 --target "$TARGET" -Copt-level=2 ${RUSTFLAGS_EXTRA:-} \
