@@ -401,6 +401,22 @@ fn align_up(x: usize, a: usize) -> usize {
     x.div_ceil(a) * a
 }
 
+/// The address of an access at `base + offset`.
+///
+/// `base` is a pointer value, already masked to the pointer width (a
+/// `ptr32` pointer is an `i32`), and the IR offset wraps in that width:
+/// `i32` arithmetic for `ptr32`, 64-bit otherwise. Adding a sign-extended
+/// offset to the zero-extended base in 64-bit arithmetic instead would
+/// leave the address space on a carry, where the wrapped address names a
+/// different region.
+fn effective_addr(base: u64, offset: i32, ptr_32: bool) -> u64 {
+    if ptr_32 {
+        u64::from((base as u32).wrapping_add(offset as u32))
+    } else {
+        base.wrapping_add(offset as i64 as u64)
+    }
+}
+
 impl<'m> Interpreter<'m> {
     pub fn new(module: &'m Module) -> Self {
         let mut mem = Memory { ptr32: module.decls.ptr_32, ..Default::default() };
@@ -496,9 +512,38 @@ impl<'m> Interpreter<'m> {
         }
     }
 
+    /// Calls a host function. A `byval` argument is the address of a private
+    /// copy (see [`ArgPurpose::ByVal`]): the copy lives in the stack region
+    /// for the duration of the call, so a host writing through it does not
+    /// change the caller's object, as with a defined callee (`run` copies
+    /// there too).
     fn call_host(&mut self, id: FuncId, args: &[Val]) -> Result<Vec<Val>, Trap> {
+        let frame_base = self.mem.stack.len();
+        let r = self.call_host_args(id, args);
+        self.mem.stack.truncate(frame_base);
+        r
+    }
+
+    fn call_host_args(&mut self, id: FuncId, args: &[Val]) -> Result<Vec<Val>, Trap> {
         let decl = &self.module.decls.funcs[id.index()];
         let name = decl.name.as_str();
+        let orig = args;
+        let mut copies: Option<Vec<Val>> = None;
+        for (i, p) in decl.sig.params.iter().enumerate() {
+            if let ArgPurpose::ByVal { size, align } = p.purpose
+                && let Some(arg) = args.get(i)
+            {
+                let at = align_up(self.mem.stack.len(), align as usize);
+                let end = at.checked_add(size as usize).filter(|&end| end <= MAX_STACK).ok_or(Trap::StackOverflow)?;
+                let bytes = self.mem.slice(arg.bits as u64, u64::from(size))?.to_vec();
+                self.mem.stack.resize(end, 0);
+                self.mem.stack[at..end].copy_from_slice(&bytes);
+                // The stack region's base depends on the pointer width.
+                let copy = self.mem.stack_base() + at as u64;
+                copies.get_or_insert_with(|| args.to_vec())[i] = Val::new(p.ty, u128::from(copy));
+            }
+        }
+        let args = copies.as_deref().unwrap_or(args);
         if let Some(h) = self.hosts.get_mut(name) {
             return h(&mut self.mem, args);
         }
@@ -515,9 +560,17 @@ impl<'m> Interpreter<'m> {
             }
             "realloc" => {
                 let old = arg(0);
-                let new = self.mem.malloc(arg(1))?;
+                let size = arg(1);
+                // C leaves realloc(p, 0) implementation-defined; follow glibc,
+                // which frees a live block and returns NULL. realloc(NULL, 0)
+                // is malloc(0), which returns a pointer.
+                if old != 0 && size == 0 {
+                    self.mem.heap_sizes.remove(&old);
+                    return Ok(ret_ptr(0));
+                }
+                let new = self.mem.malloc(size)?;
                 if old != 0 {
-                    let n = self.mem.heap_sizes.get(&old).copied().unwrap_or(0).min(arg(1));
+                    let n = self.mem.heap_sizes.get(&old).copied().unwrap_or(0).min(size);
                     self.mem.copy(new, old, n)?;
                 }
                 return Ok(ret_ptr(new));
@@ -532,6 +585,12 @@ impl<'m> Interpreter<'m> {
                 return Ok(ret_ptr(arg(0)));
             }
             "memcmp" | "bcmp" => {
+                // Comparing nothing reads nothing: like libc, the pointers
+                // need not point anywhere when the length is 0 (`&[]`'s
+                // pointer is dangling), so do not look them up in a region.
+                if arg(2) == 0 {
+                    return Ok(vec![Val::i32(0)]);
+                }
                 let a = self.mem.slice(arg(0), arg(2))?.to_vec();
                 let b = self.mem.slice(arg(1), arg(2))?;
                 let r = a.iter().zip(b).find(|(x, y)| x != y).map_or(0i32, |(x, y)| *x as i32 - *y as i32);
@@ -540,7 +599,10 @@ impl<'m> Interpreter<'m> {
             "abort" => return Err(Trap::Abort),
             "_Unwind_Resume" | "__forge_test_throw" => return Err(Trap::Unwind(arg(0))),
             "sink_mem" => {
-                let bytes = self.mem.slice(arg(0), arg(1))?.to_vec();
+                // A zero length touches no memory, so the pointer need not
+                // name a region (as for memcpy, memmove, memset and memcmp).
+                let len = arg(1);
+                let bytes = if len == 0 { Vec::new() } else { self.mem.slice(arg(0), len)?.to_vec() };
                 self.log.push(LogEntry { name: name.into(), args: vec![args[1]], mem: bytes });
                 return Ok(vec![]);
             }
@@ -548,9 +610,12 @@ impl<'m> Interpreter<'m> {
                 // Writes a deterministic pattern derived from the call count.
                 self.import_counter += 1;
                 let seed = self.import_counter;
-                let s = self.mem.slice_mut(arg(0), arg(1))?;
-                for (i, b) in s.iter_mut().enumerate() {
-                    *b = (seed.wrapping_mul(31).wrapping_add(i as u64 * 7)) as u8;
+                let len = arg(1);
+                if len != 0 {
+                    let s = self.mem.slice_mut(arg(0), len)?;
+                    for (i, b) in s.iter_mut().enumerate() {
+                        *b = (seed.wrapping_mul(31).wrapping_add(i as u64 * 7)) as u8;
+                    }
                 }
                 self.log.push(LogEntry { name: name.into(), args: vec![args[1]], mem: vec![] });
                 return Ok(vec![]);
@@ -558,7 +623,7 @@ impl<'m> Interpreter<'m> {
             _ => {}
         }
         // Unknown import: log it and return deterministic values.
-        self.log.push(LogEntry { name: name.into(), args: args.to_vec(), mem: vec![] });
+        self.log.push(LogEntry { name: name.into(), args: orig.to_vec(), mem: vec![] });
         let mut out = Vec::new();
         for r in &decl.sig.returns {
             self.import_counter += 1;
@@ -685,8 +750,9 @@ impl<'m> Interpreter<'m> {
                         regs[r.index()] = Val::from_words(f.value_type(r), $words).words();
                     }};
                 }
+                let ptr_32 = f.ptr_32;
                 let addr_of = |regs: &[Words], a: Value, off: i32| -> u64 {
-                    (regs[f.resolve(a).index()][0] as u64).wrapping_add(off as i64 as u64)
+                    effective_addr(regs[f.resolve(a).index()][0] as u64, off, ptr_32)
                 };
                 match *f.inst(inst) {
                     ref d @ (InstData::Iconst { .. } | InstData::Fconst { .. } | InstData::Vconst { .. }) => {
