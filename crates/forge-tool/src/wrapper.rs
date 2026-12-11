@@ -3814,6 +3814,22 @@ struct HostRecord {
     externs: Vec<PathBuf>,
 }
 
+/// The identity a [`HostRecord`] keeps of its artifact: on Unix the stamp
+/// `--extern` artifacts have ([`extern_stamp`]: device, inode, length,
+/// times, and the ctime a rewrite cannot put back), elsewhere
+/// [`portable_artifact_stamp`]. One field of the record's tab-separated
+/// head: no tab or newline in it.
+fn artifact_stamp(md: &fs::Metadata) -> String {
+    extern_stamp(md).unwrap_or_else(|| portable_artifact_stamp(md))
+}
+
+/// [`artifact_stamp`] where there is no [`extern_stamp`] (Windows): the
+/// length and modification time of [`stamp`], joined by `:` instead of its
+/// tab.
+fn portable_artifact_stamp(md: &fs::Metadata) -> String {
+    stamp(md).replace('\t', ":")
+}
+
 impl HostRecord {
     fn of(inv: &Invocation, marker: &Path) -> HostRecord {
         HostRecord {
@@ -3837,13 +3853,30 @@ impl HostRecord {
         self.dir.join(format!("{}.{}", self.lib, if self.proc_macro { "dylib" } else { "rlib" }))
     }
 
-    fn read(dir: &Path, lib: &str) -> Option<HostRecord> {
-        let text = fs::read_to_string(Self::file(dir, lib)).ok()?;
+    /// The record's text: a head of tab-separated fields (the format's
+    /// version, the kind of unit, the crate's name, the marker, and
+    /// `stamp`, the artifact's [`artifact_stamp`]), then the externs, one a
+    /// line.
+    fn text(&self, stamp: &str) -> String {
+        debug_assert!(!stamp.contains(['\t', '\n']), "{stamp:?} would split the record's head");
+        let kind = if self.proc_macro { "proc-macro" } else { "lib" };
+        let mut text = format!("2\t{kind}\t{}\t{}\t{stamp}\n", self.crate_name, self.marker);
+        for e in &self.externs {
+            text += &format!("{}\n", e.display());
+        }
+        text
+    }
+
+    /// The record of `lib` in `dir` that `text` holds, and the stamp of the
+    /// artifact it was written for. `None` for a record of another format:
+    /// version 1 kept only the length and modification time, which a build
+    /// that replaces the artifact can put back.
+    fn parse<'t>(dir: &Path, lib: &str, text: &'t str) -> Option<(HostRecord, &'t str)> {
         let mut lines = text.lines();
         let head: Vec<&str> = lines.next()?.split('\t').collect();
-        let [version, kind, crate_name, marker, len, mtime] = head[..] else { return None };
+        let [version, kind, crate_name, marker, stamp] = head[..] else { return None };
         // The marker is a file of this store, whatever the record says.
-        if version != "1" || marker.len() != 64 || !marker.bytes().all(|b| b.is_ascii_hexdigit()) {
+        if version != "2" || marker.len() != 64 || !marker.bytes().all(|b| b.is_ascii_hexdigit()) {
             return None;
         }
         let record = HostRecord {
@@ -3854,8 +3887,14 @@ impl HostRecord {
             marker: marker.to_string(),
             externs: lines.map(PathBuf::from).collect(),
         };
+        Some((record, stamp))
+    }
+
+    fn read(dir: &Path, lib: &str) -> Option<HostRecord> {
+        let text = fs::read_to_string(Self::file(dir, lib)).ok()?;
+        let (record, stamp) = Self::parse(dir, lib, &text)?;
         let md = fs::metadata(record.artifact()).ok()?;
-        (stamp(&md) == format!("{len}\t{mtime}")).then_some(record)
+        (artifact_stamp(&md) == stamp).then_some(record)
     }
 
     /// The record of the unit that made `artifact` (an `.rlib`, an
@@ -3867,12 +3906,7 @@ impl HostRecord {
 
     fn write(&self) {
         let Ok(md) = fs::metadata(self.artifact()) else { return };
-        let path = Self::file(&self.dir, &self.lib);
-        let mut text = format!("1\t{}\t{}\t{}\t{}\n", if self.proc_macro { "proc-macro" } else { "lib" }, self.crate_name, self.marker, stamp(&md));
-        for e in &self.externs {
-            text += &format!("{}\n", e.display());
-        }
-        let _ = write_artifact_record(&path, &text);
+        let _ = write_artifact_record(&Self::file(&self.dir, &self.lib), &self.text(&artifact_stamp(&md)));
     }
 }
 
@@ -8373,6 +8407,71 @@ mod tests {
         assert!(HostRecord::of_artifact(&dylib).is_none());
         let off = Ctx { host_macros: false, ..f.ctx.clone() };
         assert!(!note_host_failure(&off, &both, None, KILLED, b"", before));
+    }
+
+    /// A host record reads back with the stamp of every platform: Unix's
+    /// [`extern_stamp`] and the [`portable_artifact_stamp`] of the others,
+    /// tested here on every host. The stamp is one field of the head: a tab
+    /// in it (as [`stamp`] has) splits it, and no record would read back.
+    #[test]
+    fn host_records_read_back_with_every_platform_s_stamp() {
+        let f = Fixture::new("host-record-format");
+        let cmdline = host_cmdline(&f, "six", "proc-macro", &["seven"]);
+        let inv = parse_invocation(&cmdline).unwrap();
+        let marker = "0123456789abcdef".repeat(4);
+        let record = HostRecord::of(&inv, Path::new(&marker));
+        fs::create_dir_all(&record.dir).unwrap();
+        fs::write(record.artifact(), "six").unwrap();
+        let md = fs::metadata(record.artifact()).unwrap();
+        let stamps: Vec<String> = extern_stamp(&md).into_iter().chain([portable_artifact_stamp(&md)]).collect();
+        assert_eq!(stamps.len(), if cfg!(unix) { 2 } else { 1 });
+        for stamp in &stamps {
+            assert!(!stamp.contains(['\t', '\n']), "{stamp:?}");
+            let text = record.text(stamp);
+            assert_eq!(HostRecord::parse(&record.dir, &record.lib, &text), Some((record.clone(), stamp.as_str())), "{text:?}");
+        }
+        // Written and read back by this platform.
+        record.write();
+        assert_eq!(HostRecord::of_artifact(&record.artifact()), Some(record.clone()));
+        // The stamp with a tab, and records version 1 wrote, are none.
+        let head = |version: &str, identity: &str| format!("{version}\tproc-macro\tsix\t{marker}\t{identity}\n");
+        for text in [head("2", &stamp(&md)), head("1", &stamp(&md)), head("1", &stamps[0])] {
+            assert_eq!(HostRecord::parse(&record.dir, &record.lib, &text), None, "{text:?}");
+        }
+    }
+
+    /// A host record says Forge made the artifact that is there. Another
+    /// build can put different bytes of the same length there and set the
+    /// modification time back (`tar x`, a copy staged next to it and
+    /// renamed over it): the record must tell that file from the one it was
+    /// written for. The new file is another inode, which the stamp sees on
+    /// every kernel at once; a rewrite in place changes the ctime, which a
+    /// kernel with a coarse clock (Linux before 6.13) may leave as it was
+    /// within one tick, so no test rests on that.
+    #[cfg(unix)]
+    #[test]
+    fn a_replaced_host_artifact_has_no_record() {
+        use std::os::unix::fs::MetadataExt;
+        let mut f = Fixture::new("host-record-replaced");
+        f.ctx.host_macros = true;
+        let cmdline = host_cmdline(&f, "five", "proc-macro", &[]);
+        let inv = parse_invocation(&cmdline).unwrap();
+        host_unit(&f, &inv);
+        let artifact = inv.out_dir.join(format!("lib{}.dylib", inv.output_stem()));
+        assert!(HostRecord::of_artifact(&artifact).is_some());
+        let before = fs::metadata(&artifact).unwrap();
+        let mut bytes = fs::read(&artifact).unwrap();
+        bytes[0] ^= 0xff;
+        let staged = artifact.with_extension("staged");
+        fs::write(&staged, &bytes).unwrap();
+        fs::File::options().write(true).open(&staged).unwrap().set_modified(before.modified().unwrap()).unwrap();
+        fs::rename(&staged, &artifact).unwrap();
+        let after = fs::metadata(&artifact).unwrap();
+        // What version 1 compared (length and modification time) is the
+        // same; the inode is not.
+        assert_eq!(stamp(&after), stamp(&before));
+        assert_ne!(after.ino(), before.ino());
+        assert!(HostRecord::of_artifact(&artifact).is_none(), "a record outlived its artifact");
     }
 
     #[test]
