@@ -5833,6 +5833,24 @@ fn store_usage(cmd: &str) -> &'static str {
     }
 }
 
+/// The options of `forge store gc`, or None for a usage error. Each one that
+/// takes a value also takes it as `--name=VALUE`.
+fn gc_options(args: &[String]) -> Option<GcOpts> {
+    let mut opts = GcOpts { older_than: Some(Duration::from_secs(30 * 86400)), max_bytes: None, all: false };
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--all" => opts.all = true,
+            "--older-than" => opts.older_than = Some(parse_age(it.next()?)?),
+            "--max-size" => opts.max_bytes = Some(parse_size(it.next()?)?),
+            flag if flag.starts_with("--older-than=") => opts.older_than = Some(parse_age(&flag["--older-than=".len()..])?),
+            flag if flag.starts_with("--max-size=") => opts.max_bytes = Some(parse_size(&flag["--max-size=".len()..])?),
+            _ => return None,
+        }
+    }
+    Some(opts)
+}
+
 /// `1 hit`, `2 hits`: a count with its noun in the singular or the plural.
 fn counted(n: u64, one: &str, many: &str) -> String {
     format!("{n} {}", if n == 1 { one } else { many })
@@ -6000,26 +6018,10 @@ pub fn store_cmd(args: &[String]) -> i32 {
             }
         }
         Some("gc") => {
-            let mut opts = GcOpts { older_than: Some(Duration::from_secs(30 * 86400)), max_bytes: None, all: false };
-            let mut it = args[1..].iter();
-            while let Some(a) = it.next() {
-                let ok = match a.as_str() {
-                    "--all" => {
-                        opts.all = true;
-                        true
-                    }
-                    "--older-than" => it.next().and_then(|s| parse_age(s)).map(|age| opts.older_than = Some(age)).is_some(),
-                    "--max-size" => it.next().and_then(|s| parse_size(s)).map(|b| opts.max_bytes = Some(b)).is_some(),
-                    flag if flag.starts_with("--max-size=") => {
-                        parse_size(&flag["--max-size=".len()..]).map(|b| opts.max_bytes = Some(b)).is_some()
-                    }
-                    _ => false,
-                };
-                if !ok {
-                    eprintln!("{}", store_usage("gc"));
-                    return 2;
-                }
-            }
+            let Some(mut opts) = gc_options(&args[1..]) else {
+                eprintln!("{}", store_usage("gc"));
+                return 2;
+            };
             // Without `--max-size`, the configured `store.max_size` bounds it.
             if opts.max_bytes.is_none()
                 && let Ok(Some((_, cfg))) = store::load_trusted_config_strict(&store::forge_home())
@@ -7328,6 +7330,42 @@ mod tests {
         assert_eq!(parse_age("2w"), Some(Duration::from_secs(14 * 86400)));
         for invalid in ["-1", "-1e-999", "NaN", "inf", "1e99", "1dd", "1hd", "h", "-2h", "1e99w", "3m"] {
             assert_eq!(parse_age(invalid), None, "{invalid}");
+        }
+    }
+
+    /// `--older-than=AGE` is `--older-than AGE`, as `--max-size=N` is
+    /// `--max-size N`: the `=` spelling of the age was a usage error.
+    #[test]
+    fn gc_options_take_each_value_in_either_spelling() {
+        let gc = |items: &[&str]| {
+            gc_options(&items.iter().map(|s| s.to_string()).collect::<Vec<_>>()).map(|o| (o.older_than, o.max_bytes, o.all))
+        };
+        let days = |n: u64| Some(Duration::from_secs(n * 86400));
+        assert_eq!(gc(&[]), Some((days(30), None, false)));
+        for (spaced, joined, older_than) in [
+            (&["--older-than", "7d"][..], "--older-than=7d", days(7)),
+            (&["--older-than", "12h"], "--older-than=12h", Some(Duration::from_secs(12 * 3600))),
+            (&["--older-than", "0"], "--older-than=0", Some(Duration::ZERO)),
+        ] {
+            assert_eq!(gc(spaced), Some((older_than, None, false)), "{spaced:?}");
+            assert_eq!(gc(&[joined]), Some((older_than, None, false)), "{joined}");
+        }
+        assert_eq!(gc(&["--max-size=1K", "--older-than=2w", "--all"]), Some((days(14), Some(1000), true)));
+        assert_eq!(gc(&["--older-than", "1d", "--max-size", "2M"]), Some((days(1), Some(2_000_000), false)));
+        for bad in [
+            &["--older-than="][..],
+            &["--older-than=bogus"],
+            &["--older-than=-1d"],
+            &["--older-than"],
+            &["--older-than", "bogus"],
+            &["--max-size="],
+            &["--max-size=lots"],
+            &["--max-size"],
+            &["--older-than-7d"],
+            &["--all=yes"],
+            &["7d"],
+        ] {
+            assert_eq!(gc(bad), None, "{bad:?}");
         }
     }
 

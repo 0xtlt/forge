@@ -557,6 +557,32 @@ fn manual_gc_uses_the_configured_max_size_unless_given_one() {
     assert_eq!(bad.status.code(), Some(2), "{}", combined(&bad));
 }
 
+/// `--older-than=AGE` is `--older-than AGE`, as `--max-size=N` is
+/// `--max-size N`: the `=` spelling used to be a usage error.
+#[test]
+fn gc_takes_older_than_in_either_spelling() {
+    let tmp = TempDir::new("gc-older-than");
+    let home = tmp.path().join("forge-home");
+    let store = home.join("store");
+    let two_days = seed_sized_unit(&store, 0x11, 100, 2 * 86400);
+    let two_hours = seed_sized_unit(&store, 0x22, 100, 2 * 3600);
+    let gc = |args: &[&str]| run_forge(&home, tmp.path(), &[&["store", "gc"], args].concat(), &[]);
+
+    // An age that is missing or not one is still the usage error.
+    for bad in [&["--older-than="][..], &["--older-than=bogus"], &["--older-than=-1d"], &["--older-than"]] {
+        let out = gc(bad);
+        assert_eq!(out.status.code(), Some(2), "{bad:?}: {}", combined(&out));
+        assert!(combined(&out).contains("usage: forge store gc"), "{bad:?}: {}", combined(&out));
+        assert!(two_days.exists() && two_hours.exists(), "{bad:?} collected the store");
+    }
+
+    for (age, days_left, hours_left) in [("7d", true, true), ("1d", false, true), ("12h", false, true), ("1h", false, false)] {
+        let out = gc(&[&format!("--older-than={age}")]);
+        assert!(out.status.success(), "{age}: {}", combined(&out));
+        assert_eq!((two_days.exists(), two_hours.exists()), (days_left, hours_left), "--older-than={age}");
+    }
+}
+
 /// What an older Forge left in the legacy `v1/` directories of the store
 /// (and of the C/C++ object cache) shows in `forge store status`, and a
 /// plain `forge store gc` reclaims all of it but what changed in the last
