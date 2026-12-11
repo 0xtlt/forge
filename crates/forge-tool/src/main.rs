@@ -620,6 +620,24 @@ const FORGE_COMMANDS: &[&str] = &[
     "bloat", "timings", "watch", "docker",
 ];
 
+/// Whether Cargo runs us as `RUSTDOC` (`__FORGE_RUSTDOC`): it starts rustdoc
+/// with options, or with `@file` when they would make the command line too
+/// long, and a rustc wrapper with the compiler's path.
+fn starts_rustdoc(first: &std::ffi::OsStr) -> bool {
+    matches!(first.as_encoded_bytes().first(), Some(b'-' | b'@'))
+}
+
+#[test]
+fn rustdoc_starts_with_options_or_an_argfile() {
+    for first in ["--test", "-vV", "--crate-name", "@/tmp/cargo-argfile.38Ntxh", r"@C:\Users\RUNNER~1\AppData\Local\Temp\cargo-argfile.38Ntxh"] {
+        assert!(starts_rustdoc(first.as_ref()), "{first}");
+    }
+    // A rustc wrapper's first argument is the compiler.
+    for first in ["/home/u/.rustup/toolchains/nightly/bin/rustc", "rustc", r"C:\Users\u\.rustup\toolchains\nightly\bin\rustc.exe", "build", "+nightly", ""] {
+        assert!(!starts_rustdoc(first.as_ref()), "{first}");
+    }
+}
+
 fn help_for_forge_command(argv: &[String]) -> Option<Vec<String>> {
     match argv {
         [help, cmd] if help == "help" && FORGE_COMMANDS.contains(&cmd.as_str()) => Some(vec![cmd.clone(), "--help".into()]),
@@ -644,9 +662,8 @@ fn main() -> ExitCode {
         return ExitCode::from(status);
     }
     let mut args = args.peekable();
-    // Cargo starts rustdoc with options, and rustc wrappers with the compiler path.
     if let Some(rustdoc) = std::env::var_os("__FORGE_RUSTDOC")
-        && args.peek().is_some_and(|arg| arg.as_encoded_bytes().starts_with(b"-"))
+        && args.peek().is_some_and(|arg| starts_rustdoc(arg))
     {
         return child_exit_code(wrapper::run_rustdoc(&rustdoc, args.collect()));
     }
