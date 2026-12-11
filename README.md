@@ -51,6 +51,17 @@ forge self-update --nightly  # or the nightly channel, or --version v0.1.1
 forge self-update --check    # what is installed and what is available
 ```
 
+### Tool managers (mise, ubi, ...)
+
+A tool manager that installs a single binary from the GitHub release (for example `mise use ubi:0xtlt/forge`, or mise's `github:` backend) installs the `forge` CLI alone, without the codegen backend. Run `forge setup` once after installing it:
+
+```sh
+forge setup    # downloads this release's backend, checks its signature and SHA-256, installs it in ~/.forge
+forge doctor
+```
+
+`forge setup` uses a plugin it finds first (next to `forge`, in the release's `backend/` directory, or already in `~/.forge`), and downloads one only when there is none. The download is the release archive `install.sh` uses, for the exact release `forge` was built from. Before installing anything, `forge setup` checks the release's OpenSSH signature of `SHA256SUMS.txt` against [`keys/allowed_signers`](keys/allowed_signers) and the archive's SHA-256, then installs the prebuilt backends into `~/.forge/backend` and Rust `1.100.1` with rustup if it is missing. It leaves the `forge` your tool manager installed in place (`~/.forge/bin` only gets a copy, which need not be on `PATH`). After the tool manager upgrades `forge`, run `forge setup --download` to replace the installed backend with the new release's. `--no-download` (or `FORGE_OFFLINE=1`) turns downloads off, and `--backend PATH` installs a plugin you built. To install `forge` and its backend in one step, use `install.sh` above.
+
 ### Windows
 
 **Recommended (WSL2):** install the prebuilt Linux binary inside WSL2 from PowerShell:

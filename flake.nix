@@ -64,6 +64,7 @@
                 ./Cargo.lock
                 ./rust-toolchain.toml
                 ./crates
+                ./keys
                 ./tests
               ];
             };

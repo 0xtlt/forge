@@ -6257,36 +6257,194 @@ fn plugin_dest(backend_dir: &Path, source: &Path, tc: &Toolchain) -> PathBuf {
     backend_dir.join(slot).join(PLUGIN)
 }
 
-/// `forge setup [--backend PATH]...`: installs the plugin(s) (and this binary)
-/// under `~/.forge`, and records the toolchain each plugin was built for.
-pub fn setup_cmd(args: &[String]) -> i32 {
-    let mut explicit = Vec::new();
+/// When `forge setup` downloads the backend of a release.
+#[derive(Debug, Clone, PartialEq)]
+enum Download {
+    /// When it finds no plugin to install (the default).
+    IfMissing,
+    Never,
+    /// Whatever it finds: of this forge's release, or of the one named.
+    Always(Option<crate::self_update::Request>),
+}
+
+fn setup_usage() -> String {
+    format!(
+        "usage: forge setup [--backend PATH/{PLUGIN}]... [--download | --version TAG | --no-download]\n\
+         installs the Forge backend plugin and this forge under ~/.forge (FORGE_HOME)\n\
+         \x20 (no flag)        the plugin next to forge, in its release's backend/, or already installed;\n\
+         \x20                  with none (a tool manager such as mise or ubi installs forge alone), download\n\
+         \x20                  this forge's release backend from GitHub, check the release's signature and\n\
+         \x20                  SHA-256, and install it\n\
+         \x20 --backend PATH   install that plugin (repeatable); never downloads\n\
+         \x20 --download       download this forge's release backend even if a plugin is installed\n\
+         \x20 --version TAG    download the backend of that release instead (v0.2.0, nightly)\n\
+         \x20 --no-download    never download (also --offline, FORGE_OFFLINE=1)"
+    )
+}
+
+/// `forge setup`'s plugins (`--backend`), and when it downloads one. Err:
+/// what is wrong, empty for `--help`.
+fn parse_setup_args(args: &[String]) -> Result<(Vec<PathBuf>, Download), String> {
+    use crate::self_update::{Request, normalize_tag};
+    let release = |tag: &str| match normalize_tag(tag)? {
+        Request::Latest => Err(format!("--version names a release (vX.Y.Z or nightly), not {tag}")),
+        request => Ok(request),
+    };
+    let (mut explicit, mut version) = (Vec::new(), None);
+    let (mut never, mut always) = (false, false);
     let mut it = args.iter();
     while let Some(arg) = it.next() {
-        if arg == "--backend" {
+        match arg.as_str() {
             // A following option is not a value: `--backend --help` names no
             // plugin path, as with cargo's own options.
-            let Some(path) = it.next().filter(|v| !v.starts_with('-') || v.as_str() == "-") else {
-                eprintln!("usage: forge setup [--backend PATH/{PLUGIN}]");
-                return 2;
-            };
-            explicit.push(PathBuf::from(path));
-        } else if let Some(path) = arg.strip_prefix("--backend=") {
-            explicit.push(PathBuf::from(path));
-        } else if arg == "-h" || arg == "--help" {
-            println!("usage: forge setup [--backend PATH/{PLUGIN}]");
-            return 0;
-        } else {
-            eprintln!("usage: forge setup [--backend PATH/{PLUGIN}]");
-            return 2;
+            "--backend" => explicit.push(PathBuf::from(it.next().filter(|v| !v.starts_with('-') || v.as_str() == "-").ok_or("--backend needs a path")?)),
+            "--version" => version = Some(release(it.next().filter(|v| !v.starts_with('-')).ok_or("--version needs a release tag")?)?),
+            "--download" => always = true,
+            "--no-download" | "--offline" => never = true,
+            "-h" | "--help" => return Err(String::new()),
+            _ => match (arg.strip_prefix("--backend="), arg.strip_prefix("--version=")) {
+                (Some(path), _) => explicit.push(PathBuf::from(path)),
+                (_, Some(tag)) => version = Some(release(tag)?),
+                _ => return Err(format!("unknown argument: {arg}")),
+            },
         }
     }
-    let is_explicit = !explicit.is_empty();
-    let plugins = if is_explicit { explicit } else { find_plugins() };
-    if plugins.is_empty() {
-        eprintln!("forge: {PLUGIN} not found. Build it in Forge's checkout with\n  cargo build --release -p rustc_codegen_forge\nand pass --backend <path>.");
-        return 1;
+    let download = match (never, always || version.is_some()) {
+        (true, true) => return Err("--no-download contradicts --download and --version".into()),
+        (true, false) => Download::Never,
+        (false, true) => Download::Always(version),
+        (false, false) => Download::IfMissing,
+    };
+    if !explicit.is_empty() && matches!(download, Download::Always(_)) {
+        return Err("--backend installs that plugin: it does not go with --download or --version".into());
     }
+    Ok((explicit, download))
+}
+
+/// What to do when `forge setup` has no plugin and downloads none.
+fn no_plugin_hints() -> String {
+    format!(
+        "  build it in Forge's checkout:       cargo build --release -p rustc_codegen_forge\n\
+         \x20 then install it:                    forge setup --backend target/release/{PLUGIN}\n\
+         \x20 or install Forge with its backend:  https://github.com/0xtlt/forge#install"
+    )
+}
+
+/// The release backend `forge setup` installs when it finds no plugin (or
+/// `--download` / `--version` asks for one): downloaded, checked and
+/// unpacked in a private directory of `home`. Err: why there is none, and
+/// what to do instead.
+fn download_release(home: &Path, download: &Download) -> Result<crate::self_update::Downloaded, String> {
+    use crate::self_update as release;
+    let requested = match download {
+        Download::Never => return Err(format!("no {PLUGIN} to install, and --no-download is set:\n{}", no_plugin_hints())),
+        Download::Always(requested) => requested.as_ref(),
+        Download::IfMissing => match std::env::var_os("FORGE_BACKEND") {
+            Some(p) => return Err(format!("FORGE_BACKEND: {} is not a file", Path::new(&p).display())),
+            None => None,
+        },
+    };
+    // Why there is nothing to install.
+    let none = |why: &str| match download {
+        Download::Always(_) => format!("not downloading a backend: {why}:\n{}", no_plugin_hints()),
+        _ => format!("no {PLUGIN} to install, and {why}:\n{}", no_plugin_hints()),
+    };
+    if offline_mode() {
+        return Err(none("FORGE_OFFLINE is set"));
+    }
+    let build = release::BuildInfo::current();
+    let tag = release::setup_release(&build, requested)
+        .map_err(|why| format!("{}\n  or download a release's backend:    forge setup --version vX.Y.Z", none(&why)))?;
+    let repo = release::release_repo()?;
+    store::create_private_dir_all(home).map_err(|e| format!("setup failed: {}: {e}", home.display()))?;
+    trusted_dir(home).map_err(|why| {
+        let dir = home.display();
+        format!("{dir} is untrusted: {why}: not installing there (make it private to you, e.g. `chmod 700 {dir}`, or choose another FORGE_HOME)")
+    })?;
+    // A nightly forge gets the backend built with it.
+    let same_commit = match (requested, build.channel.as_str()) {
+        (None, release::NIGHTLY) => build.git_sha.as_deref(),
+        _ => None,
+    };
+    release::download_backend(home, &repo, &tag, same_commit, &release::fetch, &release::Trust::for_tag(&tag))
+        .map_err(|e| format!("could not get the backend of the {tag} release: {e}\nNothing was installed. Instead:\n{}", no_plugin_hints()))
+}
+
+/// Installs `tc`, the toolchain a downloaded backend is built for, with
+/// rustup when it is missing, as install.sh does. A failure is a warning:
+/// setup then says which plugin has no rustc.
+fn install_release_toolchain(tc: &str) {
+    let rustup_home = rustup_home();
+    if toolchain_dirs(&rustup_home, tc).iter().any(|dir| dir.is_dir()) {
+        return;
+    }
+    let Some(rustup) = resolve_rustup(&rustup_home) else {
+        eprintln!("forge: warning: rustup not found; the backend needs the {tc} toolchain (https://rustup.rs)");
+        return;
+    };
+    eprintln!("forge: installing the {tc} toolchain the backend needs (rustup)");
+    let ok = Command::new(rustup)
+        .args(crate::self_update::rustup_install_args(tc))
+        // Setup's report is on stdout.
+        .stdout(std::process::Stdio::from(std::io::stderr()))
+        .status()
+        .is_ok_and(|s| s.success());
+    if !ok {
+        eprintln!("forge: warning: rustup could not install the {tc} toolchain");
+    }
+}
+
+/// `forge setup [--backend PATH]... [--download | --version TAG | --no-download]`:
+/// installs the plugin(s) (and this binary) under `~/.forge`, and records the
+/// toolchain each plugin was built for. With no plugin to install, it
+/// downloads the backend of the release this forge is.
+pub fn setup_cmd(args: &[String]) -> i32 {
+    let (explicit, download) = match parse_setup_args(args) {
+        Ok(parsed) => parsed,
+        Err(e) if e.is_empty() => {
+            println!("{}", setup_usage());
+            return 0;
+        }
+        Err(e) => {
+            eprintln!("forge setup: {e}\n{}", setup_usage());
+            return 2;
+        }
+    };
+    let is_explicit = !explicit.is_empty();
+    let home = store::forge_home();
+    // A release's backend: installed from its private directory in the
+    // Forge home, which goes away with it.
+    let mut downloaded = None;
+    let plugins = if is_explicit {
+        explicit
+    } else {
+        let found = if matches!(download, Download::Always(_)) { Vec::new() } else { find_plugins() };
+        if found.is_empty() {
+            match download_release(&home, &download) {
+                Ok(release) => downloaded.insert(release).plugins.clone(),
+                Err(e) => {
+                    eprintln!("forge: {e}");
+                    return 1;
+                }
+            }
+        } else {
+            found
+        }
+    };
+    // A downloaded plugin is named by its place in the release archive.
+    let shown = |p: &Path| match downloaded.as_ref().and_then(|d| Some((d, p.strip_prefix(&d.unpacked).ok()?))) {
+        Some((d, rel)) => format!("{} of {}", rel.display(), d.asset),
+        None => p.display().to_string(),
+    };
+    // What a plugin whose rustc is not installed needs.
+    let fix = |p: &Path| -> String {
+        let release = downloaded.as_ref().and_then(|d| {
+            let dir = p.strip_prefix(&d.unpacked).ok()?.parent()?.file_name()?.to_str()?;
+            let tc = if dir == "backend" { d.toolchain.clone()? } else { dir.to_owned() };
+            Some(format!("Install it ({}), then run `forge setup --version {}`.", crate::doctor::install_hint(&tc), d.tag))
+        });
+        release.unwrap_or_else(|| "Install its toolchain, or build the plugin again.".into())
+    };
     // Validate every source plugin up front before touching FORGE_HOME.
     let mut sources = Vec::with_capacity(plugins.len());
     for plugin in &plugins {
@@ -6306,7 +6464,6 @@ pub fn setup_cmd(args: &[String]) -> i32 {
     // Where it goes must be no one else's to change either: builds load
     // whatever is there. Checked before anything is written, and we write
     // through the resolved trusted directories rather than the raw paths.
-    let home = store::forge_home();
     let check_dest = |dir: PathBuf| -> Result<PathBuf, i32> {
         if let Err(e) = store::create_private_dir_all(&dir) {
             eprintln!("forge: setup failed: {}: {e}", dir.display());
@@ -6325,6 +6482,9 @@ pub fn setup_cmd(args: &[String]) -> i32 {
     };
     let Ok(backend_dir) = check_dest(home.join("backend")) else { return 1 };
     let Ok(bin_dir) = check_dest(home.join("bin")) else { return 1 };
+    if let Some(tc) = downloaded.as_ref().and_then(|d| d.toolchain.as_deref()) {
+        install_release_toolchain(tc);
+    }
 
     let mut resolved = Vec::new();
     let mut skipped: Vec<(PathBuf, String)> = Vec::new();
@@ -6350,7 +6510,7 @@ pub fn setup_cmd(args: &[String]) -> i32 {
                     Some(found) => tc = Ok(found),
                     None if !matches_driver => {
                         if is_explicit || plugins.len() == 1 {
-                            eprintln!("forge: {} was built for a rustc that is not installed ({driver}). Install its toolchain, or build the plugin again.", plugin.display());
+                            eprintln!("forge: {} was built for a rustc that is not installed ({driver}). {}", shown(&plugin), fix(&plugin));
                             return 1;
                         }
                         skipped.push((plugin, driver));
@@ -6379,7 +6539,7 @@ pub fn setup_cmd(args: &[String]) -> i32 {
             eprintln!("forge: {} was built for another machine. Build the plugin on this one and pass --backend <path>.", plugin.display());
         }
         if let Some((plugin, driver)) = skipped.first() {
-            eprintln!("forge: {} was built for a rustc that is not installed ({driver}). Install its toolchain, or build the plugin again.", plugin.display());
+            eprintln!("forge: {} was built for a rustc that is not installed ({driver}). {}", shown(plugin), fix(plugin));
         } else if foreign.is_empty() {
             eprintln!("forge: no Rust toolchain found (install rustup, or ensure rustc and cargo are on PATH)");
         }
@@ -6442,6 +6602,18 @@ pub fn setup_cmd(args: &[String]) -> i32 {
         eprintln!("forge: setup failed: {e}");
         return 1;
     }
+    if let Some(release) = &downloaded {
+        // Which release the backend is from, as install.sh leaves it.
+        if let Some(manifest) = &release.manifest {
+            let dest = home.join("manifest.json");
+            if let Err(e) = fs::rename(manifest, &dest) {
+                eprintln!("forge: setup failed: {}: {e}", dest.display());
+                return 1;
+            }
+        }
+        let checked = if release.signed { "signature and SHA-256 checked" } else { "SHA-256 checked; nightly releases are not signed" };
+        println!("release    {} ({checked})", release.asset);
+    }
     for (dest, tc, marker, _) in &installed {
         println!("backend    {}\n           for {}", dest.display(), tc.version.lines().next().unwrap_or(""));
         match &marker.toolchain {
@@ -6452,10 +6624,13 @@ pub fn setup_cmd(args: &[String]) -> i32 {
         }
     }
     for (plugin, driver) in &skipped {
-        println!("backend    {} (skipped: matching rustc not installed, {driver})", plugin.display());
+        println!("backend    {} (skipped: matching rustc not installed, {driver})", shown(plugin));
+        if downloaded.is_some() {
+            println!("           {}", fix(plugin));
+        }
     }
     for (plugin, dest) in &shadowed {
-        println!("backend    {} (skipped: {} has the plugin found before it)", plugin.display(), dest.display());
+        println!("backend    {} (skipped: {} has the plugin found before it)", shown(plugin), dest.display());
     }
     // Unless a plugin for this machine took its place.
     for plugin in foreign.iter().filter(|p| !installed.iter().any(|(d, ..)| same(d, p))) {
@@ -6517,6 +6692,32 @@ mod tests {
         // A following option is not --backend's value (cargo refuses it too).
         for args in [["--backend", "--help"], ["--backend", "-h"], ["--backend", "--force"]] {
             assert_eq!(setup_cmd(&args.map(str::to_string)), 2, "{args:?}");
+        }
+    }
+
+    #[test]
+    fn setup_arguments_say_when_to_download() {
+        use crate::self_update::Request;
+        let parse = |a: &[&str]| parse_setup_args(&a.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+        let none = Vec::<PathBuf>::new();
+        assert_eq!(parse(&[]), Ok((none.clone(), Download::IfMissing)));
+        assert_eq!(parse(&["--no-download"]), Ok((none.clone(), Download::Never)));
+        assert_eq!(parse(&["--offline"]), Ok((none.clone(), Download::Never)));
+        assert_eq!(parse(&["--download"]), Ok((none.clone(), Download::Always(None))));
+        assert_eq!(parse(&["--version", "0.2.0"]), Ok((none.clone(), Download::Always(Some(Request::Tag("v0.2.0".into()))))));
+        assert_eq!(parse(&["--download", "--version=nightly"]), Ok((none, Download::Always(Some(Request::Nightly)))));
+        assert_eq!(parse(&["--backend", "p", "--no-download"]), Ok((vec![PathBuf::from("p")], Download::Never)));
+        assert_eq!(parse(&["-h"]), Err(String::new()));
+        for bad in [
+            &["--version", "latest"][..],
+            &["--version"],
+            &["--version", "--download"],
+            &["--no-download", "--download"],
+            &["--offline", "--version", "v1.0.0"],
+            &["--backend", "p", "--download"],
+            &["--backend=p", "--version", "v1.0.0"],
+        ] {
+            assert!(parse(bad).is_err_and(|e| !e.is_empty()), "{bad:?}");
         }
     }
 
