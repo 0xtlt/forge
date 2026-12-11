@@ -1348,6 +1348,9 @@ pub fn optimize_module_staged(m: &mut Module, level: OptLevel, after_inline: Opt
     let mut succ: Vec<Vec<FuncId>> = vec![Vec::new(); nf];
     let mut call_sites = vec![0u32; nf];
     let mut addr_taken = BitSet::new(nf);
+    // The callees of each `#[inline(always)]` body, a call instruction each
+    // (see `spread_always_inline_sites`).
+    let mut always_calls: Vec<(usize, Vec<FuncId>)> = Vec::new();
     {
         let defined_count = m.bodies.iter().filter(|b| b.is_some()).count();
         let scan_threads = forge_ir::threads::limit().min(defined_count / 32 + 1);
@@ -1359,10 +1362,15 @@ pub fn optimize_module_staged(m: &mut Module, level: OptLevel, after_inline: Opt
                     None => continue,
                 }
                 let f = m.bodies[id].as_ref().unwrap();
+                let always = decls.funcs[id].inline == InlineHint::Always;
+                let mut f_calls: Vec<FuncId> = Vec::new();
                 for (_, i) in f.layout_insts() {
                     match f.inst(i) {
                         InstData::Call { callee, .. } => {
                             call_sites[callee.index()] += 1;
+                            if always {
+                                f_calls.push(*callee);
+                            }
                             if m.bodies[callee.index()].is_some() && !succ[id].contains(callee) {
                                 succ[id].push(*callee);
                             }
@@ -1372,6 +1380,9 @@ pub fn optimize_module_staged(m: &mut Module, level: OptLevel, after_inline: Opt
                         }
                         _ => {}
                     }
+                }
+                if !f_calls.is_empty() {
+                    always_calls.push((id, f_calls));
                 }
             }
         } else {
@@ -1416,8 +1427,11 @@ pub fn optimize_module_staged(m: &mut Module, level: OptLevel, after_inline: Opt
             for r in results {
                 let (id, f_succ, f_calls, f_addr) = r.into_inner().unwrap().unwrap();
                 succ[id] = f_succ;
-                for c in f_calls {
+                for &c in &f_calls {
                     call_sites[c.index()] += 1;
+                }
+                if !f_calls.is_empty() && decls.funcs[id].inline == InlineHint::Always {
+                    always_calls.push((id, f_calls));
                 }
                 for a in f_addr {
                     addr_taken.insert(a);
@@ -1432,6 +1446,7 @@ pub fn optimize_module_staged(m: &mut Module, level: OptLevel, after_inline: Opt
             }
         }
     }
+    spread_always_inline_sites(&m.decls, &always_calls, &mut call_sites, &addr_taken);
     // The functions nothing reaches any more are not optimized:
     // `remove_dead_functions` drops them after the first phase whatever
     // they have become. `FORGE_OPT_DEAD_FUNCTIONS=1` optimizes them as
@@ -3167,6 +3182,50 @@ fn is_cold_block_with(f: &Function, b: Block, _decls: &ModuleDecls, is_cold_call
         InstData::Call { callee, .. } => is_cold_callee(*callee),
         _ => false,
     })
+}
+
+/// Counts each call in an `#[inline(always)]` body once per copy of that
+/// body: the body is copied into every caller (and stays out of line too
+/// when it is not local or its address is taken), and so is each call it
+/// makes. LLVM sees the same counts, its always-inliner running before its
+/// inliner. Without this, a callee whose only call is in such a body takes
+/// the single-site limit there and is then copied along with it: the soft
+/// backend of the RustCrypto `aes` crate calls `fixslice::aes256::encrypt`
+/// once, from its `#[inline(always)]` `encrypt_block`, and those AES rounds
+/// were copied into every cipher-mode dispatcher.
+///
+/// `always_calls` holds, for each `#[inline(always)]` body, the callee of
+/// each of its call instructions. Bodies are visited callers first, so that
+/// one copied into another counts the copies of that one; bodies in a cycle
+/// keep their counts (they cannot all be inlined).
+fn spread_always_inline_sites(decls: &ModuleDecls, always_calls: &[(usize, Vec<FuncId>)], call_sites: &mut [u32], addr_taken: &BitSet) {
+    if always_calls.is_empty() {
+        return;
+    }
+    let index: FxHashMap<usize, usize> = always_calls.iter().enumerate().map(|(k, &(f, _))| (f, k)).collect();
+    let mut indegree = vec![0u32; always_calls.len()];
+    for (_, calls) in always_calls {
+        for g in calls {
+            if let Some(&k) = index.get(&g.index()) {
+                indegree[k] += 1;
+            }
+        }
+    }
+    let mut ready: Vec<usize> = (0..always_calls.len()).filter(|&k| indegree[k] == 0).collect();
+    while let Some(k) = ready.pop() {
+        let (f, ref calls) = always_calls[k];
+        let kept = decls.funcs[f].linkage != Linkage::Local || addr_taken.contains(f);
+        let copies = call_sites[f].saturating_add(u32::from(kept)).max(1);
+        for g in calls {
+            call_sites[g.index()] = call_sites[g.index()].saturating_add(copies - 1);
+            if let Some(&j) = index.get(&g.index()) {
+                indegree[j] -= 1;
+                if indegree[j] == 0 {
+                    ready.push(j);
+                }
+            }
+        }
+    }
 }
 
 /// True when every target feature required by `callee` is also enabled on
@@ -8848,6 +8907,42 @@ block1:
         check_run(&orig, &opt, "hot_caller", &[7, 3]);
         check_run(&orig, &opt, "loop_caller", &[7, 2]);
         check_run(&orig, &opt, "match8_caller", &[0, 7, 3]);
+    }
+
+    /// A callee whose only call is in an `#[inline(always)]` body is called
+    /// once per copy of that body (see `spread_always_inline_sites`): one
+    /// copied into three callers, directly or through another such body,
+    /// does not give its callee the single-site limit, so the callee stays
+    /// one out-of-line copy instead of three inlined ones (the soft AES
+    /// rounds of the RustCrypto `aes` crate). Copied once, it still does.
+    #[test]
+    fn single_call_in_copied_always_inline_body_is_not_single_site() {
+        if crate::options().inline_threshold.is_some() {
+            return;
+        }
+        let heavy_body = chain("v", "x", "y", 250); // cost ~501: over O3_FEW_THRESHOLD (400), under the single-site 1000
+        let mut src = String::from("decl @sink(i64) import nounwind\n");
+        for name in ["heavy_a", "heavy_b", "heavy_c"] {
+            writeln!(src, "func @{name}(i64, i64) -> i64 local {{\nblock0(x: i64, y: i64):\n{heavy_body}  call @sink(v250)\n  return v250\n}}").unwrap();
+        }
+        // `wrap_a`: copied into three callers. `wrap_b`: copied into
+        // `outer_b`, itself copied into three callers. `wrap_c`: copied
+        // into its one caller.
+        for (wrap, callee) in [("wrap_a", "heavy_a"), ("wrap_b", "heavy_b"), ("wrap_c", "heavy_c")] {
+            writeln!(src, "func @{wrap}(i64, i64) -> i64 local alwaysinline {{\nblock0(x: i64, y: i64):\n  r = call @{callee}(x, y)\n  return r\n}}").unwrap();
+        }
+        src.push_str("func @outer_b(i64, i64) -> i64 local alwaysinline {\nblock0(x: i64, y: i64):\n  r = call @wrap_b(x, y)\n  return r\n}\n");
+        for (caller, wrap) in [("a1", "wrap_a"), ("a2", "wrap_a"), ("a3", "wrap_a"), ("b1", "outer_b"), ("b2", "outer_b"), ("b3", "outer_b"), ("c1", "wrap_c")] {
+            writeln!(src, "func @{caller}(i64, i64) -> i64 export {{\nblock0(x: i64, y: i64):\n  r = call @{wrap}(x, y)\n  return r\n}}").unwrap();
+        }
+        let (orig, opt) = optimize_early(&src);
+        for (caller, callee) in [("a1", "heavy_a"), ("a2", "heavy_a"), ("a3", "heavy_a"), ("b1", "heavy_b"), ("b2", "heavy_b"), ("b3", "heavy_b")] {
+            assert!(calls(&opt, caller, callee), "{caller} must call the shared {callee}, not a copy of it:\n{opt}");
+        }
+        assert!(!calls(&opt, "c1", "heavy_c"), "a single-site callee of a wrapper copied once must still inline:\n{opt}");
+        for name in ["a1", "a2", "a3", "b1", "b2", "b3", "c1"] {
+            check_run(&orig, &opt, name, &[7, 3]);
+        }
     }
 
     #[test]
