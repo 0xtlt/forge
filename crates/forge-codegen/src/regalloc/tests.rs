@@ -1470,6 +1470,89 @@ fn random_vector_programs() {
     assert!(vector_cycle_slots > 10, "only {vector_cycle_slots} programs broke a 128-bit cycle");
 }
 
+/// Registers only some vregs may take ([`RaFunc::upper`]), like x86
+/// `xmm16..xmm31`: the programs compute the same values, no piece of a
+/// vreg missing from [`RaFunc::upper_ok`] is ever in one, and the vregs in
+/// it do get them.
+#[test]
+fn random_vector_programs_with_upper_registers() {
+    let mut ra = RegAllocator::new();
+    let mut o = RaOutput::default();
+    let mut placed = 0;
+    for seed in 1..seeds(2000) {
+        let nf = 3 + (seed % 5) as usize;
+        let mut p = gen_vec_prog(seed, nf);
+        let (mut e, _, _) = venv(nf);
+        let upper: Vec<PReg> = (0..1 + (seed % 3) as u8).map(|i| PReg(FB + nf as u8 + i)).collect();
+        e.allocatable[1].extend(&upper);
+        p.f.upper = upper.iter().fold(PRegSet::EMPTY, |s, &r| s.with(r));
+        let mut rng = Rng(seed | 1);
+        p.f.upper_ok = (0..p.f.vreg_class.len()).map(|_| rng.below(2) == 0).collect();
+        p.f.upper_first = p.f.upper_ok.iter().map(|&ok| ok && rng.below(2) == 0).collect();
+        if let Err(err) = ra.run(&p.f, &e, &mut o) {
+            panic!("seed {seed}: {err}\n{:?}\n{}", p.insts, ra.dump());
+        }
+        for it in &ra.intervals {
+            if it.reg != NO_REG && p.f.upper.contains(PReg(it.reg)) {
+                assert!(p.f.upper_ok[it.vreg as usize], "seed {seed}: v{} in upper p{}\n{}", it.vreg, it.reg, ra.dump());
+                placed += 1;
+            }
+        }
+        for (op, &r) in p.f.operands.iter().zip(&o.allocs) {
+            if let Some(v) = op.reg.as_vreg() {
+                assert!(!p.f.upper.contains(r) || p.f.upper_ok[v.index()], "seed {seed}: operand of v{} in {r:?}", v.0);
+            }
+        }
+        let want = run_vec_ref(&p);
+        let got = run_vec_alloc(&p, &o, nf, seed);
+        assert_eq!(want, got, "seed {seed} nf {nf}\nprog {:?}\nallocs {:?}\nedits {:?}", p.insts, o.allocs, o.edits);
+    }
+    assert!(placed > 1000, "only {placed} pieces took an upper register");
+}
+
+/// Where more vector values are live at once than the bank has lower
+/// registers, those in [`RaFunc::upper_first`] take the upper registers and
+/// leave the lower ones to the others; where all fit in the lower
+/// registers, they stay there.
+#[test]
+fn upper_first_vregs_leave_the_lower_registers_to_the_others() {
+    use OperandKind::{Def, Use};
+    let lower: Vec<PReg> = (0..4).map(|i| PReg(FB + i)).collect();
+    let upper: Vec<PReg> = (4..8).map(|i| PReg(FB + i)).collect();
+    let env = RegEnv {
+        allocatable: [vec![], lower.iter().chain(&upper).copied().collect()],
+        callee_saved: PRegSet::EMPTY,
+        partially_saved: PRegSet::EMPTY,
+        vector_units: 2,
+    };
+    // `n` values defined in turn and all used at the end; the last `low`
+    // of them would cost more in an upper register.
+    let run = |n: usize, low: usize| {
+        let mut f = RaFunc::default();
+        let v: Vec<VReg> = (0..n).map(|_| f.new_vreg(RegClass::Vector)).collect();
+        f.upper = upper.iter().fold(PRegSet::EMPTY, |s, &r| s.with(r));
+        f.upper_ok = vec![true; n];
+        f.upper_first = (0..n).map(|i| i < n - low).collect();
+        f.begin_block();
+        for &x in &v {
+            copy_test_inst(&mut f, &[(x.into(), Def)], 0, NO_CLOBBER);
+        }
+        for &x in &v {
+            copy_test_inst(&mut f, &[(x.into(), Use)], 0, NO_CLOBBER);
+        }
+        copy_test_inst(&mut f, &[], 0, NO_CLOBBER);
+        let mut out = RaOutput::default();
+        RegAllocator::new().run(&f, &env, &mut out).unwrap();
+        assert_eq!(out.num_spill_slots, 0);
+        out.allocs[..n].to_vec()
+    };
+    let r = run(6, 2);
+    assert!(r[..4].iter().all(|p| upper.contains(p)), "{r:?}");
+    assert!(r[4..].iter().all(|p| lower.contains(p)), "{r:?}");
+    let r = run(3, 1);
+    assert!(r.iter().all(|p| lower.contains(p)), "{r:?}");
+}
+
 /// The `N` words of a `vconst` in a vector of `N` 64-bit words (an integer
 /// constant has only the low one).
 fn vconst_n<const N: usize>(c: RegClass, x: u64) -> [u64; N] {

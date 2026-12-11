@@ -67,6 +67,7 @@ pub mod inst;
 pub mod lower;
 mod rebase;
 pub mod regs;
+mod upper;
 
 use forge_codegen::{CodegenContext, CodegenError, CompiledFunction, RegEnv, TargetIsa, TlsOptions, Triple};
 use forge_ir::{Function, ModuleDecls};
@@ -80,6 +81,9 @@ pub struct X64Isa {
     win64_avx_env: RegEnv,
     sysv_avx512_env: RegEnv,
     win64_avx512_env: RegEnv,
+    /// The six environments above, in that order, with `xmm16..xmm31`
+    /// ([`regs::with_upper`]).
+    upper_envs: [RegEnv; 6],
     darwin: bool,
     tls: TlsOptions,
 }
@@ -198,6 +202,8 @@ impl X64Isa {
         let win64_avx_env = regs::win64_avx_reg_env();
         let sysv_avx512_env = regs::avx512_reg_env();
         let win64_avx512_env = regs::win64_avx512_reg_env();
+        let upper_envs = [&sysv_env, &win64_env, &sysv_avx_env, &win64_avx_env, &sysv_avx512_env, &win64_avx512_env]
+            .map(regs::with_upper);
         X64Isa {
             triple,
             sysv_env,
@@ -206,22 +212,25 @@ impl X64Isa {
             win64_avx_env,
             sysv_avx512_env,
             win64_avx512_env,
+            upper_envs,
             darwin,
             tls: TlsOptions::default(),
         }
     }
 
-    /// The register environment of a function: its convention and the
-    /// width of its vector spill slots (16, 32 or 64 bytes).
-    fn select_env(&self, win64: bool, regs: VecRegs) -> &RegEnv {
-        match (win64, regs.ymm, regs.zmm) {
-            (false, _, true) => &self.sysv_avx512_env,
-            (true, _, true) => &self.win64_avx512_env,
-            (false, false, false) => &self.sysv_env,
-            (true, false, false) => &self.win64_env,
-            (false, true, false) => &self.sysv_avx_env,
-            (true, true, false) => &self.win64_avx_env,
-        }
+    /// The register environment of a function: its convention, the
+    /// width of its vector spill slots (16, 32 or 64 bytes), and whether
+    /// it allocates `xmm16..xmm31` ([`upper::enabled`]).
+    fn select_env(&self, win64: bool, regs: VecRegs, upper: bool) -> &RegEnv {
+        let (i, env) = match (win64, regs.ymm, regs.zmm) {
+            (false, false, false) => (0, &self.sysv_env),
+            (true, false, false) => (1, &self.win64_env),
+            (false, true, false) => (2, &self.sysv_avx_env),
+            (true, true, false) => (3, &self.win64_avx_env),
+            (false, _, true) => (4, &self.sysv_avx512_env),
+            (true, _, true) => (5, &self.win64_avx512_env),
+        };
+        if upper { &self.upper_envs[i] } else { env }
     }
 
     /// What thread-local accesses may assume about the output (ELF only).
@@ -295,7 +304,7 @@ impl TargetIsa for X64Isa {
             s.lower.tls = if self.elf() { Some(self.tls) } else { None };
             let mut l = lower::Lower { f: func, decls, c: &mut s.lower, darwin: self.darwin, cur_block: 0, cur_pos: 0 };
             l.run()?;
-            let env = self.select_env(abi::uses_win64(&func.sig, s.lower.win64), vregs);
+            let env = self.select_env(abi::uses_win64(&func.sig, s.lower.win64), vregs, upper::enabled(&features));
             emit::finish(&mut s.lower, &mut s.emit, env, func, decls, self.darwin)
         })();
         ctx.put_isa_scratch(s);
@@ -375,7 +384,8 @@ impl X64Isa {
             s.emit.eh = Some(eh);
             let mut l = lower::Lower { f, decls, c: &mut s.lower, darwin: self.darwin, cur_block: 0, cur_pos: 0 };
             l.run()?;
-            let env = self.select_env(abi::uses_win64(&f.sig, true), vregs);
+            // A funclet shares its parent's frame: both keep to `xmm0..xmm15`.
+            let env = self.select_env(abi::uses_win64(&f.sig, true), vregs, false);
             let cf = emit::finish(&mut s.lower, &mut s.emit, env, f, decls, self.darwin)?;
             Ok((cf, std::mem::take(&mut s.emit.eh_out)))
         })();

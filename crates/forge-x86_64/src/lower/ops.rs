@@ -2296,6 +2296,23 @@ impl<'a> Lower<'a> {
                     _ => return unsupported(format!("AVX2 256-bit binary immediate intrinsic {}", spec.name)),
                 };
                 let rd = self.vreg(self.f.first_result(inst));
+                // A dword blend with zero keeps the dwords of the other input
+                // under a mask: `vpand`, which has an `EVEX` form (so may take
+                // `ymm16..ymm31`; `vpblendd` has none), and no register holds
+                // the zero.
+                let zero = |v: Value| self.zero_vector(v) == Some(Type::V256);
+                let with_zero = match (op == sse::VPBLENDD, zero(args[0]), zero(args[1])) {
+                    (true, true, _) => Some((args[0], args[1], true)),
+                    (true, false, true) => Some((args[1], args[0], false)),
+                    _ => None,
+                };
+                if let Some((z, x, zero_first)) = with_zero {
+                    self.consume(z);
+                    let rn = self.reg(x);
+                    let idx = self.const256_idx(blend_zero_mask(imm, zero_first));
+                    self.emit(MInst::VexAluPool256 { op: sse::PAND, rd, rn, idx });
+                    return Ok(true);
+                }
                 let rn = self.reg(args[0]);
                 let rm = self.reg(args[1]);
                 self.emit(MInst::VexAluImm256 { op, rd, rn, rm, imm });
@@ -3351,8 +3368,12 @@ impl<'a> Lower<'a> {
 
     fn lower_memop(&mut self, kind: MemOpKind, args: [Value; 3]) -> R<()> {
         let [dst, src, len] = args;
+        // A copy is inline up to eight moves of its widest chunk (what LLVM
+        // allows itself: 128 bytes in `xmm`, 256 in `ymm`, 512 in `zmm`).
+        let chunk = u64::from(crate::emit::copy_chunk(self.c.ymm, self.c.zmm));
         let inline = match (kind, self.iconst(len)) {
             (MemOpKind::Move, Some(n)) => n <= 16 && n != 3,
+            (MemOpKind::Copy, Some(n)) => n <= 8 * chunk,
             (_, Some(n)) => n <= 128,
             _ => false,
         };
@@ -3455,6 +3476,15 @@ impl<'a> Lower<'a> {
     }
 }
 
+/// The mask of the dwords `vpblendd` with immediate `imm` keeps of its
+/// input that is not zero: those it takes from its second input when the
+/// first is the zero (`zero_first`), else those it takes from its first.
+fn blend_zero_mask(imm: u8, zero_first: bool) -> [u64; 4] {
+    let keep = if zero_first { imm } else { !imm };
+    let dword = |i: u32| if keep >> i & 1 != 0 { u64::from(u32::MAX) } else { 0 };
+    [0, 1, 2, 3].map(|q| dword(2 * q) | dword(2 * q + 1) << 32)
+}
+
 /// `m` moved `d` bytes up.
 fn shift_amode(m: AMode, d: i32) -> AMode {
     match m {
@@ -3470,6 +3500,23 @@ fn shift_amode(m: AMode, d: i32) -> AMode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `vpblendd` on dwords: bit `i` of `imm` takes dword `i` of `b`.
+    fn vpblendd(a: [u32; 8], b: [u32; 8], imm: u8) -> [u32; 8] {
+        std::array::from_fn(|i| if imm >> i & 1 != 0 { b[i] } else { a[i] })
+    }
+
+    /// A blend with zero is the other input under [`blend_zero_mask`], for
+    /// every immediate and either input zero.
+    #[test]
+    fn a_blend_with_zero_is_an_and_with_its_mask() {
+        let x: [u32; 8] = std::array::from_fn(|i| 0x9e37_79b9u32.wrapping_mul(i as u32 + 1) | 0x8000_0001);
+        let and = |m: [u64; 4]| -> [u32; 8] { std::array::from_fn(|i| x[i] & (m[i / 2] >> (32 * (i % 2))) as u32) };
+        for imm in 0..=255u8 {
+            assert_eq!(and(blend_zero_mask(imm, true)), vpblendd([0; 8], x, imm), "{imm:#x}");
+            assert_eq!(and(blend_zero_mask(imm, false)), vpblendd(x, [0; 8], imm), "{imm:#x}");
+        }
+    }
 
     /// `x.saturating_sub(1)` on a byte: the select reads the borrow of the
     /// subtraction from the flags (`sub; cmovae`), with no `setb` and test

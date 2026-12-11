@@ -339,8 +339,34 @@ impl<'a> Lower<'a> {
                 continue;
             }
             self.fuse(d);
-            let (ra, rb, rc) = (self.reg(x), self.reg(y), self.reg(args[other]));
-            self.emit(MInst::EvexTern { op: &evex::VPTERNLOGQ, ll: vec_len(bits), rd, ra, rb, rc, imm: 0x96 });
+            // Parity takes its inputs in any order. The result may take the
+            // register of either of the first two (`MInst::reuse_commutes`):
+            // put there the values computed here, and a value loaded from
+            // memory last, where the instruction reads it from memory (or,
+            // not fusable, from a register of its own). In a fold loop
+            // (`v = b ^ clmul(v, k, 0) ^ clmul(v, k, 0x11)`) the result then
+            // takes the register of a product, and the loop moves nothing.
+            let ty = match bits {
+                128 => Type::V128,
+                256 => Type::V256,
+                _ => Type::V512,
+            };
+            let mut ins = [x, y, args[other]];
+            let loaded = |v: Value| matches!(self.f.value_inst_data(self.f.resolve(v)), Some(InstData::Load { ty: t, .. }) if *t == ty);
+            if let Some(p) = ins.iter().position(|&v| loaded(v)) {
+                ins[p..].rotate_left(1);
+            }
+            let (ll, (ra, rb)) = (vec_len(bits), (self.reg(ins[0]), self.reg(ins[1])));
+            let (r0, r2) = (self.f.resolve(ins[0]), self.f.resolve(ins[2]));
+            if r2 != r0
+                && r2 != self.f.resolve(ins[1])
+                && let Some(mem) = self.mem_operand(ins[2], inst, ty)
+            {
+                self.emit(MInst::EvexTernMem { op: &evex::VPTERNLOGQ, ll, rd, ra, rb, mem, imm: 0x96 });
+                return true;
+            }
+            let rc = self.reg(ins[2]);
+            self.emit(MInst::EvexTern { op: &evex::VPTERNLOGQ, ll, rd, ra, rb, rc, imm: 0x96 });
             return true;
         }
         false
@@ -426,7 +452,7 @@ impl<'a> Lower<'a> {
                 // `vpternlog` and `vpmadd52*` read their destination: the
                 // first operand (the accumulator of `vpmadd52*`).
                 let rd = self.vreg(self.f.first_result(inst));
-                let (a, b, c) = (self.reg(args[0]), self.reg(args[1]), self.reg(args[2]));
+                let (a, b, c) = (self.overwritten_reg(args[0]), self.reg(args[1]), self.reg(args[2]));
                 self.emit(MInst::EvexTern { op: s.op, ll, rd, ra: a, rb: b, rc: c, imm });
             }
             K::EvexCmpMask => {

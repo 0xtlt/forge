@@ -162,6 +162,20 @@ pub struct RaFunc {
     /// Optional PGO execution counts per block (from `Function::pgo_block_counts`).
     /// Indexed by block; empty when no PGO profile applies.
     pub block_pgo: Vec<u64>,
+    /// Allocatable registers that only the vregs marked in [`RaFunc::upper_ok`]
+    /// may take, e.g. x86 `xmm16..xmm31`, which only `EVEX` instructions can
+    /// name: a value goes there only if every instruction that reads or
+    /// writes it can. Empty: every vreg may take every register of its bank.
+    pub upper: PRegSet,
+    /// Vregs that may take the [`RaFunc::upper`] registers. Indexed by vreg;
+    /// missing entries mean `false`.
+    pub upper_ok: Vec<bool>,
+    /// Vregs among [`RaFunc::upper_ok`] that cost nothing more in an upper
+    /// register. Where the bank's values outnumber its other registers,
+    /// they take an upper one first, which leaves the others to the vregs
+    /// that cannot take an upper register or would cost more there.
+    /// Indexed by vreg; missing entries mean `false`.
+    pub upper_first: Vec<bool>,
 }
 
 impl RaFunc {
@@ -178,6 +192,9 @@ impl RaFunc {
         self.remat_base.clear();
         self.block_cold.clear();
         self.block_pgo.clear();
+        self.upper = PRegSet::EMPTY;
+        self.upper_ok.clear();
+        self.upper_first.clear();
     }
     pub fn new_vreg(&mut self, class: RegClass) -> VReg {
         let v = VReg(self.vreg_class.len() as u32);
@@ -1977,6 +1994,11 @@ pub struct RegAllocator {
     fixed_nonempty: PRegSet,
     fixed_vec_nonempty: PRegSet,
     allocatable: PRegSet,
+    /// `RaFunc::upper`, `RaFunc::upper_ok` and `RaFunc::upper_first` of the
+    /// function being allocated.
+    upper: PRegSet,
+    upper_ok: Vec<bool>,
+    upper_first: Vec<bool>,
     used_callee: PRegSet,
     callee_pairs: &'static [(PReg, PReg)],
 
@@ -2337,6 +2359,13 @@ impl RegAllocator {
         let nb = f.blocks.len();
         let nv = f.vreg_class.len();
         self.allocatable = PRegSet::EMPTY;
+        self.upper = f.upper;
+        self.upper_ok.clear();
+        self.upper_first.clear();
+        if !f.upper.is_empty() {
+            self.upper_ok.extend((0..nv).map(|v| f.upper_ok.get(v).copied().unwrap_or(false)));
+            self.upper_first.extend((0..nv).map(|v| self.upper_ok[v] && f.upper_first.get(v).copied().unwrap_or(false)));
+        }
         self.vector_units = env.vector_units;
         debug_assert!(matches!(self.vector_units, 2 | 4 | 8));
         for c in &env.allocatable {
@@ -3332,6 +3361,9 @@ impl RegAllocator {
             return Ok(());
         }
         let regs: &[PReg] = &env.allocatable[bank];
+        // The registers of the bank a vreg that may not take an upper one
+        // chooses from.
+        let lower: SmallVec<[PReg; 32]> = regs.iter().copied().filter(|&r| !self.upper.contains(r)).collect();
         let stats = stats_enabled();
         self.unhandled.clear();
         self.unhandled_init.clear();
@@ -3351,6 +3383,13 @@ impl RegAllocator {
         if !sorted {
             self.unhandled_init.sort_unstable();
         }
+        // The upper registers first, for the vregs that cost nothing more
+        // there, where the bank's values outnumber its lower registers.
+        let upper_first: SmallVec<[PReg; 32]> = if lower.len() < regs.len() && self.overlap_exceeds(lower.len()) {
+            regs.iter().copied().filter(|&r| self.upper.contains(r)).chain(lower.iter().copied()).collect()
+        } else {
+            SmallVec::new()
+        };
         let mut init_idx = 0usize;
         self.active.clear();
         self.inactive.clear();
@@ -3465,6 +3504,14 @@ impl RegAllocator {
                 self.stat_active += self.active.len() as u64;
                 self.stat_inactive += self.inactive.len() as u64;
             }
+            let vreg = self.intervals[id as usize].vreg;
+            let regs: &[PReg] = if !self.takes_upper(vreg) {
+                &lower
+            } else if !upper_first.is_empty() && self.upper_first[vreg as usize] {
+                &upper_first
+            } else {
+                regs
+            };
             if !self.try_alloc_free(id, regs, env) {
                 self.alloc_blocked(id, regs, env)?;
             }
@@ -3540,11 +3587,38 @@ impl RegAllocator {
         next_intersection_hinted(fx, k as u32, &cur.ranges, start, limit)
     }
 
-    /// A whole-piece assignment can share the fixed range created by its
-    /// outgoing copy. Prefix allocation still respects the original fixed
-    /// range, so the hint cannot introduce an extra split at a clobber.
+    /// Whether `vreg` may take the [`RaFunc::upper`] registers.
     #[inline]
+    fn takes_upper(&self, vreg: u32) -> bool {
+        self.upper_ok.get(vreg as usize).copied().unwrap_or(false)
+    }
+
+    /// Whether more than `n` intervals of `unhandled_init` (the bank's, by
+    /// start) overlap at some position, counting each from its start to
+    /// its end, holes included.
+    fn overlap_exceeds(&self, n: usize) -> bool {
+        let mut ends = BinaryHeap::new();
+        for &k in &self.unhandled_init {
+            let it = &self.intervals[k as u32 as usize];
+            let start = it.start();
+            while ends.peek().is_some_and(|&Reverse(e)| e <= start) {
+                ends.pop();
+            }
+            ends.push(Reverse(it.end()));
+            if ends.len() > n {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Whether piece `it` cannot move to `r`: a fixed use of `r` or a call
+    /// that clobbers it overlaps it, or `r` is an upper register its vreg
+    /// may not take (so recoloring never puts it there either).
     fn conflicts_with_fixed(&self, r: PReg, it: &Interval) -> bool {
+        if self.upper.contains(r) && !self.takes_upper(it.vreg) {
+            return true;
+        }
         if self.std_mask_for(it.class).contains(r)
             && self.next_std_clobber(&mut [], it, it.start(), it.end()).is_some()
         {
@@ -3553,6 +3627,9 @@ impl RegAllocator {
         self.conflicts_with_explicit_fixed_scan(&mut [], r, it)
     }
 
+    /// A whole-piece assignment can share the fixed range created by its
+    /// outgoing copy. Prefix allocation still respects the original fixed
+    /// range, so the hint cannot introduce an extra split at a clobber.
     #[inline]
     fn conflicts_with_explicit_fixed_scan(&self, scan: &mut [u32], r: PReg, it: &Interval) -> bool {
         let Some(pos) = self.next_explicit_fixed_below(scan, r, it, it.start(), u32::MAX) else { return false };

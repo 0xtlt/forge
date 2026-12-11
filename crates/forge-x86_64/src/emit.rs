@@ -310,6 +310,8 @@ struct Emitter<'a> {
     table_values: &'a [u64],
     /// The words of each `MInst::VConst512`.
     consts512: &'a [[u64; 8]],
+    /// The words of each `MInst::VexAluPool256` literal.
+    consts256: &'a [[u64; 4]],
     value_tables: &'a mut ValueTables,
     code: &'a mut Vec<u8>,
     fixups: &'a mut Vec<Fixup>,
@@ -424,7 +426,8 @@ pub fn finish(lc: &mut LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function, d
         ec.eh_out.unwind_help_slot = Some((f.slots.len() + lc.extra_slots.len() - 1) as u32);
     }
     machine_dce(lc, &mut ec.dce_uses, &mut ec.scratch_bool, &mut ec.scratch_u32);
-    build_ra_func(lc, ec)?;
+    // `env` has `xmm16..xmm31` exactly when the function allocates them.
+    build_ra_func(lc, ec, env.allocatable[1].contains(&crate::regs::simd(16)))?;
     ec.regalloc.run(&ec.ra, env, &mut ec.ra_out).map_err(CodegenError::RegAlloc)?;
     ec.ra_out.edits.retain(|e| e.from != e.to);
     apply_allocations(lc, &ec.ra_out);
@@ -752,6 +755,7 @@ fn emit_once(
         remat_def: &ec.remat_def,
         table_values: &lc.table_values,
         consts512: &lc.consts512,
+        consts256: &lc.consts256,
         value_tables: &mut ec.value_tables,
         code: &mut ec.code,
         fixups: &mut ec.fixups,
@@ -1539,6 +1543,7 @@ fn is_pure_def(mi: &MInst) -> bool {
         | MInst::VAluImm { .. }
         | MInst::VAluPool { .. }
         | MInst::VAluPoolV { .. }
+        | MInst::VexAluPool256 { .. }
         | MInst::VUn { .. }
         | MInst::VUnImm { .. }
         | MInst::VShiftImm { .. }
@@ -2137,11 +2142,20 @@ fn term_succs(mi: &MInst, jt: &[u32], out: &mut smallvec::SmallVec<[u32; 4]>) {
     }
 }
 
-fn build_ra_func(lc: &mut LowerCtx, ec: &mut EmitCtx) -> R<()> {
+/// The allocator's view of the function. `upper`: vector values may take
+/// `xmm16..xmm31` where every instruction that touches them can name one
+/// ([`crate::upper::takes_upper`]), and take them first where none costs
+/// more there ([`crate::upper::dearer_upper`]).
+fn build_ra_func(lc: &mut LowerCtx, ec: &mut EmitCtx, upper: bool) -> R<()> {
     let ra = &mut ec.ra;
     ra.clear();
     ra.vreg_class.extend_from_slice(&lc.vreg_class);
     let nv = lc.vreg_class.len();
+    if upper {
+        ra.upper = crate::upper::regs();
+        ra.upper_ok.extend(lc.vreg_class.iter().map(|&c| c == RegClass::Vector));
+        ra.upper_first.extend_from_slice(&ra.upper_ok);
+    }
     ra.remat.resize(nv, false);
     ec.remat_def.clear();
     ec.remat_def.resize(nv, NONE);
@@ -2232,7 +2246,15 @@ fn build_ra_func(lc: &mut LowerCtx, ec: &mut EmitCtx) -> R<()> {
         for i in mb.start..mb.end {
             let op_start = ra.operands.len() as u32;
             let mi = &mut lc.insts[i as usize];
-            mi.visit_operands(&infos, &mut |r, k| ra.operands.push(Operand::new(*r, k)));
+            let keeps_low = upper && !crate::upper::takes_upper(mi, &lc.features);
+            let prefers_low = keeps_low || (upper && crate::upper::dearer_upper(mi));
+            mi.visit_operands(&infos, &mut |r, k| {
+                if prefers_low && let Some(v) = r.as_vreg() {
+                    ra.upper_first[v.index()] = false;
+                    ra.upper_ok[v.index()] &= !keeps_low;
+                }
+                ra.operands.push(Operand::new(*r, k))
+            });
             let flags = if mi.is_move() {
                 INST_IS_MOVE_FLAG
             } else if mi.wants_reuse() {
@@ -2285,6 +2307,7 @@ fn slot_access_of(mi: &MInst) -> Option<(u32, i32)> {
         | MInst::StoreImm { mem, .. }
         | MInst::Prefetch { mem, .. }
         | MInst::VAluMem { mem, .. }
+        | MInst::EvexTernMem { mem, .. }
         | MInst::LockCmpxchg { mem, .. }
         | MInst::AluMemImm { mem, .. }
         | MInst::AluMemReg { mem, .. }
@@ -3311,6 +3334,7 @@ fn inst_uses_ymm(mi: &MInst, wide: bool) -> bool {
         | MInst::Store { op: StoreOp::V256 | StoreOp::V512, .. }
         | MInst::VConst512 { .. }
         | MInst::EvexTern { .. }
+        | MInst::EvexTernMem { .. }
         | MInst::EvexCmpVec { .. }
         | MInst::VConcat { .. }
         | MInst::VHalfHi { .. }
@@ -3324,6 +3348,7 @@ fn inst_uses_ymm(mi: &MInst, wide: bool) -> bool {
         | MInst::VexPtest256 { .. }
         | MInst::VexBlendv { wide: true, .. }
         | MInst::VAluPoolV { wide: true, .. }
+        | MInst::VexAluPool256 { .. }
         | MInst::VTest { wide: true, .. }
         | MInst::VexBroadcastMem { wide: true, .. }
         | MInst::VexMaskLoad { wide: true, .. }
@@ -3337,7 +3362,23 @@ fn inst_uses_ymm(mi: &MInst, wide: bool) -> bool {
         | MInst::EvexMaskLoad { ll, .. }
         | MInst::EvexMaskStore { ll, .. } => ll != VecLen::L128,
         MInst::VMov { rd, rn } => wide && rd != rn,
+        // `mem_inline` copies through `ymm` / `zmm` in such a function.
+        MInst::MemInline { kind: MemKind::Copy, len, .. } => wide && len >= 32,
         _ => false,
+    }
+}
+
+/// The bytes one move of an inline copy takes: the widest vector the
+/// function already holds in registers (`ymm`, `zmm`: it uses `v256` or
+/// `v512` values), so the copy brings in no wider register state.
+/// `FORGE_NO_V512` keeps `zmm` to what the IR asked for.
+pub(crate) fn copy_chunk(ymm: bool, zmm: bool) -> u32 {
+    if zmm && !crate::no_v512() {
+        64
+    } else if ymm || zmm {
+        32
+    } else {
+        16
     }
 }
 
@@ -3647,6 +3688,72 @@ impl Emitter<'_> {
     /// `op reg, [m]` (a load) or `op [m], reg` (a store): no `vvvv`.
     fn evex_mem(&mut self, op: &EvexOp, ll: VecLen, reg: u8, m: Mem) -> usize {
         self.evex_enc(op, EvexArgs { ll, reg, vvvv: 0, rm: RegMem::Mem(m), mask: Mask::NONE, bcst: false, imm: 0 })
+    }
+    /// Vector length of a whole vector value of the function: what its
+    /// moves, spills and reloads copy.
+    fn vec_len(&self) -> VecLen {
+        if self.frame.zmm {
+            VecLen::L512
+        } else if self.frame.ymm {
+            VecLen::L256
+        } else {
+            VecLen::L128
+        }
+    }
+    /// `vmovdqa64 d, s` of a whole vector, one of them in xmm16-xmm31.
+    fn vmov_upper(&mut self, d: PReg, s: PReg) {
+        let (d, s) = (hw5(d), hw5(s));
+        self.evex_rr(&evex::VMOVDQA64, self.vec_len(), d, s, s, 0, Mask::NONE);
+    }
+    /// `vpxord xd, xd, xd`: zeroes all of `p`, xmm16-xmm31 included.
+    fn zero_upper(&mut self, p: PReg) {
+        let d = hw5(p);
+        self.evex_rr(&evex::VPXORD, VecLen::L128, d, d, d, 0, Mask::NONE);
+    }
+    /// `vpblendd d, a, b, imm` (dword `i` of `b` where bit `i` of `imm` is
+    /// set, of `a` elsewhere) with a register in xmm16-xmm31, which `VEX`
+    /// cannot name: `vpternlogq` selects the bits of `b` under a mask of
+    /// those dwords, loaded from the literal pool into the scratch
+    /// register, in `d` holding `a` (or `b`, with the inputs' roles
+    /// exchanged).
+    fn blend_upper(&mut self, d: PReg, a: PReg, b: PReg, imm: u8) {
+        let ll = VecLen::L256;
+        if a == b {
+            if d != a {
+                self.vmov_upper(d, a);
+            }
+            return;
+        }
+        let dword = |i: u32| if imm >> i & 1 != 0 { u128::from(u32::MAX) } else { 0 };
+        let half = |h: u32| (0..4).fold(0u128, |m, i| m | dword(4 * h + i) << (32 * i));
+        let idx = intern_literal256(self.pool, half(0), half(1), 32);
+        const SELECT: u8 = crate::upper::BLEND_SELECT;
+        let (other, imm) = if d == b { (a, crate::inst::tern_permute(SELECT, [1, 0, 2])) } else { (b, SELECT) };
+        if d != a && d != b {
+            self.vmov_upper(d, a);
+        }
+        self.xscratch_mask = None;
+        let x = self.frame.xscratch;
+        let at = self.vmovups256_ld(x, Mem::rip());
+        self.pool_fix.push((at as u32, idx));
+        self.evex_rr(&evex::VPTERNLOGQ, ll, hw5(d), hw5(other), x, imm, Mask::NONE);
+    }
+    /// A 128- or 256-bit constant (two or four words) into xmm16-xmm31:
+    /// a zeroing idiom, all ones from `vpternlogd`, else a load from the
+    /// literal pool.
+    fn vconst_upper(&mut self, p: PReg, bits: &[u64]) {
+        let d = hw5(p);
+        let ll = if bits.len() == 4 { VecLen::L256 } else { VecLen::L128 };
+        if bits.iter().all(|&w| w == 0) {
+            self.zero_upper(p);
+        } else if bits.iter().all(|&w| w == u64::MAX) {
+            self.evex_rr(&evex::VPTERNLOGD, ll, d, d, d, 0xFF, Mask::NONE);
+        } else {
+            let w = |k: usize| bits[2 * k] as u128 | (bits[2 * k + 1] as u128) << 64;
+            let idx = if bits.len() == 4 { intern_literal256(self.pool, w(0), w(1), 32) } else { intern_literal(self.pool, w(0), 16) };
+            let at = self.evex_mem(&evex::VMOVDQU64, ll, d, Mem::rip());
+            self.pool_fix.push((at as u32, idx));
+        }
     }
     fn vmovaps512(&mut self, d: u8, s: u8) {
         if d != s {
@@ -4386,6 +4493,22 @@ impl Emitter<'_> {
             return self.remat_base(v, base, to, scratch);
         }
         match (reg_of(from), reg_of(to)) {
+            (Some(a), Some(b)) if is_upper(a) || is_upper(b) => {
+                debug_assert!(is_xmm(a) && is_xmm(b), "a vector in xmm16-xmm31 moves between vector registers");
+                if a != b {
+                    self.vmov_upper(b, a);
+                }
+            }
+            (Some(a), None) if is_upper(a) => {
+                let Loc::Stack(s) = to else { return err("bad edit") };
+                let m = self.spill(s);
+                self.evex_mem(&evex::VMOVDQU64_ST, self.vec_len(), hw5(a), m);
+            }
+            (None, Some(b)) if is_upper(b) => {
+                let Loc::Stack(s) = from else { return err("bad edit") };
+                let m = self.spill(s);
+                self.evex_mem(&evex::VMOVDQU64, self.vec_len(), hw5(b), m);
+            }
             (Some(a), Some(b)) => {
                 match (is_xmm(a), is_xmm(b)) {
                     (false, false) => if a != b { self.mov_rr(Sz::Q, hw(b), hw(a)); },
@@ -4532,6 +4655,8 @@ impl Emitter<'_> {
                 let m = self.spill(s);
                 self.store_imm64(m, if sz == FSz::H { bits & 0xffff } else { bits });
             }
+            (MInst::VConst { bits, .. }, Loc::Reg(p)) if is_upper(p) => self.vconst_upper(p, &bits),
+            (MInst::VConst256 { bits, .. }, Loc::Reg(p)) if is_upper(p) => self.vconst_upper(p, &bits),
             (MInst::VConst { bits, .. }, Loc::Reg(p)) => self.vconst(hw(p), bits),
             (MInst::VConst { bits, .. }, Loc::Stack(s)) if self.xscratch_busy => {
                 let m = self.spill(s);
@@ -4559,7 +4684,7 @@ impl Emitter<'_> {
                 let m = self.spill(s);
                 self.vmovups256_st(self.frame.xscratch, m);
             }
-            (MInst::VConst512 { idx, .. }, Loc::Reg(p)) => self.vconst512(hw(p), self.consts512[idx as usize]),
+            (MInst::VConst512 { idx, .. }, Loc::Reg(p)) => self.vconst512(hw5(p), self.consts512[idx as usize]),
             (MInst::VConst512 { idx, .. }, Loc::Stack(s)) if self.xscratch_busy => {
                 let m = self.spill(s);
                 for (k, &word) in self.consts512[idx as usize].iter().enumerate() {
@@ -4924,6 +5049,19 @@ impl Emitter<'_> {
     fn emit_inst(&mut self, mi: &MInst, next: u32, forward: &[u32], jt: &[u32], flags_live: bool) -> R<()> {
         self.num_insts += 1;
         let h = |r: Reg| hw(r.to_preg());
+        // The full register number, for `EVEX`: xmm16-xmm31 too.
+        let h5 = |r: Reg| hw5(r.to_preg());
+        let up = |r: Reg| is_upper(r.to_preg());
+        // A `VEX` instruction the allocator gave an upper register: its
+        // `EVEX` twin (see `crate::upper`).
+        let twin;
+        let mi = match crate::upper::as_evex(mi) {
+            Some(e @ MInst::Evex { rd, rn, rm, .. }) if up(rd) || up(rn) || up(rm) => {
+                twin = e;
+                &twin
+            }
+            _ => mi,
+        };
         match *mi {
             MInst::Mov { rd, rm } => {
                 if rd != rm {
@@ -5139,6 +5277,15 @@ impl Emitter<'_> {
                 let m = self.amode(mem);
                 enc::rm(self.code, 0, false, 0x0F18, hint, m, false);
             }
+            MInst::Load { op: op @ (LoadOp::V128 | LoadOp::V256 | LoadOp::V512), rd, mem } if up(rd) => {
+                let m = self.amode(mem);
+                let ll = match op {
+                    LoadOp::V128 => VecLen::L128,
+                    LoadOp::V256 => VecLen::L256,
+                    _ => VecLen::L512,
+                };
+                self.evex_mem(&evex::VMOVDQU64, ll, h5(rd), m);
+            }
             MInst::Load { op, rd, mem } => {
                 self.load_reg(op, h(rd), self.amode(mem));
             }
@@ -5168,6 +5315,15 @@ impl Emitter<'_> {
             MInst::LoadSymbol { op, rd, target, offset } => {
                 let at = self.load_reg(op, h(rd), Mem::rip());
                 self.reloc(at, RelocKind::X86PcRel32, target, i64::from(offset));
+            }
+            MInst::Store { op: op @ (StoreOp::V128 | StoreOp::V256 | StoreOp::V512), rs, mem } if up(rs) => {
+                let m = self.amode(mem);
+                let ll = match op {
+                    StoreOp::V128 => VecLen::L128,
+                    StoreOp::V256 => VecLen::L256,
+                    _ => VecLen::L512,
+                };
+                self.evex_mem(&evex::VMOVDQU64_ST, ll, h5(rs), m);
             }
             MInst::Store { op, rs, mem } => {
                 let m = self.amode(mem);
@@ -5326,6 +5482,9 @@ impl Emitter<'_> {
                     self.num_insts -= 1;
                 }
             }
+            MInst::VMov { rd, rn } if rd != rn && (up(rd) || up(rn)) => {
+                self.vmov_upper(rd.to_preg(), rn.to_preg());
+            }
             MInst::VMov { rd, rn } => {
                 if rd != rn {
                     if self.frame.zmm {
@@ -5340,12 +5499,14 @@ impl Emitter<'_> {
                 }
             }
             MInst::FConst { sz, rd, bits } => self.fconst(sz, h(rd), bits),
+            MInst::VConst { rd, bits } if up(rd) => self.vconst_upper(rd.to_preg(), &bits),
+            MInst::VConst256 { rd, bits } if up(rd) => self.vconst_upper(rd.to_preg(), &bits),
             MInst::VConst { rd, bits } => self.vconst(h(rd), bits),
             MInst::VConst256 { rd, bits } => self.vconst256(h(rd), bits),
-            MInst::VConst512 { rd, idx } => self.vconst512(h(rd), self.consts512[idx as usize]),
-            MInst::Evex { op, ll, rd, rn, rm, imm } => self.evex_rr(op, ll, h(rd), h(rn), h(rm), imm, Mask::NONE),
+            MInst::VConst512 { rd, idx } => self.vconst512(h5(rd), self.consts512[idx as usize]),
+            MInst::Evex { op, ll, rd, rn, rm, imm } => self.evex_rr(op, ll, h5(rd), h5(rn), h5(rm), imm, Mask::NONE),
             MInst::EvexTern { op, ll, rd, ra, rb, rc, imm } => {
-                let (d, a, b, c) = (h(rd), h(ra), h(rb), h(rc));
+                let (d, a, b, c) = (h5(rd), h5(ra), h5(rb), h5(rc));
                 let copy = |me: &mut Self, d: u8, s: u8| {
                     if d != s {
                         me.evex_rr(&evex::VMOVDQA64, ll, d, s, s, 0, Mask::NONE);
@@ -5354,6 +5515,15 @@ impl Emitter<'_> {
                 if d == a || (d != b && d != c) {
                     copy(self, d, a);
                     self.evex_rr(op, ll, d, b, c, imm, Mask::NONE);
+                } else if crate::inst::is_ternlog(op) {
+                    // `rd` holds `rb` or `rc`: `vpternlog` reads that input
+                    // from its destination instead, with the truth table
+                    // permuted to match.
+                    if d == b {
+                        self.evex_rr(op, ll, d, a, c, crate::inst::tern_permute(imm, [1, 0, 2]), Mask::NONE);
+                    } else {
+                        self.evex_rr(op, ll, d, b, a, crate::inst::tern_permute(imm, [2, 1, 0]), Mask::NONE);
+                    }
                 } else {
                     // `rd` holds another input: work in the scratch register.
                     self.xscratch_mask = None;
@@ -5442,6 +5612,9 @@ impl Emitter<'_> {
             MInst::VexAlu256 { op, rd, rn, rm } => {
                 let (map, pp, w, opc) = op.to_vex().expect("VexAlu256 op has VEX map");
                 enc::vex_rr(self.code, map, pp, w, true, opc, h(rd), h(rn), h(rm));
+            }
+            MInst::VexAluImm256 { op: sse::VPBLENDD, rd, rn, rm, imm } if up(rd) || up(rn) || up(rm) => {
+                self.blend_upper(rd.to_preg(), rn.to_preg(), rm.to_preg(), imm);
             }
             MInst::VexAluImm256 { op, rd, rn, rm, imm } => {
                 let (map, pp, w, opc) = op.to_vex().expect("VexAluImm256 op has VEX map");
@@ -5566,6 +5739,17 @@ impl Emitter<'_> {
                     me.sse(sse::SHA256RNDS2, dst, m);
                 });
             }
+            MInst::EvexTernMem { op, ll, rd, ra, rb, mem, imm } => {
+                debug_assert!(crate::inst::is_ternlog(op));
+                let m = self.amode(mem);
+                let (d, a, b) = (h5(rd), h5(ra), h5(rb));
+                // `rd` holding `rb`: read it from the destination instead.
+                let (a, b, imm) = if d != a && d == b { (b, a, crate::inst::tern_permute(imm, [1, 0, 2])) } else { (a, b, imm) };
+                if d != a {
+                    self.evex_rr(&evex::VMOVDQA64, ll, d, a, a, 0, Mask::NONE);
+                }
+                self.evex_enc(op, EvexArgs { ll, reg: d, vvvv: b, rm: RegMem::Mem(m), mask: Mask::NONE, bcst: false, imm });
+            }
             MInst::VAluMem { op, rd, rn, mem } => {
                 let m = self.amode(mem);
                 if self.frame.avx && vex128_kind(op) == Some(Vex128Kind::V3) {
@@ -5595,6 +5779,20 @@ impl Emitter<'_> {
                     // 16-byte literal is 16-byte aligned (`append_literals`).
                     self.two_addr_x(h(rd), h(rn), false, |me, d| me.sse_pool(op, d, lo, 16));
                 }
+            }
+            MInst::VexAluPool256 { op, rd, rn, idx } => {
+                let bits = self.consts256[idx as usize];
+                let half = |k: usize| u128::from(bits[2 * k]) | u128::from(bits[2 * k + 1]) << 64;
+                let idx = intern_literal256(self.pool, half(0), half(1), 32);
+                let at = if up(rd) || up(rn) {
+                    let e = crate::upper::alu(op).expect("an upper register only where the op has an `EVEX` twin");
+                    let rm = RegMem::Mem(Mem::rip());
+                    self.evex_enc(e, EvexArgs { ll: VecLen::L256, reg: h5(rd), vvvv: h5(rn), rm, mask: Mask::NONE, bcst: false, imm: 0 })
+                } else {
+                    let (map, pp, w, opc) = op.to_vex().expect("VexAluPool256 op has a VEX map");
+                    enc::vex_rm(self.code, map, pp, w, true, opc, h(rd), h(rn), Mem::rip())
+                };
+                self.pool_fix.push((at as u32, idx));
             }
             MInst::VUn { op, rd, rn } => {
                 if self.frame.avx && vex128_kind(op) == Some(Vex128Kind::V3) {
@@ -6592,19 +6790,38 @@ impl Emitter<'_> {
         let s = |off: i32| Mem::base(src, off);
         match kind {
             MemKind::Copy => {
+                // Chunks of the widest vector the function already holds
+                // (`copy_chunk`) and narrower ones down to 16 bytes, then
+                // one 16-byte chunk overlapping the one before.
+                let x = self.frame.xscratch;
+                let chunk = |me: &mut Self, w: i32, off: i32| match w {
+                    64 => {
+                        me.vmovdqu512_ld(x, s(off));
+                        me.vmovdqu512_st(x, d(off));
+                    }
+                    32 => {
+                        me.vmovups256_ld(x, s(off));
+                        me.vmovups256_st(x, d(off));
+                    }
+                    _ => {
+                        me.sse_m(sse::MOVUPS, x, s(off));
+                        me.sse_m(sse::MOVUPS_ST, x, d(off));
+                    }
+                };
+                let widest = copy_chunk(self.frame.ymm, self.frame.zmm) as i32;
                 let mut off = 0;
-                while len - off >= 16 {
-                    self.sse_m(sse::MOVUPS, self.frame.xscratch, s(off));
-                    self.sse_m(sse::MOVUPS_ST, self.frame.xscratch, d(off));
-                    off += 16;
+                for w in [64, 32, 16] {
+                    while w <= widest && len - off >= w {
+                        chunk(self, w, off);
+                        off += w;
+                    }
                 }
                 let rem = len - off;
                 if rem == 0 {
                     return;
                 }
                 if len >= 16 {
-                    self.sse_m(sse::MOVUPS, self.frame.xscratch, s(len - 16));
-                    self.sse_m(sse::MOVUPS_ST, self.frame.xscratch, d(len - 16));
+                    chunk(self, 16, len - 16);
                     return;
                 }
                 let sz = if rem >= 8 {
@@ -6683,24 +6900,24 @@ impl Emitter<'_> {
 /// literal-pool constants get zero displacements). For encoding tests.
 /// `flags_live`: the condition flags are read after the instruction.
 pub fn encode_inst(mi: &MInst, flags_live: bool) -> Result<Vec<u8>, CodegenError> {
-    encode_inst_with(mi, flags_live, false, false, false)
+    encode_inst_with(mi, flags_live, crate::X86Features::default(), false)
 }
 
 /// Like [`encode_inst`], with AVX / AVX2 / YMM feature flags enabled.
 pub fn encode_inst_avx(mi: &MInst, flags_live: bool, avx2: bool, ymm: bool) -> Result<Vec<u8>, CodegenError> {
-    encode_inst_with(mi, flags_live, true, avx2, ymm)
+    encode_inst_with(mi, flags_live, crate::X86Features { avx: true, avx2, ..Default::default() }, ymm)
 }
 
-fn encode_inst_with(mi: &MInst, flags_live: bool, avx: bool, avx2: bool, ymm: bool) -> Result<Vec<u8>, CodegenError> {
+fn encode_inst_with(mi: &MInst, flags_live: bool, features: crate::X86Features, ymm: bool) -> Result<Vec<u8>, CodegenError> {
     let frame = Frame {
         win64: false,
         win64_abi: false,
         msvc: false,
-        avx,
-        avx2,
+        avx: features.avx,
+        avx2: features.avx2,
         ymm,
-        zmm: false,
-        features: crate::X86Features { avx, avx2, ..Default::default() },
+        zmm: features.avx512f,
+        features,
         needs_vzeroupper: false,
         xscratch: 15,
         needs_frame: false,
@@ -6732,6 +6949,7 @@ fn encode_inst_with(mi: &MInst, flags_live: bool, avx: bool, avx2: bool, ymm: bo
         remat_def: &[],
         table_values: &[],
         consts512: &[],
+        consts256: &[],
         value_tables: &mut ValueTables::default(),
         code: &mut code,
         fixups: &mut fixups,
@@ -6777,6 +6995,68 @@ mod tests {
     use super::*;
     use crate::lower::MBlock;
     use forge_codegen::VReg;
+
+    /// AVX-512 with IFMA and VL, as dalek's IFMA backend compiles.
+    fn encode_evex(mi: &MInst) -> Vec<u8> {
+        let features = crate::X86Features { avx: true, avx2: true, fma: true, avx512f: true, avx512vl: true, avx512ifma: true, ..Default::default() };
+        encode_inst_with(mi, false, features, true).unwrap()
+    }
+
+    /// `op rd, rn, rm` (`op rd, rm` without a `vvvv` operand).
+    fn evex_bytes(op: &EvexOp, ll: VecLen, rd: u8, rn: u8, rm: u8, imm: u8) -> Vec<u8> {
+        assert!(matches!(op.form.dst, evex::Dst::Reg));
+        let vvvv = if op.form.vvvv.is_some() { rn } else { 0 };
+        let mut code = Vec::new();
+        op.encode(&mut code, evex::EvexArgs { ll, reg: rd, vvvv, rm: RegMem::Reg(rm), mask: Mask::NONE, bcst: false, imm });
+        code
+    }
+
+    /// `vpternlog` whose destination holds its second or third input reads
+    /// that input from the destination, its truth table permuted: one
+    /// instruction. `vpmadd52luq` there (its accumulator elsewhere) goes
+    /// through the scratch register: its inputs do not commute with it.
+    #[test]
+    fn evex_ternary_reads_the_input_its_destination_holds() {
+        use crate::inst::tern_permute;
+        let x = |n: u8| Reg::preg(crate::regs::xmm(n));
+        let ll = VecLen::L256;
+        for imm in [0x96, 0xe8, 0xca, 0x1b] {
+            let tern = |rd, ra, rb, rc| encode_evex(&MInst::EvexTern { op: &evex::VPTERNLOGQ, ll, rd: x(rd), ra: x(ra), rb: x(rb), rc: x(rc), imm });
+            assert_eq!(tern(1, 1, 2, 3), evex_bytes(&evex::VPTERNLOGQ, ll, 1, 2, 3, imm));
+            assert_eq!(tern(2, 1, 2, 3), evex_bytes(&evex::VPTERNLOGQ, ll, 2, 1, 3, tern_permute(imm, [1, 0, 2])));
+            assert_eq!(tern(3, 1, 2, 3), evex_bytes(&evex::VPTERNLOGQ, ll, 3, 2, 1, tern_permute(imm, [2, 1, 0])));
+            let mut copied = evex_bytes(&evex::VMOVDQA64, ll, 4, 1, 1, 0);
+            copied.extend(evex_bytes(&evex::VPTERNLOGQ, ll, 4, 2, 3, imm));
+            assert_eq!(tern(4, 1, 2, 3), copied);
+        }
+        let madd = encode_evex(&MInst::EvexTern { op: &evex::VPMADD52LUQ, ll, rd: x(2), ra: x(1), rb: x(2), rc: x(3), imm: 0 });
+        let mut want = evex_bytes(&evex::VMOVDQA64, ll, 15, 1, 1, 0);
+        want.extend(evex_bytes(&evex::VPMADD52LUQ, ll, 15, 2, 3, 0));
+        want.extend(evex_bytes(&evex::VMOVDQA64, ll, 2, 15, 15, 0));
+        assert_eq!(madd, want);
+        assert!(!MInst::EvexTern { op: &evex::VPMADD52LUQ, ll, rd: x(2), ra: x(1), rb: x(2), rc: x(3), imm: 0 }.reuse_commutes());
+        assert!(MInst::EvexTern { op: &evex::VPTERNLOGD, ll, rd: x(2), ra: x(1), rb: x(2), rc: x(3), imm: 0 }.reuse_commutes());
+    }
+
+    /// The memory form reads its first two inputs in either order.
+    #[test]
+    fn evex_ternary_memory_form_reads_either_register_input_from_its_destination() {
+        use crate::inst::tern_permute;
+        let x = |n: u8| Reg::preg(crate::regs::xmm(n));
+        let mem = AMode::Base { base: Reg::preg(crate::regs::RDI), disp: 64 };
+        let m = Mem::base(7, 64);
+        let enc = |rd, ra, rb| encode_evex(&MInst::EvexTernMem { op: &evex::VPTERNLOGQ, ll: VecLen::L512, rd: x(rd), ra: x(ra), rb: x(rb), mem, imm: 0xe8 });
+        let bytes = |d: u8, b: u8, imm: u8| {
+            let mut code = Vec::new();
+            evex::VPTERNLOGQ.encode(&mut code, evex::EvexArgs { ll: VecLen::L512, reg: d, vvvv: b, rm: RegMem::Mem(m), mask: Mask::NONE, bcst: false, imm });
+            code
+        };
+        assert_eq!(enc(1, 1, 2), bytes(1, 2, 0xe8));
+        assert_eq!(enc(2, 1, 2), bytes(2, 1, tern_permute(0xe8, [1, 0, 2])));
+        let mut copied = evex_bytes(&evex::VMOVDQA64, VecLen::L512, 3, 1, 1, 0);
+        copied.extend(bytes(3, 2, 0xe8));
+        assert_eq!(enc(3, 1, 2), copied);
+    }
 
     fn optimize(insts: &[MInst], edge_uses: &[VReg]) -> Vec<MInst> {
         let mut lc = LowerCtx::default();

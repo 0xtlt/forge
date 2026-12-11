@@ -50,6 +50,21 @@ impl<'a> Lower<'a> {
                 }
             }
             InstData::Splat { shape, arg } => {
+                // A splat of an integer constant is a constant vector: one
+                // load from the literal pool (or a zeroing idiom), which the
+                // allocator recomputes where it would spill it.
+                if shape.lane_ty().is_int()
+                    && let Some(c) = self.iconst(arg)
+                {
+                    self.consume(arg);
+                    let [lo, hi] = Self::lane_splat(shape, c);
+                    if shape.bits() == 256 {
+                        self.emit(MInst::VConst256 { rd, bits: [lo, hi, lo, hi] });
+                    } else {
+                        self.emit(MInst::VConst { rd, bits: [lo, hi] });
+                    }
+                    return Ok(());
+                }
                 if self.c.avx
                     && matches!(shape, VecShape::F32x4 | VecShape::F32x8 | VecShape::F64x4)
                     && let Some(mem) = self.mem_operand(arg, inst, shape.lane_ty())
@@ -146,6 +161,16 @@ impl<'a> Lower<'a> {
                         self.consume(args[1]);
                         let rn = self.reg(args[0]);
                         self.emit(MInst::VMov { rd, rn });
+                        return Ok(());
+                    }
+                    // `x << 1` is `x + x`, which more ports execute.
+                    if op == BinaryOp::Ishl
+                        && k == 1
+                        && let Some(add) = Self::lane_add(shape)
+                    {
+                        self.consume(args[1]);
+                        let rn = self.reg(args[0]);
+                        self.emit(MInst::VAlu { op: add, comm: true, rd, rn, rm: rn });
                         return Ok(());
                     }
                     let grp = match shape {
@@ -996,6 +1021,18 @@ impl<'a> Lower<'a> {
         self.emit(MInst::VAlu { op: sse::PXOR, comm: true, rd, rn, rm: ones });
     }
 
+    /// The add of `shape`'s lanes, for the integer lane widths x86 shifts:
+    /// `x << 1` is `x + x`.
+    fn lane_add(shape: VecShape) -> Option<SseOp> {
+        match shape.lane_bits() {
+            _ if shape.is_float() => None,
+            16 => Some(sse::PADDW),
+            32 => Some(sse::PADDD),
+            64 => Some(sse::PADDQ),
+            _ => None,
+        }
+    }
+
     /// The same 64-bit pattern in both halves, built from a lane pattern.
     pub(super) fn lane_splat(shape: VecShape, lane: u64) -> [u64; 2] {
         let lb = shape.lane_bits();
@@ -1233,6 +1270,15 @@ impl<'a> Lower<'a> {
                     self.consume(args[1]);
                     let rn = self.reg(args[0]);
                     self.emit(MInst::VMov { rd, rn });
+                    return Ok(());
+                }
+                if op == BinaryOp::Ishl
+                    && k == 1
+                    && let Some(add) = Self::lane_add(shape)
+                {
+                    self.consume(args[1]);
+                    let rn = self.reg(args[0]);
+                    self.emit(MInst::VexAlu256 { op: add, rd, rn, rm: rn });
                     return Ok(());
                 }
                 let grp = match shape {
