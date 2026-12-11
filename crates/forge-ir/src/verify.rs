@@ -256,6 +256,11 @@ pub fn check_indices(f: &Function, decls: Option<&ModuleDecls>) -> Result<(), St
             _ => {}
         }
     }
+    // Every table, not only those a Switch instruction still references.
+    for t in &f.switches {
+        t.cases.iter().try_for_each(|(_, bc)| call(bc))?;
+        call(&t.default)?;
+    }
     for i in 0..ni {
         let mut bad = None;
         f.for_each_arg(Inst::new(i), |v| {

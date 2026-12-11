@@ -626,6 +626,7 @@ pub fn parse_module(src: &str) -> Result<Module, ParseError> {
                         m.decls.home.push(p.integer("home module")?);
                     }
                 }
+                "whole_program" => m.decls.whole_program = true,
                 "personality" => personality = Some(p.sym()?.to_string()),
                 "debug" => {
                     let (producer, name, comp_dir) = (p.string()?, p.string()?, p.string()?);
