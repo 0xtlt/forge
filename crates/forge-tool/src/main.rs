@@ -237,6 +237,18 @@ fn ir_tool_options_are_not_taken_for_paths() {
 }
 
 #[test]
+fn compile_keeps_the_rest_of_a_name_that_ends_in_fir() {
+    let dir = store::test_dir("compile-output-name");
+    let input = dir.join("demo.fir.fir");
+    std::fs::write(&input, "func @f(i64) -> i64 export {\nblock0(v0: i64):\n  return v0\n}\n").unwrap();
+    let a = parse_args(["compile", input.to_str().unwrap()].into_iter().map(str::to_string)).unwrap();
+    run(a).unwrap();
+    assert!(dir.join("demo.fir.o").is_file(), "only the last .fir names the object");
+    assert!(!dir.join("demo.o").exists());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn gen_takes_the_count_after_big() {
     let dir = store::test_dir("gen-count-after-big");
     let out = dir.join("out.fir");
@@ -299,7 +311,7 @@ fn run(a: Args) -> Result<(), String> {
     match a.cmd.as_str() {
         "compile" => {
             let input = a.input.clone().ok_or("missing input")?;
-            let out = a.output.clone().unwrap_or_else(|| input.trim_end_matches(".fir").to_string() + ".o");
+            let out = a.output.clone().unwrap_or_else(|| format!("{}.o", input.strip_suffix(".fir").unwrap_or(&input)));
             let m = load(&input)?;
             let obj = forge::compile_module(m, &options(&a)).map_err(|e| e.to_string())?;
             std::fs::write(&out, obj).map_err(|e| format!("{out}: {e}"))

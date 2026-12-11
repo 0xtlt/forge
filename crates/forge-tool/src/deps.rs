@@ -155,10 +155,14 @@ fn parse_dep(key: &str, item: &toml_edit::Item, kind: Kind, target: Option<&str>
     if t.get("workspace").and_then(|v| v.as_bool()) == Some(true)
         && let Some(w) = ws.and_then(|w| w.deps.get(key))
     {
+        // Cargo inherits the workspace entry as it is: a member may only add
+        // features, default-features and optional, so its own version, path,
+        // git, registry and package keys are ignored.
         dep.package = w.package.clone();
         dep.req = w.req.clone();
         dep.source = w.source.clone();
         dep.path = w.path.clone();
+        return dep;
     }
     if let Some(p) = s("package") {
         dep.package = p;
@@ -1823,5 +1827,55 @@ serde = { workspace = true }
         // A member named by hand stays, as Cargo keeps it.
         write("Cargo.toml", "[workspace]\nmembers = [\"crates/a\"]\nexclude = [\"crates\"]\n");
         assert_eq!(members(&load_workspace(&root.join("Cargo.toml"), true).unwrap()), ["a"]);
+    }
+
+    #[test]
+    fn inherited_dependencies_keep_the_workspace_entry() {
+        // Cargo resolves `workspace = true` to the [workspace.dependencies]
+        // entry: a member's version, path, git, registry and package keys are
+        // ignored (only features, default-features and optional are added).
+        let dir = crate::private_tmp::PrivateDir::new("inherited-dep-test").unwrap();
+        let root = dir.path();
+        let write = |rel: &str, text: &str| {
+            let p = root.join(rel);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(p, text).unwrap();
+        };
+        write(
+            "ws/Cargo.toml",
+            r#"[workspace]
+members = ["../member", "shared"]
+
+[workspace.dependencies]
+shared = { path = "shared", version = "1" }
+plain = "1"
+"#,
+        );
+        write("ws/shared/Cargo.toml", "[package]\nname = \"shared\"\nversion = \"0.1.0\"\n");
+        write("ws/shared/src/lib.rs", "");
+        write(
+            "member/Cargo.toml",
+            r#"[package]
+name = "member"
+version = "0.1.0"
+workspace = "../ws"
+
+[dependencies]
+shared = { workspace = true, version = "9", path = "../elsewhere" }
+plain = { workspace = true, git = "https://example.com/plain.git", package = "other" }
+"#,
+        );
+        write("member/src/lib.rs", "");
+        let manifest = root.join("member/Cargo.toml").canonicalize().unwrap();
+        let (_, packages) = targets(Some(&manifest), false).unwrap();
+        let dep = |key: &str| packages[0].deps.iter().find(|d| d.key == key).unwrap().clone();
+        let shared = dep("shared");
+        assert_eq!(shared.req.as_deref(), Some("1"));
+        assert_eq!(shared.source, Source::Path);
+        assert_eq!(shared.path.as_deref().map(|p| p.canonicalize().unwrap()), Some(root.join("ws/shared").canonicalize().unwrap()));
+        let plain = dep("plain");
+        assert_eq!(plain.package, "plain");
+        assert_eq!(plain.source, Source::Registry);
+        assert_eq!(plain.req.as_deref(), Some("1"));
     }
 }
