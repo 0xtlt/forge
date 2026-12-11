@@ -286,7 +286,17 @@ impl<'a> Lower<'a> {
         idx as u32
     }
 
-    fn const512_into(&mut self, rd: Reg, bits: [u64; 8]) {
+    /// Interns the words of a 256-bit literal.
+    pub(super) fn const256_idx(&mut self, bits: [u64; 4]) -> u32 {
+        let pool = &mut self.c.consts256;
+        let idx = pool.iter().position(|c| *c == bits).unwrap_or_else(|| {
+            pool.push(bits);
+            pool.len() - 1
+        });
+        idx as u32
+    }
+
+    pub(super) fn const512_into(&mut self, rd: Reg, bits: [u64; 8]) {
         let idx = self.const512_idx(bits);
         self.emit(MInst::VConst512 { rd, idx });
     }
@@ -457,6 +467,11 @@ impl<'a> Lower<'a> {
                     if k == 0 {
                         self.emit(MInst::VMov { rd, rn });
                         return Ok(());
+                    }
+                    // `x << 1` is `x + x`, which more ports execute.
+                    let add = [&evex::VPADDW, &evex::VPADDD, &evex::VPADDQ][s - 1];
+                    if which == 0 && k == 1 && self.has(add) {
+                        return self.evex(add, rd, rn, rn, 0);
                     }
                     return self.evex(o, rd, rn, rn, k);
                 }

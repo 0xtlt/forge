@@ -241,29 +241,168 @@ fn twenty_live_v512_spill_64_bytes_across_a_call() {
     }
 }
 
-/// Register pressure alone (no call): 18 values live at once still compile
-/// on both ABIs, through `zmm` spills.
-#[test]
-fn pressure_beyond_fifteen_zmm_without_calls() {
-    let mut ir = format!("func @press(i64) export {FULL} {{\nblock0(p: i64):\n");
-    for i in 0..18 {
+/// `n` `v512` values live at once, each multiplied by the next.
+fn pressure(n: usize, features: &str) -> String {
+    let mut ir = format!("func @press(i64) export {features} {{\nblock0(p: i64):\n");
+    for i in 0..n {
         writeln!(ir, "  v{i} = load.v512 p+{}", i * 64).unwrap();
     }
-    for i in 0..18 {
-        writeln!(ir, "  w{i} = vfmul.f32x16 v{i}, v{}", (i + 1) % 18).unwrap();
+    for i in 0..n {
+        writeln!(ir, "  w{i} = vfmul.f32x16 v{i}, v{}", (i + 1) % n).unwrap();
     }
-    for i in 0..18 {
-        writeln!(ir, "  store w{i}, p+{}", 2048 + i * 64).unwrap();
+    for i in 0..n {
+        writeln!(ir, "  store w{i}, p+{}", 4096 + i * 64).unwrap();
     }
     writeln!(ir, "  return\n}}").unwrap();
+    ir
+}
+
+fn zmm_spills(lines: &[Line]) -> usize {
+    lines.iter().filter(|l| l.text.starts_with("vmov") && (l.text.contains("zmmword ptr [rsp") || l.text.contains("zmmword ptr [rbp"))).count()
+}
+
+/// Register pressure alone (no call): more values live at once than the
+/// 31 vector registers still compile on both ABIs, through `zmm` spills.
+/// With AVX-512F only, `zmm16..zmm31` are not allocated and 18 spill.
+#[test]
+fn pressure_beyond_the_vector_registers_without_calls() {
+    for (n, features) in [(36, FULL), (18, F)] {
+        let ir = pressure(n, features);
+        for triple in [SYSV, WIN64] {
+            let cf = ok(triple, &ir);
+            let Some(lines) = expect("press", &cf, &[("vmulps", "zmm")]) else { continue };
+            assert!(zmm_spills(&lines) > 0, "{triple} {n}: expected a zmm spill:\n{}", listing(&lines));
+        }
+    }
+}
+
+/// With AVX-512VL, 18 values live at once fit in registers: the ones past
+/// `zmm14` go to `zmm16..zmm31`, which every instruction here can name.
+#[test]
+fn pressure_beyond_fifteen_zmm_takes_the_upper_registers() {
+    let ir = pressure(18, FULL);
     for triple in [SYSV, WIN64] {
         let cf = ok(triple, &ir);
-        let Some(lines) = expect("press", &cf, &[("vmulps", "zmm")]) else { continue };
+        let Some(lines) = expect("press-upper", &cf, &[("vmulps", "zmm")]) else { continue };
+        assert_eq!(zmm_spills(&lines), 0, "{triple}: a spill:\n{}", listing(&lines));
         assert!(
-            lines.iter().any(|l| l.text.starts_with("vmovups") && l.text.contains("zmmword ptr")),
-            "{triple}: expected a zmm spill:\n{}",
+            lines.iter().any(|l| l.text.starts_with("vmulps") && (16..32).any(|n| l.text.contains(&format!("zmm{n}")))),
+            "{triple}: no upper register:\n{}",
             listing(&lines)
         );
+    }
+}
+
+/// The values a `VEX`-only instruction (`vpblendd`) touches keep to
+/// `ymm0..ymm15`; the others take `ymm16..ymm31` when those run out, and a
+/// call clobbers them like the other vector registers.
+#[test]
+fn upper_registers_hold_only_values_evex_can_name() {
+    let n = 24;
+    let mut ir = format!(
+        "decl @barrier() import\ndecl @__forge_x86_vpsignd_256(v256, v256) -> v256 import\n\
+         decl @__forge_x86_vpblendd_256_90(v256, v256) -> v256 import\n\
+         decl @__forge_x86_vpblendd_256_48(v256, v256) -> v256 import\n\
+         func @mix(i64) export {FULL} {{\nblock0(p: i64):\n"
+    );
+    for i in 0..n {
+        writeln!(ir, "  v{i} = load.v256 p+{}", i * 32).unwrap();
+    }
+    for i in 0..n {
+        writeln!(ir, "  a{i} = viadd.i64x4 v{i}, v{}", (i + 1) % n).unwrap();
+    }
+    // The loaded values meet `vpsignd`, which has no `EVEX` form; the sums
+    // only `EVEX`-capable instructions and blends, and live across the call.
+    for i in 0..n / 2 {
+        writeln!(ir, "  b{i} = call @__forge_x86_vpsignd_256(v{}, v{})", 2 * i, 2 * i + 1).unwrap();
+    }
+    for i in 0..n {
+        writeln!(ir, "  c{i} = call @__forge_x86_vpblendd_256_90(a{i}, a{})", (i + 3) % n).unwrap();
+    }
+    // Blends with zero, `vpand` with a literal, `EVEX` on upper registers.
+    writeln!(ir, "  k0 = iconst.i64 0\n  z = splat.i64x4 k0").unwrap();
+    for i in 0..n {
+        writeln!(ir, "  d{i} = call @__forge_x86_vpblendd_256_48(z, a{i})").unwrap();
+    }
+    writeln!(ir, "  call @barrier()").unwrap();
+    for i in 0..n / 2 {
+        writeln!(ir, "  store b{i}, p+{}", 1024 + i * 32).unwrap();
+    }
+    for i in 0..n {
+        writeln!(ir, "  store c{i}, p+{}", 4096 + i * 32).unwrap();
+        writeln!(ir, "  store d{i}, p+{}", 8192 + i * 32).unwrap();
+    }
+    for i in 0..n {
+        writeln!(ir, "  store a{i}, p+{}", 2048 + i * 32).unwrap();
+    }
+    writeln!(ir, "  return\n}}").unwrap();
+    let cf = ok(SYSV, &ir);
+    let Some(lines) = disasm("upper-mix", &cf) else { return };
+    assert!(lines.iter().any(|l| l.text.starts_with("vpsignd")), "no vpsignd:\n{}", listing(&lines));
+    let upper = |t: &str| (16..32).find(|n| t.contains(&format!("mm{n}")));
+    assert!(lines.iter().any(|l| upper(&l.text).is_some()), "no upper register:\n{}", listing(&lines));
+    for l in lines.iter().filter(|l| l.text.starts_with("vpsignd") || l.text.starts_with("vpblendd")) {
+        assert!(upper(&l.text).is_none(), "VEX-only instruction on an upper register: {}\n{}", l.text, listing(&lines));
+    }
+    // A blend on an upper register is `vpternlogq` with its dword mask.
+    let tern = lines.iter().filter(|l| l.text.starts_with("vpternlogq") && upper(&l.text).is_some()).count();
+    assert!(tern > 0, "no blend on an upper register:\n{}", listing(&lines));
+    let and = lines.iter().filter(|l| l.text.starts_with("vpand") && l.text.contains("[rip") && upper(&l.text).is_some()).count();
+    assert!(and > 0, "no blend with zero on an upper register:\n{}", listing(&lines));
+    // After the call, an upper register is written before it is read.
+    let call = lines.iter().position(|l| l.text.starts_with("call")).expect("the call");
+    let mut written = [false; 32];
+    for l in &lines[call + 1..] {
+        let Some((_, ops)) = l.text.split_once(' ') else { continue };
+        let ops: Vec<&str> = ops.split(',').map(str::trim).collect();
+        for (k, o) in ops.iter().enumerate() {
+            let Some(n) = upper(o) else { continue };
+            if k == 0 && !o.contains("ptr") {
+                written[n] = true;
+            } else {
+                assert!(written[n], "ymm{n} read after the call before any write: {}\n{}", l.text, listing(&lines));
+            }
+        }
+    }
+}
+
+/// A `vpblendd` with a zero input is one `vpand` with the mask of the
+/// dwords it keeps, read from the literal pool: no register holds the zero
+/// or the mask.
+#[test]
+fn a_blend_with_zero_is_an_and() {
+    for (args, imm) in [("z, a", 48), ("a, z", 3)] {
+        let ir = format!(
+            "decl @__forge_x86_vpblendd_256_{imm}(v256, v256) -> v256 import\n\
+             func @b(v256) -> v256 export {FULL} {{\nblock0(a: v256):\n  k = iconst.i64 0\n  z = splat.i64x4 k\n  \
+             r = call @__forge_x86_vpblendd_256_{imm}({args})\n  return r\n}}\n"
+        );
+        let cf = ok(SYSV, &ir);
+        let Some(lines) = disasm(&format!("blend-zero-{imm}"), &cf) else { return };
+        let n = |m: &str| lines.iter().filter(|l| l.text.starts_with(m)).count();
+        assert_eq!(n("vpblendd"), 0, "{args}:\n{}", listing(&lines));
+        assert_eq!(n("vpand"), 1, "{args}:\n{}", listing(&lines));
+        assert_eq!(n("vpxor") + n("vxorps") + n("vmov"), 0, "{args}:\n{}", listing(&lines));
+        assert!(lines.iter().any(|l| l.text.starts_with("vpand") && l.text.contains("[rip")), "{args}:\n{}", listing(&lines));
+    }
+}
+
+/// `x << 1` is `x + x` at every width, which more ports execute; a shift
+/// by another constant keeps the immediate form.
+#[test]
+fn shift_left_by_one_is_an_add() {
+    for (ty, lane, shape, add) in
+        [("v128", "i64", "i64x2", "vpaddq"), ("v256", "i32", "i32x8", "vpaddd"), ("v512", "i16", "i16x32", "vpaddw"), ("v512", "i64", "i64x8", "vpaddq")]
+    {
+        for (k, want) in [(1, add), (2, "vpsll")] {
+            let ir = format!(
+                "func @s({ty}) -> {ty} export {FULL} {{\nblock0(a: {ty}):\n  k = iconst.{lane} {k}\n  s = splat.{shape} k\n  r = vishl.{shape} a, s\n  return r\n}}\n"
+            );
+            let cf = ok(SYSV, &ir);
+            let Some(lines) = disasm(&format!("shl-{shape}-{k}"), &cf) else { return };
+            assert!(lines.iter().any(|l| l.text.starts_with(want)), "{shape} << {k}: no {want}:\n{}", listing(&lines));
+            assert_eq!(lines.iter().any(|l| l.text.starts_with("vpsll")), k != 1, "{shape} << {k}:\n{}", listing(&lines));
+        }
     }
 }
 
@@ -877,4 +1016,253 @@ block0(p: i64):
         Err(CodegenError::Unsupported(why)) => assert!(why.contains("vpclmulqdq"), "{why}"),
         other => panic!("expected Unsupported without vpclmulqdq, got {other:?}"),
     }
+}
+
+/// The lines of the loop that ends at the last backward branch.
+fn loop_body(lines: &[Line]) -> &[Line] {
+    let target = |l: &Line| {
+        let (m, rest) = l.text.split_once(' ')?;
+        (m.starts_with('j') && m != "jmp").then_some(())?;
+        u64::from_str_radix(rest.split_whitespace().next()?.trim_start_matches("0x"), 16).ok()
+    };
+    let (end, start) = lines
+        .iter()
+        .enumerate()
+        .rev()
+        .find_map(|(k, l)| target(l).filter(|&t| t < l.addr).map(|t| (k, t)))
+        .expect("a loop");
+    let first = lines.iter().position(|l| l.addr == start).expect("the loop head");
+    &lines[first..=end]
+}
+
+fn is_reg_move(l: &Line) -> bool {
+    let mut words = l.text.split([' ', ',']).filter(|w| !w.is_empty());
+    let m = words.next().unwrap_or("");
+    m.starts_with("vmov") && words.all(|w| w.starts_with("xmm") || w.starts_with("ymm") || w.starts_with("zmm"))
+}
+
+/// `vpmadd52*` overwrites its accumulator: accumulators that start at zero
+/// each get a zeroing idiom of their own, never a copy of one shared zero.
+#[test]
+fn ifma_accumulators_start_from_fresh_zeros() {
+    let zeros = [
+        (256, "v256", "  z = vconst 0x0, 0x0\n  zz = vconcat z, z\n"),
+        (512, "v512", "  z = vconst 0x0, 0x0\n  zh = vconcat z, z\n  zz = vconcat zh, zh\n"),
+        (256, "v256", "  z = iconst.i64 0\n  zz = splat.i64x4 z\n"),
+        (512, "v512", "  z = iconst.i64 0\n  zz = splat.i64x8 z\n"),
+    ];
+    for (i, (bits, v, zero)) in zeros.into_iter().enumerate() {
+        let ir = format!(
+            "decl @__forge_x86_vpmadd52luq_{bits}({v}, {v}, {v}) -> {v} import\n\
+             func @acc(i64) export target_features \"avx512ifma,avx512vl\" {{\n\
+             block0(p: i64):\n{zero}  a = load.{v} p\n  b = load.{v} p+64\n  c = load.{v} p+128\n\
+               l0 = call @__forge_x86_vpmadd52luq_{bits}(zz, a, b)\n  l1 = call @__forge_x86_vpmadd52luq_{bits}(zz, a, c)\n\
+               l2 = call @__forge_x86_vpmadd52luq_{bits}(zz, b, c)\n  l3 = call @__forge_x86_vpmadd52luq_{bits}(zz, c, c)\n\
+               store l0, p\n  store l1, p+64\n  store l2, p+128\n  store l3, p+192\n  return\n}}\n"
+        );
+        let cf = ok(SYSV, &ir);
+        let Some(lines) = disasm(&format!("ifma-zero-{i}"), &cf) else { continue };
+        assert_eq!(lines.iter().filter(|l| l.text.starts_with("vpmadd52luq")).count(), 4, "{i}:\n{}", listing(&lines));
+        assert!(!lines.iter().any(is_reg_move), "{i}: a copy of a zero:\n{}", listing(&lines));
+    }
+}
+
+/// A splat of an integer constant is a constant of the literal pool: one
+/// load, never a general register broadcast (`movabs`, `vmovq`,
+/// `vpbroadcastq`), in `xmm16..xmm31` (an `EVEX` load) as elsewhere.
+#[test]
+fn integer_constant_splats_are_pool_constants() {
+    let cases = [
+        ("avx2", "v256", "i64", "splat.i64x4", "ymmword ptr [rip"),
+        ("avx2", "v256", "i32", "splat.i32x8", "ymmword ptr [rip"),
+        ("avx2", "v128", "i64", "splat.i64x2", "xmmword ptr [rip"),
+        ("avx512f,avx512vl", "v256", "i64", "splat.i64x4", "ymmword ptr [rip"),
+    ];
+    let and = "vpand";
+    for (i, (feat, v, lane, splat, load)) in cases.into_iter().enumerate() {
+        let ir = format!(
+            "func @mask(i64) export target_features \"{feat}\" {{\nblock0(p: i64):\n  c = iconst.{lane} 0x7ffffff\n  m = {splat} c\n  \
+             a = load.{v} p\n  r = vband.{} a, m\n  store r, p\n  return\n}}\n",
+            &splat[6..]
+        );
+        let cf = ok(SYSV, &ir);
+        let Some(lines) = disasm(&format!("splat-const-{i}"), &cf) else { continue };
+        assert!(lines.iter().any(|l| l.text.starts_with("vmov") && l.text.contains(load)), "{i}: no pool load:\n{}", listing(&lines));
+        assert!(lines.iter().any(|l| l.text.starts_with(and)), "{i}:\n{}", listing(&lines));
+        let broadcast = |t: &str| t.starts_with("movabs") || t.starts_with("vmovq") || t.starts_with("vpbroadcast");
+        assert!(!lines.iter().any(|l| broadcast(&l.text)), "{i}: a broadcast of a general register:\n{}", listing(&lines));
+    }
+    // Constants in upper registers: 20 masks live through a loop with
+    // `EVEX` users only stay in registers, the ones past `ymm14` loaded
+    // with `vmovdqu64` from the pool, and no turn of the loop reloads one.
+    // Masks made inside the loop (where forge-opt leaves constants) are
+    // made once before it.
+    let n = 20;
+    for inside in [false, true] {
+        let masks = (0..n).map(|i| format!("  c{i} = iconst.i64 {}\n  m{i} = splat.i64x4 c{i}\n", 0x1000 + i)).collect::<String>();
+        let mut ir = String::from("func @masks(i64, i64) export target_features \"avx512f,avx512vl\" {\nblock0(p: i64, k: i64):\n");
+        if !inside {
+            ir.push_str(&masks);
+        }
+        ir.push_str("  jump block1(k)\nblock1(j: i64):\n  a = load.v256 p\n");
+        if inside {
+            ir.push_str(&masks);
+        }
+        for i in 0..n {
+            writeln!(ir, "  r{i} = vband.i64x4 a, m{i}\n  store r{i}, p+{}", 32 + 32 * i).unwrap();
+        }
+        ir.push_str("  one = iconst.i64 -1\n  j2 = iadd j, one\n  zero = iconst.i64 0\n  t = icmp ne j2, zero\n  brif t, block1(j2), block2\nblock2:\n  return\n}\n");
+        let cf = ok(SYSV, &ir);
+        let Some(lines) = disasm(&format!("splat-const-loop-{inside}"), &cf) else { return };
+        let body = loop_body(&lines);
+        assert!(!body.iter().any(|l| l.text.contains("[rip") || l.text.contains("[rsp")), "inside {inside}: the loop reloads a constant:\n{}", listing(&lines));
+        assert!(lines.iter().any(|l| l.text.starts_with("vmovdqu64") && l.text.contains("[rip")), "inside {inside}: no constant in an upper register:\n{}", listing(&lines));
+    }
+}
+
+/// A zero made before a loop and used as the accumulator of each product
+/// in it is not held across the loop: each product starts from a zero of
+/// its own, so the loop neither copies nor reloads one.
+#[test]
+fn a_zero_from_before_the_loop_is_remade_for_each_accumulator() {
+    let ir = r#"decl @__forge_x86_vpmadd52luq_256(v256, v256, v256) -> v256 import
+func @acc(i64, i64) export target_features "avx512ifma,avx512vl" {
+block0(p: i64, n: i64):
+  z = iconst.i64 0
+  zz = splat.i64x4 z
+  jump block1(n)
+block1(m: i64):
+  a = load.v256 p
+  b = load.v256 p+32
+  c = load.v256 p+64
+  l0 = call @__forge_x86_vpmadd52luq_256(zz, a, b)
+  l1 = call @__forge_x86_vpmadd52luq_256(zz, a, c)
+  l2 = call @__forge_x86_vpmadd52luq_256(zz, b, c)
+  s = viadd.i64x4 l0, l1
+  t = viadd.i64x4 s, l2
+  store t, p
+  one = iconst.i64 -1
+  m2 = iadd m, one
+  zero = iconst.i64 0
+  k = icmp ne m2, zero
+  brif k, block1(m2), block2
+block2:
+  return
+}
+"#;
+    let cf = ok(SYSV, ir);
+    let Some(lines) = disasm("ifma-zero-loop", &cf) else { return };
+    let body = loop_body(&lines);
+    assert_eq!(body.iter().filter(|l| l.text.starts_with("vpmadd52luq")).count(), 3, "{}", listing(&lines));
+    assert!(!body.iter().any(is_reg_move), "the loop copies a zero:\n{}", listing(&lines));
+    assert!(!body.iter().any(|l| l.text.contains("rsp")), "the loop reloads a zero:\n{}", listing(&lines));
+}
+
+/// A carry-less fold loop (`v = d ^ clmul(v, k, 0) ^ clmul(v, k, 0x11)`):
+/// the loaded `d` is the memory operand of one `vpternlogq`, and the loop
+/// moves no vector register.
+#[test]
+fn clmul_fold_loop_reads_its_data_in_the_ternary_and_moves_nothing() {
+    let ir = r#"decl @__forge_x86_vpclmulqdq_512_0(v512, v512) -> v512 import
+decl @__forge_x86_vpclmulqdq_512_17(v512, v512) -> v512 import
+func @fold(i64, i64, v512) -> v512 export target_features "avx512f,avx512vl,vpclmulqdq" {
+block0(p: i64, n: i64, k: v512):
+  v0 = load.v512 p
+  jump block1(p, n, v0)
+block1(q: i64, m: i64, v: v512):
+  lo = call @__forge_x86_vpclmulqdq_512_0(v, k)
+  hi = call @__forge_x86_vpclmulqdq_512_17(v, k)
+  d = load.v512 q+64
+  t = vbxor.i64x8 lo, d
+  r = vbxor.i64x8 hi, t
+  step = iconst.i64 64
+  q2 = iadd q, step
+  one = iconst.i64 -1
+  m2 = iadd m, one
+  zero = iconst.i64 0
+  c = icmp ne m2, zero
+  brif c, block1(q2, m2, r), block2
+block2:
+  return r
+}
+"#;
+    let cf = ok(SYSV, ir);
+    let Some(lines) = expect("clmul-fold", &cf, &[("vpternlogq", "zmmword ptr"), ("vpclmulqdq", "zmm")]) else { return };
+    let body = loop_body(&lines);
+    assert!(body.iter().any(|l| l.text.starts_with("vpternlogq") && l.text.contains("zmmword ptr")), "clmul-fold:\n{}", listing(&lines));
+    assert!(!body.iter().any(|l| l.text.starts_with("vmovdqu64")), "clmul-fold: the load is folded:\n{}", listing(&lines));
+    assert!(!body.iter().any(is_reg_move), "clmul-fold: the loop moves a register:\n{}", listing(&lines));
+}
+
+/// A constant-length copy is inline up to eight moves of the widest vector
+/// the function holds (LLVM's limit): `zmm` where it has `v512` values,
+/// `ymm` where it has `v256` ones, `xmm` up to 128 bytes otherwise; longer
+/// ones call `memcpy`.
+#[test]
+fn inline_copies_move_the_widest_vector_the_function_holds() {
+    let ir = |feat: &str, v: &str, n: u32| {
+        let touch = if v.is_empty() { String::new() } else { format!("  t = load.{v} s\n  store t, d\n") };
+        format!(
+            "func @cp(i64, i64) export {feat} {{\nblock0(d: i64, s: i64):\n{touch}  n = iconst.i64 {n}\n  memcpy d, s, n\n  return\n}}\n"
+        )
+    };
+    let is_call = |cf: &CompiledFunction| !cf.relocs.is_empty();
+    for (feat, v, reg, limit) in [(FULL, "v512", "zmm", 512), ("target_features \"avx2\"", "v256", "ymm", 256), ("", "", "xmm", 128)] {
+        for n in [160, 200, limit, limit + 8] {
+            let cf = ok(SYSV, &ir(feat, v, n));
+            assert_eq!(is_call(&cf), n > limit, "{reg} {n}: inline up to {limit} bytes");
+            if n > limit {
+                continue;
+            }
+            let Some(lines) = disasm(&format!("copy-{reg}-{n}"), &cf) else { continue };
+            assert!(has(&lines, "vmovdqu64", reg) || has(&lines, "vmovups", reg) || has(&lines, "movups", reg), "{reg} {n}:\n{}", listing(&lines));
+            // Every byte once, but for the overlapping 16-byte tail.
+            let moved: u32 = lines
+                .iter()
+                .filter(|l| l.text.contains("word ptr [rdi"))
+                .map(|l| if l.text.contains("zmmword") { 64 } else if l.text.contains("ymmword") { 32 } else { 16 })
+                .sum();
+            let touched = if v.is_empty() { 0 } else if v == "v512" { 64 } else { 32 };
+            assert!(moved >= n + touched && moved < n + touched + 16, "{reg} {n}: {moved} bytes stored:\n{}", listing(&lines));
+        }
+    }
+}
+
+/// Inline `asm!` clobbers `xmm16..xmm31` too, so values live across a
+/// `clobber_abi`-style asm block cannot hide in the upper vector bank.
+#[test]
+fn inline_asm_clobbers_upper_xmm_registers() {
+    let ir = format!(
+        r#"decl @__forge_x86_asm_90_kx0_kx1_kx2_kx3_kx4_kx5_kx6_kx7_kx8_kx9_kx10_kx11_kx12_kx13_kx14_kx15() import
+func @asm_upper(i64) export {FULL} {{
+block0(p: i64):
+  a = load.v256 p
+  b = load.v256 p+32
+  c = load.v256 p+64
+  d = load.v256 p+96
+  e = load.v256 p+128
+  s0 = viadd.i64x4 a, b
+  s1 = viadd.i64x4 b, c
+  s2 = viadd.i64x4 c, d
+  s3 = viadd.i64x4 d, e
+  call @__forge_x86_asm_90_kx0_kx1_kx2_kx3_kx4_kx5_kx6_kx7_kx8_kx9_kx10_kx11_kx12_kx13_kx14_kx15()
+  store s0, p+256
+  store s1, p+288
+  store s2, p+320
+  store s3, p+352
+  return
+}}
+"#
+    );
+    let cf = ok(SYSV, &ir);
+    let Some(lines) = disasm("asm-upper", &cf) else { return };
+    let nop = lines.iter().position(|l| l.text == "nop").unwrap_or_else(|| panic!("missing nop:\n{}", listing(&lines)));
+    // Every vector stored after the asm must be reloaded from a spill slot
+    // after the `nop`, never kept live across it in ymm16..ymm31.
+    let reloads_after = lines[nop + 1..]
+        .iter()
+        .filter(|l| l.text.contains("rsp") || l.text.contains("rbp"))
+        .filter(|l| l.text.starts_with("vmov") && l.text.contains("ptr"))
+        .count();
+    assert!(reloads_after >= 4, "expected 4 reloads after asm:\n{}", listing(&lines));
 }

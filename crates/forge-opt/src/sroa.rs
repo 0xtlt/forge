@@ -613,13 +613,21 @@ pub fn sroa(f: &mut Function) -> bool {
         regions = restrict(f, cfg, entry, &mut an, &mut reach);
     }
     for _ in 0..8 {
-        if !coalesce_v256_copies(f, &an) {
+        let mut any = false;
+        // The 64-byte rewrite first: a 256-bit half of a `V512` copy is not
+        // a `V256` value of its own.
+        for vt in [Type::V512, Type::V256] {
+            if coalesce_wide_copies(f, &an, vt) {
+                crate::dce::dce(f);
+                any = true;
+                an = analyze(f, rpo, an.derived);
+                regions = restrict(f, cfg, entry, &mut an, &mut reach);
+            }
+        }
+        if !any {
             break;
         }
-        crate::dce::dce(f);
         ir_changed = true;
-        an = analyze(f, rpo, an.derived);
-        regions = restrict(f, cfg, entry, &mut an, &mut reach);
     }
     if split_wide_copies(f, &an, &regions) {
         ir_changed = true;
@@ -858,9 +866,10 @@ fn expand_memops(f: &mut Function, an: &Analysis) -> bool {
     changed
 }
 
-/// Coalesces contiguous 32-byte copies (4x 64-bit, 2x 128-bit, or 8x 32-bit
-/// load/store pairs) where at least one side touches a stack slot range that
-/// already has a `Type::V256` access in this function.
+/// Coalesces contiguous copies of a whole `vt` vector (`V256`: 4x 64-bit,
+/// 2x 128-bit, or 8x 32-bit load/store pairs; `V512`: the same chunks, twice
+/// as many, or 2x 256-bit) where at least one side touches a stack slot range
+/// that already has a `vt` access in this function.
 ///
 /// Helpers without `#[target_feature(enable = "avx")]` (such as
 /// `__m256i::as_i8x32`, `ptr::write_unaligned::<__m256d>`, or generic SIMD
@@ -870,7 +879,19 @@ fn expand_memops(f: &mut Function, an: &Analysis) -> bool {
 /// block SROA. Re-widening them here only when a `V256` access already exists
 /// in the function preserves soundness for non-AVX functions and lets SROA
 /// promote every intermediate `__m256*` slot into SSA `ymm` registers.
-fn coalesce_v256_copies(f: &mut Function, an: &Analysis) -> bool {
+///
+/// `V512` is the same story one size up: `_mm512_loadu_si512` is
+/// `ptr::read_unaligned::<__m512i>`, which, compiled without AVX512F, copies
+/// its 64 bytes as 8x `i64`. A `V512` access exists only in a function that
+/// may use `zmm` registers (an AVX512F body, or the `__m512` ABI of one), so
+/// the rewrite never brings 512-bit operations into any other function.
+fn coalesce_wide_copies(f: &mut Function, an: &Analysis, vt: Type) -> bool {
+    debug_assert!(matches!(vt, Type::V256 | Type::V512));
+    // The vector's width in bytes, and the mask of all its bytes.
+    let w = i64::from(vt.bytes());
+    let full: u64 = if w == 64 { u64::MAX } else { (1u64 << w) - 1 };
+    // A chunk is a scalar or narrower vector part of one copy.
+    let narrow = |bytes: u32| matches!(bytes, 4 | 8 | 16) || (w == 64 && bytes == 32);
     let mut v256_ranges: SmallVec<[(StackSlot, i64); 8]> = SmallVec::new();
     for (si, su) in an.slots.iter().enumerate() {
         if su.bad {
@@ -878,7 +899,7 @@ fn coalesce_v256_copies(f: &mut Function, an: &Analysis) -> bool {
         }
         let slot = StackSlot::new(si);
         for acc in &su.accesses {
-            if acc.ty == Type::V256 && !v256_ranges.contains(&(slot, acc.off)) {
+            if acc.ty == vt && !v256_ranges.contains(&(slot, acc.off)) {
                 v256_ranges.push((slot, acc.off));
             }
         }
@@ -956,7 +977,7 @@ fn coalesce_v256_copies(f: &mut Function, an: &Analysis) -> bool {
         let AddrBase::Slot(s) = base else { return None };
         v256_ranges
             .iter()
-            .find(|&&(vs, voff)| vs == s && off >= voff && off + stride <= voff + 32)
+            .find(|&&(vs, voff)| vs == s && off >= voff && off + stride <= voff + w)
             .map(|&(_, voff)| voff)
     };
 
@@ -1022,21 +1043,21 @@ fn coalesce_v256_copies(f: &mut Function, an: &Analysis) -> bool {
             match *d {
                 InstData::Load { ty, flags, addr, offset } => {
                     if !flags.contains(MemFlags::VOLATILE) {
-                        if matches!(ty.bytes(), 4 | 8 | 16) {
+                        if narrow(ty.bytes()) {
                             load_pos_of[i.index()] = (b, pos);
                             let (lb, lo) = norm_addr(f, addr, offset);
                             let len = i64::from(ty.bytes());
                             if let Some(&(_, v_off, v_val)) = live_v256
                                 .iter()
                                 .rev()
-                                .find(|&&(eb, eo, _)| eb == lb && lo >= eo && lo.checked_add(len).is_some_and(|end| end <= eo + 32))
+                                .find(|&&(eb, eo, _)| eb == lb && lo >= eo && lo.checked_add(len).is_some_and(|end| end <= eo + w))
                             {
                                 load_v256_origin[i.index()] = Some((v_val, lo - v_off));
                             }
-                        } else if ty == Type::V256 {
+                        } else if ty == vt {
                             let (lb, lo) = norm_addr(f, addr, offset);
                             let v_val = f.resolve(f.first_result(i));
-                            if f.value_type(v_val) == Type::V256 && lo.checked_add(32).is_some() {
+                            if f.value_type(v_val) == vt && lo.checked_add(w).is_some() {
                                 live_v256.retain(|&mut (eb, eo, _)| !(eb == lb && eo == lo));
                                 if live_v256.len() >= 64 {
                                     live_v256.remove(0);
@@ -1049,9 +1070,9 @@ fn coalesce_v256_copies(f: &mut Function, an: &Analysis) -> bool {
                 InstData::Store { flags, value, addr, offset } => {
                     let (sb, so) = norm_addr(f, addr, offset);
                     let slen = i64::from(f.value_type(value).bytes());
-                    live_v256.retain(|&mut (eb, eo, _)| disjoint_ranges(sb, so, slen, eb, eo, 32));
+                    live_v256.retain(|&mut (eb, eo, _)| disjoint_ranges(sb, so, slen, eb, eo, w));
                     let v_val = f.resolve(value);
-                    if !flags.contains(MemFlags::VOLATILE) && f.value_type(v_val) == Type::V256 && so.checked_add(32).is_some() {
+                    if !flags.contains(MemFlags::VOLATILE) && f.value_type(v_val) == vt && so.checked_add(w).is_some() {
                         if live_v256.len() >= 64 {
                             live_v256.remove(0);
                         }
@@ -1063,7 +1084,7 @@ fn coalesce_v256_copies(f: &mut Function, an: &Analysis) -> bool {
                     if let Some((_, k)) = iconst_of(f, mlen)
                         && let Ok(mlen_i64) = i64::try_from(k)
                     {
-                        live_v256.retain(|&mut (eb, eo, _)| disjoint_ranges(mb, mo, mlen_i64, eb, eo, 32));
+                        live_v256.retain(|&mut (eb, eo, _)| disjoint_ranges(mb, mo, mlen_i64, eb, eo, w));
                     } else {
                         live_v256.retain(|&mut (eb, _, _)| match (mb, eb) {
                             (AddrBase::Slot(s1), AddrBase::Slot(s2)) => s1 != s2,
@@ -1107,7 +1128,7 @@ fn coalesce_v256_copies(f: &mut Function, an: &Analysis) -> bool {
             let InstData::Load { ty, flags: lf, addr: la, offset: lo } = *f.inst(li) else {
                 continue;
             };
-            if f.value_type(val) != ty || !matches!(ty.bytes(), 4 | 8 | 16) {
+            if f.value_type(val) != ty || !narrow(ty.bytes()) {
                 continue;
             }
             let (src_base, src_off) = norm_addr(f, la, lo);
@@ -1170,14 +1191,14 @@ fn coalesce_v256_copies(f: &mut Function, an: &Analysis) -> bool {
             // SSA `V256` value (even across different source slots), emit a
             // single `store.v256 v_val, dst` directly.
             if let Some((v_val, lane_off0)) = c0.v256_origin
-                && let Some(min_dst) = Some(c0.dst_off.wrapping_sub(lane_off0)).filter(|d| d.checked_add(32).is_some())
+                && let Some(min_dst) = Some(c0.dst_off.wrapping_sub(lane_off0)).filter(|d| d.checked_add(w).is_some())
             {
-                let byte_mask = |off: i64, len: u32| -> u32 { (((1u64 << len) - 1) << (off as u32)) as u32 };
+                let byte_mask = |off: i64, len: u32| -> u64 { ((1u64 << len) - 1) << (off as u32) };
                 let mut covered = byte_mask(lane_off0, c0.ty.bytes());
                 let mut selected: SmallVec<[usize; 8]> = SmallVec::from_slice(&[ci]);
                 let mut lane0_chunk = (lane_off0 == 0).then_some(ci);
                 for cj in (ci + 1)..chunks.len() {
-                    if covered == u32::MAX {
+                    if covered == full {
                         break;
                     }
                     if used_chunk[cj] {
@@ -1201,7 +1222,7 @@ fn coalesce_v256_copies(f: &mut Function, an: &Analysis) -> bool {
                         lane0_chunk = Some(cj);
                     }
                 }
-                if covered == u32::MAX
+                if covered == full
                     && let Some(l0_idx) = lane0_chunk
                 {
                     let mut store_first = usize::MAX;
@@ -1230,7 +1251,7 @@ fn coalesce_v256_copies(f: &mut Function, an: &Analysis) -> bool {
                             match *d {
                                 InstData::Load { ty, flags, addr, offset } if !flags.contains(MemFlags::VOLATILE) => {
                                     let (lb, lo) = norm_addr(f, addr, offset);
-                                    if disjoint_ranges(lb, lo, i64::from(ty.bytes()), c0.dst_base, min_dst, 32) {
+                                    if disjoint_ranges(lb, lo, i64::from(ty.bytes()), c0.dst_base, min_dst, w) {
                                         continue;
                                     }
                                 }
@@ -1240,7 +1261,7 @@ fn coalesce_v256_copies(f: &mut Function, an: &Analysis) -> bool {
                                         && flags.contains(MemFlags::NOTRAP) =>
                                 {
                                     let (sb, so) = norm_addr(f, addr, offset);
-                                    if disjoint_ranges(sb, so, i64::from(f.value_type(value).bytes()), c0.dst_base, min_dst, 32) {
+                                    if disjoint_ranges(sb, so, i64::from(f.value_type(value).bytes()), c0.dst_base, min_dst, w) {
                                         continue;
                                     }
                                 }
@@ -1272,7 +1293,7 @@ fn coalesce_v256_copies(f: &mut Function, an: &Analysis) -> bool {
                 continue;
             }
             let stride = i64::from(c0.ty.bytes());
-            let count = (32 / stride) as usize;
+            let count = (w / stride) as usize;
             let delta = c0.dst_off.wrapping_sub(c0.src_off);
             let min_src = if let Some(s_base) = find_v256_base(c0.src_base, c0.src_off, stride) {
                 s_base
@@ -1282,13 +1303,13 @@ fn coalesce_v256_copies(f: &mut Function, an: &Analysis) -> bool {
                 continue;
             };
             let min_dst = min_src.wrapping_add(delta);
-            if min_src.checked_add(32).is_none() || min_dst.checked_add(32).is_none() {
+            if min_src.checked_add(w).is_none() || min_dst.checked_add(w).is_none() {
                 continue;
             }
             if (c0.src_off - min_src) % stride != 0 {
                 continue;
             }
-            let mut lanes: [Option<usize>; 8] = [None; 8];
+            let mut lanes: [Option<usize>; 16] = [None; 16];
             let l0 = ((c0.src_off - min_src) / stride) as usize;
             if l0 >= count {
                 continue;
@@ -1314,7 +1335,7 @@ fn coalesce_v256_copies(f: &mut Function, an: &Analysis) -> bool {
                     || c.dst_base != c0.dst_base
                     || c.dst_off.wrapping_sub(c.src_off) != delta
                     || c.src_off < min_src
-                    || c.src_off >= min_src + 32
+                    || c.src_off >= min_src + w
                     || (c.src_off - min_src) % stride != 0
                 {
                     continue;
@@ -1361,7 +1382,7 @@ fn coalesce_v256_copies(f: &mut Function, an: &Analysis) -> bool {
             }
             if any_same_block_load
                 && max_load > store_first
-                && !disjoint_ranges(c0.src_base, min_src, 32, c0.dst_base, min_dst, 32)
+                && !disjoint_ranges(c0.src_base, min_src, w, c0.dst_base, min_dst, w)
             {
                 continue;
             }
@@ -1380,7 +1401,7 @@ fn coalesce_v256_copies(f: &mut Function, an: &Analysis) -> bool {
                     && !flags.contains(MemFlags::VOLATILE)
                 {
                     let (lb, lo) = norm_addr(f, addr, offset);
-                    if disjoint_ranges(lb, lo, i64::from(ty.bytes()), c0.dst_base, min_dst, 32) {
+                    if disjoint_ranges(lb, lo, i64::from(ty.bytes()), c0.dst_base, min_dst, w) {
                         continue;
                     }
                 }
@@ -1408,7 +1429,7 @@ fn coalesce_v256_copies(f: &mut Function, an: &Analysis) -> bool {
                         match *d {
                             InstData::Store { value, addr, offset, .. } => {
                                 let (sb, so) = norm_addr(f, addr, offset);
-                                if disjoint_ranges(sb, so, i64::from(f.value_type(value).bytes()), c0.src_base, min_src, 32) {
+                                if disjoint_ranges(sb, so, i64::from(f.value_type(value).bytes()), c0.src_base, min_src, w) {
                                     continue;
                                 }
                             }
@@ -1475,8 +1496,8 @@ fn coalesce_v256_copies(f: &mut Function, an: &Analysis) -> bool {
                     PlanSrc::Copy { src_addr, src_off, load_flags } => {
                         let (li, lv) = make1(
                             f,
-                            InstData::Load { ty: Type::V256, flags: load_flags, addr: src_addr, offset: src_off },
-                            Type::V256,
+                            InstData::Load { ty: vt, flags: load_flags, addr: src_addr, offset: src_off },
+                            vt,
                         );
                         out.push(li);
                         lv
@@ -1495,10 +1516,11 @@ fn coalesce_v256_copies(f: &mut Function, an: &Analysis) -> bool {
         changed = true;
     }
 
-    // Also coalesce 32-byte constant initializations (4x i64 or 8x i32 constant
-    // stores, e.g. from `_mm256_setr_epi8` / constant shuffle masks) into a
-    // `V256`-accessed stack slot so SROA promotes the constant to SSA `V256`
-    // and LICM can hoist it out of loops.
+    // Also coalesce constant initializations of the whole vector (4x i64 or
+    // 8x i32 constant stores for 32 bytes, e.g. from `_mm256_setr_epi8` /
+    // constant shuffle masks; twice that for 64 bytes, e.g. `_mm512_set_epi64`)
+    // into a `vt`-accessed stack slot so SROA promotes the constant to an SSA
+    // vector and LICM can hoist it out of loops.
     struct ConstStore {
         pos: usize,
         ty: Type,
@@ -1513,8 +1535,8 @@ fn coalesce_v256_copies(f: &mut Function, an: &Analysis) -> bool {
         first: usize,
         last: usize,
         positions: SmallVec<[usize; 8]>,
-        lo: u128,
-        hi: u128,
+        /// The constant's 16-byte parts, low first (`w / 16` of them).
+        parts: [u128; 4],
         addr: Value,
         off: i32,
         flags: MemFlags,
@@ -1567,14 +1589,14 @@ fn coalesce_v256_copies(f: &mut Function, an: &Analysis) -> bool {
             }
             let c0 = &cstores[ci];
             let stride = i64::from(c0.ty.bytes());
-            let count = (32 / stride) as usize;
+            let count = (w / stride) as usize;
             let Some(voff) = find_v256_base(AddrBase::Slot(c0.slot), c0.off, stride) else {
                 continue;
             };
             if (c0.off - voff) % stride != 0 {
                 continue;
             }
-            let mut lanes: [Option<usize>; 8] = [None; 8];
+            let mut lanes: [Option<usize>; 16] = [None; 16];
             let l0 = ((c0.off - voff) / stride) as usize;
             lanes[l0] = Some(ci);
             let mut found = 1usize;
@@ -1592,7 +1614,7 @@ fn coalesce_v256_copies(f: &mut Function, an: &Analysis) -> bool {
                 if c.ty != c0.ty
                     || c.slot != c0.slot
                     || c.off < voff
-                    || c.off >= voff + 32
+                    || c.off >= voff + w
                     || (c.off - voff) % stride != 0
                 {
                     continue;
@@ -1610,7 +1632,7 @@ fn coalesce_v256_copies(f: &mut Function, an: &Analysis) -> bool {
             let mut last = 0usize;
             let mut positions: SmallVec<[usize; 8]> = SmallVec::new();
             let mut flags = MemFlags::default();
-            let mut bytes = [0u8; 32];
+            let mut bytes = [0u8; 64];
             for (k, slot_idx) in lanes[..count].iter().enumerate() {
                 let c = &cstores[slot_idx.unwrap()];
                 first = first.min(c.pos);
@@ -1637,7 +1659,7 @@ fn coalesce_v256_copies(f: &mut Function, an: &Analysis) -> bool {
                     && !lf.contains(MemFlags::VOLATILE)
                 {
                     let (lb, lo) = norm_addr(f, addr, offset);
-                    if disjoint_ranges(lb, lo, i64::from(ty.bytes()), AddrBase::Slot(c0.slot), voff, 32) {
+                    if disjoint_ranges(lb, lo, i64::from(ty.bytes()), AddrBase::Slot(c0.slot), voff, w) {
                         continue;
                     }
                 }
@@ -1651,14 +1673,12 @@ fn coalesce_v256_copies(f: &mut Function, an: &Analysis) -> bool {
                 used_cs[slot_idx.unwrap()] = true;
             }
             let base = &cstores[lanes[0].unwrap()];
-            let lo = u128::from_le_bytes(bytes[0..16].try_into().unwrap());
-            let hi = u128::from_le_bytes(bytes[16..32].try_into().unwrap());
+            let parts: [u128; 4] = std::array::from_fn(|k| u128::from_le_bytes(bytes[16 * k..16 * (k + 1)].try_into().unwrap()));
             cplans.push(ConstPlan {
                 first,
                 last,
                 positions,
-                lo,
-                hi,
+                parts,
                 addr: base.addr,
                 off: base.inst_off,
                 flags: flags.widened(),
@@ -1680,21 +1700,45 @@ fn coalesce_v256_copies(f: &mut Function, an: &Analysis) -> bool {
         for (pos, i) in old.into_iter().enumerate() {
             if let Some(pi) = emit_at[pos] {
                 let p = &cplans[pi];
-                let (li, lv) = make_vconst(f, p.lo);
-                out.push(li);
-                let hv = if p.hi == p.lo {
-                    lv
-                } else {
-                    let (hi_i, hv) = make_vconst(f, p.hi);
-                    out.push(hi_i);
-                    hv
-                };
-                let (ci, cv) = make1(f, InstData::VConcat { args: [lv, hv] }, Type::V256);
+                // One `vconst` per distinct 16-byte part, then `vconcat`s up
+                // to the whole width (equal halves share one value).
+                let mut made: SmallVec<[(u128, Value); 4]> = SmallVec::new();
+                let mut level: SmallVec<[Value; 4]> = SmallVec::new();
+                for &bits in &p.parts[..(w / 16) as usize] {
+                    let v = if let Some(&(_, v)) = made.iter().find(|&&(b, _)| b == bits) {
+                        v
+                    } else {
+                        let (ci, cv) = make_vconst(f, bits);
+                        out.push(ci);
+                        made.push((bits, cv));
+                        cv
+                    };
+                    level.push(v);
+                }
+                let mut ty = Type::V256;
+                while level.len() > 1 {
+                    let mut next: SmallVec<[Value; 4]> = SmallVec::new();
+                    let mut pairs: SmallVec<[([Value; 2], Value); 2]> = SmallVec::new();
+                    for pair in level.chunks(2) {
+                        let args = [pair[0], pair[1]];
+                        let v = if let Some(&(_, v)) = pairs.iter().find(|(a, _)| *a == args) {
+                            v
+                        } else {
+                            let (ci, cv) = make1(f, InstData::VConcat { args }, ty);
+                            out.push(ci);
+                            pairs.push((args, cv));
+                            cv
+                        };
+                        next.push(v);
+                    }
+                    level = next;
+                    ty = Type::V512;
+                }
+                debug_assert_eq!(f.value_type(level[0]), vt);
                 let si = f.make_inst(
-                    InstData::Store { flags: p.flags, value: cv, addr: p.addr, offset: p.off },
+                    InstData::Store { flags: p.flags, value: level[0], addr: p.addr, offset: p.off },
                     &[],
                 );
-                out.push(ci);
                 out.push(si);
             } else if !remove[pos] {
                 out.push(i);
@@ -1702,6 +1746,224 @@ fn coalesce_v256_copies(f: &mut Function, an: &Analysis) -> bool {
         }
         f.blocks[b.index()].insts = out;
         changed = true;
+    }
+
+    // A whole vector written in parts: one store of the parts joined. SROA
+    // promotes a slot only where every access is the whole vector.
+    // - `V512` in 16- or 32-byte vector parts (`_mm512_castsi128_si512`
+    //   stores its `__m128i` and three zero quarters): `vconcat`s. (SROA
+    //   promotes the 16-byte halves of a `V256` itself.)
+    // - Every lane the same 4- or 8-byte scalar (`u64x4::splat(x)` built
+    //   as `[x; 4]` in memory): a `splat`. Left as it was, the vector load
+    //   waits for the scalar stores to reach the cache: a store-forwarding
+    //   stall at each use.
+    {
+        struct Part {
+            pos: usize,
+            slot: StackSlot,
+            off: i64,
+            bytes: i64,
+            value: Value,
+            ty: Type,
+            flags: MemFlags,
+            addr: Value,
+            inst_off: i32,
+        }
+        enum Join {
+            /// Part indices by quarter of the vector (a 32-byte part fills two).
+            Quarters([usize; 4]),
+            Splat(Value, VecShape),
+        }
+        struct Joined {
+            first: usize,
+            last: usize,
+            /// The part that starts the vector: its address is the store's.
+            base: usize,
+            parts: SmallVec<[usize; 16]>,
+            join: Join,
+            flags: MemFlags,
+        }
+        let lane_shape = |ty: Type| -> Option<VecShape> {
+            Some(match (ty, w) {
+                (Type::I32, 32) => VecShape::I32x8,
+                (Type::I64, 32) => VecShape::I64x4,
+                (Type::F32, 32) => VecShape::F32x8,
+                (Type::F64, 32) => VecShape::F64x4,
+                (Type::I32, 64) => VecShape::I32x16,
+                (Type::I64, 64) => VecShape::I64x8,
+                (Type::F32, 64) => VecShape::F32x16,
+                (Type::F64, 64) => VecShape::F64x8,
+                _ => return None,
+            })
+        };
+        let mut parts: Vec<Part> = Vec::new();
+        for bi in 0..f.layout.len() {
+            let b = f.layout[bi];
+            let insts = f.block_insts(b);
+            parts.clear();
+            for (pos, &i) in insts.iter().enumerate() {
+                let InstData::Store { flags, value, addr, offset } = *f.inst(i) else { continue };
+                let ty = f.value_type(value);
+                let vector = vt == Type::V512 && matches!(ty, Type::V128 | Type::V256);
+                if flags.contains(MemFlags::VOLATILE) || !(vector || lane_shape(ty).is_some()) {
+                    continue;
+                }
+                let (AddrBase::Slot(slot), off) = norm_addr(f, addr, offset) else { continue };
+                let bytes = i64::from(ty.bytes());
+                if find_v256_base(AddrBase::Slot(slot), off, bytes).is_none() {
+                    continue;
+                }
+                parts.push(Part { pos, slot, off, bytes, value, ty, flags, addr, inst_off: offset });
+            }
+            if parts.len() < 2 {
+                continue;
+            }
+            let mut used = vec![false; parts.len()];
+            let mut plans: Vec<Joined> = Vec::new();
+            for pi in 0..parts.len() {
+                if used[pi] {
+                    continue;
+                }
+                let p0 = &parts[pi];
+                let Some(voff) = find_v256_base(AddrBase::Slot(p0.slot), p0.off, p0.bytes) else { continue };
+                let mut covered = 0u64;
+                let mut selected: SmallVec<[usize; 16]> = SmallVec::new();
+                let mut ok = true;
+                for (pj, p) in parts.iter().enumerate().skip(pi) {
+                    if used[pj] || p.slot != p0.slot || p.off < voff || p.off >= voff + w {
+                        continue;
+                    }
+                    if p.pos.saturating_sub(p0.pos) > MAX_WINDOW {
+                        break;
+                    }
+                    let rel = p.off - voff;
+                    // A part straddling a lane of its own size, or a byte
+                    // written twice: not a plain tiling.
+                    let mask = (u64::MAX >> (64 - p.bytes)) << rel;
+                    if rel % p.bytes != 0 || rel + p.bytes > w || covered & mask != 0 {
+                        ok = false;
+                        break;
+                    }
+                    covered |= mask;
+                    selected.push(pj);
+                    if covered == full {
+                        break;
+                    }
+                }
+                if !ok || covered != full {
+                    continue;
+                }
+                let first_part = &parts[selected[0]];
+                let join = if selected.iter().all(|&k| parts[k].ty.is_vector()) {
+                    let mut quarters = [usize::MAX; 4];
+                    for &k in &selected {
+                        let rel = parts[k].off - voff;
+                        quarters[(rel / 16) as usize..((rel + parts[k].bytes) / 16) as usize].fill(k);
+                    }
+                    Join::Quarters(quarters)
+                } else if let Some(shape) = lane_shape(first_part.ty)
+                    && selected.iter().all(|&k| parts[k].ty == first_part.ty && f.resolve(parts[k].value) == f.resolve(first_part.value))
+                {
+                    Join::Splat(first_part.value, shape)
+                } else {
+                    continue;
+                };
+                let base = *selected.iter().find(|&&k| parts[k].off == voff).unwrap();
+                let first = first_part.pos;
+                let last = parts[*selected.last().unwrap()].pos;
+                let positions: SmallVec<[usize; 16]> = selected.iter().map(|&k| parts[k].pos).collect();
+                let mut flags = first_part.flags;
+                for &k in &selected[1..] {
+                    flags = flags.common(parts[k].flags);
+                }
+                // Nothing in between may see the range half-written, nor
+                // write it: pure instructions, and loads and stores of other
+                // bytes, can be passed (stores only when neither can trap).
+                let mut safe = true;
+                for (pos, &inst) in insts.iter().enumerate().take(last + 1).skip(first) {
+                    if positions.contains(&pos) {
+                        continue;
+                    }
+                    let d = f.inst(inst);
+                    if d.is_pure() {
+                        continue;
+                    }
+                    match *d {
+                        InstData::Load { ty, flags: lf, addr, offset } if !lf.contains(MemFlags::VOLATILE) => {
+                            let (lb, lo) = norm_addr(f, addr, offset);
+                            if disjoint_ranges(lb, lo, i64::from(ty.bytes()), AddrBase::Slot(p0.slot), voff, w) {
+                                continue;
+                            }
+                        }
+                        InstData::Store { flags: sf, value, addr, offset }
+                            if !sf.contains(MemFlags::VOLATILE) && sf.contains(MemFlags::NOTRAP) && flags.contains(MemFlags::NOTRAP) =>
+                        {
+                            let (sb, so) = norm_addr(f, addr, offset);
+                            if disjoint_ranges(sb, so, i64::from(f.value_type(value).bytes()), AddrBase::Slot(p0.slot), voff, w) {
+                                continue;
+                            }
+                        }
+                        _ => {}
+                    }
+                    safe = false;
+                    break;
+                }
+                if !safe || plans.iter().any(|p| !(last < p.first || first > p.last)) {
+                    continue;
+                }
+                for &k in &selected {
+                    used[k] = true;
+                }
+                plans.push(Joined { first, last, base, parts: selected, join, flags: flags.widened() });
+            }
+            if plans.is_empty() {
+                continue;
+            }
+            let mut remove = vec![false; insts.len()];
+            let mut emit_at: Vec<Option<usize>> = vec![None; insts.len()];
+            for (pi, p) in plans.iter().enumerate() {
+                for &k in &p.parts {
+                    remove[parts[k].pos] = true;
+                }
+                emit_at[p.last] = Some(pi);
+            }
+            let old = std::mem::take(&mut f.blocks[b.index()].insts);
+            let mut out = Vec::with_capacity(old.len());
+            for (pos, i) in old.into_iter().enumerate() {
+                if let Some(pi) = emit_at[pos] {
+                    let value = match plans[pi].join {
+                        Join::Quarters(q) => {
+                            let mut half = |out: &mut Vec<Inst>, lo: usize| -> Value {
+                                let (a, b) = (&parts[q[lo]], &parts[q[lo + 1]]);
+                                if a.bytes == 32 {
+                                    return a.value;
+                                }
+                                let (ci, cv) = make1(f, InstData::VConcat { args: [a.value, b.value] }, Type::V256);
+                                out.push(ci);
+                                cv
+                            };
+                            let lo = half(&mut out, 0);
+                            let hi = half(&mut out, 2);
+                            let (ci, cv) = make1(f, InstData::VConcat { args: [lo, hi] }, Type::V512);
+                            out.push(ci);
+                            cv
+                        }
+                        Join::Splat(arg, shape) => {
+                            let (ci, cv) = make1(f, InstData::Splat { shape, arg }, vt);
+                            out.push(ci);
+                            cv
+                        }
+                    };
+                    let base = &parts[plans[pi].base];
+                    let si = f.make_inst(InstData::Store { flags: plans[pi].flags, value, addr: base.addr, offset: base.inst_off }, &[]);
+                    out.push(si);
+                } else if !remove[pos] {
+                    out.push(i);
+                }
+            }
+            f.blocks[b.index()].insts = out;
+            changed = true;
+        }
     }
     changed
 }
@@ -3872,7 +4134,7 @@ block0(v: v256):
     fn v256_origin_invalidated_by_intervening_partial_store() {
         // An intervening `store.i64` overwriting `ss0+8` between `store.v256 v, ss0`
         // and `load.i64 ss0+8` must invalidate `ss0`'s `v256` provenance so
-        // `coalesce_v256_copies` never drops the partial overwrite.
+        // `coalesce_wide_copies` never drops the partial overwrite.
         let src = r#"
 func @partial_overwrite(v256, i64) -> v256 export {
   ss0 = slot 32 align 32
@@ -4001,5 +4263,166 @@ block0(v: v256, x: i64):
             assert!(has_memop(f), "copy of {len} bytes expanded:\n{f}");
             same_outcome(&before, &after, id);
         }
+    }
+
+    fn count_insts(f: &Function, pred: impl Fn(&InstData) -> bool) -> usize {
+        f.layout_insts().filter(|&(_, i)| pred(f.inst(i))).count()
+    }
+
+    fn splat_src(ret: &str, slot: u32, lanes: &[(&str, u32)], tail: &str) -> String {
+        let mut body = String::new();
+        for (value, off) in lanes {
+            body.push_str(&format!("  store notrap aligned {value}, p+{off}\n"));
+        }
+        format!(
+            "func @f(i64, i64) -> {ret} export {{\n  ss0 = slot {slot} align {slot}\nblock0(a: i64, b: i64):\n  m = ineg.i64 a\n  p = stack_addr ss0\n{body}{tail}}}\n"
+        )
+    }
+
+    /// One 8-byte value stored in every lane of a slot read back whole
+    /// (`u64x4::splat(x)` built as `[x; 4]`): a `splat`, and the slot goes.
+    #[test]
+    fn equal_lane_stores_of_a_vector_slot_become_a_splat() {
+        for (ret, bytes, shape) in [("v256", 32u32, VecShape::I64x4), ("v512", 64, VecShape::I64x8)] {
+            let lanes: Vec<_> = (0..bytes / 8).map(|k| ("m", 8 * k)).collect();
+            let load = format!("  v = load.{ret} notrap p\n  return v\n");
+            let (before, after, id) = scalarize(&splat_src(ret, bytes, &lanes, &load));
+            let f = after.body(id).unwrap();
+            assert_eq!(count_insts(f, |d| matches!(d, InstData::Splat { shape: s, .. } if *s == shape)), 1, "{f}");
+            assert_eq!(count_insts(f, |d| matches!(d, InstData::Load { .. } | InstData::Store { .. } | InstData::StackAddr { .. })), 0, "{f}");
+            same_outcome(&before, &after, id);
+        }
+    }
+
+    /// 4-byte lanes, and floats: the lane shape follows the stored type.
+    #[test]
+    fn equal_float_and_word_lane_stores_become_a_splat_of_their_shape() {
+        let src = r#"
+func @f(f32, i32) -> v256, v256 export {
+  ss0 = slot 32 align 32
+  ss1 = slot 32 align 32
+block0(x: f32, y: i32):
+  p = stack_addr ss0
+  q = stack_addr ss1
+  store notrap x, p
+  store notrap y, q
+  store notrap x, p+4
+  store notrap y, q+4
+  store notrap x, p+8
+  store notrap y, q+8
+  store notrap x, p+12
+  store notrap y, q+12
+  store notrap x, p+16
+  store notrap y, q+16
+  store notrap x, p+20
+  store notrap y, q+20
+  store notrap x, p+24
+  store notrap y, q+24
+  store notrap x, p+28
+  store notrap y, q+28
+  v = load.v256 notrap p
+  w = load.v256 notrap q
+  return v, w
+}
+"#;
+        let (before, after, id) = scalarize(src);
+        let f = after.body(id).unwrap();
+        for shape in [VecShape::F32x8, VecShape::I32x8] {
+            assert_eq!(count_insts(f, |d| matches!(d, InstData::Splat { shape: s, .. } if *s == shape)), 1, "{shape:?}:\n{f}");
+        }
+        assert_eq!(count_insts(f, |d| matches!(d, InstData::Load { .. } | InstData::Store { .. })), 0, "{f}");
+        for args in [[Val::f32(-1.5), Val::i32(7)], [Val::f32(f32::NAN), Val::i32(-1)]] {
+            assert_eq!(run_outcome(&before, id, &args, 1000).result, run_outcome(&after, id, &args, 1000).result);
+        }
+    }
+
+    /// No `splat` where the lanes differ, where something in between reads
+    /// the range half-written or calls out, or where a lane is written
+    /// again before the vector is read (that store stays after the splat).
+    #[test]
+    fn splat_needs_one_value_in_every_lane_and_nothing_in_between() {
+        let load = "  v = load.v256 notrap p\n  return v\n";
+        let quad = |l: [&'static str; 4]| [(l[0], 0), (l[1], 8), (l[2], 16), (l[3], 24)];
+        let cases = [
+            (splat_src("v256", 32, &quad(["m", "m", "b", "m"]), load), 0),
+            (
+                splat_src("v256", 32, &quad(["m", "m", "m", "m"])[..2], "  h = load.i64 notrap p+8\n  store notrap aligned h, p+16\n  store notrap aligned m, p+24\n  v = load.v256 notrap p\n  return v\n"),
+                0,
+            ),
+            (splat_src("v256", 32, &quad(["m", "m", "m", "m"]), "  store notrap aligned b, p+8\n  v = load.v256 notrap p\n  return v\n"), 1),
+        ];
+        for (src, splats) in cases {
+            let before = forge_ir::parse::parse_module(&src).unwrap();
+            forge_ir::verify::verify_module(&before).unwrap();
+            let mut after = before.clone();
+            let id = before.decls.func_by_name("f").unwrap();
+            let _ = sroa(after.bodies[id.index()].as_mut().unwrap());
+            forge_ir::verify::verify_module(&after).unwrap();
+            let f = after.body(id).unwrap();
+            assert_eq!(count_insts(f, |d| matches!(d, InstData::Splat { .. })), splats, "{f}");
+            same_outcome(&before, &after, id);
+        }
+        let call = r#"
+decl @g(i64) import
+func @f(i64, i64) -> v256 export {
+  ss0 = slot 32 align 32
+block0(a: i64, b: i64):
+  p = stack_addr ss0
+  store notrap aligned a, p
+  store notrap aligned a, p+8
+  call @g(b)
+  store notrap aligned a, p+16
+  store notrap aligned a, p+24
+  v = load.v256 notrap p
+  return v
+}
+"#;
+        let mut m = forge_ir::parse::parse_module(call).unwrap();
+        let id = m.decls.func_by_name("f").unwrap();
+        let _ = sroa(m.bodies[id.index()].as_mut().unwrap());
+        let f = m.body(id).unwrap();
+        assert_eq!(count_insts(f, |d| matches!(d, InstData::Splat { .. })), 0, "{f}");
+    }
+
+    /// `_mm512_castsi128_si512` stores its `__m128i` and zero quarters: one
+    /// `v512` store of the parts joined, and the slot goes.
+    #[test]
+    fn v512_written_in_vector_parts_is_one_store_of_their_concatenation() {
+        let src = r#"
+func @f(i64, i64) -> v512 export {
+  ss0 = slot 64 align 64
+block0(a: i64, b: i64):
+  x = splat.i64x2 a
+  y = splat.i64x4 b
+  z = vconst 0x0, 0x0
+  p = stack_addr ss0
+  store notrap x, p
+  store notrap z, p+16
+  store notrap y, p+32
+  v = load.v512 notrap p
+  return v
+}
+"#;
+        let (before, after, id) = scalarize(src);
+        let f = after.body(id).unwrap();
+        assert_eq!(count_insts(f, |d| matches!(d, InstData::VConcat { .. })), 2, "{f}");
+        assert_eq!(count_insts(f, |d| matches!(d, InstData::Load { .. } | InstData::Store { .. })), 0, "{f}");
+        same_outcome(&before, &after, id);
+    }
+
+    /// A 64-byte copy in 8-byte words between slots of a function with a
+    /// `v512` access (`ptr::read_unaligned::<__m512i>` compiled without
+    /// AVX512F) is one `v512` copy, and both slots are promoted.
+    #[test]
+    fn v512_copied_in_words_between_slots_is_promoted() {
+        let mut src = String::from("func @f(i64, i64) -> v512 export {\n  ss0 = slot 64 align 64\n  ss1 = slot 64 align 64\nblock0(a: i64, b: i64):\n  x = splat.i64x8 a\n  y = insertlane.i64x8 x, b, 5\n  p = stack_addr ss0\n  q = stack_addr ss1\n  store notrap y, p\n");
+        for k in 0..8 {
+            src.push_str(&format!("  w{k} = load.i64 notrap p+{}\n  store notrap w{k}, q+{}\n", 8 * k, 8 * k));
+        }
+        src.push_str("  v = load.v512 notrap q\n  return v\n}\n");
+        let (before, after, id) = scalarize(&src);
+        let f = after.body(id).unwrap();
+        assert_eq!(count_insts(f, |d| matches!(d, InstData::Load { .. } | InstData::Store { .. } | InstData::StackAddr { .. })), 0, "{f}");
+        same_outcome(&before, &after, id);
     }
 }

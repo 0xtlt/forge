@@ -1909,6 +1909,109 @@ block3:
     assert_has(&t, "symbol_addr @ext+4");
 }
 
+/// 256- and 512-bit loads of zero or all-ones read-only bytes fold to a
+/// `splat` of that 64-bit constant. Other bytes, bytes a relocation writes,
+/// and data the linker may replace stay loads.
+#[test]
+fn wide_vector_loads_of_uniform_rodata_fold_to_splats() {
+    let bytes = |b: &str, n: usize| b.repeat(n);
+    let src = format!(
+        r#"
+decl @ext() import
+data @zeros local rodata align 64 = "{z64}"
+data @ones hidden rodata align 32 = "{f32}"
+data @mixed local rodata align 32 = "{z31}\01"
+data @reloc local rodata align 32 = "{z32}" reloc 8 @ext
+data @shared export rodata align 32 = "{z32}"
+func @f(i64) -> i64 export {{
+block0(v0: i64):
+  v1 = symbol_addr @zeros
+  v2 = load.v256 notrap v1+32
+  v3 = load.v512 notrap v1
+  v4 = symbol_addr @ones
+  v5 = load.v256 notrap v4
+  v6 = symbol_addr @mixed
+  v7 = load.v256 notrap v6
+  v8 = symbol_addr @reloc
+  v9 = load.v256 notrap v8
+  v10 = symbol_addr @shared
+  v11 = load.v256 notrap v10
+  v12 = vhalf.lo v3
+  v13 = vhalf.hi v12
+  v14 = extractlane.i64x2 v13, 1
+  v20 = vhalf.hi v2
+  v21 = extractlane.i64x2 v20, 0
+  v22 = vhalf.hi v5
+  v23 = extractlane.i64x2 v22, 1
+  v24 = vhalf.hi v7
+  v25 = extractlane.i64x2 v24, 1
+  v26 = vhalf.lo v11
+  v27 = extractlane.i64x2 v26, 0
+  v28 = iadd v14, v21
+  v29 = iadd v28, v23
+  v30 = iadd v29, v25
+  v31 = iadd v30, v27
+  v32 = iadd v31, v0
+  return v32
+}}
+"#,
+        z64 = bytes("\\00", 64),
+        f32 = bytes("\\ff", 32),
+        z31 = bytes("\\00", 31),
+        z32 = bytes("\\00", 32),
+    );
+    let m = passes(&src, &["instcombine"]);
+    let t = text(&m, "f");
+    assert_eq!(count(&t, "load"), 3, "{t}");
+    assert_eq!(count(&t, "splat.i64x4"), 2, "{t}");
+    assert_eq!(count(&t, "splat.i64x8"), 1, "{t}");
+    for name in ["@mixed", "@reloc", "@shared"] {
+        assert_has(&t, name);
+    }
+    check_runs(&src, &m, &[("f", vec![Val::i64(5)])]);
+}
+
+/// The identities of a 256-bit operation with a `splat` constant hold as
+/// those with a 128-bit constant do: `x + 0`, `0 + x`, `x & !0`, `x * 1`
+/// and `x | !0` fold. A splat of other lanes folds only where its lane
+/// value is the operation's: `x * splat.i64x4 1` multiplies `i32x8` lanes by
+/// 1 and 0.
+#[test]
+fn wide_vector_identities_with_splat_constants() {
+    let src = r#"
+func @f(i64) -> i64 export {
+block0(v0: i64):
+  v1 = splat.i64x4 v0
+  v2 = iconst.i64 0
+  v3 = splat.i64x4 v2
+  v4 = viadd.i64x4 v1, v3
+  v5 = viadd.i64x4 v3, v4
+  v6 = iconst.i32 -1
+  v7 = splat.i32x8 v6
+  v8 = vband.i64x4 v5, v7
+  v9 = iconst.i64 1
+  v10 = splat.i64x4 v9
+  v11 = vimul.i64x4 v8, v10
+  v12 = vimul.i32x8 v11, v10
+  v13 = vbor.i64x4 v12, v7
+  v14 = vhalf.lo v12
+  v15 = extractlane.i64x2 v14, 0
+  v16 = vhalf.hi v13
+  v17 = extractlane.i64x2 v16, 1
+  v18 = iadd v15, v17
+  return v18
+}
+"#;
+    let m = passes(src, &["instcombine", "dce"]);
+    let t = text(&m, "f");
+    assert_not(&t, "viadd");
+    assert_not(&t, "vband");
+    assert_not(&t, "vbor");
+    assert_eq!(count(&t, "vimul"), 1, "{t}");
+    assert_has(&t, "vimul.i32x8 v1, v10");
+    check_runs(src, &m, &[("f", vec![Val::i64(0x1234_5678_9abc_def1)]), ("f", vec![Val::i64(-3)])]);
+}
+
 #[test]
 fn dse_keeps_store_read_by_overlapping_memmove() {
     // Regression (fuzz seed 609042): the memmove reads the stored bytes
@@ -12145,20 +12248,24 @@ block2:
 
 /// `&data[16..][..16]` after `data.len() >= 256`: the length left by the
 /// first slice is `len - 16`, and its check against 16 is decided by the
-/// range of `len`. A range that the subtraction wraps decides nothing.
+/// range of `len`. A range that the subtraction wraps decides nothing. The
+/// constant may be either operand of the `iadd`: a loop's length is a
+/// block parameter numbered after it, and stays second.
 #[test]
 fn cse_carries_a_range_through_an_added_constant() {
     use forge_interp::Val;
-    let src = |least: u64, cc: &str, bound: u64| {
+    let src = |least: u64, cc: &str, bound: u64, sum: &str| {
         format!(
             "func @f(i64, i64) -> i64 export {{
-block0(v0: i64, v1: i64):
+block0(v10: i64, v1: i64):
+  v4 = iconst.i64 -16
+  jump block4(v10)
+block4(v0: i64):
   v2 = iconst.i64 {least}
   v3 = icmp uge v0, v2
   brif v3, block1, block3
 block1:
-  v4 = iconst.i64 -16
-  v5 = iadd v0, v4
+  v5 = iadd {sum}
   v6 = iconst.i64 {bound}
   v7 = icmp {cc} v5, v6
   brif v7, block2, block3
@@ -12177,22 +12284,26 @@ block3:
         check_runs(src, m, &runs);
     };
     // Decided: `len >= 256` leaves `len - 16` in `[240, MAX - 16]`.
-    for (cc, bound, taken) in [("ult", 16, false), ("uge", 16, true), ("ult", 240, false), ("uge", 240, true), ("ule", u64::MAX - 16, true), ("eq", 3, false)] {
-        let src = src(256, cc, bound);
-        let m = passes(&src, &["cse", "cfg_simplify", "dce"]);
-        let t = text(&m, "f");
-        assert_eq!(count(&t, "icmp"), 1, "{cc} {bound}:\n{t}");
-        assert_eq!(has(&t, "iadd v1, "), taken, "{cc} {bound}:\n{t}");
-        runs(&m, &src);
+    for sum in ["v0, v4", "v4, v0"] {
+        for (cc, bound, taken) in [("ult", 16, false), ("uge", 16, true), ("ult", 240, false), ("uge", 240, true), ("ule", u64::MAX - 16, true), ("eq", 3, false)] {
+            let src = src(256, cc, bound, sum);
+            let m = passes(&src, &["cse", "cfg_simplify", "dce"]);
+            let t = text(&m, "f");
+            assert_eq!(count(&t, "icmp"), 1, "{cc} {bound} ({sum}):\n{t}");
+            assert_eq!(has(&t, "iadd v1, "), taken, "{cc} {bound} ({sum}):\n{t}");
+            runs(&m, &src);
+        }
     }
     // Not decided: the range reaches either side of the bound, or `len`
     // below 16 wraps `len - 16` around to the top.
-    for (least, cc, bound) in [(256, "ult", 241), (256, "uge", 241), (256, "ugt", u64::MAX - 17), (8, "ult", 16), (8, "uge", 16), (0, "ult", 16), (16, "ult", 1), (16, "eq", 0)] {
-        let src = src(least, cc, bound);
-        let m = passes(&src, &["cse", "cfg_simplify", "dce"]);
-        let t = text(&m, "f");
-        assert_eq!(count(&t, "icmp"), 2, "{least} {cc} {bound}:\n{t}");
-        runs(&m, &src);
+    for sum in ["v0, v4", "v4, v0"] {
+        for (least, cc, bound) in [(256, "ult", 241), (256, "uge", 241), (256, "ugt", u64::MAX - 17), (8, "ult", 16), (8, "uge", 16), (0, "ult", 16), (16, "ult", 1), (16, "eq", 0)] {
+            let src = src(least, cc, bound, sum);
+            let m = passes(&src, &["cse", "cfg_simplify", "dce"]);
+            let t = text(&m, "f");
+            assert_eq!(count(&t, "icmp"), 2, "{least} {cc} {bound} ({sum}):\n{t}");
+            runs(&m, &src);
+        }
     }
 }
 

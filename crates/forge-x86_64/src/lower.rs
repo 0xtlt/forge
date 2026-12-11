@@ -104,6 +104,8 @@ pub struct LowerCtx {
     pub has_v512_call_ret: bool,
     /// The words of each `MInst::VConst512`.
     pub consts512: Vec<[u64; 8]>,
+    /// The words of each `MInst::VexAluPool256` literal.
+    pub consts256: Vec<[u64; 4]>,
     /// ELF thread-local options (`None` on other formats).
     pub tls: Option<forge_codegen::TlsOptions>,
     // per value
@@ -439,6 +441,7 @@ impl<'a> Lower<'a> {
         c.has_v256_call_ret = false;
         c.has_v512_call_ret = false;
         c.consts512.clear();
+        c.consts256.clear();
         c.tail_call = None;
         c.invoke_call = None;
         c.sret = None;
@@ -497,13 +500,24 @@ impl<'a> Lower<'a> {
         }
         c.num_mblock_ids = c.order.len() as u32;
 
-        // Uses, colors, aliases, edges.
+        // Uses, colors, aliases, edges. A color is the run of instructions
+        // between two writes to memory: a load may be read later in its own.
+        // A pure intrinsic (`vpclmulqdq`, `vpmadd52luq`, ...) is a call
+        // that reads and writes registers only.
+        let decls = self.decls;
+        let pure_call = |d: &InstData| match *d {
+            InstData::Call { callee, .. } => decls
+                .funcs
+                .get(callee.index())
+                .is_some_and(|decl| decl.linkage == Linkage::Import && crate::is_pure_x86_intrinsic(&decl.name)),
+            _ => false,
+        };
         for &b in &c.order {
             let mut color = 0u32;
             for &inst in f.block_insts(b) {
                 c.inst_block[inst.index()] = b.0;
                 let d = f.inst(inst);
-                if d.writes_memory() || matches!(d, InstData::Trap { .. }) {
+                if (d.writes_memory() && !pure_call(d)) || matches!(d, InstData::Trap { .. }) {
                     color += 1;
                 }
                 c.inst_color[inst.index()] = color;
@@ -721,8 +735,15 @@ impl<'a> Lower<'a> {
             }
             for &inst in f.block_insts(b) {
                 // Only constants that cost a register anyway: floats and
-                // vectors (integer constants fold into immediates).
-                if matches!(f.inst(inst), InstData::Fconst { .. } | InstData::Vconst { .. }) {
+                // vectors (integer constants fold into immediates), such as
+                // a `splat` of an integer constant, the vector constant of
+                // 256 and 512 bits (lowered without its argument).
+                let constant = match *f.inst(inst) {
+                    InstData::Fconst { .. } | InstData::Vconst { .. } => true,
+                    InstData::Splat { shape, arg } => shape.lane_ty().is_int() && self.iconst(arg).is_some(),
+                    _ => false,
+                };
+                if constant {
                     self.c.hoist_to[inst.index()] = pre.0;
                     self.c.hoisted[pre.index()].push(inst);
                 }
@@ -1054,6 +1075,38 @@ impl<'a> Lower<'a> {
             Some(InstData::Iconst { .. }) | Some(InstData::Unary { op: UnaryOp::Trunc, .. }) => self.iconst(v).is_some(),
             Some(InstData::Fconst { .. }) => true,
             _ => false,
+        }
+    }
+
+    /// `v` in a register that the instruction reading it overwrites (the
+    /// accumulator of `vpmadd52*`, the first input of `vpternlog`). A zero
+    /// vector is materialized afresh, a zeroing idiom the CPU completes at
+    /// register renaming: from one register shared by its uses it would be
+    /// copied at each of them, and that register held across all of them.
+    fn overwritten_reg(&mut self, v: Value) -> Reg {
+        let v = self.f.resolve(v);
+        let Some(ty) = self.zero_vector(v) else { return self.reg(v) };
+        self.consume(v);
+        let r = self.new_vec();
+        match ty {
+            Type::V128 => self.emit(MInst::VConst { rd: r, bits: [0; 2] }),
+            Type::V256 => self.emit(MInst::VConst256 { rd: r, bits: [0; 4] }),
+            _ => self.const512_into(r, [0; 8]),
+        }
+        r
+    }
+
+    /// The type of `v` if it is an all-zero vector constant.
+    fn zero_vector(&self, v: Value) -> Option<Type> {
+        match *self.f.value_inst_data(self.f.resolve(v))? {
+            InstData::Vconst { bits: [0, 0] } => Some(Type::V128),
+            InstData::Splat { shape, arg } if self.iconst(arg) == Some(0) => Some(shape.vec_type()),
+            InstData::VConcat { args: [lo, hi] } => match (self.zero_vector(lo)?, self.zero_vector(hi)?) {
+                (Type::V128, Type::V128) => Some(Type::V256),
+                (Type::V256, Type::V256) => Some(Type::V512),
+                _ => None,
+            },
+            _ => None,
         }
     }
 

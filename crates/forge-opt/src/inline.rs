@@ -752,8 +752,9 @@ struct Done {
     /// feature-unlocking caller can coalesce and promote `V256` slots intact.
     deferred_wide_slots: bool,
     /// Whether the body is an acyclic `#[target_feature]` leaf wrapper (calling
-    /// at most in-place backend intrinsics) that touches `V256` types/ops,
-    /// backend intrinsics, 32-byte `sret` constructors, or 32-byte copies.
+    /// at most in-place backend intrinsics, plus panics from cold blocks) that
+    /// touches `V256`/`V512` types/ops, backend intrinsics, 32- or 64-byte
+    /// `sret` constructors, or 32- or 64-byte copies.
     is_simd_leaf: bool,
     /// Passes clean at the end of `pipeline_early` (bitmask over `PASSES`).
     early_clean: u64,
@@ -790,18 +791,39 @@ fn calls_only_backend_intrinsics(b: &Function, decls: &ModuleDecls) -> bool {
     })
 }
 
+/// [`calls_only_backend_intrinsics`], where a cold block may also call a
+/// cold or `noreturn` function (the panic of a bounds check, such as
+/// `a[..64]` in a `_mm512_loadu_si512` getter): that call is not on the path
+/// that returns the vector.
+fn calls_only_backend_intrinsics_or_panics(b: &Function, decls: &ModuleDecls) -> bool {
+    b.layout.iter().all(|&blk| {
+        let cold = b.blocks[blk.index()].cold;
+        b.block_insts(blk).iter().all(|&i| match *b.inst(i) {
+            InstData::Call { callee, .. } => {
+                let d = decls.func(callee);
+                crate::util::is_backend_intrinsic(d) || (cold && (d.noreturn || d.cold))
+            }
+            InstData::CallIndirect { .. } => false,
+            _ => true,
+        })
+    })
+}
+
 /// Whether `b` touches `Type::V256` or `Type::V512` values/ops, calls in-place backend
-/// intrinsics, is a 32-byte `sret` vector constructor (such as
-/// `_mm256_setr_ps` / `_mm256_setr_epi8`), is a 32-byte `byref` pure store/copy
-/// wrapper (such as `_mm256_storeu_si256` lowered to 4x `load.i64`/`store.i64`
-/// under default SysV ABI), or performs a fixed 32-byte `MemOp::Copy`/`Move`.
+/// intrinsics, is a 32- or 64-byte `sret` vector constructor (such as
+/// `_mm256_setr_ps` / `_mm256_setr_epi8`, or a `_mm512_loadu_si512` getter,
+/// whose `ptr::read_unaligned::<__m512i>` copies 8x `i64` into the `sret`),
+/// is a 32- or 64-byte `byref` pure store/copy wrapper (such as
+/// `_mm256_storeu_si256` lowered to 4x `load.i64`/`store.i64` under default
+/// SysV ABI), or performs a fixed 32- or 64-byte `MemOp::Copy`/`Move`.
 fn has_simd_or_intrinsic(b: &Function, decls: &ModuleDecls) -> bool {
     let wide = |ty: Type| matches!(ty, Type::V256 | Type::V512);
+    let vector_bytes = |n: u32| matches!(n, 32 | 64);
     if b.sig.params.iter().any(|p| wide(p.ty)) || b.sig.returns.iter().any(|r| wide(r.ty)) {
         return true;
     }
     if b.sig.params.first().is_some_and(|p| p.purpose == ArgPurpose::StructReturn)
-        && b.deref_args.contains(&(0, 32))
+        && b.deref_args.iter().any(|&(idx, n)| idx == 0 && vector_bytes(n))
         && b.sig.params[1..].iter().all(|p| p.ty.is_int() || p.ty.is_float())
     {
         return true;
@@ -811,7 +833,7 @@ fn has_simd_or_intrinsic(b: &Function, decls: &ModuleDecls) -> bool {
             .params
             .iter()
             .enumerate()
-            .any(|(idx, p)| p.purpose == ArgPurpose::ByRef && b.deref_args.contains(&(idx as u32, 32)))
+            .any(|(idx, p)| p.purpose == ArgPurpose::ByRef && b.deref_args.iter().any(|&(i, n)| i == idx as u32 && vector_bytes(n)))
         && b.layout_insts().all(|(_, i)| {
             matches!(
                 *b.inst(i),
@@ -835,7 +857,7 @@ fn has_simd_or_intrinsic(b: &Function, decls: &ModuleDecls) -> bool {
             InstData::Load { ty, .. } => wide(ty),
             InstData::Store { value, .. } => wide(b.value_type(value)),
             InstData::MemOp { kind: MemOpKind::Copy | MemOpKind::Move, args: [_, _, len] } => {
-                crate::util::iconst_of(b, len).is_some_and(|(_, k)| k == 32)
+                crate::util::iconst_of(b, len).is_some_and(|(_, k)| k == 32 || k == 64)
             }
             InstData::Call { callee, .. } => crate::util::is_backend_intrinsic(decls.func(callee)),
             _ => false,
@@ -1742,7 +1764,7 @@ pub fn optimize_module_staged(m: &mut Module, level: OptLevel, after_inline: Opt
             };
         let is_simd_leaf = fid_decl.target_features.is_some()
             && !has_loop
-            && calls_only_backend_intrinsics(&body, decls)
+            && calls_only_backend_intrinsics_or_panics(&body, decls)
             && has_simd_or_intrinsic(&body, decls);
         let deferred_wide_slots = pre_blocked || has_feature_blocked_calls;
         let _ = done[fid.index()].set(Done {

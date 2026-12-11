@@ -4,9 +4,11 @@
 //! order (rax, rcx, rdx, rbx, rsp, rbp, rsi, rdi, r8-r15), `16..=31` are
 //! xmm0-xmm15.
 //!
-//! `32..=47` are reserved for xmm16-xmm31 (`EVEX` only) and `48..=55` for the
-//! opmask registers k0-k7. The allocator never sees them ([`is_ra_preg`]):
-//! only the `EVEX` encoder and its tests name them.
+//! `32..=47` are xmm16-xmm31 (`EVEX` only) and `48..=55` the opmask
+//! registers k0-k7. Neither is an [`is_ra_preg`]: no instruction names one
+//! before register allocation. The allocator gives xmm16-xmm31 to the
+//! vector values of AVX-512VL functions that only `EVEX`-capable
+//! instructions touch (see [`crate::upper`]); [`hw`] refuses them.
 
 use forge_codegen::{PReg, PRegSet, Reg, RegEnv};
 
@@ -56,13 +58,22 @@ pub const fn k(n: u8) -> PReg {
 pub fn is_xmm(p: PReg) -> bool {
     p.0 >= 16 && p.0 < 48
 }
+/// One of xmm16-xmm31, which only `EVEX` can name.
+#[inline]
+pub fn is_upper(p: PReg) -> bool {
+    p.0 >= 32 && p.0 < 48
+}
 #[inline]
 pub fn is_k(p: PReg) -> bool {
     p.0 >= 48 && p.0 < 56
 }
-/// Hardware register number (0-15) of an allocator-visible register.
+/// Hardware register number (0-15) of a GPR or of xmm0-xmm15, for the
+/// legacy and `VEX` encoders. Panics on xmm16-xmm31 and the opmask
+/// registers, which those encodings cannot name (four bits would name
+/// xmm0-xmm15 instead): use [`hw5`] for `EVEX`.
 #[inline]
 pub const fn hw(p: PReg) -> u8 {
+    assert!(p.0 < 32, "xmm16-xmm31 and opmask registers have no legacy or VEX encoding");
     p.0 & 15
 }
 /// Full hardware register number: 0-15 for a GPR, 0-31 for a SIMD register,
@@ -94,6 +105,10 @@ pub(crate) fn call_clobbers(win64: bool) -> PRegSet {
     }
     for i in 0..if win64 { 6 } else { 16 } {
         s.insert(xmm(i));
+    }
+    // Both conventions preserve none of xmm16-xmm31.
+    for i in 16..32 {
+        s.insert(simd(i));
     }
     s
 }
@@ -171,11 +186,10 @@ pub fn win64_avx_reg_env() -> RegEnv {
 }
 
 /// Register environment for System V functions using 512-bit `zmm` vectors:
-/// [`avx_reg_env`] with 64-byte (8-unit) vector spill slots. The allocator
-/// still sees `xmm0..xmm14` only (`zmm16..zmm31` need operand constraints
-/// it does not have, `xmm15` is the scratch register). A `win64cc` callee
-/// keeps only the low 128 bits of `xmm6..xmm15`, so a `v512` live across
-/// such a call spills.
+/// [`avx_reg_env`] with 64-byte (8-unit) vector spill slots (`xmm15` is the
+/// scratch register; [`with_upper`] adds `xmm16..xmm31`). A `win64cc`
+/// callee keeps only the low 128 bits of `xmm6..xmm15`, so a `v512` live
+/// across such a call spills.
 pub fn avx512_reg_env() -> RegEnv {
     let mut env = avx_reg_env();
     env.vector_units = 8;
@@ -189,6 +203,16 @@ pub fn avx512_reg_env() -> RegEnv {
 pub fn win64_avx512_reg_env() -> RegEnv {
     let mut env = win64_avx_reg_env();
     env.vector_units = 8;
+    env
+}
+
+/// `env` with `xmm16..xmm31` after its other vector registers, for a
+/// function that allocates them (see [`crate::upper`]): every call
+/// clobbers them, and only the values [`forge_codegen::RaFunc::upper_ok`]
+/// marks may take one.
+pub fn with_upper(env: &RegEnv) -> RegEnv {
+    let mut env = env.clone();
+    env.allocatable[1].extend((16..32).map(simd));
     env
 }
 
