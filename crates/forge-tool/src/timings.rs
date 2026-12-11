@@ -767,7 +767,7 @@ fn parse_opts(args: &[String]) -> Result<Opts, String> {
             "--release" | "-r" => o.release = true,
             "--html" => o.html = Some(value("--html")?),
             "--json" => o.json = true,
-            "--top" | "-n" => o.top = value("--top")?.parse().map_err(|_| "--top needs a number".to_string())?,
+            "--top" | "-n" => o.top = value(key)?.parse().map_err(|_| format!("{key} needs a number"))?,
             "--from-log" => o.from_log = Some(value("--from-log")?),
             "--save-log" => o.save_log = Some(value("--save-log")?),
             _ if o.toolchain.is_none() && o.cargo.is_empty() && a.len() > 1 && a.starts_with('+') => o.toolchain = Some(a.clone()),
@@ -1013,6 +1013,12 @@ mod tests {
         assert_eq!((o.html.as_deref(), o.top), (Some("t.html"), 5));
         assert_eq!(o.cargo, a("-p foo --features x"));
         assert!(parse_opts(&a("--top")).is_err());
+        assert_eq!(parse_opts(&a("-n 3")).unwrap().top, 3);
+        assert_eq!(parse_opts(&a("--top x")), Err("--top needs a number".into()));
+        assert_eq!(parse_opts(&a("--top=x")), Err("--top needs a number".into()));
+        assert_eq!(parse_opts(&a("-n x")), Err("-n needs a number".into()));
+        assert_eq!(parse_opts(&a("--top")), Err("--top needs a value".into()));
+        assert_eq!(parse_opts(&a("-n")), Err("-n needs a value".into()));
     }
 
     /// A flag takes no value: an attached one is a usage error, not ignored.
