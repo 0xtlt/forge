@@ -1570,12 +1570,12 @@ impl<'a> Lower<'a> {
             return false;
         }
         // The partner is computed here, at this multiply: nothing in between may
-        // read it.
+        // read it, fused instructions included. When this multiply is sunk into
+        // a jump (`cur_pos` is the jump), the jump arguments sunk ahead of it are
+        // fused and emitted before it.
         let mut read = false;
         for &mid in &preceding[at + 1..] {
-            if !self.c.fused[mid.index()] {
-                f.for_each_arg(mid, |v| read |= f.resolve(v) == pr);
-            }
+            f.for_each_arg(mid, |v| read |= f.resolve(v) == pr);
         }
         if read {
             return false;
@@ -3640,6 +3640,78 @@ block1(v8: i32, v9: i32):
         ] {
             let c = lower_defs_first(ir);
             assert_eq!(c.insts.iter().filter(|i| matches!(i, MInst::Cmov { .. })).count(), 1, "{:?}", c.insts);
+        }
+    }
+
+    /// Two-operand `imul` instructions (the low word computed on its own).
+    fn imul_count(c: &super::super::LowerCtx) -> usize {
+        c.insts.iter().filter(|i| matches!(i, MInst::Alu { op: AluOp::Imul, .. })).count()
+    }
+
+    /// Both words of a product passed to a jump: the low word is sunk to
+    /// the jump, and one `mul` there defines the high word too. The
+    /// sibling sunk ahead of it does not read the high word.
+    #[test]
+    fn both_words_of_a_product_sunk_into_a_jump_share_one_mul() {
+        for ir in [
+            r#"
+func @f(i64, i64) -> i64 export {
+block0(v0: i64, v1: i64):
+  v2 = umulhi v0, v1
+  v3 = imul v0, v1
+  jump block1(v3, v2)
+block1(v4: i64, v5: i64):
+  v6 = bxor v4, v5
+  return v6
+}
+"#,
+            r#"
+func @f(i64, i64) -> i64 export {
+block0(v0: i64, v1: i64):
+  v2 = umulhi v0, v1
+  v3 = iconst.i64 1
+  v4 = iadd v0, v3
+  v5 = imul v0, v1
+  jump block1(v4, v5, v2)
+block1(v6: i64, v7: i64, v8: i64):
+  v9 = bxor v6, v7
+  v10 = bxor v9, v8
+  return v10
+}
+"#,
+        ] {
+            let c = lower_defs_first(ir);
+            assert_eq!(c.insts.iter().filter(|i| matches!(i, MInst::Mul1 { .. })).count(), 1, "{:?}", c.insts);
+            assert_eq!(imul_count(&c), 0, "{:?}", c.insts);
+        }
+    }
+
+    /// One word of a product read by a jump argument sunk ahead of the
+    /// other word: the `mul` computing both words at the other word would
+    /// define the first after that read ("vreg used before its
+    /// definition"). Each word is computed on its own, high word first or
+    /// low word first.
+    #[test]
+    fn a_product_word_read_by_an_earlier_sunk_jump_arg_is_defined_first() {
+        for (first, second) in [("umulhi", "imul"), ("imul", "umulhi"), ("smulhi", "imul"), ("imul", "smulhi")] {
+            let ir = format!(
+                r#"
+func @f(i64, i64) -> i64 export {{
+block0(v0: i64, v1: i64):
+  v2 = {first} v0, v1
+  v3 = iconst.i64 1
+  v4 = iadd v2, v3
+  v5 = {second} v0, v1
+  jump block1(v4, v5)
+block1(v6: i64, v7: i64):
+  v8 = bxor v6, v7
+  return v8
+}}
+"#
+            );
+            let c = lower_defs_first(&ir);
+            assert_eq!(c.insts.iter().filter(|i| matches!(i, MInst::Mul1 { .. })).count(), 1, "{first}/{second}: {:?}", c.insts);
+            assert_eq!(imul_count(&c), 1, "{first}/{second}: {:?}", c.insts);
         }
     }
 
