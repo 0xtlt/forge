@@ -5998,7 +5998,7 @@ pub fn store_cmd(args: &[String]) -> i32 {
 
         }
         Some(other) => {
-            eprintln!("forge store: unknown command `{other}` (status, gc, verify, path, config, s3)");
+            eprintln!("forge store: unknown command `{other}` (status, gc, verify, explain, path, config, s3)");
             return 2;
         }
     }
@@ -6108,7 +6108,9 @@ pub fn setup_cmd(args: &[String]) -> i32 {
     let mut it = args.iter();
     while let Some(arg) = it.next() {
         if arg == "--backend" {
-            let Some(path) = it.next() else {
+            // A following option is not a value: `--backend --help` names no
+            // plugin path, as with cargo's own options.
+            let Some(path) = it.next().filter(|v| !v.starts_with('-') || v.as_str() == "-") else {
                 eprintln!("usage: forge setup [--backend PATH/{PLUGIN}]");
                 return 2;
             };
@@ -6356,6 +6358,10 @@ mod tests {
             assert_eq!(setup_cmd(&[help.to_string()]), 0, "{help}");
         }
         assert_eq!(setup_cmd(&["--bogus".to_string()]), 2);
+        // A following option is not --backend's value (cargo refuses it too).
+        for args in [["--backend", "--help"], ["--backend", "-h"], ["--backend", "--force"]] {
+            assert_eq!(setup_cmd(&args.map(str::to_string)), 2, "{args:?}");
+        }
     }
 
     /// A Rust-only build has no C/C++ object cache: once the store's

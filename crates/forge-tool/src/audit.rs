@@ -1049,6 +1049,10 @@ fn parse_opts(args: &[String]) -> Result<Opts, String> {
             Some((f, v)) if f.starts_with("--") => (f, Some(v.to_string())),
             _ => (a.as_str(), None),
         };
+        // A flag takes no value: `--json=false` must not turn it on.
+        if inline.is_some() && matches!(flag, "--no-fetch" | "-n" | "--deny-warnings" | "-D" | "--licenses" | "--json" | "-h" | "--help") {
+            return Err(format!("{flag} does not take a value"));
+        }
         let mut value = || inline.clone().or_else(|| it.next().cloned()).ok_or_else(|| format!("{flag} needs a value"));
         match flag {
             "--lockfile" | "-f" => o.lockfile = Some(value()?.into()),
@@ -1833,5 +1837,20 @@ license = \"GPL-3.0-only\"
         assert!(metas.contains_key(&package_key(&lock.packages[1])));
         assert!(!metas.contains_key(&package_key(&lock.packages[2])));
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn boolean_options_reject_attached_values() {
+        let a = |s: &str| s.split_whitespace().map(String::from).collect::<Vec<_>>();
+        for option in ["--no-fetch=false", "--deny-warnings=false", "--licenses=false", "--json=false", "--json=1", "--help=false"] {
+            assert!(parse_opts(&a(option)).is_err(), "{option}");
+        }
+        // Options that take a value still accept one after `=`.
+        let o = parse_opts(&a("--lockfile=Cargo.lock --db=db --ignore=RUSTSEC-2020-0001 --sbom=spdx --sbom-out=sbom.json")).unwrap();
+        assert_eq!(o.lockfile.as_deref(), Some(Path::new("Cargo.lock")));
+        assert_eq!(o.db.as_deref(), Some(Path::new("db")));
+        assert_eq!(o.ignore, ["RUSTSEC-2020-0001"]);
+        assert!(matches!(o.sbom, Some(SbomFormat::Spdx)));
+        assert_eq!(o.sbom_out.as_deref(), Some(Path::new("sbom.json")));
     }
 }
