@@ -32,6 +32,20 @@ impl<'a> Lower<'a> {
                     self.consume(lo);
                     self.consume(hi);
                     self.emit(MInst::VConst256 { rd, bits });
+                } else if let Some((a, a_hi, b, b_hi)) = self.halves_of_wide(lo, hi) {
+                    // `vconcat(vhalf.hi a, vhalf.? b)`: one `vperm2i128`
+                    // picks both halves, where extracting a high half takes
+                    // a `vextracti128` of its own. It reads `a` and `b`
+                    // itself: a half it leaves unused releases its own use.
+                    self.c.uses[a.index()] += 1;
+                    self.c.uses[b.index()] += 1;
+                    self.consume(lo);
+                    self.consume(hi);
+                    let rn = self.reg(a);
+                    let rm = self.reg(b);
+                    let op = if self.c.avx2 { sse::VPERM2I128 } else { sse::PERM2F128 };
+                    let imm = u8::from(a_hi) | ((2 + u8::from(b_hi)) << 4);
+                    self.emit(MInst::VexAluImm256 { op, rd, rn, rm, imm });
                 } else {
                     let lo = self.reg(lo);
                     let hi = self.reg(hi);
@@ -1008,6 +1022,17 @@ impl<'a> Lower<'a> {
         self.emit(MInst::VAlu { op: sse::PAND, comm: true, rd: t1, rn: a, rm: m });
         self.emit(MInst::VAlu { op: sse::PANDN, comm: false, rd: t2, rn: m, rm: b });
         self.emit(MInst::VAlu { op: sse::POR, comm: true, rd, rn: t1, rm: t2 });
+    }
+
+    /// `lo` and `hi` as halves of 256-bit values, `(a, a_hi, b, b_hi)`,
+    /// when at least one is a high half.
+    fn halves_of_wide(&self, lo: Value, hi: Value) -> Option<(Value, bool, Value, bool)> {
+        let half = |v: Value| match self.f.value_inst_data(self.f.resolve(v)) {
+            Some(&InstData::VHalf { hi, arg }) if self.f.value_type(arg) == Type::V256 => Some((self.f.resolve(arg), hi)),
+            _ => None,
+        };
+        let ((a, a_hi), (b, b_hi)) = (half(lo)?, half(hi)?);
+        (a_hi || b_hi).then_some((a, a_hi, b, b_hi))
     }
 
     fn vconst(&mut self, bits: [u64; 2]) -> Reg {

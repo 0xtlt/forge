@@ -7322,6 +7322,193 @@ block3:
 }
 
 #[test]
+fn loop_entered_behind_a_copy_of_its_test_rotates() {
+    use forge_interp::Val;
+    // if a < b { while a < b { s += a; a += 1 } }; return s, with the
+    // guard comparing what the header compares (`@f`), or not quite: `ule`
+    // (`@g`), the operands swapped (`@h`).
+    let f = r#"
+func @f(i64, i64) -> i64 export {
+block0(v0: i64, v1: i64):
+  v2 = iconst.i64 0
+  v3 = icmp ult v0, v1
+  brif v3, block5, block4(v2)
+block5:
+  jump block1(v0, v2)
+block1(v4: i64, v5: i64):
+  v6 = icmp ult v4, v1
+  brif v6, block2, block4(v5)
+block2:
+  v7 = iadd v5, v4
+  v8 = iconst.i64 1
+  v9 = iadd v4, v8
+  jump block1(v9, v7)
+block4(v10: i64):
+  return v10
+}
+"#;
+    let src = format!("{f}{}{}", f.replace("@f", "@g").replace("v3 = icmp ult", "v3 = icmp ule"), f.replace("@f", "@h").replace("v3 = icmp ult v0, v1", "v3 = icmp ugt v1, v0"));
+    let m = passes(&src, &["rotate"]);
+    let t = text(&m, "f");
+    assert!(t.contains("(v4: i64, v5: i64):\n  jump block"), "{t}");
+    assert_eq!(count(&t, "icmp ult v9, v1"), 1, "{t}");
+    for g in ["g", "h"] {
+        let g = text(&m, g);
+        assert!(g.contains("(v4: i64, v5: i64):\n  v6 = icmp ult v4, v1"), "{g}");
+    }
+    let runs: Vec<(&str, Vec<Val>)> = [(0u64, 0u64), (0, 5), (3, 10), (10, 3), (7, 7)]
+        .iter()
+        .flat_map(|&(a, b)| ["f", "g", "h"].map(|n| (n, vec![Val::u64(a), Val::u64(b)])))
+        .collect();
+    check_runs(&src, &m, &runs);
+    opt(&src, OptLevel::O3, &runs);
+}
+
+#[test]
+fn loop_carried_steps_are_summed_before_the_loop() {
+    use forge_interp::Val;
+    // acc = (acc + k) + 7 a trip (`@f`), or the same on four i32 lanes
+    // (`@g`): one addition a trip waits for the one before, of `k + 7`
+    // summed in front of the loop. `@h` also returns `acc + k`, which stays.
+    let src = r#"
+func @f(i64, i64) -> i64 export {
+block0(v0: i64, v1: i64):
+  v2 = iconst.i64 0
+  jump block1(v2, v2)
+block1(v3: i64, v4: i64):
+  v5 = iadd v4, v1
+  v6 = iconst.i64 7
+  v7 = iadd v5, v6
+  v8 = iconst.i64 1
+  v9 = iadd v3, v8
+  v10 = icmp ult v9, v0
+  brif v10, block1(v9, v7), block2(v7)
+block2(v11: i64):
+  return v11
+}
+func @g(i64, i64) -> i32 export {
+block0(v0: i64, v1: i64):
+  v2 = iconst.i64 0
+  v20 = trunc.i32 v1
+  v21 = splat.i32x4 v20
+  v22 = vconst 0, 0
+  jump block1(v2, v22)
+block1(v3: i64, v4: v128):
+  v5 = viadd.i32x4 v4, v21
+  v7 = viadd.i32x4 v21, v5
+  v8 = iconst.i64 1
+  v9 = iadd v3, v8
+  v10 = icmp ult v9, v0
+  brif v10, block1(v9, v7), block2(v7)
+block2(v11: v128):
+  v12 = vreduce_iadd.i32x4 v11
+  return v12
+}
+func @h(i64, i64) -> i64 export {
+block0(v0: i64, v1: i64):
+  v2 = iconst.i64 0
+  jump block1(v2, v2)
+block1(v3: i64, v4: i64):
+  v5 = iadd v4, v1
+  v6 = iconst.i64 7
+  v7 = iadd v5, v6
+  v8 = iconst.i64 1
+  v9 = iadd v3, v8
+  v10 = icmp ult v9, v0
+  brif v10, block1(v9, v7), block2(v5)
+block2(v11: i64):
+  return v11
+}
+"#;
+    let m = passes(src, &["reassoc"]);
+    let entry = |t: &str| t[..t.find("block1(").unwrap()].to_string();
+    let t = text(&m, "f");
+    assert_eq!(count(&t, "iadd v4, v1\n"), 0, "{t}");
+    assert_eq!(count(&t, "= iadd v4, "), 1, "{t}");
+    assert!(entry(&t).contains("iadd v1, "), "{t}");
+    let g = text(&m, "g");
+    assert_eq!(count(&g, "viadd.i32x4"), 2, "{g}");
+    assert_eq!(count(&entry(&g), "viadd.i32x4"), 1, "{g}");
+    let h = text(&m, "h");
+    assert_eq!(count(&h, "iadd v4, v1\n"), 1, "{h}");
+    assert_eq!(count(&h, "= iadd v4, "), 2, "{h}");
+    let runs: Vec<(&str, Vec<Val>)> = [(0u64, 3u64), (1, 5), (9, u64::MAX - 2), (100, 1 << 40)]
+        .iter()
+        .flat_map(|&(n, k)| ["f", "g", "h"].map(|name| (name, vec![Val::u64(n), Val::u64(k)])))
+        .collect();
+    check_runs(src, &m, &runs);
+    opt(src, OptLevel::O3, &runs);
+    // On x86-64 without AVX, lanes are summed only when the addition in
+    // between goes: kept, it would cost a copy (`@g` with `v5` used again).
+    let reused = src.replace("  brif v10, block1(v9, v7), block2(v7)\nblock2(v11: v128):\n  v12 = vreduce_iadd.i32x4 v11\n", "  brif v10, block1(v9, v7), block2(v5)\nblock2(v11: v128):\n  v12 = vreduce_iadd.i32x4 v11\n");
+    assert!(reused.contains("block2(v5)\nblock2(v11: v128)"), "{reused}");
+    for (x86, kept, summed) in [(false, false, true), (true, false, true), (false, true, true), (true, true, false)] {
+        let mut m = forge_ir::parse::parse_module(if kept { &reused } else { src }).unwrap();
+        m.decls.x86_64 = x86;
+        let decls = m.decls.clone();
+        let cx = crate::PassCtx { decls: &decls, level: OptLevel::O3, attrs: None };
+        let id = m.decls.func_by_name("g").unwrap();
+        crate::run_pass("reassoc", m.bodies[id.index()].as_mut().unwrap(), &cx);
+        let g = text(&m, "g");
+        assert_eq!(count(&entry(&g), "viadd.i32x4") == 1, summed, "x86 {x86} kept {kept}\n{g}");
+    }
+}
+
+#[test]
+fn insert_chains_that_cover_every_lane_start_from_a_splat() {
+    use forge_interp::Val;
+    // Four inserts into `splat(d)` cover every lane: the first becomes
+    // `splat(a)`, and `d` is not read (`@f`). Three do not (`@g`), nor does
+    // a chain whose middle has another use (`@h`); a constant base stays
+    // (`@k`). Inserting `x` into `splat(x)` is the splat (`@s`).
+    let f = r#"
+func @f(i32, i32, i32, i32) -> i64 export {
+block0(v0: i32, v1: i32, v2: i32, v3: i32):
+  v4 = splat.i32x4 v3
+  v5 = insertlane.i32x4 v4, v0, 0
+  v6 = insertlane.i32x4 v5, v1, 1
+  v7 = insertlane.i32x4 v6, v2, 2
+  v8 = insertlane.i32x4 v7, v3, 3
+  v9 = extractlane.i32x4 v8, 0
+  v10 = extractlane.i32x4 v8, 2
+  v11 = vreduce_iadd.i32x4 v8
+  v12 = uext.i64 v9
+  v13 = uext.i64 v10
+  v14 = uext.i64 v11
+  v15 = iconst.i64 20
+  v16 = ishl v13, v15
+  v17 = iconst.i64 40
+  v18 = ishl v14, v17
+  v19 = bxor v12, v16
+  v20 = bxor v19, v18
+  return v20
+}
+"#;
+    let g = f.replace("@f", "@g").replace("  v8 = insertlane.i32x4 v7, v3, 3\n", "  v8 = insertlane.i32x4 v7, v3, 2\n");
+    let h = f.replace("@f", "@h").replace("  v9 = extractlane.i32x4 v8, 0\n", "  v9 = extractlane.i32x4 v6, 3\n");
+    let k = f.replace("@f", "@k").replace("  v4 = splat.i32x4 v3\n", "  v4 = vconst 0, 0\n");
+    let s = f.replace("@f", "@s").replace("  v4 = splat.i32x4 v3\n  v5 = insertlane.i32x4 v4, v0, 0\n", "  v4 = splat.i32x4 v0\n  v5 = insertlane.i32x4 v4, v0, 0\n");
+    let src = format!("{f}{g}{h}{k}{s}");
+    let m = passes(&src, &["instcombine", "dce"]);
+    let t = text(&m, "f");
+    assert!(t.contains("splat.i32x4 v0"), "{t}");
+    assert_eq!(count(&t, "splat.i32x4 v3"), 0, "{t}");
+    for name in ["g", "h"] {
+        let t = text(&m, name);
+        assert!(t.contains("splat.i32x4 v3") && !t.contains("splat.i32x4 v0"), "{t}");
+    }
+    let t = text(&m, "k");
+    assert!(!t.contains("splat"), "{t}");
+    let t = text(&m, "s");
+    assert_eq!(count(&t, "insertlane.i32x4 v4, v0"), 0, "{t}");
+    let runs: Vec<(&str, Vec<Val>)> = [(1u32, 2u32, 3u32, 4u32), (0xdead, 7, 0xffff_ffff, 9)]
+        .iter()
+        .flat_map(|&(a, b, c, d)| ["f", "g", "h", "k", "s"].map(|n| (n, vec![Val::new(forge_ir::Type::I32, a.into()), Val::new(forge_ir::Type::I32, b.into()), Val::new(forge_ir::Type::I32, c.into()), Val::new(forge_ir::Type::I32, d.into())])))
+        .collect();
+    check_runs(&src, &m, &runs);
+}
+
+#[test]
 fn value_both_sides_of_a_branch_compute_is_hoisted() {
     use forge_interp::Val;
     let src = r#"

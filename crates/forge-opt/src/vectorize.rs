@@ -105,8 +105,21 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
         changed |= crate::run_pass("dce", f, cx);
     }
     let o3 = cx.level == crate::OptLevel::O3;
-    let target = Target { widen_loads: (cx.decls.x86_64 || cx.decls.wasm_simd()) && o3, wide_uf: !f.ptr_32 && o3 };
-    changed | vectorize_loops(f, target)
+    let target = Target {
+        widen_loads: (cx.decls.x86_64 || cx.decls.wasm_simd()) && o3,
+        wide_uf: !f.ptr_32 && o3,
+        quick_uf2: cx.decls.x86_64,
+    };
+    let (vectorized, counted) = vectorize_loops(f, target);
+    // A vector loop with a known trip count (`for i in 0..64` over a block)
+    // runs a few trips and never its scalar rest: fold its guard and unroll
+    // it whole, so the copies into and out of the block's temporaries become
+    // straight-line code that SROA and `memcpyopt` take apart.
+    if counted && o3 {
+        crate::run_pass("instcombine", f, cx);
+        crate::run_pass("unroll", f, cx);
+    }
+    changed | vectorized
 }
 
 /// What the target makes worthwhile.
@@ -116,6 +129,22 @@ struct Target {
     widen_loads: bool,
     /// Loops that only reduce are interleaved by [`MAX_UF`].
     wide_uf: bool,
+    /// ... except those whose reductions all take one cycle a step
+    /// ([`quick_reduction`]), which keep two parts a trip.
+    quick_uf2: bool,
+}
+
+/// x86-64 adds (or ands, ors, xors) vectors in a cycle: two accumulators
+/// keep up with the loads, and on Zen 4 a loop reading 64 bytes a trip
+/// streams from L2 13% slower than one reading 32 (`av_for_sum_u32` over
+/// 256 KiB), whatever the accumulators. A minimum or maximum without
+/// SSE4.1, a product or a float sum waits several cycles for each
+/// accumulator and keeps four.
+fn quick_reduction(pk: &ParamKind) -> bool {
+    match *pk {
+        ParamKind::Red { op, .. } => matches!(op, BinaryOp::Iadd | BinaryOp::Isub | BinaryOp::Band | BinaryOp::Bor | BinaryOp::Bxor),
+        ParamKind::ZeroRed { .. } | ParamKind::Ind { .. } | ParamKind::Same => true,
+    }
 }
 
 /// `h` runs what is left of a vector loop: an entry edge comes from the block
@@ -151,17 +180,20 @@ pub(crate) fn is_vector_tail(f: &Function, cfg: &Cfg, h: Block, iv: usize) -> bo
 }
 
 pub fn loop_vectorize(f: &mut Function) -> bool {
-    vectorize_loops(f, Target { widen_loads: false, wide_uf: false })
+    vectorize_loops(f, Target { widen_loads: false, wide_uf: false, quick_uf2: false }).0
 }
 
-fn vectorize_loops(f: &mut Function, target: Target) -> bool {
+/// Vectorizes what it can; returns whether it did, and whether one of the
+/// loops it vectorized has a constant trip count ([`constant_trips`]).
+fn vectorize_loops(f: &mut Function, target: Target) -> (bool, bool) {
     let mut cfg = Cfg::compute(f);
     let mut cands = chain_loops(f, &cfg);
     cands.extend(self_loops(f));
     if cands.is_empty() {
-        return false;
+        return (false, false);
     }
     let mut changed = false;
+    let mut counted = false;
     for chain in cands {
         // A cold loop is not worth a guard and a second copy.
         if chain.iter().any(|b| f.blocks[b.index()].cold) {
@@ -169,12 +201,22 @@ fn vectorize_loops(f: &mut Function, target: Target) -> bool {
         }
         let target = Target { widen_loads: target.widen_loads && chain.len() == 2, ..target };
         if let Some(plan) = analyze(f, &cfg, &chain, target) {
+            counted |= constant_trips(f, &plan);
             transform(f, &plan);
             changed = true;
             cfg = Cfg::compute(f);
         }
     }
-    changed
+    (changed, counted)
+}
+
+/// Whether the plan's loop is entered once, with its induction starting at
+/// a constant and compared with a constant bound: its guard then folds to a
+/// constant number of vector trips.
+fn constant_trips(f: &Function, plan: &Plan) -> bool {
+    let [(t, e)] = plan.entries[..] else { return false };
+    let start = f.list(edge(f, t, e as usize).args).get(plan.iv).copied();
+    start.is_some_and(|v| iconst_of(f, f.resolve(v)).is_some()) && iconst_of(f, f.resolve(plan.bound)).is_some()
 }
 
 /// Loops made of a header `H` ending in a `brif` with one edge to `B` and
@@ -1319,7 +1361,7 @@ pub(crate) fn const_addr_diff(
 }
 
 fn analyze(f: &Function, cfg: &Cfg, chain: &[Block], target: Target) -> Option<Plan> {
-    let Target { widen_loads, wide_uf } = target;
+    let Target { widen_loads, wide_uf, quick_uf2 } = target;
     let (&h, &b) = (chain.first()?, chain.last()?);
     if chain.len() > MAX_CHAIN {
         return None;
@@ -1642,7 +1684,14 @@ fn analyze(f: &Function, cfg: &Cfg, chain: &[Block], target: Target) -> Option<P
     // the accumulators and the body's vectors of each part, the temporaries
     // of a widening sum, and one register per splat or constant.
     let live = MAX_UF * (nred + an.nvec) + nwiden + an.splats.len();
-    let wide = wide_uf && nstores == 0 && nred > 0 && rev.is_empty() && live <= WIDE_UF_REGS && !kinds.values().any(|&kind| kind == Kind::PackedDwords);
+    let quick = quick_uf2 && params.iter().all(quick_reduction);
+    let wide = wide_uf
+        && !quick
+        && nstores == 0
+        && nred > 0
+        && rev.is_empty()
+        && live <= WIDE_UF_REGS
+        && !kinds.values().any(|&kind| kind == Kind::PackedDwords);
     let uf = if wide {
         MAX_UF as u32
     } else if an.nvec <= MAX_VEC_FOR_UF2 && !many_wasm_accumulators {
@@ -5832,6 +5881,102 @@ block0(skip: i64, n: i64):
         let (_, o2, changed) = vectorize_kernel(&fold_kernel(Type::I32, "iadd", 0));
         assert!(changed);
         assert_eq!(kernel_loads(&o2, Type::I32), (2, 1));
+    }
+
+    /// `source` after the whole O3 pipeline for x86-64.
+    fn o3_x86(source: &str) -> (Module, Module) {
+        let original = parse_module(source).unwrap();
+        let mut optimized = original.clone();
+        crate::optimize_module_hooked_for_target(&mut optimized, crate::OptLevel::O3, None, "x86_64-unknown-linux-gnu", crate::InlinePolicy::Default);
+        verify_module(&optimized).unwrap();
+        (original, optimized)
+    }
+
+    fn check_drive(original: &Module, optimized: &Module) {
+        let driver = original.decls.func_by_name("drive").unwrap();
+        for skip in [0, 4, 8] {
+            for n in FOLD_LENS {
+                let args = [Val::i64(skip), Val::i64(n)];
+                check_refines(&run_outcome(original, driver, &args, 100_000), &run_outcome(optimized, driver, &args, 100_000)).unwrap_or_else(|e| panic!("{args:?}: {e}"));
+            }
+        }
+    }
+
+    #[test]
+    fn x86_sums_in_two_vectors_a_trip_but_min_and_max_in_four() {
+        // A sum: one cycle a step, two vectors a trip are what x86's
+        // loads from L2 keep up with. A `umax` without SSE4.1 is a chain of
+        // several: four, then one vector a trip.
+        for (op, vectors) in [("iadd", 2), ("umax", 5)] {
+            let (original, optimized) = o3_x86(&fold_kernel(Type::I32, op, 0));
+            assert_eq!(kernel_loads(&optimized, Type::I32), (vectors, 1), "{op}");
+            check_drive(&original, &optimized);
+            // Elsewhere, four.
+            let (_, other) = o3(&fold_kernel(Type::I32, op, 0));
+            assert_eq!(kernel_loads(&other, Type::I32), (5, 1), "{op}");
+        }
+    }
+
+    #[test]
+    fn a_vector_loop_with_a_known_trip_count_unrolls_whole() {
+        // `for i in 0..32 { dst[i] = src[i] ^ 7 }`: four trips of eight,
+        // nothing left for the scalar loop, whose guard folds; the four trips
+        // unroll into straight code.
+        let source = format!(
+            r#"
+data @mem local rodata align 16 = "{data}"
+data @out local data align 16 zero 128
+func @kernel(i64, i64) export {{
+  noalias_args 0 1
+block0(dst: i64, src: i64):
+  n = iconst.i64 32
+  zero = iconst.i64 0
+  jump block1(zero)
+block1(i: i64):
+  go = icmp ult i, n
+  brif go, block2, block3
+block2:
+  two = iconst.i64 2
+  off = ishl i, two
+  from = iadd src, off
+  to = iadd dst, off
+  x = load.i32 notrap from
+  seven = iconst.i32 7
+  y = bxor x, seven
+  store notrap y, to
+  one = iconst.i64 1
+  next = iadd i, one
+  jump block1(next)
+block3:
+  return
+}}
+func @drive(i64) -> i64 export {{
+block0(skip: i64):
+  base = symbol_addr @mem
+  src = iadd base, skip
+  dst = symbol_addr @out
+  call @kernel(dst, src)
+  a = load.i64 dst
+  b = load.i64 dst+64
+  c = load.i64 dst+120
+  ab = bxor a, b
+  r = bxor ab, c
+  return r
+}}
+"#,
+            data = fold_data(Type::I32, &fold_values(80))
+        );
+        let (original, optimized) = o3(&source);
+        let f = optimized.body(optimized.decls.func_by_name("kernel").unwrap()).unwrap();
+        let ana = crate::util::analyses_loops(f);
+        assert!(ana.li().loops.is_empty(), "{f}");
+        drop(ana);
+        assert!(f.layout_insts().any(|(_, i)| matches!(*f.inst(i), InstData::Load { ty: Type::V128, .. })), "{f}");
+        let driver = original.decls.func_by_name("drive").unwrap();
+        for skip in [0, 4, 8] {
+            let args = [Val::i64(skip)];
+            check_refines(&run_outcome(&original, driver, &args, 100_000), &run_outcome(&optimized, driver, &args, 100_000)).unwrap_or_else(|e| panic!("{args:?}: {e}"));
+        }
     }
 
     #[test]

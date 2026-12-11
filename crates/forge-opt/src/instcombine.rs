@@ -25,6 +25,9 @@ enum Act {
     Delete,
     /// Replace the instruction data (results unchanged) and retry.
     Rewrite(InstData),
+    /// Replace the data of an instruction this one alone reads, through a
+    /// chain of single uses (results unchanged), and retry this one.
+    RewriteOperand(Inst, InstData),
 }
 
 struct Cx<'a> {
@@ -464,6 +467,16 @@ fn combine_inner(f: &mut Function, decls: &ModuleDecls, run_vecload: bool) -> bo
                         }
                         f.insts[inst.index()] = d;
                         count_new_uses(f, &mut uses, inst);
+                        changed = true;
+                        iters += 1;
+                        if iters >= 8 {
+                            out.push(inst);
+                            break;
+                        }
+                    }
+                    Act::RewriteOperand(i, d) => {
+                        f.insts[i.index()] = d;
+                        count_new_uses(f, &mut uses, i);
                         changed = true;
                         iters += 1;
                         if iters >= 8 {
@@ -3807,6 +3820,38 @@ fn halves_equal(f: &Function, v: Value, depth: u32) -> bool {
     }
 }
 
+/// Under `insertlane(v, _, lane)`, a chain of `InsertLane`s of the same
+/// 128-bit lanes, each read only by the next, that writes every lane leaves
+/// nothing of the vector at its bottom: its last insert, `insertlane(b, y,
+/// l)`, can be `splat(y)` (`dup` and `ins`, with neither `b` nor the wait for
+/// it, as when the vectorizer refills a loop-carried vector every trip).
+/// Returns that insert and its splat, unless `b` is a constant, which a
+/// single-lane insert may use for free (`movd` zeroes the other lanes).
+fn covering_insert(c: &Cx, shape: VecShape, lane: u8, v: Value) -> Option<(Inst, InstData)> {
+    let bits = shape.lane_bits();
+    let lanes = shape.lanes() as usize;
+    if shape.bits() != 128 || lanes > 16 {
+        return None;
+    }
+    let all: u16 = if lanes == 16 { u16::MAX } else { (1u16 << lanes) - 1 };
+    let mut filled: u16 = 1u16 << lane;
+    let mut cur = c.f.resolve(v);
+    // A chain still short of every lane after twice its lanes is left as is.
+    for _ in 0..2 * lanes {
+        let Some(InstData::InsertLane { shape: s2, lane: l2, args: [b, y] }) = c.def(cur) else { return None };
+        if s2.lane_bits() != bits || s2.bits() != 128 || !c.single_use(cur) {
+            return None;
+        }
+        filled |= 1u16 << l2;
+        if filled == all {
+            let ValueDef::Result(n, _) = c.f.value_def(cur) else { return None };
+            return (c.vc(b).is_none()).then_some((n, InstData::Splat { shape: s2, arg: y }));
+        }
+        cur = c.f.resolve(b);
+    }
+    None
+}
+
 /// If an `InsertLane` chain (anchored at `src` or a `Splat` for the last
 /// remaining lane) writes every lane of `shape` back from the corresponding
 /// `ExtractLane` of the same `v128` value `src`, return `Some(src)`.
@@ -4024,6 +4069,16 @@ fn simplify_vector(c: &mut Cx, d: InstData) -> Act {
                 && lane_bytes(s2, l2) == lane_bytes(shape, lane)
             {
                 return Act::Rewrite(InstData::InsertLane { shape, lane, args: [v2, x] });
+            }
+            // insertlane(splat(x), x, l) => splat(x)
+            if let Some(InstData::Splat { shape: s2, arg }) = c.def(v)
+                && s2.lane_bits() == shape.lane_bits()
+                && c.f.resolve(arg) == c.f.resolve(x)
+            {
+                return Act::Replace(v);
+            }
+            if let Some((n, d)) = covering_insert(c, shape, lane, v) {
+                return Act::RewriteOperand(n, d);
             }
             Act::Keep
         }
