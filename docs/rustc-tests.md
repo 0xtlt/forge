@@ -4,10 +4,13 @@ Forge is tested directly against the upstream Rust standard library suites (`cor
 
 ## Baseline measurements
 
-Measured on **2026-12-10** against the `v0.2.0` release candidate (`main` at `1b063eb`, #1123) with `librustc_codegen_forge.so` (release build), in one offline run of `tests/run_rustc_suite.sh --suite all --ui-mode both`:
+Measured on **2026-12-11** against the `v0.2.0` release candidate (`main` at `79eb21bc`, #1150) with `librustc_codegen_forge.so` (release build), in one offline run of `tests/run_rustc_suite.sh --suite all --ui-mode both`:
 
 - **Toolchain:** `nightly-2026-11-13` (`rustc 1.102.0-nightly`, commit `8eb778d04094d3af4b26580cab327e0413eb1e02`, `2026-11-12`)
 - **Host / target:** `x86_64-unknown-linux-gnu` (AMD Ryzen 7 PRO 8700GE, Zen 4, 16 threads, Ubuntu 24.04 container, `CC=clang`)
+- **GitHub Actions:** the [`rustc-tests.yml`](../.github/workflows/rustc-tests.yml) run at the same commit ([run 48737597661](https://github.com/0xtlt/forge/actions/runs/48737597661), `x86_64-unknown-linux-gnu`) reports the same Forge counts for every suite and mode, with the same failure categories.
+
+Every count, and every failing test, is the same as on 2026-12-10 (`1b063eb`, #1123): exposing AVX-512 to run-time feature detection by default (#1148) changed no result.
 
 ### Standard library suites (`core`, `alloc`, `std`)
 
@@ -34,9 +37,9 @@ Run with unmodified upstream `compiletest` built from commit `8eb778d04`, 16 par
 
 | Configuration | Passed | Failed | Ignored | Executed | Overall pass rate | Codegen + exec (`run-*`, `build-pass`) | Wall time |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| LLVM baseline (`rustc 1.102.0-nightly`) | 22,098 | 38 | 818 | 22,136 | 99.83% | 4,805 / 4,809 (99.92%) | 79.6 s |
-| Forge (unmodified `compiletest`, `-C prefer-dynamic`) | 21,994 | 142 | 818 | 22,136 | **99.36%** | 4,742 / 4,809 (98.61%) | 74.5 s |
-| Forge (`-C prefer-dynamic=no`, static `std`) | 21,587 | 549 | 818 | 22,136 | **97.52%** | 4,371 / 4,809 (90.89%) | 83.1 s |
+| LLVM baseline (`rustc 1.102.0-nightly`) | 22,098 | 38 | 818 | 22,136 | 99.83% | 4,805 / 4,809 (99.92%) | 83.6 s |
+| Forge (unmodified `compiletest`, `-C prefer-dynamic`) | 21,994 | 142 | 818 | 22,136 | **99.36%** | 4,742 / 4,809 (98.61%) | 75.3 s |
+| Forge (`-C prefer-dynamic=no`, static `std`) | 21,587 | 549 | 818 | 22,136 | **97.52%** | 4,371 / 4,809 (90.89%) | 85.3 s |
 | Forge (LLVM-passing tests passing in default **or** static mode) | 21,994 | 104 | — | 22,098 | **99.53%** | 4,742 / 4,805 (98.69%) | — |
 
 The LLVM baseline row, the combined default-or-static row, and the cross-mode overlap analysis below come from a separate baseline comparison run alongside `tests/run_rustc_suite.sh --suite all --ui-mode both`.
@@ -82,6 +85,30 @@ Areas that were failure buckets in the previous baseline:
 - **SIMD** (`simd/`): 77 / 77 pass in default mode (74 / 77 in static mode).
 - **Externally implementable items** (`eii/`): 80 / 81 pass in default mode. The remaining test (`eii/cfg_on_eii.rs`) fails on the LLVM baseline too.
 
+### Native `aarch64-apple-darwin` (Apple M4 Pro)
+
+Measured on **2026-12-11** at the same commit with `librustc_codegen_forge.dylib` (release build) on an Apple M4 Pro (macOS 27.2.1): the same `rust-lang/rust` commit and upstream `compiletest`, 14 jobs, 30 s timeout, `librust_test_helpers.a` and clean sysroot view. The LLVM baseline uses the same `compiletest`, sysroot view and helpers, without `--override-codegen-backend`.
+
+| Suite | Passed | Failed | Ignored | Pass rate |
+|---|---:|---:|---:|---:|
+| `libcore` (`coretests` + `corebenches`) | 3,484 | 0 | 2 | **100.00%** |
+| `liballoc` (`alloctests` + `allocbenches`, 5 harnesses) | 2,584 | 0 | 0 | **100.00%** |
+| `libstd` (30 harnesses + `pipe_subprocess`) | 960 | 0 | 7 | **100.00%** |
+| **Total stdlib** | **7,028** | **0** | **9** | **100.00%** |
+
+`tests/ui` (22,954 tests, 984 ignored on this target, 21,970 executed):
+
+| Configuration | Passed | Failed | Pass rate | Codegen + exec (`run-*`, `build-pass`) | Wall time |
+|---|---:|---:|---:|---:|---:|
+| LLVM baseline | 21,931 | 39 | 99.82% | 4,720 / 4,725 (99.89%) | 183.1 s |
+| Forge (`-C prefer-dynamic`) | 21,866 | 104 | **99.53%** | 4,685 / 4,725 (99.15%) | 174.3 s |
+| Forge (`-C prefer-dynamic=no`, static `std`) | 21,463 | 507 | **97.69%** | 4,318 / 4,725 (91.39%) | 180.3 s |
+| Forge (LLVM-passing tests passing in default **or** static mode) | 21,865 | 66 | **99.70%** | 4,684 / 4,720 (99.24%) | — |
+
+Of the 66 LLVM-passing tests that fail in both modes, 9 are specific to this target: 6 SVE scalable-vector tests (`scalable-vectors/*`) and 3 Objective-C class and selector statics (`darwin-objc/*`, a link error). The others fall in the categories of the Linux run: 21 sanitizer / CFI / Control Flow Guard tests, the 12 `equal-pointers-unequal` tests, 6 tests of LLVM's own diagnostics, 5 `-Cllvm-args` / `-Zremark` tests, 4 LTO tests, 2 calling conventions, 2 backtrace tests that exit with 101, 1 `asm/` type check and 4 others.
+
+On macOS, `tests/run_rustc_suite.sh` builds its `tests/ui` runner from C. SIP strips `DYLD_LIBRARY_PATH` from protected programs, `/bin/sh` and `/usr/bin/timeout` among them, so the shell runner used on Linux made every `-C prefer-dynamic` run test fail to load `libstd`: 81.29% passing with LLVM, 81.09% with Forge. The numbers above come from a run with an equivalent runner outside SIP (a Python script with the same 30 s timeout), made before the script had its own.
+
 ## Reproducing locally
 
 Build the release backend plugin and run [`tests/run_rustc_suite.sh`](../tests/run_rustc_suite.sh):
@@ -105,7 +132,7 @@ tests/run_rustc_suite.sh --suite ui --ui-mode both
 tests/run_rustc_suite.sh --suite ui --ui-mode static --ui-filter numbers-arithmetic/
 ```
 
-The script cleans up its temporary working directory automatically on exit (pass `--keep-workdir` to inspect logs).
+The script cleans up its temporary working directory automatically on exit (pass `--keep-workdir` to inspect logs). For an offline run, fetch the standard library's dependencies first: `cargo fetch --locked --manifest-path "$(rustc --print sysroot)/lib/rustlib/src/rust/library/Cargo.toml"`.
 
 ## CI schedule
 
