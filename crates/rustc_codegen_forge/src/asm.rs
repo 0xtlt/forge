@@ -1168,11 +1168,20 @@ fn zero(fx: &mut FunctionCx<'_, '_, '_>, ty: Type) -> Value {
 
 /// The `.arch_extension` names of rustc's aarch64 target features, for the
 /// features whose name both LLVM's assembler (Apple's clang too) and GNU
-/// `as` take: an extension the assembler does not know fails the whole
-/// file, even when no instruction needs it. Not here: `fcma`, `flagm2`,
-/// `frintts`, `jsconv`, `rcpc2`, `wfxt` (GNU `as` names only), `dpb`,
-/// `dpb2`, `sme-fa64` (LLVM names only), and the features with no extension
-/// of their own (`bti`, `dit`, `lse2`, `pauth-lr`, `v8.2a`, ...).
+/// `as` 2.42 (Ubuntu 24.04's, as on CI's arm64 runner) take: an extension
+/// the assembler does not know fails the whole file, even when no
+/// instruction needs it. `feature_tests` assembles every name, and an
+/// instruction of each stable feature, with clang and with GNU `as`, where
+/// they are installed. Not here, so their functions get no directive:
+/// - `fcma`, `flagm2`, `frintts`, `jsconv`, `rcpc2`, `wfxt`: GNU `as` names
+///   only.
+/// - `dpb`, `dpb2`, `sme-fa64`: LLVM names only.
+/// - `faminmax`, `fp8`, `fp8dot2`, `fp8dot4`, `fp8fma`, `lut`, `sme-b16b16`,
+///   `sme-f16f16`, `sme-f8f16`, `sme-f8f32`, `sme-lutv2`, `sme2p1`,
+///   `ssve-fp8dot2`, `ssve-fp8dot4`, `ssve-fp8fma`, `sve-b16b16`, `sve2p1`:
+///   newer than GNU `as` 2.42, which rejects them.
+/// - `bti`, `dit`, `lse2`, `pauth-lr`, `v8.2a`, ...: no extension of their
+///   own.
 ///
 /// Before binutils 2.41, GNU `as` also wants an architecture version for
 /// some of them (armv8.2-a for `dotprod`, `i8mm`, `sha3`; armv8.5-a for
@@ -1186,20 +1195,14 @@ const AARCH64_ARCH_EXTENSIONS: &[(&str, &str)] = &[
     ("dotprod", "dotprod"),
     ("f32mm", "f32mm"),
     ("f64mm", "f64mm"),
-    ("faminmax", "faminmax"),
     ("fhm", "fp16fml"),
     ("flagm", "flagm"),
     ("fp16", "fp16"),
-    ("fp8", "fp8"),
-    ("fp8dot2", "fp8dot2"),
-    ("fp8dot4", "fp8dot4"),
-    ("fp8fma", "fp8fma"),
     ("hbc", "hbc"),
     ("i8mm", "i8mm"),
     ("lor", "lor"),
     ("lse", "lse"),
     ("lse128", "lse128"),
-    ("lut", "lut"),
     ("mops", "mops"),
     ("mte", "memtag"),
     ("neon", "simd"),
@@ -1216,29 +1219,17 @@ const AARCH64_ARCH_EXTENSIONS: &[(&str, &str)] = &[
     ("sha3", "sha3"),
     ("sm4", "sm4"),
     ("sme", "sme"),
-    ("sme-b16b16", "sme-b16b16"),
-    ("sme-f16f16", "sme-f16f16"),
     ("sme-f64f64", "sme-f64f64"),
-    ("sme-f8f16", "sme-f8f16"),
-    ("sme-f8f32", "sme-f8f32"),
     ("sme-i16i64", "sme-i16i64"),
-    ("sme-lutv2", "sme-lutv2"),
     ("sme2", "sme2"),
-    ("sme2p1", "sme2p1"),
     ("spe", "profile"),
     ("ssbs", "ssbs"),
-    ("ssve-fp8dot2", "ssve-fp8dot2"),
-    ("ssve-fp8dot4", "ssve-fp8dot4"),
-    ("ssve-fp8fma", "ssve-fp8fma"),
     ("sve", "sve"),
-    ("sve-b16b16", "sve-b16b16"),
     ("sve2", "sve2"),
     ("sve2-aes", "sve2-aes"),
     ("sve2-bitperm", "sve2-bitperm"),
     ("sve2-sha3", "sve2-sha3"),
     ("sve2-sm4", "sve2-sm4"),
-    ("sve2p1", "sve2p1"),
-    ("tme", "tme"),
 ];
 
 /// `.arch_extension` lines for the rustc features in `features` that are not
@@ -1998,6 +1989,8 @@ mod feature_tests {
         );
         // No name both assemblers take, or no extension at all.
         assert_eq!(arch_extension_lines(["fcma", "jsconv", "frintts", "rcpc2", "dpb", "bti", "v8.2a", "outline-atomics"], &[]), "");
+        // Newer than GNU `as` 2.42.
+        assert_eq!(arch_extension_lines(["sve2p1", "sme2p1", "fp8", "faminmax", "lut"], &[]), "");
         for (feature, ext) in AARCH64_ARCH_EXTENSIONS {
             assert!(!ext.is_empty() && !ext.starts_with("no"), "{feature}: {ext}");
         }
@@ -2044,21 +2037,72 @@ mod feature_tests {
         ("sve2-bitperm", "bdep z0.s, z1.s, z2.s"),
         ("sve2-sha3", "rax1 z0.d, z1.d, z2.d"),
         ("sve2-sm4", "sm4e z0.s, z0.s, z1.s"),
-        ("tme", "tstart x0"),
     ];
+
+    /// Every extension of the table, in a file of its own: the assembler
+    /// reports each name it does not know.
+    fn every_extension() -> String {
+        let all = arch_extension_lines(AARCH64_ARCH_EXTENSIONS.iter().map(|(feature, _)| *feature), &[]);
+        format!("{all}\t.text\n\tnop\n")
+    }
 
     #[test]
     fn arch_extensions_enable_their_instructions() {
         for triple in ["aarch64-apple-darwin", "aarch64-unknown-linux-gnu"] {
             // Not even Apple's default (an M1) has i8mm.
             let ummla = "\t.text\n\tummla v16.4s, v17.16b, v18.16b\n";
-            let Some(without) = clang_result(triple, ummla) else { return };
+            let Some(without) = clang_result(triple, ummla) else { continue };
             assert!(without.is_err_and(|e| e.contains("i8mm")), "{triple}: ummla assembled without i8mm");
+            let all = every_extension();
+            if let Some(Err(e)) = clang_result(triple, &all) {
+                panic!("{triple}: clang rejects an extension of the table:\n{all}{e}");
+            }
             for (feature, instruction) in PROBES {
                 let text = format!("\t.text\n{}\t{instruction}\n", arch_extension_lines([*feature], &[]));
                 if let Some(Err(e)) = clang_result(triple, &text) {
                     panic!("{triple}: {feature}:\n{text}{e}");
                 }
+            }
+        }
+    }
+
+    /// `text` assembled by GNU `as` for aarch64 (`aarch64-linux-gnu-as`, or
+    /// `as` on an aarch64 Linux host), with its errors when it rejects it.
+    /// `None` without one, or with one older than 2.42, the oldest the table
+    /// is written for.
+    fn gnu_as_result(text: &str) -> Option<Result<(), String>> {
+        use std::process::Command;
+        let native = cfg!(all(target_os = "linux", target_arch = "aarch64"));
+        let (program, banner) = ["aarch64-linux-gnu-as"].into_iter().chain(native.then_some("as")).find_map(|program| {
+            let out = Command::new(program).arg("--version").output().ok().filter(|o| o.status.success())?;
+            let banner = String::from_utf8_lossy(&out.stdout).lines().next()?.to_owned();
+            banner.starts_with("GNU assembler").then_some((program, banner))
+        })?;
+        // "GNU assembler (GNU Binutils for Ubuntu) 2.42", "... version 2.41-37.fc40".
+        let mut version = banner.split_whitespace().last()?.split(|c: char| !c.is_ascii_digit()).map(str::parse::<u32>);
+        if let (Some(Ok(major)), Some(Ok(minor))) = (version.next(), version.next())
+            && (major, minor) < (2, 42)
+        {
+            return None;
+        }
+        let dir = super::x86::inline::TempDir::new().expect("create private temp dir");
+        let (src, obj) = (dir.path().join("in.s"), dir.path().join("out.o"));
+        std::fs::write(&src, text).unwrap();
+        let out = Command::new(program).arg(&src).arg("-o").arg(&obj).output().unwrap();
+        Some(if out.status.success() { Ok(()) } else { Err(String::from_utf8_lossy(&out.stderr).into_owned()) })
+    }
+
+    #[test]
+    fn gnu_as_takes_every_extension_and_its_instructions() {
+        let all = every_extension();
+        let Some(result) = gnu_as_result(&all) else { return };
+        if let Err(e) = result {
+            panic!("GNU `as` rejects an extension of the table:\n{all}{e}");
+        }
+        for (feature, instruction) in PROBES {
+            let text = format!("\t.text\n{}\t{instruction}\n", arch_extension_lines([*feature], &[]));
+            if let Some(Err(e)) = gnu_as_result(&text) {
+                panic!("GNU `as`: {feature}:\n{text}{e}");
             }
         }
     }
