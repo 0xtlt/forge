@@ -1352,6 +1352,7 @@ dependencies = [
  "ar_archive_writer",
  "blake3",
  "forge",
+ "forge-interp",
  "forge-ir",
  "forge-wasm",
  "object 0.37.3",

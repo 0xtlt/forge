@@ -23,6 +23,8 @@ struct Evex {
     bw: bool,
     dq: bool,
     vl: bool,
+    ifma: bool,
+    vpclmulqdq: bool,
 }
 
 fn evex(fx: &FunctionCx<'_, '_, '_>) -> Evex {
@@ -32,6 +34,8 @@ fn evex(fx: &FunctionCx<'_, '_, '_>) -> Evex {
         bw: f && has_x86_feature(fx, "avx512bw"),
         dq: f && has_x86_feature(fx, "avx512dq"),
         vl: f && has_x86_feature(fx, "avx512vl"),
+        ifma: f && has_x86_feature(fx, "avx512ifma"),
+        vpclmulqdq: f && fn_has_vpclmulqdq(fx),
     }
 }
 
@@ -41,6 +45,8 @@ impl Evex {
             && (!req.avx512bw() || self.bw)
             && (!req.avx512dq() || self.dq)
             && (!req.avx512vl() || self.vl)
+            && (!req.avx512ifma() || self.ifma)
+            && (!req.vpclmulqdq() || self.vpclmulqdq)
     }
 
     /// The registry name `__forge_x86_<base>_<bits>[_<imm>]` if it exists
@@ -119,6 +125,121 @@ fn int_ty(bits: u32) -> Type {
 fn const_arg<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, args: &[Spanned<Operand<'tcx>>], i: usize) -> Option<i64> {
     let v = codegen_operand(fx, &args[i].node).load_scalar(fx);
     const_int_operand(fx.bcx.func, v)
+}
+
+// ------------------------------------------------------------ IFMA, VPCLMULQDQ
+
+/// `vpmadd52{l,h}uq` at `bits` (`llvm.x86.avx512.vpmadd52{l,h}.uq.*`) as
+/// one `EVEX` instruction: AVX512IFMA, and AVX512VL below 512 bits.
+/// Returns false, having emitted nothing, when the function lacks them or
+/// `FORGE_NO_V512` is set (the caller's exact model runs then).
+pub(super) fn codegen_madd52_native<'tcx>(
+    fx: &mut FunctionCx<'_, '_, 'tcx>,
+    high: bool,
+    bits: u32,
+    args: &[Spanned<Operand<'tcx>>],
+    ret: CPlace<'tcx>,
+) -> bool {
+    let base = if high { "vpmadd52huq" } else { "vpmadd52luq" };
+    let Some(name) = evex(fx).pseudo(base, bits, None) else { return false };
+    let ops: Vec<CValue<'tcx>> = args.iter().take(3).map(|a| codegen_operand(fx, &a.node)).collect();
+    let v: Vec<Value> = ops.into_iter().map(|o| load_vec(fx, o, bits)).collect();
+    let r = fx.lib_call(&name, &[vty(bits); 3], &[vty(bits)], &v)[0];
+    write_vec(fx, ret, r);
+    true
+}
+
+/// `vpclmulqdq zmm` with the immediate `imm` (`llvm.x86.pclmulqdq.512`):
+/// VPCLMULQDQ and AVX512F. Returns false, having emitted nothing, when the
+/// function lacks them or `FORGE_NO_V512` is set (the caller multiplies
+/// each 128-bit lane with `pclmulqdq` then).
+pub(super) fn codegen_vpclmulqdq_512<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, imm: u8, x: CValue<'tcx>, y: CValue<'tcx>, ret: CPlace<'tcx>) -> bool {
+    let Some(name) = evex(fx).pseudo("vpclmulqdq", 512, Some(imm & 0x11)) else { return false };
+    let (a, b) = (load_vec(fx, x, 512), load_vec(fx, y, 512));
+    let r = fx.lib_call(&name, &[Type::V512; 2], &[Type::V512], &[a, b])[0];
+    write_vec(fx, ret, r);
+    true
+}
+
+// ------------------------------------------------------------ F16C under a mask
+
+/// Whether `llvm.x86.<rest>` is one of the AVX-512 F16C conversions of
+/// [`codegen_x86_avx512_f16c`].
+pub(super) fn is_f16c(rest: &str) -> bool {
+    matches!(
+        rest,
+        "avx512.mask.vcvtph2ps.512" | "avx512.mask.vcvtps2ph.128" | "avx512.mask.vcvtps2ph.256" | "avx512.mask.vcvtps2ph.512"
+    )
+}
+
+/// The AVX-512 F16C conversions under a mask (tier 2), exactly:
+///
+/// * `mask.vcvtph2ps.512` `(a: i16x16, src: f32x16, k: u16, sae)`: each
+///   binary16 lane widened exactly, a signaling NaN quieted as
+///   `vcvtph2ps` does (`sae` only suppresses exception flags);
+/// * `mask.vcvtps2ph.{128,256,512}` `(a: f32xN, imm, src, k)`: each lane
+///   rounded by `vcvtps2ph` itself, the `F16C` instruction every AVX512F
+///   function may execute, with the same immediate (bits 3 to 7 only
+///   suppress exceptions). The 128-bit form converts four lanes and zeroes
+///   the four above them.
+///
+/// Lane `i` of the result is the converted one where bit `i` of `k` is
+/// set and `src`'s elsewhere. Returns false, having emitted nothing, for
+/// another intrinsic.
+pub(super) fn codegen_x86_avx512_f16c<'tcx>(
+    fx: &mut FunctionCx<'_, '_, 'tcx>,
+    rest: &str,
+    args: &[Spanned<Operand<'tcx>>],
+    ret: CPlace<'tcx>,
+    span: Span,
+) -> bool {
+    if !is_f16c(rest) {
+        return false;
+    }
+    let mut out = Vec::new();
+    if rest == "avx512.mask.vcvtph2ps.512" {
+        let ops: Vec<CValue<'tcx>> = args.iter().take(3).map(|a| codegen_operand(fx, &a.node)).collect();
+        let (pa, ps) = (mem(fx, ops[0]), mem(fx, ops[1]));
+        let k = ops[2].load_scalar(fx);
+        let k = ext(fx, k, Type::I64, false);
+        for i in 0..16 {
+            let h = rd(fx, pa, Type::I16, i);
+            let h = ext(fx, h, Type::I32, false);
+            let f = f16_bits_to_f32_bits(fx, h);
+            let s = rd(fx, ps, Type::I32, i);
+            let b = mask_bit(fx, k, i);
+            out.push(fx.bcx.select(b, f, s));
+        }
+    } else {
+        let x = codegen_operand(fx, &args[0].node);
+        let count = x.layout().ty.simd_size_and_type(fx.tcx).0;
+        let Some(round) = const_arg(fx, args, 1).and_then(|r| u8::try_from(r).ok()) else {
+            fx.tcx.dcx().span_fatal(span, "F16C rounding mode must be an immediate byte");
+        };
+        let (src, k) = (codegen_operand(fx, &args[2].node), codegen_operand(fx, &args[3].node));
+        let input = CPlace::new_stack_slot(fx, x.layout());
+        input.write_cvalue(fx, x);
+        let from = input.to_ptr().get_addr(fx);
+        let conv = fx.create_stack_slot((2 * count) as u32, 16);
+        let to = conv.get_addr(fx);
+        crate::asm::x86_f16_convert(fx, false, count, round, from, to);
+        let ps = mem(fx, src);
+        let k = k.load_scalar(fx);
+        let k = ext(fx, k, Type::I64, false);
+        let total = ret.layout().size.bytes() / 2;
+        for i in 0..total {
+            if i < count {
+                let c = rd(fx, conv, Type::I16, i);
+                let s = rd(fx, ps, Type::I16, i);
+                let b = mask_bit(fx, k, i);
+                out.push(fx.bcx.select(b, c, s));
+            } else {
+                out.push(fx.bcx.iconst(Type::I16, 0));
+            }
+        }
+    }
+    finish(fx, ret, out);
+    true
 }
 
 // ------------------------------------------------------------ llvm.x86.avx512.*
@@ -227,6 +348,13 @@ fn tier1(rest: &str) -> Option<(String, Form, u32)> {
     let (spec, _) = lookup_x86_intrinsic(&format!("__forge_x86_{base}_{bits}"))
         .or_else(|| lookup_x86_intrinsic(&format!("__forge_x86_{base}_{bits}_0")))?;
     (spec.req != X86Req::NONE).then_some((base, form, bits))
+}
+
+/// Whether `llvm.x86.avx512.<rest>` is a tier-1 intrinsic of
+/// [`codegen_x86_avx512`].
+#[cfg(test)]
+pub(super) fn is_tier1(rest: &str) -> bool {
+    tier1(rest).is_some()
 }
 
 /// Lowers a tier-1 `llvm.x86.avx512.*` intrinsic (`rest` without

@@ -122,6 +122,10 @@ pub enum X86IntrinsicKind {
     /// AVX-512 `vpternlog{d,q}`: `(a, b, c) -> v`, the immediate is the
     /// truth table.
     EvexTernaryImm,
+    /// AVX512-IFMA `vpmadd52{l,h}uq`: `(acc, b, c) -> v`, per qword `acc`
+    /// plus the low or high 52 bits of the 104-bit product of the low 52
+    /// bits of `b` and `c`.
+    EvexMadd52,
     /// AVX-512 shift by the count in the low quadword of an `xmm`:
     /// `(v, v128) -> v`.
     EvexShiftCount,
@@ -171,6 +175,10 @@ impl X86Req {
     pub const DQ: Self = Self(1 | 4);
     /// AVX512VL: the 128- and 256-bit `EVEX` forms.
     pub const VL: Self = Self(8);
+    /// AVX512F and AVX512IFMA.
+    pub const IFMA: Self = Self(1 | 16);
+    /// AVX512F and VPCLMULQDQ: the `EVEX` carry-less multiply.
+    pub const VPCLMULQDQ: Self = Self(1 | 32);
 
     /// Both sets of features.
     #[must_use]
@@ -201,6 +209,16 @@ impl X86Req {
     /// Whether this needs AVX512VL.
     pub const fn avx512vl(self) -> bool {
         self.0 & 8 != 0
+    }
+
+    /// Whether this needs AVX512IFMA.
+    pub const fn avx512ifma(self) -> bool {
+        self.0 & 16 != 0
+    }
+
+    /// Whether this needs VPCLMULQDQ.
+    pub const fn vpclmulqdq(self) -> bool {
+        self.0 & 32 != 0
     }
 }
 
@@ -737,6 +755,17 @@ pub const X86_INTRINSICS: &[X86IntrinsicSpec] = &[
     evex("vpternlogq_256", X86IntrinsicKind::EvexTernaryImm, X86ImmKind::U8, X86Req::F.with(X86Req::VL)),
     evex("vpternlogq_512", X86IntrinsicKind::EvexTernaryImm, X86ImmKind::U8, X86Req::F),
 
+    // AVX512-IFMA 52-bit multiply-adds: (acc, b, c) -> v.
+    evex("vpmadd52luq_128", X86IntrinsicKind::EvexMadd52, X86ImmKind::None, X86Req::IFMA.with(X86Req::VL)),
+    evex("vpmadd52luq_256", X86IntrinsicKind::EvexMadd52, X86ImmKind::None, X86Req::IFMA.with(X86Req::VL)),
+    evex("vpmadd52luq_512", X86IntrinsicKind::EvexMadd52, X86ImmKind::None, X86Req::IFMA),
+    evex("vpmadd52huq_128", X86IntrinsicKind::EvexMadd52, X86ImmKind::None, X86Req::IFMA.with(X86Req::VL)),
+    evex("vpmadd52huq_256", X86IntrinsicKind::EvexMadd52, X86ImmKind::None, X86Req::IFMA.with(X86Req::VL)),
+    evex("vpmadd52huq_512", X86IntrinsicKind::EvexMadd52, X86ImmKind::None, X86Req::IFMA),
+
+    // VPCLMULQDQ `EVEX.512` carry-less multiply of one qword per 128-bit lane: (v512, v512) -> v512.
+    evex("vpclmulqdq_512", X86IntrinsicKind::EvexBinaryImm, X86ImmKind::U8, X86Req::VPCLMULQDQ),
+
     // AVX-512 shifts by the count in the low quadword of an xmm: (v, v128) -> v.
     evex("vpsllw_512", X86IntrinsicKind::EvexShiftCount, X86ImmKind::None, X86Req::BW),
     evex("vpsrlw_512", X86IntrinsicKind::EvexShiftCount, X86ImmKind::None, X86Req::BW),
@@ -974,6 +1003,7 @@ mod tests {
             X86IntrinsicKind::EvexInsert,
             X86IntrinsicKind::EvexTernary,
             X86IntrinsicKind::EvexTernaryImm,
+            X86IntrinsicKind::EvexMadd52,
             X86IntrinsicKind::EvexShiftCount,
             X86IntrinsicKind::EvexCmpMask,
             X86IntrinsicKind::EvexBlendMask,
@@ -1008,6 +1038,17 @@ mod tests {
         assert!(lookup_x86_intrinsic("__forge_x86_vinserti32x4_512_4").is_none());
         assert!(!is_pure_x86_intrinsic("__forge_x86_maskload_epi32_512"));
         assert!(is_pure_x86_intrinsic("__forge_x86_vpternlogq_512_150"));
+        assert!(X86Req::IFMA.avx512f() && X86Req::IFMA.avx512ifma() && !X86Req::IFMA.vpclmulqdq());
+        assert!(X86Req::VPCLMULQDQ.avx512f() && X86Req::VPCLMULQDQ.vpclmulqdq() && !X86Req::VPCLMULQDQ.avx512vl());
+        for (sym, req) in [
+            ("__forge_x86_vpmadd52luq_256", X86Req::IFMA.with(X86Req::VL)),
+            ("__forge_x86_vpmadd52huq_512", X86Req::IFMA),
+            ("__forge_x86_vpclmulqdq_512_17", X86Req::VPCLMULQDQ),
+        ] {
+            let (spec, _) = lookup_x86_intrinsic(sym).unwrap();
+            assert_eq!(spec.req, req, "`{sym}`");
+            assert!(spec.pure, "`{sym}`");
+        }
     }
 
     #[test]

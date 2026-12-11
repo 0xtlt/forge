@@ -5545,6 +5545,10 @@ const fn x86_cpuid_keep_mask_for(leaf: u32, subleaf: u32, reg: CpuidReg, expose:
 ///   remain hidden);
 /// * leaf 0x8000_0001: `ecx` keeps LZCNT only.
 ///
+/// With `FORGE_X86_EXPOSE=...,avx512`, F16C and AVX-512 F, DQ, IFMA, BW and
+/// VL are kept too, but only where the OS saves their state (OSXSAVE and
+/// `XCR0 & 0xE6 == 0xE6`, see [`build_masked_cpuid`]).
+///
 /// Returns false, having written nothing, for another operand shape.
 pub(crate) fn codegen_cpuid<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, operands: &[mir::InlineAsmOperand<'tcx>]) -> bool {
     use mir::InlineAsmOperand as Op;
@@ -5583,35 +5587,11 @@ pub(crate) fn codegen_cpuid<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, operands: &
     }
     let leaf = codegen_operand(fx, leaf).load_scalar(fx);
     let sub = codegen_operand(fx, sub).load_scalar(fx);
-    let r = fx.lib_call("__forge_x86_cpuid", &[Type::I32, Type::I32], &[Type::I64, Type::I64], &[leaf, sub]);
-    let k32 = fx.bcx.iconst(Type::I64, 32);
-    let (hi0, hi1) = (fx.bcx.ushr(r[0], k32), fx.bcx.ushr(r[1], k32));
-    let [eax, ebx, ecx, edx] = [r[0], hi0, r[1], hi1].map(|v| fx.bcx.int_cast(v, Type::I32, false));
-    let is = |fx: &mut FunctionCx<'_, '_, 'tcx>, k: u32| {
-        let c = fx.bcx.iconst(Type::I32, k as i64);
-        fx.bcx.icmp(IntCC::Eq, leaf, c)
-    };
-    let (is1, is7, isx) = (is(fx, 1), is(fx, 7), is(fx, 0x8000_0001));
-    let zero = fx.bcx.iconst(Type::I32, 0);
-    let is_sub0 = fx.bcx.icmp(IntCC::Eq, sub, zero);
-    let is7_sub0 = fx.bcx.band(is7, is_sub0);
-    let keep = |fx: &mut FunctionCx<'_, '_, 'tcx>, v: Value, bits: u32| {
-        let m = fx.bcx.iconst(Type::I32, bits as i64);
-        fx.bcx.band(v, m)
-    };
     let expose = x86_expose();
-    let leaf1_ecx = keep(fx, ecx, x86_cpuid_keep_mask_for(1, 0, CpuidReg::Ecx, expose));
-    let leaf7_sub0_ebx = keep(fx, ebx, x86_cpuid_keep_mask_for(7, 0, CpuidReg::Ebx, expose));
-    let leaf7_sub0_ecx = keep(fx, ecx, x86_cpuid_keep_mask_for(7, 0, CpuidReg::Ecx, expose));
-    let ext1_ecx = keep(fx, ecx, x86_cpuid_keep_mask_for(0x8000_0001, 0, CpuidReg::Ecx, expose));
-    let ecx = fx.bcx.select(is7, zero, ecx);
-    let ecx = fx.bcx.select(is7_sub0, leaf7_sub0_ecx, ecx);
-    let ecx = fx.bcx.select(isx, ext1_ecx, ecx);
-    let ecx = fx.bcx.select(is1, leaf1_ecx, ecx);
-    let eax = fx.bcx.select(is7, zero, eax);
-    let ebx = fx.bcx.select(is7, zero, ebx);
-    let ebx = fx.bcx.select(is7_sub0, leaf7_sub0_ebx, ebx);
-    let edx = fx.bcx.select(is7, zero, edx);
+    let cpuid = fx.mcx.lib_func("__forge_x86_cpuid", &[Type::I32, Type::I32], &[Type::I64, Type::I64]);
+    // `xgetbv` only matters (and is only declared) for the AVX-512 gate.
+    let xgetbv = expose.avx512.then(|| fx.mcx.lib_func("__forge_x86_xgetbv", &[Type::I32], &[Type::I64]));
+    let [eax, ebx, ecx, edx] = build_masked_cpuid(&mut fx.bcx, cpuid, xgetbv, leaf, sub, expose);
     for (v, place) in [eax, ebx, ecx, edx].into_iter().zip(outs) {
         if let Some(place) = place {
             let p = crate::base::codegen_place(fx, place);
@@ -5619,6 +5599,99 @@ pub(crate) fn codegen_cpuid<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, operands: &
         }
     }
     true
+}
+
+/// The `XCR0` state AVX-512 needs the OS to save: SSE, AVX, the opmask
+/// registers, the upper halves of `zmm0..15` and `zmm16..31` (bits 1, 2, 5,
+/// 6 and 7).
+const XCR0_AVX512: i64 = 0xE6;
+
+/// `cpuid(leaf, sub)` (`cpuid` the `__forge_x86_cpuid` pseudo-op) with the
+/// feature bits of [`X86_KEPT`] that `expose` hides cleared: `[eax, ebx,
+/// ecx, edx]`. Leaf 7 subleaf 1 and up are all zero.
+///
+/// With the AVX-512 group exposed, its bits (leaf 1 F16C, leaf 7 F, DQ,
+/// IFMA, BW, VL) are kept only if the OS saves the state they need:
+/// `cpuid(1).ecx` has OSXSAVE (bit 27) and `xgetbv(0) & 0xE6 == 0xE6`.
+/// `xgetbv` (`#UD` without OSXSAVE) sits in a block of its own, reached
+/// only when OSXSAVE is set, and only for leaves 1 and 7. Without the
+/// AVX-512 group (`xgetbv` is `None`) this is straight-line code.
+fn build_masked_cpuid(
+    b: &mut forge_ir::builder::FunctionBuilder<'_>,
+    cpuid: forge_ir::FuncId,
+    xgetbv: Option<forge_ir::FuncId>,
+    leaf: Value,
+    sub: Value,
+    expose: X86Expose,
+) -> [Value; 4] {
+    let call = b.call(cpuid, &[leaf, sub], &[Type::I64, Type::I64]);
+    let r: Vec<Value> = b.func.inst_results(call).collect();
+    let k32 = b.iconst(Type::I64, 32);
+    let (hi0, hi1) = (b.ushr(r[0], k32), b.ushr(r[1], k32));
+    let [eax, ebx, ecx, edx] = [r[0], hi0, r[1], hi1].map(|v| b.int_cast(v, Type::I32, false));
+    let is1 = b.icmp_imm(IntCC::Eq, leaf, 1);
+    let is7 = b.icmp_imm(IntCC::Eq, leaf, 7);
+    let isx = b.icmp_imm(IntCC::Eq, leaf, 0x8000_0001);
+    let is_sub0 = b.icmp_imm(IntCC::Eq, sub, 0);
+    let is7_sub0 = b.band(is7, is_sub0);
+    // Whether the OS saves the AVX-512 state: a block parameter of the
+    // join, false on every path that skips `xgetbv`.
+    let os_avx512 = match xgetbv {
+        Some(xgetbv) if expose.avx512 => {
+            let gate = b.create_block();
+            let read = b.create_block();
+            let join = b.create_block();
+            let ok = b.append_block_param(join, Type::I8);
+            let need = b.bor(is1, is7_sub0);
+            let no = b.iconst(Type::I8, 0);
+            b.brif(need, gate, &[], join, &[no]);
+            b.seal_block(gate);
+            b.switch_to_block(gate);
+            let (one, zero) = (b.iconst(Type::I32, 1), b.iconst(Type::I32, 0));
+            let c1 = b.call(cpuid, &[one, zero], &[Type::I64, Type::I64]);
+            let ecx1 = b.func.result(c1, 1);
+            let osxsave = b.band_imm(ecx1, 1 << 27);
+            let osxsave = b.icmp_imm(IntCC::Ne, osxsave, 0);
+            let no = b.iconst(Type::I8, 0);
+            b.brif(osxsave, read, &[], join, &[no]);
+            b.seal_block(read);
+            b.switch_to_block(read);
+            let x = b.call(xgetbv, &[zero], &[Type::I64]);
+            let xcr0 = b.func.result(x, 0);
+            let state = b.band_imm(xcr0, XCR0_AVX512);
+            let saved = b.icmp_imm(IntCC::Eq, state, XCR0_AVX512);
+            b.jump(join, &[saved]);
+            b.seal_block(join);
+            b.switch_to_block(join);
+            Some(ok)
+        }
+        _ => None,
+    };
+    let without = X86Expose { avx512: false, ..expose };
+    let keep = |b: &mut forge_ir::builder::FunctionBuilder<'_>, v: Value, leaf: u32, subleaf: u32, reg: CpuidReg| {
+        let with_mask = b.band_imm(v, i64::from(x86_cpuid_keep_mask_for(leaf, subleaf, reg, expose)));
+        match os_avx512 {
+            Some(ok) => {
+                let without_mask = b.band_imm(v, i64::from(x86_cpuid_keep_mask_for(leaf, subleaf, reg, without)));
+                b.select(ok, with_mask, without_mask)
+            }
+            None => with_mask,
+        }
+    };
+    let leaf1_ecx = keep(b, ecx, 1, 0, CpuidReg::Ecx);
+    let leaf7_sub0_ebx = keep(b, ebx, 7, 0, CpuidReg::Ebx);
+    let leaf7_sub0_ecx = keep(b, ecx, 7, 0, CpuidReg::Ecx);
+    let ext1_ecx = keep(b, ecx, 0x8000_0001, 0, CpuidReg::Ecx);
+    let zero = b.iconst(Type::I32, 0);
+    let ecx = b.select(is7, zero, ecx);
+    let ecx = b.select(is7_sub0, leaf7_sub0_ecx, ecx);
+    let ecx = b.select(isx, ext1_ecx, ecx);
+    let ecx = b.select(is1, leaf1_ecx, ecx);
+    let eax = b.select(is7, zero, eax);
+    let ebx = b.select(is7, zero, ebx);
+    let ebx = b.select(is7_sub0, leaf7_sub0_ebx, ebx);
+    let edx = b.select(is7, zero, edx);
+    [eax, ebx, ecx, edx]
 }
 
 /// Inline `asm!("xgetbv", in("ecx") xcr, lateout("eax") lo, lateout("edx") hi)`:
@@ -6003,6 +6076,12 @@ fn gf2p8_affine(fx: &mut FunctionCx<'_, '_, '_>, x: Value, m: Value, imm: Value)
 
 /// GFNI (`vgf2p8mulb`, `vgf2p8affineqb` and `vgf2p8affineinvqb` of every
 /// width): each 64-bit lane is computed eight bytes at a time.
+/// The GFNI intrinsics [`codegen_x86_gfni`] lowers (all of them).
+fn x86_gfni_form(rest: &str) -> bool {
+    let Some((op, width)) = rest.split_once('.') else { return false };
+    matches!(op, "vgf2p8mulb" | "vgf2p8affineqb" | "vgf2p8affineinvqb") && matches!(width, "128" | "256" | "512")
+}
+
 fn codegen_x86_gfni<'tcx>(
     fx: &mut FunctionCx<'_, '_, 'tcx>,
     rest: &str,
@@ -6013,13 +6092,13 @@ fn codegen_x86_gfni<'tcx>(
         Mul,
         Affine { inverse: bool },
     }
-    let op = match rest {
-        "vgf2p8mulb.128" | "vgf2p8mulb.256" | "vgf2p8mulb.512" => GfniOp::Mul,
-        "vgf2p8affineqb.128" | "vgf2p8affineqb.256" | "vgf2p8affineqb.512" => GfniOp::Affine { inverse: false },
-        "vgf2p8affineinvqb.128" | "vgf2p8affineinvqb.256" | "vgf2p8affineinvqb.512" => {
-            GfniOp::Affine { inverse: true }
-        }
-        _ => return false,
+    if !x86_gfni_form(rest) {
+        return false;
+    }
+    let op = if rest.starts_with("vgf2p8mulb.") {
+        GfniOp::Mul
+    } else {
+        GfniOp::Affine { inverse: rest.starts_with("vgf2p8affineinvqb.") }
     };
     let (x, y) = (codegen_operand(fx, &args[0].node), codegen_operand(fx, &args[1].node));
     let (px, py) = (mem(fx, x), mem(fx, y));
@@ -6082,17 +6161,12 @@ fn codegen_x86_gfni<'tcx>(
 /// words) of dword `i` of `a` and `b`, with the signedness of each operand
 /// given by `form`. The `s` forms saturate the exact sum to a signed dword,
 /// or to an unsigned one when both operands are unsigned.
-fn codegen_x86_vnni<'tcx>(
-    fx: &mut FunctionCx<'_, '_, 'tcx>,
-    form: &str,
-    args: &[Spanned<Operand<'tcx>>],
-    ret: CPlace<'tcx>,
-) -> bool {
-    let Some((op, width)) = form.split_once('.') else {
-        return false;
-    };
-    if !matches!(width, "128" | "256" | "512")
-        || !matches!(
+/// The VNNI dot products [`codegen_x86_vnni`] lowers: `form` is the name
+/// after `avx512.vpdp` or `avx2.vpdp`.
+fn x86_vnni_form(form: &str) -> bool {
+    let Some((op, width)) = form.split_once('.') else { return false };
+    matches!(width, "128" | "256" | "512")
+        && matches!(
             op,
             "busd"
                 | "busds"
@@ -6111,9 +6185,17 @@ fn codegen_x86_vnni<'tcx>(
                 | "wuud"
                 | "wuuds"
         )
-    {
+}
+
+fn codegen_x86_vnni<'tcx>(
+    fx: &mut FunctionCx<'_, '_, 'tcx>,
+    form: &str,
+    args: &[Spanned<Operand<'tcx>>],
+    ret: CPlace<'tcx>,
+) -> bool {
+    let Some((op, _)) = form.split_once('.').filter(|_| x86_vnni_form(form)) else {
         return false;
-    }
+    };
     let f = op.as_bytes();
     let (elem, per) = if f[0] == b'w' { (Type::I16, 2) } else { (Type::I8, 4) };
     let (a_signed, b_signed) = (f[1] == b's', f[2] == b's');
@@ -6302,6 +6384,23 @@ fn codegen_x86_avx_ne_convert<'tcx>(
 /// AVX512-BF16: `cvtne2ps2bf16` (the bf16 of the second operand in the low
 /// half of the result, of the first in the high half), `cvtneps2bf16` (the
 /// 128-bit form is merge-masked and zeroes the upper half) and `dpbf16ps`.
+/// The AVX512-BF16 intrinsics [`codegen_x86_avx512_bf16`] lowers: `form`
+/// is the name after `avx512bf16.`.
+fn x86_bf16_form(form: &str) -> bool {
+    matches!(
+        form,
+        "dpbf16ps.128"
+            | "dpbf16ps.256"
+            | "dpbf16ps.512"
+            | "cvtne2ps2bf16.128"
+            | "cvtne2ps2bf16.256"
+            | "cvtne2ps2bf16.512"
+            | "mask.cvtneps2bf16.128"
+            | "cvtneps2bf16.256"
+            | "cvtneps2bf16.512"
+    )
+}
+
 fn codegen_x86_avx512_bf16<'tcx>(
     fx: &mut FunctionCx<'_, '_, 'tcx>,
     form: &str,
@@ -6313,12 +6412,15 @@ fn codegen_x86_avx512_bf16<'tcx>(
         CvtNe2,
         CvtNe { masked: bool },
     }
-    let op = match form {
-        "dpbf16ps.128" | "dpbf16ps.256" | "dpbf16ps.512" => Bf16Op::DotProduct,
-        "cvtne2ps2bf16.128" | "cvtne2ps2bf16.256" | "cvtne2ps2bf16.512" => Bf16Op::CvtNe2,
-        "mask.cvtneps2bf16.128" => Bf16Op::CvtNe { masked: true },
-        "cvtneps2bf16.256" | "cvtneps2bf16.512" => Bf16Op::CvtNe { masked: false },
-        _ => return false,
+    if !x86_bf16_form(form) {
+        return false;
+    }
+    let op = if form.starts_with("dpbf16ps.") {
+        Bf16Op::DotProduct
+    } else if form.starts_with("cvtne2ps2bf16.") {
+        Bf16Op::CvtNe2
+    } else {
+        Bf16Op::CvtNe { masked: form.starts_with("mask.") }
     };
     let size = ret.layout().size.bytes() as i64;
     let operands: Vec<_> = args.iter().map(|a| codegen_operand(fx, &a.node)).collect();
@@ -6948,7 +7050,10 @@ fn codegen_x86_sse4a<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, op: &str, args: &[
 
 /// IFMA `vpmadd52{l,h}uq` (AVX512-IFMA and AVX-IFMA): per qword, multiply the
 /// low 52 bits of the second and third operands and add the low (`high` =
-/// false) or high 52 bits of the 104-bit product to the first operand.
+/// false) or high 52 bits of the 104-bit product to the first operand. One
+/// `EVEX` instruction where the function has AVX512IFMA (and AVX512VL
+/// below 512 bits), the exact model below otherwise (AVX-IFMA, or
+/// `FORGE_NO_V512=1`).
 fn codegen_x86_madd52<'tcx>(
     fx: &mut FunctionCx<'_, '_, 'tcx>,
     high: bool,
@@ -6962,6 +7067,9 @@ fn codegen_x86_madd52<'tcx>(
         "512" => 8,
         _ => crate::place::bug(format_args!("unknown vpmadd52 width {width}")),
     };
+    if avx512::codegen_madd52_native(fx, high, 64 * lanes as u32, args, ret) {
+        return;
+    }
     let ptrs: Vec<Pointer> = (0..3)
         .map(|i| {
             let v = codegen_operand(fx, &args[i].node);
@@ -7318,10 +7426,11 @@ fn x86_family_exposed(rest: &str) -> bool {
 }
 
 fn x86_family_exposed_with(rest: &str, expose: X86Expose) -> bool {
-    // With AVX-512 exposed, every 512-bit or `avx512.` name is reachable:
-    // a crate may guard an intrinsic of a still-masked sub-feature (CD,
-    // VBMI) by `avx512f` alone, so none of them may be an `abort()`.
-    if expose.avx512 && (rest.starts_with("avx512.") || rest.ends_with(".512")) {
+    // With AVX-512 exposed, every name of its families is reachable: a
+    // crate may guard an intrinsic of a still-masked sub-feature (CD,
+    // VBMI, FP16, VAES, GFNI) by `avx512f` alone, so none of them may be
+    // an `abort()`.
+    if expose.avx512 && x86_avx512_family(rest) {
         return true;
     }
     if rest.ends_with(".512") {
@@ -7360,6 +7469,71 @@ fn x86_family_exposed_with(rest: &str, expose: X86Expose) -> bool {
         || rest.starts_with("bmi2.")
 }
 
+/// Whether `llvm.x86.<rest>` belongs to the families of the AVX-512,
+/// VPCLMULQDQ, VAES and GFNI files of `core::arch` (whose link names are
+/// listed in `simd/avx512_link_names.txt`).
+fn x86_avx512_family(rest: &str) -> bool {
+    rest.starts_with("avx512")
+        || rest.ends_with(".512")
+        || rest.starts_with("vgf2p8")
+        || rest.starts_with("avx2.vpdp")
+        || rest == "pclmulqdq.256"
+        || (rest.starts_with("aesni.") && rest.ends_with(".256"))
+}
+
+/// The AES-NI or VAES operation of `llvm.x86.<rest>` that
+/// [`codegen_x86_aes`] lowers (the same in each 128-bit lane), if any.
+fn x86_aes_op(rest: &str) -> Option<&str> {
+    let op = rest.strip_prefix("aesni.")?;
+    let op = op.strip_suffix(".512").or_else(|| op.strip_suffix(".256")).or_else(|| op.strip_suffix(".128")).unwrap_or(op);
+    matches!(op, "aesenc" | "aesenclast" | "aesdec" | "aesdeclast" | "aesimc" | "aeskeygenassist").then_some(op)
+}
+
+/// How Forge lowers an `llvm.x86.*` intrinsic of the AVX-512 families, for
+/// the test that no name of `simd/avx512_link_names.txt` can reach the
+/// `abort()` of [`codegen_x86_intrinsic_call`].
+#[cfg(test)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum X86Tier {
+    /// Tier 1: one native instruction in a function with its features (and
+    /// without `FORGE_NO_V512=1`), the exact model of the instruction
+    /// otherwise.
+    Native,
+    /// Tier 2: an exact model (lane by lane, or an instruction of a family
+    /// the function enables).
+    Exact,
+    /// Tier 3: not lowered. A compile-time `span_fatal` once the family is
+    /// exposed (`x86_family_exposed`), never an `abort()`.
+    Fatal,
+}
+
+/// The tier of `llvm.x86.<rest>` if it belongs to the AVX-512 families
+/// ([`x86_avx512_family`]), from the same predicates the lowering in
+/// [`codegen_x86_intrinsic_call`] dispatches on.
+#[cfg(test)]
+fn x86_avx512_tier(rest: &str) -> Option<X86Tier> {
+    if !x86_avx512_family(rest) {
+        return None;
+    }
+    let width = |p: &str| rest.strip_prefix(p).is_some_and(|w| matches!(w, "128" | "256" | "512"));
+    let native = width("avx512.vpmadd52l.uq.")
+        || width("avx512.vpmadd52h.uq.")
+        || matches!(rest, "pclmulqdq.256" | "pclmulqdq.512")
+        || rest.strip_prefix("avx512.").is_some_and(avx512::is_tier1);
+    let exact = rest.strip_prefix("avx512.vpdp").or_else(|| rest.strip_prefix("avx2.vpdp")).is_some_and(x86_vnni_form)
+        || rest.strip_prefix("avx512bf16.").is_some_and(x86_bf16_form)
+        || x86_gfni_form(rest)
+        || x86_aes_op(rest).is_some()
+        || avx512::is_f16c(rest);
+    Some(if native {
+        X86Tier::Native
+    } else if exact {
+        X86Tier::Exact
+    } else {
+        X86Tier::Fatal
+    })
+}
+
 /// Lowers `llvm.x86.*` intrinsics called by `core::arch`.
 ///
 /// Feature families exposed at run time by `codegen_cpuid` and
@@ -7373,6 +7547,12 @@ fn x86_family_exposed_with(rest: &str, expose: X86Expose) -> bool {
 /// AVX-512, VAES, GFNI, SHA-512, SM3/SM4, etc.) are lowered
 /// where supported and otherwise fall back to a runtime `abort()`, since
 /// run-time feature detection does not select them.
+///
+/// `FORGE_X86_EXPOSE=avx512` exposes every name of the AVX-512, VPCLMULQDQ,
+/// VAES and GFNI families of `core::arch` (`simd/avx512_link_names.txt`):
+/// each is then tier 1 (one native instruction, or its exact model without
+/// the features), tier 2 (an exact model) or tier 3 (`span_fatal`), never
+/// an `abort()`.
 fn codegen_x86_intrinsic_call<'tcx>(
     fx: &mut FunctionCx<'_, '_, 'tcx>,
     name: &str,
@@ -7427,6 +7607,10 @@ fn codegen_x86_intrinsic_call<'tcx>(
         codegen_x86_madd52(fx, true, width, args, ret);
         return;
     }
+    // AVX-512 F16C conversions under a mask (tier 2, exact).
+    if avx512::codegen_x86_avx512_f16c(fx, rest, args, ret, span) {
+        return;
+    }
     // AVX-512 tier 1: native `EVEX` pseudo-ops, or their exact models.
     if avx512::codegen_x86_avx512(fx, rest, args, ret) {
         return;
@@ -7442,6 +7626,14 @@ fn codegen_x86_intrinsic_call<'tcx>(
         let imm = const_int_operand(fx.bcx.func, control);
         let name = format!("__forge_x86_pclmulqdq_{}", imm.unwrap_or(0) & 0x11);
         let (x, y) = (op(fx, 0), op(fx, 1));
+        // One `EVEX.512` instruction in a function with VPCLMULQDQ and
+        // AVX512F; the four 128-bit multiplies below otherwise.
+        if let Some(imm) = imm
+            && rest == "pclmulqdq.512"
+            && avx512::codegen_vpclmulqdq_512(fx, imm as u8, x, y, ret)
+        {
+            return;
+        }
         if let Some(imm) = imm
             && rest == "pclmulqdq.256"
             && v256_allowed()
@@ -8804,11 +8996,8 @@ fn codegen_x86_intrinsic_call<'tcx>(
         }
         // AES-NI (VAES: the same per 128-bit lane): one AES round, InvMixColumns
         // or the key-schedule assist, on state bytes in column-major order.
-        _ if feature == "aesni" && matches!(
-            base.trim_end_matches(".512"),
-            "aesenc" | "aesenclast" | "aesdec" | "aesdeclast" | "aesimc" | "aeskeygenassist"
-        ) => {
-            codegen_x86_aes(fx, base.trim_end_matches(".512"), args, ret);
+        _ if x86_aes_op(rest).is_some() => {
+            codegen_x86_aes(fx, x86_aes_op(rest).unwrap_or_default(), args, ret);
         }
         // AVX2 gathers, (src, base, offsets, mask, scale): lane i is
         // [base + sext(offsets[i]) * scale] if the sign bit of mask[i] is set,
@@ -9582,5 +9771,236 @@ mod x86_cpuid_tests {
         }
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod x86_avx512_tier_tests {
+    use super::{X86Expose, X86Tier, x86_avx512_tier, x86_family_exposed_with};
+
+    /// The AVX-512, VPCLMULQDQ, VAES and GFNI link names of `core::arch`.
+    const LINK_NAMES: &str = include_str!("simd/avx512_link_names.txt");
+
+    fn link_names() -> Vec<&'static str> {
+        LINK_NAMES.lines().filter(|l| !l.is_empty() && !l.starts_with('#')).collect()
+    }
+
+    /// Every link name is tier 1, 2 or 3, and exposed with the opt-in, so
+    /// that the dispatcher's fallback for it is `span_fatal`, never an
+    /// `abort()`.
+    #[test]
+    fn every_avx512_link_name_is_classified_and_never_aborts() {
+        let names = link_names();
+        assert_eq!(names.len(), 743);
+        assert!(names.windows(2).all(|w| w[0] < w[1]), "sorted, no duplicates");
+        let opt = X86Expose::parse("avx512");
+        let mut counts = [0usize; 3];
+        for name in &names {
+            let Some(tier) = x86_avx512_tier(name) else { panic!("`llvm.x86.{name}` is not classified") };
+            counts[tier as usize] += 1;
+            assert!(x86_family_exposed_with(name, opt), "`llvm.x86.{name}` falls back to `abort()` with the opt-in");
+            if name.ends_with(".512") || name.starts_with("avx512") {
+                assert!(!x86_family_exposed_with(name, X86Expose::DEFAULT), "`llvm.x86.{name}` is exposed by default");
+            }
+        }
+        // A new tier 1 or 2 lowering moves names here; keep the counts exact
+        // so that a change of tier is deliberate.
+        assert_eq!(counts, [TIER1, TIER2, TIER3], "[tier 1, tier 2, tier 3]");
+
+        for (name, tier) in [
+            ("avx512.vpmadd52l.uq.512", X86Tier::Native),
+            ("avx512.vpmadd52h.uq.128", X86Tier::Native),
+            ("pclmulqdq.512", X86Tier::Native),
+            ("avx512.mask.vcvtph2ps.512", X86Tier::Exact),
+            ("avx512.mask.vcvtps2ph.256", X86Tier::Exact),
+            ("avx512.vpdpbusd.512", X86Tier::Exact),
+            ("avx2.vpdpbusd.256", X86Tier::Exact),
+            ("vgf2p8affineqb.512", X86Tier::Exact),
+            ("aesni.aesenc.512", X86Tier::Exact),
+            ("avx512.conflict.d.512", X86Tier::Fatal),
+        ] {
+            assert_eq!(x86_avx512_tier(name), Some(tier), "{name}");
+        }
+        for name in ["sse2.pause", "avx2.pshuf.b", "pclmulqdq", "vcvtps2ph.128", "aesni.aesenc"] {
+            assert_eq!(x86_avx512_tier(name), None, "{name}");
+        }
+    }
+
+    const TIER1: usize = 150;
+    const TIER2: usize = 66;
+    const TIER3: usize = 527;
+
+    /// The fixture matches the `core::arch` sources of the toolchain it
+    /// names. Skipped when that toolchain or its `rust-src` is absent.
+    #[test]
+    fn avx512_link_names_match_the_sysroot() {
+        let rustc = |arg: &str| {
+            let out = std::process::Command::new("rustc").arg(arg).output().ok()?;
+            out.status.success().then(|| String::from_utf8_lossy(&out.stdout).trim().to_owned())
+        };
+        let Some(version) = rustc("-V") else { return };
+        let version = version.trim_start_matches("rustc ");
+        if !LINK_NAMES.lines().take_while(|l| l.starts_with('#')).any(|l| l.contains(version)) {
+            eprintln!("skipped: the fixture is not for {version}");
+            return;
+        }
+        let Some(sysroot) = rustc("--print=sysroot") else { return };
+        let dir = std::path::Path::new(&sysroot).join("lib/rustlib/src/rust/library/stdarch/crates/core_arch/src/x86");
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            eprintln!("skipped: no rust-src at {}", dir.display());
+            return;
+        };
+        let mut found = std::collections::BTreeSet::new();
+        for entry in entries.flatten() {
+            let file = entry.file_name().to_string_lossy().into_owned();
+            if !(file.starts_with("avx512") || matches!(file.as_str(), "vpclmulqdq.rs" | "vaes.rs" | "gfni.rs")) {
+                continue;
+            }
+            let src = std::fs::read_to_string(entry.path()).unwrap();
+            for part in src.split("link_name = \"llvm.x86.").skip(1) {
+                found.insert(part.split('"').next().unwrap().to_owned());
+            }
+        }
+        let fixture: std::collections::BTreeSet<String> = link_names().into_iter().map(str::to_owned).collect();
+        assert_eq!(found, fixture, "regenerate simd/avx512_link_names.txt");
+    }
+}
+
+#[cfg(test)]
+mod x86_cpuid_gate_tests {
+    use std::cell::Cell;
+
+    use forge_interp::{Interpreter, Val};
+    use forge_ir::builder::{FunctionBuilder, SsaState};
+    use forge_ir::{Function, Linkage, Module, Signature, Type};
+
+    use super::{CpuidReg, X86Expose, build_masked_cpuid, x86_cpuid_keep_mask_for};
+
+    const CPUID: &str = "__forge_x86_cpuid";
+    const XGETBV: &str = "__forge_x86_xgetbv";
+
+    /// `masked(leaf, sub) -> (eax, ebx, ecx, edx)`, the body `codegen_cpuid`
+    /// builds for `expose`.
+    fn masked_cpuid_module(expose: X86Expose) -> Module {
+        let mut m = Module::new();
+        let cpuid = m.declare_func(CPUID, Signature::new(&[Type::I32, Type::I32], &[Type::I64, Type::I64]), Linkage::Import);
+        let xgetbv = m.declare_func(XGETBV, Signature::new(&[Type::I32], &[Type::I64]), Linkage::Import);
+        let sig = Signature::new(&[Type::I32, Type::I32], &[Type::I32; 4]);
+        let id = m.declare_func("masked", sig.clone(), Linkage::Export);
+        let mut f = Function::new("masked", sig);
+        let mut ssa = SsaState::default();
+        let mut b = FunctionBuilder::new(&mut f, &mut ssa);
+        let entry = b.create_block();
+        let leaf = b.append_block_param(entry, Type::I32);
+        let sub = b.append_block_param(entry, Type::I32);
+        b.switch_to_block(entry);
+        b.seal_block(entry);
+        let regs = build_masked_cpuid(&mut b, cpuid, expose.avx512.then_some(xgetbv), leaf, sub, expose);
+        b.ret(&regs);
+        b.seal_all_blocks();
+        b.finalize();
+        m.define_func(id, f);
+        forge_ir::verify::verify_module(&m).unwrap();
+        m
+    }
+
+    /// A CPU with every feature bit set (OSXSAVE as given) whose `XCR0` is
+    /// `xcr0`: the masked registers of `(leaf, sub)` and how many times
+    /// `xgetbv` ran.
+    fn run(m: &Module, leaf: u32, sub: u32, osxsave: bool, xcr0: u64) -> ([u32; 4], usize) {
+        let xgetbvs = Cell::new(0);
+        let mut interp = Interpreter::new(m);
+        interp.register_host(CPUID, |_, args| {
+            let leaf = args[0].as_u64() as u32;
+            let mut ecx = u32::MAX;
+            if leaf == 1 && !osxsave {
+                ecx &= !(1 << 27);
+            }
+            let all = u64::from(u32::MAX);
+            Ok(vec![Val::i64((all | all << 32) as i64), Val::i64((u64::from(ecx) | all << 32) as i64)])
+        });
+        interp.register_host(XGETBV, |_, args| {
+            assert_eq!(args[0].as_u64() as u32, 0, "xgetbv reads XCR0");
+            xgetbvs.set(xgetbvs.get() + 1);
+            Ok(vec![Val::i64(xcr0 as i64)])
+        });
+        let out = interp.call("masked", &[Val::i32(leaf as i32), Val::i32(sub as i32)]).unwrap();
+        let regs = [0, 1, 2, 3].map(|i| out[i].as_u64() as u32);
+        drop(interp);
+        (regs, xgetbvs.get())
+    }
+
+    /// The registers a CPU with every feature bit set reports through the
+    /// masks of `expose`.
+    fn expected(leaf: u32, sub: u32, osxsave: bool, expose: X86Expose) -> [u32; 4] {
+        let ecx = if leaf == 1 && !osxsave { !(1 << 27) } else { u32::MAX };
+        let keep = |reg| x86_cpuid_keep_mask_for(leaf, sub, reg, expose);
+        match leaf {
+            1 => [u32::MAX, u32::MAX, ecx & keep(CpuidReg::Ecx), u32::MAX],
+            7 if sub == 0 => [0, keep(CpuidReg::Ebx), keep(CpuidReg::Ecx), 0],
+            7 => [0; 4],
+            0x8000_0001 => [u32::MAX, u32::MAX, keep(CpuidReg::Ecx), u32::MAX],
+            _ => [u32::MAX; 4],
+        }
+    }
+
+    const LEAVES: [(u32, u32); 6] = [(0, 0), (1, 0), (7, 0), (7, 1), (0x8000_0001, 0), (0xd, 1)];
+    const AVX512F: u32 = 1 << 16;
+    const F16C: u32 = 1 << 29;
+
+    /// AVX-512 (and F16C) bits are kept only when the OS saves the opmask
+    /// and `zmm` state, and `xgetbv` never runs without OSXSAVE.
+    #[test]
+    fn avx512_bits_need_osxsave_and_xcr0_state() {
+        let opt = X86Expose::parse("avx512");
+        let without = X86Expose { avx512: false, ..opt };
+        let m = masked_cpuid_module(opt);
+        for (osxsave, xcr0, os_saves) in [
+            (false, 0xE7, false),
+            (true, 0xE7, true),
+            (true, 0xFF, true),
+            (true, 0x07, false),
+            (true, 0xE3, false),
+            (true, 0x66, false),
+        ] {
+            for (leaf, sub) in LEAVES {
+                let (regs, xgetbvs) = run(&m, leaf, sub, osxsave, xcr0);
+                let gated = leaf == 1 || (leaf == 7 && sub == 0);
+                assert_eq!(xgetbvs, usize::from(gated && osxsave), "xgetbv runs (leaf {leaf:#x}.{sub}, osxsave {osxsave})");
+                let want = expected(leaf, sub, osxsave, if os_saves { opt } else { without });
+                assert_eq!(regs, want, "leaf {leaf:#x}.{sub}, osxsave {osxsave}, xcr0 {xcr0:#x}");
+            }
+            assert_eq!(run(&m, 7, 0, osxsave, xcr0).0[1] & AVX512F != 0, os_saves, "AVX512F, xcr0 {xcr0:#x}");
+            assert_eq!(run(&m, 1, 0, osxsave, xcr0).0[2] & F16C != 0, os_saves, "F16C, xcr0 {xcr0:#x}");
+        }
+
+        // `xgetbv` sits in a block of its own, behind the OSXSAVE branch.
+        let ir = m.to_string();
+        let blocks: Vec<&str> = ir.split("\nblock").collect();
+        let with_xgetbv: Vec<&&str> = blocks.iter().filter(|b| b.contains(&format!("call @{XGETBV}("))).collect();
+        assert_eq!(with_xgetbv.len(), 1, "{ir}");
+        assert!(!blocks[1].contains(&format!("call @{XGETBV}(")), "xgetbv in the entry block:\n{ir}");
+    }
+
+    /// Without the opt-in the masking is straight-line code that never
+    /// reads `XCR0`, and AVX-512 stays masked whatever the OS saves.
+    #[test]
+    fn default_expose_never_reads_xcr0() {
+        for expose in [X86Expose::DEFAULT, X86Expose::PHASE1, X86Expose::parse("avx,avx2,fma")] {
+            assert!(!expose.avx512);
+            let m = masked_cpuid_module(expose);
+            let ir = m.to_string();
+            assert!(!ir.contains(&format!("call @{XGETBV}(")), "{ir}");
+            assert_eq!(ir.matches("\nblock").count(), 1, "one block:\n{ir}");
+            for (leaf, sub) in LEAVES {
+                for osxsave in [false, true] {
+                    let (regs, xgetbvs) = run(&m, leaf, sub, osxsave, 0xFF);
+                    assert_eq!(xgetbvs, 0);
+                    assert_eq!(regs, expected(leaf, sub, osxsave, expose), "leaf {leaf:#x}.{sub}");
+                }
+            }
+            assert_eq!(run(&m, 7, 0, true, 0xFF).0[1] & AVX512F, 0);
+            assert_eq!(run(&m, 1, 0, true, 0xFF).0[2] & F16C, 0);
+        }
     }
 }

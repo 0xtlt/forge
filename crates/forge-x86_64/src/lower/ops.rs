@@ -3305,6 +3305,7 @@ impl<'a> Lower<'a> {
             | K::EvexInsert
             | K::EvexTernary
             | K::EvexTernaryImm
+            | K::EvexMadd52
             | K::EvexShiftCount
             | K::EvexCmpMask
             | K::EvexBlendMask

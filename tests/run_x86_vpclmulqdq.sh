@@ -1,12 +1,13 @@
 #!/bin/sh
-# Carry-less multiplies against a scalar model, and the run-time detection of
-# VPCLMULQDQ: LLVM and Forge must detect it on the same CPUs. Forge's build
-# runs the 256-bit form as one VEX.256 instruction when the CPU has it; its
-# FORGE_NO_V256=1 FORGE_NO_V512=1 build and the 512-bit form multiply each
-# 128-bit lane with PCLMULQDQ, so they run on any CPU with AVX (--run-256,
-# --run-512). Forge's default build keeps the 512-bit form's vectors in `zmm`
-# registers, so it runs it only when the CPU has AVX-512F and VPCLMULQDQ
-# (tests/x86_host.sh).
+# Carry-less multiplies and CRC-style folds against a scalar model, and the
+# run-time detection of VPCLMULQDQ: LLVM and Forge must detect it on the same
+# CPUs. Forge's build runs the 256-bit form as one VEX.256 instruction when
+# the CPU has it, and the 512-bit form as one EVEX.512 instruction, with the
+# XORs of the AVX512VL fold fused into `vpternlogq`, so it runs them
+# (--run-512) only when the CPU has AVX-512F, AVX512VL and VPCLMULQDQ
+# (tests/x86_host.sh). Its FORGE_NO_V256=1 FORGE_NO_V512=1 build
+# multiplies each 128-bit lane with PCLMULQDQ, so it runs everything on any
+# CPU with AVX (--run-256, --run-512).
 #
 # RUNNER runs the binaries (an emulator for a CPU the host does not have;
 # HOST_AVX512=1 when it has AVX-512).
@@ -32,7 +33,7 @@ if [ "$REQUIRE_VPCLMULQDQ" = "1" ]; then
     require=--require-vpclmulqdq
 fi
 zmm=
-if host_has avx512f vpclmulqdq; then
+if host_has avx512f avx512vl vpclmulqdq; then
     zmm=--run-512
 fi
 detected() {
@@ -93,6 +94,22 @@ if command -v objdump >/dev/null 2>&1; then
     fi
     if grep -Eq '[[:space:]]vpclmul(qdq|[lh]q[lh]qdq)[[:space:]].*ymm' "$OUT/forge-nov256-2.asm"; then
         echo "unexpected VEX.256 vpclmulqdq in $OUT/forge-nov256-2.asm" >&2
+        exit 1
+    fi
+    # The 512-bit multiplies are EVEX.512 instructions, and the XORs of the
+    # AVX512VL fold one `vpternlogq $0x96` (the 512-bit fold's operands
+    # still pass through stack slots, so its XORs stay `vpxorq`); without
+    # V512 there is no `zmm`, `k` or EVEX.
+    own_asm "$OUT/forge-2.asm" x86_vpclmulqdq > "$OUT/forge-2.own.asm"
+    own_asm "$OUT/forge-nov256-2.asm" x86_vpclmulqdq > "$OUT/forge-nov256-2.own.asm"
+    for want in 'vpclmul(qdq|[lh]q[lh]qdq)[[:space:]]+zmm' 'vpternlogq[[:space:]]+ymm.*0x96'; do
+        if ! grep -Eq "[[:space:]]$want" "$OUT/forge-2.own.asm"; then
+            echo "expected $want in $OUT/forge-2.own.asm" >&2
+            exit 1
+        fi
+    done
+    if grep -Eq 'zmm|vpternlog|\{k[0-7]\}|kmov' "$OUT/forge-nov256-2.own.asm"; then
+        echo "unexpected AVX-512 instruction in $OUT/forge-nov256-2.own.asm" >&2
         exit 1
     fi
     echo "x86 VPCLMULQDQ disassembly check: OK"

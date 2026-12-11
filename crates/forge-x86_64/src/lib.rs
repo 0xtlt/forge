@@ -399,6 +399,14 @@ pub fn isa_with_tls(triple: Triple, tls: TlsOptions) -> Box<dyn TargetIsa> {
     Box::new(X64Isa::new(triple).with_tls(tls))
 }
 
+/// `FORGE_NO_V512=1` (as the frontend reads it: set, non-empty, not `0`):
+/// no `EVEX` instruction the IR did not ask for, such as the three-way XOR
+/// of [`lower`]'s `fuse_xor3`, so that such a build has none at all.
+pub(crate) fn no_v512() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("FORGE_NO_V512").is_ok_and(|v| !v.is_empty() && v != "0"))
+}
+
 /// `FORGE_NO_TAIL_CALLS=1` keeps calls in tail position as `call` + `ret`.
 pub(crate) fn no_tail_calls() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
