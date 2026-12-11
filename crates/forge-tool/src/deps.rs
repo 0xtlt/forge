@@ -166,15 +166,31 @@ fn parse_dep(key: &str, item: &toml_edit::Item, kind: Kind, target: Option<&str>
     if let Some(v) = s("version") {
         dep.req = Some(v);
     }
+    // The source: a path or git checkout, or a registry. Cargo reserves
+    // `crates-io` for the default registry and accepts its index URLs, so
+    // naming either explicitly is still crates.io, not an alternative.
     if let Some(p) = s("path") {
         dep.source = Source::Path;
         dep.path = Some(workspace_path(base, Path::new(&p)));
     } else if t.get("git").is_some() {
         dep.source = Source::Git;
-    } else if t.get("registry").is_some() || t.get("registry-index").is_some() {
+    } else if let Some(name) = s("registry")
+        && name != "crates-io"
+    {
+        dep.source = Source::OtherRegistry;
+    } else if let Some(url) = s("registry-index")
+        && !is_crates_io_index(&url)
+    {
         dep.source = Source::OtherRegistry;
     }
     dep
+}
+
+/// Whether a `registry-index` URL is crates.io's: the git index or the
+/// sparse one (Cargo accepts either, with or without `sparse+`).
+fn is_crates_io_index(url: &str) -> bool {
+    let url = url.strip_prefix("sparse+").unwrap_or(url).trim_end_matches('/');
+    url == "https://github.com/rust-lang/crates.io-index" || url == "https://index.crates.io"
 }
 
 fn dep_tables(doc: &toml_edit::Document<String>) -> Vec<(Kind, Option<String>, &dyn toml_edit::TableLike)> {
@@ -222,6 +238,16 @@ fn table_deps(text: &str, table: &dyn toml_edit::TableLike, kind: Kind, target: 
         .collect()
 }
 
+/// The tables of `key`: `[[key]]`, or the inline `key = [{ ... }]` Cargo
+/// also accepts.
+fn item_tables<'a>(doc: &'a toml_edit::Document<String>, key: &str) -> Vec<&'a dyn toml_edit::TableLike> {
+    match doc.get(key) {
+        Some(toml_edit::Item::ArrayOfTables(a)) => a.iter().map(|t| t as &dyn toml_edit::TableLike).collect(),
+        Some(item) => item.as_array().map(|a| a.iter().filter_map(|v| v.as_inline_table()).map(|t| t as &dyn toml_edit::TableLike).collect()).unwrap_or_default(),
+        None => Vec::new(),
+    }
+}
+
 pub fn load_package(manifest: &Path, ws: Option<&Workspace>) -> Result<Package, String> {
     let (text, doc) = read_doc(manifest)?;
     let pkg = doc.get("package").ok_or_else(|| format!("{}: no [package]", shown(manifest)))?;
@@ -242,42 +268,113 @@ pub fn load_package(manifest: &Path, ws: Option<&Workspace>) -> Result<Package, 
     };
     let mut dev_targets = Vec::new();
     for section in ["test", "bench", "example"] {
-        if let Some(list) = doc.get(section).and_then(|t| t.as_array_of_tables()) {
-            dev_targets.extend(list.iter().filter_map(|t| t.get("path").and_then(|p| p.as_str())).map(|p| dir.join(p)));
+        for t in item_tables(&doc, section) {
+            if let Some(p) = t.get("path").and_then(|p| p.as_str()) {
+                dev_targets.push(dir.join(p));
+            }
         }
     }
     let version = pkg.get("version").and_then(|v| v.as_str()).map(str::to_string);
     Ok(Package { name, version, manifest: manifest.to_path_buf(), deps, build_script, dev_targets, ignored })
 }
 
-/// A `members` pattern: `*` and `?` match within one path component.
+/// A `members` pattern: `*`, `?` and `[...]` match within one path
+/// component, `**` any number of them.
 fn glob(root: &Path, pattern: &str) -> Vec<PathBuf> {
+    /// A `[...]` class at the start of `p`: whether `c` is in it, and the
+    /// pattern after the closing `]`. `None` for a malformed class, which
+    /// then matches a literal `[`.
+    fn class(p: &[u8], c: u8) -> Option<(bool, &[u8])> {
+        let in_set = |set: &[u8]| {
+            let mut hit = false;
+            let mut i = 0;
+            while i < set.len() {
+                if i + 3 <= set.len() && set[i + 1] == b'-' {
+                    hit |= set[i] <= c && c <= set[i + 2];
+                    i += 3;
+                } else {
+                    hit |= set[i] == c;
+                    i += 1;
+                }
+            }
+            hit
+        };
+        // As the glob crate Cargo uses: `[abc]`, `[a-z]`, `[!abc]`; the first
+        // character may be `]` and `^` is not a negation.
+        if let Some(body) = p.strip_prefix(b"!") {
+            let j = body.get(1..)?.iter().position(|&b| b == b']')?;
+            Some((!in_set(&body[..1 + j]), &body[2 + j..]))
+        } else {
+            let j = p.get(1..)?.iter().position(|&b| b == b']')?;
+            Some((in_set(&p[..1 + j]), &p[2 + j..]))
+        }
+    }
     fn matches(p: &[u8], s: &[u8]) -> bool {
         match (p.first(), s.first()) {
             (None, None) => true,
             (Some(b'*'), _) => matches(&p[1..], s) || (!s.is_empty() && matches(p, &s[1..])),
             (Some(b'?'), Some(_)) => matches(&p[1..], &s[1..]),
+            (Some(b'['), Some(c)) => match class(&p[1..], *c) {
+                Some((hit, rest)) => hit && matches(rest, &s[1..]),
+                None => *c == b'[' && matches(&p[1..], &s[1..]),
+            },
             (Some(a), Some(b)) if a == b => matches(&p[1..], &s[1..]),
             _ => false,
         }
     }
+    /// Every directory below `dir`, in name order. A link back to an ancestor
+    /// is not followed, so a directory cycle ends.
+    fn below(dir: &Path, ancestors: &mut Vec<PathBuf>, out: &mut Vec<PathBuf>) {
+        let Ok(entries) = fs::read_dir(dir) else { return };
+        let mut found: Vec<PathBuf> = entries.flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect();
+        found.sort();
+        for path in found {
+            out.push(path.clone());
+            let id = path.canonicalize().unwrap_or_else(|_| path.clone());
+            if ancestors.contains(&id) {
+                continue;
+            }
+            ancestors.push(id);
+            below(&path, ancestors, out);
+            ancestors.pop();
+        }
+    }
+    let parts: Vec<&str> = pattern.split('/').filter(|p| !p.is_empty() && *p != ".").collect();
     let mut dirs = vec![root.to_path_buf()];
-    for part in pattern.split('/').filter(|p| !p.is_empty() && *p != ".") {
+    for (i, part) in parts.iter().enumerate() {
         let mut next = Vec::new();
-        for d in &dirs {
-            if part.contains(['*', '?']) {
-                let Ok(entries) = fs::read_dir(d) else { continue };
-                // `is_dir` follows links: Cargo keeps a member behind a symlinked directory.
-                let mut found: Vec<PathBuf> = entries.flatten().filter(|e| e.path().is_dir() && matches(part.as_bytes(), e.file_name().as_encoded_bytes())).map(|e| e.path()).collect();
-                found.sort();
-                next.extend(found);
-            } else {
-                next.push(d.join(part));
+        if *part == "**" {
+            // As the glob crate Cargo uses: `**` matches zero or more whole
+            // components, and a trailing `**` every directory below the one it
+            // starts at, not that directory itself.
+            let last = i + 1 == parts.len();
+            for d in &dirs {
+                if !last {
+                    next.push(d.clone());
+                }
+                let mut ancestors = vec![d.canonicalize().unwrap_or_else(|_| d.clone())];
+                below(d, &mut ancestors, &mut next);
+            }
+            next.sort();
+            next.dedup();
+        } else {
+            for d in &dirs {
+                if part.contains(['*', '?', '[']) {
+                    let Ok(entries) = fs::read_dir(d) else { continue };
+                    // `is_dir` follows links: Cargo keeps a member behind a symlinked directory.
+                    let mut found: Vec<PathBuf> = entries.flatten().filter(|e| e.path().is_dir() && matches(part.as_bytes(), e.file_name().as_encoded_bytes())).map(|e| e.path()).collect();
+                    found.sort();
+                    next.extend(found);
+                } else {
+                    next.push(d.join(part));
+                }
             }
         }
         dirs = next;
     }
-    dirs
+    // Cargo falls back to the pattern as a literal path when it matches
+    // nothing: a directory may be named like the pattern, brackets and all.
+    if dirs.is_empty() { vec![root.join(pattern)] } else { dirs }
 }
 
 fn load_workspace(manifest: &Path, with_members: bool) -> Result<Workspace, String> {
@@ -1350,7 +1447,12 @@ fn outdated(o: &OutdatedOpts) -> Result<i32, String> {
             if let Some(version) = &project {
                 transitive.remove(&(d.package.clone(), version.clone()));
             }
-            rows.push(Row { package: Some(p.name.clone()), kind: Some(d.kind), target: d.target.clone(), result: classify(&d.key, project, &req, releases) });
+            let mut result = classify(&d.key, project, &req, releases);
+            if lock.is_none() {
+                // Without a lock file, the version cargo would lock.
+                result.project.clone_from(&result.compat);
+            }
+            rows.push(Row { package: Some(p.name.clone()), kind: Some(d.kind), target: d.target.clone(), result });
         }
     }
     for (name, v) in &transitive {
@@ -1782,6 +1884,36 @@ serde = { workspace = true }
     }
 
     #[test]
+    fn inline_target_tables_are_dev_targets() {
+        let dir = crate::private_tmp::PrivateDir::new("inline-target-test").unwrap();
+        let root = dir.path();
+        let write = |rel: &str, text: &str| {
+            let p = root.join(rel);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(p, text).unwrap();
+        };
+        write(
+            "Cargo.toml",
+            r#"test = [{ name = "it", path = "checks/it.rs" }]
+bench = [{ name = "perf", path = "perf/bench.rs" }]
+
+[package]
+name = "inline-target"
+version = "0.1.0"
+
+[dev-dependencies]
+fx-inline = "1"
+"#,
+        );
+        write("src/lib.rs", "pub fn f() {}\n");
+        write("checks/it.rs", "fn t() { fx_inline::go(); }\n");
+        write("perf/bench.rs", "fn b() { fx_inline::go(); }\n");
+        let pkg = load_package(&root.join("Cargo.toml"), None).unwrap();
+        assert_eq!(pkg.dev_targets, [root.join("checks/it.rs"), root.join("perf/bench.rs")]);
+        assert!(find_unused(&pkg).is_empty());
+    }
+
+    #[test]
     fn globs_members() {
         let dir = crate::private_tmp::PrivateDir::new("glob-test").unwrap();
         for d in ["crates/a", "crates/b", "crates/bb", "tools/x"] {
@@ -1798,6 +1930,95 @@ serde = { workspace = true }
             assert_eq!(rel(glob(dir.path(), "crates/*")), ["crates/a", "crates/b", "crates/bb", "crates/linked"]);
         }
     }
+
+    #[test]
+    fn an_explicit_crates_io_registry_is_the_default_one() {
+        let dir = crate::private_tmp::PrivateDir::new("explicit-crates-io").unwrap();
+        fs::write(
+            dir.path().join("Cargo.toml"),
+            r#"[package]
+name = "app"
+version = "0.1.0"
+
+[dependencies]
+by-name = { version = "1", registry = "crates-io" }
+by-index = { version = "1", registry-index = "https://github.com/rust-lang/crates.io-index" }
+by-sparse = { version = "1", registry-index = "sparse+https://index.crates.io/" }
+mirror = { version = "1", registry = "my-mirror" }
+other = { version = "1", registry-index = "https://example.com/index" }
+"#,
+        )
+        .unwrap();
+        let pkg = load_package(&dir.path().join("Cargo.toml"), None).unwrap();
+        let source = |key: &str| pkg.deps.iter().find(|d| d.key == key).unwrap().source.clone();
+        // Cargo reserves `crates-io` for the default registry and accepts its
+        // index URLs, so none of these is an alternative registry.
+        assert_eq!(source("by-name"), Source::Registry);
+        assert_eq!(source("by-index"), Source::Registry);
+        assert_eq!(source("by-sparse"), Source::Registry);
+        assert_eq!(source("mirror"), Source::OtherRegistry);
+        assert_eq!(source("other"), Source::OtherRegistry);
+    }
+
+    #[test]
+    fn globs_members_recursively_with_double_star() {
+        let dir = crate::private_tmp::PrivateDir::new("glob-recursive-test").unwrap();
+        let root = dir.path();
+        for d in ["crates/b", "crates/x", "crates/x/bb", "crates/y", "crates/y/z", "crates/y/z/bbb"] {
+            fs::create_dir_all(root.join(d)).unwrap();
+            fs::write(root.join(d).join("Cargo.toml"), "[package]\nname = \"p\"\nversion = \"0.1.0\"\n").unwrap();
+        }
+        // The directories load_workspace keeps: those with a manifest.
+        let members = |pattern: &str| {
+            let mut v: Vec<String> = glob(root, pattern).into_iter().filter(|d| d.join("Cargo.toml").is_file()).map(|p| p.strip_prefix(root).unwrap().to_string_lossy().replace('\\', "/")).collect();
+            v.sort();
+            v
+        };
+        // Cargo's glob crate: a trailing `**` is every directory below, not the base.
+        assert_eq!(members("crates/**"), ["crates/b", "crates/x", "crates/x/bb", "crates/y", "crates/y/z", "crates/y/z/bbb"]);
+        // `**` matches zero or more whole components; `*` stays in one.
+        assert_eq!(members("crates/**/b*"), ["crates/b", "crates/x/bb", "crates/y/z/bbb"]);
+        assert_eq!(members("**/b*"), ["crates/b", "crates/x/bb", "crates/y/z/bbb"]);
+        assert_eq!(members("crates/*"), ["crates/b", "crates/x", "crates/y"]);
+        // Consecutive `**` are one, as in the glob crate.
+        assert_eq!(members("crates/**/**"), members("crates/**"));
+    }
+
+    #[test]
+    fn globs_members_with_cargo_character_classes() {
+        let dir = crate::private_tmp::PrivateDir::new("glob-class-test").unwrap();
+        for d in ["crates/a", "crates/b", "crates/c", "crates/[x]"] {
+            fs::create_dir_all(dir.path().join(d)).unwrap();
+        }
+        let rel = |v: Vec<PathBuf>| v.iter().map(|p| p.strip_prefix(dir.path()).unwrap().to_string_lossy().replace('\\', "/")).collect::<Vec<_>>();
+        // Cargo expands `[...]` sets, ranges and `[!...]` negation in members.
+        assert_eq!(rel(glob(dir.path(), "crates/[ab]")), ["crates/a", "crates/b"]);
+        assert_eq!(rel(glob(dir.path(), "crates/[a-c]")), ["crates/a", "crates/b", "crates/c"]);
+        assert_eq!(rel(glob(dir.path(), "crates/[!a]")), ["crates/b", "crates/c"]);
+        // `^` is a set character, not a negation: only `a` matches `[^a]`.
+        assert_eq!(rel(glob(dir.path(), "crates/[^a]")), ["crates/a"]);
+        // A pattern that matches nothing is its literal path, as in Cargo.
+        assert_eq!(rel(glob(dir.path(), "crates/[x]")), ["crates/[x]"]);
+    }
+
+    #[test]
+    fn globs_members_with_double_star_and_character_classes() {
+        let dir = crate::private_tmp::PrivateDir::new("glob-recursive-class-test").unwrap();
+        let root = dir.path();
+        for d in ["crates/a", "crates/c", "crates/x/b1", "crates/x/c1", "crates/y/z/a2"] {
+            fs::create_dir_all(root.join(d)).unwrap();
+            fs::write(root.join(d).join("Cargo.toml"), "[package]\nname = \"p\"\nversion = \"0.1.0\"\n").unwrap();
+        }
+        let members = |pattern: &str| {
+            let mut v: Vec<String> = glob(root, pattern).into_iter().filter(|d| d.join("Cargo.toml").is_file()).map(|p| p.strip_prefix(root).unwrap().to_string_lossy().replace('\\', "/")).collect();
+            v.sort();
+            v
+        };
+        // `**` reaches every depth and `[...]` still filters the last component.
+        assert_eq!(members("crates/**/[ab]*"), ["crates/a", "crates/x/b1", "crates/y/z/a2"]);
+        assert_eq!(members("crates/**/[!ab]*"), ["crates/c", "crates/x/c1"]);
+    }
+
     #[test]
     fn excludes_are_literal_paths_like_cargo() {
         let dir = crate::private_tmp::PrivateDir::new("exclude-test").unwrap();
