@@ -94,11 +94,14 @@ fn create_root(root: &Path) -> io::Result<()> {
     crate::store::create_private_dir_all(root)?;
     #[cfg(unix)]
     {
-        use std::os::unix::fs::{MetadataExt, PermissionsExt};
-        let md = fs::symlink_metadata(root)?;
-        // SAFETY: `geteuid` cannot fail.
-        if md.is_dir() && md.uid() == unsafe { libc::geteuid() } && md.mode() & 0o077 != 0 {
-            let _ = fs::set_permissions(root, fs::Permissions::from_mode(0o700));
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+        if let Ok(dir) = File::options().read(true).custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW).open(root)
+            && let Ok(md) = dir.metadata()
+            // SAFETY: `geteuid` cannot fail.
+            && md.uid() == unsafe { libc::geteuid() }
+            && md.mode() & 0o077 != 0
+        {
+            let _ = dir.set_permissions(fs::Permissions::from_mode(0o700));
         }
     }
     Ok(())
@@ -2222,6 +2225,7 @@ impl Build {
         }
         let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos());
         let dir = builds.join(format!("{}-{nanos}", std::process::id()));
+        #[cfg_attr(not(unix), allow(unused_mut))]
         let mut private = fs::DirBuilder::new();
         #[cfg(unix)]
         std::os::unix::fs::DirBuilderExt::mode(&mut private, 0o700);
