@@ -362,6 +362,38 @@ fn a_failed_build_fails_the_command_and_writes_nothing() {
 }
 
 #[test]
+fn a_readme_of_another_name_is_packed() {
+    let sandbox = Sandbox::new("named-readme");
+    let project = sandbox.project();
+    fs::create_dir_all(project.join("docs")).unwrap();
+    fs::write(project.join("docs/INTRO.md"), "# intro\n").unwrap();
+    let manifest = project.join("Cargo.toml");
+    let manifest_text = fs::read_to_string(&manifest).unwrap();
+    fs::write(&manifest, manifest_text.replace("edition = \"2021\"", "edition = \"2021\"\nreadme = \"docs/INTRO.md\"")).unwrap();
+    let out = sandbox.dist(&["--dry-run", "--targets", "host"]);
+    let plan = text(&out.stdout);
+    assert!(out.status.success(), "{plan}\n{}", text(&out.stderr));
+    assert!(plan.contains("docs:      README.md, LICENSE, INTRO.md"), "{plan}");
+}
+
+#[test]
+fn a_named_readme_of_a_scanned_name_replaces_it() {
+    let sandbox = Sandbox::new("named-readme-replaces");
+    let project = sandbox.project();
+    fs::create_dir_all(project.join("docs")).unwrap();
+    fs::write(project.join("docs/README.md"), "# docs readme\n").unwrap();
+    let manifest = project.join("Cargo.toml");
+    let manifest_text = fs::read_to_string(&manifest).unwrap();
+    fs::write(&manifest, manifest_text.replace("edition = \"2021\"", "edition = \"2021\"\nreadme = \"docs/README.md\"")).unwrap();
+    let out = sandbox.dist(&["--dry-run", "--targets", "host"]);
+    let plan = text(&out.stdout);
+    assert!(out.status.success(), "{plan}\n{}", text(&out.stderr));
+    // One `README.md`, and it is the one the manifest names.
+    assert_eq!(plan.matches("README.md").count(), 1, "{plan}");
+    assert!(plan.contains("docs:      README.md, LICENSE"), "{plan}");
+}
+
+#[test]
 fn cross_runs_cargo_for_the_target() {
     let sandbox = Sandbox::new("cross");
     let llvm: &[&str] = if std::env::var_os("FORGE_BACKEND").is_none() { &["--llvm"] } else { &[] };

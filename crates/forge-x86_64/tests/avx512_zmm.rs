@@ -1266,3 +1266,39 @@ block0(p: i64):
         .count();
     assert!(reloads_after >= 4, "expected 4 reloads after asm:\n{}", listing(&lines));
 }
+
+/// `simd_fma` of negated inputs (`_mm512_fmsub_ps`, `_mm512_fnmadd_pd`,
+/// ...) is one `vfmsub231`/`vfnmadd231`/`vfnmsub231`: the `fneg` folds into
+/// the instruction instead of a `vpxord` with a sign mask.
+#[test]
+fn evex_fma_folds_negated_inputs() {
+    for (ty, shape) in [("ps", "f32x16"), ("pd", "f64x8")] {
+        for (neg_a, neg_b, neg_c, want) in [
+            (false, false, false, "vfmadd231"),
+            (false, false, true, "vfmsub231"),
+            (true, false, false, "vfnmadd231"),
+            (false, true, true, "vfnmsub231"),
+            (true, true, false, "vfmadd231"),
+        ] {
+            let mut body = String::new();
+            let mut operand = |name: &str, neg: bool| {
+                if neg {
+                    body += &format!("  n{name} = vfneg.{shape} {name}\n");
+                    format!("n{name}")
+                } else {
+                    name.to_string()
+                }
+            };
+            let (a, b, c) = (operand("a", neg_a), operand("b", neg_b), operand("c", neg_c));
+            let ir = format!(
+                "decl @__forge_x86_vfmadd{ty}_512(v512, v512, v512) -> v512 import\nfunc @f(i64) export {F} {{\nblock0(p: i64):\n  a = load.v512 p\n  b = load.v512 p+64\n  c = load.v512 p+128\n{body}  r = call @__forge_x86_vfmadd{ty}_512({a}, {b}, {c})\n  store r, p\n  return\n}}\n"
+            );
+            let cf = ok(SYSV, &ir);
+            let tag = format!("fma-{ty}-{neg_a}-{neg_b}-{neg_c}");
+            let m = format!("{want}{ty}");
+            if let Some(lines) = expect(&tag, &cf, &[(m.as_str(), "zmm")]) {
+                assert!(!lines.iter().any(|l| l.text.starts_with("vpxor") || l.text.starts_with("vxorp")), "{tag}:\n{}", listing(&lines));
+            }
+        }
+    }
+}

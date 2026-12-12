@@ -1809,4 +1809,90 @@ mod tests {
             assert_eq!(c.group_of[0] == c.group_of[1], scoped, "scoped: {scoped}");
         }
     }
+
+    /// Naive reference model of the liveness: a slot is live from its first
+    /// access to its last, so two slots interfere exactly when their
+    /// intervals overlap. Plain `O(n^2)` intervals, independent of the
+    /// word-indexed bitset.
+    fn naive_interference(lifetimes: &[(usize, usize, usize)]) -> Vec<(usize, usize)> {
+        let mut pairs = Vec::new();
+        for (i, &(s, lo, hi)) in lifetimes.iter().enumerate() {
+            for &(t, lo2, hi2) in &lifetimes[i + 1..] {
+                if lo <= hi2 && lo2 <= hi {
+                    pairs.push((s, t));
+                }
+            }
+        }
+        pairs
+    }
+
+    /// More live slots at once than a bitset word holds: 130 slots whose
+    /// lifetimes come from a table, checked against the naive model above.
+    /// Slots 0..=64 and 128 are all live together across the slot-64 word
+    /// boundary, and slot 70 comes and goes inside slot 6's lifetime: a clear
+    /// of the wrong word (slot 70's end clearing slot 6) would drop a pair the
+    /// model says overlaps and let a later slot reuse live memory. Slot 65,
+    /// disjoint from everything, still reuses a group: the optimisation fires.
+    #[test]
+    fn crossing_a_bitset_word_keeps_live_slots_apart() {
+        let n = 130;
+        // (slot, first access, last access): one store at the first, one load
+        // at the last, so the slot is live in between.
+        let mut lifetimes: Vec<(usize, usize, usize)> = Vec::new();
+        for s in 0..65 {
+            lifetimes.push((s, s, 300 + s));
+        }
+        lifetimes.push((128, 65, 365));
+        // In the second word, inside slot 6's lifetime.
+        lifetimes.push((129, 70, 80));
+        lifetimes.push((70, 100, 110));
+        // After every other lifetime: genuinely disjoint.
+        lifetimes.push((65, 400, 410));
+        // Every other slot stays referenced (hence active, so a slot is a
+        // bitset index) in a disjoint tail.
+        let mut t = 500;
+        for s in (65..n).filter(|s| ![65, 70, 128, 129].contains(s)) {
+            lifetimes.push((s, t, t + 1));
+            t += 2;
+        }
+        assert_eq!(lifetimes.len(), n);
+
+        let mut events: Vec<(usize, usize, bool)> = Vec::new(); // (time, slot, load)
+        for &(s, lo, hi) in &lifetimes {
+            events.push((lo, s, false));
+            events.push((hi, s, true));
+        }
+        events.sort_unstable_by_key(|e| e.0);
+
+        let mut f = Function::new("cross_word", Signature::new(&[], &[Type::I64]));
+        let slots: Vec<StackSlot> = (0..n).map(|_| f.create_stack_slot(8, 8)).collect();
+        let mut ssa = SsaState::default();
+        let mut b = FunctionBuilder::new(&mut f, &mut ssa);
+        let entry = b.create_block();
+        b.switch_to_block(entry);
+        let mut acc = b.iconst(Type::I64, 0);
+        for &(_, s, load) in &events {
+            let p = b.stack_addr(slots[s], 0);
+            if load {
+                let v = b.load(Type::I64, MemFlags::trusted(), p, 0);
+                acc = b.iadd(acc, v);
+            } else {
+                let v = b.iconst(Type::I64, s as i64);
+                b.store(MemFlags::trusted(), v, p, 0);
+            }
+        }
+        b.ret(&[acc]);
+
+        let c = color_stack_slots(&f, &make_decls(), None, &vec![8; n], &vec![8; n]);
+        for (a, d) in naive_interference(&lifetimes) {
+            assert_ne!(c.group_of[a], c.group_of[d], "overlapping slots {a} and {d} share group {}", c.group_of[a]);
+        }
+        // Slot 70's end does not clear slot 6: slot 6 is still live, and slot
+        // 129 is touched only in between.
+        assert_ne!(c.group_of[6], c.group_of[70]);
+        assert_ne!(c.group_of[6], c.group_of[129]);
+        // The optimisation still fires for a disjoint slot.
+        assert_eq!(c.group_of[65], c.group_of[0]);
+        assert!(c.groups.len() < n, "{} groups", c.groups.len());
+    }
 }

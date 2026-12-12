@@ -24,7 +24,7 @@ impl Entry {
         assembly_symbols: &[String],
     ) -> Option<Self> {
         let crate::backend::CompileOptions {
-            triple, opt_level, verify, threads, function_sections, private_statics, import_redirects, inline_policy, system_alloc, tls, static_reloc, no_unique_section_names, fold_identical, pgo,
+            triple, opt_level, verify, threads, function_sections, private_statics, import_redirects, inline_policy, system_alloc, tls, frame_pointers, static_reloc, no_unique_section_names, fold_identical, pgo,
         } = opts;
         if *verify || !cfg!(feature = "backend") {
             return None;
@@ -39,7 +39,8 @@ impl Entry {
         // One slot per crate, compiler and target. Its digest covers the
         // complete input even when different variants share that slot.
         let allocator = system_alloc.as_ref().map(|crate::backend::SystemAlloc { names, malloc_align }| (names, malloc_align));
-        let tls = (tls.shared, tls.local_definitions, tls.model as u8);
+        // The frame-pointer policy changes the code as the TLS models do.
+        let tls = (tls.shared, tls.local_definitions, tls.model as u8, *frame_pointers as u8);
         let pgo_key: (u8, Vec<u8>, bool) = match pgo {
             crate::backend::PgoMode::Off => (0, Vec::new(), false),
             crate::backend::PgoMode::Gen { output_path, atomic } => (1, output_path.as_bytes().to_vec(), *atomic),

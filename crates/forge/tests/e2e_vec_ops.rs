@@ -355,6 +355,35 @@ fn select_cases() -> Vec<Case> {
             v.push(vcase(format!("m = vicmp.{s} {cc} a, a\n  r = vselect m, a, a"), None));
         }
     }
+    for s in INT_SHAPES {
+        // The compare's operands swapped, an inverted mask, and a blend
+        // written with ANDs (`_mm_or_si128(_mm_and_si128(m, a),
+        // _mm_andnot_si128(m, b))`): min/max too.
+        for cc in IntCC::ALL {
+            let cc = cc.name();
+            v.push(vcase(format!("m = vicmp.{s} {cc} b, a\n  r = vselect m, a, b"), None));
+            v.push(vcase(format!("m = vicmp.{s} {cc} a, b\n  n = vbnot.{s} m\n  r = vselect n, a, b"), None));
+            v.push(vcase(
+                format!("m = vicmp.{s} {cc} a, b\n  n = vbnot.{s} m\n  t1 = vband.{s} m, a\n  t2 = vband.{s} n, b\n  r = vbor.{s} t1, t2"),
+                None,
+            ));
+        }
+    }
+    // `(m & x) | (!m & y)` (`vbslq_*`), the mask any bit pattern: `bsl`.
+    for (t1, t2, or) in [
+        ("vband.i8x16 c, a", "vband.i8x16 b, n", "vbor.i8x16 t1, t2"),
+        ("vband.i32x4 a, c", "vband.i32x4 n, b", "vbor.i32x4 t2, t1"),
+        ("vband.i64x2 c, a", "vband.i16x8 n, b", "vbor.i8x16 t2, t1"),
+    ] {
+        v.push(vcase(format!("n = vbnot.i8x16 c\n  t1 = {t1}\n  t2 = {t2}\n  r = {or}"), None));
+    }
+    // ... with an AND, the mask or its inverse living on.
+    for live in ["t1", "c", "n"] {
+        v.push(vcase(
+            format!("n = vbnot.i8x16 c\n  t1 = vband.i8x16 c, a\n  t2 = vband.i8x16 n, b\n  o = vbor.i8x16 t1, t2\n  r = vbxor.i8x16 o, {live}"),
+            None,
+        ));
+    }
     for s in FLOAT_SHAPES {
         for cc in ["ne", "uno", "lt", "ord"] {
             v.push(vcase(format!("m = vfcmp.{s} {cc} a, b\n  r = vselect m, a, b"), Some(s)));
@@ -675,6 +704,37 @@ fn vec_select() {
 fn vec_reductions() {
     require_cc!();
     run_cases("vec_reduce", &reduce_cases());
+}
+
+/// Tests of all 128 bits against zero (`ptest` on x86-64):
+/// `_mm_testz_si128(a, b)`, `_mm_testc_si128(a, b)` and the zero test of a
+/// vector as instcombine leaves them, as a value and as a branch, and
+/// `simd_reduce_any`; on every pair of vectors that are zero, one bit at
+/// either end of either lane, all ones or alternating bits.
+#[test]
+fn vec_zero_tests() {
+    require_cc!();
+    let lanes = "l0 = extractlane.i64x2 v, 0\n  l1 = extractlane.i64x2 v, 1\n  x = bor l0, l1";
+    let mut cases = Vec::new();
+    for pre in ["v = vband.i64x2 a, b", "n = vbnot.i64x2 a\n  v = vband.i64x2 n, b", "n = vbnot.i8x16 b\n  v = vband.i32x4 a, n", "v = vbxor.i8x16 a, b"] {
+        for cc in ["eq", "ne"] {
+            cases.push(scase(format!("{pre}\n  {lanes}\n  z = iconst.i64 0\n  r = icmp {cc} x, z"), Type::I8));
+        }
+        cases.push(scase(
+            format!("{pre}\n  {lanes}\n  brif x, block1, block2\nblock1:\n  one = iconst.i64 1\n  return one\nblock2:\n  r = iconst.i64 2"),
+            Type::I64,
+        ));
+    }
+    for s in INT_SHAPES {
+        let t = s.lane_ty();
+        for cc in ["eq", "ne"] {
+            cases.push(scase(format!("m = vreduce_umax.{s} a\n  z = iconst.{t} 0\n  r = icmp {cc} m, z"), Type::I8));
+        }
+    }
+    let alt = 0x5555_5555_5555_5555_5555_5555_5555_5555u128;
+    let vs = [0, 1, 1 << 63, 1 << 64, 1 << 127, u128::MAX, alt, !alt, !1, !(1 << 127), 0x80 << 56];
+    let ins: Vec<[u128; 3]> = vs.iter().flat_map(|&a| vs.iter().map(move |&b| [a, b, !a])).collect();
+    run_cases_with("vec_zero_tests", &cases, &ins);
 }
 
 #[test]
@@ -1111,6 +1171,75 @@ int main(void) {
     c += "  }\n  printf(\"checked %d bad %d\\n\", checked, bad);\n  return 0;\n}\n";
     for (opt, tag) in [(forge::OptLevel::O0, "o0"), (forge::OptLevel::O2, "o2")] {
         let out = common::run_opt(&format!("neon_shift_insert_{tag}"), &ir, &c, opt);
+        assert!(out.trim_end().ends_with("bad 0"), "{tag}:\n{out}");
+    }
+}
+
+/// AArch64 SHA-3 `xar` (`__forge_a64_xar_<imm6>`): verifies edge immediates,
+/// both 64-bit lanes, live operands, and aliased operands at O0 and O2.
+#[cfg(target_arch = "aarch64")]
+#[test]
+fn aarch64_crypto_xar() {
+    if !std::arch::is_aarch64_feature_detected!("sha3") {
+        return;
+    }
+    let imms: &[u8] = &[0, 1, 7, 32, 63];
+    let mut ir = String::new();
+    let mut c = String::from(
+        "#include <arm_neon.h>\n#include <stdint.h>\n#include <stdio.h>\n#include <string.h>\n\
+         typedef uint64x2_t V;\n",
+    );
+    for &imm in imms {
+        ir += &format!("decl @__forge_a64_xar_{imm}(v128, v128) -> v128 import\n");
+        ir += &format!(
+            "func @xar_{imm}(v128, v128) -> v128 export {{\nblock0(a: v128, b: v128):\n  r = call @__forge_a64_xar_{imm}(a, b)\n  return r\n}}\n"
+        );
+        c += &format!("V xar_{imm}(V, V);\n");
+    }
+    ir += "func @xar_live(v128, v128) -> v128 export {\nblock0(a: v128, b: v128):\n  r = call @__forge_a64_xar_63(a, b)\n  t = vbxor.i64x2 r, a\n  u = vbxor.i64x2 t, b\n  return u\n}\n";
+    ir += "func @xar_alias(v128) -> v128 export {\nblock0(a: v128):\n  r = call @__forge_a64_xar_7(a, a)\n  return r\n}\n";
+    c += "V xar_live(V, V);\nV xar_alias(V);\n";
+    c += r#"
+static uint64_t ror64(uint64_t x, unsigned n) {
+  return (n == 0) ? x : ((x >> n) | (x << (64 - n)));
+}
+int main(void) {
+  static const uint64_t A[3][2] = {
+    {0x0123456789abcdefULL, 0xfedcba9876543210ULL},
+    {0x8000000000000001ULL, 0x0000000000000000ULL},
+    {0xffffffffffffffffULL, 0xdeadbeefcafebabeULL},
+  };
+  static const uint64_t B[3][2] = {
+    {0x5555555555555555ULL, 0xaaaaaaaaaaaaaaaaULL},
+    {0x0000000000000001ULL, 0x8000000000000000ULL},
+    {0x13579bdf2468ace0ULL, 0x9e3779b97f4a7c15ULL},
+  };
+  int bad = 0, checked = 0;
+  for (int i = 0; i < 3; i++) {
+    V va = vld1q_u64(A[i]), vb = vld1q_u64(B[i]);
+    uint64_t got[2];
+"#;
+    for &imm in imms {
+        c += &format!(
+            "    checked++; vst1q_u64(got, xar_{imm}(va, vb));\n\
+             if (got[0] != ror64(A[i][0] ^ B[i][0], {imm}) || got[1] != ror64(A[i][1] ^ B[i][1], {imm})) {{ bad++; printf(\"xar_{imm} %d\\n\", i); }}\n"
+        );
+    }
+    c += r#"
+    checked++;
+    vst1q_u64(got, xar_live(va, vb));
+    if (got[0] != (ror64(A[i][0] ^ B[i][0], 63) ^ A[i][0] ^ B[i][0]) ||
+        got[1] != (ror64(A[i][1] ^ B[i][1], 63) ^ A[i][1] ^ B[i][1])) { bad++; printf("xar_live %d\n", i); }
+    checked++;
+    vst1q_u64(got, xar_alias(va));
+    if (got[0] != 0 || got[1] != 0) { bad++; printf("xar_alias %d\n", i); }
+  }
+  printf("checked %d bad %d\n", checked, bad);
+  return 0;
+}
+"#;
+    for (opt, tag) in [(forge::OptLevel::O0, "o0"), (forge::OptLevel::O2, "o2")] {
+        let out = common::run_opt(&format!("a64_crypto_xar_{tag}"), &ir, &c, opt);
         assert!(out.trim_end().ends_with("bad 0"), "{tag}:\n{out}");
     }
 }

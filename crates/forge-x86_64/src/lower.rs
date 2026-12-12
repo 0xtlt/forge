@@ -108,6 +108,11 @@ pub struct LowerCtx {
     pub consts256: Vec<[u64; 4]>,
     /// ELF thread-local options (`None` on other formats).
     pub tls: Option<forge_codegen::TlsOptions>,
+    /// Which functions keep their `rbp` frame record.
+    pub frame_pointers: forge_codegen::FramePointers,
+    /// An inline asm block uses the stack or names the frame pointer: the
+    /// function keeps its frame record.
+    pub asm_stack: bool,
     // per value
     vreg_of: Vec<u32>,
     uses: Vec<u32>,
@@ -308,6 +313,42 @@ fn sext_bits(v: u64, bits: u32) -> i64 {
     if bits >= 64 { v as i64 } else { ((v << (64 - bits)) as i64) >> (64 - bits) }
 }
 
+/// A scalar `select (fcmp lt|gt x, y), a, b` that is exactly one
+/// `minss`/`maxss` (`minsd`/`maxsd`): `(max, rn, rm)` for `rd = rn op rm`.
+///
+/// `minss rn, rm` is `rn < rm ? rn : rm` and `maxss rn, rm` is
+/// `rn > rm ? rn : rm`, bit for bit: a NaN on either side, or two zeros,
+/// gives `rm` unchanged, as the select gives its second arm when the
+/// ordered comparison is false. So `x < y ? x : y` is `minss x, y`, and
+/// `x < y ? y : x`, which is `y > x ? y : x`, is `maxss y, x` (the same with
+/// `gt`). `f32::clamp` is two of them once if-converted (`if x < min { min }`
+/// is `maxss min, x`, then `if x > max { max }` is `minss max, x`), which
+/// keeps its NaN (`self` unchanged) and `-0.0` (`(-0.0).clamp(0.0, 1.0)` is
+/// `-0.0`) results. The condition is not read: the comparison is left to
+/// its other uses, if any.
+pub(crate) fn select_min_max(f: &Function, cond: Value, a: Value, b: Value) -> Option<(bool, Value, Value)> {
+    if !matches!(f.value_type(a), Type::F32 | Type::F64) {
+        return None;
+    }
+    let &InstData::Fcmp { cc, args: [x, y] } = f.value_inst_data(f.resolve(cond))? else { return None };
+    let lt = match cc {
+        FloatCC::Lt => true,
+        FloatCC::Gt => false,
+        _ => return None,
+    };
+    let (x, y, a, b) = (f.resolve(x), f.resolve(y), f.resolve(a), f.resolve(b));
+    if x == y {
+        return None;
+    }
+    if (a, b) == (x, y) {
+        Some((!lt, x, y))
+    } else if (a, b) == (y, x) {
+        Some((lt, y, x))
+    } else {
+        None
+    }
+}
+
 fn is_iconst_val(f: &Function, v: Value) -> bool {
     let v = f.resolve(v);
     match f.value_inst_data(v) {
@@ -442,6 +483,7 @@ impl<'a> Lower<'a> {
         c.outgoing_align = 16;
         c.volatile_imm_store = false;
         c.has_calls = false;
+        c.asm_stack = false;
         c.has_v256_call_ret = false;
         c.has_v512_call_ret = false;
         c.consts512.clear();
@@ -556,7 +598,15 @@ impl<'a> Lower<'a> {
                         }
                     }
                 }
-                if let InstData::Select { cond, .. } | InstData::Brif { cond, .. } = *d {
+                // A select that is a float min or max does not read its
+                // condition (see `select_min_max`).
+                let min_max = matches!(*d, InstData::Select { cond, args: [a, b] } if select_min_max(f, cond, a, b).is_some());
+                if min_max && let InstData::Select { cond, .. } = *d {
+                    let cv = f.resolve(cond).index();
+                    c.uses[cv] -= 1;
+                    c.other_uses[cv] -= 1;
+                }
+                if !min_max && let InstData::Select { cond, .. } | InstData::Brif { cond, .. } = *d {
                     let cv = f.resolve(cond);
                     if f.value_inst(cv).is_some_and(|di| c.inst_block[di.index()] == b.0) {
                         c.non_cond_uses[cv.index()] += 1;
@@ -1139,7 +1189,63 @@ impl<'a> Lower<'a> {
             self.stack_addr(r, slot, offset);
             return r;
         }
+        if let Some(wide) = self.low_half_source(v) {
+            self.c.uses[wide.index()] += 1;
+            self.consume(v);
+            return self.reg(wide);
+        }
+        if let Some((d, wide)) = self.sinkable_high_half(v) {
+            // Extracted next to its only user: the vector (live up to here
+            // anyway when its low half is read later) stands for both
+            // halves, where extracting every high half where the IR has it
+            // holds a register for each until its use.
+            self.fuse(d);
+            let rn = self.reg(wide);
+            let rd = self.vreg(v);
+            self.emit(MInst::VHalfHi { rd, rn });
+            return rd;
+        }
         self.vreg(v)
+    }
+
+    /// The `vhalf.hi` defining `v` and its 256-bit vector, when `v` has
+    /// one use, by the instruction of this block being lowered.
+    fn sinkable_high_half(&self, v: Value) -> Option<(Inst, Value)> {
+        let d = self.f.value_inst(v)?;
+        let InstData::VHalf { hi: true, arg } = *self.f.inst(d) else { return None };
+        let arg = self.f.resolve(arg);
+        (self.ty(arg) == Type::V256
+            && !self.is_half(arg)
+            && self.c.uses[v.index()] == 1
+            && self.c.inst_block[d.index()] == self.cur_block
+            && !self.c.fused[d.index()]
+            && self.c.hoist_to[d.index()] == NONE)
+            .then_some((d, arg))
+    }
+
+    /// The 256-bit vector whose low half `v` is, when `v` is a `vhalf.lo`
+    /// of this block not yet lowered. The low half of a `ymm` register is
+    /// its `xmm` register, and a `v128` operand reads no more of its
+    /// register than that (the bits above are undefined in a `v128` value:
+    /// a `vhalf.lo` copies the whole register), so the operand reads the
+    /// vector's register. A copy would hold a second register where the
+    /// vector is still live.
+    fn low_half_source(&self, v: Value) -> Option<Value> {
+        let d = self.f.value_inst(v)?;
+        let InstData::VHalf { hi: false, arg } = *self.f.inst(d) else { return None };
+        let arg = self.f.resolve(arg);
+        (self.ty(arg) == Type::V256
+            && !self.is_half(arg)
+            && self.c.inst_block[d.index()] == self.cur_block
+            && !self.c.fused[d.index()]
+            && self.c.hoist_to[d.index()] == NONE)
+            .then_some(arg)
+    }
+
+    /// Whether `v` is a half of a wider vector: a quarter of a 512-bit
+    /// vector is one extract from it (`fold_quarter`), not two.
+    fn is_half(&self, v: Value) -> bool {
+        matches!(self.f.value_inst_data(v), Some(InstData::VHalf { .. }))
     }
 
     /// Win64 keeps rsp fixed for SEH. Round the address inside an oversized
@@ -1911,6 +2017,109 @@ impl<'a> Lower<'a> {
         Some(self.emit_overflow(d, op, args[0], args[1]))
     }
 
+    /// Flags for `x == 0`, where `x` ORs together every bit of a vector
+    /// `v`: a `vreduce_umax` of `v` (`simd_reduce_any`), or the `bor` of the
+    /// two 64-bit lanes of a `v128` (`_mm_testz_si128` and
+    /// `_mm256_testz_si256` after instcombine). A `v128` that ORs or
+    /// `umax`es the two halves of a `v256` tests that `v256` under AVX.
+    /// Emits one `ptest` (`vptest`) and returns the condition that is true
+    /// when `x` is zero:
+    /// * `v = a & b`: `ptest a, b`, `ZF` (`testz`);
+    /// * `v = !a & b`: `ptest a, b`, `CF` (`testc`);
+    /// * else `ptest v, v`, `ZF`.
+    ///
+    /// Fuses nothing when it returns `None`.
+    fn ptest_zero(&mut self, x: Value, user: Inst) -> Option<Cc> {
+        let f = self.f;
+        let d = self.fusable(x, user)?;
+        let vec_ok = |me: &Self, v: Value| match me.ty(v) {
+            Type::V128 => true,
+            Type::V256 => me.c.avx,
+            _ => false,
+        };
+        let v = match *f.inst(d) {
+            InstData::VReduce { op: BinaryOp::Umax, shape, arg } if !shape.is_float() && vec_ok(self, arg) => {
+                self.fuse(d);
+                arg
+            }
+            InstData::Binary { op: BinaryOp::Bor, args: [p, q] } => {
+                let lane = |w: Value| match self.fusable(w, d).map(|e| (e, *f.inst(e))) {
+                    Some((e, InstData::ExtractLane { shape: VecShape::I64x2, lane, arg })) => Some((e, lane, f.resolve(arg))),
+                    _ => None,
+                };
+                let ((e0, l0, v0), (e1, l1, v1)) = (lane(p)?, lane(q)?);
+                if v0 != v1 || l0 == l1 || self.ty(v0) != Type::V128 {
+                    return None;
+                }
+                self.fuse(d);
+                self.fuse(e0);
+                self.fuse(e1);
+                // Both lanes are read by the one test.
+                self.consume(v1);
+                v0
+            }
+            _ => return None,
+        };
+        // The OR (or umax) of the halves of a v256 is zero when it is.
+        let halves = |me: &Self, v: Value| -> Option<(Inst, Inst, Inst, Value)> {
+            if !me.c.avx {
+                return None;
+            }
+            let e = me.fusable(v, user)?;
+            let InstData::VBinary { op: BinaryOp::Bor | BinaryOp::Umax, shape, args: [p, q] } = *f.inst(e) else { return None };
+            if shape.is_float() {
+                return None;
+            }
+            let half = |w: Value| match me.fusable(w, e).map(|h| (h, *f.inst(h))) {
+                Some((h, InstData::VHalf { hi, arg })) if me.ty(arg) == Type::V256 => Some((h, hi, f.resolve(arg))),
+                _ => None,
+            };
+            let ((h0, hi0, w0), (h1, hi1, w1)) = (half(p)?, half(q)?);
+            (w0 == w1 && hi0 != hi1).then_some((e, h0, h1, w0))
+        };
+        let v = match halves(self, v) {
+            Some((e, h0, h1, w)) => {
+                self.fuse(e);
+                self.fuse(h0);
+                self.fuse(h1);
+                self.consume(w);
+                w
+            }
+            None => v,
+        };
+        let wide = self.ty(v) == Type::V256;
+        let mut zero = Cc::E;
+        let (rn, rm) = match self.fusable(v, user).map(|e| (e, *f.inst(e))) {
+            Some((e, InstData::VBinary { op: BinaryOp::Band, shape, args: [p, q] })) if !shape.is_float() => {
+                self.fuse(e);
+                let not = |me: &Self, w: Value| match me.fusable(w, e).map(|n| (n, *f.inst(n))) {
+                    Some((n, InstData::VUnary { op: UnaryOp::Bnot, arg, .. })) => Some((n, arg)),
+                    _ => None,
+                };
+                let (a, b) = match (not(self, p), not(self, q)) {
+                    (Some((n, a)), _) => {
+                        self.fuse(n);
+                        zero = Cc::B;
+                        (a, q)
+                    }
+                    (None, Some((n, a))) => {
+                        self.fuse(n);
+                        zero = Cc::B;
+                        (a, p)
+                    }
+                    (None, None) => (p, q),
+                };
+                (self.reg(a), self.reg(b))
+            }
+            _ => {
+                let r = self.reg(v);
+                (r, r)
+            }
+        };
+        self.emit(MInst::VTest { op: sse::PTEST, wide, rn, rm });
+        Some(zero)
+    }
+
     /// Set flags for a nonzero bitwise AND. A wide single-bit mask fits in
     /// BT's imm8 even when the mask itself would need a MOVABS.
     fn masked_nonzero(&mut self, args: [Value; 2], mask: Option<Inst>, at: Inst) -> Cc {
@@ -2044,6 +2253,12 @@ impl<'a> Lower<'a> {
         }
         // (x & y) ==/!= 0: test
         if matches!(cc, IntCC::Eq | IntCC::Ne) && self.iconst(b) == Some(0) {
+            if let Some(u) = user
+                && let Some(zero) = self.ptest_zero(a, u)
+            {
+                self.consume(b);
+                return if cc == IntCC::Eq { zero } else { zero.invert() };
+            }
             if let Some(u) = user
                 && let Some(d) = self.fusable(a, u)
                 && let InstData::Binary { op: BinaryOp::Band, args } = *self.f.inst(d)
@@ -2208,6 +2423,9 @@ impl<'a> Lower<'a> {
     /// Sets flags for a select/branch condition value; returns the condition
     /// that is true when `cond` is nonzero.
     fn cond_flags(&mut self, cond: Value, user: Inst) -> Cc {
+        if let Some(zero) = self.ptest_zero(cond, user) {
+            return zero.invert();
+        }
         if let Some(d) = self.fusable(cond, user) {
             match *self.f.inst(d) {
                 InstData::Icmp { cc, args } => {

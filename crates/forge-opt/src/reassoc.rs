@@ -11,8 +11,8 @@
 //! (M4: 77 ms -> 49 ms for 1000 buffers of 64 KiB, against 48 ms for LLVM).
 //!
 //! Per block, for each tree of one associative and commutative integer
-//! operation (`iadd`, `band`, `bor`, `bxor`) whose inner nodes have no
-//! other use:
+//! operation (`iadd`, `band`, `bor`, `bxor`, `umin`, `umax`, `smin`,
+//! `smax`) whose inner nodes have no other use:
 //! * the *depth* of a value is the latency of the longest chain of
 //!   instructions of the block that leads to it (0 for what the block
 //!   starts with: parameters, constants, values of other blocks);
@@ -29,7 +29,12 @@
 //! trip: that leaf is there when the block starts but only after the
 //! previous trip's root, whatever depth it has here. It is added last
 //! (`((a + b) + c) + s`), so the trips wait for one addition each instead
-//! of one per leaf; the other leaves keep the order above. `runroll`'s
+//! of one per leaf; the other leaves keep the order above. So is the one
+//! leaf computed from that parameter in the trip, when no other is: the
+//! Wagner-Fischer step `c' = min(min(up + 1, c + 1), diag + cost)` waits
+//! for `c + 1` and two minimums a trip, as `min(min(up + 1, diag + cost),
+//! c + 1)` for one (M4, the `bddicken/languages` Levenshtein distance:
+//! the trip goes from 3.0 cycles to 2.1). `runroll`'s
 //! per-trip sums (`s + ((a0 + a1) + (a2 + a3))`) already add it last and
 //! keep their shape.
 //!
@@ -57,7 +62,18 @@ const MAX_LEAVES: usize = 64;
 
 fn chain_op(f: &Function, i: Inst) -> Option<(BinaryOp, [Value; 2])> {
     match *f.inst(i) {
-        InstData::Binary { op: op @ (BinaryOp::Iadd | BinaryOp::Band | BinaryOp::Bor | BinaryOp::Bxor), args }
+        InstData::Binary {
+            op:
+                op @ (BinaryOp::Iadd
+                | BinaryOp::Band
+                | BinaryOp::Bor
+                | BinaryOp::Bxor
+                | BinaryOp::Umin
+                | BinaryOp::Umax
+                | BinaryOp::Smin
+                | BinaryOp::Smax),
+            args,
+        }
             if f.value_type(f.first_result(i)).is_int() && args.iter().all(|&a| f.iconst_value(a).is_none()) =>
         {
             Some((op, args))
@@ -282,18 +298,276 @@ fn loop_steps(f: &mut Function, two_operand_lanes: bool) -> bool {
     true
 }
 
+/// Integer additions of a loop regrouped around what the loop does not
+/// change, before [`crate::licm`] hoists:
+/// * `(x + k1) + k2`, with `k1` and `k2` invariant in the innermost loop
+///   of the outer addition (defined before it, or constants) and `x` not:
+///   `x + (k1 + k2)`, and LICM computes `k1 + k2` before the loop. One
+///   addition a trip goes (`a(i, j) = (i + j) * (i + j + 1) / 2 + i + 1`
+///   with `j` the counter: `.. + (i + 1)`, the sum the outer loop already
+///   makes for its own counter). Chains of such steps collapse one by one.
+/// * `(x + y) + c` with `c` invariant and both `x` and `y` changed by the
+///   loop, in a block that also computes `x + c` (a counter and its next
+///   value): `y + (x + c)`, the addition `x + y` gone. `x + c` moves up to
+///   the outer addition when it comes after it in the block.
+///
+/// Only an inner addition with no other use is regrouped: the loop never
+/// computes more than it did. Integer addition wraps, so every grouping
+/// gives the same bits.
+pub(crate) fn loop_operands(f: &mut Function) -> bool {
+    if !crate::util::may_have_loops(f) {
+        return false;
+    }
+    let ana = crate::util::analyses_loops(f);
+    let li = ana.li();
+    if li.loops.is_empty() {
+        return false;
+    }
+    let block_loop = li.block_loop.clone();
+    let loop_blocks: Vec<Vec<Block>> = li.loops.iter().map(|l| l.blocks.clone()).collect();
+    drop(ana);
+    f.resolve_all_aliases();
+    let mut iblock = crate::util::inst_blocks(f);
+    let mut uses = f.use_counts();
+    // Sums this pass made of invariants only (still in the loop until LICM),
+    // by the index of that loop, plus one.
+    let mut made: Vec<u32> = vec![0; f.values.len()];
+    let mut in_loop = BitSet::new(f.blocks.len());
+    let mut cur_loop = usize::MAX;
+    let mut changed = false;
+    for bi in 0..f.layout.len() {
+        let b = f.layout[bi];
+        let Some(l) = block_loop.get(b.index()).copied().flatten() else { continue };
+        let l = l as usize;
+        if l != cur_loop {
+            in_loop.clear();
+            for &x in &loop_blocks[l] {
+                in_loop.insert(x.index());
+            }
+            cur_loop = l;
+        }
+        let mut k = 0;
+        while k < f.blocks[b.index()].insts.len() {
+            let i = f.blocks[b.index()].insts[k];
+            k += 1;
+            let tag = l as u32 + 1;
+            let inv = |f: &Function, iblock: &[Block], made: &[u32], v: Value| -> bool {
+                match f.value_def(v) {
+                    ValueDef::Param(pb, _) => !in_loop.contains(pb.index()),
+                    ValueDef::Result(d, _) => {
+                        let db = iblock.get(d.index()).copied().unwrap_or(Block::INVALID);
+                        !db.is_valid()
+                            || !in_loop.contains(db.index())
+                            || made.get(v.index()).copied() == Some(tag)
+                            || matches!(f.inst(d), InstData::Iconst { .. })
+                    }
+                    ValueDef::Alias(_) => false,
+                }
+            };
+            // `(var + inv) << c` -> `(var << c) + (inv << c)` inside a loop
+            // when `var + inv` has one use: LICM hoists `inv << c` (and any
+            // outer invariant base addition), while CSE shares `var << c`.
+            if let InstData::Binary { op: BinaryOp::Ishl, args: [sum, sh] } = *f.inst(i)
+                && let Some(c) = f.iconst_value(sh)
+            {
+                let ty = f.value_type(f.first_result(i));
+                if ty.is_int()
+                    && (1..u64::from(ty.bits())).contains(&(c as u64))
+                    && uses[sum.index()] == 1
+                    && let Some(si) = f.value_inst(sum)
+                    && iblock[si.index()] == b
+                    && let InstData::Binary { op: BinaryOp::Iadd, args: [x0, x1] } = *f.inst(si)
+                    && f.value_type(sum) == ty
+                {
+                    let i0 = inv(f, &iblock, &made, x0);
+                    let i1 = inv(f, &iblock, &made, x1);
+                    if i0 != i1 {
+                        let (v_arg, inv_arg) = if i1 { (x0, x1) } else { (x1, x0) };
+                        if f.iconst_value(inv_arg).is_none() {
+                            let sh_for_si = match f.value_inst(sh) {
+                                Some(shi) if iblock[shi.index()] == b => {
+                                    let insts = &f.blocks[b.index()].insts;
+                                    let sp = insts.iter().position(|&z| z == shi).unwrap();
+                                    let sip = insts.iter().position(|&z| z == si).unwrap();
+                                    if sp > sip {
+                                        let (ni, nv) = crate::util::make1(f, *f.inst(shi), ty);
+                                        f.blocks[b.index()].insts.insert(sip, ni);
+                                        k += 1;
+                                        iblock.push(b);
+                                        uses.push(1);
+                                        made.push(tag);
+                                        nv
+                                    } else {
+                                        uses[sh.index()] += 1;
+                                        sh
+                                    }
+                                }
+                                _ => {
+                                    uses[sh.index()] += 1;
+                                    sh
+                                }
+                            };
+                            *f.inst_mut(si) = InstData::Binary { op: BinaryOp::Ishl, args: [inv_arg, sh_for_si] };
+                            made[sum.index()] = tag;
+                            let (vi, vv) = crate::util::make1(f, InstData::Binary { op: BinaryOp::Ishl, args: [v_arg, sh] }, ty);
+                            let ipos = f.blocks[b.index()].insts.iter().position(|&z| z == i).unwrap();
+                            f.blocks[b.index()].insts.insert(ipos, vi);
+                            k += 1;
+                            iblock.push(b);
+                            uses.push(1);
+                            made.push(0);
+                            *f.inst_mut(i) = InstData::Binary { op: BinaryOp::Iadd, args: [vv, sum] };
+                            changed = true;
+                            continue;
+                        }
+                    }
+                }
+            }
+            let InstData::Binary { op: BinaryOp::Iadd, args: [a0, a1] } = *f.inst(i) else { continue };
+            let ty = f.value_type(f.first_result(i));
+            if !ty.is_int() {
+                continue;
+            }
+            let (p, c) = match (inv(f, &iblock, &made, a0), inv(f, &iblock, &made, a1)) {
+                (false, true) => (a0, a1),
+                (true, false) => (a1, a0),
+                _ => continue,
+            };
+            let Some(pi) = f.value_inst(p) else { continue };
+            let InstData::Binary { op: BinaryOp::Iadd, args: [x0, x1] } = *f.inst(pi) else { continue };
+            if uses[p.index()] != 1 || f.value_type(p) != ty || !iblock[pi.index()].is_valid() {
+                continue;
+            }
+            let pb = iblock[pi.index()];
+            match (inv(f, &iblock, &made, x0), inv(f, &iblock, &made, x1)) {
+                (false, true) | (true, false) => {
+                    let (x, k1) = if inv(f, &iblock, &made, x1) { (x0, x1) } else { (x1, x0) };
+                    // Two constants are instcombine's to fold.
+                    if f.iconst_value(k1).is_some() && f.iconst_value(c).is_some() {
+                        continue;
+                    }
+                    // `c` must be there where `p` is: a value defined before
+                    // the loop is; a constant of the loop is copied there; a
+                    // sum made above must come before `p` in its block.
+                    if made.get(c.index()).copied() == Some(tag) && f.iconst_value(c).is_none() {
+                        let Some(ci) = f.value_inst(c) else { continue };
+                        let insts = &f.blocks[pb.index()].insts;
+                        let (Some(cp), Some(pp)) = (insts.iter().position(|&z| z == ci), insts.iter().position(|&z| z == pi)) else { continue };
+                        if cp > pp {
+                            continue;
+                        }
+                    }
+                    let c = match f.value_inst(c) {
+                        Some(ci) if iblock[ci.index()].is_valid() && in_loop.contains(iblock[ci.index()].index()) => {
+                            let (ni, nv) = crate::util::make1(f, *f.inst(ci), ty);
+                            let at = f.blocks[pb.index()].insts.iter().position(|&x| x == pi).unwrap();
+                            f.blocks[pb.index()].insts.insert(at, ni);
+                            if pb == b {
+                                k += 1;
+                            }
+                            iblock.push(pb);
+                            uses.push(1);
+                            made.push(tag);
+                            uses[c.index()] -= 1;
+                            nv
+                        }
+                        _ => c,
+                    };
+                    *f.inst_mut(pi) = InstData::Binary { op: BinaryOp::Iadd, args: [k1, c] };
+                    *f.inst_mut(i) = InstData::Binary { op: BinaryOp::Iadd, args: [x, p] };
+                    made[p.index()] = tag;
+                    changed = true;
+                }
+                (false, false) => {
+                    // `x + c` in this block, for `x` either operand of `p`.
+                    let insts = &f.blocks[b.index()].insts;
+                    let at = k - 1;
+                    let same = |v: Value| v == c || (f.iconst_value(v).is_some() && f.iconst_value(v) == f.iconst_value(c));
+                    let found = insts.iter().enumerate().find_map(|(n, &e)| {
+                        if e == i || e == pi {
+                            return None;
+                        }
+                        let InstData::Binary { op: BinaryOp::Iadd, args: [e0, e1] } = *f.inst(e) else { return None };
+                        if f.value_type(f.first_result(e)) != ty {
+                            return None;
+                        }
+                        [(x0, x1), (x1, x0)].into_iter().find_map(|(x, y)| {
+                            ((e0 == x && same(e1)) || (e1 == x && same(e0))).then_some((n, e, x, y))
+                        })
+                    });
+                    let Some((n, e, x, y)) = found else { continue };
+                    if n > at {
+                        // Up to the outer addition, from what is there.
+                        let e = f.blocks[b.index()].insts.remove(n);
+                        f.blocks[b.index()].insts.insert(at, e);
+                        let InstData::Binary { args: [e0, e1], .. } = *f.inst(e) else { unreachable!() };
+                        let old_c = if e0 == x { e1 } else { e0 };
+                        uses[old_c.index()] -= 1;
+                        uses[c.index()] += 1;
+                        *f.inst_mut(e) = InstData::Binary { op: BinaryOp::Iadd, args: [x, c] };
+                        k += 1;
+                    }
+                    let ev = f.first_result(e);
+                    uses[ev.index()] += 1;
+                    uses[c.index()] -= 1;
+                    *f.inst_mut(i) = InstData::Binary { op: BinaryOp::Iadd, args: [y, ev] };
+                    // `p` has no use left.
+                    uses[x.index()] -= 1;
+                    let pos = f.blocks[pb.index()].insts.iter().position(|&z| z == pi).unwrap();
+                    f.blocks[pb.index()].insts.remove(pos);
+                    iblock[pi.index()] = Block::INVALID;
+                    if pb == b && pos < k {
+                        k -= 1;
+                    }
+                    changed = true;
+                }
+                _ => {}
+            }
+        }
+    }
+    changed
+}
+
+/// Instructions [`computed_from`] looks through.
+const MAX_FROM: u32 = 16;
+
+/// Whether `v` is computed from the block parameter `p` by instructions
+/// (looked through up to [`MAX_FROM`] of them; `false` past that).
+fn computed_from(f: &Function, v: Value, p: Value) -> bool {
+    let mut stack: SmallVec<[Value; 8]> = SmallVec::new();
+    stack.push(v);
+    let mut budget = MAX_FROM;
+    while let Some(v) = stack.pop() {
+        let v = f.resolve(v);
+        if v == p {
+            return true;
+        }
+        let Some(i) = f.value_inst(v) else { continue };
+        if budget == 0 {
+            return false;
+        }
+        budget -= 1;
+        f.for_each_arg(i, |a| stack.push(a));
+    }
+    false
+}
+
 fn trees(f: &mut Function) -> bool {
     // Three leaves take two nodes of one operation in one block.
     let mut any = false;
     'scan: for &b in &f.layout {
-        let mut seen = [false; 4];
+        let mut seen = [false; 8];
         for &i in f.block_insts(b) {
             if let Some((op, _)) = chain_op(f, i) {
                 let k = match op {
                     BinaryOp::Iadd => 0,
                     BinaryOp::Band => 1,
                     BinaryOp::Bor => 2,
-                    _ => 3,
+                    BinaryOp::Bxor => 3,
+                    BinaryOp::Umin => 4,
+                    BinaryOp::Umax => 5,
+                    BinaryOp::Smin => 6,
+                    _ => 7,
                 };
                 if seen[k] {
                     any = true;
@@ -392,7 +666,19 @@ fn trees(f: &mut Function) -> bool {
             // `s'` goes back to) is there at the start of the block but only
             // after the previous trip's root: added last, the trips wait for
             // one addition each. Left alone when it already is.
-            let back = carried.iter().filter(|c| c.0 == root).map(|c| c.1).find(|&p| leaves.iter().filter(|l| l.1 == p).count() == 1);
+            // The leaf it arrives through is the parameter itself, or the
+            // one leaf computed from it in the trip (`m' = min(min(a, m + 1), b)`:
+            // `m + 1` joins last).
+            let back = carried.iter().filter(|c| c.0 == root).map(|c| c.1).find_map(|p| {
+                if leaves.iter().any(|l| l.1 == p) {
+                    return (leaves.iter().filter(|l| l.1 == p).count() == 1).then_some(p);
+                }
+                let mut from = leaves.iter().filter(|l| computed_from(f, l.1, p));
+                match (from.next(), from.next()) {
+                    (Some(l), None) => Some(l.1),
+                    _ => None,
+                }
+            });
             if let Some(p) = back {
                 if args.contains(&p) {
                     out.push(i);
@@ -706,5 +992,159 @@ block2:
         for args in [[1, 2, 5], [7, 9, 0], [u64::MAX, 3, 4]] {
             same(&orig, &m, "loop", &args);
         }
+    }
+
+    /// `src` after [`loop_operands`] and LICM: the additions in the block of
+    /// the first `bxor`, before and after, checked against the original on
+    /// every triple of `args`.
+    fn regrouped(src: &str, name: &str, args: &[u64]) -> (usize, usize) {
+        let orig = parse_module(src).unwrap();
+        verify_module(&orig).unwrap();
+        let mut m = orig.clone();
+        let id = m.decls.func_by_name(name).unwrap();
+        let mut f = m.bodies[id.index()].take().unwrap();
+        let (block, _) = f.layout_insts().find(|&(_, i)| matches!(*f.inst(i), InstData::Binary { op: BinaryOp::Bxor, .. })).unwrap();
+        let adds = |f: &Function| f.block_insts(block).iter().filter(|&&i| matches!(*f.inst(i), InstData::Binary { op: BinaryOp::Iadd, .. })).count();
+        let before = adds(&f);
+        crate::licm::run(&mut f, &PassCtx { decls: &m.decls, level: crate::OptLevel::O3, attrs: None });
+        let after = adds(&f);
+        m.bodies[id.index()] = Some(f);
+        verify_module(&m).unwrap_or_else(|e| panic!("{e}\n{m}"));
+        for &a in args {
+            for &b in args {
+                for n in [0, 1, 2, 5] {
+                    same(&orig, &m, name, &[a, b, n]);
+                }
+            }
+        }
+        (before, after)
+    }
+
+    const WRAPPING: [u64; 5] = [0, 1, 3, 1 << 63, u64::MAX];
+
+    #[test]
+    fn additions_of_an_inner_loop_regroup_around_its_invariants() {
+        // `((j + i) + a) + 1` in the inner loop: `j + ((i + a) + 1)`, the
+        // sum in parentheses computed once per outer trip; in the outer loop
+        // `i` changes, so nothing of it moves out of both.
+        let src = r#"
+func @nest(i64, i64, i64) -> i64 export {
+block0(a: i64, b: i64, n: i64):
+  zero = iconst.i64 0
+  jump block1(zero, b)
+block1(i: i64, acc: i64):
+  go = icmp ult i, n
+  brif go, block2(zero, acc), block5
+block2(j: i64, s: i64):
+  inner = icmp ult j, n
+  brif inner, block3, block4
+block3:
+  t = iadd j, i
+  ta = iadd t, a
+  one = iconst.i64 1
+  u = iadd ta, one
+  s2 = bxor s, u
+  j2 = iadd j, one
+  jump block2(j2, s2)
+block4:
+  o = iconst.i64 1
+  i2 = iadd i, o
+  jump block1(i2, s)
+block5:
+  return acc
+}
+"#;
+        assert_eq!(regrouped(src, "nest", &WRAPPING), (4, 2));
+        // An inner sum the loop uses elsewhere stays.
+        let shared = src.replace("s2 = bxor s, u", "s1 = bxor s, u\n  s2 = bxor s1, t");
+        assert_eq!(regrouped(&shared, "nest", &WRAPPING), (4, 3));
+    }
+
+    #[test]
+    fn a_sum_with_a_counter_takes_the_counters_next_value() {
+        // `(x + y) + 3` beside `x + 3`, the next `x`: `y + (x + 3)`, one
+        // addition a trip less.
+        let src = r#"
+func @pair(i64, i64, i64) -> i64 export {
+block0(a: i64, b: i64, n: i64):
+  zero = iconst.i64 0
+  jump block1(zero, b, zero)
+block1(x: i64, y: i64, acc: i64):
+  go = icmp ult x, n
+  brif go, block2, block3
+block2:
+  t = iadd x, y
+  c = iconst.i64 3
+  u = iadd t, c
+  acc2 = bxor acc, u
+  d = iconst.i64 3
+  x3 = iadd x, d
+  y2 = iadd y, a
+  jump block1(x3, y2, acc2)
+block3:
+  return acc
+}
+"#;
+        assert_eq!(regrouped(src, "pair", &WRAPPING), (4, 3));
+        // Another constant: no `x + c` to share.
+        let other = src.replace("d = iconst.i64 3", "d = iconst.i64 4");
+        assert_eq!(regrouped(&other, "pair", &WRAPPING), (4, 4));
+    }
+
+    #[test]
+    fn loop_invariant_add_distributes_across_shift_left() {
+        use forge_interp::{Val, check_refines, run_outcome};
+
+        let src = r#"
+func @dist(i64, i64, i64) -> i64 export {
+block0(base: i64, inv: i64, n: i64):
+  zero = iconst.i64 0
+  jump block1(zero, zero)
+block1(j: i64, acc: i64):
+  go = icmp ult j, n
+  brif go, block2, block3
+block2:
+  sum = iadd j, inv
+  c4 = iconst.i64 4
+  off = ishl sum, c4
+  p = iadd base, off
+  acc2 = bxor acc, p
+  one = iconst.i64 1
+  j2 = iadd j, one
+  jump block1(j2, acc2)
+block3:
+  return acc
+}
+"#;
+        let orig = forge_ir::parse::parse_module(src).unwrap();
+        let mut m = orig.clone();
+        let id = m.decls.func_by_name("dist").unwrap();
+        let cx = PassCtx { decls: &m.decls, level: crate::OptLevel::O3, attrs: None };
+        crate::run_passes(&["reassoc", "licm", "dce"], m.bodies[id.index()].as_mut().unwrap(), &cx);
+        forge_ir::verify::verify_module(&m).unwrap();
+        let f = m.body(id).unwrap();
+        let b2 = f.layout[2];
+        // `inv << 4` is hoisted out of the loop body (`block2`), leaving only `j << 4` inside.
+        let shifts_in_loop = f.block_insts(b2).iter().filter(|&&i| matches!(f.inst(i), InstData::Binary { op: BinaryOp::Ishl, .. })).count();
+        assert_eq!(shifts_in_loop, 1, "{f}");
+        let total_shifts = f.layout_insts().filter(|&(_, i)| matches!(f.inst(i), InstData::Binary { op: BinaryOp::Ishl, .. })).count();
+        assert_eq!(total_shifts, 2, "expected hoisted inv<<4 and in-loop j<<4:\n{f}");
+        for &a in &WRAPPING {
+            for &b in &[0u64, 1, 7, u64::MAX - 3] {
+                for n in [0u64, 1, 5] {
+                    let args = [Val::u64(a), Val::u64(b), Val::u64(n)];
+                    check_refines(&run_outcome(&orig, id, &args, 5000), &run_outcome(&m, id, &args, 5000)).unwrap();
+                }
+            }
+        }
+        // Multi-use `sum = j + inv` must not distribute.
+        let shared_src = src.replace("acc2 = bxor acc, p", "t1 = bxor acc, p\n  acc2 = bxor t1, sum");
+        let mut m2 = forge_ir::parse::parse_module(&shared_src).unwrap();
+        let id2 = m2.decls.func_by_name("dist").unwrap();
+        let cx2 = PassCtx { decls: &m2.decls, level: crate::OptLevel::O3, attrs: None };
+        crate::run_passes(&["reassoc"], m2.bodies[id2.index()].as_mut().unwrap(), &cx2);
+        let f2 = m2.body(id2).unwrap();
+        let total2 = f2.layout_insts().filter(|&(_, i)| matches!(f2.inst(i), InstData::Binary { op: BinaryOp::Ishl, .. })).count();
+        assert_eq!(total2, 1, "multi-use sum must not distribute:\n{f2}");
     }
 }

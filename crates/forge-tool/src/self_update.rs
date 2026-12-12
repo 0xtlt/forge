@@ -170,7 +170,10 @@ pub fn parse_args(args: &[String]) -> Result<Options, String> {
             "--force" | "-f" => o.force = true,
             "--nightly" => choose("--nightly", Request::Nightly)?,
             "--stable" => choose("--stable", Request::Latest)?,
-            "--version" | "-V" => choose("--version", normalize_tag(it.next().ok_or("--version needs a tag")?)?)?,
+            "--version" | "-V" => {
+                let flag = if a == "-V" { "-V" } else { "--version" };
+                choose(flag, normalize_tag(it.next().ok_or(format!("{flag} needs a tag"))?)?)?
+            }
             _ if a.starts_with("--version=") => choose("--version", normalize_tag(&a["--version=".len()..])?)?,
             "-h" | "--help" => return Err(String::new()),
             _ => return Err(format!("unknown argument: {a}")),
@@ -860,6 +863,10 @@ mod tests {
         assert_eq!(parse_args(&args(&["--version=v0.1.0", "--stable"])), Err("--version and --stable name different releases".into()));
         assert_eq!(parse_args(&args(&["--nightly", "--version", "v0.1.0"])), Err("--nightly and --version name different releases".into()));
         assert_eq!(parse_args(&args(&["--stable", "--version", "latest"])).unwrap().request, Request::Latest);
+        assert_eq!(parse_args(&args(&["-V", "0.1.0"])).unwrap().request, Request::Tag("v0.1.0".into()));
+        assert_eq!(parse_args(&args(&["-V"])), Err("-V needs a tag".into()));
+        assert_eq!(parse_args(&args(&["--version"])), Err("--version needs a tag".into()));
+        assert_eq!(parse_args(&args(&["-V", "0.1.0", "--nightly"])), Err("-V and --nightly name different releases".into()));
         assert!(parse_args(&args(&["--bogus"])).is_err());
         assert_eq!(parse_args(&args(&["--help"])), Err(String::new()));
     }

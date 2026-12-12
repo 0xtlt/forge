@@ -77,6 +77,15 @@ impl<'a> Lower<'a> {
                     self.consume(addr);
                     let rs = self.reg(value);
                     self.emit(MInst::TlsStore { rs, target: RelocTarget::Data(data), offset });
+                } else if self.c.avx
+                    && !flags.contains(MemFlags::VOLATILE)
+                    && ty == Type::V128
+                    && let Some((d, wide)) = self.sinkable_high_half(self.f.resolve(value))
+                {
+                    self.fuse(d);
+                    let rn = self.reg(wide);
+                    let mem = self.amode(addr, offset as i64, inst);
+                    self.emit(MInst::VHalfHiStore { rn, mem });
                 } else {
                     let rs = self.reg(value);
                     let mem = self.amode(addr, offset as i64, inst);
@@ -327,12 +336,12 @@ impl<'a> Lower<'a> {
 
     fn lower_load(&mut self, rd: Reg, ty: Type, addr: Value, offset: i32, inst: Inst) -> R<()> {
         let op = load_op(ty);
-        // A Win64 symbol address is RIP-relative. Fold it directly into the
-        // load, including an atomic acquire load of an import or heap handle.
-        if self.c.win64 && let Some(&InstData::SymbolAddr { sym, offset: base }) = self.f.value_inst_data(self.f.resolve(addr))
+        // Any non-GOT symbol address is RIP-relative (`[rip + sym + offset]`):
+        // fold it directly into the load instead of emitting a separate `lea`.
+        if let Some(&InstData::SymbolAddr { sym, offset: base }) = self.f.value_inst_data(self.f.resolve(addr))
             && let Some(offset) = offset.checked_add(base)
+            && let (target, false) = self.symbol_target(sym)?
         {
-            let (target, _) = self.symbol_target(sym)?;
             self.consume(addr);
             self.emit(MInst::LoadSymbol { op, rd, target, offset });
         } else if self.foldable_tls_addr(addr, inst)
@@ -650,6 +659,9 @@ impl<'a> Lower<'a> {
         if let Some((slot, off)) = self.frame_slot(base, disp) {
             self.consume(base);
             AMode::SlotIndex { slot, off, index: self.reg(index), shift }
+        } else if shift == 0 && let Some((slot, off)) = self.frame_slot(index, disp) {
+            self.consume(index);
+            AMode::SlotIndex { slot, off, index: self.reg(base), shift: 0 }
         } else {
             AMode::Index { base: self.reg(base), index: self.reg(index), shift, disp }
         }
@@ -883,10 +895,14 @@ impl<'a> Lower<'a> {
                     self.emit(MInst::Ext { signed, from: nat_sz(aty), to: if wide && signed { Sz::Q } else { Sz::L }, rd, rn });
                 }
             }
-            UnaryOp::Ctz | UnaryOp::Clz if aty.bits() >= 32 && self.nonzero_at(inst, arg) => {
+            // The lowest set bit of a nonzero operand is among its own
+            // bits, whatever the bits above them hold: a narrow `ctz`
+            // scans the 32-bit register as it is.
+            UnaryOp::Ctz | UnaryOp::Clz if (aty.bits() >= 32 || op == UnaryOp::Ctz) && self.nonzero_at(inst, arg) => {
                 let rn = self.reg(arg);
                 let op = if op == UnaryOp::Ctz { BitOp::CtzNonZero } else { BitOp::ClzNonZero };
-                self.emit(MInst::Bit { op, sz: op_sz(aty), rd, rn });
+                let sz = if aty.bits() >= 32 { op_sz(aty) } else { Sz::L };
+                self.emit(MInst::Bit { op, sz, rd, rn });
             }
             UnaryOp::SToF | UnaryOp::UToF => {
                 let signed = op == UnaryOp::SToF;
@@ -919,12 +935,18 @@ impl<'a> Lower<'a> {
         Ok(())
     }
 
-    /// A `NonNull` marker or a unique incoming branch proved the input to
-    /// this bit scan nonzero.
+    /// A `NonNull` marker, an `or` with a nonzero constant, or a unique
+    /// incoming branch proved the input to this bit scan nonzero.
     fn nonzero_at(&self, inst: Inst, arg: Value) -> bool {
         let f = self.f;
         let arg = f.resolve(arg);
-        if matches!(f.value_inst_data(arg), Some(InstData::Unary { op: UnaryOp::NonNull, .. })) { return true }
+        match f.value_inst_data(arg) {
+            Some(InstData::Unary { op: UnaryOp::NonNull, .. }) => return true,
+            Some(&InstData::Binary { op: BinaryOp::Bor, args: [x, y] }) if self.iconst(x).or(self.iconst(y)).is_some_and(|c| c != 0) => {
+                return true;
+            }
+            _ => {}
+        }
         let b = Block(self.c.inst_block[inst.index()]);
         if Some(b) == f.entry_block() || self.c.in_edges[b.index()] != 1 { return false }
         let Some(t) = f.terminator(self.c.last_pred[b.index()]) else { return false };
@@ -968,9 +990,11 @@ impl<'a> Lower<'a> {
                 if bits >= 32 {
                     self.emit(MInst::Bit { op: BitOp::Ctz, sz, rd, rn });
                 } else {
+                    // The bit above the operand stops the scan at `bits` for
+                    // a zero input, so `bsf` never sees zero: no fix-up.
                     let t = self.new_int();
                     self.emit(MInst::AluImm { op: AluOp::Or, sz: Sz::L, flags: false, rd: t, rn, imm: 1 << bits });
-                    self.emit(MInst::Bit { op: BitOp::Ctz, sz: Sz::L, rd, rn: t });
+                    self.emit(MInst::Bit { op: BitOp::CtzNonZero, sz: Sz::L, rd, rn: t });
                 }
             }
             UnaryOp::Popcnt => {
@@ -1186,6 +1210,15 @@ impl<'a> Lower<'a> {
                     // Zero-extending masks.
                     if op == BinaryOp::Band && matches!(c, 0xff | 0xffff | 0xffff_ffff) && c != ty.mask() {
                         self.consume(b);
+                        if ty == Type::I64 && let Some(mem) = self.mem_operand(a, inst, Type::I64) {
+                            let lop = match c {
+                                0xff => LoadOp::U8,
+                                0xffff => LoadOp::U16,
+                                _ => LoadOp::U32,
+                            };
+                            self.emit(MInst::Load { op: lop, rd, mem });
+                            return Ok(());
+                        }
                         let rn = self.reg(a);
                         let from = Sz::from_bits(64 - c.leading_zeros());
                         self.emit(MInst::Ext { signed: false, from, to: Sz::L, rd, rn });
@@ -1195,6 +1228,12 @@ impl<'a> Lower<'a> {
                     if let Some(imm) = if dword_mask { Some(c as i32) } else { self.imm(b) } {
                         let sz = if dword_mask { Sz::L } else { sz };
                         self.consume(b);
+                        if dword_mask && let Some(mem) = self.mem_operand(a, inst, Type::I64) {
+                            let tmp = self.new_int();
+                            self.emit(MInst::Load { op: LoadOp::U32, rd: tmp, mem });
+                            self.emit(MInst::AluImm { op: AluOp::And, sz: Sz::L, flags: false, rd, rn: tmp, imm });
+                            return Ok(());
+                        }
                         // x + c with x = y + (z << k): one lea.
                         if op == BinaryOp::Iadd
                             && bits >= 32
@@ -1952,6 +1991,10 @@ impl<'a> Lower<'a> {
             return Ok(());
         }
         if ty.is_float() {
+            if let Some((max, x, y)) = select_min_max(f, cond, a, b) {
+                self.lower_select_min_max(inst, ty, rd, max, x, y);
+                return Ok(());
+            }
             let rn = self.reg(a);
             let rm = self.reg(b);
             let cc = self.lower_cond(cond, inst);
@@ -1967,13 +2010,105 @@ impl<'a> Lower<'a> {
                 self.emit(MInst::Setcc { cc: if one_first { cc } else { cc.invert() }, rd });
             }
             _ => {
-                let rn = self.reg(a);
-                let rm = self.reg(b);
+                let (rn, rm) = match self.zero_arm_source(cond, a, b, ty) {
+                    // The zero arm is the tested value itself, which is zero
+                    // when that arm is taken: no zero register.
+                    Some((x, true)) => {
+                        self.consume(a);
+                        (self.reg(x), self.reg(b))
+                    }
+                    Some((x, false)) => {
+                        self.consume(b);
+                        (self.reg(a), self.reg(x))
+                    }
+                    None => (self.reg(a), self.reg(b)),
+                };
                 let cc = self.lower_cond(cond, inst);
                 self.emit(MInst::Cmov { sz: op_sz(ty), cc, rd, rn, rm });
             }
         }
         Ok(())
+    }
+
+    /// `rd = x min y` (`max`: `x max y`) with SSE semantics, from a select
+    /// [`select_min_max`] recognized: `x < y ? x : y` (`x > y ? x : y`).
+    /// The operands swap only when that cannot change the result: neither
+    /// is a NaN, and one is not a zero.
+    fn lower_select_min_max(&mut self, inst: Inst, ty: Type, rd: Reg, max: bool, x: Value, y: Value) {
+        let f = self.f;
+        let o = match (ty == Type::F32, max) {
+            (true, false) => sse::MINSS,
+            (true, true) => sse::MAXSS,
+            (false, false) => sse::MINSD,
+            (false, true) => sse::MAXSD,
+        };
+        let nonzero = |p: u8| p & (F_NOT_POS_ZERO | F_NOT_NEG_ZERO) == F_NOT_POS_ZERO | F_NOT_NEG_ZERO;
+        let (px, py) = (self.fprop(x), self.fprop(y));
+        let comm = px & py & F_NON_NAN != 0 && (nonzero(px) || nonzero(py));
+        let pairs: &[(Value, Value)] = if comm { &[(x, y), (y, x)] } else { &[(x, y)] };
+        for &(reg_v, mem_v) in pairs {
+            if let Some((bits, size)) = self.fconst_bits(mem_v).filter(|&(bits, _)| bits != 0) {
+                self.consume(mem_v);
+                let rn = self.reg(reg_v);
+                self.emit(MInst::VAluPool { op: o, rd, rn, bits, size });
+                return;
+            }
+        }
+        for &(reg_v, mem_v) in pairs {
+            if self.fusable(mem_v, inst).is_some_and(|d| matches!(f.inst(d), InstData::Load { ty: lty, .. } if *lty == ty)) {
+                let rn = self.reg(reg_v);
+                let mem = self.mem_operand(mem_v, inst, ty).unwrap();
+                self.emit(MInst::VAluMem { op: o, rd, rn, mem });
+                return;
+            }
+        }
+        let rn = self.reg(x);
+        let rm = self.reg(y);
+        self.emit(MInst::VAlu { op: o, comm, rd, rn, rm });
+    }
+
+    /// `select x, a, 0`, `select (x != 0), a, 0` or `select (x == 0), 0, b`:
+    /// the zero arm is taken exactly when `x` is zero, so `x`'s register can
+    /// stand for the constant (as LLVM selects `cmove r, x`), when its low
+    /// `ty` bits are then zero: `x` at least as wide as `ty`, or known
+    /// zero-extended. Returns `x` and whether the zero arm is `a`. The use
+    /// of `x` is counted, so the condition does not fold `x` into a memory
+    /// or flag operand.
+    fn zero_arm_source(&mut self, cond: Value, a: Value, b: Value, ty: Type) -> Option<(Value, bool)> {
+        let f = self.f;
+        let cv = f.resolve(cond);
+        let (x, zero_first) = match f.value_inst_data(cv) {
+            Some(&InstData::Icmp { cc: cc @ (IntCC::Eq | IntCC::Ne), args }) => {
+                let x = match (self.iconst(args[0]), self.iconst(args[1])) {
+                    (_, Some(0)) => args[0],
+                    (Some(0), _) => args[1],
+                    _ => return None,
+                };
+                (f.resolve(x), cc == IntCC::Eq)
+            }
+            // Conditions the flags come from without the value itself.
+            Some(
+                InstData::Icmp { .. }
+                | InstData::Fcmp { .. }
+                | InstData::Overflow { .. }
+                | InstData::VReduce { .. }
+                | InstData::Binary { op: BinaryOp::Band | BinaryOp::Bor, .. },
+            ) => return None,
+            _ => (cv, false),
+        };
+        let (zero, other) = if zero_first { (a, b) } else { (b, a) };
+        let xt = self.ty(x);
+        if self.iconst(zero) != Some(0)
+            || self.iconst(other).is_some()
+            || !xt.is_int()
+            || !ty.is_int()
+            || xt.bits() > 64
+            || (xt.bits() < ty.bits() && !self.known_zext(x))
+        {
+            return None;
+        }
+        self.c.uses[x.index()] += 1;
+        Some((x, zero_first))
     }
 
     // ------------------------------------------------------------- calls
@@ -2319,6 +2454,18 @@ impl<'a> Lower<'a> {
                     _ => return unsupported(format!("AVX2 256-bit binary immediate intrinsic {}", spec.name)),
                 };
                 let rd = self.vreg(self.f.first_result(inst));
+                // `vpalignr` of a value with itself by whole dwords rotates
+                // the dwords of each 128-bit lane: `vpshufd` does the same
+                // from one input, in 1 cycle where `vpalignr` takes 2 on
+                // Zen 4 (both take 1 elsewhere).
+                if let Some(sel) = palignr_self_dword_rotation(op, imm)
+                    && self.f.resolve(args[0]) == self.f.resolve(args[1])
+                {
+                    self.consume(args[1]);
+                    let rn = self.reg(args[0]);
+                    self.emit(MInst::VexUnImm256 { op: sse::PSHUFD, rd, rn, imm: sel });
+                    return Ok(true);
+                }
                 // A dword blend with zero keeps the dwords of the other input
                 // under a mask: `vpand`, which has an `EVEX` form (so may take
                 // `ymm16..ymm31`; `vpblendd` has none), and no register holds
@@ -2725,6 +2872,13 @@ impl<'a> Lower<'a> {
                     "pmulhrsw" => sse::PMULHRSW,
                     "packusdw" => sse::PACKUSDW,
                     "pshufb" => sse::PSHUFB,
+                    "pavgb" => sse::PAVGB,
+                    "pavgw" => sse::PAVGW,
+                    "pmaddwd" => sse::PMADDWD,
+                    "psadbw" => sse::PSADBW,
+                    "packsswb" => sse::PACKSSWB,
+                    "packssdw" => sse::PACKSSDW,
+                    "packuswb" => sse::PACKUSWB,
                     "minps" => sse::MINPS,
                     "maxps" => sse::MAXPS,
                     "minss" => sse::MINSS,
@@ -3346,6 +3500,7 @@ impl<'a> Lower<'a> {
             | K::EvexTernary
             | K::EvexTernaryImm
             | K::EvexMadd52
+            | K::EvexFma
             | K::EvexShiftCount
             | K::EvexCmpMask
             | K::EvexBlendMask
@@ -3509,6 +3664,18 @@ fn blend_zero_mask(imm: u8, zero_first: bool) -> [u64; 4] {
     [0, 1, 2, 3].map(|q| dword(2 * q) | dword(2 * q + 1) << 32)
 }
 
+/// The `pshufd` immediate equal to `palignr x, x, imm` (`op` with both
+/// inputs the same): a rotation of the dwords of each 128-bit lane, when
+/// `imm` moves whole dwords. Dword `j` of the result is dword `j + imm / 4`
+/// (mod 4) of `x`.
+pub(crate) fn palignr_self_dword_rotation(op: SseOp, imm: u8) -> Option<u8> {
+    if op != sse::PALIGNR || imm % 4 != 0 || !(4..16).contains(&imm) {
+        return None;
+    }
+    let k = imm / 4;
+    Some((0..4u8).fold(0, |sel, j| sel | (((j + k) & 3) << (2 * j))))
+}
+
 /// `m` moved `d` bytes up.
 fn shift_amode(m: AMode, d: i32) -> AMode {
     match m {
@@ -3539,6 +3706,44 @@ mod tests {
         for imm in 0..=255u8 {
             assert_eq!(and(blend_zero_mask(imm, true)), vpblendd([0; 8], x, imm), "{imm:#x}");
             assert_eq!(and(blend_zero_mask(imm, false)), vpblendd(x, [0; 8], imm), "{imm:#x}");
+        }
+    }
+
+    /// `if p { k } else { 0 }` on a loaded byte (sieve's prime sum), and
+    /// `x != 0 ? k : 0` / `x == 0 ? 0 : k`: the zero arm is the tested
+    /// value's register, no zero constant. A byte whose upper bits are not
+    /// known zero keeps the constant.
+    #[test]
+    fn a_select_of_zero_reads_the_tested_value() {
+        let lower = |body: &str| {
+            let ir = format!("func @f(i64, i64, i8) -> i64 export {{\nblock0(a: i64, b: i64, q: i8):\n{body}\n  return r\n}}\n");
+            let m = forge_ir::parse::parse_module(&ir).unwrap_or_else(|e| panic!("{e}\n{ir}"));
+            forge_ir::verify::verify_module(&m).unwrap_or_else(|e| panic!("{e}\n{ir}"));
+            let (_, f) = m.defined_funcs().next().unwrap();
+            let mut c = super::super::LowerCtx::default();
+            Lower { f, decls: &m.decls, c: &mut c, darwin: false, cur_block: 0, cur_pos: 0 }.run().unwrap();
+            c.insts
+        };
+        let zero = |insts: &[MInst]| insts.iter().any(|i| matches!(i, MInst::MovImm { value: 0, .. }));
+        let cmovs = |insts: &[MInst]| insts.iter().filter(|i| matches!(i, MInst::Cmov { .. })).count();
+        for body in [
+            "  p = load.i8 a\n  k = iadd b, b\n  z = iconst.i64 0\n  s = select p, k, z\n  e = uext.i64 p\n  r = iadd s, e",
+            "  z = iconst.i64 0\n  c = icmp ne b, z\n  k = iadd a, a\n  r = select c, k, z",
+            "  z = iconst.i64 0\n  c = icmp eq b, z\n  k = iadd a, a\n  r = select c, z, k",
+            "  p = load.i32 a\n  z = iconst.i32 0\n  c = icmp ne p, z\n  k = trunc.i32 b\n  s = select c, k, z\n  r = uext.i64 s",
+        ] {
+            let insts = lower(body);
+            assert_eq!(cmovs(&insts), 1, "{body}\n{insts:#?}");
+            assert!(!zero(&insts), "{body}\n{insts:#?}");
+        }
+        for body in [
+            // `q`'s upper bits are unknown: an i64 zero needs the constant.
+            "  z = iconst.i64 0\n  k = iadd a, b\n  r = select q, k, z",
+            // The zero arm is taken when `b` is not zero.
+            "  z = iconst.i64 0\n  c = icmp ne b, z\n  k = iadd a, a\n  r = select c, z, k",
+        ] {
+            let insts = lower(body);
+            assert!(zero(&insts), "{body}\n{insts:#?}");
         }
     }
 
@@ -4114,7 +4319,7 @@ block1(v6: i64, v7: i64):
             assert_eq!(bmis[0].keeps_flags(), keeps_flags, "{name} keeps_flags mismatch");
         }
 
-        // SSSE3 / SSE4.1 two-operand packed helpers.
+        // SSE2 / SSSE3 / SSE4.1 two-operand packed helpers.
         for (name, expected) in [
             ("psignb", sse::PSIGNB),
             ("psignw", sse::PSIGNW),
@@ -4122,6 +4327,13 @@ block1(v6: i64, v7: i64):
             ("pmaddubsw", sse::PMADDUBSW),
             ("pmulhrsw", sse::PMULHRSW),
             ("packusdw", sse::PACKUSDW),
+            ("pavgb", sse::PAVGB),
+            ("pavgw", sse::PAVGW),
+            ("pmaddwd", sse::PMADDWD),
+            ("psadbw", sse::PSADBW),
+            ("packsswb", sse::PACKSSWB),
+            ("packssdw", sse::PACKSSDW),
+            ("packuswb", sse::PACKUSWB),
         ] {
             let sig = Signature::new(&[Type::V128, Type::V128], &[Type::V128]);
             let mut decls = ModuleDecls::default();
@@ -4737,5 +4949,29 @@ block0(s: f64, v: v128):
         Lower { f: &f, decls: &decls, c: &mut c, darwin: false, cur_block: 0, cur_pos: 0 }.run().unwrap();
         assert!(!c.insts.iter().any(|i| matches!(i, MInst::TailCall { .. } | MInst::TailCallInd { .. })), "{:?}", c.insts);
         assert!(c.insts.iter().any(|i| matches!(i, MInst::Call { .. })), "{:?}", c.insts);
+    }
+
+    /// `palignr x, x, imm` and the `pshufd` that replaces it pick the same
+    /// bytes of each 128-bit lane, for every immediate the rewrite takes;
+    /// it takes exactly the whole-dword rotations.
+    #[test]
+    fn palignr_of_a_value_with_itself_by_dwords_is_its_pshufd() {
+        let x: [u8; 16] = std::array::from_fn(|i| i as u8 + 1);
+        let palignr = |imm: u8| -> [u8; 16] {
+            // (hi:lo) = (x:x) shifted right by `imm` bytes; zeros past 32.
+            std::array::from_fn(|i| {
+                let k = i + usize::from(imm);
+                if k < 32 { x[k % 16] } else { 0 }
+            })
+        };
+        let pshufd = |sel: u8| -> [u8; 16] { std::array::from_fn(|i| x[usize::from((sel >> (2 * (i / 4))) & 3) * 4 + i % 4]) };
+        for imm in 0..=255u8 {
+            match palignr_self_dword_rotation(sse::PALIGNR, imm) {
+                Some(sel) => assert_eq!(pshufd(sel), palignr(imm), "imm {imm}"),
+                None => assert!(imm % 4 != 0 || !(4..16).contains(&imm), "imm {imm} is a dword rotation"),
+            }
+        }
+        assert_eq!([4, 8, 12].map(|k| palignr_self_dword_rotation(sse::PALIGNR, k)), [Some(0x39), Some(0x4E), Some(0x93)]);
+        assert_eq!(palignr_self_dword_rotation(sse::PSHUFB, 4), None);
     }
 }

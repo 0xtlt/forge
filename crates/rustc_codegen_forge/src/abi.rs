@@ -1535,6 +1535,7 @@ fn codegen_call<'tcx>(
             InstanceKind::Item(_) => {
                 if crate::simd::codegen_x86_std_detect_call(fx, instance, args, ret_place, exit)
                     || crate::simd::codegen_x86_avx2_helper_call(fx, instance, args, ret_place, exit)
+                    || crate::simd::codegen_a64_neon_ldst_call(fx, instance, args, ret_place, exit)
                 {
                     return;
                 }

@@ -5,8 +5,9 @@
 //!
 //! 1. picks the backend: Forge for target code (`-C panic=abort`, not a
 //!    proc-macro), LLVM for what runs inside the compiler or needs unwinding
-//!    (with `FORGE_HOST_MACROS`, Forge for proc-macros and the host
-//!    libraries too: see "Host code" below);
+//!    (on macOS and glibc Linux hosts, unless `--no-host-macros` or
+//!    `FORGE_HOST_MACROS=0`, Forge for proc-macros and the host libraries
+//!    too: see "Host code" below);
 //! 2. computes a key from everything that determines the output;
 //! 3. on a hit, clones the outputs from the store into `--out-dir` and
 //!    replays rustc's messages; on a miss, runs rustc and stores the result.
@@ -70,12 +71,14 @@
 //!   package's directory itself ([`Invocation::loads_manifest_reader`]): the
 //!   files it read are in no dep-info.
 //!
-//! ## Host code (`FORGE_HOST_MACROS`, opt-in)
+//! ## Host code (`__FORGE_HOST_MACROS`, on by default)
 //!
 //! A proc-macro is code rustc loads and runs while it compiles another
 //! crate, so a bad one does not fail where it was compiled. With the
-//! option, Forge compiles the proc-macros and the libraries of the host
-//! side ([`Invocation::host_code`]), and the wrapper keeps, next to each
+//! option (the front-end's default on macOS and glibc Linux hosts; off
+//! with `--no-host-macros` or `FORGE_HOST_MACROS=0`), Forge compiles the
+//! proc-macros and the libraries of the host side
+//! ([`Invocation::host_code`]), and the wrapper keeps, next to each
 //! such artifact, a record of the unit and of what it links
 //! ([`HostRecord`]). When rustc then fails on a crate that can load such a
 //! proc-macro, three failures make one a suspect ([`note_host_failure`]):
@@ -97,6 +100,11 @@
 //!
 //! A panic or an error of the proc-macro is its own behavior, and what
 //! rustc says of it goes to the user as it is.
+//!
+//! Target code the backend itself fails on is still compiled with LLVM
+//! within the same call ([`retries_inline`]), unless the failure is one a
+//! proc-macro of Forge's may have caused: that one takes the two builds
+//! above.
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -260,13 +268,19 @@ pub struct Ctx {
     pub cross: bool,
     /// Host triple reported by `rustc -vV` (defaults to [`HOST_TARGET`]).
     pub host: String,
-    /// `FORGE_HOST_MACROS`: proc-macros and host libraries go through Forge
-    /// too (see the module doc).
+    /// `__FORGE_HOST_MACROS` (the front-end's default where it can, see
+    /// `front::host_macros`): proc-macros and host libraries go through
+    /// Forge too (see the module doc).
     pub host_macros: bool,
-    /// Value for `-Zthreads`, if the front-end wants the parallel frontend.
+    /// Value for `-Zthreads`, if the front-end wants the parallel frontend
+    /// (on a stable toolchain, for the units Forge compiles only:
+    /// [`Ctx::can_use_frontend_threads`]).
     pub threads: Option<String>,
     /// The same for a unit LLVM generates code for.
     pub llvm_threads: Option<String>,
+    /// The front-end lets the wrapper give one thread to build scripts and
+    /// small crates ([`one_frontend_thread`]): `FORGE_THREADS` is not set.
+    pub adaptive_threads: bool,
     pub session: Option<PathBuf>,
     /// The canonical workspace root, when its crates are shared between
     /// checkouts.
@@ -352,6 +366,14 @@ impl Ctx {
         self.rustc_nightly || (uses_forge && self.rustc_bootstrap)
     }
 
+    /// May a unit get `-Zthreads`? On a nightly `rustc`, yes. On a stable
+    /// one only where Forge sets `RUSTC_BOOTSTRAP=1` anyway: the units its
+    /// backend compiles. LLVM's units and checks on stable never get it, and
+    /// `RUSTC_BOOTSTRAP=-1` turns it off everywhere.
+    fn can_use_frontend_threads(&self, uses_forge: bool) -> bool {
+        !rustc_bootstrap_disabled() && (self.rustc_nightly || (uses_forge && self.rustc_bootstrap))
+    }
+
     pub fn from_env() -> Option<Ctx> {
         let var = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
         let bootstrap_disabled = rustc_bootstrap_disabled();
@@ -367,6 +389,7 @@ impl Ctx {
             host_macros: var("__FORGE_HOST_MACROS").is_some(),
             threads: (!bootstrap_disabled).then(|| var("__FORGE_THREADS")).flatten(),
             llvm_threads: (!bootstrap_disabled).then(|| var("__FORGE_LLVM_THREADS")).flatten(),
+            adaptive_threads: var("__FORGE_ADAPTIVE_THREADS").is_some(),
             session: var("__FORGE_SESSION").map(PathBuf::from),
             workspace_root: var("__FORGE_WORKSPACE_ROOT").map(PathBuf::from),
             cold: var("__FORGE_COLD_TARGET").is_some(),
@@ -888,7 +911,7 @@ impl<'a> Invocation<'a> {
     /// Target code goes through Forge ([`Invocation::target_code`]);
     /// proc-macros (dylibs loaded by rustc) stay on LLVM, and so does the
     /// host code of a `panic = "abort"` build (build scripts, proc-macro
-    /// dependencies). With `FORGE_HOST_MACROS`, [`Invocation::host_code`]
+    /// dependencies). With `__FORGE_HOST_MACROS`, [`Invocation::host_code`]
     /// goes through Forge.
     pub fn uses_forge(&self, ctx: &Ctx) -> bool {
         ctx.backend.is_some()
@@ -1611,6 +1634,29 @@ pub(super) fn tracks_env(name: &str) -> bool {
     (EXACT.contains(&name) || APPLE_TOOL_ENV.contains(&name) || PREFIX.iter().any(|p| name.starts_with(p)))
         && !NOT.contains(&name)
         && !FRONT_END_ONLY_ENV.contains(&name)
+}
+
+/// The environment variables in a unit's key: the tracked ones
+/// ([`tracks_env`]) but `FORGE_LAZY_LIBS`. The plugin reads it only for a
+/// library the wrapper defers the native code of (`__FORGE_LAZY_LIB`), and
+/// the key says that one is (`forge:deferred-native-code`); every other
+/// unit is the same whatever its value. So a build that keeps the
+/// libraries' native code (`FORGE_LAZY_LIBS=0`: one that publishes an rlib,
+/// such as `forge build -p <library>`) shares the units it changes nothing
+/// for, its proc-macros first, with one that does not. The variable stays
+/// in the target code's configuration id (`front::compilation_config`):
+/// cargo must compile again a library whose native code an earlier build
+/// deferred.
+pub(super) fn keys_env(name: &str) -> bool {
+    tracks_env(name) && name != "FORGE_LAZY_LIBS"
+}
+
+/// The part of the environment `vars` a unit's key hashes ([`keys_env`]).
+fn key_env(vars: impl Iterator<Item = (OsString, OsString)>) -> BTreeMap<String, String> {
+    vars.filter_map(|(k, v)| {
+        let k = k.into_string().ok().filter(|k| keys_env(k))?;
+        Some((k, v.into_string().ok()?))
+    }).collect()
 }
 
 fn file_sha(path: &Path) -> Option<String> {
@@ -4107,11 +4153,11 @@ impl HostRecord {
         dir.join(".forge-host").join(lib)
     }
 
-    /// What Forge wrote: the dylib rustc loads, or the library the
-    /// proc-macro links. Host code is compiled for this machine, and the
-    /// option is only for macOS hosts.
+    /// What Forge wrote: the shared library rustc loads (`.dylib` on
+    /// macOS, `.so` on Linux), or the library the proc-macro links. Host
+    /// code is compiled for this machine.
     fn artifact(&self) -> PathBuf {
-        self.dir.join(format!("{}.{}", self.lib, if self.proc_macro { "dylib" } else { "rlib" }))
+        self.dir.join(format!("{}.{}", self.lib, if self.proc_macro { std::env::consts::DLL_EXTENSION } else { "rlib" }))
     }
 
     /// The record's text: a head of tab-separated fields (the format's
@@ -4323,10 +4369,14 @@ fn unloadable_crates(stderr: &str) -> Vec<(String, String)> {
     found
 }
 
-/// The signals of a process that crashed (macOS numbers: the option is for
-/// macOS hosts): SIGILL, SIGTRAP, SIGABRT, SIGFPE, SIGKILL (what the kernel
-/// does to a process that runs code its signature does not cover), SIGBUS,
-/// SIGSEGV, SIGSYS. Not the signals somebody sends to stop a build.
+/// The signals of a process that crashed, with this host's numbers (SIGBUS
+/// and SIGSYS are 10 and 12 on macOS, 7 and 31 on Linux): SIGILL, SIGTRAP,
+/// SIGABRT, SIGFPE, SIGKILL (what the macOS kernel does to a process that
+/// runs code its signature does not cover), SIGBUS, SIGSEGV, SIGSYS. Not
+/// the signals somebody sends to stop a build.
+#[cfg(unix)]
+const CRASH_SIGNALS: [i32; 8] = [libc::SIGILL, libc::SIGTRAP, libc::SIGABRT, libc::SIGFPE, libc::SIGKILL, libc::SIGBUS, libc::SIGSEGV, libc::SIGSYS];
+#[cfg(not(unix))]
 const CRASH_SIGNALS: [i32; 8] = [4, 5, 6, 8, 9, 10, 11, 12];
 
 /// Did rustc die, or lose its mind, while it could still be running a
@@ -4510,10 +4560,26 @@ pub(crate) const LLVM_RETRY: &str = "llvm-retry";
 
 /// If the backend fails on a unit it compiles, LLVM compiles it within
 /// the same call ([`retry_with_llvm`]) rather than the front-end running
-/// cargo again. Not with `--no-llvm-fallback`, nor with `--host-macros`,
-/// whose failures the front-end sorts out over two builds.
+/// cargo again. Not with `--no-llvm-fallback`, nor for the host code that
+/// Forge compiles with the option on (its record must say who compiled
+/// it, and its failures the front-end sorts out over two builds); target
+/// code that may have failed because of a proc-macro of Forge's is left to
+/// those two builds too ([`host_may_be_to_blame`]).
 fn retries_inline(ctx: &Ctx, inv: &Invocation, uses_forge: bool) -> bool {
-    uses_forge && !refuses_llvm(ctx, inv) && !ctx.host_macros
+    uses_forge && !refuses_llvm(ctx, inv) && !(ctx.host_macros && inv.host_code(ctx))
+}
+
+/// rustc failed on a unit in a way a proc-macro of Forge's may have caused
+/// ([`note_host_failure`]): it could not load one, or crashed before macro
+/// expansion was over with one to load. LLVM generating the unit's code
+/// would load the same proc-macros, so no inline retry for that: the
+/// proc-macros go back to LLVM first.
+fn host_may_be_to_blame(ctx: &Ctx, inv: &Invocation, exit: Exit, stderr: &[u8], started: SystemTime) -> bool {
+    if !ctx.host_macros {
+        return false;
+    }
+    let text = String::from_utf8_lossy(stderr);
+    (crashed_expanding(inv, exit, &text, started) || !unloadable_crates(&text).is_empty()) && !host_macros_in_reach(inv).is_empty()
 }
 
 /// A rustc command, as [`run_rustc`] ran it, to run again.
@@ -4552,6 +4618,7 @@ fn after_failure(
         // LLVM cannot link a unit whose libraries left their native code
         // to the link: the front-end runs cargo again with whole libraries.
         && !inv.llvm_link_needs_whole_libraries(true)
+        && !host_may_be_to_blame(ctx, inv, exit, stderr, started)
         && let Some(reason) = backend_failure_reason(exit.code, stderr)
     {
         // Before the retry, as without it: the next builds, and the other
@@ -6843,6 +6910,62 @@ fn names_threads(args: &[String]) -> bool {
     false
 }
 
+/// Source, in bytes of `.rs` files next to and under a crate's root file,
+/// below which a crate gets one front-end thread ([`one_frontend_thread`]).
+/// Measured on cold and incremental dev, O1 and release builds of six
+/// projects (Ryzen 7 PRO 8700GE, 4 threads): 150 kB saves up to 9% of the
+/// CPU with no build slower; 300 kB also takes `proc-macro2` (183 kB),
+/// which `syn` waits for, and builds of `syn` get 3-6% slower.
+const SMALL_CRATE_SOURCE: u64 = 150_000;
+
+/// Does the unit get one front-end thread whatever the build's number?
+///
+/// rustc's parallel frontend costs CPU on every unit it is on (about 10%
+/// more with no second thread to run, half as much again with them), and
+/// only pays on a crate large enough to keep the threads busy. Two kinds of
+/// units get one thread:
+///
+/// * build scripts, a few hundred lines that are mostly linked;
+/// * crates with less than [`SMALL_CRATE_SOURCE`] of source, of the
+///   workspace too: they compile no slower with one thread, and an edit to
+///   one compiles faster (the threads cost more to start than they save).
+///
+/// Every other unit keeps the build's threads. The answer depends on the
+/// unit's sources only, never on how busy the machine is: the number of
+/// threads is in the unit's key in the store, and outputs differ with it.
+fn one_frontend_thread(inv: &Invocation, has_cargo_bin_name: bool) -> bool {
+    if inv.is_build_script(has_cargo_bin_name) {
+        return true;
+    }
+    let Some(root) = inv.hashed.iter().find_map(|&(flag, value)| (flag == "input").then_some(value)) else {
+        return false;
+    };
+    // `lib.rs` at the top of a package would count the whole package.
+    Path::new(root).parent().is_some_and(|dir| !dir.as_os_str().is_empty() && small_source(dir, SMALL_CRATE_SOURCE))
+}
+
+/// Do the `.rs` files in `dir` and under it hold fewer than `limit` bytes?
+/// No if it cannot tell: a directory it cannot read, or more entries than a
+/// crate's sources have (a target directory, say), so that a large crate is
+/// never taken for a small one.
+fn small_source(dir: &Path, limit: u64) -> bool {
+    fn walk(dir: &Path, left: &mut u64, entries: &mut u32) -> Option<()> {
+        for entry in fs::read_dir(dir).ok()? {
+            let entry = entry.ok()?;
+            *entries = entries.checked_sub(1)?;
+            let kind = entry.file_type().ok()?;
+            if kind.is_dir() {
+                walk(&entry.path(), left, entries)?;
+            } else if kind.is_file() && entry.path().extension().is_some_and(|e| e == "rs") {
+                *left = left.checked_sub(entry.metadata().ok()?.len()).filter(|&left| left > 0)?;
+            }
+        }
+        Some(())
+    }
+    let (mut left, mut entries) = (limit, 2_000);
+    walk(dir, &mut left, &mut entries).is_some()
+}
+
 /// The `-Zthreads` to add for the front-end's `threads`, given the unit's own
 /// arguments. rustc refuses `-Zthreads` next to `--jobs-frontend` (the user's
 /// choice then stands) and above `--jobs` / `-j` (it is lowered to that).
@@ -6925,14 +7048,7 @@ fn run_unit(
 ) -> i32 {
     let uses_forge = marker.is_some();
     let inline_retry = retries_inline(ctx, inv, uses_forge);
-    let env: BTreeMap<_, _> = if ctx.no_store {
-        BTreeMap::new()
-    } else {
-        std::env::vars_os().filter_map(|(k, v)| {
-            let k = k.into_string().ok().filter(|k| tracks_env(k))?;
-            Some((k, v.into_string().ok()?))
-        }).collect()
-    };
+    let env = if ctx.no_store { BTreeMap::new() } else { key_env(std::env::vars_os()) };
     let mut extra = Vec::new();
     // This stays in K1. rustc calls the option UNTRACKED (its own
     // incremental state survives a change), but the outputs are equivalent,
@@ -6942,10 +7058,22 @@ fn run_unit(
     // for bytes, so a stored unit is only given to builds that asked for
     // the same front-end. Cargo's fingerprint does not have the option
     // (`front::compilation_config`): what a target directory holds stays
-    // valid when the mode changes.
+    // valid when the mode changes. Which units get one thread
+    // ([`one_frontend_thread`]) depends only on the unit, never on the
+    // machine's load, so that a unit keeps its key from build to build.
     let codegen = inv.emit.iter().any(|e| !matches!(*e, "dep-info" | "metadata"));
-    let threads = if uses_forge || !codegen { &ctx.threads } else { &ctx.llvm_threads };
     let clippy = is_clippy_driver(&compiler[0]);
+    let base_threads = if uses_forge || !codegen { &ctx.threads } else { &ctx.llvm_threads };
+    let threads = if !ctx.can_use_frontend_threads(uses_forge)
+        || (!clippy
+            && base_threads.is_some()
+            && ctx.adaptive_threads
+            && one_frontend_thread(inv, std::env::var_os("CARGO_BIN_NAME").is_some()))
+    {
+        &None
+    } else {
+        base_threads
+    };
     // Clippy is not tested with the parallel frontend.
     if let Some(n) = threads.as_deref().filter(|_| !clippy).and_then(|n| frontend_threads_arg(n, expanded)) {
         extra.push(n);
@@ -7344,6 +7472,54 @@ mod tests {
     use super::*;
 
     #[test]
+    fn build_scripts_and_small_crates_get_one_frontend_thread() {
+        struct Guard(PathBuf);
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let guard = Guard(std::env::temp_dir().join(format!("forge-wrapper-small-crate-test-{}", std::process::id())));
+        let dir = &guard.0;
+        let out_deps = dir.join("t").join("deps").to_string_lossy().into_owned();
+        let out_build = dir.join("t").join("build").to_string_lossy().into_owned();
+        let src = |name: &str, files: &[(&str, usize)]| {
+            for (file, bytes) in files {
+                let path = dir.join(name).join(file);
+                fs::create_dir_all(path.parent().unwrap()).unwrap();
+                fs::write(path, vec![b' '; *bytes]).unwrap();
+            }
+            dir.join(name).join("src").join("lib.rs").to_string_lossy().into_owned()
+        };
+        let unit = |root: &str, bin_name: bool| {
+            let args = ["--crate-name", "c", root, "--crate-type", "lib", "--emit=dep-info,metadata,link", "--out-dir", &out_deps];
+            one_frontend_thread(&Invocation::parse(args).expect("a compilation"), bin_name)
+        };
+        let small = src("small", &[("src/lib.rs", 40_000), ("src/a/b.rs", 60_000), ("README.md", 400_000), ("src/data.bin", 400_000)]);
+        assert!(unit(&small, false));
+        // Every `.rs` file under the root's directory counts, at any depth.
+        let large = src("large", &[("src/lib.rs", 40_000), ("src/a/b/c/d.rs", 110_000)]);
+        assert!(!unit(&large, false));
+        let exact = src("exact", &[("src/lib.rs", SMALL_CRATE_SOURCE as usize)]);
+        assert!(!unit(&exact, false));
+        // More entries than a crate has: it cannot tell, so no.
+        let files: Vec<(String, usize)> = (0..2_001).map(|i| (format!("src/m{i}.txt"), 1)).collect();
+        let many = src("many", &files.iter().map(|(f, b)| (f.as_str(), *b)).collect::<Vec<_>>());
+        assert!(!unit(&many, false));
+        // A root at the top of a package, or one that is not there.
+        assert!(!unit("lib.rs", false));
+        assert!(!unit(&dir.join("missing").join("src").join("lib.rs").to_string_lossy(), false));
+        // Build scripts, whatever their size; a binary is not one.
+        let build_rs = dir.join("large").join("build.rs").to_string_lossy().into_owned();
+        let script = |bin_name: bool| {
+            let args = ["--crate-name", "build_script_build", &build_rs, "--crate-type", "bin", "--emit=dep-info,link", "--out-dir", &out_build];
+            one_frontend_thread(&Invocation::parse(args).expect("a compilation"), bin_name)
+        };
+        assert!(script(false));
+        assert!(!script(true));
+    }
+
+    #[test]
     fn frontend_threads_respect_the_units_jobs_flags() {
         let threads = |args: &str| frontend_threads_arg("4", &args.split_whitespace().map(String::from).collect::<Vec<_>>());
         assert_eq!(threads("--crate-name a src/lib.rs"), Some("-Zthreads=4".into()));
@@ -7545,6 +7721,7 @@ mod tests {
                     backend_id: "plugin-hash-1".into(),
                     threads: None,
                     llvm_threads: None,
+                    adaptive_threads: false,
                     session: None,
                     unwind: false,
                     cross: false,
@@ -8338,9 +8515,23 @@ mod tests {
         assert_eq!((code, calls.as_str()), (101, "0\n"));
         assert!(!c.marker(&strict).exists());
         assert_eq!(c.log(), "refused\tfoo\t0\t0\tforge failed to compile foo.abc-cgu.0: unsupported\n");
-        // Nor with `--host-macros`, whose failures take two builds to sort out.
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn host_macros_keep_the_inline_retry_for_target_code() {
+        let c = RetryCase::new("llvm-retry-host");
         let host = Ctx { host_macros: true, ..c.f.ctx.clone() };
-        assert!(!retries_inline(&host, &parse_invocation(&c.f.cmdline()).unwrap(), true));
+        // Target code the backend fails on: LLVM compiles it within the
+        // same call, as without the option.
+        let (code, calls) = c.compile(&host, &c.script(UNSUPPORTED, "meta"));
+        assert_eq!((code, calls.as_str()), (0, "0\n1\n"), "{}", c.log());
+        assert!(c.log().starts_with(&format!("{LLVM_RETRY}\tfoo\t")), "{}", c.log());
+        // Not host code: its record must say who compiled it, and its
+        // failures take two builds to sort out.
+        let mac = c.f.cmdline().replace("-C panic=abort ", "").replace("--crate-type lib", "--crate-type proc-macro");
+        let mac = parse_invocation(&mac).unwrap();
+        assert!(mac.host_code(&host) && retries_inline(&c.f.ctx, &mac, true) && !retries_inline(&host, &mac, true));
     }
 
     #[cfg(unix)]
@@ -9136,7 +9327,7 @@ mod tests {
     /// is there, and the unit is done.
     fn host_unit(f: &Fixture, inv: &Invocation<'_>) {
         fs::create_dir_all(inv.out_dir).unwrap();
-        let ext = if inv.crate_types.contains(&"proc-macro") { "dylib" } else { "rlib" };
+        let ext = if inv.crate_types.contains(&"proc-macro") { std::env::consts::DLL_EXTENSION } else { "rlib" };
         fs::write(inv.out_dir.join(format!("lib{}.{ext}", inv.output_stem())), inv.crate_name).unwrap();
         let marker = inv.uses_forge(&f.ctx).then(|| llvm_only_marker(&f.ctx, inv)).filter(|m| !m.exists());
         host_unit_done(&f.ctx, inv, marker.as_deref());
@@ -9217,8 +9408,9 @@ mod tests {
         // A crate that names one, and can find the other through a
         // dependency (`-L dependency=`).
         let user = format!(
-            "{} --extern uno={t}/release/build/one/out/libone-1.dylib -L dependency={t}/release/build/two/out",
-            f.cmdline().replace("--crate-name foo", "--crate-name user")
+            "{} --extern uno={t}/release/build/one/out/libone-1.{} -L dependency={t}/release/build/two/out",
+            f.cmdline().replace("--crate-name foo", "--crate-name user"),
+            std::env::consts::DLL_EXTENSION
         );
         let user = parse_invocation(&user).unwrap();
         fs::create_dir_all(user.out_dir).unwrap();
@@ -9244,6 +9436,15 @@ mod tests {
         assert!(!crash_to_confirm(&f.ctx, &user, FAILED, b"", before));
         assert!(!crash_to_confirm(&f.ctx, &shared, KILLED, b"", before));
         assert!(!crash_to_confirm(&Ctx { host_macros: false, ..f.ctx.clone() }, &user, KILLED, b"", before));
+        // Such failures are not the backend's to retry inline with LLVM:
+        // the same proc-macros would be loaded again.
+        let off = Ctx { host_macros: false, ..f.ctx.clone() };
+        let unloadable = b"error[E0463]: can't find crate for `uno`\n";
+        assert!(host_may_be_to_blame(&f.ctx, &user, KILLED, b"", before) && host_may_be_to_blame(&f.ctx, &user, FAILED, unloadable, before));
+        assert!(!host_may_be_to_blame(&off, &user, KILLED, b"", before) && !host_may_be_to_blame(&f.ctx, &shared, KILLED, b"", before));
+        let expanded = b"{\"$message_type\":\"artifact\",\"artifact\":\"user.d\",\"emit\":\"dep-info\"}\n";
+        assert!(!host_may_be_to_blame(&f.ctx, &user, KILLED, expanded, before), "a crash after macro expansion is the backend's");
+        assert!(!host_may_be_to_blame(&f.ctx, &user, FAILED, b"forge failed to compile user.cgu.0: unsupported\n", before));
 
         // rustc names the proc-macro it cannot load, by the name the crate
         // gives it: that one goes back, with the libraries it links.
@@ -9326,12 +9527,26 @@ mod tests {
         let four = host_cmdline(&f, "four", "proc-macro", &[]);
         let four = parse_invocation(&four).unwrap();
         host_unit(&f, &four);
-        let dylib = four.out_dir.join("libfour-1.dylib");
+        let dylib = four.out_dir.join(format!("libfour-1.{}", std::env::consts::DLL_EXTENSION));
         assert!(HostRecord::of_artifact(&dylib).is_some());
         fs::write(&dylib, "compiled by LLVM since").unwrap();
         assert!(HostRecord::of_artifact(&dylib).is_none());
         let off = Ctx { host_macros: false, ..f.ctx.clone() };
         assert!(!note_host_failure(&off, &both, None, KILLED, b"", before));
+    }
+
+    /// The crash signals are this host's: SIGBUS and SIGSYS are not the
+    /// same numbers on macOS and Linux, and SIGUSR1 / SIGUSR2 are no crash.
+    #[cfg(unix)]
+    #[test]
+    fn crash_signals_are_the_host_s() {
+        let crashed = |signal| crashed_expanding(&parse_invocation(&Fixture::new("crash-signals").cmdline()).unwrap(), Exit { code: None, signal: Some(signal) }, "", SystemTime::now());
+        for signal in [libc::SIGILL, libc::SIGTRAP, libc::SIGABRT, libc::SIGFPE, libc::SIGKILL, libc::SIGBUS, libc::SIGSEGV, libc::SIGSYS] {
+            assert!(crashed(signal), "{signal}");
+        }
+        for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP, libc::SIGUSR1, libc::SIGUSR2, libc::SIGPIPE] {
+            assert!(!crashed(signal), "{signal}");
+        }
     }
 
     /// A host record reads back with the stamp of every platform: Unix's
@@ -9382,7 +9597,7 @@ mod tests {
         let cmdline = host_cmdline(&f, "five", "proc-macro", &[]);
         let inv = parse_invocation(&cmdline).unwrap();
         host_unit(&f, &inv);
-        let artifact = inv.out_dir.join(format!("lib{}.dylib", inv.output_stem()));
+        let artifact = inv.out_dir.join(format!("lib{}.{}", inv.output_stem(), std::env::consts::DLL_EXTENSION));
         assert!(HostRecord::of_artifact(&artifact).is_some());
         let before = fs::metadata(&artifact).unwrap();
         let mut bytes = fs::read(&artifact).unwrap();
@@ -9411,7 +9626,11 @@ mod tests {
         let mac = host_cmdline(&f, "mac", "proc-macro", &[]);
         let mac = parse_invocation(&mac).unwrap();
         host_unit(&f, &mac);
-        let user = format!("{} --extern mac={t}/release/build/mac/out/libmac-1.dylib", f.cmdline().replace("--crate-name foo", "--crate-name user"));
+        let user = format!(
+            "{} --extern mac={t}/release/build/mac/out/libmac-1.{}",
+            f.cmdline().replace("--crate-name foo", "--crate-name user"),
+            std::env::consts::DLL_EXTENSION
+        );
         let user = parse_invocation(&user).unwrap();
         fs::create_dir_all(user.out_dir).unwrap();
         let target = f.cmdline();
@@ -10736,6 +10955,30 @@ mod tests {
             assert!(!tracks_env(name), "{name} is in the key");
         }
         assert!(tracks_env("FORGE_OPT") && tracks_env("FORGE_LTO"));
+    }
+
+    /// `FORGE_LAZY_LIBS` reaches a key as `forge:deferred-native-code`,
+    /// for the libraries whose native code it defers: not as a variable
+    /// that would give every other unit (proc-macros first) a key per value.
+    #[test]
+    fn lazy_libs_reach_the_key_only_through_the_libraries_they_defer() {
+        assert!(tracks_env("FORGE_LAZY_LIBS") && !keys_env("FORGE_LAZY_LIBS"));
+        for name in ["FORGE_LTO", "FORGE_OPT", "FORGE_LTO_RAW", "CARGO_PKG_NAME", "OUT_DIR", "FORGE_STORE"] {
+            assert_eq!(keys_env(name), tracks_env(name), "{name}");
+        }
+        let f = Fixture::new("lazy-libs-key");
+        let cmdline = f.cmdline();
+        let inv = parse_invocation(&cmdline).unwrap();
+        let key = |lazy: Option<&str>, deferred: bool| {
+            let vars = [("FORGE_LTO", Some("auto")), ("FORGE_LAZY_LIBS", lazy), ("CARGO_PKG_VERSION", Some("1.2.3"))];
+            let env = key_env(vars.iter().filter_map(|(k, v)| Some((OsString::from(k), OsString::from((*v)?)))));
+            assert!(env.contains_key("FORGE_LTO") && !env.contains_key("FORGE_LAZY_LIBS"));
+            let extra: Vec<String> = deferred.then(|| "forge:deferred-native-code".to_string()).into_iter().collect();
+            level1_key(&f.ctx, &inv, "/reg/foo-1.2.3", &f.paths, &env, &extra, true).0
+        };
+        assert_eq!(key(None, false), key(Some("0"), false));
+        assert_eq!(key(None, false), key(Some("1"), false));
+        assert_ne!(key(None, true), key(Some("0"), false));
     }
 
     #[test]
@@ -12717,8 +12960,69 @@ mod tests {
         assert!(nightly_ctx.can_use_remap_cwd_prefix(false));
         assert!(nightly_ctx.can_use_remap_cwd_prefix(true));
         // Disallowed when front-end did not grant unstable remap.
-        let disallowed = Ctx { allow_unstable_remap: false, ..nightly_ctx };
+        let disallowed = Ctx { allow_unstable_remap: false, ..nightly_ctx.clone() };
         assert!(!disallowed.can_use_remap_cwd_prefix(true));
+        // `-Zthreads` follows `RUSTC_BOOTSTRAP` the same way: on stable, only
+        // the units Forge compiles, which have it for the backend already.
+        assert!(!stable_ctx.can_use_frontend_threads(false));
+        assert!(stable_ctx.can_use_frontend_threads(true));
+        assert!(!stable_no_boot.can_use_frontend_threads(true));
+        assert!(nightly_ctx.can_use_frontend_threads(false));
+        assert!(nightly_ctx.can_use_frontend_threads(true));
+    }
+
+    /// The `-Zthreads` and `RUSTC_BOOTSTRAP` each unit's rustc gets.
+    #[cfg(unix)]
+    #[test]
+    fn stable_frontend_threads_only_where_forge_sets_rustc_bootstrap() {
+        let mut f = Fixture::new("stable-frontend-threads");
+        f.ctx.no_store = true;
+        f.ctx.threads = Some("4".into());
+        f.ctx.llvm_threads = Some("4".into());
+        f.ctx.adaptive_threads = true;
+        let stable = Ctx { rustc_nightly: false, rustc_bootstrap: true, ..f.ctx.clone() };
+        let seen = f.dir.join("seen.txt");
+        let compiler = vec!["/bin/sh".to_string()];
+        let script = format!("printf '%s\\n' \"RUSTC_BOOTSTRAP=${{RUSTC_BOOTSTRAP-}}\" \"$@\" > '{}'", seen.display());
+        let marker = f.dir.join("llvm.marker");
+        let run = |ctx: &Ctx, cmd: &str, forge: bool| -> (String, Vec<String>) {
+            let _ = fs::remove_file(&seen);
+            let expanded = args(cmd);
+            let rargs: Vec<String> = ["-c".into(), script.clone(), "sh".into()].into_iter().chain(expanded.iter().cloned()).collect();
+            let inv = Invocation::parse(expanded.iter().map(String::as_str)).unwrap();
+            let code = run_unit(ctx, &inv, &compiler, &rargs, &expanded, forge.then_some(marker.as_path()), false, None, false);
+            assert_eq!(code, 0, "{cmd}");
+            let text = fs::read_to_string(&seen).unwrap();
+            let mut lines = text.lines().map(str::to_owned);
+            let bootstrap = lines.next().unwrap();
+            (bootstrap, lines.filter(|a| a.starts_with("-Zthreads")).collect())
+        };
+        let big = f.cmdline();
+        let boot = |v: &str| format!("RUSTC_BOOTSTRAP={v}");
+        // Forge adds nothing to what the tests were started with.
+        let inherited = std::env::var("RUSTC_BOOTSTRAP").unwrap_or_default();
+        // A unit Forge compiles on stable: `RUSTC_BOOTSTRAP=1` for the
+        // backend, and the build's threads with it.
+        assert_eq!(run(&stable, &big, true), (boot("1"), vec!["-Zthreads=4".to_string()]));
+        // A unit LLVM compiles on stable: neither, whatever the front-end said.
+        assert_eq!(run(&stable, &big, false), (boot(&inherited), vec![]));
+        // A check (metadata only) on stable: neither.
+        let check = big.replace("--emit=dep-info,metadata,link", "--emit=dep-info,metadata");
+        assert_eq!(run(&stable, &check, false), (boot(&inherited), vec![]));
+        // A crate with less than 150 kB of source keeps one thread (#1235).
+        let small = f.dir.join("small/src/lib.rs");
+        fs::create_dir_all(small.parent().unwrap()).unwrap();
+        fs::write(&small, "pub fn f() {}\n").unwrap();
+        let small_cmd = big.replace("/reg/foo-1.2.3/src/lib.rs", small.to_str().unwrap());
+        assert_eq!(run(&stable, &small_cmd, true), (boot("1"), vec![]));
+        // Without `__FORGE_RUSTC_BOOTSTRAP` (`RUSTC_BOOTSTRAP=-1` clears it,
+        // and the threads, in `Ctx::from_env`): no `-Zthreads` either.
+        let no_bootstrap = Ctx { rustc_bootstrap: false, ..stable.clone() };
+        assert_eq!(run(&no_bootstrap, &big, true).1, Vec::<String>::new());
+        // Nightly: every unit, without `RUSTC_BOOTSTRAP`.
+        let nightly = Ctx { rustc_nightly: true, rustc_bootstrap: false, ..f.ctx.clone() };
+        assert_eq!(run(&nightly, &big, false), (boot(&inherited), vec!["-Zthreads=4".to_string()]));
+        assert_eq!(run(&nightly, &big, true), (boot(&inherited), vec!["-Zthreads=4".to_string()]));
     }
 
     #[test]

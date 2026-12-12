@@ -173,6 +173,58 @@ fn headless_linux_containers_use_full_cores_in_auto_mode() {
     }
 }
 
+/// What the wrapper gives each unit cargo compiles: one front-end thread
+/// for build scripts and small crates, the mode's for every other unit.
+/// `FORGE_THREADS` is for every unit, and a unit's own `-Zthreads` stands.
+#[test]
+fn build_scripts_and_small_crates_get_one_frontend_thread() {
+    let cores = std::thread::available_parallelism().unwrap().get();
+    let max = cores.min(4);
+    // A build script, a small dependency, a large one, a small crate of the
+    // workspace, and one with its own number of threads.
+    let units = [
+        ("script", "", "--crate-name build_script_build large/build.rs --crate-type bin --emit=dep-info,link"),
+        ("small", "", "--crate-name small small/src/lib.rs --crate-type lib --emit=dep-info,metadata,link --cap-lints allow"),
+        ("large", "", "--crate-name large large/src/lib.rs --crate-type lib --emit=dep-info,metadata,link --cap-lints allow"),
+        ("p", "CARGO_PRIMARY_PACKAGE=1", "--crate-name p src/lib.rs --crate-type lib --emit=dep-info,metadata,link"),
+        ("own", "", "--crate-name own small/src/lib.rs --crate-type lib --emit=dep-info,metadata,link --cap-lints allow -Zthreads=3"),
+    ];
+    let sources = "mkdir -p src small/src large/src && : > src/lib.rs && : > small/src/lib.rs && head -c 200000 /dev/zero > large/src/lib.rs";
+    let cargo: Vec<String> = units
+        .iter()
+        .map(|(name, env, args)| format!("{env} \"$RUSTC_WRAPPER\" \"$RUSTC\" {args} --out-dir \"$PWD/target\" | sed 's/^/{name}: /'"))
+        .collect();
+    let f = Fixture::new("adaptive-threads", &format!("{sources}\n{}", cargo.join("\n")), "echo \"$@\"");
+    let nightly = "rustc 1.90.0-nightly (0 2026-01-01)\\nhost: none\\nrelease: 1.90.0-nightly\\n";
+    script(&f.0.join("rustc"), &format!("#!/bin/sh\nif [ \"$1\" = -vV ]; then printf '{nightly}'; exit 0; fi\necho \"$@\"\n"));
+    let threads = |env: &[(&str, &str)]| {
+        let (stdout, out) = f.run(&["build", "--llvm", "--no-store"], env);
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        units.map(|(name, _, _)| {
+            let line = stdout.lines().find(|l| l.starts_with(&format!("{name}: "))).unwrap_or_else(|| panic!("{name}: {stdout}"));
+            let flags: Vec<&str> = line.split_whitespace().filter(|a| a.starts_with("-Zthreads=")).collect();
+            assert!(flags.len() <= 1, "{line}");
+            (name, flags.first().map(|f| f["-Zthreads=".len()..].to_string()))
+        })
+    };
+    let n = (max > 1).then(|| max.to_string());
+    let three = Some("3".to_string());
+    assert_eq!(
+        threads(&[("FORGE_POWER", "max")]),
+        [("script", None), ("small", None), ("large", n), ("p", None), ("own", three.clone())]
+    );
+    // The user's number, for every unit.
+    let two = Some("2".to_string());
+    assert_eq!(
+        threads(&[("FORGE_POWER", "max"), ("FORGE_THREADS", "2")]),
+        [("script", two.clone()), ("small", two.clone()), ("large", two.clone()), ("p", two), ("own", three.clone())]
+    );
+    // One thread for every unit: none says so.
+    let none: [(&str, Option<String>); 5] = [("script", None), ("small", None), ("large", None), ("p", None), ("own", three)];
+    assert_eq!(threads(&[("FORGE_POWER", "max"), ("FORGE_THREADS", "1")]), none);
+    assert_eq!(threads(&[("FORGE_POWER", "eco")]), none);
+}
+
 #[test]
 fn wrong_settings_are_refused() {
     let f = Fixture::new("refused", SAY, "");

@@ -3673,6 +3673,13 @@ impl<'a> Lower<'a> {
 pub(crate) fn mem_effect(mi: &MInst) -> u8 {
     match mi {
         MInst::Load { .. } | MInst::LoadPair { .. } | MInst::VecLd1r { .. } => 1,
+        MInst::VecLdSt { word, .. } => {
+            if crate::inst::ldst_is_load(*word) {
+                1
+            } else {
+                2
+            }
+        }
         MInst::Store { .. }
         | MInst::StorePair { .. }
         | MInst::AtomicRmw { .. }

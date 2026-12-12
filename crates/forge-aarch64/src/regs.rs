@@ -92,7 +92,10 @@ pub fn partially_saved() -> PRegSet {
 }
 
 /// The allocator's registers. `x18`: the platform leaves x18 to the
-/// program (Linux; Darwin, Windows and Android reserve it).
+/// program (Linux; Darwin, Windows and Android reserve it). LR comes last:
+/// calls clobber it like any caller-saved register, and a function that
+/// gives it a value saves it on entry in its frame record (see
+/// `layout_frame`), so it costs no more than a callee-saved register.
 pub fn reg_env(x18: bool) -> RegEnv {
     let mut ints: Vec<PReg> = (9..=15).map(x).collect();
     if x18 {
@@ -101,6 +104,7 @@ pub fn reg_env(x18: bool) -> RegEnv {
     ints.push(x(8));
     ints.extend((0..8).rev().map(x));
     ints.extend((19..=28).map(x));
+    ints.push(LR);
     let mut floats: Vec<PReg> = (16..32).map(v).collect();
     floats.extend((0..8).rev().map(v));
     floats.extend((8..16).map(v));
@@ -113,10 +117,11 @@ pub fn reg_env(x18: bool) -> RegEnv {
 }
 
 /// Allocatable-or-ABI register (appears as an allocator operand). x18
-/// counts: where it is reserved, no instruction names it.
+/// counts: where it is reserved, no instruction names it. So does LR, the
+/// last allocatable register.
 #[inline]
 pub fn is_ra_preg(p: PReg) -> bool {
-    p.0 < 64 && p != XZR && p != X16 && p != X17 && p != FP && p != LR
+    p.0 < 64 && p != XZR && p != X16 && p != X17 && p != FP
 }
 
 pub fn reg_name(p: PReg, is64: bool) -> String {

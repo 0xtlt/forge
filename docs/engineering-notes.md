@@ -283,8 +283,8 @@ is cargo's runner.
 
 `forge`'s own flags: `--llvm` (compile with LLVM), `--no-store`,
 `--power auto|eco|max` (see "Power and CPU use"),
-`--host-macros` (opt-in: proc-macros and host libraries through Forge too,
-see below). Environment: `FORGE_STORE`
+`--no-host-macros` (proc-macros and host libraries with LLVM; by default
+Forge compiles them too on macOS and glibc Linux, see below). Environment: `FORGE_STORE`
 (store location), `FORGE_HOME` (default `~/.forge`), `FORGE_BACKEND` (path
 of the plugin), `FORGE_POWER`, `FORGE_JOBS`, `FORGE_THREADS` (`1` turns the
 parallel frontend off), `FORGE_CODEGEN_THREADS`, `FORGE_NO_JOBSERVER_THREADS`, `FORGE_SCHEDULER=0`,
@@ -409,7 +409,8 @@ forge dist: demo 1.2.3 (profile release) -> /work/demo/dist
 * **The package** is the current one, `--package`, or the only workspace
   member with a binary. Its name, version, binaries (`--bin` picks some) and
   its `README*` / `LICENSE*` / `COPYING*` files (the workspace's when it has
-  none) are found with `cargo metadata`.
+  none, and the `readme` / `license-file` the manifest names) are found with
+  `cargo metadata`.
 * **Artifacts**: `<name>-<version>-<triple>.tar.gz`, `.zip` for Windows, and
   the bare `<bin>-<version>-<triple>.wasm` for WebAssembly (`--format
   tar.gz|zip|none` decides otherwise). The binaries are copies stripped with
@@ -497,6 +498,21 @@ only run the compilers that way, not your programs.
 * `FORGE_THREADS=<n>` replaces the mode's `-Zthreads` for every unit.
 * `FORGE_VERBOSE=1` prints what was chosen.
 
+Build scripts, and crates whose root file's directory holds less than
+150 kB of `.rs` files, get one thread whatever the mode, unless
+`FORGE_THREADS` is set. The parallel frontend costs CPU on every unit it is
+on (about 10% with no second thread to run, half as much again with them)
+and only pays on a crate large enough to keep its threads busy. On six
+projects (cold and incremental dev, O1 and release builds, 4 threads, Ryzen
+7 PRO 8700GE) the rule saves up to 9% of the CPU (1-9% wherever a crate is
+small enough; `regex`, whose crates are all larger, is unchanged), an
+incremental build is up to 4% faster, and no build is slower. 300 kB also takes `proc-macro2`, which `syn`
+waits for: builds of `syn` get 3-6% slower. Other rules were slower too: one
+thread for the dependencies that depend on nothing makes `regex` 14-25%
+slower (`regex-syntax` is what it waits for), and holding the jobserver's
+tokens back while more than 4 units run costs 2-8% of wall time. The rule looks at the sources only, so a unit keeps its
+key in the store from build to build.
+
 `-Zthreads` is part of a unit's key in the store: rustc's outputs are
 equivalent whatever the number of threads, but not identical (64 of the 83
 artifacts of a release build of `forge-tool` differ between 1 and 4; none did
@@ -504,6 +520,29 @@ between 2 and 4, which nothing guarantees). So the
 first build of a crate on battery does not find the units stored on AC. A
 project that is already built is not compiled again when the power source
 changes; set `FORGE_THREADS` to share the store between modes.
+
+**Stable toolchains.** A stable rustc takes `-Zthreads` only with
+`RUSTC_BOOTSTRAP=1`. Forge sets that on the units its backend compiles, for
+`-Zcodegen-backend`, and on no other unit. So on stable, those units get the
+mode's threads, with the same 150 kB rule, and the units LLVM compiles
+(`--llvm`, fallbacks, the metadata-only units of `check`) keep one thread:
+`RUSTC_BOOTSTRAP=1` is never set for the parallel frontend alone.
+`RUSTC_BOOTSTRAP=-1` turns both options off. Before the first build with a
+stable `rustc` binary, the front-end compiles an empty library with
+`-Zthreads=2` and `RUSTC_BOOTSTRAP=1`, and keeps the answer in
+`$FORGE_HOME/cache` (`rustc-threads-*`): a `rustc` that fails or prints
+anything, such as one built without the parallel frontend, builds with one
+thread. A probe still running after 30 s counts as a no for that build and
+is asked again by the next one. Measured on `rustc 1.100.1`, cold builds
+with an empty store, with and without it, interleaved: on the Ryzen 7 PRO
+8700GE (headless, `max`, 4 threads; median of 5) dev and release builds took
+17-35% less wall time (realworld 19% / 17%, synbench 34% / 29%, `clap` 24% /
+20%, `tokio` 34% / 35%) for 10-34% more CPU, and the first dev build after an
+edit of `clap_builder` or `tokio` 33-40% less; later edits, and edits of
+small crates, are unchanged. On an M4 Pro (`auto` on AC, 2 threads; median of
+11) cold builds took 3-28% less wall time for 0-14% more CPU. No build failed,
+and no build of `serde`, `syn`, `tokio`, `clap`, `regex` or Forge itself with
+4 or 8 threads did either.
 
 **One budget for the machine.** Builds in several worktrees at once share
 the machine's slots, one per thread of work, instead of using every core
@@ -804,8 +843,10 @@ one is not marked as a target directory): `forge install cargo-bloat` takes
 unless the profile says `"abort"`, and always unwinding for `test` and
 `bench`. The Forge backend compiles both (see "Unwinding" below). In a
 `panic = "abort"` build, the units cargo still compiles without
-`-C panic=abort` are host code (build scripts, proc-macro dependencies) and
-stay on LLVM.
+`-C panic=abort` are host code (build scripts, proc-macro dependencies):
+build scripts stay on LLVM, proc-macros and their dependencies are Forge's
+on macOS and glibc Linux hosts unless `--no-host-macros` (see "Proc-macros
+and host libraries with Forge" below).
 
 **When LLVM is used instead**, with a one-line reason: `--llvm`,
 an unsupported target, or a missing plugin
@@ -817,8 +858,9 @@ line is a `forge: warning:` that points to `forge doctor`, printed even with
 time of the parallel frontend too. The wrapper accepts the targets listed in
 [Cross-compilation](cross-compilation.md) (the x64 Windows ones with
 `FORGE_EXPERIMENTAL_WINDOWS=1`). Per
-crate: proc-macros, build scripts and their dependencies (they run inside
-the compiler and unwind), and any crate the backend cannot compile yet
+crate: build scripts (they run inside the compiler and unwind), proc-macros
+and their dependencies with `--no-host-macros` or on other hosts than macOS
+and glibc Linux, and any crate the backend cannot compile yet
 (today: e.g. `portable-atomic`, whose 128-bit atomics are inline assembly
 with loops). In that case
 the first attempt fails, `forge` records it in the store and runs cargo
@@ -832,23 +874,31 @@ that crate and continuing the build``. (`FORGE_TEST_PANIC=<crate>` makes
 the plugin panic in a crate, for the test of this in
 `tests/run_forge_cargo.sh`.)
 
-**Proc-macros and host libraries with Forge (`--host-macros`, opt-in).**
-`forge build --host-macros` (or `FORGE_HOST_MACROS=1`) also gives the Forge
-backend the proc-macros and the libraries of the host side: what a
-proc-macro or a build script links (`proc-macro2`, `quote`, `syn`, ...).
-Build scripts themselves stay on LLVM. Only on an Apple Arm64 or a glibc
-Linux (Arm64, x86-64) host with the
-plugin in use (`build`, `run`, `test`...; not `check`, not `--llvm`). Host
-code has no `--target`: it is code for the machine that builds whatever the
-build's target, and a cross build compiles the very units of a native one.
-Without the option nothing changes: the same command lines, store keys and
-cargo fingerprints as before, and no extra file is read or written.
+**Proc-macros and host libraries with Forge (on by default, `--no-host-macros`).**
+`forge build` also gives the Forge backend the proc-macros and the
+libraries of the host side: what a proc-macro or a build script links
+(`proc-macro2`, `quote`, `syn`, ...). Build scripts themselves stay on
+LLVM. Only on a macOS or a glibc Linux (Arm64, x86-64) host with the plugin
+in use (`build`, `run`, `test`...; not `--llvm`); elsewhere nothing changes
+and nothing is said. `--no-host-macros` (or `FORGE_HOST_MACROS=0`, `false`,
+`no`, `off`) turns it off, `--host-macros` (or any other non-empty value of
+the variable) on: the last flag wins, and a flag wins over the variable.
+Host code has no `--target`: it is code for the machine that builds
+whatever the build's target, and a cross build compiles the very units of a
+native one. With the option off, the command lines, store keys and cargo
+fingerprints are those of LLVM-compiled host code, and no extra file is
+read or written.
 
 The option is in cargo's fingerprints and in the keys of the units it
-routes, and nowhere else: turning it on or off compiles the host code again
-(or takes it from the store, which keeps both) with what depends on it, and
-the target code that uses no proc-macro is the same unit either way. The
-program is the same file with and without it (checked on the two below).
+routes, and nowhere else: turning it on or off compiles again the host code
+a Forge build compiled (or takes it from the store, which keeps both) with
+what depends on it, and the target code that uses no proc-macro is the same
+unit either way. The program is the same file with and without it (checked
+on the two below). Host code plain cargo compiled (rust-analyzer's `cargo
+check`, a `cargo build`) is LLVM's, and a Forge build keeps it as long as
+it is up to date, with the option on or off: compiling it again with Forge
+would only have the next `cargo check` compile it again with LLVM, and so
+on (see "Plain cargo in the same target directory" below).
 
 Cold `forge build --release -j4` on an M4 Pro, minimum of 6 interleaved
 runs, wall / CPU: realworld (serde's derive) 2.41 s / 10.30 s without,
@@ -857,14 +907,15 @@ thiserror, strum, tokio, async-trait, derive_more, tracing, paste) 4.14 s /
 17.4 s without, 3.77 s / 15.8 s with. Builds from the store and no-op
 builds are the same either way.
 
-It is opt-in because a proc-macro does not fail where it is compiled: rustc
-loads it and runs it while compiling another crate. What `forge` does then:
+A proc-macro does not fail where it is compiled: rustc loads it and runs it
+while compiling another crate. What `forge` does then:
 
 | what happens | what `forge` does |
 |---|---|
 | the plugin cannot compile the proc-macro or a host library | as for any crate: LLVM for that crate, one warning line |
 | rustc cannot load the proc-macro (`can't find crate`, `invalid metadata files` for a file that is there), or the proc-macro does not link | LLVM for that proc-macro and for the host libraries Forge compiled for it; cargo runs again |
-| rustc crashes (a signal, an ICE) before macro expansion is over, with such proc-macros to load | rustc runs once more; if it compiles, a note and nothing else; if it crashes again, LLVM for the proc-macros its backtrace names, or for all it could load, and cargo runs again |
+| rustc crashes (a crash signal of this host, an ICE) before macro expansion is over, with such proc-macros to load | rustc runs once more; if it compiles, a note and nothing else; if it crashes again, LLVM for the proc-macros its backtrace names, or for all it could load, and cargo runs again |
+| the backend fails on target code (it panics, or does not support something yet), and none of the above | as without the option: LLVM compiles that crate within the same cargo run |
 | the proc-macro panics, or expands to code that does not compile | nothing: rustc's diagnostics as they are (an LLVM-compiled macro says the same of the same input); when the build fails on a macro's panic, one `forge: note:` names the option |
 
 A fallback is a suspicion until the next attempt on the crate that failed.
@@ -877,9 +928,10 @@ compiled with LLVM``. If it fails the same way, Forge was not to blame: the
 markers are removed, a note says so, and rustc's failure is the build's.
 What nothing detects is a proc-macro that quietly expands to other tokens.
 Doc tests are compiled by rustdoc, outside all of this: a proc-macro that
-fails there fails the doc test. `tests/run_forge_host_macros.sh` covers the
-routing, the caches, a macro's own panic, each of the fallbacks and both
-ways out of one, and a cross build.
+fails there fails the doc test. `tests/run_forge_host_macros.sh` (macOS and
+glibc Linux) covers the routing, the opt-out flags, the caches, a macro's
+own panic, each of the fallbacks and both ways out of one, and a cross
+build.
 
 ### Design
 
@@ -906,8 +958,9 @@ so that the commands of an edit loop (`forge check`, `forge build`,
 `forge test --no-run`) keep the units cargo shares between them:
 
 * target code depends on all of them;
-* the host code LLVM compiles in a Forge build (proc-macros; the build
-  scripts and host libraries of a cross or `panic = "abort"` build) depends
+* the host code LLVM compiles in a Forge build (build scripts; with
+  `--no-host-macros`, proc-macros and the host libraries of a cross or
+  `panic = "abort"` build) depends
   on what makes it host code and on what LLVM is told, not on the plugin or
   on its options: a new plugin leaves it alone;
 * a unit that only writes metadata (`check`, `clippy`) depends on what
@@ -922,6 +975,45 @@ it, each time the user goes from one command to the other.
 
 After upgrading from a version without this dependency, run `forge clean`
 once in an existing target directory to enable configuration tracking.
+
+**Plain cargo in the same target directory.** rust-analyzer runs `cargo
+check` in the project's `target/`, and a `cargo build` by hand lands there
+too. Cargo does not see the wrapper, so a unit cargo compiled and the same
+unit `forge` compiled are one unit to it, with one fingerprint, and the two
+share what they can:
+
+* target code plain cargo compiled is LLVM's: a Forge build compiles it
+  again (the front-end removes the fingerprints of such units, which it
+  finds by the configuration id they lack), and the next `cargo build`
+  compiles it again with LLVM;
+* metadata (`check`), build scripts, and proc-macros with the libraries
+  only host code links are as good whoever compiled them: a `forge` command
+  keeps those cargo compiled as long as they are up to date, whether or not
+  it compiles host code with Forge itself (`--host-macros`, the default
+  where it can). rustc loads an LLVM proc-macro as well as Forge's, and the
+  program is the same;
+* the other way, the units a `forge` command compiled depend on its
+  configuration id, which plain cargo does not have: the first `cargo
+  check` after a `forge build` compiles that host code again, once, and
+  from there both keep cargo's.
+
+So `cargo check` and `forge build` (or `forge check`) take turns without
+compiling anything after the first round, in either order and with
+`--host-macros` on or off (`tests/shared_target_fingerprint.rs`,
+`tests/run_forge_host_macros.sh`). Before `forge` kept cargo's host code
+with the option on, each turn compiled every proc-macro, its libraries and
+the crates that use them again (34 units, 4 to 5 s for `cargo check` and as
+much for `forge build` on a program with nine proc-macros). With
+rust-analyzer at work, the proc-macros of a dev build are therefore mostly
+cargo's: the option pays in the builds rust-analyzer does not share, such
+as cold and release builds, and for a proc-macro just edited, until the
+next `cargo check`.
+
+A library that both a proc-macro and the target code use is a case of its
+own, with plain cargo alone too: a build compiles it with the target's
+debuginfo, for both, and a check without, so `cargo check` and `cargo
+build` each have their copy of it and of the proc-macro. Each command
+keeps its own, and switching compiles nothing either.
 
 **The key** of a unit is a domain-separated BLAKE3 digest over everything that determines rustc's
 output:

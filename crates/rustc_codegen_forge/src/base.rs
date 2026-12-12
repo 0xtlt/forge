@@ -387,6 +387,9 @@ pub(crate) struct FunctionCx<'m, 'f, 'tcx> {
     pub storage_slots: IndexVec<Local, Option<StackSlot>>,
     /// Most recently resolved `(span, packed_loc)` for debug line stamping.
     last_debug_span: Option<(Span, u64)>,
+    /// The x86 widen, compute and narrow chains of the body, lowered to one
+    /// packed instruction each (`crate::simd::find_chains`).
+    pub widening: Option<Box<crate::simd::WideningChains>>,
 }
 
 impl<'tcx> LayoutOfHelpers<'tcx> for FunctionCx<'_, '_, 'tcx> {
@@ -972,9 +975,15 @@ fn codeview_name<'tcx>(tcx: TyCtxt<'tcx>, instance: Instance<'tcx>) -> String {
     }
     type_names::push_item_name(tcx, def_id, false, &mut name);
     // A closure has the generic arguments of the function it is in. An
-    // instance's arguments are already normalized.
+    // instance's arguments are not always normalized: a provided trait
+    // method reached through an impl has the impl's trait arguments, as
+    // `<I as Stream>::Slice` for `impl<I: Stream> Parser<I, I::Slice>`, and
+    // `push_generic_args` asserts that they are (#1243). They are normalized
+    // first, as `rustc_codegen_llvm` does.
     let generics = tcx.generics_of(tcx.typeck_root_def_id(def_id));
-    type_names::push_generic_args(tcx, instance.args.truncate_to(tcx, generics), &mut name);
+    let args = instance.args.truncate_to(tcx, generics);
+    let args = tcx.normalize_erasing_regions(typing_env, ty::Unnormalized::new_wip(args));
+    type_names::push_generic_args(tcx, args, &mut name);
     name
 }
 
@@ -1056,6 +1065,7 @@ pub(crate) fn codegen_fn<'tcx>(mcx: &mut ModuleCx<'tcx>, instance: Instance<'tcx
             exc_var: None,
             storage_slots: IndexVec::new(),
             last_debug_span: None,
+            widening: None,
         };
         codegen_fn_body(&mut fx, start_block);
         fx.bcx.finalize();
@@ -1197,6 +1207,7 @@ fn codegen_fn_body<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, start_block: Block) 
     let locals = analysis.locals;
     crate::abi::codegen_fn_prelude(fx, start_block, locals);
 
+    fx.widening = crate::simd::find_chains(fx);
     let reachable = traversal::mono_reachable_as_bitset(fx.mir, fx.tcx, fx.instance);
     let predecessors = fx.mir.basic_blocks.predecessors();
     for (bb, bb_data) in fx.mir.basic_blocks.iter_enumerated() {
@@ -1354,8 +1365,10 @@ pub(crate) fn invoke_after_call(fx: &mut FunctionCx<'_, '_, '_>, can_unwind: boo
 }
 
 fn codegen_terminator<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, bb: BasicBlock, bb_data: &'tcx BasicBlockData<'tcx>) {
+    if fx.widening.is_some() && crate::simd::codegen_chain_step(fx, bb) {
+        return;
+    }
     let source_info = bb_data.terminator().source_info;
-    let _ = bb;
     fx.unwind_dest = match &bb_data.terminator().kind {
         // On MSVC an exception that leaves cleanup code terminates in the
         // CRT: a call there that must not unwind needs no terminate pad.

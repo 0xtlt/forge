@@ -97,6 +97,14 @@ jobs:
           TARGET: ${{ matrix.target }}
         run: tests/run_sse_convert.sh
 
+      - name: Test CodeView function names for x86_64-pc-windows-msvc on Linux x86-64
+        if: matrix.target == 'x86_64-unknown-linux-gnu'
+        env:
+          PLUGIN: ${{ github.workspace }}/target-plugin/release/${{ matrix.plugin }}
+        run: |
+          rustup target add --toolchain "$FORGE_TOOLCHAIN" x86_64-pc-windows-msvc
+          tests/run_codeview_names.sh
+
       - name: Test x86-64 SHA512 on Linux x86-64
         if: matrix.target == 'x86_64-unknown-linux-gnu'
         env:
@@ -230,6 +238,34 @@ jobs:
           TARGET: ${{ matrix.target }}
         run: tests/run_x86_avx512_rndscale.sh
 
+      - name: Test x86-64 SSE2 packed helpers on Linux x86-64
+        if: matrix.target == 'x86_64-unknown-linux-gnu'
+        env:
+          PLUGIN: ${{ github.workspace }}/target-plugin/release/${{ matrix.plugin }}
+          TARGET: ${{ matrix.target }}
+        run: tests/run_x86_sse2_packed.sh
+
+      - name: Test x86-64 AVX-512 FMA on Linux x86-64
+        if: matrix.target == 'x86_64-unknown-linux-gnu'
+        env:
+          PLUGIN: ${{ github.workspace }}/target-plugin/release/${{ matrix.plugin }}
+          TARGET: ${{ matrix.target }}
+        run: tests/run_x86_avx512_fma.sh
+
+      - name: Test AArch64 NEON pairwise and absolute differences
+        if: startsWith(matrix.target, 'aarch64')
+        env:
+          PLUGIN: ${{ github.workspace }}/target-plugin/release/${{ matrix.plugin }}
+          TARGET: ${{ matrix.target }}
+        run: tests/run_neon_pairwise_abd.sh
+
+      - name: Test AArch64 NEON structured loads and stores
+        if: startsWith(matrix.target, 'aarch64')
+        env:
+          PLUGIN: ${{ github.workspace }}/target-plugin/release/${{ matrix.plugin }}
+          TARGET: ${{ matrix.target }}
+        run: tests/run_neon_structured.sh
+
       - name: Test C-variadic definitions and calls against C
         if: matrix.target != 'aarch64-unknown-linux-gnu'
         env:
@@ -246,6 +282,17 @@ jobs:
         env:
           PLUGIN: ${{ github.workspace }}/target-plugin/release/${{ matrix.plugin }}
         run: tests/run_simd_transcendental.sh
+
+      - name: Test SIMD byte multiplies, min/max selects, bsl and zero tests
+        env:
+          PLUGIN: ${{ github.workspace }}/target-plugin/release/${{ matrix.plugin }}
+        run: tests/run_simd_select_mul_test.sh
+
+      - name: Test x86-64 high multiplies and unsigned averages on Linux x86-64
+        if: matrix.target == 'x86_64-unknown-linux-gnu'
+        env:
+          PLUGIN: ${{ github.workspace }}/target-plugin/release/${{ matrix.plugin }}
+        run: tests/run_x86_mulhi_avg.sh
 
       - name: tests/run_wasm_tail.sh
         env:
@@ -411,6 +458,24 @@ jobs:
           bench/realworld/target/release/realworld >/dev/null
           (cd bench/realworld && "$FORGE_HOME/bin/forge" +1.99.1 build --release --no-store)
           bench/realworld/target/release/realworld >/dev/null
+
+      # `-Zthreads` on stable: only the units Forge compiles (they have
+      # RUSTC_BOOTSTRAP=1 for the backend already), never `--llvm`'s.
+      - name: Stable frontend threads (1.100.1)
+        env:
+          FORGE_STABLE_TOOLCHAIN: "1.100.1"
+          FORGE_STABLE_BACKEND: ${{ github.workspace }}/target-plugin-stable/release/${{ matrix.plugin }}
+        run: scripts/ci/forge.sh test --release --locked -p forge-tool --test stable_frontend_threads --target-dir target-plugin
+
+      # The `core::arch` of rustc 1.99 and 1.100 builds `_mm*_mulhi_ep*16`
+      # and `_mm*_avg_ep*` from generic SIMD operations on lanes twice as
+      # wide, where the nightly's calls LLVM intrinsics (#1249).
+      - name: Test x86-64 high multiplies and unsigned averages on stable 1.100.1 and 1.99.1
+        if: matrix.target == 'x86_64-unknown-linux-gnu'
+        run: |
+          set -eu
+          FORGE_TOOLCHAIN=1.100.1 PLUGIN="$PWD/target-plugin-stable/release/${{ matrix.plugin }}" tests/run_x86_mulhi_avg.sh
+          FORGE_TOOLCHAIN=1.99.1 PLUGIN="$PWD/target-plugin-1.99.1/release/${{ matrix.plugin }}" tests/run_x86_mulhi_avg.sh
 
       # `#[no_mangle]` and other attributes reach the backend differently in
       # rustc 1.100, so the whole-program step needs its own stable run.

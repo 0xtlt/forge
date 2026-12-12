@@ -1,8 +1,8 @@
 //! Lowering of the 128-bit vector instructions to SSE (up to SSE4.2).
 //!
 //! Operations SSE has no instruction for (64-bit multiplies and min/max,
-//! per-lane variable shifts, 8-bit shifts and multiplies, unsigned
-//! conversions, `round`, ...) are done lane by lane: the operands are
+//! per-lane variable shifts, 8-bit shifts, unsigned conversions, `round`,
+//! ...) are done lane by lane: the operands are
 //! stored to scratch stack slots, each lane goes through the scalar
 //! lowering, and the result is loaded back.
 
@@ -24,14 +24,39 @@ impl<'a> Lower<'a> {
         match *f.inst(inst) {
             InstData::Vconst { bits } => self.emit(MInst::VConst { rd, bits }),
             InstData::VConcat { args: [lo, hi] } => {
+                let (rlo, rhi) = (f.resolve(lo), f.resolve(hi));
                 if let (Some(InstData::Vconst { bits: lo_bits }), Some(InstData::Vconst { bits: hi_bits })) = (
-                    f.value_inst_data(f.resolve(lo)),
-                    f.value_inst_data(f.resolve(hi)),
+                    f.value_inst_data(rlo),
+                    f.value_inst_data(rhi),
                 ) {
                     let bits = [lo_bits[0], lo_bits[1], hi_bits[0], hi_bits[1]];
                     self.consume(lo);
                     self.consume(hi);
                     self.emit(MInst::VConst256 { rd, bits });
+                } else if self.c.avx
+                    && rlo == rhi
+                    && let Some(d) = f.value_inst(rlo)
+                    && self.c.inst_block[d.index()] == self.c.inst_block[inst.index()]
+                    && self.c.uses[rlo.index()] == 2
+                    && !self.c.fused[d.index()]
+                    && self.c.hoist_to[d.index()] == NONE
+                    && let InstData::Load { ty: Type::V128, flags, addr, offset } = *f.inst(d)
+                    && !flags.contains(MemFlags::VOLATILE)
+                    && self.c.inst_color[d.index()] == self.c.inst_color[inst.index()]
+                {
+                    // `vconcat(load.v128(p), load.v128(p))` -> one `vbroadcasti128`/`vbroadcastf128`.
+                    self.fuse(d);
+                    let op = if self.c.avx2 { sse::VBROADCASTI128 } else { sse::BROADCASTF128 };
+                    if let Some(&InstData::SymbolAddr { sym, offset: base }) = f.value_inst_data(f.resolve(addr))
+                        && let Some(off) = offset.checked_add(base)
+                        && let (target, false) = self.symbol_target(sym)?
+                    {
+                        self.consume(addr);
+                        self.emit(MInst::VexBroadcastSym { op, wide: true, rd, target, offset: off });
+                    } else {
+                        let mem = self.amode(addr, i64::from(offset), d);
+                        self.emit(MInst::VexBroadcastMem { op, wide: true, rd, mem });
+                    }
                 } else if let Some((a, a_hi, b, b_hi)) = self.halves_of_wide(lo, hi) {
                     // `vconcat(vhalf.hi a, vhalf.? b)`: one `vperm2i128`
                     // picks both halves, where extracting a high half takes
@@ -46,6 +71,12 @@ impl<'a> Lower<'a> {
                     let op = if self.c.avx2 { sse::VPERM2I128 } else { sse::PERM2F128 };
                     let imm = u8::from(a_hi) | ((2 + u8::from(b_hi)) << 4);
                     self.emit(MInst::VexAluImm256 { op, rd, rn, rm, imm });
+                } else if self.c.avx
+                    && rlo != rhi
+                    && let Some(mem) = self.mem_operand(hi, inst, Type::V128)
+                {
+                    let lo = self.reg(lo);
+                    self.emit(MInst::VConcatMem { rd, lo, mem });
                 } else {
                     let lo = self.reg(lo);
                     let hi = self.reg(hi);
@@ -467,8 +498,11 @@ impl<'a> Lower<'a> {
                 self.vbitmask128(shape, rd, rn);
             }
             InstData::VReduce { op, shape, arg } => {
-                // Fold the lanes in order with the scalar operation.
                 let rn = self.reg(arg);
+                if self.vreduce_tree(op, shape, rd, rn)? {
+                    return Ok(());
+                }
+                // Fold the lanes in order with the scalar operation.
                 let lt = shape.lane_ty();
                 let mut acc = self.new_vreg(class_of(lt));
                 self.extract_lane(shape, 0, acc, rn);
@@ -483,6 +517,67 @@ impl<'a> Lower<'a> {
             _ => return unsupported("vector instruction"),
         }
         Ok(())
+    }
+
+    /// The reduction of an integer vector by an associative and commutative
+    /// operation the lanes have natively (wrapping add, min and max), folded
+    /// in halves: the high 128 bits onto the low ones, the high qword
+    /// (`pshufd`), the high dword, then shifts within the low dword, and
+    /// lane 0 read once. A byte sum ends in `psadbw`, which adds
+    /// the eight low bytes exactly: its low byte is their wrapping sum.
+    /// `log2(lanes)` vector operations instead of an extract and a scalar
+    /// operation per lane, in one dependency chain. Returns `false` (and
+    /// emits nothing) for the other reductions.
+    pub(super) fn vreduce_tree(&mut self, op: BinaryOp, shape: VecShape, rd: Reg, rn: Reg) -> R<bool> {
+        let native = match op {
+            BinaryOp::Iadd => true,
+            BinaryOp::Smin | BinaryOp::Smax | BinaryOp::Umin | BinaryOp::Umax => shape.lane_bits() < 64,
+            _ => false,
+        };
+        if shape.is_float() || !native || !(shape.bits() == 128 || (shape.bits() == 256 && self.c.avx)) {
+            return Ok(false);
+        }
+        let (shape, mut acc) = if shape.bits() == 256 {
+            let half = shape.half();
+            let (hi, sum) = (self.new_vec(), self.new_vec());
+            self.emit(MInst::VHalfHi { rd: hi, rn });
+            self.vbinary(op, half, false, sum, rn, hi)?;
+            (half, sum)
+        } else {
+            (shape, rn)
+        };
+        let lane_bits = shape.lane_bits();
+        let fold = |me: &mut Self, acc: Reg, other: Reg| -> R<Reg> {
+            let r = me.new_vec();
+            me.vbinary(op, shape, false, r, acc, other)?;
+            Ok(r)
+        };
+        let hi = self.new_vec();
+        self.emit(MInst::VUnImm { op: sse::PSHUFD, rd: hi, rn: acc, imm: 0xEE });
+        acc = fold(self, acc, hi)?;
+        if op == BinaryOp::Iadd && lane_bits == 8 {
+            let (zero, sum) = (self.vconst([0, 0]), self.new_vec());
+            self.emit(MInst::VAlu { op: sse::PSADBW, comm: false, rd: sum, rn: acc, rm: zero });
+            acc = sum;
+        } else {
+            if lane_bits <= 32 {
+                let t = self.new_vec();
+                self.emit(MInst::VUnImm { op: sse::PSHUFD, rd: t, rn: acc, imm: 0x55 });
+                acc = fold(self, acc, t)?;
+            }
+            if lane_bits <= 16 {
+                let t = self.new_vec();
+                self.emit(MInst::VShiftImm { op: sse::PSHIFTD, ext: 2, rd: t, rn: acc, amt: 16 });
+                acc = fold(self, acc, t)?;
+            }
+            if lane_bits == 8 {
+                let t = self.new_vec();
+                self.emit(MInst::VShiftImm { op: sse::PSHIFTW, ext: 2, rd: t, rn: acc, amt: 8 });
+                acc = fold(self, acc, t)?;
+            }
+        }
+        self.extract_lane(shape, 0, rd, acc);
+        Ok(true)
     }
 
     /// A rotation of every lane by whole bytes is one `pshufb` (BLAKE3's
@@ -1345,6 +1440,28 @@ impl<'a> Lower<'a> {
                 }
             }
         }
+        if let Some(o) = self.native_vbinary256(op, shape) {
+            let comm = match op {
+                BinaryOp::Band | BinaryOp::Bor | BinaryOp::Bxor | BinaryOp::Iadd | BinaryOp::Imul
+                | BinaryOp::Smin | BinaryOp::Smax | BinaryOp::Umin | BinaryOp::Umax => true,
+                BinaryOp::Fadd | BinaryOp::Fmul => {
+                    self.decls.commute_float_nans
+                        || self.is_known_non_nan_vec(args[0], shape)
+                        || self.is_known_non_nan_vec(args[1], shape)
+                }
+                _ => false,
+            };
+            if let Some(mem) = self.mem_operand(args[1], inst, Type::V256) {
+                let rn = self.reg(args[0]);
+                self.emit(MInst::VexAluMem256 { op: o, rd, rn, mem });
+                return Ok(());
+            }
+            if comm && let Some(mem) = self.mem_operand(args[0], inst, Type::V256) {
+                let rn = self.reg(args[1]);
+                self.emit(MInst::VexAluMem256 { op: o, rd, rn, mem });
+                return Ok(());
+            }
+        }
         let rn = self.reg(args[0]);
         let rm = self.reg(args[1]);
         self.vbinary256(op, shape, rd, rn, rm)
@@ -1449,10 +1566,10 @@ impl<'a> Lower<'a> {
         Ok(())
     }
 
-    pub(super) fn vbinary256(&mut self, op: BinaryOp, shape: VecShape, rd: Reg, rn: Reg, rm: Reg) -> R<()> {
+    fn native_vbinary256(&self, op: BinaryOp, shape: VecShape) -> Option<SseOp> {
         let s = size_of(shape) as usize;
         let f32s = shape == VecShape::F32x8;
-        let native = match op {
+        match op {
             BinaryOp::Band => Some(if self.c.avx2 { sse::PAND } else { sse::ANDPS }),
             BinaryOp::Bor => Some(if self.c.avx2 { sse::POR } else { sse::ORPS }),
             BinaryOp::Bxor => Some(if self.c.avx2 { sse::PXOR } else { sse::XORPS }),
@@ -1469,12 +1586,20 @@ impl<'a> Lower<'a> {
             BinaryOp::Umin if self.c.avx2 && s < 3 => Some([sse::PMINUB, sse::PMINUW, sse::PMINUD][s]),
             BinaryOp::Umax if self.c.avx2 && s < 3 => Some([sse::PMAXUB, sse::PMAXUW, sse::PMAXUD][s]),
             _ => None,
-        };
-        if let Some(o) = native {
+        }
+    }
+
+    pub(super) fn vbinary256(&mut self, op: BinaryOp, shape: VecShape, rd: Reg, rn: Reg, rm: Reg) -> R<()> {
+        let f32s = shape == VecShape::F32x8;
+        if let Some(o) = self.native_vbinary256(op, shape) {
             self.emit(MInst::VexAlu256 { op: o, rd, rn, rm });
             return Ok(());
         }
         match op {
+            BinaryOp::Imul if self.c.avx2 && shape == VecShape::I8x32 => {
+                self.mul_bytes(rd, rn, rm, true);
+                return Ok(());
+            }
             BinaryOp::Fmin | BinaryOp::Fmax => {
                 // Rust min/max per lane in 256-bit YMM registers (AVX1-safe: FP bitwise ops).
                 let (o, cmp) = match (op == BinaryOp::Fmin, f32s) {
@@ -1556,6 +1681,7 @@ impl<'a> Lower<'a> {
             return Ok(());
         }
         match op {
+            BinaryOp::Imul if shape == VecShape::I8x16 => self.mul_bytes(rd, rn, rm, false),
             BinaryOp::Fmin | BinaryOp::Fmax => {
                 // Rust min/max per lane: t1 = op(a, b), t2 = op(b, a) differ
                 // only for NaNs and zeros of opposite signs.
@@ -1599,6 +1725,36 @@ impl<'a> Lower<'a> {
             }
         }
         Ok(())
+    }
+
+    /// Byte multiply (`i8x16`, or `i8x32` with `wide`), which x86 has no
+    /// instruction for, as two word multiplies: the low byte of a word
+    /// product is the product of the words' low bytes, so `pmullw(a, b) &
+    /// 0x00ff` holds the even bytes' products, and `pmullw(a >> 8, b &
+    /// 0xff00)` holds the odd bytes' products in its high bytes, over zero
+    /// low bytes. Six instructions and a constant instead of sixteen scalar
+    /// multiplies through the stack.
+    fn mul_bytes(&mut self, rd: Reg, rn: Reg, rm: Reg, wide: bool) {
+        const LOW_BYTES: u64 = 0x00ff_00ff_00ff_00ff;
+        let (mask, even, low, a_odd, b_odd, odd) =
+            (self.new_vec(), self.new_vec(), self.new_vec(), self.new_vec(), self.new_vec(), self.new_vec());
+        if wide {
+            self.emit(MInst::VConst256 { rd: mask, bits: [LOW_BYTES; 4] });
+            self.emit(MInst::VexAlu256 { op: sse::PMULLW, rd: even, rn, rm });
+            self.emit(MInst::VexAlu256 { op: sse::PAND, rd: low, rn: even, rm: mask });
+            self.emit(MInst::VexShiftImm256 { op: sse::PSHIFTW, ext: 2, rd: a_odd, rn, amt: 8 });
+            self.emit(MInst::VexAlu256 { op: sse::PANDN, rd: b_odd, rn: mask, rm });
+            self.emit(MInst::VexAlu256 { op: sse::PMULLW, rd: odd, rn: a_odd, rm: b_odd });
+            self.emit(MInst::VexAlu256 { op: sse::POR, rd, rn: low, rm: odd });
+        } else {
+            self.emit(MInst::VConst { rd: mask, bits: [LOW_BYTES; 2] });
+            self.emit(MInst::VAlu { op: sse::PMULLW, comm: true, rd: even, rn, rm });
+            self.emit(MInst::VAlu { op: sse::PAND, comm: true, rd: low, rn: even, rm: mask });
+            self.emit(MInst::VShiftImm { op: sse::PSHIFTW, ext: 2, rd: a_odd, rn, amt: 8 });
+            self.emit(MInst::VAlu { op: sse::PANDN, comm: false, rd: b_odd, rn: mask, rm });
+            self.emit(MInst::VAlu { op: sse::PMULLW, comm: true, rd: odd, rn: a_odd, rm: b_odd });
+            self.emit(MInst::VAlu { op: sse::POR, comm: true, rd, rn: low, rm: odd });
+        }
     }
 
     /// Lane-by-lane fallback through scratch stack slots: for every lane,
@@ -1855,5 +2011,137 @@ mod tests {
         assert_eq!((count(&insts, sse::PMULUDQ), count(&insts, sse::PMULDQ), scalarized(&insts)), (0, 0, true), "{insts:#?}");
         let insts = f256("  r = vimul.i64x4 a, b");
         assert_eq!((count(&insts, sse::PMULUDQ), count(&insts, sse::PMULDQ), scalarized(&insts)), (0, 0, true), "{insts:#?}");
+    }
+
+    #[test]
+    fn byte_multiply_is_two_pmullw() {
+        // The even and the odd bytes, never lane by lane.
+        for insts in [f128("  r = vimul.i8x16 a, b"), f128("  r = vimul.i8x16 a, a"), f256("  r = vimul.i8x32 a, b")] {
+            assert_eq!(count(&insts, sse::PMULLW), 2, "{insts:#?}");
+            assert_eq!((count(&insts, sse::PAND), count(&insts, sse::PANDN), count(&insts, sse::POR)), (1, 1, 1), "{insts:#?}");
+            assert!(!scalarized(&insts), "{insts:#?}");
+        }
+        // Without AVX2 a 256-bit multiply is two of the 128-bit ones.
+        let m = forge_ir::parse::parse_module(
+            "func @f(v256, v256) -> v256 export target_features \"avx\" {\nblock0(a: v256, b: v256):\n  r = vimul.i8x32 a, b\n  return r\n}\n",
+        )
+        .unwrap();
+        let (_, f) = m.defined_funcs().next().unwrap();
+        let mut c = LowerCtx { avx: true, ymm: true, ..Default::default() };
+        Lower { f, decls: &m.decls, c: &mut c, darwin: false, cur_block: 0, cur_pos: 0 }.run().unwrap();
+        assert_eq!(count(&c.insts, sse::PMULLW), 4, "{:#?}", c.insts);
+        assert!(!scalarized(&c.insts), "{:#?}", c.insts);
+    }
+
+    /// The `ptest`s of `insts` (`(wide, count)`), and whether any vector
+    /// lane still reaches a general register.
+    fn ptests(insts: &[MInst]) -> (usize, usize, bool) {
+        let n = |w: bool| insts.iter().filter(|i| matches!(i, MInst::VTest { op: sse::PTEST, wide, .. } if *wide == w)).count();
+        let lanes = insts.iter().any(|i| matches!(i, MInst::XmmToGpr { .. } | MInst::VExtr { .. } | MInst::VHalfHi { .. }));
+        (n(false), n(true), lanes)
+    }
+
+    /// A function of `params` testing `x == 0` (`cmp` empty: `brif x`, so
+    /// `x != 0`) after `body`.
+    fn zero_test(params: &str, features: &str, body: &str, cmp: &str) -> Vec<MInst> {
+        let names: Vec<&str> = ["a", "b"][..params.split(',').count()].to_vec();
+        let test = if cmp.is_empty() {
+            "  brif x, block1, block2\nblock1:\n  one = iconst.i32 1\n  return one\nblock2:\n  zero = iconst.i32 0\n  return zero\n".to_string()
+        } else {
+            format!("  z = iconst.{} 0\n  c = icmp {cmp} x, z\n  r = uext.i32 c\n  return r\n", if body.contains("vreduce_umax.i8") { "i8" } else { "i64" })
+        };
+        let args: Vec<String> = params.split(',').map(str::trim).zip(&names).map(|(t, n)| format!("{n}: {t}")).collect();
+        lower(&format!("func @f({params}) -> i32 export{features} {{\nblock0({}):\n{body}\n{test}}}\n", args.join(", ")))
+    }
+
+    #[test]
+    fn zero_tests_of_all_bits_are_ptest() {
+        let lanes = "  l0 = extractlane.i64x2 v, 0\n  l1 = extractlane.i64x2 v, 1\n  x = bor l1, l0";
+        for cmp in ["eq", "ne", ""] {
+            // `_mm_testz_si128(a, b)`, `_mm_testc_si128(a, b)`, a plain vector.
+            for pre in ["  v = vband.i64x2 a, b", "  n = vbnot.i64x2 a\n  v = vband.i64x2 b, n", "  v = vbxor.i32x4 a, b"] {
+                let insts = zero_test("v128, v128", "", &format!("{pre}\n{lanes}"), cmp);
+                assert_eq!(ptests(&insts), (1, 0, false), "{pre} {cmp}\n{insts:#?}");
+                // `ptest` does the AND (and the NOT) itself.
+                assert_eq!(count(&insts, sse::PAND) + count(&insts, sse::PXOR) + count(&insts, sse::PANDN), usize::from(pre.contains("vbxor")), "{insts:#?}");
+            }
+            // `simd_reduce_any`.
+            let insts = zero_test("v128", "", "  x = vreduce_umax.i8x16 a", cmp);
+            assert_eq!(ptests(&insts), (1, 0, false), "{cmp}\n{insts:#?}");
+            // `_mm256_testz_si256(v, v)` as the AVX2 memchr loop has it: the
+            // halves ORed, then the lanes.
+            let insts = zero_test("v256", " target_features \"avx2\"", &format!("  lo = vhalf.lo a\n  hi = vhalf.hi a\n  v = vbor.i64x2 hi, lo\n{lanes}"), cmp);
+            assert_eq!(ptests(&insts), (0, 1, false), "{cmp}\n{insts:#?}");
+            assert_eq!(count(&insts, sse::POR), 0, "{insts:#?}");
+        }
+        // Not every bit: two lanes of one vector and one of another.
+        let insts = zero_test("v128, v128", "", "  l0 = extractlane.i64x2 a, 0\n  l1 = extractlane.i64x2 b, 1\n  x = bor l0, l1", "eq");
+        assert_eq!(ptests(&insts).0, 0, "{insts:#?}");
+        let insts = zero_test("v128", "", "  l0 = extractlane.i64x2 a, 1\n  l1 = extractlane.i64x2 a, 1\n  x = bor l0, l1", "eq");
+        assert_eq!(ptests(&insts).0, 0, "{insts:#?}");
+    }
+
+    /// `vreduce_{op}.{shape}` of the argument (`v256` under AVX2).
+    fn reduce(op: &str, shape: &str) -> Vec<MInst> {
+        let s = VecShape::from_name(shape).unwrap();
+        let (vt, feat) = if s.bits() == 256 { ("v256", " target_features \"avx2\"") } else { ("v128", "") };
+        lower(&format!("func @f({vt}) -> {} export{feat} {{\nblock0(a: {vt}):\n  r = vreduce_{op}.{shape} a\n  return r\n}}\n", s.lane_ty()))
+    }
+
+    fn n(insts: &[MInst], f: impl Fn(&MInst) -> bool) -> usize {
+        insts.iter().filter(|i| f(i)).count()
+    }
+
+    #[test]
+    fn integer_reductions_fold_halves() {
+        let pshufd = |i: &MInst| matches!(i, MInst::VUnImm { op: sse::PSHUFD, .. });
+        let shift = |i: &MInst| matches!(i, MInst::VShiftImm { .. });
+        let extr = |i: &MInst| matches!(i, MInst::VExtr { lane: 0, .. });
+        // (op, shape, vector op, its count, pshufd, shifts)
+        for (op, shape, vop, ops, shufs, shifts) in [
+            ("iadd", "i32x4", sse::PADDD, 2, 2, 0),
+            ("iadd", "i64x2", sse::PADDQ, 1, 1, 0),
+            ("iadd", "i16x8", sse::PADDW, 3, 2, 1),
+            ("umax", "i16x8", sse::PMAXUW, 3, 2, 1),
+            ("smin", "i8x16", sse::PMINSB, 4, 2, 2),
+            ("smax", "i32x4", sse::PMAXSD, 2, 2, 0),
+            ("umin", "i8x16", sse::PMINUB, 4, 2, 2),
+            // The high half folded first, then as the 128-bit shape.
+            ("iadd", "i32x8", sse::PADDD, 3, 2, 0),
+            ("umax", "i8x32", sse::PMAXUB, 5, 2, 2),
+        ] {
+            let insts = reduce(op, shape);
+            let what = format!("{op}.{shape}: {insts:#?}");
+            assert_eq!(count(&insts, vop), ops, "{what}");
+            assert_eq!(n(&insts, pshufd), shufs, "{what}");
+            assert_eq!(n(&insts, shift), shifts, "{what}");
+            // Lane 0 read once, no scalar operation on lanes.
+            assert_eq!(n(&insts, extr), 1, "{what}");
+            assert_eq!(n(&insts, |i| matches!(i, MInst::VExtr { .. } | MInst::XmmToGpr { .. })), 1, "{what}");
+            assert_eq!(n(&insts, |i| matches!(i, MInst::Alu { .. } | MInst::Cmov { .. })), 0, "{what}");
+            assert_eq!(n(&insts, |i| matches!(i, MInst::VHalfHi { .. })), usize::from(VecShape::from_name(shape).unwrap().bits() == 256), "{what}");
+        }
+    }
+
+    #[test]
+    fn byte_sums_end_in_psadbw() {
+        // The two halves added, then the eight low bytes summed at once.
+        for shape in ["i8x16", "i8x32"] {
+            let insts = reduce("iadd", shape);
+            assert_eq!(count(&insts, sse::PSADBW), 1, "{insts:#?}");
+            assert_eq!(count(&insts, sse::PADDB), if shape == "i8x32" { 2 } else { 1 }, "{insts:#?}");
+            assert_eq!(n(&insts, |i| matches!(i, MInst::VShiftImm { .. })), 0, "{insts:#?}");
+            assert_eq!(n(&insts, |i| matches!(i, MInst::VExtr { lane: 0, size: 0, .. })), 1, "{insts:#?}");
+        }
+    }
+
+    #[test]
+    fn reductions_without_a_lane_operation_stay_lane_by_lane() {
+        // No 64-bit lane min or max before AVX-512, and float reductions
+        // keep their order (rounding and NaNs).
+        let insts = reduce("umax", "i64x2");
+        assert_eq!(n(&insts, |i| matches!(i, MInst::VExtr { .. })), 2, "{insts:#?}");
+        let insts = reduce("fadd", "f32x4");
+        assert_eq!(count(&insts, sse::ADDPS), 0, "{insts:#?}");
     }
 }

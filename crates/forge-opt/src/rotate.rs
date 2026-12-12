@@ -108,7 +108,7 @@ fn decided_chain(
     in_loop: &BitSet,
     h: Block,
     entry_args: &[Value],
-    guard: Option<(Value, bool)>,
+    guards: [Option<(Value, bool)>; 2],
 ) -> SmallVec<[(Block, bool); 3]> {
     let mut chain: SmallVec<[(Block, bool); 3]> = SmallVec::new();
     let mut known: Known = SmallVec::new();
@@ -133,7 +133,15 @@ fn decided_chain(
             }
         }
         let c = entry_const(f, h, entry_args, &known, cond).map(|(_, c)| c != 0);
-        let Some(c) = c.or_else(|| if cur == h { guarded(f, h, entry_args, cond, guard?) } else { None }) else { break };
+        let Some(c) = c.or_else(|| {
+            if cur == h {
+                guards.into_iter().flatten().find_map(|g| guarded(f, h, entry_args, cond, g))
+            } else {
+                None
+            }
+        }) else {
+            break;
+        };
         if c != tin {
             break;
         }
@@ -161,7 +169,7 @@ fn guarded(f: &Function, h: Block, entry_args: &[Value], cond: Value, (g, side):
     let ValueDef::Result(i, 0) = f.values[f.resolve(cond).index()].def else { return None };
     let ValueDef::Result(gi, 0) = f.values[f.resolve(g).index()].def else { return None };
     let (&InstData::Icmp { cc, args }, &InstData::Icmp { cc: gcc, args: gargs }) = (f.inst(i), f.inst(gi)) else { return None };
-    if cc != gcc || !f.block_insts(h).contains(&i) {
+    if !f.block_insts(h).contains(&i) {
         return None;
     }
     let on_entry = |v: Value| match f.values[f.resolve(v).index()].def {
@@ -169,7 +177,34 @@ fn guarded(f: &Function, h: Block, entry_args: &[Value], cond: Value, (g, side):
         ValueDef::Result(d, _) if f.block_insts(h).contains(&d) => None,
         _ => Some(f.resolve(v)),
     };
-    (0..2).all(|k| on_entry(args[k]) == Some(f.resolve(gargs[k]))).then_some(side)
+    let same = |a: Value, ga: Value| {
+        let ga = f.resolve(ga);
+        let ae = on_entry(a);
+        if ae == Some(ga) {
+            return true;
+        }
+        let cmp_a = ae.unwrap_or(a);
+        let Some(c) = iconst_of(f, cmp_a) else { return false };
+        iconst_of(f, ga) == Some(c) && f.value_type(cmp_a) == f.value_type(ga)
+    };
+    if same(args[0], gargs[0]) && same(args[1], gargs[1]) {
+        if cc == gcc {
+            return Some(side);
+        }
+        if cc == gcc.inverse() {
+            return Some(!side);
+        }
+    }
+    if same(args[0], gargs[1]) && same(args[1], gargs[0]) {
+        let scc = gcc.swap();
+        if cc == scc {
+            return Some(side);
+        }
+        if cc == scc.inverse() {
+            return Some(!side);
+        }
+    }
+    None
 }
 
 /// The condition of the branch that alone leads to `p`, and whether `p`
@@ -211,13 +246,18 @@ fn rotate_one(f: &mut Function, skip: &mut Vec<Block>) -> bool {
         }
         // The chain decided on every entry edge.
         let mut chain: Option<SmallVec<[(Block, bool); 3]>> = None;
+        let pred_guard = guard_of(f, cfg, p);
         for e in 0..num_edges(f, pterm) {
             let bc = edge(f, pterm, e);
             if bc.block != h {
                 continue;
             }
             let args: SmallVec<[Value; 8]> = SmallVec::from_slice(f.list(bc.args));
-            let c = decided_chain(f, cfg, &in_loop, h, &args, guard_of(f, cfg, p));
+            let edge_guard = match *f.inst(pterm) {
+                InstData::Brif { cond, then_dest, else_dest } if then_dest.block != else_dest.block => Some((cond, e == 0)),
+                _ => None,
+            };
+            let c = decided_chain(f, cfg, &in_loop, h, &args, [edge_guard, pred_guard]);
             chain = Some(match chain {
                 Some(prev) if prev.len() <= c.len() => prev,
                 _ => c,

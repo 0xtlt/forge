@@ -169,6 +169,12 @@ fn select(kind: K, base: &str) -> Option<Sel> {
             "vpermi2pd" => sel(&VPERMI2PD, 64),
             _ => None,
         },
+        // `vfmadd231` adds to its destination, which starts as the addend.
+        K::EvexFma => match base {
+            "vfmaddps" => sel(&VFMADD231PS, 32),
+            "vfmaddpd" => sel(&VFMADD231PD, 64),
+            _ => None,
+        },
         K::EvexTernaryImm => match base {
             "vpternlogd" => sel(&VPTERNLOGD, 32),
             "vpternlogq" => sel(&VPTERNLOGQ, 64),
@@ -426,7 +432,9 @@ impl<'a> Lower<'a> {
                 K::EvexBinary | K::EvexBinaryImm => params[..] == [vty, vty] && rets[..] == [vty],
                 K::EvexUnaryImm => params[..] == [vty] && rets[..] == [vty],
                 K::EvexInsert => params[..] == [vty, Type::V128] && rets[..] == [vty],
-                K::EvexTernary | K::EvexTernaryImm | K::EvexMadd52 => params[..] == [vty, vty, vty] && rets[..] == [vty],
+                K::EvexTernary | K::EvexTernaryImm | K::EvexMadd52 | K::EvexFma => {
+                    params[..] == [vty, vty, vty] && rets[..] == [vty]
+                }
                 K::EvexShiftCount => params[..] == [vty, Type::V128] && rets[..] == [vty],
                 K::EvexCmpMask => params[..] == [vty, vty] && rets.len() == 1 && is_mask(rets[0]),
                 K::EvexBlendMask => params.len() == 3 && is_mask(params[0]) && params[1..] == [vty, vty] && rets[..] == [vty],
@@ -468,6 +476,39 @@ impl<'a> Lower<'a> {
                 let rd = self.vreg(self.f.first_result(inst));
                 let (a, idx, b) = (self.reg(args[0]), self.reg(args[1]), self.reg(args[2]));
                 self.emit(MInst::EvexTern { op: s.op, ll, rd, ra: idx, rb: a, rc: b, imm: 0 });
+            }
+            K::EvexFma => {
+                // `a * b + c` as `vfmadd231 rd, a, b` with `rd` starting as
+                // the addend `c`: an accumulator keeps its register. The
+                // emitter turns to `vfmadd213` when `rd` holds `a` or `b`.
+                // A single-use `fneg` of an input is folded into the sign
+                // of the product or the addend (`vfmsub`, `vfnmadd`,
+                // `vfnmsub`), as `_mm512_fmsub_ps` and friends are written.
+                let shape = if s.op.name.ends_with("ps") { VecShape::F32x16 } else { VecShape::F64x8 };
+                let mut neg = [false; 3];
+                let mut vals = [args[0], args[1], args[2]];
+                if ll == VecLen::L512 {
+                    for (v, n) in vals.iter_mut().zip(&mut neg) {
+                        if let Some(d) = self.fusable(*v, inst)
+                            && let InstData::VUnary { op: UnaryOp::Fneg, shape: sh, arg } = *self.f.inst(d)
+                            && sh == shape
+                        {
+                            self.fuse(d);
+                            *v = arg;
+                            *n = true;
+                        }
+                    }
+                }
+                let ps = shape == VecShape::F32x16;
+                let op = match (neg[0] != neg[1], neg[2]) {
+                    (false, false) => s.op,
+                    (false, true) => if ps { &evex::VFMSUB231PS } else { &evex::VFMSUB231PD },
+                    (true, false) => if ps { &evex::VFNMADD231PS } else { &evex::VFNMADD231PD },
+                    (true, true) => if ps { &evex::VFNMSUB231PS } else { &evex::VFNMSUB231PD },
+                };
+                let rd = self.vreg(self.f.first_result(inst));
+                let (a, b, c) = (self.reg(vals[0]), self.reg(vals[1]), self.reg(vals[2]));
+                self.emit(MInst::EvexTern { op, ll, rd, ra: c, rb: a, rc: b, imm: 0 });
             }
             K::EvexTernaryImm | K::EvexMadd52 => {
                 // `vpternlog` and `vpmadd52*` read their destination: the
@@ -560,7 +601,7 @@ mod tests {
             K::EvexBinary | K::EvexBinaryImm => (vec![v, v], vec![v]),
             K::EvexUnaryImm => (vec![v], vec![v]),
             K::EvexInsert | K::EvexShiftCount => (vec![v, Type::V128], vec![v]),
-            K::EvexTernary | K::EvexTernaryImm | K::EvexMadd52 => (vec![v, v, v], vec![v]),
+            K::EvexTernary | K::EvexTernaryImm | K::EvexMadd52 | K::EvexFma => (vec![v, v, v], vec![v]),
             K::EvexCmpMask => (vec![v, v], vec![m]),
             K::EvexBlendMask => (vec![m, v, v], vec![v]),
             K::EvexCompress | K::EvexExpand | K::EvexUnaryMask => (vec![v, v, m], vec![v]),

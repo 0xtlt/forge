@@ -55,6 +55,14 @@ fn ends_with_pop_rbp_jmp_reg(code: &[u8]) -> bool {
         || (n >= 4 && jmp_reg(n - 2) && (code[n - 3] & 0xf0) == 0x40 && code[n - 4] == 0x5d)
 }
 
+/// True if `code` ends with `add rsp, imm8; jmp *%r` (`48 83 C4 ib`, then
+/// `FF /4` on a register): the epilogue of an ELF frame without a frame
+/// record (a function that only tail-calls).
+fn ends_with_add_rsp_jmp_reg(code: &[u8]) -> bool {
+    let n = code.len();
+    n >= 6 && code[n - 2] == 0xff && (code[n - 1] & 0xf8) == 0xe0 && code[n - 6..n - 2].starts_with(&[0x48, 0x83, 0xc4])
+}
+
 /// True if `code` ends with Win64 `rex64 jmp [mem]` (`48/49 FF /4`, mod=00/01/10).
 fn ends_with_win64_jmp_mem(code: &[u8]) -> bool {
     (3..=8).any(|len| {
@@ -277,9 +285,11 @@ block0(t: i64, x: i64):
             let cf = compile(triple, ir, "f");
             assert!(!has_call_reg(&cf.code), "{what} {triple}: expected a tail call: {:02x?}", cf.code);
             assert!(!has_jmp_mem(&cf.code), "{what} {triple}: jmp [mem] after the epilogue reads the freed frame: {:02x?}", cf.code);
+            // ELF: a function that only tail-calls has no frame record.
+            let elf = !triple.contains("windows");
             assert!(
-                ends_with_pop_rbp_jmp_reg(&cf.code),
-                "{what} {triple}: expected the target in a register before `pop rbp; jmp *%r`: {:02x?}",
+                if elf { ends_with_add_rsp_jmp_reg(&cf.code) } else { ends_with_pop_rbp_jmp_reg(&cf.code) },
+                "{what} {triple}: expected the target in a register before the epilogue's `jmp *%r`: {:02x?}",
                 cf.code
             );
         }
