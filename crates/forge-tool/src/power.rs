@@ -10,8 +10,10 @@
 //! `-j` on the command line, `FORGE_JOBS`, `CARGO_BUILD_JOBS` and cargo's
 //! `build.jobs` replace the first, `FORGE_THREADS` the second. Build scripts
 //! and crates with less than 150 kB of source get one thread whatever the
-//! mode, unless `FORGE_THREADS` is set (`wrapper::one_frontend_thread`). The
-//! machine's budget, which every `forge` build shares, is in `scheduler.rs`.
+//! mode, unless `FORGE_THREADS` is set (`wrapper::one_frontend_thread`). On a
+//! stable toolchain only the units the Forge backend compiles get `-Zthreads`
+//! (`front::ThreadsScope`). The machine's budget, which every `forge` build
+//! shares, is in `scheduler.rs`.
 
 use std::ffi::OsString;
 use std::path::Path;

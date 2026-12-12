@@ -272,7 +272,9 @@ pub struct Ctx {
     /// `front::host_macros`): proc-macros and host libraries go through
     /// Forge too (see the module doc).
     pub host_macros: bool,
-    /// Value for `-Zthreads`, if the front-end wants the parallel frontend.
+    /// Value for `-Zthreads`, if the front-end wants the parallel frontend
+    /// (on a stable toolchain, for the units Forge compiles only:
+    /// [`Ctx::can_use_frontend_threads`]).
     pub threads: Option<String>,
     /// The same for a unit LLVM generates code for.
     pub llvm_threads: Option<String>,
@@ -362,6 +364,14 @@ impl Ctx {
             return false;
         }
         self.rustc_nightly || (uses_forge && self.rustc_bootstrap)
+    }
+
+    /// May a unit get `-Zthreads`? On a nightly `rustc`, yes. On a stable
+    /// one only where Forge sets `RUSTC_BOOTSTRAP=1` anyway: the units its
+    /// backend compiles. LLVM's units and checks on stable never get it, and
+    /// `RUSTC_BOOTSTRAP=-1` turns it off everywhere.
+    fn can_use_frontend_threads(&self, uses_forge: bool) -> bool {
+        !rustc_bootstrap_disabled() && (self.rustc_nightly || (uses_forge && self.rustc_bootstrap))
     }
 
     pub fn from_env() -> Option<Ctx> {
@@ -7054,10 +7064,11 @@ fn run_unit(
     let codegen = inv.emit.iter().any(|e| !matches!(*e, "dep-info" | "metadata"));
     let clippy = is_clippy_driver(&compiler[0]);
     let base_threads = if uses_forge || !codegen { &ctx.threads } else { &ctx.llvm_threads };
-    let threads = if !clippy
-        && base_threads.is_some()
-        && ctx.adaptive_threads
-        && one_frontend_thread(inv, std::env::var_os("CARGO_BIN_NAME").is_some())
+    let threads = if !ctx.can_use_frontend_threads(uses_forge)
+        || (!clippy
+            && base_threads.is_some()
+            && ctx.adaptive_threads
+            && one_frontend_thread(inv, std::env::var_os("CARGO_BIN_NAME").is_some()))
     {
         &None
     } else {
@@ -12949,8 +12960,69 @@ mod tests {
         assert!(nightly_ctx.can_use_remap_cwd_prefix(false));
         assert!(nightly_ctx.can_use_remap_cwd_prefix(true));
         // Disallowed when front-end did not grant unstable remap.
-        let disallowed = Ctx { allow_unstable_remap: false, ..nightly_ctx };
+        let disallowed = Ctx { allow_unstable_remap: false, ..nightly_ctx.clone() };
         assert!(!disallowed.can_use_remap_cwd_prefix(true));
+        // `-Zthreads` follows `RUSTC_BOOTSTRAP` the same way: on stable, only
+        // the units Forge compiles, which have it for the backend already.
+        assert!(!stable_ctx.can_use_frontend_threads(false));
+        assert!(stable_ctx.can_use_frontend_threads(true));
+        assert!(!stable_no_boot.can_use_frontend_threads(true));
+        assert!(nightly_ctx.can_use_frontend_threads(false));
+        assert!(nightly_ctx.can_use_frontend_threads(true));
+    }
+
+    /// The `-Zthreads` and `RUSTC_BOOTSTRAP` each unit's rustc gets.
+    #[cfg(unix)]
+    #[test]
+    fn stable_frontend_threads_only_where_forge_sets_rustc_bootstrap() {
+        let mut f = Fixture::new("stable-frontend-threads");
+        f.ctx.no_store = true;
+        f.ctx.threads = Some("4".into());
+        f.ctx.llvm_threads = Some("4".into());
+        f.ctx.adaptive_threads = true;
+        let stable = Ctx { rustc_nightly: false, rustc_bootstrap: true, ..f.ctx.clone() };
+        let seen = f.dir.join("seen.txt");
+        let compiler = vec!["/bin/sh".to_string()];
+        let script = format!("printf '%s\\n' \"RUSTC_BOOTSTRAP=${{RUSTC_BOOTSTRAP-}}\" \"$@\" > '{}'", seen.display());
+        let marker = f.dir.join("llvm.marker");
+        let run = |ctx: &Ctx, cmd: &str, forge: bool| -> (String, Vec<String>) {
+            let _ = fs::remove_file(&seen);
+            let expanded = args(cmd);
+            let rargs: Vec<String> = ["-c".into(), script.clone(), "sh".into()].into_iter().chain(expanded.iter().cloned()).collect();
+            let inv = Invocation::parse(expanded.iter().map(String::as_str)).unwrap();
+            let code = run_unit(ctx, &inv, &compiler, &rargs, &expanded, forge.then_some(marker.as_path()), false, None, false);
+            assert_eq!(code, 0, "{cmd}");
+            let text = fs::read_to_string(&seen).unwrap();
+            let mut lines = text.lines().map(str::to_owned);
+            let bootstrap = lines.next().unwrap();
+            (bootstrap, lines.filter(|a| a.starts_with("-Zthreads")).collect())
+        };
+        let big = f.cmdline();
+        let boot = |v: &str| format!("RUSTC_BOOTSTRAP={v}");
+        // Forge adds nothing to what the tests were started with.
+        let inherited = std::env::var("RUSTC_BOOTSTRAP").unwrap_or_default();
+        // A unit Forge compiles on stable: `RUSTC_BOOTSTRAP=1` for the
+        // backend, and the build's threads with it.
+        assert_eq!(run(&stable, &big, true), (boot("1"), vec!["-Zthreads=4".to_string()]));
+        // A unit LLVM compiles on stable: neither, whatever the front-end said.
+        assert_eq!(run(&stable, &big, false), (boot(&inherited), vec![]));
+        // A check (metadata only) on stable: neither.
+        let check = big.replace("--emit=dep-info,metadata,link", "--emit=dep-info,metadata");
+        assert_eq!(run(&stable, &check, false), (boot(&inherited), vec![]));
+        // A crate with less than 150 kB of source keeps one thread (#1235).
+        let small = f.dir.join("small/src/lib.rs");
+        fs::create_dir_all(small.parent().unwrap()).unwrap();
+        fs::write(&small, "pub fn f() {}\n").unwrap();
+        let small_cmd = big.replace("/reg/foo-1.2.3/src/lib.rs", small.to_str().unwrap());
+        assert_eq!(run(&stable, &small_cmd, true), (boot("1"), vec![]));
+        // Without `__FORGE_RUSTC_BOOTSTRAP` (`RUSTC_BOOTSTRAP=-1` clears it,
+        // and the threads, in `Ctx::from_env`): no `-Zthreads` either.
+        let no_bootstrap = Ctx { rustc_bootstrap: false, ..stable.clone() };
+        assert_eq!(run(&no_bootstrap, &big, true).1, Vec::<String>::new());
+        // Nightly: every unit, without `RUSTC_BOOTSTRAP`.
+        let nightly = Ctx { rustc_nightly: true, rustc_bootstrap: false, ..f.ctx.clone() };
+        assert_eq!(run(&nightly, &big, false), (boot(&inherited), vec!["-Zthreads=4".to_string()]));
+        assert_eq!(run(&nightly, &big, true), (boot(&inherited), vec!["-Zthreads=4".to_string()]));
     }
 
     #[test]

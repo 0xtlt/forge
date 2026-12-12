@@ -453,6 +453,14 @@ jobs:
           (cd bench/realworld && "$FORGE_HOME/bin/forge" +1.99.1 build --release --no-store)
           bench/realworld/target/release/realworld >/dev/null
 
+      # `-Zthreads` on stable: only the units Forge compiles (they have
+      # RUSTC_BOOTSTRAP=1 for the backend already), never `--llvm`'s.
+      - name: Stable frontend threads (1.100.1)
+        env:
+          FORGE_STABLE_TOOLCHAIN: "1.100.1"
+          FORGE_STABLE_BACKEND: ${{ github.workspace }}/target-plugin-stable/release/${{ matrix.plugin }}
+        run: scripts/ci/forge.sh test --release --locked -p forge-tool --test stable_frontend_threads --target-dir target-plugin
+
       # `#[no_mangle]` and other attributes reach the backend differently in
       # rustc 1.100, so the whole-program step needs its own stable run.
       - name: Whole-program checks on stable 1.100.1
