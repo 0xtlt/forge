@@ -318,6 +318,37 @@ fn const_brif_cond(f: &Function, cond: Value) -> Option<bool> {
     }
 }
 
+/// Rust's unsigned `div_ceil`: if x % d != 0 { x / d + 1 } else { x / d }.
+/// Fold the triangle before strength reduction hides the matching division
+/// and remainder. The biased dividend must fit even for the largest input.
+fn fold_div_ceil(f: &mut Function, b: Block, cond: Value, inc: BlockCall, join: BlockCall) -> Option<BlockCall> {
+    let &[q] = f.list(join.args) else { return None };
+    let &InstData::Binary { op: BinaryOp::Udiv, args: [x, divisor] } = f.value_inst_data(q)? else { return None };
+    let &InstData::Icmp { cc: IntCC::Ugt | IntCC::Ne, args: [r, zero] } = f.value_inst_data(cond)? else { return None };
+    let &InstData::Binary { op: BinaryOp::Urem, args: [y, modulus] } = f.value_inst_data(r)? else { return None };
+    let (ty, d) = iconst_of(f, divisor)?;
+    if x != y || d <= 1 || ty.bits() > 64 || iconst_of(f, modulus)? != (ty, d) || iconst_of(f, zero)? != (ty, 0) {
+        return None;
+    }
+    // Bypass only a pure increment, never an intervening side effect.
+    let &[one, add, jump] = f.block_insts(inc.block) else { return None };
+    let InstData::Jump { dest } = *f.inst(jump) else { return None };
+    let InstData::Binary { op: BinaryOp::Iadd, args } = *f.inst(add) else { return None };
+    if dest.block != join.block || f.list(dest.args) != [f.first_result(add)]
+        || !matches!(f.inst(one), InstData::Iconst { imm: 1, .. }) || args != [q, f.first_result(one)]
+        || crate::instcombine::umax_of(f, x, 0) > mask(ty, u128::MAX) - (d - 1)
+    {
+        return None;
+    }
+    let (imm, bias) = make_const(f, ty, d - 1)?;
+    let (plus, biased) = make1(f, InstData::Binary { op: BinaryOp::Iadd, args: [x, bias] }, ty);
+    let (div, result) = make1(f, InstData::Binary { op: BinaryOp::Udiv, args: [biased, divisor] }, ty);
+    let insts = &mut f.blocks[b.index()].insts;
+    let term = insts.pop().unwrap();
+    insts.extend([imm, plus, div, term]);
+    Some(f.block_call(join.block, &[result]))
+}
+
 /// Test a small set of case labels with one comparison. A consecutive
 /// range needs at most a subtraction. Two labels differing in one bit
 /// (for example 'A' and 'a') compare equal after clearing that bit.
@@ -449,6 +480,9 @@ fn fold_branches_inner(f: &mut Function, cx: Option<&PassCtx>) -> bool {
                     changed = true;
                 } else if same_args(f, &then_dest, &else_dest) {
                     f.insts[t.index()] = InstData::Jump { dest: then_dest };
+                    changed = true;
+                } else if let Some(dest) = fold_div_ceil(f, b, cond, then_dest, else_dest) {
+                    f.insts[t.index()] = InstData::Jump { dest };
                     changed = true;
                 }
             }
@@ -1493,6 +1527,42 @@ mod tests {
     use super::*;
     use forge_interp::{Val, check_refines, run_outcome};
     use forge_ir::{parse::parse_module, verify::verify_module};
+
+    #[test]
+    fn div_ceil_needs_a_nonwrapping_bias_and_matching_remainder() {
+        for (bound, modulus, folded) in [(249, 7, true), (250, 7, false), (249, 5, false)] {
+            let orig = parse_module(&format!(r#"
+func @f(i8) -> i8 export {{
+block0(a: i8):
+  limit = iconst.i8 {bound}
+  x = umin a, limit
+  d = iconst.i8 7
+  q = udiv x, d
+  m = iconst.i8 {modulus}
+  r = urem x, m
+  zero = iconst.i8 0
+  c = icmp ugt r, zero
+  brif c, block1, block2(q)
+block1:
+  one = iconst.i8 1
+  rounded = iadd q, one
+  jump block2(rounded)
+block2(result: i8):
+  return result
+}}
+"#)).unwrap();
+            let mut m = orig.clone();
+            let id = m.decls.func_by_name("f").unwrap();
+            let f = m.bodies[id.index()].as_mut().unwrap();
+            assert_eq!(fold_branches(f), folded);
+            simplify(f);
+            verify_module(&m).unwrap();
+            for x in 0..=255 {
+                let args = [Val::new(Type::I8, x)];
+                check_refines(&run_outcome(&orig, id, &args, 100), &run_outcome(&m, id, &args, 100)).unwrap();
+            }
+        }
+    }
 
     #[test]
     fn shared_return_keeps_frame_teardown_and_exposes_a_tail_call() {

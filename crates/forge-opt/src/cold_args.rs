@@ -17,7 +17,7 @@ fn const_cost(d: InstData) -> usize {
     }
 }
 
-fn thunk(m: &mut Module, callee: FuncId, fixed: &[(u8, InstData)]) -> FuncId {
+fn thunk(m: &mut Module, callee: FuncId, fixed: &[(u8, InstData)], cold: bool) -> FuncId {
     let target = m.decls.func(callee);
     let orig_sig = target.sig.clone();
     let mut fixed_mask = 0u16;
@@ -32,7 +32,8 @@ fn thunk(m: &mut Module, callee: FuncId, fixed: &[(u8, InstData)]) -> FuncId {
         .filter(|&(idx, _)| fixed_mask & (1u16 << idx) == 0)
         .map(|(_, p)| *p)
         .collect();
-    let mut name = format!("forge.cold.args.{}", m.decls.funcs.len());
+    let prefix = if cold { "forge.cold.args" } else { "forge.dealloc" };
+    let mut name = format!("{prefix}.{}", m.decls.funcs.len());
     while m.decls.func_by_name(&name).is_some() || m.decls.data_by_name(&name).is_some() {
         name.push('_');
     }
@@ -61,7 +62,7 @@ fn thunk(m: &mut Module, callee: FuncId, fixed: &[(u8, InstData)]) -> FuncId {
     let (noreturn, nounwind) = (target.noreturn, target.nounwind);
     let id = m.declare_func(&name, sig, Linkage::Local);
     let decl = &mut m.decls.funcs[id.index()];
-    decl.cold = true;
+    decl.cold = cold;
     decl.noreturn = noreturn;
     decl.nounwind = nounwind;
     m.define_func(id, f);
@@ -161,7 +162,6 @@ pub fn run(m: &mut Module) {
             e.push((consts, id, i));
         }
     }
-    type PlannedGroup = (FuncId, FixedArgs, Vec<(FuncId, Inst)>);
     let mut planned: Vec<PlannedGroup> = Vec::new();
     for callee in callee_order {
         let sites = by_callee.remove(&callee).unwrap();
@@ -218,9 +218,55 @@ pub fn run(m: &mut Module) {
             }
         }
     }
+    apply(m, planned, true);
+}
+
+type PlannedGroup = (FuncId, FixedArgs, Vec<(FuncId, Inst)>);
+
+/// A Vec or String drop passes the pointer and capacity in the first two
+/// registers and often the same alignment in the third. Share the immediate
+/// setup via a tail call, without shifting either dynamic argument. Run after
+/// allocator redirection: a call already lowered to `free` needs no thunk.
+pub fn share_dealloc_alignments(m: &mut Module) {
+    if !m.decls.x86_64 || m.decls.unwind {
+        return;
+    }
+    // Independently compiled libraries don't know the final allocator.
+    // Keep calling the original shim with all three arguments.
+    let Some(callee) = (0..m.decls.funcs.len()).map(FuncId::new).find(|&id| {
+        let d = m.decls.func(id);
+        d.linkage == Linkage::Import && crate::heapfwd::callee_is(&m.decls, id, "__rust_dealloc")
+            && d.sig == Signature::new(&[Type::I64; 3], &[])
+    }) else { return };
+    let mut groups = FxHashMap::<InstData, Vec<(FuncId, Inst)>>::default();
+    for (id, f) in m.defined_funcs() {
+        if crate::pgo::has_hot_pgo(f) || m.decls.func(id).name.starts_with("forge.cold.args.") {
+            continue;
+        }
+        for (_, i) in f.layout_insts() {
+            if let InstData::Call { callee: target, args } = *f.inst(i)
+                && target == callee
+                && let [_, _, align] = f.list(args)
+                && let Some(&data @ InstData::Iconst { .. }) = f.value_inst_data(f.resolve(*align))
+            {
+                groups.entry(data).or_default().push((id, i));
+            }
+        }
+    }
+    // Only pay for an extra branch for layouts repeated across many drops.
+    let mut planned: Vec<_> = groups.into_iter().filter(|(_, sites)| sites.len() >= 32)
+        .map(|(data, sites)| (callee, FixedArgs::from_slice(&[(2, data)]), sites)).collect();
+    planned.sort_unstable_by_key(|(_, _, sites)| sites[0]);
+    apply(m, planned, false);
+}
+
+fn apply(m: &mut Module, planned: Vec<PlannedGroup>, cold: bool) {
+    if planned.is_empty() {
+        return;
+    }
     let mut changed = vec![false; m.bodies.len()];
     for (callee, fixed, sites) in planned {
-        let helper = thunk(m, callee, &fixed);
+        let helper = thunk(m, callee, &fixed, cold);
         let mut mask = 0u16;
         for &(pos, _) in &fixed {
             mask |= 1u16 << pos;
@@ -273,6 +319,39 @@ pub fn run(m: &mut Module) {
 mod tests {
     use super::*;
     use forge_interp::{Interpreter, Val};
+
+    #[test]
+    fn dealloc_thunk_preserves_dynamic_layout_and_argument_order() {
+        let shim = "_RNvCsc4aNUjb6LIV_7___rustc14___rust_dealloc";
+        let drops = format!("  call @{shim}(ptr, size, eight)\n").repeat(40);
+        let mut m = forge_ir::parse::parse_module(&format!(r#"
+decl @{shim}(i64, i64, i64) import nounwind
+func @drops(i64, i64, i64) export {{
+block0(ptr: i64, size: i64, align: i64):
+  eight = iconst.i64 8
+{drops}
+  call @{shim}(ptr, size, align)
+  return
+}}"#)).unwrap();
+        m.decls.x86_64 = true;
+        share_dealloc_alignments(&mut m);
+        forge_ir::verify::verify_module(&m).unwrap();
+        assert_eq!(m.decls.funcs.len(), 3);
+        assert_eq!(m.decls.funcs[2].sig.params.len(), 2);
+        assert!(!m.decls.funcs[2].cold);
+        let mut seen = Vec::new();
+        {
+            let mut interp = Interpreter::new(&m);
+            interp.register_host(shim, |_, args| {
+                seen.push([args[0].bits, args[1].bits, args[2].bits]);
+                Ok(vec![])
+            });
+            interp.call("drops", &[Val::i64(256), Val::i64(64), Val::i64(4)]).unwrap();
+        }
+        assert_eq!(seen.pop(), Some([256, 64, 4]));
+        assert_eq!(seen, vec![[256, 64, 8]; 40]);
+    }
+
     #[test]
     fn repeated_calls_keep_the_dynamic_prefix_and_constant_order() {
         let mut m = forge_ir::parse::parse_module(

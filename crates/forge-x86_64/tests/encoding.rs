@@ -2545,8 +2545,10 @@ fn memory_and_packed_forms_match_the_assembler() {
 
     // LoadFs: the stack protector guard, for low and high GPRs.
     for (rd, rtext) in [(rax, "rax"), (rdi, "rdi"), (r8, "r8"), (r12, "r12"), (r13, "r13")] {
-        for disp in [0, 40, -8, 0x7fff_ffff] {
-            t.c(MInst::LoadFs { rd, disp }, format!("mov {rtext}, qword ptr fs:[{disp:#x}]"));
+        // Keep the sign: `0xfffffff8` can select a 64-bit absolute address
+        // for rax, whereas `-8` fits the sign-extended disp32.
+        for disp in [0, 40, -8, i32::MIN, i32::MAX] {
+            t.c(MInst::LoadFs { rd, disp }, format!("mov {rtext}, qword ptr fs:[{disp}]"));
         }
     }
 

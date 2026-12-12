@@ -21,6 +21,18 @@ fn count(code: &[u8], bytes: &[u8]) -> usize {
     code.windows(bytes.len()).filter(|w| *w == bytes).count()
 }
 
+#[test]
+fn size_policy_skips_optional_function_and_loop_padding() {
+    let ir = leaf_loop(4, None);
+    let speed = compile(&ir, LINUX);
+    for policy in ["s", "z"] {
+        let sized = compile(&ir.replace("export {\n", &format!("export {{\n  opt_size {policy}\n")), LINUX);
+        assert_eq!(sized.align, 4);
+        assert!(sized.code.len() <= speed.code.len());
+    }
+    assert!(speed.align >= 16);
+}
+
 /// `n` values live around a loop that calls nothing, besides the counter
 /// and the bound, then three ways out: a tail call and two returns. With a
 /// `slot` of that many bytes, stored to on entry and read on the way out.
@@ -303,6 +315,30 @@ fn narrow_ctz_of_a_tested_value_is_a_plain_bit_scan() {
     // No `cmov` fix-up for a zero input either way.
     for cf in [&tested, &any] {
         assert_eq!(count(&cf.code, &[0x0f, 0x44]) + count(&cf.code, &[0x0f, 0x45]), 0, "cmov: {:02x?}", cf.code);
+    }
+}
+
+#[test]
+fn bit_scan_uses_only_bounds_that_exclude_zero_on_its_edge() {
+    for (predicate, fixup) in [("uge x, k", 0), ("ult k, x", 0), ("ult x, k", 1), ("ne x, k", 1)] {
+        let ir = format!(r#"
+func @width(i64) -> i64 export {{
+block0(x: i64):
+  k = iconst.i64 128
+  c = icmp {predicate}
+  brif c, block1, block2
+block1:
+  n = clz.i64 x
+  return n
+block2:
+  return k
+}}
+"#);
+        let code = compile(&ir, LINUX).code;
+        assert_eq!(count(&code, &[0x0f, 0x44]), fixup, "{predicate}: {code:02x?}");
+        if predicate == "uge x, k" {
+            assert!(code.windows(3).any(|w| w[0] == 0x83 && w[2] == 127), "cmp imm8: {code:02x?}");
+        }
     }
 }
 

@@ -27,7 +27,7 @@ fn has_bt(f: &CompiledFunction) -> bool {
     has(&f.code, &[0x0f, 0xa3])
 }
 
-/// The `movsxd` / `add` / `jmp` of a jump table (an indirect jump).
+/// The indirect jump of a jump table.
 fn has_jump_table(f: &CompiledFunction) -> bool {
     f.code.windows(2).any(|w| w[0] == 0xff && w[1] & 0xf8 == 0xe0)
 }
@@ -195,13 +195,29 @@ fn ranges_and_jump_tables() {
         let f = check_dispatch(&mut all, bits, &digits, 1);
         assert!(!has_bt(&f) && !has_jump_table(&f), "{:02x?}", f.code);
         let many: Vec<_> = (3..30).filter(|k| k % 7 != 0).map(|k| (k, (k % 5) as usize)).collect();
-        assert!(has_jump_table(&check_dispatch(&mut all, bits, &many, 5)));
+        let table = check_dispatch(&mut all, bits, &many, 5);
+        assert!(has_jump_table(&table) && has(&table.code, &[0x0f, 0xbf]));
         let sparse: Vec<_> = [0, 1, 2, 60, 61, 90, 110, 127].iter().enumerate().map(|(i, &k)| (k, i / 2)).collect();
         check_dispatch(&mut all, bits, &sparse, 4);
     }
     let wide: Vec<_> = [1u64 << 40, (1 << 40) + 1, (1 << 40) + 2, 1 << 63, u64::MAX].into_iter().enumerate().map(|(i, k)| (k, i % 3)).collect();
     check_dispatch(&mut all, 64, &wide, 3);
     run("ranges_and_jump_tables", &all);
+}
+
+#[test]
+fn distant_switch_arms_keep_wide_offsets() {
+    let cases: Vec<_> = (0..32).map(|k| (k, (k % 5) as usize)).collect();
+    let mut body = String::from(" t0 = iconst.i64 17\n");
+    for i in 1..=6000 {
+        writeln!(body, " m{i} = imul t{}, y\n t{i} = iadd m{i}, y", i - 1).unwrap();
+    }
+    body += " z1 = bxor t6000, t6000";
+    let ir = dispatch_ir(64, &cases, 5, false).replace(" z1 = bxor y, y", &body);
+    let f = compile(&ir);
+    assert!(f.code.len() > i16::MAX as usize && has_jump_table(&f));
+    assert!(!has(&f.code, &[0x0f, 0xbf]));
+    run("wide_offsets", &vec![(f, vec![(0, 100), (4, 500), (31, 200), (32, 600)])]);
 }
 
 /// Arms that jump to a join with a constant (or return it), by case.

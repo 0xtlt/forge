@@ -942,8 +942,22 @@ impl<'a> Lower<'a> {
         let cond = f.resolve(cond);
         if cond == arg { return then_dest.block == b }
         let Some(&InstData::Icmp { cc, args: [x, y] }) = f.value_inst_data(cond) else { return false };
-        let checks_arg = (f.resolve(x) == arg && self.iconst(y) == Some(0)) || (f.resolve(y) == arg && self.iconst(x) == Some(0));
-        checks_arg && ((cc == IntCC::Ne && then_dest.block == b) || (cc == IntCC::Eq && else_dest.block == b))
+        // Normalize to the predicate true on this edge, with arg on the
+        // left. In particular, falling through `x < 128` proves x != 0.
+        let cc = if else_dest.block == b { cc.inverse() } else { cc };
+        let (cc, bound) = if f.resolve(x) == arg {
+            (cc, y)
+        } else if f.resolve(y) == arg {
+            (cc.swap(), x)
+        } else {
+            return false;
+        };
+        match cc {
+            IntCC::Ugt => true,
+            IntCC::Uge | IntCC::Eq => self.iconst(bound).is_some_and(|k| k != 0),
+            IntCC::Ne => self.iconst(bound) == Some(0),
+            _ => false,
+        }
     }
 
     /// `rd = op(rn)` on registers; `rn` holds a value of type `aty` (upper

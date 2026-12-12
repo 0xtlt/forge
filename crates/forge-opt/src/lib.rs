@@ -31,6 +31,7 @@ pub mod coiv;
 pub mod compact;
 pub mod cse;
 mod cold_args;
+pub use cold_args::share_dealloc_alignments;
 mod cold_outline;
 mod crc;
 mod fastpath;
