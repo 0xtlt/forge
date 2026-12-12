@@ -14250,7 +14250,8 @@ block0(v0: i64):
 /// slot holding `&mut acc`. The environment is the caller's own: `each`'s
 /// param becomes `noalias` and dereferenceable (`argfacts`), so the store
 /// to `acc` cannot change it; its load leaves the loop, the loop is
-/// rotated, and `acc` lives in a register until the loop leaves.
+/// rotated, and `acc` lives in a register until the loop leaves. O1 too:
+/// its late pipeline has the `licm` and `promote` the facts are for.
 #[test]
 fn a_closure_accumulator_behind_its_private_environment_leaves_the_loop() {
     let src = r#"
@@ -14290,7 +14291,7 @@ block0(v0: i64):
   return v5
 }
 "#;
-    for level in [OptLevel::O2, OptLevel::O3] {
+    for level in [OptLevel::O1, OptLevel::O2, OptLevel::O3] {
         let m = opt(src, level, &[("callback", vec![Val::i64(5)]), ("callback", vec![Val::i64(0)]), ("callback", vec![Val::i64(1)])]);
         let t = text(&m, "each");
         assert_has(&t, "noalias_args 1");
@@ -14300,6 +14301,59 @@ block0(v0: i64):
         assert_not(body, "store");
         assert_eq!(count(&t, "store"), 1, "{t}");
     }
+}
+
+/// The same `each` at O1, but another caller hands it a pointer the module
+/// does not own: no fact, so the store to `acc` may change the
+/// environment, which is loaded again on every turn.
+#[test]
+fn a_closure_environment_from_an_unknown_caller_stays_in_the_loop_at_o1() {
+    let src = r#"
+func @each(i64, i64) local noinline {
+block0(v0: i64, v1: i64):
+  v3 = iconst.i64 0
+  jump block1(v3)
+block1(v4: i64):
+  v5 = icmp ugt v0, v4
+  brif v5, block2, block3
+block2:
+  v6 = iconst.i64 1
+  v7 = iadd v4, v6
+  v8 = load.i64 notrap v1
+  v9 = load.i64 notrap v8
+  v10 = iconst.i64 3
+  v11 = rotl v9, v10
+  store notrap v11, v8
+  jump block1(v7)
+block3:
+  return
+}
+func @callback(i64) -> i64 export {
+  ss0 = slot 8 align 8
+  ss1 = slot 8 align 8
+block0(v0: i64):
+  v1 = iconst.i64 5
+  v2 = stack_addr ss0
+  store notrap stack v1, v2
+  v3 = stack_addr ss1
+  store notrap stack v2, v3
+  call @each(v0, v3)
+  v5 = load.i64 notrap stack v2
+  return v5
+}
+func @other(i64, i64) export {
+block0(v0: i64, v1: i64):
+  call @each(v0, v1)
+  return
+}
+"#;
+    let m = opt(src, OptLevel::O1, &[("callback", vec![Val::i64(5)]), ("callback", vec![Val::i64(0)]), ("callback", vec![Val::i64(1)])]);
+    let t = text(&m, "each");
+    assert_not(&t, "noalias_args");
+    let body = &t[t.find("rotl").map(|r| t[..r].rfind("\nblock").unwrap()).unwrap()..];
+    let body = &body[..body[1..].find("\nblock").map_or(body.len(), |e| e + 1)];
+    assert_eq!(count(body, "load"), 2, "{t}");
+    assert_has(body, "store");
 }
 
 #[test]

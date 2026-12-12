@@ -2121,9 +2121,12 @@ pub fn optimize_module_staged(m: &mut Module, level: OptLevel, after_inline: Opt
         }
     }
     // The calls are final: parameters that always receive a private slot
-    // of their caller become `noalias` and dereferenceable.
-    if level >= OptLevel::O2 && std::env::var_os("FORGE_NO_ARGFACTS").is_none() {
+    // of their caller become `noalias` and dereferenceable. At O1 too: its
+    // late pipeline has the `licm` and `promote` that use them.
+    if level >= OptLevel::O1 && std::env::var_os("FORGE_NO_ARGFACTS").is_none() {
+        let t0 = Instant::now();
         crate::argfacts::run(m);
+        crate::ARGFACTS_NANOS.fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
     }
     // Phase 2: the rest of the pipeline on the surviving functions. Their
     // bodies are all known now: the summaries are solved again as a whole,

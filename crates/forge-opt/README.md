@@ -233,7 +233,7 @@ the ones whose vtable is known only through something else.
   `instcombine` again, and the callees that became direct calls are given
   to the inliner's late-call round.
   Integer constants are still propagated in whole-program modules only.
-* Pointer facts from the callers (`argfacts`, at O2 and O3, after `ipcp`):
+* Pointer facts from the callers (`argfacts`, at O1 and above, after `ipcp`):
   a pointer parameter of a `local` function whose address is not taken
   becomes `noalias` and dereferenceable for the slot's remaining bytes when
   every call passes the address of a stack slot the caller never lets go
