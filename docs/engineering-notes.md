@@ -2122,6 +2122,7 @@ tests/run_stack_protector.sh      # -Zstack-protector=none/strong/all: canary ab
 TARGET=x86_64-apple-darwin tests/run_unwind.sh   # the same for x86-64 (runs under Rosetta 2)
 tests/bootstrap.sh                # Forge builds Forge: test suite, same objects, stage 2 = stage 3
 tests/corpus/run.py               # 185 registry crates + 13 programs, LLVM vs Forge (offline)
+tests/corpus/run.py --fetch       # the same, newest crates.io versions first (.github/workflows/corpus.yml, weekly)
 bench/compile.py                  # syn, dev + release, both backends
 bench/compile.py --crate bench/realworld --run-args
 tests/run_forge_cargo.sh target/release/forge target/release/librustc_codegen_forge.dylib   # forge as cargo, end to end
