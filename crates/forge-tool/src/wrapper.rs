@@ -5,8 +5,9 @@
 //!
 //! 1. picks the backend: Forge for target code (`-C panic=abort`, not a
 //!    proc-macro), LLVM for what runs inside the compiler or needs unwinding
-//!    (with `FORGE_HOST_MACROS`, Forge for proc-macros and the host
-//!    libraries too: see "Host code" below);
+//!    (on macOS and glibc Linux hosts, unless `--no-host-macros` or
+//!    `FORGE_HOST_MACROS=0`, Forge for proc-macros and the host libraries
+//!    too: see "Host code" below);
 //! 2. computes a key from everything that determines the output;
 //! 3. on a hit, clones the outputs from the store into `--out-dir` and
 //!    replays rustc's messages; on a miss, runs rustc and stores the result.
@@ -70,12 +71,14 @@
 //!   package's directory itself ([`Invocation::loads_manifest_reader`]): the
 //!   files it read are in no dep-info.
 //!
-//! ## Host code (`FORGE_HOST_MACROS`, opt-in)
+//! ## Host code (`__FORGE_HOST_MACROS`, on by default)
 //!
 //! A proc-macro is code rustc loads and runs while it compiles another
 //! crate, so a bad one does not fail where it was compiled. With the
-//! option, Forge compiles the proc-macros and the libraries of the host
-//! side ([`Invocation::host_code`]), and the wrapper keeps, next to each
+//! option (the front-end's default on macOS and glibc Linux hosts; off
+//! with `--no-host-macros` or `FORGE_HOST_MACROS=0`), Forge compiles the
+//! proc-macros and the libraries of the host side
+//! ([`Invocation::host_code`]), and the wrapper keeps, next to each
 //! such artifact, a record of the unit and of what it links
 //! ([`HostRecord`]). When rustc then fails on a crate that can load such a
 //! proc-macro, three failures make one a suspect ([`note_host_failure`]):
@@ -97,6 +100,11 @@
 //!
 //! A panic or an error of the proc-macro is its own behavior, and what
 //! rustc says of it goes to the user as it is.
+//!
+//! Target code the backend itself fails on is still compiled with LLVM
+//! within the same call ([`retries_inline`]), unless the failure is one a
+//! proc-macro of Forge's may have caused: that one takes the two builds
+//! above.
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -106,8 +114,10 @@ use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
+use crate::explain;
 use crate::hash::{self, Hasher};
 use crate::store::{self, Manifest, Method, Output, Store};
 
@@ -138,7 +148,7 @@ pub const FORGE_TARGETS: &[&str] = &[
     "aarch64-apple-tvos", "aarch64-apple-tvos-sim",
     "aarch64-apple-watchos", "aarch64-apple-watchos-sim",
     "aarch64-apple-visionos", "aarch64-apple-visionos-sim",
-    "wasm32-unknown-unknown", "wasm32-wasip1",
+    "wasm32-unknown-unknown", "wasm32-wasip1", "wasm32-wasip1-threads", "wasm32-wasip2",
 ];
 
 /// Linux musl targets that ship self-contained CRT/libc/libunwind in rustup
@@ -161,8 +171,57 @@ pub(super) fn is_wasm32(target: &str) -> bool {
     target.starts_with("wasm32-")
 }
 
-pub(super) fn allows_forge_unwind(target: &str, panic_abort: bool) -> bool {
-    panic_abort || !is_wasm32(target)
+/// May Forge compile a unit for `target` that panics this way? wasm32 code
+/// only unwinds with WebAssembly exception handling (`wasm_eh`,
+/// [`wasm_exception_handling`]): without the feature it is LLVM's.
+pub(super) fn allows_forge_unwind(target: &str, panic_abort: bool, wasm_eh: bool) -> bool {
+    panic_abort || !is_wasm32(target) || wasm_eh
+}
+
+/// Do the `-C target-cpu` and `-C target-feature` among `args` turn the
+/// `exception-handling` feature on for wasm32? `-C target-cpu=bleeding-edge`
+/// has it; the last `+exception-handling` or `-exception-handling` wins, as
+/// with LLVM. Forge then compiles the unit's landing pads to `try_table`s.
+pub(super) fn wasm_exception_handling<'a>(args: impl Iterator<Item = (&'a str, &'a str)>) -> bool {
+    let mut cpu = "generic";
+    let mut flag = None;
+    for (key, value) in codegen_options(args) {
+        match key.as_ref() {
+            "target-cpu" => cpu = value.unwrap_or_default(),
+            "target-feature" => {
+                for feature in value.unwrap_or_default().split(',') {
+                    match feature.trim() {
+                        "+exception-handling" => flag = Some(true),
+                        "-exception-handling" => flag = Some(false),
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    flag.unwrap_or(cpu == "bleeding-edge")
+}
+
+/// The WebAssembly 2.0 feature Forge's wasm32 code always uses that the
+/// `-C target-cpu` and `-C target-feature` among `args` turn off, if any
+/// (`forge::wasm_features`): `-C target-cpu=mvp`, `lime1` or a name LLVM
+/// does not know (`native`), or a `-bulk-memory`, `-sign-ext`, ... that no
+/// later `+` brings back. rustc takes the last
+/// `-C target-cpu`, and the `-C target-feature` lists in order. Such a unit
+/// asks for WebAssembly 1.0 (MVP) code, which only LLVM generates. The
+/// wasm32 targets Forge compiles are `generic` with no features of their own.
+pub(super) fn wasm1_feature<'a>(args: impl Iterator<Item = (&'a str, &'a str)>) -> Option<&'static str> {
+    let mut cpu = "generic";
+    let mut features = Vec::new();
+    for (key, value) in codegen_options(args) {
+        match key.as_ref() {
+            "target-cpu" => cpu = value.unwrap_or_default(),
+            "target-feature" => features.push(value.unwrap_or_default()),
+            _ => {}
+        }
+    }
+    forge::wasm_features::resolve(cpu, features).missing()
 }
 
 /// Hosts the Forge plugin runs on: rustc for that machine loads it.
@@ -174,6 +233,13 @@ pub const NATIVE_HOSTS: &[&str] =
 /// Can the plugin be loaded by a rustc whose host is `host`?
 pub fn host_supported(host: &str) -> bool {
     NATIVE_HOSTS.contains(&host) || is_experimental_windows(host)
+}
+
+/// Can a build with these `FORGE_LTO` and `FORGE_LAZY_LIBS` have libraries
+/// without native code ([`Invocation::deferred_side`])? Otherwise
+/// `FORGE_LAZY_LIBS=0` changes nothing in what is compiled.
+pub(crate) fn defers_native_code(lto: Option<&str>, lazy_libs: Option<&str>) -> bool {
+    (lto == Some("auto") && lazy_libs != Some("0")) || (lto == Some("1") && lazy_libs == Some("1"))
 }
 
 pub fn is_linux_gnu_host(host: &str) -> bool {
@@ -202,13 +268,19 @@ pub struct Ctx {
     pub cross: bool,
     /// Host triple reported by `rustc -vV` (defaults to [`HOST_TARGET`]).
     pub host: String,
-    /// `FORGE_HOST_MACROS`: proc-macros and host libraries go through Forge
-    /// too (see the module doc).
+    /// `__FORGE_HOST_MACROS` (the front-end's default where it can, see
+    /// `front::host_macros`): proc-macros and host libraries go through
+    /// Forge too (see the module doc).
     pub host_macros: bool,
-    /// Value for `-Zthreads`, if the front-end wants the parallel frontend.
+    /// Value for `-Zthreads`, if the front-end wants the parallel frontend
+    /// (on a stable toolchain, for the units Forge compiles only:
+    /// [`Ctx::can_use_frontend_threads`]).
     pub threads: Option<String>,
     /// The same for a unit LLVM generates code for.
     pub llvm_threads: Option<String>,
+    /// The front-end lets the wrapper give one thread to build scripts and
+    /// small crates ([`one_frontend_thread`]): `FORGE_THREADS` is not set.
+    pub adaptive_threads: bool,
     pub session: Option<PathBuf>,
     /// The canonical workspace root, when its crates are shared between
     /// checkouts.
@@ -216,6 +288,14 @@ pub struct Ctx {
     /// The first build of a target directory: nothing to reuse from an
     /// incremental cache, so units are compiled without one and stored.
     pub cold: bool,
+    /// True only when the front-end verified before Cargo started that every
+    /// target profile directory for this invocation had absent or empty
+    /// `.fingerprint/`, `deps/`, and `build/` directories (`__FORGE_FRESH_PROFILE`).
+    ///
+    /// Fail-closed: absent (raw wrapper calls, `cargo clean -p X`, incremental
+    /// rebuilds, or unresolvable target/build dirs) forces fresh (`>= now`)
+    /// output mtimes so downstream fingerprints are never left stale.
+    pub fresh_profile: bool,
     /// Set `RUSTC_BOOTSTRAP=1` ONLY on the wrapped `rustc` invocation that
     /// passes `-Zcodegen-backend=...` (when compiling with a stable toolchain
     /// that matches a Forge plugin).
@@ -237,6 +317,9 @@ pub struct Ctx {
     /// fails the build instead of being given to LLVM (no marker is
     /// written). See [`refuses_llvm`].
     pub no_llvm_fallback: bool,
+    /// `--explain-misses`: record what went into each unit's key, and say
+    /// why each unit was compiled (see `explain.rs`).
+    pub explain: bool,
 }
 
 /// How `FORGE_NO_LLD=1` controls Linux GNU linker selection in the wrapper.
@@ -283,6 +366,14 @@ impl Ctx {
         self.rustc_nightly || (uses_forge && self.rustc_bootstrap)
     }
 
+    /// May a unit get `-Zthreads`? On a nightly `rustc`, yes. On a stable
+    /// one only where Forge sets `RUSTC_BOOTSTRAP=1` anyway: the units its
+    /// backend compiles. LLVM's units and checks on stable never get it, and
+    /// `RUSTC_BOOTSTRAP=-1` turns it off everywhere.
+    fn can_use_frontend_threads(&self, uses_forge: bool) -> bool {
+        !rustc_bootstrap_disabled() && (self.rustc_nightly || (uses_forge && self.rustc_bootstrap))
+    }
+
     pub fn from_env() -> Option<Ctx> {
         let var = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
         let bootstrap_disabled = rustc_bootstrap_disabled();
@@ -298,13 +389,16 @@ impl Ctx {
             host_macros: var("__FORGE_HOST_MACROS").is_some(),
             threads: (!bootstrap_disabled).then(|| var("__FORGE_THREADS")).flatten(),
             llvm_threads: (!bootstrap_disabled).then(|| var("__FORGE_LLVM_THREADS")).flatten(),
+            adaptive_threads: var("__FORGE_ADAPTIVE_THREADS").is_some(),
             session: var("__FORGE_SESSION").map(PathBuf::from),
             workspace_root: var("__FORGE_WORKSPACE_ROOT").map(PathBuf::from),
             cold: var("__FORGE_COLD_TARGET").is_some(),
+            fresh_profile: var("__FORGE_FRESH_PROFILE").is_some(),
             rustc_bootstrap: !bootstrap_disabled && var("__FORGE_RUSTC_BOOTSTRAP").is_some(),
             rustc_nightly: var("__FORGE_RUSTC_NIGHTLY").is_some(),
             allow_unstable_remap: !bootstrap_disabled && var("__FORGE_ALLOW_UNSTABLE_REMAP").is_some(),
             sysroot: var("__FORGE_SYSROOT").map(PathBuf::from),
+            explain: var("__FORGE_EXPLAIN").is_some(),
             no_lld: match var("__FORGE_NO_LLD").as_deref() {
                 Some("disable-rustc") => NoLld::DisableRustc,
                 Some(_) => NoLld::SkipForge,
@@ -313,6 +407,45 @@ impl Ctx {
             },
             no_llvm_fallback: var("__FORGE_NO_LLVM_FALLBACK").is_some(),
         })
+    }
+}
+
+/// Which of the front-end's settings a unit's compilation depends on. The
+/// wrapper records the matching configuration id (`front::compilation_config`)
+/// in the unit's dep-info, and cargo compiles the unit again when that id
+/// changes: a unit only depends on the settings of its own scope, so that a
+/// change of the others leaves its fingerprint alone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ConfigScope {
+    /// Target code, and any unit of a build without the Forge backend:
+    /// every setting.
+    Target,
+    /// The host code of a Forge build that LLVM compiles (proc-macros; the
+    /// build scripts and host libraries of a cross or `panic = "abort"`
+    /// build): what decides that it is host code, and what LLVM is told.
+    /// Not the plugin, nor its settings.
+    Host,
+    /// A unit that only writes metadata (`cargo check`): what changes the
+    /// paths rustc writes. No backend sees it.
+    Check,
+}
+
+impl ConfigScope {
+    pub(crate) const ALL: [ConfigScope; 3] = [ConfigScope::Target, ConfigScope::Host, ConfigScope::Check];
+
+    /// The variable that holds this scope's configuration id.
+    pub(crate) fn env(self) -> &'static str {
+        match self {
+            ConfigScope::Target => "__FORGE_CONFIG_ID",
+            ConfigScope::Host => "__FORGE_HOST_CONFIG_ID",
+            ConfigScope::Check => "__FORGE_CHECK_CONFIG_ID",
+        }
+    }
+
+    /// Does this encoded dep-info of cargo's (a fingerprint's `dep-*` file)
+    /// say that `forge` compiled the unit, under any scope?
+    pub(crate) fn recorded_in(dep_info: &[u8]) -> bool {
+        Self::ALL.iter().any(|scope| contains(dep_info, scope.env().as_bytes()))
     }
 }
 
@@ -361,11 +494,21 @@ pub(crate) fn same_flag_name(actual: &str, canonical_dash: &str) -> bool {
         && actual.bytes().zip(canonical_dash.bytes()).all(|(a, b)| a == b || (a == b'_' && b == b'-'))
 }
 
+/// The long rustc options that take their value as the next argument, from
+/// `rustc_optgroups` in rustc_session's `config.rs`. The regression test
+/// `every_rustc_option_with_a_separate_value_is_read_as_its_option` holds the
+/// same table, so an option missing here fails it. `--env-set` is not in the
+/// pinned rustc's table but stays for versions that have it.
 const LONG_WITH_VALUE: &[&str] = &[
     "--cfg", "--check-cfg", "--crate-name", "--crate-type", "--edition", "--emit", "--print", "--extern", "--sysroot",
-    "--error-format", "--json", "--color", "--diagnostic-width", "--remap-path-prefix", "--cap-lints", "--codegen",
-    "--out-dir", "--explain", "--target", "--allow", "--warn", "--deny", "--forbid", "--force-warn", "--env-set",
+    "--error-format", "--json", "--color", "--diagnostic-width", "--remap-path-prefix", "--remap-path-scope", "--cap-lints",
+    "--codegen", "--out-dir", "--explain", "--target", "--jobs", "--jobs-frontend", "--jobs-backend", "--jobs-linker",
+    "--allow", "--warn", "--deny", "--forbid", "--force-warn", "--env-set",
 ];
+
+/// The short rustc options that take their value as the next argument
+/// (`-j 2`); an attached value (`-j2`) is split off by the flag's own length.
+const SHORT_WITH_VALUE: &[&str] = &["-C", "-Z", "-L", "-l", "-A", "-W", "-D", "-F", "-o", "-j"];
 
 impl<'a> Invocation<'a> {
     /// `None` when `args` is not a compilation the wrapper understands
@@ -392,15 +535,22 @@ impl<'a> Invocation<'a> {
         };
         let mut input = None;
         let mut incremental = false;
+        // getopts: `--` ends the options, every argument after it is a free one.
+        let mut positional_only = false;
         while let Some(a) = args.next() {
             if a.starts_with('@') || a == "-" {
                 return None;
             }
-            if !a.starts_with('-') {
+            if positional_only || !a.starts_with('-') {
                 if input.replace(a).is_some() {
                     return None;
                 }
                 inv.hashed.push(("input", a));
+                continue;
+            }
+            if a == "--" {
+                // Not an option and nothing rustc reads: it is not in the key.
+                positional_only = true;
                 continue;
             }
             let (flag, value) = if a.starts_with("--") {
@@ -413,7 +563,7 @@ impl<'a> Invocation<'a> {
                 let (f, rest) = a.split_at_checked(2)?;
                 if !rest.is_empty() {
                     (f, rest)
-                } else if matches!(f, "-C" | "-Z" | "-L" | "-l" | "-A" | "-W" | "-D" | "-F" | "-o") {
+                } else if SHORT_WITH_VALUE.contains(&f) {
                     (f, args.next()?)
                 } else {
                     (f, "")
@@ -515,7 +665,28 @@ impl<'a> Invocation<'a> {
     }
 
     fn panic_allows_forge(&self) -> bool {
-        allows_forge_unwind(self.effective_target(), self.panic_abort)
+        let target = self.effective_target();
+        let wasm_eh = is_wasm32(target) && wasm_exception_handling(self.hashed.iter().copied());
+        allows_forge_unwind(target, self.panic_abort, wasm_eh)
+    }
+
+    /// The feature that makes this wasm32 unit WebAssembly 1.0 (MVP) code,
+    /// which is LLVM's ([`wasm1_feature`]). `None` for any other target.
+    fn wasm1_feature(&self) -> Option<&'static str> {
+        is_wasm32(self.effective_target()).then(|| wasm1_feature(self.hashed.iter().copied())).flatten()
+    }
+
+    /// Returns `true` when the effective `-C target-cpu` option is `native`.
+    /// Such outputs depend on the host CPU model and must never be fetched from
+    /// or uploaded to a shared remote S3 cache.
+    pub fn is_target_cpu_native(&self) -> bool {
+        let mut last: Option<&str> = None;
+        for (key, value) in codegen_options(self.hashed.iter().copied()) {
+            if key.as_ref() == "target-cpu" {
+                last = value;
+            }
+        }
+        last == Some("native")
     }
 
     /// Does this unit panic as the build's target code does? Any unit of an
@@ -533,10 +704,12 @@ impl<'a> Invocation<'a> {
     }
 
     /// `--no-llvm-fallback`: why this unit of target code, which Forge would
-    /// compile but for how it panics or the backend its flags select, goes
-    /// to another backend (completes "`crate` ..."). The front-end refuses a
-    /// build whose profile unwinds on wasm32 before cargo runs; RUSTFLAGS
-    /// (`-C panic=unwind`, `-Zcodegen-backend`) only show here.
+    /// compile but for how it panics, the WebAssembly features it turns off
+    /// or the backend its flags select, goes to another backend (completes
+    /// "`crate` ..."). The front-end refuses a build whose profile unwinds
+    /// on wasm32 before cargo runs, unless its flags may turn
+    /// `exception-handling` on; RUSTFLAGS (`-C panic=unwind`,
+    /// `-C target-cpu=mvp`, `-Zcodegen-backend`) only show here.
     /// The standard library's crates that [`Invocation::uses_forge`] leaves
     /// to LLVM under `-Zbuild-std` are not refused: the prebuilt standard
     /// library a build without it links is LLVM's too.
@@ -545,15 +718,29 @@ impl<'a> Invocation<'a> {
             return None;
         }
         let forge = ctx.backend.as_deref()?;
+        // A wasm32 unit whose own link arguments ask for a
+        // position-independent link is LLVM's ([`wasm_pic_link_arg`]).
+        if let (None, Some(arg)) = (self.explicit_codegen_backend(), self.wasm_pic_link_arg()) {
+            return Some(format!(
+                "would be compiled with LLVM, as its link arguments ask for a position-independent link (`{arg}`) and Forge compiles wasm32 code only for a static link"
+            ));
+        }
         match self.explicit_codegen_backend() {
             Some(backend) if backend != forge => {
                 Some(format!("would be compiled with the codegen backend its flags select (-Zcodegen-backend={backend})"))
             }
             // The user's own `-Zcodegen-backend=<Forge's plugin>`.
             Some(_) => None,
-            // Only wasm32 code that unwinds is LLVM's.
-            None => (!self.panic_allows_forge()).then(|| {
-                "would be compiled with LLVM, as it unwinds (-C panic=unwind) and Forge compiles wasm32 code only with -Cpanic=abort".into()
+            // Only wasm32 code that unwinds without exception handling, or
+            // that is not WebAssembly 2.0, is LLVM's.
+            None if !self.panic_allows_forge() => Some(
+                "would be compiled with LLVM, as it unwinds (-C panic=unwind) and Forge compiles wasm32 code that unwinds only with -Ctarget-feature=+exception-handling"
+                    .into(),
+            ),
+            None => self.wasm1_feature().map(|feature| {
+                format!(
+                    "would be compiled with LLVM, as its flags turn `{feature}` off (-C target-cpu or -C target-feature) and Forge compiles wasm32 code only for WebAssembly 2.0"
+                )
             }),
         }
     }
@@ -582,6 +769,13 @@ impl<'a> Invocation<'a> {
         codegen_options(self.hashed.iter().copied()).any(|(key, val)| {
             key == "lto" && !matches!(val, Some("false" | "off" | "no" | "n"))
         })
+    }
+
+    /// The link argument that makes this wasm32 unit's link
+    /// position-independent ([`wasm_pic_link_arg`]). `None` for any other
+    /// target.
+    fn wasm_pic_link_arg(&self) -> Option<&str> {
+        is_wasm32(self.effective_target()).then(|| wasm_pic_link_arg(self.hashed.iter().copied())).flatten()
     }
 
     fn link_cache_blocker(&self, lib: Option<&OsStr>) -> Option<&'static str> {
@@ -650,8 +844,7 @@ impl<'a> Invocation<'a> {
 
     /// [`Invocation::deferred_side`], given `FORGE_LTO` and `FORGE_LAZY_LIBS`.
     fn deferred_side_with(&self, lto: Option<&str>, lazy_libs: Option<&str>) -> bool {
-        (self.target.is_some() || self.panic_abort || self.per_unit_dirs())
-            && ((lto == Some("auto") && lazy_libs != Some("0")) || (lto == Some("1") && lazy_libs == Some("1")))
+        (self.target.is_some() || self.panic_abort || self.per_unit_dirs()) && defers_native_code(lto, lazy_libs)
     }
 
     /// Cargo's layout with one output directory per unit
@@ -718,7 +911,7 @@ impl<'a> Invocation<'a> {
     /// Target code goes through Forge ([`Invocation::target_code`]);
     /// proc-macros (dylibs loaded by rustc) stay on LLVM, and so does the
     /// host code of a `panic = "abort"` build (build scripts, proc-macro
-    /// dependencies). With `FORGE_HOST_MACROS`, [`Invocation::host_code`]
+    /// dependencies). With `__FORGE_HOST_MACROS`, [`Invocation::host_code`]
     /// goes through Forge.
     pub fn uses_forge(&self, ctx: &Ctx) -> bool {
         ctx.backend.is_some()
@@ -726,11 +919,18 @@ impl<'a> Invocation<'a> {
             // Respect the unit's existing choice instead of overriding it.
             && !self.has_explicit_codegen_backend()
             && self.panic_allows_forge()
+            // WebAssembly 1.0 (MVP) code is LLVM's: Forge would ignore the
+            // flags and emit WebAssembly 2.0 instructions.
+            && self.wasm1_feature().is_none()
             && (self.target_code(ctx) || (ctx.host_macros && self.host_code(ctx)))
             // With `-Zbuild-std`: its build script enables the `f16` and
             // `f128` routines from the cfgs of rustc's default backend;
             // wasm32 does not have either type yet.
             && !(self.crate_name == "compiler_builtins" && self.target.is_some_and(|t| t.starts_with("wasm32")))
+            // A position-independent wasm32 link (`-shared`, `--pie`,
+            // `--experimental-pic`) takes position-independent objects,
+            // and Forge's are for a static link: such a unit is LLVM's.
+            && self.wasm_pic_link_arg().is_none()
             // `proc_macro`, which `-Zbuild-std=std` always builds for the
             // target too: `Literal::f16_suffixed` takes an `f16`, which
             // Forge only has on AArch64. Nothing links it into the
@@ -738,6 +938,24 @@ impl<'a> Invocation<'a> {
             && !(self.crate_name == "proc_macro" && self.target.is_some_and(|t| !t.starts_with("aarch64") && !t.starts_with("arm64")))
             && self.target.is_none_or(supported_target)
             && self.emit.contains(&"link")
+    }
+
+    /// The settings this unit's compilation depends on ([`ConfigScope`]).
+    ///
+    /// Host scope only in a build with the Forge backend, for a unit the
+    /// build's own settings make host code that LLVM compiles: the same
+    /// settings are in that scope's id, so a build that would give the unit
+    /// to Forge has another id. Without the backend nothing tells host
+    /// code from target code (`-C panic=abort` aside), and every unit that
+    /// generates code keeps the whole configuration.
+    pub(crate) fn config_scope(&self, ctx: &Ctx) -> ConfigScope {
+        if self.is_check() {
+            ConfigScope::Check
+        } else if ctx.backend.is_some() && !self.target_code(ctx) && !(ctx.host_macros && self.host_code(ctx)) {
+            ConfigScope::Host
+        } else {
+            ConfigScope::Target
+        }
     }
 
     /// The host code `FORGE_HOST_MACROS` is about: a proc-macro, or a
@@ -886,6 +1104,46 @@ impl<'a> Invocation<'a> {
 
     fn output_stem(&self) -> String {
         format!("{}{}", self.crate_name, self.extra_filename)
+    }
+
+    fn is_build_script(&self, has_cargo_bin_name: bool) -> bool {
+        // Cargo always sets `CARGO_BIN_NAME` for user `[[bin]]` / `[[example]]`
+        // targets and never for `build.rs` build scripts.
+        !self.is_test
+            && !has_cargo_bin_name
+            && self.crate_types.as_slice() == ["bin"]
+            && self.crate_name.starts_with("build_script_")
+    }
+
+    fn is_proc_macro(&self) -> bool {
+        !self.is_test && self.crate_types.as_slice() == ["proc-macro"]
+    }
+
+    fn is_exec_hardlink_eligible_output_with_bin_name(&self, o: &Output, has_cargo_bin_name: bool) -> bool {
+        if !o.exec || o.rel.contains('/') || o.rel.contains('\\') {
+            return false;
+        }
+        if self.is_build_script(has_cargo_bin_name) {
+            o.rel == self.output_stem() && Path::new(&o.rel).extension().is_none()
+        } else if self.is_proc_macro() {
+            Path::new(&o.rel)
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("so") || ext.eq_ignore_ascii_case("dylib"))
+        } else {
+            false
+        }
+    }
+
+    /// Whether output `o` of this unit is eligible for read-only executable
+    /// (`0555`) hardlinking on non-reflink filesystems.
+    ///
+    /// Only build-script executables (`build_script_*`, with `CARGO_BIN_NAME`
+    /// unset) and proc-macro shared libraries (`.so`/`.dylib`) are eligible;
+    /// final user binaries (even if named `build_script_*`), test binaries,
+    /// examples, benches, and `cdylib`/`dylib` crates stay copied.
+    fn is_exec_hardlink_eligible_output(&self, o: &Output) -> bool {
+        self.is_exec_hardlink_eligible_output_with_bin_name(o, std::env::var_os("CARGO_BIN_NAME").is_some())
     }
 
     fn job_profile(&self) -> crate::scheduler::JobProfile {
@@ -1306,15 +1564,16 @@ fn untagged_target(out: &Path, cwd: &Path, manifest: &Path) -> Option<PathBuf> {
         return None;
     }
     // Both Cargo layouts put rustc outputs in profile/deps or under
-    // profile/build. Identify the profile with Cargo's own bookkeeping.
+    // profile/build. Identify the profile with Cargo's own bookkeeping:
+    // split build-dirs only place `.cargo-build-lock` in the build profile.
     let profile = out.ancestors().take(6).find_map(|dir| {
         let name = dir.file_name()?;
         if name != "build" && name != "deps" {
             return None;
         }
         let profile = dir.parent()?;
-        (profile.join(".cargo-lock").is_file()
-            && (profile.join(".cargo-build-lock").is_file() || profile.join(".fingerprint").is_dir()))
+        (profile.join(".cargo-build-lock").is_file()
+            || (profile.join(".cargo-lock").is_file() && profile.join(".fingerprint").is_dir()))
             .then_some(profile)
     })?;
     let root = profile.parent()?;
@@ -1344,7 +1603,13 @@ pub(super) const APPLE_TOOL_ENV: &[&str] = &[
 
 /// Settings the front-end has already acted on before cargo runs the
 /// wrapper. The plugin does not know them, and they are not in the key.
-const FRONT_END_ONLY_ENV: &[&str] = &["FORGE_RELOCATE_WORKSPACE", "FORGE_HOST_MACROS", "FORGE_NO_LLD", "FORGE_NO_LLVM_FALLBACK"];
+/// The rest only configure `forge` subcommands (watch, docker, self-update,
+/// deps, audit, install) and never reach a compilation.
+const FRONT_END_ONLY_ENV: &[&str] = &[
+    "FORGE_RELOCATE_WORKSPACE", "FORGE_HOST_MACROS", "FORGE_NO_LLD", "FORGE_NO_LLVM_FALLBACK", "FORGE_EXPLAIN_MISSES", "FORGE_OFFLINE",
+    "FORGE_WATCH_POLL", "FORGE_DOCKER", "FORGE_REPO", "FORGE_INDEX_URL", "FORGE_ADVISORY_DB_URL", "FORGE_CARGO_INSTALL",
+    "__FORGE_FRESH_PROFILE",
+];
 
 /// The environment variables that go into the key: what cargo sets for the
 /// crate, what the linker reads, and the Forge plugin's knobs.
@@ -1360,10 +1625,38 @@ pub(super) fn tracks_env(name: &str) -> bool {
     const NOT: &[&str] =
         &["FORGE_STORE", "FORGE_STORE_NO_CLONE", "FORGE_STORE_LINK_MODE", "FORGE_STORE_INCREMENTAL", "FORGE_HOME", "FORGE_BACKEND", "FORGE_CARGO", "FORGE_RUSTC", "FORGE_THREADS", "FORGE_VERBOSE", "FORGE_KEY_TRACE", "FORGE_NO_PROBE_CACHE", "FORGE_NATIVE_CACHE", "FORGE_HOST_MACROS",
           "FORGE_POWER", "FORGE_JOBS", "FORGE_SCHEDULER", "FORGE_SCHEDULER_MEM", "FORGE_MAX_MEMORY", "FORGE_SINGLE_FLIGHT", "FORGE_CODEGEN_THREADS", "FORGE_RELOCATE_WORKSPACE", "FORGE_NO_LLD",
-          "FORGE_NO_LLVM_FALLBACK", "FORGE_STORE_VERIFY", "FORGE_ALLOW_UNTRUSTED_BACKEND", "FORGE_OFFLINE",
+          "FORGE_NO_LLVM_FALLBACK", "FORGE_STORE_VERIFY", "FORGE_ALLOW_UNTRUSTED_BACKEND",
           // Where `forge timings` collects events: what is built does not depend on it.
           crate::timings::ENV];
-    (EXACT.contains(&name) || APPLE_TOOL_ENV.contains(&name) || PREFIX.iter().any(|p| name.starts_with(p))) && !NOT.contains(&name)
+    if crate::s3::is_s3_env(name) {
+        return false;
+    }
+    (EXACT.contains(&name) || APPLE_TOOL_ENV.contains(&name) || PREFIX.iter().any(|p| name.starts_with(p)))
+        && !NOT.contains(&name)
+        && !FRONT_END_ONLY_ENV.contains(&name)
+}
+
+/// The environment variables in a unit's key: the tracked ones
+/// ([`tracks_env`]) but `FORGE_LAZY_LIBS`. The plugin reads it only for a
+/// library the wrapper defers the native code of (`__FORGE_LAZY_LIB`), and
+/// the key says that one is (`forge:deferred-native-code`); every other
+/// unit is the same whatever its value. So a build that keeps the
+/// libraries' native code (`FORGE_LAZY_LIBS=0`: one that publishes an rlib,
+/// such as `forge build -p <library>`) shares the units it changes nothing
+/// for, its proc-macros first, with one that does not. The variable stays
+/// in the target code's configuration id (`front::compilation_config`):
+/// cargo must compile again a library whose native code an earlier build
+/// deferred.
+pub(super) fn keys_env(name: &str) -> bool {
+    tracks_env(name) && name != "FORGE_LAZY_LIBS"
+}
+
+/// The part of the environment `vars` a unit's key hashes ([`keys_env`]).
+fn key_env(vars: impl Iterator<Item = (OsString, OsString)>) -> BTreeMap<String, String> {
+    vars.filter_map(|(k, v)| {
+        let k = k.into_string().ok().filter(|k| keys_env(k))?;
+        Some((k, v.into_string().ok()?))
+    }).collect()
 }
 
 fn file_sha(path: &Path) -> Option<String> {
@@ -1438,42 +1731,145 @@ fn memoized_tree_hash(dir: &Path, memo: Option<&Path>) -> Option<String> {
 /// asks for another one. Only where files have an identity and a change
 /// time: a size and a modification time alone do not tell a file from another.
 fn memoized_tree_state(dir: &Path, memo: Option<&Path>) -> Option<(String, bool)> {
+    tree_state(dir, memo, None)
+}
+
+/// [`memoized_tree_state`] of a build script's `OUT_DIR` (`out_dir`, as cargo
+/// spells it), the same in every checkout that generated the same files.
+/// Two things in it name the checkout without being generated code:
+///
+/// - what a probe leaves there. `anyhow` 1.0.87 asks rustc (this wrapper)
+///   for `--emit=dep-info,metadata --out-dir $OUT_DIR`: the dep-info's rules
+///   spell `OUT_DIR` in full, so a file's content is hashed with every
+///   occurrence of `out_dir` cut out of it ([`out_dir_relative_digest`]);
+/// - the records the wrapper writes next to the probe's artifacts
+///   (`.forge-ids`), which hold the times and inode of a file: left out
+///   ([`is_artifact_record`]).
+///
+/// Every file is still hashed whole, under its name. Only for an `OUT_DIR`
+/// below the target directory: whatever writes that path into an output is
+/// then caught by the check for the target directory's path, and the unit is
+/// not stored at all. A generated source that spells the path differs from
+/// one checkout to the next by its own bytes, in the second-level key.
+fn memoized_out_dir_state(out_dir: &str, memo: Option<&Path>) -> Option<(String, bool)> {
+    tree_state(Path::new(out_dir), memo, Some(out_dir))
+}
+
+/// `out_dir`: see [`memoized_out_dir_state`]. One pass answers for the plain
+/// tree too (the same directory is usually a `-L native=` of the unit), so
+/// a build still reads the files once.
+fn tree_state(dir: &Path, memo: Option<&Path>, out_dir: Option<&str>) -> Option<(String, bool)> {
     let dir = fs::canonicalize(dir).ok()?;
     let started = SystemTime::now();
     let entries = tree_entries(&dir)?;
-    let memo = memo.filter(|_| cfg!(unix)).map(|memo| memo.join(format!("tree-{}", tree_stamp(&dir, &entries))));
-    if let Some(text) = memo.as_ref().and_then(|file| fs::read_to_string(file).ok())
+    let memo = memo.filter(|_| cfg!(unix));
+    // The answer for an `OUT_DIR` also depends on how its path is spelled.
+    let names = |entries: &[(String, TreeEntry)]| {
+        let stamp = tree_stamp(&dir, entries);
+        let relative = out_dir.map(|spelled| {
+            let mut h = Hasher::derive_key("forge store v2 out-dir stamp");
+            h.field(&stamp);
+            h.field(spelled);
+            format!("out-dir-{}", h.hex())
+        });
+        (format!("tree-{stamp}"), relative)
+    };
+    let (plain_name, relative_name) = names(&entries);
+    if let Some(text) = memo.and_then(|memo| fs::read_to_string(memo.join(relative_name.as_ref().unwrap_or(&plain_name))).ok())
         && text.len() == 64
     {
         return Some((text, true));
     }
-    let mut h = Hasher::derive_key("forge store v2 tree content");
+    let mut plain = Hasher::derive_key("forge store v2 tree content");
+    // The same key: a directory with no record and no mention of its own
+    // path has the digest it always had.
+    let mut relative = out_dir.map(|_| Hasher::derive_key("forge store v2 tree content"));
     let mut complete = true;
     for (name, entry) in &entries {
-        h.field(name);
+        plain.field(name);
         match entry {
             TreeEntry::File(path, _) => {
                 let bytes = fs::read(path).ok()?;
                 if is_linker_script_or_thin_archive(path, name, &bytes) {
                     complete = false;
                 }
-                h.field(hash::hex_of(&bytes));
+                let digest = hash::hex_of(&bytes);
+                if let (Some(h), Some(spelled)) = (&mut relative, out_dir)
+                    && !is_artifact_record(name, &bytes)
+                {
+                    h.field(name);
+                    h.field(out_dir_relative_digest(&bytes, spelled).as_ref().unwrap_or(&digest));
+                }
+                plain.field(digest);
             }
-            TreeEntry::Link(target) => h.field(target),
+            TreeEntry::Link(target) => {
+                plain.field(target);
+                if let Some(h) = &mut relative {
+                    h.field(name);
+                    h.field(target);
+                }
+            }
         }
     }
-    let digest = h.hex();
+    let (plain, relative) = (plain.hex(), relative.map(Hasher::hex));
     // A file written while it was read, or so recently that another write
     // could leave the same times, has no answer to remember yet.
     let settled = entries.iter().all(|(_, e)| !matches!(e, TreeEntry::File(_, md) if !store::settled(md, started)));
-    if let Some(file) = memo
+    if let Some(memo) = memo
         && complete
         && settled
-        && tree_entries(&dir).is_some_and(|now| file.ends_with(format!("tree-{}", tree_stamp(&dir, &now))))
+        && tree_entries(&dir).is_some_and(|now| names(&now) == (plain_name.clone(), relative_name.clone()))
     {
-        let _ = write_artifact_record(&file, &digest);
+        let _ = write_artifact_record(&memo.join(plain_name), &plain);
+        if let (Some(name), Some(digest)) = (relative_name, &relative) {
+            let _ = write_artifact_record(&memo.join(name), digest);
+        }
     }
-    Some((digest, complete))
+    Some((relative.unwrap_or(plain), complete))
+}
+
+/// The digest of a file of a build script's `OUT_DIR` that spells the
+/// directory's own path (`out_dir`): of what is around each occurrence, so
+/// the same file generated in another checkout has the same one. `None` for
+/// a file that does not name it (hashed as it is).
+///
+/// What is between the occurrences is hashed piece by piece, each with its
+/// length, and under a key of its own: two files only share a digest if one
+/// is the other with the path replaced, and no file hashed as it is shares
+/// one with them (not even one that spells a placeholder).
+fn out_dir_relative_digest(bytes: &[u8], out_dir: &str) -> Option<String> {
+    let finder = memchr::memmem::Finder::new(out_dir.as_bytes());
+    let mut at = finder.find(bytes).filter(|_| !out_dir.is_empty())?;
+    let mut h = Hasher::derive_key("forge store v2 out-dir relative file");
+    let mut rest = bytes;
+    loop {
+        h.field(&rest[..at]);
+        rest = &rest[at + out_dir.len()..];
+        match finder.find(rest) {
+            Some(next) => at = next,
+            None => break,
+        }
+    }
+    h.field(rest);
+    Some(h.hex())
+}
+
+/// Is the file `name` of a tree (`/dir/.forge-ids/libfoo.rmeta`) a record
+/// the wrapper wrote next to an artifact ([`write_id_with_stamp`],
+/// [`write_manifest_reader_with_stamp`], [`dylib_reads_manifest`])? Only what
+/// reads exactly like one: a version, then up to four fields of digests,
+/// flags and stamps, on one line.
+fn is_artifact_record(name: &str, bytes: &[u8]) -> bool {
+    let in_ids = name.rsplit_once('/').is_some_and(|(dir, _)| dir.rsplit('/').next() == Some(".forge-ids"));
+    let Some(line) = std::str::from_utf8(bytes).ok().filter(|_| in_ids && bytes.len() <= 512).and_then(|text| text.strip_suffix('\n')) else {
+        return false;
+    };
+    let mut fields = line.split('\t');
+    let version = fields.next();
+    let fields: Vec<_> = fields.collect();
+    matches!(version, Some("1" | "2" | "3"))
+        && (2..=4).contains(&fields.len())
+        && fields.iter().all(|f| f.bytes().all(|b| b.is_ascii_hexdigit() || b == b':'))
 }
 
 fn is_linker_script_or_thin_archive(path: &Path, name: &str, bytes: &[u8]) -> bool {
@@ -1726,6 +2122,23 @@ fn external_archive_dir(dir: &Path) -> Option<String> {
     Some(h.hex())
 }
 
+/// Hash a library search directory into `h`: false when the linker may read
+/// something there that the digest does not pin.
+fn hash_search_dir(h: &mut Hasher, dir: &Path, paths: &Paths, inv: &Invocation, memo: Option<&Path>) -> bool {
+    let state = if dir.starts_with(&paths.target_dir) {
+        memoized_tree_state(dir, memo)
+    } else {
+        system_lib_dir_key(dir, inv).or_else(|| external_archive_dir(dir)).map(|digest| (digest, true))
+    };
+    match state {
+        Some((digest, complete)) => {
+            h.field(digest);
+            complete
+        }
+        None => false,
+    }
+}
+
 fn build_script_directives(text: &str) -> String {
     let mut directives = String::new();
     for line in text.lines() {
@@ -1749,18 +2162,18 @@ fn mentioned_files<'a>(value: &'a str, cwd: &'a Path) -> impl Iterator<Item = Pa
     value
         .split([',', '='])
         .flat_map(|piece| piece.split_whitespace().chain(piece.contains(char::is_whitespace).then_some(piece)))
-        .flat_map(|piece| [Some(piece), piece.strip_prefix("-T"), piece.strip_prefix("-L")])
+        .flat_map(|piece| [Some(piece), piece.strip_prefix("-T")])
         .flatten()
-        .filter(|piece| piece.contains(['/', '.']) && !piece.starts_with('-'))
+        .filter(|piece| piece.contains(['/', '\\', '.']) && !piece.starts_with('-'))
         .map(move |p| cwd.join(p))
         .filter(|p| p.is_file())
 }
 
-fn msvc_definition_file(arg: &str) -> Option<&str> {
-    fn unquote(arg: &str) -> &str {
-        arg.strip_prefix('"').and_then(|s| s.strip_suffix('"')).unwrap_or(arg)
-    }
+fn unquote(arg: &str) -> &str {
+    arg.strip_prefix('"').and_then(|s| s.strip_suffix('"')).unwrap_or(arg)
+}
 
+fn msvc_definition_file(arg: &str) -> Option<&str> {
     let arg = unquote(arg);
     let prefix = arg.get(..5)?;
     (prefix.eq_ignore_ascii_case("/def:") || prefix.eq_ignore_ascii_case("-def:"))
@@ -1906,6 +2319,32 @@ fn unlink_readonly_or_shared_outputs(out_dir: &Path, stem: &str) {
     }
 }
 
+/// Computes the newest `mtime` across all `--extern` dependency files and any
+/// sibling `.rmeta` files (Cargo tracks a library dependency's unit `mtime` as
+/// `max(rlib, rmeta)`).
+#[cfg(unix)]
+fn max_extern_mtime(externs: &[Extern<'_>]) -> Option<SystemTime> {
+    let mut max_ts: Option<SystemTime> = None;
+    let mut observe = |path: &Path| {
+        if let Ok(ts) = fs::metadata(path).and_then(|md| md.modified()) {
+            max_ts = Some(match max_ts {
+                Some(prev) => prev.max(ts),
+                None => ts,
+            });
+        }
+    };
+    for e in externs {
+        let Some(raw) = e.path else { continue };
+        let p = Path::new(raw);
+        observe(p);
+        if p.extension().and_then(|x| x.to_str()).is_some_and(|x| x.eq_ignore_ascii_case("rlib")) {
+            let rmeta = p.with_extension("rmeta");
+            observe(&rmeta);
+        }
+    }
+    max_ts
+}
+
 /// Checks whether a proc-macro or Rust dylib mentions `CARGO_MANIFEST_`,
 /// caching the boolean result alongside `.forge-ids` keyed on the dylib's Unix
 /// identity stamp so workspace crate edits do not re-read tens of megabytes of
@@ -1997,6 +2436,13 @@ pub(crate) fn extern_stamp(md: &fs::Metadata) -> Option<String> {
 /// Reads `path` and returns its bytes together with a verified stamp taken
 /// from the same open file descriptor when the path still points to it.
 pub(crate) fn read_with_stamp(path: &Path) -> io::Result<(Vec<u8>, Option<String>)> {
+    let (data, stamp, _) = read_with_stamp_and_metadata(path)?;
+    Ok((data, stamp))
+}
+
+/// Like [`read_with_stamp`], also returning the verified regular-file metadata
+/// (checked against `symlink_metadata`) for race-safe hard-link-back on ingest.
+fn read_with_stamp_and_metadata(path: &Path) -> io::Result<(Vec<u8>, Option<String>, Option<fs::Metadata>)> {
     let mut file = fs::File::open(path)?;
     let md = file.metadata()?;
     let mut data = Vec::with_capacity(md.len() as usize);
@@ -2005,7 +2451,11 @@ pub(crate) fn read_with_stamp(path: &Path) -> io::Result<(Vec<u8>, Option<String
         data.len() as u64 == md.len()
             && fs::metadata(path).ok().and_then(|now| extern_stamp(&now)).as_deref() == Some(st.as_str())
     });
-    Ok((data, stamp))
+    let expected_md = (stamp.is_some()
+        && md.is_file()
+        && fs::symlink_metadata(path).is_ok_and(|now| now.is_file() && extern_stamp(&now) == stamp))
+        .then_some(md);
+    Ok((data, stamp, expected_md))
 }
 
 /// Records the identity of a test output file next to it.
@@ -2077,6 +2527,21 @@ pub fn level1_key(
     extra: &[String],
     uses_forge: bool,
 ) -> (String, bool, Option<&'static str>) {
+    key_with_items(ctx, inv, cwd, paths, env, extra, uses_forge, None)
+}
+
+/// [`level1_key`], and what went into it, input by input, in `items`.
+#[allow(clippy::too_many_arguments)]
+fn key_with_items(
+    ctx: &Ctx,
+    inv: &Invocation,
+    cwd: &str,
+    paths: &Paths,
+    env: &BTreeMap<String, String>,
+    extra: &[String],
+    uses_forge: bool,
+    items: Option<&mut Vec<explain::Item>>,
+) -> (String, bool, Option<&'static str>) {
     let mut h = Hasher::derive_key("forge store v2 unit");
     let mut complete = true;
     let mut uncacheable = None;
@@ -2087,33 +2552,109 @@ pub fn level1_key(
         }
     };
     // FORGE_KEY_TRACE=<dir> writes what went into each key, to find out why
-    // two builds did not share a unit.
+    // two builds did not share a unit. `items` gets the same trace, cut at
+    // each input.
     let trace_dir = std::env::var_os("FORGE_KEY_TRACE");
-    h.trace = trace_dir.as_ref().map(|_| String::new());
+    let explain = items.is_some();
+    h.trace = (trace_dir.is_some() || explain).then(String::new);
+    // Each input, and where its fields start in the trace. A section's
+    // name (no dimension) belongs to no input: whatever precedes it is the
+    // same whether or not the section has inputs.
+    let mut starts: Vec<((&'static str, String, String), usize)> = Vec::new();
+    let mut input = |h: &Hasher, what: &dyn Fn() -> (&'static str, String, String)| {
+        if explain {
+            starts.push((what(), h.trace.as_ref().map_or(0, String::len)));
+        }
+    };
+    let named = |dim, key: &str| (dim, key.to_owned(), String::new());
+    let section = || ("", String::new(), String::new());
+    input(&h, &|| named("toolchain", "rustc"));
     h.field(&ctx.rustc_id);
     // The plugin only matters to the units it compiles; the others (host
     // code, checks, tests) are shared with LLVM-only builds.
+    input(&h, &|| ("backend", "backend".into(), if uses_forge { "forge" } else { "llvm" }.into()));
     h.field(if uses_forge { ctx.backend_id.as_str() } else { "llvm" });
     if inv.is_link() && inv.has_explicit_linker() {
         // Older wrappers could inject a linker over an explicit choice.
+        input(&h, &|| named("linker and files", "explicit linker"));
         h.field("explicit-linker");
     }
+    input(&h, &|| named("package directory", "rustc's directory"));
     h.field(paths.norm_workspace(cwd).as_bytes());
+    let memo = ctx.session.as_deref().map(memo_dir);
+    #[derive(Clone, Copy)]
+    enum LinkerNext {
+        SearchDir,
+        SkipDyld,
+    }
+    let is_dyld_token = |s: &str| {
+        ["@rpath", "@loader_path", "@executable_path"]
+            .iter()
+            .any(|p| s.strip_prefix(p).is_some_and(|rest| rest.is_empty() || rest.starts_with('/')))
+    };
+    let mut linker_next = None;
+    input(&h, &section);
     h.field("args");
     for (flag, value) in &inv.hashed {
+        input(&h, &|| explain_flag(flag, value));
         h.field(flag);
         // Only the source: a path in any other flag may reach the output.
         h.field(if *flag == "input" { paths.norm_workspace(value) } else { paths.norm(value) }.as_bytes());
-        // A linker script, an object file or a PGO profile named by a flag
-        // is an input that no dep-info lists.
-        if matches!(*flag, "-C" | "--codegen" | "-Z") {
-            let mut hash_argument = |arg, linker| {
+        // A linker script, an object file, a PGO profile or a target
+        // specification named by a flag is an input that no dep-info lists.
+        if matches!(*flag, "-C" | "--codegen" | "-Z" | "--target") {
+            let mut hash_argument = |arg: &str, linker: bool| {
                 if linker && let Some(def) = msvc_definition_file(arg) {
+                    linker_next = None;
                     hash_inputs(&mut h, file_sha(&Path::new(cwd).join(def)));
-                } else {
-                    for file in mentioned_files(arg, Path::new(cwd)) {
-                        hash_inputs(&mut h, file_sha(&file));
+                    return;
+                }
+                for file in mentioned_files(arg, Path::new(cwd)) {
+                    hash_inputs(&mut h, file_sha(&file));
+                }
+                // Search directories and response files only reach the linker.
+                if !linker || !inv.is_link() {
+                    return;
+                }
+                let mut handle_token = |piece: &str| {
+                    let search_dir = match linker_next.take() {
+                        Some(LinkerNext::SearchDir) => Some(piece),
+                        Some(LinkerNext::SkipDyld) => return,
+                        None if piece == "-L" => {
+                            linker_next = Some(LinkerNext::SearchDir);
+                            return;
+                        }
+                        None => piece.strip_prefix("-L"),
+                    };
+                    if let Some(dir) = search_dir {
+                        let dir = unquote(dir);
+                        if !dir.is_empty() && !hash_search_dir(&mut h, &Path::new(cwd).join(dir), paths, inv, memo.as_deref()) {
+                            hash_inputs(&mut h, None);
+                        }
+                    } else if matches!(piece, "-rpath" | "-install_name" | "-id") {
+                        linker_next = Some(LinkerNext::SkipDyld);
+                    } else if let Some(rsp) = piece.strip_prefix('@')
+                        && !is_dyld_token(piece)
+                    {
+                        let rsp = unquote(rsp);
+                        if !rsp.is_empty() {
+                            // Not `@/dev/stdin` or a FIFO, whose reader could wait forever.
+                            let rsp = Path::new(cwd).join(rsp);
+                            if rsp.is_file()
+                                && let Some(sha) = file_sha(&rsp)
+                            {
+                                h.field(sha);
+                            }
+                            hash_inputs(&mut h, None);
+                        }
                     }
+                };
+                if let Some(wl) = arg.strip_prefix("-Wl,") {
+                    for piece in wl.split(',') {
+                        handle_token(piece);
+                    }
+                } else {
+                    handle_token(arg);
                 }
             };
             let (option, arg) = value.split_once('=').unwrap_or((value, ""));
@@ -2128,12 +2669,16 @@ pub fn level1_key(
             }
         }
     }
+    input(&h, &section);
     h.field("extra");
     for e in extra {
+        input(&h, &|| explain_extra(e));
         h.field(paths.norm(e).as_bytes());
     }
+    input(&h, &section);
     h.field("externs");
     for e in &inv.externs {
+        input(&h, &|| named("dependencies", e.spec));
         h.field(e.spec);
         match &e.path {
             Some(p) => {
@@ -2146,37 +2691,38 @@ pub fn level1_key(
             None => h.field("-"),
         }
     }
-    let memo = ctx.session.as_deref().map(memo_dir);
+    // Before the search directories: its one pass over the files answers
+    // for a `-L native=` of the same directory too.
+    let build_out = env.get("OUT_DIR").map(|out| {
+        // Below the target directory, as the unit spells it: an output that
+        // holds the path is then never stored (`compile_with_outcome`).
+        let below_target = !paths.target_dir.is_empty()
+            && out.strip_prefix(paths.target_dir.as_str()).is_some_and(|rest| rest.starts_with(std::path::is_separator));
+        if below_target { memoized_out_dir_state(out, memo.as_deref()) } else { memoized_tree_state(Path::new(out), memo.as_deref()) }
+    });
+    input(&h, &section);
     h.field("search");
     for (kind, path) in &inv.search_dirs {
+        input(&h, &|| named("native library dirs", &format!("-L {kind}")));
         h.field(kind);
         h.field(paths.norm(path).as_bytes());
         let dir = Path::new(cwd).join(path);
-        if dir.starts_with(&paths.target_dir) {
-            match memoized_tree_state(&dir, memo.as_deref()) {
-                Some((digest, ok)) => {
-                    hash_inputs(&mut h, Some(digest));
-                    if !ok {
-                        hash_inputs(&mut h, None);
-                    }
-                }
-                None => hash_inputs(&mut h, None),
-            }
-        } else if let Some(digest) = system_lib_dir_key(&dir, inv) {
-            hash_inputs(&mut h, Some(digest));
-        } else {
-            hash_inputs(&mut h, external_archive_dir(&dir));
+        if !hash_search_dir(&mut h, &dir, paths, inv, memo.as_deref()) {
+            hash_inputs(&mut h, None);
         }
     }
+    input(&h, &section);
     h.field("env");
     for (k, v) in env {
+        input(&h, &|| explain_env(k, v));
         h.field(k);
         if k == "OUT_DIR" {
             // What the build script generated, and what it told cargo
             // (`cargo:rustc-env=...` reaches rustc as an environment
             // variable that only this output identifies). If rustc consumes
             // a transcript as a source file, dep-info tracks its raw bytes.
-            match memoized_tree_state(Path::new(v), memo.as_deref()) {
+            // By content, not by path: see `memoized_out_dir_state`.
+            match build_out.clone().flatten() {
                 Some((digest, ok)) => {
                     hash_inputs(&mut h, Some(digest));
                     if !ok {
@@ -2198,10 +2744,125 @@ pub fn level1_key(
     }
     let trace = h.trace.take();
     let key = h.hex();
+    if let (Some(items), Some(trace)) = (items, &trace) {
+        let ends = starts.iter().skip(1).map(|(_, start)| *start).chain([trace.len()]).collect::<Vec<_>>();
+        for (((dim, key, shown), start), end) in starts.into_iter().zip(ends).filter(|(((dim, ..), _), _)| !dim.is_empty()) {
+            let digest = hash::hex_of(&trace.as_bytes()[start..end])[..16].to_owned();
+            items.push(explain::Item { dim, key, digest, shown });
+        }
+    }
     if let (Some(dir), Some(trace)) = (trace_dir, trace) {
         let _ = fs::write(Path::new(&dir).join(format!("{}{}-{}", inv.crate_name, inv.extra_filename, &key[..12])), trace);
     }
     (key, complete && uncacheable.is_none(), uncacheable)
+}
+
+/// The dimension, name and shown value (settings only) of an argument of
+/// rustc's in the key (see `explain.rs`).
+fn explain_flag(flag: &str, value: &str) -> (&'static str, String, String) {
+    let named = |dim, key: &str| (dim, key.to_owned(), String::new());
+    // A value that may be a path (a target's JSON file, `-C ar=`,
+    // `-C llvm-args=`) is a digest only.
+    let shown = |dim, key: &str, value: &str| (dim, key.to_owned(), if value.contains(['/', '\\']) { String::new() } else { value.to_owned() });
+    // A cfg's value may be a path too: then only its name names it.
+    let cfg = |dim, value: &str| named(dim, if value.contains(['/', '\\']) { value.split('=').next().unwrap_or("") } else { value });
+    match flag {
+        "input" => named("source path", "root source file"),
+        "--target" => shown("target", flag, value),
+        "--edition" => shown("edition", flag, value),
+        "--crate-type" => shown("crate type", flag, value),
+        "--test" => named("crate type", flag),
+        "--emit" => shown("emit", flag, value),
+        "--crate-name" => shown("crate name", flag, value),
+        // A feature or cfg is its own input: added or removed, never changed.
+        "--cfg" if value.starts_with("feature=") => cfg("features", value),
+        "--cfg" => cfg("cfg", value),
+        "--check-cfg" => named("check-cfg", flag),
+        "-C" | "--codegen" => {
+            let (name, setting) = value.split_once('=').unwrap_or((value, ""));
+            let key = format!("-C {}", name.replace('_', "-"));
+            match key.as_str() {
+                "-C metadata" | "-C extra-filename" => named("metadata", &key),
+                "-C opt-level" | "-C debuginfo" | "-C debug-assertions" | "-C overflow-checks" | "-C lto" | "-C codegen-units"
+                | "-C panic" | "-C strip" | "-C embed-bitcode" | "-C split-debuginfo" | "-C force-frame-pointers" | "-C rpath" => {
+                    shown("profile", &key, setting)
+                }
+                // Paths and arguments: their own business.
+                "-C link-arg" | "-C link-args" | "-C linker" | "-C profile-use" | "-C profile-generate" | "-C remark" => named("linker and files", &key),
+                _ if key.starts_with("-C link") => shown("linker and files", &key, setting),
+                _ => shown("codegen flags", &key, setting),
+            }
+        }
+        "-Z" => {
+            let (name, setting) = value.split_once('=').unwrap_or((value, ""));
+            let key = format!("-Z {}", name.replace('_', "-"));
+            shown("unstable flags", &key, setting)
+        }
+        "-l" => shown("native libraries", flag, value),
+        "-A" | "-W" | "-D" | "-F" | "--allow" | "--warn" | "--deny" | "--forbid" | "--force-warn" | "--cap-lints" => {
+            named("lints", &format!("{flag} {value}"))
+        }
+        "--error-format" | "--json" => shown("message format", flag, value),
+        "--remap-path-prefix" => named("path remapping", flag),
+        "--sysroot" => named("sysroot", flag),
+        "--env-set" => named("env", &format!("--env-set {}", value.split('=').next().unwrap_or(""))),
+        _ => named("other flags", flag),
+    }
+}
+
+/// The root source file of a unit as its key record names it: relative to
+/// its package, or as the key spells it (`$TARGET`, the workspace); any
+/// other absolute path is a digest.
+fn explain_source(path: &str, manifest_dir: &str, paths: &Paths) -> String {
+    let in_package = Path::new(path).strip_prefix(manifest_dir).ok().filter(|_| !manifest_dir.is_empty() && Path::new(path).is_absolute());
+    if let Some(rest) = in_package.and_then(Path::to_str) {
+        return rest.replace('\\', "/");
+    }
+    let spelled = paths.norm_workspace(path);
+    if !Path::new(spelled.as_ref()).is_absolute() || spelled.starts_with(WORKSPACE) {
+        return spelled.into_owned();
+    }
+    format!("external:{}", &hash::hex_of(path.as_bytes())[..16])
+}
+
+/// [`explain_flag`] for what Forge adds to rustc's arguments.
+fn explain_extra(arg: &str) -> (&'static str, String, String) {
+    if let Some(mapping) = arg.strip_prefix("--remap-path-prefix=") {
+        // `OUT_DIR`'s path holds cargo's hash of the unit: it follows from
+        // the other inputs.
+        if mapping.contains("=/forge-out-dir/") {
+            return ("metadata", "OUT_DIR's path".into(), String::new());
+        }
+        return ("path remapping", "--remap-path-prefix (Forge)".into(), String::new());
+    }
+    if arg.starts_with("forge:") {
+        return ("Forge settings", arg.to_owned(), String::new());
+    }
+    if arg.starts_with("clippy:") {
+        return ("clippy", "clippy-driver and its configuration".into(), String::new());
+    }
+    let (key, setting) = arg.split_once('=').unwrap_or((arg, ""));
+    if setting.contains(['/', '\\']) || key.contains("link-arg") {
+        ("Forge settings", key.to_owned(), String::new())
+    } else {
+        ("Forge settings", key.to_owned(), setting.to_owned())
+    }
+}
+
+/// [`explain_flag`] for an environment variable: its value is never shown,
+/// but for Cargo's and Forge's settings.
+fn explain_env(name: &str, value: &str) -> (&'static str, String, String) {
+    let (dim, shown) = match name {
+        "OUT_DIR" => ("build script output", false),
+        "CARGO_MANIFEST_DIR" | "CARGO_MANIFEST_PATH" => ("package directory", false),
+        "CARGO_PKG_VERSION" | "CARGO_PKG_NAME" | "CARGO_PRIMARY_PACKAGE" | "RUSTC_BOOTSTRAP" => ("env", true),
+        _ if name.starts_with("CARGO_PKG_") => ("package metadata", false),
+        _ if name.starts_with("CARGO_FEATURE_") => ("features", false),
+        _ if name.starts_with("CARGO_CFG_") => ("target cfg", false),
+        _ if name.starts_with("FORGE_") => ("Forge settings", !value.contains(['/', '\\'])),
+        _ => ("env", false),
+    };
+    (dim, name.to_owned(), if shown { value.to_owned() } else { String::new() })
 }
 
 /// `f` applied to each of `items` on up to `workers` threads (none of its
@@ -2648,7 +3309,13 @@ const CARGO_LINTS: &str = "clippy::cargo lints read the whole workspace";
 
 fn command(compiler: &[String], args: &[String], extra: &[String], sdkroot: Option<&str>, bootstrap: bool) -> Command {
     let mut cmd = Command::new(&compiler[0]);
-    cmd.args(&compiler[1..]).args(args).args(extra);
+    cmd.args(&compiler[1..]);
+    // After `--` rustc reads only file names: what we add goes before it.
+    if let Some(end) = args.iter().position(|arg| arg == "--") {
+        cmd.args(&args[..end]).args(extra).args(&args[end..]);
+    } else {
+        cmd.args(args).args(extra);
+    }
     if bootstrap {
         debug_assert!(extra.iter().any(|a| a.starts_with("-Zcodegen-backend=")));
         cmd.env("RUSTC_BOOTSTRAP", "1");
@@ -2656,10 +3323,17 @@ fn command(compiler: &[String], args: &[String], extra: &[String], sdkroot: Opti
     if let Some(sdk) = sdkroot {
         cmd.env("SDKROOT", sdk);
     }
+    // The plugin's LLVM switch is for a retry only (`run_rustc` sets it):
+    // with it, LLVM's code would be stored under the keys of Forge's.
+    cmd.env_remove(LLVM_CODEGEN_ENV);
     // `forge timings`: the plugin tags its lines with this wrapper's id.
     if crate::timings::enabled() {
         cmd.env(crate::timings::ID_ENV, crate::timings::invocation_id());
     }
+    // Never leak FORGE_STORE_S3_* settings or credentials to rustc, proc-macros,
+    // or the codegen plugin; the wrapper keeps them in its own process env.
+    // AWS_* variables are preserved so option_env!("AWS_*") matches cargo.
+    crate::s3::strip_child_env(&mut cmd);
     if std::env::var_os("__FORGE_CLAMP").is_some() { crate::power::clamped(&cmd) } else { cmd }
 }
 
@@ -2798,6 +3472,28 @@ fn linker_args<'a>(args: impl Iterator<Item = (&'a str, &'a str)> + 'a) -> impl 
     })
 }
 
+/// The link argument (`-C link-arg(s)`, `-Z pre-link-arg(s)`) that asks
+/// `wasm-ld` for a position-independent output, if any: `-shared`, `-pie`
+/// or `--experimental-pic`, with one dash or two, alone or in a `-Wl,` list
+/// for a compiler driver. Every object of such a link must be
+/// position-independent (`GOT.mem` / `GOT.func` imports,
+/// `R_WASM_MEMORY_ADDR_REL_SLEB`), and Forge's wasm32 objects use the static
+/// relocation model.
+///
+/// The relocation model alone does not ask for one: `wasm32-wasip2` is
+/// `relocation-model=pic` by default and its link is static, so its
+/// position-independent standard library links with Forge's objects. Only
+/// arguments on the unit's own command line are seen: the ones of
+/// `RUSTFLAGS` or a cargo config reach every crate, a build script's
+/// `cargo::rustc-link-arg` only the unit that links.
+fn wasm_pic_link_arg<'a>(args: impl Iterator<Item = (&'a str, &'a str)> + 'a) -> Option<&'a str> {
+    let pic = |arg: &str| matches!(arg.strip_prefix("--").or_else(|| arg.strip_prefix('-')), Some("shared" | "pie" | "experimental-pic"));
+    linker_args(args).find(|arg| match arg.strip_prefix("-Wl,") {
+        Some(list) => list.split(',').any(pic),
+        None => pic(arg),
+    })
+}
+
 /// Did the user explicitly select or disable the linker on a Linux GNU link?
 fn has_explicit_linux_gnu_linker(args: &[(&str, &str)]) -> bool {
     if has_explicit_linker(args.iter().copied()) {
@@ -2918,29 +3614,90 @@ fn rustdoc_linker_flags<'a>(host: &str, args: impl Iterator<Item = &'a str>) -> 
     }
 }
 
+/// Rustdoc's arguments as it reads them: each `@path` is replaced by the
+/// lines of that file, which are not expanded again. Cargo passes a doc
+/// test's arguments that way when they would make the command line too long
+/// (32 KiB on Windows). None without an argfile, or with one Forge cannot
+/// read: rustdoc then says why.
+fn expand_rustdoc_argfiles(args: &[OsString]) -> Option<Vec<OsString>> {
+    if !args.iter().any(|arg| arg.as_encoded_bytes().starts_with(b"@")) {
+        return None;
+    }
+    let mut expanded = Vec::with_capacity(args.len());
+    for arg in args {
+        match arg.to_str().and_then(|arg| arg.strip_prefix('@')) {
+            Some(path) => expanded.extend(fs::read_to_string(path).ok()?.lines().map(OsString::from)),
+            None => expanded.push(arg.clone()),
+        }
+    }
+    Some(expanded)
+}
+
+/// Writes rustdoc's arguments to a new argfile, one a line, and returns the
+/// `@path` argument that names it. The file goes with the directory.
+fn write_rustdoc_argfile(args: &[OsString]) -> io::Result<(crate::private_tmp::PrivateDir, OsString)> {
+    let mut text = String::new();
+    for arg in args {
+        // Rustdoc reads lines, without their final `\r`.
+        let Some(line) = arg.to_str().filter(|line| !line.contains('\n') && !line.ends_with('\r')) else {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("argument `{}` is not one line", arg.to_string_lossy())));
+        };
+        text.push_str(line);
+        text.push('\n');
+    }
+    let dir = crate::private_tmp::PrivateDir::new("rustdoc-args")?;
+    dir.create_file("args")?.write_all(text.as_bytes())?;
+    let mut arg = OsString::from("@");
+    arg.push(dir.path().join("args"));
+    Ok((dir, arg))
+}
+
 pub fn run_rustdoc(rustdoc: &OsStr, mut args: Vec<OsString>) -> i32 {
     let host = std::env::var("__FORGE_HOST").unwrap_or_else(|_| HOST_TARGET.to_owned());
     let bootstrap_disabled = rustc_bootstrap_disabled();
+    // With an argfile, the options Forge reads and the backend flag it may
+    // drop are in it.
+    let mut expanded = expand_rustdoc_argfiles(&args);
+    let read = expanded.as_mut().unwrap_or(&mut args);
+    let count = read.len();
     if let Some(flag) = std::env::var_os("__FORGE_RUSTDOC_BACKEND_FLAG") {
         if bootstrap_disabled {
-            args.retain(|arg| arg != &flag);
+            read.retain(|arg| arg != &flag);
         } else {
-            crate::front::gate_doctest_backend(&mut args, &flag, &host);
+            crate::front::gate_doctest_backend(read, &flag, &host);
         }
     }
-    let extra = rustdoc_linker_flags(&host, args.iter().map(|arg| arg.to_str().unwrap_or_default()));
+    // Forge only drops arguments.
+    let edited = read.len() != count;
+    let extra = rustdoc_linker_flags(&host, read.iter().map(|arg| arg.to_str().unwrap_or_default()));
     let needs_bootstrap = !bootstrap_disabled
         && std::env::var_os("__FORGE_RUSTC_BOOTSTRAP").is_some()
-        && args.iter().any(|a| a.to_str().is_some_and(|s| s.starts_with("-Zcodegen-backend=")));
+        && read.iter().any(|a| a.to_str().is_some_and(|s| s.starts_with("-Zcodegen-backend=")));
+    // The command line stays short: Cargo's argfile goes on as it is, after
+    // the flags Forge adds, and edited arguments go in a file of their own.
+    let argfile = match expanded {
+        Some(expanded) if edited => match write_rustdoc_argfile(&expanded) {
+            Ok(argfile) => Some(argfile),
+            Err(e) => {
+                eprintln!("forge: cannot write rustdoc's arguments to a file: {e}");
+                return 1;
+            }
+        },
+        _ => None,
+    };
     let mut cmd = Command::new(rustdoc);
-    cmd.args(extra)
-        .args(args)
-        .env_remove("__FORGE_RUSTDOC")
+    cmd.args(extra);
+    match &argfile {
+        Some((_, arg)) => cmd.arg(arg),
+        None => cmd.args(args),
+    };
+    cmd.env_remove("__FORGE_RUSTDOC")
         .env_remove("__FORGE_RUSTDOC_BACKEND_FLAG")
         .env_remove("__FORGE_RUSTC_BOOTSTRAP");
     if needs_bootstrap {
         cmd.env("RUSTC_BOOTSTRAP", "1");
     }
+    crate::s3::strip_child_env(&mut cmd);
     match cmd.status() {
         Ok(status) => status.code().unwrap_or(1),
         Err(e) => {
@@ -3053,12 +3810,92 @@ struct Exit {
     signal: Option<i32>,
 }
 
-/// Runs rustc, passing its output through as it comes; `on_line` sees each
+/// What [`run_rustc`] does with rustc's stderr besides passing it to cargo
+/// as it comes.
+#[derive(Default)]
+struct Forward<'a> {
+    /// The unit is compiled again with LLVM if the backend fails on it
+    /// ([`retry_with_llvm`]): from the first line that says rustc failed
+    /// ([`starts_failure`]) on, nothing goes to cargo until the wrapper
+    /// knows whether it retries. A unit that compiles holds nothing back.
+    hold_failure: bool,
+    /// A retry's: the lines of the first attempt cargo already has (the
+    /// metadata's notification, which cargo must not get twice, and the
+    /// warnings), counted, and not passed on again.
+    seen: HashMap<&'a [u8], usize>,
+    /// A retry's: the directory it writes the metadata and the dep-info to
+    /// ([`retry_with_llvm`]). Their notifications are not passed on.
+    hidden: Option<&'a Path>,
+    /// Set by `run_rustc`: what it held back.
+    held: Option<Held>,
+    /// A retry's: LLVM generates the code ([`LLVM_CODEGEN_ENV`]).
+    llvm_codegen: bool,
+}
+
+/// What [`run_rustc`] held back of the stderr it returns: from `from` on,
+/// but the metadata's notifications (`passed`), which went to cargo as
+/// they came, for it to start the crates that depend on this one.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct Held {
+    from: usize,
+    passed: Vec<std::ops::Range<usize>>,
+}
+
+impl Held {
+    /// The lines of `stderr` cargo got.
+    fn told<'s>(&self, stderr: &'s [u8]) -> impl Iterator<Item = &'s [u8]> {
+        let before = stderr.get(..self.from).unwrap_or(stderr);
+        before.split_inclusive(|&b| b == b'\n').chain(self.passed.iter().filter_map(|r| stderr.get(r.clone())))
+    }
+
+    /// What cargo did not get of `stderr`, in order.
+    fn kept(&self, stderr: &[u8]) -> Vec<u8> {
+        let mut kept = Vec::new();
+        let mut at = self.from.min(stderr.len());
+        for r in &self.passed {
+            kept.extend_from_slice(stderr.get(at..r.start).unwrap_or_default());
+            at = r.end.max(at);
+        }
+        kept.extend_from_slice(stderr.get(at..).unwrap_or_default());
+        kept
+    }
+}
+
+/// Is this line of rustc's stderr the notification of the crate's metadata?
+fn announces_metadata(line: &[u8]) -> bool {
+    line.starts_with(b"{\"$message_type\":\"artifact\"") && contains(line, b"\"emit\":\"metadata\"")
+}
+
+/// Does this line of rustc's stderr start its failure: a JSON error (the
+/// first `"level"` of a diagnostic is its own, its children's come after
+/// it), an error in rustc's human-readable format, or a panic?
+fn starts_failure(line: &[u8]) -> bool {
+    if line.starts_with(b"{") {
+        if !line.starts_with(b"{\"$message_type\":\"diagnostic\"") {
+            return false;
+        }
+        const LEVEL: &[u8] = b"\"level\":\"";
+        return memchr::memmem::find(line, LEVEL).is_some_and(|at| line[at + LEVEL.len()..].starts_with(b"error"));
+    }
+    // `thread 'rustc' panicked at`, or with the thread's id after its name.
+    line.starts_with(b"error") || (line.starts_with(b"thread '") && contains(line, b" panicked at "))
+}
+
+/// Writes the lines [`run_rustc`] held back of `stderr` to cargo, after all.
+fn release_held(stderr: &[u8], held: Option<&Held>) {
+    if let Some(kept) = held.map(|held| held.kept(stderr)).filter(|kept| !kept.is_empty()) {
+        let mut err = io::stderr();
+        let _ = err.write_all(&kept);
+        let _ = err.flush();
+    }
+}
+
 /// Runs `compiler`, forwarding its stdout and stderr and calling `before_line`
 /// before forwarding a stderr line to cargo and `after_line` after forwarding
 /// it (so non-blocking post-processing like leak scanning does not stall
 /// cargo's pipelined compilation of dependent crates). The directories of
 /// `paths` that are remapped in the outputs are real in the messages.
+/// `forward` says which lines wait or are not passed on at all.
 #[allow(clippy::too_many_arguments)]
 fn run_rustc<T>(
     compiler: &[String],
@@ -3069,11 +3906,16 @@ fn run_rustc<T>(
     paths: Option<&Paths>,
     job: Option<crate::scheduler::JobProfile>,
     rel_out_dir: Option<(&str, &str)>,
+    forward: &mut Forward<'_>,
     mut before_line: impl FnMut(&[u8]) -> T,
     mut after_line: impl FnMut(T),
 ) -> io::Result<(Exit, Vec<u8>, Vec<u8>)> {
     let mut lease = crate::scheduler::Lease::acquire_for(job);
-    let mut child = lease.spawn(command(compiler, args, extra, sdkroot, bootstrap).stdout(Stdio::piped()).stderr(Stdio::piped()))?;
+    let mut cmd = command(compiler, args, extra, sdkroot, bootstrap);
+    if forward.llvm_codegen {
+        cmd.env(LLVM_CODEGEN_ENV, "1");
+    }
+    let mut child = lease.spawn(cmd.stdout(Stdio::piped()).stderr(Stdio::piped()))?;
     let mut child_out = child.stdout.take().unwrap();
     let out_thread = std::thread::spawn(move || {
         let mut all = Vec::new();
@@ -3090,6 +3932,9 @@ fn run_rustc<T>(
     let mut stderr_all = Vec::new();
     let mut reader = BufReader::new(child.stderr.take().unwrap());
     let mut line = Vec::new();
+    // Where the empty lines that wait for the next one start.
+    let mut blank_from: Option<usize> = None;
+    forward.held = None;
     loop {
         line.clear();
         match reader.read_until(b'\n', &mut line) {
@@ -3108,12 +3953,60 @@ fn run_rustc<T>(
         {
             line = text.into_bytes();
         }
-        let deferred = before_line(&line);
-        let mut err = io::stderr();
-        let _ = err.write_all(&line);
-        let _ = err.flush();
-        after_line(deferred);
+        if forward.hold_failure && forward.held.is_none() {
+            if starts_failure(&line) {
+                forward.held = Some(Held { from: blank_from.take().unwrap_or(stderr_all.len()), passed: Vec::new() });
+            } else if line.iter().all(u8::is_ascii_whitespace) {
+                // rustc writes an empty line before a panic: it waits for
+                // the next one.
+                blank_from.get_or_insert(stderr_all.len());
+                stderr_all.extend_from_slice(&line);
+                continue;
+            } else if let Some(at) = blank_from.take() {
+                let _ = io::stderr().write_all(&stderr_all[at..]);
+            }
+        }
+        // (Empty but in a retry.)
+        let mut seen = false;
+        if !forward.seen.is_empty()
+            && let Some(n) = forward.seen.get_mut(line.as_slice())
+        {
+            seen = true;
+            *n -= 1;
+            if *n == 0 {
+                forward.seen.remove(line.as_slice());
+            }
+        }
+        // A retry's metadata and dep-info, which cargo does not use.
+        if let Some(dir) = forward.hidden
+            && line.starts_with(b"{\"$message_type\":\"artifact\"")
+            && std::str::from_utf8(&line).ok().and_then(reported_artifact).is_some_and(|path| path.starts_with(dir))
+        {
+            seen = true;
+        }
+        let pass = !seen
+            && match forward.held.as_mut() {
+                None => true,
+                // Held back or not, the metadata goes on right away: cargo
+                // starts the dependents with it (a proc-macro may print
+                // `error` and compile all the same).
+                Some(held) if announces_metadata(&line) => {
+                    held.passed.push(stderr_all.len()..stderr_all.len() + line.len());
+                    true
+                }
+                Some(_) => false,
+            };
+        if pass {
+            let deferred = before_line(&line);
+            let mut err = io::stderr();
+            let _ = err.write_all(&line);
+            let _ = err.flush();
+            after_line(deferred);
+        }
         stderr_all.extend_from_slice(&line);
+    }
+    if let Some(at) = blank_from {
+        let _ = io::stderr().write_all(&stderr_all[at..]);
     }
     let status = lease.wait_and_record(child)?;
     #[cfg(unix)]
@@ -3151,6 +4044,13 @@ fn panic_message(stderr: &str) -> Option<String> {
     Some(format!("{} {msg}", at.trim()).trim_end().to_string())
 }
 
+/// The store of `ctx`'s LLVM-only markers, and of the notes kept next to
+/// them. They are written as the store writes its own files: private, in
+/// private directories, and never through a symbolic link.
+fn marker_store(ctx: &Ctx) -> store::Store {
+    store::Store::new(&ctx.store_root)
+}
+
 /// The reason recorded in an LLVM-only marker (`<crate>: <reason>`).
 fn marker_reason(marker: &Path) -> String {
     let text = fs::read_to_string(marker).unwrap_or_default();
@@ -3165,8 +4065,7 @@ fn marker_reason(marker: &Path) -> String {
 /// happen here, behind cargo's back.
 fn note_backend_failure(ctx: &Ctx, inv: &Invocation, marker: &Path, code: Option<i32>, stderr: &[u8]) {
     let Some(reason) = backend_failure_reason(code, stderr) else { return };
-    let _ = fs::create_dir_all(marker.parent().unwrap());
-    if fs::write(marker, format!("{}: {reason}\n", inv.crate_name)).is_ok() {
+    if marker_store(ctx).write_file(marker, format!("{}: {reason}\n", inv.crate_name).as_bytes()).is_ok() {
         session_log(ctx, "fallback", inv, 0, 0, &reason);
         // LLVM will link this unit: the build the front-end runs next
         // compiles the libraries whole (see `run_invocation`).
@@ -3222,6 +4121,22 @@ struct HostRecord {
     externs: Vec<PathBuf>,
 }
 
+/// The identity a [`HostRecord`] keeps of its artifact: on Unix the stamp
+/// `--extern` artifacts have ([`extern_stamp`]: device, inode, length,
+/// times, and the ctime a rewrite cannot put back), elsewhere
+/// [`portable_artifact_stamp`]. One field of the record's tab-separated
+/// head: no tab or newline in it.
+fn artifact_stamp(md: &fs::Metadata) -> String {
+    extern_stamp(md).unwrap_or_else(|| portable_artifact_stamp(md))
+}
+
+/// [`artifact_stamp`] where there is no [`extern_stamp`] (Windows): the
+/// length and modification time of [`stamp`], joined by `:` instead of its
+/// tab.
+fn portable_artifact_stamp(md: &fs::Metadata) -> String {
+    stamp(md).replace('\t', ":")
+}
+
 impl HostRecord {
     fn of(inv: &Invocation, marker: &Path) -> HostRecord {
         HostRecord {
@@ -3238,20 +4153,37 @@ impl HostRecord {
         dir.join(".forge-host").join(lib)
     }
 
-    /// What Forge wrote: the dylib rustc loads, or the library the
-    /// proc-macro links. Host code is compiled for this machine, and the
-    /// option is only for macOS hosts.
+    /// What Forge wrote: the shared library rustc loads (`.dylib` on
+    /// macOS, `.so` on Linux), or the library the proc-macro links. Host
+    /// code is compiled for this machine.
     fn artifact(&self) -> PathBuf {
-        self.dir.join(format!("{}.{}", self.lib, if self.proc_macro { "dylib" } else { "rlib" }))
+        self.dir.join(format!("{}.{}", self.lib, if self.proc_macro { std::env::consts::DLL_EXTENSION } else { "rlib" }))
     }
 
-    fn read(dir: &Path, lib: &str) -> Option<HostRecord> {
-        let text = fs::read_to_string(Self::file(dir, lib)).ok()?;
+    /// The record's text: a head of tab-separated fields (the format's
+    /// version, the kind of unit, the crate's name, the marker, and
+    /// `stamp`, the artifact's [`artifact_stamp`]), then the externs, one a
+    /// line.
+    fn text(&self, stamp: &str) -> String {
+        debug_assert!(!stamp.contains(['\t', '\n']), "{stamp:?} would split the record's head");
+        let kind = if self.proc_macro { "proc-macro" } else { "lib" };
+        let mut text = format!("2\t{kind}\t{}\t{}\t{stamp}\n", self.crate_name, self.marker);
+        for e in &self.externs {
+            text += &format!("{}\n", e.display());
+        }
+        text
+    }
+
+    /// The record of `lib` in `dir` that `text` holds, and the stamp of the
+    /// artifact it was written for. `None` for a record of another format:
+    /// version 1 kept only the length and modification time, which a build
+    /// that replaces the artifact can put back.
+    fn parse<'t>(dir: &Path, lib: &str, text: &'t str) -> Option<(HostRecord, &'t str)> {
         let mut lines = text.lines();
         let head: Vec<&str> = lines.next()?.split('\t').collect();
-        let [version, kind, crate_name, marker, len, mtime] = head[..] else { return None };
+        let [version, kind, crate_name, marker, stamp] = head[..] else { return None };
         // The marker is a file of this store, whatever the record says.
-        if version != "1" || marker.len() != 64 || !marker.bytes().all(|b| b.is_ascii_hexdigit()) {
+        if version != "2" || marker.len() != 64 || !marker.bytes().all(|b| b.is_ascii_hexdigit()) {
             return None;
         }
         let record = HostRecord {
@@ -3262,8 +4194,14 @@ impl HostRecord {
             marker: marker.to_string(),
             externs: lines.map(PathBuf::from).collect(),
         };
+        Some((record, stamp))
+    }
+
+    fn read(dir: &Path, lib: &str) -> Option<HostRecord> {
+        let text = fs::read_to_string(Self::file(dir, lib)).ok()?;
+        let (record, stamp) = Self::parse(dir, lib, &text)?;
         let md = fs::metadata(record.artifact()).ok()?;
-        (stamp(&md) == format!("{len}\t{mtime}")).then_some(record)
+        (artifact_stamp(&md) == stamp).then_some(record)
     }
 
     /// The record of the unit that made `artifact` (an `.rlib`, an
@@ -3275,12 +4213,7 @@ impl HostRecord {
 
     fn write(&self) {
         let Ok(md) = fs::metadata(self.artifact()) else { return };
-        let path = Self::file(&self.dir, &self.lib);
-        let mut text = format!("1\t{}\t{}\t{}\t{}\n", if self.proc_macro { "proc-macro" } else { "lib" }, self.crate_name, self.marker, stamp(&md));
-        for e in &self.externs {
-            text += &format!("{}\n", e.display());
-        }
-        let _ = write_artifact_record(&path, &text);
+        let _ = write_artifact_record(&Self::file(&self.dir, &self.lib), &self.text(&artifact_stamp(&md)));
     }
 }
 
@@ -3335,9 +4268,7 @@ fn host_log(store_root: &Path, rustc_id: &str, backend_id: &str) -> PathBuf {
 }
 
 fn host_log_append(ctx: &Ctx, lines: &str) {
-    if let Ok(mut f) = fs::File::options().create(true).append(true).open(host_log(&ctx.store_root, &ctx.rustc_id, &ctx.backend_id)) {
-        let _ = f.write_all(lines.as_bytes());
-    }
+    let _ = marker_store(ctx).append_private(&host_log(&ctx.store_root, &ctx.rustc_id, &ctx.backend_id), lines.as_bytes());
 }
 
 /// The value of `__FORGE_HOST_MACROS` for a build: it changes when host
@@ -3375,12 +4306,14 @@ struct Demotion {
 /// Gives the proc-macros `macros`, and every host library Forge compiled
 /// for them, back to LLVM.
 fn demote_host_macros(ctx: &Ctx, macros: &[HostRecord], reason: &str) -> Demotion {
+    let markers = marker_store(ctx);
     let dir = ctx.store_root.join(store::STORE_VERSION).join("llvm-only");
-    let _ = fs::create_dir_all(&dir);
     let mut done = Demotion::default();
     let mut mark = |r: &HostRecord, reason: &str| {
         let marker = dir.join(&r.marker);
-        let new = !marker.exists() && fs::write(&marker, format!("{}: {reason}\n", r.crate_name)).is_ok();
+        // A marker is a regular file: whatever else is there is replaced.
+        let new = !fs::symlink_metadata(&marker).is_ok_and(|md| md.is_file())
+            && markers.write_file(&marker, format!("{}: {reason}\n", r.crate_name).as_bytes()).is_ok();
         if new {
             done.markers.push(r.marker.clone());
         }
@@ -3436,10 +4369,14 @@ fn unloadable_crates(stderr: &str) -> Vec<(String, String)> {
     found
 }
 
-/// The signals of a process that crashed (macOS numbers: the option is for
-/// macOS hosts): SIGILL, SIGTRAP, SIGABRT, SIGFPE, SIGKILL (what the kernel
-/// does to a process that runs code its signature does not cover), SIGBUS,
-/// SIGSEGV, SIGSYS. Not the signals somebody sends to stop a build.
+/// The signals of a process that crashed, with this host's numbers (SIGBUS
+/// and SIGSYS are 10 and 12 on macOS, 7 and 31 on Linux): SIGILL, SIGTRAP,
+/// SIGABRT, SIGFPE, SIGKILL (what the macOS kernel does to a process that
+/// runs code its signature does not cover), SIGBUS, SIGSEGV, SIGSYS. Not
+/// the signals somebody sends to stop a build.
+#[cfg(unix)]
+const CRASH_SIGNALS: [i32; 8] = [libc::SIGILL, libc::SIGTRAP, libc::SIGABRT, libc::SIGFPE, libc::SIGKILL, libc::SIGBUS, libc::SIGSEGV, libc::SIGSYS];
+#[cfg(not(unix))]
 const CRASH_SIGNALS: [i32; 8] = [4, 5, 6, 8, 9, 10, 11, 12];
 
 /// Did rustc die, or lose its mind, while it could still be running a
@@ -3562,7 +4499,7 @@ fn note_host_failure(ctx: &Ctx, inv: &Invocation, own_marker: Option<&Path>, exi
             }
             host_log_append(ctx, &log);
             let _ = fs::remove_file(&pending);
-            let _ = fs::write(&cleared, "");
+            let _ = marker_store(ctx).write_file(&cleared, b"");
             session_log(ctx, "hostclear", inv, 0, 0, "");
         }
         return false;
@@ -3576,7 +4513,7 @@ fn note_host_failure(ctx: &Ctx, inv: &Invocation, own_marker: Option<&Path>, exi
         // The failure, then the markers it wrote; a later one adds its own.
         let mut text = fs::read_to_string(&pending).ok().filter(|t| t.contains('\n')).unwrap_or_else(|| format!("{kind}\n"));
         text += &(done.markers.join("\n") + "\n");
-        let _ = fs::write(&pending, text);
+        let _ = marker_store(ctx).write_file(&pending, text.as_bytes());
     }
     for name in &done.macros {
         session_line(ctx, "fallback", name, 0, 0, &reason);
@@ -3610,6 +4547,261 @@ fn note_failure(ctx: &Ctx, inv: &Invocation, marker: Option<&Path>, exit: Exit, 
     } else {
         note_backend_failure(ctx, inv, marker, exit.code, stderr);
     }
+}
+
+/// The plugin's switch: with it, LLVM generates the code of the crate the
+/// plugin was loaded for (see `rustc_codegen_forge`'s `ForgeCodegenBackend`).
+pub(crate) const LLVM_CODEGEN_ENV: &str = "__FORGE_LLVM_CODEGEN";
+
+/// The session log's kind for a unit the backend failed on and LLVM then
+/// compiled within the same call of the wrapper ([`retry_with_llvm`]): the
+/// front-end says so, and does not run cargo again for it.
+pub(crate) const LLVM_RETRY: &str = "llvm-retry";
+
+/// If the backend fails on a unit it compiles, LLVM compiles it within
+/// the same call ([`retry_with_llvm`]) rather than the front-end running
+/// cargo again. Not with `--no-llvm-fallback`, nor for the host code that
+/// Forge compiles with the option on (its record must say who compiled
+/// it, and its failures the front-end sorts out over two builds); target
+/// code that may have failed because of a proc-macro of Forge's is left to
+/// those two builds too ([`host_may_be_to_blame`]).
+fn retries_inline(ctx: &Ctx, inv: &Invocation, uses_forge: bool) -> bool {
+    uses_forge && !refuses_llvm(ctx, inv) && !(ctx.host_macros && inv.host_code(ctx))
+}
+
+/// rustc failed on a unit in a way a proc-macro of Forge's may have caused
+/// ([`note_host_failure`]): it could not load one, or crashed before macro
+/// expansion was over with one to load. LLVM generating the unit's code
+/// would load the same proc-macros, so no inline retry for that: the
+/// proc-macros go back to LLVM first.
+fn host_may_be_to_blame(ctx: &Ctx, inv: &Invocation, exit: Exit, stderr: &[u8], started: SystemTime) -> bool {
+    if !ctx.host_macros {
+        return false;
+    }
+    let text = String::from_utf8_lossy(stderr);
+    (crashed_expanding(inv, exit, &text, started) || !unloadable_crates(&text).is_empty()) && !host_macros_in_reach(inv).is_empty()
+}
+
+/// A rustc command, as [`run_rustc`] ran it, to run again.
+struct Rerun<'a> {
+    compiler: &'a [String],
+    args: &'a [String],
+    extra: &'a [String],
+    sdkroot: Option<&'a str>,
+    bootstrap: bool,
+    paths: Option<&'a Paths>,
+    job: Option<crate::scheduler::JobProfile>,
+    rel_out_dir: Option<(&'a str, &'a str)>,
+}
+
+/// rustc failed on a unit (`stderr`; [`run_rustc`] held back what `held`
+/// says). With `retry`, a unit the backend is to blame for is
+/// recorded as LLVM's, as before, and compiled again with LLVM right away
+/// ([`retry_with_llvm`]). Otherwise, or when that does not work either,
+/// the failure is noted as before ([`note_failure`]: the front-end runs
+/// cargo again for a backend failure) and cargo gets what was held back.
+/// Returns whether the retry compiled the unit. Nothing here runs for a
+/// unit that compiles.
+#[allow(clippy::too_many_arguments)]
+fn after_failure(
+    ctx: &Ctx,
+    inv: &Invocation,
+    marker: Option<&Path>,
+    exit: Exit,
+    stderr: &[u8],
+    held: Option<&Held>,
+    started: SystemTime,
+    retry: Option<&Rerun<'_>>,
+) -> bool {
+    let mut shown = false;
+    if let (Some(rerun), Some(marker)) = (retry, marker)
+        // LLVM cannot link a unit whose libraries left their native code
+        // to the link: the front-end runs cargo again with whole libraries.
+        && !inv.llvm_link_needs_whole_libraries(true)
+        && !host_may_be_to_blame(ctx, inv, exit, stderr, started)
+        && let Some(reason) = backend_failure_reason(exit.code, stderr)
+    {
+        // Before the retry, as without it: the next builds, and the other
+        // units of this one, give the unit to LLVM without trying Forge.
+        let _ = marker_store(ctx).write_file(marker, format!("{}: {reason}\n", inv.crate_name).as_bytes());
+        let all_told = Held { from: stderr.len(), passed: Vec::new() };
+        let held_back = held.unwrap_or(&all_told);
+        match retry_with_llvm(inv, rerun, stderr, held_back) {
+            Retry::Compiled => {
+                // The panic's report is moot, and was not shown: the
+                // warning has its message.
+                if let Some(report) = ice_report(&held_back.kept(stderr)) {
+                    let _ = fs::remove_file(report);
+                }
+                session_log(ctx, LLVM_RETRY, inv, 0, 0, &reason);
+                return true;
+            }
+            Retry::Failed => shown = true,
+            Retry::NotRun => {}
+        }
+    }
+    if !shown {
+        release_held(stderr, held);
+    }
+    note_failure(ctx, inv, marker, exit, stderr, started);
+    false
+}
+
+/// How [`retry_with_llvm`] went.
+#[derive(Debug, PartialEq, Eq)]
+enum Retry {
+    Compiled,
+    /// rustc failed again, and said why.
+    Failed,
+    /// Not run, or not to be used: the first attempt's failure stands.
+    NotRun,
+}
+
+/// The backend failed on a unit; `first` is what rustc printed, and cargo
+/// got what `held` does not keep of it. Runs the same rustc command again,
+/// with LLVM generating the code ([`LLVM_CODEGEN_ENV`]), so that cargo
+/// sees one slower unit instead of a failed build the front-end runs it
+/// again for.
+///
+/// The command is the same, `-Zcodegen-backend` included: the option is
+/// part of the crate's hash (its SVH), and cargo may have started the
+/// crates that depend on this one when the first attempt announced its
+/// metadata (pipelining); they are compiled against that hash. The plugin
+/// still answers what decides the crate rustc compiles, so the retry
+/// writes the same metadata. That is checked: a retry that writes other
+/// metadata is not used (the front-end then runs cargo again, as without
+/// the retry). What cargo already has of the first attempt (that
+/// notification, the warnings) is not passed on again, and what the
+/// failed attempt left is removed first.
+///
+/// The metadata cargo was told about stays as it is: those dependents may
+/// be reading it (on Windows, a file another process has mapped cannot be
+/// replaced), and one newer than they are would have cargo compile them
+/// again in the next build. The retry writes its metadata, and its
+/// dep-info, to a directory of its own (a second `--emit` gives the paths;
+/// they are not part of the crate's hash), which is removed once the
+/// metadata is compared.
+fn retry_with_llvm(inv: &Invocation, rerun: &Rerun<'_>, first: &[u8], held: &Held) -> Retry {
+    let told: Vec<&[u8]> = held.told(first).collect();
+    let announced = told.iter().rev().find(|line| announces_metadata(line)).and_then(|line| std::str::from_utf8(line).ok().and_then(reported_artifact));
+    let mut extra = rerun.extra.to_vec();
+    let own = match &announced {
+        Some(metadata) => {
+            let Ok(dir) = crate::private_tmp::PrivateDir::new("llvm-retry") else { return Retry::NotRun };
+            let path = dir.path().join(metadata.file_name().unwrap_or(OsStr::new("lib.rmeta")));
+            let mut emit = format!("--emit=metadata={}", path.display());
+            if inv.emit.contains(&"dep-info") {
+                emit.push_str(&format!(",dep-info={}", dir.path().join(format!("{}.d", inv.output_stem())).display()));
+            }
+            // rustc splits `--emit` at commas, and needs the path as it is.
+            if dir.path().to_str().is_none_or(|d| d.contains(',')) {
+                return Retry::NotRun;
+            }
+            extra.push(emit);
+            Some((dir, path, metadata))
+        }
+        None => None,
+    };
+    let mut forward = Forward { llvm_codegen: true, hidden: own.as_ref().map(|(dir, ..)| dir.path()), ..Forward::default() };
+    for line in told {
+        *forward.seen.entry(line).or_default() += 1;
+    }
+    remove_partial_outputs(inv);
+    // The unit's incremental directory holds what Forge compiled in earlier
+    // builds, which the same options would have rustc reuse: a new one, in
+    // cargo's incremental directory (the same file system), as Forge's own
+    // fresh ones are. (Its path is not part of the crate's hash.)
+    let incremental = match incremental_dir(rerun.extra).or_else(|| incremental_dir(rerun.args)) {
+        Some(dir) => {
+            let forge_s = dir.file_name().is_some_and(|name| name.to_string_lossy().starts_with(FRESH_INCREMENTAL_PREFIX));
+            let cargo_s = if forge_s { dir.parent().map_or(dir.clone(), Path::to_path_buf) } else { dir };
+            match FreshIncrementalDir::create(&cargo_s) {
+                Ok(fresh) => Some(fresh),
+                Err(_) => return Retry::NotRun,
+            }
+        }
+        None => None,
+    };
+    if let Some(fresh) = &incremental {
+        extra.push(format!("-Cincremental={}", fresh.tmp.display()));
+    }
+    let run = run_rustc(
+        rerun.compiler,
+        rerun.args,
+        &extra,
+        rerun.sdkroot,
+        rerun.bootstrap,
+        rerun.paths,
+        rerun.job.clone(),
+        rerun.rel_out_dir,
+        &mut forward,
+        |_| {},
+        |_| {},
+    );
+    drop(incremental);
+    match run {
+        Ok((Exit { code: Some(0), .. }, ..)) => {}
+        Ok(_) => return Retry::Failed,
+        Err(_) => return Retry::NotRun,
+    }
+    if let Some((_dir, ours, metadata)) = &own {
+        let same = matches!((fs::read(metadata), fs::read(ours)), (Ok(a), Ok(b)) if a == b);
+        if !same {
+            eprintln!("forge: `{}` compiled with LLVM, but its metadata is not the one cargo already used: compiling it again in a new cargo run", inv.crate_name);
+            return Retry::NotRun;
+        }
+        // Its id says Forge compiled the crate: the keys of the crates
+        // compiled against it from now on take its bytes instead.
+        let _ = fs::remove_file(id_file(metadata));
+    }
+    Retry::Compiled
+}
+
+/// Removes what a failed attempt on a unit may have left in its output
+/// directory: the Forge IR the backend writes next to a library, and
+/// rustc's temporary objects (`<stem>.<codegen unit>.rcgu.o`).
+fn remove_partial_outputs(inv: &Invocation) {
+    let stem = inv.output_stem();
+    let _ = fs::remove_file(inv.out_dir.join(format!("lib{stem}.forge-lto")));
+    let Ok(dir) = fs::read_dir(inv.out_dir) else { return };
+    let prefix = format!("{stem}.");
+    for entry in dir.flatten() {
+        if entry.file_name().to_str().is_some_and(|name| name.starts_with(&prefix) && name.contains(".rcgu.")) {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+}
+
+/// The report rustc writes when it panics (`rustc-ice-<time>-<pid>.txt`),
+/// as what it printed names it.
+fn ice_report(stderr: &[u8]) -> Option<PathBuf> {
+    let text = String::from_utf8_lossy(stderr);
+    let at = text.find("rustc-ice-")?;
+    let start = text[..at].rfind('`')? + 1;
+    let end = at + text[at..].find('`')?;
+    let path = PathBuf::from(&text[start..end]);
+    let name = path.file_name()?.to_str()?;
+    (name.starts_with("rustc-ice-") && name.ends_with(".txt")).then_some(path)
+}
+
+/// The directory of the last `-C incremental` of these rustc arguments (or
+/// of cargo's response file, when they are one `@path`): rustc's.
+fn incremental_dir(args: &[String]) -> Option<PathBuf> {
+    if let [arg] = args
+        && let Some(path) = arg.strip_prefix('@')
+    {
+        return incremental_dir(&fs::read_to_string(path).ok()?.lines().map(str::to_owned).collect::<Vec<_>>());
+    }
+    let mut after_flag = false;
+    let mut dir = None;
+    for arg in args {
+        let option = if after_flag { Some(arg.as_str()) } else { arg.strip_prefix("-C").or_else(|| arg.strip_prefix("--codegen=")) };
+        after_flag = arg == "-C" || arg == "--codegen";
+        if let Some(path) = option.and_then(|o| o.strip_prefix("incremental=")) {
+            dir = Some(PathBuf::from(path));
+        }
+    }
+    dir
 }
 
 /// `--no-llvm-fallback` keeps this unit on Forge: target code. Host code
@@ -3764,6 +4956,10 @@ fn materialize_pending_incremental(store: &Store, incr_dir: &Path, stem: &str) -
     store.restore_incremental_session(&session, incr_dir).unwrap_or(false)
 }
 
+/// The name of the incremental directories Forge gives rustc in cargo's
+/// ([`FreshIncrementalDir`]) starts with this.
+const FRESH_INCREMENTAL_PREFIX: &str = ".forge-fresh-";
+
 struct FreshIncrementalDir {
     tmp: PathBuf,
     real_incr_dir: PathBuf,
@@ -3773,10 +4969,10 @@ impl FreshIncrementalDir {
     fn create(real_incr_dir: &Path) -> io::Result<Self> {
         static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         fs::create_dir_all(real_incr_dir)?;
-        store::cleanup_stale_temp_dirs(real_incr_dir, ".forge-fresh-", std::time::Duration::from_secs(3600));
+        store::cleanup_stale_temp_dirs(real_incr_dir, FRESH_INCREMENTAL_PREFIX, std::time::Duration::from_secs(3600));
         let tmp = loop {
             let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let candidate = real_incr_dir.join(format!(".forge-fresh-{}-{n}", std::process::id()));
+            let candidate = real_incr_dir.join(format!("{FRESH_INCREMENTAL_PREFIX}{}-{n}", std::process::id()));
             match fs::create_dir(&candidate) {
                 Ok(()) => break candidate,
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
@@ -3986,6 +5182,9 @@ struct Unit<'a> {
     /// Set when this unit is being compiled by Forge.
     llvm_only_marker: Option<&'a Path>,
     uses_forge: bool,
+    /// A failure of the backend is retried with LLVM within this call
+    /// ([`retry_with_llvm`]).
+    inline_retry: bool,
     ctx: &'a Ctx,
     inv: &'a Invocation<'a>,
     paths: &'a Paths,
@@ -3998,9 +5197,128 @@ struct Unit<'a> {
     clippy: bool,
     /// Portable incremental session and relative `--out-dir` configuration.
     incr: IncrementalPlan<'a>,
+    /// What went into `k1`, with `--explain-misses` only: the unit then
+    /// stores its key record (see `explain.rs`). `None` costs nothing.
+    key_parts: Option<KeyParts<'a>>,
+}
+
+/// The arguments of [`level1_key`] a [`Unit`] does not have.
+struct KeyParts<'a> {
+    cwd: &'a str,
+    env: &'a BTreeMap<String, String>,
+    extra: &'a [String],
+    /// Set by each store lookup of the unit (before and after a
+    /// single-flight wait) that finds manifests under its key: a miss is
+    /// then about the sources.
+    key_known: AtomicBool,
 }
 
 impl Unit<'_> {
+    /// The package of this unit, as its key records are filed.
+    fn package<'s>(&'s self, parts: &'s KeyParts<'_>) -> &'s str {
+        parts.env.get("CARGO_PKG_NAME").map(String::as_str).filter(|p| !p.is_empty()).unwrap_or(self.inv.crate_name)
+    }
+
+    /// The package of this unit, and what went into its key, input by input.
+    fn key_record<'s>(&'s self, parts: &'s KeyParts<'_>) -> (&'s str, explain::KeyRecord) {
+        let mut items = Vec::new();
+        key_with_items(self.ctx, self.inv, parts.cwd, self.paths, parts.env, parts.extra, self.uses_forge, Some(&mut items));
+        let var = |name| parts.env.get(name).map_or("", String::as_str);
+        let package = self.package(parts);
+        let kind = [self.inv.crate_types.join(",").as_str(), if self.inv.is_test { "test" } else { "" }].join(" ");
+        let source = self.inv.hashed.iter().find(|(flag, _)| *flag == "input").map_or(String::new(), |(_, path)| explain_source(path, var("CARGO_MANIFEST_DIR"), self.paths));
+        (package, explain::KeyRecord::new(package, var("CARGO_PKG_VERSION"), self.inv.crate_name, kind.trim(), &source, items))
+    }
+
+    /// With `--explain-misses`: stores what went into the key of this unit,
+    /// just stored under `key` as `k2` with the manifest `m`, and says why
+    /// it was compiled: how it differs from the closest stored unit of its
+    /// package version and target.
+    fn record_key(&self, key: &str, k2: &str, m: &Manifest) {
+        let Some(parts) = &self.key_parts else { return };
+        let (package, record) = self.key_record(parts);
+        let changed = if parts.key_known.load(Ordering::Relaxed) { self.changed_source(k2, m) } else { None };
+        let why = match changed {
+            Some(changed) => explain::sources(&changed),
+            None => {
+                let rkey = rendered_key(&self.k1, self.inv);
+                let stored: Vec<explain::KeyRecord> = self.store.key_records(package, explain::MAX_RECORDS).into_iter()
+                    .filter(|(k, _, _)| *k != key && *k != self.k1 && *k != rkey)
+                    .filter_map(|(_, _, text)| explain::KeyRecord::parse(&text))
+                    .collect();
+                match explain::closest(&record, &stored) {
+                    None => explain::new_unit(package, &record.version),
+                    Some(changes) if changes.is_empty() => explain::sources("same key inputs as a stored unit"),
+                    Some(changes) => explain::encode(&changes),
+                }
+            }
+        };
+        session_log(self.ctx, "explain", self.inv, 0, 0, &why);
+        let _ = self.store.write_key_record(package, key, &record.to_text());
+    }
+
+    /// With `--explain-misses`: records what went into the key of this unit,
+    /// just taken from the store under `key` (its `manifest`), unless it
+    /// already is (a unit stored by a build without the option). Later
+    /// misses of the package then have it to compare with.
+    fn record_hit(&self, key: &str, manifest: &Path) {
+        let Some(parts) = &self.key_parts else { return };
+        if self.store.has_key_record(self.package(parts), key) {
+            return;
+        }
+        let (package, record) = self.key_record(parts);
+        // As for a unit being stored: `gc` must not take the unit between
+        // the check and the write, or the record would outlive it. During a
+        // `gc` the unit is not recorded (a later build with the option will).
+        let Ok(Some(_lock)) = self.store.write_lock() else { return };
+        if fs::symlink_metadata(manifest).is_ok_and(|md| md.is_file()) {
+            let _ = self.store.write_key_record(package, key, &record.to_text());
+        }
+    }
+
+    /// How the sources and `env!` values of this unit (stored as `k2`, with
+    /// the manifest `now`) differ from the closest other unit stored under
+    /// its key: the first difference, and how many more there are. `None`
+    /// when no other unit is stored under its key.
+    fn changed_source(&self, k2: &str, now: &Manifest) -> Option<String> {
+        let short = |path: &str| path.rsplit(['/', '\\']).take(2).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join("/");
+        let differences = |old: &Manifest| {
+            let mut out = Vec::new();
+            let before: HashMap<&str, &str> = old.inputs.iter().map(|(p, sha)| (p.as_str(), sha.as_str())).collect();
+            for (path, sha) in &now.inputs {
+                match before.get(path.as_str()) {
+                    Some(old) if old == sha => {}
+                    Some(_) => out.push(format!("{} changed", short(path))),
+                    None => out.push(format!("{} added", short(path))),
+                }
+            }
+            let removed = old.inputs.iter().filter(|(p, _)| !now.inputs.iter().any(|(q, _)| q == p));
+            out.extend(removed.map(|(p, _)| format!("{} removed", short(p))));
+            let env_before: HashMap<&str, &Option<String>> = old.env.iter().map(|(k, v)| (k.as_str(), v)).collect();
+            for (name, value) in &now.env {
+                if env_before.get(name.as_str()) != Some(&value) {
+                    out.push(format!("env!({name}) changed"));
+                }
+            }
+            let unread = old.env.iter().filter(|(k, _)| !now.env.iter().any(|(n, _)| n == k));
+            out.extend(unread.map(|(name, _)| format!("env!({name}) changed")));
+            out
+        };
+        let keys = [self.k1.clone(), rendered_key(&self.k1, self.inv)];
+        let closest = keys
+            .iter()
+            .flat_map(|k| self.store.manifests(k))
+            // Not the unit just stored.
+            .filter(|(path, _)| path.file_name().is_none_or(|name| name != k2))
+            .map(|(_, old)| (differences(&old), std::cmp::Reverse(old.created)))
+            .min_by_key(|(differences, newest)| (differences.len(), *newest));
+        match closest {
+            Some((differences, _)) if differences.len() > 1 => Some(format!("{} (+{} other)", differences[0], differences.len() - 1)),
+            Some((differences, _)) => Some(differences.into_iter().next().unwrap_or_else(|| "same sources and env!() values as a stored unit".to_owned())),
+            None => None,
+        }
+    }
+
     /// Where a unit that printed `stderr` is stored.
     fn stored_under(&self, stderr: &str) -> Cow<'_, str> {
         if is_quiet(stderr) { Cow::Borrowed(&self.k1) } else { Cow::Owned(rendered_key(&self.k1, self.inv)) }
@@ -4029,40 +5347,80 @@ impl Unit<'_> {
         if reported.iter().any(|rel| m.outputs.iter().all(|o| o.rel != *rel)) {
             return Err(io::Error::other("a reported artifact is missing from the manifest"));
         }
-        // Only allow reusing an already-shared (`nlink > 1`) `.rlib` blob when
-        // this unit also writes a fresh copied `.rmeta` (`0644`) so Cargo's
-        // freshness checks on 3rd/4th+ worktrees always see a fresh output.
         let writes_fresh_rmeta = m.outputs.iter().any(|o| {
             Path::new(&o.rel)
                 .extension()
                 .and_then(|e| e.to_str())
                 .is_some_and(|e| e.eq_ignore_ascii_case("rmeta"))
         });
-        let policy = if writes_fresh_rmeta {
-            store::RestorePolicy::AllowSharedHardlink
-        } else {
-            store::RestorePolicy::ExclusiveHardlinkOnly
+        let has_exec_hardlink_output = m.outputs.iter().any(|o| self.inv.is_exec_hardlink_eligible_output(o));
+        // Allow older-than-now mtimes (`.rmeta` clamping and shared `0555`
+        // executable hardlinks) ONLY when BOTH:
+        // - the front-end verified that every targeted profile directory was
+        //   genuinely fresh before Cargo started (`ctx.fresh_profile`), AND
+        // - this unit has no prior dep-info or outputs in `out_dir`.
+        // On any incremental build, `cargo clean -p X`, revert, or raw wrapper
+        // call, keep copied `.rmeta` and executable outputs stamped to `now`
+        // so downstream fingerprints never see a stale mtime.
+        let cold_restore = fs::symlink_metadata(self.inv.out_dir.join(format!("{}.d", self.inv.output_stem()))).is_err()
+            && m.outputs.iter().all(|o| fs::symlink_metadata(self.inv.out_dir.join(&o.rel)).is_err());
+        let allow_cold_mtime = self.ctx.fresh_profile && cold_restore;
+        // `0555` hardlinking of build-script executables and proc-macro shared
+        // libraries (and the companion `.rmeta` mtime clamping that keeps
+        // downstream exec units fresh against hardlinked `.rlib`s) is strictly
+        // opt-in via `FORGE_STORE_LINK_MODE=hardlink`. In `auto` mode, only
+        // `.rlib` and `.forge-lto` use `0444` hardlinks so plain `cargo` and
+        // `rust-analyzer` can overwrite build scripts and proc-macros in place.
+        let allow_exec_hardlink = store::link_mode() == store::LinkMode::Hardlink;
+        let output_policy = |o: &Output| -> store::RestorePolicy {
+            if o.exec {
+                if allow_exec_hardlink && allow_cold_mtime && self.inv.is_exec_hardlink_eligible_output(o) {
+                    store::RestorePolicy::AllowSharedExecHardlink
+                } else {
+                    store::RestorePolicy::NoHardlink
+                }
+            } else if writes_fresh_rmeta {
+                store::RestorePolicy::AllowSharedHardlink
+            } else {
+                store::RestorePolicy::ExclusiveHardlinkOnly
+            }
         };
-        // Compute the newest source input or non-`.rmeta` extern mtime so
-        // hardlinked `.rlib` outputs on already-shared blobs (`nlink > 1`)
-        // never look older than freshly generated `OUT_DIR`, checked-out
-        // sources, or freshly copied dependency `.rlib`s to Cargo's fingerprint.
-        // Skip `.rmeta` externs: `.rmeta` files are always freshly copied on
-        // restore and would otherwise force every downstream crate in `wt3+`
-        // to fall back to copy.
-        let min_mtime = m
-            .inputs
-            .iter()
-            .filter_map(|(p, _)| self.paths.resolve_input(p))
-            .chain(self.inv.externs.iter().filter_map(|e| {
-                let p = Path::new(e.path?);
-                (!p.extension().is_some_and(|ext| ext == "rmeta")).then_some(Cow::Borrowed(p))
-            }))
-            .filter_map(|p| fs::metadata(p).ok()?.modified().ok())
-            .max();
+        // Compute the newest input dependency mtime that Cargo compares against
+        // this unit's output mtime:
+        // - Every `--extern` dependency (including sibling `.rmeta`, since
+        //   Cargo computes a library dependency's mtime as `max(rlib, rmeta)`).
+        // - If `OUT_DIR` is set, Cargo just executed this unit's build script
+        //   (`run-build-script` has `mtime == now`), so this unit's output
+        //   mtime must stay `>= now`.
+        // Needed only on Unix fresh-profile cold restores under explicit
+        // `FORGE_STORE_LINK_MODE=hardlink`:
+        // - For build scripts and proc-macros (no `.rmeta`), guards shared
+        //   `0555` hardlinks against `dep_mtime > blob_mtime` Cargo dirtying.
+        // - For cold library restores whose `.rlib` was hardlinked, clamps the
+        //   copied `.rmeta` mtime to `max(rlib_mtime, dep_max_mtime)` so
+        //   downstream proc-macros and build scripts can hardlink cleanly too.
+        #[cfg(unix)]
+        let dep_max_mtime = if allow_exec_hardlink
+            && allow_cold_mtime
+            && (writes_fresh_rmeta || has_exec_hardlink_output)
+        {
+            if std::env::var_os("OUT_DIR").is_some() {
+                Some(SystemTime::now())
+            } else {
+                max_extern_mtime(&self.inv.externs)
+            }
+        } else {
+            None
+        };
+        #[cfg(not(unix))]
+        let dep_max_mtime: Option<SystemTime> = {
+            let _ = has_exec_hardlink_output;
+            None
+        };
         // Verify the exact clones or copies before publishing any output.
         let total_size = m.outputs.iter().fold(0u64, |total, o| total.saturating_add(o.size));
-        let staged = if m.outputs.len() >= 2 && total_size >= 256 * 1024 {
+        #[cfg_attr(not(unix), allow(unused_mut))]
+        let mut staged = if m.outputs.len() >= 2 && total_size >= 256 * 1024 {
             let n = m.outputs.len();
             let slots: Vec<std::sync::Mutex<Option<io::Result<store::StagedOutput>>>> =
                 (0..n).map(|_| std::sync::Mutex::new(None)).collect();
@@ -4078,7 +5436,8 @@ impl Unit<'_> {
                                 break;
                             }
                             let o = &m.outputs[k];
-                            let res = self.store.stage_output_with_policy(o, self.inv.out_dir.join(&o.rel), &mut scratch, policy, min_mtime);
+                            let policy = output_policy(o);
+                            let res = self.store.stage_output_with_policy(o, self.inv.out_dir.join(&o.rel), &mut scratch, policy, dep_max_mtime);
                             *slots[k].lock().unwrap() = Some(res);
                         }
                     });
@@ -4089,10 +5448,41 @@ impl Unit<'_> {
             let mut scratch = Vec::new();
             let mut staged = Vec::with_capacity(m.outputs.len());
             for o in &m.outputs {
-                staged.push(self.store.stage_output_with_policy(o, self.inv.out_dir.join(&o.rel), &mut scratch, policy, min_mtime)?);
+                let policy = output_policy(o);
+                staged.push(self.store.stage_output_with_policy(o, self.inv.out_dir.join(&o.rel), &mut scratch, policy, dep_max_mtime)?);
             }
             staged
         };
+        #[cfg(unix)]
+        if allow_exec_hardlink && allow_cold_mtime && writes_fresh_rmeta {
+            let hardlinked_rlib_mtime = m
+                .outputs
+                .iter()
+                .zip(&staged)
+                .filter(|(o, s)| {
+                    s.method() == Method::Hardlink
+                        && Path::new(&o.rel)
+                            .extension()
+                            .and_then(|e| e.to_str())
+                            .is_some_and(|e| e.eq_ignore_ascii_case("rlib"))
+                })
+                .filter_map(|(_, s)| s.verified_mtime())
+                .max();
+            if let Some(rlib_mtime) = hardlinked_rlib_mtime {
+                let target_mtime = dep_max_mtime.map_or(rlib_mtime, |d| d.max(rlib_mtime));
+                for (o, s) in m.outputs.iter().zip(&mut staged) {
+                    if s.method() == Method::Copy
+                        && Path::new(&o.rel)
+                            .extension()
+                            .and_then(|e| e.to_str())
+                            .is_some_and(|e| e.eq_ignore_ascii_case("rmeta"))
+                        && s.verified_mtime().is_none_or(|cur| target_mtime < cur)
+                    {
+                        let _ = s.set_copied_mtime(target_mtime);
+                    }
+                }
+            }
+        }
         let loads_mr = self.inv.loads_manifest_reader();
         let (mut cloned_bytes, mut hardlinked_bytes, mut copied_bytes) = (0u64, 0u64, 0u64);
         for (o, staged) in m.outputs.iter().zip(staged) {
@@ -4275,6 +5665,7 @@ impl Unit<'_> {
         };
         let bootstrap = self.uses_forge && self.ctx.rustc_bootstrap;
         let job = self.inv.job_profile();
+        let mut forward = Forward { hold_failure: self.inline_retry, ..Forward::default() };
         let mut run = run_rustc(
             compiler,
             args,
@@ -4284,6 +5675,7 @@ impl Unit<'_> {
             Some(self.paths),
             Some(job.clone()),
             self.incr.rel_out_dir,
+            &mut forward,
             &before_line,
             &after_line,
         );
@@ -4304,6 +5696,7 @@ impl Unit<'_> {
                 Some(self.paths),
                 Some(job),
                 self.incr.rel_out_dir,
+                &mut forward,
                 &before_line,
                 &after_line,
             );
@@ -4318,9 +5711,27 @@ impl Unit<'_> {
                 return (1, store::InflightOutcome::Failed);
             }
         };
+        // The backend failed on the unit, and LLVM compiled it: nothing of
+        // it is stored (see `retry_with_llvm`).
+        let mut retried = false;
         if exit.code != Some(0) {
-            note_failure(self.ctx, self.inv, self.llvm_only_marker, exit, &stderr_all, started);
-            return (exit.code.unwrap_or(1), store::InflightOutcome::Failed);
+            let rerun = Rerun {
+                compiler,
+                args,
+                extra: compile_extra,
+                sdkroot: self.sdkroot,
+                bootstrap,
+                paths: Some(self.paths),
+                job: Some(self.inv.job_profile()),
+                rel_out_dir: self.incr.rel_out_dir,
+            };
+            let retry = self.inline_retry.then_some(&rerun);
+            if !after_failure(self.ctx, self.inv, self.llvm_only_marker, exit, &stderr_all, forward.held.as_ref(), started, retry) {
+                return (exit.code.unwrap_or(1), store::InflightOutcome::Failed);
+            }
+            retried = true;
+        } else {
+            release_held(&stderr_all, forward.held.as_ref());
         }
         let ms = clock.elapsed().as_millis() as u64;
         if self.paths.remapped().next().is_some() || self.incr.rel_out_dir.is_some() {
@@ -4342,6 +5753,10 @@ impl Unit<'_> {
                     return (1, store::InflightOutcome::Failed);
                 }
             }
+        }
+        if retried {
+            session_log(self.ctx, "miss", self.inv, 0, ms, "compiled with LLVM: the Forge backend failed");
+            return (0, store::InflightOutcome::Unshareable);
         }
         let located_session = fresh_incr.as_ref().and_then(|fresh| locate_finalized_session(&fresh.tmp));
         if let Some(reason) = why_not && skip_outputs {
@@ -4368,7 +5783,13 @@ impl Unit<'_> {
         if reported.iter().any(|rel| outputs.iter().all(|o| o.rel != *rel)) {
             why_not = why_not.or(Some("a reported artifact is missing"));
         }
-        let mut recorded = Vec::with_capacity(output_count);
+        struct RecordedOutput {
+            path: PathBuf,
+            output: Output,
+            data: Option<store::HashedBytes>,
+            expected_md: Option<fs::Metadata>,
+        }
+        let mut recorded: Vec<RecordedOutput> = Vec::with_capacity(output_count);
         let mut bytes = 0;
         let mut pipelined = pipelined.into_inner();
         let need_leak_check = why_not.is_none();
@@ -4388,13 +5809,18 @@ impl Unit<'_> {
             {
                 record_leak(meta.leak, &mut why_not);
                 bytes += meta.size;
-                recorded.push((path, Output { rel, sha: meta.sha, size: meta.size, exec }, meta.data));
+                recorded.push(RecordedOutput {
+                    path,
+                    output: Output { rel, sha: meta.sha, size: meta.size, exec },
+                    data: meta.data,
+                    expected_md: None,
+                });
                 continue;
             }
             pending_outputs.push((rel, path, exec));
         }
-        let process_output = |(rel, path, exec): (String, PathBuf, bool)| -> Option<(PathBuf, Output, Option<store::HashedBytes>, Option<Leak>)> {
-            let (data, stamp) = read_with_stamp(&path).ok()?;
+        let process_output = |(rel, path, exec): (String, PathBuf, bool)| -> Option<(RecordedOutput, Option<Leak>)> {
+            let (data, stamp, expected_md) = read_with_stamp_and_metadata(&path).ok()?;
             let hashed = store::HashedBytes::new(data);
             write_id_with_stamp(&path, &self.k1, hashed.sha(), self.complete, stamp.as_deref());
             write_manifest_reader_with_stamp(&path, loads_mr, hashed.sha(), stamp.as_deref(), Some(hashed.bytes()));
@@ -4417,13 +5843,21 @@ impl Unit<'_> {
             } else {
                 (None, None)
             };
-            Some((path, Output { rel, sha, size, exec }, kept, leak))
+            Some((
+                RecordedOutput {
+                    path,
+                    output: Output { rel, sha, size, exec },
+                    data: kept,
+                    expected_md,
+                },
+                leak,
+            ))
         };
         let workers = pending_outputs.len().min(4);
-        for (path, out, kept, leak) in parallel_map(pending_outputs, workers, process_output, |_| false).into_iter().flatten().flatten() {
+        for (rec, leak) in parallel_map(pending_outputs, workers, process_output, |_| false).into_iter().flatten().flatten() {
             record_leak(leak, &mut why_not);
-            bytes += out.size;
-            recorded.push((path, out, kept));
+            bytes += rec.output.size;
+            recorded.push(rec);
         }
         if recorded.len() != output_count {
             why_not = why_not.or(Some("unreadable outputs"));
@@ -4445,7 +5879,16 @@ impl Unit<'_> {
         };
         let stored = match why_not {
             Some(reason) => Err(reason),
-            None => self.put(started, ms, recorded, &stderr_all, &stdout_all, prev_hashes, workspace_leaked, pending_incremental),
+            None => self.put(
+                started,
+                ms,
+                recorded.into_iter().map(|r| (r.path, r.output, r.data, r.expected_md)).collect(),
+                &stderr_all,
+                &stdout_all,
+                prev_hashes,
+                workspace_leaked,
+                pending_incremental,
+            ),
         };
         if let (Some(fresh), Some((crate_dir, session_dir, session_path))) = (&fresh_incr, &located_session) {
             install_fresh_session(&fresh.real_incr_dir, crate_dir, session_dir, session_path);
@@ -4471,7 +5914,7 @@ impl Unit<'_> {
         &self,
         started: SystemTime,
         ms: u64,
-        mut outputs: Vec<(PathBuf, Output, Option<store::HashedBytes>)>,
+        mut outputs: Vec<(PathBuf, Output, Option<store::HashedBytes>, Option<fs::Metadata>)>,
         stderr: &[u8],
         stdout: &[u8],
         prev_hashes: &HashMap<String, Option<HashedInput>>,
@@ -4564,16 +6007,87 @@ impl Unit<'_> {
         // Until the manifest names them, `gc` must not take the files. A
         // build never waits for a `gc`: while one runs, the unit is not stored.
         let Some(_lock) = self.store.write_lock().map_err(io)? else { return Err("the store is being collected") };
-        let mut method = Method::Clone;
-        for (path, o, data) in &mut outputs {
-            let ingested = match data.take() {
-                Some(hashed) => self.store.ingest_hashed_file(path, &hashed),
-                None => self.store.ingest_file(path, &o.sha),
+        let writes_fresh_rmeta = outputs.iter().any(|(_, o, _, _)| {
+            Path::new(&o.rel)
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("rmeta"))
+        });
+        let allow_exec_hardlink = store::link_mode() == store::LinkMode::Hardlink;
+        // On ingest under explicit `FORGE_STORE_LINK_MODE=hardlink`, Case A
+        // creates a new `0555` blob directly from this just-compiled output
+        // (keeping its fresh mtime), while Case B (replacing a freshly compiled
+        // output with an existing store blob) must NEVER swap in an inode older
+        // than `started` (or older than any `--extern` dep), preventing stale
+        // downstream fingerprints after `cargo clean -p X`.
+        #[cfg(unix)]
+        let exec_min_mtime = if allow_exec_hardlink
+            && outputs.iter().any(|(_, o, _, _)| self.inv.is_exec_hardlink_eligible_output(o))
+        {
+            max_extern_mtime(&self.inv.externs).map_or(started, |dep| dep.max(started))
+        } else {
+            started
+        };
+        #[cfg(not(unix))]
+        let exec_min_mtime = started;
+        let loads_mr = self.inv.loads_manifest_reader();
+        let (mut cloned_bytes, mut hardlinked_bytes, mut copied_bytes) = (0u64, 0u64, 0u64);
+        for (path, o, data, expected_md) in &mut outputs {
+            let ingest_policy = if o.exec {
+                if allow_exec_hardlink && self.inv.is_exec_hardlink_eligible_output(o) {
+                    store::IngestPolicy::AllowSharedExecHardlink(exec_min_mtime)
+                } else {
+                    store::IngestPolicy::NoHardlink
+                }
+            } else if !store::hardlink_eligible_path(path) {
+                store::IngestPolicy::NoHardlink
+            } else if writes_fresh_rmeta {
+                store::IngestPolicy::AllowSharedHardlink
+            } else {
+                store::IngestPolicy::ExclusiveHardlinkOnly
             };
-            if ingested.map_err(io)? == Method::Copy {
-                method = Method::Copy;
+            let ingested = match data.take() {
+                Some(hashed) => self.store.ingest_hashed_file_with_policy(
+                    path,
+                    &hashed,
+                    ingest_policy,
+                    expected_md.as_ref(),
+                ),
+                None => self.store.ingest_file_with_policy(
+                    path,
+                    &o.sha,
+                    ingest_policy,
+                    expected_md.as_ref(),
+                ),
+            }
+            .map_err(io)?;
+            match ingested {
+                Method::Clone => cloned_bytes = cloned_bytes.saturating_add(o.size),
+                Method::Hardlink => {
+                    hardlinked_bytes = hardlinked_bytes.saturating_add(o.size);
+                    // Refresh `.forge-ids` and `.manifest-reader` stamps after
+                    // hard-link-back (which updates `st_ctime` via chmod/link or
+                    // swaps to an existing shared inode) so downstream crates
+                    // avoid re-hashing the `.rlib`.
+                    if let Ok(md) = fs::symlink_metadata(path.as_path())
+                        && md.is_file()
+                        && md.len() == o.size
+                        && let Some(stamp) = extern_stamp(&md)
+                    {
+                        write_id_with_stamp(path, &self.k1, &o.sha, self.complete, Some(&stamp));
+                        write_manifest_reader_with_stamp(path, loads_mr, &o.sha, Some(&stamp), None);
+                    }
+                }
+                Method::Copy => copied_bytes = copied_bytes.saturating_add(o.size),
             }
         }
+        let method = if hardlinked_bytes > 0 && hardlinked_bytes >= cloned_bytes && hardlinked_bytes >= copied_bytes {
+            Method::Hardlink
+        } else if copied_bytes > 0 && copied_bytes > cloned_bytes && copied_bytes > hardlinked_bytes {
+            Method::Copy
+        } else {
+            Method::Clone
+        };
         // Optional portable incremental record stored separately in
         // `v2/incr/<ab>/<key>/<k2>` under the same shared `v2/gc.lock` write
         // lock BEFORE publishing `v2/units/<ab>/<key>/<k2>`.
@@ -4605,13 +6119,279 @@ impl Unit<'_> {
             final_link: self.inv.links_final_artifact(),
             inputs,
             env,
-            outputs: outputs.into_iter().map(|(_, o, _)| o).collect(),
+            outputs: outputs.into_iter().map(|(_, o, _, _)| o).collect(),
             depinfo: Some((dep_name, self.store.ingest_replay(dep.as_bytes()).map_err(io)?)),
             stderr: self.store.ingest_replay(stderr.as_bytes()).map_err(io)?,
             stdout: if stdout.is_empty() { String::new() } else { self.store.ingest_replay(stdout).map_err(io)? },
         };
         self.store.write_manifest(&key, &k2, &m).map_err(io)?;
+        self.record_key(&key, &k2, &m);
+        drop(_lock);
+        self.upload_s3(&key, &k2, &m);
         Ok((method, shared))
+    }
+
+    fn resolve_s3_client(&self) -> Option<crate::s3::S3Client> {
+        if self.ctx.no_store
+            || self.inv.is_link()
+            || self.inv.is_target_cpu_native()
+            || crate::s3::is_offline()
+            || crate::s3::is_breaker_tripped(self.ctx.session.as_deref())
+        {
+            return None;
+        }
+        match crate::s3::resolve_active_config(&store::forge_home()) {
+            Ok(Some(cfg)) => Some(crate::s3::S3Client::new(cfg)),
+            Ok(None) => None,
+            Err(why) => {
+                self.note_s3_error(&crate::s3::S3Error::TransportOrRemote(why));
+                None
+            }
+        }
+    }
+
+    fn note_s3_error(&self, err: &crate::s3::S3Error) {
+        self.store.log_stat("s3-err", 0, 0, Method::Copy);
+        let detail = err.message().replace(['\t', '\r', '\n'], " ");
+        if err.should_trip_breaker() {
+            if crate::s3::trip_breaker(self.ctx.session.as_deref(), &detail) {
+                session_log(self.ctx, "s3-err", self.inv, 0, 0, &detail);
+            }
+        } else {
+            session_log(self.ctx, "s3-err", self.inv, 0, 0, &detail);
+        }
+    }
+
+    /// Queries the S3 remote cache (L2) on a local L1 miss. Downloads only
+    /// missing blobs, verifies every blob's BLAKE3 digest before writing it to
+    /// local L1, installs the unit manifest atomically into L1, and restores
+    /// outputs via the normal L1 path. Always fails open on any error.
+    fn try_fetch_s3(
+        &self,
+        hashes: &mut HashMap<String, Option<HashedInput>>,
+        check_static_link: bool,
+    ) -> bool {
+        let Some(client) = self.resolve_s3_client() else {
+            return false;
+        };
+        let rkey = rendered_key(&self.k1, self.inv);
+        let candidates = [self.k1.as_str(), rkey.as_str()];
+        let mut tripped = false;
+
+        for key in candidates {
+            let (remote_k2, manifest, manifest_wire_bytes) = match client.get_unit_manifest(key) {
+                Ok(Some(found)) => found,
+                Ok(None) => continue,
+                Err(e) => {
+                    self.note_s3_error(&e);
+                    if e.should_trip_breaker() {
+                        tripped = true;
+                        break;
+                    }
+                    continue;
+                }
+            };
+
+            if !inputs_match(
+                &manifest,
+                self.paths,
+                self.clippy,
+                check_static_link,
+                |k| (!crate::s3::is_s3_env(k)).then(|| std::env::var(k).ok()).flatten(),
+                hashes,
+            ) {
+                continue;
+            }
+
+            let expected_k2 = level2_key(&self.k1, &manifest.inputs, &manifest.env);
+            if expected_k2 != remote_k2 {
+                self.note_s3_error(&crate::s3::S3Error::Integrity(
+                    "remote unit manifest k2 digest does not match inputs".into(),
+                ));
+                continue;
+            }
+
+            // Hold local shared write_lock while staging and publishing L1 blobs
+            // + manifest so GC cannot sweep staged files in `tmp/` or newly
+            // published blobs before the manifest references them.
+            let Ok(Some(_lock)) = self.store.write_lock() else {
+                return false;
+            };
+
+            struct StagedBlobs(Vec<(String, PathBuf)>);
+            impl Drop for StagedBlobs {
+                fn drop(&mut self) {
+                    for (_, path) in self.0.drain(..) {
+                        let _ = fs::remove_file(path);
+                    }
+                }
+            }
+
+            let referenced = crate::s3::manifest_referenced_blobs(&manifest);
+            let mut total_wire_bytes = manifest_wire_bytes;
+            let mut staged = StagedBlobs(Vec::new());
+            let mut fetch_ok = true;
+
+            for (sha, expected_size) in &referenced {
+                if self.store.has_blob(sha, *expected_size) {
+                    continue;
+                }
+                let Ok((tmp_path, file)) = self.store.create_staged_blob() else {
+                    return false;
+                };
+                staged.0.push((sha.clone(), tmp_path));
+                match client.get_blob_to_writer(sha, *expected_size, io::BufWriter::new(file)) {
+                    Ok(Some(wire_bytes)) => {
+                        total_wire_bytes = total_wire_bytes.saturating_add(wire_bytes);
+                    }
+                    Ok(None) => {
+                        fetch_ok = false;
+                        break;
+                    }
+                    Err(crate::s3::BlobWriteError::S3(e)) => {
+                        self.note_s3_error(&e);
+                        if e.should_trip_breaker() {
+                            tripped = true;
+                        }
+                        fetch_ok = false;
+                        break;
+                    }
+                    Err(crate::s3::BlobWriteError::LocalIo) => {
+                        return false;
+                    }
+                }
+            }
+
+            if !fetch_ok {
+                drop(staged);
+                drop(_lock);
+                if tripped {
+                    break;
+                }
+                continue;
+            }
+
+            while let Some((sha, tmp_path)) = staged.0.pop() {
+                if self.store.publish_staged_blob(&sha, &tmp_path).is_err() {
+                    return false;
+                }
+            }
+            if self.store.write_manifest(key, &remote_k2, &manifest).is_err() {
+                return false;
+            }
+            drop(_lock);
+
+            let manifest_path = self.store.unit_manifest_path(key, &remote_k2);
+            match self.restore(key, &manifest_path, &manifest) {
+                Ok(()) => {
+                    // Now in the local store like any unit taken from it.
+                    self.record_hit(key, &manifest_path);
+                    self.store.log_stat("s3-hit", total_wire_bytes, manifest.compile_ms, Method::Copy);
+                    session_log(self.ctx, "s3-hit", self.inv, total_wire_bytes, manifest.compile_ms, "s3");
+                    return true;
+                }
+                Err(_) => {
+                    let _ = fs::remove_file(&manifest_path);
+                }
+            }
+        }
+
+        if !tripped {
+            self.store.log_stat("s3-miss", 0, 0, Method::Copy);
+        }
+        false
+    }
+
+    /// Uploads a newly cached local L1 unit to S3 (blobs FIRST, unit manifest
+    /// LAST). Always probes S3 with `HEAD` before `PUT` (never relying on stale
+    /// local upload markers that break under bucket lifecycle expiration).
+    /// Strictly fail-open: never fails a build.
+    fn upload_s3(&self, key: &str, k2: &str, m: &Manifest) {
+        let Some(client) = self.resolve_s3_client() else {
+            return;
+        };
+        if client.is_read_only() || !client.has_credentials() {
+            return;
+        }
+        let referenced = crate::s3::manifest_referenced_blobs(m);
+        // Skip the entire unit cleanly if any referenced blob exceeds the remote
+        // download cap so unreadable blobs or dangling manifests are never uploaded.
+        for (sha, expected_size) in &referenced {
+            let size = expected_size.or_else(|| self.store.blob_size(sha));
+            if size.is_some_and(|sz| sz > crate::s3::MAX_BLOB_DECOMPRESSED as u64) {
+                return;
+            }
+        }
+        let mut total_wire_bytes = 0u64;
+
+        // Upload every missing blob BEFORE uploading the unit manifest so no
+        // concurrent reader can observe a manifest referencing missing blobs.
+        for (sha, _) in &referenced {
+            match client.head_blob(sha) {
+                Ok(true) => continue,
+                Ok(false) => {}
+                Err(e) => {
+                    self.note_s3_error(&e);
+                    return;
+                }
+            }
+            // If the blob is stored locally only as a cold `.zst` frame,
+            // verify its decompressed BLAKE3 and upload the compressed frame
+            // directly without re-compressing.
+            match self.store.read_verified_compressed_blob(
+                sha,
+                crate::s3::MAX_BLOB_DECOMPRESSED,
+                crate::s3::MAX_BLOB_COMPRESSED,
+            ) {
+                Ok(Some(zst_bytes)) => {
+                    match client.put_compressed_blob(sha, zst_bytes) {
+                        Ok(wire_bytes) => {
+                            total_wire_bytes = total_wire_bytes.saturating_add(wire_bytes);
+                        }
+                        Err(crate::s3::S3Error::Integrity(_)) => {
+                            return;
+                        }
+                        Err(e) => {
+                            self.note_s3_error(&e);
+                            return;
+                        }
+                    }
+                    continue;
+                }
+                Ok(None) => {}
+                Err(_) => return,
+            }
+            let Ok(raw) = self.store.read_blob(sha) else {
+                return;
+            };
+            if raw.len() > crate::s3::MAX_BLOB_DECOMPRESSED {
+                return;
+            }
+            match client.put_blob(sha, &raw) {
+                Ok(wire_bytes) => {
+                    total_wire_bytes = total_wire_bytes.saturating_add(wire_bytes);
+                }
+                Err(crate::s3::S3Error::Integrity(_)) => {
+                    return;
+                }
+                Err(e) => {
+                    self.note_s3_error(&e);
+                    return;
+                }
+            }
+        }
+
+        match client.put_unit_manifest(key, k2, m) {
+            Ok(wire_bytes) => {
+                total_wire_bytes = total_wire_bytes.saturating_add(wire_bytes);
+                self.store.log_stat("s3-put", total_wire_bytes, 0, Method::Copy);
+                session_log(self.ctx, "s3-put", self.inv, total_wire_bytes, 0, "s3");
+            }
+            Err(crate::s3::S3Error::Integrity(_)) => {}
+            Err(e) => {
+                self.note_s3_error(&e);
+            }
+        }
     }
 }
 
@@ -4735,7 +6515,12 @@ fn probe_key(ctx: &Ctx, rustc: &str, args: &[String], env: impl Iterator<Item = 
     let mut h = Hasher::derive_key("forge store v2 probe");
     h.field(&ctx.rustc_id);
     h.field(rustc);
-    h.field(fs::metadata(rustc).ok().map(|md| stamp(&md)).unwrap_or_default());
+    // The answers are kept in this machine's Forge home, not shared like a
+    // store unit: another compiler at the same path is told apart by its
+    // full identity (on Unix, the change time a rewrite cannot restore),
+    // not by its size and modification time.
+    let identity = fs::metadata(rustc).map(|md| extern_stamp(&md).unwrap_or_else(|| stamp(&md))).unwrap_or_default();
+    h.field(identity);
     for a in args {
         h.field(a);
         // A target specification, a codegen backend: files named by an
@@ -4802,13 +6587,16 @@ fn probe(ctx: &Ctx, rustc: &str, args: &[String]) -> Option<i32> {
         let _ = io::stderr().write_all(stderr);
         return Some(0);
     }
-    let out = Command::new(rustc).args(args).stdin(Stdio::null()).output().ok()?;
+    let mut probe_cmd = Command::new(rustc);
+    probe_cmd.args(args).stdin(Stdio::null());
+    crate::s3::strip_child_env(&mut probe_cmd);
+    let out = probe_cmd.output().ok()?;
     if out.status.success() {
         let mut data = format!("{}\n", out.stdout.len()).into_bytes();
         data.extend_from_slice(&out.stdout);
         data.extend_from_slice(&out.stderr);
         let tmp = dir.join(format!("probe-{}.tmp{}", &key[..32], std::process::id()));
-        if fs::create_dir_all(&dir).is_ok() && fs::write(&tmp, data).is_ok() {
+        if store::create_private_dir_all(&dir).is_ok() && fs::write(&tmp, data).is_ok() {
             let _ = fs::rename(&tmp, &file);
         }
     }
@@ -4841,6 +6629,11 @@ pub fn run(args: &[String]) -> i32 {
     } else {
         rargs
     };
+    // A terminator inside a response file: what we add would land after it,
+    // where rustc reads only file names. Run rustc as it is.
+    if !std::ptr::eq(expanded, rargs) && expanded.iter().any(|a| a == "--") {
+        return exec_plain(compiler, rargs, &[], None, false);
+    }
     let Some(mut inv) = Invocation::parse(expanded.iter().map(String::as_str)) else {
         return exec_plain(compiler, rargs, &[], None, false);
     };
@@ -4884,12 +6677,15 @@ pub fn run(args: &[String]) -> i32 {
         let target = inv.target.map_or_else(|| ctx.host.clone(), str::to_string);
         (crate::timings::now_us(), inv.crate_name.to_string(), target, inv.crate_types.join(","))
     });
+    let scope = inv.config_scope(&ctx);
     let code = run_invocation(ctx, inv, compiler, rargs, expanded, is_response_file, cargo_incr_dir.as_deref(), warm_cargo_incr);
     if let Some((start, name, target, types)) = timed {
         crate::timings::record_unit(&name, &target, &types, start);
     }
     if code == 0 && let Some(path) = depinfo {
-        let mut deps = vec![("__FORGE_CONFIG_ID", std::env::var("__FORGE_CONFIG_ID").ok())];
+        // The configuration id of the unit's own scope: cargo compiles the
+        // unit again when that one changes, and only then.
+        let mut deps = vec![(scope.env(), std::env::var(scope.env()).ok())];
         if apple {
             deps.extend(APPLE_TOOL_ENV.iter().map(|&k| (k, std::env::var(k).ok())));
         }
@@ -5010,7 +6806,8 @@ fn rewrite_out_dir_arg(args: &[String], rel_out_dir: &str) -> Option<Vec<String>
 /// Cargo reads these comments after the wrapper returns. Add them after
 /// either compilation or restore, and also when the store is disabled.
 /// The store's key already contains these settings; its cached dep-info
-/// need not retain the digest of the invocation that populated it.
+/// need not retain the digest of the invocation that populated it, nor
+/// the id of another scope: a unit depends on one.
 fn record_config_dependencies(path: &Path, deps: &[(&str, Option<String>)]) -> io::Result<()> {
     let text = match fs::read_to_string(path) {
         Ok(text) => text,
@@ -5021,7 +6818,7 @@ fn record_config_dependencies(path: &Path, deps: &[(&str, Option<String>)]) -> i
     for line in text.lines() {
         if let Some(dep) = line.strip_prefix("# env-dep:") {
             let name = dep.split('=').next().unwrap_or(dep);
-            if deps.iter().any(|(k, _)| *k == name) {
+            if deps.iter().any(|(k, _)| *k == name) || ConfigScope::ALL.iter().any(|scope| scope.env() == name) {
                 continue;
             }
         }
@@ -5091,10 +6888,92 @@ fn run_invocation(
     code
 }
 
+/// Does one of the unit's arguments name rustc's `-Zthreads`, as
+/// `-Zthreads=...` or as `-Z threads=...`?
+fn names_threads(args: &[String]) -> bool {
+    let threads = |flag: &str| flag == "threads" || flag.starts_with("threads=");
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        match arg.as_str() {
+            "-Z" => {
+                if iter.next().is_some_and(|next| threads(next)) {
+                    return true;
+                }
+            }
+            a => {
+                if a.strip_prefix("-Z").is_some_and(threads) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Source, in bytes of `.rs` files next to and under a crate's root file,
+/// below which a crate gets one front-end thread ([`one_frontend_thread`]).
+/// Measured on cold and incremental dev, O1 and release builds of six
+/// projects (Ryzen 7 PRO 8700GE, 4 threads): 150 kB saves up to 9% of the
+/// CPU with no build slower; 300 kB also takes `proc-macro2` (183 kB),
+/// which `syn` waits for, and builds of `syn` get 3-6% slower.
+const SMALL_CRATE_SOURCE: u64 = 150_000;
+
+/// Does the unit get one front-end thread whatever the build's number?
+///
+/// rustc's parallel frontend costs CPU on every unit it is on (about 10%
+/// more with no second thread to run, half as much again with them), and
+/// only pays on a crate large enough to keep the threads busy. Two kinds of
+/// units get one thread:
+///
+/// * build scripts, a few hundred lines that are mostly linked;
+/// * crates with less than [`SMALL_CRATE_SOURCE`] of source, of the
+///   workspace too: they compile no slower with one thread, and an edit to
+///   one compiles faster (the threads cost more to start than they save).
+///
+/// Every other unit keeps the build's threads. The answer depends on the
+/// unit's sources only, never on how busy the machine is: the number of
+/// threads is in the unit's key in the store, and outputs differ with it.
+fn one_frontend_thread(inv: &Invocation, has_cargo_bin_name: bool) -> bool {
+    if inv.is_build_script(has_cargo_bin_name) {
+        return true;
+    }
+    let Some(root) = inv.hashed.iter().find_map(|&(flag, value)| (flag == "input").then_some(value)) else {
+        return false;
+    };
+    // `lib.rs` at the top of a package would count the whole package.
+    Path::new(root).parent().is_some_and(|dir| !dir.as_os_str().is_empty() && small_source(dir, SMALL_CRATE_SOURCE))
+}
+
+/// Do the `.rs` files in `dir` and under it hold fewer than `limit` bytes?
+/// No if it cannot tell: a directory it cannot read, or more entries than a
+/// crate's sources have (a target directory, say), so that a large crate is
+/// never taken for a small one.
+fn small_source(dir: &Path, limit: u64) -> bool {
+    fn walk(dir: &Path, left: &mut u64, entries: &mut u32) -> Option<()> {
+        for entry in fs::read_dir(dir).ok()? {
+            let entry = entry.ok()?;
+            *entries = entries.checked_sub(1)?;
+            let kind = entry.file_type().ok()?;
+            if kind.is_dir() {
+                walk(&entry.path(), left, entries)?;
+            } else if kind.is_file() && entry.path().extension().is_some_and(|e| e == "rs") {
+                *left = left.checked_sub(entry.metadata().ok()?.len()).filter(|&left| left > 0)?;
+            }
+        }
+        Some(())
+    }
+    let (mut left, mut entries) = (limit, 2_000);
+    walk(dir, &mut left, &mut entries).is_some()
+}
+
 /// The `-Zthreads` to add for the front-end's `threads`, given the unit's own
 /// arguments. rustc refuses `-Zthreads` next to `--jobs-frontend` (the user's
 /// choice then stands) and above `--jobs` / `-j` (it is lowered to that).
+/// The user's own `-Zthreads` stands too: rustc takes the last one.
 fn frontend_threads_arg(threads: &str, args: &[String]) -> Option<String> {
+    if names_threads(args) {
+        return None;
+    }
     let mut limit = None;
     let mut iter = args.iter();
     while let Some(arg) = iter.next() {
@@ -5168,14 +7047,8 @@ fn run_unit(
     warm_cargo_incr: bool,
 ) -> i32 {
     let uses_forge = marker.is_some();
-    let env: BTreeMap<_, _> = if ctx.no_store {
-        BTreeMap::new()
-    } else {
-        std::env::vars_os().filter_map(|(k, v)| {
-            let k = k.into_string().ok().filter(|k| tracks_env(k))?;
-            Some((k, v.into_string().ok()?))
-        }).collect()
-    };
+    let inline_retry = retries_inline(ctx, inv, uses_forge);
+    let env = if ctx.no_store { BTreeMap::new() } else { key_env(std::env::vars_os()) };
     let mut extra = Vec::new();
     // This stays in K1. rustc calls the option UNTRACKED (its own
     // incremental state survives a change), but the outputs are equivalent,
@@ -5185,10 +7058,22 @@ fn run_unit(
     // for bytes, so a stored unit is only given to builds that asked for
     // the same front-end. Cargo's fingerprint does not have the option
     // (`front::compilation_config`): what a target directory holds stays
-    // valid when the mode changes.
+    // valid when the mode changes. Which units get one thread
+    // ([`one_frontend_thread`]) depends only on the unit, never on the
+    // machine's load, so that a unit keeps its key from build to build.
     let codegen = inv.emit.iter().any(|e| !matches!(*e, "dep-info" | "metadata"));
-    let threads = if uses_forge || !codegen { &ctx.threads } else { &ctx.llvm_threads };
     let clippy = is_clippy_driver(&compiler[0]);
+    let base_threads = if uses_forge || !codegen { &ctx.threads } else { &ctx.llvm_threads };
+    let threads = if !ctx.can_use_frontend_threads(uses_forge)
+        || (!clippy
+            && base_threads.is_some()
+            && ctx.adaptive_threads
+            && one_frontend_thread(inv, std::env::var_os("CARGO_BIN_NAME").is_some()))
+    {
+        &None
+    } else {
+        base_threads
+    };
     // Clippy is not tested with the parallel frontend.
     if let Some(n) = threads.as_deref().filter(|_| !clippy).and_then(|n| frontend_threads_arg(n, expanded)) {
         extra.push(n);
@@ -5375,21 +7260,26 @@ fn run_unit(
             return exec_plain_with_job(compiler, rargs, &extra, sdkroot, bootstrap, Some(job));
         }
         let started = SystemTime::now();
-        let mut run = run_rustc(compiler, rargs, &extra, sdkroot, bootstrap, None, Some(job.clone()), None, |_| {}, |_| {});
+        let mut forward = Forward { hold_failure: inline_retry, ..Forward::default() };
+        let mut run = run_rustc(compiler, rargs, &extra, sdkroot, bootstrap, None, Some(job.clone()), None, &mut forward, |_| {}, |_| {});
         if let Ok((exit, stderr, _)) = &run
             && crash_to_confirm(ctx, inv, *exit, stderr, started)
         {
             let first = *exit;
-            run = run_rustc(compiler, rargs, &extra, sdkroot, bootstrap, None, Some(job.clone()), None, |_| {}, |_| {});
+            run = run_rustc(compiler, rargs, &extra, sdkroot, bootstrap, None, Some(job.clone()), None, &mut forward, |_| {}, |_| {});
             if run.as_ref().is_ok_and(|r| r.0.code == Some(0)) {
                 session_log(ctx, "hostretry", inv, 0, 0, &how_it_died(first));
             }
         }
         return match run {
-            Ok((Exit { code: Some(0), .. }, ..)) => 0,
+            Ok((Exit { code: Some(0), .. }, stderr, _)) => {
+                release_held(&stderr, forward.held.as_ref());
+                0
+            }
             Ok((exit, stderr, _)) => {
-                note_failure(ctx, inv, marker, exit, &stderr, started);
-                exit.code.unwrap_or(1)
+                let rerun = Rerun { compiler, args: rargs, extra: &extra, sdkroot, bootstrap, paths: None, job: Some(job), rel_out_dir: None };
+                let retry = inline_retry.then_some(&rerun);
+                if after_failure(ctx, inv, marker, exit, &stderr, forward.held.as_ref(), started, retry) { 0 } else { exit.code.unwrap_or(1) }
             }
             Err(_) => exec_plain_with_job(compiler, rargs, &extra, sdkroot, bootstrap, Some(job)),
         };
@@ -5455,7 +7345,10 @@ fn run_unit(
         materialize_pending: warm_portable_incr && use_cwd_remap,
         rel_out_dir: rel_out_str.as_deref().map(|rel| (rel, out_dir.as_str())),
     };
-    let unit = Unit { llvm_only_marker: marker, uses_forge, ctx, inv, paths: &paths, store: &store, k1, complete, sdkroot, clippy, incr };
+    // Only with `--explain-misses`: without it, no unit hashes its key again
+    // or writes a key record.
+    let key_parts = ctx.explain.then(|| KeyParts { cwd: &cwd, env: &env, extra: &hashed_extra, key_known: AtomicBool::new(false) });
+    let unit = Unit { llvm_only_marker: marker, uses_forge, inline_retry, ctx, inv, paths: &paths, store: &store, k1, complete, sdkroot, clippy, incr, key_parts };
     let check_static_link = needs_static_native_link_check(inv, &paths);
     let mut hashes = HashMap::new();
     let compiler_cmd = resolved.as_deref().unwrap_or(compiler);
@@ -5463,9 +7356,22 @@ fn run_unit(
         let try_restore = |hashes: &mut HashMap<String, Option<HashedInput>>| -> bool {
             let mut try_key = |key: &str| -> bool {
                 for (path, m) in store.manifests(key) {
-                    if inputs_match(&m, &paths, clippy, check_static_link, |k| std::env::var(k).ok(), hashes) {
+                    if let Some(parts) = &unit.key_parts {
+                        parts.key_known.store(true, Ordering::Relaxed);
+                    }
+                    if inputs_match(
+                        &m,
+                        &paths,
+                        clippy,
+                        check_static_link,
+                        |k| (!crate::s3::is_s3_env(k)).then(|| std::env::var(k).ok()).flatten(),
+                        hashes,
+                    ) {
                         match unit.restore(key, &path, &m) {
-                            Ok(()) => return true,
+                            Ok(()) => {
+                                unit.record_hit(key, &path);
+                                return true;
+                            }
                             // An unsupported destination path or a file locked by
                             // another process does not invalidate a shared entry.
                             Err(e) if e.kind() == io::ErrorKind::NotFound => drop(fs::remove_file(&path)),
@@ -5481,7 +7387,7 @@ fn run_unit(
             let rkey = rendered_key(&unit.k1, inv);
             try_key(&rkey)
         };
-        // Fast path: check store first with zero lock overhead on normal hits.
+        // Fast path: check local L1 store first with zero lock or network overhead.
         if try_restore(&mut hashes) {
             return 0;
         }
@@ -5492,9 +7398,14 @@ fn run_unit(
             for attempt in 0..2 {
                 match store.try_inflight_lock(&sf_key) {
                     Ok(store::InflightLock::Leader(guard)) => {
-                        // Re-check store once after acquiring exclusive lock in
+                        // Re-check local L1 once after acquiring exclusive lock in
                         // case a previous leader finished right before us.
                         if try_restore(&mut hashes) {
+                            guard.finish(store::InflightOutcome::Shared);
+                            return 0;
+                        }
+                        // Query L2 S3 remote cache (populates L1 atomically on hit).
+                        if unit.try_fetch_s3(&mut hashes, check_static_link) {
                             guard.finish(store::InflightOutcome::Shared);
                             return 0;
                         }
@@ -5541,9 +7452,16 @@ fn run_unit(
                     }
                     // Unsupported filesystem (ENOLCK / EOPNOTSUPP) or lock error:
                     // degrade gracefully without single-flight.
-                    Err(_) => break,
+                    Err(_) => {
+                        if unit.try_fetch_s3(&mut hashes, check_static_link) {
+                            return 0;
+                        }
+                        break;
+                    }
                 }
             }
+        } else if unit.try_fetch_s3(&mut hashes, check_static_link) {
+            return 0;
         }
     }
     unit.compile_with_outcome(compiler_cmd, rargs, &extra, why_not, &hashes).0
@@ -5554,12 +7472,63 @@ mod tests {
     use super::*;
 
     #[test]
+    fn build_scripts_and_small_crates_get_one_frontend_thread() {
+        struct Guard(PathBuf);
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let guard = Guard(std::env::temp_dir().join(format!("forge-wrapper-small-crate-test-{}", std::process::id())));
+        let dir = &guard.0;
+        let out_deps = dir.join("t").join("deps").to_string_lossy().into_owned();
+        let out_build = dir.join("t").join("build").to_string_lossy().into_owned();
+        let src = |name: &str, files: &[(&str, usize)]| {
+            for (file, bytes) in files {
+                let path = dir.join(name).join(file);
+                fs::create_dir_all(path.parent().unwrap()).unwrap();
+                fs::write(path, vec![b' '; *bytes]).unwrap();
+            }
+            dir.join(name).join("src").join("lib.rs").to_string_lossy().into_owned()
+        };
+        let unit = |root: &str, bin_name: bool| {
+            let args = ["--crate-name", "c", root, "--crate-type", "lib", "--emit=dep-info,metadata,link", "--out-dir", &out_deps];
+            one_frontend_thread(&Invocation::parse(args).expect("a compilation"), bin_name)
+        };
+        let small = src("small", &[("src/lib.rs", 40_000), ("src/a/b.rs", 60_000), ("README.md", 400_000), ("src/data.bin", 400_000)]);
+        assert!(unit(&small, false));
+        // Every `.rs` file under the root's directory counts, at any depth.
+        let large = src("large", &[("src/lib.rs", 40_000), ("src/a/b/c/d.rs", 110_000)]);
+        assert!(!unit(&large, false));
+        let exact = src("exact", &[("src/lib.rs", SMALL_CRATE_SOURCE as usize)]);
+        assert!(!unit(&exact, false));
+        // More entries than a crate has: it cannot tell, so no.
+        let files: Vec<(String, usize)> = (0..2_001).map(|i| (format!("src/m{i}.txt"), 1)).collect();
+        let many = src("many", &files.iter().map(|(f, b)| (f.as_str(), *b)).collect::<Vec<_>>());
+        assert!(!unit(&many, false));
+        // A root at the top of a package, or one that is not there.
+        assert!(!unit("lib.rs", false));
+        assert!(!unit(&dir.join("missing").join("src").join("lib.rs").to_string_lossy(), false));
+        // Build scripts, whatever their size; a binary is not one.
+        let build_rs = dir.join("large").join("build.rs").to_string_lossy().into_owned();
+        let script = |bin_name: bool| {
+            let args = ["--crate-name", "build_script_build", &build_rs, "--crate-type", "bin", "--emit=dep-info,link", "--out-dir", &out_build];
+            one_frontend_thread(&Invocation::parse(args).expect("a compilation"), bin_name)
+        };
+        assert!(script(false));
+        assert!(!script(true));
+    }
+
+    #[test]
     fn frontend_threads_respect_the_units_jobs_flags() {
         let threads = |args: &str| frontend_threads_arg("4", &args.split_whitespace().map(String::from).collect::<Vec<_>>());
         assert_eq!(threads("--crate-name a src/lib.rs"), Some("-Zthreads=4".into()));
         // rustc: "cannot use both `--jobs-frontend` and `-Zthreads`".
         assert_eq!(threads("-Zunstable-options --jobs-frontend=6 src/lib.rs"), None);
         assert_eq!(threads("-Zunstable-options --jobs-frontend 2 src/lib.rs"), None);
+        // The user's own -Zthreads stands, in either spelling.
+        assert_eq!(threads("-Zunstable-options -Zthreads=2 src/lib.rs"), None);
+        assert_eq!(threads("-Zunstable-options -Z threads=2 src/lib.rs"), None);
         // rustc: "`-Zthreads` cannot be larger than `--jobs`".
         assert_eq!(threads("-Zunstable-options --jobs=2 src/lib.rs"), Some("-Zthreads=2".into()));
         assert_eq!(threads("-Zunstable-options --jobs 8 src/lib.rs"), Some("-Zthreads=4".into()));
@@ -5587,8 +7556,13 @@ mod tests {
         assert!(untagged_target(&out, &dir, &source).is_none());
         assert!(untagged_target(&out, &source, &dir).is_none());
         assert!(untagged_target(&root.join("release/src"), &dir, &dir).is_none());
+        fs::remove_file(root.join("release/.cargo-lock")).unwrap();
+        assert_eq!(untagged_target(&out, &dir, &dir), Some(root.clone()));
+        assert_eq!(untagged_target(&root.join("release/deps"), &dir, &dir), Some(root.clone()));
         fs::remove_file(root.join("release/.cargo-build-lock")).unwrap();
         fs::create_dir(root.join("release/.fingerprint")).unwrap();
+        assert!(untagged_target(&root.join("release/deps"), &dir, &dir).is_none());
+        fs::write(root.join("release/.cargo-lock"), []).unwrap();
         assert_eq!(untagged_target(&root.join("release/deps"), &dir, &dir), Some(root));
         fs::remove_dir_all(dir).unwrap();
     }
@@ -5609,7 +7583,94 @@ mod tests {
             assert_eq!(files, ["src/main.rs"]);
             assert_eq!(env, [("USER_SETTING".into(), Some("value".into())), ("__FORGE_CONFIG_ID".into(), id.map(str::to_owned))]);
         }
+        // A unit depends on one scope: the id another compilation of the
+        // same file recorded for another one goes.
+        for scope in [ConfigScope::Host, ConfigScope::Check, ConfigScope::Target, ConfigScope::Check] {
+            record_config_dependencies(&path, &[(scope.env(), Some("id".into()))]).unwrap();
+            let text = fs::read_to_string(&path).unwrap();
+            assert!(text.starts_with(original));
+            let (_, env) = parse_depinfo(&text);
+            assert_eq!(env, [("USER_SETTING".into(), Some("value".into())), (scope.env().into(), Some("id".into()))]);
+        }
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_unit_depends_on_the_settings_of_its_own_scope() {
+        let f = Fixture::new("config-scope");
+        let mut ctx = f.ctx.clone();
+        let unit = |args: &str| args.split_whitespace().map(str::to_string).collect::<Vec<_>>();
+        // An absolute `--out-dir` on every host: `/t/debug/deps` has no
+        // drive on Windows, and is not a compilation there.
+        let t = &f.paths.target_dir;
+        let scope = |ctx: &Ctx, args: &str| {
+            let args = unit(&format!("--crate-name x src/lib.rs --out-dir {t}/debug/deps {args}"));
+            Invocation::parse(args.iter().map(String::as_str)).unwrap().config_scope(ctx)
+        };
+        let lib = "--crate-type lib --emit=dep-info,metadata,link";
+        let script = "--crate-type bin --emit=dep-info,link";
+        let proc_macro = "--crate-type proc-macro --emit=dep-info,link";
+        let check = "--crate-type lib --emit=dep-info,metadata";
+
+        // An unwinding build for this machine: Forge compiles everything
+        // but proc-macros, and nothing tells a host library from a target
+        // one.
+        ctx.backend = Some("/plugin".into());
+        ctx.unwind = true;
+        assert_eq!(scope(&ctx, lib), ConfigScope::Target);
+        assert_eq!(scope(&ctx, script), ConfigScope::Target);
+        assert_eq!(scope(&ctx, &format!("{lib} --test")), ConfigScope::Target);
+        assert_eq!(scope(&ctx, proc_macro), ConfigScope::Host);
+        assert_eq!(scope(&ctx, &format!("{proc_macro} --test")), ConfigScope::Host);
+        // Metadata only: no backend, whatever the build is.
+        assert_eq!(scope(&ctx, check), ConfigScope::Check);
+        assert_eq!(scope(&ctx, "--crate-type proc-macro --emit=dep-info,metadata"), ConfigScope::Check);
+        // `--host-macros`: Forge compiles the proc-macro.
+        ctx.host_macros = true;
+        assert_eq!(scope(&ctx, proc_macro), ConfigScope::Target);
+        assert_eq!(scope(&ctx, &format!("{proc_macro} --test")), ConfigScope::Host);
+        ctx.host_macros = false;
+
+        // A `panic = "abort"` build: the units that unwind are host code.
+        ctx.unwind = false;
+        assert_eq!(scope(&ctx, lib), ConfigScope::Host);
+        assert_eq!(scope(&ctx, script), ConfigScope::Host);
+        assert_eq!(scope(&ctx, proc_macro), ConfigScope::Host);
+        assert_eq!(scope(&ctx, &format!("{lib} -C panic=abort")), ConfigScope::Target);
+        assert_eq!(scope(&ctx, check), ConfigScope::Check);
+        ctx.host_macros = true;
+        assert_eq!(scope(&ctx, lib), ConfigScope::Target);
+        assert_eq!(scope(&ctx, script), ConfigScope::Host);
+        ctx.host_macros = false;
+
+        // A cross build: the units without `--target` are host code.
+        ctx.unwind = true;
+        ctx.cross = true;
+        assert_eq!(scope(&ctx, lib), ConfigScope::Host);
+        assert_eq!(scope(&ctx, script), ConfigScope::Host);
+        assert_eq!(scope(&ctx, &format!("{lib} --target aarch64-unknown-linux-gnu")), ConfigScope::Target);
+        assert_eq!(scope(&ctx, &format!("{check} --target aarch64-unknown-linux-gnu")), ConfigScope::Check);
+
+        // No Forge backend (`--llvm`, a broken installation): host code
+        // looks like target code, and all of it keeps every setting.
+        ctx.backend = None;
+        ctx.cross = false;
+        ctx.unwind = false;
+        for args in [lib, script, proc_macro] {
+            assert_eq!(scope(&ctx, args), ConfigScope::Target, "{args}");
+        }
+        assert_eq!(scope(&ctx, check), ConfigScope::Check);
+    }
+
+    #[test]
+    fn every_scope_marks_a_fingerprint_as_forge_s() {
+        for scope in ConfigScope::ALL {
+            let dep_info = format!("\u{1}main.rs\0{}\0deadbeef", scope.env());
+            assert!(ConfigScope::recorded_in(dep_info.as_bytes()), "{scope:?}");
+        }
+        assert!(!ConfigScope::recorded_in(b"\x01main.rs\0USER_SETTING\0value"));
+        let names: HashSet<&str> = ConfigScope::ALL.iter().map(|s| s.env()).collect();
+        assert_eq!(names.len(), ConfigScope::ALL.len());
     }
 
     fn args(s: &str) -> Vec<String> {
@@ -5660,6 +7721,7 @@ mod tests {
                     backend_id: "plugin-hash-1".into(),
                     threads: None,
                     llvm_threads: None,
+                    adaptive_threads: false,
                     session: None,
                     unwind: false,
                     cross: false,
@@ -5667,12 +7729,14 @@ mod tests {
                     host_macros: false,
                     workspace_root: None,
                     cold: false,
+                    fresh_profile: false,
                     rustc_bootstrap: false,
                     rustc_nightly: false,
                     allow_unstable_remap: false,
                     sysroot: None,
                     no_lld: NoLld::Off,
                     no_llvm_fallback: false,
+                    explain: false,
                 },
                 paths: Paths { out_dir: format!("{t}/release/deps"), target_dir: t, build_out: None, workspace: None },
                 env: BTreeMap::from([("CARGO_PKG_VERSION".to_string(), "1.2.3".to_string())]),
@@ -5723,6 +7787,300 @@ mod tests {
         assert_ne!(key, f.key_of(&f.cmdline()));
     }
 
+    /// The dep-info rustc writes for a probe compiled into `out`.
+    fn probe_depinfo(out: &Path, source: &str) -> String {
+        let out = out.display();
+        format!("{out}/probe.d: {source}\n\n{out}/libprobe.rmeta: {source}\n\n{source}:\n\n# env-dep:RUSTC_BOOTSTRAP\n")
+    }
+
+    /// The `OUT_DIR` of `f`'s unit as the build script of `anyhow` 1.0.87
+    /// leaves it, in `f`'s target directory: the dep-info and metadata of
+    /// its probe (compiled by this wrapper into `OUT_DIR`), the wrapper's
+    /// records of that metadata (for the file numbered `inode`), and
+    /// `generated` code.
+    fn probed_out_dir(f: &mut Fixture, inode: u32, generated: &str) -> PathBuf {
+        let out = Path::new(&f.paths.target_dir).join("release/build/foo/caa5da4c52bfe0f3/out");
+        fs::create_dir_all(&out).unwrap();
+        fs::write(out.join("probe.d"), probe_depinfo(&out, "build/probe.rs")).unwrap();
+        let rmeta = out.join("libprobe.rmeta");
+        fs::write(&rmeta, b"probe metadata").unwrap();
+        let (sha, stamp) = (hash::hex_of(b"probe metadata"), format!("16777234:{inode}:14:1796887409:520383954:1796887409:520451913"));
+        write_id_with_stamp(&rmeta, &"9".repeat(64), &sha, true, Some(&stamp));
+        write_manifest_reader_with_stamp(&rmeta, false, &sha, Some(&stamp), None);
+        fs::write(out.join("generated.rs"), generated).unwrap();
+        f.env.insert("OUT_DIR".into(), out.to_str().unwrap().into());
+        out
+    }
+
+    /// What every new worktree compiled again (`anyhow`, then `rg` above
+    /// it, in ripgrep 14.1.1): `OUT_DIR` held the same files, but two of
+    /// them spelled the checkout.
+    #[test]
+    fn out_dir_key_is_shared_by_checkouts_that_generated_the_same_files() {
+        let (mut a, mut b) = (Fixture::new("out-dir-same-a"), Fixture::new("out-dir-same-b"));
+        let out_a = probed_out_dir(&mut a, 410697468, "pub fn generated() {}");
+        let out_b = probed_out_dir(&mut b, 410699818, "pub fn generated() {}");
+        assert_ne!(out_a, out_b);
+        // Their bytes differ: the dep-info names its directory, a record
+        // the file it is about.
+        let record = |out: &Path| fs::read(id_file(&out.join("libprobe.rmeta"))).unwrap();
+        assert_ne!(fs::read(out_a.join("probe.d")).unwrap(), fs::read(out_b.join("probe.d")).unwrap());
+        assert_ne!(record(&out_a), record(&out_b));
+        assert!(is_artifact_record("/.forge-ids/libprobe.rmeta", &record(&out_a)));
+        assert!(is_artifact_record("/.forge-ids/libprobe.rmeta.manifest-reader", &fs::read(manifest_reader_file(&out_a.join("libprobe.rmeta"))).unwrap()));
+        assert_ne!(memoized_tree_state(&out_a, None), memoized_tree_state(&out_b, None));
+        // The key is the same.
+        let (spelled_a, spelled_b) = (out_a.to_str().unwrap(), out_b.to_str().unwrap());
+        assert_eq!(memoized_out_dir_state(spelled_a, None), memoized_out_dir_state(spelled_b, None));
+        assert!(memoized_out_dir_state(spelled_a, None).unwrap().1);
+        assert_eq!(a.key_of(&a.cmdline()), b.key_of(&b.cmdline()));
+        // Whatever the script's directory is called: cargo's hash of the
+        // unit is in the key by its `-C metadata`, not by this path.
+        let moved = out_b.parent().unwrap().with_file_name("0123456789abcdef");
+        fs::rename(out_b.parent().unwrap(), &moved).unwrap();
+        fs::write(moved.join("out/probe.d"), probe_depinfo(&moved.join("out"), "build/probe.rs")).unwrap();
+        b.env.insert("OUT_DIR".into(), moved.join("out").to_str().unwrap().into());
+        assert_eq!(a.key_of(&a.cmdline()), b.key_of(&b.cmdline()));
+    }
+
+    /// A directory with no record and no mention of its own path keeps the
+    /// digest it had: what is stored for it is still found.
+    #[test]
+    fn out_dir_without_its_own_path_is_hashed_as_any_tree() {
+        let mut f = Fixture::new("out-dir-plain");
+        let out = probed_out_dir(&mut f, 1, "pub fn generated() {}");
+        fs::remove_dir_all(out.join(".forge-ids")).unwrap();
+        fs::remove_file(out.join("probe.d")).unwrap();
+        fs::create_dir(out.join("sub")).unwrap();
+        fs::write(out.join("sub/bindings.rs"), "pub const N: usize = 4;").unwrap();
+        let plain = memoized_tree_state(&out, None);
+        assert!(plain.is_some());
+        assert_eq!(memoized_out_dir_state(out.to_str().unwrap(), None), plain);
+    }
+
+    #[test]
+    fn out_dir_key_follows_every_file_of_the_directory() {
+        let (mut a, mut b) = (Fixture::new("out-dir-files-a"), Fixture::new("out-dir-files-b"));
+        let out_a = probed_out_dir(&mut a, 1, "pub fn generated() {}");
+        let out = probed_out_dir(&mut b, 2, "pub fn generated() {}");
+        let shared = a.key_of(&a.cmdline());
+        assert_eq!(shared, b.key_of(&b.cmdline()));
+        let mut seen = vec![shared.clone()];
+        let mut differs = |what: &str, b: &Fixture| {
+            let key = b.key_of(&b.cmdline());
+            assert!(!seen.contains(&key), "{what} is not in the key");
+            seen.push(key);
+        };
+        // Generated code, by content.
+        fs::write(out.join("generated.rs"), "pub fn generated() -> u8 { 1 }").unwrap();
+        differs("generated code", &b);
+        fs::write(out.join("generated.rs"), "pub fn generated() {}").unwrap();
+        assert_eq!(shared, b.key_of(&b.cmdline()));
+        // What surrounds the path, in a file that names it.
+        fs::write(out.join("probe.d"), probe_depinfo(&out, "build/other.rs")).unwrap();
+        differs("the rest of a file that names OUT_DIR", &b);
+        // Another directory's path is not this one's: the file of the other
+        // checkout, byte for byte.
+        fs::copy(out_a.join("probe.d"), out.join("probe.d")).unwrap();
+        differs("the path of another OUT_DIR", &b);
+        fs::write(out.join("probe.d"), probe_depinfo(&out, "build/probe.rs")).unwrap();
+        assert_eq!(shared, b.key_of(&b.cmdline()));
+        // A file's name, a new file, a file further down.
+        fs::rename(out.join("generated.rs"), out.join("renamed.rs")).unwrap();
+        differs("a file's name", &b);
+        fs::write(out.join("generated.rs"), "pub fn generated() {}").unwrap();
+        differs("a new file", &b);
+        fs::create_dir_all(out.join("sub/dir")).unwrap();
+        fs::write(out.join("sub/dir/table.bin"), [0u8, 159, 146, 150]).unwrap();
+        differs("a file in a subdirectory", &b);
+        fs::write(out.join("sub/dir/table.bin"), [0u8, 159, 146, 151]).unwrap();
+        differs("a binary file's content", &b);
+        // The artifact a record is about.
+        fs::write(out.join("libprobe.rmeta"), b"other metadata").unwrap();
+        differs("the probe's metadata", &b);
+        // Only the wrapper's records are left out: not a record anywhere
+        // else, nor anything else where the records are.
+        fs::copy(id_file(&out.join("libprobe.rmeta")), out.join("libprobe.rmeta.id")).unwrap();
+        differs("a record outside .forge-ids", &b);
+        fs::write(out.join(".forge-ids/generated.rs"), "pub fn generated() {}").unwrap();
+        differs("generated code in .forge-ids", &b);
+        fs::write(id_file(&out.join("libprobe.rmeta")), "3\tnot a record\n").unwrap();
+        differs("what is not a record", &b);
+    }
+
+    #[test]
+    fn out_dir_relative_digest_only_matches_the_same_file_elsewhere() {
+        let (a, b) = ("/work/a/target/release/build/foo/1/out", "/work/b/target/release/build/foo/1/out");
+        let digest = |text: &str, out: &str| out_dir_relative_digest(text.as_bytes(), out);
+        // A file that does not name the directory is hashed as it is.
+        assert_eq!(digest("pub fn generated() {}", a), None);
+        assert_eq!(digest("", a), None);
+        assert_eq!(digest("/work/a/target/release/build/foo/1", a), None);
+        assert_eq!(digest("anything", ""), None);
+        let file = |out: &str| format!("{out}/probe.d: build/probe.rs\n\n{out}/libprobe.rmeta: build/probe.rs\n");
+        assert!(digest(&file(a), a).is_some());
+        assert_eq!(digest(&file(a), a), digest(&file(b), b));
+        // The file of another checkout is not this one's.
+        assert_eq!(digest(&file(a), b), None);
+        assert_ne!(digest(&format!("{}{b}", file(a)), a), digest(&format!("{}{a}", file(b)), b));
+        // Only the same text around the same occurrences: a placeholder
+        // written out, a path more or less, or text moved across a path
+        // is another file.
+        for (in_a, in_b) in [
+            (format!("{a} $OUT_DIR"), format!("$OUT_DIR {b}")),
+            (format!("{a}{a}"), b.to_owned()),
+            (format!("{a}{a}"), format!("{b} {b}")),
+            (format!("x{a}"), format!("{b}x")),
+            (format!("ab{a}c"), format!("a{b}bc")),
+            (format!("{a}/x"), format!("{b}/y")),
+            (a.to_owned(), format!("{b}\n")),
+        ] {
+            assert!(digest(&in_a, a).is_some() && digest(&in_b, b).is_some());
+            assert_ne!(digest(&in_a, a), digest(&in_b, b), "{in_a:?} and {in_b:?}");
+        }
+        // And never the digest of a file hashed as it is.
+        assert_ne!(digest(a, a), Some(hash::hex_of(b"")));
+        assert_ne!(digest(a, a), Some(hash::hex_of(a.as_bytes())));
+    }
+
+    #[test]
+    fn only_the_wrappers_own_records_are_left_out_of_an_out_dir() {
+        let sha = "a".repeat(64);
+        let stamp = "16777234:410697468:6551:1796887409:520383954:1796887409:520451913";
+        let id = format!("3\t{sha}\t{sha}\t1\t{stamp}\n");
+        for record in [id.clone(), format!("2\t{sha}\t{sha}\t0\n"), format!("3\t{sha}\t\t0\t{stamp}\n"), format!("2\t0\t{sha}\t{stamp}\n"), format!("2\t1\t{sha}\n"), format!("1\t0\t{stamp}\n")] {
+            assert!(is_artifact_record("/.forge-ids/libprobe.rmeta", record.as_bytes()), "{record:?}");
+            assert!(is_artifact_record("/probe/.forge-ids/libprobe.rmeta.manifest-reader", record.as_bytes()), "{record:?}");
+        }
+        // Not anywhere else.
+        for name in ["/libprobe.rmeta", "/.forge-ids", "/.forge-ids/sub/libprobe.rmeta", "/.forge-ids-2/libprobe.rmeta", "/x.forge-ids/libprobe.rmeta"] {
+            assert!(!is_artifact_record(name, id.as_bytes()), "{name}");
+        }
+        // And nothing else.
+        let long = format!("3\t{}\t{sha}\n", "a".repeat(600));
+        for text in [
+            "", "\n", "3\n", "3\t1\n", "pub fn generated() {}\n", "3\tpub fn generated() {}\t1\n", "4\t0\t1:2:3\n", "0\t0\t1:2:3\n",
+            "3\t0\t1:2:3", "3\t0\t1:2:3\n3\t0\t1:2:3\n", "3\t0\t1:2:3\r\n", "3\t0\t1\t2\t3\t4\n", "3\t0\t/work/target\n", long.as_str(),
+        ] {
+            assert!(!is_artifact_record("/.forge-ids/libprobe.rmeta", text.as_bytes()), "{text:?}");
+        }
+        assert!(!is_artifact_record("/.forge-ids/libprobe.rmeta", b"3\t0\t\xff\n"));
+    }
+
+    /// One pass over the files of an `OUT_DIR` answers for the plain tree
+    /// too, and the answers are found again.
+    #[test]
+    #[cfg(unix)]
+    fn out_dir_state_is_remembered_with_the_plain_tree() {
+        let mut f = Fixture::new("out-dir-memo");
+        let out = probed_out_dir(&mut f, 1, "pub fn generated() {}");
+        let spelled = out.to_str().unwrap();
+        let memo = f.dir.join("memo");
+        let answers = || fs::read_dir(&memo).map_or(0, |rd| rd.count());
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        let (plain, relative) = (memoized_tree_state(&out, None).unwrap(), memoized_out_dir_state(spelled, None).unwrap());
+        assert_ne!(plain, relative);
+        assert_eq!(memoized_out_dir_state(spelled, Some(&memo)).unwrap(), relative);
+        assert_eq!(answers(), 2);
+        // Neither lookup reads a file again, and each takes its own answer.
+        for e in fs::read_dir(&memo).unwrap() {
+            let path = e.unwrap().path();
+            let planted = if path.file_name().unwrap().to_str().unwrap().starts_with("out-dir-") { "1" } else { "0" };
+            fs::write(path, planted.repeat(64)).unwrap();
+        }
+        assert_eq!(memoized_out_dir_state(spelled, Some(&memo)).unwrap().0, "1".repeat(64));
+        assert_eq!(memoized_tree_state(&out, Some(&memo)).unwrap().0, "0".repeat(64));
+        // The answer is for one spelling of the path.
+        let other = f.dir.join("elsewhere");
+        std::os::unix::fs::symlink(&out, &other).unwrap();
+        let respelled = memoized_out_dir_state(other.to_str().unwrap(), Some(&memo)).unwrap();
+        assert_ne!(respelled.0, "1".repeat(64));
+        assert_eq!(respelled, memoized_out_dir_state(other.to_str().unwrap(), None).unwrap());
+        assert_eq!(memoized_tree_state(&out, Some(&memo)).unwrap(), plain);
+        // A change asks for another one.
+        fs::write(out.join("generated.rs"), "pub fn generated() -> u8 { 1 }").unwrap();
+        let changed = memoized_out_dir_state(spelled, Some(&memo)).unwrap();
+        assert_ne!(changed.0, "1".repeat(64));
+        assert_ne!(changed, relative);
+        assert_eq!(changed, memoized_out_dir_state(spelled, None).unwrap());
+        // The whole key, with the build's memo.
+        f.ctx.session = Some(f.dir.join("session"));
+        let with_memo = f.key_of(&f.cmdline());
+        f.ctx.session = None;
+        assert_eq!(with_memo, f.key_of(&f.cmdline()));
+    }
+
+    /// An `OUT_DIR` outside the target directory is hashed as it is: no
+    /// check would catch its path in an output.
+    #[test]
+    fn out_dir_outside_the_target_directory_is_keyed_by_its_raw_bytes() {
+        let (mut a, mut b) = (Fixture::new("out-dir-outside-a"), Fixture::new("out-dir-outside-b"));
+        for f in [&mut a, &mut b] {
+            let out = f.dir.join("elsewhere/out");
+            fs::create_dir_all(&out).unwrap();
+            fs::write(out.join("probe.d"), probe_depinfo(&out, "build/probe.rs")).unwrap();
+            f.env.insert("OUT_DIR".into(), out.to_str().unwrap().into());
+        }
+        assert_ne!(a.key_of(&a.cmdline()), b.key_of(&b.cmdline()));
+        // Nor one whose name merely starts like the target directory's.
+        for f in [&mut a, &mut b] {
+            let out = PathBuf::from(format!("{}-2/out", f.paths.target_dir));
+            fs::create_dir_all(&out).unwrap();
+            fs::write(out.join("probe.d"), probe_depinfo(&out, "build/probe.rs")).unwrap();
+            f.env.insert("OUT_DIR".into(), out.to_str().unwrap().into());
+        }
+        assert_ne!(a.key_of(&a.cmdline()), b.key_of(&b.cmdline()));
+    }
+
+    /// A unit that holds the path of its `OUT_DIR` is not given to another
+    /// checkout, by its first-level key or not: generated code that spells
+    /// the path is in the second-level key by its bytes.
+    #[test]
+    fn generated_code_that_spells_out_dir_stays_in_the_second_level_key() {
+        let (mut a, mut b) = (Fixture::new("out-dir-literal-a"), Fixture::new("out-dir-literal-b"));
+        let second_level = |f: &mut Fixture, inode| {
+            let out = probed_out_dir(f, inode, "");
+            fs::write(out.join("generated.rs"), format!("pub const DIR: &str = \"{}\";\n", out.display())).unwrap();
+            let k1 = f.key_of(&f.cmdline());
+            // As `Unit::put` hashes what dep-info lists.
+            let paths = Paths {
+                target_dir: f.paths.target_dir.clone(),
+                out_dir: f.paths.out_dir.clone(),
+                build_out: Some((out.to_str().unwrap().to_owned(), "/forge-out-dir/foo".into())),
+                workspace: None,
+            };
+            let listed = out.join("generated.rs");
+            let stored = paths.norm_input(listed.to_str().unwrap()).into_owned();
+            let sha = file_sha(&paths.resolve_input(&stored).unwrap()).unwrap();
+            let k2 = level2_key(&k1, &[(stored.clone(), sha.clone())], &[]);
+            (k1, stored, sha, k2)
+        };
+        let (k1_a, stored_a, sha_a, k2_a) = second_level(&mut a, 1);
+        let (k1_b, stored_b, sha_b, k2_b) = second_level(&mut b, 2);
+        // The same file but for the path: one first-level key, one name.
+        assert_eq!(k1_a, k1_b);
+        assert_eq!(stored_a, stored_b);
+        assert!(stored_a.starts_with("$OUT_DIR") && stored_a.ends_with("generated.rs"), "{stored_a}");
+        // But not the same bytes: no unit of the one is found from the other.
+        assert_ne!(sha_a, sha_b);
+        assert_ne!(k2_a, k2_b);
+    }
+
+    /// And an output that holds the path (`env!("OUT_DIR")` in a string, a
+    /// generated constant) is not stored at all.
+    #[test]
+    #[cfg(unix)]
+    fn output_that_holds_the_path_of_out_dir_is_not_stored() {
+        let mut c = Checkout::new("out-dir-baked");
+        let out = probed_out_dir(&mut c.f, 1, "pub fn generated() {}");
+        assert!(out.starts_with(&c.f.paths.target_dir));
+        assert_eq!(c.compile(&format!("const DIR: &str = \"{}\";", out.display()), ""), "output embeds the target directory");
+        let store = Store::new(&c.f.ctx.store_root);
+        assert_eq!(store.manifests(&c.key_in(&c.cmd, &c.root)).count(), 0);
+        assert_eq!(c.compile("no path", ""), "stored");
+        assert_eq!(store.manifests(&c.key_in(&c.cmd, &c.root)).count(), 1);
+    }
+
     #[cfg(windows)]
     #[test]
     fn late_wrapper_does_not_recreate_finished_session() {
@@ -5748,6 +8106,68 @@ mod tests {
         let marker = llvm_only_marker(&other.ctx, &inv);
         note_backend_failure(&other.ctx, &inv, &marker, Some(1), b"{\"message\":\"mismatched types\"}\n");
         assert!(!marker.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn llvm_only_markers_are_private_and_never_written_through_a_link() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let stderr = b"{\"message\":\"forge failed to compile foo.abc-cgu.0: unsupported\"}\n";
+        let reason = "forge failed to compile foo.abc-cgu.0: unsupported";
+        let mode = |p: &Path| fs::symlink_metadata(p).unwrap().permissions().mode() & 0o777;
+        let f = Fixture::new("private-markers");
+        let cmd = f.cmdline();
+        let inv = parse_invocation(&cmd).unwrap();
+        let marker = llvm_only_marker(&f.ctx, &inv);
+        let llvm_only = marker.parent().unwrap();
+
+        // A fresh store's: in a private directory, private itself.
+        note_backend_failure(&f.ctx, &inv, &marker, Some(101), stderr);
+        assert_eq!(marker_reason(&marker), reason);
+        assert_eq!(mode(llvm_only), 0o700);
+        assert_eq!(mode(&marker), 0o600);
+
+        // A link planted where the marker goes is replaced: neither the file
+        // it names nor a missing one is written.
+        let victim = f.dir.join("victim");
+        fs::write(&victim, "kept").unwrap();
+        let missing = f.dir.join("missing");
+        for target in [&victim, &missing] {
+            fs::remove_file(&marker).unwrap();
+            symlink(target, &marker).unwrap();
+            note_backend_failure(&f.ctx, &inv, &marker, Some(101), stderr);
+            assert!(fs::symlink_metadata(&marker).unwrap().is_file(), "{}", target.display());
+            assert_eq!(mode(&marker), 0o600);
+            assert_eq!(marker_reason(&marker), reason);
+        }
+
+        // The same for the markers of proc-macros given back to LLVM...
+        fs::remove_file(&marker).unwrap();
+        symlink(&missing, &marker).unwrap();
+        let done = demote_host_macros(&f.ctx, &[HostRecord::of(&inv, &marker)], "why");
+        assert_eq!(done.markers, [marker.file_name().unwrap().to_string_lossy()]);
+        assert!(fs::symlink_metadata(&marker).unwrap().is_file());
+        assert_eq!(mode(&marker), 0o600);
+        assert_eq!(marker_reason(&marker), "why");
+
+        // ... and their log, which is appended to, never through a link.
+        let log = host_log(&f.ctx.store_root, &f.ctx.rustc_id, &f.ctx.backend_id);
+        assert_eq!(fs::read_to_string(&log).unwrap(), "foo\twhy\n");
+        assert_eq!(mode(&log), 0o600);
+        fs::remove_file(&log).unwrap();
+        symlink(&victim, &log).unwrap();
+        host_log_append(&f.ctx, "foo\twhy\n");
+        assert_eq!(fs::read_to_string(&victim).unwrap(), "kept");
+        assert!(!missing.exists());
+
+        // Nor through a link to a directory in place of the markers'.
+        let elsewhere = f.dir.join("elsewhere");
+        fs::create_dir(&elsewhere).unwrap();
+        fs::remove_dir_all(llvm_only).unwrap();
+        symlink(&elsewhere, llvm_only).unwrap();
+        note_backend_failure(&f.ctx, &inv, &marker, Some(101), stderr);
+        host_log_append(&f.ctx, "foo\twhy\n");
+        assert_eq!(fs::read_dir(&elsewhere).unwrap().count(), 0);
     }
 
     #[test]
@@ -5806,6 +8226,374 @@ mod tests {
         assert!(reason.starts_with("the backend panicked at crates/forge-opt/src/lib.rs:390:13: forge-opt: pass `jump_thread`"), "{reason}");
         let log = fs::read_to_string(&session).unwrap();
         assert_eq!(log, format!("fallback\tfoo\t0\t0\t{reason}\n"));
+    }
+
+    #[test]
+    fn failures_are_told_from_what_rustc_prints() {
+        let failing: [&[u8]; 6] = [
+            br#"{"$message_type":"diagnostic","message":"mismatched types","code":{"code":"E0308","explanation":null},"level":"error","spans":[]}"#,
+            br#"{"$message_type":"diagnostic","message":"forge failed to compile foo.abc-cgu.0: unsupported","code":null,"level":"error","spans":[]}"#,
+            br#"{"$message_type":"diagnostic","message":"the compiler unexpectedly panicked","code":null,"level":"error: internal compiler error","spans":[]}"#,
+            b"error[E0308]: mismatched types\n",
+            b"thread 'rustc' (256330168) panicked at crates/rustc_codegen_forge/src/lib.rs:366:13:\n",
+            b"thread '<unnamed>' panicked at src/lib.rs:1:1:\n",
+        ];
+        for line in failing {
+            assert!(starts_failure(line), "{}", String::from_utf8_lossy(line));
+        }
+        let passing: [&[u8]; 7] = [
+            br#"{"$message_type":"artifact","artifact":"/t/libfoo-abc.rmeta","emit":"metadata"}"#,
+            // A warning: its children's levels come after its own.
+            br#"{"$message_type":"diagnostic","message":"unused variable","code":null,"level":"warning","spans":[],"children":[{"message":"x","code":null,"level":"error","spans":[]}]}"#,
+            // What a message says is escaped.
+            br#"{"$message_type":"diagnostic","message":"say \"level\":\"error\"","code":null,"level":"warning","spans":[]}"#,
+            br#"{"$message_type":"future_incompat","future_incompat_report":[]}"#,
+            b"warning: unused variable: `x`\n",
+            b"  thread 'rustc' panicked at a.rs:1:1:\n",
+            b"\n",
+        ];
+        for line in passing {
+            assert!(!starts_failure(line), "{}", String::from_utf8_lossy(line));
+        }
+    }
+
+    /// The fake rustc of the tests below: `/bin/sh -c <script>`.
+    #[cfg(unix)]
+    fn sh(script: &str) -> (Vec<String>, Vec<String>) {
+        (vec!["/bin/sh".into()], vec!["-c".into(), script.into()])
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn what_follows_a_failure_waits_and_what_cargo_has_is_not_passed_on_again() {
+        let artifact = r#"{"$message_type":"artifact","artifact":"x.rmeta","emit":"metadata"}"#;
+        let warning = r#"{"$message_type":"diagnostic","message":"w","code":null,"level":"warning"}"#;
+        let script = format!("printf '%s\\n' '{artifact}' '{warning}' '' \"thread 'rustc' (7) panicked at a.rs:1:2:\" boom >&2; exit 101");
+        let (compiler, args) = sh(&script);
+        let run = |forward: &mut Forward| run_rustc(&compiler, &args, &[], None, false, None, None, None, forward, |_| {}, |_| {}).unwrap();
+        // From the empty line before the panic on.
+        let mut forward = Forward { hold_failure: true, ..Forward::default() };
+        let (exit, stderr, _) = run(&mut forward);
+        assert_eq!(exit.code, Some(101));
+        let held = forward.held.clone().unwrap();
+        assert_eq!(held, Held { from: artifact.len() + warning.len() + 2, passed: vec![] });
+        assert_eq!(held.told(&stderr).collect::<Vec<_>>(), [format!("{artifact}\n").as_bytes(), format!("{warning}\n").as_bytes()]);
+        assert_eq!(held.kept(&stderr), b"\nthread 'rustc' (7) panicked at a.rs:1:2:\nboom\n");
+        // A unit that is not retried holds nothing back.
+        let mut forward = Forward::default();
+        assert_eq!(run(&mut forward).1, stderr);
+        assert_eq!(forward.held, None);
+        // An empty line not followed by a failure goes on.
+        let (compiler, args) = sh("printf '%s\\n' a '' b >&2");
+        let mut forward = Forward { hold_failure: true, ..Forward::default() };
+        let (exit, stderr, _) = run_rustc(&compiler, &args, &[], None, false, None, None, None, &mut forward, |_| {}, |_| {}).unwrap();
+        assert_eq!((exit.code, forward.held.clone(), stderr.as_slice()), (Some(0), None, b"a\n\nb\n".as_slice()));
+        // Held back or not, the metadata goes on as it comes: a proc-macro
+        // that prints `error` does not keep cargo from starting the
+        // dependents. What follows it waits, as the line before it does.
+        let noisy = "error: printed by a proc-macro";
+        let (compiler, args) = sh(&format!("printf '%s\\n' '{noisy}' '{artifact}' '{warning}' >&2"));
+        let mut forward = Forward { hold_failure: true, ..Forward::default() };
+        let mut passed = Vec::new();
+        let (exit, stderr, _) = run_rustc(&compiler, &args, &[], None, false, None, None, None, &mut forward, |line| passed.push(line.to_vec()), |_| {}).unwrap();
+        assert_eq!(exit.code, Some(0));
+        assert_eq!(passed, [format!("{artifact}\n").into_bytes()]);
+        let held = forward.held.clone().unwrap();
+        let at = noisy.len() + 1;
+        assert_eq!((held.from, held.passed.len()), (0, 1));
+        assert_eq!(held.passed[0], at..at + artifact.len() + 1);
+        assert_eq!(held.told(&stderr).collect::<Vec<_>>(), [format!("{artifact}\n").as_bytes()]);
+        assert_eq!(held.kept(&stderr), format!("{noisy}\n{warning}\n").into_bytes());
+        // A retry's metadata and dep-info, in a directory of its own, do not
+        // go on: cargo has the metadata it started the dependents with.
+        let own = r#"{"$message_type":"artifact","artifact":"/own/x.rmeta","emit":"metadata"}"#;
+        let own_d = r#"{"$message_type":"artifact","artifact":"/own/x.d","emit":"dep-info"}"#;
+        let rlib = r#"{"$message_type":"artifact","artifact":"/out/x.rlib","emit":"link"}"#;
+        let (compiler, args) = sh(&format!("printf '%s\\n' '{own_d}' '{own}' '{rlib}' >&2"));
+        let mut forward = Forward { hidden: Some(Path::new("/own")), ..Forward::default() };
+        let mut passed = Vec::new();
+        let (_, stderr, _) = run_rustc(&compiler, &args, &[], None, false, None, None, None, &mut forward, |line| passed.push(line.to_vec()), |_| {}).unwrap();
+        assert_eq!(passed, [format!("{rlib}\n").into_bytes()]);
+        assert_eq!(stderr, format!("{own_d}\n{own}\n{rlib}\n").into_bytes());
+        // A retry's: the lines cargo has are counted off, once each.
+        let first = format!("{artifact}\n{warning}\n{warning}\n");
+        let mut forward = Forward::default();
+        for line in first.as_bytes().split_inclusive(|&b| b == b'\n') {
+            *forward.seen.entry(line).or_default() += 1;
+        }
+        let (compiler, args) = sh(&format!("printf '%s\\n' '{artifact}' '{warning}' new >&2"));
+        run_rustc(&compiler, &args, &[], None, false, None, None, None, &mut forward, |_| {}, |_| {}).unwrap();
+        let left = format!("{warning}\n");
+        assert_eq!(forward.seen, HashMap::from([(left.as_bytes(), 1)]));
+    }
+
+    /// A unit Forge compiles, with a fake rustc whose script `script` is
+    /// run; what it did is in `calls` (`__FORGE_LLVM_CODEGEN` on each run).
+    #[cfg(unix)]
+    struct RetryCase {
+        f: Fixture,
+        calls: PathBuf,
+        session: PathBuf,
+        out: String,
+    }
+
+    #[cfg(unix)]
+    impl RetryCase {
+        fn new(name: &str) -> RetryCase {
+            let mut f = Fixture::new(name);
+            let session = f.dir.join("session");
+            fs::File::create_new(&session).unwrap();
+            f.ctx.session = Some(session.clone());
+            let calls = f.dir.join("calls");
+            let out = f.paths.out_dir.clone();
+            RetryCase { f, calls, session, out }
+        }
+
+        /// The script: writes the metadata (`meta`, `retry_meta` when LLVM
+        /// compiles) where `--emit` says, then fails as `failure` says unless
+        /// LLVM compiles. A retry leaves a hard link to the metadata of the
+        /// first attempt (`before`), and its arguments (`retry-args`).
+        fn script(&self, failure: &str, retry_meta: &str) -> String {
+            let (out, calls, dir) = (&self.out, self.calls.display(), self.f.dir.display());
+            format!(
+                r#"echo "${{__FORGE_LLVM_CODEGEN:-0}}" >> {calls}
+                if [ "${{__FORGE_LLVM_CODEGEN:-0}}" = 1 ]; then meta='{retry_meta}'; else meta=meta; fi
+                rmeta={out}/libfoo-abc.rmeta
+                for arg in "$0" "$@"; do case $arg in --emit=metadata=*) rmeta=${{arg#--emit=metadata=}}; rmeta=${{rmeta%%,*}} ;; esac; done
+                if [ "${{__FORGE_LLVM_CODEGEN:-0}}" = 1 ]; then ln -f {out}/libfoo-abc.rmeta {dir}/before; printf '%s\n' "$0" "$@" > {dir}/retry-args; fi
+                printf '%s' "$meta" > "$rmeta"
+                printf '{{"$message_type":"artifact","artifact":"%s","emit":"metadata"}}\n' "$rmeta" >&2
+                printf '%s\n' '{{"$message_type":"diagnostic","message":"unused variable","code":null,"level":"warning"}}' >&2
+                if [ "${{__FORGE_LLVM_CODEGEN:-0}}" != 1 ] && [ -n '{failure}' ]; then printf '%s\n' '{failure}' >&2; exit 101; fi
+                printf rlib > {out}/libfoo-abc.rlib
+                printf '%s\n' '{{"$message_type":"artifact","artifact":"{out}/libfoo-abc.rlib","emit":"link"}}' >&2"#
+            )
+        }
+
+        /// Compiles the unit with `ctx`'s settings: its exit code, and the
+        /// value of `__FORGE_LLVM_CODEGEN` in each rustc it ran.
+        fn compile(&self, ctx: &Ctx, script: &str) -> (i32, String) {
+            self.compile_with(ctx, script, &[])
+        }
+
+        /// [`RetryCase::compile`], with these arguments after the script's.
+        fn compile_with(&self, ctx: &Ctx, script: &str, extra: &[String]) -> (i32, String) {
+            let _ = fs::remove_file(&self.calls);
+            let cmd = self.f.cmdline();
+            let inv = parse_invocation(&cmd).unwrap();
+            let marker = llvm_only_marker(ctx, &inv);
+            let store = Store::new(&ctx.store_root);
+            let unit = Unit {
+                llvm_only_marker: Some(&marker),
+                uses_forge: true,
+                inline_retry: retries_inline(ctx, &inv, true),
+                ctx,
+                inv: &inv,
+                paths: &self.f.paths,
+                store: &store,
+                k1: "k1-of-foo".into(),
+                complete: true,
+                sdkroot: None,
+                clippy: false,
+                incr: IncrementalPlan::default(),
+                key_parts: None,
+            };
+            let (compiler, args) = sh(script);
+            let code = unit.compile(&compiler, &args, extra, None, &HashMap::new());
+            (code, fs::read_to_string(&self.calls).unwrap_or_default())
+        }
+
+        /// The arguments the retry was given after the script's.
+        fn retry_args(&self) -> Vec<String> {
+            fs::read_to_string(self.f.dir.join("retry-args")).unwrap().lines().map(str::to_owned).collect()
+        }
+
+        fn rmeta(&self) -> PathBuf {
+            Path::new(&self.out).join("libfoo-abc.rmeta")
+        }
+
+        fn marker(&self, ctx: &Ctx) -> PathBuf {
+            llvm_only_marker(ctx, &parse_invocation(&self.f.cmdline()).unwrap())
+        }
+
+        fn log(&self) -> String {
+            fs::read_to_string(&self.session).unwrap()
+        }
+    }
+
+    #[cfg(unix)]
+    const UNSUPPORTED: &str = r#"{"$message_type":"diagnostic","message":"forge failed to compile foo.abc-cgu.0: unsupported","code":null,"level":"error"}"#;
+
+    #[cfg(unix)]
+    #[test]
+    fn a_unit_the_backend_fails_on_is_compiled_with_llvm_in_the_same_call() {
+        use std::os::unix::fs::MetadataExt;
+        let c = RetryCase::new("llvm-retry");
+        let (code, calls) = c.compile(&c.f.ctx, &c.script(UNSUPPORTED, "meta"));
+        assert_eq!((code, calls.as_str()), (0, "0\n1\n"), "{}", c.log());
+        // Recorded as before: the next builds give the unit to LLVM.
+        let reason = "forge failed to compile foo.abc-cgu.0: unsupported";
+        assert_eq!(marker_reason(&c.marker(&c.f.ctx)), reason);
+        // The front-end says so, and runs cargo once: no `fallback` line.
+        let log = c.log();
+        assert!(log.starts_with(&format!("{LLVM_RETRY}\tfoo\t0\t0\t{reason}\nmiss\tfoo\t0\t")), "{log}");
+        assert!(!log.contains("fallback"), "{log}");
+        assert_eq!(fs::read(format!("{}/libfoo-abc.rlib", c.out)).unwrap(), b"rlib");
+        // LLVM's outputs are not stored under the key of Forge's.
+        assert!(Store::new(&c.f.ctx.store_root).manifests("k1-of-foo").next().is_none());
+        // The metadata cargo was told about is the first attempt's file, as
+        // it was: the retry wrote its own somewhere else, now removed.
+        let (rmeta, before) = (fs::metadata(c.rmeta()).unwrap(), fs::metadata(c.f.dir.join("before")).unwrap());
+        assert_eq!((rmeta.ino(), rmeta.mtime(), rmeta.mtime_nsec(), rmeta.nlink()), (before.ino(), before.mtime(), before.mtime_nsec(), 2));
+        assert_eq!(fs::read(c.rmeta()).unwrap(), b"meta");
+        let args = c.retry_args();
+        let emit = args.iter().find_map(|a| a.strip_prefix("--emit=metadata=")).expect("the retry's metadata goes elsewhere");
+        let (own, depinfo) = emit.split_once(",dep-info=").unwrap();
+        assert_eq!(Path::new(own).file_name().unwrap(), "libfoo-abc.rmeta");
+        assert_eq!(Path::new(depinfo).file_name().unwrap(), "foo-abc.d");
+        assert_eq!(Path::new(own).parent(), Path::new(depinfo).parent());
+        assert!(!Path::new(own).parent().unwrap().exists(), "{own}");
+        // Nor does its id say that Forge compiled it: the crates compiled
+        // against it from now on take its bytes.
+        assert!(!id_file(&c.rmeta()).exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_retry_s_incremental_directory_is_a_new_one_in_cargo_s() {
+        let c = RetryCase::new("llvm-retry-incremental");
+        let cargo_s = c.f.dir.join("proj/target/release/incremental");
+        let (code, _) = c.compile_with(&c.f.ctx, &c.script(UNSUPPORTED, "meta"), &[format!("-Cincremental={}", cargo_s.display())]);
+        assert_eq!(code, 0, "{}", c.log());
+        let args = c.retry_args();
+        let ours = args.iter().filter_map(|a| a.strip_prefix("-Cincremental=")).next_back().unwrap();
+        let ours = Path::new(ours);
+        assert_eq!(ours.parent(), Some(cargo_s.as_path()));
+        assert!(ours.file_name().unwrap().to_str().unwrap().starts_with(FRESH_INCREMENTAL_PREFIX), "{}", ours.display());
+        assert!(!ours.exists() && cargo_s.is_dir());
+        // Forge's own fresh directory in it: the new one is next to it.
+        let fresh = cargo_s.join(format!("{FRESH_INCREMENTAL_PREFIX}1-0"));
+        let (code, _) = c.compile_with(&c.f.ctx, &c.script(UNSUPPORTED, "meta"), &["-C".into(), format!("incremental={}", fresh.display())]);
+        assert_eq!(code, 0, "{}", c.log());
+        let args = c.retry_args();
+        let ours = args.iter().filter_map(|a| a.strip_prefix("-Cincremental=")).next_back().unwrap();
+        assert_eq!(Path::new(ours).parent(), Some(cargo_s.as_path()));
+        assert_ne!(Path::new(ours), fresh);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_retry_that_writes_other_metadata_is_not_used() {
+        let c = RetryCase::new("llvm-retry-other-meta");
+        let (code, calls) = c.compile(&c.f.ctx, &c.script(UNSUPPORTED, "other"));
+        assert_eq!((code, calls.as_str()), (101, "0\n1\n"));
+        assert_eq!(fs::read(c.rmeta()).unwrap(), b"meta");
+        // As without the retry: the front-end runs cargo again.
+        let log = c.log();
+        assert!(log.starts_with("fallback\tfoo\t0\t0\tforge failed to compile foo.abc-cgu.0: unsupported\n"), "{log}");
+        assert!(!log.contains(LLVM_RETRY), "{log}");
+        assert!(c.marker(&c.f.ctx).exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_crate_s_own_errors_are_not_retried() {
+        let c = RetryCase::new("llvm-retry-user-error");
+        let error = r#"{"$message_type":"diagnostic","message":"mismatched types","code":{"code":"E0308","explanation":null},"level":"error"}"#;
+        let (code, calls) = c.compile(&c.f.ctx, &c.script(error, "meta"));
+        assert_eq!((code, calls.as_str()), (101, "0\n"));
+        assert!(!c.marker(&c.f.ctx).exists());
+        assert_eq!(c.log(), "");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn no_llvm_fallback_fails_without_a_retry() {
+        let c = RetryCase::new("llvm-retry-refused");
+        let strict = Ctx { no_llvm_fallback: true, ..c.f.ctx.clone() };
+        let (code, calls) = c.compile(&strict, &c.script(UNSUPPORTED, "meta"));
+        assert_eq!((code, calls.as_str()), (101, "0\n"));
+        assert!(!c.marker(&strict).exists());
+        assert_eq!(c.log(), "refused\tfoo\t0\t0\tforge failed to compile foo.abc-cgu.0: unsupported\n");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn host_macros_keep_the_inline_retry_for_target_code() {
+        let c = RetryCase::new("llvm-retry-host");
+        let host = Ctx { host_macros: true, ..c.f.ctx.clone() };
+        // Target code the backend fails on: LLVM compiles it within the
+        // same call, as without the option.
+        let (code, calls) = c.compile(&host, &c.script(UNSUPPORTED, "meta"));
+        assert_eq!((code, calls.as_str()), (0, "0\n1\n"), "{}", c.log());
+        assert!(c.log().starts_with(&format!("{LLVM_RETRY}\tfoo\t")), "{}", c.log());
+        // Not host code: its record must say who compiled it, and its
+        // failures take two builds to sort out.
+        let mac = c.f.cmdline().replace("-C panic=abort ", "").replace("--crate-type lib", "--crate-type proc-macro");
+        let mac = parse_invocation(&mac).unwrap();
+        assert!(mac.host_code(&host) && retries_inline(&c.f.ctx, &mac, true) && !retries_inline(&host, &mac, true));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_unit_forge_compiles_runs_rustc_once() {
+        let c = RetryCase::new("llvm-retry-happy");
+        let (code, calls) = c.compile(&c.f.ctx, &c.script("", "meta"));
+        assert_eq!((code, calls.as_str()), (0, "0\n"));
+        assert!(!c.marker(&c.f.ctx).exists());
+        let log = c.log();
+        assert!(log.starts_with("miss\tfoo\t") && !log.contains(LLVM_RETRY), "{log}");
+        assert!(id_file(&c.rmeta()).exists());
+    }
+
+    #[test]
+    fn only_a_retry_gives_the_plugin_its_llvm_switch() {
+        // Not passed on from the environment: LLVM's code would be stored
+        // under the keys of Forge's.
+        let cmd = command(&["rustc".into()], &[], &[], None, false);
+        assert!(cmd.get_envs().any(|(name, value)| name == LLVM_CODEGEN_ENV && value.is_none()));
+    }
+
+    #[test]
+    fn a_retry_starts_from_clean_outputs_and_a_new_incremental_directory() {
+        let f = Fixture::new("llvm-retry-cleanup");
+        let cmd = f.cmdline();
+        let inv = parse_invocation(&cmd).unwrap();
+        let out = Path::new(&f.paths.out_dir);
+        let left = ["libfoo-abc.forge-lto", "foo-abc.foo.1a2b3c-cgu.0.rcgu.o", "foo-abc.foo.1a2b3c-cgu.1.rcgu.bc"];
+        let kept = ["foo-abc.d", "libfoo-abc.rlib", "libfoo-abc.rmeta", "foo-abcd.x.rcgu.o", "libdep-1.rmeta"];
+        for name in left.iter().chain(&kept) {
+            fs::write(out.join(name), b"x").unwrap();
+        }
+        remove_partial_outputs(&inv);
+        for name in left {
+            assert!(!out.join(name).exists(), "{name}");
+        }
+        for name in kept {
+            assert!(out.join(name).exists(), "{name}");
+        }
+        let args = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let i = Some(PathBuf::from("/i"));
+        for set in [&["-C", "incremental=/i"][..], &["-Cincremental=/i"], &["--codegen", "incremental=/i"], &["--codegen=incremental=/i"]] {
+            assert_eq!(incremental_dir(&args(set)), i, "{set:?}");
+        }
+        for unset in [&["-C", "opt-level=3"][..], &["-Copt-level=3", "incremental=/i"], &[]] {
+            assert_eq!(incremental_dir(&args(unset)), None, "{unset:?}");
+        }
+        // The last one is rustc's.
+        assert_eq!(incremental_dir(&args(&["-Cincremental=/x", "-C", "incremental=/i"])), i);
+        // Cargo's response file.
+        let file = f.dir.join("args");
+        fs::write(&file, "--crate-name\nfoo\n-C\nincremental=/i\n").unwrap();
+        assert_eq!(incremental_dir(&[format!("@{}", file.display())]), i);
+        fs::write(&file, "--crate-name\nfoo\n").unwrap();
+        assert_eq!(incremental_dir(&[format!("@{}", file.display())]), None);
+        // The report of a panic, as rustc names it.
+        let said = b"error: the compiler unexpectedly panicked. This is a bug\n\n\
+            note: please attach the file at `/w/dep/rustc-ice-2026-12-11T17_55_01-34159.txt` to your bug report\n";
+        assert_eq!(ice_report(said), Some(PathBuf::from("/w/dep/rustc-ice-2026-12-11T17_55_01-34159.txt")));
+        assert_eq!(ice_report(b"note: see `/w/notes.txt` and rustc-ice-x\n"), None);
+        assert_eq!(ice_report(b"warning: unused\n"), None);
     }
 
     #[test]
@@ -5903,6 +8691,20 @@ mod tests {
         let inv = parse_invocation(&check).unwrap();
         assert!(inv.is_check() && inv.uncacheable.is_none());
         assert_eq!(f.key_of(&check), f.key_of(&check.replace("/x/incremental", "/y/incremental")));
+    }
+
+    #[test]
+    fn a_target_specification_file_is_in_the_key() {
+        let f = Fixture::new("target-spec");
+        let spec = f.dir.join("specs/my-target.json");
+        fs::create_dir_all(spec.parent().unwrap()).unwrap();
+        fs::write(&spec, "{\"arch\":\"x86_64\",\"data-layout\":\"e-m:e-p270:32:32\"}").unwrap();
+        let line = format!("{} --target {}", f.cmdline(), spec.display());
+        let key = f.key_of(&line);
+        // The same path with another specification is another target: its
+        // contents are an input no dep-info lists.
+        fs::write(&spec, "{\"arch\":\"aarch64\",\"data-layout\":\"e-m:e-p270:32:32\"}").unwrap();
+        assert_ne!(key, f.key_of(&line));
     }
 
     fn inc_check(f: &Fixture) -> String {
@@ -6147,7 +8949,7 @@ mod tests {
         let inv = parse_invocation(&line).unwrap();
         let store = Store::new(&f.ctx.store_root);
         let k1 = "a".repeat(64);
-        let unit = Unit { llvm_only_marker: None, uses_forge: false, ctx: &f.ctx, inv: &inv, paths: &f.paths, store: &store, k1: k1.clone(), complete: true, sdkroot: None, clippy: false, incr: IncrementalPlan::default() };
+        let unit = Unit { llvm_only_marker: None, uses_forge: false, inline_retry: false, ctx: &f.ctx, inv: &inv, paths: &f.paths, store: &store, k1: k1.clone(), complete: true, sdkroot: None, clippy: false, incr: IncrementalPlan::default(), key_parts: None };
         let compiler = [rustc.to_str().unwrap().to_string()];
 
         // One that is not there makes the unit incomplete.
@@ -6252,13 +9054,18 @@ mod tests {
         assert!(parse_invocation(&android).unwrap().uses_forge(&cross));
         assert!(!parse_invocation(&base).unwrap().uses_forge(&cross));
         assert!(forge(&format!("{base} --target wasm32-wasip1")));
+        assert!(forge(&format!("{base} --target wasm32-wasip1-threads")));
         assert!(forge(&format!("{base} --target wasm32-unknown-unknown")));
+        assert!(forge(&format!("{base} --target wasm32-wasip2")));
+        assert!(!forge(&format!("{base} --target wasm32-wasip3")));
         assert!(!forge(&format!("{base} --target riscv64gc-unknown-linux-gnu")));
         assert!(forge(&format!("{base} --target aarch64-apple-darwin")));
         let cb = base.replace("--crate-name foo", "--crate-name compiler_builtins");
         assert!(forge(&format!("{cb} --target aarch64-apple-darwin")));
         assert!(forge(&format!("{cb} --target x86_64-unknown-linux-gnu")));
         assert!(!forge(&format!("{cb} --target wasm32-unknown-unknown")));
+        assert!(!forge(&format!("{cb} --target wasm32-wasip2")));
+        assert!(!forge(&format!("{cb} --target wasm32-wasip1-threads")));
         assert!(is_experimental_windows("x86_64-pc-windows-gnu"));
         assert!(is_experimental_windows("x86_64-pc-windows-msvc"));
         assert!(!is_experimental_windows("aarch64-apple-darwin"));
@@ -6269,12 +9076,183 @@ mod tests {
     fn wasm_unwind_gate_requires_explicit_panic_abort() {
         let f = Fixture::new("wasm-unwind");
         let ctx = Ctx { cross: true, unwind: true, ..f.ctx.clone() };
-        for target in ["wasm32-wasip1", "wasm32-unknown-unknown"] {
+        for target in ["wasm32-wasip1", "wasm32-wasip1-threads", "wasm32-wasip2", "wasm32-unknown-unknown"] {
             let abort = format!("{} --target {target}", f.cmdline());
             let default = abort.replace("-C panic=abort", "");
             assert!(parse_invocation(&abort).unwrap().uses_forge(&ctx));
             assert!(!parse_invocation(&default).unwrap().uses_forge(&ctx));
             assert!(!parse_invocation(&format!("{abort} -Cpanic=unwind")).unwrap().uses_forge(&ctx));
+        }
+    }
+
+    /// wasm32 code that unwinds is Forge's with WebAssembly exception
+    /// handling (`try_table`), and LLVM's without: the feature as the
+    /// unit's flags leave it, the last mention winning.
+    #[test]
+    fn wasm_unwind_uses_forge_with_exception_handling() {
+        let f = Fixture::new("wasm-unwind-eh");
+        let ctx = Ctx { cross: true, unwind: true, ..f.ctx.clone() };
+        let strict = Ctx { no_llvm_fallback: true, ..ctx.clone() };
+        let eh = |flags: &str| wasm_exception_handling(flags.split_whitespace().map(|option| ("-C", option)));
+        assert!(!eh(""));
+        assert!(eh("target-feature=+exception-handling"));
+        assert!(eh("target_feature=+simd128,+exception-handling"));
+        assert!(eh("target-cpu=bleeding-edge"));
+        assert!(eh("target-cpu=bleeding-edge target-cpu=generic target-feature=+exception-handling"));
+        assert!(!eh("target-cpu=bleeding-edge target-cpu=generic"));
+        assert!(!eh("target-cpu=bleeding-edge target-feature=-exception-handling"));
+        assert!(!eh("target-feature=+exception-handling target-feature=+simd128,-exception-handling"));
+        assert!(eh("target-feature=-exception-handling,+exception-handling"));
+        assert!(!eh("target-feature=+exception-handling-x,+tail-call"));
+        for target in ["wasm32-wasip1", "wasm32-wasip1-threads", "wasm32-wasip2", "wasm32-unknown-unknown"] {
+            let abort = format!("{} --target {target}", f.cmdline());
+            let unwind = abort.replace("-C panic=abort", "");
+            for on in ["-Ctarget-feature=+exception-handling", "-C target-cpu=bleeding-edge", "-Ctarget-feature=-exception-handling,+exception-handling"] {
+                for cmd in [format!("{unwind} {on}"), format!("{abort} -Cpanic=unwind {on}"), format!("{abort} {on}")] {
+                    let inv = parse_invocation(&cmd).unwrap();
+                    assert!(inv.uses_forge(&ctx), "{cmd}");
+                    assert_eq!(inv.refused(&strict), None, "{cmd}");
+                }
+            }
+            for off in ["", "-Ctarget-feature=+exception-handling,-exception-handling", "-Ctarget-cpu=bleeding-edge -Ctarget-feature=-exception-handling"] {
+                let cmd = format!("{abort} -Cpanic=unwind {off}");
+                let inv = parse_invocation(&cmd).unwrap();
+                assert!(!inv.uses_forge(&ctx), "{cmd}");
+                let why = inv.refused(&strict).unwrap();
+                assert!(why.ends_with("only with -Ctarget-feature=+exception-handling"), "{why}");
+            }
+        }
+        // A native target unwinds whatever the feature flags say.
+        let native = format!("{} -Ctarget-feature=-exception-handling", f.cmdline().replace("-C panic=abort", ""));
+        assert!(parse_invocation(&native).unwrap().panic_allows_forge());
+    }
+
+    /// Forge compiles wasm32 code for WebAssembly 2.0 only. A unit whose
+    /// flags ask for WebAssembly 1.0 (MVP) code goes to LLVM, which honors
+    /// them; `--no-llvm-fallback` refuses it.
+    #[test]
+    fn wasm1_flags_fall_back_to_llvm() {
+        let f = Fixture::new("wasm1-flags");
+        let ctx = Ctx { cross: true, ..f.ctx.clone() };
+        let strict = Ctx { no_llvm_fallback: true, ..ctx.clone() };
+        let all_back = "+bulk-memory,+multivalue,+mutable-globals,+nontrapping-fptoint,+reference-types,+sign-ext";
+        for target in ["wasm32-wasip1", "wasm32-unknown-unknown"] {
+            let base = format!("{} --target {target}", f.cmdline());
+            let check = |flags: &str, forge: bool| {
+                let cmd = format!("{base} {flags}");
+                let inv = parse_invocation(&cmd).unwrap();
+                assert_eq!(inv.uses_forge(&ctx), forge, "{cmd}");
+                assert_eq!(inv.uses_forge(&strict), forge, "{cmd}");
+                assert_eq!(inv.refused(&ctx), None, "{cmd}");
+                let refused = inv.refused(&strict);
+                assert_eq!(refused.is_none(), forge, "{cmd}");
+                if let Some(why) = refused {
+                    assert!(why.starts_with("would be compiled with LLVM, as its flags turn `"), "{why}");
+                    assert!(why.ends_with("Forge compiles wasm32 code only for WebAssembly 2.0"), "{why}");
+                }
+            };
+            // WebAssembly 2.0: the default, and what does not touch it.
+            for flags in [
+                "",
+                "-Ctarget-cpu=generic",
+                "-C target-cpu=generic",
+                "-Ctarget-cpu=bleeding-edge",
+                "-Ctarget-feature=+simd128",
+                "-C target-feature=+simd128",
+                "-Ctarget-feature=-simd128",
+                "-C target-feature=-simd128",
+                "-Ctarget-feature=+simd128 -C target-feature=-simd128,+tail-call",
+                "-Ctarget-feature=+bulk-memory,+sign-ext",
+            ] {
+                check(flags, true);
+            }
+            // `-C target-cpu=mvp`, in every spelling.
+            for flags in [
+                "-Ctarget-cpu=mvp",
+                "-C target-cpu=mvp",
+                "-Ctarget_cpu=mvp",
+                "-C target_cpu=mvp",
+                "--codegen=target-cpu=mvp",
+                "--codegen target-cpu=mvp",
+                "-Ctarget-cpu=mvp -Ctarget-feature=+simd128",
+                "-Ctarget-cpu=mvp -Ctarget-feature=+bulk-memory,+sign-ext",
+            ] {
+                check(flags, false);
+            }
+            // rustc takes the last `-C target-cpu`.
+            check("-Ctarget-cpu=generic -C target-cpu=mvp", false);
+            check("-Ctarget-cpu=mvp -C target-cpu=generic", true);
+            // `mvp` with every feature back on is WebAssembly 2.0 again.
+            check(&format!("-Ctarget-cpu=mvp -Ctarget-feature={all_back}"), true);
+            check(&format!("-C target-feature={all_back} -C target-cpu=mvp"), true);
+            check(&format!("-Ctarget-cpu=mvp -Ctarget-feature={}", all_back.replace(",+multivalue", "")), false);
+            // `lime1` has `bulk-memory-opt` and `call-indirect-overlong`,
+            // not `bulk-memory` and `reference-types`.
+            check("-Ctarget-cpu=lime1", false);
+            check("-C target-cpu=lime1 -Ctarget-feature=+simd128", false);
+            check("-Ctarget-cpu=lime1 -Ctarget-feature=+bulk-memory", false);
+            check("-Ctarget-cpu=lime1 -Ctarget-feature=+reference-types", false);
+            check("-Ctarget-cpu=lime1 -Ctarget-feature=+bulk-memory,+reference-types", true);
+            check("-Ctarget-feature=+bulk-memory -C target-feature=+reference-types -Ctarget-cpu=lime1", true);
+            check("-Ctarget-cpu=lime1 -C target-cpu=generic", true);
+            // LLVM enables no feature for a CPU name it does not know.
+            for cpu in ["native", "genric"] {
+                check(&format!("-Ctarget-cpu={cpu}"), false);
+                check(&format!("-C target-cpu={cpu} -Ctarget-feature=+simd128"), false);
+                check(&format!("-Ctarget-cpu={cpu} -Ctarget-feature={all_back}"), true);
+                check(&format!("-Ctarget-cpu={cpu} -C target-cpu=generic"), true);
+            }
+            for cpu in ["mvp", "lime1", "native"] {
+                let why = parse_invocation(&format!("{base} -Ctarget-cpu={cpu}")).unwrap().refused(&strict).unwrap();
+                assert!(why.contains("turn `bulk-memory` off (-C target-cpu or -C target-feature)"), "{why}");
+            }
+            // Each feature Forge's code always uses, turned off.
+            for feature in [
+                "bulk-memory",
+                "bulk-memory-opt",
+                "sign-ext",
+                "nontrapping-fptoint",
+                "mutable-globals",
+                "multivalue",
+                "reference-types",
+                "call-indirect-overlong",
+            ] {
+                for flags in [
+                    format!("-Ctarget-feature=-{feature}"),
+                    format!("-C target-feature=-{feature}"),
+                    format!("-Ctarget_feature=-{feature}"),
+                    format!("-C target_feature=-{feature}"),
+                    format!("--codegen=target-feature=-{feature}"),
+                    format!("--codegen target-feature=-{feature}"),
+                    format!("-Ctarget-feature=+simd128,-{feature}"),
+                    format!("-Ctarget-cpu=bleeding-edge -Ctarget-feature=-{feature}"),
+                    format!("-Ctarget-cpu=lime1 -Ctarget-feature=+bulk-memory,+reference-types,-{feature}"),
+                ] {
+                    check(&flags, false);
+                }
+                let why = parse_invocation(&format!("{base} -Ctarget-feature=-{feature}")).unwrap().refused(&strict).unwrap();
+                assert!(why.contains(&format!("turn `{feature}` off")), "{why}");
+            }
+            check("-Ctarget-feature=-bulk-memory,-bulk-memory-opt", false);
+            // The last mention of a feature wins, within a list and across
+            // options, in either spelling.
+            check("-Ctarget-feature=-bulk-memory,+bulk-memory", true);
+            check("-C target-feature=-bulk-memory,+bulk-memory", true);
+            check("-Ctarget-feature=+bulk-memory,-bulk-memory", false);
+            check("-C target-feature=+bulk-memory,-bulk-memory", false);
+            check("-Ctarget-feature=-sign-ext -C target-feature=+sign-ext", true);
+            check("-C target-feature=-sign-ext -Ctarget_feature=+simd128 --codegen=target-feature=+sign-ext", true);
+            check("-Ctarget-feature=+sign-ext -C target-feature=-sign-ext", false);
+            check("-C target_feature=+multivalue --codegen target-feature=-multivalue", false);
+        }
+        // Another target's flags are not read as WebAssembly's.
+        for flags in ["-Ctarget-cpu=mvp", "-C target-feature=-bulk-memory", "-Ctarget-feature=-sign-ext,-multivalue"] {
+            let host = format!("{} {flags}", f.cmdline());
+            let host = parse_invocation(&host).unwrap();
+            assert!(host.uses_forge(&f.ctx) && host.wasm1_feature().is_none(), "{flags}");
+            let cross = format!("{} --target aarch64-unknown-linux-gnu {flags}", f.cmdline());
+            let cross = parse_invocation(&cross).unwrap();
+            assert!(cross.uses_forge(&ctx) && cross.refused(&strict).is_none(), "{flags}");
         }
     }
 
@@ -6289,7 +9267,8 @@ mod tests {
         assert!(allowed(&unwind, WINDOWS_GNU));
         assert!(allowed(&unwind, WINDOWS_MSVC));
         assert!(allowed(&abort, WINDOWS_MSVC));
-        // wasm32 is the one target that only unwinds with an explicit abort.
+        // wasm32 is the one target that needs an explicit abort (or
+        // exception handling) for Forge to compile it.
         assert!(!allowed(&unwind, "wasm32-wasip1"));
         assert!(allowed(&abort, "wasm32-wasip1"));
         assert!(parse_invocation(&unwind).unwrap().panic_allows_forge());
@@ -6348,7 +9327,7 @@ mod tests {
     /// is there, and the unit is done.
     fn host_unit(f: &Fixture, inv: &Invocation<'_>) {
         fs::create_dir_all(inv.out_dir).unwrap();
-        let ext = if inv.crate_types.contains(&"proc-macro") { "dylib" } else { "rlib" };
+        let ext = if inv.crate_types.contains(&"proc-macro") { std::env::consts::DLL_EXTENSION } else { "rlib" };
         fs::write(inv.out_dir.join(format!("lib{}.{ext}", inv.output_stem())), inv.crate_name).unwrap();
         let marker = inv.uses_forge(&f.ctx).then(|| llvm_only_marker(&f.ctx, inv)).filter(|m| !m.exists());
         host_unit_done(&f.ctx, inv, marker.as_deref());
@@ -6429,8 +9408,9 @@ mod tests {
         // A crate that names one, and can find the other through a
         // dependency (`-L dependency=`).
         let user = format!(
-            "{} --extern uno={t}/release/build/one/out/libone-1.dylib -L dependency={t}/release/build/two/out",
-            f.cmdline().replace("--crate-name foo", "--crate-name user")
+            "{} --extern uno={t}/release/build/one/out/libone-1.{} -L dependency={t}/release/build/two/out",
+            f.cmdline().replace("--crate-name foo", "--crate-name user"),
+            std::env::consts::DLL_EXTENSION
         );
         let user = parse_invocation(&user).unwrap();
         fs::create_dir_all(user.out_dir).unwrap();
@@ -6456,6 +9436,15 @@ mod tests {
         assert!(!crash_to_confirm(&f.ctx, &user, FAILED, b"", before));
         assert!(!crash_to_confirm(&f.ctx, &shared, KILLED, b"", before));
         assert!(!crash_to_confirm(&Ctx { host_macros: false, ..f.ctx.clone() }, &user, KILLED, b"", before));
+        // Such failures are not the backend's to retry inline with LLVM:
+        // the same proc-macros would be loaded again.
+        let off = Ctx { host_macros: false, ..f.ctx.clone() };
+        let unloadable = b"error[E0463]: can't find crate for `uno`\n";
+        assert!(host_may_be_to_blame(&f.ctx, &user, KILLED, b"", before) && host_may_be_to_blame(&f.ctx, &user, FAILED, unloadable, before));
+        assert!(!host_may_be_to_blame(&off, &user, KILLED, b"", before) && !host_may_be_to_blame(&f.ctx, &shared, KILLED, b"", before));
+        let expanded = b"{\"$message_type\":\"artifact\",\"artifact\":\"user.d\",\"emit\":\"dep-info\"}\n";
+        assert!(!host_may_be_to_blame(&f.ctx, &user, KILLED, expanded, before), "a crash after macro expansion is the backend's");
+        assert!(!host_may_be_to_blame(&f.ctx, &user, FAILED, b"forge failed to compile user.cgu.0: unsupported\n", before));
 
         // rustc names the proc-macro it cannot load, by the name the crate
         // gives it: that one goes back, with the libraries it links.
@@ -6538,12 +9527,91 @@ mod tests {
         let four = host_cmdline(&f, "four", "proc-macro", &[]);
         let four = parse_invocation(&four).unwrap();
         host_unit(&f, &four);
-        let dylib = four.out_dir.join("libfour-1.dylib");
+        let dylib = four.out_dir.join(format!("libfour-1.{}", std::env::consts::DLL_EXTENSION));
         assert!(HostRecord::of_artifact(&dylib).is_some());
         fs::write(&dylib, "compiled by LLVM since").unwrap();
         assert!(HostRecord::of_artifact(&dylib).is_none());
         let off = Ctx { host_macros: false, ..f.ctx.clone() };
         assert!(!note_host_failure(&off, &both, None, KILLED, b"", before));
+    }
+
+    /// The crash signals are this host's: SIGBUS and SIGSYS are not the
+    /// same numbers on macOS and Linux, and SIGUSR1 / SIGUSR2 are no crash.
+    #[cfg(unix)]
+    #[test]
+    fn crash_signals_are_the_host_s() {
+        let crashed = |signal| crashed_expanding(&parse_invocation(&Fixture::new("crash-signals").cmdline()).unwrap(), Exit { code: None, signal: Some(signal) }, "", SystemTime::now());
+        for signal in [libc::SIGILL, libc::SIGTRAP, libc::SIGABRT, libc::SIGFPE, libc::SIGKILL, libc::SIGBUS, libc::SIGSEGV, libc::SIGSYS] {
+            assert!(crashed(signal), "{signal}");
+        }
+        for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP, libc::SIGUSR1, libc::SIGUSR2, libc::SIGPIPE] {
+            assert!(!crashed(signal), "{signal}");
+        }
+    }
+
+    /// A host record reads back with the stamp of every platform: Unix's
+    /// [`extern_stamp`] and the [`portable_artifact_stamp`] of the others,
+    /// tested here on every host. The stamp is one field of the head: a tab
+    /// in it (as [`stamp`] has) splits it, and no record would read back.
+    #[test]
+    fn host_records_read_back_with_every_platform_s_stamp() {
+        let f = Fixture::new("host-record-format");
+        let cmdline = host_cmdline(&f, "six", "proc-macro", &["seven"]);
+        let inv = parse_invocation(&cmdline).unwrap();
+        let marker = "0123456789abcdef".repeat(4);
+        let record = HostRecord::of(&inv, Path::new(&marker));
+        fs::create_dir_all(&record.dir).unwrap();
+        fs::write(record.artifact(), "six").unwrap();
+        let md = fs::metadata(record.artifact()).unwrap();
+        let stamps: Vec<String> = extern_stamp(&md).into_iter().chain([portable_artifact_stamp(&md)]).collect();
+        assert_eq!(stamps.len(), if cfg!(unix) { 2 } else { 1 });
+        for stamp in &stamps {
+            assert!(!stamp.contains(['\t', '\n']), "{stamp:?}");
+            let text = record.text(stamp);
+            assert_eq!(HostRecord::parse(&record.dir, &record.lib, &text), Some((record.clone(), stamp.as_str())), "{text:?}");
+        }
+        // Written and read back by this platform.
+        record.write();
+        assert_eq!(HostRecord::of_artifact(&record.artifact()), Some(record.clone()));
+        // The stamp with a tab, and records version 1 wrote, are none.
+        let head = |version: &str, identity: &str| format!("{version}\tproc-macro\tsix\t{marker}\t{identity}\n");
+        for text in [head("2", &stamp(&md)), head("1", &stamp(&md)), head("1", &stamps[0])] {
+            assert_eq!(HostRecord::parse(&record.dir, &record.lib, &text), None, "{text:?}");
+        }
+    }
+
+    /// A host record says Forge made the artifact that is there. Another
+    /// build can put different bytes of the same length there and set the
+    /// modification time back (`tar x`, a copy staged next to it and
+    /// renamed over it): the record must tell that file from the one it was
+    /// written for. The new file is another inode, which the stamp sees on
+    /// every kernel at once; a rewrite in place changes the ctime, which a
+    /// kernel with a coarse clock (Linux before 6.13) may leave as it was
+    /// within one tick, so no test rests on that.
+    #[cfg(unix)]
+    #[test]
+    fn a_replaced_host_artifact_has_no_record() {
+        use std::os::unix::fs::MetadataExt;
+        let mut f = Fixture::new("host-record-replaced");
+        f.ctx.host_macros = true;
+        let cmdline = host_cmdline(&f, "five", "proc-macro", &[]);
+        let inv = parse_invocation(&cmdline).unwrap();
+        host_unit(&f, &inv);
+        let artifact = inv.out_dir.join(format!("lib{}.{}", inv.output_stem(), std::env::consts::DLL_EXTENSION));
+        assert!(HostRecord::of_artifact(&artifact).is_some());
+        let before = fs::metadata(&artifact).unwrap();
+        let mut bytes = fs::read(&artifact).unwrap();
+        bytes[0] ^= 0xff;
+        let staged = artifact.with_extension("staged");
+        fs::write(&staged, &bytes).unwrap();
+        fs::File::options().write(true).open(&staged).unwrap().set_modified(before.modified().unwrap()).unwrap();
+        fs::rename(&staged, &artifact).unwrap();
+        let after = fs::metadata(&artifact).unwrap();
+        // What version 1 compared (length and modification time) is the
+        // same; the inode is not.
+        assert_eq!(stamp(&after), stamp(&before));
+        assert_ne!(after.ino(), before.ino());
+        assert!(HostRecord::of_artifact(&artifact).is_none(), "a record outlived its artifact");
     }
 
     #[test]
@@ -6558,7 +9626,11 @@ mod tests {
         let mac = host_cmdline(&f, "mac", "proc-macro", &[]);
         let mac = parse_invocation(&mac).unwrap();
         host_unit(&f, &mac);
-        let user = format!("{} --extern mac={t}/release/build/mac/out/libmac-1.dylib", f.cmdline().replace("--crate-name foo", "--crate-name user"));
+        let user = format!(
+            "{} --extern mac={t}/release/build/mac/out/libmac-1.{}",
+            f.cmdline().replace("--crate-name foo", "--crate-name user"),
+            std::env::consts::DLL_EXTENSION
+        );
         let user = parse_invocation(&user).unwrap();
         fs::create_dir_all(user.out_dir).unwrap();
         let target = f.cmdline();
@@ -6600,8 +9672,10 @@ mod tests {
         let abort = f.cmdline();
         let refused = |ctx: &Ctx, cmd: &str| parse_invocation(cmd).unwrap().refused(ctx);
         // MSVC only with FORGE_EXPERIMENTAL_WINDOWS=1.
-        assert!(supported_target("wasm32-wasip1") && supported_target("wasm32-unknown-unknown"));
-        for target in ["wasm32-wasip1", "wasm32-unknown-unknown"] {
+        assert!(supported_target("wasm32-wasip1") && supported_target("wasm32-wasip2") && supported_target("wasm32-unknown-unknown"));
+        // The threaded WASI target: shared memory, `+atomics`.
+        assert!(supported_target("wasm32-wasip1-threads") && is_wasm32("wasm32-wasip1-threads"));
+        for target in ["wasm32-wasip1", "wasm32-wasip1-threads", "wasm32-wasip2", "wasm32-unknown-unknown"] {
             let overridden = format!("{abort} --target={target} -Cpanic=unwind");
             assert!(parse_invocation(&overridden).unwrap().abort_overridden);
             assert!(refused(&strict, &overridden).is_some_and(|why| why.starts_with("would be compiled with LLVM, as it unwinds")), "{target}");
@@ -6612,7 +9686,8 @@ mod tests {
             assert_eq!(refused(&strict, &format!("{abort} -Cpanic=unwind")), None);
             assert_eq!(refused(&strict, &overridden.replace("dep-info,metadata,link", "dep-info,metadata")), None);
         }
-        // Forge compiles MSVC code that unwinds, as any other but wasm32's.
+        // Forge compiles MSVC code that unwinds, as any other but wasm32's
+        // without exception handling.
         let msvc = format!("{abort} --target={WINDOWS_MSVC} -Cpanic=unwind");
         let msvc = parse_invocation(&msvc).unwrap();
         assert_eq!(msvc.refused(&strict), None);
@@ -6648,6 +9723,114 @@ mod tests {
         let builtins = format!("{abort} --target=wasm32-wasip1").replace("--crate-name foo", "--crate-name compiler_builtins");
         assert!(!parse_invocation(&builtins).unwrap().uses_forge(&strict));
         assert_eq!(refused(&strict, &builtins), None);
+    }
+
+    /// `wasm32-wasip2` is position-independent by default (its target's
+    /// relocation model) and links statically: Forge's. A link the unit's
+    /// own arguments make position-independent is LLVM's, on every wasm32
+    /// target and on no other.
+    #[test]
+    fn wasm_position_independent_links_use_llvm() {
+        let f = Fixture::new("wasm-pic-link");
+        let ctx = Ctx { cross: true, ..f.ctx.clone() };
+        let strict = Ctx { no_llvm_fallback: true, ..ctx.clone() };
+        let forge = |cmd: &str| parse_invocation(cmd).unwrap().uses_forge(&ctx);
+        let refused = |cmd: &str| parse_invocation(cmd).unwrap().refused(&strict);
+        // The arguments rustc gets (one option may be two of them, and one
+        // value may hold spaces), and the link argument that is reported.
+        let pic_args: [(&[&str], &str); 9] = [
+            (&["-Clink-arg=-shared"], "-shared"),
+            (&["-C", "link-arg=--shared"], "--shared"),
+            (&["-Clink-arg=--pie"], "--pie"),
+            (&["--codegen", "link-arg=-pie"], "-pie"),
+            (&["-Clink_arg=--experimental-pic"], "--experimental-pic"),
+            (&["-Clink-args=--export=f --experimental-pic"], "--experimental-pic"),
+            (&["-Zpre-link-arg=-shared"], "-shared"),
+            (&["-Zpre-link-args=--no-entry --pie"], "--pie"),
+            (&["-Clink-arg=-Wl,--no-entry,-shared"], "-Wl,--no-entry,-shared"),
+        ];
+        for target in ["wasm32-wasip2", "wasm32-wasip1", "wasm32-unknown-unknown"] {
+            let lib = format!("{} --target {target}", f.cmdline());
+            let bin = lib.replace("--crate-type lib", "--crate-type bin");
+            let cdylib = lib.replace("--crate-type lib", "--crate-type cdylib");
+            for unit in [&lib, &bin, &cdylib] {
+                assert!(forge(unit), "{unit}");
+                assert_eq!(refused(unit), None, "{unit}");
+                // The relocation model is not a link argument.
+                for model in ["-Crelocation-model=pic", "-C relocation-model=static", "-Crelocation-model=pie"] {
+                    assert!(forge(&format!("{unit} {model}")), "{target} {model}");
+                    assert_eq!(refused(&format!("{unit} {model}")), None, "{target} {model}");
+                }
+                for (flags, arg) in pic_args {
+                    let mut a = args(unit);
+                    a.extend(flags.iter().map(|flag| flag.to_string()));
+                    let inv = Invocation::parse(a.iter().map(String::as_str)).unwrap();
+                    assert_eq!(inv.wasm_pic_link_arg(), Some(arg), "{target} {flags:?}");
+                    assert!(!inv.uses_forge(&ctx), "{target} {flags:?}");
+                    let why = format!(
+                        "would be compiled with LLVM, as its link arguments ask for a position-independent link (`{arg}`) and Forge compiles wasm32 code only for a static link"
+                    );
+                    assert_eq!(inv.refused(&strict), Some(why), "{target} {flags:?}");
+                    assert_eq!(inv.refused(&ctx), None, "{target} {flags:?}");
+                }
+                // Other link arguments, and names that only contain one.
+                for other in [
+                    "-Clink-arg=--export=shared",
+                    "-Clink-arg=--no-entry",
+                    "-Clink-arg=--import-memory",
+                    "-Clink-arg=-sharedx",
+                    "-Clink-arg=--pie-off",
+                    "-Clink-arg=-Wl,--export=pie",
+                    "-L native=--pie",
+                    "--cfg shared",
+                ] {
+                    assert!(forge(&format!("{unit} {other}")), "{target} {other}");
+                }
+            }
+            // Another backend the flags select comes first.
+            let named = format!("{bin} -Clink-arg=--pie -Zcodegen-backend=cranelift");
+            assert!(refused(&named).is_some_and(|why| why.contains("-Zcodegen-backend=cranelift")), "{target}");
+        }
+        // No other target: `-shared` and `-pie` are ordinary links there.
+        for target in ["aarch64-apple-darwin", "x86_64-unknown-linux-gnu", "aarch64-unknown-linux-musl"] {
+            let unit = format!("{} --target {target} -Clink-arg=-shared -Clink-arg=-pie", f.cmdline());
+            let inv = parse_invocation(&unit).unwrap();
+            assert_eq!(inv.wasm_pic_link_arg(), None, "{target}");
+            assert!(inv.uses_forge(&ctx), "{target}");
+            assert_eq!(inv.refused(&strict), None, "{target}");
+        }
+    }
+
+    /// `wasm32-wasip2` links with the target's own linker,
+    /// `wasm-component-ld`, which wraps the module `wasm-ld` writes into a
+    /// component: no default of Forge's names another linker for it.
+    #[test]
+    fn wasip2_links_with_the_target_s_component_linker() {
+        let f = Fixture::new("wasip2-linker");
+        let sysroot = f.dir.join("sysroot");
+        for target in ["wasm32-wasip2", "wasm32-wasip1", "wasm32-unknown-unknown"] {
+            let lib = format!("{} --target {target}", f.cmdline());
+            let bin = lib.replace("--crate-type lib", "--crate-type bin");
+            let cdylib = lib.replace("--crate-type lib", "--crate-type cdylib");
+            let test = format!("{lib} --test");
+            for host in ["aarch64-apple-darwin", "x86_64-apple-darwin", "aarch64-unknown-linux-gnu", "x86_64-unknown-linux-gnu", WINDOWS_MSVC] {
+                let gcc_ld = sysroot.join("lib").join("rustlib").join(host).join("bin").join("gcc-ld");
+                fs::create_dir_all(&gcc_ld).unwrap();
+                fs::write(gcc_ld.join("ld.lld"), b"fake ld.lld").unwrap();
+                let ctx = Ctx { cross: true, host: host.into(), sysroot: Some(sysroot.clone()), no_lld: NoLld::Off, ..f.ctx.clone() };
+                for unit in [&lib, &bin, &cdylib, &test] {
+                    let a = args(unit);
+                    let inv = Invocation::parse(a.iter().map(String::as_str)).unwrap();
+                    let mut extra = Vec::new();
+                    assert_eq!(link_step(&ctx, &inv, &a, &mut extra), None, "{host} -> {unit}");
+                    assert!(!default_cross_linker(&ctx, &inv, &mut extra), "{host} -> {unit}");
+                    assert_eq!(default_linux_gnu_linker(&ctx, &inv, None, &mut extra), None, "{host} -> {unit}");
+                    assert_eq!(extra, Vec::<String>::new(), "{host} -> {unit}");
+                }
+                let doctest = ["--test", "--target", target, "-Cpanic=abort"];
+                assert!(rustdoc_linker_flags(host, doctest.into_iter()).is_empty(), "{host} -> {target}");
+            }
+        }
     }
 
     /// A unit `--no-llvm-fallback` refuses stops before the wrapper touches
@@ -6771,6 +9954,74 @@ mod tests {
         file.set_modified(mtime).unwrap();
         assert_ne!(key(), original);
         drop(file);
+        #[cfg(windows)]
+        {
+            let noext = dir.join("noext");
+            fs::write(&noext, b"first").unwrap();
+            let cmd = format!("{} -C link-arg=objects\\noext", f.cmdline());
+            let inv = parse_invocation(&cmd).unwrap();
+            let key = || level1_key(&f.ctx, &inv, f.dir.to_str().unwrap(), &f.paths, &f.env, &[], true).0;
+            let before = key();
+            fs::write(&noext, b"second").unwrap();
+            assert_ne!(key(), before);
+        }
+    }
+
+    /// The inputs `--explain-misses` records come from the hashing of the
+    /// key itself: one setting changed is that input changed, and nothing
+    /// else.
+    #[test]
+    fn key_records_name_the_one_input_that_changed() {
+        let mut f = Fixture::new("key-items");
+        let items_of = |f: &Fixture, cmdline: &str| {
+            let inv = parse_invocation(cmdline).unwrap();
+            let mut items = Vec::new();
+            let key = key_with_items(&f.ctx, &inv, "/reg/foo-1.2.3", &f.paths, &f.env, &[], inv.uses_forge(&f.ctx), Some(&mut items)).0;
+            assert_eq!(key, f.key_of(cmdline));
+            explain::KeyRecord::new("foo", "1.2.3", "foo", "lib", "src/lib.rs", items)
+        };
+        let base = f.cmdline();
+        let before = items_of(&f, &base);
+        let changed = |now: &explain::KeyRecord| explain::diff(now, &before).into_iter().map(|c| (c.dim, c.what)).collect::<Vec<_>>();
+        let one = |dim: &str, what: &str| vec![(dim.to_owned(), vec![what.to_owned()])];
+        assert_eq!(changed(&items_of(&f, &base)), vec![]);
+        assert_eq!(changed(&items_of(&f, &base.replace("opt-level=3", "opt-level=2"))), one("profile", "-C opt-level: 3 → 2"));
+        assert_eq!(changed(&items_of(&f, &format!("{base} -C target-cpu=native"))), one("codegen flags", "added -C target-cpu=native"));
+        assert_eq!(changed(&items_of(&f, &format!("{base} --cfg feature=\"alloc\""))), one("features", "added feature=\"alloc\""));
+        // At the end of the arguments: what follows is the same either way.
+        assert_eq!(changed(&items_of(&f, &format!("{base} --target x86_64-unknown-linux-gnu"))), one("target", "added --target=x86_64-unknown-linux-gnu"));
+        assert_eq!(changed(&items_of(&f, &base.replace("metadata=abc", "metadata=abd"))), one("metadata", "-C metadata changed"));
+        assert_eq!(changed(&items_of(&f, &format!("{base} -C link-arg=/home/me/secret.ld"))), one("linker and files", "added -C link-arg"));
+        f.env.insert("SOURCE_DATE_EPOCH".into(), "1".into());
+        assert_eq!(changed(&items_of(&f, &base)), one("env", "added SOURCE_DATE_EPOCH"));
+        f.env.insert("CARGO_PKG_VERSION".into(), "1.2.4".into());
+        f.env.remove("SOURCE_DATE_EPOCH");
+        assert_eq!(changed(&items_of(&f, &base)), one("env", "CARGO_PKG_VERSION: 1.2.3 → 1.2.4"));
+        f.env.insert("CARGO_PKG_VERSION".into(), "1.2.3".into());
+        f.ctx.rustc_id = "rustc 1.1".into();
+        assert_eq!(changed(&items_of(&f, &base)), one("toolchain", "rustc changed"));
+        // Values are shown for settings, never for what may be a path or a secret.
+        let leaky = [
+            "-C link-arg=/home/me/secret.ld",
+            "-C ar=/home/me/secret/ar",
+            "-C llvm-args=-load=/home/me/secret.so",
+            "-C linker-plugin-lto=/home/me/secret.so",
+            "-Z dump-mir-dir=/home/me/secret",
+            "--cfg data_dir=\"/home/me/secret\"",
+            "--target /home/me/secret.json",
+        ];
+        let shown = items_of(&f, &format!("{base} {}", leaky.join(" "))).to_text();
+        assert!(!shown.contains("secret") && !shown.contains(&f.paths.target_dir), "{shown}");
+        // The root source file: in its package, as the key spells it, or a digest.
+        let paths = &f.paths;
+        let target_dir = &paths.target_dir;
+        // Absolute on this platform: Windows wants a drive.
+        let root = if cfg!(windows) { "C:/home/me" } else { "/home/me" };
+        assert_eq!(explain_source(&format!("{root}/.cargo/registry/src/x/serde-1.0.0/src/lib.rs"), &format!("{root}/.cargo/registry/src/x/serde-1.0.0"), paths), "src/lib.rs");
+        assert_eq!(explain_source("base/src/lib.rs", &format!("{root}/work/base"), paths), "base/src/lib.rs");
+        assert_eq!(explain_source(&format!("{target_dir}/release/build/x-1/out/probe.rs"), &format!("{root}/work/x"), paths), "$TARGET/release/build/x-1/out/probe.rs");
+        let elsewhere = explain_source(&format!("{root}/secret/lib.rs"), &format!("{root}/work/x"), paths);
+        assert!(elsewhere.starts_with("external:") && !elsewhere.contains("secret"), "{elsewhere}");
     }
 
     #[test]
@@ -6866,6 +10117,96 @@ mod tests {
         assert_ne!(key().0, first);
         fs::write(&archive, b"!<thin>\n").unwrap();
         assert!(key().2.is_some());
+    }
+
+    #[test]
+    fn linker_search_dirs_track_external_archives_and_reject_thin_or_plain_files() {
+        let f = Fixture::new("linker-search-dirs");
+        let dir = f.dir.join("ext-libs");
+        fs::create_dir(&dir).unwrap();
+        let archive = dir.join("libext.a");
+        let base: Vec<String> = args(&f.cmdline().replace("--crate-type lib", "--crate-type bin"));
+        let d = dir.display().to_string();
+        let forms: Vec<Vec<String>> = vec![
+            vec!["-C".into(), format!("link-arg=-L{d}")],
+            vec!["-C".into(), format!("link-arg=-Wl,-L,{d}")],
+            vec!["-C".into(), format!("link-arg=-Wl,-L{d}")],
+            vec!["-C".into(), format!("link-args=-L {d}")],
+            vec!["-C".into(), "link-arg=-L".into(), "-C".into(), format!("link-arg={d}")],
+            vec!["-Z".into(), format!("pre-link-arg=-L{d}")],
+        ];
+        for extra in forms {
+            let argv: Vec<String> = base.iter().cloned().chain(extra.clone()).collect();
+            let inv = Invocation::parse(argv.iter().map(String::as_str)).unwrap();
+            let key = || level1_key(&f.ctx, &inv, f.dir.to_str().unwrap(), &f.paths, &f.env, &[], true);
+            fs::write(&archive, b"!<arch>\nfirst").unwrap();
+            let (first, _, reason) = key();
+            assert_eq!(reason, None, "{extra:?}");
+            fs::write(&archive, b"!<arch>\nsecond").unwrap();
+            assert_ne!(key().0, first, "{extra:?}");
+            fs::write(&archive, b"!<thin>\n").unwrap();
+            assert_eq!(key().2, Some("untracked build input"), "{extra:?}");
+            fs::write(&archive, b"plain").unwrap();
+            assert_eq!(key().2, Some("untracked build input"), "{extra:?}");
+        }
+        // A library does not link: the directory cannot make it uncacheable.
+        let argv: Vec<String> = args(&f.cmdline()).into_iter().chain(["-C".into(), format!("link-arg=-L{d}")]).collect();
+        let inv = Invocation::parse(argv.iter().map(String::as_str)).unwrap();
+        assert_eq!(level1_key(&f.ctx, &inv, f.dir.to_str().unwrap(), &f.paths, &f.env, &[], true).2, None);
+    }
+
+    #[test]
+    fn linker_response_files_invalidate_keys_while_dyld_tokens_stay_cacheable() {
+        let f = Fixture::new("linker-rsp");
+        let base = args(&f.cmdline().replace("--crate-type lib", "--crate-type bin"));
+        let rsp = f.dir.join("link.rsp");
+        for extra in [
+            vec!["-C", "link-arg=@link.rsp"],
+            vec!["-C", "link-arg=-Wl,@link.rsp"],
+            vec!["-Z", "pre-link-arg=@link.rsp"],
+        ] {
+            let argv: Vec<&str> = base.iter().map(String::as_str).chain(extra.iter().copied()).collect();
+            let inv = Invocation::parse(argv).unwrap();
+            let key = || level1_key(&f.ctx, &inv, f.dir.to_str().unwrap(), &f.paths, &f.env, &[], true);
+            fs::write(&rsp, b"a.o\n").unwrap();
+            let (first, _, reason) = key();
+            assert_eq!(reason, Some("untracked build input"), "{extra:?}");
+            fs::write(&rsp, b"b.o\n").unwrap();
+            let (second, _, reason2) = key();
+            assert_eq!(reason2, Some("untracked build input"), "{extra:?}");
+            assert_ne!(second, first, "{extra:?}");
+        }
+        for dyld in [
+            vec!["-C", "link-arg=-Wl,-rpath,@loader_path/../lib"],
+            vec!["-C", "link-arg=-Wl,-install_name,@rpath/libfoo.dylib"],
+            vec!["-C", "link-arg=-Wl,-id,@rpath/libfoo.dylib"],
+            vec!["-C", "link-arg=@executable_path/helper"],
+            vec!["-C", "link-arg=-rpath", "-C", "link-arg=@custom_token"],
+        ] {
+            let argv: Vec<&str> = base.iter().map(String::as_str).chain(dyld.iter().copied()).collect();
+            let inv = Invocation::parse(argv).unwrap();
+            let (_, _, reason) = level1_key(&f.ctx, &inv, f.dir.to_str().unwrap(), &f.paths, &f.env, &[], true);
+            assert!(reason.is_none(), "{dyld:?}");
+        }
+    }
+
+    #[test]
+    fn link_args_keeps_literal_single_quotes_around_multiple_inputs() {
+        let f = Fixture::new("link-args-quotes");
+        let base = args(&f.cmdline());
+        let one = f.dir.join("'one.o'");
+        let two = f.dir.join("'two.o'");
+        fs::write(&one, b"one-a").unwrap();
+        fs::write(&two, b"two-a").unwrap();
+        let argv: Vec<&str> = base.iter().map(String::as_str).chain(["-C", "link-args='one.o' 'two.o'"]).collect();
+        let inv = Invocation::parse(argv).unwrap();
+        let key = || level1_key(&f.ctx, &inv, f.dir.to_str().unwrap(), &f.paths, &f.env, &[], true).0;
+        let first = key();
+        fs::write(&one, b"one-b").unwrap();
+        let second = key();
+        assert_ne!(second, first);
+        fs::write(&two, b"two-b").unwrap();
+        assert_ne!(key(), second);
     }
 
     #[test]
@@ -7129,6 +10470,26 @@ mod tests {
         assert!(key(info, &[("Rust_Target_Path", "/specs")]).is_none());
     }
 
+    /// A probe answer describes the rustc that gave it. Another compiler can
+    /// take its place and put its modification time back, so the cache must
+    /// tell them apart by what a rewrite cannot restore (on Unix, the change
+    /// time).
+    #[cfg(unix)]
+    #[test]
+    fn a_replaced_rustc_asks_its_questions_again() {
+        let f = Fixture::new("probe-rustc-identity");
+        let rustc = f.dir.join("rustc");
+        fs::write(&rustc, b"the first compiler").unwrap();
+        let key = || probe_key(&f.ctx, rustc.to_str().unwrap(), &args("-vV"), std::iter::empty());
+        let first = key().unwrap();
+        assert_eq!(key().unwrap(), first, "the same compiler asks the same question");
+        let modified = fs::metadata(&rustc).unwrap().modified().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        fs::write(&rustc, b"another compiler!!").unwrap();
+        fs::File::options().write(true).open(&rustc).unwrap().set_modified(modified).unwrap();
+        assert_ne!(key().unwrap(), first, "a compiler replaced behind its path is another one");
+    }
+
     #[cfg(unix)]
     #[test]
     fn manifest_reader_cache_hits_and_invalidates_on_change() {
@@ -7190,6 +10551,7 @@ mod tests {
         let unit = Unit {
             llvm_only_marker: None,
             uses_forge: false,
+            inline_retry: false,
             ctx: &f.ctx,
             inv: &inv,
             paths: &f.paths,
@@ -7199,6 +10561,7 @@ mod tests {
             sdkroot: None,
             clippy: false,
             incr: IncrementalPlan::default(),
+            key_parts: None,
         };
         assert_eq!(unit.compile(&["/bin/sh".into()], &["-c".into(), script], &[], inv.uncacheable, &HashMap::new()), 0);
         assert!(!id_file(Path::new(&format!("{out}/app-abc"))).exists());
@@ -7235,6 +10598,7 @@ mod tests {
         let unit = Unit {
             llvm_only_marker: None,
             uses_forge: false,
+            inline_retry: false,
             ctx: &c.f.ctx,
             inv: &inv,
             paths: &c.f.paths,
@@ -7244,6 +10608,7 @@ mod tests {
             sdkroot: None,
             clippy: false,
             incr: IncrementalPlan::default(),
+            key_parts: None,
         };
         assert_eq!(unit.compile(&["/bin/sh".into()], &["-c".into(), script.clone()], &[], None, &prev_hashes), 0);
         let (_, m) = store.manifests(&k1).next().unwrap();
@@ -7279,6 +10644,7 @@ mod tests {
         let u_unit = Unit {
             llvm_only_marker: None,
             uses_forge: false,
+            inline_retry: false,
             ctx: &unsettled.f.ctx,
             inv: &u_inv,
             paths: &unsettled.f.paths,
@@ -7288,6 +10654,7 @@ mod tests {
             sdkroot: None,
             clippy: false,
             incr: IncrementalPlan::default(),
+            key_parts: None,
         };
         assert_eq!(u_unit.compile(&["/bin/sh".into()], &["-c".into(), u_script], &[], None, &unsettled_hashes), 0);
         let (_, um) = u_store.manifests(&u_k1).next().unwrap();
@@ -7322,6 +10689,7 @@ mod tests {
         let make_unit = |s| Unit {
             llvm_only_marker: None,
             uses_forge: false,
+            inline_retry: false,
             ctx: &c.f.ctx,
             inv: &inv,
             paths: &c.f.paths,
@@ -7331,6 +10699,7 @@ mod tests {
             sdkroot: None,
             clippy: false,
             incr: IncrementalPlan::default(),
+            key_parts: None,
         };
         let unit = make_unit(&store);
 
@@ -7456,10 +10825,95 @@ mod tests {
             fs::File::create_new(&session).unwrap();
             let ctx = Ctx { session: Some(session.clone()), ..self.f.ctx.clone() };
             let store = Store::new(&ctx.store_root);
-            let unit = Unit { llvm_only_marker: None, uses_forge: false, ctx: &ctx, inv: &inv, paths: &self.f.paths, store: &store, k1: self.key_in(&self.cmd, &self.root), complete: true, sdkroot: None, clippy: false, incr: IncrementalPlan::default() };
+            let unit = Unit { llvm_only_marker: None, uses_forge: false, inline_retry: false, ctx: &ctx, inv: &inv, paths: &self.f.paths, store: &store, k1: self.key_in(&self.cmd, &self.root), complete: true, sdkroot: None, clippy: false, incr: IncrementalPlan::default(), key_parts: None };
             assert_eq!(unit.compile(&["/bin/sh".into()], &["-c".into(), script], &[], None, &HashMap::new()), 0);
             fs::read_to_string(session).unwrap().trim().rsplit('\t').next().unwrap().to_owned()
         }
+
+        /// [`Checkout::compile`] of the source `text`, with `--explain-misses`
+        /// when `key_known` is set (whether a store lookup found the key):
+        /// the explanation in the session log, if any.
+        fn compile_explained(&self, text: &str, key_known: Option<bool>) -> Option<String> {
+            let source = self.root.join("crates/foo/src/lib.rs");
+            fs::write(&source, text).unwrap();
+            let past = SystemTime::now() - std::time::Duration::from_secs(5);
+            fs::File::options().write(true).open(&source).unwrap().set_modified(past).unwrap();
+            let inv = parse_invocation(&self.cmd).unwrap();
+            let out = &self.f.paths.out_dir;
+            let script = format!("printf 'rlib' > {out}/libfoo-abc.rlib; printf '%s\\n' '{out}/libfoo-abc.rlib: {src}' '' '{src}:' > {out}/foo-abc.d", src = source.display());
+            let session = self.f.dir.join("session");
+            let _ = fs::remove_file(&session);
+            fs::File::create_new(&session).unwrap();
+            let ctx = Ctx { session: Some(session.clone()), explain: key_known.is_some(), ..self.f.ctx.clone() };
+            let store = Store::new(&ctx.store_root);
+            let cwd = self.root.to_str().unwrap();
+            let key_parts = key_known.map(|known| KeyParts { cwd, env: &self.f.env, extra: &[], key_known: AtomicBool::new(known) });
+            let k1 = self.key_in(&self.cmd, &self.root);
+            let unit = Unit { llvm_only_marker: None, uses_forge: false, inline_retry: false, ctx: &ctx, inv: &inv, paths: &self.f.paths, store: &store, k1, complete: true, sdkroot: None, clippy: false, incr: IncrementalPlan::default(), key_parts };
+            assert_eq!(unit.compile(&["/bin/sh".into()], &["-c".into(), script], &[], None, &HashMap::new()), 0);
+            let log = fs::read_to_string(session).unwrap();
+            assert!(log.lines().any(|l| l.starts_with("miss\t") && l.ends_with("\tstored")), "{log}");
+            log.lines().find_map(|l| l.strip_prefix("explain\t")).map(|l| explain::readable(l.rsplit('\t').next().unwrap()))
+        }
+    }
+
+    /// A unit records its key only with `--explain-misses`; it explains a
+    /// miss by its sources when the store lookup found its key
+    /// (`key_known`), and by its key records otherwise.
+    #[test]
+    #[cfg(unix)]
+    fn stored_units_record_their_keys_only_when_asked() {
+        let c = Checkout::new("explain-unit");
+        let store_dir = c.f.ctx.store_root.join(store::STORE_VERSION);
+        assert_eq!(c.compile_explained("pub fn one() {}\n", None), None);
+        assert!(store_dir.join("units").is_dir() && !store_dir.join("keys").exists(), "a build without --explain-misses wrote key records");
+
+        // The key is stored, without a record: by the sources.
+        assert_eq!(c.compile_explained("pub fn two() {}\n", Some(true)).as_deref(), Some("sources: src/lib.rs changed"));
+        let store = Store::new(&c.f.ctx.store_root);
+        assert_eq!(store.key_records("foo", 10).len(), 1);
+        // Had the lookup not found it, only records could say, and the unit's
+        // own key is not a unit to compare with.
+        assert_eq!(c.compile_explained("pub fn three() {}\n", Some(false)).as_deref(), Some("new: foo 1.2.3"));
+        // Without the option again: nothing is explained or recorded.
+        let before = store.key_records("foo", 10);
+        assert_eq!(c.compile_explained("pub fn four() {}\n", None), None);
+        assert_eq!(store.key_records("foo", 10), before);
+    }
+
+    /// A unit taken from the store records its key under the store's lock,
+    /// as a unit being stored, and only while the unit is still stored:
+    /// nothing is recorded while a `gc` runs, or once it took the unit.
+    #[test]
+    #[cfg(unix)]
+    fn a_reused_unit_records_its_key_only_while_it_is_stored() {
+        let c = Checkout::new("explain-hit");
+        assert_eq!(c.compile_explained("pub fn one() {}\n", None), None);
+        let store = Store::new(&c.f.ctx.store_root);
+        let k1 = c.key_in(&c.cmd, &c.root);
+        let (manifest, _) = store.manifests(&k1).next().unwrap();
+        let inv = parse_invocation(&c.cmd).unwrap();
+        let ctx = Ctx { explain: true, ..c.f.ctx.clone() };
+        let key_parts = Some(KeyParts { cwd: c.root.to_str().unwrap(), env: &c.f.env, extra: &[], key_known: AtomicBool::new(true) });
+        let unit = Unit { llvm_only_marker: None, uses_forge: false, inline_retry: false, ctx: &ctx, inv: &inv, paths: &c.f.paths, store: &store, k1: k1.clone(), complete: true, sdkroot: None, clippy: false, incr: IncrementalPlan::default(), key_parts };
+
+        // What `forge store gc` holds while it collects: the unit does not
+        // wait for it, and records nothing.
+        let gc = fs::File::options().read(true).write(true).create(true).truncate(false).open(c.f.ctx.store_root.join(store::STORE_VERSION).join("gc.lock")).unwrap();
+        gc.lock().unwrap();
+        unit.record_hit(&k1, &manifest);
+        assert!(store.key_records("foo", 10).is_empty(), "recorded a key while a gc ran");
+        gc.unlock().unwrap();
+        // The gc took the unit.
+        fs::remove_file(&manifest).unwrap();
+        unit.record_hit(&k1, &manifest);
+        assert!(store.key_records("foo", 10).is_empty(), "recorded the key of a unit no longer stored");
+
+        // Stored again: the unit is recorded.
+        assert_eq!(c.compile_explained("pub fn one() {}\n", None), None);
+        assert!(manifest.is_file());
+        unit.record_hit(&k1, &manifest);
+        assert_eq!(store.key_records("foo", 10).into_iter().map(|(k, _, _)| k).collect::<Vec<_>>(), [k1]);
     }
 
     #[test]
@@ -7491,6 +10945,40 @@ mod tests {
         assert!(!tracks_env(crate::timings::ENV));
         // What rustc no longer sees cannot have been in the key.
         assert!(FRONT_END_ONLY_ENV.iter().all(|name| !tracks_env(name)));
+    }
+
+    #[test]
+    fn subcommand_settings_are_not_in_the_key() {
+        // Read only by `forge watch`, `docker`, `self-update`, `deps`,
+        // `audit` and `install`: setting one must not rebuild anything.
+        for name in ["FORGE_WATCH_POLL", "FORGE_DOCKER", "FORGE_REPO", "FORGE_INDEX_URL", "FORGE_ADVISORY_DB_URL", "FORGE_CARGO_INSTALL"] {
+            assert!(!tracks_env(name), "{name} is in the key");
+        }
+        assert!(tracks_env("FORGE_OPT") && tracks_env("FORGE_LTO"));
+    }
+
+    /// `FORGE_LAZY_LIBS` reaches a key as `forge:deferred-native-code`,
+    /// for the libraries whose native code it defers: not as a variable
+    /// that would give every other unit (proc-macros first) a key per value.
+    #[test]
+    fn lazy_libs_reach_the_key_only_through_the_libraries_they_defer() {
+        assert!(tracks_env("FORGE_LAZY_LIBS") && !keys_env("FORGE_LAZY_LIBS"));
+        for name in ["FORGE_LTO", "FORGE_OPT", "FORGE_LTO_RAW", "CARGO_PKG_NAME", "OUT_DIR", "FORGE_STORE"] {
+            assert_eq!(keys_env(name), tracks_env(name), "{name}");
+        }
+        let f = Fixture::new("lazy-libs-key");
+        let cmdline = f.cmdline();
+        let inv = parse_invocation(&cmdline).unwrap();
+        let key = |lazy: Option<&str>, deferred: bool| {
+            let vars = [("FORGE_LTO", Some("auto")), ("FORGE_LAZY_LIBS", lazy), ("CARGO_PKG_VERSION", Some("1.2.3"))];
+            let env = key_env(vars.iter().filter_map(|(k, v)| Some((OsString::from(k), OsString::from((*v)?)))));
+            assert!(env.contains_key("FORGE_LTO") && !env.contains_key("FORGE_LAZY_LIBS"));
+            let extra: Vec<String> = deferred.then(|| "forge:deferred-native-code".to_string()).into_iter().collect();
+            level1_key(&f.ctx, &inv, "/reg/foo-1.2.3", &f.paths, &env, &extra, true).0
+        };
+        assert_eq!(key(None, false), key(Some("0"), false));
+        assert_eq!(key(None, false), key(Some("1"), false));
+        assert_ne!(key(None, true), key(Some("0"), false));
     }
 
     #[test]
@@ -7639,7 +11127,7 @@ mod tests {
         let inv = parse_invocation(&inv_line).unwrap();
         let store = Store::open(&f.ctx.store_root).unwrap();
         let k1 = "a".repeat(64);
-        let unit = Unit { llvm_only_marker: None, uses_forge: false, ctx: &f.ctx, inv: &inv, paths: &f.paths, store: &store, k1: k1.clone(), complete: true, sdkroot: None, clippy: false, incr: IncrementalPlan::default() };
+        let unit = Unit { llvm_only_marker: None, uses_forge: false, inline_retry: false, ctx: &f.ctx, inv: &inv, paths: &f.paths, store: &store, k1: k1.clone(), complete: true, sdkroot: None, clippy: false, incr: IncrementalPlan::default(), key_parts: None };
         let (out, source) = (inv.out_dir.display(), source.display());
         let compiler = vec!["/bin/sh".to_string()];
         let args = vec!["-c".into(), format!("printf 'ok' > '{out}/libfoo-abc.rlib'; printf 'libfoo-abc.rlib: {source}\\n\\n{source}:\\n' > '{out}/foo-abc.d'")];
@@ -7743,6 +11231,7 @@ mod tests {
         let unit = Unit {
             llvm_only_marker: None,
             uses_forge: false,
+            inline_retry: false,
             ctx: &f.ctx,
             inv: &inv,
             paths: &f.paths,
@@ -7752,6 +11241,7 @@ mod tests {
             sdkroot: None,
             clippy: false,
             incr: IncrementalPlan::default(),
+            key_parts: None,
         };
         #[cfg(unix)]
         let (compiler, args) = {
@@ -7863,6 +11353,7 @@ mod tests {
         let unit_a = Unit {
             llvm_only_marker: None,
             uses_forge: false,
+            inline_retry: false,
             ctx: &a.ctx,
             inv: &inv_a,
             paths: &a.paths,
@@ -7872,6 +11363,7 @@ mod tests {
             sdkroot: None,
             clippy: false,
             incr: IncrementalPlan::default(),
+            key_parts: None,
         };
         assert_eq!(unit_a.compile(&[rustc.to_str().unwrap().into()], &[], &[], None, &HashMap::new()), 0);
 
@@ -7883,6 +11375,7 @@ mod tests {
         let unit_b = Unit {
             llvm_only_marker: None,
             uses_forge: false,
+            inline_retry: false,
             ctx: &b.ctx,
             inv: &inv_b,
             paths: &b.paths,
@@ -7892,6 +11385,7 @@ mod tests {
             sdkroot: None,
             clippy: false,
             incr: IncrementalPlan::default(),
+            key_parts: None,
         };
         unit_b.restore(&rkey, &manifest_path, &manifest).unwrap();
         let restored = b.paths.expand_template(&stored_stderr).unwrap();
@@ -8018,7 +11512,7 @@ mod tests {
         assert_eq!(a.compile("code", "'# env-dep:CARGO_PKG_FORGE_UNSET'"), "stored");
         let (path, m) = found(&b).expect("a hit in the other checkout");
         let inv = parse_invocation(&b.cmd).unwrap();
-        let unit = Unit { llvm_only_marker: None, uses_forge: false, ctx: &b.f.ctx, inv: &inv, paths: &b.f.paths, store: &store, k1: k1.clone(), complete: true, sdkroot: None, clippy: false, incr: IncrementalPlan::default() };
+        let unit = Unit { llvm_only_marker: None, uses_forge: false, inline_retry: false, ctx: &b.f.ctx, inv: &inv, paths: &b.f.paths, store: &store, k1: k1.clone(), complete: true, sdkroot: None, clippy: false, incr: IncrementalPlan::default(), key_parts: None };
         unit.restore(&unit.k1, &path, &m).unwrap();
         let dep = fs::read_to_string(Path::new(&b.f.paths.out_dir).join("foo-abc.d")).unwrap();
         assert!(dep.contains(&format!("\n{}:\n", b.root.join("crates/foo/src/lib.rs").display())), "{dep}");
@@ -8420,6 +11914,61 @@ mod tests {
     }
 
     #[test]
+    fn exec_hardlink_eligibility_matches_only_build_scripts_and_proc_macros() {
+        let t = if cfg!(windows) { "C:/t" } else { "/t" };
+        let eligible_with = |flags: &str, rel: &str, exec: bool, has_cargo_bin_name: bool| {
+            let cmd = format!("{flags} --emit=dep-info,link --out-dir {t}/debug/deps src/lib.rs");
+            let inv = parse_invocation(&cmd).unwrap();
+            inv.is_exec_hardlink_eligible_output_with_bin_name(
+                &Output {
+                    rel: rel.into(),
+                    sha: "0".repeat(64),
+                    size: 128,
+                    exec,
+                },
+                has_cargo_bin_name,
+            )
+        };
+        let eligible = |flags: &str, rel: &str, exec: bool| eligible_with(flags, rel, exec, false);
+
+        let bs_plain = "--crate-name build_script_build --crate-type bin";
+        assert!(eligible(bs_plain, "build_script_build", true));
+        assert!(!eligible(bs_plain, "build_script_build", false));
+        assert!(!eligible(bs_plain, "build_script_build.pdb", true));
+        assert!(!eligible(bs_plain, "build_script_build.dSYM/Contents/Resources/DWARF/build_script_build", true));
+
+        let bs_hashed = "--crate-name build_script_custom --crate-type bin -C extra-filename=-a1b2c3";
+        assert!(eligible(bs_hashed, "build_script_custom-a1b2c3", true));
+        assert!(!eligible(bs_hashed, "build_script_custom", true));
+
+        // User `[[bin]]` targets named `build_script_*` always have `CARGO_BIN_NAME`
+        // set by Cargo and must never be treated as build scripts.
+        let user_bs_bin = "--crate-name build_script_tool --crate-type bin -C extra-filename=-deadbeef";
+        assert!(!eligible_with(user_bs_bin, "build_script_tool-deadbeef", true, true));
+        assert!(!eligible_with(bs_plain, "build_script_build", true, true));
+
+        let pm = "--crate-name my_macro --crate-type proc-macro -C extra-filename=-deadbeef";
+        assert!(eligible(pm, "libmy_macro-deadbeef.so", true));
+        assert!(eligible(pm, "libmy_macro-deadbeef.dylib", true));
+        assert!(!eligible(pm, "libmy_macro-deadbeef.dylib", false));
+        assert!(!eligible(pm, "libmy_macro-deadbeef.rlib", true));
+        assert!(!eligible(pm, "sub/libmy_macro-deadbeef.so", true));
+
+        // Final binaries, tests, cdylib, dylib, and regular libs must stay copied.
+        assert!(!eligible("--crate-name rg --crate-type bin", "rg", true));
+        assert!(!eligible("--crate-name build_script_build --crate-type bin --test", "build_script_build", true));
+        assert!(!eligible("--crate-name native_ext --crate-type cdylib", "libnative_ext.so", true));
+        assert!(!eligible("--crate-name native_ext --crate-type cdylib", "libnative_ext.dylib", true));
+        assert!(!eligible("--crate-name dyn_lib --crate-type dylib", "libdyn_lib.so", true));
+        assert!(!eligible("--crate-name dyn_lib --crate-type dylib", "libdyn_lib.dylib", true));
+        assert!(!eligible("--crate-name corelib --crate-type lib", "libcorelib.rlib", false));
+        assert!(!eligible("--crate-name corelib --crate-type lib", "libcorelib.so", true));
+
+        // Internal fresh-profile session flag must never affect unit cache keys.
+        assert!(!tracks_env("__FORGE_FRESH_PROFILE"));
+    }
+
+    #[test]
     fn final_links_are_what_no_crate_is_built_on() {
         let t = if cfg!(windows) { "C:/t" } else { "/t" };
         let final_link = |unit: &str, emit: &str| {
@@ -8679,6 +12228,42 @@ mod tests {
     }
 
     #[test]
+    fn rustdoc_argfiles_are_read_as_rustdoc_reads_them() {
+        let dir = crate::private_tmp::PrivateDir::new("rustdoc-argfile-test").unwrap();
+        let at = |name: &str| OsString::from(format!("@{}", dir.path().join(name).display()));
+        let os = |args: &[&str]| args.iter().map(OsString::from).collect::<Vec<_>>();
+        // As Cargo writes it: one argument a line, here with Windows line
+        // ends, an empty argument, and a line that is not expanded again.
+        fs::write(dir.path().join("cargo"), "--test\r\nsrc/lib.rs\n--target\nx86_64-pc-windows-msvc\n\n@nested\n").unwrap();
+        fs::write(dir.path().join("more"), "--cfg\ndocsrs").unwrap();
+        let cargo = ["--test", "src/lib.rs", "--target", "x86_64-pc-windows-msvc", "", "@nested"];
+        assert_eq!(expand_rustdoc_argfiles(&[at("cargo")]), Some(os(&cargo)));
+        // Each one, in place, among other arguments.
+        let mixed = [os(&["-Zunstable-options"]), vec![at("more")], os(&["--edition=2021"]), vec![at("cargo")]].concat();
+        let expanded = [&["-Zunstable-options", "--cfg", "docsrs", "--edition=2021"][..], &cargo].concat();
+        assert_eq!(expand_rustdoc_argfiles(&mixed), Some(os(&expanded)));
+        // No argfile, or one rustdoc will report.
+        assert_eq!(expand_rustdoc_argfiles(&os(&["--test", "src/lib.rs"])), None);
+        assert_eq!(expand_rustdoc_argfiles(&[at("missing")]), None);
+        // The options Forge reads are in the file.
+        let args = expand_rustdoc_argfiles(&[at("cargo")]).unwrap();
+        let host = "aarch64-apple-darwin";
+        assert_eq!(rustdoc_linker_flags(host, args.iter().map(|arg| arg.to_str().unwrap())), ["-Clinker=rust-lld"]);
+
+        // A file Forge writes reads back the same.
+        let (written, arg) = write_rustdoc_argfile(&args).unwrap();
+        assert!(arg.to_str().unwrap().starts_with('@'));
+        assert_eq!(expand_rustdoc_argfiles(std::slice::from_ref(&arg)), Some(args));
+        let path = written.path().to_path_buf();
+        drop(written);
+        assert!(!path.exists());
+        // What a line cannot hold is refused, not changed.
+        for arg in ["two\nlines", "carriage return\r"] {
+            assert_eq!(write_rustdoc_argfile(&os(&[arg])).unwrap_err().kind(), io::ErrorKind::InvalidInput, "{arg:?}");
+        }
+    }
+
+    #[test]
     fn linux_musl_targets_use_forge_and_default_to_rust_lld() {
         let f = Fixture::new("musl-cross");
         let lib = f.cmdline();
@@ -8808,7 +12393,7 @@ mod tests {
         let cmd = f.cmdline();
         let inv = parse_invocation(&cmd).unwrap();
         let store = Store::new(&f.ctx.store_root);
-        let unit = Unit { llvm_only_marker: None, uses_forge: false, ctx: &f.ctx, inv: &inv, paths: &f.paths, store: &store, k1: "k1".into(), complete: true, sdkroot: None, clippy: false, incr: IncrementalPlan::default() };
+        let unit = Unit { llvm_only_marker: None, uses_forge: false, inline_retry: false, ctx: &f.ctx, inv: &inv, paths: &f.paths, store: &store, k1: "k1".into(), complete: true, sdkroot: None, clippy: false, incr: IncrementalPlan::default(), key_parts: None };
         let mut m = Manifest { stderr: store.ingest_replay(b"").unwrap(), ..Manifest::default() };
         let name = "libfoo-abc.rlib";
         let old = inv.out_dir.join(name);
@@ -8868,6 +12453,121 @@ mod tests {
             let inv = parse_invocation(&cmd).expect(variant);
             assert_eq!(inv.extra_filename, "-abc", "{variant}");
             assert_eq!(inv.output_stem(), "foo-abc", "{variant}");
+        }
+    }
+
+    /// Every top-level rustc option that takes its value as the next argument
+    /// (`rustc_optgroups` in rustc_session's `config.rs`, rustc
+    /// 1.102.0-nightly 8eb778d04094d3af4b26580cab327e0413eb1e02), with a
+    /// sample value. Both spellings of an option are listed.
+    ///
+    /// `--print`, `--explain` and `-o` are not compilations: `parse` declines
+    /// them whatever their value, so only their presence in the tables is
+    /// checked.
+    const RUSTC_OPTIONS_WITH_VALUE: &[(&str, &str)] = &[
+        ("--cfg", "feature=\"x\""),
+        ("--check-cfg", "cfg(feature)"),
+        ("-L", "native=/x"),
+        ("-l", "foo"),
+        ("--crate-type", "lib"),
+        ("--crate-name", "w"),
+        ("--edition", "2021"),
+        ("--emit", "metadata"),
+        ("--print", "crate-name"),
+        ("-o", "out"),
+        ("--out-dir", "/tmp/out"),
+        ("--explain", "E0001"),
+        ("--target", "x86_64-unknown-linux-gnu"),
+        ("--allow", "warnings"),
+        ("-A", "warnings"),
+        ("--warn", "warnings"),
+        ("-W", "warnings"),
+        ("--force-warn", "warnings"),
+        ("--deny", "warnings"),
+        ("-D", "warnings"),
+        ("--forbid", "warnings"),
+        ("-F", "warnings"),
+        ("--cap-lints", "allow"),
+        ("--codegen", "opt-level=1"),
+        ("-C", "opt-level=1"),
+        ("--extern", "extra=/x/libextra.rlib"),
+        ("--sysroot", "/sysroot"),
+        ("-Z", "unstable-options"),
+        ("--error-format", "json"),
+        ("--json", "artifacts"),
+        ("--color", "always"),
+        ("--diagnostic-width", "80"),
+        ("--remap-path-prefix", "/a=/b"),
+        ("--remap-path-scope", "macro"),
+        ("--jobs", "2"),
+        ("-j", "2"),
+        ("--jobs-frontend", "2"),
+        ("--jobs-backend", "2"),
+        ("--jobs-linker", "2"),
+    ];
+
+    /// The rustc options that take no value (`rustc_optgroups` kinds `Flag`
+    /// and `FlagMulti` at the pinned commit), both spellings.
+    const RUSTC_FLAGS: &[&str] = &["-h", "--help", "-g", "-O", "--test", "-V", "--version", "-v", "--verbose"];
+
+    #[test]
+    fn the_terminator_makes_the_rest_file_names_like_rustc() {
+        let f = Fixture::new("terminator");
+        let input = "/reg/foo-1.2.3/src/lib.rs";
+        let without_input = f.cmdline().replace(input, "");
+        // getopts: after `--` every argument is free, so an option's spelling is
+        // a file name, and no option reads the value that follows it.
+        let spellings = RUSTC_OPTIONS_WITH_VALUE.iter().map(|&(flag, _)| flag).chain(RUSTC_FLAGS.iter().copied());
+        for flag in spellings {
+            let cmd = format!("{without_input} -- {flag}");
+            let inv = parse_invocation(&cmd).unwrap_or_else(|| panic!("`{flag}` after `--` is a file name"));
+            assert_eq!(inv.hashed.last(), Some(&("input", flag)), "`{flag}` after `--` is a file name");
+        }
+        for &(flag, value) in RUSTC_OPTIONS_WITH_VALUE {
+            assert!(parse_invocation(&format!("{without_input} -- {flag} {value}")).is_none(), "`{flag}` reads no value after `--`");
+        }
+        // An option after `--` is not read; without it, the same words are.
+        assert!(parse_invocation(&format!("{without_input} {input} -- -C opt-level=3")).is_none());
+        assert!(parse_invocation(&format!("{without_input} {input} -C opt-level=3")).is_some());
+        // The terminator is nothing rustc reads, so it is not in the key.
+        let cmd = f.cmdline();
+        let plain = parse_invocation(&cmd).unwrap();
+        let ended_cmd = format!("{cmd} --");
+        let ended = parse_invocation(&ended_cmd).unwrap();
+        assert_eq!(plain.hashed, ended.hashed);
+    }
+
+    #[test]
+    fn flags_added_to_a_terminated_command_line_go_before_the_terminator() {
+        let compiler = [String::from("rustc")];
+        let extra = ["-Zcodegen-backend=/plugin.dylib".to_string()];
+        let ran = |args: &[String]| -> Vec<String> {
+            command(&compiler, args, &extra, None, false).get_args().map(|a| a.to_string_lossy().into_owned()).collect()
+        };
+        assert_eq!(ran(&args("a.rs")), ["a.rs", "-Zcodegen-backend=/plugin.dylib"]);
+        assert_eq!(ran(&args("a.rs -- b.rs")), ["a.rs", "-Zcodegen-backend=/plugin.dylib", "--", "b.rs"]);
+    }
+
+    #[test]
+    fn every_rustc_option_with_a_separate_value_is_read_as_its_option() {
+        let f = Fixture::new("value-options");
+        let base = f.cmdline();
+        for &(flag, value) in RUSTC_OPTIONS_WITH_VALUE {
+            let known = if flag.starts_with("--") { LONG_WITH_VALUE.contains(&flag) } else { SHORT_WITH_VALUE.contains(&flag) };
+            assert!(known, "`{flag}` takes the next argument");
+            if matches!(flag, "--print" | "--explain" | "-o") {
+                continue;
+            }
+            // `parse` declines an `--out-dir` that is not absolute, and the
+            // table's sample is not one on Windows: use the fixture's.
+            let value = if flag == "--out-dir" { f.paths.out_dir.as_str() } else { value };
+            let cmd = format!("{base} {flag} {value}");
+            let inv = parse_invocation(&cmd).unwrap_or_else(|| panic!("`{flag} {value}` is a compilation"));
+            assert!(!inv.hashed.contains(&("input", value)), "`{flag}` reads `{value}` as its value, not as the input: {:?}", inv.hashed);
+            let attached = if flag.starts_with("--") { format!("{flag}={value}") } else { format!("{flag}{value}") };
+            let inline_cmd = format!("{base} {attached}");
+            let inline = parse_invocation(&inline_cmd).unwrap_or_else(|| panic!("`{attached}` is a compilation"));
+            assert_eq!(inv.hashed, inline.hashed, "`{flag} {value}` and `{attached}` name the same option");
         }
     }
 
@@ -9119,7 +12819,7 @@ mod tests {
 
             // Cross targets on a Linux GNU host do not trigger native GNU lld injection.
             let other_gnu = if host.starts_with("aarch64-") { "x86_64-unknown-linux-gnu" } else { "aarch64-unknown-linux-gnu" };
-            for cross_target in [other_gnu, "aarch64-unknown-linux-musl", "x86_64-pc-windows-msvc", "wasm32-unknown-unknown"] {
+            for cross_target in [other_gnu, "aarch64-unknown-linux-musl", "x86_64-pc-windows-msvc", "wasm32-unknown-unknown", "wasm32-wasip2"] {
                 assert_eq!(pick(&base_ctx, None, &format!("{bin} --target {cross_target}")), (None, Vec::new()), "{host} -> {cross_target}");
                 assert_eq!(pick(&disable_rustc, None, &format!("{bin} --target {cross_target}")), (None, Vec::new()), "{host} disable_rustc -> {cross_target}");
             }
@@ -9260,8 +12960,69 @@ mod tests {
         assert!(nightly_ctx.can_use_remap_cwd_prefix(false));
         assert!(nightly_ctx.can_use_remap_cwd_prefix(true));
         // Disallowed when front-end did not grant unstable remap.
-        let disallowed = Ctx { allow_unstable_remap: false, ..nightly_ctx };
+        let disallowed = Ctx { allow_unstable_remap: false, ..nightly_ctx.clone() };
         assert!(!disallowed.can_use_remap_cwd_prefix(true));
+        // `-Zthreads` follows `RUSTC_BOOTSTRAP` the same way: on stable, only
+        // the units Forge compiles, which have it for the backend already.
+        assert!(!stable_ctx.can_use_frontend_threads(false));
+        assert!(stable_ctx.can_use_frontend_threads(true));
+        assert!(!stable_no_boot.can_use_frontend_threads(true));
+        assert!(nightly_ctx.can_use_frontend_threads(false));
+        assert!(nightly_ctx.can_use_frontend_threads(true));
+    }
+
+    /// The `-Zthreads` and `RUSTC_BOOTSTRAP` each unit's rustc gets.
+    #[cfg(unix)]
+    #[test]
+    fn stable_frontend_threads_only_where_forge_sets_rustc_bootstrap() {
+        let mut f = Fixture::new("stable-frontend-threads");
+        f.ctx.no_store = true;
+        f.ctx.threads = Some("4".into());
+        f.ctx.llvm_threads = Some("4".into());
+        f.ctx.adaptive_threads = true;
+        let stable = Ctx { rustc_nightly: false, rustc_bootstrap: true, ..f.ctx.clone() };
+        let seen = f.dir.join("seen.txt");
+        let compiler = vec!["/bin/sh".to_string()];
+        let script = format!("printf '%s\\n' \"RUSTC_BOOTSTRAP=${{RUSTC_BOOTSTRAP-}}\" \"$@\" > '{}'", seen.display());
+        let marker = f.dir.join("llvm.marker");
+        let run = |ctx: &Ctx, cmd: &str, forge: bool| -> (String, Vec<String>) {
+            let _ = fs::remove_file(&seen);
+            let expanded = args(cmd);
+            let rargs: Vec<String> = ["-c".into(), script.clone(), "sh".into()].into_iter().chain(expanded.iter().cloned()).collect();
+            let inv = Invocation::parse(expanded.iter().map(String::as_str)).unwrap();
+            let code = run_unit(ctx, &inv, &compiler, &rargs, &expanded, forge.then_some(marker.as_path()), false, None, false);
+            assert_eq!(code, 0, "{cmd}");
+            let text = fs::read_to_string(&seen).unwrap();
+            let mut lines = text.lines().map(str::to_owned);
+            let bootstrap = lines.next().unwrap();
+            (bootstrap, lines.filter(|a| a.starts_with("-Zthreads")).collect())
+        };
+        let big = f.cmdline();
+        let boot = |v: &str| format!("RUSTC_BOOTSTRAP={v}");
+        // Forge adds nothing to what the tests were started with.
+        let inherited = std::env::var("RUSTC_BOOTSTRAP").unwrap_or_default();
+        // A unit Forge compiles on stable: `RUSTC_BOOTSTRAP=1` for the
+        // backend, and the build's threads with it.
+        assert_eq!(run(&stable, &big, true), (boot("1"), vec!["-Zthreads=4".to_string()]));
+        // A unit LLVM compiles on stable: neither, whatever the front-end said.
+        assert_eq!(run(&stable, &big, false), (boot(&inherited), vec![]));
+        // A check (metadata only) on stable: neither.
+        let check = big.replace("--emit=dep-info,metadata,link", "--emit=dep-info,metadata");
+        assert_eq!(run(&stable, &check, false), (boot(&inherited), vec![]));
+        // A crate with less than 150 kB of source keeps one thread (#1235).
+        let small = f.dir.join("small/src/lib.rs");
+        fs::create_dir_all(small.parent().unwrap()).unwrap();
+        fs::write(&small, "pub fn f() {}\n").unwrap();
+        let small_cmd = big.replace("/reg/foo-1.2.3/src/lib.rs", small.to_str().unwrap());
+        assert_eq!(run(&stable, &small_cmd, true), (boot("1"), vec![]));
+        // Without `__FORGE_RUSTC_BOOTSTRAP` (`RUSTC_BOOTSTRAP=-1` clears it,
+        // and the threads, in `Ctx::from_env`): no `-Zthreads` either.
+        let no_bootstrap = Ctx { rustc_bootstrap: false, ..stable.clone() };
+        assert_eq!(run(&no_bootstrap, &big, true).1, Vec::<String>::new());
+        // Nightly: every unit, without `RUSTC_BOOTSTRAP`.
+        let nightly = Ctx { rustc_nightly: true, rustc_bootstrap: false, ..f.ctx.clone() };
+        assert_eq!(run(&nightly, &big, false), (boot(&inherited), vec!["-Zthreads=4".to_string()]));
+        assert_eq!(run(&nightly, &big, true), (boot(&inherited), vec!["-Zthreads=4".to_string()]));
     }
 
     #[test]
@@ -9399,6 +13160,7 @@ mod tests {
         let unit = Unit {
             llvm_only_marker: None,
             uses_forge: false,
+            inline_retry: false,
             ctx: &f.ctx,
             inv: &inv,
             paths: &f.paths,
@@ -9408,6 +13170,7 @@ mod tests {
             sdkroot: None,
             clippy: false,
             incr: IncrementalPlan { cargo_dir: Some(&incr_dir), stage_pending: true, ..IncrementalPlan::default() },
+            key_parts: None,
         };
         // 1. Cold store hit restores compiled output and stages ONLY a tiny pointer file (lazy).
         unit.restore(&k1, &manifest_path, &m).unwrap();
@@ -9442,5 +13205,58 @@ mod tests {
         assert_eq!(fs::read(&rlib).unwrap(), b"good-rlib");
         assert!(!materialize_pending_incremental(&store, &incr_dir2, &inv.output_stem()));
         assert!(!store::has_finalized_incremental_session(&incr_dir2.join("foo-missing")));
+    }
+
+    #[test]
+    fn s3_env_vars_are_not_hashed_and_target_cpu_native_is_detected() {
+        for name in [
+            "FORGE_STORE_S3_BUCKET",
+            "FORGE_STORE_S3_REGION",
+            "FORGE_STORE_S3_ENDPOINT",
+            "FORGE_STORE_S3_PREFIX",
+            "FORGE_STORE_S3_PATH_STYLE",
+            "FORGE_STORE_S3_READ_ONLY",
+            "FORGE_STORE_S3_ALLOW_HTTP",
+            "FORGE_STORE_S3_TIMEOUT_SECS",
+            "FORGE_STORE_S3_ACCESS_KEY_ID",
+            "FORGE_STORE_S3_SECRET_ACCESS_KEY",
+            "FORGE_STORE_S3_SESSION_TOKEN",
+        ] {
+            assert!(!tracks_env(name), "{name} must never enter cache keys");
+        }
+        // AWS_* is also not unconditionally tracked in k1 (only tracked in k2
+        // when rustc explicitly emits `# env-dep:AWS_*` via env!/option_env!).
+        for name in ["AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN", "AWS_REGION", "AWS_DEFAULT_REGION"] {
+            assert!(!tracks_env(name), "{name} should not enter k1 unconditionally");
+        }
+
+        let out_dir = if cfg!(windows) { r"C:\tmp\out" } else { "/tmp/out" };
+        let is_native = |extra: &[&str]| {
+            let mut args = vec!["--crate-name", "demo", "--emit=dep-info,link", "--out-dir", out_dir, "src/lib.rs"];
+            args.extend_from_slice(extra);
+            Invocation::parse(args).unwrap().is_target_cpu_native()
+        };
+        assert!(!is_native(&[]));
+        assert!(!is_native(&["-C", "target-cpu=x86-64-v3"]));
+        assert!(is_native(&["-C", "target-cpu=native"]));
+        assert!(is_native(&["-C", "target_cpu=native"]));
+        assert!(is_native(&["-Ctarget-cpu=native"]));
+        assert!(is_native(&["--codegen=target-cpu=native"]));
+        assert!(!is_native(&["-C", "target-cpu=native", "-C", "target-cpu=generic"]));
+        assert!(is_native(&["-C", "target-cpu=generic", "-C", "target-cpu=native"]));
+
+        // Verify non-link units (rlib/lib/rmeta) vs linked units (bin/dylib/proc-macro/test).
+        let is_link = |extra: &[&str]| {
+            let mut args = vec!["--crate-name", "demo", "--out-dir", out_dir, "src/lib.rs"];
+            args.extend_from_slice(extra);
+            Invocation::parse(args).unwrap().is_link()
+        };
+        assert!(!is_link(&["--crate-type", "rlib", "--emit=dep-info,metadata,link"]));
+        assert!(!is_link(&["--crate-type", "lib", "--emit=dep-info,metadata,link"]));
+        assert!(!is_link(&["--crate-type", "bin", "--emit=dep-info,metadata"]));
+        assert!(is_link(&["--crate-type", "bin", "--emit=dep-info,link"]));
+        assert!(is_link(&["--crate-type", "dylib", "--emit=dep-info,link"]));
+        assert!(is_link(&["--crate-type", "proc-macro", "--emit=dep-info,link"]));
+        assert!(is_link(&["--test", "--emit=dep-info,link"]));
     }
 }

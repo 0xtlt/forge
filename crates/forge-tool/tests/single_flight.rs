@@ -2,6 +2,8 @@
 //! deduplication (`v2/inflight/<ab>/<k1>.lock`).
 #![cfg(unix)]
 
+mod common;
+
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -25,10 +27,6 @@ impl Drop for Fixture {
 fn write_file(path: &Path, text: &str) {
     fs::create_dir_all(path.parent().unwrap()).unwrap();
     fs::write(path, text).unwrap();
-}
-
-fn make_executable(path: &Path) {
-    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
 }
 
 impl Fixture {
@@ -124,22 +122,12 @@ impl Fixture {
             log = log_file,
             rustc = self.real_rustc,
         );
-        write_file(&script, &body);
-        make_executable(&script);
+        common::write_executable(&script, &body);
         script
     }
 
     fn forge_build(&self, wt: &Path, target: &Path, rustc_script: &Path, extra_env: &[(&str, &str)]) -> Output {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_forge"));
-        cmd.current_dir(wt)
-            .args(["--llvm", "build", "--offline"])
-            .env("FORGE_HOME", &self.forge_home)
-            .env("FORGE_STORE", &self.store_root)
-            .env("FORGE_CARGO", &self.real_cargo)
-            .env("FORGE_RUSTC", rustc_script)
-            .env("CARGO_TARGET_DIR", target)
-            .env("FORGE_NO_PROBE_CACHE", "1")
-            .env_remove("FORGE_SINGLE_FLIGHT");
         for (name, _) in std::env::vars_os() {
             let text = name.to_string_lossy();
             if (text.starts_with("CARGO_") && text != "CARGO_HOME")
@@ -150,6 +138,15 @@ impl Fixture {
                 cmd.env_remove(&name);
             }
         }
+        cmd.current_dir(wt)
+            .args(["--llvm", "build", "--offline"])
+            .env("FORGE_HOME", &self.forge_home)
+            .env("FORGE_STORE", &self.store_root)
+            .env("FORGE_CARGO", &self.real_cargo)
+            .env("FORGE_RUSTC", rustc_script)
+            .env("CARGO_TARGET_DIR", target)
+            .env("FORGE_NO_PROBE_CACHE", "1")
+            .env_remove("FORGE_SINGLE_FLIGHT");
         for &(k, v) in extra_env {
             cmd.env(k, v);
         }
@@ -284,16 +281,21 @@ fn four_concurrent_worktrees_hardlink_restore_dedups_once() {
                 linked.push(md);
             }
         }
+        // Non-root ingest hard-links back the leader's `.rlib` into the store
+        // as well, so all 4 worktrees share the single read-only store inode
+        // (`nlink >= 5`: store + 4 worktrees). Root skips ingest link-back.
+        let expected_linked = if unsafe { libc::geteuid() == 0 } { 3 } else { 4 };
+        let expected_nlink = (expected_linked + 1) as u64;
         assert_eq!(
             linked.len(),
-            3,
-            "expected 3 worktrees with read-only hardlinked .rlib restores matching a store blob (blobs={}), stats:\n{stats}",
+            expected_linked,
+            "expected {expected_linked} worktrees with read-only hardlinked .rlib files matching a store blob (blobs={}), stats:\n{stats}",
             blob_inodes.len(),
         );
         let first = (linked[0].dev(), linked[0].ino());
         assert!(
-            linked.iter().all(|md| (md.dev(), md.ino()) == first && md.nlink() >= 4),
-            "expected all 3 restored .rlib files to share the same store blob inode"
+            linked.iter().all(|md| (md.dev(), md.ino()) == first && md.nlink() >= expected_nlink),
+            "expected all {expected_linked} .rlib files to share the same store blob inode (nlink >= {expected_nlink})"
         );
     }
 }
@@ -444,6 +446,46 @@ fn divergent_submodule_edits_do_not_serialize_remaining_waiters() {
     // and compile concurrently (peak >= 2, typically 3) instead of serializing 3x.
     let peak = max_concurrency(&clog);
     assert!(peak >= 2, "waiters with divergent submodule must compile concurrently, not serialize 3x (peak={peak})");
+}
+
+/// `--explain-misses` across single-flight: the waiter that misses after
+/// the leader stored the unit (same key, other submodule sources) found the
+/// key in its lookup after the wait, and explains its miss by the sources.
+#[test]
+fn a_waiter_explains_its_miss_by_the_leaders_sources() {
+    let f = Fixture::new("explain");
+    let worktrees = f.create_worktrees(2);
+    for (i, (wt, _)) in worktrees.iter().enumerate() {
+        write_file(&wt.join("src/lib.rs"), "mod sub;\npub fn compute(x: u64) -> u64 { sub::val(x) }\n");
+        write_file(&wt.join("src/sub.rs"), &format!("pub fn val(x: u64) -> u64 {{ x.wrapping_add({}) }}\n", i + 10));
+    }
+    let log = f.dir.join("rustc-runs.log");
+    // Long enough for the other build to start waiting on the leader.
+    let script = f.write_counting_rustc(&log, "1", None);
+
+    let barrier = Arc::new(Barrier::new(2));
+    let outputs: Vec<Output> = std::thread::scope(|s| {
+        let handles: Vec<_> = worktrees
+            .iter()
+            .map(|(wt, target)| {
+                let (barrier, f, script) = (barrier.clone(), &f, &script);
+                s.spawn(move || {
+                    barrier.wait();
+                    f.forge_build(wt, target, script, &[("FORGE_SCHEDULER", "0"), ("FORGE_EXPLAIN_MISSES", "1")])
+                })
+            })
+            .collect();
+        handles.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+
+    let stderr: Vec<String> = outputs.iter().map(|out| String::from_utf8_lossy(&out.stderr).into_owned()).collect();
+    for (out, stderr) in outputs.iter().zip(&stderr) {
+        assert!(out.status.success(), "{stderr}");
+    }
+    assert_eq!(fs::read_to_string(&log).unwrap_or_default().lines().count(), 2);
+    let saying = |what: &str| stderr.iter().filter(|s| s.contains(what)).count();
+    assert_eq!(saying("forge:      1  nothing stored to compare with: sf_demo 0.1.0\n"), 1, "{stderr:?}");
+    assert_eq!(saying("forge:      1  sources or env!() values: src/sub.rs changed\n"), 1, "{stderr:?}");
 }
 
 #[test]

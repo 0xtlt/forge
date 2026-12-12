@@ -117,6 +117,7 @@ pub fn stack_addr_escapes_to_tail_call(
 
                 match *f.inst(inst) {
                     InstData::StackAddr { .. }
+                    | InstData::Lifetime { .. }
                     | InstData::Iconst { .. }
                     | InstData::Fconst { .. }
                     | InstData::Vconst { .. }
@@ -185,6 +186,7 @@ pub fn stack_addr_escapes_to_tail_call(
                     InstData::Call { callee, args } => {
                         let arg_list = f.list(args);
                         if arg_list.iter().any(|&a| is_tainted(&tainted, a)) {
+                            let mut result_tainted = false;
                             if let Some(lc) = func_id_libcall(callee) {
                                 let ok = matches!(
                                     lc,
@@ -193,6 +195,8 @@ pub fn stack_addr_escapes_to_tail_call(
                                 if !ok {
                                     return true;
                                 }
+                                // They return the destination they were given.
+                                result_tainted = arg_list.first().is_some_and(|&a| is_tainted(&tainted, a));
                             } else {
                                 let d = decls.func(callee);
                                 if d.name.starts_with("__forge_") && !d.name.starts_with("__forge_cold_") {
@@ -209,11 +213,22 @@ pub fn stack_addr_escapes_to_tail_call(
                                         if !nc {
                                             return true;
                                         }
+                                        // The call keeps no usable pointer, but the value it
+                                        // returns can name the storage again.
+                                        result_tainted |= matches!(p.purpose, ArgPurpose::StructReturn | ArgPurpose::ByRef);
                                     }
                                     ai += slots;
                                 }
                                 if arg_list[ai.min(arg_list.len())..].iter().any(|&a| is_tainted(&tainted, a)) {
                                     return true;
+                                }
+                            }
+                            if result_tainted {
+                                for r in f.inst_results(inst) {
+                                    if !tainted[r.index()] {
+                                        tainted[r.index()] = true;
+                                        changed = true;
+                                    }
                                 }
                             }
                         }
@@ -225,20 +240,30 @@ pub fn stack_addr_escapes_to_tail_call(
                         let arg_list = f.list(args);
                         if arg_list.iter().any(|&a| is_tainted(&tainted, a)) {
                             let sig = &f.sigs[sig.index()];
+                            let mut result_tainted = false;
                             let mut ai = 0usize;
                             for p in &sig.params {
                                 let slots = if p.ty == Type::I128 { 2 } else { 1 };
                                 let param_tainted = (ai..ai + slots)
                                     .any(|j| arg_list.get(j).is_some_and(|&a| is_tainted(&tainted, a)));
-                                if param_tainted
-                                    && !matches!(p.purpose, ArgPurpose::StructReturn | ArgPurpose::ByRef)
-                                {
-                                    return true;
+                                if param_tainted {
+                                    if !matches!(p.purpose, ArgPurpose::StructReturn | ArgPurpose::ByRef) {
+                                        return true;
+                                    }
+                                    result_tainted = true;
                                 }
                                 ai += slots;
                             }
                             if arg_list[ai.min(arg_list.len())..].iter().any(|&a| is_tainted(&tainted, a)) {
                                 return true;
+                            }
+                            if result_tainted {
+                                for r in f.inst_results(inst) {
+                                    if !tainted[r.index()] {
+                                        tainted[r.index()] = true;
+                                        changed = true;
+                                    }
+                                }
                             }
                         }
                     }
@@ -248,7 +273,8 @@ pub fn stack_addr_escapes_to_tail_call(
                     | InstData::ExtractLane { arg, .. }
                     | InstData::VUnary { arg, .. }
                     | InstData::VReduce { arg, .. }
-                    | InstData::VBitmask { arg, .. } => {
+                    | InstData::VBitmask { arg, .. }
+                    | InstData::VHalf { arg, .. } => {
                         if is_tainted(&tainted, arg) {
                             for r in f.inst_results(inst) {
                                 if !tainted[r.index()] {
@@ -264,7 +290,8 @@ pub fn stack_addr_escapes_to_tail_call(
                     | InstData::VBinary { args: [a, b], .. }
                     | InstData::VIcmp { args: [a, b], .. }
                     | InstData::VFcmp { args: [a, b], .. }
-                    | InstData::Shuffle { args: [a, b], .. } => {
+                    | InstData::Shuffle { args: [a, b], .. }
+                    | InstData::VConcat { args: [a, b] } => {
                         if is_tainted(&tainted, a) || is_tainted(&tainted, b) {
                             for r in f.inst_results(inst) {
                                 if !tainted[r.index()] {
@@ -307,6 +334,7 @@ pub fn stack_addr_escapes_to_tail_call(
 mod tests {
     use super::*;
     use forge_ir::parse::parse_module;
+    use forge_ir::{Linkage, Signature};
 
     fn check_escapes(ir: &str, func_name: &str, set_nocapture: Option<(&str, u32)>) -> bool {
         let mut m = parse_module(ir).unwrap();
@@ -373,6 +401,55 @@ block0(fp: i64, x: i64):
 "#;
         assert!(check_escapes(ir, "f", None), "without nocapture on @inspect, must be conservative");
         assert!(!check_escapes(ir, "f", Some(("inspect", 1))), "with nocapture on @inspect, safe to tail-call");
+    }
+
+    #[test]
+    fn a_memcpy_result_is_its_destination() {
+        // memcpy returns its destination, so a stack address passed as it is
+        // still in the result the tail call receives.
+        let mut decls = ModuleDecls::default();
+        let sink = decls.declare_func("sink", Signature::new(&[Type::I64], &[Type::I64]), Linkage::Import);
+        let mut f = Function::new("f", Signature::new(&[], &[Type::I64]));
+        let ss0 = f.create_stack_slot(8, 8);
+        let entry = f.append_block();
+        let p_inst = f.make_inst(InstData::StackAddr { slot: ss0, offset: 0 }, &[Type::I64]);
+        let p = f.first_result(p_inst);
+        let len_inst = f.make_inst(InstData::Iconst { ty: Type::I64, imm: 8 }, &[Type::I64]);
+        let len = f.first_result(len_inst);
+        let args = f.make_list(&[p, p, len]);
+        let cp = f.make_inst(
+            InstData::Call { callee: crate::legalize::libcall_func_id(LibCall::Memcpy), args },
+            &[Type::I64],
+        );
+        let q = f.first_result(cp);
+        let args = f.make_list(&[q]);
+        let tail = f.make_inst(InstData::Call { callee: sink, args }, &[Type::I64]);
+        let r = f.first_result(tail);
+        let args = f.make_list(&[r]);
+        let ret = f.make_inst(InstData::Return { args }, &[]);
+        for i in [p_inst, len_inst, cp, tail, ret] {
+            f.append_inst(entry, i);
+        }
+        assert!(stack_addr_escapes_to_tail_call(&f, &decls, entry, tail));
+    }
+
+    #[test]
+    fn a_byref_call_can_return_its_pointer() {
+        // The ABI only promises that a `byref` callee keeps no usable
+        // pointer; a pointer it returns is usable again.
+        let ir = r#"
+decl @alias(i64 byref) -> i64 import
+func @f(i64) -> i64 export {
+  ss0 = slot 8 align 8
+  sig0 = (i64) -> i64
+block0(fp: i64):
+  p = stack_addr ss0
+  q = call @alias(p)
+  r = call_indirect sig0, fp(q)
+  return r
+}
+"#;
+        assert!(check_escapes(ir, "f", None));
     }
 
     #[test]

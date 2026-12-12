@@ -36,44 +36,74 @@ pub fn run(m: &mut Module) -> usize {
     let nf = m.decls.funcs.len();
     let ptr_ty = m.decls.ptr_ty();
     m.bodies.resize_with(nf, || None);
-    // Candidate parameters: pointers of local functions whose address is
-    // never taken, that the body never lets go.
-    let mut cand: Vec<Vec<State>> = (0..nf)
+    // Local functions whose address is never taken: every call is in sight.
+    let mut eligible: Vec<bool> = (0..nf)
         .map(|i| {
             let d = &m.decls.funcs[i];
-            let Some(b) = m.bodies[i].as_ref() else { return Vec::new() };
-            let Some(entry) = b.entry_block() else { return Vec::new() };
-            if d.linkage != Linkage::Local || b.sig != d.sig || d.sig.variadic_from.is_some() || b.block_params(entry).len() != d.sig.params.len() {
-                return Vec::new();
-            }
-            d.sig
-                .params
-                .iter()
-                .enumerate()
-                .map(|(k, p)| {
-                    let plain = matches!(p.purpose, ArgPurpose::Normal | ArgPurpose::StructReturn);
-                    if p.ty == ptr_ty && plain && !captures_param(b, b.block_params(entry)[k]) { State::Unseen } else { State::Varies }
-                })
-                .collect()
+            let Some(b) = m.bodies[i].as_ref() else { return false };
+            let Some(entry) = b.entry_block() else { return false };
+            d.linkage == Linkage::Local && b.sig == d.sig && d.sig.variadic_from.is_none() && b.block_params(entry).len() == d.sig.params.len()
         })
         .collect();
     for d in &m.decls.datas {
         for r in &d.relocs {
             if let Symbol::Func(g) = r.target {
-                cand[g.index()].clear();
+                eligible[g.index()] = false;
             }
         }
     }
     if let Some(p) = m.decls.personality.or_else(|| m.decls.func_by_name("rust_eh_personality")) {
-        cand[p.index()].clear();
+        eligible[p.index()] = false;
     }
+    // In the same walk, the params some call hands the address of a stack
+    // slot: no other param can gain a fact, so no other needs the walk of
+    // its body.
+    let mut gets_slot: Vec<Vec<bool>> = vec![Vec::new(); nf];
     for b in m.bodies.iter().flatten() {
         for (_, i) in b.layout_insts() {
-            if let InstData::SymbolAddr { sym: Symbol::Func(g), .. } = *b.inst(i) {
-                cand[g.index()].clear();
+            match *b.inst(i) {
+                InstData::SymbolAddr { sym: Symbol::Func(g), .. } => eligible[g.index()] = false,
+                InstData::Call { callee, args } if eligible[callee.index()] => {
+                    for (k, &v) in b.list(args).iter().enumerate() {
+                        if b.value_type(v) == ptr_ty && matches!(decompose(b, v, 0).0, Base::Slot(_)) {
+                            let g = &mut gets_slot[callee.index()];
+                            g.resize(g.len().max(k + 1), false);
+                            g[k] = true;
+                        }
+                    }
+                }
+                _ => {}
             }
         }
     }
+    // Candidate parameters: pointers of those functions that receive a
+    // slot and that the body never lets go.
+    let mut cand: Vec<Vec<State>> = (0..nf)
+        .map(|i| {
+            if !eligible[i] {
+                return Vec::new();
+            }
+            let (d, b) = (&m.decls.funcs[i], m.bodies[i].as_ref().unwrap());
+            let params = b.block_params(b.entry_block().unwrap());
+            let mut st = vec![State::Varies; params.len()];
+            let ks: Vec<usize> = (d.sig.params.iter().enumerate())
+                .filter(|&(k, p)| {
+                    p.ty == ptr_ty && matches!(p.purpose, ArgPurpose::Normal | ArgPurpose::StructReturn) && gets_slot[i].get(k) == Some(&true)
+                })
+                .map(|(k, _)| k)
+                .collect();
+            for chunk in ks.chunks(64) {
+                let ps: Vec<Value> = chunk.iter().map(|&k| params[k]).collect();
+                let captured = captured_params(b, &ps);
+                for (j, &k) in chunk.iter().enumerate() {
+                    if captured & (1 << j) == 0 {
+                        st[k] = State::Unseen;
+                    }
+                }
+            }
+            st
+        })
+        .collect();
     if cand.iter().all(|c| !c.contains(&State::Unseen)) {
         return 0;
     }
@@ -113,64 +143,77 @@ pub fn run(m: &mut Module) -> usize {
     added
 }
 
-/// Whether `f` may let the pointer `p` (an entry param) go: store a value
-/// computed from it, pass one to a call, return one, or anything else but
-/// loading and storing through it and comparing it.
-fn captures_param(f: &Function, p: Value) -> bool {
-    let mut derived = BitSet::new(f.values.len());
-    derived.insert(p.index());
-    let is = |d: &BitSet, v: Value| d.contains(f.resolve(v).index());
+/// The params among `ps` (entry params of `f`, at most 64) that `f` may let
+/// go, as a mask (bit `k` for `ps[k]`): store a value computed from one,
+/// pass one to a call, return one, or do anything else with one but load
+/// and store through it and compare it.
+///
+/// One walk for every param: bit `k` of a value's mask says it is computed
+/// from `ps[k]`. The bits never meet, so each follows exactly the path a
+/// walk for its param alone would.
+fn captured_params(f: &Function, ps: &[Value]) -> u64 {
+    debug_assert!(ps.len() <= 64);
+    let mut mask = vec![0u64; f.values.len()];
+    for (k, &p) in ps.iter().enumerate() {
+        mask[p.index()] |= 1 << k;
+    }
+    let get = |mask: &[u64], v: Value| mask[f.resolve(v).index()];
+    let mut escaped = 0u64;
     // Values flow forward and through block params: iterate to a fixpoint.
+    let mut grew = 0u64;
     for _ in 0..16 {
-        let mut grew = false;
+        grew = 0;
         for (_, i) in f.layout_insts() {
-            let d = f.inst(i);
-            let mut uses = false;
-            f.for_each_arg(i, |v| uses |= is(&derived, v));
-            if !uses {
+            let mut uses = 0u64;
+            f.for_each_arg(i, |v| uses |= get(&mask, v));
+            if uses == 0 {
                 continue;
             }
-            match *d {
+            match *f.inst(i) {
                 InstData::Load { .. } | InstData::Icmp { .. } => {}
-                InstData::Store { value, .. } => {
-                    if is(&derived, value) {
-                        return true;
-                    }
-                }
+                InstData::Store { value, .. } => escaped |= get(&mask, value),
                 InstData::MemOp { kind, args: [_, src, len] } => {
-                    if is(&derived, len) || (kind == MemOpKind::Set && is(&derived, src)) {
-                        return true;
+                    escaped |= get(&mask, len);
+                    if kind == MemOpKind::Set {
+                        escaped |= get(&mask, src);
                     }
                 }
                 InstData::Jump { .. } | InstData::Brif { .. } | InstData::Switch { .. } => {
-                    let mut flows: Vec<Value> = Vec::new();
+                    let mut flows: Vec<(Value, u64)> = Vec::new();
                     f.for_each_dest(i, |bc| {
                         let ps = f.block_params(bc.block);
                         for (k, &a) in f.list(bc.args).iter().enumerate() {
-                            if is(&derived, a)
+                            let m = get(&mask, a);
+                            if m != 0
                                 && let Some(&pv) = ps.get(k)
                             {
-                                flows.push(pv);
+                                flows.push((pv, m));
                             }
                         }
                     });
-                    for pv in flows {
-                        grew |= derived.insert(pv.index());
+                    for (pv, m) in flows {
+                        grew |= m & !mask[pv.index()];
+                        mask[pv.index()] |= m;
                     }
                 }
                 ref d if d.is_pure() && !d.is_terminator() => {
                     for r in 0..f.num_results(i) {
-                        grew |= derived.insert(f.result(i, r).index());
+                        let r = f.result(i, r).index();
+                        grew |= uses & !mask[r];
+                        mask[r] |= uses;
                     }
                 }
-                _ => return true,
+                _ => escaped |= uses,
             }
         }
-        if !grew {
-            return false;
+        // A param that escaped is decided; one that stopped growing has
+        // been checked against every use it will ever have.
+        if grew & !escaped == 0 {
+            return escaped;
         }
     }
-    true
+    // Still growing after the last walk: assume the worst.
+    escaped | grew
 }
 
 /// Records, for each call of a candidate in `f`, what it passes.
@@ -270,6 +313,65 @@ fn scan_caller(f: &Function, nocapture: &[Vec<bool>], cand: &mut [Vec<State>]) {
 mod tests {
     use super::*;
 
+    /// The walk [`captured_params`] makes for many params, for `p` alone:
+    /// whether `f` may let it go.
+    fn captures_param(f: &Function, p: Value) -> bool {
+        let mut derived = BitSet::new(f.values.len());
+        derived.insert(p.index());
+        let is = |d: &BitSet, v: Value| d.contains(f.resolve(v).index());
+        // Values flow forward and through block params: iterate to a fixpoint.
+        for _ in 0..16 {
+            let mut grew = false;
+            for (_, i) in f.layout_insts() {
+                let d = f.inst(i);
+                let mut uses = false;
+                f.for_each_arg(i, |v| uses |= is(&derived, v));
+                if !uses {
+                    continue;
+                }
+                match *d {
+                    InstData::Load { .. } | InstData::Icmp { .. } => {}
+                    InstData::Store { value, .. } => {
+                        if is(&derived, value) {
+                            return true;
+                        }
+                    }
+                    InstData::MemOp { kind, args: [_, src, len] } => {
+                        if is(&derived, len) || (kind == MemOpKind::Set && is(&derived, src)) {
+                            return true;
+                        }
+                    }
+                    InstData::Jump { .. } | InstData::Brif { .. } | InstData::Switch { .. } => {
+                        let mut flows: Vec<Value> = Vec::new();
+                        f.for_each_dest(i, |bc| {
+                            let ps = f.block_params(bc.block);
+                            for (k, &a) in f.list(bc.args).iter().enumerate() {
+                                if is(&derived, a)
+                                    && let Some(&pv) = ps.get(k)
+                                {
+                                    flows.push(pv);
+                                }
+                            }
+                        });
+                        for pv in flows {
+                            grew |= derived.insert(pv.index());
+                        }
+                    }
+                    ref d if d.is_pure() && !d.is_terminator() => {
+                        for r in 0..f.num_results(i) {
+                            grew |= derived.insert(f.result(i, r).index());
+                        }
+                    }
+                    _ => return true,
+                }
+            }
+            if !grew {
+                return false;
+            }
+        }
+        true
+    }
+
     fn facts(src: &str, name: &str) -> (Vec<u32>, Vec<(u32, u32)>) {
         let mut m = forge_ir::parse::parse_module(src).unwrap();
         run(&mut m);
@@ -354,5 +456,42 @@ block0(v0: i64, v9: i64):
         // Its address is taken.
         let taken = format!("{CALLEE}{}", caller("v7 = symbol_addr @each", "v3"));
         assert_eq!(facts(&taken, "each").0, Vec::<u32>::new());
+    }
+
+    /// One walk for every param decides each as a walk for it alone does:
+    /// on generated programs, as they are and after the pipelines (block
+    /// params, selects, loops), for every pointer-sized entry param.
+    #[test]
+    fn the_joint_walk_matches_a_walk_per_param() {
+        use forge_interp::progen::{self, GenConfig};
+        let mut params = 0;
+        let mut captured = 0;
+        for seed in 0..400u64 {
+            let cfg = GenConfig { scopes: seed % 2 == 1, ..GenConfig::default() };
+            let orig = progen::generate(seed, &cfg).module;
+            let mut modules = vec![orig.clone()];
+            for level in [crate::OptLevel::O1, crate::OptLevel::O3] {
+                let mut m = orig.clone();
+                crate::optimize_module(&mut m, level);
+                modules.push(m);
+            }
+            for m in &modules {
+                let ptr_ty = m.decls.ptr_ty();
+                for f in m.bodies.iter().flatten() {
+                    let Some(entry) = f.entry_block() else { continue };
+                    let ps: Vec<Value> = f.block_params(entry).iter().copied().filter(|&p| f.value_type(p) == ptr_ty).collect();
+                    for chunk in ps.chunks(64) {
+                        let mask = captured_params(f, chunk);
+                        for (k, &p) in chunk.iter().enumerate() {
+                            let one = captures_param(f, p);
+                            assert_eq!(mask & (1 << k) != 0, one, "seed {seed}: {p} of\n{f}");
+                            params += 1;
+                            captured += usize::from(one);
+                        }
+                    }
+                }
+            }
+        }
+        assert!(params > 2000 && captured > 200 && captured < params, "{captured} of {params} params captured");
     }
 }

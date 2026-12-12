@@ -16,6 +16,9 @@ enum TI {
     Out(VReg),
     /// Clobbers caller-saved registers.
     Call,
+    /// Reads a vreg in a register, as an indirect call reads its target,
+    /// and clobbers caller-saved registers; outputs the value it read.
+    CallR(VReg),
     /// preg <- vreg
     ToPreg(PReg, VReg),
     /// Uses preg a, defines preg b = f(a); clobbers caller-saved.
@@ -105,6 +108,10 @@ fn gen_prog(seed: u64, nregs: usize) -> Prog {
             }
             TI::Out(a) | TI::CondBr(a) => f.operands.push(Operand::new(Reg::vreg(*a), OperandKind::Use)),
             TI::Call => clob = f.add_clobber_set(caller),
+            TI::CallR(a) => {
+                f.operands.push(Operand::new(Reg::vreg(*a), OperandKind::Use));
+                clob = f.add_clobber_set(caller);
+            }
             TI::ToPreg(p, v) => {
                 f.operands.push(Operand::new(Reg::preg(*p), OperandKind::Def));
                 f.operands.push(Operand::new(Reg::vreg(*v), OperandKind::Use));
@@ -197,6 +204,15 @@ fn gen_prog(seed: u64, nregs: usize) -> Prog {
                     emit(&mut f, &mut insts, TI::AddImm(d, a, (rng.next() & 0xff) + 1));
                     avail.push(d);
                 }
+                7 => {
+                    // A call that reads a value (an indirect call's target),
+                    // often the same one twice in a row.
+                    let a = pick(&mut rng, &avail);
+                    emit(&mut f, &mut insts, TI::CallR(a));
+                    if rng.below(2) == 0 {
+                        emit(&mut f, &mut insts, TI::CallR(a));
+                    }
+                }
                 _ => {
                     let a = pick(&mut rng, &avail);
                     let b2 = pick(&mut rng, &avail);
@@ -241,6 +257,8 @@ fn gen_prog(seed: u64, nregs: usize) -> Prog {
     emit(&mut f, &mut insts, TI::Ret);
     // Constants may be rematerialized instead of spilled.
     if seed % 3 != 0 {
+        // Some of them never cross a call in a register.
+        f.cheap_remat = seed % 4 == 1;
         f.remat.resize(f.vreg_class.len(), false);
         for t in &insts {
             if let TI::Const(d, _) = t {
@@ -278,6 +296,7 @@ fn shuffle(p: &Prog, seed: u64) -> Prog {
     f.vreg_class = p.f.vreg_class.clone();
     f.clobbers = p.f.clobbers.clone();
     f.remat = p.f.remat.clone();
+    f.cheap_remat = p.f.cheap_remat;
     f.remat_base = p.f.remat_base.clone();
     let mut insts = Vec::new();
     for &ob in &perm {
@@ -324,6 +343,7 @@ fn run_ref(p: &Prog) -> Vec<u64> {
                 TI::Mov(d, a) => vals[d.index()] = vals[a.index()],
                 TI::Out(a) => out.push(vals[a.index()]),
                 TI::Call => {}
+                TI::CallR(a) => out.push(vals[a.index()]),
                 TI::ToPreg(r, v) => preg[r.index()] = vals[v.index()],
                 TI::CallP(a, r) => preg[r.index()] = preg[a.index()].wrapping_mul(3) ^ preg[1],
                 TI::FromPreg(v, r) => vals[v.index()] = preg[r.index()],
@@ -413,6 +433,12 @@ fn run_alloc(p: &Prog, o: &RaOutput, env: &RegEnv, seed: u64) -> Vec<u64> {
                         regs[r.index()] = rng.next();
                     }
                 }
+                TI::CallR(_) => {
+                    out.push(regs[al(0)]);
+                    for r in &caller {
+                        regs[r.index()] = rng.next();
+                    }
+                }
                 TI::CallP(..) => {
                     let v = regs[al(1)].wrapping_mul(3) ^ regs[al(2)];
                     for r in &caller {
@@ -441,6 +467,7 @@ fn env(nregs: usize) -> RegEnv {
         allocatable: [(0..nregs as u8).map(PReg).collect(), vec![PReg(100), PReg(101)]],
         callee_saved: callee,
         partially_saved: PRegSet::EMPTY,
+        vector_units: 2,
     }
 }
 
@@ -631,6 +658,7 @@ fn split_value_matches_most_switch_edges() {
         allocatable: [vec![PReg(0), PReg(1), PReg(2)], vec![]],
         callee_saved: PRegSet::EMPTY,
         partially_saved: PRegSet::EMPTY,
+        vector_units: 2,
     };
 
     // All three arms read the same value after calls. Layout puts the
@@ -671,6 +699,7 @@ fn merge_coalesces_three_of_four_predecessors() {
         allocatable: [vec![PReg(0), PReg(1)], vec![]],
         callee_saved: PRegSet::EMPTY,
         partially_saved: PRegSet::EMPTY,
+        vector_units: 2,
     };
 
     f.begin_block();
@@ -730,6 +759,7 @@ fn vector_recolor_respects_partial_call_clobbers() {
         allocatable: [vec![], vec![caller, partial, full]],
         callee_saved: PRegSet::EMPTY.with(partial).with(full),
         partially_saved: PRegSet::EMPTY.with(partial),
+        vector_units: 2,
     };
     let call = f.add_clobber_set(PRegSet::EMPTY.with(caller));
 
@@ -762,6 +792,7 @@ fn recoloring_does_not_add_vector_cycle_spills() {
         allocatable: [vec![], vec![r0, r1, r2]],
         callee_saved: PRegSet::EMPTY,
         partially_saved: PRegSet::EMPTY,
+        vector_units: 2,
     };
     f.begin_block();
     copy_test_inst(&mut f, &[(a.into(), Def)], 0, NO_CLOBBER);
@@ -1085,7 +1116,7 @@ fn venv(nf: usize) -> (RegEnv, PRegSet, PRegSet) {
             clob.insert(*r);
         }
     }
-    (RegEnv { allocatable: [ints, floats], callee_saved: callee, partially_saved: partial }, clob, partial)
+    (RegEnv { allocatable: [ints, floats], callee_saved: callee, partially_saved: partial, vector_units: 2 }, clob, partial)
 }
 
 fn gen_vec_prog(seed: u64, nf: usize) -> VProg {
@@ -1465,6 +1496,328 @@ fn random_vector_programs() {
     assert!(vector_cycle_slots > 10, "only {vector_cycle_slots} programs broke a 128-bit cycle");
 }
 
+/// Registers only some vregs may take ([`RaFunc::upper`]), like x86
+/// `xmm16..xmm31`: the programs compute the same values, no piece of a
+/// vreg missing from [`RaFunc::upper_ok`] is ever in one, and the vregs in
+/// it do get them.
+#[test]
+fn random_vector_programs_with_upper_registers() {
+    let mut ra = RegAllocator::new();
+    let mut o = RaOutput::default();
+    let mut placed = 0;
+    for seed in 1..seeds(2000) {
+        let nf = 3 + (seed % 5) as usize;
+        let mut p = gen_vec_prog(seed, nf);
+        let (mut e, _, _) = venv(nf);
+        let upper: Vec<PReg> = (0..1 + (seed % 3) as u8).map(|i| PReg(FB + nf as u8 + i)).collect();
+        e.allocatable[1].extend(&upper);
+        p.f.upper = upper.iter().fold(PRegSet::EMPTY, |s, &r| s.with(r));
+        let mut rng = Rng(seed | 1);
+        p.f.upper_ok = (0..p.f.vreg_class.len()).map(|_| rng.below(2) == 0).collect();
+        p.f.upper_first = p.f.upper_ok.iter().map(|&ok| ok && rng.below(2) == 0).collect();
+        if let Err(err) = ra.run(&p.f, &e, &mut o) {
+            panic!("seed {seed}: {err}\n{:?}\n{}", p.insts, ra.dump());
+        }
+        for it in &ra.intervals {
+            if it.reg != NO_REG && p.f.upper.contains(PReg(it.reg)) {
+                assert!(p.f.upper_ok[it.vreg as usize], "seed {seed}: v{} in upper p{}\n{}", it.vreg, it.reg, ra.dump());
+                placed += 1;
+            }
+        }
+        for (op, &r) in p.f.operands.iter().zip(&o.allocs) {
+            if let Some(v) = op.reg.as_vreg() {
+                assert!(!p.f.upper.contains(r) || p.f.upper_ok[v.index()], "seed {seed}: operand of v{} in {r:?}", v.0);
+            }
+        }
+        let want = run_vec_ref(&p);
+        let got = run_vec_alloc(&p, &o, nf, seed);
+        assert_eq!(want, got, "seed {seed} nf {nf}\nprog {:?}\nallocs {:?}\nedits {:?}", p.insts, o.allocs, o.edits);
+    }
+    assert!(placed > 1000, "only {placed} pieces took an upper register");
+}
+
+/// Where more vector values are live at once than the bank has lower
+/// registers, those in [`RaFunc::upper_first`] take the upper registers and
+/// leave the lower ones to the others; where all fit in the lower
+/// registers, they stay there.
+#[test]
+fn upper_first_vregs_leave_the_lower_registers_to_the_others() {
+    use OperandKind::{Def, Use};
+    let lower: Vec<PReg> = (0..4).map(|i| PReg(FB + i)).collect();
+    let upper: Vec<PReg> = (4..8).map(|i| PReg(FB + i)).collect();
+    let env = RegEnv {
+        allocatable: [vec![], lower.iter().chain(&upper).copied().collect()],
+        callee_saved: PRegSet::EMPTY,
+        partially_saved: PRegSet::EMPTY,
+        vector_units: 2,
+    };
+    // `n` values defined in turn and all used at the end; the last `low`
+    // of them would cost more in an upper register.
+    let run = |n: usize, low: usize| {
+        let mut f = RaFunc::default();
+        let v: Vec<VReg> = (0..n).map(|_| f.new_vreg(RegClass::Vector)).collect();
+        f.upper = upper.iter().fold(PRegSet::EMPTY, |s, &r| s.with(r));
+        f.upper_ok = vec![true; n];
+        f.upper_first = (0..n).map(|i| i < n - low).collect();
+        f.begin_block();
+        for &x in &v {
+            copy_test_inst(&mut f, &[(x.into(), Def)], 0, NO_CLOBBER);
+        }
+        for &x in &v {
+            copy_test_inst(&mut f, &[(x.into(), Use)], 0, NO_CLOBBER);
+        }
+        copy_test_inst(&mut f, &[], 0, NO_CLOBBER);
+        let mut out = RaOutput::default();
+        RegAllocator::new().run(&f, &env, &mut out).unwrap();
+        assert_eq!(out.num_spill_slots, 0);
+        out.allocs[..n].to_vec()
+    };
+    let r = run(6, 2);
+    assert!(r[..4].iter().all(|p| upper.contains(p)), "{r:?}");
+    assert!(r[4..].iter().all(|p| lower.contains(p)), "{r:?}");
+    let r = run(3, 1);
+    assert!(r.iter().all(|p| lower.contains(p)), "{r:?}");
+}
+
+/// The `N` words of a `vconst` in a vector of `N` 64-bit words (an integer
+/// constant has only the low one).
+fn vconst_n<const N: usize>(c: RegClass, x: u64) -> [u64; N] {
+    let mut v = [0u64; N];
+    v[0] = x;
+    if c == RegClass::Vector {
+        const MIX: [u64; 7] = [
+            0x0123_4567_89ab_cdef,
+            0xfedc_ba98_7654_3210,
+            0xa5a5_5a5a_f0f0_0f0f,
+            0x0f1e_2d3c_4b5a_6978,
+            0x8796_a5b4_c3d2_e1f0,
+            0x1357_9bdf_0246_8ace,
+            0xeca8_6420_fdb9_7531,
+        ];
+        for k in 1..N {
+            v[k] = x.rotate_left(16 * k as u32 + 1) ^ MIX[k - 1];
+        }
+    }
+    v
+}
+
+fn vcall_n<const N: usize>(x: [u64; N]) -> [u64; N] {
+    std::array::from_fn(|k| if k % 2 == 0 { x[k].wrapping_mul(3 + 2 * k as u64) ^ (7 + k as u64) } else { x[k].rotate_left(9 + 4 * k as u32) ^ 0x55 })
+}
+
+/// A vector of `N` words holding `x` in its low word, the rest from `fill`.
+fn low_n<const N: usize>(x: u64, mut fill: impl FnMut() -> u64) -> [u64; N] {
+    std::array::from_fn(|k| if k == 0 { x } else { fill() })
+}
+
+fn run_wide_ref<const N: usize>(p: &VProg) -> Vec<u64> {
+    let f = &p.f;
+    let cls = |v: VReg| f.vreg_class[v.index()];
+    let mut vals = vec![[0u64; N]; f.vreg_class.len()];
+    let mut out = Vec::new();
+    let mut b = 0usize;
+    let mut abi = [0u64; N];
+    for _step in 0..100_000 {
+        let bl = f.blocks[b];
+        let mut next = None;
+        for i in bl.inst_start..bl.inst_end {
+            match p.insts[i as usize] {
+                VI::Const(d, c) => vals[d.index()] = vconst_n(cls(d), c),
+                VI::Op(d, a, x, k) => {
+                    let (va, vx) = (vals[a.index()], vals[x.index()]);
+                    vals[d.index()] =
+                        if cls(d) == RegClass::Vector { std::array::from_fn(|w| op(va[w], vx[w], k)) } else { low_n(op(va[0], vx[0], k), || 0) };
+                }
+                VI::Mov(d, a) => vals[d.index()] = vals[a.index()],
+                VI::Out(a) => {
+                    out.push(vals[a.index()][0]);
+                    if cls(a) == RegClass::Vector {
+                        out.extend_from_slice(&vals[a.index()][1..]);
+                    }
+                }
+                VI::Call => {}
+                VI::ToPreg(_, v) => abi = vals[v.index()],
+                VI::CallP(..) => abi = vcall_n(abi),
+                VI::FromPreg(v, _) => {
+                    vals[v.index()] = if cls(v) == RegClass::Vector { abi } else { low_n(abi[0], || 0) };
+                }
+                VI::CondBr(a) => {
+                    let s = f.block_succs(b);
+                    next = Some(if vals[a.index()][0] != 0 { s[0] } else { s[1] } as usize);
+                }
+                VI::Jump => next = Some(f.block_succs(b)[0] as usize),
+                VI::Ret => return out,
+            }
+        }
+        let nb = next.unwrap();
+        let args: Vec<[u64; N]> = f.block_args(b).iter().map(|a| vals[a.index()]).collect();
+        for (p, v) in f.block_params(nb).iter().zip(args) {
+            vals[p.index()] = v;
+        }
+        b = nb;
+    }
+    panic!("reference run did not terminate");
+}
+
+fn run_wide_alloc<const N: usize>(p: &VProg, o: &RaOutput, nf: usize, seed: u64) -> Vec<u64> {
+    let f = &p.f;
+    let (_, clob, partial) = venv(nf);
+    let cls = |v: VReg| f.vreg_class[v.index()];
+    let mut rng = Rng(seed | 1);
+    let mut regs = [low_n::<N>(0xdead_beef_u64, || 0xfeed_u64); 128];
+    let mut stack = vec![0xbad_u64; o.num_spill_slots as usize];
+    let mut scratch = 0u64;
+    let mut out = Vec::new();
+    let mut b = 0usize;
+    let consts: std::collections::HashMap<u32, u64> =
+        p.insts.iter().filter_map(|t| if let VI::Const(d, c) = t { Some((d.0, *c)) } else { None }).collect();
+    for _step in 0..100_000 {
+        let bl = f.blocks[b];
+        let mut next = None;
+        for i in bl.inst_start..bl.inst_end {
+            let mut ei = o.edits.partition_point(|e| e.gap < i);
+            while ei < o.edits.len() && o.edits[ei].gap == i {
+                let e = o.edits[ei];
+                let wide = e.class == RegClass::Vector;
+                let slot = |s: u32| {
+                    assert!(!wide || s.is_multiple_of(2), "{}-bit spill slot {s} not 16-byte aligned", 64 * N);
+                    let end = s + if wide { N as u32 } else { 1 };
+                    assert!(end <= o.num_spill_slots, "slot {s}..{end} out of spill area {}", o.num_spill_slots);
+                    s as usize
+                };
+                let v: [u64; N] = match e.from {
+                    Loc::Reg(r) => regs[r.index()],
+                    Loc::Stack(s) => {
+                        let s = slot(s);
+                        if wide { std::array::from_fn(|k| stack[s + k]) } else { low_n(stack[s], || 0) }
+                    }
+                    Loc::Scratch => {
+                        assert!(!wide, "{}-bit value moved through the 64-bit scratch", 64 * N);
+                        low_n(scratch, || 0)
+                    }
+                    Loc::Remat(v) => low_n(consts[&v], || 0),
+                    Loc::RematBase(_, _) => panic!("unexpected RematBase in vector test"),
+                };
+                match e.to {
+                    Loc::Reg(r) => {
+                        regs[r.index()] = if wide { v } else { low_n(v[0], || rng.next()) };
+                    }
+                    Loc::Stack(s) => {
+                        let s = slot(s);
+                        let n = if wide { N } else { 1 };
+                        stack[s..s + n].copy_from_slice(&v[..n]);
+                    }
+                    Loc::Scratch => {
+                        assert!(!wide, "{}-bit value moved through the 64-bit scratch", 64 * N);
+                        scratch = v[0];
+                    }
+                    Loc::Remat(_) | Loc::RematBase(_, _) => panic!("move into a remat location"),
+                }
+                ei += 1;
+            }
+            let ri = f.insts[i as usize];
+            let al = |k: usize| o.allocs[ri.op_start as usize + k].index();
+            let clobber = |regs: &mut [[u64; N]; 128], rng: &mut Rng| {
+                for r in clob.iter() {
+                    regs[r.index()] = std::array::from_fn(|_| rng.next());
+                }
+                // Win64 preserves the low 128 bits of xmm6..15 and clobbers the rest.
+                for r in partial.iter() {
+                    for w in &mut regs[r.index()][2..] {
+                        *w = rng.next();
+                    }
+                }
+            };
+            match p.insts[i as usize] {
+                VI::Const(d, c) => {
+                    let v = vconst_n::<N>(cls(d), c);
+                    regs[al(0)] = if cls(d) == RegClass::Vector { v } else { low_n(v[0], || rng.next()) };
+                }
+                VI::Op(d, _, _, k) => {
+                    let (va, vx) = (regs[al(1)], regs[al(2)]);
+                    regs[al(0)] = if cls(d) == RegClass::Vector {
+                        std::array::from_fn(|w| op(va[w], vx[w], k))
+                    } else {
+                        low_n(op(va[0], vx[0], k), || rng.next())
+                    };
+                }
+                VI::Mov(d, _) | VI::FromPreg(d, _) => {
+                    let v = regs[al(1)];
+                    regs[al(0)] = if cls(d) == RegClass::Vector { v } else { low_n(v[0], || rng.next()) };
+                }
+                VI::ToPreg(_, a) => {
+                    let v = regs[al(1)];
+                    regs[al(0)] = if cls(a) == RegClass::Vector { v } else { low_n(v[0], || rng.next()) };
+                }
+                VI::Out(a) => {
+                    out.push(regs[al(0)][0]);
+                    if cls(a) == RegClass::Vector {
+                        out.extend_from_slice(&regs[al(0)][1..]);
+                    }
+                }
+                VI::Call => clobber(&mut regs, &mut rng),
+                VI::CallP(..) => {
+                    let v = vcall_n(regs[al(1)]);
+                    clobber(&mut regs, &mut rng);
+                    regs[al(0)] = v;
+                }
+                VI::CondBr(_) => {
+                    let s = f.block_succs(b);
+                    next = Some(if regs[al(0)][0] != 0 { s[0] } else { s[1] } as usize);
+                }
+                VI::Jump => next = Some(f.block_succs(b)[0] as usize),
+                VI::Ret => return out,
+            }
+        }
+        b = next.unwrap();
+    }
+    panic!("allocated run did not terminate");
+}
+
+/// Random programs over vectors of `N` 64-bit words (`vector_units = N`)
+/// allocate to code that computes what the program does.
+fn random_wide_vector_programs<const N: usize>() {
+    let mut ra = RegAllocator::new();
+    let mut o = RaOutput::default();
+    let mut vector_cycle_slots = 0;
+    for seed in 1..seeds(2000) {
+        let nf = 3 + (seed % 6) as usize;
+        let p = gen_vec_prog(seed, nf);
+        let (mut e, _, _) = venv(nf);
+        e.vector_units = N as u32;
+        if let Err(err) = ra.run(&p.f, &e, &mut o) {
+            let listing: Vec<String> = p.insts.iter().enumerate().map(|(i, t)| format!("{i}: {t:?}")).collect();
+            panic!("seed {seed}: {err}\n{}\n{}", listing.join("\n"), ra.dump());
+        }
+        if ra.vector_scratch_slot != NONE {
+            vector_cycle_slots += 1;
+        }
+        let want = run_wide_ref::<N>(&p);
+        let got = run_wide_alloc::<N>(&p, &o, nf, seed);
+        assert_eq!(
+            want,
+            got,
+            "seed {seed} nf {nf}\nprog {:?}\nclasses {:?}\nallocs {:?}\nedits {:?}",
+            p.insts,
+            p.f.vreg_class,
+            o.allocs,
+            o.edits
+        );
+    }
+    assert!(vector_cycle_slots > 10, "only {vector_cycle_slots} programs broke a {}-bit cycle", 64 * N);
+}
+
+#[test]
+fn random_vector_256_programs() {
+    random_wide_vector_programs::<4>();
+}
+
+/// The same with `zmm` registers: 8-unit spill slots and 512-bit cycles.
+#[test]
+fn random_vector_512_programs() {
+    random_wide_vector_programs::<8>();
+}
+
 #[test]
 fn loop_counter_that_crosses_a_call_stays_in_one_register() {
     // The counter i is passed around the loop as j = i op n, which lives
@@ -1761,7 +2114,7 @@ fn unsettled_forward_reloads_do_not_cross_unwind_edge() {
 /// `color_spill_slots` on `edits` (of a function with `slots` slots).
 fn colored(f: &RaFunc, allocs: &[PReg], edits: Vec<Edit>, slots: u32) -> RaOutput {
     let mut o = RaOutput { allocs: allocs.to_vec(), edits, num_spill_slots: slots, ..Default::default() };
-    color_spill_slots(f, &[], &mut o);
+    color_spill_slots(f, &env(4), &[], &mut o);
     o
 }
 
@@ -1861,7 +2214,12 @@ fn slots_of_calls_in_a_row_share_the_frame() {
     // Each call finds two values live, and no two calls the same ones:
     // two places do for all six.
     let mut f = RaFunc::default();
-    let e = RegEnv { allocatable: [(0..4).map(PReg).collect(), vec![]], callee_saved: PRegSet::EMPTY, partially_saved: PRegSet::EMPTY };
+    let e = RegEnv {
+        allocatable: [(0..4).map(PReg).collect(), vec![]],
+        callee_saved: PRegSet::EMPTY,
+        partially_saved: PRegSet::EMPTY,
+        vector_units: 2,
+    };
     let c = f.add_clobber_set((0..4).fold(PRegSet::EMPTY, |s, r| s.with(PReg(r))));
     f.begin_block();
     for _ in 0..3 {
@@ -2045,6 +2403,10 @@ fn build(nv: usize, nregs: usize, blocks: Vec<TBlock>) -> Prog {
                 }
                 TI::Out(a) | TI::CondBr(a) => f.operands.push(Operand::new(Reg::vreg(*a), OperandKind::Use)),
                 TI::Call => clob = f.add_clobber_set(caller),
+                TI::CallR(a) => {
+                    f.operands.push(Operand::new(Reg::vreg(*a), OperandKind::Use));
+                    clob = f.add_clobber_set(caller);
+                }
                 TI::Jump | TI::Ret => {}
                 other => panic!("not supported here: {other:?}"),
             }
@@ -2427,4 +2789,111 @@ fn non_commuting_reuse_avoids_rm_in_hints_and_recolor() {
     );
     let o_tight = alloc_checked(&tight, &env(2));
     assert_eq!(o_tight.num_spill_slots, 0, "tight fallback should reuse rm instead of spilling: {:?}", o_tight.edits);
+}
+
+/// Appends `t` to `f` (and `insts`); `TI::Call` clobbers `caller`.
+fn push_ti(f: &mut RaFunc, insts: &mut Vec<TI>, t: TI, caller: PRegSet) {
+    let s = f.operands.len() as u32;
+    let mut clob = NO_CLOBBER;
+    match &t {
+        TI::Const(d, _) => f.operands.push(Operand::new(Reg::vreg(*d), OperandKind::Def)),
+        TI::AddImm(d, a, _) => {
+            f.operands.push(Operand::new(Reg::vreg(*d), OperandKind::Def));
+            f.operands.push(Operand::new(Reg::vreg(*a), OperandKind::Use));
+        }
+        TI::Op(d, a, b, _) => {
+            f.operands.push(Operand::new(Reg::vreg(*d), OperandKind::Def));
+            f.operands.push(Operand::new(Reg::vreg(*a), OperandKind::Use));
+            f.operands.push(Operand::new(Reg::vreg(*b), OperandKind::Use));
+        }
+        TI::Out(a) | TI::CondBr(a) => f.operands.push(Operand::new(Reg::vreg(*a), OperandKind::Use)),
+        TI::Call => clob = f.add_clobber_set(caller),
+        TI::CallR(a) => {
+            f.operands.push(Operand::new(Reg::vreg(*a), OperandKind::Use));
+            clob = f.add_clobber_set(caller);
+        }
+        TI::Jump | TI::Ret => {}
+        _ => unreachable!("{t:?}"),
+    }
+    f.add_inst(s, 0, clob);
+    insts.push(t);
+}
+
+#[test]
+fn cheap_remat_value_keeps_no_callee_saved_register_across_a_call() {
+    // B0: k = 7; out k; call; out k; ret
+    //
+    // With `cheap_remat`, `k` has a register up to the call and is
+    // recreated after it: no callee-saved register is saved for it.
+    for cheap in [false, true] {
+        let mut f = RaFunc::default();
+        let k = f.new_vreg(RegClass::Int);
+        let mut insts = Vec::new();
+        let caller = PRegSet::EMPTY.with(PReg(0)).with(PReg(1));
+        f.begin_block();
+        for t in [TI::Const(k, 7), TI::Out(k), TI::Call, TI::Out(k), TI::Ret] {
+            push_ti(&mut f, &mut insts, t, caller);
+        }
+        f.remat = vec![true];
+        f.cheap_remat = cheap;
+        let prog = Prog { f, insts };
+        let (mut ra, mut o, e) = (RegAllocator::new(), RaOutput::default(), env(4));
+        ra.run(&prog.f, &e, &mut o).unwrap();
+        assert_eq!(run_alloc(&prog, &o, &e, 1), run_ref(&prog));
+        let saved = o.used.intersect(e.callee_saved);
+        assert_eq!(saved.is_empty(), cheap, "cheap {cheap}: used {:?}\n{:?}\n{}", o.used, o.edits, ra.dump());
+    }
+}
+
+#[test]
+fn cheap_remat_value_read_by_a_call_keeps_a_register_through_it() {
+    // A call that reads `k` in a register (an indirect call's target) and
+    // that `k` lives past leaves no gap between the read and the clobbers:
+    // `k` keeps a callee-saved register through it, also with
+    // `cheap_remat`, and gives it up at a call that does not read it.
+    let k = VReg(0);
+    let x = VReg(1);
+    let shapes: [&[TI]; 5] = [
+        // Read by both calls, and by nothing after.
+        &[TI::Const(k, 7), TI::CallR(k), TI::CallR(k), TI::Ret],
+        // Read by both calls and used after them.
+        &[TI::Const(k, 7), TI::CallR(k), TI::CallR(k), TI::Out(k), TI::Ret],
+        // Read by the first call, live across the second.
+        &[TI::Const(k, 7), TI::CallR(k), TI::Call, TI::CallR(k), TI::Out(k), TI::Ret],
+        // Crossing a call first, then read by calls.
+        &[TI::Const(k, 7), TI::Call, TI::CallR(k), TI::Call, TI::CallR(k), TI::Ret],
+        // Competing for the callee-saved registers with a value that
+        // crosses the calls.
+        &[TI::Const(x, 9), TI::AddImm(VReg(2), x, 1), TI::Const(k, 7), TI::CallR(k), TI::CallR(k), TI::Out(VReg(2)), TI::Out(k), TI::Ret],
+    ];
+    for nregs in [3, 4, 6] {
+        let caller = (0..nregs as u8 - 2).fold(PRegSet::EMPTY, |s, r| s.with(PReg(r)));
+        for (si, shape) in shapes.iter().enumerate() {
+            for cheap in [false, true] {
+                let mut f = RaFunc::default();
+                for _ in 0..3 {
+                    f.new_vreg(RegClass::Int);
+                }
+                let mut insts = Vec::new();
+                f.begin_block();
+                for t in shape.iter() {
+                    push_ti(&mut f, &mut insts, t.clone(), caller);
+                }
+                f.remat = vec![true, false, false];
+                f.cheap_remat = cheap;
+                let prog = Prog { f, insts };
+                let (mut ra, mut o, e) = (RegAllocator::new(), RaOutput::default(), env(nregs));
+                if let Err(err) = ra.run(&prog.f, &e, &mut o) {
+                    panic!("shape {si} nregs {nregs} cheap {cheap}: {err}\n{}", ra.dump());
+                }
+                assert_eq!(run_alloc(&prog, &o, &e, 1), run_ref(&prog), "shape {si} nregs {nregs} cheap {cheap}\n{:?}\n{}", o.edits, ra.dump());
+                if cheap && si == 2 {
+                    // No register at the clobbers of the call that does not
+                    // read it (instruction 2): it is recreated after it.
+                    let held = ra.intervals.iter().any(|it| it.vreg == 0 && it.reg != NO_REG && it.covers(5));
+                    assert!(!held, "nregs {nregs}: {:?}\n{}", o.edits, ra.dump());
+                }
+            }
+        }
+    }
 }

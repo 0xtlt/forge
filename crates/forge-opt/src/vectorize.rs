@@ -27,6 +27,32 @@
 //!   lane 0, lanes are lane 0 + k * stride). Loop-invariant scalars are
 //!   splatted before the vector loop. All vector values have lanes of one
 //!   width `W`; `VF = 128 / W`, interleaved by 2 (`UF`) when the body is small.
+//!   On x86-64 and wasm32 with SIMD128, load-only loops can widen pairs of
+//!   unsigned 32-bit samples for 64-bit reductions, including widening products.
+//! * A sum may be wider than what it adds (`r + uext(x)`, `r + sext(x)`,
+//!   `x` of `W` bits): each vector of `x` is added to an accumulator of
+//!   the sum's lanes by pairwise widening additions (lanes `2k` and `2k + 1`
+//!   extended and added, the lane width doubling until it is the sum's).
+//!   Which lane of the accumulator an element lands in does not matter to
+//!   the sum of them all. Not on wasm32.
+//! * A loop that only reduces (no store) is as fast as the dependency chain
+//!   through its accumulators allows: at O3 on AArch64 and x86-64 it is
+//!   interleaved by 4 when the vector registers allow, and a second vector
+//!   loop of one vector per iteration takes what is left before the scalar
+//!   loop does.
+//!
+//! A bottom-tested single-block loop is handled too (`slice::Iter::fold`, so
+//! `sum`, `max`, `min`, `for_each` over a slice):
+//!
+//! ```text
+//! B(p, r, ..):  ... ; p' = p + 1 ; c = icmp ne p', n ; brif c, B(p', r + x, ..), E(r + x, ..)
+//! ```
+//!
+//! Its test is on the induction's next value, and its values reach the
+//! outside only as arguments of the exit edge, each loop invariant or the
+//! next value of a param. It runs at least once, so the block after the
+//! vector loop makes the last vector iteration's test itself and leaves
+//! without the scalar loop when that was the last one.
 //!
 //! The loop itself becomes the scalar epilogue. Every entry edge goes to a
 //! new guard block that computes the trip count `T` and `K = T & -(VF*UF)`,
@@ -45,6 +71,7 @@ use smallvec::SmallVec;
 
 use crate::PassCtx;
 use crate::alias::{AliasInfo, Base, loc};
+use crate::unroll::strip_nonnull;
 use crate::util::*;
 
 /// Largest loop body (header + body instructions) considered.
@@ -53,12 +80,22 @@ const MAX_BODY: usize = 96;
 const MAX_CHECKS: usize = 16;
 /// Interleave by 2 when at most this many vector instructions per part.
 const MAX_VEC_FOR_UF2: usize = 24;
+/// Most parts a vector iteration is interleaved by.
+const MAX_UF: usize = 8;
+/// Parts of a loop that only reduces, where the vector registers allow.
+const WIDE_UF: usize = 4;
+/// Vector registers a loop interleaved by [`WIDE_UF`] may keep live at once:
+/// what x86-64 has without AVX-512.
+const WIDE_UF_REGS: usize = 16;
+/// Vector registers a loop interleaved by [`MAX_UF`] may keep live at once
+/// on AArch64, which has 32.
+const MAX_UF_REGS: usize = 32;
 /// Most blocks in a loop chain (header, body blocks and latch).
 const MAX_CHAIN: usize = 16;
 
 pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
     // wasm32 without `simd128`: no v128 at all.
-    if f.ptr_32 && !cx.decls.wasm_simd {
+    if f.ptr_32 && !cx.decls.wasm_simd() {
         return false;
     }
     let mut changed = false;
@@ -72,26 +109,94 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
         changed |= crate::run_pass("instcombine", f, cx);
         changed |= crate::run_pass("dce", f, cx);
     }
-    changed | loop_vectorize(f)
+    let o3 = cx.level == crate::OptLevel::O3;
+    let target = Target {
+        widen_loads: (cx.decls.x86_64 || cx.decls.wasm_simd()) && o3,
+        wide_uf: !f.ptr_32 && o3,
+        quick_uf2: cx.decls.x86_64,
+        max_uf: !f.ptr_32 && !cx.decls.x86_64 && o3,
+    };
+    let (vectorized, counted) = vectorize_loops(f, target);
+    // A vector loop with a known trip count (`for i in 0..64` over a block)
+    // runs a few trips and never its scalar rest: fold its guard and unroll
+    // it whole, so the copies into and out of the block's temporaries become
+    // straight-line code that SROA and `memcpyopt` take apart.
+    if counted && o3 {
+        crate::run_pass("instcombine", f, cx);
+        crate::run_pass("unroll", f, cx);
+    }
+    changed | vectorized
+}
+
+/// What the target makes worthwhile.
+#[derive(Copy, Clone)]
+struct Target {
+    /// Pairs of unsigned 32-bit loads widen to 64-bit lanes (see the module docs).
+    widen_loads: bool,
+    /// Loops that only reduce are interleaved by [`WIDE_UF`].
+    wide_uf: bool,
+    /// ... except those whose reductions all take one cycle a step
+    /// ([`quick_reduction`]), which keep two parts a trip.
+    quick_uf2: bool,
+    /// Loops that only reduce are interleaved by [`MAX_UF`] when the 32
+    /// vector registers of AArch64 hold every part.
+    max_uf: bool,
+}
+
+/// x86-64 adds (or ands, ors, xors) vectors in a cycle: two accumulators
+/// keep up with the loads, and on Zen 4 a loop reading 64 bytes a trip
+/// streams from L2 13% slower than one reading 32 (`av_for_sum_u32` over
+/// 256 KiB), whatever the accumulators. A minimum or maximum without
+/// SSE4.1, a product or a float sum waits several cycles for each
+/// accumulator and keeps four.
+fn quick_reduction(pk: &ParamKind) -> bool {
+    match *pk {
+        ParamKind::Red { op, .. } => matches!(op, BinaryOp::Iadd | BinaryOp::Isub | BinaryOp::Band | BinaryOp::Bor | BinaryOp::Bxor),
+        ParamKind::ZeroRed { .. } | ParamKind::Ind { .. } | ParamKind::Same => true,
+    }
 }
 
 /// `h` runs what is left of a vector loop: an entry edge comes from the block
 /// after a SIMD loop, which hands over the value its induction reached as the
 /// header's param `iv`. (The fallback of a failed overlap check is the same
-/// loop.)
+/// loop.) After a bottom-tested loop that block ends in the exit test.
 pub(crate) fn is_vector_tail(f: &Function, cfg: &Cfg, h: Block, iv: usize) -> bool {
     cfg.preds(h).iter().any(|&mid| {
         let &[v] = cfg.preds(mid) else { return false };
         if v == mid || !cfg.preds(v).contains(&v) {
             return false;
         }
-        let Some(InstData::Jump { dest }) = f.terminator(mid).map(|t| *f.inst(t)) else { return false };
+        let dest = match f.terminator(mid).map(|t| *f.inst(t)) {
+            Some(InstData::Jump { dest }) => dest,
+            Some(InstData::Brif { then_dest, else_dest, .. }) if (then_dest.block == h) != (else_dest.block == h) => {
+                if then_dest.block == h { then_dest } else { else_dest }
+            }
+            _ => return false,
+        };
         let from_v = |x: Value| match f.value_def(x) {
             ValueDef::Param(b, _) => b == v,
             ValueDef::Result(i, _) => f.block_insts(v).contains(&i),
             ValueDef::Alias(_) => false,
         };
-        f.list(dest.args).get(iv).is_some_and(|&x| from_v(f.resolve(x)))
+        let from_guard = |x: Value| {
+            let mut vph = None;
+            for &p in cfg.preds(v) {
+                if p != v {
+                    if vph.is_some() {
+                        return false;
+                    }
+                    vph = Some(p);
+                }
+            }
+            let Some(vph) = vph else { return false };
+            let &[g] = cfg.preds(vph) else { return false };
+            matches!(f.value_def(x), ValueDef::Result(i, _) if f.block_insts(g).contains(&i))
+                && cfg.preds(h).contains(&g)
+        };
+        f.list(dest.args).get(iv).is_some_and(|&x| {
+            let x = f.resolve(x);
+            from_v(x) || from_guard(x)
+        })
             && f.block_insts(v).iter().any(|&i| match *f.inst(i) {
                 InstData::Load { ty, .. } => ty == Type::V128,
                 InstData::Store { value, .. } => f.value_type(value) == Type::V128,
@@ -102,24 +207,43 @@ pub(crate) fn is_vector_tail(f: &Function, cfg: &Cfg, h: Block, iv: usize) -> bo
 }
 
 pub fn loop_vectorize(f: &mut Function) -> bool {
+    vectorize_loops(f, Target { widen_loads: false, wide_uf: false, quick_uf2: false, max_uf: false }).0
+}
+
+/// Vectorizes what it can; returns whether it did, and whether one of the
+/// loops it vectorized has a constant trip count ([`constant_trips`]).
+fn vectorize_loops(f: &mut Function, target: Target) -> (bool, bool) {
     let mut cfg = Cfg::compute(f);
-    let cands = chain_loops(f, &cfg);
+    let mut cands = chain_loops(f, &cfg);
+    cands.extend(self_loops(f));
     if cands.is_empty() {
-        return false;
+        return (false, false);
     }
     let mut changed = false;
+    let mut counted = false;
     for chain in cands {
         // A cold loop is not worth a guard and a second copy.
         if chain.iter().any(|b| f.blocks[b.index()].cold) {
             continue;
         }
-        if let Some(plan) = analyze(f, &cfg, &chain) {
+        let target = Target { widen_loads: target.widen_loads && chain.len() == 2, ..target };
+        if let Some(plan) = analyze(f, &cfg, &chain, target) {
+            counted |= constant_trips(f, &plan);
             transform(f, &plan);
             changed = true;
             cfg = Cfg::compute(f);
         }
     }
-    changed
+    (changed, counted)
+}
+
+/// Whether the plan's loop is entered once, with its induction starting at
+/// a constant and compared with a constant bound: its guard then folds to a
+/// constant number of vector trips.
+fn constant_trips(f: &Function, plan: &Plan) -> bool {
+    let [(t, e)] = plan.entries[..] else { return false };
+    let start = f.list(edge(f, t, e as usize).args).get(plan.iv).copied();
+    start.is_some_and(|v| iconst_of(f, f.resolve(v)).is_some()) && iconst_of(f, f.resolve(plan.bound)).is_some()
 }
 
 /// Loops made of a header `H` ending in a `brif` with one edge to `B` and
@@ -206,6 +330,15 @@ pub(crate) fn chain_loops(f: &Function, cfg: &Cfg) -> Vec<Vec<Block>> {
         }
     }
     out
+}
+
+/// Bottom-tested loops of one block `B`, which ends in a `brif` with one
+/// edge back to `B`: each a chain of that block alone.
+fn self_loops(f: &Function) -> impl Iterator<Item = Vec<Block>> + '_ {
+    f.layout.iter().filter_map(move |&b| {
+        let t = f.terminator(b)?;
+        (matches!(f.inst(t), InstData::Brif { .. }) && edges_to(f, t, b) == 1).then(|| vec![b])
+    })
 }
 
 /// What must hold on the hot path at a side exit, for every vector iteration.
@@ -383,6 +516,8 @@ enum Kind {
     Uni { stride: i64, hoist: bool },
     /// Lane-wise vector value.
     Vec,
+    /// Two contiguous i32 loads packed into the low half of a vector.
+    PackedDwords,
     /// Lane mask (result of a compare), only used as a select condition.
     Mask,
 }
@@ -445,16 +580,48 @@ struct Plan {
     guards: Vec<SideGuard>,
     /// Present iff `group > 1`.
     grouped: Option<GroupPlan>,
+    /// The exit of a bottom-tested loop and its edge's arguments.
+    exit: Option<(Block, SmallVec<[ExitArg; 4]>)>,
+    /// By header param: the sum is wider than what it adds (see [`Widen`]).
+    widen: Vec<Option<Widen>>,
+}
+
+/// A sum of extended values, `r' = r + ext(src)` (or `r - ext(src)`): the
+/// vector loop adds each vector of `src` to an accumulator of `r`'s lanes.
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+struct Widen {
+    src: Value,
+    signed: bool,
+}
+
+/// The value a sum extends, if the reduction `r op x` is a sum that is wider
+/// than what it adds.
+fn widening(f: &Function, op: BinaryOp, x: Value, sum: Type) -> Option<Widen> {
+    if !matches!(op, BinaryOp::Iadd | BinaryOp::Isub) {
+        return None;
+    }
+    let &InstData::Unary { op: ext @ (UnaryOp::Uext | UnaryOp::Sext), arg, .. } = f.value_inst_data(f.resolve(x))? else { return None };
+    let src = f.resolve(arg);
+    let from = f.value_type(src);
+    // A compare is a lane mask, counted by the same-width path.
+    let narrower = matches!(from, Type::I8 | Type::I16 | Type::I32) && matches!(sum, Type::I16 | Type::I32 | Type::I64) && from.bits() < sum.bits();
+    let mask = matches!(f.value_inst_data(src), Some(InstData::Icmp { .. } | InstData::Fcmp { .. }));
+    (narrower && !mask).then_some(Widen { src, signed: ext == UnaryOp::Sext })
+}
+
+/// An argument of the exit edge of a bottom-tested loop.
+#[derive(Copy, Clone, Debug)]
+enum ExitArg {
+    /// A value from outside the loop.
+    Inv(Value),
+    /// What the header param of this index is in the next iteration.
+    Next(usize),
 }
 
 impl Plan {
     /// Scalar iterations per single `v128` vector.
     fn vf(&self) -> u32 {
         (128 / self.w) / self.group
-    }
-    /// Scalar iterations per vector-loop iteration.
-    fn vw(&self) -> u32 {
-        self.vf() * self.uf
     }
 }
 
@@ -466,9 +633,12 @@ struct Analyzer<'a> {
     kinds: FxHashMap<Value, Kind>,
     w: Option<u32>,
     nvec: usize,
+    widen_loads: bool,
     /// Loads walking down (stride `-W/8`): vector-loaded below lane 0's
     /// address and lane-reversed.
     rev: Vec<Inst>,
+    /// Scalars used as vector operands: each is a splat (or a constant) in a register.
+    splats: SmallVec<[Value; 4]>,
 }
 
 impl Analyzer<'_> {
@@ -514,7 +684,7 @@ impl Analyzer<'_> {
             }
             ValueDef::Alias(_) => unreachable!(),
         };
-        if k == Kind::Vec {
+        if matches!(k, Kind::Vec | Kind::PackedDwords) {
             self.nvec += 1;
         }
         self.kinds.insert(v, k);
@@ -526,12 +696,16 @@ impl Analyzer<'_> {
     fn vec_operand(&mut self, v: Value, depth: u32) -> Option<()> {
         match self.cls(v, depth + 1)? {
             Kind::Vec => Some(()),
-            Kind::Mask => None,
+            Kind::Mask | Kind::PackedDwords => None,
             Kind::Uni { stride, .. } => {
                 let ty = self.f.value_type(v);
                 self.set_width(ty)?;
                 if stride != 0 && !ty.is_int() {
                     return None;
+                }
+                let v = self.f.resolve(v);
+                if !self.splats.contains(&v) {
+                    self.splats.push(v);
                 }
                 Some(())
             }
@@ -578,7 +752,9 @@ impl Analyzer<'_> {
                 }
                 // Lane-wise vector op.
                 let shape = Self::shape(ty)?;
-                vbinary_ok(op, shape)?;
+                if !(self.widen_loads && op == BinaryOp::Imul && ty == Type::I64 && unsigned_dword(f, a) && unsigned_dword(f, b)) {
+                    vbinary_ok(op, shape)?;
+                }
                 self.set_width(ty)?;
                 self.vec_operand(a, depth)?;
                 self.vec_operand(b, depth)?;
@@ -586,6 +762,11 @@ impl Analyzer<'_> {
             }
             InstData::Unary { op, ty: rt, arg } => {
                 let ka = self.cls(arg, depth + 1)?;
+                if op == UnaryOp::Uext && rt == Type::I64 && self.widen_loads && self.w == Some(64)
+                    && matches!(ka, Kind::PackedDwords | Kind::Mask)
+                {
+                    return Some(Kind::Vec);
+                }
                 if let Kind::Uni { stride, hoist } = ka {
                     let s = match op {
                         _ if stride == 0 => Some(0),
@@ -652,12 +833,16 @@ impl Analyzer<'_> {
                     _ => None,
                 }
             }
-            InstData::Load { ty: lt, flags, addr, .. } => {
+            InstData::Load { ty: lt, flags, addr, offset } => {
                 if flags.contains(MemFlags::VOLATILE) {
                     return None;
                 }
                 Self::shape(lt)?;
-                match self.cls(addr, depth + 1)? {
+                let addr = self.cls(addr, depth + 1)?;
+                if self.widen_loads && self.w == Some(64) && lt == Type::I32 {
+                    return (matches!(addr, Kind::Uni { stride: 4, .. }) && offset.checked_add(8).is_some()).then_some(Kind::PackedDwords);
+                }
+                match addr {
                     Kind::Uni { stride, .. } if stride == lt.bytes() as i64 => {}
                     Kind::Uni { stride, .. } if stride == -(lt.bytes() as i64) && lt.bits() >= 32 => self.rev.push(i),
                     _ => return None,
@@ -667,6 +852,26 @@ impl Analyzer<'_> {
             }
             _ => None,
         }
+    }
+}
+
+fn unsigned_dword(f: &Function, v: Value) -> bool {
+    iconst_of(f, v).is_some_and(|(_, value)| value <= u128::from(u32::MAX))
+        || matches!(f.value_inst_data(f.resolve(v)), Some(InstData::Unary { op: UnaryOp::Uext, arg, .. }) if f.value_type(*arg) == Type::I32)
+}
+
+fn vector_intcc(f: &Function, cc: IntCC, args: [Value; 2]) -> IntCC {
+    // Both dwords have a clear sign bit after widening to i64.
+    if f.ptr_32 && f.value_type(args[0]) == Type::I64 && args.iter().all(|&v| unsigned_dword(f, v)) {
+        match cc {
+            IntCC::Ult => IntCC::Slt,
+            IntCC::Ule => IntCC::Sle,
+            IntCC::Ugt => IntCC::Sgt,
+            IntCC::Uge => IntCC::Sge,
+            _ => cc,
+        }
+    } else {
+        cc
     }
 }
 
@@ -742,7 +947,7 @@ fn vector_form(f: &Function, d: &InstData, ty: Type) -> Option<InstData> {
         InstData::Binary { op, .. } => InstData::VBinary { op, shape: shape_of(ty)?, args: [z, z] },
         InstData::Unary { op: UnaryOp::NonNull | UnaryOp::Bitcast, .. } => return None,
         InstData::Unary { op, ty: rt, .. } => InstData::VUnary { op, shape: shape_of(rt)?, arg: z },
-        InstData::Icmp { cc, args: [a, _] } => InstData::VIcmp { cc, shape: shape_of(f.value_type(a))?, args: [z, z] },
+        InstData::Icmp { cc, args } => InstData::VIcmp { cc: vector_intcc(f, cc, args), shape: shape_of(f.value_type(args[0]))?, args: [z, z] },
         InstData::Fcmp { cc, args: [a, _] } => InstData::VFcmp { cc, shape: shape_of(f.value_type(a))?, args: [z, z] },
         InstData::Select { cond, args: [a, b] } if match_usub_sat(f, cond, a, b).is_some() => {
             InstData::VBinary { op: BinaryOp::Umax, shape: shape_of(ty)?, args: [z, z] }
@@ -769,6 +974,11 @@ fn wasm_plan_ok(f: &Function, plan: &Plan) -> bool {
             return true;
         }
         let ValueDef::Result(i, _) = f.value_def(v) else { return true };
+        if let InstData::Unary { op: UnaryOp::Uext, arg, .. } = *f.inst(i)
+            && matches!(plan.kinds.get(&f.resolve(arg)), Some(Kind::Mask | Kind::PackedDwords))
+        {
+            return true;
+        }
         vector_form(f, f.inst(i), f.value_type(v)).is_none_or(|d| wasm_simd_ok(&d))
     });
     body_ok
@@ -803,7 +1013,7 @@ pub(crate) fn vunary_shape(op: UnaryOp, from: Type, to: Type) -> Option<VecShape
 
 /// Where an address comes from, for the elision of an overlap check.
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
-enum Root {
+pub(crate) enum Root {
     /// Not reached yet (optimistic).
     Top,
     /// Nothing it is computed from is a `noalias` param.
@@ -814,7 +1024,7 @@ enum Root {
 }
 
 impl Root {
-    fn proven(self) -> bool {
+    pub(crate) fn proven(self) -> bool {
         matches!(self, Root::Plain | Root::Param(_))
     }
 
@@ -835,7 +1045,7 @@ impl Root {
 /// `Param(i)`, the root in `AliasInfo` is none, `i` or mixed, never another
 /// param, so its answer can be trusted. `None`: no fixpoint within the
 /// budget.
-fn noalias_roots(f: &Function, cfg: &Cfg) -> Option<Vec<Root>> {
+pub(crate) fn noalias_roots(f: &Function, cfg: &Cfg) -> Option<Vec<Root>> {
     const MAX_ROUNDS: usize = 64;
     let entry = f.entry_block()?;
     let rpo = forge_ir::analysis::reverse_postorder(f, cfg);
@@ -863,8 +1073,11 @@ fn noalias_roots(f: &Function, cfg: &Cfg) -> Option<Vec<Root>> {
                     InstData::Binary { op: BinaryOp::Isub, args: [x, y] } => match (get(x), get(y)) {
                         (Root::Top, _) | (_, Root::Top) => Root::Top,
                         (r, Root::Plain) => r,
-                        // A pointer difference: added to one pointer it may
-                        // give one into the other object.
+                        // Two addresses in one param's object are a plain
+                        // distance apart.
+                        (Root::Param(a), Root::Param(b)) if a == b => Root::Plain,
+                        // Any other pointer difference: added to one
+                        // pointer it may give one into the other object.
                         _ => Root::Mixed,
                     },
                     InstData::Select { args: [x, y], .. } => get(x).join(get(y)),
@@ -974,7 +1187,7 @@ enum AddrAtom {
 /// when both accesses advance by the exact same per-iteration byte stride
 /// (guaranteed in `analyze`, where every classified access has unit element
 /// stride `±w/8` and `rev.contains(&s) == rev.contains(&a)`).
-fn const_addr_diff(
+pub(crate) fn const_addr_diff(
     f: &Function,
     addr_s: Value,
     off_s: i32,
@@ -1174,11 +1387,14 @@ fn const_addr_diff(
     terms.is_empty().then_some(diff)
 }
 
-fn analyze(f: &Function, cfg: &Cfg, chain: &[Block]) -> Option<Plan> {
+fn analyze(f: &Function, cfg: &Cfg, chain: &[Block], target: Target) -> Option<Plan> {
+    let Target { widen_loads, wide_uf, quick_uf2, max_uf } = target;
     let (&h, &b) = (chain.first()?, chain.last()?);
-    if chain.len() < 2 || chain.len() > MAX_CHAIN {
+    if chain.len() > MAX_CHAIN {
         return None;
     }
+    // One block: bottom-tested, its `brif` is the latch and the exit.
+    let bottom = chain.len() == 1;
     for (k, &x) in chain.iter().enumerate().skip(1) {
         if x == h || !f.blocks[x.index()].params.is_empty() || cfg.preds(x) != [chain[k - 1]] {
             return None;
@@ -1188,24 +1404,30 @@ fn analyze(f: &Function, cfg: &Cfg, chain: &[Block]) -> Option<Plan> {
     if nb > MAX_BODY {
         return None;
     }
-    // Latch: the last block jumps to H.
-    let bt = f.terminator(b)?;
-    let InstData::Jump { dest: latch } = *f.inst(bt) else { return None };
-    if latch.block != h {
-        return None;
-    }
-    // Exit: H's brif, one edge to the next block.
+    // Exit: H's brif, one edge to the next block (to H itself when bottom-tested).
     let ht = f.terminator(h)?;
     let InstData::Brif { cond, then_dest, else_dest } = *f.inst(ht) else { return None };
-    let stay_then = match (then_dest.block == chain[1], else_dest.block == chain[1]) {
+    let next = if bottom { h } else { chain[1] };
+    let stay_then = match (then_dest.block == next, else_dest.block == next) {
         (true, false) => true,
         (false, true) => false,
         _ => return None,
     };
-    let exit = if stay_then { else_dest.block } else { then_dest.block };
+    let (stay, leave) = if stay_then { (then_dest, else_dest) } else { (else_dest, then_dest) };
+    let exit = leave.block;
     if chain.contains(&exit) {
         return None;
     }
+    // Latch: the last block jumps to H.
+    let latch = if bottom {
+        stay
+    } else {
+        let InstData::Jump { dest } = *f.inst(f.terminator(b)?) else { return None };
+        if dest.block != h || !stay.args.is_empty() {
+            return None;
+        }
+        dest
+    };
     // Side exits: one edge to the next block, the others leave the chain.
     let mut sides: SmallVec<[(Inst, Block); 8]> = SmallVec::new();
     for k in 1..chain.len() - 1 {
@@ -1222,10 +1444,6 @@ fn analyze(f: &Function, cfg: &Cfg, chain: &[Block]) -> Option<Plan> {
         if !matches!(f.inst(t), InstData::Jump { .. }) {
             sides.push((t, chain[k + 1]));
         }
-    }
-    let stay_args = if stay_then { then_dest.args } else { else_dest.args };
-    if !stay_args.is_empty() {
-        return None;
     }
     // Entry edges.
     let mut entries: Vec<(Inst, u32)> = Vec::new();
@@ -1251,7 +1469,7 @@ fn analyze(f: &Function, cfg: &Cfg, chain: &[Block]) -> Option<Plan> {
         let insts = f.block_insts(blk);
         for &i in &insts[..insts.len() - 1] {
             in_loop.insert(i, ());
-            if blk != h {
+            if blk != h || bottom {
                 after_h.insert(i, ());
             }
             body.push(i);
@@ -1268,7 +1486,9 @@ fn analyze(f: &Function, cfg: &Cfg, chain: &[Block]) -> Option<Plan> {
     for &i in &body {
         f.for_each_arg(i, |v| *uses.entry(f.resolve(v)).or_default() += 1);
     }
-    f.for_each_arg(bt, |v| *uses.entry(f.resolve(v)).or_default() += 1);
+    for &v in f.list(latch.args) {
+        *uses.entry(f.resolve(v)).or_default() += 1;
+    }
     for t in std::iter::once(ht).chain(sides.iter().map(|&(t, _)| t)) {
         // Branch conditions count; exit args don't.
         if let InstData::Brif { cond: c, .. } | InstData::Switch { arg: c, .. } = *f.inst(t) {
@@ -1279,9 +1499,15 @@ fn analyze(f: &Function, cfg: &Cfg, chain: &[Block]) -> Option<Plan> {
     // Header params.
     let hparams = f.block_params(h);
     // `nonnull p` is `p`: rustc's slice iterators test and step it.
-    let thru = |v: Value| match f.value_inst_data(f.resolve(v)) {
-        Some(&InstData::Unary { op: UnaryOp::NonNull, arg, .. }) => f.resolve(arg),
-        _ => f.resolve(v),
+    let widen_loads = widen_loads && !body.iter().any(|&i| f.inst(i).writes_memory());
+    let thru = |v: Value| {
+        if widen_loads {
+            return strip_nonnull(f, v);
+        }
+        match f.value_inst_data(f.resolve(v)) {
+            Some(&InstData::Unary { op: UnaryOp::NonNull, arg, .. }) => f.resolve(arg),
+            _ => f.resolve(v),
+        }
     };
     let largs: SmallVec<[Value; 8]> = f.list(latch.args).iter().map(|&v| f.resolve(v)).collect();
     let mut params: Vec<ParamKind> = Vec::with_capacity(hparams.len());
@@ -1335,11 +1561,12 @@ fn analyze(f: &Function, cfg: &Cfg, chain: &[Block]) -> Option<Plan> {
         params.push(ParamKind::Red { op, upd, x: other });
     }
 
-    // Exit condition: `p cc n` with p an induction param.
+    // Exit condition: `p cc n` with p an induction param (its next value when bottom-tested).
     let cond = f.resolve(cond);
     let &InstData::Icmp { cc, args: [ca, cb] } = f.value_inst_data(cond)? else { return None };
     let (ca, cb) = (f.resolve(ca), f.resolve(cb));
-    let pidx = |v: Value| hparams.iter().position(|&p| p == v);
+    let tested: &[Value] = if bottom { &largs } else { hparams };
+    let pidx = |v: Value| tested.iter().position(|&p| p == v);
     let (iv, bound, mut cc) = match (pidx(thru(ca)), pidx(thru(cb))) {
         (Some(i), _) if matches!(params[i], ParamKind::Ind { .. }) => (i, cb, cc),
         (_, Some(i)) if matches!(params[i], ParamKind::Ind { .. }) => (i, ca, cc.swap()),
@@ -1352,8 +1579,18 @@ fn analyze(f: &Function, cfg: &Cfg, chain: &[Block]) -> Option<Plan> {
     if !matches!(cc, IntCC::Ult | IntCC::Slt | IntCC::Ne) || step <= 0 || !(step as u64).is_power_of_two() || step > 64 {
         return None;
     }
+    // The exit edge of a bottom-tested loop gets the values of the last iteration.
+    let exit = if bottom {
+        let arg = |&v: &Value| {
+            let v = f.resolve(v);
+            if defined_in_loop(v) { largs.iter().position(|&a| a == v).map(ExitArg::Next) } else { Some(ExitArg::Inv(v)) }
+        };
+        Some((exit, f.list(leave.args).iter().map(arg).collect::<Option<SmallVec<[ExitArg; 4]>>>()?))
+    } else {
+        None
+    };
 
-    let mut an = Analyzer { f, h, in_loop, params: &params, kinds: FxHashMap::default(), w: None, nvec: 0, rev: Vec::new() };
+    let mut an = Analyzer { f, h, in_loop, params: &params, kinds: FxHashMap::default(), w: None, nvec: 0, widen_loads, rev: Vec::new(), splats: SmallVec::new() };
     // The bound must be loop invariant.
     match an.cls(bound, 0)? {
         Kind::Uni { stride: 0, hoist: true } => {}
@@ -1403,15 +1640,33 @@ fn analyze(f: &Function, cfg: &Cfg, chain: &[Block]) -> Option<Plan> {
         }
     }
     if non_unit_store {
+        if bottom {
+            return None;
+        }
         let in_loop = an.in_loop;
         return analyze_grouped(f, cfg, h, entries, params, iv, bound, cc, body, in_loop, after_h, sides);
     }
     let mut nred = 0;
-    for pk in &params {
+    let mut widen: Vec<Option<Widen>> = vec![None; params.len()];
+    // Vector registers a widening sum needs on the way to its lanes: two
+    // values, and a mask for each doubling of the lane width.
+    let mut nwiden = 0;
+    for (k, pk) in params.iter().enumerate() {
         match *pk {
-            ParamKind::Red { x, upd, .. } => {
-                an.set_width(f.value_type(upd))?;
-                an.vec_operand(x, 0)?;
+            ParamKind::Red { op, x, upd } => {
+                let sum = f.value_type(upd);
+                // 32-bit loads feeding 64-bit lanes are `PackedDwords` where those are made.
+                let packs = an.widen_loads;
+                let packed = |wd: &Widen| packs && sum == Type::I64 && f.value_type(wd.src) == Type::I32 && !wd.signed;
+                if let Some(wd) = widening(f, op, x, sum).filter(|wd| !f.ptr_32 && !packed(wd)) {
+                    an.set_width(f.value_type(wd.src))?;
+                    an.vec_operand(wd.src, 0)?;
+                    widen[k] = Some(wd);
+                    nwiden = nwiden.max(2 + (sum.bits() / f.value_type(wd.src).bits()).trailing_zeros() as usize);
+                } else {
+                    an.set_width(sum)?;
+                    an.vec_operand(x, 0)?;
+                }
                 nred += 1;
             }
             ParamKind::ZeroRed { val, .. } => {
@@ -1449,7 +1704,45 @@ fn analyze(f: &Function, cfg: &Cfg, chain: &[Block]) -> Option<Plan> {
     let in_loop = an.in_loop;
     let rev = an.rev;
     accesses.retain(|&(i, st)| st || kinds.contains_key(&f.first_result(i)));
-    let uf = if an.nvec <= MAX_VEC_FOR_UF2 { 2 } else { 1 };
+    // Keep the smaller body when Wasm has several widened accumulators.
+    let many_wasm_accumulators = f.ptr_32 && nred >= 3 && kinds.values().any(|&kind| kind == Kind::PackedDwords);
+    // More accumulators shorten what an iteration waits for when nothing
+    // else bounds it, as long as every part's values stay in registers:
+    // the accumulators and the body's vectors of each part, the temporaries
+    // of a widening sum, and one register per splat or constant.
+    let live = |parts: usize| parts * (nred + an.nvec) + nwiden + an.splats.len();
+    let quick = quick_uf2 && params.iter().all(quick_reduction);
+    let wide = wide_uf
+        && !quick
+        && nstores == 0
+        && nred > 0
+        && rev.is_empty()
+        && !kinds.values().any(|&kind| kind == Kind::PackedDwords);
+    let uf = if wide && max_uf && live(MAX_UF) <= MAX_UF_REGS {
+        MAX_UF as u32
+    } else if wide && live(WIDE_UF) <= WIDE_UF_REGS {
+        WIDE_UF as u32
+    } else if an.nvec <= MAX_VEC_FOR_UF2 && !many_wasm_accumulators {
+        2
+    } else {
+        1
+    };
+    // A v128 part after the first is at `offset + 16` (the parts of a
+    // reversed load go down from `offset - (16 - W/8)`): an i32 offset that
+    // close to its bounds would wrap to an unrelated address.
+    let last = 16 * (uf as i32 - 1);
+    for &(i, _) in &accesses {
+        let offset = match *f.inst(i) {
+            InstData::Load { offset, .. } | InstData::Store { offset, .. } => offset,
+            _ => unreachable!(),
+        };
+        let fits = if rev.contains(&i) {
+            offset.checked_sub(last + (16 - (w / 8) as i32))
+        } else {
+            offset.checked_add(last)
+        };
+        fits?;
+    }
     let min_len = 16u64 * uf as u64;
     let entry_args: Option<SmallVec<[Value; 8]>> = match entries[..] {
         [(t, e)] => Some(f.list(edge(f, t, e as usize).args).iter().map(|&v| f.resolve(v)).collect()),
@@ -1525,7 +1818,16 @@ fn analyze(f: &Function, cfg: &Cfg, chain: &[Block]) -> Option<Plan> {
             }
         }
     }
-    let plan = Plan { h, entries, params, iv, bound, cc, kinds, body, in_loop, checks, w, group: 1, uf, rev, guards, grouped: None };
+    // The block after the vector loop is a second way out of a bottom-tested
+    // loop: nothing outside may use the loop's values but through the exit edge.
+    if bottom {
+        let mut blocks = BitSet::new(f.blocks.len());
+        blocks.insert(h.index());
+        if crate::unroll::loop_values_used_outside(f, &[h], &blocks) {
+            return None;
+        }
+    }
+    let plan = Plan { h, entries, params, iv, bound, cc, kinds, body, in_loop, checks, w, group: 1, uf, rev, guards, grouped: None, exit, widen };
     // wasm32: only what the SIMD128 lowering supports.
     if f.ptr_32 && !wasm_plan_ok(f, &plan) {
         return None;
@@ -1563,7 +1865,7 @@ fn analyze_grouped(
     if store_count < 2 {
         return None;
     }
-    let mut an = Analyzer { f, h, in_loop, params: &params, kinds: FxHashMap::default(), w: None, nvec: 0, rev: Vec::new() };
+    let mut an = Analyzer { f, h, in_loop, params: &params, kinds: FxHashMap::default(), w: None, nvec: 0, widen_loads: false, rev: Vec::new(), splats: SmallVec::new() };
     // Re-classify bound (guaranteed invariant by caller).
     match an.cls(bound, 0)? {
         Kind::Uni { stride: 0, hoist: true } => {}
@@ -1908,6 +2210,16 @@ fn analyze_grouped(
     }
 
     let uf = if exprs.len() <= MAX_VEC_FOR_UF2 { 2 } else { 1 };
+    // The second v128 part of a grouped access is at `offset + 16`.
+    let last = 16 * (uf as i32 - 1);
+    let group_insts = store_groups.iter().map(|(s, _, _)| s[0]).chain(load_groups.iter().map(|l| l[0]));
+    for i in group_insts {
+        let offset = match *f.inst(i) {
+            InstData::Load { offset, .. } | InstData::Store { offset, .. } => offset,
+            _ => unreachable!(),
+        };
+        offset.checked_add(last)?;
+    }
     let min_len = 16u64 * uf as u64;
     let entry_args: Option<SmallVec<[Value; 8]>> = match entries[..] {
         [(t, e)] => Some(f.list(edge(f, t, e as usize).args).iter().map(|&v| f.resolve(v)).collect()),
@@ -1989,6 +2301,7 @@ fn analyze_grouped(
 
     let kinds = an.kinds;
     let in_loop = an.in_loop;
+    let widen = vec![None; params.len()];
     let plan = Plan {
         h,
         entries,
@@ -2006,6 +2319,8 @@ fn analyze_grouped(
         rev: Vec::new(),
         guards,
         grouped: Some(GroupPlan { exprs, stores: gstores }),
+        exit: None,
+        widen,
     };
     if f.ptr_32 && !wasm_plan_ok(f, &plan) {
         return None;
@@ -2017,6 +2332,8 @@ fn analyze_grouped(
 
 struct Emitter<'p> {
     plan: &'p Plan,
+    /// Parts of this vector loop (the plan's, or 1 in the loop after a wide one).
+    uf: u32,
     /// Header params' values in the guard block.
     gparams: Vec<Value>,
     /// Vector loop params for inductions (by header param index).
@@ -2031,7 +2348,9 @@ struct Emitter<'p> {
     uni_h: FxHashMap<Value, Value>,
     splat_h: FxHashMap<Value, Value>,
     /// Per-part vector values.
-    vecs: FxHashMap<Value, [Value; 2]>,
+    vecs: FxHashMap<Value, [Value; MAX_UF]>,
+    /// Constants of the vector preheader, by their bits.
+    vconsts: FxHashMap<u128, Value>,
     /// Lane-step constants `[0, s, 2s, ..] + part offset`, by (stride bits, ty, part).
     steps: FxHashMap<(i64, Type, u32), Value>,
 }
@@ -2094,24 +2413,29 @@ impl Emitter<'_> {
         if let Some(&r) = memo.get(&v) {
             return r;
         }
-        let i = f.value_inst(v).unwrap();
+        let ValueDef::Result(i, r) = f.value_def(v) else { unreachable!() };
         let d = *f.inst(i);
         let args = f.inst_args(i);
         let mapped: SmallVec<[Value; 4]> = args.iter().map(|&a| self.uni(f, a, cx)).collect();
-        let ty = f.value_type(v);
-        let (ni, nv) = make1(f, d, ty);
+        // All results: the flag of an overflow check is its second result.
+        let olds: SmallVec<[Value; 2]> = f.inst_results(i).collect();
+        let tys: SmallVec<[Type; 2]> = olds.iter().map(|&o| f.value_type(o)).collect();
+        let ni = f.make_inst(d, &tys);
         let mut k = 0;
         f.map_args(ni, |_| {
             k += 1;
             mapped[k - 1]
         });
         self.out(cx).push(ni);
-        match cx {
-            Ctx::Guard => self.uni_g.insert(v, nv),
-            Ctx::Hoist => self.uni_h.insert(v, nv),
-            Ctx::Body => self.uni_v.insert(v, nv),
-        };
-        nv
+        for (n, &o) in olds.iter().enumerate() {
+            let nv = f.result(ni, n);
+            match cx {
+                Ctx::Guard => self.uni_g.insert(o, nv),
+                Ctx::Hoist => self.uni_h.insert(o, nv),
+                Ctx::Body => self.uni_v.insert(o, nv),
+            };
+        }
+        f.result(ni, r as usize)
     }
 
     /// Vector value of `v` for part `u` (in the vector loop).
@@ -2167,19 +2491,66 @@ impl Emitter<'_> {
         push(f, &mut self.vb_insts, InstData::VBinary { op: BinaryOp::Iadd, shape, args: [s, st] }, Type::V128)
     }
 
+    /// A constant of the vector preheader.
+    fn vconst(&mut self, f: &mut Function, bits: u128) -> Value {
+        if let Some(&c) = self.vconsts.get(&bits) {
+            return c;
+        }
+        let (i, c) = make_vconst(f, bits);
+        self.vph_insts.push(i);
+        self.vconsts.insert(bits, c);
+        c
+    }
+
+    /// The lanes of `v` (of type `from`) added in pairs, lanes `2k` and
+    /// `2k + 1` extended to one lane of twice the width, until the lanes
+    /// are `to`'s. No sum wraps: two `w`-bit values fit `2w` bits.
+    fn widen_pairs(&mut self, f: &mut Function, mut v: Value, from: Type, to: Type, signed: bool) -> Value {
+        let mut w = from.bits();
+        while w < to.bits() {
+            let shape = VecShape::from_lane(Type::int(2 * w).expect("lane type")).expect("lane type");
+            let by = self.vconst(f, crate::fold::vsplat(shape, w as u128));
+            let low = (!signed).then(|| self.vconst(f, crate::fold::vsplat(shape, (1u128 << w) - 1)));
+            let out = &mut self.vb_insts;
+            let mut op = |f: &mut Function, op, a, b| push(f, out, InstData::VBinary { op, shape, args: [a, b] }, Type::V128);
+            let (even, odd) = match low {
+                Some(low) => (op(f, BinaryOp::Band, v, low), op(f, BinaryOp::Ushr, v, by)),
+                None => {
+                    let up = op(f, BinaryOp::Ishl, v, by);
+                    (op(f, BinaryOp::Sshr, up, by), op(f, BinaryOp::Sshr, v, by))
+                }
+            };
+            v = op(f, BinaryOp::Iadd, even, odd);
+            w *= 2;
+        }
+        v
+    }
+
     /// Emits the vector form of a body instruction classified `Vec`/`Mask`.
     fn emit_vec_inst(&mut self, f: &mut Function, i: Inst) {
         let r = f.first_result(i);
         let ty = f.value_type(r);
-        let uf = self.plan.uf;
-        let mut parts = [Value::INVALID; 2];
+        let uf = self.uf;
+        let mut parts = [Value::INVALID; MAX_UF];
         let d = *f.inst(i);
         for u in 0..uf {
             let nv = match d {
                 InstData::Load { ty: lt, flags, addr, offset } => {
                     let a = self.uni(f, addr, Ctx::Body);
                     let flags = flags.widened();
-                    if self.plan.rev.contains(&i) {
+                    if self.plan.kinds[&r] == Kind::PackedDwords {
+                        if f.ptr_32 && uf == 2 {
+                            if u == 0 {
+                                push(f, &mut self.vb_insts, InstData::Load { ty: Type::V128, flags, addr: a, offset }, Type::V128)
+                            } else {
+                                parts[0]
+                            }
+                        } else {
+                            let offset = offset + 8 * u as i32;
+                            let chunk = push(f, &mut self.vb_insts, InstData::Load { ty: Type::I64, flags, addr: a, offset }, Type::I64);
+                            push(f, &mut self.vb_insts, InstData::Splat { shape: VecShape::I64x2, arg: chunk }, Type::V128)
+                        }
+                    } else if self.plan.rev.contains(&i) {
                         // Lanes u*VF .. u*VF+VF-1 sit below lane 0, highest first.
                         let wb = lt.bytes() as i32;
                         let offset = offset - 16 * u as i32 - (16 - wb);
@@ -2205,6 +2576,17 @@ impl Emitter<'_> {
                     let va = self.vec(f, arg, u);
                     match op {
                         UnaryOp::NonNull | UnaryOp::Bitcast => va,
+                        UnaryOp::Uext if self.plan.kinds[&f.resolve(arg)] == Kind::PackedDwords => {
+                            let (i, z) = make_vconst(f, 0);
+                            self.vph_insts.push(i);
+                            let idx = if f.ptr_32 && u == 1 { VecShape::WIDEN_HIGH_U32 } else { VecShape::WIDEN_LOW_U32 };
+                            push(f, &mut self.vb_insts, InstData::Shuffle { args: [va, z], idx }, Type::V128)
+                        }
+                        UnaryOp::Uext => {
+                            let (i, ones) = make_vconst(f, crate::fold::vsplat(VecShape::I64x2, 1));
+                            self.vph_insts.push(i);
+                            push(f, &mut self.vb_insts, InstData::VBinary { op: BinaryOp::Band, shape: VecShape::I64x2, args: [va, ones] }, Type::V128)
+                        }
                         _ => {
                             let shape = VecShape::from_lane(rt).unwrap();
                             push(f, &mut self.vb_insts, InstData::VUnary { op, shape, arg: va }, Type::V128)
@@ -2213,6 +2595,7 @@ impl Emitter<'_> {
                 }
                 InstData::Icmp { cc, args: [a, b] } => {
                     let shape = VecShape::from_lane(f.value_type(a)).unwrap();
+                    let cc = vector_intcc(f, cc, [a, b]);
                     let (va, vb) = (self.vec(f, a, u), self.vec(f, b, u));
                     push(f, &mut self.vb_insts, InstData::VIcmp { cc, shape, args: [va, vb] }, Type::V128)
                 }
@@ -2338,19 +2721,37 @@ fn side_guard_value(f: &mut Function, em: &mut Emitter, g: &SideGuard, kv: Value
 }
 
 fn transform(f: &mut Function, plan: &Plan) {
+    if plan.uf as usize >= WIDE_UF {
+        // A wide iteration takes `uf` vectors: the loop after it takes one
+        // at a time, so that fewer than `uf` do not run as scalars.
+        let tail = vector_loop(f, plan, 1, None);
+        vector_loop(f, plan, plan.uf, Some(tail));
+    } else {
+        vector_loop(f, plan, plan.uf, None);
+    }
+}
+
+/// Puts a vector loop of `uf` parts, with its guard, on the entry edges of
+/// the plan's loop. What it leaves goes to `rest`: the guard of the vector
+/// loop made before this one, which takes the header's params, or the
+/// scalar loop when `None`. Returns the guard block.
+fn vector_loop(f: &mut Function, plan: &Plan, uf: u32, rest: Option<Block>) -> Block {
     let h = plan.h;
     let hparams: Vec<Value> = f.block_params(h).to_vec();
     let ptys: Vec<Type> = hparams.iter().map(|&p| f.value_type(p)).collect();
     let vf = plan.vf();
-    let vw = plan.vw();
-    let uf = plan.uf;
+    let vw = vf * uf;
     let lane_ty_of = |f: &Function, v: Value| f.value_type(v);
+    // Followed by a wider loop: that one's guard and middle block enter this guard.
+    let entered_twice = rest.is_none() && uf != plan.uf;
+    let rest = rest.unwrap_or(h);
 
     // Guard block on the entry edges. With one entry edge it uses the
     // edge's arguments directly (constant starts fold); otherwise it gets
     // the header's params.
     let g = f.create_block();
-    let gparams: Vec<Value> = if let [(t, e)] = plan.entries[..] {
+    let gparams: Vec<Value> = if let ([(t, e)], false) = (&plan.entries[..], entered_twice) {
+        let (t, e) = (*t, *e);
         let args: Vec<Value> = f.list(edge(f, t, e as usize).args).iter().map(|&v| f.resolve(v)).collect();
         let bc = edge_mut(f, t, e as usize);
         bc.block = g;
@@ -2366,14 +2767,28 @@ fn transform(f: &mut Function, plan: &Plan) {
     let vph = f.create_block();
     let vb = f.create_block();
     let mid = f.create_block();
-    // Vector loop params: inductions (scalar), reductions (UF vectors each).
+    // Vector loop params: inductions (scalar), reductions (`nacc` vectors each).
     let mut vparams = vec![Value::INVALID; hparams.len()];
-    let mut vacc: Vec<[Value; 2]> = vec![[Value::INVALID; 2]; hparams.len()];
+    let mut vacc: Vec<[Value; MAX_UF]> = vec![[Value::INVALID; MAX_UF]; hparams.len()];
+    // An iteration of `MAX_UF` parts adds its parts in pairs, `u` and
+    // `u + MAX_UF / 2`, before they reach half as many accumulators: the
+    // chain through each accumulator takes one step a trip, as it does
+    // with `MAX_UF` of them, and the loop keeps half the registers live.
+    // (A widening sum keeps one accumulator a part: its step is one
+    // accumulating instruction.)
+    let nacc = |k: usize| -> u32 {
+        let paired = match plan.params[k] {
+            ParamKind::Red { .. } => plan.widen[k].is_none(),
+            ParamKind::ZeroRed { .. } => true,
+            _ => false,
+        };
+        if paired && uf as usize == MAX_UF { uf / 2 } else { uf }
+    };
     for (k, pk) in plan.params.iter().enumerate() {
         match pk {
             ParamKind::Ind { .. } => vparams[k] = f.append_block_param(vb, ptys[k]),
             ParamKind::Red { .. } | ParamKind::ZeroRed { .. } => {
-                for u in 0..uf {
+                for u in 0..nacc(k) {
                     vacc[k][u as usize] = f.append_block_param(vb, Type::V128);
                 }
             }
@@ -2382,6 +2797,7 @@ fn transform(f: &mut Function, plan: &Plan) {
     }
     let mut em = Emitter {
         plan,
+        uf,
         gparams,
         vparams,
         g_insts: Vec::new(),
@@ -2392,6 +2808,7 @@ fn transform(f: &mut Function, plan: &Plan) {
         uni_h: FxHashMap::default(),
         splat_h: FxHashMap::default(),
         vecs: FxHashMap::default(),
+        vconsts: FxHashMap::default(),
         steps: FxHashMap::default(),
     };
 
@@ -2517,7 +2934,7 @@ fn transform(f: &mut Function, plan: &Plan) {
 
     // ---- vector loop body, in program order.
     if let Some(gp) = &plan.grouped {
-        let mut gvecs: Vec<[Value; 2]> = Vec::with_capacity(gp.exprs.len());
+        let mut gvecs: Vec<[Value; MAX_UF]> = Vec::with_capacity(gp.exprs.len());
         let g = plan.group as usize;
         let wb = (plan.w / 8) as usize;
         let lanes = (128 / plan.w) as usize;
@@ -2567,13 +2984,13 @@ fn transform(f: &mut Function, plan: &Plan) {
                         }
                         v
                     };
-                    [v, v]
+                    [v; MAX_UF]
                 }
                 GroupExpr::Load { inst0, flags } => {
                     let InstData::Load { addr, offset, .. } = *f.inst(*inst0) else { unreachable!() };
                     let a = em.uni(f, addr, Ctx::Body);
                     let flags = flags.widened();
-                    let mut p = [Value::INVALID; 2];
+                    let mut p = [Value::INVALID; MAX_UF];
                     for u in 0..uf {
                         p[u as usize] = push(
                             f,
@@ -2585,7 +3002,7 @@ fn transform(f: &mut Function, plan: &Plan) {
                     p
                 }
                 GroupExpr::Binary { op, shape, lhs, rhs } => {
-                    let mut p = [Value::INVALID; 2];
+                    let mut p = [Value::INVALID; MAX_UF];
                     for u in 0..uf {
                         let (va, vb) = (gvecs[*lhs][u as usize], gvecs[*rhs][u as usize]);
                         p[u as usize] = push(
@@ -2598,7 +3015,7 @@ fn transform(f: &mut Function, plan: &Plan) {
                     p
                 }
                 GroupExpr::Unary { op, shape, arg } => {
-                    let mut p = [Value::INVALID; 2];
+                    let mut p = [Value::INVALID; MAX_UF];
                     for u in 0..uf {
                         let va = gvecs[*arg][u as usize];
                         p[u as usize] = match op {
@@ -2609,7 +3026,7 @@ fn transform(f: &mut Function, plan: &Plan) {
                     p
                 }
                 GroupExpr::Icmp { cc, shape, lhs, rhs } => {
-                    let mut p = [Value::INVALID; 2];
+                    let mut p = [Value::INVALID; MAX_UF];
                     for u in 0..uf {
                         let (va, vb) = (gvecs[*lhs][u as usize], gvecs[*rhs][u as usize]);
                         p[u as usize] = push(
@@ -2622,7 +3039,7 @@ fn transform(f: &mut Function, plan: &Plan) {
                     p
                 }
                 GroupExpr::Fcmp { cc, shape, lhs, rhs } => {
-                    let mut p = [Value::INVALID; 2];
+                    let mut p = [Value::INVALID; MAX_UF];
                     for u in 0..uf {
                         let (va, vb) = (gvecs[*lhs][u as usize], gvecs[*rhs][u as usize]);
                         p[u as usize] = push(
@@ -2635,7 +3052,7 @@ fn transform(f: &mut Function, plan: &Plan) {
                     p
                 }
                 GroupExpr::Select { cond, a, b } => {
-                    let mut p = [Value::INVALID; 2];
+                    let mut p = [Value::INVALID; MAX_UF];
                     for u in 0..uf {
                         let (m, va, vb) = (gvecs[*cond][u as usize], gvecs[*a][u as usize], gvecs[*b][u as usize]);
                         p[u as usize] = push(f, &mut em.vb_insts, InstData::VSelect { args: [m, va, vb] }, Type::V128);
@@ -2670,7 +3087,7 @@ fn transform(f: &mut Function, plan: &Plan) {
                 _ => {
                     if f.num_results(i) == 1 {
                         let r = f.first_result(i);
-                        if matches!(plan.kinds.get(&r), Some(Kind::Vec | Kind::Mask)) {
+                        if matches!(plan.kinds.get(&r), Some(Kind::Vec | Kind::Mask | Kind::PackedDwords)) {
                             em.emit_vec_inst(f, i);
                         }
                     }
@@ -2679,17 +3096,43 @@ fn transform(f: &mut Function, plan: &Plan) {
         }
     }
     // Reductions.
-    let mut vacc_next: Vec<[Value; 2]> = vec![[Value::INVALID; 2]; hparams.len()];
-    let mut acc_init: Vec<[Value; 2]> = vec![[Value::INVALID; 2]; hparams.len()];
+    let mut vacc_next: Vec<[Value; MAX_UF]> = vec![[Value::INVALID; MAX_UF]; hparams.len()];
+    let mut acc_init: Vec<[Value; MAX_UF]> = vec![[Value::INVALID; MAX_UF]; hparams.len()];
     for (k, pk) in plan.params.iter().enumerate() {
         match *pk {
             ParamKind::Red { op, x, upd } => {
                 let t = lane_ty_of(f, upd);
                 let shape = VecShape::from_lane(t).unwrap();
+                let (update_op, input) = match (op, f.value_inst_data(f.resolve(x))) {
+                    (BinaryOp::Iadd | BinaryOp::Isub, Some(&InstData::Unary { op: UnaryOp::Uext, arg, .. }))
+                        if plan.kinds.get(&f.resolve(arg)) == Some(&Kind::Mask) =>
+                    {
+                        // A true vector comparison lane is -1, not 1.
+                        (if op == BinaryOp::Iadd { BinaryOp::Isub } else { BinaryOp::Iadd }, arg)
+                    }
+                    _ => (op, x),
+                };
+                let mut vxs = [Value::INVALID; MAX_UF];
                 for u in 0..uf {
-                    let vx = em.vec(f, x, u);
+                    vxs[u as usize] = match plan.widen[k] {
+                        Some(wd) => {
+                            let narrow = em.vec(f, wd.src, u);
+                            em.widen_pairs(f, narrow, f.value_type(wd.src), t, wd.signed)
+                        }
+                        None => em.vec(f, input, u),
+                    };
+                }
+                // `r - a - b` is `r - (a + b)`; the other operations pair with themselves.
+                let pair_op = if update_op == BinaryOp::Isub { BinaryOp::Iadd } else { update_op };
+                let na = nacc(k);
+                for u in 0..na {
+                    let mut vx = vxs[u as usize];
+                    if na < uf {
+                        let hi = vxs[(u + na) as usize];
+                        vx = push(f, &mut em.vb_insts, InstData::VBinary { op: pair_op, shape, args: [vx, hi] }, Type::V128);
+                    }
                     vacc_next[k][u as usize] =
-                        push(f, &mut em.vb_insts, InstData::VBinary { op, shape, args: [vacc[k][u as usize], vx] }, Type::V128);
+                        push(f, &mut em.vb_insts, InstData::VBinary { op: update_op, shape, args: [vacc[k][u as usize], vx] }, Type::V128);
                 }
                 // Initial accumulators: zero for sums (r0 added at the end),
                 // splat(r0) for min/max.
@@ -2701,19 +3144,25 @@ fn transform(f: &mut Function, plan: &Plan) {
                     }
                     _ => push(f, &mut em.vph_insts, InstData::Splat { shape, arg: em.gparams[k] }, Type::V128),
                 };
-                acc_init[k] = [init, init];
+                acc_init[k] = [init; MAX_UF];
             }
             ParamKind::ZeroRed { val, .. } => {
                 let vt = f.value_type(val);
                 let shape = VecShape::from_lane(vt).unwrap();
-                for u in 0..uf {
-                    let vv = em.vec(f, val, u);
+                let vvs: SmallVec<[Value; MAX_UF]> = (0..uf).map(|u| em.vec(f, val, u)).collect();
+                let na = nacc(k);
+                for u in 0..na {
+                    let mut vv = vvs[u as usize];
+                    if na < uf {
+                        let hi = vvs[(u + na) as usize];
+                        vv = push(f, &mut em.vb_insts, InstData::VBinary { op: BinaryOp::Bor, shape, args: [vv, hi] }, Type::V128);
+                    }
                     vacc_next[k][u as usize] =
                         push(f, &mut em.vb_insts, InstData::VBinary { op: BinaryOp::Bor, shape, args: [vacc[k][u as usize], vv] }, Type::V128);
                 }
                 let (i, z) = make_vconst(f, 0);
                 em.vph_insts.push(i);
-                acc_init[k] = [z, z];
+                acc_init[k] = [z; MAX_UF];
             }
             _ => {}
         }
@@ -2730,14 +3179,18 @@ fn transform(f: &mut Function, plan: &Plan) {
     let cont = push(f, &mut em.vb_insts, InstData::Icmp { cc: IntCC::Ne, args: [next_iv[plan.iv], ind_end[plan.iv]] }, Type::I8);
     let mut loop_args: Vec<Value> = Vec::new();
     let mut init_args: Vec<Value> = Vec::new();
+    let mut iv_loop_pos: Option<usize> = None;
     for (k, pk) in plan.params.iter().enumerate() {
         match pk {
             ParamKind::Ind { .. } => {
+                if k == plan.iv {
+                    iv_loop_pos = Some(init_args.len());
+                }
                 loop_args.push(next_iv[k]);
                 init_args.push(em.gparams[k]);
             }
             ParamKind::Red { .. } | ParamKind::ZeroRed { .. } => {
-                for u in 0..uf as usize {
+                for u in 0..nacc(k) as usize {
                     loop_args.push(vacc_next[k][u]);
                     init_args.push(acc_init[k][u]);
                 }
@@ -2750,8 +3203,202 @@ fn transform(f: &mut Function, plan: &Plan) {
     let bi = f.make_inst(InstData::Brif { cond: cont, then_dest, else_dest }, &[]);
     em.vb_insts.push(bi);
 
+    // Promote a single-base indexed vector loop (`[base + iv * esz]`) to a
+    // direct pointer IV (`ptr += vw * esz; ptr != ptr_end`) when `K * esz`
+    // provably cannot wrap the pointer width, avoiding scaled SIB addressing
+    // in the hot vector loop.
+    if plan.params.iter().filter(|pk| matches!(pk, ParamKind::Ind { .. })).count() == 1
+        && step == 1
+        && ivt == f.ptr_ty()
+        && let Some(iv_pos) = iv_loop_pos
+        && let Some(iv_next_inst) = f.value_inst(next_iv[plan.iv])
+        && let Some(cont_inst) = f.value_inst(cont)
+    {
+        let iv_param = em.vparams[plan.iv];
+        let iv_next = next_iv[plan.iv];
+        let in_vb = |v: Value| -> bool {
+            let v = f.resolve(v);
+            match f.value_def(v) {
+                ValueDef::Param(b, _) => b == vb,
+                ValueDef::Result(di, _) => em.vb_insts.contains(&di),
+                ValueDef::Alias(_) => false,
+            }
+        };
+        let mut scale_shifts: SmallVec<[(Inst, Value, u32); 4]> = SmallVec::new();
+        let mut addr_insts: SmallVec<[(Inst, Value, Value, u32); 4]> = SmallVec::new();
+        let mut ok = true;
+        for &inst in &em.vb_insts {
+            if inst == iv_next_inst || inst == cont_inst || inst == bi {
+                continue;
+            }
+            let mut uses_iv = false;
+            let mut uses_next = false;
+            f.for_each_arg(inst, |a| {
+                let a = f.resolve(a);
+                if a == iv_param { uses_iv = true; }
+                if a == iv_next { uses_next = true; }
+            });
+            if uses_next {
+                ok = false;
+                break;
+            }
+            if !uses_iv {
+                continue;
+            }
+            match *f.inst(inst) {
+                InstData::Binary { op: BinaryOp::Iadd, args: [a, b] } if f.value_type(f.first_result(inst)) == ivt => {
+                    let (ra, rb) = (f.resolve(a), f.resolve(b));
+                    let other = if ra == iv_param && rb != iv_param {
+                        rb
+                    } else if rb == iv_param && ra != iv_param {
+                        ra
+                    } else {
+                        ok = false;
+                        break;
+                    };
+                    if in_vb(other) {
+                        ok = false;
+                        break;
+                    }
+                    addr_insts.push((inst, f.first_result(inst), other, 0));
+                }
+                InstData::Binary { op: BinaryOp::Ishl, args: [a, b] }
+                    if f.resolve(a) == iv_param
+                        && f.value_type(f.first_result(inst)) == ivt
+                        && let Some((_, s)) = iconst_of(f, b)
+                        && (1..=3).contains(&s) =>
+                {
+                    scale_shifts.push((inst, f.first_result(inst), s as u32));
+                }
+                InstData::Binary { op: BinaryOp::Imul, args: [a, b] }
+                    if f.value_type(f.first_result(inst)) == ivt =>
+                {
+                    let (ra, rb) = (f.resolve(a), f.resolve(b));
+                    let k = if ra == iv_param { iconst_of(f, rb) } else if rb == iv_param { iconst_of(f, ra) } else { None };
+                    if let Some((_, c)) = k && c.is_power_of_two() && (1..=3).contains(&c.trailing_zeros()) {
+                        scale_shifts.push((inst, f.first_result(inst), c.trailing_zeros()));
+                    } else {
+                        ok = false;
+                        break;
+                    }
+                }
+                _ => {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        if ok && !scale_shifts.is_empty() {
+            for &inst in &em.vb_insts {
+                if inst == iv_next_inst || inst == cont_inst || inst == bi {
+                    continue;
+                }
+                let mut matched_scale: Option<(Value, u32)> = None;
+                let mut multi = false;
+                f.for_each_arg(inst, |a| {
+                    let a = f.resolve(a);
+                    if let Some(&(_, sv, sh)) = scale_shifts.iter().find(|&&(_, sv, _)| sv == a) {
+                        if matched_scale.is_some() { multi = true; }
+                        matched_scale = Some((sv, sh));
+                    }
+                });
+                if multi {
+                    ok = false;
+                    break;
+                }
+                let Some((sv, sh)) = matched_scale else { continue };
+                match *f.inst(inst) {
+                    InstData::Binary { op: BinaryOp::Iadd, args: [a, b] } if f.value_type(f.first_result(inst)) == ivt => {
+                        let (ra, rb) = (f.resolve(a), f.resolve(b));
+                        let other = if ra == sv { rb } else { ra };
+                        if in_vb(other) {
+                            ok = false;
+                            break;
+                        }
+                        addr_insts.push((inst, f.first_result(inst), other, sh));
+                    }
+                    _ => {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+        }
+        if ok
+            && let Some(&(_, _, base, shift)) = addr_insts.first()
+            && addr_insts.iter().all(|&(_, _, b, sh)| b == base && sh == shift)
+        {
+            let esz = 1u128 << shift;
+            let ptr_max = mask(ivt, u128::MAX);
+            let no_wrap = if shift == 0 {
+                true
+            } else {
+                let bound_ok = match plan.cc {
+                    IntCC::Ult => true,
+                    IntCC::Ne => iconst_of(f, p0).is_some_and(|(_, c)| c == 0),
+                    _ => false,
+                };
+                bound_ok && crate::instcombine::umax_upto(f, n, 0, 4) <= ptr_max / esz
+            };
+            if no_wrap {
+                let p0_zero = iconst_of(f, p0).is_some_and(|(_, c)| c == 0);
+                let (ptr_init, ptr_end) = if shift == 0 {
+                    let init = if p0_zero {
+                        base
+                    } else {
+                        push(f, &mut em.vph_insts, InstData::Binary { op: BinaryOp::Iadd, args: [base, p0] }, ivt)
+                    };
+                    let end = push(f, &mut em.vph_insts, InstData::Binary { op: BinaryOp::Iadd, args: [base, ind_end[plan.iv]] }, ivt);
+                    (init, end)
+                } else {
+                    let sh = konst(f, &mut em.vph_insts, ivt, shift as u128);
+                    let init = if p0_zero {
+                        base
+                    } else {
+                        let off0 = push(f, &mut em.vph_insts, InstData::Binary { op: BinaryOp::Ishl, args: [p0, sh] }, ivt);
+                        push(f, &mut em.vph_insts, InstData::Binary { op: BinaryOp::Iadd, args: [base, off0] }, ivt)
+                    };
+                    let off_end = push(f, &mut em.vph_insts, InstData::Binary { op: BinaryOp::Ishl, args: [ind_end[plan.iv], sh] }, ivt);
+                    let end = push(f, &mut em.vph_insts, InstData::Binary { op: BinaryOp::Iadd, args: [base, off_end] }, ivt);
+                    (init, end)
+                };
+                init_args[iv_pos] = ptr_init;
+                let addr_vals: SmallVec<[Value; 4]> = addr_insts.iter().map(|&(_, av, _, _)| av).collect();
+                let dead_insts: SmallVec<[Inst; 8]> = addr_insts
+                    .iter()
+                    .map(|&(ai, _, _, _)| ai)
+                    .chain(scale_shifts.iter().map(|&(si, _, _)| si))
+                    .collect();
+                for &inst in &em.vb_insts {
+                    if dead_insts.contains(&inst) {
+                        continue;
+                    }
+                    f.map_args(inst, |v| if addr_vals.contains(&v) { iv_param } else { v });
+                }
+                em.vb_insts.retain(|i| !dead_insts.contains(i));
+                let pos_next = em.vb_insts.iter().position(|&i| i == iv_next_inst).unwrap();
+                let (inc_i, new_inc) = make_const(f, ivt, mask(ivt, (vw as u128) << shift)).expect("scalar constant");
+                em.vb_insts.insert(pos_next, inc_i);
+                *f.inst_mut(iv_next_inst) = InstData::Binary { op: BinaryOp::Iadd, args: [iv_param, new_inc] };
+                *f.inst_mut(cont_inst) = InstData::Icmp { cc: IntCC::Ne, args: [iv_next, ptr_end] };
+                next_iv[plan.iv] = ind_end[plan.iv];
+            }
+        }
+    }
+
     // ---- middle block: reduce, re-enter the scalar loop.
     let mut mid_insts: Vec<Inst> = Vec::new();
+    // The parts' accumulators as one: `(a0 op a1) op (a2 op a3)`.
+    let join = |f: &mut Function, out: &mut Vec<Inst>, op: BinaryOp, shape: VecShape, parts: &[Value; MAX_UF], n: u32| {
+        let mut vs: SmallVec<[Value; MAX_UF]> = parts[..n as usize].iter().copied().collect();
+        while vs.len() > 1 {
+            vs = vs.chunks(2).map(|c| match *c {
+                [a, b] => push(f, out, InstData::VBinary { op, shape, args: [a, b] }, Type::V128),
+                _ => c[0],
+            }).collect();
+        }
+        vs[0]
+    };
     let mut final_args: Vec<Value> = Vec::new();
     for (k, pk) in plan.params.iter().enumerate() {
         match *pk {
@@ -2761,10 +3408,7 @@ fn transform(f: &mut Function, plan: &Plan) {
                 let t = lane_ty_of(f, upd);
                 let shape = VecShape::from_lane(t).unwrap();
                 let comb = if op == BinaryOp::Isub { BinaryOp::Iadd } else { op };
-                let mut v = vacc_next[k][0];
-                if uf == 2 {
-                    v = push(f, &mut mid_insts, InstData::VBinary { op: comb, shape, args: [v, vacc_next[k][1]] }, Type::V128);
-                }
+                let v = join(f, &mut mid_insts, comb, shape, &vacc_next[k], nacc(k));
                 let r = push(f, &mut mid_insts, InstData::VReduce { op: comb, shape, arg: v }, t);
                 let fin = match op {
                     BinaryOp::Iadd | BinaryOp::Isub => {
@@ -2778,10 +3422,7 @@ fn transform(f: &mut Function, plan: &Plan) {
                 let vt = f.value_type(val);
                 let shape = VecShape::from_lane(vt).unwrap();
                 let pt = ptys[k];
-                let mut v = vacc_next[k][0];
-                if uf == 2 {
-                    v = push(f, &mut mid_insts, InstData::VBinary { op: BinaryOp::Bor, shape, args: [v, vacc_next[k][1]] }, Type::V128);
-                }
+                let v = join(f, &mut mid_insts, BinaryOp::Bor, shape, &vacc_next[k], nacc(k));
                 let rmax = push(f, &mut mid_insts, InstData::VReduce { op: BinaryOp::Umax, shape, arg: v }, vt);
                 let z = konst(f, &mut mid_insts, vt, 0);
                 let fin = match kind {
@@ -2808,8 +3449,20 @@ fn transform(f: &mut Function, plan: &Plan) {
             }
         }
     }
-    let dest = f.block_call(h, &final_args);
-    let j = f.make_inst(InstData::Jump { dest }, &[]);
+    let dest = f.block_call(rest, &final_args);
+    let j = match &plan.exit {
+        None => f.make_inst(InstData::Jump { dest }, &[]),
+        // The test of the last vector iteration, on the value its induction reached.
+        Some((exit, args)) => {
+            let stay = push(f, &mut mid_insts, InstData::Icmp { cc: plan.cc, args: [next_iv[plan.iv], n] }, Type::I8);
+            let args: SmallVec<[Value; 4]> = args.iter().map(|a| match *a {
+                ExitArg::Inv(v) => v,
+                ExitArg::Next(k) => final_args[k],
+            }).collect();
+            let leave = f.block_call(*exit, &args);
+            f.make_inst(InstData::Brif { cond: stay, then_dest: dest, else_dest: leave }, &[])
+        }
+    };
     mid_insts.push(j);
     // Vector preheader.
     let dest = f.block_call(vb, &init_args);
@@ -2817,7 +3470,7 @@ fn transform(f: &mut Function, plan: &Plan) {
     em.vph_insts.push(j);
     // Guard terminator.
     let then_dest = f.block_call(vph, &[]);
-    let else_dest = f.block_call(h, &em.gparams.clone());
+    let else_dest = f.block_call(rest, &em.gparams.clone());
     let t = f.make_inst(InstData::Brif { cond: guard, then_dest, else_dest }, &[]);
     em.g_insts.push(t);
 
@@ -2825,9 +3478,9 @@ fn transform(f: &mut Function, plan: &Plan) {
     f.blocks[vph.index()].insts = std::mem::take(&mut em.vph_insts);
     f.blocks[vb.index()].insts = std::mem::take(&mut em.vb_insts);
     f.blocks[mid.index()].insts = mid_insts;
-    let pos = f.layout.iter().position(|&x| x == h).unwrap();
+    let pos = f.layout.iter().position(|&x| x == rest).unwrap();
     f.layout.splice(pos..pos, [g, vph, vb, mid]);
-    let _ = vf;
+    g
 }
 
 #[cfg(test)]
@@ -2923,6 +3576,72 @@ block0(displacement: i64, n: i64):
     fn volatile_reads_block_vectorization_even_when_unused() {
         let source = LOOP.replace("  x = load", "  observed = load.i32 volatile from\n  x = load");
         assert!(!optimize(&source).2);
+    }
+
+    #[test]
+    fn simd_widens_packed_unsigned_loads_in_reductions() {
+        let source = r#"
+data @samples local rodata align 1 = "\00\00\00\00\ff\ff\ff\ff\00\00\00\80\ff\ff\ff\7f\42\00\00\00\00\00\00\80\01\00\00\00\ff\ff\ff\ff\02\00\00\00"
+func @kernel(PTR, PTR) -> i64 export {
+block0(p: PTR, end: PTR):
+  zero = iconst.i64 0
+  jump block1(p, zero, zero, zero)
+block1(cur: PTR, sum: i64, squares: i64, count: i64):
+  ptr = nonnull.PTR cur
+  more = icmp ne ptr, end
+  brif more, block2, block3
+block2:
+  x = load.i32 cur
+  wide = uext.i64 x
+  sq = imul wide, wide
+  cut = iconst.i64 2147483648
+  large = icmp uge wide, cut
+  bit = uext.i64 large
+  s1 = iadd sum, wide
+  s2 = iadd squares, sq
+  s3 = iadd count, bit
+  four = iconst.PTR 4
+  next = iadd ptr, four
+  jump block1(next, s1, s2, s3)
+block3:
+  t = bxor sum, squares
+  r = bxor t, count
+  return r
+}
+func @drive(PTR) -> i64 export {
+block0(n: PTR):
+  base = symbol_addr @samples
+  shift = iconst.PTR 2
+  len = ishl n, shift
+  end = iadd base, len
+  r = call @kernel(base, end)
+  return r
+}
+"#;
+        for (target, prefix, pty, vectorized) in [
+            ("x86_64-unknown-linux-gnu", "", "i64", true),
+            ("wasm32-unknown-unknown", "ptr32\n", "i32", false),
+            ("wasm32-unknown-unknown", "ptr32\nwasm_simd\n", "i32", true),
+        ] {
+            let original = parse_module(&format!("{prefix}{}", source.replace("PTR", pty))).unwrap();
+            verify_module(&original).unwrap();
+            let mut optimized = original.clone();
+            crate::optimize_module_hooked_for_target(&mut optimized, crate::OptLevel::O3, None, target, crate::InlinePolicy::Default);
+            verify_module(&optimized).unwrap();
+            let kernel = optimized.body(optimized.decls.func_by_name("kernel").unwrap()).unwrap();
+            assert_eq!(kernel.layout_insts().any(|(_, i)| matches!(*kernel.inst(i), InstData::VBinary { op: BinaryOp::Imul, shape: VecShape::I64x2, .. })), vectorized, "{kernel}");
+            // The interpreter's data addresses are above the wasm32 range.
+            if pty == "i32" {
+                continue;
+            }
+            let drive = original.decls.func_by_name("drive").unwrap();
+            for n in 0..=9 {
+                let args = [Val::i64(n)];
+                let before = run_outcome(&original, drive, &args, 1000);
+                assert!(before.result.is_ok());
+                check_refines(&before, &run_outcome(&optimized, drive, &args, 1000)).unwrap();
+            }
+        }
     }
 
     /// `kernel(dst, src, n)` with both pointers `noalias`: an outer loop hands
@@ -4749,6 +5468,940 @@ block6:
                     check_refines(&before, &after).unwrap_or_else(|e| panic!("{name} {args:?}: {e}\n{f}"));
                 }
             }
+        }
+    }
+
+    #[test]
+    fn a_forward_access_offset_near_i32_max_stays_scalar() {
+        // The second v128 part is at `offset + 16`: an i32 offset that close
+        // to its maximum cannot name it without wrapping.
+        let source = r#"
+func @kernel(i64, i64, i64) local {
+block0(dst: i64, src: i64, n: i64):
+  zero = iconst.i64 0
+  jump block1(zero)
+block1(i: i64):
+  go = icmp ult i, n
+  brif go, block2, block3
+block2:
+  shift = iconst.i64 2
+  offset = ishl i, shift
+  from = iadd src, offset
+  to = iadd dst, offset
+  x = load.i32 notrap from
+  store notrap x, to+2147483647
+  one = iconst.i64 1
+  next = iadd i, one
+  jump block1(next)
+block3:
+  return
+}
+"#;
+        assert!(!vectorize_kernel(source).2);
+        // The same loop with a plain offset still vectorizes.
+        assert!(vectorize_kernel(&source.replace("to+2147483647", "to")).2);
+    }
+
+    #[test]
+    fn a_reversed_load_offset_near_i32_min_stays_scalar() {
+        // A reversed load's first part is already at `offset - (16 - 4)`.
+        let source = r#"
+func @kernel(i64, i64, i64) local {
+block0(dst: i64, src: i64, n: i64):
+  zero = iconst.i64 0
+  jump block1(zero)
+block1(i: i64):
+  go = icmp ult i, n
+  brif go, block2, block3
+block2:
+  shift = iconst.i64 2
+  offset = ishl i, shift
+  from = isub src, offset
+  to = iadd dst, offset
+  x = load.i32 notrap from-2147483643
+  store notrap x, to
+  one = iconst.i64 1
+  next = iadd i, one
+  jump block1(next)
+block3:
+  return
+}
+"#;
+        assert!(!vectorize_kernel(source).2);
+        assert!(vectorize_kernel(&source.replace("from-2147483643", "from")).2);
+    }
+
+    #[test]
+    fn a_grouped_store_offset_near_i32_max_stays_scalar() {
+        // Grouped stores emit their second v128 at `offset + 16` too.
+        let source = r#"
+data @mem local data align 16 zero 1024
+func @kernel(i64, i64, i64, i32, i32) local {
+block0(dst: i64, src: i64, n: i64, a: i32, b: i32):
+  zero = iconst.i64 0
+  jump block1(zero)
+block1(i: i64):
+  go = icmp ult i, n
+  brif go, block2, block3
+block2:
+  three = iconst.i64 3
+  off = ishl i, three
+  pd = iadd dst, off
+  ps = iadd src, off
+  s0 = load.i32 ps
+  s1 = load.i32 ps+4
+  r0 = iadd s0, a
+  r1 = iadd s1, b
+  four = iconst.i64 4
+  pd2 = iadd pd, four
+  store r0, pd+2147483647
+  store r1, pd2+2147483647
+  one = iconst.i64 1
+  next = iadd i, one
+  jump block1(next)
+block3:
+  return
+}
+"#;
+        assert!(!vectorize_kernel(source).2);
+        assert!(vectorize_kernel(&source.replace("+2147483647", "")).2);
+    }
+
+    /// Element values for the bottom-tested kernels: pseudo-random, with the extremes of every lane width among them.
+    fn fold_values(n: usize) -> Vec<u64> {
+        let mut x = 0x9e37_79b9_7f4a_7c15u64;
+        (0..n)
+            .map(|i| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                match i % 13 {
+                    3 => u64::MAX,
+                    5 => 0x8000_0000_8000_8080,
+                    8 => 0,
+                    11 => 0x7fff_ffff_7fff_7f7f,
+                    _ => x,
+                }
+            })
+            .collect()
+    }
+
+    fn fold_data(ty: Type, values: &[u64]) -> String {
+        values.iter().flat_map(|v| v.to_le_bytes().into_iter().take(ty.bytes() as usize)).map(|b| format!("\\{b:02x}")).collect()
+    }
+
+    /// `acc op x` on lanes of `ty`.
+    fn fold_step(ty: Type, op: &str, acc: u64, x: u64) -> u64 {
+        let (m, s) = (mask(ty, u128::MAX) as u64, |v: u64| sext(ty, v as u128) as i64);
+        let (acc, x) = (acc & m, x & m);
+        match op {
+            "iadd" => acc.wrapping_add(x) & m,
+            "umax" => acc.max(x),
+            "umin" => acc.min(x),
+            "smax" => if s(acc) >= s(x) { acc } else { x },
+            "smin" => if s(acc) <= s(x) { acc } else { x },
+            _ => unreachable!(),
+        }
+    }
+
+    const FOLD_LENS: [i64; 20] = [0, 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 31, 32, 33, 47, 63, 64, 65, 70];
+
+    /// rustc's `slice.iter().fold(init, op)`: an emptiness test, then a loop of one block tested at its end.
+    fn fold_kernel(ty: Type, op: &str, init: u64) -> String {
+        let (sh, data) = (ty.bytes().trailing_zeros(), fold_data(ty, &fold_values(80)));
+        format!(
+            r#"
+data @mem local rodata align 16 = "{data}"
+func @kernel(i64, i64) -> {ty} export {{
+block0(p: i64, n: i64):
+  sh = iconst.i64 {sh}
+  len = ishl n, sh
+  end = iadd p, len
+  init = iconst.{ty} {init}
+  empty = icmp eq p, end
+  brif empty, block3(init), block1
+block1:
+  zero = iconst.i64 0
+  jump block2(zero, init)
+block2(i: i64, acc: {ty}):
+  off = ishl i, sh
+  at = iadd p, off
+  x = load.{ty} notrap at
+  next = {op} acc, x
+  one = iconst.i64 1
+  i2 = iadd i, one
+  done = icmp eq n, i2
+  brif done, block3(next), block2(i2, next)
+block3(r: {ty}):
+  return r
+}}
+func @drive(i64, i64) -> {ty} export {{
+block0(skip: i64, n: i64):
+  base = symbol_addr @mem
+  p = iadd base, skip
+  r = call @kernel(p, n)
+  return r
+}}
+"#
+        )
+    }
+
+    /// Runs `drive(skip, n)` before and after: the same results, those of `expect`, in fewer steps once a vector iteration fits.
+    fn check_fold(source: &str, ty: Type, vector_trips: i64, expect: impl Fn(&[u64], i64) -> Vec<u64>) {
+        let (original, optimized, changed) = vectorize_kernel(source);
+        assert!(changed, "{source}");
+        let driver = original.decls.func_by_name("drive").unwrap();
+        let values = fold_values(80);
+        for skip in [0, 1, 3] {
+            for n in FOLD_LENS {
+                let args = [Val::i64(skip * ty.bytes() as i64), Val::i64(n)];
+                let before = run_outcome(&original, driver, &args, 100_000);
+                let want: Vec<u64> = expect(&values[skip as usize..], n);
+                let got: Vec<u64> = before.result.as_ref().unwrap_or_else(|e| panic!("{args:?}: {e:?}")).iter().map(|v| v.as_u64()).collect();
+                assert_eq!(got, want, "{args:?}");
+                check_refines(&before, &run_outcome(&optimized, driver, &args, 100_000)).unwrap_or_else(|e| panic!("{args:?}: {e}"));
+                assert_eq!(steps(&optimized, &args) < steps(&original, &args), n >= vector_trips, "{args:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn bottom_tested_folds_vectorize_and_refine() {
+        for ty in [Type::I8, Type::I16, Type::I32, Type::I64] {
+            let shape = VecShape::from_lane(ty).unwrap();
+            // Two vectors per iteration.
+            let trips = 2 * 128 / ty.bits() as i64;
+            for (op, bop, init) in [
+                ("iadd", BinaryOp::Iadd, 0u64),
+                ("iadd", BinaryOp::Iadd, 0x1234_5678_9abc_def1),
+                ("umax", BinaryOp::Umax, 0),
+                ("umin", BinaryOp::Umin, u64::MAX),
+                ("smax", BinaryOp::Smax, 1 << (ty.bits() - 1)),
+                ("smin", BinaryOp::Smin, (1 << (ty.bits() - 1)) - 1),
+            ] {
+                let init = init & mask(ty, u128::MAX) as u64;
+                let source = fold_kernel(ty, op, init);
+                let (_, optimized, changed) = vectorize_kernel(&source);
+                assert!(changed, "{source}");
+                let ops = vector_ops(&optimized);
+                assert!(ops.iter().any(|d| matches!(*d, InstData::VBinary { op: o, shape: s, .. } if o == bop && s == shape)), "{ops:?}");
+                check_fold(&source, ty, trips, |v, n| vec![v[..n as usize].iter().fold(init, |acc, &x| fold_step(ty, op, acc, x))]);
+            }
+        }
+    }
+
+    #[test]
+    fn bottom_tested_fold_variants_vectorize_and_refine() {
+        let (ty, sum) = (Type::I32, |v: &[u64], n: i64| vec![v[..n as usize].iter().fold(7, |acc, &x| fold_step(Type::I32, "iadd", acc, x))]);
+        let base = fold_kernel(ty, "iadd", 7);
+        // The loop on the false edge.
+        let swapped = base.replace("done = icmp eq n, i2", "done = icmp ne n, i2").replace("brif done, block3(next), block2(i2, next)", "brif done, block2(i2, next), block3(next)");
+        assert_ne!(swapped, base);
+        check_fold(&swapped, ty, 8, sum);
+        // An unsigned and a signed bound.
+        for cc in ["ult", "slt"] {
+            let bounded = swapped.replace("done = icmp ne n, i2", &format!("done = icmp {cc} i2, n"));
+            assert_ne!(bounded, swapped);
+            check_fold(&bounded, ty, 8, sum);
+            // Entered whatever the length is, the body runs once.
+            let unguarded = bounded.replace("brif empty, block3(init), block1", "jump block1");
+            assert_ne!(unguarded, bounded);
+            check_fold(&unguarded, ty, 8, |v, n| sum(v, n.max(1)));
+        }
+        // A pointer for induction, tested against the end.
+        let pointer = base
+            .replace("  jump block2(zero, init)", "  jump block2(p, init)")
+            .replace("  off = ishl i, sh\n  at = iadd p, off\n", "")
+            .replace("block2(i: i64, acc: i32):", "block2(at: i64, acc: i32):")
+            .replace("  one = iconst.i64 1\n  i2 = iadd i, one\n  done = icmp eq n, i2", "  four = iconst.i64 4\n  i2 = iadd at, four\n  done = icmp eq i2, end");
+        assert!(pointer.contains("done = icmp eq i2, end") && !pointer.contains("off"), "{pointer}");
+        check_fold(&pointer, ty, 8, sum);
+    }
+
+    /// rustc's `slice.iter().copied().max()` and `min()`: the first element apart, then the fold of the rest.
+    #[test]
+    fn bottom_tested_option_reductions_vectorize_and_refine() {
+        for ty in [Type::I8, Type::I16, Type::I32, Type::I64] {
+            for op in ["umax", "umin", "smax", "smin"] {
+                let (sh, size, data) = (ty.bytes().trailing_zeros(), ty.bytes(), fold_data(ty, &fold_values(80)));
+                let source = format!(
+                    r#"
+data @mem local rodata align 16 = "{data}"
+func @kernel(i64, i64) -> i8, {ty} export {{
+block0(p: i64, n: i64):
+  sh = iconst.i64 {sh}
+  len = ishl n, sh
+  end = iadd p, len
+  none = iconst.i8 0
+  nothing = iconst.{ty} 0
+  empty = icmp eq p, end
+  brif empty, block4(none, nothing), block1
+block1:
+  first = load.{ty} notrap p
+  some = iconst.i8 1
+  size = iconst.i64 {size}
+  second = iadd p, size
+  q = nonnull.i64 second
+  single = icmp eq end, q
+  brif single, block4(some, first), block2
+block2:
+  zero = iconst.i64 0
+  bytes = isub end, q
+  rest = ushr bytes, sh
+  jump block3(zero, first)
+block3(i: i64, acc: {ty}):
+  off = ishl i, sh
+  at = iadd q, off
+  x = load.{ty} notrap at
+  next = {op} acc, x
+  one = iconst.i64 1
+  i2 = iadd i, one
+  done = icmp eq rest, i2
+  brif done, block4(some, next), block3(i2, next)
+block4(tag: i8, r: {ty}):
+  return tag, r
+}}
+func @drive(i64, i64) -> i8, {ty} export {{
+block0(skip: i64, n: i64):
+  base = symbol_addr @mem
+  p = iadd base, skip
+  tag, r = call @kernel(p, n)
+  return tag, r
+}}
+"#
+                );
+                // The loop starts at the second element.
+                check_fold(&source, ty, 2 * 128 / ty.bits() as i64 + 1, |v, n| match n {
+                    0 => vec![0, 0],
+                    _ => vec![1, v[1..n as usize].iter().fold(v[0] & mask(ty, u128::MAX) as u64, |acc, &x| fold_step(ty, op, acc, x))],
+                });
+            }
+        }
+    }
+
+    #[test]
+    fn bottom_tested_exit_arguments_get_the_last_values() {
+        // The sum, the induction's last value, an unchanged param and an outside value all leave by the exit edge.
+        let source = fold_kernel(Type::I64, "iadd", 5)
+            .replace("jump block2(zero, init)", "jump block2(zero, init, end)")
+            .replace("block2(i: i64, acc: i64):", "block2(i: i64, acc: i64, keep: i64):")
+            .replace("brif done, block3(next), block2(i2, next)", "brif done, block3(next, i2, keep, len), block2(i2, next, keep)")
+            .replace("brif empty, block3(init), block1", "brif empty, block3(init, n, p, len), block1")
+            .replace("block3(r: i64):\n  return r", "block3(r: i64, count: i64, e: i64, l: i64):\n  d = isub e, p\n  t = bxor r, count\n  u = bxor t, d\n  w = iadd u, l\n  return w");
+        assert!(source.contains("return w") && source.contains("keep: i64") && source.contains("block3(next, i2, keep, len)"), "{source}");
+        check_fold(&source, Type::I64, 4, |v, n| {
+            let sum = v[..n as usize].iter().fold(5u64, |acc, &x| acc.wrapping_add(x));
+            let n = n as u64;
+            vec![(sum ^ n ^ (8 * n)).wrapping_add(8 * n)]
+        });
+    }
+
+    #[test]
+    fn bottom_tested_loops_the_exit_cannot_follow_stay_scalar() {
+        let base = fold_kernel(Type::I32, "iadd", 0);
+        assert!(vectorize_kernel(&base).2);
+        for (from, to) in [
+            // The sum before the last element.
+            ("brif done, block3(next), block2(i2, next)", "brif done, block3(acc), block2(i2, next)"),
+            // The last element.
+            ("brif done, block3(next), block2(i2, next)", "brif done, block3(x), block2(i2, next)"),
+            // A loop value the exit block takes without an argument.
+            ("brif done, block3(next), block2(i2, next)", "brif done, block4, block2(i2, next)\nblock4:\n  jump block3(next)"),
+            // The test on the induction itself: one more iteration.
+            ("done = icmp eq n, i2", "done = icmp eq n, i"),
+            // A bound that changes.
+            ("done = icmp eq n, i2", "done = icmp eq at, i2"),
+            // A step that is no power of two.
+            ("one = iconst.i64 1", "one = iconst.i64 3"),
+            // The loop on both edges.
+            ("brif done, block3(next), block2(i2, next)", "brif done, block2(i2, next), block2(i2, next)"),
+            ("block2(i: i64, acc: i32):", "block2(i: i64, acc: i32): cold"),
+        ] {
+            let source = base.replace(from, to);
+            assert_ne!(source, base);
+            assert!(!vectorize_kernel(&source).2, "{source}");
+        }
+        // Float sums keep their order.
+        let float = base.replace("i32", "f32").replace("iconst.f32 0", "fconst.f32 0x0").replace("iadd acc, x", "fadd acc, x");
+        assert!(float.contains("fadd acc, x") && !vectorize_kernel(&float).2, "{float}");
+    }
+
+    /// rustc's `slice.iter_mut().for_each(|x| *x += k)`.
+    #[test]
+    fn bottom_tested_store_loops_vectorize_and_refine() {
+        let source = format!(
+            r#"
+data @mem local data align 16 = "{}"
+func @kernel(i64, i64, i32) export {{
+block0(p: i64, n: i64, k: i32):
+  zero = iconst.i64 0
+  empty = icmp eq n, zero
+  brif empty, block2, block1(zero)
+block1(i: i64):
+  two = iconst.i64 2
+  off = ishl i, two
+  at = iadd p, off
+  x = load.i32 notrap at
+  y = iadd x, k
+  store notrap y, at
+  one = iconst.i64 1
+  i2 = iadd i, one
+  done = icmp eq n, i2
+  brif done, block2, block1(i2)
+block2:
+  return
+}}
+func @drive(i64, i64) export {{
+block0(skip: i64, n: i64):
+  base = symbol_addr @mem
+  p = iadd base, skip
+  k = iconst.i32 0x01020304
+  call @kernel(p, n, k)
+  return
+}}
+"#,
+            fold_data(Type::I32, &fold_values(80))
+        );
+        let (original, optimized, changed) = vectorize_kernel(&source);
+        assert!(changed);
+        let driver = original.decls.func_by_name("drive").unwrap();
+        for skip in [0, 4, 12] {
+            for n in FOLD_LENS {
+                let args = [Val::i64(skip), Val::i64(n)];
+                let before = run_outcome(&original, driver, &args, 100_000);
+                assert!(before.result.is_ok());
+                check_refines(&before, &run_outcome(&optimized, driver, &args, 100_000)).unwrap_or_else(|e| panic!("{args:?}: {e}"));
+                assert_eq!(steps(&optimized, &args) < steps(&original, &args), n >= 8, "{args:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn o3_leaves_the_tail_of_a_bottom_tested_fold_alone() {
+        for (ty, op) in [(Type::I32, "iadd"), (Type::I32, "umax"), (Type::I64, "smin")] {
+            let (original, optimized) = o3(&fold_kernel(ty, op, 3));
+            let f = optimized.body(optimized.decls.func_by_name("kernel").unwrap()).unwrap();
+            let loads = |t: Type| f.layout_insts().filter(|&(_, i)| matches!(*f.inst(i), InstData::Load { ty: lt, .. } if lt == t)).count();
+            // Eight vectors per iteration, one in the second vector loop, and one scalar load: the rest is not unrolled.
+            assert_eq!((loads(Type::V128), loads(ty)), (9, 1), "{f}");
+            let driver = original.decls.func_by_name("drive").unwrap();
+            for skip in [0, 8] {
+                for n in FOLD_LENS {
+                    let args = [Val::i64(skip), Val::i64(n)];
+                    let before = run_outcome(&original, driver, &args, 100_000);
+                    assert!(before.result.is_ok());
+                    check_refines(&before, &run_outcome(&optimized, driver, &args, 100_000)).unwrap_or_else(|e| panic!("{args:?}: {e}"));
+                }
+            }
+        }
+    }
+
+    /// `acc op ext(x)` over `from` elements, `acc` of the wider `to`: rustc's
+    /// `iter().map(|&x| x as T).sum()` (a loop tested at its end) or, with
+    /// `counted`, a `for` over the indices (tested at its head).
+    fn widen_kernel(from: Type, to: Type, ext: &str, op: &str, init: u64, counted: bool) -> String {
+        let (sh, data) = (from.bytes().trailing_zeros(), fold_data(from, &fold_values(140)));
+        let body = format!("  off = ishl i, sh\n  at = iadd p, off\n  x = load.{from} notrap at\n  w = {ext}.{to} x\n  next = {op} acc, w\n  one = iconst.i64 1\n  i2 = iadd i, one");
+        let kernel = if counted {
+            format!(
+                r#"
+block0(p: i64, n: i64):
+  sh = iconst.i64 {sh}
+  zero = iconst.i64 0
+  init = iconst.{to} {init}
+  jump block1(zero, init)
+block1(i: i64, acc: {to}):
+  go = icmp ult i, n
+  brif go, block2, block3
+block2:
+{body}
+  jump block1(i2, next)
+block3:
+  return acc
+}}"#
+            )
+        } else {
+            format!(
+                r#"
+block0(p: i64, n: i64):
+  sh = iconst.i64 {sh}
+  zero = iconst.i64 0
+  init = iconst.{to} {init}
+  empty = icmp eq n, zero
+  brif empty, block3(init), block2(zero, init)
+block2(i: i64, acc: {to}):
+{body}
+  done = icmp eq n, i2
+  brif done, block3(next), block2(i2, next)
+block3(r: {to}):
+  return r
+}}"#
+            )
+        };
+        format!(
+            r#"
+data @mem local rodata align 16 = "{data}"
+func @kernel(i64, i64) -> {to} export {{{kernel}
+func @drive(i64, i64) -> {to} export {{
+block0(skip: i64, n: i64):
+  base = symbol_addr @mem
+  p = iadd base, skip
+  r = call @kernel(p, n)
+  return r
+}}
+"#
+        )
+    }
+
+    /// What [`widen_kernel`] returns for the first `n` of `values`.
+    fn widen_sum(from: Type, to: Type, ext: &str, op: &str, init: u64, values: &[u64], n: usize) -> u64 {
+        let m = mask(to, u128::MAX) as u64;
+        values[..n].iter().fold(init, |acc, &x| {
+            let x = if ext == "sext" { sext(from, x as u128) as u64 } else { x & mask(from, u128::MAX) as u64 };
+            (if op == "isub" { acc.wrapping_sub(x) } else { acc.wrapping_add(x) }) & m
+        })
+    }
+
+    /// Every pair of a lane type and a wider sum, signed and unsigned.
+    fn widen_pairs() -> impl Iterator<Item = (Type, Type, &'static str)> {
+        let tys = [Type::I8, Type::I16, Type::I32, Type::I64];
+        tys.into_iter().flat_map(move |from| tys.into_iter().filter(move |to| to.bits() > from.bits()).flat_map(move |to| ["uext", "sext"].map(|ext| (from, to, ext))))
+    }
+
+    /// `drive(skip, n)` for every length up to 130 gives `widen_sum` before and after.
+    fn check_widen(original: &Module, optimized: &Module, (from, to, ext): (Type, Type, &str), op: &str, init: u64) {
+        let driver = original.decls.func_by_name("drive").unwrap();
+        let values = fold_values(140);
+        for skip in [0usize, 1, 5] {
+            for n in 0..=130usize {
+                let args = [Val::i64((skip * from.bytes() as usize) as i64), Val::i64(n as i64)];
+                let before = run_outcome(original, driver, &args, 100_000);
+                let got = before.result.as_ref().unwrap_or_else(|e| panic!("{args:?}: {e:?}"))[0].as_u64();
+                assert_eq!(got, widen_sum(from, to, ext, op, init, &values[skip..], n), "{from} {ext} {to} {op} {args:?}");
+                check_refines(&before, &run_outcome(optimized, driver, &args, 100_000)).unwrap_or_else(|e| panic!("{from} {ext} {to} {op} {args:?}: {e}"));
+            }
+        }
+    }
+
+    #[test]
+    fn widening_sums_vectorize_and_refine() {
+        for pair @ (from, to, ext) in widen_pairs() {
+            // A start the sum wraps from, too.
+            for (op, init) in [("iadd", 0u64), ("iadd", u64::MAX - 300), ("isub", 77)] {
+                let init = init & mask(to, u128::MAX) as u64;
+                for counted in [false, true] {
+                    let source = widen_kernel(from, to, ext, op, init, counted);
+                    let (original, optimized, changed) = vectorize_kernel(&source);
+                    assert!(changed, "{source}");
+                    // Lanes of the element type are loaded, pairs of them added in lanes twice as wide up to the sum's.
+                    let ops = vector_ops(&optimized);
+                    let mut lanes = from;
+                    while lanes != to {
+                        lanes = Type::int(2 * lanes.bits()).unwrap();
+                        let (shape, shift) = (VecShape::from_lane(lanes).unwrap(), if ext == "sext" { BinaryOp::Sshr } else { BinaryOp::Ushr });
+                        assert!(ops.iter().any(|d| matches!(*d, InstData::VBinary { op, shape: s, .. } if op == shift && s == shape)), "{source}\n{ops:?}");
+                    }
+                    let acc = if op == "isub" { BinaryOp::Isub } else { BinaryOp::Iadd };
+                    assert!(ops.iter().any(|d| matches!(*d, InstData::VBinary { op, shape, .. } if op == acc && shape == VecShape::from_lane(to).unwrap())), "{ops:?}");
+                    check_widen(&original, &optimized, pair, op, init);
+                    // Two vectors of the element type a trip.
+                    let trips = 2 * 128 / from.bits() as i64;
+                    for n in [trips - 1, trips, 130] {
+                        let args = [Val::i64(0), Val::i64(n)];
+                        assert_eq!(steps(&optimized, &args) < steps(&original, &args), n >= trips, "{from} {ext} {to} {args:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_sum_of_compares_or_of_wider_values_is_not_a_widening_sum() {
+        // `count += (x as u32) as u64` of `i8` elements is widened from `i8`, not from the `i32` in between.
+        let twice = widen_kernel(Type::I8, Type::I64, "uext", "iadd", 3, true).replace("  w = uext.i64 x\n", "  m = sext.i32 x\n  w = uext.i64 m\n");
+        assert!(twice.contains("m = sext.i32 x"));
+        let (original, optimized, _) = vectorize_kernel(&twice);
+        let driver = original.decls.func_by_name("drive").unwrap();
+        for n in 0..=130 {
+            let args = [Val::i64(1), Val::i64(n)];
+            check_refines(&run_outcome(&original, driver, &args, 100_000), &run_outcome(&optimized, driver, &args, 100_000)).unwrap_or_else(|e| panic!("{args:?}: {e}"));
+        }
+        // A count of matches keeps the lane width of the compare.
+        let count = widen_kernel(Type::I32, Type::I64, "uext", "iadd", 0, true).replace("  w = uext.i64 x\n", "  k = iconst.i32 100\n  c = icmp slt x, k\n  w = uext.i64 c\n");
+        assert!(count.contains("c = icmp slt x, k"));
+        let (original, optimized, _) = vectorize_kernel(&count);
+        assert!(!vector_ops(&optimized).iter().any(|d| matches!(d, InstData::VBinary { op: BinaryOp::Ushr | BinaryOp::Sshr, .. })));
+        let driver = original.decls.func_by_name("drive").unwrap();
+        for n in 0..=40 {
+            let args = [Val::i64(4), Val::i64(n)];
+            check_refines(&run_outcome(&original, driver, &args, 100_000), &run_outcome(&optimized, driver, &args, 100_000)).unwrap_or_else(|e| panic!("{args:?}: {e}"));
+        }
+    }
+
+    /// `(vector loads, element loads)` of `kernel`.
+    fn kernel_loads(m: &Module, elem: Type) -> (usize, usize) {
+        let f = m.body(m.decls.func_by_name("kernel").unwrap()).unwrap();
+        let loads = |t: Type| f.layout_insts().filter(|&(_, i)| matches!(*f.inst(i), InstData::Load { ty, .. } if ty == t)).count();
+        (loads(Type::V128), loads(elem))
+    }
+
+    #[test]
+    fn o3_sums_in_eight_parts_then_one_vector_at_a_time() {
+        for pair @ (from, to, ext) in widen_pairs() {
+            for counted in [false, true] {
+                let init = 0xffff_ffff_ffff_ff00 & mask(to, u128::MAX) as u64;
+                let (original, optimized) = o3(&widen_kernel(from, to, ext, "iadd", init, counted));
+                // Eight vectors a trip, then one a trip, then one element.
+                assert_eq!(kernel_loads(&optimized, from), (9, 1), "{from} {ext} {to}");
+                check_widen(&original, &optimized, pair, "iadd", init);
+            }
+        }
+        // Lengths around every loop's trip: 32 elements a trip, 4 a trip, 1.
+        let (original, optimized) = o3(&fold_kernel(Type::I32, "iadd", 9));
+        let driver = original.decls.func_by_name("drive").unwrap();
+        for n in 0..=70 {
+            let args = [Val::i64(4), Val::i64(n)];
+            let before = run_outcome(&original, driver, &args, 100_000);
+            check_refines(&before, &run_outcome(&optimized, driver, &args, 100_000)).unwrap_or_else(|e| panic!("{args:?}: {e}"));
+            // The second loop already pays with one vector.
+            assert!(n < 4 || steps(&optimized, &args) < steps(&original, &args), "{args:?}");
+        }
+    }
+
+    /// `acc = acc op (x cmp 0)` over `n` elements of `ty` from `p`, `acc`
+    /// an `i8` flag: whether any element is nonzero (`bor`, `ne`) or all
+    /// are zero (`band`, `eq`).
+    fn zero_kernel(ty: Type, op: &str, cmp: &str, init: u8, values: &[u64]) -> String {
+        let (sh, data) = (ty.bytes().trailing_zeros(), fold_data(ty, values));
+        format!(
+            r#"
+data @mem local rodata align 16 = "{data}"
+func @kernel(i64, i64) -> i8 export {{
+block0(p: i64, n: i64):
+  sh = iconst.i64 {sh}
+  zero = iconst.i64 0
+  init = iconst.i8 {init}
+  jump block1(zero, init)
+block1(i: i64, acc: i8):
+  go = icmp ult i, n
+  brif go, block2, block3
+block2:
+  off = ishl i, sh
+  at = iadd p, off
+  x = load.{ty} notrap at
+  z = iconst.{ty} 0
+  c = icmp {cmp} x, z
+  next = {op} acc, c
+  one = iconst.i64 1
+  i2 = iadd i, one
+  jump block1(i2, next)
+block3:
+  return acc
+}}
+func @drive(i64, i64) -> i8 export {{
+block0(skip: i64, n: i64):
+  base = symbol_addr @mem
+  p = iadd base, skip
+  r = call @kernel(p, n)
+  return r
+}}
+"#
+        )
+    }
+
+    #[test]
+    fn o3_reductions_in_eight_parts_refine() {
+        // Every reduction the paired accumulators take, of every lane width,
+        // over lengths around each loop's trip (128 bytes, 16, one element)
+        // and from unaligned starts.
+        const LENS: [i64; 18] = [0, 1, 7, 15, 16, 17, 31, 32, 33, 63, 64, 65, 127, 128, 129, 256, 300, 390];
+        let check = |original: &Module, optimized: &Module| {
+            let driver = original.decls.func_by_name("drive").unwrap();
+            for skip in [0, 1, 8] {
+                for n in LENS {
+                    let args = [Val::i64(skip), Val::i64(n)];
+                    let before = run_outcome(original, driver, &args, 1_000_000);
+                    assert!(before.result.is_ok());
+                    check_refines(&before, &run_outcome(optimized, driver, &args, 1_000_000)).unwrap_or_else(|e| panic!("{args:?}: {e}"));
+                }
+            }
+        };
+        let values = fold_values(400);
+        for ty in [Type::I8, Type::I16, Type::I32, Type::I64] {
+            for op in ["iadd", "isub", "umin", "umax", "smin", "smax"] {
+                let source = fold_kernel(ty, op, 0x5a).replace(&fold_data(ty, &fold_values(80)), &fold_data(ty, &values));
+                let (original, optimized) = o3(&source);
+                if ty != Type::I64 && op != "isub" {
+                    assert_eq!(kernel_loads(&optimized, ty), (9, 1), "{ty} {op}");
+                }
+                check(&original, &optimized);
+            }
+        }
+        // Mostly zeros: a nonzero element in some parts of some trips only.
+        let mut sparse = vec![0u64; 400];
+        (sparse[130], sparse[200], sparse[351]) = (0x80, 0x8000_0000_0000_0000, 1);
+        for ty in [Type::I8, Type::I16, Type::I32, Type::I64] {
+            for (op, cmp, init) in [("bor", "ne", 0), ("band", "eq", 1)] {
+                let (original, optimized) = o3(&zero_kernel(ty, op, cmp, init, &sparse));
+                assert_eq!(kernel_loads(&optimized, ty), (9, 1), "{ty} {op}");
+                check(&original, &optimized);
+            }
+        }
+    }
+
+    #[test]
+    fn eight_parts_only_while_they_fit_the_registers() {
+        // `k` sums of the one load: `8 * (k + 1)` vectors live in a trip of
+        // eight, `4 * (k + 1)` in one of four.
+        let sums = |k: usize| {
+            let params: String = (0..k).map(|j| format!(", a{j}: i32")).collect();
+            let adds: String = (0..k).map(|j| format!("  s{j} = iadd a{j}, x\n")).collect();
+            let (zeros, next): (String, String) = ((0..k).map(|_| ", zero").collect(), (0..k).map(|j| format!(", s{j}")).collect());
+            let fold: String = (1..k).map(|j| format!("  r{j} = bxor r{}, a{j}\n", j - 1)).collect();
+            format!(
+                r#"
+data @mem local rodata align 16 = "{data}"
+func @kernel(i64, i64) -> i32 export {{
+block0(p: i64, n: i64):
+  zero = iconst.i32 0
+  start = iconst.i64 0
+  jump block1(start{zeros})
+block1(i: i64{params}):
+  go = icmp ult i, n
+  brif go, block2, block3
+block2:
+  two = iconst.i64 2
+  off = ishl i, two
+  at = iadd p, off
+  x = load.i32 notrap at
+{adds}  one = iconst.i64 1
+  i2 = iadd i, one
+  jump block1(i2{next})
+block3:
+  r0 = bxor a0, zero
+{fold}  return r{last}
+}}
+func @drive(i64, i64) -> i32 export {{
+block0(skip: i64, n: i64):
+  base = symbol_addr @mem
+  p = iadd base, skip
+  r = call @kernel(p, n)
+  return r
+}}
+"#,
+                data = fold_data(Type::I32, &fold_values(80)),
+                last = k - 1
+            )
+        };
+        for (k, vectors) in [(1, 9), (3, 9), (4, 2)] {
+            let (original, optimized) = o3(&sums(k));
+            assert_eq!(kernel_loads(&optimized, Type::I32), (vectors, 1), "{k} sums");
+            let driver = original.decls.func_by_name("drive").unwrap();
+            for n in FOLD_LENS {
+                let args = [Val::i64(8), Val::i64(n)];
+                check_refines(&run_outcome(&original, driver, &args, 100_000), &run_outcome(&optimized, driver, &args, 100_000)).unwrap_or_else(|e| panic!("{args:?}: {e}"));
+            }
+        }
+        // A loop that stores keeps two vectors a trip, and O2 never takes four.
+        let (_, stores) = o3(&LOOP.replace("local {", "export {"));
+        let f = stores.body(stores.decls.func_by_name("kernel").unwrap()).unwrap();
+        assert_eq!(f.layout_insts().filter(|&(_, i)| matches!(*f.inst(i), InstData::Load { ty: Type::V128, .. })).count(), 2, "{f}");
+        let (_, o2, changed) = vectorize_kernel(&fold_kernel(Type::I32, "iadd", 0));
+        assert!(changed);
+        assert_eq!(kernel_loads(&o2, Type::I32), (2, 1));
+    }
+
+    /// `source` after the whole O3 pipeline for x86-64.
+    fn o3_x86(source: &str) -> (Module, Module) {
+        let original = parse_module(source).unwrap();
+        let mut optimized = original.clone();
+        crate::optimize_module_hooked_for_target(&mut optimized, crate::OptLevel::O3, None, "x86_64-unknown-linux-gnu", crate::InlinePolicy::Default);
+        verify_module(&optimized).unwrap();
+        (original, optimized)
+    }
+
+    fn check_drive(original: &Module, optimized: &Module) {
+        let driver = original.decls.func_by_name("drive").unwrap();
+        for skip in [0, 4, 8] {
+            for n in FOLD_LENS {
+                let args = [Val::i64(skip), Val::i64(n)];
+                check_refines(&run_outcome(original, driver, &args, 100_000), &run_outcome(optimized, driver, &args, 100_000)).unwrap_or_else(|e| panic!("{args:?}: {e}"));
+            }
+        }
+    }
+
+    #[test]
+    fn x86_sums_in_two_vectors_a_trip_but_min_and_max_in_four() {
+        // A sum: one cycle a step, two vectors a trip are what x86's
+        // loads from L2 keep up with. A `umax` without SSE4.1 is a chain of
+        // several: four, then one vector a trip.
+        for (op, vectors) in [("iadd", 2), ("umax", 5)] {
+            let (original, optimized) = o3_x86(&fold_kernel(Type::I32, op, 0));
+            assert_eq!(kernel_loads(&optimized, Type::I32), (vectors, 1), "{op}");
+            check_drive(&original, &optimized);
+            // Elsewhere, eight.
+            let (_, other) = o3(&fold_kernel(Type::I32, op, 0));
+            assert_eq!(kernel_loads(&other, Type::I32), (9, 1), "{op}");
+        }
+    }
+
+    #[test]
+    fn a_vector_loop_with_a_known_trip_count_unrolls_whole() {
+        // `for i in 0..32 { dst[i] = src[i] ^ 7 }`: four trips of eight,
+        // nothing left for the scalar loop, whose guard folds; the four trips
+        // unroll into straight code.
+        let source = format!(
+            r#"
+data @mem local rodata align 16 = "{data}"
+data @out local data align 16 zero 128
+func @kernel(i64, i64) export {{
+  noalias_args 0 1
+block0(dst: i64, src: i64):
+  n = iconst.i64 32
+  zero = iconst.i64 0
+  jump block1(zero)
+block1(i: i64):
+  go = icmp ult i, n
+  brif go, block2, block3
+block2:
+  two = iconst.i64 2
+  off = ishl i, two
+  from = iadd src, off
+  to = iadd dst, off
+  x = load.i32 notrap from
+  seven = iconst.i32 7
+  y = bxor x, seven
+  store notrap y, to
+  one = iconst.i64 1
+  next = iadd i, one
+  jump block1(next)
+block3:
+  return
+}}
+func @drive(i64) -> i64 export {{
+block0(skip: i64):
+  base = symbol_addr @mem
+  src = iadd base, skip
+  dst = symbol_addr @out
+  call @kernel(dst, src)
+  a = load.i64 dst
+  b = load.i64 dst+64
+  c = load.i64 dst+120
+  ab = bxor a, b
+  r = bxor ab, c
+  return r
+}}
+"#,
+            data = fold_data(Type::I32, &fold_values(80))
+        );
+        let (original, optimized) = o3(&source);
+        let f = optimized.body(optimized.decls.func_by_name("kernel").unwrap()).unwrap();
+        let ana = crate::util::analyses_loops(f);
+        assert!(ana.li().loops.is_empty(), "{f}");
+        drop(ana);
+        assert!(f.layout_insts().any(|(_, i)| matches!(*f.inst(i), InstData::Load { ty: Type::V128, .. })), "{f}");
+        let driver = original.decls.func_by_name("drive").unwrap();
+        for skip in [0, 4, 8] {
+            let args = [Val::i64(skip)];
+            check_refines(&run_outcome(&original, driver, &args, 100_000), &run_outcome(&optimized, driver, &args, 100_000)).unwrap_or_else(|e| panic!("{args:?}: {e}"));
+        }
+    }
+
+    #[test]
+    fn wasm32_does_not_widen_sums() {
+        let source = wasm32_kernel("iadd", "iadd").replace("-> i32 export", "-> i64 export").replace("acc: i32", "acc: i64").replace("  acc2 = iadd acc, x\n", "  w = uext.i64 x\n  acc2 = iadd acc, w\n").replace("  jump block1(zero, zero)", "  z = iconst.i64 0\n  jump block1(zero, z)");
+        assert!(source.contains("w = uext.i64 x") && source.contains("jump block1(zero, z)"));
+        let mut m = parse_module(&source).unwrap();
+        verify_module(&m).unwrap();
+        let cx = PassCtx { decls: &m.decls, level: crate::OptLevel::O3, attrs: None };
+        let k = m.decls.func_by_name("kernel").unwrap();
+        crate::run_pass("loop_vectorize", m.bodies[k.index()].as_mut().unwrap(), &cx);
+        verify_module(&m).unwrap();
+        let f = m.body(k).unwrap();
+        for (_, i) in f.layout_insts() {
+            assert!(wasm_simd_ok(f.inst(i)), "{:?} does not lower on wasm32:\n{f}", f.inst(i));
+        }
+    }
+
+    #[test]
+    fn single_base_indexed_loop_promotes_to_pointer_iv_when_safe() {
+        let bounded = format!(
+            r#"
+data @mem local rodata align 16 = "{data}"
+func @sum_bounded(i64, i64) -> i32 export {{
+block0(base: i64, n_raw: i64):
+  mask = iconst.i64 255
+  n = band n_raw, mask
+  zero = iconst.i64 0
+  z32 = iconst.i32 0
+  jump block1(zero, z32)
+block1(i: i64, acc: i32):
+  go = icmp ult i, n
+  brif go, block2, block3
+block2:
+  two = iconst.i64 2
+  off = ishl i, two
+  p = iadd base, off
+  x = load.i32 notrap p
+  acc2 = iadd acc, x
+  one = iconst.i64 1
+  next = iadd i, one
+  jump block1(next, acc2)
+block3:
+  return acc
+}}
+func @sum_unbounded(i64, i64) -> i32 export {{
+block0(base: i64, n: i64):
+  zero = iconst.i64 0
+  z32 = iconst.i32 0
+  jump block1(zero, z32)
+block1(i: i64, acc: i32):
+  go = icmp ult i, n
+  brif go, block2, block3
+block2:
+  two = iconst.i64 2
+  off = ishl i, two
+  p = iadd base, off
+  x = load.i32 notrap p
+  acc2 = iadd acc, x
+  one = iconst.i64 1
+  next = iadd i, one
+  jump block1(next, acc2)
+block3:
+  return acc
+}}
+func @drive(i64) -> i64 export {{
+block0(n: i64):
+  base = symbol_addr @mem
+  a = call @sum_bounded(base, n)
+  b = call @sum_unbounded(base, n)
+  wa = uext.i64 a
+  wb = uext.i64 b
+  c = iconst.i64 32
+  hi = ishl wa, c
+  r = bor hi, wb
+  return r
+}}
+"#,
+            data = fold_data(Type::I32, &fold_values(80))
+        );
+        let (original, optimized) = o3(&bounded);
+        let fb = optimized.body(optimized.decls.func_by_name("sum_bounded").unwrap()).unwrap();
+        let fu = optimized.body(optimized.decls.func_by_name("sum_unbounded").unwrap()).unwrap();
+        let vec_block_shifts = |f: &Function| -> usize {
+            f.layout
+                .iter()
+                .filter(|&&b| f.block_insts(b).iter().any(|&i| matches!(*f.inst(i), InstData::Load { ty: Type::V128, .. })))
+                .map(|&b| f.block_insts(b).iter().filter(|&&i| matches!(*f.inst(i), InstData::Binary { op: BinaryOp::Ishl, .. })).count())
+                .sum()
+        };
+        assert_eq!(vec_block_shifts(fb), 0, "bounded single-base loop should use pointer IV:\n{fb}");
+        assert!(vec_block_shifts(fu) > 0, "unbounded n*4 may wrap so indexed IV must stay:\n{fu}");
+        let driver = original.decls.func_by_name("drive").unwrap();
+        for n in [0, 1, 3, 4, 7, 8, 15, 16, 33, 64] {
+            let args = [Val::i64(n)];
+            check_refines(&run_outcome(&original, driver, &args, 100_000), &run_outcome(&optimized, driver, &args, 100_000))
+                .unwrap_or_else(|e| panic!("n={n}: {e}"));
         }
     }
 }

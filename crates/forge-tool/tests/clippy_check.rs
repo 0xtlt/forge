@@ -5,9 +5,10 @@
 //! toolchain, if any has one.
 #![cfg(unix)]
 
+mod common;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
@@ -67,8 +68,7 @@ impl Project {
         project.write("ws/util/src/lib.rs", "//! Docs.\n\npub fn add(a: u32, b: u32) -> u32 {\n    let leftover = 1;\n    return outside::add(a, b);\n}\n");
         project.write("outside/Cargo.toml", &package("outside", ""));
         project.write("outside/src/lib.rs", "//! Docs.\n\n/// Adds.\npub fn add(a: u32, b: u32) -> u32 {\n    a + b\n}\n");
-        project.write("bin/clippy-driver", STAND_IN);
-        fs::set_permissions(project.dir.join("bin/clippy-driver"), fs::Permissions::from_mode(0o755)).unwrap();
+        common::write_executable(&project.dir.join("bin/clippy-driver"), STAND_IN);
         project
     }
 
@@ -361,8 +361,7 @@ fn a_bare_clippy_driver_is_the_one_in_path() {
     let project = Project::new("bare-driver", Clippy::StandIn);
     project.write("direct/src/lib.rs", "pub fn f() {}\n");
     for (dir, extra) in [("one", ""), ("two", "# another\n")] {
-        project.write(&format!("{dir}/clippy-driver"), &format!("{STAND_IN}{extra}"));
-        fs::set_permissions(project.dir.join(dir).join("clippy-driver"), fs::Permissions::from_mode(0o755)).unwrap();
+        common::write_executable(&project.dir.join(dir).join("clippy-driver"), &format!("{STAND_IN}{extra}"));
     }
     let rustc = rustc();
     let run = |dir: &str| {

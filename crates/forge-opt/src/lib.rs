@@ -17,13 +17,16 @@
 //! * `FORGE_VECTORIZE=0`: keep `loop_vectorize`, `slp` and `slp_pairs` out of the pipelines.
 //! * `FORGE_NO_FNATTR=1`: no inferred function attributes ([`fnattr`]): every
 //!   call is opaque again. `FORGE_PRINT_FNATTR=1` prints the summaries.
+//! * `FORGE_NO_BOOLMASK=1`: keep every mask of a `bool` lane ([`boolmask`]).
 //! * `FORGE_NO_SRET_PROMOTE=1`: keep wasm32 `sret` results in memory
 //!   ([`sret_promote`]); `FORGE_SRET_RULE=all` promotes only callees all
 //!   of whose calls gain; `FORGE_PRINT_SRET=1` prints its decisions.
 
 pub mod alias;
 pub mod argfacts;
+pub mod boolmask;
 pub mod cfg_simplify;
+pub mod carry;
 pub mod coiv;
 pub mod compact;
 pub mod cse;
@@ -53,10 +56,13 @@ pub mod magic;
 mod merge_funcs;
 pub mod memcpyopt;
 pub mod peel;
+pub mod polyiv;
 pub mod pgo;
 pub mod pgo_split;
 pub mod rewalk;
 pub mod promote;
+pub mod reassoc;
+pub mod rangever;
 pub mod rotate;
 mod bump;
 pub mod sink;
@@ -70,10 +76,13 @@ mod switch_lut;
 pub mod vecload;
 pub mod fsched;
 pub mod idiom;
+pub mod loop_fill;
 pub mod sroa;
 pub mod tagphi;
 pub mod tagsplit;
+pub mod taildup;
 pub mod tailmerge;
+pub mod tre;
 pub mod thread;
 pub mod unroll;
 pub mod unswitch;
@@ -171,20 +180,27 @@ pub const PASSES: &[Pass] = &[
     Pass { name: "slp", run: slp::run },
     Pass { name: "slp_pairs", run: slp::run_pairs },
     Pass { name: "loop_idiom", run: idiom::run },
+    Pass { name: "loop_fill", run: loop_fill::run },
     Pass { name: "pgo_switch_peel", run: pgo::peel_hot_switches },
     Pass { name: "switch_branches", run: idiom::switch_to_branches },
     Pass { name: "rotate", run: rotate::run },
     Pass { name: "promote", run: promote::run },
     Pass { name: "loop_loads", run: loop_loads::run },
+    Pass { name: "carry_store", run: carry::run },
+    Pass { name: "range_version", run: rangever::run },
+    Pass { name: "poly_iv", run: polyiv::run },
     Pass { name: "hoist", run: hoist::run },
     Pass { name: "bump", run: bump::run },
     Pass { name: "append_copy", run: append_copy::run },
     Pass { name: "field_cursor", run: bump::field::run },
     Pass { name: "sink", run: sink::run },
     Pass { name: "fsched", run: fsched::run },
+    Pass { name: "reassoc", run: reassoc::run },
+    Pass { name: "tre", run: tre::run },
     Pass { name: "chain_resumes", run: cfg_simplify::chain_resumes },
     Pass { name: "merge_ends", run: cfg_simplify::merge_ends },
     Pass { name: "merge_tails", run: tailmerge::run },
+    Pass { name: "tail_dup", run: taildup::run },
     Pass { name: "layout", run: layout::run },
     Pass { name: "compact", run: compact::run },
 ];
@@ -305,12 +321,12 @@ impl Requirement {
                 Self::MultipleBlocks,
             // Distinct branch targets (hoist, sink) or a pair of non-entry
             // blocks to merge.
-            "hoist" | "sink" | "merge_ends" | "merge_tails" => Self::ThreeBlocks,
+            "hoist" | "sink" | "merge_ends" | "merge_tails" | "tail_dup" => Self::ThreeBlocks,
             // coiv also simplifies block parameters on acyclic paths.
             "coiv" => Self::ParamPair,
             // Loop-only passes: skipped immediately on acyclic functions.
-            "deadloop" | "peel" | "licm" | "loop_loads" | "unroll" | "runroll" | "loop_vectorize" | "loop_unswitch"
-            | "loop_idiom" | "rotate" | "promote" | "bump" | "field_cursor" | "rewalk" | "modiv" => Self::Loop,
+            "deadloop" | "peel" | "licm" | "loop_loads" | "carry_store" | "range_version" | "unroll" | "runroll" | "loop_vectorize" | "loop_unswitch"
+            | "loop_idiom" | "loop_fill" | "rotate" | "promote" | "bump" | "field_cursor" | "rewalk" | "modiv" | "poly_iv" => Self::Loop,
             "heap2stack" => Self::HasAllocDealloc,
             "heapfwd" => Self::HasAllocMemOp,
             "memcpyopt" | "small_copy" => Self::HasMemOp,
@@ -388,6 +404,8 @@ struct PipelineStep {
     vectorizer: bool,
     shares_alias: bool,
     adds_memop: bool,
+    /// Turns calls into a loop: the function has one afterwards.
+    adds_loop: bool,
     invalidates_flags: bool,
     may_drop_loop: bool,
     idempotent: bool,
@@ -444,11 +462,13 @@ pub fn pipeline_early(level: OptLevel) -> &'static [&'static str] {
             "memcpyopt",
             "dse",
             "dce",
+            "jump_thread",
+            "tre",
             "cfg_simplify",
             "compact",
         ],
         OptLevel::O2 | OptLevel::O3 => {
-            &["ro_args", "cfg_simplify", "sroa", "instcombine", "cse", "memcpyopt", "dse", "heap2stack", "eqprop", "dce", "deadloop", "peel", "tagphi", "tagsplit", "heapfwd", "jump_thread", "cfg_simplify", "rewalk", "instcombine", "cse", "dce", "cfg_simplify", "compact"]
+            &["ro_args", "cfg_simplify", "loop_fill", "sroa", "instcombine", "cse", "memcpyopt", "dse", "heap2stack", "eqprop", "dce", "deadloop", "peel", "tagphi", "tagsplit", "heapfwd", "jump_thread", "cfg_simplify", "rewalk", "instcombine", "cse", "dce", "tre", "cfg_simplify", "compact"]
         }
     }
 }
@@ -462,18 +482,23 @@ pub fn pipeline_late(level: OptLevel) -> &'static [&'static str] {
             "ro_args",
             "licm",
             "instcombine",
+            "loop_loads",
             "cse",
             "memcpyopt",
             "dse",
             "ifconv",
+            "eqprop",
+            "jump_thread",
             "dce",
             "cfg_simplify",
             "loop_idiom",
             "rotate",
             "promote",
             "dce",
+            "cfg_simplify",
             "slice_cmp",
             "small_copy",
+            "fsched",
             // Even O1 may inline an alwaysinline cleanup under a catch.
             "chain_resumes",
             "layout",
@@ -503,6 +528,9 @@ pub fn pipeline_late(level: OptLevel) -> &'static [&'static str] {
             "loop_vectorize",
             "slp",
             "instcombine",
+            // A value a trip stores for the next to load goes round in a
+            // register (after the loop passes, which see the loads).
+            "carry_store",
             "dce",
             "jump_thread",
             "branch_dup",
@@ -510,6 +538,8 @@ pub fn pipeline_late(level: OptLevel) -> &'static [&'static str] {
             // Rotated loops run their body at least once: what they keep
             // storing to one location is stored once on exit.
             "promote",
+            // After the loop passes, which want the counters as they were.
+            "poly_iv",
             "hoist",
             "bump",
             "sink",
@@ -522,6 +552,8 @@ pub fn pipeline_late(level: OptLevel) -> &'static [&'static str] {
             "heap2stack",
             "slice_cmp",
             "small_copy",
+            // After the last pass that looks at the shape of a sum.
+            "reassoc",
             "fsched",
             "append_copy",
             "field_cursor",
@@ -529,6 +561,7 @@ pub fn pipeline_late(level: OptLevel) -> &'static [&'static str] {
             "switch_branches",
             "merge_ends",
             "merge_tails",
+            "tail_dup",
             "layout",
             "compact",
         ],
@@ -565,6 +598,12 @@ pub fn pipeline_late(level: OptLevel) -> &'static [&'static str] {
             "instcombine",
             // After the loop passes, which look for the test in the header.
             "loop_loads",
+            // A copy of the loop without the bounds checks a guard before it
+            // decides, for both copies of which `carry_store` runs.
+            "range_version",
+            // A value a trip stores for the next to load goes round in a
+            // register (after the loop passes, which see the loads).
+            "carry_store",
             "cse",
             "memcpyopt",
             "dse",
@@ -578,6 +617,8 @@ pub fn pipeline_late(level: OptLevel) -> &'static [&'static str] {
             // Rotated loops run their body at least once: what they keep
             // storing to one location is stored once on exit.
             "promote",
+            // After the loop passes, which want the counters as they were.
+            "poly_iv",
             "hoist",
             "bump",
             "sink",
@@ -590,6 +631,8 @@ pub fn pipeline_late(level: OptLevel) -> &'static [&'static str] {
             "heap2stack",
             "slice_cmp",
             "small_copy",
+            // After the last pass that looks at the shape of a sum.
+            "reassoc",
             "fsched",
             "append_copy",
             "field_cursor",
@@ -597,6 +640,7 @@ pub fn pipeline_late(level: OptLevel) -> &'static [&'static str] {
             "switch_branches",
             "merge_ends",
             "merge_tails",
+            "tail_dup",
             "layout",
             "compact",
         ],
@@ -640,6 +684,10 @@ pub(crate) struct Options {
     pub store_sink: bool,
     /// Merge identical anonymous data (disabled by `FORGE_NO_CONST_MERGE`).
     pub const_merge: bool,
+    /// Inlining scopes the callee's slots that have no lifetime markers to
+    /// the inlined body (default; `FORGE_NO_LIFETIMES=1` disables, as it
+    /// disables the frontend's markers).
+    pub lifetimes: bool,
     /// Move every constant test of a block param that only receives
     /// three-way comparisons (`Ordering`s) to its incoming edges, as
     /// compares of their operands (default; `FORGE_NO_THREEWAY_FOLD=1`
@@ -681,7 +729,8 @@ pub(crate) fn options() -> &'static Options {
                 enabled: !disabled.iter().any(|d| d == name),
                 vectorizer: VECTORIZERS.contains(&name),
                 shares_alias: alias::SHARING.contains(&name),
-                adds_memop: matches!(name, "loop_idiom" | "append_copy"),
+                adds_memop: matches!(name, "loop_idiom" | "loop_fill" | "append_copy"),
+                adds_loop: name == "tre",
                 invalidates_flags: name == "instcombine",
                 may_drop_loop: matches!(name, "cfg_simplify" | "deadloop" | "unroll" | "loop_idiom" | "loop_vectorize" | "rewalk"),
                 idempotent: matches!(name, "dce" | "cfg_simplify" | "sroa" | "instcombine"),
@@ -701,29 +750,29 @@ pub(crate) fn options() -> &'static Options {
                 is_heapfwd: name == "heapfwd",
                 dirties_slots: !matches!(
                     name,
-                    "ro_args" | "dse" | "fsched"
+                    "ro_args" | "dse" | "fsched" | "reassoc" | "poly_iv"
                         | "layout" | "compact" | "coiv" | "modiv" | "hoist" | "sink"
                         | "bump" | "rotate" | "branch_dup" | "slp" | "slp_pairs"
                 ),
                 dirties_thread: !matches!(
                     name,
                     "ro_args" | "dce" | "dse" | "memcpyopt" | "heap2stack" | "heapfwd"
-                        | "fsched" | "layout" | "compact" | "hoist" | "sink"
+                        | "fsched" | "reassoc" | "layout" | "compact" | "hoist" | "sink"
                         | "bump" | "rotate" | "branch_dup" | "slp" | "slp_pairs"
                         | "small_copy" | "slice_cmp"
                 ),
                 dirties_mem: !matches!(
                     name,
-                    "ro_args" | "coiv" | "modiv" | "hoist" | "sink" | "bump" | "rotate"
-                        | "branch_dup" | "slp" | "slp_pairs" | "fsched" | "layout"
+                    "ro_args" | "coiv" | "modiv" | "poly_iv" | "hoist" | "sink" | "bump" | "rotate"
+                        | "branch_dup" | "slp" | "slp_pairs" | "fsched" | "reassoc" | "layout"
                         | "compact" | "chain_resumes" | "pgo_switch_peel" | "switch_branches" | "merge_ends"
                         | "merge_tails" | "slice_cmp" | "append_copy"
                         | "field_cursor"
                 ),
                 dirties_heap: !matches!(
                     name,
-                    "ro_args" | "dse" | "coiv" | "modiv" | "hoist" | "sink" | "bump" | "rotate"
-                        | "branch_dup" | "slp" | "slp_pairs" | "fsched" | "layout"
+                    "ro_args" | "dse" | "coiv" | "modiv" | "poly_iv" | "hoist" | "sink" | "bump" | "rotate"
+                        | "branch_dup" | "slp" | "slp_pairs" | "fsched" | "reassoc" | "layout"
                         | "compact" | "chain_resumes" | "pgo_switch_peel" | "switch_branches" | "merge_ends"
                         | "merge_tails" | "slice_cmp" | "small_copy" | "append_copy"
                         | "field_cursor"
@@ -735,15 +784,15 @@ pub(crate) fn options() -> &'static Options {
                 ),
                 cfg_preserving: matches!(
                     name,
-                    "ro_args" | "dce" | "dse" | "fsched"
-                        | "memcpyopt" | "heapfwd" | "eqprop" | "coiv" | "modiv"
+                    "ro_args" | "dce" | "dse" | "fsched" | "reassoc"
+                        | "memcpyopt" | "heapfwd" | "eqprop" | "coiv" | "modiv" | "poly_iv"
                         | "slp" | "slp_pairs" | "hoist" | "sink" | "tagphi"
                         | "sroa" | "instcombine" | "cse" | "licm"
                 ),
                 cfg_read_first: matches!(
                     name,
                     "cse" | "licm" | "deadloop" | "unroll" | "runroll" | "rotate"
-                        | "loop_loads" | "bump" | "hoist" | "sink" | "heap2stack" | "heapfwd"
+                        | "loop_loads" | "carry_store" | "bump" | "hoist" | "sink" | "heap2stack" | "heapfwd"
                         | "memcpyopt" | "slp" | "tagsplit" | "peel" | "rewalk" | "layout"
                 ),
                 compact_preserving: matches!(name, "layout" | "ro_args"),
@@ -772,6 +821,7 @@ pub(crate) fn options() -> &'static Options {
             alias_lb_eager: env("FORGE_ALIAS_LB_EAGER").is_some_and(|s| s != "0"),
             store_sink: env("FORGE_NO_STORE_SINK").is_none_or(|s| s == "0"),
             const_merge: env("FORGE_NO_CONST_MERGE").is_none_or(|s| s == "0"),
+            lifetimes: env("FORGE_NO_LIFETIMES").is_none_or(|s| s == "0"),
             threeway_fold: env("FORGE_NO_THREEWAY_FOLD").is_none_or(|s| s == "0"),
             adaptive_pipe: env("FORGE_NO_ADAPTIVE_PIPE").is_none_or(|s| s == "0"),
             devirt: env("FORGE_NO_DEVIRT").is_none_or(|s| s == "0"),
@@ -790,6 +840,8 @@ static PASS_IDLE_RUNS: [AtomicU64; PASSES.len()] = [const { AtomicU64::new(0) };
 pub(crate) static INLINE_NANOS: AtomicU64 = AtomicU64::new(0);
 /// Time in `fnattr`: per-function summaries, and the module-wide solve.
 pub(crate) static FNATTR_NANOS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+/// Time in `argfacts`: the pointer facts parameters get from their callers.
+pub(crate) static ARGFACTS_NANOS: AtomicU64 = AtomicU64::new(0);
 pub(crate) static PIPELINE_INSTS: AtomicU64 = AtomicU64::new(0);
 
 /// Runs one named pass with the debugging hooks (verify / print / timing).
@@ -831,7 +883,7 @@ pub(crate) fn pipeline_indices(level: OptLevel) -> (&'static [usize], &'static [
 /// ([`InlinePolicy::size_level`] above 0), where a smaller binary is the
 /// point (wasm32 modules most of all, whose `memcmp`/`memory.copy` are a
 /// call or one instruction).
-pub const SIZE_SKIPPED: &[&str] = &["peel", "tagsplit", "branch_dup", "slice_cmp", "small_copy", "loop_unswitch"];
+pub const SIZE_SKIPPED: &[&str] = &["peel", "tagsplit", "branch_dup", "slice_cmp", "small_copy", "loop_unswitch", "tail_dup"];
 
 /// [`pipeline_early`] or [`pipeline_late`] for a size level: without
 /// [`SIZE_SKIPPED`] when it is above 0.
@@ -839,31 +891,28 @@ pub fn pipeline_sized(names: &'static [&'static str], size_level: u8) -> Vec<&'s
     names.iter().copied().filter(|n| size_level == 0 || !SIZE_SKIPPED.contains(n)).collect()
 }
 
-/// [`pipeline_indices`] for a size level (see [`pipeline_sized`]). On
-/// wasm32 (`ptr_32`) a size level above 0 also leaves out the vectorizers
-/// ([`VECTORIZERS`]): SIMD128 code is wider than the scalar loop it
-/// replaces, and `-Copt-level=s`/`z` modules are sized, not timed.
-pub(crate) fn pipeline_indices_sized(level: OptLevel, size_level: u8, ptr_32: bool) -> (&'static [usize], &'static [usize]) {
+/// [`pipeline_indices`] for a size level (see [`pipeline_sized`]). A size
+/// level above 0 also leaves out the vectorizers ([`VECTORIZERS`]): a
+/// vectorized loop keeps its scalar loop for the remainder and adds the
+/// checks that choose between them, and `-Copt-level=s`/`z` code is sized,
+/// not timed (on wasm32, SIMD128 code is wider than the scalar loop it
+/// replaces as well). LLVM vectorizes at `-Os` only the loops that need
+/// neither, and none at `-Oz`.
+pub(crate) fn pipeline_indices_sized(level: OptLevel, size_level: u8) -> (&'static [usize], &'static [usize]) {
     if size_level == 0 {
         return pipeline_indices(level);
     }
-    type Plans = [[(Vec<usize>, Vec<usize>); 4]; 2];
+    type Plans = [(Vec<usize>, Vec<usize>); 4];
     static PLANS: OnceLock<Plans> = OnceLock::new();
     let plans = PLANS.get_or_init(|| {
-        [false, true].map(|wasm| {
-            [OptLevel::O0, OptLevel::O1, OptLevel::O2, OptLevel::O3].map(|level| {
-                let indices = |names: &'static [&'static str]| {
-                    pipeline_sized(names, 1)
-                        .into_iter()
-                        .filter(|n| !(wasm && VECTORIZERS.contains(n)))
-                        .map(pass_index)
-                        .collect()
-                };
-                (indices(pipeline_early(level)), indices(pipeline_late(level)))
-            })
+        [OptLevel::O0, OptLevel::O1, OptLevel::O2, OptLevel::O3].map(|level| {
+            let indices = |names: &'static [&'static str]| {
+                pipeline_sized(names, 1).into_iter().filter(|n| !VECTORIZERS.contains(n)).map(pass_index).collect()
+            };
+            (indices(pipeline_early(level)), indices(pipeline_late(level)))
         })
     });
-    let (early, late) = &plans[ptr_32 as usize][level as usize];
+    let (early, late) = &plans[level as usize];
     (early, late)
 }
 
@@ -998,7 +1047,7 @@ fn run_pipeline(
     let mut noop_at = [u32::MAX; PASSES.len()];
     let mut cached_flags: Option<FuncFlags> = None;
     // wasm32 vectorizes only with `simd128` enabled (`ModuleDecls::wasm_simd`).
-    let vectorize = (!cx.decls.ptr_32 || cx.decls.wasm_simd) && VECTORIZE_OVERRIDE.with(|o| o.get()).unwrap_or(opts.vectorize);
+    let vectorize = (!cx.decls.ptr_32 || cx.decls.wasm_simd()) && VECTORIZE_OVERRIDE.with(|o| o.get()).unwrap_or(opts.vectorize);
     let adaptive = opts.adaptive_pipe;
     if adaptive && initial_clean != 0 {
         let mut bits = initial_clean;
@@ -1240,6 +1289,9 @@ fn run_pipeline(
                     if step.adds_memop {
                         fl.0 |= FuncFlags::MEMOP | FuncFlags::MEMCOPY | FuncFlags::STORE;
                     }
+                    if step.adds_loop {
+                        fl.0 |= FuncFlags::LOOP;
+                    }
                     if step.may_drop_loop && fl.has(FuncFlags::LOOP) && (func.layout.len() < 2 || !util::may_have_loops(func)) {
                         fl.0 &= !FuncFlags::LOOP;
                     }
@@ -1331,6 +1383,7 @@ pub fn print_timings() {
     rows.push(("inline(clone)".into(), INLINE_NANOS.load(Ordering::Relaxed) as f64 / 1e6, 0, 0.0, 0));
     rows.push(("fnattr(func)".into(), FNATTR_NANOS[0].load(Ordering::Relaxed) as f64 / 1e6, 0, 0.0, 0));
     rows.push(("fnattr(solve)".into(), FNATTR_NANOS[1].load(Ordering::Relaxed) as f64 / 1e6, 0, 0.0, 0));
+    rows.push(("argfacts".into(), ARGFACTS_NANOS.load(Ordering::Relaxed) as f64 / 1e6, 0, 0.0, 0));
     rows.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap());
     eprintln!(
         "forge-opt pass timings (cpu ms, summed over threads); pipeline input volume {} insts:",
@@ -1381,11 +1434,12 @@ pub fn optimize_module_hooked(module: &mut Module, level: OptLevel, after_inline
 /// Optimize under `policy`, using the target's register argument limits when
 /// outlining a tail call.
 pub fn optimize_module_hooked_for_target(module: &mut Module, level: OptLevel, after_inline: Option<&mut dyn FnMut(&Module)>, triple: &str, policy: InlinePolicy) {
-    if level == OptLevel::O0 {
-        return;
-    }
     module.decls.x86_64 = triple.starts_with("x86_64-");
     module.decls.msvc_eh = triple.ends_with("-windows-msvc");
+    if level == OptLevel::O0 {
+        inline::inline_always(module);
+        return;
+    }
     let timing = options().time;
     let mut mod_phases: Vec<(&'static str, f64)> = Vec::new();
     let mut record = |name: &'static str, t0: Option<Instant>| {
