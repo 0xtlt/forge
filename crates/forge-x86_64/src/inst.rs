@@ -1270,7 +1270,7 @@ impl MInst {
             // `vpternlog` permutes its truth table (`tern_permute`) when
             // `rd` holds another input. (`vpmadd52*` and `vpermt2*` read a
             // different operand from their destination.)
-            MInst::EvexTern { op, .. } => is_ternlog(op),
+            MInst::EvexTern { op, .. } => is_ternlog(op) || fma213(op).is_some(),
             MInst::EvexTernMem { .. } => true,
             _ => false,
         }
@@ -1369,6 +1369,25 @@ impl MInst {
 /// [`tern_permute`] can take in any order.
 pub fn is_ternlog(op: &crate::evex::EvexOp) -> bool {
     op.name == crate::evex::VPTERNLOGQ.name || op.name == crate::evex::VPTERNLOGD.name
+}
+
+/// The `vfmadd213` form of a `vfmadd231` row, which `MInst::EvexTern` uses
+/// when its result takes the register of a factor instead of the addend:
+/// `vfmadd231 d, a, b` is `d = a * b + d` and `vfmadd213 d, a, b` is
+/// `d = a * d + b`, the same product either way.
+pub fn fma213(op: &crate::evex::EvexOp) -> Option<&'static crate::evex::EvexOp> {
+    use crate::evex::*;
+    const PAIRS: [(&EvexOp, &EvexOp); 8] = [
+        (&VFMADD231PS, &VFMADD213PS),
+        (&VFMADD231PD, &VFMADD213PD),
+        (&VFMSUB231PS, &VFMSUB213PS),
+        (&VFMSUB231PD, &VFMSUB213PD),
+        (&VFNMADD231PS, &VFNMADD213PS),
+        (&VFNMADD231PD, &VFNMADD213PD),
+        (&VFNMSUB231PS, &VFNMSUB213PS),
+        (&VFNMSUB231PD, &VFNMSUB213PD),
+    ];
+    PAIRS.iter().find(|(a, _)| a.name == op.name).map(|&(_, b)| b)
 }
 
 /// The `vpternlog` immediate that computes `imm`'s function of the inputs

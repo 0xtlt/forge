@@ -1508,6 +1508,20 @@ fn try_v512_vector_intrinsic<'tcx>(
             let v = fx.bcx.vbinary(bop, vt.shape, a, b);
             store_v512(fx, ret, v);
         }
+        // One `vfmadd231ps`/`pd` on `zmm` registers (fused, so the relaxed
+        // form is exact too). AVX512F implies FMA, which the 128-bit
+        // chunked lowering of the same call uses.
+        "simd_fma" | "simd_relaxed_fma" => {
+            let Some(vt) = v512_ty(fx, arg_ty(fx, 0)) else { return false };
+            if !vt.shape.is_float() || (1..3).any(|i| v512_ty(fx, arg_ty(fx, i)) != Some(vt)) || v512_ty(fx, ret_ty) != Some(vt) {
+                return false;
+            }
+            let name = if vt.shape.lane_bits() == 32 { "__forge_x86_vfmaddps_512" } else { "__forge_x86_vfmaddpd_512" };
+            let (x, y, z) = (op(fx, 0), op(fx, 1), op(fx, 2));
+            let (a, b, c) = (load_v512(fx, x), load_v512(fx, y), load_v512(fx, z));
+            let v = fx.lib_call(name, &[Type::V512; 3], &[Type::V512], &[a, b, c])[0];
+            store_v512(fx, ret, v);
+        }
         "simd_neg" | "simd_fabs" | "simd_fsqrt" | "simd_ceil" | "simd_floor" | "simd_trunc" | "simd_round_ties_even" => {
             let Some(vt) = v512_ty(fx, arg_ty(fx, 0)) else { return false };
             if v512_ty(fx, ret_ty) != Some(vt) {
@@ -4823,7 +4837,12 @@ pub(crate) fn codegen_llvm_intrinsic_call<'tcx>(
         fx.tcx.dcx().span_fatal(span, format!("LLVM intrinsic `{name}` is not supported by rustc_codegen_forge"));
     };
     let base = rest.trim_start_matches("neon.").trim_start_matches("crypto.").split('.').next().unwrap_or("");
-    if try_native_a64(fx, base, args, ret) || try_native_neon(fx, base, args, ret) || try_vector_llvm(fx, base, args, ret) {
+    if try_native_a64(fx, base, args, ret)
+        || try_native_neon(fx, base, args, ret)
+        || try_vector_llvm(fx, base, args, ret)
+        || try_native_pairwise(fx, base, args, ret)
+        || try_native_ldst(fx, base, args, ret)
+    {
         return;
     }
     log_emulated(fx, name, args);
@@ -5299,6 +5318,8 @@ fn try_native_neon<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, base: &str, args: &[
         "fcvtau" => (0x2E21_C800, 1, Kind::FloatToInt, 64),
         "fcvtps" => (0x0EA1_A800, 1, Kind::FloatToInt, 64),
         "fcvtpu" => (0x2EA1_A800, 1, Kind::FloatToInt, 64),
+        "sabd" => (three(0, 0b01110), 2, Kind::Same, 32),
+        "uabd" => (three(1, 0b01110), 2, Kind::Same, 32),
         "saba" => (three(0, 0b01111), 3, Kind::Accum, 32),
         "uaba" => (three(1, 0b01111), 3, Kind::Accum, 32),
         // 0 Q 1 01110 size 0 Rm 1000 S 1 Rn Rd
@@ -5412,7 +5433,9 @@ fn try_vector_llvm<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, base: &str, args: &[
     };
     match base {
         // Pairwise: [op(x0,x1), op(x2,x3), .., op(y0,y1), ..] = op(uzp1(x,y), uzp2(x,y)).
-        "umaxp" | "smaxp" | "uminp" | "sminp" | "addp" | "faddp" | "fmaxnmp" | "fminnmp" if vt.bytes == 16 => {
+        // `fmaxnmp`/`fminnmp` go to `try_native_pairwise`: the instruction
+        // quiets a signaling NaN where IR `Fmax`/`Fmin` returns the number.
+        "umaxp" | "smaxp" | "uminp" | "sminp" | "addp" | "faddp" if vt.bytes == 16 => {
             let Some(o) = bop(base.trim_end_matches('p')) else { return false };
             let lb = (vt.shape.lane_bits() / 8) as u8;
             let (mut even, mut odd) = ([0u8; 16], [0u8; 16]);
@@ -5452,6 +5475,68 @@ fn try_vector_llvm<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, base: &str, args: &[
                 r = fx.bcx.int_cast(r, rty, base.starts_with('s'));
             }
             ret.write_cvalue(fx, CValue::by_val(r, ret.layout()));
+        }
+        // Pairwise widening add (`vpaddlq_u8`), onto an accumulator for
+        // `uadalp`/`sadalp` (`vpadalq_u16`): in lanes twice as wide, the even
+        // narrow lane is the low half and the odd one the high half, so the
+        // sum is `(t & low) + (t >> w)` (`ishl` then `sshr` extends the even
+        // ones when signed). The aarch64 backend selects that as one
+        // `uaddlp`/`saddlp`/`uadalp`/`sadalp`.
+        "uaddlp" | "saddlp" | "uadalp" | "sadalp" => {
+            let acc = base.ends_with("adalp");
+            let src = usize::from(acc);
+            let (Some(st), Some(rt)) = (vec_ty(fx, arg_ty(fx, src)), vec_ty(fx, ret.layout().ty)) else { return false };
+            if args.len() != src + 1
+                || st.shape.is_float()
+                || rt.shape.is_float()
+                || st.bytes != rt.bytes
+                || rt.shape.lane_bits() != 2 * st.shape.lane_bits()
+                || (acc && vt != rt)
+            {
+                return false;
+            }
+            if st.bytes == 8 {
+                // One `uaddlp`/`saddlp` (`uadalp`/`sadalp` on the tied
+                // accumulator) on the low 64 bits: no splat of the 8-byte
+                // operands, whose scalar registers it reads directly.
+                let u = u32::from(base.starts_with('u'));
+                let opcode = if acc { 0b00110 } else { 0b00010 };
+                let size = st.shape.lane_bits().trailing_zeros() - 3;
+                let word = 0x0E20_0800 | (u << 29) | (size << 22) | (opcode << 12);
+                let x = op(fx, src);
+                let mut vals = vec![load_v(fx, x, st)];
+                if acc {
+                    let a = op(fx, 0);
+                    vals.push(load_v(fx, a, rt));
+                }
+                let (fields, types) = if acc { ("Dnt", "v128v128v128") } else { ("Dn", "v128v128") };
+                let name = format!("__forge_a64_raw_{word:08x}_{fields}_{types}");
+                let r = fx.lib_call(&name, &vec![Type::V128; vals.len()], &[Type::V128], &vals)[0];
+                store_v(fx, ret, r, rt);
+                return true;
+            }
+            let (shape, w) = (rt.shape, u64::from(st.shape.lane_bits()));
+            let lane_mask = |bits: u64| {
+                let lb = shape.lane_bits();
+                (0..128 / lb).fold(0u128, |a, i| a | u128::from(bits) << (i * lb))
+            };
+            let x = op(fx, src);
+            let t = load_v(fx, x, st);
+            let by = fx.bcx.vconst(lane_mask(w));
+            let (even, odd) = if base.starts_with('s') {
+                let up = fx.bcx.vbinary(BinaryOp::Ishl, shape, t, by);
+                (fx.bcx.vbinary(BinaryOp::Sshr, shape, up, by), fx.bcx.vbinary(BinaryOp::Sshr, shape, t, by))
+            } else {
+                let low = fx.bcx.vconst(lane_mask((1 << w) - 1));
+                (fx.bcx.vbinary(BinaryOp::Band, shape, t, low), fx.bcx.vbinary(BinaryOp::Ushr, shape, t, by))
+            };
+            let mut v = fx.bcx.vbinary(BinaryOp::Iadd, shape, even, odd);
+            if acc {
+                let a = op(fx, 0);
+                let a = load_v(fx, a, rt);
+                v = fx.bcx.vbinary(BinaryOp::Iadd, shape, a, v);
+            }
+            store_v(fx, ret, v, rt);
         }
         "sqdmulh" | "sqrdmulh" if matches!(vt.shape, VecShape::I16x8 | VecShape::I32x4) => {
             let o = if base == "sqdmulh" { BinaryOp::Sqdmulh } else { BinaryOp::Sqrdmulh };
@@ -5521,6 +5606,230 @@ fn try_vector_llvm<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, base: &str, args: &[
         _ => return false,
     }
     true
+}
+
+/// The pairwise NEON operations [`try_vector_llvm`] leaves (those on 8-byte
+/// vectors, and `fmaxp`/`fminp`, whose NaN results the lane-wise `fmax`
+/// does not give): one `addp`/`smaxp`/.../`fminnmp` through a
+/// `__forge_a64_raw_*` call. Returns false (having emitted nothing)
+/// otherwise.
+fn try_native_pairwise<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, base: &str, args: &[Spanned<Operand<'tcx>>], ret: CPlace<'tcx>) -> bool {
+    // "Three same": 0 Q U 01110 size 1 Rm opcode 1 Rn Rd; for floats bit 23
+    // picks min over max and bit 22 is the lane size.
+    let (word, float, max_lane) = match base {
+        "addp" => (0x0E20_BC00, false, 64),
+        "smaxp" => (0x0E20_A400, false, 32),
+        "umaxp" => (0x2E20_A400, false, 32),
+        "sminp" => (0x0E20_AC00, false, 32),
+        "uminp" => (0x2E20_AC00, false, 32),
+        "faddp" => (0x2E20_D400, true, 64),
+        "fmaxp" => (0x2E20_F400, true, 64),
+        "fminp" => (0x2EA0_F400, true, 64),
+        "fmaxnmp" => (0x2E20_C400, true, 64),
+        "fminnmp" => (0x2EA0_C400, true, 64),
+        _ => return false,
+    };
+    if args.len() != 2 {
+        return false;
+    }
+    let ty = |i: usize| fx.monomorphize(args[i].node.ty(fx.mir, fx.tcx));
+    let (Some(vt), Some(vt1), Some(rt)) = (vec_ty(fx, ty(0)), vec_ty(fx, ty(1)), vec_ty(fx, ret.layout().ty)) else {
+        return false;
+    };
+    let lane = vt.shape.lane_bits();
+    // No pairwise form takes one lane (`.1d`).
+    if vt1 != vt || rt != vt || vt.shape.is_float() != float || lane > max_lane || vt.count < 2 {
+        return false;
+    }
+    let q = u32::from(vt.bytes == 16);
+    let size = if float { u32::from(lane == 64) } else { lane.trailing_zeros() - 3 };
+    let word = word | (q << 30) | (size << 22);
+    let (x, y) = (codegen_operand(fx, &args[0].node), codegen_operand(fx, &args[1].node));
+    let (a, b) = (load_v(fx, x, vt), load_v(fx, y, vt));
+    let name = format!("__forge_a64_raw_{word:08x}_Dnm_v128v128v128");
+    let r = fx.lib_call(&name, &[Type::V128; 2], &[Type::V128], &[a, b])[0];
+    store_v(fx, ret, r, rt);
+    true
+}
+
+/// The structured loads and stores of 2..4 vectors (`vld4q_u8`,
+/// `vst3q_f32`, `vld1q_u16_x4`): one `ld2`/`ld3`/`ld4`/`ld1` or
+/// `st2`/`st3`/`st4` on consecutive registers, through a
+/// `__forge_a64_ldst_<encoding>` call that the aarch64 backend emits as
+/// that instruction (with its encoding's register fields zero). Returns
+/// false (having emitted nothing) for anything else.
+fn try_native_ldst<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, base: &str, args: &[Spanned<Operand<'tcx>>], ret: CPlace<'tcx>) -> bool {
+    // Opcode of "load/store multiple structures": ld4/st4 0000, ld3/st3
+    // 0100, ld2/st2 1000; ld1 of 4, 3, 2 registers 0010, 0110, 1010.
+    let (load, opcode, n) = match base {
+        "ld2" => (true, 0b1000u32, 2usize),
+        "ld3" => (true, 0b0100, 3),
+        "ld4" => (true, 0b0000, 4),
+        "ld1x2" => (true, 0b1010, 2),
+        "ld1x3" => (true, 0b0110, 3),
+        "ld1x4" => (true, 0b0010, 4),
+        "st2" => (false, 0b1000, 2),
+        "st3" => (false, 0b0100, 3),
+        "st4" => (false, 0b0000, 4),
+        _ => return false,
+    };
+    let ty = |i: usize| fx.monomorphize(args[i].node.ty(fx.mir, fx.tcx));
+    let vtys: Vec<Ty<'tcx>> = if load {
+        if args.len() != 1 {
+            return false;
+        }
+        let layout = ret.layout();
+        if layout.fields.count() != n || layout.ty.is_simd() {
+            return false;
+        }
+        (0..n).map(|k| layout.field(fx, k).ty).collect()
+    } else {
+        if args.len() != n + 1 {
+            return false;
+        }
+        (0..n).map(ty).collect()
+    };
+    let Some(vt) = vec_ty(fx, vtys[0]) else { return false };
+    if vtys.iter().any(|&t| t != vtys[0]) {
+        return false;
+    }
+    let word = ldst_word(load, opcode, n, vt);
+    let addr_arg = if load { 0 } else { n };
+    let addr = codegen_operand(fx, &args[addr_arg].node).load_scalar(fx);
+    if load {
+        emit_ldst_load(fx, word, n, addr, ret, vt);
+    } else {
+        let vals: Vec<Value> = (0..n).map(|k| {
+            let v = codegen_operand(fx, &args[k].node);
+            load_v(fx, v, vt)
+        }).collect();
+        emit_ldst_store(fx, word, vals, addr);
+    }
+    true
+}
+
+/// The "load/store multiple structures" encoding of `n` vectors of `vt`
+/// with its register fields zero.
+fn ldst_word(load: bool, opcode: u32, n: usize, vt: VecTy) -> u32 {
+    let lane = vt.shape.lane_bits();
+    let q = vt.bytes == 16;
+    // `.1d` (one 64-bit lane) has no de-interleaving form; with one lane
+    // there is nothing to de-interleave and `ld1` of the vectors is the same.
+    let opcode = if !q && lane == 64 && opcode & 0b0011 == 0 {
+        match n {
+            2 => 0b1010,
+            3 => 0b0110,
+            _ => 0b0010,
+        }
+    } else {
+        opcode
+    };
+    0x0C00_0000 | (u32::from(q) << 30) | (u32::from(load) << 22) | (opcode << 12) | ((lane.trailing_zeros() - 3) << 10)
+}
+
+/// Loads `n` vectors with the structured load `word` from `addr` into the
+/// fields of `ret`.
+fn emit_ldst_load<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, word: u32, n: usize, addr: Value, ret: CPlace<'tcx>, vt: VecTy) {
+    let ptr = fx.ptr_ty();
+    let rs = fx.lib_call(&format!("__forge_a64_ldst_{word:08x}"), &[ptr], &vec![Type::V128; n], &[addr]);
+    // All vectors are in registers before `ret`, which may overlap the
+    // source, is written.
+    for (k, r) in rs.into_iter().enumerate() {
+        let field = ret.place_field(fx, rustc_abi::FieldIdx::from_usize(k));
+        store_v(fx, field, r, vt);
+    }
+}
+
+/// Stores `vals` with the structured store `word` to `addr`.
+fn emit_ldst_store(fx: &mut FunctionCx<'_, '_, '_>, word: u32, mut vals: Vec<Value>, addr: Value) {
+    let mut params = vec![Type::V128; vals.len()];
+    params.push(fx.ptr_ty());
+    vals.push(addr);
+    fx.lib_call(&format!("__forge_a64_ldst_{word:08x}"), &params, &[], &vals);
+}
+
+/// Lowers the stdarch structured loads and stores `vld{2,3,4}{,q}_*` and
+/// `vst{2,3,4}{,q}_*` on aarch64 to one `ld2`/`ld3`/`ld4`/`st2`/`st3`/`st4`
+/// (`ld1`/`st1` of 2..4 registers for `.1d`). stdarch builds most of them
+/// from a wide unaligned read or write plus `simd_shuffle`s of 32 to 64
+/// bytes, which would go through the stack lane by lane.
+pub(crate) fn codegen_a64_neon_ldst_call<'tcx>(
+    fx: &mut FunctionCx<'_, '_, 'tcx>,
+    instance: rustc_middle::ty::Instance<'tcx>,
+    args: &[Spanned<Operand<'tcx>>],
+    ret_place: CPlace<'tcx>,
+    exit: crate::abi::CallExit,
+) -> bool {
+    // The cheap tests first: this runs for every call of an item.
+    if !is_aarch64(fx) || !matches!(args.len(), 1 | 2) {
+        return false;
+    }
+    let did = instance.def_id();
+    if did.is_local() || fx.tcx.crate_name(did.krate).as_str() != "core" {
+        return false;
+    }
+    let Some(name) = fx.tcx.opt_item_name(did) else { return false };
+    let Some((load, n)) = neon_ldst_name(name.as_str()) else { return false };
+    let parent = fx.tcx.parent(did);
+    let path = fx.tcx.def_path(parent).to_string_no_crate_verbose();
+    if path != "::core_arch::arm_shared::neon::generated" && path != "::core_arch::aarch64::neon::generated" {
+        return false;
+    }
+    // ld4/st4 0000, ld3/st3 0100, ld2/st2 1000.
+    let opcode = match n {
+        2 => 0b1000,
+        3 => 0b0100,
+        _ => 0b0000,
+    };
+    let ptr_ty = fx.monomorphize(args[0].node.ty(fx.mir, fx.tcx));
+    if !ptr_ty.is_raw_ptr() {
+        return false;
+    }
+    let tuple = if load { ret_place.layout() } else {
+        if args.len() != 2 {
+            return false;
+        }
+        fx.layout_of(fx.monomorphize(args[1].node.ty(fx.mir, fx.tcx)))
+    };
+    if (load && args.len() != 1) || tuple.ty.is_simd() || tuple.fields.count() != n {
+        return false;
+    }
+    let vty = tuple.field(fx, 0).ty;
+    let Some(vt) = vec_ty(fx, vty) else { return false };
+    if (1..n).any(|k| tuple.field(fx, k).ty != vty) || vt.shape.lane_bits() < 8 {
+        return false;
+    }
+    let word = ldst_word(load, opcode, n, vt);
+    let addr = codegen_operand(fx, &args[0].node).load_scalar(fx);
+    if load {
+        emit_ldst_load(fx, word, n, addr, ret_place, vt);
+    } else {
+        let t = codegen_operand(fx, &args[1].node);
+        let vals: Vec<Value> = (0..n).map(|k| {
+            let v = t.value_field(fx, rustc_abi::FieldIdx::from_usize(k));
+            load_v(fx, v, vt)
+        }).collect();
+        emit_ldst_store(fx, word, vals, addr);
+    }
+    exit.finish(fx);
+    true
+}
+
+/// `vld4q_u8` is `Some((true, 4))`, `vst2_f32` `Some((false, 2))`: the
+/// plain structured loads and stores, not their `_lane`, `_dup` or `_x`
+/// forms.
+fn neon_ldst_name(name: &str) -> Option<(bool, usize)> {
+    let (load, rest) = if let Some(r) = name.strip_prefix("vld") { (true, r) } else { (false, name.strip_prefix("vst")?) };
+    let n = match rest.as_bytes().first()? {
+        b'2' => 2,
+        b'3' => 3,
+        b'4' => 4,
+        _ => return None,
+    };
+    let rest = &rest[1..];
+    let ty = rest.strip_prefix("q_").or_else(|| rest.strip_prefix('_'))?;
+    let bits = ty.strip_prefix(['s', 'u', 'p', 'f'])?;
+    matches!(bits, "8" | "16" | "32" | "64").then_some((load, n))
 }
 
 fn lane_binop(fx: &mut FunctionCx<'_, '_, '_>, kind: &str, ty: Type, a: Value, b: Value, span: Span) -> Value {
@@ -8479,8 +8788,18 @@ fn codegen_x86_intrinsic_call<'tcx>(
         "pmadd.ub.sw" => Some("__forge_x86_pmaddubsw"),
         "pmul.hr.sw" => Some("__forge_x86_pmulhrsw"),
         "packusdw" => Some("__forge_x86_packusdw"),
+        "pavg.b" => Some("__forge_x86_pavgb"),
+        "pavg.w" => Some("__forge_x86_pavgw"),
+        "pmadd.wd" => Some("__forge_x86_pmaddwd"),
+        "psad.bw" => Some("__forge_x86_psadbw"),
+        "packsswb" => Some("__forge_x86_packsswb"),
+        "packssdw" => Some("__forge_x86_packssdw"),
+        "packuswb" => Some("__forge_x86_packuswb"),
         _ => None,
     };
+    // The lane loops of these operations below are only for 32-bit x86: on
+    // x86-64 each is one instruction per 128-bit half (SSE2 `psadbw`,
+    // `pmaddwd`, `pavgb`/`pavgw`, `pack*`; SSSE3/SSE4.1 for the others).
     if is_x86_64(fx)
         && let Some(instruction) = packed
         && matches!(ret.layout().size.bytes(), 16 | 32)
@@ -8514,13 +8833,6 @@ fn codegen_x86_intrinsic_call<'tcx>(
         // result and the second the rest (AVX2 packs each half on its own).
         "packuswb" | "packsswb" | "packusdw" | "packssdw" => {
             let (x, y) = (op(fx, 0), op(fx, 1));
-            if ret.layout().size.bytes() == 32 && v256_avx2_enabled(fx) {
-                let (a, b) = (load_v256(fx, x), load_v256(fx, y));
-                let vname = format!("__forge_x86_v{base}_256");
-                let r = fx.lib_call(&vname, &[Type::V256, Type::V256], &[Type::V256], &[a, b])[0];
-                store_v256(fx, ret, r);
-                return;
-            }
             let input = lanes(fx, x.layout().ty);
             let output = lanes(fx, ret.layout().ty);
             let (px, py) = (mem(fx, x), mem(fx, y));
@@ -8610,12 +8922,6 @@ fn codegen_x86_intrinsic_call<'tcx>(
         // r[i] = a[2i] * b[2i] + a[2i+1] * b[2i+1] (i16 lanes -> i32 lanes).
         "pmadd.wd" => {
             let (x, y) = (op(fx, 0), op(fx, 1));
-            if ret.layout().size.bytes() == 32 && v256_avx2_enabled(fx) {
-                let (a, b) = (load_v256(fx, x), load_v256(fx, y));
-                let r = fx.lib_call("__forge_x86_vpmaddwd_256", &[Type::V256, Type::V256], &[Type::V256], &[a, b])[0];
-                store_v256(fx, ret, r);
-                return;
-            }
             let l = lanes(fx, x.layout().ty);
             let rl = lanes(fx, ret.layout().ty);
             let (px, py) = (mem(fx, x), mem(fx, y));
@@ -8656,13 +8962,6 @@ fn codegen_x86_intrinsic_call<'tcx>(
         // r[i] = (a[i] + b[i] + 1) >> 1, unsigned, without overflow.
         "pavg.b" | "pavg.w" => {
             let (x, y) = (op(fx, 0), op(fx, 1));
-            if ret.layout().size.bytes() == 32 && v256_avx2_enabled(fx) {
-                let (a, b) = (load_v256(fx, x), load_v256(fx, y));
-                let vname = if base == "pavg.b" { "__forge_x86_vpavgb_256" } else { "__forge_x86_vpavgw_256" };
-                let r = fx.lib_call(vname, &[Type::V256, Type::V256], &[Type::V256], &[a, b])[0];
-                store_v256(fx, ret, r);
-                return;
-            }
             let l = lanes(fx, x.layout().ty);
             let (px, py) = (mem(fx, x), mem(fx, y));
             let d = dest(fx, ret);
@@ -8887,12 +9186,6 @@ fn codegen_x86_intrinsic_call<'tcx>(
         // Sum of absolute differences of each group of 8 bytes (-> u64 lanes).
         "psad.bw" => {
             let (x, y) = (op(fx, 0), op(fx, 1));
-            if ret.layout().size.bytes() == 32 && v256_avx2_enabled(fx) {
-                let (a, b) = (load_v256(fx, x), load_v256(fx, y));
-                let r = fx.lib_call("__forge_x86_vpsadbw_256", &[Type::V256, Type::V256], &[Type::V256], &[a, b])[0];
-                store_v256(fx, ret, r);
-                return;
-            }
             let l = lanes(fx, x.layout().ty);
             let rl = lanes(fx, ret.layout().ty);
             let (px, py) = (mem(fx, x), mem(fx, y));

@@ -3800,6 +3800,12 @@ fn vex128_kind(op: SseOp) -> Option<Vex128Kind> {
         | sse::PUNPCKHDQ
         | sse::PUNPCKHQDQ
         | sse::PSADBW
+        | sse::PAVGB
+        | sse::PAVGW
+        | sse::PMADDWD
+        | sse::PACKSSWB
+        | sse::PACKSSDW
+        | sse::PACKUSWB
         | sse::PALIGNR
         | sse::PSLLW
         | sse::PSLLD
@@ -5829,6 +5835,10 @@ impl Emitter<'_> {
                 if d == a || (d != b && d != c) {
                     copy(self, d, a);
                     self.evex_rr(op, ll, d, b, c, imm, Mask::NONE);
+                } else if let Some(op213) = crate::inst::fma213(op) {
+                    // `rd` holds a factor: `vfmadd213 rd, other factor, addend`.
+                    let other = if d == b { c } else { b };
+                    self.evex_rr(op213, ll, d, other, a, imm, Mask::NONE);
                 } else if crate::inst::is_ternlog(op) {
                     // `rd` holds `rb` or `rc`: `vpternlog` reads that input
                     // from its destination instead, with the truth table
@@ -7362,6 +7372,38 @@ mod tests {
         assert_eq!(madd, want);
         assert!(!MInst::EvexTern { op: &evex::VPMADD52LUQ, ll, rd: x(2), ra: x(1), rb: x(2), rc: x(3), imm: 0 }.reuse_commutes());
         assert!(MInst::EvexTern { op: &evex::VPTERNLOGD, ll, rd: x(2), ra: x(1), rb: x(2), rc: x(3), imm: 0 }.reuse_commutes());
+    }
+
+    /// `vfmadd231 rd, b, c` with the addend in `rd`; `rd` holding a factor
+    /// takes `vfmadd213 rd, other factor, addend` instead: one instruction
+    /// either way, `rd` elsewhere a copy of the addend first.
+    #[test]
+    fn evex_fma_reads_the_input_its_destination_holds() {
+        let x = |n: u8| Reg::preg(crate::regs::xmm(n));
+        let ll = VecLen::L512;
+        for (op231, op213) in [
+            (&evex::VFMADD231PS, &evex::VFMADD213PS),
+            (&evex::VFMADD231PD, &evex::VFMADD213PD),
+            (&evex::VFMSUB231PS, &evex::VFMSUB213PS),
+            (&evex::VFMSUB231PD, &evex::VFMSUB213PD),
+            (&evex::VFNMADD231PS, &evex::VFNMADD213PS),
+            (&evex::VFNMADD231PD, &evex::VFNMADD213PD),
+            (&evex::VFNMSUB231PS, &evex::VFNMSUB213PS),
+            (&evex::VFNMSUB231PD, &evex::VFNMSUB213PD),
+        ] {
+            assert_eq!(crate::inst::fma213(op231).map(|o| o.name), Some(op213.name));
+            let fma = |rd, ra, rb, rc| encode_evex(&MInst::EvexTern { op: op231, ll, rd: x(rd), ra: x(ra), rb: x(rb), rc: x(rc), imm: 0 });
+            // rd = a + b * c
+            assert_eq!(fma(1, 1, 2, 3), evex_bytes(op231, ll, 1, 2, 3, 0));
+            assert_eq!(fma(2, 1, 2, 3), evex_bytes(op213, ll, 2, 3, 1, 0));
+            assert_eq!(fma(3, 1, 2, 3), evex_bytes(op213, ll, 3, 2, 1, 0));
+            assert_eq!(fma(2, 1, 2, 2), evex_bytes(op213, ll, 2, 2, 1, 0));
+            let mut copied = evex_bytes(&evex::VMOVDQA64, ll, 4, 1, 1, 0);
+            copied.extend(evex_bytes(op231, ll, 4, 2, 3, 0));
+            assert_eq!(fma(4, 1, 2, 3), copied);
+            assert!(MInst::EvexTern { op: op231, ll, rd: x(2), ra: x(1), rb: x(2), rc: x(3), imm: 0 }.reuse_commutes());
+            assert!(crate::inst::fma213(op213).is_none());
+        }
     }
 
     /// The memory form reads its first two inputs in either order.

@@ -2525,12 +2525,13 @@ impl<'a> Lower<'a> {
         let mut shifts = [0u8; 4];
         let mut n = 0;
         let mut tied = 0;
+        let low64 = crate::inst::raw_reads_low64(enc);
         // Results first, then arguments, each in the order of its letters.
         for (upper, vals) in [(true, &results[..]), (false, args)] {
             for (c, &v) in fields.chars().filter(|c| c.is_ascii_uppercase() == upper).zip(vals) {
                 if c == 't' && ndef > 0 && n + 1 == ndef + nuse {
                     tied = if self.ty(v).is_int() { 1 } else { 2 };
-                    regs[n] = self.reg(v);
+                    regs[n] = if low64 { self.low64_src(v, inst) } else { self.reg(v) };
                     continue;
                 }
                 shifts[n] = match c.to_ascii_lowercase() {
@@ -2540,11 +2541,76 @@ impl<'a> Lower<'a> {
                     'm' => 16,
                     _ => return unsupported(format!("raw instruction `{spec}`")),
                 };
-                regs[n] = if upper { self.vreg(v) } else { self.reg(v) };
+                regs[n] = if upper {
+                    self.vreg(v)
+                } else if low64 {
+                    self.low64_src(v, inst)
+                } else {
+                    self.reg(v)
+                };
                 n += 1;
             }
         }
         self.emit(MInst::Raw { enc, regs, shifts, n: n as u8, ndef: ndef as u8, tied });
+        Ok(())
+    }
+
+    /// The register of a vector source that is only read in its low 64
+    /// bits: for an 8-byte vector's `splat.f64x2` of an `f64` (how the
+    /// frontend widens it), the `f64`'s own register, whose low half it is.
+    fn low64_src(&mut self, v: Value, inst: Inst) -> Reg {
+        if self.ty(v) == Type::V128
+            && let Some(d) = self.fusable(v, inst)
+            && let InstData::Splat { shape: VecShape::F64x2, arg } = *self.f.inst(d)
+            && self.ty(arg) == Type::F64
+            && !matches!(self.f.value_inst_data(self.f.resolve(arg)), Some(InstData::Fconst { .. } | InstData::Iconst { .. }))
+        {
+            self.fuse(d);
+            return self.reg(arg);
+        }
+        self.reg(v)
+    }
+
+    /// `__forge_a64_ldst_<encoding>`: the load or store of 2..4 vectors in
+    /// consecutive registers with that encoding (8 hex digits, register
+    /// fields zero, see [`crate::inst::ldst_valid`]). A load takes the
+    /// address and returns the vectors; a store takes the vectors, then the
+    /// address. The vectors pass through the fixed registers
+    /// `v28`..`v31`, which the allocator then tends to give the values
+    /// themselves (the moves are copy hints).
+    fn lower_a64_ldst(&mut self, inst: Inst, hex: &str, args: &[Value]) -> R<()> {
+        const FIRST: u8 = 28;
+        let Some(word) = u32::from_str_radix(hex, 16).ok().filter(|&w| hex.len() == 8 && crate::inst::ldst_valid(w)) else {
+            return unsupported(format!("vector load/store `{hex}`"));
+        };
+        let n = usize::from(crate::inst::ldst_regs(word));
+        let f = self.f;
+        let results: SmallVec<[Value; 4]> = f.inst_results(inst).collect();
+        let vectors = |vals: &[Value], me: &Self| vals.len() == n && vals.iter().all(|&v| me.ty(v) == Type::V128);
+        if crate::inst::ldst_is_load(word) {
+            if args.len() != 1 || !self.ty(args[0]).is_int() || !vectors(&results, self) {
+                return unsupported(format!("vector load `{hex}` signature"));
+            }
+            let rn = self.reg(args[0]);
+            self.emit(MInst::VecLdSt { word, rn, first: FIRST });
+            for (k, &r) in results.iter().enumerate() {
+                if self.c.uses[r.index()] == 0 {
+                    continue;
+                }
+                let rd = self.vreg(r);
+                self.emit(MInst::VMov { rd, rn: vr(FIRST + k as u8) });
+            }
+        } else {
+            if args.len() != n + 1 || !results.is_empty() || !self.ty(args[n]).is_int() || !vectors(&args[..n], self) {
+                return unsupported(format!("vector store `{hex}` signature"));
+            }
+            for (k, &a) in args[..n].iter().enumerate() {
+                let rn = self.reg(a);
+                self.emit(MInst::VMov { rd: vr(FIRST + k as u8), rn });
+            }
+            let rn = self.reg(args[n]);
+            self.emit(MInst::VecLdSt { word, rn, first: FIRST });
+        }
         Ok(())
     }
 
@@ -2565,6 +2631,9 @@ impl<'a> Lower<'a> {
         }
         if let Some(spec) = name.strip_prefix("raw_") {
             return self.lower_a64_raw(inst, spec, args);
+        }
+        if let Some(hex) = name.strip_prefix("ldst_") {
+            return self.lower_a64_ldst(inst, hex, args);
         }
         let res = self.f.first_result(inst);
         let crc = match name {
