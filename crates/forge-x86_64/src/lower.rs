@@ -1189,7 +1189,63 @@ impl<'a> Lower<'a> {
             self.stack_addr(r, slot, offset);
             return r;
         }
+        if let Some(wide) = self.low_half_source(v) {
+            self.c.uses[wide.index()] += 1;
+            self.consume(v);
+            return self.reg(wide);
+        }
+        if let Some((d, wide)) = self.sinkable_high_half(v) {
+            // Extracted next to its only user: the vector (live up to here
+            // anyway when its low half is read later) stands for both
+            // halves, where extracting every high half where the IR has it
+            // holds a register for each until its use.
+            self.fuse(d);
+            let rn = self.reg(wide);
+            let rd = self.vreg(v);
+            self.emit(MInst::VHalfHi { rd, rn });
+            return rd;
+        }
         self.vreg(v)
+    }
+
+    /// The `vhalf.hi` defining `v` and its 256-bit vector, when `v` has
+    /// one use, by the instruction of this block being lowered.
+    fn sinkable_high_half(&self, v: Value) -> Option<(Inst, Value)> {
+        let d = self.f.value_inst(v)?;
+        let InstData::VHalf { hi: true, arg } = *self.f.inst(d) else { return None };
+        let arg = self.f.resolve(arg);
+        (self.ty(arg) == Type::V256
+            && !self.is_half(arg)
+            && self.c.uses[v.index()] == 1
+            && self.c.inst_block[d.index()] == self.cur_block
+            && !self.c.fused[d.index()]
+            && self.c.hoist_to[d.index()] == NONE)
+            .then_some((d, arg))
+    }
+
+    /// The 256-bit vector whose low half `v` is, when `v` is a `vhalf.lo`
+    /// of this block not yet lowered. The low half of a `ymm` register is
+    /// its `xmm` register, and a `v128` operand reads no more of its
+    /// register than that (the bits above are undefined in a `v128` value:
+    /// a `vhalf.lo` copies the whole register), so the operand reads the
+    /// vector's register. A copy would hold a second register where the
+    /// vector is still live.
+    fn low_half_source(&self, v: Value) -> Option<Value> {
+        let d = self.f.value_inst(v)?;
+        let InstData::VHalf { hi: false, arg } = *self.f.inst(d) else { return None };
+        let arg = self.f.resolve(arg);
+        (self.ty(arg) == Type::V256
+            && !self.is_half(arg)
+            && self.c.inst_block[d.index()] == self.cur_block
+            && !self.c.fused[d.index()]
+            && self.c.hoist_to[d.index()] == NONE)
+            .then_some(arg)
+    }
+
+    /// Whether `v` is a half of a wider vector: a quarter of a 512-bit
+    /// vector is one extract from it (`fold_quarter`), not two.
+    fn is_half(&self, v: Value) -> bool {
+        matches!(self.f.value_inst_data(v), Some(InstData::VHalf { .. }))
     }
 
     /// Win64 keeps rsp fixed for SEH. Round the address inside an oversized

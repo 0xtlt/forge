@@ -2406,6 +2406,18 @@ impl<'a> Lower<'a> {
                     _ => return unsupported(format!("AVX2 256-bit binary immediate intrinsic {}", spec.name)),
                 };
                 let rd = self.vreg(self.f.first_result(inst));
+                // `vpalignr` of a value with itself by whole dwords rotates
+                // the dwords of each 128-bit lane: `vpshufd` does the same
+                // from one input, in 1 cycle where `vpalignr` takes 2 on
+                // Zen 4 (both take 1 elsewhere).
+                if let Some(sel) = palignr_self_dword_rotation(op, imm)
+                    && self.f.resolve(args[0]) == self.f.resolve(args[1])
+                {
+                    self.consume(args[1]);
+                    let rn = self.reg(args[0]);
+                    self.emit(MInst::VexUnImm256 { op: sse::PSHUFD, rd, rn, imm: sel });
+                    return Ok(true);
+                }
                 // A dword blend with zero keeps the dwords of the other input
                 // under a mask: `vpand`, which has an `EVEX` form (so may take
                 // `ymm16..ymm31`; `vpblendd` has none), and no register holds
@@ -3602,6 +3614,18 @@ fn blend_zero_mask(imm: u8, zero_first: bool) -> [u64; 4] {
     let keep = if zero_first { imm } else { !imm };
     let dword = |i: u32| if keep >> i & 1 != 0 { u64::from(u32::MAX) } else { 0 };
     [0, 1, 2, 3].map(|q| dword(2 * q) | dword(2 * q + 1) << 32)
+}
+
+/// The `pshufd` immediate equal to `palignr x, x, imm` (`op` with both
+/// inputs the same): a rotation of the dwords of each 128-bit lane, when
+/// `imm` moves whole dwords. Dword `j` of the result is dword `j + imm / 4`
+/// (mod 4) of `x`.
+pub(crate) fn palignr_self_dword_rotation(op: SseOp, imm: u8) -> Option<u8> {
+    if op != sse::PALIGNR || imm % 4 != 0 || !(4..16).contains(&imm) {
+        return None;
+    }
+    let k = imm / 4;
+    Some((0..4u8).fold(0, |sel, j| sel | (((j + k) & 3) << (2 * j))))
 }
 
 /// `m` moved `d` bytes up.
@@ -4808,5 +4832,29 @@ block0(s: f64, v: v128):
                 assert!(matches!(err, CodegenError::Unsupported(_)), "`{sym}` must fail without +avx, got {err:?}");
             }
         }
+    }
+
+    /// `palignr x, x, imm` and the `pshufd` that replaces it pick the same
+    /// bytes of each 128-bit lane, for every immediate the rewrite takes;
+    /// it takes exactly the whole-dword rotations.
+    #[test]
+    fn palignr_of_a_value_with_itself_by_dwords_is_its_pshufd() {
+        let x: [u8; 16] = std::array::from_fn(|i| i as u8 + 1);
+        let palignr = |imm: u8| -> [u8; 16] {
+            // (hi:lo) = (x:x) shifted right by `imm` bytes; zeros past 32.
+            std::array::from_fn(|i| {
+                let k = i + usize::from(imm);
+                if k < 32 { x[k % 16] } else { 0 }
+            })
+        };
+        let pshufd = |sel: u8| -> [u8; 16] { std::array::from_fn(|i| x[usize::from((sel >> (2 * (i / 4))) & 3) * 4 + i % 4]) };
+        for imm in 0..=255u8 {
+            match palignr_self_dword_rotation(sse::PALIGNR, imm) {
+                Some(sel) => assert_eq!(pshufd(sel), palignr(imm), "imm {imm}"),
+                None => assert!(imm % 4 != 0 || !(4..16).contains(&imm), "imm {imm} is a dword rotation"),
+            }
+        }
+        assert_eq!([4, 8, 12].map(|k| palignr_self_dword_rotation(sse::PALIGNR, k)), [Some(0x39), Some(0x4E), Some(0x93)]);
+        assert_eq!(palignr_self_dword_rotation(sse::PSHUFB, 4), None);
     }
 }
