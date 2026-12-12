@@ -857,6 +857,7 @@ fn fresh_profile_target(
     tc: &Toolchain,
     elsewhere: bool,
     has_temp_target: bool,
+    known_targets: Option<&[String]>,
 ) -> bool {
     if parsed.no_store {
         return false;
@@ -904,8 +905,14 @@ fn fresh_profile_target(
     let Some(prof) = profile_dir_name(&parsed.profile) else {
         return false;
     };
-    let Ok(targets) = effective_targets(parsed, tc) else {
-        return false;
+    // The targets the backend was chosen for, when it was: the same
+    // answer, without asking Cargo again where only it can tell.
+    let targets = match known_targets {
+        Some(targets) => Cow::Borrowed(targets),
+        None => match effective_targets(parsed, tc) {
+            Ok(targets) => Cow::Owned(targets),
+            Err(_) => return false,
+        },
     };
     let Some(dirs) = all_profile_dirs(&target_dir, prof, &targets, tc.host()) else {
         return false;
@@ -1104,6 +1111,12 @@ pub(crate) fn same_program(a: &Path, b: &Path) -> bool {
         return true;
     }
     let (Ok(ma), Ok(mb)) = (std::fs::metadata(a), std::fs::metadata(b)) else { return false };
+    // Hard links (how rustup installs its proxies) are one file: no need
+    // to read twice the ~20 MB of `rustup` in every build to know it.
+    #[cfg(unix)]
+    if (ma.dev(), ma.ino()) == (mb.dev(), mb.ino()) {
+        return true;
+    }
     ma.len() == mb.len() && std::fs::read(a).ok().is_some_and(|da| std::fs::read(b).ok().is_some_and(|db| da == db))
 }
 
@@ -3589,9 +3602,52 @@ fn private_session() -> Option<(crate::private_tmp::PrivateDir, PathBuf)> {
     Some((dir, log))
 }
 
+/// `build.<key>` (`build-dir`, `target-dir`) as the plain configuration
+/// files in `dirs` (nearest first) set it: the string, and the directory of
+/// the file that sets it. A file's own value wins over the files it
+/// includes and over farther files, as in Cargo. `Err` when only Cargo can
+/// tell: an `include`, a file that cannot be read or parsed, a value that
+/// is not a string.
+fn read_config_string(dirs: impl IntoIterator<Item = PathBuf>, key: &str) -> Result<Option<(String, PathBuf)>, ()> {
+    for dir in dirs {
+        let path = config_file(&dir);
+        let text = match fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(_) => return Err(()),
+        };
+        let Ok(doc) = toml_edit::Document::parse(text) else { return Err(()) };
+        if let Some(value) = doc.get("build").and_then(|b| b.get(key)) {
+            return value.as_str().map(|v| Some((v.to_owned(), dir))).ok_or(());
+        }
+        if doc.contains_key("include") {
+            return Err(());
+        }
+    }
+    Ok(None)
+}
+
+/// A directory a configuration file in `config_dir` (a `.cargo` directory
+/// or `CARGO_HOME`) names: relative to the directory above, as Cargo reads
+/// it, with `{workspace-root}` expanded. `Err` for the templates only Cargo
+/// expands.
+fn config_relative_dir(value: &str, config_dir: &Path, workspace_root: impl FnOnce() -> Option<PathBuf>) -> Result<PathBuf, ()> {
+    let mut value = Cow::Borrowed(value);
+    if value.contains("{workspace-root}") {
+        let root = workspace_root().ok_or(())?;
+        value = Cow::Owned(value.replace("{workspace-root}", &root.to_string_lossy()));
+    }
+    if value.contains('{') {
+        return Err(());
+    }
+    Ok(config_dir.parent().unwrap_or(config_dir).join(value.as_ref()))
+}
+
 /// Resolves Cargo's build directory (where `.fingerprint/` or `build/<pkg>/<hash>/`
-/// lives) for this invocation. Uses fast local checks first and only queries
-/// Cargo config when config files or `--config` overrides mention `build-dir` or
+/// lives) for this invocation. Uses fast local checks first: plain
+/// configuration files are read here, and Cargo is only queried for
+/// `--config` overrides, `include`s and values it alone can resolve, when
+/// they mention `build-dir` or
 /// `target-dir`.
 fn resolve_build_dir(parsed: &CargoArgs, cwd: &Path, project_dir: &Path, tc: &Toolchain) -> PathBuf {
     let var = |name: &str| std::env::var_os(name).filter(|v| !v.is_empty()).map(PathBuf::from);
@@ -3613,6 +3669,16 @@ fn resolve_build_dir(parsed: &CargoArgs, cwd: &Path, project_dir: &Path, tc: &To
     };
     let query_dir = |key: &str| -> Option<PathBuf> {
         let place = ConfigPlace::of(parsed).ok()?;
+        // A plain file is read here: `cargo config get` costs a Cargo
+        // start-up (~20 ms) in every build.
+        if parsed.config_args.overrides.is_empty()
+            && let Ok(found) = read_config_string(place.dirs(), key.strip_prefix("build.").unwrap_or(key))
+        {
+            let (value, config_dir) = found.filter(|(value, _)| !value.is_empty())?;
+            if let Ok(dir) = config_relative_dir(&value, &config_dir, || workspace_root(project_dir)) {
+                return Some(dir);
+            }
+        }
         match query_config(tc, &parsed.config_args, &place, key) {
             Ok(Some(Json::Str(s))) if !s.is_empty() => Some(expand_dir(PathBuf::from(s))),
             _ => None,
@@ -4061,6 +4127,21 @@ struct DiscoverState {
     units: Vec<DiscoveredUnit>,
 }
 
+/// All of the small file `f` (a dependency file: a few hundred bytes),
+/// read until its end. `read_to_end` first asks for the file's size and
+/// position, two more system calls for every unit a scan reads.
+fn read_small_file(f: &mut fs::File, out: &mut Vec<u8>) -> io::Result<()> {
+    let mut chunk = [0u8; 4096];
+    loop {
+        match f.read(&mut chunk) {
+            Ok(0) => return Ok(()),
+            Ok(n) => out.extend_from_slice(&chunk[..n]),
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+}
+
 fn discover_units_in_fp_dir(
     fp_dir: &Path,
     out_dir: Option<PathBuf>,
@@ -4070,22 +4151,33 @@ fn discover_units_in_fp_dir(
     state: &mut DiscoverState,
 ) {
     let Ok(entries) = fs::read_dir(fp_dir) else { return };
-    for entry in entries.flatten() {
-        let name = entry.file_name();
+    // The directory's listing says which files are there, and what they
+    // are: no `stat` per hash file. (A link is followed, as `is_file` does.)
+    let listed: Vec<(OsString, Option<fs::FileType>)> = entries.flatten().map(|e| (e.file_name(), e.file_type().ok())).collect();
+    let is_file = |name: &str| {
+        listed.iter().any(|(n, kind)| {
+            n == name
+                && match kind {
+                    Some(kind) if !kind.is_symlink() => kind.is_file(),
+                    _ => fp_dir.join(name).is_file(),
+                }
+        })
+    };
+    for (name, _) in &listed {
         let Some(name) = name.to_str() else { continue };
         let Some(fp_stem) = name.strip_suffix(".json") else { continue };
         if fp_stem.starts_with("run-build-script-") || fp_stem.starts_with("doc-") {
             continue;
         }
-        let hash_file = fp_dir.join(fp_stem);
-        if !hash_file.is_file() {
+        if !is_file(fp_stem) {
             continue;
         }
+        let hash_file = fp_dir.join(fp_stem);
         let dep_name = OsString::from(format!("dep-{fp_stem}"));
         let dep_file = fp_dir.join(&dep_name);
         let Ok(mut f) = fs::File::open(&dep_file) else { continue };
         let mut dep_bytes = Vec::new();
-        if f.read_to_end(&mut dep_bytes).is_err() {
+        if read_small_file(&mut f, &mut dep_bytes).is_err() {
             continue;
         }
         let dep_stamp = f
@@ -4103,7 +4195,7 @@ fn discover_units_in_fp_dir(
             fp_stem: fp_stem.to_owned(),
             hash_file,
             dep_file,
-            json_file: entry.path(),
+            json_file: fp_dir.join(name),
             has_forge_dep,
             layout,
             dir_idx,
@@ -4119,49 +4211,54 @@ fn try_fp_scan_cache(profile_dir: &Path, scan_started: SystemTime) -> bool {
     let Ok(raw) = fs::read(&cache_path) else { return false };
     let Some(mut cache) = FpScanCache::decode(&raw) else { return false };
 
-    let mut path_buf = PathBuf::with_capacity(profile_dir.as_os_str().len() + 96);
-    let mut changed_fp_dirs: HashSet<usize> = HashSet::new();
-
-    for (idx, dir) in cache.dirs.iter().enumerate() {
-        path_buf.clear();
-        path_buf.push(profile_dir);
-        path_buf.push(&dir.rel_path);
-        match dir.stamp {
-            None => match fs::metadata(&path_buf) {
-                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-                _ => return false,
-            },
-            Some(expected) => {
-                let matched = fs::metadata(&path_buf).ok().is_some_and(|md| {
-                    store::settled(&md, scan_started) && FileStamp::from_metadata(&md) == Some(expected)
-                });
-                if !matched {
-                    match dir.kind {
-                        WatchedDirKind::Root | WatchedDirKind::Pkg | WatchedDirKind::OtherHashDir => return false,
-                        WatchedDirKind::FpFineGrained | WatchedDirKind::FpClassic => {
-                            changed_fp_dirs.insert(idx);
+    // One `stat` per watched directory and dependency file, on several
+    // threads: a large workspace has a thousand of them, and the system
+    // calls are the whole cost of a build with nothing to do.
+    let watched = cache.dirs.len();
+    let parts = par_ranges(watched + cache.units.len(), |range| -> Option<Vec<usize>> {
+        let mut path_buf = PathBuf::with_capacity(profile_dir.as_os_str().len() + 96);
+        let mut changed = Vec::new();
+        for i in range {
+            path_buf.clear();
+            path_buf.push(profile_dir);
+            if let Some(dir) = cache.dirs.get(i) {
+                path_buf.push(&dir.rel_path);
+                match dir.stamp {
+                    None => match fs::metadata(&path_buf) {
+                        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                        _ => return None,
+                    },
+                    Some(expected) => {
+                        let matched = fs::metadata(&path_buf).ok().is_some_and(|md| {
+                            store::settled(&md, scan_started) && FileStamp::from_metadata(&md) == Some(expected)
+                        });
+                        if !matched {
+                            match dir.kind {
+                                WatchedDirKind::Root | WatchedDirKind::Pkg | WatchedDirKind::OtherHashDir => return None,
+                                WatchedDirKind::FpFineGrained | WatchedDirKind::FpClassic => changed.push(i),
+                            }
                         }
                     }
                 }
+            } else {
+                let unit = &cache.units[i - watched];
+                let dir_idx = unit.dir_idx as usize;
+                path_buf.push(&cache.dirs[dir_idx].rel_path);
+                path_buf.push(&unit.dep_name);
+                let matched = fs::metadata(&path_buf).ok().is_some_and(|md| {
+                    store::settled(&md, scan_started) && FileStamp::from_metadata(&md) == Some(unit.stamp)
+                });
+                if !matched {
+                    changed.push(dir_idx);
+                }
             }
         }
-    }
-
-    for unit in &cache.units {
-        let dir_idx = unit.dir_idx as usize;
-        if changed_fp_dirs.contains(&dir_idx) {
-            continue;
-        }
-        path_buf.clear();
-        path_buf.push(profile_dir);
-        path_buf.push(&cache.dirs[dir_idx].rel_path);
-        path_buf.push(&unit.dep_name);
-        let matched = fs::metadata(&path_buf).ok().is_some_and(|md| {
-            store::settled(&md, scan_started) && FileStamp::from_metadata(&md) == Some(unit.stamp)
-        });
-        if !matched {
-            changed_fp_dirs.insert(dir_idx);
-        }
+        Some(changed)
+    });
+    let mut changed_fp_dirs: HashSet<usize> = HashSet::new();
+    for part in parts {
+        let Some(changed) = part else { return false };
+        changed_fp_dirs.extend(changed);
     }
 
     if changed_fp_dirs.is_empty() {
@@ -4294,6 +4391,189 @@ fn classify_unit(u: &DiscoveredUnit, classic_depfiles: &HashMap<(bool, String), 
     }
 }
 
+/// At most this many threads scan a profile directory's fingerprints, and
+/// only with at least `FP_SCAN_PER_THREAD` entries each: the work is
+/// `stat`, `readdir` and small reads, system calls that run side by side
+/// on the file systems target directories live on, so a workspace of
+/// several hundred units is checked in a fraction of the time.
+const FP_SCAN_THREADS: usize = 8;
+const FP_SCAN_PER_THREAD: usize = 32;
+
+/// `f` over the indices `0..len`, split into contiguous ranges that run on
+/// scoped threads; the results come back in the order of the ranges. A
+/// small `len`, and a range whose thread cannot be started, run on this
+/// thread. A panic in `f` is this thread's.
+fn par_ranges<R: Send>(len: usize, f: impl Fn(std::ops::Range<usize>) -> R + Sync) -> Vec<R> {
+    let threads = std::thread::available_parallelism()
+        .map_or(1, |n| n.get())
+        .min(FP_SCAN_THREADS)
+        .min(len / FP_SCAN_PER_THREAD)
+        .max(1);
+    if threads == 1 {
+        return vec![f(0..len)];
+    }
+    let chunk = len.div_ceil(threads);
+    let f = &f;
+    std::thread::scope(|s| {
+        let started: Vec<_> = (0..len)
+            .step_by(chunk)
+            .map(|start| {
+                let range = start..(start + chunk).min(len);
+                let thread = std::thread::Builder::new().spawn_scoped(s, {
+                    let range = range.clone();
+                    move || f(range)
+                });
+                (range, thread.ok())
+            })
+            .collect();
+        started
+            .into_iter()
+            .map(|(range, thread)| match thread {
+                Some(thread) => thread.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic)),
+                None => f(range),
+            })
+            .collect()
+    })
+}
+
+/// What a scan of (part of) a profile directory found: the directories to
+/// watch, and the units in them (their `dir_idx` index `dirs`).
+struct ScanPart {
+    dirs: Vec<WatchedDir>,
+    found: DiscoverState,
+}
+
+impl ScanPart {
+    fn new(scan_started: SystemTime) -> ScanPart {
+        ScanPart { dirs: Vec::new(), found: DiscoverState { scan_started, all_settled: cfg!(unix), units: Vec::new() } }
+    }
+
+    /// Watches the directory `rel_path` (`md`: its metadata, `None` when it
+    /// does not exist), and returns its index.
+    fn record(&mut self, kind: WatchedDirKind, rel_path: OsString, md: Option<&fs::Metadata>) -> u32 {
+        let stamp = match md {
+            Some(m) => {
+                if !store::settled(m, self.found.scan_started) {
+                    self.found.all_settled = false;
+                }
+                let st = FileStamp::from_metadata(m);
+                if st.is_none() {
+                    self.found.all_settled = false;
+                }
+                st
+            }
+            None => None,
+        };
+        let idx = self.dirs.len() as u32;
+        self.dirs.push(WatchedDir { kind, rel_path, stamp });
+        idx
+    }
+
+    /// Adds what another part found after what this one did.
+    fn append(&mut self, part: ScanPart) {
+        let offset = self.dirs.len() as u32;
+        self.dirs.extend(part.dirs);
+        self.found.units.extend(part.found.units.into_iter().map(|mut u| {
+            u.dir_idx += offset;
+            u
+        }));
+        self.found.all_settled &= part.found.all_settled;
+    }
+}
+
+/// The entries of `dir` (path, name); none when it cannot be read.
+fn dir_entries(dir: &Path) -> Vec<(PathBuf, OsString)> {
+    fs::read_dir(dir).map(|rd| rd.flatten().map(|e| (e.path(), e.file_name())).collect()).unwrap_or_default()
+}
+
+/// Cargo 1.100+ fine-grained layout, `<profile>/build/<pkg>/<hash>/{fingerprint,out}`:
+/// the packages `pkgs` of `build/`.
+fn scan_fine_grained_pkgs(pkgs: &[(PathBuf, OsString)], scan_started: SystemTime) -> ScanPart {
+    let mut part = ScanPart::new(scan_started);
+    for (pkg_path, pkg_name) in pkgs {
+        let Ok(pkg_md) = fs::metadata(pkg_path) else { continue };
+        if !pkg_md.is_dir() {
+            continue;
+        }
+        let mut pkg_rel = PathBuf::from("build");
+        pkg_rel.push(pkg_name);
+        part.record(WatchedDirKind::Pkg, pkg_rel.clone().into_os_string(), Some(&pkg_md));
+        let Ok(hashes) = fs::read_dir(pkg_path) else { continue };
+        for hash_entry in hashes.flatten() {
+            let hash_name = hash_entry.file_name();
+            let Some(unit_hash) = hash_name.to_str() else { continue };
+            let hash_path = hash_entry.path();
+            let fp_dir = hash_path.join("fingerprint");
+            match fs::metadata(&fp_dir) {
+                Ok(fp_md) if fp_md.is_dir() => {
+                    let fp_rel = pkg_rel.join(&hash_name).join("fingerprint");
+                    let dir_idx = part.record(WatchedDirKind::FpFineGrained, fp_rel.into_os_string(), Some(&fp_md));
+                    discover_units_in_fp_dir(&fp_dir, Some(hash_path.join("out")), unit_hash, UnitLayout::FineGrained, dir_idx, &mut part.found);
+                }
+                _ => {
+                    if let Ok(hash_md) = fs::metadata(&hash_path)
+                        && hash_md.is_dir()
+                    {
+                        part.record(WatchedDirKind::OtherHashDir, pkg_rel.join(&hash_name).into_os_string(), Some(&hash_md));
+                    }
+                }
+            }
+        }
+    }
+    part
+}
+
+/// Classic Cargo layout, `<profile>/.fingerprint/<pkg>-<hash>/` + `deps/`:
+/// the entries `entries` of `.fingerprint/`.
+fn scan_classic_fp_dirs(entries: &[(PathBuf, OsString)], scan_started: SystemTime) -> ScanPart {
+    let mut part = ScanPart::new(scan_started);
+    for (dir_path, name) in entries {
+        let Ok(dir_md) = fs::metadata(dir_path) else { continue };
+        if !dir_md.is_dir() {
+            continue;
+        }
+        let Some(name_str) = name.to_str() else { continue };
+        let Some((_, unit_hash)) = name_str.rsplit_once('-') else { continue };
+        if !is_hex16(unit_hash) {
+            continue;
+        }
+        let fp_rel = Path::new(".fingerprint").join(name);
+        let dir_idx = part.record(WatchedDirKind::FpClassic, fp_rel.into_os_string(), Some(&dir_md));
+        discover_units_in_fp_dir(dir_path, None, unit_hash, UnitLayout::Classic, dir_idx, &mut part.found);
+    }
+    part
+}
+
+/// Every unit of `profile_dir` in both layouts, and the directories that
+/// tell when that changes.
+fn discover_profile_units(profile_dir: &Path, scan_started: SystemTime) -> ScanPart {
+    let mut scan = ScanPart::new(scan_started);
+    for (root, classic) in [("build", false), (".fingerprint", true)] {
+        let root_dir = profile_dir.join(root);
+        match fs::metadata(&root_dir) {
+            Ok(md) if md.is_dir() => {
+                scan.record(WatchedDirKind::Root, OsString::from(root), Some(&md));
+                let entries = dir_entries(&root_dir);
+                let parts = par_ranges(entries.len(), |range| {
+                    if classic {
+                        scan_classic_fp_dirs(&entries[range], scan_started)
+                    } else {
+                        scan_fine_grained_pkgs(&entries[range], scan_started)
+                    }
+                });
+                for part in parts {
+                    scan.append(part);
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                scan.record(WatchedDirKind::Root, OsString::from(root), None);
+            }
+            _ => scan.found.all_settled = false,
+        }
+    }
+    scan
+}
+
 /// Invalidates Cargo fingerprints for target codegen units in `profile_dir`
 /// that were built by plain `cargo` (LLVM, lacking any of `forge`'s
 /// configuration ids in their recorded dep-info: see `wrapper::ConfigScope`),
@@ -4322,163 +4602,7 @@ fn scan_plain_cargo_units(profile_dir: &Path, invalidate: bool) -> ScanOutcome {
         return ScanOutcome::CacheHit;
     }
 
-    let mut discover = DiscoverState { scan_started, all_settled: cfg!(unix), units: Vec::new() };
-    let mut watched_dirs = Vec::new();
-
-    let record_dir = |watched_dirs: &mut Vec<WatchedDir>,
-                      all_settled: &mut bool,
-                      kind: WatchedDirKind,
-                      rel_path: OsString,
-                      md: Option<&fs::Metadata>|
-     -> u32 {
-        let stamp = match md {
-            Some(m) => {
-                if !store::settled(m, scan_started) {
-                    *all_settled = false;
-                }
-                let st = FileStamp::from_metadata(m);
-                if st.is_none() {
-                    *all_settled = false;
-                }
-                st
-            }
-            None => None,
-        };
-        let idx = watched_dirs.len() as u32;
-        watched_dirs.push(WatchedDir { kind, rel_path, stamp });
-        idx
-    };
-
-    // Cargo 1.100+ fine-grained layout: `<profile>/build/<pkg>/<hash>/{fingerprint,out}`.
-    let build_dir = profile_dir.join("build");
-    match fs::metadata(&build_dir) {
-        Ok(md) if md.is_dir() => {
-            record_dir(&mut watched_dirs, &mut discover.all_settled, WatchedDirKind::Root, OsString::from("build"), Some(&md));
-            if let Ok(pkgs) = fs::read_dir(&build_dir) {
-                for pkg in pkgs.flatten() {
-                    let pkg_path = pkg.path();
-                    let Ok(pkg_md) = fs::metadata(&pkg_path) else { continue };
-                    if !pkg_md.is_dir() {
-                        continue;
-                    }
-                    let mut pkg_rel = PathBuf::from("build");
-                    pkg_rel.push(pkg.file_name());
-                    record_dir(
-                        &mut watched_dirs,
-                        &mut discover.all_settled,
-                        WatchedDirKind::Pkg,
-                        pkg_rel.clone().into_os_string(),
-                        Some(&pkg_md),
-                    );
-                    let Ok(hashes) = fs::read_dir(&pkg_path) else { continue };
-                    for hash_entry in hashes.flatten() {
-                        let hash_name = hash_entry.file_name();
-                        let Some(unit_hash) = hash_name.to_str() else { continue };
-                        let hash_path = hash_entry.path();
-                        let fp_dir = hash_path.join("fingerprint");
-                        match fs::metadata(&fp_dir) {
-                            Ok(fp_md) if fp_md.is_dir() => {
-                                let fp_rel = pkg_rel.join(&hash_name).join("fingerprint");
-                                let dir_idx = record_dir(
-                                    &mut watched_dirs,
-                                    &mut discover.all_settled,
-                                    WatchedDirKind::FpFineGrained,
-                                    fp_rel.into_os_string(),
-                                    Some(&fp_md),
-                                );
-                                discover_units_in_fp_dir(
-                                    &fp_dir,
-                                    Some(hash_path.join("out")),
-                                    unit_hash,
-                                    UnitLayout::FineGrained,
-                                    dir_idx,
-                                    &mut discover,
-                                );
-                            }
-                            _ => {
-                                if let Ok(hash_md) = fs::metadata(&hash_path)
-                                    && hash_md.is_dir()
-                                {
-                                    let hash_rel = pkg_rel.join(&hash_name);
-                                    record_dir(
-                                        &mut watched_dirs,
-                                        &mut discover.all_settled,
-                                        WatchedDirKind::OtherHashDir,
-                                        hash_rel.into_os_string(),
-                                        Some(&hash_md),
-                                    );
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            record_dir(&mut watched_dirs, &mut discover.all_settled, WatchedDirKind::Root, OsString::from("build"), None);
-        }
-        _ => {
-            discover.all_settled = false;
-        }
-    }
-
-    // Classic Cargo layout: `<profile>/.fingerprint/<pkg>-<hash>/` + `deps/`.
-    let fp_root = profile_dir.join(".fingerprint");
-    match fs::metadata(&fp_root) {
-        Ok(md) if md.is_dir() => {
-            record_dir(
-                &mut watched_dirs,
-                &mut discover.all_settled,
-                WatchedDirKind::Root,
-                OsString::from(".fingerprint"),
-                Some(&md),
-            );
-            if let Ok(entries) = fs::read_dir(&fp_root) {
-                for entry in entries.flatten() {
-                    let dir_path = entry.path();
-                    let Ok(dir_md) = fs::metadata(&dir_path) else { continue };
-                    if !dir_md.is_dir() {
-                        continue;
-                    }
-                    let name = entry.file_name();
-                    let Some(name_str) = name.to_str() else { continue };
-                    let Some((_, unit_hash)) = name_str.rsplit_once('-') else { continue };
-                    if !is_hex16(unit_hash) {
-                        continue;
-                    }
-                    let fp_rel = Path::new(".fingerprint").join(&name);
-                    let dir_idx = record_dir(
-                        &mut watched_dirs,
-                        &mut discover.all_settled,
-                        WatchedDirKind::FpClassic,
-                        fp_rel.into_os_string(),
-                        Some(&dir_md),
-                    );
-                    discover_units_in_fp_dir(
-                        &dir_path,
-                        None,
-                        unit_hash,
-                        UnitLayout::Classic,
-                        dir_idx,
-                        &mut discover,
-                    );
-                }
-            }
-        }
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            record_dir(
-                &mut watched_dirs,
-                &mut discover.all_settled,
-                WatchedDirKind::Root,
-                OsString::from(".fingerprint"),
-                None,
-            );
-        }
-        _ => {
-            discover.all_settled = false;
-        }
-    }
-    let DiscoverState { mut all_settled, units, .. } = discover;
+    let ScanPart { dirs: watched_dirs, found: DiscoverState { mut all_settled, units, .. } } = discover_profile_units(profile_dir, scan_started);
 
     let finish_clean = |watched_dirs: Vec<WatchedDir>,
                         units: &[DiscoveredUnit],
@@ -4709,7 +4833,7 @@ fn invalidate_plain_cargo_fingerprints(
     project_dir: &Path,
     tc: &Toolchain,
     targets: &[String],
-) -> Vec<PathBuf> {
+) -> Vec<(PathBuf, ScanOutcome)> {
     // Cargo refuses the profile name: it builds nothing to invalidate.
     let Some(prof) = profile_dir_name(&parsed.profile) else {
         return Vec::new();
@@ -4717,8 +4841,9 @@ fn invalidate_plain_cargo_fingerprints(
     let build_dir = resolve_build_dir(parsed, cwd, project_dir, tc);
     let mut refresh = Vec::new();
     let mut run_one = |dir: PathBuf| {
-        if invalidate_plain_cargo_units(&dir) != ScanOutcome::CacheHit {
-            refresh.push(dir);
+        let outcome = invalidate_plain_cargo_units(&dir);
+        if outcome != ScanOutcome::CacheHit {
+            refresh.push((dir, outcome));
         }
     };
     if targets.is_empty() {
@@ -4892,8 +5017,10 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, install_bins: bool) -> CargoRun
     let mut host_state = None;
     let mut broken = false;
     let mut refresh_after_build = Vec::new();
+    let mut backend_targets = None;
     match choose_backend(parsed, kind, &tc) {
         Ok((plugin, targets)) => {
+            backend_targets = Some(targets.clone());
             // A check takes this path for its host code only: what is said
             // or done about target code is for the commands that have some.
             let generates_code = kind != Kind::Check;
@@ -5136,7 +5263,7 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, install_bins: bool) -> CargoRun
         .env_remove("__FORGE_ALLOW_UNSTABLE_REMAP");
     if cfg!(unix)
         && crate::store::link_mode() == crate::store::LinkMode::Hardlink
-        && fresh_profile_target(parsed, &cwd, &project_dir, &tc, elsewhere, temp_target.is_some())
+        && fresh_profile_target(parsed, &cwd, &project_dir, &tc, elsewhere, temp_target.is_some(), backend_targets.as_deref())
     {
         cmd.env("__FORGE_FRESH_PROFILE", "1");
     }
@@ -5368,7 +5495,13 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, install_bins: bool) -> CargoRun
         }
     }
     if status.as_ref().is_ok_and(|s| s.success()) {
-        for profile_dir in refresh_after_build {
+        for (profile_dir, outcome) in refresh_after_build {
+            // No unit went through the wrapper: the scan before the build
+            // wrote what it would write again. (Skipping it is only ever
+            // slower: the next build checks every stamp it recorded.)
+            if outcome == ScanOutcome::CleanWritten && session.is_some() && log.is_empty() {
+                continue;
+            }
             refresh_plain_cargo_scan_cache(&profile_dir);
         }
     }
@@ -8135,6 +8268,217 @@ mod tests {
         assert!(plain_pm.exists() && !plain_bin.exists());
         for unit in &units {
             assert!(unit.exists(), "{}", unit.display());
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// The units of a profile large enough for the scan to run on several
+    /// threads, in both layouts: what the scan keeps and invalidates, and
+    /// when its cache answers, are those of a small one.
+    #[test]
+    fn a_large_profile_is_scanned_on_threads_with_the_same_answers() {
+        #[derive(Clone, Copy, PartialEq, Debug)]
+        enum Unit {
+            Forge,
+            Check,
+            Plain,
+        }
+        let dir = store::test_dir("invalidate-fingerprints-large");
+        let count = FP_SCAN_PER_THREAD * FP_SCAN_THREADS + 9;
+        let kind = |i: usize| [Unit::Forge, Unit::Check, Unit::Plain][i % 3];
+        let dep_of = |unit: Unit| -> &'static [u8] {
+            if unit == Unit::Forge { b"lib.rs\0__FORGE_CONFIG_ID\0deadbeef" } else { b"lib.rs" }
+        };
+        let json_of = |unit: Unit| if unit == Unit::Check { r#"{"profile":200,"deps":[]}"# } else { r#"{"profile":300,"deps":[]}"# };
+        // One unit: its hash file and its dep file.
+        let add = |profile: &Path, classic: bool, i: usize, hash: &str, unit: Unit| -> (PathBuf, PathBuf) {
+            let (pkg, stem) = (format!("p{i}"), format!("lib-p{i}"));
+            let fp = if classic {
+                profile.join(".fingerprint").join(format!("{pkg}-{hash}"))
+            } else {
+                profile.join("build").join(&pkg).join(hash).join("fingerprint")
+            };
+            fs::create_dir_all(&fp).unwrap();
+            fs::write(fp.join(&stem), "0100000000000000").unwrap();
+            fs::write(fp.join(format!("{stem}.json")), json_of(unit)).unwrap();
+            fs::write(fp.join(format!("dep-{stem}")), dep_of(unit)).unwrap();
+            let mut outputs = vec![format!("libp{i}-{hash}.rmeta")];
+            if unit != Unit::Check {
+                outputs.push(format!("libp{i}-{hash}.rlib"));
+            }
+            if classic {
+                let deps = profile.join("deps");
+                fs::create_dir_all(&deps).unwrap();
+                let mut d = String::new();
+                for name in &outputs {
+                    d.push_str(&format!("{}: src/lib.rs\n\n", deps.join(name).display()));
+                }
+                fs::write(deps.join(format!("{pkg}-{hash}.d")), d).unwrap();
+            } else {
+                let out = fp.parent().unwrap().join("out");
+                fs::create_dir_all(&out).unwrap();
+                for name in &outputs {
+                    fs::write(out.join(name), b"lib").unwrap();
+                }
+            }
+            (fp.join(&stem), fp.join(format!("dep-{stem}")))
+        };
+        let kept = |units: &[(PathBuf, PathBuf, Unit)]| {
+            for (i, (hash, dep, unit)) in units.iter().enumerate() {
+                let plain = *unit == Unit::Plain;
+                assert_eq!(!hash.exists() && !dep.exists(), plain, "unit {i}: {unit:?}");
+            }
+        };
+        for classic in [false, true] {
+            let profile = dir.join(if classic { "cl/debug" } else { "fg/debug" });
+            let mut units: Vec<_> = (0..count)
+                .map(|i| {
+                    let (hash, dep) = add(&profile, classic, i, &format!("{:016x}", 0x1000 + i), kind(i));
+                    (hash, dep, kind(i))
+                })
+                .collect();
+            assert!(par_ranges(count, |r| r).len() > 1 || std::thread::available_parallelism().map_or(1, |n| n.get()) == 1);
+            assert_eq!(invalidate_plain_cargo_units(&profile), ScanOutcome::NeedsPostBuildRefresh);
+            kept(&units);
+
+            #[cfg(unix)]
+            {
+                std::thread::sleep(Duration::from_millis(25));
+                assert_eq!(invalidate_plain_cargo_units(&profile), ScanOutcome::CleanWritten);
+                assert_eq!(invalidate_plain_cargo_units(&profile), ScanOutcome::CacheHit);
+
+                // Forge compiles a unit at the end of the list again: the
+                // cache answers, past the first thread's range.
+                let last_forge = (0..count).rev().find(|&i| kind(i) == Unit::Forge).unwrap();
+                fs::write(&units[last_forge].1, b"lib.rs\0__FORGE_CONFIG_ID\0cafebabe").unwrap();
+                std::thread::sleep(Duration::from_millis(25));
+                assert_eq!(invalidate_plain_cargo_units(&profile), ScanOutcome::CacheHit);
+                kept(&units);
+
+                // Plain cargo compiles it, writing its files in place (no
+                // directory changes): the scan sees it and invalidates it.
+                fs::write(&units[last_forge].1, b"lib.rs").unwrap();
+                units[last_forge].2 = Unit::Plain;
+                std::thread::sleep(Duration::from_millis(25));
+                assert_eq!(invalidate_plain_cargo_units(&profile), ScanOutcome::NeedsPostBuildRefresh);
+                kept(&units);
+                std::thread::sleep(Duration::from_millis(25));
+                assert_eq!(invalidate_plain_cargo_units(&profile), ScanOutcome::CleanWritten);
+
+                // A new unit of a package plain cargo compiled (a new hash
+                // directory), and a new package: the scan starts over and
+                // finds both, and leaves the rest as it was.
+                let (hash, dep) = add(&profile, classic, 1, "ffffffffffff0001", Unit::Plain);
+                units.push((hash, dep, Unit::Plain));
+                let (hash, dep) = add(&profile, classic, count, "ffffffffffff0002", Unit::Plain);
+                units.push((hash, dep, Unit::Plain));
+                std::thread::sleep(Duration::from_millis(25));
+                assert_eq!(invalidate_plain_cargo_units(&profile), ScanOutcome::NeedsPostBuildRefresh);
+                kept(&units);
+                std::thread::sleep(Duration::from_millis(25));
+                assert_eq!(invalidate_plain_cargo_units(&profile), ScanOutcome::CleanWritten);
+                assert_eq!(invalidate_plain_cargo_units(&profile), ScanOutcome::CacheHit);
+            }
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn par_ranges_runs_every_index_once_in_order() {
+        for len in [0, 1, FP_SCAN_PER_THREAD * 2 - 1, FP_SCAN_PER_THREAD * 2, FP_SCAN_PER_THREAD * FP_SCAN_THREADS * 3 + 7] {
+            let parts = par_ranges(len, |range| range.collect::<Vec<_>>());
+            assert!((1..=FP_SCAN_THREADS).contains(&parts.len()), "{len}");
+            if len < FP_SCAN_PER_THREAD * 2 {
+                assert_eq!(parts.len(), 1, "{len}");
+            }
+            assert_eq!(parts.concat(), (0..len).collect::<Vec<_>>(), "{len}");
+        }
+        let len = FP_SCAN_PER_THREAD * 4;
+        let panicked = std::panic::catch_unwind(|| {
+            par_ranges(len, |range| assert!(!range.contains(&(len - 1)), "the last range panics"))
+        });
+        assert!(panicked.is_err());
+    }
+
+    #[test]
+    fn same_program_knows_hard_links_and_copies() {
+        let dir = store::test_dir("same-program");
+        let file = |name: &str, content: &[u8]| {
+            let path = dir.join(name);
+            fs::write(&path, content).unwrap();
+            path
+        };
+        let program = file("program", b"program-one");
+        let copy = file("copy", b"program-one");
+        let same_len = file("same-len", b"program-two");
+        let longer = file("longer", b"program-three");
+        let link = dir.join("link");
+        fs::hard_link(&program, &link).unwrap();
+        assert!(same_program(&program, &program));
+        assert!(same_program(&program, &link) && same_program(&link, &program));
+        assert!(same_program(&program, &copy));
+        assert!(!same_program(&program, &same_len));
+        assert!(!same_program(&program, &longer));
+        assert!(!same_program(&program, &dir.join("missing")));
+        // Rewritten in place, a hard link is still the same file, and a
+        // copy is no longer the same program.
+        fs::write(&program, b"program-new").unwrap();
+        assert!(same_program(&program, &link));
+        assert!(!same_program(&program, &copy));
+        // Replaced by another file, it is no longer the link's.
+        fs::remove_file(&program).unwrap();
+        fs::write(&program, b"program-old").unwrap();
+        assert!(!same_program(&program, &link));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn build_dir_in_plain_config_files_is_read_as_cargo_reads_it() {
+        let dir = store::test_dir("config-build-dir");
+        let (near, far) = (dir.join("ws/sub/.cargo"), dir.join("ws/.cargo"));
+        fs::create_dir_all(&near).unwrap();
+        fs::create_dir_all(&far).unwrap();
+        let read = |key: &str| read_config_string([near.clone(), far.clone()], key);
+        let found = |value: &str, dir: &Path| Ok(Some((value.to_string(), dir.to_path_buf())));
+        assert_eq!(read("build-dir"), Ok(None));
+        fs::write(far.join("config.toml"), "[build]\nbuild-dir = \"far-build\"\ntarget-dir = \"far-target\"\n").unwrap();
+        assert_eq!(read("build-dir"), found("far-build", &far));
+        assert_eq!(read("target-dir"), found("far-target", &far));
+        // The nearest file wins, in each of TOML's ways to write it.
+        for text in [
+            "[build]\nbuild-dir = \"near\"\n",
+            "build.build-dir = \"near\"\n",
+            "build = { build-dir = \"near\" }\n",
+            "include = [\"other.toml\"]\n[build]\nbuild-dir = \"near\"\n",
+        ] {
+            fs::write(near.join("config.toml"), text).unwrap();
+            assert_eq!(read("build-dir"), found("near", &near), "{text}");
+            assert_eq!(read("target-dir"), if text.starts_with("include") { Err(()) } else { found("far-target", &far) }, "{text}");
+        }
+        // Only Cargo knows what an include sets, an unreadable file, or
+        // a value that is not a string.
+        for text in ["include = [\"other.toml\"]\n", "[build\n", "[build]\nbuild-dir = 4\n", "[build]\nbuild-dir = [\"a\"]\n"] {
+            fs::write(near.join("config.toml"), text).unwrap();
+            assert_eq!(read("build-dir"), Err(()), "{text}");
+        }
+        fs::write(near.join("config.toml"), "[build]\njobs = 4\n").unwrap();
+        assert_eq!(read("build-dir"), found("far-build", &far));
+        // The legacy `config` file is the one Cargo reads.
+        fs::write(near.join("config"), "[build]\nbuild-dir = \"legacy\"\n").unwrap();
+        assert_eq!(read("build-dir"), found("legacy", &near));
+
+        // A path is relative to the directory of the `.cargo` directory,
+        // not to the one forge runs in.
+        let ws = dir.join("ws");
+        assert_eq!(config_relative_dir("bd", &far, || None), Ok(ws.join("bd")));
+        assert_eq!(config_relative_dir("../bd", &near, || None), Ok(ws.join("sub/../bd")));
+        let abs = dir.join("abs");
+        assert_eq!(config_relative_dir(abs.to_str().unwrap(), &near, || None), Ok(abs.clone()));
+        let root = || Some(ws.join("root"));
+        assert_eq!(config_relative_dir("{workspace-root}/bd", &near, root), Ok(ws.join("root").join("bd")));
+        assert_eq!(config_relative_dir("{workspace-root}/bd", &near, || None), Err(()));
+        for template in ["{cargo-cache-home}/bd", "{workspace-path-hash}", "{workspace-root}/{workspace-path-hash}"] {
+            assert_eq!(config_relative_dir(template, &near, root), Err(()), "{template}");
         }
         fs::remove_dir_all(dir).unwrap();
     }
