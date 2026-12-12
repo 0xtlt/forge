@@ -789,6 +789,17 @@ fn coalesce_slots(f: &mut Function, cx: &PassCtx) -> bool {
             }
         }
     }
+    // The blocks that use a slot say nothing of where its markers are, and
+    // two lifetimes need not nest: a slot that now holds another's bytes is
+    // unscoped, like the one merged into it.
+    let mut merged = vec![false; nslots];
+    for (s, &to) in remap.iter().enumerate() {
+        if to.index() != s {
+            merged[s] = true;
+            merged[to.index()] = true;
+        }
+    }
+    crate::util::drop_lifetimes_where(f, |s| merged[s.index()]);
     true
 }
 

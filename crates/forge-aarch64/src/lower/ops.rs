@@ -256,6 +256,8 @@ impl<'a> Lower<'a> {
                 AtomicOrdering::Acquire => self.emit(MInst::Fence { ld: true }),
                 _ => self.emit(MInst::Fence { ld: false }),
             },
+            // Used by the frame layout (stack slot coloring) only.
+            InstData::Lifetime { .. } => {}
             InstData::Vconst { .. }
             | InstData::Splat { .. }
             | InstData::ExtractLane { .. }

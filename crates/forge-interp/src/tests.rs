@@ -840,3 +840,85 @@ fn memcmp_of_zero_length_needs_no_valid_pointer() {
         Err(Trap::OutOfBounds { addr: 1, size: 1 })
     );
 }
+
+#[test]
+fn lifetime_markers_scope_a_slot() {
+    let src = r#"
+func @inside(i64) -> i64 export {
+  ss0 = slot 8 align 8
+block0(x: i64):
+  p = stack_addr ss0
+  lifetime_start ss0
+  store x, p
+  v = load.i64 p
+  lifetime_end ss0
+  return v
+}
+func @write_after_end(i64) -> i64 export {
+  ss0 = slot 8 align 8
+block0(x: i64):
+  p = stack_addr ss0
+  lifetime_start ss0
+  lifetime_end ss0
+  store x, p
+  return x
+}
+func @write_before_start(i64) -> i64 export {
+  ss0 = slot 8 align 8
+block0(x: i64):
+  p = stack_addr ss0
+  store x, p
+  lifetime_start ss0
+  return x
+}
+func @restart(i64) -> i64 export {
+  ss0 = slot 8 align 8
+block0(x: i64):
+  p = stack_addr ss0
+  lifetime_start ss0
+  store x, p
+  lifetime_start ss0
+  v = load.i64 p
+  return v
+}
+func @unscoped(i64) -> i64 export {
+  ss0 = slot 8 align 8
+  ss1 = slot 8 align 8
+block0(x: i64):
+  p = stack_addr ss0
+  store x, p
+  lifetime_start ss1
+  lifetime_end ss1
+  v = load.i64 p
+  return v
+}
+func @recurse(i64) -> i64 export {
+  ss0 = slot 8 align 8
+block0(n: i64):
+  p = stack_addr ss0
+  lifetime_start ss0
+  store n, p
+  brif n, block1, block2
+block1:
+  one = iconst.i64 1
+  m = isub n, one
+  r = call @recurse(m)
+  jump block2
+block2:
+  v = load.i64 p
+  lifetime_end ss0
+  return v
+}
+"#;
+    let x = Val::i64(0x1234_5678);
+    assert_eq!(run(src, "inside", &[x]).unwrap(), vec![x]);
+    for dead in ["write_after_end", "write_before_start"] {
+        let t = run(src, dead, &[x]).unwrap_err();
+        assert!(matches!(t, Trap::DeadSlot { .. }) && t.is_ub(), "{dead}: {t:?}");
+    }
+    // A start (of a live slot too) leaves undefined bytes behind.
+    assert_ne!(run(src, "restart", &[x]).unwrap(), vec![x]);
+    assert_eq!(run(src, "unscoped", &[x]).unwrap(), vec![x]);
+    // Each activation has a slot of its own, dead until its start.
+    assert_eq!(run(src, "recurse", &[Val::i64(5)]).unwrap(), vec![Val::i64(5)]);
+}

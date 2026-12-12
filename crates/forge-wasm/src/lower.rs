@@ -3678,6 +3678,8 @@ impl<'a> LowerCx<'a> {
             InstData::Fence { .. } => {
                 // Single-threaded wasm32: memory fence is a no-op.
             }
+            // Slots keep their own linear-memory range: nothing to do.
+            InstData::Lifetime { .. } => {}
             // What the pad reads of its exception was written where the
             // `try_table` of its invoking call landed
             // ([`LowerCx::emit_invoking_call`]).

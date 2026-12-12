@@ -761,6 +761,31 @@ impl MemOpKind {
     }
 }
 
+/// The smallest slot that producers of lifetime markers scope (the
+/// frontend's locals, the inliner's copies of a callee's slots). Sharing a
+/// smaller slot saves a few bytes of frame, and its markers would sit in
+/// far more code, where they keep passes from moving accesses across them.
+pub const SCOPED_SLOT_MIN_BYTES: u32 = 64;
+
+/// Which end of a stack slot's lifetime an [`InstData::Lifetime`] marks.
+#[derive(serde::Serialize, serde::Deserialize, Copy, Clone, PartialEq, Eq, Hash, Debug)]
+pub enum LifetimeKind {
+    /// `lifetime_start`: the slot is allocated from here on, with
+    /// unspecified contents (MIR `StorageLive`).
+    Start,
+    /// `lifetime_end`: the slot is dead from here on (MIR `StorageDead`).
+    End,
+}
+
+impl LifetimeKind {
+    pub fn name(self) -> &'static str {
+        match self {
+            LifetimeKind::Start => "lifetime_start",
+            LifetimeKind::End => "lifetime_end",
+        }
+    }
+}
+
 /// A trap reason. Code 1 is Rust's `unreachable` (the marker
 /// [`ModuleDecls::unreachable_traps`](crate::ModuleDecls::unreachable_traps)
 /// relies on); 0 is a plain trap (an abort, as the stack protector emits), 2
@@ -806,6 +831,22 @@ pub enum InstData {
     Load { ty: Type, flags: MemFlags, addr: Value, offset: i32 },
     Store { flags: MemFlags, value: Value, addr: Value, offset: i32 },
     StackAddr { slot: StackSlot, offset: i32 },
+    /// Lifetime marker of a stack slot (MIR `StorageLive`/`StorageDead`).
+    ///
+    /// A slot with markers in its function is *scoped*: it is dead when
+    /// the function starts, `lifetime_start` allocates it with unspecified
+    /// contents (the old ones are gone, also when it was allocated), and
+    /// `lifetime_end` frees it. Writing a dead slot (through any pointer)
+    /// is undefined behaviour and reading one gives unspecified bytes, so
+    /// scoped slots whose lifetimes never overlap can share storage
+    /// (`forge_codegen::stack_slots`). A slot without markers lives as long
+    /// as the frame.
+    ///
+    /// To the passes a marker writes every byte of its slot. A pass may
+    /// drop every marker of a slot (it is then no longer scoped) or an
+    /// `end` alone, never a `start` alone, and it never moves an access of
+    /// the slot (through any pointer) across one of its markers.
+    Lifetime { kind: LifetimeKind, slot: StackSlot },
     /// Initial cursor for the calling convention's pointer-based va_list.
     /// Its address is relative to this invocation's incoming argument area.
     VariadicStart,
@@ -958,11 +999,14 @@ impl InstData {
         )
     }
 
+    /// True if the instruction may change memory. A
+    /// [`InstData::Lifetime`] marker does: it clobbers its slot.
     #[inline]
     pub fn writes_memory(&self) -> bool {
         matches!(
             self,
             InstData::Store { .. }
+                | InstData::Lifetime { .. }
                 | InstData::Call { .. }
                 | InstData::CallIndirect { .. }
                 | InstData::MemOp { .. }
@@ -986,6 +1030,15 @@ impl InstData {
         }
     }
 
+    /// The slot of an [`InstData::Lifetime`] marker.
+    #[inline]
+    pub fn lifetime_slot(&self) -> Option<StackSlot> {
+        match *self {
+            InstData::Lifetime { slot, .. } => Some(slot),
+            _ => None,
+        }
+    }
+
     #[inline]
     pub fn is_call(&self) -> bool {
         matches!(self, InstData::Call { .. } | InstData::CallIndirect { .. })
@@ -1005,6 +1058,7 @@ impl InstData {
             InstData::Store { .. } => "store",
             InstData::VariadicStart => "variadic_start",
             InstData::StackAddr { .. } => "stack_addr",
+            InstData::Lifetime { kind, .. } => kind.name(),
             InstData::SymbolAddr { .. } => "symbol_addr",
             InstData::TlsAddr { .. } => "tls_addr",
             InstData::Call { .. } => "call",

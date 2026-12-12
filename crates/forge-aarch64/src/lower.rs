@@ -451,7 +451,8 @@ impl<'a> Lower<'a> {
             for &inst in insts {
                 c.inst_block[inst.index()] = b.0;
                 let d = f.inst(inst);
-                if d.writes_memory() || matches!(*d, InstData::Trap { .. }) {
+                // A lifetime marker emits nothing: loads fold across it.
+                if (d.writes_memory() && !matches!(*d, InstData::Lifetime { .. })) || matches!(*d, InstData::Trap { .. }) {
                     color += 1;
                 }
                 c.inst_color[inst.index()] = color;
@@ -3396,7 +3397,9 @@ impl<'a> Lower<'a> {
             matches!(f.inst(last), InstData::Jump { .. } | InstData::Return { .. })
                 && body.iter().all(|&i| {
                     let d = f.inst(i);
-                    !d.writes_memory() && !d.is_terminator() && !matches!(d, InstData::Load { flags, .. } if flags.contains(MemFlags::VOLATILE))
+                    (!d.writes_memory() || matches!(d, InstData::Lifetime { .. }))
+                        && !d.is_terminator()
+                        && !matches!(d, InstData::Load { flags, .. } if flags.contains(MemFlags::VOLATILE))
                 })
         })
     }

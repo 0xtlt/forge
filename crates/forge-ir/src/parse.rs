@@ -1322,6 +1322,15 @@ fn parse_inst<'a>(p: &mut P<'a>, f: &mut Function, cx: &mut FnCtx<'a>, decls: &M
             let offset = p.offset()?;
             f.make_inst(InstData::StackAddr { slot: StackSlot::new(slot), offset }, &[f.ptr_ty()])
         }
+        "lifetime_start" | "lifetime_end" => {
+            let s = p.ident()?;
+            let slot = s.strip_prefix("ss").and_then(|n| n.parse::<usize>().ok()).map_or_else(|| p.err("bad stack slot"), Ok)?;
+            if slot >= f.slots.len() {
+                return p.err("undefined stack slot");
+            }
+            let kind = if opname == "lifetime_start" { LifetimeKind::Start } else { LifetimeKind::End };
+            f.make_inst(InstData::Lifetime { kind, slot: StackSlot::new(slot) }, &[])
+        }
         "symbol_addr" => {
             let sym = symref(p)?;
             let offset = p.offset()?;

@@ -15651,3 +15651,178 @@ block0(x: i64):
     assert!(before.result.is_ok(), "{before:?}");
     check_refines(&before, &run_outcome(&m, id, &args, 10_000)).unwrap();
 }
+
+#[test]
+fn slot_merge_unscopes_a_destination_started_after_the_source_was_built() {
+    // `StorageLive(dst)` comes after the temporary is built: its writes now
+    // go to the destination before that start, which would scramble them.
+    let src = r#"
+func @f(i64) -> i64 export {
+  ss0 = slot 16 align 8
+  ss1 = slot 16 align 8
+block0(v0: i64):
+  v1 = stack_addr ss0
+  lifetime_start ss0
+  store v0, v1
+  store v0, v1+8
+  v2 = stack_addr ss1
+  lifetime_start ss1
+  v3 = iconst.i64 16
+  memcpy v2, v1, v3
+  lifetime_end ss0
+  v4 = load.i64 v2+8
+  lifetime_end ss1
+  return v4
+}
+"#;
+    let m = passes(src, &["memcpyopt"]);
+    let t = text(&m, "f");
+    assert_not(&t, "memcpy");
+    assert_not(&t, "lifetime_start ss1");
+    assert_not(&t, "lifetime_end ss1");
+    check_runs(src, &m, &[("f", vec![Val::i64(5)]), ("f", vec![Val::i64(-1)])]);
+}
+
+#[test]
+fn copy_forwarding_reads_a_temporary_past_its_end_and_unscopes_it() {
+    // `x = move t; StorageDead(t)`: reads of `x` read `t`, which then has
+    // no markers (it would be dead there).
+    let src = r#"
+decl @clobber(i64, i64) import
+func @f(i64) -> i64 export {
+  ss0 = slot 64 align 8
+  ss1 = slot 64 align 8
+block0(v0: i64):
+  v1 = stack_addr ss0
+  v2 = iconst.i64 64
+  lifetime_start ss0
+  call @clobber(v1, v2)
+  v3 = stack_addr ss1
+  lifetime_start ss1
+  memcpy v3, v1, v2
+  lifetime_end ss0
+  v4 = load.i64 v3+8
+  lifetime_end ss1
+  return v4
+}
+"#;
+    let m = passes(src, &["memcpyopt"]);
+    let t = text(&m, "f");
+    assert!(t.contains("load.i64 v1+8"), "{t}");
+    assert_not(&t, "lifetime_start ss0");
+    assert_not(&t, "lifetime_end ss0");
+    check_runs(src, &m, &[("f", vec![Val::i64(5)])]);
+}
+
+#[test]
+fn build_in_place_reads_a_temporary_past_its_end_and_unscopes_it() {
+    // `Some(t)` with `StorageDead(t)` before the wrapper is moved out: the
+    // copy of `t` goes straight into the destination, past `t`'s end, and
+    // `t` loses its markers.
+    let src = r#"
+decl @clobber(i64, i64) import
+func @wrap(i64, i64) local {
+  noalias_args 0
+  ss0 = slot 64 align 8
+  ss1 = slot 72 align 8
+block0(v0: i64, v1: i64):
+  v2 = stack_addr ss0
+  v3 = iconst.i64 64
+  lifetime_start ss0
+  call @clobber(v2, v3)
+  v4 = stack_addr ss1
+  store v1, v4
+  v5 = iconst.i64 8
+  v6 = iadd v4, v5
+  memcpy v6, v2, v3
+  lifetime_end ss0
+  v7 = iconst.i64 72
+  memcpy v0, v4, v7
+  return
+}
+func @run(i64) -> i64 export {
+  ss0 = slot 72 align 8
+block0(v0: i64):
+  v1 = stack_addr ss0
+  call @wrap(v1, v0)
+  v2 = load.i64 v1
+  v3 = load.i64 v1+16
+  v4 = load.i64 v1+64
+  v5 = iadd v2, v3
+  v6 = iadd v5, v4
+  return v6
+}
+"#;
+    let m = passes(src, &["memcpyopt"]);
+    let t = text(&m, "wrap");
+    assert_eq!(count(&t, "memcpy"), 1, "{t}");
+    assert_not(&t, "lifetime_start ss0");
+    assert_not(&t, "lifetime_end ss0");
+    check_runs(src, &m, &[("run", vec![Val::i64(5)])]);
+}
+
+#[test]
+fn inlined_frames_get_scopes_and_merged_slots_lose_theirs() {
+    // Each inlined activation's slot lives from the call to its return.
+    let src = r#"
+decl @sink_mem(i64, i64) import
+decl @clobber(i64, i64) import
+func @stage(i64) -> i64 local {
+  ss0 = slot 64 align 8
+block0(v0: i64):
+  v1 = stack_addr ss0
+  store v0, v1
+  v2 = iconst.i64 64
+  call @clobber(v1, v2)
+  call @sink_mem(v1, v2)
+  v3 = load.i64 v1+8
+  return v3
+}
+func @hot(i64) -> i64 export {
+block0(v0: i64):
+  v1 = call @stage(v0)
+  v2 = call @stage(v1)
+  v3 = iadd v1, v2
+  return v3
+}
+"#;
+    let m = opt(src, OptLevel::O2, &[("hot", vec![Val::i64(3)])]);
+    let t = text(&m, "hot");
+    assert_not(&t, "call @stage");
+    assert_eq!(count(&t, "lifetime_start"), 2, "{t}");
+    assert_eq!(count(&t, "lifetime_end"), 2, "{t}");
+    // Two arms' slots that `tailmerge` makes one: neither keeps a scope.
+    let src = r#"
+decl @sink_mem(i64, i64) import
+func @f(i64) -> i64 export {
+  ss0 = slot 16 align 8
+  ss1 = slot 16 align 8
+block0(v0: i64):
+  v1 = iconst.i64 16
+  brif v0, block1, block2
+block1:
+  v2 = stack_addr ss0
+  lifetime_start ss0
+  store v0, v2
+  store v0, v2+8
+  call @sink_mem(v2, v1)
+  lifetime_end ss0
+  jump block3
+block2:
+  v3 = stack_addr ss1
+  lifetime_start ss1
+  store v0, v3
+  store v1, v3+8
+  call @sink_mem(v3, v1)
+  lifetime_end ss1
+  jump block3
+block3:
+  return v0
+}
+"#;
+    let m = passes(src, &["merge_tails"]);
+    let t = text(&m, "f");
+    assert_not(&t, "stack_addr ss1");
+    assert_not(&t, "lifetime_");
+    check_runs(src, &m, &[("f", vec![Val::i64(0)]), ("f", vec![Val::i64(3)])]);
+}

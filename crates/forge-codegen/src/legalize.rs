@@ -895,7 +895,8 @@ impl Legalizer<'_> {
             | InstData::StackAddr { .. }
             | InstData::SymbolAddr { .. }
             | InstData::TlsAddr { .. }
-            | InstData::Fence { .. } => {}
+            | InstData::Fence { .. }
+            | InstData::Lifetime { .. } => {}
             InstData::Unary { arg, .. } => m(arg),
             InstData::Binary { args, .. }
             | InstData::Overflow { args, .. }
@@ -1210,6 +1211,26 @@ mod tests {
         let i = f.terminator(f.layout[0]).unwrap();
         let InstData::Return { args } = *f.inst(i) else { panic!("expected return") };
         f.list(args)
+    }
+
+    #[test]
+    fn lifetime_markers_stay_with_their_slot() {
+        let f = legalized(
+            "
+func @f(i128) -> i128 export {
+  ss0 = slot 16 align 16
+block0(x: i128):
+  lifetime_start ss0
+  a = stack_addr ss0
+  store x, a
+  y = load.i128 a
+  lifetime_end ss0
+  return y
+}
+",
+        );
+        let marks: Vec<_> = f.layout_insts().filter_map(|(_, i)| f.inst(i).lifetime_slot()).collect();
+        assert_eq!(marks, [StackSlot::new(0); 2]);
     }
 
     #[test]

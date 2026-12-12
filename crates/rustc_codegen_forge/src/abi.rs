@@ -4,7 +4,7 @@
 use forge_ir::{AbiParam, ArgExt, Block, IntCC, MemFlags, Signature, Symbol as IrSym, Type, Value, VecShape};
 use rustc_abi::{BackendRepr, CanonAbi, ExternAbi, FieldIdx, Float, Primitive, Reg, RegKind, Scalar, Size};
 use rustc_index::IndexVec;
-use rustc_middle::mir::{self, BasicBlock, Local, Operand, Place, RETURN_PLACE};
+use rustc_middle::mir::{self, BasicBlock, Local, Operand, Place, RETURN_PLACE, StatementKind};
 use rustc_middle::ty::layout::{FnAbiOf, HasTypingEnv, TyAndLayout};
 use rustc_index::Idx;
 use rustc_middle::ty::{self, Instance, InstanceKind, ShimKind, Ty, TyCtxt};
@@ -995,10 +995,43 @@ pub(crate) fn codegen_fn_prelude<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, start_
     }
     assert!(params.is_empty(), "param left behind");
 
+    // A local that MIR allocates with `StorageLive` and frees with
+    // `StorageDead` gets lifetime markers on the slot made for it alone,
+    // when that slot is not small.
+    let scoped = scoped_locals(fx);
     for local in fx.mir.vars_and_temps_iter() {
+        let first_slot = fx.bcx.func.slots.len();
         let place = make_local_place(fx, local, locals[local]);
         assert_eq!(fx.local_map.push(place), local);
+        if scoped.as_ref().is_some_and(|s| s.contains(local))
+            && fx.bcx.func.slots.len() == first_slot + 1
+            && fx.bcx.func.slots[first_slot].size >= forge_ir::SCOPED_SLOT_MIN_BYTES
+        {
+            fx.storage_slots.ensure_contains_elem(local, || None);
+            fx.storage_slots[local] = Some(forge_ir::StackSlot::new(first_slot));
+        }
     }
+}
+
+/// The locals with a `StorageLive` statement, when optimizing (debug
+/// builds keep one slot per local, as LLVM does) and unless
+/// `FORGE_NO_LIFETIMES=1`.
+fn scoped_locals(fx: &FunctionCx<'_, '_, '_>) -> Option<rustc_index::bit_set::DenseBitSet<Local>> {
+    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if fx.tcx.sess.opts.optimize == rustc_session::config::OptLevel::No
+        || *OFF.get_or_init(|| crate::env_flag("FORGE_NO_LIFETIMES"))
+    {
+        return None;
+    }
+    let mut scoped = rustc_index::bit_set::DenseBitSet::new_empty(fx.mir.local_decls.len());
+    for bb in fx.mir.basic_blocks.iter() {
+        for stmt in &bb.statements {
+            if let StatementKind::StorageLive(local) = stmt.kind {
+                scoped.insert(local);
+            }
+        }
+    }
+    Some(scoped)
 }
 
 // ----------------------------------------------------- casts across the ABI

@@ -128,6 +128,33 @@ fn fuzz_pipeline_levels() {
     fuzz_levels(2000..2150);
 }
 
+/// Programs whose slots live in scopes (lifetime markers): each pass alone
+/// and the pipelines.
+#[test]
+fn fuzz_scoped_slots() {
+    let seqs: Vec<Vec<&str>> = PASSES.iter().map(|p| vec![p.name]).collect();
+    let seqs: Vec<&[&str]> = seqs.iter().map(|v| v.as_slice()).collect();
+    let mut scoped = 0;
+    for seed in 3000..3080 {
+        let cfg = GenConfig { scopes: true, ..gen_cfg(seed) };
+        let p = progen::generate(seed, &cfg);
+        scoped += (p.module.bodies.iter().flatten())
+            .filter(|f| crate::util::scoped_slots(f).contains(&true))
+            .count();
+        let base = outcomes(&p.module, &p.cases);
+        for seq in &seqs {
+            let new = apply_passes(seed, &p.module, seq, OptLevel::O2);
+            compare(&format!("{seq:?}"), seed, &p.module, &new, &p.cases, &base);
+        }
+        for level in [OptLevel::O1, OptLevel::O2, OptLevel::O3] {
+            let mut m = p.module.clone();
+            optimize_module(&mut m, level);
+            compare(&format!("{level:?}"), seed, &p.module, &m, &p.cases, &base);
+        }
+    }
+    assert!(scoped > 40, "only {scoped} functions with scopes");
+}
+
 #[test]
 #[ignore]
 fn fuzz_long() {
