@@ -584,6 +584,9 @@ fn trees(f: &mut Function) -> bool {
     let mut uses = f.use_counts();
     // Depth of the values of the block being looked at (0 elsewhere).
     let mut depth = vec![0u32; f.values.len()];
+    // Transitive carried-parameter dependency bitmask for the current block
+    // (0 elsewhere); lazily allocated once per function and cleared per block.
+    let mut dep_mask: Vec<u64> = Vec::new();
     // Instructions of that block (by the index of the block, plus one).
     let mut home = vec![0u32; f.insts.len()];
     // Nodes whose only use is a node of the same operation in their block.
@@ -629,15 +632,15 @@ fn trees(f: &mut Function) -> bool {
         // when no other leaf in the same tree is already computed from `p`.
         // When another leaf depends on `p` (e.g. `state += final_round(state)`),
         // that leaf arrives strictly after `p`, so `p` must be added before it.
-        let mut dep_mask: Vec<u64> = if carried.is_empty() {
-            Vec::new()
-        } else {
-            let mut dm = vec![0u64; f.values.len()];
-            for (ci, &(_, p)) in carried.iter().enumerate().take(64) {
-                dm[p.index()] |= 1u64 << ci;
+        let has_carried = !carried.is_empty();
+        if has_carried {
+            if dep_mask.len() < f.values.len() {
+                dep_mask.resize(f.values.len(), 0);
             }
-            dm
-        };
+            for (ci, &(_, p)) in carried.iter().enumerate().take(64) {
+                dep_mask[p.index()] |= 1u64 << ci;
+            }
+        }
         let mut out: Vec<Inst> = Vec::with_capacity(insts.len());
         let mut removed = false;
         for &i in &insts {
@@ -646,13 +649,13 @@ fn trees(f: &mut Function) -> bool {
             let mut dm_val = 0u64;
             f.for_each_arg(i, |a| {
                 d = d.max(depth[a.index()]);
-                if !dep_mask.is_empty() {
+                if has_carried {
                     dm_val |= dep_mask[a.index()];
                 }
             });
             for r in f.inst_results(i) {
                 depth[r.index()] = d + own;
-                if !dep_mask.is_empty() {
+                if has_carried {
                     dep_mask[r.index()] = dm_val;
                 }
             }
@@ -735,7 +738,7 @@ fn trees(f: &mut Function) -> bool {
                 d = sum(d, dl);
                 acc = f.first_result(n);
                 depth.push(d);
-                if !dep_mask.is_empty() {
+                if has_carried {
                     let m = dep_mask[prev_acc.index()] | dep_mask[l.index()];
                     dep_mask.push(m);
                 }
@@ -761,11 +764,22 @@ fn trees(f: &mut Function) -> bool {
         for &i in &insts {
             for r in f.inst_results(i) {
                 depth[r.index()] = 0;
+                if has_carried {
+                    dep_mask[r.index()] = 0;
+                }
             }
         }
         for &i in &out {
             for r in f.inst_results(i) {
                 depth[r.index()] = 0;
+                if has_carried {
+                    dep_mask[r.index()] = 0;
+                }
+            }
+        }
+        if has_carried {
+            for &(_, p) in carried.iter().take(64) {
+                dep_mask[p.index()] = 0;
             }
         }
         f.blocks[b.index()].insts = out;

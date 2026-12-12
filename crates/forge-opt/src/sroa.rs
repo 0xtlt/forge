@@ -2144,10 +2144,11 @@ fn copy_pieces(mut cuts: SmallVec<[i64; 8]>) -> Pieces {
 ///
 /// That pays where a narrower access runs in a loop the copy is not in
 /// (the fields of the decoding loop, copied in before it and out after).
-/// A copy run as often as the fields stays whole, and so does one between
-/// two slots: `ppv_lite86`'s `u32x4` lanes are copied a word at a time
-/// from `rand_chacha`'s state, which once inlined is a slot of 32 words
-/// whose copies [`expand_memops`] cuts at those words.
+/// A copy run as often as the fields stays whole; a slot-to-slot copy
+/// outside loops is split only when neither side has memops, escaped
+/// regions, or overlapping loop-interior accesses at least as wide as the
+/// copy (leaving `ppv_lite86`'s word-wide copies from `rand_chacha`'s
+/// 32-word state to [`expand_memops`]).
 fn split_wide_copies(f: &mut Function, an: &Analysis, regions: &[Option<BitSet>]) -> bool {
     let ana = analyses_loops(f);
     let li = ana.li();
