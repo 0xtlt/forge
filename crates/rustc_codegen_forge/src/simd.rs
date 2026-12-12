@@ -20,6 +20,9 @@ use crate::base::{FunctionCx, codegen_operand};
 use crate::place::{CPlace, CValue, Pointer};
 
 mod avx512;
+mod widening;
+
+pub(crate) use widening::{Chains as WideningChains, codegen_chain_step, find_chains};
 
 /// IR type used for packed in-body copies of a SIMD vector (stack-to-stack /
 /// `CValue::load_scalar`). Cross-function ABI lowering lives in `crate::abi`.

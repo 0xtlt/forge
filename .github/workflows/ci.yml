@@ -288,6 +288,12 @@ jobs:
           PLUGIN: ${{ github.workspace }}/target-plugin/release/${{ matrix.plugin }}
         run: tests/run_simd_select_mul_test.sh
 
+      - name: Test x86-64 high multiplies and unsigned averages on Linux x86-64
+        if: matrix.target == 'x86_64-unknown-linux-gnu'
+        env:
+          PLUGIN: ${{ github.workspace }}/target-plugin/release/${{ matrix.plugin }}
+        run: tests/run_x86_mulhi_avg.sh
+
       - name: tests/run_wasm_tail.sh
         env:
           PLUGIN: ${{ github.workspace }}/target-plugin/release/${{ matrix.plugin }}
@@ -460,6 +466,16 @@ jobs:
           FORGE_STABLE_TOOLCHAIN: "1.100.1"
           FORGE_STABLE_BACKEND: ${{ github.workspace }}/target-plugin-stable/release/${{ matrix.plugin }}
         run: scripts/ci/forge.sh test --release --locked -p forge-tool --test stable_frontend_threads --target-dir target-plugin
+
+      # The `core::arch` of rustc 1.99 and 1.100 builds `_mm*_mulhi_ep*16`
+      # and `_mm*_avg_ep*` from generic SIMD operations on lanes twice as
+      # wide, where the nightly's calls LLVM intrinsics (#1249).
+      - name: Test x86-64 high multiplies and unsigned averages on stable 1.100.1 and 1.99.1
+        if: matrix.target == 'x86_64-unknown-linux-gnu'
+        run: |
+          set -eu
+          FORGE_TOOLCHAIN=1.100.1 PLUGIN="$PWD/target-plugin-stable/release/${{ matrix.plugin }}" tests/run_x86_mulhi_avg.sh
+          FORGE_TOOLCHAIN=1.99.1 PLUGIN="$PWD/target-plugin-1.99.1/release/${{ matrix.plugin }}" tests/run_x86_mulhi_avg.sh
 
       # `#[no_mangle]` and other attributes reach the backend differently in
       # rustc 1.100, so the whole-program step needs its own stable run.
