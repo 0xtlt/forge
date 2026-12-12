@@ -1373,6 +1373,12 @@ pub fn umax_upto(f: &Function, v: Value, depth: u32, limit: u32) -> u128 {
                     if m == 0 { 0 } else { full >> (m.leading_zeros() - (128 - ty.bits())) }
                 }
             }
+            // A constant minus a bounded count (e.g. width - clz) cannot
+            // wrap if the count is at most the constant.
+            BinaryOp::Isub => match iconst_of(f, a) {
+                Some((_, k)) if umax_of(f, b, depth + 1) <= k => k,
+                _ => full,
+            },
             BinaryOp::Iadd => {
                 let x = umax_of(f, a, depth + 1);
                 if x >= full {
@@ -2748,6 +2754,17 @@ fn udiv_const(c: &mut Cx, a: Value, k: u128) -> Option<Value> {
         return Some(c.ins(InstData::Unary { op: UnaryOp::Trunc, ty, arg: q }, ty));
     }
     let bits = w.min(umax_bits(c.f, a));
+    // For small inputs a low multiply by a short reciprocal suffices.
+    // p >= 2^bits * k, so rounding p/k up adds less than 1/k to
+    // the quotient. Require the entire product to fit in the register.
+    let shift = bits + (128 - (k - 1).leading_zeros());
+    if shift < w {
+        let m = (1u128 << shift).div_ceil(k);
+        if ((1u128 << bits) - 1) * m < 1u128 << w && m <= i32::MAX as u128 {
+            let product = c.bin_imm(BinaryOp::Imul, a, m)?;
+            return c.bin_imm(BinaryOp::Ushr, product, shift as u128);
+        }
+    }
     udiv_magic(c, a, k as u64, w, bits)
 }
 
@@ -4596,6 +4613,26 @@ block0(p: i32, x: i32):
             }
         }
         assert_eq!(accesses, 3);
+    }
+
+    #[test]
+    fn short_reciprocal_requires_a_bounded_product() {
+        for (limit, short) in [(127, true), (65535, false)] {
+            let src = format!(r#"
+func @f(i32) -> i32 export {{
+block0(x: i32):
+  k = iconst.i32 {limit}
+  masked = band x, k
+  n = isub k, masked
+  d = iconst.i32 7
+  q = udiv n, d
+  return q
+}}
+"#);
+            let ir = check(&src, (0..=255).chain([limit - 1, limit]).map(|x| [Val::new(Type::I32, x)]));
+            assert_eq!(ir.contains("imul "), short, "{ir}");
+            assert_eq!(ir.contains("umulhi "), !short, "{ir}");
+        }
     }
 
     #[test]
