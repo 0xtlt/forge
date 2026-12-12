@@ -2235,6 +2235,20 @@ impl<'a> Lower<'a> {
         }
         if let Some(imm) = self.imm(b) {
             self.consume(b);
+            // Compare against the adjacent endpoint when that turns an
+            // imm32 into a sign-extended imm8. Don't cross the sign bit
+            // of an i8 comparison (already a one-byte immediate).
+            let (cc, imm) = match (cc, imm) {
+                (IntCC::Ult, 128) if sz != Sz::B => (IntCC::Ule, 127),
+                (IntCC::Uge, 128) if sz != Sz::B => (IntCC::Ugt, 127),
+                (IntCC::Slt, 128) if sz != Sz::B => (IntCC::Sle, 127),
+                (IntCC::Sge, 128) if sz != Sz::B => (IntCC::Sgt, 127),
+                (IntCC::Ule, -129) => (IntCC::Ult, -128),
+                (IntCC::Ugt, -129) => (IntCC::Uge, -128),
+                (IntCC::Sle, -129) => (IntCC::Slt, -128),
+                (IntCC::Sgt, -129) => (IntCC::Sge, -128),
+                _ => (cc, imm),
+            };
             // cmp [mem], imm
             if let Some(u) = user
                 && let Some(d) = self.fusable(a, u)

@@ -319,6 +319,30 @@ fn narrow_ctz_of_a_tested_value_is_a_plain_bit_scan() {
 }
 
 #[test]
+fn bit_scan_uses_only_bounds_that_exclude_zero_on_its_edge() {
+    for (predicate, fixup) in [("uge x, k", 0), ("ult k, x", 0), ("ult x, k", 1), ("ne x, k", 1)] {
+        let ir = format!(r#"
+func @width(i64) -> i64 export {{
+block0(x: i64):
+  k = iconst.i64 128
+  c = icmp {predicate}
+  brif c, block1, block2
+block1:
+  n = clz.i64 x
+  return n
+block2:
+  return k
+}}
+"#);
+        let code = compile(&ir, LINUX).code;
+        assert_eq!(count(&code, &[0x0f, 0x44]), fixup, "{predicate}: {code:02x?}");
+        if predicate == "uge x, k" {
+            assert!(code.windows(3).any(|w| w[0] == 0x83 && w[2] == 127), "cmp imm8: {code:02x?}");
+        }
+    }
+}
+
+#[test]
 fn loop_is_entered_through_a_copy_of_its_test() {
     // `while i < n`: the entry runs a copy of the test at the bottom of
     // the loop and falls into the body; no jump to the test.
