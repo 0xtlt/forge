@@ -1831,6 +1831,11 @@ impl<'a> Lower<'a> {
                 return None;
             }
         }
+        // A by-value aggregate is passed as a pointer to a copy in the
+        // departing frame, which a sibling call would leave behind.
+        if sig.params.iter().any(|p| matches!(p.purpose, ArgPurpose::ByVal { .. })) {
+            return None;
+        }
         let abi = classify(sig, &[], self.c.win64).ok()?;
         let in_regs = |l: &ArgLoc| matches!(l, ArgLoc::Reg(_) | ArgLoc::RegPair(..));
         // A Win64 tail call inherits the caller's 32-byte home area. A vector
