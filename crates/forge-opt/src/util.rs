@@ -954,7 +954,15 @@ pub fn analyses_rpo(f: &Function) -> Rc<Analyses> {
 /// [`analyses`] with the dominator tree.
 pub fn analyses_dom(f: &Function) -> Rc<Analyses> {
     let a = analyses(f);
-    a.dt.get_or_init(|| DomTree::compute_in(f, &a.cfg, a.old_dt.take().unwrap_or_default()));
+    a.dt.get_or_init(|| {
+        let old = a.old_dt.take().unwrap_or_default();
+        // The block order of `analyses_rpo`, if a pass asked for it, is the
+        // one the tree is built on.
+        match a.rpo.get() {
+            Some(rpo) => DomTree::compute_in_from_rpo(f, &a.cfg, rpo, old),
+            None => DomTree::compute_in(f, &a.cfg, old),
+        }
+    });
     a
 }
 
@@ -1271,19 +1279,30 @@ pub fn may_have_loops(f: &Function) -> bool {
     // budget. Kahn's algorithm: the blocks a cycle keeps never lose their
     // last incoming edge. Blocks outside the layout are unreachable and keep
     // whatever the transforms left in them, as before.
-    let mut placed = vec![false; f.blocks.len()];
+    //
+    // Most layouts are already a topological order: when every edge between
+    // placed blocks goes to a later one (and no block is placed twice), there
+    // is no cycle, without the walk of Kahn's algorithm.
+    const UNPLACED: u32 = u32::MAX;
+    let mut pos = vec![UNPLACED; f.blocks.len()];
     let mut indegree = vec![0u32; f.blocks.len()];
-    for &b in &f.layout {
-        placed[b.index()] = true;
+    let mut forward = true;
+    for (k, &b) in f.layout.iter().enumerate() {
+        forward &= std::mem::replace(&mut pos[b.index()], k as u32) == UNPLACED;
     }
-    for &b in &f.layout {
+    for (k, &b) in f.layout.iter().enumerate() {
         if let Some(t) = f.terminator(b) {
             f.for_each_dest(t, |d| {
-                if placed[d.block.index()] {
+                let p = pos[d.block.index()];
+                if p != UNPLACED {
                     indegree[d.block.index()] += 1;
+                    forward &= p > k as u32;
                 }
             });
         }
+    }
+    if forward {
+        return false;
     }
     let mut ready: Vec<Block> = f.layout.iter().copied().filter(|&b| indegree[b.index()] == 0).collect();
     let mut left = f.layout.len();
@@ -1291,7 +1310,7 @@ pub fn may_have_loops(f: &Function) -> bool {
         left -= 1;
         if let Some(t) = f.terminator(b) {
             f.for_each_dest(t, |d| {
-                if !placed[d.block.index()] {
+                if pos[d.block.index()] == UNPLACED {
                     return;
                 }
                 let e = &mut indegree[d.block.index()];

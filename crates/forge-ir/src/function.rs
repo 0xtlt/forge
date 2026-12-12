@@ -346,6 +346,58 @@ impl Function {
             })
     }
 
+    /// `(self.uses_v256(), self.uses_v512())` in one walk over the values and
+    /// the laid-out instructions instead of two: a code generator asks both
+    /// for every function it compiles, and almost none uses either.
+    pub fn vector_widths(&self) -> (bool, bool) {
+        let mut w256 = self.sig.uses_v256() || self.sigs.iter().any(Signature::uses_v256);
+        let mut w512 = self.sig.uses_v512() || self.sigs.iter().any(Signature::uses_v512);
+        if w256 && w512 {
+            return (true, true);
+        }
+        for v in &self.values {
+            match v.ty {
+                Type::V256 => w256 = true,
+                Type::V512 => w512 = true,
+                _ => continue,
+            }
+            if w256 && w512 {
+                return (true, true);
+            }
+        }
+        for (_, i) in self.layout_insts() {
+            match *self.inst(i) {
+                InstData::VConcat { .. } | InstData::VHalf { .. } => w256 = true,
+                InstData::Load { ty, .. }
+                | InstData::AtomicLoad { ty, .. }
+                | InstData::AtomicRmw { ty, .. }
+                | InstData::AtomicCas { ty, .. } => match ty {
+                    Type::V256 => w256 = true,
+                    Type::V512 => w512 = true,
+                    _ => continue,
+                },
+                InstData::Splat { shape, .. }
+                | InstData::ExtractLane { shape, .. }
+                | InstData::InsertLane { shape, .. }
+                | InstData::VUnary { shape, .. }
+                | InstData::VBinary { shape, .. }
+                | InstData::VIcmp { shape, .. }
+                | InstData::VFcmp { shape, .. }
+                | InstData::VReduce { shape, .. }
+                | InstData::VBitmask { shape, .. } => match shape.bits() {
+                    256 => w256 = true,
+                    512 => w512 = true,
+                    _ => continue,
+                },
+                _ => continue,
+            }
+            if w256 && w512 {
+                break;
+            }
+        }
+        (w256, w512)
+    }
+
     // ---------------------------------------------------------------- blocks
 
     pub fn create_block(&mut self) -> Block {

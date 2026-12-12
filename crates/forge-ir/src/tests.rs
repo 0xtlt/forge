@@ -1678,6 +1678,8 @@ fn uses_v512_finds_every_512_bit_use() {
         let m = parse_module(src).unwrap_or_else(|e| panic!("{e}\n{src}"));
         verify_module(&m).unwrap_or_else(|e| panic!("{e}\n{src}"));
         let (_, f) = m.defined_funcs().next().unwrap();
+        // The single walk of `vector_widths` answers both questions alike.
+        assert_eq!(f.vector_widths(), (f.uses_v256(), f.uses_v512()), "{src}");
         (f.uses_v256(), f.uses_v512())
     };
     // Parameter, return, memory, a call signature, an intermediate value.

@@ -2973,6 +2973,35 @@ fn compute_dead_insts(lc: &LowerCtx, ec: &mut EmitCtx) {
     let mut live_in = vec![0u32; lc.mblocks.len()];
     let edits = &ec.ra_out.edits;
     let mut succs = smallvec::SmallVec::<[u32; 4]>::new();
+    // Whether every branch goes to a block later in `live_blocks`, each
+    // block listed once. The backward walk then reads the final live-in of
+    // every successor, and its first pass is the fixed point: a second one
+    // would only confirm it.
+    let forward_only = {
+        let mut pos_of = vec![u32::MAX; lc.mblocks.len()];
+        let mut ok = true;
+        for (pos, &li) in live_blocks.iter().enumerate() {
+            ok &= std::mem::replace(&mut pos_of[li], pos as u32) == u32::MAX;
+        }
+        for (pos, &li) in live_blocks.iter().enumerate() {
+            let mb = &lc.mblocks[li];
+            if !ok {
+                break;
+            }
+            if mb.start == mb.end {
+                continue;
+            }
+            let last = lc.insts[mb.end as usize - 1];
+            if is_terminator_inst(last) {
+                term_succs(&last, &lc.jt_targets, &mut succs);
+                for &s in &succs {
+                    let tli = id_to_li[forward[s as usize] as usize];
+                    ok &= tli == NONE || pos_of[tli as usize] > pos as u32;
+                }
+            }
+        }
+        ok
+    };
 
     for _round in 0..4 {
         live_in.fill(0);
@@ -3042,7 +3071,7 @@ fn compute_dead_insts(lc: &LowerCtx, ec: &mut EmitCtx) {
                     changed = true;
                 }
             }
-            if !changed {
+            if !changed || forward_only {
                 break;
             }
         }

@@ -6136,7 +6136,9 @@ pub(crate) fn codegen_x86_avx2_helper_call<'tcx>(
     ret_place: CPlace<'tcx>,
     exit: crate::abi::CallExit,
 ) -> bool {
-    if !(v256_avx2_enabled(fx) || v512_enabled(fx)) || args.len() != 2 {
+    // The cheap tests first: this runs for every call of an item, and the
+    // target features of the caller are a list of interned names to read.
+    if args.len() != 2 {
         return false;
     }
     let did = instance.def_id();
@@ -6149,6 +6151,9 @@ pub(crate) fn codegen_x86_avx2_helper_call<'tcx>(
         "simd_imax" => false,
         _ => return false,
     };
+    if !(v256_avx2_enabled(fx) || v512_enabled(fx)) {
+        return false;
+    }
     let parent = fx.tcx.parent(did);
     if fx.tcx.def_path(parent).to_string_no_crate_verbose() != "::core_arch::simd" {
         return false;

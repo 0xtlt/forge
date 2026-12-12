@@ -190,19 +190,20 @@ impl VecRegs {
     /// needs AVX, a `v512` AVX512F. A function without either is never given
     /// a `zmm` register or an `EVEX` instruction.
     fn of(func: &Function, features: X86Features) -> Result<Self, CodegenError> {
-        if func.uses_v256() && !features.avx {
+        let (v256, v512) = func.vector_widths();
+        if v256 && !features.avx {
             return Err(CodegenError::Unsupported(format!(
                 "{}: 256-bit vectors (v256) require the `avx` target feature on x86-64",
                 func.name
             )));
         }
-        if func.uses_v512() && !features.avx512f {
+        if v512 && !features.avx512f {
             return Err(CodegenError::Unsupported(format!(
                 "{}: 512-bit vectors (v512) require the `avx512f` target feature on x86-64",
                 func.name
             )));
         }
-        Ok(VecRegs { ymm: func.uses_v256(), zmm: func.uses_v512() })
+        Ok(VecRegs { ymm: v256, zmm: v512 })
     }
 }
 
