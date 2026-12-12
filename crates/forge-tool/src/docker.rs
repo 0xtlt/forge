@@ -55,6 +55,14 @@ forge docker cook [--recipe-path PATH] [--release] [--profile P] [--target TRIPL
 \x20                 [--offline] [--frozen] [--target-dir DIR] [--llvm] [--no-build]";
 
 pub fn cmd(args: &[String]) -> i32 {
+    // `forge docker cook --help`; what follows `--` is docker's or cargo's.
+    if let [sub, rest @ ..] = args
+        && matches!(sub.as_str(), "init" | "build" | "prepare" | "cook")
+        && rest.iter().take_while(|a| *a != "--").any(|a| a == "-h" || a == "--help")
+    {
+        println!("{USAGE}");
+        return 0;
+    }
     let result = match args.first().map(String::as_str) {
         Some("prepare") => prepare_cmd(&args[1..]),
         Some("cook") => cook_cmd(&args[1..]),
@@ -264,6 +272,13 @@ fn join(dir: &str, rel: &str) -> String {
     if dir.is_empty() { rel.to_string() } else { format!("{dir}/{rel}") }
 }
 
+/// Whether `path` stays inside `canonical_root` once symbolic links are
+/// resolved.
+fn inside_root(canonical_root: Option<&Path>, path: &Path) -> bool {
+    let Some(root) = canonical_root else { return true };
+    fs::canonicalize(path).is_ok_and(|real| real.starts_with(root))
+}
+
 /// One path component against one glob component: `*`, `?`, `[abc]`,
 /// `[a-z]`, `[!a-z]` (or `[^a-z]`), the rest literal (as Cargo's `glob`).
 /// Every token but `*` takes exactly one byte, so retrying from the last
@@ -337,44 +352,17 @@ fn is_glob(s: &str) -> bool {
     s.contains(['*', '?', '['])
 }
 
-/// A `/`-separated path against a `/`-separated glob, component by
-/// component; a `**` component matches any number of directories. Same
-/// last-star retry as [`wildcard`], one level up.
-fn glob_match(pattern: &[&str], path: &[&str]) -> bool {
-    let (mut p, mut n) = (0, 0);
-    let mut star: Option<(usize, usize)> = None;
-    loop {
-        let matched = match pattern.get(p) {
-            None if n == path.len() => return true,
-            None => false,
-            Some(&"**") => {
-                p += 1;
-                star = Some((p, n));
-                continue;
-            }
-            Some(part) => path.get(n).is_some_and(|c| wildcard(part.as_bytes(), c.as_bytes())),
-        };
-        match star {
-            _ if matched => (p, n) = (p + 1, n + 1),
-            Some((sp, sn)) if sn < path.len() => {
-                star = Some((sp, sn + 1));
-                (p, n) = (sp, sn + 1);
-            }
-            _ => return false,
-        }
-    }
-}
-
 fn components(path: &str) -> Vec<&str> {
     path.split('/').filter(|p| !p.is_empty() && *p != ".").collect()
 }
 
-/// Real (not symlinked) subdirectories of `dir`, sorted.
+/// Subdirectories of `dir` (following symbolic links, as Cargo does), sorted.
 fn subdirs(root: &Path, dir: &str) -> Vec<String> {
     let Ok(entries) = fs::read_dir(root.join(dir)) else { return Vec::new() };
     let mut names: Vec<String> = entries
         .flatten()
-        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+        // `is_dir` follows links: Cargo keeps a member behind a symlinked directory.
+        .filter(|e| e.path().is_dir())
         .filter_map(|e| e.file_name().into_string().ok())
         .collect();
     names.sort();
@@ -384,17 +372,27 @@ fn subdirs(root: &Path, dir: &str) -> Vec<String> {
 /// Directories under `root` that match a `members` entry, sorted: `*`,
 /// `?`, `[...]` within a component and `**` across components.
 fn expand_members(root: &Path, pattern: &str) -> Vec<String> {
+    let canonical_root = fs::canonicalize(root).ok();
     let mut found = vec![String::new()];
     for part in components(pattern) {
         let mut next = Vec::new();
         for dir in &found {
             if part == "**" {
-                // The directory itself and all those below it.
+                // The directory itself and all those below it. A path is
+                // visited once: a symbolic link can lead back up.
                 let mut stack = vec![dir.clone()];
+                let mut visited = BTreeSet::new();
                 while let Some(d) = stack.pop() {
+                    let key = fs::canonicalize(root.join(&d)).unwrap_or_else(|_| root.join(&d));
+                    if !visited.insert(key.clone()) {
+                        continue;
+                    }
+                    next.push(d.clone());
+                    if canonical_root.as_deref().is_some_and(|r| !key.starts_with(r)) {
+                        continue;
+                    }
                     let mut children: Vec<String> = subdirs(root, &d).into_iter().map(|n| join(&d, &n)).collect();
                     children.reverse();
-                    next.push(d);
                     stack.extend(children);
                 }
             } else if is_glob(part) {
@@ -410,30 +408,37 @@ fn expand_members(root: &Path, pattern: &str) -> Vec<String> {
     found
 }
 
-/// Whether `[workspace] exclude` leaves `dir` out: a path excludes itself
-/// and what is below it; a glob, the directories it matches and what is
-/// below them.
-fn excluded(exclude: &[String], dir: &str) -> bool {
-    let parts = components(dir);
-    exclude.iter().any(|x| {
-        if is_glob(x) {
-            let pattern = components(x);
-            (1..=parts.len()).any(|n| glob_match(&pattern, &parts[..n]))
-        } else {
-            dir == x || dir.starts_with(&format!("{x}/"))
-        }
-    })
+/// Whether `[workspace] exclude` leaves `dir` out, as Cargo decides it: the
+/// path is below an `exclude` entry, and not below a `members` entry either
+/// (a member named by hand stays, whatever `exclude` says). Cargo reads both
+/// lists as literal paths, so a glob in either is not expanded.
+fn excluded(members: &[String], exclude: &[String], dir: &str) -> bool {
+    let under = |list: &[String]| list.iter().any(|x| x.is_empty() || dir == x || dir.starts_with(&format!("{x}/")));
+    under(exclude) && !under(members)
 }
 
-/// Every `path` of a dependency table (`[dependencies]`, `[target.*.dev-dependencies]`, ...).
-fn dependency_paths(table: &dyn toml_edit::TableLike, out: &mut Vec<String>) {
-    for key in ["dependencies", "dev-dependencies", "dev_dependencies", "build-dependencies", "build_dependencies"] {
-        if let Some(deps) = table.get(key).and_then(|d| d.as_table_like()) {
-            for (_, dep) in deps.iter() {
-                if let Some(path) = dep.as_table_like().and_then(|d| d.get("path")).and_then(|p| p.as_str()) {
-                    out.push(path.to_string());
-                }
-            }
+/// The `[workspace.dependencies]` path entries that apply to the package in
+/// `dir`: those of its nearest ancestor (itself included) whose manifest has a
+/// `[workspace]` table. A path dependency can be a workspace of its own, and
+/// Cargo then resolves its `workspace = true` dependencies there, not in the
+/// outer workspace.
+fn workspace_dep_paths(root: &Path, dir: &str) -> BTreeMap<String, String> {
+    let mut d = dir.to_string();
+    loop {
+        if let Ok((_, doc)) = read_toml(&root.join(join(&d, "Cargo.toml")))
+            && let Some(ws) = doc.get("workspace").and_then(|w| w.as_table_like())
+        {
+            let mut entries = Vec::new();
+            entry_paths(ws.get("dependencies").and_then(|e| e.as_table_like()), &mut entries);
+            return entries
+                .into_iter()
+                .filter_map(|(name, p)| Some((name, normalize(&Path::new(&d).join(&p))?)))
+                .collect();
+        }
+        match d.rsplit_once('/') {
+            Some((parent, _)) => d = parent.to_string(),
+            None if !d.is_empty() => d.clear(),
+            None => return BTreeMap::new(),
         }
     }
 }
@@ -484,9 +489,29 @@ fn discover(root: &Path, dir: &str) -> Vec<(String, String)> {
 }
 
 /// The targets of the package in `dir` (relative to `root`).
-fn package_targets(root: &Path, dir: &str, doc: &Toml, name: &str) -> Vec<Target> {
+///
+/// `ws_edition` is `[workspace.package] edition`, for a package whose own
+/// edition is inherited.
+fn package_targets(root: &Path, dir: &str, doc: &Toml, name: &str, ws_edition: Option<&str>) -> Vec<Target> {
     let pkg = doc.get("package").and_then(|p| p.as_table_like());
-    let auto = |key: &str| pkg.and_then(|p| p.get(key)).and_then(|v| v.as_bool()) != Some(false);
+    // Cargo's auto-discovery default: on, except that a 2015-edition package
+    // that manually defines a target of a kind does not discover that kind,
+    // unless an `autobins` (and so on) says otherwise. Any `bin` key counts,
+    // `[[bin]]` tables or an inline `bin = [...]`, even an empty one.
+    let edition = match pkg.and_then(|p| p.get("edition")) {
+        None => Some("2015"),
+        Some(v) => match v.as_str() {
+            Some(s) => Some(s),
+            None if v.get("workspace").and_then(|w| w.as_bool()) == Some(true) => ws_edition,
+            None => None,
+        },
+    };
+    let auto = |key: &str, section: &str| {
+        if let Some(v) = pkg.and_then(|p| p.get(key)).and_then(|v| v.as_bool()) {
+            return v;
+        }
+        !(edition == Some("2015") && doc.get(section).is_some())
+    };
     let exists = |rel: &str| root.join(dir).join(rel).is_file();
     let mut targets: Vec<Target> = Vec::new();
     let push = |targets: &mut Vec<Target>, kind, name: String, rel: &str| {
@@ -510,7 +535,7 @@ fn package_targets(root: &Path, dir: &str, doc: &Toml, name: &str) -> Vec<Target
         let kind = if proc_macro { TargetKind::ProcMacro } else { TargetKind::Lib };
         let lib_name = str_key(lib, "name").unwrap_or(&crate_name).to_string();
         push(&mut targets, kind, lib_name, str_key(lib, "path").unwrap_or("src/lib.rs"));
-    } else if auto("autolib") && exists("src/lib.rs") {
+    } else if auto("autolib", "lib") && exists("src/lib.rs") {
         push(&mut targets, TargetKind::Lib, crate_name, "src/lib.rs");
     }
 
@@ -545,7 +570,7 @@ fn package_targets(root: &Path, dir: &str, doc: &Toml, name: &str) -> Vec<Target
             declared.push((tname.to_string(), rel));
         }
         let mut found = Vec::new();
-        if auto(auto_key) {
+        if auto(auto_key, key) {
             if kind == TargetKind::Bin && exists("src/main.rs") {
                 found.push((name.to_string(), "src/main.rs".to_string()));
             }
@@ -580,22 +605,35 @@ fn entry_paths(table: Option<&dyn toml_edit::TableLike>, out: &mut Vec<(String, 
 }
 
 /// The directories (relative to the root) of the path dependencies of the
-/// manifest in `dir`.
-fn dependency_dirs(dir: &str, doc: &Toml, manifest_rel: &str) -> Vec<String> {
-    let mut paths = Vec::new();
-    dependency_paths(doc.as_table(), &mut paths);
+/// manifest in `dir`, including the ones a dependency inherits from
+/// `[workspace.dependencies]` with `workspace = true`.
+fn dependency_dirs(root: &Path, dir: &str, doc: &Toml, manifest_rel: &str) -> Vec<String> {
+    let ws_deps = workspace_dep_paths(root, dir);
+    let mut dirs = Vec::new();
+    let mut add = |table: &dyn toml_edit::TableLike| {
+        for key in ["dependencies", "dev-dependencies", "dev_dependencies", "build-dependencies", "build_dependencies"] {
+            let Some(deps) = table.get(key).and_then(|d| d.as_table_like()) else { continue };
+            for (name, dep) in deps.iter() {
+                let Some(dep) = dep.as_table_like() else { continue };
+                if let Some(p) = dep.get("path").and_then(|p| p.as_str()) {
+                    match normalize(&Path::new(dir).join(p)) {
+                        Some(d) => dirs.push(d),
+                        None => eprintln!("forge docker: warning: {p} (from {manifest_rel}) is outside the workspace; the recipe leaves it out"),
+                    }
+                } else if dep.get("workspace").and_then(|w| w.as_bool()) == Some(true)
+                    && let Some(d) = ws_deps.get(name)
+                {
+                    dirs.push(d.clone());
+                }
+            }
+        }
+    };
+    add(doc.as_table());
     if let Some(targets) = doc.get("target").and_then(|t| t.as_table_like()) {
         for (_, t) in targets.iter() {
             if let Some(t) = t.as_table_like() {
-                dependency_paths(t, &mut paths);
+                add(t);
             }
-        }
-    }
-    let mut dirs = Vec::new();
-    for p in paths {
-        match normalize(&Path::new(dir).join(&p)) {
-            Some(d) => dirs.push(d),
-            None => eprintln!("forge docker: warning: {p} (from {manifest_rel}) is outside the workspace; the recipe leaves it out"),
         }
     }
     dirs
@@ -639,6 +677,8 @@ fn package_sources(root: &Path, dir: &str, files: &mut BTreeMap<String, String>)
 pub fn prepare(manifest: &Path) -> Result<Recipe, String> {
     let root = manifest.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
     let (root_text, root_doc) = read_toml(manifest)?;
+    // What `edition.workspace = true` inherits.
+    let ws_edition = root_doc.get("workspace").and_then(|w| w.get("package")).and_then(|p| p.get("edition")).and_then(|e| e.as_str());
     let mut recipe = Recipe::default();
     recipe.files.insert("Cargo.toml".into(), root_text);
     for file in ROOT_FILES {
@@ -656,19 +696,20 @@ pub fn prepare(manifest: &Path) -> Result<Recipe, String> {
     }
     let mut root_paths = Vec::new();
     if let Some(ws) = root_doc.get("workspace").and_then(|w| w.as_table_like()) {
-        let exclude: Vec<String> = ws
-            .get("exclude")
-            .and_then(|e| e.as_array())
-            .map(|a| a.iter().filter_map(|v| v.as_str()).filter_map(|s| normalize(Path::new(s))).collect())
-            .unwrap_or_default();
-        let members = ws.get("members").and_then(|m| m.as_array());
-        for pattern in members.into_iter().flatten().filter_map(|v| v.as_str()) {
+        let paths = |key: &str| -> Vec<String> {
+            ws.get(key)
+                .and_then(|e| e.as_array())
+                .map(|a| a.iter().filter_map(|v| v.as_str()).filter_map(|s| normalize(Path::new(s))).collect())
+                .unwrap_or_default()
+        };
+        let (member_paths, exclude) = (paths("members"), paths("exclude"));
+        for pattern in ws.get("members").and_then(|m| m.as_array()).into_iter().flatten().filter_map(|v| v.as_str()) {
             for dir in expand_members(root, pattern) {
                 let Some(dir) = normalize(Path::new(&dir)) else {
                     eprintln!("forge docker: warning: member {pattern} is outside the workspace; the recipe leaves it out");
                     continue;
                 };
-                if !excluded(&exclude, &dir) && root.join(&dir).join("Cargo.toml").is_file() {
+                if !excluded(&member_paths, &exclude, &dir) && root.join(&dir).join("Cargo.toml").is_file() {
                     queue.push(dir);
                 }
             }
@@ -685,22 +726,19 @@ pub fn prepare(manifest: &Path) -> Result<Recipe, String> {
     for (name, p) in root_paths.iter().cloned().chain(patches.iter().cloned()) {
         let is_patch = patches.iter().any(|(n, q)| *n == name && *q == p);
         match normalize(Path::new(&p)) {
+            // A `[workspace.dependencies]` path joins the queue where a package
+            // inherits it (`workspace = true`): Cargo only makes it a member then.
             Some(dir) => {
                 if is_patch {
                     real_queue.push(dir.clone());
+                    queue.push(dir);
                 }
-                queue.push(dir);
             }
             None => eprintln!("forge docker: warning: {p} is outside the workspace; the recipe leaves it out"),
         }
     }
 
-    let mut ws_dep_paths: BTreeMap<String, String> = BTreeMap::new();
-    for (name, p) in &root_paths {
-        if let Some(dir) = normalize(Path::new(p)) {
-            ws_dep_paths.insert(name.clone(), dir);
-        }
-    }
+    let canonical_root = fs::canonicalize(root).ok();
 
     // The patches and what they depend on by path (including `workspace = true`
     // path dependencies inherited from `[workspace.dependencies]`): kept whole.
@@ -710,27 +748,12 @@ pub fn prepare(manifest: &Path) -> Result<Recipe, String> {
             continue;
         }
         let manifest_rel = join(&dir, "Cargo.toml");
-        if let Ok((_, doc)) = read_toml(&root.join(&manifest_rel)) {
-            real_queue.extend(dependency_dirs(&dir, &doc, &manifest_rel));
-            let mut add_ws = |table: Option<&dyn toml_edit::TableLike>| {
-                for (dep_key, item) in table.into_iter().flat_map(|t| t.iter()) {
-                    if item.as_table_like().and_then(|t| t.get("workspace")).and_then(|w| w.as_bool()) == Some(true)
-                        && let Some(dep_dir) = ws_dep_paths.get(dep_key)
-                    {
-                        real_queue.push(dep_dir.clone());
-                    }
-                }
-            };
-            for sec in ["dependencies", "dev-dependencies", "build-dependencies"] {
-                add_ws(doc.get(sec).and_then(|v| v.as_table_like()));
-            }
-            if let Some(targets) = doc.get("target").and_then(|t| t.as_table_like()) {
-                for (_, cfg) in targets.iter() {
-                    for sec in ["dependencies", "dev-dependencies", "build-dependencies"] {
-                        add_ws(cfg.as_table_like().and_then(|t| t.get(sec)).and_then(|v| v.as_table_like()));
-                    }
-                }
-            }
+        let path = root.join(&manifest_rel);
+        if !dir.is_empty() && !inside_root(canonical_root.as_deref(), &path) {
+            continue;
+        }
+        if let Ok((_, doc)) = read_toml(&path) {
+            real_queue.extend(dependency_dirs(root, &dir, &doc, &manifest_rel));
         }
     }
 
@@ -746,8 +769,12 @@ pub fn prepare(manifest: &Path) -> Result<Recipe, String> {
             eprintln!("forge docker: warning: {} does not exist; the recipe leaves it out", path.display());
             continue;
         }
+        if !dir.is_empty() && !inside_root(canonical_root.as_deref(), &path) {
+            eprintln!("forge docker: warning: {dir} is outside the workspace; the recipe leaves it out");
+            continue;
+        }
         let (text, doc) = read_toml(&path)?;
-        queue.extend(dependency_dirs(&dir, &doc, &manifest_rel));
+        queue.extend(dependency_dirs(root, &dir, &doc, &manifest_rel));
         recipe.files.insert(manifest_rel.clone(), text);
         let Some(name) = doc.get("package").and_then(|p| p.as_table_like()).and_then(|p| str_key(p, "name")) else {
             continue;
@@ -761,7 +788,7 @@ pub fn prepare(manifest: &Path) -> Result<Recipe, String> {
             package_sources(root, &dir, &mut recipe.files)?;
             continue;
         }
-        let targets = package_targets(root, &dir, &doc, name);
+        let targets = package_targets(root, &dir, &doc, name, ws_edition);
         packages.insert(manifest_rel.clone(), Package { name: name.to_string(), manifest: manifest_rel, targets });
     }
     recipe.packages = packages.into_values().collect();
@@ -1662,7 +1689,7 @@ fn image_name(name: &str) -> String {
 
 /// `docker build` arguments for `forge docker build <args>`.
 fn docker_build_args(args: &[String], default_tag: impl FnOnce(&Path) -> String) -> Result<Vec<String>, String> {
-    let (mut tag, mut file, mut platform, mut context, mut forge_src) = (None, None, None, None, None);
+    let (mut tags, mut file, mut platform, mut context, mut forge_src) = (Vec::new(), None, None, None, None);
     let mut passthrough = Vec::new();
     let mut i = 0;
     while i < args.len() {
@@ -1672,9 +1699,9 @@ fn docker_build_args(args: &[String], default_tag: impl FnOnce(&Path) -> String)
             break;
         }
         if let Some(v) = take_value(args, &mut i, "--tag")? {
-            tag = Some(v);
+            tags.push(v);
         } else if let Some(v) = take_value(args, &mut i, "-t")? {
-            tag = Some(v);
+            tags.push(v);
         } else if let Some(v) = take_value(args, &mut i, "--file")? {
             file = Some(v);
         } else if let Some(v) = take_value(args, &mut i, "-f")? {
@@ -1695,8 +1722,13 @@ fn docker_build_args(args: &[String], default_tag: impl FnOnce(&Path) -> String)
     if !Path::new(&file).is_file() {
         return Err(format!("{file} not found: run `forge docker init` first"));
     }
-    let tag = tag.unwrap_or_else(|| default_tag(Path::new(&context)));
-    let mut out = vec!["build".to_string(), "--file".into(), file, "--tag".into(), tag];
+    if tags.is_empty() {
+        tags.push(default_tag(Path::new(&context)));
+    }
+    let mut out = vec!["build".to_string(), "--file".into(), file];
+    for tag in tags {
+        out.extend(["--tag".into(), tag]);
+    }
     if let Some(p) = platform {
         out.extend(["--platform".into(), p]);
     }
@@ -1775,6 +1807,19 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn subcommand_help_prints_the_usage() {
+        let a = |s: &str| s.split_whitespace().map(String::from).collect::<Vec<_>>();
+        for sub in ["init", "build", "prepare", "cook"] {
+            for help in ["--help", "-h"] {
+                assert_eq!(cmd(&a(&format!("{sub} {help}"))), 0, "forge docker {sub} {help}");
+            }
+        }
+        assert_eq!(cmd(&a("cook --release --help")), 0);
+        assert_eq!(cmd(&a("cook --bogus")), 1);
+        assert_eq!(cmd(&a("nope --help")), 2);
     }
 
     const WORKSPACE: &[(&str, &str)] = &[
@@ -1886,6 +1931,94 @@ mod tests {
         use TargetKind::*;
         let t = |k, n: &str, p: &str| (k, n.to_string(), p.to_string());
         assert_eq!(targets(&r, "solo"), [t(Lib, "solo_lib", "lib/mod.rs"), t(Bin, "a", "src/bin/a/main.rs"), t(Bin, "b", "tools/b.rs")]);
+    }
+
+    #[test]
+    fn auto_discovery_defaults_follow_the_edition() {
+        let d = Dir::new("auto-targets");
+        d.write(&[
+            ("src/main.rs", "fn main() {}\n"),
+            ("src/bin/extra.rs", "fn main() {}\n"),
+            ("src/declared.rs", "fn main() {}\n"),
+            ("tests/extra.rs", "fn main() {}\n"),
+            ("tests/declared.rs", "fn main() {}\n"),
+        ]);
+        use TargetKind::*;
+        let t = |k, n: &str, p: &str| (k, n.to_string(), p.to_string());
+        // 2015: a manually defined target of a kind turns that kind's
+        // auto-discovery off by default.
+        d.write(&[("Cargo.toml", "[package]\nname = \"old\"\nversion = \"0.1.0\"\n[[bin]]\nname = \"declared-bin\"\npath = \"src/declared.rs\"\n[[test]]\nname = \"declared-test\"\npath = \"tests/declared.rs\"\n")]);
+        let r = prepare(&d.0.join("Cargo.toml")).unwrap();
+        assert_eq!(targets(&r, "old"), [t(Bin, "declared-bin", "src/declared.rs"), t(Test, "declared-test", "tests/declared.rs")]);
+        // 2018 and later always discover.
+        d.write(&[("Cargo.toml", "[package]\nname = \"new\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[[bin]]\nname = \"declared-bin\"\npath = \"src/declared.rs\"\n[[test]]\nname = \"declared-test\"\npath = \"tests/declared.rs\"\n")]);
+        let r = prepare(&d.0.join("Cargo.toml")).unwrap();
+        assert_eq!(
+            targets(&r, "new"),
+            [
+                t(Bin, "declared-bin", "src/declared.rs"),
+                t(Bin, "extra", "src/bin/extra.rs"),
+                t(Bin, "new", "src/main.rs"),
+                t(Test, "declared-test", "tests/declared.rs"),
+                t(Test, "extra", "tests/extra.rs"),
+            ]
+        );
+        // An explicit `autobins` still wins.
+        d.write(&[("Cargo.toml", "[package]\nname = \"forced\"\nversion = \"0.1.0\"\nautobins = true\n[[bin]]\nname = \"declared-bin\"\npath = \"src/declared.rs\"\n")]);
+        let r = prepare(&d.0.join("Cargo.toml")).unwrap();
+        assert_eq!(
+            targets(&r, "forced"),
+            [
+                t(Bin, "declared-bin", "src/declared.rs"),
+                t(Bin, "extra", "src/bin/extra.rs"),
+                t(Bin, "forced", "src/main.rs"),
+                t(Test, "declared", "tests/declared.rs"),
+                t(Test, "extra", "tests/extra.rs"),
+            ]
+        );
+    }
+
+    #[test]
+    fn inline_target_arrays_turn_2015_auto_discovery_off_too() {
+        let d = Dir::new("inline-targets");
+        d.write(&[("src/lib.rs", ""), ("src/main.rs", "fn main() {}\n"), ("src/declared.rs", "fn main() {}\n"), ("src/bin/extra.rs", "fn main() {}\n")]);
+        use TargetKind::*;
+        let t = |k, n: &str, p: &str| (k, n.to_string(), p.to_string());
+        // As `cargo metadata` reports: `bin = [{ ... }]` declares a binary
+        // just as `[[bin]]` does.
+        d.write(&[("Cargo.toml", "bin = [{ name = \"declared\", path = \"src/declared.rs\" }]\n[package]\nname = \"inline\"\nversion = \"0.1.0\"\n")]);
+        let r = prepare(&d.0.join("Cargo.toml")).unwrap();
+        assert_eq!(targets(&r, "inline"), [t(Lib, "inline", "src/lib.rs"), t(Bin, "declared", "src/declared.rs")]);
+        // `bin = []` declares none, and still turns discovery off.
+        d.write(&[("Cargo.toml", "bin = []\n[package]\nname = \"empty\"\nversion = \"0.1.0\"\n")]);
+        let r = prepare(&d.0.join("Cargo.toml")).unwrap();
+        assert_eq!(targets(&r, "empty"), [t(Lib, "empty", "src/lib.rs")]);
+        // From 2018 on, neither does.
+        d.write(&[("Cargo.toml", "bin = []\n[package]\nname = \"later\"\nversion = \"0.1.0\"\nedition = \"2018\"\n")]);
+        let r = prepare(&d.0.join("Cargo.toml")).unwrap();
+        assert_eq!(targets(&r, "later"), [t(Lib, "later", "src/lib.rs"), t(Bin, "extra", "src/bin/extra.rs"), t(Bin, "later", "src/main.rs")]);
+    }
+
+    #[test]
+    fn inherited_edition_selects_the_auto_discovery_default() {
+        let d = Dir::new("inherited-edition");
+        d.write(&[
+            ("Cargo.toml", "[workspace]\nmembers = [\"m\"]\n[workspace.package]\nedition = \"2015\"\n"),
+            ("m/Cargo.toml", "[package]\nname = \"m\"\nversion = \"0.1.0\"\nedition.workspace = true\n[[bin]]\nname = \"declared\"\npath = \"src/declared.rs\"\n"),
+            ("m/src/main.rs", "fn main() {}\n"),
+            ("m/src/declared.rs", "fn main() {}\n"),
+            ("m/src/bin/extra.rs", "fn main() {}\n"),
+        ]);
+        use TargetKind::*;
+        let t = |k, n: &str, p: &str| (k, n.to_string(), p.to_string());
+        let r = prepare(&d.0.join("Cargo.toml")).unwrap();
+        assert_eq!(targets(&r, "m"), [t(Bin, "declared", "m/src/declared.rs")]);
+        d.write(&[("Cargo.toml", "[workspace]\nmembers = [\"m\"]\n[workspace.package]\nedition = \"2021\"\n")]);
+        let r = prepare(&d.0.join("Cargo.toml")).unwrap();
+        assert_eq!(
+            targets(&r, "m"),
+            [t(Bin, "declared", "m/src/declared.rs"), t(Bin, "extra", "m/src/bin/extra.rs"), t(Bin, "m", "m/src/main.rs")]
+        );
     }
 
     #[test]
@@ -2280,10 +2413,65 @@ mod tests {
         ]);
         let r = prepare(&d.0.join("Cargo.toml")).unwrap();
         let names: BTreeSet<&str> = r.packages.iter().map(|p| p.name.as_str()).collect();
-        assert_eq!(names, BTreeSet::from(["a", "c", "tool1"]));
+        // Cargo reads `exclude` literally: `crates/legacy/*` is no glob, so `crates/legacy/x` stays.
+        assert_eq!(names, BTreeSet::from(["a", "c", "x", "tool1"]));
         assert!(wildcard(b"[!a-c]x?", b"dxy") && !wildcard(b"[!a-c]x?", b"bxy") && wildcard(b"[ab]*", b"b1"));
-        assert!(glob_match(&["**", "c"], &["crates", "nested", "c"]) && glob_match(&["a", "**"], &["a"]));
-        assert!(!glob_match(&["*"], &["a", "b"]));
+    }
+
+    #[test]
+    fn exclude_is_literal_and_a_listed_member_stays() {
+        let pkg = |name: &str| format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\n");
+        let d = Dir::new("exclude-literal");
+        d.write(&[
+            // `crates/b*` is no glob to Cargo, and the hand-listed `crates/a`
+            // is a member although `exclude` names it.
+            ("Cargo.toml", "[workspace]\nmembers = [\"crates/*\", \"crates/a\"]\nexclude = [\"crates/a\", \"crates/b*\"]\n"),
+            ("crates/a/Cargo.toml", &pkg("a")),
+            ("crates/a/src/lib.rs", ""),
+            ("crates/b/Cargo.toml", &pkg("b")),
+            ("crates/b/src/lib.rs", ""),
+            ("crates/bb/Cargo.toml", &pkg("bb")),
+            ("crates/bb/src/lib.rs", ""),
+        ]);
+        let names = |r: &Recipe| -> Vec<String> { r.packages.iter().map(|p| p.name.clone()).collect() };
+        assert_eq!(names(&prepare(&d.0.join("Cargo.toml")).unwrap()), ["a", "b", "bb"]);
+        // Without the hand-listed member, `crates/a` is excluded.
+        d.write(&[("Cargo.toml", "[workspace]\nmembers = [\"crates/*\"]\nexclude = [\"crates/a\", \"crates/b*\"]\n")]);
+        assert_eq!(names(&prepare(&d.0.join("Cargo.toml")).unwrap()), ["b", "bb"]);
+    }
+
+    #[test]
+    fn a_workspace_dependency_no_one_inherits_is_not_a_package() {
+        let d = Dir::new("ws-dep-unused");
+        d.write(&[
+            ("Cargo.toml", "[workspace]\nmembers = [\"app\"]\nresolver = \"2\"\n[workspace.dependencies]\nhelper = { path = \"helper\" }\n"),
+            ("app/Cargo.toml", "[package]\nname = \"app\"\nversion = \"0.1.0\"\n"),
+            ("app/src/main.rs", "fn main() {}\n"),
+            ("helper/Cargo.toml", "[package]\nname = \"helper\"\nversion = \"0.1.0\"\n"),
+            ("helper/src/bin/helperbin.rs", "fn main() {}\n"),
+        ]);
+        let r = prepare(&d.0.join("Cargo.toml")).unwrap();
+        let names: Vec<&str> = r.packages.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(names, ["app"]);
+        assert!(!r.files.contains_key("helper/Cargo.toml"));
+        // The image ships the workspace's binary, not an unused dependency's.
+        assert_eq!(choose_bin(&r, None).unwrap(), "app");
+    }
+
+    #[test]
+    fn a_workspace_dependency_inherited_via_dev_dependencies_underscore_stays() {
+        let d = Dir::new("ws-dep-dev-underscore");
+        d.write(&[
+            ("Cargo.toml", "[workspace]\nmembers = [\"app\"]\nresolver = \"2\"\n[workspace.dependencies]\nhelper = { path = \"helper\" }\n"),
+            ("app/Cargo.toml", "[package]\nname = \"app\"\nversion = \"0.1.0\"\n[dev_dependencies]\nhelper = { workspace = true }\n"),
+            ("app/src/main.rs", "fn main() {}\n"),
+            ("helper/Cargo.toml", "[package]\nname = \"helper\"\nversion = \"0.1.0\"\n"),
+            ("helper/src/lib.rs", "pub fn help() {}\n"),
+        ]);
+        let r = prepare(&d.0.join("Cargo.toml")).unwrap();
+        let names: BTreeSet<&str> = r.packages.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(names, BTreeSet::from(["app", "helper"]));
+        assert!(r.files.contains_key("helper/Cargo.toml"));
     }
 
     #[test]
@@ -2308,6 +2496,40 @@ mod tests {
         let sk = materialize(&r, &out.0).unwrap();
         sk.remove_stubs();
         assert_eq!(fs::read_to_string(out.0.join("patches/serde/src/lib.rs")).unwrap(), "pub trait Serialize {}\n");
+    }
+
+    #[test]
+    fn a_path_dependency_that_is_a_workspace_inherits_from_it() {
+        let d = Dir::new("nested-workspace");
+        d.write(&[
+            ("Cargo.toml", "[package]\nname = \"app\"\nversion = \"0.1.0\"\n[dependencies]\nfoo = { path = \"vendor/foo\" }\n"),
+            ("src/main.rs", "fn main() {}\n"),
+            (
+                "vendor/foo/Cargo.toml",
+                "[package]\nname = \"foo\"\nversion = \"0.1.0\"\n[workspace]\n[workspace.dependencies]\nbar = { path = \"bar\" }\nunused = { path = \"unused\" }\n[dependencies]\nbar.workspace = true\n",
+            ),
+            ("vendor/foo/src/lib.rs", ""),
+            ("vendor/foo/bar/Cargo.toml", "[package]\nname = \"bar\"\nversion = \"0.1.0\"\n"),
+            ("vendor/foo/bar/src/lib.rs", ""),
+            ("vendor/foo/unused/Cargo.toml", "[package]\nname = \"unused\"\nversion = \"0.1.0\"\n"),
+            ("vendor/foo/unused/src/lib.rs", ""),
+        ]);
+        let r = prepare(&d.0.join("Cargo.toml")).unwrap();
+        let names: Vec<&str> = r.packages.iter().map(|p| p.name.as_str()).collect();
+        assert!(names.contains(&"bar"), "{names:?}");
+        // Only what foo inherits: an unused `[workspace.dependencies]` entry is no package.
+        assert!(!names.contains(&"unused"), "{names:?}");
+        // Cargo resolves the workspace the recipe rebuilds.
+        let out = Dir::new("nested-workspace-out");
+        materialize(&r, &out.0).unwrap();
+        let cargo = std::env::var_os("CARGO").unwrap_or_else(|| env!("CARGO").into());
+        let meta = Command::new(&cargo)
+            .args(["metadata", "--offline", "--format-version", "1", "--manifest-path"])
+            .arg(out.0.join("Cargo.toml"))
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&meta.stderr);
+        assert!(meta.status.success(), "cargo metadata failed: {stderr}");
     }
 
     #[test]
@@ -2359,6 +2581,10 @@ mod tests {
         assert_eq!(args, s(&expected));
         let args = docker_build_args(&s(&[&ctx]), |_| "x:latest".into()).unwrap();
         assert_eq!(args[4], "x:latest");
+        // `docker build --tag` is a list: every tag is kept, in order.
+        let args = docker_build_args(&s(&["-t", "me/app:1", "--tag=me/app:2", &ctx]), |_| unreachable!()).unwrap();
+        let expected = ["build", "--file", &file, "--tag", "me/app:1", "--tag", "me/app:2", &ctx];
+        assert_eq!(args, s(&expected));
         assert!(docker_build_args(&s(&["/nonexistent-forge-dir"]), |_| String::new()).unwrap_err().contains("forge docker init"));
         assert_eq!(image_name("My_Crate!"), "my_crate");
         assert_eq!(image_name("--"), "app");
@@ -2381,14 +2607,6 @@ mod tests {
         }
     }
 
-    fn glob_reference(pattern: &[&str], path: &[&str]) -> bool {
-        match pattern.split_first() {
-            None => path.is_empty(),
-            Some((&"**", rest)) => (0..=path.len()).any(|skip| glob_reference(rest, &path[skip..])),
-            Some((p, rest)) => path.split_first().is_some_and(|(n, tail)| wildcard_reference(p.as_bytes(), n.as_bytes()) && glob_reference(rest, tail)),
-        }
-    }
-
     #[test]
     fn globs_match_like_the_recursive_matcher() {
         let mut rng = crate::fuzz::Rng::new(0x610b);
@@ -2398,11 +2616,6 @@ mod tests {
             let p = word(&mut rng, 9, alphabet);
             let n = word(&mut rng, 7, b"ab[]-");
             assert_eq!(wildcard(p.as_bytes(), n.as_bytes()), wildcard_reference(p.as_bytes(), n.as_bytes()), "{p:?} {n:?}");
-            let gp = word(&mut rng, 12, b"a*/");
-            let gn = word(&mut rng, 10, b"ab/");
-            let gp = gp.replace("**", "/**/");
-            let (gp, gn) = (components(&gp), components(&gn));
-            assert_eq!(glob_match(&gp, &gn), glob_reference(&gp, &gn), "{gp:?} {gn:?}");
         }
     }
 
@@ -2414,9 +2627,116 @@ mod tests {
         let pattern = "*a".repeat(5_000) + "b";
         assert!(!wildcard(pattern.as_bytes(), name.as_bytes()));
         assert!(wildcard(&b"*".repeat(1 << 20), b"x"));
-        let comps: Vec<&str> = std::iter::repeat_n("a", 10_000).collect();
-        let mut pat: Vec<&str> = std::iter::repeat_n("**", 5_000).collect();
-        pat.push("b");
-        assert!(!glob_match(&pat, &comps));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_member_behind_a_symlinked_directory_is_found() {
+        let cargo = std::env::var_os("CARGO").unwrap_or_else(|| env!("CARGO").into());
+        for (tag, pattern) in [("literal", "crates/x"), ("glob", "crates/*")] {
+            let d = Dir::new(&format!("symlink-member-{tag}"));
+            d.write(&[
+                ("Cargo.toml", &format!("[workspace]\nmembers = [\"{pattern}\"]\n")),
+                ("shared/x/Cargo.toml", "[package]\nname = \"x\"\nversion = \"0.1.0\"\nedition = \"2021\"\n"),
+                ("shared/x/src/lib.rs", ""),
+            ]);
+            fs::create_dir_all(d.0.join("crates")).unwrap();
+            std::os::unix::fs::symlink(d.0.join("shared/x"), d.0.join("crates/x")).unwrap();
+            let r = prepare(&d.0.join("Cargo.toml")).unwrap();
+            let names: Vec<&str> = r.packages.iter().map(|p| p.name.as_str()).collect();
+            assert_eq!(names, ["x"], "{tag}");
+            assert!(r.files.contains_key("crates/x/Cargo.toml"), "{tag}: {:?}", r.files.keys().collect::<Vec<_>>());
+            assert!(!r.files.contains_key("shared/x/Cargo.toml"), "{tag}");
+            assert_eq!(r.packages[0].manifest, "crates/x/Cargo.toml", "{tag}");
+            // Materialize into a genuinely empty directory (no pre-existing symlink),
+            // as in a Docker builder stage, and verify Cargo loads the workspace.
+            let out = Dir::new(&format!("symlink-member-out-{tag}"));
+            materialize(&r, &out.0).unwrap();
+            assert!(out.0.join("crates/x/Cargo.toml").is_file(), "{tag}");
+            assert!(out.0.join("crates/x/src/lib.rs").is_file(), "{tag}");
+            let meta = Command::new(&cargo)
+                .args(["metadata", "--no-deps", "--offline", "--format-version", "1", "--manifest-path"])
+                .arg(out.0.join("Cargo.toml"))
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&meta.stdout);
+            let stderr = String::from_utf8_lossy(&meta.stderr);
+            assert!(meta.status.success(), "{tag}: cargo metadata failed:\n{stdout}{stderr}");
+            assert!(stdout.contains("\"name\":\"x\""), "{tag}: {stdout}");
+        }
+        // `**` also traverses a symlinked intermediate directory.
+        let d = Dir::new("symlink-member-globstar");
+        d.write(&[
+            ("Cargo.toml", "[workspace]\nmembers = [\"crates/**/x\"]\n"),
+            ("shared/x/Cargo.toml", "[package]\nname = \"x\"\nversion = \"0.1.0\"\nedition = \"2021\"\n"),
+            ("shared/x/src/lib.rs", ""),
+        ]);
+        fs::create_dir_all(d.0.join("crates")).unwrap();
+        std::os::unix::fs::symlink(d.0.join("shared"), d.0.join("crates/link")).unwrap();
+        let r = prepare(&d.0.join("Cargo.toml")).unwrap();
+        let names: Vec<&str> = r.packages.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(names, ["x"]);
+        assert!(r.files.contains_key("crates/link/x/Cargo.toml"));
+        let out = Dir::new("symlink-member-out-globstar");
+        materialize(&r, &out.0).unwrap();
+        let meta = Command::new(&cargo)
+            .args(["metadata", "--no-deps", "--offline", "--format-version", "1", "--manifest-path"])
+            .arg(out.0.join("Cargo.toml"))
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&meta.stdout);
+        let stderr = String::from_utf8_lossy(&meta.stderr);
+        assert!(meta.status.success(), "globstar: cargo metadata failed:\n{stdout}{stderr}");
+        assert!(stdout.contains("\"name\":\"x\""), "globstar: {stdout}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlink_cycle_and_broken_symlink_are_handled() {
+        let d = Dir::new("symlink-cycle");
+        d.write(&[
+            ("Cargo.toml", "[workspace]\nmembers = [\"crates/**\"]\n"),
+            ("crates/a/Cargo.toml", "[package]\nname = \"a\"\nversion = \"0.1.0\"\n"),
+            ("crates/a/src/lib.rs", ""),
+        ]);
+        // crates/loop is the workspace root again: ** must not walk it forever.
+        std::os::unix::fs::symlink(&d.0, d.0.join("crates/loop")).unwrap();
+        // A broken symlink must be ignored cleanly by both glob and literal expansion.
+        std::os::unix::fs::symlink(d.0.join("does-not-exist"), d.0.join("crates/broken")).unwrap();
+        let found = expand_members(&d.0, "crates/**");
+        assert!(found.contains(&"crates/a".to_string()), "{found:?}");
+        assert!(!found.contains(&"crates/broken".to_string()), "{found:?}");
+        assert!(found.len() < 20, "{found:?}");
+        for pattern in ["crates/*", "crates/**", "crates/broken"] {
+            let ws = format!("[workspace]\nmembers = [\"crates/a\", \"{pattern}\"]\n");
+            fs::write(d.0.join("Cargo.toml"), ws).unwrap();
+            let r = prepare(&d.0.join("Cargo.toml")).unwrap();
+            let names: Vec<&str> = r.packages.iter().map(|p| p.name.as_str()).collect();
+            assert_eq!(names, ["a"], "{pattern}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlink_escaping_the_workspace_is_left_out() {
+        let outside = Dir::new("symlink-outside-pkg");
+        outside.write(&[
+            ("Cargo.toml", "[package]\nname = \"ext\"\nversion = \"0.1.0\"\n"),
+            ("src/lib.rs", ""),
+        ]);
+        let d = Dir::new("symlink-escape-ws");
+        d.write(&[
+            ("Cargo.toml", "[workspace]\nmembers = [\"crates/*\"]\n"),
+            ("crates/ok/Cargo.toml", "[package]\nname = \"ok\"\nversion = \"0.1.0\"\n"),
+            ("crates/ok/src/lib.rs", ""),
+        ]);
+        std::os::unix::fs::symlink(&outside.0, d.0.join("crates/ext")).unwrap();
+        for pattern in ["crates/*", "crates/ext", "crates/**"] {
+            fs::write(d.0.join("Cargo.toml"), format!("[workspace]\nmembers = [\"crates/ok\", \"{pattern}\"]\n")).unwrap();
+            let r = prepare(&d.0.join("Cargo.toml")).unwrap();
+            let names: Vec<&str> = r.packages.iter().map(|p| p.name.as_str()).collect();
+            assert_eq!(names, ["ok"], "{pattern}");
+            assert!(!r.files.contains_key("crates/ext/Cargo.toml"), "{pattern}");
+        }
     }
 }

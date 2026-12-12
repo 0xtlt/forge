@@ -51,7 +51,9 @@ impl LocalOp {
     }
 }
 
-/// A control instruction of the body, for the liveness of the locals.
+/// A control instruction of the body, for the liveness of the locals. A
+/// `try_table` is a [`Ctl::Block`] (its block type follows its opcode too)
+/// with [`Ctl::Catch`] edges inside.
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 pub(crate) enum Ctl {
     Block,
@@ -66,6 +68,12 @@ pub(crate) enum Ctl {
     BrTable { start: u32, len: u32 },
     /// `return` or `unreachable`: control leaves the function.
     Exit,
+    /// Not an instruction: from here inside a `try_table`, an exception
+    /// may take control to the label this many levels up (the label of a
+    /// catch clause, counted from here), or execution goes on. Recorded
+    /// around what the `try_table` runs, so that what its landing pad
+    /// reads is live across it.
+    Catch(u32),
 }
 
 #[derive(Copy, Clone, Debug)]
@@ -288,7 +296,7 @@ pub(crate) fn compact(
         prev = Some((b, y.off + y.len()));
     }
 
-    const TYPES: [ValType; 5] = [ValType::I32, ValType::I64, ValType::F32, ValType::F64, ValType::V128];
+    const TYPES: [ValType; 6] = [ValType::I32, ValType::I64, ValType::F32, ValType::F64, ValType::V128, ValType::ExnRef];
     let rank = |t: ValType| TYPES.iter().position(|&x| x == t).unwrap();
 
     // Accesses left on each colour.
@@ -647,12 +655,15 @@ fn fold_ifs(code: Vec<u8>, relocs: &mut [Reloc], ctl: &[CtlOp], cmps: &[u32]) ->
         }
         // `cmp; if; <body>; br $k; end` right before the enclosing void block's `end`:
         // `!cmp; br_if 0; <body>; br $(k - 1)` (dropping `br $(k - 1)` when it falls through).
+        // Restrict to `Ctl::Block` so we never synthesize a branch targeting an `if` label
+        // (Binaryen 129's `IRBuilder` leaves a wrapped `if ... else ... end` with an unset
+        // `end` span, aborting `wasm-opt --debuginfo`).
         if let Ctl::Br(k) = b.kind
             && k >= 1
             && b.off > a.off + 2
             && !open.last().unwrap().1
             && open.len() >= 2
-            && open[open.len() - 2].0 != Ctl::Loop
+            && open[open.len() - 2].0 == Ctl::Block
             && !open[open.len() - 2].1
             && a.off >= 1
             && let Some(&end) = ctl.get(j + 2)
@@ -849,7 +860,7 @@ fn assign(ops: &[LocalOp], kept: &[usize], ctl: &[CtlOp], targets: &[u32], np: u
                 s.push(next);
             }
             Ctl::Br(d) => s.extend(target(&stack, d)),
-            Ctl::BrIf(d) => {
+            Ctl::BrIf(d) | Ctl::Catch(d) => {
                 s.push(next);
                 s.extend(target(&stack, d));
             }
@@ -1114,5 +1125,100 @@ mod tests {
             assert_eq!(actions[2] == Action::Remove, removable);
             assert_eq!(len, [0, 0, 0, 2]);
         }
+    }
+
+    #[test]
+    fn fold_ifs_only_targets_enclosing_block_not_if() {
+        // Enclosing `block`: `cmp; if; <body>; br 1; end` right before `end` folds to `!cmp; br_if 0; <body>`.
+        let block_code = vec![
+            op::BLOCK, op::BLOCK_VOID, // 0..2
+            op::I32_EQ,                // 2
+            op::IF, op::BLOCK_VOID,    // 3..5
+            op::NOP,                   // 5
+            op::BR, 1,                 // 6..8
+            op::END,                   // 8
+            op::END,                   // 9
+            op::END,                   // 10
+        ];
+        let block_ctl = [
+            CtlOp { off: 0, kind: Ctl::Block },
+            CtlOp { off: 3, kind: Ctl::If },
+            CtlOp { off: 6, kind: Ctl::Br(1) },
+            CtlOp { off: 8, kind: Ctl::End },
+            CtlOp { off: 9, kind: Ctl::End },
+            CtlOp { off: 10, kind: Ctl::End },
+        ];
+        let (folded_block, removed) = fold_ifs(block_code, &mut [], &block_ctl, &[2]);
+        assert!(removed > 0, "expected fold inside enclosing `block`: {folded_block:02x?}");
+        assert_eq!(folded_block, [op::BLOCK, op::BLOCK_VOID, op::I32_NE, op::BR_IF, 0, op::NOP, op::END, op::END]);
+        let mut with_locals = vec![0];
+        with_locals.extend_from_slice(&folded_block);
+        crate::shrink::check_no_branch_to_if(&with_locals).unwrap();
+
+        // Enclosing `if ... else ... end`: must NOT fold into `br_if 0` targeting the outer `if`.
+        let if_else_code = vec![
+            op::BLOCK, op::BLOCK_VOID, // 0..2
+            op::IF, op::BLOCK_VOID,    // 2..4
+            op::NOP,                   // 4
+            op::ELSE,                  // 5
+            op::I32_EQ,                // 6
+            op::IF, op::BLOCK_VOID,    // 7..9
+            op::NOP,                   // 9
+            op::BR, 2,                 // 10..12 (jumps past trailing `nop` to outer `block`)
+            op::END,                   // 12
+            op::END,                   // 13
+            op::NOP,                   // 14
+            op::END,                   // 15
+            op::END,                   // 16
+        ];
+        let if_else_ctl = [
+            CtlOp { off: 0, kind: Ctl::Block },
+            CtlOp { off: 2, kind: Ctl::If },
+            CtlOp { off: 5, kind: Ctl::Else },
+            CtlOp { off: 7, kind: Ctl::If },
+            CtlOp { off: 10, kind: Ctl::Br(2) },
+            CtlOp { off: 12, kind: Ctl::End },
+            CtlOp { off: 13, kind: Ctl::End },
+            CtlOp { off: 15, kind: Ctl::End },
+            CtlOp { off: 16, kind: Ctl::End },
+        ];
+        let (out_if_else, removed) = fold_ifs(if_else_code.clone(), &mut [], &if_else_ctl, &[6]);
+        assert_eq!(removed, 0, "must not fold into `br_if 0` targeting enclosing `if ... else`: {out_if_else:02x?}");
+        assert_eq!(out_if_else, if_else_code);
+        let mut with_locals = vec![0];
+        with_locals.extend_from_slice(&out_if_else);
+        crate::shrink::check_no_branch_to_if(&with_locals).unwrap();
+
+        // Enclosing `if ... end` without `else`: must NOT fold into `br_if 0` targeting the outer `if`
+        // (walrus / wasm-bindgen materializes an empty `else` arm on it).
+        let if_only_code = vec![
+            op::BLOCK, op::BLOCK_VOID, // 0..2
+            op::IF, op::BLOCK_VOID,    // 2..4
+            op::I32_EQ,                // 4
+            op::IF, op::BLOCK_VOID,    // 5..7
+            op::NOP,                   // 7
+            op::BR, 2,                 // 8..10 (jumps past trailing `nop` to outer `block`)
+            op::END,                   // 10
+            op::END,                   // 11
+            op::NOP,                   // 12
+            op::END,                   // 13
+            op::END,                   // 14
+        ];
+        let if_only_ctl = [
+            CtlOp { off: 0, kind: Ctl::Block },
+            CtlOp { off: 2, kind: Ctl::If },
+            CtlOp { off: 5, kind: Ctl::If },
+            CtlOp { off: 8, kind: Ctl::Br(2) },
+            CtlOp { off: 10, kind: Ctl::End },
+            CtlOp { off: 11, kind: Ctl::End },
+            CtlOp { off: 13, kind: Ctl::End },
+            CtlOp { off: 14, kind: Ctl::End },
+        ];
+        let (out_if_only, removed) = fold_ifs(if_only_code.clone(), &mut [], &if_only_ctl, &[4]);
+        assert_eq!(removed, 0, "must not fold into `br_if 0` targeting enclosing `if`: {out_if_only:02x?}");
+        assert_eq!(out_if_only, if_only_code);
+        let mut with_locals = vec![0];
+        with_locals.extend_from_slice(&out_if_only);
+        crate::shrink::check_no_branch_to_if(&with_locals).unwrap();
     }
 }

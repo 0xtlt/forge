@@ -23,7 +23,7 @@
 //! binary to list, and are not run here.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::io::{IsTerminal, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
@@ -43,7 +43,7 @@ const TIMEOUT_GRACE: Duration = Duration::from_millis(500);
 /// test still writes) before that child is killed.
 const LEAK_GRACE: Duration = Duration::from_millis(200);
 /// How long a binary gets to list its tests.
-const LIST_TIMEOUT: Duration = Duration::from_secs(60);
+const LIST_TIMEOUT: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 60 });
 
 /// The name of a binary run as one test.
 const WHOLE: &str = "(the whole binary)";
@@ -127,6 +127,58 @@ fn number<T: std::str::FromStr>(flag: &str, text: &str) -> Result<T, String> {
     text.parse().map_err(|_| format!("{flag}: `{text}` is not a number"))
 }
 
+/// Cargo lets short options cluster: `-qv` is `-q -v`, and the value of one
+/// that takes a value ends the cluster (`-qp app` and `-qpapp` are
+/// `-q -p app`). A cluster is expanded only when it starts with a flag this
+/// parser reads (`-q`, `-v`, `-r`, `-h`): one that starts with an option that
+/// takes a value (`-pfoo`) is already read as it is, and an unknown one is
+/// Cargo's to reject.
+fn expand_short_options(args: &[String]) -> Vec<String> {
+    const FLAGS: &[char] = &['q', 'v', 'r', 'h'];
+    const VALUES: &[char] = &['j', 'p', 'F', 'm', 'Z', 'C'];
+    let mut out = Vec::with_capacity(args.len());
+    let mut rest = args;
+    while let Some((arg, tail)) = rest.split_first() {
+        rest = tail;
+        if arg == "--" {
+            out.push(arg.clone());
+            out.extend(tail.iter().cloned());
+            break;
+        }
+        let Some(cluster) = arg.strip_prefix('-').filter(|c| !c.is_empty() && !arg.starts_with("--")) else {
+            out.push(arg.clone());
+            continue;
+        };
+        let chars: Vec<char> = cluster.chars().collect();
+        // Only a real cluster, and only one that starts with a flag.
+        let mut known = chars.len() > 1 && FLAGS.contains(&chars[0]);
+        let mut parts = Vec::new();
+        for (k, &c) in chars.iter().enumerate() {
+            if FLAGS.contains(&c) {
+                parts.push(format!("-{c}"));
+            } else if VALUES.contains(&c) {
+                parts.push(format!("-{c}"));
+                let rest: String = chars[k + 1..].iter().collect();
+                // Cargo drops the `=` between a short option and its value.
+                let value = rest.strip_prefix('=').unwrap_or(&rest);
+                if !value.is_empty() || rest.starts_with('=') {
+                    parts.push(value.to_string());
+                }
+                break;
+            } else {
+                known = false;
+                break;
+            }
+        }
+        if known {
+            out.extend(parts);
+        } else {
+            out.push(arg.clone());
+        }
+    }
+    out
+}
+
 /// Splits `forge <args>` (a `test --fast` command line) into what the
 /// runner, cargo and the test binaries get.
 pub fn parse(args: &[String]) -> Result<Options, String> {
@@ -151,6 +203,10 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
         doc: false,
         help: false,
     };
+    // Cargo clusters short options (`-qv`, `-qp app`): read them as the
+    // separate arguments they stand for, up to `--`.
+    let expanded = expand_short_options(args);
+    let args = expanded.as_slice();
     let mut subcommand = false;
     let mut i = 0;
     while i < args.len() {
@@ -171,6 +227,11 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
                 args.get(i - 1).cloned().ok_or_else(|| format!("{flag} needs a value"))
             }
         };
+        if attached.is_some()
+            && matches!(flag, "--fast" | "--fail-fast" | "--no-fail-fast" | "--ignored" | "--include-ignored" | "--list" | "--no-capture" | "--nocapture" | "-h" | "--help")
+        {
+            return Err(format!("{flag} does not take a value"));
+        }
         match flag {
             "--fast" => {}
             "-j" | "--test-threads" => o.jobs = Some(number(flag, &value()?)?),
@@ -226,6 +287,9 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
                 args.get(i - 1).cloned().ok_or_else(|| format!("{flag} needs a value"))
             }
         };
+        if attached.is_some() && matches!(flag, "--exact" | "--ignored" | "--include-ignored" | "--list" | "--nocapture" | "--no-capture" | "--show-output" | "-q" | "--quiet") {
+            return Err(format!("{flag} does not take a value"));
+        }
         match flag {
             "--exact" => o.exact = true,
             "--skip" => o.skips.push(value()?),
@@ -269,6 +333,8 @@ pub struct Binary {
     pub exe: PathBuf,
     /// Cargo builds a procedural macro's own test harness for the host.
     pub proc_macro: bool,
+    /// `harness = false` in Cargo.toml (`[[test]]`, `[[bench]]`, `[[bin]]`, ...).
+    pub custom_harness: bool,
     /// Where cargo runs it: the package's directory.
     pub cwd: PathBuf,
     /// What cargo sets for it.
@@ -338,6 +404,21 @@ fn profile_dir_of_exe(exe: &Path) -> Option<PathBuf> {
     artifacts.and_then(Path::parent).map(Path::to_path_buf)
 }
 
+fn target_has_custom_harness(doc: Option<&toml_edit::Document<String>>, kind: &str, name: &str) -> bool {
+    let Some(doc) = doc else { return false };
+    if matches!(kind, "lib" | "proc-macro") {
+        return doc.get("lib").and_then(|t| t.get("harness")).and_then(|h| h.as_bool()) == Some(false);
+    }
+    if !matches!(kind, "bin" | "test" | "bench" | "example") {
+        return false;
+    }
+    doc.get(kind)
+        .and_then(|t| t.as_array_of_tables())
+        .into_iter()
+        .flatten()
+        .any(|t| t.get("name").and_then(|n| n.as_str()) == Some(name) && t.get("harness").and_then(|h| h.as_bool()) == Some(false))
+}
+
 /// The test binaries named by cargo's JSON messages, sorted by id.
 pub fn parse_artifacts(stdout: &str) -> Vec<Binary> {
     // What the build scripts set (`cargo::rustc-env=`), keyed by
@@ -379,6 +460,7 @@ pub fn parse_artifacts(stdout: &str) -> Vec<Binary> {
             }
         }
     }
+    let mut manifests: HashMap<PathBuf, Option<toml_edit::Document<String>>> = HashMap::new();
     let mut binaries: Vec<Binary> = Vec::new();
     for line in stdout.lines().filter(|l| l.starts_with('{')) {
         let Ok(message) = serde_json::from_str::<serde_json::Value>(line) else { continue };
@@ -394,18 +476,39 @@ pub fn parse_artifacts(stdout: &str) -> Vec<Binary> {
         let package_id = message["package_id"].as_str().unwrap_or("");
         let (package, version) = package_of(package_id);
         let name = message["target"]["name"].as_str().unwrap_or("");
-        let id = match message["target"]["kind"][0].as_str().unwrap_or("") {
+        let kind = message["target"]["kind"][0].as_str().unwrap_or("");
+        let id = match kind {
             "test" => format!("{package}::{name}"),
-            kind @ ("bin" | "example" | "bench") => format!("{package}::{kind}/{name}"),
+            "bin" | "example" | "bench" => format!("{package}::{kind}/{name}"),
             _ => package.clone(),
         };
         let manifest = Path::new(message["manifest_path"].as_str().unwrap_or(""));
+        let doc = if manifest.as_os_str().is_empty() {
+            None
+        } else {
+            manifests
+                .entry(manifest.to_path_buf())
+                .or_insert_with(|| std::fs::read_to_string(manifest).ok().and_then(|s| toml_edit::Document::parse(s).ok()))
+                .as_ref()
+        };
+        let custom_harness = target_has_custom_harness(doc, kind, name);
         let cwd = manifest.parent().filter(|dir| dir.is_dir()).map_or_else(|| PathBuf::from("."), Path::to_path_buf);
         // `1.2.3-rc.1+build`: cargo also sets its parts.
         let core = version.split('+').next().unwrap_or("");
         let (numbers, pre) = core.split_once('-').unwrap_or((core, ""));
         let mut parts = numbers.splitn(3, '.');
-        let mut env: Vec<(OsString, OsString)> = vec![
+        let profile_dir = profile_dir_of_exe(&exe);
+        // Cargo applies a build script's environment first, then sets its own
+        // variables: a script cannot override them (`fill_env`).
+        let mut env: Vec<(OsString, OsString)> = Vec::new();
+        let vars = script_env
+            .get(&(package_id.to_string(), profile_dir.clone()))
+            .or_else(|| script_env.get(&(package_id.to_string(), None)));
+        env.extend(vars.into_iter().flatten().cloned());
+        if matches!(kind, "test" | "bench") {
+            env.extend(bin_exes.get(&(package_id.to_string(), profile_dir)).into_iter().flatten().map(|(k, v)| (k.clone(), v.clone())));
+        }
+        env.extend([
             ("CARGO_MANIFEST_DIR".into(), cwd.clone().into_os_string()),
             ("CARGO_PKG_NAME".into(), package.into()),
             ("CARGO_PKG_VERSION_MAJOR".into(), parts.next().unwrap_or("").into()),
@@ -413,21 +516,12 @@ pub fn parse_artifacts(stdout: &str) -> Vec<Binary> {
             ("CARGO_PKG_VERSION_PATCH".into(), parts.next().unwrap_or("").into()),
             ("CARGO_PKG_VERSION_PRE".into(), pre.into()),
             ("CARGO_PKG_VERSION".into(), version.into()),
-        ];
+        ]);
         if !manifest.as_os_str().is_empty() {
             env.push(("CARGO_MANIFEST_PATH".into(), manifest.as_os_str().to_owned()));
         }
-        let profile_dir = profile_dir_of_exe(&exe);
-        let kind = message["target"]["kind"][0].as_str();
-        if matches!(kind, Some("test" | "bench")) {
-            env.extend(bin_exes.get(&(package_id.to_string(), profile_dir.clone())).into_iter().flatten().map(|(k, v)| (k.clone(), v.clone())));
-        }
-        let vars = script_env
-            .get(&(package_id.to_string(), profile_dir))
-            .or_else(|| script_env.get(&(package_id.to_string(), None)));
-        env.extend(vars.into_iter().flatten().cloned());
-        let proc_macro = kind == Some("proc-macro");
-        binaries.push(Binary { id, manifest: manifest.to_path_buf(), exe, proc_macro, cwd, env, runner: Vec::new() });
+        let proc_macro = kind == "proc-macro";
+        binaries.push(Binary { id, manifest: manifest.to_path_buf(), exe, proc_macro, custom_harness, cwd, env, runner: Vec::new() });
     }
     binaries.sort_by(|a, b| (&a.id, &a.exe).cmp(&(&b.id, &b.exe)));
     binaries
@@ -456,7 +550,19 @@ pub fn parse_linked_paths(stdout: &str) -> Vec<PathBuf> {
     paths
 }
 
-/// Cargo puts the profile directory directly below the target triple.
+/// What Cargo calls a target: its triple, or the stem of a target
+/// specification (`specs/board.json` is `board`) - the name of its
+/// directory (`target/board`) and of its configuration tables
+/// (`[target.board]`).
+fn target_name(target: &str) -> &str {
+    if target.ends_with(".json") {
+        Path::new(target).file_stem().and_then(OsStr::to_str).unwrap_or(target)
+    } else {
+        target
+    }
+}
+
+/// Cargo puts the profile directory directly below the target's name.
 fn triple_of<'a>(binary: &Binary, targets: &'a [String], host: &'a str) -> &'a str {
     if binary.proc_macro || targets.is_empty() {
         return host;
@@ -469,7 +575,7 @@ fn triple_of<'a>(binary: &Binary, targets: &'a [String], host: &'a str) -> &'a s
         Some(dir).filter(|p| p.ends_with("deps") || p.ends_with("examples"))
     };
     let triple = artifacts.and_then(Path::parent).and_then(Path::parent).and_then(Path::file_name);
-    targets.iter().find(|t| triple == Some(t.as_ref())).map_or(host, String::as_str)
+    targets.iter().map(|target| target_name(target)).find(|name| triple == Some(OsStr::new(name))).unwrap_or(host)
 }
 
 /// Where the dynamic linker looks for libraries, as with cargo: what the
@@ -608,6 +714,10 @@ fn list_tests(binary: &Binary) -> Discovery {
         let group = start(cmd, Capture::Apart).map_err(|e| if binary.runner.is_empty() { ProbeErr::Failed(e) } else { ProbeErr::CustomHarness(e) })?;
         let ended = group.wait(Some(LIST_TIMEOUT), LIST_TIMEOUT, &mut |_| {});
         match ended.status {
+            // The standard harness lists at once. Only targets declared with
+            // `harness = false` fall back to running as one test when `--list`
+            // times out; a standard test binary timing out stays a discovery failure.
+            _ if ended.timed_out && binary.custom_harness => Err(ProbeErr::CustomHarness(format!("{asked} did not end in {}s", LIST_TIMEOUT.as_secs()))),
             _ if ended.timed_out => Err(ProbeErr::Failed(format!("{asked} did not end in {}s", LIST_TIMEOUT.as_secs()))),
             _ if ended.interrupted => Err(ProbeErr::Failed("interrupted".to_string())),
             Some(status) if status.success() => parse_list(&String::from_utf8_lossy(&ended.output))
@@ -1232,9 +1342,11 @@ pub fn run(args: &[String]) -> i32 {
         // Nothing to run: this is `forge test --no-run`.
         return crate::front::cargo(&opts.cargo);
     }
+    let parsed = crate::front::parse_cargo_args(&opts.cargo);
+    let cwd = crate::front::invocation_dir(&parsed);
     let start = Instant::now();
     let (built, toolchain) = std::thread::scope(|scope| {
-        let toolchain = scope.spawn(|| crate::front::find_toolchain(opts.toolchain.as_deref()).ok());
+        let toolchain = scope.spawn(|| crate::front::find_toolchain_in(opts.toolchain.as_deref(), &cwd).ok());
         (compile(&opts), toolchain.join().ok().flatten())
     });
     let (mut binaries, linked) = match built {
@@ -1243,7 +1355,6 @@ pub fn run(args: &[String]) -> i32 {
     };
     // As cargo runs them: with the libraries of their target, and through
     // its runner.
-    let parsed = crate::front::parse_cargo_args(&opts.cargo);
     let targets = toolchain.as_ref().map_or_else(|| parsed.targets.clone(), |tc| crate::front::build_targets(&parsed, tc));
     let host = toolchain.as_ref().map_or("", |tc| tc.host());
     let mut runners: HashMap<&str, Vec<String>> = HashMap::new();
@@ -1322,7 +1433,7 @@ pub fn run(args: &[String]) -> i32 {
         }
     }
     if child::interrupted() {
-        return child::INTERRUPTED_CODE;
+        return child::interrupted_code();
     }
     if discovery_failed {
         return 101;
@@ -1390,7 +1501,7 @@ pub fn run(args: &[String]) -> i32 {
         }
     }
     if child::interrupted() {
-        child::INTERRUPTED_CODE
+        child::interrupted_code()
     } else if tally.failed > 0 {
         FAILED_CODE
     } else {
@@ -1450,10 +1561,73 @@ mod tests {
     }
 
     #[test]
+    fn clustered_short_options_mean_what_they_mean_in_cargo() {
+        // `cargo build -qp app` is `cargo build -q -p app` (checked against
+        // Cargo: it reports the package spec error for both forms). This
+        // parser used to pass `-qp` to Cargo but take `app` for a test name.
+        // Table: argv after `test --fast` -> Cargo's argv, filters, test threads.
+        type Case<'a> = (&'a [&'a str], &'a [&'a str], &'a [&'a str], Option<usize>);
+        let table: &[Case] = &[
+            (&["-qv"], &["test", "-q", "-v"], &[], None),
+            (&["-qr"], &["test", "-q", "-r"], &[], None),
+            (&["-qp", "app"], &["test", "-q", "-p", "app"], &[], None),
+            (&["-qpapp"], &["test", "-q", "-p", "app"], &[], None),
+            (&["-qF", "serde", "adds"], &["test", "-q", "-F", "serde"], &["adds"], None),
+            (&["-qm", "../app/Cargo.toml"], &["test", "-q", "-m", "../app/Cargo.toml"], &[], None),
+            // The value of one that takes a value ends the cluster, and -j is
+            // this runner's (test threads), like a leading -j4.
+            (&["-qj4"], &["test", "-q"], &[], Some(4)),
+            (&["-qj", "4"], &["test", "-q"], &[], Some(4)),
+            (&["-qj=4"], &["test", "-q"], &[], Some(4)),
+            (&["-qp=app"], &["test", "-q", "-p", "app"], &[], None),
+            (&["-qF=serde"], &["test", "-q", "-F", "serde"], &[], None),
+            // A cluster that starts with one that takes a value is its value.
+            (&["-papp"], &["test", "-papp"], &[], None),
+            (&["-pqv"], &["test", "-pqv"], &[], None),
+            // Unknown short options stay Cargo's to reject, as they are.
+            (&["-qx"], &["test", "-qx"], &[], None),
+        ];
+        for (argv, cargo, filters, jobs) in table {
+            let mut list = vec!["test", "--fast"];
+            list.extend_from_slice(argv);
+            let o = options(&list);
+            let got_cargo: Vec<&str> = o.cargo.iter().map(String::as_str).collect();
+            let got_filters: Vec<&str> = o.filters.iter().map(String::as_str).collect();
+            assert_eq!((got_cargo.as_slice(), got_filters.as_slice(), o.jobs), (*cargo, *filters, *jobs), "{argv:?}");
+        }
+        // A cluster that ends in an option taking a value needs one.
+        for bad in [&["-qj"][..], &["-qF"]] {
+            let mut list = vec!["test", "--fast"];
+            list.extend_from_slice(bad);
+            assert!(parse(&args(&list)).is_err(), "{bad:?}");
+        }
+        // `--` ends the expansion: what follows is the harness's, as written.
+        assert_eq!(expand_short_options(&args(&["-qv", "--", "-qv"])), ["-q", "-v", "--", "-qv"]);
+        assert_eq!(expand_short_options(&args(&["-q", "-", "-pfoo"])), ["-q", "-", "-pfoo"]);
+    }
+
+    #[test]
     fn out_of_range_durations_are_command_line_errors() {
         for flag in ["--timeout", "--slow"] {
             assert!(parse(&args(&["test", "--fast", flag, "1e30"])).is_err());
         }
+    }
+
+    #[test]
+    fn boolean_options_reject_attached_values() {
+        for option in [
+            "--fast=false", "--fail-fast=false", "--no-fail-fast=false", "--ignored=false", "--include-ignored=false", "--list=false", "--no-capture=false", "--nocapture=false", "--help=false",
+        ] {
+            assert!(parse(&args(&["test", "--fast", option])).is_err(), "{option}");
+        }
+        // After `--` the same options are still parsed here, for the harness.
+        for option in ["--exact=false", "--ignored=false", "--include-ignored=false", "--list=false", "--nocapture=false", "--show-output=false", "-q=false"] {
+            assert!(parse(&args(&["test", "--fast", "--", option])).is_err(), "{option}");
+        }
+        // Options that take a value still accept one after `=`.
+        let o = options(&["test", "--fast", "--retries=2", "--filter=adds", "--", "--skip=slow", "--test-threads=3"]);
+        assert_eq!((o.retries, o.jobs), (2, Some(3)));
+        assert_eq!((o.filters, o.skips), (args(&["adds"]), args(&["slow"])));
     }
 
     #[test]
@@ -1504,7 +1678,7 @@ mod tests {
             artifact("test", "it", true, Some("it-1")),
             artifact("bin", "my-app", false, Some("my-app")),
             // Build scripts: this package's (after its tests: order does not matter), and another's.
-            format!(r#"{{"reason":"build-script-executed","package_id":"path+file://{root}#app@0.3.0","linked_libs":[],"linked_paths":[],"cfgs":[],"env":[["FROM_SCRIPT","yes"],["EMPTY",""]],"out_dir":"/t/out"}}"#),
+            format!(r#"{{"reason":"build-script-executed","package_id":"path+file://{root}#app@0.3.0","linked_libs":[],"linked_paths":[],"cfgs":[],"env":[["FROM_SCRIPT","yes"],["EMPTY",""],["CARGO_PKG_NAME","from-script"],["CARGO_MANIFEST_DIR","from-script"]],"out_dir":"/t/out"}}"#),
             r#"{"reason":"build-script-executed","package_id":"path+file:///other#dep@1.0.0","env":[["OTHER","no"]]}"#.to_string(),
             "{not json either".to_string(),
             r#"{"reason":"build-finished","success":true}"#.to_string(),
@@ -1516,7 +1690,8 @@ mod tests {
         assert_eq!(ids, [("app", "app-1"), ("app", "derive-1"), ("app::bench/speed", "speed-1"), ("app::bin/app", "app-2"), ("app::example/demo", "demo-1"), ("app::it", "it-1")]);
         let it = binaries.last().unwrap();
         assert_eq!(it.cwd, Path::new(&root));
-        let env = |name: &str| it.env.iter().find(|(k, _)| k == name).map(|(_, v)| v.to_str().unwrap().to_string());
+        // The last value of a variable is the one the test runs with.
+        let env = |name: &str| it.env.iter().rev().find(|(k, _)| k == name).map(|(_, v)| v.to_str().unwrap().to_string());
         assert_eq!((env("CARGO_PKG_NAME").as_deref(), env("CARGO_PKG_VERSION").as_deref(), env("CARGO_MANIFEST_DIR")), (Some("app"), Some("0.3.0"), Some(root.clone())));
         let parts = ["CARGO_PKG_VERSION_MAJOR", "CARGO_PKG_VERSION_MINOR", "CARGO_PKG_VERSION_PATCH", "CARGO_PKG_VERSION_PRE"].map(|k| env(k).unwrap());
         assert_eq!(parts, ["0", "3", "0", ""]);
@@ -1525,6 +1700,8 @@ mod tests {
         assert_eq!((env("FROM_SCRIPT").as_deref(), env("EMPTY").as_deref(), env("OTHER")), (Some("yes"), Some(""), None));
         // And, as cargo does, where that script wrote its files.
         assert_eq!(env("OUT_DIR").as_deref(), Some("/t/out"));
+        // But not over the variables cargo sets itself: they come after it.
+        assert_eq!((env("CARGO_PKG_NAME").as_deref(), env("CARGO_MANIFEST_DIR")), (Some("app"), Some(root.clone())));
         // The package's binaries, for its integration tests and benchmarks only, as with cargo.
         let bin_exe = |id: &str| {
             let binary = binaries.iter().find(|b| b.id == id).unwrap();
@@ -1604,7 +1781,7 @@ mod tests {
     }
 
     fn binary_at(exe: &str) -> Binary {
-        Binary { id: "app".into(), manifest: PathBuf::new(), exe: PathBuf::from(exe), proc_macro: false, cwd: PathBuf::from("."), env: Vec::new(), runner: Vec::new() }
+        Binary { id: "app".into(), manifest: PathBuf::new(), exe: PathBuf::from(exe), proc_macro: false, custom_harness: false, cwd: PathBuf::from("."), env: Vec::new(), runner: Vec::new() }
     }
 
     #[test]
@@ -1632,6 +1809,10 @@ mod tests {
         // what the host's build scripts made is in the same target directory.
         let cross = dirs("/t/wasm32-wasip1/debug/deps/app-1.wasm", target, &["/t/debug/build/z-1/out", "/t/wasm32-wasip1/debug/build/y-1/out", "/opt/lib"], Some(Path::new("/rust")), "wasm32-wasip1");
         assert_eq!(cross[..5], paths(&["/t/debug/build/z-1/out", "/t/wasm32-wasip1/debug/build/y-1/out", "/t/wasm32-wasip1/debug/deps", "/t/wasm32-wasip1/debug", "/rust/lib/rustlib/wasm32-wasip1/lib"]));
+        // A target specification is named by its stem: its profile directory
+        // is below that name, and so is its rustlib.
+        let spec = dirs("/t/board/debug/deps/app-1", target, &[], Some(Path::new("/rust")), "board");
+        assert_eq!(spec[..3], paths(&["/t/board/debug/deps", "/t/board/debug", "/rust/lib/rustlib/board/lib"]));
         // Not in a target directory: the binary's own directory.
         assert_eq!(dirs("/t/app", None, &["/t/lib"], None, "host")[0], PathBuf::from("/t"));
         assert!(!dirs("/t/app", None, &["/t/lib"], None, "host").contains(&PathBuf::from("/t/lib")));
@@ -1659,6 +1840,12 @@ mod tests {
         assert_eq!(triple_of(&proc_macro, &targets, "host"), "host");
         assert_eq!(triple_of(&binary_at("/t/debug/deps/app-1"), &targets, "host"), "host");
         assert_eq!(triple_of(&binary_at("/t/debug/deps/app-1"), &[], "host"), "host");
+        // A target specification is named by its file stem, as Cargo names
+        // it for the directory and the configuration tables.
+        let specs = args(&["specs/board.json", "/abs/path/wasm32-wasip1.json"]);
+        assert_eq!(triple_of(&binary_at("/t/board/debug/deps/app-1"), &specs, "host"), "board");
+        assert_eq!(triple_of(&binary_at("/t/wasm32-wasip1/debug/build/probe/abcd/out/probe-abcd"), &specs, "host"), "wasm32-wasip1");
+        assert_eq!(triple_of(&binary_at("/t/boardish/debug/deps/app-1"), &specs, "host"), "host");
     }
 
     #[cfg(unix)]
@@ -1850,7 +2037,7 @@ mod tests {
     fn this_binary(helper: &str, marker: &Path) -> Binary {
         let exe = std::env::current_exe().unwrap();
         let env = vec![(OsString::from(HELPER), OsString::from(helper)), ("FORGE_RUNNER_MARKER".into(), marker.into())];
-        Binary { id: "forge-tool".into(), manifest: PathBuf::new(), exe, proc_macro: false, cwd: std::env::current_dir().unwrap(), env, runner: Vec::new() }
+        Binary { id: "forge-tool".into(), manifest: PathBuf::new(), exe, proc_macro: false, custom_harness: false, cwd: std::env::current_dir().unwrap(), env, runner: Vec::new() }
     }
 
     fn case(name: &str) -> Case {
@@ -1898,6 +2085,41 @@ mod tests {
             Discovery::Tests(t) => Ok(t),
             Discovery::CustomHarness(why) | Discovery::Failed(why) => Err(why),
         }
+    }
+
+    /// A `harness = false` binary that runs its suite instead of listing,
+    /// for longer than discovery waits, is run as one test; a standard
+    /// test binary that hangs on `--list` still fails discovery.
+    #[cfg(unix)]
+    #[test]
+    fn a_slow_program_that_ignores_list_is_run_as_one_test() {
+        let dir = PrivateDir::new("custom-harness-manifest").unwrap();
+        let root = dir.path().to_str().unwrap().replace('\\', "/");
+        std::fs::write(
+            dir.path().join("Cargo.toml"),
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\n[[test]]\nname = \"custom\"\nharness = false\n[[test]]\nname = \"it\"\n",
+        )
+        .unwrap();
+        let art = |name: &str| {
+            format!(
+                r#"{{"reason":"compiler-artifact","package_id":"path+file://{root}#app@0.1.0","manifest_path":"{root}/Cargo.toml","target":{{"kind":["test"],"crate_types":["bin"],"name":"{name}"}},"profile":{{"test":true}},"executable":"/t/debug/deps/{name}-1"}}"#
+            )
+        };
+        let parsed = parse_artifacts(&format!("{}\n{}", art("custom"), art("it")));
+        assert_eq!(parsed.iter().map(|b| (b.id.as_str(), b.custom_harness)).collect::<Vec<_>>(), [("app::custom", true), ("app::it", false)]);
+
+        let mut custom = binary_at("/no/such/dir/deps/custom-1");
+        custom.custom_harness = true;
+        custom.runner = args(&["sh", "-c", "sleep 30", "runner"]);
+        let start = Instant::now();
+        let Discovery::CustomHarness(why) = list_tests(&custom) else { panic!("expected a custom harness") };
+        assert!(why.contains("did not end in"), "{why}");
+        assert!(start.elapsed() < Duration::from_secs(20), "{:?}", start.elapsed());
+
+        let mut std_test = binary_at("/no/such/dir/deps/std-1");
+        std_test.runner = args(&["sh", "-c", "sleep 30", "runner"]);
+        let Discovery::Failed(why) = list_tests(&std_test) else { panic!("expected discovery timeout failure") };
+        assert!(why.contains("did not end in"), "{why}");
     }
 
     /// A harness of its own that succeeds whatever it is asked has no

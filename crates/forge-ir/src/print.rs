@@ -148,8 +148,8 @@ fn write_decls(out: &mut String, d: &ModuleDecls, has_body: impl Fn(FuncId) -> b
     if d.ptr_32 {
         writeln!(out, "ptr32")?;
     }
-    if d.wasm_simd {
-        writeln!(out, "wasm_simd")?;
+    for keyword in d.wasm_features.keywords() {
+        writeln!(out, "{keyword}")?;
     }
     if d.unwind {
         writeln!(out, "unwind")?;
@@ -163,8 +163,18 @@ fn write_decls(out: &mut String, d: &ModuleDecls, has_body: impl Fn(FuncId) -> b
     if d.commute_float_nans {
         writeln!(out, "commute_float_nans")?;
     }
+    if d.whole_program {
+        writeln!(out, "whole_program")?;
+    }
     if let Some(p) = d.personality {
         writeln!(out, "personality @{}", d.funcs[p.index()].name)?;
+    }
+    if !d.home.is_empty() {
+        write!(out, "home")?;
+        for h in &d.home {
+            write!(out, " {h}")?;
+        }
+        writeln!(out)?;
     }
     if let Some(dbg) = &d.debug {
         let esc = |s: &str| escape_bytes(s.as_bytes());
@@ -200,7 +210,7 @@ fn write_decls(out: &mut String, d: &ModuleDecls, has_body: impl Fn(FuncId) -> b
             out.push_str(" = ");
             write_bytes(out, &dd.bytes);
             for r in &dd.relocs {
-                write!(out, " reloc {} @{}", r.offset, d.symbol_name(r.target))?;
+                write!(out, " reloc {} {}", r.offset, sym_name(Some(d), r.target))?;
                 if r.addend != 0 {
                     write!(out, "{:+}", r.addend)?;
                 }
@@ -209,11 +219,17 @@ fn write_decls(out: &mut String, d: &ModuleDecls, has_body: impl Fn(FuncId) -> b
         if dd.used {
             out.push_str(" used");
         }
+        if dd.compiler_used {
+            out.push_str(" compiler_used");
+        }
         if let Some(s) = &dd.section {
             out.push_str(" section ");
             write_bytes(out, s.as_bytes());
         }
         writeln!(out)?;
+    }
+    for a in &d.data_aliases {
+        writeln!(out, "data_alias @{} {} @{}", a.name, a.linkage.name(), d.datas[a.target.index()].name)?;
     }
     Ok(())
 }
@@ -294,6 +310,8 @@ pub fn write_function(out: &mut String, f: &Function, decls: Option<&ModuleDecls
     }
     if f.pre_opt {
         writeln!(out, "  pre_opt {}", f.heap_promoted)?;
+    } else if f.heap_promoted != 0 {
+        writeln!(out, "  heap_promoted {}", f.heap_promoted)?;
     }
     pairs(out, "ro_args", &f.ro_args)?;
     pairs(out, "deref_args", &f.deref_args)?;
@@ -357,6 +375,18 @@ pub fn write_function(out: &mut String, f: &Function, decls: Option<&ModuleDecls
 
 fn sym_name(decls: Option<&ModuleDecls>, s: Symbol) -> impl fmt::Display {
     fmt::from_fn(move |out| {
+        if let Some(d) = decls {
+            let name = d.symbol_name(s);
+            // Functions and data have separate name spaces, so one name can
+            // be both: say which is meant (a bare `@name` is the function).
+            let shared = match s {
+                Symbol::Func(_) => d.data_by_name(name).is_some(),
+                Symbol::Data(_) => d.func_by_name(name).is_some(),
+            };
+            if shared {
+                out.write_str(if matches!(s, Symbol::Func(_)) { "func " } else { "data " })?;
+            }
+        }
         out.write_char('@')?;
         match (decls, s) {
             (Some(d), _) => out.write_str(d.symbol_name(s)),
@@ -441,6 +471,7 @@ pub fn write_inst(out: &mut String, f: &Function, decls: Option<&ModuleDecls>, i
         }
         InstData::VariadicStart => write!(out, "variadic_start"),
         InstData::StackAddr { slot, offset } => write!(out, "stack_addr {}{}", slot, off(offset as i64)),
+        InstData::Lifetime { kind, slot } => write!(out, "{} {}", kind.name(), slot),
         InstData::SymbolAddr { sym, offset } => write!(out, "symbol_addr {}{}", sym_name(decls, sym), off(offset as i64)),
         InstData::TlsAddr { data } => write!(out, "tls_addr {}", sym_name(decls, Symbol::Data(data))),
         InstData::Call { callee, args } => {
@@ -493,6 +524,8 @@ pub fn write_inst(out: &mut String, f: &Function, decls: Option<&ModuleDecls>, i
         }
         InstData::VBitmask { shape, arg } => write!(out, "vbitmask.{shape} {}", r(arg)),
         InstData::VReduce { op, shape, arg } => write!(out, "vreduce_{}.{shape} {}", op.name(), r(arg)),
+        InstData::VConcat { args } => write!(out, "vconcat {}, {}", r(args[0]), r(args[1])),
+        InstData::VHalf { hi, arg } => write!(out, "vhalf.{} {}", if hi { "hi" } else { "lo" }, r(arg)),
         InstData::Jump { ref dest } => {
             out.push_str("jump ");
             write_bc(out, f, dest)

@@ -280,11 +280,11 @@ pub(super) struct Consts<'a> {
     /// The offset of each stack slot from `sp`: a stack address moves when
     /// it is one or two `add`/`sub` of `sp` (or `fp`), with no scratch
     /// register (`add_imm` needs x16 from 16 MB on).
-    slot_off: &'a [u32],
+    slot_off: &'a [u64],
 }
 
 impl<'a> Consts<'a> {
-    pub(super) fn new(remat_def: &'a [u32], arg_only: &'a [bool], slot_off: &'a [u32]) -> Consts<'a> {
+    pub(super) fn new(remat_def: &'a [u32], arg_only: &'a [bool], slot_off: &'a [u64]) -> Consts<'a> {
         Consts { remat_def, arg_only, vreg_of: Vec::new(), slot_off }
     }
 
@@ -295,7 +295,7 @@ impl<'a> Consts<'a> {
             Some(&MInst::StackAddr { slot, off, .. }) => self
                 .slot_off
                 .get(slot as usize)
-                .and_then(|&s| i64::from(s).checked_add(off))
+                .and_then(|&s| i64::try_from(s).ok()?.checked_add(off))
                 .is_some_and(|o| o.unsigned_abs() < 1 << 24),
             _ => false,
         }
@@ -454,7 +454,7 @@ pub(super) fn hoist(
     edits: &mut Vec<Edit>,
     remat_def: &[u32],
     arg_only: &[bool],
-    slot_off: &[u32],
+    slot_off: &[u64],
     dropped: &mut Vec<(u32, u32)>,
 ) -> u32 {
     let mut live_cache = None;
@@ -468,7 +468,7 @@ pub(super) fn hoist_with_live(
     edits: &mut Vec<Edit>,
     remat_def: &[u32],
     arg_only: &[bool],
-    slot_off: &[u32],
+    slot_off: &[u64],
     dropped: &mut Vec<(u32, u32)>,
     live_cache: &mut Option<Vec<u64>>,
 ) -> u32 {

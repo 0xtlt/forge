@@ -20,6 +20,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
+use crate::file_lock::LockedFile;
 use crate::front::{self, CargoArgs, Kind};
 
 /// A JSON value. Numbers keep their text.
@@ -320,7 +321,9 @@ impl Plan {
                 Some((f, v)) if f.starts_with("--") => (f, Some(v.to_string())),
                 _ => (a.as_str(), None),
             };
-            let mut value = || inline.clone().or_else(|| it.next().cloned());
+            // A following option is not a value: cargo refuses
+            // `--root --force` too, and only `--root=--force` names it.
+            let mut value = || inline.clone().or_else(|| it.next().filter(|v| !v.starts_with('-') || v.as_str() == "-").cloned());
             match flag {
                 "--path" if path.is_none() => path = Some(value()?),
                 "--root" => plan.root = Some(PathBuf::from(value()?)),
@@ -440,32 +443,23 @@ fn is_file_name(name: &str) -> bool {
 }
 
 fn parse_v1(text: &str) -> Option<BTreeMap<String, BTreeSet<String>>> {
-    let mut v1 = BTreeMap::new();
-    let mut in_v1 = false;
-    for line in text.lines() {
-        let line = line.trim();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        if line.starts_with('[') {
-            in_v1 = line == "[v1]";
-            if !in_v1 {
-                return None;
-            }
-            continue;
-        }
-        if !in_v1 {
-            return None;
-        }
-        let (Json::Str(key), rest) = Json::parse_prefix(line)? else { return None };
-        let bins = Json::parse(rest.trim_start().strip_prefix('=')?)?;
-        let Json::Arr(items) = &bins else { return None };
-        if items.iter().any(|j| !matches!(j, Json::Str(_))) {
-            return None;
-        }
-        v1.insert(key, bins.strings().into_iter().collect());
+    // Cargo wraps a package's binary list over several lines once it is long,
+    // so the file is read as the TOML document it is, not a line at a time.
+    if text.trim().is_empty() {
+        return Some(BTreeMap::new());
     }
-    Some(v1)
+    let doc = toml_edit::Document::parse(text).ok()?;
+    // Only the [v1] table cargo writes: anything else is not read here.
+    if doc.as_table().len() != 1 {
+        return None;
+    }
+    let v1 = doc.get("v1")?.as_table()?;
+    v1.iter()
+        .map(|(key, value)| {
+            let bins = value.as_array()?.iter().map(|bin| bin.as_str().map(str::to_string)).collect::<Option<BTreeSet<String>>>()?;
+            Some((key.to_string(), bins))
+        })
+        .collect()
 }
 
 impl Tracking {
@@ -726,8 +720,9 @@ fn install(plan: &Plan, root: &Path, messages: &str, rustc_version: &str, parsed
     let mut files = None;
     let mut tracking = None;
     if !plan.no_track {
-        let (mut f1, mut f2) = (open(".crates.toml")?, open(".crates2.json")?);
-        f1.lock().and_then(|_| f2.lock()).map_err(|e| format!("failed to lock `{}`: {e}", root.display()))?;
+        let (f1, f2) = (open(".crates.toml")?, open(".crates2.json")?);
+        let lock = |file| LockedFile::exclusive(file).map_err(|e| format!("failed to lock `{}`: {e}", root.display()));
+        let (mut f1, mut f2) = (lock(f1)?, lock(f2)?);
         let (mut t1, mut t2) = (String::new(), String::new());
         f1.read_to_string(&mut t1).and_then(|_| f2.read_to_string(&mut t2)).map_err(|e| format!("{}: {e}", root.display()))?;
         tracking = Some(Tracking::parse(&t1, &t2).ok_or_else(|| format!("cannot read the installed-package list in `{}`", root.display()))?);
@@ -860,6 +855,13 @@ mod tests {
             assert!(p.build.iter().any(|a| a == "--bin=x"));
         }
         assert_eq!(plan("install --path . --profile fast").unwrap().profile, "fast");
+        // A following option is not the value of an option: cargo errors.
+        for cargo_s in ["install --path . --root --force", "install --path . --root -q", "install --path --force"] {
+            assert_eq!(plan(cargo_s), None, "{cargo_s}");
+        }
+        // The `=` form still names a path that starts with `-`.
+        assert_eq!(plan("install --path . --root=--force").unwrap().root.as_deref(), Some(Path::new("--force")));
+        assert_eq!(plan("install --path=-app").unwrap().path, Path::new("-app"));
         for cargo_s in [
             "install ripgrep",
             "install",
@@ -1072,6 +1074,19 @@ mod tests {
         assert!(t.record(next, &beta, info, &[key.into()], &available).is_empty());
         assert_eq!(t.v1[key], BTreeSet::from(["alpha".into()]));
         assert_eq!(t.v1[next], beta);
+    }
+
+    #[test]
+    fn cargo_s_multiline_tracking_list_is_read() {
+        // Cargo wraps a package's binary list over several lines once the
+        // line is long: two binaries are enough.
+        let v1 = "[v1]\n\"app 1.0.0 (path+file:///x/app)\" = [\n    \"app\",\n    \"app-extra\",\n]\n";
+        let v2 = r#"{"installs":{"app 1.0.0 (path+file:///x/app)":{"version_req":null,"bins":["app","app-extra"],"profile":"release"}}}"#;
+        let t = Tracking::parse(v1, v2).unwrap();
+        assert_eq!(t.v1["app 1.0.0 (path+file:///x/app)"], BTreeSet::from(["app".into(), "app-extra".into()]));
+        assert_eq!(t.owner("app-extra").map(String::as_str), Some("app 1.0.0 (path+file:///x/app)"));
+        // Another table is still cargo's, not read here.
+        assert_eq!(Tracking::parse("[v1]\n[v2]\n", ""), None);
     }
 
     #[test]

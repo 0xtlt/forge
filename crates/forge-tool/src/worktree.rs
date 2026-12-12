@@ -58,6 +58,10 @@ pub fn cmd(args: &[String]) -> i32 {
                 }
             }
         }
+        Some((help, [])) if help == "-h" || help == "--help" => {
+            println!("{USAGE}");
+            return 0;
+        }
         _ => {
             eprintln!("{USAGE}");
             return 2;
@@ -465,6 +469,34 @@ fn is_dep_info(path: &Path) -> bool {
     path.extension() == Some(OsStr::new("d"))
 }
 
+/// The directory `from` replaced by `to` in dep-info text: as it is in a
+/// rule's output, space-escaped as it is in its inputs (see
+/// `wrapper::Paths::depinfo_paths`).
+fn replace_depinfo_dir(text: &str, from: &str, to: &str) -> String {
+    let (from, to) = (format!("{from}/"), format!("{to}/"));
+    let (escaped_from, escaped_to) = (from.replace(' ', "\\ "), to.replace(' ', "\\ "));
+    let mut out = String::with_capacity(text.len());
+    for line in text.split_inclusive('\n') {
+        if line.starts_with('#') {
+            out.push_str(&line.replace(from.as_str(), to.as_str()));
+            continue;
+        }
+        match line.split_once(": ") {
+            Some((output, inputs)) if !inputs.contains(": ") => {
+                out.push_str(&output.replace(from.as_str(), to.as_str()));
+                out.push_str(": ");
+                out.push_str(&inputs.replace(escaped_from.as_str(), escaped_to.as_str()));
+            }
+            // An empty rule for a source file: inputs only.
+            None if line.trim_end_matches(['\r', '\n']).ends_with(':') => {
+                out.push_str(&line.replace(escaped_from.as_str(), escaped_to.as_str()));
+            }
+            _ => out.push_str(line),
+        }
+    }
+    out
+}
+
 impl Unit {
     fn files(&self) -> Option<Vec<PathBuf>> {
         let mut found = Vec::new();
@@ -543,8 +575,16 @@ impl Unit {
         // Longest first: the target directory is below the checkout.
         for file in self.files().unwrap_or_default().iter().filter(|f| is_dep_info(f)) {
             let Some(file) = moved(file) else { continue };
-            for path in foreign.iter().rev().filter_map(|p| std::str::from_utf8(p).ok()).filter(|p| p.ends_with("/target")) {
-                replace(&file, &format!("{path}/"), &format!("{dest}/"))?;
+            let text = fs::read_to_string(&file)?;
+            let mut rewritten = text.clone();
+            // The target directory is below the checkout; the canonical spelling of a
+            // target reached through a link need not be named `target`.
+            let target_spellings = foreign.iter().rev().filter_map(|p| std::str::from_utf8(p).ok()).filter(|p| p.ends_with("/target") || Path::new(*p) == target);
+            for path in target_spellings {
+                rewritten = replace_depinfo_dir(&rewritten, path, dest);
+            }
+            if rewritten != text {
+                rewrite_file(&file, rewritten.as_bytes())?;
             }
         }
         Ok(())
@@ -724,5 +764,70 @@ mod tests {
         assert_eq!(found[0].pieces.len(), 4);
         assert_eq!(found[0].state(&target, &[PathBuf::from("/cargo/registry/src")]), State::Pinned);
         fs::remove_dir_all(target.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn dep_info_paths_are_rewritten_with_their_escaping() {
+        let root = store::test_dir("seed-spaces").canonicalize().unwrap();
+        let target = root.join("old dir/target");
+        let dest = root.join("new dir/target");
+        let staging = root.join("staging");
+        let file = target.join("debug/deps/x.d");
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::create_dir_all(staging.join("debug/deps")).unwrap();
+        let escaped = |p: &Path| p.display().to_string().replace(' ', "\\ ");
+        let text = format!(
+            "{}/debug/deps/x.rmeta: {}/gen.rs src/a.rs\n\n{}/gen.rs:\n# env-dep:GENERATED={}/generated.h\n",
+            target.display(),
+            escaped(&target),
+            escaped(&target),
+            target.display()
+        );
+        fs::write(&file, &text).unwrap();
+        fs::copy(&file, staging.join("debug/deps/x.d")).unwrap();
+        let unit = Unit { package: "dep".into(), kind: UnitKind::Other, pieces: vec![target.join("debug/deps")], run: None };
+        let foreign = [target.to_str().unwrap().as_bytes().to_vec()];
+        unit.rewrite(&target, &staging, &foreign, &dest).unwrap();
+        let expected = format!(
+            "{}/debug/deps/x.rmeta: {}/gen.rs src/a.rs\n\n{}/gen.rs:\n# env-dep:GENERATED={}/generated.h\n",
+            dest.display(),
+            escaped(&dest),
+            escaped(&dest),
+            dest.display()
+        );
+        assert_eq!(fs::read_to_string(staging.join("debug/deps/x.d")).unwrap(), expected);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn dep_info_names_the_target_by_its_canonical_path() {
+        let root = store::test_dir("seed-real-target").canonicalize().unwrap();
+        // A target reached through a link: its canonical path is not named `target`.
+        let target = root.join("cache dir");
+        let dest = root.join("new dir/target");
+        let staging = root.join("staging");
+        let file = target.join("debug/deps/x.d");
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::create_dir_all(staging.join("debug/deps")).unwrap();
+        let escaped = |p: &Path| p.display().to_string().replace(' ', "\\ ");
+        let text = format!(
+            "{}/debug/deps/x.rmeta: {}/gen.rs src/a.rs\n\n{}/gen.rs:\n",
+            target.display(),
+            escaped(&target),
+            escaped(&target)
+        );
+        fs::write(&file, &text).unwrap();
+        fs::copy(&file, staging.join("debug/deps/x.d")).unwrap();
+        let unit = Unit { package: "dep".into(), kind: UnitKind::Other, pieces: vec![target.join("debug/deps")], run: None };
+        let foreign = [target.to_str().unwrap().as_bytes().to_vec()];
+        unit.rewrite(&target, &staging, &foreign, &dest).unwrap();
+        let expected = format!(
+            "{}/debug/deps/x.rmeta: {}/gen.rs src/a.rs\n\n{}/gen.rs:\n",
+            dest.display(),
+            escaped(&dest),
+            escaped(&dest)
+        );
+        assert_eq!(fs::read_to_string(staging.join("debug/deps/x.d")).unwrap(), expected);
+        fs::remove_dir_all(root).unwrap();
     }
 }

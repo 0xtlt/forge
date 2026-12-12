@@ -79,16 +79,19 @@ pub fn forge_on_path() -> Option<Check> {
     let installed = bin.join(format!("forge{}", std::env::consts::EXE_SUFFIX));
     let installed_here = installed.is_file();
     let same = |a: &Path, b: &Path| a.canonicalize().is_ok_and(|a| b.canonicalize().is_ok_and(|b| a == b));
+    let running = |found: &Path| std::env::current_exe().is_ok_and(|exe| same(found, &exe));
     Some(match on_path("forge") {
         Some(found) if installed_here && same(&found, &installed) => Check::new(Level::Pass, WHAT, found.display().to_string()),
+        // This forge, a tool manager's say: the copy need not come first.
+        Some(found) if installed_here && running(&found) => {
+            Check::new(Level::Pass, WHAT, format!("{} (this forge; `forge setup` keeps a copy in {})", found.display(), bin.display()))
+        }
         // Foundry has a `forge` too.
         Some(found) if installed_here => {
             Check::new(Level::Warn, WHAT, format!("`forge` is {}, not {}", found.display(), installed.display())).fix(path_hint(&bin))
         }
         None if installed_here => Check::new(Level::Warn, WHAT, format!("{} is not on PATH", bin.display())).fix(path_hint(&bin)),
-        Some(found) if std::env::current_exe().is_ok_and(|exe| same(&found, &exe)) => {
-            Check::new(Level::Pass, WHAT, format!("{} (not installed by `forge setup`)", found.display()))
-        }
+        Some(found) if running(&found) => Check::new(Level::Pass, WHAT, format!("{} (not installed by `forge setup`)", found.display())),
         Some(found) => Check::new(Level::Warn, WHAT, format!("`forge` is {}, another program", found.display())).fix("forge setup"),
         None => Check::new(Level::Warn, WHAT, "no `forge` on PATH").fix("forge setup"),
     })
@@ -241,15 +244,26 @@ fn foreign_remove_cmd(foreign: &Path) -> String {
     }
 }
 
+/// How to get a plugin when none is installed: the `forge setup` of a
+/// release downloads its own; a build from source has none to download.
+fn missing_plugin_fix(channel: &str) -> &'static str {
+    match channel {
+        "stable" | "nightly" => "forge setup   # downloads this release's backend and checks it",
+        _ => BUILD_PLUGIN,
+    }
+}
+
+const BUILD_PLUGIN: &str = "cargo build --release -p rustc_codegen_forge -p forge-tool && target/release/forge setup   # in Forge's checkout";
+
 fn plugin(tc: &Result<Toolchain, String>, plugin: Option<&Path>, marker: Option<&Marker>, others: &[PathBuf]) -> Check {
     const WHAT: &str = "plugin";
-    let build = "cargo build --release -p rustc_codegen_forge -p forge-tool && target/release/forge setup   # in Forge's checkout";
+    let build = BUILD_PLUGIN;
     let Some(plugin) = plugin else {
-        let found = match std::env::var_os("FORGE_BACKEND") {
-            Some(p) => format!("FORGE_BACKEND: {} is not a file", Path::new(&p).display()),
-            None => "not installed: everything is compiled with LLVM".into(),
+        return match std::env::var_os("FORGE_BACKEND") {
+            Some(p) => Check::new(Level::Fail, WHAT, format!("FORGE_BACKEND: {} is not a file", Path::new(&p).display())).fix(build),
+            None => Check::new(Level::Fail, WHAT, "not installed: everything is compiled with LLVM")
+                .fix(missing_plugin_fix(&crate::self_update::BuildInfo::current().channel)),
         };
-        return Check::new(Level::Fail, WHAT, found).fix(build);
     };
     let path = plugin.display();
     if let Some(why) = front::untrusted_plugin(plugin) {
@@ -396,8 +410,61 @@ fn windows(host: &str, enabled: bool) -> Option<Check> {
     })
 }
 
+/// The wasm32 targets whose standard library the toolchain in `sysroot`
+/// has (`rustup target add`), by name.
+fn wasm_stds(sysroot: &Path) -> Vec<String> {
+    let rustlib = sysroot.join("lib/rustlib");
+    let mut found: Vec<String> = std::fs::read_dir(&rustlib)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|entry| entry.file_name().into_string().ok())
+        .filter(|target| wrapper::is_wasm32(target) && rustlib.join(target).join("lib").is_dir())
+        .collect();
+    found.sort();
+    found
+}
+
+/// WASI 0.2 (`wasm32-wasip2`): its standard library is installed apart
+/// from the other wasm32 targets', and what it links is a component, which
+/// Node's WASI (the runner of `wasm32-wasip1` modules) refuses. `stds` are
+/// the wasm32 standard libraries of the toolchain rustup names `toolchain`.
+/// Not reported when nothing shows that WebAssembly is built here: no
+/// wasm32 standard library and no `wasmtime`.
+fn wasip2(toolchain: Option<&str>, stds: &[String], wasmtime: Option<&Path>) -> Option<Check> {
+    const WHAT: &str = "wasip2";
+    const TARGET: &str = "wasm32-wasip2";
+    let installed = stds.iter().any(|target| target == TARGET);
+    Some(match (installed, wasmtime) {
+        (true, Some(wasmtime)) => Check::new(Level::Pass, WHAT, format!("{TARGET} standard library installed; {} runs its components", wasmtime.display())),
+        (true, None) => Check::new(
+            Level::Warn,
+            WHAT,
+            format!("{TARGET} standard library installed, but no `wasmtime` on PATH: its components are built and cannot be run here (Node's WASI only runs wasm32-wasip1 modules)"),
+        )
+        .fix("install wasmtime (https://wasmtime.dev), or set `target.wasm32-wasip2.runner` in a cargo config"),
+        (false, None) if stds.is_empty() => return None,
+        (false, _) => {
+            let seen = match (stds.is_empty(), wasmtime) {
+                (false, _) => format!("the toolchain has {}", stds.join(", ")),
+                (true, Some(wasmtime)) => format!("`wasmtime` is {}", wasmtime.display()),
+                (true, None) => unreachable!("handled above"),
+            };
+            let toolchain = toolchain.map(|name| format!(" --toolchain {name}")).unwrap_or_default();
+            Check::new(Level::Pass, WHAT, format!("no {TARGET} standard library ({seen}): `--target {TARGET}` does not build until it is installed"))
+                .fix(format!("rustup target add{toolchain} {TARGET}"))
+        }
+    })
+}
+
 /// `forge doctor`. Exits with 1 if the installation is broken.
 pub fn run(args: &[String]) -> i32 {
+    if let [help] = args
+        && (help == "-h" || help == "--help")
+    {
+        println!("usage: forge doctor");
+        return 0;
+    }
     if !args.is_empty() {
         eprintln!("usage: forge doctor");
         return 2;
@@ -424,6 +491,9 @@ pub fn run(args: &[String]) -> i32 {
     checks.push(plugin(&tc, found.as_deref(), marker.as_ref(), &others));
     checks.extend(windows(HOST_TARGET, wrapper::supported_target(HOST_TARGET)));
     checks.extend(linux_linker(HOST_TARGET, on_path("cc").as_deref()));
+    if let Ok(tc) = &tc {
+        checks.extend(wasip2(tc.name().as_deref(), &wasm_stds(tc.sysroot()), on_path("wasmtime").as_deref()));
+    }
     checks.extend(ccache());
     let cwd = std::env::current_dir().unwrap_or_default();
     let resolved = Store::resolve_root(&cwd);
@@ -452,9 +522,28 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_release_is_told_that_setup_downloads_its_backend() {
+        for channel in ["stable", "nightly"] {
+            let fix = missing_plugin_fix(channel);
+            assert!(fix.starts_with("forge setup ") && fix.contains("downloads"), "{channel}: {fix}");
+        }
+        for channel in ["dev", "nix"] {
+            assert_eq!(missing_plugin_fix(channel), BUILD_PLUGIN, "{channel}");
+        }
+    }
+
+    #[test]
     fn checks_print_on_one_line_and_the_fix_below() {
         assert_eq!(Check::new(Level::Pass, "store", "here").to_string(), "store      here");
         assert_eq!(Check::new(Level::Warn, "ccache", "no").fix("do").to_string(), "ccache     no\n           do");
+    }
+
+    #[test]
+    fn help_is_not_an_unknown_argument() {
+        for help in ["--help", "-h"] {
+            assert_eq!(run(&[help.to_string()]), 0, "{help}");
+        }
+        assert_eq!(run(&["--fix".to_string()]), 2);
     }
 
     #[test]
@@ -494,6 +583,62 @@ mod tests {
             assert!(check.to_string().contains("aarch64-unknown-linux-gnu"), "{check}");
             assert!(linux_linker(other, None).is_none());
         }
+    }
+
+    #[test]
+    fn wasip2_reports_a_missing_standard_library_and_a_missing_wasmtime() {
+        let stds = |names: &[&str]| names.iter().map(|name| name.to_string()).collect::<Vec<_>>();
+        let wasmtime = Path::new("/usr/local/bin/wasmtime");
+        // Nothing of WebAssembly here: not a line.
+        assert!(wasip2(Some("nightly-2026-11-13"), &[], None).is_none());
+        assert!(wasip2(None, &[], None).is_none());
+
+        // Installed, with something to run its components.
+        let ready = wasip2(Some("nightly-2026-11-13"), &stds(&["wasm32-unknown-unknown", "wasm32-wasip1", "wasm32-wasip2"]), Some(wasmtime)).unwrap();
+        assert_eq!(ready.level, Level::Pass);
+        assert_eq!(ready.to_string(), "wasip2     wasm32-wasip2 standard library installed; /usr/local/bin/wasmtime runs its components");
+
+        // Installed, nothing to run them.
+        let no_runner = wasip2(Some("nightly-2026-11-13"), &stds(&["wasm32-wasip2"]), None).unwrap();
+        assert_eq!(no_runner.level, Level::Warn);
+        let text = no_runner.to_string();
+        assert!(text.starts_with("wasip2     wasm32-wasip2 standard library installed, but no `wasmtime` on PATH"), "{text}");
+        assert!(text.ends_with("\n           install wasmtime (https://wasmtime.dev), or set `target.wasm32-wasip2.runner` in a cargo config"), "{text}");
+
+        // Not installed where the other wasm32 targets are, or where
+        // `wasmtime` is: how to install it, and not a warning.
+        let other_stds = wasip2(Some("nightly-2026-11-13"), &stds(&["wasm32-unknown-unknown", "wasm32-wasip1"]), None).unwrap();
+        assert_eq!(other_stds.level, Level::Pass);
+        assert_eq!(
+            other_stds.to_string(),
+            "wasip2     no wasm32-wasip2 standard library (the toolchain has wasm32-unknown-unknown, wasm32-wasip1): `--target wasm32-wasip2` does not build until it is installed\n           \
+             rustup target add --toolchain nightly-2026-11-13 wasm32-wasip2"
+        );
+        let only_wasmtime = wasip2(None, &[], Some(wasmtime)).unwrap();
+        assert_eq!(only_wasmtime.level, Level::Pass);
+        assert_eq!(
+            only_wasmtime.to_string(),
+            "wasip2     no wasm32-wasip2 standard library (`wasmtime` is /usr/local/bin/wasmtime): `--target wasm32-wasip2` does not build until it is installed\n           \
+             rustup target add wasm32-wasip2"
+        );
+        // WASI 0.3 is another target.
+        let p3 = wasip2(None, &stds(&["wasm32-wasip3"]), Some(wasmtime)).unwrap();
+        assert!(p3.to_string().contains("no wasm32-wasip2 standard library (the toolchain has wasm32-wasip3)"), "{p3}");
+    }
+
+    #[test]
+    fn the_wasm32_standard_libraries_of_a_toolchain_are_listed() {
+        let dir = store::test_dir("doctor-wasm-stds");
+        assert!(wasm_stds(&dir).is_empty());
+        let rustlib = dir.join("lib/rustlib");
+        for target in ["wasm32-wasip2", "wasm32-unknown-unknown", "aarch64-apple-darwin", "wasm64-unknown-unknown"] {
+            fs::create_dir_all(rustlib.join(target).join("lib")).unwrap();
+        }
+        // A directory rustup left without a library, and a file.
+        fs::create_dir_all(rustlib.join("wasm32-wasip1")).unwrap();
+        fs::write(rustlib.join("wasm32-wasip3"), "").unwrap();
+        assert_eq!(wasm_stds(&dir), ["wasm32-unknown-unknown", "wasm32-wasip2"]);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

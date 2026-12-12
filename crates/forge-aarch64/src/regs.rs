@@ -104,7 +104,12 @@ pub fn reg_env(x18: bool) -> RegEnv {
     let mut floats: Vec<PReg> = (16..32).map(v).collect();
     floats.extend((0..8).rev().map(v));
     floats.extend((8..16).map(v));
-    RegEnv { allocatable: [ints, floats], callee_saved: callee_saved(), partially_saved: partially_saved() }
+    RegEnv {
+        allocatable: [ints, floats],
+        callee_saved: callee_saved(),
+        partially_saved: partially_saved(),
+        vector_units: 2,
+    }
 }
 
 /// Allocatable-or-ABI register (appears as an allocator operand). x18

@@ -2,6 +2,8 @@
 //! deduplication (`v2/inflight/<ab>/<k1>.lock`).
 #![cfg(unix)]
 
+mod common;
+
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -25,10 +27,6 @@ impl Drop for Fixture {
 fn write_file(path: &Path, text: &str) {
     fs::create_dir_all(path.parent().unwrap()).unwrap();
     fs::write(path, text).unwrap();
-}
-
-fn make_executable(path: &Path) {
-    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
 }
 
 impl Fixture {
@@ -124,22 +122,12 @@ impl Fixture {
             log = log_file,
             rustc = self.real_rustc,
         );
-        write_file(&script, &body);
-        make_executable(&script);
+        common::write_executable(&script, &body);
         script
     }
 
     fn forge_build(&self, wt: &Path, target: &Path, rustc_script: &Path, extra_env: &[(&str, &str)]) -> Output {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_forge"));
-        cmd.current_dir(wt)
-            .args(["--llvm", "build", "--offline"])
-            .env("FORGE_HOME", &self.forge_home)
-            .env("FORGE_STORE", &self.store_root)
-            .env("FORGE_CARGO", &self.real_cargo)
-            .env("FORGE_RUSTC", rustc_script)
-            .env("CARGO_TARGET_DIR", target)
-            .env("FORGE_NO_PROBE_CACHE", "1")
-            .env_remove("FORGE_SINGLE_FLIGHT");
         for (name, _) in std::env::vars_os() {
             let text = name.to_string_lossy();
             if (text.starts_with("CARGO_") && text != "CARGO_HOME")
@@ -150,6 +138,15 @@ impl Fixture {
                 cmd.env_remove(&name);
             }
         }
+        cmd.current_dir(wt)
+            .args(["--llvm", "build", "--offline"])
+            .env("FORGE_HOME", &self.forge_home)
+            .env("FORGE_STORE", &self.store_root)
+            .env("FORGE_CARGO", &self.real_cargo)
+            .env("FORGE_RUSTC", rustc_script)
+            .env("CARGO_TARGET_DIR", target)
+            .env("FORGE_NO_PROBE_CACHE", "1")
+            .env_remove("FORGE_SINGLE_FLIGHT");
         for &(k, v) in extra_env {
             cmd.env(k, v);
         }
@@ -284,16 +281,21 @@ fn four_concurrent_worktrees_hardlink_restore_dedups_once() {
                 linked.push(md);
             }
         }
+        // Non-root ingest hard-links back the leader's `.rlib` into the store
+        // as well, so all 4 worktrees share the single read-only store inode
+        // (`nlink >= 5`: store + 4 worktrees). Root skips ingest link-back.
+        let expected_linked = if unsafe { libc::geteuid() == 0 } { 3 } else { 4 };
+        let expected_nlink = (expected_linked + 1) as u64;
         assert_eq!(
             linked.len(),
-            3,
-            "expected 3 worktrees with read-only hardlinked .rlib restores matching a store blob (blobs={}), stats:\n{stats}",
+            expected_linked,
+            "expected {expected_linked} worktrees with read-only hardlinked .rlib files matching a store blob (blobs={}), stats:\n{stats}",
             blob_inodes.len(),
         );
         let first = (linked[0].dev(), linked[0].ino());
         assert!(
-            linked.iter().all(|md| (md.dev(), md.ino()) == first && md.nlink() >= 4),
-            "expected all 3 restored .rlib files to share the same store blob inode"
+            linked.iter().all(|md| (md.dev(), md.ino()) == first && md.nlink() >= expected_nlink),
+            "expected all {expected_linked} .rlib files to share the same store blob inode (nlink >= {expected_nlink})"
         );
     }
 }

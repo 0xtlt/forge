@@ -1517,6 +1517,27 @@ impl S3Client {
         Ok(wire_bytes)
     }
 
+    /// Uploads already Zstandard-compressed, locally BLAKE3-verified blob bytes
+    /// to S3 under `blob_sha` without re-compressing. Refuses empty payloads or
+    /// payloads exceeding [`MAX_BLOB_COMPRESSED`].
+    pub fn put_compressed_blob(&self, blob_sha: &str, compressed: Vec<u8>) -> Result<u64, S3Error> {
+        if self.is_read_only() {
+            return Err(S3Error::TransportOrRemote("S3 remote cache is read-only".into()));
+        }
+        if !store::valid_blob_id(blob_sha) {
+            return Err(S3Error::Integrity("invalid blob digest".into()));
+        }
+        let wire_bytes = compressed.len() as u64;
+        if wire_bytes == 0 || wire_bytes > MAX_BLOB_COMPRESSED {
+            return Err(S3Error::Integrity(format!(
+                "compressed blob size ({wire_bytes} bytes) exceeds remote upload cap ({MAX_BLOB_COMPRESSED} bytes)"
+            )));
+        }
+        let key = self.config.blob_object_key(blob_sha);
+        self.put_object(&key, compressed)?;
+        Ok(wire_bytes)
+    }
+
     /// Streams an object from S3 while strictly enforcing `max_bytes` and a
     /// size-aware wall-clock timeout budget, pre-sizing the receive buffer to
     /// `res.meta.size.min(max_bytes)` to avoid repeated doubling reallocations.
