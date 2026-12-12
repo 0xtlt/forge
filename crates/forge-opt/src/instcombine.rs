@@ -3993,10 +3993,90 @@ fn wide_identity(c: &mut Cx, op: BinaryOp, shape: VecShape, a: Value, b: Value) 
     }
 }
 
+/// `vselect(m, a, b)` with an inverted or compare mask:
+/// * `vselect(!m, a, b)` is `vselect(m, b, a)`;
+/// * `vselect(a cc b, a, b)`, the compare's operands in either order, is
+///   the lane-wise integer min or max of `a` and `b` (`pminsd`, NEON
+///   `smin`, ...) for 8- to 32-bit lanes, which every SIMD target has
+///   (64-bit lanes stay a compare and a select: SSE4.2 and NEON have no
+///   64-bit min/max); `eq` selects `b` and `ne` selects `a`.
+fn vselect_of_compare(c: &mut Cx, m: Value, a: Value, b: Value) -> Option<Act> {
+    let r = |v: Value| c.f.resolve(v);
+    let (m, a, b) = (r(m), r(a), r(b));
+    match c.def(m)? {
+        InstData::VUnary { op: UnaryOp::Bnot, arg, .. } => Some(Act::Rewrite(InstData::VSelect { args: [r(arg), b, a] })),
+        InstData::VIcmp { cc, shape, args: [x, y] } => {
+            let (x, y) = (r(x), r(y));
+            // As `vselect(a cc b, a, b)`.
+            let cc = if (a, b) == (x, y) {
+                cc
+            } else if (a, b) == (y, x) {
+                cc.swap()
+            } else {
+                return None;
+            };
+            let op = match cc {
+                IntCC::Eq => return Some(Act::Replace(b)),
+                IntCC::Ne => return Some(Act::Replace(a)),
+                _ if shape.lane_bits() > 32 => return None,
+                IntCC::Sgt | IntCC::Sge => BinaryOp::Smax,
+                IntCC::Slt | IntCC::Sle => BinaryOp::Smin,
+                IntCC::Ugt | IntCC::Uge => BinaryOp::Umax,
+                IntCC::Ult | IntCC::Ule => BinaryOp::Umin,
+            };
+            Some(Act::Rewrite(InstData::VBinary { op, shape, args: [a, b] }))
+        }
+        _ => None,
+    }
+}
+
+/// `(m & x) | (!m & y)`, in any operand order, is `vselect(m, x, y)` (NEON
+/// `bsl`, as `vbslq_*` is written; wasm `v128.bitselect`) when the ANDs
+/// have no other use. Returns `(m, x, y)`.
+fn or_as_vselect(c: &Cx, a: Value, b: Value) -> Option<(Value, Value, Value)> {
+    let r = |v: Value| c.f.resolve(v);
+    if !c.single_use(a) || !c.single_use(b) {
+        return None;
+    }
+    let and_args = |v: Value| match c.def(r(v)) {
+        Some(InstData::VBinary { op: BinaryOp::Band, args, .. }) => Some(args.map(r)),
+        _ => None,
+    };
+    let not_of = |v: Value| match c.def(v) {
+        Some(InstData::VUnary { op: UnaryOp::Bnot, arg, .. }) => Some(r(arg)),
+        _ => None,
+    };
+    let (p, q) = (and_args(a)?, and_args(b)?);
+    for (p, q) in [(p, q), (q, p)] {
+        for i in 0..2 {
+            for j in 0..2 {
+                if not_of(q[j]) == Some(p[i]) {
+                    return Some((p[i], p[1 - i], q[1 - j]));
+                }
+            }
+        }
+    }
+    None
+}
+
 /// Constant folding and identities of the vector instructions. Float lanes
 /// only get bit-exact constant folding (as for scalars).
 fn simplify_vector(c: &mut Cx, d: InstData) -> Act {
     use BinaryOp::*;
+    // Bitwise selects, at every width.
+    match d {
+        InstData::VSelect { args: [m, a, b] } => {
+            if let Some(act) = vselect_of_compare(c, m, a, b) {
+                return act;
+            }
+        }
+        InstData::VBinary { op: Bor, shape, args: [a, b] } if !shape.is_float() => {
+            if let Some((m, x, y)) = or_as_vselect(c, a, b) {
+                return Act::Rewrite(InstData::VSelect { args: [m, x, y] });
+            }
+        }
+        _ => {}
+    }
     match d {
         InstData::VBinary { op, shape, args: [a, b] } if shape.bits() != 128 && !shape.is_float() => {
             return wide_identity(c, op, shape, a, b);
@@ -5447,6 +5527,126 @@ block0(v: v128):
                 check_refines(&run_outcome(&orig, id, &args, 100), &run_outcome(&m, id, &args, 100)).unwrap();
             }
         }
+    }
+
+    /// Lane values at the signed and unsigned boundaries of `bits`-bit lanes.
+    fn lane_edges(bits: u32) -> Vec<u128> {
+        let m = if bits == 128 { u128::MAX } else { (1u128 << bits) - 1 };
+        let smax = m >> 1;
+        let mut v = vec![0, 1, 2, smax - 1, smax, smax + 1, smax + 2, m - 1, m, 0x5a5a_5a5a_5a5a_5a5a & m];
+        v.dedup();
+        v
+    }
+
+    /// Every pair of [`lane_edges`] values, equal ones included, packed
+    /// into the lanes of `(a, b)` vector pairs.
+    fn lane_pairs(bits: u32) -> Vec<[Val; 2]> {
+        let edges = lane_edges(bits);
+        let pairs: Vec<(u128, u128)> = edges.iter().flat_map(|&x| edges.iter().map(move |&y| (x, y))).collect();
+        let lanes = (128 / bits) as usize;
+        pairs
+            .chunks(lanes)
+            .map(|ch| {
+                let (mut a, mut b) = (0u128, 0u128);
+                for (i, &(x, y)) in ch.iter().enumerate() {
+                    a |= x << (i as u32 * bits);
+                    b |= y << (i as u32 * bits);
+                }
+                [Val::new(Type::V128, a), Val::new(Type::V128, b)]
+            })
+            .collect()
+    }
+
+    #[test]
+    fn vselect_of_compare_is_min_max() {
+        // Every predicate, both compare operand orders and both arm orders.
+        for (shape, bits) in [("i8x16", 8), ("i16x8", 16), ("i32x4", 32), ("i64x2", 64)] {
+            for cc in IntCC::ALL {
+                for (x, y) in [("a", "b"), ("b", "a")] {
+                    for (p, q) in [("a", "b"), ("b", "a")] {
+                        let src = format!(
+                            "func @f(v128, v128) -> v128 export {{\nblock0(a: v128, b: v128):\n  m = vicmp.{shape} {} {x}, {y}\n  r = vselect m, {p}, {q}\n  return r\n}}\n",
+                            cc.name()
+                        );
+                        let ir = check(&src, lane_pairs(bits));
+                        let folds = matches!(cc, IntCC::Eq | IntCC::Ne) || bits <= 32;
+                        assert_eq!(!ir.contains("vselect"), folds, "{src}\n{ir}");
+                        if folds && !matches!(cc, IntCC::Eq | IntCC::Ne) {
+                            let op = if (x, y) == (p, q) { *cc } else { cc.swap() };
+                            let want = match op {
+                                IntCC::Sgt | IntCC::Sge => "vsmax",
+                                IntCC::Slt | IntCC::Sle => "vsmin",
+                                IntCC::Ugt | IntCC::Uge => "vumax",
+                                _ => "vumin",
+                            };
+                            assert!(ir.contains(&format!("{want}.{shape}")) && !ir.contains("vicmp"), "{src}\n{ir}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn vselect_of_wide_compare_is_min_max() {
+        // `_mm256_max_epi32` as `simd_imax` writes it.
+        let src = "func @f(v128, v128) -> v128 export {\nblock0(a: v128, b: v128):\n  w = vconcat a, b\n  z = vconcat b, a\n  m = vicmp.i32x8 sgt w, z\n  s = vselect m, w, z\n  lo = vhalf.lo s\n  hi = vhalf.hi s\n  r = vbxor.i32x4 lo, hi\n  return r\n}\n";
+        let ir = check(src, lane_pairs(32));
+        assert!(ir.contains("vsmax.i32x8") && !ir.contains("vselect"), "{ir}");
+        // 64-bit lanes keep the compare.
+        let ir = check(&src.replace("i32x8", "i64x4").replace("i32x4", "i64x2"), lane_pairs(64));
+        assert!(ir.contains("vselect"), "{ir}");
+    }
+
+    #[test]
+    fn vselect_of_inverted_mask_swaps_arms() {
+        let src = "func @f(v128, v128, v128) -> v128 export {\nblock0(m: v128, a: v128, b: v128):\n  n = vbnot.i8x16 m\n  r = vselect n, a, b\n  return r\n}\n";
+        let k = 0x0123_4567_89ab_cdef_fedc_ba98_7654_3210u128;
+        let ir = check(src, [[Val::new(Type::V128, 0xaaaa_aaaa_aaaa_aaaa_5555_5555_5555_5555), Val::new(Type::V128, k), Val::new(Type::V128, !k)]]);
+        assert!(ir.contains("vselect v0, v2, v1") && !ir.contains("vbnot"), "{ir}");
+        // A compare under the inversion still becomes a min/max.
+        let src = "func @f(v128, v128) -> v128 export {\nblock0(a: v128, b: v128):\n  m = vicmp.i16x8 ult a, b\n  n = vbnot.i16x8 m\n  r = vselect n, a, b\n  return r\n}\n";
+        let ir = check(src, lane_pairs(16));
+        assert!(ir.contains("vumax.i16x8") && !ir.contains("vselect"), "{ir}");
+    }
+
+    #[test]
+    fn and_or_select_is_vselect() {
+        // `vbslq_u8` as stdarch writes it, and the other operand orders.
+        let masks = [
+            0xaaaa_aaaa_aaaa_aaaa_aaaa_aaaa_aaaa_aaaau128,
+            0x5555_5555_5555_5555_5555_5555_5555_5555,
+            0x0f0f_0f0f_0f0f_0f0f_0f0f_0f0f_0f0f_0f0f,
+            0xf0f0_f0f0_f0f0_f0f0_f0f0_f0f0_f0f0_f0f0,
+            0xff00_ff00_ff00_ff00_00ff_00ff_00ff_00ff,
+            0x8000_0000_0000_0001_0000_0000_0000_0000,
+            0,
+            u128::MAX,
+        ];
+        let k = 0x0123_4567_89ab_cdef_fedc_ba98_7654_3210u128;
+        let cases: Vec<[Val; 3]> = masks
+            .iter()
+            .flat_map(|&m| [(k, !k), (k, k.rotate_left(13)), (u128::MAX, 0)].map(|(a, b)| [m, a, b].map(|x| Val::new(Type::V128, x))))
+            .collect();
+        for (t1, t2, or) in [
+            ("vband.i8x16 m, a", "vband.i8x16 b, n", "vbor.i8x16 t1, t2"),
+            ("vband.i32x4 a, m", "vband.i32x4 n, b", "vbor.i32x4 t2, t1"),
+            ("vband.i64x2 m, a", "vband.i16x8 n, b", "vbor.i8x16 t2, t1"),
+        ] {
+            let src = format!(
+                "func @f(v128, v128, v128) -> v128 export {{\nblock0(m: v128, a: v128, b: v128):\n  n = vbnot.i8x16 m\n  t1 = {t1}\n  t2 = {t2}\n  r = {or}\n  return r\n}}\n"
+            );
+            let ir = check(&src, cases.clone());
+            assert!(ir.contains("vselect v0, v1, v2") && !ir.contains("vbor"), "{src}\n{ir}");
+        }
+        // An AND with another use stays.
+        let src = "func @f(v128, v128, v128) -> v128 export {\nblock0(m: v128, a: v128, b: v128):\n  n = vbnot.i8x16 m\n  t1 = vband.i8x16 m, a\n  t2 = vband.i8x16 n, b\n  o = vbor.i8x16 t1, t2\n  r = vbxor.i8x16 o, t1\n  return r\n}\n";
+        let ir = check(src, cases.clone());
+        assert!(!ir.contains("vselect"), "{ir}");
+        // A hand-written blend of a compare is the min/max.
+        let src = "func @f(v128, v128) -> v128 export {\nblock0(a: v128, b: v128):\n  m = vicmp.i32x4 sgt a, b\n  n = vbnot.i32x4 m\n  t1 = vband.i32x4 m, a\n  t2 = vband.i32x4 n, b\n  r = vbor.i32x4 t1, t2\n  return r\n}\n";
+        let ir = check(src, lane_pairs(32));
+        assert!(ir.contains("vsmax.i32x4") && !ir.contains("vbor"), "{ir}");
     }
 
     #[test]

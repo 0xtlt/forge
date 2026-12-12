@@ -3658,6 +3658,7 @@ fn vex128_kind(op: SseOp) -> Option<Vex128Kind> {
         | sse::PERMILPD_IMM
         | sse::VTESTPS
         | sse::VTESTPD
+        | sse::PTEST
         | sse::CVTDQ2PS
         | sse::CVTTPS2DQ
         | sse::CVTPS2DQ
@@ -5968,8 +5969,12 @@ impl Emitter<'_> {
                 enc::vex_rr_is4(self.code, map, pp, w, wide, opc, h(rd), h(rn), h(rm), h(mask));
             }
             MInst::VTest { op, wide, rn, rm } => {
-                let (map, pp, w, opc) = op.to_vex().expect("VTest op has VEX map");
-                enc::vex_rr(self.code, map, pp, w, wide, opc, h(rn), 0, h(rm));
+                if op == sse::PTEST && !wide {
+                    self.sse(op, h(rn), h(rm));
+                } else {
+                    let (map, pp, w, opc) = op.to_vex().expect("VTest op has VEX map");
+                    enc::vex_rr(self.code, map, pp, w, wide, opc, h(rn), 0, h(rm));
+                }
             }
             MInst::VexBroadcastMem { op, wide, rd, mem } => {
                 let m = self.amode(mem);

@@ -437,6 +437,33 @@ impl<'a> Lower<'a> {
         }
     }
 
+    /// `(m & x) | (!m & y)`, the operands of `inst` (a `vbor`) in any
+    /// order, with both ANDs and the NOT fusable: the ANDs, the NOT, and
+    /// `(m, x, y)`.
+    #[allow(clippy::type_complexity)]
+    fn or_as_bsl(&self, inst: Inst, a: Value, b: Value) -> Option<([Inst; 2], Inst, Value, Value, Value)> {
+        let and = |v: Value| match self.fusable(v, inst).map(|d| (d, *self.f.inst(d))) {
+            Some((d, InstData::VBinary { op: BinaryOp::Band, args, .. })) => Some((d, args)),
+            _ => None,
+        };
+        let ((d0, p0), (d1, p1)) = (and(a)?, and(b)?);
+        if d0 == d1 {
+            return None;
+        }
+        for ((dp, p), (dq, q)) in [((d0, p0), (d1, p1)), ((d1, p1), (d0, p0))] {
+            for i in 0..2 {
+                for j in 0..2 {
+                    if let Some((n, m)) = self.fusable_not(q[j], dq)
+                        && self.f.resolve(m) == self.f.resolve(p[i])
+                    {
+                        return Some(([dp, dq], n, p[i], p[1 - i], q[1 - j]));
+                    }
+                }
+            }
+        }
+        None
+    }
+
     /// `eor`s of carry-less products (`b ^ (pmull(..) ^ pmull2(..))`, one
     /// step of a CRC or GHASH fold): each multiplication right before the
     /// `eor` that takes its product, which that `eor` overwrites. Apple
@@ -930,6 +957,23 @@ impl<'a> Lower<'a> {
             }
             Imul if size < 3 => VecOp3::Mul,
             Band | Bor => {
+                // (m & x) | (!m & y): one `bsl` (`vbslq_*` where instcombine
+                // has not made it a `vselect`, as at -O0).
+                if op == Bor
+                    && let Some(([d0, d1], n, m, x, y)) = self.or_as_bsl(inst, a, b)
+                {
+                    self.fuse(d0);
+                    self.fuse(d1);
+                    self.fuse(n);
+                    // The AND and the NOT both read `m`; `bsl` reads it once.
+                    self.consume(m);
+                    let hint = self.bsl_hint(Some(m), x, y);
+                    let mr = self.reg(m);
+                    let xr = self.reg(x);
+                    let yr = self.reg(y);
+                    self.emit(MInst::VecBsl { rd, mask: mr, a: xr, b: yr, hint });
+                    return Ok(());
+                }
                 // and/orr with an inverted operand: bic/orn.
                 let (inv, fold) = if op == Band { (VecOp3::Bic, VecOp3::And) } else { (VecOp3::Orn, VecOp3::Orr) };
                 for (x, y) in [(a, b), (b, a)] {

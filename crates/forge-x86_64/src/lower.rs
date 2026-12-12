@@ -1906,6 +1906,109 @@ impl<'a> Lower<'a> {
         Some(self.emit_overflow(d, op, args[0], args[1]))
     }
 
+    /// Flags for `x == 0`, where `x` ORs together every bit of a vector
+    /// `v`: a `vreduce_umax` of `v` (`simd_reduce_any`), or the `bor` of the
+    /// two 64-bit lanes of a `v128` (`_mm_testz_si128` and
+    /// `_mm256_testz_si256` after instcombine). A `v128` that ORs or
+    /// `umax`es the two halves of a `v256` tests that `v256` under AVX.
+    /// Emits one `ptest` (`vptest`) and returns the condition that is true
+    /// when `x` is zero:
+    /// * `v = a & b`: `ptest a, b`, `ZF` (`testz`);
+    /// * `v = !a & b`: `ptest a, b`, `CF` (`testc`);
+    /// * else `ptest v, v`, `ZF`.
+    ///
+    /// Fuses nothing when it returns `None`.
+    fn ptest_zero(&mut self, x: Value, user: Inst) -> Option<Cc> {
+        let f = self.f;
+        let d = self.fusable(x, user)?;
+        let vec_ok = |me: &Self, v: Value| match me.ty(v) {
+            Type::V128 => true,
+            Type::V256 => me.c.avx,
+            _ => false,
+        };
+        let v = match *f.inst(d) {
+            InstData::VReduce { op: BinaryOp::Umax, shape, arg } if !shape.is_float() && vec_ok(self, arg) => {
+                self.fuse(d);
+                arg
+            }
+            InstData::Binary { op: BinaryOp::Bor, args: [p, q] } => {
+                let lane = |w: Value| match self.fusable(w, d).map(|e| (e, *f.inst(e))) {
+                    Some((e, InstData::ExtractLane { shape: VecShape::I64x2, lane, arg })) => Some((e, lane, f.resolve(arg))),
+                    _ => None,
+                };
+                let ((e0, l0, v0), (e1, l1, v1)) = (lane(p)?, lane(q)?);
+                if v0 != v1 || l0 == l1 || self.ty(v0) != Type::V128 {
+                    return None;
+                }
+                self.fuse(d);
+                self.fuse(e0);
+                self.fuse(e1);
+                // Both lanes are read by the one test.
+                self.consume(v1);
+                v0
+            }
+            _ => return None,
+        };
+        // The OR (or umax) of the halves of a v256 is zero when it is.
+        let halves = |me: &Self, v: Value| -> Option<(Inst, Inst, Inst, Value)> {
+            if !me.c.avx {
+                return None;
+            }
+            let e = me.fusable(v, user)?;
+            let InstData::VBinary { op: BinaryOp::Bor | BinaryOp::Umax, shape, args: [p, q] } = *f.inst(e) else { return None };
+            if shape.is_float() {
+                return None;
+            }
+            let half = |w: Value| match me.fusable(w, e).map(|h| (h, *f.inst(h))) {
+                Some((h, InstData::VHalf { hi, arg })) if me.ty(arg) == Type::V256 => Some((h, hi, f.resolve(arg))),
+                _ => None,
+            };
+            let ((h0, hi0, w0), (h1, hi1, w1)) = (half(p)?, half(q)?);
+            (w0 == w1 && hi0 != hi1).then_some((e, h0, h1, w0))
+        };
+        let v = match halves(self, v) {
+            Some((e, h0, h1, w)) => {
+                self.fuse(e);
+                self.fuse(h0);
+                self.fuse(h1);
+                self.consume(w);
+                w
+            }
+            None => v,
+        };
+        let wide = self.ty(v) == Type::V256;
+        let mut zero = Cc::E;
+        let (rn, rm) = match self.fusable(v, user).map(|e| (e, *f.inst(e))) {
+            Some((e, InstData::VBinary { op: BinaryOp::Band, shape, args: [p, q] })) if !shape.is_float() => {
+                self.fuse(e);
+                let not = |me: &Self, w: Value| match me.fusable(w, e).map(|n| (n, *f.inst(n))) {
+                    Some((n, InstData::VUnary { op: UnaryOp::Bnot, arg, .. })) => Some((n, arg)),
+                    _ => None,
+                };
+                let (a, b) = match (not(self, p), not(self, q)) {
+                    (Some((n, a)), _) => {
+                        self.fuse(n);
+                        zero = Cc::B;
+                        (a, q)
+                    }
+                    (None, Some((n, a))) => {
+                        self.fuse(n);
+                        zero = Cc::B;
+                        (a, p)
+                    }
+                    (None, None) => (p, q),
+                };
+                (self.reg(a), self.reg(b))
+            }
+            _ => {
+                let r = self.reg(v);
+                (r, r)
+            }
+        };
+        self.emit(MInst::VTest { op: sse::PTEST, wide, rn, rm });
+        Some(zero)
+    }
+
     /// Set flags for a nonzero bitwise AND. A wide single-bit mask fits in
     /// BT's imm8 even when the mask itself would need a MOVABS.
     fn masked_nonzero(&mut self, args: [Value; 2], mask: Option<Inst>, at: Inst) -> Cc {
@@ -2039,6 +2142,12 @@ impl<'a> Lower<'a> {
         }
         // (x & y) ==/!= 0: test
         if matches!(cc, IntCC::Eq | IntCC::Ne) && self.iconst(b) == Some(0) {
+            if let Some(u) = user
+                && let Some(zero) = self.ptest_zero(a, u)
+            {
+                self.consume(b);
+                return if cc == IntCC::Eq { zero } else { zero.invert() };
+            }
             if let Some(u) = user
                 && let Some(d) = self.fusable(a, u)
                 && let InstData::Binary { op: BinaryOp::Band, args } = *self.f.inst(d)
@@ -2203,6 +2312,9 @@ impl<'a> Lower<'a> {
     /// Sets flags for a select/branch condition value; returns the condition
     /// that is true when `cond` is nonzero.
     fn cond_flags(&mut self, cond: Value, user: Inst) -> Cc {
+        if let Some(zero) = self.ptest_zero(cond, user) {
+            return zero.invert();
+        }
         if let Some(d) = self.fusable(cond, user) {
             match *self.f.inst(d) {
                 InstData::Icmp { cc, args } => {
