@@ -138,4 +138,4 @@ RUSTFLAGS="-Zcodegen-backend=$PWD/target/release/librustc_codegen_forge.dylib" \
   cargo +nightly-2026-11-13 build --release --target aarch64-apple-darwin
 ```
 
-Passing `--target` keeps build scripts and proc-macros on LLVM, because they run inside the compiler. `forge` handles that routing, the LLVM fallback and the store for you.
+Passing `--target` keeps build scripts and proc-macros on LLVM, because they run inside the compiler. `forge` handles that routing (on macOS and Linux glibc hosts it compiles proc-macros and their libraries with Forge too), the LLVM fallback and the store for you.

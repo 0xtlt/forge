@@ -283,8 +283,8 @@ is cargo's runner.
 
 `forge`'s own flags: `--llvm` (compile with LLVM), `--no-store`,
 `--power auto|eco|max` (see "Power and CPU use"),
-`--host-macros` (opt-in: proc-macros and host libraries through Forge too,
-see below). Environment: `FORGE_STORE`
+`--no-host-macros` (proc-macros and host libraries with LLVM; by default
+Forge compiles them too on macOS and glibc Linux, see below). Environment: `FORGE_STORE`
 (store location), `FORGE_HOME` (default `~/.forge`), `FORGE_BACKEND` (path
 of the plugin), `FORGE_POWER`, `FORGE_JOBS`, `FORGE_THREADS` (`1` turns the
 parallel frontend off), `FORGE_CODEGEN_THREADS`, `FORGE_NO_JOBSERVER_THREADS`, `FORGE_SCHEDULER=0`,
@@ -804,8 +804,10 @@ one is not marked as a target directory): `forge install cargo-bloat` takes
 unless the profile says `"abort"`, and always unwinding for `test` and
 `bench`. The Forge backend compiles both (see "Unwinding" below). In a
 `panic = "abort"` build, the units cargo still compiles without
-`-C panic=abort` are host code (build scripts, proc-macro dependencies) and
-stay on LLVM.
+`-C panic=abort` are host code (build scripts, proc-macro dependencies):
+build scripts stay on LLVM, proc-macros and their dependencies are Forge's
+on macOS and glibc Linux hosts unless `--no-host-macros` (see "Proc-macros
+and host libraries with Forge" below).
 
 **When LLVM is used instead**, with a one-line reason: `--llvm`,
 an unsupported target, or a missing plugin
@@ -817,8 +819,9 @@ line is a `forge: warning:` that points to `forge doctor`, printed even with
 time of the parallel frontend too. The wrapper accepts the targets listed in
 [Cross-compilation](cross-compilation.md) (the x64 Windows ones with
 `FORGE_EXPERIMENTAL_WINDOWS=1`). Per
-crate: proc-macros, build scripts and their dependencies (they run inside
-the compiler and unwind), and any crate the backend cannot compile yet
+crate: build scripts (they run inside the compiler and unwind), proc-macros
+and their dependencies with `--no-host-macros` or on other hosts than macOS
+and glibc Linux, and any crate the backend cannot compile yet
 (today: e.g. `portable-atomic`, whose 128-bit atomics are inline assembly
 with loops). In that case
 the first attempt fails, `forge` records it in the store and runs cargo
@@ -832,17 +835,20 @@ that crate and continuing the build``. (`FORGE_TEST_PANIC=<crate>` makes
 the plugin panic in a crate, for the test of this in
 `tests/run_forge_cargo.sh`.)
 
-**Proc-macros and host libraries with Forge (`--host-macros`, opt-in).**
-`forge build --host-macros` (or `FORGE_HOST_MACROS=1`) also gives the Forge
-backend the proc-macros and the libraries of the host side: what a
-proc-macro or a build script links (`proc-macro2`, `quote`, `syn`, ...).
-Build scripts themselves stay on LLVM. Only on an Apple Arm64 or a glibc
-Linux (Arm64, x86-64) host with the
-plugin in use (`build`, `run`, `test`...; not `check`, not `--llvm`). Host
-code has no `--target`: it is code for the machine that builds whatever the
-build's target, and a cross build compiles the very units of a native one.
-Without the option nothing changes: the same command lines, store keys and
-cargo fingerprints as before, and no extra file is read or written.
+**Proc-macros and host libraries with Forge (on by default, `--no-host-macros`).**
+`forge build` also gives the Forge backend the proc-macros and the
+libraries of the host side: what a proc-macro or a build script links
+(`proc-macro2`, `quote`, `syn`, ...). Build scripts themselves stay on
+LLVM. Only on a macOS or a glibc Linux (Arm64, x86-64) host with the plugin
+in use (`build`, `run`, `test`...; not `--llvm`); elsewhere nothing changes
+and nothing is said. `--no-host-macros` (or `FORGE_HOST_MACROS=0`, `false`,
+`no`, `off`) turns it off, `--host-macros` (or any other non-empty value of
+the variable) on: the last flag wins, and a flag wins over the variable.
+Host code has no `--target`: it is code for the machine that builds
+whatever the build's target, and a cross build compiles the very units of a
+native one. With the option off, the command lines, store keys and cargo
+fingerprints are those of LLVM-compiled host code, and no extra file is
+read or written.
 
 The option is in cargo's fingerprints and in the keys of the units it
 routes, and nowhere else: turning it on or off compiles the host code again
@@ -857,14 +863,15 @@ thiserror, strum, tokio, async-trait, derive_more, tracing, paste) 4.14 s /
 17.4 s without, 3.77 s / 15.8 s with. Builds from the store and no-op
 builds are the same either way.
 
-It is opt-in because a proc-macro does not fail where it is compiled: rustc
-loads it and runs it while compiling another crate. What `forge` does then:
+A proc-macro does not fail where it is compiled: rustc loads it and runs it
+while compiling another crate. What `forge` does then:
 
 | what happens | what `forge` does |
 |---|---|
 | the plugin cannot compile the proc-macro or a host library | as for any crate: LLVM for that crate, one warning line |
 | rustc cannot load the proc-macro (`can't find crate`, `invalid metadata files` for a file that is there), or the proc-macro does not link | LLVM for that proc-macro and for the host libraries Forge compiled for it; cargo runs again |
-| rustc crashes (a signal, an ICE) before macro expansion is over, with such proc-macros to load | rustc runs once more; if it compiles, a note and nothing else; if it crashes again, LLVM for the proc-macros its backtrace names, or for all it could load, and cargo runs again |
+| rustc crashes (a crash signal of this host, an ICE) before macro expansion is over, with such proc-macros to load | rustc runs once more; if it compiles, a note and nothing else; if it crashes again, LLVM for the proc-macros its backtrace names, or for all it could load, and cargo runs again |
+| the backend fails on target code (it panics, or does not support something yet), and none of the above | as without the option: LLVM compiles that crate within the same cargo run |
 | the proc-macro panics, or expands to code that does not compile | nothing: rustc's diagnostics as they are (an LLVM-compiled macro says the same of the same input); when the build fails on a macro's panic, one `forge: note:` names the option |
 
 A fallback is a suspicion until the next attempt on the crate that failed.
@@ -877,9 +884,10 @@ compiled with LLVM``. If it fails the same way, Forge was not to blame: the
 markers are removed, a note says so, and rustc's failure is the build's.
 What nothing detects is a proc-macro that quietly expands to other tokens.
 Doc tests are compiled by rustdoc, outside all of this: a proc-macro that
-fails there fails the doc test. `tests/run_forge_host_macros.sh` covers the
-routing, the caches, a macro's own panic, each of the fallbacks and both
-ways out of one, and a cross build.
+fails there fails the doc test. `tests/run_forge_host_macros.sh` (macOS and
+glibc Linux) covers the routing, the opt-out flags, the caches, a macro's
+own panic, each of the fallbacks and both ways out of one, and a cross
+build.
 
 ### Design
 
@@ -906,8 +914,9 @@ so that the commands of an edit loop (`forge check`, `forge build`,
 `forge test --no-run`) keep the units cargo shares between them:
 
 * target code depends on all of them;
-* the host code LLVM compiles in a Forge build (proc-macros; the build
-  scripts and host libraries of a cross or `panic = "abort"` build) depends
+* the host code LLVM compiles in a Forge build (build scripts; with
+  `--no-host-macros`, proc-macros and the host libraries of a cross or
+  `panic = "abort"` build) depends
   on what makes it host code and on what LLVM is told, not on the plugin or
   on its options: a new plugin leaves it alone;
 * a unit that only writes metadata (`check`, `clippy`) depends on what

@@ -39,7 +39,8 @@ pub(crate) const PLUGIN: &str = "librustc_codegen_forge.so";
 pub(crate) const PLUGIN: &str = "rustc_codegen_forge.dll";
 
 /// Can Forge compile the host's proc-macros (`--host-macros`) here: the
-/// shared libraries rustc loads into itself.
+/// shared libraries rustc loads into itself. Where it can, it does unless
+/// told not to (see [`host_macros`]).
 const HOST_MACRO_HOST: bool = cfg!(any(
     all(target_os = "macos", any(target_arch = "aarch64", target_arch = "x86_64")),
     all(target_os = "linux", target_env = "gnu", any(target_arch = "aarch64", target_arch = "x86_64")),
@@ -109,9 +110,11 @@ pub struct CargoArgs {
     pub llvm: bool,
     pub unwind: bool,
     pub no_store: bool,
-    /// `--host-macros`: compile proc-macros and host libraries with Forge
-    /// too (also `FORGE_HOST_MACROS=1`).
-    pub host_macros: bool,
+    /// `--host-macros` (`Some(true)`) or `--no-host-macros` (`Some(false)`),
+    /// the last one given: whether Forge compiles proc-macros and host
+    /// libraries too. `None` leaves it to `FORGE_HOST_MACROS`, then to the
+    /// default (see [`host_macros`]).
+    pub host_macros: Option<bool>,
     /// `--no-llvm-fallback`: fail instead of compiling target code with
     /// LLVM (also `FORGE_NO_LLVM_FALLBACK=1`).
     pub no_llvm_fallback: bool,
@@ -233,7 +236,8 @@ pub fn parse_cargo_args(args: &[String]) -> CargoArgs {
             "--llvm" => out.llvm = true,
             "--unwind" => out.unwind = true,
             "--no-store" => out.no_store = true,
-            "--host-macros" => out.host_macros = true,
+            "--host-macros" => out.host_macros = Some(true),
+            "--no-host-macros" => out.host_macros = Some(false),
             "--no-llvm-fallback" => out.no_llvm_fallback = true,
             "--explain-misses" => out.explain_misses = true,
             "--power" => {
@@ -2606,6 +2610,23 @@ fn backend_failure(krate: &str, reason: &str) -> String {
     }
 }
 
+/// Whether Forge compiles the proc-macros and host libraries of a build
+/// (see `wrapper.rs`, "Host code"), and whether that was asked for rather
+/// than the default: `(on, asked)`. The last of `--host-macros` and
+/// `--no-host-macros` decides; without either, `FORGE_HOST_MACROS` (`env`):
+/// `0`, `false`, `no` or `off` (any case) turn it off, any other value
+/// that is not empty turns it on. Without either, it is on: it only
+/// changes anything where [`HOST_MACRO_HOST`] holds.
+fn host_macros(parsed: &CargoArgs, env: Option<&str>) -> (bool, bool) {
+    if let Some(on) = parsed.host_macros {
+        return (on, true);
+    }
+    match env.map(str::trim).filter(|v| !v.is_empty()) {
+        Some(v) => (!["0", "false", "no", "off"].iter().any(|off| v.eq_ignore_ascii_case(off)), true),
+        None => (true, false),
+    }
+}
+
 /// `--no-llvm-fallback` (or `FORGE_NO_LLVM_FALLBACK=1`): the build fails
 /// rather than compile target code with LLVM.
 fn no_llvm_fallback(parsed: &CargoArgs) -> bool {
@@ -4842,11 +4863,11 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, install_bins: bool) -> CargoRun
         cmd.env("__FORGE_NO_LLD", mode);
     }
     cmd.env_remove("__FORGE_CROSS");
-    // `--host-macros` / `FORGE_HOST_MACROS=1`: proc-macros and host
-    // libraries through Forge too (see `wrapper.rs`, "Host code"). The
-    // wrapper is told with `__FORGE_HOST_MACROS`; the variable itself is
-    // the front-end's, and the plugin never sees it.
-    let host_macros = parsed.host_macros || std::env::var("FORGE_HOST_MACROS").is_ok_and(|v| !v.is_empty() && v != "0");
+    // Proc-macros and host libraries through Forge too (see `wrapper.rs`,
+    // "Host code"), unless `--no-host-macros` or `FORGE_HOST_MACROS=0`
+    // says otherwise. The wrapper is told with `__FORGE_HOST_MACROS`; the
+    // variable itself is the front-end's, and the plugin never sees it.
+    let (host_macros, host_macros_asked) = host_macros(parsed, std::env::var("FORGE_HOST_MACROS").ok().as_deref());
     cmd.env_remove("FORGE_HOST_MACROS").env_remove("__FORGE_HOST_MACROS");
     // `--no-llvm-fallback` / `FORGE_NO_LLVM_FALLBACK=1`: the wrapper is told
     // with `__FORGE_NO_LLVM_FALLBACK`. Target code this build would give to
@@ -5010,8 +5031,8 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, install_bins: bool) -> CargoRun
                 let state = (store_root.clone(), rustc_id.clone(), backend_id);
                 cmd.env("__FORGE_HOST_MACROS", crate::wrapper::host_generation(&state.0, &state.1, &state.2));
                 host_state = Some(state);
-            } else if host_macros {
-                note("--host-macros needs an Apple Arm64 or Linux (glibc, Arm64/x64) host: proc-macros and host libraries are compiled with LLVM");
+            } else if host_macros && host_macros_asked {
+                note("--host-macros needs a macOS or Linux (glibc) Arm64/x64 host: proc-macros and host libraries are compiled with LLVM");
             }
             // Invalidate any plain-Cargo LLVM target codegen fingerprints in
             // this profile directory so Forge compiles target units instead of
@@ -7738,13 +7759,42 @@ mod tests {
     }
 
     #[test]
+    fn host_macros_are_on_unless_turned_off() {
+        let host_macros = |args: &str, env: Option<&str>| host_macros(&parse(args), env);
+        // The default: on, and not asked for (no note where it cannot be).
+        assert_eq!(host_macros("build", None), (true, false));
+        assert_eq!(host_macros("build", Some("")), (true, false));
+        assert_eq!(host_macros("build", Some("  ")), (true, false));
+        for off in ["0", "false", "FALSE", "no", "No", "off", "OFF", " 0 "] {
+            assert_eq!(host_macros("build", Some(off)), (false, true), "{off:?}");
+        }
+        // Any other value turns it on, as it did when it was opt-in.
+        for on in ["1", "true", "yes", "on", "ON", "2"] {
+            assert_eq!(host_macros("build", Some(on)), (true, true), "{on:?}");
+        }
+        // A flag wins over the variable, and the last flag over the first.
+        assert_eq!(host_macros("build --no-host-macros", None), (false, true));
+        assert_eq!(host_macros("build --no-host-macros", Some("1")), (false, true));
+        assert_eq!(host_macros("build --host-macros", Some("0")), (true, true));
+        assert_eq!(host_macros("build --no-host-macros --host-macros", Some("off")), (true, true));
+        assert_eq!(host_macros("build --host-macros --no-host-macros", Some("on")), (false, true));
+    }
+
+    #[test]
     fn forge_flags_are_removed_and_the_rest_is_cargo_s() {
         let a = parse("build --release --llvm -p foo --features a,b");
         assert_eq!(a.cargo, ["build", "--release", "-p", "foo", "--features", "a,b"]);
-        assert!(a.llvm && !a.unwind && !a.host_macros && a.profile == "release");
+        assert!(a.llvm && !a.unwind && a.host_macros.is_none() && a.profile == "release");
         let a = parse("build --host-macros --release -- --host-macros");
         assert_eq!(a.cargo, ["build", "--release", "--", "--host-macros"]);
-        assert!(a.host_macros && !a.no_llvm_fallback);
+        assert!(a.host_macros == Some(true) && !a.no_llvm_fallback);
+        let a = parse("build --no-host-macros --release -- --host-macros");
+        assert_eq!(a.cargo, ["build", "--release", "--", "--host-macros"]);
+        assert_eq!(a.host_macros, Some(false));
+        // The last one wins.
+        assert_eq!(parse("build --no-host-macros --host-macros").host_macros, Some(true));
+        assert_eq!(parse("build --host-macros -p foo --no-host-macros").host_macros, Some(false));
+        assert_eq!(parse("test -p foo -- --no-host-macros").host_macros, None, "arguments after -- belong to the test binary");
         assert_eq!(a.subcommand.as_deref(), Some("build"));
         let a = parse("test --no-llvm-fallback -p foo -- --no-llvm-fallback");
         assert_eq!(a.cargo, ["test", "-p", "foo", "--", "--no-llvm-fallback"]);
