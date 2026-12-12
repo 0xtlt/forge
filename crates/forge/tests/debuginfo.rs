@@ -326,8 +326,13 @@ fn shrink_wrapped_function_keeps_valid_debug_line_and_identical_code() {
     for triple in TRIPLES {
         let (a, b) = (compile(&with, triple), compile(&without, triple));
         assert_eq!(a[0].1.code, b[0].1.code, "{triple}: debug info changed shrink-wrapped code");
-        let forge_codegen::UnwindInfo::CompactUnwindAt { prologue_offset, .. } = a[0].1.unwind else {
-            panic!("{triple}: expected shrink-wrapping, got {:?}", a[0].1.unwind);
+        let prologue_offset = match a[0].1.unwind {
+            forge_codegen::UnwindInfo::CompactUnwindAt { prologue_offset, .. } => prologue_offset,
+            // x86-64 ELF: the first row follows the prologue's `push rbp`.
+            forge_codegen::UnwindInfo::DwarfCfi(ref cfi) if triple.starts_with("x86_64") && cfi[0] & 0xc0 == 0x40 => {
+                u32::from(cfi[0] & 0x3f) - 1
+            }
+            ref u => panic!("{triple}: expected shrink-wrapping, got {u:?}"),
         };
         assert!(prologue_offset > 0, "{triple}: expected prologue_offset > 0");
         let opts = forge::CompileOptions { triple: triple.to_string(), opt_level: forge::OptLevel::O2, verify: true, threads: 1, ..Default::default() };
@@ -342,7 +347,8 @@ fn shrink_wrapped_function_keeps_valid_debug_line_and_identical_code() {
             let eh = obj.section_by_name(".eh_frame").expect(".eh_frame").data().unwrap();
             let cie_len = u32::from_le_bytes(eh[0..4].try_into().unwrap()) as usize;
             let fde = &eh[4 + cie_len..];
-            let units = if triple.starts_with("aarch64") { prologue_offset / 4 } else { prologue_offset };
+            // To the prologue (AArch64), or past its `push rbp` (x86-64).
+            let units = if triple.starts_with("aarch64") { prologue_offset / 4 } else { prologue_offset + 1 };
             assert!(units > 0 && units < 64, "{triple}: unexpected units {units}");
             assert_eq!(fde[17], 0x40 | units as u8, "{triple}: expected DW_CFA_advance_loc({units}), got {:#x}", fde[17]);
         }

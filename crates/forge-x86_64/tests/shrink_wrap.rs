@@ -14,6 +14,24 @@ fn compile(ir: &str, triple: &str) -> (forge_ir::Module, forge_ir::FuncId, Compi
 const PUSH_RBP: u8 = 0x55;
 const RET: u8 = 0xC3;
 
+/// Where the frame record's prologue starts: from the compact unwind
+/// encoding (Mach-O), or from the DWARF CFI (ELF), whose first row follows
+/// the prologue's `push rbp`.
+fn prologue_offset(triple: &str, cf: &CompiledFunction) -> u32 {
+    match cf.unwind {
+        UnwindInfo::CompactUnwindAt { encoding, prologue_offset } => {
+            assert_eq!(encoding & 0x0f00_0000, 0x0100_0000, "{triple}: RBP_FRAME mode expected");
+            prologue_offset
+        }
+        UnwindInfo::DwarfCfi(ref cfi) if !triple.contains("apple") => match cfi[..] {
+            [op, ..] if op & 0xc0 == 0x40 => u32::from(op & 0x3f) - 1, // DW_CFA_advance_loc
+            [0x02, delta, ..] => u32::from(delta) - 1,                 // DW_CFA_advance_loc1
+            _ => panic!("{triple}: CFI starts with no advance: {cfi:02x?}"),
+        },
+        ref u => panic!("{triple}: expected a shrink-wrapped frame record, got {u:?}"),
+    }
+}
+
 const EARLY_RET_IR: &str = r#"
 decl @slow(i64, i64) -> i64 import
 func @bloom(i64, i64, i64) -> i64 export {
@@ -34,10 +52,7 @@ block_body:
 fn early_return_emits_before_push_rbp() {
     for triple in ["x86_64-unknown-linux-gnu", "x86_64-apple-darwin"] {
         let (_, _, cf) = compile(EARLY_RET_IR, triple);
-        let UnwindInfo::CompactUnwindAt { encoding, prologue_offset } = cf.unwind else {
-            panic!("{triple}: expected CompactUnwindAt, got {:?}", cf.unwind);
-        };
-        assert_eq!(encoding & 0x0f00_0000, 0x0100_0000, "{triple}: RBP_FRAME mode expected");
+        let prologue_offset = prologue_offset(triple, &cf);
         assert!(prologue_offset > 0, "{triple}: prologue_offset must be > 0");
         assert_eq!(cf.code[prologue_offset as usize], PUSH_RBP, "{triple}: expected push rbp at prologue_offset {prologue_offset}");
         let pre = &cf.code[..prologue_offset as usize];
@@ -61,9 +76,7 @@ block_done:
 }
 "#;
     let (_, _, cf) = compile(ir, "x86_64-unknown-linux-gnu");
-    let UnwindInfo::CompactUnwindAt { prologue_offset, .. } = cf.unwind else {
-        panic!("expected CompactUnwindAt, got {:?}", cf.unwind);
-    };
+    let prologue_offset = prologue_offset("x86_64-unknown-linux-gnu", &cf);
     assert_eq!(cf.code[prologue_offset as usize], PUSH_RBP);
     assert!(cf.code[..prologue_offset as usize].contains(&RET), "missing pre-prologue ret");
     assert!(cf.code[prologue_offset as usize..].contains(&RET), "missing post-prologue ret");
@@ -121,9 +134,8 @@ block_body:
 }
 "#;
     let (_, _, cf) = compile(ir, "x86_64-unknown-linux-gnu");
-    let UnwindInfo::CompactUnwindAt { prologue_offset, .. } = cf.unwind else {
-        panic!("expected guard load live across call to shrink-wrap, got {:?}", cf.unwind);
-    };
+    let prologue_offset = prologue_offset("x86_64-unknown-linux-gnu", &cf);
+    assert!(prologue_offset > 0, "expected guard load live across call to shrink-wrap: {:02x?}", cf.code);
     assert_eq!(cf.code[prologue_offset as usize], PUSH_RBP);
     assert!(cf.code[..prologue_offset as usize].contains(&RET));
 }
@@ -157,9 +169,7 @@ block_slow:
 "#;
     for triple in ["x86_64-unknown-linux-gnu", "x86_64-apple-darwin"] {
         let (_, _, cf) = compile(ir, triple);
-        let UnwindInfo::CompactUnwindAt { prologue_offset, .. } = cf.unwind else {
-            panic!("{triple}: expected CompactUnwindAt, got {:?}", cf.unwind);
-        };
+        let prologue_offset = prologue_offset(triple, &cf);
         assert_eq!(cf.code[prologue_offset as usize], PUSH_RBP, "{triple}: expected push rbp at prologue_offset");
         assert!(cf.code[..prologue_offset as usize].contains(&RET), "{triple}: missing pre-prologue ret: {:02x?}", cf.code);
         assert!(cf.code[prologue_offset as usize..].contains(&RET), "{triple}: missing post-prologue ret: {:02x?}", cf.code);
