@@ -1742,6 +1742,55 @@ fn foreign_plugin_next_to_forge_suggests_file_removal_not_rm_r() {
     assert!(slot_out.stdout.contains(&format!("rm -r {}", slot_dir.display())), "{}", slot_out.stdout);
 }
 
+
+/// If the selected nightly has no usable same-release plugin/toolchain,
+/// keep that nightly for the documented LLVM fallback instead of silently
+/// compiling with an older stable plugin (#664).
+#[test]
+fn missing_same_release_toolchain_keeps_default_for_llvm_fallback() {
+    let f = Fixture::new("missing-release-toolchain");
+    f.setup();
+    // Put the bundled nightly in its slot and the older stable plugin first,
+    // as in a normal multi-toolchain installation.
+    let bundled = f.home().join("backend").join(PLUGIN);
+    let bundled_slot = f.home().join("backend").join(PINNED);
+    fs::create_dir_all(&bundled_slot).unwrap();
+    fs::rename(&bundled, bundled_slot.join(PLUGIN)).unwrap();
+    fs::rename(bundled.with_extension("rustc-version"), bundled_slot.join(PLUGIN).with_extension("rustc-version")).unwrap();
+    // A second, older stable plugin and its usable toolchain.
+    let stable_driver = "1122334455667788";
+    let stable_dir = f.toolchain_dir("1.100.1");
+    let stable_version = format!("rustc 1.100.1 (20ddd0171 2026-11-25)\ncommit-hash: 20ddd0171\nhost: {HOST}\nrelease: 1.100.1\n");
+    script(&stable_dir.join("bin/rustc"), &format!("if [ \"$1\" = -vV ]; then printf '{stable_version}'; exit 0; fi\necho \"rustc $*\""));
+    script(
+        &stable_dir.join("bin/cargo"),
+        "if [ \"$1\" = -vV ]; then echo 'cargo 1.100.1'; exit 0; fi\n\
+         echo \"cargo=$0 toolchain=$RUSTUP_TOOLCHAIN backend=$__FORGE_BACKEND threads=$__FORGE_THREADS\"\n\
+         exec \"$RUSTC_WRAPPER\" \"$RUSTC\" --crate-name demo --edition=2021 src/lib.rs --crate-type lib --emit=link -C metadata=0 --out-dir \"$PWD/target\"",
+    );
+    fs::create_dir_all(stable_dir.join("lib")).unwrap();
+    fs::write(stable_dir.join("lib").join(format!("librustc_driver-{stable_driver}.{DLL}")), "").unwrap();
+    let stable_plugin = f.home().join("backend").join(PLUGIN);
+    fs::create_dir_all(stable_plugin.parent().unwrap()).unwrap();
+    fs::write(&stable_plugin, format!("\0@rpath/librustc_driver-{stable_driver}.{DLL}\0")).unwrap();
+    fs::write(stable_plugin.with_extension("rustc-version"), format!("{stable_version}toolchain: 1.100.1\n")).unwrap();
+    // The bundled nightly plugin remains, but its pinned toolchain does not.
+    fs::remove_dir_all(f.toolchain_dir(PINNED)).unwrap();
+    fs::write(f.0.join("rustup/settings.toml"), "default_toolchain = \"nightly\"\n").unwrap();
+
+    let out = f.forge(&["build", "--no-store"], &[]);
+    assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+    assert!(out.stdout.contains(&format!("toolchain=nightly-{HOST} ")), "{}", out.stdout);
+    assert!(out.stdout.contains(" backend= "), "the default must use LLVM, not stable Forge:\n{}", out.stdout);
+    assert!(!out.stdout.contains("toolchain=1.100.1"), "{}", out.stdout);
+    assert!(warnings(&out).len() == 1 && out.stderr.contains("built for"), "{}", out.stderr);
+
+    let doc = f.doctor(&[]);
+    assert_eq!(doc.code, 1, "{}", doc.stdout);
+    assert!(line(&doc, "pass", "toolchain").contains("nightly (rustup default)"), "{}", doc.stdout);
+    assert!(line(&doc, "FAIL", "plugin").contains("built for"), "{}", doc.stdout);
+}
+
 /// `forge setup` as a user runs it, without `FORGE_HOME`: `~/.forge` is in
 /// `home`, and the plugin next to `forge` comes before the installed ones.
 fn setup_without_forge_home(f: &Fixture, home: &Path) -> String {

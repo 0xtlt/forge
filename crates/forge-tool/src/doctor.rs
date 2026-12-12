@@ -152,6 +152,7 @@ fn toolchain(tc: &Result<Toolchain, String>, marker: Option<&Marker>) -> Check {
         Source::Default => "rustup default",
         Source::Marker => "pinned by `forge setup`",
         Source::Plugin => "the one the plugin links against",
+        Source::Release => "the plugin for the same release",
         Source::Nightly => "floating",
         Source::Rustup => "rustup's choice",
         Source::Path => "PATH / environment",
@@ -161,7 +162,7 @@ fn toolchain(tc: &Result<Toolchain, String>, marker: Option<&Marker>) -> Check {
         return Check::new(Level::Fail, WHAT, format!("{found}: {why}")).fix(install);
     }
     let floating = matches!(name.as_str(), "nightly" | "stable" | "beta");
-    if (matches!(tc.source, Source::Marker | Source::Project) && !floating) || tc.source.chosen() {
+    if (matches!(tc.source, Source::Marker | Source::Project | Source::Release) && !floating) || tc.source.chosen() {
         return Check::new(Level::Pass, WHAT, found);
     }
     if tc.source == Source::Path && marker.and_then(|m| m.toolchain.as_deref()).is_none() {

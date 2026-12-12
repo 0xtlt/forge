@@ -806,6 +806,14 @@ recorded under the date of its channel. A build then uses the first of:
    `nightly` is another rustc;
 6. what rustup picks in this directory.
 
+When the project's `rust-toolchain.toml` or rustup's default names a toolchain
+with no matching plugin, the plugin for the same Rust release is used instead
+(the `1.102.0-nightly` plugin for a `1.102.0-nightly` default), so a build is
+not compiled by an older Rust than the one the project or rustup selected. If
+no compatible same-release plugin and toolchain are installed, that selected
+toolchain is kept and the build uses the LLVM fallback below; an older plugin's
+toolchain is not substituted. `forge doctor` reports the plugin mismatch.
+
 Cross-compilation targets go to that toolchain: `rustup target add
 --toolchain nightly-2026-11-13 ...`.
 
