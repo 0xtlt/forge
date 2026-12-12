@@ -1067,12 +1067,20 @@ impl<'a> Lower<'a> {
     }
 
     /// Integer constant value of `v` (bit pattern masked to its type).
+    /// Extensions of constants count: unoptimized code widens every
+    /// constant shift and rotate amount (`uext.i64 (iconst.i32 13)`), which
+    /// would otherwise take a register and, for a left rotate, a `neg`.
     fn iconst(&self, v: Value) -> Option<u64> {
         let v = self.f.resolve(v);
         let ty = self.ty(v);
         match self.f.value_inst_data(v)? {
             InstData::Iconst { imm, .. } => Some(*imm as u64 & ty.mask()),
             InstData::Unary { op: UnaryOp::Trunc | UnaryOp::NonNull, arg, .. } => self.iconst(*arg).map(|c| c & ty.mask()),
+            // (A wider result would not fit the `u64`.)
+            InstData::Unary { op: UnaryOp::Uext, arg, .. } if ty.bits() <= 64 => self.iconst(*arg).map(|c| c & ty.mask()),
+            InstData::Unary { op: UnaryOp::Sext, arg, .. } if ty.bits() <= 64 => {
+                self.iconst(*arg).map(|c| sext_bits(c, self.ty(*arg).bits()) as u64 & ty.mask())
+            }
             _ => None,
         }
     }
@@ -4568,6 +4576,8 @@ fn merge_zero_stores(insts: &mut Vec<MInst>, mblocks: &mut [MBlock], gone: &mut 
 /// (`disjoint`): a copy from one stack slot to another, word by word, is
 /// `ldp; stp`. Neither moves past an instruction that writes a register it
 /// reads (`clear_of`), nor a load past one that reads its destination.
+/// A load pair that would read part of its bytes from a store in flight
+/// stays two loads (see [`Forwarding`]).
 fn pair_accesses(
     insts: &mut Vec<MInst>,
     mblocks: &mut [MBlock],
@@ -4579,7 +4589,9 @@ fn pair_accesses(
     gone.clear();
     gone.resize(insts.len(), false);
     let mut any = false;
-    for mb in mblocks.iter() {
+    let aware = forward_aware_pairing();
+    let mut fw: Option<Forwarding> = None;
+    for (bi, mb) in mblocks.iter().enumerate() {
         let (s, e) = (mb.start as usize, mb.end as usize);
         for i in s..e {
             if gone[i] {
@@ -4615,7 +4627,10 @@ fn pair_accesses(
                                 let base = amode_regs(m2);
                                 let regs_ok = !base.contains(&Some(rd))
                                     && clear_of(&insts[i + 1..j], &gone[i + 1..j], infos, &[Some(rd2), base[0], base[1]], Some(rd2));
-                                if regs_ok && stores.iter().all(|&(m, n)| disjoint(m, n, m2, size)) {
+                                if regs_ok
+                                    && stores.iter().all(|&(m, n)| disjoint(m, n, m2, size))
+                                    && !(aware && fw.get_or_insert_with(|| Forwarding::new(mblocks, insts)).stored_before(insts, gone, bi, i, p))
+                                {
                                     insts[i] = p;
                                     gone[j] = true;
                                     any = true;
@@ -4692,6 +4707,116 @@ fn pair_accesses(
         mb.end = w as u32;
     }
     insts.truncate(w);
+}
+
+/// `FORGE_NO_FORWARD_AWARE_PAIRING=1` pairs loads whatever stores they
+/// read from (see [`Forwarding`]).
+fn forward_aware_pairing() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| !std::env::var("FORGE_NO_FORWARD_AWARE_PAIRING").is_ok_and(|v| v != "0"))
+}
+
+/// The `asize` bytes at `a` and the `bsize` bytes at `b` surely overlap:
+/// one base (register, stack slot or frame area) and intersecting offsets.
+fn overlaps(a: AMode, asize: i64, b: AMode, bsize: i64) -> bool {
+    let apart = |o1: i64, o2: i64| {
+        o2.wrapping_sub(o1) as u64 >= asize as u64 && o1.wrapping_sub(o2) as u64 >= bsize as u64
+    };
+    match (a, b) {
+        (AMode::RegOff { rn, off }, AMode::RegOff { rn: rn2, off: off2 }) => rn == rn2 && !apart(off, off2),
+        (AMode::Slot { slot, off }, AMode::Slot { slot: s2, off: off2 }) => slot == s2 && !apart(off, off2),
+        (AMode::OutArg { off }, AMode::OutArg { off: off2 }) | (AMode::InArg { off }, AMode::InArg { off: off2 }) => {
+            !apart(off, off2)
+        }
+        _ => false,
+    }
+}
+
+/// Store-to-load forwarding ahead of a candidate `ldp`.
+///
+/// Apple cores hand a stored register to a later load of the same address
+/// and size, but an `ldp` that reads part of its bytes from a store still
+/// in flight (and the rest from another store or from memory) does not
+/// take that path and waits for the store to complete: on an M4 Pro,
+/// `str x, [p, #8]; ldp x, x, [p]` in a dependent chain runs about 1.5
+/// times slower than the same with two `ldr`. Unoptimized code keeps every
+/// variable in memory and reloads what it has just stored, so a load that
+/// would read a store of the last few instructions stays single, unless
+/// that store wrote exactly the bytes of the pair. The scan follows
+/// unconditional jumps back (unoptimized code splits straight-line code
+/// into blocks), up to `FORWARD_WINDOW` live instructions.
+struct Forwarding<'a> {
+    mblocks: &'a [MBlock],
+    /// Position of the one block that ends in a `jump` to each block id
+    /// (`NONE`: no such block, or several).
+    jumped_from: Vec<u32>,
+}
+
+const FORWARD_WINDOW: usize = 16;
+const FORWARD_HOPS: usize = 4;
+
+impl<'a> Forwarding<'a> {
+    fn new(mblocks: &'a [MBlock], insts: &[MInst]) -> Self {
+        let ids = mblocks.iter().map(|mb| mb.id as usize + 1).max().unwrap_or(0);
+        let mut jumped_from = vec![NONE; ids];
+        let mut jumps = vec![0u8; ids];
+        for (k, mb) in mblocks.iter().enumerate() {
+            if mb.end > mb.start
+                && let MInst::Jump { target } = insts[mb.end as usize - 1]
+                && let Some(n) = jumps.get_mut(target as usize)
+            {
+                *n = n.saturating_add(1);
+                jumped_from[target as usize] = k as u32;
+            }
+        }
+        for (from, n) in jumped_from.iter_mut().zip(&jumps) {
+            if *n != 1 {
+                *from = NONE;
+            }
+        }
+        Forwarding { mblocks, jumped_from }
+    }
+
+    /// A store in the few instructions before `i` (in block `bi`) writes
+    /// part of what the load pair `pair` reads, but not all of it from
+    /// the same address.
+    fn stored_before(&self, insts: &[MInst], gone: &[bool], mut bi: usize, mut i: usize, pair: MInst) -> bool {
+        let (mem, size) = access_of(&pair).unwrap();
+        let mut budget = FORWARD_WINDOW;
+        for _ in 0..FORWARD_HOPS {
+            let start = self.mblocks[bi].start as usize;
+            while i > start {
+                i -= 1;
+                if gone[i] {
+                    continue;
+                }
+                if budget == 0 {
+                    return false;
+                }
+                budget -= 1;
+                match insts[i] {
+                    MInst::Store { .. } | MInst::StorePair { .. } => {
+                        let (m, n) = access_of(&insts[i]).unwrap();
+                        if overlaps(m, n, mem, size) {
+                            // A store of exactly these bytes (an `stp` of
+                            // the same pair) leaves the pair as it was.
+                            return (m, n) != (mem, size);
+                        }
+                    }
+                    _ if mem_effect(&insts[i]) == 2 => return false,
+                    _ => {}
+                }
+            }
+            // On into the block that jumps here, before its jump.
+            let from = self.jumped_from[self.mblocks[bi].id as usize];
+            if from == NONE {
+                return false;
+            }
+            bi = from as usize;
+            i = self.mblocks[bi].end as usize - 1;
+        }
+        false
+    }
 }
 
 /// A `stp xzr, xzr` off a register, a stack slot or the outgoing

@@ -37,7 +37,9 @@ emit.rs                     frame layout, prologue/epilogue, edits (moves),
   operands; `madd/msub`; `bic/orn/eon`; addressing modes `[x, #imm]`
   (scaled/unscaled/large), `[x, x, lsl #n]` (also when the shift is shared),
   `[x, w, sxtw|uxtw]`, stack slots `[sp, #off]`; extending loads
-  (`ldrsb`, `ldrh`, ...); `mul` by power of two → `lsl`.
+  (`ldrsb`, `ldrh`, ...); `mul` by power of two → `lsl`. A `uext`/`sext` of
+  a constant is a constant for all of these (unoptimized code widens every
+  constant shift and rotate amount: `rotl x, uext(13)` is `ror x, x, #51`).
 * Constants: `movz/movn/movk` minimal sequences or `orr #bitmask`; floats via
   `movi d, #0`, `fmov #imm8`, one `mov` + `fmov`, else an `ldr s|d` from the
   function's literal pool (also when rematerialized under pressure). Single-instruction constants are
@@ -61,7 +63,17 @@ emit.rs                     frame layout, prologue/epilogue, edits (moves),
   8-byte (x, d) and 16-byte (q) loads/stores off one base at adjacent offsets
   become `ldp`/`stp` (a load moves up past instructions that write no memory, a
   store down past instructions that touch none, within 12 instructions);
-  offsets outside the scaled 7-bit range fall back to two accesses.
+  offsets outside the scaled 7-bit range fall back to two accesses. Loads
+  that would read a store in flight stay single (`Forwarding`): Apple cores
+  forward a store to a load of the same address and size, but an `ldp` that
+  reads part of its bytes from one store waits for it (an M4 Pro runs
+  `str x, [p, #8]; ldp x, x, [p]` about 1.5 times slower than the same
+  with two `ldr`). A load pair is not made when a store of the 16 live
+  instructions before it writes part of its bytes (an `stp` of exactly
+  them is fine); the scan stops at calls and other barriers and follows
+  unconditional jumps back (unoptimized code reloads what it has just
+  stored, across blocks). `FORGE_NO_FORWARD_AWARE_PAIRING=1` pairs them
+  all.
 * MemOp: inline `ldp/stp` + overlapping tail for constant lengths up to 384
   bytes (`memcpy`), 192 bytes (`memset`), or 16 bytes (`memmove`); otherwise
   calls `memcpy/memmove/memset`.
