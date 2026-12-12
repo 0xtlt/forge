@@ -215,9 +215,14 @@ impl Sandbox {
     }
 
     fn forge(&self, args: &[&str], backend: Option<&Path>, extra_env: &[(&str, &str)]) -> Output {
+        self.forge_in("", args, backend, extra_env)
+    }
+
+    /// `forge` run in `sub`, a directory of the project.
+    fn forge_in(&self, sub: &str, args: &[&str], backend: Option<&Path>, extra_env: &[(&str, &str)]) -> Output {
         let mut cmd = Command::new(FORGE);
         Self::clean_env(&mut cmd);
-        cmd.args(args).current_dir(self.0.join("proj"));
+        cmd.args(args).current_dir(self.0.join("proj").join(sub));
         match backend {
             Some(plugin) => {
                 cmd.env("FORGE_BACKEND", plugin);
@@ -546,6 +551,36 @@ fn shared_target_handles_custom_profile_target_triple_and_target_dir() {
     assert!(f_alt.status.success(), "{f_alt_err}");
     assert!(f_alt_err.contains("Compiling demo"), "CARGO_TARGET_DIR reused cargo artifact:\n{f_alt_err}");
     assert_ne!(fs::read(&alt_bin).unwrap(), c_alt_bytes);
+}
+
+#[test]
+fn configured_directories_are_found_from_any_directory_of_the_project() {
+    let Some(plugin) = find_matching_backend() else {
+        return;
+    };
+    let sb = Sandbox::new("config-dirs");
+    fs::create_dir_all(sb.0.join("proj/.cargo")).unwrap();
+    // Relative to the directory of `.cargo`, as Cargo reads it, from
+    // `src` as from the project: there are plain cargo's units to rebuild.
+    for (config, bin) in [
+        ("[build]\ntarget-dir = \"tgt\"\n", "tgt/release/demo"),
+        ("[build]\nbuild-dir = \"{workspace-root}/bd\"\ntarget-dir = \"tgt2\"\n", "tgt2/release/demo"),
+    ] {
+        fs::write(sb.0.join("proj/.cargo/config.toml"), config).unwrap();
+        let cargo = sb.cargo(&["build", "--release", "--offline"], &[]);
+        let cargo_err = String::from_utf8_lossy(&cargo.stderr);
+        assert!(cargo.status.success(), "{cargo_err}");
+        assert!(cargo_err.contains("Compiling demo"), "{config}\n{cargo_err}");
+        let cargo_bytes = fs::read(sb.binary_path(bin)).unwrap();
+        let forge = sb.forge_in("src", &["build", "--release", "--no-store", "--offline"], Some(&plugin), &[]);
+        let forge_err = String::from_utf8_lossy(&forge.stderr);
+        assert!(forge.status.success(), "{forge_err}");
+        assert!(forge_err.contains("Compiling demo"), "{config}: forge reused cargo's artifact:\n{forge_err}");
+        assert_ne!(fs::read(sb.binary_path(bin)).unwrap(), cargo_bytes, "{config}");
+        let warm = sb.forge_in("src", &["build", "--release", "--no-store", "--offline"], Some(&plugin), &[]);
+        let warm_err = String::from_utf8_lossy(&warm.stderr);
+        assert!(warm.status.success() && !warm_err.contains("Compiling demo"), "{config}:\n{warm_err}");
+    }
 }
 
 #[test]
