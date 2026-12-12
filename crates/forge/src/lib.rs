@@ -306,6 +306,9 @@ pub fn compile_module_hooked(
     for (from, to) in &opts.import_redirects {
         module.decls.redirect_import(from, to);
     }
+    if opts.opt_level >= OptLevel::O2 {
+        forge_opt::share_dealloc_alignments(&mut module);
+    }
     if !opts.private_statics.is_empty() {
         for name in &opts.private_statics {
             if let Some(id) = module.decls.data_by_name(name) {
