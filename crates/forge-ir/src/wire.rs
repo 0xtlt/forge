@@ -15,10 +15,10 @@ use smallvec::SmallVec;
 
 use crate::{
     AbiParam, ArgExt, ArgPurpose, AtomicOrdering, AtomicRmwOp, BinaryOp, Block, BlockCall,
-    BlockData, CallConv, DataDecl, DataId, DataKind, DataReloc, DebugFunc, DebugInfo, FloatCC,
-    FuncDecl, FuncId, Function, InlineHint, Inst, InstData, IntCC, Linkage, MemFlags, MemOpKind,
+    BlockData, CallConv, DataAlias, DataDecl, DataId, DataKind, DataReloc, DebugFunc, DebugInfo, FloatCC,
+    FuncDecl, FuncId, Function, InlineHint, Inst, InstData, IntCC, LifetimeKind, Linkage, MemFlags, MemOpKind,
     ModuleDecls, OverflowOp, Results, SigRef, Signature, StackSlot, StackSlotData, SwitchData,
-    SwitchRef, Symbol, TrapCode, Type, UnaryOp, Value, ValueData, ValueDef, ValueList, VecShape,
+    SwitchRef, Symbol, TrapCode, Type, UnaryOp, Value, ValueData, ValueDef, ValueList, VecShape, WasmFeatures,
 };
 
 #[inline]
@@ -363,6 +363,7 @@ fn enc_type(t: Type) -> u8 {
         Type::V128 => 7,
         Type::F16 => 8,
         Type::V256 => 9,
+        Type::V512 => 10,
     }
 }
 
@@ -379,6 +380,7 @@ fn dec_type(b: u8) -> io::Result<Type> {
         7 => Type::V128,
         8 => Type::F16,
         9 => Type::V256,
+        10 => Type::V512,
         _ => return Err(invalid()),
     })
 }
@@ -534,6 +536,12 @@ fn enc_vecshape(s: VecShape) -> u8 {
         VecShape::I64x4 => 9,
         VecShape::F32x8 => 10,
         VecShape::F64x4 => 11,
+        VecShape::I8x64 => 12,
+        VecShape::I16x32 => 13,
+        VecShape::I32x16 => 14,
+        VecShape::I64x8 => 15,
+        VecShape::F32x16 => 16,
+        VecShape::F64x8 => 17,
     }
 }
 
@@ -1080,6 +1088,13 @@ fn enc_inst(w: &mut Writer<'_>, inst: &InstData) {
             w.bool(hi);
             w.varu32(arg.0);
         }
+        InstData::Lifetime { kind, slot } => {
+            w.u8(match kind {
+                LifetimeKind::Start => 43,
+                LifetimeKind::End => 44,
+            });
+            w.varu32(slot.0);
+        }
     }
 }
 
@@ -1146,6 +1161,8 @@ fn dec_inst(r: &mut Reader<'_>) -> io::Result<InstData> {
         40 => InstData::Invoke { normal: dec_block_call(r)?, unwind: dec_block_call(r)?, catch: r.bool()? },
         41 => InstData::VConcat { args: [Value(r.varu32()?), Value(r.varu32()?)] },
         42 => InstData::VHalf { hi: r.bool()?, arg: Value(r.varu32()?) },
+        43 => InstData::Lifetime { kind: LifetimeKind::Start, slot: StackSlot(r.varu32()?) },
+        44 => InstData::Lifetime { kind: LifetimeKind::End, slot: StackSlot(r.varu32()?) },
         _ => return Err(invalid()),
     })
 }
@@ -1254,7 +1271,8 @@ pub(crate) fn write_data_decl<const COUNT: bool>(w: &mut Writer<'_, COUNT>, d: &
         }
         None => w.u8(0),
     }
-    w.u8(d.used as u8);
+    let used_flags = (d.used as u8) | ((d.compiler_used as u8) << 1);
+    w.u8(used_flags);
 }
 
 pub(crate) fn read_data_decl(r: &mut Reader<'_>) -> io::Result<DataDecl> {
@@ -1275,12 +1293,13 @@ pub(crate) fn read_data_decl(r: &mut Reader<'_>) -> io::Result<DataDecl> {
         1 => Some(r.string()?),
         _ => return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid data section flag")),
     };
-    let used = match r.u8()? {
-        0 => false,
-        1 => true,
-        _ => return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid data used flag")),
-    };
-    Ok(DataDecl { name, linkage, kind, align, bytes, relocs, used, section })
+    let used_flags = r.u8()?;
+    if used_flags & !0x03 != 0 {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid data used flag"));
+    }
+    let used = (used_flags & 0x01) != 0;
+    let compiler_used = (used_flags & 0x02) != 0;
+    Ok(DataDecl { name, linkage, kind, align, bytes, relocs, used, compiler_used, section })
 }
 
 pub(crate) fn write_module_decls<const COUNT: bool>(w: &mut Writer<'_, COUNT>, decls: &ModuleDecls) {
@@ -1299,10 +1318,26 @@ pub(crate) fn write_module_decls<const COUNT: bool>(w: &mut Writer<'_, COUNT>, d
         | ((decls.personality.is_some() as u8) << 4)
         | ((decls.debug.is_some() as u8) << 5)
         | ((decls.ptr_32 as u8) << 6)
-        | ((decls.wasm_simd as u8) << 7);
+        | ((decls.wasm_simd() as u8) << 7);
     w.u8(flags);
-    let flags2 = decls.commute_float_nans as u8;
+    // `simd128` is bit 7 above, as it was before the other wasm features
+    // existed: a module without them encodes as it always did.
+    let wasm_ext = decls.wasm_features.bits() & !WasmFeatures::SIMD128.bits();
+    let flags2 = (decls.commute_float_nans as u8)
+        | ((!decls.data_aliases.is_empty() as u8) << 1)
+        | (((wasm_ext != 0) as u8) << 2);
     w.u8(flags2);
+    if wasm_ext != 0 {
+        w.u8(wasm_ext);
+    }
+    if !decls.data_aliases.is_empty() {
+        w.len(decls.data_aliases.len());
+        for a in &decls.data_aliases {
+            w.str(&a.name);
+            w.u8(enc_linkage(a.linkage));
+            w.varu32(a.target.0);
+        }
+    }
     if let Some(p) = decls.personality {
         w.varu32(p.0);
     }
@@ -1338,9 +1373,34 @@ pub(crate) fn read_module_decls(r: &mut Reader<'_>) -> io::Result<ModuleDecls> {
     // Every bit is a flag (0x80: `wasm_simd`).
     let flags = r.u8()?;
     let flags2 = r.u8()?;
-    if flags2 & !0x01 != 0 {
+    if flags2 & !0x07 != 0 {
         return Err(invalid());
     }
+    // 0x04: a byte of the wasm features other than `simd128` follows
+    // ([`WasmFeatures::bits`]). It is written only when one is set, so it
+    // is never zero, and `simd128` stays in `flags`.
+    let mut wasm_features = if (flags2 & 0x04) != 0 {
+        let ext = r.u8()?;
+        if ext == 0 || ext & WasmFeatures::SIMD128.bits() != 0 {
+            return Err(invalid());
+        }
+        WasmFeatures::from_bits(ext).ok_or_else(invalid)?
+    } else {
+        WasmFeatures::empty()
+    };
+    wasm_features.set(WasmFeatures::SIMD128, (flags & 0x80) != 0);
+    let data_aliases = if (flags2 & 0x02) != 0 {
+        let (na, mut aliases) = r.vec(3)?;
+        for _ in 0..na {
+            let name = r.string()?;
+            let linkage = dec_linkage(r.u8()?)?;
+            let target = DataId(r.varu32()?);
+            aliases.push(DataAlias { name, target, linkage });
+        }
+        aliases
+    } else {
+        Vec::new()
+    };
     let personality = if (flags & 0x10) != 0 { Some(FuncId(r.varu32()?)) } else { None };
     let home = r.u32_vec()?;
     let debug = if (flags & 0x20) != 0 {
@@ -1367,13 +1427,14 @@ pub(crate) fn read_module_decls(r: &mut Reader<'_>) -> io::Result<ModuleDecls> {
     let mut decls = ModuleDecls::default();
     decls.funcs = funcs;
     decls.datas = datas;
+    decls.data_aliases = data_aliases;
     decls.unwind = (flags & 0x01) != 0;
     decls.no_trap_after_noreturn = (flags & 0x02) != 0;
     decls.unreachable_traps = (flags & 0x04) != 0;
     decls.personality = personality;
     decls.whole_program = (flags & 0x08) != 0;
     decls.ptr_32 = (flags & 0x40) != 0;
-    decls.wasm_simd = (flags & 0x80) != 0;
+    decls.wasm_features = wasm_features;
     decls.commute_float_nans = (flags2 & 0x01) != 0;
     decls.home = home;
     decls.debug = debug;

@@ -997,14 +997,19 @@ fn fold_and_sort_funcs_in(sections: &[(u8, Vec<u8>)], bodies: &mut Vec<Vec<u8>>)
         if let Some(segs) = &elems {
             for seg in segs {
                 for &f in &seg.funcs {
-                    if f >= num_imports {
-                        let d = (f - num_imports) as usize;
-                        if d < nd {
-                            freq[d] = freq[d].saturating_add(1);
-                        }
-                    }
+                    count_func_ref(f, num_imports, &mut freq);
                 }
             }
+        }
+        // An export or the start function also names a function index, and its
+        // LEB128 is as long as a call immediate of the same index.
+        if let Some(exps) = &exports {
+            for e in exps.iter().filter(|e| e.kind == 0x00) {
+                count_func_ref(e.index, num_imports, &mut freq);
+            }
+        }
+        if let Some(s) = start_fn {
+            count_func_ref(s, num_imports, &mut freq);
         }
         // Partition into the hottest `hot_slots` functions (which receive
         // 1-byte LEB128 indices < 128) followed by the rest, preserving
@@ -1053,8 +1058,10 @@ fn fold_and_sort_funcs_in(sections: &[(u8, Vec<u8>)], bodies: &mut Vec<Vec<u8>>)
 
 // ------------------------------------------------------------------ body decoder / rewriter
 
+/// A value type one byte encodes: the number and vector types, `funcref`,
+/// `externref` and `exnref` (`0x69`, exception handling).
 fn is_valtype(b: u8) -> bool {
-    matches!(b, 0x7F | 0x7E | 0x7D | 0x7C | 0x7B | 0x70 | 0x6F)
+    matches!(b, 0x7F | 0x7E | 0x7D | 0x7C | 0x7B | 0x70 | 0x6F | 0x69)
 }
 
 /// Canonicalize one function body (and optionally remap type/function indices),
@@ -1114,8 +1121,9 @@ fn rewrite_body(body: &[u8], type_map: Option<&[u32]>, func_map: Option<&[u32]>)
         let op = r.byte().ok()?;
         o.push(op);
         match op {
-            0x00 | 0x01 | 0x05 | 0x0B | 0x0F | 0x1A | 0x1B | 0x45..=0xC4 | 0xD1 => {}
-            0x02..=0x04 => {
+            // `0x0A`: `throw_ref`.
+            0x00 | 0x01 | 0x05 | 0x0A | 0x0B | 0x0F | 0x1A | 0x1B | 0x45..=0xC4 | 0xD1 => {}
+            0x02..=0x04 | 0x1F => {
                 let b = *body.get(r.p)?;
                 if b == 0x40 || is_valtype(b) {
                     r.p += 1;
@@ -1131,9 +1139,28 @@ fn rewrite_body(body: &[u8], type_map: Option<&[u32]>, func_map: Option<&[u32]>)
                     };
                     sleb(&mut o, mapped);
                 }
+                // `try_table`: its catch clauses, each a kind, a tag index
+                // for `catch` and `catch_ref`, then a label.
+                if op == 0x1F {
+                    let n = r.u32().ok()?;
+                    uleb(&mut o, n as u64);
+                    for _ in 0..n {
+                        let kind = r.byte().ok()?;
+                        o.push(kind);
+                        match kind {
+                            0x00 | 0x01 => {
+                                u32_!();
+                                u32_!();
+                            }
+                            0x02 | 0x03 => u32_!(),
+                            _ => return None,
+                        }
+                    }
+                }
             }
             0x10 | 0x12 | 0xD2 => func_idx!(),
-            0x0C | 0x0D | 0x20..=0x26 | 0x3F | 0x40 => u32_!(),
+            // `0x08`: `throw` of a tag index.
+            0x08 | 0x0C | 0x0D | 0x20..=0x26 | 0x3F | 0x40 => u32_!(),
             0x11 | 0x13 => {
                 type_idx!();
                 u32_!();
@@ -1175,7 +1202,7 @@ fn rewrite_body(body: &[u8], type_map: Option<&[u32]>, func_map: Option<&[u32]>)
             0x44 => o.extend_from_slice(r.take(8).ok()?),
             0xD0 => {
                 let t = r.byte().ok()?;
-                if t != 0x70 && t != 0x6F {
+                if !matches!(t, 0x70 | 0x6F | 0x69) {
                     return None;
                 }
                 o.push(t);
@@ -1223,6 +1250,16 @@ fn rewrite_body(body: &[u8], type_map: Option<&[u32]>, func_map: Option<&[u32]>)
     Some(o)
 }
 
+/// Count one reference to function `f` in the frequency table.
+fn count_func_ref(f: u32, num_imports: u32, freq: &mut [u32]) {
+    if f >= num_imports {
+        let d = (f - num_imports) as usize;
+        if d < freq.len() {
+            freq[d] = freq[d].saturating_add(1);
+        }
+    }
+}
+
 /// Count `call` / `return_call` / `ref.func` references to defined functions in
 /// one decoded body.
 fn count_func_refs(body: &[u8], num_imports: u32, freq: &mut [u32]) -> Option<()> {
@@ -1246,13 +1283,26 @@ fn count_func_refs(body: &[u8], num_imports: u32, freq: &mut [u32]) -> Option<()
     while !r.done() {
         let op = r.byte().ok()?;
         match op {
-            0x00 | 0x01 | 0x05 | 0x0B | 0x0F | 0x1A | 0x1B | 0x45..=0xC4 | 0xD1 => {}
-            0x02..=0x04 => {
+            0x00 | 0x01 | 0x05 | 0x0A | 0x0B | 0x0F | 0x1A | 0x1B | 0x45..=0xC4 | 0xD1 => {}
+            0x02..=0x04 | 0x1F => {
                 let b = *body.get(r.p)?;
                 if b == 0x40 || is_valtype(b) {
                     r.p += 1;
                 } else {
                     r.sleb().ok()?;
+                }
+                if op == 0x1F {
+                    let n = r.u32().ok()?;
+                    for _ in 0..n {
+                        match r.byte().ok()? {
+                            0x00 | 0x01 => {
+                                r.u32().ok()?;
+                            }
+                            0x02 | 0x03 => {}
+                            _ => return None,
+                        }
+                        r.u32().ok()?;
+                    }
                 }
             }
             0x10 | 0x12 | 0xD2 => {
@@ -1264,7 +1314,7 @@ fn count_func_refs(body: &[u8], num_imports: u32, freq: &mut [u32]) -> Option<()
                     }
                 }
             }
-            0x0C | 0x0D | 0x20..=0x26 | 0x3F | 0x40 => {
+            0x08 | 0x0C | 0x0D | 0x20..=0x26 | 0x3F | 0x40 => {
                 r.u32().ok()?;
             }
             0x11 | 0x13 => {
@@ -1344,12 +1394,13 @@ fn count_func_refs(body: &[u8], num_imports: u32, freq: &mut [u32]) -> Option<()
     Some(())
 }
 
-/// Verify that a function body decodes cleanly and no `br`, `br_if`, or
-/// `br_table` targets an `if` label. Binaryen 129's `IRBuilder` leaves an
-/// `if ... else ... end` targeted by a branch with an unset `end` span (`0`)
-/// when wrapping it in a labeled block, aborting `wasm-opt --debuginfo` once
-/// two such `if`s exist in a module (and `walrus` / `wasm-bindgen --keep-debug`
-/// materializes empty `else` arms on `if ... end`).
+/// Verify that a function body decodes cleanly and no `br`, `br_if`,
+/// `br_table` or `try_table` catch clause targets an `if` label. Binaryen
+/// 129's `IRBuilder` leaves an `if ... else ... end` targeted by a branch
+/// with an unset `end` span (`0`) when wrapping it in a labeled block,
+/// aborting `wasm-opt --debuginfo` once two such `if`s exist in a module
+/// (and `walrus` / `wasm-bindgen --keep-debug` materializes empty `else`
+/// arms on `if ... end`).
 #[cfg(any(debug_assertions, test))]
 pub(crate) fn check_no_branch_to_if(body: &[u8]) -> Result<(), String> {
     let mut r = Reader { b: body, p: 0 };
@@ -1370,7 +1421,8 @@ pub(crate) fn check_no_branch_to_if(body: &[u8]) -> Result<(), String> {
             r.u64()?;
         }};
     }
-    // Control-flow stack: `0x00` = function body, `0x02` = block, `0x03` = loop, `0x04` = if.
+    // Control-flow stack: `0x00` = function body, `0x02` = block, `0x03` = loop, `0x04` = if,
+    // `0x1F` = try_table.
     let mut stack: Vec<(u8, usize)> = vec![(0x00, 0)];
     let check_target = |stack: &[(u8, usize)], op_name: &str, op_off: usize, depth: u32| -> Result<(), String> {
         let Some(idx) = stack.len().checked_sub(1 + depth as usize) else {
@@ -1388,16 +1440,32 @@ pub(crate) fn check_no_branch_to_if(body: &[u8]) -> Result<(), String> {
         let off = r.p;
         let op = r.byte()?;
         match op {
-            0x00 | 0x01 | 0x05 | 0x0F | 0x1A | 0x1B | 0x45..=0xC4 | 0xD1 => {}
+            0x00 | 0x01 | 0x05 | 0x0A | 0x0F | 0x1A | 0x1B | 0x45..=0xC4 | 0xD1 => {}
             0x0B => {
                 stack.pop().ok_or_else(|| format!("unmatched `end` at offset {off}"))?;
             }
-            0x02..=0x04 => {
+            0x02..=0x04 | 0x1F => {
                 let b = *body.get(r.p).ok_or_else(|| "truncated blocktype".to_string())?;
                 if b == 0x40 || is_valtype(b) {
                     r.p += 1;
                 } else {
                     r.sleb()?;
+                }
+                // The labels of a `try_table`'s catch clauses count from
+                // outside it: they are checked before its own frame exists.
+                if op == 0x1F {
+                    let n = r.u32()?;
+                    for _ in 0..n {
+                        match r.byte()? {
+                            0x00 | 0x01 => {
+                                r.u32()?;
+                            }
+                            0x02 | 0x03 => {}
+                            kind => return Err(format!("unknown catch clause kind 0x{kind:02x} at offset {off}")),
+                        }
+                        let d = r.u32()?;
+                        check_target(&stack, "try_table catch", off, d)?;
+                    }
                 }
                 stack.push((op, off));
             }
@@ -1416,7 +1484,7 @@ pub(crate) fn check_no_branch_to_if(body: &[u8]) -> Result<(), String> {
                     check_target(&stack, "br_table", off, d)?;
                 }
             }
-            0x10 | 0x12 | 0x20..=0x26 | 0x3F | 0x40 | 0xD2 => {
+            0x08 | 0x10 | 0x12 | 0x20..=0x26 | 0x3F | 0x40 | 0xD2 => {
                 r.u32()?;
             }
             0x11 | 0x13 => {
@@ -1681,6 +1749,118 @@ mod tests {
         ]);
         assert_eq!(s, want);
         assert_eq!(shrink_wasm(&s).unwrap(), s, "idempotent");
+    }
+
+    /// The cleanup-pad shape of exception handling, with the relocatable
+    /// (padded) immediates of an object file: one `exnref` local;
+    /// `block; block (result exnref); try_table (catch_all_ref 0);
+    /// call 3; br 2; end; unreachable; end; local.set 0; local.get 0;
+    /// throw_ref; end`, then a `try_table` of both tag clauses around a
+    /// `throw`, and `ref.null exn; drop`.
+    fn eh_body(pad: bool) -> Vec<u8> {
+        let idx = |v: u32| if pad { padded5(v) } else { vec![v as u8] };
+        let mut body = vec![0x01, 0x01, 0x69];
+        body.extend([0x02, 0x40, 0x02, 0x69, 0x1F, 0x40, 0x01, 0x03, 0x00]);
+        body.push(0x10);
+        body.extend(idx(3));
+        body.extend([0x0C, 0x02, 0x0B, 0x00, 0x0B, 0x21, 0x00, 0x20, 0x00, 0x0A, 0x0B]);
+        // try_table (result i32) (catch 5 0) (catch_ref 6 0): i32.const 7; throw 5; end; drop
+        body.extend([0x1F, 0x7F, 0x02, 0x00]);
+        body.extend(idx(5));
+        body.extend([0x00, 0x01]);
+        body.extend(idx(6));
+        body.extend([0x00, 0x41, 0x07, 0x08]);
+        body.extend(idx(5));
+        body.extend([0x0B, 0x1A]);
+        // try_table (catch_all 0): end; ref.null exn; drop
+        body.extend([0x1F, 0x40, 0x01, 0x02, 0x00, 0x0B, 0xD0, 0x69, 0x1A, 0x0B]);
+        body
+    }
+
+    #[test]
+    fn decodes_and_unpads_exception_handling_opcodes() {
+        let m = module(&[(1, vec![0x01, 0x60, 0, 0]), (10, code(&[eh_body(true)]))]);
+        let s = shrink_wasm(&m).unwrap();
+        let want_body = eh_body(false);
+        // The call and the three tag indices lost their padding: the body
+        // was decoded to its end, not copied.
+        assert_eq!(want_body.len(), eh_body(true).len() - 4 * 4);
+        let want = module(&[
+            (1, vec![0x01, 0x60, 0, 0]),
+            (10, {
+                let mut c = vec![1, want_body.len() as u8];
+                c.extend(&want_body);
+                c
+            }),
+        ]);
+        assert_eq!(s, want);
+        assert_eq!(shrink_wasm(&s).unwrap(), s, "idempotent");
+        for pad in [false, true] {
+            assert_eq!(rewrite_body(&eh_body(pad), None, None).unwrap(), want_body);
+        }
+    }
+
+    #[test]
+    fn exception_handling_opcodes_keep_index_remapping_and_counting() {
+        // `try_table (type 1) (catch 4 0)`: call 2; return_call 1; throw 4; end
+        let body = vec![0x00, 0x1F, 0x01, 0x01, 0x00, 0x04, 0x00, 0x10, 0x02, 0x12, 0x01, 0x08, 0x04, 0x0B, 0x0B];
+        // The block type and both callees are remapped; the tag is not.
+        let out = rewrite_body(&body, Some(&[9, 3]), Some(&[7, 6, 5])).unwrap();
+        assert_eq!(out, [0x00, 0x1F, 0x03, 0x01, 0x00, 0x04, 0x00, 0x10, 0x05, 0x12, 0x06, 0x08, 0x04, 0x0B, 0x0B]);
+        assert!(rewrite_body(&body, Some(&[9]), None).is_none(), "block type out of the map");
+        // References after the exception-handling instructions are counted.
+        let mut freq = [0u32; 4];
+        count_func_refs(&body, 1, &mut freq).unwrap();
+        assert_eq!(freq, [1, 1, 0, 0]);
+        let mut freq = [0u32; 4];
+        count_func_refs(&eh_body(false), 0, &mut freq).unwrap();
+        assert_eq!(freq, [0, 0, 0, 1]);
+
+        // A clause kind that does not exist, and a truncated clause list.
+        let unknown_kind = [0x00, 0x1F, 0x40, 0x01, 0x04, 0x00, 0x0B, 0x0B];
+        assert!(rewrite_body(&unknown_kind, None, None).is_none());
+        assert!(count_func_refs(&unknown_kind, 0, &mut freq).is_none());
+        let truncated = [0x00, 0x1F, 0x40, 0x02, 0x02, 0x00];
+        assert!(rewrite_body(&truncated, None, None).is_none());
+        assert!(count_func_refs(&truncated, 0, &mut freq).is_none());
+        // The legacy proposal's opcodes stay unknown.
+        for legacy in [0x06, 0x07, 0x09, 0x18, 0x19] {
+            assert!(rewrite_body(&[0x00, legacy, 0x40, 0x0B, 0x0B], None, None).is_none(), "{legacy:#04x}");
+        }
+    }
+
+    #[test]
+    fn branch_check_reads_exception_handling_opcodes() {
+        for pad in [false, true] {
+            check_no_branch_to_if(&eh_body(pad)).unwrap();
+        }
+        // `throw`, `throw_ref` and an `exnref` local on their own.
+        check_no_branch_to_if(&[0x01, 0x02, 0x69, 0x20, 0x00, 0x0A, 0x41, 0x00, 0x08, 0x00, 0x0B]).unwrap();
+        // A `try_table` is a frame `end` closes, and a branch may target it.
+        check_no_branch_to_if(&[0x00, 0x1F, 0x40, 0x00, 0x0C, 0x00, 0x0B, 0x0B]).unwrap();
+        assert!(check_no_branch_to_if(&[0x00, 0x1F, 0x40, 0x00, 0x0B]).unwrap_err().contains("unclosed"));
+
+        // A catch label counts from outside the `try_table`: label 0 is the
+        // `if` here, which no branch may target...
+        let to_if = [0x00, 0x41, 0x01, 0x04, 0x40, 0x1F, 0x40, 0x01, 0x02, 0x00, 0x0B, 0x0B, 0x0B];
+        let err = check_no_branch_to_if(&to_if).unwrap_err();
+        assert!(err.contains("try_table catch 0") && err.contains("targets `if`"), "{err}");
+        // ...and label 1 is the function body.
+        let mut to_func = to_if;
+        to_func[9] = 0x01;
+        check_no_branch_to_if(&to_func).unwrap();
+        // With a tag: the label is the second immediate of the clause.
+        let tagged = [0x00, 0x41, 0x01, 0x04, 0x40, 0x1F, 0x40, 0x01, 0x00, 0x01, 0x00, 0x0B, 0x0B, 0x0B];
+        assert!(check_no_branch_to_if(&tagged).unwrap_err().contains("targets `if`"));
+        // The `try_table` itself is not one of its clauses' labels.
+        let too_deep = [0x00, 0x1F, 0x40, 0x01, 0x03, 0x01, 0x0B, 0x0B];
+        assert!(check_no_branch_to_if(&too_deep).unwrap_err().contains("exceeds label stack depth"));
+
+        let unknown_kind = [0x00, 0x1F, 0x40, 0x01, 0x04, 0x00, 0x0B, 0x0B];
+        assert!(check_no_branch_to_if(&unknown_kind).unwrap_err().contains("unknown catch clause kind 0x04"));
+        assert!(check_no_branch_to_if(&[0x00, 0x1F, 0x40, 0x02, 0x02, 0x00]).is_err());
+        // The legacy proposal's `try` stays unknown.
+        assert!(check_no_branch_to_if(&[0x00, 0x06, 0x40, 0x0B, 0x0B]).unwrap_err().contains("unknown opcode 0x06"));
     }
 
     #[test]
@@ -2073,5 +2253,63 @@ mod tests {
         let once = shrink_wasm(&m).unwrap();
         assert_eq!(outline(&once).unwrap().funcs.len(), levels as usize);
         assert_eq!(shrink_wasm(&once).unwrap(), once, "a second shrink must not fold more");
+    }
+
+    #[test]
+    fn frequency_sort_counts_export_references() {
+        // 129 functions: f0 calls f128, f128 is exported once and f127 is
+        // exported a hundred times. Ranking only call and element references
+        // puts f128 in the 1-byte index window and pushes f127 past index 127,
+        // which lengthens all hundred export entries naming f127: the module
+        // grew by 98 bytes. Counting export references keeps f127 in the
+        // window and the module shrinks.
+        let n = 129u32;
+        let types = vec![1, 0x60, 0, 0];
+        let mut funcs = Vec::new();
+        uleb(&mut funcs, n as u64);
+        funcs.extend(std::iter::repeat_n(0u8, n as usize));
+        let mut bodies = Vec::new();
+        for k in 0..n {
+            let mut b = vec![0u8]; // no locals
+            match k {
+                0 => {
+                    b.push(0x10); // call f128
+                    uleb(&mut b, 128);
+                }
+                1..=127 => {
+                    b.push(0x41); // i32.const k; drop
+                    sleb(&mut b, k as i128);
+                    b.push(0x1A);
+                }
+                _ => b.push(0x01), // nop
+            }
+            b.push(0x0B);
+            bodies.push(b);
+        }
+        // Canonical body lengths, so the only size change comes from the sort.
+        let mut code_sec = Vec::new();
+        uleb(&mut code_sec, bodies.len() as u64);
+        for b in &bodies {
+            uleb(&mut code_sec, b.len() as u64);
+            code_sec.extend_from_slice(b);
+        }
+        let mut exports = Vec::new();
+        uleb(&mut exports, 101);
+        for i in 0..100 {
+            let name = format!("e{i:03}");
+            uleb(&mut exports, name.len() as u64);
+            exports.extend_from_slice(name.as_bytes());
+            exports.push(0);
+            uleb(&mut exports, 127);
+        }
+        uleb(&mut exports, 2);
+        exports.extend_from_slice(b"zz");
+        exports.push(0);
+        uleb(&mut exports, 128);
+        let m = module(&[(1, types), (3, funcs), (7, exports), (10, code_sec)]);
+        let s = shrink_wasm(&m).unwrap();
+        check_shrunk(&m, &s).unwrap();
+        assert_eq!(shrink_wasm(&s).unwrap(), s, "frequency sorting must be idempotent");
+        assert!(s.len() <= m.len(), "the shrinker grew the module: {} -> {} bytes", m.len(), s.len());
     }
 }

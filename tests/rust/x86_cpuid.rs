@@ -21,11 +21,6 @@ fn main() {
         l1.ecx >> 25 & 1,
         l7.ebx >> 29 & 1,
     );
-    #[cfg(all(windows, target_env = "gnu"))]
-    {
-        let seven = __cpuid_count(7, 0);
-        println!("Win64 feature bits {:08x} {:08x} {:08x} {:08x}", l1.ecx, seven.ebx, seven.ecx, seven.edx);
-    }
     let x = __cpuid(0x8000_0000);
     println!("max ext {:08x}", x.eax);
     let x1 = __cpuid(0x8000_0001);

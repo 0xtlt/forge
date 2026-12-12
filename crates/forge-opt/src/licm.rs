@@ -1,7 +1,8 @@
 //! Loop-invariant code motion.
 //!
 //! Gives every natural loop with an outside predecessor a preheader (a block
-//! outside the loop whose only successor is the header; created when missing),
+//! outside the loop whose only successor is the header; created when missing;
+//! a loop entered by an unwind edge keeps its landing pad as the target),
 //! then hoists, from the innermost loops outwards, every instruction whose
 //! operands are all defined outside the loop and which can execute
 //! speculatively:
@@ -57,6 +58,8 @@ fn transfer_safe_inst(f: &Function, cx: &PassCtx, d: &InstData) -> bool {
             flags.contains(MemFlags::NOTRAP) && !flags.contains(MemFlags::VOLATILE)
         }
         InstData::Call { callee, .. } => is_pure_backend_intrinsic(cx.decls.func(callee)),
+        // A lifetime marker neither traps nor leaves.
+        InstData::Lifetime { .. } => true,
         _ => d.is_pure(),
     }
 }
@@ -119,7 +122,8 @@ fn compute_must_exec(
     }
 }
 
-/// Ensures every loop with an outside predecessor has a preheader.
+/// Ensures every loop with an outside predecessor has a preheader, except
+/// one entered by an unwind edge (its landing pad must stay the target).
 /// Returns true if blocks were created.
 fn make_preheaders(f: &mut Function, cfg: &Cfg, li: &LoopInfo) -> bool {
     let mut created = false;
@@ -132,6 +136,16 @@ fn make_preheaders(f: &mut Function, cfg: &Cfg, li: &LoopInfo) -> bool {
         }
         let h = l.header;
         let outside: SmallVec<[Block; 4]> = cfg.preds(h).iter().copied().filter(|p| !in_loop.contains(p.index())).collect();
+        // An unwind edge must target its landing pad directly: codegen records
+        // that block as the pad address, and the pad reads the state the
+        // unwinder set up for it. A landing pad is entered only through its
+        // invoke, so a loop entered that way gets no preheader.
+        if outside
+            .iter()
+            .any(|&p| f.terminator(p).is_some_and(|t| matches!(f.inst(t), InstData::Invoke { unwind, .. } if unwind.block == h)))
+        {
+            continue;
+        }
         if outside.len() == 1 {
             let p = outside[0];
             if let Some(t) = f.terminator(p)
@@ -215,6 +229,12 @@ pub fn licm(f: &mut Function, cx: &PassCtx) -> bool {
             continue;
         }
         let ph = outside[0];
+        // A preheader only jumps to its header. A loop that kept an outside
+        // invoke edge (see make_preheaders) has none: hoisting into the
+        // invoke block would also run on the unwinding path.
+        if !matches!(f.terminator(ph).map(|t| *f.inst(t)), Some(InstData::Jump { dest }) if dest.block == h) {
+            continue;
+        }
         let invariant = |f: &Function, iblock: &[Block], v: Value| -> bool {
             match f.value_def(v) {
                 ValueDef::Param(b, _) => !in_loop.contains(b.index()),
@@ -243,6 +263,11 @@ pub fn licm(f: &mut Function, cx: &PassCtx) -> bool {
                     InstData::MemOp { args: [d, _, n], .. } => {
                         let len = iconst_of(f, n).map_or(u64::MAX, |(_, k)| k as u64);
                         writes.push((crate::alias::loc(f, d, 0, len), b, i));
+                    }
+                    // A lifetime marker clobbers its slot, and only it.
+                    InstData::Lifetime { slot, .. } => {
+                        let size = u64::from(f.slots[slot.index()].size);
+                        writes.push((crate::alias::Loc { base: crate::alias::Base::Slot(slot), off: 0, size }, b, i));
                     }
                     ref d @ (InstData::Call { .. } | InstData::CallIndirect { .. }) => {
                         has_call = true;
@@ -870,5 +895,58 @@ block3:
             let in_entry = f.block_insts(f.entry_block().unwrap()).iter().any(|&i| matches!(f.inst(i), InstData::Load { .. }));
             assert_eq!(in_entry, expect_hoisted, "{name}:\n{}", forge_ir::print::function_to_string(f, None));
         }
+    }
+
+    /// An unwind edge must target its landing pad directly: codegen records
+    /// that block as the pad address, and the pad reads the state the
+    /// unwinder set up for it. A preheader in between puts another block,
+    /// and the instructions LICM hoists into it, on the unwinding path.
+    #[test]
+    fn an_unwind_edge_keeps_its_landing_pad() {
+        let mut m = forge_ir::parse::parse_module(
+            r#"
+decl @g() import
+func @f(i64) -> i64 export {
+  ss0 = slot 8 align 8
+block0(v0: i64):
+  sp = stack_addr ss0
+  store notrap v0, sp
+  call @g()
+  invoke block4, unwind block1
+block1:
+  pad = landingpad
+  v = load.i64 notrap readonly sp
+  brif v, block2, block3
+block2:
+  jump block1
+block3:
+  return v
+block4:
+  return v0
+}
+"#,
+        )
+        .unwrap();
+        let f = m.bodies.iter_mut().flatten().next().unwrap();
+        let cx = PassCtx { decls: &m.decls, level: crate::OptLevel::O3, attrs: None };
+        licm(f, &cx);
+        forge_ir::verify::verify_function(f, Some(&m.decls)).unwrap();
+        let text = forge_ir::print::function_to_string(f, None);
+        let unwind = f
+            .layout_insts()
+            .find_map(|(_, i)| match f.inst(i) {
+                InstData::Invoke { unwind, .. } => Some(unwind.block),
+                _ => None,
+            })
+            .unwrap();
+        assert!(
+            f.block_insts(unwind).iter().any(|&i| matches!(f.inst(i), InstData::LandingPad)),
+            "the unwind edge no longer targets its landing pad:\n{text}"
+        );
+        // The load is only known to be readable inside the loop, so it stays.
+        assert!(
+            f.block_insts(unwind).iter().any(|&i| matches!(f.inst(i), InstData::Load { .. })),
+            "the load left the loop:\n{text}"
+        );
     }
 }
