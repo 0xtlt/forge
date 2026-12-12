@@ -497,6 +497,21 @@ only run the compilers that way, not your programs.
 * `FORGE_THREADS=<n>` replaces the mode's `-Zthreads` for every unit.
 * `FORGE_VERBOSE=1` prints what was chosen.
 
+Build scripts, and crates whose root file's directory holds less than
+150 kB of `.rs` files, get one thread whatever the mode, unless
+`FORGE_THREADS` is set. The parallel frontend costs CPU on every unit it is
+on (about 10% with no second thread to run, half as much again with them)
+and only pays on a crate large enough to keep its threads busy. On six
+projects (cold and incremental dev, O1 and release builds, 4 threads, Ryzen
+7 PRO 8700GE) the rule saves up to 9% of the CPU (1-9% wherever a crate is
+small enough; `regex`, whose crates are all larger, is unchanged), an
+incremental build is up to 4% faster, and no build is slower. 300 kB also takes `proc-macro2`, which `syn`
+waits for: builds of `syn` get 3-6% slower. Other rules were slower too: one
+thread for the dependencies that depend on nothing makes `regex` 14-25%
+slower (`regex-syntax` is what it waits for), and holding the jobserver's
+tokens back while more than 4 units run costs 2-8% of wall time. The rule looks at the sources only, so a unit keeps its
+key in the store from build to build.
+
 `-Zthreads` is part of a unit's key in the store: rustc's outputs are
 equivalent whatever the number of threads, but not identical (64 of the 83
 artifacts of a release build of `forge-tool` differ between 1 and 4; none did
