@@ -158,7 +158,7 @@ pub fn run_lang(name: &str, ir: &str, c_src: &str, opt: forge::OptLevel, ext: &s
 /// the same generated IR for each new process.
 pub struct Driver {
     exe: PathBuf,
-    obj: PathBuf,
+    objs: Vec<PathBuf>,
     csrc: PathBuf,
 }
 
@@ -168,7 +168,7 @@ impl Drop for Driver {
         if std::thread::panicking() {
             return;
         }
-        for path in [&self.exe, &self.obj, &self.csrc] {
+        for path in [&self.exe, &self.csrc].into_iter().chain(&self.objs) {
             let _ = std::fs::remove_file(path);
         }
     }
@@ -184,13 +184,20 @@ pub fn run_object(name: &str, object: Vec<u8>, c_src: &str) -> String {
 }
 
 fn link_driver(name: &str, object: Vec<u8>, c_src: &str, ext: &str) -> Driver {
+    link_objects(name, vec![object], c_src, ext)
+}
+
+/// Links the objects `objects`, in order, with the program `c_src`.
+pub fn link_objects(name: &str, objects: Vec<Vec<u8>>, c_src: &str, ext: &str) -> Driver {
     let n = COUNTER.fetch_add(1, Ordering::Relaxed);
     let dir = tmpdir();
     let tag = format!("{name}-{}-{n}", std::process::id());
-    let obj = dir.join(format!("{tag}.o"));
+    let objs: Vec<PathBuf> = (0..objects.len()).map(|i| dir.join(format!("{tag}-{i}.o"))).collect();
     let csrc = dir.join(format!("{tag}.{ext}"));
     let exe = dir.join(format!("{tag}.exe"));
-    std::fs::write(&obj, object).unwrap();
+    for (path, object) in objs.iter().zip(objects) {
+        std::fs::write(path, object).unwrap();
+    }
     std::fs::write(&csrc, port_c(c_src)).unwrap();
     let mut cc = if ext == "c" { env_command("FORGE_TEST_CC", "cc") } else { env_command("FORGE_TEST_CXX", "c++") };
     if ext == "cpp" && test_triple() == "x86_64-pc-windows-gnu" {
@@ -203,15 +210,15 @@ fn link_driver(name: &str, object: Vec<u8>, c_src: &str, ext: &str) -> Driver {
         .args(["-O1", "-w", "-o"])
         .arg(&exe)
         .arg(&csrc)
-        .arg(&obj);
+        .args(&objs);
     if !test_triple().contains("apple") && !test_triple().contains("windows") {
         cc.arg("-lm");
     }
     let out = cc.output().expect("running cc");
     if !out.status.success() {
-        panic!("link failed for {name}:\n{}\n{}", String::from_utf8_lossy(&out.stderr), disasm_any(&obj));
+        panic!("link failed for {name}:\n{}\n{}", String::from_utf8_lossy(&out.stderr), disasm_all(&objs));
     }
-    Driver { exe, obj, csrc }
+    Driver { exe, objs, csrc }
 }
 
 impl Driver {
@@ -231,7 +238,7 @@ impl Driver {
                 res.status,
                 String::from_utf8_lossy(&res.stdout),
                 String::from_utf8_lossy(&res.stderr),
-                disasm_any(&self.obj)
+                disasm_all(&self.objs)
             );
         }
         let out = String::from_utf8(res.stdout).unwrap();
@@ -286,6 +293,10 @@ pub fn disasm_any(obj: &std::path::Path) -> String {
             .unwrap_or_default(),
         None => String::new(),
     }
+}
+
+fn disasm_all(objs: &[PathBuf]) -> String {
+    objs.iter().map(|obj| disasm_any(obj)).collect()
 }
 
 /// Disassembles compiled IR (for codegen-quality assertions).
