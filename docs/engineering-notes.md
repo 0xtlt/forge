@@ -499,8 +499,19 @@ only run the compilers that way, not your programs.
 * `FORGE_VERBOSE=1` prints what was chosen.
 
 Build scripts, and crates whose root file's directory holds less than
-150 kB of `.rs` files, get one thread whatever the mode, unless
-`FORGE_THREADS` is set. The parallel frontend costs CPU on every unit it is
+150 kB of `.rs` files (or less than 1 MB when the build has at most 4
+effective cores; when a 1-4 core build also has at least 40 packages in
+`Cargo.lock`, Cargo already saturates all cores across concurrent crates, so
+libraries, dependencies, tests, and standalone targets all take one thread),
+get one thread whatever the mode, unless `FORGE_THREADS` is set. Standalone
+files in `examples/`, `tests/`, `benches/`, and `src/bin/` count only their
+own file, matching `<stem>/` module directory, and `common` helper rather than
+unrelated sibling targets. Optimized non-test, non-standalone final artifacts
+(such as a `--release` `src/main.rs` binary or `cdylib`, which compile alone
+at the end of a build or during an edit-rebuild loop and often expand
+proc-macros into thousands of lines), as well as large (`>= 1 MB`) non-test
+final artifacts, keep the build's frontend threads. The parallel frontend
+costs CPU on every unit it is
 on (about 10% with no second thread to run, half as much again with them)
 and only pays on a crate large enough to keep its threads busy. On six
 projects (cold and incremental dev, O1 and release builds, 4 threads, Ryzen
@@ -524,7 +535,7 @@ changes; set `FORGE_THREADS` to share the store between modes.
 **Stable toolchains.** A stable rustc takes `-Zthreads` only with
 `RUSTC_BOOTSTRAP=1`. Forge sets that on the units its backend compiles, for
 `-Zcodegen-backend`, and on no other unit. So on stable, those units get the
-mode's threads, with the same 150 kB rule, and the units LLVM compiles
+mode's threads, with the same small-crate rule, and the units LLVM compiles
 (`--llvm`, fallbacks, the metadata-only units of `check`) keep one thread:
 `RUSTC_BOOTSTRAP=1` is never set for the parallel frontend alone.
 `RUSTC_BOOTSTRAP=-1` turns both options off. Before the first build with a
