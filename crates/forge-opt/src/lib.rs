@@ -596,6 +596,7 @@ pub fn pipeline_late(level: OptLevel) -> &'static [&'static str] {
             // promote the stack slots that became scalarizable.
             "sroa",
             "instcombine",
+            "licm",
             // After the loop passes, which look for the test in the header.
             "loop_loads",
             // A copy of the loop without the bounds checks a guard before it
